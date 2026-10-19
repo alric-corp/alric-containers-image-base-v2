@@ -2,19 +2,21 @@
 
 | Informação | Valor |
 | --- | --- |
-| Data | 2026-10-18 |
-| Origem | Decisão do owner "Suspensão total da V1 e início da V2-00" (2026-10-18) |
+| Data | 2026-10-18; atualizado em 2026-10-19 |
+| Origem | Decisão do owner "Suspensão total da V1 e início da V2-00" (2026-10-18) e "Contrato obrigatório de isolamento entre agentes" (2026-10-19) |
 | Vigência | V2-00 em diante; mudanças neste documento são feitas pelo integrador |
 | Quadro de tarefas | [`tarefas-v2-00.md`](tarefas-v2-00.md) |
 | Insumos | [`inventario-contratos-v1.md`](inventario-contratos-v1.md), [`decisoes-pre-v2-00.md`](decisoes-pre-v2-00.md) |
+
+**Regra principal:** cada agente só escreve na própria worktree e nos caminhos atribuídos à sua tarefa. Trabalhar no mesmo repositório Git, ou ter acesso ao filesystem, não autoriza alterar arquivos, branches ou estados de outro agente.
 
 ## 1. Frentes e responsabilidades
 
 | Frente | Agente | Escopo |
 | --- | --- | --- |
-| Fundação e integração | Claude | `pyproject.toml`, empacotamento, CLI, contratos compartilhados (`*/model.py`, futuras portas), testes de arquitetura, este acordo, quadro de tarefas, integração das branches |
-| Domínio | Codex | Domínio canônico das nove unidades, validações e testes unitários. Lifecycle/rules só depois de tipos e interfaces publicados num SHA comum |
-| Contratos e cenários | Kiro | Fixtures sanitizadas, testes de contrato, catálogo de cenários de falha, modelo de referência S3 depois da revisão das premissas. Leitura AWS só quando necessária, com perfil e identidade verificados. Nenhuma escrita AWS |
+| Fundação e integração | Claude | Contratos compartilhados (`*/model.py`, futuras portas), empacotamento, CLI, configuração central de testes, testes de arquitetura, este acordo, quadro de tarefas. **Único integrador da V2-00** |
+| Domínio | Codex | Módulos de domínio atribuídos e seus testes unitários. Lifecycle/rules só depois de tipos e interfaces publicados num SHA comum |
+| Contratos e cenários | Kiro Crew | Fixtures sanitizadas, testes de contrato, documentação de cenários e modelo de referência S3 depois da revisão das premissas. Leitura AWS só quando necessária, com perfil e identidade verificados. Nenhuma escrita AWS |
 
 ## 2. Escritor único por arquivo
 
@@ -25,56 +27,125 @@ Cada caminho tem um único responsável, declarado na tarefa. Os **arquivos cent
 - contratos compartilhados: `src/distroless_factory/*/model.py` e `src/distroless_factory/*/__init__.py`;
 - `tests/__init__.py` e os `__init__.py` de `tests/unit/` e subpastas;
 - `tests/architecture/**`;
-- `docs/engineering/acordo-de-trabalho.md` e `docs/engineering/tarefas-*.md`.
+- `docs/engineering/acordo-de-trabalho.md`, `docs/engineering/tarefas-*.md`, `docs/engineering/inventario-contratos-v1.md`.
 
-Quem precisar mudar um arquivo central não o edita: registra o pedido no relatório de entrega (arquivo, mudança, motivo). O integrador aplica na branch de integração e publica um SHA novo.
+Quando uma tarefa exige mudar arquivo de outro responsável, o agente não o modifica. Ele registra a mudança necessária e a justificativa, e pede ao responsável que a faça ou ao owner que redefina o escopo.
 
-## 3. Branches, worktrees e ambientes
+## 3. Worktrees oficiais
 
-Raiz local: `~/Developer/distroless-v2-worktrees/`, fora de `/tmp` (o macOS apaga `/private/tmp`) e fora de `~/Desktop/distroless-solution/`.
+| Frente | Worktree | Branch |
+| --- | --- | --- |
+| Claude | `/Users/tomasalric/Developer/distroless-v2-worktrees/claude-foundation` | `v2-00/claude-foundation` (branch de integração) |
+| Codex | `/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/codex-domain` | `v2-00/codex-domain` |
+| Kiro Crew | `/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/kiro-contracts` | `v2-00/kiro-contracts` |
 
-| Frente | Branch | Worktree | Saídas |
-| --- | --- | --- | --- |
-| Claude | `v2-00/claude-foundation` (também é a branch de integração) | `claude-foundation/` | `_out/claude/` |
-| Codex | `v2-00/codex-domain` | `codex-domain/` | `_out/codex/` |
-| Kiro | `v2-00/kiro-contracts` | `kiro-contracts/` | `_out/kiro/` |
-
-- O clone em `~/Desktop/distroless-solution/alric-containers-image-base-v2` fica em `main` e não recebe trabalho.
-- Cada agente usa o próprio ambiente virtual em `.venv/` dentro da própria worktree (ignorado pelo Git) e grava saídas só na própria pasta `_out/<frente>/`. Ambiente e saídas não são compartilhados.
+- **Checkout principal protegido:** `/Users/tomasalric/Desktop/distroless-solution/alric-containers-image-base-v2`, em `main`. Ninguém o modifica nesta etapa.
+- A Factory V1 é somente leitura.
+- Cada agente usa o próprio ambiente virtual em `.venv/`, dentro da própria worktree.
+- Saídas temporárias ficam no diretório de saída da própria frente (`/Users/tomasalric/Developer/distroless-v2-worktrees/_out/<frente>/`).
 - Comandos usam caminhos absolutos e `git -C <worktree>`; nenhum comando depende de um `cd` compartilhado.
 
-## 4. Fluxo
+## 4. Preflight obrigatório
+
+Antes de qualquer escrita, confirmar:
+
+```sh
+pwd -P
+git rev-parse --show-toplevel
+git branch --show-current
+git rev-parse HEAD
+git status --short
+```
+
+Se a raiz ou a branch não corresponder à atribuição (§3), interromper as escritas e comunicar a divergência. Divergências de worktree nunca se resolvem com checkout, reset, stash, clean ou alteração de referências Git.
+
+## 5. Operações entre agentes
+
+**Permitido:**
+
+- ler commits de outras branches com `git show`;
+- comparar SHAs com `git diff`;
+- consultar arquivos de outros agentes, só para leitura, quando necessário;
+- verificar contratos e resultados publicados nas branches locais;
+- propor mudanças de interface ao responsável.
+
+**Proibido sem delegação explícita:**
+
+- editar arquivos na worktree de outro agente;
+- executar `git add`, `commit`, `reset`, `clean` ou `stash` em outra worktree;
+- executar merge, cherry-pick ou rebase de entregas ainda não liberadas;
+- remover, mover ou fazer prune de worktrees;
+- excluir ou reescrever branches de outros agentes;
+- modificar o checkout principal;
+- incluir arquivos untracked ou temporários de outras frentes nos commits.
+
+A autorização para implementar uma tarefa não inclui a de integrar outras branches.
+
+## 6. Fluxo e integração controlada
 
 Base compartilhada mínima → entregas paralelas → integração → testes.
 
 1. Toda branch de frente parte do SHA indicado na tarefa. Uma frente não faz merge nem rebase sobre outra.
-2. Entrega = commits locais na própria branch + relatório com o que mudou, os comandos de teste executados com o fim da saída e os pedidos ao integrador.
-3. Só o integrador faz merge das frentes na branch de integração, roda a suíte completa e a prova de instalação fora da raiz do código.
-4. Mudança de interface compartilhada gera um SHA novo do integrador; as frentes dependentes partem dele.
-5. Push, PR e merge remoto só com autorização explícita do owner.
+2. Entrega = commits locais na própria branch + relatório (§10).
+3. Só Claude integra, exclusivamente em `v2-00/claude-foundation`, e só depois de:
+   1. confirmar que o responsável concluiu a tarefa;
+   2. receber o SHA exato do commit;
+   3. inspecionar o diff completo;
+   4. confirmar os arquivos autorizados;
+   5. verificar os testes e os contratos afetados;
+   6. confirmar que a entrega foi liberada para integração.
+   Depois do merge, roda a suíte integrada.
+4. Problemas encontrados na integração não são corrigidos na branch de origem: o integrador devolve um achado específico ao responsável, que corrige na própria worktree e libera um SHA novo.
+5. Nenhuma integração automática de todas as branches disponíveis. Uma entrega só é integrada depois do merge em `v2-00/claude-foundation`, não por estar no mesmo repositório.
+6. Mudança de interface compartilhada gera um SHA novo do integrador; as frentes dependentes partem dele.
+7. Push, PR e merge remoto só com autorização explícita do owner.
 
-## 5. Regras técnicas
+## 7. Arquivos temporários e stage
+
+- Nunca entram em commit: `_out/`, `.venv/`, `__pycache__/`, `.kiro/settings/`, arquivos de sessão e logs locais.
+- O stage contém só caminhos explicitamente autorizados (`git add <caminho>`; nunca `git add -A` ou `git add .`).
+- Não executar limpeza destrutiva desses caminhos quando houver dúvida sobre a autoria.
+
+## 8. Regras técnicas
 
 - Python `>=3.12`; testes com `unittest` da biblioteca padrão; dependências de runtime vazias. Adicionar dependência é decisão registrada, não detalhe de implementação.
 - Domínio puro: sem I/O, ambiente, relógio, processos, rede ou AWS. `tests/architecture/test_boundaries.py` aplica a regra; abrir exceção é pedido ao integrador.
 - A V1 é referência, não dependência: nenhum import de `scripts.pipeline.*` e nenhum `sys.path` apontando para a V1. Ler a V1 pelos objetos Git (`git -C <v1> show origin/develop:<caminho>`), nunca pela working tree, que tem trabalho não commitado de outra sessão.
 - Código, docstrings e mensagens de erro em inglês; documentação em português.
 - Testes não acessam rede nem AWS.
-- Fixtures sanitizadas: sem credenciais, tokens, URLs assinadas ou request IDs. A procedência fica registrada (origem, SHA ou ID, comando, SHA-256).
+- Fixtures sanitizadas: sem credenciais, tokens, URLs assinadas ou request IDs, com procedência registrada (origem, SHA ou ID, comando, SHA-256).
 - Suíte: `.venv/bin/python -m unittest discover -s <worktree>/tests -t <worktree>`.
 
-## 6. Commits
+## 9. Commits, autonomia e interrupção
 
-- Conventional Commits em inglês (`feat(catalog): …`), com corpo que explica o porquê.
-- Cada agente assina com o próprio trailer `Co-Authored-By`; o autor Git é a identidade configurada pelo owner.
-- A convenção final de autoria e PRs (D10) continua com o owner; esta é a regra provisória.
+- Conventional Commits em inglês (`feat(catalog): …`), com corpo que explica o porquê. Cada agente assina com o próprio trailer `Co-Authored-By`; o autor Git é a identidade configurada pelo owner. A convenção final (D10) continua com o owner.
+- Dentro do escopo autorizado, cada agente implementa, testa e cria commits locais sem pedir aprovação a cada arquivo, e não interrompe o trabalho por decisões triviais.
+- Interromper só diante de:
+  - conflito de propriedade de arquivos;
+  - necessidade de alterar contrato compartilhado fora do escopo;
+  - operação destrutiva não autorizada;
+  - integração de branch ainda não liberada;
+  - escrita AWS, push, PR ou merge remoto;
+  - risco concreto de perda de trabalho.
 
-## 7. Limites vigentes
+## 10. Relatório de entrega
+
+Cada entrega informa:
+- worktree utilizada;
+- branch e SHA inicial;
+- arquivos modificados;
+- testes executados, com o fim da saída;
+- SHA final;
+- estado da working tree;
+- dependências para integração;
+- pedidos a outros responsáveis.
+
+## 11. Limites vigentes
 
 - Nenhuma escrita AWS. Nenhuma promoção, recovery ou publicação pela V2. Nenhum Terraform apply. Nenhuma alteração de IAM, retenção, Settings ou executor compartilhado. Nenhuma reativação de workflows da V1.
-- Leitura AWS: só a frente Kiro, só quando a tarefa não puder ser resolvida com material do repositório, com o perfil nomeado indicado pelo owner, `aws sts get-caller-identity` conferido antes de cada sessão e sem alterar `~/.aws/`.
+- Leitura AWS só para a frente Kiro, e só quando a tarefa não puder ser resolvida com material do repositório. Usar o perfil nomeado indicado pelo owner, conferir `aws sts get-caller-identity` antes de cada sessão e não alterar `~/.aws/`.
 - Não criar pastas de evidência histórica, backups ou cópias "por precaução".
 
-## 8. Decisões em aberto
+## 12. Decisões em aberto
 
-D4 (executor compartilhado), D5 (identidade do produtor), D6 (credenciais do modo sombra), D7 (ADR-0001), D8 (revisor HOM), D10 (convenção final), D11 (fatia F0 da V1) e D12 (HGC-04/Athena) seguem com o owner ([`decisoes-pre-v2-00.md`](decisoes-pre-v2-00.md)). O escopo da V2-00 não depende delas. D1 (`distroless_factory`), D2 (Python 3.12) e D3 (`unittest`) foram adotadas nesta base e podem ser revistas.
+D4 (executor compartilhado), D5 (identidade do produtor), D6 (credenciais do modo sombra), D7 (ADR-0001), D8 (revisor HOM), D10 (convenção final), D11 (fatia F0 da V1) e D12 (HGC-04/Athena) seguem com o owner ([`decisoes-pre-v2-00.md`](decisoes-pre-v2-00.md)). O escopo da V2-00 não depende delas. D1 (`distroless_factory`), D2 (Python 3.12) e D3 (`unittest`) foram adotadas na base e podem ser revistas.

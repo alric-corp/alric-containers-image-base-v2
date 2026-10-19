@@ -16,10 +16,10 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CL-01 | Claude | INTEGRADA (`0a1edc4`) | — |
 | CL-02 | Claude | INTEGRADA | CL-01 |
 | CO-01 | Codex | INTEGRADA (`1ca351b`, merge `ad945be`) | CL-01 |
-| KI-01 | Kiro | ENTREGUE na branch (`8c51264`), não integrada | CL-01 |
+| KI-01 | Kiro | ENTREGUE (`8c51264`); correção pedida antes da integração | CL-01 |
 | KI-02 | Kiro | ENTREGUE na branch (`8c51264`), não integrada | — |
 | KI-03 | Kiro | ENTREGUE na branch (`8c51264`), não integrada | — |
-| CL-03 | Claude | EM ANDAMENTO: CO-01 integrada, KI-01 pendente | CO-01, KI-01, CL-02 |
+| CL-03 | Claude | EM ANDAMENTO: CO-01 integrada; aguarda KI-01 corrigida e liberada | CO-01, KI-01, CL-02 |
 | KI-04 | Kiro | BLOQUEADA até a revisão de KI-03 | KI-03 |
 | CO-02 | Codex | BLOQUEADA até tipos e portas de lifecycle num SHA comum (V2-01) | CL-04 |
 | CL-04 | Claude | BLOQUEADA até CL-03 (V2-01) | CL-03 |
@@ -77,6 +77,11 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
   3. Arquivo de procedência por fixture, com origem, SHA, comando gerador e SHA-256. Um teste de integridade confere os hashes e procura material proibido (chaves de acesso, tokens, `X-Amz-`, URLs assinadas, request IDs). IDs de conta e nomes de bucket são trocados por marcadores, salvo quando o contrato precisar deles.
   4. Os testes de contrato importam `distroless_factory.catalog.units` e usam `skipUnless` apenas para a ausência desse módulo; depois da integração não pode haver skip (aceite de CL-03).
   5. Testes sem rede e sem AWS; `tests/architecture` verde.
+- **Achado de integração (devolvido ao Kiro em 2026-10-19):**
+  - `tests/contracts/test_release_units_contract.py` pula em qualquer `ImportError`, o que transforma um erro interno de import de `catalog/units.py` (ou de algo que ele importa) em skip silencioso. O skip só pode valer para a ausência do próprio módulo, por exemplo `except ModuleNotFoundError as error:` seguido de `if error.name != 'distroless_factory.catalog.units': raise`.
+  - A correção é feita na worktree do Kiro, validada e liberada com um SHA novo; `8c51264` não será integrado.
+  - As saídas em `_out/kiro/` e `.kiro/settings/` dentro da worktree ficam fora do commit.
+  - Conferência offline do integrador: as fixtures batem com a `release_units()` real da V1 (511 aceitas, 7 recusadas).
 
 ## KI-02 — Catálogo de cenários de falha
 

@@ -5,3 +5,6 @@ build/
 dist/
 *.egg-info/
 .out/
+_out/
+.kiro/settings/
+*.log
