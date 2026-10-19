@@ -13,15 +13,18 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'src' / 'distroless_factory'
 PACKAGE = 'distroless_factory'
 
-# Standard-library modules a pure capability may import: no I/O, processes,
+# Standard-library modules every pure capability may import: no I/O, processes,
 # environment, clock or network.
 PURE_STDLIB = frozenset({
     'collections', 'dataclasses', 'enum', 'functools', 'itertools', 're', 'typing',
 })
-# Each pure capability and the other capabilities it may import.
+# Each pure capability: (other capabilities it may import, extra pure stdlib modules).
 PURE_CAPABILITIES = {
-    'catalog': frozenset(),
+    'catalog': (frozenset(), frozenset()),
+    'lifecycle': (frozenset({'catalog'}), frozenset({'datetime'})),
 }
+# Clock reads; time reaches the domain only as a value or through the Clock port.
+CLOCK_READS = frozenset({'now', 'utcnow', 'today'})
 # Top-level modules outside any capability; only these may touch the process.
 ENTRYPOINTS = frozenset({'__init__', '__main__', 'cli'})
 FORBIDDEN_BUILTINS = frozenset({
@@ -64,6 +67,27 @@ def called_builtins(path):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
 
 
+def clock_reads(path):
+    """Calls such as ``datetime.now()``, however the datetime names were imported."""
+    tree = ast.parse(path.read_text(), filename=str(path))
+    names = {'datetime', 'date'}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names |= {alias.asname or alias.name for alias in node.names if alias.name == 'datetime'}
+        elif isinstance(node, ast.ImportFrom) and node.module == 'datetime':
+            names |= {alias.asname or alias.name for alias in node.names}
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and node.func.attr in CLOCK_READS:
+            root = node.func.value
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if isinstance(root, ast.Name) and root.id in names:
+                found.append(ast.unparse(node.func))
+    return found
+
+
 class BoundaryTests(unittest.TestCase):
     def test_source_tree_is_present(self):
         self.assertTrue((SOURCE / 'catalog' / 'model.py').is_file(), SOURCE)
@@ -89,21 +113,37 @@ class BoundaryTests(unittest.TestCase):
         for path, parts in modules():
             if len(parts) == 1:
                 continue
-            capability, allowed = parts[0], PURE_CAPABILITIES.get(parts[0], frozenset())
+            capability = parts[0]
+            others, extra = PURE_CAPABILITIES.get(capability, (frozenset(), frozenset()))
             for name in imported_names(path, parts):
                 with self.subTest(module=dotted(parts), imports=name):
                     segments = name.split('.')
                     if segments[0] == PACKAGE:
                         self.assertGreater(len(segments), 1, 'import a capability, not the package root')
-                        self.assertIn(segments[1], {capability} | allowed)
+                        self.assertIn(segments[1], {capability} | others)
                     else:
-                        self.assertIn(segments[0], PURE_STDLIB)
+                        self.assertIn(segments[0], PURE_STDLIB | extra)
 
     def test_pure_capabilities_call_no_process_builtins(self):
         for path, parts in modules():
             if len(parts) > 1:
                 with self.subTest(module=dotted(parts)):
                     self.assertFalse(called_builtins(path) & FORBIDDEN_BUILTINS)
+
+    def test_pure_capabilities_never_read_the_clock(self):
+        for path, parts in modules():
+            if len(parts) > 1:
+                with self.subTest(module=dotted(parts)):
+                    self.assertEqual(clock_reads(path), [])
+
+    def test_lifecycle_rules_never_reach_the_ports(self):
+        # Rules take values already read and return decisions; use cases call ports.
+        ports = f'{PACKAGE}.lifecycle.ports'
+        for path, parts in modules():
+            if parts[:2] == ('lifecycle', 'rules'):
+                for name in imported_names(path, parts):
+                    with self.subTest(module=dotted(parts), imports=name):
+                        self.assertFalse(name == ports or name.startswith(ports + '.'))
 
     def test_only_the_module_entrypoint_imports_the_command_line(self):
         for path, parts in modules():
