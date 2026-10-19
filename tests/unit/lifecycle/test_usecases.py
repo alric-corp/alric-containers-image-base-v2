@@ -4,14 +4,15 @@ Each test arranges in-memory ports, injects port errors per call and checks the
 call log, the effects left in the fakes and the report. A scenario id in a test
 name is a claim this test checks its behavior; fakes prove nothing about S3 or ECR.
 """
+from dataclasses import replace
 from datetime import timedelta
 import unittest
 
 from distroless_factory.lifecycle import rules
 from distroless_factory.lifecycle.identity import OperationId, UnitId
 from distroless_factory.lifecycle.model import (
-    ArtifactState, BlockReason, Eligibility, Gate, Hold, HoldCause, Operation, OperationPhase,
-    PromotionPolicy, StableObservation, TerminalStatus, UnitObservation, Watermark,
+    ArtifactState, BlockReason, DerivedEvidence, Eligibility, EvidenceKind, Gate, Hold, HoldCause, Operation,
+    OperationPhase, PromotionPolicy, StableObservation, TerminalStatus, UnitObservation, Watermark,
 )
 from distroless_factory.lifecycle.ports import (
     AccessDenied, ArtifactVerifier, Clock, ImageRegistry, Indeterminate, PolicyProvider,
@@ -29,6 +30,7 @@ GO_MEMBERS, PY_MEMBERS = GO.unit.members, PY.unit.members
 OP2 = OperationId.parse('op-promote-r201-a1')
 REPAIRER = context(op_id=OperationId.parse('op-promote-r300-a1'))
 DEFAULT = object()
+
 
 
 class UseCaseCase(unittest.TestCase):
@@ -275,6 +277,47 @@ class PlanPromotionTests(UseCaseCase):
         go_only = self.world.publish(release(100, units=(GO,)))
         plan = self.plan()
         self.assertEqual((plan.status, plan.operation.units), (PlanStatus.EXECUTABLE, go_only.units))
+        self.assertEqual(self.world.writes(), [])
+
+    def test_lc_28_receipt_history_that_cannot_be_read_or_trusted_stops_planning(self):
+        # CL-05A §3: the plan reads and validates the receipt history the rules will use.
+        failed = rules.receipt_for_failure(Operation(OP2, DEV, self.r100.ref, self.r100.units), self.r100, GO,
+                                           OperationPhase.READ_BACK, 'Read-back diverged.', NOW)
+        java = release(98, units=(UnitId('java21'),))
+        foreign = rules.receipt_for_failure(Operation(OP2, DEV, java.ref, java.units), java, java.units[0],
+                                            OperationPhase.READ_BACK, 'Lost.', NOW)
+        broken = (
+            ('indeterminate', lambda world: world.fail('TerminalReceipts.history', Indeterminate('Listing timeout.')),
+             Indeterminate),
+            ('access denied', lambda world: world.fail('TerminalReceipts.history', AccessDenied('Listing denied.')),
+             AccessDenied),
+            ('another unit', lambda world: world.misfiled.append((DEV, GO, foreign)), ValueError),
+            ('not a receipt', lambda world: world.misfiled.append((DEV, GO, 'receipt.json')), ValueError),
+            ('contradictory', lambda world: (world.receipts.__setitem__((DEV, GO, OP2), failed),
+                                             world.history_extra.append(replace(failed, detail='Other.'))),
+             ValueError),
+        )
+        for name, arrange, error in broken:
+            with self.subTest(history=name):
+                self.reset()
+                arrange(self.world)
+                with self.assertRaises(error):
+                    self.plan()
+                self.assertEqual(self.world.writes(), [])
+        # A readable history is carried by the plan, and the rules use it at execution.
+        self.reset()
+        self.world.receipts[DEV, GO, OP2] = failed
+        plan = self.plan()
+        self.assertEqual(plan.history, (failed,))
+        self.assertIn('FAILED earlier for this release and environment (D-FAILED baseline).',
+                      self.execute(plan).unit(GO).reasons)
+        # Under the lock, an unreadable history ends the attempt before any gate.
+        self.reset()
+        plan = self.plan()
+        self.world.fail('TerminalReceipts.history', Indeterminate('Listing timeout.'))
+        report = self.execute(plan)
+        self.assertEqual((report.attempt, report.cause), (Attempt.ENDED, EndCause.PORT_ERROR))
+        self.assertNotIn('ArtifactVerifier.verify', self.world.names())
         self.assertEqual(self.world.writes(), [])
 
     def test_g01_02_replanning_reproduces_the_selection_without_effects(self):
@@ -587,6 +630,65 @@ class ExecutePromotionTests(UseCaseCase):
         self.assertEqual(self.execute(plan).cause, EndCause.OPERATION_REUSED)
         self.assertEqual(self.world.writes(), [])
 
+    def test_conservative_hold_error_ends_the_attempt_and_keeps_the_confirmed_receipt(self):
+        # LC-12 path: a confirmed divergent read-back is a local failure only once its protection is confirmed.
+        reports = []
+        for persisted in (False, True):
+            with self.subTest(persisted=persisted):
+                self.reset()
+                self.world.lost_writes = {'go1-26-dev'}
+                error = AccessDenied('Hold denied.') if not persisted else Indeterminate('Response lost.')
+                self.world.fail('UnitStates.write', error, after=persisted, when=lambda state: (
+                    state.artifact == 'go1-26' and state.held and state.hold.cause is HoldCause.INCOMPLETE_OPERATION))
+                report = self.execute()
+                go = report.unit(GO)
+                self.assertEqual((go.outcome, go.phase), (UnitOutcome.FAILED, OperationPhase.READ_BACK))
+                self.assertEqual(go.receipt, self.world.receipts[DEV, GO, OP])
+                self.assertEqual((report.attempt, report.cause), (Attempt.ENDED, EndCause.PORT_ERROR))
+                self.assertIn(f'{type(error).__name__}: {error}', go.reasons)
+                self.assertIn('conservative-hold:go1-26', go.unknown)
+                self.assertIn('conservative-hold:go1-26-dev', go.confirmed)
+                self.assertEqual(go.effects, Knowledge.UNKNOWN)
+                self.assertEqual(report.unit(PY).outcome, UnitOutcome.NOT_STARTED)
+                self.assertEqual(self.writes_on(PY_MEMBERS), [])
+                self.assertFalse(report.aggregate_ready)
+                creates = [call for call in self.world.calls if call[0] == 'TerminalReceipts.create']
+                self.assertEqual(len(creates), 1)
+                protections = [call[1].artifact for call in self.world.writes() if call[0] == 'UnitStates.write'
+                               and call[1].held and call[1].hold.cause is HoldCause.INCOMPLETE_OPERATION]
+                self.assertEqual(protections, list(GO_MEMBERS))
+                self.assertEqual(self.world.state('go1-26').hold.cause,
+                                 HoldCause.INCOMPLETE_OPERATION if persisted else HoldCause.WRITE_IN_PROGRESS)
+                reports.append((go.outcome, go.confirmed, go.unknown, go.holds))
+        # The report is the same whether or not the unconfirmed hold was persisted.
+        self.assertEqual(reports[0], reports[1])
+
+    def test_n4_op_id_bound_in_another_environment_is_refused_before_dev_writes(self):
+        hom = Operation(OP, HOM, self.r100.ref, self.r100.units)
+        receipt = rules.receipt_for_failure(hom, self.r100, GO, OperationPhase.READ_BACK, 'HOM read-back diverged.', NOW)
+        bindings = (
+            ('HOM hold', lambda world: world.states.__setitem__((HOM, 'go1-26'), ArtifactState(
+                HOM, 'go1-26', hold=Hold(HoldCause.WRITE_IN_PROGRESS, 'Stable write in progress.',
+                                         self.r100.ref, OP))), EndCause.OPERATION_REUSED),
+            ('HOM receipt', lambda world: world.receipts.__setitem__((HOM, GO, OP), receipt),
+             EndCause.OPERATION_REUSED),
+            ('HOM state unreadable', lambda world: world.fail('UnitStates.read', AccessDenied('HOM denied.'),
+                                                             when=lambda environment, name: environment is HOM),
+             EndCause.PORT_ERROR),
+            ('HOM receipt unknown', lambda world: world.fail('TerminalReceipts.read', Indeterminate('HOM timeout.'),
+                                                             when=lambda environment, unit, op_id: environment is HOM),
+             EndCause.PORT_ERROR),
+        )
+        for name, arrange, cause in bindings:
+            with self.subTest(binding=name):
+                self.reset()
+                plan = self.plan()
+                arrange(self.world)
+                report = self.execute(plan)
+                self.assertEqual((report.attempt, report.cause), (Attempt.ENDED, cause))
+                self.assertNotIn('ArtifactVerifier.verify', self.world.names())
+                self.assertEqual(self.world.writes(), [])
+
     def test_execution_refuses_hom_and_plans_that_are_not_executable(self):
         self.world.publish(self.r100, environments=(DEV, HOM))
         hom = self.plan(HOM)
@@ -635,6 +737,7 @@ class ReconcileOperationTests(UseCaseCase):
                 self.assertEqual(result.unit(GO).classification, ReconcileClass.INCOMPLETE)
                 self.assertEqual(result.unit(PY).classification, ReconcileClass.NOT_STARTED)
                 self.assertEqual(self.world.writes(), [])
+                self.assertNotIn('TerminalReceipts.create', self.world.names())
         discovered = self.reconcile(op_id=None)
         self.assertEqual([item.op_id for item in discovered], [OP])
 
@@ -650,10 +753,11 @@ class ReconcileOperationTests(UseCaseCase):
         self.assertFalse(report.aggregate_ready)
         self.held_by(GO_MEMBERS, HoldCause.WRITE_IN_PROGRESS)
         self.assertEqual(self.reconcile()[0].unit(GO).classification, ReconcileClass.PROMOTED_INCOMPLETE)
+        mark = len(world.writes())
         repaired = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
-        self.assertEqual(repaired.classification, ReconcileClass.PROMOTED_UNVERIFIED)
-        self.assertEqual(repaired.repaired, ('event', 'state:go1-26', 'state:go1-26-dev'))
-        self.assertTrue(all(not world.state(name).held for name in GO_MEMBERS))
+        self.assertEqual((repaired.classification, repaired.repaired), (ReconcileClass.PROMOTED_INCOMPLETE, ()))
+        self.assertEqual(world.writes()[mark:], [])
+        self.held_by(GO_MEMBERS, HoldCause.WRITE_IN_PROGRESS)
         # Not persisted: the authority is missing and reconciliation never creates it.
         self.reset()
         world = self.world
@@ -665,6 +769,7 @@ class ReconcileOperationTests(UseCaseCase):
         result = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
         self.assertEqual(result.classification, ReconcileClass.INCOMPLETE)
         self.assertEqual(world.writes()[mark:], [])
+        self.assertEqual(world.names().count('TerminalReceipts.create'), 1)
         self.held_by(GO_MEMBERS, HoldCause.WRITE_IN_PROGRESS)
 
     def test_a2_09_internal_retry_rewrites_only_identical_bytes(self):
@@ -675,14 +780,13 @@ class ReconcileOperationTests(UseCaseCase):
         self.assertEqual(creates[0], creates[1])
         self.assertEqual(report.unit(GO).outcome, UnitOutcome.PROMOTED)
         self.assertEqual(self.world.receipts[DEV, GO, OP], creates[0])
-        repaired = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
-        self.assertEqual(repaired.classification, ReconcileClass.PROMOTED_UNVERIFIED)
-        event = self.world.events[DEV, GO, OP, creates[0].evidence]
-        self.assertEqual(event.recorded_at, creates[0].completed_at)
         mark = len(self.world.writes())
-        again = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
-        self.assertEqual((again.classification, again.repaired), (ReconcileClass.PROMOTED_UNVERIFIED, ()))
-        self.assertEqual([call[0] for call in self.world.writes()[mark:]], ['TerminalReceipts.record'])
+        for _ in range(2):
+            repaired = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
+            self.assertEqual((repaired.classification, repaired.repaired), (ReconcileClass.PROMOTED_INCOMPLETE, ()))
+        self.assertEqual(self.world.writes()[mark:], [])
+        self.assertEqual(self.world.events, {})
+        self.held_by(GO_MEMBERS, HoldCause.WRITE_IN_PROGRESS)
 
     def test_a2_20_failed_terminal_is_never_reopened(self):
         operation = Operation(OP, DEV, self.r100.ref, self.r100.units)
@@ -717,8 +821,10 @@ class ReconcileOperationTests(UseCaseCase):
 
     def test_promoted_unverified_never_claims_complete_without_g2(self):
         self.execute()
+        mark = len(self.world.writes())
         result = self.reconcile(mode=ReconcileMode.REPAIR)[0]
         self.assertEqual({item.classification for item in result.units}, {ReconcileClass.PROMOTED_UNVERIFIED})
+        self.assertEqual(self.world.writes()[mark:], [])
         self.assertNotIn('COMPLETE', {item.value for item in ReconcileClass})
         self.assertTrue(all('G2' in item.detail for item in result.units))
         self.assertEqual(self.reconcile(op_id=None), ())
@@ -746,6 +852,83 @@ class ReconcileOperationTests(UseCaseCase):
         result = self.reconcile(mode=ReconcileMode.REPAIR)[0]
         self.assertEqual(result.unit(PY).classification, ReconcileClass.CONFLICT)
         self.assertEqual(result.unit(GO).classification, ReconcileClass.PROMOTED_UNVERIFIED)
+
+    def test_repair_keeps_own_holds_without_g2_even_with_receipt_and_stable_confirmed(self):
+        self.world.fail('TerminalReceipts.record', Indeterminate('Event store timeout.'))
+        self.execute()
+        before = {name: self.world.state(name) for name in GO_MEMBERS}
+        mark = len(self.world.calls)
+        for mode in ReconcileMode:
+            with self.subTest(mode=mode):
+                result = self.reconcile(mode=mode)[0].unit(GO)
+                self.assertEqual((result.classification, result.repaired), (ReconcileClass.PROMOTED_INCOMPLETE, ()))
+                self.assertIn('G2', result.detail)
+        names = [call[0] for call in self.world.calls[mark:]]
+        self.assertNotIn('UnitStates.write', names)
+        self.assertNotIn('TerminalReceipts.record', names)
+        self.assertEqual({name: self.world.state(name) for name in GO_MEMBERS}, before)
+
+    def test_contradictory_event_under_another_key_is_neither_excluded_nor_used_to_release(self):
+        self.world.fail('TerminalReceipts.record', Indeterminate('Event store timeout.'))
+        self.execute()
+        self.world.events[DEV, GO, OP, EvidenceKind.FAILED] = DerivedEvidence(
+            EvidenceKind.FAILED, GO, OP, DEV, self.r100.ref, NOW)
+        mark = len(self.world.calls)
+        result = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
+        self.assertEqual(result.classification, ReconcileClass.PROMOTED_INCOMPLETE)
+        self.assertIn('G2', result.detail)
+        self.assertEqual([call for call in self.world.calls[mark:]
+                          if call[0] in ('UnitStates.write', 'TerminalReceipts.record')], [])
+        self.held_by(GO_MEMBERS, HoldCause.INCOMPLETE_OPERATION)
+
+    def test_normal_execution_still_finalizes_its_own_states(self):
+        report = self.execute()
+        self.assertEqual((report.attempt, report.promoted, report.aggregate_ready), (Attempt.CONCLUDED, (GO, PY), True))
+        for name in (*GO_MEMBERS, *PY_MEMBERS):
+            state = self.world.state(name)
+            self.assertEqual((state.current, state.held), (self.r100.ref, False))
+        self.assertEqual({key[3] for key in self.world.events}, {EvidenceKind.COMPLETED})
+
+    def test_failed_repair_never_replays_an_old_hold_over_a_newer_state(self):
+        operation = Operation(OP, DEV, self.r100.ref, self.r100.units)
+        failed = rules.receipt_for_failure(operation, self.r100, GO, OperationPhase.READ_BACK, 'Diverged.', NOW)
+        self.world.receipts[DEV, GO, OP] = failed
+        newer = self.world.publish(release(101))
+        self.world.current(newer, units=(GO,))
+        mark = len(self.world.writes())
+        result = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
+        self.assertEqual((result.classification, result.repaired), (ReconcileClass.FAILED, ()))
+        self.assertIn('moved past', result.detail)
+        self.assertEqual(self.world.writes()[mark:], [])
+        self.assertTrue(all(self.world.state(name).current == newer.ref for name in GO_MEMBERS))
+
+    def test_failed_repair_reports_a_conservative_hold_it_could_not_confirm(self):
+        operation = Operation(OP, DEV, self.r100.ref, self.r100.units)
+        self.world.receipts[DEV, GO, OP] = rules.receipt_for_failure(
+            operation, self.r100, GO, OperationPhase.READ_BACK, 'Diverged.', NOW)
+        self.world.fail('UnitStates.write', Indeterminate('Hold write unknown.'),
+                        when=lambda state: state.artifact == 'go1-26')
+        result = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
+        self.assertEqual((result.classification, result.repaired, result.unconfirmed),
+                         (ReconcileClass.FAILED, ('hold:go1-26-dev',), ('hold:go1-26',)))
+        self.assertIn('Indeterminate: Hold write unknown.', result.detail)
+
+    def test_unreadable_reconciliation_facts_are_never_absence_or_success(self):
+        self.world.fail('TerminalReceipts.record', Indeterminate('Event store timeout.'))
+        self.execute()
+        faults = (
+            ('receipt', 'TerminalReceipts.read', lambda environment, unit, op_id: unit == GO),
+            ('stable', 'ImageRegistry.read_stable', lambda environment, name: name == 'go1-26-dev'),
+            ('history', 'TerminalReceipts.history', lambda environment, unit: unit == GO),
+        )
+        for name, method, when in faults:
+            with self.subTest(read=name):
+                self.world.fail(method, Indeterminate('No answer.'), when=when)
+                mark = len(self.world.writes())
+                result = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
+                self.assertEqual(result.classification, ReconcileClass.INDETERMINATE)
+                self.assertEqual(self.world.writes()[mark:], [])
+        self.held_by(GO_MEMBERS, HoldCause.INCOMPLETE_OPERATION)
 
     def test_repair_requires_the_executor_context_and_dev(self):
         with self.assertRaises(ValueError):

@@ -23,7 +23,7 @@ from enum import StrEnum
 from distroless_factory.catalog.units import canonical_units, catalog_artifacts
 from distroless_factory.lifecycle import rules
 from distroless_factory.lifecycle.identity import (
-    OperationAction, OperationId, ProducerIdentity, ReleaseRef, UnitId,
+    OperationAction, OperationId, ProducerIdentity, ProducerOrderUndefined, ReleaseRef, UnitId,
 )
 from distroless_factory.lifecycle.model import (
     ArtifactState, DerivedEvidence, Eligibility, EligibilityDecision, Environment,
@@ -152,7 +152,9 @@ class Plan:
 
     ``decisions`` are the release decisions after ``select``. When EXECUTABLE, the plan
     also carries the winning ``release``, the ``operation`` over the whole release, the
-    per-unit ``units`` decisions and the ``observations`` they were made on.
+    per-unit ``units`` decisions, the ``observations`` they were made on and the validated
+    receipt ``history`` of the release's units, which the rules receive at execution
+    (``execution_units(previous_receipts=...)``).
     """
 
     status: PlanStatus
@@ -166,6 +168,7 @@ class Plan:
     operation: Operation | None = None
     units: tuple[tuple[UnitId, EligibilityDecision], ...] = ()
     observations: tuple[UnitObservation, ...] = ()
+    history: tuple[TerminalReceipt, ...] = ()
 
     @property
     def winners(self) -> tuple[EligibilityDecision, ...]:
@@ -219,11 +222,12 @@ def _plan(ports, environment, op_id, requested, resume):
         return replace(plan, status=PlanStatus.AMBIGUOUS)
     if plan.winners:
         release, approval, observations = facts[plan.winners[0].release]
+        history = _receipt_history(ports, environment, release)
         units = rules.evaluate_units(release, approval, observations, policy, producers, quarantined, now,
                                      requested=requested, resume=resume)
         return replace(plan, status=PlanStatus.EXECUTABLE, release=release,
                        operation=Operation(op_id, environment, release.ref, release.units),
-                       units=units, observations=observations)
+                       units=units, observations=observations, history=history)
     if requested is not None:
         considered = [item for item in selected if item.release == requested]
     else:
@@ -236,6 +240,26 @@ def _plan(ports, environment, op_id, requested, resume):
     blocked = (requested is not None and not considered) or any(
         item.status is Eligibility.BLOCKED for item in considered)
     return replace(plan, status=PlanStatus.BLOCKED if blocked else PlanStatus.NOTHING_TO_DO)
+
+
+def _receipt_history(ports, environment, release):
+    """Receipts of every unit of ``release`` (§3), validated before the rules use them.
+
+    A port error propagates and an invalid listing aborts: no executable plan rests on
+    a history that could not be read, names another unit or environment, or holds two
+    different receipts under one create-once key.
+    """
+    found, keys = [], {}
+    for unit in release.units:
+        listed = ports.receipts.history(environment, unit)
+        _require(isinstance(listed, tuple), f'The receipt history of {unit} is not a tuple.')
+        for receipt in listed:
+            _require(isinstance(receipt, TerminalReceipt) and receipt.environment is environment
+                     and receipt.unit == unit, f'The receipt history of {unit} in {environment} lists another record.')
+            _require(keys.setdefault((receipt.unit, receipt.op_id), receipt) == receipt,
+                     f'The receipt history of {unit} holds two different receipts for {receipt.op_id}.')
+            found.append(receipt)
+    return tuple(found)
 
 
 # --- ExecutePromotion ------------------------------------------------------------------------
@@ -305,7 +329,10 @@ class Knowledge(StrEnum):
 class UnitReport:
     """Result of one unit. ``confirmed`` and ``unknown`` list effects as ``kind:artifact``
     (``hold``, ``stable``, ``state``) or ``receipt`` and ``event``. A ``stable`` effect is
-    confirmed only by a read-back equal to the candidate, never by the write returning."""
+    confirmed only by a read-back equal to the candidate, never by the write returning.
+    ``conservative-hold`` marks the protection of §5.1. ``holds`` is the last confirmed
+    state of each held member; an unknown write after it may have replaced it with another
+    hold, and the report never claims which."""
 
     unit: UnitId
     outcome: UnitOutcome
@@ -358,17 +385,23 @@ def _context_problem(context, environment, op_id=None):
 
 
 def _operation_use(ports, operation):
-    """Holds or receipts already bound to the op_id, classified by frozen identity (N4)."""
+    """Holds or receipts already bound to the op_id, classified by frozen identity (N4).
+
+    The environment is part of the frozen identity, so every supported environment is
+    read; a read that does not conclude raises and never authorizes the execution. This
+    detects a binding that already exists. It is no atomic reservation of the op_id and
+    no proof against concurrent writers (G1).
+    """
     environment, op_id = operation.environment, operation.op_id
-    holds = [state for state in (_state(ports, environment, name) for name in catalog_artifacts())
+    holds = [state for env in Environment for state in (_state(ports, env, name) for name in catalog_artifacts())
              if state.held and state.hold.operation == op_id]
-    receipts = [_typed(receipt, TerminalReceipt, 'receipt') for receipt in
-                (ports.receipts.read(environment, unit, op_id) for unit in _UNITS) if receipt is not None]
+    receipts = [_typed(receipt, TerminalReceipt, 'receipt') for env in Environment for receipt in
+                (ports.receipts.read(env, unit, op_id) for unit in _UNITS) if receipt is not None]
     if not holds and not receipts:
         return None
     found = f'{len(holds)} hold(s) and {len(receipts)} receipt(s) already carry {op_id}'
-    same = (all(state.hold.pending == operation.release and _UNIT_OF[state.artifact] in operation.units
-                for state in holds)
+    same = (all(state.environment is environment and state.hold.pending == operation.release
+                and _UNIT_OF[state.artifact] in operation.units for state in holds)
             and all((receipt.op_id, receipt.environment, receipt.release) == (op_id, environment, operation.release)
                     and receipt.unit in operation.units for receipt in receipts))
     if same:
@@ -448,8 +481,8 @@ class _Track:
             self.unknown.remove(label)
         self.confirmed.append(label)
 
-    def write(self, ports, state):
-        label = f'{"hold" if state.held else "state"}:{state.artifact}'
+    def write(self, ports, state, label=None):
+        label = label or f'{"hold" if state.held else "state"}:{state.artifact}'
         self.issue(label)
         ports.states.write(state)
         self.confirm(label)
@@ -485,8 +518,7 @@ class _Execution:
     def gates(self, global_gates_passed):
         """Phase 1: every gate of every member, then the rules choose the executable units."""
         release, environment = self.release, self.environment
-        previous = tuple(receipt for unit in release.units
-                         for receipt in self.ports.receipts.history(environment, unit))
+        previous = self.replan.history
         results = []
         for image in release.images:
             found = self.ports.verifier.verify(environment, release.ref.producer, image)
@@ -584,18 +616,21 @@ class _Execution:
         receipt, error = self.receipt(track, propose)
         stop = write_error or error
         if receipt is None:
-            if propose().status is TerminalStatus.FAILED:
-                self.conservative(track, stable, propose().detail)
-            return self.unresolved(track, OperationPhase.RECEIPT, write_error, error)
+            protection = self.conservative(track, stable, propose().detail) \
+                if propose().status is TerminalStatus.FAILED else []
+            return self.unresolved(track, OperationPhase.RECEIPT, write_error, error, *protection)
         if receipt.status is TerminalStatus.FAILED:
-            self.conservative(track, stable, receipt.detail)
-            self.reports[unit] = track.report(UnitOutcome.FAILED, receipt.failed_phase, (receipt.detail,), receipt)
-            return None if stop is None else (EndCause.PORT_ERROR, _describe(stop))
+            # A proven local failure lets the release go on only once its protection is confirmed.
+            errors = [item for item in (write_error, error, *self.conservative(track, stable, receipt.detail))
+                      if item is not None]
+            self.reports[unit] = track.report(UnitOutcome.FAILED, receipt.failed_phase,
+                                              (receipt.detail, *map(_describe, errors)), receipt)
+            return (EndCause.PORT_ERROR, '; '.join(map(_describe, errors))) if errors else None
         if stop is not None:
-            # The authority exists; the event and final states are left to reconciliation.
-            self.reports[unit] = track.report(UnitOutcome.PROMOTED, OperationPhase.EVIDENCE,
-                                              (f'Metadata left to reconciliation after {_describe(stop)}.',),
-                                              receipt)
+            # The authority exists; event and final states were not written, so the holds stay.
+            self.reports[unit] = track.report(UnitOutcome.PROMOTED, OperationPhase.EVIDENCE, (
+                f'Holds kept after {_describe(stop)}: no event or final state was written, and '
+                'reconciliation does not release them without G2.',), receipt)
             return EndCause.PORT_ERROR, _describe(stop)
         event = DerivedEvidence(receipt.evidence, unit, operation.op_id, environment, release.ref,
                                 receipt.completed_at)
@@ -609,9 +644,9 @@ class _Execution:
             for state in final:
                 track.write(ports, state)
         except PortError as error:
-            # LC-34: the receipt stays PROMOTED; the pair is held again for reconciliation.
-            self.conservative(track, stable, 'Metadata after the stable write is incomplete.')
-            return self.unresolved(track, OperationPhase.EVIDENCE, error, receipt=receipt)
+            # LC-34: the receipt stays PROMOTED; the pair is held again.
+            protection = self.conservative(track, stable, 'Metadata after the stable write is incomplete.')
+            return self.unresolved(track, OperationPhase.EVIDENCE, error, *protection, receipt=receipt)
         self.final[unit] = receipt, event, UnitObservation(unit, environment, final, read_back)
         self.reports[unit] = track.report(UnitOutcome.PROMOTED, receipt=receipt)
         return None
@@ -655,13 +690,19 @@ class _Execution:
         return existing
 
     def conservative(self, track, observation, detail):
-        """Conservative holds on every member, best effort (§5.1); phase-2 holds remain otherwise."""
+        """Conservative holds (§5.1): one attempt per member, never repeated; returns the errors.
+
+        An error is a port error of the attempt: reported, never suppressed, and no further
+        unit starts. A hold that did not confirm may or may not be persisted.
+        """
         observation = UnitObservation(track.unit, self.environment, track.current(), observation.stable)
-        try:
-            for state in rules.states_after_failure(self.operation, observation, detail, release=self.release):
-                track.write(self.ports, state)
-        except PortError:
-            pass
+        errors = []
+        for state in rules.states_after_failure(self.operation, observation, detail, release=self.release):
+            try:
+                track.write(self.ports, state, f'conservative-hold:{state.artifact}')
+            except PortError as error:
+                errors.append(error)
+        return errors
 
     def unresolved(self, track, phase, *errors, receipt=None):
         reasons = tuple(_describe(error) for error in errors if error is not None)
@@ -672,8 +713,13 @@ class _Execution:
 # --- ReconcileOperation ----------------------------------------------------------------------
 
 class ReconcileMode(StrEnum):
-    """INSPECT (default) only reads and classifies. REPAIR writes metadata derived from a
-    PROMOTED or FAILED receipt of the operation itself, and nothing else (§5.3)."""
+    """INSPECT (default) only reads and classifies. REPAIR may also write the conservative
+    hold that a FAILED receipt of the operation itself calls for, and nothing else.
+
+    I1 restriction (CL-05A §5.3, 2026-10-19): without G2, REPAIR never removes a hold and
+    never writes a derived event. A PROMOTED receipt and a confirming stable do not prove
+    that the evidence set, which this increment cannot read, is complete and consistent.
+    """
 
     INSPECT = 'inspect'
     REPAIR = 'repair'
@@ -696,10 +742,13 @@ class ReconcileClass(StrEnum):
 
 @dataclass(frozen=True)
 class UnitReconciliation:
+    """``repaired`` lists confirmed writes; ``unconfirmed`` the writes whose effect is unknown."""
+
     unit: UnitId
     classification: ReconcileClass
     detail: str = ''
     repaired: tuple[str, ...] = ()
+    unconfirmed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -723,9 +772,9 @@ def _unreadable(unit, error):
 def reconcile_operation(ports: LifecyclePorts, environment: Environment, *, op_id: OperationId | None = None,
                         mode: ReconcileMode = ReconcileMode.INSPECT,
                         context: ExecutorContext | None = None) -> tuple[OperationReconciliation, ...]:
-    """ReconcileOperation in DEV: classify each (operation, unit), and in REPAIR mode write
-    only derived metadata. Never writes stable, creates or changes a receipt, or releases a
-    hold without the operation's own PROMOTED receipt.
+    """ReconcileOperation in DEV: classify each (operation, unit); in REPAIR mode, write only
+    the conservative hold of a FAILED receipt of the operation. Never writes stable or derived
+    events, creates or changes a receipt, or releases a hold (I1, without G2).
 
     Without ``op_id`` the operations are discovered from ``Hold.operation`` on the 16
     artifacts. REPAIR needs the same executor context as ExecutePromotion.
@@ -850,18 +899,24 @@ class _Reconciliation:
         return self.promoted(operation, release, observation, receipt, own)
 
     def failed(self, operation, release, observation, receipt):
-        detail = 'FAILED confirmed: a new attempt depends on P1 and recovery is deferred.'
-        repaired = []
+        """Conservative re-hold of members whose hold vanished; one attempt each, all reported."""
+        notes = ['FAILED confirmed: a new attempt depends on P1 and recovery is deferred.']
+        repaired, unconfirmed = [], []
         if self.mode is ReconcileMode.REPAIR:
-            bare = {state.artifact for state in observation.states if not state.held}
-            try:
-                for state in rules.states_after_failure(operation, observation, receipt.detail, release=release):
-                    if state.artifact in bare:
+            bare = [state for state in observation.states if not state.held]
+            moved = [state.artifact for state in bare if _moved_past(state, release.ref)]
+            if moved:
+                notes.append(f'Not held again: the state of {", ".join(moved)} moved past {release.ref}.')
+            for state in rules.states_after_failure(operation, observation, receipt.detail, release=release):
+                if state.artifact in {item.artifact for item in bare} and state.artifact not in moved:
+                    try:
                         self.ports.states.write(state)
                         repaired.append(f'hold:{state.artifact}')
-            except PortError as error:
-                detail += f' Conservative hold not confirmed: {_describe(error)}.'
-        return UnitReconciliation(observation.unit, ReconcileClass.FAILED, detail, tuple(repaired))
+                    except PortError as error:
+                        unconfirmed.append(f'hold:{state.artifact}')
+                        notes.append(f'Conservative hold of {state.artifact} not confirmed: {_describe(error)}.')
+        return UnitReconciliation(observation.unit, ReconcileClass.FAILED, ' '.join(notes), tuple(repaired),
+                                  tuple(unconfirmed))
 
     def promoted(self, operation, release, observation, receipt, own):
         unit, states = observation.unit, observation.states
@@ -873,45 +928,27 @@ class _Reconciliation:
             if any(state.held and state.hold.operation != self.op_id for state in states):
                 return UnitReconciliation(unit, ReconcileClass.PROMOTED_INCOMPLETE,
                                           'A member is held by another operation; cannot conclude.')
-            if self.mode is ReconcileMode.INSPECT:
-                return UnitReconciliation(unit, ReconcileClass.PROMOTED_INCOMPLETE, 'Metadata repair pending.')
-            return self.repair(operation, release, observation, receipt)
+            return UnitReconciliation(unit, ReconcileClass.PROMOTED_INCOMPLETE, (
+                'Repair limited by the absence of G2: the holds stay. The receipt and the current stable '
+                'do not prove that the unread evidence set is complete and consistent.'))
         final = confirms and all(not state.held and state.current == release.ref
                                  and state.digest == release.image(state.artifact).digest for state in states)
         if not final:
             return UnitReconciliation(unit, ReconcileClass.CONFLICT, (
                 'The PROMOTED receipt no longer matches the recorded states or stable; '
                 'the first increment does not conclude.'))
-        repaired, detail = [], 'Receipt and final states agree; evidence is unread without G2.'
-        if self.mode is ReconcileMode.REPAIR:
-            try:
-                if _created(self.ports.receipts.record(self.event(receipt))) is CreateOutcome.CREATED:
-                    repaired.append('event')
-            except PortError as error:
-                return _unreadable(unit, error)
-        return UnitReconciliation(unit, ReconcileClass.PROMOTED_UNVERIFIED, detail, tuple(repaired))
-
-    def repair(self, operation, release, observation, receipt):
-        """The deterministic event, then final states re-derived from the receipt and the
-        current read; ALREADY_PRESENT proves only that key."""
-        unit, repaired = observation.unit, []
-        event = self.event(receipt)
-        try:
-            if _created(self.ports.receipts.record(event)) is CreateOutcome.CREATED:
-                repaired.append('event')
-            final = rules.states_after_success(operation, release, observation, receipt=receipt, evidence=(event,))
-            for state, current in zip(final, observation.states):
-                if state != current:
-                    self.ports.states.write(state)
-                    repaired.append(f'state:{state.artifact}')
-        except PortError as error:
-            found = _unreadable(unit, error)
-            return UnitReconciliation(unit, ReconcileClass.PROMOTED_INCOMPLETE if found.classification
-                                      is ReconcileClass.INDETERMINATE else found.classification,
-                                      f'Repair stopped: {_describe(error)}.', tuple(repaired))
         return UnitReconciliation(unit, ReconcileClass.PROMOTED_UNVERIFIED,
-                                  'Metadata repaired; evidence is unread without G2.', tuple(repaired))
+                                  'Receipt and final states agree; evidence is unread without G2. Nothing is written.')
 
-    def event(self, receipt):
-        return DerivedEvidence(receipt.evidence, receipt.unit, receipt.op_id, receipt.environment,
-                               receipt.release, receipt.completed_at)
+
+def _moved_past(state, ref):
+    """Whether a later or foreign release reached the state: holding it again would replay
+    the old operation's protection over a newer state."""
+    for known in (state.current, state.watermark.release if state.watermark else None):
+        if known is not None and known != ref:
+            try:
+                if ref.precedes(known):
+                    return True
+            except ProducerOrderUndefined:
+                return True
+    return False

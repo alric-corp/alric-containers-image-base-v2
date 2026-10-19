@@ -69,6 +69,7 @@ class World:
         self.gate_failures = {}
         self.lost_writes = set()  # write_stable returns, but stable keeps its old digest
         self.history_extra = []  # receipts history() lists although read() does not
+        self.misfiled = []  # (environment, unit, record) history() lists whatever the record says
         self.ports = LifecyclePorts(Releases(self), States(self), Receipts(self), Registry(self),
                                     Verifier(self), Clock(self), Policies(self))
 
@@ -175,7 +176,8 @@ class Receipts(_Port):
             receipt for (env, item, _), receipt in self.world.receipts.items()
             if env is environment and item == unit) + tuple(
             receipt for receipt in self.world.history_extra
-            if receipt.environment is environment and receipt.unit == unit))
+            if receipt.environment is environment and receipt.unit == unit) + tuple(
+            record for env, item, record in self.world.misfiled if env is environment and item == unit))
 
     def record(self, evidence):
         key = evidence.environment, evidence.unit, evidence.op_id, evidence.kind
