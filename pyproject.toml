@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []
 
+[project.scripts]
+distroless-factory = "distroless_factory.cli:main"
+
 [tool.setuptools.dynamic]
 version = { attr = "distroless_factory.__version__" }
 

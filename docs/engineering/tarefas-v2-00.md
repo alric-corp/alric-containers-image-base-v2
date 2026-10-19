@@ -14,7 +14,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | ID | Responsável | Estado | Depende de |
 | --- | --- | --- | --- |
 | CL-01 | Claude | INTEGRADA (`0a1edc4`) | — |
-| CL-02 | Claude | EM ANDAMENTO | CL-01 |
+| CL-02 | Claude | INTEGRADA | CL-01 |
 | CO-01 | Codex | PRONTA | CL-01 |
 | KI-01 | Kiro | PRONTA | CL-01 |
 | KI-02 | Kiro | PRONTA | — |
@@ -43,6 +43,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
   2. JSON com `schema_version: 1`. `list`: `units[]` com `unit_id`, `runtime`, `dev`, `members`. `validate`: `valid`, e `units[]` + `artifacts[]` quando aceita ou `issues[]` com `code`, `subject`, `detail` quando recusada.
   3. Códigos de saída: `0` aceita, `1` seleção recusada, `2` uso inválido.
   4. Testes de arquitetura verdes; README com instalação, testes e execução.
+- **Situação:** cumprida na branch de integração. Instalação não editável em 3.12 e 3.15, executada fora da raiz do código, com 27 testes verdes. `units list` e `units validate` dependem de CO-01 e só são provados de ponta a ponta em CL-03.
 
 ## CO-01 — Domínio canônico das nove unidades e validação de seleção
 

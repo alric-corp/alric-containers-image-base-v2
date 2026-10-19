@@ -1,2 +1,62 @@
 # alric-containers-image-base-v2
-Refactor Factory Distoless
+
+Factory Distroless V2: pacote Python `distroless_factory`, organizado por
+capacidades, com domínio puro e a linha de comando `distroless-factory`.
+
+> **Estado:** V2-00 em andamento. Esta branch tem o empacotamento, o contrato
+> compartilhado do catálogo (`catalog/model.py`) e a CLI. O domínio das nove
+> unidades (`catalog/units.py`, tarefa CO-01) entra na integração; até lá os
+> comandos `units` não têm catálogo para consultar. Ver
+> [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md).
+
+## Requisitos
+
+- Python 3.12 ou mais novo.
+- Nenhuma dependência de runtime. A instalação baixa `setuptools` para o build.
+
+## Instalar
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -e .   # desenvolvimento
+.venv/bin/python -m pip install .      # instalação normal
+```
+
+## Testar
+
+Da raiz do repositório, com o pacote instalado no venv:
+
+```sh
+.venv/bin/python -m unittest discover -s tests -t .
+```
+
+Os testes não acessam rede nem AWS. `tests/architecture` lê o código-fonte e
+recusa dependências fora das fronteiras declaradas.
+
+## Executar
+
+```sh
+distroless-factory --version
+distroless-factory units list [--format text|json]
+distroless-factory units validate ARTIFACT... [--format text|json]
+python -m distroless_factory units list
+```
+
+`units validate` aceita nomes de artifacts do catálogo (por exemplo
+`go1-26 go1-26-dev`) e recusa seleção vazia, nomes repetidos ou desconhecidos
+e unidades runtime/dev incompletas, listando todos os problemas encontrados.
+
+| Saída | Significado |
+| --- | --- |
+| `0` | seleção aceita (ou listagem concluída) |
+| `1` | seleção recusada |
+| `2` | uso inválido da linha de comando |
+
+Com `--format json`, a saída vai sempre para stdout com `schema_version: 1`.
+Em texto, a recusa vai para stderr.
+
+## Documentação de engenharia
+
+- [`docs/engineering/acordo-de-trabalho.md`](docs/engineering/acordo-de-trabalho.md): frentes, escritor único, branches e limites.
+- [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md): tarefas com responsável, SHA-base e aceite.
+- [`docs/engineering/inventario-contratos-v1.md`](docs/engineering/inventario-contratos-v1.md) e [`docs/engineering/decisoes-pre-v2-00.md`](docs/engineering/decisoes-pre-v2-00.md): insumos da V1.
