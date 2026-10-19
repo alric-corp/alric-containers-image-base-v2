@@ -10,7 +10,7 @@
 | Fontes | ADR-0010, ADR-0011 e anexo A.1–A.5 da V1 em `87e59b4`; `lifecycle.py` da V1 em `87e59b4`; [`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md); [`catalogo-cenarios-falha.md`](catalogo-cenarios-falha.md); [`cenarios-adicionais-cl-05b.md`](cenarios-adicionais-cl-05b.md) (N1–N4, `0d33729`); revisão cruzada do Codex e do Kiro, tratada como proposta |
 | Estado | **PARCIAL.** O primeiro incremento (§9) tem escopo próprio e usa só contratos estabelecidos e baselines. O contrato completo ainda depende das decisões do §7, das mudanças de interface do §6 e das capacidades adiadas do §8. Código verde em ambiente local não comprova a operação hospedada |
 
-Nada aqui está implementado, e nenhum cenário é dado como coberto. Cada regra leva uma marca:
+Só o primeiro incremento (§9) está implementado, na CL-05B, sobre portas em memória; nenhum outro cenário é dado como coberto. Cada regra leva uma marca:
 - **[E]** contrato estabelecido, com a fonte;
 - **[C]** esclarecimento compatível: define o comportamento dos casos de uso sem mudar interface nem regra;
 - **[P]** alteração comportamental proposta, que exige decisão;
@@ -323,6 +323,8 @@ Não há proposta de terceiro `TerminalStatus` nem de conversão de timeout em `
 - reconciliação até `PROMOTED_UNVERIFIED`;
 - nenhuma mudança em `identity`, `model`, `ports` ou `rules`.
 
+**Situação:** implementado localmente em `src/distroless_factory/lifecycle/usecases.py`, com os fakes e os testes registrados no quadro. Os limites acima continuam valendo, e os testes sobre portas em memória não provam o comportamento real de S3, ECR ou do verificador.
+
 **Critérios de aceite:**
 1. Partir do SHA de integração com a CO-02 corrigida.
 2. Escrever só em `src/distroless_factory/lifecycle/usecases.py` (ou num pacote com esse nome), `tests/unit/lifecycle/test_usecases*.py` e os fakes em `tests/unit/lifecycle/`.
@@ -349,7 +351,7 @@ Não há proposta de terceiro `TerminalStatus` nem de conversão de timeout em `
 
 ## 10. Rastreabilidade do KI-02
 
-Cada cenário aparece em um único grupo. "I1" é teste de caso de uso com portas em memória e falhas injetadas. Nenhum cenário está implementado.
+Cada cenário aparece em um único grupo. "I1" é teste de caso de uso com portas em memória e falhas injetadas: os 39 cenários dos grupos I1 têm teste em `tests/unit/lifecycle/test_usecases.py`, conferido por `test_usecases_contract.py`. Os demais grupos não são implementados pelos casos de uso.
 
 - **I1, PlanPromotion:** `LC-01`, `LC-06`, `LC-08`, `LC-20`, `LC-24`, `LC-27`, `LC-28`, `LC-30`, `LC-31`, `LC-41`, `LC-42`, `LC-45`, `LC-46`, `LC-47`, `LC-49`, `G01-02`, `N1`.
 - **I1, ExecutePromotion em DEV:** `LC-10`, `LC-11`, `LC-12`, `LC-18`, `LC-29`, `LC-32`, `LC-34`, `LC-35`, `LC-48`, `A2-05`, `A2-06`, `A2-07`, `A2-11`, `A2-13`, `A2-17`, `N2`, `N3`, `N4`.

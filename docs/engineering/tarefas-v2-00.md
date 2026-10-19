@@ -24,7 +24,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CO-02 | Codex | INTEGRADA (`4269409`, merge `ac55cc4`) | CL-04 |
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 | CL-05A | Claude | PARCIAL: contrato consolidado; o I1 tem escopo próprio, e o contrato completo depende do §6–§8 | CO-02 |
-| CL-05B | Claude | EM ANDAMENTO: só o incremento I1, autorizado pelo owner em 2026-10-19 | CO-02, CL-05A |
+| CL-05B | Claude | ENTREGUE: incremento I1 implementado localmente, sobre portas em memória; o próximo incremento não está autorizado | CO-02, CL-05A |
 
 ---
 
@@ -155,3 +155,4 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
   - este quadro, o README e o §9–§10 da CL-05A, só para o estado.
 - **Interfaces utilizadas (somente leitura):** `lifecycle.identity`, `lifecycle.model`, `lifecycle.ports`, `lifecycle.rules`, `catalog`. Nenhuma porta, modelo ou regra nova.
 - **Aceite:** CL-05A §9, critérios 1 a 9, sobre os 39 cenários do I1 do §10.
+- **Situação:** I1 entregue na branch de integração. 269 testes, 0 skips, em 3.12 e 3.15, com o código da branch e com o pacote instalado fora da raiz. Cada um dos 39 cenários do I1 tem teste próprio no caso de uso do seu grupo; 14 mutações dirigidas do módulo (ordem dos holds, replano, `op_id` usado, contexto, releitura, recibo indeterminado, agregado, ambiguidade, policy desligada, holds conservadores, reparo, erro de porta, sucesso pelo retorno da escrita) são todas detectadas. Fora do I1, e não implementado: execução e cópia HOM, recovery, agregado persistido, leitura de evidência (G2), nova tentativa depois de `FAILED` (P1), `FAILED(HOLDS)` (P2), `FAILED(GATES)` e `FAILED(COPY)` (P3), adoção de stable sem estado, lease, fencing, cutover e qualquer adaptador real.
