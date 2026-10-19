@@ -21,7 +21,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | KI-03 | Kiro | INTEGRADA (`0cb8d90`, merge `c15a0ec`); revisada pelo integrador, falta a revisão do owner | — |
 | CL-03 | Claude | ENTREGUE: CO-01 e KI-01..03 integradas; aguarda o encerramento da V2-00 pelo owner | CO-01, KI-01, CL-02 |
 | KI-04 | Kiro | BLOQUEADA até a revisão de KI-03 pelo owner | KI-03 |
-| CO-02 | Codex | BLOQUEADA: `e1e6027` revisado e não integrado (operação DEV parcial aceita; R1, seleção DEV). Devolvida ao Codex | CL-04 |
+| CO-02 | Codex | EM ANDAMENTO: corrigindo B e R1; `e1e6027` bloqueado e não integrado; contrato estendido (§9) para fechar B | CL-04 |
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 
 ---
@@ -128,6 +128,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 - **Caminhos de escrita:** `src/distroless_factory/lifecycle/rules.py` (ou pacote `lifecycle/rules/`), arquivos novos `tests/unit/lifecycle/test_rules*.py`.
 - **Interfaces utilizadas (somente leitura):** `lifecycle.identity`, `lifecycle.model`, `catalog`. Nunca `lifecycle.ports`.
 - **Aceite:** [`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md) §6, sobre os 43 cenários do §5.
-- **Situação:** BLOQUEADA. `6edef84` foi bloqueado porque a policy recortava a release em DEV. `e1e6027` corrige o escopo da policy, mas também não foi integrado:
+- **Situação:** EM ANDAMENTO no Codex, para corrigir B e R1. `6edef84` foi bloqueado porque a policy recortava a release em DEV. `e1e6027` corrige o escopo da policy, mas também não foi integrado:
   - `execution_units` aceita uma operação DEV `PROMOTE` sobre parte da release, sem exclusão decidida pelas regras, e duas operações assim satisfazem `aggregate_ready`;
   - R1: `evaluate` transforma `UNIT_HELD` ou `WATERMARK_AHEAD` de uma unidade em bloqueio da release, e `select` descarta a release que `evaluate_units` e `execution_units` isolariam. Depois de uma falha isolada (LC-48), o hold descarta também as releases seguintes.
+- **Extensão do contrato para B:** `holds_for`, `states_after_failure` e `next_phase` passam a receber `release` obrigatório, só por nome ([`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md) §9). O Codex corrige B a partir do commit dessa extensão. Nenhuma entrega nova foi liberada.

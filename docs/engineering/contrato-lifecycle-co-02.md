@@ -7,6 +7,7 @@
 | SHA-base | `872d626cb06ba6839dc73084a63c663159d91cf7` (CL-04: `lifecycle/identity.py`, `model.py`, `ports.py`) |
 | Fontes | ADR-0010, ADR-0011 e anexo A.1–A.5 da V1 em `87e59b4`; [`inventario-contratos-v1.md`](inventario-contratos-v1.md); [`catalogo-cenarios-falha.md`](catalogo-cenarios-falha.md) |
 | Regras de trabalho | [`acordo-de-trabalho.md`](acordo-de-trabalho.md) |
+| Extensão | §9, 2026-10-19: `release` obrigatório em `holds_for`, `states_after_failure` e `next_phase` |
 
 ## 1. Como começar
 
@@ -56,16 +57,17 @@ Os estados nunca se misturam:
 
 ## 5. Responsabilidades da CO-02 e cenários do KI-02
 
-A CO-02 implementa decisões puras: recebe modelos e devolve modelos. As assinaturas abaixo são sugestões. Os nomes podem mudar; os tipos de entrada e saída, não.
+A CO-02 implementa decisões puras: recebe modelos e devolve modelos. As assinaturas abaixo são sugestões, exceto as três fixadas no §9. Nas sugestões, os nomes podem mudar; os tipos de entrada e saída, não.
 
 ```python
 evaluate(release, approval, observations, policy, producers, quarantined, now,
          *, requested=None, resume=False) -> EligibilityDecision
 select(decisions) -> tuple[EligibilityDecision, ...]            # um vencedor por produtor; os demais NOT_SELECTED
-holds_for(operation, observation) -> tuple[ArtifactState, ...]  # antes da primeira escrita de registry
+holds_for(operation, observation, *, release) -> tuple[ArtifactState, ...]  # antes da primeira escrita de registry (§9)
 receipt_from_read_back(operation, release, unit, read_back, now) -> TerminalReceipt
 receipt_for_failure(operation, release, unit, phase, detail, now) -> TerminalReceipt
-states_after_failure(operation, observation, detail) -> tuple[ArtifactState, ...]
+states_after_failure(operation, observation, detail, *, release) -> tuple[ArtifactState, ...]  # §9
+next_phase(operation, phase, *, release, confirmed) -> OperationPhase | None                 # §9
 states_after_success(operation, release, observation) -> tuple[ArtifactState, ...]
 recovery_target(unit, environment, receipts, v1_promotions) -> ...  # v1 pelo agregado; v2 por recibo PROMOTED
 ```
@@ -91,6 +93,7 @@ Classificação de cada cenário do KI-02, cada ID uma única vez:
 4. Decisões determinísticas: mesma entrada, mesma saída, com os motivos na ordem de `BlockReason`.
 5. Suíte completa verde em 3.12 e na versão mais nova disponível, com 0 skips e sem dependências novas.
 6. Relatório conforme o §10 do acordo, com SHA final para a integração.
+7. `holds_for`, `states_after_failure` e `next_phase` com as assinaturas e verificações do §9.
 
 ## 7. Fora da CO-02
 
@@ -106,3 +109,44 @@ Classificação de cada cenário do KI-02, cada ID uma única vez:
 1. **Ordem entre produtores (T3, D5):** sem contrato verificável, o watermark de um artefato da V1 não avança com uma release da V2. Isso bloqueia o cutover (V2-03), não a CO-02.
 2. **Layout de chaves com dois produtores:** o A.1 usa só `rid` nas chaves. Se V1 e V2 escreverem no mesmo bucket, o adaptador S3 precisa qualificar o produtor. É decisão do owner antes do modo paralelo isolado.
 3. **`repository_id` real da V2:** precisa ser registrado na policy de produtores aceitos antes do modo sombra.
+
+## 9. Extensão de contexto: `release` nos helpers de transição
+
+| Informação | Valor |
+| --- | --- |
+| Data | 2026-10-19 |
+| Motivo | Fechar B: nenhuma regra aceita uma operação `PROMOTE` sobre parte da release. `holds_for`, `states_after_failure` e `next_phase` não recebiam a release e não tinham como conferir o escopo da operação |
+| Escopo | Só essas três assinaturas. Modelos e portas da CL-04, tipos de retorno e a API das demais funções não mudam |
+
+Assinaturas definitivas:
+
+```python
+def next_phase(operation: Operation, phase: OperationPhase, *,
+               release: Release, confirmed: bool) -> OperationPhase | None: ...
+
+def holds_for(operation: Operation, observation: UnitObservation, *,
+              release: Release) -> tuple[ArtifactState, ...]: ...
+
+def states_after_failure(operation: Operation, observation: UnitObservation, detail: str, *,
+                         release: Release) -> tuple[ArtifactState, ...]: ...
+```
+
+Regras:
+
+1. `release` é obrigatório, só por nome e sem valor padrão. Nenhum `release=None`, fallback, leitura de arquivo ou configuração implícita mantém uma chamada sem contexto.
+2. As três funções aplicam ao par (`operation`, `release`) a mesma verificação de escopo das funções que já recebem a release (`execution_units`, `receipt_from_read_back`, `receipt_for_failure`, `states_after_success`):
+   - `release` é um `Release`, e um erro de porta passado no lugar dele propaga sem mudança;
+   - `operation.release == release.ref`;
+   - `PROMOTE`, em DEV e em HOM: `operation.units == release.units`. O conjunto executável pode ser reduzido pelas regras DEV (`execution_units`), nunca pelo chamador;
+   - HOM, com qualquer ação: `operation.units == release.units`;
+   - `RECOVER` em DEV: continua a restrição atual, de unidades completas contidas em `release.units`. A nova assinatura não autoriza execução de recovery nem muda sua granularidade: `execution_units` continua recusando `RECOVER`, e `recovery_target` continua só validando.
+3. `holds_for` e `states_after_failure` mantêm a verificação atual da observação: a unidade observada pertence à operação, no mesmo ambiente.
+4. `next_phase` mantém a recusa de `COPY` em DEV e a exigência de `confirmed` booleano e confirmado.
+5. Uma violação levanta exceção, como no §4: `TypeError` para tipo errado e `ValueError` para escopo inconsistente. Nunca há resultado parcial.
+6. Os retornos e o conteúdo proposto não mudam: os holds continuam com `pending = operation.release` e `operation = operation.op_id`.
+7. Nenhuma abstração nova de validação, como uma `ValidatedOperation`, entra nesta etapa.
+
+Aceite da extensão, nos três arquivos da CO-02:
+- uma operação `PROMOTE` sobre parte da release é recusada pelas três funções, em DEV e em HOM, como já é pelas funções que recebem a release;
+- uma `release` cuja `ref` difere de `operation.release` é recusada pelas três;
+- uma operação `RECOVER` em DEV sobre unidade completa continua aceita pelas três, com a release correspondente, e continua recusada por `execution_units`.
