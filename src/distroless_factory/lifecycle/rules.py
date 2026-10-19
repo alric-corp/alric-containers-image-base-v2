@@ -310,13 +310,14 @@ def execution_units(operation: Operation, release: Release,
     return tuple(allowed)
 
 
-def next_phase(operation: Operation, phase: OperationPhase, *, confirmed: bool) -> OperationPhase | None:
+def next_phase(operation: Operation, phase: OperationPhase, *,
+               release: Release, confirmed: bool) -> OperationPhase | None:
     """Advance only a confirmed step. False retains the unresolved phase.
 
     A retained phase requires reconciliation before effects may be retried.
     None after EVIDENCE means the step sequence ended, never terminal authority.
     """
-    _typed(operation, Operation)
+    _operation_release(operation, release)
     _typed(phase, OperationPhase)
     _confirmed(confirmed)
     _require(type(confirmed) is bool, 'Step confirmation must be boolean.')
@@ -330,15 +331,19 @@ def next_phase(operation: Operation, phase: OperationPhase, *, confirmed: bool) 
     return phases[index] if index < len(phases) else None
 
 
-def holds_for(operation: Operation, observation: UnitObservation) -> tuple[ArtifactState, ...]:
+def holds_for(operation: Operation, observation: UnitObservation, *,
+              release: Release) -> tuple[ArtifactState, ...]:
     """Propose holds for every unit member before any registry write is allowed."""
+    _operation_release(operation, release)
     _operation_observation(operation, observation)
     hold = Hold(HoldCause.WRITE_IN_PROGRESS, 'Stable write in progress.', operation.release, operation.op_id)
     return tuple(replace(state, hold=hold) for state in observation.states)
 
 
-def states_after_failure(operation: Operation, observation: UnitObservation, detail: str) -> tuple[ArtifactState, ...]:
+def states_after_failure(operation: Operation, observation: UnitObservation, detail: str, *,
+                         release: Release) -> tuple[ArtifactState, ...]:
     """Propose conservative holds, preserving recorded content and watermarks."""
+    _operation_release(operation, release)
     _operation_observation(operation, observation)
     hold = Hold(HoldCause.INCOMPLETE_OPERATION, detail, operation.release, operation.op_id)
     return tuple(replace(state, hold=hold) for state in observation.states)

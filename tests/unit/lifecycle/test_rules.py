@@ -373,7 +373,7 @@ class IsolationRulesTests(RuleCase):
         candidate = release(units=(GO, PY))
         op = operation(candidate)
         observed = observations(candidate)
-        failed_states = states_after_failure(op, observed[1], 'Local write failed.')
+        failed_states = states_after_failure(op, observed[1], 'Local write failed.', release=candidate)
         self.assertTrue(all(state.held for state in failed_states))
         self.assertTrue(all(not state.held for state in observed[0].states))
         updated = (observed[0], replace(observed[1], states=failed_states))
@@ -435,7 +435,7 @@ class IsolationRulesTests(RuleCase):
                                                 (decisions[0], (PY, blocked)), gates(candidate),
                                                 global_gates_passed=True), ())
 
-    def test_promote_rejects_arbitrary_subset_in_every_release_aware_api(self):
+    def test_promote_rejects_arbitrary_subset_in_every_operation_api(self):
         candidate = release(units=(GO, PY))
         for environment in Environment:
             assessed = self.decisions(candidate, environment=environment)
@@ -452,6 +452,9 @@ class IsolationRulesTests(RuleCase):
                     lambda: receipt_for_failure(partial, candidate, unit, OperationPhase.GATES, 'Failed.', NOW),
                     lambda: states_after_success(partial, candidate, observed,
                                                  receipt=receipt, evidence=(event(receipt),)),
+                    lambda: holds_for(partial, observed, release=candidate),
+                    lambda: states_after_failure(partial, observed, 'Failed.', release=candidate),
+                    lambda: next_phase(partial, OperationPhase.HOLDS, release=candidate, confirmed=True),
                 )
                 for index, call in enumerate(calls):
                     with self.subTest(environment=environment, unit=unit, api=index), self.assertRaises(ValueError):
@@ -462,7 +465,7 @@ class IsolationRulesTests(RuleCase):
         before = observations(previous)
         failed_op = operation(previous)
         failed_receipt = self.failure(previous, failed_op, PY)
-        held_python = states_after_failure(failed_op, before[1], failed_receipt.detail)
+        held_python = states_after_failure(failed_op, before[1], failed_receipt.detail, release=previous)
         candidate = release(102, units=(GO, PY))
         fresh = observations(candidate)
         observed = (fresh[0], replace(fresh[1], states=held_python))
@@ -636,11 +639,139 @@ class IsolationRulesTests(RuleCase):
             self.assertIs(caught.exception, error)
 
 
+class TransitionContextTests(RuleCase):
+    def helper_calls(self, op, candidate, observed):
+        return (
+            ('holds_for', lambda: holds_for(op, observed, release=candidate)),
+            ('states_after_failure', lambda: states_after_failure(op, observed, 'Interrupted.', release=candidate)),
+            ('next_phase', lambda: next_phase(op, OperationPhase.HOLDS, release=candidate, confirmed=True)),
+        )
+
+    def test_helpers_accept_complete_single_unit_and_multi_unit_promotions(self):
+        for environment in Environment:
+            for units in ((GO,), (GO, PY)):
+                candidate = release(units=units)
+                op = operation(candidate, environment)
+                for observed in observations(candidate, environment):
+                    for name, call in self.helper_calls(op, candidate, observed):
+                        with self.subTest(environment=environment, units=units, unit=observed.unit, helper=name):
+                            result = call()
+                            if name == 'next_phase':
+                                self.assertEqual(result, OperationPhase.REGISTRY_WRITE)
+                            else:
+                                self.assertIsInstance(result, tuple)
+                                self.assertEqual(tuple(state.artifact for state in result), observed.unit.unit.members)
+                                cause = (HoldCause.WRITE_IN_PROGRESS if name == 'holds_for'
+                                         else HoldCause.INCOMPLETE_OPERATION)
+                                detail = 'Stable write in progress.' if name == 'holds_for' else 'Interrupted.'
+                                for original, proposed in zip(observed.states, result):
+                                    self.assertEqual(proposed, replace(original, hold=Hold(cause, detail,
+                                                                                        candidate.ref, op.op_id)))
+                                self.assertFalse(observed.held)
+
+    def test_helpers_reject_context_with_different_release_identity(self):
+        candidate = release(units=(GO, PY))
+        op = operation(candidate)
+        for incompatible in (release(101, units=candidate.units),
+                             release(units=candidate.units, producer=OTHER)):
+            for name, call in self.helper_calls(op, incompatible, observations(candidate)[0]):
+                with self.subTest(context=incompatible.ref, helper=name), self.assertRaises(ValueError):
+                    call()
+
+    def test_helpers_require_release_by_keyword_without_a_default(self):
+        candidate = release()
+        op, observed = operation(candidate), observations(candidate)[0]
+        calls = (
+            lambda: holds_for(op, observed),
+            lambda: states_after_failure(op, observed, 'Interrupted.'),
+            lambda: next_phase(op, OperationPhase.HOLDS, confirmed=True),
+            lambda: holds_for(op, observed, candidate),
+            lambda: states_after_failure(op, observed, 'Interrupted.', candidate),
+            lambda: next_phase(op, OperationPhase.HOLDS, candidate, confirmed=True),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index), self.assertRaises(TypeError):
+                call()
+
+    def test_helpers_refuse_none_wrong_context_types_and_propagate_port_errors(self):
+        candidate = release()
+        op, observed = operation(candidate), observations(candidate)[0]
+        for invalid in (None, candidate.ref, 'r100-a1'):
+            for name, call in self.helper_calls(op, invalid, observed):
+                with self.subTest(context=invalid, helper=name), self.assertRaises(TypeError):
+                    call()
+        for error in (AccessDenied('Denied.'), Indeterminate('Unknown release.'),
+                      RecordConflict('Conflicting record.'), RecordIntegrityError('Invalid release.')):
+            for name, call in self.helper_calls(op, error, observed):
+                with self.subTest(error=error, helper=name), self.assertRaises(type(error)) as caught:
+                    call()
+                self.assertIs(caught.exception, error)
+
+    def test_dev_recovery_helpers_validate_complete_subsets_without_granting_execution(self):
+        candidate = release(units=(GO, PY))
+        for unit, observed in zip(candidate.units, observations(candidate)):
+            op = operation(candidate, recovery=True, units=(unit,))
+            for name, call in self.helper_calls(op, candidate, observed):
+                with self.subTest(unit=unit, helper=name):
+                    result = call()
+                    if name == 'next_phase':
+                        self.assertEqual(result, OperationPhase.REGISTRY_WRITE)
+                    else:
+                        self.assertTrue(all(state.hold.pending == candidate.ref
+                                            and state.hold.operation == op.op_id for state in result))
+            with self.assertRaises(ValueError):
+                execution_units(op, candidate, self.decisions(candidate), gates(candidate), global_gates_passed=True)
+
+    def test_hom_recovery_helpers_still_reject_partial_scope(self):
+        candidate = release(units=(GO, PY))
+        for unit, observed in zip(candidate.units, observations(candidate, Environment.HOM)):
+            op = operation(candidate, Environment.HOM, recovery=True, units=(unit,))
+            for name, call in self.helper_calls(op, candidate, observed):
+                with self.subTest(unit=unit, helper=name), self.assertRaises(ValueError):
+                    call()
+
+    def test_dev_recovery_helpers_reject_units_outside_release(self):
+        candidate = release()
+        op = operation(candidate, recovery=True, units=(PY,))
+        observed = observations(release(units=(GO, PY)))[1]
+        for name, call in self.helper_calls(op, candidate, observed):
+            with self.subTest(helper=name), self.assertRaises(ValueError):
+                call()
+
+    def test_hold_helpers_preserve_observation_scope_and_environment_checks(self):
+        candidate = release()
+        op = operation(candidate)
+        for observed in (observations(candidate, Environment.HOM)[0],
+                         observations(release(units=(GO, PY)))[1]):
+            for name, call in self.helper_calls(op, candidate, observed)[:2]:
+                with self.subTest(observed=observed, helper=name), self.assertRaises(ValueError):
+                    call()
+
+    def test_next_phase_preserves_copy_and_confirmation_checks_after_context_validation(self):
+        candidate = release(units=(GO, PY))
+        op = operation(candidate)
+        with self.assertRaises(ValueError):
+            next_phase(op, OperationPhase.COPY, release=candidate, confirmed=True)
+        for unconfirmed in (None, 0, 1, 'true'):
+            with self.subTest(confirmed=unconfirmed), self.assertRaises(ValueError):
+                next_phase(op, OperationPhase.HOLDS, release=candidate, confirmed=unconfirmed)
+        self.assertEqual(next_phase(op, OperationPhase.HOLDS, release=candidate, confirmed=False),
+                         OperationPhase.HOLDS)
+        error = Indeterminate('Hold confirmation unknown.')
+        with self.assertRaises(Indeterminate) as caught:
+            next_phase(op, OperationPhase.HOLDS, release=candidate, confirmed=error)
+        self.assertIs(caught.exception, error)
+        for unit in candidate.units:
+            with self.subTest(unit=unit), self.assertRaises(ValueError):
+                next_phase(operation(candidate, units=(unit,)), OperationPhase.HOLDS,
+                           release=candidate, confirmed=False)
+
+
 class TransitionRulesTests(RuleCase):
     def test_lc_10_second_tag_failure_holds_both_without_success(self):
         candidate = release()
         observed = observations(candidate)[0]
-        proposed = states_after_failure(operation(candidate), observed, 'Second tag failed.')
+        proposed = states_after_failure(operation(candidate), observed, 'Second tag failed.', release=candidate)
         self.assertEqual(tuple(state.artifact for state in proposed), GO.unit.members)
         self.assertTrue(all(state.hold.cause is HoldCause.INCOMPLETE_OPERATION for state in proposed))
         self.assertEqual(self.failure(candidate).status, TerminalStatus.FAILED)
@@ -648,12 +779,12 @@ class TransitionRulesTests(RuleCase):
     def test_lc_11_holds_cover_every_member_before_registry_phase(self):
         candidate = release()
         observed = observations(candidate)[0]
-        proposed = holds_for(operation(candidate), observed)
+        proposed = holds_for(operation(candidate), observed, release=candidate)
         self.assertEqual(len(proposed), 2)
         self.assertTrue(all(state.hold.cause is HoldCause.WRITE_IN_PROGRESS for state in proposed))
-        self.assertEqual(next_phase(operation(candidate), OperationPhase.HOLDS, confirmed=False),
+        self.assertEqual(next_phase(operation(candidate), OperationPhase.HOLDS, release=candidate, confirmed=False),
                          OperationPhase.HOLDS)
-        self.assertEqual(next_phase(operation(candidate), OperationPhase.HOLDS, confirmed=True),
+        self.assertEqual(next_phase(operation(candidate), OperationPhase.HOLDS, release=candidate, confirmed=True),
                          OperationPhase.REGISTRY_WRITE)
         self.assertFalse(observed.held)
 
@@ -680,7 +811,8 @@ class TransitionRulesTests(RuleCase):
         with self.assertRaises(Indeterminate) as caught:
             receipt_from_read_back(operation(candidate), candidate, GO, error, NOW)
         self.assertIs(caught.exception, error)
-        states = states_after_failure(operation(candidate), observations(candidate)[0], 'Read-back unknown.')
+        states = states_after_failure(operation(candidate), observations(candidate)[0], 'Read-back unknown.',
+                                      release=candidate)
         self.assertTrue(all(state.held for state in states))
 
     def test_lc_33_first_member_written_interruption_never_creates_partial_success(self):
@@ -689,13 +821,15 @@ class TransitionRulesTests(RuleCase):
                    StableObservation(Environment.DEV, GO.unit.members[1], None))
         with self.assertRaises(ValueError):
             receipt_from_read_back(operation(candidate), candidate, GO, partial, NOW)
-        self.assertTrue(all(state.held for state in holds_for(operation(candidate), observations(candidate)[0])))
+        self.assertTrue(all(state.held for state in holds_for(operation(candidate), observations(candidate)[0],
+                                                             release=candidate)))
 
     def test_lc_34_metadata_failure_reholds_pair_without_rewriting_terminal(self):
         candidate = release()
         op = operation(candidate)
         receipt = self.promoted(candidate)
-        states = states_after_failure(op, observations(candidate, confirmed=True)[0], 'State write failed.')
+        states = states_after_failure(op, observations(candidate, confirmed=True)[0], 'State write failed.',
+                                      release=candidate)
         self.assertTrue(all(state.held for state in states))
         self.assertEqual(receipt.status, TerminalStatus.PROMOTED)
         with self.assertRaises(ValueError):
@@ -722,11 +856,11 @@ class TransitionRulesTests(RuleCase):
     def test_a2_05_second_hold_unconfirmed_never_advances_to_registry(self):
         candidate = release()
         op = operation(candidate)
-        proposed = holds_for(op, observations(candidate)[0])
+        proposed = holds_for(op, observations(candidate)[0], release=candidate)
         self.assertEqual(len(proposed), 2)
-        self.assertEqual(next_phase(op, OperationPhase.HOLDS, confirmed=False), OperationPhase.HOLDS)
+        self.assertEqual(next_phase(op, OperationPhase.HOLDS, release=candidate, confirmed=False), OperationPhase.HOLDS)
         with self.assertRaises(Indeterminate):
-            next_phase(op, OperationPhase.HOLDS, confirmed=Indeterminate('Second hold unknown.'))
+            next_phase(op, OperationPhase.HOLDS, release=candidate, confirmed=Indeterminate('Second hold unknown.'))
 
     def test_a2_06_failure_after_first_registry_write_is_failed_for_whole_pair(self):
         candidate = release()
@@ -734,7 +868,7 @@ class TransitionRulesTests(RuleCase):
         self.assertEqual(receipt.failed_phase, OperationPhase.REGISTRY_WRITE)
         self.assertEqual(receipt.digests, ())
         self.assertTrue(all(state.held for state in states_after_failure(
-            operation(candidate), observations(candidate)[0], receipt.detail)))
+            operation(candidate), observations(candidate)[0], receipt.detail, release=candidate)))
 
     def test_a2_07_absent_member_readback_never_confirms_candidate(self):
         candidate = release()
@@ -753,7 +887,8 @@ class TransitionRulesTests(RuleCase):
             states_after_success(op, candidate, observed, receipt=Indeterminate('Lost response.'), evidence=())
         with self.assertRaises(ValueError):
             receipt_for_failure(op, candidate, GO, OperationPhase.RECEIPT, 'Receipt unknown.', NOW)
-        self.assertTrue(all(state.held for state in states_after_failure(op, observed, 'Reconcile receipt.')))
+        self.assertTrue(all(state.held for state in states_after_failure(op, observed, 'Reconcile receipt.',
+                                                                       release=candidate)))
 
     def test_a2_09_internal_retry_preserves_terminal_content_and_timestamp(self):
         candidate = release()
@@ -765,7 +900,8 @@ class TransitionRulesTests(RuleCase):
         failed = self.failure(candidate)
         self.assertEqual(receipt_for_failure(op, candidate, GO, failed.failed_phase, failed.detail,
                                              NOW + timedelta(hours=1), existing=failed), failed)
-        self.assertEqual(holds_for(op, observations(candidate)[0]), holds_for(op, observations(candidate)[0]))
+        self.assertEqual(holds_for(op, observations(candidate)[0], release=candidate),
+                         holds_for(op, observations(candidate)[0], release=candidate))
 
     def test_a2_20_failed_is_never_reopened_by_same_op_or_promote_rerun(self):
         candidate = release()
@@ -806,14 +942,14 @@ class TransitionRulesTests(RuleCase):
         for environment in Environment:
             op = operation(candidate, environment)
             phases = [OperationPhase.GATES]
-            while (phase := next_phase(op, phases[-1], confirmed=True)) is not None:
+            while (phase := next_phase(op, phases[-1], release=candidate, confirmed=True)) is not None:
                 phases.append(phase)
             expected = ['GATES', 'HOLDS', 'REGISTRY_WRITE', 'READ_BACK', 'RECEIPT', 'EVIDENCE']
             if environment is Environment.HOM:
                 expected.insert(1, 'COPY')
             self.assertEqual([item.value for item in phases], expected)
             with self.assertRaises(Indeterminate):
-                next_phase(op, OperationPhase.RECEIPT, confirmed=Indeterminate('Unknown receipt.'))
+                next_phase(op, OperationPhase.RECEIPT, release=candidate, confirmed=Indeterminate('Unknown receipt.'))
 
 
 class RecoveryRulesTests(RuleCase):
