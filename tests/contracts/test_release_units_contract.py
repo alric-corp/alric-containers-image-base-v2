@@ -2,9 +2,10 @@
 
 Oracle fixtures recorded from ``release_units()`` @ 87e59b4 (see
 ``tests/fixtures/v1/release-units/PROVENANCE.json``). The V2 domain
-(``distroless_factory.catalog.units``) is delivered in parallel by CO-01; until
-it is importable these tests skip, and ONLY for that reason (CL-03 removes the
-skip at integration).
+(``distroless_factory.catalog.units``) is delivered in parallel by CO-01. These
+tests skip ONLY while that module is genuinely absent (not yet integrated); a
+module that exists but fails to import is a defect and propagates as an error,
+never a silent skip. CL-03 removes the skip at integration.
 """
 import importlib
 import json
@@ -15,10 +16,33 @@ from distroless_factory.catalog.model import IssueCode, SelectionError
 
 FIXTURES = Path(__file__).resolve().parents[1] / 'fixtures' / 'v1' / 'release-units'
 
-try:
-    units = importlib.import_module('distroless_factory.catalog.units')
-except ImportError:
-    units = None
+_TARGET = 'distroless_factory.catalog.units'
+
+
+def _import_target():
+    """Import the V2 units module, distinguishing 'not yet integrated' from a
+    real internal failure.
+
+    A skip is legitimate ONLY when ``distroless_factory.catalog.units`` itself
+    is absent (CO-01 not yet integrated). Any other import failure -- a broken
+    submodule the target tries to import, a syntax/attribute error surfaced as
+    ImportError, or a ModuleNotFoundError naming a *different* module -- is a
+    genuine defect and MUST propagate so the test fails loudly instead of
+    masking it as a silent skip (§8). Returns None only for true absence.
+    """
+    try:
+        return importlib.import_module(_TARGET)
+    except ModuleNotFoundError as exc:
+        # Only the absence of the target module (or its parent package chain)
+        # counts as 'not integrated'. A ModuleNotFoundError raised from *inside*
+        # the target, naming some other module, is an internal error -> re-raise.
+        missing = exc.name or ''
+        if missing == _TARGET or _TARGET.startswith(missing + '.'):
+            return None
+        raise
+
+
+units = _import_target()
 
 _HAVE_UNITS = units is not None
 _REASON = 'distroless_factory.catalog.units not yet integrated (CO-01)'
