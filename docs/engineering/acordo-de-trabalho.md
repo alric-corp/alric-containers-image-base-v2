@@ -24,10 +24,10 @@ Cada caminho tem um único responsável, declarado na tarefa. Os **arquivos cent
 
 - `pyproject.toml`, `.gitignore`, `README.md`;
 - `src/distroless_factory/__init__.py`, `__main__.py`, `cli.py`;
-- contratos compartilhados: `src/distroless_factory/*/model.py` e `src/distroless_factory/*/__init__.py`;
+- contratos compartilhados: `src/distroless_factory/*/model.py`, `*/identity.py`, `*/ports.py` e `*/__init__.py`;
 - `tests/__init__.py` e os `__init__.py` de `tests/unit/` e subpastas;
 - `tests/architecture/**`;
-- `docs/engineering/acordo-de-trabalho.md`, `docs/engineering/tarefas-*.md`, `docs/engineering/inventario-contratos-v1.md`.
+- `docs/engineering/acordo-de-trabalho.md`, `tarefas-*.md`, `inventario-contratos-v1.md` e `contrato-*.md`.
 
 Quando uma tarefa exige mudar arquivo de outro responsável, o agente não o modifica. Ele registra a mudança necessária e a justificativa, e pede ao responsável que a faça ou ao owner que redefina o escopo.
 

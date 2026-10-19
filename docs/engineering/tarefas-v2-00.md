@@ -21,8 +21,8 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | KI-03 | Kiro | INTEGRADA (`0cb8d90`, merge `c15a0ec`); revisada pelo integrador, falta a revisão do owner | — |
 | CL-03 | Claude | ENTREGUE: CO-01 e KI-01..03 integradas; aguarda o encerramento da V2-00 pelo owner | CO-01, KI-01, CL-02 |
 | KI-04 | Kiro | BLOQUEADA até a revisão de KI-03 pelo owner | KI-03 |
-| CO-02 | Codex | BLOQUEADA até tipos e portas de lifecycle num SHA comum (V2-01) | CL-04 |
-| CL-04 | Claude | BLOQUEADA até CL-03 (V2-01) | CL-03 |
+| CO-02 | Codex | PRONTA (SHA-base `872d626`) | CL-04 |
+| CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 
 ---
 
@@ -114,10 +114,17 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 - **Situação:** integração incremental. CO-01 integrada por merge local (`ad945be`) após revisão dirigida; a CO-01 concorda com a `release_units()` real da V1 em `87e59b4` nos 65.536 subconjuntos. Suíte, CLI e instalação não editável verificadas com o domínio real.
 - **KI-01..03:** `0cb8d90` integrado por merge local (`c15a0ec`) após revisão dirigida. 72 testes, 0 skips, em 3.12 e 3.15, editável e instalado fora da raiz; os 8 testes de contrato antes em skip rodam contra o `catalog.units` real.
 
-## CL-04 — Tipos e portas de lifecycle (V2-01)
+## CL-04 — Contratos do lifecycle por release unit (V2-01)
 
-**BLOQUEADA** até CL-03. Identidades (`release_id`, build tag, `op_id`, produtores aceitos) e portas (`ReleaseRecords`, `ImageRegistry`, `Clock`) como `typing.Protocol`, publicadas num SHA comum antes de CO-02.
+- **Responsável:** Claude. **SHA-base:** `446dba3`. **Branch e diretório:** `v2-00/claude-foundation`, `claude-foundation/`.
+- **Caminhos de escrita:** `src/distroless_factory/lifecycle/{__init__,identity,model,ports}.py`, `tests/unit/lifecycle/`, `tests/architecture/`, `docs/engineering/contrato-lifecycle-co-02.md`.
+- **Interfaces publicadas:** identidades, modelos e portas listados em [`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md) §2.
+- **Aceite:** identidades validadas e disjuntas; modelos imutáveis com invariantes; portas com ausência, acesso negado, conflito e indeterminação distintos; domínio sem relógio nem efeitos no import; `rules` sem acesso às portas; V2-00 verde com 0 skips.
+- **Situação:** INTEGRADA em `872d626`.
 
-## CO-02 — Lifecycle/rules
+## CO-02 — Regras do lifecycle por release unit
 
-**BLOQUEADA** até CL-04.
+- **Responsável:** Codex. **SHA-base:** `872d626cb06ba6839dc73084a63c663159d91cf7`. **Branch e diretório:** `v2-01/codex-lifecycle-rules` (nova, criada pelo Codex a partir do SHA-base), worktree `codex-domain/`.
+- **Caminhos de escrita:** `src/distroless_factory/lifecycle/rules.py` (ou pacote `lifecycle/rules/`), arquivos novos `tests/unit/lifecycle/test_rules*.py`.
+- **Interfaces utilizadas (somente leitura):** `lifecycle.identity`, `lifecycle.model`, `catalog`. Nunca `lifecycle.ports`.
+- **Aceite:** [`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md) §6, sobre os 43 cenários do §5.
