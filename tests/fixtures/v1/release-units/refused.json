@@ -1,0 +1,140 @@
+{
+  "cases": [
+    {
+      "id": "empty",
+      "note": "empty selection",
+      "selection": [],
+      "v1": {
+        "message": "release must contain distinct catalog frameworks",
+        "raises": "ValueError"
+      },
+      "v2_issue_codes": [
+        "EMPTY_SELECTION"
+      ]
+    },
+    {
+      "id": "unknown-name",
+      "note": "name outside catalog",
+      "selection": [
+        "go1-26",
+        "go1-26-dev",
+        "rust1-80"
+      ],
+      "v1": {
+        "message": "release must contain distinct catalog frameworks",
+        "raises": "ValueError"
+      },
+      "v2_issue_codes": [
+        "UNKNOWN_NAME"
+      ]
+    },
+    {
+      "id": "duplicate-name",
+      "note": "repeated name",
+      "selection": [
+        "go1-26",
+        "go1-26",
+        "go1-26-dev"
+      ],
+      "v1": {
+        "message": "release must contain distinct catalog frameworks",
+        "raises": "ValueError"
+      },
+      "v2_issue_codes": [
+        "DUPLICATE_NAME"
+      ]
+    },
+    {
+      "id": "incomplete-runtime-only",
+      "note": "runtime without its -dev companion",
+      "selection": [
+        "go1-26"
+      ],
+      "v1": {
+        "message": "release requires a complete consumer runtime/dev pair",
+        "raises": "ValueError"
+      },
+      "v2_issue_codes": [
+        "INCOMPLETE_UNIT"
+      ]
+    },
+    {
+      "id": "incomplete-dev-only",
+      "note": "dev companion without its runtime",
+      "selection": [
+        "go1-26-dev"
+      ],
+      "v1": {
+        "message": "release requires a complete consumer runtime/dev pair",
+        "raises": "ValueError"
+      },
+      "v2_issue_codes": [
+        "INCOMPLETE_UNIT"
+      ]
+    },
+    {
+      "id": "incomplete-mixed",
+      "note": "two runtimes, both missing their dev",
+      "selection": [
+        "go1-26",
+        "java21"
+      ],
+      "v1": {
+        "message": "release requires a complete consumer runtime/dev pair",
+        "raises": "ValueError"
+      },
+      "v2_issue_codes": [
+        "INCOMPLETE_UNIT"
+      ]
+    },
+    {
+      "id": "singleton-plus-incomplete",
+      "note": "valid singleton + an incomplete pair",
+      "selection": [
+        "python3-13",
+        "nodejs22"
+      ],
+      "v1": {
+        "message": "release requires a complete consumer runtime/dev pair",
+        "raises": "ValueError"
+      },
+      "v2_issue_codes": [
+        "INCOMPLETE_UNIT"
+      ]
+    }
+  ],
+  "description": "Refused selections: V1 behavior + expected V2 IssueCode mapping.",
+  "invalid_types": [
+    {
+      "id": "type-str",
+      "note": "str is not a sequence of names",
+      "selection": "go1-26"
+    },
+    {
+      "id": "type-bytes",
+      "note": "bytes is not a sequence of names",
+      "selection_repr": "b'go1-26'"
+    },
+    {
+      "id": "type-none",
+      "note": "non-sequence",
+      "selection_repr": "None"
+    },
+    {
+      "id": "type-int-member",
+      "note": "non-str member",
+      "selection": [
+        "go1-26",
+        123
+      ]
+    },
+    {
+      "id": "type-empty-str-member",
+      "note": "empty-str member",
+      "selection": [
+        "go1-26",
+        ""
+      ]
+    }
+  ]
+}

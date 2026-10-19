@@ -1,0 +1,101 @@
+{
+  "catalog": [
+    "dotnet10",
+    "dotnet10-dev",
+    "go1-25",
+    "go1-25-dev",
+    "go1-26",
+    "go1-26-dev",
+    "java21",
+    "java21-dev",
+    "java25",
+    "java25-dev",
+    "nodejs22",
+    "nodejs22-dev",
+    "nodejs24",
+    "nodejs24-dev",
+    "python3-13",
+    "python3-14"
+  ],
+  "units": [
+    {
+      "dev": "dotnet10-dev",
+      "members": [
+        "dotnet10",
+        "dotnet10-dev"
+      ],
+      "runtime": "dotnet10",
+      "unit_id": "dotnet10"
+    },
+    {
+      "dev": "go1-25-dev",
+      "members": [
+        "go1-25",
+        "go1-25-dev"
+      ],
+      "runtime": "go1-25",
+      "unit_id": "go1-25"
+    },
+    {
+      "dev": "go1-26-dev",
+      "members": [
+        "go1-26",
+        "go1-26-dev"
+      ],
+      "runtime": "go1-26",
+      "unit_id": "go1-26"
+    },
+    {
+      "dev": "java21-dev",
+      "members": [
+        "java21",
+        "java21-dev"
+      ],
+      "runtime": "java21",
+      "unit_id": "java21"
+    },
+    {
+      "dev": "java25-dev",
+      "members": [
+        "java25",
+        "java25-dev"
+      ],
+      "runtime": "java25",
+      "unit_id": "java25"
+    },
+    {
+      "dev": "nodejs22-dev",
+      "members": [
+        "nodejs22",
+        "nodejs22-dev"
+      ],
+      "runtime": "nodejs22",
+      "unit_id": "nodejs22"
+    },
+    {
+      "dev": "nodejs24-dev",
+      "members": [
+        "nodejs24",
+        "nodejs24-dev"
+      ],
+      "runtime": "nodejs24",
+      "unit_id": "nodejs24"
+    },
+    {
+      "dev": null,
+      "members": [
+        "python3-13"
+      ],
+      "runtime": "python3-13",
+      "unit_id": "python3-13"
+    },
+    {
+      "dev": null,
+      "members": [
+        "python3-14"
+      ],
+      "runtime": "python3-14",
+      "unit_id": "python3-14"
+    }
+  ]
+}

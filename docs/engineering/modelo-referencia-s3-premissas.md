@@ -1,0 +1,107 @@
+# Revisão das premissas do modelo de referência S3 (KI-03)
+
+| Informação | Valor |
+| --- | --- |
+| Tarefa | KI-03 (quadro V2-00) — revisão de premissas; **nenhum transplante** |
+| Fonte V1 | `tests/unit/pipeline/release/s3_reference_model.py` @ `87e59b4f2b5a5a55fa3d23da1cfcd76ab516ee0f` (lida só por objetos Git) |
+| Documentação AWS | S3 User Guide (conditional writes, versionamento, delete markers, ListObjectsV2, metadados) |
+| Regra | Nenhuma sondagem por escrita. Um PUT condicional também é escrita; nada foi executado contra a AWS nesta tarefa |
+
+O modelo de referência (`FakeBucket` + `ReferenceTransport`) é **test-only**: não há
+SDK, endpoint nem credencial, e o código de produção nunca o importa. Ele declara
+os resultados de servidor que importam ao HGC-04 e a *conformidade* que um adaptador
+futuro, aprovado à parte, precisaria cumprir. Esta revisão confronta cada premissa
+modelada com o comportamento documentado pela AWS, emite um veredito
+(**confirmado** / **divergente** / **não verificado**) e registra o que o
+transplante (KI-04, bloqueado) precisará mudar.
+
+> Vereditos "não verificado" marcam pontos que a documentação pública da AWS não
+> fixa de forma inequívoca **e** que esta tarefa não pode resolver sem uma leitura
+> hospedada (proibida nesta rodada) ou uma escrita de sondagem (proibida sempre).
+> Registrados como pendência, não como fato.
+
+## 1. PutObject + `If-None-Match: *` — create-once
+
+- **Linha V1:** `put_object(...)` levanta `S3Error(412, 'PreconditionFailed')` quando há versão corrente não-delete-marker e `if_none_match` está presente; `ReferenceTransport.put_if_absent` mapeia 412 → `PreconditionFailed`, 409 → `TransportError` (retryável, "lost race with a delete"), `OSError` → `WriteResponseLost`.
+- **AWS documenta:** escrita condicional com o header `If-None-Match: *` só cria o objeto quando a key não existe; caso exista, falha com **412 Precondition Failed**. Escritas condicionais concorrentes para a mesma key podem retornar **409 (ConditionalRequestConflict)**, e o primeiro a concluir vence. ([conditional-writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html))
+- **Veredito:** **confirmado** para 412 e para a semântica "primeiro a concluir vence". O mapeamento 409 → retryável é **confirmado** como classe de erro; o *código* exato (`ConditionalRequestConflict`) é da doc AWS, enquanto o modelo o produz apenas como consequência de um delete concorrente (ramo `409`), o que é uma simplificação.
+- **Transplante precisa:** o adaptador real deve distinguir 409-por-conflito-de-escrita-condicional (duas escritas simultâneas) de 409-por-delete-concorrente; o modelo funde ambos em "retryável". Deve também exigir `s3:PutObject` e, se o bucket impõe `If-None-Match` por policy, tratar o 403 de policy como erro de configuração, não de corrida.
+
+## 2. PutObject sobre um delete marker corrente
+
+- **Linha V1:** `if if_none_match and versions and not versions[-1]['delete_marker']: raise 412` — ou seja, quando a versão corrente **é** um delete marker, a escrita condicional **tem sucesso**.
+- **AWS documenta:** com o versionamento ligado, um DELETE sem versionId insere um **delete marker** que vira a versão corrente; a key deixa de "existir" para uma leitura simples. A escrita condicional `If-None-Match: *` considera a ausência de objeto corrente. ([DeleteMarker](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html))
+- **Veredito:** **não verificado** com precisão. A doc pública afirma que o delete marker torna a key "ausente" para GET, mas **não** declara em texto explícito que `If-None-Match: *` passa a ter sucesso sobre um delete marker corrente. É plausível e consistente, mas é exatamente o tipo de detalhe que só uma leitura hospedada (estado de versão) ou um teste controlado confirmaria — ambos fora desta rodada.
+- **Transplante precisa:** marcar esta premissa como a verificar contra o endpoint real antes de depender dela para recovery (um create-once que "revive" sobre delete marker muda a semântica de custódia). Até lá, o adaptador não deve assumir sucesso sobre delete marker.
+
+## 3. GetObject — 404 vs 403
+
+- **Linha V1:** `get_object` levanta `404 NoSuchKey` quando há `list_permission`, senão `403 AccessDenied`; `ReferenceTransport.get` trata `NoSuchKey`/`NoSuchVersion` como `MissingObject` e **403 nunca como ausência**.
+- **AWS documenta:** GET a uma key inexistente retorna **404** somente quando o chamador tem `s3:ListBucket`; sem essa permissão, S3 retorna **403** para não revelar a existência. ([GetObject — Permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html))
+- **Veredito:** **confirmado**. A invariante "403 nunca é ausência" é crítica e está correta: tratar 403 como "sem objeto" seria fail-open.
+- **Transplante precisa:** preservar a invariante tal qual; o adaptador deve exigir `s3:ListBucket` nos prefixos lidos para poder distinguir ausência real, ou tratar 403 como erro duro.
+
+## 4. GetObject por versionId que é delete marker → 405
+
+- **Linha V1:** ao pedir um `version_id` cuja entrada é delete marker, `get_object` levanta `405 MethodNotAllowed`; o transporte trata como `TransportError` (não ausência).
+- **AWS documenta:** um GET endereçando a versão que é um delete marker retorna **405 Method Not Allowed** (com `x-amz-delete-marker: true`). ([DeleteMarker — behavior](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html))
+- **Veredito:** **confirmado**.
+- **Transplante precisa:** nada a mudar; apenas garantir que 405 não seja reclassificado como ausência.
+
+## 5. Versionamento suspenso/ausente → versão `null`
+
+- **Linha V1:** com `versioning != 'Enabled'`, o version id é `'null'` e o slot `null` é **substituído** (não versionado); `_pinned()` recusa `'null'` como id que não fixa conteúdo (`TransportError`).
+- **AWS documenta:** em bucket não-versionado ou com versionamento suspenso, os objetos recebem o version ID `null`, e um novo PUT na mesma key **sobrescreve** a versão `null`. Só com versionamento **Enabled** cada PUT gera um version ID imutável. ([Versioning](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html), [suspended versioning](https://docs.aws.amazon.com/AmazonS3/latest/userguide/VersioningSuspendedBehavior.html))
+- **Veredito:** **confirmado**. A premissa "`null` nunca fixa conteúdo" está correta e é a base do `_pinned()`.
+- **Transplante precisa:** o adaptador deve **exigir** versionamento `Enabled` no bucket de custódia e falhar fechado se receber `null`; a policy de bucket (`ImmutableReleaseRecords`, inventário §2) já impõe `If-None-Match`, mas o versionamento `Enabled` é premissa adicional a verificar na validação do destino.
+
+## 6. Metadados de usuário — chaves minúsculas, US-ASCII, 2 KB
+
+- **Linha V1:** `put_object` armazena as chaves de metadados em minúsculas; `put_if_absent` recusa (`TransportError`) metadados com chave não-minúscula, valor não-ASCII/não-imprimível, ou soma de bytes > `METADATA_BYTES` (2048).
+- **AWS documenta:** metadados de usuário são retornados com as chaves em **minúsculas**; o tamanho total dos metadados de usuário é limitado a **2 KB**; valores devem ser US-ASCII para round-trip previsível. ([UserMetadata](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html#UserMetadata))
+- **Veredito:** **confirmado** para minúsculas e para o limite de 2 KB. O requisito "US-ASCII" é tratado pela AWS como recomendação de interoperabilidade (não-ASCII pode não fazer round-trip); o modelo o eleva a regra dura, o que é mais conservador — **confirmado como escolha conservadora**, não como obrigação literal da AWS.
+- **Transplante precisa:** manter a validação conservadora; documentar que o 2 KB é o teto de metadados **de usuário** (não inclui metadados de sistema).
+
+## 7. ListObjectsV2 — paginação de 1.000 keys
+
+- **Linha V1:** `list_objects_v2` devolve no máximo `page_size` (default 1000) keys por página com `IsTruncated` + token; `ReferenceTransport.keys` pagina até `max_keys` (4096) e levanta `TransportError` se exceder o limite (nunca devolve listagem parcial silenciosa).
+- **AWS documenta:** ListObjectsV2 retorna **até 1.000 keys** por resposta, com `IsTruncated` e `NextContinuationToken` para as páginas seguintes. ([ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html))
+- **Veredito:** **confirmado**. O comportamento "não devolver listagem parcial como se fosse completa" é uma invariante do transporte, não da AWS, e está correta.
+- **Transplante precisa:** manter o bound e o erro explícito; o `max_keys=4096` é uma escolha do transporte (custódia pequena) — na V2 deve ser dimensionado ao prefixo real ou substituído por paginação completa.
+
+## 8. Fencing de posse (lease) — fora do modelo
+
+- **Linha V1:** o modelo **não** modela lease/fencing; `ReferenceTransport` só oferece `put_if_absent` (create-once), `get` e `keys`. O inventário §2 e o anexo A.4 do ADR-0011 registram que `leases/<unit_id>.json` **não existe** e que `Store.put` não tem `If-Match`.
+- **AWS documenta:** S3 oferece escrita condicional por **`If-Match`/`If-None-Match` sobre ETag do objeto**, não um primitivo de posse de geração. CAS no objeto `state/<fw>.json` valida o ETag daquele objeto, não a posse de um lease (objeto distinto) — ponto já marcado **CORRIGIDO/OPEN** no A.2[8].
+- **Veredito:** **divergente** em relação a qualquer expectativa de fencing nativo: a AWS não fornece fencing de posse; só CAS por objeto.
+- **Transplante precisa:** KI-04 **não** pode introduzir lease/fencing; o fencing efetivo permanece **OPEN** (ADR-0011 A.4). O transplante do modelo deve preservar essa lacuna explicitamente, não mascará-la com um CAS por objeto que não garante posse.
+
+## 9. ECR `put-image` em voo — fora do modelo S3
+
+- **Linha V1:** o modelo S3 não cobre ECR. O A.2[9] e o inventário §4 registram que `aws ecr put-image` não tem CAS/If-Match; só a serialização global protege a escrita de `stable` em voo.
+- **Veredito:** **confirmado** como lacuna conhecida (não é premissa do modelo S3; é fronteira adjacente).
+- **Transplante precisa:** nenhuma ação no modelo S3; registrado aqui para que KI-04 não presuma simetria entre S3 (create-once disponível) e ECR (sem fencing).
+
+## Resumo dos vereditos
+
+| # | Premissa | Veredito |
+| --- | --- | --- |
+| 1 | PutObject + `If-None-Match` → 412/409, primeiro vence | confirmado (409 simplificado) |
+| 2 | PUT condicional sobre delete marker tem sucesso | **não verificado** |
+| 3 | GET 404 só com ListBucket, senão 403; 403 ≠ ausência | confirmado |
+| 4 | GET de versionId delete marker → 405 | confirmado |
+| 5 | Versionamento suspenso → `null`, substituível; `null` não fixa | confirmado |
+| 6 | Metadados minúsculos, US-ASCII, 2 KB | confirmado (ASCII conservador) |
+| 7 | ListObjectsV2 ≤ 1.000/página; sem parcial silenciosa | confirmado |
+| 8 | Fencing de posse (lease) | **divergente** (AWS sem fencing nativo; OPEN) |
+| 9 | ECR `put-image` sem CAS (fronteira) | confirmado (fora do modelo S3) |
+
+## O que KI-04 (transplante, bloqueado) precisará decidir
+
+1. Reclassificar 409: conflito de escrita condicional vs delete concorrente (premissa 1).
+2. Verificar a premissa 2 (sucesso sobre delete marker) contra o endpoint real **antes** de depender dela para recovery — leitura hospedada, com perfil nomeado, fora desta rodada.
+3. Exigir versionamento `Enabled` e `s3:ListBucket` na validação do destino (premissas 3 e 5).
+4. Preservar a ausência de fencing nativo como **OPEN**, sem substituí-la por CAS por objeto (premissa 8).
+5. Não presumir simetria S3/ECR (premissa 9).
+
+Nenhum transplante foi feito. Nenhuma chamada AWS foi executada.
