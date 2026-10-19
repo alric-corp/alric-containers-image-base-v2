@@ -21,7 +21,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | KI-03 | Kiro | INTEGRADA (`0cb8d90`, merge `c15a0ec`); revisada pelo integrador, falta a revisão do owner | — |
 | CL-03 | Claude | ENTREGUE: CO-01 e KI-01..03 integradas; aguarda o encerramento da V2-00 pelo owner | CO-01, KI-01, CL-02 |
 | KI-04 | Kiro | BLOQUEADA até a revisão de KI-03 pelo owner | KI-03 |
-| CO-02 | Codex | EM ANDAMENTO: corrigindo B e R1; `e1e6027` bloqueado e não integrado; contrato estendido (§9) para fechar B | CL-04 |
+| CO-02 | Codex | INTEGRADA (`4269409`, merge `ac55cc4`) | CL-04 |
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 
 ---
@@ -128,7 +128,8 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 - **Caminhos de escrita:** `src/distroless_factory/lifecycle/rules.py` (ou pacote `lifecycle/rules/`), arquivos novos `tests/unit/lifecycle/test_rules*.py`.
 - **Interfaces utilizadas (somente leitura):** `lifecycle.identity`, `lifecycle.model`, `catalog`. Nunca `lifecycle.ports`.
 - **Aceite:** [`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md) §6, sobre os 43 cenários do §5.
-- **Situação:** EM ANDAMENTO no Codex, para corrigir B e R1. `6edef84` foi bloqueado porque a policy recortava a release em DEV. `e1e6027` corrige o escopo da policy, mas também não foi integrado:
-  - `execution_units` aceita uma operação DEV `PROMOTE` sobre parte da release, sem exclusão decidida pelas regras, e duas operações assim satisfazem `aggregate_ready`;
-  - R1: `evaluate` transforma `UNIT_HELD` ou `WATERMARK_AHEAD` de uma unidade em bloqueio da release, e `select` descarta a release que `evaluate_units` e `execution_units` isolariam. Depois de uma falha isolada (LC-48), o hold descarta também as releases seguintes.
-- **Extensão do contrato para B:** `holds_for`, `states_after_failure` e `next_phase` passam a receber `release` obrigatório, só por nome ([`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md) §9). O Codex corrige B a partir do commit dessa extensão. Nenhuma entrega nova foi liberada.
+- **Situação:** INTEGRADA. `4269409` integrado por merge local (`ac55cc4`) após revisão dirigida. Antes disso:
+  - `6edef84` foi bloqueado porque a policy recortava a release em DEV;
+  - `e1e6027` corrigiu o escopo da policy, mas foi bloqueado por B (uma operação DEV `PROMOTE` sobre parte da release era aceita, e duas assim satisfaziam `aggregate_ready`) e por R1 (`evaluate` transformava `UNIT_HELD` ou `WATERMARK_AHEAD` de uma unidade em bloqueio da release, e `select` descartava a release que `execution_units` isolaria);
+  - `1883a6f` corrigiu R1 e passou a exigir a release inteira em `PROMOTE` nos caminhos que já recebiam `Release`; `4269409` aplicou a extensão do §9 do contrato (`release` obrigatório, só por nome, em `holds_for`, `states_after_failure` e `next_phase`) e fechou B.
+- **Verificação do integrador:** operação `PROMOTE` sobre parte da release recusada pelas sete APIs de operação, em DEV e HOM; `RECOVER` DEV sobre unidade completa aceito pelos helpers e recusado por `execution_units`. C1, C2 e C1b alcançam Go pela cadeia `evaluate` → `select` → operação completa → `evaluate_units` → `execution_units`, com o hold de Python preservado e `aggregate_ready` falso. 218 testes, 0 skips, em 3.12 e 3.15, com o código da branch e com o pacote instalado fora da raiz.
