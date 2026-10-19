@@ -15,11 +15,11 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | --- | --- | --- | --- |
 | CL-01 | Claude | INTEGRADA (`0a1edc4`) | — |
 | CL-02 | Claude | INTEGRADA | CL-01 |
-| CO-01 | Codex | PRONTA | CL-01 |
-| KI-01 | Kiro | PRONTA | CL-01 |
-| KI-02 | Kiro | PRONTA | — |
-| KI-03 | Kiro | PRONTA | — |
-| CL-03 | Claude | BLOQUEADA até CO-01, KI-01, CL-02 | CO-01, KI-01, CL-02 |
+| CO-01 | Codex | INTEGRADA (`1ca351b`, merge `ad945be`) | CL-01 |
+| KI-01 | Kiro | ENTREGUE na branch (`8c51264`), não integrada | CL-01 |
+| KI-02 | Kiro | ENTREGUE na branch (`8c51264`), não integrada | — |
+| KI-03 | Kiro | ENTREGUE na branch (`8c51264`), não integrada | — |
+| CL-03 | Claude | EM ANDAMENTO: CO-01 integrada, KI-01 pendente | CO-01, KI-01, CL-02 |
 | KI-04 | Kiro | BLOQUEADA até a revisão de KI-03 | KI-03 |
 | CO-02 | Codex | BLOQUEADA até tipos e portas de lifecycle num SHA comum (V2-01) | CL-04 |
 | CL-04 | Claude | BLOQUEADA até CL-03 (V2-01) | CL-03 |
@@ -105,6 +105,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
   3. Instalação não editável em venv limpo, com a CLI e a suíte executadas contra o pacote instalado a partir de um diretório fora da raiz do código.
   4. README e quadro atualizados.
   5. Só então `V2_FOUNDATION=IMPLEMENTED`.
+- **Situação:** integração incremental. CO-01 integrada por merge local (`ad945be`) após revisão dirigida; a CO-01 concorda com a `release_units()` real da V1 em `87e59b4` nos 65.536 subconjuntos. Suíte, CLI e instalação não editável verificadas com o domínio real. `v2-00/kiro-contracts` segue independente até a integração de KI-01.
 
 ## CL-04 — Tipos e portas de lifecycle (V2-01)
 

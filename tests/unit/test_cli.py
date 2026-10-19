@@ -1,7 +1,9 @@
-"""Command line rendering and exit status, against a stand-in catalog.
+"""Command line rendering and exit status.
 
-The stand-in returns canned answers; the selection rules themselves are the
-catalog domain's and are tested there.
+Most tests use a stand-in catalog with canned answers; the selection rules
+themselves are the catalog domain's and are tested there. The last class runs
+the command line on the integrated domain, so a domain that stops importing
+fails here instead of being skipped elsewhere.
 """
 from contextlib import redirect_stderr, redirect_stdout
 import io
@@ -121,6 +123,36 @@ class UsageTests(unittest.TestCase):
                 redirect_stdout(out), self.assertRaises(SystemExit) as caught:
             runpy.run_module('distroless_factory', run_name='__main__')
         self.assertEqual((caught.exception.code, out.getvalue()), (0, f'distroless-factory {__version__}\n'))
+
+
+class IntegratedCatalogTests(unittest.TestCase):
+    """The command line on the real catalog domain, without a stand-in."""
+
+    def run_domain(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = main(list(argv))
+        return status, out.getvalue(), err.getvalue()
+
+    def test_list_reports_nine_units_covering_sixteen_artifacts(self):
+        status, out, err = self.run_domain('units', 'list', '--format', 'json')
+        self.assertEqual((status, err), (0, ''))
+        units = json.loads(out)['units']
+        self.assertEqual(len(units), 9)
+        self.assertEqual(sum(len(unit['members']) for unit in units), 16)
+        self.assertEqual([unit['unit_id'] for unit in units if unit['dev'] is None],
+                         ['python3-13', 'python3-14'])
+
+    def test_validate_accepts_a_pair_and_refuses_half_of_one(self):
+        self.assertEqual(self.run_domain('units', 'validate', 'go1-26-dev', 'go1-26')[0], 0)
+        status, out, _ = self.run_domain('units', 'validate', 'go1-26', '--format', 'json')
+        self.assertEqual((status, [issue['code'] for issue in json.loads(out)['issues']]),
+                         (1, ['INCOMPLETE_UNIT']))
+
+    def test_empty_selection_is_refused_by_the_domain(self):
+        status, out, _ = self.run_domain('units', 'validate', '--format', 'json')
+        self.assertEqual((status, [issue['code'] for issue in json.loads(out)['issues']]),
+                         (1, ['EMPTY_SELECTION']))
 
 
 if __name__ == '__main__':
