@@ -1,0 +1,114 @@
+# Quadro de tarefas da V2-00
+
+| Informação | Valor |
+| --- | --- |
+| Regras | [`acordo-de-trabalho.md`](acordo-de-trabalho.md) |
+| SHA-base de interface | `0a1edc47be6651266710540753e3c77090c41005` (empacotamento + `catalog/model.py` + testes de arquitetura) |
+| Ponto de partida das frentes | o commit que adiciona este quadro, filho do SHA-base que só acrescenta documentos (`git diff --stat 0a1edc4 <ponto>` toca apenas `docs/`) |
+| V1 de referência | `alric-corp/alric-containers-image-base`, `origin/develop` em `87e59b4f2b5a5a55fa3d23da1cfcd76ab516ee0f`, lida só por objetos Git |
+
+Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `INTEGRADA`, `BLOQUEADA` (com o motivo).
+
+## Resumo
+
+| ID | Responsável | Estado | Depende de |
+| --- | --- | --- | --- |
+| CL-01 | Claude | INTEGRADA (`0a1edc4`) | — |
+| CL-02 | Claude | EM ANDAMENTO | CL-01 |
+| CO-01 | Codex | PRONTA | CL-01 |
+| KI-01 | Kiro | PRONTA | CL-01 |
+| KI-02 | Kiro | PRONTA | — |
+| KI-03 | Kiro | PRONTA | — |
+| CL-03 | Claude | BLOQUEADA até CO-01, KI-01, CL-02 | CO-01, KI-01, CL-02 |
+| KI-04 | Kiro | BLOQUEADA até a revisão de KI-03 | KI-03 |
+| CO-02 | Codex | BLOQUEADA até tipos e portas de lifecycle num SHA comum (V2-01) | CL-04 |
+| CL-04 | Claude | BLOQUEADA até CL-03 (V2-01) | CL-03 |
+
+---
+
+## CL-01 — Base compartilhada mínima
+
+- **Responsável:** Claude. **SHA-base:** `7d1a379`. **Branch e diretório:** `v2-00/claude-foundation`, `claude-foundation/`.
+- **Caminhos de escrita:** `pyproject.toml`, `.gitignore`, `src/distroless_factory/__init__.py`, `src/distroless_factory/catalog/{__init__,model}.py`, `tests/**/__init__.py`, `tests/architecture/`, `tests/unit/catalog/test_model.py`.
+- **Interfaces publicadas:** `catalog.model` (`ReleaseUnit`, `Selection`, `SelectionIssue`, `IssueCode`, `SelectionError`) e a API documentada no docstring de `catalog/model.py`.
+- **Aceite:** `pip install -e .` em venv 3.12; 17 testes verdes; teste de fronteiras falha em cada violação injetada (import de `os`, import da CLI, `open()`, capacidade não declarada, dependência externa). **Cumprido em `0a1edc4`.**
+
+## CL-02 — CLI, execução instalada e documentação mínima
+
+- **Responsável:** Claude. **SHA-base:** `0a1edc4`. **Branch e diretório:** `v2-00/claude-foundation`, `claude-foundation/`.
+- **Caminhos de escrita:** `src/distroless_factory/{cli,__main__}.py`, `pyproject.toml` (`[project.scripts]`), `README.md`, `tests/unit/test_cli.py`.
+- **Interfaces utilizadas:** `catalog.model`; API de `catalog.units` (importada pela CLI; os testes da CLI usam um catálogo falso injetado e não dependem de CO-01).
+- **Aceite:**
+  1. `distroless-factory units list` e `distroless-factory units validate NOME...`, com `--format text` (padrão) e `--format json`; `python -m distroless_factory` equivalente; `--version`.
+  2. JSON com `schema_version: 1`. `list`: `units[]` com `unit_id`, `runtime`, `dev`, `members`. `validate`: `valid`, e `units[]` + `artifacts[]` quando aceita ou `issues[]` com `code`, `subject`, `detail` quando recusada.
+  3. Códigos de saída: `0` aceita, `1` seleção recusada, `2` uso inválido.
+  4. Testes de arquitetura verdes; README com instalação, testes e execução.
+
+## CO-01 — Domínio canônico das nove unidades e validação de seleção
+
+- **Responsável:** Codex. **SHA-base:** `0a1edc4` (partir do ponto de partida deste quadro). **Branch e diretório:** `v2-00/codex-domain`, `codex-domain/`.
+- **Caminhos de escrita:** `src/distroless_factory/catalog/units.py`; arquivos novos `tests/unit/catalog/test_*.py`, exceto `test_model.py`.
+- **Interfaces utilizadas (somente leitura):** `catalog.model`. Exportar exatamente a API listada no docstring de `catalog/model.py`.
+- **Aceite:**
+  1. `canonical_units()` devolve as 9 units do ADR-0010 D1 nesta ordem: `dotnet10`, `go1-25`, `go1-26`, `java21`, `java25`, `nodejs22`, `nodejs24` (pares com `-dev`), `python3-13`, `python3-14` (singletons). São 16 artifacts, 7 pares e 2 singletons, sem repetição.
+  2. `catalog_artifacts()` devolve os 16 nomes na ordem das units, com o runtime antes do dev.
+  3. `check_coverage(artifacts)` levanta `ValueError` com os nomes faltantes e os desconhecidos (ordenados) quando o conjunto difere, e também quando há nome repetido. Esta é a invariante I1 do ADR-0010 para quando houver receitas na V2.
+  4. `validate_selection(names)` aceita `list` ou `tuple`; `str`, `bytes` ou não-sequência levantam `TypeError` (erro do chamador, não da seleção). Regras:
+     - seleção vazia gera só `EMPTY_SELECTION`;
+     - nome que não é `str` ou é vazio gera `INVALID_NAME`;
+     - nome repetido gera `DUPLICATE_NAME`, uma vez por nome;
+     - nome fora do catálogo gera `UNKNOWN_NAME` (comparação exata, sensível a maiúsculas);
+     - unit com parte dos membros selecionada gera `INCOMPLETE_UNIT`, com `subject` = `unit_id` e os membros faltantes em `detail`.
+     - Todas as issues são coletadas. A ordem segue a declaração de `IssueCode` e, dentro de cada código, a primeira aparição na entrada (nomes) ou a ordem canônica (units).
+     - Aceita devolve `Selection` com as units em ordem canônica, qualquer que seja a ordem da entrada.
+  5. Propriedade exaustiva sobre os 65.536 subconjuntos dos 16 artifacts: aceita se e só se não vazio e toda unit tocada está completa; os membros aceitos são iguais aos da regra da V1 (`release_units()` de `scripts/pipeline/release/release_manifest.py` em `87e59b4`), reproduzida no teste como oráculo, sem importar a V1.
+  6. Domínio puro: `tests/architecture` verde sem alteração; nenhuma dependência nova; nada fora dos caminhos de escrita.
+  7. Suíte completa verde em Python 3.12 e na versão mais nova disponível localmente, cada uma no venv próprio da frente.
+
+## KI-01 — Fixtures V1 sanitizadas e testes de contrato do catálogo
+
+- **Responsável:** Kiro. **SHA-base:** `0a1edc4` (partir do ponto de partida deste quadro). **Branch e diretório:** `v2-00/kiro-contracts`, `kiro-contracts/`.
+- **Caminhos de escrita:** `tests/fixtures/**`, `tests/contracts/**` (incluindo `tests/contracts/__init__.py`).
+- **Interfaces utilizadas:** `catalog.model` e a API documentada de `catalog.units` (implementada em paralelo por CO-01).
+- **Aceite:**
+  1. `tests/fixtures/v1/release-units/` contém saídas registradas da V1 em `87e59b4`: as 511 seleções formadas por units completas, com os `units` esperados, e um conjunto de seleções recusadas, cada uma com a mensagem da V1 e os `IssueCode` esperados na V2. As saídas são geradas na pasta de saídas da frente a partir de `git archive` da V1, nunca da working tree.
+  2. Se a V1 tiver manifestos reais versionados em fixtures, a relação `images` → `units` deles entra como fixture. Leitura do S3 DEV só se o repositório não tiver nenhum, conforme o acordo (§7).
+  3. Arquivo de procedência por fixture, com origem, SHA, comando gerador e SHA-256. Um teste de integridade confere os hashes e procura material proibido (chaves de acesso, tokens, `X-Amz-`, URLs assinadas, request IDs). IDs de conta e nomes de bucket são trocados por marcadores, salvo quando o contrato precisar deles.
+  4. Os testes de contrato importam `distroless_factory.catalog.units` e usam `skipUnless` apenas para a ausência desse módulo; depois da integração não pode haver skip (aceite de CL-03).
+  5. Testes sem rede e sem AWS; `tests/architecture` verde.
+
+## KI-02 — Catálogo de cenários de falha
+
+- **Responsável:** Kiro. **SHA-base:** idem KI-01. **Branch e diretório:** `v2-00/kiro-contracts`, `kiro-contracts/`.
+- **Caminhos de escrita:** `docs/engineering/catalogo-cenarios-falha.md`, `tests/fixtures/scenarios/catalog.json`, `tests/contracts/test_scenario_catalog.py`.
+- **Interfaces utilizadas:** nenhuma de código. Fontes: testes de lifecycle da V1 em `87e59b4`, anexo A.2 do ADR-0011, procedimento G01 e §16 do inventário.
+- **Aceite:** cada cenário tem ID estável, fonte (`arquivo::teste@SHA` ou seção de documento), comportamento da V1 em uma frase, proposta P/C/A/D e etapa-alvo da V2. Contagens reconciliadas com as fontes (50 de lifecycle, 20 do A.2, G01), com explicação de qualquer diferença; nenhum cenário sem fonte. Um teste garante IDs únicos, campos obrigatórios e consistência entre o JSON e o documento.
+
+## KI-03 — Revisão das premissas do modelo de referência S3
+
+- **Responsável:** Kiro. **SHA-base:** idem KI-01. **Branch e diretório:** `v2-00/kiro-contracts`, `kiro-contracts/`.
+- **Caminhos de escrita:** `docs/engineering/modelo-referencia-s3-premissas.md`.
+- **Interfaces utilizadas:** nenhuma de código. Fonte: `tests/unit/pipeline/release/s3_reference_model.py` da V1 em `87e59b4` e a documentação pública da AWS (escrita condicional com `If-None-Match`, 412 × 409, versionamento, delete markers, paginação de `ListObjectsV2`).
+- **Aceite:** cada comportamento modelado aparece com a linha da V1, o comportamento documentado pela AWS (com link), um veredito (confirmado, divergente ou não verificado) e o que o transplante precisa mudar. Nenhum transplante nesta tarefa. Nenhuma sondagem por escrita: um PUT condicional também é escrita.
+
+## KI-04 — Transplante do modelo S3 para `tests/contracts`
+
+**BLOQUEADA** até a revisão de KI-03 pelo integrador e pelo owner.
+
+## CL-03 — Integração da V2-00
+
+- **Responsável:** Claude. **Branch e diretório:** `v2-00/claude-foundation`, `claude-foundation/`.
+- **Aceite:**
+  1. Merge local `--no-ff` de `v2-00/codex-domain` e `v2-00/kiro-contracts`.
+  2. Suíte completa verde em 3.12 e na versão mais nova disponível, com 0 skips.
+  3. Instalação não editável em venv limpo, com a CLI e a suíte executadas contra o pacote instalado a partir de um diretório fora da raiz do código.
+  4. README e quadro atualizados.
+  5. Só então `V2_FOUNDATION=IMPLEMENTED`.
+
+## CL-04 — Tipos e portas de lifecycle (V2-01)
+
+**BLOQUEADA** até CL-03. Identidades (`release_id`, build tag, `op_id`, produtores aceitos) e portas (`ReleaseRecords`, `ImageRegistry`, `Clock`) como `typing.Protocol`, publicadas num SHA comum antes de CO-02.
+
+## CO-02 — Lifecycle/rules
+
+**BLOQUEADA** até CL-04.
