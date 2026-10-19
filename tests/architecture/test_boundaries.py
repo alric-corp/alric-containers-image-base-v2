@@ -145,6 +145,15 @@ class BoundaryTests(unittest.TestCase):
                     with self.subTest(module=dotted(parts), imports=name):
                         self.assertFalse(name == ports or name.startswith(ports + '.'))
 
+    def test_lifecycle_rules_never_import_the_use_cases(self):
+        # The use cases orchestrate the rules; the rules never depend on them (CL-05A §9).
+        usecases = f'{PACKAGE}.lifecycle.usecases'
+        for path, parts in modules():
+            if parts[:2] == ('lifecycle', 'rules'):
+                for name in imported_names(path, parts):
+                    with self.subTest(module=dotted(parts), imports=name):
+                        self.assertFalse(name == usecases or name.startswith(usecases + '.'))
+
     def test_only_the_module_entrypoint_imports_the_command_line(self):
         for path, parts in modules():
             if parts == ('__main__',):

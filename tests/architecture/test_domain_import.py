@@ -14,7 +14,8 @@ import distroless_factory
 DOMAIN = (
     'distroless_factory.catalog.model', 'distroless_factory.catalog.units',
     'distroless_factory.lifecycle.identity', 'distroless_factory.lifecycle.model',
-    'distroless_factory.lifecycle.ports',
+    'distroless_factory.lifecycle.ports', 'distroless_factory.lifecycle.rules',
+    'distroless_factory.lifecycle.usecases',
 )
 PROBE = r'''
 import json, os, sys
