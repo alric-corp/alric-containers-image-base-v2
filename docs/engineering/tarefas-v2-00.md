@@ -16,11 +16,11 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CL-01 | Claude | INTEGRADA (`0a1edc4`) | — |
 | CL-02 | Claude | INTEGRADA | CL-01 |
 | CO-01 | Codex | INTEGRADA (`1ca351b`, merge `ad945be`) | CL-01 |
-| KI-01 | Kiro | ENTREGUE (`8c51264`); correção pedida antes da integração | CL-01 |
-| KI-02 | Kiro | ENTREGUE na branch (`8c51264`), não integrada | — |
-| KI-03 | Kiro | ENTREGUE na branch (`8c51264`), não integrada | — |
-| CL-03 | Claude | EM ANDAMENTO: CO-01 integrada; aguarda KI-01 corrigida e liberada | CO-01, KI-01, CL-02 |
-| KI-04 | Kiro | BLOQUEADA até a revisão de KI-03 | KI-03 |
+| KI-01 | Kiro | INTEGRADA (`0cb8d90`, merge `c15a0ec`) | CL-01 |
+| KI-02 | Kiro | INTEGRADA (`0cb8d90`, merge `c15a0ec`) | — |
+| KI-03 | Kiro | INTEGRADA (`0cb8d90`, merge `c15a0ec`); revisada pelo integrador, falta a revisão do owner | — |
+| CL-03 | Claude | ENTREGUE: CO-01 e KI-01..03 integradas; aguarda o encerramento da V2-00 pelo owner | CO-01, KI-01, CL-02 |
+| KI-04 | Kiro | BLOQUEADA até a revisão de KI-03 pelo owner | KI-03 |
 | CO-02 | Codex | BLOQUEADA até tipos e portas de lifecycle num SHA comum (V2-01) | CL-04 |
 | CL-04 | Claude | BLOQUEADA até CL-03 (V2-01) | CL-03 |
 
@@ -80,6 +80,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 - **Achado de integração (devolvido ao Kiro em 2026-10-19):**
   - `tests/contracts/test_release_units_contract.py` pula em qualquer `ImportError`, o que transforma um erro interno de import de `catalog/units.py` (ou de algo que ele importa) em skip silencioso. O skip só pode valer para a ausência do próprio módulo, por exemplo `except ModuleNotFoundError as error:` seguido de `if error.name != 'distroless_factory.catalog.units': raise`.
   - A correção é feita na worktree do Kiro, validada e liberada com um SHA novo; `8c51264` não será integrado.
+  - **Resolvido em `0cb8d90`:** o skip só ocorre na ausência do próprio módulo. O integrador confirmou numa cópia descartável: erro interno de import → erro; módulo ausente → 8 skips; código integrado → 0 skips.
   - As saídas em `_out/kiro/` e `.kiro/settings/` dentro da worktree ficam fora do commit.
   - Conferência offline do integrador: as fixtures batem com a `release_units()` real da V1 (511 aceitas, 7 recusadas).
 
@@ -110,7 +111,8 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
   3. Instalação não editável em venv limpo, com a CLI e a suíte executadas contra o pacote instalado a partir de um diretório fora da raiz do código.
   4. README e quadro atualizados.
   5. Só então `V2_FOUNDATION=IMPLEMENTED`.
-- **Situação:** integração incremental. CO-01 integrada por merge local (`ad945be`) após revisão dirigida; a CO-01 concorda com a `release_units()` real da V1 em `87e59b4` nos 65.536 subconjuntos. Suíte, CLI e instalação não editável verificadas com o domínio real. `v2-00/kiro-contracts` segue independente até a integração de KI-01.
+- **Situação:** integração incremental. CO-01 integrada por merge local (`ad945be`) após revisão dirigida; a CO-01 concorda com a `release_units()` real da V1 em `87e59b4` nos 65.536 subconjuntos. Suíte, CLI e instalação não editável verificadas com o domínio real.
+- **KI-01..03:** `0cb8d90` integrado por merge local (`c15a0ec`) após revisão dirigida. 72 testes, 0 skips, em 3.12 e 3.15, editável e instalado fora da raiz; os 8 testes de contrato antes em skip rodam contra o `catalog.units` real.
 
 ## CL-04 — Tipos e portas de lifecycle (V2-01)
 
