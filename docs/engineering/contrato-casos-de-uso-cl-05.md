@@ -3,7 +3,7 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-10-19, consolidado depois da revisão cruzada; estado atualizado depois da integração da CO-02 e do suplemento N1–N4 |
-| Tarefa | CL-05A, contrato de projeto. A implementação é a CL-05B, autorizada pelo owner em 2026-10-19 só para o primeiro incremento (§9) |
+| Tarefa | CL-05A, contrato de projeto. A implementação é a CL-05B, autorizada pelo owner em 2026-10-19 só para o primeiro incremento (§9); o I1 foi aprovado tecnicamente no escopo local simulado em `aba2095` |
 | Responsável | Claude (fundação e integração) |
 | Base | `c32ec9e`; interfaces da CL-04 congeladas em `872d626`; versão anterior deste documento em `fda8d76` |
 | Regras puras | CO-02 integrada: entrega `4269409`, merge `ac55cc4`, com B e R1 corrigidos (§2). Os nomes de função citados são os do `4269409`; `next_phase`, `holds_for` e `states_after_failure` recebem `release` só por nome ([`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md) §9) |
@@ -326,6 +326,19 @@ Não há proposta de terceiro `TerminalStatus` nem de conversão de timeout em `
 - nenhuma mudança em `identity`, `model`, `ports` ou `rules`.
 
 **Situação:** implementado localmente em `src/distroless_factory/lifecycle/usecases.py`, com os fakes e os testes registrados no quadro. Em 2026-10-19 recebeu a correção da revisão independente: hold conservador que falha (§5.1), `op_id` vinculado em outro ambiente (§3), histórico no plano (§3) e a restrição do `repair` (§5.3). Os limites acima continuam valendo, e os testes sobre portas em memória não provam o comportamento real de S3, ECR ou do verificador.
+
+**Encerramento técnico local (2026-10-19):** o I1 foi revisado e aprovado tecnicamente no escopo local simulado, sobre o SHA exato `aba20954ae8272253f72cb22ade4f6c1c75feff7`. As revisões, os resultados e a base de evidência estão no quadro. A aprovação vale para os comportamentos revisados e:
+- não comprova conformidade com S3, ECR ou AWS e não autoriza a entrada em operação;
+- não inclui G2, execução HOM, recovery operacional, bootstrap, publicação do agregado, adaptadores reais e cutover, que continuam fora do incremento (§8);
+- não aprova as escolhas ainda propostas, listadas no quadro;
+- não muda nenhuma regra deste contrato.
+
+Uma unidade com `PROMOTED` confirmado e holds da operação não fica necessariamente bloqueada até G2:
+- **Reconciliação:** sem G2, o `repair` não a libera (§5.3).
+- **Execução normal:** a finalização do `ExecutePromotion`, que grava e confirma o próprio recibo e evento, é outro caminho.
+- **`resume` manual com `op_id` novo (LC-41):** um disparo manual com `requested` explícito pode promovê-la por uma operação nova. Isso foi observado só numa sondagem do autor; ainda precisa de teste permanente e de conferência independente, e não está aprovado.
+- **Operação anterior:** o sucesso da operação nova não repara a evidência histórica da anterior.
+- **Depois de `FAILED`:** nenhuma extensão da política está autorizada (P1).
 
 **Critérios de aceite:**
 1. Partir do SHA de integração com a CO-02 corrigida.

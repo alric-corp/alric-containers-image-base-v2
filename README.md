@@ -9,7 +9,9 @@ capacidades, com domínio puro e a linha de comando `distroless-factory`.
 > e os testes de contrato da V1 (KI-01), o catálogo de cenários de falha (KI-02 e o
 > suplemento N1–N4), a revisão do modelo S3 (KI-03), os contratos do lifecycle
 > (CL-04), as regras puras (CO-02) e o primeiro incremento dos casos de uso (CL-05B
-> I1), testado sobre portas em memória, sem adaptador real. Ver
+> I1). O I1 foi aprovado tecnicamente no escopo local simulado (`aba2095`), sobre
+> portas em memória e sem adaptador real. Isso não comprova conformidade com a AWS
+> nem autoriza operação. Ver
 > [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md).
 
 ## Requisitos

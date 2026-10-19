@@ -24,7 +24,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CO-02 | Codex | INTEGRADA (`4269409`, merge `ac55cc4`) | CL-04 |
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 | CL-05A | Claude | PARCIAL: contrato consolidado; o I1 tem escopo próprio, e o contrato completo depende do §6–§8 | CO-02 |
-| CL-05B | Claude | EM REVISÃO DIRIGIDA: I1 implementado localmente, sobre portas em memória, com a correção pós-revisão (C1–C3 e restrição do `repair`); ainda não aceito; o próximo incremento não está autorizado | CO-02, CL-05A |
+| CL-05B | Claude | INTEGRADA: I1 revisado e aprovado tecnicamente no escopo local simulado (`aba2095`); sem conformidade AWS nem autorização de operação; o próximo incremento não está autorizado | CO-02, CL-05A |
 
 ---
 
@@ -162,3 +162,27 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
   - **C3:** o plano lê e valida o histórico de recibos, e a execução o entrega às regras.
   - **Restrição do I1 (CL-05A §5.3):** sem G2, o `repair` não remove holds nem grava evento.
   - **Validação:** 278 testes, 0 skips, em 3.12 e 3.15, com o código da branch e com o pacote instalado fora da raiz; 21 mutações dirigidas, todas detectadas. O aceite depende da revisão dirigida.
+- **Encerramento técnico local (2026-10-19):** o I1 foi revisado e aprovado tecnicamente no escopo local simulado, sobre o SHA exato `aba20954ae8272253f72cb22ade4f6c1c75feff7`.
+  - **Codex:** C1, C2 e C3 aprovados; caminhos DEV válidos preservados; 278 testes do repositório e 17 reproduções adicionais aprovados; nenhum defeito adicional confirmado no escopo revisado.
+  - **Kiro:** `repair` sem liberação de holds na ausência de G2 aprovado; erros da proteção conservadora visíveis; estado posterior preservado; finalização normal preservada; contrato e código alinhados no escopo revisado.
+  - **O que isto não é:** não comprova conformidade com S3, ECR ou AWS e não autoriza a entrada em operação.
+  - **Fora do incremento:** G2, execução e cópia HOM, recovery operacional, bootstrap, publicação do agregado, adaptadores reais, lease, fencing e cutover.
+  - **Escolhas que este encerramento não aprova:**
+    - CONFLICT para operação legitimamente superada e para operação de recovery descoberta;
+    - marca `N` no catálogo;
+    - fronteira entre BLOCKED e NOTHING_TO_DO;
+    - rótulos PROMOTED ou UNRESOLVED para o mesmo recibo confirmado com metadados pendentes;
+    - uma tentativa por membro na proteção conservadora;
+    - re-hold de `FAILED` não refeito sobre estado que avançou;
+    - critérios de validação do histórico no plano.
+  - **Base de evidência, por tipo:**
+    - testes versionados: 278, 0 skips, em 3.12 e 3.15, inclusive com o pacote instalado fora da raiz;
+    - reproduções adicionais dos revisores, fora do repositório: 17 do Codex, mais as conferências do Kiro;
+    - sondagem do autor, fora do repositório e não versionada: `resume` manual sobre holds de uma operação com `PROMOTED`;
+    - cenários ainda sem teste permanente: esse mesmo `resume` manual; ValueError dentro de uma unidade; recibo existente diferente na fase 5; operação de recovery na reconciliação; operação legitimamente superada; `requested` ausente da listagem; bloqueio real numa release antiga; re-hold diante de outro produtor ou só de watermark; recibo de outro ambiente na listagem do histórico.
+  - **Unidade com `PROMOTED` confirmado e holds pendentes:** o relatório anterior afirmou que ela fica necessariamente bloqueada até G2. Isso não é exato.
+    - Sem G2, o `repair` não a libera.
+    - A finalização normal do `ExecutePromotion`, que grava e confirma o próprio recibo e evento, é outro caminho.
+    - A sondagem do autor mostrou que um disparo manual com `requested` explícito, `resume=True` e `op_id` novo (LC-41) a promove por uma operação nova e libera os holds. Esse comportamento ainda precisa de teste permanente e de conferência independente, e não está aprovado.
+    - O sucesso da operação nova não repara a evidência histórica da anterior: o evento ausente dela continua ausente.
+    - Nenhuma extensão da política depois de `FAILED` está autorizada (baseline D-FAILED, P1).
