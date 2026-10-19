@@ -24,6 +24,11 @@ __all__ = (
     'receipt_from_read_back', 'receipt_for_failure', 'recovery_target', 'aggregate_ready',
 )
 
+_GLOBAL_BLOCK_REASONS = frozenset({
+    BlockReason.POLICY_DISABLED, BlockReason.PRODUCER_NOT_ACCEPTED,
+    BlockReason.NOT_REQUESTED, BlockReason.OUTSIDE_POLICY_SCOPE, BlockReason.APPROVAL_MISSING,
+})
+
 
 def _confirmed(value):
     if isinstance(value, BaseException):
@@ -147,16 +152,34 @@ def _evaluate(release, approval, observations, policy, producers, quarantined, n
 def evaluate(release: Release, approval: Approval | None, observations: tuple[UnitObservation, ...],
              policy: PromotionPolicy, producers: tuple[ProducerIdentity, ...], quarantined: frozenset[str],
              now: datetime, *, requested: ReleaseRef | None = None, resume: bool = False) -> EligibilityDecision:
-    """Evaluate the entire immutable release; never trim it to fit a policy.
+    """Decide release selection, preserving global authorization and local DEV isolation.
 
     Approval is admission to DEV validation soak or HOM's DEV-stable soak.
     ``resume`` is an already verified manual authorization, not a request to
     bypass time, identity, quarantine or watermark checks.
+    DEV remains selectable if at least one complete unit is eligible and there
+    is no global blocker. Local reasons remain in evaluate_units; an ELIGIBLE
+    release decision does not authorize every unit. HOM remains global.
     """
     observations, producers = _inputs(release, approval, observations, policy, producers,
                                      quarantined, now, requested, resume)
-    return _evaluate(release, approval, observations, policy, producers, quarantined,
-                     now, requested, resume, release.units)
+    if policy.environment is Environment.HOM:
+        return _evaluate(release, approval, observations, policy, producers, quarantined,
+                         now, requested, resume, release.units)
+    decisions = tuple(_evaluate(release, approval, observations, policy, producers, quarantined,
+                                now, requested, resume, (unit,)) for unit in release.units)
+    reasons = {reason for decision in decisions for reason in decision.reasons}
+    if not reasons.intersection(_GLOBAL_BLOCK_REASONS):
+        if any(decision.status is Eligibility.ELIGIBLE for decision in decisions):
+            return EligibilityDecision(release.ref, policy.environment, Eligibility.ELIGIBLE)
+        waiting = tuple(decision for decision in decisions if decision.status is Eligibility.WAITING)
+        if waiting:
+            return EligibilityDecision(release.ref, policy.environment, Eligibility.WAITING,
+                                       ready_at=min(decision.ready_at for decision in waiting))
+        if all(decision.status is Eligibility.CURRENT for decision in decisions):
+            return EligibilityDecision(release.ref, policy.environment, Eligibility.CURRENT)
+    return EligibilityDecision(release.ref, policy.environment, Eligibility.BLOCKED,
+                               tuple(reason for reason in BlockReason if reason in reasons))
 
 
 def evaluate_units(release: Release, approval: Approval | None, observations: tuple[UnitObservation, ...],
@@ -211,8 +234,8 @@ def _operation_release(operation, release):
     _typed(release, Release)
     _require(operation.release == release.ref and set(operation.units) <= set(release.units),
              'Operation does not bind this release and its complete units.')
-    if operation.environment is Environment.HOM:
-        _require(operation.units == release.units, 'HOM execution requires the entire release.')
+    if operation.action is OperationAction.PROMOTE or operation.environment is Environment.HOM:
+        _require(operation.units == release.units, 'Promotion and HOM execution require the entire release.')
 
 
 def _operation_observation(operation, observation):
@@ -268,10 +291,7 @@ def execution_units(operation: Operation, release: Release,
     _require(all(item.digest == release.image(item.artifact).digest for item in gates),
              'Gate result binds another digest.')
     previous = _history(previous_receipts)
-    global_reasons = {BlockReason.POLICY_DISABLED, BlockReason.PRODUCER_NOT_ACCEPTED,
-                      BlockReason.NOT_REQUESTED, BlockReason.OUTSIDE_POLICY_SCOPE,
-                      BlockReason.APPROVAL_MISSING}
-    if any(global_reasons.intersection(item.reasons) for item in by_unit.values()):
+    if any(_GLOBAL_BLOCK_REASONS.intersection(item.reasons) for item in by_unit.values()):
         return ()
     allowed = []
     for unit in operation.units:
