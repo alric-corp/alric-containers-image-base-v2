@@ -95,7 +95,9 @@ def _evaluate(release, approval, observations, policy, producers, quarantined, n
         reasons.add(BlockReason.PRODUCER_NOT_ACCEPTED)
     if requested is not None and requested != release.ref:
         reasons.add(BlockReason.NOT_REQUESTED)
-    if not set(units) <= set(policy.units):
+    # Policy authorizes the immutable release, even when evaluating local
+    # failures for a single DEV unit. It must never authorize a trimmed view.
+    if not set(release.units) <= set(policy.units):
         reasons.add(BlockReason.OUTSIDE_POLICY_SCOPE)
     if approval is None:
         reasons.add(BlockReason.APPROVAL_MISSING)
@@ -163,8 +165,9 @@ def evaluate_units(release: Release, approval: Approval | None, observations: tu
                    resume: bool = False) -> tuple[tuple[UnitId, EligibilityDecision], ...]:
     """Assess complete DEV units without changing the release or its approval.
 
-    All input integrity checks run before any decision. HOM repeats the global
-    release decision for each unit: it never gains partial selection this way.
+    All input integrity checks run before any decision. Policy must authorize
+    every release unit before local DEV eligibility can allow execution. HOM
+    repeats the global release decision: it never gains partial selection.
     """
     observations, producers = _inputs(release, approval, observations, policy, producers,
                                      quarantined, now, requested, resume)
@@ -235,7 +238,8 @@ def execution_units(operation: Operation, release: Release,
                     previous_receipts: tuple[TerminalReceipt, ...] = ()) -> tuple[UnitId, ...]:
     """Propose units for promotion, never assert that effects have happened.
 
-    DEV isolates proven local gate/eligibility failures; HOM is all-or-nothing.
+    Policy scope blocks the whole release. DEV isolates proven local failures
+    only after global authorization; HOM is all-or-nothing.
     Gate coverage must be exact, including failed units. Unknown or malformed
     evidence aborts the whole decision. Recovery validation is separate from
     execution authorization, whose operational contract is still required.
@@ -265,7 +269,8 @@ def execution_units(operation: Operation, release: Release,
              'Gate result binds another digest.')
     previous = _history(previous_receipts)
     global_reasons = {BlockReason.POLICY_DISABLED, BlockReason.PRODUCER_NOT_ACCEPTED,
-                      BlockReason.NOT_REQUESTED, BlockReason.APPROVAL_MISSING}
+                      BlockReason.NOT_REQUESTED, BlockReason.OUTSIDE_POLICY_SCOPE,
+                      BlockReason.APPROVAL_MISSING}
     if any(global_reasons.intersection(item.reasons) for item in by_unit.values()):
         return ()
     allowed = []

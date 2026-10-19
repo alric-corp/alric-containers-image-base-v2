@@ -333,15 +333,19 @@ class IsolationRulesTests(RuleCase):
         self.assertEqual(assessed[0][1].status, Eligibility.ELIGIBLE)
         self.assertEqual(assessed[1][1].reasons, (BlockReason.WATERMARK_AHEAD,))
 
-    def test_lc_47_v1_no_manifest_trimming_v2_dev_scope_and_hom_global(self):
+    def test_lc_47_policy_never_trims_release_in_dev_or_hom(self):
         candidate = release(units=(GO, PY))
         for environment in Environment:
             scoped = policy(candidate, environment, units=(GO,))
             self.assertEqual(self.evaluate(candidate, environment=environment, rules=scoped).reasons,
                              (BlockReason.OUTSIDE_POLICY_SCOPE,))
             assessed = self.decisions(candidate, environment=environment, policy=scoped)
-            self.assertEqual(assessed[0][1].status,
-                             Eligibility.ELIGIBLE if environment is Environment.DEV else Eligibility.BLOCKED)
+            for _, decision in assessed:
+                self.assertEqual(decision.status, Eligibility.BLOCKED)
+                self.assertEqual(decision.reasons, (BlockReason.OUTSIDE_POLICY_SCOPE,))
+                self.assertEqual(select((decision,)), (decision,))
+            self.assertEqual(execution_units(operation(candidate, environment), candidate,
+                                            assessed, gates(candidate), global_gates_passed=True), ())
         with self.assertRaises(ValueError):
             execution_units(operation(candidate, Environment.HOM, units=(GO,)), candidate,
                             self.decisions(candidate, environment=Environment.HOM),
@@ -360,15 +364,24 @@ class IsolationRulesTests(RuleCase):
         self.assertEqual(execution_units(op, candidate, assessed, gates(candidate),
                                         global_gates_passed=True), (GO,))
 
-    def test_lc_49_missing_evidence_is_not_a_safe_subset_but_complete_units_can_be_scoped(self):
+    def test_lc_49_missing_evidence_or_partial_policy_never_authorizes_a_subset(self):
         candidate = release(units=(GO, PY))
         # V1 may build a separately declared complete subset. Never silently trim
         # an existing release on missing evidence; v2 must preserve that invariant.
         with self.assertRaises(ValueError):
             self.decisions(candidate, observed=observations(candidate)[:1])
-        self.assertEqual(execution_units(operation(candidate, units=(GO,)), candidate,
-                                        self.decisions(candidate), gates(release(units=(GO,))),
+        blocked = self.decisions(candidate, policy=policy(candidate, units=(GO,)))
+        self.assertTrue(all(decision.status is Eligibility.BLOCKED for _, decision in blocked))
+        self.assertTrue(all(decision.reasons == (BlockReason.OUTSIDE_POLICY_SCOPE,)
+                            for _, decision in blocked))
+        self.assertEqual(execution_units(operation(candidate), candidate, blocked, gates(candidate),
+                                        global_gates_passed=True), ())
+        # With the whole release authorized, a proven local failure may isolate
+        # Python. The release and approval remain intact and Go stays a pair.
+        self.assertEqual(execution_units(operation(candidate), candidate, self.decisions(candidate),
+                                        gates(candidate, failed=PY.unit.members),
                                         global_gates_passed=True), (GO,))
+        self.assertEqual(candidate.units, (GO, PY))
         with self.assertRaises(SelectionError):
             replace(candidate, images=(candidate.images[0], candidate.images[-1]))
 
@@ -396,11 +409,98 @@ class IsolationRulesTests(RuleCase):
     def test_global_block_on_one_supplied_decision_cannot_be_localized(self):
         candidate = release(units=(GO, PY))
         decisions = self.decisions(candidate)
-        blocked = replace(decisions[1][1], status=Eligibility.BLOCKED,
-                          reasons=(BlockReason.POLICY_DISABLED,))
-        self.assertEqual(execution_units(operation(candidate), candidate,
-                                        (decisions[0], (PY, blocked)), gates(candidate),
-                                        global_gates_passed=True), ())
+        for reason in (BlockReason.POLICY_DISABLED, BlockReason.PRODUCER_NOT_ACCEPTED,
+                       BlockReason.NOT_REQUESTED, BlockReason.OUTSIDE_POLICY_SCOPE,
+                       BlockReason.APPROVAL_MISSING):
+            blocked = replace(decisions[1][1], status=Eligibility.BLOCKED, reasons=(reason,))
+            for units in (candidate.units, (GO,)):
+                with self.subTest(reason=reason, units=units):
+                    results = tuple(result for result in gates(candidate)
+                                    if any(result.artifact in unit.unit.members for unit in units))
+                    self.assertEqual(execution_units(operation(candidate, units=units), candidate,
+                                                    (decisions[0], (PY, blocked)), results,
+                                                    global_gates_passed=True), ())
+
+    def test_partial_policy_is_global_for_all_apis_and_observation_permutations(self):
+        candidate = release(units=(GO, PY))
+        for environment in Environment:
+            for scope in ((), (GO,), (PY,)):
+                scoped = policy(candidate, environment, units=scope)
+                for observed in permutations(observations(candidate, environment)):
+                    with self.subTest(environment=environment, scope=scope, observed=observed):
+                        global_decision = self.evaluate(candidate, environment=environment,
+                                                        rules=scoped, observed=observed)
+                        self.assertEqual(global_decision.status, Eligibility.BLOCKED)
+                        self.assertEqual(global_decision.reasons, (BlockReason.OUTSIDE_POLICY_SCOPE,))
+                        assessed = self.decisions(candidate, environment=environment,
+                                                  policy=scoped, observed=observed)
+                        self.assertEqual(tuple(item for _, item in assessed),
+                                         (global_decision, global_decision))
+                        for _, decision in assessed:
+                            self.assertEqual(select((decision,)), (global_decision,))
+                        self.assertEqual(execution_units(operation(candidate, environment), candidate,
+                                                        assessed, gates(candidate),
+                                                        global_gates_passed=True), ())
+
+    def test_partial_policy_cannot_be_bypassed_by_current_soak_or_manual_resume(self):
+        candidate = release(units=(GO, PY))
+        for environment in Environment:
+            scoped = policy(candidate, environment, units=(GO,), soak=timedelta(hours=6))
+            admitted = approval(candidate, environment, age=timedelta(0))
+            for changes in (dict(observed=observations(candidate, environment, current=candidate)),
+                            dict(approval=admitted),
+                            dict(observed=observations(candidate, environment, held=(PY,)),
+                                 resume=True, requested=candidate.ref)):
+                with self.subTest(environment=environment, changes=changes):
+                    result = self.decisions(candidate, environment=environment, policy=scoped, **changes)
+                    self.assertTrue(all(item.status is Eligibility.BLOCKED
+                                        and item.reasons == (BlockReason.OUTSIDE_POLICY_SCOPE,)
+                                        for _, item in result))
+
+    def test_newer_outside_policy_release_cannot_displace_authorized_candidate(self):
+        older, newer = release(100), release(101, units=(GO, PY))
+        scoped = policy(older)
+        eligible = self.evaluate(older, rules=scoped)
+        blocked = self.evaluate(newer, rules=scoped)
+        self.assertEqual(blocked.reasons, (BlockReason.OUTSIDE_POLICY_SCOPE,))
+        for order in permutations((eligible, blocked)):
+            selected = select(order)
+            self.assertEqual(tuple(item.release for item in selected if item.status is Eligibility.ELIGIBLE),
+                             (older.ref,))
+        for _, decision in self.decisions(newer, policy=scoped):
+            selected = select((eligible, decision))
+            self.assertEqual(tuple(item.release for item in selected if item.status is Eligibility.ELIGIBLE),
+                             (older.ref,))
+
+    def test_local_gate_failure_never_splits_runtime_dev_pair(self):
+        candidate = release(units=(GO, PY))
+        for failed_member in GO.unit.members:
+            for environment in Environment:
+                with self.subTest(failed_member=failed_member, environment=environment):
+                    allowed = execution_units(operation(candidate, environment), candidate,
+                                              self.decisions(candidate, environment=environment),
+                                              gates(candidate, failed=(failed_member,)),
+                                              global_gates_passed=True)
+                    self.assertEqual(allowed, (PY,) if environment is Environment.DEV else ())
+        with self.assertRaises(ValueError):
+            operation(candidate, units=('go1-26',))
+
+    def test_isolated_dev_success_does_not_authorize_incomplete_release_aggregate(self):
+        candidate = release(units=(GO, PY))
+        op = operation(candidate)
+        allowed = execution_units(op, candidate, self.decisions(candidate),
+                                  gates(candidate, failed=PY.unit.members), global_gates_passed=True)
+        self.assertEqual(allowed, (GO,))
+        succeeded = self.promoted(candidate, op)
+        confirmed = observations(candidate, current=candidate, confirmed=True)
+        pending = observations(candidate)
+        observed = (confirmed[0], pending[1])
+        self.assertFalse(aggregate_ready(candidate, Environment.DEV, (succeeded,), observed,
+                                         (event(succeeded),)))
+        failed = self.failure(candidate, op, PY)
+        self.assertFalse(aggregate_ready(candidate, Environment.DEV, (succeeded, failed), observed,
+                                         (event(succeeded), event(failed))))
+        self.assertEqual(candidate.units, (GO, PY))
 
     def test_terminal_success_requires_reconciliation_instead_of_reexecuting_same_operation(self):
         candidate = release()
