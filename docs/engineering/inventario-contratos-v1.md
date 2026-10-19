@@ -127,7 +127,7 @@ Prefixos de artifact e retenção são verificados pelo lint contra `health.json
 
 | Item | Valor (fato) | Proposta | Decisão |
 | --- | --- | --- | --- |
-| Workflows | 19 arquivos, 2.635 linhas YAML | V2 redesenha | |
+| Workflows | 19 arquivos, 2.635 linhas YAML | V2 redesenha | `catalog-certification.yml`: **D** (owner, 2026-10-18; ver §10.1) |
 | Crons | `23 3 * * *` build diário (`workflow.yml`); `7 * * * *` DEV (`dev-stable.yml`); `17 * * * *` HOM (`promote-stable.yml`); `40 5 * * *` saúde (`pipeline-health.yml`). Declarados 1:1 em `health.json.schedules` | **A**: qualquer cron da V2 que escreva em DEV/HOM só pode nascer **depois** de desligar o da V1 (T2) | |
 | Concorrência | `factory-build-publish-<repo>`, `stable-mutation-DEV-<repo>`, `stable-mutation-HOM-<repo>` (todos `cancel-in-progress: false`), `distroless-sbom-analytics`, `image-base-infra-state` | **P** semântica: lock global por destino é a arquitetura de transição aprovada (ADR-0011 D-LEASE) | |
 | Guarda de branch | `github.ref == 'refs/heads/develop'` em todo job privilegiado | **A** | |
@@ -135,6 +135,32 @@ Prefixos de artifact e retenção são verificados pelo lint contra `health.json
 | Required checks | nomes exibidos `Unit & integration tests`, `Repository & workflow lint` (IDs `test`, `lint-workflows`) | **A**: V2 define os seus e alinha Settings | |
 | Kill switches e entradas manuais | `enabled` nas policies; `--resume` só com `workflow_dispatch` e release explícita; `recover-hom` exige `reason`; `soak-hours` manual nunca abaixo da policy | **P** | |
 | Permissões | `contents: read` por padrão; `id-token: write` só nos jobs que assumem role; actions pinadas por SHA completo | **P** | |
+
+### 10.1 `catalog-certification.yml` — decisão do owner (2026-10-18)
+
+Lido em `87e59b4` (idêntico em `8f21ca4`). É um `workflow_dispatch` sem entradas que chama `build-base-images.yml` com os 16 artifacts fixos, no slot `factory-build-publish-<repo>`. Foi criado só como mecanismo temporário de validação durante a construção e a homologação inicial. Não tem controle próprio: todos os gates vêm do workflow reutilizado, que o fluxo normal (`workflow.yml`) também chama.
+
+| Item | Classificação | Decisão |
+| --- | --- | --- |
+| `catalog-certification.yml` (certificação FULL do catálogo por dispatch manual) | **D** | **D — Descontinuar** (owner, 2026-10-18). A V2 não cria esse workflow nem um dispatch exclusivo para certificação FULL. O workflow da V1 fica preservado e suspenso |
+
+Os controles que ele reutilizava são classificados separadamente. Diretriz do owner: os gates necessários entram nos fluxos operacionais normais, respeitando o escopo e os contratos de cada release unit. A ausência de certificação FULL independente não dispensa nenhuma validação de segurança.
+
+| Controle (V1, `87e59b4`) | Onde está | Proposta | Decisão |
+| --- | --- | --- | --- |
+| Validação das entradas antes de operações privilegiadas | `build-base-images.yml`, jobs `plan` e `build-push` (`validate_inputs`) | **P** | |
+| Confiança Wolfi: chave revisada e keyrings locais | `validate-base-images.yml`, job `wolfi-trust` | **P** (§12) | |
+| Regressão de confiança da imagem | `validate-base-images.yml` → `image-trust.yml` | **P** | |
+| Build Apko com lock, receita melange de CA, scans e SBOMs | `validate-base-images.yml` → executor `validate-apko-images.yml@fd44ef5` (`locked-build: true`) | **C** (T5, D4) | |
+| Contrato funcional de runtime por framework | `build-base-images.yml`, job `runtime-contract` → `test-runtime-images.yml` | **P** semântica · **C** forma | |
+| Autorização da publicação pelo contrato funcional atual e amarração do digest do par runtime/dev | `build-push`: "Authorize publication…", "Download current validated counterpart…" | **P**, por release unit | |
+| Integridade do artifact e plataformas `linux/amd64` + `linux/arm64` | `build-push`: "Verify artifact integrity and platforms" | **P** (§3) | |
+| Validação do repositório ECR pré-provisionado | `build-push`: "Validate pre-provisioned ECR repository" | **P** (§12) | |
+| Publicação multi-arch, assinatura cosign keyless, attestations SPDX (índice + 2 plataformas), provenance SLSA | `build-push` | **P** semântica; identidade do assinante **A** (§4, T1) | |
+| Identidade exata do candidato e evidência de publicação (`publication-*`) | `build-push`: "Record exact candidate identity", "Preserve publication evidence" | **C** (§8) | |
+| Slot de publicação compartilhado, sem cancelamento | `concurrency: factory-build-publish-<repo>` | **P** semântica (§10) | |
+| Encadeamento para DEV stable | `build-base-images.yml`, job `dev-stable` | Lifecycle (§2, §10), não certificação | |
+| Resumo por framework | `build-base-images.yml`, job `summary` | **C** | |
 
 ## 11. Identidade de execução (OIDC/IAM)
 
