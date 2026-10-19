@@ -1,0 +1,39 @@
+{
+  "description": "Provenance for KI-01 V1 release-unit fixtures. Every fixture is a sanitized recording of the V1 release_units() oracle, generated offline from a git-archive extraction of the V1 reference (never its working tree). No credentials, tokens, signed URLs, request IDs or account identifiers are present: the oracle is a pure pairing function over catalog artifact names only.",
+  "v1_reference": {
+    "repository": "alric-corp/alric-containers-image-base",
+    "ref": "origin/develop",
+    "sha": "87e59b4f2b5a5a55fa3d23da1cfcd76ab516ee0f",
+    "oracle": "scripts/pipeline/release/release_manifest.py::release_units",
+    "source_of_membership": "scripts/pipeline/consumer_apps/model.py::SCENARIOS (9 ordered) + CATALOG (16)"
+  },
+  "generator": {
+    "command": "git -C <v1> archive 87e59b4 | tar -x -C _out/kiro/v1-87e59b4 && .venv/bin/python _out/kiro/gen_fixtures.py",
+    "note": "Oracle exercised purely in memory; no network, no AWS, no filesystem reads of the V1 working tree. The release_units() contract is reproduced verbatim in the generator and cross-checked against the extracted module's CATALOG/SCENARIOS.",
+    "environment": "Python 3.12.13"
+  },
+  "fixtures": [
+    {
+      "path": "catalog.json",
+      "origin": "SCENARIOS + CATALOG @ 87e59b4",
+      "content": "16 catalog artifacts and the 9 canonical units (unit_id/runtime/dev/members).",
+      "sha256": "bdee775e8d80fc11c16d908739704d134c7c5a4ea499884e3b13ef3b8fd1aeef"
+    },
+    {
+      "path": "accepted.json",
+      "origin": "release_units() @ 87e59b4, all 511 complete-unit selections",
+      "content": "Every non-empty selection formed by complete units (2**9 - 1 = 511), each with its expected `units` (list of member lists in canonical order) and `unit_ids`.",
+      "sha256": "38fd14b7978806409273fb8643335038ea6b593ba4319a0f07b2de3636b721c9"
+    },
+    {
+      "path": "refused.json",
+      "origin": "release_units() @ 87e59b4 for refused inputs + V2 IssueCode mapping (CO-01 acceptance)",
+      "content": "Representative refused selections, each with the exact V1 error message and the IssueCode(s) the V2 validate_selection must raise; plus invalid-type (caller-error/TypeError) cases.",
+      "sha256": "96bae904b621d646b4c3e346ec376480ff3668563cc55162edac3b73a7b484d5"
+    }
+  ],
+  "sanitization": {
+    "forbidden_material_scan": "grep for AKIA/ASIA/X-Amz-/Authorization/request-id/ECR-registry/arn:aws/PRIVATE KEY and any 12-digit account id: none present",
+    "account_ids_or_bucket_names": "none required by these contracts; none present"
+  }
+}
