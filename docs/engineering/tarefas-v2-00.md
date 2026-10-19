@@ -25,6 +25,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 | CL-05A | Claude | PARCIAL: contrato consolidado; o I1 tem escopo próprio, e o contrato completo depende do §6–§8 | CO-02 |
 | CL-05B | Claude | INTEGRADA: I1 revisado e aprovado tecnicamente no escopo local simulado (`aba2095`); sem conformidade AWS nem autorização de operação; o próximo incremento não está autorizado | CO-02, CL-05A |
+| G2 | Claude | PROPOSTA: contrato mínimo de leitura de evidências em [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md); implementação não autorizada | CL-05B |
 
 ---
 
@@ -186,3 +187,10 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
     - A sondagem do autor mostrou que um disparo manual com `requested` explícito, `resume=True` e `op_id` novo (LC-41) a promove por uma operação nova e libera os holds. Esse comportamento ainda precisa de teste permanente e de conferência independente, e não está aprovado.
     - O sucesso da operação nova não repara a evidência histórica da anterior: o evento ausente dela continua ausente.
     - Nenhuma extensão da política depois de `FAILED` está autorizada (baseline D-FAILED, P1).
+
+## G2 — Contrato mínimo de leitura de evidências derivadas
+
+- **Responsável:** Claude. **Documento:** [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md).
+- **Situação:** PROPOSTA. O documento define um método novo de leitura, `TerminalReceipts.evidence(environment, unit, op_id)`, e a semântica do resultado: completo ou `Indeterminate`, sem snapshot entre chamadas. Define também o vínculo de cada evidência com o recibo canônico, a classificação `COMPLETE` na reconciliação e o primeiro incremento (G2.1: só leitura e classificação em DEV, sem escrita nova).
+- **Implementação:** não autorizada. A decisão D1 (mudança de interface da CL-04) é do owner; D2 a D8 estão no §8 do documento.
+- **Fora do G2:** o sucesso de um `resume` manual sobre os holds de uma operação `PROMOTED` incompleta continua em aberto, em questão separada.
