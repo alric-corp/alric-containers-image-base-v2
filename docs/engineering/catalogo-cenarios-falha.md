@@ -5,7 +5,7 @@
 | Tarefa | KI-02 (quadro V2-00) |
 | V1 de referência | `alric-corp/alric-containers-image-base` @ `87e59b4f2b5a5a55fa3d23da1cfcd76ab516ee0f` (lida só por objetos Git) |
 | Fontes | testes de lifecycle da V1, anexo A.2 do ADR-0011, procedimento G01, inventário §16 |
-| Total de cenários | **73** (50 lifecycle + 20 A.2 offline + 3 G01) |
+| Total de cenários | **77**: os **73** do KI-02 (50 lifecycle + 20 A.2 offline + 3 G01) e os **4** do suplemento da CL-05B (N1–N4) |
 | Dado-fonte | [`../../tests/fixtures/scenarios/catalog.json`](../../tests/fixtures/scenarios/catalog.json) |
 
 Este catálogo **organiza** os cenários para os testes de aceite da V2; não os
@@ -121,12 +121,24 @@ obrigatórios e correspondência entre este documento e o JSON.
 | `G01-02` | Selection replay under a 0-external-call lock reproduces the intended selection | Replaying the selection offline yields the same units without touching S3/ECR | C | V2-02 (offline replay harness for lifecycle acceptance) |
 | `G01-03` | Writer exclusivity is NOT technically guaranteed (writers exist outside the lock, incl. an admin role) | Finding: the global lock does not fence every writer; this constrains the cutover design | A | V2-03 (lease/fencing decision remains OPEN; A.4 of ADR-0011) |
 
-## Legenda P/C/A/D
+## Suplemento CL-05B — cenários novos da V2 (4)
+
+Definidos pelo Kiro em [`cenarios-adicionais-cl-05b.md`](cenarios-adicionais-cl-05b.md) (`0d33729`) e incorporados pelo integrador sem renumerar os 73 acima. Não têm origem na V1. N4a e N4b são variantes de `N4`, não IDs. A cobertura por etapa está no §10 da [CL-05A](contrato-casos-de-uso-cl-05.md); um registro aqui não é um teste executado.
+
+| ID | Cenário | Resultado esperado | P/C/A/D/N | Etapa-alvo V2 |
+| --- | --- | --- | --- | --- |
+| `N1` | Dois vencedores de produtores aceitos diferentes | `AMBIGUOUS` para o ambiente inteiro; sem desempate, sem `Operation`, nenhuma escrita | N | CL-05B I1 (PlanPromotion) |
+| `N2` | Contexto do executor ausente, incoerente com o plano ou com resultado dos gates globais não booleano | recusa antes de GATES: tentativa encerrada, unidades não iniciadas, nenhum gate e nenhuma escrita. `global_gates_passed=false` é o `A2-13`, não o N2. Coerência nunca prova exclusão de escritores (G1) | N | CL-05B I1 (ExecutePromotion DEV) |
+| `N3` | Replano sob a trava diferente do plano | `STALE` sem efeito quando vencedor, unidades, decisões ou motivos diferem; não promove o plano velho nem o novo vencedor | N | CL-05B I1 (ExecutePromotion DEV) |
+| `N4` | `op_id` que já tem holds ou recibos (variantes N4a e N4b) | recusa sem escrita e encaminhamento à reconciliação. A identidade congelada `(op_id, environment, release.ref, release.units)` separa a operação legítima incompleta do reuso indevido, e o caminho de promoção nunca é retomado na mesma invocação | N | CL-05B I1 (ExecutePromotion DEV, depois ReconcileOperation) |
+
+## Legenda P/C/A/D/N
 
 - **P** — Preservar: a V2 reproduz o comportamento da V1 exatamente.
 - **C** — Converter: comportamento mantido, mas com schema/identidade v2 (ex.: recibos terminais por unit, sidecar v2).
 - **A** — Adaptar: depende de uma decisão de fronteira (Settings, IAM, fencing) que a V2-00 não resolve.
 - **D** — Decidir: ponto genuinamente em aberto do owner/integrador.
+- **N** — Novo: cenário sem origem na V1, definido pelo contrato da V2. Só o suplemento CL-05B usa esta marca.
 
 > Nota: cenários marcados `A`/`C` que dependem de lease, fencing S3/ECR e cutover permanecem **OPEN** (ADR-0011 A.4, `FUTURE_PARALLELISM: OPEN`). Este catálogo não os fecha; apenas os organiza para as etapas V2-02/V2-03.
 

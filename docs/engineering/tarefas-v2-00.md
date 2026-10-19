@@ -17,12 +17,14 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CL-02 | Claude | INTEGRADA | CL-01 |
 | CO-01 | Codex | INTEGRADA (`1ca351b`, merge `ad945be`) | CL-01 |
 | KI-01 | Kiro | INTEGRADA (`0cb8d90`, merge `c15a0ec`) | CL-01 |
-| KI-02 | Kiro | INTEGRADA (`0cb8d90`, merge `c15a0ec`) | — |
+| KI-02 | Kiro | INTEGRADA (`0cb8d90`, merge `c15a0ec`); suplemento N1–N4 integrado (`0d33729`, merge `48ffa34`) | — |
 | KI-03 | Kiro | INTEGRADA (`0cb8d90`, merge `c15a0ec`); revisada pelo integrador, falta a revisão do owner | — |
-| CL-03 | Claude | ENTREGUE: CO-01 e KI-01..03 integradas; aguarda o encerramento da V2-00 pelo owner | CO-01, KI-01, CL-02 |
+| CL-03 | Claude | INTEGRADA: V2-00 concluída tecnicamente no escopo local em 2026-10-19 | CO-01, KI-01, CL-02 |
 | KI-04 | Kiro | BLOQUEADA até a revisão de KI-03 pelo owner | KI-03 |
 | CO-02 | Codex | INTEGRADA (`4269409`, merge `ac55cc4`) | CL-04 |
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
+| CL-05A | Claude | PARCIAL: contrato consolidado; o I1 tem escopo próprio, e o contrato completo depende do §6–§8 | CO-02 |
+| CL-05B | Claude | EM ANDAMENTO: só o incremento I1, autorizado pelo owner em 2026-10-19 | CO-02, CL-05A |
 
 ---
 
@@ -113,6 +115,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
   5. Só então `V2_FOUNDATION=IMPLEMENTED`.
 - **Situação:** integração incremental. CO-01 integrada por merge local (`ad945be`) após revisão dirigida; a CO-01 concorda com a `release_units()` real da V1 em `87e59b4` nos 65.536 subconjuntos. Suíte, CLI e instalação não editável verificadas com o domínio real.
 - **KI-01..03:** `0cb8d90` integrado por merge local (`c15a0ec`) após revisão dirigida. 72 testes, 0 skips, em 3.12 e 3.15, editável e instalado fora da raiz; os 8 testes de contrato antes em skip rodam contra o `catalog.units` real.
+- **Encerramento (2026-10-19, autorizado pelo owner):** V2-00 concluída tecnicamente no escopo local, `V2_FOUNDATION=IMPLEMENTED` nesse escopo. Os cinco critérios de aceite acima foram cumpridos na branch de integração. Isso não significa publicação remota, aprovação corporativa nem cutover. O KI-04 fica fora do encerramento, bloqueado até a revisão do KI-03 pelo owner.
 
 ## CL-04 — Contratos do lifecycle por release unit (V2-01)
 
@@ -133,3 +136,22 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
   - `e1e6027` corrigiu o escopo da policy, mas foi bloqueado por B (uma operação DEV `PROMOTE` sobre parte da release era aceita, e duas assim satisfaziam `aggregate_ready`) e por R1 (`evaluate` transformava `UNIT_HELD` ou `WATERMARK_AHEAD` de uma unidade em bloqueio da release, e `select` descartava a release que `execution_units` isolaria);
   - `1883a6f` corrigiu R1 e passou a exigir a release inteira em `PROMOTE` nos caminhos que já recebiam `Release`; `4269409` aplicou a extensão do §9 do contrato (`release` obrigatório, só por nome, em `holds_for`, `states_after_failure` e `next_phase`) e fechou B.
 - **Verificação do integrador:** operação `PROMOTE` sobre parte da release recusada pelas sete APIs de operação, em DEV e HOM; `RECOVER` DEV sobre unidade completa aceito pelos helpers e recusado por `execution_units`. C1, C2 e C1b alcançam Go pela cadeia `evaluate` → `select` → operação completa → `evaluate_units` → `execution_units`, com o hold de Python preservado e `aggregate_ready` falso. 218 testes, 0 skips, em 3.12 e 3.15, com o código da branch e com o pacote instalado fora da raiz.
+
+## CL-05A — Contrato dos casos de uso do lifecycle
+
+- **Responsável:** Claude. **Documento:** [`contrato-casos-de-uso-cl-05.md`](contrato-casos-de-uso-cl-05.md).
+- **Situação:** PARCIAL. Consolidado em `3673ebc` e atualizado depois da integração da CO-02 e do suplemento N1–N4. O primeiro incremento (§9) tem escopo próprio; o contrato completo ainda depende das decisões P1–P3 (§7), das mudanças de interface G2–G6 (§6) e das capacidades adiadas (§8).
+- **Rastreabilidade (§10):** os 77 registros do `catalog.json` (73 do KI-02 e N1–N4 do suplemento) aparecem cada um num único grupo; 39 estão no I1.
+
+## CL-05B — Casos de uso do lifecycle, incremento I1
+
+- **Responsável:** Claude. **Autorização:** owner, 2026-10-19, só para o I1 da CL-05A §9. **Branch e diretório:** `v2-00/claude-foundation`, `claude-foundation/`.
+- **Caminhos de escrita, registrados antes do código:**
+  - `src/distroless_factory/lifecycle/usecases.py` (novo): `plan_promotion`, `execute_promotion`, `reconcile_operation` e os tipos de entrada e saída dos casos de uso;
+  - `tests/unit/lifecycle/usecase_fakes.py` (novo): portas em memória que implementam os `Protocol` da CL-04, com registro de chamadas e injeção de erro por chamada;
+  - `tests/unit/lifecycle/test_usecases.py` (novo): um teste por cenário do I1, com o ID no nome;
+  - `tests/unit/lifecycle/test_usecases_contract.py` (novo): rastreabilidade do §10 contra o `catalog.json` e os nomes dos testes;
+  - `tests/architecture/test_boundaries.py` e `tests/architecture/test_domain_import.py`: só a proibição de `rules` importar os casos de uso e a prova de import sem efeito do módulo novo (CL-05A §9, item 3);
+  - este quadro, o README e o §9–§10 da CL-05A, só para o estado.
+- **Interfaces utilizadas (somente leitura):** `lifecycle.identity`, `lifecycle.model`, `lifecycle.ports`, `lifecycle.rules`, `catalog`. Nenhuma porta, modelo ou regra nova.
+- **Aceite:** CL-05A §9, critérios 1 a 9, sobre os 39 cenários do I1 do §10.

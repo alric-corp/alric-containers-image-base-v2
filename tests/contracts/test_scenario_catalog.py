@@ -1,6 +1,8 @@
 """KI-02 scenario catalog: unique ids, required fields, JSON <-> doc consistency.
 
-No code interface is used; this guards the catalog data itself. No network/AWS.
+The 73 original scenarios keep their ids; the CL-05B supplement adds N1-N4 in a
+group of its own, never renumbering them. No code interface is used; this guards
+the catalog data itself. No network/AWS.
 """
 import json
 import re
@@ -12,8 +14,11 @@ CATALOG = ROOT / 'tests' / 'fixtures' / 'scenarios' / 'catalog.json'
 DOC = ROOT / 'docs' / 'engineering' / 'catalogo-cenarios-falha.md'
 
 REQUIRED = {'id', 'group', 'source', 'v1_behavior', 'proposal', 'v2_target_step'}
-VALID_PROPOSAL = {'P', 'C', 'A', 'D'}
+VALID_PROPOSAL = {'P', 'C', 'A', 'D', 'N'}
 ID_RE = re.compile(r'^(LC|A2|G01)-\d{2}$')
+SUPPLEMENT = 'cl05b-supplement'
+SUPPLEMENT_ID_RE = re.compile(r'^N[1-9]$')
+DOC_ID_RE = re.compile(r'`((?:LC|A2|G01)-\d{2}|N[1-9])`')
 
 
 class ScenarioCatalogTests(unittest.TestCase):
@@ -26,8 +31,16 @@ class ScenarioCatalogTests(unittest.TestCase):
     def test_ids_are_unique_and_well_formed(self):
         ids = [s['id'] for s in self.scenarios]
         self.assertEqual(len(ids), len(set(ids)), 'duplicate scenario id')
-        for sid in ids:
-            self.assertRegex(sid, ID_RE, f'malformed id: {sid}')
+        for s in self.scenarios:
+            pattern = SUPPLEMENT_ID_RE if s['group'] == SUPPLEMENT else ID_RE
+            self.assertRegex(s['id'], pattern, f'malformed id: {s["id"]}')
+
+    def test_only_the_supplement_is_new_to_v2(self):
+        for s in self.scenarios:
+            with self.subTest(scenario=s['id']):
+                self.assertEqual(s['group'] == SUPPLEMENT, s['proposal'] == 'N')
+        self.assertEqual([s['id'] for s in self.scenarios if s['group'] == SUPPLEMENT],
+                         ['N1', 'N2', 'N3', 'N4'])
 
     def test_every_scenario_has_the_required_fields_and_a_source(self):
         for s in self.scenarios:
@@ -44,7 +57,12 @@ class ScenarioCatalogTests(unittest.TestCase):
         self.assertEqual(groups['lifecycle'], 50)
         self.assertEqual(groups['adr0011-a2-offline'], 20)
         self.assertEqual(groups['g01-dev-recovery'], 3)
+        self.assertEqual(groups[SUPPLEMENT], 4)
+        self.assertEqual(set(groups), {'lifecycle', 'adr0011-a2-offline', 'g01-dev-recovery', SUPPLEMENT})
+        self.assertEqual(counts['ki02_total'], 73)
+        self.assertEqual(counts['cl05b_supplement'], groups[SUPPLEMENT])
         self.assertEqual(counts['total'], len(self.scenarios))
+        self.assertEqual(counts['total'], counts['ki02_total'] + counts['cl05b_supplement'])
         bd = counts['lifecycle_breakdown']
         self.assertEqual(bd['test_lifecycle.py'] + bd['test_lifecycle_acceptance.py']
                          + bd['test_release_granularity.py'], 50)
@@ -62,7 +80,7 @@ class ScenarioCatalogTests(unittest.TestCase):
 
     def test_document_declares_no_id_absent_from_json(self):
         json_ids = {s['id'] for s in self.scenarios}
-        doc_ids = set(re.findall(r'`((?:LC|A2|G01)-\d{2})`', self.doc))
+        doc_ids = set(DOC_ID_RE.findall(self.doc))
         self.assertEqual(doc_ids - json_ids, set(),
                          'document references ids not in the JSON')
 

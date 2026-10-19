@@ -3,10 +3,13 @@
 Factory Distroless V2: pacote Python `distroless_factory`, organizado por
 capacidades, com domínio puro e a linha de comando `distroless-factory`.
 
-> **Estado:** V2-00 integrada localmente e aguardando o encerramento pelo owner.
-> Esta branch tem o empacotamento, o contrato compartilhado do catálogo, a CLI, o
-> domínio das nove unidades (CO-01), as fixtures e os testes de contrato da V1
-> (KI-01), o catálogo de cenários de falha (KI-02) e a revisão do modelo S3 (KI-03). Ver
+> **Estado:** V2-00 concluída tecnicamente no escopo local (sem publicação remota,
+> aprovação corporativa ou cutover). Esta branch tem o empacotamento, o contrato
+> compartilhado do catálogo, a CLI, o domínio das nove unidades (CO-01), as fixtures
+> e os testes de contrato da V1 (KI-01), o catálogo de cenários de falha (KI-02 e o
+> suplemento N1–N4), a revisão do modelo S3 (KI-03), os contratos do lifecycle
+> (CL-04) e as regras puras (CO-02). O primeiro incremento dos casos de uso (CL-05B)
+> está em andamento. Ver
 > [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md).
 
 ## Requisitos

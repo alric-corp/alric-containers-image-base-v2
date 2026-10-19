@@ -2,13 +2,13 @@
 
 | Informação | Valor |
 | --- | --- |
-| Data | 2026-10-19, consolidado depois da revisão cruzada |
-| Tarefa | CL-05A, contrato de projeto. A implementação é a CL-05B, ainda não autorizada |
+| Data | 2026-10-19, consolidado depois da revisão cruzada; estado atualizado depois da integração da CO-02 e do suplemento N1–N4 |
+| Tarefa | CL-05A, contrato de projeto. A implementação é a CL-05B, autorizada pelo owner em 2026-10-19 só para o primeiro incremento (§9) |
 | Responsável | Claude (fundação e integração) |
 | Base | `c32ec9e`; interfaces da CL-04 congeladas em `872d626`; versão anterior deste documento em `fda8d76` |
-| Regras puras | CO-02 não integrada: o `e1e6027` voltou ao Codex para corrigir B e R1 (§2). Os nomes de função citados são os do `e1e6027` |
-| Fontes | ADR-0010, ADR-0011 e anexo A.1–A.5 da V1 em `87e59b4`; `lifecycle.py` da V1 em `87e59b4`; [`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md); [`catalogo-cenarios-falha.md`](catalogo-cenarios-falha.md); revisão cruzada do Codex e do Kiro, tratada como proposta |
-| Estado | **PARCIAL.** O primeiro incremento (§9) usa só contratos estabelecidos e baselines. O escopo completo depende das correções B e R1, das decisões do §7, das mudanças de interface do §6 e das capacidades adiadas do §8 |
+| Regras puras | CO-02 integrada: entrega `4269409`, merge `ac55cc4`, com B e R1 corrigidos (§2). Os nomes de função citados são os do `4269409`; `next_phase`, `holds_for` e `states_after_failure` recebem `release` só por nome ([`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md) §9) |
+| Fontes | ADR-0010, ADR-0011 e anexo A.1–A.5 da V1 em `87e59b4`; `lifecycle.py` da V1 em `87e59b4`; [`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md); [`catalogo-cenarios-falha.md`](catalogo-cenarios-falha.md); [`cenarios-adicionais-cl-05b.md`](cenarios-adicionais-cl-05b.md) (N1–N4, `0d33729`); revisão cruzada do Codex e do Kiro, tratada como proposta |
+| Estado | **PARCIAL.** O primeiro incremento (§9) tem escopo próprio e usa só contratos estabelecidos e baselines. O contrato completo ainda depende das decisões do §7, das mudanças de interface do §6 e das capacidades adiadas do §8. Código verde em ambiente local não comprova a operação hospedada |
 
 Nada aqui está implementado, e nenhum cenário é dado como coberto. Cada regra leva uma marca:
 - **[E]** contrato estabelecido, com a fonte;
@@ -33,20 +33,20 @@ Nada aqui está implementado, e nenhum cenário é dado como coberto. Cada regra
 | O agregado v1 é autoritativo para o recovery v1. O agregado v2 é tudo ou nada | D-TERMINAL |
 | Watermark monotônico. Nenhuma ordem entre produtores: estado de outro produtor produz `PRODUCER_ORDER_UNDEFINED` | INV5; CO-02 §3; T3 |
 | Mais de um vencedor de produtores diferentes é ambiguidade explícita: nenhuma promoção e nenhum desempate | owner |
-| O recovery individual v2 exige contrato operacional próprio. `recovery_target` só valida | owner; `e1e6027` |
+| O recovery individual v2 exige contrato operacional próprio. `recovery_target` só valida | owner; `4269409` |
 | Stable existente sem estado confiável produz `STABLE_DIVERGED`. Nenhum bootstrap ou adoção silenciosa | owner (D-BOOT); `evaluate` |
 
 ## 2. Coerência com a CO-02
 
-| Contrato | No `e1e6027` | Correção | Na CL-05B |
+| Contrato | Na CO-02 integrada (`4269409`) | Correção | Na CL-05B |
 | --- | --- | --- | --- |
-| Escopo completo da operação de promoção | HOM recusa subconjunto. DEV aceita uma operação `PROMOTE` sobre parte da release (B) | Codex | o caso de uso cria sempre `Operation(op_id, environment, release.ref, release.units)` |
+| Escopo completo da operação de promoção | atendido: toda API que recebe a operação recusa `PROMOTE` sobre parte da release, em DEV e em HOM (B, fechado em `4269409`) | — | o caso de uso cria sempre `Operation(op_id, environment, release.ref, release.units)` |
 | Autorização global da release | atendida: com policy incompleta, nenhum caminho executa unidade alguma | — | usada como está |
 | Isolamento local DEV no conjunto executável | atendido: `execution_units` isola a falha local comprovada dentro da operação completa (A2-13, LC-48) | — | usado como está |
-| Seleção capaz de alcançar esse isolamento | não atendida (R1): `evaluate` trata motivo local como da release, e `select` não aceita decisões por unidade | Codex | consome a regra corrigida; nunca deriva a elegibilidade da release das decisões por unidade |
+| Seleção capaz de alcançar esse isolamento | atendida: em DEV, `evaluate` mantém a release selecionável quando há unidade elegível e nenhum bloqueio global (R1, fechado em `1883a6f`) | — | consome a regra corrigida; nunca deriva a elegibilidade da release das decisões por unidade |
 | HOM global na transição | atendido | — | usado como está |
 
-A classificação abaixo ficou estabelecida [E] com a devolução do R1 ao Codex. A última linha é esclarecimento [C] dos casos de uso.
+A classificação abaixo ficou estabelecida [E] com a correção do R1. A última linha é esclarecimento [C] dos casos de uso.
 
 | Condição | DEV | HOM |
 | --- | --- | --- |
@@ -168,7 +168,7 @@ Toda a seção crítica, do replanejamento ao último estado, corre dentro da tr
 | estados finais | escrita parcial | holds conservadores (LC-34) | `PROMOTED` permanece | `NÃO_RESOLVIDA` | encerrada |
 
 - **Sem `FAILED` depois de `RECEIPT`** [E]: o modelo só aceita fases anteriores ao recibo.
-- **Operação nova depois de `FAILED`:** vale o baseline do `e1e6027`, em que `execution_units` exclui a unidade daquela release e daquele ambiente, até a decisão P1.
+- **Operação nova depois de `FAILED`:** vale o baseline da CO-02 integrada, em que `execution_units` exclui a unidade daquela release e daquele ambiente, até a decisão P1.
 - **Retry interno:** é a repetição limitada de um passo na mesma execução, com o mesmo `op_id` e o mesmo objeto proposto, inclusive `completed_at`.
 - **Rerun:** gera `op_id` novo, encontra `UNIT_HELD` ou o `FAILED` anterior e não reabre nada.
 
@@ -251,7 +251,7 @@ Uma interrupção só é dada como resolvida quando a autoridade existe e os met
 Nenhuma delas vale no I1. O I1 usa o baseline de cada uma.
 
 **P1. D-FAILED: o resultado terminal encerra a operação, não a release**
-- **Baseline (`e1e6027`):** depois de um `FAILED`, `execution_units` exclui a unidade de qualquer operação nova daquela release e daquele ambiente. Na prática, é um veto até um recovery ou uma release nova.
+- **Baseline (CO-02 integrada):** depois de um `FAILED`, `execution_units` exclui a unidade de qualquer operação nova daquela release e daquele ambiente. Na prática, é um veto até um recovery ou uma release nova.
 - **Proposta:** `FAILED` encerra só a operação. Uma operação nova sobre a mesma (release, unidade, ambiente) exige:
   - `op_id` novo, em disparo manual com release explícita, como o `resume` (LC-41);
   - motivo registrado;
@@ -308,10 +308,10 @@ Não há proposta de terceiro `TerminalStatus` nem de conversão de timeout em `
 
 **Fora:** execução HOM, recovery, agregado persistido, leitura de evidência, nova tentativa depois de `FAILED`, adoção de stable, AWS.
 
-**Pré-requisitos:**
-- CO-02 integrada com B e R1 corrigidos;
-- autorização do owner para a CL-05B;
-- IDs do Kiro para N1–N4 (§10). Até lá, esses testes existem sem ID e ficam fora do teste de rastreabilidade.
+**Pré-requisitos, todos cumpridos em 2026-10-19:**
+- CO-02 integrada com B e R1 corrigidos (`ac55cc4`);
+- autorização do owner para a CL-05B, limitada a este incremento;
+- IDs N1–N4, definidos pelo Kiro e incorporados ao `catalog.json` pelo integrador (§10).
 
 **Limites:**
 - nenhum recibo antes da admissão;
@@ -351,8 +351,8 @@ Não há proposta de terceiro `TerminalStatus` nem de conversão de timeout em `
 
 Cada cenário aparece em um único grupo. "I1" é teste de caso de uso com portas em memória e falhas injetadas. Nenhum cenário está implementado.
 
-- **I1, PlanPromotion:** `LC-01`, `LC-06`, `LC-08`, `LC-20`, `LC-24`, `LC-27`, `LC-28`, `LC-30`, `LC-31`, `LC-41`, `LC-42`, `LC-45`, `LC-46`, `LC-47`, `LC-49`, `G01-02`.
-- **I1, ExecutePromotion em DEV:** `LC-10`, `LC-11`, `LC-12`, `LC-18`, `LC-29`, `LC-32`, `LC-34`, `LC-35`, `LC-48`, `A2-05`, `A2-06`, `A2-07`, `A2-11`, `A2-13`, `A2-17`.
+- **I1, PlanPromotion:** `LC-01`, `LC-06`, `LC-08`, `LC-20`, `LC-24`, `LC-27`, `LC-28`, `LC-30`, `LC-31`, `LC-41`, `LC-42`, `LC-45`, `LC-46`, `LC-47`, `LC-49`, `G01-02`, `N1`.
+- **I1, ExecutePromotion em DEV:** `LC-10`, `LC-11`, `LC-12`, `LC-18`, `LC-29`, `LC-32`, `LC-34`, `LC-35`, `LC-48`, `A2-05`, `A2-06`, `A2-07`, `A2-11`, `A2-13`, `A2-17`, `N2`, `N3`, `N4`.
 - **I1, ReconcileOperation:** `LC-33`, `A2-08`, `A2-09`, `A2-20`.
 - **Adiado, execução HOM:** `LC-14`, `LC-36`.
 - **Adiado, PlanRecovery:** `LC-15`, `LC-37`, `LC-38`, `LC-39`, `A2-15`, `A2-16`.
@@ -376,8 +376,12 @@ Cada cenário aparece em um único grupo. "I1" é teste de caso de uso com porta
 | promoção parcial HOM sem autoridade | `LC-47`, `A2-13`, `A2-17` | I1 |
 | ambiguidade entre produtores | N1 | I1, PlanPromotion |
 
-Cenários sem ID no KI-02, a catalogar pelo Kiro:
-- **N1:** dois vencedores de produtores diferentes resultam em `AMBIGUOUS`, sem efeito.
-- **N2:** uma execução cujo contexto do executor não coincide com o plano é recusada, sem efeito.
-- **N3:** um plano obsoleto, cujo vencedor mudou entre o plano e a execução, é recusado, sem efeito.
-- **N4:** um `op_id` reutilizado é recusado e encaminhado à reconciliação.
+`N1`–`N4` são os cenários novos da V2. O Kiro os definiu em [`cenarios-adicionais-cl-05b.md`](cenarios-adicionais-cl-05b.md), e o integrador os incorporou ao `catalog.json` sem renumerar o histórico. N4a e N4b são variantes do `N4`, não IDs.
+
+| Conjunto | Cenários | No I1 |
+| --- | --- | --- |
+| KI-02 | 73 | 35: PlanPromotion 16, ExecutePromotion 15, ReconcileOperation 4 |
+| Suplemento CL-05B | 4 | 4: PlanPromotion `N1`; ExecutePromotion `N2`, `N3`, `N4` |
+| Total do catálogo | 77 | 39 |
+
+A classificação da CO-02 continua relativa aos 73 do KI-02: 43 atribuídos às regras, 3 já cobertos e 27 fora. Um registro no catálogo não é um teste executado.

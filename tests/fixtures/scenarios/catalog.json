@@ -1,5 +1,5 @@
 {
-  "description": "KI-02 failure-scenario catalog for the Factory Distroless V2. Each scenario is traced to a V1 test, an ADR-0011 A.2 row, or the G01 procedure. No scenario is source-less. Counts are reconciled with inventory §16.",
+  "description": "KI-02 failure-scenario catalog for the Factory Distroless V2. Each scenario is traced to a V1 test, an ADR-0011 A.2 row, the G01 procedure or, for N1-N4, the CL-05B supplement. No scenario is source-less. Counts are reconciled with inventory §16; the supplement adds 4 V2 scenarios without renumbering the original 73.",
   "v1_reference_sha": "87e59b4f2b5a5a55fa3d23da1cfcd76ab516ee0f",
   "counts": {
     "lifecycle": 50,
@@ -10,7 +10,9 @@
     },
     "adr0011_a2_offline": 20,
     "g01_dev_recovery": 3,
-    "total": 73
+    "ki02_total": 73,
+    "cl05b_supplement": 4,
+    "total": 77
   },
   "scenarios": [
     {
@@ -639,6 +641,42 @@
       "note": "Finding: the global lock does not fence every writer; this constrains the cutover design",
       "proposal": "A",
       "v2_target_step": "V2-03 (lease/fencing decision remains OPEN; A.4 of ADR-0011)"
+    },
+    {
+      "id": "N1",
+      "group": "cl05b-supplement",
+      "source": "docs/engineering/cenarios-adicionais-cl-05b.md#N1@0d33729",
+      "v1_behavior": "None: new V2 scenario, two winners from different accepted producers",
+      "expected": "status `AMBIGUOUS` for the whole environment; no tie-break, no `Operation`, zero writes",
+      "proposal": "N",
+      "v2_target_step": "CL-05B I1 (PlanPromotion; use-case test with in-memory ports)"
+    },
+    {
+      "id": "N2",
+      "group": "cl05b-supplement",
+      "source": "docs/engineering/cenarios-adicionais-cl-05b.md#N2@0d33729",
+      "v1_behavior": "None: new V2 scenario, executor context missing, incoherent with the plan or with a non-boolean global gate outcome",
+      "expected": "refused before GATES: attempt ended, every unit not started, no gate and no write; `global_gates_passed=false` is A2-13, not N2; coherence never proves writer exclusion (G1)",
+      "proposal": "N",
+      "v2_target_step": "CL-05B I1 (ExecutePromotion DEV; use-case test with in-memory ports)"
+    },
+    {
+      "id": "N3",
+      "group": "cl05b-supplement",
+      "source": "docs/engineering/cenarios-adicionais-cl-05b.md#N3@0d33729",
+      "v1_behavior": "None: new V2 scenario, the replan under the lock differs from the plan",
+      "expected": "`STALE` without effect when winner, units, decisions or reasons differ; neither the old plan nor the new winner is promoted",
+      "proposal": "N",
+      "v2_target_step": "CL-05B I1 (ExecutePromotion DEV; use-case test with in-memory ports)"
+    },
+    {
+      "id": "N4",
+      "group": "cl05b-supplement",
+      "source": "docs/engineering/cenarios-adicionais-cl-05b.md#N4@0d33729",
+      "v1_behavior": "None: new V2 scenario, the op_id already has holds or receipts (variants N4a and N4b)",
+      "expected": "refused without writes and routed to reconciliation; the frozen identity (op_id, environment, release.ref, release.units) separates a legitimately incomplete operation from a reused op_id; the promotion path never resumes in the same invocation",
+      "proposal": "N",
+      "v2_target_step": "CL-05B I1 (ExecutePromotion DEV, then ReconcileOperation; use-case test with in-memory ports)"
     }
   ]
 }
