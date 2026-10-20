@@ -13,15 +13,15 @@ from unittest.mock import patch
 from distroless_factory.lifecycle import rules
 from distroless_factory.lifecycle.identity import OperationId, UnitId
 from distroless_factory.lifecycle.model import (
-    ArtifactState, DerivedEvidence, EvidenceKind, HoldCause, Operation, OperationPhase, StableObservation,
-    UnitObservation, Watermark,
+    ArtifactState, DerivedEvidence, EvidenceKind, Hold, HoldCause, Operation, OperationPhase, StableObservation,
+    TerminalReceipt, TerminalStatus, UnitObservation, Watermark,
 )
 from distroless_factory.lifecycle.ports import AccessDenied, Indeterminate, RecordIntegrityError
 from distroless_factory.lifecycle.usecases import (
     EvidenceVerdict, ReconcileClass, ReconcileMode, execute_promotion, plan_promotion, reconcile_operation,
 )
 from tests.unit.lifecycle.usecase_fakes import (
-    DEV, GO, HOM, NOW, OP, OTHER, PY, WRITES, World, context, release,
+    DEV, GO, HOM, NOW, OP, OTHER, PY, WRITES, World, context, digest, release,
 )
 
 OP2 = OperationId.parse('op-promote-r201-a1')
@@ -378,6 +378,120 @@ class EvidenceReconciliationTests(EvidenceCase):
         self.world.publish(release(100), environments=(DEV, HOM))
         plan_promotion(self.world.ports, HOM, OP)
         self.assertNotIn('TerminalReceipts.evidence', self.world.names())
+
+
+class ReviewRegressionTests(EvidenceCase):
+    """Two defects found by the targeted review of bbe0f16: COMPLETE needs one digest per member
+    in release, receipt, stable and final state, and a later read error keeps a verdict already
+    established. Both stay as permanent regressions."""
+
+    def diverging(self, digests):
+        """The release and the final states keep the release digests; the receipt, written once in
+        the arrangement, and stable name ``digests``. Every other fact agrees."""
+        receipt = TerminalReceipt(GO, OP, DEV, self.r100.ref, TerminalStatus.PROMOTED, NOW, digests)
+        self.world.receipts[DEV, GO, OP] = receipt
+        self.world.current(self.r100, units=(GO,))
+        self.world.stable.update({(DEV, name): value for name, value in digests})
+        return receipt
+
+    def test_complete_needs_one_digest_per_member_in_release_receipt_stable_and_state(self):
+        runtime, dev = GO.unit.members
+        cases = {
+            # Digest B in receipt and stable for one member; A in its release and final state.
+            f'{runtime} differs': lambda found: ((runtime, digest(999_000)), (dev, found[dev])),
+            f'{dev} differs': lambda found: ((runtime, found[runtime]), (dev, digest(999_000))),
+            # The same values swapped between members: only the artifact-digest pairing breaks.
+            'members swapped': lambda found: ((runtime, found[dev]), (dev, found[runtime])),
+        }
+        for name, digests in cases.items():
+            for verdict in (CONSISTENT, ABSENT):
+                with self.subTest(case=name, evidence=verdict):
+                    self.reset()
+                    found = {member: self.r100.image(member).digest for member in GO.unit.members}
+                    receipt = self.diverging(digests(found))
+                    if verdict is CONSISTENT:
+                        self.store(self.event(at=receipt.completed_at))
+                    self.assertNotEqual(receipt.digests, tuple(found.items()))
+                    self.assertEqual(tuple((member, self.world.state(member).digest) for member in GO.unit.members),
+                                     tuple(found.items()))
+                    # The evidence still agrees with the receipt; the release does not.
+                    self.assertEqual(self.judged(self.reconcile_both()), (ReconcileClass.CONFLICT, verdict))
+                    self.assertIs(self.world.receipts[DEV, GO, OP], receipt)
+
+    def test_complete_keeps_distinct_member_digests_and_the_other_guards(self):
+        runtime, dev = GO.unit.members
+        self.assertNotEqual(self.r100.image(runtime).digest, self.r100.image(dev).digest)
+        receipt = self.promoted()
+        self.store(self.event(at=receipt.completed_at))
+        for name in GO.unit.members:
+            self.assertEqual({self.r100.image(name).digest, dict(receipt.digests)[name], self.world.stable[DEV, name],
+                              self.world.state(name).digest}, {self.r100.image(name).digest})
+        self.assertEqual(self.judged(self.reconcile_both()), (ReconcileClass.COMPLETE, CONSISTENT))
+        newer = release(101)
+        held = Hold(HoldCause.INCOMPLETE_OPERATION, 'Interrupted.', self.r100.ref, OP)
+        guards = {
+            'own hold': (lambda: self.world.states.update({(DEV, runtime): ArtifactState(
+                DEV, runtime, self.r100.ref, self.r100.image(runtime).digest, Watermark(self.r100.ref), held)}),
+                ReconcileClass.PROMOTED_INCOMPLETE),
+            'later state': (lambda: self.world.current(self.world.publish(newer), units=(GO,)),
+                            ReconcileClass.CONFLICT),
+            'newer watermark': (lambda: self.world.states.update({(DEV, dev): ArtifactState(
+                DEV, dev, self.r100.ref, self.r100.image(dev).digest, Watermark(newer.ref))}),
+                ReconcileClass.PROMOTED_UNVERIFIED),
+        }
+        for name, (arrange, expected) in guards.items():
+            with self.subTest(guard=name):
+                self.reset()
+                receipt = self.promoted()
+                self.store(self.event(at=receipt.completed_at))
+                arrange()
+                self.assertEqual(self.judged(self.reconcile_both()), (expected, CONSISTENT))
+
+    def test_a_later_stable_error_keeps_the_verdict_already_established(self):
+        for verdict in (CONSISTENT, ABSENT):
+            for error in (AccessDenied('Denied.'), Indeterminate('No answer.')):
+                with self.subTest(evidence=verdict, error=type(error).__name__):
+                    self.reset()
+                    receipt = self.promoted()
+                    if verdict is CONSISTENT:
+                        self.store(self.event(at=receipt.completed_at))
+                    # Both reconciliations reach go1-26-dev once, after the evidence read.
+                    self.world.fail('ImageRegistry.read_stable', error, times=2,
+                                    when=lambda environment, name: name == 'go1-26-dev')
+                    item = self.reconcile_both().unit(GO)
+                    self.assertEqual((item.classification, item.evidence), (ReconcileClass.INDETERMINATE, verdict))
+                    self.assertIn(f'{type(error).__name__}: {error}', item.detail)
+
+    def test_a_verdict_is_never_fabricated_carried_over_or_erased(self):
+        go, py = self.promoted(GO), self.promoted(PY)
+        self.store(self.event(at=go.completed_at), self.event(unit=PY, at=py.completed_at))
+        # The evidence read of PY fails after GO was judged in the same call.
+        self.world.fail('TerminalReceipts.evidence', Indeterminate('No answer.'), times=2,
+                        when=lambda environment, unit, op_id: unit == PY)
+        result = self.reconcile_both()
+        self.assertEqual(self.judged(result, GO), (ReconcileClass.COMPLETE, CONSISTENT))
+        self.assertEqual(self.judged(result, PY), (ReconcileClass.INDETERMINATE, None))
+        # A later call whose own evidence read fails never reuses an earlier verdict.
+        self.world.fail('TerminalReceipts.evidence', AccessDenied('Denied.'), times=2,
+                        when=lambda environment, unit, op_id: unit == GO)
+        self.assertEqual(self.judged(self.reconcile_both()), (ReconcileClass.INDETERMINATE, None))
+        # An error before the evidence read never fabricates a verdict, and the read never happens.
+        earlier = (('TerminalReceipts.read', lambda environment, unit, op_id: unit == GO),
+                   ('TerminalReceipts.history', lambda environment, unit: unit == GO))
+        for method, when in earlier:
+            with self.subTest(failing=method):
+                self.world.fail(method, Indeterminate('No answer.'), times=2, when=when)
+                mark = len(self.world.calls)
+                self.assertEqual(self.judged(self.reconcile_both()), (ReconcileClass.INDETERMINATE, None))
+                self.assertNotIn(('TerminalReceipts.evidence', DEV, GO, OP), self.world.calls[mark:])
+        # Contradicting evidence stops before stable is read, so no later error can replace it.
+        self.reset()
+        receipt = self.promoted()
+        self.store(self.event(FAILED, at=receipt.completed_at))
+        self.world.fail('ImageRegistry.read_stable', Indeterminate('No answer.'), times=2)
+        mark = len(self.world.calls)
+        self.assertEqual(self.judged(self.reconcile_both()), (ReconcileClass.CONFLICT, CONTRADICTORY))
+        self.assertNotIn('ImageRegistry.read_stable', [call[0] for call in self.world.calls[mark:]])
 
 
 if __name__ == '__main__':

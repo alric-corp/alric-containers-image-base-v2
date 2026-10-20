@@ -784,10 +784,12 @@ class OperationReconciliation:
         return next(item for item in self.units if item.unit == unit)
 
 
-def _unreadable(unit, error):
+def _unreadable(unit, error, evidence=None, note=''):
+    """A read that did not conclude; a verdict already established for the unit stays (G2 §4.1)."""
     if isinstance(error, (Indeterminate, AccessDenied)):
-        return UnitReconciliation(unit, ReconcileClass.INDETERMINATE, f'{_describe(error)}; repeat later.')
-    return UnitReconciliation(unit, ReconcileClass.CONFLICT, f'{_describe(error)}; stop.')
+        return UnitReconciliation(unit, ReconcileClass.INDETERMINATE, f'{_describe(error)}; repeat later.{note}',
+                                  evidence=evidence)
+    return UnitReconciliation(unit, ReconcileClass.CONFLICT, f'{_describe(error)}; stop.{note}', evidence=evidence)
 
 
 def reconcile_operation(ports: LifecyclePorts, environment: Environment, *, op_id: OperationId | None = None,
@@ -921,7 +923,7 @@ class _Reconciliation:
         try:
             stable = tuple(_stable(self.ports, self.environment, name) for name in unit.unit.members)
         except PortError as error:
-            return _unreadable(unit, error)
+            return _unreadable(unit, error, verdict, note)
         observation = UnitObservation(unit, self.environment, states, stable)
         operation = Operation(self.op_id, self.environment, release.ref, release.units)
         if receipt.status is TerminalStatus.FAILED:
@@ -977,6 +979,12 @@ class _Reconciliation:
             return UnitReconciliation(unit, ReconcileClass.PROMOTED_INCOMPLETE, (
                 f'The holds stay: G2.1 reads the evidence ({verdict}) but never releases holds or writes an '
                 'event (G2 D6).' + note), evidence=verdict)
+        # One digest per member in release, receipt, stable and final state: the receipt against
+        # the release here, then stable against the receipt and each state against the release.
+        if receipt.digests != tuple((name, release.image(name).digest) for name in unit.unit.members):
+            return UnitReconciliation(unit, ReconcileClass.CONFLICT, (
+                'The PROMOTED receipt binds member digests other than its release; nothing is concluded.' + note),
+                evidence=verdict)
         final = confirms and all(not state.held and state.current == release.ref
                                  and state.digest == release.image(state.artifact).digest for state in states)
         if not final:
