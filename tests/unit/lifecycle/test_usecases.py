@@ -755,8 +755,12 @@ class ReconcileOperationTests(UseCaseCase):
         self.assertEqual(self.reconcile()[0].unit(GO).classification, ReconcileClass.PROMOTED_INCOMPLETE)
         mark = len(world.writes())
         repaired = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
-        self.assertEqual((repaired.classification, repaired.repaired), (ReconcileClass.PROMOTED_INCOMPLETE, ()))
-        self.assertEqual(world.writes()[mark:], [])
+        # G2.2A: REPAIR writes only the deterministic event of the persisted receipt; the holds stay.
+        event = DerivedEvidence(EvidenceKind.COMPLETED, GO, OP, DEV, self.r100.ref,
+                                world.receipts[DEV, GO, OP].completed_at)
+        self.assertEqual((repaired.classification, repaired.repaired),
+                         (ReconcileClass.PROMOTED_INCOMPLETE, ('event',)))
+        self.assertEqual(world.writes()[mark:], [('TerminalReceipts.record', event)])
         self.held_by(GO_MEMBERS, HoldCause.WRITE_IN_PROGRESS)
         # Not persisted: the authority is missing and reconciliation never creates it.
         self.reset()
@@ -781,11 +785,14 @@ class ReconcileOperationTests(UseCaseCase):
         self.assertEqual(report.unit(GO).outcome, UnitOutcome.PROMOTED)
         self.assertEqual(self.world.receipts[DEV, GO, OP], creates[0])
         mark = len(self.world.writes())
-        for _ in range(2):
+        event = DerivedEvidence(EvidenceKind.COMPLETED, GO, OP, DEV, self.r100.ref, creates[0].completed_at)
+        # G2.2A: the first REPAIR writes the missing event once; the second finds it and writes nothing.
+        for written in (('event',), ()):
             repaired = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
-            self.assertEqual((repaired.classification, repaired.repaired), (ReconcileClass.PROMOTED_INCOMPLETE, ()))
-        self.assertEqual(self.world.writes()[mark:], [])
-        self.assertEqual(self.world.events, {})
+            self.assertEqual((repaired.classification, repaired.repaired),
+                             (ReconcileClass.PROMOTED_INCOMPLETE, written))
+        self.assertEqual(self.world.writes()[mark:], [('TerminalReceipts.record', event)])
+        self.assertEqual(self.world.events, {(DEV, GO, OP, EvidenceKind.COMPLETED): event})
         self.held_by(GO_MEMBERS, HoldCause.WRITE_IN_PROGRESS)
 
     def test_a2_20_failed_terminal_is_never_reopened(self):
@@ -823,7 +830,8 @@ class ReconcileOperationTests(UseCaseCase):
         self.execute()
         self.world.events.clear()  # G2.1: receipt and final states remain, the derived event does not
         mark = len(self.world.writes())
-        result = self.reconcile(mode=ReconcileMode.REPAIR)[0]
+        # INSPECT: since G2.2A, REPAIR writes the missing event (test_g2_event_repair.py).
+        result = self.reconcile()[0]
         self.assertEqual({(item.classification, item.evidence) for item in result.units},
                          {(ReconcileClass.PROMOTED_UNVERIFIED, EvidenceVerdict.ABSENT)})
         self.assertEqual(self.world.writes()[mark:], [])
@@ -861,14 +869,19 @@ class ReconcileOperationTests(UseCaseCase):
         self.execute()
         before = {name: self.world.state(name) for name in GO_MEMBERS}
         mark = len(self.world.calls)
-        for mode in ReconcileMode:
+        for mode, written in ((ReconcileMode.INSPECT, ()), (ReconcileMode.REPAIR, ('event',))):
             with self.subTest(mode=mode):
                 result = self.reconcile(mode=mode)[0].unit(GO)
-                self.assertEqual((result.classification, result.repaired), (ReconcileClass.PROMOTED_INCOMPLETE, ()))
+                self.assertEqual((result.classification, result.repaired),
+                                 (ReconcileClass.PROMOTED_INCOMPLETE, written))
                 self.assertIn('G2', result.detail)
         names = [call[0] for call in self.world.calls[mark:]]
         self.assertNotIn('UnitStates.write', names)
-        self.assertNotIn('TerminalReceipts.record', names)
+        # G2.2A: the only write is the deterministic event of the PROMOTED receipt.
+        event = DerivedEvidence(EvidenceKind.COMPLETED, GO, OP, DEV, self.r100.ref,
+                                self.world.receipts[DEV, GO, OP].completed_at)
+        self.assertEqual([call for call in self.world.calls[mark:] if call[0] == 'TerminalReceipts.record'],
+                         [('TerminalReceipts.record', event)])
         self.assertEqual({name: self.world.state(name) for name in GO_MEMBERS}, before)
 
     def test_contradictory_event_under_another_key_is_neither_excluded_nor_used_to_release(self):

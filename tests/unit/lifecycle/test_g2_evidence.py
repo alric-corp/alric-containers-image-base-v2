@@ -98,6 +98,15 @@ class EvidenceCase(unittest.TestCase):
         self.assertEqual(results[0], results[1])
         return results[0][0]
 
+    def inspect(self, op_id=OP):
+        """INSPECT alone: no write call and every record unchanged. Since G2.2A, REPAIR may also
+        write the missing event of a PROMOTED receipt (test_g2_event_repair.py)."""
+        before, mark = self.snapshot(), len(self.world.calls)
+        result = reconcile_operation(self.world.ports, DEV, op_id=op_id)
+        self.assertEqual([call for call in self.world.calls[mark:] if call[0] in WRITES], [])
+        self.assertEqual(self.snapshot(), before)
+        return result[0]
+
     def judged(self, result, unit=GO):
         item = result.unit(unit)
         return item.classification, item.evidence
@@ -175,7 +184,7 @@ class EvidenceReconciliationTests(EvidenceCase):
 
     def test_absent_event_after_a_complete_read_is_promoted_unverified(self):
         receipt = self.promoted()
-        self.assertEqual(self.judged(self.reconcile_both()), (ReconcileClass.PROMOTED_UNVERIFIED, ABSENT))
+        self.assertEqual(self.judged(self.inspect()), (ReconcileClass.PROMOTED_UNVERIFIED, ABSENT))
         self.assertNotIn('TerminalReceipts.record', self.world.names())
         # The same facts with the deterministic event: the event is the only difference.
         self.store(self.event(at=receipt.completed_at))
@@ -212,7 +221,7 @@ class EvidenceReconciliationTests(EvidenceCase):
             self.store(self.event(FAILED, at=receipt.completed_at, **options),
                        self.event(COMPLETED, ref=release(101).ref, **options))
         mark = len(self.world.calls)
-        result = self.reconcile_both()
+        result = self.inspect()
         self.assertEqual(self.judged(result), (ReconcileClass.PROMOTED_UNVERIFIED, ABSENT))
         self.assertEqual(self.judged(result, PY), (ReconcileClass.NOT_STARTED, ABSENT))
         self.assertEqual({call[1:] for call in self.world.calls[mark:] if call[0] == 'TerminalReceipts.evidence'},
@@ -294,7 +303,7 @@ class EvidenceReconciliationTests(EvidenceCase):
         self.reset()
         receipt = self.promoted()
         self.store(self.event(STARTED))
-        self.assertEqual(self.judged(self.reconcile_both()), (ReconcileClass.PROMOTED_UNVERIFIED, ABSENT))
+        self.assertEqual(self.judged(self.inspect()), (ReconcileClass.PROMOTED_UNVERIFIED, ABSENT))
         self.store(self.event(at=receipt.completed_at))
         self.assertEqual(self.judged(self.reconcile_both()), (ReconcileClass.COMPLETE, CONSISTENT))
         # A STARTED of another release under the key contradicts the receipt like any record.
@@ -544,7 +553,8 @@ class HeldDigestPrecedenceTests(EvidenceCase):
                 self.world.stable.update({(DEV, item.artifact): item.digest for item in read_back})
                 if verdict is CONSISTENT:
                     self.store(self.event(at=receipt.completed_at))
-                item = self.reconcile_both().unit(GO)
+                # Since G2.2A, REPAIR writes the missing event (test_g2_event_repair.py).
+                item = (self.reconcile_both() if verdict is CONSISTENT else self.inspect()).unit(GO)
                 self.assertEqual((item.classification, item.evidence), (ReconcileClass.PROMOTED_INCOMPLETE, verdict))
                 self.assertIn('The holds stay', item.detail)
                 self.assertEqual(item.repaired, ())
