@@ -62,6 +62,19 @@ class EvidenceCase(unittest.TestCase):
         self.world.receipts[DEV, unit, OP] = receipt
         return receipt
 
+    def diverging(self, digests, held=False):
+        """The release keeps its digests; the receipt, written once in the arrangement, and stable
+        name ``digests``. The final states keep the release digests or, ``held``, the holds of
+        the operation stay as an interrupted run leaves them. Every other fact agrees."""
+        receipt = TerminalReceipt(GO, OP, DEV, self.r100.ref, TerminalStatus.PROMOTED, NOW, digests)
+        self.world.receipts[DEV, GO, OP] = receipt
+        if held:
+            self.hold(GO)
+        else:
+            self.world.current(self.r100, units=(GO,))
+        self.world.stable.update({(DEV, name): value for name, value in digests})
+        return receipt
+
     def hold(self, unit=GO):
         """Holds of the operation exactly as the rules propose them, without a receipt."""
         observation = UnitObservation(unit, DEV, tuple(ArtifactState(DEV, name) for name in unit.unit.members),
@@ -385,15 +398,6 @@ class ReviewRegressionTests(EvidenceCase):
     in release, receipt, stable and final state, and a later read error keeps a verdict already
     established. Both stay as permanent regressions."""
 
-    def diverging(self, digests):
-        """The release and the final states keep the release digests; the receipt, written once in
-        the arrangement, and stable name ``digests``. Every other fact agrees."""
-        receipt = TerminalReceipt(GO, OP, DEV, self.r100.ref, TerminalStatus.PROMOTED, NOW, digests)
-        self.world.receipts[DEV, GO, OP] = receipt
-        self.world.current(self.r100, units=(GO,))
-        self.world.stable.update({(DEV, name): value for name, value in digests})
-        return receipt
-
     def test_complete_needs_one_digest_per_member_in_release_receipt_stable_and_state(self):
         runtime, dev = GO.unit.members
         cases = {
@@ -492,6 +496,64 @@ class ReviewRegressionTests(EvidenceCase):
         mark = len(self.world.calls)
         self.assertEqual(self.judged(self.reconcile_both()), (ReconcileClass.CONFLICT, CONTRADICTORY))
         self.assertNotIn('ImageRegistry.read_stable', [call[0] for call in self.world.calls[mark:]])
+
+
+class HeldDigestPrecedenceTests(EvidenceCase):
+    """Owner decision of 2026-10-20 (G2 §4.4): the receipt-release digest check comes before
+    the class given by the operation's own holds. A diagnostic precedence only: nothing is
+    written, and the holds stay."""
+
+    def assert_held_by_the_operation(self):
+        for name in GO.unit.members:
+            state = self.world.state(name)
+            with self.subTest(artifact=name):
+                self.assertEqual((state.held, state.hold.operation, state.hold.pending), (True, OP, self.r100.ref))
+
+    def test_a_receipt_that_diverges_from_its_release_is_a_conflict_even_with_own_holds(self):
+        runtime, dev = GO.unit.members
+        cases = {
+            f'{runtime} differs': lambda found: ((runtime, digest(999_000)), (dev, found[dev])),
+            f'{dev} differs': lambda found: ((runtime, found[runtime]), (dev, digest(999_000))),
+            'members swapped': lambda found: ((runtime, found[dev]), (dev, found[runtime])),
+        }
+        for name, digests in cases.items():
+            for verdict in (CONSISTENT, ABSENT):
+                with self.subTest(case=name, evidence=verdict):
+                    self.reset()
+                    found = {member: self.r100.image(member).digest for member in GO.unit.members}
+                    receipt = self.diverging(digests(found), held=True)
+                    if verdict is CONSISTENT:
+                        self.store(self.event(at=receipt.completed_at))
+                    self.assertNotEqual(receipt.digests, tuple(found.items()))
+                    item = self.reconcile_both().unit(GO)
+                    # The evidence still agrees with the receipt; the receipt does not agree with its release.
+                    self.assertEqual((item.classification, item.evidence), (ReconcileClass.CONFLICT, verdict))
+                    self.assertIn('other than its release', item.detail)
+                    self.assertIs(self.world.receipts[DEV, GO, OP], receipt)
+                    self.assert_held_by_the_operation()
+
+    def test_own_holds_on_a_receipt_bound_to_its_release_stay_promoted_incomplete(self):
+        for verdict in (CONSISTENT, ABSENT):
+            with self.subTest(evidence=verdict):
+                self.reset()
+                read_back = tuple(StableObservation(DEV, name, self.r100.image(name).digest)
+                                  for name in GO.unit.members)
+                receipt = rules.receipt_from_read_back(self.operation, self.r100, GO, read_back, NOW)
+                self.world.receipts[DEV, GO, OP] = receipt
+                self.hold(GO)
+                self.world.stable.update({(DEV, item.artifact): item.digest for item in read_back})
+                if verdict is CONSISTENT:
+                    self.store(self.event(at=receipt.completed_at))
+                item = self.reconcile_both().unit(GO)
+                self.assertEqual((item.classification, item.evidence), (ReconcileClass.PROMOTED_INCOMPLETE, verdict))
+                self.assertIn('The holds stay', item.detail)
+                self.assertEqual(item.repaired, ())
+                self.assert_held_by_the_operation()
+
+    def test_the_complete_path_is_unchanged_by_the_precedence(self):
+        receipt = self.promoted()
+        self.store(self.event(at=receipt.completed_at))
+        self.assertEqual(self.judged(self.reconcile_both()), (ReconcileClass.COMPLETE, CONSISTENT))
 
 
 if __name__ == '__main__':

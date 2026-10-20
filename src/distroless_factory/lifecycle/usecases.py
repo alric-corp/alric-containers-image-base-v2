@@ -967,6 +967,13 @@ class _Reconciliation:
     def promoted(self, operation, release, observation, receipt, own, verdict, note):
         unit, states = observation.unit, observation.states
         confirms = tuple((item.artifact, item.digest) for item in observation.stable) == receipt.digests
+        # One digest per member in release, receipt, stable and final state. The receipt against
+        # the release comes first, own holds or not (G2 §4.4); without own holds, stable against
+        # the receipt and each state against the release follow.
+        if receipt.digests != tuple((name, release.image(name).digest) for name in unit.unit.members):
+            return UnitReconciliation(unit, ReconcileClass.CONFLICT, (
+                'The PROMOTED receipt binds member digests other than its release; nothing is concluded.'
+                + (' The holds stay.' if own else '') + note), evidence=verdict)
         if own:
             if not confirms:
                 return UnitReconciliation(unit, ReconcileClass.PROMOTED_INCOMPLETE,
@@ -979,12 +986,6 @@ class _Reconciliation:
             return UnitReconciliation(unit, ReconcileClass.PROMOTED_INCOMPLETE, (
                 f'The holds stay: G2.1 reads the evidence ({verdict}) but never releases holds or writes an '
                 'event (G2 D6).' + note), evidence=verdict)
-        # One digest per member in release, receipt, stable and final state: the receipt against
-        # the release here, then stable against the receipt and each state against the release.
-        if receipt.digests != tuple((name, release.image(name).digest) for name in unit.unit.members):
-            return UnitReconciliation(unit, ReconcileClass.CONFLICT, (
-                'The PROMOTED receipt binds member digests other than its release; nothing is concluded.' + note),
-                evidence=verdict)
         final = confirms and all(not state.held and state.current == release.ref
                                  and state.digest == release.image(state.artifact).digest for state in states)
         if not final:
