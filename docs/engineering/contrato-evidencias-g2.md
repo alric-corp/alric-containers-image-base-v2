@@ -143,7 +143,8 @@ No I1, o `ExecutePromotion` não grava evento para um recibo `FAILED`, nem para 
 | `PROMOTED`; estados finais (sem hold, `current` e digest da release); stable igual aos digests; nenhum watermark além da release; veredito `CONSISTENT` | `COMPLETE` (nova) | `CONSISTENT` |
 | os mesmos fatos com veredito `ABSENT` | `PROMOTED_UNVERIFIED`, a classe do I1, agora com a evidência lida e ausente | `ABSENT` |
 | estados finais e stable iguais, mas watermark numa release posterior ou de outro produtor | `PROMOTED_UNVERIFIED`, como no I1; nunca `COMPLETE` (D5) | o lido |
-| `PROMOTED` com holds da operação | `PROMOTED_INCOMPLETE`, holds mantidos | o lido |
+| `PROMOTED` com holds da operação, e digests do recibo iguais aos da release em cada membro | `PROMOTED_INCOMPLETE`, holds mantidos | o lido |
+| `PROMOTED` cujos digests diferem dos da própria release em algum membro, com ou sem holds da operação | `CONFLICT`, holds mantidos; nunca `PROMOTED_INCOMPLETE` nem `COMPLETE` | o lido |
 | `FAILED` confirmado | `FAILED` | o lido |
 | holds da operação, sem recibo | `INCOMPLETE` | `ABSENT` |
 | nenhum hold e nenhum recibo | `NOT_STARTED` | `ABSENT` |
@@ -151,6 +152,14 @@ No I1, o `ExecutePromotion` não grava evento para um recibo `FAILED`, nem para 
 | veredito `CONTRADICTORY` | `CONFLICT` | `CONTRADICTORY` |
 | `RecordIntegrityError` na leitura, ou porta que viola o contrato (§4.2) | `CONFLICT` | não estabelecido |
 | `AccessDenied` ou `Indeterminate` na leitura | `INDETERMINATE` | não estabelecido |
+
+**Precedência entre recibo e release [D, 2026-10-20].** A comparação dos digests do recibo `PROMOTED` com os da própria release, membro a membro e como pares (artefato, digest), vem antes da classe dada por holds próprios:
+- `PROMOTED_INCOMPLETE` por holds próprios pressupõe que essa comparação não mostrou incompatibilidade;
+- uma incompatibilidade confirmada nessa comparação é `CONFLICT`, mesmo com holds próprios, e os holds ficam;
+- só conta como incompatibilidade a comparação entre um recibo e uma release lidos e confirmados. Erro de leitura e informação ausente seguem a própria linha (`INDETERMINATE`, ou `CONFLICT` por integridade) e nunca são presumidos incompatibilidade;
+- a decisão é só diagnóstica. Não altera o conteúdo nem a autoridade do recibo, não grava nada, não libera hold, não decide D5 e não autoriza reparo. O veredito continua sendo o da evidência contra o recibo, e pode ser `CONSISTENT` ou `ABSENT` numa classe `CONFLICT`.
+
+É uma extensão explícita da precedência diagnóstica, decidida pelo owner depois da revisão dirigida, e não a correção de uma regra que antes estivesse definida.
 
 As linhas de `CONFLICT` e `INDETERMINATE` prevalecem sobre as demais. As classes do I1 são preservadas, e só `COMPLETE` é nova; a alternativa de uma classe nova para a ausência não foi adotada (D2). `COMPLETE` é a classificação daquela observação, sob as premissas do executor (§3). Não é um recibo terminal novo, não cria autoridade, não altera o recibo, não autoriza escrita e não promete que o estado não mudará. O veredito vai no relatório de cada unidade, no campo novo `UnitReconciliation.evidence` (`EvidenceVerdict | None`).
 
