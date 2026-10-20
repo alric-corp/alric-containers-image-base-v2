@@ -25,7 +25,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 | CL-05A | Claude | PARCIAL: contrato consolidado; o I1 tem escopo próprio, e o contrato completo depende do §6–§8 | CO-02 |
 | CL-05B | Claude | INTEGRADA: I1 revisado e aprovado tecnicamente no escopo local simulado (`aba2095`); sem conformidade AWS nem autorização de operação; o próximo incremento não está autorizado | CO-02, CL-05A |
-| G2 | Claude | ENTREGUE: G2.1 implementado localmente (`17c7477`), offline, sobre portas em memória (leitura e classificação da evidência na reconciliação DEV, [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)), corrigido depois da revisão dirigida (`ed801eb`) e com a precedência do recibo sobre holds próprios (`a8abb50`); aguarda revisão do delta, não aceito; o resto do G2 não está autorizado | CL-05B |
+| G2 | Claude | INTEGRADA: G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`): leitura de evidências e classificação da reconciliação DEV ([`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)), sobre portas em memória; sem conformidade AWS nem autorização de operação; o G2.2 e o resto do G2 não estão autorizados | CL-05B |
 
 ---
 
@@ -195,7 +195,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 ## G2 — Contrato mínimo de leitura de evidências derivadas
 
 - **Responsável:** Claude. **Documento:** [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md).
-- **Situação:** ENTREGUE. A proposta (`316df3d`) define um método novo de leitura, `TerminalReceipts.evidence(environment, unit, op_id)`, e a semântica do resultado: completo ou `Indeterminate`, sem snapshot entre chamadas. Define também o vínculo de cada evidência com o recibo canônico, a classificação `COMPLETE` na reconciliação e o primeiro incremento. Em 2026-10-20 o owner registrou as decisões e autorizou só o G2.1, offline, sobre `1039d7b`.
+- **Situação:** INTEGRADA; G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`). A proposta (`316df3d`) define um método novo de leitura, `TerminalReceipts.evidence(environment, unit, op_id)`, e a semântica do resultado: completo ou `Indeterminate`, sem snapshot entre chamadas. Define também o vínculo de cada evidência com o recibo canônico, a classificação `COMPLETE` na reconciliação e o primeiro incremento. Em 2026-10-20 o owner registrou as decisões e autorizou só o G2.1, offline, sobre `1039d7b`.
 - **Decisões (§8 do documento):** D1 a D4 decididas; D5 e D8 pendentes; D6 e D7 não autorizadas.
 - **Caminhos de escrita do G2.1, registrados antes do código (§6 do documento):**
   - `src/distroless_factory/lifecycle/ports.py`: só o método `TerminalReceipts.evidence`;
@@ -219,5 +219,17 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
   - **Decisão do owner:** um recibo `PROMOTED` com digests incompatíveis com a própria release é `CONFLICT`, mesmo com holds próprios. A cláusula está no §4.4 do contrato (`2a00de1`), e a implementação e os testes em `a8abb50`. Os holds ficam, nada é escrito, e o veredito é mantido. É uma extensão explícita da precedência, não a correção retroativa de uma regra.
   - **Validação:** os 6 subtestes de divergência com holds falham em `c833a42`, como esperado para uma regra nova, e passam em `a8abb50`. São 312 testes, 0 falhas e 0 skips, em 3.12 e 3.15, inclusive com o pacote instalado fora da raiz. As 5 mutações dirigidas à precedência, as 7 de P1 e P2 e as 22 do G2.1 são todas detectadas.
   - **Estado:** aguarda revisão do delta; o G2.1 não está aceito.
+- **Encerramento técnico local (2026-10-20):** o G2.1 foi aceito tecnicamente no escopo local simulado, sobre o SHA exato `97dacdb870fc093d7604ccac4e477aa7497e0e7b`. A revisão do incremento está encerrada.
+  - **Capacidade:** a reconciliação DEV lê as evidências derivadas só pela porta `TerminalReceipts.evidence` e classifica conforme o contrato vigente (§4.4 do documento). `COMPLETE` exige a concordância conjunta dos fatos contratados: evidência consistente com o recibo não substitui a consistência do recibo com a release.
+  - **Base de verificação, por origem:**
+    - validação final do autor, sobre `97dacdb`: 312 testes, 0 falhas e 0 skips, em 3.12 e 3.15, inclusive com o pacote instalado fora da raiz. Detectou todas as mutações dirigidas de três conjuntos: as 22 do G2.1, as 7 de P1 e P2 e as 5 da precedência;
+    - revisão independente do Codex, sobre `c833a42`: P1 e P2 aprovados, caminho `COMPLETE` preservado, os 309 testes daquele SHA e reproduções próprias aprovados, nenhum defeito novo no escopo revisado;
+    - revisões independentes do Kiro: em `bbe0f16`, o contrato da porta, o fake, a ausência de escrita nova, os holds e as restrições do `repair`; em `c833a42`, os limites do delta, com o recibo divergente com holds próprios classificado como DIAGNOSTIC_GAP; em `97dacdb`, o delta da precedência, com as divergências com holds próprios reproduzidas com e sem evento, em `inspect` e em `repair`. As três revisões tiveram PASS no escopo de cada uma.
+  - **O que o aceite não é:** não comprova S3, ECR, permissões, paginação, retenção, versionamento nem exclusão operacional real. Não autoriza AWS, publicação, cutover, G2.2, liberação de holds nem escrita de evento ausente. Não aprova as decisões e as limitações ainda abertas.
+  - **Limites que continuam:**
+    - `COMPLETE` classifica a observação feita: não cria autoridade terminal nem promete estabilidade futura;
+    - nenhuma capacidade de escrita foi acrescentada, e o `repair` continua o conservador do I1;
+    - D5, D8, o `resume` manual, o KI-04 e as demais decisões pendentes continuam abertos;
+    - a perda de relatório quando uma porta viola o contrato de tipo depois de um reparo parcial continua registrada, e este aceite não a resolve.
 - **Fora do G2.1:** gravação de evento, liberação de holds, criação de recibo pela reconciliação, admissão do `ExecutePromotion`, HOM, recovery, adapters reais, layout de chaves, IAM, retenção, versionamento e infraestrutura.
 - **Fora do G2:** o sucesso de um `resume` manual sobre os holds de uma operação `PROMOTED` incompleta continua em aberto, em questão separada.

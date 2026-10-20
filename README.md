@@ -10,10 +10,11 @@ capacidades, com domínio puro e a linha de comando `distroless-factory`.
 > suplemento N1–N4), a revisão do modelo S3 (KI-03), os contratos do lifecycle
 > (CL-04), as regras puras (CO-02) e o primeiro incremento dos casos de uso (CL-05B
 > I1). O I1 foi aprovado tecnicamente no escopo local simulado (`aba2095`), sobre
-> portas em memória e sem adaptador real. O G2.1 (`17c7477`, ainda em revisão)
-> acrescenta à reconciliação DEV a leitura de evidências derivadas e a classe
-> `COMPLETE`, sem nenhuma escrita nova e também só sobre portas em memória. Isso não
-> comprova conformidade com a AWS nem autoriza operação. Ver
+> portas em memória e sem adaptador real. O G2.1 foi aceito tecnicamente no mesmo
+> escopo (`97dacdb`): a reconciliação DEV lê evidências derivadas pela porta
+> `TerminalReceipts.evidence` e só classifica `COMPLETE` quando os fatos contratados
+> concordam, sem nenhuma escrita nova. Isso não comprova conformidade com a AWS nem
+> autoriza operação. Ver
 > [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md).
 
 ## Requisitos
