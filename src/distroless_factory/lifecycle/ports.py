@@ -125,6 +125,18 @@ class TerminalReceipts(Protocol):
         """Persist one derived event, create-once, after its receipt."""
         ...
 
+    def evidence(self, environment: Environment, unit: UnitId,
+                 op_id: OperationId) -> tuple[DerivedEvidence, ...]:
+        """Every derived event stored for (environment, unit, op_id), of every kind (G2).
+
+        Complete or ``Indeterminate``: at most one event per kind, in ``EvidenceKind``
+        order, and an empty tuple is confirmed absence. Producer, release and kind never
+        filter the read. A record that cannot be read or represented, one that does not
+        bind the key it is stored under, or a second record for one key raises
+        ``RecordIntegrityError``. Events never decide an outcome.
+        """
+        ...
+
 
 @runtime_checkable
 class ImageRegistry(Protocol):

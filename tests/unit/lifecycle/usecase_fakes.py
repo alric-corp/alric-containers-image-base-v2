@@ -1,4 +1,4 @@
-"""In-memory ports for the lifecycle use-case tests (CL-05B I1).
+"""In-memory ports for the lifecycle use-case tests (CL-05B I1 and G2.1).
 
 Every fake implements its CL-04 ``Protocol``, appends each call to one shared log
 and raises an injected port error on a matching call, before or after applying the
@@ -12,10 +12,10 @@ from distroless_factory.lifecycle.identity import (
     BuildTag, OperationId, ProducerIdentity, ReleaseId, ReleaseRef, UnitId,
 )
 from distroless_factory.lifecycle.model import (
-    Approval, ArtifactState, Environment, Gate, GateResult, GateStatus, ImageCandidate,
-    PromotionPolicy, Release, StableObservation, Watermark,
+    Approval, ArtifactState, DerivedEvidence, Environment, EvidenceKind, Gate, GateResult, GateStatus,
+    ImageCandidate, PromotionPolicy, Release, StableObservation, Watermark,
 )
-from distroless_factory.lifecycle.ports import CreateOutcome, RecordConflict
+from distroless_factory.lifecycle.ports import CreateOutcome, RecordConflict, RecordIntegrityError
 from distroless_factory.lifecycle.usecases import ExecutorContext, LifecyclePorts
 
 NOW = datetime(2026, 10, 19, 12, tzinfo=timezone.utc)
@@ -70,6 +70,7 @@ class World:
         self.lost_writes = set()  # write_stable returns, but stable keeps its old digest
         self.history_extra = []  # receipts history() lists although read() does not
         self.misfiled = []  # (environment, unit, record) history() lists whatever the record says
+        self.stray_events = []  # (key, content) also stored: unreadable, misbound or a second record
         self.ports = LifecyclePorts(Releases(self), States(self), Receipts(self), Registry(self),
                                     Verifier(self), Clock(self), Policies(self))
 
@@ -191,6 +192,23 @@ class Receipts(_Port):
                 return CreateOutcome.ALREADY_PRESENT
             raise RecordConflict('A different event already exists.')
         return self.world.call('TerminalReceipts.record', evidence, effect=effect)
+
+    def evidence(self, environment, unit, op_id):
+        """Enumerate every stored key of (environment, unit, op_id), then read and validate it."""
+        def effect():
+            found = {}
+            for key, content in (*self.world.events.items(), *self.world.stray_events):
+                if key[:3] != (environment, unit, op_id):
+                    continue
+                if not isinstance(key[3], EvidenceKind) or not isinstance(content, DerivedEvidence):
+                    raise RecordIntegrityError(f'The event under {key} cannot be read.')
+                if (content.environment, content.unit, content.op_id, content.kind) != key:
+                    raise RecordIntegrityError(f'The event under {key} binds another key.')
+                if key[3] in found:
+                    raise RecordIntegrityError(f'Two events are stored under {key}.')
+                found[key[3]] = content
+            return tuple(found[kind] for kind in EvidenceKind if kind in found)
+        return self.world.call('TerminalReceipts.evidence', environment, unit, op_id, effect=effect)
 
 
 class Registry(_Port):

@@ -1,20 +1,23 @@
-"""Lifecycle use cases of the first CL-05B increment (I1).
+"""Lifecycle use cases of the first CL-05B increment (I1) and the evidence read of G2.1.
 
 ``plan_promotion`` is PlanPromotion (DEV and HOM, reads only), ``execute_promotion``
 is ExecutePromotion (DEV only) and ``reconcile_operation`` is ReconcileOperation
 (DEV, inspect or metadata repair), as specified in
-docs/engineering/contrato-casos-de-uso-cl-05.md (CL-05A). Use cases only
-orchestrate: they read facts through the ports, hand them to
-``distroless_factory.lifecycle.rules`` and carry out the effects the rules propose.
-Eligibility, holds, receipts and scope come from the rules alone.
+docs/engineering/contrato-casos-de-uso-cl-05.md (CL-05A). G2.1 adds only the
+derived-evidence read and its classification to ReconcileOperation
+(docs/engineering/contrato-evidencias-g2.md). Use cases only orchestrate: they read
+facts through the ports, hand them to ``distroless_factory.lifecycle.rules`` and carry
+out the effects the rules propose. Eligibility, holds, receipts and scope come from
+the rules alone.
 
 The caller is the trusted executor (G1). It holds the destination-wide lock for the
 whole call and supplies its own context. Nothing here proves that other writers are
 excluded, and a green run over in-memory ports proves nothing about S3 or ECR.
 
-Out of I1: HOM execution and copy, recovery, a persisted v2 aggregate, reading
-derived evidence (G2), a new attempt after FAILED (P1), FAILED(HOLDS) (P2),
-FAILED(GATES) or FAILED(COPY) (P3) and adopting stable content that has no state.
+Out of scope: HOM execution and copy, recovery, a persisted v2 aggregate, writing
+derived events or releasing holds from reconciliation (G2, D6), a new attempt after
+FAILED (P1), FAILED(HOLDS) (P2), FAILED(GATES) or FAILED(COPY) (P3) and adopting
+stable content that has no state.
 """
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -27,8 +30,8 @@ from distroless_factory.lifecycle.identity import (
 )
 from distroless_factory.lifecycle.model import (
     ArtifactState, DerivedEvidence, Eligibility, EligibilityDecision, Environment,
-    GateStatus, Operation, OperationPhase, PromotionPolicy, Release, StableObservation,
-    TerminalReceipt, TerminalStatus, UnitObservation,
+    EvidenceKind, GateStatus, Operation, OperationPhase, PromotionPolicy, Release,
+    StableObservation, TerminalReceipt, TerminalStatus, UnitObservation,
 )
 from distroless_factory.lifecycle.ports import (
     AccessDenied, ArtifactVerifier, Clock, CreateOutcome, ImageRegistry, Indeterminate,
@@ -39,8 +42,8 @@ __all__ = (
     'LifecyclePorts', 'PlanStatus', 'Plan', 'plan_promotion',
     'ExecutorContext', 'Attempt', 'EndCause', 'UnitOutcome', 'Knowledge', 'UnitReport',
     'ExecutionReport', 'execute_promotion',
-    'ReconcileMode', 'ReconcileClass', 'UnitReconciliation', 'OperationReconciliation',
-    'reconcile_operation',
+    'ReconcileMode', 'ReconcileClass', 'EvidenceVerdict', 'UnitReconciliation',
+    'OperationReconciliation', 'reconcile_operation',
 )
 
 # Bounded rereads of an indeterminate read-back; they only read, never rewrite (§5.1).
@@ -716,9 +719,10 @@ class ReconcileMode(StrEnum):
     """INSPECT (default) only reads and classifies. REPAIR may also write the conservative
     hold that a FAILED receipt of the operation itself calls for, and nothing else.
 
-    I1 restriction (CL-05A §5.3, 2026-10-19): without G2, REPAIR never removes a hold and
-    never writes a derived event. A PROMOTED receipt and a confirming stable do not prove
-    that the evidence set, which this increment cannot read, is complete and consistent.
+    I1 restriction (CL-05A §5.3, 2026-10-19), kept by G2.1: REPAIR never removes a hold and
+    never writes a derived event. Reading consistent evidence authorizes neither (G2 §5,
+    D6), and the FAILED re-hold runs only after the unit's evidence read concluded as
+    CONSISTENT or ABSENT.
     """
 
     INSPECT = 'inspect'
@@ -726,10 +730,13 @@ class ReconcileMode(StrEnum):
 
 
 class ReconcileClass(StrEnum):
-    """Classes of (operation, unit), CL-05A §5.3. PROMOTED_UNVERIFIED is the most the first
-    increment concludes: derived evidence cannot be read without G2, so COMPLETE is never
-    asserted. It is a limited classification, never a new terminal authority."""
+    """Classes of (operation, unit), CL-05A §5.3 and G2 §4.4. COMPLETE (G2.1) needs the
+    PROMOTED receipt, final states, a confirming stable, no watermark past the release and
+    the consistent derived event. PROMOTED_UNVERIFIED has the receipt, final states and
+    stable, with the event absent or a watermark past the release. Every class qualifies
+    one observation, never a new terminal authority."""
 
+    COMPLETE = 'COMPLETE'
     PROMOTED_UNVERIFIED = 'PROMOTED_UNVERIFIED'
     PROMOTED_INCOMPLETE = 'PROMOTED_INCOMPLETE'
     FAILED = 'FAILED'
@@ -740,15 +747,29 @@ class ReconcileClass(StrEnum):
     V1_HOLD = 'V1_HOLD'
 
 
+class EvidenceVerdict(StrEnum):
+    """What the derived evidence of one (operation, unit) says about its receipt (G2 §4.1).
+
+    Only a read that concluded has a verdict; ``None`` in a report means it could not be
+    established. Events never decide an outcome: a verdict only qualifies the class.
+    """
+
+    CONSISTENT = 'CONSISTENT'
+    ABSENT = 'ABSENT'
+    CONTRADICTORY = 'CONTRADICTORY'
+
+
 @dataclass(frozen=True)
 class UnitReconciliation:
-    """``repaired`` lists confirmed writes; ``unconfirmed`` the writes whose effect is unknown."""
+    """``repaired`` lists confirmed writes; ``unconfirmed`` the writes whose effect is unknown.
+    ``evidence`` is the verdict of the evidence read, or ``None`` when none was established."""
 
     unit: UnitId
     classification: ReconcileClass
     detail: str = ''
     repaired: tuple[str, ...] = ()
     unconfirmed: tuple[str, ...] = ()
+    evidence: EvidenceVerdict | None = None
 
 
 @dataclass(frozen=True)
@@ -772,9 +793,10 @@ def _unreadable(unit, error):
 def reconcile_operation(ports: LifecyclePorts, environment: Environment, *, op_id: OperationId | None = None,
                         mode: ReconcileMode = ReconcileMode.INSPECT,
                         context: ExecutorContext | None = None) -> tuple[OperationReconciliation, ...]:
-    """ReconcileOperation in DEV: classify each (operation, unit); in REPAIR mode, write only
-    the conservative hold of a FAILED receipt of the operation. Never writes stable or derived
-    events, creates or changes a receipt, or releases a hold (I1, without G2).
+    """ReconcileOperation in DEV: classify each (operation, unit), reading its derived
+    evidence (G2.1); in REPAIR mode, write only the conservative hold of a FAILED receipt
+    of the operation. Never writes stable or derived events, creates or changes a receipt,
+    or releases a hold: the evidence read authorizes no write.
 
     Without ``op_id`` the operations are discovered from ``Hold.operation`` on the 16
     artifacts. REPAIR needs the same executor context as ExecutePromotion.
@@ -865,7 +887,11 @@ class _Reconciliation:
                   if isinstance(item, PortError)]
         if errors:
             return _unreadable(unit, errors[0])
-        return UnitReconciliation(unit, ReconcileClass.NOT_STARTED, 'No hold and no receipt of the operation.')
+        verdict, note, stop = self.evidence(unit, None)
+        if stop is not None:
+            return stop
+        return UnitReconciliation(unit, ReconcileClass.NOT_STARTED, 'No hold and no receipt of the operation.' + note,
+                                  evidence=verdict)
 
     def unit(self, release, unit, receipt):
         states = tuple(self.scan[name] for name in unit.unit.members)
@@ -879,15 +905,19 @@ class _Reconciliation:
             return _unreadable(unit, error)
         if len(history) > 1 or history != ([] if receipt is None else [receipt]):
             return UnitReconciliation(unit, ReconcileClass.CONFLICT, 'Receipt history contradicts the receipt.')
+        if receipt is not None and (receipt.environment, receipt.release) != (self.environment, release.ref):
+            return UnitReconciliation(unit, ReconcileClass.CONFLICT, 'The receipt binds another release.')
+        verdict, note, stop = self.evidence(unit, receipt)
+        if stop is not None:
+            return stop
         own = [state for state in states if state.held and state.hold.operation == self.op_id]
         if receipt is None:
             if own:
                 return UnitReconciliation(unit, ReconcileClass.INCOMPLETE, (
                     'Holds of the operation without a receipt: the authority is missing. Only an explicit '
-                    'new operation (resume) or a recovery rebuilds it.'))
-            return UnitReconciliation(unit, ReconcileClass.NOT_STARTED, 'No hold and no receipt of the operation.')
-        if (receipt.environment, receipt.release) != (self.environment, release.ref):
-            return UnitReconciliation(unit, ReconcileClass.CONFLICT, 'The receipt binds another release.')
+                    'new operation (resume) or a recovery rebuilds it.' + note), evidence=verdict)
+            return UnitReconciliation(unit, ReconcileClass.NOT_STARTED, 'No hold and no receipt of the operation.'
+                                      + note, evidence=verdict)
         try:
             stable = tuple(_stable(self.ports, self.environment, name) for name in unit.unit.members)
         except PortError as error:
@@ -895,12 +925,26 @@ class _Reconciliation:
         observation = UnitObservation(unit, self.environment, states, stable)
         operation = Operation(self.op_id, self.environment, release.ref, release.units)
         if receipt.status is TerminalStatus.FAILED:
-            return self.failed(operation, release, observation, receipt)
-        return self.promoted(operation, release, observation, receipt, own)
+            return self.failed(operation, release, observation, receipt, verdict, note)
+        return self.promoted(operation, release, observation, receipt, own, verdict, note)
 
-    def failed(self, operation, release, observation, receipt):
-        """Conservative re-hold of members whose hold vanished; one attempt each, all reported."""
-        notes = ['FAILED confirmed: a new attempt depends on P1 and recovery is deferred.']
+    def evidence(self, unit, receipt):
+        """G2.1: the verdict on the evidence of (operation, unit), a note for the report, and
+        the reconciliation it forces when the read is unreadable or contradicts (G2 §4.4)."""
+        try:
+            events = self.ports.receipts.evidence(self.environment, unit, self.op_id)
+        except PortError as error:
+            return None, '', _unreadable(unit, error)
+        verdict, note = _evidence_verdict(self.environment, unit, self.op_id, receipt, events)
+        if verdict is None or verdict is EvidenceVerdict.CONTRADICTORY:
+            return verdict, note, UnitReconciliation(unit, ReconcileClass.CONFLICT, f'{note} Stop; nothing is written.',
+                                                     evidence=verdict)
+        return verdict, note, None
+
+    def failed(self, operation, release, observation, receipt, verdict, note):
+        """Conservative re-hold of members whose hold vanished; one attempt each, all reported.
+        Reached only with a CONSISTENT or ABSENT evidence verdict."""
+        notes = ['FAILED confirmed: a new attempt depends on P1 and recovery is deferred.' + note]
         repaired, unconfirmed = [], []
         if self.mode is ReconcileMode.REPAIR:
             bare = [state for state in observation.states if not state.held]
@@ -916,29 +960,76 @@ class _Reconciliation:
                         unconfirmed.append(f'hold:{state.artifact}')
                         notes.append(f'Conservative hold of {state.artifact} not confirmed: {_describe(error)}.')
         return UnitReconciliation(observation.unit, ReconcileClass.FAILED, ' '.join(notes), tuple(repaired),
-                                  tuple(unconfirmed))
+                                  tuple(unconfirmed), verdict)
 
-    def promoted(self, operation, release, observation, receipt, own):
+    def promoted(self, operation, release, observation, receipt, own, verdict, note):
         unit, states = observation.unit, observation.states
         confirms = tuple((item.artifact, item.digest) for item in observation.stable) == receipt.digests
         if own:
             if not confirms:
                 return UnitReconciliation(unit, ReconcileClass.PROMOTED_INCOMPLETE,
-                                          'Stable does not confirm the receipt digests; cannot conclude.')
+                                          'Stable does not confirm the receipt digests; cannot conclude.' + note,
+                                          evidence=verdict)
             if any(state.held and state.hold.operation != self.op_id for state in states):
                 return UnitReconciliation(unit, ReconcileClass.PROMOTED_INCOMPLETE,
-                                          'A member is held by another operation; cannot conclude.')
+                                          'A member is held by another operation; cannot conclude.' + note,
+                                          evidence=verdict)
             return UnitReconciliation(unit, ReconcileClass.PROMOTED_INCOMPLETE, (
-                'Repair limited by the absence of G2: the holds stay. The receipt and the current stable '
-                'do not prove that the unread evidence set is complete and consistent.'))
+                f'The holds stay: G2.1 reads the evidence ({verdict}) but never releases holds or writes an '
+                'event (G2 D6).' + note), evidence=verdict)
         final = confirms and all(not state.held and state.current == release.ref
                                  and state.digest == release.image(state.artifact).digest for state in states)
         if not final:
             return UnitReconciliation(unit, ReconcileClass.CONFLICT, (
-                'The PROMOTED receipt no longer matches the recorded states or stable; '
-                'the first increment does not conclude.'))
+                'The PROMOTED receipt no longer matches the recorded states or stable; nothing is concluded, '
+                'and the class of a superseded operation is pending (G2 D5).' + note), evidence=verdict)
+        moved = [state.artifact for state in states if _moved_past(state, release.ref)]
+        if moved:
+            return UnitReconciliation(unit, ReconcileClass.PROMOTED_UNVERIFIED, (
+                f'Receipt and final states agree, but the watermark of {", ".join(moved)} is past {release.ref}: '
+                'never COMPLETE (G2 D5). Nothing is written.' + note), evidence=verdict)
+        if verdict is EvidenceVerdict.CONSISTENT:
+            return UnitReconciliation(unit, ReconcileClass.COMPLETE, (
+                'Receipt, final states, stable and the derived event agree. A classification of this read, '
+                'not a new authority; nothing is written.' + note), evidence=verdict)
         return UnitReconciliation(unit, ReconcileClass.PROMOTED_UNVERIFIED,
-                                  'Receipt and final states agree; evidence is unread without G2. Nothing is written.')
+                                  'Receipt and final states agree; the derived event is absent (G2.1). Nothing is '
+                                  'written.' + note, evidence=verdict)
+
+
+def _evidence_verdict(environment, unit, op_id, receipt, events):
+    """The verdict on one concluded evidence read and a note for the report (G2 §4.1).
+
+    ``None`` when the port broke its contract: a record outside the queried key, or two of
+    one kind, is never judged as content. Without a receipt, a COMPLETED or FAILED event
+    breaks the A.3 order; a STARTED is outside G2.1 and never completes anything (D3).
+    """
+    _typed(events, tuple, 'evidence read')
+    for event in events:
+        _typed(event, DerivedEvidence, 'derived event')
+    kinds = [event.kind for event in events]
+    if len(set(kinds)) < len(kinds) or any(
+            (event.environment, event.unit, event.op_id) != (environment, unit, op_id) for event in events):
+        return None, 'The evidence read returned a record outside its key or two of one kind.'
+    terminal = [event for event in events if event.kind is not EvidenceKind.STARTED]
+    note = ' A STARTED event exists: outside G2.1, it never completes anything.' if len(terminal) < len(events) else ''
+    if receipt is None:
+        if terminal:
+            return EvidenceVerdict.CONTRADICTORY, (
+                f'A {terminal[0].kind} event exists without a receipt: evidence comes after the receipt (A.3).')
+        return EvidenceVerdict.ABSENT, note
+    against = [event for event in events if not event.agrees_with(receipt)]
+    if against:
+        return EvidenceVerdict.CONTRADICTORY, (
+            f'The {against[0].kind} event of {against[0].release} contradicts the {receipt.status} receipt.')
+    found = [event for event in events if event.kind is receipt.evidence]
+    if not found:
+        return EvidenceVerdict.ABSENT, note
+    if found != [DerivedEvidence(receipt.evidence, receipt.unit, receipt.op_id, receipt.environment,
+                                 receipt.release, receipt.completed_at)]:
+        return EvidenceVerdict.CONTRADICTORY, (
+            f'The {receipt.evidence} event is not the one its receipt derives: recorded_at is not completed_at.')
+    return EvidenceVerdict.CONSISTENT, note
 
 
 def _moved_past(state, ref):

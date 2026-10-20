@@ -19,8 +19,8 @@ from distroless_factory.lifecycle.ports import (
     RecordIntegrityError, ReleaseRecords, TerminalReceipts, UnitStates,
 )
 from distroless_factory.lifecycle.usecases import (
-    READ_BACK_ATTEMPTS, Attempt, EndCause, Knowledge, PlanStatus, ReconcileClass, ReconcileMode,
-    UnitOutcome, execute_promotion, plan_promotion, reconcile_operation,
+    READ_BACK_ATTEMPTS, Attempt, EndCause, EvidenceVerdict, Knowledge, PlanStatus, ReconcileClass,
+    ReconcileMode, UnitOutcome, execute_promotion, plan_promotion, reconcile_operation,
 )
 from tests.unit.lifecycle.usecase_fakes import (
     DEV, GO, HOM, NOW, OP, OTHER, PY, World, context, digest, release,
@@ -819,13 +819,15 @@ class ReconcileOperationTests(UseCaseCase):
         self.world.history_extra.append(rules.receipt_from_read_back(operation, self.r100, GO, read_back, NOW))
         self.assertEqual(self.reconcile()[0].unit(GO).classification, ReconcileClass.CONFLICT)
 
-    def test_promoted_unverified_never_claims_complete_without_g2(self):
+    def test_promoted_unverified_never_claims_complete_without_the_event(self):
         self.execute()
+        self.world.events.clear()  # G2.1: receipt and final states remain, the derived event does not
         mark = len(self.world.writes())
         result = self.reconcile(mode=ReconcileMode.REPAIR)[0]
-        self.assertEqual({item.classification for item in result.units}, {ReconcileClass.PROMOTED_UNVERIFIED})
+        self.assertEqual({(item.classification, item.evidence) for item in result.units},
+                         {(ReconcileClass.PROMOTED_UNVERIFIED, EvidenceVerdict.ABSENT)})
         self.assertEqual(self.world.writes()[mark:], [])
-        self.assertNotIn('COMPLETE', {item.value for item in ReconcileClass})
+        self.assertEqual(self.world.events, {})
         self.assertTrue(all('G2' in item.detail for item in result.units))
         self.assertEqual(self.reconcile(op_id=None), ())
 
@@ -851,7 +853,8 @@ class ReconcileOperationTests(UseCaseCase):
         self.world.stable[DEV, 'python3-14'] = digest(999_999)
         result = self.reconcile(mode=ReconcileMode.REPAIR)[0]
         self.assertEqual(result.unit(PY).classification, ReconcileClass.CONFLICT)
-        self.assertEqual(result.unit(GO).classification, ReconcileClass.PROMOTED_UNVERIFIED)
+        # G2.1: the untouched unit has its consistent derived event.
+        self.assertEqual(result.unit(GO).classification, ReconcileClass.COMPLETE)
 
     def test_repair_keeps_own_holds_without_g2_even_with_receipt_and_stable_confirmed(self):
         self.world.fail('TerminalReceipts.record', Indeterminate('Event store timeout.'))
@@ -875,8 +878,9 @@ class ReconcileOperationTests(UseCaseCase):
             EvidenceKind.FAILED, GO, OP, DEV, self.r100.ref, NOW)
         mark = len(self.world.calls)
         result = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
-        self.assertEqual(result.classification, ReconcileClass.PROMOTED_INCOMPLETE)
-        self.assertIn('G2', result.detail)
+        # G2.1 reads it: a FAILED event contradicts the PROMOTED receipt.
+        self.assertEqual((result.classification, result.evidence),
+                         (ReconcileClass.CONFLICT, EvidenceVerdict.CONTRADICTORY))
         self.assertEqual([call for call in self.world.calls[mark:]
                           if call[0] in ('UnitStates.write', 'TerminalReceipts.record')], [])
         self.held_by(GO_MEMBERS, HoldCause.INCOMPLETE_OPERATION)

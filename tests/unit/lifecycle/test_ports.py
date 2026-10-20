@@ -11,7 +11,7 @@ from distroless_factory.lifecycle.ports import (
 SURFACE = {
     ports.ReleaseRecords: {'release_ids', 'release', 'approval', 'v1_promotion'},
     ports.UnitStates: {'read', 'write'},
-    ports.TerminalReceipts: {'create', 'read', 'history', 'record'},
+    ports.TerminalReceipts: {'create', 'read', 'history', 'record', 'evidence'},
     ports.ImageRegistry: {'read_stable', 'copy_image', 'write_stable'},
     ports.ArtifactVerifier: {'verify'},
     ports.Clock: {'now'},
