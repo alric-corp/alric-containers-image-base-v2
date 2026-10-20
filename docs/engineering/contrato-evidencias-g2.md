@@ -3,10 +3,10 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-10-19; decisões do owner registradas em 2026-10-20 (§8) |
-| Tarefa | G2: contrato. Em 2026-10-20 o owner autorizou só o G2.1 (§6), offline |
+| Tarefa | G2: contrato. Em 2026-10-20 o owner autorizou o G2.1 (§6) e depois o G2.2A (§5.1), ambos só offline |
 | Base | proposta sobre `23bd308`, com o I1 encerrado no escopo local simulado; G2.1 sobre `1039d7b`, com as nove regressões do I1 (`6a735ce`) integradas; portas da CL-04 em `src/distroless_factory/lifecycle/ports.py`; [CL-05A](contrato-casos-de-uso-cl-05.md) §4, §5.3, §6 (G2) e §8 |
 | Fontes | ADR-0011 A.3 e D-TERMINAL; `A2-20` do [catálogo](catalogo-cenarios-falha.md), variante `completed.json` × `failed.json`; [KI-03](modelo-referencia-s3-premissas.md), premissas 1, 2, 3, 5 e 7 |
-| Estado | **G2.1 ACEITO** tecnicamente no escopo local simulado em `97dacdb`, sobre portas em memória e sem adapter real; o registro do aceite e da base de verificação está no [quadro](tarefas-v2-00.md). O G2.2 e o resto do G2 (§5) continuam não autorizados |
+| Estado | **G2.1 ACEITO** tecnicamente no escopo local simulado em `97dacdb`, sobre portas em memória e sem adapter real; o registro do aceite e da base de verificação está no [quadro](tarefas-v2-00.md). **G2.2A AUTORIZADO** em 2026-10-20, só offline: o `repair` grava o evento terminal ausente (§5.1). A liberação de holds (§5.2) e o resto do G2 continuam não autorizados |
 
 Marcas: **[E]** estabelecido, com a fonte; **[C]** esclarecimento compatível; **[D]** decisão do owner de 2026-10-20 (§8); **[P]** proposta que exige decisão; **[A]** adiado.
 
@@ -163,20 +163,77 @@ No I1, o `ExecutePromotion` não grava evento para um recibo `FAILED`, nem para 
 
 As linhas de `CONFLICT` e `INDETERMINATE` prevalecem sobre as demais. As classes do I1 são preservadas, e só `COMPLETE` é nova; a alternativa de uma classe nova para a ausência não foi adotada (D2). `COMPLETE` é a classificação daquela observação, sob as premissas do executor (§3). Não é um recibo terminal novo, não cria autoridade, não altera o recibo, não autoriza escrita e não promete que o estado não mudará. O veredito vai no relatório de cada unidade, no campo novo `UnitReconciliation.evidence` (`EvidenceVerdict | None`).
 
-## 5. Reparo: o que fica fora [A, D6]
+## 5. Reparo [A, D6]
 
-No G2.1, o `repair` continua o do I1: só o re-hold conservador de um `FAILED`. Ele passa a rodar só quando a leitura de evidência daquela unidade concluiu com veredito `CONSISTENT` ou `ABSENT`. Informação contraditória ou ilegível, ou uma leitura que não concluiu, nunca é ignorada para reparar: a classe `CONFLICT` ou `INDETERMINATE` prevalece, e nada é escrito. Isso restringe o reparo; não o amplia. Ficam fora:
-- gravar o evento determinístico ausente;
-- liberar holds, mesmo com veredito `CONSISTENT`;
+No G2.1, o `repair` continua o do I1: só o re-hold conservador de um `FAILED`. Ele passa a rodar só quando a leitura de evidência daquela unidade concluiu com veredito `CONSISTENT` ou `ABSENT`. Informação contraditória ou ilegível, ou uma leitura que não concluiu, nunca é ignorada para reparar: a classe `CONFLICT` ou `INDETERMINATE` prevalece, e nada é escrito. Isso restringe o reparo; não o amplia. Ficam fora do G2.1:
+- gravar o evento determinístico ausente, autorizado depois como G2.2A (§5.1);
+- liberar holds, mesmo com veredito `CONSISTENT` (§5.2);
 - criar ou alterar recibo pela reconciliação;
 - emitir `STARTED`;
 - mudar a admissão do `ExecutePromotion` (D7);
 - layout de chaves na AWS, IAM, retenção, versionamento ou qualquer infraestrutura (D8);
 - execução HOM, recovery operacional, agregado persistido (G3), nova política depois de `FAILED` (P1), bootstrap e qualquer decisão sobre `resume`.
 
-Condições propostas para um incremento posterior (D6, não autorizado):
-- **gravar o evento ausente:** recibo confirmado, veredito `ABSENT` vindo de uma leitura completa sob a trava, e contexto do executor. Grava-se o evento determinístico, relê-se a evidência e exige-se `CONSISTENT`; `RecordConflict` leva a `CONFLICT`;
-- **liberar holds:** veredito `CONSISTENT`, stable confirmado, holds só da operação, nenhum estado que avançou, watermark sem regressão; só então `states_after_success`, com cada escrita confirmada e, em caso de falha, holds mantidos ou conservadores.
+### 5.1 G2.2A: evento terminal ausente [D6a, 2026-10-20]
+
+**Escrita autorizada, só offline:** no `repair` da reconciliação DEV, uma chamada a `TerminalReceipts.record` com o evento terminal de um recibo `PROMOTED` já existente. Nenhuma porta nova e nenhuma assinatura mudam. O evento é o determinístico do §4.1, `DerivedEvidence(COMPLETED, unidade, op_id, ambiente, R.release, R.completed_at)`, com a unidade, o `op_id` e o ambiente da chave consultada, que o recibo precisa vincular. Nunca o instante atual nem o `op_id` do executor do reparo. O evento deriva do recibo existente e não prova que gates, cópia, trust ou scan rodaram de novo.
+
+**Pré-condições, lidas na mesma invocação, antes da escrita:**
+1. recibo canônico `PROMOTED`, coerente com o histórico e ligado à chave consultada e à release da operação;
+2. digests do recibo iguais aos da release, por par (artefato, digest) (§4.4);
+3. stable lido e igual aos digests do recibo em todos os membros;
+4. cada membro com hold da própria operação para essa release, ou em estado final dessa release. Um membro sob hold próprio segue o contrato da operação incompleta: os campos que ele guarda da situação anterior não são tomados como estado final;
+5. nenhum hold de outra operação, da V1 ou de pausa, e nenhum `current` ou watermark numa release posterior ou de outro produtor;
+6. leitura de evidência concluída com veredito `ABSENT`: nenhum registro contraditório ou inválido, e o evento esperado ausente;
+7. contexto do executor válido, o mesmo do `repair` do I1. Ele não prova a exclusão de outros escritores (G1);
+8. nenhum reparo interrompido antes, na mesma invocação.
+
+**Sequência:**
+1. os fatos acima;
+2. uma chamada create-once a `record`, nunca repetida;
+3. uma releitura completa por `evidence`;
+4. o julgamento do conjunto relido (§4.1). `CREATED` ou `ALREADY_PRESENT` nunca dispensam a releitura, porque não excluem contradição em outra chave;
+5. a classe da §4.4 com o veredito novo: com holds próprios, `PROMOTED_INCOMPLETE`, holds mantidos; com estados finais, `COMPLETE`.
+
+Um evento já presente e idêntico nunca recebe nova escrita: o veredito é `CONSISTENT`, e o reparo não roda.
+
+**Resultados:**
+
+| `record` | Releitura | Relatório | Classe |
+| --- | --- | --- | --- |
+| `CREATED` | `CONSISTENT` | `event` em `repaired` | a da §4.4 com `CONSISTENT` |
+| `ALREADY_PRESENT` | `CONSISTENT` | nada em `repaired`: o evento idêntico já estava gravado | a da §4.4 com `CONSISTENT` |
+| `Indeterminate` ou `AccessDenied` | `CONSISTENT` | `event` em `repaired`, confirmado pela releitura; a causa no detalhe | a da §4.4 com `CONSISTENT` |
+| `Indeterminate` ou `AccessDenied` | `ABSENT` | `event` em `unconfirmed`: o efeito pode ainda ocorrer | a da §4.4 com `ABSENT` |
+| `CREATED` ou `ALREADY_PRESENT` | `ABSENT`: o evento que a porta confirmou não aparece | `event` em `repaired` se `CREATED` | `CONFLICT` |
+| qualquer | `CONTRADICTORY`, ou registro fora da chave | como acima | `CONFLICT` |
+| `RecordConflict` ou `RecordIntegrityError` | qualquer | `event` em `unconfirmed`, salvo se a releitura o mostrar | `CONFLICT` |
+| qualquer | não conclui | `event` em `repaired` se `CREATED`, em `unconfirmed` se a escrita falhou | `INDETERMINATE` sem veredito, ou `CONFLICT` se a releitura der `RecordIntegrityError` |
+
+**Falhas e parada:** só um `CREATED` confirmado por releitura `CONSISTENT` deixa a invocação continuar reparando. Qualquer outro resultado, inclusive erro de porta em `record` ou na releitura, interrompe os reparos da invocação:
+- a unidade corrente faz só a releitura delimitada;
+- as unidades seguintes, de qualquer operação, são lidas e classificadas, mas nada mais é escrito, nem evento nem re-hold de `FAILED`;
+- os efeitos confirmados ficam em `repaired`, e as escritas sem efeito confirmado, em `unconfirmed`, no relatório de cada unidade.
+
+Nenhuma escrita é repetida às cegas, e nenhuma leitura inconclusiva vira ausência.
+
+**Idempotência:** numa nova invocação, o evento consistente não é regravado, e uma ausência confirmada volta a passar pelas pré-condições. Nenhum estado antigo, stable ou promoção é reescrito.
+
+**Continua proibido:**
+- liberar holds ou chamar `states_after_success`;
+- escrever stable ou estados;
+- criar, substituir ou alterar recibo;
+- gravar evento para `FAILED` ou sem recibo;
+- HOM, recovery, bootstrap e agregado;
+- o sucesso do `resume`, que continua em aberto.
+
+O re-hold de `FAILED` do I1 não ganha permissão nova; só deixa de rodar depois de um reparo interrompido na mesma invocação.
+
+**`inspect`:** continua só leitura, com as classes e os vereditos do G2.1, mesmo diante de um evento ausente reparável.
+
+### 5.2 Liberação de holds [D6b, não autorizada]
+
+Condição proposta para um incremento posterior: veredito `CONSISTENT`, stable confirmado, holds só da operação, nenhum estado que avançou e watermark sem regressão. Só então `states_after_success`, com cada escrita confirmada e, em caso de falha, holds mantidos ou conservadores.
 
 ## 6. Primeiro incremento (G2.1) [D1]
 
@@ -251,7 +308,7 @@ Registradas com o owner em 2026-10-20. A proposta de 2026-10-19 está no histór
 - **D3. Decidida.** O evento esperado precisa do vínculo com o recibo canônico, de `agrees_with` e do conteúdo determinístico, com `recorded_at` igual a `completed_at`. Um evento terminal sem recibo viola a ordem e é `CONFLICT`. Um `STARTED` sem recibo não é presumido corrupção e fica fora do G2.1 (§4.1); isso substitui a recomendação anterior, que o tratava como contradição. Nenhum filtro antes da validação, e nenhum objeto fabricado para um registro que o tipo não representa.
 - **D4. Decidida.** O veredito é do caso de uso (`EvidenceVerdict`, com `agrees_with` e a igualdade com o evento determinístico). A CO-02 não muda.
 - **D5. Pendente.** Classe de uma operação legitimamente superada. O G2.1 preserva a classe do I1, protege o estado mais novo e nunca declara `COMPLETE` nesse caso.
-- **D6. Não autorizada.** Gravar o evento ausente e liberar holds (condições propostas na §5).
+- **D6. Decidida em parte (2026-10-20).** D6a, gravar o evento terminal ausente: autorizada como G2.2A (§5.1), só offline. D6b, liberar holds: não autorizada (§5.2).
 - **D7. Não autorizada.** Qualquer mudança na admissão do `ExecutePromotion`, inclusive recusar um `op_id` que já tenha evidência sem hold nem recibo.
 - **D8. Pendente.** Layout de chaves na AWS, versionamento, retenção, proibição de apagar evidência, permissões e IAM. São requisitos ainda não demonstrados (§3), não garantias provadas pelo fake. Decidem: V2-02 e KI-04, com o owner.
 
