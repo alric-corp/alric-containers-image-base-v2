@@ -25,7 +25,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 | CL-05A | Claude | PARCIAL: contrato consolidado; o I1 tem escopo próprio, e o contrato completo depende do §6–§8 | CO-02 |
 | CL-05B | Claude | INTEGRADA: I1 revisado e aprovado tecnicamente no escopo local simulado (`aba2095`); sem conformidade AWS nem autorização de operação; o próximo incremento não está autorizado | CO-02, CL-05A |
-| G2 | Claude | INTEGRADA: G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`): leitura de evidências e classificação da reconciliação DEV ([`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)), sobre portas em memória; sem conformidade AWS nem autorização de operação; G2.2A EM ANDAMENTO: gravação do evento terminal ausente pelo `repair`, autorizada em 2026-10-20, só offline; a liberação de holds e o resto do G2 não estão autorizados | CL-05B |
+| G2 | Claude | INTEGRADA: G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`): leitura de evidências e classificação da reconciliação DEV ([`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)), sobre portas em memória; sem conformidade AWS nem autorização de operação; G2.2A ENTREGUE (`fbf6d48`), aguardando revisão: gravação do evento terminal ausente pelo `repair`, só offline; a liberação de holds e o resto do G2 não estão autorizados | CL-05B |
 
 ---
 
@@ -231,7 +231,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
     - nenhuma capacidade de escrita foi acrescentada, e o `repair` continua o conservador do I1;
     - D5, D8, o `resume` manual, o KI-04 e as demais decisões pendentes continuam abertos;
     - a perda de relatório quando uma porta viola o contrato de tipo depois de um reparo parcial continua registrada, e este aceite não a resolve.
-- **G2.2A (2026-10-20):** EM ANDAMENTO, sobre `64d26ab`. Autorizado só offline: o `repair` grava o evento terminal determinístico ausente de um recibo `PROMOTED` (§5.1 do documento). A liberação de holds (D6b) continua não autorizada.
+- **G2.2A (2026-10-20):** ENTREGUE, aguardando revisão; não aceito. Contrato e lista de arquivos em `292f266`, antes do código; implementação e testes em `fbf6d48`, sobre `64d26ab`. Autorizado só offline: o `repair` grava o evento terminal determinístico ausente de um recibo `PROMOTED` (§5.1 do documento). A liberação de holds (D6b) continua não autorizada.
   - **Caminhos de escrita, registrados antes do código:**
     - `src/distroless_factory/lifecycle/usecases.py`: só a reconciliação;
     - `tests/unit/lifecycle/test_g2_event_repair.py` (novo), com 14 testes: `test_missing_event_under_own_holds_adds_only_the_record`, `test_missing_event_with_final_states_is_written_confirmed_and_complete`, `test_an_identical_event_already_stored_is_never_written_again`, `test_a_contradicting_event_is_never_replaced`, `test_no_event_is_written_without_a_promoted_receipt`, `test_a_receipt_diverging_from_its_release_blocks_the_repair_even_under_own_holds`, `test_diverging_or_unreadable_stable_never_authorizes_the_repair`, `test_foreign_holds_later_states_or_unorderable_producers_block_the_repair`, `test_record_failing_before_or_after_its_effect_is_reported_honestly`, `test_a_write_answer_never_verifies_the_repair_without_the_confirmation_read`, `test_a_failed_repair_keeps_earlier_effects_and_starts_no_other`, `test_a_second_invocation_is_idempotent`, `test_inspection_writes_nothing_in_every_repairable_arrangement` e `test_execution_and_the_failed_re_hold_are_unchanged`;
@@ -239,5 +239,10 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
     - `tests/unit/lifecycle/test_usecases.py`: quatro testes do I1 que fixavam a limitação agora ampliada. `test_a2_08_unknown_receipt_persistence_keeps_holds_until_reconciled`, `test_a2_09_internal_retry_rewrites_only_identical_bytes` e `test_repair_keeps_own_holds_without_g2_even_with_receipt_and_stable_confirmed` passam a exigir exatamente o `record` do evento determinístico, com os holds e o recibo intactos. `test_promoted_unverified_never_claims_complete_without_the_event` passa a verificar em `inspect`;
     - o documento, a CL-05A (§3, §5.3, §6, §8 e §9) e este quadro.
   - **Intocados:** portas, `usecase_fakes.py`, `rules.py`, `identity.py`, `model.py`, `PlanPromotion`, `ExecutePromotion`, o catálogo e os 77 IDs, as nove regressões do I1, a CLI, o `pyproject.toml`, os workflows, a infraestrutura e as fixtures.
+  - **Entrega:** os arquivos são exatamente os registrados. `PlanPromotion`, `ExecutePromotion` e as funções de julgamento do G2.1 não mudaram, conferido por AST.
+    - Validação do autor sobre `fbf6d48`: 326 testes, 0 falhas e 0 skips, em 3.12 e 3.15, com o código da branch e com o pacote instalado fora da raiz; a CLI instalada responde com os códigos documentados.
+    - Os 14 testes novos sobre `64d26ab`, antes da capacidade: falham os 6 que exigem a escrita, e passam os 8 de recusa e preservação.
+    - Mutações dirigidas detectadas: 16 do G2.2A, além das 22 do G2.1, das 7 de P1 e P2 e das 5 da precedência, reaplicadas ao código novo.
+    - O que isto não prova: S3, ECR, paginação real, permissões, retenção ou exclusão operacional.
 - **Fora do G2.1:** gravação de evento, liberação de holds, criação de recibo pela reconciliação, admissão do `ExecutePromotion`, HOM, recovery, adapters reais, layout de chaves, IAM, retenção, versionamento e infraestrutura.
 - **Fora do G2:** o sucesso de um `resume` manual sobre os holds de uma operação `PROMOTED` incompleta continua em aberto, em questão separada.
