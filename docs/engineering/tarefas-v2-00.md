@@ -25,7 +25,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 | CL-05A | Claude | PARCIAL: contrato consolidado; o I1 tem escopo próprio, e o contrato completo depende do §6–§8 | CO-02 |
 | CL-05B | Claude | INTEGRADA: I1 revisado e aprovado tecnicamente no escopo local simulado (`aba2095`); sem conformidade AWS nem autorização de operação; o próximo incremento não está autorizado | CO-02, CL-05A |
-| G2 | Claude | EM ANDAMENTO: G2.1 autorizado em 2026-10-20, só offline (leitura e classificação da evidência na reconciliação DEV, [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)); o resto do G2 não está autorizado | CL-05B |
+| G2 | Claude | ENTREGUE: G2.1 implementado localmente (`17c7477`), offline, sobre portas em memória (leitura e classificação da evidência na reconciliação DEV, [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)); aguarda revisão; o resto do G2 não está autorizado | CL-05B |
 
 ---
 
@@ -187,11 +187,15 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
     - A sondagem do autor mostrou que um disparo manual com `requested` explícito, `resume=True` e `op_id` novo (LC-41) a promove por uma operação nova e libera os holds. Esse comportamento ainda precisa de teste permanente e de conferência independente, e não está aprovado.
     - O sucesso da operação nova não repara a evidência histórica da anterior: o evento ausente dela continua ausente.
     - Nenhuma extensão da política depois de `FAILED` está autorizada (baseline D-FAILED, P1).
+- **Regressões permanentes do I1 (2026-10-20):** os 9 testes do Codex em `tests/unit/lifecycle/test_i1_regression_boundaries.py` (`6a735ce`, PASS do Kiro no SHA exato) foram integrados por merge local em `1039d7b`, sem mudança de runtime, fake ou contrato.
+  - Passam a ter teste permanente quatro itens da lista acima: ValueError dentro de uma unidade (registro de read-back inválido); recibo existente diferente na fase 5; re-hold diante de outro produtor ou só de watermark; recibo de outro ambiente na listagem do histórico.
+  - Cobrem também o veto de `FAILED` sob `resume` manual e as recusas em volta de `PROMOTED` com holds pendentes: plano agendado ou só com `requested`, replay do `op_id` original e aprovação exigida no `resume`.
+  - O sucesso do `resume` manual depois de `PROMOTED` incompleto continua sem teste normativo e não está aprovado.
 
 ## G2 — Contrato mínimo de leitura de evidências derivadas
 
 - **Responsável:** Claude. **Documento:** [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md).
-- **Situação:** EM ANDAMENTO. A proposta (`316df3d`) define um método novo de leitura, `TerminalReceipts.evidence(environment, unit, op_id)`, e a semântica do resultado: completo ou `Indeterminate`, sem snapshot entre chamadas. Define também o vínculo de cada evidência com o recibo canônico, a classificação `COMPLETE` na reconciliação e o primeiro incremento. Em 2026-10-20 o owner registrou as decisões e autorizou só o G2.1, offline, sobre `1039d7b`.
+- **Situação:** ENTREGUE. A proposta (`316df3d`) define um método novo de leitura, `TerminalReceipts.evidence(environment, unit, op_id)`, e a semântica do resultado: completo ou `Indeterminate`, sem snapshot entre chamadas. Define também o vínculo de cada evidência com o recibo canônico, a classificação `COMPLETE` na reconciliação e o primeiro incremento. Em 2026-10-20 o owner registrou as decisões e autorizou só o G2.1, offline, sobre `1039d7b`.
 - **Decisões (§8 do documento):** D1 a D4 decididas; D5 e D8 pendentes; D6 e D7 não autorizadas.
 - **Caminhos de escrita do G2.1, registrados antes do código (§6 do documento):**
   - `src/distroless_factory/lifecycle/ports.py`: só o método `TerminalReceipts.evidence`;
@@ -200,5 +204,11 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
   - `tests/unit/lifecycle/test_g2_evidence.py` (novo): os 18 testes listados no documento;
   - ajustes de expectativa em `tests/unit/lifecycle/test_ports.py` e em três testes da reconciliação em `tests/unit/lifecycle/test_usecases.py`;
   - a CL-05A, este quadro e o README, só para o estado.
+- **Entrega do G2.1 (2026-10-20):**
+  - **Commits:** decisões e lista de arquivos e testes em `6ac6f40`, antes do código; implementação e testes em `17c7477`, sobre `1039d7b`.
+  - **Interface:** `TerminalReceipts.evidence(environment, unit, op_id) -> tuple[DerivedEvidence, ...]`; tipos novos `EvidenceVerdict` (`CONSISTENT`, `ABSENT`, `CONTRADICTORY`), `ReconcileClass.COMPLETE` e o campo `UnitReconciliation.evidence` (`None` quando não há veredito).
+  - **Sem escrita nova:** a inspeção não escreve, e o `repair` continua o do I1, agora só com veredito `CONSISTENT` ou `ABSENT`. `PlanPromotion` e `ExecutePromotion` não mudaram (conferido por AST).
+  - **Validação:** 305 testes, 0 falhas e 0 skips, em 3.12 e 3.15, com o código da branch e com o pacote instalado fora da raiz, sem `PYTHONPATH`. São 18 testes novos do G2.1, as 9 regressões do I1 e os 278 anteriores; os 77 IDs do catálogo não mudaram. 22 mutações dirigidas (17 nos casos de uso, 5 no fake) são todas detectadas. A CLI instalada responde com os códigos de saída documentados.
+  - **O que isto não prova:** S3, ECR, paginação real, permissões, retenção, versionamento ou exclusão operacional. O KI-04 não foi iniciado.
 - **Fora do G2.1:** gravação de evento, liberação de holds, criação de recibo pela reconciliação, admissão do `ExecutePromotion`, HOM, recovery, adapters reais, layout de chaves, IAM, retenção, versionamento e infraestrutura.
 - **Fora do G2:** o sucesso de um `resume` manual sobre os holds de uma operação `PROMOTED` incompleta continua em aberto, em questão separada.

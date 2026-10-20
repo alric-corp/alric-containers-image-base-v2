@@ -220,7 +220,7 @@ Uma interrupção só é dada como resolvida quando a autoridade existe e os met
   - evento que não concorda com o recibo leva a reconciliação a `CONFLICT`.
 - `ALREADY_PRESENT` em `record` prova só que aquela chave tem conteúdo idêntico. Não prova a ausência de um evento contraditório em outra chave.
 - **I1:** sem leitura. `ExecutePromotion` usa só o evento que gravou. A reconciliação para em `PROMOTED_UNVERIFIED`, e não remove holds nem grava evento (§5.3).
-- **G2.1:** a reconciliação DEV lê e classifica a evidência, com `COMPLETE` e um veredito por unidade, sem escrita nova; `PlanPromotion` e `ExecutePromotion` não mudam. Semântica, decisões e testes no [contrato G2](contrato-evidencias-g2.md).
+- **G2.1:** a reconciliação DEV lê e classifica a evidência, com `COMPLETE` e um veredito por unidade, sem escrita nova; `PlanPromotion` e `ExecutePromotion` não mudam. Implementado localmente em `17c7477`, sobre portas em memória. Semântica, decisões e testes no [contrato G2](contrato-evidencias-g2.md).
 - **Interface:** sim, um método em `TerminalReceipts`, autorizado (D1).
 
 **G3. Agregado v2**
