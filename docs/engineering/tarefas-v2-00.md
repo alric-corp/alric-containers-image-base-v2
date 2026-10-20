@@ -25,7 +25,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 | CL-05A | Claude | PARCIAL: contrato consolidado; o I1 tem escopo próprio, e o contrato completo depende do §6–§8 | CO-02 |
 | CL-05B | Claude | INTEGRADA: I1 revisado e aprovado tecnicamente no escopo local simulado (`aba2095`); sem conformidade AWS nem autorização de operação; o próximo incremento não está autorizado | CO-02, CL-05A |
-| G2 | Claude | ENTREGUE: G2.1 implementado localmente (`17c7477`), offline, sobre portas em memória (leitura e classificação da evidência na reconciliação DEV, [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)), e corrigido depois da revisão dirigida (`ed801eb`); aguarda nova revisão dirigida, não aceito; o resto do G2 não está autorizado | CL-05B |
+| G2 | Claude | ENTREGUE: G2.1 implementado localmente (`17c7477`), offline, sobre portas em memória (leitura e classificação da evidência na reconciliação DEV, [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)), corrigido depois da revisão dirigida (`ed801eb`) e com a precedência do recibo sobre holds próprios (`a8abb50`); aguarda revisão do delta, não aceito; o resto do G2 não está autorizado | CL-05B |
 
 ---
 
@@ -215,5 +215,9 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
   - **Veredito:** um erro posterior na leitura do stable apagava o veredito `CONSISTENT` ou `ABSENT` já estabelecido. A classe continua `INDETERMINATE`, agora com o veredito.
   - **Validação:** as 4 regressões novas falham em `bbe0f16`, em 10 subtestes, e passam em `ed801eb`. São 309 testes, 0 falhas e 0 skips, em 3.12 e 3.15, inclusive com o pacote instalado fora da raiz. 7 mutações dirigidas à correção e as 22 anteriores são todas detectadas.
   - **Estado:** corrigido e aguardando nova revisão dirigida; o G2.1 não está aceito.
+- **Revalidação de `c833a42` e precedência (2026-10-20):** o Codex aprovou P1, P2 e o caminho `COMPLETE`. O Kiro aprovou os limites do delta e classificou como DIAGNOSTIC_GAP o recibo divergente com holds próprios, porque o contrato não definia a precedência.
+  - **Decisão do owner:** um recibo `PROMOTED` com digests incompatíveis com a própria release é `CONFLICT`, mesmo com holds próprios. A cláusula está no §4.4 do contrato (`2a00de1`), e a implementação e os testes em `a8abb50`. Os holds ficam, nada é escrito, e o veredito é mantido. É uma extensão explícita da precedência, não a correção retroativa de uma regra.
+  - **Validação:** os 6 subtestes de divergência com holds falham em `c833a42`, como esperado para uma regra nova, e passam em `a8abb50`. São 312 testes, 0 falhas e 0 skips, em 3.12 e 3.15, inclusive com o pacote instalado fora da raiz. As 5 mutações dirigidas à precedência, as 7 de P1 e P2 e as 22 do G2.1 são todas detectadas.
+  - **Estado:** aguarda revisão do delta; o G2.1 não está aceito.
 - **Fora do G2.1:** gravação de evento, liberação de holds, criação de recibo pela reconciliação, admissão do `ExecutePromotion`, HOM, recovery, adapters reais, layout de chaves, IAM, retenção, versionamento e infraestrutura.
 - **Fora do G2:** o sucesso de um `resume` manual sobre os holds de uma operação `PROMOTED` incompleta continua em aberto, em questão separada.
