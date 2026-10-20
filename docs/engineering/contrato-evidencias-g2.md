@@ -2,13 +2,13 @@
 
 | Informação | Valor |
 | --- | --- |
-| Data | 2026-10-19 |
-| Tarefa | G2: contrato. A implementação não está autorizada |
-| Base | `23bd308`, com o I1 encerrado no escopo local simulado; portas da CL-04 em `src/distroless_factory/lifecycle/ports.py`; [CL-05A](contrato-casos-de-uso-cl-05.md) §4, §5.3, §6 (G2) e §8 |
+| Data | 2026-10-19; decisões do owner registradas em 2026-10-20 (§8) |
+| Tarefa | G2: contrato. Em 2026-10-20 o owner autorizou só o G2.1 (§6), offline |
+| Base | proposta sobre `23bd308`, com o I1 encerrado no escopo local simulado; G2.1 sobre `1039d7b`, com as nove regressões do I1 (`6a735ce`) integradas; portas da CL-04 em `src/distroless_factory/lifecycle/ports.py`; [CL-05A](contrato-casos-de-uso-cl-05.md) §4, §5.3, §6 (G2) e §8 |
 | Fontes | ADR-0011 A.3 e D-TERMINAL; `A2-20` do [catálogo](catalogo-cenarios-falha.md), variante `completed.json` × `failed.json`; [KI-03](modelo-referencia-s3-premissas.md), premissas 1, 2, 3, 5 e 7 |
-| Estado | **PROPOSTA.** Nada aqui está implementado |
+| Estado | **G2.1 AUTORIZADO**, implementação local sobre portas em memória. O resto do G2 (§5) continua proposta não autorizada |
 
-Marcas: **[E]** estabelecido, com a fonte; **[C]** esclarecimento compatível; **[P]** proposta que exige decisão (§8); **[A]** adiado.
+Marcas: **[E]** estabelecido, com a fonte; **[C]** esclarecimento compatível; **[D]** decisão do owner de 2026-10-20 (§8); **[P]** proposta que exige decisão; **[A]** adiado.
 
 ## 1. O que G2 não muda [E]
 
@@ -19,23 +19,25 @@ Marcas: **[E]** estabelecido, com a fonte; **[C]** esclarecimento compatível; *
 
 ## 2. Extensão de interface
 
-### 2.1 Porta e assinatura [P]
+### 2.1 Porta e assinatura [D1]
 
-A menor extensão é um método de leitura na porta que já grava a evidência (CL-05A §6, G2):
+A extensão autorizada é exatamente um método de leitura na porta que já grava a evidência (CL-05A §6, G2), com as anotações dos tipos existentes:
 
 ```python
 class TerminalReceipts(Protocol):
     def evidence(self, environment: Environment, unit: UnitId,
                  op_id: OperationId) -> tuple[DerivedEvidence, ...]:
-        """Every derived event of ``unit`` in one v2 operation, of every kind.
+        """Every derived event stored for (environment, unit, op_id), of every kind (G2).
 
-        Complete or ``Indeterminate``: an empty tuple is confirmed absence. A record
-        that cannot be read, or that does not bind its own key, raises
+        Complete or ``Indeterminate``: at most one event per kind, in ``EvidenceKind``
+        order, and an empty tuple is confirmed absence. Producer, release and kind never
+        filter the read. A record that cannot be read or represented, one that does not
+        bind the key it is stored under, or a second record for one key raises
         ``RecordIntegrityError``. Events never decide an outcome.
         """
 ```
 
-Nenhuma outra porta, modelo ou regra muda. A alteração é da CL-04 (integrador) e depende de autorização (D1).
+`create`, `read`, `history` e `record` não mudam. Nenhuma outra porta é criada, nenhuma entidade da CL-04 é duplicada, e nenhum modelo ou regra muda. A alteração é da CL-04 (integrador).
 
 ### 2.2 Chave e escopo da consulta [C]
 
@@ -49,29 +51,36 @@ Uma evidência é create-once por (ambiente, unidade, `op_id`, tipo). Isso expli
 | produtor e release | não | campo de cada registro, comparado ao recibo. Uma release diferente sob a mesma chave é contradição, nunca filtro |
 | tipo | não | todos os tipos são devolvidos |
 
-O `op_id` fixa uma única release (identidade congelada). Filtrar por release ou por tipo esconderia justamente o registro contraditório. O primeiro incremento lê só DEV.
+O `op_id` fixa uma única release (identidade congelada). Filtrar por produtor, release ou tipo antes de validar é proibido (D3): esconderia justamente o registro contraditório. O G2.1 lê só DEV.
 
 ### 2.3 Resultado completo [C]
 
 Uma chamada que retorna é completa:
-- devolve todo registro existente sob a chave, de cada tipo de `EvidenceKind`, e nenhum outro;
+- devolve todo registro guardado sob (ambiente, unidade, `op_id`), de cada tipo de `EvidenceKind`, e nenhum outro;
 - traz no máximo um registro por tipo, na ordem de `EvidenceKind`;
 - a ausência de um tipo na tupla é ausência confirmada desse tipo.
 
-O adapter só retorna depois de enumerar o espaço de chaves inteiro e de ler e validar cada registro encontrado; caso contrário, levanta `Indeterminate`. A completude vale para o fim daquela enumeração. Não forma snapshot com outras chamadas (recibo, histórico, estados e stable), e o fato de a resposta ser uma tupla não promete atomicidade entre registros (§3).
+Cada fato tem uma única representação:
+- **enumeração ou leitura que não conclui** (paginação interrompida, timeout, throttling ou 5xx depois das tentativas, listagem cuja completude não se prova): `Indeterminate`. Nunca ausência e nunca duplicata;
+- **registro lido e inválido** (ilegível, que `DerivedEvidence` não representa, ligado a outra chave, ou segundo registro para a mesma chave): `RecordIntegrityError` (§2.4).
+
+Duplicata é conteúdo guardado, não falha de leitura: duas versões ou dois objetos para a mesma chave, encontrados numa enumeração que concluiu. É `RecordIntegrityError` mesmo com conteúdo igual, porque o create-once foi violado. A mesma entrada repetida pela enumeração continua sendo um só registro.
+
+A completude vale para o fim daquela enumeração. Não forma snapshot com outras chamadas (recibo, histórico, estados e stable), e o fato de a resposta ser uma tupla não promete atomicidade entre registros (§3).
 
 ### 2.4 Representações [C]
 
 | Situação | Representação |
 | --- | --- |
 | ausência confirmada | `()` |
-| conjunto incompleto | nunca devolvido: `Indeterminate` |
-| registro ilegível; conteúdo que não corresponde à própria chave; dois registros para a mesma chave; registro fora do espaço de chaves | `RecordIntegrityError` |
-| registro válido que contradiz o recibo | devolvido; a reconciliação classifica `CONFLICT` (§4) |
+| enumeração ou leitura que não conclui | `Indeterminate`, nunca ausência nem resultado |
+| registro ilegível, ou que `DerivedEvidence` não representa (por exemplo, um tipo fora de `EvidenceKind`) | `RecordIntegrityError` |
+| registro cuja identidade (ambiente, unidade, `op_id`, tipo) não é a da chave em que está guardado | `RecordIntegrityError` |
+| dois registros para a mesma chave | `RecordIntegrityError` |
+| registro válido sob a chave, com outro produtor, outra release ou que contradiz o recibo | devolvido; a reconciliação o classifica (§4) |
 | acesso negado | `AccessDenied`, nunca ausência |
-| leitura que não conclui | `Indeterminate`, nunca ausência nem resultado |
 
-O adapter nunca descarta em silêncio um registro de outra operação, unidade, ambiente ou release encontrado sob a chave. Ou levanta `RecordIntegrityError`, ou devolve o registro para que a reconciliação o classifique.
+Nenhum registro encontrado sob a chave é descartado em silêncio: ou é inválido e levanta `RecordIntegrityError`, ou é válido e é devolvido. Nenhum objeto é fabricado para representar um registro que o tipo não comporta (D3).
 
 ## 3. Garantias, executor e adapters
 
@@ -81,38 +90,41 @@ O adapter nunca descarta em silêncio um registro de outra operação, unidade, 
   - qualquer escrita futura relê tudo sob a trava, imediatamente antes de escrever.
 - **Ordem na reconciliação [C]:** estados (varredura), recibo, histórico, evidência e stable. A evidência só é validada contra um recibo já lido.
 - **Executor (G1):** o executor confiável roda o reparo dentro da trava, com a identidade de execução da V2 e com permissão de listar e ler o escopo de evidências. Sem permissão de listagem, o S3 responde 403 para uma chave inexistente; isso é `AccessDenied`, nunca ausência (KI-03 §3).
-- **Premissas do adapter real [A].** A conformidade é da V2-02 e do KI-04, não deste contrato:
+- **Requisitos do adapter real, ainda não demonstrados [A, D8].** O fake não prova nenhum deles. A conformidade é da V2-02 e do KI-04, não deste contrato:
   - um objeto por chave, gravado create-once com `If-None-Match` (KI-03 §1);
   - paginação completa, sem resposta parcial silenciosa (KI-03 §7);
   - 403 nunca é ausência (KI-03 §3);
-  - versionamento `Enabled` e evidência nunca apagada. Sem isso, um registro apagado é indistinguível de ausência, e "ausência confirmada" passa a significar apenas "nenhuma versão corrente" (KI-03 §2 e §5; a premissa sobre o delete marker continua não verificada);
+  - evidência nunca apagada nem sobrescrita. O versionamento `Enabled`, sozinho, não comprova isso nem a completude do histórico: quem tem permissão pode apagar uma versão, e um delete marker esconde a corrente (a premissa sobre o delete marker continua não verificada; KI-03 §2 e §5). Sem essa garantia, um registro apagado é indistinguível de ausência, e "ausência confirmada" significa só "nenhum registro visível naquela enumeração";
   - conteúdo lido, validado e ligado à própria chave;
   - timeout, throttling ou 5xx depois das tentativas viram `Indeterminate`.
 
 ## 4. Reconciliação com G2
 
-### 4.1 Vínculo de cada evidência com o recibo
+### 4.1 Vínculo de cada evidência com o recibo [D3]
 
-Para o recibo `R` de (ambiente, unidade, `op_id`) e a tupla `E` lida:
-- **[E]** todo evento concorda com `R` (`DerivedEvidence.agrees_with`): mesma unidade, `op_id`, ambiente e release, e tipo `STARTED` ou `R.evidence`;
-- **[P, D3]** o evento do tipo `R.evidence` é o determinístico do §4 da CL-05A, ou seja, `DerivedEvidence(R.evidence, R.unit, R.op_id, R.environment, R.release, R.completed_at)`. Um evento desse tipo com outro `recorded_at` é contradição;
-- **[C]** sem recibo, um evento `COMPLETED` ou `FAILED` é contradição, porque o A.3 grava a evidência depois do recibo;
-- **[P, D3]** a V2 não emite `STARTED` (§4 da CL-05A). Com recibo, um `STARTED` só conta como concordante, como diz o modelo, e nunca completa nada. Sem recibo, também é contradição.
+Para o recibo `R` de (ambiente, unidade, `op_id`) e a tupla `E` de uma leitura que concluiu:
+- **[E]** todo registro concorda com `R` (`DerivedEvidence.agrees_with`): mesma unidade, `op_id`, ambiente e release, e tipo `STARTED` ou `R.evidence`. Um registro discordante, de qualquer tipo, é contradição;
+- **[D3]** o evento do tipo `R.evidence` é o determinístico do §4 da CL-05A, ou seja, `DerivedEvidence(R.evidence, R.unit, R.op_id, R.environment, R.release, R.completed_at)`. Um evento desse tipo com `recorded_at` diferente de `completed_at` é contradição;
+- **[D3]** sem recibo, um evento `COMPLETED` ou `FAILED` viola a ordem do A.3, que grava a evidência depois do recibo. Não comprova conclusão: é contradição, e a classe é `CONFLICT`;
+- **[D3]** `STARTED` fica fora do G2.1, e a V2 não o emite (§4 da CL-05A). Com recibo, só precisa concordar, como qualquer registro; concordante, não completa nada. Sem recibo, não é presumido corrupção: não muda a classe dada pelos fatos autoritativos, e o relatório o cita. Nunca autoriza `COMPLETE` nem escrita. Nenhum suporte a `STARTED` (emissão, ordem, carimbo) é criado.
 
-O veredito é um tipo do caso de uso, não do modelo:
+O veredito é um tipo do caso de uso (D4), `EvidenceVerdict` em `usecases.py`, e não uma regra da CO-02:
 
 | Veredito | Quando |
 | --- | --- |
-| `CONSISTENT` | há recibo, todos os eventos concordam, e o determinístico existe |
-| `ABSENT` | `E` vazio, ou só um `STARTED` concordante com o recibo |
-| `CONTRADICTORY` | algum evento discorda, um evento do tipo de `R` não é o determinístico, ou há evento de qualquer tipo sem recibo |
+| `CONSISTENT` | há recibo; todo registro concorda com ele; o evento do tipo de `R` existe e é o determinístico |
+| `ABSENT` | nada contradiz o recibo e não há evento do tipo de `R`; sem recibo, não há evento `COMPLETED` nem `FAILED`. Um `STARTED` não muda isso |
+| `CONTRADICTORY` | algum registro discorda do recibo; o evento do tipo de `R` não é o determinístico; ou há evento `COMPLETED` ou `FAILED` sem recibo |
+| não estabelecido (`None`) | a leitura não concluiu (`AccessDenied`, `Indeterminate`), levantou `RecordIntegrityError` ou violou o contrato da porta (§4.2); ou a classe já estava decidida por `CONFLICT` ou `INDETERMINATE` antes da leitura |
+
+Só uma leitura que concluiu tem veredito. Sem ele, a classe de erro ou de indeterminação é preservada, e nada é inferido sobre o conteúdo.
 
 No I1, o `ExecutePromotion` não grava evento para um recibo `FAILED`, nem para um `PROMOTED` confirmado depois de um erro de porta (`usecases.py`, `_promote`). Esses recibos terão veredito `ABSENT`, e isso não é anomalia.
 
 ### 4.2 Outras operações, unidades e ambientes [C]
 
 - Eventos de outra operação da mesma unidade, ou de outro ambiente, estão sob outras chaves e não entram na consulta.
-- Um registro devolvido sob a chave que nomeia outra operação, unidade ou ambiente deveria ser barrado pelo adapter como `RecordIntegrityError`. A reconciliação confere de novo e, se ele chegar, classifica `CONFLICT`.
+- Um registro sob a chave que nomeia outra operação, unidade ou ambiente é `RecordIntegrityError` no adapter (§2.4). A reconciliação confere de novo: se uma porta defeituosa o devolver, ou devolver dois registros do mesmo tipo, ele não é julgado como conteúdo, e a classe é `CONFLICT`, sem veredito.
 - G2 não detecta o mesmo `op_id` usado em outro ambiente: isso é da admissão do `ExecutePromotion` (C2).
 
 ### 4.3 O que a reconciliação confere além da evidência [E, já no I1]
@@ -124,90 +136,115 @@ No I1, o `ExecutePromotion` não grava evento para um recibo `FAILED`, nem para 
 - **Watermark:** sem regressão (`states_after_success`).
 - **Escopo:** ação `promote` e ambiente DEV; no reparo, também o contexto do executor.
 
-### 4.4 Classes no primeiro incremento [P, D2]
+### 4.4 Classes no G2.1 [D2]
 
 | Fatos | Classe | Veredito |
 | --- | --- | --- |
-| `PROMOTED`, estados finais (sem hold, `current` e digest da release), stable igual aos digests, veredito `CONSISTENT` | `COMPLETE` (nova) | `CONSISTENT` |
-| os mesmos fatos com veredito `ABSENT` | `PROMOTED_UNVERIFIED`: evidência lida e ausente | `ABSENT` |
-| `PROMOTED` com holds da operação | `PROMOTED_INCOMPLETE`, holds mantidos | o lido, se não for `CONTRADICTORY` |
-| `FAILED` confirmado | `FAILED` | o lido, se não for `CONTRADICTORY` |
+| `PROMOTED`; estados finais (sem hold, `current` e digest da release); stable igual aos digests; nenhum watermark além da release; veredito `CONSISTENT` | `COMPLETE` (nova) | `CONSISTENT` |
+| os mesmos fatos com veredito `ABSENT` | `PROMOTED_UNVERIFIED`, a classe do I1, agora com a evidência lida e ausente | `ABSENT` |
+| estados finais e stable iguais, mas watermark numa release posterior ou de outro produtor | `PROMOTED_UNVERIFIED`, como no I1; nunca `COMPLETE` (D5) | o lido |
+| `PROMOTED` com holds da operação | `PROMOTED_INCOMPLETE`, holds mantidos | o lido |
+| `FAILED` confirmado | `FAILED` | o lido |
 | holds da operação, sem recibo | `INCOMPLETE` | `ABSENT` |
 | nenhum hold e nenhum recibo | `NOT_STARTED` | `ABSENT` |
-| veredito `CONTRADICTORY`, ou `RecordIntegrityError` na leitura | `CONFLICT` | — |
-| `AccessDenied` ou `Indeterminate` na leitura | `INDETERMINATE` | — |
-| estado que avançou além da release | a proposta do I1 segue pendente (D5); nunca `COMPLETE` | o lido |
+| `PROMOTED` sem holds da operação, com `current` noutra release ou stable diferente do recibo | `CONFLICT`, como no I1 (D5 pendente); nunca `COMPLETE` | o lido |
+| veredito `CONTRADICTORY` | `CONFLICT` | `CONTRADICTORY` |
+| `RecordIntegrityError` na leitura, ou porta que viola o contrato (§4.2) | `CONFLICT` | não estabelecido |
+| `AccessDenied` ou `Indeterminate` na leitura | `INDETERMINATE` | não estabelecido |
 
-As linhas de `CONFLICT` e `INDETERMINATE` prevalecem sobre as demais. `COMPLETE` é só classificação: não cria autoridade, não altera o recibo e não autoriza escrita. O veredito vai no relatório de cada unidade (`UnitReconciliation`), num campo novo.
+As linhas de `CONFLICT` e `INDETERMINATE` prevalecem sobre as demais. As classes do I1 são preservadas, e só `COMPLETE` é nova; a alternativa de uma classe nova para a ausência não foi adotada (D2). `COMPLETE` é a classificação daquela observação, sob as premissas do executor (§3). Não é um recibo terminal novo, não cria autoridade, não altera o recibo, não autoriza escrita e não promete que o estado não mudará. O veredito vai no relatório de cada unidade, no campo novo `UnitReconciliation.evidence` (`EvidenceVerdict | None`).
 
-## 5. Reparo: o que fica fora [A]
+## 5. Reparo: o que fica fora [A, D6]
 
-No primeiro incremento, o `repair` continua o do I1: só o re-hold conservador de um `FAILED`. Ficam fora:
+No G2.1, o `repair` continua o do I1: só o re-hold conservador de um `FAILED`. Ele passa a rodar só quando a leitura de evidência daquela unidade concluiu com veredito `CONSISTENT` ou `ABSENT`. Informação contraditória ou ilegível, ou uma leitura que não concluiu, nunca é ignorada para reparar: a classe `CONFLICT` ou `INDETERMINATE` prevalece, e nada é escrito. Isso restringe o reparo; não o amplia. Ficam fora:
 - gravar o evento determinístico ausente;
 - liberar holds, mesmo com veredito `CONSISTENT`;
+- criar ou alterar recibo pela reconciliação;
 - emitir `STARTED`;
+- mudar a admissão do `ExecutePromotion` (D7);
+- layout de chaves na AWS, IAM, retenção, versionamento ou qualquer infraestrutura (D8);
 - execução HOM, recovery operacional, agregado persistido (G3), nova política depois de `FAILED` (P1), bootstrap e qualquer decisão sobre `resume`.
 
 Condições propostas para um incremento posterior (D6, não autorizado):
 - **gravar o evento ausente:** recibo confirmado, veredito `ABSENT` vindo de uma leitura completa sob a trava, e contexto do executor. Grava-se o evento determinístico, relê-se a evidência e exige-se `CONSISTENT`; `RecordConflict` leva a `CONFLICT`;
 - **liberar holds:** veredito `CONSISTENT`, stable confirmado, holds só da operação, nenhum estado que avançou, watermark sem regressão; só então `states_after_success`, com cada escrita confirmada e, em caso de falha, holds mantidos ou conservadores.
 
-## 6. Primeiro incremento (G2.1)
+## 6. Primeiro incremento (G2.1) [D1]
 
-**Escopo:**
+**Escopo autorizado em 2026-10-20, só offline:**
 - o método da §2.1 na porta;
 - os fakes;
 - a leitura e a classificação na `ReconcileOperation` em DEV.
 
-`PlanPromotion`, `ExecutePromotion` e as escritas do `repair` não mudam.
+`PlanPromotion` e `ExecutePromotion` não mudam. O `repair` não ganha escrita; o re-hold de `FAILED` passa a depender do veredito (§5).
 
-**Caminhos de escrita, quando autorizado:** `src/distroless_factory/lifecycle/ports.py` (só o método), `tests/unit/lifecycle/usecase_fakes.py`, `src/distroless_factory/lifecycle/usecases.py` (só a reconciliação), `tests/unit/lifecycle/test_usecases.py`, e para o estado a CL-05A (§5.3, §6, §8 e §9) e o quadro.
+**Arquivos, registrados antes do código:**
+- `src/distroless_factory/lifecycle/ports.py`: só o método `TerminalReceipts.evidence` e a sua docstring;
+- `src/distroless_factory/lifecycle/usecases.py`: o tipo `EvidenceVerdict`, a classe `ReconcileClass.COMPLETE`, o campo `UnitReconciliation.evidence` e a reconciliação. `plan_promotion` e `execute_promotion` não mudam;
+- `tests/unit/lifecycle/usecase_fakes.py`: `Receipts.evidence`, sobre o mesmo armazenamento de `record`, e `World.stray_events`, para guardar conteúdo ilegível, de outra chave ou duplicado;
+- `tests/unit/lifecycle/test_g2_evidence.py` (novo): os testes abaixo;
+- testes existentes, só onde a expectativa supunha a evidência não lida:
+  - `tests/unit/lifecycle/test_ports.py`: a superfície congelada de `TerminalReceipts` ganha `evidence`;
+  - `tests/unit/lifecycle/test_usecases.py`, três testes da reconciliação. `test_promoted_unverified_never_claims_complete_without_g2` passa a remover o evento antes de reconciliar e é renomeado para `test_promoted_unverified_never_claims_complete_without_the_event`. Em `test_promoted_receipt_that_no_longer_matches_is_never_concluded`, a unidade intacta passa a `COMPLETE`. `test_contradictory_event_under_another_key_is_neither_excluded_nor_used_to_release` passa a esperar `CONFLICT`;
+- este contrato, as referências da CL-05A (§3, §5.3, §6, §8 e §9), o quadro e, depois da validação, o README.
 
-**Testes:**
+Ficam intocados: `rules.py`, `identity.py`, `model.py`, o catálogo e os 77 IDs, a CLI, o `pyproject.toml`, os workflows, a infraestrutura, as fixtures e `tests/unit/lifecycle/test_i1_regression_boundaries.py`.
 
-| # | Arranjo | Esperado |
+**Testes de `test_g2_evidence.py`.** Os de 1 a 4 tratam o fake como implementação da porta: retorno válido e falha do adapter. Os de 5 a 18 tratam a classificação da aplicação. Nos de 5 a 16, a reconciliação roda em `inspect` e em `repair`, com o mesmo resultado nos dois modos, nenhuma chamada de escrita e recibos, eventos, estados e stable inalterados. O oráculo de cada teste é o arranjo, nunca o próprio classificador.
+
+| # | Teste | Esperado |
 | --- | --- | --- |
-| 1 | `PROMOTED`, estados finais, stable igual, evento determinístico | `COMPLETE` e `CONSISTENT`; nenhuma escrita em `inspect` nem em `repair` |
-| 2 | os mesmos fatos sem evento | `PROMOTED_UNVERIFIED` e `ABSENT`; nunca `COMPLETE` |
-| 3 | evento `FAILED` com recibo `PROMOTED`; `COMPLETED` com outra release; `COMPLETED` com `recorded_at` diferente; `COMPLETED` com recibo `FAILED`; `COMPLETED` sem recibo | `CONFLICT` em todos; recibo intacto |
-| 4 | registro sob a chave que nomeia outra operação, unidade ou ambiente; eventos guardados sob outro `op_id` da mesma unidade, ou em HOM com o mesmo `op_id` | o primeiro dá `CONFLICT`; os demais não são lidos e não mudam a classe; o registro de chamadas mostra só a chave consultada |
-| 5 | `AccessDenied` na leitura da evidência | `INDETERMINATE`, nunca `ABSENT`; nenhuma escrita |
-| 6 | `Indeterminate` na leitura da evidência | `INDETERMINATE`; nenhuma escrita |
-| 7 | `RecordIntegrityError` na leitura | `CONFLICT` |
-| 8 | evidência `CONSISTENT`, mas o estado avançou para uma release posterior ou um watermark mais novo | nunca `COMPLETE`; nenhuma escrita nem replay; classe conforme D5 |
-| 9 | `PROMOTED_INCOMPLETE` com evidência `CONSISTENT` | classe mantida e holds mantidos: a evidência sozinha não autoriza liberar |
-| 10 | qualquer caso, nos dois modos | nenhum `create` nem `record`; recibos inalterados; um `FAILED` nunca aparece como `PROMOTED` ou `COMPLETE` |
-| 11 | `inspect` em todos os casos acima | o registro de chamadas não tem nenhuma escrita |
-| 12 | conformidade do fake | todos os tipos guardados para a chave, na ordem de `EvidenceKind`; `()` sem registro; erro injetável por chamada; nenhum filtro por release ou tipo |
+| 1 | `test_read_returns_every_kind_under_the_key_in_kind_order_without_filtering` | todos os tipos guardados sob a chave, na ordem de `EvidenceKind`, inclusive com outra release; nada de outra chave |
+| 2 | `test_empty_tuple_is_the_confirmed_absence_of_every_kind` | `()` só quando nada está guardado sob a chave |
+| 3 | `test_unreadable_unrepresentable_misbound_or_duplicated_records_raise_integrity_errors` | `RecordIntegrityError` para conteúdo ilegível, tipo fora de `EvidenceKind`, identidade de outra unidade, operação ou ambiente, e segundo registro, igual ou diferente |
+| 4 | `test_denied_or_interrupted_reads_raise_per_call` | `AccessDenied` e `Indeterminate` injetados por chamada, com a chamada registrada |
+| 5 | `test_consistent_event_with_final_states_and_stable_is_complete` | `COMPLETE` e `CONSISTENT` |
+| 6 | `test_absent_event_after_a_complete_read_is_promoted_unverified` | `PROMOTED_UNVERIFIED` e `ABSENT`; nunca `COMPLETE` |
+| 7 | `test_terminal_event_of_the_other_kind_contradicts_the_receipt` | `FAILED` com recibo `PROMOTED`, e `COMPLETED` com recibo `FAILED`: `CONFLICT` e `CONTRADICTORY`; um `FAILED` nunca aparece como `PROMOTED` ou `COMPLETE` |
+| 8 | `test_event_content_producer_or_release_that_differs_from_the_receipt_contradicts_it` | `recorded_at` diferente, outra release do mesmo produtor e outro produtor: `CONFLICT` e `CONTRADICTORY` |
+| 9 | `test_records_under_other_operations_units_or_environments_never_enter_the_verdict` | eventos sob outro `op_id`, outra unidade ou HOM não são lidos e não mudam a classe; as chamadas mostram só as chaves consultadas |
+| 10 | `test_unreadable_misbound_or_duplicated_record_is_a_conflict_without_verdict` | a porta levanta `RecordIntegrityError`; a classe é `CONFLICT`, sem veredito |
+| 11 | `test_port_that_breaks_the_read_contract_is_never_trusted` | uma porta defeituosa que devolve registro de outra chave ou dois do mesmo tipo dá `CONFLICT`, sem veredito |
+| 12 | `test_denied_or_interrupted_evidence_read_is_indeterminate_without_verdict` | `AccessDenied` e `Indeterminate`: `INDETERMINATE`, sem veredito, nunca `ABSENT` |
+| 13 | `test_terminal_event_without_a_receipt_breaks_the_order_and_is_a_conflict` | com holds da operação ou sem nada vinculado: `CONFLICT` e `CONTRADICTORY`; nenhum recibo criado |
+| 14 | `test_started_without_a_receipt_is_neither_corruption_nor_completion` | sem recibo: `INCOMPLETE` ou `NOT_STARTED`, `ABSENT` e o `STARTED` citado. Com recibo: concordante, nunca completa; de outra release, `CONFLICT` |
+| 15 | `test_consistent_evidence_never_completes_a_state_that_moved_past_the_release` | `current` noutra release: `CONFLICT`; watermark posterior ou de outro produtor: `PROMOTED_UNVERIFIED`. Nunca `COMPLETE`, nenhum replay |
+| 16 | `test_consistent_evidence_never_releases_the_holds_of_promoted_incomplete` | `PROMOTED_INCOMPLETE` e `CONSISTENT`, holds mantidos |
+| 17 | `test_failed_repair_runs_only_on_consistent_or_absent_evidence` | `FAILED` com evento determinístico: `FAILED` e `CONSISTENT`. O re-hold de um membro sem hold acontece com `CONSISTENT` ou `ABSENT` e nunca com `CONTRADICTORY`, `RecordIntegrityError`, `AccessDenied` ou `Indeterminate` |
+| 18 | `test_plan_and_execute_never_read_evidence` | nenhuma chamada a `evidence` no plano nem na execução, com sucesso ou com falha |
+
+Esses testes não comprovam S3, ECR, paginação real nem exclusão operacional, e o KI-04 não é iniciado.
 
 **Critérios de aceite:**
-1. D1 autorizada antes de tocar `ports.py`.
+1. D1 autorizada antes de tocar `ports.py` (2026-10-20).
 2. Exatamente um método novo em `TerminalReceipts`, com a assinatura da §2.1. Nenhuma outra mudança em portas, modelos ou regras; a CO-02 continua intacta, e `tests/architecture` segue verde.
 3. Os fakes implementam o `Protocol` (verificado com `isinstance`).
-4. A reconciliação lê a evidência só pela porta, para cada (operação, unidade) classificada, e classifica exatamente pela §4.4.
-5. Nenhuma escrita nova: `inspect` não escreve, e o `repair` continua o do I1.
-6. Os testes 1 a 12 passam. A suíte completa fica verde em 3.12 e 3.15, com 0 skips, também com o pacote instalado fora da raiz.
+4. A reconciliação lê a evidência só pela porta, para cada (operação, unidade) cuja classe ainda não foi decidida por `CONFLICT` ou `INDETERMINATE`, e classifica exatamente pela §4.4.
+5. Nenhuma escrita nova: `inspect` não escreve, e o `repair` continua o do I1, restrito pelo veredito (§5).
+6. Os testes de 1 a 18 passam. A suíte completa fica verde em 3.12 e 3.15, com 0 skips, também com o pacote instalado fora da raiz. As nove regressões do I1 e os 77 IDs do catálogo não mudam.
 7. A CL-05A e o quadro registram o estado. Nada de AWS nem de adapter real.
 
 ## 7. Camadas
 
 | Camada | Responsável | No G2.1 |
 | --- | --- | --- |
-| Contrato de leitura (porta) | CL-04, integrador | define o método e a semântica (§2) |
+| Contrato de leitura (porta) | CL-04, integrador | o método e a semântica (§2), autorizados |
 | Classificação da reconciliação | CL-05B, integrador | `COMPLETE` e o veredito (§4) |
 | Autorização de reparo | owner | nada novo (§5) |
-| Conformidade do adapter real | V2-02 e KI-04 | fora; só as premissas (§3) |
+| Conformidade do adapter real | V2-02 e KI-04 | fora; só os requisitos (§3) |
 
-## 8. Decisões pendentes
+## 8. Decisões
 
-- **D1.** Autorizar a mudança de interface da CL-04 (o método da §2.1) e a implementação do G2.1. Decide: owner.
-- **D2.** Nome das classes. Recomendado: `COMPLETE` nova, e `PROMOTED_UNVERIFIED` passando a significar "evidência lida e ausente". Alternativa: uma classe nova para a ausência, mantendo `PROMOTED_UNVERIFIED` só para o caso sem leitura.
-- **D3.** Rigor do vínculo: exigir o evento determinístico, de modo que um `recorded_at` diferente seja contradição, e tratar um `STARTED` sem recibo como contradição. Recomendado: sim para os dois, pelo §4 da CL-05A.
-- **D4.** Onde fica o veredito. Recomendado para o G2.1: no caso de uso, usando `agrees_with` e a igualdade com o evento determinístico. Alternativa: uma regra pura nova na CO-02, a cargo do Codex.
-- **D5.** Classe da operação legitimamente superada. É a proposta pendente do I1, e o G2.1 não a decide.
-- **D6.** Autorização futura para gravar o evento ausente e para liberar holds (condições na §5).
-- **D7.** Se a admissão do `ExecutePromotion` deve também recusar um `op_id` que já tenha evidência sem hold nem recibo. Isso altera o I1 e fica fora do G2.1.
-- **D8.** Disposição das chaves e premissas do adapter: versionamento, proibição de apagar evidência, permissões. Decidem: V2-02 e KI-04, com o owner.
+Registradas com o owner em 2026-10-20. A proposta de 2026-10-19 está no histórico do Git (`316df3d`).
+
+- **D1. Decidida.** Autorizado exatamente o método da §2.1 em `TerminalReceipts`, com as anotações dos tipos existentes, e a implementação do G2.1 offline. `create`, `read`, `history` e `record` não mudam; nenhuma outra porta e nenhuma entidade duplicada.
+- **D2. Decidida.** As classes do I1 são preservadas, e só `COMPLETE` é acrescentada. `PROMOTED_UNVERIFIED` mantém o nome e passa a cobrir também a evidência lida e ausente. A alternativa, uma classe nova para a ausência, não foi adotada. Nomes: `ReconcileClass.COMPLETE`; `EvidenceVerdict.CONSISTENT`, `ABSENT` e `CONTRADICTORY`; `UnitReconciliation.evidence`, em que `None` é o veredito não estabelecido.
+- **D3. Decidida.** O evento esperado precisa do vínculo com o recibo canônico, de `agrees_with` e do conteúdo determinístico, com `recorded_at` igual a `completed_at`. Um evento terminal sem recibo viola a ordem e é `CONFLICT`. Um `STARTED` sem recibo não é presumido corrupção e fica fora do G2.1 (§4.1); isso substitui a recomendação anterior, que o tratava como contradição. Nenhum filtro antes da validação, e nenhum objeto fabricado para um registro que o tipo não representa.
+- **D4. Decidida.** O veredito é do caso de uso (`EvidenceVerdict`, com `agrees_with` e a igualdade com o evento determinístico). A CO-02 não muda.
+- **D5. Pendente.** Classe de uma operação legitimamente superada. O G2.1 preserva a classe do I1, protege o estado mais novo e nunca declara `COMPLETE` nesse caso.
+- **D6. Não autorizada.** Gravar o evento ausente e liberar holds (condições propostas na §5).
+- **D7. Não autorizada.** Qualquer mudança na admissão do `ExecutePromotion`, inclusive recusar um `op_id` que já tenha evidência sem hold nem recibo.
+- **D8. Pendente.** Layout de chaves na AWS, versionamento, retenção, proibição de apagar evidência, permissões e IAM. São requisitos ainda não demonstrados (§3), não garantias provadas pelo fake. Decidem: V2-02 e KI-04, com o owner.
 
 ## 9. Fora do G2
 

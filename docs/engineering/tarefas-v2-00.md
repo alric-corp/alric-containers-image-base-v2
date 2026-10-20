@@ -25,7 +25,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 | CL-05A | Claude | PARCIAL: contrato consolidado; o I1 tem escopo próprio, e o contrato completo depende do §6–§8 | CO-02 |
 | CL-05B | Claude | INTEGRADA: I1 revisado e aprovado tecnicamente no escopo local simulado (`aba2095`); sem conformidade AWS nem autorização de operação; o próximo incremento não está autorizado | CO-02, CL-05A |
-| G2 | Claude | PROPOSTA: contrato mínimo de leitura de evidências em [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md); implementação não autorizada | CL-05B |
+| G2 | Claude | EM ANDAMENTO: G2.1 autorizado em 2026-10-20, só offline (leitura e classificação da evidência na reconciliação DEV, [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)); o resto do G2 não está autorizado | CL-05B |
 
 ---
 
@@ -191,6 +191,14 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 ## G2 — Contrato mínimo de leitura de evidências derivadas
 
 - **Responsável:** Claude. **Documento:** [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md).
-- **Situação:** PROPOSTA. O documento define um método novo de leitura, `TerminalReceipts.evidence(environment, unit, op_id)`, e a semântica do resultado: completo ou `Indeterminate`, sem snapshot entre chamadas. Define também o vínculo de cada evidência com o recibo canônico, a classificação `COMPLETE` na reconciliação e o primeiro incremento (G2.1: só leitura e classificação em DEV, sem escrita nova).
-- **Implementação:** não autorizada. A decisão D1 (mudança de interface da CL-04) é do owner; D2 a D8 estão no §8 do documento.
+- **Situação:** EM ANDAMENTO. A proposta (`316df3d`) define um método novo de leitura, `TerminalReceipts.evidence(environment, unit, op_id)`, e a semântica do resultado: completo ou `Indeterminate`, sem snapshot entre chamadas. Define também o vínculo de cada evidência com o recibo canônico, a classificação `COMPLETE` na reconciliação e o primeiro incremento. Em 2026-10-20 o owner registrou as decisões e autorizou só o G2.1, offline, sobre `1039d7b`.
+- **Decisões (§8 do documento):** D1 a D4 decididas; D5 e D8 pendentes; D6 e D7 não autorizadas.
+- **Caminhos de escrita do G2.1, registrados antes do código (§6 do documento):**
+  - `src/distroless_factory/lifecycle/ports.py`: só o método `TerminalReceipts.evidence`;
+  - `src/distroless_factory/lifecycle/usecases.py`: só a reconciliação e os seus tipos (`EvidenceVerdict`, `ReconcileClass.COMPLETE`, `UnitReconciliation.evidence`);
+  - `tests/unit/lifecycle/usecase_fakes.py`: a leitura nova e a injeção de registros inválidos;
+  - `tests/unit/lifecycle/test_g2_evidence.py` (novo): os 18 testes listados no documento;
+  - ajustes de expectativa em `tests/unit/lifecycle/test_ports.py` e em três testes da reconciliação em `tests/unit/lifecycle/test_usecases.py`;
+  - a CL-05A, este quadro e o README, só para o estado.
+- **Fora do G2.1:** gravação de evento, liberação de holds, criação de recibo pela reconciliação, admissão do `ExecutePromotion`, HOM, recovery, adapters reais, layout de chaves, IAM, retenção, versionamento e infraestrutura.
 - **Fora do G2:** o sucesso de um `resume` manual sobre os holds de uma operação `PROMOTED` incompleta continua em aberto, em questão separada.

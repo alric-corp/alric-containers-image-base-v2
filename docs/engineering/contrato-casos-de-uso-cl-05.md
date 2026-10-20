@@ -3,7 +3,7 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-10-19, consolidado depois da revisão cruzada; estado atualizado depois da integração da CO-02 e do suplemento N1–N4 |
-| Tarefa | CL-05A, contrato de projeto. A implementação é a CL-05B, autorizada pelo owner em 2026-10-19 só para o primeiro incremento (§9); o I1 foi aprovado tecnicamente no escopo local simulado em `aba2095` |
+| Tarefa | CL-05A, contrato de projeto. A implementação é a CL-05B, autorizada pelo owner em 2026-10-19 só para o primeiro incremento (§9); o I1 foi aprovado tecnicamente no escopo local simulado em `aba2095`. Em 2026-10-20 o owner autorizou o G2.1, a leitura de evidência na reconciliação DEV ([contrato G2](contrato-evidencias-g2.md)) |
 | Responsável | Claude (fundação e integração) |
 | Base | `c32ec9e`; interfaces da CL-04 congeladas em `872d626`; versão anterior deste documento em `fda8d76` |
 | Regras puras | CO-02 integrada: entrega `4269409`, merge `ac55cc4`, com B e R1 corrigidos (§2). Os nomes de função citados são os do `4269409`; `next_phase`, `holds_for` e `states_after_failure` recebem `release` só por nome ([`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md) §9) |
@@ -64,7 +64,7 @@ No contrato da CO-02, "nenhuma release dividida" (§6.3) significa que a policy,
 | `PlanPromotion` | lê candidatos, policy, produtores, quarentena, aprovações, estados, stable e histórico de recibos; avalia; seleciona; detecta ambiguidade; produz um plano | escrever; rodar trust e scan, que ficam na execução, sob a trava (LC-18) | I1, DEV e HOM |
 | `ExecutePromotion` | confere o contexto do executor; replaneja sob a trava e recusa plano obsoleto; roda os gates; executa a sequência do §4; devolve um relatório | afirmar atomicidade entre S3 e ECR; tratar `Indeterminate` como resultado; criar operação sobre parte da release; persistir agregado | I1 só DEV; HOM [A] |
 | `PlanRecovery` | valida motivo, autoridade (agregado v1 ou recibos v2), conteúdo, artefatos e gates; o escopo é a release inteira | executar recovery (R2); autorizar recovery parcial em HOM | [A] |
-| `ReconcileOperation` | classifica cada unidade de uma operação; no I1, repara só o hold conservador de um `FAILED` (§5.3, restrição do I1) | criar ou alterar recibo; liberar hold (no I1, sem G2); escrever no registry; declarar concluída uma interrupção cuja autoridade falta | I1, DEV |
+| `ReconcileOperation` | classifica cada unidade de uma operação; no I1, repara só o hold conservador de um `FAILED` (§5.3, restrição do I1); no G2.1, lê também a evidência derivada e pode classificar `COMPLETE` (§5.3) | criar ou alterar recibo; liberar hold ou gravar evento (no I1 e no G2.1); escrever no registry; declarar concluída uma interrupção cuja autoridade falta | I1 e G2.1, DEV |
 
 As entradas e saídas abaixo são tipos do módulo dos casos de uso, criados na CL-05B. Nunca entram em `model.py`, e nenhum novo `TerminalStatus` é criado [C].
 
@@ -106,7 +106,7 @@ As entradas e saídas abaixo são tipos do módulo dos casos de uso, criados na 
 | --- | --- | --- |
 | `PlanPromotion` | `Clock.now`; `PolicyProvider.promotion`, `accepted_producers`, `quarantined`; `ReleaseRecords.release_ids`, `release`, `approval`; `UnitStates.read`; `ImageRegistry.read_stable`; `TerminalReceipts.history` | `evaluate`, `evaluate_units`, `select` |
 | `ExecutePromotion` DEV | as do plano e mais `ArtifactVerifier.verify`; `ImageRegistry.write_stable`; `UnitStates.write`; `TerminalReceipts.read`, `create`, `record` | as do plano e mais `execution_units`, `next_phase`, `holds_for`, `states_after_failure`, `receipt_from_read_back`, `receipt_for_failure`, `states_after_success`, `aggregate_ready` |
-| `ReconcileOperation` | `UnitStates.read` e, no reparo de um `FAILED`, `write`; `ImageRegistry.read_stable`; `TerminalReceipts.read`, `history`; `ReleaseRecords.release`; `Clock.now`. No I1, sem G2, nunca `record` (§5.3) | `states_after_failure`. No I1, nunca `states_after_success` (§5.3) |
+| `ReconcileOperation` | `UnitStates.read` e, no reparo de um `FAILED`, `write`; `ImageRegistry.read_stable`; `TerminalReceipts.read`, `history` e, no G2.1, `evidence`; `ReleaseRecords.release`; `Clock.now`. No I1 e no G2.1, nunca `record` (§5.3) | `states_after_failure`. No I1 e no G2.1, nunca `states_after_success` (§5.3) |
 | `PlanRecovery` [A] | `Clock.now`; `PolicyProvider.accepted_producers`, `quarantined`; `ReleaseRecords.release`, `v1_promotion`; `TerminalReceipts.history`; `ArtifactVerifier.verify`; `UnitStates.read`; `ImageRegistry.read_stable` | `recovery_target` |
 
 `ProducerOrderUndefined` não chega aos casos de uso: as regras o convertem em `PRODUCER_ORDER_UNDEFINED`. Um `UnitStates.read` que devolve `None` vira `ArtifactState(environment, artifact)` vazio; um erro nunca vira esse vazio [C].
@@ -177,21 +177,24 @@ Toda a seção crítica, do replanejamento ao último estado, corre dentro da tr
 | Modo | O que faz |
 | --- | --- |
 | Só inspeciona (`inspect`, padrão) | lê e classifica cada (operação, unidade); não escreve |
-| Repara (`repair`), com a restrição do I1 | com `FAILED` confirmado: re-hold conservador dos membros cujo hold sumiu, uma tentativa por membro, com cada falha reportada. Não refaz o hold se o estado avançou para uma release posterior ou de outro produtor. Com `PROMOTED`: sem G2, nada é escrito (restrição abaixo). Mais nada |
+| Repara (`repair`), com a restrição do I1 | com `FAILED` confirmado: re-hold conservador dos membros cujo hold sumiu, uma tentativa por membro, com cada falha reportada. Não refaz o hold se o estado avançou para uma release posterior ou de outro produtor. No G2.1, só com veredito de evidência `CONSISTENT` ou `ABSENT` daquela unidade. Com `PROMOTED`: nada é escrito, nem no I1 nem no G2.1 (restrição abaixo). Mais nada |
 | Não consegue concluir | relata a classe e o que falta, sem escrever |
 
 | Classe | Fatos | Conclusão |
 | --- | --- | --- |
-| `PROMOTED_UNVERIFIED` | `PROMOTED`, estados finais sem hold e stable igual ao digest. Sem G2, os eventos não podem ser lidos | o máximo sem G2; `COMPLETE` nunca é afirmado |
-| `PROMOTED_INCOMPLETE` | `PROMOTED` com estados ainda em hold da operação | no I1, sem G2: holds mantidos e nenhum reparo, com o motivo no relatório; o reparo depende de G2 |
+| `COMPLETE` | só no G2.1: `PROMOTED`, estados finais sem hold, stable igual ao digest, nenhum watermark além da release e evento derivado consistente com o recibo | classificação daquela leitura; nada é escrito, e nenhuma autoridade nova é criada |
+| `PROMOTED_UNVERIFIED` | `PROMOTED`, estados finais sem hold e stable igual ao digest. No I1, os eventos não eram lidos; no G2.1, o evento foi lido e está ausente, ou um watermark avançou além da release | não conclui; nada é escrito |
+| `PROMOTED_INCOMPLETE` | `PROMOTED` com estados ainda em hold da operação | holds mantidos e nenhum reparo, com o motivo no relatório, mesmo com evidência consistente (G2.1); a liberação depende da D6 do [contrato G2](contrato-evidencias-g2.md) |
 | `FAILED` | `FAILED` confirmado | não conclui: nova tentativa depende de P1, e recovery é [A] |
 | `INCOMPLETE` | holds da operação e ausência de recibo confirmada | não conclui: falta a autoridade. A reconciliação não cria o recibo da operação original. Só uma operação nova explícita (`resume` com release explícita, em disparo manual) ou um recovery a reconstroem |
 | `NOT_STARTED` | nenhum hold da operação e nenhum recibo | nada a fazer |
-| `INDETERMINATE` | alguma leitura `Indeterminate` ou `AccessDenied` | não conclui; repetir depois |
-| `CONFLICT` | recibos contraditórios, evento discordante ou `RecordIntegrityError` | parar |
+| `INDETERMINATE` | alguma leitura `Indeterminate` ou `AccessDenied`, inclusive a da evidência no G2.1 | não conclui; repetir depois |
+| `CONFLICT` | recibos contraditórios, evento discordante do recibo, evento terminal sem recibo ou `RecordIntegrityError` | parar |
 | `V1_HOLD` | hold sem `operation`, gravado pela V1 | fora do escopo v2 |
 
 **Restrição do I1 (2026-10-19, depois da revisão independente).** Esta tabela permitia que o `repair` gravasse o evento determinístico e `states_after_success` com o `PROMOTED` da própria operação, o stable atual confirmado e holds da operação. Isso estava em tensão com o limite do suplemento N1–N4 e dos pedidos do owner: nenhum hold liberado com base em evidência não lida e conferida. O texto anterior não era inequívoco. O owner fixou, como restrição explícita do incremento: **sem G2, o `repair` de `PROMOTED_INCOMPLETE` não remove holds**. Ele não chama `states_after_success`, não grava evento e devolve `PROMOTED_INCOMPLETE` com o motivo. O recibo `PROMOTED` e o stable correto não comprovam, sozinhos, que o conjunto de evidências, que o I1 não lê, está completo e consistente. `PROMOTED_UNVERIFIED` continua sendo só classificação, sem escrita. A restrição não alcança a finalização normal do `ExecutePromotion`, que grava e confirma o próprio recibo e evento (§4, fases 5 a 7), nem a proteção conservadora de um `FAILED`.
+
+**No G2.1 (2026-10-20)**, a restrição continua. A reconciliação lê a evidência, mas a leitura não autoriza escrita: o `repair` não remove holds nem grava evento, e o re-hold de um `FAILED` não roda diante de evidência contraditória, ilegível ou não lida ([contrato G2](contrato-evidencias-g2.md) §5).
 
 Uma interrupção só é dada como resolvida quando a autoridade existe e os metadados derivados dela foram gravados. Em HOM, `PROMOTED` em parte das unidades nunca é resolvido pela reconciliação [A].
 
@@ -209,15 +212,16 @@ Uma interrupção só é dada como resolvida quando a autoridade existe e os met
 - **Interface:** nenhuma mudança.
 
 **G2. Leitura de evidência**
-- **Menor solução:** um método de leitura na porta que já grava a evidência, `TerminalReceipts`. Ele devolve todos os eventos derivados de (ambiente, unidade, `op_id`), de todos os tipos:
+- **Menor solução, autorizada em 2026-10-20 (D1):** um método de leitura na porta que já grava a evidência, `TerminalReceipts.evidence(environment, unit, op_id)`. Ele devolve todos os eventos derivados de (ambiente, unidade, `op_id`), de todos os tipos:
   - tupla vazia é ausência confirmada;
   - a listagem é completa ou `Indeterminate`;
   - `AccessDenied` nunca é ausência;
   - registro ilegível é `RecordIntegrityError`;
-  - evento que não concorda com o recibo é `CONFLICT`.
+  - evento que não concorda com o recibo leva a reconciliação a `CONFLICT`.
 - `ALREADY_PRESENT` em `record` prova só que aquela chave tem conteúdo idêntico. Não prova a ausência de um evento contraditório em outra chave.
 - **I1:** sem leitura. `ExecutePromotion` usa só o evento que gravou. A reconciliação para em `PROMOTED_UNVERIFIED`, e não remove holds nem grava evento (§5.3).
-- **Interface:** sim, um método em `TerminalReceipts`.
+- **G2.1:** a reconciliação DEV lê e classifica a evidência, com `COMPLETE` e um veredito por unidade, sem escrita nova; `PlanPromotion` e `ExecutePromotion` não mudam. Semântica, decisões e testes no [contrato G2](contrato-evidencias-g2.md).
+- **Interface:** sim, um método em `TerminalReceipts`, autorizado (D1).
 
 **G3. Agregado v2**
 - `aggregate_ready` é decisão pura. Publicar o agregado é efeito durável create-once, com consumidor definido: a aprovação HOM exige a release inteira em DEV.
@@ -295,7 +299,7 @@ Não há proposta de terceiro `TerminalStatus` nem de conversão de timeout em `
 | `ExecutePromotion` HOM: cópia, barreira por fase, registro HOM | G3, G4, produção de aprovação | owner e integrador |
 | `PlanRecovery` e execução de recovery | R2, G4, G5, G6 | Codex, owner e integrador |
 | Agregado v2 persistido | G3 | owner |
-| Leitura de evidência, `COMPLETE` na reconciliação, liberação de holds e gravação de evento pela reconciliação, emissão de `STARTED` | G2 | integrador |
+| Liberação de holds e gravação de evento pela reconciliação, emissão de `STARTED`. A leitura de evidência e `COMPLETE` vieram no G2.1 | G2, D6 | owner e integrador |
 | Nova tentativa depois de `FAILED` | P1 | owner, depois Codex |
 | Adoção de stable existente sem estado (bootstrap) | operação explícita própria (D-BOOT), no cutover | owner |
 | Ordem entre produtores | T3 e D5 | owner |
@@ -324,6 +328,8 @@ Não há proposta de terceiro `TerminalStatus` nem de conversão de timeout em `
 - `aggregate_ready` só calculado;
 - reconciliação até `PROMOTED_UNVERIFIED`; sem G2, o `repair` não remove holds nem grava evento;
 - nenhuma mudança em `identity`, `model`, `ports` ou `rules`.
+
+Depois do I1, o G2.1 acrescenta um método a `ports` (D1) e leva a reconciliação até `COMPLETE`, sem escrita nova ([contrato G2](contrato-evidencias-g2.md) §6).
 
 **Situação:** implementado localmente em `src/distroless_factory/lifecycle/usecases.py`, com os fakes e os testes registrados no quadro. Em 2026-10-19 recebeu a correção da revisão independente: hold conservador que falha (§5.1), `op_id` vinculado em outro ambiente (§3), histórico no plano (§3) e a restrição do `repair` (§5.3). Os limites acima continuam valendo, e os testes sobre portas em memória não provam o comportamento real de S3, ECR ou do verificador.
 
