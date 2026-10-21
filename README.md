@@ -13,8 +13,11 @@ capacidades, com domínio puro e a linha de comando `distroless-factory`.
 > portas em memória e sem adaptador real. O G2.1 foi aceito tecnicamente no mesmo
 > escopo (`97dacdb`): a reconciliação DEV lê evidências derivadas pela porta
 > `TerminalReceipts.evidence` e só classifica `COMPLETE` quando os fatos contratados
-> concordam, sem nenhuma escrita nova. Isso não comprova conformidade com a AWS nem
-> autoriza operação. Ver
+> concordam, sem nenhuma escrita nova. O G2.2A foi aceito tecnicamente no mesmo
+> escopo (`099a858`): no `repair` DEV, a reconciliação reconstrói o evento terminal
+> determinístico ausente de um recibo `PROMOTED` existente, numa chamada create-once
+> seguida de releitura completa, sem liberar holds. Isso não comprova conformidade
+> com a AWS nem autoriza operação. Ver
 > [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md).
 
 ## Requisitos
