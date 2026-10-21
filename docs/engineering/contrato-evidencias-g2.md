@@ -331,7 +331,7 @@ Os efeitos anteriores ficam no relatório de cada unidade quando outra falha dep
 
 As portas são todas existentes: `UnitStates.read` e `write`; `TerminalReceipts.read`, `history` e `evidence`; `ImageRegistry.read_stable`; `ReleaseRecords.release`. A finalização nunca chama `record`, `create`, `write_stable`, `copy_image` nem `Clock.now`. Não grava registry, recibo, evento, aprovação nem agregado.
 
-**Interfaces.** Nenhuma mudança em portas, modelos, regras, assinaturas, `ReconcileClass` ou nos campos de `UnitReconciliation`; só o vocabulário dos rótulos ganha `state:<artefato>`. A CL-05A muda nas §3, §5.3, §6 e §8. Os testes que fixavam a restrição no `repair` estão no quadro.
+**Interfaces.** Nenhuma mudança em portas, modelos, regras, assinaturas, `ReconcileClass` ou nos campos de `UnitReconciliation`; só o vocabulário dos rótulos ganha `state:<artefato>`. A CL-05A muda nas §3, §5.3, §6 e §8, e numa frase do §9. Os testes que fixavam a restrição no `repair` estão no quadro.
 
 **Fora:**
 - AWS e adapters reais, HOM, recovery operacional e finalização de `recover`;
