@@ -6,7 +6,7 @@
 | Tarefa | G2: contrato. Em 2026-10-20 o owner autorizou o G2.1 (§6) e depois o G2.2A (§5.1), ambos só offline |
 | Base | proposta sobre `23bd308`, com o I1 encerrado no escopo local simulado; G2.1 sobre `1039d7b`, com as nove regressões do I1 (`6a735ce`) integradas; portas da CL-04 em `src/distroless_factory/lifecycle/ports.py`; [CL-05A](contrato-casos-de-uso-cl-05.md) §4, §5.3, §6 (G2) e §8 |
 | Fontes | ADR-0011 A.3 e D-TERMINAL; `A2-20` do [catálogo](catalogo-cenarios-falha.md), variante `completed.json` × `failed.json`; [KI-03](modelo-referencia-s3-premissas.md), premissas 1, 2, 3, 5 e 7 |
-| Estado | **G2.1 ACEITO** tecnicamente no escopo local simulado em `97dacdb`, sobre portas em memória e sem adapter real; o registro do aceite e da base de verificação está no [quadro](tarefas-v2-00.md). **G2.2A ACEITO** tecnicamente no mesmo escopo em `099a858`, só offline: o `repair` grava o evento terminal ausente (§5.1), com a correção do F1 (pré-condição 5) e a parada explícita da invocação (§5.1), autorizadas pelo owner depois da revisão dirigida de `5128a48`; o registro do aceite também está no quadro. A liberação de holds (§5.2) e o resto do G2 continuam não autorizados |
+| Estado | **G2.1 ACEITO** tecnicamente no escopo local simulado em `97dacdb`, sobre portas em memória e sem adapter real; o registro do aceite e da base de verificação está no [quadro](tarefas-v2-00.md). **G2.2A ACEITO** tecnicamente no mesmo escopo em `099a858`, só offline: o `repair` grava o evento terminal ausente (§5.1), com a correção do F1 (pré-condição 5) e a parada explícita da invocação (§5.1), autorizadas pelo owner depois da revisão dirigida de `5128a48`; o registro do aceite também está no quadro. **G2.2B AUTORIZADO** em 2026-10-21, só em DEV, offline e sobre portas simuladas: o `repair` finaliza os estados pendentes e remove só holds próprios elegíveis (§5.2); a implementação e o estado estão no quadro. O resto do G2 continua não autorizado |
 
 Marcas: **[E]** estabelecido, com a fonte; **[C]** esclarecimento compatível; **[D]** decisão do owner de 2026-10-20 (§8); **[P]** proposta que exige decisão; **[A]** adiado.
 
@@ -241,149 +241,115 @@ O re-hold de `FAILED` do I1 não ganha permissão nova, e a sua lógica, inclusi
 
 **`inspect`:** continua só leitura, com as classes e os vereditos do G2.1, mesmo diante de um evento ausente reparável.
 
-### 5.2 G2.2B: finalização dos estados [D6b, PROPOSED]
+### 5.2 G2.2B: finalização dos estados [D6b, D, 2026-10-21]
 
-**Estado: PROPOSED [P].** Proposta de 2026-10-21, não aprovada nem implementada, que substitui a condição de uma linha antes registrada aqui. A liberação de holds continua não autorizada. O Codex verificará regras e interfaces, e o Kiro preparará os cenários de falha; nenhum dos pareceres foi entregue. Nada aqui decorre do aceite do G2.2A: cada regra é proposta nova, com justificativa própria.
+**Decisão do owner (2026-10-21), depois dos pareceres do Codex e do Kiro sobre a proposta de `eb5d9cd`:** implementação autorizada só em DEV, offline e sobre portas simuladas. O `repair` finaliza os estados ainda pendentes de uma promoção já comprovada e remove somente holds próprios explicitamente elegíveis. A D6b fica ampliada só nesse escopo. O G2.2A (§5.1) continua aceito no seu escopo e não muda, e nada aqui decorre do seu aceite.
 
-**Base:**
-- **Contrato existente:** D6b não autorizada. No caminho de evento (§5.1), liberar holds e chamar `states_after_success` continuam proibidos. Na CL-05A (§3 e §5.3), `PROMOTED_INCOMPLETE` mantém os holds, e a reconciliação nunca chama `states_after_success`.
-- **Já implementado:** a execução normal finaliza os próprios estados (CL-05A §4, fase 7), com `states_after_success` sobre os holds `WRITE_IN_PROGRESS` que gravou e o evento que acabou de gravar. A reconciliação classifica `PROMOTED_INCOMPLETE` e grava o evento ausente (G2.2A), sem liberar holds.
-- **Proposta nova:** no `repair` DEV, gravar os estados finais de uma unidade com recibo `PROMOTED` da própria operação, evento consistente e holds próprios pendentes, liberando esses holds.
-- **Lacunas que impedem implementar:** a regra não confere o hold que remove (abaixo, em "Regras"), e faltam as decisões do owner do fim desta seção. Sem compare-and-swap no `UnitStates.write`, a exclusão de escritores continua do executor (G1).
+**Responsabilidade.** `states_after_success` só calcula os estados propostos e não muda; as demais regras da CO-02, os modelos e as assinaturas também não. A autorização para gravar é do caso de uso: um helper privado e puro da reconciliação concentra as condições abaixo, conferidas antes de qualquer `UnitStates.write`. Um estado proposto com `hold=None` nunca basta, sozinho, para gravar.
 
 **Admissão.** Tudo é lido na mesma invocação e conferido para a unidade inteira antes da primeira escrita:
 1. operação `promote` em DEV, modo `repair`, contexto do executor válido como no I1 e no G2.2A, e nenhuma parada antes na invocação;
-2. recibo canônico `PROMOTED`, coerente com o histórico e ligado a (DEV, unidade, `op_id`, release da operação); registro da release lido, com a mesma referência de produtor e release;
-3. um só digest por membro em release, recibo e stable lido nesta invocação. Um estado que já nomeia a release como `current`, final ou em hold, tem esse mesmo digest;
-4. leitura de evidência concluída na entrada com veredito `CONSISTENT`: evento determinístico presente, nenhum registro contraditório, nenhum fora da chave. Não serve o `CONSISTENT` da releitura de um `record` desta invocação (abaixo, em "Relação com o G2.2A");
-5. cada membro está num hold elegível da operação (tabela) ou já final para a release, isto é, sem hold e com `current` e digest da release. Pelo menos um membro está em hold; sem nenhum, a unidade segue o G2.1 e o G2.2A;
-6. nenhum membro em hold de outra operação, da V1 ou de pausa, nem com `pending` diferente da release. Nenhum `current` ou watermark numa release posterior ou de outro produtor;
-7. a releitura dos estados de todos os membros, logo antes da primeira escrita, é igual à leitura usada nas condições acima. Os estados vêm da varredura do início da invocação; recibo e release são imutáveis, e stable e evidência já são lidos na vez da unidade.
+2. `Operation(op_id, DEV, release.ref, release.units)`, com o escopo completo da release que a CO-02 exige, mesmo quando só uma unidade é finalizada; o registro da release lido, com a mesma referência de produtor e release;
+3. recibo canônico `PROMOTED`, coerente com o histórico e ligado a (DEV, unidade, `op_id`, release);
+4. um só digest por membro em release, recibo e stable lido nesta invocação; um estado que já nomeia a release como `current`, com ou sem hold, tem esse mesmo digest;
+5. leitura de evidência concluída na entrada, com veredito `CONSISTENT`: o evento determinístico presente, nenhum registro contraditório e nenhum fora da chave. A regra recebe a tupla lida, nunca um evento reconstruído;
+6. cada membro em hold tem causa da lista abaixo, `operation` igual ao `op_id` e `pending` igual à release. Os seus outros campos podem ser os da situação anterior e não são tomados como estado final;
+7. nenhum `current` ou watermark numa release posterior ou de outro produtor, sem ordem estabelecida;
+8. cada membro sem hold já é exatamente o estado final que `states_after_success` propõe para ele, com `current`, digest e watermark. A comparação usa o resultado da regra, calculado antes de qualquer escrita.
 
-Uma condição que falha por fato lido validamente recusa só a unidade: nada é escrito, e a classe é a da §4.4.
+Uma condição que falha por fato lido validamente recusa só a unidade, sem escrita e sem compensação: a classe é `PROMOTED_INCOMPLETE`, os holds ficam, e o relatório diz o motivo. Um membro sem hold divergente nunca é corrigido, e o relatório não diz quem o gravou: depois que o hold sai, `ArtifactState` não guarda essa procedência. As outras unidades seguem as próprias condições.
 
-**Causas elegíveis propostas.** É uma lista de permissão, e uma causa nova nunca entra por omissão. Em todos os casos, `hold.operation` é o `op_id` reconciliado, de ação `promote`, e `hold.pending` é a release da operação.
+**Causas.** Lista fechada desta entrega, só para operações `promote`:
+- `WRITE_IN_PROGRESS`, gravada por `holds_for` na fase 2 da execução;
+- `INCOMPLETE_OPERATION`, gravada por `states_after_failure`. O LC-34 é o cenário de referência, sem prova de origem, que o modelo não guarda.
 
-| Causa | Quem a produz hoje | Sob recibo `PROMOTED` da própria operação | Proposta |
-| --- | --- | --- | --- |
-| `WRITE_IN_PROGRESS` | `holds_for`, na fase 2 da execução, antes do registry | a execução parou depois do recibo, sem evento ou estados finais (erro de porta ou interrupção) | elegível |
-| `INCOMPLETE_OPERATION` | `states_after_failure`: proteção conservadora da execução (LC-34, "Metadata after the stable write is incomplete.", e recibo `FAILED`) e re-hold do `repair` de um `FAILED` | só a do LC-34: falha no evento ou num estado final depois do recibo | elegível (decisão 2) |
-| `POST_RECOVERY` | `states_after_success` de uma operação `recover` (LC-40) | pausa depois de recovery, nunca metadado pendente | nunca, de nenhuma operação |
+Nunca: `POST_RECOVERY`, hold de outra operação, hold sem o vínculo exigido (como o da V1), `pending` divergente, causa desconhecida ou acrescentada depois. Uma causa nova não entra por omissão, e não há finalização de `recover`.
 
-**Composição da unidade:**
-
-| Membros | Proposta |
+| Membros da unidade | Resultado |
 | --- | --- |
-| todos em hold elegível | finaliza todos |
-| um final para a release, outro em hold elegível | finaliza só o segundo; o final não é escrito |
-| todos finais | nada a finalizar: `COMPLETE` ou G2.2A, como hoje |
-| hold próprio de causa não elegível | recusa a unidade, sem escrita e sem parada |
-| hold de outra operação ou da V1 | recusa, sem escrita e sem parada |
-| estado posterior ou produtor sem ordem estabelecida | recusa, sem escrita e sem parada; nunca recebe estado antigo |
+| todos em hold elegível | escreve todos |
+| um exatamente final, outro em hold elegível | escreve só o segundo; o final é confirmado e nunca regravado |
+| todos finais | nada a finalizar: o caminho do G2.1 e do G2.2A, sem escrita de estado |
+| algum sem hold e diferente do final esperado | recusa a unidade, e nenhum membro é escrito |
+| hold de causa fora da lista, de outra operação ou com `pending` divergente | recusa a unidade |
+| estado posterior ou produtor sem ordem | recusa a unidade; nunca recebe estado antigo |
 
-Uma repetição nunca grava sobre estado novo. A escrita usa o estado da releitura da condição 7, só vale para o membro que ela mostra no hold elegível e nunca é repetida na invocação.
-
-**Relação com o G2.2A.** Recomendação: exigir o evento consistente já na entrada. A finalização nunca roda na invocação que gravou o evento da mesma unidade. Nela, a unidade termina como a §5.1 manda, em `PROMOTED_INCOMPLETE` com os holds; a invocação seguinte relê tudo e só então finaliza. Motivos:
-- a autoridade para liberar vem de uma leitura completa que a própria invocação não produziu, e não da resposta do `record` nem da releitura feita logo depois dele;
-- uma escrita create-once e várias escritas sem compare-and-swap não se misturam na mesma tentativa da unidade, e as duas matrizes de falha ficam separadas;
-- a §5.1 aceita não muda.
-
-Entre as etapas nada é herdado: recibo, histórico, release, stable, evidência e estados são relidos e conferidos de novo. A composição na mesma invocação fica descartada: um `record` bem-sucedido passaria a abrir a escrita dos estados, e o resultado aceito da §5.1 mudaria.
+**Relação com o G2.2A, por unidade.** Uma unidade cuja primeira leitura completa de evidência já é `CONSISTENT` pode ser finalizada. Se o evento está ausente e o G2.2A chama `record` para ela, seus estados não são finalizados nessa invocação, mesmo que a releitura confirme o evento ou que o `record` responda `ALREADY_PRESENT`; uma invocação seguinte relê tudo. Unidades diferentes seguem caminhos diferentes na mesma invocação, cada uma com as próprias condições e sujeita à parada. Não há barreira de lote. `PlanPromotion` e `ExecutePromotion` não mudam, e o reparo não é uma promoção nova.
 
 **Sequência:**
-1. as condições de admissão;
-2. uma chamada a `states_after_success`, com a unidade inteira, antes de qualquer escrita;
-3. uma escrita por membro que muda, na ordem dos membros, nunca repetida. O membro já final não é escrito. A primeira escrita com erro encerra as escritas da unidade;
-4. uma releitura completa dos estados de todos os membros;
-5. o julgamento de cada membro (como proposto, como antes ou outro) e a classe da §4.4 sobre essa observação, com recibo, stable e evidência lidos na entrada.
+1. as condições de admissão, com `states_after_success` chamada uma vez, para a unidade inteira;
+2. releitura de todos os estados da unidade por `UnitStates.read`, imediatamente antes da primeira escrita, comparada com a observação usada para admitir e calcular;
+3. para cada membro em hold, na ordem dos membros: um `UnitStates.write` com o estado calculado, um `UnitStates.read` de confirmação e a comparação com o estado esperado. Nada é repetido;
+4. um `UnitStates.read` de confirmação de cada membro que já estava final;
+5. a classe sobre essa observação, com recibo, stable e evidência lidos na entrada.
 
-Enquanto um membro tiver o hold, a unidade continua em hold (`UnitObservation.held`), e só a última escrita a libera. Não há atomicidade física entre as escritas.
+A resposta positiva do `write`, sozinha, não prova o estado. A unidade só é `COMPLETE` quando as leituras de confirmação mostram o estado final esperado em todos os membros. Enquanto um membro tiver o hold, a unidade continua em hold (`UnitObservation.held`), e o planejamento e a reconciliação a tratam inteira: um membro liberado não autoriza promover metade do par. Não há atomicidade física entre as escritas, e o par pode ficar parcial entre invocações.
 
-**Falhas parciais.** O relatório separa cinco coisas:
-- **efeito tentado:** um `write` feito, que aparece em `repaired` ou em `unconfirmed` como `state:<artefato>`;
-- **efeito confirmado:** o `write` retornou sem erro, ou a releitura mostra o estado proposto (`repaired`); senão, fica em `unconfirmed`;
-- **estado observado:** o que a releitura mostra em cada membro, no detalhe;
-- **conclusão da unidade:** a classe;
-- **parada da invocação:** se as escritas de reparo seguintes ficam impedidas.
+**Releitura antes da escrita.** Se a observação mudou, nada é escrito, a classe é `INDETERMINATE` (observação obsoleta: repetir depois), o veredito fica, e as escritas de reparo seguintes param. A mudança não é chamada de corrupção, o plano não é refeito com os valores novos, e a D5 não é decidida por isso. Um erro nessa leitura também impede a escrita e para. A releitura reduz a distância entre decisão e escrita, mas não cria compare-and-swap, transação entre membros nem fencing: a exclusão de escritores continua precondição do executor (G1), e os fakes não a demonstram.
 
-| Situação | Tentado | Confirmado | Observado | Unidade | Parada |
-| --- | --- | --- | --- | --- | --- |
-| erro de porta antes da primeira escrita, inclusive na releitura da condição 7 | nada | — | — | a classe da §4.4 para o erro | sim |
-| releitura da condição 7 diferente da leitura usada | nada | — | o estado novo | `CONFLICT`: outro escritor durante a invocação | sim |
-| resposta perdida (`Indeterminate` ou `AccessDenied`) na primeira escrita, quando há outra depois | o primeiro membro | só pela releitura | o primeiro como proposto, como antes ou outro; o seguinte, não tentado, em hold | `PROMOTED_INCOMPLETE`, ou `CONFLICT` se outro | sim |
-| primeira escrita confirmada, segunda com `Indeterminate` ou `AccessDenied` | os dois | o primeiro; o segundo só pela releitura | o segundo como proposto, como antes ou outro | `COMPLETE` se os dois como propostos; `PROMOTED_INCOMPLETE` se o segundo segue em hold; `CONFLICT` se outro | sim |
-| `RecordConflict` ou `RecordIntegrityError` numa escrita | aquela | não, salvo pela releitura | o lido | `CONFLICT` | sim |
-| releitura diverge: membro nem como proposto nem como antes, ou escrita que retornou sem o estado proposto | os feitos | os que retornaram | o divergente | `CONFLICT`; nada é reescrito | sim |
-| releitura não conclui | os feitos | os que retornaram | não estabelecido | `INDETERMINATE`, ou `CONFLICT` com `RecordIntegrityError` | sim |
-| erro depois de todos os estados gravados (resposta perdida na última) | todos | os que retornaram e, pela releitura, o último | todos como propostos | `COMPLETE`, com o erro no detalhe | sim |
-| todas as escritas sem erro, releitura com todos como propostos | todos | todos | todos como propostos | `COMPLETE` | não |
-| nova invocação diante de unidade parcialmente finalizada | só os membros ainda em hold elegível | — | — | depois de toda a admissão, uma das linhas acima; o membro já final nunca é reescrito | conforme o resultado |
+**Falhas parciais.** Nenhuma escrita é repetida na invocação. Depois de um erro, nenhum outro membro é escrito; a leitura de confirmação do membro em curso e a dos membros que já eram finais ainda rodam, só para firmar o que aconteceu.
 
-Não há compensação: nem rollback, nem re-hold automático do membro já final, nem nova tentativa. Sob a exclusão de escritores (G1), toda saída parcial deixa cada membro no hold próprio original ou no estado final proposto, e a unidade em hold até o último. Uma compensação, como o re-hold do par que a execução faz no LC-34, seria escrita adicional e exige decisão explícita (decisão 6).
+| Situação | Membro | Classe | Parada |
+| --- | --- | --- | --- |
+| erro de porta antes da primeira escrita, inclusive na releitura | nenhuma escrita tentada | `INDETERMINATE`, ou `CONFLICT` para `RecordIntegrityError` | sim |
+| observação mudou antes da primeira escrita | nenhuma escrita tentada | `INDETERMINATE` | sim |
+| `write` com erro antes do efeito | tentado; a leitura mostra o hold anterior | `PROMOTED_INCOMPLETE` | sim |
+| `write` persistiu e perdeu a resposta | confirmado pela leitura, com o erro original no relato | `COMPLETE` se era o último pendente e todos os membros confirmam; senão `PROMOTED_INCOMPLETE` | sim |
+| primeiro confirmado, segundo com erro | o primeiro confirmado; o segundo conforme a leitura | `PROMOTED_INCOMPLETE`, ou `COMPLETE` se a leitura mostrar o segundo final | sim |
+| `write` sem erro, mas a leitura mostra o hold anterior | tentado, não confirmado | `PROMOTED_INCOMPLETE` | sim |
+| leitura de confirmação com outro estado, nem o esperado nem o anterior | não confirmado | `INDETERMINATE` | sim |
+| leitura de confirmação que não conclui | não confirmado: o desconhecido continua desconhecido, e o estado anterior não prova o atual | `INDETERMINATE` | sim |
+| `RecordConflict` ou `RecordIntegrityError` na escrita ou na confirmação | conforme a leitura | `CONFLICT` | sim |
+| todas as escritas sem erro e todos os membros confirmados finais | confirmado | `COMPLETE` | não |
 
-**Parada.** É proposta nova para as escritas de estado, e o aceite da §5.1 não se estende a ela:
-- uma recusa por fato lido validamente, inclusive "nada a finalizar", não para;
-- um erro de porta, ou uma resposta contra o contrato da porta, numa leitura de unidade cujo recibo é `PROMOTED` ou não pôde ser lido para, mesmo antes de qualquer escrita;
-- a invocação só continua quando todas as escritas retornaram sem erro e a releitura mostra todos os membros como propostos. Qualquer outro resultado depois da primeira escrita para;
-- uma parada, de qualquer origem, impede as escritas de reparo seguintes da invocação: evento do G2.2A, estados do G2.2B e re-hold de `FAILED`. Leituras e classes continuam, com a primeira causa;
-- a prioridade diagnóstica de uma unidade depois de uma parada continua pendente. O G2.2B mantém a ordem atual do relato e não a decide.
+Não há compensação automática: nenhum hold volta ao membro já final, e recibo e evidência não mudam para acomodar a falha. O re-hold do par no LC-34 continua só da execução.
 
-**Idempotência.** Cada invocação relê tudo, e um membro só é escrito quando a leitura da mesma invocação o mostra em hold elegível. O membro já final nunca é reescrito. Uma unidade concluída fica `COMPLETE` sem escrita, e uma parcialmente finalizada recebe só os membros que faltam. O estado proposto é determinístico: depende do recibo, da release e do estado lido, nunca do relógio nem do `op_id` do executor.
+**Relato.** Usa os campos atuais de `UnitReconciliation`, com o rótulo `state:<artefato>`:
+- em `repaired`, só quando a leitura de confirmação mostrou o estado final esperado; um erro do `write` fica no detalhe;
+- em `unconfirmed`, quando o `write` foi tentado e a leitura não mostrou o estado esperado ou não concluiu;
+- um membro não tentado não aparece em nenhum dos dois, e o detalhe o nomeia;
+- um membro que já era final também não aparece, e o detalhe diz que foi confirmado e não regravado.
 
-**Regras e portas reutilizadas.** A finalização usa `states_after_success(operation, release, observation, *, receipt, evidence)` sem duplicar regra:
+Os efeitos anteriores ficam no relatório de cada unidade quando outra falha depois.
 
-| Argumento | Fato confirmado e origem |
+**Parada:**
+- uma recusa por fato lido validamente não para;
+- um erro de porta ou uma confirmação incompatível, na preparação, na escrita ou na confirmação, para com a primeira causa: nenhum membro seguinte, nenhuma unidade seguinte, nenhum evento do G2.2A e nenhum re-hold de `FAILED` depois disso. Leituras e classes continuam;
+- a prioridade diagnóstica de uma unidade depois de uma parada continua pendente, e a ordem atual do relato é mantida.
+
+**Idempotência.** Cada invocação relê todos os fatos, e nenhuma confirmação em memória vale entre invocações. Membros já finais são reconhecidos sem reescrita, só o que continua pendente e elegível é escrito, e nenhum snapshot antigo é reaplicado. O estado proposto depende do recibo, da release e do estado lido, nunca do relógio nem do `op_id` do executor, e a identidade da operação original não muda.
+
+**Regras e portas.**
+
+| Argumento de `states_after_success` | Fato confirmado e origem |
 | --- | --- |
 | `operation` | `Operation(op_id, DEV, release.ref, release.units)`: a operação reconciliada, nunca o executor |
 | `release` | o registro de `ReleaseRecords.release(ref)` lido na invocação, com `ref` igual ao da operação |
-| `observation` | `UnitObservation(unit, DEV, estados, stable)`, com os estados da releitura da condição 7 e o stable de `read_stable` na invocação |
+| `observation` | `UnitObservation(unit, DEV, estados, stable)`, com os estados lidos na invocação, que a releitura precisa repetir, e o stable de `read_stable` |
 | `receipt` | o recibo de `TerminalReceipts.read`, coerente com `history` |
-| `evidence` | a tupla devolvida por `TerminalReceipts.evidence` na entrada, julgada `CONSISTENT`; nenhum evento reconstruído, ao contrário da execução, que passa o que acabou de gravar |
+| `evidence` | a tupla devolvida por `TerminalReceipts.evidence` na entrada, julgada `CONSISTENT` |
 
-A regra confere o escopo, o stable igual aos digests, o vínculo e o `PROMOTED` do recibo, a concordância e a presença do `COMPLETED`, e o watermark sem regressão. O veredito determinístico continua do caso de uso (D3, D4).
+As portas são todas existentes: `UnitStates.read` e `write`; `TerminalReceipts.read`, `history` e `evidence`; `ImageRegistry.read_stable`; `ReleaseRecords.release`. A finalização nunca chama `record`, `create`, `write_stable`, `copy_image` nem `Clock.now`. Não grava registry, recibo, evento, aprovação nem agregado.
 
-Portas, todas existentes: `UnitStates.read` e `write`; `TerminalReceipts.read`, `history` e `evidence`; `ImageRegistry.read_stable`; `ReleaseRecords.release`. A finalização nunca chama `record`, `create`, `write_stable` nem `Clock.now`.
-
-**Lacuna da regra e menor alteração proposta (CO-02, não feita aqui).** Numa operação `promote`, `states_after_success` remove qualquer hold sem conferir causa, operação ou `pending`, e trata um membro sem hold como recém-promovido. Na execução normal isso basta, porque os holds são os `WRITE_IN_PROGRESS` que ela acabou de gravar; na reconciliação, não.
-
-A proposta é que a regra recuse (`ValueError`) quando algum membro não estiver nem num hold da própria operação para a release, com causa da lista acima, nem já final para a release. Não há argumento novo nem mudança de retorno, e a execução normal continua aceita. A alternativa é conferir só no caso de uso, como a §5.1 faz para o evento (decisão 3). Uma recusa da regra antes da primeira escrita deixa a unidade em `CONFLICT`, sem escrita, e para a invocação.
-
-**Mudanças de interface.** Nenhuma em portas, modelos ou assinaturas. O relatório usa os campos atuais de `UnitReconciliation`, com o rótulo `state:<artefato>`, o mesmo do `UnitReport`.
-
-Na implementação mudam:
-- o texto da CL-05A: §3, nas regras e portas da reconciliação, e §5.3, no `repair` e em `PROMOTED_INCOMPLETE`;
-- a linha de `PROMOTED_INCOMPLETE` da §4.4 e a D6 da §8 deste documento;
-- os testes que fixam a restrição no `repair`, encontrados por leitura:
-  - em `test_g2_evidence.py`: `test_consistent_evidence_never_releases_the_holds_of_promoted_incomplete`, o caso de hold próprio de `test_complete_keeps_distinct_member_digests_and_the_other_guards` e a variante `CONSISTENT` de `test_own_holds_on_a_receipt_bound_to_its_release_stay_promoted_incomplete`;
-  - em `test_g2_event_repair.py`: o subteste com holds de `test_an_identical_event_already_stored_is_never_written_again` e o de `test_a_second_invocation_is_idempotent`.
-
-Esses testes passam a conferir em `inspect`, e o `repair` ganha teste próprio.
-
-**Critérios de aceite da implementação:**
-1. D6b e as decisões abaixo registradas pelo owner antes do código. A alteração da CO-02, se escolhida, é feita e revisada na frente do Codex.
-2. Arquivos e testes registrados antes do código. Portas, modelos, `PlanPromotion`, `ExecutePromotion`, a §5.1 e o catálogo com os 77 IDs ficam inalterados, conferido por AST.
-3. Cada causa da tabela, cada composição e cada condição de admissão têm teste, em `inspect` e em `repair`, com zero escritas nas recusas.
-4. Cada linha da matriz de falhas tem teste que separa tentado, confirmado, observado, classe e parada, e os cenários do Kiro, depois de aprovados, são mapeados para testes.
-5. Uma unidade cujo evento o G2.2A gravou numa invocação só é finalizada numa invocação seguinte.
-6. Idempotência: a segunda invocação não escreve; a unidade parcialmente finalizada recebe só o membro que falta; o membro final nunca é reescrito.
-7. O `inspect` não escreve em nenhum arranjo, e o G2.2B não grava recibo, evento, stable nem registry.
-8. A suíte completa fica verde em 3.12 e 3.15, com 0 skips, também com o pacote instalado fora da raiz.
+**Interfaces.** Nenhuma mudança em portas, modelos, regras, assinaturas, `ReconcileClass` ou nos campos de `UnitReconciliation`; só o vocabulário dos rótulos ganha `state:<artefato>`. A CL-05A muda nas §3, §5.3, §6 e §8. Os testes que fixavam a restrição no `repair` estão no quadro.
 
 **Fora:**
-- AWS e adapters reais, HOM, recovery operacional, bootstrap e o agregado;
-- nova promoção ou assinatura, alteração de recibos e política nova depois de `FAILED`;
-- o sucesso do `resume` pendente, D5 e D8 em geral, e a reformulação do relatório para violações de tipo de porta.
+- AWS e adapters reais, HOM, recovery operacional e finalização de `recover`;
+- bootstrap, o agregado, nova promoção ou assinatura e alteração de recibos;
+- política nova depois de `FAILED`, o sucesso do `resume` pendente, D5 e D8 em geral;
+- a reformulação do relatório para violações de tipo de porta.
 
-Os fakes não comprovam S3, ECR, paginação, IAM, retenção, versionamento nem exclusão operacional, e a leitura não é snapshot. Sem compare-and-swap, a releitura da condição 7 estreita a janela de outro escritor, mas não a fecha (G1).
+Os fakes não comprovam S3, ECR, paginação, IAM, retenção, versionamento nem exclusão operacional, e a leitura não é snapshot.
 
-**Decisões do owner:**
-1. autorizar a D6b como G2.2B, só em DEV e offline;
-2. incluir `INCOMPLETE_OPERATION` do LC-34 entre as causas (recomendado) ou só `WRITE_IN_PROGRESS`;
-3. pôr a elegibilidade do hold na CO-02 (recomendado) ou só no caso de uso;
-4. exigir o evento consistente na entrada (recomendado) ou permitir a composição com o G2.2A;
-5. exigir a releitura antes da escrita, com `CONFLICT` e parada quando ela diverge;
-6. nenhuma compensação depois de falha parcial (recomendado) ou um re-hold explícito do par;
-7. adotar a parada proposta para as escritas de estado.
+**Critérios de aceite:**
+1. Arquivos e testes registrados no quadro antes do código. `rules.py`, `identity.py`, `model.py`, as portas, `PlanPromotion`, `ExecutePromotion`, a §5.1, o catálogo com os 77 IDs e as nove regressões do I1 ficam inalterados.
+2. Cada causa, composição e condição de admissão tem teste, com zero escritas nas recusas.
+3. Cada linha da matriz de falhas tem teste que registra ordem, argumentos, leituras e efeitos proibidos, sem `states_after_success` como único oráculo.
+4. Uma unidade cujo evento o G2.2A grava só é finalizada numa invocação seguinte. Outra unidade já consistente é finalizada na mesma invocação, respeitando a parada.
+5. Idempotência e estado parcial: a segunda invocação não escreve, e depois de uma falha só o membro pendente é escrito.
+6. Um par parcialmente final continua em hold no planejamento e na reconciliação.
+7. O `inspect` não escreve, e o G2.2A e o re-hold de `FAILED` ficam preservados.
+8. Suíte completa em 3.12, recorte em 3.15, pacote instalado fora da raiz sem `PYTHONPATH`, CLI e `git diff --check`, com 0 falhas e 0 skips.
 
 ## 6. Primeiro incremento (G2.1) [D1]
 
@@ -458,7 +424,7 @@ Registradas com o owner em 2026-10-20. A proposta de 2026-10-19 está no histór
 - **D3. Decidida.** O evento esperado precisa do vínculo com o recibo canônico, de `agrees_with` e do conteúdo determinístico, com `recorded_at` igual a `completed_at`. Um evento terminal sem recibo viola a ordem e é `CONFLICT`. Um `STARTED` sem recibo não é presumido corrupção e fica fora do G2.1 (§4.1); isso substitui a recomendação anterior, que o tratava como contradição. Nenhum filtro antes da validação, e nenhum objeto fabricado para um registro que o tipo não representa.
 - **D4. Decidida.** O veredito é do caso de uso (`EvidenceVerdict`, com `agrees_with` e a igualdade com o evento determinístico). A CO-02 não muda.
 - **D5. Pendente.** Classe de uma operação legitimamente superada. O G2.1 preserva a classe do I1, protege o estado mais novo e nunca declara `COMPLETE` nesse caso.
-- **D6. Decidida em parte (2026-10-20).** D6a, gravar o evento terminal ausente: autorizada como G2.2A (§5.1), só offline. D6b, liberar holds: não autorizada (§5.2).
+- **D6. Decidida (2026-10-20 e 2026-10-21).** D6a, gravar o evento terminal ausente: autorizada como G2.2A (§5.1), só offline. D6b, liberar holds: autorizada como G2.2B (§5.2), só em DEV, offline, sobre portas simuladas e para holds próprios elegíveis.
 - **D7. Não autorizada.** Qualquer mudança na admissão do `ExecutePromotion`, inclusive recusar um `op_id` que já tenha evidência sem hold nem recibo.
 - **D8. Pendente.** Layout de chaves na AWS, versionamento, retenção, proibição de apagar evidência, permissões e IAM. São requisitos ainda não demonstrados (§3), não garantias provadas pelo fake. Decidem: V2-02 e KI-04, com o owner.
 

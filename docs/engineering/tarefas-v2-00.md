@@ -25,7 +25,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 | CL-05A | Claude | PARCIAL: contrato consolidado; o I1 tem escopo próprio, e o contrato completo depende do §6–§8 | CO-02 |
 | CL-05B | Claude | INTEGRADA: I1 revisado e aprovado tecnicamente no escopo local simulado (`aba2095`); sem conformidade AWS nem autorização de operação; o próximo incremento não está autorizado | CO-02, CL-05A |
-| G2 | Claude | INTEGRADA: G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`): leitura de evidências e classificação da reconciliação DEV ([`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)), sobre portas em memória; G2.2A aceito tecnicamente no mesmo escopo (`099a858`): gravação do evento terminal ausente pelo `repair`, só offline; sem conformidade AWS nem autorização de operação; a liberação de holds e o resto do G2 não estão autorizados | CL-05B |
+| G2 | Claude | INTEGRADA: G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`): leitura de evidências e classificação da reconciliação DEV ([`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)), sobre portas em memória; G2.2A aceito tecnicamente no mesmo escopo (`099a858`): gravação do evento terminal ausente pelo `repair`, só offline; G2.2B em andamento, autorizado só em DEV e offline: finalização dos estados com remoção de holds próprios elegíveis; sem conformidade AWS nem autorização de operação; o resto do G2 não está autorizado | CL-05B |
 
 ---
 
@@ -196,7 +196,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 
 - **Responsável:** Claude. **Documento:** [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md).
 - **Situação:** INTEGRADA; G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`), e G2.2A no mesmo escopo (`099a858`). A proposta (`316df3d`) define um método novo de leitura, `TerminalReceipts.evidence(environment, unit, op_id)`, e a semântica do resultado: completo ou `Indeterminate`, sem snapshot entre chamadas. Define também o vínculo de cada evidência com o recibo canônico, a classificação `COMPLETE` na reconciliação e o primeiro incremento. Em 2026-10-20 o owner registrou as decisões e autorizou o G2.1, offline, sobre `1039d7b`, e depois o G2.2A (abaixo).
-- **Decisões (§8 do documento):** D1 a D4 decididas; D5 e D8 pendentes; D6 decidida em parte, com a D6a autorizada como G2.2A e a D6b não autorizada; D7 não autorizada.
+- **Decisões (§8 do documento):** D1 a D4 decididas; D5 e D8 pendentes; D6 decidida, com a D6a autorizada como G2.2A e a D6b como G2.2B, só em DEV e offline; D7 não autorizada.
 - **Caminhos de escrita do G2.1, registrados antes do código (§6 do documento):**
   - `src/distroless_factory/lifecycle/ports.py`: só o método `TerminalReceipts.evidence`;
   - `src/distroless_factory/lifecycle/usecases.py`: só a reconciliação e os seus tipos (`EvidenceVerdict`, `ReconcileClass.COMPLETE`, `UnitReconciliation.evidence`);
@@ -282,15 +282,19 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
       - D5, D8, D6b, o `resume` manual, o KI-04 e as demais capacidades adiadas ficam fora deste aceite;
       - a perda de relatório quando uma porta viola o contrato de tipo continua registrada, e este aceite não a resolve;
       - nenhum sucesso de `resume` pendente fica aprovado implicitamente.
-- **G2.2B (2026-10-21):** PROPOSED: contrato mínimo da finalização dos estados de um recibo `PROMOTED` com holds próprios pendentes, na §5.2 do documento (D6b). Só a definição documental foi autorizada; nada foi implementado, e a liberação de holds continua não autorizada. O Codex verificará regras e interfaces, e o Kiro preparará os cenários de falha; nenhum parecer foi entregue.
-  - **Proposta:**
-    - admissão com evento `CONSISTENT` já na entrada, nunca na invocação que gravou o evento;
-    - causas elegíveis `WRITE_IN_PROGRESS` e `INCOMPLETE_OPERATION` (LC-34), só da própria operação e para a release;
-    - releitura dos estados antes da primeira escrita;
-    - `states_after_success` com os registros lidos, uma escrita por membro que muda e uma releitura completa;
-    - matriz de falhas sem compensação, e parada própria.
-  - **Lacuna:** `states_after_success` remove qualquer hold de uma promoção. A menor alteração proposta para a CO-02 é recusar um hold fora da lista ou um membro não final, sem mudar a assinatura; ela não foi feita.
-  - **Decisões do owner:** as sete do fim da §5.2.
-  - **Intocados:** código, testes, fakes, portas, modelos, regras, a §5.1 e a CL-05A.
+- **G2.2B (2026-10-21):** EM ANDAMENTO: implementação autorizada pelo owner só em DEV, offline e sobre portas simuladas, depois dos pareceres do Codex e do Kiro sobre a proposta de `eb5d9cd`. O contrato consolidado está na §5.2 do documento.
+  - **Decisões do owner:**
+    - a autorização para gravar é do caso de uso, num helper privado e puro; `states_after_success` só calcula, e a CO-02 não muda;
+    - causas `WRITE_IN_PROGRESS` e `INCOMPLETE_OPERATION`, sem prova de origem, e só operações `promote`;
+    - separação do G2.2A por unidade, sem barreira de lote;
+    - um membro sem hold só conta como final se for exatamente o estado final esperado; senão, a unidade é recusada;
+    - releitura antes da primeira escrita: uma observação que mudou não é escrita, para a invocação e não é chamada de corrupção;
+    - cada escrita é confirmada por uma leitura, e não há compensação automática.
+  - **Caminhos de escrita, registrados antes do código:**
+    - `src/distroless_factory/lifecycle/usecases.py`: só a reconciliação, o helper privado da finalização e as docstrings e textos do relatório que a autorização torna falsos;
+    - `tests/unit/lifecycle/test_g2_state_finalization.py` (novo), com 22 testes: `test_eligible_holds_of_a_pair_or_a_singleton_are_finalized_and_confirmed`, `test_a_member_already_final_is_confirmed_and_never_rewritten`, `test_a_unit_already_final_writes_no_state`, `test_a_member_without_hold_that_differs_from_its_final_state_blocks_the_unit`, `test_post_recovery_on_any_member_is_never_finalized`, `test_foreign_or_unbound_holds_divergent_pending_and_unlisted_causes_are_never_finalized`, `test_later_or_unorderable_states_are_never_finalized`, `test_an_own_incomplete_operation_hold_is_finalized_without_proof_of_origin`, `test_inspection_never_writes_in_any_finalizable_arrangement`, `test_a_unit_whose_event_this_call_writes_keeps_its_holds`, `test_the_next_call_reads_the_event_again_and_finalizes`, `test_units_of_one_call_take_their_own_paths_without_a_batch_barrier`, `test_the_event_repair_and_the_failed_re_hold_still_run_beside_a_finalization`, `test_a_state_changed_or_unreadable_before_the_first_write_stops_the_call`, `test_a_first_write_failing_before_its_effect_attempts_no_other_member`, `test_a_first_write_with_a_lost_response_is_confirmed_and_still_stops`, `test_a_second_write_failing_after_a_confirmed_first_leaves_the_pair_held`, `test_a_second_write_with_a_lost_response_completes_the_unit_and_still_stops`, `test_a_diverging_or_inconclusive_confirmation_is_never_success`, `test_a_new_call_after_a_partial_finalization_writes_only_the_pending_member`, `test_a_stop_blocks_every_later_repair_write` e `test_a_partly_final_pair_stays_held_for_planning_and_reconciliation`;
+    - testes existentes que fixavam a restrição D6b no `repair`, ajustados à autorização e mantendo a recusa onde ela continua: em `test_g2_evidence.py`, `test_consistent_evidence_never_releases_the_holds_of_promoted_incomplete`, o caso de hold próprio de `test_complete_keeps_distinct_member_digests_and_the_other_guards` e a variante `CONSISTENT` de `test_own_holds_on_a_receipt_bound_to_its_release_stay_promoted_incomplete`; em `test_g2_event_repair.py`, os subtestes com holds de `test_an_identical_event_already_stored_is_never_written_again` e de `test_a_second_invocation_is_idempotent`; em `test_usecases.py`, `test_a2_09_internal_retry_rewrites_only_identical_bytes`;
+    - a §5.2, a D6 e o estado do documento, a CL-05A (§3, §5.3, §6 e §8), este quadro e, depois da validação, o README.
+  - **Intocados:** `rules.py`, `identity.py`, `model.py`, as portas e as assinaturas, `usecase_fakes.py`, `PlanPromotion`, `ExecutePromotion`, a §5.1, o catálogo e os 77 IDs, as nove regressões do I1, a CLI, o `pyproject.toml`, os workflows, a infraestrutura e as fixtures.
 - **Fora do G2.1:** gravação de evento, liberação de holds, criação de recibo pela reconciliação, admissão do `ExecutePromotion`, HOM, recovery, adapters reais, layout de chaves, IAM, retenção, versionamento e infraestrutura.
 - **Fora do G2:** o sucesso de um `resume` manual sobre os holds de uma operação `PROMOTED` incompleta continua em aberto, em questão separada.
