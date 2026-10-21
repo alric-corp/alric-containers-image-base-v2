@@ -282,5 +282,15 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
       - D5, D8, D6b, o `resume` manual, o KI-04 e as demais capacidades adiadas ficam fora deste aceite;
       - a perda de relatório quando uma porta viola o contrato de tipo continua registrada, e este aceite não a resolve;
       - nenhum sucesso de `resume` pendente fica aprovado implicitamente.
+- **G2.2B (2026-10-21):** PROPOSED: contrato mínimo da finalização dos estados de um recibo `PROMOTED` com holds próprios pendentes, na §5.2 do documento (D6b). Só a definição documental foi autorizada; nada foi implementado, e a liberação de holds continua não autorizada. O Codex verificará regras e interfaces, e o Kiro preparará os cenários de falha; nenhum parecer foi entregue.
+  - **Proposta:**
+    - admissão com evento `CONSISTENT` já na entrada, nunca na invocação que gravou o evento;
+    - causas elegíveis `WRITE_IN_PROGRESS` e `INCOMPLETE_OPERATION` (LC-34), só da própria operação e para a release;
+    - releitura dos estados antes da primeira escrita;
+    - `states_after_success` com os registros lidos, uma escrita por membro que muda e uma releitura completa;
+    - matriz de falhas sem compensação, e parada própria.
+  - **Lacuna:** `states_after_success` remove qualquer hold de uma promoção. A menor alteração proposta para a CO-02 é recusar um hold fora da lista ou um membro não final, sem mudar a assinatura; ela não foi feita.
+  - **Decisões do owner:** as sete do fim da §5.2.
+  - **Intocados:** código, testes, fakes, portas, modelos, regras, a §5.1 e a CL-05A.
 - **Fora do G2.1:** gravação de evento, liberação de holds, criação de recibo pela reconciliação, admissão do `ExecutePromotion`, HOM, recovery, adapters reais, layout de chaves, IAM, retenção, versionamento e infraestrutura.
 - **Fora do G2:** o sucesso de um `resume` manual sobre os holds de uma operação `PROMOTED` incompleta continua em aberto, em questão separada.
