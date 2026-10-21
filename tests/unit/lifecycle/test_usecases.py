@@ -786,14 +786,22 @@ class ReconcileOperationTests(UseCaseCase):
         self.assertEqual(self.world.receipts[DEV, GO, OP], creates[0])
         mark = len(self.world.writes())
         event = DerivedEvidence(EvidenceKind.COMPLETED, GO, OP, DEV, self.r100.ref, creates[0].completed_at)
-        # G2.2A: the first REPAIR writes the missing event once; the second finds it and writes nothing.
-        for written in (('event',), ()):
-            repaired = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
-            self.assertEqual((repaired.classification, repaired.repaired),
-                             (ReconcileClass.PROMOTED_INCOMPLETE, written))
-        self.assertEqual(self.world.writes()[mark:], [('TerminalReceipts.record', event)])
-        self.assertEqual(self.world.events, {(DEV, GO, OP, EvidenceKind.COMPLETED): event})
+        # G2.2A: the first REPAIR writes the missing event once, and the holds stay in that call.
+        repaired = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
+        self.assertEqual((repaired.classification, repaired.repaired), (ReconcileClass.PROMOTED_INCOMPLETE, ('event',)))
         self.held_by(GO_MEMBERS, HoldCause.WRITE_IN_PROGRESS)
+        # G2.2B: the second reads the event again and writes only the final states; the third writes nothing.
+        for classification, written in ((ReconcileClass.COMPLETE, tuple(f'state:{name}' for name in GO_MEMBERS)),
+                                        (ReconcileClass.COMPLETE, ())):
+            repaired = self.reconcile(mode=ReconcileMode.REPAIR)[0].unit(GO)
+            self.assertEqual((repaired.classification, repaired.repaired), (classification, written))
+        self.assertEqual([call[0] for call in self.world.writes()[mark:]],
+                         ['TerminalReceipts.record', 'UnitStates.write', 'UnitStates.write'])
+        self.assertEqual(self.world.writes()[mark], ('TerminalReceipts.record', event))
+        self.assertEqual(self.world.events, {(DEV, GO, OP, EvidenceKind.COMPLETED): event})
+        for name in GO_MEMBERS:
+            state = self.world.state(name)
+            self.assertEqual((state.current, state.held), (self.r100.ref, False))
 
     def test_a2_20_failed_terminal_is_never_reopened(self):
         operation = Operation(OP, DEV, self.r100.ref, self.r100.units)

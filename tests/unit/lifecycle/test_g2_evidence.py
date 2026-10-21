@@ -6,6 +6,7 @@ the application (docs/engineering/contrato-evidencias-g2.md §4.4 and §6). Each
 is the arrangement, never the classifier. Nothing here proves S3, ECR, real pagination
 or operational exclusion, and KI-04 is not started.
 """
+from dataclasses import replace
 from datetime import timedelta
 import unittest
 from unittest.mock import patch
@@ -106,6 +107,13 @@ class EvidenceCase(unittest.TestCase):
         self.assertEqual([call for call in self.world.calls[mark:] if call[0] in WRITES], [])
         self.assertEqual(self.snapshot(), before)
         return result[0]
+
+    def repair_once(self, op_id=OP):
+        """One REPAIR call and its write calls. Since G2.2B, REPAIR may also finalize the states of a
+        PROMOTED unit whose event is consistent on entry (test_g2_state_finalization.py)."""
+        mark = len(self.world.calls)
+        result = reconcile_operation(self.world.ports, DEV, op_id=op_id, mode=ReconcileMode.REPAIR, context=REPAIRER)
+        return result[0], [call for call in self.world.calls[mark:] if call[0] in WRITES]
 
     def judged(self, result, unit=GO):
         item = result.unit(unit)
@@ -333,13 +341,17 @@ class EvidenceReconciliationTests(EvidenceCase):
                 self.assertEqual((item.classification, item.evidence), (expected, CONSISTENT))
 
     def test_consistent_evidence_never_releases_the_holds_of_promoted_incomplete(self):
-        # The event persisted but its reply was lost: the attempt ended with the holds.
-        self.world.fail('TerminalReceipts.record', Indeterminate('Event response lost.'), after=True)
-        execute_promotion(self.world.ports, plan_promotion(self.world.ports, DEV, OP), context())
-        receipt = self.world.receipts[DEV, GO, OP]
-        self.assertEqual(self.world.events, {
-            KEY: DerivedEvidence(COMPLETED, GO, OP, DEV, self.r100.ref, receipt.completed_at)})
-        result = self.reconcile_both()
+        def interrupted():
+            # The event persisted but its reply was lost: the attempt ended with the holds.
+            self.reset()
+            self.world.fail('TerminalReceipts.record', Indeterminate('Event response lost.'), after=True)
+            execute_promotion(self.world.ports, plan_promotion(self.world.ports, DEV, OP), context())
+            receipt = self.world.receipts[DEV, GO, OP]
+            self.assertEqual(self.world.events, {
+                KEY: DerivedEvidence(COMPLETED, GO, OP, DEV, self.r100.ref, receipt.completed_at)})
+
+        interrupted()
+        result = self.inspect()
         self.assertEqual(self.judged(result), (ReconcileClass.PROMOTED_INCOMPLETE, CONSISTENT))
         self.assertEqual(result.unit(GO).repaired, ())
         for name in GO.unit.members:
@@ -347,6 +359,21 @@ class EvidenceReconciliationTests(EvidenceCase):
             with self.subTest(artifact=name):
                 self.assertEqual((state.held, state.hold.operation, state.hold.cause),
                                  (True, OP, HoldCause.INCOMPLETE_OPERATION))
+        # Since G2.2B, REPAIR finalizes these eligible holds (test_g2_state_finalization.py) and still releases
+        # none outside G2 §5.2: with a pause on one member, both holds stay.
+        interrupted()
+        dev = self.world.state('go1-26-dev')
+        self.world.states[DEV, 'go1-26-dev'] = replace(dev, hold=replace(dev.hold, cause=HoldCause.POST_RECOVERY))
+        before = self.snapshot()
+        result, writes = self.repair_once()
+        self.assertEqual((writes, self.snapshot()), ([], before))
+        self.assertEqual(self.judged(result), (ReconcileClass.PROMOTED_INCOMPLETE, CONSISTENT))
+        interrupted()
+        result, writes = self.repair_once()
+        self.assertEqual([(call[0], call[1].artifact) for call in writes],
+                         [('UnitStates.write', name) for name in GO.unit.members])
+        self.assertEqual((self.judged(result), result.unit(GO).repaired),
+                         ((ReconcileClass.COMPLETE, CONSISTENT), ('state:go1-26', 'state:go1-26-dev')))
 
     def test_failed_repair_runs_only_on_consistent_or_absent_evidence(self):
         bare = ('hold:go1-26', 'hold:go1-26-dev')
@@ -441,24 +468,37 @@ class ReviewRegressionTests(EvidenceCase):
                               self.world.state(name).digest}, {self.r100.image(name).digest})
         self.assertEqual(self.judged(self.reconcile_both()), (ReconcileClass.COMPLETE, CONSISTENT))
         newer = release(101)
-        held = Hold(HoldCause.INCOMPLETE_OPERATION, 'Interrupted.', self.r100.ref, OP)
+
+        def own(cause):
+            held = Hold(cause, 'Interrupted.', self.r100.ref, OP)
+            return lambda: self.world.states.update({(DEV, runtime): ArtifactState(
+                DEV, runtime, self.r100.ref, self.r100.image(runtime).digest, Watermark(self.r100.ref), held)})
+
+        # Each guard: its arrangement, the class of the read and, over an own hold, what REPAIR writes (G2.2B).
         guards = {
-            'own hold': (lambda: self.world.states.update({(DEV, runtime): ArtifactState(
-                DEV, runtime, self.r100.ref, self.r100.image(runtime).digest, Watermark(self.r100.ref), held)}),
-                ReconcileClass.PROMOTED_INCOMPLETE),
+            'own hold': (own(HoldCause.INCOMPLETE_OPERATION), ReconcileClass.PROMOTED_INCOMPLETE, (runtime,)),
+            'own pause': (own(HoldCause.POST_RECOVERY), ReconcileClass.PROMOTED_INCOMPLETE, ()),
             'later state': (lambda: self.world.current(self.world.publish(newer), units=(GO,)),
-                            ReconcileClass.CONFLICT),
+                            ReconcileClass.CONFLICT, None),
             'newer watermark': (lambda: self.world.states.update({(DEV, dev): ArtifactState(
                 DEV, dev, self.r100.ref, self.r100.image(dev).digest, Watermark(newer.ref))}),
-                ReconcileClass.PROMOTED_UNVERIFIED),
+                ReconcileClass.PROMOTED_UNVERIFIED, None),
         }
-        for name, (arrange, expected) in guards.items():
+        for name, (arrange, expected, finalized) in guards.items():
             with self.subTest(guard=name):
                 self.reset()
                 receipt = self.promoted()
                 self.store(self.event(at=receipt.completed_at))
                 arrange()
-                self.assertEqual(self.judged(self.reconcile_both()), (expected, CONSISTENT))
+                if finalized is None:
+                    self.assertEqual(self.judged(self.reconcile_both()), (expected, CONSISTENT))
+                    continue
+                # The read never concludes over an own hold. Since G2.2B, REPAIR writes the final state of an
+                # eligible one alone and confirms the unit (test_g2_state_finalization.py); a pause stays.
+                self.assertEqual(self.judged(self.inspect()), (expected, CONSISTENT))
+                result, writes = self.repair_once()
+                self.assertEqual([call[1].artifact for call in writes], list(finalized))
+                self.assertEqual(self.judged(result), (ReconcileClass.COMPLETE if finalized else expected, CONSISTENT))
 
     def test_a_later_stable_error_keeps_the_verdict_already_established(self):
         for verdict in (CONSISTENT, ABSENT):
@@ -553,12 +593,18 @@ class HeldDigestPrecedenceTests(EvidenceCase):
                 self.world.stable.update({(DEV, item.artifact): item.digest for item in read_back})
                 if verdict is CONSISTENT:
                     self.store(self.event(at=receipt.completed_at))
-                # Since G2.2A, REPAIR writes the missing event (test_g2_event_repair.py).
-                item = (self.reconcile_both() if verdict is CONSISTENT else self.inspect()).unit(GO)
+                # Since G2.2A, REPAIR writes the missing event (test_g2_event_repair.py), and since G2.2B it
+                # finalizes the states of a consistent one (test_g2_state_finalization.py).
+                item = self.inspect().unit(GO)
                 self.assertEqual((item.classification, item.evidence), (ReconcileClass.PROMOTED_INCOMPLETE, verdict))
                 self.assertIn('The holds stay', item.detail)
                 self.assertEqual(item.repaired, ())
                 self.assert_held_by_the_operation()
+                if verdict is CONSISTENT:
+                    # Bound to its release, the receipt leads REPAIR to the finalization, never to CONFLICT.
+                    result, writes = self.repair_once()
+                    self.assertEqual([call[1].artifact for call in writes], list(GO.unit.members))
+                    self.assertEqual(self.judged(result), (ReconcileClass.COMPLETE, CONSISTENT))
 
     def test_the_complete_path_is_unchanged_by_the_precedence(self):
         receipt = self.promoted()

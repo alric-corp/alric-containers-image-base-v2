@@ -217,16 +217,17 @@ class EventRepairTests(EventRepairCase):
         self.assertEqual(self.judged(self.inspect()), (ReconcileClass.COMPLETE, CONSISTENT))
 
     def test_an_identical_event_already_stored_is_never_written_again(self):
-        for arrange, expected in ((self.held, ReconcileClass.PROMOTED_INCOMPLETE),
-                                  (self.promoted, ReconcileClass.COMPLETE)):
+        # Since G2.2B, the own holds of ``held`` get their final states instead (test_g2_state_finalization.py).
+        for arrange, finalized in ((self.held, GO.unit.members), (self.promoted, ())):
             with self.subTest(states=arrange.__name__):
                 self.reset()
                 receipt = arrange()
                 self.store(self.expected(receipt))
                 result, writes, calls = self.repair()
-                self.assertEqual(writes, [])
                 self.assertNotIn(RECORD, [call[0] for call in calls])
-                self.assertEqual((self.judged(result), result.unit(GO).repaired), ((expected, CONSISTENT), ()))
+                self.assertEqual(self.targets(writes), [(STATE, name) for name in finalized])
+                self.assertEqual((self.judged(result), result.unit(GO).repaired),
+                                 ((ReconcileClass.COMPLETE, CONSISTENT), tuple(f'state:{name}' for name in finalized)))
 
     def test_a_contradicting_event_is_never_replaced(self):
         for arrange in (self.held, self.promoted):
@@ -426,17 +427,21 @@ class EventRepairTests(EventRepairCase):
                     for unit in ((GO, JAVA) if persisted else (GO,))})
 
     def test_a_second_invocation_is_idempotent(self):
-        for arrange, expected in ((self.held, ReconcileClass.PROMOTED_INCOMPLETE),
-                                  (self.promoted, ReconcileClass.COMPLETE)):
+        for arrange, finalized in ((self.held, GO.unit.members), (self.promoted, ())):
             with self.subTest(states=arrange.__name__):
                 self.reset()
                 receipt = arrange()
                 _, writes, _ = self.repair()
                 self.assertEqual(writes, [(RECORD, self.expected(receipt))])
+                # The event is never written again. Since G2.2B, the call after it finalizes the own holds of
+                # ``held`` (test_g2_state_finalization.py), and the one after that writes nothing.
+                _, writes, _ = self.repair()
+                self.assertEqual(self.targets(writes), [(STATE, name) for name in finalized])
                 before = self.snapshot()
                 result, writes, calls = self.repair()
                 self.assertEqual((writes, self.snapshot()), ([], before))
-                self.assertEqual((self.judged(result), result.unit(GO).repaired), ((expected, CONSISTENT), ()))
+                self.assertEqual((self.judged(result), result.unit(GO).repaired),
+                                 ((ReconcileClass.COMPLETE, CONSISTENT), ()))
                 self.assertFalse({'ImageRegistry.write_stable', 'ImageRegistry.copy_image', 'TerminalReceipts.create',
                                   'ArtifactVerifier.verify'} & {call[0] for call in calls})
 
