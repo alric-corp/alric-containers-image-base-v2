@@ -29,7 +29,7 @@ from distroless_factory.lifecycle.identity import (
 )
 from distroless_factory.lifecycle.model import (
     ArtifactState, DerivedEvidence, Eligibility, EligibilityDecision, Environment,
-    EvidenceKind, GateStatus, Operation, OperationPhase, PromotionPolicy, Release,
+    EvidenceKind, GateStatus, HoldCause, Operation, OperationPhase, PromotionPolicy, Release,
     StableObservation, TerminalReceipt, TerminalStatus, UnitObservation,
 )
 from distroless_factory.lifecycle.ports import (
@@ -722,8 +722,10 @@ class ReconcileMode(StrEnum):
 
     REPAIR never removes a hold (G2 D6b). The FAILED re-hold runs only after the unit's
     evidence read concluded as CONSISTENT or ABSENT, and the event write only after one
-    concluded as ABSENT with every G2 §5.1 precondition met. Once a repair is not verified,
-    the call starts no other.
+    concluded as ABSENT with every G2 §5.1 precondition met. A unit refused on facts read
+    validly stops nothing else. A port error or a broken read contract on the way to an
+    event repair, or an event write that the re-read does not confirm cleanly, stops every
+    later repair write of the call, the FAILED re-hold included (G2 §5.1).
     """
 
     INSPECT = 'inspect'
@@ -845,10 +847,21 @@ def reconcile_operation(ports: LifecyclePorts, environment: Environment, *, op_i
 
 
 class _Halt:
-    """Shared by the operations of one call: why its repairs stopped, once one was not verified."""
+    """Shared by the operations of one call: why its repair writes stopped, or ''. Only REPAIR
+    reads it; once set, later units are still read and classified, and none is repaired (G2 §5.1)."""
 
     def __init__(self):
         self.reason = ''
+
+    def stop(self, reason):
+        self.reason = self.reason or reason
+
+
+def _repairable(receipt):
+    """Whether a unit may be on the way to the event repair of G2 §5.1: its receipt is PROMOTED,
+    or could not be read. Read errors of any other unit keep the I1 scope and stop nothing."""
+    return isinstance(receipt, PortError) or (
+        isinstance(receipt, TerminalReceipt) and receipt.status is TerminalStatus.PROMOTED)
 
 
 class _Reconciliation:
@@ -879,11 +892,17 @@ class _Reconciliation:
         if len(refs) > 1 or None in refs:
             return self.conflict(None, touched, 'Holds and receipts of the operation name different releases.')
         ref = refs.pop()
+        repairable = any(map(_repairable, receipts.values()))
         try:
             release = self.ports.releases.release(ref)
         except PortError as error:
+            if repairable:
+                self.halt.stop(f'{self.op_id}: the release record of {ref} raised {_describe(error)}')
             return OperationReconciliation(self.op_id, ref, tuple(_unreadable(unit, error) for unit in touched))
         if not isinstance(release, Release) or release.ref != ref:
+            # A record of another release breaks the read contract; a confirmed absence is a fact read validly.
+            if repairable and release is not None:
+                self.halt.stop(f'{self.op_id}: the release record of {ref} is another record')
             return self.conflict(ref, touched, f'The release record of {ref} is missing or another release.')
         outside = [unit for unit in touched if unit not in release.units]
         units = [self.unit(release, unit, receipts[unit]) for unit in release.units]
@@ -894,6 +913,20 @@ class _Reconciliation:
     def conflict(self, ref, units, detail):
         return OperationReconciliation(self.op_id, ref, tuple(
             UnitReconciliation(unit, ReconcileClass.CONFLICT, detail) for unit in units))
+
+    def unreadable(self, unit, receipt, error, read, evidence=None, note=''):
+        """A read that did not conclude keeps the class and detail of G2.1. On the way to an event
+        repair, even before any record, it stops the later repair writes of the call (G2 §5.1 B)."""
+        if _repairable(receipt):
+            self.halt.stop(f'{unit} of {self.op_id}: {read} raised {_describe(error)}')
+        return _unreadable(unit, error, evidence, note)
+
+    def untrusted(self, unit, repairable, detail, why=None):
+        """A read the port answered against its own contract, never judged as content: CONFLICT
+        without verdict. On the way to an event repair it stops like a port error (G2 §5.1 B)."""
+        if repairable:
+            self.halt.stop(f'{unit} of {self.op_id}: {why or detail}')
+        return UnitReconciliation(unit, ReconcileClass.CONFLICT, detail)
 
     def untouched(self, unit, receipt):
         errors = [item for item in (receipt, *(self.scan[name] for name in unit.unit.members))
@@ -910,16 +943,18 @@ class _Reconciliation:
         states = tuple(self.scan[name] for name in unit.unit.members)
         errors = [item for item in (receipt, *states) if isinstance(item, PortError)]
         if errors:
-            return _unreadable(unit, errors[0])
+            return self.unreadable(unit, receipt, errors[0], 'the receipt read' if errors[0] is receipt
+                                   else 'a state read')
         try:
             history = [item for item in self.ports.receipts.history(self.environment, unit)
                        if item.op_id == self.op_id]
         except PortError as error:
-            return _unreadable(unit, error)
+            return self.unreadable(unit, receipt, error, 'the receipt history')
         if len(history) > 1 or history != ([] if receipt is None else [receipt]):
-            return UnitReconciliation(unit, ReconcileClass.CONFLICT, 'Receipt history contradicts the receipt.')
+            return self.untrusted(unit, any(map(_repairable, (receipt, *history))),
+                                  'Receipt history contradicts the receipt.')
         if receipt is not None and (receipt.environment, receipt.release) != (self.environment, release.ref):
-            return UnitReconciliation(unit, ReconcileClass.CONFLICT, 'The receipt binds another release.')
+            return self.untrusted(unit, _repairable(receipt), 'The receipt binds another release.')
         verdict, note, stop = self.evidence(unit, receipt)
         if stop is not None:
             return stop
@@ -934,7 +969,7 @@ class _Reconciliation:
         try:
             stable = tuple(_stable(self.ports, self.environment, name) for name in unit.unit.members)
         except PortError as error:
-            return _unreadable(unit, error, verdict, note)
+            return self.unreadable(unit, receipt, error, 'the stable read', verdict, note)
         observation = UnitObservation(unit, self.environment, states, stable)
         operation = Operation(self.op_id, self.environment, release.ref, release.units)
         if receipt.status is TerminalStatus.FAILED:
@@ -947,9 +982,12 @@ class _Reconciliation:
         try:
             events = self.ports.receipts.evidence(self.environment, unit, self.op_id)
         except PortError as error:
-            return None, '', _unreadable(unit, error)
+            return None, '', self.unreadable(unit, receipt, error, 'the evidence read')
         verdict, note = _evidence_verdict(self.environment, unit, self.op_id, receipt, events)
-        if verdict is None or verdict is EvidenceVerdict.CONTRADICTORY:
+        if verdict is None:
+            return verdict, note, self.untrusted(unit, _repairable(receipt), f'{note} Stop; nothing is written.', note)
+        if verdict is EvidenceVerdict.CONTRADICTORY:
+            # Contradicting content read validly refuses this unit alone (G2 §5.1 A).
             return verdict, note, UnitReconciliation(unit, ReconcileClass.CONFLICT, f'{note} Stop; nothing is written.',
                                                      evidence=verdict)
         return verdict, note, None
@@ -968,7 +1006,8 @@ class _Reconciliation:
                                                                      release=release)
                         if state.artifact in {item.artifact for item in bare} and state.artifact not in moved]
             if proposed and self.halt.reason:
-                notes.append(f'Not held again: repairs stopped earlier in this invocation ({self.halt.reason}).')
+                notes.append(f'The conservative re-hold of {", ".join(state.artifact for state in proposed)} is '
+                             f'deferred: repairs stopped earlier in this invocation ({self.halt.reason}).')
                 proposed = []
             for state in proposed:
                 try:
@@ -1032,10 +1071,14 @@ class _Reconciliation:
                                   'written.' + note, evidence=verdict)
 
     def impediment(self, release, states):
-        """Why the event repair of G2 §5.1 cannot start for these states, or None. Each member
-        is held by this operation for its release, or final for that release, and none moved past."""
+        """Why the event repair of G2 §5.1 cannot start for these states, or None. No member is held
+        by a POST_RECOVERY pause, whatever operation the hold names; each is held by this operation
+        for its release, or final for that release, and none moved past."""
         if self.halt.reason:
             return f'repairs stopped earlier in this invocation ({self.halt.reason})'
+        paused = [state.artifact for state in states if state.held and state.hold.cause is HoldCause.POST_RECOVERY]
+        if paused:
+            return f'a POST_RECOVERY pause holds {", ".join(paused)}'
         for state in states:
             if state.held and (state.hold.operation, state.hold.pending) != (self.op_id, release.ref):
                 return f'the hold of {state.artifact} is not this operation\'s hold for {release.ref}'
@@ -1047,7 +1090,8 @@ class _Reconciliation:
 
     def repair_event(self, unit, release, receipt, own):
         """G2.2A (G2 §5.1): record once the deterministic event a concluded read found missing,
-        then re-read the whole set and judge it again. Never retried; no hold, state or stable write."""
+        then re-read the whole set and judge it again. Never retried; no hold, state or stable write.
+        Only an answer without error that the re-read confirms as CONSISTENT lets the call go on."""
         _require((receipt.unit, receipt.op_id, receipt.environment) == (unit, self.op_id, self.environment),
                  'A PROMOTED receipt must bind the reconciled key before its event is written.')
         event = DerivedEvidence(receipt.evidence, unit, self.op_id, self.environment, release.ref,
@@ -1062,9 +1106,13 @@ class _Reconciliation:
         try:
             events = self.ports.receipts.evidence(self.environment, unit, self.op_id)
         except PortError as error:
-            self.halt.reason = f'{unit} of {self.op_id}: {said}, and the confirmation read did not conclude'
+            self.halt.stop(f'{unit} of {self.op_id}: {said}, and the confirmation read did not conclude')
+            known = {CreateOutcome.CREATED: ' The port confirms the write; the set under the key is not verified.',
+                     CreateOutcome.ALREADY_PRESENT: ' The port acknowledges an identical event, which this call does '
+                                                    'not claim to have written; the set under the key is not verified.'}
             return replace(_unreadable(unit, error), detail=(
-                f'{said}; the confirmation read raised {_describe(error)}. Repairs stop in this invocation.' + holds),
+                f'{said}; the confirmation read raised {_describe(error)}.'
+                f'{known.get(answer, " The effect of the write is unknown.")} Repairs stop in this invocation.{holds}'),
                 repaired=('event',) if answer is CreateOutcome.CREATED else (),
                 unconfirmed=('event',) if failure is not None else ())
         verdict, note = _evidence_verdict(self.environment, unit, self.op_id, receipt, events)
@@ -1077,8 +1125,14 @@ class _Reconciliation:
             return UnitReconciliation(unit, settled, (
                 f'The missing {event.kind} event was written, and a complete read confirms it (G2.2A).{holds}' + note),
                 repaired, unconfirmed, verdict)
-        # Every other outcome is not a verified repair: the call starts no other.
-        self.halt.reason = f'{unit} of {self.op_id}: {said}, and the confirmation read found {verdict or "no verdict"}'
+        if answer is CreateOutcome.ALREADY_PRESENT and verdict is EvidenceVerdict.CONSISTENT:
+            # The port acknowledges an identical event; this call never claims to have written it.
+            return UnitReconciliation(unit, settled, (
+                f'record answered ALREADY_PRESENT: the port acknowledges an identical {event.kind} event, which this '
+                f'call does not claim to have written, and a complete read confirms it (G2.2A).{holds}' + note),
+                repaired, unconfirmed, verdict)
+        # Any other outcome is not verified: no later repair is written in this call (G2 §5.1 C).
+        self.halt.stop(f'{unit} of {self.op_id}: {said}, and the confirmation read found {verdict or "no verdict"}')
         if ((failure is not None and not isinstance(failure, (Indeterminate, AccessDenied)))
                 or verdict in (None, EvidenceVerdict.CONTRADICTORY) or (answer is not None and not stored)):
             seen = note.strip() or f'The confirmation read found {verdict}.'
