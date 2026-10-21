@@ -177,7 +177,7 @@ Toda a seção crítica, do replanejamento ao último estado, corre dentro da tr
 | Modo | O que faz |
 | --- | --- |
 | Só inspeciona (`inspect`, padrão) | lê e classifica cada (operação, unidade); não escreve |
-| Repara (`repair`), com a restrição do I1 | com `FAILED` confirmado: re-hold conservador dos membros cujo hold sumiu, uma tentativa por membro, com cada falha reportada. Não refaz o hold se o estado avançou para uma release posterior ou de outro produtor. No G2.1, só com veredito de evidência `CONSISTENT` ou `ABSENT` daquela unidade. Com `PROMOTED`: no I1 e no G2.1, nada é escrito; no G2.2A, só o evento terminal ausente, sob as pré-condições do [contrato G2](contrato-evidencias-g2.md) §5.1, e nunca um hold liberado (restrição abaixo). Mais nada |
+| Repara (`repair`), com a restrição do I1 | com `FAILED` confirmado: re-hold conservador dos membros cujo hold sumiu, uma tentativa por membro, com cada falha reportada. Não refaz o hold se o estado avançou para uma release posterior ou de outro produtor. No G2.1, só com veredito de evidência `CONSISTENT` ou `ABSENT` daquela unidade. No G2.2A, não roda depois de uma parada da invocação ([contrato G2](contrato-evidencias-g2.md) §5.1), e o relatório informa a proteção adiada. Com `PROMOTED`: no I1 e no G2.1, nada é escrito; no G2.2A, só o evento terminal ausente, sob as pré-condições do [contrato G2](contrato-evidencias-g2.md) §5.1, e nunca um hold liberado (restrição abaixo). Mais nada |
 | Não consegue concluir | relata a classe e o que falta, sem escrever |
 
 | Classe | Fatos | Conclusão |

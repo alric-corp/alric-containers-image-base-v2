@@ -6,7 +6,7 @@
 | Tarefa | G2: contrato. Em 2026-10-20 o owner autorizou o G2.1 (§6) e depois o G2.2A (§5.1), ambos só offline |
 | Base | proposta sobre `23bd308`, com o I1 encerrado no escopo local simulado; G2.1 sobre `1039d7b`, com as nove regressões do I1 (`6a735ce`) integradas; portas da CL-04 em `src/distroless_factory/lifecycle/ports.py`; [CL-05A](contrato-casos-de-uso-cl-05.md) §4, §5.3, §6 (G2) e §8 |
 | Fontes | ADR-0011 A.3 e D-TERMINAL; `A2-20` do [catálogo](catalogo-cenarios-falha.md), variante `completed.json` × `failed.json`; [KI-03](modelo-referencia-s3-premissas.md), premissas 1, 2, 3, 5 e 7 |
-| Estado | **G2.1 ACEITO** tecnicamente no escopo local simulado em `97dacdb`, sobre portas em memória e sem adapter real; o registro do aceite e da base de verificação está no [quadro](tarefas-v2-00.md). **G2.2A IMPLEMENTADO** localmente em `fbf6d48`, só offline, aguardando revisão: o `repair` grava o evento terminal ausente (§5.1). A liberação de holds (§5.2) e o resto do G2 continuam não autorizados |
+| Estado | **G2.1 ACEITO** tecnicamente no escopo local simulado em `97dacdb`, sobre portas em memória e sem adapter real; o registro do aceite e da base de verificação está no [quadro](tarefas-v2-00.md). **G2.2A IMPLEMENTADO** localmente em `fbf6d48`, só offline, e não aceito: o `repair` grava o evento terminal ausente (§5.1). Depois da revisão dirigida de `5128a48`, o owner autorizou a correção do F1 (pré-condição 5) e a parada explícita da invocação (§5.1). A liberação de holds (§5.2) e o resto do G2 continuam não autorizados |
 
 Marcas: **[E]** estabelecido, com a fonte; **[C]** esclarecimento compatível; **[D]** decisão do owner de 2026-10-20 (§8); **[P]** proposta que exige decisão; **[A]** adiado.
 
@@ -183,10 +183,10 @@ No G2.1, o `repair` continua o do I1: só o re-hold conservador de um `FAILED`. 
 2. digests do recibo iguais aos da release, por par (artefato, digest) (§4.4);
 3. stable lido e igual aos digests do recibo em todos os membros;
 4. cada membro com hold da própria operação para essa release, ou em estado final dessa release. Um membro sob hold próprio segue o contrato da operação incompleta: os campos que ele guarda da situação anterior não são tomados como estado final;
-5. nenhum hold de outra operação, da V1 ou de pausa, e nenhum `current` ou watermark numa release posterior ou de outro produtor;
+5. nenhum hold de outra operação, da V1 ou de pausa, e nenhum `current` ou watermark numa release posterior ou de outro produtor. A causa do hold é conferida em todos os membros antes do `record`: um hold `POST_RECOVERY` é pausa mesmo quando nomeia a própria operação e a sua release. A unidade fica sem o evento; hold, causa, recibo, estados, stable e evidências não mudam, e nada autoriza recovery nem `resume` [C, correção do F1 da revisão dirigida de `5128a48`];
 6. leitura de evidência concluída com veredito `ABSENT`: nenhum registro contraditório ou inválido, e o evento esperado ausente;
 7. contexto do executor válido, o mesmo do `repair` do I1. Ele não prova a exclusão de outros escritores (G1);
-8. nenhum reparo interrompido antes, na mesma invocação.
+8. nenhuma parada antes, na mesma invocação (abaixo).
 
 **Sequência:**
 1. os fatos acima;
@@ -199,21 +199,31 @@ Um evento já presente e idêntico nunca recebe nova escrita: o veredito é `CON
 
 **Resultados:**
 
-| `record` | Releitura | Relatório | Classe |
-| --- | --- | --- | --- |
-| `CREATED` | `CONSISTENT` | `event` em `repaired` | a da §4.4 com `CONSISTENT` |
-| `ALREADY_PRESENT` | `CONSISTENT` | nada em `repaired`: o evento idêntico já estava gravado | a da §4.4 com `CONSISTENT` |
-| `Indeterminate` ou `AccessDenied` | `CONSISTENT` | `event` em `repaired`, confirmado pela releitura; a causa no detalhe | a da §4.4 com `CONSISTENT` |
-| `Indeterminate` ou `AccessDenied` | `ABSENT` | `event` em `unconfirmed`: o efeito pode ainda ocorrer | a da §4.4 com `ABSENT` |
-| `CREATED` ou `ALREADY_PRESENT` | `ABSENT`: o evento que a porta confirmou não aparece | `event` em `repaired` se `CREATED` | `CONFLICT` |
-| qualquer | `CONTRADICTORY`, ou registro fora da chave | como acima | `CONFLICT` |
-| `RecordConflict` ou `RecordIntegrityError` | qualquer | `event` em `unconfirmed`, salvo se a releitura o mostrar | `CONFLICT` |
-| qualquer | não conclui | `event` em `repaired` se `CREATED`, em `unconfirmed` se a escrita falhou | `INDETERMINATE` sem veredito, ou `CONFLICT` se a releitura der `RecordIntegrityError` |
+| `record` | Releitura | Relatório | Classe | Reparos seguintes |
+| --- | --- | --- | --- | --- |
+| `CREATED` | `CONSISTENT` | `event` em `repaired` | a da §4.4 com `CONSISTENT` | continuam |
+| `ALREADY_PRESENT` | `CONSISTENT` | nada em `repaired`: a porta reconhece um evento idêntico, e esta chamada não afirma tê-lo criado | a da §4.4 com `CONSISTENT` | continuam |
+| `Indeterminate` ou `AccessDenied` | `CONSISTENT` | `event` em `repaired`, confirmado pela releitura; a causa no detalhe | a da §4.4 com `CONSISTENT` | param |
+| `Indeterminate` ou `AccessDenied` | `ABSENT` | `event` em `unconfirmed`: o efeito pode ainda ocorrer | a da §4.4 com `ABSENT` | param |
+| `CREATED` ou `ALREADY_PRESENT` | `ABSENT`: o evento que a porta confirmou não aparece | `event` em `repaired` se `CREATED` | `CONFLICT` | param |
+| qualquer | `CONTRADICTORY`, ou registro fora da chave | como acima | `CONFLICT` | param |
+| `RecordConflict` ou `RecordIntegrityError` | qualquer | `event` em `unconfirmed`, salvo se a releitura o mostrar | `CONFLICT` | param |
+| qualquer | não conclui | `event` em `repaired` se `CREATED`, em `unconfirmed` se a escrita falhou; a escrita confirmada pela porta não verifica o conjunto | `INDETERMINATE` sem veredito, ou `CONFLICT` se a releitura der `RecordIntegrityError` | param |
 
-**Falhas e parada:** só um `CREATED` confirmado por releitura `CONSISTENT` deixa a invocação continuar reparando. Qualquer outro resultado, inclusive erro de porta em `record` ou na releitura, interrompe os reparos da invocação:
-- a unidade corrente faz só a releitura delimitada;
-- as unidades seguintes, de qualquer operação, são lidas e classificadas, mas nada mais é escrito, nem evento nem re-hold de `FAILED`;
-- os efeitos confirmados ficam em `repaired`, e as escritas sem efeito confirmado, em `unconfirmed`, no relatório de cada unidade.
+**Parada da invocação [D, 2026-10-20, depois da revisão dirigida de `5128a48`].** A matriz abaixo substitui a frase anterior, "qualquer outro resultado interrompe os reparos da invocação". Uma parada impede novas escritas de reparo nas unidades seguintes, de qualquer operação, inclusive o re-hold conservador de `FAILED`. As leituras e as classificações continuam.
+
+| Situação da unidade | Escrita | Parada |
+| --- | --- | --- |
+| **A.** Sem tentativa de escrita e sem erro de porta: evento já consistente; impedimento local confirmado por leitura válida (hold `POST_RECOVERY`, hold de outra operação, da V1 ou de pausa, digest incompatível, evidência contraditória lida validamente, estado posterior, produtor sem ordem estabelecida para aquela unidade); ou unidade fora do reparo de evento (recibo `FAILED`, sem recibo, operação de recovery) | nenhuma | não; cada unidade seguinte só escreve se cumprir as próprias pré-condições |
+| **B.** Antes de qualquer `record`, erro de porta (`AccessDenied`, `Indeterminate`, `RecordIntegrityError` ou outro `PortError`) numa leitura necessária ao reparo de evento, ou resposta de leitura contra o contrato da própria porta | nenhuma | sim |
+| **C1.** `record` responde `CREATED` ou `ALREADY_PRESENT`, sem exceção, e a releitura completa confirma o evento esperado num conjunto `CONSISTENT` | uma | não |
+| **C2.** Qualquer outro resultado depois da tentativa de `record` (tabela acima) | uma, nunca repetida | sim |
+
+- **Alcance de B.** Uma unidade está a caminho do reparo de evento quando o recibo ou o histórico lidos mostram um recibo `PROMOTED` da operação, ou quando o recibo não pôde ser lido. São leituras necessárias ao reparo o recibo, o histórico, os estados dos membros, a evidência e o stable dessa unidade, e a release da operação que tem uma unidade assim. Os erros de leitura de uma unidade com recibo `FAILED` ou sem recibo seguem o I1 e o G2.1: essa unidade não é reparada, e nada mais para. A reconciliação nunca julga como conteúdo, e trata como erro de porta, uma resposta contra o contrato da porta: registro de evidência fora da chave ou segundo registro do mesmo tipo (§4.2); histórico que contradiz o recibo lido; recibo de outro ambiente sob a chave; registro de outra release no lugar da release da operação. A unidade corrente mantém a classe e o detalhe do G2.1, e o erro nunca vira ausência.
+- **Limite de A.** Uma classe `CONFLICT` derivada de dados lidos validamente não equivale a uma exceção `RecordConflict` ou `RecordIntegrityError`. No nível da operação, isso inclui holds e recibos que nomeiam releases diferentes, registros da operação fora da sua release e uma release nomeada pela operação cuja ausência foi confirmada: a operação fica em `CONFLICT`, sem reparo, e as demais seguem as próprias pré-condições. Falha de leitura nunca vira impedimento local.
+- **Autoria em C1.** `CREATED` confirma a criação segundo a porta, e o evento entra em `repaired`. `ALREADY_PRESENT` confirma só o reconhecimento de um evento idêntico, conforme o contrato da porta: nada entra em `repaired`, e o relatório nunca diz que esta chamada criou o evento. A releitura é obrigatória nos dois casos.
+- **Erro em `record` (C2).** A escrita não é repetida. A releitura delimitada roda, o efeito que ela confirmar fica em `repaired` e o erro original no detalhe, e as unidades seguintes não são reparadas, mesmo que a releitura confirme o evento. O mesmo vale quando a releitura não conclui, encontra contradição ou registro inválido, ou não mostra o evento que a porta confirmou.
+- **Relato (D).** Os efeitos anteriores ficam no relatório de cada unidade. Uma unidade seguinte que seria reparada diz que os reparos pararam e por quê, com a primeira causa da invocação; o re-hold conservador adiado é informado com os membros que ficaram sem ele. Não há rollback, remoção de evento nem liberação de hold. Um contexto do executor inválido continua impedindo a invocação inteira, antes de qualquer leitura, e não é recusa local.
 
 Nenhuma escrita é repetida às cegas, e nenhuma leitura inconclusiva vira ausência.
 
@@ -227,7 +237,7 @@ Nenhuma escrita é repetida às cegas, e nenhuma leitura inconclusiva vira ausê
 - HOM, recovery, bootstrap e agregado;
 - o sucesso do `resume`, que continua em aberto.
 
-O re-hold de `FAILED` do I1 não ganha permissão nova; só deixa de rodar depois de um reparo interrompido na mesma invocação.
+O re-hold de `FAILED` do I1 não ganha permissão nova, e a sua lógica, inclusive a das próprias falhas, continua a do I1: ele só deixa de rodar depois de uma parada da invocação (B ou C2), e o relatório o informa como proteção adiada.
 
 **`inspect`:** continua só leitura, com as classes e os vereditos do G2.1, mesmo diante de um evento ausente reparável.
 
