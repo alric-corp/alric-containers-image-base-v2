@@ -19,6 +19,8 @@ from tests.reference_s3.model import (
     METADATA_BYTES,
     FakeBucket,
     S3Error,
+    VersionEntry,
+    VersionPage,
     WriteResponseLost,
 )
 
@@ -59,12 +61,32 @@ class CreationAndConditionalWrite(unittest.TestCase):
         with self.assertRaises(S3Error) as same:
             bucket.put_object("k/a", HELLO, if_none_match=True)  # identical bytes
         self.assertEqual(same.exception.status, 412)
+        self.assertEqual(same.exception.code, "PreconditionFailed")
         with self.assertRaises(S3Error) as diff:
             bucket.put_object("k/a", WORLD, if_none_match=True)  # different bytes
         self.assertEqual(diff.exception.status, 412)
-        # Identical-content recognition is an APPLICATION decision, absent here:
-        # the error carries the current version so an adapter can compare, if it must.
-        self.assertIn("current version", str(same.exception))
+        self.assertEqual(diff.exception.code, "PreconditionFailed")
+        # §6.1: the consumer relies on status/code and on the PRESERVED object,
+        # never on parsing the 412 message. The stored current version is unchanged.
+        current = bucket.get_object("k/a")
+        self.assertEqual(current.body, HELLO)
+        # Identical-content recognition is an APPLICATION decision, absent here.
+
+    def test_412_does_not_require_a_diagnostic_message(self):
+        # §6.1: a 412 WITHOUT any current-version diagnostic must behave identically
+        # for the consumer -- the model and the future public reader cannot depend
+        # on parsing the message. An injected bare 412 is indistinguishable in
+        # contract (status/code) from the model's own, and the object is preserved.
+        bucket = FakeBucket(versioning="Enabled")
+        bucket.put_object("k/a", HELLO, if_none_match=True)
+        bucket.fail("put_object", S3Error(412, "PreconditionFailed"),  # no diagnostic text
+                    when=lambda key, *a: key == "k/a")
+        with self.assertRaises(S3Error) as ctx:
+            bucket.put_object("k/a", WORLD, if_none_match=True)
+        self.assertEqual(ctx.exception.status, 412)
+        self.assertEqual(ctx.exception.code, "PreconditionFailed")
+        # The object is preserved regardless of whether the message named a version.
+        self.assertEqual(bucket.get_object("k/a").body, HELLO)
 
 
 class MutableWriteAndRead(unittest.TestCase):
@@ -402,6 +424,416 @@ class NoNetworkOrCredentials(unittest.TestCase):
         for name in loaded:
             self.assertNotIn("boto", name)
             self.assertNotIn("botocore", name)
+
+
+class WriteResponseLostDetails(unittest.TestCase):
+    """§6.3: WriteResponseLost.applied and internal detail serve the TEST arrange/
+    oracle only. They must NOT be the signal a real adapter uses to learn whether
+    a write occurred -- that is a read-back."""
+
+    def test_applied_flag_is_a_test_affordance_not_an_adapter_signal(self):
+        # The flag exists so a test can assert the "effect applied, response lost"
+        # arrangement WITHOUT reading private state. The production path to learn
+        # the effect is get_object, which we exercise here as the real signal.
+        bucket = FakeBucket(versioning="Enabled")
+        bucket.fail("put_object", after=True)
+        with self.assertRaises(WriteResponseLost) as ctx:
+            bucket.put_object("k/a", HELLO, if_none_match=True)
+        # The flag is available to the test (arrange/oracle), but the adapter-shaped
+        # way to confirm the effect is a read-back -- not inspecting this flag.
+        self.assertTrue(ctx.exception.applied)
+        confirmed = bucket.get_object("k/a")  # the signal production would use
+        self.assertEqual(confirmed.body, HELLO)
+
+
+class _VersionOracle:
+    """An INDEPENDENT oracle for list_object_versions.
+
+    It records every put/delete the test performs and reconstructs the expected
+    (key, version_id, is_delete_marker, is_current) set and order from that
+    ledger -- it NEVER calls FakeBucket.versions or _ordered_versions. The tests
+    drive the public list_object_versions only; this oracle is their yardstick.
+    """
+
+    def __init__(self):
+        # per key: ordered list of (version_id, is_delete_marker), oldest -> newest
+        self._history: dict[str, list[tuple[str, bool]]] = {}
+
+    def put(self, key: str, version_id: str) -> None:
+        self._history.setdefault(key, []).append((version_id, False))
+
+    def delete(self, key: str, version_id: str) -> None:
+        self._history.setdefault(key, []).append((version_id, True))
+
+    def expected(self, prefix: str = "") -> list[tuple[str, str, bool, bool]]:
+        out: list[tuple[str, str, bool, bool]] = []
+        for key in sorted(k for k in self._history if k.startswith(prefix)):
+            hist = self._history[key]
+            for offset, (vid, dm) in enumerate(reversed(hist)):
+                out.append((key, vid, dm, offset == 0))
+        return out
+
+
+def _entry_tuple(entry: VersionEntry) -> tuple:
+    return (entry.key, entry.version_id, entry.is_delete_marker, entry.is_current)
+
+
+def _drain_versions(bucket, prefix="", max_keys=None):
+    """Enumerate ALL version entries through the public API, following the
+    (key_marker, version_id_marker) continuation. Returns the flat list and the
+    page count. Distinguishes truncated from terminal by the markers only."""
+    collected: list[VersionEntry] = []
+    pages = 0
+    key_marker = version_id_marker = None
+    while True:
+        page = bucket.list_object_versions(
+            prefix, max_keys=max_keys,
+            key_marker=key_marker, version_id_marker=version_id_marker,
+        )
+        pages += 1
+        collected.extend(page.versions)
+        if not page.is_truncated:
+            # Terminal: both next markers are None.
+            assert page.next_key_marker is None
+            assert page.next_version_id_marker is None
+            break
+        key_marker = page.next_key_marker
+        version_id_marker = page.next_version_id_marker
+    return collected, pages
+
+
+class VersionListingBasics(unittest.TestCase):
+    """CL-06 §3/§7: empty, single, multi-version same key, multiple keys,
+    delete markers current and historical, prefix, exact vs prefix-of key."""
+
+    def test_empty_bucket_lists_nothing_and_terminates(self):
+        bucket = FakeBucket(versioning="Enabled")
+        page = bucket.list_object_versions("")
+        self.assertEqual(page.versions, ())
+        self.assertFalse(page.is_truncated)
+        self.assertIsNone(page.next_key_marker)
+        self.assertIsNone(page.next_version_id_marker)
+
+    def test_single_version_is_current(self):
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        vid = bucket.put_object("k/a", HELLO, if_none_match=True)
+        oracle.put("k/a", vid)
+        got, _ = _drain_versions(bucket)
+        self.assertEqual([_entry_tuple(e) for e in got], oracle.expected())
+        self.assertEqual(got[0].is_current, True)
+        self.assertFalse(got[0].is_delete_marker)
+
+    def test_many_versions_same_key_page_size_one(self):
+        # §7: a single key with more versions than a page -> continuation must
+        # advance WITHIN the key (same next_key_marker, advancing version marker).
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        for body in (HELLO, WORLD, b"three", b"four"):
+            vid = bucket.put_object("k/a", body)  # plain overwrites, all retained
+            oracle.put("k/a", vid)
+        got, pages = _drain_versions(bucket, max_keys=1)
+        self.assertEqual(pages, 4)  # one entry per page
+        self.assertEqual([_entry_tuple(e) for e in got], oracle.expected())
+        # current first, then newest-to-oldest.
+        self.assertTrue(got[0].is_current)
+        self.assertFalse(any(e.is_current for e in got[1:]))
+
+    def test_multiple_keys_enumerated_in_key_order(self):
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        for key in ("k/c", "k/a", "k/b"):
+            vid = bucket.put_object(key, HELLO, if_none_match=True)
+            oracle.put(key, vid)
+        got, _ = _drain_versions(bucket)
+        keys_in_order = [e.key for e in got]
+        self.assertEqual(keys_in_order, ["k/a", "k/b", "k/c"])
+        self.assertEqual([_entry_tuple(e) for e in got], oracle.expected())
+
+    def test_current_and_historical_delete_markers_are_listed(self):
+        # §4: delete markers (current AND historical) appear in the enumeration,
+        # flagged, never dropped.
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        v1 = bucket.put_object("k/a", HELLO, if_none_match=True); oracle.put("k/a", v1)
+        dm1 = bucket.delete_object("k/a"); oracle.delete("k/a", dm1)  # historical later
+        v2 = bucket.put_object("k/a", WORLD, if_none_match=True); oracle.put("k/a", v2)
+        dm2 = bucket.delete_object("k/a"); oracle.delete("k/a", dm2)  # current marker
+        got, _ = _drain_versions(bucket)
+        self.assertEqual([_entry_tuple(e) for e in got], oracle.expected())
+        # Current entry is the latest delete marker; an earlier delete marker is
+        # present as historical (not current).
+        self.assertTrue(got[0].is_delete_marker and got[0].is_current)
+        self.assertIn(True, [e.is_delete_marker and not e.is_current for e in got])
+
+    def test_recreate_after_delete_marker_keeps_history(self):
+        # §7: recreating over a delete marker preserves the full history; the
+        # listing shows old version, the delete marker, and the new current.
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        v1 = bucket.put_object("k/a", HELLO, if_none_match=True); oracle.put("k/a", v1)
+        dm = bucket.delete_object("k/a"); oracle.delete("k/a", dm)
+        v2 = bucket.put_object("k/a", WORLD, if_none_match=True); oracle.put("k/a", v2)
+        got, _ = _drain_versions(bucket)
+        self.assertEqual([_entry_tuple(e) for e in got], oracle.expected())
+        self.assertEqual(len(got), 3)
+        self.assertEqual(got[0].version_id, v2)  # current
+        self.assertTrue(got[0].is_current)
+
+    def test_prefix_filters_and_exact_vs_prefix_of_key(self):
+        # §7: prefix filter; an exact key vs keys that merely begin with the text.
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        for key in ("rel", "rel/1", "release", "rel/2", "other"):
+            vid = bucket.put_object(key, HELLO, if_none_match=True)
+            oracle.put(key, vid)
+        got, _ = _drain_versions(bucket, prefix="rel/")
+        self.assertEqual([_entry_tuple(e) for e in got], oracle.expected("rel/"))
+        self.assertEqual(sorted(e.key for e in got), ["rel/1", "rel/2"])
+        # "rel" and "release" start with "rel" but NOT with "rel/": excluded.
+        self.assertNotIn("rel", [e.key for e in got])
+        self.assertNotIn("release", [e.key for e in got])
+
+
+class VersionListingPaginationInvariants(unittest.TestCase):
+    """§4: no duplication/omission in stable storage; result independent of page
+    size; version ids opaque; truncated distinguishable from terminal."""
+
+    def _seed(self, bucket, oracle, keys, versions_each):
+        for key in keys:
+            for _ in range(versions_each):
+                vid = bucket.put_object(key, HELLO)
+                oracle.put(key, vid)
+
+    def test_full_enumeration_is_independent_of_page_size(self):
+        # §4: without concurrent changes the obtained set does not depend on the
+        # chosen page size, and never drops or repeats a version.
+        keys = ["k/a", "k/b", "k/c"]
+        reference = None
+        for size in (1, 2, 3, 100):
+            bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+            self._seed(bucket, oracle, keys, versions_each=3)
+            got, _ = _drain_versions(bucket, max_keys=size)
+            as_tuples = [_entry_tuple(e) for e in got]
+            self.assertEqual(as_tuples, oracle.expected())  # matches independent oracle
+            # No duplication: each (key, version_id) appears exactly once.
+            ids = [(e.key, e.version_id) for e in got]
+            self.assertEqual(len(ids), len(set(ids)))
+            if reference is None:
+                reference = as_tuples
+            else:
+                self.assertEqual(as_tuples, reference)  # identical across page sizes
+
+    def test_version_ids_are_treated_as_opaque_not_ordered_by_text(self):
+        # §4: ordering must not depend on version-id text. We cannot choose ids
+        # (the model assigns them), so we assert the order equals the independent
+        # insertion-based oracle, NOT a sort of the id strings.
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        for body in (HELLO, WORLD, b"c"):
+            vid = bucket.put_object("k/a", body)
+            oracle.put("k/a", vid)
+        got, _ = _drain_versions(bucket)
+        got_ids = [e.version_id for e in got]
+        self.assertEqual([_entry_tuple(e) for e in got], oracle.expected())
+        # The order is current-first then newest-to-oldest (insertion-based),
+        # which we assert equals the independent oracle -- NOT a sort of the id
+        # strings. Prove we did not lexicographically sort the opaque ids:
+        self.assertNotEqual(got_ids, sorted(got_ids))
+        self.assertTrue(got[0].is_current)
+
+    def test_truncated_is_distinguishable_from_terminal(self):
+        # §5: a truncated page has is_truncated True and non-None next markers;
+        # the terminal page has is_truncated False and both next markers None.
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        for key in ("k/a", "k/b", "k/c"):
+            vid = bucket.put_object(key, HELLO, if_none_match=True)
+            oracle.put(key, vid)
+        first = bucket.list_object_versions("", max_keys=2)
+        self.assertTrue(first.is_truncated)
+        self.assertIsNotNone(first.next_key_marker)
+        last = bucket.list_object_versions(
+            "", max_keys=2,
+            key_marker=first.next_key_marker,
+            version_id_marker=first.next_version_id_marker,
+        )
+        self.assertFalse(last.is_truncated)
+        self.assertIsNone(last.next_key_marker)
+        self.assertIsNone(last.next_version_id_marker)
+
+    def test_bare_key_marker_resumes_past_that_key(self):
+        # §3/§4: a key_marker WITHOUT a version_id_marker resumes after the last
+        # version of that key (the documented bare-key-marker meaning).
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        for _ in range(2):
+            v = bucket.put_object("k/a", HELLO); oracle.put("k/a", v)
+        vb = bucket.put_object("k/b", WORLD, if_none_match=True); oracle.put("k/b", vb)
+        page = bucket.list_object_versions("", key_marker="k/a")
+        self.assertEqual([e.key for e in page.versions], ["k/b"])
+
+
+class VersionListingFaultsAndMarkers(unittest.TestCase):
+    """§5: AccessDenied is not empty; a later-page failure is not conclusion;
+    Indeterminate is not normal end; an uninterpretable marker errors, not restart."""
+
+    def test_access_denied_is_not_an_empty_page(self):
+        bucket = FakeBucket(versioning="Enabled", list_permission=False)
+        bucket.put_object("k/a", HELLO, if_none_match=True)  # put needs no list perm
+        with self.assertRaises(S3Error) as ctx:
+            bucket.list_object_versions("")
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(ctx.exception.code, "AccessDenied")
+
+    def test_failure_on_a_later_page_is_not_a_conclusion(self):
+        # §5: a fault on the SECOND page raises; the caller must not treat the
+        # first page as the complete enumeration. The first page was truncated.
+        bucket = FakeBucket(versioning="Enabled")
+        for key in ("k/a", "k/b", "k/c", "k/d"):
+            bucket.put_object(key, HELLO, if_none_match=True)
+        bucket.fail(
+            "list_object_versions",
+            S3Error(500, "InternalError"),
+            when=lambda prefix, km, vm: km is not None,  # only the continuation call
+        )
+        first = bucket.list_object_versions("", max_keys=2)
+        self.assertTrue(first.is_truncated)  # honestly truncated, not terminal
+        self.assertIsNotNone(first.next_key_marker)
+        with self.assertRaises(S3Error) as ctx:
+            bucket.list_object_versions(
+                "", max_keys=2,
+                key_marker=first.next_key_marker,
+                version_id_marker=first.next_version_id_marker,
+            )
+        self.assertEqual(ctx.exception.status, 500)  # not a silent end
+
+    def test_indeterminate_on_a_page_is_not_a_normal_end(self):
+        # §5: an Indeterminate-shaped fault raises; it never collapses into a
+        # non-truncated terminal page.
+        bucket = FakeBucket(versioning="Enabled")
+        bucket.put_object("k/a", HELLO, if_none_match=True)
+        bucket.fail("list_object_versions", S3Error(503, "Indeterminate"))
+        with self.assertRaises(S3Error) as ctx:
+            bucket.list_object_versions("")
+        self.assertEqual(ctx.exception.status, 503)
+
+    def test_uninterpretable_version_marker_errors_without_restart(self):
+        # §5: a version_id_marker that cannot be located for its key -> 400
+        # InvalidArgument; the model does NOT silently restart the enumeration.
+        bucket = FakeBucket(versioning="Enabled")
+        bucket.put_object("k/a", HELLO, if_none_match=True)
+        with self.assertRaises(S3Error) as ctx:
+            bucket.list_object_versions(
+                "", key_marker="k/a", version_id_marker="v-does-not-exist"
+            )
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, "InvalidArgument")
+
+
+class VersionListingInterleaving(unittest.TestCase):
+    """§4/§8: no transactional snapshot across pages -- the delimited behaviour
+    the model promises, tested explicitly, with no claim beyond it."""
+
+    def test_change_between_pages_is_observed_not_a_snapshot(self):
+        # A new version inserted between page reads is observable on a later page.
+        # The model promises NO point-in-time snapshot -- only this delimited,
+        # documented behaviour.
+        bucket = FakeBucket(versioning="Enabled")
+        for key in ("k/a", "k/b"):
+            bucket.put_object(key, HELLO, if_none_match=True)
+        first = bucket.list_object_versions("", max_keys=1)
+        self.assertEqual(first.versions[0].key, "k/a")
+        self.assertTrue(first.is_truncated)
+        # Insert a NEW version of k/b (sorts into a not-yet-read position).
+        bucket.put_object("k/b", WORLD)
+        km, vm = first.next_key_marker, first.next_version_id_marker
+        seen = []
+        while True:
+            page = bucket.list_object_versions("", max_keys=1, key_marker=km, version_id_marker=vm)
+            seen.extend(page.versions)
+            if not page.is_truncated:
+                break
+            km, vm = page.next_key_marker, page.next_version_id_marker
+        # The interleaved new version of k/b is visible; this is not a snapshot.
+        self.assertEqual(sum(1 for e in seen if e.key == "k/b"), 2)
+
+    def test_stable_storage_enumeration_has_no_gap_or_repeat(self):
+        # §4: with NO concurrent change, draining via continuation yields each
+        # entry exactly once and misses none, for a key with many versions.
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        for _ in range(5):
+            v = bucket.put_object("k/a", HELLO); oracle.put("k/a", v)
+        for _ in range(3):
+            v = bucket.put_object("k/b", WORLD); oracle.put("k/b", v)
+        got, _ = _drain_versions(bucket, max_keys=2)
+        tuples = [_entry_tuple(e) for e in got]
+        self.assertEqual(tuples, oracle.expected())
+        # No gap, no repeat: 5 + 3 = 8 distinct (key, version_id) entries.
+        ids = [(t[0], t[1]) for t in tuples]
+        self.assertEqual(len(ids), 8)
+        self.assertEqual(len(set(ids)), 8)
+
+
+class VersionListingNullVersion(unittest.TestCase):
+    """§4: a null version (non-Enabled bucket) is preserved as a first-class
+    entry -- the listing does not refuse it because a future policy would."""
+
+    def test_null_version_is_listed_not_refused(self):
+        bucket = FakeBucket(versioning="Disabled")
+        self.assertIsNone(bucket.put_object("k/a", HELLO))  # id is "null"
+        page = bucket.list_object_versions("")
+        self.assertEqual(len(page.versions), 1)
+        entry = page.versions[0]
+        self.assertEqual(entry.version_id, "null")
+        self.assertEqual(entry.key, "k/a")
+        self.assertTrue(entry.is_current)
+        self.assertFalse(entry.is_delete_marker)
+
+    def test_null_delete_marker_is_listed(self):
+        bucket = FakeBucket(versioning="Disabled")
+        bucket.put_object("k/a", HELLO)
+        bucket.delete_object("k/a")  # replaces the null slot with a null delete marker
+        page = bucket.list_object_versions("")
+        self.assertEqual(len(page.versions), 1)
+        self.assertEqual(page.versions[0].version_id, "null")
+        self.assertTrue(page.versions[0].is_delete_marker)
+        self.assertTrue(page.versions[0].is_current)
+
+
+class VersionListingApiShape(unittest.TestCase):
+    """CL-06 §3: pin the exact signature and returned types; confirm the existing
+    list_objects_v2 API is unchanged and NOT reused as the version protocol."""
+
+    def test_public_signature_and_types(self):
+        import inspect
+
+        params = inspect.signature(FakeBucket.list_object_versions).parameters
+        self.assertEqual(list(params), ["self", "prefix", "max_keys",
+                                        "key_marker", "version_id_marker"])
+        # keyword-only markers (after the '*').
+        self.assertEqual(params["max_keys"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertEqual(params["key_marker"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertEqual(params["version_id_marker"].kind, inspect.Parameter.KEYWORD_ONLY)
+        bucket = FakeBucket(versioning="Enabled")
+        bucket.put_object("k/a", HELLO, if_none_match=True)
+        page = bucket.list_object_versions("")
+        self.assertIsInstance(page, VersionPage)
+        self.assertIsInstance(page.versions, tuple)
+        self.assertIsInstance(page.versions[0], VersionEntry)
+        self.assertIsInstance(page.is_truncated, bool)
+        self.assertIsInstance(page.max_keys, int)
+
+    def test_list_objects_v2_signature_is_unchanged(self):
+        import inspect
+
+        params = list(inspect.signature(FakeBucket.list_objects_v2).parameters)
+        self.assertEqual(params, ["self", "prefix", "token"])
+
+    def test_version_listing_does_not_reuse_list_objects_v2_offset(self):
+        # §3: the version protocol must not reuse list_objects_v2's integer offset
+        # token. The two continuations are distinct types: int-string offset vs a
+        # (key_marker, version_id_marker) pair.
+        bucket = FakeBucket(versioning="Enabled", page_size=1)
+        bucket.put_object("k/a", HELLO, if_none_match=True)
+        bucket.put_object("k/b", WORLD, if_none_match=True)
+        v2 = bucket.list_objects_v2("k/", None)
+        self.assertEqual(v2["next_token"], "1")  # integer offset, as a string
+        versions = bucket.list_object_versions("", max_keys=1)
+        # The version continuation is a key marker, never an integer offset.
+        self.assertEqual(versions.next_key_marker, "k/a")
+        self.assertNotEqual(versions.next_key_marker, "1")
 
 
 if __name__ == "__main__":
