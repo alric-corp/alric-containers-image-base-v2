@@ -25,7 +25,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 | CL-05A | Claude | PARCIAL: contrato consolidado; o I1 tem escopo próprio, e o contrato completo depende do §6–§8 | CO-02 |
 | CL-05B | Claude | INTEGRADA: I1 revisado e aprovado tecnicamente no escopo local simulado (`aba2095`); sem conformidade AWS nem autorização de operação; o próximo incremento não está autorizado | CO-02, CL-05A |
-| G2 | Claude | INTEGRADA: G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`): leitura de evidências e classificação da reconciliação DEV ([`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)), sobre portas em memória; G2.2A aceito tecnicamente no mesmo escopo (`099a858`): gravação do evento terminal ausente pelo `repair`, só offline; G2.2B ENTREGUE, não aceito: finalização dos estados com remoção de holds próprios elegíveis, só em DEV e offline, em `a65024c`, aguardando revisão; sem conformidade AWS nem autorização de operação; o resto do G2 não está autorizado | CL-05B |
+| G2 | Claude | INTEGRADA: G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`): leitura de evidências e classificação da reconciliação DEV ([`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)), sobre portas em memória; G2.2A aceito tecnicamente no mesmo escopo (`099a858`): gravação do evento terminal ausente pelo `repair`, só offline; G2.2B aceito tecnicamente no mesmo escopo (`1a78298`): finalização dos estados com remoção de holds próprios elegíveis, só em DEV e offline; sem conformidade AWS nem autorização de operação; o resto do G2 não está autorizado | CL-05B |
 
 ---
 
@@ -195,7 +195,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 ## G2 — Contrato mínimo de leitura de evidências derivadas
 
 - **Responsável:** Claude. **Documento:** [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md).
-- **Situação:** INTEGRADA; G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`), e G2.2A no mesmo escopo (`099a858`). A proposta (`316df3d`) define um método novo de leitura, `TerminalReceipts.evidence(environment, unit, op_id)`, e a semântica do resultado: completo ou `Indeterminate`, sem snapshot entre chamadas. Define também o vínculo de cada evidência com o recibo canônico, a classificação `COMPLETE` na reconciliação e o primeiro incremento. Em 2026-10-20 o owner registrou as decisões e autorizou o G2.1, offline, sobre `1039d7b`, e depois o G2.2A (abaixo).
+- **Situação:** INTEGRADA; G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`), G2.2A no mesmo escopo (`099a858`) e G2.2B no mesmo escopo, só em DEV (`1a78298`). A proposta (`316df3d`) define um método novo de leitura, `TerminalReceipts.evidence(environment, unit, op_id)`, e a semântica do resultado: completo ou `Indeterminate`, sem snapshot entre chamadas. Define também o vínculo de cada evidência com o recibo canônico, a classificação `COMPLETE` na reconciliação e o primeiro incremento. Em 2026-10-20 o owner registrou as decisões e autorizou o G2.1, offline, sobre `1039d7b`, e depois o G2.2A; em 2026-10-21, o G2.2B (abaixo).
 - **Decisões (§8 do documento):** D1 a D4 decididas; D5 e D8 pendentes; D6 decidida, com a D6a autorizada como G2.2A e a D6b como G2.2B, só em DEV e offline; D7 não autorizada.
 - **Caminhos de escrita do G2.1, registrados antes do código (§6 do documento):**
   - `src/distroless_factory/lifecycle/ports.py`: só o método `TerminalReceipts.evidence`;
@@ -282,7 +282,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
       - D5, D8, D6b, o `resume` manual, o KI-04 e as demais capacidades adiadas ficam fora deste aceite;
       - a perda de relatório quando uma porta viola o contrato de tipo continua registrada, e este aceite não a resolve;
       - nenhum sucesso de `resume` pendente fica aprovado implicitamente.
-- **G2.2B (2026-10-21):** ENTREGUE: código e testes em `a65024c`, sobre `b17c9ff`, aguardando revisão; não aceito. Implementação autorizada pelo owner só em DEV, offline e sobre portas simuladas, depois dos pareceres do Codex e do Kiro sobre a proposta de `eb5d9cd`. O contrato consolidado está na §5.2 do documento.
+- **G2.2B (2026-10-21):** INTEGRADA: aceito tecnicamente no escopo local simulado, só em DEV, sobre `1a78298` (encerramento abaixo). Código e testes em `a65024c`, sobre `b17c9ff`; estado em `0c00b5d` e `1a78298`. Implementação autorizada pelo owner só em DEV, offline e sobre portas simuladas, depois dos pareceres do Codex e do Kiro sobre a proposta de `eb5d9cd`. O contrato consolidado está na §5.2 do documento.
   - **Decisões do owner:**
     - a autorização para gravar é do caso de uso, num helper privado e puro; `states_after_success` só calcula, e a CO-02 não muda;
     - causas `WRITE_IN_PROGRESS` e `INCOMPLETE_OPERATION`, sem prova de origem, e só operações `promote`;
@@ -302,5 +302,35 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
     - Os 23 testes novos sobre o código de `b17c9ff`, antes da capacidade: falham todos. Com as asserções de texto desligadas, 19 diferem em comportamento, porque exigem a finalização, e 4 de recusa e preservação passam.
     - Mutações dirigidas: as 33 do G2.2B são detectadas. Na primeira rodada sobreviveu a que passava à regra um evento reconstruído, de efeito idêntico; o teste da finalização passou então a exigir a tupla devolvida pela porta. As 25 da correção do G2.2A continuam detectadas, duas delas adaptadas a linhas reformatadas.
     - O que isto não prova: S3, ECR, paginação real, permissões, retenção, versionamento ou exclusão operacional. Sem compare-and-swap, a releitura antes da escrita não exclui outro escritor (G1).
+  - **Encerramento técnico local (2026-10-22):** o G2.2B foi aceito tecnicamente no escopo local simulado, só em DEV e offline, sobre o SHA exato `1a782986930c2be23796cf6c264e06763c1b9a1e`. A revisão do incremento está encerrada. Código e testes não mudaram depois de `a65024c`: as árvores `src/` e `tests/` e o `pyproject.toml` de `a65024c` são os mesmos objetos Git de `1a78298`, e os dois commits seguintes só mudam documentos.
+    - **Capacidade:** no `repair` DEV simulado, a reconciliação finaliza os estados pendentes de uma promoção comprovada (§5.2 do documento):
+      - a autorização para gravar é do caso de uso, e `states_after_success` só calcula, sem mudança na CO-02;
+      - só holds `WRITE_IN_PROGRESS` e `INCOMPLETE_OPERATION` da operação original, com `pending` igual à release, são removidos; `POST_RECOVERY`, holds alheios e causas não autorizadas ficam;
+      - a unidade inteira é admitida antes da escrita, e um membro sem hold só participa da composição mista se for exatamente o estado final esperado;
+      - os estados são relidos antes da primeira escrita, só os membros ainda pendentes são escritos, e cada escrita é confirmada pela porta de leitura;
+      - a unidade só é concluída com todos os membros confirmados.
+    - **Relação com o G2.2A, por unidade:** a primeira leitura de evidência `CONSISTENT` permite avaliar o G2.2B. Se o G2.2A chamou `record` para a unidade, os estados dela não são finalizados na mesma invocação. Outra unidade já comprovada segue o próprio caminho, respeitada a parada, e não há barreira de lote.
+    - **Falhas parciais e retomada:**
+      - nenhuma compensação automática e nenhuma escrita repetida às cegas;
+      - uma resposta perdida pode ser esclarecida pela leitura de confirmação, sem apagar o erro original e sem liberar a continuidade das escritas;
+      - um membro não tentado não é relatado como escrita incerta, e os efeitos anteriores ficam no relatório;
+      - a parada impede novas escritas de reparo na invocação: estados, evento do G2.2A e re-hold de `FAILED`;
+      - depois de uma finalização parcial, um membro pode estar final e outro em hold, e a unidade continua incompleta até a confirmação de todos os membros;
+      - uma nova invocação relê os fatos e não reescreve membros exatamente finais. Essa retomada é a da `ReconcileOperation`; o `resume` manual do `ExecutePromotion` é outro caminho e continua fora deste aceite.
+    - **Base de verificação, por origem:**
+      - autor, sobre `a65024c`, cuja árvore de código e testes é idêntica à de `1a78298`: a suíte de 360 testes em 3.12 e 3.15, inclusive com o pacote instalado sem modo editável fora da raiz; as 33 mutações dirigidas do G2.2B e as 25 da correção do G2.2A, todas detectadas; as 8 verificações da CLI instalada;
+      - Codex, sobre `1a78298`: autorização da finalização, lista de causas, exatidão dos membros finais, admissão da unidade inteira, separação entre evento e estados, reuso da CO-02, plano e execução sem regressão e validação com o pacote instalado aprovados. Rodou a suíte completa em 3.12 (360), um recorte em 3.15 (140), 179 reproduções próprias em cada versão, a suíte e as reproduções contra o pacote instalado, e a CLI instalada;
+      - Kiro, sobre `1a78298`: releitura antes da escrita, confirmação por membro, conclusão da unidade inteira, parada nas falhas parciais, retomada e idempotência aprovadas; relato dos efeitos anteriores preservado; nenhuma compensação automática, nenhuma escrita em `inspect`, nenhuma escrita nova no registry e nenhum recibo terminal novo. Revisou a matriz de efeitos e a finalização parcial, reportou 109 reproduções próprias em cada versão e rodou 137 testes de módulos dirigidos em cada versão;
+      - as contagens não se somam como testes distintos: os 360 do autor e do Codex são a mesma suíte versionada, o recorte do Codex e os módulos do Kiro são partes dela, e as reproduções de cada revisor são as mesmas em cada versão e, no Codex, também contra o pacote instalado. Nem todos rodaram a suíte completa em todas as versões: o autor rodou nas duas; o Codex, em 3.12, com um recorte em 3.15; o Kiro, módulos dirigidos e reproduções próprias.
+    - **Observação do Codex, registrada sem correção:** no ramo preexistente em que nenhum membro tem hold, o estado final é o do G2.1 (§4.4 do documento), e um watermark ausente ou anterior à release ainda pode resultar em `COMPLETE` sem escrita. Na composição mista do caminho novo, o membro sem hold precisa corresponder exatamente ao estado final esperado (§5.2, item 8). A diferença é preexistente e não foi harmonizada pelo G2.2B. Não autoriza corrigir estados silenciosamente, e não é comportamento novo aprovado nesta entrega. Nenhuma correção foi iniciada.
+    - **O que o aceite não é:** não comprova S3, ECR, paginação, IAM, retenção, versionamento nem exclusão operacional real. Não autoriza operação AWS, adapters reais, execução HOM, recovery operacional, bootstrap, cutover, publicação de agregado, push, PR, merge remoto nem outro incremento de implementação. Não encerra as demais pendências do G2 nem conclui a operação da Factory V2.
+    - **Limites que continuam:**
+      - a releitura antes da escrita não fornece compare-and-swap, fencing nem snapshot, e as escritas dos membros não são fisicamente atômicas;
+      - `COMPLETE` classifica os fatos observados sob as premissas do executor e não cria autoridade terminal nova;
+      - recibos, evidências e stable não são reescritos pelo caminho do G2.2B;
+      - um estado anterior visto numa releitura não é prova histórica de que uma escrita nunca ocorreu;
+      - D5, D8, o `resume` manual, o KI-04, adapters reais, HOM, recovery e cutover ficam fora deste aceite;
+      - a perda de relatório quando uma porta viola o contrato de tipo continua registrada, e este aceite não a resolve;
+      - a prioridade diagnóstica de uma unidade depois de uma parada continua pendente e não é aprovada em geral por este encerramento.
 - **Fora do G2.1:** gravação de evento, liberação de holds, criação de recibo pela reconciliação, admissão do `ExecutePromotion`, HOM, recovery, adapters reais, layout de chaves, IAM, retenção, versionamento e infraestrutura.
 - **Fora do G2:** o sucesso de um `resume` manual sobre os holds de uma operação `PROMOTED` incompleta continua em aberto, em questão separada.

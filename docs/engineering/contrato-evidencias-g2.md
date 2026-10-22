@@ -6,7 +6,7 @@
 | Tarefa | G2: contrato. Em 2026-10-20 o owner autorizou o G2.1 (§6) e depois o G2.2A (§5.1), ambos só offline |
 | Base | proposta sobre `23bd308`, com o I1 encerrado no escopo local simulado; G2.1 sobre `1039d7b`, com as nove regressões do I1 (`6a735ce`) integradas; portas da CL-04 em `src/distroless_factory/lifecycle/ports.py`; [CL-05A](contrato-casos-de-uso-cl-05.md) §4, §5.3, §6 (G2) e §8 |
 | Fontes | ADR-0011 A.3 e D-TERMINAL; `A2-20` do [catálogo](catalogo-cenarios-falha.md), variante `completed.json` × `failed.json`; [KI-03](modelo-referencia-s3-premissas.md), premissas 1, 2, 3, 5 e 7 |
-| Estado | **G2.1 ACEITO** tecnicamente no escopo local simulado em `97dacdb`, sobre portas em memória e sem adapter real; o registro do aceite e da base de verificação está no [quadro](tarefas-v2-00.md). **G2.2A ACEITO** tecnicamente no mesmo escopo em `099a858`, só offline: o `repair` grava o evento terminal ausente (§5.1), com a correção do F1 (pré-condição 5) e a parada explícita da invocação (§5.1), autorizadas pelo owner depois da revisão dirigida de `5128a48`; o registro do aceite também está no quadro. **G2.2B IMPLEMENTADO** localmente em `a65024c`, só em DEV, offline e sobre portas simuladas, e não aceito: o `repair` finaliza os estados pendentes e remove só holds próprios elegíveis (§5.2); aguarda revisão, e o estado está no quadro. O resto do G2 continua não autorizado |
+| Estado | **G2.1 ACEITO** tecnicamente no escopo local simulado em `97dacdb`, sobre portas em memória e sem adapter real; o registro do aceite e da base de verificação está no [quadro](tarefas-v2-00.md). **G2.2A ACEITO** tecnicamente no mesmo escopo em `099a858`, só offline: o `repair` grava o evento terminal ausente (§5.1), com a correção do F1 (pré-condição 5) e a parada explícita da invocação (§5.1), autorizadas pelo owner depois da revisão dirigida de `5128a48`; o registro do aceite também está no quadro. **G2.2B ACEITO** tecnicamente no mesmo escopo em `1a78298`, só em DEV e offline: o `repair` finaliza os estados pendentes e remove só holds próprios elegíveis (§5.2); o registro do aceite também está no quadro. O resto do G2 continua não autorizado |
 
 Marcas: **[E]** estabelecido, com a fonte; **[C]** esclarecimento compatível; **[D]** decisão do owner de 2026-10-20 (§8); **[P]** proposta que exige decisão; **[A]** adiado.
 
@@ -245,6 +245,8 @@ O re-hold de `FAILED` do I1 não ganha permissão nova, e a sua lógica, inclusi
 
 **Decisão do owner (2026-10-21), depois dos pareceres do Codex e do Kiro sobre a proposta de `eb5d9cd`:** implementação autorizada só em DEV, offline e sobre portas simuladas. O `repair` finaliza os estados ainda pendentes de uma promoção já comprovada e remove somente holds próprios explicitamente elegíveis. A D6b fica ampliada só nesse escopo. O G2.2A (§5.1) continua aceito no seu escopo e não muda, e nada aqui decorre do seu aceite.
 
+**Aceite técnico local (2026-10-22):** sobre `1a78298`, com o código e os testes de `a65024c`, depois das revisões do Codex e do Kiro, só no escopo DEV simulado. O aceite não se estende a outros ambientes, a adapters reais nem a casos não exercitados, e não encerra as demais pendências do G2 ([quadro](tarefas-v2-00.md)).
+
 **Responsabilidade.** `states_after_success` só calcula os estados propostos e não muda; as demais regras da CO-02, os modelos e as assinaturas também não. A autorização para gravar é do caso de uso: um helper privado e puro da reconciliação concentra as condições abaixo, conferidas antes de qualquer `UnitStates.write`. Um estado proposto com `hold=None` nunca basta, sozinho, para gravar.
 
 **Admissão.** Tudo é lido na mesma invocação e conferido para a unidade inteira antes da primeira escrita:
@@ -273,6 +275,8 @@ Nunca: `POST_RECOVERY`, hold de outra operação, hold sem o vínculo exigido (c
 | algum sem hold e diferente do final esperado | recusa a unidade, e nenhum membro é escrito |
 | hold de causa fora da lista, de outra operação ou com `pending` divergente | recusa a unidade |
 | estado posterior ou produtor sem ordem | recusa a unidade; nunca recebe estado antigo |
+
+**Observação da revisão (Codex, `1a78298`).** Na linha "todos finais", a classe vem dos caminhos anteriores ao G2.2B, em que o estado final é o da §4.4: sem hold, `current` e digest da release e nenhum watermark além dela. Com evento `CONSISTENT`, um watermark ausente ou anterior à release ainda pode resultar ali em `COMPLETE` sem escrita. Na composição mista, o item 8 exige o estado final exato. A diferença é preexistente e não foi harmonizada pelo G2.2B. Não autoriza corrigir estados, e não é comportamento novo aprovado nesta entrega.
 
 **Relação com o G2.2A, por unidade.** Uma unidade cuja primeira leitura completa de evidência já é `CONSISTENT` pode ser finalizada. Se o evento está ausente e o G2.2A chama `record` para ela, seus estados não são finalizados nessa invocação, mesmo que a releitura confirme o evento ou que o `record` responda `ALREADY_PRESENT`; uma invocação seguinte relê tudo. Unidades diferentes seguem caminhos diferentes na mesma invocação, cada uma com as próprias condições e sujeita à parada. Não há barreira de lote. `PlanPromotion` e `ExecutePromotion` não mudam, e o reparo não é uma promoção nova.
 
