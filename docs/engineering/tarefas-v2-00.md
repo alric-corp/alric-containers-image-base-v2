@@ -20,13 +20,13 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | KI-02 | Kiro | INTEGRADA (`0cb8d90`, merge `c15a0ec`); suplemento N1–N4 integrado (`0d33729`, merge `48ffa34`) | — |
 | KI-03 | Kiro | INTEGRADA (`0cb8d90`, merge `c15a0ec`); revisada pelo integrador, falta a revisão do owner | — |
 | CL-03 | Claude | INTEGRADA: V2-00 concluída tecnicamente no escopo local em 2026-10-19 | CO-01, KI-01, CL-02 |
-| KI-04 | Kiro | ENTREGUE (`cd3664f`, branch `v2-02/kiro-s3-reference-model`), em revisão pelo Codex e não integrada: modelo de referência S3 offline e independente em `tests/reference_s3` | KI-03 |
+| KI-04 | Kiro | INTEGRADA no escopo offline revisado (`cd3664f`, merge `3c869be`; parecer do Codex PASS): modelo de referência S3 offline e independente em `tests/reference_s3`, sem enumeração de versões; extensão de listagem de versões EM ANDAMENTO pelo Kiro, não integrada, a integrar por SHA próprio depois de revisada | KI-03 |
 | CO-02 | Codex | INTEGRADA (`4269409`, merge `ac55cc4`) | CL-04 |
 | CL-04 | Claude | INTEGRADA (`872d626`) | CL-03 |
 | CL-05A | Claude | PARCIAL: contrato consolidado; o I1 tem escopo próprio, e o contrato completo depende do §6–§8 | CO-02 |
 | CL-05B | Claude | INTEGRADA: I1 revisado e aprovado tecnicamente no escopo local simulado (`aba2095`); sem conformidade AWS nem autorização de operação; o próximo incremento não está autorizado | CO-02, CL-05A |
 | G2 | Claude | INTEGRADA: G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`): leitura de evidências e classificação da reconciliação DEV ([`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)), sobre portas em memória; G2.2A aceito tecnicamente no mesmo escopo (`099a858`): gravação do evento terminal ausente pelo `repair`, só offline; G2.2B aceito tecnicamente no mesmo escopo (`1a78298`): finalização dos estados com remoção de holds próprios elegíveis, só em DEV e offline; sem conformidade AWS nem autorização de operação; o resto do G2 não está autorizado | CL-05B |
-| CL-06 | Claude | BLOQUEADA: especificação offline do primeiro adapter S3, os cinco métodos de `TerminalReceipts`, consolidada e ainda PROPOSED (§8.1 do [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)); implementação não autorizada | KI-04 revisado, com enumeração de versões (D8f); D8g–D8j só para o transporte real |
+| CL-06 | Claude | BLOQUEADA: especificação offline do primeiro adapter S3, os cinco métodos de `TerminalReceipts`, consolidada e ainda PROPOSED (§8.1 do [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)); implementação não autorizada | extensão de listagem de versões do KI-04, revisada e integrada por SHA próprio (D8f); D8g–D8j só para o transporte real |
 
 ---
 
@@ -105,9 +105,12 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 ## KI-04 — Modelo de referência S3 offline (`tests/reference_s3`)
 
 - **Responsável:** Kiro. **Branch e diretório:** `v2-02/kiro-s3-reference-model`, `kiro-contracts/`, sobre `aff58e4`.
-- **Situação:** ENTREGUE em 2026-10-22: modelo e testes em `f15ee16`, registro em `cd3664f`. Em revisão pelo Codex, que verificará também a compatibilidade da API pública com o transporte da CL-06; o parecer ainda não foi recebido. Não integrada nesta branch: a integração espera o parecer. O relato do Kiro está na seção KI-04 de `modelo-referencia-s3-premissas.md`, na branch dele.
+- **Situação do KI-04 inicial:** INTEGRADA no escopo offline revisado. Entregue em 2026-10-22: modelo e testes em `f15ee16`, registro em `cd3664f`. O relato do Kiro está na seção KI-04 de `modelo-referencia-s3-premissas.md`.
+- **Parecer do Codex sobre `cd3664f` (2026-10-22):** `KI_04_REVIEW`, `STORAGE_PRIMITIVE_SEPARATION` e `CONDITIONAL_WRITE_SEMANTICS` PASS; `ERROR_412_EXTRA_DATA` AUXILIARY; `VERSION_LISTING_PUBLIC_API` GAP; `CL_06_TRANSPORT_READINESS` EXTENSION_REQUIRED. A lacuna é uma capacidade adicional necessária à CL-06, não reprovação do subconjunto entregue.
+- **Integração (2026-10-22, autorizada pelo owner):** o SHA exato `cd3664f`, por merge local `--no-ff` em `3c869be`. O delta desde `aff58e4` tem só os quatro arquivos do KI-04: `tests/reference_s3/__init__.py`, `model.py` e `test_reference_model.py`, e a seção KI-04 de `modelo-referencia-s3-premissas.md`. Os 27 testes do modelo e a suíte completa, de 387 testes, passam com 0 falhas e 0 skips em 3.12; `src` e `pyproject.toml` não mudaram.
+- **Extensão de listagem de versões:** EM ANDAMENTO pelo Kiro, na mesma branch, e não integrada. Entra por SHA próprio, depois de revisada; o avanço da branch do Kiro não é integrado sem revisão.
 - **Caminho:** `tests/reference_s3/` (`model.py` e `test_reference_model.py`), implementação independente e só de testes, que leu o modelo da V1 apenas como referência. A autorização do owner substituiu o transplante para `tests/contracts` do título original desta tarefa.
-- **Para a CL-06 (D8f):** falta uma enumeração pública de versões e marcadores (§8.1, item 8, do [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)). A extensão preferida é do Kiro, depois do parecer.
+- **Para a CL-06 (D8f):** a integração do modelo inicial não resolve a D8f. Falta a enumeração pública de versões e marcadores (§8.1, item 8, do [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)); `list_objects_v2` lista só as chaves correntes e não é listagem de versões.
 
 ## CL-03 — Integração da V2-00
 
@@ -213,7 +216,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
   - **Interface:** `TerminalReceipts.evidence(environment, unit, op_id) -> tuple[DerivedEvidence, ...]`; tipos novos `EvidenceVerdict` (`CONSISTENT`, `ABSENT`, `CONTRADICTORY`), `ReconcileClass.COMPLETE` e o campo `UnitReconciliation.evidence` (`None` quando não há veredito).
   - **Sem escrita nova:** a inspeção não escreve, e o `repair` continua o do I1, agora só com veredito `CONSISTENT` ou `ABSENT`. `PlanPromotion` e `ExecutePromotion` não mudaram (conferido por AST).
   - **Validação:** 305 testes, 0 falhas e 0 skips, em 3.12 e 3.15, com o código da branch e com o pacote instalado fora da raiz, sem `PYTHONPATH`. São 18 testes novos do G2.1, as 9 regressões do I1 e os 278 anteriores; os 77 IDs do catálogo não mudaram. 22 mutações dirigidas (17 nos casos de uso, 5 no fake) são todas detectadas. A CLI instalada responde com os códigos de saída documentados.
-  - **O que isto não prova:** S3, ECR, paginação real, permissões, retenção, versionamento ou exclusão operacional. O KI-04 ainda não tinha sido iniciado; foi entregue depois, em 2026-10-22 (KI-04).
+  - **O que isto não prova:** S3, ECR, paginação real, permissões, retenção, versionamento ou exclusão operacional. O KI-04 ainda não tinha sido iniciado; foi entregue e integrado depois, em 2026-10-22 (KI-04).
 - **Revisão dirigida de `bbe0f16` (2026-10-20):** o Kiro aprovou, no seu escopo, o contrato da porta, o fake, a ausência de escrita nova, os holds preservados e as restrições do `repair`. O Codex demonstrou dois defeitos, corrigidos em `ed801eb`, só em `usecases.py` e `test_g2_evidence.py`, sem mudar o contrato:
   - **Digests:** `COMPLETE` aceitava recibo e stable com um digest e release e estado final com outro, no mesmo membro. Agora release, recibo, stable e estado final precisam nomear um só digest por membro; a divergência é `CONFLICT`, e o veredito da evidência é mantido.
   - **Veredito:** um erro posterior na leitura do stable apagava o veredito `CONSISTENT` ou `ABSENT` já estabelecido. A classe continua `INDETERMINATE`, agora com o veredito.
@@ -342,8 +345,8 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 ## CL-06 — Primeiro adapter S3 de `TerminalReceipts` (V2-02)
 
 - **Responsável:** Claude. **Documento:** [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md) §8.1, que detalha a D8.
-- **Situação:** BLOQUEADA; implementação não autorizada. A proposta (`8d06689`, sobre `aff58e4`) teve a especificação offline consolidada em 2026-10-22, ainda PROPOSED: o owner aprovou a direção de D8a a D8e; D8f depende do parecer do Codex sobre o KI-04 e de uma enumeração de versões no modelo; D8g a D8j ficam para a infraestrutura e o transporte real. Só documental: nenhum código, dependência ou acesso à AWS. Nenhum caminho proposto fica aprovado para produção.
+- **Situação:** BLOQUEADA; implementação não autorizada. A proposta (`8d06689`, sobre `aff58e4`) teve a especificação offline consolidada em 2026-10-22 (`daa7a79`), ainda PROPOSED: o owner aprovou a direção de D8a a D8e e, depois do parecer do Codex sobre o KI-04, delimitou o dublê roteirizado e a pré-condição dos instantes. O KI-04 inicial está integrado (`3c869be`), mas a D8f depende da extensão de listagem de versões, em implementação pelo Kiro. O 4xx ou 3xx não classificado continua pendente, e o Codex verificará o efeito de `Indeterminate` no caso de uso existente. D8g a D8j ficam para a infraestrutura e o transporte real. Só documental: nenhum código do adapter, dependência ou acesso à AWS. Nenhum caminho proposto fica aprovado para produção.
 - **Escopo proposto:** os cinco métodos de `TerminalReceipts` (`create`, `read`, `history`, `record` e `evidence`), juntos, sobre um transporte injetado. Ficam fora as outras portas, o transporte real, a infraestrutura, o G1, a D5, o `resume`, o HOM operacional e o cutover.
 - **Handoff:** §8.1, item 10: transporte, responsabilidades, arquivos previstos, dependência do modelo, vetores, cenários e aceite.
-- **Antes do código, se autorizado:** registrar aqui os arquivos e os testes do item 10. O modelo do KI-04 só é importado, depois de revisado e integrado, e nunca é alterado pela CL-06. `ports.py`, `model.py`, `identity.py`, `rules.py`, `usecases.py` e os fakes não mudam.
+- **Antes do código, se autorizado:** registrar aqui os arquivos e os testes do item 10. O modelo do KI-04 (o inicial, integrado em `3c869be`, e a extensão, depois de revisada e integrada) só é importado e nunca é alterado pela CL-06; seus arquivos são do Kiro. `ports.py`, `model.py`, `identity.py`, `rules.py`, `usecases.py` e os fakes não mudam.
 - **Aceite:** os critérios da §8.1.
