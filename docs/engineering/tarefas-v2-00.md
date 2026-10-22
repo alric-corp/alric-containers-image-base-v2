@@ -26,6 +26,7 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CL-05A | Claude | PARCIAL: contrato consolidado; o I1 tem escopo próprio, e o contrato completo depende do §6–§8 | CO-02 |
 | CL-05B | Claude | INTEGRADA: I1 revisado e aprovado tecnicamente no escopo local simulado (`aba2095`); sem conformidade AWS nem autorização de operação; o próximo incremento não está autorizado | CO-02, CL-05A |
 | G2 | Claude | INTEGRADA: G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`): leitura de evidências e classificação da reconciliação DEV ([`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)), sobre portas em memória; G2.2A aceito tecnicamente no mesmo escopo (`099a858`): gravação do evento terminal ausente pelo `repair`, só offline; G2.2B aceito tecnicamente no mesmo escopo (`1a78298`): finalização dos estados com remoção de holds próprios elegíveis, só em DEV e offline; sem conformidade AWS nem autorização de operação; o resto do G2 não está autorizado | CL-05B |
+| CL-06 | Claude | BLOQUEADA: proposta PROPOSED do primeiro adapter S3, os cinco métodos de `TerminalReceipts` (§8.1 do [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)); implementação não autorizada | KI-04; D8a–D8j |
 
 ---
 
@@ -334,3 +335,11 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
       - a prioridade diagnóstica de uma unidade depois de uma parada continua pendente e não é aprovada em geral por este encerramento.
 - **Fora do G2.1:** gravação de evento, liberação de holds, criação de recibo pela reconciliação, admissão do `ExecutePromotion`, HOM, recovery, adapters reais, layout de chaves, IAM, retenção, versionamento e infraestrutura.
 - **Fora do G2:** o sucesso de um `resume` manual sobre os holds de uma operação `PROMOTED` incompleta continua em aberto, em questão separada.
+
+## CL-06 — Primeiro adapter S3 de `TerminalReceipts` (V2-02)
+
+- **Responsável:** Claude. **Documento:** [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md) §8.1, que detalha a D8.
+- **Situação:** BLOQUEADA. A proposta é PROPOSED, de 2026-10-22, sobre `aff58e4`, e só documental: nenhum código, dependência ou acesso à AWS. Depende das decisões D8a a D8j do documento e do modelo S3 do KI-04, que o Kiro implementa na própria worktree. Nenhum caminho proposto fica aprovado para produção.
+- **Escopo proposto:** os cinco métodos de `TerminalReceipts` (`create`, `read`, `history`, `record` e `evidence`), juntos, sobre um transporte injetado. Ficam fora as outras portas, o transporte real, a infraestrutura, o G1, a D5, o `resume`, o HOM operacional e o cutover.
+- **Antes do código, se autorizado:** registrar aqui os arquivos e os testes. A previsão é código novo em `src/distroless_factory/adapters/`, com entrada própria em `tests/architecture`, e testes em `tests/unit/adapters/`. O modelo do KI-04 só é importado, nunca alterado. `ports.py`, `model.py`, `identity.py`, `rules.py`, `usecases.py` e os fakes não mudam.
+- **Aceite:** os critérios da §8.1.
