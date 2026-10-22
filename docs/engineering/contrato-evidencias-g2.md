@@ -430,39 +430,108 @@ Registradas com o owner em 2026-10-20. A proposta de 2026-10-19 está no histór
 - **D5. Pendente.** Classe de uma operação legitimamente superada. O G2.1 preserva a classe do I1, protege o estado mais novo e nunca declara `COMPLETE` nesse caso.
 - **D6. Decidida (2026-10-20 e 2026-10-21).** D6a, gravar o evento terminal ausente: autorizada como G2.2A (§5.1), só offline. D6b, liberar holds: autorizada como G2.2B (§5.2), só em DEV, offline, sobre portas simuladas e para holds próprios elegíveis.
 - **D7. Não autorizada.** Qualquer mudança na admissão do `ExecutePromotion`, inclusive recusar um `op_id` que já tenha evidência sem hold nem recibo.
-- **D8. Pendente; proposta do primeiro adapter na §8.1 (PROPOSED, 2026-10-22).** Layout de chaves na AWS, versionamento, retenção, proibição de apagar evidência, permissões e IAM. São requisitos ainda não demonstrados (§3), não garantias provadas pelo fake. Decidem: V2-02 e KI-04, com o owner.
+- **D8. Pendente; especificação offline do primeiro adapter na §8.1 (PROPOSED, consolidada em 2026-10-22).** Layout de chaves na AWS, versionamento, retenção, proibição de apagar evidência, permissões e IAM. São requisitos ainda não demonstrados (§3), não garantias provadas pelo fake. Em 2026-10-22 o owner aprovou a direção de D8a a D8e para a especificação offline; D8f depende do KI-04, e D8g a D8j ficam para a infraestrutura e o transporte real. Decidem: V2-02 e KI-04, com o owner.
 
-### 8.1 D8: primeiro adapter S3 de `TerminalReceipts` [P, PROPOSED, 2026-10-22]
+### 8.1 D8: primeiro adapter S3 de `TerminalReceipts` [P, PROPOSED, consolidada offline em 2026-10-22]
 
-**Estado:** PROPOSED. É uma proposta contratual: nada foi implementado, nenhuma dependência foi acrescentada e a AWS não foi acessada. Nenhum caminho daqui fica aprovado para produção, nem pelas decisões que podem ser tomadas offline. Portas, modelos, regras, casos de uso e as seções aceitas deste documento não mudam, e os requisitos do §3 continuam valendo. O modelo S3 é o do KI-04, que o Kiro implementa na própria worktree; esta proposta só diz o que o adapter precisaria exercitar nele.
+**Estado:** PROPOSED e sem implementação autorizada. A proposta é de `8d06689`; em 2026-10-22 o owner aprovou a direção de D8a a D8e para a especificação offline, consolidada aqui. D8f depende do parecer do Codex sobre o KI-04 e de uma enumeração de versões no modelo (item 8). D8g a D8j ficam adiadas (item 9). Nada foi implementado, nenhuma dependência foi acrescentada e a AWS não foi acessada. Nenhum caminho daqui fica aprovado para produção. Portas, modelos, regras, casos de uso, fakes e as seções aceitas deste documento não mudam, e os requisitos do §3 continuam valendo.
 
 **Fora:** G1 (exclusão de escritores, lease e fencing), D5, `resume`, HOM operacional e cutover. Não há transação entre recibos, evidências e estados: são objetos e chamadas separados, na ordem dos casos de uso, e uma interrupção entre eles continua com a reconciliação (§5).
 
-**1. Primeira fatia [D8a].** Os cinco métodos de `TerminalReceipts`, entregues juntos, e nenhuma outra porta:
-- a porta é um `Protocol` só, e os casos de uso sempre a compõem inteira (`LifecyclePorts`). Uma implementação parcial teria de terminar as chamadas que faltam fora das quatro formas do `ports.py`;
-- `create` e `read` usam a mesma chave e a mesma leitura depois de um 412; `record` e `evidence`, a chave do evento; `history` e `evidence`, a mesma enumeração e a mesma validação. A reconciliação cruza `read`, `history` e `evidence` (§4.3);
+**1. Fatia e transporte [D8a].** Os cinco métodos de `TerminalReceipts` (`create`, `read`, `history`, `record` e `evidence`), entregues juntos, e nenhuma outra porta:
+- a porta é um `Protocol` só, e os casos de uso sempre a compõem inteira (`LifecyclePorts`); uma implementação parcial teria de terminar as chamadas que faltam fora das quatro formas do `ports.py`;
+- `create` e `record` seguem o mesmo procedimento (item 5); `read`, `history` e `evidence`, a mesma enumeração e a mesma validação (item 4);
 - `UnitStates` (mutável e sem CAS, G1), `ReleaseRecords`, `ImageRegistry` e as demais portas ficam fora.
 
-Forma: um adapter sem I/O próprio, sobre um transporte injetado com três operações: escrita condicional com `If-None-Match: *`, leitura por `versionId` e uma página de listagem de versões. O transporte é interface interna do adapter, não porta do lifecycle. A fatia não traz SDK, CLI nem rede; o transporte real é a D8j. O adapter ganha uma entrada própria em `tests/architecture`, revisada pelo integrador, e o domínio nunca o importa.
+O adapter não usa SDK, rede, credencial nem nome de bucket, mas grava e lê: cada método faz operações de armazenamento por um transporte injetado.
 
-**2. Serialização [D8b].** Um documento JSON por registro, sem mudar os modelos:
-
-| Campo | Gravado como | Lido por |
+| Método | Escritas | Leituras |
 | --- | --- | --- |
-| `unit`, `op_id` | `str` da identidade | `UnitId.parse`, `OperationId.parse` |
-| `environment`, `status`, `kind`, `failed_phase` | valor do enum; `failed_phase` ausente é `null` | o enum |
-| `release` | `{"producer": {"repository", "repository_id", "owner_id"}, "release_id"}` | `ProducerIdentity`, `ReleaseId.parse`, `ReleaseRef` |
-| `completed_at`, `recorded_at` | instante em UTC, `AAAA-MM-DDTHH:MM:SS.ffffffZ` | `datetime` com `timezone.utc` |
-| `digests` | pares `[artefato, digest]`, na ordem dos membros | tupla de tuplas |
-| `detail` | texto | texto |
+| `create`, `record` | no máximo uma, condicional | até duas enumerações da chave e uma leitura por versão |
+| `read` | nenhuma | uma enumeração da chave e até uma leitura por versão |
+| `history`, `evidence` | nenhuma | uma enumeração do prefixo e uma leitura por versão de cada chave |
 
-- Mais dois campos: `record` (`terminal-receipt` ou `derived-evidence`) e `schema_version` (1). Nada derivado é gravado: `TerminalReceipt.evidence` é recalculado.
-- Bytes canônicos: chaves ordenadas, separadores `,` e `:`, só ASCII (escapes `\u` para o resto), sem `NaN` e sem espaço nem quebra de linha no fim. Qualquer `str` do modelo faz ida e volta.
-- Instantes iguais em fusos diferentes já são iguais no modelo (`datetime` compara o instante) e passam a ter os mesmos bytes. O fuso de origem não é guardado; nenhuma regra o usa.
-- Na leitura: ASCII estrito; nenhuma chave JSON repetida (o `json` padrão guardaria a última em silêncio); exatamente os campos do esquema; `schema_version` conhecido; construção pelo próprio modelo; reserialização igual aos bytes lidos; identidade igual à da chave. Qualquer falha, inclusive `ValueError` ou `IdentityError` do modelo, é `RecordIntegrityError`.
-- Conteúdo igual é byte canônico igual, o que equivale à igualdade do modelo.
+Nenhum método apaga, grava sem condição, copia, grava metadados ou repete uma operação. O transporte é interface interna do adapter, não porta do lifecycle (nomes indicativos):
 
-**3. Chaves [D8c].** Relativas a uma raiz configurada por ambiente (bucket e prefixo, D8g):
+```python
+class ReceiptTransport(Protocol):
+    """Storage operations on logical keys (``v2/...``); one request per call, never retried."""
+
+    def put_if_absent(self, key: str, body: bytes) -> str | None:
+        """PutObject with ``If-None-Match: *``; the version id the store returned, if any."""
+
+    def list_versions(self, prefix: str, key_marker: str | None,
+                      version_marker: str | None) -> VersionPage:
+        """One ListObjectVersions page under ``prefix``: versions and delete markers."""
+
+    def get_version(self, key: str, version_id: str) -> bytes:
+        """GetObject of exactly ``version_id``."""
+
+# VersionEntry(key: str, version_id: str, delete_marker: bool)
+# VersionPage(entries: tuple[VersionEntry, ...], truncated: bool,
+#             next_key_marker: str | None, next_version_marker: str | None)
+# StorageError(status: int, code: str, message: str): an answer of the store.
+# ResponseLost: the request may have reached the store, and no answer came back.
+```
+
+- **Adapter:** chaves (item 3), serialização e validação (item 2), política de versões (item 4), procedimento create-once (item 5), tradução para as quatro formas da porta, com a mensagem do item 6, e ordem determinística. Nunca repete nem apaga.
+- **Transporte:** uma requisição por chamada, sem nova tentativa nesta fatia; resolve a chave lógica no local físico (D8g) e devolve chaves lógicas; entrega cada página como o armazenamento respondeu, sem filtrar, juntar nem reordenar; levanta `StorageError` com o status e o código originais, ou `ResponseLost`. Não interpreta registros, não tem operação de exclusão e não guarda cópia nem cache de registros.
+
+**2. Serialização [D8b].** Um documento JSON fechado, determinístico e versionado por registro, sem mudar os modelos:
+
+| Campo | JSON | Valor |
+| --- | --- | --- |
+| `record` | texto | `terminal-receipt` ou `derived-evidence`, conforme o espaço da chave |
+| `schema_version` | inteiro | `1` |
+| `unit`, `op_id` | texto | `str` da identidade; lidos por `UnitId.parse` e `OperationId.parse` |
+| `environment`, `status`, `kind`, `failed_phase` | texto; `null` só em `failed_phase` | valor do enum |
+| `release` | objeto | `{"producer": {"owner_id", "repository", "repository_id"}, "release_id"}`; lido por `ProducerIdentity`, `ReleaseId.parse` e `ReleaseRef` |
+| `completed_at`, `recorded_at` | texto | instante em UTC, `AAAA-MM-DDTHH:MM:SS.ffffffZ` |
+| `digests` | lista de pares `[artefato, digest]` | na ordem dos membros; `[]` em `FAILED` |
+| `detail` | texto | `""` em `PROMOTED` |
+
+O recibo tem `record`, `schema_version` e os nove campos de `TerminalReceipt`, e nada mais; o evento, `record`, `schema_version` e os seis campos de `DerivedEvidence`.
+
+- **Codificação:** bytes ASCII, sem BOM e sem espaço nem quebra de linha fora dos textos, inclusive no fim.
+- **Ordem e separadores:** as chaves de cada objeto, em qualquer nível, em ordem crescente de código; listas na ordem do modelo; separadores `,` e `:`, sem espaço.
+- **Textos:** escapes `\"`, `\\`, `\b`, `\f`, `\n`, `\r` e `\t`; qualquer outro caractere fora de U+0020–U+007E vira `\uXXXX` em hexadecimal minúsculo, com par substituto acima de U+FFFF; `/` não é escapado. Qualquer `str` do modelo faz ida e volta.
+- **Inteiros** (`schema_version`, `repository_id` e `owner_id`, os únicos números): decimais, sem sinal, fração, expoente nem zero à esquerda. Booleano não é inteiro.
+- **Instantes:** convertidos para UTC, o que preserva o instante e o microssegundo, a precisão do `datetime`: sempre seis casas, `Z` e ano com quatro dígitos. O deslocamento de origem não é guardado; a igualdade do modelo é pelo instante, e nenhuma regra usa o deslocamento. Um `datetime` sem fuso não chega ao adapter, porque o modelo o recusa. Um instante cujo UTC sai dos anos 0001 a 9999 não é gravável: o adapter o recusa com `ValueError` antes de qualquer operação de armazenamento. É erro do chamador, não resultado de armazenamento, e fica fora das quatro formas da porta.
+- **Campos:** todos obrigatórios, inclusive os de valor vazio (`failed_phase: null`, `digests: []`, `detail: ""`), e nenhum a mais. Nada derivado é gravado: `TerminalReceipt.evidence` é recalculado.
+- **Versão:** só `schema_version` 1 é lida. Outro valor é `RecordIntegrityError`, nunca leitura aproximada; uma versão nova é decisão nova.
+- **Leitura estrita**, sem normalizar nada para parecer válido. É `RecordIntegrityError`:
+  - byte fora do ASCII, BOM, JSON inválido ou espaço fora dos textos;
+  - nome de propriedade repetido em qualquer objeto (o `json` padrão guardaria o último em silêncio);
+  - `NaN`, `Infinity` ou `-Infinity` (o `json` padrão os aceita);
+  - campo ausente ou a mais, ou tipo JSON diferente do da tabela;
+  - valor fora do vocabulário (`dev` não é `DEV`) ou identidade que não se reconstrói com a mesma grafia;
+  - instante fora do formato: sem `Z`, com deslocamento (`+00:00`), com outra precisão ou com data inexistente. Nunca é presumido UTC;
+  - invariante do modelo violada, inclusive `ValueError` ou `IdentityError` do construtor;
+  - reserialização diferente dos bytes lidos, ou identidade diferente da chave (item 3).
+- **Preservação:** para todo registro válido, ler o que foi gravado devolve um registro igual ao original, campo a campo; a única mudança de representação é o instante em UTC. Bytes iguais equivalem a registros iguais no modelo.
+- **Sem padrão formal:** não se declara conformidade com nenhum padrão de canonicalização, como o RFC 8785. A forma é da Factory e fica fixada pelos vetores. Hoje ela coincide com `json.dumps(..., sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)` do Python; se divergirem, valem os vetores.
+
+**Vetores.** Bytes exatos, sem quebra de linha final, com o produtor sintético dos testes (`factory/v2`, 101, 10). V1 é o recibo `PROMOTED` de `go1-26` em DEV, com `completed_at` 2026-10-19 12:00:00.123456 UTC (504 bytes, SHA-256 `d2fd23840107c32d7612e2cab7faaca8ad2989dcf41074014e0f29a46b7a06e9`):
+
+```text
+{"completed_at":"2026-10-19T12:00:00.123456Z","detail":"","digests":[["go1-26","sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],["go1-26-dev","sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]],"environment":"DEV","failed_phase":null,"op_id":"op-promote-r200-a1","record":"terminal-receipt","release":{"producer":{"owner_id":10,"repository":"factory/v2","repository_id":101},"release_id":"r100-a1"},"schema_version":1,"status":"PROMOTED","unit":"go1-26"}
+```
+
+V2 é o recibo `FAILED` em `READ_BACK` de `python3-13`, com `completed_at` 2026-10-19 09:30 em −03:00, gravado em UTC, e `detail` fora do ASCII (378 bytes, SHA-256 `8025d70f7b8d1cb41fbf24b51455e9fdfca216d60905edd81ff9e68a451240d9`):
+
+```text
+{"completed_at":"2026-10-19T12:30:00.000000Z","detail":"digest lido ap\u00f3s a escrita difere","digests":[],"environment":"DEV","failed_phase":"READ_BACK","op_id":"op-promote-r200-a1","record":"terminal-receipt","release":{"producer":{"owner_id":10,"repository":"factory/v2","repository_id":101},"release_id":"r100-a1"},"schema_version":1,"status":"FAILED","unit":"python3-13"}
+```
+
+V3 é o evento `COMPLETED` de V1, com `recorded_at` igual a `completed_at` (284 bytes, SHA-256 `bb0a4ebc471cafe8bc467845c4ac3ca06ccb646b322d6c18229d9f69ccf24757`):
+
+```text
+{"environment":"DEV","kind":"COMPLETED","op_id":"op-promote-r200-a1","record":"derived-evidence","recorded_at":"2026-10-19T12:00:00.123456Z","release":{"producer":{"owner_id":10,"repository":"factory/v2","repository_id":101},"release_id":"r100-a1"},"schema_version":1,"unit":"go1-26"}
+```
+
+O instante de V1 em outro deslocamento produz os mesmos bytes de V1.
+
+**3. Chaves [D8c].** Layout lógico offline proposto, não aprovado para implantação:
 
 ```text
 v2/<ENV>/receipts/<unit>/<op_id>.json
@@ -471,112 +540,166 @@ v2/<ENV>/evidence/<unit>/<op_id>/<KIND>.json
 
 Por exemplo, `v2/DEV/receipts/go1-26/op-promote-r200-a1.json` e `v2/DEV/evidence/go1-26/op-promote-r200-a1/COMPLETED.json`.
 
-- A chave é exatamente a identidade create-once do domínio: (ambiente, unidade, operação) para o recibo e, para o evento, também o tipo (§2.2). Uma dimensão a mais daria duas chaves à mesma identidade; uma a menos fundiria identidades distintas.
-- Cada segmento é o `str` canônico da identidade e só vale quando reconstruído igual. Outra grafia sob esses prefixos (`completed.json`, `op-promote-r0200-a1.json`, subpasta, chave terminada em `/`) é registro que o tipo não representa: `RecordIntegrityError`, nunca ignorado.
-- Produtor e release ficam no conteúdo, não na chave: `read`, `history` e `evidence` não os recebem, e o `op_id` fixa uma release. Uma release diferente sob a chave é a contradição que a aplicação precisa ver (§2.2). Uma família indexada por release, fora desta fatia, levaria na chave o `repository_id` do produtor e o `release_id`, que só é único por produtor.
-- O ambiente vem primeiro, para que local, política e IAM se recortem por ambiente (`v2/HOM/*`). A operação vem depois da unidade, porque `history` é por unidade. A admissão do `ExecutePromotion`, que procura um `op_id` em todos os ambientes e unidades, faz leituras exatas sobre as 9 unidades canônicas.
-- Recusados: operação antes da unidade, que faria `history` varrer todas as operações; release ou produtor na chave, que impediriam `read` e `history` sem varredura; um índice mutável por unidade, que deixaria de ser create-once e poderia divergir dos registros, porque não há transação entre os dois.
-- Todo prefixo listado termina em `/`: `go1-26/` não alcança outra unidade, e `…-a1/` não alcança `…-a10/`.
+- **Identidade:** a chave é exatamente a identidade create-once do domínio: (ambiente, unidade, operação) para o recibo e, para o evento, também o tipo (§2.2). Uma dimensão a mais daria duas chaves à mesma identidade; uma a menos fundiria identidades distintas.
+- **Grafia canônica:** `<ENV>` é o valor de `Environment` (`DEV`, `HOM`); `<unit>`, o `str` de `UnitId`; `<op_id>`, o `str` de `OperationId`, sem zero à esquerda; `<KIND>`, o valor de `EvidenceKind`. Um segmento só vale se a identidade reconstruída a partir dele tiver a mesma grafia. Outra grafia (`completed.json`, `op-promote-r0200-a1.json`, subpasta, chave terminada em `/`) é `RecordIntegrityError`, nunca ignorada.
+- **Limites dos prefixos:** `history` enumera `v2/<ENV>/receipts/<unit>/` e `evidence`, `v2/<ENV>/evidence/<unit>/<op_id>/`, sempre com `/` no fim e sem delimitador, para que nada abaixo deles fique fora da enumeração. `…-a1/` não alcança `…-a10/`.
+- **Chave exata:** `read`, `create` e `record` enumeram com a chave completa como prefixo. Nenhuma chave válida prolonga outra, então qualquer outra chave devolvida (`….json.bak`) está fora do layout e é `RecordIntegrityError`, como seria no `history`.
+- **Chave × conteúdo:** ambiente, unidade e `op_id` do registro, e o tipo do evento, iguais aos da chave; `record` igual ao espaço (`receipts/` ou `evidence/`). Diferença é `RecordIntegrityError`.
+- **Produtor e release:** ficam no conteúdo, validados pelo esquema e pelos construtores do modelo. `read`, `history` e `evidence` não os recebem, e o `op_id` fixa uma release. O adapter não os compara com valor esperado nem filtra por eles: o registro válido de outro produtor ou de outra release é devolvido, e a contradição é da aplicação (§2.2, §2.4).
+- **Sem nome de bucket:** o adapter só conhece chaves lógicas que começam com `v2/`. O transporte resolve conta, região, bucket e prefixo de base (D8g) e devolve chaves lógicas. O adapter é o mesmo com um bucket por ambiente ou com um compartilhado, e os testes usam um bucket do modelo para os dois ambientes.
+- **Sem proteção herdada:** o layout não herda nenhuma proteção da V1. A política `ImmutableReleaseRecords` ([inventário](inventario-contratos-v1.md) §2) cobre `releases/*`, `promoted/*` e `events/*`, não `v2/*`. Até a D8h, o create-once vem só da escrita condicional e das verificações do adapter, e nada impede apagar ou recriar.
+- **Recusados:** operação antes da unidade, que faria `history` varrer todas as operações; release ou produtor na chave, que impediriam `read` e `history` sem varredura; um índice mutável por unidade, que deixaria de ser create-once e poderia divergir dos registros, porque não há transação entre os dois.
+- A admissão do `ExecutePromotion`, que procura um `op_id` em todos os ambientes e unidades, faz leituras exatas nas 9 unidades canônicas de cada ambiente.
 
 | Método | Chave ou prefixo | Operações de armazenamento |
 | --- | --- | --- |
-| `create(receipt)` | chave do recibo | `PutObject` com `If-None-Match: *`; depois de um 412, a leitura validada da chave e a comparação dos bytes (item 5) |
-| `read(env, unit, op_id)` | chave do recibo | `ListObjectVersions` com a chave como prefixo, só a chave exata; com uma versão, `GetObject` por `versionId` |
-| `history(env, unit)` | `v2/<ENV>/receipts/<unit>/` | `ListObjectVersions` até o fim; `GetObject` por `versionId` de cada chave |
+| `create(receipt)` | chave do recibo | enumeração; se vazia, `PutObject` com `If-None-Match: *` e nova enumeração; `GetObject` por `versionId` (item 5) |
+| `read(env, unit, op_id)` | chave do recibo | enumeração; com uma versão, `GetObject` por `versionId` |
+| `history(env, unit)` | `v2/<ENV>/receipts/<unit>/` | enumeração até o fim; `GetObject` por `versionId` de cada chave |
 | `record(evidence)` | chave do evento | como `create` |
 | `evidence(env, unit, op_id)` | `v2/<ENV>/evidence/<unit>/<op_id>/` | como `history`; resultado na ordem de `EvidenceKind` |
 
-**4. D8: offline e infraestrutura.** Podem ser decididos offline, nesta proposta, D8a a D8f: fatia, serialização, chaves, leitura, create-once e como os testes exercitam a listagem de versões. Dependem de infraestrutura ou de implantação futura:
-- **D8g, local:** buckets próprios da V2 por ambiente, no modo paralelo isolado, ou o prefixo `v2/` nos buckets da V1, cuja infraestrutura a construção inicial não altera; conta, região e nome;
-- **D8h, imutabilidade no servidor:** política que recusa `PutObject` sem `If-None-Match` e qualquer exclusão sob `v2/*`; versionamento `Enabled` verificado; Object Lock e retenção; ciclo de vida sem expiração de versões; criptografia;
-- **D8i, acesso:** uma identidade de execução da V2, que hoje nenhuma role aceita (T8 do [inventário](inventario-contratos-v1.md)); `s3:PutObject`, `s3:GetObjectVersion` e `s3:ListBucketVersions` restritos aos prefixos; leitura do outro ambiente, que a admissão do `ExecutePromotion` faz em todos os ambientes;
-- **D8j, transporte real:** SDK, CLI da AWS como na V1 ou outro. É dependência nova e decisão registrada, com tentativas, timeouts e tamanho de página;
-- **validação hospedada** das premissas não verificadas: PUT condicional sobre marcador de exclusão (KI-03 §2), o 409 real (KI-03 §1) e a paginação real de `ListObjectVersions`.
+**4. Leitura por versões [D8d].** Enumeração é `ListObjectVersions` sobre a chave ou o prefixo:
+- **Até o fim:** página a página, por `NextKeyMarker` e `NextVersionIdMarker`, até uma página sem truncamento. É `Indeterminate`, nunca resposta parcial (KI-03 §7): erro numa página; página truncada sem marcador; par de marcadores que não avança; entrada fora do prefixo pedido. A mesma entrada (chave e `versionId`) repetida conta uma vez (§2.3).
+- **Política da Factory:** por chave, exatamente uma versão de `versionId` não nulo e nenhum marcador de exclusão. É uma regra da Factory, mais estrita que o S3, que admite várias versões e marcadores por chave e versões `null` em bucket sem versionamento ou suspenso. Sem escolher a corrente nem filtrar, é `RecordIntegrityError`: mais de uma versão, mesmo com conteúdo igual; um marcador, corrente ou não; uma versão `null` (KI-03 §5).
+- **Conteúdo:** só por `GetObject` com o `versionId` enumerado, nunca a corrente sem `versionId`. Uma versão enumerada que a leitura não encontra (404 `NoSuchVersion` ou `NoSuchKey`) ou que é marcador (405) é `RecordIntegrityError`: o registro foi visto e sumiu.
+- **Ausência** (`None` ou `()`) só depois de uma enumeração completa sem nenhuma entrada sob a chave ou o prefixo.
+- **O que a enumeração comprova:** as versões e os marcadores que o armazenamento mostrou em cada página, no momento em que a serviu, e que a política vale para o que foi mostrado.
+- **O que não comprova:**
+  - que uma versão nunca existiu: uma versão apagada permanentemente, por `versionId` ou por ciclo de vida, sai da listagem sem rastro e não é recuperada por ela (§3, D8h);
+  - um snapshot: cada página é uma requisição, e uma escrita entre páginas pode aparecer ou não;
+  - que o histórico continue igual depois da chamada, nem quem gravou ou quando.
+- **Sem filtro:** todo registro válido é devolvido, de qualquer produtor, release ou tipo, mesmo contradizendo o recibo (§2.2, §4.1). Um tipo fora de `EvidenceKind` é `RecordIntegrityError`, nunca descartado.
+- **Ordem do julgamento:** a enumeração termina antes de qualquer julgamento. Depois, todas as chaves são julgadas pela política, em ordem de chave, e só então lidas, na mesma ordem. A primeira falha encerra a chamada com o próprio resultado, e nenhuma tupla parcial é devolvida.
+- **Ordem do resultado:** a porta não promete ordem para `history`, e as regras e os casos de uso não dependem dela; o adapter ordena pela chave. `evidence` segue a ordem de `EvidenceKind`, como a porta exige.
+- **Sem atributo privado:** a enumeração usa só operações públicas do transporte e, nos testes, do modelo (item 8).
 
-**5. Create-once [D8e].**
+**5. Create-once [D8e].** `create` e `record`, para a chave do registro:
+1. **Inspeção prévia:** enumeração completa da chave. Histórico fora da política (marcador, mais de uma versão, versão `null`, outra chave) é `RecordIntegrityError`, sem gravar. Uma versão válida vai para a comparação (passo 4), sem gravar. Falha da enumeração tem o resultado da matriz (item 6), sem gravar. Só a enumeração vazia segue para o passo 2.
+2. **Escrita:** um `PutObject` com `If-None-Match: *` e os bytes do item 2. Aceita, vai para o passo 3; com 412, para o passo 4. Qualquer outra resposta tem o resultado da matriz, sem leitura.
+3. **Verificação:** enumeração completa da chave e leitura por `versionId`. `CREATED` só com exatamente uma versão, não nula, sem marcador, com o `versionId` devolvido pela escrita e os bytes gravados. Qualquer outra situação, inclusive a enumeração vazia (a versão gravada sumiu), é `RecordIntegrityError`. Enumeração ou leitura que não conclui, inclusive com 403, é `Indeterminate`. Nos dois casos, a mensagem diz que a escrita foi aceita e traz o `versionId`.
+4. **Comparação:** enumeração completa da chave (nova, depois do 412) e leitura por `versionId`. Uma versão válida com os mesmos bytes é `ALREADY_PRESENT`; com outros bytes, `RecordConflict`. Conteúdo inválido ou ligado a outra chave, ou histórico fora da política, é `RecordIntegrityError`. Depois do 412, a enumeração completa e vazia também é `RecordIntegrityError`: o armazenamento afirmou uma versão viva que não aparece, e a Factory não aceita isso como ausência nem como presença.
 
-| `PutObject` condicional | Leitura e comparação depois do 412 | Resultado |
+- **A inspeção não elimina a corrida** entre verificar e gravar; só evita gravar sobre um histórico que já se vê inválido. O create-once entre escritores vem do `If-None-Match`. Um marcador ou uma versão criados entre a inspeção e a escrita aparecem na verificação ou na comparação, e uma exclusão permanente nesse intervalo continua invisível (item 4).
+- **Marcador corrente:** o KI-04 (`cd3664f`, em revisão) registra como documentado que o PUT condicional sobre um marcador corrente tem sucesso. A especificação não depende disso: a inspeção recusa o marcador antes de gravar, e a verificação recusa o resultado se ele aparecer depois.
+- **Sem compensação:** o adapter nunca apaga, desfaz nem sobrescreve. Uma verificação posterior impede aceitar o registro como válido, mas não diz que a escrita não aconteceu: o objeto gravado fica onde está, e o caso de uso trata o erro.
+- **Sem tentativa escondida:** uma requisição por passo. O 412 nunca autoriza `ALREADY_PRESENT` sozinho, e o adapter não usa `versionId` que acompanhe o erro (o 412 do modelo traz um na mensagem). Depois de `Indeterminate` ou `AccessDenied` no `create`, o `ExecutePromotion` segue a sequência aceita: relê e só cria de novo com ausência confirmada (A2-08, A2-09).
+- **Exclusão e recriação:** impedi-las depende de controles externos ainda não implementados (D8h).
+
+| Resultado | Sobre a escrita | Sobre o conteúdo | Sobre o histórico |
+| --- | --- | --- | --- |
+| `CREATED` | esta chamada fez uma escrita condicional, aceita, que devolveu um `versionId` não nulo | a versão desse `versionId`, lida de volta, tem exatamente os bytes do registro | na enumeração completa depois da escrita, a chave só tinha essa versão, sem marcador |
+| `ALREADY_PRESENT` | esta chamada não gravou: a inspeção achou a versão, ou a escrita recebeu 412. Não diz quem gravou nem quando; pode ter sido uma tentativa anterior da mesma operação, cuja resposta se perdeu (§5.1) | a única versão tem exatamente os bytes do registro | na enumeração completa desta chamada, a chave só tinha essa versão, sem marcador |
+
+Nenhum dos dois afirma que nenhuma versão foi apagada antes, que o histórico continuará assim, nem atomicidade com outro registro. Um `PutObject` aceito não basta para `CREATED`.
+
+**6. Matriz de erros.** Status e código são os da resposta do armazenamento.
+
+| Operação | Condição | Resultado da porta |
 | --- | --- | --- |
-| 200 | — | `CREATED` |
-| 412, falha de precondição | uma versão válida, bytes iguais | `ALREADY_PRESENT` |
-| 412 | uma versão válida, bytes diferentes | `RecordConflict` |
-| 412 | registro inválido, ligado a outra chave, duplicado ou apagado | `RecordIntegrityError` |
-| 412 | 403 | `AccessDenied` |
-| 412 | leitura que não conclui, ou nenhuma versão visível | `Indeterminate` |
-| 409 `ConditionalRequestConflict`, depois das tentativas do transporte | — | `Indeterminate` |
-| 403 | — | `AccessDenied` |
-| timeout, resposta perdida, 5xx ou throttling, depois das tentativas | — | `Indeterminate` |
-| outro 4xx | — | `Indeterminate`, com o status no detalhe |
+| enumeração em `read`, `history`, `evidence` ou na inspeção prévia | completa e vazia | ausência confirmada (`None`, `()`); na inspeção, segue para a escrita |
+| enumeração depois de escrita aceita ou de 412 | completa e vazia | `RecordIntegrityError` |
+| enumeração | versão a mais, marcador, versão `null` ou chave fora do layout | `RecordIntegrityError` |
+| enumeração | página truncada sem marcador, marcador que não avança, entrada fora do prefixo | `Indeterminate` |
+| leitura por versão | 404 `NoSuchVersion` ou `NoSuchKey`; 405 | `RecordIntegrityError`: a versão enumerada sumiu ou é marcador |
+| leitura por versão | bytes inválidos ou ligados a outra chave | `RecordIntegrityError` |
+| escrita condicional | 412 `PreconditionFailed` | precondição recusada: comparação (item 5), nunca resultado sozinho |
+| comparação | versão válida com os mesmos bytes / com outros bytes | `ALREADY_PRESENT` / `RecordConflict` |
+| escrita condicional | 409 (`ConditionalRequestConflict`, `OperationAborted`) | `Indeterminate`, sem leitura: a escrita não foi aplicada, e o resultado da operação concorrente é desconhecido |
+| qualquer | 403, de qualquer código | `AccessDenied`, nunca ausência; depois de escrita aceita, `Indeterminate` |
+| qualquer | 404 `NoSuchBucket` | `Indeterminate`: o local não existe, o que não é ausência de registro |
+| qualquer | 5xx, inclusive 503 `SlowDown`; timeout; `ResponseLost` | `Indeterminate`; numa escrita, o efeito pode ter ocorrido, e o adapter não relê para descobrir |
+| qualquer | outro 4xx, ou 3xx | `Indeterminate`, sem nova tentativa; decisão aberta (item 11) |
 
-- Um 412 sozinho não é conflito: só a comparação separa igualdade, divergência e registro inválido.
-- O adapter nunca reescreve. As tentativas do mesmo PUT condicional, com os mesmos bytes, são do transporte e não sobrescrevem. Depois de uma resposta perdida, um 412 com bytes iguais é `ALREADY_PRESENT`: a porta reconhece conteúdo idêntico e não afirma tê-lo criado (§5.1). `CREATED` só vem de um 200 da própria chamada.
-- A sequência do `ExecutePromotion` não muda: depois de `Indeterminate` ou `AccessDenied` no `create`, ela relê e só cria de novo com ausência confirmada (A2-08, A2-09).
-
-**6. Leitura de evidência e de histórico [D8d].**
-- Toda leitura enumera versões, não só a corrente, porque o §2.3 exige ver duas versões sob uma chave e o §3, um registro apagado. A leitura por `versionId` fixa o conteúdo listado.
-- A enumeração segue `IsTruncated`, `NextKeyMarker` e `NextVersionIdMarker` até o fim. Erro numa página, marcador ausente com `IsTruncated`, marcador repetido sem avanço ou limite configurado excedido: `Indeterminate`, nunca resposta parcial (KI-03 §7). A mesma entrada repetida conta uma vez (§2.3).
-- Por chave, uma versão sem marcador de exclusão é o registro. É `RecordIntegrityError`:
-  - mais de uma versão, mesmo com conteúdo igual;
-  - um marcador de exclusão, corrente ou não;
-  - uma versão `null` (KI-03 §5);
-  - uma versão listada que a leitura não encontra (404 ou 405).
-
-  Um apagamento permanente de todas as versões e marcadores continua invisível (§3).
-- Ausência (`None` ou `()`) só depois de uma enumeração que concluiu. Sem `s3:ListBucketVersions`, a listagem responde 403, e o resultado é `AccessDenied`, nunca ausência (KI-03 §3).
-- Todo registro válido sob a chave é devolvido, de qualquer produtor, release ou tipo, mesmo contradizendo o recibo. O adapter não compara com o recibo nem filtra (§2.2, §4.1). Um tipo fora de `EvidenceKind` é `RecordIntegrityError`, nunca descartado.
-- A porta não promete ordem para `history`, e as regras e os casos de uso atuais não dependem dela. O adapter fixa uma ordem reproduzível: ação, run e attempt do `op_id`, numéricos.
-- A enumeração não é snapshot: um registro gravado depois dela não aparece, e nada promete atomicidade com recibo, histórico ou estados (§2.3, §3).
-- `history` custa uma leitura por recibo. Como cada versão é imutável e fixada, reaproveitar uma leitura por (chave, `versionId`) dentro de uma chamada é seguro; fica para depois, sem mudar a semântica.
+- **Relato:** toda mensagem de erro da porta traz o método, a operação de armazenamento, a chave ou o prefixo, o status e o código originais ou a condição do transporte, e se uma escrita foi aceita. A exceção do transporte vai em `__cause__`. Os casos de uso já levam a mensagem ao relatório (`_describe`).
+- **404 não é um fato só:** bucket inexistente é `Indeterminate`; chave ausente só se conclui por enumeração completa, nunca por um 404; versão enumerada que sumiu é `RecordIntegrityError`.
+- **Sem nova tentativa** no adapter nem no transporte desta fatia, em nenhuma condição. As tentativas do transporte real são da D8j: declaradas, visíveis no relatório e nunca para 412, 409, 403 ou outro 4xx.
+- **4xx não classificado:** a porta não tem forma para recusa permanente, e `Indeterminate` é a única que não afirma fato falso. A consequência fica explícita: no `create`, o A2-09 do caso de uso aceito relê e, com ausência confirmada, faz no máximo mais uma escrita condicional, protegida pelo `If-None-Match`; se ela também falhar, o relatório mostra o primeiro erro. Distinguir a recusa permanente exigiria mudar a porta, o que esta especificação não faz.
 
 **7. Compatibilidade com a V1.**
 - O adapter não grava, não lê e não reinterpreta os prefixos da V1 (`releases/`, `promoted/`, `events/`, `state/`). Os eventos da V1 em `events/r<run>-a<attempt>/` são de nível de manifesto e nunca contam como evidência v2. `promoted/<rid>.json` continua a autoridade do recovery v1, lida por `ReleaseRecords.v1_promotion`, fora da fatia.
 - Nenhum registro histórico é reescrito, e nenhuma migração é pressuposta.
-- No código da V1 em `87e59b4`, as listagens do release store usam só prefixos sob `releases/`, então um prefixo `v2/` não entraria nelas. A política `ImmutableReleaseRecords` da V1 ([inventário](inventario-contratos-v1.md) §2) não cobre `v2/*`: num bucket da V1, o create-once do lado do servidor dependeria de mudar a infraestrutura da V1 (D8g e D8h).
+- No código da V1 em `87e59b4`, as listagens do release store usam só prefixos sob `releases/`, então um prefixo `v2/` não entraria nelas. Num bucket da V1, o create-once do lado do servidor dependeria de mudar a infraestrutura da V1 (item 3, D8g e D8h).
 - O modo de operação (sombra, paralelo isolado, titular) não é decidido aqui. Em modo sombra, a V2 não grava recibos.
 
-**8. Testes.** Nenhum teste acessa rede nem AWS, e o modelo não comprova S3 (§3).
+**8. Modelo de teste [D8f].**
+- **Preferência:** o modelo do KI-04, revisado. Ele foi entregue em `cd3664f` (`tests/reference_s3/model.py`, na branch `v2-02/kiro-s3-reference-model`) e está em revisão pelo Codex, que verificará a compatibilidade da API pública com o transporte do item 1. Não está integrado nesta branch, e este item não substitui o parecer.
+- **API pública lida pelo integrador em `cd3664f`, sem integrar:**
+  - `put_object(..., if_none_match=True)` devolve o `versionId` e levanta 412 sobre versão corrente viva;
+  - `get_object(key, version_id)` responde 404 `NoSuchVersion` e 405;
+  - `delete_object` cria marcador, e `FakeBucket(versioning=...)` dá versões `null`;
+  - `list_permission=False` dá 403;
+  - `fail(...)` injeta falhas antes do efeito e, nas escritas, depois dele (`WriteResponseLost`).
+- **Lacuna:** não há enumeração pública de versões e marcadores. `list_objects_v2` mostra só as chaves correntes sem marcador, e `versions` é estado do servidor que o próprio modelo reserva para provar preservação. Sem essa enumeração, nenhum teste do adapter sobre o modelo exercita a política do item 4 nem os passos do item 5, e essa cobertura não é declarada.
+- **Extensão preferida:** mínima, no modelo público, pelo Kiro, depois do parecer. Uma operação pública que, para um prefixo e marcadores, devolve páginas com a chave, o `versionId` e se a entrada é marcador, na ordem do S3, com `is_truncated` e os próximos marcadores. Ela respeita `page_size`, responde 403 sem permissão de listagem e `NoSuchBucket`, e aceita `fail`. O desenho é do Kiro.
+- **Ponte de testes**, proposta e não implementada nesta tarefa: um transporte de teste sobre o modelo, em `tests/`, que só converte as respostas do modelo nas do transporte. Regras:
+  - usa só a API pública, e `src` nunca a importa;
+  - não guarda estado nem vira outro modelo;
+  - não inventa dado que o serviço não daria: não monta enumeração de versões a partir de `list_objects_v2`, não lê `versions`, não tira o `versionId` da mensagem do 412 e não repassa `WriteResponseLost.applied`.
+- **Respostas que violam o protocolo do transporte** (página truncada sem marcador, marcador que não avança, entrada fora do prefixo): o modelo não as produz. A proposta é um transporte roteirizado, sem estado e sem escrita, que devolve respostas fixas só para esses testes, nunca para versões, marcadores ou códigos do S3, que vêm do modelo. Fica para o owner (item 11).
+- Não é aceito um segundo armazenamento que devolva o resultado esperado e contorne a lacuna.
 
-| Comportamento | Com o modelo do KI-04 | Só com o adapter real e validação hospedada |
-| --- | --- | --- |
-| serialização, chaves, ordem e validação | testes puros, com vetores de bytes fixos, sem modelo | — |
-| `CREATED`, `ALREADY_PRESENT`, `RecordConflict`, conteúdo inválido sob a chave | sim, com o 412 modelado | a semântica real do `If-None-Match` |
-| 409 e escritores concorrentes | como o modelo os representa (409 simplificado, KI-03 §1) | o 409 e a concorrência reais |
-| resposta perdida e falha do transporte | sim | timeouts, throttling e erros do transporte escolhido |
-| acesso negado e ausência | no que o modelo representar (KI-03 §3) | IAM, política e criptografia reais |
-| paginação completa e interrompida, duas versões, marcador, versão `null` | só pela listagem de versões (D8f) | `ListObjectVersions` real |
-| PUT condicional sobre marcador de exclusão | não: a premissa não foi verificada (KI-03 §2) | sim |
-| política que recusa PUT sem condição e exclusões; versionamento, Object Lock, retenção, ciclo de vida | não | sim |
-| leitura do outro ambiente | não | sim |
+**9. Infraestrutura e transporte real [D8g a D8j, adiadas].** Não bloqueiam especificar nem testar o adapter offline. Premissas do adapter offline, que a implantação precisa confirmar:
+- versionamento `Enabled`; senão, as versões `null` tornam todo registro inválido;
+- `If-None-Match` e `ListObjectVersions` disponíveis e permitidos;
+- um transporte que não repete nem filtra e mapeia as chaves lógicas sem perda.
 
-- O adapter roda a mesma bateria de contrato da porta que o fake (`isinstance`, as quatro saídas, ausência confirmada, create-once), para que os casos de uso não dependam de diferenças entre os dois.
-- **D8f:** a listagem de versões e a leitura por `versionId` são exercitadas pelo modelo do KI-04, se ele as expuser. Senão, o owner decide com o Kiro entre ampliar o modelo e um dublê mínimo do transporte nos testes do adapter, sem pretensão de modelar o S3. Até lá, a fatia não declara essa cobertura.
-- O adapter não grava metadados de usuário, então as regras de metadados do modelo (KI-03 §6) não entram.
-- O desenho do modelo é do Kiro. A fatia só importa o modelo, nunca o altera.
+Dependências:
+- **D8g, local:** buckets próprios da V2 por ambiente, no modo paralelo isolado, ou o prefixo `v2/` nos buckets da V1, cuja infraestrutura a construção inicial não altera; conta, região e nome. O adapter não muda com a escolha (item 3).
+- **D8h, imutabilidade e exclusão:** política que recusa `PutObject` sem `If-None-Match` e qualquer exclusão sob `v2/*`; versionamento `Enabled`, nunca suspenso; Object Lock e retenção; ciclo de vida sem expiração de versões; registro das exclusões permanentes, que a listagem não mostra.
+- **D8i, identidade, permissões e criptografia:** uma identidade de execução da V2, que hoje nenhuma role aceita (T8 do [inventário](inventario-contratos-v1.md)); `s3:PutObject`, `s3:GetObjectVersion` e `s3:ListBucketVersions` restritos aos prefixos; leitura do outro ambiente, que a admissão do `ExecutePromotion` faz em todos os ambientes; a chave de criptografia e as permissões sobre ela.
+- **D8j, transporte real:** SDK, CLI da AWS como na V1 ou outro, como dependência nova e registrada; tradução dos erros para status e código; timeouts; tamanho de página; política de tentativas declarada (item 6).
+- **Validação hospedada:** o PUT condicional sobre marcador, o 409 real, a paginação real de `ListObjectVersions`, IAM, política e criptografia.
 
-**Decisões necessárias:**
+**10. Handoff para a implementação, se autorizada.**
+- **Transporte e responsabilidades:** item 1. **Vetores:** item 2. **Dependência do modelo:** o KI-04 revisado e integrado, com a enumeração de versões (item 8). Os testes só importam o modelo, sem alterá-lo nem ler estado privado.
+- **Arquivos previstos**, a registrar no quadro antes do código:
+  - `src/distroless_factory/adapters/__init__.py`;
+  - `src/distroless_factory/adapters/receipt_codec.py`: serialização e validação do item 2;
+  - `src/distroless_factory/adapters/s3_receipts.py`: chaves, interface do transporte e adapter;
+  - `tests/architecture/test_boundaries.py`: entrada da capacidade `adapters`, que importa só o lifecycle, `datetime` e `json`, revisada pelo integrador;
+  - em `tests/unit/adapters/`: `__init__.py`, `test_receipt_codec.py`, `test_s3_receipts.py`, `model_transport.py` (a ponte), `test_receipts_port_contract.py` (a bateria comum) e, se aceito, o transporte roteirizado.
+- **Bateria comum**, com o fake da aplicação e com o adapter sobre o modelo:
+  - `isinstance` da porta;
+  - `create` seguido de `read` devolve o mesmo recibo; o mesmo recibo de novo é `ALREADY_PRESENT`; outro na mesma chave é `RecordConflict`;
+  - `read` sem registro é `None`;
+  - `history` devolve todos os recibos da unidade no ambiente, e só eles, comparados sem ordem;
+  - `record` e `evidence` com as mesmas regras; `evidence` na ordem de `EvidenceKind`, e `()` sem eventos;
+  - identidades vizinhas não se misturam: outro ambiente, outra unidade, `…-a1` e `…-a10`, outro tipo.
+- **Cenários só do adapter**, sem exigir que o fake os represente:
+  - `create` e `record`: inspeção com marcador, duas versões, versão `null` ou outra chave, sem gravar; marcador criado entre a inspeção e a escrita, recusado na verificação, sem apagar nada; 412 com os mesmos bytes, com outros e com bytes inválidos; 412 seguido de enumeração vazia; 409; 403; 5xx; resposta perdida, com e sem efeito; verificação que falha depois da escrita aceita; no máximo uma escrita por chamada;
+  - `read`: ausência só com enumeração completa; 403 na listagem; `NoSuchBucket`; versão que some entre a enumeração e a leitura; 405; bytes inválidos; chave × conteúdo;
+  - `history` e `evidence`: paginação com `page_size` pequeno; falha numa página posterior; entrada repetida; grafia não canônica e subpasta; registros válidos de outro produtor ou release, devolvidos; tipo desconhecido;
+  - mensagens com método, operação, chave, status e código; nenhuma chave fora de `v2/`.
 
-| # | Decisão | Proposta | Decide | Offline |
-| --- | --- | --- | --- | --- |
-| D8a | primeira fatia | os cinco métodos de `TerminalReceipts` sobre transporte injetado, sem outra porta e sem dependência | owner | sim |
-| D8b | serialização | JSON canônico fechado, `schema_version` 1, instantes em UTC | owner e integrador | sim |
-| D8c | chaves | as do item 3; produtor e release no conteúdo | owner e integrador | sim |
-| D8d | leitura | enumeração de versões e leitura por `versionId`, com as regras do item 6 | owner e integrador | sim; o comportamento real, só na validação hospedada |
-| D8e | create-once | a tabela do item 5 | owner e integrador | sim; idem |
-| D8f | testes da listagem de versões | pelo modelo do KI-04, se ele a expuser; senão, ampliação do modelo ou dublê do transporte | owner, com o Kiro | sim |
-| D8g | local | buckets próprios da V2 por ambiente (recomendado) ou prefixo nos buckets da V1 | owner, V2-02 | não |
-| D8h | imutabilidade no servidor | política, versionamento, Object Lock, retenção, ciclo de vida e criptografia | owner, V2-02 | não |
-| D8i | acesso | identidade da V2 e permissões mínimas, inclusive a leitura do outro ambiente | owner, V2-02 | não |
-| D8j | transporte real | SDK, CLI ou outro; dependência registrada | owner e integrador | não |
+**11. Decisões.**
+
+| # | Decisão | Onde | Situação |
+| --- | --- | --- | --- |
+| D8a | fatia e transporte | item 1 | direção aprovada pelo owner em 2026-10-22 |
+| D8b | serialização e vetores | item 2 | idem |
+| D8c | chaves | item 3 | idem; layout lógico, não aprovado para implantação |
+| D8d | leitura por versões | item 4 | idem; o comportamento real, só na validação hospedada |
+| D8e | create-once e erros | itens 5 e 6 | idem |
+| D8f | modelo de teste | item 8 | pendente do parecer do Codex sobre o KI-04 e da enumeração de versões no modelo; decide o owner, com o Kiro |
+| D8g a D8j | local, imutabilidade, acesso e transporte real | item 9 | adiadas para a infraestrutura; decidem o owner e a V2-02 |
+
+Abertas, para o owner:
+1. O 4xx não classificado como `Indeterminate`, com a consequência do A2-09 no `create` (item 6), ou outra forma, que mudaria a porta.
+2. O transporte roteirizado para as violações de protocolo (item 8).
+3. A extensão do modelo (D8f), depois do parecer.
+4. A autorização da implementação e a integração do KI-04 revisado.
+5. O `ValueError` para instante fora do intervalo gravável (item 2), fora das quatro formas da porta.
 
 **Critérios de aceite da implementação, se autorizada:**
-1. D8a a D8f decididas, e arquivos e testes registrados no quadro, antes do código.
-2. `ports.py`, `model.py`, `identity.py`, `rules.py`, `usecases.py`, os fakes, as fixtures e as seções aceitas não mudam. Nenhuma dependência de runtime; a entrada nova em `tests/architecture` é revisada pelo integrador.
-3. `isinstance(adapter, TerminalReceipts)`, e cada método termina só nas quatro formas da porta.
-4. Serialização: ida e volta de `PROMOTED`, de `FAILED` em cada fase permitida e dos três tipos de evento; vetores fixos de bytes; os mesmos bytes para o mesmo instante em fusos diferentes; cada forma inválida do item 2 como `RecordIntegrityError`.
-5. Chaves: correspondência biunívoca com a identidade, grafias não canônicas recusadas e nenhum prefixo da V1 tocado.
-6. Cada linha da tabela do item 5 testada sobre o modelo do KI-04, e escritores concorrentes deixam uma só versão por chave.
-7. Cada regra do item 6 testada no que D8f permitir; o resto listado como pendente da validação hospedada, nunca declarado coberto.
-8. A bateria de contrato da porta passa com o fake e com o adapter.
+1. Implementação autorizada; KI-04 revisado e integrado, com a enumeração de versões; arquivos e testes registrados no quadro antes do código.
+2. `ports.py`, `model.py`, `identity.py`, `rules.py`, `usecases.py`, os fakes, as fixtures e as seções aceitas não mudam. Nenhuma dependência de runtime; `src` não importa `tests`; a entrada nova em `tests/architecture` é revisada pelo integrador.
+3. `isinstance(adapter, TerminalReceipts)`, e cada método termina só nas quatro formas da porta, com a mensagem do item 6.
+4. Os vetores do item 2, byte a byte, e o instante de V1 em outro deslocamento com os bytes de V1; ida e volta de `PROMOTED`, de `FAILED` em cada fase permitida e dos três tipos de evento; cada forma inválida do item 2 como `RecordIntegrityError`.
+5. Chaves em correspondência biunívoca com a identidade; grafias não canônicas e chaves fora do layout recusadas; nenhum prefixo da V1 tocado.
+6. Cada passo do item 5 e cada linha da matriz do item 6 testados sobre o modelo; nenhuma exclusão, nenhuma escrita sem condição e no máximo uma escrita por chamada; escritores concorrentes deixam uma só versão por chave.
+7. A política e a paginação do item 4 testadas pela enumeração do modelo; o que o modelo não representa fica listado como pendente da validação hospedada, nunca declarado coberto.
+8. A bateria comum passa com o fake e com o adapter; os cenários só do adapter não exigem nada do fake.
 9. Suíte completa em 3.12 e 3.15, inclusive com o pacote instalado fora da raiz, com 0 falhas e 0 skips.
 10. Nada vai para um ambiente real antes de D8g a D8j decididas e validadas.
 
