@@ -105,3 +105,94 @@ transplante (KI-04, bloqueado) precisará mudar.
 5. Não presumir simetria S3/ECR (premissa 9).
 
 Nenhum transplante foi feito. Nenhuma chamada AWS foi executada.
+
+---
+
+# KI-04 — Modelo de referência S3 offline (implementado)
+
+| Informação | Valor |
+| --- | --- |
+| Tarefa | KI-04 (autorização delimitada do owner, 2026-10-22) — modelo de referência **test-only**, **sem** adapter de produção |
+| Branch | `v2-02/kiro-s3-reference-model`, base `aff58e48a5bdb07893bae661e2f3fdb6385ecd77` |
+| Caminho do modelo | `tests/reference_s3/model.py` (+ `__init__.py`, `test_reference_model.py`) |
+| Código técnico aceito | `1a782986930c2be23796cf6c264e06763c1b9a1e` (G2.2B) |
+| Fonte V1 (referência, não transplante) | `tests/unit/pipeline/release/s3_reference_model.py` @ `87e59b4` (lida só por objetos Git) |
+| Divergência de quadro | O quadro V2-00 nomeia KI-04 como "Transplante do modelo S3 para `tests/contracts`". A autorização vigente do owner **substitui** esse caminho: modelo **independente** em `tests/reference_s3/`, **sem** transplante cego. O quadro é do integrador; esta diferença fica registrada, não alterada por mim. |
+
+## 1. Subconjunto modelado (owner §5)
+
+Somente o **primitivo de armazenamento**, nada de aplicação:
+
+- objetos por chave com conteúdo explícito e histórico de versões;
+- leitura do objeto corrente e leitura por `versionId`;
+- escrita condicional de criação (`If-None-Match: *` → 412 quando há versão corrente viva);
+- escrita comum (overwrite) de estado mutável, **sem CAS inventado** (não há `If-Match`);
+- listagem por prefixo com paginação (`is_truncated` + token), **nunca** parcial silenciosa;
+- cenário versionado com delete marker (revival de criação condicional);
+- falhas determinísticas **antes** e **depois** do efeito (`fail(..., after=False/True, when, times)`).
+
+## 2. Relação com o modelo V1 (sem alegação não verificada)
+
+O V1 (`FakeBucket` + `ReferenceTransport`) **acopla** servidor e mapeamento de adapter e **importa** `scripts.pipeline.release.evidence_store` (erros de produção V1). O modelo V2 **não** transplanta isso:
+
+- **separa** o primitivo de armazenamento do mapeamento de erros de porta — o V2 só levanta `S3Error`/`WriteResponseLost`; traduzir para `MissingObject`/`AccessDenied`/etc. é trabalho do **futuro adapter**, ausente de propósito;
+- **não** importa nenhum módulo de produção (V1 ou V2); sem `scripts.pipeline.*`, sem `sys.path` para a V1;
+- a validação de metadados (minúsculas/ASCII/2 KB) do V1 vivia no *transport*; no V2 o primitivo faz **apenas** o lowercase documentado — tamanho/charset é decisão do adapter (um teste prova que o primitivo **não** aplica o teto de 2 KB);
+- preserva a lacuna de fencing (premissa 8) **explícita**, sem mascarar com CAS por objeto.
+
+Nenhuma equivalência comportamental com o V1 é alegada além do que os testes do V2 provam diretamente.
+
+## 3. Semântica do delete marker (owner §7)
+
+Um `delete_object` insere um **delete marker** que vira a versão corrente; a chave passa a **ler como ausente** (404) para o GET simples. Uma criação condicional `If-None-Match: *` sobre uma corrente que é delete marker **tem sucesso** — o teste **expõe** isso, sem a regra artificial "chave usada uma vez, proibida para sempre". Distinção registrada e testada:
+
+- **comportamento do armazenamento:** delete marker ⇒ a chave pode ser recriada;
+- **propriedade create-once desejada pela aplicação:** NÃO é garantida só pelo armazenamento;
+- **controles externos necessários:** policy/versionamento/retenção (não modelados, não autorizados) para preservar create-once ao longo do tempo.
+
+**Atualização da premissa 2:** a página *conditional-writes* (fonte autorizada) afirma textualmente: *"For buckets with versioning enabled, if there's no current object version with the same name, or if the current object version is a delete marker, the write operation succeeds."* Isso **eleva a premissa 2 de "não verificado" (KI-03) para DOCUMENTADO**. Continua pendente de leitura hospedada apenas a *interação com recovery/custódia*, não a mecânica do PUT condicional em si.
+
+## 4. Modelo × adapter (owner §6)
+
+O modelo é o **primitivo**: devolve a resposta do armazenamento. Ele **não**:
+
+- converte uma precondição recusada em `ALREADY_PRESENT` (a aplicação decide; o 412 carrega a identidade da versão corrente para o adapter comparar, se precisar);
+- compara conteúdo idêntico (idempotência é contrato da aplicação);
+- mapeia `S3Error` para erros de porta;
+- conhece recibo, evidência, release ou stable.
+
+Conectar o modelo ao lifecycle e construir o adapter real ficam **fora** desta entrega.
+
+## 5. Origem de cada comportamento (classificação)
+
+| Comportamento | Origem |
+| --- | --- |
+| 412 em criação condicional sobre versão corrente viva; "primeiro a concluir vence"; 409 em conflito concorrente | **documentado** (conditional-writes) |
+| Sucesso de criação condicional sobre delete marker corrente | **documentado** (conditional-writes; era "não verificado" no KI-03) |
+| 404 (com ListBucket) × 403 (sem); 403 ≠ ausência; 405 para versionId delete marker | **documentado** (GetObject/DeleteMarker) |
+| `null` sob versionamento suspenso/desabilitado, substituível | **documentado** (Versioning) |
+| Lowercase de chaves de metadados | **documentado** (UserMetadata) |
+| ≤ 1.000 keys por página, `is_truncated` + token | **documentado** (ListObjectsV2) |
+| Version-id sintético opaco; faltas `after`/`when`/`times`; `WriteResponseLost.applied` como instrumento de teste | **simplificação do modelo** |
+| Não aplicar teto de 2 KB / charset no primitivo (decisão de adapter) | **simplificação do modelo** (fronteira §6) |
+| Ausência de fencing de posse nativo | **requisito do futuro adapter** / **OPEN** (premissa 8, divergente) |
+| Interação delete-marker-revival × custódia de recovery | **hipótese ainda não comprovada** (exige leitura hospedada) |
+
+Nenhuma simplificação foi convertida em garantia AWS.
+
+## 6. Fontes oficiais utilizadas
+
+- [How to prevent object overwrites with conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) — lida nesta tarefa; confirma 412/409, "primeiro vence", sucesso sobre delete marker, `s3:PutObject`.
+- [Amazon S3 — Welcome / Consistency model](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel) — autorizada pelo owner (base da ausência de snapshot transacional na listagem).
+- Páginas já citadas no KI-03 (GetObject, DeleteMarker, Versioning, UserMetadata, ListObjectsV2).
+
+Nenhuma credencial foi usada; nenhuma API AWS foi chamada.
+
+## 7. Testes executados
+
+- Módulo novo `tests/reference_s3/test_reference_model.py`: **27 testes** — OK em Python **3.12** e **3.15**.
+- Suíte completa (`unittest discover -s tests`, com o pacote em `src`): **387 testes, 0 skips** — OK em **3.12** e **3.15** (360 anteriores + 27 novos; nenhum teste anterior movido, removido ou colocado em skip).
+
+## 8. Limites
+
+Uma suíte verde prova o comportamento do **modelo implementado**, **não** a conformidade hospedada com a AWS. Fora de escopo e não implementados: ECR, IAM real, multipart, CopyObject, leases, fencing, Object Lock, emulador completo do S3, layout de produção, contas/buckets/ARNs/credenciais reais, e qualquer adapter. Nenhuma policy, versionamento ou retenção foi alterada; o lifecycle, suas portas e seus fakes permanecem intocados.
