@@ -35,6 +35,12 @@ class ScriptedTransport:
     def put_if_absent(self, key: str, body: bytes) -> str | None:
         return self._call('put_if_absent', key, body)
 
+    def put(self, key: str, body: bytes) -> str | None:
+        return self._call('put', key, body)
+
+    def get(self, key: str) -> bytes:
+        return self._call('get', key)
+
     def list_versions(self, prefix: str, key_marker: str | None,
                       version_id_marker: str | None) -> ListingPage:
         return self._call('list_versions', prefix, key_marker, version_id_marker)
