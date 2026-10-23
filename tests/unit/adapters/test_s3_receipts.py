@@ -497,6 +497,130 @@ class StoragePolicyTests(unittest.TestCase):
             self.assertEqual(names(transport), ['list_versions'])
 
 
+class EnumerationIdentityRegressionTests(unittest.TestCase):
+    """Close B-CL06-2/B-CL06-3 without changing storage or domain semantics."""
+
+    def test_history_finishes_public_pages_then_reads_versions_in_key_order(self):
+        bucket, transport, adapter = arrangement(page_size=1)
+        stored = {}
+        receipts = []
+        for run in (3, 2, 10):
+            receipt = replace(RECEIPT, op_id=OperationId.parse(f'op-promote-r{run}-a1'))
+            key = HISTORY + str(receipt.op_id) + '.json'
+            stored[key] = bucket.put_object(key, encode_receipt(receipt))
+            receipts.append(receipt)
+
+        self.assertEqual(adapter.history(ENV, UNIT),
+                         tuple(sorted(receipts, key=lambda record: str(record.op_id))))
+        self.assertEqual(names(transport), ['list_versions'] * 3 + ['get_version'] * 3)
+        self.assertEqual([call.args for call in transport.get_version.call_args_list],
+                         [(key, stored[key]) for key in sorted(stored)])
+        self.assertEqual([call.args[0] for call in transport.get_version.call_args_list],
+                         [HISTORY + f'op-promote-r{run}-a1.json' for run in (10, 2, 3)])
+
+    def test_evidence_reads_in_key_order_but_returns_in_evidence_kind_order(self):
+        bucket, transport, adapter = arrangement(page_size=1)
+        stored = {}
+        events = {}
+        for kind in (EvidenceKind.STARTED, EvidenceKind.FAILED, EvidenceKind.COMPLETED):
+            event = replace(EVENT, kind=kind)
+            key = EVIDENCE + kind.value + '.json'
+            stored[key] = bucket.put_object(key, encode_evidence(event))
+            events[kind] = event
+
+        self.assertEqual(adapter.evidence(ENV, UNIT, OP),
+                         (events[EvidenceKind.STARTED], events[EvidenceKind.COMPLETED],
+                          events[EvidenceKind.FAILED]))
+        self.assertEqual(names(transport), ['list_versions'] * 3 + ['get_version'] * 3)
+        self.assertEqual([call.args for call in transport.get_version.call_args_list],
+                         [(EVIDENCE + kind + '.json', stored[EVIDENCE + kind + '.json'])
+                          for kind in ('COMPLETED', 'FAILED', 'STARTED')])
+
+    def test_defensive_unordered_pages_are_fully_enumerated_before_key_order_reads(self):
+        # The internal contract does not use the order of returned entries.
+        # These fixed responses test that rule, not persistence or hosted S3 order.
+        receipts = [replace(RECEIPT, op_id=OperationId.parse(f'op-promote-r{run}-a1'))
+                    for run in (10, 2, 3)]
+        events = [replace(EVENT, kind=kind) for kind in
+                  (EvidenceKind.COMPLETED, EvidenceKind.FAILED, EvidenceKind.STARTED)]
+        cases = (
+            ('history', (ENV, UNIT), HISTORY,
+             [(HISTORY + str(record.op_id) + '.json', record, encode_receipt(record))
+              for record in receipts], tuple(receipts)),
+            ('evidence', (ENV, UNIT, OP), EVIDENCE,
+             [(EVIDENCE + record.kind.value + '.json', record, encode_evidence(record))
+              for record in events], (events[2], events[0], events[1])),
+        )
+        for method, args, prefix, rows, expected in cases:
+            with self.subTest(method=method):
+                # Version identifiers deliberately have a different lexical order.
+                entries = [ListedVersion(key, version, False)
+                           for (key, _, _), version in zip(rows, ('opaque-z', 'opaque-a', 'opaque-m'))]
+                markers = (('opaque-key-a', 'opaque-version-a'),
+                           ('opaque-key-b', 'opaque-version-b'))
+                steps = [
+                    Step('list_versions', (prefix, None, None),
+                         ListingPage((entries[2],), True, *markers[0])),
+                    Step('list_versions', (prefix, *markers[0]),
+                         ListingPage((entries[0],), True, *markers[1])),
+                    Step('list_versions', (prefix, *markers[1]), page(entries[1])),
+                    *(Step('get_version', (entry.key, entry.version_id), row[2])
+                      for entry, row in zip(entries, rows)),
+                ]
+                transport = ScriptedTransport(steps)
+                self.assertEqual(getattr(S3TerminalReceipts(transport), method)(*args), expected)
+                transport.assert_finished()
+                self.assertEqual([call[0] for call in transport.calls],
+                                 ['list_versions'] * 3 + ['get_version'] * 3)
+
+    def test_receipt_payload_for_another_unit_is_rejected_without_filter_or_write(self):
+        foreign = replace(RECEIPT, unit=UnitId.parse('python3-13'),
+                          digests=(('python3-13', 'sha256:' + 'c' * 64),))
+        body = encode_receipt(foreign)
+        for method, args in (('read', (ENV, UNIT, OP)), ('history', (ENV, UNIT)),
+                             ('create', (RECEIPT,))):
+            with self.subTest(method=method):
+                bucket, transport, adapter = arrangement(page_size=1)
+                version = bucket.put_object(KEY, body)
+                before = bucket.list_object_versions(KEY)
+                with self.assertRaises(RecordIntegrityError):
+                    getattr(adapter, method)(*args)
+                self.assertEqual(names(transport), ['list_versions', 'get_version'])
+                self.assertEqual(bucket.list_object_versions(KEY), before)
+                self.assertEqual(bucket.get_object(KEY, version_id=version).body, body)
+
+    def test_event_payload_for_another_unit_is_rejected_without_filter_or_write(self):
+        foreign = replace(EVENT, unit=UnitId.parse('python3-13'))
+        body = encode_evidence(foreign)
+        for method, args in (('evidence', (ENV, UNIT, OP)), ('record', (EVENT,))):
+            with self.subTest(method=method):
+                bucket, transport, adapter = arrangement(page_size=1)
+                version = bucket.put_object(EVENT_KEY, body)
+                before = bucket.list_object_versions(EVENT_KEY)
+                with self.assertRaises(RecordIntegrityError):
+                    getattr(adapter, method)(*args)
+                self.assertEqual(names(transport), ['list_versions', 'get_version'])
+                self.assertEqual(bucket.list_object_versions(EVENT_KEY), before)
+                self.assertEqual(bucket.get_object(EVENT_KEY, version_id=version).body, body)
+
+    def test_evidence_prefix_stored_as_an_object_is_not_filtered_as_a_folder(self):
+        bucket, transport, adapter = arrangement(page_size=1)
+        body = encode_evidence(EVENT)
+        bare_version = bucket.put_object(EVIDENCE, body)
+        event_version = bucket.put_object(EVENT_KEY, body)
+        first = bucket.list_object_versions(EVIDENCE)
+        second = bucket.list_object_versions(EVIDENCE, key_marker=first.next_key_marker,
+                                             version_id_marker=first.next_version_id_marker)
+        with self.assertRaises(RecordIntegrityError):
+            adapter.evidence(ENV, UNIT, OP)
+        self.assertEqual(names(transport), ['list_versions', 'list_versions'])
+        self.assertEqual(bucket.list_object_versions(EVIDENCE), first)
+        self.assertEqual(bucket.list_object_versions(EVIDENCE, key_marker=first.next_key_marker,
+                                                    version_id_marker=first.next_version_id_marker), second)
+        self.assertEqual(bucket.get_object(EVIDENCE, version_id=bare_version).body, body)
+        self.assertEqual(bucket.get_object(EVENT_KEY, version_id=event_version).body, body)
+
+
 class DefensiveTransportTests(unittest.TestCase):
     """Fixed protocol violations, not a second store or proof of valid G1 concurrency."""
 
