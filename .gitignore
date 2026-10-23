@@ -8,3 +8,12 @@ dist/
 _out/
 .kiro/settings/
 *.log
+# Terraform (CL-10): local state, saved plans and override files never enter
+# the repository; .terraform.lock.hcl stays tracked.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfplan.json
+*_override.tf
+*_override.tf.json

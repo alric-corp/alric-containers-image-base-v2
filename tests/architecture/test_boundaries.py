@@ -20,14 +20,23 @@ PURE_STDLIB = frozenset({
 })
 # Each pure capability: (other capabilities it may import, extra pure stdlib modules).
 PURE_CAPABILITIES = {
-    'adapters': (frozenset({'lifecycle'}), frozenset({'datetime', 'json'})),
+    'adapters': (frozenset({'lifecycle'}), frozenset({'datetime', 'hashlib', 'json'})),
     'catalog': (frozenset(), frozenset()),
     'lifecycle': (frozenset({'catalog'}), frozenset({'datetime'})),
 }
+# Non-pure capabilities: the concrete I/O behind the adapters' transports and the
+# Clock port (CL-11, CL-08, CL-13). Each: (capabilities it may import, third-party
+# top-level modules it may import). Any standard-library module is allowed here.
+DRIVER_CAPABILITIES = {
+    'drivers': (frozenset({'adapters', 'catalog', 'lifecycle'}), frozenset({'boto3', 'botocore', 'urllib3'})),
+}
 # Clock reads; time reaches the domain only as a value or through the Clock port.
 CLOCK_READS = frozenset({'now', 'utcnow', 'today'})
+# The only modules that may read the clock: the system clock behind the Clock port.
+CLOCK_MODULES = frozenset({('drivers', 'clock')})
 # Top-level modules outside any capability; only these may touch the process.
-ENTRYPOINTS = frozenset({'__init__', '__main__', 'cli'})
+# ``composition`` is the composition root (CL-09); only ``cli`` imports it.
+ENTRYPOINTS = frozenset({'__init__', '__main__', 'cli', 'composition'})
 FORBIDDEN_BUILTINS = frozenset({
     'open', 'print', 'input', 'exec', 'eval', 'compile', '__import__', 'breakpoint',
 })
@@ -99,20 +108,23 @@ class BoundaryTests(unittest.TestCase):
                 if len(parts) == 1:
                     self.assertIn(parts[0], ENTRYPOINTS)
                 else:
-                    self.assertIn(parts[0], PURE_CAPABILITIES,
+                    self.assertIn(parts[0], PURE_CAPABILITIES.keys() | DRIVER_CAPABILITIES.keys(),
                                   'declare the capability and its boundary in this test first')
 
     def test_runtime_imports_only_the_standard_library_and_this_package(self):
+        # Third-party modules enter only through a driver capability, and only those it
+        # declares; they come from the optional extra ``aws`` in pyproject.toml (CL-11).
         for path, parts in modules():
+            third_party = DRIVER_CAPABILITIES[parts[0]][1] if parts[0] in DRIVER_CAPABILITIES else frozenset()
             for name in imported_names(path, parts):
                 with self.subTest(module=dotted(parts), imports=name):
                     top = name.split('.')[0]
-                    self.assertTrue(top == PACKAGE or top in sys.stdlib_module_names,
-                                    'runtime dependencies are declared empty in pyproject.toml')
+                    self.assertTrue(top == PACKAGE or top in sys.stdlib_module_names or top in third_party,
+                                    'the core has no runtime dependency; only drivers use the aws extra')
 
     def test_pure_capabilities_import_only_pure_modules(self):
         for path, parts in modules():
-            if len(parts) == 1:
+            if len(parts) == 1 or parts[0] in DRIVER_CAPABILITIES:
                 continue
             capability = parts[0]
             others, extra = PURE_CAPABILITIES.get(capability, (frozenset(), frozenset()))
@@ -125,15 +137,32 @@ class BoundaryTests(unittest.TestCase):
                     else:
                         self.assertIn(segments[0], PURE_STDLIB | extra)
 
-    def test_pure_capabilities_call_no_process_builtins(self):
+    def test_drivers_import_only_their_declared_capabilities(self):
+        # A driver may use the capabilities whose transports or ports it implements,
+        # never the command line or the composition root.
         for path, parts in modules():
-            if len(parts) > 1:
-                with self.subTest(module=dotted(parts)):
-                    self.assertFalse(called_builtins(path) & FORBIDDEN_BUILTINS)
+            if len(parts) == 1 or parts[0] not in DRIVER_CAPABILITIES:
+                continue
+            others, _ = DRIVER_CAPABILITIES[parts[0]]
+            for name in imported_names(path, parts):
+                segments = name.split('.')
+                if segments[0] == PACKAGE:
+                    with self.subTest(module=dotted(parts), imports=name):
+                        self.assertGreater(len(segments), 1, 'import a capability, not the package root')
+                        self.assertIn(segments[1], {parts[0]} | others)
 
-    def test_pure_capabilities_never_read_the_clock(self):
+    def test_capabilities_call_no_process_builtins(self):
+        # Drivers may open files; nothing below the entry points prints, reads input or
+        # evaluates code.
         for path, parts in modules():
             if len(parts) > 1:
+                forbidden = FORBIDDEN_BUILTINS - {'open'} if parts[0] in DRIVER_CAPABILITIES else FORBIDDEN_BUILTINS
+                with self.subTest(module=dotted(parts)):
+                    self.assertFalse(called_builtins(path) & forbidden)
+
+    def test_only_the_system_clock_reads_the_clock(self):
+        for path, parts in modules():
+            if len(parts) > 1 and parts not in CLOCK_MODULES:
                 with self.subTest(module=dotted(parts)):
                     self.assertEqual(clock_reads(path), [])
 
@@ -154,6 +183,15 @@ class BoundaryTests(unittest.TestCase):
                 for name in imported_names(path, parts):
                     with self.subTest(module=dotted(parts), imports=name):
                         self.assertFalse(name == usecases or name.startswith(usecases + '.'))
+
+    def test_only_the_command_line_imports_the_composition_root(self):
+        for path, parts in modules():
+            if parts == ('cli',):
+                continue
+            for name in imported_names(path, parts):
+                with self.subTest(module=dotted(parts), imports=name):
+                    self.assertFalse(name == f'{PACKAGE}.composition'
+                                     or name.startswith(f'{PACKAGE}.composition.'))
 
     def test_only_the_module_entrypoint_imports_the_command_line(self):
         for path, parts in modules():
