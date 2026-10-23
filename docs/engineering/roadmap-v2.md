@@ -3,7 +3,7 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-10-23 |
-| Estado | PROPOSTO ao owner. Substitui a sequência aberta de tarefas pequenas por quatro marcos com definição objetiva de pronto |
+| Estado | PROPOSTO ao owner. Substitui a sequência aberta de tarefas pequenas por quatro marcos com definição objetiva de pronto. Refinado em 2026-10-23 com a análise de lacunas (cinco leituras independentes e uma crítica de completude sobre a V1 em `87e59b4`, os contratos da V2 e o estado da AWS registrado; material em `_out/claude/roadmap-gap-analysis-2026-10-23/`, fora do repositório) |
 | Base | `v2-00/claude-foundation` em ``bd3c260`` (CL-06 integrada) |
 | Forma de trabalho | Claude: integrador e contratos compartilhados. Codex: implementação de componentes e testes. Kiro: testes adversariais, conformidade, revisão independente e leitura AWS. **Um gate de aceite por capacidade:** defeito material bloqueia; observação editorial ou melhoria não bloqueante vai para o backlog (§7), sem nova rodada. O rigor de revisão dupla fica para as operações sensíveis: S3, ECR, identidade e estados |
 | Quadro operacional | [`tarefas-v2-00.md`](tarefas-v2-00.md) (tarefas, SHAs, aceite); este documento tem só capacidades, dependências e critérios |
@@ -68,7 +68,10 @@ Cada linha tem um responsável por papel, uma dependência explícita e um crit�
 | M2-05 | Publicação e registro de release (manifesto v2 ou sidecar aditivo; create-once; `Approval` DEV) | nada | contrato do registro (CL-10) + implementação | M1-03, M2-04 | Claude → Codex | depois | release lida por `ReleaseRecords` |
 | M2-06 | Execução HOM (cópia, barreira por fase, registro HOM; G3, G4) | `plan_promotion` HOM | mudança de porta (G4/G6) + caso de uso | M1-03, M1-06, D8 | Claude → Codex | depois | R3 |
 | M2-07 | Recovery (`PlanRecovery` e execução; R2, G5, G6; P1–P3) | regras parciais | decisões P1–P3 + caso de uso | M2-06 | Owner → Claude → Codex | depois | R4 |
-| M2-08 | Travas globais e exclusão de escritores (concurrency group por destino; lease e fencing OPEN) | pré-condição documentada (G1) | desenho operacional (V2-03) | M4-01 | Owner + Claude | aws | G1 operacional registrado |
+| M2-08 | Travas globais e exclusão de escritores (concurrency group por destino; lease e fencing OPEN) | pré-condição documentada (G1) | desenho operacional (V2-03); na execução controlada, a convenção de invocação única (M3-10) | M4-01 | Owner + Claude | aws | G1 operacional registrado |
+| M2-09 | Gates globais do destino: produção de `global_gates_passed` (conta do STS igual à configurada; repositórios ECR pré-provisionados validados, como `validate_destination` da V1) | só o booleano no `ExecutorContext`; fake | contrato com fake (offline) e implementação real (aws); `False` recusa todas as unidades sem escrita (A2-13); não booleano encerra como contexto inválido (N2) | M1-09, M1-06 | Claude → Codex | offline (fake), aws (real) | A2-13 e N2 reproduzidos pelo executor; na AWS, conta e repositórios reais validados |
+| M2-10 | Produção de `Approval` DEV e HOM (quem aprova uma release para o soak: na V1, `candidate.json` `DEV_VALIDATED` com resultados dos consumidores, e `manifest.json` `DEV_STABLE`) | fake; leitura via M1-03 | decisão do owner sobre quem produz a aprovação na V2 (build, consumidores, operação) e o registro create-once | M1-03, M2-05 | Owner → Claude | aws (leitura da V1), depois (produção V2) | aprovação lida pelo `ReleaseRecords` real; produção V2 contratada |
+| M2-11 | Procedência da execução no relatório e nas evidências: operador, identidade AWS usada (ARN, nunca segredo), versão e SHA do executor, modo, argumentos, carimbos UTC, chave de correlação com a trilha de auditoria (M3-12) | nada | esquema do relatório na CL-09 | M2-01 | Claude | offline | relatório JSON com os campos de procedência; decisão do owner sobre o que entra no recibo persistido |
 
 ### M3 — Validação integrada na AWS
 
@@ -77,11 +80,15 @@ Cada linha tem um responsável por papel, uma dependência explícita e um crit�
 | M3-01 | Identidade para execuções controladas (perfil nomeado local; depois trust OIDC para o `repository_id` da V2) | nenhuma role confia na V2 (T8) | decisão D6; trust nova fora do Terraform da V1 | Owner | Owner + Kiro | aws | `sts get-caller-identity` da identidade V2 registrada |
 | M3-02 | Local dos registros v2 (`v2/` nos buckets da V1 ou buckets próprios), versionamento `Enabled`, política: Deny de `PutObject` sem `If-None-Match` em `v2/*/receipts/*` e `v2/*/evidence/*`, **não** em `v2/*/state/*`; Deny de exclusão em `v2/*` | nada | D8g, D8h; Terraform próprio da V2 | M3-01 | Owner + Kiro (verificação) | aws | política lida e testada (M3-05) |
 | M3-03 | Permissões IAM (`s3:PutObject`, `GetObject`, `GetObjectVersion`, `ListBucketVersions` por prefixo; `ecr:*` mínimos; leitura do outro ambiente para a admissão) | nada | D8i | M3-01 | Owner + Kiro | aws | matriz de permissões verificada por leitura |
-| M3-04 | Imagens disponíveis para a demonstração (build tags da release mais recente no ECR DEV; **expiram em 7 dias**; V1 suspensa desde 2026-10-18) | tags `stable` persistem | decisão: rodar o build da V1 uma vez (reversível) ou esperar M2-03 | KI-05 | Owner | aws | release com build tags vivas identificada |
+| M3-04 | **Fonte do candidato para a demonstração na AWS.** Não existe release da V1 cujas unidades tenham bytes vivos: a V1 só publicava o par `go1-26` diariamente (última publicação em 2026-10-18T08:09Z, run 39110372592; build tags expiram ≈ 2026-10-25, mais até 24 h), e as unidades Python foram construídas pela última vez em 2026-10-04 pela certificação de catálogo descontinuada, da qual só os digests `stable` persistem | tags `stable` persistem; candidatos expirando | decisão do owner entre: (A) uma execução única e reversível do `catalog-certification.yml` da V1 (release com 16 artefatos assinados e atestados; a policy V2 da demonstração precisa listar todas as unidades da release, porque a V2 nunca recorta uma release); (B) a cadeia de build da V2 (M2-03, não alcançável em dias); (C) um registro sintético sobre digests copiados, em que a falha do Python vira recusa de gate (G5, A2-13) | KI-05 | Owner | aws | release com todas as unidades vivas identificada e a unidade Python da demonstração escolhida |
 | M3-05 | Conformidade hospedada do transporte (412 sobre marcador, 409, paginação real, 403, resposta perdida, throttling) | modelo offline | testes hospedados em prefixo descartável | M1-08, M3-02, M3-03 | Kiro | aws | relatório de conformidade |
 | M3-06 | **Demonstração DEV na AWS** (§4) = R2 | — | tudo acima | M1-06, M1-07, M3-04, M3-05 | Claude + Kiro | aws | R2 |
-| M3-07 | Modo sombra: a seleção da V2 reproduz cada `completed.json` histórico da V1 | nada | M1-03 + script de replay | M1-03, M3-01 | Kiro | depois | diff vazio sobre o histórico |
-| M3-08 | Raízes de confiança (identidades de assinatura V1 histórica + V2; D5) | `signing-identities.json` da V1 | lista de produtores aceitos nas policies V2 | D5 | Owner → Claude | aws | verificador aceita as duas identidades |
+| M3-07 | Modo sombra: a seleção da V2 reproduz cada `completed.json` histórico da V1 | nada | M1-03 + um leitor só de leitura do `state/<fw>.json` da V1 fora da porta `UnitStates` (que nunca lê a V1, CL-07 §A.2), para holds e watermarks do replay e do preflight do cutover + script de replay | M1-03, M3-01 | Kiro | depois | diff vazio sobre o histórico |
+| M3-08 | Raízes de confiança e produtores aceitos (D5): V1 histórica `alric-corp/alric-containers-image-base` (`repository_id` 1360616627, `owner_id` 178685987) e V2 `alric-corp/alric-containers-image-base-v2` (`repository_id` 1424800881, `owner_id` 178685987; ids lidos na API do GitHub em 2026-10-23) | `signing-identities.json` da V1 | lista de produtores aceitos nas policies V2; identidade de assinatura da V2 | D5 | Owner → Claude | aws | verificador aceita as duas identidades; policy de produtores registrada |
+| M3-09 | Infraestrutura como código da V2: raiz Terraform própria, backend de estado e chave próprios, identidade de plan/apply (as roles de infra da V1 confiam só no `repository_id` 1360616627), HCL do bucket ou prefixo `v2/` (M3-02), repositórios ECR próprios se o modo for paralelo isolado | nada; a infra da V1 não muda na construção inicial | decisão do owner sobre onde fica a IaC e a autorização de apply (acordo §11) | M3-01 | Claude + Kiro (leitura de volta) | aws | plan revisado e apply autorizado, com leitura de volta registrada |
+| M3-10 | **Contrato do ambiente controlado** da primeira execução real: modo (recomendado **paralelo isolado**, com bucket ou prefixo e repositórios próprios da V2 e cópia dos candidatos com referrers), porque evita o D-BOOT (`STABLE_DIVERGED` em estado ausente com `stable` existente), evita a perda irreversível do digest `stable` anterior da V1 em DEV (o ciclo de vida do ECR expira o digest antigo em ≈ 24 h depois que `stable` se move) e não altera a infra da V1; perfil nomeado; invocação única sem cron; preflight GO/NO_GO; o que o acordo §11 libera para aquela janela | nada | documento + preflight | M3-01, M3-02, M3-04 | Claude + Kiro | aws | documento aprovado pelo owner e preflight executado |
+| M3-11 | Segredos e tokens por modo, sem armazenar nada: token do GitHub com leitura de attestations no repositório do assinante (verificador), token do ECR obtido do perfil nomeado e passado às ferramentas por stdin (12 h), raiz TUF do Sigstore inicializada offline | V1 usa `github.token` nos workflows | plano por modo | M1-07, M3-01 | Claude + Kiro | aws | verificação real de uma imagem com cosign, sem segredo em argumento, log ou arquivo |
+| M3-12 | Trilha de auditoria das escritas e exclusões em `v2/*` e no ECR: o histórico de versões do S3 é a evidência das escritas (a listagem de versões), e o `Event history` do CloudTrail cobre só eventos de gerenciamento (ECR `PutImage`, IAM), não os eventos de dados do S3; decisão entre eventos de dados numa trail (custo), access logging do S3 ou o protocolo de leitura independente por versão | nada | decisão do owner + protocolo de leitura independente do Kiro (R2) | M3-02 | Owner + Kiro | aws | protocolo registrado e usado no aceite de M3-06 |
 
 ### M4 — Operação e transição
 
@@ -96,6 +103,8 @@ Cada linha tem um responsável por papel, uma dependência explícita e um crit�
 | M4-07 | Publicação do histórico (push, PRs, `main`), convenção de commits (D10), visibilidade (repos públicos expõem ids de conta) | nada no remoto | autorização do owner | D10 | Owner | depois | R7 |
 | M4-08 | Documentação para consumidores (contrato de verificação, tags, composição) | V1 `docs/` | transplante seletivo | M2-05 | Claude | depois | docs publicadas |
 | M4-09 | Dívidas herdadas que não entram em silêncio (Dependabot do site, `main` do executor sem proteção, piso de Python, HGC-04, Athena) | inventário §15 | decisões | D12 | Owner | depois | cada item decidido |
+| M4-10 | Retenção e custo: `v2/*/receipts` e `evidence` só crescem (unidades × (1 recibo + N eventos) por operação); versões de `state` ilimitadas; expiração ou não de versões não correntes; retenção de candidatos e referrers V2 no ECR (os referrers expiram ≈ 24 h depois do sujeito); artifacts do Actions | ADR-0005 (7 dias) e `ecr-retention.md` da V1 | política declarada por ambiente | M3-02, M3-09 | Claude → Owner | depois | política registrada e aplicada na IaC |
+| M4-11 | Empacotamento e release da própria CLI: regra de versão por integração, `--version` com versão e SHA do Git, instalação no runner a partir do checkout no SHA pinado (sem índice), entrada no inventário de pins, e a regra de que toda execução hospedada ou controlada roda um SHA registrado | `0.1.0.dev0` | regra + implementação | M2-01 | Claude | depois | release da CLI reproduzível e registrada |
 
 ## 4. Meta imediata: demonstração DEV com isolamento por unidade
 
@@ -114,7 +123,7 @@ Cada linha tem um responsável por papel, uma dependência explícita e um crit�
 | 5 | M2-01 CLI `plan`/`promote`/`reconcile` | comando executa o caso de uso real sobre o modelo S3 |
 | 6 | M2-02 execução do aceite KI-06 pelo CLI | gate verde, relatório no quadro |
 
-**Caminho crítico na AWS (M3-06):** M1-08 transporte real → M3-01/02/03 identidade, local e permissões → KI-05 (release store e ECR como estão) → M1-03 `ReleaseRecords` → M1-06 ECR + M1-07 verificador → M3-04 imagens vivas → M3-05 conformidade → M3-06 demonstração = R2.
+**Caminho crítico na AWS (M3-06):** D5 e D6 (produtores aceitos; identidade) → M3-04 fonte do candidato (decisão com prazo: os candidatos `go1-26` expiram ≈ 2026-10-25) → M3-10 contrato do ambiente controlado (modo, recomendado paralelo isolado) → M3-09 IaC da V2 + M3-02/03 local e permissões → M1-08 transporte real → KI-05 (release store e ECR como estão) → M1-03 `ReleaseRecords` → M1-06 ECR + M1-07 verificador + M3-11 tokens → M2-09 gates globais reais → M3-05 conformidade → M3-06 demonstração, com a leitura independente de M3-12 = R2.
 
 ## 5. Próximas duas semanas, por frente
 
@@ -139,7 +148,12 @@ Cada linha tem um responsável por papel, uma dependência explícita e um crit�
 | D12 HGC-04 e Athena | M4-09 | cutover |
 | P1–P3 políticas de `FAILED` | M2-07 | M2-07 |
 | Dependência de runtime para o transporte real (boto3 × CLI) | M1-08 | M1-08 |
-| M3-04 build tags expiradas (rodar o build da V1 uma vez ou esperar M2-03) | M3-06 | M3-04 |
+| M3-04 fonte do candidato (A execução única da certificação da V1; B build V2; C registro sintético) e a unidade Python da demonstração | M3-06 | ≈ 2026-10-25, antes de os candidatos `go1-26` expirarem |
+| M3-10 modo da primeira execução real (paralelo isolado recomendado; titular aceita a irreversibilidade do `stable` anterior) | M3-06, M3-09 | M3-09 |
+| M3-09 local da IaC da V2 e autorização de apply | M3-02, M3-03 | M3-02 |
+| M3-12 trilha de auditoria (eventos de dados do S3 × leitura independente por versão) | R2 | M3-06 |
+| M2-10 quem produz a `Approval` na V2 | M2-05 | M2-05 |
+| M4-10 retenção e custo por ambiente | M4-06 | cutover |
 | Autorização de push, PR e publicação do histórico | R7 | a combinar |
 
 ## 7. Backlog não bloqueante
@@ -149,9 +163,8 @@ Observações editoriais, lacunas de teste com implementação correta e melhori
 | ID | Item | Origem |
 | --- | --- | --- |
 | B-CL06-1 | Enumeração de versões sem teto de páginas além da detecção de ciclo: um transporte que responde páginas truncadas com marcadores sempre novos é seguido indefinidamente (conforme o contrato, item 4; a validação hospedada decide se um teto declarado é necessário) | revisão CL-06, lente chaves/enumeração (KE-01) |
-| B-CL06-2 | Os testes do adapter não afirmam a ordem de leitura por chave em `history`/`evidence` (implementação correta) | revisão CL-06 (KE-02) |
-| B-CL06-3 | Vínculo chave × conteúdo não testado na dimensão da unidade, nem o prefixo de evidência armazenado como chave (implementação correta) | revisão CL-06 (KE-03) |
-| B-CL06-4 | Observações das lentes restantes da revisão pós-integração (codec, create-once e matriz, testes e aceite, integração com casos de uso, mutantes), a anexar quando concluírem | revisão CL-06 |
+| B-CL06-2 | **Endurecimento dos testes da CL-06** (implementação correta em todos os casos, verificada por sondas e por mutantes sobreviventes; entrega pequena do Codex depois da CO-03): ordem de leitura por chave e primeiro erro em `history`/`evidence` (KE-02, MP-05; o modelo já lista em ordem, por isso o mutante sobrevive); vínculo chave × conteúdo por `read`/`history`/`evidence`, inclusive na dimensão da unidade, e o prefixo de evidência armazenado como chave (KE-03, MP-02, único cenário de `read` do item 10 exercitado só por `create`/`record`); política de histórico (versão `null`, várias versões, marcador) por `read` e `evidence` (MP-03); falha numa página posterior da enumeração de chave exata em `read` e na inspeção prévia, sem resultado parcial (MP-04); 404 `NoSuchBucket` na listagem em `history`/`evidence` e na inspeção prévia (MP-06); entrada fora do prefixo com chave `v2/` bem formada (MP-01); `ResponseLost` depois da escrita aceita e depois do 412, 403 na leitura de comparação, id de versão só com espaços (COM-02); `ResponseLost` e 4xx/3xx não classificados na listagem e na leitura (TA-02); chaves fora de ordem com separadores canônicos (CODEC-02). Os testes assassinos e as sondas das lentes ficam em `_out/claude/review-cl06-2026-10-23/` | revisão CL-06 (6 lentes, 18 observações, nenhuma material) |
+| B-CL06-3 | Editorial: três testes usam o atributo privado `_mock_wraps` do `Mock` da stdlib (COM-01, TA-01); a mensagem de uma escrita recusada diz `write_accepted=unknown` também no 409 e no 403, em que o contrato afirma que a escrita não foi aplicada (COM-03, PUI-01); o codec classifica corpo que não é `bytes` como `RecordIntegrityError`, enquanto o adapter já o trata antes como `Indeterminate`, caminho inalcançável pela porta (CODEC-03) | revisão CL-06 |
 | B-OPEN-1 | `resume` manual com `op_id` novo sobre os holds de uma operação `PROMOTED` incompleta (sondagem do autor, sem teste permanente) | G2 §9 |
 | B-OPEN-2 | erro na leitura de `stable` junto com recibo divergente da release fica `INDETERMINATE` | G2.1 precedence |
 | B-OPEN-3 | perda do relatório depois de uma porta que viola o tipo | CL-05B I1 |
@@ -163,7 +176,8 @@ Observações editoriais, lacunas de teste com implementação correta e melhori
 
 | Risco | Efeito | Mitigação |
 | --- | --- | --- |
-| Build tags da V1 expiram (7 dias) com a V1 suspensa | sem imagem com tag imutável para a demonstração na AWS | M3-04: decidir cedo; `stable` persiste e serve para `read_stable` |
+| Build tags da V1 expiram (7 dias) com a V1 suspensa; só o par `go1-26` tem candidatos recentes, e esses expiram ≈ 2026-10-25 | sem release multi-unidade com bytes vivos para a demonstração na AWS | M3-04: decidir a fonte do candidato antes do prazo; `stable` persiste e serve para `read_stable` |
+| Escrita da V2 no `stable` DEV da V1 (modo titular) | o digest `stable` anterior perde a única tag que o protegia e expira em ≈ 24 h: sem alvo de rollback | M3-10: primeira execução real em modo paralelo isolado, ou re-tag imutável do digest anterior antes de escrever |
 | Nenhuma role confia no repositório V2 (T8) | leitura e escrita AWS só por perfil local | D6 agora; trust OIDC antes de M4 |
 | Exclusividade de escritores não é técnica (G01) | duas Factories escrevendo | V1 permanece desligada; cutover só com janela exclusiva (M4-06) |
 | Rodadas de revisão por detalhe editorial | coordenação cara, pouco produto | gate único por capacidade; backlog §7 |
