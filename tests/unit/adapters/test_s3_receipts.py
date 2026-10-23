@@ -497,6 +497,429 @@ class StoragePolicyTests(unittest.TestCase):
             self.assertEqual(names(transport), ['list_versions'])
 
 
+class EnumerationIdentityRegressionTests(unittest.TestCase):
+    """Close B-CL06-2/B-CL06-3 without changing storage or domain semantics."""
+
+    def test_history_finishes_public_pages_then_reads_versions_in_key_order(self):
+        bucket, transport, adapter = arrangement(page_size=1)
+        stored = {}
+        receipts = []
+        for run in (3, 2, 10):
+            receipt = replace(RECEIPT, op_id=OperationId.parse(f'op-promote-r{run}-a1'))
+            key = HISTORY + str(receipt.op_id) + '.json'
+            stored[key] = bucket.put_object(key, encode_receipt(receipt))
+            receipts.append(receipt)
+
+        self.assertEqual(adapter.history(ENV, UNIT),
+                         tuple(sorted(receipts, key=lambda record: str(record.op_id))))
+        self.assertEqual(names(transport), ['list_versions'] * 3 + ['get_version'] * 3)
+        self.assertEqual([call.args for call in transport.get_version.call_args_list],
+                         [(key, stored[key]) for key in sorted(stored)])
+        self.assertEqual([call.args[0] for call in transport.get_version.call_args_list],
+                         [HISTORY + f'op-promote-r{run}-a1.json' for run in (10, 2, 3)])
+
+    def test_evidence_reads_in_key_order_but_returns_in_evidence_kind_order(self):
+        bucket, transport, adapter = arrangement(page_size=1)
+        stored = {}
+        events = {}
+        for kind in (EvidenceKind.STARTED, EvidenceKind.FAILED, EvidenceKind.COMPLETED):
+            event = replace(EVENT, kind=kind)
+            key = EVIDENCE + kind.value + '.json'
+            stored[key] = bucket.put_object(key, encode_evidence(event))
+            events[kind] = event
+
+        self.assertEqual(adapter.evidence(ENV, UNIT, OP),
+                         (events[EvidenceKind.STARTED], events[EvidenceKind.COMPLETED],
+                          events[EvidenceKind.FAILED]))
+        self.assertEqual(names(transport), ['list_versions'] * 3 + ['get_version'] * 3)
+        self.assertEqual([call.args for call in transport.get_version.call_args_list],
+                         [(EVIDENCE + kind + '.json', stored[EVIDENCE + kind + '.json'])
+                          for kind in ('COMPLETED', 'FAILED', 'STARTED')])
+
+    def test_defensive_unordered_pages_are_fully_enumerated_before_key_order_reads(self):
+        # The internal contract does not use the order of returned entries.
+        # These fixed responses test that rule, not persistence or hosted S3 order.
+        receipts = [replace(RECEIPT, op_id=OperationId.parse(f'op-promote-r{run}-a1'))
+                    for run in (10, 2, 3)]
+        events = [replace(EVENT, kind=kind) for kind in
+                  (EvidenceKind.COMPLETED, EvidenceKind.FAILED, EvidenceKind.STARTED)]
+        cases = (
+            ('history', (ENV, UNIT), HISTORY,
+             [(HISTORY + str(record.op_id) + '.json', record, encode_receipt(record))
+              for record in receipts], tuple(receipts)),
+            ('evidence', (ENV, UNIT, OP), EVIDENCE,
+             [(EVIDENCE + record.kind.value + '.json', record, encode_evidence(record))
+              for record in events], (events[2], events[0], events[1])),
+        )
+        for method, args, prefix, rows, expected in cases:
+            with self.subTest(method=method):
+                # Version identifiers deliberately have a different lexical order.
+                entries = [ListedVersion(key, version, False)
+                           for (key, _, _), version in zip(rows, ('opaque-z', 'opaque-a', 'opaque-m'))]
+                markers = (('opaque-key-a', 'opaque-version-a'),
+                           ('opaque-key-b', 'opaque-version-b'))
+                steps = [
+                    Step('list_versions', (prefix, None, None),
+                         ListingPage((entries[2],), True, *markers[0])),
+                    Step('list_versions', (prefix, *markers[0]),
+                         ListingPage((entries[0],), True, *markers[1])),
+                    Step('list_versions', (prefix, *markers[1]), page(entries[1])),
+                    *(Step('get_version', (entry.key, entry.version_id), row[2])
+                      for entry, row in zip(entries, rows)),
+                ]
+                transport = ScriptedTransport(steps)
+                self.assertEqual(getattr(S3TerminalReceipts(transport), method)(*args), expected)
+                transport.assert_finished()
+                self.assertEqual([call[0] for call in transport.calls],
+                                 ['list_versions'] * 3 + ['get_version'] * 3)
+
+    def test_receipt_payload_for_another_unit_is_rejected_without_filter_or_write(self):
+        foreign = replace(RECEIPT, unit=UnitId.parse('python3-13'),
+                          digests=(('python3-13', 'sha256:' + 'c' * 64),))
+        body = encode_receipt(foreign)
+        for method, args in (('read', (ENV, UNIT, OP)), ('history', (ENV, UNIT)),
+                             ('create', (RECEIPT,))):
+            with self.subTest(method=method):
+                bucket, transport, adapter = arrangement(page_size=1)
+                version = bucket.put_object(KEY, body)
+                before = bucket.list_object_versions(KEY)
+                with self.assertRaises(RecordIntegrityError):
+                    getattr(adapter, method)(*args)
+                self.assertEqual(names(transport), ['list_versions', 'get_version'])
+                self.assertEqual(bucket.list_object_versions(KEY), before)
+                self.assertEqual(bucket.get_object(KEY, version_id=version).body, body)
+
+    def test_event_payload_for_another_unit_is_rejected_without_filter_or_write(self):
+        foreign = replace(EVENT, unit=UnitId.parse('python3-13'))
+        body = encode_evidence(foreign)
+        for method, args in (('evidence', (ENV, UNIT, OP)), ('record', (EVENT,))):
+            with self.subTest(method=method):
+                bucket, transport, adapter = arrangement(page_size=1)
+                version = bucket.put_object(EVENT_KEY, body)
+                before = bucket.list_object_versions(EVENT_KEY)
+                with self.assertRaises(RecordIntegrityError):
+                    getattr(adapter, method)(*args)
+                self.assertEqual(names(transport), ['list_versions', 'get_version'])
+                self.assertEqual(bucket.list_object_versions(EVENT_KEY), before)
+                self.assertEqual(bucket.get_object(EVENT_KEY, version_id=version).body, body)
+
+    def test_evidence_prefix_stored_as_an_object_is_not_filtered_as_a_folder(self):
+        bucket, transport, adapter = arrangement(page_size=1)
+        body = encode_evidence(EVENT)
+        bare_version = bucket.put_object(EVIDENCE, body)
+        event_version = bucket.put_object(EVENT_KEY, body)
+        first = bucket.list_object_versions(EVIDENCE)
+        second = bucket.list_object_versions(EVIDENCE, key_marker=first.next_key_marker,
+                                             version_id_marker=first.next_version_id_marker)
+        with self.assertRaises(RecordIntegrityError):
+            adapter.evidence(ENV, UNIT, OP)
+        self.assertEqual(names(transport), ['list_versions', 'list_versions'])
+        self.assertEqual(bucket.list_object_versions(EVIDENCE), first)
+        self.assertEqual(bucket.list_object_versions(EVIDENCE, key_marker=first.next_key_marker,
+                                                    version_id_marker=first.next_version_id_marker), second)
+        self.assertEqual(bucket.get_object(EVIDENCE, version_id=bare_version).body, body)
+        self.assertEqual(bucket.get_object(EVENT_KEY, version_id=event_version).body, body)
+
+
+class RemoteBoundaryRegressionTests(unittest.TestCase):
+    """CL-06 review backlog: error boundaries and complete public observations."""
+
+    @staticmethod
+    def cases():
+        return (
+            ('read', (ENV, UNIT, OP), KEY, KEY, encode_receipt(RECEIPT)),
+            ('history', (ENV, UNIT), KEY, HISTORY, encode_receipt(RECEIPT)),
+            ('evidence', (ENV, UNIT, OP), EVENT_KEY, EVIDENCE, encode_evidence(EVENT)),
+            ('create', (RECEIPT,), KEY, KEY, encode_receipt(RECEIPT)),
+            ('record', (EVENT,), EVENT_KEY, EVENT_KEY, encode_evidence(EVENT)),
+        )
+
+    @staticmethod
+    def stored_versions(bucket, prefix):
+        result, marker = [], (None, None)
+        while True:
+            observed = bucket.list_object_versions(prefix, key_marker=marker[0],
+                                                   version_id_marker=marker[1])
+            result.extend((entry.key, entry.version_id, entry.is_delete_marker)
+                          for entry in observed.versions)
+            if not observed.is_truncated:
+                return tuple(result)
+            marker = observed.next_key_marker, observed.next_version_id_marker
+
+    def assert_remote_diagnostic(self, error, method, operation, key, accepted, fault,
+                                 version=None):
+        for text in (method, operation, key, f'write_accepted={accepted}'):
+            self.assertIn(text, str(error))
+        expected = StorageError if isinstance(fault, S3Error) else ResponseLost
+        self.assertIsInstance(error.__cause__, expected)
+        self.assertIs(error.__cause__.__cause__, fault)
+        if isinstance(fault, S3Error):
+            self.assertIn(str(fault.status), str(error))
+            self.assertIn(fault.code, str(error))
+        else:
+            self.assertIn('response lost', str(error))
+        if accepted:
+            self.assertIn(f'version_id={version!r}', str(error))
+
+    def test_response_lost_during_verification_preserves_the_accepted_write(self):
+        for method, record, key, encode in writes():
+            for primitive, operation in (('list_object_versions', 'list_versions'),
+                                          ('get_object', 'get_version')):
+                with self.subTest(method=method, primitive=primitive):
+                    bucket = FakeBucket(page_size=1)
+                    bridge = ModelTransport(bucket)
+                    transport = Mock(wraps=bridge)
+                    adapter = S3TerminalReceipts(transport)
+                    fault = WriteResponseLost(False)
+                    accepted = []
+
+                    def arm_after_put(k, body):
+                        version = bridge.put_if_absent(k, body)
+                        accepted.append(version)
+                        bucket.fail(primitive, fault)
+                        return version
+
+                    transport.put_if_absent.side_effect = arm_after_put
+                    with self.assertRaises(Indeterminate) as caught:
+                        getattr(adapter, method)(record)
+                    self.assert_remote_diagnostic(caught.exception, method, operation, key,
+                                                   True, fault, accepted[0])
+                    expected = ['list_versions', 'put_if_absent', 'list_versions']
+                    if operation == 'get_version':
+                        expected.append('get_version')
+                    self.assertEqual(names(transport), expected)
+                    self.assertEqual(self.stored_versions(bucket, key), ((key, accepted[0], False),))
+                    self.assertEqual(bucket.get_object(key, version_id=accepted[0]).body, encode(record))
+
+    def test_response_lost_after_412_never_retries_or_hides_the_existing_object(self):
+        # The extra writer is an observation interleaving, not a valid G1 writer.
+        for method, record, key, encode in writes():
+            for primitive, operation in (('list_object_versions', 'list_versions'),
+                                          ('get_object', 'get_version')):
+                with self.subTest(method=method, primitive=primitive):
+                    bucket = FakeBucket(page_size=1)
+                    bridge = ModelTransport(bucket)
+                    transport = Mock(wraps=bridge)
+                    adapter = S3TerminalReceipts(transport)
+                    fault = WriteResponseLost(False)
+                    existing = []
+
+                    def interleave_then_put(k, body):
+                        existing.append(bucket.put_object(k, encode(record)))
+                        bucket.fail('put_object', S3Error(412, 'PreconditionFailed'))
+                        bucket.fail(primitive, fault)
+                        return bridge.put_if_absent(k, body)
+
+                    transport.put_if_absent.side_effect = interleave_then_put
+                    with self.assertRaises(Indeterminate) as caught:
+                        getattr(adapter, method)(record)
+                    self.assert_remote_diagnostic(caught.exception, method, operation, key, False, fault)
+                    expected = ['list_versions', 'put_if_absent', 'list_versions']
+                    if operation == 'get_version':
+                        expected.append('get_version')
+                    self.assertEqual(names(transport), expected)
+                    self.assertEqual(self.stored_versions(bucket, key), ((key, existing[0], False),))
+                    self.assertEqual(bucket.get_object(key, version_id=existing[0]).body, encode(record))
+
+    def test_denied_comparison_is_access_denied_before_or_after_412(self):
+        for method, record, key, encode in writes():
+            for interleaved in (False, True):
+                with self.subTest(method=method, interleaved=interleaved):
+                    bucket = FakeBucket()
+                    bridge = ModelTransport(bucket)
+                    transport = Mock(wraps=bridge)
+                    adapter = S3TerminalReceipts(transport)
+                    fault = S3Error(403, 'AccessDenied', 'comparison denied')
+                    existing = []
+                    if interleaved:
+                        def interleave_then_put(k, body):
+                            existing.append(bucket.put_object(k, encode(record)))
+                            bucket.fail('put_object', S3Error(412, 'PreconditionFailed'))
+                            bucket.fail('get_object', fault)
+                            return bridge.put_if_absent(k, body)
+                        transport.put_if_absent.side_effect = interleave_then_put
+                    else:
+                        existing.append(bucket.put_object(key, encode(record)))
+                        bucket.fail('get_object', fault)
+                    with self.assertRaises(AccessDenied) as caught:
+                        getattr(adapter, method)(record)
+                    self.assert_remote_diagnostic(caught.exception, method, 'get_version', key, False, fault)
+                    self.assertEqual(names(transport),
+                                     ['list_versions', 'put_if_absent', 'list_versions', 'get_version']
+                                     if interleaved else ['list_versions', 'get_version'])
+                    self.assertEqual(self.stored_versions(bucket, key), ((key, existing[0], False),))
+                    self.assertEqual(bucket.get_object(key, version_id=existing[0]).body, encode(record))
+
+    def test_defensive_whitespace_version_identifier_is_opaque_and_not_stripped(self):
+        # The transport contract requires nonempty opaque identifiers; this is
+        # a defensive type/identity case, not a claim about hosted S3 id syntax.
+        for method, record, key, encode in writes():
+            for version in (' ', ' \t '):
+                for created in (False, True):
+                    with self.subTest(method=method, version=repr(version), created=created):
+                        listed = page(ListedVersion(key, version, False))
+                        steps = ([Step('list_versions', (key, None, None), EMPTY),
+                                  Step('put_if_absent', (key, encode(record)), version)] if created else [])
+                        steps.extend((Step('list_versions', (key, None, None), listed),
+                                      Step('get_version', (key, version), encode(record))))
+                        transport = ScriptedTransport(steps)
+                        result = getattr(S3TerminalReceipts(transport), method)(record)
+                        self.assertEqual(result, CreateOutcome.CREATED if created else CreateOutcome.ALREADY_PRESENT)
+                        transport.assert_finished()
+
+    def test_listing_response_loss_and_unclassified_errors_never_become_absence(self):
+        for method, args, key, prefix, body in self.cases():
+            for error_kind in ('lost', '400', '301'):
+                with self.subTest(method=method, error=error_kind):
+                    bucket, transport, adapter = arrangement(page_size=1)
+                    version = bucket.put_object(key, body)
+                    fault = (WriteResponseLost(False) if error_kind == 'lost' else
+                             S3Error(int(error_kind), 'InvalidArgument' if error_kind == '400'
+                                     else 'PermanentRedirect', 'unclassified remote answer'))
+                    bucket.fail('list_object_versions', fault)
+                    with self.assertRaises(Indeterminate) as caught:
+                        getattr(adapter, method)(*args)
+                    self.assert_remote_diagnostic(caught.exception, method, 'list_versions', prefix, False, fault)
+                    self.assertEqual(names(transport), ['list_versions'])
+                    self.assertEqual(self.stored_versions(bucket, key), ((key, version, False),))
+                    self.assertEqual(bucket.get_object(key, version_id=version).body, body)
+
+    def test_version_read_response_loss_and_unclassified_errors_never_return_partial_content(self):
+        for method, args, key, prefix, body in self.cases():
+            for error_kind in ('lost', '400', '301'):
+                with self.subTest(method=method, error=error_kind):
+                    bucket, transport, adapter = arrangement(page_size=1)
+                    version = bucket.put_object(key, body)
+                    fault = (WriteResponseLost(False) if error_kind == 'lost' else
+                             S3Error(int(error_kind), 'InvalidArgument' if error_kind == '400'
+                                     else 'PermanentRedirect', 'unclassified remote answer'))
+                    bucket.fail('get_object', fault)
+                    with self.assertRaises(Indeterminate) as caught:
+                        getattr(adapter, method)(*args)
+                    self.assert_remote_diagnostic(caught.exception, method, 'get_version', key, False, fault)
+                    self.assertEqual(names(transport), ['list_versions', 'get_version'])
+                    self.assertEqual(self.stored_versions(bucket, key), ((key, version, False),))
+                    self.assertEqual(bucket.get_object(key, version_id=version).body, body)
+
+    def test_read_and_evidence_apply_strict_history_before_reading_content(self):
+        for method, args, key, prefix, body in self.cases()[:3:2]:
+            for invalid in ('null', 'multiple', 'marker', 'historical_marker'):
+                with self.subTest(method=method, invalid=invalid):
+                    bucket, transport, adapter = arrangement(page_size=1,
+                                                              versioning='Suspended' if invalid == 'null' else 'Enabled')
+                    bucket.put_object(key, body)
+                    if invalid == 'multiple':
+                        bucket.put_object(key, body)
+                    elif invalid in ('marker', 'historical_marker'):
+                        bucket.delete_object(key)
+                        if invalid == 'historical_marker':
+                            bucket.put_object(key, body)
+                    before = self.stored_versions(bucket, key)
+                    with self.assertRaises(RecordIntegrityError):
+                        getattr(adapter, method)(*args)
+                    self.assertEqual(names(transport), ['list_versions'] * len(before))
+                    self.assertEqual(self.stored_versions(bucket, key), before)
+
+    def test_later_exact_key_page_failure_precedes_history_judgment_or_writing(self):
+        for method, args, key, prefix, body in self.cases():
+            if method not in ('read', 'create', 'record'):
+                continue
+            for status, expected in ((403, AccessDenied), (500, Indeterminate)):
+                with self.subTest(method=method, status=status):
+                    bucket, transport, adapter = arrangement(page_size=1)
+                    bucket.put_object(key, body)
+                    bucket.put_object(key, body)
+                    before = self.stored_versions(bucket, key)
+                    fault = S3Error(status, 'AccessDenied' if status == 403 else 'InternalError')
+                    bucket.fail('list_object_versions', fault, when=lambda p, k, v: k is not None)
+                    with self.assertRaises(expected) as caught:
+                        getattr(adapter, method)(*args)
+                    self.assert_remote_diagnostic(caught.exception, method, 'list_versions', key, False, fault)
+                    self.assertEqual(names(transport), ['list_versions', 'list_versions'])
+                    self.assertEqual(self.stored_versions(bucket, key), before)
+
+    def test_missing_bucket_during_listing_is_never_an_empty_result_or_write_permission(self):
+        for method, args, key, prefix, body in self.cases():
+            with self.subTest(method=method):
+                bucket, transport, adapter = arrangement()
+                bucket.exists = False
+                with self.assertRaises(Indeterminate) as caught:
+                    getattr(adapter, method)(*args)
+                self.assertIn('404', str(caught.exception))
+                self.assertIn('NoSuchBucket', str(caught.exception))
+                for text in (method, 'list_versions', prefix, 'write_accepted=False'):
+                    self.assertIn(text, str(caught.exception))
+                self.assertIsInstance(caught.exception.__cause__, StorageError)
+                self.assertEqual(names(transport), ['list_versions'])
+
+    def test_defensive_well_formed_v2_key_outside_the_requested_prefix_is_not_filtered(self):
+        for method, args, key, prefix, body in self.cases():
+            with self.subTest(method=method):
+                foreign_key = key.replace('/DEV/', '/HOM/', 1)
+                transport = ScriptedTransport((Step('list_versions', (prefix, None, None),
+                                                     page(ListedVersion(foreign_key, 'opaque', False))),))
+                with self.assertRaises(Indeterminate) as caught:
+                    getattr(S3TerminalReceipts(transport), method)(*args)
+                self.assertIn('entry outside requested prefix', str(caught.exception))
+                transport.assert_finished()
+
+    def test_read_history_and_evidence_bind_every_key_identity_dimension(self):
+        receipt_changes = (
+            {'environment': Environment.HOM},
+            {'unit': UnitId('python3-13'), 'digests': (('python3-13', 'sha256:' + 'c' * 64),)},
+            {'op_id': OperationId.parse('op-promote-r201-a1')},
+        )
+        event_changes = (
+            {'environment': Environment.HOM}, {'unit': UnitId('python3-13')},
+            {'op_id': OperationId.parse('op-promote-r201-a1')}, {'kind': EvidenceKind.FAILED},
+        )
+        for method, args, key, prefix, _ in self.cases()[:3]:
+            for change in event_changes if method == 'evidence' else receipt_changes:
+                with self.subTest(method=method, change=change):
+                    bucket, transport, adapter = arrangement(page_size=1)
+                    body = (encode_evidence(replace(EVENT, **change)) if method == 'evidence'
+                            else encode_receipt(replace(RECEIPT, **change)))
+                    version = bucket.put_object(key, body)
+                    before = self.stored_versions(bucket, key)
+                    with self.assertRaises(RecordIntegrityError):
+                        getattr(adapter, method)(*args)
+                    self.assertEqual(names(transport), ['list_versions', 'get_version'])
+                    self.assertEqual(self.stored_versions(bucket, key), before)
+                    self.assertEqual(bucket.get_object(key, version_id=version).body, body)
+
+    def test_defensive_first_error_is_selected_by_key_and_stops_later_content_reads(self):
+        receipts = [replace(RECEIPT, op_id=OperationId.parse(f'op-promote-r{run}-a1'))
+                    for run in (10, 2, 3)]
+        events = [replace(EVENT, kind=kind) for kind in
+                  (EvidenceKind.COMPLETED, EvidenceKind.FAILED, EvidenceKind.STARTED)]
+        cases = (
+            ('history', (ENV, UNIT), HISTORY,
+             [(HISTORY + str(record.op_id) + '.json', encode_receipt(record)) for record in receipts]),
+            ('evidence', (ENV, UNIT, OP), EVIDENCE,
+             [(EVIDENCE + record.kind.value + '.json', encode_evidence(record)) for record in events]),
+        )
+        for method, args, prefix, rows in cases:
+            for failure_index in (0, 1):
+                for denied in (False, True):
+                    with self.subTest(method=method, failure_index=failure_index, denied=denied):
+                        entries = [ListedVersion(key, version, False)
+                                   for (key, _), version in zip(rows, ('opaque-z', 'opaque-a', 'opaque-m'))]
+                        failure = StorageError(403, 'AccessDenied') if denied else b'{}'
+                        steps = [Step('list_versions', (prefix, None, None), page(*reversed(entries)))]
+                        steps.extend(Step('get_version', (entries[index].key, entries[index].version_id),
+                                          failure if index == failure_index else rows[index][1])
+                                     for index in range(failure_index + 1))
+                        transport = ScriptedTransport(steps)
+                        with self.assertRaises(AccessDenied if denied else RecordIntegrityError) as caught:
+                            getattr(S3TerminalReceipts(transport), method)(*args)
+                        self.assertIn(entries[failure_index].key, str(caught.exception))
+                        if denied:
+                            self.assertIs(caught.exception.__cause__, failure)
+                        transport.assert_finished()
+                        self.assertEqual([call[0] for call in transport.calls],
+                                         ['list_versions'] + ['get_version'] * (failure_index + 1))
+
+
 class DefensiveTransportTests(unittest.TestCase):
     """Fixed protocol violations, not a second store or proof of valid G1 concurrency."""
 

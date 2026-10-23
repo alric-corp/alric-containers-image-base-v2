@@ -8,6 +8,7 @@ import unittest
 from distroless_factory.adapters.receipt_codec import (
     decode_evidence, decode_receipt, encode_evidence, encode_receipt,
 )
+from distroless_factory.adapters.s3_receipts import S3TerminalReceipts
 from distroless_factory.lifecycle.identity import (
     OperationId, ProducerIdentity, ReleaseId, ReleaseRef, UnitId,
 )
@@ -15,7 +16,9 @@ from distroless_factory.lifecycle.model import (
     FAILABLE_PHASES, DerivedEvidence, Environment, EvidenceKind, OperationPhase,
     TerminalReceipt, TerminalStatus,
 )
-from distroless_factory.lifecycle.ports import RecordIntegrityError
+from distroless_factory.lifecycle.ports import CreateOutcome, RecordConflict, RecordIntegrityError
+from tests.reference_s3.model import FakeBucket
+from tests.unit.adapters.model_transport import ModelTransport
 
 # These bytes, lengths and hashes are literal published contract vectors, not
 # generated from the implementation being tested.
@@ -62,6 +65,16 @@ class MutableOffset(tzinfo):
         return self.value
 
 
+class FoldSensitiveOffset(tzinfo):
+    """Synthetic ambiguous local hour, independent of host timezone databases."""
+
+    def utcoffset(self, dt):
+        return timedelta(hours=-4-dt.fold)
+
+    def dst(self, dt):
+        return timedelta(0)
+
+
 class FixedVectorsTests(unittest.TestCase):
     def test_promoted_vector(self):
         self.assertEqual(len(V1), 504)
@@ -88,6 +101,50 @@ class FixedVectorsTests(unittest.TestCase):
         other = NOW.astimezone(timezone(timedelta(hours=-3, minutes=-30)))
         self.assertEqual(encode_receipt(replace(promoted(), completed_at=other)), V1)
         self.assertEqual(encode_evidence(replace(event(), recorded_at=other)), V3)
+
+    def test_fold_sensitive_instants_keep_their_utc_bytes_despite_python_equality(self):
+        offset = FoldSensitiveOffset()
+        for fold, expected_time in ((0, b'2026-11-01T05:30:00.123456Z'),
+                                    (1, b'2026-11-01T06:30:00.123456Z')):
+            local = datetime(2026, 11, 1, 1, 30, 0, 123456, tzinfo=offset, fold=fold)
+            expected_utc = datetime(2026, 11, 1, 5+fold, 30, 0, 123456, tzinfo=timezone.utc)
+            for factory, field, vector, encode, decode in (
+                (promoted, 'completed_at', V1, encode_receipt, decode_receipt),
+                (event, 'recorded_at', V3, encode_evidence, decode_evidence),
+            ):
+                with self.subTest(fold=fold, record=field):
+                    original = replace(factory(), **{field:local})
+                    expected = vector.replace(b'2026-10-19T12:00:00.123456Z', expected_time)
+                    self.assertEqual(encode(original), expected)
+                    decoded = decode(expected)
+                    self.assertEqual(getattr(decoded, field), expected_utc)
+                    self.assertNotEqual(getattr(decoded, field), local)
+                    self.assertEqual(encode(decoded), expected)
+
+    def test_fold_sensitive_receipts_use_bytes_for_storage_identity(self):
+        for fold in (0, 1):
+            with self.subTest(fold=fold):
+                offset = FoldSensitiveOffset()
+                local = datetime(2026, 11, 1, 1, 30, 0, 123456, tzinfo=offset, fold=fold)
+                original = replace(promoted(), completed_at=local)
+                other_fold = replace(original, completed_at=local.replace(fold=1-fold))
+                self.assertEqual(original, other_fold)  # Python ignores fold for the same tzinfo.
+                self.assertNotEqual(encode_receipt(original), encode_receipt(other_fold))
+                bucket = FakeBucket(page_size=1)
+                adapter = S3TerminalReceipts(ModelTransport(bucket))
+                self.assertEqual(adapter.create(original), CreateOutcome.CREATED)
+                observed = adapter.read(Environment.DEV, original.unit, original.op_id)
+                self.assertNotEqual(observed, original)  # Cross-zone fold equality differs.
+                key = 'v2/DEV/receipts/go1-26/op-promote-r200-a1.json'
+                before = bucket.list_object_versions(key)
+                self.assertEqual(adapter.create(observed), CreateOutcome.ALREADY_PRESENT)
+                self.assertEqual(adapter.create(original), CreateOutcome.ALREADY_PRESENT)
+                with self.assertRaises(RecordConflict):
+                    adapter.create(other_fold)
+                self.assertEqual(bucket.list_object_versions(key), before)
+                self.assertEqual(len(before.versions), 1)
+                self.assertEqual(bucket.get_object(key, version_id=before.versions[0].version_id).body,
+                                 encode_receipt(original))
 
     def test_all_failable_phases_roundtrip(self):
         for phase in FAILABLE_PHASES:
@@ -303,6 +360,31 @@ class InvalidStoredDocumentTests(unittest.TestCase):
             '2026-10-19T12:00:00.123456z', '2026-10-19 12:00:00.123456Z',
             '2026-02-29T12:00:00.123456Z', '2026-10-19T12:00:60.123456Z',
             '0000-01-01T00:00:00.000000Z', '10000-01-01T00:00:00.000000Z'))
+
+    def test_key_order_is_strict_even_with_canonical_separators_at_every_level(self):
+        for vector, decode in ((V1, decode_receipt), (V3, decode_evidence)):
+            for path in ((), ('release',), ('release', 'producer')):
+                with self.subTest(vector=vector, path=path):
+                    value = json.loads(vector)
+                    node = value
+                    for name in path:
+                        node = node[name]
+                    reordered = dict(reversed(tuple(node.items())))
+                    if path:
+                        parent = value
+                        for name in path[:-1]:
+                            parent = parent[name]
+                        parent[path[-1]] = reordered
+                    else:
+                        value = reordered
+                    body = json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+                    self.assertEqual(json.loads(body), json.loads(vector))
+                    self.assertNotEqual(body, vector)
+                    self.assertTrue(body.isascii())
+                    self.assertNotIn(b': ', body)
+                    self.assertNotIn(b', ', body)
+                    with self.assertRaises(RecordIntegrityError):
+                        decode(body)
 
     def test_noncanonical_representations_are_not_normalized(self):
         self.assert_invalid((b' ' + V1, V1 + b'\n', V1.replace(b':', b': ', 1),

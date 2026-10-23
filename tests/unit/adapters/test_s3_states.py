@@ -16,7 +16,7 @@ from distroless_factory.lifecycle.model import (
 )
 from distroless_factory.lifecycle.ports import AccessDenied, Indeterminate, RecordIntegrityError
 from distroless_factory.lifecycle.usecases import (
-    READ_BACK_ATTEMPTS, ReconcileClass, ReconcileMode, UnitOutcome, execute_promotion,
+    READ_BACK_ATTEMPTS, Attempt, EndCause, ReconcileClass, ReconcileMode, UnitOutcome, execute_promotion,
     plan_promotion, reconcile_operation,
 )
 from tests.architecture.test_domain_import import probe
@@ -391,7 +391,7 @@ class LifecycleOnBothS3PortsTests(unittest.TestCase):
                 tuple(ports.receipts.evidence(DEV, unit, OP) for unit in (GO, PY)))
 
     def test_success_and_each_local_python_failure_match_the_application_fakes(self):
-        for fault in ('none', 'trust', 'lost_stable_write', 'indeterminate_readback'):
+        for fault in ('none', 'trust', 'lost_stable_write'):
             results = []
             for s3 in (False, True):
                 with self.subTest(fault=fault, s3=s3):
@@ -401,15 +401,40 @@ class LifecycleOnBothS3PortsTests(unittest.TestCase):
                         world.gate_failures['python3-14', Gate.TRUST] = 'Untrusted Python.'
                     elif fault == 'lost_stable_write':
                         world.lost_writes.add('python3-14')
-                    elif fault == 'indeterminate_readback':
-                        world.fail('ImageRegistry.read_stable', Indeterminate('Python readback unknown.'),
-                                   when=lambda env, artifact: artifact == 'python3-14'
-                                   and world.written('python3-14'), times=READ_BACK_ATTEMPTS)
                     report = execute_promotion(ports, plan, context())
+                    self.assertEqual(report.attempt, Attempt.CONCLUDED)
+                    self.assertIsNone(report.cause)
                     self.assertEqual(report.unit(GO).outcome, UnitOutcome.PROMOTED)
                     self.assertEqual(report.unit(PY).outcome == UnitOutcome.PROMOTED, fault == 'none')
                     results.append((report, self.snapshot(world, ports)))
             self.assertEqual(results[0], results[1], fault)
+
+    def test_indeterminate_python_readback_ends_the_attempt_without_a_terminal_receipt(self):
+        results = []
+        for s3 in (False, True):
+            with self.subTest(s3=s3):
+                world, ports, bucket, candidate = self.arrangement(s3)
+                plan = plan_promotion(ports, DEV, OP)
+                world.fail('ImageRegistry.read_stable', Indeterminate('Python readback unknown.'),
+                           when=lambda env, artifact: artifact == 'python3-14'
+                           and world.written('python3-14'), times=READ_BACK_ATTEMPTS)
+                report = execute_promotion(ports, plan, context())
+                # Go finishes first; attempt/cause prove the stop, rather than
+                # treating its earlier success as evidence of continuation.
+                self.assertEqual(report.attempt, Attempt.ENDED)
+                self.assertEqual(report.cause, EndCause.PORT_ERROR)
+                self.assertEqual(report.unit(GO).outcome, UnitOutcome.PROMOTED)
+                self.assertEqual(report.unit(PY).outcome, UnitOutcome.UNRESOLVED)
+                self.assertFalse(report.aggregate_ready)
+                self.assertEqual(world.faults[-1].times, 0)
+                self.assertIsNone(ports.receipts.read(DEV, PY, OP))
+                self.assertEqual(ports.receipts.evidence(DEV, PY, OP), ())
+                self.assertTrue(ports.states.read(DEV, 'python3-14').held)
+                self.assertEqual(sum(call[0] == 'ImageRegistry.write_stable'
+                                     and call[2].artifact == 'python3-14'
+                                     for call in world.calls), 1)
+                results.append((report, self.snapshot(world, ports)))
+        self.assertEqual(results[0], results[1])
 
     def test_success_preserves_hold_registry_receipt_final_state_order_in_public_versions(self):
         world, ports, bucket, candidate = self.arrangement(True)
