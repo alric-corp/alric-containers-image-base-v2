@@ -209,7 +209,7 @@ Uma suíte verde prova o comportamento do **modelo implementado**, **não** a co
 FakeBucket.list_object_versions(
     prefix: str = "",
     *,
-    max_keys: int | None = None,         # <= page_size (default 1000); >=1 ou S3Error(400)
+    max_keys: int | None = None,         # 1 <= max_keys <= min(page_size,1000); fora da faixa -> S3Error(400); None -> teto
     key_marker: str | None = None,
     version_id_marker: str | None = None,
 ) -> VersionPage
@@ -232,6 +232,7 @@ Chave; versionId opaco; indicação de delete marker; indicação de versão cor
 ### 9.4 Semântica modelada e simplificações
 
 - **Ordem (simplificação):** chaves em ordem lexicográfica ascendente; dentro de uma chave, a versão corrente primeiro e depois mais-nova→mais-antiga. A referência AWS não fixa a ordem byte a byte; os versionIds são tratados como **opacos** e nunca ordenados pelo texto.
+- **Faixa de `max_keys` (regra do subconjunto modelado, CL-07):** um `max_keys` explícito precisa ser positivo **e** não pode exceder o teto efetivo `min(page_size, 1000)`; uma página nunca retorna mais de 1.000 entradas (versões e delete markers contados juntos). Um valor explícito fora da faixa é **recusado** com `S3Error(400, "InvalidArgument")` — o pedido **nunca** é truncado silenciosamente para caber. `max_keys=None` usa esse teto como padrão, de modo que mesmo uma configuração inválida de `page_size > 1000` não produz página fora do contrato. Essa recusa é regra do modelo; seu status/mensagem **não** afirma reproduzir a resposta exata do serviço para todo argumento inválido.
 - **Sem snapshot (documentado + §8):** sem alterações concorrentes a enumeração completa não omite nem repete uma versão e independe do `max_keys`; com alterações entre páginas o modelo promete apenas o comportamento delimitado que os testes fixam (a mudança é observável em página posterior), sem afirmar conformidade de interleavings não documentados.
 - **Falhas (documentado + §5):** sem permissão `s3:ListBucketVersions` → `403 AccessDenied`, nunca página vazia; falha em página posterior é **levantada**, nunca apresentada como término; `Indeterminate` não vira fim normal.
 - **Marcador não interpretável (erro do modelo):** um `version_id_marker` que não existe para seu `key_marker` no subconjunto modelado → `S3Error(400, "InvalidArgument")`, **sem reinício silencioso**. É um erro definido pelo modelo, não redação AWS verificada.

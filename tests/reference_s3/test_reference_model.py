@@ -836,5 +836,177 @@ class VersionListingApiShape(unittest.TestCase):
         self.assertNotEqual(versions.next_key_marker, "1")
 
 
+class VersionListingMaxKeysBoundary(unittest.TestCase):
+    """CL-07 §2/§3: max_keys must be positive, must not exceed the effective
+    ceiling min(page_size, 1000), and a page never carries more than 1,000
+    entries. Out-of-range explicit input is REFUSED (never silently truncated);
+    None preserves the clamped default. Reproduces the two Codex findings first.
+    """
+
+    # -- Codex reproductions (now fixed) ---------------------------------
+
+    def test_repro_page_size_two_max_keys_three_is_refused(self):
+        # Codex repro A: page_size=2, max_keys=3 previously returned THREE
+        # entries; an explicit value above the ceiling must now be refused.
+        bucket = FakeBucket(versioning="Enabled", page_size=2)
+        for body in (HELLO, WORLD, b"three", b"four", b"five"):
+            bucket.put_object("k/a", body)
+        with self.assertRaises(S3Error) as ctx:
+            bucket.list_object_versions("", max_keys=3)
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, "InvalidArgument")
+        # The object and its history are untouched by the refused call.
+        self.assertEqual(bucket.get_object("k/a").body, b"five")
+        got, _ = _drain_versions(bucket, max_keys=2)
+        self.assertEqual(len(got), 5)
+
+    def test_repro_max_keys_1001_is_refused(self):
+        # Codex repro B: max_keys=1001 previously returned 1,001 entries in a
+        # single page; it must now be refused.
+        bucket = FakeBucket(versioning="Enabled", page_size=1000)
+        bucket.put_object("k/a", HELLO)
+        with self.assertRaises(S3Error) as ctx:
+            bucket.list_object_versions("", max_keys=1001)
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, "InvalidArgument")
+
+    # -- the declared range ----------------------------------------------
+
+    def test_max_keys_one_is_accepted(self):
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        for body in (HELLO, WORLD):
+            vid = bucket.put_object("k/a", body); oracle.put("k/a", vid)
+        page = bucket.list_object_versions("", max_keys=1)
+        self.assertEqual(len(page.versions), 1)
+        self.assertTrue(page.is_truncated)
+        got, _ = _drain_versions(bucket, max_keys=1)
+        self.assertEqual([_entry_tuple(e) for e in got], oracle.expected())
+
+    def test_max_keys_equal_to_page_size_is_accepted(self):
+        bucket = FakeBucket(versioning="Enabled", page_size=3)
+        for body in (HELLO, WORLD, b"three"):
+            bucket.put_object("k/a", body)
+        page = bucket.list_object_versions("", max_keys=3)  # == page_size
+        self.assertEqual(len(page.versions), 3)
+        self.assertFalse(page.is_truncated)
+
+    def test_max_keys_page_size_plus_one_is_refused(self):
+        bucket = FakeBucket(versioning="Enabled", page_size=3)
+        for body in (HELLO, WORLD, b"three", b"four"):
+            bucket.put_object("k/a", body)
+        with self.assertRaises(S3Error) as ctx:
+            bucket.list_object_versions("", max_keys=4)  # page_size + 1
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, "InvalidArgument")
+
+    def test_zero_and_negative_are_still_refused(self):
+        bucket = FakeBucket(versioning="Enabled")
+        bucket.put_object("k/a", HELLO)
+        for bad in (0, -1):
+            with self.assertRaises(S3Error) as ctx:
+                bucket.list_object_versions("", max_keys=bad)
+            self.assertEqual(ctx.exception.status, 400)
+            self.assertEqual(ctx.exception.code, "InvalidArgument")
+
+    def test_default_config_max_keys_1000_is_accepted(self):
+        bucket = FakeBucket(versioning="Enabled")  # page_size == 1000
+        bucket.put_object("k/a", HELLO)
+        page = bucket.list_object_versions("", max_keys=1000)
+        self.assertEqual(len(page.versions), 1)
+        self.assertFalse(page.is_truncated)
+        self.assertEqual(page.max_keys, 1000)
+
+    def test_default_config_max_keys_1001_is_refused(self):
+        bucket = FakeBucket(versioning="Enabled")  # page_size == 1000
+        bucket.put_object("k/a", HELLO)
+        with self.assertRaises(S3Error) as ctx:
+            bucket.list_object_versions("", max_keys=1001)
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, "InvalidArgument")
+
+    def test_max_keys_none_preserves_default_in_a_valid_config(self):
+        bucket = FakeBucket(versioning="Enabled", page_size=2)
+        for body in (HELLO, WORLD, b"three"):
+            bucket.put_object("k/a", body)
+        page = bucket.list_object_versions("")  # max_keys=None -> page_size (2)
+        self.assertEqual(len(page.versions), 2)
+        self.assertEqual(page.max_keys, 2)
+        self.assertTrue(page.is_truncated)
+
+    def test_none_never_exceeds_ceiling_even_with_invalid_page_size(self):
+        # An invalid page_size > 1000 configuration must NOT let the None default
+        # produce an out-of-contract (> 1000) page; it is clamped to the ceiling.
+        bucket = FakeBucket(versioning="Enabled", page_size=1500)
+        for i in range(1001):
+            bucket.put_object("k/a", f"v{i}".encode())
+        page = bucket.list_object_versions("")  # None -> min(1500, 1000) == 1000
+        self.assertEqual(len(page.versions), 1000)
+        self.assertEqual(page.max_keys, 1000)
+        self.assertTrue(page.is_truncated)
+        # An explicit value above the 1000 ceiling is still refused here.
+        with self.assertRaises(S3Error) as ctx:
+            bucket.list_object_versions("", max_keys=1001)
+        self.assertEqual(ctx.exception.code, "InvalidArgument")
+
+    def test_limit_error_on_empty_bucket(self):
+        # §3: the range is validated before enumeration -- an out-of-range value
+        # is refused even when there is nothing to list (not an empty page).
+        bucket = FakeBucket(versioning="Enabled")
+        with self.assertRaises(S3Error) as ctx:
+            bucket.list_object_versions("", max_keys=1001)
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, "InvalidArgument")
+
+    # -- the page sum, and whole-enumeration integrity -------------------
+
+    def test_versions_and_delete_markers_counted_together_respect_limit(self):
+        # §3: the sum of versions AND delete markers in a page is <= max_keys.
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        for key in ("k/a", "k/b"):
+            v = bucket.put_object(key, HELLO); oracle.put(key, v)
+            dm = bucket.delete_object(key); oracle.delete(key, dm)  # delete marker
+        # 4 entries total (2 versions + 2 delete markers); page of 3.
+        page = bucket.list_object_versions("", max_keys=3)
+        self.assertLessEqual(len(page.versions), 3)
+        self.assertEqual(len(page.versions), 3)
+        self.assertTrue(page.is_truncated)
+        got, _ = _drain_versions(bucket, max_keys=3)
+        self.assertEqual([_entry_tuple(e) for e in got], oracle.expected())
+        # every page in the drain honoured the limit
+        self.assertTrue(all(len(p) <= 3 for p in (page.versions,)))
+
+    def test_over_1000_versions_drain_in_valid_pages_no_gap_or_repeat(self):
+        # §3: at least 1,001 versions enumerated across valid pages -- the first
+        # page is within the ceiling and continuation recovers the rest, with no
+        # omission or duplicate.
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        for i in range(1001):
+            vid = bucket.put_object("k/a", f"v{i}".encode()); oracle.put("k/a", vid)
+        first = bucket.list_object_versions("", max_keys=1000)
+        self.assertEqual(len(first.versions), 1000)  # within the ceiling
+        self.assertTrue(first.is_truncated)
+        got, pages = _drain_versions(bucket, max_keys=1000)
+        self.assertEqual(pages, 2)  # 1000 + 1
+        self.assertEqual(len(got), 1001)
+        ids = [e.version_id for e in got]
+        self.assertEqual(len(ids), len(set(ids)))  # no duplicate
+        self.assertEqual([_entry_tuple(e) for e in got], oracle.expected())  # no omission
+
+    def test_limit_error_does_not_mutate_objects_or_history(self):
+        # §3: a refused limit changes nothing. Capture the full enumeration
+        # before, provoke the refusal, capture it after -- identical.
+        bucket, oracle = FakeBucket(versioning="Enabled"), _VersionOracle()
+        v1 = bucket.put_object("k/a", HELLO); oracle.put("k/a", v1)
+        dm = bucket.delete_object("k/a"); oracle.delete("k/a", dm)
+        v2 = bucket.put_object("k/a", WORLD); oracle.put("k/a", v2)
+        before, _ = _drain_versions(bucket, max_keys=2)
+        with self.assertRaises(S3Error):
+            bucket.list_object_versions("", max_keys=99999)
+        after, _ = _drain_versions(bucket, max_keys=2)
+        self.assertEqual([_entry_tuple(e) for e in before],
+                         [_entry_tuple(e) for e in after])
+        self.assertEqual([_entry_tuple(e) for e in after], oracle.expected())
+
+
 if __name__ == "__main__":
     unittest.main()

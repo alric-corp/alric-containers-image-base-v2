@@ -474,6 +474,18 @@ class FakeBucket:
         ListObjectsV2's ``s3:ListBucket``); without it the call raises
         403 AccessDenied and NEVER returns an empty page.
 
+        MODELLED page-limit range (owner's CL-07 §2): an explicit ``max_keys``
+        must be positive AND must not exceed the effective ceiling
+        ``min(page_size, 1000)``; the returned page therefore never carries more
+        than 1,000 entries (versions and delete markers counted together). An
+        out-of-range explicit value is REFUSED with
+        ``S3Error(400, "InvalidArgument")`` -- the request is NEVER silently
+        truncated to fit. ``max_keys=None`` uses that ceiling as the default, so
+        even an invalid ``page_size > 1000`` configuration cannot produce an
+        out-of-contract page. This refusal is a model-defined rule; its
+        status/message does NOT claim to reproduce the service's exact response
+        for every invalid argument.
+
         Continuation distinguishes key AND version: ``(key_marker,
         version_id_marker)`` means "resume strictly AFTER this (key, version)
         position in the modelled order". A ``key_marker`` with no
@@ -496,9 +508,31 @@ class FakeBucket:
         the model promises only the delimited behaviour its tests pin, not a
         snapshot.
         """
-        limit = self.page_size if max_keys is None else max_keys
-        if limit < 1:
-            raise S3Error(400, "InvalidArgument", "max_keys must be >= 1")
+        # Modelled page-limit range (owner's CL-07 §2). The declared contract is
+        # "a page returns no more than max_keys (<= 1,000)". The effective
+        # ceiling is the smaller of this bucket's page_size and the DOCUMENTED
+        # 1,000 maximum, so an invalid page_size > 1,000 configuration can never
+        # yield an out-of-contract page.
+        ceiling = min(self.page_size, DEFAULT_PAGE_SIZE)
+        if max_keys is None:
+            # None preserves the default, itself clamped to the ceiling so an
+            # invalid page_size never lets the default page exceed 1,000.
+            limit = ceiling
+        else:
+            # An explicit value must be positive and must not exceed the
+            # ceiling. Out-of-range explicit input is REFUSED with the model's
+            # existing argument error -- never silently truncated. This is a
+            # model-defined refusal; its status/message does not claim to
+            # reproduce the service's exact response for every invalid argument.
+            if max_keys < 1:
+                raise S3Error(400, "InvalidArgument", "max_keys must be >= 1")
+            if max_keys > ceiling:
+                raise S3Error(
+                    400,
+                    "InvalidArgument",
+                    f"max_keys must be <= {ceiling}",
+                )
+            limit = max_keys
         with self._lock:
             self._require_bucket()
             fault = self._pending_fault(
