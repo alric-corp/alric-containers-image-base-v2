@@ -1,4 +1,4 @@
-"""Test bridge from KI-04's public operations to the CL-06 transport.
+"""Test bridge from KI-04's public operations to the CL-06/CO-03 transports.
 
 No record cache, retry, receipt policy or private model access lives here. The
 model's listing bodies and response-loss diagnostic flag are deliberately unused.
@@ -26,6 +26,12 @@ class ModelTransport:
 
     def put_if_absent(self, key: str, body: bytes) -> str | None:
         return self._call(self.bucket.put_object, key, body, if_none_match=True)
+
+    def put(self, key: str, body: bytes) -> str | None:
+        return self._call(self.bucket.put_object, key, body)
+
+    def get(self, key: str) -> bytes:
+        return self._call(self.bucket.get_object, key).body
 
     def list_versions(self, prefix: str, key_marker: str | None,
                       version_id_marker: str | None) -> ListingPage:
