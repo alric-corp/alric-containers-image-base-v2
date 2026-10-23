@@ -20,6 +20,7 @@ PURE_STDLIB = frozenset({
 })
 # Each pure capability: (other capabilities it may import, extra pure stdlib modules).
 PURE_CAPABILITIES = {
+    'adapters': (frozenset({'lifecycle'}), frozenset({'datetime', 'json'})),
     'catalog': (frozenset(), frozenset()),
     'lifecycle': (frozenset({'catalog'}), frozenset({'datetime'})),
 }
