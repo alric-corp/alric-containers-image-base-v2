@@ -128,7 +128,27 @@ def _parse_evidence(value):
                            recorded_at=_parse_instant(value['recorded_at']))
 
 
+def _validate_strings(value):
+    """Require Unicode scalar values in every JSON string, including object keys.
+
+    Explicit Python surrogate pairs alias supplementary characters in JSON.
+    Check decoded characters, never the escapes used to encode valid scalars.
+    """
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            _require(not any(0xd800 <= ord(char) <= 0xdfff for char in item),
+                     'text contains a surrogate code point')
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+
+
 def _dump(value):
+    _validate_strings(value)
     return json.dumps(value, sort_keys=True, separators=(',', ':'),
                       ensure_ascii=True, allow_nan=False).encode('ascii')
 
@@ -180,6 +200,7 @@ def _decode(body, parse, encode):
                                parse_constant=_reject_constant)
         except RecursionError as error:
             raise ValueError('JSON nesting exceeds the decoder limit') from error
+        _validate_strings(value)
         record = parse(value)
         _require(encode(record) == body, 'persisted document is not in canonical representation')
         return record

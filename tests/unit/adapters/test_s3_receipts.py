@@ -14,7 +14,7 @@ from distroless_factory.adapters.s3_receipts import (
 )
 from distroless_factory.lifecycle.identity import OperationId, ProducerIdentity, ReleaseId, ReleaseRef, UnitId
 from distroless_factory.lifecycle.model import (
-    DerivedEvidence, Environment, EvidenceKind, TerminalReceipt, TerminalStatus,
+    DerivedEvidence, Environment, EvidenceKind, OperationPhase, TerminalReceipt, TerminalStatus,
 )
 from distroless_factory.lifecycle.ports import (
     AccessDenied, CreateOutcome, Indeterminate, RecordConflict, RecordIntegrityError,
@@ -56,6 +56,118 @@ def names(transport):
 
 def writes():
     return (('create', RECEIPT, KEY, encode_receipt), ('record', EVENT, EVENT_KEY, encode_evidence))
+
+
+def failed_with_detail(detail):
+    return replace(RECEIPT, status=TerminalStatus.FAILED, digests=(),
+                   failed_phase=OperationPhase.READ_BACK, detail=detail)
+
+
+class UnicodeStorageBoundaryTests(unittest.TestCase):
+    def test_surrogate_input_has_no_preliminary_reads_or_writes(self):
+        for detail in ('\ud800', '\udfff', '\ud83c\udf0d'):
+            with self.subTest(detail=ascii(detail)):
+                bucket, transport, adapter = arrangement()
+                with self.assertRaises(ValueError):
+                    adapter.create(failed_with_detail(detail))
+                self.assertEqual(names(transport), [])
+                self.assertEqual(bucket.list_object_versions(KEY).versions, ())
+
+    def test_surrogate_input_cannot_match_or_replace_existing_emoji_receipt(self):
+        bucket, transport, adapter = arrangement()
+        scalar = failed_with_detail('🌍')
+        self.assertEqual(adapter.create(scalar), CreateOutcome.CREATED)
+        before = bucket.list_object_versions(KEY)
+        version = before.versions[0].version_id
+        body = bucket.get_object(KEY, version_id=version).body
+        for detail in ('\ud800', '\udfff', '\ud83c\udf0d'):
+            with self.subTest(detail=ascii(detail)):
+                transport.reset_mock()
+                with self.assertRaises(ValueError):
+                    adapter.create(failed_with_detail(detail))
+                self.assertEqual(names(transport), [])
+                self.assertEqual(bucket.list_object_versions(KEY), before)
+                self.assertEqual(bucket.get_object(KEY, version_id=version).body, body)
+        self.assertEqual(adapter.read(ENV, UNIT, OP), scalar)
+
+    def test_valid_unicode_roundtrips_through_storage_exactly(self):
+        for detail in ('🌍', 'ação após revisão', '\U00010348\U0001d11e'):
+            with self.subTest(detail=detail):
+                _, transport, adapter = arrangement()
+                receipt = failed_with_detail(detail)
+                self.assertEqual(adapter.create(receipt), CreateOutcome.CREATED)
+                self.assertEqual(adapter.read(ENV, UNIT, OP), receipt)
+                self.assertEqual(adapter.history(ENV, UNIT), (receipt,))
+                self.assertEqual(transport.put_if_absent.call_count, 1)
+
+    def test_distinct_valid_unicode_conflicts_and_identical_content_remains_idempotent(self):
+        for original, different in (('🌍', '🌎'), ('é', 'e\u0301'), ('🌍', r'\ud83c\udf0d')):
+            with self.subTest(original=original, different=different):
+                bucket, transport, adapter = arrangement()
+                receipt = failed_with_detail(original)
+                other = failed_with_detail(different)
+                self.assertNotEqual(receipt, other)
+                self.assertEqual(adapter.create(receipt), CreateOutcome.CREATED)
+                before = bucket.list_object_versions(KEY)
+                version = before.versions[0].version_id
+                body = bucket.get_object(KEY, version_id=version).body
+                transport.reset_mock()
+                with self.assertRaises(RecordConflict):
+                    adapter.create(other)
+                self.assertEqual(names(transport), ['list_versions', 'get_version'])
+                self.assertEqual(adapter.create(receipt), CreateOutcome.ALREADY_PRESENT)
+                transport.put_if_absent.assert_not_called()
+                self.assertEqual(adapter.read(ENV, UNIT, OP), receipt)
+                self.assertEqual(bucket.list_object_versions(KEY), before)
+                self.assertEqual(bucket.get_object(KEY, version_id=version).body, body)
+
+    def test_persisted_isolated_surrogates_are_integrity_errors_without_writes(self):
+        for escaped in (b'\\ud800', b'\\udfff'):
+            with self.subTest(escaped=escaped):
+                bucket, transport, adapter = arrangement()
+                body = encode_receipt(failed_with_detail('placeholder')).replace(
+                    b'"detail":"placeholder"', b'"detail":"' + escaped + b'"')
+                version = bucket.put_object(KEY, body)
+                with self.assertRaises(RecordIntegrityError):
+                    adapter.read(ENV, UNIT, OP)
+                with self.assertRaises(RecordIntegrityError):
+                    adapter.history(ENV, UNIT)
+                transport.put_if_absent.assert_not_called()
+                self.assertEqual(bucket.get_object(KEY, version_id=version).body, body)
+
+    def test_persisted_valid_json_surrogate_pair_reads_as_supplementary_scalar(self):
+        bucket, transport, adapter = arrangement()
+        body = encode_receipt(failed_with_detail('placeholder')).replace(
+            b'"detail":"placeholder"', b'"detail":"\\ud83c\\udf0d"')
+        version = bucket.put_object(KEY, body)
+        self.assertEqual(adapter.read(ENV, UNIT, OP), failed_with_detail('🌍'))
+        self.assertEqual(adapter.create(failed_with_detail('🌍')), CreateOutcome.ALREADY_PRESENT)
+        transport.put_if_absent.assert_not_called()
+        self.assertEqual(bucket.get_object(KEY, version_id=version).body, body)
+
+    def test_persisted_noncanonical_emoji_escapes_are_not_normalized(self):
+        bucket, transport, adapter = arrangement()
+        body = encode_receipt(failed_with_detail('placeholder')).replace(
+            b'"detail":"placeholder"', b'"detail":"\\uD83C\\uDF0D"')
+        version = bucket.put_object(KEY, body)
+        with self.assertRaises(RecordIntegrityError):
+            adapter.read(ENV, UNIT, OP)
+        transport.put_if_absent.assert_not_called()
+        self.assertEqual(bucket.get_object(KEY, version_id=version).body, body)
+
+    def test_defensive_invalid_event_producer_is_rejected_before_transport(self):
+        # Event text fields have ASCII domain constraints. Deliberately bypass
+        # the frozen model to confirm record still validates before any I/O.
+        for text in ('factory/\ud800', 'factory/\udfff', 'factory/\ud83c\udf0d'):
+            with self.subTest(repository=ascii(text)):
+                producer = ProducerIdentity('factory/v2', 101, 10)
+                event = replace(EVENT, release=replace(REF, producer=producer))
+                object.__setattr__(producer, 'repository', text)
+                bucket, transport, adapter = arrangement()
+                with self.assertRaises(ValueError):
+                    adapter.record(event)
+                self.assertEqual(names(transport), [])
+                self.assertEqual(bucket.list_object_versions(EVENT_KEY).versions, ())
 
 
 class StoragePolicyTests(unittest.TestCase):

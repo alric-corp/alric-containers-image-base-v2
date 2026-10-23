@@ -110,25 +110,34 @@ class FixedVectorsTests(unittest.TestCase):
                     self.assertEqual(decode_receipt(encode_receipt(receipt)), receipt)
                     self.assertEqual(decode_evidence(encode_evidence(evidence)), evidence)
 
-    def test_all_text_escape_forms_and_surrogates_roundtrip(self):
-        detail = 'quote" slash/ backslash\\ \b\f\n\r\t \x00 \x1f \x7f á 🌍 \ud800'
+    def test_all_valid_text_escape_forms_roundtrip(self):
+        detail = 'quote" slash/ backslash\\ \b\f\n\r\t \x00 \x1f \x7f á 🌍'
         receipt = replace(failed(), detail=detail)
         body = encode_receipt(receipt)
         self.assertIn(b'quote\\" slash/ backslash\\\\ \\b\\f\\n\\r\\t \\u0000 \\u001f '
-                      b'\\u007f \\u00e1 \\ud83c\\udf0d \\ud800', body)
+                      b'\\u007f \\u00e1 \\ud83c\\udf0d', body)
         self.assertEqual(decode_receipt(body), receipt)
         self.assertTrue(body.isascii())
 
-    def test_contract_surrogate_pair_collision_is_not_hidden_by_normalization(self):
-        # Defensive characterization of a contract limitation: the specified
-        # JSON format gives the same bytes to two unequal Python model strings.
-        # Do not normalize caller input or invent a different stored format.
+    def test_explicit_surrogate_pair_is_rejected_instead_of_aliasing_an_emoji(self):
         scalar = replace(failed(), detail='🌍')
         pair = replace(failed(), detail='\ud83c\udf0d')
         self.assertNotEqual(pair, scalar)
-        self.assertEqual(encode_receipt(pair), encode_receipt(scalar))
+        with self.assertRaises(ValueError):
+            encode_receipt(pair)
         self.assertEqual(decode_receipt(encode_receipt(scalar)), scalar)
-        self.assertNotEqual(decode_receipt(encode_receipt(pair)), pair)
+
+    def test_unicode_scalars_roundtrip_without_normalizing_distinct_strings(self):
+        texts = ('🌍', 'ação', 'a\u0301', 'á', '\U00010000', '\U0010ffff', '\ud7ff', '\ue000')
+        bodies = []
+        for detail in texts:
+            with self.subTest(detail=detail):
+                record = replace(failed(), detail=detail)
+                body = encode_receipt(record)
+                self.assertEqual(decode_receipt(body), record)
+                self.assertEqual(decode_receipt(body).detail, detail)
+                bodies.append(body)
+        self.assertEqual(len(set(bodies)), len(texts))
 
     def test_minimum_and_maximum_utc_year_use_exact_four_digits(self):
         for instant, expected in ((datetime.min.replace(tzinfo=timezone.utc),
@@ -145,6 +154,11 @@ class FixedVectorsTests(unittest.TestCase):
 
 
 class InvalidInputTests(unittest.TestCase):
+    def test_every_surrogate_code_point_is_rejected_even_inside_other_text(self):
+        for code_point in range(0xd800, 0xe000):
+            with self.subTest(code_point=f'U+{code_point:04X}'), self.assertRaises(ValueError):
+                encode_receipt(replace(failed(), detail='before ' + chr(code_point) + ' after'))
+
     def test_wrong_caller_record_type_is_value_error(self):
         for encode in (encode_receipt, encode_evidence):
             for value in (None, {}, b'{}', object()):
@@ -198,6 +212,30 @@ class InvalidStoredDocumentTests(unittest.TestCase):
         for body in bodies:
             with self.subTest(body=repr(body)[:180]), self.assertRaises(RecordIntegrityError):
                 decode(body)
+
+    def test_persisted_unpaired_surrogates_are_integrity_errors(self):
+        for detail in ('\ud800', '\udbff', '\udc00', '\udfff', '\udc00\ud800',
+                       'before \ud800 after', '\ud800x\udc00'):
+            with self.subTest(detail=repr(detail)):
+                self.assert_invalid((document(V2, detail=detail),))
+
+    def test_persisted_valid_surrogate_escape_pairs_decode_as_unicode_scalars(self):
+        original = b'"detail":"digest lido ap\\u00f3s a escrita difere"'
+        for escaped, scalar in ((b'\\ud83c\\udf0d', '🌍'),
+                                (b'\\ud800\\udc00', '\U00010000'),
+                                (b'\\udbff\\udfff', '\U0010ffff')):
+            with self.subTest(escaped=escaped):
+                body = V2.replace(original, b'"detail":"' + escaped + b'"')
+                expected = replace(failed(), detail=scalar)
+                self.assertEqual(decode_receipt(body), expected)
+                self.assertEqual(encode_receipt(expected), body)
+
+    def test_surrogates_in_nested_or_identity_text_are_never_valid_stored_documents(self):
+        for vector, decode in ((V1, decode_receipt), (V3, decode_evidence)):
+            for original in (b'"factory/v2"', b'"r100-a1"', b'"go1-26"',
+                             b'"DEV"', b'"op-promote-r200-a1"', b'"repository"'):
+                with self.subTest(vector=vector, original=original):
+                    self.assert_invalid((vector.replace(original, b'"\\ud800"'),), decode)
 
     def test_invalid_bytes_json_and_top_level_types(self):
         self.assert_invalid((b'', b'{', b'null', b'[]', b'42', V1.decode(), bytearray(V1),
