@@ -147,6 +147,7 @@ Cada entrega informa:
 - Nenhuma escrita AWS. Nenhuma promoção, recovery ou publicação pela V2. Nenhum Terraform apply. Nenhuma alteração de IAM, retenção, Settings ou executor compartilhado. Nenhuma reativação de workflows da V1.
 - Leitura AWS só para a frente Kiro, e só quando a tarefa não puder ser resolvida com material do repositório. Usar o perfil nomeado indicado pelo owner, conferir `aws sts get-caller-identity` antes de cada sessão e não alterar `~/.aws/`.
 - Não criar pastas de evidência histórica, backups ou cópias "por precaução".
+- **Fase AWS (2026-10-23).** Com a V1 aposentada na AWS, a próxima fase usa recursos novos da V2 (roadmap, CL-10 e CL-11). Os limites acima continuam até o owner autorizar explicitamente cada janela: quem executa, com qual identidade, sobre quais recursos e quais escritas. O apply do Terraform é do owner, com o próprio perfil nomeado; os agentes nunca usam esse perfil.
 
 ## 12. Decisões em aberto
 

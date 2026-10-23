@@ -27,11 +27,12 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | CL-05B | Claude | INTEGRADA: I1 revisado e aprovado tecnicamente no escopo local simulado (`aba2095`); sem conformidade AWS nem autorização de operação; o próximo incremento não está autorizado | CO-02, CL-05A |
 | G2 | Claude | INTEGRADA: G2.1 aceito tecnicamente no escopo local simulado (`97dacdb`): leitura de evidências e classificação da reconciliação DEV ([`contrato-evidencias-g2.md`](contrato-evidencias-g2.md)), sobre portas em memória; G2.2A aceito tecnicamente no mesmo escopo (`099a858`): gravação do evento terminal ausente pelo `repair`, só offline; G2.2B aceito tecnicamente no mesmo escopo (`1a78298`): finalização dos estados com remoção de holds próprios elegíveis, só em DEV e offline; sem conformidade AWS nem autorização de operação; o resto do G2 não está autorizado | CL-05B |
 | CL-06 | Claude (contrato) e Codex (implementação) | INTEGRADA (`720374e`, merge `bd3c260`): primeiro adapter S3, os cinco métodos de `TerminalReceipts`, offline sobre transporte injetado; 524 testes, 0 skips, 3.12 e 3.15, instalado fora da raiz; observações não bloqueantes no backlog do roadmap | KI-04; D8g–D8j só para o transporte real |
-| CL-07 | Claude | §A `UnitStates`: CONTRATADA no commit que adiciona [`contrato-adapters-s3-cl-07.md`](contrato-adapters-s3-cl-07.md); §B `ReleaseRecords`: BLOQUEADA pelas fixtures reais do KI-05 | CL-06 |
-| CO-03 | Codex | PRONTA: adapter S3 de `UnitStates` (CL-07 §A), branch `v2-02/codex-unit-states` a partir do commit que adiciona a CL-07 | CL-07 §A |
-| KI-05 | Kiro | PRONTA: release store e ECR da V1 como estão hoje, leitura AWS com perfil nomeado, fixtures sanitizadas, divergências do inventário, respostas ao §B da CL-07 | perfil AWS indicado pelo owner |
-| KI-06 | Kiro | PRONTA: aceite escrito da demonstração DEV (meta imediata do roadmap) e testes adversariais sobre os casos de uso reais com os adapters S3 | CL-06; CO-03 para a parte de estados |
-| ROADMAP | Claude | PROPOSTO ao owner: [`roadmap-v2.md`](roadmap-v2.md), marcos M1–M4, definição de pronto e backlog | — |
+| CL-07 | Claude | §A `UnitStates`: INTEGRADA pela CO-03 (merge `c69d75f`); §B `ReleaseRecords` sobre o layout da V1: OBSOLETA com a aposentadoria da V1 na AWS (2026-10-23), substituída por um contrato de registros nativos da V2 na fase AWS | CL-06 |
+| CO-03 | Codex | INTEGRADA (`45f6dd3`, merge `c69d75f`): adapter S3 de `UnitStates`, com PASS na revisão independente do Kiro no SHA exato; reforço de testes da CL-06 e da CO-03 (`5c7fc88` e `031dd77`, merge `bd0a24d`) | CL-07 §A |
+| KI-05 | Kiro | CANCELADA (2026-10-23), sem nenhuma chamada AWS: o owner destruiu os recursos AWS da V1 em DEV e HOM, e não há release store nem registry da V1 a ler; o inventário de ambiente limpo e o read-back da fundação V2 ficam com a KI-09 | — |
+| KI-06 | Kiro | INTEGRADA (`17f6949` e `9555323`, merge `f4cb616`): aceite escrito da demonstração DEV, matriz D-01 a D-14, e 10 testes sobre os casos de uso reais com os dois adapters S3, offline; branch `v2-02/kiro-co03-acceptance` sobre `45f6dd3` | CL-06, CO-03 |
+| ROADMAP | Claude | PROPOSTO ao owner: [`roadmap-v2.md`](roadmap-v2.md), marcos M1–M4, definição de pronto e backlog; reescrito em 2026-10-23 para a V1 aposentada e o ambiente AWS limpo | — |
+| V1-AWS | Owner | APOSENTADA (2026-10-23): todos os recursos AWS da V1 destruídos em DEV e HOM (repositórios ECR, imagens, buckets e históricos); o workflow de certificação FULL do catálogo não existe mais; o repositório Git da V1 segue como referência só de leitura de código, políticas e definições de imagem | — |
 
 ---
 
@@ -363,24 +364,23 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 ## CL-07 — Adapters S3 de `UnitStates` (§A) e `ReleaseRecords` (§B) (V2-02)
 
 - **Responsável:** Claude. **Documento:** [`contrato-adapters-s3-cl-07.md`](contrato-adapters-s3-cl-07.md).
-- **Situação:** §A (`UnitStates`) CONTRATADA no commit que adiciona o documento, filho de `bd3c260`: porta mutável, último escritor vence, uma escrita sem condição e uma releitura; documento de oito campos com os vetores S1–S3; leitura por `GetObject` corrente com a limitação declarada do marcador corrente; matriz herdada do §8.1. Implementação e testes: CO-03. §B (`ReleaseRecords`) é só o esboço do mapeamento sobre o layout da V1 e fica BLOQUEADA até as fixtures reais e as respostas do KI-05; depois dele, o integrador fecha o §B e abre a CO-04.
-- **Aceite:** gate único na integração, §A.9 do contrato.
+- **Situação (2026-10-23):** §A (`UnitStates`) INTEGRADA pela CO-03 (`45f6dd3`, merge `c69d75f`). §B (`ReleaseRecords` sobre o layout da V1) OBSOLETA: o release store da V1 foi destruído com os demais recursos AWS da V1, e não há documento real a ler. A porta `ReleaseRecords` passa a ler registros gravados pela própria V2, num contrato da fase AWS (roadmap M1-03 e M2-05); a CO-04 prevista para o §B não existe.
+- **Errata registrada na integração da CO-03** (observações do Kiro KI-CO03-OBS-1 e OBS-2): o vetor S3 do §A.3 mostrava `regressão` literal, mas os 537 bytes e o SHA-256 publicados são do escape ASCII `regress\u00e3o`, que a implementação usa; o §A.9, item 6, citava "510 testes da CL-06", e a base `0e11fb6` tem 524 testes, 99 deles do adapter de recibos. Os dois textos foram corrigidos; nenhum comportamento mudou.
+- **Aceite:** gate único na integração, §A.9 do contrato, cumprido na CO-03.
 
 ## CO-03 — Adapter S3 de `UnitStates` (V2-02)
 
-- **Responsável:** Codex. **Contrato:** CL-07 §A. **Base:** o commit que adiciona a CL-07 (filho de `bd3c260`), na branch nova `v2-02/codex-unit-states`. **Handoff:** `handoff/codex-co-03.md` fora do repositório.
-- **Pode escrever:** a lista exata do §A.8: novos `adapters/state_codec.py`, `s3_states.py`, `json_records.py` e os três módulos de teste; `receipt_codec.py` só para importar os helpers extraídos; `model_transport.py` e `scripted_transport.py` ganham `put` e `get`. Nada mais.
-- **Aceite:** §A.9. Entrega = commits locais + relatório do acordo §10 com a lista de observações não bloqueantes do próprio autor.
+- **Responsável:** Codex. **Contrato:** CL-07 §A. **Base:** `0e11fb6`, branch `v2-02/codex-unit-states`.
+- **Situação (2026-10-23):** INTEGRADA. A entrega `45f6dd3` tem exatamente os nove caminhos do §A.8: novos `adapters/json_records.py`, `state_codec.py` e `s3_states.py` e três módulos de teste; `receipt_codec.py` passa a importar os onze helpers extraídos, com AST idêntica e os vetores V1–V3 intactos; a ponte e o dublê ganham `put` e `get`. Revisão independente do Kiro no SHA exato: nenhum defeito material, 154 reproduções em 3.12 e 3.15, 17 de 19 mutantes dirigidos mortos e os 2 sobreviventes equivalentes na fronteira de leitura. Merge local `--no-ff` em `c69d75f`: 600 testes, 0 falhas, 0 skips.
+- **Reforço de testes** (backlog B-CL06-2 e B-CL06-3 do roadmap e a observação KI-CO03-OBS-3): `5c7fc88` e `031dd77`, na branch `v2-02/codex-adapter-regressions` sobre `45f6dd3`, só nos três módulos de teste dos adapters, com 22 testes novos e sem mudança de produção. Merge `bd0a24d`, depois da KI-06.
+- **Validação da árvore integrada (`bd0a24d`):** 632 testes, 0 falhas, 0 skips, em 3.12 e 3.15, editável e instalado fora da raiz a partir de uma exportação do índice, com os imports vindos de `site-packages`.
 
-## KI-05 — Release store e registry da V1 como estão hoje (V2-02)
+## KI-05 — Release store e registry da V1 (cancelada)
 
-- **Responsável:** Kiro. **Base:** o commit que adiciona a CL-07, na branch nova `v2-02/kiro-release-store`. **Handoff:** `handoff/kiro-ki-05-06.md` fora do repositório.
-- **Escopo:** leitura AWS só com o perfil nomeado indicado pelo owner e identidade conferida; documentos reais sanitizados (`candidate.json`, `manifest.json`, `promoted/<rid>.json`, `state/<fw>.json`, `events/…`), versionamento, política e lifecycle do bucket, repositórios e tags do ECR com `pushedAt` (as build tags expiram em 7 dias com a V1 suspensa desde 2026-10-18), divergências do inventário §2–§4 e a resposta a cada linha "A confirmar" do §B da CL-07.
-- **Pode escrever:** `tests/fixtures/v1/release-store/**`, `tests/contracts/test_release_store_fixtures.py`, `docs/engineering/release-store-v1-observado.md`.
-- **Aceite:** fixtures com procedência e sanitização; cada chamada AWS registrada; relatório do acordo §10.
+- **Situação (2026-10-23):** CANCELADA antes de qualquer chamada AWS. O owner destruiu todos os recursos AWS da V1 em DEV e HOM: repositórios ECR, imagens, buckets e históricos. Não há release store, `stable`, estado nem evento da V1 a ler, e a V2 parte de um ambiente AWS limpo. O que a KI-05 faria na V1 passa para a V2: o inventário de ambiente limpo antes do primeiro apply e o read-back da fundação depois dele (KI-09, CL-10). Nenhuma fixture da V1 foi criada.
 
 ## KI-06 — Aceite da demonstração DEV e testes adversariais (V2-02)
 
-- **Responsável:** Kiro. **Base e branch:** as do KI-05. **Handoff:** `handoff/kiro-ki-05-06.md`.
-- **Escopo:** o gate único da meta imediata do [`roadmap-v2.md`](roadmap-v2.md) §4: `docs/engineering/aceite-demonstracao-dev.md` (pré-condições, entradas, matriz de injeções na unidade Python e o resultado observável esperado em relatório, recibos, eventos, estados, holds e reconciliação, com o cenário LC/A2/N e o teste que já cobre cada linha) e `tests/contracts/test_dev_isolation_acceptance.py` (as linhas sem teste, sobre os casos de uso reais com `S3TerminalReceipts` e, quando a CO-03 chegar, `S3UnitStates`; skip só pelo padrão `ModuleNotFoundError` do módulo alvo).
-- **Aceite:** documento e testes integrados; lista de lacunas que só o registry, o verificador ou a AWS reais cobrem, para o M3.
+- **Responsável:** Kiro. **Base e branch:** `v2-02/kiro-co03-acceptance`, criada pelo Kiro a partir de `45f6dd3` (CO-03) para que o aceite rodasse sobre `S3UnitStates`; o brief original previa a branch da KI-05, cancelada.
+- **Situação (2026-10-23):** INTEGRADA. `17f6949` (testes) e `9555323` (documento); depois do merge da CO-03, o delta são só `docs/engineering/aceite-demonstracao-dev.md` e `tests/contracts/test_dev_isolation_acceptance.py`. Merge `f4cb616`: 610 testes, 0 falhas, 0 skips.
+- **O que prova:** a matriz D-01 a D-14 sobre os casos de uso reais com os dois adapters S3 num só `FakeBucket(page_size=1)`, comparada com os fakes da aplicação (mesmas chamadas de porta, mesmos relatórios e registros); três unidades, para que `python3-14` testemunhe se a tentativa continuou depois da injeção em `python3-13`; contagens separadas de chamadas do adapter, escritas do transporte e versões aceitas. Não prova CLI, S3, ECR, verificador nem trava reais: as lacunas estão no §9 do documento e no roadmap.

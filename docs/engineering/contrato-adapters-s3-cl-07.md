@@ -3,10 +3,10 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-10-23 |
-| Estado | **A (`UnitStates`): CONTRATADA; implementação autorizada ao Codex como CO-03.** B (`ReleaseRecords`): PENDENTE das fixtures reais do KI-05; só o esboço do mapeamento |
+| Estado | **A (`UnitStates`): IMPLEMENTADA pela CO-03 (`45f6dd3`) e INTEGRADA (`c69d75f`); reforço de testes integrado (`bd0a24d`).** B (`ReleaseRecords`): OBSOLETA desde 2026-10-23, quando o owner destruiu os recursos AWS da V1 e, com eles, o layout que o esboço lia; a V2 terá registros de release próprios, num contrato da fase AWS |
 | Base de implementação | `v2-00/claude-foundation`: o commit que adiciona este documento, filho do merge da CL-06 (`bd3c260`); ver CO-03 no [`tarefas-v2-00.md`](tarefas-v2-00.md) |
 | Regras herdadas | [`contrato-evidencias-g2.md`](contrato-evidencias-g2.md) §8.1: item 1 (transporte: uma requisição por chamada, sem tentativa, `StorageError`/`ResponseLost`, nenhuma outra exceção), item 2 (JSON canônico, leitura estrita, textos só de valores escalares Unicode, inteiros), item 6 (matriz, as quatro formas, relato, defeito que propaga) e item 8 (ponte sobre o KI-04, dublê roteirizado). O que este documento não diz, vale como lá |
-| Responsáveis | contrato e portas: Claude; implementação e testes: Codex (CO-03); cenários adversariais e fixtures reais: Kiro (KI-05, KI-06) |
+| Responsáveis | contrato e portas: Claude; implementação e testes: Codex (CO-03); cenários adversariais e aceite: Kiro (KI-06; a KI-05 foi cancelada) |
 | Gate de aceite | um só, na integração (§A.9): defeito material bloqueia; observação editorial vai para o backlog |
 
 Objetivo: a segunda porta persistida da V2. Com `S3TerminalReceipts` (CL-06) e `S3UnitStates`, o `ExecutePromotion` DEV e a reconciliação passam a gravar recibos, evidências **e estados** por um transporte de armazenamento, o que fecha a persistência que a demonstração DEV exige (roadmap, M1). `ImageRegistry`, `ArtifactVerifier`, `PolicyProvider` e `Clock` têm contratos próprios, depois.
@@ -96,7 +96,7 @@ S2 é o estado final de `go1-26` em DEV depois da promoção de `r100-a1` (399 b
 S3 é `python3-13` em HOM depois de um recovery para `r100-a1`, com watermark em `r150-a2`, hold `POST_RECOVERY` sem release pendente e `detail` fora do ASCII (537 bytes, SHA-256 `4a8da980a80c476d4fc3bf96fade5b1520c4e3cb7e74065cb5d67e09cdf4f7d5`):
 
 ```text
-{"artifact":"python3-13","current":{"producer":{"owner_id":10,"repository":"factory/v2","repository_id":101},"release_id":"r100-a1"},"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","environment":"HOM","hold":{"cause":"POST_RECOVERY","detail":"recovery r100-a1: operador confirmou a regressão","operation":"op-recover-r300-a1","pending":null},"record":"artifact-state","schema_version":1,"watermark":{"producer":{"owner_id":10,"repository":"factory/v2","repository_id":101},"release_id":"r150-a2"}}
+{"artifact":"python3-13","current":{"producer":{"owner_id":10,"repository":"factory/v2","repository_id":101},"release_id":"r100-a1"},"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","environment":"HOM","hold":{"cause":"POST_RECOVERY","detail":"recovery r100-a1: operador confirmou a regress\u00e3o","operation":"op-recover-r300-a1","pending":null},"record":"artifact-state","schema_version":1,"watermark":{"producer":{"owner_id":10,"repository":"factory/v2","repository_id":101},"release_id":"r150-a2"}}
 ```
 
 ### A.4 Leitura
@@ -165,10 +165,12 @@ S3 é `python3-13` em HOM depois de um recovery para `r100-a1`, com watermark em
 3. Vetores S1–S3 byte a byte; cada forma inválida de A.3 como `RecordIntegrityError`.
 4. Cada linha de A.4, A.5 e A.6 testada sobre o modelo, pela ponte, ou com o dublê nos retornos malformados; no máximo uma escrita por `write`, nenhuma listagem, nenhuma exclusão.
 5. Bateria comum nos dois; o caso de uso DEV real sobre os dois adapters S3 com o mesmo resultado dos fakes (A.7).
-6. Suíte completa em 3.12 e 3.15, inclusive com o pacote instalado fora da raiz, 0 falhas e 0 skips; os 510 testes da CL-06 continuam descobertos.
+6. Suíte completa em 3.12 e 3.15, inclusive com o pacote instalado fora da raiz, 0 falhas e 0 skips; os 524 testes da base `0e11fb6`, 99 deles do adapter de recibos da CL-06, continuam descobertos.
 7. Relatório do §10 do acordo, com a lista de observações não bloqueantes do próprio autor. Defeito material (comportamento observável contra este contrato ou a porta) bloqueia; o resto vai para o backlog do roadmap sem nova rodada.
 
-## B. `S3ReleaseRecords` — esboço, pendente do KI-05
+## B. `S3ReleaseRecords` — OBSOLETA (V1 aposentada em 2026-10-23)
+
+> **Obsoleta.** Este esboço lia o release store da V1, destruído com os demais recursos AWS da V1 em 2026-10-23. Fica só como histórico. A porta `ReleaseRecords` passa a ler registros de release gravados pela própria V2, definidos num contrato da fase AWS (roadmap M1-03 e M2-05). A CO-04 prevista abaixo não existe.
 
 Porta só de leitura ([`ports.py`](../../src/distroless_factory/lifecycle/ports.py)): `release_ids(producer)`, `release(ref)`, `approval(ref, environment)`, `v1_promotion(ref)`. No modo sombra e no titular, a V2 lê o release store da V1 como está ([inventário](inventario-contratos-v1.md) §2–§3). O contrato só fica fechado depois que o KI-05 trouxer os documentos reais sanitizados, porque o mapeamento abaixo tem premissas a confirmar.
 

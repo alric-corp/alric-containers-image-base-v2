@@ -25,8 +25,12 @@ capacidades, com domínio puro e a linha de comando `distroless-factory`.
 > métodos de `TerminalReceipts` sobre um transporte injetado, com JSON canônico,
 > enumeração completa de versões, create-once verificado e a matriz de erros da porta,
 > testado sobre o modelo S3 de referência e um dublê roteirizado, sem SDK, rede ou AWS.
-> O contrato do segundo adapter, `UnitStates` (CL-07 §A), está publicado e em
-> implementação. Isso não comprova conformidade com a AWS nem autoriza operação. Ver
+> A CO-03 foi integrada (`45f6dd3`, merge `c69d75f`): `S3UnitStates` grava os estados
+> mutáveis por artefato com uma escrita sem condição e uma releitura exata. O aceite
+> escrito da demonstração DEV (KI-06, merge `f4cb616`) roda os casos de uso reais sobre
+> os dois adapters S3, offline, e o reforço de testes do backlog entrou em `bd0a24d`
+> (632 testes). Em 2026-10-23 o owner aposentou a V1 na AWS: a próxima fase constrói o
+> ambiente AWS da V2 do zero e começa os testes reais. Isso não comprova conformidade com a AWS nem autoriza operação. Ver
 > [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md) e o
 > [`docs/engineering/roadmap-v2.md`](docs/engineering/roadmap-v2.md), com os marcos
 > até a substituição da V1 e a definição objetiva de pronto.
