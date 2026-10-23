@@ -173,6 +173,8 @@ Conectar o modelo ao lifecycle e construir o adapter real ficam **fora** desta e
 | `null` sob versionamento suspenso/desabilitado, substituível | **documentado** (Versioning) |
 | Lowercase de chaves de metadados | **documentado** (UserMetadata) |
 | ≤ 1.000 keys por página, `is_truncated` + token | **documentado** (ListObjectsV2) |
+| `ListObjectVersions`: parâmetros `prefix`/`max-keys`/`key-marker`/`version-id-marker`, resposta com `IsTruncated`/`NextKeyMarker`/`NextVersionIdMarker`, versões + delete markers, `IsLatest`, permissão `s3:ListBucketVersions`, `null` para pré-versionamento | **documentado** (API_ListObjectVersions / list-obj-version-enabled-bucket) |
+| Ordem modelada da enumeração de versões (chave ascendente; por chave, corrente primeiro e depois mais-nova→mais-antiga); erro `400 InvalidArgument` para marcador não interpretável | **simplificação do modelo** (a referência não fixa a ordem byte a byte; o erro é definido pelo modelo, não é redação AWS verificada) |
 | Version-id sintético opaco; faltas `after`/`when`/`times`; `WriteResponseLost.applied` como instrumento de teste | **simplificação do modelo** |
 | Não aplicar teto de 2 KB / charset no primitivo (decisão de adapter) | **simplificação do modelo** (fronteira §6) |
 | Ausência de fencing de posse nativo | **requisito do futuro adapter** / **OPEN** (premissa 8, divergente) |
@@ -183,6 +185,8 @@ Nenhuma simplificação foi convertida em garantia AWS.
 ## 6. Fontes oficiais utilizadas
 
 - [How to prevent object overwrites with conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) — lida nesta tarefa; confirma 412/409, "primeiro vence", sucesso sobre delete marker, `s3:PutObject`.
+- [ListObjectVersions (API reference)](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html) — lida nesta tarefa (CL-06); fixa `prefix`/`max-keys`/`key-marker`/`version-id-marker`, `IsTruncated`/`NextKeyMarker`/`NextVersionIdMarker`, entradas `Version` + `DeleteMarker` com `IsLatest`/`VersionId`, e a permissão `s3:ListBucketVersions`.
+- [Listing objects in a versioning-enabled bucket](https://docs.aws.amazon.com/AmazonS3/latest/userguide/list-obj-version-enabled-bucket.html) — lida nesta tarefa (CL-06); ≤ 1.000 versões por página, continuação por `key-marker`+`version-id-marker`, `null` para objetos pré-versionamento.
 - [Amazon S3 — Welcome / Consistency model](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel) — autorizada pelo owner (base da ausência de snapshot transacional na listagem).
 - Páginas já citadas no KI-03 (GetObject, DeleteMarker, Versioning, UserMetadata, ListObjectsV2).
 
@@ -190,9 +194,51 @@ Nenhuma credencial foi usada; nenhuma API AWS foi chamada.
 
 ## 7. Testes executados
 
-- Módulo novo `tests/reference_s3/test_reference_model.py`: **27 testes** — OK em Python **3.12** e **3.15**.
-- Suíte completa (`unittest discover -s tests`, com o pacote em `src`): **387 testes, 0 skips** — OK em **3.12** e **3.15** (360 anteriores + 27 novos; nenhum teste anterior movido, removido ou colocado em skip).
+- Módulo `tests/reference_s3/test_reference_model.py`: **51 testes** — OK em Python **3.12** e **3.15** (27 do KI-04 base, ajustados onde a revisão pediu, + 24 da extensão CL-06).
+- Suíte completa (`unittest discover -s tests`, com o pacote em `src`): **411 testes, 0 skips** — OK em **3.12** e **3.15**. A base de 360 testes anteriores ao KI-04 permanece descoberta (nenhum movido, removido ou em skip); o acréscimo é inteiramente em `tests/reference_s3/`.
 
 ## 8. Limites
 
 Uma suíte verde prova o comportamento do **modelo implementado**, **não** a conformidade hospedada com a AWS. Fora de escopo e não implementados: ECR, IAM real, multipart, CopyObject, leases, fencing, Object Lock, emulador completo do S3, layout de produção, contas/buckets/ARNs/credenciais reais, e qualquer adapter. Nenhuma policy, versionamento ou retenção foi alterada; o lifecycle, suas portas e seus fakes permanecem intocados.
+
+## 9. Extensão CL-06 — enumeração pública de versões
+
+### 9.1 API pública e tipos
+
+```python
+FakeBucket.list_object_versions(
+    prefix: str = "",
+    *,
+    max_keys: int | None = None,         # <= page_size (default 1000); >=1 ou S3Error(400)
+    key_marker: str | None = None,
+    version_id_marker: str | None = None,
+) -> VersionPage
+```
+
+`VersionPage` (frozen dataclass): `versions: tuple[VersionEntry, ...]`, `is_truncated: bool`, `key_marker`, `version_id_marker` (ecoam a entrada), `next_key_marker`, `next_version_id_marker` (continuação, `None` no término), `prefix: str`, `max_keys: int`.
+
+`VersionEntry` (frozen dataclass): `key: str`, `version_id: str` (**opaco**), `is_delete_marker: bool`, `is_current: bool`, `body: bytes | None` (conveniência test-only; `None` em delete marker).
+
+A API existente `list_objects_v2(prefix, token)` **não** foi alterada e seu offset inteiro **não** é reutilizado como protocolo de versões.
+
+### 9.2 Formato de página e continuação
+
+A continuação distingue **chave e versão**: `(key_marker, version_id_marker)` significa "retomar estritamente **após** essa posição `(chave, versão)` na ordem modelada". Com `key_marker` e sem `version_id_marker`, retoma após a **última** versão dessa chave (sentido documentado do marcador de chave puro). Funciona quando uma única chave tem mais versões que uma página: páginas sucessivas trazem o mesmo `next_key_marker` com `next_version_id_marker` avançando. Truncado × término são sempre distinguíveis: término é `is_truncated is False` com ambos os `next_*` `None`.
+
+### 9.3 Dados de versão disponíveis
+
+Chave; versionId opaco; indicação de delete marker; indicação de versão corrente (`is_current`); truncamento (`is_truncated`); continuação (`next_key_marker`/`next_version_id_marker`). Versões correntes **e** não correntes, delete markers **correntes e históricos**, e a versão `null` (bucket não-Enabled) são listados — a `null` é preservada, não recusada por política futura.
+
+### 9.4 Semântica modelada e simplificações
+
+- **Ordem (simplificação):** chaves em ordem lexicográfica ascendente; dentro de uma chave, a versão corrente primeiro e depois mais-nova→mais-antiga. A referência AWS não fixa a ordem byte a byte; os versionIds são tratados como **opacos** e nunca ordenados pelo texto.
+- **Sem snapshot (documentado + §8):** sem alterações concorrentes a enumeração completa não omite nem repete uma versão e independe do `max_keys`; com alterações entre páginas o modelo promete apenas o comportamento delimitado que os testes fixam (a mudança é observável em página posterior), sem afirmar conformidade de interleavings não documentados.
+- **Falhas (documentado + §5):** sem permissão `s3:ListBucketVersions` → `403 AccessDenied`, nunca página vazia; falha em página posterior é **levantada**, nunca apresentada como término; `Indeterminate` não vira fim normal.
+- **Marcador não interpretável (erro do modelo):** um `version_id_marker` que não existe para seu `key_marker` no subconjunto modelado → `S3Error(400, "InvalidArgument")`, **sem reinício silencioso**. É um erro definido pelo modelo, não redação AWS verificada.
+- A listagem **expõe os fatos** (versão não nula, presença de marcador) e **não decide** se um histórico é válido para um recibo — isso pertence ao adapter.
+
+### 9.5 Ajustes pontuais da revisão anterior
+
+- **412:** a frase que cita a versão corrente é **diagnóstico auxiliar**, não garantia de `PutObject`. O teste que a tornava obrigatória foi substituído por verificações de `status`/`code` e preservação do objeto; um teste com `S3Error(412, "PreconditionFailed")` **sem** diagnóstico comprova que modelo e leitura pública não dependem de parsing da mensagem.
+- **409:** a docstring deixou de generalizar 409 para todo escritor condicional concorrente. Preservados: primeiro PUT condicional aceito, os seguintes recusados por 412, e 409 como condição específica/injetável documentada — sem simulação complexa de concorrência.
+- **`WriteResponseLost.applied`:** documentado e testado como instrumento de arranjo/oráculo, **não** como sinal obrigatório para o adapter descobrir se a escrita ocorreu (o caminho de produção é a releitura).
