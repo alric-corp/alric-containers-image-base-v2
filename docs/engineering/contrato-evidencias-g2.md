@@ -430,11 +430,11 @@ Registradas com o owner em 2026-10-20. A proposta de 2026-10-19 está no histór
 - **D5. Pendente.** Classe de uma operação legitimamente superada. O G2.1 preserva a classe do I1, protege o estado mais novo e nunca declara `COMPLETE` nesse caso.
 - **D6. Decidida (2026-10-20 e 2026-10-21).** D6a, gravar o evento terminal ausente: autorizada como G2.2A (§5.1), só offline. D6b, liberar holds: autorizada como G2.2B (§5.2), só em DEV, offline, sobre portas simuladas e para holds próprios elegíveis.
 - **D7. Não autorizada.** Qualquer mudança na admissão do `ExecutePromotion`, inclusive recusar um `op_id` que já tenha evidência sem hold nem recibo.
-- **D8. Pendente; especificação offline do primeiro adapter na §8.1 (PROPOSED, consolidada em 2026-10-22).** Layout de chaves na AWS, versionamento, retenção, proibição de apagar evidência, permissões e IAM. São requisitos ainda não demonstrados (§3), não garantias provadas pelo fake. Em 2026-10-22 o owner aprovou a direção de D8a a D8e para a especificação offline e fechou as decisões offline restantes da CL-06 (§8.1, item 11). O KI-04 inicial foi revisado e integrado (`3c869be`); a D8f depende da extensão de listagem de versões do modelo, entregue em `a15aee4` e ainda sem parecer do Codex, e D8g a D8j ficam para a infraestrutura e o transporte real. Decidem: V2-02 e KI-04, com o owner.
+- **D8. Pendente; especificação offline do primeiro adapter na §8.1 (PROPOSED, consolidada em 2026-10-22).** Layout de chaves na AWS, versionamento, retenção, proibição de apagar evidência, permissões e IAM. São requisitos ainda não demonstrados (§3), não garantias provadas pelo fake. Em 2026-10-22 o owner aprovou a direção de D8a a D8e para a especificação offline e fechou as decisões offline restantes da CL-06 (§8.1, item 11). O KI-04 foi revisado e integrado, o inicial em `3c869be` e a extensão de listagem de versões em `6a1fa16`, o que resolve a D8f; D8g a D8j ficam para a infraestrutura e o transporte real. Decidem: V2-02 e KI-04, com o owner.
 
 ### 8.1 D8: primeiro adapter S3 de `TerminalReceipts` [P, PROPOSED, consolidada offline em 2026-10-22]
 
-**Estado:** PROPOSED e sem implementação autorizada. A proposta é de `8d06689`; em 2026-10-22 o owner aprovou a direção de D8a a D8e para a especificação offline, consolidada aqui (`daa7a79`); depois do parecer do Codex sobre o KI-04, delimitou o dublê roteirizado e a pré-condição dos instantes (`052a017`); depois da verificação das tentativas do caso de uso pelo Codex, fechou as decisões offline restantes: o erro remoto não classificado, as respostas malformadas, a conversão dos instantes, o dublê e a ponte de testes (itens 2, 6 e 8). O KI-04 inicial foi revisado e integrado em `3c869be`; a extensão de enumeração de versões foi entregue pelo Kiro em `a15aee4` e aguarda o parecer do Codex, sem integração, e a D8f continua pendente dela (item 8). D8g a D8j ficam adiadas (item 9). O handoff (item 10) está completo no que não depende da extensão. Nada do adapter foi implementado, nenhuma dependência foi acrescentada e a AWS não foi acessada. Nenhum caminho daqui fica aprovado para produção. Portas, modelos, regras, casos de uso, fakes e as seções aceitas deste documento não mudam, e os requisitos do §3 continuam valendo.
+**Estado:** PROPOSED e sem implementação autorizada. A proposta é de `8d06689`; em 2026-10-22 o owner aprovou a direção de D8a a D8e para a especificação offline, consolidada aqui (`daa7a79`); depois do parecer do Codex sobre o KI-04, delimitou o dublê roteirizado e a pré-condição dos instantes (`052a017`); depois da verificação das tentativas do caso de uso pelo Codex, fechou as decisões offline restantes: o erro remoto não classificado, as respostas malformadas, a conversão dos instantes, o dublê e a ponte de testes (itens 2, 6 e 8). O KI-04 inicial foi revisado e integrado em `3c869be`; a extensão de enumeração de versões, entregue pelo Kiro em `a15aee4`, teve PASS do Codex nesse SHA exato e foi integrada em `6a1fa16`, o que resolve a D8f (item 8). Com esse parecer, o owner manteve os tipos internos do transporte e fixou as regras de páginas e cursores, a identidade das versões e os testes defensivos do dublê (itens 1, 4 e 8). O limite superior de `max_keys`, observação não bloqueante do parecer, fica para um delta separado do Kiro (item 8). D8g a D8j ficam adiadas (item 9). O handoff (item 10) está completo. Nada do adapter foi implementado, nenhuma dependência foi acrescentada e a AWS não foi acessada. Nenhum caminho daqui fica aprovado para produção. Portas, modelos, regras, casos de uso, fakes e as seções aceitas deste documento não mudam, e os requisitos do §3 continuam valendo.
 
 **Fora:** G1 (exclusão de escritores, lease e fencing), D5, `resume`, HOM operacional e cutover. Não há transação entre recibos, evidências e estados: são objetos e chamadas separados, na ordem dos casos de uso, e uma interrupção entre eles continua com a reconciliação (§5).
 
@@ -467,7 +467,7 @@ class S3TerminalReceipts:
                  op_id: OperationId) -> tuple[DerivedEvidence, ...]: ...
 ```
 
-O transporte é interface interna do adapter, não porta do lifecycle. Assinaturas exatas, com nomes que diferem de propósito dos tipos do modelo do KI-04, porque a ponte de testes usa os dois (item 8):
+O transporte é interface interna do adapter, não porta do lifecycle. Assinaturas exatas, com nomes que diferem de propósito dos tipos do modelo do KI-04, porque a ponte de testes usa os dois (item 8); o owner manteve esses nomes em 2026-10-22:
 
 ```python
 @dataclass(frozen=True)
@@ -602,16 +602,18 @@ Por exemplo, `v2/DEV/receipts/go1-26/op-promote-r200-a1.json` e `v2/DEV/evidence
 
 **4. Leitura por versões [D8d].** Enumeração é `ListObjectVersions` sobre a chave ou o prefixo:
 - **Até o fim:** página a página, por `NextKeyMarker` e `NextVersionIdMarker`, até uma página sem truncamento. Um erro numa página tem o resultado da matriz (item 6), e nada do que já veio é devolvido (KI-03 §7).
-- **Páginas e cursores**, conferidos de forma explícita a cada retorno do transporte, antes de usados:
-  - a primeira requisição vai sem marcadores (`None`, `None`); cada seguinte, com exatamente os dois marcadores seguintes da página anterior, que o adapter não altera nem interpreta;
+- **Páginas e cursores (owner, 2026-10-22):** contrato do transporte interno desta fatia (item 1), conferido de forma explícita a cada retorno, antes de usado. Não descreve toda resposta bruta que um SDK possa produzir: o transporte real converte a resposta do serviço para esse formato, e o que ele não conseguir converter é da D8j.
+  - a primeira requisição vai sem marcadores (`None`, `None`); cada seguinte, com exatamente os dois marcadores seguintes da página anterior;
   - a página é um `ListingPage`, e cada entrada, um `ListedVersion`, com os tipos do item 1, chave e `versionId` não vazios;
   - página truncada traz os dois marcadores seguintes, textos não vazios; página final não traz nenhum; qualquer outra combinação é página malformada;
+  - `None` é a ausência de marcador. O texto `"null"` é o `versionId` literal da versão nula, um dado de versão: como marcador seguinte, continua a enumeração como qualquer outro; como entrada, a política o recusa (abaixo). Nunca é lido como ausência de paginação nem como fim;
+  - o par de marcadores é opaco: além da conferência acima, o adapter não o interpreta, não o monta nem o altera, e só o compara, por igualdade, com os pares já usados;
   - um par de marcadores seguintes já usado na mesma enumeração, inclusive o da própria requisição, é marcador que não avança ou ciclo;
   - cada entrada fica sob o prefixo pedido;
-  - a mesma entrada (chave, `versionId` e tipo) repetida conta uma vez (§2.3); a mesma chave e `versionId` como versão e como marcador é entrada contraditória;
   - a ordem das entradas não é conferida nem usada (ordem do julgamento e do resultado, abaixo).
-- **Sem resultado parcial:** a página malformada ou de tipo fora do item 1, o marcador que não avança ou ciclo, a entrada fora do prefixo pedido e a entrada contraditória são `Indeterminate`, nunca resposta parcial nem ausência. A mensagem identifica a violação do contrato do transporte (item 6).
-- **Política da Factory:** por chave, exatamente uma versão de `versionId` não nulo e nenhum marcador de exclusão. É uma regra da Factory, mais estrita que o S3, que admite várias versões e marcadores por chave e versões `null` em bucket sem versionamento ou suspenso. Sem escolher a corrente nem filtrar, é `RecordIntegrityError`: mais de uma versão, mesmo com conteúdo igual; um marcador, corrente ou não; uma versão `null` (KI-03 §5).
+- **Identidade das versões (owner, 2026-10-22):** uma entrada é o par (chave, `versionId`), com o seu tipo. A mesma entrada repetida conta uma vez (§2.3). O mesmo par descrito como versão e como marcador, na mesma página ou em páginas diferentes, é entrada contraditória: inconsistência da resposta do transporte, não histórico da aplicação. Já duas versões com `versionId` distintos, ou uma versão e um marcador com `versionId` distintos, são fatos válidos do armazenamento, que a política da Factory recusa (abaixo). Uma inconsistência do protocolo não se confunde com um histórico válido que a aplicação não permite.
+- **Sem resultado parcial:** a página malformada ou de tipo fora do item 1, o marcador que não avança ou ciclo, a entrada fora do prefixo pedido e a entrada contraditória são `Indeterminate`, nunca resposta parcial, ausência nem fim normal da enumeração. A mensagem identifica a violação do contrato do transporte (item 6).
+- **Política da Factory:** por chave, exatamente uma versão, de `versionId` diferente de `"null"`, e nenhum marcador de exclusão. É uma regra da Factory, mais estrita que o S3, que admite várias versões e marcadores por chave e versões `null` em bucket sem versionamento ou suspenso. Sem escolher a corrente nem filtrar, é `RecordIntegrityError`: mais de uma versão, mesmo com conteúdo igual; um marcador, corrente ou não; uma versão `null` (KI-03 §5).
 - **Conteúdo:** só por `GetObject` com o `versionId` enumerado, nunca a corrente sem `versionId`. Uma versão enumerada que a leitura não encontra (404 `NoSuchVersion` ou `NoSuchKey`) ou que é marcador (405) é `RecordIntegrityError`: o registro foi visto e sumiu.
 - **Ausência** (`None` ou `()`) só depois de uma enumeração completa sem nenhuma entrada sob a chave ou o prefixo.
 - **O que a enumeração comprova:** as versões e os marcadores que o armazenamento mostrou em cada página, no momento em que a serviu, e que a política vale para o que foi mostrado.
@@ -638,7 +640,7 @@ Por exemplo, `v2/DEV/receipts/go1-26/op-promote-r200-a1.json` e `v2/DEV/evidence
 
 | Resultado | Sobre a escrita | Sobre o conteúdo | Sobre o histórico |
 | --- | --- | --- | --- |
-| `CREATED` | esta chamada fez uma escrita condicional, aceita, que devolveu um `versionId` não nulo | a versão desse `versionId`, lida de volta, tem exatamente os bytes do registro | na enumeração completa depois da escrita, a chave só tinha essa versão, sem marcador |
+| `CREATED` | esta chamada fez uma escrita condicional, aceita, que devolveu um `versionId`, nem `None` nem `"null"` | a versão desse `versionId`, lida de volta, tem exatamente os bytes do registro | na enumeração completa depois da escrita, a chave só tinha essa versão, sem marcador |
 | `ALREADY_PRESENT` | esta chamada não gravou: a inspeção achou a versão, ou a escrita recebeu 412. Não diz quem gravou nem quando; pode ter sido uma tentativa anterior da mesma operação, cuja resposta se perdeu (§5.1) | a única versão tem exatamente os bytes do registro | na enumeração completa desta chamada, a chave só tinha essa versão, sem marcador |
 
 Nenhum dos dois afirma que nenhuma versão foi apagada antes, que o histórico continuará assim, nem atomicidade com outro registro. Um `PutObject` aceito não basta para `CREATED`.
@@ -649,8 +651,8 @@ Nenhum dos dois afirma que nenhuma versão foi apagada antes, que o histórico c
 | --- | --- | --- |
 | enumeração em `read`, `history`, `evidence` ou na inspeção prévia | completa e vazia | ausência confirmada (`None`, `()`); na inspeção, segue para a escrita |
 | enumeração depois de escrita aceita ou de 412 | completa e vazia | `RecordIntegrityError` |
-| enumeração | versão a mais, marcador, versão `null` ou chave fora do layout | `RecordIntegrityError` |
-| enumeração | página malformada, marcador que não avança ou ciclo, entrada fora do prefixo ou contraditória (item 4) | `Indeterminate`, com a violação identificada; nunca parte do conjunto nem ausência |
+| enumeração | versão a mais ou marcador, com `versionId` distintos; versão `null`; chave fora do layout | `RecordIntegrityError`: fato válido do armazenamento que a política recusa (item 4) |
+| enumeração | página malformada, marcador que não avança ou ciclo, entrada fora do prefixo, ou o mesmo par como versão e como marcador (item 4) | `Indeterminate`, com a violação identificada; nunca parte do conjunto, ausência nem fim normal |
 | leitura por versão | 404 `NoSuchVersion` ou `NoSuchKey`; 405 | `RecordIntegrityError`: a versão enumerada sumiu ou é marcador |
 | leitura por versão | bytes inválidos ou ligados a outra chave | `RecordIntegrityError` |
 | escrita condicional | 412 `PreconditionFailed` | precondição recusada: comparação (item 5), nunca resultado sozinho |
@@ -672,10 +674,10 @@ Nenhum dos dois afirma que nenhuma versão foi apagada antes, que o histórico c
   3. **Caso de uso:** pode chamar `create` de novo, pelo A2-09. Verificado pelo Codex em 2026-10-22: depois de `Indeterminate` ou `AccessDenied` no `create`, o `ExecutePromotion` relê; só a ausência confirmada permite a segunda chamada, com o mesmo recibo proposto, e o limite demonstrado é de duas chamadas. O `record` não segue esse caminho: no `ExecutePromotion`, sua falha vai para o LC-34, sem releitura nem segunda chamada, e o reparo do G2.2A grava uma vez e relê o conjunto (§5.1).
 - **Tentativa limitada do caso de uso, aceita pelo owner:** a segunda chamada pode vir depois de qualquer `Indeterminate` ou `AccessDenied` no `create`, inclusive de um 4xx ou 3xx não classificado ou de uma resposta malformada, e nada aqui promete que não haverá repetição. Duas chamadas a `create` não são necessariamente dois `PutObject`: a inspeção da segunda pode achar o recibo, ou a escrita receber 412 e ir para a comparação, sem gravar. Nem são duas requisições ao armazenamento no total: cada chamada reúne enumerações, de uma ou mais páginas, leituras por versão e, no máximo, uma escrita. `ports.py` e `usecases.py` não mudam para evitar essa repetição, e mapear o erro desconhecido para `RecordIntegrityError` com esse fim está excluído.
 - **Resposta, documento, entrada e defeito (owner, 2026-10-22):**
-  - **A. Resposta que não se interpreta:** página malformada, retorno do transporte fora do formato do item 1, marcador que não avança ou ciclo, entrada fora do prefixo ou contraditória (item 4): `Indeterminate`, com a violação do contrato do transporte identificada, nunca conjunto parcial nem ausência. Não é o caso das sequências que o item 5 já classifica, como o 412 ou a escrita aceita seguidos de enumeração sem a versão: continuam `RecordIntegrityError`.
+  - **A. Resposta que não se interpreta:** página malformada, retorno do transporte fora do formato do item 1, marcador que não avança ou ciclo, entrada fora do prefixo ou contraditória (item 4): `Indeterminate`, com a violação do contrato do transporte identificada, nunca conjunto parcial nem ausência. Não é o caso do histórico válido que a política recusa (item 4), nem das sequências que o item 5 já classifica, como o 412 ou a escrita aceita seguidos de enumeração sem a versão: continuam `RecordIntegrityError`.
   - **B. Documento armazenado, lido com sucesso e inválido** (item 2): `RecordIntegrityError`.
   - **C. Entrada do chamador que não se serializa** (item 2): `ValueError`, antes de qualquer chamada ao transporte.
-  - **D. Defeito de programação:** uma exceção do próprio adapter, ou do transporte fora de `StorageError` e `ResponseLost`, não vira falha remota: propaga como está, fora das quatro formas, e nunca aparece como confirmação de uma falha da AWS. O adapter só captura essas duas exceções do transporte e, na decodificação, os erros que o item 2 classifica; não usa `except Exception` nem captura ampla de `TypeError`, e a conferência dos retornos do transporte é explícita e localizada (item 4).
+  - **D. Defeito de programação:** uma exceção do próprio adapter, ou do transporte fora de `StorageError` e `ResponseLost`, não vira falha remota: propaga como está, fora das quatro formas, e nunca aparece como confirmação de uma falha da AWS. O adapter só captura essas duas exceções do transporte e, na decodificação, os erros que o item 2 classifica; não usa `except Exception` nem captura ampla de `TypeError`, e a conferência dos retornos do transporte é explícita e localizada (item 4): um retorno de formato inválido é detectado por ela, nunca por captura de exceção.
 
 **7. Compatibilidade com a V1.**
 - O adapter não grava, não lê e não reinterpreta os prefixos da V1 (`releases/`, `promoted/`, `events/`, `state/`). Os eventos da V1 em `events/r<run>-a<attempt>/` são de nível de manifesto e nunca contam como evidência v2. `promoted/<rid>.json` continua a autoridade do recovery v1, lida por `ReleaseRecords.v1_promotion`, fora da fatia.
@@ -691,20 +693,19 @@ Nenhum dos dois afirma que nenhuma versão foi apagada antes, que o histórico c
   - `delete_object` cria marcador, e `FakeBucket(versioning=...)` dá versões `null`;
   - `list_permission=False` dá 403;
   - `fail(...)` injeta falhas antes do efeito e, nas escritas, depois dele (`WriteResponseLost`).
-- **Lacuna, confirmada pelo parecer:** não há enumeração pública de versões e marcadores. `list_objects_v2` mostra só as chaves correntes sem marcador e não é enumeração de versões; `versions` é estado do servidor que o próprio modelo reserva para provar preservação. Sem essa enumeração, nenhum teste do adapter sobre o modelo exercita a política do item 4 nem os passos do item 5, e essa cobertura não é declarada. A integração do modelo inicial não resolve a D8f.
-- **Extensão, entregue e aguardando revisão:** o Kiro a entregou em `a15aee4`, um commit sobre `cd3664f` que muda só `tests/reference_s3/model.py`, `tests/reference_s3/test_reference_model.py` e a seção KI-04 de `modelo-referencia-s3-premissas.md`. Propõe `FakeBucket.list_object_versions(prefix, *, max_keys, key_marker, version_id_marker)`, que devolve uma `VersionPage` (`versions`, `is_truncated`, `next_key_marker`, `next_version_id_marker` e os ecos da requisição) de entradas `VersionEntry` (`key`, `version_id`, `is_delete_marker`, `is_current` e `body`), com 403 sem permissão de listagem e 400 para marcador que o modelo não localiza. O Codex vai revisá-la, e o parecer ainda não chegou. Só depois de PASS para esse SHA exato ela entra, por merge local `--no-ff`, com a branch de origem preservada; o tip da branch não entra pelo nome, nem commits posteriores, e um bloqueio volta ao Kiro. Até lá, a D8f continua pendente, e nada da extensão é dado como revisado.
-- **Ponte entre o modelo e o transporte (owner, 2026-10-22):** autorizada para a futura implementação dos testes da CL-06; não implementada. Um `ReceiptTransport` de teste sobre um `FakeBucket`, em `tests/` (item 10), que só adapta os dados públicos do modelo aos tipos do transporte; `src` nunca importa `tests.reference_s3`. Usa só a API pública: a listagem dá os metadados, e o corpo vem da leitura pública por `versionId`. Não usa `FakeBucket.versions`, `VersionEntry.body` no lugar do `GetObject`, o texto da mensagem do 412 nem `WriteResponseLost.applied` para decidir o resultado. Não guarda estado, não repete, não monta enumeração de versões a partir de `list_objects_v2` e não vira outro modelo. Correspondência sobre a API entregue em `a15aee4`, a confirmar no SHA revisado:
+- **Lacuna do modelo inicial, resolvida pela extensão:** em `cd3664f` não havia enumeração pública de versões e marcadores. `list_objects_v2` mostra só as chaves correntes sem marcador e não é enumeração de versões; `versions` é estado do servidor que o próprio modelo reserva para provar preservação. Sem a extensão, nenhum teste do adapter sobre o modelo exercitaria a política do item 4 nem os passos do item 5, e a integração do modelo inicial não resolvia a D8f.
+- **Extensão, revisada e integrada:** o Kiro a entregou em `a15aee4`, um commit sobre `cd3664f` que muda só `tests/reference_s3/model.py`, `tests/reference_s3/test_reference_model.py` e a seção KI-04 de `modelo-referencia-s3-premissas.md`. O Codex a aprovou nesse SHA exato em 2026-10-22: enumeração pública de versões, paginação dentro de uma chave e visibilidade dos marcadores, PASS; nenhuma dependência de atalho só de teste; capacidade do modelo para a CL-06, pronta. Foi integrada por merge local `--no-ff` em `6a1fa16`, com a branch de origem preservada e sem nenhum commit posterior dela. API pública: `FakeBucket.list_object_versions(prefix='', *, max_keys=None, key_marker=None, version_id_marker=None)` devolve uma `VersionPage` (`versions`, `is_truncated`, `next_key_marker`, `next_version_id_marker` e os ecos `key_marker`, `version_id_marker`, `prefix` e `max_keys`) de entradas `VersionEntry` (`key`, `version_id`, `is_delete_marker`, `is_current` e `body`). Sem permissão de listagem, responde 403, nunca página vazia; com marcador que não localiza, 400 `InvalidArgument`, sem reinício; uma falha armada numa página posterior é levantada; a versão `null` é listada. A ordem modelada é uma simplificação documentada, e o `versionId` é opaco.
+- **Limite de página (observação não bloqueante do parecer):** o modelo publica `max_keys` entre 1 e o `page_size` do `FakeBucket` (padrão 1000, o máximo documentado por página), mas ainda não aplica integralmente o limite superior. A CL-06 não depende disso: a ponte não passa `max_keys`, então cada página tem no máximo `page_size` entradas, e os testes usam `page_size` entre 1 e 1000 e nunca pedem `max_keys` acima do `page_size` nem de 1000. A correção é do Kiro, num delta separado que só entra por SHA próprio revisado, e não é feita nesta branch.
+- **Ponte entre o modelo e o transporte (owner, 2026-10-22):** autorizada para a futura implementação dos testes da CL-06; não implementada. Um `ReceiptTransport` de teste sobre um `FakeBucket`, em `tests/` (item 10), que só adapta os dados públicos do modelo aos tipos do transporte; `src` nunca importa `tests.reference_s3`. Usa só três operações públicas do modelo: a escrita condicional, a listagem de versões, que dá os metadados, e a leitura por `versionId`, que dá o corpo. Não usa `FakeBucket.versions`, `VersionEntry.body` no lugar do `GetObject`, o texto da mensagem do 412 nem `WriteResponseLost.applied` para decidir o resultado. Não guarda estado, não repete, não monta enumeração de versões a partir de `list_objects_v2` e não vira outro modelo. Correspondência conferida contra o SHA revisado, integrado em `6a1fa16`:
   - `put_if_absent(key, body)`: `put_object(key, body, if_none_match=True)`, sem metadados; o `versionId` volta como veio, inclusive `None`;
-  - `list_versions(prefix, key_marker, version_id_marker)`: `list_object_versions(prefix, key_marker=key_marker, version_id_marker=version_id_marker)`, sem `max_keys`, que vem do `page_size` do `FakeBucket`; cada `VersionEntry` vira `ListedVersion(key, version_id, is_delete_marker)`, e a página, `ListingPage(entries, is_truncated, next_key_marker, next_version_id_marker)`; `is_current`, `body` e os ecos ficam de fora;
+  - `list_versions(prefix, key_marker, version_id_marker)`: `list_object_versions(prefix, key_marker=key_marker, version_id_marker=version_id_marker)`, sem `max_keys`, que vem do `page_size` do `FakeBucket` (limite de página, acima); cada `VersionEntry` vira `ListedVersion(key, version_id, is_delete_marker)`, e a página, `ListingPage(entries, is_truncated, next_key_marker, next_version_id_marker)`; `is_current`, `body` e os ecos ficam de fora;
   - `get_version(key, version_id)`: o `body` de `get_object(key, version_id)`;
   - `S3Error` vira `StorageError(status, code)`, e `WriteResponseLost`, `ResponseLost`, com a exceção do modelo em `__cause__`; nenhuma outra exceção é traduzida.
-- **Dublê roteirizado sem estado (owner, 2026-10-22):** autorizado para a futura implementação dos testes da CL-06; não implementado. Um `ReceiptTransport` em `tests/` (item 10) que devolve respostas programadas, em ordem, sem estado nem escrita, e falha o teste numa chamada fora do roteiro. Não é um segundo armazenamento, não substitui o KI-04 nos testes de persistência, não fabrica um histórico válido para contornar a lacuna e não entra no runtime: `src` nunca o importa. Os cenários de versões, marcadores e códigos do S3 vêm só do modelo; o dublê fica com as respostas malformadas e as violações de protocolo que o modelo não produz, com os resultados da matriz (item 6):
-  - página truncada sem marcador, ou com um só;
-  - marcador que não avança, ou ciclo de marcadores;
-  - entrada fora do prefixo;
-  - retorno de tipo inválido, em cada operação do transporte;
-  - resposta contraditória à sequência programada: a mesma chave e `versionId` como versão e como marcador; 412 seguido de enumeração completa e vazia; escrita aceita seguida de enumeração sem o `versionId` devolvido.
-- Não é aceito um segundo armazenamento que devolva o resultado esperado e contorne a lacuna.
+- **Dublê roteirizado sem estado (owner, 2026-10-22):** autorizado para a futura implementação dos testes da CL-06; não implementado. Um `ReceiptTransport` em `tests/` (item 10) que devolve respostas programadas, em ordem, sem estado nem escrita, e falha o teste numa chamada fora do roteiro. Não é um segundo armazenamento, não substitui o KI-04 nos testes de persistência, não fabrica um histórico válido no lugar do modelo e não entra no runtime: `src` nunca o importa. Os cenários de versões, marcadores e códigos do S3 vêm só do modelo; o dublê fica com as respostas que o modelo não produz, com os resultados da matriz (item 6):
+  - violações do contrato do transporte, `Indeterminate`: página truncada sem marcador ou com um só, e página final com marcador; marcador que não avança, ou ciclo de marcadores; entrada fora do prefixo; retorno de tipo inválido, em cada operação do transporte; o mesmo par (chave, `versionId`) como versão e como marcador;
+  - a mesma entrada repetida, que conta uma vez (§2.3);
+  - sequências defensivas, `RecordIntegrityError` (item 5): 412 seguido de enumeração completa e vazia; escrita aceita seguida de um histórico incompatível com ela que o modelo não produz, como a enumeração sem o `versionId` devolvido. São testes defensivos do mapeamento: não demonstram uma concorrência válida sob o G1 (exclusão de escritores, fora desta fatia), nem que o S3 produza essas sequências.
+- Não é aceito um segundo armazenamento que devolva o resultado esperado no lugar do modelo.
 
 **9. Infraestrutura e transporte real [D8g a D8j, adiadas].** Não bloqueiam especificar nem testar o adapter offline. Premissas do adapter offline, que a implantação precisa confirmar:
 - versionamento `Enabled`; senão, as versões `null` tornam todo registro inválido;
@@ -718,29 +719,34 @@ Dependências:
 - **D8j, transporte real:** SDK, CLI da AWS como na V1 ou outro, como dependência nova e registrada; tradução dos erros para status e código, e de uma resposta do serviço que não consegue interpretar; timeouts; tamanho de página; política de tentativas declarada (item 6).
 - **Validação hospedada:** o PUT condicional sobre marcador, o 409 real, a paginação real de `ListObjectVersions`, IAM, política e criptografia.
 
-**10. Handoff para a implementação, se autorizada.** Base exata para a frente que implementar a CL-06, não um esboço. Está completo no que não depende da extensão do KI-04; a ponte (item 8), e com ela a cobertura das políticas dos itens 4 e 5 sobre o modelo, depende da extensão revisada e integrada (D8f). A implementação não começou e não está autorizada.
+**10. Handoff para a implementação, se autorizada.** Base exata para a frente que implementar a CL-06, não um esboço. Está completo: a extensão do KI-04 foi revisada e integrada (item 8), e nenhuma decisão offline da fatia ficou aberta (item 11). A implementação não começou e não está autorizada.
 
 | Elemento | Onde | Situação |
 | --- | --- | --- |
-| os cinco métodos do adapter | item 1 (`S3TerminalReceipts`) | definidos |
-| transporte interno: tipos, operações e exceções | item 1 | definido |
+| os cinco métodos de `TerminalReceipts` | item 1 (`S3TerminalReceipts`) | definidos |
+| assinaturas do transporte interno: tipos, operações e exceções | item 1 | definidas; nomes mantidos pelo owner |
 | serialização e vetores fixos | item 2 | definidos |
-| layout lógico offline | item 3 | definido; não aprovado para implantação |
-| páginas, cursores e política estrita de histórico | item 4 | definidos |
-| inspeção prévia e verificação posterior, com os limites | item 5 | definidas |
-| matriz de erros, fallback e tentativas | item 6 | aprovados offline |
-| ponte sobre o modelo e dublê roteirizado | item 8 | autorizados para os testes; a ponte depende da extensão |
-| premissas de infraestrutura | item 9 | não demonstradas |
-| arquivos e cenários | abaixo | definidos |
+| chaves e validação chave × conteúdo | item 3 | definidas; layout lógico, não aprovado para implantação |
+| paginação, cursores e identificação de ciclos | item 4 | definidas, como contrato do transporte desta fatia |
+| política estrita de histórico e identidade das versões | item 4 | definidas |
+| inspeção prévia e verificação posterior à escrita, com os limites | item 5 | definidas |
+| matriz de erros e fallback | item 6 | aprovados offline |
+| limites de tentativa por camada | item 6 | definidos; a tentativa limitada do caso de uso, aceita |
+| ponte sobre o modelo e dublê roteirizado | item 8 | autorizados para os testes; a ponte, conferida contra `a15aee4` e dentro do limite de página |
+| arquivos da implementação | abaixo | lista exata |
+| bateria comum e cenários | abaixo | definidos |
+| critérios de aceite | item 11 | definidos |
+| dependências de implantação | item 9 | adiadas: D8g a D8j e a validação hospedada, não demonstradas |
 
 - **Preservado:** `create` e `record` sem tentativa própria; `read`, `history` e `evidence` sem escrita; nenhuma compensação nem exclusão; nenhuma confiança em dado privado do modelo ou do fake; portas e modelos do lifecycle sem mudança; nenhuma dependência de SDK nesta fatia.
-- **Dependência do modelo:** o KI-04 inicial, integrado em `3c869be`, e a extensão de enumeração de versões, entregue em `a15aee4`, depois de revisada e integrada por SHA próprio (item 8). Os testes só importam o modelo, sem alterá-lo nem ler estado privado; os arquivos do modelo são do Kiro.
-- **Arquivos previstos**, a registrar no quadro antes do código:
+- **Modelo:** o KI-04 inicial (`3c869be`) e a extensão de enumeração de versões (`a15aee4`, integrada em `6a1fa16`), usados dentro do limite de página do item 8; a correção futura do `max_keys` não é pré-requisito. Os testes só importam o modelo, sem alterá-lo nem ler estado privado; os arquivos do modelo são do Kiro.
+- **Arquivos**, lista exata do que a implementação, quando autorizada, cria ou altera, já registrada no quadro:
   - `src/distroless_factory/adapters/__init__.py`;
   - `src/distroless_factory/adapters/receipt_codec.py`: serialização e validação do item 2;
   - `src/distroless_factory/adapters/s3_receipts.py`: chaves, tipos e interface do transporte e o adapter, com as assinaturas do item 1;
-  - `tests/architecture/test_boundaries.py`: a entrada `'adapters': (frozenset({'lifecycle'}), frozenset({'datetime', 'json'}))` em `PURE_CAPABILITIES`, revisada pelo integrador;
-  - em `tests/unit/adapters/`: `__init__.py`, `test_receipt_codec.py`, `test_s3_receipts.py`, `model_transport.py` (a ponte), `scripted_transport.py` (o dublê) e `test_receipts_port_contract.py` (a bateria comum).
+  - `tests/architecture/test_boundaries.py`: só a entrada `'adapters': (frozenset({'lifecycle'}), frozenset({'datetime', 'json'}))` em `PURE_CAPABILITIES`, revisada pelo integrador;
+  - em `tests/unit/adapters/`: `__init__.py`, `test_receipt_codec.py`, `test_s3_receipts.py`, `model_transport.py` (a ponte), `scripted_transport.py` (o dublê) e `test_receipts_port_contract.py` (a bateria comum);
+  - nenhum outro arquivo: nem `pyproject.toml`, cujo `packages.find` já inclui o subpacote novo, nem o lifecycle, o catálogo, os fakes, o modelo do KI-04, os workflows ou a infraestrutura; o quadro e este documento ficam com o integrador.
 - **Bateria comum**, com o fake da aplicação e com o adapter sobre o modelo:
   - `isinstance` da porta;
   - `create` seguido de `read` devolve o mesmo recibo; o mesmo recibo de novo é `ALREADY_PRESENT`; outro na mesma chave é `RecordConflict`;
@@ -751,8 +757,8 @@ Dependências:
 - **Cenários só do adapter**, sem exigir que o fake os represente:
   - `create` e `record`: inspeção com marcador, duas versões, versão `null` ou outra chave, sem gravar; marcador criado entre a inspeção e a escrita, recusado na verificação, sem apagar nada; 412 com os mesmos bytes, com outros e com bytes inválidos; 409; 403; 5xx; outro 4xx, como 400, `Indeterminate` sem leitura; resposta perdida, com e sem efeito; verificação que falha depois da escrita aceita; segunda chamada com o mesmo registro depois de resposta perdida com efeito, que acha a versão e devolve `ALREADY_PRESENT` sem gravar; instante não representável, com `ValueError` e nenhuma chamada ao transporte; no máximo uma escrita por chamada;
   - `read`: ausência só com enumeração completa; 403 na listagem; `NoSuchBucket`; versão que some entre a enumeração e a leitura; 405; bytes inválidos; chave × conteúdo;
-  - `history` e `evidence`: paginação com `page_size` pequeno, inclusive versões de uma chave em páginas diferentes; falha numa página posterior; entrada repetida; grafia não canônica e subpasta; registros válidos de outro produtor ou release, devolvidos; tipo desconhecido;
-  - com o dublê: cada caso do item 8, com o resultado da matriz e nenhum conjunto parcial nem ausência;
+  - `history` e `evidence`: paginação com `page_size` pequeno, inclusive versões de uma chave em páginas diferentes e o marcador `"null"` de uma versão nula no fim de uma página, que continua a enumeração e termina em `RecordIntegrityError` pela política; falha numa página posterior; grafia não canônica e subpasta; registros válidos de outro produtor ou release, devolvidos; tipo desconhecido;
+  - com o dublê: cada caso do item 8, com o resultado da matriz; nas violações, nenhum conjunto parcial, ausência nem fim normal; as sequências defensivas, identificadas como tais;
   - defeito: uma exceção do transporte fora de `StorageError` e `ResponseLost` propaga sem tradução;
   - mensagens com método, operação, chave, status e código, ou a violação identificada; nenhuma chave fora de `v2/`.
 - **Intercalações**, como o marcador entre a inspeção e a escrita: o teste chama a API pública do modelo entre duas operações do transporte; o dublê não as simula.
@@ -766,29 +772,31 @@ Dependências:
 | D8c | chaves | item 3 | idem; layout lógico, não aprovado para implantação |
 | D8d | leitura por versões | item 4 | idem; o comportamento real, só na validação hospedada |
 | D8e | create-once e erros | itens 5 e 6 | idem; o erro não classificado e as respostas malformadas, fechados offline em 2026-10-22 |
-| D8f | modelo de teste | item 8 | pendente: o KI-04 inicial foi revisado e integrado (`3c869be`); a extensão de enumeração de versões, entregue em `a15aee4`, aguarda o parecer do Codex e entra só por esse SHA, depois de PASS |
+| D8f | modelo de teste | item 8 | resolvida: o KI-04 inicial (`3c869be`) e a extensão de enumeração de versões (`a15aee4`, PASS do Codex, merge `6a1fa16`), revisados e integrados; o limite de `max_keys` fica para um delta separado, não bloqueante |
 | D8g a D8j | local, imutabilidade, acesso e transporte real | item 9 | adiadas para a infraestrutura; decidem o owner e a V2-02 |
 
-Decididas pelo owner em 2026-10-22, depois dos pareceres do Codex sobre o KI-04 e sobre as tentativas do caso de uso:
-- o KI-04 inicial (`cd3664f`), integrado em `3c869be`; a extensão (`a15aee4`) entra só por esse SHA exato, depois de PASS do Codex, e um bloqueio volta ao Kiro (item 8);
+Decididas pelo owner em 2026-10-22, depois dos pareceres do Codex sobre o KI-04, sobre as tentativas do caso de uso e sobre a extensão:
+- o KI-04 inicial (`cd3664f`), integrado em `3c869be`, e a extensão (`a15aee4`), com PASS do Codex nesse SHA exato, integrada em `6a1fa16`; a correção do limite de `max_keys` entra por delta separado, com revisão própria (item 8);
 - o instante não representável, pré-condição da escrita: o `OverflowError` da conversão vira `ValueError` no limite da serialização, antes de qualquer chamada ao transporte (item 2);
 - o erro remoto não classificado: `Indeterminate` como fallback, sem quinta forma e sem dizer que a falha é transitória; decisão offline (item 6);
 - a tentativa limitada do caso de uso, aceita: até duas chamadas a `create` com o mesmo recibo, a segunda só depois de ausência confirmada; o `record` fora desse caminho (item 6);
 - resposta que não se interpreta, documento inválido, entrada do chamador e defeito, separados (item 6);
-- o dublê roteirizado sem estado e a ponte sobre a API pública do modelo, autorizados para a futura implementação dos testes; não implementados (item 8).
+- o dublê roteirizado sem estado e a ponte sobre a API pública do modelo, autorizados para a futura implementação dos testes; não implementados (item 8);
+- os tipos internos `ListedVersion` e `ListingPage`, mantidos (item 1);
+- as regras de páginas e cursores, como contrato do transporte interno desta fatia, com `None` como ausência de marcador e `"null"` como `versionId` (item 4);
+- a identidade das versões: o mesmo par como versão e como marcador é inconsistência do transporte, `Indeterminate`; versões ou marcadores com `versionId` distintos são histórico válido que a política recusa, `RecordIntegrityError` (item 4);
+- as sequências do dublê que o item 5 classifica, como testes defensivos, não como concorrência válida sob o G1 (item 8).
 
-Abertas:
-1. O parecer do Codex sobre `a15aee4` e a integração da extensão (D8f).
-2. A autorização da implementação.
+Aberta: a autorização da implementação. Fora da CL-06 e sem bloqueá-la: a correção do limite superior de `max_keys` no modelo, delta separado do Kiro que só entra por SHA próprio revisado (item 8).
 
 **Critérios de aceite da implementação, se autorizada:**
-1. Implementação autorizada; a extensão de enumeração de versões do KI-04, entregue em `a15aee4`, revisada e integrada por SHA próprio, sobre o modelo inicial de `3c869be`; arquivos e testes registrados no quadro antes do código.
+1. Implementação autorizada, sobre a base que integra o KI-04 inicial (`3c869be`) e a extensão (`a15aee4`, em `6a1fa16`); só os arquivos do item 10, registrados no quadro.
 2. `ports.py`, `model.py`, `identity.py`, `rules.py`, `usecases.py`, os fakes, as fixtures e as seções aceitas não mudam. Nenhuma dependência de runtime; `src` não importa `tests`; a entrada nova em `tests/architecture` é revisada pelo integrador.
 3. `isinstance(adapter, TerminalReceipts)`, com as assinaturas do item 1, e cada método termina só nas quatro formas da porta, com a mensagem do item 6, salvo o `ValueError` da entrada que não se serializa (item 2) e o defeito, que propaga sem tradução; nenhum `except Exception` nem captura ampla de `TypeError` (item 6).
 4. Os vetores do item 2, byte a byte, e o instante de V1 em outro deslocamento com os bytes de V1; ida e volta de `PROMOTED`, de `FAILED` em cada fase permitida e dos três tipos de evento; cada forma inválida do item 2 como `RecordIntegrityError`; o instante não representável recusado com `ValueError`, sem nenhuma chamada ao transporte.
 5. Chaves em correspondência biunívoca com a identidade; grafias não canônicas e chaves fora do layout recusadas; nenhum prefixo da V1 tocado.
-6. Cada passo do item 5 e cada linha da matriz do item 6 testados sobre o modelo, pela ponte, ou, nas respostas malformadas e violações de protocolo, com o dublê roteirizado (item 8); nenhuma exclusão, nenhuma escrita sem condição e no máximo uma escrita por chamada; escritores concorrentes deixam uma só versão por chave.
-7. A política, as páginas e os cursores do item 4 testados pela enumeração pública do modelo e, nas violações, pelo dublê; o que o modelo não representa fica listado como pendente da validação hospedada, nunca declarado coberto.
+6. Cada passo do item 5 e cada linha da matriz do item 6 testados sobre o modelo, pela ponte, ou, nas respostas malformadas, nas violações de protocolo e nas sequências defensivas, identificadas como tais, com o dublê roteirizado (item 8); nenhuma exclusão, nenhuma escrita sem condição e no máximo uma escrita por chamada; escritores concorrentes deixam uma só versão por chave.
+7. A política, a identidade das versões, as páginas e os cursores do item 4 testados pela enumeração pública do modelo, dentro do limite de página do item 8, e, nas violações, pelo dublê; o que o modelo não representa fica listado como pendente da validação hospedada, nunca declarado coberto.
 8. A bateria comum passa com o fake e com o adapter; os cenários só do adapter não exigem nada do fake.
 9. Suíte completa em 3.12 e 3.15, inclusive com o pacote instalado fora da raiz, com 0 falhas e 0 skips.
 10. Nada vai para um ambiente real antes de D8g a D8j decididas e validadas.
