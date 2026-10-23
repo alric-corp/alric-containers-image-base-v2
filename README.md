@@ -20,9 +20,16 @@ capacidades, com domínio puro e a linha de comando `distroless-factory`.
 > seguida de releitura completa, sem liberar holds. O G2.2B foi aceito tecnicamente
 > no mesmo escopo (`1a78298`), só em DEV: no `repair`, a reconciliação finaliza os
 > estados pendentes de uma promoção comprovada, remove só holds próprios elegíveis e
-> confirma cada membro por leitura. Isso não comprova conformidade
-> com a AWS nem autoriza operação. Ver
-> [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md).
+> confirma cada membro por leitura. A CL-06 foi integrada (`720374e`, merge
+> `bd3c260`): o primeiro adapter S3, `S3TerminalReceipts`, implementa os cinco
+> métodos de `TerminalReceipts` sobre um transporte injetado, com JSON canônico,
+> enumeração completa de versões, create-once verificado e a matriz de erros da porta,
+> testado sobre o modelo S3 de referência e um dublê roteirizado, sem SDK, rede ou AWS.
+> O contrato do segundo adapter, `UnitStates` (CL-07 §A), está publicado e em
+> implementação. Isso não comprova conformidade com a AWS nem autoriza operação. Ver
+> [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md) e o
+> [`docs/engineering/roadmap-v2.md`](docs/engineering/roadmap-v2.md), com os marcos
+> até a substituição da V1 e a definição objetiva de pronto.
 
 ## Requisitos
 

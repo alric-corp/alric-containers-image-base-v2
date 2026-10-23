@@ -2,8 +2,8 @@
 
 | Informação | Valor |
 | --- | --- |
-| Data | 2026-10-18; atualizado em 2026-10-19 |
-| Origem | Decisão do owner "Suspensão total da V1 e início da V2-00" (2026-10-18) e "Contrato obrigatório de isolamento entre agentes" (2026-10-19) |
+| Data | 2026-10-18; atualizado em 2026-10-19 e em 2026-10-23 |
+| Origem | Decisão do owner "Suspensão total da V1 e início da V2-00" (2026-10-18), "Contrato obrigatório de isolamento entre agentes" (2026-10-19) e "Papéis por capacidade e gate único de aceite" (2026-10-23) |
 | Vigência | V2-00 em diante; mudanças neste documento são feitas pelo integrador |
 | Quadro de tarefas | [`tarefas-v2-00.md`](tarefas-v2-00.md) |
 | Insumos | [`inventario-contratos-v1.md`](inventario-contratos-v1.md), [`decisoes-pre-v2-00.md`](decisoes-pre-v2-00.md) |
@@ -14,9 +14,11 @@
 
 | Frente | Agente | Escopo |
 | --- | --- | --- |
-| Fundação e integração | Claude | Contratos compartilhados (`*/model.py`, futuras portas), empacotamento, CLI, configuração central de testes, testes de arquitetura, este acordo, quadro de tarefas. **Único integrador da V2-00** |
-| Domínio | Codex | Módulos de domínio atribuídos e seus testes unitários. Lifecycle/rules só depois de tipos e interfaces publicados num SHA comum |
-| Contratos e cenários | Kiro Crew | Fixtures sanitizadas, testes de contrato, documentação de cenários e modelo de referência S3 depois da revisão das premissas. Leitura AWS só quando necessária, com perfil e identidade verificados. Nenhuma escrita AWS |
+| Integração e contratos compartilhados | Claude | Contratos compartilhados (`*/model.py`, `*/ports.py`, `contrato-*.md`), empacotamento, CLI, configuração central de testes, testes de arquitetura, este acordo, quadro de tarefas e roadmap. **Único integrador** |
+| Implementação de componentes e testes | Codex | Módulos atribuídos por contrato (domínio, adapters, executor) e seus testes unitários, inclusive os dublês e as pontes de teste dos próprios componentes. Começa só a partir do SHA que publica o contrato |
+| Testes adversariais, conformidade e revisão independente | Kiro Crew | Fixtures sanitizadas, testes de contrato e de aceite, cenários, modelos de referência (S3, ECR), revisão independente das entregas sensíveis e leitura AWS com perfil nomeado e identidade verificados. Nenhuma escrita AWS |
+
+**Gate único de aceite por capacidade (owner, 2026-10-23).** Cada capacidade tem um contrato, uma entrega funcional e um aceite na integração. Um defeito material, isto é, comportamento observável contra o contrato ou a porta, bloqueia e volta ao responsável como correção numa branch nova a partir da base de integração. Observações editoriais, redundâncias, lacunas de teste com implementação correta e melhorias vão para o backlog do [`roadmap-v2.md`](roadmap-v2.md) §7, sem nova rodada de revisão. A revisão dupla e independente fica reservada às operações sensíveis: S3, ECR, identidade e estados.
 
 ## 2. Escritor único por arquivo
 
