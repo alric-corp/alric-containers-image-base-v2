@@ -40,7 +40,8 @@ CL-10 (fundação DEV), CL-11 (transporte S3) e CL-13 (ECR) consolidados nesta
 entrega offline. A próxima implementação é a CO-06, Terraform e driver S3.
 As confirmações pendentes do owner estão no roadmap; a fundação não foi aplicada.
 A role externa `itau-github-repo-factory-distroless-v2` já foi criada por CLI, com
-autorização do owner: uma única policy inline e trust GitHub OIDC com IDs fixos e
+autorização do owner: uma única policy inline, ECR limitado ao prefixo `image-base-*`
+na conta/região DEV e trust GitHub OIDC com IDs fixos e
 qualquer branch (`refs/heads/*`). A demonstração real exige um workflow autorizado
 e código publicado; a criação da role não demonstra autenticação ou promoção.
 A role de conformidade continua separada e gerenciada pela IaC. A correção da

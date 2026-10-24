@@ -121,7 +121,7 @@ Uma concessão nova é mudança do integrador: se a implementação precisar de 
 | `….records.bucket` | texto | sim | 3 a 63 caracteres de `[a-z0-9-]`, começando e terminando com letra ou dígito, sem `--` |
 | `….records.base_prefix` | texto | sim | `""` ou segmentos de `[A-Za-z0-9._-]+`, cada um terminado por `/`, sem `.` nem `..`, até 256 caracteres; se a regra do driver S3 da CL-11 for mais estrita, vale a dela |
 | `….records.policy_deny_sids` | lista de textos | sim | 1 a 32 itens distintos, cada um `^[A-Za-z0-9]{1,128}$` (V-13) |
-| `….registry.repository_prefix` | texto | sim | em DEV, exatamente `image-base-`, o prefixo do helper `image_base_repositories` (CL-13 §4.1) e dos 16 ARNs da policy operator (CL-10 §4.7); outro valor é `ConfigurationError` com o caminho pontuado, antes de qualquer porta. Em HOM, `prefixo + artefato` mantém a validação lexical de nome ECR (2 a 256 caracteres, DR-04), sem autorizar a operação HOM, que continua fora desta fatia |
+| `….registry.repository_prefix` | texto | sim | em DEV, exatamente `image-base-`, o prefixo do helper `image_base_repositories` (CL-13 §4.1) e do ARN `repository/image-base-*` da policy operator (CL-10 §4.7); outro valor é `ConfigurationError` com o caminho pontuado, antes de qualquer porta. Em HOM, `prefixo + artefato` mantém a validação lexical de nome ECR (2 a 256 caracteres, DR-04), sem autorizar a operação HOM, que continua fora desta fatia |
 
 Nenhuma chave a mais, em nenhum nível; nenhuma omitida, salvo as marcadas como opcionais. A validação segue a ordem desta tabela e para na primeira violação: `ConfigurationError("configuration: environments.DEV.records.bucket: …")`, sempre com o caminho pontuado.
 
