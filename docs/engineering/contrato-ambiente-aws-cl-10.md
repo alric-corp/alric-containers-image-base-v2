@@ -7,8 +7,8 @@
 | Base | `bd0a24d` (`v2-00/claude-foundation`) para código, portas, adapters e testes; documentos de engenharia lidos em `0f433f3`, que desde `bd0a24d` só muda `README.md` e `docs/` (roadmap reescrito, D4 proposta, CL-07 §B obsoleta); `30235dd` (integrador) acrescenta a camada `drivers`, o extra `aws` e os padrões do Terraform no `.gitignore` da raiz, sem mudar nada que este contrato usa. V1 lida só por objetos Git em `87e59b4` |
 | Regras herdadas | [acordo](acordo-de-trabalho.md) §2 (escritor único), §7 (nada temporário em commit), §8 (testes sem rede nem AWS), §11 (limites e fase AWS); [G2](contrato-evidencias-g2.md) §8.1, itens 3 (chaves) e 9 (D8g a D8j); [CL-07](contrato-adapters-s3-cl-07.md) §A.2 e §A.4 (estado mutável; 404 `NoSuchKey` é ausência); CL-11 (`contrato-transporte-s3-cl-11.md`: transporte boto3 e KI-08, que usam os nomes e as permissões daqui); [roadmap](roadmap-v2.md) §3, §7, M3-01, M3-02, M3-03, M3-12, M3-13 e M4-10. O que este documento não diz vale como lá |
 | Decisões aplicadas | Alinhamentos A, E, G7 e G8 de 2026-10-23; operator externa com uma inline; nome `itau-github-repo-factory-distroless-v2`, trust OIDC com IDs fixos e somente `refs/heads/*` variável, e permissões ECR limitadas ao prefixo `image-base-*` da conta/região DEV, decididos pelo owner e executados depois de `885841d`. Outras decisões do §12 continuam pendentes; nenhum trecho colado ausente foi presumido |
-| Responsáveis | contrato: Claude. Terraform, testes offline e verificador de plano: Codex (CO-06, parte Terraform). Revisão independente da CO-06, inventário de ambiente limpo e read-back: Kiro (KI-09). Identidades externas, perfis, decisões do §12 e apply: owner, com o próprio perfil nomeado |
-| Gate de aceite | um só, na integração da CO-06 (§13.4), com a revisão independente do Kiro no SHA exato, porque S3, ECR e identidade são operações sensíveis (acordo §1). Defeito material bloqueia; observação editorial vai para o backlog do roadmap §8, sem nova rodada. O apply e o read-back têm critérios próprios (§13.5) |
+| Responsáveis | nesta rodada sem Claude: coordenação, publicação e integração local pelo Codex (acordo §1/§6). Kiro implementa Terraform, testes offline e verificador de plano nos 48 caminhos da CO-06; Codex revisa essa parte e seus mutantes. O driver S3 é implementado pelo Codex e revisado pelo Kiro (CL-11). Inventário/read-back seguem a KI-09 e a identidade autorizada; coleta de infraestrutura pelo próprio autor precisa de conferência independente do Codex. Identidades, perfis, decisões do §12 e apply: owner |
+| Gate de aceite | um só, na integração da CO-06 (§13.4), com a revisão independente por componente no SHA exato (Terraform pelo Codex, driver S3 pelo Kiro), porque S3, ECR e identidade são operações sensíveis (acordo §1). Defeito material bloqueia; observação editorial vai para o backlog do roadmap §8, sem nova rodada. O apply e o read-back têm critérios próprios (§13.5) |
 | Evidência | Anexo B é histórico e não valida o delta atual. A role operator foi preparada, ajustada e relida em AWS por pedidos específicos do owner, fora da IaC (§5.2.1); os registros locais do Codex comprovam sua configuração, não a assunção real por um workflow. A consolidação offline não autoriza Terraform, conformidade hospedada ou novo gate de implementação |
 
 Consolidação preparada pelo Codex na branch própria `v2-03/codex-aws-contract-alignment`, a pedido do owner durante a pausa do integrador, a partir dos rascunhos arquivados de 2026-10-23. Não modifica a branch do Claude nem inicia implementação. As pendências explícitas do owner continuam abertas; os dois trechos colados não transmitidos não são tratados como decisões. Referências à publicação pelo integrador descrevem o gate futuro, não uma integração já realizada.
@@ -649,17 +649,17 @@ O owner, fora desta matriz, administra a conta. Os Deny instalados também se ap
 
 | # | Passo | Executor | Identidade AWS | Autorização necessária | Escrita AWS |
 | --- | --- | --- | --- | --- | --- |
-| 1 | publicar a CL-10 e a CL-11 num SHA de base | Claude | nenhuma | integrador | nenhuma |
-| 2 | implementar a CO-06 (parte Terraform), com o gate offline do §7.1 | Codex | nenhuma: o gate roda sem credencial | início da CO-06 pelo owner | nenhuma |
-| 3 | revisão independente da CO-06 no SHA exato, com as mutações do §7.5 | Kiro | nenhuma | parte do gate da CO-06 | nenhuma |
-| 4 | gate único e integração da CO-06 (§13.4) | Claude | nenhuma | integrador | nenhuma |
+| 1 | publicar a CL-10 e a CL-11 num SHA de base | Codex nesta rodada | nenhuma | delegação do owner; acordo §1/§6 | nenhuma |
+| 2 | implementar a CO-06 (parte Terraform), com o gate offline do §7.1 | Kiro | nenhuma: o gate roda sem credencial | delegação desta rodada; 48 caminhos §13.1 | nenhuma |
+| 3 | revisão independente do Terraform no SHA exato, com as mutações do §7.5 | Codex | nenhuma | parte do gate da CO-06; driver revisado pelo Kiro na CL-11 | nenhuma |
+| 4 | gate único e integração da CO-06 (§13.4) | Codex nesta rodada, após as duas revisões independentes | nenhuma | acordo §6, sem autoaprovação do driver | nenhuma |
 | 5 | conferir a operator externa já preparada (E-9); preparar identidade de leitura do KI-09 (E-2), principais conformance (E-3) e perfis | owner; preparo operator pelo Codex já executado na exceção §5.2 | identidades declaradas e conferidas; sem perfil administrativo herdado pelo Kiro | decisões específicas do owner; perfis permanecem do owner | operator fora da IaC; nenhuma nova escrita implicitamente autorizada |
 | 6 | inventário de ambiente limpo (§9.2) | Kiro, com identidade/executor definidos na AUT-1; execução pelo owner é alternativa P-9 | identidade de leitura E-2, conferida em I-00 | AUT-1; consultas preliminares do Codex não substituem o aceite independente | nenhuma: só leitura |
 | 7 | decidir cada achado do inventário e as pendências do §12 que bloqueiam o apply | owner | perfil nomeado do owner, se decidir remover algo | — | só as remoções que o owner decidir, fora da IaC da V2 |
 | 8 | apply do `infra/bootstrap` e migração do estado (§8.3, §8.4) | owner | perfil nomeado do owner (E-1) | AUT-2 | cria o bucket de estado; grava o estado |
-| 9 | plano do `infra/dev`, verificador e revisão do plano (§8.5) | owner e Kiro | owner: perfil nomeado (o plano só lê, além do lock do estado); Kiro: nenhuma, lê o JSON do plano | AUT-3 | só o objeto `.tflock` do estado |
+| 9 | plano do `infra/dev`, verificador e revisão do plano (§8.5) | owner e Codex nesta rodada | owner: perfil nomeado (o plano só lê, além do lock do estado); Codex: nenhuma, revisa o JSON independente do autor Terraform | AUT-3 | só o objeto `.tflock` do estado |
 | 10 | apply do `infra/dev` (§8.5) | owner | perfil nomeado do owner | AUT-3 | cria os 57 recursos |
-| 11 | read-back (§9.3) | Kiro | identidade de leitura (E-2) | AUT-4 | nenhuma |
+| 11 | read-back (§9.3) | Kiro coleta; Codex confere independentemente os recursos Terraform nesta rodada | identidade de leitura (E-2) para a coleta; conferência do relatório sem credencial | AUT-4 | nenhuma |
 | 12 | prova da trust (§5.5), na abertura da primeira janela do KI-08 | Kiro | identidade base do Kiro e a role de conformidade | janela do KI-08 (CL-11 §11.2) | nenhuma: só STS |
 | 13 | conformidade hospedada (KI-08) | Kiro | role de conformidade, sessão `kiro-ki08` | janela do KI-08 (CL-11 §11.2) | só nos buckets de conformidade, sob `runs/<janela>/` |
 
@@ -667,7 +667,7 @@ Textos de autorização, prontos para o owner registrar no quadro:
 
 - **AUT-1:** "Autorizo o Kiro a executar, entre `<início>` e `<fim>` (UTC), só os comandos de leitura do §9.2 da CL-10, com o perfil `<perfil de leitura>`, cuja identidade esperada é `<ARN>`. Os principais que pretendo confiar à conformance são `<lista conformance>`. A operator usa a trust OIDC exata do §4.6. Nenhuma escrita AWS."
 - **AUT-2:** "Aplico eu mesmo o `infra/bootstrap` no SHA `<sha>`, com o meu perfil nomeado `<perfil>`, pelo procedimento do §8.3 e §8.4 da CL-10."
-- **AUT-3:** "Aplico eu mesmo o `infra/dev` no SHA `<sha>`, com o meu perfil nomeado, com `trusted_principal_arns` igual a `<valores>`, pelo §8.5 da CL-10, depois da revisão do plano pelo Kiro."
+- **AUT-3:** "Aplico eu mesmo o `infra/dev` no SHA `<sha>`, com o meu perfil nomeado, com `trusted_principal_arns` igual a `<valores>`, pelo §8.5 da CL-10, depois da revisão independente do plano pelo Codex nesta rodada."
 - **AUT-4:** "Autorizo o Kiro a executar, entre `<início>` e `<fim>` (UTC), só os comandos de leitura do §9.3 da CL-10, com o perfil `<perfil de leitura>`. Nenhuma escrita AWS."
 
 A exceção do §5.2 vale somente nos seus limites expressos. Continuam proibidos apply e qualquer escrita AWS (dados, IAM ou configuração) pelos agentes, salvo as ações específicas expressamente autorizadas pelo owner; a autorização de credenciais não é autorização operacional geral. AUT-3 informa somente os principais conformance em `trusted_principal_arns`; os documentos operator aprovados e seu read-back são anexos separados, sem recurso Terraform.
@@ -1029,7 +1029,7 @@ Os testes e contagens abaixo são requisitos da entrega futura. Evidência hist�
 Nenhum comando abaixo lê credencial, acessa a AWS ou depende da data corrente. A rede só é usada pelo `init`, para baixar `hashicorp/aws` 6.70.0 do `registry.terraform.io`, conferido contra o lock por `-lockfile=readonly` ([F20], VERIFICADO).
 
 ```sh
-W=/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/codex-domain   # worktree da CO-06
+W=/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/kiro-contracts   # implementação Terraform da CO-06 nesta rodada
 terraform fmt -check -recursive "$W/infra"
 for ROOT in bootstrap dev; do
   terraform -chdir="$W/infra/$ROOT" init -backend=false -input=false -lockfile=readonly
@@ -1116,7 +1116,7 @@ São 25 testes na referência, e PY-23 e PY-24 usam `subTest` por caso. A CO-06 
 
 ### 7.5 Mutações mínimas
 
-Cada mutação é um defeito deliberado, aplicado a uma cópia da entrega; o gate do §7.1 precisa falhar em cada uma. O Kiro as executa na revisão independente (KI-09, parte de revisão). A referência anterior detectou a lista original (Anexo B); as realocações de M07, M08 e M21 e o delta atual precisam ser executados pela CO-06/KI-09, sem inferir PASS histórico.
+Cada mutação é um defeito deliberado, aplicado a uma cópia da entrega; o gate do §7.1 precisa falhar em cada uma. Nesta rodada, o Codex as executa na revisão independente do Terraform; Kiro, autor dessa parte, também deve exercitá-las na própria validação, sem tomar isso como revisão independente. A referência anterior detectou a lista original (Anexo B); as realocações de M07, M08 e M21 e o delta atual precisam ser executados pela CO-06/KI-09, sem inferir PASS histórico.
 
 | ID | Mutação | Detectada por |
 | --- | --- | --- |
@@ -1147,11 +1147,11 @@ Uma mutação desta lista que passa no gate é defeito material da CO-06 (§13.4
 
 ## 8. Procedimento de apply do owner
 
-Executor: só o owner, com o próprio perfil nomeado (D-A7, D-A12). A exceção §5.2 não cobre o apply deste capítulo; nenhum agente executa seus comandos Terraform; o Kiro só revisa o JSON do plano (passo 9 do §5.1). Os comandos usam caminhos absolutos e funcionam em zsh e em bash.
+Executor: só o owner, com o próprio perfil nomeado (D-A7, D-A12). A exceção §5.2 não cobre o apply deste capítulo; nenhum agente executa seus comandos Terraform; a revisão independente do JSON do plano cabe ao Codex nesta rodada (passo 9 do §5.1). Os comandos usam caminhos absolutos e funcionam em zsh e em bash.
 
 ### 8.1 Pré-condições
 
-1. A CO-06 integrada em `v2-00/claude-foundation`, no SHA `<sha>` registrado no quadro, com o gate do §13.4 aprovado.
+1. A CO-06 integrada pelo integrador vigente, no SHA completo `<sha>` registrado no quadro, com o gate do §13.4 aprovado. Nesta rodada, a base é publicada na branch própria do Codex; não se exige nem se altera a branch do Claude.
 2. O relatório do inventário (§9.2) com veredito GO, ou uma decisão do owner registrada para cada achado que bloqueia.
 3. As decisões do §12 marcadas "antes do apply" fechadas: P-1, P-3, P-5, P-7, P-8, P-9 e P-10.
 4. As identidades do E-3 e a operator externa E-9 existem; I-07 e I-04-operator conferiram seus fatos. Nenhum principal é criado ou escolhido por inferência.
@@ -1162,7 +1162,7 @@ Executor: só o owner, com o próprio perfil nomeado (D-A7, D-A12). A exceção 
 ```sh
 OWNER_PROFILE='<perfil nomeado do owner>'          # nunca "default"
 V2_SHA='<SHA integrado da CO-06>'
-REPO=/Users/tomasalric/Developer/distroless-v2-worktrees/claude-foundation
+REPO=/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/codex-domain  # base integrada desta rodada
 APPLY_DIR="$HOME/distroless-v2-apply/$(date -u +%Y%m%dT%H%M%SZ)"   # fora de qualquer repositório
 
 # Uma cópia limpa do SHA integrado, sem .git: o apply não escreve em nenhuma worktree.
@@ -1259,7 +1259,7 @@ python3 -I -B "$APPLY_DIR/src/infra/tools/verify_plan.py" --root dev \
 # Esperado: "result": "PASS", rc=0, 57 creates.
 ```
 
-- O owner entrega ao Kiro `dev.tfplan.json`, `dev.verify.json` e o SHA-256 do plano. O Kiro, sem AWS, confere o relatório do verificador, os principais da trust conformance contra a AUT-3 e a confirmação independente da operator externa e o conjunto de 57 endereços, e relata o resultado ao integrador, que o registra no quadro. Só então o owner registra a AUT-3 e aplica:
+- Nesta rodada, o owner entrega ao Codex `dev.tfplan.json`, `dev.verify.json` e o SHA-256 do plano. O Codex, sem AWS nessa conferência e independente do autor Terraform, confere o relatório do verificador, os principais da trust conformance contra a AUT-3, a confirmação independente da operator externa e o conjunto de 57 endereços, e registra o resultado no quadro. Só então o owner registra a AUT-3 e aplica:
 
 ```sh
 shasum -a 256 -c "$APPLY_DIR/dev.tfplan.sha256"
@@ -1275,7 +1275,7 @@ owner terraform -chdir="$D" plan -input=false -var-file="$VARS" -detailed-exitco
 ### 8.6 Depois do apply
 
 1. Esperar pelo menos 15 minutos depois do apply do `dev` antes de qualquer escrita de teste (KI-08) ou operação, pela propagação do versionamento ([F10], VERIFICADO); a mesma espera cobre a propagação do IAM na prática, sem garantia documentada de prazo ([F30], VERIFICADO).
-2. Read-back do Kiro (§9.3), com a AUT-4.
+2. Read-back do Kiro (§9.3), com a AUT-4; nesta rodada, a conformidade dos recursos Terraform coletados pelo autor requer também conferência independente do Codex.
 3. O integrador registra no quadro, com os dados do owner e do Kiro: SHA aplicado, horários UTC dos dois applies, SHA-256 dos dois planos, resultado do verificador, resultado do read-back.
 4. `$APPLY_DIR` pode ser apagado depois do registro; nada dele entra no Git.
 
@@ -1675,7 +1675,7 @@ Arquivo `infra/dev/policies/ecr-lifecycle-conformance.json`, texto exato:
 
 ### 13.1 Arquivos que a CO-06 cria (parte Terraform, lista exata)
 
-Todos novos, todos do Codex. Nenhum outro arquivo da parte Terraform; a parte de transporte da CO-06 tem a sua lista na CL-11 §13.2, sem sobreposição.
+Todos novos, atribuídos ao Kiro nesta rodada por decisão do owner (acordo §1). A allowlist permanece com os mesmos 48 caminhos. Nenhum outro arquivo da parte Terraform; a parte de transporte da CO-06 tem a sua lista na CL-11 §13.2, sem sobreposição.
 
 ```text
 infra/.gitignore
@@ -1739,7 +1739,7 @@ São 48 arquivos: 47 sob `infra/` e o teste Python. Os dois fixtures operator s�
 
 ### 13.3 Base e ordem
 
-A CO-06 parte do SHA do integrador que publica esta CL-10, a CL-11 e os arquivos centrais da CL-11 §13.1. O Codex roda o gate do §7.1 na própria worktree, com o ambiente neutro, e entrega pelo relatório do acordo §10, com a saída final do `terraform test` dos dois roots e da suíte Python em 3.12 e 3.15.
+A CO-06 parte do SHA do integrador que publica esta CL-10, a CL-11 e os arquivos centrais da CL-11 §13.1. O Kiro roda o gate do §7.1 na própria worktree, com o ambiente neutro, e entrega pelo relatório do acordo §10, com a saída final do `terraform test` dos dois roots e da suíte Python em 3.12 e 3.15.
 
 ### 13.4 Aceite da CO-06 (gate único, na integração)
 
@@ -1749,19 +1749,19 @@ A CO-06 parte do SHA do integrador que publica esta CL-10, a CL-11 e os arquivos
 4. Cada documento do §4 e do §10 igual, em conteúdo, ao texto deste contrato, e cada fixture no formato `json.dumps(documento, indent=2) + "\n"`.
 5. Variável `trusted_principal_arns` exatamente como no §6.3; `versions.tf`, `providers.tf` e `backend.tf` exatamente como no §6.2; os dois locks iguais ao de referência (§6.7).
 6. Verificador com os checks e os códigos de saída do §6.9.
-7. Cada ID do §7.2 e do §7.3 com o seu teste; as 22 mutações do §7.5 detectadas, conferidas pelo Kiro no SHA exato.
+7. Cada ID do §7.2 e do §7.3 com o seu teste; as 22 mutações do §7.5 detectadas, conferidas independentemente pelo Codex no SHA exato nesta rodada.
 8. Em `infra/`, nenhuma credencial, perfil, bloco `assume_role` no provider, `default_tags`, `data "aws_iam_policy_document"`, bloco inline legado do `aws_s3_bucket`, política gerenciada anexada, `force_destroy = true`, `force_delete = true` nem identificador da V1.
 9. Nenhum acesso à AWS durante a CO-06; nenhum apply.
 10. Relatório do acordo §10, com as observações não bloqueantes do próprio autor.
 
-**Defeito material** (bloqueia e volta ao Codex numa branch nova): qualquer diferença observável contra os §3, §4, §6 e §10 (nome, endereço, ação, recurso, condição, principal, padrão de sessão, duração, bloqueio, criptografia, versionamento, lifecycle, mutabilidade, proteção); um `*.tftest.hcl` sem `mock_provider` ou com run fora de `command = plan`; um teste que pula; o verificador aceitar `update`, `delete`, importação, endereço fora da lista ou política diferente, ou recusar um plano estável legítimo; uma mutação do §7.5 não detectada; credencial ou perfil no código.
+**Defeito material** (bloqueia e volta ao implementador Terraform, Kiro nesta rodada, numa branch nova): qualquer diferença observável contra os §3, §4, §6 e §10 (nome, endereço, ação, recurso, condição, principal, padrão de sessão, duração, bloqueio, criptografia, versionamento, lifecycle, mutabilidade, proteção); um `*.tftest.hcl` sem `mock_provider` ou com run fora de `command = plan`; um teste que pula; o verificador aceitar `update`, `delete`, importação, endereço fora da lista ou política diferente, ou recusar um plano estável legítimo; uma mutação do §7.5 não detectada; credencial ou perfil no código.
 
 **Não bloqueia** (backlog do roadmap §8): nomes de testes e classes, comentários, redação do README, testes a mais, refatorações dos módulos que deixam o plano idêntico.
 
 ### 13.5 Aceite do apply e do read-back (M3-02)
 
 1. Inventário (§9.2) com GO, ou decisão do owner registrada para cada achado.
-2. Verificador `PASS` nos dois planos (6 e 57 `create`), SHA-256 de cada plano registrado e revisão do Kiro antes da AUT-3.
+2. Verificador `PASS` nos dois planos (6 e 57 `create`), SHA-256 de cada plano registrado e revisão independente do Codex antes da AUT-3 nesta rodada.
 3. `plan -detailed-exitcode` com saída 0 depois da migração do bootstrap e depois do apply do `dev`.
 4. Read-back (§9.3) `PASS` em todo R-00 a R-05, inclusive R-03-conformance e R-03-operator, com a lista `NOT_PROVEN` explícita.
 5. Só então a M3-02 fica concluída e a janela do KI-08 pode ser pedida (CL-11 §11).

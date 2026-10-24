@@ -6,7 +6,7 @@
 | Estado | **ALINHADO para publicação pelo integrador**, com as correções da revisão adversarial preservadas (§16) e os alinhamentos A, C, E e G incorporados. D8j continua pendente (§12, OD-1); declarar o extra não é aprová-la. Não se declara aqui nova implementação, validação ou execução AWS. A execução hospedada depende de uma janela autorizada (§11) |
 | Base | Referência técnica auditada: `30235dddb4be64682fad9c87d4f8176e09c02db6`, de `v2-00/claude-foundation`; a revisão anterior registrou 634 testes, 0 falhas e 0 skips (632 em `bd0a24d`; REV-01). São contagens históricas, não validação deste alinhamento. Portas, adapters, codecs e casos de uso citados são os dessa referência. A base da CO-06 será o SHA completo que publicar conjuntamente estes contratos, a fronteira por módulo e o extra com três pins (§13.1), informado no brief; uma branch móvel não substitui esse SHA |
 | Regras herdadas | [G2 §8.1](contrato-evidencias-g2.md): item 1 (tipos, exceções e regras do transporte), item 4 (páginas e cursores), item 5 (create-once), item 6 (matriz, relato, defeito que propaga), item 8 (modelo de teste) e item 9 (D8g a D8j). [CL-07 §A](contrato-adapters-s3-cl-07.md): A.1, A.4, A.5 e A.6. [Acordo](acordo-de-trabalho.md): §1, §2, §3, §8 e §11. A fronteira `drivers` e o extra `aws` do integrador (§2.2, §3). Decisões D-A1 a D-A13 e alinhamentos A, C, E e G do integrador (2026-10-23), com pendências do owner no §12 e a role de operação manual conforme decisão posterior do owner. O que este documento não diz vale como lá |
-| Responsáveis | contrato, arquivos centrais e integração: Claude. Driver S3 e testes offline (CO-06): Codex. Runner hospedado, autoteste e relatório (KI-08); revisão independente do driver no gate da CO-06 (KI-09): Kiro. D8j, perfis, trust da conformidade, janela e autorização: owner. A role operator externa já foi provisionada pelo Codex sob autorização do owner e segue a configuração da CL-10. A role de conformidade é separada, conforme CL-10 |
+| Responsáveis | contrato e integração habituais: Claude; nesta rodada ausente, coordenação, publicação e integração local pelo Codex (acordo §1/§6). Driver S3 e testes offline (CO-06): Codex; Terraform: Kiro, revisado pelo Codex (CL-10). Runner hospedado, autoteste e relatório (KI-08); revisão independente do driver no gate da CO-06 (KI-09): Kiro. D8j, perfis, trust da conformidade, janela e autorização: owner. A role operator externa já foi provisionada pelo Codex sob autorização do owner e segue a configuração da CL-10. A role de conformidade é separada, conforme CL-10 |
 | Gate de aceite | um gate único por entrega, na integração (§14): CO-06 (transporte, no mesmo gate da parte Terraform da CO-06, que segue a CL-10) e KI-08 (relatório hospedado); o M1-08 do roadmap fica pronto com o aceite do KI-08. Defeito material bloqueia; observação editorial vai para o backlog do [roadmap](roadmap-v2.md) §8, sem nova rodada |
 | Evidência | pesquisa offline de 2026-10-23 (`research-s3-boto3`, `research-infra`), sondas próprias do rascunho (`draft-cl11`, em especial `probes3`) e a revisão adversarial (`review-cl11`: a suíte em `bd0a24d` e em `30235dd`, a fronteira de `30235dd` com o driver de referência, as sondas do rascunho repetidas sobre `30235dd`, a fronteira em preparação na worktree e as sondas REV-02 a REV-07), todas sem rede para a AWS e sem credenciais; documentação pública e metadados do PyPI conferidos em 2026-10-23 (§15). Marcas: **[V]** verificado, **[P]** provável, **[N]** não verificado |
 
@@ -648,22 +648,22 @@ Cada linha de `unverified[]` tem `id`, `item`, `reason`, `offline_coverage`, `ad
 
 | Etapa | Quem | Identidade | AWS | O que autoriza |
 | --- | --- | --- | --- | --- |
-| 1. Publicar a CL-11 e os arquivos centrais pendentes (§13.1) num SHA filho de `30235dd` | Claude | nenhuma | nenhuma | escopo do integrador |
+| 1. Publicar a CL-11 e os arquivos centrais (§13.1) num SHA-base completo | Codex nesta rodada | nenhuma | nenhuma | delegação do owner no acordo §1/§6 |
 | 2. Driver e testes offline (CO-06, transporte) | Codex | nenhuma credencial; testes com as chaves de exemplo | nenhuma | a tarefa CO-06, depois de OD-1 |
 | 3. Revisão independente do driver, parte da revisão da CO-06 (antes do gate) | Kiro | nenhuma | nenhuma | a tarefa KI-09 (decisão E) |
-| 4. Gate da CO-06 (§14.1) | Claude | nenhuma | nenhuma | — |
+| 4. Gate único da CO-06 (§14.1), após revisão independente do Terraform pelo Codex e do driver pelo Kiro | Codex nesta rodada | nenhuma | nenhuma | sem autoaprovação do driver |
 | 5. Runner e autoteste offline (KI-08), a partir do SHA que integra a CO-06 | Kiro | nenhuma | nenhuma | a tarefa KI-08 |
-| 6. Revisão do runner pelo integrador e integração no SHA usado na janela | Claude | nenhuma | nenhuma | — |
+| 6. Revisão independente do runner e integração no SHA usado na janela | Codex nesta rodada | nenhuma | nenhuma | runner implementado pelo Kiro |
 | 7. Apply da fundação (CL-10) | owner | o próprio perfil nomeado | escrita | decisão do owner na CL-10 |
-| 8. Read-back pós-apply (KI-09) | Kiro | perfil de leitura indicado pelo owner | leitura | janela de leitura da CL-10 |
+| 8. Read-back pós-apply (KI-09) | Kiro coleta; Codex confere os recursos Terraform independentemente | perfil de leitura indicado pelo owner para coleta | leitura | janela de leitura da CL-10; sem autoaprovação da infraestrutura |
 | 9. Perfil do Kiro para a role de conformidade | owner | — | nenhuma | o owner cria o perfil (o acordo §11 proíbe aos agentes alterar `~/.aws/`) |
 | 10. Prova da trust (CL-10 §5.5), só na primeira janela e antes do runner | Kiro | T-1: o perfil `distroless-v2-dev-conformance-kiro`; T-2 a T-4: o perfil base do Kiro, só para as tentativas de `AssumeRole` que devem ser recusadas | STS: `GetCallerIdentity` e `AssumeRole` recusado | o texto do §11.2, item 2 |
 | 11. Janela do KI-08: `plan` e depois `run` | Kiro | perfil que assume `distroless-v2-dev-conformance` com a sessão `kiro-ki08` | escritas e leituras do §9.4 | o texto do §11.2, assinado para a janela |
-| 12. Relatório, resumo saneado e aceite (§14.2) | Kiro, Claude e owner | nenhuma | nenhuma | — |
+| 12. Relatório, resumo saneado e aceite (§14.2) | Kiro, Codex nesta rodada e owner | nenhuma | nenhuma | — |
 
 A disponibilidade de credenciais administrativas locais comunicada pelo owner não substitui os principais explícitos da trust, a identidade do runner nem a autorização delimitada. A role de operação externa/manual com uma policy inline não é a role de conformidade desta janela.
 
-O acordo §1 deixa o Kiro sem escrita AWS. As etapas 10 e 11 são a exceção que o acordo §11 (fase AWS) admite, e só com o texto do §11.2 assinado para a janela: quem executa, com qual identidade, sobre quais recursos e quais escritas.
+O acordo §1 habilita o Kiro a implementar componentes; essa atribuição não concede escrita AWS. As etapas 10 e 11 são a exceção que o acordo §11 (fase AWS) admite, e só com o texto do §11.2 assinado para a janela: quem executa, com qual identidade, sobre quais recursos e quais escritas.
 
 Modelo do perfil, criado pelo owner, fora do repositório (o mesmo da CL-10 §5.3: um perfil por role e frente; a sessão identifica a tarefa):
 
@@ -682,7 +682,7 @@ region = us-east-1
 >
 > Eu, owner, autorizo a janela `<janela>` em `<AAAA-MM-DD>`, das `<HH:MM>` às `<HH:MM>` UTC (no máximo 2 horas), nas condições abaixo e só nelas.
 >
-> 1. **Executor:** Kiro, um único processo de `python -P -m hosted.s3_conformance run`, no SHA `<sha>` integrado em `v2-00/claude-foundation`, com a worktree limpa e `--foundation-applied-at <AAAA-MM-DDTHH:MM:SSZ>`, o fim do apply que ligou o versionamento dos buckets de conformidade.
+> 1. **Executor:** Kiro, um único processo de `python -P -m hosted.s3_conformance run`, no SHA completo `<sha>` integrado pelo integrador vigente e registrado no quadro (nesta rodada, na branch própria do Codex), com a worktree limpa e `--foundation-applied-at <AAAA-MM-DDTHH:MM:SSZ>`, o fim do apply que ligou o versionamento dos buckets de conformidade.
 > 2. **Identidade:** o perfil `<perfil>` (proposto: `distroless-v2-dev-conformance-kiro`), que assume `arn:aws:iam::712107929769:role/distroless-v2-dev-conformance` com a sessão `kiro-ki08`. O preflight confere o endpoint `https://sts.us-east-1.amazonaws.com`, a conta `712107929769` e o ARN `arn:aws:sts::712107929769:assumed-role/distroless-v2-dev-conformance/kiro-ki08` antes de qualquer chamada ao S3. `[Primeira janela:]` antes do runner, a prova da trust da CL-10 §5.5, exatamente os casos T-1 a T-4 de lá; o perfil base do Kiro serve só às tentativas de `AssumeRole` que devem ser recusadas (T-2 a T-4), e nenhuma outra chamada é feita com ele. Nenhum outro perfil; nenhuma credencial do owner.
 > 3. **Recursos:** só os buckets `712107929769-distroless-v2-conformance-dev` e `712107929769-distroless-v2-conformance-unversioned-dev`, região us-east-1, sob o prefixo `runs/<janela>/`.
 > 4. **Escritas:** `PutObject` com e sem condição, `DeleteObject` e `DeleteObject` com `versionId`, todas sob `runs/<janela>/`, inclusive a escrita sem condição que a CL-11 §9.6 espera recusada pela política (H-06).

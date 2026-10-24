@@ -3,8 +3,8 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-10-18; atualizado em 2026-10-19, 2026-10-23 e 2026-10-24 |
-| Origem | Decisão do owner "Suspensão total da V1 e início da V2-00" (2026-10-18), "Contrato obrigatório de isolamento entre agentes" (2026-10-19) e "Papéis por capacidade e gate único de aceite" (2026-10-23); delegação da consolidação ao Codex, operator externa ao Terraform e exceção de credenciais administrativas (2026-10-23); criação, nome e trust OIDC da operator, por pedidos específicos do owner (2026-10-24) |
-| Vigência | V2-00 em diante; mudanças neste documento são feitas pelo integrador |
+| Origem | Decisão do owner "Suspensão total da V1 e início da V2-00" (2026-10-18), "Contrato obrigatório de isolamento entre agentes" (2026-10-19) e "Papéis por capacidade e gate único de aceite" (2026-10-23); delegação da consolidação ao Codex, operator externa ao Terraform e exceção de credenciais administrativas (2026-10-23); criação, nome e trust OIDC da operator, por pedidos específicos do owner; Kiro como implementador e rodada sem participação do Claude (2026-10-24) |
+| Vigência | V2-00 em diante; mudanças pelo integrador vigente. Nesta rodada, o Codex coordena a publicação e a integração local na própria worktree, por delegação do owner, sem modificar a frente do Claude |
 | Quadro de tarefas | [`tarefas-v2-00.md`](tarefas-v2-00.md) |
 | Insumos | [`inventario-contratos-v1.md`](inventario-contratos-v1.md), [`decisoes-pre-v2-00.md`](decisoes-pre-v2-00.md) |
 
@@ -14,13 +14,15 @@
 
 | Frente | Agente | Escopo |
 | --- | --- | --- |
-| Integração e contratos compartilhados | Claude | Contratos compartilhados (`*/model.py`, `*/ports.py`, `contrato-*.md`), empacotamento, CLI, configuração central de testes, testes de arquitetura, este acordo, quadro de tarefas e roadmap. **Único integrador** |
-| Implementação de componentes e testes | Codex | Módulos atribuídos por contrato (domínio, adapters, executor) e seus testes unitários, inclusive os dublês e as pontes de teste dos próprios componentes. Começa só a partir do SHA que publica o contrato |
-| Testes adversariais, conformidade e revisão independente | Kiro Crew | Fixtures sanitizadas, testes de contrato e de aceite, cenários, modelos de referência (S3, ECR), revisão independente das entregas sensíveis e leitura AWS com perfil nomeado e identidade verificados. Nenhuma escrita AWS |
+| Integração e contratos compartilhados | Claude, responsável habitual; Codex nesta rodada | O Claude não participa desta rodada. O Codex publica a base, coordena entregas e integra localmente na própria worktree/branch, respeitando o gate e a revisão independente por componente. Worktree e branch do Claude permanecem preservadas |
+| Implementação de componentes e testes | Codex e Kiro Crew | Ambos podem implementar módulos de produção, infraestrutura e testes quando atribuídos expressamente pelo contrato/tarefa. Cada componente tem um único autor responsável, allowlist própria e SHA-base publicado; não há permissão para editar componentes de outro responsável |
+| Testes adversariais, conformidade e revisão independente | Agente que não implementou o componente | Na CO-06, Codex revisa Terraform e os mutantes; Kiro revisa o driver S3. Fixtures, modelos, testes adversariais e conformidade continuam atribuídos por tarefa. Ser implementador não transfere credenciais nem autoriza escrita AWS |
 
 **Gate único de aceite por capacidade (owner, 2026-10-23).** Cada capacidade tem um contrato, uma entrega funcional e um aceite na integração. Um defeito material, isto é, comportamento observável contra o contrato ou a porta, bloqueia e volta ao responsável como correção numa branch nova a partir da base de integração. Observações editoriais, redundâncias, lacunas de teste com implementação correta e melhorias vão para o backlog do [`roadmap-v2.md`](roadmap-v2.md) §8, sem nova rodada de revisão. A revisão dupla e independente fica reservada às operações sensíveis: S3, ECR, identidade e estados.
 
 **Delegação pontual (owner, 2026-10-23).** Durante a pausa do Claude, o Codex consolida os rascunhos arquivados da fase AWS e as decisões já registradas, na própria worktree e em branch própria. Essa entrega não modifica a branch de integração do Claude, não integra o KI-07 e não inicia automaticamente a CO-06. A consolidação foi entregue em `885841d`; a continuação corrige os resultados recuperados da revisão do Claude e registra as decisões posteriores de IAM. Nesta delegação, o Codex prepara também este acordo, quadro, roadmap, README, os cinco contratos e os arquivos centrais explicitamente listados na entrega; o integrador os confere e assume na integração. D8j, D5 e as demais confirmações nomeadas no roadmap continuam pendentes; não são substituídas por suposições. O fechamento do workflow de revisão não implica PASS: oito análises retornaram, vinte verificações retornaram e vinte e uma falharam por limite; a triagem de cada item faz parte da entrega de correção.
+
+**Rodada atual (owner, 2026-10-24).** A CO-06 mantém uma capacidade e um gate: Kiro implementa os 48 caminhos Terraform da CL-10 §13.1; Codex implementa os seis caminhos do driver S3 da CL-11 §13.2. A divisão não altera as listas, APIs ou requisitos de aceite. Cada autor executa os testes da sua parte; Codex faz a revisão independente do Terraform, incluindo as 22 mutações, e Kiro faz a revisão independente do driver S3. Nenhum dos dois aprova sozinho sua própria entrega sensível. A integração local só ocorre depois das duas entregas e revisões; read-back de infraestrutura coletado pelo próprio autor exige conferência do outro agente. O Codex mantém acordo, quadro, roadmap e responsabilidades dos contratos alinhados nesta rodada. D8j bloqueia o driver, sem impedir a implementação Terraform offline. Apply e janelas AWS continuam com as autorizações específicas da §11.
 
 ## 2. Escritor único por arquivo
 
@@ -41,14 +43,14 @@ Quando uma tarefa exige mudar arquivo de outro responsável, o agente não o mod
 
 | Frente | Worktree | Branch |
 | --- | --- | --- |
-| Claude | `/Users/tomasalric/Developer/distroless-v2-worktrees/claude-foundation` | `v2-00/claude-foundation` (branch de integração) |
-| Codex | `/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/codex-domain` | `v2-00/codex-domain` |
-| Kiro Crew | `/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/kiro-contracts` | `v2-00/kiro-contracts` |
+| Claude | `/Users/tomasalric/Developer/distroless-v2-worktrees/claude-foundation` | `v2-00/claude-foundation`, preservada durante esta rodada |
+| Codex | `/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/codex-domain` | `v2-03/codex-kiro-aws-round` para coordenação; implementação em branch própria indicada no brief a partir do SHA publicado |
+| Kiro Crew | `/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/kiro-contracts` | branch nova por tarefa, indicada no brief; preservar as branches e commits anteriores |
 
 - **Checkout principal protegido:** `/Users/tomasalric/Desktop/distroless-solution/alric-containers-image-base-v2`, em `main`. Ninguém o modifica nesta etapa.
 - A Factory V1 é somente leitura.
 - Cada agente usa o próprio ambiente virtual em `.venv/`, dentro da própria worktree.
-- Saídas temporárias ficam no diretório de saída da própria frente (`/Users/tomasalric/Developer/distroless-v2-worktrees/_out/<frente>/`).
+- Saídas temporárias ficam na área própria da frente: `_out/codex/` ou `_out/kiro/` dentro da respectiva worktree, ou no diretório externo expressamente atribuído no brief. Uma saída de outro agente não é área de execução ou escrita.
 - Comandos usam caminhos absolutos e `git -C <worktree>`; nenhum comando depende de um `cd` compartilhado.
 
 ## 4. Preflight obrigatório
@@ -63,7 +65,7 @@ git rev-parse HEAD
 git status --short
 ```
 
-Se a raiz ou a branch não corresponder à atribuição (§3), interromper as escritas e comunicar a divergência. Divergências de worktree nunca se resolvem com checkout, reset, stash, clean ou alteração de referências Git.
+Comparar a raiz com a worktree da §3 e a branch/HEAD com o brief da tarefa; nomes históricos não substituem a atribuição atual. Com árvore limpa, pode-se criar a branch nova explicitamente atribuída a partir do SHA congelado, preservando as anteriores. Se houver outra raiz, trabalho inesperado ou branch de destino já existente, interromper escritas e caracterizar; não compensar com checkout, force, reset, restore, rebase, stash ou clean.
 
 ## 5. Operações entre agentes
 
@@ -91,9 +93,9 @@ A autorização para implementar uma tarefa não inclui a de integrar outras bra
 
 Base compartilhada mínima → entregas paralelas → integração → testes.
 
-1. Toda branch de frente parte do SHA indicado na tarefa. Uma frente não faz merge nem rebase sobre outra.
+1. Toda branch de frente parte do SHA indicado na tarefa. Uma frente de implementação não faz merge nem rebase sobre outra; somente o integrador vigente reúne entregas liberadas pelo procedimento abaixo, na própria worktree.
 2. Entrega = commits locais na própria branch + relatório (§10).
-3. Só Claude integra, exclusivamente em `v2-00/claude-foundation`, e só depois de:
+3. Só o integrador vigente integra: Claude na frente habitual; Codex nesta rodada, em branch própria de coordenação na sua worktree. Nenhuma integração desta rodada escreve em `v2-00/claude-foundation`. O integrador só prossegue depois de:
    1. confirmar que o responsável concluiu a tarefa;
    2. receber o SHA exato do commit;
    3. inspecionar o diff completo;
@@ -102,7 +104,7 @@ Base compartilhada mínima → entregas paralelas → integração → testes.
    6. confirmar que a entrega foi liberada para integração.
    Depois do merge, roda a suíte integrada.
 4. Problemas encontrados na integração não são corrigidos na branch de origem: o integrador devolve um achado específico ao responsável, que corrige na própria worktree e libera um SHA novo.
-5. Nenhuma integração automática de todas as branches disponíveis. Uma entrega só é integrada depois do merge em `v2-00/claude-foundation`, não por estar no mesmo repositório.
+5. Nenhuma integração automática de todas as branches disponíveis. Uma entrega só é integrada após o merge controlado na branch do integrador vigente, com SHA completo registrado no quadro e suíte integrada; estar no mesmo repositório ou aparecer num tip não é integração. A retomada do Claude recebe essa base explicitamente, sem atualização automática da sua branch.
 6. Mudança de interface compartilhada gera um SHA novo do integrador; as frentes dependentes partem dele.
 7. Push, PR e merge remoto só com autorização explícita do owner.
 
@@ -131,7 +133,7 @@ Base compartilhada mínima → entregas paralelas → integração → testes.
   - necessidade de alterar contrato compartilhado fora do escopo;
   - operação destrutiva não autorizada;
   - integração de branch ainda não liberada;
-  - escrita AWS, push, PR ou merge remoto;
+  - escrita AWS, push, PR ou merge remoto sem autorização específica já concedida para essa ação;
   - risco concreto de perda de trabalho.
 
 ## 10. Relatório de entrega
@@ -149,7 +151,7 @@ Cada entrega informa:
 ## 11. Limites vigentes
 
 - Nenhuma escrita AWS ou alteração de IAM, retenção, Settings ou executor compartilhado sem autorização específica do owner. A exceção abaixo registra apenas as ações IAM efetivamente autorizadas; não libera promoção, recovery, publicação, Terraform apply ou reativação da V1.
-- Leitura AWS só para a frente Kiro, e só quando a tarefa não puder ser resolvida com material do repositório. Usar o perfil nomeado indicado pelo owner, conferir `aws sts get-caller-identity` antes de cada sessão e não alterar `~/.aws/`.
+- Leitura AWS pelo executor expressamente atribuído, quando necessária e com perfil/identidade autorizados. A exceção já concedida ao Codex para inventário/preparo IAM permanece; Kiro só usa o perfil de leitura indicado para sua tarefa, sem herdar a credencial administrativa. Conferir `aws sts get-caller-identity` antes de cada sessão e não alterar `~/.aws/`.
 - Não criar pastas de evidência histórica, backups ou cópias "por precaução".
 - **Fase AWS (2026-10-23).** Com a V1 aposentada na AWS, a próxima fase usa recursos novos da V2 (roadmap, CL-10 e CL-11). Os limites acima continuam até o owner autorizar explicitamente cada janela: quem executa, com qual identidade, sobre quais recursos e quais escritas. O apply do Terraform é do owner, com o próprio perfil nomeado; os agentes não usam o perfil de apply. A exceção administrativa abaixo não inclui apply.
 - **Exceção expressa e delimitada.** O owner autorizou o Codex a usar suas credenciais administrativas locais, passando explicitamente o perfil `default` e conferindo conta/ARN no STS, para inventário de leitura e preparo IAM da operator DEV. A identidade observada foi `arn:aws:iam::712107929769:user/Tomas-Instructor`. Pedidos específicos posteriores autorizaram a criação, substituição do nome e ajustes da trust: a role atual é `itau-github-repo-factory-distroless-v2`, criada fora do Terraform com uma única inline homônima e zero managed policies; a antiga `distroless-v2-dev-operator` foi removida após conferência da substituta. A trust usa o provedor GitHub OIDC existente, os IDs exatos da organização/repositório V2 e curinga somente em `refs/heads/*` (CL-10 §4.6). Foram feitas as chamadas IAM necessárias de `CreateRole`, `PutRolePolicy`, `DeleteRolePolicy`, `DeleteRole` e `UpdateAssumeRolePolicy`, além das leituras e validações. A autorização de credenciais persiste no escopo autorizado; não é autorização geral de administrador, nem se transmite ao Kiro. Não inclui alterar `~/.aws/`, criar chaves/usuários, modificar o provedor OIDC ou outras roles, anexar managed policies, conceder `PassRole`, aplicar Terraform, operar S3/ECR, abrir janelas de conformidade, promover ou operar HOM. O inventário independente KI-09 ainda requer executor/identidade e sua autorização próprios. A conformance continua separada e gerenciada pela IaC.
