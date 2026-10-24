@@ -1,0 +1,18 @@
+[
+  "dotnet10",
+  "dotnet10-dev",
+  "go1-25",
+  "go1-25-dev",
+  "go1-26",
+  "go1-26-dev",
+  "java21",
+  "java21-dev",
+  "java25",
+  "java25-dev",
+  "nodejs22",
+  "nodejs22-dev",
+  "nodejs24",
+  "nodejs24-dev",
+  "python3-13",
+  "python3-14"
+]
