@@ -161,3 +161,24 @@ Cada entrega informa:
 ## 12. Decisões em aberto
 
 D4 (executor compartilhado; proposta em [`decisao-d4-build-por-unidade.md`](decisao-d4-build-por-unidade.md)), D5 (identidade do produtor), D7 (ADR-0001), D8 (revisor HOM), D10 (convenção final), D11 (fatia F0 da V1) e D12 (HGC-04/Athena) seguem com o owner ([`decisoes-pre-v2-00.md`](decisoes-pre-v2-00.md)). A D6 (credenciais do modo sombra) perdeu o objeto com a aposentadoria da V1 na AWS: o modo sombra foi descontinuado (roadmap M3-07). O escopo da V2-00 não depende delas. D1 (`distroless_factory`), D2 (Python 3.12) e D3 (`unittest`) foram adotadas na base e podem ser revistas.
+
+## 13. Bootstrap do handoff (owner, 2026-10-24)
+
+Emenda mínima registrada pelo bootstrap IN-01, limitada aos pontos abaixo. O
+restante deste acordo permanece inalterado.
+
+- **Papéis.** O owner decide a arquitetura e dá o aceite final. O Conductor é o
+  único que organiza e delega tarefas e mantém o Work Ledger. Kiro Crew implementa
+  e integra; Codex revisa de forma independente. O Claude Code está fora desta
+  operação: sua worktree e sua branch são histórico somente de leitura e não
+  recebem implementação.
+- **Checkout principal em `develop`.** O checkout principal passa a `develop`,
+  protegido; avança somente por `git merge --ff-only` até um SHA aceito.
+- **Isolamento.** Esta tarefa (IN-01) usa a worktree `kiro-handoff-bootstrap` e a
+  branch `v2-05/kiro-handoff-bootstrap`, a partir de `14ac194`. O Claude
+  permanece fora, com worktree e branch preservadas.
+- **Handoff.** O `AGENTS.md` tem precedência abaixo do acordo e acima do brief
+  (contratos > acordo > AGENTS.md > brief). Abre-se uma exceção pontual ao §11
+  apenas para Markdown curto de coordenação em `handoff/tasks/`; logs e demais
+  saídas continuam em `_out/`. A exceção não libera nenhuma escrita AWS, push, PR
+  ou merge remoto.
