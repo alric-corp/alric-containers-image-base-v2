@@ -33,6 +33,34 @@ Estados: `PRONTA`, `EM ANDAMENTO`, `ENTREGUE` (commits na branch da frente), `IN
 | KI-06 | Kiro | INTEGRADA (`17f6949` e `9555323`, merge `f4cb616`): aceite escrito da demonstração DEV, matriz D-01 a D-14, e 10 testes sobre os casos de uso reais com os dois adapters S3, offline; branch `v2-02/kiro-co03-acceptance` sobre `45f6dd3` | CL-06, CO-03 |
 | ROADMAP | Claude | PROPOSTO ao owner: [`roadmap-v2.md`](roadmap-v2.md), marcos M1–M4, definição de pronto e backlog; reescrito em 2026-10-23 para a V1 aposentada e o ambiente AWS limpo | — |
 | V1-AWS | Owner | APOSENTADA (2026-10-23): todos os recursos AWS da V1 destruídos em DEV e HOM (repositórios ECR, imagens, buckets e históricos); o workflow de certificação FULL do catálogo não existe mais; o repositório Git da V1 segue como referência só de leitura de código, políticas e definições de imagem | — |
+| AWS-CONTRACTS | Claude; consolidação pontual pelo Codex durante a pausa, a pedido do owner | CONSOLIDADA OFFLINE nesta branch própria, sobre `30235dddb4be64682fad9c87d4f8176e09c02db6`: CL-08/09/10/11/13, fronteiras por módulo, docstrings, políticas propostas e briefs; sem alterar a branch de integração | decisões arquivadas e confirmações pendentes abaixo |
+| CL-08 | Claude | contrato consolidado: políticas e relógio; conteúdo inicial versionado ainda sujeito a D5/Python/soak; implementação CO-05 não iniciada | CO-06 antes da CO-05; confirmação do owner |
+| CL-09 | Claude | contrato consolidado: composição, CLI e gates; 401/403 são não concluídos; implementação CO-07 não iniciada | CO-05 e CO-06 integradas |
+| CL-10 | Claude | contrato consolidado: fundação DEV; operator externa por chamado/CLI com uma inline, conformance separada na IaC; nenhum apply | trust/perfis/controles do owner; KI-09 |
+| CL-11 | Claude | contrato consolidado: transporte S3 de um envio por chamada; KI-08 depende de janela própria | D8j; CO-06 |
+| CL-13 | Claude | contrato consolidado e alinhado ao KI-07 entregue; CO-08 não iniciada | KI-07 e CO-07 integradas |
+| CO-06 | Codex | NÃO INICIADA: pacote offline Terraform (CL-10) + driver S3 (CL-11), com um gate; brief acompanha esta entrega | publicação/integração da base e confirmações pertinentes do owner |
+| CO-05 | Codex | NÃO INICIADA: políticas e relógio (CL-08), na fila depois da CO-06 | CO-06; D5/Python/soak |
+| CO-07 | Codex | NÃO INICIADA: composição e CLI (CL-09), depois da CO-05 | CO-05 e CO-06 |
+| CO-08 | Codex | NÃO INICIADA: adapter e driver ECR (CL-13), depois da CO-07 | CO-07 e KI-07 integradas |
+| KI-07 | Kiro | ENTREGUE em `3eccc6268b086d919ba0f1acb20aa1fcde946c8b`, ainda não integrado nem liberado nesta consolidação; não refazer o modelo para alterar sua hipótese padrão | liberação e gate de integração |
+| KI-09 | Kiro | PENDENTE: inventário integral de ambiente limpo, revisão independente da CO-06 e read-back; a consulta pontual do Codex à operator não substitui o inventário | identidade/executor do inventário; CO-06 para revisão; apply para read-back |
+| KI-08 | Kiro | NÃO INICIADA: conformidade S3 hospedada, fora de `tests/`, somente na janela própria | fundação e CO-06 integradas; autorização da janela |
+| KI-10 | Kiro | NÃO INICIADA: conformidade ECR hospedada em `hosted/ecr_conformance/`, somente na janela própria | CO-08; autorização da janela |
+
+---
+
+## Consolidação da fase AWS — base e limites da entrega
+
+Fonte: rascunhos arquivados pelo integrador em `v2-aws-phase-drafts-20261023/`, decisões A–G e decisão atual do owner sobre a role da pipeline. O Codex trabalha exclusivamente em `v2-03/codex-aws-contract-alignment`, sem modificar a worktree ou a branch do Claude. O SHA exato desta entrega consta do relatório; ele ainda requer a integração controlada do acordo §6. Nenhuma implementação da CO-06 começa automaticamente.
+
+Contratos completos: [CL-08](contrato-politicas-relogio-cl-08.md), [CL-09](contrato-composicao-cli-cl-09.md), [CL-10](contrato-ambiente-aws-cl-10.md), [CL-11](contrato-transporte-s3-cl-11.md) e [CL-13](contrato-registry-ecr-cl-13.md). Cada implementação usa somente a allowlist do seu contrato. A CO-06 reúne os 48 caminhos Terraform da CL-10 e os seis arquivos de driver/testes da CL-11. Arquivos centrais foram preparados nesta consolidação, não entram nas allowlists dos implementadores.
+
+**IAM decidido:** `distroless-v2-dev-operator` externa ao Terraform, uma inline `distroless-v2-dev-operator`, nenhuma managed policy, duração máxima 3600 segundos. Leitura S3 em `v2/*`; PUT somente em recibos/evidências/estado DEV; quatro ações ECR nos 16 ARNs de catálogo. Upload de camadas, exclusões e permissões futuras de build não são concedidos antecipadamente. A conformance permanece na IaC, com escritas somente nos recursos descartáveis; o repositório ausente recebe somente as leituras necessárias aos testes.
+
+**Pendente do owner:** os dois trechos colados não chegaram à conversa. D8j, D5, seleção Python/soak DEV, D4/push, controles da fundação e janelas não são declarados decididos por inferência. A trust da operator requer o principal exato e o executor da demonstração; a inline sozinha não define quem assume a role. O uso local das credenciais administrativas foi expressamente autorizado para o inventário/preparo IAM atual, sem abrir apply, promoção, conformidade ou HOM. A consulta pontual à operator retornou `NoSuchEntity`; nenhum IAM foi alterado.
+
+**Ordem:** Codex CO-06 → CO-05 → CO-07 → CO-08; Kiro KI-07 (entregue, aguarda integração) → KI-09 → KI-08 → M2-02 → KI-10. O gate de cada capacidade continua único. KI-07 não foi incorporado por merge nesta entrega.
 
 ---
 

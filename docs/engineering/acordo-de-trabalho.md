@@ -18,7 +18,9 @@
 | Implementação de componentes e testes | Codex | Módulos atribuídos por contrato (domínio, adapters, executor) e seus testes unitários, inclusive os dublês e as pontes de teste dos próprios componentes. Começa só a partir do SHA que publica o contrato |
 | Testes adversariais, conformidade e revisão independente | Kiro Crew | Fixtures sanitizadas, testes de contrato e de aceite, cenários, modelos de referência (S3, ECR), revisão independente das entregas sensíveis e leitura AWS com perfil nomeado e identidade verificados. Nenhuma escrita AWS |
 
-**Gate único de aceite por capacidade (owner, 2026-10-23).** Cada capacidade tem um contrato, uma entrega funcional e um aceite na integração. Um defeito material, isto é, comportamento observável contra o contrato ou a porta, bloqueia e volta ao responsável como correção numa branch nova a partir da base de integração. Observações editoriais, redundâncias, lacunas de teste com implementação correta e melhorias vão para o backlog do [`roadmap-v2.md`](roadmap-v2.md) §7, sem nova rodada de revisão. A revisão dupla e independente fica reservada às operações sensíveis: S3, ECR, identidade e estados.
+**Gate único de aceite por capacidade (owner, 2026-10-23).** Cada capacidade tem um contrato, uma entrega funcional e um aceite na integração. Um defeito material, isto é, comportamento observável contra o contrato ou a porta, bloqueia e volta ao responsável como correção numa branch nova a partir da base de integração. Observações editoriais, redundâncias, lacunas de teste com implementação correta e melhorias vão para o backlog do [`roadmap-v2.md`](roadmap-v2.md) §8, sem nova rodada de revisão. A revisão dupla e independente fica reservada às operações sensíveis: S3, ECR, identidade e estados.
+
+**Delegação pontual (owner, 2026-10-23).** Durante a pausa do Claude, o Codex consolida os rascunhos arquivados da fase AWS e as decisões já registradas, na própria worktree e em branch própria. Essa entrega não modifica a branch de integração do Claude, não integra o KI-07 e não inicia automaticamente a CO-06. Os trechos de decisões mencionados pelo owner, mas não transmitidos na conversa, continuam pendentes; não são substituídos por suposições.
 
 ## 2. Escritor único por arquivo
 
@@ -26,9 +28,11 @@ Cada caminho tem um único responsável, declarado na tarefa. Os **arquivos cent
 
 - `pyproject.toml`, `.gitignore`, `README.md`;
 - `src/distroless_factory/__init__.py`, `__main__.py`, `cli.py`;
+- `src/distroless_factory/composition.py`, raiz de composição (CL-09); a CL-13 pode delegar sua entrada de registry por escopo explícito, depois da CO-07 integrada;
 - contratos compartilhados: `src/distroless_factory/*/model.py`, `*/identity.py`, `*/ports.py` e `*/__init__.py`;
 - `tests/__init__.py` e os `__init__.py` de `tests/unit/` e subpastas;
 - `tests/architecture/**`;
+- `policies/**`: as políticas versionadas que a V2 lê (o conteúdo é decisão do owner; o integrador publica, e nenhuma tarefa de implementação as altera);
 - `docs/engineering/acordo-de-trabalho.md`, `tarefas-*.md`, `inventario-contratos-v1.md` e `contrato-*.md`.
 
 Quando uma tarefa exige mudar arquivo de outro responsável, o agente não o modifica. Ele registra a mudança necessária e a justificativa, e pede ao responsável que a faça ou ao owner que redefina o escopo.
@@ -110,11 +114,11 @@ Base compartilhada mínima → entregas paralelas → integração → testes.
 
 ## 8. Regras técnicas
 
-- Python `>=3.12`; testes com `unittest` da biblioteca padrão; dependências de runtime vazias. Adicionar dependência é decisão registrada, não detalhe de implementação.
+- Python `>=3.12`; testes com `unittest` da biblioteca padrão; núcleo sem dependências de runtime. O extra opcional `aws` tem pins publicados em `pyproject.toml`; a D8j continua como confirmação pendente do owner antes da implementação dos drivers. Adicionar dependência é decisão registrada, não detalhe de implementação.
 - Domínio puro: sem I/O, ambiente, relógio, processos, rede ou AWS. `tests/architecture/test_boundaries.py` aplica a regra; abrir exceção é pedido ao integrador.
 - A V1 é referência, não dependência: nenhum import de `scripts.pipeline.*` e nenhum `sys.path` apontando para a V1. Ler a V1 pelos objetos Git (`git -C <v1> show origin/develop:<caminho>`), nunca pela working tree, que tem trabalho não commitado de outra sessão.
 - Código, docstrings e mensagens de erro em inglês; documentação em português.
-- Testes não acessam rede nem AWS.
+- A suíte `tests/` não acessa rede nem AWS. Runners de conformidade hospedada ficam em `hosted/`, fora da descoberta, e só executam na janela expressamente autorizada.
 - Fixtures sanitizadas: sem credenciais, tokens, URLs assinadas ou request IDs, com procedência registrada (origem, SHA ou ID, comando, SHA-256).
 - Suíte: `.venv/bin/python -m unittest discover -s <worktree>/tests -t <worktree>`.
 
@@ -147,8 +151,9 @@ Cada entrega informa:
 - Nenhuma escrita AWS. Nenhuma promoção, recovery ou publicação pela V2. Nenhum Terraform apply. Nenhuma alteração de IAM, retenção, Settings ou executor compartilhado. Nenhuma reativação de workflows da V1.
 - Leitura AWS só para a frente Kiro, e só quando a tarefa não puder ser resolvida com material do repositório. Usar o perfil nomeado indicado pelo owner, conferir `aws sts get-caller-identity` antes de cada sessão e não alterar `~/.aws/`.
 - Não criar pastas de evidência histórica, backups ou cópias "por precaução".
-- **Fase AWS (2026-10-23).** Com a V1 aposentada na AWS, a próxima fase usa recursos novos da V2 (roadmap, CL-10 e CL-11). Os limites acima continuam até o owner autorizar explicitamente cada janela: quem executa, com qual identidade, sobre quais recursos e quais escritas. O apply do Terraform é do owner, com o próprio perfil nomeado; os agentes nunca usam esse perfil.
+- **Fase AWS (2026-10-23).** Com a V1 aposentada na AWS, a próxima fase usa recursos novos da V2 (roadmap, CL-10 e CL-11). Os limites acima continuam até o owner autorizar explicitamente cada janela: quem executa, com qual identidade, sobre quais recursos e quais escritas. O apply do Terraform é do owner, com o próprio perfil nomeado.
+- **Exceção expressa nesta consolidação.** O owner autorizou o Codex a usar suas credenciais administrativas locais para o inventário e o preparo IAM da role de operação DEV. O perfil deve ser passado explicitamente e a identidade conferida; isso não autoriza alterar `~/.aws/`, aplicar Terraform, abrir janelas de conformidade, promover imagens ou operar HOM. A role operator é externa ao Terraform, provisionada por chamado/CLI, com uma única policy inline versionada (§4.7 da CL-10), nenhuma managed policy e trust com principais exatos confirmados pelo owner. A role de conformidade continua separada e gerenciada pela IaC. Acesso administrativo disponível não permite inferir a trust nem acrescentar permissões futuras de build.
 
 ## 12. Decisões em aberto
 
-D4 (executor compartilhado), D5 (identidade do produtor), D6 (credenciais do modo sombra), D7 (ADR-0001), D8 (revisor HOM), D10 (convenção final), D11 (fatia F0 da V1) e D12 (HGC-04/Athena) seguem com o owner ([`decisoes-pre-v2-00.md`](decisoes-pre-v2-00.md)). O escopo da V2-00 não depende delas. D1 (`distroless_factory`), D2 (Python 3.12) e D3 (`unittest`) foram adotadas na base e podem ser revistas.
+D4 (executor compartilhado; proposta em [`decisao-d4-build-por-unidade.md`](decisao-d4-build-por-unidade.md)), D5 (identidade do produtor), D7 (ADR-0001), D8 (revisor HOM), D10 (convenção final), D11 (fatia F0 da V1) e D12 (HGC-04/Athena) seguem com o owner ([`decisoes-pre-v2-00.md`](decisoes-pre-v2-00.md)). A D6 (credenciais do modo sombra) perdeu o objeto com a aposentadoria da V1 na AWS: o modo sombra foi descontinuado (roadmap M3-07). O escopo da V2-00 não depende delas. D1 (`distroless_factory`), D2 (Python 3.12) e D3 (`unittest`) foram adotadas na base e podem ser revistas.

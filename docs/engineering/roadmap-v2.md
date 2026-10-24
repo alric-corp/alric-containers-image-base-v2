@@ -4,7 +4,7 @@
 | --- | --- |
 | Data | 2026-10-23 |
 | Estado | PROPOSTO ao owner. Reescrito em 2026-10-23 depois da aposentadoria da V1 na AWS: a fase offline fecha com o que já está integrado, e a próxima é de **testes reais num ambiente AWS da V2 construído do zero**. Substitui as versões publicadas em `0e11fb6` e `c3ad055` |
-| Base | `v2-00/claude-foundation` em `86d5bc2`: CL-06, CO-03, KI-06 e o reforço de testes integrados; 632 testes, 0 skips, em 3.12 e 3.15 |
+| Base | `30235dddb4be64682fad9c87d4f8176e09c02db6`: CL-06, CO-03, KI-06 e reforço integrados; primeira declaração de drivers/extra AWS. Consolidação dos cinco contratos nesta branch própria do Codex, sem modificar a branch do Claude; implementação e integração continuam etapas separadas |
 | Decisão do owner (2026-10-23) | A V1 foi uma prova de conceito que cumpriu seu papel. Todos os seus recursos AWS foram destruídos em DEV e HOM (repositórios ECR, imagens, buckets e históricos). O workflow de certificação FULL do catálogo não existe mais: a V2 segue o modelo por release unit. A V2 constrói o próprio ambiente do zero, com as lições aprendidas |
 | Forma de trabalho | Claude: integrador e contratos compartilhados. Codex: implementação de componentes e testes. Kiro: testes adversariais, conformidade, revisão independente e leitura AWS. **Um gate de aceite por capacidade:** defeito material bloqueia; observação editorial ou melhoria vai para o backlog (§8), sem nova rodada. Revisão dupla e independente só nas operações sensíveis: S3, ECR, identidade e estados |
 | Quadro operacional | [`tarefas-v2-00.md`](tarefas-v2-00.md) (tarefas, SHAs, aceite); este documento tem capacidades, dependências e critérios |
@@ -21,7 +21,7 @@ A V2 está **pronta para operar como a Factory Distroless** quando todos os crit
 | R4 | **Recovery.** `PlanRecovery` e execução, com re-scan e trust válidos, motivo registrado e hold pós-recovery (R2, G5, G6, P1–P3 decididas) | execução controlada + evidência |
 | R5 | **Build e gates por unidade.** Uma release da V2 construída por unidade, assinada com a identidade do workflow da V2, atestada (SPDX e provenance), escaneada e publicada no ECR da V2, com registro de release create-once | run verde + registro de release lido pela V2 |
 | R6 | **Operação.** Workflows da V2 com dispatch e cron, identidade OIDC do repositório da V2, trava por destino, kill switches, saúde e alertas com dono e prazo, runbooks (`resume`, `recover`, `reconcile`); entrada em operação com os consumidores apontando para o ECR da V2 e rollback por recovery | runbook executado + checklist de entrada em operação assinado pelo owner |
-| R7 | **Governança.** ADR-0001 (adota 0010 e 0011 como requisitos), `CONTRIBUTING.md`, proteção de branch, toda a infraestrutura e o IAM da V2 em código no repositório da V2, histórico publicado no remoto | PR mergeado em `main` com CI verde |
+| R7 | **Governança.** ADR-0001 (adota 0010 e 0011 como requisitos), `CONTRIBUTING.md`, proteção de branch, infraestrutura da V2 em IaC e IAM documentado/versionado no repositório da V2; a role operator é provisionada por chamado/CLI, com uma inline e read-back independente, histórico publicado no remoto | PR mergeado em `main` com CI verde |
 
 Fora da definição de pronto, por decisão separada: paralelismo físico por unidade (ADR-0011, OPEN), SBOM Analytics e HGC-04 (D12; o bucket de analytics da V1 foi destruído), site de documentação.
 
@@ -39,20 +39,22 @@ Fora da definição de pronto, por decisão separada: paralelismo físico por un
 | Aceite offline da demonstração DEV | integrado | KI-06 (`9555323`, merge `f4cb616`): matriz D-01 a D-14 sobre os dois adapters S3 |
 | Reforço de testes dos adapters | integrado | `031dd77`, merge `bd0a24d` |
 | Suíte | verde | 632 testes, 0 falhas, 0 skips, 3.12 e 3.15, editável e instalada fora da raiz |
-| Recursos AWS da V2 | nenhum | a V1 foi destruída; o ambiente da V2 começa do zero (§3) |
-| Transporte real, políticas, composição e CLI de operação, registros de release, ECR, verificador, build por unidade, workflows, HOM, recovery | não iniciados | §4 |
+| Recursos AWS da V2 | fundação não aplicada | inventário integral KI-09 pendente; consulta pontual da operator retornou `NoSuchEntity`, sem comprovar ausência dos demais recursos |
+| Contratos CL-08, CL-09, CL-10, CL-11 e CL-13 | consolidados nesta entrega offline | fonte: rascunhos arquivados pelo integrador e decisões de alinhamento; confirmações do owner no §7, nenhum aceite hospedado |
+| KI-07, modelo ECR | entregue, não integrado nem liberado por esta consolidação | `3eccc6268b086d919ba0f1acb20aa1fcde946c8b`; CL-13 ajustada às hipóteses públicas, sem refazer o modelo |
+| Transporte real, políticas (loader), composição e CLI de operação, registros de release, ECR, verificador, build por unidade, workflows, HOM, recovery | implementação não iniciada | §4; os quatro arquivos de políticas são propostas versionadas, sem execução autorizada |
 
 "Concluído" é escopo local validado: nada foi publicado no remoto nem homologado na AWS.
 
 ## 3. Princípios da fase AWS
 
-1. **A V2 é dona de tudo o que usa.** Cada recurso nasce da IaC do repositório da V2; nada é adotado, migrado ou lido da V1. O Git da V1 continua só como referência de código, políticas, padrões de Terraform e definições de imagem (`frameworks/`, `distroless/`, `melange/`).
+1. **A V2 é dona de tudo o que usa.** Os recursos S3/ECR e a role de conformidade nascem da IaC do repositório da V2; a role operator, por decisão do owner, nasce por chamado/CLI com uma única inline normativa e nenhuma managed policy. Nada é adotado, migrado ou lido da V1. O Git da V1 continua só como referência de código, políticas, padrões de Terraform e definições de imagem (`frameworks/`, `distroless/`, `melange/`).
 2. **Contas por ambiente.** DEV na conta 712107929769, região us-east-1; HOM na conta 248908662184, região sa-east-1, depois. A fase começa só por DEV.
-3. **Identidade mínima e explícita.** O owner aplica o Terraform com o próprio perfil nomeado. Os agentes usam só perfis que assumem roles da V2 de escopo mínimo, com sessão nomeada por agente e tarefa, dentro de janelas autorizadas pelo owner. Toda sessão começa conferindo conta e ARN.
+3. **Identidade mínima e explícita.** O owner aplica o Terraform com o próprio perfil nomeado. Os agentes usam só perfis que assumem roles da V2 de escopo mínimo, com sessão nomeada por agente e tarefa, dentro de janelas autorizadas pelo owner. Toda sessão começa conferindo conta e ARN. Nesta consolidação, o owner autorizou expressamente o Codex a usar as credenciais administrativas locais para inventário e preparo IAM da operator; a exceção não abre apply, conformidade, promoção ou HOM e não escolhe a trust.
 4. **Imutabilidade na infraestrutura, não só no código.** A política do bucket de registros recusa `PutObject` sem `If-None-Match` em recibos e evidências e recusa exclusões em `v2/*`; os estados continuam mutáveis por desenho.
 5. **Uma requisição por chamada do transporte.** As tentativas automáticas do SDK ficam desligadas; repetir é decisão do caso de uso (A2-09), nunca do transporte.
 6. **Testes hospedados fora da suíte.** A suíte `tests/` nunca acessa a AWS. Os testes reais rodam por opt-in explícito, num bucket de conformidade descartável, e produzem relatório próprio.
-7. **Lições da V1 aplicadas.** Build tags que expiraram com a pipeline pausada (retenção decidida explicitamente); exclusão de escritores só organizacional (janela com sessão nomeada e invocação única até haver trava técnica); uma trust OIDC antiga e larga esquecida na conta (inventário antes do primeiro apply, nenhuma trust curinga); IAM e Settings fora do repositório (tudo em IaC na V2); alerta de saúde falhando por prazo vencido sem dono (alertas com dono e prazo).
+7. **Lições da V1 aplicadas.** Build tags que expiraram com a pipeline pausada (retenção decidida explicitamente); exclusão de escritores só organizacional (janela com sessão nomeada e invocação única até haver trava técnica); uma trust OIDC antiga e larga esquecida na conta (inventário antes do primeiro apply, nenhuma trust curinga); IAM e Settings sem contrato no repositório (na V2, IaC mais fixtures normativos e read-back da role operator externa); alerta de saúde falhando por prazo vencido sem dono (alertas com dono e prazo).
 
 ## 4. Marcos e capacidades
 
@@ -93,7 +95,7 @@ IDs estáveis: `M1-xx` persistência, `M2-xx` execução, `M3-xx` AWS, `M4-xx` o
 | ID | Capacidade | Existe hoje | Falta | Depende de | Papel | Etapa | Pronto quando |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | M3-01 | **Inventário de ambiente limpo**, só leitura, antes do primeiro apply: nomes livres; roles e trusts remanescentes, inclusive qualquer trust de `token.actions.githubusercontent.com` e a `github-actions-pipeline` que confiava em `repo:AlricDev/*` com `IAMFullAccess`; buckets e repositórios da V1; backend do Terraform da V1; bucket de analytics; trails | — | perfil de leitura indicado pelo owner | Owner | Kiro (KI-09) | AWS-1 | relatório sem colisão nem trust pendurada, ou decisão do owner sobre cada achado |
-| M3-02 | **Fundação DEV em Terraform** (CL-10): backend de estado; bucket de registros; buckets de conformidade; 16 repositórios `image-base-<artefato>` e um de conformidade; roles `distroless-v2-dev-conformance` e `distroless-v2-dev-operator` | — | CL-10 → CO-06 (Terraform) → revisão do Kiro → apply do owner → read-back do Kiro | M3-01 | Claude → Codex → Kiro → Owner | AWS-1 | read-back do Kiro confere cada recurso e cada política |
+| M3-02 | **Fundação DEV em Terraform** (CL-10): backend de estado; bucket de registros; buckets de conformidade; 16 repositórios `image-base-<artefato>` e um de conformidade; role `distroless-v2-dev-conformance`; operator externa com uma inline | — | CL-10 → CO-06 (Terraform) → revisão do Kiro → apply do owner → read-back do Kiro | M3-01 | Claude → Codex → Kiro → Owner | AWS-1 | read-back do Kiro confere cada recurso e cada política |
 | M3-03 | Identidade e janelas: perfis que assumem as roles da V2 com sessão nomeada; autorização escrita do owner por janela; conferência da identidade no início de cada sessão | — | texto de autorização (CL-10, CL-11) | M3-02 | Owner | AWS-1 | janela autorizada registrada no quadro |
 | M3-04 | Fonte das imagens: a própria V2 (M2-03); não existe fonte na V1 | — | — | M2-03 | — | AWS-2 | imagens da V2 no ECR DEV da V2 |
 | M3-05 | **Conformidade hospedada do S3**: os dois adapters sobre o transporte boto3 no bucket de conformidade (create condicional e 412, PUT condicional sobre marcador corrente, recusa do PUT sem condição pela política, paginação real de versões, marcadores, versão `null`, 403 de permissão ausente, releitura dos estados) | modelo offline | CL-11 → KI-08 | M1-08, M3-02, M3-03 | Kiro | AWS-1 | relatório hospedado com cada hipótese do KI-03 e do KI-04 classificada |
@@ -133,7 +135,7 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 | 1 | CL-10 e CL-11 publicadas pelo integrador | contratos no quadro |
 | 2 | M3-01 inventário de ambiente limpo (Kiro, só leitura) | relatório entregue ao owner |
 | 3 | CO-06 fundação DEV em Terraform e transporte boto3 (Codex), com testes offline | gate único da CO-06 |
-| 4 | revisão independente do Terraform (Kiro) e apply pelo owner | read-back do Kiro confere a fundação |
+| 4 | revisão independente do Terraform (Kiro), preparo externo da operator após confirmação da trust e apply pelo owner | read-back distingue 57 recursos DEV gerenciados, 6 de bootstrap e operator externa |
 | 5 | M3-05 conformidade hospedada do S3 (Kiro), na janela autorizada | relatório hospedado; os dois adapters funcionam no bucket real e a política recusa o PUT sem condição |
 
 **AWS-2 — demonstração DEV real (= R2).**
@@ -142,7 +144,7 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 | --- | --- | --- |
 | 1 | CO-05 políticas e relógio (CL-08) | políticas da demonstração validadas |
 | 2 | CO-07 composição e CLI (CL-09), com a demonstração offline pela CLI (M2-02) | KI-06 verde pela CLI |
-| 3 | KI-07 modelo ECR → CL-13 → adapter e transporte ECR → M3-09 | read/write de `stable` reais no ECR de conformidade |
+| 3 | KI-07 entregue em `3eccc62` → integração liberada → CO-08 (CL-13) → M3-09 | read/write de `stable` reais no ECR de conformidade; nunca usar o ARN ausente para escrita |
 | 4 | D4 → M2-03 build por unidade → M2-04 gates → M2-05 publicação (CL-12) → M2-10 aprovação | par `go1-26` e uma unidade Python da V2 no ECR DEV, com release e aprovação registradas |
 | 5 | CL-14 verificador real (M1-07, M3-11) | verificação real de uma imagem da V2 |
 | 6 | M2-09 gates globais e M3-10 preflight | GO registrado |
@@ -152,21 +154,22 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 
 | Frente | Agora | Em seguida | Depois |
 | --- | --- | --- | --- |
-| Claude | CL-10, CL-11 e CL-08 (em redação); este roadmap | integrar a CO-06; CL-09 (composição e CLI); CL-13 (ECR, respondendo às perguntas do KI-07) | CL-12 (registros de release da V2), CL-14 (verificador); integrar CO-05 e CO-07 |
-| Codex | CO-06: fundação DEV em Terraform + transporte boto3 | CO-05: políticas e relógio | CO-07: composição e CLI; adapter ECR |
-| Kiro | KI-07: modelo de referência ECR offline (as decisões de fronteira do modelo seguem no brief); KI-09: inventário de ambiente limpo, assim que houver perfil de leitura | revisão do Terraform da CO-06; read-back pós-apply | KI-08: conformidade hospedada do S3, na janela autorizada; depois a do ECR |
-| Owner | perfil de leitura para o KI-09; D8j (boto3); confirmar D5 | revisar e aplicar a fundação; autorizar a janela de conformidade | D4 (build), M2-10 (quem aprova), retenção das build tags, push |
+| Claude | receber a consolidação dos cinco contratos e integrar após conferência | integrar CO-06; CL-12 e CL-14 | integrar CO-05, CO-07 e CO-08 na sequência das dependências |
+| Codex | consolidação pontual durante a pausa do integrador, sem AWS de escrita | CO-06 (CL-10 + CL-11), depois da publicação e das confirmações pertinentes | CO-05 → CO-07 → CO-08 (depois de KI-07 e CO-07 integradas) |
+| Kiro | KI-07 entregue em `3eccc62`, aguarda liberação; KI-09 inventário quando identidade/executor definidos | revisão independente da CO-06 e read-back pós-apply | KI-08 → M2-02 CLI offline → KI-10 ECR hospedado, cada janela com autorização própria |
+| Owner | confirmar textos de decisões não transmitidos, D8j, D5, Python/soak e principal da trust | controles da fundação, perfis, preparo IAM externo e apply | janelas S3/ECR, D4, aprovação DEV e push |
 
 ## 7. Decisões do owner que bloqueiam
 
 | Decisão | Bloqueia | Precisa estar fechada antes de |
 | --- | --- | --- |
-| Perfil de leitura para o inventário de ambiente limpo (KI-09) | M3-01 | o primeiro apply |
+| Identidade/executor do inventário KI-09 | M3-01 | o primeiro apply; o uso administrativo pelo Codex foi autorizado para o preparo atual, não delega automaticamente esse perfil ao Kiro |
+| Principal exato da trust da operator externa e executor da demonstração | E-9/CL-10, M3-03 | criar a role por chamado/CLI; permissão inline pronta não substitui a trust |
 | Apply da fundação DEV, com o perfil do owner (CL-10) | M3-02 | AWS-1, passo 4 |
 | Janela de conformidade hospedada: quem, com a role de conformidade, em quais buckets e prefixos (CL-11) | M3-05 | AWS-1, passo 5 |
 | D8j: boto3 como dependência opcional (`aws`); o núcleo continua sem dependência | M1-08 | CO-06 |
-| D5: só a V2 como produtor aceito (consequência da aposentadoria da V1) | M1-04, M1-07 | CO-05 |
-| Controles da fundação: Object Lock (não em DEV agora), KMS (SSE-S3 agora), eventos de dados do S3, retenção das build tags no ECR | M3-02, M4-10 | apply |
+| D5: só a V2 como produtor aceito; `python3-14` e soak 0 em DEV | M1-04, M1-07 | CO-05; preservar o soak, sem gate de saúde inventado nem retirada automática de quarentena |
+| Controles da fundação: retenção, Object Lock, KMS, eventos de dados S3 e pin do provider | M3-02, M4-10 | apply; recomendações explícitas da CL-10 continuam propostas até confirmação, sem presumir os trechos colados ausentes |
 | D4: build por unidade no executor compartilhado ou em workflows próprios | M2-03 | AWS-2, passo 4 |
 | M2-10: quem produz a aprovação DEV | M2-05 | AWS-2, passo 4 |
 | Push, PRs e publicação do histórico (D10) | M4-01, M4-07 | workflows de build |
@@ -190,6 +193,7 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 | B-OPEN-4 | D5 classe da operação legitimamente superada | G2 §8 | aberto |
 | B-OPEN-5 | `aggregate_ready` confia na procedência dos recibos | CO-02 | aberto |
 | B-OPEN-6 | KI-04: `page_size` inválido com `max_keys=None` deixou de recusar | `d88d390` | aberto |
+| B-KI07-1 | Premissas E-10/E-11: no reenvio de digest já existente, ausência de filhos/camadas é cenário do dublê; o modelo valida referências de digest novo | pré-checagem `3eccc62`, decisão F6 | editorial, sem nova rodada do modelo |
 
 ## 9. Riscos
 

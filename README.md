@@ -33,12 +33,23 @@ capacidades, com domínio puro e a linha de comando `distroless-factory`.
 > ambiente AWS da V2 do zero e começa os testes reais. Isso não comprova conformidade com a AWS nem autoriza operação. Ver
 > [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md) e o
 > [`docs/engineering/roadmap-v2.md`](docs/engineering/roadmap-v2.md), com os marcos
-> até a substituição da V1 e a definição objetiva de pronto.
+> até a entrada em operação da V2 e a definição objetiva de pronto.
+
+A fase AWS tem os contratos CL-08 (políticas/relógio), CL-09 (composição/CLI),
+CL-10 (fundação DEV), CL-11 (transporte S3) e CL-13 (ECR) consolidados nesta
+entrega offline. A próxima implementação é a CO-06, Terraform e driver S3.
+As confirmações pendentes do owner estão no roadmap; esta consolidação não
+executa a fundação nem abre uma janela AWS. A role de operação será provisionada
+fora do Terraform, por chamado/CLI, com uma única policy inline e trust explícita.
+A role de conformidade continua separada e gerenciada pela IaC.
 
 ## Requisitos
 
 - Python 3.12 ou mais novo.
-- Nenhuma dependência de runtime. A instalação baixa `setuptools` para o build.
+- Núcleo sem dependência de runtime. A instalação baixa `setuptools` para o build.
+- Extra opcional `aws` com `boto3`, `botocore` e `urllib3` pinados para os drivers
+  futuros. A adoção continua pendente da confirmação D8j; a declaração do extra
+  não constitui validação hospedada.
 
 ## Instalar
 
@@ -46,6 +57,8 @@ capacidades, com domínio puro e a linha de comando `distroless-factory`.
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -e .   # desenvolvimento
 .venv/bin/python -m pip install .      # instalação normal
+# Após D8j, para desenvolver os drivers/rodar sua suíte (CO-06 em diante):
+.venv/bin/python -m pip install -e '.[aws]'
 ```
 
 ## Testar
@@ -57,7 +70,10 @@ Da raiz do repositório, com o pacote instalado no venv:
 ```
 
 Os testes não acessam rede nem AWS. `tests/architecture` lê o código-fonte e
-recusa dependências fora das fronteiras declaradas.
+recusa dependências fora das fronteiras declaradas por módulo. Os testes futuros
+do driver S3 exigem o extra `aws`, usam credenciais de exemplo em ambiente isolado
+e substituem o envio. Runners hospedados ficam em `hosted/`, fora da descoberta,
+e só rodam em janelas autorizadas.
 
 ## Executar
 
@@ -86,3 +102,4 @@ Em texto, a recusa vai para stderr.
 - [`docs/engineering/acordo-de-trabalho.md`](docs/engineering/acordo-de-trabalho.md): frentes, escritor único, branches e limites.
 - [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md): tarefas com responsável, SHA-base e aceite.
 - [`docs/engineering/inventario-contratos-v1.md`](docs/engineering/inventario-contratos-v1.md) e [`docs/engineering/decisoes-pre-v2-00.md`](docs/engineering/decisoes-pre-v2-00.md): insumos da V1.
+- Fase AWS: [CL-08](docs/engineering/contrato-politicas-relogio-cl-08.md), [CL-09](docs/engineering/contrato-composicao-cli-cl-09.md), [CL-10](docs/engineering/contrato-ambiente-aws-cl-10.md), [CL-11](docs/engineering/contrato-transporte-s3-cl-11.md) e [CL-13](docs/engineering/contrato-registry-ecr-cl-13.md).
