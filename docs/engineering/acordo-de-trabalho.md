@@ -2,8 +2,8 @@
 
 | Informação | Valor |
 | --- | --- |
-| Data | 2026-10-18; atualizado em 2026-10-19 e em 2026-10-23 |
-| Origem | Decisão do owner "Suspensão total da V1 e início da V2-00" (2026-10-18), "Contrato obrigatório de isolamento entre agentes" (2026-10-19) e "Papéis por capacidade e gate único de aceite" (2026-10-23) |
+| Data | 2026-10-18; atualizado em 2026-10-19, 2026-10-23 e 2026-10-24 |
+| Origem | Decisão do owner "Suspensão total da V1 e início da V2-00" (2026-10-18), "Contrato obrigatório de isolamento entre agentes" (2026-10-19) e "Papéis por capacidade e gate único de aceite" (2026-10-23); delegação da consolidação ao Codex, operator externa ao Terraform e exceção de credenciais administrativas (2026-10-23); criação, nome e trust OIDC da operator, por pedidos específicos do owner (2026-10-24) |
 | Vigência | V2-00 em diante; mudanças neste documento são feitas pelo integrador |
 | Quadro de tarefas | [`tarefas-v2-00.md`](tarefas-v2-00.md) |
 | Insumos | [`inventario-contratos-v1.md`](inventario-contratos-v1.md), [`decisoes-pre-v2-00.md`](decisoes-pre-v2-00.md) |
@@ -20,7 +20,7 @@
 
 **Gate único de aceite por capacidade (owner, 2026-10-23).** Cada capacidade tem um contrato, uma entrega funcional e um aceite na integração. Um defeito material, isto é, comportamento observável contra o contrato ou a porta, bloqueia e volta ao responsável como correção numa branch nova a partir da base de integração. Observações editoriais, redundâncias, lacunas de teste com implementação correta e melhorias vão para o backlog do [`roadmap-v2.md`](roadmap-v2.md) §8, sem nova rodada de revisão. A revisão dupla e independente fica reservada às operações sensíveis: S3, ECR, identidade e estados.
 
-**Delegação pontual (owner, 2026-10-23).** Durante a pausa do Claude, o Codex consolida os rascunhos arquivados da fase AWS e as decisões já registradas, na própria worktree e em branch própria. Essa entrega não modifica a branch de integração do Claude, não integra o KI-07 e não inicia automaticamente a CO-06. Os trechos de decisões mencionados pelo owner, mas não transmitidos na conversa, continuam pendentes; não são substituídos por suposições.
+**Delegação pontual (owner, 2026-10-23).** Durante a pausa do Claude, o Codex consolida os rascunhos arquivados da fase AWS e as decisões já registradas, na própria worktree e em branch própria. Essa entrega não modifica a branch de integração do Claude, não integra o KI-07 e não inicia automaticamente a CO-06. A consolidação foi entregue em `885841d`; a continuação corrige os resultados recuperados da revisão do Claude e registra as decisões posteriores de IAM. Nesta delegação, o Codex prepara também este acordo, quadro, roadmap, README, os cinco contratos e os arquivos centrais explicitamente listados na entrega; o integrador os confere e assume na integração. D8j, D5 e as demais confirmações nomeadas no roadmap continuam pendentes; não são substituídas por suposições. O fechamento do workflow de revisão não implica PASS: oito análises retornaram, vinte verificações retornaram e vinte e uma falharam por limite; a triagem de cada item faz parte da entrega de correção.
 
 ## 2. Escritor único por arquivo
 
@@ -28,7 +28,7 @@ Cada caminho tem um único responsável, declarado na tarefa. Os **arquivos cent
 
 - `pyproject.toml`, `.gitignore`, `README.md`;
 - `src/distroless_factory/__init__.py`, `__main__.py`, `cli.py`;
-- `src/distroless_factory/composition.py`, raiz de composição (CL-09); a CL-13 pode delegar sua entrada de registry por escopo explícito, depois da CO-07 integrada;
+- `src/distroless_factory/composition.py`, raiz de composição: criada pela CO-07 por delegação explícita da CL-09 §12.1; passa a arquivo central depois da integração da CO-07. A CO-08 altera apenas a entrada registry e a asserção de backends ausentes expressamente delegadas pela CL-13, depois da CO-07 integrada;
 - contratos compartilhados: `src/distroless_factory/*/model.py`, `*/identity.py`, `*/ports.py` e `*/__init__.py`;
 - `tests/__init__.py` e os `__init__.py` de `tests/unit/` e subpastas;
 - `tests/architecture/**`;
@@ -148,11 +148,11 @@ Cada entrega informa:
 
 ## 11. Limites vigentes
 
-- Nenhuma escrita AWS. Nenhuma promoção, recovery ou publicação pela V2. Nenhum Terraform apply. Nenhuma alteração de IAM, retenção, Settings ou executor compartilhado. Nenhuma reativação de workflows da V1.
+- Nenhuma escrita AWS ou alteração de IAM, retenção, Settings ou executor compartilhado sem autorização específica do owner. A exceção abaixo registra apenas as ações IAM efetivamente autorizadas; não libera promoção, recovery, publicação, Terraform apply ou reativação da V1.
 - Leitura AWS só para a frente Kiro, e só quando a tarefa não puder ser resolvida com material do repositório. Usar o perfil nomeado indicado pelo owner, conferir `aws sts get-caller-identity` antes de cada sessão e não alterar `~/.aws/`.
 - Não criar pastas de evidência histórica, backups ou cópias "por precaução".
-- **Fase AWS (2026-10-23).** Com a V1 aposentada na AWS, a próxima fase usa recursos novos da V2 (roadmap, CL-10 e CL-11). Os limites acima continuam até o owner autorizar explicitamente cada janela: quem executa, com qual identidade, sobre quais recursos e quais escritas. O apply do Terraform é do owner, com o próprio perfil nomeado.
-- **Exceção expressa nesta consolidação.** O owner autorizou o Codex a usar suas credenciais administrativas locais para o inventário e o preparo IAM da role de operação DEV. O perfil deve ser passado explicitamente e a identidade conferida; isso não autoriza alterar `~/.aws/`, aplicar Terraform, abrir janelas de conformidade, promover imagens ou operar HOM. A role operator é externa ao Terraform, provisionada por chamado/CLI, com uma única policy inline versionada (§4.7 da CL-10), nenhuma managed policy e trust com principais exatos confirmados pelo owner. A role de conformidade continua separada e gerenciada pela IaC. Acesso administrativo disponível não permite inferir a trust nem acrescentar permissões futuras de build.
+- **Fase AWS (2026-10-23).** Com a V1 aposentada na AWS, a próxima fase usa recursos novos da V2 (roadmap, CL-10 e CL-11). Os limites acima continuam até o owner autorizar explicitamente cada janela: quem executa, com qual identidade, sobre quais recursos e quais escritas. O apply do Terraform é do owner, com o próprio perfil nomeado; os agentes não usam o perfil de apply. A exceção administrativa abaixo não inclui apply.
+- **Exceção expressa e delimitada.** O owner autorizou o Codex a usar suas credenciais administrativas locais, passando explicitamente o perfil `default` e conferindo conta/ARN no STS, para inventário de leitura e preparo IAM da operator DEV. A identidade observada foi `arn:aws:iam::712107929769:user/Tomas-Instructor`. Pedidos específicos posteriores autorizaram a criação, substituição do nome e ajustes da trust: a role atual é `itau-github-repo-factory-distroless-v2`, criada fora do Terraform com uma única inline homônima e zero managed policies; a antiga `distroless-v2-dev-operator` foi removida após conferência da substituta. A trust usa o provedor GitHub OIDC existente, os IDs exatos da organização/repositório V2 e curinga somente em `refs/heads/*` (CL-10 §4.6). Foram feitas as chamadas IAM necessárias de `CreateRole`, `PutRolePolicy`, `DeleteRolePolicy`, `DeleteRole` e `UpdateAssumeRolePolicy`, além das leituras e validações. A autorização de credenciais persiste no escopo autorizado; não é autorização geral de administrador, nem se transmite ao Kiro. Não inclui alterar `~/.aws/`, criar chaves/usuários, modificar o provedor OIDC ou outras roles, anexar managed policies, conceder `PassRole`, aplicar Terraform, operar S3/ECR, abrir janelas de conformidade, promover ou operar HOM. O inventário independente KI-09 ainda requer executor/identidade e sua autorização próprios. A conformance continua separada e gerenciada pela IaC.
 
 ## 12. Decisões em aberto
 

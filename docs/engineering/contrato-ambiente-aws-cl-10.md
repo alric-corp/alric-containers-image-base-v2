@@ -3,13 +3,13 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-10-23 |
-| Estado | **CONSOLIDADO para publicação offline**. Insumo da CO-06 e da KI-09; as decisões do owner ainda pendentes no §12 continuam abertas. Não autoriza apply, conformidade hospedada nem execução AWS geral. A exceção expressa para inventário e preparação IAM é delimitada no §5.2 |
+| Estado | **CONSOLIDADO para publicação offline**, com a triagem da revisão de `885841d` e as decisões posteriores do owner sobre nome e trust da operator. CO-06 não iniciada. Não autoriza apply, conformidade hospedada ou execução AWS geral; a exceção de credenciais é delimitada no §5.2 |
 | Base | `bd0a24d` (`v2-00/claude-foundation`) para código, portas, adapters e testes; documentos de engenharia lidos em `0f433f3`, que desde `bd0a24d` só muda `README.md` e `docs/` (roadmap reescrito, D4 proposta, CL-07 §B obsoleta); `30235dd` (integrador) acrescenta a camada `drivers`, o extra `aws` e os padrões do Terraform no `.gitignore` da raiz, sem mudar nada que este contrato usa. V1 lida só por objetos Git em `87e59b4` |
 | Regras herdadas | [acordo](acordo-de-trabalho.md) §2 (escritor único), §7 (nada temporário em commit), §8 (testes sem rede nem AWS), §11 (limites e fase AWS); [G2](contrato-evidencias-g2.md) §8.1, itens 3 (chaves) e 9 (D8g a D8j); [CL-07](contrato-adapters-s3-cl-07.md) §A.2 e §A.4 (estado mutável; 404 `NoSuchKey` é ausência); CL-11 (`contrato-transporte-s3-cl-11.md`: transporte boto3 e KI-08, que usam os nomes e as permissões daqui); [roadmap](roadmap-v2.md) §3, §7, M3-01, M3-02, M3-03, M3-12, M3-13 e M4-10. O que este documento não diz vale como lá |
-| Decisões aplicadas | Alinhamento A, E, G7 e G8 de 2026-10-23; decisão do owner de manter a role de pipeline/operator externa ao Terraform, com uma política inline. D-A1 a D-A13 e P-n continuam sujeitos às pendências explícitas do §12; não se presume o conteúdo dos trechos colados ausentes |
+| Decisões aplicadas | Alinhamentos A, E, G7 e G8 de 2026-10-23; operator externa com uma inline; nome `itau-github-repo-factory-distroless-v2` e trust OIDC com IDs fixos e somente `refs/heads/*` variável, decididos pelo owner e executados depois de `885841d`. Outras decisões do §12 continuam pendentes; nenhum trecho colado ausente foi presumido |
 | Responsáveis | contrato: Claude. Terraform, testes offline e verificador de plano: Codex (CO-06, parte Terraform). Revisão independente da CO-06, inventário de ambiente limpo e read-back: Kiro (KI-09). Identidades externas, perfis, decisões do §12 e apply: owner, com o próprio perfil nomeado |
 | Gate de aceite | um só, na integração da CO-06 (§13.4), com a revisão independente do Kiro no SHA exato, porque S3, ECR e identidade são operações sensíveis (acordo §1). Defeito material bloqueia; observação editorial vai para o backlog do roadmap §8, sem nova rodada. O apply e o read-back têm critérios próprios (§13.5) |
-| Evidência | Anexo B conserva evidência histórica da referência anterior a este alinhamento (61 recursos e operator na IaC). Ela não valida o delta atual de 57 recursos, políticas e IAM externo. Esta consolidação foi somente documental: nenhum gate, teste de implementação ou operação AWS foi executado por ela. A CO-06 deverá cumprir o texto atualizado |
+| Evidência | Anexo B é histórico e não valida o delta atual. A role operator foi preparada e relida em AWS por autorização específica do owner, fora da IaC; os registros locais do Codex comprovam sua configuração, não a assunção real por um workflow. Esta revisão documental não executa AWS, Terraform ou novo gate de implementação |
 
 Consolidação preparada pelo Codex na branch própria `v2-03/codex-aws-contract-alignment`, a pedido do owner durante a pausa do integrador, a partir dos rascunhos arquivados de 2026-10-23. Não modifica a branch do Claude nem inicia implementação. As pendências explícitas do owner continuam abertas; os dois trechos colados não transmitidos não são tratados como decisões. Referências à publicação pelo integrador descrevem o gate futuro, não uma integração já realizada.
 
@@ -41,8 +41,8 @@ Cada root lê também `data.aws_caller_identity.current`, que só serve de guard
 - Nenhum recurso da V1, mesmo que o KI-09 o encontre vivo: a IaC da V2 não o importa, adota, altera nem apaga. A remoção é decisão do owner (§12, P-10).
 - A conta HOM.
 - Configurações de nível de conta ou de registry: o bloqueio de acesso público da conta, a configuração de scanning do registry, a política do registry, replicação, pull-through cache, templates de criação de repositório e trails do CloudTrail. O KI-09 só lê essas configurações (§9).
-- O provedor OIDC do GitHub na conta, que este lote não cria nem referencia.
-- As identidades do owner e dos agentes e a role `distroless-v2-dev-operator`: não são recursos desta IaC. `trusted_principal_arns` configura somente a conformance; a operator tem ARN nominal literal e preparação IAM externa (§1.4, E-9).
+- O provedor OIDC do GitHub da conta: a IaC não o cria nem o gerencia; a operator externa o referencia desde sua preparação autorizada em 2026-10-24. Não o remover enquanto essa dependência existir (§1.4, E-7).
+- As identidades do owner e dos agentes e a role `itau-github-repo-factory-distroless-v2`: não são recursos desta IaC. `trusted_principal_arns` configura somente a conformance; a operator tem ARN nominal literal e preparação IAM externa (§1.4, E-9).
 - Nenhum objeto: a IaC não grava registros, estados nem imagens.
 - Nenhum nome fora do §3.
 
@@ -51,14 +51,14 @@ Cada root lê também `data.aws_caller_identity.current`, que só serve de guard
 | ID | Precondição | Dono | Conferida por |
 | --- | --- | --- | --- |
 | E-1 | perfil nomeado do owner para o apply, que não é `default` | owner | o próprio owner, no início da sessão (§8.2) |
-| E-2 | identidade de leitura do KI-09 com as ações do §9.5; por padrão separada do owner e das roles da fundação. A exceção do perfil administrativo expressamente autorizado segue §5.2 e não concede escrita ao inventário | owner (P-9) | executor nomeado, I-00 (§9.2) |
-| E-3 | principais confiáveis das roles, ainda pendentes do owner: usuários ou roles IAM exatos da conta DEV; por padrão identidades base dos agentes sem política própria, porque a trust direta basta na mesma conta ([F28]), respeitados limites e Deny. A exceção administrativa do §5.2 não escolhe esses principais; credenciais e perfis seguem §5.3 | owner (P-1) | Kiro, I-07 (§9.2) |
+| E-2 | identidade de leitura do KI-09, indicada pelo owner com as ações do §9.5, distinta do perfil de apply e das roles da fundação. A autorização administrativa do Codex não é herdada pelo Kiro nem transforma consultas preliminares do implementador em aceite independente do KI-09 | owner (P-9) | Kiro, I-00 (§9.2); alternativa de execução pelo owner na P-9 |
+| E-3 | principais confiáveis da conformance ainda pendentes: usuários ou roles IAM exatos da conta DEV; identidades base dos agentes sem política própria, porque a trust direta basta na mesma conta ([F28]), respeitados limites e Deny. A operator usa exclusivamente a trust OIDC já decidida no §4.6 | owner (P-1) | Kiro, I-07 (§9.2) |
 | E-4 | bloqueio de acesso público no nível da conta | owner | Kiro, leitura (§9.2, I-08) |
 | E-5 | configurações do registry ECR (scanning, política, replicação, pull-through cache, templates) | owner (P-4) | Kiro, leitura (§9.2, I-05) |
 | E-6 | trails e event data stores do CloudTrail | owner (P-6) | Kiro, leitura (§9.2, I-09) |
-| E-7 | provedor OIDC `token.actions.githubusercontent.com`, se existir | owner (P-10) | Kiro, leitura (§9.2, I-06) |
+| E-7 | provedor preexistente `arn:aws:iam::712107929769:oidc-provider/token.actions.githubusercontent.com`, com `sts.amazonaws.com` em `ClientIDList`; dependência obrigatória da operator, não gerido nem modificado pela IaC | owner (P-10) | Kiro, leitura e comparação (§9.2, I-06) |
 | E-8 | qualquer recurso remanescente da V1 | owner (P-10) | Kiro, leitura (§9.2) |
-| E-9 | role externa `arn:aws:iam::712107929769:role/distroless-v2-dev-operator`, criada por chamado/CLI, com trust aprovada pelo owner, duração 3600, uma inline `distroless-v2-dev-operator` (§4.7), nenhuma managed policy; sem adoção por Terraform | owner, preparação IAM delimitada (§5.2) | KI-09, I-04-operator e R-03-operator |
+| E-9 | role externa `arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2`, já preparada por CLI com autorização do owner, trust OIDC exata do §4.6, duração 3600, uma inline `itau-github-repo-factory-distroless-v2` (§4.7), nenhuma managed policy; sem adoção por Terraform. A role anterior `distroless-v2-dev-operator` foi removida na troca autorizada do nome | owner, preparação IAM delimitada (§5.2) | KI-09, I-04-operator e R-03-operator; o registro preliminar do Codex não substitui esses checks |
 
 ## 2. Lições da V1 aplicadas
 
@@ -68,7 +68,7 @@ Cada root lê também `data.aws_caller_identity.current`, que só serve de guard
 | L2 | A exclusão de escritores era só organizacional: escritores externos ficavam fora do lock por role e região | `V1@87e59b4:docs/adr/0005-stable-lifecycle-realinhamento-rfc013.md:87-92`; `V1@87e59b4:docs/adr/0011-release-unit-lifecycle-contract.md:37-43` | nas concessões deste lote, só a role operator escreve no bucket de registros e nos `image-base-*`; isso não exclui administradores nem estabelece G1 tecnicamente; a role de conformidade só alcança recursos de conformidade; cada janela nomeia um escritor e uma sessão (§5.1). G1 continua OPEN (M2-08) |
 | L3 | IAM e Settings fora do repositório: role central provisionada à mão, política gerenciada editada por passo de operador | `V1@87e59b4:infra/iam/README.md:72-80,88-98`; `V1@87e59b4:infra/s3/permissions.md:1-12` | conformance em `infra/dev` com controles exclusivos (§3.3); operator externa por decisão do owner, uma inline normativa versionada, nenhum managed attachment, trust e permissões conferidas por read-back; nenhuma dependência de política IAM não identificada (§1.4, E-9) |
 | L4 | O job de saúde falhou todos os dias depois de um `review_by` vencido | `V1@87e59b4:policies/operations/health.json:66-75`; `V1@87e59b4:scripts/pipeline/operations/operational_health.py:506-516` | nenhum teste nem verificação da IaC depende da data corrente (§7.3) |
-| L5 | Uma trust OIDC larga e esquecida (`github-actions-pipeline`, `repo:AlricDev/*`, `IAMFullAccess`) ficou na conta DEV, fora do código | `V2@0f433f3:docs/engineering/roadmap-v2.md:199` (risco registrado); não está no Git da V1 (`git grep` em `87e59b4` sem ocorrência). NÃO VERIFICADO na conta | o KI-09 procura qualquer trust de `token.actions.githubusercontent.com` e qualquer `AlricDev` antes do apply (§9.2, I-06); nenhuma trust curinga na V2 (§4.6) |
+| L5 | Uma trust OIDC larga e esquecida (`github-actions-pipeline`, `repo:AlricDev/*`, `IAMFullAccess`) ficou na conta DEV, fora do código | `V2@0f433f3:docs/engineering/roadmap-v2.md:199` (risco registrado); não está no Git da V1 (`git grep` em `87e59b4` sem ocorrência). NÃO VERIFICADO na conta | o KI-09 procura qualquer trust de `token.actions.githubusercontent.com` e qualquer `AlricDev` antes do apply (§9.2, I-06); a trust operator tem IDs exatos e um único curinga autorizado na branch; nenhuma ampliação implícita a outras identidades (§4.6) |
 | L6 | O backend da V1 evitou `us-east-1` porque ali o `CreateBucket` responde 200 para um bucket que o próprio dono já tem | `V1@87e59b4:infra/backend.py:8-9,140-144`; `V1@87e59b4:infra/iam/README.md:66-70` | D-A4 mantém `us-east-1`; o HeadBucket com dono esperado logo antes do apply (KI-09 e owner), o precheck do provider e a regra de nunca adotar fecham o risco (§3.5, §8); namespace account-regional fica como opção (P-8) |
 | L7 | Um run hospedado falhou porque o lock file não tinha o checksum Linux | `V1@87e59b4:infra/rehearsal-evidence.md:35-39` | lock com `linux_amd64` e `darwin_arm64`, hashes fixados e testados (§6.7) |
 | L8 | A role de dados da V1 não tinha permissões de versão | `V1@87e59b4:policies/aws/factory-distroless-v1.inline-policy.json:166-186` | `s3:ListBucketVersions`, `s3:GetObjectVersion` e `s3:ListBucket` concedidos; sem `s3:ListBucket`, o primeiro `read` de um estado seria 403 e não ausência (§4.7, [F12]) |
@@ -156,7 +156,7 @@ Role gerida (chamada de `modules/iam-role`):
 
 Essa chamada cria `aws_iam_role.this` (`path = "/"`, `max_session_duration = 3600`, sem `permissions_boundary`, sem `managed_policy_arns`, sem `inline_policy`), `aws_iam_role_policy.this` (nome igual ao da role), `aws_iam_role_policies_exclusive.this` (`policy_names = [<nome da política inline>]`) e `aws_iam_role_policy_attachments_exclusive.this` (`policy_arns = []`). Os controles exclusivos da conformance detectam/planejam remoção de políticas externas; o verificador recusa um plano de atualização (§6.9), então não se aplica uma correção de drift silenciosamente.
 
-**Operator externa:** `arn:aws:iam::712107929769:role/distroless-v2-dev-operator` é um ARN nominal literal. Não há `module.operator_role`, recurso IAM, import ou data source IAM para ela. O owner prepara a role por chamado/CLI fora da IaC: path `/`, duração máxima 3600, sem boundary neste lote, exatamente uma inline com o nome da role e conteúdo do §4.7, zero políticas gerenciadas. A trust é documento distinto da política de permissões; seus principais aguardam decisão P-1. O Terraform não promete detectar ou corrigir seu drift. Tags externas: `Repository = "alric-corp/alric-containers-image-base-v2"`, `Environment = "DEV"`, `Purpose = "operator"`, `ManagedBy = "Manual"`; sem `Root` Terraform. Os dois fixtures operator do §13.1 permanecem como insumo normativo do chamado/CLI e dos testes independentes, não como declaração de recurso gerido.
+**Operator externa:** `arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2` é um ARN nominal literal. Não há `module.operator_role`, recurso IAM, import ou data source IAM para ela. O owner prepara a role por chamado/CLI fora da IaC: path `/`, duração máxima 3600, sem boundary neste lote, exatamente uma inline com o nome da role e conteúdo do §4.7, zero políticas gerenciadas. A trust é documento distinto da política de permissões; a operator usa a decisão OIDC executada do §4.6, e só os principais IAM conformance aguardam a P-1. O Terraform não promete detectar ou corrigir seu drift. Tags externas: `Repository = "alric-corp/alric-containers-image-base-v2"`, `Environment = "DEV"`, `Purpose = "operator"`, `ManagedBy = "Manual"`; sem `Root` Terraform. Os dois fixtures operator do §13.1 permanecem como insumo normativo do chamado/CLI e dos testes independentes, não como declaração de recurso gerido.
 
 O root também tem `data.aws_caller_identity.current`, com a mesma `postcondition` do §3.2.
 
@@ -229,7 +229,7 @@ module.records_bucket.aws_s3_bucket_versioning.this[0]
 | `bootstrap` | `state_bucket` | `{ name = "712107929769-distroless-v2-tfstate", arn = "arn:aws:s3:::712107929769-distroless-v2-tfstate" }` |
 | `dev` | `buckets` | `{ records, conformance, conformance_unversioned }`, os três nomes |
 | `dev` | `repositories` | `{ image_base = { <artefato> = "image-base-<artefato>" }, conformance = "distroless-v2-conformance" }` |
-| `dev` | `roles` | `{ conformance = "arn:aws:iam::712107929769:role/distroless-v2-dev-conformance", operator = "arn:aws:iam::712107929769:role/distroless-v2-dev-operator" }` |
+| `dev` | `roles` | `{ conformance = "arn:aws:iam::712107929769:role/distroless-v2-dev-conformance", operator = "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2" }` |
 
 São os nomes que a composição (CL-09) e o KI-08 (CL-11) usam. `roles.operator` devolve apenas o ARN nominal externo, sem alegar criação, existência ou validação pelo plano. Nenhuma saída é sensível.
 
@@ -244,7 +244,7 @@ São os nomes que a composição (CL-09) e o KI-08 (CL-11) usam. `roles.operator
 | Bucket novo já nasce com `BucketOwnerEnforced`, SSE-S3 e SSE-C bloqueado, e com o bloqueio de acesso público ligado | [F15]: os três primeiros VERIFICADOS (SSE-C bloqueado desde abril de 2026); o bloqueio de acesso público, PROVÁVEL | os quatro controles são declarados mesmo assim, para que plano, testes e read-back tenham valor esperado explícito |
 | A criptografia de um repositório ECR não muda depois de criado | [F33] VERIFICADO | `AES256` desde a criação; mudar exigiria substituir o repositório, o que `prevent_destroy` impede |
 | Uma lifecycle do S3 não usa `DeleteObject` e ignora Deny de política | [F7] VERIFICADO | nenhuma lifecycle no bucket de registros, e a política dele recusa `s3:PutLifecycleConfiguration` (§4.3) |
-| O root da conta sempre pode ler, gravar e apagar a política de um bucket | [F8] VERIFICADO | os Deny protegem contra roles, agentes e outras identidades da conta, não contra o owner: isto não é WORM. Object Lock fica adiado (§11) |
+| O root da conta sempre pode ler, gravar e apagar a política de um bucket | [F8] VERIFICADO | os Deny restringem as roles desta fatia, que não podem mudar a política do bucket. Qualquer principal com `s3:PutBucketPolicy`/`s3:DeleteBucketPolicy`, inclusive administradores, pode retirar esses Deny; o root sempre preserva esse acesso. Isto não é WORM; Object Lock fica adiado (§11) |
 | Sem `s3:ListBucket`, `GetObject` de chave ausente responde 403, não 404 | [F12] VERIFICADO | `s3:ListBucket` nas duas roles (§4.7, §4.8) |
 
 ## 4. Políticas exatas e permissões
@@ -252,10 +252,10 @@ São os nomes que a composição (CL-09) e o KI-08 (CL-11) usam. `roles.operator
 ### 4.1 Regras comuns
 
 - **Conteúdo exato.** Cada documento abaixo é exato no conteúdo: Sids, ordem dos statements, ações, recursos e condições. O Terraform gera os documentos dos recursos geridos com `jsonencode` sobre `locals` montados de nomes literais (§6.5). Os documentos operator são fixtures normativos externos para chamado/CLI e read-back; não são gerados como políticas de recurso IAM no plano. `data "aws_iam_policy_document"` não é usado: com provider simulado, o atributo `json` dele é um texto aleatório ([F21], VERIFICADO).
-- **Listas.** `Action` e `Resource` são sempre listas, na ordem mostrada; `Principal` é `"*"` nas políticas de bucket e `{"AWS": [...]}` nas trusts. Os testes comparam com `jsondecode`, que é sensível à ordem das listas.
+- **Listas.** `Action` e `Resource` são listas nas políticas geridas; a trust OIDC externa usa o escalar `Action` e `Principal.Federated` exatamente como no §4.6. `Principal` é `"*"` nos buckets e `{"AWS": [...]}` na trust da conformance. Os testes dos fixtures comparam a forma publicada com `jsondecode`, sensível à ordem das listas; só a comparação de respostas AWS admite as equivalências abaixo.
 - **Fixtures.** Cada documento também é um arquivo de teste, no caminho indicado em cada bloco, gravado como `json.dumps(documento, indent=2) + "\n"` (ASCII, sem chave repetida). Os blocos abaixo usam outra quebra de linha só para leitura; o conteúdo é o mesmo.
-- **Comparação com a AWS.** O que a AWS devolve, no read-back (§9.3) ou num plano depois do apply (§6.9), é comparado de forma canônica: um escalar vale como lista de um item; a ordem de `Action`, `NotAction`, `Resource`, `NotResource`, dos identificadores em `Principal` e dos valores de cada chave de `Condition` não importa; statements são casados pelo `Sid`.
-- **Tamanhos.** O limite de política de bucket é 20 KB; de políticas inline somadas por role, 10.240 caracteres; de trust, 2.048 por padrão, ajustável até 8.192 ([F27], VERIFICADO). Os tamanhos da referência anterior no Anexo B não são atribuídos aos documentos alterados: a CO-06 mede os documentos finais, inclusive os principais reais da trust externa, e informa os tamanhos no relatório.
+- **Comparação com a AWS.** O que a AWS devolve, no read-back (§9.3) ou num plano depois do apply (§6.9), é comparado de forma canônica: um escalar vale como lista de um item; a ordem de `Action`, `NotAction`, `Resource`, `NotResource`, dos identificadores em `Principal` e dos valores de cada chave de `Condition` não importa; statements são casados pelo `Sid`, que não pode faltar ou se repetir. A canonicalização não descarta campos, operadores, condições ou statements adicionais: qualquer conteúdo extra reprova. Ela alcança `Principal.Federated` assim como `Principal.AWS`.
+- **Tamanhos.** O limite de política de bucket é 20 KB; de políticas inline somadas por role, 10.240 caracteres; de trust, 2.048 por padrão, ajustável até 8.192 ([F27], VERIFICADO). Os tamanhos da referência anterior no Anexo B não são atribuídos aos documentos alterados: a CO-06 mede os documentos finais, inclusive os principais reais da trust conformance e o documento OIDC externo, e informa os tamanhos no relatório.
 - **Ações.** Todo nome de ação foi conferido nos dados do gerador de políticas da AWS ([F35], VERIFICADO); `ecr:ListImageReferrers` não existe como ação IAM, e a API correspondente exige `ecr:BatchGetImage` ([F35], VERIFICADO).
 
 ### 4.2 Bucket de estado `712107929769-distroless-v2-tfstate`
@@ -332,7 +332,7 @@ Fixture: `infra/dev/tests/expected/records-bucket-policy.json`.
 | `DenyRecordWriteWithOtherCondition` | `PutObject` com `If-None-Match` diferente de `*` nesses prefixos | lição L10; [P-5] |
 | `DenyRecordDeletion` | `DeleteObject` e `DeleteObjectVersion` em `v2/*`, para todo principal; `DeleteObjects` exige `s3:DeleteObject` por chave e também é recusado ([F6], VERIFICADO) | D-A5 |
 | `DenyVersioningChange` | `PutBucketVersioning`: o versionamento nunca é suspenso (G2 §8.1, item 9, D8h) | [P-5] |
-| `DenyLifecycleConfiguration` | `PutLifecycleConfiguration`: nenhuma expiração sob `v2/` (D-A5) pode ser criada, nem por outra identidade da conta ([F7], VERIFICADO) | [P-5] |
+| `DenyLifecycleConfiguration` | `PutLifecycleConfiguration`: nenhuma expiração sob `v2/` (D-A5) pode ser criada enquanto o Deny estiver instalado ([F7], VERIFICADO); um administrador com poder de alterar/apagar a política pode retirá-lo (§3.5) | [P-5] |
 
 `v2/*/state/*` é mutável por desenho e **não** está nos dois Deny de escrita condicional (CL-07 §A.2), mas está no Deny de exclusão. Sem Object Lock em DEV (D-A5). Eventos de dados do S3 desligados (D-A5, P-6).
 
@@ -409,7 +409,9 @@ Fixture do bucket nunca versionado: `infra/dev/tests/expected/conformance-unvers
 - Efeito esperado nos prefixos protegidos, a confirmar no KI-08: `PutObject` sem cabeçalho, 403 por Deny explícito; com `*`, a política deixa passar e o S3 decide (200 ou 412); com outro valor, 403; `CreateMultipartUpload` e `CopyObject`, 403. É PROVÁVEL pelas fontes acima e precisa de observação hospedada.
 - `*` num ARN de recurso casa qualquer sequência, inclusive `/` ([F3], VERIFICADO): `v2/*/receipts/*` cobre `v2/DEV/receipts/go1-26/op-promote-r200-a1.json`. Nenhuma chave de estado (`v2/<ENV>/state/<artefato>.json`) contém `/receipts/` ou `/evidence/`; o teste Python prova isso para os 16 artefatos, as 9 unidades e os dois ambientes (§7.3).
 
-### 4.6 Trust das duas roles [D-A7]
+### 4.6 Trusts distintas: conformance gerida e operator externa [D-A7]
+
+**Conformance (Terraform).** A variável `trusted_principal_arns.conformance` fornece os principais IAM reais aprovados pelo owner; nenhum valor padrão. Documento gerido:
 
 ```json
 {
@@ -417,55 +419,80 @@ Fixture do bucket nunca versionado: `infra/dev/tests/expected/conformance-unvers
   "Statement": [
     {
       "Sid": "AssumeByNamedPrincipalsWithSessionName", "Effect": "Allow", "Action": ["sts:AssumeRole"],
-      "Principal": {"AWS": ["<cada ARN aprovado para a role, em ordem crescente>"]},
-      "Condition": {"StringLike": {"sts:RoleSessionName": ["<padrões da role, tabela abaixo>"]}}
-    }
-  ]
-}
-```
-
-| Role | `Principal.AWS` | `sts:RoleSessionName` |
-| --- | --- | --- |
-| `distroless-v2-dev-conformance` | `sort(var.trusted_principal_arns.conformance)` | `["kiro-*"]` |
-| `distroless-v2-dev-operator` (externa) | principais aprovados no chamado/CLI, sem variável Terraform | `["claude-*", "owner-*"]` |
-
-- Principal: só ARNs exatos de usuários ou roles IAM da conta DEV, validados pela variável para conformance (§6.3) e pela revisão do chamado para operator: nenhum curinga, nenhum `:root`, nenhuma outra conta ou partição, nenhuma role do IAM Identity Center (`/aws-reserved/`), nenhuma role desta fundação. Curinga parcial num ARN de principal não existe ([F25], VERIFICADO). O IAM converte o ARN no ID único do principal ao gravar a trust; apagar e recriar o principal quebra a trust ([F25], VERIFICADO), o que falha fechado.
-- Mesma conta: a trust que nomeia o principal basta; o principal não precisa de política própria com `sts:AssumeRole`, respeitados permissions boundary, session policies e qualquer Deny aplicável ([F28], VERIFICADO). O KI-09 registra limites de permissões nos principais (§9.2, I-07).
-- Nome da sessão: `sts:RoleSessionName` existe no contexto de qualquer `AssumeRole` e pode ser exigido na trust ([F26], VERIFICADO). Os padrões seguem a D-A13: a conformidade é do Kiro; o operator é de quem executa a demonstração DEV (Claude) ou do owner. O Kiro fica fora do operator de propósito, para continuar leitor independente do que o operator grava ([P-1]). Sem `role_session_name` no perfil, o botocore usa `botocore-session-<epoch>` ([F26], VERIFICADO no código local), que a trust recusa: falha fechada. O nome é um rótulo de auditoria escolhido pelo chamador, não autentica.
-- O controle efetivo é a lista de principais: um padrão de sessão sem principal correspondente na lista da role não concede nada. Neste lote (AWS-1), nenhuma janela usa o operator, e a recomendação é listar nele só a identidade de operador do owner; a de Claude entra quando a CL-09 e a M3-10 definirem quem executa a demonstração (P-1).
-- Só `sts:AssumeRole`: a trust não concede `sts:TagSession` nem `sts:SetSourceIdentity`.
-- MFA não é exigido ([P-2]).
-
-Os principais reais continuam pendentes do owner (P-1). Os exemplos abaixo não criam autorização ou escolhem uma trust de pipeline/OIDC. Fixtures com principais fictícios do §7.2: `infra/dev/tests/expected/conformance-trust-policy.json` e `infra/dev/tests/expected/operator-trust-policy.json`.
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "AssumeByNamedPrincipalsWithSessionName", "Effect": "Allow", "Principal": {"AWS": ["arn:aws:iam::712107929769:user/test-kiro-agent"]}, "Action": ["sts:AssumeRole"],
+      "Principal": {"AWS": ["<cada ARN aprovado para conformance, em ordem crescente>"]},
       "Condition": {"StringLike": {"sts:RoleSessionName": ["kiro-*"]}}
     }
   ]
 }
 ```
 
+- Somente para a conformance: ARNs exatos de usuários ou roles IAM da conta DEV; nenhum curinga, `:root`, outra conta/partição, IAM Identity Center (`/aws-reserved/`), role gerida da fundação ou a operator externa. A validação do §6.3 exclui explicitamente o novo ARN da operator, além do prefixo `distroless-v2-`.
+- O IAM converte os ARNs IAM confiáveis em IDs únicos; apagar/recriar o principal quebra a trust ([F25]). Na mesma conta a trust direta basta, respeitados boundaries, session policies e Deny ([F28]). O KI-09 confere os principais reais, sem tomar a exceção administrativa do Codex como uma concessão ao Kiro.
+- `sts:RoleSessionName` é exigido só nessa trust, com `kiro-*` ([F26]). O nome é rótulo de auditoria escolhido pelo chamador, não autentica. Sem `role_session_name`, o padrão do botocore é recusado. Só `sts:AssumeRole`; sem `sts:TagSession` ou `sts:SetSourceIdentity`. MFA não é exigido ([P-2]).
+- Fixture fictício da conformance, `infra/dev/tests/expected/conformance-trust-policy.json`; nunca aplicado como principal real:
+
 ```json
 {
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "AssumeByNamedPrincipalsWithSessionName", "Effect": "Allow", "Action": ["sts:AssumeRole"],
-      "Principal": {"AWS": ["arn:aws:iam::712107929769:role/test-claude-agent", "arn:aws:iam::712107929769:user/test-owner-operator"]},
-      "Condition": {"StringLike": {"sts:RoleSessionName": ["claude-*", "owner-*"]}}
+      "Sid": "AssumeByNamedPrincipalsWithSessionName",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "arn:aws:iam::712107929769:user/test-kiro-agent"
+        ]
+      },
+      "Action": [
+        "sts:AssumeRole"
+      ],
+      "Condition": {
+        "StringLike": {
+          "sts:RoleSessionName": [
+            "kiro-*"
+          ]
+        }
+      }
     }
   ]
 }
 ```
 
-### 4.7 Permissões da role `distroless-v2-dev-operator` [D-A4]
+**Operator externa (decisão executada do owner).** `itau-github-repo-factory-distroless-v2` não aceita principal IAM local nem `sts:AssumeRole`. Usa o provedor GitHub OIDC preexistente; a IaC não o cria, adota ou altera. Fixture normativo real, não fictício: `infra/dev/tests/expected/operator-trust-policy.json`:
 
-Única política inline externa `distroless-v2-dev-operator`, criada por chamado/CLI, nunca por Terraform. Fixture normativo: `infra/dev/tests/expected/operator-permission-policy.json`. `Resource` de `ImageBaseRepositories` na ordem de `infra/catalog/artifacts.json`.
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "GitHubActionsV2Branches",
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::712107929769:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:sub": "repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881:ref:refs/heads/*"
+        }
+      }
+    }
+  ]
+}
+```
+
+- O `sub` tem os nomes e os IDs exatos do owner e do repositório. `StringLike` contém somente um `*`, depois de `refs/heads/`, por decisão posterior do owner de permitir qualquer branch. Não há curinga nos IDs, no nome da organização ou no nome do repositório. A audience permanece `StringEquals` `sts.amazonaws.com`.
+- O GET do GitHub registrado pelo Codex confirmou `use_default=true`, `use_immutable_subject=true` e o prefixo `repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881`. A trust usa o formato emitido; não acrescenta o formato legado por fallback. Renomear ou transferir a organização/repositório pode mudar o subject e exige atualização explícita.
+- No formato padrão observado, qualquer job cujo contexto OIDC seja uma branch desse repositório pode solicitar a role, independentemente do nome do arquivo de workflow. Quem pode executar esse código/workflow pode obter as permissões do §4.7. A trust não impõe `job_workflow_ref`, GitHub Environment ou padrão de nome de sessão; não inferir proteção de branch, revisão, janela ou exclusão de escritores a partir dela. PRs, tags e contexts `environment:*` não foram incluídos como subjects. Controles do workflow e a invocação única continuam na CL-09/M2-08/M4-01, antes de uma janela operacional.
+- Os IDs são vinculados pelo `sub`; não adicionar chaves de claims não contratadas à trust para satisfazer um teste. A configuração gravada foi relida pelo Codex, mas nenhum workflow foi criado ou disparado e a assunção real continua não exercitada. A primeira execução e o seu executor dependem da janela da CL-09/M3-10.
+- A decisão do subject e a autorização de credenciais não autorizam novas escritas de dados, workflow, push ou janela. Nenhum acesso IAM local é acrescentado implicitamente para permitir demonstração pela CLI fora do GitHub.
+
+### 4.7 Permissões da role `itau-github-repo-factory-distroless-v2` [D-A4]
+
+Única política inline externa `itau-github-repo-factory-distroless-v2`, criada por chamado/CLI, nunca por Terraform. Fixture normativo: `infra/dev/tests/expected/operator-permission-policy.json`. `Resource` de `ImageBaseRepositories` na ordem de `infra/catalog/artifacts.json`.
 
 ```json
 {
@@ -541,17 +568,22 @@ Política inline `distroless-v2-dev-conformance`. Fixture: `infra/dev/tests/expe
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "ConformanceBuckets", "Effect": "Allow",
+      "Sid": "ConformanceBuckets",
+      "Effect": "Allow",
       "Action": [
         "s3:GetBucketPolicy",
         "s3:GetBucketVersioning",
         "s3:ListBucket",
         "s3:ListBucketVersions"
       ],
-      "Resource": ["arn:aws:s3:::712107929769-distroless-v2-conformance-dev", "arn:aws:s3:::712107929769-distroless-v2-conformance-unversioned-dev"]
+      "Resource": [
+        "arn:aws:s3:::712107929769-distroless-v2-conformance-dev",
+        "arn:aws:s3:::712107929769-distroless-v2-conformance-unversioned-dev"
+      ]
     },
     {
-      "Sid": "ConformanceObjects", "Effect": "Allow",
+      "Sid": "ConformanceObjects",
+      "Effect": "Allow",
       "Action": [
         "s3:DeleteObject",
         "s3:DeleteObjectVersion",
@@ -559,14 +591,14 @@ Política inline `distroless-v2-dev-conformance`. Fixture: `infra/dev/tests/expe
         "s3:GetObjectVersion",
         "s3:PutObject"
       ],
-      "Resource": ["arn:aws:s3:::712107929769-distroless-v2-conformance-dev/runs/*", "arn:aws:s3:::712107929769-distroless-v2-conformance-unversioned-dev/runs/*"]
+      "Resource": [
+        "arn:aws:s3:::712107929769-distroless-v2-conformance-dev/runs/*",
+        "arn:aws:s3:::712107929769-distroless-v2-conformance-unversioned-dev/runs/*"
+      ]
     },
     {
-      "Sid": "RegistryAuthentication", "Effect": "Allow", "Action": ["ecr:GetAuthorizationToken"],
-      "Resource": ["*"]
-    },
-    {
-      "Sid": "ConformanceRepository", "Effect": "Allow",
+      "Sid": "ConformanceRepository",
+      "Effect": "Allow",
       "Action": [
         "ecr:BatchCheckLayerAvailability",
         "ecr:BatchDeleteImage",
@@ -574,21 +606,25 @@ Política inline `distroless-v2-dev-conformance`. Fixture: `infra/dev/tests/expe
         "ecr:CompleteLayerUpload",
         "ecr:DescribeImages",
         "ecr:DescribeRepositories",
-        "ecr:GetDownloadUrlForLayer",
-        "ecr:GetLifecyclePolicy",
-        "ecr:GetLifecyclePolicyPreview",
         "ecr:InitiateLayerUpload",
-        "ecr:ListImages",
         "ecr:PutImage",
-        "ecr:StartLifecyclePolicyPreview",
         "ecr:UploadLayerPart"
       ],
-      "Resource": ["arn:aws:ecr:us-east-1:712107929769:repository/distroless-v2-conformance"]
+      "Resource": [
+        "arn:aws:ecr:us-east-1:712107929769:repository/distroless-v2-conformance"
+      ]
     },
     {
-      "Sid": "AbsentConformanceRepositoryRead", "Effect": "Allow",
-      "Action": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"],
-      "Resource": ["arn:aws:ecr:us-east-1:712107929769:repository/distroless-v2-conformance-absent"]
+      "Sid": "AbsentConformanceRepositoryRead",
+      "Effect": "Allow",
+      "Action": [
+        "ecr:BatchGetImage",
+        "ecr:DescribeImages",
+        "ecr:DescribeRepositories"
+      ],
+      "Resource": [
+        "arn:aws:ecr:us-east-1:712107929769:repository/distroless-v2-conformance-absent"
+      ]
     }
   ]
 }
@@ -597,7 +633,7 @@ Política inline `distroless-v2-dev-conformance`. Fixture: `infra/dev/tests/expe
 - O ARN `distroless-v2-conformance-absent` recebe somente as três leituras explícitas acima: `DescribeImages` e `BatchGetImage` para K-04 da CL-13, e `DescribeRepositories` para confirmar o destino ausente. A IaC nunca cria esse nome; KI-09 confirma ausência antes e depois do apply. Nenhuma escrita, upload, exclusão ou alteração de lifecycle é concedida nele. É o alinhamento G8, para observar `RepositoryNotFoundException` em vez de falta de permissão.
 - Só recursos de conformidade, e objetos só sob `runs/`. Um 403 de permissão ausente (M3-05) tem alvo natural: qualquer chave fora de `runs/`, ou o bucket de registros.
 - Exclusões permitidas: os testes criam marcadores e apagam versões, por exemplo para ler de volta uma versão apagada (pesquisa GET-05).
-- ECR: push, pull e exclusão de imagens de teste, e a prévia de lifecycle (`ecr:StartLifecyclePolicyPreview`, `ecr:GetLifecyclePolicyPreview`, `ecr:GetLifecyclePolicy`) para estudar regras `untagged` e referrers sem aplicar nada nos `image-base-*` (§10). A CL-13 pode pedir ações a mais, por emenda desta CL-10 e novo apply.
+- ECR: envio pela API assinada, leitura e exclusão das imagens de teste do KI-10 (CL-13 §11), sem token do registry. São somente as nove ações acima, mais as três leituras do ARN ausente. Não há `GetAuthorizationToken`, download de camadas, `ListImages` nem operações de estudo/preview de lifecycle nesta fatia. `UpdateImageStorageClass` para K-15 exige emenda e novo apply se o owner autorizar (CL-13 O-3).
 - `s3:ListBucket` e `s3:ListBucketVersions` nos dois buckets, sem condição `s3:prefix`: uma listagem fora de `runs/` responde 200, normalmente vazia, porque só `runs/` recebe escritas. A negação de permissão observável (H-11 da CL-11) é a leitura ou a escrita de objeto fora de `runs/`, e qualquer acesso ao bucket de registros.
 - Sem condição `aws:RequestedRegion`, como no §4.7: uma requisição em outra região recebe o redirecionamento ou o erro de região do S3, nunca um 403 desta política (H-16 da CL-11).
 
@@ -615,12 +651,11 @@ Política inline `distroless-v2-dev-conformance`. Fixture: `infra/dev/tests/expe
 | conformidade: `runs/*/v2/*/receipts/*`, `runs/*/v2/*/evidence/*` | — | `GetObject`, `GetObjectVersion`, `PutObject`, `DeleteObject`, `DeleteObjectVersion` | `PutObject` só com `If-None-Match: *` |
 | conformidade: o resto de `runs/` | — | as mesmas cinco ações, `PutObject` sem condição | TLS |
 | 16 `image-base-*` | `BatchGetImage`, `DescribeImages`, `DescribeRepositories`, `PutImage` | — | — |
-| `distroless-v2-conformance` | — | as 14 ações do §4.8 | — |
+| `distroless-v2-conformance` | — | as nove ações do §4.8 | — |
 | `distroless-v2-conformance-absent` (não criado) | — | `BatchGetImage`, `DescribeImages`, `DescribeRepositories` | — |
-| registry ECR (`*`) | — | `GetAuthorizationToken` | — |
 | IAM, STS, KMS, qualquer outro serviço | — | — | — |
 
-O owner, fora desta matriz, administra a conta. Os Deny das políticas de bucket também valem para ele, exceto ler, gravar e apagar a própria política, que o root sempre pode ([F8], VERIFICADO).
+O owner, fora desta matriz, administra a conta. Os Deny instalados também se aplicam a administradores; porém qualquer identidade com `s3:PutBucketPolicy`/`s3:DeleteBucketPolicy` pode retirá-los, e o root sempre preserva esse acesso ([F8]). A fundação não é WORM e não promete impedir sua alteração por credenciais administrativas, inclusive as usadas na exceção do §5.2. Não se acrescenta uma nova política de blindagem por essa observação.
 
 ## 5. Identidade e sessões [D-A7, D-A12, D-A13]
 
@@ -632,8 +667,8 @@ O owner, fora desta matriz, administra a conta. Os Deny das políticas de bucket
 | 2 | implementar a CO-06 (parte Terraform), com o gate offline do §7.1 | Codex | nenhuma: o gate roda sem credencial | início da CO-06 pelo owner | nenhuma |
 | 3 | revisão independente da CO-06 no SHA exato, com as mutações do §7.5 | Kiro | nenhuma | parte do gate da CO-06 | nenhuma |
 | 4 | gate único e integração da CO-06 (§13.4) | Claude | nenhuma | integrador | nenhuma |
-| 5 | preparar a operator externa (E-9), a identidade de leitura do KI-09 (E-2), as identidades base dos agentes (E-3) e os perfis (§5.3) | owner; agente somente para operator na exceção §5.2 | perfil nomeado do owner | decisão P-1 e preparação delimitada §5.2; perfis permanecem do owner | IAM fora da IaC da V2: precondição externa (§1.4) |
-| 6 | inventário de ambiente limpo (§9.2) | Kiro ou executor da exceção §5.2 expressamente nomeado | identidade declarada (E-2/§5.2), conferida em I-00 | AUT-1 | nenhuma: só leitura |
+| 5 | conferir a operator externa já preparada (E-9); preparar identidade de leitura do KI-09 (E-2), principais conformance (E-3) e perfis | owner; preparo operator pelo Codex já executado na exceção §5.2 | identidades declaradas e conferidas; sem perfil administrativo herdado pelo Kiro | decisões específicas do owner; perfis permanecem do owner | operator fora da IaC; nenhuma nova escrita implicitamente autorizada |
+| 6 | inventário de ambiente limpo (§9.2) | Kiro, com identidade/executor definidos na AUT-1; execução pelo owner é alternativa P-9 | identidade de leitura E-2, conferida em I-00 | AUT-1; consultas preliminares do Codex não substituem o aceite independente | nenhuma: só leitura |
 | 7 | decidir cada achado do inventário e as pendências do §12 que bloqueiam o apply | owner | perfil nomeado do owner, se decidir remover algo | — | só as remoções que o owner decidir, fora da IaC da V2 |
 | 8 | apply do `infra/bootstrap` e migração do estado (§8.3, §8.4) | owner | perfil nomeado do owner (E-1) | AUT-2 | cria o bucket de estado; grava o estado |
 | 9 | plano do `infra/dev`, verificador e revisão do plano (§8.5) | owner e Kiro | owner: perfil nomeado (o plano só lê, além do lock do estado); Kiro: nenhuma, lê o JSON do plano | AUT-3 | só o objeto `.tflock` do estado |
@@ -644,24 +679,27 @@ O owner, fora desta matriz, administra a conta. Os Deny das políticas de bucket
 
 Textos de autorização, prontos para o owner registrar no quadro:
 
-- **AUT-1:** "Autorizo o Kiro a executar, entre `<início>` e `<fim>` (UTC), só os comandos de leitura do §9.2 da CL-10, com o perfil `<perfil de leitura>`, cuja identidade esperada é `<ARN>`; se administrativo, somente a exceção de inventário §5.2. Os principais que pretendo confiar às roles são `<lista por role>`. Nenhuma escrita AWS."
+- **AUT-1:** "Autorizo o Kiro a executar, entre `<início>` e `<fim>` (UTC), só os comandos de leitura do §9.2 da CL-10, com o perfil `<perfil de leitura>`, cuja identidade esperada é `<ARN>`. Os principais que pretendo confiar à conformance são `<lista conformance>`. A operator usa a trust OIDC exata do §4.6. Nenhuma escrita AWS."
 - **AUT-2:** "Aplico eu mesmo o `infra/bootstrap` no SHA `<sha>`, com o meu perfil nomeado `<perfil>`, pelo procedimento do §8.3 e §8.4 da CL-10."
 - **AUT-3:** "Aplico eu mesmo o `infra/dev` no SHA `<sha>`, com o meu perfil nomeado, com `trusted_principal_arns` igual a `<valores>`, pelo §8.5 da CL-10, depois da revisão do plano pelo Kiro."
 - **AUT-4:** "Autorizo o Kiro a executar, entre `<início>` e `<fim>` (UTC), só os comandos de leitura do §9.3 da CL-10, com o perfil `<perfil de leitura>`. Nenhuma escrita AWS."
 
-A exceção do §5.2 vale somente nos seus limites expressos. Até a autorização específica de cada etapa, continuam proibidos apply e escrita de dados AWS pelos agentes. AUT-3 informa somente os principais conformance em `trusted_principal_arns`; os documentos operator aprovados e seu read-back são anexos separados, sem recurso Terraform.
+A exceção do §5.2 vale somente nos seus limites expressos. Continuam proibidos apply e qualquer escrita AWS (dados, IAM ou configuração) pelos agentes, salvo as ações específicas expressamente autorizadas pelo owner; a autorização de credenciais não é autorização operacional geral. AUT-3 informa somente os principais conformance em `trusted_principal_arns`; os documentos operator aprovados e seu read-back são anexos separados, sem recurso Terraform.
 
-### 5.2 Owner
+### 5.2 Owner e exceção delimitada de credenciais
 
-- Aplica com o próprio perfil nomeado, nunca `default` nem um perfil que assuma role da V2. **Exceção expressa do owner em 2026-10-23:** o Codex pode usar suas credenciais locais administrativas para inventário de leitura e preparação da operator externa por chamado/CLI, passando explicitamente o perfil e conferindo a identidade. Nesta preparação foi selecionado explicitamente `default`, cuja consulta STS confirmou a conta `712107929769`; não é um fallback nem um perfil permitido à aplicação, ao apply ou aos runners hospedados. Isso não autoriza Terraform apply, testes de escrita S3/ECR, exclusões, mudanças em outras roles ou uso geral de administrador. Toda nova sessão registra o perfil e o ARN esperado antes das demais chamadas; o perfil observado não escolhe o principal da trust. A trust continua pendente de P-1: não se cria a role com principal curinga para contornar essa pendência.
-- O Terraform não tem perfil no código: cada comando do owner roda com `AWS_PROFILE` igual ao perfil nomeado, num ambiente limpo (`env -i`, §8.2), que descarta as variáveis que mudariam credenciais, endpoints ou argumentos.
-- `allowed_account_ids = ["712107929769"]` no provider e no backend, e a `postcondition` sobre `aws_caller_identity`, recusam qualquer outra conta ([F19], [F22], VERIFICADO; a `postcondition` testada no §7.2).
+- O owner aplica com seu próprio perfil nomeado, nunca `default` nem uma role da V2. A regra geral continua: agentes não usam o perfil de apply do owner. O Terraform não guarda perfil/credencial; seus comandos usam o ambiente limpo do §8.2, e as guardas de conta/backend permanecem.
+- **Exceção expressa do owner ao Codex.** O uso das credenciais administrativas locais, passado explicitamente como `--profile default`, foi autorizado para inventário/preparo IAM no escopo desta solução. STS confirmou a conta `712107929769` e o ARN `arn:aws:iam::712107929769:user/Tomas-Instructor`. Essa autorização de credenciais persiste nos seus limites; não é herdada pelo Kiro, não define automaticamente o executor/identidade da AUT-1/AUT-4 e não transforma consultas preliminares do implementador em revisão independente do KI-09.
+- A exceção não autoriza Terraform plan/apply real pelos agentes, hosted tests, promoção, HOM, mudanças em outras roles ou configuração geral da conta, nem alteração de `~/.aws/`. Operações IAM só abrangem as ações específicas que o owner autorizou para a operator: criação e inline, troca do nome com remoção da role anterior e atualizações de trust. Não há autorização automática para a próxima operação apenas porque a credencial permite executá-la.
+- `allowed_account_ids = ["712107929769"]` no provider/backend e a postcondition de `aws_caller_identity` recusam outra conta. Toda sessão registra perfil, conta e ARN antes das demais chamadas. Nenhuma autorização é obtida de rótulo de sessão, nome de perfil ou condição da própria trust.
 
-### 5.2.1 Preparação manual da operator
+### 5.2.1 Preparo manual da operator: estado executado e regra para mudanças
 
-Antes de qualquer mutação IAM, o owner confirma o principal exato e a modalidade de trust (identidade IAM local, pipeline OIDC ou ambas). A trust separada usa apenas os principais e condições aprovados; o exemplo fictício `test-*` do fixture nunca é aplicado. Se a modalidade OIDC for escolhida, o integrador registra provedor, audiência e subject exatos antes da criação; não se presume wildcard, workflow ou branch.
+O owner escolheu o GitHub Actions da V2, sem principal IAM local, e posteriormente definiu o nome `itau-github-repo-factory-distroless-v2` e somente a branch como variável. A configuração atual é a do §4.6, já relida por operações públicas do IAM; provider/audience/IDs e ausência de assunção real foram registrados na área própria do Codex. A role anterior `distroless-v2-dev-operator` e sua inline foram removidas na troca autorizada. Não recriá-las nem adotar a operator no Terraform.
 
-O executor confere `GetCallerIdentity` e `GetRole` do nome exato. Role preexistente inesperada interrompe o preparo, sem substituir trust ou policies. Com ausência confirmada e trust aprovada, o procedimento externo chama `CreateRole` para `distroless-v2-dev-operator`, `Path=/`, `MaxSessionDuration=3600`, sem boundary e com as tags externas do §3.3, seguido de `PutRolePolicy` com nome `distroless-v2-dev-operator` e conteúdo exato do §4.7. Não chama `AttachRolePolicy`, não acrescenta `PassRole` e não cria recursos S3/ECR. Confere depois trust, duração, única inline e zero managed policies com as operações públicas do read-back. Uma role criada cuja inline não tenha sido instalada/confirmada é preparo incompleto; a falha é reportada sem apagar ou compensar automaticamente. A trust não é parte da única policy inline de permissões.
+O preparo externo usa `CreateRole` (`Path=/`, `MaxSessionDuration=3600`, sem boundary, tags do §3.3) e `PutRolePolicy` com o nome da role e conteúdo §4.7, sem managed policies ou `PassRole`. Mudanças e troca de nome foram ações explícitas do owner, não compensação automática de falha. Qualquer mudança futura na trust, permissões ou identidade segue decisão explícita e nova leitura; role preexistente inesperada interrompe o preparo. Uma criação sem inline confirmada é preparo incompleto, sem apagar ou compensar automaticamente. A trust é documento separado da única policy inline de permissões.
+
+Esta CL registra os fatos autorizados e não repete suas operações AWS. O inventário/read-back independente continua necessário antes do apply. A autorização de usar credenciais locais não libera fluxo local de `AssumeRole` para a operator: ela aceita exclusivamente `AssumeRoleWithWebIdentity` no contexto GitHub contratado.
 
 ### 5.3 Perfis dos agentes
 
@@ -676,8 +714,8 @@ duration_seconds = 3600
 region = us-east-1
 ```
 
-- `role_session_name` e `duration_seconds` são chaves de perfil de assume role lidas pelo botocore ([F26], VERIFICADO no código local); um perfil sem `role_session_name` é recusado pela trust (§4.6).
-- Convenção do nome da sessão: `<frente>-<tarefa>` em minúsculas, com sufixo opcional, por exemplo `kiro-ki08`, `kiro-ki08-20261024`, `claude-m306`, `owner-m306`. A trust impõe só o prefixo da frente; o resto é convenção registrada no relatório.
+- `role_session_name` e `duration_seconds` são chaves de perfil de assume role lidas pelo botocore ([F26], VERIFICADO no código local); um perfil conformance sem `role_session_name` é recusado pela trust (§4.6). A operator é web identity e segue o perfil nomeado do job definido na CL-09, nunca `source_profile` com IAM local.
+- Convenção do nome da sessão: `<frente>-<tarefa>` em minúsculas, com sufixo opcional, por exemplo `kiro-ki08`, `kiro-ki08-20261024`, `claude-m306`, `owner-m306`. A trust conformance impõe só `kiro-*`; a operator não impõe nome de sessão. Seu workflow registra um nome rastreável por execução conforme a CL-09; o nome não concede autoridade nem exclusão de escritores.
 - O perfil de leitura do KI-09 (E-2) não assume nenhuma role desta fundação.
 
 ### 5.4 Conferência de identidade no início de cada sessão
@@ -688,10 +726,10 @@ aws sts get-caller-identity --profile "$PROFILE" --output json --no-cli-pager
 
 | Perfil | `Account` | `Arn` esperado |
 | --- | --- | --- |
-| owner | `712107929769` | o ARN do próprio owner, que não é `assumed-role/distroless-v2-*` |
+| owner | `712107929769` | o ARN declarado pelo owner, diferente das roles V2 conformance e operator |
 | leitura do KI-09 | `712107929769` | o ARN de leitura declarado pelo owner na AUT-1 |
 | conformidade | `712107929769` | `arn:aws:sts::712107929769:assumed-role/distroless-v2-dev-conformance/<nome da sessão do perfil>` |
-| operator | `712107929769` | `arn:aws:sts::712107929769:assumed-role/distroless-v2-dev-operator/<nome da sessão do perfil>` |
+| operator (job GitHub) | `712107929769` | `arn:aws:sts::712107929769:assumed-role/itau-github-repo-factory-distroless-v2/<nome da sessão do workflow>`; nenhuma assunção IAM local |
 
 `GetCallerIdentity` não precisa de permissão e funciona até sob Deny explícito ([F29], VERIFICADO). Qualquer divergência de conta ou ARN encerra a sessão sem outra chamada.
 
@@ -703,7 +741,7 @@ Na primeira janela do KI-08, antes de qualquer teste, e com o IAM já propagado 
 | --- | --- | --- |
 | T-1 positivo | `aws sts get-caller-identity --profile distroless-v2-dev-conformance-kiro --output json --no-cli-pager` | `Arn` igual a `arn:aws:sts::712107929769:assumed-role/distroless-v2-dev-conformance/kiro-ki08` |
 | T-2 nome de sessão recusado | `aws sts assume-role --role-arn arn:aws:iam::712107929769:role/distroless-v2-dev-conformance --role-session-name claude-ki08 --duration-seconds 900 --profile <perfil base do Kiro> --query AssumedRoleUser.Arn --output text --no-cli-pager` | saída 254, `AccessDenied` |
-| T-3 role de outra frente | o mesmo comando com `--role-arn arn:aws:iam::712107929769:role/distroless-v2-dev-operator --role-session-name kiro-ki08`, se o principal do Kiro não estiver na trust externa operator aprovada no chamado | saída 254, `AccessDenied` |
+| T-3 operator não aceita IAM local | o comando de T-2 com `--role-arn arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2 --role-session-name kiro-ki08` | saída 254, `AccessDenied`: a trust operator não admite `sts:AssumeRole`, independentemente do principal IAM ou nome de sessão |
 | T-4 duração acima do máximo | o comando de T-2 com `--role-session-name kiro-ki08 --duration-seconds 7200` | saída 254: a requisição falha ([F32], VERIFICADO); o código exato é NÃO VERIFICADO (PROVÁVEL `ValidationError`) |
 
 `--query AssumedRoleUser.Arn` garante que nenhuma credencial seja impressa, mesmo se um caso negativo tiver sucesso inesperado. Códigos de saída da CLI: 254 é erro devolvido pelo serviço, 255 é falha geral ([F40], VERIFICADO).
@@ -858,15 +896,15 @@ variable "trusted_principal_arns" {
   validation {
     condition = alltrue([
       for arn in var.trusted_principal_arns.conformance :
-      !strcontains(arn, "/aws-reserved/") && !startswith(arn, "arn:aws:iam::712107929769:role/distroless-v2-")
+      !strcontains(arn, "/aws-reserved/") && !startswith(arn, "arn:aws:iam::712107929769:role/distroless-v2-") && arn != "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
     ])
-    error_message = "IAM Identity Center roles and the roles of this foundation cannot be trusted principals (CL-10 section 12)."
+    error_message = "IAM Identity Center roles, the managed foundation roles and the external operator cannot be trusted principals (CL-10 section 12)."
   }
 }
 ```
 
 - Sem valor padrão: o owner informa por arquivo fora do repositório (`-var-file`, §8.5). É a única variável dos dois roots.
-- O objeto obrigatório configura somente conformance. Os principais operator pertencem ao chamado/CLI externo, não a variáveis, recursos ou leitura IAM no Terraform. O ARN operator é literal nominal e a sua existência é comprovada pelo KI-09, não pelo plano.
+- O objeto obrigatório configura somente conformance. A identidade operator está fixada no documento OIDC externo, não em variáveis, recursos ou leitura IAM no Terraform. O ARN operator é literal nominal e a sua existência é comprovada pelo KI-09, não pelo plano.
 
 ### 6.4 Módulos
 
@@ -910,7 +948,7 @@ As saídas `settings` existem para os testes: as asserções de um `run` só alc
 
 ### 6.5 Root `dev`: locais e chamadas
 
-- `locals.tf` define: `account_id = "712107929769"`, `region = "us-east-1"`, `artifacts = jsondecode(file("${path.module}/../catalog/artifacts.json"))`, os nomes da D-A4 e o nome reservado ausente do G8, os ARNs do §3.1, `image_base_repository_arns` (na ordem de `local.artifacts`), `session_name_patterns = { conformance = ["kiro-*"], operator = ["claude-*", "owner-*"] }`, as tags base e os documentos dos recursos geridos do §4 como objetos HCL; a política e a trust operator são fixtures normativos externos, sem vínculo a recurso IAM. Os statements repetidos (TLS, Deny condicionais, `DenyVersioningChange`) podem ser montados uma vez e reutilizados, desde que o documento final seja o do §4.
+- `locals.tf` define: `account_id = "712107929769"`, `region = "us-east-1"`, `artifacts = jsondecode(file("${path.module}/../catalog/artifacts.json"))`, os nomes da D-A4 e o nome reservado ausente do G8, os ARNs do §3.1, `image_base_repository_arns` (na ordem de `local.artifacts`), `session_name_patterns = { conformance = ["kiro-*"] }`, as tags base e os documentos dos recursos geridos do §4 como objetos HCL; a política e a trust operator são fixtures normativos externos, sem vínculo a recurso IAM. Os statements repetidos (TLS, Deny condicionais, `DenyVersioningChange`) podem ser montados uma vez e reutilizados, desde que o documento final seja o do §4.
 - `main.tf` tem `data "aws_caller_identity" "current"` com uma `postcondition` no bloco `lifecycle` (`condition = self.account_id == local.account_id`; `error_message = "The credentials do not belong to the DEV account 712107929769."`) e as seis chamadas de módulo do §3.3, com `policy = jsonencode(...)`, `assume_role_policy = jsonencode(...)`, `permission_policy = jsonencode(...)` e `lifecycle_policy = file("${path.module}/policies/<arquivo>.json")`.
 - O `infra/bootstrap/main.tf` segue a mesma forma: os locais do bucket de estado, a mesma `postcondition` e `module "state_bucket"` com `versioning = "Enabled"` e `lifecycle_profile = "NONE"`.
 
@@ -996,7 +1034,7 @@ Uso: `python3 -I -B infra/tools/verify_plan.py --root {bootstrap,dev} --plan-jso
 
 ## 7. Testes offline
 
-Os testes e contagens abaixo são requisitos da entrega futura. Evidência histórica do Anexo B não equivale a execução desta versão alinhada. Os 2 e 17 runs podem ser preservados com IAM gerido só na conformance; o autor informa a contagem real e qualquer teste adicional.
+Os testes e contagens abaixo são requisitos da entrega futura. Evidência histórica do Anexo B não equivale a execução desta versão alinhada. Os 2 runs de bootstrap e os 17 runs originais de DEV permanecem; o TF-I10 acrescenta um run obrigatório para a exclusão nominal da operator externa. O autor informa a contagem real e qualquer teste adicional.
 
 ### 7.1 Gate offline
 
@@ -1023,7 +1061,7 @@ Regras de todo `*.tftest.hcl`:
 
 - O primeiro bloco é `mock_provider "aws"` com `mock_data "aws_caller_identity" { defaults = { account_id = "712107929769" } }`. Nenhum bloco `provider`, nenhum `command = apply`; todo `run` declara `command = plan`. Sem isso, um `terraform test` com credenciais criaria infraestrutura real ([F21], VERIFICADO): é a razão do teste PY-06.
 - Asserções só sobre valores configurados: nomes, `tags` (nunca `tags_all`), documentos de política com `jsondecode(...) == jsondecode(file(...))`, e as saídas `settings` dos módulos (§6.4). Atributos computados (ARNs, `repository_url`) são desconhecidos no plano simulado ([F21], VERIFICADO).
-- Principais de teste, fictícios, no bloco `variables` dos testes do `dev`: `conformance = ["arn:aws:iam::712107929769:user/test-kiro-agent"]`. O fixture operator externo usa, só para testar sua estrutura normativa, `arn:aws:iam::712107929769:user/test-owner-operator` e `arn:aws:iam::712107929769:role/test-claude-agent`. Não são variável ou recurso Terraform. Os fixtures das trusts trazem os principais ordenados.
+- Principais de teste, fictícios, no bloco `variables` dos testes do `dev`: `conformance = ["arn:aws:iam::712107929769:user/test-kiro-agent"]`. O fixture operator é o documento OIDC real exato do §4.6, sem principais IAM fictícios; não é variável ou recurso Terraform. A lista IAM da conformance é ordenada.
 
 | ID | Arquivo e run | Asserções |
 | --- | --- | --- |
@@ -1035,12 +1073,13 @@ Regras de todo `*.tftest.hcl`:
 | TF-E1 | `dev/tests/ecr.tftest.hcl`, `repositories_match_the_contract` | 16 instâncias, chaves iguais a `artifacts.json`; nomes `image-base-<artefato>` e `distroless-v2-conformance`; nos 17: `IMMUTABLE_WITH_EXCLUSION`, exatamente `[{filter = "stable", filter_type = "WILDCARD"}]`, `["AES256"]`, `scan_on_push`, `force_delete = false`, lifecycle no próprio repositório; lifecycle dos `image-base-*` igual a `ecr-lifecycle-image-base.json` e a do de conformidade igual a `ecr-lifecycle-conformance.json`; nenhuma regra `untagged` ou `any` nos `image-base-*`; tags com `Artifact` |
 | TF-E2 | idem, `repository_module_refuses_an_invalid_name` | `name = "Image_Base"`; `expect_failures = [var.name]` |
 | TF-I1 | `dev/tests/iam.tftest.hcl`, `roles_match_the_contract` | conformance gerida com nome da D-A4, `max_session_duration = 3600`, sem `permissions_boundary`, `path = "/"`; política inline com o nome da role, `policy_names` exclusivo igual a ela e `policy_arns` exclusivo vazio; trust e permissões conformance iguais aos fixtures, incluindo leituras do nome ausente; nenhuma ação com `*` nem `ecr:ListImageReferrers`. Operator externa é verificada por PY-15 a PY-18, sem recurso ou chamada de módulo |
-| TF-I2 a TF-I9 | idem, `refuses_a_wildcard_principal`, `refuses_the_account_root`, `refuses_another_account`, `refuses_an_empty_list`, `refuses_a_repeated_principal`, `refuses_an_identity_center_role`, `refuses_a_role_of_this_foundation`, `refuses_another_partition` | cada um com um valor de `trusted_principal_arns` que a validação do §6.3 recusa (`user/*`, `:root`, conta `248908662184`, lista vazia, ARN repetido, `role/aws-reserved/sso.amazonaws.com/...`, `role/distroless-v2-dev-operator`, partição `aws-us-gov`); `expect_failures = [var.trusted_principal_arns]` |
+| TF-I2 a TF-I9 | idem, `refuses_a_wildcard_principal`, `refuses_the_account_root`, `refuses_another_account`, `refuses_an_empty_list`, `refuses_a_repeated_principal`, `refuses_an_identity_center_role`, `refuses_a_role_of_this_foundation`, `refuses_another_partition` | cada um com valor de `trusted_principal_arns.conformance` recusado pelo §6.3 (`user/*`, `:root`, conta `248908662184`, lista vazia, ARN repetido, `/aws-reserved/`, `arn:aws:iam::712107929769:role/distroless-v2-dev-conformance`, partição `aws-us-gov`); `expect_failures = [var.trusted_principal_arns]` |
+| TF-I10 | idem, `refuses_the_external_operator` | `trusted_principal_arns.conformance = ["arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"]`; `expect_failures = [var.trusted_principal_arns]`. Caso separado e obrigatório: o nome escolhido pelo owner não casa com o prefixo `distroless-v2-`, e sua recusa não pode ser demonstrada apenas por uma lista que contenha também outro ARN inválido |
 | TF-G1 | `dev/tests/guards.tftest.hcl`, `accepts_the_dev_account` | a identidade simulada é a conta DEV |
 | TF-G2 | idem, `refuses_the_hom_account` | como o TF-B2, no `dev` |
 | TF-G3 | idem, `outputs_name_the_resources` | as saídas do §3.4: três buckets, 16 repositórios mais o de conformidade, e o ARN gerido conformance e ARN nominal externo operator |
 
-Total: 2 runs no `bootstrap` e 17 no `dev`. A CO-06 pode acrescentar runs; não pode remover nem enfraquecer estes.
+Total mínimo: 2 runs no `bootstrap` e 18 no `dev` (17 preservados, mais TF-I10). A CO-06 pode acrescentar runs; não pode remover nem enfraquecer estes.
 
 ### 7.3 Teste Python `tests/unit/catalog/test_infra_parity.py`
 
@@ -1058,14 +1097,14 @@ Um módulo só, sob `tests/unit/catalog/` (o `__init__.py` já existe). Só bibl
 | PY-08 | idem | os dois `versions.tf` dos roots têm `required_version = ">= 1.11.0, < 2.0.0"`, `hashicorp/aws` e `version = "6.70.0"`; os dois locks têm `6.70.0` e os dois `h1:` do §6.7 |
 | PY-09 | idem | os módulos `s3-bucket` e `ecr-repository` têm exatamente um `prevent_destroy = true` e nenhum `false` |
 | PY-10 | idem | `infra/.gitignore` cobre `.terraform/`, `*.tfstate`, `*.tfstate.*`, `*.tfplan`, `*.tfplan.json`, `*_override.tf`, `*_override.tf.json`, `*.tfvars` e `*.tfvars.json` |
-| PY-11 | idem | nenhum arquivo de `infra/` contém identificador da V1: `1360616627`, `alric-containers-image-base-tfstate`, `image-base-releases`, `distroless-sbom-analytics`, `alric-distroless-sbom`, `itau-github-repo`, `alric-image-base-factory`, `alric-github-repo`, `github-actions-pipeline`, `AlricDev`, `factory-distroless-v1` |
+| PY-11 | idem | nenhum arquivo de `infra/` contém identificador da V1: `1360616627`, `alric-containers-image-base-tfstate`, `image-base-releases`, `distroless-sbom-analytics`, `alric-distroless-sbom`, `itau-github-repo-factory-distroless-v1`, `alric-image-base-factory`, `alric-github-repo`, `github-actions-pipeline`, `AlricDev`, `factory-distroless-v1` |
 | PY-12 | `PolicyDocumentTests` | as quatro políticas de bucket só têm `Deny` com `Principal: "*"`, versão `2012-10-17`, e começam por `DenyInsecureTransport` com `{"Bool": {"aws:SecureTransport": "false"}}` |
 | PY-13 | idem | nos três buckets do `dev`, os dois Deny de escrita condicional têm as condições do §4.5 e os mesmos `Resource`, que cobrem toda chave de recibo e de evidência e nenhuma chave de estado, para os dois ambientes, as 9 unidades e os 16 artefatos; nos de conformidade, sob dois prefixos `runs/<id>/` de exemplo. O teste reproduz a semântica do `*` do IAM, que abrange `/` ([F3]) |
 | PY-14 | idem | `DenyRecordDeletion` cobre toda chave lógica sob `v2/`; `DenyLifecycleConfiguration` e `DenyVersioningChange` com as ações exatas |
-| PY-15 | idem | as duas políticas inline têm exatamente os Sids, ações e recursos do §4.7 e do §4.8, só `Allow`, sem `Principal` nem `ecr:ListImageReferrers`. Operator: quatro ações ECR, zero Delete/IAM/STS/KMS/GetAuthorizationToken, PUT somente nos três prefixos DEV, leitura `v2/*`. Conformance: sem escrita no ARN ausente. Comparar os fixtures a expectativas literais independentes; não gerar o esperado do mesmo fixture ou local HCL sob teste |
+| PY-15 | idem | as duas políticas inline têm exatamente os Sids, ações e recursos do §4.7 e do §4.8, só `Allow`, sem `Principal` nem `ecr:ListImageReferrers`. Operator: quatro ações ECR, zero Delete/IAM/STS/KMS/GetAuthorizationToken, PUT somente nos três prefixos DEV, leitura `v2/*`. Conformance: exatamente quatro Sids e as nove ações ECR do repositório existente, três leituras no ARN ausente, sem token registry, download de camadas, listagem ou preview de lifecycle; nenhuma escrita no ARN ausente. Comparar os fixtures a expectativas literais independentes; não gerar o esperado do mesmo fixture ou local HCL sob teste |
 | PY-16 | idem | o `RecordsWrite` do operator cobre toda chave DEV que os adapters gravam e nenhuma HOM ou fora dos três espaços (por exemplo `v2/DEV/other/x.json`, `state/go1-26.json`, `releases/r1-a1/manifest.json`); o `RecordsRead` cobre todas |
 | PY-17 | idem | `ImageBaseRepositories` lista os 16 ARNs na ordem de `catalog_artifacts()` |
-| PY-18 | idem | cada trust normativa tem só `sts:AssumeRole`, padrões do §4.6, principais ordenados da conta DEV sem `*`; a operator externa é fixture para chamado, não recurso. A expectativa estrutural é independente do fixture |
+| PY-18 | idem | conformance: só `sts:AssumeRole`, `kiro-*` e principais IAM ordenados da conta DEV, com as exclusões do §6.3. Operator externa: documento OIDC exato do §4.6, um único statement, `Principal.Federated`, `sts:AssumeRoleWithWebIdentity`, `StringEquals` somente aud e `StringLike` somente sub, IDs/nomes exatos e exatamente um `*` no final `refs/heads/*`; sem `?`, `...IfExists`, operadores `ForAnyValue:`/`ForAllValues:`, statement ou condição adicional. Esperado literal e independente do fixture; não admitir IAM local, formato legado, outra branch pattern, IDs variáveis ou subject ausente |
 | PY-19 | `EcrLifecycleTests` | as duas lifecycles respeitam as regras documentadas do ECR: prioridades únicas e crescentes, ação `expire`, `countNumber` inteiro positivo, `tagPatternList` xor `tagPrefixList` em regra `tagged`, no máximo 4 curingas por padrão, `countUnit` só com `sinceImagePushed`, regra `any` só na maior prioridade ([F36]) |
 | PY-20 | idem | `image-base`: a regra 1 é exatamente a proteção de `stable` (§10.4) e a 2 é `tagged` com `imageCountMoreThan` |
 | PY-21 | idem | o padrão da regra 2 casa as build tags reais (`str(BuildTag.parse(...))`, por exemplo `231026-1405-r18765432101-a1` e `010126-0000-r1-a12`) e não casa `stable`, `sha256-<64 hex>`, `sha256-<64 hex>.sig`, `sha256-<64 hex>.att` nem `latest` ([F51]) |
@@ -1099,7 +1138,7 @@ Cada mutação é um defeito deliberado, aplicado a uma cópia da entrega; o gat
 | M04 | `image_tag_mutability = "MUTABLE"` | TF-E1 |
 | M05 | filtro de exclusão `stable*` | TF-E1 |
 | M06 | `max_session_duration = 7200` | TF-I1 |
-| M07 | fixture normativo da trust operator aceita `kiro-*` | PY-18 |
+| M07 | fixture operator com `Principal.AWS`/`sts:AssumeRole`, subject ausente/legado, ID variável (`@*`) ou curinga fora de `refs/heads/*` (variantes do mesmo ID) | PY-18 |
 | M08 | inline normativa operator com `ecr:BatchDeleteImage` | PY-15 |
 | M09 | validação dos principais reduzida a `^arn:` | TF-I2 |
 | M10 | bucket nunca versionado com versionamento `Enabled` | TF-S1 |
@@ -1262,7 +1301,7 @@ owner terraform -chdir="$D" plan -input=false -var-file="$VARS" -detailed-exitco
 
 ### 9.1 Regras das sessões do Kiro
 
-- Só comandos de leitura (`Get*`, `List*`, `Describe*`, `HeadBucket`), exatamente os deste capítulo, com a identidade de leitura (E-2), dentro da AUT-1 ou AUT-4. A exceção administrativa §5.2, quando expressamente identificada, vale apenas para inventário/preparo IAM; não é estendida à AUT-4 sem autorização específica. Nenhuma escrita, nenhum `assume-role` além do previsto no §5.5, nenhuma leitura de objeto de dados nem do estado do Terraform.
+- Só comandos de leitura (`Get*`, `List*`, `Describe*`, `HeadBucket`), exatamente os deste capítulo, com a identidade de leitura (E-2), dentro da AUT-1 ou AUT-4. A exceção de credenciais concedida ao Codex não se transfere às sessões do Kiro ou ao aceite independente; executor e identidade da AUT-1/AUT-4 continuam definidos pelo owner. Nenhum `GO` resulta das consultas preliminares do Codex. Nenhuma escrita, nenhum `assume-role` além do previsto no §5.5, nenhuma leitura de objeto de dados nem do estado do Terraform.
 - Toda sessão começa pelo I-00 (ou R-00). Conta ou ARN divergente encerra a sessão sem outra chamada.
 - `401`/`403` nunca é ausência: só 404 com o código esperado, ou a exceção de "não encontrado" de cada serviço, prova ausência. Um `AccessDenied` é achado, nunca GO.
 - Saída 254 da CLI é erro devolvido pelo serviço; 252, comando inválido; 253, configuração ou credencial inválida; 255, erro genérico ([F40], VERIFICADO). Só a 254 com o código esperado conta como resultado; as outras invalidam a verificação, que é repetida uma vez e, se falhar de novo, registrada como `NOT_PROVEN`.
@@ -1288,7 +1327,7 @@ V2_REPOS=(image-base-dotnet10 image-base-dotnet10-dev image-base-go1-25 image-ba
           image-base-nodejs24 image-base-nodejs24-dev image-base-python3-13 image-base-python3-14
           distroless-v2-conformance)
 ABSENT_REPO=distroless-v2-conformance-absent
-V2_ROLES=(distroless-v2-dev-conformance distroless-v2-dev-operator)
+V2_ROLES=(distroless-v2-dev-conformance itau-github-repo-factory-distroless-v2)
 V1_ROLES=(alric-image-base-factory-dev itau-github-repo-factory-distroless-v1
           alric-github-repo-1360616627-infra-plan alric-github-repo-1360616627-infra-apply
           alric-github-repo-1360616627 github-actions-pipeline)
@@ -1310,10 +1349,10 @@ for B in "${V1_BUCKETS_USE1[@]}"; do run "I-02-$B" s3api head-bucket --bucket "$
 run I-02-v1-tfstate s3api head-bucket --bucket 712107929769-alric-containers-image-base-tfstate --region us-east-2
 run I-03 ecr describe-repositories --query "repositories[].repositoryName"
 for R in distroless-v2-dev-conformance "${V1_ROLES[@]}"; do run "I-04-$R" iam get-role --role-name "$R" --query "Role.Arn"; done
-run I-04-operator-role iam get-role --role-name distroless-v2-dev-operator
-run I-04-operator-inline iam list-role-policies --role-name distroless-v2-dev-operator
-run I-04-operator-policy iam get-role-policy --role-name distroless-v2-dev-operator --policy-name distroless-v2-dev-operator
-run I-04-operator-attached iam list-attached-role-policies --role-name distroless-v2-dev-operator
+run I-04-operator-role iam get-role --role-name itau-github-repo-factory-distroless-v2
+run I-04-operator-inline iam list-role-policies --role-name itau-github-repo-factory-distroless-v2
+run I-04-operator-policy iam get-role-policy --role-name itau-github-repo-factory-distroless-v2 --policy-name itau-github-repo-factory-distroless-v2
+run I-04-operator-attached iam list-attached-role-policies --role-name itau-github-repo-factory-distroless-v2
 run I-03-absent ecr describe-repositories --repository-names "$ABSENT_REPO"
 run I-04-v1-policy iam get-policy --policy-arn arn:aws:iam::712107929769:policy/alric-github-repo-1360616627-ecr
 run I-04-list iam list-roles --query "Roles[].RoleName"
@@ -1351,11 +1390,11 @@ run I-10-athena athena get-work-group --work-group sbom_analytics
 | I-01 | os 4 nomes de bucket da V2 | `rc=254` e `(404)` em cada um ([F42]: erro sem corpo vira código `404`) | `403` (nome de outra conta ou sem acesso) ou `rc=0` (já existe): nunca adotado ([F16], [F54]) |
 | I-02 | buckets da V1 e lista da conta | `list-buckets` sem nenhum nome da V2 nem da V1; `rc=254` com `(404)` nos quatro nomes da V1 | bucket da V1 vivo na conta (D-A1 o presume destruído); um `403` num nome da V1 é registrado como nome tomado por terceiro, sem bloquear |
 | I-03 | repositórios ECR em `us-east-1` | nenhum dos 17 nomes da V2; os demais, registrados | qualquer `image-base-*` ou `distroless-v2-conformance`: os nomes da V1 eram os mesmos e nunca são adotados |
-| I-04 | roles por nome e política da V1 | conformance: `rc=254` e `NoSuchEntity`; também nas 6 roles da V1 e na política `alric-github-repo-1360616627-ecr`. Operator externa: presente, ARN nominal exato, trust aprovada P-1, path `/`, duração 3600, sem boundary, uma inline de nome `distroless-v2-dev-operator` com conteúdo §4.7, zero managed policies, tags externas §3.3. Lista completa registrada | conformance/V1 presente; operator ausente, trust não aprovada ou divergência em qualquer condição externa |
+| I-04 | roles por nome e política da V1 | conformance: `rc=254` e `NoSuchEntity`; também nas 6 roles da V1 e na política `alric-github-repo-1360616627-ecr`. Operator externa: presente, ARN nominal exato, trust aprovada P-1, path `/`, duração 3600, sem boundary, uma inline de nome `itau-github-repo-factory-distroless-v2` com conteúdo §4.7, zero managed policies, tags externas §3.3. Lista completa registrada | conformance/V1 presente; operator ausente, trust não aprovada ou divergência em qualquer condição externa |
 | I-03-absent | nome reservado não criado | `rc=254`, `RepositoryNotFoundException` (HTTP 400); nenhum recurso com esse nome | existe, acesso negado ou ausência não comprovada |
 | I-05 | configuração de registry do ECR | registrada: tipo de scanning e regras; política de registry ausente (`RegistryPolicyNotFoundException`, PROVÁVEL); nenhuma regra de replicação, pull-through cache ou template que cubra `image-base` ou `distroless-v2` | template, replicação ou pull-through que cubra esses prefixos (P-4) |
-| I-06 | confiança no GitHub e no `AlricDev` | nenhuma trust que mencione `AlricDev`; nenhuma trust de `token.actions.githubusercontent.com` com `StringLike`, `*` no `sub` ou `sub` por nome sem os IDs imutáveis; o provedor OIDC, se existir, registrado com `ClientIDList` | qualquer uma dessas trusts, com as políticas da role no relatório (decisão do owner, roadmap §7); o provedor OIDC sozinho não bloqueia (P-10) |
-| I-07 | principais da AUT-1 | cada ARN existe; nenhum caminho `/aws-reserved/`; nenhuma role `distroless-v2-*`; identidades base dos agentes por padrão sem política anexada ou inline e sem boundary; a identidade administrativa autorizada e as do owner têm permissões apenas registradas. Essa exceção não adiciona principal à trust | principal inexistente, trust pendente, ou divergência fora da exceção expressa §5.2 |
+| I-06 | confiança no GitHub e no `AlricDev` | provedor presente com audience `sts.amazonaws.com`; documentos completos de todas as trusts do provedor inventariados. A operator tem o nome/ARN atual e trust integralmente igual ao fixture §4.6, inclusive o único curinga autorizado de branch e ambos os IDs fixos. Outras roles desse provedor só entram no conjunto aceito por decisão individual do owner, com nome/ARN, finalidade e trust exata registrados | ausência/erro/contradição na trust operator; role adicional sem decisão; qualquer trust do provedor sem vínculo `sub` aceito (por exemplo só aud, só `job_workflow_ref` ou operador negativo). A comparação integral, não mera busca por `StringLike`, detecta diferenças; nenhuma role é corrigida/removida automaticamente e nenhum caso recebe GO só porque escapou de uma lista de padrões ruins. Menções a `AlricDev` são achados para decisão do owner (P-10) |
+| I-07 | principais IAM conformance declarados na AUT-1 | cada ARN existe; sem `/aws-reserved/`, roles `distroless-v2-*` nem o ARN exato da operator externa; identidades base dos agentes sem política própria/boundary; identidades do owner somente registradas. O provedor federado operator é conferido no I-06, não reinterpretado como principal IAM | principal inexistente, principal conformance pendente/fora das exclusões ou identidade base de agente com política própria; a autorização administrativa do Codex não concede principal nem credencial ao Kiro |
 | I-08 | bloqueio de acesso público da conta | registrado; o recomendado são os quatro `true`; `NoSuchPublicAccessBlockConfiguration` é ausência | não bloqueia: cada bucket tem os próprios bloqueios |
 | I-09 | trilhas do CloudTrail | registradas, com os seletores de evento (insumo da P-6) | não bloqueia |
 | I-10 | Glue e Athena da V1 | `EntityNotFoundException` e `InvalidRequestException` (não encontrados) | não bloqueia; achado vai ao owner (D12) |
@@ -1395,7 +1434,8 @@ for R in "${V2_ROLES[@]}"; do
   run "R-03-$R-attached" iam list-attached-role-policies --role-name "$R"
 done
 run R-04 s3api list-object-versions --bucket 712107929769-distroless-v2-tfstate --expected-bucket-owner 712107929769 --query "{Versions: Versions[].{Key: Key, IsLatest: IsLatest}, DeleteMarkers: DeleteMarkers[].{Key: Key, IsLatest: IsLatest}}"
-run R-05 iam list-roles --query "Roles[?contains(to_string(AssumeRolePolicyDocument), 'token.actions.githubusercontent.com') || contains(to_string(AssumeRolePolicyDocument), 'AlricDev')].RoleName"
+run R-05 iam list-roles --query "Roles[?contains(to_string(AssumeRolePolicyDocument), 'token.actions.githubusercontent.com') || contains(to_string(AssumeRolePolicyDocument), 'AlricDev')].{RoleName: RoleName, Arn: Arn, Trust: AssumeRolePolicyDocument}"
+run R-05-provider iam get-open-id-connect-provider --open-id-connect-provider-arn arn:aws:iam::712107929769:oidc-provider/token.actions.githubusercontent.com
 ```
 
 | ID | Verificação | Esperado |
@@ -1411,10 +1451,11 @@ run R-05 iam list-roles --query "Roles[?contains(to_string(AssumeRolePolicyDocum
 | R-01 objectlock | | `rc=254` e `ObjectLockConfigurationNotFoundError` |
 | R-01 tags | | exatamente as tags do §3.1 com o `Purpose` do bucket |
 | R-02 | 17 repositórios | os 17 na lista; em cada um: `registryId` `712107929769`, `imageTagMutability` `IMMUTABLE_WITH_EXCLUSION`, `imageTagMutabilityExclusionFilters` igual a `[{"filterType": "WILDCARD", "filter": "stable"}]`, `scanOnPush` `true`, `encryptionType` `AES256` sem `kmsKey`; a lifecycle igual, como JSON, ao arquivo do §10; `RepositoryPolicyNotFoundException`; tags exatas |
-| R-03 | conformance gerida e operator externa | `Path` `/`; `MaxSessionDuration` 3600; sem `PermissionsBoundary`; trust igual, na forma canônica, à do §4.6, usando principais conformance da AUT-3 e principais operator do chamado externo aprovado P-1, cada um como ARN (um ID único `AIDA...` ou `AROA...` no lugar do ARN quer dizer principal apagado ou recriado [F25]: falha); `PolicyNames` igual ao nome da role; a política igual ao fixture; `AttachedPolicies` vazio; tags exatas conforme origem: Terraform na conformance; externas no §3.3 para operator. Uma única inline operator é condição de admissão externa, não uma garantia do plano |
+| R-03-conformance | conformance gerida (Terraform DEV) | `Path` `/`, `MaxSessionDuration` 3600, sem boundary; trust IAM §4.6 com principais da AUT-3 como ARNs (`AIDA...`/`AROA...` em lugar de ARN é falha [F25]); única inline e conteúdo §4.8, zero managed policies, tags Terraform §3.1 |
+| R-03-operator | operator externa (IAM fora da IaC) | ARN `arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2`, path `/`, duração 3600, sem boundary; trust OIDC integralmente igual ao fixture §4.6 (essa comparação não usa a regra AIDA/AROA da conformance); única inline de nome da role e conteúdo §4.7, zero managed policies, tags Manual §3.3. Provedor presente/audience correta no R-05; Terraform não garante esses fatos |
 | R-02-absent | nome reservado ausente | `RepositoryNotFoundException` 400; nenhum recurso criado com esse nome |
 | R-04 | objetos do estado | `bootstrap/terraform.tfstate` e `dev/terraform.tfstate` com uma versão corrente; nenhum `.tflock` corrente (sem lock preso). Não lê o conteúdo do estado |
-| R-05 | trusts do GitHub e do `AlricDev` | o mesmo resultado aceito no I-06 |
+| R-05 | trusts completas GitHub e menções a `AlricDev` | mesmo conjunto nominal aceito no I-06, cada trust integralmente igual à que foi aceita e registrada, e provider/audience preservados. Uma role adicional ou trust diferente volta ao owner; nenhuma normalização permite ausência de subject ou operador não aprovado |
 
 - O botocore entrega o documento de política do IAM decodificado ([F41]); se vier como texto, o Kiro o decodifica com `urllib.parse.unquote` antes de comparar.
 - **Não provado pelo read-back** (registrado como `NOT_PROVEN`, nunca `PASS`): o efeito de cada Deny e de cada permissão em requisições reais (KI-08); o comportamento do ECR com imagens (M3-09); WORM, que esta fundação não oferece (§3.5).
@@ -1422,7 +1463,7 @@ run R-05 iam list-roles --query "Roles[?contains(to_string(AssumeRolePolicyDocum
 
 ### 9.4 Relatório
 
-- Um JSON por fase (`inventory.json`, `readback.json`), com `phase`, `sha` (o SHA integrado), `identity_arn`, `started_at` e `finished_at` em UTC, `verdict` (`GO`/`NO_GO` ou `PASS`/`FAIL`) e `checks`: cada um com `id`, `command`, `expected`, `observed`, `result` (`PASS`, `FAIL`, `OBSERVED` ou `NOT_PROVEN`) e `detail`. O formato segue o read-back da V1 (`V1@87e59b4:infra/s3/readback.py:1-163`; `V1@87e59b4:infra/s3/README.md:88-116`).
+- Um JSON por fase (`inventory.json`, `readback.json`), com `phase`, `sha` (o SHA integrado), `identity_arn`, `started_at` e `finished_at` em UTC, `verdict` (`GO`/`NO_GO` ou `PASS`/`FAIL`) e `checks`: cada um com `id`, `origin` (`terraform-bootstrap`, `terraform-dev`, `external-iam` ou `account-inventory`, conforme o objeto), `command`, `expected`, `observed`, `result` (`PASS`, `FAIL`, `OBSERVED` ou `NOT_PROVEN`) e `detail`. O formato segue o read-back da V1 (`V1@87e59b4:infra/s3/readback.py:1-163`; `V1@87e59b4:infra/s3/README.md:88-116`).
 - Saneamento: nenhuma credencial, token, request ID, `RoleId` ou `UserId`; ARNs e nomes podem aparecer.
 - O resumo saneado entra no repositório pela tarefa KI-09, em `docs/engineering/ambiente-aws-dev-ki09.md` (Kiro), com o SHA-256 de cada JSON; os JSON e as saídas brutas ficam em `_out/kiro/` (acordo §7).
 
@@ -1562,6 +1603,7 @@ Arquivo `infra/dev/policies/ecr-lifecycle-image-base.json`, texto exato:
 - **Regra 2:** mantém as 100 imagens mais recentes cujas tags casam `*-*-r*-a*`, a forma das build tags da V2 (`DDMMAA-HHMM-r<run>-a<attempt>`, [F51]); expira as mais antigas. É contada em builds, nunca em dias: com o pipeline parado nada expira, a lição L1. Quatro curingas, o máximo por padrão ([F36]).
 - **Sem regra `untagged` e sem regra `any`:** os manifestos filhos de um índice e os referrers (assinaturas, attestations) não têm tag. A documentação não diz se uma regra `untagged` seleciona referrers de um sujeito vivo (NÃO VERIFICADO, [F37]). Quando um índice expira pela regra 2, os artefatos que o referenciam expiram em até 24 horas, e uma imagem referenciada por uma lista de manifestos não expira antes dela ([F36], VERIFICADO).
 - **Tags fora do padrão nunca expiram:** `sha256-<digest>.sig` e `.att`, a forma de fallback do cosign quando não há Referrers API, não casam a regra 2 (PY-21) e ficam. O modo de armazenamento de assinatura que a V2 vai usar é NÃO VERIFICADO ([F39]) e é decidido antes de qualquer regra nova (CL-13, M4-10).
+- **Candidato aguardando promoção (P-RET da CL-13):** esta contagem não é retenção indefinida: um candidato elegível pode expirar quando houver 100 ou mais imagens elegíveis mais novas no mesmo repositório. A disponibilidade do índice, filhos e evidências exigida pela CL-13 continua uma premissa operacional; P-3 ainda depende do owner e a contagem não decide o soak nem o aceite da demonstração.
 - **O `stable` anterior:** depois de uma promoção, a imagem anterior perde `stable` e fica protegida só pela contagem da regra 2: sobrevive enquanto houver menos de 100 builds mais novas no mesmo repositório. É a margem para recovery em DEV.
 - Alternativas para o owner: (a) nenhuma regra em DEV, guardando tudo até a M4-10; (b) outra contagem. Recomendação: a contagem de 100, porque nunca expira com o pipeline parado e limita o custo; a política de longo prazo por ambiente é da M4-10.
 
@@ -1590,7 +1632,7 @@ Arquivo `infra/dev/policies/ecr-lifecycle-conformance.json`, texto exato:
 ```
 
 - Imagens de teste descartáveis: tudo expira um dia depois do push, com ou sem tag. Uma regra `any` precisa ter a maior prioridade ([F36], VERIFICADO); é a única.
-- A role de conformidade pode apagar imagens (`ecr:BatchDeleteImage`) e rodar prévias de lifecycle (`ecr:StartLifecyclePolicyPreview`, `ecr:GetLifecyclePolicyPreview`) nesse repositório, para estudar regras `untagged` e referrers sem tocar nos `image-base-*` (KI-07, M3-09).
+- A role de conformidade pode apagar as imagens de teste com `ecr:BatchDeleteImage`. Estudos/preview de lifecycle não integram o KI-10 atual e não recebem permissões antecipadas; exigem cenário e emenda explícitos se forem necessários depois.
 
 ### 10.6 O que o ECR desta fundação não tem
 
@@ -1603,16 +1645,17 @@ Arquivo `infra/dev/policies/ecr-lifecycle-conformance.json`, texto exato:
 | Item | Situação aqui | Onde fica |
 | --- | --- | --- |
 | HOM (conta `248908662184`, `sa-east-1`) | nada é criado; a guarda de conta recusa a conta HOM (TF-B2, TF-G2) | M3-13, por extensão desta CL-10 |
-| Roles OIDC do GitHub para os workflows da V2 (publicação, promoção) e o provedor `token.actions.githubusercontent.com` | nada é criado nem referenciado. Regras já fixadas para a extensão: só `StringEquals` em `aud` `sts.amazonaws.com`, `repository_id` 1424800881, `repository_owner_id` 178685987 e o `sub` imutável lido de `GET /repos/alric-corp/alric-containers-image-base-v2/actions/oidc/customization/sub` (esperado `repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881`, PROVÁVEL); nenhum `StringLike`, curinga ou `sub` por nome; nenhum identificador da V1 ([F48]) | M4-01 e D4, por extensão desta CL-10 |
+| Roles OIDC adicionais (publicação/build, D4/M4-01) | nada é criado por esta IaC. A operator já usa o provedor existente e a trust exata §4.6, com IDs no subject e somente branch variável por decisão do owner; não adicionar `repository_id`/`repository_owner_id` como chaves de condição extras não contratadas. A extensão define seus próprios sujeitos/ações antes de criar outra role; não herda a autorização da operator | M4-01 e D4, por extensão desta CL-10 |
 | Trilha de auditoria: trail do CloudTrail, eventos de dados do S3, logs de acesso do S3 | desligados (D-A5); a evidência das escritas é o histórico de versões, e o `Event history` cobre só eventos de gerenciamento ([F53], VERIFICADO) | M3-12, decisão P-6 |
 | KMS (SSE-KMS nos buckets, `KMS` no ECR) | SSE-S3 e `AES256` | roadmap §7, "Controles da fundação" |
-| Object Lock e WORM | não; os Deny protegem contra roles e agentes, não contra o owner (§3.5) | D-A5; rever para HOM (M3-13) |
+| Object Lock e WORM | não; as roles desta fatia não podem retirar os Deny, mas administradores com poder sobre a política podem (§3.5) | D-A5; rever para HOM (M3-13) |
 | Replicação S3 ou ECR | não | sem item no roadmap; exigiria contrato novo |
 | Política de pull da organização e políticas de repositório | não (L16) | M4-06, quando os consumidores apontarem para o ECR da V2 |
 | Alarmes de orçamento e custo | não | M4-10 |
 | Retenção dos registros (`v2/`) e das versões de estado | nenhuma expiração (D-A5) | M4-10 |
 | Exclusão técnica de escritores (lease, fencing) | só organizacional: janela com um escritor e uma sessão nomeada | M2-08, G1 OPEN |
-| Uso da role operator (demonstração DEV, sonda H-L1 do Deny de exclusão) | role externa preparada por chamado/CLI; nenhuma janela de dados neste lote | CL-09, M3-10 |
+| Uso da role operator (demonstração DEV) | role externa OIDC já preparada, assumida por jobs de branch da V2 conforme §4.6; nenhuma janela de dados é aberta por esse fato | CL-09, M3-10 |
+| Sonda H-L1 do Deny de exclusão | não usa operator: executada pelo owner numa janela própria, com identidade que possua Allow de `s3:DeleteObject` para distinguir o Deny explícito da ausência de permissão. Nenhuma exclusão é autorizada por este contrato | CL-11 §9.6 e OD-7 |
 | Role de auditoria do Kiro dentro do `infra/dev` | identidade externa (E-2) | emenda desta CL-10 depois do bootstrap (P-9) |
 | Conformidade hospedada do ECR | repositório e role de conformidade prontos | CL-13, M3-09, KI-07 |
 | Gates globais do destino (`global_gates_passed`) | permissões de leitura no operator (§4.7) | CL-09, M2-09 |
@@ -1627,16 +1670,16 @@ Arquivo `infra/dev/policies/ecr-lifecycle-conformance.json`, texto exato:
 
 | # | Decisão | Recomendação | Alternativas | Quando |
 | --- | --- | --- | --- | --- |
-| P-1 | Principais confiáveis de cada role e padrões de sessão — pendente, sem principal presumido | `conformance`: só a identidade base do Kiro; `operator`: só a identidade de operador do owner neste lote, e a de Claude quando a CL-09 e a M3-10 definirem quem executa a demonstração. Padrões recomendados nos documentos normativos: `kiro-*` na conformidade, `claude-*` e `owner-*` no operator; o Kiro fica fora do operator para continuar leitor independente do que o operator grava. Identidades base dos agentes como usuários/roles IAM sem política própria (E-3), ressalvada a exceção administrativa delimitada; os principais reais e eventual mudança para OIDC não foram informados | identidades do IAM Identity Center, que exigem a trust na conta com `aws:PrincipalArn` ([F25]) e afrouxam o desenho; o Kiro também no operator | antes do apply |
-| P-2 | MFA na trust | não exigir: `aws:MultiFactorAuthPresent` não existe para chaves de longo prazo, e sessões de agente não são interativas ([F31]) | exigir só para sessões `owner-*`, com `mfa_serial` no perfil do owner | depois; rever para HOM |
+| P-1 | Conformance: principais IAM e perfis pendentes; operator: decisão executada | operator externa `itau-github-repo-factory-distroless-v2`, trust OIDC §4.6 com IDs fixos e `refs/heads/*`, sem principal IAM local; nome de sessão é auditoria, não restrição da trust. Conformance recomendada só para a identidade base do Kiro, `kiro-*`, excluindo a operator para preservar separação | qualquer acréscimo/mudança de identidade, contexto ou outra role OIDC exige decisão explícita; não é alternativa implicitamente autorizada | antes do apply, decidir conformance; executor/janela da demonstração na CL-09/M3-10 ainda pendentes |
+| P-2 | MFA na trust conformance | não exigir nesta etapa: sessões de agente não interativas; operator usa identidade federada e não impõe essa condição ([F31]) | revisão de MFA das identidades base pelo owner | depois; rever para HOM |
 | P-3 | Retenção das build tags nos `image-base-*` | a lifecycle do §10.4: protege `stable`, mantém as 100 builds mais recentes, nada `untagged` | nenhuma regra em DEV; outra contagem | antes do apply |
 | P-4 | Scan do ECR | `scan_on_push` por repositório; configuração do registry intocada e registrada pelo KI-09 | gerir `aws_ecr_registry_scanning_configuration` (singleton da conta) | depois |
-| P-5 | Proteções que este contrato acrescenta à D-A5 e à D-A6 | aceitar: `DenyRecordWriteWithOtherCondition`; `DenyVersioningChange` nos quatro buckets; `DenyLifecycleConfiguration` nos buckets de estado e de registros; escrita do operator só nos três espaços do §4.7 | remover alguma; cada uma vale contra roles e agentes, não contra o owner ([F8]) | antes do apply |
+| P-5 | Proteções que este contrato acrescenta à D-A5 e à D-A6 | aceitar: `DenyRecordWriteWithOtherCondition`; `DenyVersioningChange` nos quatro buckets; `DenyLifecycleConfiguration` nos buckets de estado e de registros; escrita do operator só nos três espaços do §4.7 | remover alguma; cada uma vale enquanto instalada; identidades que podem alterar/apagar a política podem retirá-la, inclusive administradores ([F8]) | antes do apply |
 | P-6 | Eventos de dados do S3 e trilhas | desligados agora; decidir antes da demonstração (M3-10) se uma trilha só com eventos de escrita do bucket de registros vale cerca de US$ 0,10 por 100 mil eventos mais armazenamento ([F53]) | ligar já | antes da M3-06 |
 | P-7 | Versões | `hashicorp/aws` 6.70.0 (de 2026-10-21) e Terraform `>= 1.11.0, < 2.0.0`, ambos validados pela referência | uma versão mais antiga do provider, depois de refazer o gate e o lock | antes do apply |
 | P-8 | Namespace dos buckets | manter os nomes globais da D-A4, com o HeadBucket logo antes de cada apply | namespace por conta e região (`<prefixo>-712107929769-us-east-1-an`), que outra conta nunca recria ([F16]); mudaria a D-A4 e os nomes do §3 | antes do apply |
-| P-9 | Identidade de leitura do KI-09 e perfil nominal da exceção administrativa (§5.2) | usuário ou role IAM próprio do Kiro, distinto da identidade base da conformidade, com a política do §9.5; depois do bootstrap, uma emenda traz uma role de auditoria para a IaC | a própria identidade base do Kiro com a política do §9.5; o owner executar ele mesmo os comandos do §9 e entregar as saídas | antes do inventário |
-| P-10 | Achados do inventário (recursos da V1, `github-actions-pipeline`, provedor OIDC) | remover, fora da IaC da V2, toda role, bucket ou repositório da V1 encontrado e qualquer trust larga do GitHub, como a `github-actions-pipeline`; o provedor OIDC fica como está, registrado, porque pode servir a outras roles vivas, e a M4-01 decide se a V2 o referencia | manter algum recurso, registrado como exceção com dono e prazo | antes do apply |
+| P-9 | Identidade e executor independente do KI-09 (sem herdar a exceção administrativa do Codex) | usuário ou role IAM próprio do Kiro, distinto da identidade base da conformidade, com a política do §9.5; depois do bootstrap, uma emenda traz uma role de auditoria para a IaC | a própria identidade base do Kiro com a política do §9.5; o owner executar ele mesmo os comandos do §9 e entregar as saídas | antes do inventário |
+| P-10 | Achados do inventário (recursos da V1, `github-actions-pipeline`, provedor OIDC) | decidir nominalmente cada achado da V1 e cada trust adicional, inclusive `github-actions-pipeline`, antes de qualquer remoção fora da IaC da V2; a operator aprovada §4.6 permanece e seu curinga de branch não é um achado. O provedor OIDC permanece como dependência dela. O Kiro só inventaria e reporta, sem remover ou ampliar trust | manter algum recurso, registrado como exceção com dono e prazo | antes do apply |
 | P-11 | D8j: boto3 como dependência opcional `aws`, boto3/botocore `1.43.114` e urllib3 `2.8.0` | extra opcional, fora do núcleo; fronteiras por módulo do alinhamento A, sem novas permissões aqui | alternativa exige realinhar CL-11/CL-13 | antes da implementação dos drivers |
 | P-12 | D5, unidade Python e soak DEV | aceitar somente produtor V2 de §1.1; `go1-26` e `python3-14`; soak 0 | confirmação do owner ainda ausente; não presumir os pasted #4/#5 | antes da política operacional e demonstração; não muda catálogo ou infra vazia |
 
@@ -1713,7 +1756,7 @@ A CO-06 parte do SHA do integrador que publica esta CL-10, a CL-11 e os arquivos
 ### 13.4 Aceite da CO-06 (gate único, na integração)
 
 1. Só os arquivos do §13.1 (e os da CL-11 §13.2, na parte de transporte); nenhum outro muda.
-2. Gate offline verde, sem credencial e sem AWS (§7.1): `fmt -check`, `init -backend=false -lockfile=readonly`, `validate` e `test` nos dois roots, com os 2 e os 17 runs do §7.2, todos `pass`; suíte Python completa em 3.12 e 3.15, editável e instalada fora da raiz, 0 falhas e 0 skips; todos os testes do SHA de base continuam descobertos (634 em `30235dd`, contados sem executar).
+2. Gate offline verde, sem credencial e sem AWS (§7.1): `fmt -check`, `init -backend=false -lockfile=readonly`, `validate` e `test` nos dois roots, com os 2 e os 18 runs do §7.2, todos `pass`; suíte Python completa em 3.12 e 3.15, editável e instalada fora da raiz, 0 falhas e 0 skips; todos os testes do SHA de base continuam descobertos (636 em `885841d`, incluindo a evolução dos testes de fronteira de `30235dd`; a entrega informa contagem real).
 3. Endereços exatamente os do §3.2 e do §3.3 (6 e 57), iguais aos dois `plan-addresses.txt`; cada argumento do §3 com o valor do §3; saídas do §3.4.
 4. Cada documento do §4 e do §10 igual, em conteúdo, ao texto deste contrato, e cada fixture no formato `json.dumps(documento, indent=2) + "\n"`.
 5. Variável `trusted_principal_arns` exatamente como no §6.3; `versions.tf`, `providers.tf` e `backend.tf` exatamente como no §6.2; os dois locks iguais ao de referência (§6.7).
@@ -1732,7 +1775,7 @@ A CO-06 parte do SHA do integrador que publica esta CL-10, a CL-11 e os arquivos
 1. Inventário (§9.2) com GO, ou decisão do owner registrada para cada achado.
 2. Verificador `PASS` nos dois planos (6 e 57 `create`), SHA-256 de cada plano registrado e revisão do Kiro antes da AUT-3.
 3. `plan -detailed-exitcode` com saída 0 depois da migração do bootstrap e depois do apply do `dev`.
-4. Read-back (§9.3) `PASS` em todo R-00 a R-05, com a lista `NOT_PROVEN` explícita.
+4. Read-back (§9.3) `PASS` em todo R-00 a R-05, inclusive R-03-conformance e R-03-operator, com a lista `NOT_PROVEN` explícita.
 5. Só então a M3-02 fica concluída e a janela do KI-08 pode ser pedida (CL-11 §11).
 
 Uma falha em qualquer item para o caminho; a correção é da CO-06 (configuração), desta CL-10 (contrato) ou do owner (ambiente), nunca uma mudança não registrada na AWS. A operator externa segue o chamado/CLI autorizado e read-back, sem importação ou correção pela IaC.
@@ -1790,7 +1833,7 @@ Uma falha em qualquer item para o caminho; a correção é da CO-06 (configuraç
 | F45 | `backend "local"` em `backend_override.tf` substitui o `backend "s3"` sem tocar no S3; `terraform state list` mostra também os data sources | `SCRATCH/draft-cl10/logs/probe-override-2026-10-23.log` | VERIFICADO nesta redação (local) |
 | F46 | Operação do S3 para ação IAM: `HeadBucket` → `s3:ListBucket`; `GetBucketEncryption` → `s3:GetEncryptionConfiguration`; `GetObjectLockConfiguration` → `s3:GetBucketObjectLockConfiguration`; `GetPublicAccessBlock` do bucket → `s3:GetBucketPublicAccessBlock`; lifecycle → `s3:GetLifecycleConfiguration`; `ListBuckets` → `s3:ListAllMyBuckets`; o da conta → `s3:GetAccountPublicAccessBlock` | cópia do F6, linhas 73-105 e 402-405 | VERIFICADO nesta redação; a linha da conta aparece sob um rótulo de operação trocado na página (PROVÁVEL) |
 | F47 | Nome de repositório ECR: padrão e 2 a 256 caracteres | https://docs.aws.amazon.com/AmazonECR/latest/APIReference/API_ListImageReferrers.html ; `CLI/botocore/data/ecr/2015-09-21/service-2.json` | VERIFICADO (ECR-09) |
-| F48 | Subject imutável do OIDC do GitHub (`repo:OWNER@OWNER-ID/REPO@REPO-ID:...`) e chaves de condição da AWS por ID | https://docs.github.com/en/actions/reference/security/oidc ; https://github.blog/changelog/2026-04-23-immutable-subject-claims-for-github-actions-oidc-tokens/ ; https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html | VERIFICADO (GH-01, GH-02); o prefixo do repositório da V2, PROVÁVEL |
+| F48 | Subject imutável do OIDC do GitHub (`repo:OWNER@OWNER-ID/REPO@REPO-ID:...`); o prefixo da V2 foi lido por GET e os IDs ficam vinculados por esse subject, sem chaves de claim adicionais no fixture operator | https://docs.github.com/en/actions/reference/security/oidc ; https://github.blog/changelog/2026-04-23-immutable-subject-claims-for-github-actions-oidc-tokens/ ; https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html | VERIFICADO (GH-01, GH-02); prefixo V2 e configuração imutável confirmados no registro local autorizado do Codex (§4.6); assunção real NÃO EXERCITADA |
 | F49 | `catalog_artifacts()`: 16 nomes, na ordem das unidades | `V2@bd0a24d:src/distroless_factory/catalog/units.py:17-34` | VERIFICADO (executado pelo teste de paridade nesta redação) |
 | F50 | A admissão do `ExecutePromotion` lê estados e recibos de todos os ambientes | `V2@bd0a24d:src/distroless_factory/lifecycle/usecases.py:392-405` | VERIFICADO nesta redação |
 | F51 | Build tag da V2: `DDMMAA-HHMM-r<run>-a<attempt>` | `V2@bd0a24d:src/distroless_factory/lifecycle/identity.py:29-33,96-114` | VERIFICADO nesta redação |

@@ -37,7 +37,7 @@ Objetivo: dar à V2 um ponto de entrada operacional. Uma raiz de composição mo
 **Dentro:**
 - raiz de composição `composition.py`: arquivo de configuração (§3), ordem de composição e recusa do modo AWS (§4), preflight de identidade (§5) e gates globais do destino em DEV (§6);
 - comandos `plan`, `promote` e `reconcile` em `cli.py` (§7), códigos de saída (§8), relatório JSON e resumo (§9);
-- regras da execução local controlada: janela, invocação única e GO/NO_GO (§10);
+- regras da execução controlada pela CLI: janela, invocação única e GO/NO_GO (§10);
 - testes da CO-07 e da M2-02 (§11) e listas exatas de arquivos (§12).
 
 **Backends por porta.** "Modo AWS" é a única composição real; não há modo offline na configuração, e os testes injetam composições completas (§11).
@@ -73,7 +73,7 @@ A sessão fica em `drivers/sts.py` (`open_session`, §4.4); a CL-11 não abre se
 - **Subpacote `composition/` como capacidade:** exigiria uma segunda camada não pura além de `drivers`, e a composição não é capacidade de domínio: é o único lugar que conhece todos os backends.
 - **Composição dentro de `cli.py`:** misturaria argumentos e montagem, e a composição não poderia ser testada sem a linha de comando.
 
-Escolhido: um módulo de topo, irmão de `cli.py`, importado só pela CLI. `cli.py` é arquivo central do integrador (acordo §2); por delegação explícita desta tarefa, a CO-07 o altera. Depois da integração, `composition.py` passa à mesma condição (§12.3).
+Escolhido: um módulo de topo, irmão de `cli.py`, importado só pela CLI. `cli.py` é arquivo central do integrador; `composition.py` passa a arquivo central depois da integração da CO-07 (acordo §2). A delegação explícita desta tarefa permite à CO-07 criar `composition.py` e alterar `cli.py` somente nos limites do §12.1. Depois da integração, a CO-08 recebe apenas a delegação da entrada registry e dos testes delimitados na CL-13 §13.1.
 
 ### 2.3 Fronteiras em `tests/architecture/test_boundaries.py`
 
@@ -112,7 +112,7 @@ Uma concessão nova é mudança do integrador: se a implementação precisar de 
 | `environments` | tabela | sim | chaves só `DEV` e `HOM` (valores de `Environment`); pelo menos uma |
 | `environments.<ENV>.account` | texto | sim | `^[0-9]{12}$` (texto: uma conta pode começar com zero) e igual à conta do ambiente na tabela fixa (O-12, abaixo) |
 | `….region` | texto | sim | `^[a-z]{2}-[a-z]+-[0-9]$`, o mesmo padrão do construtor do driver S3 da CL-11 (decisão C), e igual à região do ambiente na tabela fixa (O-12, abaixo) |
-| `….profile` | texto | sim | perfil nomeado da configuração AWS local; `^[A-Za-z0-9][A-Za-z0-9._@+=,-]{0,127}$`; nunca `default`, sem distinguir caixa |
+| `….profile` | texto | sim | perfil nomeado da configuração AWS disponível ao processo (na execução real, no runner); `^[A-Za-z0-9][A-Za-z0-9._@+=,-]{0,127}$`; nunca `default`, sem distinguir caixa |
 | `….role_arn` | texto | sim | `^arn:aws:iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_-]{1,64})$`: sem caminho, e a conta do ARN é `account` (V-12; pesquisa infra `IAM-08`) |
 | `….policies_dir` | texto | sim | caminho não vazio, sem NUL; relativo ao diretório do arquivo de configuração, nunca ao diretório corrente; a composição o resolve para caminho absoluto antes de construir o `PolicyDirectory` da CL-08, que recusa raiz relativa (decisão C; §4.2, passo 5) |
 | `….clock` | texto | sim | `system` ou `fixed` |
@@ -121,7 +121,7 @@ Uma concessão nova é mudança do integrador: se a implementação precisar de 
 | `….records.bucket` | texto | sim | 3 a 63 caracteres de `[a-z0-9-]`, começando e terminando com letra ou dígito, sem `--` |
 | `….records.base_prefix` | texto | sim | `""` ou segmentos de `[A-Za-z0-9._-]+`, cada um terminado por `/`, sem `.` nem `..`, até 256 caracteres; se a regra do driver S3 da CL-11 for mais estrita, vale a dela |
 | `….records.policy_deny_sids` | lista de textos | sim | 1 a 32 itens distintos, cada um `^[A-Za-z0-9]{1,128}$` (V-13) |
-| `….registry.repository_prefix` | texto | sim | não vazio; `prefixo + artefato` precisa ser nome válido de repositório ECR (padrão do modelo, 2 a 256 caracteres) para os 16 artefatos de `catalog_artifacts()` (DR-04). A regra artefato → repositório é da configuração, e o adapter da CL-13 a recebe pronta (Q-T4) |
+| `….registry.repository_prefix` | texto | sim | em DEV, exatamente `image-base-`, o prefixo do helper `image_base_repositories` (CL-13 §4.1) e dos 16 ARNs da policy operator (CL-10 §4.7); outro valor é `ConfigurationError` com o caminho pontuado, antes de qualquer porta. Em HOM, `prefixo + artefato` mantém a validação lexical de nome ECR (2 a 256 caracteres, DR-04), sem autorizar a operação HOM, que continua fora desta fatia |
 
 Nenhuma chave a mais, em nenhum nível; nenhuma omitida, salvo as marcadas como opcionais. A validação segue a ordem desta tabela e para na primeira violação: `ConfigurationError("configuration: environments.DEV.records.bucket: …")`, sempre com o caminho pontuado.
 
@@ -147,8 +147,8 @@ schema_version = 1
 [environments.DEV]
 account = "712107929769"
 region = "us-east-1"
-profile = "distroless-v2-dev-operator"
-role_arn = "arn:aws:iam::712107929769:role/distroless-v2-dev-operator"
+profile = "itau-github-repo-factory-distroless-v2"
+role_arn = "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
 policies_dir = "../alric-containers-image-base-v2/policies"
 clock = "system"
 authorized_window = "dev-2026102401"
@@ -156,16 +156,32 @@ authorized_window = "dev-2026102401"
 [environments.DEV.records]
 bucket = "712107929769-distroless-v2-records-dev"
 base_prefix = ""
-policy_deny_sids = ["DenyInsecureTransport", "DenyUnconditionalReceiptWrites",
-                    "DenyUnconditionalEvidenceWrites", "DenyRecordDeletion"]
+policy_deny_sids = ["DenyInsecureTransport", "DenyUnconditionalRecordWrite",
+                    "DenyRecordWriteWithOtherCondition", "DenyRecordDeletion",
+                    "DenyVersioningChange", "DenyLifecycleConfiguration"]
 
 [environments.DEV.registry]
 repository_prefix = "image-base-"
 ```
 
-- Os Sids são marcadores: o integrador os alinha com os nomes que a CL-10 fixar na política do bucket.
-- `profile` é o nome local de um perfil que **assume** a role da V2 (por exemplo `role_arn` mais `source_profile`, com `role_session_name` por agente e tarefa, pesquisa infra `IAM-03`). Um perfil com credenciais de usuário dá um ARN `arn:aws:iam::…:user/…`, e o preflight recusa (§5). A role operator/pipeline é externa manual, com uma única policy inline e nenhuma managed policy; os principals exatos da trust e quem a assume continuam pendentes do owner. O perfil e o ARN de exemplo não definem essa autorização nem uma janela.
+- Os Sids são exatamente os seis statements `Deny` da política de registros da CL-10 §4.3 (`infra/dev/tests/expected/records-bucket-policy.json`), na mesma ordem. Mudança nessa política exige alinhar esta lista e `tests/fixtures/config/dev.toml`; o teste usa o fixture da CL-10 como evidência independente da lista. O julgamento continua o alarme por Sid e `Effect` do §6.4, não uma interpretação completa da semântica IAM.
+- `profile` é o nome de um perfil explícito do SDK. A role operator/pipeline `itau-github-repo-factory-distroless-v2` foi provisionada externamente, com uma inline e nenhuma managed policy (CL-10 §4.6/§4.7). A decisão do owner é trust **somente GitHub OIDC**, `sts:AssumeRoleWithWebIdentity`, audience `sts.amazonaws.com` e subject `StringLike` `repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881:ref:refs/heads/*`: IDs fixos e qualquer branch; sem principal IAM local nem condição `sts:RoleSessionName`. O nome de sessão é rótulo de auditoria escolhido pelo workflow, não autenticação.
+- Para a operator, o perfil do runner usa `role_arn`, `web_identity_token_file` e `role_session_name`, sem `source_profile`. O arquivo efêmero contém o token OIDC do próprio job, com audience `sts.amazonaws.com`; obtenção, descarte e o arquivo de configuração são da futura composição do workflow (M4-01), não da CO-07. São próprios do `RUNNER_TEMP`, com modo `0600`, sem logs/artifacts. Não se presume que `configure-aws-credentials` exportar chaves no ambiente baste: com perfil explícito, `open_session` remove o provedor de credenciais do ambiente (§4.4). A CO-07 não cria workflow, não emite token real nem altera `~/.aws/`.
+- Um perfil com credenciais de usuário produz ARN `arn:aws:iam::…:user/…`, e o preflight o recusa (§5). Um perfil `source_profile` não assume a operator: ele chama `AssumeRole`, não autorizado por essa trust. A conformance continua separada, com perfil IAM local/`source_profile` e trust própria da CL-10. O perfil e o ARN de exemplo não abrem uma janela nem conferem autorização de push.
 - O mesmo conteúdo, com `policies_dir` apontando para o `policies/` do repositório, é a fixture `tests/fixtures/config/dev.toml` (§12).
+
+Exemplo da seção de perfil que o futuro runner prepara, fora do arquivo TOML da aplicação; o caminho abaixo é ilustrativo, não uma credencial persistida ou um arquivo criado pela CO-07:
+
+```ini
+[profile itau-github-repo-factory-distroless-v2]
+role_arn = arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2
+web_identity_token_file = /caminho-efemero-do-runner/oidc-token
+role_session_name = github-r200-a1
+region = us-east-1
+```
+
+Esse perfil pode ser fornecido pelo arquivo próprio apontado ao SDK pelo runner; seu token/configuração obedecem ao escopo e descarte acima. O perfil explícito da CLI permanece obrigatório. A trust atual admite qualquer branch de `refs/heads/*` com os IDs fixos: não exige `main`, ambiente GitHub ou workflow reutilizável. Um job que use GitHub Environment emite outro contexto de subject e não está admitido por esse padrão; nenhuma ampliação é feita nesta CL.
+
 
 ## 4. Composição
 
@@ -324,11 +340,11 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
 3. **Restrições do comando** (§3.3).
 4. **Backends:** cada porta tem construtor. Faltando algum, `ConfigurationError` que nomeia todos os ausentes e o contrato de cada um, por exemplo `configuration: AWS mode cannot be composed yet: no backend for releases (CL-12), registry (CL-13), verifier (CL-14)`. Nenhum driver foi importado até aqui.
 5. **Políticas:** a composição resolve `policies_dir` para caminho absoluto, a partir do diretório do arquivo de configuração (§3.2), e o provedor por arquivo da CL-08 carrega o snapshot pelo `PolicyDirectory` dessa raiz absoluta e devolve os SHA-256 dos arquivos que leu (`provenance`, CL-08). O erro de configuração da CL-08 vira `ConfigurationError`, com a causa em `__cause__`. A composição nunca relê os arquivos para calcular digests.
-6. **Preflight** (§5): `aws.open_session(configuration.profile, configuration.region)` fixa a sessão antes de qualquer cliente ou credencial (§4.4); a primeira rede da invocação: uma única `GetCallerIdentity` e, antes dela, as requisições do provedor de credenciais do perfil (para o perfil do §3.4, uma `AssumeRole`; §4.4).
+6. **Preflight** (§5): `aws.open_session(configuration.profile, configuration.region)` fixa a sessão antes de qualquer cliente ou credencial (§4.4); a primeira rede da invocação: uma única `GetCallerIdentity` e, antes dela, as requisições do provedor de credenciais do perfil (para o perfil web identity do §3.4, uma `AssumeRoleWithWebIdentity`; §4.4).
 7. **Montagem**, sem chamada nenhuma (criar cliente não envia requisição): o driver S3 da CL-11 com `bucket`, `base_prefix` e o dono esperado (`account`), se a CL-11 o pedir; `S3UnitStates` e `S3TerminalReceipts` sobre **o mesmo** transporte, como na KI-06; o relógio da CL-08 (`SystemClock`, ou `FixedClock(fixed_now)`); os três backends; os checks do §6.
 8. `LifecyclePorts(...)`, cuja construção confere o tipo de cada porta (`usecases.py` L79-95), e `Composition`.
 
-**Invariantes:** nenhuma rede antes do passo 6; no passo 6, uma única `GetCallerIdentity` e as requisições do provedor de credenciais do perfil, todas com uma tentativa e no endpoint STS regional (§4.4, V-17); nenhuma chamada de porta dentro de `compose`; os checks do destino só rodam quando a CLI chama `destination()` (§6.2). "Uma única requisição STS" não é invariante possível: com o perfil do §3.4, o botocore envia a `AssumeRole` antes da `GetCallerIdentity`, por um cliente interno que o `Config` da composição não alcança (V-17).
+**Invariantes:** nenhuma rede antes do passo 6; no passo 6, uma única `GetCallerIdentity` e as requisições do provedor de credenciais do perfil, todas com uma tentativa e no endpoint STS regional (§4.4, V-17); nenhuma chamada de porta dentro de `compose`; os checks do destino só rodam quando a CLI chama `destination()` (§6.2). "Uma única requisição STS" não é invariante possível: o perfil web identity do §3.4 chama `AssumeRoleWithWebIdentity` antes da `GetCallerIdentity`; um perfil IAM local pode chamar `AssumeRole`. Ambos os clientes internos recebem a configuração fixada na sessão do §4.4, não apenas o `Config` do cliente de preflight (V-17/V-20 para a sondagem histórica de `AssumeRole`).
 
 Na CO-07 todos os backends do passo 4 são `None`: sem injeção, toda invocação operacional termina com saída 2 no passo 4, sem tocar a AWS. É a recusa do modo AWS pedida pelo M1-09 até a chegada da CL-12, da CL-13 e da CL-14.
 
@@ -338,7 +354,7 @@ Uma sessão por invocação, aberta do perfil nomeado (§4.4), e todos os client
 
 | Ajuste | Valor | Por quê |
 | --- | --- | --- |
-| sessão | na sessão do botocore, antes de criar a sessão boto3, clientes ou resolver credenciais: região esperada, endpoint STS regional, endpoints configurados ignorados, FIPS/dual-stack desligados, uma tentativa e o default `Config` de 10 s/30 s do §4.4 | o `Config` das linhas seguintes vale só para os clientes que a composição cria. O cliente STS interno do provedor de credenciais (a `AssumeRole` do perfil) segue a sessão e, sem essa fixação, o ambiente: `AWS_ENDPOINT_URL_STS`, `AWS_STS_REGIONAL_ENDPOINTS=legacy` e `AWS_MAX_ATTEMPTS`, com nova tentativa sob throttling (V-17) |
+| sessão | na sessão do botocore, antes de criar a sessão boto3, clientes ou resolver credenciais: região esperada, endpoint STS regional, endpoints configurados ignorados, FIPS/dual-stack desligados, uma tentativa e o default `Config` de 10 s/30 s do §4.4 | o `Config` das linhas seguintes vale só para os clientes que a composição cria. O cliente STS interno do provedor de credenciais (`AssumeRole` ou `AssumeRoleWithWebIdentity`, conforme o perfil) segue a sessão e, sem essa fixação, o ambiente: `AWS_ENDPOINT_URL_STS`, `AWS_STS_REGIONAL_ENDPOINTS=legacy` e `AWS_MAX_ATTEMPTS`, com nova tentativa sob throttling (V-17) |
 | tentativas | `Config(retries={'mode': 'standard', 'total_max_attempts': 1})` | o padrão é `legacy` com até 5 envios, e `AWS_MAX_ATTEMPTS` vence um `Config` que fixa só o modo (RT-01 a RT-04); `adaptive` atrasa o primeiro envio (RT-05) |
 | tempos | `connect_timeout=10` e `read_timeout=30` (segundos), os mesmos nos clientes STS, S3 e ECR (decisão C; os do `client_config` da CL-11) | o padrão é 60 s cada (NX-03) |
 | endpoint | `ignore_configured_endpoint_urls=True`, `use_fips_endpoint=False`, `use_dualstack_endpoint=False` no cliente STS; nos clientes S3, os mesmos, pelo `client_config` da CL-11; o ECR faz o mesmo na CL-13 (decisão C) | `AWS_ENDPOINT_URL_STS` redireciona o STS para qualquer host sem esse ajuste (V-07); os outros dois mudam o host (pesquisa infra `RTY-03`) |
@@ -377,14 +393,14 @@ session = boto3.session.Session(botocore_session=core, profile_name=profile)
 
 Os testes conferem o default `Config` e o endpoint efetivamente resolvido. No SDK pinado, `client.meta.config` pode expor flags de endpoint como `None` mesmo quando os valores fixados foram respeitados; não exigir uma asserção falsa desses atributos. As credenciais continuam sem resolução nessa construção.
 - Perfil inexistente levanta `ProfileNotFound` já na construção da sessão, antes de qualquer credencial (V-05). `drivers/sts.py` o converte em `ProfileNotConfigured`, e a composição, em `ConfigurationError` (saída 2): é um fato de configuração local, não um erro de credencial.
-- As credenciais só se resolvem no passo 6: com o perfil do §3.4, a assinatura da `GetCallerIdentity` dispara antes a `AssumeRole` do provedor; com chaves estáticas no perfil, nada é enviado antes dela. `NoCredentialsError`, `PartialCredentialsError`, `CredentialRetrievalError`, `TokenRetrievalError`, os erros de SSO e a falha de `AssumeRole` durante a resolução (um `ClientError` de outra operação, pesquisa infra `RTY-09`) **propagam como defeito** (decisão de 2026-10-23; NX-02): saída 70, com o tipo da exceção no relatório. Uma credencial que expira no meio da execução tem o mesmo destino (§10.4).
-- A mesma regra (perfil nomeado explícito e as configurações do STS fixadas na sessão para a `AssumeRole` interna) vale para os runners hospedados do KI-08 e do KI-10, que a implementam no próprio código, fora de `src/` (decisão C).
+- As credenciais só se resolvem no passo 6: com o perfil do §3.4, a assinatura da `GetCallerIdentity` dispara antes a `AssumeRoleWithWebIdentity` do provedor; com chaves estáticas no perfil, nada é enviado antes dela. `NoCredentialsError`, `PartialCredentialsError`, `CredentialRetrievalError`, `TokenRetrievalError`, os erros de SSO e a falha de `AssumeRole` ou `AssumeRoleWithWebIdentity` durante a resolução (um `ClientError` de outra operação, pesquisa infra `RTY-09`) **propagam como defeito** (decisão de 2026-10-23; NX-02): saída 70, com o tipo da exceção no relatório. Uma credencial que expira no meio da execução tem o mesmo destino (§10.4).
+- A mesma regra (perfil nomeado explícito e as configurações do STS fixadas na sessão para o provedor interno de credenciais) vale para os runners hospedados do KI-08 e do KI-10, que a implementam no próprio código, fora de `src/` (decisão C).
 
 ## 5. Preflight de identidade
 
 ### 5.1 Procedimento
 
-Antes de construir qualquer porta, uma única `GetCallerIdentity` com a sessão do perfil nomeado (com o perfil do §3.4, precedida pela `AssumeRole` do provedor de credenciais, §4.4). A operação não exige permissão nenhuma e responde mesmo sob negação explícita (V-06; pesquisa infra `IAM-06`). Em `drivers/sts.py`:
+Antes de construir qualquer porta, uma única `GetCallerIdentity` com a sessão do perfil nomeado (com o perfil do §3.4, precedida pela `AssumeRoleWithWebIdentity` do provedor de credenciais, §4.4). A operação não exige permissão nenhuma e responde mesmo sob negação explícita (V-06; pesquisa infra `IAM-06`). Em `drivers/sts.py`:
 
 ```python
 class ProfileNotConfigured(Exception):
@@ -410,7 +426,7 @@ def caller_identity(session: object, region: str) -> object:
 `StorageError` e `ResponseLost` são os de `adapters/s3_receipts.py`, importados, não duplicados, como já faz `s3_states.py`. O julgamento é puro, em `composition.judge_identity(answer, configuration) -> Preflight`.
 
 **Tradução de erros de `drivers/sts.py` e `drivers/s3_configuration.py` (decisão C).** É a tabela do driver S3 da CL-11, sem linha própria desta CL:
-- `ClientError` cujo `operation_name` é a operação chamada vira `StorageError(status, code, message)`, com os valores da resposta (BC-01): `response.ResponseMetadata` e `response.Error` são dicionários, `type(HTTPStatusCode) is int` (sem impor faixa nova; `bool` é recusado), `Error.Code` é `str`, inclusive vazio; `Error.Message`, se ausente, vira `''`, e, se presente, é `str`. Estrutura ou tipo ilegível é o defeito `TransportDefect` da CL-11, com o `ClientError` em `__cause__`. O `ClientError` de outra operação, como a `AssumeRole` do provedor de credenciais, propaga (pesquisa infra `RTY-09`);
+- `ClientError` cujo `operation_name` é a operação chamada vira `StorageError(status, code, message)`, com os valores da resposta (BC-01): `response.ResponseMetadata` e `response.Error` são dicionários, `type(HTTPStatusCode) is int` (sem impor faixa nova; `bool` é recusado), `Error.Code` é `str`, inclusive vazio; `Error.Message`, se ausente, vira `''`, e, se presente, é `str`. Estrutura ou tipo ilegível é o defeito `TransportDefect` da CL-11, com o `ClientError` em `__cause__`. O `ClientError` de outra operação, como a `AssumeRole` ou a `AssumeRoleWithWebIdentity` do provedor de credenciais, propaga (pesquisa infra `RTY-09`);
 - uma exceção do conjunto `ResponseLost` da CL-11 (`ConnectionError`, `HTTPClientError`, `IncompleteReadError`, `FlexibleChecksumError` e `ResponseParserError` do botocore, e `urllib3.exceptions.HTTPError`) vira `ResponseLost` só se esta chamada enviou o pedido, registrado no `before-send` do próprio cliente; sem envio, propaga (NX-01);
 - `AttributeError`, `TypeError` ou `ValueError` levantados pela chamada do SDK depois que o marcador `before-parse` disparou viram `ResponseLost`: é o corpo que o botocore não consegue analisar. Antes do marcador, propagam como defeito. O marcador é desligado antes de cada chamada, e só a chamada do SDK fica dentro do `try` (regra do marcador, CL-13);
 - todo o resto propaga sem tradução (NX-02): credencial, SSO, `ParamValidationError`, a recusa da guarda e qualquer outra exceção.
@@ -424,7 +440,7 @@ def caller_identity(session: object, region: str) -> object:
 | membro ausente ou que não é texto; `Arn` fora dessas formas | `NOT_CONCLUDED` | 2 |
 | `StorageError` (por exemplo 403 `ExpiredToken`) ou `ResponseLost` | `NOT_CONCLUDED` | 2 |
 | `ProfileNotConfigured` | — (`ConfigurationError`) | 2 |
-| credencial, SSO, `AssumeRole`, `ParamValidationError` ou outra exceção | — (propaga) | 70 |
+| credencial, SSO, `AssumeRole`, `AssumeRoleWithWebIdentity`, `ParamValidationError` ou outra exceção | — (propaga) | 70 |
 
 O formato `assumed-role/<nome da role>/<nome da sessão>` é o da referência do IAM e o do exemplo oficial de `GetCallerIdentity` (V-06, V-12); como `role_arn` não admite caminho (§3.2), a comparação pelo nome é exata.
 
@@ -446,7 +462,7 @@ O formato `assumed-role/<nome da role>/<nome da sessão>` é o da referência do
 - `ExpectedBucketOwner` em toda chamada: um bucket de mesmo nome recriado por outra conta responde 403 (V-09, V-10; pesquisa infra `SRV-07`), que não se distingue da falta de permissão e é `NOT_CONCLUDED` (§6.4): nenhuma escrita, pelo N2.
 - O check de repositórios cobre os 16 repositórios do catálogo, e não só os membros da release (a V1 conferia só os membros: `87e59b4:scripts/pipeline/release/lifecycle.py` L55-63); O-8, decidida pelo integrador (decisão B).
 - **Um só tipo de registro de check (decisão B).** A composição converte o `RepositoryCheck` da CL-13 em `DestinationCheck`, por papel: `check` é `registry-repositories`; `passed` `True`, `False` e `None` dão `PASSED`, `FAILED` e `NOT_CONCLUDED`; `permission` é `ecr:DescribeRepositories`; `detail` são os `findings` unidos por `; `, ou, sem nenhum, um texto que diz que os 16 repositórios conferem. A CL-09 não tem outro tipo de registro de check.
-- As permissões da coluna 3 estão na role operator/pipeline `distroless-v2-dev-operator`, aprovisionada externamente por chamado ou CLI, com uma única policy inline e nenhuma managed policy, sem recurso Terraform para essa role ou sua policy (decisão do owner de 2026-10-23; CL-10). A lista cobre exatamente (decisões E e G7): no bucket de registros, `s3:ListBucket` sem condição de prefixo e `s3:ListBucketVersions` no ARN do bucket; `s3:GetObject` e `s3:GetObjectVersion` em `v2/*`, inclusive `v2/HOM/*` (§10.4); `s3:PutObject` somente em `v2/DEV/receipts/*`, `v2/DEV/evidence/*` e `v2/DEV/state/*`; e `s3:GetBucketVersioning` e `s3:GetBucketPolicy` no ARN do bucket; no ECR, nos 16 `image-base-*`, `ecr:DescribeImages`, `ecr:BatchGetImage`, `ecr:PutImage` e `ecr:DescribeRepositories`. Nada de exclusão, `UpdateImageStorageClass`, `PutImageTagMutability`, `PutLifecyclePolicy`, `PutBucketPolicy`, `PutBucketVersioning` nem `PutLifecycleConfiguration`; o que o verificador real precisar entra pela CL-14 (pesquisa infra `V2-03`).
+- As permissões da coluna 3 estão na role operator/pipeline `itau-github-repo-factory-distroless-v2`, aprovisionada externamente por chamado ou CLI, com uma única policy inline e nenhuma managed policy, sem recurso Terraform para essa role ou sua policy (decisão do owner de 2026-10-23; CL-10). A lista cobre exatamente (decisões E e G7): no bucket de registros, `s3:ListBucket` sem condição de prefixo e `s3:ListBucketVersions` no ARN do bucket; `s3:GetObject` e `s3:GetObjectVersion` em `v2/*`, inclusive `v2/HOM/*` (§10.4); `s3:PutObject` somente em `v2/DEV/receipts/*`, `v2/DEV/evidence/*` e `v2/DEV/state/*`; e `s3:GetBucketVersioning` e `s3:GetBucketPolicy` no ARN do bucket; no ECR, nos 16 `image-base-*`, `ecr:DescribeImages`, `ecr:BatchGetImage`, `ecr:PutImage` e `ecr:DescribeRepositories`. Nada de exclusão, `UpdateImageStorageClass`, `PutImageTagMutability`, `PutLifecyclePolicy`, `PutBucketPolicy`, `PutBucketVersioning` nem `PutLifecycleConfiguration`; o que o verificador real precisar entra pela CL-14 (pesquisa infra `V2-03`).
 
 ### 6.2 Agregação e uso
 
@@ -538,7 +554,7 @@ O construtor confere o cliente como o construtor do driver S3 da CL-11 o confere
 | `--env ENV` | obrigatório: `DEV` ou `HOM` | obrigatório: `DEV` | obrigatório: `DEV` | `choices`; os casos de uso de execução e reconciliação são só DEV (`usecases.py` L445, L823) |
 | `--op-id OP` | obrigatório | obrigatório | obrigatório: o `op_id` desta invocação, que vira `ExecutorContext.op_id` no reparo | `OperationId.parse` e ação `promote`; `recover` é uso inválido (CL-05A §8) |
 | `--release REF` | opcional | opcional | — | `r<run>-a<attempt>` (`ReleaseId.parse`) ou `<owner>/<name>@r<run>-a<attempt>`, a forma de `str(ReleaseRef)` (`identity.py` L223-224) |
-| `--resume` | opcional, só com `--release` | opcional, só com `--release` | — | LC-41: só com release explícita; a CLI local é disparo manual por natureza |
+| `--resume` | opcional, só com `--release` | opcional, só com `--release` | — | LC-41: só com release explícita e autorização manual; no workflow real, essa atestação é da M4-01 (§7.5), não é inferida do simples uso da CLI |
 | `--window ID` | opcional | obrigatório | obrigatório com `--mode repair`; opcional com `inspect` | `^[a-z0-9][a-z0-9-]{2,62}$`; igual a `authorized_window` (§3.3) |
 | `--mode MODE` | — | — | opcional: `inspect` (padrão) ou `repair` | valores de `ReconcileMode` |
 | `--operation OP` | — | — | opcional: a operação reconciliada; sem ele, a descoberta pelos holds | `OperationId.parse`, ação `promote`, diferente de `--op-id` |
@@ -553,7 +569,7 @@ Toda regra da tabela que só depende dos argumentos (presença, `choices`, padr�
 
 Depois da composição, a CLI faz uma única chamada `ports.policies.accepted_producers()` (o snapshot da CL-08, sem I/O):
 - `<owner>/<name>@r<run>-a<attempt>`: exatamente um produtor aceito com esse `repository` dá a `ReleaseRef`; nenhum ou mais de um é saída 2 (`error.kind = "RELEASE"`);
-- `r<run>-a<attempt>`: exatamente um produtor aceito dá a `ReleaseRef`; senão, saída 2. Com o produtor aceito decidido em 2026-10-23 (só a V2, `repository_id` 1424800881, `owner_id` 178685987), a forma curta sempre resolve;
+- `r<run>-a<attempt>`: exatamente um produtor aceito dá a `ReleaseRef`; senão, saída 2. Se o owner confirmar a proposta D5 de aceitar somente a V2 (`repository_id` 1424800881, `owner_id` 178685987), a forma curta resolverá nesse snapshot de políticas;
 - uma release inexistente não é assunto da resolução: o plano responde `BLOCKED` (`usecases.py` L136-146).
 
 ### 7.4 Fluxo de cada comando
@@ -572,8 +588,8 @@ Em todos: a CLI lê o relógio de parede (`started_at`), monta a `Invocation`, c
 
 - O workflow passará `--op-id "op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"`. `run_id` é único por execução do workflow no repositório e não muda no re-run; `run_attempt` começa em 1 e cresce a cada re-run (V-14). Um re-run é, portanto, uma operação nova, como manda a D-IDENTITY ("A rerun (attempt + 1) is a new operation", `identity.py` L10-12).
 - A CLI não lê variáveis de ambiente: o `op_id` chega sempre como argumento explícito.
-- A M4-01 define o resto: o concurrency group por destino (M2-08), a forma da janela no Actions e a atestação do `resume` em disparo manual (a V1 exigia `GITHUB_EVENT_NAME == 'workflow_dispatch'`: `87e59b4:scripts/pipeline/release/lifecycle.py` L410-412).
-- Nas execuções locais, o `op_id` é declarado no registro da janela (§10.1; decisão O-3).
+- A M4-01 define o resto: o concurrency group por destino (M2-08), a forma da janela no Actions e a atestação do `resume` em disparo manual (a V1 exigia `GITHUB_EVENT_NAME == 'workflow_dispatch'`: `87e59b4:scripts/pipeline/release/lifecycle.py` L410-412). A CLI não atesta o tipo de evento por ler o ambiente, e a existência da trust não autoriza `resume`: B-OPEN-1 e a definição operacional da M4-01 continuam pendentes. A remoção da presunção de que toda CLI é manual não cria campo, parâmetro ou gate de atestação nesta fatia nem aprova a execução AWS desse caminho.
+- Nas simulações locais/offline, o `op_id` é declarado no arranjo/registro; na execução real com a operator OIDC, o workflow fornece run/attempt como acima. O-3 continua como convenção proposta, sem autorizar uma identidade IAM local.
 
 ## 8. Códigos de saída
 
@@ -751,16 +767,16 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
 
 ### 9.7 Exemplo (abreviado)
 
-`promote` sobre o arranjo de D-02, com composição injetada; valores reais do protótipo, trechos omitidos marcados com `…`. Os bytes exatos ficam nas fixtures (§11.2).
+`promote` sobre o arranjo de D-02, com composição injetada; valores sintéticos do arranjo da KI-06, com o nome/ARN da role e a sessão de exemplo atualizados à decisão OIDC; trechos omitidos marcados com `…`. Os bytes exatos ficam nas fixtures (§11.2).
 
 ```text
 {
   "command": "promote",
   "configuration": {"account": "712107929769", "authorized_window": "dev-2026102401", "clock": "system",
-                    "environment": "DEV", "fixed_now": null, "policies_dir": "…", "profile": "distroless-v2-dev-operator",
+                    "environment": "DEV", "fixed_now": null, "policies_dir": "…", "profile": "itau-github-repo-factory-distroless-v2",
                     "records": {"base_prefix": "", "bucket": "712107929769-distroless-v2-records-dev", "policy_deny_sids": […]},
                     "region": "us-east-1", "registry": {"repository_prefix": "image-base-"},
-                    "role_arn": "arn:aws:iam::712107929769:role/distroless-v2-dev-operator"},
+                    "role_arn": "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"},
   "environment": "DEV",
   "error": null,
   "execution": {
@@ -795,15 +811,15 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
                          "units": ["go1-26", "python3-13", "python3-14"]},
            "release": {…}, "requested": null, "resume": false, "status": "EXECUTABLE", "units": […]},
   "preflight": {"detail": "", "expected": {"account": "712107929769",
-                                           "role_arn": "arn:aws:iam::712107929769:role/distroless-v2-dev-operator"},
+                                           "role_arn": "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"},
                 "observed": {"account": "712107929769",
-                             "arn": "arn:aws:sts::712107929769:assumed-role/distroless-v2-dev-operator/claude-m2-02",
-                             "user_id": "AROAEXAMPLE:claude-m2-02"},
+                             "arn": "arn:aws:sts::712107929769:assumed-role/itau-github-repo-factory-distroless-v2/github-r200-a1",
+                             "user_id": "AROAEXAMPLE:github-r200-a1"},
                 "result": "MATCH"},
-  "provenance": {"arguments": {…}, "caller_arn": "arn:aws:sts::712107929769:assumed-role/distroless-v2-dev-operator/claude-m2-02",
+  "provenance": {"arguments": {…}, "caller_arn": "arn:aws:sts::712107929769:assumed-role/itau-github-repo-factory-distroless-v2/github-r200-a1",
                  "config_sha256": "…", "executor": {"package": "distroless-factory", "revision": null,
                                                     "version": "0.1.0.dev0"},
-                 "finished_at": "…", "operator": "claude-m2-02", "policies": […], "started_at": "…"},
+                 "finished_at": "…", "operator": "github-r200-a1", "policies": […], "started_at": "…"},
   "reconciliation": null,
   "record": "operation-report",
   "schema_version": 1,
@@ -811,18 +827,18 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
 }
 ```
 
-## 10. Execução local controlada e G1 (M2-08, M3-10)
+## 10. Execução controlada pela CLI e G1 (M2-08, M3-10)
 
 ### 10.1 Janela
 
-A janela é o registro escrito pelo owner que autoriza uma sessão AWS (acordo §11; decisão de 2026-10-23). Para uma execução pela CLI, ele contém:
+A janela é o registro escrito pelo owner que autoriza uma sessão AWS (acordo §11). Com a trust atual da operator, a execução real pela CLI acontece em um job do repositório V2 numa branch admitida por `refs/heads/*`, usando o perfil de web identity do §3.4. Publicar o histórico e um workflow no repositório entra no caminho crítico da demonstração, mas push, workflow e janela continuam exigindo suas autorizações próprias. Não há autorização implícita para executar com credenciais administrativas locais. O registro contém:
 
 | Campo | Conteúdo |
 | --- | --- |
 | identificador | igual a `authorized_window` |
 | ambiente, conta e região | DEV, 712107929769, us-east-1 |
-| operador e sessão | quem executa e o nome de sessão do perfil, que aparece no ARN |
-| perfil e role | o nome do perfil local e `arn:aws:iam::712107929769:role/distroless-v2-dev-operator` |
+| operador e sessão | quem conduz a janela, o workflow/ref/run/attempt que executa e o nome de sessão do perfil, que aparece no ARN; esses identificadores são procedência, não condições novas da trust |
+| perfil e role | o nome do perfil web identity configurado no runner e `arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2`; o token vem do próprio job, nunca de uma identidade IAM local |
 | executor | o SHA do checkout instalado e a versão da CLI (`revision` só depois da M4-11) |
 | configuração e políticas | `config_sha256` e o SHA-256 de cada arquivo de política (ou o SHA do checkout de `policies/`) |
 | sequência autorizada | os comandos em ordem, o `op_id` de cada um e as escritas permitidas: `promote` grava estados, recibos e eventos em `v2/DEV/*` e o `stable` dos `image-base-*` das unidades da release; `repair` grava só holds, eventos e estados |
@@ -847,16 +863,16 @@ Depois do `promote`: `inspect` e a leitura independente do Kiro (M3-12), que con
 
 ### 10.4 Limites declarados
 
-- **Sem trava, lease nem fencing** (ADR-0011 A.4, OPEN). Nada técnico impede um segundo terminal; a detecção é só indireta (`STALE_PLAN`, `OPERATION_REUSED`, releitura de estado divergente com `RecordIntegrityError`, CL-07 §A.5).
+- **Sem trava, lease nem fencing** (ADR-0011 A.4, OPEN). Nada técnico impede outro job ou invocação admitido pela trust; a detecção é só indireta (`STALE_PLAN`, `OPERATION_REUSED`, releitura de estado divergente com `RecordIntegrityError`, CL-07 §A.5).
 - Os checks do destino rodam antes do caso de uso e não se repetem durante a execução.
-- Uma interrupção (Ctrl-C com 130, `kill`, suspensão da máquina, sessão expirada com 70) deixa holds e efeitos desconhecidos, possivelmente sem relatório: `inspect` antes de tudo. As roles da V2 têm sessão máxima de 3 600 s (pesquisa infra `IAM-05`). Perto do fim, o botocore renova a sessão com outra `AssumeRole` (uma tentativa, §4.4): entre 15 e 10 minutos do fim, uma falha é ignorada e a sessão atual continua; nos últimos 10, ela propaga e termina a invocação com 70 no meio da execução (`botocore/credentials.py:80-81` e `:596-633`). A invocação precisa terminar antes dos últimos 10 minutos da sessão.
+- Uma interrupção (Ctrl-C com 130, `kill`, suspensão da máquina, sessão expirada com 70) deixa holds e efeitos desconhecidos, possivelmente sem relatório: `inspect` antes de tudo. As roles da V2 têm sessão máxima de 3 600 s (pesquisa infra `IAM-05`). Perto do fim, o botocore pode renovar a sessão pelo provedor (`AssumeRoleWithWebIdentity` no perfil operator; `AssumeRole` em perfil IAM local), sempre com uma tentativa por chamada (§4.4): entre 15 e 10 minutos do fim, uma falha é ignorada e a sessão atual continua; nos últimos 10, ela propaga e termina a invocação com 70 no meio da execução (`botocore/credentials.py:80-81` e `:596-633`). A invocação precisa terminar antes dos últimos 10 minutos da sessão.
 - A admissão do `op_id` lê todos os ambientes (N4, `usecases.py` L393-415): na composição DEV, isso inclui as chaves `v2/HOM/...` **do bucket DEV**. A role operator/pipeline externa, com a policy inline especificada na CL-10, lê `v2/*` inteiro, inclusive `v2/HOM/*` (decisão E; G2 §8.1, item 9, D8i), e um 403 ali encerra a tentativa (`PORT_ERROR`, saída 3). A admissão contra o HOM real é da M2-06.
 - A unicidade dos `op_id` locais é organizacional (O-3).
 - O check da política é alarme de deriva (§6.5).
 
 ### 10.5 O que o §11 do acordo libera
 
-Nada, por este contrato. A CL-09 define o que a autorização de uma janela precisa conter para uma execução pela CLI e qual é o GO/NO_GO; a autorização é do owner. O owner autorizou o uso de suas credenciais locais administrativas para o provisionamento aprovado. Isso não define os principals da trust, o executor ou a sequência de uma janela operacional. A role operator/pipeline e sua única policy inline são externas ao Terraform (CL-10); a role de conformidade continua separada e gerenciada pela fundação. Cada aplicação ou execução continua limitada ao escopo e à janela autorizados, sem autorização implícita deste contrato.
+Nada, por este contrato. A CL-09 define o registro e o GO/NO_GO de uma execução pela CLI; a autorização de cada janela continua com o owner. O apply do Terraform continua só com o owner, com o próprio perfil nomeado; os agentes não usam esse perfil nem executam apply. A exceção expressa do acordo §11 e da CL-10 §5.2 cobre apenas o Codex usando o perfil administrativo explicitamente declarado para inventário de leitura e preparo IAM da operator DEV; não abrange janelas de conformidade, escritas S3/ECR, promoção ou HOM. A role operator/pipeline e sua única inline são externas ao Terraform (CL-10 §4.7), com a trust OIDC do §3.4; a conformance continua separada e gerenciada pela fundação. Esta CL não autoriza push, workflow nem troca da identidade da janela.
 
 ## 11. Testes
 
@@ -866,8 +882,8 @@ A suíte `tests/` nunca acessa rede nem AWS (acordo §8). Os testes de driver us
 
 | Módulo | Cobre |
 | --- | --- |
-| `tests/unit/test_composition.py` | exemplo do §3.4 válido no 3.12 e no 3.15; cada forma inválida do §3.1 e do §3.2, com o caminho na mensagem (UTF-8 inválido, BOM, TOML inválido, chave e tabela repetidas, tamanho, booleano no lugar de inteiro, data-hora local, chave a mais, chave ausente, perfil `default` em qualquer caixa); restrições do §3.3; a tabela fixa (O-12): conta ou região de outro ambiente recusada com o caminho; `policies_dir` relativo resolvido para caminho absoluto a partir do diretório do arquivo de configuração, com outro diretório corrente, antes do `PolicyDirectory`; a ordem do §4.2: nenhuma chamada STS quando os passos 1 a 5 recusam, e nenhum módulo de `drivers` importado quando os passos 1 a 4 recusam; `boto3`, `botocore` e `urllib3` fora de `sys.modules` depois de importar `cli` e `composition` num interpretador novo; a recusa padrão nomeando CL-12, CL-13 e CL-14, sem carregar `boto3`; o preflight com `aws` falso, que recebe perfil e região em `open_session`, cada linha do §5.2, e o conteúdo de `PreflightRefused`; o `MISMATCH` também com um cliente STS real sob `Stubber`, cuja resposta traz outra role; `ProfileNotConfigured` vira saída 2; nenhuma credencial do dublê aparece no relatório; e uma composição real de ponta a ponta: `aws` falso cujo `records_transport` é `ModelTransport(FakeBucket(page_size=1))`, backends injetados com os fakes dos casos de uso, as políticas do `policies/` do repositório (CL-08), `FixedClock`, rodando `plan` por `main(argv, compose=functools.partial(compose, aws=…, backends=…))`, com releases do produtor aceito pela CL-08 |
-| `tests/unit/drivers/test_sts.py` | endpoint `https://sts.us-east-1.amazonaws.com`, tentativas `{'mode': 'standard', 'total_max_attempts': 1}`, tempos de 10 s e 30 s e endpoint configurado ignorado (V-07, V-08); outro endpoint resolvido é recusado sem envio; exatamente um envio de `GetCallerIdentity` por chamada; a fixação completa da sessão do §4.4 (V-17 e V-20), incluindo a região recebida, default `Config`, flags e timeouts dos clientes STS externo e interno: com um perfil que assume role, num arquivo de configuração do próprio teste com as chaves de exemplo da documentação, `AssumeRole` e `GetCallerIdentity` vão ao endpoint regional com uma tentativa cada, mesmo com região/endpoint/retries hostis no perfil e `AWS_ENDPOINT_URL_STS`, `AWS_STS_REGIONAL_ENDPOINTS=legacy`, `AWS_MAX_ATTEMPTS=9`, FIPS/dual-stack habilitados e modo adaptive no ambiente, e uma `AssumeRole` com `Throttling` propaga como `ClientError` de `AssumeRole`, sem segunda tentativa (respostas programadas num `before-send` registrado na sessão do botocore, porque o `Stubber` não alcança o cliente interno do provedor); `ClientError` de `GetCallerIdentity` vira `StorageError(status, code, message)`, e o de outra operação propaga; timeouts e falhas de conexão depois do envio viram `ResponseLost`, e antes dele propagam; corpo estruturalmente malformado vira `ResponseLost` depois do marcador `before-parse`, e `AttributeError`, `TypeError` ou `ValueError` antes dele propagam; `ProfileNotFound` vira `ProfileNotConfigured`; com `Stubber`, a requisição não tem parâmetros |
+| `tests/unit/test_composition.py` | exemplo do §3.4 válido no 3.12 e no 3.15; os seis `policy_deny_sids` literais do exemplo/fixture conferem com o fixture de política de registros da CL-10 e fazem o julgamento por Sid/Effect passar; outro prefixo DEV, mesmo lexicalmente válido, é recusado antes de qualquer cliente ou porta; cada forma inválida do §3.1 e do §3.2, com o caminho na mensagem (UTF-8 inválido, BOM, TOML inválido, chave e tabela repetidas, tamanho, booleano no lugar de inteiro, data-hora local, chave a mais, chave ausente, perfil `default` em qualquer caixa); restrições do §3.3; a tabela fixa (O-12): conta ou região de outro ambiente recusada com o caminho; `policies_dir` relativo resolvido para caminho absoluto a partir do diretório do arquivo de configuração, com outro diretório corrente, antes do `PolicyDirectory`; a ordem do §4.2: nenhuma chamada STS quando os passos 1 a 5 recusam, e nenhum módulo de `drivers` importado quando os passos 1 a 4 recusam; `boto3`, `botocore` e `urllib3` fora de `sys.modules` depois de importar `cli` e `composition` num interpretador novo; a recusa padrão nomeando CL-12, CL-13 e CL-14 na entrega CO-07, sem carregar `boto3` (depois da CO-08, somente essa asserção passa a esperar CL-12 e CL-14, por delegação da CL-13 §13.1); o preflight com `aws` falso, que recebe perfil e região em `open_session`, cada linha do §5.2, e o conteúdo de `PreflightRefused`; o `MISMATCH` também com um cliente STS real sob `Stubber`, cuja resposta traz outra role; `ProfileNotConfigured` vira saída 2; nenhuma credencial do dublê aparece no relatório; e uma composição real de ponta a ponta: `aws` falso cujo `records_transport` é `ModelTransport(FakeBucket(page_size=1))`, backends injetados com os fakes dos casos de uso, as políticas do `policies/` do repositório (CL-08), `FixedClock`, rodando `plan` por `main(argv, compose=functools.partial(compose, aws=…, backends=…))`, com releases do produtor aceito pela CL-08 |
+| `tests/unit/drivers/test_sts.py` | endpoint `https://sts.us-east-1.amazonaws.com`, tentativas `{'mode': 'standard', 'total_max_attempts': 1}`, tempos de 10 s e 30 s e endpoint configurado ignorado (V-07, V-08); outro endpoint resolvido é recusado sem envio; exatamente um envio de `GetCallerIdentity` por chamada; a fixação completa da sessão do §4.4 (V-17 e V-20), incluindo a região recebida, default `Config`, flags e timeouts dos clientes STS externo e interno: com um perfil que assume role, num arquivo de configuração do próprio teste com as chaves de exemplo da documentação, `AssumeRole` e `GetCallerIdentity` vão ao endpoint regional com uma tentativa cada, mesmo com região/endpoint/retries hostis no perfil e `AWS_ENDPOINT_URL_STS`, `AWS_STS_REGIONAL_ENDPOINTS=legacy`, `AWS_MAX_ATTEMPTS=9`, FIPS/dual-stack habilitados e modo adaptive no ambiente, e uma `AssumeRole` com `Throttling` propaga como `ClientError` de `AssumeRole`, sem segunda tentativa (respostas programadas num `before-send` registrado na sessão do botocore, porque o `Stubber` não alcança o cliente interno do provedor); `ClientError` de `GetCallerIdentity` vira `StorageError(status, code, message)`, e o de outra operação propaga; timeouts e falhas de conexão depois do envio viram `ResponseLost`, e antes dele propagam; corpo estruturalmente malformado vira `ResponseLost` depois do marcador `before-parse`, e `AttributeError`, `TypeError` ou `ValueError` antes dele propagam; `ProfileNotFound` vira `ProfileNotConfigured`; com `Stubber`, a requisição não tem parâmetros; acrescentar o caso de perfil web identity da operator, com token fictício criado em `TemporaryDirectory`, um `AssumeRoleWithWebIdentity` e um `GetCallerIdentity` interceptados, sem envio real, ambos com endpoint regional/10 s/30 s/uma tentativa sob ambiente hostil; erro do provedor com `operation_name=AssumeRoleWithWebIdentity` propaga sem ser convertido no erro da chamada de preflight; um `Throttling` do provedor não é repetido. O teste não requer token real nem workflow |
 | `tests/unit/drivers/test_s3_bucket_configuration.py` | as duas chamadas com `Bucket` e `ExpectedBucketOwner`; cliente exclusivo de `new_s3_client` com os quatro mecanismos da CL-11 e a lista de duas operações: outra operação, outro host e segundo envio recusados pela guarda, sem envio; construtor que recusa cliente de outra região ou com endpoint diferente de `https://s3.<region>.amazonaws.com`; um envio; 301 sem redirecionamento seguido; `ClientError` da operação vira `StorageError(status, code, message)`; timeouts depois do envio viram `ResponseLost`; corpo malformado depois do marcador `before-parse` vira `ResponseLost`; outras exceções propagam |
 | `tests/unit/adapters/test_destination.py` | cada linha do §6.4 com transporte roteirizado; `gates_passed` para toda combinação de resultados, inclusive nenhum check |
 | `tests/unit/test_cli_operations.py` | §7.2: cada uso inválido com saída 2, saída padrão vazia e nenhuma chamada a `compose`; cada linha do §8.2 ao §8.5 com composições injetadas sobre `usecase_fakes`; as fixtures do §11.2 byte a byte; saída padrão com exatamente um documento JSON; resumo na saída de erro; defeito com 70 e traceback; nenhuma chamada de porta além das dos casos de uso, e `accepted_producers` uma vez com `--release`; os testes de `units` continuam intocados e verdes |
@@ -914,7 +930,7 @@ STS, S3 e ECR reais; IAM; a política real do bucket; o redirecionamento real; a
 ### 12.1 CO-07 (Codex)
 
 - **Novos:** `src/distroless_factory/composition.py`; `src/distroless_factory/adapters/destination.py`; `src/distroless_factory/drivers/sts.py`; `src/distroless_factory/drivers/s3_configuration.py`; `tests/unit/test_composition.py`; `tests/unit/test_cli_operations.py`; `tests/unit/composition_fakes.py`; `tests/unit/adapters/test_destination.py`; `tests/unit/drivers/test_sts.py`; `tests/unit/drivers/test_s3_bucket_configuration.py`; `tests/fixtures/config/dev.toml`; os 12 arquivos do §11.2 em `tests/fixtures/cli/`.
-- **Alterado, por delegação do integrador:** `src/distroless_factory/cli.py`. Nenhum arquivo de `tests/architecture/**` (§2.3).
+- **Alterado, por delegação do integrador:** `src/distroless_factory/cli.py`; a criação de `src/distroless_factory/composition.py` listada acima tem a mesma delegação, somente nos limites desta CL. Nenhum arquivo de `tests/architecture/**` (§2.3).
 - **Pré-requisitos da base, do integrador:** o commit que publica este contrato, filho de `30235dd` (com `drivers/__init__.py`, `tests/unit/drivers/__init__.py`, a regra de fronteira do §2.3, o extra `aws` com `urllib3` e os `policies/**` da CL-08); depois, integradas nesta ordem (decisão E), a CO-06 (CL-10, com a fundação e a especificação da role operator/pipeline externa manual, e CL-11, com `client_config`, `new_s3_client`, `S3CallGuard`, `S3CallScope` e `TransportDefect`) e a CO-05 (CL-08, com o provedor por arquivo, o `PolicyDirectory`, a `provenance` e os relógios) (§4.2, §4.3).
 - **Intocados:** `lifecycle/**`, `catalog/**`, `adapters/s3_receipts.py`, `adapters/s3_states.py`, os codecs e `json_records.py`, os drivers da CL-08 e da CL-11, `pyproject.toml` (o extra `aws` foi publicado pelo integrador, §2.3), `policies/**`, `tests/architecture/**`, `README.md`, `__init__.py`, `__main__.py`, `tests/unit/test_cli.py`, `tests/unit/lifecycle/usecase_fakes.py`, `tests/unit/adapters/model_transport.py` e `scripted_transport.py`, `tests/reference_s3/**`, `tests/contracts/**` e `docs/**`.
 
@@ -927,7 +943,9 @@ STS, S3 e ECR reais; IAM; a política real do bucket; o redirecionamento real; a
 
 ### 12.3 Integrador, depois da integração
 
-`README.md` (comandos operacionais); acordo §2 (`composition.py` vira arquivo central); quadro (CO-07, M2-02); roadmap (M1-09, M2-01, M2-02, M2-09, M2-11 e M3-10).
+`README.md` (comandos operacionais); acordo §2 (`composition.py` passa a arquivo central; encerra-se a delegação de criação da CO-07); quadro (CO-07, M2-02); roadmap (M1-09, M2-01, M2-02, M2-09, M2-11 e M3-10).
+
+**Decisão operacional posterior às sondas históricas.** O owner escolheu e provisionou a operator GitHub OIDC, renomeou-a para `itau-github-repo-factory-distroless-v2` e confirmou o padrão `repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881:ref:refs/heads/*`. Isso atualiza a configuração/fixtures acima, não reclassifica V-17/V-20 como prova de uma autenticação OIDC hospedada. O cenário web identity é requisito do teste futuro; nenhuma chamada real é alegada nesta consolidação.
 
 ## 13. Fatos externos e verificações
 
@@ -957,7 +975,7 @@ Fatos usados aqui que vêm de fora do repositório. As verificações `V-` foram
 | V-20 | completar somente as quatro variáveis de V-17 deixa o STS interno com FIPS/dual-stack herdados e timeouts 60/60; a receita completa do §4.4 fixa endpoint regional, 10/30 e uma tentativa tanto na AssumeRole interna quanto na GetCallerIdentity. Sucesso envia uma de cada; throttling interno envia só uma AssumeRole e propaga seu ClientError | sonda delegada desta consolidação, Python 3.15.0, boto3/botocore 1.43.114, perfil e credenciais fictícios somente em memória, XML local e Endpoint._send totalmente interceptado; nenhuma rede ou arquivo | VERIFIED offline; não é prova de STS hospedado nem ampliação retroativa de V-17 |
 | RT-01 a RT-05 (ECR) | tentativas padrão do botocore e o ajuste `total_max_attempts=1` com modo `standard` | pesquisa ECR, com `botocore/configprovider.py`, `args.py` e `retries/` | VERIFIED |
 | NX-01, NX-02, NX-03, BC-01, RP-01 (ECR) | exceções de transporte e de credencial; formato de `ClientError`; respostas não validadas; tempos padrão | pesquisa ECR | VERIFIED |
-| DR-01, DR-02, DR-04, IAM-01, Q-T4 (ECR) | `DescribeRepositories` com até 100 nomes numa requisição; campos de mutabilidade e exclusão; nomes válidos; ação IAM; conta, região e regra de repositório vindas da configuração | pesquisa ECR | VERIFIED; o comportamento de uma lista com nomes ausentes segue UNVERIFIED (DR-01), por isso a CL-13 faz um `DescribeRepositories` por repositório (decisão B), e `RepositoryNotFoundException` é `FAILED` |
+| DR-01, DR-02, DR-04, IAM-01, Q-T4 (ECR) | `DescribeRepositories` com até 100 nomes numa requisição; campos de mutabilidade e exclusão; nomes válidos; ação IAM; conta e região vindas da configuração; prefixo DEV validado como `image-base-` e regra de repositório no helper `image_base_repositories` da CL-13 | pesquisa ECR | VERIFIED; o comportamento de uma lista com nomes ausentes segue UNVERIFIED (DR-01), por isso a CL-13 faz um `DescribeRepositories` por repositório (decisão B), e `RepositoryNotFoundException` é `FAILED` |
 | infra `IAM-03`, `IAM-05`, `IAM-08` | nome de sessão (2 a 64 caracteres `[\w+=,.@-]`), sessão máxima de 3 600 s, nome de role (1 a 64) | `research-facts.txt` | VERIFIED |
 | infra `RTY-03`, `RTY-06`, `RTY-09`, `RTY-10`, `RTY-11` | ajustes sensíveis ao ambiente; redirecionador do S3; `ClientError` alheio na renovação de credencial; guarda de um envio; veto ao redirecionamento | `research-facts.txt` | VERIFIED |
 | infra `S3-06`, `SRV-01`, `SRV-07`, `S3-10`, `V2-03`, `PKG-02`, `STB-01`, `STB-07` | 15 minutos depois do versionamento; consistência; `ExpectedBucketOwner`; root e a política; ações dos gates; teste de fronteiras e importação tardia; técnicas de teste offline | `research-facts.txt`, `research-s3-facts.txt` | VERIFIED |
@@ -968,7 +986,7 @@ Fatos usados aqui que vêm de fora do repositório. As verificações `V-` foram
 **Defeitos materiais** (comportamento observável contra este contrato; bloqueiam e voltam à CO-07 numa branch nova a partir da base de integração):
 1. Arquivo fora do §12.1, inclusive qualquer mudança em `tests/architecture/**`, `pyproject.toml`, `ports.py`, `policies/**` ou nos `__init__.py`; dependência de runtime nova; `src` importando `tests`.
 2. Qualquer mudança no comportamento ou nos códigos de `units`.
-3. Rede antes do passo 6 do §4.2; mais de uma `GetCallerIdentity`, ou requisição STS com nova tentativa ou fora do endpoint regional (inclusive a `AssumeRole` do provedor de credenciais, §4.4); porta construída antes do `MATCH`; ou `compose` padrão que não recuse o modo AWS nomeando CL-12, CL-13 e CL-14.
+3. Rede antes do passo 6 do §4.2; mais de uma `GetCallerIdentity`, ou requisição STS com nova tentativa ou fora do endpoint regional (inclusive `AssumeRole`/`AssumeRoleWithWebIdentity` do provedor de credenciais, §4.4); porta construída antes do `MATCH`; ou `compose` padrão que não recuse o modo AWS nomeando os contratos dos backends ainda ausentes: CL-12/CL-13/CL-14 na entrega CO-07; CL-12/CL-14 depois da entrada registry da CO-08 (CL-13 §13.1).
 4. Configuração aceita fora do §3.2 e do §3.3, ou recusada dentro deles; mensagem sem o caminho pontuado.
 5. Preflight com resultado diferente do §5.2 em qualquer linha; perfil `default` aceito; credencial do ambiente usada com perfil explícito; endpoint STS não regional aceito.
 6. Check do destino com resultado diferente do §6.4, inclusive 401 ou 403 que não seja `NOT_CONCLUDED`; leitura do bucket com mais de um envio, redirecionamento seguido, endpoint não regional aceito ou guarda que não use as peças da CL-11 (§4.3); tradução de erro diferente do §5.1 em `drivers/sts.py` ou `drivers/s3_configuration.py`; `promote` que não entrega o agregado ao caso de uso; reparo que roda sem `True`; checks em `inspect`.

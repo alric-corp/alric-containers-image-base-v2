@@ -6,11 +6,11 @@
 | Estado | **ALINHADO para publicação pelo integrador**, com as correções da revisão adversarial preservadas (§16) e os alinhamentos A, C, E e G incorporados. D8j continua pendente (§12, OD-1); declarar o extra não é aprová-la. Não se declara aqui nova implementação, validação ou execução AWS. A execução hospedada depende de uma janela autorizada (§11) |
 | Base | Referência técnica auditada: `30235dddb4be64682fad9c87d4f8176e09c02db6`, de `v2-00/claude-foundation`; a revisão anterior registrou 634 testes, 0 falhas e 0 skips (632 em `bd0a24d`; REV-01). São contagens históricas, não validação deste alinhamento. Portas, adapters, codecs e casos de uso citados são os dessa referência. A base da CO-06 será o SHA completo que publicar conjuntamente estes contratos, a fronteira por módulo e o extra com três pins (§13.1), informado no brief; uma branch móvel não substitui esse SHA |
 | Regras herdadas | [G2 §8.1](contrato-evidencias-g2.md): item 1 (tipos, exceções e regras do transporte), item 4 (páginas e cursores), item 5 (create-once), item 6 (matriz, relato, defeito que propaga), item 8 (modelo de teste) e item 9 (D8g a D8j). [CL-07 §A](contrato-adapters-s3-cl-07.md): A.1, A.4, A.5 e A.6. [Acordo](acordo-de-trabalho.md): §1, §2, §3, §8 e §11. A fronteira `drivers` e o extra `aws` do integrador (§2.2, §3). Decisões D-A1 a D-A13 e alinhamentos A, C, E e G do integrador (2026-10-23), com pendências do owner no §12 e a role de operação manual conforme decisão posterior do owner. O que este documento não diz vale como lá |
-| Responsáveis | contrato, arquivos centrais e integração: Claude. Driver S3 e testes offline (CO-06): Codex. Runner hospedado, autoteste, relatório e revisão independente (KI-08): Kiro. D8j, perfis, trust, criação manual da role de operação com uma única policy inline, janela e autorização: owner. A role de conformidade é separada, conforme CL-10 |
+| Responsáveis | contrato, arquivos centrais e integração: Claude. Driver S3 e testes offline (CO-06): Codex. Runner hospedado, autoteste e relatório (KI-08); revisão independente do driver no gate da CO-06 (KI-09): Kiro. D8j, perfis, trust da conformidade, janela e autorização: owner. A role operator externa já foi provisionada pelo Codex sob autorização do owner e segue a configuração da CL-10. A role de conformidade é separada, conforme CL-10 |
 | Gate de aceite | um gate único por entrega, na integração (§14): CO-06 (transporte, no mesmo gate da parte Terraform da CO-06, que segue a CL-10) e KI-08 (relatório hospedado); o M1-08 do roadmap fica pronto com o aceite do KI-08. Defeito material bloqueia; observação editorial vai para o backlog do [roadmap](roadmap-v2.md) §8, sem nova rodada |
 | Evidência | pesquisa offline de 2026-10-23 (`research-s3-boto3`, `research-infra`), sondas próprias do rascunho (`draft-cl11`, em especial `probes3`) e a revisão adversarial (`review-cl11`: a suíte em `bd0a24d` e em `30235dd`, a fronteira de `30235dd` com o driver de referência, as sondas do rascunho repetidas sobre `30235dd`, a fronteira em preparação na worktree e as sondas REV-02 a REV-07), todas sem rede para a AWS e sem credenciais; documentação pública e metadados do PyPI conferidos em 2026-10-23 (§15). Marcas: **[V]** verificado, **[P]** provável, **[N]** não verificado |
 
-Consolidação preparada pelo Codex na branch própria `v2-03/codex-aws-contract-alignment`, a pedido do owner durante a pausa do integrador, a partir dos rascunhos arquivados de 2026-10-23. Não modifica a branch do Claude nem inicia implementação. As pendências explícitas do owner continuam abertas; os dois trechos colados não transmitidos não são tratados como decisões. Referências à publicação pelo integrador descrevem o gate futuro, não uma integração já realizada.
+Consolidação preparada pelo Codex a pedido do owner, a partir dos rascunhos do integrador de 2026-10-23. Esta proposta incorpora correções da revisão de `885841d` e aguarda integração controlada; não declara implementação nem abre janela AWS. As confirmações do owner indicadas no contrato continuam pendentes.
 
 ## Resumo normativo do alinhamento
 
@@ -20,9 +20,9 @@ Consolidação preparada pelo Codex na branch própria `v2-03/codex-aws-contract
 4. O extra `aws` tem os três pins do §2.2, mas D8j continua pendente de resposta explícita do owner. Declarar metadados não aprova a dependência nem autoriza execução.
 5. `S3CallGuard`/`S3CallScope` são as peças públicas reutilizáveis do §4.1. Configuração de bucket usa outro cliente exclusivo e somente `GetBucketVersioning`/`GetBucketPolicy`; `S3Transport` continua com suas três operações.
 6. Configuração de uma tentativa, guarda, veto e supressão do redirecionador impedem reenvio. O marcador `before-parse` distingue três falhas do analisador SDK de defeitos anteriores; não autoriza retry.
-7. `ClientError` ilegível da operação é `TransportDefect`; erro de outra operação propaga. `StorageError`/`ResponseLost` continuam nos módulos existentes dos adapters.
+7. `ClientError` ilegível da operação é `TransportDefect`; erro de outra operação propaga. `StorageError` e `ResponseLost` continuam em `adapters/s3_receipts.py` (CL-13 I-4); `s3_states.py` e os drivers os importam de lá, sem duplicar.
 8. A CL-10 é a autoridade IAM: operador lê `v2/*` de DEV/HOM, mas escreve somente os três prefixos DEV do §9.5. Não recebe exclusão nem escrita HOM.
-9. Este alinhamento não demonstra conformidade hospedada nem preenche principal de trust ou autorização de janela. Disponibilidade de credenciais administrativas locais não substitui essas delimitações.
+9. A operator externa `itau-github-repo-factory-distroless-v2` usa OIDC do repositório V2, com IDs exatos e `refs/heads/*` (CL-10). A conformidade mantém trust IAM separada. Este alinhamento não demonstra conformidade hospedada nem autoriza janela; a exceção já executada de preparo IAM pelo Codex não libera outros agentes ou etapas.
 
 Objetivo: o primeiro transporte concreto dos dois adapters S3 já integrados. `S3TerminalReceipts` (CL-06) e `S3UnitStates` (CO-03) continuam iguais, e passam a falar com o S3 da V2 por um driver boto3 que faz exatamente uma requisição HTTP por chamada. A segunda metade do contrato é a suíte hospedada que prova, no bucket de conformidade da V2, o que o modelo offline só supõe (roadmap M1-08 e M3-05, etapa AWS-1).
 
@@ -32,7 +32,7 @@ Objetivo: o primeiro transporte concreto dos dois adapters S3 já integrados. `S
 
 | Fora desta CL | Onde fica |
 | --- | --- |
-| Terraform da fundação DEV (buckets, políticas de recursos, role de conformidade e ECR); especificação da role de operação externa/manual com uma policy inline; read-back da fundação e do IAM efetivo | CL-10 (CO-06 Terraform sem role de operação; owner cria a role externa; KI-09 confere) |
+| Terraform da fundação DEV (buckets, políticas de recursos, role de conformidade e ECR); especificação da role de operação externa/manual com uma policy inline; read-back da fundação e do IAM efetivo | CL-10 (CO-06 Terraform sem role de operação; role externa já preparada sob autorização do owner; KI-09 confere) |
 | Composição das portas, arquivo de configuração, escolha de bucket e prefixo por ambiente, gates globais (conta, região do bucket, versionamento, política), CLI de operação | CL-09 (CO-07); roadmap M1-09, M2-09 e M3-10 |
 | Os outros drivers de D-A10: leitor de políticas e relógio do sistema | CL-08 (CO-05), na mesma capacidade `drivers`, com as concessões de módulo dela; as regras 1 a 3 do §3 valem só para o driver S3 |
 | Trust e permissões das roles, perfis dos agentes, prova da trust | CL-10; o §9.5 e o §11 desta CL só repetem o que o KI-08 usa, e a CL-10 prevalece |
@@ -64,14 +64,14 @@ Toda decisão abaixo é do integrador, dentro das decisões D-A citadas; as que 
 | # | Decisão | Base |
 | --- | --- | --- |
 | C11-01 | Uma classe implementa os dois protocolos; nenhum adapter, porta ou caso de uso muda | D-A9; G2 §8.1 item 1; CL-07 A.1 |
-| C11-02 | Extra opcional `aws` com pins exatos de `boto3`, `botocore` e `urllib3`, publicados pelo integrador; T-05 confere todo pin, e T-29 trava o urllib3; núcleo sem dependência. D8j continua pendente (§2) | alinhamento A; `30235dd`; REV-07; OD-1 |
+| C11-02 | Extra opcional `aws` com pins exatos de `boto3`, `botocore` e `urllib3`, publicados pelo integrador; T-05 confere todo pin, e T-29 trava o urllib3; núcleo sem dependência. D8j continua pendente (§2) | D-A9; alinhamento A; `30235dd`; REV-07; PUT-01, CKS-01, RTY-06, RTY-07, PKG-01; a dependência em si é OD-1 |
 | C11-03 | Capacidade `drivers/`, não pura, no teste de fronteira do integrador; a forma publicada é por módulo; as regras do §3 para o driver S3 são conferidas de novo no T-07, sem editar `tests/architecture/**` | D-A10; `30235dd`; REV-02, REV-07 |
 | C11-04 | Cliente injetado; `client_config()` e `new_s3_client(session, region)` como única forma de construí-lo; nenhuma sessão implícita | D-A7, D-A9; lição V1-17 |
 | C11-05 | O construtor recusa um cliente configurado de outro jeito em tudo o que é detectável, e o efeito do resto é conferido no envio | P-01, P-02 |
 | C11-06 | Uma tentativa: `retries={'mode': 'standard', 'total_max_attempts': 1}` | RTY-01, RTY-02, RTY-04 |
 | C11-07 | Guarda no `before-send`: um envio por chamada, lista fechada de operações por instância (§4.1), só o host esperado, SigV4, dono esperado, cabeçalhos condicionais e, nas escritas, carga assinada e soma SHA-256 conferidas | RTY-10; P-04 a P-06, P-23 |
 | C11-08 | Veto no `needs-retry` e supressão do redirecionador de região (variante G3) | RTY-05, RTY-06, RTY-11; P-06, P-16 |
-| C11-09 | Timeouts de 10 s (conexão) e 30 s (leitura) | recomendação desta CL; OD-6 |
+| C11-09 | Timeouts de 10 s (conexão) e 30 s (leitura) | alinhamento C (iguais em S3, ECR e STS); OD-6 |
 | C11-10 | Somas de verificação: `when_supported` nos dois sentidos e `ChecksumSHA256` explícito em toda escrita; em `Config.s3`, carga assinada e aceleração e dual-stack desligados, para que a seção `s3` do arquivo compartilhado não mude o fio | CKS-01 a CKS-05; P-05, P-23 |
 | C11-11 | Corpo lido por `read()` e fechado em `finally`; limite de 1 MiB; `VersionId` da resposta conferido na leitura por versão | CKS-06, GET-06 |
 | C11-12 | Código reservado `DriverRefusedResponse` para a resposta de sucesso que os tipos do item 1 não representam sem perda; confirmado pelo integrador (G10), sujeito à D8j | G2 §8.1 item 9 (D8j); ERR-04 |
@@ -86,6 +86,7 @@ Toda decisão abaixo é do integrador, dentro das decisões D-A citadas; as que 
 | C11-21 | Preflight do runner com cliente STS de configuração fixa (endpoint configurado ignorado, sem FIPS nem dual-stack, uma tentativa) e endpoint conferido; `AWS_ENDPOINT_URL*`, `AWS_USE_FIPS_ENDPOINT` e `AWS_USE_DUALSTACK_ENDPOINT` recusadas antes de qualquer chamada | D-A7; RTY-03; REV-04 |
 | C11-22 | No runner, um cliente por instância do driver e outro para o observador; envios contados só por um handler passivo registrado depois do guarda | §4.2; P-06 (B21) |
 | C11-23 | Marcador `before-parse`: `AttributeError`, `TypeError` ou `ValueError` da chamada SDK posterior ao marcador vira `ResponseLost`; anterior propaga. Validação do próprio driver fica fora da captura | alinhamento C; CL-13 I-1 |
+| C11-24 | `ClientError` legível exige dicionários `ResponseMetadata` e `Error`, `type(HTTPStatusCode) is int` (nunca `bool`, sem faixa nova), `Code` `str` (inclusive vazio), `Message` `str` ou ausente (`''`); senão, `TransportDefect` | explicitação da interface comum já descrita no §6, CL-09 §5.1 e CL-13; proposta consolidada para aceite na integração, sem categoria nova de erro |
 
 ## 2. Dependência (D8j)
 
@@ -121,9 +122,9 @@ aws = ["boto3==1.43.114", "botocore==1.43.114", "urllib3==2.8.0"]
 ### 2.3 Ambiente de desenvolvimento, testes e README
 
 - Venv de cada frente, com caminhos absolutos (acordo §3): `python3.12 -m venv <worktree>/.venv` e `<worktree>/.venv/bin/python -m pip install -e '<worktree>[aws]'` (o mesmo em 3.15). Instalação normal: `<worktree>/.venv/bin/python -m pip install '<worktree>[aws]'`; a verificação do acordo com o pacote instalado e a suíte rodada fora da raiz continua igual, agora com o extra.
-- Comando da suíte: o mesmo do acordo §8 (`<worktree>/.venv/bin/python -m unittest discover -s <worktree>/tests -t <worktree>`), agora com o extra instalado. Sem ele, os módulos de `tests/unit/drivers/` e `tests/unit/hosted/` falham na importação: **erro, nunca skip**. Nenhum teste usa `skipUnless` por disponibilidade do SDK.
-- `README.md` (integrador): em "Requisitos", "núcleo sem dependência de runtime; o extra `aws` (boto3, botocore e urllib3 pinados conforme a OD-1, CL-11) é exigido pelo transporte S3, pelo runner hospedado e pela suíte de testes"; em "Instalar", os comandos acima e a instalação só do núcleo (`pip install .`); em "Testar", a exigência do extra e a frase "os testes do driver S3 usam as chaves de exemplo da documentação da AWS num ambiente sem credenciais e nunca abrem conexão".
-- Acordo §8 (integrador): "dependências de runtime vazias no núcleo; o extra `aws` está declarado com pins registrados (CL-11, OD-1); a implementação que o usa depende da decisão explícita D8j".
+- Comando da suíte: o mesmo do acordo §8 (`<worktree>/.venv/bin/python -m unittest discover -s <worktree>/tests -t <worktree>`), agora com o extra instalado. Sem ele, os módulos de teste do driver S3 em `tests/unit/drivers/` e os de `tests/unit/hosted/` falham na importação: **erro, nunca skip**; os testes de políticas e relógio da CL-08 na mesma pasta não importam o SDK. Nenhum teste usa `skipUnless` por disponibilidade do SDK.
+- `README.md` (integrador): registra o núcleo sem dependências, os três pins do extra `aws` e a D8j pendente; mostra a instalação só do núcleo e, depois da D8j, com `[aws]`; informa que os testes do driver S3 exigem o extra, usam as chaves de exemplo da documentação da AWS em ambiente sem credenciais reais e substituem o envio (conteúdo equivalente ao publicado).
+- Acordo §8 (integrador): núcleo sem dependências de runtime, extra `aws` com pins registrados e D8j explicitamente pendente antes da implementação dos drivers (conteúdo equivalente ao publicado).
 
 ## 3. Capacidade `drivers/` e fronteiras
 
@@ -132,12 +133,12 @@ O teste de fronteira (`tests/architecture/test_boundaries.py`) é arquivo centra
 1. **`distroless_factory.drivers.s3` importa só:** da biblioteca padrão, `PURE_STDLIB` (`collections`, `dataclasses`, `enum`, `functools`, `itertools`, `re`, `typing`) e mais `base64`, `hashlib`, `threading` e `urllib.parse`, este pelo nome pontuado exato (`from urllib import parse` e `import urllib.request` são recusados); de terceiros, `boto3`, `botocore` e `urllib3`, com submódulos; do pacote, só `distroless_factory.adapters.s3_receipts` e `distroless_factory.adapters.s3_states`, e nomes deles. Nunca `os`, `io`, `pathlib`, `subprocess`, `socket`, `catalog`, `lifecycle`, os codecs, outro módulo de `drivers`, `tests` nem a raiz do pacote: o driver não lê perfil, chave, arquivo nem variável de ambiente (§4.1).
 2. **Builtins:** nenhum de `FORBIDDEN_BUILTINS`, inclusive `open`.
 3. **Relógio:** o driver não lê o relógio.
-4. **Quem importa `drivers`:** somente a composição da CL-09 e os módulos de `drivers`; nenhuma capacidade pura nem a CLI importam drivers. Só a CLI importa composição, que usa imports tardios para manter o catálogo sem SDK (T-06). `drivers.s3_configuration` reutiliza as peças públicas de `drivers.s3`; nenhuma capacidade pura passa a importar drivers.
+4. **Quem importa `drivers`:** dentro de `src/`, somente a composição da CL-09 e os módulos de `drivers`; nenhuma capacidade pura nem a CLI importam drivers. Só a CLI importa composição, que usa imports tardios para manter o catálogo sem SDK (T-06). `drivers.s3_configuration` reutiliza as peças públicas de `drivers.s3`. Nesta CL nenhum módulo de `src/` fora de `drivers` importa `drivers`; os consumidores desta entrega ficam fora de `src/`: `tests/unit/drivers/`, `tests/unit/hosted/` e `hosted/`.
 5. **`drivers/__init__.py`** (integrador, já em `30235dd`) só com docstring e sem import, para que `import distroless_factory.drivers` não exija o SDK (P-12, REV-03).
 
-**Forma central publicada, por módulo (A).** `DRIVER_CAPABILITIES` permite `adapters` e `lifecycle`; `DRIVER_MODULES` concede explicitamente os imports padrão e de terceiros de cada módulo. `drivers.s3` recebe a regra 1. `FORBIDDEN_BUILTINS`, inclusive `open`, vale em drivers; `CLOCK_READERS` contém só `distroless_factory.drivers.clock`; somente composição e drivers importam drivers, e somente CLI importa composição. `adapters` recebe `hashlib` para os tipos da CL-08. As concessões dos módulos `s3_configuration`, `sts`, `ecr`, `policy_files` e `clock` são as das CLs 08, 09 e 13; a do ECR inclui `urllib3` (G3), sem ampliar S3. A forma ampla de `30235dd` é somente antecedente histórico (REV-02), não alternativa autorizada.
+**Forma central publicada, por módulo (A).** `DRIVER_CAPABILITIES` permite `adapters` e `lifecycle`; `DRIVER_MODULES` concede a `drivers.s3` exatamente a parte de biblioteca padrão e de terceiros da regra 1 (`base64`, `hashlib`, `threading`, `urllib.parse`; `boto3`, `botocore`, `urllib3`). A parte de pacote da regra 1 não é central: a capacidade admite qualquer módulo de `adapters`, `lifecycle` e `drivers`; o T-07 específico de S3 recusa `lifecycle`, os codecs e outro módulo de `drivers` em `drivers.s3`, sendo obrigatório e não redundante. `FORBIDDEN_BUILTINS`, inclusive `open`, vale em drivers; `CLOCK_READERS` contém só `distroless_factory.drivers.clock`; dentro de `src/`, somente composição e drivers importam drivers, e somente CLI importa composição. `adapters` tem `hashlib` entre as extras (já em `30235dd`; CL-13 §6.3, decisão A); os módulos puros da CL-08 não o importam (CL-08 §2.1). As concessões dos módulos `s3_configuration`, `sts`, `ecr`, `policy_files` e `clock` são as das CLs 08, 09 e 13; a do ECR inclui `urllib3` (G3), sem ampliar S3. A forma ampla de `30235dd` é somente antecedente histórico (REV-02), não alternativa autorizada.
 
-O integrador publica a forma por módulo antes da CO-06, que não muda `tests/architecture/**`. A CL-08 tem suas concessões de I/O em `policy_files` e de relógio em `clock`; as regras 1 a 3 acima valem somente para `drivers.s3`. O arcabouço S3 do §8.2 não proíbe arquivos temporários nos testes CL-08/CL-09.
+O integrador publica a forma por módulo antes da CO-06, que não muda `tests/architecture/**`. A CL-08 tem suas concessões de I/O em `policy_files` e de relógio em `clock`; a regra 1 é específica de `drivers.s3`; as regras 2 e 3 valem centralmente para todo módulo de `drivers` (a 3, salvo `drivers.clock`). O arcabouço S3 do §8.2 não proíbe arquivos temporários nos testes CL-08/CL-09.
 
 ## 4. Construtor e configuração
 
@@ -218,6 +219,8 @@ class S3Transport:
 - `TransportDefect` herda só de `Exception`: não é `ValueError`, `TypeError` nem `PortError`. Os casos de uso capturam `ValueError` (`usecases.py:463,572`) e o transformariam em `INVALID_RECORD`; um defeito do transporte precisa propagar como defeito (G2 §8.1 item 6, D).
 
 **Peças públicas reutilizáveis (C, G11).**
+
+- `TransportDefect` é compartilhado (G4, G11): `drivers.sts` e `drivers.s3_configuration` (CL-09) e `drivers.ecr` (CL-13) o importam de `distroless_factory.drivers.s3` e nunca definem outra classe; nome, módulo e base (só `Exception`) fazem parte da interface pública.
 
 - `S3CallGuard` recebe um cliente exclusivo criado por `new_s3_client`, valida cliente, bucket, dono, região e configuração do §4.2 e instala os ganchos do §7. `allowed_operations` é um `frozenset` não vazio contido em `{'PutObject', 'GetObject', 'ListObjectVersions', 'GetBucketVersioning', 'GetBucketPolicy'}`. Uma operação fora do conjunto da instância é recusada. Não há cliente global nem guarda compartilhada entre clientes.
 - `S3Transport` usa `frozenset({'PutObject', 'GetObject', 'ListObjectVersions'})`. A CL-09 usa outro cliente exclusivo e `frozenset({'GetBucketVersioning', 'GetBucketPolicy'})`. Isso não acrescenta métodos/operações de configuração ao `S3Transport`, nem muda os cinco métodos dos seus protocolos.
@@ -410,9 +413,9 @@ Variante G3 adotada (RTY-11). Uma resposta 301, 302 ou 307, um 400 `Authorizatio
 | Arquivo | Conteúdo |
 | --- | --- |
 | `tests/unit/drivers/aws_offline.py` | auxiliares: ambiente hermético, sessão com as chaves de exemplo, proibição de rede, respostas canônicas (`AWSResponse`), respondedor roteirizado do `before-send`, montadores de XML |
-| `tests/unit/drivers/test_s3_configuration.py` | T-01 a T-09 |
-| `tests/unit/drivers/test_s3_mapping.py` | T-10 a T-17, com o `Stubber` |
-| `tests/unit/drivers/test_s3_wire.py` | T-20 a T-29, com respostas canônicas no `before-send` (T-29, com o `urlopen` do urllib3 substituído) |
+| `tests/unit/drivers/test_s3_configuration.py` | T-01 a T-09 e T-33 |
+| `tests/unit/drivers/test_s3_mapping.py` | T-10 a T-17 e T-35, com o `Stubber` e a injeção descrita no T-35 |
+| `tests/unit/drivers/test_s3_wire.py` | T-20 a T-29 e T-34, com respostas canônicas no `before-send` (T-29, com o `urlopen` do urllib3 substituído) |
 | `tests/unit/drivers/test_s3_adapters_over_driver.py` | T-30 a T-32: os dois adapters sobre o driver |
 
 ### 8.2 Regras do arcabouço (todo teste do driver S3 desta CL)
@@ -461,6 +464,9 @@ Variante G3 adotada (RTY-11). Uma resposta 301, 302 ou 307, um 400 `Authorizatio
 | T-30 | `S3TerminalReceipts(S3Transport(...)).create(V1)` com `base_prefix='runs/w1/'` | `CREATED` com exatamente quatro chamadas na ordem `list_object_versions`, `put_object`, `list_object_versions`, `get_object`, com os parâmetros exatos; os bytes enviados são o vetor V1 da G2 (504 bytes, SHA-256 `d2fd2384…`) |
 | T-31 | `S3UnitStates` sobre o driver: `read` com 404 `NoSuchKey`; `write(S1)` | `None`; um `put_object` sem `IfNoneMatch` e um `get_object`, confirmados; os bytes enviados são o vetor S1 da CL-07 |
 | T-32 | recomendados: `read` de recibo com chave listada fora do prefixo de base; `S3UnitStates.read` com 403; `create` pelo caminho do 412 | `Indeterminate`; `AccessDenied`; `ALREADY_PRESENT` |
+| T-33 | outro cliente exclusivo de `new_s3_client` com `S3CallGuard(..., allowed_operations=frozenset({'GetBucketVersioning', 'GetBucketPolicy'}))` | um envio permitido por chamada; outra operação, outro host e segundo envio recusados com `TransportDefect`, sem envio; `S3Transport` continua com três operações |
+| T-34 | `ListObjectVersions` 200 com XML bem formado e membro estruturalmente inválido, por exemplo `<MaxKeys>x</MaxKeys>`, por resposta canônica; os mesmos três tipos injetados antes do marcador (`before-sign.s3`) | `ResponseLost` com a exceção em `__cause__`; antes do marcador, a exceção propaga sem tradução |
+| T-35 | `ClientError` da operação com status `bool`, `Code` ou `Message` não textual e `Error` fora de dicionário; criar uma exceção válida e alterar seu `response` antes da injeção quando o construtor/Stubber não representar a forma ilegível | `TransportDefect` com o `ClientError` em `__cause__`; usar a técnica de `Stubber` ou a injeção de exceção no `before-send` já autorizadas no §8.2 |
 
 O rascunho de referência deste contrato (`draft-cl11/probes3/draft_driver.py`, só evidência, não código do repositório) reproduz T-01 a T-03, T-09, T-10, T-14, T-15, T-17, T-20 a T-28, T-30 e T-31 em Python 3.12.13 e 3.15.0 (P-06 a P-11, P-22, P-23), e a revisão repetiu essas sondas sobre `30235dd` com os mesmos resultados e prototipou T-06, T-07 e T-29 (REV-02, REV-03, REV-05); o Codex implementa contra o contrato, não contra o rascunho.
 
@@ -517,9 +523,9 @@ Validação antes de qualquer chamada AWS (saída 2, uso inválido):
 
 Antes de qualquer escrita, nesta ordem, sem repetição. Na primeira janela, a prova da trust da CL-10 §5.5 vem antes do runner (§11.1, etapa 10).
 
-1. O runner segue a sequência completa da CL-09 §4.4: cria primeiro `botocore.session.Session()`, fixa nela região `us-east-1`, STS regional, endpoints configurados ignorados, FIPS/dual-stack desligados, uma tentativa e o default `Config` de 10 s/30 s, e só depois cria `boto3.session.Session(botocore_session=<essa sessão>, profile_name=<perfil>)`. Tudo ocorre antes de criar qualquer cliente ou resolver credenciais, para alcançar também a `AssumeRole` interna. O perfil explícito remove as credenciais do ambiente da cadeia (P-18); nenhuma configuração externa é editada. A conferência observa endpoint e configuração efetivos, conforme a nuance de `meta.config` em CL-09 V-20.
+1. O runner segue a sequência completa da CL-09 §4.4: cria primeiro `botocore.session.Session()`, fixa nela região `us-east-1`, STS regional, endpoints configurados ignorados, FIPS/dual-stack desligados, uma tentativa e o default `Config` de 10 s/30 s, e só depois cria `boto3.session.Session(botocore_session=<essa sessão>, profile_name=<perfil>)`. Tudo ocorre antes de criar qualquer cliente ou resolver credenciais, para alcançar também a `AssumeRole` interna. O perfil explícito remove as credenciais do ambiente da cadeia (P-18); nenhuma configuração externa é editada. A conferência observa endpoint e configuração efetivos, conforme a nuance de `meta.config` descrita na CL-09 §4.4 (V-20).
 2. `sts.get_caller_identity()`, com um cliente STS da mesma sessão criado com `Config(region_name='us-east-1', retries={'mode': 'standard', 'total_max_attempts': 1}, connect_timeout=10, read_timeout=30, ignore_configured_endpoint_urls=True, use_fips_endpoint=False, use_dualstack_endpoint=False)`, e só depois de conferir `sts.meta.endpoint_url == 'https://sts.us-east-1.amazonaws.com'`. Sem isso, `AWS_ENDPOINT_URL_STS` ou `AWS_ENDPOINT_URL` mandariam a conferência de identidade para outro endpoint, e `AWS_USE_FIPS_ENDPOINT` mudaria o host (REV-04). `Account` precisa ser `712107929769` e `Arn`, exatamente `arn:aws:sts::712107929769:assumed-role/distroless-v2-dev-conformance/<session-name>` (IAM-06). Senão, NO_GO sem nenhuma chamada ao S3.
-3. Um cliente **observador**, `new_s3_client(session, 'us-east-1')`, sem driver, para as operações que o driver não oferece. O observador não tem a garantia de um envio, nunca sustenta uma hipótese sobre o driver, só toca `runs/<janela>/`, fora das leituras de bucket, e manda `ExpectedBucketOwner='712107929769'` em toda chamada: `HeadBucket`, `GetBucketVersioning`, `GetBucketPolicy`, `ListObjectVersions`, `DeleteObject`, `PutObject` e `GetObject` aceitam o parâmetro (REV-04).
+3. Um cliente **observador**, `new_s3_client(session, 'us-east-1')`, sem driver, para as operações que o driver não oferece, usado só depois de conferir `observer.meta.endpoint_url == 'https://s3.us-east-1.amazonaws.com'` (alinhamento C); senão, NO_GO sem chamada ao S3. O observador não tem a garantia de um envio, nunca sustenta uma hipótese sobre o driver, só toca `runs/<janela>/`, fora das leituras de bucket, e manda `ExpectedBucketOwner='712107929769'` em toda chamada: `HeadBucket`, `GetBucketVersioning`, `GetBucketPolicy`, `ListObjectVersions`, `DeleteObject`, `PutObject` e `GetObject` aceitam o parâmetro (REV-04).
 4. `head_bucket(Bucket, ExpectedBucketOwner='712107929769')` nos dois buckets: 200, com `x-amz-bucket-region: us-east-1` (S3-11).
 5. `get_bucket_versioning` nos dois buckets: `Status` igual a `Enabled` no versionado; nenhum `Status` no não versionado, que nunca pode ser ligado (SRV-03).
 6. `list_object_versions(Prefix='runs/<janela>/', MaxKeys=1)` nos dois buckets: nada listado. Uma janela reaproveitada é NO_GO; os marcadores criados pelo ciclo de vida não podem se misturar a outra execução (SRV-10).
@@ -544,8 +550,8 @@ A CL-10 é a autoridade única para ações, recursos e trust, inclusive a separ
 | --- | --- | --- |
 | `distroless-v2-dev-conformance` | os dois buckets de conformidade (ARN do bucket) | `s3:ListBucket` (sem condição de prefixo), `s3:ListBucketVersions`, `s3:GetBucketVersioning`; `s3:GetBucketPolicy` opcional |
 | `distroless-v2-dev-conformance` | `<bucket>/runs/*` | `s3:PutObject`, `s3:GetObject`, `s3:GetObjectVersion`, `s3:DeleteObject`, `s3:DeleteObjectVersion` |
-| `distroless-v2-dev-conformance` | qualquer outro recurso, inclusive objetos dos buckets de conformidade fora de `runs/` e o bucket de registros | nenhuma (o H-11 depende disso); sem condição `aws:RequestedRegion` (CL-10 §4.8), e por isso o H-16 espera o erro de região do S3, não um 403 |
-| `distroless-v2-dev-operator` (fora do KI-08; requisito da CL-10 e da CL-09) | bucket de registros | `s3:ListBucket` sem condição de prefixo, para que a chave ausente responda 404 e não 403 (GET-04, S3-03); `s3:ListBucketVersions`; `s3:GetObject` e `s3:GetObjectVersion` em `v2/*`, os dois ambientes, porque a admissão do `ExecutePromotion` lê as chaves de DEV e de HOM (`usecases.py:402-405`) e, no DEV, um bucket só serve os dois prefixos; `s3:PutObject` somente em `v2/DEV/receipts/*`, `v2/DEV/evidence/*` e `v2/DEV/state/*`; `s3:GetBucketVersioning` e `s3:GetBucketPolicy` no bucket para os gates. A role é externa/manual, com uma única policy inline; a CO-06 não a cria por Terraform. A matriz definitiva é CL-10 §4.9; esta linha não autoriza PUT em HOM |
+| `distroless-v2-dev-conformance` | qualquer outro recurso S3, inclusive objetos dos buckets de conformidade fora de `runs/` e o bucket de registros | nenhuma (o H-11 depende disso); permissões ECR da CL-10 §4.8 pertencem ao KI-10, fora do KI-08; sem condição `aws:RequestedRegion` (CL-10 §4.8), e por isso o H-16 espera o erro de região do S3, não um 403 |
+| `itau-github-repo-factory-distroless-v2` (fora do KI-08; requisito da CL-10 e da CL-09) | bucket de registros | `s3:ListBucket` sem condição de prefixo, para que a chave ausente responda 404 e não 403 (GET-04, S3-03); `s3:ListBucketVersions`; `s3:GetObject` e `s3:GetObjectVersion` em `v2/*`, os dois ambientes, porque a admissão do `ExecutePromotion` lê as chaves de DEV e de HOM (`usecases.py:402-405`) e, no DEV, um bucket só serve os dois prefixos; `s3:PutObject` somente em `v2/DEV/receipts/*`, `v2/DEV/evidence/*` e `v2/DEV/state/*`; `s3:GetBucketVersioning` e `s3:GetBucketPolicy` no bucket para os gates. A role é externa/manual, com uma única policy inline; a CO-06 não a cria por Terraform. A matriz definitiva é CL-10 §4.9; esta linha não autoriza PUT em HOM |
 
 ### 9.6 Cenários mínimos
 
@@ -571,7 +577,7 @@ A CL-10 é a autoridade única para ações, recursos e trust, inclusive a separ
 | H-16 | região errada: um driver em us-east-2 (cliente de `new_s3_client(session, 'us-east-2')`) lê uma chave sob `runs/<janela>/` | exatamente um envio e `StorageError` com 301 `PermanentRedirect` [P] ou 400 `AuthorizationHeaderMalformed` [P]. A CL-10 não restringe `aws:RequestedRegion` (§9.5): um 403 é `FAIL`, achado para a CL-10. Um `TransportDefect` de segundo envio é `FAIL`, achado para a CO-06 | RTY-06, RTY-11, D-A9 |
 | H-17 | **Opcional, só com autorização explícita (OD-4).** Uma leitura assinada por HTTP em claro | 403 pelo Deny de TLS. Sem autorização, `NAO_EXECUTADO`, e o Deny fica provado só pela leitura da política (KI-09) | SRV-06 |
 
-Fica para uma janela posterior, fora do KI-08: **H-L1**, o Deny de exclusão em `v2/*` no bucket de registros, por um `DeleteObject` numa chave só de sonda (`v2/DEV/state/__deny-probe__.json`), que deve voltar 403. Nenhuma role da V2 tem `s3:DeleteObject` nesse bucket (CL-10 §4.7 e §4.9), então um 403 do operador não distingue o Deny da política da simples falta de permissão; e a trust da CL-10 deixa o Kiro fora do operador de propósito. Por isso a prova é do owner, com o próprio perfil, a única identidade com permissão de exclusão ali: um 403 dele só pode vir do Deny explícito. O Kiro confere por leitura que nada mudou. Se o Deny faltar, a sonda cria um marcador no bucket de registros; por isso exige autorização própria (OD-7).
+Fica para uma janela posterior, fora do KI-08: **H-L1**, o Deny de exclusão em `v2/*` no bucket de registros, por um `DeleteObject` numa chave só de sonda (`v2/DEV/state/__deny-probe__.json`), que deve voltar 403. Nenhuma role da V2 tem `s3:DeleteObject` nesse bucket (CL-10 §4.7 e §4.9), então um 403 do operador não distingue o Deny da política da simples falta de permissão; e a trust OIDC da operator não concede autorização local à identidade base do Kiro. Por isso a sonda é do owner, com o próprio perfil e permissão de exclusão previamente conferida. Só um 403 atribuível ao Deny específico da política do bucket comprova esse efeito; se outras restrições impedirem distinguir a origem da recusa, registrar `NOT_PROVEN`, sem afirmar prova do Deny por um 403 isolado. O Kiro confere por leitura que nada mudou. Se o Deny faltar, a sonda cria um marcador no bucket de registros; por isso exige autorização própria (OD-7).
 
 ### 9.7 Classificação das hipóteses
 
@@ -607,6 +613,7 @@ Em `--out`: `report.json` (`schema_version` 1) e `report.md` (resumo legível). 
 `tests/unit/hosted/test_s3_conformance_offline.py` (Kiro), na suíte normal, com as regras do §8.2 e o `Stubber` nos clientes STS, observador e do driver:
 
 - cada recusa da validação do §9.2, com zero chamadas AWS, inclusive cada variável `AWS_ENDPOINT_URL*`, `AWS_USE_FIPS_ENDPOINT` e `AWS_USE_DUALSTACK_ENDPOINT`;
+- a sessão segue a receita completa da CL-09 §4.4 antes de qualquer cliente ou credencial: variáveis e default `Config` conferidos na sessão botocore; a `AssumeRole` interna usa endpoint STS regional, uma tentativa e 10/30 s, com envio interceptado, inclusive sob perfil/ambiente hostis (como a V-20 da CL-09);
 - NO_GO, com zero chamadas ao S3, quando o endpoint do cliente STS não é `https://sts.us-east-1.amazonaws.com`;
 - NO_GO com conta errada, role errada e sessão errada, com zero chamadas ao S3;
 - NO_GO com versionamento errado e com janela reaproveitada;
@@ -643,7 +650,7 @@ Cada linha de `unverified[]` tem `id`, `item`, `reason`, `offline_coverage`, `ad
 | --- | --- | --- | --- | --- |
 | 1. Publicar a CL-11 e os arquivos centrais pendentes (§13.1) num SHA filho de `30235dd` | Claude | nenhuma | nenhuma | escopo do integrador |
 | 2. Driver e testes offline (CO-06, transporte) | Codex | nenhuma credencial; testes com as chaves de exemplo | nenhuma | a tarefa CO-06, depois de OD-1 |
-| 3. Revisão independente do driver | Kiro | nenhuma | nenhuma | a tarefa KI-08 |
+| 3. Revisão independente do driver, parte da revisão da CO-06 (antes do gate) | Kiro | nenhuma | nenhuma | a tarefa KI-09 (decisão E) |
 | 4. Gate da CO-06 (§14.1) | Claude | nenhuma | nenhuma | — |
 | 5. Runner e autoteste offline (KI-08), a partir do SHA que integra a CO-06 | Kiro | nenhuma | nenhuma | a tarefa KI-08 |
 | 6. Revisão do runner pelo integrador e integração no SHA usado na janela | Claude | nenhuma | nenhuma | — |
@@ -690,7 +697,7 @@ region = us-east-1
 
 | # | Decisão | Recomendação | Bloqueia |
 | --- | --- | --- | --- |
-| OD-1 | D8j: adoção de boto3 como extra opcional `aws`, com os três pins do §2.2; núcleo sem dependência | resposta explícita do owner ainda pendente: os textos colados mencionados não estão disponíveis neste registro. Publicar metadados não aprova o uso; se recusada, o integrador retira o extra | CO-06, transporte |
+| OD-1 | D8j: adoção de boto3 como extra opcional `aws`, com os três pins do §2.2; núcleo sem dependência | aprovar. Alternativa recusada: faixa `>=1.36.0,<2` (§2.2). Declarar o extra não aprova a D8j; se recusada, o integrador retira o extra | CO-06, transporte |
 | OD-2 | Quem roda a suíte hospedada e quando | Kiro, sozinho, com o perfil da role de conformidade e a sessão `kiro-ki08`; depois do read-back PASS do KI-09 e pelo menos 15 minutos depois do apply; na primeira janela, depois da prova da trust da CL-10 §5.5; no máximo 2 horas; um único processo | M3-05 |
 | OD-3 | Texto exato da autorização | o texto do §11.2, assinado por janela | M3-05 |
 | OD-4 | Sonda de TLS por HTTP em claro (H-17) | não autorizar: o pedido assinado e o token de sessão trafegariam sem TLS; o Deny fica provado pela leitura da política no KI-09 | — |
@@ -708,7 +715,7 @@ No SHA que publica esta CL, antes da CO-06:
 
 - `docs/engineering/contrato-transporte-s3-cl-11.md` (este documento, com o campo Base atualizado);
 - `pyproject.toml`: o extra `aws` com os três pins do §2.2, sem antecipar aprovação da D8j/OD-1;
-- `tests/architecture/test_boundaries.py`: forma por módulo do alinhamento A, com os imports da regra 1 do §3, builtins proibidos, relógio e importadores restritos;
+- `tests/architecture/test_boundaries.py`: forma por módulo do alinhamento A, com a concessão de biblioteca padrão e de terceiros da regra 1 do §3 (a parte de pacote fica no T-07), builtins proibidos, relógio e importadores restritos;
 - `README.md` (§2.3) e `docs/engineering/acordo-de-trabalho.md` §8 (§2.3);
 - `docs/engineering/tarefas-v2-00.md` e `roadmap-v2.md`: entradas da CO-06 (transporte) e do KI-08.
 
@@ -744,12 +751,12 @@ O `report.json`, o `report.md` e tudo o que fica em `_out/` nunca entram em comm
 1. Só os arquivos do §13.2, a partir do SHA do integrador que publica esta CL (§13.1); o `test_boundaries.py` desse SHA passa sem mudança.
 2. `ports.py`, `model.py`, `identity.py`, `rules.py`, `usecases.py`, os adapters, os codecs, os fakes, as fixtures e o modelo do KI-04 sem mudança; `src` não importa `tests`; nenhum módulo de `src/` fora de `drivers` importa `drivers` (a composição da CL-09 será o primeiro).
 3. Interface do §4.1 com as assinaturas dos protocolos (T-04) e das peças reutilizáveis, inclusive a lista de duas operações usada na CL-09; o construtor recusa cada configuração do §4.2 (T-02, T-03) e o cliente sai igual com um arquivo compartilhado hostil (T-09); nenhuma criação implícita de sessão ou cliente, e imports, builtins e relógio dentro das regras 1 a 3 do §3 (T-07); o núcleo importa sem o extra (T-06).
-4. Cada linha do §5 e do §6 tem teste (T-10 a T-17, T-24 a T-28 e casos de marcador/ClientError ilegível do §8.2); uma chamada do SDK por método; nenhum `except` proibido.
+4. Cada linha do §5 e do §6 tem teste (T-10 a T-17, T-24 a T-28, T-34 e T-35); uma chamada do SDK por método; nenhum `except` proibido.
 5. Um envio por chamada: T-21, T-22, T-23 e T-29 passam, com `TransportDefect` em cada recusa do guarda.
 6. T-30 e T-31: os dois adapters sobre o driver, com o vetor V1 e o S1 byte a byte.
 7. Nenhuma credencial lida, nenhuma conexão aberta, ambiente hermético (T-08); efeito na importação dentro do conjunto de T-06; cada pin do extra igual à versão instalada (T-05).
 8. Suíte completa em 3.12 e 3.15, editável e instalada fora da raiz, 0 falhas e 0 skips; todos os testes do SHA de publicação continuam descobertos.
-9. Revisão independente do Kiro nas lentes de envio único, classificação de erros e tradução de chaves; relatório do acordo §10, com as observações não bloqueantes do próprio autor.
+9. Revisão independente do Kiro (KI-09) nas lentes de envio único, classificação de erros e tradução de chaves; relatório do acordo §10, com as observações não bloqueantes do próprio autor.
 
 **Defeito material**, que bloqueia: comportamento observável contra os §4 a §7. Por exemplo: um segundo envio possível; uma exceção traduzida para a classe errada; um `ClientError` de outra operação virando `StorageError`; uma exceção não enviada virando `ResponseLost`; uma chave fora do prefixo de base aceita; `ExpectedBucketOwner` ausente; uma escrita com carga não assinada ou sem `x-amz-checksum-sha256`; corpo lido com `with`; um import, builtin ou leitura de relógio do driver fora das regras 1 a 3 do §3; o núcleo dependente do extra na importação; um teste que pula. **Não bloqueia**, e vai para o backlog: nomes internos, redação de mensagens além dos campos exigidos, testes a mais, refatorações.
 
@@ -785,7 +792,7 @@ Abreviações: `BOTOCORE` = `/Library/Frameworks/Python.framework/Versions/3.15/
 | SRV-01 a SRV-10 | consistência, política, versionamento, criptografia, dono, ciclo de vida | as páginas do S3 User Guide citadas na pesquisa |
 | STB-01 a STB-08 | `Stubber` e o arcabouço do `before-send` | `BOTOCORE/stub.py`; https://docs.aws.amazon.com/botocore/latest/reference/stubber.html; RES `probes/fakes3.py` |
 | DSG-01, DSG-02 [P], DSG-03 [N] | mapeamento de referência; chaves físicas; lacunas para o KI-08 | RES `probes/reference_transport.py`; V2 `contrato-evidencias-g2.md` |
-| PKG-01, PKG-02 | dependências; teste de fronteira | METADATA local; V2 `tests/architecture/test_boundaries.py:16-34,96-126`, em `bd0a24d`: a fronteira vigente é a de `30235dd` (§3, REV-02) |
+| PKG-01, PKG-02 | dependências; teste de fronteira | METADATA local; V2 `tests/architecture/test_boundaries.py:16-34,96-126`, em `bd0a24d`; na revisão, a fronteira vigente era a de `30235dd` (REV-02), substituída pela forma por módulo (alinhamento A, §3) |
 | S3-01 a S3-04 (S3-04 [N]), S3-06, S3-10, S3-11, IAM-06, IAM-07 | política, curingas, permissões, propagação, identidade | https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html; https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_resource.html; https://docs.aws.amazon.com/STS/latest/APIReference/API_GetCallerIdentity.html; https://docs.aws.amazon.com/IAM/latest/UserGuide/troubleshoot_general.html; INF |
 
 **Sondas e leituras deste rascunho** (offline, em `DRF`, botocore 1.43.114, urllib3 2.8.0, Python 3.15.0 e 3.12.13; ambiente isolado por `DRF/probes3/run.sh`, com `PY` apontando para `DRF/venv312` na passada em 3.12; as sondas anteriores, em `DRF/probes`, deram os mesmos resultados com o rascunho anterior do driver). Os IDs W-xx são documentos públicos lidos nesta revisão.
@@ -819,7 +826,7 @@ Abreviações: `BOTOCORE` = `/Library/Frameworks/Python.framework/Versions/3.15/
 | W-01 | as entradas `s3` do botocore 1.36.0 citam os parâmetros `request_checksum_calculation` e `response_checksum_validation` do `Config` e as variáveis `AWS_REQUEST_CHECKSUM_CALCULATION` e `AWS_RESPONSE_CHECKSUM_VALIDATION` | [V] | https://raw.githubusercontent.com/boto/botocore/develop/.changes/1.36.0.json, lida em 2026-10-23 |
 | W-02 | a seção `s3` do perfil guarda opções de transferência da AWS CLI, como `max_concurrent_requests`, e também `use_accelerate_endpoint`, `use_dualstack_endpoint`, `addressing_style` e `payload_signing_enabled` | [V] | https://docs.aws.amazon.com/cli/latest/topic/s3-config.html, lida em 2026-10-23 |
 | S3-KEY | chave de no máximo 1024 bytes em UTF-8; evitar segmentos `.` e `..` | [V] | https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html, reconferida em 2026-10-23 |
-| V2 | protocolos não `runtime_checkable`; leituras dos dois ambientes na admissão; `ValueError` capturado pelos casos de uso; fronteira `drivers` e extra `aws` | [V] | `src/distroless_factory/adapters/s3_receipts.py:56`, `s3_states.py:18,54-66`; `lifecycle/usecases.py:402-405,463,572` (`bd0a24d`, iguais em `30235dd`); `git show 30235dd:tests/architecture/test_boundaries.py` (linhas no §3); `git show 30235dd:pyproject.toml` |
+| V2 | protocolos não `runtime_checkable`; leituras dos dois ambientes na admissão; `ValueError` capturado pelos casos de uso; fronteira `drivers` e extra `aws` | [V] | `src/distroless_factory/adapters/s3_receipts.py:56`, `s3_states.py:18,54-66`; `lifecycle/usecases.py:402-405,463,572` (`bd0a24d`, iguais em `30235dd`); `git show 30235dd:tests/architecture/test_boundaries.py` (histórico; REV-02); `git show 30235dd:pyproject.toml` |
 
 **Revisão adversarial de 2026-10-23** (offline, em `REV`; botocore 1.43.114, urllib3 2.8.0; sondas isoladas por `REV/probes/run.sh`, igual ao do rascunho: `env -i`, arquivos de configuração e credenciais vazios, IMDS desligado, proxies para uma porta fechada, chaves de exemplo; as árvores do V2 lidas só por `git archive`, sem escrita em worktree).
 
@@ -856,6 +863,8 @@ Achados materiais corrigidos neste texto. Cada um traz a evidência no §15.
 | R-12 | Os comandos do runner dependiam do diretório corrente (`.venv/bin/python -m ...`), contra o acordo §3 | §2.3, §9.1, §9.2 e §11.2: caminhos absolutos, `PYTHONPATH` e `-P` |
 | R-13 | O runner cria cinco drivers, e o texto não exigia um cliente por driver, o que o guarda recusaria (B21); a contagem de envios não tinha mecanismo | §4.2 e §9.4; C11-22 |
 | R-14 | A frase "nenhum ponto de entrada importa `drivers`" contrariava a D-A10 (a composição liga os drivers) e `30235dd` | §3 e §14.1, item 2 |
+
+Nota do alinhamento A: R-01 e R-02 descrevem o §3 da revisão anterior; o §3 vigente traz só a forma por módulo publicada, e o T-07 continua obrigatório, porque a parte de pacote da regra 1 não é central.
 
 Observações não bloqueantes (backlog do roadmap §8):
 
