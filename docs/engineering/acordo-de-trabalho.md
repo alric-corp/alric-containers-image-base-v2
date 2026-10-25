@@ -172,6 +172,18 @@ restante deste acordo permanece inalterado.
   e integra; Codex revisa de forma independente. O Claude Code está fora desta
   operação: sua worktree e sua branch são histórico somente de leitura e não
   recebem implementação.
+- **Precedência dos papéis (owner, 2026-10-24).** Esta atribuição de papéis
+  prevalece, a partir de 2026-10-24, sobre toda menção anterior deste acordo que
+  atribua integração ou coordenação ao Codex ou a outro agente — em especial a
+  linha **Vigência** do cabeçalho ("o Codex coordena a publicação e a integração
+  local"), a linha **Integração e contratos compartilhados** da tabela de §1
+  ("Claude, responsável habitual; Codex nesta rodada") e a passagem de §1 em que o
+  Codex "publica a base, coordena entregas e integra localmente". Esses trechos
+  ficam preservados como registro histórico das rodadas anteriores, mas não valem
+  mais como atribuição vigente: a integração é do Kiro Crew e a coordenação do
+  Conductor, conforme o ponto **Papéis** acima. A regra de precedência normativa
+  (contratos > acordo > AGENTS.md > brief) e todas as regras técnicas e de
+  segurança do acordo permanecem inalteradas.
 - **Checkout principal em `develop`.** O checkout principal passa a `develop`,
   protegido; avança somente por `git merge --ff-only` até um SHA aceito.
 - **Isolamento.** Esta tarefa (IN-01) usa a worktree `kiro-handoff-bootstrap` e a

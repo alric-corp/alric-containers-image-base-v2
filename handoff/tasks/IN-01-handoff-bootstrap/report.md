@@ -70,3 +70,31 @@ explícita, após o parecer PASS do Codex no SHA exato.
 
 Nenhum. O worker não contata o Codex; o owner aciona a revisão independente sobre
 o SHA final registrado no Work Ledger.
+
+## Correção F1 (owner, 2026-10-24)
+
+O Codex revisou de forma independente o SHA `6ac88679d91222a43e043c4146031caa7c0709c6`
+(primeira entrega da IN-01) e retornou `IN_01_REVIEW: BLOCKED`, achado F1
+(severidade média): conflito de precedência normativa entre os papéis antigos de
+integração/coordenação atribuídos ao Codex no acordo e a nova atribuição ao Kiro
+Crew. O owner marcou a IN-01 como CORRECTION_REQUIRED (2026-10-24 23:23).
+
+Correção de escopo exclusivamente normativo, por commit corretivo novo sobre
+`6ac8867` (sem amend, rebase ou reset), limitada à allowlist da IN-01:
+
+- `docs/engineering/acordo-de-trabalho.md`: acréscimo, no §13, do ponto
+  **Precedência dos papéis (owner, 2026-10-24)**, que torna a atribuição atual
+  (Kiro Crew integra; Conductor coordena; Codex revisa; owner aceita; Claude fora)
+  prevalente, a partir de 2026-10-24, sobre as menções anteriores que davam
+  integração/coordenação ao Codex — a linha **Vigência** do cabeçalho, a linha
+  **Integração e contratos compartilhados** da tabela de §1 e a passagem de §1 em
+  que o Codex "publica a base, coordena entregas e integra localmente". Esses
+  trechos ficam preservados como registro histórico; deixam de valer apenas como
+  atribuição vigente. Nenhuma regra técnica ou de segurança foi tocada; a
+  precedência normativa (contratos > acordo > AGENTS.md > brief) permanece.
+
+Verificação documental (sem campanha extensa): nenhum teste lê os arquivos da
+entrega (AGENTS.md, CONTRIBUTORS.md, handoff/, acordo) — a única ocorrência em
+`tests/` é um comentário de docstring em `tests/architecture/test_boundaries.py`;
+por isso a suíte não foi reexecutada nesta correção. O SHA final deste commit
+corretivo é registrado no Work Ledger (`work_report`), nunca aqui.
