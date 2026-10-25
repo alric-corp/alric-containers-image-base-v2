@@ -25,7 +25,7 @@ transplante (KI-04, bloqueado) precisará mudar.
 - **Linha V1:** `put_object(...)` levanta `S3Error(412, 'PreconditionFailed')` quando há versão corrente não-delete-marker e `if_none_match` está presente; `ReferenceTransport.put_if_absent` mapeia 412 → `PreconditionFailed`, 409 → `TransportError` (retryável, "lost race with a delete"), `OSError` → `WriteResponseLost`.
 - **AWS documenta:** escrita condicional com o header `If-None-Match: *` só cria o objeto quando a key não existe; caso exista, falha com **412 Precondition Failed**. Escritas condicionais concorrentes para a mesma key podem retornar **409 (ConditionalRequestConflict)**, e o primeiro a concluir vence. ([conditional-writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html))
 - **Veredito:** **confirmado** para 412 e para a semântica "primeiro a concluir vence". O mapeamento 409 → retryável é **confirmado** como classe de erro; o *código* exato (`ConditionalRequestConflict`) é da doc AWS, enquanto o modelo o produz apenas como consequência de um delete concorrente (ramo `409`), o que é uma simplificação.
-- **Transplante precisa:** o adaptador real deve distinguir 409-por-conflito-de-escrita-condicional (duas escritas simultâneas) de 409-por-delete-concorrente; o modelo funde ambos em "retryável". Deve também exigir `s3:PutObject` e, se o bucket impõe `If-None-Match` por policy, tratar o 403 de policy como erro de configuração, não de corrida.
+- **Transplante precisa:** o adaptador real não precisa classificar a causa do 409 — a API expõe **409 (`ConditionalRequestConflict`)** sem garantir um discriminador causal entre conflito de escrita condicional e delete concorrente, de modo que inferir a causa a partir do status/código não é sustentado pela fonte. Preserva-se o erro observado e segue-se o contrato aprovado de tradução/tentativas: o G2 vigente (`docs/engineering/contrato-evidencias-g2.md:662`) já trata o 409 contratado como **`Indeterminate`**, sem releitura. O modelo funde ambos os ramos em "retryável". Deve também exigir `s3:PutObject` e, se o bucket impõe `If-None-Match` por policy, tratar o 403 de policy como erro de configuração, não de corrida.
 
 ## 2. PutObject sobre um delete marker corrente
 
@@ -98,7 +98,7 @@ transplante (KI-04, bloqueado) precisará mudar.
 
 ## O que KI-04 (transplante, bloqueado) precisará decidir
 
-1. Reclassificar 409: conflito de escrita condicional vs delete concorrente (premissa 1).
+1. Não classificar a causa do 409 (a API não garante discriminador causal); preservar o erro observado e seguir o contrato aprovado de tradução/tentativas — 409 contratado como `Indeterminate` no G2 (`docs/engineering/contrato-evidencias-g2.md:662`) (premissa 1).
 2. Verificar a premissa 2 (sucesso sobre delete marker) contra o endpoint real **antes** de depender dela para recovery — leitura hospedada, com perfil nomeado, fora desta rodada.
 3. Exigir versionamento `Enabled` e `s3:ListBucket` na validação do destino (premissas 3 e 5).
 4. Preservar a ausência de fencing nativo como **OPEN**, sem substituí-la por CAS por objeto (premissa 8).
