@@ -1,0 +1,67 @@
+# Exemplo sintético do formato ledger-snapshot.v1, com a forma da exportação v2 do
+# Conductor. Nenhum ID, SHA ou estado deste arquivo é real.
+#
+# Só valem comentários, mapas e listas em bloco, indentados com espaços, e strings
+# entre aspas duplas. O campo "schema" é opcional; quando presente, tem este valor.
+
+schema: "factory-distroless.ledger-snapshot.v1"
+fonte: "Work Ledger do Conductor (exemplo sintético, 3 itens)."
+
+regras:
+  - "Um parecer só conta quando o owner o fornece associado ao SHA exato."
+  - "Aceite de uma tarefa não é presença no develop."
+
+papeis_vigentes:
+  conductor: "coordena, delega e mantém o Work Ledger"
+  kiro_crew: "implementa o que foi autorizado e integra localmente"
+  codex: "revisão independente"
+  owner: "decisões de arquitetura e aceite final"
+
+identificadores:
+  work_ledger: "IN-90, CO-90-F, KI-90"
+  reservas:
+    IN-91: "reservado para outra tarefa; não reutilizar"
+
+tarefas:
+  - id: "IN-90"
+    titulo: "Tarefa de exemplo com revisão aprovada"
+    incremento: "V2-00, linha de integração"
+    status: "revisão dirigida PASS; aguarda o aceite final do owner"
+    responsavel: "Kiro Crew (implementação); Codex (revisão); owner (aceite)"
+    dependencias:
+      - "aceite final do owner"
+    sha_base: "1111111111111111111111111111111111111111"
+    sha_entrega: "3333333333333333333333333333333333333333"
+    entregas_anteriores:
+      - "2222222222222222222222222222222222222222 (1ª entrega)"
+    revisao:
+      - "2222222: IN_90_REVIEW BLOCKED (achado F1)"
+      - "3333333: IN_90_REVIEW PASS (sem defeito material), confirmado pelo owner em 2026-10-25"
+    aceite_owner: "pendente"
+    proximo_passo: "aceite final do owner"
+
+  - id: "CO-90-F"
+    titulo: "Correção de exemplo à espera de revisão"
+    incremento: "CO-90, fundação de exemplo"
+    status: "REVIEW_PENDING: nova correção entregue; espera a revisão independente do Codex sobre o delta"
+    responsavel: "Kiro Crew (correção); Codex (revisão); owner (aceite)"
+    sha_base: "1111111111111111111111111111111111111111"
+    sha_entrega: "4444444444444444444444444444444444444444"
+    revisao:
+      - "4444444: revisão dirigida do delta pedida; resultado ainda não fornecido pelo owner"
+    aceite_owner: "nenhum"
+    proximo_passo: "revisão independente do Codex sobre o delta"
+
+  - id: "KI-90"
+    titulo: "Tarefa de exemplo bloqueada"
+    status: "BLOCKED; espera a janela autorizada pelo owner"
+    responsavel: "Kiro (entrega); owner (janela)"
+    sha_base: "não se aplica"
+    aceite_owner: "nenhum registrado"
+    proximo_passo: "o owner autoriza a janela"
+
+outros_itens_do_work_ledger:
+  - "IN-89: item de exemplo encerrado."
+
+decisoes_abertas_do_owner:
+  - "aceite final da IN-90"

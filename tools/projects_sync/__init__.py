@@ -1,0 +1,32 @@
+"""Dry-run reconciliation planner for the GitHub Project of the Factory Distroless V2.
+
+The package reads GitHub only through GraphQL queries run by ``gh``, the
+Conductor's read-only Work Ledger exports, local state files and the Git clone.
+It prints the operations that an authorized writer would perform. It has no
+code path that writes to GitHub, to the Work Ledger or to Git.
+"""
+
+__version__ = '0.1.0'
+
+ORG = 'alric-corp'
+REPO = 'alric-containers-image-base-v2'
+PROJECT_NUMBER = 2
+AUTHOR_ALLOWLIST = ('TomasAlric',)
+TARGET_BRANCH = 'develop'
+
+PLAN_SCHEMA = 'factory-distroless.sync-plan.v1'
+STATE_SCHEMA = 'factory-distroless.sync-state.v1'
+LEDGER_SCHEMA = 'factory-distroless.ledger-snapshot.v1'
+GITHUB_SNAPSHOT_SCHEMA = 'factory-distroless.github-snapshot.v1'
+MANIFEST_SCHEMAS = ('factory-distroless.pilot-manifest.v1', 'factory-distroless.pilot-manifest.v2')
+
+STATUS_OPTIONS = ('Backlog', 'Em andamento', 'Em revisão', 'Precisa de você', 'Bloqueado', 'Concluído')
+FRENTE_OPTIONS = ('IN', 'CL', 'CO', 'KI')
+PRIORIDADE_OPTIONS = ('P0 Crítica', 'P1 Alta', 'P2 Normal', 'P3 Baixa')
+AGENTS = ('Kiro Conductor', 'Kiro Worker', 'Codex', 'Claude Code', 'Owner')
+
+# Project field name and the key that holds its value in a manifest entry.
+FIELDS = (('Status', 'status'), ('Frente', 'frente'), ('Prioridade', 'prioridade'),
+          ('Agente responsável', 'agente'))
+FIELD_VALUES = {'Status': STATUS_OPTIONS, 'Frente': FRENTE_OPTIONS, 'Prioridade': PRIORIDADE_OPTIONS,
+                'Agente responsável': AGENTS}
