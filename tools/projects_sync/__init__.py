@@ -8,7 +8,7 @@ line writes the plan and the snapshot only inside an explicit output
 directory outside any Git working tree.
 """
 
-__version__ = '0.2.0'
+__version__ = '0.3.0'
 
 ORG = 'alric-corp'
 REPO = 'alric-containers-image-base-v2'

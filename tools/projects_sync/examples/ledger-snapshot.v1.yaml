@@ -8,7 +8,8 @@
 # são preservados e nunca viram Status, agente, revisão ou decisão. Só os campos
 # estruturados (codigo_status, causa_bloqueio, implementador, revisor e
 # confirmacoes_owner) têm efeito, e só quando o SHA-256 do arquivo é fixado pelo
-# operador com --ledger-sha256.
+# operador com --ledger-sha256. Uma confirmação publicacao cita o digest do payload
+# de publicação inteiro (título, corpo e os quatro campos), não só o do corpo.
 
 schema: "factory-distroless.ledger-snapshot.v1"
 fonte: "Work Ledger do Conductor (exemplo sintético, 3 itens)."

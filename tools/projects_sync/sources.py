@@ -274,11 +274,13 @@ def _connection(value, name):
 
 
 def _counted(value, name):
-    """Return (nodes, totalCount) of a list read in one page."""
+    """Return (nodes, totalCount) of a list read in one page; a count below the nodes read is a contradiction."""
     if not isinstance(value, dict) or not isinstance(value.get('nodes'), list) or not _is_int(value.get('totalCount')):
         raise SourceError('the Project %s have no nodes or no totalCount' % name)
     if not all(isinstance(node, dict) for node in value['nodes']):
         raise SourceError('the Project %s have a null or malformed node' % name)
+    if value['totalCount'] < len(value['nodes']):
+        raise SourceError('the Project %s report a totalCount below the nodes returned' % name)
     return value['nodes'], value['totalCount']
 
 
@@ -357,8 +359,8 @@ def _item_from_node(node):
         raise SourceError('the content of an item is not an object')
     connection = node.get('fieldValues')
     values, info = _connection(connection, 'the field values of an item')
-    if info['hasNextPage'] or not _is_int(connection.get('totalCount')) or connection['totalCount'] > len(values):
-        raise SourceError('an item has more field values than one page')
+    if info['hasNextPage'] or not _is_int(connection.get('totalCount')) or connection['totalCount'] != len(values):
+        raise SourceError('the field values of an item are truncated or their totalCount is inconsistent')
     fields = {}
     for value in values:
         kind = value.get('__typename')
@@ -393,9 +395,9 @@ def fetch_github(runner, org, repo, project_number, page_size=100, now=None):
     leaves its source marked incomplete and is listed in ``errors``; the other
     sources are still read. The result is already normalized.
     """
-    snapshot = {'schema': GITHUB_SNAPSHOT_SCHEMA, 'org': org, 'repo': repo, 'project_number': project_number,
-                'fetched_at': now or _utc_now(), 'complete': {}, 'errors': [], 'project': None,
-                'issues': [], 'items': []}
+    snapshot = {'schema': GITHUB_SNAPSHOT_SCHEMA, 'read': 'live', 'org': org, 'repo': repo,
+                'project_number': project_number, 'fetched_at': now or _utc_now(), 'complete': {}, 'errors': [],
+                'project': None, 'issues': [], 'items': []}
 
     def record(source, error):
         snapshot['complete'][source] = error is None
@@ -427,6 +429,11 @@ def fetch_github(runner, org, repo, project_number, page_size=100, now=None):
         except (SourceError, InputError) as error:
             comments_error = comments_error or 'Issue #%d: %s' % (issue['number'], error)
         issues.append(issue)
+    ambiguous = _shared_comment_ids(issues)
+    if ambiguous:
+        comments_error = comments_error or 'a comment id appears in more than one Issue'
+        for issue in issues:
+            issue['comments'] = [comment for comment in issue['comments'] if comment['id'] not in ambiguous]
     try:
         snapshot['issues'] = _unique(issues, 'number', 'Issue')
     except InputError as error:
@@ -582,7 +589,7 @@ def _issue(raw, where):
     return {'id': _node_id(raw.get('id'), where, 'id'), 'number': number, 'state': raw['state'],
             'author': _login(raw.get('author'), where), 'created_at': _time(raw.get('created_at'), where, 'created_at'),
             'title_sha256': title, 'body': body, 'body_sha256': digest, 'tainted': tainted,
-            'comments': _comments(raw.get('comments', []), where)}
+            'comments': _comments(raw.get('comments'), where)}
 
 
 def _field_value(name, value, where):
@@ -611,7 +618,7 @@ def _item(raw, where):
     repository = raw.get('repository')
     if repository is not None and (not isinstance(repository, str) or not _REPOSITORY_RE.fullmatch(repository)):
         raise InputError('%s: repository is not owner/name' % where)
-    fields = raw.get('fields', {})
+    fields = raw.get('fields')
     if not isinstance(fields, dict):
         raise InputError('%s: fields must be a mapping' % where)
     return {'id': item_id, 'archived': _flag(raw.get('archived'), where, 'archived'), 'content_type': content_type,
@@ -684,54 +691,85 @@ def _unique_items(items):
     return items
 
 
+def _shared_comment_ids(issues):
+    """Comment node ids found in more than one Issue: such an identity is ambiguous."""
+    owners = {}
+    for issue in issues:
+        for comment in issue['comments']:
+            owners.setdefault(comment['id'], set()).add(issue['id'])
+    return {comment for comment, found in owners.items() if len(found) > 1}
+
+
 def normalize_github(snapshot):
     """Return the checked, normalized copy of a live read or of a saved snapshot.
 
-    It also accepts the raw shape of earlier snapshots. Anything else raises
-    ``InputError``; a source is complete only when its flag is exactly true.
+    Every collection is mandatory: a missing ``complete`` flag, ``errors``,
+    ``project``, ``issues``, ``items`` or per-Issue ``comments`` is an input
+    error, never an empty collection, and so is a source flagged complete that
+    also lists an error. ``read`` is ``live`` only for data read by
+    ``fetch_github``; anything else is a replay, which never executes.
     """
     if not isinstance(snapshot, dict):
         raise InputError('the GitHub snapshot is not an object')
-    complete = snapshot.get('complete')
-    if not isinstance(complete, dict):
-        raise InputError('the GitHub snapshot has no "complete" mapping')
-    errors = snapshot.get('errors', [])
+    missing = [key for key in ('complete', 'errors', 'project', 'issues', 'items') if key not in snapshot]
+    if missing:
+        raise InputError('the GitHub snapshot has no %s' % ', '.join(missing))
+    complete, errors, issues, items = snapshot['complete'], snapshot['errors'], snapshot['issues'], snapshot['items']
+    if not isinstance(complete, dict) or set(complete) != set(SOURCES) \
+            or not all(isinstance(flag, bool) for flag in complete.values()):
+        raise InputError('the GitHub snapshot needs a true or false "complete" flag for each of %s' % ', '.join(SOURCES))
     if not isinstance(errors, list) or not all(isinstance(error, dict) and isinstance(error.get('source'), str)
                                                and isinstance(error.get('message'), str) for error in errors):
         raise InputError('the GitHub snapshot has malformed errors')
     check_text(errors, 'the GitHub snapshot')
-    issues, items = snapshot.get('issues', []), snapshot.get('items', [])
     if not isinstance(issues, list) or not isinstance(items, list):
         raise InputError('the GitHub snapshot: issues and items must be lists')
-    project = None if snapshot.get('project') is None else _project(snapshot['project'])
+    if any(complete.get(error['source']) for error in errors):
+        raise InputError('the GitHub snapshot flags as complete a source that has an error')
+    project = None if snapshot['project'] is None else _project(snapshot['project'])
+    if project is None and complete['project']:
+        raise InputError('the GitHub snapshot flags the Project as complete without its configuration')
+    normalized_issues = _unique([_issue(raw, 'issue %d' % position) for position, raw in enumerate(issues, start=1)],
+                                'number', 'Issue')
+    if _shared_comment_ids(normalized_issues):
+        raise InputError('the GitHub snapshot has a comment id in more than one Issue')
     fetched_at = snapshot.get('fetched_at')
     number = snapshot.get('project_number')
-    flags = {source: complete.get(source) is True for source in SOURCES}
-    flags['project'] = flags['project'] and project is not None
     return {
         'schema': GITHUB_SNAPSHOT_SCHEMA,
+        'read': 'live' if snapshot.get('read') == 'live' else 'snapshot',
         'org': redact(snapshot['org']) if isinstance(snapshot.get('org'), str) else None,
         'repo': redact(snapshot['repo']) if isinstance(snapshot.get('repo'), str) else None,
         'project_number': number if _is_int(number) else None,
         'fetched_at': None if fetched_at is None else _time(fetched_at, 'the GitHub snapshot', 'fetched_at'),
-        'complete': flags,
+        'complete': dict(complete),
         'errors': [{'source': redact(error['source'])[:40], 'message': redact(error['message'])[:500]}
                    for error in errors],
         'project': project,
-        'issues': _unique([_issue(raw, 'issue %d' % position) for position, raw in enumerate(issues, start=1)],
-                          'number', 'Issue'),
+        'issues': normalized_issues,
         'items': _unique_items([_item(raw, 'item %d' % position) for position, raw in enumerate(items, start=1)]),
     }
 
 
 def load_github_snapshot(path):
+    """Read a snapshot written by ``--save-snapshot``; it is always a replay.
+
+    Only the normalized format is accepted: normalizing the file must give the
+    file back. The earlier format, with original text, is refused.
+    """
+    name = pathlib.Path(path).name
     snapshot = load_json(path)
     if not isinstance(snapshot, dict) or snapshot.get('schema') != GITHUB_SNAPSHOT_SCHEMA:
-        raise InputError('%s: schema must be %s' % (pathlib.Path(path).name, GITHUB_SNAPSHOT_SCHEMA))
+        raise InputError('%s: schema must be %s' % (name, GITHUB_SNAPSHOT_SCHEMA))
     try:
-        return normalize_github(snapshot)
+        normalized = normalize_github(snapshot)
     except InputError as error:
-        raise InputError('%s: %s' % (pathlib.Path(path).name, error)) from None
+        raise InputError('%s: %s' % (name, error)) from None
+    stored = {key: value for key, value in snapshot.items() if key != 'read'}
+    if stored != {key: value for key, value in normalized.items() if key != 'read'}:
+        raise InputError('%s: not the normalized format written by --save-snapshot; snapshots with original text '
+                         'are no longer read' % name)
+    return dict(normalized, read='snapshot')
 
 
 # YAML subset of the Conductor's exports ----------------------------------------------------------
@@ -1084,7 +1122,7 @@ def _draft_path(root, name, where):
     directory, so no resolved path is ever compared after the fact.
     """
     parts = name.split('/')  # an absolute path starts with an empty part
-    if not name or '\\' in name or any(part in ('', '.', '..') for part in parts):
+    if not name or '\x00' in name or '\\' in name or any(part in ('', '.', '..') for part in parts):
         raise InputError('%s: "file" must be a relative path inside the drafts directory' % where)
     candidate = root
     for part in parts:

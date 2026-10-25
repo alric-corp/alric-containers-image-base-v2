@@ -6,6 +6,7 @@ import json
 from projects_sync import (FIELDS, FRENTE_OPTIONS, GITHUB_SNAPSHOT_SCHEMA, LEDGER_SCHEMA, LEDGER_STATUS_CODES,
                            ORG, PRIORIDADE_OPTIONS, REPO, STATUS_OPTIONS)
 from projects_sync.markers import ISSUE_SECTIONS, canonical_key
+from projects_sync.planner import publication_digest, publication_payload
 from projects_sync.sources import (COMMENTS_QUERY, ISSUES_QUERY, ITEMS_QUERY, PROJECT_QUERY, describe_draft,
                                    empty_state, sha256_text)
 
@@ -70,8 +71,10 @@ def project(workflows_enabled=False):
             'fields': fields, 'workflows': workflows}
 
 
-def github(issues=(), items=(), workflows_enabled=False, incomplete=(), fetched_at='2026-10-25T12:00:00Z'):
-    return {'schema': GITHUB_SNAPSHOT_SCHEMA, 'org': ORG, 'repo': REPO, 'project_number': 2, 'fetched_at': fetched_at,
+def github(issues=(), items=(), workflows_enabled=False, incomplete=(), fetched_at='2026-10-25T12:00:00Z', read='live'):
+    """A GitHub read in memory; ``read`` is ``live`` as if ``fetch_github`` had produced it."""
+    return {'schema': GITHUB_SNAPSHOT_SCHEMA, 'read': read, 'org': ORG, 'repo': REPO, 'project_number': 2,
+            'fetched_at': fetched_at,
             'complete': {source: source not in incomplete for source in SOURCES},
             'errors': [{'source': source, 'message': 'synthetic failure'} for source in incomplete],
             'project': project(workflows_enabled), 'issues': list(issues), 'items': list(items)}
@@ -293,10 +296,15 @@ def ledger(*tasks, pinned=True):
                          'entries': sorted(entries), 'pinned': pinned}]}
 
 
-def published(manifest_entry, confirmations=(), **fields):
-    """A Ledger task that confirms the publication of a manifest entry and agrees with its Status."""
-    values = dict(codigo_status=STATUS_CODES[manifest_entry['status']], **fields)
-    owner = [confirmation('publicacao', manifest_entry['task'], sha256=manifest_entry['declared_sha256'])]
+def digest(manifest_entry, project_id='PVT_synthetic'):
+    """The publication digest of a manifest entry for the synthetic Project."""
+    return publication_digest(publication_payload(ORG, REPO, project_id, manifest_entry))
+
+
+def published(manifest_entry, confirmations=(), project_id='PVT_synthetic', **fields):
+    """A Ledger task that confirms the exact publication payload of a manifest entry and agrees with its Status."""
+    values = dict({'codigo_status': STATUS_CODES[manifest_entry['status']]}, **fields)
+    owner = [confirmation('publicacao', manifest_entry['task'], sha256=digest(manifest_entry, project_id))]
     return dict(id=manifest_entry['task'], confirmacoes_owner=owner + list(confirmations), **values)
 SHORT = {name + '_short': value[:7] for name, value in SHAS.items()}
 

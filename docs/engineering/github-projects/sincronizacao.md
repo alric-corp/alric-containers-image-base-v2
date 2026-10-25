@@ -42,9 +42,24 @@ A sincronização contínua está especificada, mas **não está ativada**. Nest
 ## 4. Requisitos do mecanismo futuro
 
 - **Chave de junção:** o ID canônico. O mapeamento local entre o item do Ledger, o número do Issue e o item do Project fica no `sync-state.v1` (§5.3).
-- **Leitura completa ou nada:** uma resposta sem `nodes` ou `pageInfo`, com nó nulo, com campos de tipo errado, truncada (`totalCount` maior que o lido, valores de campo além de uma página) ou que não seja um objeto JSON deixa a fonte incompleta. Ausência de dado nunca prova ausência de Issue nem workflow desativado.
-- **Sem processamento duplicado e resistente a reinício:** comentários e itens são deduplicados pelo node ID; o mesmo ID com conteúdo diferente torna a fonte incompleta. Comentários processados e fingerprints ficam no estado, que o executor grava de forma atômica, depois de cada operação confirmada por releitura.
-- **Sem chamada de IA quando nada mudou:** o plano traz `unchanged: true` quando o fingerprint das entradas é igual ao último registrado. O fingerprint cobre a leitura normalizada do GitHub (textos pelo SHA-256), os campos e os workflows do Project, o Ledger com os pins, o manifesto, o estado, a configuração (organização, repositório, allowlist, branch de destino, número do Project) e todas as respostas do Git consultadas. Ficam de fora só o horário da leitura e o texto das mensagens de erro.
+- **Leitura completa ou nada:** uma resposta deixa a fonte incompleta quando:
+  - falta `nodes` ou `pageInfo`, ou há nó nulo;
+  - um campo vem com o tipo errado;
+  - o `totalCount` é negativo, menor que os nós lidos ou maior que eles (truncado);
+  - os valores de campo de um item passam de uma página ou não batem com o seu `totalCount`;
+  - o corpo não é um objeto JSON.
+
+  Ausência de dado nunca prova ausência de Issue nem workflow desativado.
+- **Sem processamento duplicado e resistente a reinício:** comentários e itens são deduplicados pelo node ID; o mesmo ID com conteúdo diferente torna a fonte incompleta. Um ID de comentário pertence a um só Issue: o mesmo ID em dois Issues deixa os comentários incompletos, e nenhum dos dois é lido. Comentários processados e fingerprints ficam no estado, que o executor grava de forma atômica, depois de cada operação confirmada por releitura.
+- **Sem chamada de IA quando nada mudou:** o plano traz `unchanged: true` quando o fingerprint das entradas é igual ao último registrado. O fingerprint cobre:
+  - o modo da leitura;
+  - a leitura normalizada do GitHub: os textos originais pelo SHA-256 e a visão de protocolo que o parser lê pelo próprio SHA-256;
+  - os campos e os workflows do Project;
+  - o Ledger com os pins, o manifesto e o estado;
+  - a configuração (organização, repositório, allowlist, branch de destino, número do Project);
+  - todas as respostas do Git consultadas.
+
+  Ficam de fora só o horário da leitura e o texto das mensagens de erro.
 - **Texto como dado:** nenhuma operação nasce de texto livre ([protocolo-handoff.md](protocolo-handoff.md), §3).
 - **Mudanças externas preservadas:** viram conflito, nunca sobrescrita.
 - **Sem loops:** o escritor reconhece os próprios valores pelo `last_written` e ignora as mudanças que ele mesmo fez.
@@ -105,7 +120,7 @@ Cada confirmação identifica sem ambiguidade o objeto decidido. Os campos são 
 | `tipo` | Referência obrigatória |
 | --- | --- |
 | `confirmacao_de_parecer` | `sha` (o SHA revisado, 40 hex), `resultado` (`PASS` ou `BLOCKED`) e `parecer_sha256` |
-| `publicacao` | `sha256` do rascunho aprovado |
+| `publicacao` | `sha256`: o digest do payload de publicação (§5.2), que autoriza a criação ou a atualização para esse estado exato |
 | `mudanca_de_escopo` | `sha256` do corpo novo do Issue |
 | `aceite`, `rejeicao`, `excecao_contratual`, `operacao_aws`, `cutover` | `sha` (decisão sobre um commit) ou `sha256` com `artefato` (identificador do artefato decidido) |
 
@@ -137,9 +152,28 @@ Regras:
 
 - **Contenção:** `file` é um caminho relativo dentro do diretório do manifesto, sem `..`, sem `.` e sem componente vazio. Caminho absoluto, link simbólico em qualquer componente e arquivo que não seja regular são recusados antes de qualquer leitura, e o arquivo é aberto sem seguir links.
 - **Identidade:** o rascunho é o Issue da entrada. A primeira linha é o marcador canônico desta organização e deste repositório, com o mesmo `task` e o mesmo `increment`, e o corpo tem as 11 seções. Um hash válido não substitui a identidade: qualquer divergência torna a entrada inválida, com o diagnóstico específico.
-- **Aprovação:** uma entrada só está aprovada com `approval.by` igual a `owner`, `approval.sha256` igual a `sha256` e os valores repetidos iguais aos da entrada. Um valor alterado depois da aprovação a desfaz. O planejador recalcula o SHA-256 do arquivo e recusa o rascunho alterado depois da aprovação.
+- **Aprovação:** uma entrada só está aprovada com `approval.by` igual a `owner`, `approval.sha256` igual a `sha256` e os valores repetidos iguais aos da entrada. Um valor alterado depois da aprovação a desfaz. O planejador recalcula o SHA-256 do arquivo e recusa o rascunho alterado depois da aprovação. A aprovação do manifesto só libera o planejamento: ela não é confirmação independente.
 - **Sem aprovação,** a entrada só gera sinais: `awaiting_publication_approval` (sem Issue) ou `awaiting_update_approval` (campos que mudariam num item existente).
 - **Texto em forma de credencial** no título ou na causa torna a entrada inválida, sem repetir o valor.
+
+**Payload de publicação.** Por decisão do owner, uma autorização de publicação corresponde ao payload completo aprovado, não só ao corpo. A representação canônica, versionada, é este objeto JSON:
+
+| Chave | Valor |
+| --- | --- |
+| `schema` | `factory-distroless.publication-payload.v1` |
+| `org`, `repo` | organização e repositório |
+| `project_id` | node ID do Project lido ao vivo |
+| `task`, `increment` | Task ID e incremento (`null` quando não existe) |
+| `title` | título exato |
+| `body_sha256` | SHA-256 do corpo (o `sha256` da entrada) |
+| `status`, `frente`, `prioridade`, `agente` | os quatro valores dos campos |
+
+O digest é o SHA-256 do objeto serializado em JSON compacto: chaves em ordem, separadores `,` e `:` sem espaços, caracteres não ASCII como estão, codificado em UTF-8 e sem quebra de linha final.
+
+- A confirmação estruturada `publicacao` da tarefa precisa citar exatamente esse digest.
+- Uma confirmação vale para um estado só: um título, uma Prioridade, um responsável ou um Status diferentes têm outro digest e exigem outra confirmação, inclusive para atualizar um item já publicado.
+- Repetir os valores novos no manifesto e no `approval` não confirma nada.
+- O plano mostra o digest de cada entrada (`publication_sha256`), para o Conductor confirmar com o owner.
 
 ### 5.3 `sync-state.v1`
 
@@ -164,7 +198,14 @@ O estado é gravado só pelo executor autorizado (futuro), nunca pelo planejador
 
 ### 5.4 `github-snapshot.v1`
 
-É o que `--save-snapshot` grava, e a mesma forma que o planejador usa ao vivo, por isso o plano refeito de um snapshot salvo é igual ao plano da leitura ao vivo:
+É o que `--save-snapshot` grava, na mesma forma que o planejador usa ao vivo. Por decisão do owner, um snapshot salvo serve para auditoria e para conferir o determinismo, e **nada planejado a partir dele é executável**:
+
+- `read` vale `live` só na leitura feita agora por `fetch_github`. O leitor de snapshots sempre o trata como `snapshot`, e toda operação sai com `executable: false` e `github-live` em `blocked_by`.
+- O replay do mesmo snapshot dá sempre o mesmo plano. Ele difere do plano ao vivo só na precondição `github-live`, em `executable` e `blocked_by`, no fingerprint e em `unchanged`.
+- Só o formato normalizado é aceito: normalizar o arquivo precisa devolver o próprio arquivo. O formato antigo, com o texto original, é recusado com diagnóstico.
+- Todas as coleções são obrigatórias: `complete` com as quatro fontes, `errors`, `project`, `issues`, `items` e, em cada Issue, `comments`. A falta de uma delas é erro de entrada, nunca coleção vazia. Também é erro uma fonte marcada como completa que tem erro registrado, e o Project marcado como completo sem a configuração.
+
+O snapshot traz:
 
 - `project`: `public`, `closed`, os workflows e só os quatro campos gerenciados, com as opções canônicas;
 - `issues`: abertos e fechados, com os comentários;
@@ -193,30 +234,30 @@ Nessas linhas, o texto em forma de credencial é mascarado. As demais linhas vir
 
 | Chave | Conteúdo |
 | --- | --- |
-| `preconditions` | `github-complete` (todas as fontes lidas até o fim), `native-workflows-disabled` (configuração do Project lida até o fim e nenhum workflow ativo), `ledger-valid` (Ledger dado e toda tarefa válida) e `ledger-provenance` (todos os arquivos do Ledger com SHA-256 fixado pelo operador) |
+| `preconditions` | `github-live` (leitura ao vivo, não um snapshot salvo), `github-complete` (todas as fontes lidas até o fim), `native-workflows-disabled` (configuração do Project lida até o fim e nenhum workflow ativo), `ledger-valid` (Ledger dado e toda tarefa válida) e `ledger-provenance` (todos os arquivos do Ledger com SHA-256 fixado pelo operador) |
 | `operations` | o que um escritor autorizado faria. Cada operação lista `requires`, `executable` e `blocked_by` |
 | `conflicts` | `duplicate_issue`, `adoption_required`, `external_change`, `non_canonical_value`, `item_archived`, `mapped_issue_missing`, `mapping_mismatch`, `scope_change_without_owner_decision`, `contradictory_owner_decisions` |
 | `invalid` | `manifest_entry`, `ledger_task`, `message`, `issue_body`, `status_without_acceptance`, `project_field_missing` |
 | `ignored` | `author_not_allowlisted`, `forged_marker`, `foreign_marker`, `malformed_marker`, `credential_shaped_text` |
 | `signals` | informação para o Conductor: `awaiting_publication_approval`, `awaiting_update_approval`, `review_unverified`, `owner_decision_recorded`, `scope_change_confirmed`, `delivery_after_acceptance`, `ledger_status_unmapped`, `ledger_status_differs`, `ledger_agent_differs`, `unmirrored_ledger_task`, `not_in_ledger`, `unmanaged_issue` e `unmanaged_item` |
-| `tasks` | por chave: valores aprovados e atuais, visão estruturada do Ledger, estados técnicos derivados, `quarantined` e `suspended` |
+| `tasks` | por chave: valores aprovados e atuais, o digest do payload de publicação (`publication_sha256`), visão estruturada do Ledger, estados técnicos derivados, `quarantined` e `suspended` |
 | `fingerprint`, `unchanged`, `partial`, `summary` | controle da execução |
 
 | Operação | Exige | Significado |
 | --- | --- | --- |
-| `record_mapping` | `github-complete` | registrar o Issue de uma criação indeterminada que apareceu com o SHA-256 de corpo aprovado; só estado local |
-| `reconcile_issue` | nada | ler de novo antes de decidir; nunca criar às cegas |
-| `create_issue` | as quatro precondições e `owner-publication-confirmed` | criar o Issue de um rascunho aprovado (`body_file`, `body_sha256`) |
+| `record_mapping` | `github-live`, `github-complete` | registrar o Issue de uma criação indeterminada que apareceu com o SHA-256 de corpo aprovado; só estado local |
+| `reconcile_issue` | `github-live` | ler de novo antes de decidir; nunca criar às cegas |
+| `create_issue` | as cinco precondições e `owner-publication-confirmed` | criar o Issue de um rascunho aprovado (`body_file`, `body_sha256`, `publication_sha256`) |
 | `add_to_project` | idem | vincular o Issue ao Project |
 | `set_field` | idem; para Status, também `ledger-status-confirmed` | gravar um campo, com `expected_current`, `field_id` e `option_id` |
-| `notify_conductor` | `github-complete` | avisar o Conductor de uma mensagem nova e válida |
+| `notify_conductor` | `github-live`, `github-complete` | avisar o Conductor de uma mensagem nova e válida |
 
 Autorizações por tarefa:
 
-- `owner-publication-confirmed`: a entrada confiável do Ledger tem uma confirmação `publicacao` com o `sha256` exato do rascunho.
+- `owner-publication-confirmed`: a entrada confiável do Ledger tem uma confirmação `publicacao` com o digest exato do payload de publicação da entrada (§5.2).
 - `ledger-status-confirmed`: o `codigo_status` da entrada confiável equivale ao Status que seria gravado. Concluído, além disso, exige o aceite confirmado (`acceptance` `ACCEPTED`); sem ele, `status_without_acceptance`.
 
-Uma operação que falha numa autorização continua no plano, com `executable: false`, como pendência; uma entrada sem aprovação nem chega a operação. Uma leitura parcial marca o plano como `partial`: só `reconcile_issue` fica executável, nenhuma criação é planejada e a ausência vira `reconcile_issue`. O planejador não tem operação de fechar, apagar, mergear, publicar ou operar AWS.
+Uma operação que falha numa autorização continua no plano, com `executable: false`, como pendência; uma entrada sem aprovação nem chega a operação. Por decisão do owner, um conflito, no corpo ou em qualquer campo, suspende todas as escritas protegidas da tarefa até a reconciliação: nenhum `add_to_project` ou `set_field` é planejado para ela. Uma leitura parcial marca o plano como `partial`: só `reconcile_issue` fica executável, nenhuma criação é planejada e a ausência vira `reconcile_issue`. O planejador não tem operação de fechar, apagar, mergear, publicar ou operar AWS.
 
 ## 6. Operação do MVP
 
@@ -263,14 +304,16 @@ Limites da proteção:
 - arquivos protegidos fora dessas formas só ficam protegidos porque nada é gravado fora da área explícita;
 - um diretório da área trocado por outro processo entre a checagem e a gravação está fora do modelo de ameaça.
 
+A mesma premissa, de que não há processo concorrente hostil, vale para o diretório de rascunhos, por decisão do owner. A leitura de um rascunho recusa links em todos os componentes e abre o arquivo sem seguir link, mas não ancora a travessia: um diretório intermediário trocado entre a checagem e a abertura está fora do modelo.
+
 | Código de saída | Significado |
 | --- | --- |
 | 0 | plano escrito a partir de entradas completas |
-| 2 | erro de uso, inclusive destino de saída recusado |
+| 2 | erro de uso, inclusive destino de saída recusado e argumento com caractere NUL |
 | 3 | plano escrito a partir de uma leitura parcial |
-| 4 | entrada fora do formato, arquivo ausente, diretório que não é um clone Git ou revisão insegura |
+| 4 | entrada fora do formato, inclusive caminho de rascunho com NUL, arquivo ausente, diretório que não é um clone Git ou revisão insegura |
 
-O `-B` evita `__pycache__` na árvore. A ferramenta não lê variáveis de ambiente, e as mensagens de erro são mascaradas e não repetem valores.
+O `-B` evita `__pycache__` na árvore. A ferramenta não lê variáveis de ambiente, e as mensagens de erro são mascaradas e não repetem valores. O parser de argumentos não imprime nada por conta própria: o diagnóstico sai pela própria ferramenta, sem os valores digitados (`'…'` no lugar deles) e sem a lista de argumentos desconhecidos. Um erro de leitura de arquivo (ausente, sem permissão) cita o caminho informado, também mascarado. Isso vale para a saída da ferramenta; o histórico do shell e a lista de processos do sistema operacional estão fora do alcance dela.
 
 **Limites conhecidos:**
 

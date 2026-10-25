@@ -334,6 +334,10 @@ class F1ResponseShapeTests(unittest.TestCase):
         for name, damage in {'absent': lambda p: p.pop('workflows'), 'null': lambda p: p.update(workflows=None),
                              'no totalCount': lambda p: p['workflows'].pop('totalCount'),
                              'truncated': lambda p: p['workflows'].update(totalCount=2),
+                             'count below the nodes': lambda p: p['workflows'].update(totalCount=0),
+                             'negative count': lambda p: p['workflows'].update(totalCount=-1),
+                             'fields count below the nodes': lambda p: p['fields'].update(totalCount=0),
+                             'negative fields count': lambda p: p['fields'].update(totalCount=-1),
                              'text flag': lambda p: p['workflows']['nodes'][0].update(enabled='false'),
                              'no project': lambda p: p.clear()}.items():
             with self.subTest(name):
@@ -346,6 +350,9 @@ class F1ResponseShapeTests(unittest.TestCase):
     def test_field_values_beyond_one_page_mark_the_items_incomplete(self):
         for name, damage in {'next page': lambda v: v['pageInfo'].update(hasNextPage=True, endCursor='v2'),
                              'more than read': lambda v: v.update(totalCount=4),
+                             'fewer than read': lambda v: v.update(totalCount=2),
+                             'zero': lambda v: v.update(totalCount=0),
+                             'negative': lambda v: v.update(totalCount=-1),
                              'no totalCount': lambda v: v.pop('totalCount'),
                              'two values for one field': lambda v: v['nodes'].append(dict(v['nodes'][0]))}.items():
             with self.subTest(name):
@@ -462,6 +469,19 @@ class F7PageOverlapTests(unittest.TestCase):
         self.assertTrue(all(repeated['complete'].values()))
 
 
+class R204LiveCommentIdentityTests(unittest.TestCase):
+    """R2-04: the same comment id in two Issues leaves the comments incomplete, and neither comment is read."""
+
+    def test_a_comment_id_shared_by_two_issues_is_dropped_and_marks_the_comments_incomplete(self):
+        shared = f.comment_node('C_same')
+        snapshot = read(f.FakeGh(issue_pages=[[f.issue_node(1, [shared, f.comment_node('C1')]),
+                                               f.issue_node(2, [dict(shared, body='Outro texto')])]]))
+        self.assertTrue(snapshot['complete']['issues'])
+        self.assertFalse(snapshot['complete']['comments'])
+        self.assertEqual([[c['id'] for c in issue['comments']] for issue in snapshot['issues']], [['C1'], []])
+        self.assertEqual(normalize_github(snapshot), snapshot)
+
+
 class F9StrictInputTests(TemporaryFiles):
     """F9: invalid text and wrong types are diagnostics with the file and, when known, the line."""
 
@@ -505,14 +525,26 @@ class F9StrictInputTests(TemporaryFiles):
         self.assertEqual(ledger['unused_pins'], ['e' * 64])
         self.assertEqual([s['pinned'] for s in load_ledger(export, [update], pins=digests)['sources']], [True, True])
 
-    def test_a_snapshot_file_is_normalized_and_checked(self):
+    def test_a_snapshot_file_must_be_in_the_normalized_format_and_is_always_a_replay(self):
+        """Decision 9.1: the earlier format, with original text, is refused; a saved snapshot never reads as live."""
         raw = f.github(issues=[f.issue(1, 'CL-16', body=f.issue_body('CL-16', extra='\nTexto ' + f.FAKE_TOKEN))])
-        loaded = load_github_snapshot(self.write('github.json', dump_json(raw)))
-        self.assertNotIn(f.FAKE_TOKEN, dump_json(loaded))
-        self.assertEqual(loaded['issues'][0]['body_sha256'], sha256_text(raw['issues'][0]['body']))
-        raw['issues'][0]['number'] = 'um'
-        with self.assertRaisesRegex(InputError, r'^github\.json: issue 1: number must be a positive integer'):
+        with self.assertRaisesRegex(InputError, r'^github\.json: not the normalized format written by --save-snapshot'):
             load_github_snapshot(self.write('github.json', dump_json(raw)))
+        saved = normalize_github(raw)
+        self.assertEqual(saved['read'], 'live')
+        loaded = load_github_snapshot(self.write('github.json', dump_json(saved)))
+        self.assertEqual(loaded['read'], 'snapshot')
+        self.assertEqual(dict(loaded, read='live'), saved)
+        self.assertNotIn(f.FAKE_TOKEN, dump_json(loaded))
+        for name, edit in {'no issues': lambda s: s.pop('issues'), 'no comments': lambda s: s['issues'][0].pop('comments'),
+                           'false completeness': lambda s: s.update(errors=[{'source': 'items', 'message': 'x'}]),
+                           'reordered': lambda s: s['issues'].insert(0, dict(s['issues'][0], number=9, id='I_9')),
+                           'number as text': lambda s: s['issues'][0].update(number='um')}.items():
+            with self.subTest(name):
+                edited = json.loads(dump_json(saved))
+                edit(edited)
+                with self.assertRaisesRegex(InputError, r'^github\.json: '):
+                    load_github_snapshot(self.write('github.json', dump_json(edited)))
 
 
 class R1DraftContainmentTests(TemporaryFiles):
@@ -536,7 +568,7 @@ class R1DraftContainmentTests(TemporaryFiles):
         (self.drafts / 'sub' / 'CL-16.md').write_text(f.issue_body('CL-16'), encoding='utf-8')
         (self.drafts / 'alias').symlink_to(self.drafts / 'sub')
         for name in (str(self.outside), '../private.md', 'sub/../../private.md', './CL-16.md', 'sub//CL-16.md',
-                     'link.md', 'dir-link/private.md', 'alias/CL-16.md', '', 'sub\\CL-16.md'):
+                     'link.md', 'dir-link/private.md', 'alias/CL-16.md', '', 'sub\\CL-16.md', 'bad\x00.md'):
             with self.subTest(name=name):
                 with self.assertRaisesRegex(InputError, r'^manifest\.json: issue entry 1: '):
                     load_publication_manifest(self.manifest(name))

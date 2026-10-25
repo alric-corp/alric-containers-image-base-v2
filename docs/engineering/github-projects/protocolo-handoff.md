@@ -70,7 +70,7 @@ Sem todas as condições, o estado é `REVIEW_UNVERIFIED`, com os motivos listad
 
 ### 4.2 Decisões do owner
 
-- Uma decisão só é reconhecida como confirmação estruturada no Ledger, com tarefa, tipo, referência exata (o SHA completo de um commit, ou o SHA-256 do rascunho, do corpo ou do artefato decidido) e data.
+- Uma decisão só é reconhecida como confirmação estruturada no Ledger, com tarefa, tipo, referência exata e data. A referência é o SHA completo de um commit; o digest do payload de publicação, para `publicacao`; o SHA-256 do corpo novo, para `mudanca_de_escopo`; ou o SHA-256 do artefato decidido, com o identificador dele.
 - Um `OWNER_DECISION` no Issue é só registro (`owner_decision_recorded`), sem efeito em aceite, integração, publicação ou escopo.
 - O aceite (`ACCEPTED`) vem só de um `aceite` confirmado. Ausência de rejeição não é aceite.
 - Cada aceite e cada rejeição, confirmados ou só registrados em comentário, precisam estar ordenados pela ancestralidade Git em relação aos outros:

@@ -4,7 +4,7 @@ import unittest
 
 from projects_sync import LEDGER_SCHEMA
 from projects_sync.planner import build_plan
-from projects_sync.sources import InputError, ledger_entries, parse_yaml_subset, sha256_text
+from projects_sync.sources import InputError, ledger_entries, normalize_github as normalize, parse_yaml_subset, sha256_text
 from projects_sync.tests import fixtures as f
 
 BASE, PREVIOUS, DELIVERY, FIX = (f.SHAS[name] for name in ('base', 'previous', 'delivery', 'fix'))
@@ -211,14 +211,13 @@ class ExternalChangeTests(unittest.TestCase):
         self.assertEqual([(c['kind'], c['field'], c['current'], c['last_written']) for c in plan['conflicts']],
                          [('external_change', 'Status', 'Bloqueado', 'Em revisão')])
 
-    def test_a_value_written_by_automation_after_linking_is_a_conflict(self):
+    def test_a_value_written_by_automation_after_linking_is_a_conflict_that_suspends_the_task(self):
         snapshot, manifest, writer_state = f.in_sync()
         writer_state['mappings'][f.key('CL-16')]['last_written'] = {}
         snapshot['items'][0]['fields'] = {'Status': 'Backlog'}
-        plan = plan_for(snapshot, manifest, writer_state)
+        plan = plan_for(snapshot, manifest, writer_state, f.ledger(f.published(manifest[0])))
         self.assertEqual([(c['field'], c['current']) for c in plan['conflicts']], [('Status', 'Backlog')])
-        self.assertEqual([operation['field'] for operation in ops(plan, 'set_field')],
-                         ['Agente responsável', 'Frente', 'Prioridade'])
+        self.assertEqual(ops(plan, 'set_field'), [])
 
     def test_a_value_outside_the_grammar_is_a_conflict(self):
         snapshot, manifest, writer_state = f.in_sync()
@@ -487,13 +486,19 @@ class F1IncompleteReadTests(unittest.TestCase):
                 self.assertEqual({o['op'] for o in plan['operations'] if o['executable']} - {'reconcile_issue'}, set())
 
     def test_a_project_read_without_workflows_never_proves_them_disabled(self):
-        snapshot = f.github()
+        snapshot = f.github(incomplete=('project',))
         snapshot['project'] = None
         plan = plan_for(snapshot, [f.entry('CL-16')])
         self.assertFalse(preconditions(plan)['native-workflows-disabled'])
-        flagged = f.github()
-        flagged['complete']['project'] = 'yes'
-        self.assertFalse(preconditions(plan_for(flagged))['github-complete'])
+        for name, change in {'no configuration': {'project': None}, 'text flag': {'project': 'yes'}}.items():
+            with self.subTest(name):
+                contradictory = f.github()
+                if name == 'no configuration':
+                    contradictory['project'] = None
+                else:
+                    contradictory['complete']['project'] = 'yes'
+                with self.assertRaises(InputError):
+                    plan_for(contradictory)
 
     def test_malformed_snapshots_are_input_errors(self):
         cases = {'not an object': [], 'no complete map': dict(f.github(), complete=None),
@@ -566,11 +571,15 @@ class F3UpdateAuthorizationTests(unittest.TestCase):
         without = ops(plan_for(snapshot, manifest, writer_state), 'set_field')[0]
         self.assertEqual(without['blocked_by'], ['ledger-valid', 'ledger-provenance', 'ledger-status-confirmed',
                                                  'owner-publication-confirmed'])
-        still_in_review = f.ledger(f.published(f.entry('CL-16')))
+        still_in_review = f.ledger(f.published(manifest[0], codigo_status='REVIEW_PENDING'))
         plan = plan_for(snapshot, manifest, writer_state, still_in_review)
         self.assertEqual([(o['executable'], o['blocked_by']) for o in ops(plan, 'set_field')],
                          [(False, ['ledger-status-confirmed'])])
         self.assertIn('ledger_status_differs', kinds(plan['signals']))
+        previous_state = f.ledger(f.published(f.entry('CL-16')))
+        plan = plan_for(snapshot, manifest, writer_state, previous_state)
+        self.assertEqual([(o['executable'], o['blocked_by']) for o in ops(plan, 'set_field')],
+                         [(False, ['ledger-status-confirmed', 'owner-publication-confirmed'])])
         agrees = plan_for(snapshot, manifest, writer_state, f.ledger(f.published(manifest[0])))
         self.assertEqual([o['executable'] for o in ops(agrees, 'set_field')], [True])
 
@@ -586,13 +595,29 @@ class F3UpdateAuthorizationTests(unittest.TestCase):
         self.assertEqual(operation['blocked_by'], ['ledger-provenance', 'ledger-status-confirmed',
                                                    'owner-publication-confirmed'])
 
-    def test_external_changes_survive_an_authorized_update(self):
+    def test_an_external_change_suspends_every_protected_write_of_the_task(self):
+        """Decision 9.2: a conflict in any field suspends the writes of every field until the reconciliation."""
         snapshot, _, writer_state = f.in_sync()
         snapshot['items'][0]['fields']['Frente'] = 'KI'
         manifest = [f.entry('CL-16', status='Precisa de você')]
         plan = plan_for(snapshot, manifest, writer_state, f.ledger(f.published(manifest[0])))
-        self.assertEqual([(o['field'], o['executable']) for o in ops(plan, 'set_field')], [('Status', True)])
+        self.assertEqual(ops(plan, 'set_field'), [])
         self.assertEqual([(c['kind'], c['field']) for c in plan['conflicts']], [('external_change', 'Frente')])
+        snapshot['items'][0]['fields']['Frente'] = 'CL'
+        self.assertEqual([(o['field'], o['executable']) for o in ops(plan_for(snapshot, manifest, writer_state,
+                                                                              f.ledger(f.published(manifest[0]))),
+                                                                     'set_field')], [('Status', True)])
+
+    def test_a_scope_change_suspends_the_link_and_the_fields_of_the_task(self):
+        snapshot, _, writer_state = f.in_sync()
+        manifest = [f.entry('CL-16', status='Precisa de você')]
+        snapshot['issues'][0]['body'] = f.issue_body('CL-16', extra='\n\nCritério novo.')
+        ledger = f.ledger(f.published(manifest[0]))
+        plan = plan_for(snapshot, manifest, writer_state, ledger)
+        self.assertEqual((plan['operations'], kinds(plan['conflicts'])), ([], ['scope_change_without_owner_decision']))
+        snapshot['items'] = []
+        plan = plan_for(snapshot, manifest, writer_state, ledger)
+        self.assertEqual((plan['operations'], kinds(plan['conflicts'])), ([], ['scope_change_without_owner_decision']))
 
 
 class F4IndependenceAndOwnerDecisionTests(unittest.TestCase):
@@ -879,6 +904,158 @@ class F9MalformedInputTests(unittest.TestCase):
             with self.subTest(name):
                 with self.assertRaises(InputError):
                     plan_for(github, entries, writer, ledger)
+
+
+
+class R201IncompleteSnapshotTests(unittest.TestCase):
+    """R2-01: a missing or contradictory part of a read is an input error, never an empty collection."""
+
+    def test_every_collection_and_flag_is_mandatory(self):
+        manifest = [f.entry('CL-16')]
+        ledger = f.ledger(f.published(manifest[0]))
+        for name in ('issues', 'items', 'project', 'errors', 'complete'):
+            with self.subTest(missing=name):
+                snapshot = f.github()
+                del snapshot[name]
+                with self.assertRaisesRegex(InputError, 'has no ' + name):
+                    plan_for(snapshot, manifest, ledger=ledger)
+        without_comments = f.github(issues=[f.issue(1, 'CL-16')])
+        del without_comments['issues'][0]['comments']
+        with self.assertRaisesRegex(InputError, 'comments must be a list'):
+            plan_for(without_comments, manifest, ledger=ledger)
+        without_fields = f.github(items=[f.item(1)])
+        del without_fields['items'][0]['fields']
+        with self.assertRaisesRegex(InputError, 'fields must be a mapping'):
+            plan_for(without_fields, manifest, ledger=ledger)
+        partial_flags = f.github()
+        del partial_flags['complete']['items']
+        with self.assertRaisesRegex(InputError, 'complete'):
+            plan_for(partial_flags, manifest, ledger=ledger)
+
+    def test_a_source_flagged_complete_with_an_error_is_refused(self):
+        snapshot = f.github()
+        snapshot['errors'] = [{'source': 'issues', 'message': 'synthetic failure'}]
+        with self.assertRaisesRegex(InputError, 'flags as complete a source that has an error'):
+            plan_for(snapshot)
+
+    def test_a_replay_never_executes_even_with_every_authorization(self):
+        """Decision 9.1: only a live read can produce an executable operation."""
+        manifest = [f.entry('CL-16')]
+        ledger = f.ledger(f.published(manifest[0]))
+        live = plan_for(f.github(), manifest, ledger=ledger)
+        self.assertTrue(all(o['executable'] for o in live['operations']))
+        for read in ('snapshot', None, 'LIVE'):
+            with self.subTest(read=read):
+                snapshot = f.github(read=read)
+                if read is None:
+                    del snapshot['read']
+                replay = plan_for(snapshot, manifest, ledger=ledger)
+                self.assertEqual([o['op'] for o in replay['operations']], [o['op'] for o in live['operations']])
+                self.assertTrue(all(not o['executable'] and 'github-live' in o['blocked_by']
+                                    for o in replay['operations']))
+                self.assertFalse(preconditions(replay)['github-live'])
+        partial = plan_for(f.github(read='snapshot', incomplete=('issues',)), manifest, ledger=ledger)
+        self.assertEqual([(o['op'], o['blocked_by']) for o in partial['operations']], [('reconcile_issue', ['github-live'])])
+
+
+FIELD_OF = {'status': 'Status', 'frente': 'Frente', 'prioridade': 'Prioridade', 'agente': 'Agente responsável'}
+
+
+class R202PublicationPayloadTests(unittest.TestCase):
+    """R2-02: a publication confirmation authorizes one exact payload, never the same body with other values."""
+
+    def test_the_digest_follows_the_documented_serialization(self):
+        entry = f.entry('CL-16')
+        payload = {'schema': 'factory-distroless.publication-payload.v1', 'org': f.ORG, 'repo': f.REPO,
+                   'project_id': 'PVT_synthetic', 'task': 'CL-16', 'increment': None,
+                   'title': '[CL-16] Tarefa sintética', 'body_sha256': entry['declared_sha256'],
+                   'status': 'Em revisão', 'frente': 'CL', 'prioridade': 'P1 Alta', 'agente': 'Claude Code'}
+        text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+        self.assertEqual(f.digest(entry), sha256_text(text))
+        plan = plan_for(f.github(), [entry])
+        self.assertEqual(plan['tasks'][0]['publication_sha256'], f.digest(entry))
+        self.assertEqual(ops(plan, 'create_issue')[0]['publication_sha256'], f.digest(entry))
+
+    def test_each_value_changed_alone_needs_its_own_confirmation(self):
+        confirmed = f.entry('CL-16')
+        ledger = f.ledger(f.published(confirmed))
+        changes = {'title': '[CL-16] Título não confirmado', 'status': 'Precisa de você', 'frente': 'KI',
+                   'prioridade': 'P0 Crítica', 'agente': 'Owner'}
+        self.assertTrue(all(o['executable'] for o in plan_for(f.github(), [confirmed], ledger=ledger)['operations']))
+        for name, value in changes.items():
+            with self.subTest(created=name):
+                changed = dict(confirmed, **{name: value})
+                self.assertEqual((changed['declared_sha256'], changed['approved']),
+                                 (confirmed['declared_sha256'], True))
+                plan = plan_for(f.github(), [changed], ledger=ledger)
+                self.assertTrue(plan['operations'])
+                self.assertTrue(all('owner-publication-confirmed' in o['blocked_by'] for o in plan['operations']))
+            if name == 'title':
+                continue
+            with self.subTest(updated=name):
+                snapshot, _, writer_state = f.in_sync()
+                changed = dict(confirmed, **{name: value})
+                updates = ops(plan_for(snapshot, [changed], writer_state, ledger), 'set_field')
+                self.assertEqual([o['field'] for o in updates], [FIELD_OF[name]])
+                self.assertTrue(all('owner-publication-confirmed' in o['blocked_by'] for o in updates))
+                again = ops(plan_for(snapshot, [changed], writer_state, f.ledger(f.published(changed))), 'set_field')
+                self.assertEqual([(o['field'], o['executable']) for o in again], [(FIELD_OF[name], True)])
+
+    def test_another_project_or_repository_never_matches(self):
+        entry = f.entry('CL-16')
+        for name, ledger in {'project': f.ledger(f.published(entry, project_id='PVT_other')),
+                             'body': f.ledger(dict(f.published(entry), confirmacoes_owner=[
+                                 f.confirmation('publicacao', sha256=entry['declared_sha256'])]))}.items():
+            with self.subTest(name):
+                plan = plan_for(f.github(), [entry], ledger=ledger)
+                self.assertEqual(plan['summary']['executable_operations'], 0)
+
+
+class R203ProtocolFingerprintTests(unittest.TestCase):
+    """R2-03: the fingerprint covers the protocol view that the planner actually reads."""
+
+    def test_an_edited_marker_or_handoff_in_a_saved_view_changes_the_fingerprint(self):
+        report_message = report()
+        for name, edit in {
+                'marker': lambda s: s['issues'][0].update(body=s['issues'][0]['body'].replace('task=CL-16', 'task=IN-08')),
+                'handoff field': lambda s: s['issues'][0]['comments'][0].update(
+                    body=s['issues'][0]['comments'][0]['body'].replace('agente: Kiro Worker', 'agente: Claude Code'))}.items():
+            with self.subTest(name):
+                saved = normalize(f.github(issues=[f.issue(1, 'CL-16', comments=[f.comment('C1', report_message)])]))
+                before = plan_for(saved)
+                edited = copy.deepcopy(saved)
+                edit(edited)
+                self.assertEqual(edited['issues'][0]['body_sha256'], saved['issues'][0]['body_sha256'])
+                after = plan_for(edited, writer_state=f.state(fingerprint=before['fingerprint']))
+                self.assertNotEqual(after['fingerprint'], before['fingerprint'])
+                self.assertFalse(after['unchanged'])
+                self.assertNotEqual(json.dumps(after['tasks'], sort_keys=True), json.dumps(before['tasks'], sort_keys=True))
+        self.assertNotIn('Texto livre do relatório', json.dumps(before, ensure_ascii=False))
+
+    def test_an_edited_marker_alone_changes_the_fingerprint(self):
+        saved = normalize(f.github(issues=[f.issue(1, 'CL-16')]))
+        before = plan_for(saved)
+        edited = copy.deepcopy(saved)
+        edited['issues'][0]['body'] = edited['issues'][0]['body'].replace('task=CL-16', 'task=IN-08')
+        after = plan_for(edited, writer_state=f.state(fingerprint=before['fingerprint']))
+        self.assertEqual([task['key'] for task in after['tasks']], [f.key('IN-08')])
+        self.assertNotEqual(after['fingerprint'], before['fingerprint'])
+        self.assertFalse(after['unchanged'])
+
+
+class R204CommentIdentityTests(unittest.TestCase):
+    """R2-04: one comment node id belongs to one Issue; a reused id is never a handoff."""
+
+    def test_the_same_comment_id_in_two_issues_is_refused(self):
+        comments = [f.comment('C_same', review_request(task)) for task in ('CL-16', 'IN-08')]
+        snapshot = f.github(issues=[f.issue(1, 'CL-16', comments=[comments[0]]),
+                                    f.issue(2, 'IN-08', comments=[comments[1]])])
+        with self.assertRaisesRegex(InputError, 'comment id in more than one Issue'):
+            plan_for(snapshot)
+        same_body = f.github(issues=[f.issue(1, 'CL-16', comments=[comments[0]]),
+                                     f.issue(2, 'IN-08', comments=[comments[0]])])
+        with self.assertRaises(InputError):
+            plan_for(same_body)
 
 
 if __name__ == '__main__':

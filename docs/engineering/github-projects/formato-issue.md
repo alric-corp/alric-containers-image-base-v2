@@ -70,7 +70,7 @@ Regras do corpo:
 
 1. Só se publica um rascunho aprovado pelo owner, identificado pelo SHA-256 registrado no manifesto de publicação, com a aprovação repetindo o título e os valores dos campos. Nunca se publica a listagem de um diretório.
 2. O rascunho é o Issue da entrada: marcador canônico deste repositório com o mesmo Task ID e incremento, e as 11 seções.
-3. A publicação exige a confirmação estruturada `publicacao` do owner na exportação confiável do Work Ledger, com o SHA-256 exato do rascunho ([sincronizacao.md](sincronizacao.md), §5.1). Sem ela, as operações ficam pendentes e nada é executável. Um PASS técnico não libera a publicação.
+3. A publicação exige a confirmação estruturada `publicacao` do owner na exportação confiável do Work Ledger, com o digest exato do payload de publicação: organização, repositório, Project, Task ID, incremento, título, SHA-256 do corpo e os quatro campos ([sincronizacao.md](sincronizacao.md), §5.2). Sem ela, as operações ficam pendentes e nada é executável. Um PASS técnico não libera a publicação.
 4. Imediatamente antes de criar:
    - confirmar o SHA-256 do arquivo;
    - confirmar que os workflows nativos estão desativados;

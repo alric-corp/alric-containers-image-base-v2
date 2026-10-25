@@ -6,6 +6,7 @@ Exit status: 0, the plan was written from complete inputs; 2, usage error or a
 refused output destination; 3, the plan was written from a partial read; 4, an
 input does not follow its format or the Git directory is not a clone. Nothing
 is ever written to GitHub, and files are written only inside --output-dir.
+Usage errors never repeat the values typed on the command line.
 """
 
 import argparse
@@ -23,14 +24,34 @@ from .sources import (GitOracle, InputError, SourceError, dump_json, fetch_githu
                       load_ledger, load_publication_manifest, load_state, redact)
 
 _PIN_RE = re.compile(r'[0-9a-f]{64}')
+_QUOTED_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
 
 
 class OutputError(Exception):
     """An output destination was refused before anything was written."""
 
 
+class UsageError(Exception):
+    """The command line is invalid. The message still holds the values typed; see ``_usage_message``."""
+
+
+class _Parser(argparse.ArgumentParser):
+    """An ArgumentParser that prints nothing on error, so no value reaches stderr before it is masked."""
+
+    def error(self, message):
+        raise UsageError(message)
+
+
+def _usage_message(message):
+    """Keep only the parser's own words: quoted values become '…' and lists of typed arguments are dropped."""
+    head = message.split(':', 1)[0]
+    if head in ('unrecognized arguments', 'ambiguous option'):
+        return head
+    return redact(_QUOTED_RE.sub("'…'", message))
+
+
 def build_parser():
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog='projects_sync',
         description='Dry-run reconciliation planner for the GitHub Project of the Factory Distroless V2. '
                     'It reads and plans; it never writes to GitHub.')
@@ -149,8 +170,13 @@ def main(argv=None, gh=None, git=None, stdout=None, stderr=None):
     stderr = stderr or sys.stderr
     try:
         args = build_parser().parse_args(argv)
+    except UsageError as error:
+        return _usage(stderr, _usage_message(str(error)))
     except SystemExit as stop:
         return stop.code if isinstance(stop.code, int) else 2
+    values = [value for value in vars(args).values() if value is not None]
+    if any('\x00' in str(item) for value in values for item in (value if isinstance(value, list) else [value])):
+        return _usage(stderr, 'an argument contains a NUL character')
     if args.ledger_update and not args.ledger:
         return _usage(stderr, '--ledger-update needs --ledger')
     if args.ledger_sha256 and not args.ledger:

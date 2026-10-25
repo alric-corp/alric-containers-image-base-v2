@@ -122,7 +122,8 @@ O estado técnico detalhado é calculado, nunca digitado. Ele vem das mensagens 
 - Durante o bootstrap, Claude Code grava Status só nos cinco Issues do piloto, e só com os workflows nativos desativados (§7).
 - Depois do bootstrap, o único escritor automático de Status é o Conductor, ou um serviço explicitamente delegado por ele.
 - Claude Code e Codex nunca concluem tarefas unilateralmente.
-- Nenhuma escrita de Status, Frente, Prioridade ou Agente responsável é executável sem a aprovação do owner para os valores exatos e sem a confirmação estruturada correspondente no Work Ledger. Um item já sincronizado não é autorização permanente.
+- Nenhuma escrita de Status, Frente, Prioridade ou Agente responsável é executável sem a aprovação do owner para os valores exatos e sem a confirmação estruturada correspondente no Work Ledger: a confirmação `publicacao` do digest do payload completo (título, corpo e os quatro campos; [sincronizacao.md](sincronizacao.md), §5.2). Um item já sincronizado não é autorização permanente.
+- Só uma leitura ao vivo pode produzir operação executável; um plano refeito de snapshot salvo serve para auditoria.
 - O escritor relê o valor antes de gravar e não sobrescreve um Status ou um critério que mudou desde a leitura usada na decisão. Não há compare-and-swap: a garantia é escritor único, com verificação e reconciliação.
 
 ### 6.2 Revisão
@@ -149,6 +150,7 @@ O estado técnico detalhado é calculado, nunca digitado. Ele vem das mensagens 
 - O Conductor resolve o conflito com o owner e atualiza o estado local do escritor.
 - Um corpo normativo alterado sem a confirmação estruturada de mudança de escopo para aquele corpo exato é conflito.
 - A adoção de um Issue existente nunca é automática: um Issue canônico sem mapeamento no estado do escritor é conflito. Um Issue sem marcador válido, ou de autor fora da allowlist, fica fora do plano.
+- Um conflito, no corpo ou em qualquer campo, suspende todas as escritas protegidas da tarefa até a reconciliação.
 
 ### 6.6 Comentários
 
