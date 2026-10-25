@@ -6,7 +6,7 @@
 | Estado | PROPOSTO ao owner. Reescrito em 2026-10-23 depois da aposentadoria da V1 na AWS: a fase offline fecha com o que já está integrado, e a próxima é de **testes reais num ambiente AWS da V2 construído do zero**. Substitui as versões publicadas em `0e11fb6` e `c3ad055` |
 | Base | consolidação `885841d989a0c50f1fe78d465885755fccfb2ea6`, sobre `30235dddb4be64682fad9c87d4f8176e09c02db6`; correção dos achados recuperados da revisão nesta entrega, em `v2-03/codex-aws-review-fixes`. A branch do Claude permanece preservada; não se declara merge nem implementação da CO-06 |
 | Decisão do owner (2026-10-23) | A V1 foi uma prova de conceito que cumpriu seu papel. Todos os seus recursos AWS foram destruídos em DEV e HOM (repositórios ECR, imagens, buckets e históricos). O workflow de certificação FULL do catálogo não existe mais: a V2 segue o modelo por release unit. A V2 constrói o próprio ambiente do zero, com as lições aprendidas |
-| Forma de trabalho | Nesta rodada sem Claude, Codex coordena/publica/integra localmente na própria worktree; Kiro também é implementador. CO-06: Terraform pelo Kiro, driver S3 pelo Codex, revisão cruzada por componente. **Um gate por capacidade:** defeito material bloqueia; editorial/melhoria vai ao backlog (§8). Nenhum autor aceita sozinho sua própria entrega sensível |
+| Forma de trabalho | Nesta rodada sem Claude, o Conductor coordena e o Kiro Crew integra localmente (acordo §13, owner 2026-10-24); Kiro também é implementador. CO-06: Terraform pelo Kiro, driver S3 pelo Codex, revisão cruzada por componente. **Um gate por capacidade:** defeito material bloqueia; editorial/melhoria vai ao backlog (§8). Nenhum autor aceita sozinho sua própria entrega sensível |
 | Quadro operacional | [`tarefas-v2-00.md`](tarefas-v2-00.md) (tarefas, SHAs, aceite); este documento tem capacidades, dependências e critérios |
 
 ## 1. Definição de pronto da V2
@@ -132,7 +132,7 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 
 | Ordem | Item | Pronto quando |
 | --- | --- | --- |
-| 1 | CL-10 e CL-11 publicadas pelo Codex nesta rodada | base completa congelada nos briefs; Claude preservado |
+| 1 | CL-10 e CL-11 publicadas pelo Conductor (coordenação) nesta rodada | base completa congelada nos briefs; Claude preservado |
 | 2 | M3-01 inventário de ambiente limpo (Kiro, só leitura) | relatório entregue ao owner |
 | 3 | CO-06: Terraform pelo Kiro e driver S3 pelo Codex, com testes offline | ambas as entregas e revisão cruzada; D8j só bloqueia driver |
 | 4 | revisão independente Terraform pelo Codex e driver pelo Kiro, gate único; depois apply pelo owner | read-back distingue 57 recursos DEV, 6 bootstrap e operator externa; recursos Terraform coletados pelo autor exigem conferência do outro agente |
@@ -156,7 +156,7 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 | Frente | Agora | Em seguida | Depois |
 | --- | --- | --- | --- |
 | Claude | fora desta rodada, worktree/branch preservadas | recebe a base publicada e os relatórios na retomada | contratos futuros conforme nova atribuição do owner |
-| Codex | coordenar/publicar a base e delegar Terraform ao Kiro; leitura AWS preliminar no escopo já autorizado | implementar driver S3 após D8j; revisar Terraform/22 mutantes; integrar CO-06 depois das duas revisões | CO-05 → CO-07 → CO-08, conforme dependências |
+| Codex | revisar o Terraform/22 mutantes do Kiro; leitura AWS preliminar no escopo já autorizado | implementar driver S3 após D8j; revisão independente no gate da CO-06 | CO-05 → CO-07 → CO-08, conforme dependências |
 | Kiro | implementar os 48 caminhos Terraform CL-10 em branch nova da base publicada; preservar KI-07 | revisar driver S3 do Codex; KI-09 conforme identidade/janela e conferência cruzada | KI-08 → M2-02 → KI-10, conforme bases e autorização própria |
 | Owner | confirmar D8j e D5; Python/soak antes da política operacional | controles da fundação, perfil de leitura, principals da conformance e apply | janelas S3/ECR, D4, aprovação DEV e push; a trust OIDC da operator já foi escolhida e aplicada |
 
