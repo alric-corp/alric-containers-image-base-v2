@@ -21,6 +21,10 @@ PROVIDER = 'registry.terraform.io/hashicorp/aws'
 CALLER_IDENTITY = 'data.aws_caller_identity.current'
 TRUST_ADDRESS = 'module.conformance_role.aws_iam_role.this'
 IMAGE_BASE_LIFECYCLE = re.compile(r'module\.image_base_repository\["[^"]+"\]\.aws_ecr_lifecycle_policy\.this')
+# A stable release is exactly MAJOR.MINOR.PATCH. A prerelease or build suffix
+# (``1.11.0-alpha1``, ``1.11.0+ent``) is NOT a stable release: HashiCorp's range
+# operators do not select prereleases, so such a version does not satisfy a
+# stable floor of 1.11.0. ``fullmatch`` anchors both ends, rejecting any suffix.
 VERSION = re.compile(r'([0-9]+)\.([0-9]+)\.([0-9]+)')
 LIST_FIELDS = ('Action', 'NotAction', 'Resource', 'NotResource')
 PRINCIPAL_FIELDS = ('Principal', 'NotPrincipal')
@@ -197,9 +201,9 @@ class Report:
 
 def _version_check(plan):
     version = plan.get('terraform_version')
-    match = VERSION.match(version) if isinstance(version, str) else None
+    match = VERSION.fullmatch(version) if isinstance(version, str) else None
     if match is None:
-        return False, f'unreadable terraform_version {version!r}'
+        return False, f'unreadable or non-stable terraform_version {version!r}; a prerelease does not satisfy a stable floor'
     number = tuple(int(part) for part in match.groups())
     return (1, 11, 0) <= number < (2, 0, 0), f'{version}; required >= 1.11.0 and < 2.0.0'
 
@@ -240,10 +244,30 @@ def _planned(changes, address, attribute):
     return loads(value)
 
 
+def _json_equal(left, right):
+    """Deep equality that honours JSON types, where ``bool`` is not a number.
+
+    Python makes ``True == 1`` and ``False == 0`` true because ``bool`` subclasses
+    ``int``; a plain ``==`` on two parsed documents would therefore accept a boolean
+    where the contract fixes a number (``rulePriority`` / ``countNumber``), or the
+    reverse. This compares object keys, array order and scalar types faithfully: a
+    boolean matches only a boolean, and a number only a non-boolean number.
+    """
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_json_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right))
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
+    return type(left) is type(right) and left == right
+
+
 def _policy_check(changes, address, kind, path):
     planned = _planned(changes, address, 'policy')
     expected = load(path)
-    same = canonical_policy(planned) == canonical_policy(expected) if kind == 'iam' else planned == expected
+    same = canonical_policy(planned) == canonical_policy(expected) if kind == 'iam' else _json_equal(planned, expected)
     relative = path.relative_to(INFRA)
     return same, f'equal to infra/{relative}' if same else f'differs from infra/{relative}'
 

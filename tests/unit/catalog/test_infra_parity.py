@@ -836,6 +836,20 @@ class PlanVerifierTests(unittest.TestCase):
             plan['resource_changes'].append({'address': 'data.aws_iam_role.operator', 'mode': 'data',
                                              'provider_name': PROVIDER, 'change': {'actions': ['read']}})
 
+        def lifecycle_field(field, value):
+            conformance = 'module.conformance_repository.aws_ecr_lifecycle_policy.this'
+
+            def mutate(plan):
+                after = change_of(plan, conformance)['change']['after']
+                document = json.loads(after['policy'])
+                rule = document['rules'][0]
+                if field == 'countNumber':
+                    rule['selection']['countNumber'] = value
+                else:
+                    rule[field] = value
+                after['policy'] = json.dumps(document)
+            return mutate, ()
+
         address = 'module.records_bucket.aws_s3_bucket.this'
         cases = {
             'update': (actions(address, ['update']), 'action '),
@@ -855,7 +869,16 @@ class PlanVerifierTests(unittest.TestCase):
             'incomplete plan': (top('complete', False), 'plan_is_complete'),
             'changes with applyable false': (top('applyable', False), 'applyable_matches_changes'),
             'terraform 1.10.5': (top('terraform_version', '1.10.5'), 'terraform_version'),
+            'terraform 1.10.99': (top('terraform_version', '1.10.99'), 'terraform_version'),
             'terraform 2.0.0': (top('terraform_version', '2.0.0'), 'terraform_version'),
+            # P2-01: a prerelease or build suffix of the stable floor is not stable.
+            'terraform 1.11.0-alpha1': (top('terraform_version', '1.11.0-alpha1'), 'terraform_version'),
+            'terraform 1.11.0+ent': (top('terraform_version', '1.11.0+ent'), 'terraform_version'),
+            # P2-02: a JSON boolean never counts as the number the contract fixes.
+            'rulePriority true': (lifecycle_field('rulePriority', True),
+                                  'policy module.conformance_repository.aws_ecr_lifecycle_policy.this'),
+            'countNumber true': (lifecycle_field('countNumber', True),
+                                 'policy module.conformance_repository.aws_ecr_lifecycle_policy.this'),
             'format version 2.0': (top('format_version', '2.0'), 'format_version'),
             'drift': (top('resource_drift', [{'address': address}]), 'no_resource_drift'),
             'extra conformance principal in trust': ((extra_principal, ()), 'trust '),
@@ -925,6 +948,74 @@ class PlanVerifierTests(unittest.TestCase):
         trust['Statement'][0]['Condition']['StringLike']['sts:RoleSessionName'] = 'kiro-*'
         trust_after['assume_role_policy'] = json.dumps(trust)
         self.assertPasses('dev', plan)
+
+    def test_co06f_version_rejects_prereleases_but_keeps_stable_controls(self):
+        """P2-01: a prerelease of the stable floor must FAIL; stable controls hold.
+
+        Counterexample from the CO-06 directed review (parecer 214ffbd): the version
+        check read only the numeric prefix, so ``1.11.0-alpha1`` passed as ``1.11.0``.
+        HashiCorp range operators do not select prereleases, so a prerelease of the
+        floor does not satisfy ``>= 1.11.0``. Controls: ``1.11.0`` passes; ``1.10.99``
+        and ``2.0.0`` fail; a build-metadata suffix is likewise not a stable release.
+        """
+        for version in ('1.11.0', '1.11.1', '1.15.8'):
+            with self.subTest(stable=version):
+                plan = synthetic_plan('dev')
+                plan['terraform_version'] = version
+                self.assertPasses('dev', plan)
+        for version in ('1.10.99', '2.0.0', '1.11.0-alpha1', '1.11.0-rc1', '1.11.0+ent', '1.11'):
+            with self.subTest(rejected=version):
+                plan = synthetic_plan('dev')
+                plan['terraform_version'] = version
+                report = VERIFIER.verify('dev', plan)
+                self.assertEqual(report['result'], 'FAIL')
+                self.assertIn('terraform_version', failed_checks(report))
+
+    def test_co06f_json_lifecycle_distinguishes_booleans_from_numbers(self):
+        """P2-02: a JSON boolean is not the number the contract fixes.
+
+        Counterexample from the CO-06 directed review (parecer 214ffbd): the json-kind
+        lifecycle comparison used ``==``, and Python makes ``True == 1``/``False == 0``,
+        so ``rulePriority`` or ``countNumber`` of ``true`` passed as ``1``. The number
+        ``1`` must still pass; the boolean ``true`` and ``false``, the string ``"1"``,
+        and a different number must fail. The valid fixture is never modified.
+        """
+        conformance = 'module.conformance_repository.aws_ecr_lifecycle_policy.this'
+
+        def planned_with(field, value):
+            plan = synthetic_plan('dev')
+            after = change_of(plan, conformance)['change']['after']
+            document = json.loads(after['policy'])
+            rule = document['rules'][0]
+            if field == 'countNumber':
+                rule['selection']['countNumber'] = value
+            else:
+                rule[field] = value
+            after['policy'] = json.dumps(document)
+            return plan
+
+        self.assertPasses('dev', planned_with('rulePriority', 1))
+        self.assertPasses('dev', planned_with('countNumber', 1))
+        for field, value in (('rulePriority', True), ('rulePriority', False), ('rulePriority', '1'),
+                             ('rulePriority', 2), ('countNumber', True), ('countNumber', False),
+                             ('countNumber', '1')):
+            with self.subTest(field=field, value=value):
+                report = VERIFIER.verify('dev', planned_with(field, value))
+                self.assertEqual(report['result'], 'FAIL')
+                self.assertIn(f'policy {conformance}', failed_checks(report))
+
+    def test_co06f_json_equal_is_type_strict_on_booleans(self):
+        """The helper that backs the json-kind comparison honours JSON scalar types."""
+        equal = VERIFIER._json_equal
+        self.assertTrue(equal({'a': [1, {'b': 2}]}, {'a': [1, {'b': 2}]}))
+        self.assertTrue(equal(1, 1.0))
+        self.assertFalse(equal(True, 1))
+        self.assertFalse(equal(1, True))
+        self.assertFalse(equal(False, 0))
+        self.assertFalse(equal({'p': True}, {'p': 1}))
+        self.assertFalse(equal([1], [True]))
+        self.assertFalse(equal('1', 1))
+        self.assertFalse(equal({'a': 1}, {'a': 1, 'b': 2}))
 
 
 if __name__ == '__main__':
