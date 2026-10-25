@@ -2,7 +2,7 @@ import unittest
 
 from projects_sync import ORG, REPO
 from projects_sync.markers import (TASK_ID_RE, canonical_key, check_issue_sections, parse_issue_marker,
-                                   parse_message, validate_message)
+                                   parse_message, read_issue_marker, validate_message)
 from projects_sync.tests.fixtures import FakeGit, issue_body, message, sha
 
 BASE, FINAL, OTHER = sha(1), sha(2), sha(3)
@@ -27,6 +27,13 @@ class IssueMarkerTests(unittest.TestCase):
         marker = parse_issue_marker(issue_body('CO-06', 'terraform-foundation-dev'), ORG, REPO)
         self.assertEqual(marker['increment'], 'terraform-foundation-dev')
         self.assertTrue(canonical_key(ORG, REPO, 'CO-06', marker['increment']).endswith('#CO-06/terraform-foundation-dev'))
+
+    def test_the_raw_marker_fields_are_read_only_from_the_exact_first_line(self):
+        self.assertEqual(read_issue_marker(issue_body('CO-06', 'terraform-foundation-dev')),
+                         {'org': ORG, 'repo': REPO, 'task': 'CO-06', 'increment': 'terraform-foundation-dev'})
+        for body in ('Texto\n' + issue_body('CL-16'), issue_body('CL-16').replace(' -->', ' --> x', 1), '', None):
+            with self.subTest(body=(body or '')[:30]):
+                self.assertIsNone(read_issue_marker(body))
 
     def test_marker_of_another_repository_is_foreign(self):
         body = issue_body('CL-16').replace('repo=%s' % REPO, 'repo=other-repo')

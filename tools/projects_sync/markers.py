@@ -13,6 +13,7 @@ from . import AGENTS
 TASK_ID = r'(?:IN|CL|CO|KI)-[0-9]{2}[A-Z]?(?:-[A-Z][A-Z0-9]*)?'
 INCREMENT = r'[a-z0-9]+(?:-[a-z0-9]+)*'
 TASK_ID_RE = re.compile(TASK_ID)
+INCREMENT_RE = re.compile(INCREMENT)
 SHA40_RE = re.compile(r'[0-9a-f]{40}')
 SHA256_RE = re.compile(r'[0-9a-f]{64}')
 
@@ -24,6 +25,7 @@ MESSAGE_MARKER_RE = re.compile(
     r'<!-- factory-distroless:v1 msg=(?P<type>[A-Z_]+) task=(?P<task>' + TASK_ID + r') '
     r'sha=(?P<sha>[0-9a-f]{40}|none) -->')
 FIELD_RE = re.compile(r'- (?P<name>[a-z][a-z0-9_]*): (?P<value>\S.*)')
+HEADER_PREFIX = '## HANDOFF — '
 
 ISSUE_SECTIONS = ('## 1. Identidade', '## 2. Objetivo', '## 3. Contexto', '## 4. Escopo autorizado',
                   '## 5. Fora de escopo', '## 6. Dependências', '## 7. Critérios de aceite',
@@ -61,8 +63,16 @@ def canonical_key(org, repo, task, increment=None):
     return key + '/' + increment if increment else key
 
 
-def _lines(text):
+def split_lines(text):
     return (text or '').replace('\r\n', '\n').replace('\r', '\n').split('\n')
+
+
+def read_issue_marker(body):
+    """Return the org, repo, task and increment of the exact marker on the first line, or None."""
+    match = ISSUE_MARKER_RE.fullmatch(split_lines(body)[0])
+    if not match:
+        return None
+    return {'org': match['org'], 'repo': match['repo'], 'task': match['task'], 'increment': match['increment']}
 
 
 def parse_issue_marker(body, org, repo):
@@ -73,11 +83,11 @@ def parse_issue_marker(body, org, repo):
     first line that starts like a marker), ``forged`` (a marker below the first
     line) or ``none``.
     """
-    lines = _lines(body)
-    match = ISSUE_MARKER_RE.fullmatch(lines[0])
-    if match:
-        kind = 'canonical' if (match['org'], match['repo']) == (org, repo) else 'foreign'
-        return {'kind': kind, 'task': match['task'], 'increment': match['increment']}
+    lines = split_lines(body)
+    marker = read_issue_marker(body)
+    if marker:
+        kind = 'canonical' if (marker['org'], marker['repo']) == (org, repo) else 'foreign'
+        return {'kind': kind, 'task': marker['task'], 'increment': marker['increment']}
     if lines[0].startswith(MARKER_PREFIX):
         return {'kind': 'malformed'}
     if any(MARKER_PREFIX in line for line in lines[1:]):
@@ -98,7 +108,7 @@ def parse_message(body):
     carries ``type``, ``task``, ``sha``, the ``fields`` read from the
     ``- field: value`` block under the header, and the parsing ``problems``.
     """
-    lines = _lines(body)
+    lines = split_lines(body)
     match = MESSAGE_MARKER_RE.fullmatch(lines[0])
     if not match:
         if lines[0].startswith(MARKER_PREFIX):
@@ -110,7 +120,7 @@ def parse_message(body):
                'fields': {}, 'problems': []}
     if match['type'] not in MESSAGE_TYPES:
         message['problems'].append('unknown message type %s' % match['type'])
-    if len(lines) < 2 or lines[1] != '## HANDOFF — ' + match['type']:
+    if len(lines) < 2 or lines[1] != HEADER_PREFIX + match['type']:
         message['problems'].append('the second line must be "## HANDOFF — %s"' % match['type'])
     index = 2
     while index < len(lines) and not lines[index].strip():
@@ -192,7 +202,7 @@ def _decision_problems(fields, sha):
 
 def check_issue_sections(body):
     """Return the problems with the 11 normative sections of an Issue body."""
-    headings = tuple(line for line in _lines(body) if line.startswith('## '))
+    headings = tuple(line for line in split_lines(body) if line.startswith('## '))
     if headings == ISSUE_SECTIONS:
         return []
     return ['the body headings differ from the 11 normative sections in order']

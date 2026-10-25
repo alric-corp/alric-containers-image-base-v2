@@ -9,7 +9,7 @@ A sincronização contínua está especificada, mas **não está ativada**. Nest
 3. O implementador lê o Issue e os contratos no Git, trabalha numa worktree isolada e publica o `IMPLEMENTATION_REPORT`.
 4. O Conductor encaminha o `REVIEW_REQUEST`.
 5. O revisor publica o `REVIEW_RESULT` no SHA exato. Um BLOCKED volta ao implementador.
-6. Com o PASS verificado, o Conductor leva a decisão necessária ao owner.
+6. O owner confirma o parecer ao Conductor, que registra a confirmação estruturada no Work Ledger. Com o PASS verificado, o Conductor leva a decisão necessária ao owner.
 7. O integrador executa só o que foi autorizado e publica o `INTEGRATION_REPORT`, com os testes na árvore integrada.
 8. O Conductor grava o novo Status, confirmado.
 
@@ -17,13 +17,15 @@ A sincronização contínua está especificada, mas **não está ativada**. Nest
 
 | Evento | Como o planejador o mostra |
 | --- | --- |
-| tarefa nova autorizada | entrada aprovada no manifesto sem Issue (`create_issue`); tarefa do Ledger sem Issue (`unmirrored_ledger_task`). Um Issue só nasce de um rascunho aprovado pelo owner |
-| bloqueio | status `BLOCKED` no Ledger, com causa obrigatória; `set_field` para Bloqueado sempre leva a causa (`cause`) |
+| tarefa nova autorizada | entrada aprovada no manifesto sem Issue (`create_issue`, executável só com a confirmação estruturada de publicação); tarefa do Ledger sem Issue (`unmirrored_ledger_task`) |
+| bloqueio | `codigo_status` `BLOCKED` no Ledger, com `causa_bloqueio` obrigatória; `set_field` para Bloqueado sempre leva a causa (`cause`) |
 | revisão pendente | `REVIEW_REQUEST` sem `REVIEW_RESULT` no mesmo SHA (`REVIEW_REQUESTED`) |
 | parecer recebido | mensagem nova (`notify_conductor`); o estado vira verificado ou `REVIEW_UNVERIFIED`, com os motivos |
-| decisão do owner | `OWNER_DECISION` novo (`owner_decision_recorded`), um registro que o Conductor confirma com o owner |
+| decisão do owner | só a confirmação estruturada do Ledger vale; um `OWNER_DECISION` novo é só registro (`owner_decision_recorded`) |
+| decisões contraditórias | `contradictory_owner_decisions`: a tarefa fica suspensa, sem nenhuma operação, até a reconciliação |
 | dependência concluída | `INTEGRATION_REPORT` com ancestralidade no branch de destino (`INTEGRATED`); SHAs do Ledger conferidos no clone |
-| mudança externa | campo diferente do último valor gravado pelo escritor (`external_change`) |
+| mudança externa | campo diferente do último valor gravado pelo escritor (`external_change`) ou fora da gramática canônica (`non_canonical_value`) |
+| Issue canônico sem mapeamento | `adoption_required`: a adoção nunca é automática |
 
 ## 3. Mecanismos avaliados
 
@@ -34,14 +36,15 @@ A sincronização contínua está especificada, mas **não está ativada**. Nest
 | REST | Não usado: a listagem de Issues mistura pull requests e exige mais chamadas |
 | índice de busca | Proibido para deduplicação, porque é eventualmente consistente |
 | polling controlado | Recomendado para a primeira ativação: o Conductor roda o planejador num intervalo escolhido por ele e só aciona agentes quando o fingerprint muda |
-| snapshots locais | Adotado: `--save-snapshot` grava o que foi lido, e um plano pode ser refeito e auditado offline |
+| snapshots locais | Adotado: `--save-snapshot` grava o que foi lido, já normalizado (§5.4), e um plano pode ser refeito e auditado offline |
 | webhooks | Fora de escopo: exigem um endpoint público e um segredo de assinatura, que a V2 ainda não tem |
 
 ## 4. Requisitos do mecanismo futuro
 
 - **Chave de junção:** o ID canônico. O mapeamento local entre o item do Ledger, o número do Issue e o item do Project fica no `sync-state.v1` (§5.3).
-- **Sem processamento duplicado e resistente a reinício:** comentários processados e fingerprints ficam no estado. O executor grava o estado de forma atômica, depois de cada operação confirmada por releitura.
-- **Sem chamada de IA quando nada mudou:** o plano traz `unchanged: true` quando o fingerprint das entradas é igual ao último registrado. O horário da leitura não entra no fingerprint.
+- **Leitura completa ou nada:** uma resposta sem `nodes` ou `pageInfo`, com nó nulo, com campos de tipo errado, truncada (`totalCount` maior que o lido, valores de campo além de uma página) ou que não seja um objeto JSON deixa a fonte incompleta. Ausência de dado nunca prova ausência de Issue nem workflow desativado.
+- **Sem processamento duplicado e resistente a reinício:** comentários e itens são deduplicados pelo node ID; o mesmo ID com conteúdo diferente torna a fonte incompleta. Comentários processados e fingerprints ficam no estado, que o executor grava de forma atômica, depois de cada operação confirmada por releitura.
+- **Sem chamada de IA quando nada mudou:** o plano traz `unchanged: true` quando o fingerprint das entradas é igual ao último registrado. O fingerprint cobre a leitura normalizada do GitHub (textos pelo SHA-256), os campos e os workflows do Project, o Ledger com os pins, o manifesto, o estado, a configuração (organização, repositório, allowlist, branch de destino, número do Project) e todas as respostas do Git consultadas. Ficam de fora só o horário da leitura e o texto das mensagens de erro.
 - **Texto como dado:** nenhuma operação nasce de texto livre ([protocolo-handoff.md](protocolo-handoff.md), §3).
 - **Mudanças externas preservadas:** viram conflito, nunca sobrescrita.
 - **Sem loops:** o escritor reconhece os próprios valores pelo `last_written` e ignora as mudanças que ele mesmo fez.
@@ -51,67 +54,96 @@ A sincronização contínua está especificada, mas **não está ativada**. Nest
 
 ### 5.1 `ledger-snapshot.v1`
 
-É a interface que o Conductor exporta. A exportação v2 do Conductor, de 2026-10-25, e as suas atualizações parciais são exemplos reais aceitos.
+É a interface que o Conductor exporta. A exportação v2 do Conductor, de 2026-10-25, e as suas atualizações parciais são lidas sem mudança.
 
-- **Serialização:** um subconjunto estrito de YAML, ou JSON (arquivo `.json`). São aceitos:
+- **Serialização:** um subconjunto estrito de YAML, ou JSON estrito (arquivo `.json`). São aceitos:
   - comentários;
   - mapas e listas em bloco, indentados com espaços;
   - listas de mapas;
-  - strings entre aspas duplas, com os escapes `\" \\ \/ \b \f \n \r \t \uXXXX`.
+  - strings entre aspas duplas, com os escapes `\" \\ \/ \b \f \n \r \t \uXXXX`. Um par `😀` vira um único caractere; um surrogate isolado é recusado.
 - **Recusado, com o número da linha** (a exportação que se afastar do formato falha fechada):
   - valores sem aspas ou entre aspas simples;
   - listas e mapas em linha;
   - âncoras, aliases, tags e blocos `|` ou `>`;
   - mais de um documento;
   - tabulações, chaves repetidas, texto depois das aspas e indentação inesperada.
+- **JSON estrito:** chaves repetidas, `NaN`, `Infinity`, surrogates isolados e aninhamento excessivo são recusados.
 - **Exportação completa:** um mapa com a lista `tarefas`. As demais chaves (`fonte`, `regras`, `papeis_vigentes`, `identificadores`, `outros_itens_do_work_ledger`, `decisoes_abertas_do_owner`…) são preservadas como metadados. `schema` é opcional; quando presente, vale `factory-distroless.ledger-snapshot.v1`.
 - **Atualização parcial:** uma lista de entradas, e a indentação inicial é aceita.
   - Cada entrada substitui por inteiro a de mesmo `id`; campos ausentes na atualização não são herdados.
   - Uma entrada nova é acrescentada.
   - As atualizações são aplicadas na ordem dada, e o plano registra em `replaced` o SHA-256 do arquivo de origem e o do substituto.
-- **Entrada:** `id` com a gramática de Task ID, único no arquivo. O planejador lê:
+- **Entrada:** `id` com a gramática de Task ID, único no arquivo.
+
+**Texto livre.** Campos como `titulo`, `status`, `responsavel`, `revisao` e `aceite_owner` são preservados e **nunca** viram Status, agente, revisão ou decisão: nenhum texto livre substitui um campo estruturado. Só os campos de SHA abaixo têm efeito, como checagem:
 
 | Campo | Uso |
 | --- | --- |
-| `titulo`, `aceite_owner` | mostrados no plano |
-| `status` | texto livre; só um código inicial em maiúsculas vira Status (tabela abaixo) |
-| `responsavel` | o primeiro nome, antes de `;` ou `(`, vira agente canônico; "Kiro Crew" e "Kiro" são `Kiro Worker` |
-| `sha_base`, `sha_entrega`, `sha_alvo`, `sha_revisado`, `entregas_anteriores` | todo SHA de 40 hex citado precisa existir no clone |
-| `revisao` | texto ou lista; formas reconhecidas: `<sha>: <TOKEN> PASS\|BLOCKED`, `<TOKEN> PASS\|BLOCKED em <sha>` e `<TOKEN>_REVIEW PASS\|BLOCKED` com `sha_revisado`. Também `<sha>: …` sem resultado (revisão pedida). O SHA curto precisa resolver no clone, e "confirmado pelo owner" no mesmo texto marca a confirmação |
-| `causa`, `bloqueio`, `motivo` | causa de um `BLOCKED`, quando ela não vem depois do código |
+| `sha_base`, `sha_entrega`, `sha_alvo`, `sha_revisado`, `entregas_anteriores` | texto ou lista de textos; todo SHA de 40 hex citado precisa existir no clone. Outro tipo é erro de formato |
 
-Os demais campos são preservados, sem efeito.
+**Campos estruturados**, todos opcionais e com gramática fechada; qualquer valor fora dela é erro de formato, com o arquivo, a linha e o campo:
 
-| Código inicial do `status` | Status equivalente |
+| Campo | Valor |
+| --- | --- |
+| `codigo_status` | um dos códigos da tabela abaixo |
+| `causa_bloqueio` | texto não vazio, obrigatório com `BLOCKED` |
+| `implementador` | agente canônico: `Kiro Conductor`, `Kiro Worker`, `Codex`, `Claude Code` ou `Owner` |
+| `revisor` | agente canônico |
+| `confirmacoes_owner` | lista de confirmações do owner, uma por decisão |
+
+| `codigo_status` | Status equivalente |
 | --- | --- |
 | `BACKLOG` | Backlog |
-| `IN_PROGRESS`, `CORRECTION_REQUIRED` | Em andamento |
+| `IN_PROGRESS` | Em andamento |
 | `REVIEW_PENDING` | Em revisão |
 | `NEEDS_OWNER` | Precisa de você |
-| `BLOCKED` (causa obrigatória: o texto depois do código ou `causa`) | Bloqueado |
+| `BLOCKED` | Bloqueado |
+| `DONE` | Concluído, que além disso exige o aceite confirmado |
 
-Qualquer outro texto, como `ACCEPTED`, `ENTREGUE` ou uma frase em minúsculas, não vira Status. O planejador o mostra (`ledger_status_unmapped`) e mantém o Status aprovado. Exemplo sintético: `tools/projects_sync/examples/ledger-snapshot.v1.yaml`.
+Cada confirmação identifica sem ambiguidade o objeto decidido. Os campos são `tarefa` (repete o `id` da entrada), `tipo` (um dos tipos de decisão do protocolo), `data` (`AAAA-MM-DD` ou `AAAA-MM-DDTHH:MM:SSZ`) e as referências; campos desconhecidos são recusados:
+
+| `tipo` | Referência obrigatória |
+| --- | --- |
+| `confirmacao_de_parecer` | `sha` (o SHA revisado, 40 hex), `resultado` (`PASS` ou `BLOCKED`) e `parecer_sha256` |
+| `publicacao` | `sha256` do rascunho aprovado |
+| `mudanca_de_escopo` | `sha256` do corpo novo do Issue |
+| `aceite`, `rejeicao`, `excecao_contratual`, `operacao_aws`, `cutover` | `sha` (decisão sobre um commit) ou `sha256` com `artefato` (identificador do artefato decidido) |
+
+Nenhum SHA Git é inventado para uma decisão sem commit. Um `sha` precisa existir no clone; sem referência suficiente, a entrada é recusada.
+
+**Proveniência.** Um arquivo só confirma revisões e decisões quando o seu SHA-256 é um dos que o operador recebeu do Conductor e informou com `--ledger-sha256`, e todos os arquivos lidos (exportação e atualizações) precisam estar nessa condição. O plano mostra cada arquivo, o seu SHA-256 e se ele foi fixado (`pinned`). Um arquivo que segue o esquema não vira fonte confiável só por isso, e o planejador nunca lê YAML de Issues ou comentários. Os campos estruturados registram decisões já confirmadas pelo owner ao Conductor; eles não criam autorização nova.
+
+**Evolução do exportador do Conductor.** A exportação atual não traz campos estruturados. Para ela, o resultado correto é `ledger_status_unmapped` em toda tarefa espelhada, `REVIEW_UNVERIFIED` em todo parecer e nenhuma operação remota executável. Para que o piloto avance, o exportador precisa:
+
+1. emitir `codigo_status`, com `causa_bloqueio` quando bloqueado;
+2. emitir `implementador` e `revisor` com os nomes canônicos;
+3. emitir `confirmacoes_owner` para cada parecer confirmado, cada aceite ou rejeição e cada publicação aprovada, com a referência exata da tabela acima;
+4. publicar o SHA-256 de cada arquivo exportado pelo mesmo canal em que o owner o recebe.
+
+Esta rodada não altera o Work Ledger nem o runtime do Conductor. Exemplo sintético: `tools/projects_sync/examples/ledger-snapshot.v1.yaml`.
 
 ### 5.2 Manifesto de publicação
 
-`factory-distroless.pilot-manifest.v1` ou `v2`, em JSON. A lista `issues` tem uma entrada por rascunho, com os campos:
+`factory-distroless.pilot-manifest.v1` ou `v2`, em JSON estrito. `repository` nomeia o repositório (`org/repo`), e a lista `issues` tem uma entrada por rascunho, com os campos:
 
-- `file`, relativo ao manifesto;
+- `file`, relativo ao diretório do manifesto;
 - `task` e `increment`;
 - `title`;
 - `status`, `status_cause`, `frente`, `prioridade` e `agente`;
 - `sha256`;
-- `approval`, com `by` e `sha256`.
+- `approval`, com `by`, `sha256` e a repetição de `title`, `status`, `status_cause`, `frente`, `prioridade` e `agente`.
 
 Regras:
 
-- Uma entrada só está aprovada com `approval.by` igual a `owner` e `approval.sha256` igual a `sha256`.
-- O planejador recalcula o SHA-256 do arquivo e recusa o rascunho alterado depois da aprovação.
-- Sem aprovação, a entrada só gera o sinal `awaiting_publication_approval`.
+- **Contenção:** `file` é um caminho relativo dentro do diretório do manifesto, sem `..`, sem `.` e sem componente vazio. Caminho absoluto, link simbólico em qualquer componente e arquivo que não seja regular são recusados antes de qualquer leitura, e o arquivo é aberto sem seguir links.
+- **Identidade:** o rascunho é o Issue da entrada. A primeira linha é o marcador canônico desta organização e deste repositório, com o mesmo `task` e o mesmo `increment`, e o corpo tem as 11 seções. Um hash válido não substitui a identidade: qualquer divergência torna a entrada inválida, com o diagnóstico específico.
+- **Aprovação:** uma entrada só está aprovada com `approval.by` igual a `owner`, `approval.sha256` igual a `sha256` e os valores repetidos iguais aos da entrada. Um valor alterado depois da aprovação a desfaz. O planejador recalcula o SHA-256 do arquivo e recusa o rascunho alterado depois da aprovação.
+- **Sem aprovação,** a entrada só gera sinais: `awaiting_publication_approval` (sem Issue) ou `awaiting_update_approval` (campos que mudariam num item existente).
+- **Texto em forma de credencial** no título ou na causa torna a entrada inválida, sem repetir o valor.
 
 ### 5.3 `sync-state.v1`
 
-O estado é gravado só pelo executor autorizado (futuro), nunca pelo planejador.
+O estado é gravado só pelo executor autorizado (futuro), nunca pelo planejador. Cada parte é checada: chaves canônicas, números inteiros, node IDs, SHA-256 com 64 hex e `last_written` só com valores canônicos.
 
 ```json
 {
@@ -132,38 +164,59 @@ O estado é gravado só pelo executor autorizado (futuro), nunca pelo planejador
 
 ### 5.4 `github-snapshot.v1`
 
-É o que `--save-snapshot` grava:
+É o que `--save-snapshot` grava, e a mesma forma que o planejador usa ao vivo, por isso o plano refeito de um snapshot salvo é igual ao plano da leitura ao vivo:
 
-- `project`: campos, opções e workflows;
+- `project`: `public`, `closed`, os workflows e só os quatro campos gerenciados, com as opções canônicas;
 - `issues`: abertos e fechados, com os comentários;
-- `items`: inclusive arquivados, com Status, Frente, Prioridade e Agente responsável;
-- `complete`: por fonte (`project`, `issues`, `comments`, `items`);
+- `items`: inclusive arquivados, só com Status, Frente, Prioridade e Agente responsável. Um valor fora da gramática canônica fica só como `{"non_canonical_sha256": "<64 hex>"}`;
+- `complete`: por fonte (`project`, `issues`, `comments`, `items`), verdadeiro só quando a fonte foi lida até o fim;
 - `errors`: já mascarados;
 - `fetched_at`.
+
+**Sanitização.** De cada corpo e comentário ficam só as linhas que o protocolo lê:
+
+- o marcador;
+- os títulos `##` de um Issue;
+- o cabeçalho e o bloco de campos de uma mensagem;
+- as linhas com o prefixo do marcador.
+
+Nessas linhas, o texto em forma de credencial é mascarado. As demais linhas viram `[…]`, e o título do Issue fica só como `title_sha256`. Efeitos:
+
+- **Hashes:** `body_sha256` e `title_sha256` são do texto original, então o fingerprint, o escopo e o mapeamento comparam o original.
+- **Replay:** o planejador sempre lê a forma normalizada, ao vivo ou do snapshot, e chega ao mesmo plano.
+- **Rastreabilidade:** o original não pode ser reconstruído a partir do snapshot, mas o GitHub o guarda, e o SHA-256 confere o que foi lido.
+- **Mascaramento:** quando uma linha de protocolo precisou ser mascarada, o conteúdo fica marcado como `tainted`. Um comentário marcado é ignorado (`credential_shaped_text`), e um corpo marcado é inválido.
+
+**Limites da detecção.** Os padrões cobrem tokens do GitHub (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), cabeçalhos `Authorization`, `bearer` e `token` seguidos de um valor, IDs de chave de acesso AWS (`AKIA`, `ASIA`), o cabeçalho de chaves privadas PEM e atribuições a nomes como `password`, `passwd`, `secret`, `senha`, `aws_secret_access_key` e `aws_session_token`. Ficam sem detecção um segredo sem formato reconhecível (uma chave secreta AWS isolada, por exemplo) e um segredo partido entre linhas. Por isso o snapshot não guarda texto livre, o plano só leva valores validados ou SHA-256, e os dois ficam fora do repositório, com permissão `0600`, sem publicação.
 
 ### 5.5 `sync-plan.v1`
 
 | Chave | Conteúdo |
 | --- | --- |
-| `preconditions` | `github-complete` (todas as fontes lidas até o fim), `native-workflows-disabled` e, com Ledger, `ledger-valid` |
+| `preconditions` | `github-complete` (todas as fontes lidas até o fim), `native-workflows-disabled` (configuração do Project lida até o fim e nenhum workflow ativo), `ledger-valid` (Ledger dado e toda tarefa válida) e `ledger-provenance` (todos os arquivos do Ledger com SHA-256 fixado pelo operador) |
 | `operations` | o que um escritor autorizado faria. Cada operação lista `requires`, `executable` e `blocked_by` |
-| `conflicts` | `duplicate_issue`, `external_change`, `item_archived`, `mapped_issue_missing`, `mapping_mismatch`, `scope_change_without_owner_decision` |
-| `invalid` | `manifest_entry`, `ledger_task`, `message`, `issue_body`, `status_without_acceptance` |
-| `ignored` | `author_not_allowlisted`, `forged_marker`, `foreign_marker`, `malformed_marker` |
-| `signals` | informação para o Conductor, por exemplo `awaiting_publication_approval`, `review_unverified`, `owner_decision_recorded`, `ledger_status_unmapped`, `ledger_status_differs`, `ledger_agent_differs`, `unmirrored_ledger_task`, `not_in_ledger`, `unmanaged_issue` e `unmanaged_item` |
-| `tasks` | por chave: valores aprovados e atuais, visão do Ledger e estados técnicos derivados |
+| `conflicts` | `duplicate_issue`, `adoption_required`, `external_change`, `non_canonical_value`, `item_archived`, `mapped_issue_missing`, `mapping_mismatch`, `scope_change_without_owner_decision`, `contradictory_owner_decisions` |
+| `invalid` | `manifest_entry`, `ledger_task`, `message`, `issue_body`, `status_without_acceptance`, `project_field_missing` |
+| `ignored` | `author_not_allowlisted`, `forged_marker`, `foreign_marker`, `malformed_marker`, `credential_shaped_text` |
+| `signals` | informação para o Conductor: `awaiting_publication_approval`, `awaiting_update_approval`, `review_unverified`, `owner_decision_recorded`, `scope_change_confirmed`, `delivery_after_acceptance`, `ledger_status_unmapped`, `ledger_status_differs`, `ledger_agent_differs`, `unmirrored_ledger_task`, `not_in_ledger`, `unmanaged_issue` e `unmanaged_item` |
+| `tasks` | por chave: valores aprovados e atuais, visão estruturada do Ledger, estados técnicos derivados, `quarantined` e `suspended` |
 | `fingerprint`, `unchanged`, `partial`, `summary` | controle da execução |
 
 | Operação | Exige | Significado |
 | --- | --- | --- |
-| `record_mapping` | `github-complete` | adotar um Issue canônico que já existe; só estado local |
+| `record_mapping` | `github-complete` | registrar o Issue de uma criação indeterminada que apareceu com o SHA-256 de corpo aprovado; só estado local |
 | `reconcile_issue` | nada | ler de novo antes de decidir; nunca criar às cegas |
-| `create_issue` | `github-complete`, `native-workflows-disabled` | criar o Issue de um rascunho aprovado (`body_file`, `body_sha256`) |
+| `create_issue` | as quatro precondições e `owner-publication-confirmed` | criar o Issue de um rascunho aprovado (`body_file`, `body_sha256`) |
 | `add_to_project` | idem | vincular o Issue ao Project |
-| `set_field` | idem | gravar um campo, com `expected_current`, `field_id` e `option_id` |
-| `notify_conductor` | nada | avisar o Conductor de uma mensagem nova e válida |
+| `set_field` | idem; para Status, também `ledger-status-confirmed` | gravar um campo, com `expected_current`, `field_id` e `option_id` |
+| `notify_conductor` | `github-complete` | avisar o Conductor de uma mensagem nova e válida |
 
-O planejador não tem operação de fechar, apagar, mergear, publicar ou operar AWS. Uma falha de leitura marca o plano como `partial`: nenhuma criação é planejada, e a ausência vira `reconcile_issue`.
+Autorizações por tarefa:
+
+- `owner-publication-confirmed`: a entrada confiável do Ledger tem uma confirmação `publicacao` com o `sha256` exato do rascunho.
+- `ledger-status-confirmed`: o `codigo_status` da entrada confiável equivale ao Status que seria gravado. Concluído, além disso, exige o aceite confirmado (`acceptance` `ACCEPTED`); sem ele, `status_without_acceptance`.
+
+Uma operação que falha numa autorização continua no plano, com `executable: false`, como pendência; uma entrada sem aprovação nem chega a operação. Uma leitura parcial marca o plano como `partial`: só `reconcile_issue` fica executável, nenhuma criação é planejada e a ausência vira `reconcile_issue`. O planejador não tem operação de fechar, apagar, mergear, publicar ou operar AWS.
 
 ## 6. Operação do MVP
 
@@ -181,32 +234,50 @@ python3.15 -I -B -m unittest discover -s tools/projects_sync/tests -t tools -v
 ```sh
 PYTHONPATH=tools python3.12 -B -m projects_sync plan --github-snapshot github.json \
   --ledger ledger-export.yaml --ledger-update ledger-update.yaml \
-  --manifest manifest.json --state sync-state.json --git-dir . --out plan.json
+  --ledger-sha256 <SHA-256 da exportação> --ledger-sha256 <SHA-256 da atualização> \
+  --manifest manifest.json --state sync-state.json --git-dir . --output-dir <área de saída> --out plan.json
 ```
 
 **Plano contra o Project real**, só leitura:
 
 ```sh
 PYTHONPATH=tools python3.12 -B -m projects_sync plan --live \
-  --ledger ledger-export.yaml --ledger-update ledger-update.yaml \
-  --manifest manifest.json --git-dir . --save-snapshot github.json --out plan.json
+  --ledger ledger-export.yaml --ledger-update ledger-update.yaml --manifest manifest.json --git-dir . \
+  --output-dir <área de saída> --save-snapshot github.json --out plan.json
 ```
 
-Saídas: o plano em JSON, ordenado e determinístico, e um resumo de uma linha no stderr.
+Saídas: o plano em JSON, ordenado e determinístico, e um resumo de uma linha no stderr. Sem `--out`, o plano vai para o stdout.
+
+**Área de saída.** Arquivos só são gravados com `--output-dir`, e `--out` e `--save-snapshot` precisam ficar dentro dela. O destino é recusado antes de qualquer escrita quando:
+
+- está dentro de uma worktree, de um diretório `.git` ou de um repositório bare;
+- é um link simbólico, um diretório ou outro arquivo especial;
+- é um arquivo de entrada;
+- os dois destinos são o mesmo arquivo.
+
+A gravação cria um arquivo temporário no mesmo diretório e o renomeia sobre o destino, com permissão `0600`. Assim, um link criado depois da checagem é substituído, e o alvo dele não é alterado.
+
+Limites da proteção:
+
+- os metadados Git são reconhecidos pelos marcadores `.git` e pela forma de um repositório bare;
+- arquivos protegidos fora dessas formas só ficam protegidos porque nada é gravado fora da área explícita;
+- um diretório da área trocado por outro processo entre a checagem e a gravação está fora do modelo de ameaça.
 
 | Código de saída | Significado |
 | --- | --- |
 | 0 | plano escrito a partir de entradas completas |
-| 2 | erro de uso |
+| 2 | erro de uso, inclusive destino de saída recusado |
 | 3 | plano escrito a partir de uma leitura parcial |
-| 4 | entrada fora do formato, arquivo ausente ou diretório que não é um clone Git |
+| 4 | entrada fora do formato, arquivo ausente, diretório que não é um clone Git ou revisão insegura |
 
-O `-B` evita `__pycache__` na árvore. O plano e o snapshot não contêm credenciais: a ferramenta não lê variáveis de ambiente, e as mensagens de erro são mascaradas. Mesmo assim, ficam fora do repositório, na área de saída da frente, e não são publicados.
+O `-B` evita `__pycache__` na árvore. A ferramenta não lê variáveis de ambiente, e as mensagens de erro são mascaradas e não repetem valores.
 
 **Limites conhecidos:**
 
 - Não há executor: aplicar um plano é tarefa de uma rodada própria, sob o escritor único.
-- O status do Ledger é texto livre: só os códigos iniciais da §5.1 viram Status, e as revisões só são reconhecidas nas formas listadas.
+- O status e as revisões em texto livre do Ledger não são lidos; até o exportador emitir os campos estruturados (§5.1), nenhuma operação remota é executável.
+- `implementador` e `revisor` valem para a tarefa inteira; uma tarefa com entregas de implementadores diferentes precisa ser reconciliada pelo Conductor.
 - Uma tarefa do Ledger corresponde a um Issue sem incremento; tarefas com vários incrementos ficam para uma versão posterior do formato.
-- Os campos e workflows do Project são lidos até 100; acima disso, a leitura do Project fica incompleta. Os valores de campo de cada item são lidos até 50.
+- Os campos e workflows do Project são lidos até 100, e os valores de campo de cada item até 100; acima disso, a fonte fica incompleta.
+- `INTEGRATED` é uma observação do Git (ancestralidade no branch de destino configurado); não autoriza nada e não leva a Concluído.
 - Limites de taxa do GitHub não são tratados: um erro marca a fonte como incompleta, e o plano como parcial.

@@ -60,20 +60,24 @@ Regras do corpo:
 
 - Antes de criar um Issue, listam-se todos os Issues, abertos e fechados, até a última página, sem o índice de busca, que é eventualmente consistente. O marcador é procurado localmente.
 - Também são listados os itens do Project, inclusive arquivados, até a última página. Uma listagem parcial não é inventário.
-- Se um Issue canônico já carrega a chave, ele é adotado (`record_mapping`), nunca recriado.
-- Se a criação teve resultado indeterminado (resposta perdida, tempo esgotado), a próxima ação é reconciliar por leitura (`reconcile_issue`). Só se tenta de novo com a ausência confirmada por uma listagem completa.
-- Dois Issues canônicos com a mesma chave são um conflito (`duplicate_issue`), e nada é planejado para essa chave até restar um.
+- Se um Issue canônico já carrega a chave, ele nunca é recriado nem adotado automaticamente: sem mapeamento no estado do escritor, é o conflito `adoption_required`, que o Conductor resolve com o owner.
+- Se a criação teve resultado indeterminado (resposta perdida, tempo esgotado), a próxima ação é reconciliar por leitura (`reconcile_issue`). O Issue que aparecer com o SHA-256 de corpo da criação pendente é registrado (`record_mapping`); outro corpo é `adoption_required`. Só se tenta de novo com a ausência confirmada por uma listagem completa.
+- Dois Issues canônicos com a mesma chave são um conflito (`duplicate_issue`). A chave fica em quarentena: nada é planejado, derivado nem notificado para ela até restar um.
+- Comentários e itens são deduplicados pelo node ID, inclusive quando a mesma página volta repetida.
 - Vincular ao Project (`addProjectV2ItemById`) é idempotente e devolve o item existente.
 
 ## 5. Publicação
 
-1. Só se publica um rascunho aprovado pelo owner, identificado pelo SHA-256 registrado no manifesto de publicação. Nunca se publica a listagem de um diretório.
-2. Imediatamente antes de criar:
+1. Só se publica um rascunho aprovado pelo owner, identificado pelo SHA-256 registrado no manifesto de publicação, com a aprovação repetindo o título e os valores dos campos. Nunca se publica a listagem de um diretório.
+2. O rascunho é o Issue da entrada: marcador canônico deste repositório com o mesmo Task ID e incremento, e as 11 seções.
+3. A publicação exige a confirmação estruturada `publicacao` do owner na exportação confiável do Work Ledger, com o SHA-256 exato do rascunho ([sincronizacao.md](sincronizacao.md), §5.1). Sem ela, as operações ficam pendentes e nada é executável. Um PASS técnico não libera a publicação.
+4. Imediatamente antes de criar:
    - confirmar o SHA-256 do arquivo;
    - confirmar que os workflows nativos estão desativados;
-   - confirmar que o ID canônico não existe.
-3. Criar com o título aprovado e `--body-file` apontando para o rascunho, e registrar o número e o node ID.
-4. Vincular ao Project e registrar o ID do item.
-5. Preencher Frente, Prioridade, Agente responsável e Status.
-6. Esperar alguns segundos e reler os campos, para confirmar que nenhuma automação os alterou.
-7. Conferir o corpo publicado contra o rascunho aprovado e registrar no estado do escritor o SHA-256 do corpo como o GitHub o devolve.
+   - confirmar que o ID canônico não existe;
+   - confirmar que a reconciliação não tem conflito para a chave.
+5. Criar com o título aprovado e `--body-file` apontando para o rascunho, e registrar o número e o node ID.
+6. Vincular ao Project e registrar o ID do item.
+7. Preencher Frente, Prioridade, Agente responsável e Status.
+8. Esperar alguns segundos e reler os campos, para confirmar que nenhuma automação os alterou.
+9. Conferir o corpo publicado contra o rascunho aprovado e registrar no estado do escritor o SHA-256 do corpo como o GitHub o devolve.

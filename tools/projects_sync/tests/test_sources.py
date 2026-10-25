@@ -1,13 +1,16 @@
 import json
+import os
 import pathlib
 import re
 import tempfile
 import unittest
 
 from projects_sync import LEDGER_SCHEMA
-from projects_sync.sources import (GitOracle, InputError, SourceError, dump_json, empty_state, fetch_github,
-                                   ledger_entries, load_ledger, load_publication_manifest, load_state,
-                                   parse_yaml_subset, read_structured, redact, require_query, sha256_text)
+from projects_sync.markers import check_issue_sections, parse_issue_marker, parse_message
+from projects_sync.sources import (COMMENTS_QUERY, ISSUES_QUERY, ITEMS_QUERY, PROJECT_QUERY, GitOracle, InputError,
+                                   SourceError, dump_json, empty_state, fetch_github, ledger_entries, load_github_snapshot,
+                                   load_ledger, load_publication_manifest, load_state, normalize_github,
+                                   parse_yaml_subset, protocol_view, read_structured, redact, require_query, sha256_text)
 from projects_sync.tests import fixtures as f
 
 PACKAGE = pathlib.Path(__file__).resolve().parents[1]
@@ -188,9 +191,10 @@ class GithubReadTests(unittest.TestCase):
         self.assertNotIn(f.FAKE_TOKEN, text)
         self.assertNotIn(f.FAKE_BEARER, text)
         self.assertIn('[REDACTED]', text)
-        for secret in ('github_pat_' + 'b' * 30, 'gho_' + 'c' * 36, 'Bearer ' + 'd' * 20, 'AKIA' + 'E' * 16):
-            with self.subTest(secret=secret[:6]):
-                self.assertNotIn(secret, redact('erro: ' + secret))
+        for fake in ('github_pat_' + 'b' * 30, 'gho_' + 'c' * 36, 'Bearer ' + 'd' * 20, 'AKIA' + 'E' * 16,
+                     '-----BEGIN RSA ' + 'PRIVATE KEY-----', 'pass' + 'word=hunter2', 'sen' + 'ha: hunter2'):
+            with self.subTest(fake=fake[:6]):
+                self.assertNotIn(fake, redact('erro: ' + fake))
 
 
 class GitOracleTests(unittest.TestCase):
@@ -222,20 +226,31 @@ class ManifestAndStateTests(TemporaryFiles):
     def manifest(self, entries):
         return self.write('manifest.json', dump_json({'schema': 'factory-distroless.pilot-manifest.v2', 'issues': entries}))
 
-    def test_approval_needs_the_owner_and_the_same_hash(self):
+    def test_approval_needs_the_owner_the_same_hash_and_the_same_values(self):
         body = f.issue_body('CL-16')
         self.write('CL-16.md', body)
         digest = sha256_text(body)
-        base = {'file': 'CL-16.md', 'task': 'CL-16', 'title': '[CL-16] X', 'sha256': digest}
-        cases = {'approved': (dict(base, approval={'by': 'owner', 'sha256': digest}), True),
-                 'no approval': (dict(base), False),
-                 'other approver': (dict(base, approval={'by': 'Kiro Conductor', 'sha256': digest}), False),
-                 'other hash': (dict(base, approval={'by': 'owner', 'sha256': 'f' * 64}), False)}
-        for name, (raw, approved) in cases.items():
+        values = dict(f.DESIRED, title='[CL-16] X', status_cause=None)
+        base = dict(values, file='CL-16.md', task='CL-16', sha256=digest)
+        approval = dict(values, by='owner', sha256=digest)
+        cases = {'approved': (dict(base, approval=approval), True, []),
+                 'no approval': (dict(base), False, []),
+                 'other approver': (dict(base, approval=dict(approval, by='Kiro Conductor')), False,
+                                    ['the approval is not by the owner']),
+                 'other hash': (dict(base, approval=dict(approval, sha256='f' * 64)), False,
+                                ['the approval names another draft hash']),
+                 'hash only': (dict(base, approval={'by': 'owner', 'sha256': digest}), False,
+                               ['the approval does not cover the current %s' % name for name in
+                                ('title', 'status', 'frente', 'prioridade', 'agente')]),
+                 'status changed after approval': (dict(base, status='Precisa de você', approval=approval), False,
+                                                   ['the approval does not cover the current status'])}
+        for name, (raw, approved, problems) in cases.items():
             with self.subTest(name):
                 entry = load_publication_manifest(self.manifest([raw]))[0]
-                self.assertIs(entry['approved'], approved)
+                self.assertEqual((entry['approved'], entry['approval_problems']), (approved, problems))
                 self.assertEqual(entry['actual_sha256'], digest)
+                self.assertEqual(entry['draft']['marker'], {'org': f.ORG, 'repo': f.REPO, 'task': 'CL-16',
+                                                            'increment': None})
 
     def test_changed_or_missing_draft_is_detected(self):
         self.write('CL-16.md', 'outro corpo')
@@ -260,6 +275,280 @@ class ManifestAndStateTests(TemporaryFiles):
                     load_state(self.write('bad.json', dump_json(value)))
         with self.assertRaisesRegex(InputError, r'^broken\.json:1: '):
             load_state(self.write('broken.json', '{'))
+
+
+class AlteredGh:
+    """Wraps FakeGh and lets a test damage one response, as a malformed or truncated reply would."""
+
+    def __init__(self, change, inner=None):
+        self.inner = inner or f.FakeGh()
+        self.change = change
+
+    def __call__(self, args):
+        status, out, err = self.inner(args)
+        payload = json.loads(out)
+        self.change(args[3].split('=', 1)[1], payload)
+        return status, json.dumps(payload), err
+
+
+def read(runner):
+    return fetch_github(runner, f.ORG, f.REPO, 2, now='2026-10-25T12:00:00Z')
+
+
+class F1ResponseShapeTests(unittest.TestCase):
+    """F1: a missing, null, truncated or malformed part is incomplete, never empty."""
+
+    def assertIncomplete(self, snapshot, source):
+        self.assertFalse(snapshot['complete'][source], snapshot['errors'])
+        self.assertIn(source, [error['source'] for error in snapshot['errors']])
+
+    def test_a_connection_without_nodes_or_page_info_is_incomplete(self):
+        for name, damage in {'empty map': lambda c: c.clear(), 'no pageInfo': lambda c: c.pop('pageInfo'),
+                             'no nodes': lambda c: c.pop('nodes'), 'null node': lambda c: c['nodes'].append(None),
+                             'no hasNextPage': lambda c: c['pageInfo'].pop('hasNextPage'),
+                             'text flag': lambda c: c['pageInfo'].update(hasNextPage='false'),
+                             'next page without cursor': lambda c: c['pageInfo'].update(hasNextPage=True, endCursor='')}.items():
+            with self.subTest(name):
+                def change(document, payload, damage=damage):
+                    if document == ISSUES_QUERY:
+                        damage(payload['data']['repository']['issues'])
+                self.assertIncomplete(read(AlteredGh(change, f.FakeGh(issue_pages=[[f.issue_node(1)]]))), 'issues')
+
+    def test_an_issue_without_its_comments_marks_the_comments_incomplete(self):
+        def change(document, payload):
+            if document == ISSUES_QUERY:
+                payload['data']['repository']['issues']['nodes'][0].pop('comments')
+        snapshot = read(AlteredGh(change, f.FakeGh(issue_pages=[[f.issue_node(1)]])))
+        self.assertTrue(snapshot['complete']['issues'])
+        self.assertIncomplete(snapshot, 'comments')
+
+    def test_a_null_or_absent_comment_page_marks_the_comments_incomplete(self):
+        def change(document, payload):
+            if document == COMMENTS_QUERY:
+                payload['data']['node'] = None
+        snapshot = read(AlteredGh(change, f.FakeGh(issue_pages=[[f.issue_node(1, more_comments=True)]],
+                                                   comment_pages={'I_1': [[f.comment_node('C2')]]})))
+        self.assertIncomplete(snapshot, 'comments')
+
+    def test_missing_or_malformed_workflows_never_prove_them_disabled(self):
+        for name, damage in {'absent': lambda p: p.pop('workflows'), 'null': lambda p: p.update(workflows=None),
+                             'no totalCount': lambda p: p['workflows'].pop('totalCount'),
+                             'truncated': lambda p: p['workflows'].update(totalCount=2),
+                             'text flag': lambda p: p['workflows']['nodes'][0].update(enabled='false'),
+                             'no project': lambda p: p.clear()}.items():
+            with self.subTest(name):
+                def change(document, payload, damage=damage):
+                    if document == PROJECT_QUERY:
+                        damage(payload['data']['organization']['projectV2'])
+                snapshot = read(AlteredGh(change))
+                self.assertIncomplete(snapshot, 'project')
+
+    def test_field_values_beyond_one_page_mark_the_items_incomplete(self):
+        for name, damage in {'next page': lambda v: v['pageInfo'].update(hasNextPage=True, endCursor='v2'),
+                             'more than read': lambda v: v.update(totalCount=4),
+                             'no totalCount': lambda v: v.pop('totalCount'),
+                             'two values for one field': lambda v: v['nodes'].append(dict(v['nodes'][0]))}.items():
+            with self.subTest(name):
+                node = f.item_node(1)
+                damage(node['fieldValues'])
+                self.assertIncomplete(read(f.FakeGh(item_pages=[[node]])), 'items')
+
+    def test_a_body_that_is_not_a_json_object_is_incomplete_without_an_exception(self):
+        for body in ('[]', '"texto"', 'null', '{"data": []}', '{"data": null}', '', '{"data": {}} x',
+                     '{"a": 1, "a": 2}', '{"data": NaN}'):
+            with self.subTest(body=body):
+                snapshot = read(lambda args, body=body: (0, body, ''))
+                self.assertFalse(any(snapshot['complete'].values()))
+                self.assertEqual({error['source'] for error in snapshot['errors']}, {'project', 'issues', 'comments', 'items'})
+
+    def test_malformed_nodes_are_incomplete_without_an_exception(self):
+        for name, node in {'number as text': dict(f.issue_node(1), number='1'), 'no id': dict(f.issue_node(1), id=None),
+                           'author not a map': dict(f.issue_node(1), author='TomasAlric'),
+                           'bad time': dict(f.issue_node(1), createdAt='ontem'), 'body null': dict(f.issue_node(1), body=None),
+                           'lone surrogate': dict(f.issue_node(1), body='\ud800')}.items():
+            with self.subTest(name):
+                snapshot = read(f.FakeGh(issue_pages=[[node]]))
+                self.assertIncomplete(snapshot, 'issues')
+                self.assertEqual(snapshot['issues'], [])
+
+
+class F5SnapshotTests(unittest.TestCase):
+    """F5: snapshots keep only the protocol lines, masked, and the SHA-256 of the originals."""
+
+    def test_the_snapshot_holds_no_free_text_and_keeps_the_original_hashes(self):
+        fake = f.FAKE_TOKEN
+        body = f.issue_body('CL-16', extra='\n' + fake)
+        comment = dict(f.comment_node('C1'), body='Texto com %s e senha: hunter2' % fake)
+        node = f.issue_node(1, [comment], body=body)
+        node['title'] = 'Título ' + fake
+        item = f.item_node(1)
+        item['fieldValues']['nodes'][1]['text'] = fake
+        snapshot = read(f.FakeGh(issue_pages=[[node]], item_pages=[[item]]))
+        text = dump_json(snapshot)
+        for value in (fake, 'hunter2', 'Título', 'Texto com', 'Texto.'):
+            self.assertNotIn(value, text)
+        issue = snapshot['issues'][0]
+        self.assertEqual((issue['body_sha256'], issue['title_sha256'], issue['comments'][0]['body_sha256']),
+                         (sha256_text(body), sha256_text(node['title']), sha256_text(comment['body'])))
+        self.assertEqual(snapshot['items'][0]['fields']['Agente responsável'], {'non_canonical_sha256': sha256_text(fake)})
+        self.assertEqual(parse_issue_marker(issue['body'], f.ORG, f.REPO)['kind'], 'canonical')
+        self.assertEqual(check_issue_sections(issue['body']), [])
+        self.assertEqual(normalize_github(snapshot), snapshot)
+
+    def test_the_view_reads_like_the_original_for_every_protocol_rule(self):
+        request = f.message('REVIEW_REQUEST', 'CL-16', f.SHAS['delivery'], solicitante='Kiro Conductor', revisor='Codex',
+                            reviewed_sha=f.SHAS['delivery'], base_sha=f.SHAS['base'])
+        marker = request.split('\n', 1)[0]
+        comments = [request, request + '- resultado: PASS\n', 'Olá\n' + request, marker + '\nTexto\n- revisor: Codex\n',
+                    marker + '\n## HANDOFF — REVIEW_REQUEST\nTexto\n- revisor: Codex\n',
+                    marker + '\n## HANDOFF — REVIEW_REQUEST\n\n  \n- revisor: Codex\n- revisor: Codex\nfim\n- x: y',
+                    request + 'cita <!-- factory-distroless:v1 no meio\n', '<!-- factory-distroless:v1 quebrado\n',
+                    'texto <!-- factory-distroless:v1 no meio da primeira linha\n', '', 'Comentário comum.']
+        for text in comments:
+            with self.subTest(text=text[:40]):
+                view, tainted = protocol_view(text, 'comment')
+                self.assertFalse(tainted)
+                self.assertEqual(parse_message(view), parse_message(text))
+        bodies = [f.issue_body('CL-16'), f.issue_body('CL-16', extra='\n## Extra\n'), 'Texto\n' + f.issue_body('CL-16'),
+                  f.issue_body('CL-16').replace('## 2.', '## 2 .'), '## 1. Identidade\nsem marcador',
+                  f.issue_body('CL-16') + 'linha <!-- factory-distroless:v1 abaixo\n', '<!-- factory-distroless:v1 x\n']
+        for text in bodies:
+            with self.subTest(text=text[:40]):
+                view, tainted = protocol_view(text, 'issue')
+                self.assertFalse(tainted)
+                self.assertEqual(parse_issue_marker(view, f.ORG, f.REPO), parse_issue_marker(text, f.ORG, f.REPO))
+                self.assertEqual(check_issue_sections(view), check_issue_sections(text))
+
+    def test_a_masked_protocol_line_taints_the_text(self):
+        request = f.message('REVIEW_REQUEST', 'CL-16', f.SHAS['delivery'], solicitante='Kiro Conductor', revisor='Codex',
+                            reviewed_sha=f.SHAS['delivery'], base_sha=f.SHAS['base'], referencia='token ' + 'x' * 20)
+        view, tainted = protocol_view(request, 'comment')
+        self.assertTrue(tainted)
+        self.assertNotIn('x' * 20, view)
+        view, tainted = protocol_view(f.issue_body('CL-16').replace('## 9. Evidências', '## 9. Evidências ' + f.FAKE_TOKEN),
+                                      'issue')
+        self.assertTrue(tainted)
+        self.assertNotIn(f.FAKE_TOKEN, view)
+        self.assertEqual(protocol_view(view, 'issue'), (view, True))
+
+    def test_a_saved_view_edited_to_look_clean_stays_tainted(self):
+        request = f.message('REVIEW_REQUEST', 'CL-16', f.SHAS['delivery'], solicitante='Kiro Conductor', revisor='Codex',
+                            reviewed_sha=f.SHAS['delivery'], base_sha=f.SHAS['base'], referencia='token ' + 'x' * 20)
+        snapshot = normalize_github(f.github(issues=[f.issue(1, 'CL-16', comments=[f.comment('C1', request)])]))
+        snapshot['issues'][0]['comments'][0]['tainted'] = False
+        self.assertTrue(normalize_github(snapshot)['issues'][0]['comments'][0]['tainted'])
+
+
+class F7PageOverlapTests(unittest.TestCase):
+    """F7: records are deduplicated by their node id across pages."""
+
+    def test_a_comment_repeated_across_pages_is_read_once(self):
+        comment = f.comment_node('C1')
+        snapshot = read(f.FakeGh(issue_pages=[[f.issue_node(1, [comment], more_comments=True)]],
+                                 comment_pages={'I_1': [[comment, f.comment_node('C2', 1)]]}))
+        self.assertEqual([c['id'] for c in snapshot['issues'][0]['comments']], ['C1', 'C2'])
+        self.assertTrue(snapshot['complete']['comments'])
+
+    def test_a_node_repeated_with_another_content_is_incomplete(self):
+        changed = dict(f.comment_node('C1'), body='Outro texto')
+        snapshot = read(f.FakeGh(issue_pages=[[f.issue_node(1, [f.comment_node('C1')], more_comments=True)]],
+                                 comment_pages={'I_1': [[changed]]}))
+        self.assertFalse(snapshot['complete']['comments'])
+        issue = f.issue_node(1)
+        snapshot = read(f.FakeGh(issue_pages=[[issue], [dict(issue, body='Outro corpo')]]))
+        self.assertFalse(snapshot['complete']['issues'])
+        repeated = read(f.FakeGh(issue_pages=[[issue], [issue]], item_pages=[[f.item_node(1)], [f.item_node(1)]]))
+        self.assertEqual(([i['number'] for i in repeated['issues']], [i['id'] for i in repeated['items']]), ([1], ['PVTI_1']))
+        self.assertTrue(all(repeated['complete'].values()))
+
+
+class F9StrictInputTests(TemporaryFiles):
+    """F9: invalid text and wrong types are diagnostics with the file and, when known, the line."""
+
+    def test_unicode_escapes_combine_pairs_and_refuse_lone_surrogates(self):
+        self.assertEqual(parse_yaml_subset('titulo: "\\uD83D\\uDE00 e \\u00e7"'), {'titulo': '\U0001F600 e ç'})
+        for text in ('a: "\\uD83D"', 'a: "\\uDE00"', 'a: "\\uD83D\\u0041"', 'a:\n  - "x"\n  - "\\uDBFF"'):
+            with self.subTest(text=text):
+                with self.assertRaisesRegex(InputError, r'^<text>:\d+: a \\u escape is a lone surrogate'):
+                    parse_yaml_subset(text)
+
+    def test_json_inputs_are_strict(self):
+        cases = {'lone surrogate': '{"tarefas": [{"id": "IN-90", "titulo": "\\ud800"}]}',
+                 'duplicate key': '{"tarefas": [], "tarefas": []}', 'constant': '{"tarefas": [], "x": NaN}',
+                 'nesting': '[' * 100000 + ']' * 100000}
+        for name, text in cases.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(InputError, r'^bad\.json'):
+                    load_ledger(self.write('bad.json', text))
+        (self.dir / 'latin.yaml').write_bytes('titulo: "ç"'.encode('latin-1'))
+        with self.assertRaisesRegex(InputError, '^latin.yaml: not UTF-8$'):
+            load_ledger(self.dir / 'latin.yaml')
+
+    def test_ledger_type_errors_name_the_file_the_line_and_the_field(self):
+        cases = {'tarefas:\n  - id: "CL-16"\n    sha_revisado:\n      x: "y"\n': r'^bad\.yaml:3: task CL-16: sha_revisado must be',
+                 'tarefas:\n  - id: "CL-16"\n    codigo_status: "PRONTO"\n': r'^bad\.yaml:3: task CL-16: codigo_status must be one of',
+                 'tarefas:\n  - id: "CL-16"\n    confirmacoes_owner:\n      - tarefa: "CL-16"\n        tipo: "aceite"\n'
+                 '        data: "2026-10-25"\n        sha: "abc"\n': r'^bad\.yaml:7: task CL-16: confirmation 1: sha must be',
+                 'tarefas:\n  - id: "CL-16"\n    confirmacoes_owner:\n      - tarefa: "CL-16"\n        tipo: "aceite"\n'
+                 '        data: "2026-10-25"\n': r'^bad\.yaml:3: task CL-16: confirmation 1: aceite needs sha, or sha256 with artefato'}
+        for text, pattern in cases.items():
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(InputError, pattern):
+                    load_ledger(self.write('bad.yaml', text))
+
+    def test_pins_mark_the_files_whose_hash_the_operator_received(self):
+        export = self.write('export.yaml', f.LEDGER_EXPORT)
+        update = self.write('update.yaml', f.LEDGER_UPDATE)
+        digests = [sha256_text(f.LEDGER_EXPORT), sha256_text(f.LEDGER_UPDATE)]
+        ledger = load_ledger(export, [update], pins=[digests[0], 'e' * 64])
+        self.assertEqual([source['pinned'] for source in ledger['sources']], [True, False])
+        self.assertEqual(ledger['unused_pins'], ['e' * 64])
+        self.assertEqual([s['pinned'] for s in load_ledger(export, [update], pins=digests)['sources']], [True, True])
+
+    def test_a_snapshot_file_is_normalized_and_checked(self):
+        raw = f.github(issues=[f.issue(1, 'CL-16', body=f.issue_body('CL-16', extra='\nTexto ' + f.FAKE_TOKEN))])
+        loaded = load_github_snapshot(self.write('github.json', dump_json(raw)))
+        self.assertNotIn(f.FAKE_TOKEN, dump_json(loaded))
+        self.assertEqual(loaded['issues'][0]['body_sha256'], sha256_text(raw['issues'][0]['body']))
+        raw['issues'][0]['number'] = 'um'
+        with self.assertRaisesRegex(InputError, r'^github\.json: issue 1: number must be a positive integer'):
+            load_github_snapshot(self.write('github.json', dump_json(raw)))
+
+
+class R1DraftContainmentTests(TemporaryFiles):
+    """R1: drafts are read only inside the manifest's directory, never through a link."""
+
+    def setUp(self):
+        super().setUp()
+        self.drafts = self.dir / 'drafts'
+        (self.drafts / 'sub').mkdir(parents=True)
+        self.outside = self.write('private.md', 'conteúdo privado sintético')
+
+    def manifest(self, name):
+        path = self.drafts / 'manifest.json'
+        path.write_text(dump_json({'schema': 'factory-distroless.pilot-manifest.v2', 'issues': [
+            {'task': 'CL-16', 'file': name, 'sha256': '0' * 64}]}), encoding='utf-8')
+        return path
+
+    def test_paths_that_leave_the_drafts_directory_are_refused(self):
+        (self.drafts / 'link.md').symlink_to(self.outside)
+        (self.drafts / 'dir-link').symlink_to(self.dir)
+        (self.drafts / 'sub' / 'CL-16.md').write_text(f.issue_body('CL-16'), encoding='utf-8')
+        (self.drafts / 'alias').symlink_to(self.drafts / 'sub')
+        for name in (str(self.outside), '../private.md', 'sub/../../private.md', './CL-16.md', 'sub//CL-16.md',
+                     'link.md', 'dir-link/private.md', 'alias/CL-16.md', '', 'sub\\CL-16.md'):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(InputError, r'^manifest\.json: issue entry 1: '):
+                    load_publication_manifest(self.manifest(name))
+
+    def test_a_special_file_is_refused_and_a_contained_draft_is_read(self):
+        os.mkfifo(self.drafts / 'fifo.md')
+        with self.assertRaisesRegex(InputError, 'not a regular file'):
+            load_publication_manifest(self.manifest('fifo.md'))
+        (self.drafts / 'sub' / 'CL-16.md').write_text(f.issue_body('CL-16'), encoding='utf-8')
+        entry = load_publication_manifest(self.manifest('sub/CL-16.md'))[0]
+        self.assertEqual(entry['actual_sha256'], sha256_text(f.issue_body('CL-16')))
+        self.assertIsNone(load_publication_manifest(self.manifest('absent.md'))[0]['actual_sha256'])
 
 
 class StaticSafetyTests(unittest.TestCase):

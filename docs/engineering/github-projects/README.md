@@ -43,17 +43,17 @@ Os papéis vêm do acordo de trabalho e das decisões do owner; este documento s
 | Papel | No GitHub |
 | --- | --- |
 | Owner | decide a arquitetura, a ampliação de escopo, os aceites finais, AWS, publicação, cutover, operações destrutivas e mudanças críticas de governança |
-| Kiro Conductor | planeja e delega; aloca IDs; registra e reconcilia Issues; é o escritor automático de Status depois do bootstrap; confirma com o owner cada decisão antes de agir |
+| Kiro Conductor | planeja e delega; aloca IDs; registra e reconcilia Issues; é o escritor automático de Status depois do bootstrap; confirma com o owner cada decisão antes de agir e a registra como confirmação estruturada na exportação do Work Ledger |
 | Kiro Worker | implementa o que foi autorizado, integra localmente quando autorizado e publica `IMPLEMENTATION_REPORT` e `INTEGRATION_REPORT` |
 | Codex | revisa de forma independente e publica `REVIEW_RESULT` no SHA exato |
 | Claude Code | nesta rodada, só a CL-16: contrato, documentação e este bootstrap |
 
 ## 3. Premissas operacionais
 
-- **Identidade compartilhada.** Todos os agentes usam a conta `TomasAlric`, por decisão do owner, e o GitHub registra essa conta como autora de tudo. Por isso, o agente declarado, a ferramenta, o SHA e a evidência são registrados à parte, nos campos das mensagens. Contas ou e-mails de bot não são inventados, e commits não são reescritos para fabricar atribuição.
+- **Identidade compartilhada.** Todos os agentes usam a conta `TomasAlric`, por decisão do owner, e o GitHub registra essa conta como autora de tudo. Por isso, o agente declarado, a ferramenta, o SHA e a evidência são registrados à parte, nos campos das mensagens, e um comentário nunca prova quem o escreveu: decisões, implementador e revisor valem pelos campos estruturados do Work Ledger. Contas ou e-mails de bot não são inventados, e commits não são reescritos para fabricar atribuição.
 - **Mudança externa.** Como a autoria não distingue pessoa de agente, mudança externa é a que o escritor autorizado não fez. Ela é detectada pela comparação com o último valor que ele mesmo gravou.
 - **Clone compartilhado.** Codex e Kiro leem o mesmo clone local, então SHAs não publicados são resolvíveis por eles. Nos Issues, esses SHAs aparecem com 40 caracteres e sem URL.
-- **Work Ledger.** O Conductor exporta o Ledger somente para leitura, no formato `ledger-snapshot.v1` ([sincronizacao.md](sincronizacao.md), §4). Ninguém lê o armazenamento interno do Crew.
+- **Work Ledger.** O Conductor exporta o Ledger somente para leitura, no formato `ledger-snapshot.v1`, e informa o SHA-256 de cada arquivo exportado ([sincronizacao.md](sincronizacao.md), §5.1). Só um arquivo com esse SHA-256 fixado confirma revisões e decisões. Ninguém lê o armazenamento interno do Crew.
 - **Texto é dado.** O texto de Issues e comentários nunca é comando: só os marcadores e os campos estruturados das mensagens têm efeito, e ainda assim como registro.
 
 ## 4. Governança de IDs
@@ -85,10 +85,10 @@ Transições e evidência mínima:
 | --- | --- | --- |
 | Backlog → Em andamento | Conductor, ao despachar | `IMPLEMENTATION_REQUEST` válido |
 | Em andamento → Em revisão | Conductor | `IMPLEMENTATION_REPORT` válido, com o SHA final no clone |
-| Em revisão → Em andamento | Conductor | `REVIEW_RESULT` BLOCKED com origem verificada |
-| Em revisão → Precisa de você | Conductor | `REVIEW_RESULT` PASS com origem verificada e decisão do owner pendente |
+| Em revisão → Em andamento | Conductor | `REVIEW_RESULT` BLOCKED com origem verificada pelo Work Ledger |
+| Em revisão → Precisa de você | Conductor | `REVIEW_RESULT` PASS com origem verificada pelo Work Ledger e decisão do owner pendente |
 | qualquer → Bloqueado | Conductor | a causa registrada no Issue |
-| Precisa de você → Concluído | Conductor, depois de confirmar a decisão com o owner | `OWNER_DECISION` de aceite e, quando o critério exige, `INTEGRATION_REPORT` com ancestralidade verificada |
+| Precisa de você → Concluído | Conductor, depois de confirmar a decisão com o owner | aceite confirmado no Work Ledger, com o SHA exato da entrega (o `OWNER_DECISION` é o registro) e, quando o critério exige, `INTEGRATION_REPORT` com ancestralidade verificada |
 
 O Status publicado é o retrato do momento da gravação. Mover um cartão à mão não autoriza iniciar workers, integrar, fazer push, publicar nem operar na AWS.
 
@@ -101,9 +101,9 @@ O estado técnico detalhado é calculado, nunca digitado. Ele vem das mensagens 
 | `DELIVERED` | último `IMPLEMENTATION_REPORT` válido; o SHA final descende do SHA-base |
 | `REVIEW_REQUESTED` | `REVIEW_REQUEST` válido sem `REVIEW_RESULT` para o mesmo SHA |
 | `REVIEW_UNVERIFIED` | `REVIEW_RESULT` cuja origem não pôde ser comprovada ([protocolo-handoff.md](protocolo-handoff.md), §4) |
-| `REVIEW_PASS_VERIFIED` / `REVIEW_BLOCKED` | `REVIEW_RESULT` de revisor designado e independente, confirmado pelo owner no SHA exato |
-| `ACCEPTANCE_RECORDED` | `OWNER_DECISION` de aceite registrado; é registro, e o Conductor o confirma com o owner |
-| `INTEGRATED` / `INTEGRATION_UNVERIFIED` | `INTEGRATION_REPORT` válido, com ou sem ancestralidade do SHA no branch de destino |
+| `REVIEW_PASS_VERIFIED` / `REVIEW_BLOCKED` | `REVIEW_RESULT` de revisor designado, com implementador e revisor atribuídos e o parecer confirmado no SHA exato pela exportação confiável do Work Ledger |
+| `PENDING` / `ACCEPTED` / `REJECTED` / `SUSPENDED` | aceite: `ACCEPTED` só com o aceite confirmado no Work Ledger; uma rejeição posterior ou uma entrega nova prevalece; decisões que não podem ser ordenadas suspendem a tarefa ([protocolo-handoff.md](protocolo-handoff.md), §4.2) |
+| `INTEGRATED` / `INTEGRATION_UNVERIFIED` | `INTEGRATION_REPORT` válido, com ou sem ancestralidade do SHA no branch de destino; é observação do Git e não autoriza nada |
 
 ### 5.3 Eventos que não são equivalentes
 
@@ -122,18 +122,20 @@ O estado técnico detalhado é calculado, nunca digitado. Ele vem das mensagens 
 - Durante o bootstrap, Claude Code grava Status só nos cinco Issues do piloto, e só com os workflows nativos desativados (§7).
 - Depois do bootstrap, o único escritor automático de Status é o Conductor, ou um serviço explicitamente delegado por ele.
 - Claude Code e Codex nunca concluem tarefas unilateralmente.
+- Nenhuma escrita de Status, Frente, Prioridade ou Agente responsável é executável sem a aprovação do owner para os valores exatos e sem a confirmação estruturada correspondente no Work Ledger. Um item já sincronizado não é autorização permanente.
 - O escritor relê o valor antes de gravar e não sobrescreve um Status ou um critério que mudou desde a leitura usada na decisão. Não há compare-and-swap: a garantia é escritor único, com verificação e reconciliação.
 
 ### 6.2 Revisão
 
 - O revisor é designado no `REVIEW_REQUEST` e precisa ser independente do implementador.
-- Um parecer só conta quando o owner o confirma associado ao SHA exato. Sem isso, o estado é `REVIEW_UNVERIFIED`, nunca PASS.
+- Um parecer só conta quando o owner o confirma associado ao SHA exato, na exportação confiável do Work Ledger, com o implementador e o revisor atribuídos nos campos estruturados. Sem isso, o estado é `REVIEW_UNVERIFIED`, nunca PASS.
 - Achados, limitações e testes do parecer são preservados no Issue.
 
 ### 6.3 Aceite
 
 - O aceite é exclusivo do owner.
-- Um `OWNER_DECISION` no Issue registra uma decisão já confirmada com o owner; ele não é fonte de autorização. Antes de agir, o Conductor confirma a decisão diretamente com o owner.
+- Uma decisão do owner só é reconhecida como confirmação estruturada na exportação do Work Ledger, com tarefa, tipo, referência exata e data. Um `OWNER_DECISION` no Issue é registro, não autorização; antes de agir, o Conductor confirma a decisão diretamente com o owner.
+- Decisões contraditórias suspendem a tarefa até a reconciliação. Ausência de rejeição não é aceite.
 
 ### 6.4 Fechamento
 
@@ -143,9 +145,10 @@ O estado técnico detalhado é calculado, nunca digitado. Ele vem das mensagens 
 
 ### 6.5 Conflitos
 
-- Uma mudança externa vira conflito registrado, nunca sobrescrita. Exemplos: um Status alterado à mão, um valor gravado por automação, um item arquivado, um corpo normativo editado.
+- Uma mudança externa vira conflito registrado, nunca sobrescrita. Exemplos: um Status alterado à mão, um valor gravado por automação, um valor fora da gramática canônica, um item arquivado, um corpo normativo editado.
 - O Conductor resolve o conflito com o owner e atualiza o estado local do escritor.
-- Um corpo normativo alterado sem `OWNER_DECISION` de mudança de escopo para aquele corpo exato é conflito.
+- Um corpo normativo alterado sem a confirmação estruturada de mudança de escopo para aquele corpo exato é conflito.
+- A adoção de um Issue existente nunca é automática: um Issue canônico sem mapeamento no estado do escritor é conflito. Um Issue sem marcador válido, ou de autor fora da allowlist, fica fora do plano.
 
 ### 6.6 Comentários
 
@@ -173,7 +176,7 @@ No repositório:
 
 ## 8. Divulgação
 
-Tudo o que entra num Issue ou no Project é público e, na prática, permanente: a criação entra no feed público e é arquivada por terceiros, e as edições ficam no histórico. Por isso, cada rascunho passa por uma varredura antes da publicação. Ficam de fora:
+Os Issues e o Project #2 são públicos: a API confirmou `visibility: PUBLIC` para o repositório e `public: true` para o Project (leitura de 2026-10-25). Tudo o que entra num Issue ou no Project é, na prática, permanente: a criação entra no feed público e é arquivada por terceiros, e as edições ficam no histórico. Se a visibilidade mudar, estas regras continuam valendo. Por isso, cada rascunho passa por uma varredura antes da publicação. Ficam de fora:
 
 - tokens, chaves e credenciais;
 - IDs de conta AWS, ARNs e nomes de roles, buckets e repositórios de imagem;
@@ -183,3 +186,5 @@ Tudo o que entra num Issue ou no Project é público e, na prática, permanente:
 - identificadores internos do Work Ledger.
 
 Worktrees aparecem pela branch ou pelo nome lógico, nunca pelo caminho.
+
+Os planos e snapshots locais do planejador não carregam texto livre do GitHub, só as linhas de protocolo mascaradas e os SHA-256 dos originais ([sincronizacao.md](sincronizacao.md), §5.4), e ficam fora do repositório, sem publicação.

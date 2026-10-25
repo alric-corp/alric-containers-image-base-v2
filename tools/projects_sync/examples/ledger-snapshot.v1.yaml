@@ -3,6 +3,12 @@
 #
 # Só valem comentários, mapas e listas em bloco, indentados com espaços, e strings
 # entre aspas duplas. O campo "schema" é opcional; quando presente, tem este valor.
+#
+# Os campos de texto livre (titulo, status, responsavel, revisao, aceite_owner...)
+# são preservados e nunca viram Status, agente, revisão ou decisão. Só os campos
+# estruturados (codigo_status, causa_bloqueio, implementador, revisor e
+# confirmacoes_owner) têm efeito, e só quando o SHA-256 do arquivo é fixado pelo
+# operador com --ledger-sha256.
 
 schema: "factory-distroless.ledger-snapshot.v1"
 fonte: "Work Ledger do Conductor (exemplo sintético, 3 itens)."
@@ -39,6 +45,26 @@ tarefas:
       - "3333333: IN_90_REVIEW PASS (sem defeito material), confirmado pelo owner em 2026-10-25"
     aceite_owner: "pendente"
     proximo_passo: "aceite final do owner"
+    codigo_status: "NEEDS_OWNER"
+    implementador: "Kiro Worker"
+    revisor: "Codex"
+    confirmacoes_owner:
+      - tarefa: "IN-90"
+        tipo: "confirmacao_de_parecer"
+        sha: "2222222222222222222222222222222222222222"
+        resultado: "BLOCKED"
+        parecer_sha256: "4444444444444444444444444444444444444444444444444444444444444444"
+        data: "2026-10-24"
+      - tarefa: "IN-90"
+        tipo: "confirmacao_de_parecer"
+        sha: "3333333333333333333333333333333333333333"
+        resultado: "PASS"
+        parecer_sha256: "5555555555555555555555555555555555555555555555555555555555555555"
+        data: "2026-10-25"
+      - tarefa: "IN-90"
+        tipo: "publicacao"
+        sha256: "6666666666666666666666666666666666666666666666666666666666666666"
+        data: "2026-10-25"
 
   - id: "CO-90-F"
     titulo: "Correção de exemplo à espera de revisão"
@@ -51,6 +77,9 @@ tarefas:
       - "4444444: revisão dirigida do delta pedida; resultado ainda não fornecido pelo owner"
     aceite_owner: "nenhum"
     proximo_passo: "revisão independente do Codex sobre o delta"
+    codigo_status: "REVIEW_PENDING"
+    implementador: "Kiro Worker"
+    revisor: "Codex"
 
   - id: "KI-90"
     titulo: "Tarefa de exemplo bloqueada"
@@ -59,6 +88,9 @@ tarefas:
     sha_base: "não se aplica"
     aceite_owner: "nenhum registrado"
     proximo_passo: "o owner autoriza a janela"
+    codigo_status: "BLOCKED"
+    causa_bloqueio: "espera a janela autorizada pelo owner"
+    implementador: "Kiro Worker"
 
 outros_itens_do_work_ledger:
   - "IN-89: item de exemplo encerrado."

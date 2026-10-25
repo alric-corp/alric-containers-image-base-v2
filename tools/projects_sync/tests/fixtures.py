@@ -3,10 +3,11 @@
 import hashlib
 import json
 
-from projects_sync import FIELDS, GITHUB_SNAPSHOT_SCHEMA, ORG, REPO, STATUS_OPTIONS
+from projects_sync import (FIELDS, FRENTE_OPTIONS, GITHUB_SNAPSHOT_SCHEMA, LEDGER_SCHEMA, LEDGER_STATUS_CODES,
+                           ORG, PRIORIDADE_OPTIONS, REPO, STATUS_OPTIONS)
 from projects_sync.markers import ISSUE_SECTIONS, canonical_key
-from projects_sync.sources import (COMMENTS_QUERY, ISSUES_QUERY, ITEMS_QUERY, PROJECT_QUERY, empty_state,
-                                   sha256_text)
+from projects_sync.sources import (COMMENTS_QUERY, ISSUES_QUERY, ITEMS_QUERY, PROJECT_QUERY, describe_draft,
+                                   empty_state, sha256_text)
 
 OWNER = 'TomasAlric'
 STRANGER = 'someone-else'
@@ -49,16 +50,20 @@ def item(number, fields=None, archived=False):
             'number': number, 'repository': '%s/%s' % (ORG, REPO), 'fields': dict(fields or {})}
 
 
-def project(workflows_enabled=False):
+def project_fields():
     def options(prefix, names):
         return [{'id': '%s_%d' % (prefix, index), 'name': name} for index, name in enumerate(names)]
-    fields = [
+    return [
         {'id': 'F_status', 'name': 'Status', 'data_type': 'SINGLE_SELECT', 'options': options('S', STATUS_OPTIONS)},
-        {'id': 'F_frente', 'name': 'Frente', 'data_type': 'SINGLE_SELECT', 'options': options('F', ('IN', 'CL', 'CO', 'KI'))},
+        {'id': 'F_frente', 'name': 'Frente', 'data_type': 'SINGLE_SELECT', 'options': options('F', FRENTE_OPTIONS)},
         {'id': 'F_prioridade', 'name': 'Prioridade', 'data_type': 'SINGLE_SELECT',
-         'options': options('P', ('P0 Crítica', 'P1 Alta', 'P2 Normal', 'P3 Baixa'))},
+         'options': options('P', PRIORIDADE_OPTIONS)},
         {'id': 'F_agente', 'name': 'Agente responsável', 'data_type': 'TEXT', 'options': []},
     ]
+
+
+def project(workflows_enabled=False):
+    fields = project_fields()
     workflows = [{'number': 1, 'name': 'Item closed', 'enabled': workflows_enabled},
                  {'number': 6, 'name': 'Item added to project', 'enabled': workflows_enabled}]
     return {'id': 'PVT_synthetic', 'title': 'Projeto sintético', 'public': True, 'closed': False,
@@ -76,12 +81,15 @@ DESIRED = {'status': 'Em revisão', 'frente': 'CL', 'prioridade': 'P1 Alta', 'ag
 
 
 def entry(task, approved=True, body=None, **values):
+    """A publication entry as ``load_publication_manifest`` returns it, for a draft with this body."""
     values = dict(DESIRED, **values)
-    digest = sha256_text(issue_body(task) if body is None else body)
+    body = issue_body(task) if body is None else body
+    draft = describe_draft(body.encode('utf-8'))
     return {'file': '%s.md' % task, 'task': task, 'increment': None, 'title': '[%s] Tarefa sintética' % task,
             'status': values['status'], 'status_cause': values.get('status_cause'), 'frente': values['frente'],
-            'prioridade': values['prioridade'], 'agente': values['agente'], 'declared_sha256': digest,
-            'actual_sha256': digest, 'approved': approved}
+            'prioridade': values['prioridade'], 'agente': values['agente'], 'repository': '%s/%s' % (ORG, REPO),
+            'declared_sha256': draft['sha256'], 'actual_sha256': draft['sha256'], 'draft': draft,
+            'approved': approved, 'approval_problems': []}
 
 
 def fields_of(manifest_entry):
@@ -188,7 +196,8 @@ FAKE_BEARER = 'abcdefghijklmnopqrstuvwx'
 
 def issue_node(number, comments=(), more_comments=False, author=OWNER, body='Corpo sintético'):
     return {'id': 'I_%d' % number, 'number': number, 'title': 'Issue %d' % number, 'body': body, 'state': 'OPEN',
-            'createdAt': '2026-10-25T00:00:%02dZ' % number, 'author': {'login': author},
+            'createdAt': '2026-10-25T%02d:%02d:%02dZ' % (number // 3600 % 24, number // 60 % 60, number % 60),
+            'author': {'login': author},
             'comments': {'pageInfo': {'hasNextPage': more_comments, 'endCursor': 'c1' if more_comments else None},
                          'nodes': list(comments)}}
 
@@ -202,7 +211,7 @@ def item_node(number, archived=False):
     return {'id': 'PVTI_%d' % number, 'isArchived': archived, 'type': 'ISSUE',
             'content': {'__typename': 'Issue', 'id': 'I_%d' % number, 'number': number,
                         'repository': {'nameWithOwner': '%s/%s' % (ORG, REPO)}},
-            'fieldValues': {'nodes': [
+            'fieldValues': {'totalCount': 3, 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': [
                 {'__typename': 'ProjectV2ItemFieldSingleSelectValue', 'name': 'Backlog', 'field': {'name': 'Status'}},
                 {'__typename': 'ProjectV2ItemFieldTextValue', 'text': 'Codex', 'field': {'name': 'Agente responsável'}},
                 {'__typename': 'ProjectV2ItemFieldDateValue', 'field': {'name': 'Ignored'}}]}}
@@ -242,9 +251,10 @@ class FakeGh:
         if self.fail_on == (name, index):
             return 1, '', 'HTTP 502; token %s; Authorization: bearer %s' % (FAKE_TOKEN, FAKE_BEARER)
         if name == 'project':
+            fields = [{'id': field['id'], 'name': field['name'], 'dataType': field['data_type'],
+                       'options': field['options']} for field in project_fields()]
             project = {'id': 'PVT_fake', 'title': 'Fake', 'public': True, 'closed': False,
-                       'fields': {'totalCount': 1, 'nodes': [{'id': 'F1', 'name': 'Status', 'dataType': 'SINGLE_SELECT',
-                                                              'options': [{'id': 'o1', 'name': 'Backlog'}]}]},
+                       'fields': {'totalCount': len(fields), 'nodes': fields},
                        'workflows': {'totalCount': 1, 'nodes': [{'number': 1, 'name': 'Item closed',
                                                                  'enabled': self.workflows_enabled}]}}
             data = {'organization': {'projectV2': project}}
@@ -265,6 +275,29 @@ class FakeGh:
 
 
 SHAS = {name: sha(number) for number, name in enumerate(('base', 'previous', 'delivery', 'fix'), start=1)}
+LEDGER_DIGEST = hashlib.sha256(b'synthetic-ledger').hexdigest()
+STATUS_CODES = {status: code for code, status in LEDGER_STATUS_CODES.items()}
+
+
+def confirmation(kind, task='CL-16', when='2026-10-25', **references):
+    """A structured owner confirmation of a Ledger task (``confirmacoes_owner``)."""
+    return dict(tarefa=task, tipo=kind, data=when, **references)
+
+
+def ledger(*tasks, pinned=True):
+    """A loaded Work Ledger, as ``load_ledger`` returns it, with one export that is pinned unless told otherwise."""
+    entries = {task['id']: task for task in tasks}
+    return {'schema': LEDGER_SCHEMA, 'meta': {}, 'tasks': entries,
+            'provenance': {task: LEDGER_DIGEST for task in entries}, 'replaced': {}, 'unused_pins': [],
+            'sources': [{'file': 'synthetic-export.yaml', 'sha256': LEDGER_DIGEST, 'kind': 'export',
+                         'entries': sorted(entries), 'pinned': pinned}]}
+
+
+def published(manifest_entry, confirmations=(), **fields):
+    """A Ledger task that confirms the publication of a manifest entry and agrees with its Status."""
+    values = dict(codigo_status=STATUS_CODES[manifest_entry['status']], **fields)
+    owner = [confirmation('publicacao', manifest_entry['task'], sha256=manifest_entry['declared_sha256'])]
+    return dict(id=manifest_entry['task'], confirmacoes_owner=owner + list(confirmations), **values)
 SHORT = {name + '_short': value[:7] for name, value in SHAS.items()}
 
 LEDGER_EXPORT = '''# Exportação sintética com a forma da exportação v2 do Conductor.

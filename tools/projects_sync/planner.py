@@ -4,89 +4,75 @@
 the writer's local state. It returns the operations an authorized writer would
 perform, with the conflicts, invalid inputs, ignored content and signals found
 on the way. Apart from the read-only questions it asks the injected Git oracle
-it performs no I/O, and the same inputs always give the same plan.
+it performs no I/O, and the same inputs with the same Git answers always give
+the same plan.
+
+Authorization fails closed. A remote operation is executable only when every
+source was read to the end, the native workflows are off, the Work Ledger is
+valid and pinned, the manifest entry is approved for its exact values and the
+Ledger carries the owner's structured confirmation. Protocol comments are
+records: they can keep a review unverified or suspend a task, never authorize.
 """
 
 import json
 import re
 
-from . import AUTHOR_ALLOWLIST, FIELD_VALUES, FIELDS, ORG, PLAN_SCHEMA, REPO, TARGET_BRANCH
-from .markers import (SHA40_RE, TASK_ID_RE, canonical_key, check_issue_sections, parse_issue_marker,
+from . import AUTHOR_ALLOWLIST, FIELD_VALUES, FIELDS, LEDGER_STATUS_CODES, ORG, PLAN_SCHEMA, REPO, TARGET_BRANCH
+from .markers import (INCREMENT_RE, TASK_ID_RE, canonical_key, check_issue_sections, parse_issue_marker,
                       parse_message, validate_message)
-from .sources import empty_state, redact, sha256_text
+from .sources import (SHA_TEXT_FIELDS, SOURCES, check_ledger, check_manifest, check_state, credential_shaped,
+                      empty_state, normalize_github, redact, sha256_text)
 
 OPERATION_ORDER = ('record_mapping', 'reconcile_issue', 'create_issue', 'add_to_project', 'set_field',
                    'notify_conductor')
+# Every remote operation needs these preconditions; each also lists the authorizations of its own task.
+REMOTE = ('github-complete', 'native-workflows-disabled', 'ledger-valid', 'ledger-provenance')
 # Local operations change only the writer's state; the others would write to GitHub.
 REQUIRES = {
     'record_mapping': ('github-complete',),
     'reconcile_issue': (),
-    'create_issue': ('github-complete', 'native-workflows-disabled'),
-    'add_to_project': ('github-complete', 'native-workflows-disabled'),
-    'set_field': ('github-complete', 'native-workflows-disabled'),
-    'notify_conductor': (),
+    'create_issue': REMOTE,
+    'add_to_project': REMOTE,
+    'set_field': REMOTE,
+    'notify_conductor': ('github-complete',),
 }
-SOURCES = ('project', 'issues', 'comments', 'items')
-# Leading codes of a Ledger status. Any other status text is reported, never guessed.
-STATUS_CODES = {'BACKLOG': 'Backlog', 'IN_PROGRESS': 'Em andamento', 'CORRECTION_REQUIRED': 'Em andamento',
-                'REVIEW_PENDING': 'Em revisão', 'NEEDS_OWNER': 'Precisa de você', 'BLOCKED': 'Bloqueado'}
-LEDGER_AGENTS = {'kiro crew': 'Kiro Worker', 'kiro': 'Kiro Worker', 'kiro worker': 'Kiro Worker',
-                 'kiro conductor': 'Kiro Conductor', 'conductor': 'Kiro Conductor', 'codex': 'Codex',
-                 'claude code': 'Claude Code', 'claude': 'Claude Code', 'owner': 'Owner'}
-_CODE_RE = re.compile(r'(?P<code>[A-Z][A-Z_]*[A-Z])(?:[:;,]\s*(?P<rest>.*))?$', re.S)
-_REVIEW_SHA_FIRST = re.compile(r'(?P<sha>[0-9a-f]{7,40}): (?P<token>[A-Z][A-Z0-9_]*) (?P<result>PASS|BLOCKED)\b')
-_REVIEW_SHA_LAST = re.compile(r'(?P<token>[A-Z][A-Z0-9_]*) (?P<result>PASS|BLOCKED) em (?P<sha>[0-9a-f]{7,40})\b')
-_REVIEW_NO_SHA = re.compile(r'(?P<token>[A-Z][A-Z0-9_]*_REVIEW) (?P<result>PASS|BLOCKED)\b')
-_REVIEW_PENDING = re.compile(r'(?P<sha>[0-9a-f]{7,40}): ')
-_OWNER_CONFIRMED = re.compile(r'confirmad[oa] pelo owner')
 _FULL_SHA = re.compile(r'(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])')
-_LEDGER_SHA_FIELDS = ('sha_base', 'sha_entrega', 'sha_alvo', 'sha_revisado', 'entregas_anteriores')
 _FIELD_NAMES = dict(FIELDS)
 
 
 def build_plan(github, git, ledger=None, manifest=None, state=None, org=ORG, repo=REPO,
                allowlist=AUTHOR_ALLOWLIST, target_branch=TARGET_BRANCH):
-    """Return the plan as a JSON-serializable dict; see ``sincronizacao.md``."""
-    return _Planner(github, git, ledger, manifest, state or empty_state(), org, repo, tuple(allowlist),
-                    target_branch).run()
+    """Return the plan as a JSON-serializable dict; see ``sincronizacao.md``.
 
-
-def fingerprint(github, ledger, manifest, state):
-    """Hash of everything the plan depends on, without read timestamps.
-
-    Two reads of the same GitHub, Ledger, manifest and state give the same
-    fingerprint, so a caller can skip waking agents when nothing changed.
+    Every input is checked first, and a malformed one raises ``InputError``.
     """
-    issues = [{'number': i['number'], 'id': i['id'], 'title': i.get('title'), 'state': i.get('state'),
-               'author': i.get('author'), 'body_sha256': sha256_text(i.get('body') or ''),
-               'comments': [{'id': c['id'], 'author': c.get('author'), 'body_sha256': sha256_text(c.get('body') or '')}
-                            for c in i.get('comments') or []]}
-              for i in sorted(github.get('issues') or [], key=lambda i: i['number'])]
-    items = [{'id': i['id'], 'archived': i.get('archived'), 'content_id': i.get('content_id'), 'fields': i.get('fields')}
-             for i in sorted(github.get('items') or [], key=lambda i: i['id'])]
-    value = {'issues': issues, 'items': items, 'workflows': (github.get('project') or {}).get('workflows'),
-             'complete': github.get('complete'), 'ledger': (ledger or {}).get('tasks'), 'manifest': manifest,
+    return _Planner(normalize_github(github), git, None if ledger is None else check_ledger(ledger),
+                    check_manifest(manifest), check_state(empty_state() if state is None else state), org, repo,
+                    tuple(allowlist), target_branch).run()
+
+
+def fingerprint(github, ledger, manifest, state, git_answers=(), config=None):
+    """Hash of everything the plan depends on, without read timestamps or error texts.
+
+    It covers the normalized GitHub read (texts by their SHA-256), the Project
+    fields and workflows, the Ledger with its pins, the manifest, the writer's
+    state, the planner's configuration and every answer of the Git oracle, so
+    two inputs with the same fingerprint give the same plan.
+    """
+    issues = [{'number': i['number'], 'id': i['id'], 'state': i['state'], 'author': i['author'],
+               'title_sha256': i['title_sha256'], 'body_sha256': i['body_sha256'], 'tainted': i['tainted'],
+               'comments': [{'id': c['id'], 'author': c['author'], 'created_at': c['created_at'],
+                             'body_sha256': c['body_sha256'], 'tainted': c['tainted']} for c in i['comments']]}
+              for i in github['issues']]
+    value = {'config': config, 'complete': github['complete'], 'project': github['project'], 'issues': issues,
+             'items': github['items'], 'manifest': manifest, 'git': list(git_answers),
+             'ledger': {name: ledger[name] for name in ('tasks', 'provenance', 'sources')} if ledger else None,
              'state': {name: state.get(name) for name in ('mappings', 'pending_creations', 'processed_comments')}}
     return sha256_text(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')))
 
 
-def _text(value, limit=300):
-    if isinstance(value, list):
-        value = '; '.join(str(part) for part in value)
-    if value is None:
-        return None
-    value = redact(str(value))
-    return value if len(value) <= limit else value[:limit - 1] + '…'
-
-
 def _task_of(key):
     return key.split('#', 1)[1].split('/', 1)[0]
-
-
-def _ledger_agent(text):
-    if not isinstance(text, str):
-        return None
-    return LEDGER_AGENTS.get(text.split(';')[0].split('(')[0].strip().lower())
 
 
 def _sort_key(entry):
@@ -94,10 +80,34 @@ def _sort_key(entry):
     return (entry.get('key') or '', order, entry.get('field') or '', json.dumps(entry, sort_keys=True, ensure_ascii=False))
 
 
+class _ObservedGit:
+    """Forwards the Git questions and keeps every answer, so the fingerprint covers them."""
+
+    def __init__(self, git):
+        self.git, self._answers = git, {}
+
+    def _ask(self, name, *args):
+        if (name,) + args not in self._answers:
+            self._answers[(name,) + args] = getattr(self.git, name)(*args)
+        return self._answers[(name,) + args]
+
+    def commit_exists(self, sha):
+        return self._ask('commit_exists', sha)
+
+    def resolve(self, revision):
+        return self._ask('resolve', revision)
+
+    def is_ancestor(self, ancestor, descendant):
+        return self._ask('is_ancestor', ancestor, descendant)
+
+    def answers(self):
+        return sorted((list(question) + [answer] for question, answer in self._answers.items()), key=json.dumps)
+
+
 class _Planner:
 
     def __init__(self, github, git, ledger, manifest, state, org, repo, allowlist, target_branch):
-        self.github, self.git, self.ledger, self.manifest, self.state = github, git, ledger, manifest, state
+        self.github, self.git, self.ledger, self.manifest, self.state = github, _ObservedGit(git), ledger, manifest, state
         self.org, self.repo, self.allowlist, self.target_branch = org, repo, allowlist, target_branch
         self.operations, self.conflicts, self.invalid, self.ignored, self.signals = [], [], [], [], []
         self.preconditions = {}
@@ -106,9 +116,11 @@ class _Planner:
         self.issue_keys = {}  # issue number -> key
         self.messages = {}    # key -> valid protocol messages
         self.items = {}       # issue node id -> project item
+        self.fields = {}      # managed field name -> Project field definition
         self.ledger_views = {}
-        self.desired = {}     # key -> approved manifest entry
+        self.desired = {}     # key -> manifest entry that passed every check
         self.derived = {}
+        self.suspended = set()  # keys with contradictory owner decisions
 
     def run(self):
         self._check_preconditions()
@@ -128,24 +140,28 @@ class _Planner:
     # Inputs ---------------------------------------------------------------------------------------
 
     def _check_preconditions(self):
-        complete = self.github.get('complete') or {}
-        missing = [source for source in SOURCES if not complete.get(source)]
+        complete = self.github['complete']
+        missing = [source for source in SOURCES if not complete[source]]
         self.preconditions['github-complete'] = (
             not missing, 'incomplete: ' + ', '.join(missing) if missing else 'every source was read to the end')
-        project = self.github.get('project')
-        if project is None:
-            self.preconditions['native-workflows-disabled'] = (False, 'the Project configuration was not read')
+        project = self.github['project']
+        if project is None or not complete['project']:
+            self.preconditions['native-workflows-disabled'] = (False, 'the Project configuration was not read to the end')
             return
-        enabled = [w['name'] for w in project.get('workflows') or [] if w.get('enabled')]
+        enabled = [w['name'] for w in project['workflows'] if w['enabled']]
         self.preconditions['native-workflows-disabled'] = (
             not enabled, 'enabled: ' + ', '.join(enabled) if enabled else 'every native workflow is disabled')
+        self.fields = {field['name']: field for field in project['fields']}
+
+    def _quarantined(self, key):
+        return len(self.canonical.get(key, [])) > 1
 
     def _read_issues(self):
-        for issue in sorted(self.github.get('issues') or [], key=lambda i: i['number']):
+        for issue in self.github['issues']:
             self.by_number[issue['number']] = issue
-            marker = parse_issue_marker(issue.get('body'), self.org, self.repo)
-            reference = {'issue': issue['number'], 'title': _text(issue.get('title'), 120)}
-            if issue.get('author') not in self.allowlist:
+            marker = parse_issue_marker(issue['body'], self.org, self.repo)
+            reference = {'issue': issue['number']}
+            if issue['author'] not in self.allowlist:
                 self.ignored.append(dict(reference, kind='issue', reason='author_not_allowlisted', marker=marker['kind']))
                 continue
             if marker['kind'] == 'none':
@@ -157,46 +173,68 @@ class _Planner:
             key = canonical_key(self.org, self.repo, marker['task'], marker['increment'])
             self.canonical.setdefault(key, []).append(issue)
             self.issue_keys[issue['number']] = key
-            problems = check_issue_sections(issue.get('body'))
+        for key, issues in sorted(self.canonical.items()):
+            if len(issues) > 1:
+                continue  # quarantined: nothing is read from an ambiguous identity
+            issue = issues[0]
+            problems = check_issue_sections(issue['body'])
+            if issue['tainted']:
+                problems.append('a protocol line of the body contains credential-shaped text')
             if problems:
-                self.invalid.append(dict(reference, kind='issue_body', key=key, problems=problems))
-            self._read_comments(key, marker['task'], issue)
+                self.invalid.append({'issue': issue['number'], 'kind': 'issue_body', 'key': key, 'problems': problems})
+            self._read_comments(key, _task_of(key), issue)
 
     def _read_comments(self, key, task, issue):
-        for comment in issue.get('comments') or []:
+        for comment in issue['comments']:
             reference = {'issue': issue['number'], 'comment': comment['id'], 'key': key}
-            if comment.get('author') not in self.allowlist:
+            if comment['author'] not in self.allowlist:
                 self.ignored.append(dict(reference, kind='comment', reason='author_not_allowlisted'))
                 continue
-            parsed = parse_message(comment.get('body'))
+            parsed = parse_message(comment['body'])
             if parsed['kind'] == 'none':
                 continue
             if parsed['kind'] != 'message':
                 self.ignored.append(dict(reference, kind='comment', reason=parsed['kind'] + '_marker'))
                 continue
+            if comment['tainted']:
+                self.ignored.append(dict(reference, kind='comment', reason='credential_shaped_text'))
+                continue
             problems = validate_message(parsed, task, self.git)
             if problems:
-                self.invalid.append(dict(reference, kind='message', type=parsed['type'], problems=problems))
+                self.invalid.append(dict(reference, kind='message', type=redact(parsed['type'])[:40],
+                                         problems=[redact(problem)[:200] for problem in problems]))
                 continue
             self.messages.setdefault(key, []).append(
-                dict(parsed, comment=comment['id'], issue=issue['number'], created_at=comment.get('created_at')))
+                dict(parsed, comment=comment['id'], issue=issue['number'], created_at=comment['created_at']))
 
     def _read_items(self):
         repository = '%s/%s' % (self.org, self.repo)
         canonical_ids = {issue['id'] for issues in self.canonical.values() for issue in issues}
-        for item in self.github.get('items') or []:
-            if item.get('content_type') == 'Issue' and item.get('repository') == repository and item.get('content_id'):
+        for item in self.github['items']:
+            if item['content_type'] == 'Issue' and item['repository'] == repository and item['content_id']:
                 self.items[item['content_id']] = item
-            if item.get('content_id') not in canonical_ids:
-                self.signals.append({'kind': 'unmanaged_item', 'item': item['id'], 'content_type': item.get('content_type'),
-                                     'number': item.get('number'), 'detail': 'a Project item without a canonical Issue'})
+            if item['content_id'] not in canonical_ids:
+                self.signals.append({'kind': 'unmanaged_item', 'item': item['id'], 'content_type': item['content_type'],
+                                     'number': item['number'], 'detail': 'a Project item without a canonical Issue'})
 
     def _read_ledger(self):
-        if not self.ledger:
+        if self.ledger is None:
+            for name in ('ledger-valid', 'ledger-provenance'):
+                self.preconditions[name] = (False, 'no Work Ledger export was given')
             return
+        sources = self.ledger['sources']
+        unpinned = [source['file'] for source in sources if not source['pinned']]
+        provenance = bool(sources) and not unpinned
+        detail = ('every file matches a SHA-256 pinned by the operator' if provenance
+                  else 'not pinned: ' + ', '.join(unpinned) if unpinned else 'no file was read with its pins')
+        if self.ledger['unused_pins']:
+            detail += '; %d pins match no file' % len(self.ledger['unused_pins'])
+        self.preconditions['ledger-provenance'] = (provenance, detail)
+        pinned = {source['sha256'] for source in sources if source['pinned']}
         invalid = 0
         for task_id, entry in sorted(self.ledger['tasks'].items()):
             view, problems = self._ledger_view(task_id, entry)
+            view['trusted'] = provenance and view['source_sha256'] in pinned and not problems
             self.ledger_views[task_id] = view
             if problems:
                 invalid += 1
@@ -206,84 +244,87 @@ class _Planner:
             not invalid, '%d invalid Ledger tasks' % invalid if invalid else 'every Ledger task is valid')
 
     def _ledger_view(self, task_id, entry):
-        status = entry.get('status') if isinstance(entry.get('status'), str) else ''
-        code = _CODE_RE.match(status)
-        view = {'id': task_id, 'title': _text(entry.get('titulo')), 'status': _text(status),
-                'status_code': code['code'] if code else None,
-                'mapped_status': STATUS_CODES.get(code['code']) if code else None,
-                'agent': _ledger_agent(entry.get('responsavel')), 'acceptance': _text(entry.get('aceite_owner')),
-                'source_sha256': self.ledger['provenance'].get(task_id), 'reviews': self._ledger_reviews(entry),
-                'shas': []}
+        """Structured view of a Ledger task. Free text is never read as a status, an agent or a decision."""
+        code = entry.get('codigo_status')
+        confirmations = [dict(sorted(confirmation.items())) for confirmation in entry.get('confirmacoes_owner') or []]
+        view = {'id': task_id, 'status_code': code, 'mapped_status': LEDGER_STATUS_CODES.get(code) if code else None,
+                'blocked_cause': entry.get('causa_bloqueio'), 'implementer': entry.get('implementador'),
+                'reviewer': entry.get('revisor'), 'confirmations': confirmations,
+                'source_sha256': self.ledger['provenance'].get(task_id), 'shas': []}
         problems = []
-        if view['status_code'] == 'BLOCKED':
-            cause = (code['rest'] or '').strip()
-            cause = cause or next((str(entry[name]) for name in ('causa', 'bloqueio', 'motivo') if entry.get(name)), '')
-            if cause:
-                view['blocked_cause'] = _text(cause)
-            else:
-                problems.append('a BLOCKED task needs its cause')
-        for name in _LEDGER_SHA_FIELDS:
+        for name in SHA_TEXT_FIELDS:
             values = entry.get(name)
             for text in values if isinstance(values, list) else [values]:
-                for sha in _FULL_SHA.findall(text if isinstance(text, str) else ''):
+                for sha in _FULL_SHA.findall(text or ''):
                     present = self.git.commit_exists(sha)
                     view['shas'].append({'field': name, 'sha': sha, 'in_clone': present})
                     if not present:
                         problems.append('%s names %s, which is not in the clone' % (name, sha))
-        for review in view['reviews']:
-            if review['sha_text'] and review['sha'] is None:
-                problems.append('review %s does not resolve in the clone' % review['sha_text'])
+        for position, confirmation in enumerate(confirmations, start=1):
+            if confirmation.get('sha') and not self.git.commit_exists(confirmation['sha']):
+                problems.append('confirmation %d names %s, which is not in the clone' % (position, confirmation['sha']))
         return view, problems
 
-    def _ledger_reviews(self, entry):
-        values = entry.get('revisao')
-        reviews = []
-        for text in values if isinstance(values, list) else [values]:
-            if not isinstance(text, str):
-                continue
-            match = _REVIEW_SHA_FIRST.match(text) or _REVIEW_SHA_LAST.match(text)
-            sha_text = match['sha'] if match else None
-            if not match:
-                match = _REVIEW_NO_SHA.match(text)
-                found = _FULL_SHA.search(entry.get('sha_revisado') or '') if match else None
-                sha_text = found.group(0) if found else None
-            if not match:
-                pending = _REVIEW_PENDING.match(text)
-                if pending:
-                    reviews.append({'sha': self._resolve(pending['sha']), 'sha_text': pending['sha'], 'token': None,
-                                    'result': None, 'owner_confirmed': False})
-                continue
-            reviews.append({'sha': self._resolve(sha_text) if sha_text else None, 'sha_text': sha_text,
-                            'token': match['token'], 'result': match['result'],
-                            'owner_confirmed': bool(_OWNER_CONFIRMED.search(text))})
-        return reviews
-
-    def _resolve(self, text):
-        if SHA40_RE.fullmatch(text):
-            return text if self.git.commit_exists(text) else None
-        return self.git.resolve(text)
+    def _trusted_view(self, task):
+        view = self.ledger_views.get(task)
+        return view if view and view['trusted'] else None
 
     def _read_manifest(self):
+        repository = '%s/%s' % (self.org, self.repo)
+        counts = {}
         for entry in self.manifest or []:
             key = canonical_key(self.org, self.repo, entry['task'], entry.get('increment'))
+            counts[key] = counts.get(key, 0) + 1
+        for index, entry in enumerate(self.manifest or [], start=1):
+            task, increment = entry['task'], entry.get('increment')
+            if not TASK_ID_RE.fullmatch(task) or (increment is not None and not INCREMENT_RE.fullmatch(increment)):
+                self.invalid.append({'kind': 'manifest_entry', 'entry': index, 'key': None,
+                                     'problems': ['invalid Task ID or increment']})
+                continue
+            key = canonical_key(self.org, self.repo, task, increment)
             problems = []
-            if not TASK_ID_RE.fullmatch(entry['task']):
-                problems.append('invalid Task ID')
-            if not isinstance(entry.get('title'), str) or not entry['title'].startswith('[%s] ' % entry['task']):
-                problems.append('the title must start with "[%s] "' % entry['task'])
+            if entry.get('repository') != repository:
+                problems.append('the manifest does not name this repository')
+            title = entry.get('title')
+            if not isinstance(title, str) or not title.startswith('[%s] ' % task):
+                problems.append('the title must start with "[%s] "' % task)
+            elif credential_shaped(title):
+                problems.append('the title contains credential-shaped text')
             for field, attr in FIELDS:
                 if entry.get(attr) not in FIELD_VALUES[field]:
                     problems.append('%s must be one of the Project values' % field)
             if entry.get('declared_sha256') is None or entry.get('actual_sha256') != entry['declared_sha256']:
                 problems.append('the draft hash differs from the manifest')
-            if entry.get('status') == 'Bloqueado' and not self._cause(entry):
+            problems += self._draft_problems(task, increment, entry.get('draft'))
+            if entry.get('status_cause') is not None and credential_shaped(entry['status_cause']):
+                problems.append('status_cause contains credential-shaped text')
+            elif entry.get('status') == 'Bloqueado' and not self._cause(entry):
                 problems.append('Bloqueado needs a recorded cause')
-            if key in self.desired:
+            problems += entry.get('approval_problems') or []
+            if counts[key] > 1:
                 problems.append('duplicate manifest entry')
             if problems:
                 self.invalid.append({'kind': 'manifest_entry', 'key': key, 'problems': problems})
                 continue
             self.desired[key] = entry
+
+    def _draft_problems(self, task, increment, draft):
+        """The draft must be the Issue of this exact task: canonical marker, same task and increment, 11 sections."""
+        if draft is None:
+            return ['the draft file is missing']
+        if not draft['utf8']:
+            return ['the draft is not UTF-8']
+        marker = draft['marker']
+        if marker is None:
+            return ['the draft has no canonical marker on its first line'] + list(draft['sections'])
+        problems = []
+        if (marker.get('org'), marker.get('repo')) != (self.org, self.repo):
+            problems.append('the draft marker names another repository')
+        if marker.get('task') != task:
+            problems.append('the draft marker names task %s, not %s' % (redact(marker.get('task'))[:40], task))
+        if marker.get('increment') != increment:
+            problems.append('the draft marker names another increment')
+        return problems + list(draft['sections'])
 
     def _cause(self, entry):
         return entry.get('status_cause') or (self.ledger_views.get(entry['task']) or {}).get('blocked_cause')
@@ -291,22 +332,34 @@ class _Planner:
     # Derived technical state ---------------------------------------------------------------------
 
     def _derive(self, key):
+        if self._quarantined(key):
+            self.derived[key] = None
+            return
         by_type = {}
-        for message in sorted(self.messages.get(key, []), key=lambda m: (m.get('created_at') or '', m['comment'])):
+        for message in sorted(self.messages.get(key, []), key=lambda m: (m['created_at'], m['comment'])):
             by_type.setdefault(message['type'], []).append(message)
+        view = self._trusted_view(_task_of(key))
+        contradictory = set()
+        if view:
+            outcomes = {}
+            for confirmation in view['confirmations']:
+                if confirmation['tipo'] == 'confirmacao_de_parecer':
+                    outcomes.setdefault(confirmation['sha'], set()).add(
+                        (confirmation['resultado'], confirmation['parecer_sha256']))
+            contradictory = {sha for sha, found in outcomes.items() if len(found) > 1}
+            for sha in sorted(contradictory):
+                self._suspend(key, 'review', sha)
+        derived = {'delivery': None, 'review': self._review(key, by_type, view, contradictory),
+                   'acceptance': self._acceptance(key, by_type, view), 'integration': None}
         reports = by_type.get('IMPLEMENTATION_REPORT', [])
-        implementer = reports[-1]['fields']['agente'] if reports else (self.desired.get(key) or {}).get('agente')
-        derived = {'delivery': None, 'review': self._review(key, by_type, implementer), 'acceptance': 'PENDING',
-                   'integration': None}
         if reports:
             fields = reports[-1]['fields']
-            derived['delivery'] = {'sha': fields['final_sha'], 'base': fields['base_sha'], 'agent': fields['agente']}
+            derived['delivery'] = {'sha': fields['final_sha'], 'base': fields['base_sha'],
+                                   'declared_agent': fields['agente']}
         for decision in by_type.get('OWNER_DECISION', []):
             self.signals.append({'kind': 'owner_decision_recorded', 'key': key, 'comment': decision['comment'],
                                  'decision': decision['fields']['decisao'],
-                                 'detail': 'a record only; the Conductor confirms it with the owner before acting'})
-            if decision['fields']['decisao'] == 'aceite':
-                derived['acceptance'] = 'ACCEPTANCE_RECORDED'
+                                 'detail': 'a record only; decisions count from the structured confirmations of the Work Ledger'})
         integrations = by_type.get('INTEGRATION_REPORT', [])
         if integrations:
             sha = integrations[-1]['fields']['integrated_sha']
@@ -314,77 +367,162 @@ class _Planner:
             derived['integration'] = {'sha': sha, 'target': self.target_branch, 'state': state}
         self.derived[key] = derived
 
-    def _review(self, key, by_type, implementer):
+    def _suspend(self, key, subject, sha=None):
+        self.suspended.add(key)
+        self.conflicts.append({'kind': 'contradictory_owner_decisions', 'key': key, 'subject': subject, 'sha': sha,
+                               'detail': 'the task is suspended until the Conductor reconciles the decisions'})
+
+    def _review(self, key, by_type, view, contradictory):
         requests = by_type.get('REVIEW_REQUEST', [])
         results = by_type.get('REVIEW_RESULT', [])
         if not requests:
+            reasons = ['no REVIEW_REQUEST designates a reviewer for this SHA']
             for result in results:
-                self.signals.append({'kind': 'review_unverified', 'key': key, 'comment': result['comment'],
-                                     'sha': result['fields']['reviewed_sha'], 'claimed': result['fields']['resultado'],
-                                     'reasons': ['no REVIEW_REQUEST designates a reviewer for this SHA']})
-            return {'state': 'REVIEW_UNVERIFIED', 'sha': results[-1]['fields']['reviewed_sha']} if results else None
+                self._unverified(key, result, reasons)
+            if not results:
+                return None
+            return {'state': 'REVIEW_UNVERIFIED', 'sha': results[-1]['fields']['reviewed_sha'],
+                    'claimed': results[-1]['fields']['resultado'], 'reasons': reasons}
         request = requests[-1]
-        sha = request['fields']['reviewed_sha']
+        sha, designated = request['fields']['reviewed_sha'], request['fields']['revisor']
         matching = [result for result in results if result['fields']['reviewed_sha'] == sha]
         if not matching:
-            return {'state': 'REVIEW_REQUESTED', 'sha': sha, 'reviewer': request['fields']['revisor']}
+            return {'state': 'REVIEW_REQUESTED', 'sha': sha, 'reviewer': designated}
         result = matching[-1]
-        claimed = result['fields']['resultado']
+        reviewer, claimed = result['fields']['revisor'], result['fields']['resultado']
         reasons = []
-        if result['fields']['revisor'] != request['fields']['revisor']:
+        if reviewer != designated:
             reasons.append('the reviewer is not the designated one')
-        if implementer and result['fields']['revisor'] == implementer:
-            reasons.append('the reviewer is the implementer')
-        if not self._owner_confirmed(key, sha, result, by_type):
-            reasons.append('no owner confirmation bound to the exact SHA')
+        reports = by_type.get('IMPLEMENTATION_REPORT', [])
+        if any(report['fields']['agente'] == reviewer for report in reports):
+            reasons.append('an IMPLEMENTATION_REPORT names the reviewer as implementer')
+        if view is None:
+            reasons.append('no trusted Work Ledger entry attributes the implementer and the reviewer and confirms the parecer')
+        else:
+            reasons += self._ledger_review_reasons(view, sha, reviewer, claimed, result, reports, contradictory)
         if reasons:
-            self.signals.append({'kind': 'review_unverified', 'key': key, 'comment': result['comment'], 'sha': sha,
-                                 'claimed': claimed, 'reasons': reasons})
+            self._unverified(key, result, reasons)
             state = 'REVIEW_UNVERIFIED'
         else:
             state = 'REVIEW_PASS_VERIFIED' if claimed == 'PASS' else 'REVIEW_BLOCKED'
-        return {'state': state, 'sha': sha, 'reviewer': result['fields']['revisor'], 'claimed': claimed,
-                'reasons': reasons}
+        return {'state': state, 'sha': sha, 'reviewer': reviewer, 'claimed': claimed, 'reasons': reasons}
 
-    def _owner_confirmed(self, key, sha, result, by_type):
-        claimed = result['fields']['resultado']
-        digest = result['fields'].get('parecer_sha256')
-        for decision in by_type.get('OWNER_DECISION', []):
-            fields = decision['fields']
-            if fields['decisao'] == 'confirmacao_de_parecer' and fields.get('reviewed_sha') == sha \
-                    and fields.get('resultado') == claimed and digest in (None, fields.get('parecer_sha256')):
-                return True
-        view = self.ledger_views.get(_task_of(key)) or {}
-        return any(review['sha'] == sha and review['result'] == claimed and review['owner_confirmed']
-                   for review in view.get('reviews', []))
+    @staticmethod
+    def _ledger_review_reasons(view, sha, reviewer, claimed, result, reports, contradictory):
+        """Independence and confirmation come only from the structured fields of a trusted Ledger entry."""
+        reasons = []
+        implementer = view['implementer']
+        if implementer is None:
+            reasons.append('the Work Ledger does not attribute the implementer')
+        elif implementer == reviewer:
+            reasons.append('the reviewer is the implementer')
+        elif reports and reports[-1]['fields']['agente'] != implementer:
+            reasons.append('the last IMPLEMENTATION_REPORT names another implementer than the Work Ledger')
+        if view['reviewer'] is None:
+            reasons.append('the Work Ledger does not attribute the reviewer')
+        elif view['reviewer'] != reviewer:
+            reasons.append('the Work Ledger attributes the review to another agent')
+        outcomes = {(confirmation['resultado'], confirmation['parecer_sha256']) for confirmation in view['confirmations']
+                    if confirmation['tipo'] == 'confirmacao_de_parecer' and confirmation['sha'] == sha}
+        if sha in contradictory:
+            reasons.append('contradictory owner confirmations for this SHA')
+        elif not outcomes:
+            reasons.append('no owner confirmation bound to the exact SHA')
+        else:
+            confirmed, parecer = outcomes.pop()
+            if confirmed != claimed:
+                reasons.append('the owner confirmed another result')
+            if result['fields'].get('parecer_sha256') not in (None, parecer):
+                reasons.append('the parecer hash differs from the confirmed one')
+        return reasons
+
+    def _unverified(self, key, result, reasons):
+        self.signals.append({'kind': 'review_unverified', 'key': key, 'comment': result['comment'],
+                             'sha': result['fields']['reviewed_sha'], 'claimed': result['fields']['resultado'],
+                             'reasons': list(reasons)})
+
+    def _acceptance(self, key, by_type, view):
+        """PENDING, ACCEPTED, REJECTED or SUSPENDED.
+
+        Only an ``aceite`` confirmed in a trusted Ledger entry accepts. Every
+        ``aceite`` and ``rejeicao``, confirmed or only recorded in a comment,
+        must be ordered by Git ancestry against the others; when two of them
+        cannot be ordered the decisions contradict each other and the task is
+        suspended. A rejection or a delivery after the acceptance prevails.
+        """
+        records = [(message['fields']['decisao'], None if message['sha'] == 'none' else message['sha'])
+                   for message in by_type.get('OWNER_DECISION', []) if message['fields']['decisao'] in ('aceite', 'rejeicao')]
+        confirmed = [(confirmation['tipo'], confirmation.get('sha')) for confirmation in (view or {}).get('confirmations', [])
+                     if confirmation['tipo'] in ('aceite', 'rejeicao')]
+        accepted = [sha for kind, sha in confirmed if kind == 'aceite']
+        acceptances = accepted + [sha for kind, sha in records if kind == 'aceite']
+        rejections = [sha for kind, sha in confirmed + records if kind == 'rejeicao']
+
+        def before(first, second):
+            return first is not None and second is not None and first != second and self.git.is_ancestor(first, second)
+
+        if any(not (before(rejection, acceptance) or before(acceptance, rejection))
+               for acceptance in acceptances for rejection in rejections):
+            self._suspend(key, 'acceptance')
+            return 'SUSPENDED'
+        winners = [sha for sha in accepted if all(before(rejection, sha) for rejection in rejections)]
+        if not winners:
+            return 'REJECTED' if rejections else 'PENDING'
+        late = sorted({report['fields']['final_sha'] for report in by_type.get('IMPLEMENTATION_REPORT', [])
+                       if not any(sha is not None and (report['fields']['final_sha'] == sha
+                                                       or self.git.is_ancestor(report['fields']['final_sha'], sha))
+                                  for sha in winners)})
+        if late:
+            self.signals.append({'kind': 'delivery_after_acceptance', 'key': key, 'shas': late,
+                                 'detail': 'the confirmed acceptance does not cover these deliveries'})
+            return 'PENDING'
+        return 'ACCEPTED'
 
     # Reconciliation ------------------------------------------------------------------------------
 
-    def _operation(self, op, key, **details):
-        required = REQUIRES[op]
-        blocked = [name for name in required if not self.preconditions.get(name, (False, ''))[0]]
-        self.operations.append(dict(details, op=op, key=key, requires=list(required), executable=not blocked,
-                                    blocked_by=blocked))
+    def _operation(self, op, key, checks=None, **details):
+        checks = checks or {}
+        blocked = [name for name in REQUIRES[op] if not self.preconditions[name][0]]
+        blocked += [name for name in sorted(checks) if not checks[name]]
+        self.operations.append(dict(details, op=op, key=key, requires=list(REQUIRES[op]) + sorted(checks),
+                                    executable=not blocked, blocked_by=blocked))
 
-    def _field_ids(self, field, value):
-        for candidate in (self.github.get('project') or {}).get('fields') or []:
-            if candidate['name'] == field:
-                options = {option['name']: option['id'] for option in candidate.get('options') or []}
-                return candidate['id'], options.get(value)
-        return None, None
+    def _missing_fields(self, entry):
+        """Managed fields, or options for the approved values, that the Project lacks."""
+        missing = []
+        for field, attr in FIELDS:
+            definition = self.fields.get(field)
+            if definition is None:
+                missing.append(field)
+            elif definition['data_type'] == 'SINGLE_SELECT' and entry[attr] not in [o['name'] for o in definition['options']]:
+                missing.append('%s: %s' % (field, entry[attr]))
+        return missing
 
-    def _set_field(self, key, entry, field, current, **extra):
+    def _authorizations(self, entry):
+        """The publication of this exact draft must be confirmed by the owner in a trusted Ledger entry."""
+        view = self._trusted_view(entry['task'])
+        confirmed = bool(view) and any(confirmation['tipo'] == 'publicacao'
+                                       and confirmation.get('sha256') == entry['declared_sha256']
+                                       for confirmation in view['confirmations'])
+        return {'owner-publication-confirmed': confirmed}
+
+    def _set_field(self, key, entry, field, current, checks, **extra):
         value = entry[_FIELD_NAMES[field]]
-        if field == 'Status' and value == 'Concluído' and self.derived[key]['acceptance'] != 'ACCEPTANCE_RECORDED':
-            self.invalid.append({'kind': 'status_without_acceptance', 'key': key,
-                                 'problems': ['Concluído needs a recorded owner acceptance; a PASS is not acceptance']})
+        if field == 'Status' and value == 'Concluído' and self.derived[key]['acceptance'] != 'ACCEPTED':
+            self.invalid.append({'kind': 'status_without_acceptance', 'key': key, 'problems': [
+                'Concluído needs the owner acceptance confirmed in the Work Ledger; a PASS is not acceptance']})
             return
-        field_id, option_id = self._field_ids(field, value)
-        details = dict(extra, field=field, value=value, expected_current=current, field_id=field_id,
-                       option_id=option_id, reason='bring the field to the approved value')
+        definition = self.fields[field]
+        checks = dict(checks)
+        if field == 'Status':
+            view = self._trusted_view(entry['task'])
+            checks['ledger-status-confirmed'] = bool(view) and view['mapped_status'] == value
+        details = dict(extra, field=field, value=value, expected_current=current, field_id=definition['id'],
+                       option_id=next((o['id'] for o in definition['options'] if o['name'] == value), None),
+                       reason='bring the field to the approved value')
         if field == 'Status' and value == 'Bloqueado':
             details['cause'] = self._cause(entry)
-        self._operation('set_field', key, **details)
+        self._operation('set_field', key, checks, **details)
 
     def _reconcile(self, key):
         entry = self.desired.get(key)
@@ -392,18 +530,16 @@ class _Planner:
         mapping = self.state['mappings'].get(key)
         if len(issues) > 1:
             self.conflicts.append({'kind': 'duplicate_issue', 'key': key, 'issues': sorted(i['number'] for i in issues),
-                                   'detail': 'several canonical Issues carry this key; nothing is planned for it'})
+                                   'detail': 'several canonical Issues carry this key; it is quarantined, and nothing '
+                                             'is planned or notified for it'})
+            return
+        if key in self.suspended:
             return
         if mapping:
             self._reconcile_mapped(key, entry, mapping)
             return
         if issues:
-            issue = issues[0]
-            item = self.items.get(issue['id'])
-            self._operation('record_mapping', key, issue=issue['number'], issue_id=issue['id'],
-                            project_item_id=item['id'] if item else None,
-                            body_sha256=sha256_text(issue.get('body') or ''),
-                            reason='a canonical Issue already carries this key; adopt it instead of creating another')
+            self._adopt(key, issues[0])
             return
         if entry is None:
             return
@@ -418,18 +554,41 @@ class _Planner:
                                  'draft_sha256': entry['declared_sha256'],
                                  'detail': 'no Issue carries this key and the draft has no owner approval to publish'})
             return
-        self._operation('create_issue', key, title=entry['title'], body_file=entry['file'],
+        if self._fields_missing(key, entry):
+            return
+        checks = self._authorizations(entry)
+        self._operation('create_issue', key, checks, title=entry['title'], body_file=entry['file'],
                         body_sha256=entry['declared_sha256'], reason='an approved draft has no Issue')
-        self._operation('add_to_project', key, depends_on='create_issue', reason='link the new Issue to the Project')
+        self._operation('add_to_project', key, checks, depends_on='create_issue', reason='link the new Issue to the Project')
         for field, _ in FIELDS:
-            self._set_field(key, entry, field, None, depends_on='add_to_project')
+            self._set_field(key, entry, field, None, checks, depends_on='add_to_project')
+
+    def _fields_missing(self, key, entry):
+        missing = self._missing_fields(entry)
+        if missing:
+            self.invalid.append({'kind': 'project_field_missing', 'key': key, 'fields': missing,
+                                 'problems': ['the Project lacks a field or an option for the approved values']})
+        return bool(missing)
+
+    def _adopt(self, key, issue):
+        pending = self.state['pending_creations'].get(key)
+        if pending is not None and pending.get('body_sha256') == issue['body_sha256']:
+            item = self.items.get(issue['id'])
+            self._operation('record_mapping', key, issue=issue['number'], issue_id=issue['id'],
+                            project_item_id=item['id'] if item else None, body_sha256=issue['body_sha256'],
+                            reason='the Issue of an indeterminate creation appeared with the approved body')
+            return
+        self.conflicts.append({'kind': 'adoption_required', 'key': key, 'issue': issue['number'],
+                               'body_sha256': issue['body_sha256'],
+                               'detail': 'a canonical Issue carries this key without a mapping in the writer state; '
+                                         'adoption is never automatic'})
 
     def _reconcile_mapped(self, key, entry, mapping):
-        issue = self.by_number.get(mapping.get('issue_number'))
+        issue = self.by_number.get(mapping['issue_number'])
         complete = self.preconditions['github-complete'][0]
         if issue is None:
             if complete:
-                self.conflicts.append({'kind': 'mapped_issue_missing', 'key': key, 'issue': mapping.get('issue_number'),
+                self.conflicts.append({'kind': 'mapped_issue_missing', 'key': key, 'issue': mapping['issue_number'],
                                        'detail': 'the mapped Issue is absent from a complete listing'})
             else:
                 self._operation('reconcile_issue', key, reason='the Issue listing is incomplete')
@@ -442,78 +601,104 @@ class _Planner:
         if entry is None:
             self.signals.append({'kind': 'mapped_not_in_manifest', 'key': key, 'issue': issue['number']})
             return
+        if not complete:
+            self._operation('reconcile_issue', key, reason='a source is incomplete, so the fields are not compared')
+            return
         item = self.items.get(issue['id'])
         if item is None:
-            if not complete:
-                self._operation('reconcile_issue', key, reason='the item listing is incomplete')
-                return
-            self._operation('add_to_project', key, issue=issue['number'], issue_id=issue['id'],
-                            reason='the Issue is not in the Project')
-            for field, _ in FIELDS:
-                self._set_field(key, entry, field, None, depends_on='add_to_project')
+            if not entry['approved']:
+                self.signals.append({'kind': 'awaiting_update_approval', 'key': key, 'fields': ['Project item'],
+                                     'detail': 'the Issue is not in the Project and the entry has no owner approval'})
+            elif not self._fields_missing(key, entry):
+                checks = self._authorizations(entry)
+                self._operation('add_to_project', key, checks, issue=issue['number'], issue_id=issue['id'],
+                                reason='the Issue is not in the Project')
+                for field, _ in FIELDS:
+                    self._set_field(key, entry, field, None, checks, depends_on='add_to_project')
             return
-        if item.get('archived'):
+        if item['archived']:
             self.conflicts.append({'kind': 'item_archived', 'key': key, 'item': item['id'],
                                    'detail': 'the item was archived; it is never unarchived automatically'})
             return
         last_written = mapping.get('last_written') or {}
+        pending = []
         for field, attr in FIELDS:
             current, last = item['fields'].get(field), last_written.get(field)
-            if current != last:
+            if current is not None and not isinstance(current, str):
+                self.conflicts.append({'kind': 'non_canonical_value', 'key': key, 'field': field, 'current': current,
+                                       'detail': 'the Project holds a value outside the canonical grammar; it is never overwritten'})
+            elif current != last:
                 self.conflicts.append({'kind': 'external_change', 'key': key, 'field': field, 'current': current,
                                        'last_written': last, 'desired': entry[attr],
                                        'detail': 'changed by someone other than the writer; never overwritten'})
             elif current != entry[attr]:
-                self._set_field(key, entry, field, current, item=item['id'])
+                pending.append(field)
+        if not pending:
+            return
+        if not entry['approved']:
+            self.signals.append({'kind': 'awaiting_update_approval', 'key': key, 'fields': pending,
+                                 'detail': 'the manifest would change these fields, but its entry has no owner '
+                                           'approval for the current values'})
+            return
+        if self._fields_missing(key, entry):
+            return
+        checks = self._authorizations(entry)
+        for field in pending:
+            self._set_field(key, entry, field, item['fields'].get(field), checks, item=item['id'])
 
     def _check_scope(self, key, issue, mapping):
-        recorded = mapping.get('body_sha256')
-        current = sha256_text(issue.get('body') or '')
+        recorded, current = mapping.get('body_sha256'), issue['body_sha256']
         if not recorded or recorded == current:
             return
-        decisions = [message for message in self.messages.get(key, []) if message['type'] == 'OWNER_DECISION'
-                     and message['fields']['decisao'] == 'mudanca_de_escopo'
-                     and message['fields'].get('body_sha256') == current]
-        if decisions:
-            self.signals.append({'kind': 'scope_change_recorded', 'key': key, 'issue': issue['number'],
-                                 'body_sha256': current, 'comment': decisions[-1]['comment'],
-                                 'detail': 'the Conductor confirms the decision with the owner before updating the state'})
+        view = self._trusted_view(_task_of(key))
+        if view and any(confirmation['tipo'] == 'mudanca_de_escopo' and confirmation.get('sha256') == current
+                        for confirmation in view['confirmations']):
+            self.signals.append({'kind': 'scope_change_confirmed', 'key': key, 'issue': issue['number'],
+                                 'body_sha256': current,
+                                 'detail': 'the Work Ledger confirms this body; the Conductor updates the writer state'})
             return
-        self.conflicts.append({'kind': 'scope_change_without_owner_decision', 'key': key, 'issue': issue['number'],
-                               'recorded_body_sha256': recorded, 'current_body_sha256': current,
-                               'detail': 'the normative body changed without an OWNER_DECISION for this exact body'})
+        conflict = {'kind': 'scope_change_without_owner_decision', 'key': key, 'issue': issue['number'],
+                    'recorded_body_sha256': recorded, 'current_body_sha256': current,
+                    'detail': 'the normative body changed without a structured owner confirmation for this exact body'}
+        records = [message['comment'] for message in self.messages.get(key, []) if message['type'] == 'OWNER_DECISION'
+                   and message['fields']['decisao'] == 'mudanca_de_escopo'
+                   and message['fields'].get('body_sha256') == current]
+        if records:
+            conflict['recorded_in_comments'] = records
+        self.conflicts.append(conflict)
 
     def _compare_ledger(self):
-        if not self.ledger:
+        if self.ledger is None:
             return
         tracked = {_task_of(key) for key in set(self.desired) | set(self.state['mappings']) | set(self.canonical)}
         for task_id, view in sorted(self.ledger_views.items()):
             key = canonical_key(self.org, self.repo, task_id)
             if task_id not in tracked:
                 self.signals.append({'kind': 'unmirrored_ledger_task', 'key': key, 'task': task_id,
-                                     'status': view['status']})
+                                     'status_code': view['status_code']})
                 continue
             entry = self.desired.get(key)
             if entry is None:
                 continue
-            if view['mapped_status'] is None:
+            if view['status_code'] is None:
                 self.signals.append({'kind': 'ledger_status_unmapped', 'key': key, 'desired': entry['status'],
-                                     'ledger_status': view['status'],
-                                     'detail': 'free-text Ledger status; the approved Status stands and a person checks it'})
+                                     'detail': 'the Ledger task has no structured codigo_status; free text is never mapped'})
             elif view['mapped_status'] != entry['status']:
                 self.signals.append({'kind': 'ledger_status_differs', 'key': key, 'desired': entry['status'],
-                                     'ledger_code': view['status_code'], 'ledger_status': view['status']})
-            if view['agent'] and view['agent'] != entry['agente']:
+                                     'ledger_code': view['status_code'], 'ledger_status': view['mapped_status']})
+            if view['implementer'] and view['implementer'] != entry['agente']:
                 self.signals.append({'kind': 'ledger_agent_differs', 'key': key, 'desired': entry['agente'],
-                                     'ledger_agent': view['agent']})
+                                     'ledger_agent': view['implementer']})
         for key, entry in sorted(self.desired.items()):
             if entry['task'] not in self.ledger_views:
                 self.signals.append({'kind': 'not_in_ledger', 'key': key,
-                                     'detail': 'the approved entry has no Ledger task with the same id'})
+                                     'detail': 'the manifest entry has no Ledger task with the same id'})
 
     def _notify(self):
-        processed = set(self.state.get('processed_comments') or [])
+        processed = set(self.state['processed_comments'])
         for key in sorted(self.messages):
+            if key in self.suspended:
+                continue
             for message in self.messages[key]:
                 if message['comment'] not in processed:
                     self._operation('notify_conductor', key, comment=message['comment'], type=message['type'],
@@ -522,7 +707,9 @@ class _Planner:
     # Output --------------------------------------------------------------------------------------
 
     def _assemble(self, keys):
-        digest = fingerprint(self.github, self.ledger, self.manifest, self.state)
+        config = {'org': self.org, 'repo': self.repo, 'allowlist': list(self.allowlist),
+                  'target_branch': self.target_branch, 'project_number': self.github['project_number']}
+        digest = fingerprint(self.github, self.ledger, self.manifest, self.state, self.git.answers(), config)
         tasks = []
         for key in keys:
             entry = self.desired.get(key)
@@ -536,23 +723,26 @@ class _Planner:
                 'project_item': item['id'] if item else mapping.get('project_item_id'),
                 'desired': {field: entry[attr] for field, attr in FIELDS} if entry else None,
                 'current': {field: item['fields'].get(field) for field, _ in FIELDS} if item else None,
-                'ledger': self.ledger_views.get(_task_of(key)), 'derived': self.derived.get(key)})
-        github = self.github
+                'ledger': self.ledger_views.get(_task_of(key)), 'derived': self.derived.get(key),
+                'quarantined': len(issues) > 1, 'suspended': key in self.suspended})
+        github, ledger = self.github, self.ledger
         plan = {
             'schema': PLAN_SCHEMA, 'mode': 'dry-run', 'repository': '%s/%s' % (self.org, self.repo),
             'inputs': {
-                'github': {'fetched_at': github.get('fetched_at'), 'complete': github.get('complete'),
-                           'errors': [dict(error, message=redact(error.get('message'))) for error in github.get('errors') or []],
-                           'issues': len(github.get('issues') or []),
-                           'comments': sum(len(i.get('comments') or []) for i in github.get('issues') or []),
-                           'items': len(github.get('items') or [])},
-                'ledger': {'sources': self.ledger['sources'], 'replaced': self.ledger['replaced'],
-                           'tasks': len(self.ledger['tasks'])} if self.ledger else None,
+                'config': config,
+                'github': {'fetched_at': github['fetched_at'], 'complete': github['complete'], 'errors': github['errors'],
+                           'issues': len(github['issues']),
+                           'comments': sum(len(issue['comments']) for issue in github['issues']),
+                           'items': len(github['items'])},
+                'ledger': {'sources': ledger['sources'], 'tasks': len(ledger['tasks']),
+                           'replaced': {redact(task)[:40]: {redact(name)[:40]: redact(value)[:80]
+                                                            for name, value in sorted(replacement.items())}
+                                        for task, replacement in sorted(ledger['replaced'].items())},
+                           'unused_pins': len(ledger['unused_pins'])} if ledger else None,
                 'manifest': {'entries': len(self.manifest)} if self.manifest is not None else None,
-                'state': {name: len(self.state.get(name) or []) for name in
-                          ('mappings', 'pending_creations', 'processed_comments')}},
+                'state': {name: len(self.state[name]) for name in ('mappings', 'pending_creations', 'processed_comments')}},
             'fingerprint': digest,
-            'unchanged': digest == self.state.get('last_input_fingerprint'),
+            'unchanged': digest == self.state['last_input_fingerprint'],
             'partial': not self.preconditions['github-complete'][0],
             'preconditions': [{'id': name, 'ok': ok, 'detail': detail}
                               for name, (ok, detail) in sorted(self.preconditions.items())],

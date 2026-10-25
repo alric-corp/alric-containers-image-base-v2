@@ -15,7 +15,7 @@
 
 ### Campos condicionais
 
-Este registro não autoriza nada por si: o Conductor confirma a decisão com o owner antes de agir.
+Este registro não autoriza nada por si. A decisão vale pela confirmação estruturada que o Conductor registra no Work Ledger, com tarefa, tipo, referência exata e data; o Conductor confirma a decisão com o owner antes de agir.
 
 - Para `confirmacao_de_parecer`, acrescente ao bloco de campos acima `- reviewed_sha:`, `- resultado:` e `- parecer_sha256:`; o `sha` do marcador repete `reviewed_sha`.
 - Para `mudanca_de_escopo`, acrescente `- body_sha256:` com o SHA-256 do corpo novo do Issue.
