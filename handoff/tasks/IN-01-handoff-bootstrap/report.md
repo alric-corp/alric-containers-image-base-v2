@@ -137,3 +137,36 @@ CL-09); as referências históricas de trabalho já feito (linhas "INTEGRADA
 IAM, S3, segurança, critérios de aceite e a precedência contratos > acordo >
 AGENTS.md > brief. Nenhum código, teste, modelo, porta, infraestrutura ou política
 AWS foi tocado. O SHA final desta correção é registrado no Work Ledger, nunca aqui.
+
+## Correção F1 — 3ª rodada, complementação dirigida (owner, 2026-10-25)
+
+Complementação final do F1 sobre `be94fdbdf79a1190f65d3ff9551f08b6ee287179`,
+preservando todas as alterações dele. Três ocorrências dirigidas:
+
+- **CL-09 L10 — atribuição atual corrigida.** A integração da CL-09/CO-07 é
+  pendente (quadro: "CO-07 NÃO INICIADA"; o ponto de partida da CO-07 é um SHA
+  futuro do integrador, §Ponto de partida), logo é responsabilidade vigente.
+  Troquei "contrato e integração: Claude" por "contrato: Claude (histórico);
+  integração: Kiro Crew (acordo §13, owner 2026-10-24)". A implementação da CO-07
+  pelo Codex (decisão C aberta) e a revisão independente do Kiro foram
+  preservadas.
+- **CL-13 L9 — referência histórica preservada.** "contrato e docstrings de
+  `ports.py` (§9), já publicadas: Claude, integrador" descreve uma publicação
+  efetivamente realizada: as docstrings §9 (`read_stable`/`write_stable`) já
+  estão em `src/distroless_factory/lifecycle/ports.py` (desde `872d626`), e o
+  próprio §13.3 registra "Feita: o integrador aplicou as docstrings do §9... no
+  commit que publica este contrato". O contrato foi publicado em `885841d`/
+  `73c570c` (Co-Authored-By: Codex, o integrador de então). É fato histórico, sem
+  autoridade sobre integrações futuras; não foi alterado. As atribuições
+  operacionais futuras na mesma linha são de implementação/revisão (CO-08 Codex;
+  KI-07/KI-10 Kiro), não de integração a Claude.
+- **Roadmap L125 (M4-11) — atribuição futura fora do escopo.** É atribuição
+  futura de implementação (empacotamento da CLI), dependente de planejamento, não
+  autoridade atual de integração; fora do F1. Não alterada; fica como pendência
+  separada.
+
+Nada de substituição global de nomes nem de reescrita de fatos históricos.
+Preservadas as alterações de `be94fdb`, os requisitos técnicos, IAM, S3,
+segurança, critérios de aceite e a precedência contratos > acordo > AGENTS.md >
+brief. Nenhum código, teste, modelo, porta, infraestrutura ou política AWS
+tocado. O SHA final é registrado no Work Ledger, nunca aqui.
