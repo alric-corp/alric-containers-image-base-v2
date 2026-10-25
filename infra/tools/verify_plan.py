@@ -21,11 +21,15 @@ PROVIDER = 'registry.terraform.io/hashicorp/aws'
 CALLER_IDENTITY = 'data.aws_caller_identity.current'
 TRUST_ADDRESS = 'module.conformance_role.aws_iam_role.this'
 IMAGE_BASE_LIFECYCLE = re.compile(r'module\.image_base_repository\["[^"]+"\]\.aws_ecr_lifecycle_policy\.this')
-# A stable release is exactly MAJOR.MINOR.PATCH. A prerelease or build suffix
-# (``1.11.0-alpha1``, ``1.11.0+ent``) is NOT a stable release: HashiCorp's range
-# operators do not select prereleases, so such a version does not satisfy a
-# stable floor of 1.11.0. ``fullmatch`` anchors both ends, rejecting any suffix.
-VERSION = re.compile(r'([0-9]+)\.([0-9]+)\.([0-9]+)')
+# A stable release is MAJOR.MINOR.PATCH, optionally followed by SemVer build
+# metadata (``+`` then dot-separated ``[0-9A-Za-z-]`` identifiers, e.g.
+# ``1.11.0+ent``). Build metadata does not change precedence (HashiCorp go-version
+# ignores it when ordering), so a stable release with metadata still satisfies the
+# ``>=1.11.0,<2.0.0`` floor. A prerelease (``1.11.0-alpha1``) is NOT a stable
+# release — range operators do not select prereleases — so it is rejected, with or
+# without metadata. ``fullmatch`` anchors both ends; only the numeric groups are
+# read for the range comparison, metadata being neutral.
+VERSION = re.compile(r'([0-9]+)\.([0-9]+)\.([0-9]+)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
 LIST_FIELDS = ('Action', 'NotAction', 'Resource', 'NotResource')
 PRINCIPAL_FIELDS = ('Principal', 'NotPrincipal')
 
@@ -203,7 +207,7 @@ def _version_check(plan):
     version = plan.get('terraform_version')
     match = VERSION.fullmatch(version) if isinstance(version, str) else None
     if match is None:
-        return False, f'unreadable or non-stable terraform_version {version!r}; a prerelease does not satisfy a stable floor'
+        return False, f'unreadable or non-stable terraform_version {version!r}; a prerelease or malformed version does not satisfy a stable floor (build metadata such as +ent is allowed)'
     number = tuple(int(part) for part in match.groups())
     return (1, 11, 0) <= number < (2, 0, 0), f'{version}; required >= 1.11.0 and < 2.0.0'
 

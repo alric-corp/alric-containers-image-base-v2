@@ -871,9 +871,10 @@ class PlanVerifierTests(unittest.TestCase):
             'terraform 1.10.5': (top('terraform_version', '1.10.5'), 'terraform_version'),
             'terraform 1.10.99': (top('terraform_version', '1.10.99'), 'terraform_version'),
             'terraform 2.0.0': (top('terraform_version', '2.0.0'), 'terraform_version'),
-            # P2-01: a prerelease or build suffix of the stable floor is not stable.
+            # P2-01: a prerelease of the stable floor is not stable. Well-formed build
+            # metadata (1.11.0+ent) is a stable release and is covered by the positive
+            # controls in test_co06f_version_rejects_prereleases_but_keeps_stable_controls.
             'terraform 1.11.0-alpha1': (top('terraform_version', '1.11.0-alpha1'), 'terraform_version'),
-            'terraform 1.11.0+ent': (top('terraform_version', '1.11.0+ent'), 'terraform_version'),
             # P2-02: a JSON boolean never counts as the number the contract fixes.
             'rulePriority true': (lifecycle_field('rulePriority', True),
                                   'policy module.conformance_repository.aws_ecr_lifecycle_policy.this'),
@@ -949,21 +950,26 @@ class PlanVerifierTests(unittest.TestCase):
         trust_after['assume_role_policy'] = json.dumps(trust)
         self.assertPasses('dev', plan)
 
-    def test_co06f_version_rejects_prereleases_but_keeps_stable_controls(self):
-        """P2-01: a prerelease of the stable floor must FAIL; stable controls hold.
+    def test_co06f_version_accepts_build_metadata_rejects_prereleases(self):
+        """P2-01 / build-metadata regression: stable releases in range pass; a prerelease
+        or an out-of-range version fails; build metadata is neutral.
 
-        Counterexample from the CO-06 directed review (parecer 214ffbd): the version
-        check read only the numeric prefix, so ``1.11.0-alpha1`` passed as ``1.11.0``.
-        HashiCorp range operators do not select prereleases, so a prerelease of the
-        floor does not satisfy ``>= 1.11.0``. Controls: ``1.11.0`` passes; ``1.10.99``
-        and ``2.0.0`` fail; a build-metadata suffix is likewise not a stable release.
+        Counterexamples from the CO-06 directed reviews (parecers 214ffbd and 4e9f9df):
+        the original check read only the numeric prefix, so ``1.11.0-alpha1`` passed as
+        ``1.11.0``. The first fix over-corrected with ``fullmatch`` on ``X.Y.Z`` and then
+        rejected valid build metadata such as ``1.11.0+ent``/``1.15.8+build.42``. The
+        contract CL-10 §6.9 is ``>=1.11.0,<2.0.0`` and HashiCorp go-version does not use
+        build metadata for precedence, so metadata is a stable release and must pass;
+        a prerelease (with or without metadata) and out-of-range versions must fail.
         """
-        for version in ('1.11.0', '1.11.1', '1.15.8'):
+        for version in ('1.11.0', '1.11.1', '1.15.8', '1.99.99', '1.11.0+ent', '1.15.8+build.42'):
             with self.subTest(stable=version):
                 plan = synthetic_plan('dev')
                 plan['terraform_version'] = version
                 self.assertPasses('dev', plan)
-        for version in ('1.10.99', '2.0.0', '1.11.0-alpha1', '1.11.0-rc1', '1.11.0+ent', '1.11'):
+        rejected = ('1.10.99', '2.0.0', '1.11.0-alpha1', '1.15.8-rc1', '1.11.0-alpha1+ent',
+                    '2.0.0+ent', '1.10.99+ent', '1.11.0+', '1.11.0garbage', '1.11')
+        for version in rejected:
             with self.subTest(rejected=version):
                 plan = synthetic_plan('dev')
                 plan['terraform_version'] = version
