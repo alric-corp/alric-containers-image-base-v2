@@ -122,7 +122,7 @@ IDs estáveis: `M1-xx` persistência, `M2-xx` execução, `M3-xx` AWS, `M4-xx` o
 | M4-08 | Documentação para consumidores (verificação, tags, composição) | `docs/` da V1 | transplante seletivo | M2-05 | Claude | depois | docs publicadas |
 | M4-09 | Itens herdados ainda abertos: D12 (SBOM Analytics e HGC-04 na V2 ou não); `main` do executor compartilhado sem proteção; alertas do Dependabot do site | inventário §15 | decisões | D12 | Owner | depois | cada item decidido |
 | M4-10 | Retenção e custo: recibos e evidências só crescem; versões de estado ilimitadas; retenção das build tags e dos referrers no ECR; artifacts do Actions | — | política declarada por ambiente | M3-02 | Claude → Owner | depois | política aplicada na IaC |
-| M4-11 | Empacotamento da CLI: versão por integração, `--version` com o SHA do Git, instalação no runner a partir do SHA pinado | `0.1.0.dev0` | regra + implementação; instalação pinada entra antes da demonstração Actions | M2-01 | Claude | AWS-2 | release da CLI reproduzível |
+| M4-11 | Empacotamento da CLI: versão por integração, `--version` com o SHA do Git, instalação no runner a partir do SHA pinado | `0.1.0.dev0` | regra + implementação; instalação pinada entra antes da demonstração Actions | M2-01 | Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | release da CLI reproduzível |
 
 ## 5. Caminho crítico até a demonstração real
 
