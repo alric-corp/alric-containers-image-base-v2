@@ -198,8 +198,8 @@ def main(argv=None, gh=None, git=None, stdout=None, stderr=None):
         return _usage(stderr, str(error))
     oracle = GitOracle(args.git_dir, runner=git)
     try:
-        check_text({'org': args.org, 'repo': args.repo, 'target_branch': args.target_branch},
-                   'the command line configuration')
+        for option, value in (('--org', args.org), ('--repo', args.repo), ('--target-branch', args.target_branch)):
+            check_text(value, option)  # before Git, GitHub or the planner see the value
         if oracle.resolve('HEAD') is None:
             raise InputError('%s is not a worktree of a Git clone' % args.git_dir.name)
         if args.live:

@@ -1,5 +1,7 @@
 import copy
+import itertools
 import json
+import os
 import unittest
 
 from projects_sync import LEDGER_SCHEMA
@@ -1011,53 +1013,89 @@ class R202PublicationPayloadTests(unittest.TestCase):
                 self.assertEqual(plan['summary']['executable_operations'], 0)
 
 
-class R301ObservedPublicationContextTests(unittest.TestCase):
-    """A full publication payload must match the existing Issue's normative context."""
+class R301IssueContextTests(unittest.TestCase):
+    """R3-01: on an Issue that already exists, a confirmed payload authorizes a write only if it describes that
+    Issue as it is now. An older confirmation never carries over to a new body or a new title."""
 
-    def test_a_new_scope_confirmation_never_reuses_an_old_body_publication(self):
-        new_body = f.issue_body('CL-16', extra='\n\nEscopo novo confirmado.')
-        scope = f.confirmation('mudanca_de_escopo', sha256=sha256_text(new_body))
-        old_entry = f.entry('CL-16', status='Precisa de você')
-        new_entry = f.entry('CL-16', body=new_body, status='Precisa de você')
-        for linked in (True, False):
-            with self.subTest(linked=linked):
-                snapshot, _, writer_state = f.in_sync()
-                snapshot['issues'][0]['body'] = new_body
+    BODIES = {'A': f.issue_body('CL-16'), 'B': f.issue_body('CL-16', extra='\n\nEscopo revisto pelo owner.')}
+    TITLES = {'A': '[CL-16] Tarefa sintética', 'B': '[CL-16] Título revisto pelo owner'}
+
+    def writes(self, plan):
+        return [o for o in plan['operations'] if o['op'] in ('add_to_project', 'set_field')]
+
+    def check_writes(self, writes, linked, matches, confirmed):
+        self.assertEqual(len(writes), 1 if linked else 5)
+        blocked = sorted(name for name, ok in (('issue-matches-payload', matches),
+                                               ('owner-publication-confirmed', confirmed)) if not ok)
+        for write in writes:
+            self.assertIn('issue-matches-payload', write['requires'])
+            self.assertEqual((write['blocked_by'], write['executable']), (blocked, not blocked))
+
+    def test_the_reviewed_counterexample_is_blocked_by_the_issue_context(self):
+        # The writer recorded body A, the Issue now has body B, the scope change to B is confirmed, and the
+        # only publication confirmation is still the payload of body A with the new Status.
+        snapshot, _, writer_state = f.in_sync()
+        snapshot['issues'][0]['body'] = self.BODIES['B']
+        old = f.entry('CL-16', status='Precisa de você')
+        scope = f.confirmation('mudanca_de_escopo', sha256=sha256_text(self.BODIES['B']))
+        plan = plan_for(snapshot, [old], writer_state, f.ledger(f.published(old, confirmations=[scope])))
+        self.assertEqual(plan['conflicts'], [])
+        self.assertIn('scope_change_confirmed', kinds(plan['signals']))
+        self.assertEqual([(o['field'], o['executable'], o['blocked_by']) for o in ops(plan, 'set_field')],
+                         [('Status', False, ['issue-matches-payload'])])
+
+    def test_every_combination_of_observed_body_draft_and_confirmation(self):
+        for observed, wanted, confirmed, scope, linked in itertools.product('AB', 'AB', 'AB', (False, True),
+                                                                            (True, False)):
+            with self.subTest(observed=observed, wanted=wanted, confirmed=confirmed, scope=scope, linked=linked):
+                snapshot, _, writer_state = f.in_sync()  # the writer recorded body A
+                snapshot['issues'][0]['body'] = self.BODIES[observed]
                 if not linked:
                     snapshot['items'] = []
-                old_ledger = f.ledger(f.published(old_entry, confirmations=[scope]))
-                plan = plan_for(snapshot, [old_entry], writer_state, old_ledger)
-                protected = [op for op in plan['operations'] if op['op'] in ('add_to_project', 'set_field')]
-                self.assertTrue(protected)
-                self.assertEqual(plan['conflicts'], [])
-                self.assertIn('scope_change_confirmed', kinds(plan['signals']))
-                self.assertTrue(all(not op['executable'] and 'owner-publication-confirmed' in op['blocked_by']
-                                    for op in protected))
-                current_ledger = f.ledger(f.published(new_entry, confirmations=[scope]))
-                current = plan_for(snapshot, [new_entry], writer_state, current_ledger)
-                writes = [op for op in current['operations'] if op['op'] in ('add_to_project', 'set_field')]
-                self.assertEqual(len(writes), 1 if linked else 5)
-                self.assertTrue(all(op['executable'] for op in writes))
+                entry = f.entry('CL-16', body=self.BODIES[wanted], status='Precisa de você')
+                scope_sha256 = sha256_text(self.BODIES[observed])
+                scopes = [f.confirmation('mudanca_de_escopo', sha256=scope_sha256)] if scope else []
+                payload = f.entry('CL-16', body=self.BODIES[confirmed], status='Precisa de você')
+                plan = plan_for(snapshot, [entry], writer_state, f.ledger(f.published(payload, confirmations=scopes)))
+                if observed == 'B' and not scope:
+                    self.assertEqual(self.writes(plan), [])
+                    self.assertIn('scope_change_without_owner_decision', kinds(plan['conflicts']))
+                    continue
+                self.check_writes(self.writes(plan), linked, observed == wanted, confirmed == wanted)
 
-    def test_the_observed_title_must_match_the_confirmed_payload(self):
-        old_entry = f.entry('CL-16', status='Precisa de você')
-        title = '[CL-16] Título atual confirmado'
-        current_entry = dict(old_entry, title=title)
-        for linked in (True, False):
-            with self.subTest(linked=linked):
+    def test_every_combination_of_observed_title_draft_and_confirmation(self):
+        for observed, wanted, confirmed, linked in itertools.product('AB', 'AB', 'AB', (True, False)):
+            with self.subTest(observed=observed, wanted=wanted, confirmed=confirmed, linked=linked):
                 snapshot, _, writer_state = f.in_sync()
-                snapshot['issues'][0]['title'] = title
+                snapshot['issues'][0]['title'] = self.TITLES[observed]
                 if not linked:
                     snapshot['items'] = []
-                plan = plan_for(snapshot, [old_entry], writer_state, f.ledger(f.published(old_entry)))
-                writes = [op for op in plan['operations'] if op['op'] in ('add_to_project', 'set_field')]
-                self.assertTrue(writes)
-                self.assertTrue(all(not op['executable'] and 'owner-publication-confirmed' in op['blocked_by']
-                                    for op in writes))
-                current = plan_for(snapshot, [current_entry], writer_state, f.ledger(f.published(current_entry)))
-                writes = [op for op in current['operations'] if op['op'] in ('add_to_project', 'set_field')]
-                self.assertEqual(len(writes), 1 if linked else 5)
-                self.assertTrue(all(op['executable'] for op in writes))
+                entry = dict(f.entry('CL-16', status='Precisa de você'), title=self.TITLES[wanted])
+                payload = dict(f.entry('CL-16', status='Precisa de você'), title=self.TITLES[confirmed])
+                plan = plan_for(snapshot, [entry], writer_state, f.ledger(f.published(payload)))
+                self.check_writes(self.writes(plan), linked, observed == wanted, confirmed == wanted)
+
+    def test_a_creation_has_no_existing_issue_to_compare(self):
+        entry = f.entry('CL-16')
+        plan = plan_for(f.github(), [entry], ledger=f.ledger(f.published(entry)))
+        self.assertEqual(len(plan['operations']), 6)
+        self.assertTrue(all(o['executable'] and 'issue-matches-payload' not in o['requires']
+                            for o in plan['operations']))
+
+
+class R302PlannerConfigurationTests(unittest.TestCase):
+    """R3-02: the planner refuses configuration text that is not valid Unicode as an input error."""
+
+    INVALID = os.fsdecode(b'bad-\xed\xa0\x80')  # bytes a POSIX argv may carry, not UTF-8
+
+    def test_invalid_configuration_text_is_an_input_error(self):
+        invalid = self.INVALID
+        for name, value in (('org', invalid), ('repo', invalid), ('target_branch', invalid), ('allowlist', (invalid,))):
+            with self.subTest(name):
+                with self.assertRaises(InputError) as raised:
+                    build_plan(f.github(), GIT, **{name: value})
+                self.assertIn('not valid Unicode text', str(raised.exception))
+                self.assertNotIn('bad-', str(raised.exception))
 
 
 class R203ProtocolFingerprintTests(unittest.TestCase):

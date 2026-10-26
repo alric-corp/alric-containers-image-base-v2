@@ -248,13 +248,14 @@ Nessas linhas, o texto em forma de credencial é mascarado. As demais linhas vir
 | `record_mapping` | `github-live`, `github-complete` | registrar o Issue de uma criação indeterminada que apareceu com o SHA-256 de corpo aprovado; só estado local |
 | `reconcile_issue` | `github-live` | ler de novo antes de decidir; nunca criar às cegas |
 | `create_issue` | as cinco precondições e `owner-publication-confirmed` | criar o Issue de um rascunho aprovado (`body_file`, `body_sha256`, `publication_sha256`) |
-| `add_to_project` | idem | vincular o Issue ao Project |
-| `set_field` | idem; para Status, também `ledger-status-confirmed` | gravar um campo, com `expected_current`, `field_id` e `option_id` |
+| `add_to_project` | idem; num Issue que já existe, também `issue-matches-payload` | vincular o Issue ao Project |
+| `set_field` | idem; num Issue que já existe, também `issue-matches-payload`; para Status, também `ledger-status-confirmed` | gravar um campo, com `expected_current`, `field_id` e `option_id` |
 | `notify_conductor` | `github-live`, `github-complete` | avisar o Conductor de uma mensagem nova e válida |
 
 Autorizações por tarefa:
 
-- `owner-publication-confirmed`: a entrada confiável do Ledger tem uma confirmação `publicacao` com o digest exato do payload de publicação da entrada (§5.2). Num Issue que já existe, o título e o corpo observados também precisam ser os do payload. Uma `mudanca_de_escopo` confirmada resolve o conflito de escopo, mas não estende ao corpo novo a confirmação de um payload anterior.
+- `owner-publication-confirmed`: a entrada confiável do Ledger tem uma confirmação `publicacao` com o digest exato do payload de publicação da entrada (§5.2).
+- `issue-matches-payload`: num Issue que já existe, o título e o corpo observados são os do payload da entrada. Uma `mudanca_de_escopo` confirmada resolve o conflito de escopo, mas não estende a confirmação de um payload anterior ao corpo novo: o manifesto e a confirmação `publicacao` precisam descrever o Issue como ele está.
 - `ledger-status-confirmed`: o `codigo_status` da entrada confiável equivale ao Status que seria gravado. Concluído, além disso, exige o aceite confirmado (`acceptance` `ACCEPTED`); sem ele, `status_without_acceptance`.
 
 Uma operação que falha numa autorização continua no plano, com `executable: false`, como pendência; uma entrada sem aprovação nem chega a operação. Por decisão do owner, um conflito, no corpo ou em qualquer campo, suspende todas as escritas protegidas da tarefa até a reconciliação: nenhum `add_to_project` ou `set_field` é planejado para ela. Uma leitura parcial marca o plano como `partial`: só `reconcile_issue` fica executável, nenhuma criação é planejada e a ausência vira `reconcile_issue`. O planejador não tem operação de fechar, apagar, mergear, publicar ou operar AWS.
@@ -311,7 +312,7 @@ A mesma premissa, de que não há processo concorrente hostil, vale para o diret
 | 0 | plano escrito a partir de entradas completas |
 | 2 | erro de uso, inclusive destino de saída recusado e argumento com caractere NUL |
 | 3 | plano escrito a partir de uma leitura parcial |
-| 4 | entrada fora do formato, inclusive caminho de rascunho com NUL, `--org`, `--repo` ou `--target-branch` que não é texto Unicode válido, arquivo ausente, diretório que não é um clone Git ou revisão insegura |
+| 4 | entrada fora do formato, inclusive caminho de rascunho com NUL, `--org`, `--repo` ou `--target-branch` que não é texto Unicode válido (o diagnóstico cita a opção, nunca o valor), arquivo ausente, diretório que não é um clone Git ou revisão insegura |
 
 O `-B` evita `__pycache__` na árvore. A ferramenta não lê variáveis de ambiente, e as mensagens de erro são mascaradas e não repetem valores. O parser de argumentos não imprime nada por conta própria: o diagnóstico sai pela própria ferramenta, sem os valores digitados (`'…'` no lugar deles) e sem a lista de argumentos desconhecidos. Um erro de leitura de arquivo (ausente, sem permissão) cita o caminho informado, também mascarado. Isso vale para a saída da ferramenta; o histórico do shell e a lista de processos do sistema operacional estão fora do alcance dela.
 

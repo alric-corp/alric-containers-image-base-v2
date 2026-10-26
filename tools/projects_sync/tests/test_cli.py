@@ -357,8 +357,11 @@ class R206NulPathTests(unittest.TestCase):
                 self.assertEqual(list(self.area.iterdir()), [])
 
 
-class R302LogicalConfigurationUnicodeTests(unittest.TestCase):
-    """POSIX non-UTF-8 logical arguments are controlled input errors, not tracebacks."""
+class R302CommandLineTextTests(unittest.TestCase):
+    """R3-02: --org, --repo and --target-branch that are not valid Unicode text are input errors, refused before
+    Git, GitHub or the planner see the value, without a traceback and without repeating it."""
+
+    INVALID = os.fsdecode(b'bad-\xed\xa0\x80')  # bytes a POSIX argv may carry, not UTF-8
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -368,36 +371,36 @@ class R302LogicalConfigurationUnicodeTests(unittest.TestCase):
         self.snapshot.write_text(dump_json(normalize_github(f.github())), encoding='utf-8')
         self.area = self.dir / 'out'
         self.area.mkdir()
-        self.base = ['plan', '--github-snapshot', str(self.snapshot), '--git-dir', str(self.dir),
-                     '--output-dir', str(self.area), '--out', 'plan.json']
-        self.invalid = os.fsdecode(b'bad-\xed\xa0\x80')
 
-    def test_invalid_logical_text_is_an_input_error_before_planning(self):
+    def arguments(self, *extra, live=False):
+        source = ['--live'] if live else ['--github-snapshot', str(self.snapshot)]
+        return ['plan', *source, '--git-dir', str(self.dir), '--output-dir', str(self.area), '--out', 'plan.json',
+                *extra]
+
+    def test_each_option_is_an_input_error_named_without_its_value(self):
         for option in ('--org', '--repo', '--target-branch'):
-            with self.subTest(option=option):
-                out, err = io.StringIO(), io.StringIO()
-                git = f.fake_git_runner(set())
-                code = main(self.base + [option, self.invalid], git=git, stdout=out, stderr=err)
-                self.assertEqual((code, out.getvalue()), (4, ''))
-                self.assertIn('not valid Unicode text', err.getvalue())
-                self.assertNotIn(self.invalid, err.getvalue())
-                self.assertEqual(git.calls, [])
-                self.assertEqual(list(self.area.iterdir()), [])
+            for live in (False, True):
+                with self.subTest(option=option, live=live):
+                    out, err, git, gh = io.StringIO(), io.StringIO(), f.fake_git_runner(set()), f.FakeGh()
+                    code = main(self.arguments(option, self.INVALID, live=live), gh=gh, git=git, stdout=out,
+                                stderr=err)
+                    self.assertEqual((code, out.getvalue()), (4, ''))
+                    self.assertEqual(err.getvalue(), 'projects_sync: %s: a string is not valid Unicode text\n' % option)
+                    self.assertEqual((git.calls, gh.calls), ([], []))
+                    self.assertEqual(list(self.area.iterdir()), [])
 
-    def test_posix_argument_bytes_are_controlled_in_a_real_process(self):
-        wrapper = ('import sys;sys.path.insert(0,sys.argv[1]);'
-                   'from projects_sync.__main__ import main;'
-                   'from projects_sync.tests import fixtures as f;'
-                   'raise SystemExit(main(sys.argv[2:],git=f.fake_git_runner(set())))')
+    def test_posix_bytes_in_a_real_process_end_without_a_traceback(self):
+        wrapper = ('import sys; sys.path.insert(0, sys.argv[1]); from projects_sync.__main__ import main; '
+                   'from projects_sync.tests import fixtures as f; '
+                   'raise SystemExit(main(sys.argv[2:], git=f.fake_git_runner(set())))')
         tools = str(pathlib.Path(__file__).resolve().parents[2])
         for option in ('--org', '--repo', '--target-branch'):
-            with self.subTest(option=option):
-                result = subprocess.run([sys.executable, '-I', '-B', '-c', wrapper, tools,
-                                         *self.base, option, self.invalid], capture_output=True, text=True)
-                self.assertEqual((result.returncode, result.stdout), (4, ''))
-                self.assertIn('not valid Unicode text', result.stderr)
-                self.assertNotIn('Traceback', result.stderr)
-                self.assertNotIn('UnicodeEncodeError', result.stderr)
+            with self.subTest(option):
+                done = subprocess.run([sys.executable, '-I', '-B', '-c', wrapper, tools,
+                                       *self.arguments(option, self.INVALID)], capture_output=True)
+                self.assertEqual((done.returncode, done.stdout), (4, b''))
+                self.assertEqual(done.stderr,
+                                 b'projects_sync: %s: a string is not valid Unicode text\n' % option.encode())
                 self.assertEqual(list(self.area.iterdir()), [])
 
 

@@ -20,8 +20,8 @@ import re
 from . import AUTHOR_ALLOWLIST, FIELD_VALUES, FIELDS, LEDGER_STATUS_CODES, ORG, PLAN_SCHEMA, REPO, TARGET_BRANCH
 from .markers import (INCREMENT_RE, TASK_ID_RE, canonical_key, check_issue_sections, parse_issue_marker,
                       parse_message, validate_message)
-from .sources import (SHA_TEXT_FIELDS, SOURCES, check_ledger, check_manifest, check_state, credential_shaped,
-                      empty_state, normalize_github, redact, sha256_text)
+from .sources import (SHA_TEXT_FIELDS, SOURCES, check_ledger, check_manifest, check_state, check_text,
+                      credential_shaped, empty_state, normalize_github, redact, sha256_text)
 
 OPERATION_ORDER = ('record_mapping', 'reconcile_issue', 'create_issue', 'add_to_project', 'set_field',
                    'notify_conductor')
@@ -48,6 +48,8 @@ def build_plan(github, git, ledger=None, manifest=None, state=None, org=ORG, rep
 
     Every input is checked first, and a malformed one raises ``InputError``.
     """
+    check_text({'org': org, 'repo': repo, 'allowlist': list(allowlist), 'target_branch': target_branch},
+               'the planner configuration')
     return _Planner(normalize_github(github), git, None if ledger is None else check_ledger(ledger),
                     check_manifest(manifest), check_state(empty_state() if state is None else state), org, repo,
                     tuple(allowlist), target_branch).run()
@@ -525,18 +527,22 @@ class _Planner:
             return None
         return publication_digest(publication_payload(self.org, self.repo, project['id'], entry))
 
-    def _authorizations(self, entry, issue=None):
+    def _authorizations(self, entry):
         """The owner must confirm, in a trusted Ledger entry, the digest of this exact payload: the draft, the
-        title and the four field values. For an existing Issue, the observed title and body must also match:
-        a separate scope confirmation does not authorize publication against a different context."""
+        title and the four field values. A confirmation never covers a payload that differs in any of them."""
         view, digest = self._trusted_view(entry['task']), self._digest(entry)
         confirmed = bool(view) and digest is not None and any(
             confirmation['tipo'] == 'publicacao' and confirmation.get('sha256') == digest
             for confirmation in view['confirmations'])
-        if issue is not None:
-            confirmed = confirmed and issue['body_sha256'] == entry['declared_sha256'] \
-                and issue['title_sha256'] == sha256_text(entry['title'])
         return {'owner-publication-confirmed': confirmed}
+
+    def _issue_authorizations(self, entry, issue):
+        """Authorizations for a write on an Issue that already exists: the confirmed payload must also describe
+        that Issue as it is now, with its title and its body. A confirmation of another normative context, such
+        as the body before a confirmed scope change, never carries over to it."""
+        matches = (issue['title_sha256'] == sha256_text(entry['title'])
+                   and issue['body_sha256'] == entry['declared_sha256'])
+        return dict(self._authorizations(entry), **{'issue-matches-payload': matches})
 
     def _set_field(self, key, entry, field, current, checks, **extra):
         value = entry[_FIELD_NAMES[field]]
@@ -645,7 +651,7 @@ class _Planner:
                 self.signals.append({'kind': 'awaiting_update_approval', 'key': key, 'fields': ['Project item'],
                                      'detail': 'the Issue is not in the Project and the entry has no owner approval'})
             elif not self._fields_missing(key, entry):
-                checks = self._authorizations(entry, issue)
+                checks = self._issue_authorizations(entry, issue)
                 self._operation('add_to_project', key, checks, issue=issue['number'], issue_id=issue['id'],
                                 reason='the Issue is not in the Project')
                 for field, _ in FIELDS:
@@ -679,7 +685,7 @@ class _Planner:
             return
         if self._fields_missing(key, entry):
             return
-        checks = self._authorizations(entry, issue)
+        checks = self._issue_authorizations(entry, issue)
         for field in pending:
             self._set_field(key, entry, field, item['fields'].get(field), checks, item=item['id'])
 
