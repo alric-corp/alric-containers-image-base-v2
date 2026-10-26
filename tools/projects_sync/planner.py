@@ -525,13 +525,17 @@ class _Planner:
             return None
         return publication_digest(publication_payload(self.org, self.repo, project['id'], entry))
 
-    def _authorizations(self, entry):
+    def _authorizations(self, entry, issue=None):
         """The owner must confirm, in a trusted Ledger entry, the digest of this exact payload: the draft, the
-        title and the four field values. A confirmation never covers a payload that differs in any of them."""
+        title and the four field values. For an existing Issue, the observed title and body must also match:
+        a separate scope confirmation does not authorize publication against a different context."""
         view, digest = self._trusted_view(entry['task']), self._digest(entry)
         confirmed = bool(view) and digest is not None and any(
             confirmation['tipo'] == 'publicacao' and confirmation.get('sha256') == digest
             for confirmation in view['confirmations'])
+        if issue is not None:
+            confirmed = confirmed and issue['body_sha256'] == entry['declared_sha256'] \
+                and issue['title_sha256'] == sha256_text(entry['title'])
         return {'owner-publication-confirmed': confirmed}
 
     def _set_field(self, key, entry, field, current, checks, **extra):
@@ -641,7 +645,7 @@ class _Planner:
                 self.signals.append({'kind': 'awaiting_update_approval', 'key': key, 'fields': ['Project item'],
                                      'detail': 'the Issue is not in the Project and the entry has no owner approval'})
             elif not self._fields_missing(key, entry):
-                checks = self._authorizations(entry)
+                checks = self._authorizations(entry, issue)
                 self._operation('add_to_project', key, checks, issue=issue['number'], issue_id=issue['id'],
                                 reason='the Issue is not in the Project')
                 for field, _ in FIELDS:
@@ -675,7 +679,7 @@ class _Planner:
             return
         if self._fields_missing(key, entry):
             return
-        checks = self._authorizations(entry)
+        checks = self._authorizations(entry, issue)
         for field in pending:
             self._set_field(key, entry, field, item['fields'].get(field), checks, item=item['id'])
 

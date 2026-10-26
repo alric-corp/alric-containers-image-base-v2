@@ -20,8 +20,8 @@ import tempfile
 
 from . import ORG, PROJECT_NUMBER, REPO, TARGET_BRANCH, __version__
 from .planner import build_plan
-from .sources import (GitOracle, InputError, SourceError, dump_json, fetch_github, gh_runner, load_github_snapshot,
-                      load_ledger, load_publication_manifest, load_state, redact)
+from .sources import (GitOracle, InputError, SourceError, check_text, dump_json, fetch_github, gh_runner,
+                      load_github_snapshot, load_ledger, load_publication_manifest, load_state, redact)
 
 _PIN_RE = re.compile(r'[0-9a-f]{64}')
 _QUOTED_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
@@ -198,6 +198,8 @@ def main(argv=None, gh=None, git=None, stdout=None, stderr=None):
         return _usage(stderr, str(error))
     oracle = GitOracle(args.git_dir, runner=git)
     try:
+        check_text({'org': args.org, 'repo': args.repo, 'target_branch': args.target_branch},
+                   'the command line configuration')
         if oracle.resolve('HEAD') is None:
             raise InputError('%s is not a worktree of a Git clone' % args.git_dir.name)
         if args.live:

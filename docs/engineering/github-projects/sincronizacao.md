@@ -254,7 +254,7 @@ Nessas linhas, o texto em forma de credencial é mascarado. As demais linhas vir
 
 Autorizações por tarefa:
 
-- `owner-publication-confirmed`: a entrada confiável do Ledger tem uma confirmação `publicacao` com o digest exato do payload de publicação da entrada (§5.2).
+- `owner-publication-confirmed`: a entrada confiável do Ledger tem uma confirmação `publicacao` com o digest exato do payload de publicação da entrada (§5.2). Num Issue que já existe, o título e o corpo observados também precisam ser os do payload. Uma `mudanca_de_escopo` confirmada resolve o conflito de escopo, mas não estende ao corpo novo a confirmação de um payload anterior.
 - `ledger-status-confirmed`: o `codigo_status` da entrada confiável equivale ao Status que seria gravado. Concluído, além disso, exige o aceite confirmado (`acceptance` `ACCEPTED`); sem ele, `status_without_acceptance`.
 
 Uma operação que falha numa autorização continua no plano, com `executable: false`, como pendência; uma entrada sem aprovação nem chega a operação. Por decisão do owner, um conflito, no corpo ou em qualquer campo, suspende todas as escritas protegidas da tarefa até a reconciliação: nenhum `add_to_project` ou `set_field` é planejado para ela. Uma leitura parcial marca o plano como `partial`: só `reconcile_issue` fica executável, nenhuma criação é planejada e a ausência vira `reconcile_issue`. O planejador não tem operação de fechar, apagar, mergear, publicar ou operar AWS.
@@ -311,7 +311,7 @@ A mesma premissa, de que não há processo concorrente hostil, vale para o diret
 | 0 | plano escrito a partir de entradas completas |
 | 2 | erro de uso, inclusive destino de saída recusado e argumento com caractere NUL |
 | 3 | plano escrito a partir de uma leitura parcial |
-| 4 | entrada fora do formato, inclusive caminho de rascunho com NUL, arquivo ausente, diretório que não é um clone Git ou revisão insegura |
+| 4 | entrada fora do formato, inclusive caminho de rascunho com NUL, `--org`, `--repo` ou `--target-branch` que não é texto Unicode válido, arquivo ausente, diretório que não é um clone Git ou revisão insegura |
 
 O `-B` evita `__pycache__` na árvore. A ferramenta não lê variáveis de ambiente, e as mensagens de erro são mascaradas e não repetem valores. O parser de argumentos não imprime nada por conta própria: o diagnóstico sai pela própria ferramenta, sem os valores digitados (`'…'` no lugar deles) e sem a lista de argumentos desconhecidos. Um erro de leitura de arquivo (ausente, sem permissão) cita o caminho informado, também mascarado. Isso vale para a saída da ferramenta; o histórico do shell e a lista de processos do sistema operacional estão fora do alcance dela.
 

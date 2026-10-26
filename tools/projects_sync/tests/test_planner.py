@@ -1011,6 +1011,55 @@ class R202PublicationPayloadTests(unittest.TestCase):
                 self.assertEqual(plan['summary']['executable_operations'], 0)
 
 
+class R301ObservedPublicationContextTests(unittest.TestCase):
+    """A full publication payload must match the existing Issue's normative context."""
+
+    def test_a_new_scope_confirmation_never_reuses_an_old_body_publication(self):
+        new_body = f.issue_body('CL-16', extra='\n\nEscopo novo confirmado.')
+        scope = f.confirmation('mudanca_de_escopo', sha256=sha256_text(new_body))
+        old_entry = f.entry('CL-16', status='Precisa de você')
+        new_entry = f.entry('CL-16', body=new_body, status='Precisa de você')
+        for linked in (True, False):
+            with self.subTest(linked=linked):
+                snapshot, _, writer_state = f.in_sync()
+                snapshot['issues'][0]['body'] = new_body
+                if not linked:
+                    snapshot['items'] = []
+                old_ledger = f.ledger(f.published(old_entry, confirmations=[scope]))
+                plan = plan_for(snapshot, [old_entry], writer_state, old_ledger)
+                protected = [op for op in plan['operations'] if op['op'] in ('add_to_project', 'set_field')]
+                self.assertTrue(protected)
+                self.assertEqual(plan['conflicts'], [])
+                self.assertIn('scope_change_confirmed', kinds(plan['signals']))
+                self.assertTrue(all(not op['executable'] and 'owner-publication-confirmed' in op['blocked_by']
+                                    for op in protected))
+                current_ledger = f.ledger(f.published(new_entry, confirmations=[scope]))
+                current = plan_for(snapshot, [new_entry], writer_state, current_ledger)
+                writes = [op for op in current['operations'] if op['op'] in ('add_to_project', 'set_field')]
+                self.assertEqual(len(writes), 1 if linked else 5)
+                self.assertTrue(all(op['executable'] for op in writes))
+
+    def test_the_observed_title_must_match_the_confirmed_payload(self):
+        old_entry = f.entry('CL-16', status='Precisa de você')
+        title = '[CL-16] Título atual confirmado'
+        current_entry = dict(old_entry, title=title)
+        for linked in (True, False):
+            with self.subTest(linked=linked):
+                snapshot, _, writer_state = f.in_sync()
+                snapshot['issues'][0]['title'] = title
+                if not linked:
+                    snapshot['items'] = []
+                plan = plan_for(snapshot, [old_entry], writer_state, f.ledger(f.published(old_entry)))
+                writes = [op for op in plan['operations'] if op['op'] in ('add_to_project', 'set_field')]
+                self.assertTrue(writes)
+                self.assertTrue(all(not op['executable'] and 'owner-publication-confirmed' in op['blocked_by']
+                                    for op in writes))
+                current = plan_for(snapshot, [current_entry], writer_state, f.ledger(f.published(current_entry)))
+                writes = [op for op in current['operations'] if op['op'] in ('add_to_project', 'set_field')]
+                self.assertEqual(len(writes), 1 if linked else 5)
+                self.assertTrue(all(op['executable'] for op in writes))
+
+
 class R203ProtocolFingerprintTests(unittest.TestCase):
     """R2-03: the fingerprint covers the protocol view that the planner actually reads."""
 
