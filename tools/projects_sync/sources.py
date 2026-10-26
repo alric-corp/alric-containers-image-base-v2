@@ -11,8 +11,9 @@ outside the standard library. The Git clone is asked only ``cat-file``,
 
 Text from GitHub is untrusted. ``normalize_github`` keeps only the lines the
 protocol reads, masks credential-shaped text in them and keeps the SHA-256 of
-the original, so plans and saved snapshots carry no free text, and a plan made
-from a saved snapshot is the plan made from the live read.
+the original, so plans and saved snapshots carry no free text. Replaying a
+saved snapshot always gives the same plan, but only a live read makes an
+operation executable.
 """
 
 import datetime

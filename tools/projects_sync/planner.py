@@ -48,11 +48,12 @@ def build_plan(github, git, ledger=None, manifest=None, state=None, org=ORG, rep
 
     Every input is checked first, and a malformed one raises ``InputError``.
     """
+    allowlist = tuple(allowlist)  # read once, so the check and the planner see the same authors
     check_text({'org': org, 'repo': repo, 'allowlist': list(allowlist), 'target_branch': target_branch},
                'the planner configuration')
     return _Planner(normalize_github(github), git, None if ledger is None else check_ledger(ledger),
                     check_manifest(manifest), check_state(empty_state() if state is None else state), org, repo,
-                    tuple(allowlist), target_branch).run()
+                    allowlist, target_branch).run()
 
 
 def publication_payload(org, repo, project_id, entry):

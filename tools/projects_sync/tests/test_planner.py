@@ -1098,6 +1098,41 @@ class R302PlannerConfigurationTests(unittest.TestCase):
                 self.assertNotIn('bad-', str(raised.exception))
 
 
+class N1AllowlistTests(unittest.TestCase):
+    """N1: build_plan reads the author allowlist once, so an iterator or a generator of the authors is checked
+    and planned like a tuple of them."""
+
+    def plan_with(self, allowlist):
+        # A mapped Issue in sync, an entry that asks for a new Status and the confirmation of that payload.
+        snapshot, _, writer_state = f.in_sync()
+        entry = f.entry('CL-16', status='Precisa de você')
+        return build_plan(snapshot, GIT, ledger=f.ledger(f.published(entry)), manifest=[entry], state=writer_state,
+                          allowlist=allowlist)
+
+    def ignored_and_conflicts(self, plan):
+        return [entry['reason'] for entry in plan['ignored']], kinds(plan['conflicts'])
+
+    def test_an_iterator_or_a_generator_of_authors_plans_like_a_tuple(self):
+        expected = self.plan_with((f.OWNER,))
+        self.assertEqual(self.ignored_and_conflicts(expected), ([], []))
+        self.assertEqual([(o['field'], o['executable']) for o in ops(expected, 'set_field')], [('Status', True)])
+        for name, allowlist in (('iterator', iter([f.OWNER])), ('generator', (author for author in [f.OWNER]))):
+            with self.subTest(name):
+                plan = self.plan_with(allowlist)
+                # no false author_not_allowlisted, and so no false mapping_mismatch
+                self.assertEqual(self.ignored_and_conflicts(plan), ([], []))
+                self.assertEqual(plan, expected)
+
+    def test_an_iterator_or_a_generator_of_authors_is_checked_like_a_tuple(self):
+        invalid = R302PlannerConfigurationTests.INVALID
+        for name, allowlist in (('iterator', iter([f.OWNER, invalid])),
+                                ('generator', (author for author in [f.OWNER, invalid]))):
+            with self.subTest(name):
+                with self.assertRaises(InputError) as raised:
+                    build_plan(f.github(), GIT, allowlist=allowlist)
+                self.assertIn('not valid Unicode text', str(raised.exception))
+
+
 class R203ProtocolFingerprintTests(unittest.TestCase):
     """R2-03: the fingerprint covers the protocol view that the planner actually reads."""
 
