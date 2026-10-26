@@ -158,9 +158,15 @@ class RealBackend(ConformanceBackend):
     the module imports no SDK. The owner authorises phase 1 separately; only then
     is a real implementation wired in, on the test branch cut from develop.
 
-    Mapping, for the phase-1 author (all on dedicated ``ecr-conformance-*``
-    repositories in us-east-1, created and torn down by the harness):
+    Mapping, for the phase-1 author. Every call is on dedicated test repositories
+    in us-east-1 that the harness CREATES and TEARS DOWN itself; the repository
+    prefix and the evidence location come from the owner's authorisation by
+    configuration, never from a versioned file. Each :class:`ConformanceBackend`
+    method maps to one IAM action:
 
+    * ``create_repository`` -> ``ecr:CreateRepository`` (the harness creates each
+      test repository with its mutability/exclusion-filter arrangement, standing in
+      for the arrangement the model backend does in memory)
     * ``describe_repositories`` -> ``ecr:DescribeRepositories``
     * ``describe_images``       -> ``ecr:DescribeImages``
     * ``batch_get_image``       -> ``ecr:BatchGetImage``

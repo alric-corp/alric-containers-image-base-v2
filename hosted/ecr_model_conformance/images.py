@@ -51,7 +51,7 @@ def _digest(text: str) -> str:
 def _blob(label: str) -> str:
     # A stable synthetic blob digest. Only presence-by-digest matters to the
     # model; phase 1 uploads bytes whose real digest equals this value.
-    return _digest("ecr-conformance-blob:" + label)
+    return _digest("ki11-model-conformance-blob:" + label)
 
 
 @dataclass(frozen=True)

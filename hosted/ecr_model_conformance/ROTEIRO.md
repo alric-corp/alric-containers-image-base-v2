@@ -70,11 +70,11 @@ máquina e versão de Python:
 
 | Imagem | Forma | mediaType | Digest |
 | --- | --- | --- | --- |
-| A | índice OCI sobre dois manifestos OCI (amd64, arm64), cada um com config e uma camada | `application/vnd.oci.image.index.v1+json` | `sha256:0d26a82a1d4bdbb252f16305454680da1525b0dbf505b2efa070b3142c68ee9b` |
-| B | igual a A, com outra camada (outro digest) | `application/vnd.oci.image.index.v1+json` | `sha256:33bd1a9ffa6f29d011a4a6cdae10ac75b7bb92112b87f003cb58db764fc7a4b9` |
-| S | um único manifesto de imagem OCI (o candidato que não é índice) | `application/vnd.oci.image.manifest.v1+json` | `sha256:7535d1c087073a6cf3ecd41c812294a92c3b5c09b01a3837d53cf3d0adb88390` |
-| L | lista de manifestos Docker sobre dois manifestos Docker V2 | `application/vnd.docker.distribution.manifest.list.v2+json` | `sha256:9343c08d47f2f9daebad24c137e4935a5bf7f0f3fa8d8e3553ddc6f8c87d1481` |
-| A-nl | os bytes de A com uma quebra de linha final (texto e digest distintos) | `application/vnd.oci.image.index.v1+json` | `sha256:96c79d947c13c8eec4107ab651b20bc00f2f4e8ac2276f4433de0afcf320225c` |
+| A | índice OCI sobre dois manifestos OCI (amd64, arm64), cada um com config e uma camada | `application/vnd.oci.image.index.v1+json` | `sha256:4db596911f2b3f712fb187916ee72489892fd240ca0d2fcfa3d720f4681ef7b3` |
+| B | igual a A, com outra camada (outro digest) | `application/vnd.oci.image.index.v1+json` | `sha256:4a2cedf9b9bd1d5cdbb10866674380105feab7a4900a5c8af6adcaa79c1f05bb` |
+| S | um único manifesto de imagem OCI (o candidato que não é índice) | `application/vnd.oci.image.manifest.v1+json` | `sha256:d794e596fdc2bf4a4a409c84d9a276f575c86969e7340bbb529486e3969da08a` |
+| L | lista de manifestos Docker sobre dois manifestos Docker V2 | `application/vnd.docker.distribution.manifest.list.v2+json` | `sha256:2be7712f93937fd03dde6fb19071bfd735a5d0e6d60565cde30f140c5160c840` |
+| A-nl | os bytes de A com uma quebra de linha final (texto e digest distintos) | `application/vnd.oci.image.index.v1+json` | `sha256:2cbe424a04fb7f6fe15bde0099004f10011758de6b11deb58caee2a4c0e294c3` |
 
 Na fase 0 o blob é só presença por digest (o modelo não guarda bytes). Na fase 1
 o harness envia bytes reais cujos digests são exatamente estes.
@@ -210,36 +210,38 @@ O backend real traduz cada operação do catálogo numa ação do ECR, assinada 
 SigV4, uma requisição por chamada (`Config(retries={'total_max_attempts': 1})`),
 sempre com `registryId` explícito:
 
-| Operação do catálogo | Ação IAM do ECR |
-| --- | --- |
-| `describe_repositories` | `ecr:DescribeRepositories` |
-| `describe_images` | `ecr:DescribeImages` |
-| `batch_get_image` | `ecr:BatchGetImage` |
-| `put_image` | `ecr:PutImage` |
-| envio dos blobs das imagens de teste | `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload` |
-| confirmar blobs | `ecr:BatchCheckLayerAvailability` |
-| `list_image_referrers` | `ecr:ListImageReferrers` |
-| limpeza das imagens | `ecr:BatchDeleteImage` |
-| limpeza dos repositórios | `ecr:DeleteRepository` |
+| Operação do catálogo (método de `ConformanceBackend`) | Ponto no código | Ação IAM do ECR |
+| --- | --- | --- |
+| `create_repository` | `backend.ConformanceBackend.create_repository`; no modelo em `model_backend.ModelBackend.create_repository`; chamado pelos cenários via `scenarios._mk` e nos cenários de arranjo `SC-M05`/`SC-M06` | `ecr:CreateRepository` |
+| `describe_repositories` | `...describe_repositories` | `ecr:DescribeRepositories` |
+| `describe_images` | `...describe_images` | `ecr:DescribeImages` |
+| `batch_get_image` | `...batch_get_image` | `ecr:BatchGetImage` |
+| `put_image` | `...put_image` | `ecr:PutImage` |
+| envio dos blobs das imagens de teste (`seed_blobs` na fase 1) | `...seed_blobs` | `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload` |
+| confirmar blobs | `...batch_check_layer_availability` | `ecr:BatchCheckLayerAvailability` |
+| `list_image_referrers` | `...list_image_referrers` | `ecr:ListImageReferrers` |
+| `batch_check_layer_availability` | `...batch_check_layer_availability` | `ecr:BatchCheckLayerAvailability` |
+| limpeza das imagens | teardown do harness | `ecr:BatchDeleteImage` |
+| limpeza dos repositórios | teardown do harness | `ecr:DeleteRepository` |
 
-O arranjo de teste que o modelo faz localmente (`create_repository`, `seed_blobs`,
-`set_image_status`, `grant_account`, `fail`/`fail_item`) **não** tem equivalente de
-API para tudo: na fase 1, criar repositório é IaC/`CreateRepository`; semear blob é
-o envio de camadas acima; mudar status (`ARCHIVED`/`ACTIVATING`) depende de
-`ecr:UpdateImageStorageClass`, que **só** com autorização específica do owner (o
-caso do arquivamento, correspondente ao K-15 da CL-13 §11.3); as faltas
-determinísticas (`fail`) **não existem** contra o ECR real — os cenários de falta
-(`SC-FAULT` e as respostas perdidas) ficam só no modelo e são marcados assim.
+O harness **cria e apaga** os repositórios de teste (via `create_repository` e o
+teardown), então `ecr:CreateRepository` e `ecr:DeleteRepository` entram na policy
+da role. Nem todo arranjo que o modelo faz localmente tem equivalente de API: na
+fase 1, semear blob é o envio de camadas acima; mudar status
+(`ARCHIVED`/`ACTIVATING`) depende de `ecr:UpdateImageStorageClass`, **só** com
+autorização específica do owner (o caso do arquivamento, correspondente ao K-15 da
+CL-13 §11.3); e as faltas determinísticas (`fail`/`fail_item`) **não existem**
+contra o ECR real — os cenários de falta (`SC-FAULT` e as respostas perdidas) ficam
+só no modelo e são marcados assim.
 
 ### 7.2 Recursos que a fase 1 cria
 
-- Só repositórios de teste dedicados, de prefixo a ser **fixado pelo owner na
-  autorização** (a CL-13 §11 usa a família `ecr-conformance-*` / o recurso
-  `distroless-v2-conformance`; o prefixo exato não é escrito em nenhum arquivo que
-  vá ao Git);
+- Só repositórios de teste dedicados, **criados e apagados pelo próprio harness**;
+- o **prefixo** dos repositórios de teste e o **local das evidências** (bucket)
+  vêm da **autorização do owner, por configuração** — nunca de arquivo versionado,
+  e por isso não aparecem em nenhum arquivo desta branch;
 - em `us-east-1`;
-- criados e apagados pelo próprio harness;
-- nenhuma chamada em repositórios `image-base-*`.
+- nenhuma chamada em repositórios de imagem de produção.
 
 ### 7.3 Limpeza
 
