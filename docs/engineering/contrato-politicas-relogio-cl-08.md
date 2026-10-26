@@ -66,7 +66,7 @@ As marcas `F01` a `F22` remetem à §16, que dá a fonte e o estado de verifica�
 | Relógio do sistema em UTC e relógio fixo | D-A11 |
 | Nenhum passo desta CL escreve na AWS, roda Terraform ou usa credencial | D-A12; acordo §11 |
 | Kiro Crew implementa e testa; Codex revisa a identidade; um gate (decisão C1 do owner de 2026-10-26) | D-A13; acordo §1 |
-| Ordem: uma só fila do Codex, CO-06 → CO-05 → CO-07 → CO-08 | decisão E do alinhamento, DECIDIDO em 2026-10-23 (§2.2) |
+| Ordem: uma só fila, CO-06 → CO-05 → CO-07 → CO-08; implementação do Kiro e revisão do Codex | ordem pela decisão E do alinhamento, DECIDIDA em 2026-10-23 (§2.2); implementação/revisão pela decisão C1 do owner de 2026-10-26, que substitui a atribuição da decisão E quanto a quem implementa e revisa, sem alterar a ordem |
 | A suíte da CO-05 roda com o extra `aws` instalado (`boto3==1.43.114`, `botocore==1.43.114`, `urllib3==2.8.0`) e nunca pula; o código da CO-05 não importa o SDK | decisão A do alinhamento (extra publicado pelo integrador em `pyproject.toml`; a dependência em si segue com o owner, D8j); D-A9 |
 | O soak continua: piso de 6 h em HOM e de 0 h em DEV, teto de 8760 h | modelo (`model.py:31, 90-93`); "Manter o soak", decisão do owner relatada pela preparação do Codex (`preparation.txt:51-52`), não verificada pelo integrador |
 
