@@ -1,0 +1,283 @@
+# KI-11 — Roteiro da conformidade hospedada do modelo ECR (fase 0)
+
+| Informação | Valor |
+| --- | --- |
+| Tarefa | KI-11, fase 0 (owner, 2026-10-26 05:37): conformidade hospedada do ECR, sem AWS |
+| Modelo sob teste | KI-07, `tests/reference_ecr/model.py` e as premissas `docs/engineering/modelo-referencia-ecr-premissas.md`, em `3eccc6268b086d919ba0f1acb20aa1fcde946c8b` |
+| Branch | `v2-10/kiro-ki11-ecr-model-conformance`, worktree `kiro-ki11-ecr-model-conformance`, base `3eccc62` |
+| Arquivos | só novos, em `hosted/ecr_model_conformance/` |
+| Referência | CL-13 `docs/engineering/contrato-registry-ecr-cl-13.md` em `14ac194fd59ed978b426a9e5947406fa987284ad`, §10 e §11 |
+| O que esta fase prova | que todo comportamento e toda hipótese do modelo têm cenário com resultado previsto, e que o resultado contra o **modelo** confere. Nada é provado contra o ECR hospedado |
+
+## 0. O que a fase 0 entrega, e o que a fase 1 fará
+
+A **fase 0** (esta entrega, sem AWS, sem rede): listar cada comportamento e cada
+hipótese do modelo da KI-07, transformar cada item num cenário com o resultado
+previsto, escrever o harness com o modelo como backend e rodar todos os cenários
+contra ele, em Python 3.12 e 3.15. O harness também confere a si mesmo (seção 4).
+
+A **fase 1** (só depois de autorização própria do owner): o **mesmo** catálogo de
+cenários, o **mesmo** gerador de imagens e o **mesmo** harness, agora com o
+backend real (boto3) contra o ECR em `us-east-1`, por um workflow disparado por
+push numa branch de teste cortada de `7d1a37979a6ec4fd1321f019d926b3c42caa79cb`.
+**Nesta fase 0 não há workflow, branch de teste nem credencial** — nada disso é
+preparado aqui.
+
+## 1. Taxonomia: os IDs são os do modelo
+
+Os cenários usam exatamente os rótulos que o modelo e as premissas já usam. Não há
+taxonomia própria:
+
+- **comportamentos `M-01` a `M-50`** (50), cada um com a sua origem no modelo (`D`
+  documentado, `S` simplificação, `H-xx` hipótese) e a fonte (API Reference da AWS
+  ou OCI, pelos IDs `AWS-*`/`OCI-*`/`COSIGN-*` da seção 9 das premissas);
+- **hipóteses `H-01` a `H-29`** (29), das quais **11 são alternáveis** (campos de
+  `Hypotheses`): o harness roda as duas (ou mais) leituras de cada uma;
+- `H-18` em diante foram introduzidas na própria modelagem; `H-01` a `H-17` vêm da
+  preparação do KI-07. Não renumero nada.
+
+**Referência cruzada com a CL-13 §11 (KI-10).** A KI-10 (`K-01` a `K-18`,
+`H-30` a `H-35`) é a **conformidade do adapter da CO-08**, depois do apply da
+fundação e com a role de conformidade dela — uma tarefa diferente, que continua
+como está. Onde um caso `K-xx` ou uma hipótese `H-30..H-35` cobre o **mesmo
+comportamento** contra o ECR real, o cenário o cita na coluna "Referência
+cruzada". É só citação: a KI-11 não implementa o adapter nem muda a CL-13.
+
+## 2. Arquitetura (por que o núcleo é portátil)
+
+Na fase 1 o harness roda numa branch cortada de `7d1a379`, o develop atual, que
+**não tem o modelo nem as premissas**. Por isso o núcleo é portátil: os cenários,
+os resultados previstos, o gerador determinístico de imagens e a interface de
+backend não dependem de nenhum arquivo ausente em `7d1a379`.
+
+| Arquivo | Papel | Depende do modelo? |
+| --- | --- | --- |
+| `hosted/ecr_model_conformance/backend.py` | interface `ConformanceBackend` (as seis operações + o arranjo de teste) e o esboço `RealBackend` (boto3, **nunca executado** na fase 0) | não |
+| `hosted/ecr_model_conformance/images.py` | gerador determinístico das imagens A, B, S, L, A-nl, só stdlib | não |
+| `hosted/ecr_model_conformance/scenarios.py` | o catálogo: um cenário por `M-xx` e por `H-xx`, com ID, fonte, resultado previsto e `run(backend)` | não |
+| `hosted/ecr_model_conformance/harness.py` | roda os cenários, confere a si mesmo, emite resultados e este roteiro | não (importa o modelo só ao rodar) |
+| `hosted/ecr_model_conformance/model_backend.py` | **o único** módulo que importa `tests.reference_ecr.model` | sim |
+
+Comprovado nesta fase: importar `backend`, `images` e `scenarios` não carrega
+`tests.reference_ecr` nem `boto3`; só `model_backend` o faz. O `RealBackend`
+levanta `PhaseOneNotAuthorized` em todo método e não importa SDK nenhum.
+
+## 3. As imagens de teste (determinísticas)
+
+Geradas por `images.build_images()`, com bytes fixos e digests calculados (o digest
+é o `sha256` do texto UTF-8 exato do manifesto — H-20/M-08). Mesmos bytes em toda
+máquina e versão de Python:
+
+| Imagem | Forma | mediaType | Digest |
+| --- | --- | --- | --- |
+| A | índice OCI sobre dois manifestos OCI (amd64, arm64), cada um com config e uma camada | `application/vnd.oci.image.index.v1+json` | `sha256:0d26a82a1d4bdbb252f16305454680da1525b0dbf505b2efa070b3142c68ee9b` |
+| B | igual a A, com outra camada (outro digest) | `application/vnd.oci.image.index.v1+json` | `sha256:33bd1a9ffa6f29d011a4a6cdae10ac75b7bb92112b87f003cb58db764fc7a4b9` |
+| S | um único manifesto de imagem OCI (o candidato que não é índice) | `application/vnd.oci.image.manifest.v1+json` | `sha256:7535d1c087073a6cf3ecd41c812294a92c3b5c09b01a3837d53cf3d0adb88390` |
+| L | lista de manifestos Docker sobre dois manifestos Docker V2 | `application/vnd.docker.distribution.manifest.list.v2+json` | `sha256:9343c08d47f2f9daebad24c137e4935a5bf7f0f3fa8d8e3553ddc6f8c87d1481` |
+| A-nl | os bytes de A com uma quebra de linha final (texto e digest distintos) | `application/vnd.oci.image.index.v1+json` | `sha256:96c79d947c13c8eec4107ab651b20bc00f2f4e8ac2276f4433de0afcf320225c` |
+
+Na fase 0 o blob é só presença por digest (o modelo não guarda bytes). Na fase 1
+o harness envia bytes reais cujos digests são exatamente estes.
+
+## 4. O que o harness confere sobre si mesmo
+
+Antes de rodar, `harness.self_check` **falha em alto e bom som** se:
+
+1. algum comportamento `M-01..M-50` ou hipótese `H-01..H-29` não tiver cenário;
+2. algum cenário citar fonte vazia;
+3. algum cenário citar um ID fora das faixas `M`/`H` do modelo;
+4. o conjunto de hipóteses alternáveis do catálogo divergir do conjunto real de
+   campos de `Hypotheses` do modelo (o `model_backend` fornece os nomes reais), ou
+   um campo de hipótese alternável do catálogo não existir em `Hypotheses`.
+
+A checagem (4) é o que impede o catálogo de divergir do modelo sem ser pego. Quando
+o modelo está ausente (branch da fase 1), (1) a (3) ainda rodam e (4) é reportada
+como "skipped (model absent)", em vez de falhar.
+
+Resultado desta execução (fase 0): **comportamentos 50/50, hipóteses 29/29, 73
+cenários (11 hipóteses alternáveis), 0 erros, model_cross_check: passed**, em
+Python 3.12 e 3.15.
+
+## 5. Como rodar (sem rede, sem AWS)
+
+```
+PYTHONPATH=src python3.12 -m hosted.ecr_model_conformance.harness
+PYTHONPATH=src python3.12 -m hosted.ecr_model_conformance.harness --json
+PYTHONPATH=src python3.12 -m hosted.ecr_model_conformance.harness --roteiro
+```
+
+Saída não-zero = uma checagem de si mesmo falhou ou um cenário deu erro; a coluna
+"Resultado contra o modelo" só é confiável com saída zero.
+
+## 6. Catálogo de cenários
+
+Por cenário: ID, os comportamentos/hipóteses que cobre, a fonte do modelo, a
+referência cruzada com a KI-10 (quando há), o resultado previsto, o resultado
+observado contra o **modelo** e o que a fase 1 decide. A tabela abaixo é gerada
+por `--roteiro`; qualquer edição no catálogo deve ser refletida regerando-a.
+
+<!-- ROTEIRO-TABLE-BEGIN -->
+| ID | Cobre | Fonte | Referência cruzada | Resultado previsto | Resultado contra o modelo | Fase 1 |
+| --- | --- | --- | --- | --- | --- | --- |
+| SC-M01 | M-01 | D / AWS-UG-REG | K-02 (destino na conta real) | RepositoryNotFoundException (400): another region is another registry, never an absent image | read in a region with no such repository | confirma/refuta contra o ECR real |
+| SC-M02 | M-02 H-15 | H-15 / AWS-PUT, AWS-UG-REG | H-15 irrelevante no K-xx (registryId explícito) | the implicit registryId resolves to the caller's own account; the response equals the explicit-registryId call | implicit==explicit registryId: True | confirma/refuta contra o ECR real |
+| SC-M03 | M-03 | D (grant as S) / AWS-UG-RPOL, AWS-ERR | K-16 (nega DescribeImages por política de sessão) | without a grant: AccessDeniedException (403); after grant_account: the image is readable from the other account | denied=AccessDeniedException, granted ok: True | confirma/refuta contra o ECR real |
+| SC-M04 | M-04 | D / operation pages; AWS-UG-RCT | K-04 / H-31 (nome ausente na conta real) | RepositoryNotFoundException on every operation; a push never creates a repository | operation on a repository that was never created | confirma/refuta contra o ECR real |
+| SC-M05 | M-05 | D / AWS-PUT, AWS-DR | — | the documented name pattern and 2-256 length are enforced by the arrangement; 4/4 malformed names rejected, a valid 2-char name created | 4/4 malformed names rejected by arrangement | confirma/refuta contra o ECR real |
+| SC-M06 | M-06 | D / AWS-UG-TAG, AWS-TMX | — | MUTABLE/IMMUTABLE/IMMUTABLE_WITH_EXCLUSION/MUTABLE_WITH_EXCLUSION with 1-5 WILDCARD filters; filters only on the *_WITH_EXCLUSION settings | 4 mutabilities created; filter-mismatch rejected: 2/2 | confirma/refuta contra o ECR real |
+| SC-M07 | M-07 H-27 | H-27 | — | '*' matches any run incl. empty, the rest literal, whole-tag, case-sensitive; 'release-1' matched -> immutable -> ImageTagAlreadyExistsException on a move | MUTABLE_WITH_EXCLUSION: a matched tag (release-1) is immutable | confirma/refuta contra o ECR real |
+| SC-M08 | M-08 H-20 | D (sha256), H-20 (UTF-8 of the string) / AWS-IDET, OCI-IMG | K-10/K-11 / H-33 (bytes exatos na conta real) | the stored digest is sha256 of the exact manifest text; reserialising the same JSON yields a different image | returned digest == sha256(exact text): True | confirma/refuta contra o ECR real |
+| SC-M09 | M-09 | D / AWS-PUT | K-10 / H-33 | ImageDigestDoesNotMatchException (400); nothing stored | PutImage with a declared digest that is not the computed one | confirma/refuta contra o ECR real |
+| SC-M10 | M-10 | D (code H-26) / AWS-PUT | — | InvalidParameterException: imageManifestMediaType is required when the manifest has no mediaType | PutImage of a manifest that carries no mediaType, with no override | confirma/refuta contra o ECR real |
+| SC-M12 | M-12 H-23 | D; ARCHIVED blob refused is H-23 / AWS-PUT, AWS-BCLA | K-05 (envio de A via upload de camadas) | LayersNotFoundException (400); nothing stored | push where config/layer are blobs of another repository | confirma/refuta contra o ECR real |
+| SC-M13 | M-13 H-23 | D; any-status child is H-23 / AWS-PUT, AWS-UG-MULTI | — | ReferencedImagesNotFoundException (400); nothing stored | index pushed with only one of its two children present | confirma/refuta contra o ECR real |
+| SC-M14 | M-14 H-21 | D for OCI, H-21 for ECR / OCI-DIST | — | accepted: a manifest whose subject is absent is stored | push a referrer whose subject is not in the repository yet | confirma/refuta contra o ECR real |
+| SC-M15 | M-15 | D (code H-26) / AWS-PUT | — | imageManifest 1..4,194,304 and imageTag 1..300; a 301-char tag is InvalidParameterException | tag=300 accepted, tag=301 InvalidParameterException: True | confirma/refuta contra o ECR real |
+| SC-M16 | M-16 H-26 | H-26 | — | InvalidParameterException | PutImage with a non-JSON-object manifest | confirma/refuta contra o ECR real |
+| SC-M17 | M-17 | S (ECR accepts schema 1) / AWS-UG-FMT | — | NotModelled: schema 1 and unknown media types are outside the modelled subset | PutImage declaring Docker schema-1 media type | confirma/refuta contra o ECR real |
+| SC-M18 | M-18 H-23 | D (tag moves); old image kept is H-23 / AWS-UG-TAG | K-08 (stable se move com exclusão) | a mutable tag moves to the new digest; the old image stays, untagged | stable moved to B: True; old image kept untagged | confirma/refuta contra o ECR real |
+| SC-M19 | M-19 | D (error); no-effect is H-26 / AWS-PUT | — | ImageTagAlreadyExistsException (400); no effect at all | push a different image under an existing immutable tag | confirma/refuta contra o ECR real |
+| SC-M20 | M-20 | D / AWS-PUT | K-07 (caminho do erro) | ImageAlreadyExistsException (400); nothing changes, and the exception confirms nothing after it | re-push the same manifest with the tag already on it | confirma/refuta contra o ECR real |
+| SC-M22 | M-22 | D / AWS-UG-RETAG | — | retag adds the new tag; the image carries both tags | tags on the image after retag: ['231026-1200-r7-a1', 'stable'] | confirma/refuta contra o ECR real |
+| SC-M23 | M-23 | D / AWS-PUT | K-06 (janela de consistência) | PutImage has no precondition/version/CAS parameter; the last writer wins | last writer (B) wins: True | confirma/refuta contra o ECR real |
+| SC-M24 | M-24 H-24 | D (restore), H-24 (at once) / AWS-UG-ARC | K-15 (arquivar/restaurar na conta real) | a re-push of an archived image restores it; ACTIVE at once in the model | re-push restored the archived image to ACTIVE: True | confirma/refuta contra o ECR real |
+| SC-M25 | M-25 | D (code H-26) / AWS-DI | K-14 (imageIds com maxResults na conta real) | InvalidParameterException: maxResults/nextToken cannot be combined with imageIds | imageIds combined with maxResults | confirma/refuta contra o ECR real |
+| SC-M26 | M-26 | D; tagStatus default ANY is S / AWS-DIF | — | the default imageStatus filter is ACTIVE; an archived image is hidden from a plain listing | archived image hidden by default, revealed by ANY: True | confirma/refuta contra o ECR real |
+| SC-M28 | M-28 H-28 | D (code), H-28 (whole call), S / AWS-DI | K-03 / H-30 (read_stable antes de stable) | ImageNotFoundException (400): an id with no match fails the whole call | DescribeImages by a tag that no image carries | confirma/refuta contra o ECR real |
+| SC-M29 | M-29 H-13 | H-13 / AWS-DI, AWS-UG-RETAG | K-08 / H-13 | one DescribeImages entry per image, listing every tag (default reading of H-13) | one entry carrying all tags: True | confirma/refuta contra o ECR real |
+| SC-M30 | M-30 | D / AWS-IDET | K-17 / H-32 (imageStatus presente) | ImageDetail carries digest, tags, manifest media type, status and subjectManifestDigest | subjectManifestDigest echoed for a referrer: True | confirma/refuta contra o ECR real |
+| SC-M31 | M-31 H-12 | D; exact coverage is H-12 / AWS-BGI | K-13 / H-35, H-12 | images and failures in one response; one answer per requested id, in order, repeats included (2 images, 1 failure) | images=2, failures=1 (one answer per id in order) | confirma/refuta contra o ECR real |
+| SC-M32 | M-32 | D (codes), H-26 (conditions) / AWS-IFAIL | — | MissingDigestAndTag, InvalidImageDigest, InvalidImageTag, ImageNotFound per the item's defect | failure codes: ['MissingDigestAndTag', 'InvalidImageDigest', 'InvalidImageTag', 'ImageNotFound'] | confirma/refuta contra o ECR real |
+| SC-M33 | M-33 | D / AWS-UG-FMT | K-05 / H-33 (bytes exatos) | a read by digest returns the exact stored text and type; never translated | by-digest bytes are the stored text, untranslated: True | confirma/refuta contra o ECR real |
+| SC-M34 | M-34 H-05 | D (values), H-05 (indexes) / AWS-BGI | K-05 / H-05, H-32 | without acceptedMediaTypes the stored manifest (index included) is returned; the valid values are the three documented manifest types | index returned without acceptedMediaTypes: True | confirma/refuta contra o ECR real |
+| SC-M36 | M-36 H-03 H-24 | D (archived not pulled), H-03 (code), H-24 (ACTIVATING) / AWS-UG-ARC | K-15 / H-03 | an image that is not ACTIVE is not returned; ACTIVATING fails with ImageNotFound | ACTIVATING image not pullable (ImageNotFound): True | confirma/refuta contra o ECR real |
+| SC-M38 | M-38 | D / AWS-LIR, AWS-LIRF | — | subject by digest; 1-50 (default 20); artifactStatus default ACTIVE; up to 5 artifactTypes; empty referrers list here | ListImageReferrers for a subject with no referrers yet | confirma/refuta contra o ECR real |
+| SC-M39 | M-39 M-40 H-22 | D; artifactType fallback is H-22 / AWS-IREF, OCI-DIST | — | each referrer carries digest, mediaType, size, artifactStatus, artifactType (falling back to the config media type) | artifactType falls back to config media type: application/vnd.oci.image.config.v1+json | confirma/refuta contra o ECR real |
+| SC-M42 | M-42 | D / OCI-DIST, COSIGN-SIG, AWS-UG-TAG | — | a legacy 'sha256-<hex>.sig' tag is an ordinary (immutable) tag, never a referrer | legacy .sig tag is not a referrer: True | confirma/refuta contra o ECR real |
+| SC-M43 | M-43 H-16 | D; depth is H-16 / OCI-IMG | — | a referrer can itself have referrers; the model fixes no copy depth | a referrer has its own referrer: True | confirma/refuta contra o ECR real |
+| SC-M44 | M-44 | D; absent is H-18; malformed is H-26 / AWS-BCLA | — | layers reported AVAILABLE or ARCHIVED, scoped to one repository | AVAILABLE/ARCHIVED reported per blob: True | confirma/refuta contra o ECR real |
+| SC-M45 | M-45 | D; absent name H-28; cross-account list H-11 / AWS-DR | — | 1-100 names; 1-1000 default 100; no pagination with names; ARN/URI as in the example | two named repositories described: 2 | confirma/refuta contra o ECR real |
+| SC-M46 | M-46 H-02 | D (opaque, absent at end), H-02 (cursor) / AWS-DI, AWS-LIR, AWS-DR | — | opaque token, absent on the last page; with the state still, no item repeated or dropped and the set is page-size independent | all 5 items across 3 pages, no dup/drop: True | confirma/refuta contra o ECR real |
+| SC-M47 | M-47 H-26 | H-26, S | — | InvalidParameterException: a token unknown or from another query; the same token may be reused | a forged / foreign nextToken | confirma/refuta contra o ECR real |
+| SC-M48 | M-48 | D / AWS-ERR, operation pages | — | each error's status is the documented one; ThrottlingException, ImageNotFoundException and RepositoryNotFoundException all share 400 | ImageNotFoundException status: 400 (shares 400 with others) | confirma/refuta contra o ECR real |
+| SC-M49 | M-49 H-01 | Q-R1 decision; H-01 | K-01 / H-01 (RetryAttempts==0 no driver) | one modelled request per call; the model never retries, so a single ThrottlingException is terminal | a single armed ThrottlingException is not retried away | confirma/refuta contra o ECR real |
+| SC-M50 | M-50 | S | — | listings follow first-push order; tags are reported lexicographically | tags lexicographic: True (['a-tag', 'z-tag']) | confirma/refuta contra o ECR real |
+| SC-FAULT | M-31 | Q-M2 / E-03, E-04, E-18, E-19 | — | an injected before-effect fault raises and changes nothing; after-effect lost response leaves the write applied (model Q-M2) | before-effect fault left stable on A: True | confirma/refuta contra o ECR real |
+| SC-H03a | H-03 M-27 | H-03 switchable | K-15 / H-03 | True: ImageNotFoundException for an archived id; False: the entry with its ARCHIVED status | H-03a: both readings exercised: ['True', 'False'] | confirma/refuta contra o ECR real |
+| SC-H03b | H-03 | H-03 switchable | K-15 / H-03 | the per-item failure for a non-ACTIVE image: ImageNotFound (default) or ImageInaccessible | H-03b: both readings exercised: ['ImageNotFound', 'ImageInaccessible'] | confirma/refuta contra o ECR real |
+| SC-H04 | H-04 M-35 | H-04 switchable | não decidido pela CL-13 (nunca lê por tag) | False (default): no translation, ImageNotFound; True: synthetic bytes of the requested type, different sha256 from the stored digest | H-04: both readings exercised: ['False', 'True'] | confirma/refuta contra o ECR real |
+| SC-H05 | H-05 | H-05 switchable | K-05 / H-05 | False (default): an index media type in acceptedMediaTypes is InvalidParameterException; True: the index is returned | H-05: both readings exercised: ['False', 'True'] | confirma/refuta contra o ECR real |
+| SC-H06 | H-06 M-21 | H-06 switchable | K-09 / H-06 | ImageAlreadyExistsException (default) or ImageTagAlreadyExistsException for an identical push on an immutable tag | H-06: both readings exercised: ['ImageAlreadyExistsException', 'ImageTagAlreadyExistsException'] | confirma/refuta contra o ECR real |
+| SC-H10 | H-10 M-41 | H-10 switchable | não decidido pela CL-13 (extensão HOM) | 'list' (default): the referrers naming it, possibly none; 'ImageNotFoundException' / 'InvalidParameterException' raise | H-10: both readings exercised: ['list', 'ImageNotFoundException', 'InvalidParameterException'] | confirma/refuta contra o ECR real |
+| SC-H11 | H-11 | H-11 switchable | K-16 / H-11 (em parte) | a cross-account call on a non-existent repository: AccessDeniedException (default) or RepositoryNotFoundException | H-11: both readings exercised: ['AccessDeniedException', 'RepositoryNotFoundException'] | confirma/refuta contra o ECR real |
+| SC-H13 | H-13 | H-13 switchable | K-08 / H-13 | False (default): one entry per image with all tags; True: one entry per tag | H-13: both readings exercised: ['False', 'True'] | confirma/refuta contra o ECR real |
+| SC-H18 | H-18 | H-18 switchable | não decidido pela CL-13 (extensão HOM) | 'MissingLayerDigest' (default) failure or an 'UNAVAILABLE' layer entry for a well-formed absent digest | H-18: both readings exercised: ['MissingLayerDigest', 'UNAVAILABLE'] | confirma/refuta contra o ECR real |
+| SC-H19 | H-19 M-11 | H-19 switchable | — | 'reject' (default): InvalidParameterException when imageManifestMediaType differs from the manifest mediaType; 'store_declared': the declared type is kept | H-19: both readings exercised: ['reject', 'store_declared'] | confirma/refuta contra o ECR real |
+| SC-H25 | H-25 M-37 | H-25 switchable | K-12 / H-05 | the per-item failure when no accepted media type represents the image: ImageNotFound (default) or ImageInaccessible | H-25: both readings exercised: ['ImageNotFound', 'ImageInaccessible'] | confirma/refuta contra o ECR real |
+| SC-H-02 | H-02 | H-02 fixed | — | a token resumes strictly after the last item; nothing is a snapshot (shared with SC-M46) | all 5 items across 3 pages, no dup/drop: True | confirma/refuta contra o ECR real |
+| SC-H-07 | H-07 | H-07 fixed (would need an async engine) | K-06 (janela de consistência na conta real) | read-after-write consistency is immediate in the model; no adapter test may rely on this | read-after-write is immediate: True | confirma/refuta contra o ECR real |
+| SC-H-08 | H-08 | H-08 fixed | — | '.att'/'.sbom' suffixes are ordinary tags; the model knows no suffix convention | a .att suffix is an ordinary tag | confirma/refuta contra o ECR real |
+| SC-H-09 | H-09 | H-09 fixed | — | cosign and ORAS versions are outside the model | cosign/ORAS versions are outside the model; an ordinary tag here | confirma/refuta contra o ECR real |
+| SC-H-12 | H-12 | H-12 fixed | K-13 / H-35 | one BatchGetImage answer per requested id, in order, repeats included (shared with SC-M31) | images=2, failures=1 (one answer per id in order) | confirma/refuta contra o ECR real |
+| SC-H-14 | H-14 | H-14 fixed | — | the OCI registry HTTP referrers endpoint is outside the model (no registry HTTP API) | the registry HTTP referrers endpoint is out of the model | confirma/refuta contra o ECR real |
+| SC-H-15 | H-15 | H-15 fixed | — | the default registry with no registryId is the caller's own, in the endpoint's region (shared with SC-M02) | implicit==explicit registryId: True | confirma/refuta contra o ECR real |
+| SC-H-16 | H-16 | H-16 fixed | — | the attachment graph has no depth limit; a referrer can have referrers (shared with SC-M43) | a referrer has its own referrer: True | confirma/refuta contra o ECR real |
+| SC-H-17 | H-17 | H-17 fixed | — | pre-OCI-1.1 attachments via the referrers API are outside the model (no fallback index) | no fallback index for pre-OCI-1.1 attachments | confirma/refuta contra o ECR real |
+| SC-H-20 | H-20 | H-20 fixed | K-11 / H-33 | the digest is sha256 of the UTF-8 encoding of the exact imageManifest string (shared with SC-M08) | returned digest == sha256(exact text): True | confirma/refuta contra o ECR real |
+| SC-H-21 | H-21 | H-21 fixed | — | a referrer is accepted before its subject exists, as OCI requires (shared with SC-M14) | push a referrer whose subject is not in the repository yet | confirma/refuta contra o ECR real |
+| SC-H-22 | H-22 | H-22 fixed | — | a referrer with no artifactType reports the config media type (shared with SC-M39) | artifactType falls back to config media type: application/vnd.oci.image.config.v1+json | confirma/refuta contra o ECR real |
+| SC-H-23 | H-23 | H-23 fixed | — | any child status satisfies an index; an ARCHIVED blob does not satisfy a layer; a tag moved away leaves the old image untagged (shared with SC-M18) | stable moved to B: True; old image kept untagged | confirma/refuta contra o ECR real |
+| SC-H-24 | H-24 | H-24 fixed | K-15 / H-03 | ACTIVATING is not ACTIVE (hidden from the default listing, not readable); a restore by push is immediate (shared with SC-M24) | re-push restored the archived image to ACTIVE: True | confirma/refuta contra o ECR real |
+| SC-H-26 | H-26 | H-26 fixed | — | out-of-range/malformed parameters are InvalidParameterException, never ValidationException; order: fault, parameters, repository, operation; an error leaves no effect (shared with SC-M16) | H-26 order/codes via a malformed manifest | confirma/refuta contra o ECR real |
+| SC-H-27 | H-27 | H-27 fixed | — | '*' matches any run incl. empty; the rest literal; whole-tag; case-sensitive (shared with SC-M07) | MUTABLE_WITH_EXCLUSION: a matched tag (release-1) is immutable | confirma/refuta contra o ECR real |
+| SC-H-28 | H-28 | H-28 fixed | K-03 / H-30 | one id or name that matches nothing fails the whole call; a disagreeing tag+digest in DescribeImages is ImageNotFoundException (shared with SC-M28) | DescribeImages by a tag that no image carries | confirma/refuta contra o ECR real |
+| SC-H-29 | H-29 | H-29 fixed | — | a re-push of the same digest with another declared type keeps the media type stored on the first push | a re-push keeps the media type stored on the first push | confirma/refuta contra o ECR real |
+<!-- ROTEIRO-TABLE-END -->
+
+As hipóteses alternáveis (`SC-H03a`, `SC-H03b`, `SC-H04`, `SC-H05`, `SC-H06`,
+`SC-H10`, `SC-H11`, `SC-H13`, `SC-H18`, `SC-H19`, `SC-H25`) rodam **as duas (ou
+mais) leituras** contra o modelo, porque o modelo pode ser forçado a cada leitura.
+Contra o ECR real (fase 1) o backend **não força** uma leitura: ele **observa** a
+que o ECR exibe, e o harness as marca como OBSERVADAS.
+
+## 7. Fase 1 (só com autorização própria do owner)
+
+Esta seção é o plano; **nada dela é executado ou preparado na fase 0**.
+
+### 7.1 Ações exatas da API do ECR
+
+O backend real traduz cada operação do catálogo numa ação do ECR, assinada por
+SigV4, uma requisição por chamada (`Config(retries={'total_max_attempts': 1})`),
+sempre com `registryId` explícito:
+
+| Operação do catálogo | Ação IAM do ECR |
+| --- | --- |
+| `describe_repositories` | `ecr:DescribeRepositories` |
+| `describe_images` | `ecr:DescribeImages` |
+| `batch_get_image` | `ecr:BatchGetImage` |
+| `put_image` | `ecr:PutImage` |
+| envio dos blobs das imagens de teste | `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload` |
+| confirmar blobs | `ecr:BatchCheckLayerAvailability` |
+| `list_image_referrers` | `ecr:ListImageReferrers` |
+| limpeza das imagens | `ecr:BatchDeleteImage` |
+| limpeza dos repositórios | `ecr:DeleteRepository` |
+
+O arranjo de teste que o modelo faz localmente (`create_repository`, `seed_blobs`,
+`set_image_status`, `grant_account`, `fail`/`fail_item`) **não** tem equivalente de
+API para tudo: na fase 1, criar repositório é IaC/`CreateRepository`; semear blob é
+o envio de camadas acima; mudar status (`ARCHIVED`/`ACTIVATING`) depende de
+`ecr:UpdateImageStorageClass`, que **só** com autorização específica do owner (o
+caso do arquivamento, correspondente ao K-15 da CL-13 §11.3); as faltas
+determinísticas (`fail`) **não existem** contra o ECR real — os cenários de falta
+(`SC-FAULT` e as respostas perdidas) ficam só no modelo e são marcados assim.
+
+### 7.2 Recursos que a fase 1 cria
+
+- Só repositórios de teste dedicados, de prefixo a ser **fixado pelo owner na
+  autorização** (a CL-13 §11 usa a família `ecr-conformance-*` / o recurso
+  `distroless-v2-conformance`; o prefixo exato não é escrito em nenhum arquivo que
+  vá ao Git);
+- em `us-east-1`;
+- criados e apagados pelo próprio harness;
+- nenhuma chamada em repositórios `image-base-*`.
+
+### 7.3 Limpeza
+
+Ao fim de cada execução: `BatchDeleteImage` das imagens de teste e
+`DeleteRepository` dos repositórios de teste. Imagens arquivadas (se o K-15
+equivalente for autorizado) são cobradas pelo mínimo de 90 dias — o owner decide na
+janela se as apaga assim mesmo.
+
+### 7.4 Mascaramento do ID da conta nos logs
+
+Todo log e todo relatório da fase 1 mascaram o ID de 12 dígitos da conta e
+qualquer ARN/URI que o contenha, antes de serem gravados ou publicados; nenhuma
+credencial, token, nome de role, bucket ou repositório de imagem aparece. O ID da
+conta aparece, no máximo, como marcador fixo (ex.: `************`).
+
+### 7.5 O que a branch de teste leva a partir de `7d1a379`
+
+A branch de teste da fase 1 é cortada de `7d1a379` e leva **apenas o núcleo
+portátil**: `hosted/ecr_model_conformance/backend.py`, `images.py`, `scenarios.py`
+e `harness.py`. **Não** leva `model_backend.py` (importa o modelo, ausente em
+`7d1a379`), e seleciona o `RealBackend` no lugar. O prefixo dos repositórios e o
+bucket de evidências vêm da autorização do owner, por configuração/segredo, nunca
+escritos em arquivo versionado.
+
+## 8. Perguntas ao owner (leituras do modelo a confirmar)
+
+Nenhuma leitura do modelo pareceu errada ou ambígua ao escrever os cenários: cada
+cenário reproduz o comportamento documentado nas premissas e o resultado observado
+confere. Não há, portanto, pergunta aberta sobre o modelo nesta fase. As hipóteses
+`H-xx` permanecem **não decididas por natureza** — é exatamente o que a fase 1
+resolve contra o ECR real; o modelo não as prova e os cenários não pretendem
+prová-las. Se, na revisão do harness pelo Codex (que antecede a fase 1), alguma
+leitura for contestada, ela entra aqui como pergunta e o modelo não é alterado.
+
+## 9. O que esta fase não prova
+
+Um catálogo verde prova o comportamento do **modelo**, não o do ECR hospedado.
+Ficam sem prova, para a fase 1: cada hipótese `H-xx`, a consistência
+leitura-depois-de-escrita, o lifecycle assíncrono, a tradução real de formato, a
+transferência real de blobs, a API HTTP do registro, permissões reais de IAM,
+políticas de repositório, KMS, scanning e replicação.
