@@ -6,8 +6,8 @@
 | Estado | CONSOLIDADO OFFLINE para publicação pelo integrador; revisão adversarial e decisões A–G pertinentes incorporadas. CO-05 não iniciada; D5/Python/soak e demais confirmações continuam no §14 |
 | Base | v2-00/claude-foundation no commit que publica este contrato (filho de 30235dd). Esse commit acrescenta a `30235dd` a regra de fronteira por módulo (§2.2), o extra `aws` com `urllib3`, as docstrings da CL-13 em `ports.py`, os quatro arquivos `policies/**` (§5.4, §6.4, §7.5) e a correção do acordo; a árvore técnica revisada de `885841d` tem 636 testes, 0 skips, em 3.12 e 3.15 (F22); isso não antecipa o resultado de uma futura integração. Código e testes foram lidos em `bd0a24d` (632 testes, F09) e são iguais nessa base, salvo `ports.py`, `tests/architecture/test_boundaries.py` e `pyproject.toml`, citados nela, e os dois `__init__.py` de `drivers`, novos; documentos lidos em `0f433f3`, iguais em `30235dd` |
 | Regras herdadas | D-A1, D-A2, D-A3, D-A4, D-A9, D-A10, D-A11, D-A12 e D-A13 (propostas do integrador de 2026-10-23, sujeitas a veto do owner); acordo §2 (escritor único), §8 (regras técnicas) e §11 (limites vigentes); a regra de fronteira por módulo que o integrador publicou em `tests/architecture/test_boundaries.py` (decisão A; §2.2), nunca redefinida; o rigor da leitura estrita do G2 §8.1 item 2, **sem** a forma canônica dos registros (§1.2) |
-| Tarefa | CO-05 (Codex), roadmap M1-04, M1-05 e M3-08; é o item 1 do AWS-2 (roadmap §5); na fila única do Codex, depois da CO-06 e antes da CO-07 (decisão E; §2.2) |
-| Responsáveis | contrato, arquivos `policies/**` e arquivos centrais: Claude; implementação e testes: Codex (CO-05); revisão independente da parte de identidade (§6): Kiro |
+| Tarefa | CO-05 (Kiro, com revisão do Codex; decisão C1 do owner de 2026-10-26), roadmap M1-04, M1-05 e M3-08; é o item 1 do AWS-2 (roadmap §5); na fila única, depois da CO-06 e antes da CO-07 (decisão E; §2.2) |
+| Responsáveis | contrato, arquivos `policies/**` e arquivos centrais: Claude; implementação e testes: Kiro Crew (CO-05); revisão independente da parte de identidade (§6): Codex (decisão C1 do owner de 2026-10-26: o Kiro Crew implementa e o Codex revisa; antes a implementação era do Codex e a revisão da identidade do Kiro) |
 | Gate de aceite | um só, na integração (§13): defeito material bloqueia; observação editorial vai para o backlog do roadmap (§8 dele), sem nova rodada |
 
 Consolidação preparada pelo Codex a pedido do owner, a partir dos rascunhos do integrador de 2026-10-23. Esta proposta incorpora correções da revisão de `885841d` e aguarda integração controlada; não declara implementação nem abre janela AWS. As confirmações do owner indicadas no contrato continuam pendentes.
@@ -18,7 +18,7 @@ As marcas `F01` a `F22` remetem à §16, que dá a fonte e o estado de verifica�
 
 ## Resumo normativo
 
-**Entrega (CO-05, Codex).** `FilePolicies`, o `PolicyProvider` sobre os quatro arquivos de `policies/`, lidos uma vez na construção e validados por inteiro antes de qualquer chamada de porta; o leitor `PolicyDirectory`; os relógios `SystemClock` e `FixedClock`; os testes das matrizes L, P, I, Q, R, S e C e da bateria U (§11).
+**Entrega (CO-05, Kiro; revisão do Codex, decisão C1 do owner de 2026-10-26).** `FilePolicies`, o `PolicyProvider` sobre os quatro arquivos de `policies/`, lidos uma vez na construção e validados por inteiro antes de qualquer chamada de porta; o leitor `PolicyDirectory`; os relógios `SystemClock` e `FixedClock`; os testes das matrizes L, P, I, Q, R, S e C e da bateria U (§11).
 
 **Conferir primeiro:**
 
@@ -34,7 +34,7 @@ As marcas `F01` a `F22` remetem à §16, que dá a fonte e o estado de verifica�
 
 **Arquivos.** Só os dez arquivos novos do §12.1. `policies/**`, `tests/architecture/**`, `pyproject.toml`, `ports.py` e os `__init__.py` são do integrador, já publicados, e a CO-05 não os altera (§12.2, §12.3).
 
-**Dependências.** Fila do Codex CO-06 → CO-05 → CO-07 → CO-08 (decisão E): a CO-05 parte do SHA do integrador que integra a CO-06 e contém esta publicação, com a confirmação do D5 registrada (roadmap §7). O owner ainda confirma a unidade Python e o soak DEV (§14).
+**Dependências.** Fila CO-06 → CO-05 → CO-07 → CO-08 (decisão E; implementação pelo Kiro e revisão pelo Codex desde a decisão C1 do owner de 2026-10-26, sem alterar a ordem): a CO-05 parte do SHA do integrador que integra a CO-06 e contém esta publicação, com a confirmação do D5 registrada (roadmap §7). O owner ainda confirma a unidade Python e o soak DEV (§14).
 
 **Fora.** Composição, raiz das políticas e relatório (CL-09); verificador e digests de plataforma ou de referrers (CL-14); conteúdo e habilitação da política HOM (M2-06, M3-13); renomeação de produtor; AWS, credencial e Terraform (§12.4, §15).
 
@@ -65,7 +65,7 @@ As marcas `F01` a `F22` remetem à §16, que dá a fonte e o estado de verifica�
 | HOM fora deste lote: a política HOM nasce desabilitada | D-A2 |
 | Relógio do sistema em UTC e relógio fixo | D-A11 |
 | Nenhum passo desta CL escreve na AWS, roda Terraform ou usa credencial | D-A12; acordo §11 |
-| Codex implementa e testa; Kiro revisa a identidade; um gate | D-A13; acordo §1 |
+| Kiro Crew implementa e testa; Codex revisa a identidade; um gate (decisão C1 do owner de 2026-10-26) | D-A13; acordo §1 |
 | Ordem: uma só fila do Codex, CO-06 → CO-05 → CO-07 → CO-08 | decisão E do alinhamento, DECIDIDO em 2026-10-23 (§2.2) |
 | A suíte da CO-05 roda com o extra `aws` instalado (`boto3==1.43.114`, `botocore==1.43.114`, `urllib3==2.8.0`) e nunca pula; o código da CO-05 não importa o SDK | decisão A do alinhamento (extra publicado pelo integrador em `pyproject.toml`; a dependência em si segue com o owner, D8j); D-A9 |
 | O soak continua: piso de 6 h em HOM e de 0 h em DEV, teto de 8760 h | modelo (`model.py:31, 90-93`); "Manter o soak", decisão do owner relatada pela preparação do Codex (`preparation.txt:51-52`), não verificada pelo integrador |
@@ -125,7 +125,7 @@ Para a CO-05, a regra fica assim:
 
 Verificado (F22): na árvore técnica revisada de `885841d`, os 13 testes de fronteira passam em 3.12.13 e 3.15.0 com os esboços da CL-08 e da CL-11, e 18 violações injetadas são recusadas; `policy_codec.py` importando `hashlib` deixou de ser recusado pelo teste, porque `adapters` ganhou `hashlib` (§2.1).
 
-**Ordem. DECIDIDO** (decisão E do alinhamento): uma só fila do Codex, CO-06 (CL-10, Terraform, e CL-11, driver S3) → CO-05 (esta CL) → CO-07 (CL-09) → CO-08 (CL-13, depois do KI-07 integrado). A CO-05 parte do SHA do integrador que (a) integra a CO-06; (b) contém o commit que publica esta CL, com a regra acima, o extra `aws` e os arquivos `policies/**`, sobre `30235dd`, que já criou `src/distroless_factory/drivers/__init__.py` (só docstring) e `tests/unit/drivers/__init__.py`; (c) registra a confirmação do D5, que o roadmap exige antes da CO-05 (roadmap §7).
+**Ordem. DECIDIDO** (decisão E do alinhamento): uma só fila, CO-06 (CL-10, Terraform, e CL-11, driver S3) → CO-05 (esta CL) → CO-07 (CL-09) → CO-08 (CL-13, depois do KI-07 integrado); a implementação é do Kiro e a revisão do Codex (decisão C1 do owner de 2026-10-26, que substitui a atribuição da decisão E quanto a quem implementa e revisa, sem alterar a ordem). A CO-05 parte do SHA do integrador que (a) integra a CO-06; (b) contém o commit que publica esta CL, com a regra acima, o extra `aws` e os arquivos `policies/**`, sobre `30235dd`, que já criou `src/distroless_factory/drivers/__init__.py` (só docstring) e `tests/unit/drivers/__init__.py`; (c) registra a confirmação do D5, que o roadmap exige antes da CO-05 (roadmap §7).
 
 ### 2.3 Requisitos para a composição (CL-09)
 
@@ -603,7 +603,7 @@ Todo erro dos passos 2 a 6 é `PolicyConfigurationError(code, name, detail)`, co
 
 Offline, com `unittest`, sem rede nem AWS (acordo §8), em 3.12 e 3.15, com 0 skips: nada depende de rodar como root, porque a permissão negada é simulada com `unittest.mock`, nunca com `chmod`. Os testes desta CL não importam o SDK; a suíte da base, sim, porque inclui os da CO-06, e roda com o extra `aws` de `pyproject.toml` (`boto3==1.43.114`, `botocore==1.43.114`, `urllib3==2.8.0`) instalado no venv: sem ele, os testes do driver S3 falham na importação, nunca pulam (decisão A; CL-11, ambiente de testes). As regras do arcabouço dos testes offline da CL-11, entre elas nenhum arquivo gravado, valem para os testes do driver S3; os testes do leitor desta CL gravam só dentro de `tempfile.TemporaryDirectory()`, removido no fim, e nunca em `policies/`.
 
-### 11.1 Módulos (Codex)
+### 11.1 Módulos (Kiro)
 
 | Módulo | Conteúdo |
 | --- | --- |
@@ -793,7 +793,7 @@ Os casos de uso consultam o `PolicyProvider` só no plano (`usecases.py:204-210`
 
 ## 12. Arquivos e autorizações
 
-### 12.1 Lista exata da CO-05 (Codex, arquivos novos)
+### 12.1 Lista exata da CO-05 (Kiro, arquivos novos)
 
 - `src/distroless_factory/adapters/policy_codec.py`
 - `src/distroless_factory/adapters/file_policies.py`
@@ -824,8 +824,8 @@ Nenhum arquivo existente é alterado pela CO-05.
 | Passo | Quem | Identidade | Autorização | AWS |
 | --- | --- | --- | --- | --- |
 | Publicar esta CL e `policies/**`, commit local em `v2-00/claude-foundation` | Claude | autor Git configurado pelo owner (acordo §9) | integrador, com veto possível do owner | nenhuma |
-| Implementar a CO-05, commits locais em branch nova da worktree exclusiva do Codex, indicada no brief publicado pelo integrador, a partir do SHA de §2.2 | Codex | idem | tarefa registrada no quadro; D5 confirmado (§14, item 1) | nenhuma; nenhuma rede, salvo instalar no venv, se faltar, o extra `aws` pinado em `pyproject.toml` (`boto3`, `botocore` e `urllib3`) a partir do PyPI, para rodar a suíte da base |
-| Revisão independente de §6 e da matriz I | Kiro | idem, na própria worktree | quadro | nenhuma |
+| Implementar a CO-05, commits locais em branch nova da worktree exclusiva do Kiro, indicada no brief publicado pelo integrador, a partir do SHA de §2.2 | Kiro | idem | tarefa registrada no quadro; D5 confirmado (§14, item 1) | nenhuma; nenhuma rede, salvo instalar no venv, se faltar, o extra `aws` pinado em `pyproject.toml` (`boto3`, `botocore` e `urllib3`) a partir do PyPI, para rodar a suíte da base |
+| Revisão independente de §6 e da matriz I | Codex | idem, na própria worktree | quadro | nenhuma |
 | Integração local (`--no-ff`) e suíte integrada | Claude | idem | gate único (§13) | nenhuma |
 | Mudar o conteúdo de `policies/**` depois da integração | Claude | idem | decisão do owner registrada, por mudança revisada (§14, item 5) | nenhuma |
 | Push, PR ou merge remoto | owner | a do owner | autorização explícita (acordo §6.7) | — |
@@ -849,7 +849,7 @@ Nenhum passo desta CL acessa a AWS, usa credencial ou perfil ou roda Terraform; 
 
 **Conferido pelo integrador na publicação (feito, F14) e na integração:** os quatro arquivos de `policies/` com os tamanhos e os SHA-256 de §5.4, §6.4 e §7.5.
 
-**Observações não bloqueantes (backlog, sem nova rodada):** texto de `detail` e das mensagens; nomes de helpers de teste; redundância entre testes; docstrings; a docstring de `accepted_producers` (§6.4); casos adversariais a mais que a revisão do Kiro sugerir com implementação correta. A entrega traz o relatório do acordo §10, com as observações do próprio autor.
+**Observações não bloqueantes (backlog, sem nova rodada):** texto de `detail` e das mensagens; nomes de helpers de teste; redundância entre testes; docstrings; a docstring de `accepted_producers` (§6.4); casos adversariais a mais que a revisão do Codex sugerir com implementação correta. A entrega traz o relatório do acordo §10, com as observações do próprio autor.
 
 ## 14. Decisões do owner pendentes
 
