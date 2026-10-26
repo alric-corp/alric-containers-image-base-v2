@@ -94,16 +94,28 @@ class ConfigTests(OfflineTestCase):
                            allowed_operations=s3._TRANSPORT_OPERATIONS)
 
     def test_t02_registers_no_hook_when_rejected(self):
-        default = self.session().client('s3', region_name='us-east-1')
-        before = len(default.meta.events._emitter._handlers.prefix_search('before-send.s3')) \
-            if hasattr(default.meta.events, '_emitter') else None
-        with self.assertRaises(ValueError):
-            s3.S3CallGuard(default, bucket=BUCKET, expected_owner=OWNER, region='us-east-1',
-                           allowed_operations=s3._TRANSPORT_OPERATIONS)
-        # The guard validates before registering; a canned send proves nothing was hooked:
-        # a direct client call would still hit the (patched) network, so just assert the
-        # construction raised, which is the observable contract.
-        self.assertTrue(True)
+        # F3 regression. A rejected S3Transport construction must leave NO new hook on the
+        # injected client and leave the client usable for a correct construction. On 0554765
+        # the guard (and its four hooks) was built before the base_prefix/max_keys check
+        # raised, so the orphaned guard made a later correct call fail with
+        # "send outside a driver call". Here we assert both the hook count and that a correct
+        # transport on the SAME client completes a call against a canned 200.
+        for kwargs in ({'max_keys': 0}, {'base_prefix': 'v2/'}, {'max_keys': 1001},
+                       {'base_prefix': '/bad/'}):
+            client = self.client()
+            with mock.patch.object(
+                    client.meta.events, 'register_first',
+                    wraps=client.meta.events.register_first) as registrations:
+                with self.assertRaises(ValueError):
+                    self.transport(client=client, **kwargs)
+            self.assertEqual(registrations.call_count, 0,
+                             f'rejected {kwargs} must register no hook')
+            # The client is still usable: a correct transport over it sends exactly once.
+            transport = self.transport(client=client, base_prefix='runs/w1/')
+            responder = aws_offline.CannedResponder().register(client)
+            responder.respond(200, b'ok', {'Content-Length': '2'})
+            self.assertEqual(transport.get('v2/DEV/state/go1-26.json'), b'ok')
+            self.assertEqual(responder.sent, 1)
 
     def test_t03_constructor_arguments(self):
         good = self._good_client()

@@ -220,8 +220,20 @@ class S3CallGuard:
                 f'{record.method}: send of {operation}, expected {record.operation}')
         if record.sent:
             raise TransportDefect(f'{record.method}: second send of {operation}')
-        url = urlsplit(request.url)
-        if url.scheme != 'https' or url.hostname != self._expected_host or url.port is not None:
+        # Parse the prepared URL as part of the guard check. A malformed URL (e.g. a non-
+        # numeric or out-of-range port injected into the request) makes urlsplit/.port raise
+        # ValueError; that is a guard violation, not caller input, so it becomes a
+        # TransportDefect here with zero sends (CL-11 §7.1/§6.1; F5). The narrow scope covers
+        # only the URL analysis -- no SDK error is swallowed and no ResponseLost is produced.
+        try:
+            url = urlsplit(request.url)
+            port = url.port
+            scheme = url.scheme
+            hostname = url.hostname
+        except ValueError as error:
+            raise TransportDefect(
+                f'{record.method}: send to an unparseable URL {request.url!r}') from error
+        if scheme != 'https' or hostname != self._expected_host or port is not None:
             raise TransportDefect(
                 f'{record.method}: send to {request.url!r}, expected host {self._expected_host}')
         headers = request.headers
@@ -348,10 +360,14 @@ class S3Transport:
         problems = _base_prefix_problems(base_prefix)
         if max_keys is not None and (type(max_keys) is not int or not 1 <= max_keys <= 1000):
             problems.append('max_keys must be None or an int in 1..1000')
-        self._guard = S3CallGuard(client, bucket=bucket, expected_owner=expected_owner,
-                                  region=region, allowed_operations=_TRANSPORT_OPERATIONS)
+        # Every transport-level check runs BEFORE the guard is built, because building the
+        # guard registers the four hooks on the injected client. A rejected construction
+        # must leave no new hook and the client still usable (CL-11 §4.2; F3). The guard's
+        # own client validation likewise precedes its hook registration.
         if problems:
             raise ValueError('S3Transport rejected: ' + '; '.join(problems))
+        self._guard = S3CallGuard(client, bucket=bucket, expected_owner=expected_owner,
+                                  region=region, allowed_operations=_TRANSPORT_OPERATIONS)
         self._client = client
         self._bucket = bucket
         self._expected_owner = expected_owner
@@ -439,8 +455,14 @@ class S3Transport:
         physical_prefix = self._physical_key(prefix)
         if (key_marker is None) != (version_id_marker is None):
             raise TransportDefect('list_versions: supply both markers or neither')
-        if key_marker is not None and (key_marker == '' or version_id_marker == ''):
-            raise TransportDefect('list_versions: markers must be non-empty when present')
+        if key_marker is not None:
+            # Both markers present must be non-empty text, checked locally before the SDK
+            # (CL-11 §5.1; F4). The markers stay opaque: the literal "null" and any valid
+            # Unicode string are accepted as-is; only the type and emptiness are enforced,
+            # never the logical-key grammar.
+            if not isinstance(key_marker, str) or key_marker == '' \
+                    or not isinstance(version_id_marker, str) or version_id_marker == '':
+                raise TransportDefect('list_versions: markers must be non-empty text when present')
         params = {'Bucket': self._bucket, 'Prefix': physical_prefix,
                   'ExpectedBucketOwner': self._expected_owner}
         if key_marker is not None:
@@ -488,9 +510,16 @@ class S3Transport:
             self._translate_client_error(method, params['Key'] if 'Key' in params
                                          else params.get('Prefix', ''), error)
         except _RESPONSE_LOST as error:
-            raise ResponseLost(
-                f'{method}: {_sdk_operation(client_method)}: '
-                f'{type(error).__name__}: {error}') from error
+            # ResponseLost is remote uncertainty: it applies only once the active call has
+            # actually sent (CL-11 §6.1). A transport-class error raised BEFORE the send
+            # (e.g. an EndpointConnectionError injected at before-sign) never reached the
+            # store, so it propagates untranslated (T-26 pre-send; F1).
+            record = self._guard._registry.active
+            if record is not None and record.sent:
+                raise ResponseLost(
+                    f'{method}: {_sdk_operation(client_method)}: '
+                    f'{type(error).__name__}: {error}') from error
+            raise
         except (AttributeError, TypeError, ValueError) as error:
             record = self._guard._registry.active
             if record is not None and record.parsing_started:
@@ -516,11 +545,17 @@ class S3Transport:
         code = info.get('Code')
         if not isinstance(code, str):
             raise TransportDefect(f'{method}: ClientError Code {code!r} not text') from error
-        message = info.get('Message')
-        if message is None:
+        # CL-11 §6.1/C11-24: Message is str OR absent. Only an ABSENT key is "no message"
+        # (-> ''). A Message key PRESENT but not str -- including None, which is how botocore
+        # reads an empty <Message/> element off the wire -- is a present non-text value, i.e.
+        # an illegible error, so it is a TransportDefect with the ClientError as cause (F2,
+        # Option B). Code may be empty and the status keeps its integer value: no new range.
+        if 'Message' not in info:
             message = ''
-        elif not isinstance(message, str):
-            raise TransportDefect(f'{method}: ClientError Message {message!r} not text') from error
+        else:
+            message = info['Message']
+            if not isinstance(message, str):
+                raise TransportDefect(f'{method}: ClientError Message {message!r} not text') from error
         raise StorageError(status, code, message) from error
 
     def _physical_key(self, key: str) -> str:

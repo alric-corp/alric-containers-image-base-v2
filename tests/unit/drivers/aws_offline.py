@@ -201,7 +201,12 @@ def list_versions_xml(*, versions=(), delete_markers=(), is_truncated=False,
     return ''.join(parts).encode('utf-8')
 
 
-def error_xml(code, message=''):
+def error_xml(code, message=None):
+    """An S3 <Error> body. A real S3 error always carries a human-readable <Message>; the
+    default mirrors that (CL-11 §6.1: Message is str or absent). Pass message='' only to
+    test the empty-element wire case, which botocore reads as Message=None."""
+    if message is None:
+        message = f'{code} (synthetic test message)'
     return (f'<?xml version="1.0" encoding="UTF-8"?>'
             f'<Error><Code>{code}</Code><Message>{message}</Message>'
             f'<RequestId>r</RequestId><HostId>h</HostId></Error>').encode('utf-8')

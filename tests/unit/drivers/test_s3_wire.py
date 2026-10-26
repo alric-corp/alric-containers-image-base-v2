@@ -194,6 +194,46 @@ class WireTests(OfflineTestCase):
             tx.put(STATE_KEY, b'{}')
         self.assertEqual(r.sent, 0)
 
+    def test_t23_unparseable_url_in_guard_is_transport_defect(self):
+        # F5 regression. A handler that runs before the generic guard tampers the already
+        # prepared URL to the SAME host with a malformed port. The guard's own URL analysis
+        # then fails: on 0554765 url.port raised a bare ValueError that escaped the guard;
+        # the fix translates it narrowly to TransportDefect, with zero sends. Both the
+        # non-numeric ':bad' and the out-of-range ':65536' reproduce the manifestation.
+        host = f'{BUCKET}.s3.us-east-1.amazonaws.com'
+        for bad_port in ('bad', '65536'):
+            tx = self.tx()
+
+            def tamper(request, _p=bad_port, **kwargs):
+                request.url = request.url.replace(
+                    f'{host}/', f'{host}:{_p}/')
+            # register_first so it runs before the generic guard's before-send.
+            tx._client.meta.events.register_first('before-send.s3.GetObject', tamper)
+            r = self.responder(tx._client)
+            with self.assertRaises(s3.TransportDefect):
+                tx.get(STATE_KEY)
+            self.assertEqual(r.sent, 0, f'{bad_port}: zero sends')
+
+    def test_t23_valid_explicit_port_and_other_host_still_refused_as_host(self):
+        # Preservation (F5): a parseable but unexpected URL (valid explicit port, http, or a
+        # different host) is still refused on the host/scheme/port check, NOT as an
+        # unparseable URL -- the narrow translation only covers an actual parse failure.
+        host = f'{BUCKET}.s3.us-east-1.amazonaws.com'
+        for rewrite in (
+            lambda u: u.replace(f'{host}/', f'{host}:8443/'),   # valid explicit port
+            lambda u: u.replace('https://', 'http://'),          # wrong scheme
+            lambda u: u.replace(f'{BUCKET}.s3', 'evil.s3'),      # wrong host
+        ):
+            tx = self.tx()
+
+            def tamper(request, _r=rewrite, **kwargs):
+                request.url = _r(request.url)
+            tx._client.meta.events.register_first('before-send.s3.GetObject', tamper)
+            r = self.responder(tx._client)
+            with self.assertRaises(s3.TransportDefect):
+                tx.get(STATE_KEY)
+            self.assertEqual(r.sent, 0)
+
     # -- response lost (T-24, T-25) ----------------------------------------- #
 
     def test_t24_transport_exceptions_after_send_are_response_lost(self):
@@ -214,6 +254,54 @@ class WireTests(OfflineTestCase):
                 tx.get(STATE_KEY)
             self.assertIs(caught.exception.__cause__, exc)
             self.assertEqual(r.sent, 1)
+
+    def test_t26_pre_send_transport_error_propagates_untranslated(self):
+        # F1 regression. A transport-class exception raised BEFORE the send (injected at
+        # before-sign) never reached the store, so ResponseLost (remote uncertainty) must
+        # NOT be produced: the original exception propagates. One manifestation per class,
+        # across the five methods, each with zero sends. On 0554765 the driver translated
+        # every one of these to ResponseLost, ignoring the call's sent state.
+        pre_send_classes = [
+            lambda: botocore.exceptions.EndpointConnectionError(endpoint_url='https://synthetic.invalid/'),
+            lambda: botocore.exceptions.ConnectTimeoutError(endpoint_url='https://synthetic.invalid/'),
+            lambda: botocore.exceptions.ConnectionClosedError(endpoint_url='https://synthetic.invalid/'),
+            lambda: botocore.exceptions.SSLError(endpoint_url='https://synthetic.invalid/', error='bad'),
+            lambda: botocore.exceptions.ProxyConnectionError(proxy_url='https://p/'),
+            lambda: urllib3.exceptions.ProtocolError('raw'),
+        ]
+
+        def run(method_call):
+            for make in pre_send_classes:
+                exc = make()
+                tx = self.tx()
+                counter = aws_offline.CountingSends().register(tx._client)
+                aws_offline.inject_before_sign(tx._client, exc)
+                with self.assertRaises(type(exc)) as caught:
+                    method_call(tx)
+                # The SAME original exception, not a ResponseLost wrapping it.
+                self.assertIs(caught.exception, exc)
+                self.assertNotIsInstance(caught.exception, ResponseLost)
+                self.assertEqual(counter.count, 0, 'pre-send: zero sends')
+
+        run(lambda tx: tx.get(STATE_KEY))
+        run(lambda tx: tx.get_version(RECEIPT_KEY, 'V1'))
+        run(lambda tx: tx.put(STATE_KEY, b'{}'))
+        run(lambda tx: tx.put_if_absent(STATE_KEY, b'{}'))
+        run(lambda tx: tx.list_versions('v2/DEV/x/', None, None))
+
+    def test_t26_client_error_still_maps_by_operation_before_send(self):
+        # Preservation (F1): a ClientError whose operation matches is translated by the
+        # operation even when the Stubber never actually sent. This must keep working after
+        # the F1 fix, which only gates the _RESPONSE_LOST branch on sent.
+        import botocore.stub
+        tx = self.tx()
+        stub = botocore.stub.Stubber(tx._client)
+        stub.activate()
+        self.addCleanup(stub.deactivate)
+        stub.add_client_error('get_object', 'AccessDenied', 'denied', 403)
+        with self.assertRaises(StorageError) as caught:
+            tx.get(STATE_KEY)
+        self.assertEqual((caught.exception.status, caught.exception.code), (403, 'AccessDenied'))
 
     def test_t25_body_read_failures_are_response_lost(self):
         # Content-Length larger than the body -> IncompleteReadError on read()

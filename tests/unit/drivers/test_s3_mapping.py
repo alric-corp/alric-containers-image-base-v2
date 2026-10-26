@@ -189,6 +189,39 @@ class MappingTests(OfflineTestCase):
             tx.get_version(RECEIPT_KEY, '')
         self.assertEqual(counter.count, 0)
 
+    def test_t16_non_text_markers_make_zero_calls(self):
+        # F4 regression. A marker of the wrong type must be refused locally with
+        # TransportDefect BEFORE the SDK -- on 0554765 only presence-together and the empty
+        # string were checked, so a non-text marker reached the SDK and produced a
+        # ParamValidationError with one SDK operation started. Six wrong types are checked in
+        # each marker position; nothing reaches the client.
+        tx = self.tx()
+        counter = _counting_client_calls(self.client)
+        wrong = (1, True, b'V', ['V'], {'v': 1}, 1.0)
+        for value in wrong:
+            with self.assertRaises(s3.TransportDefect):
+                tx.list_versions('v2/DEV/x/', value, 'V')          # bad key_marker
+            with self.assertRaises(s3.TransportDefect):
+                tx.list_versions('v2/DEV/x/', 'KM', value)          # bad version_id_marker
+        self.assertEqual(counter.count, 0, 'non-text markers must not reach the SDK')
+
+    def test_t16_opaque_markers_are_accepted_verbatim(self):
+        # Preservation (F4): the markers stay opaque. The literal "null" and valid Unicode
+        # strings are non-empty text and must be accepted and resent byte-for-byte; the
+        # logical-key grammar is never applied to them.
+        for key_marker, version_marker in (
+            ('null', 'null'),
+            ('v2/DEV/receipts/go1-26/x.json', 'V1'),   # looks like a key, still opaque
+            ('réçu-é', 'naïve-ö'),                       # valid Unicode
+            ('a b/c?d=e', '+/='),                         # arbitrary opaque bytes-as-text
+        ):
+            self.stub.add_response('list_object_versions', {'IsTruncated': False}, {
+                'Bucket': BUCKET, 'Prefix': 'v2/DEV/x/', 'KeyMarker': key_marker,
+                'VersionIdMarker': version_marker, 'ExpectedBucketOwner': OWNER})
+            page = self.tx().list_versions('v2/DEV/x/', key_marker, version_marker)
+            self.assertEqual(page.entries, ())
+        self.stub.assert_no_pending_responses()
+
     def test_t17_client_error_translation_preserves_status_code_message(self):
         cases = [
             (412, 'PreconditionFailed'), (409, 'ConditionalRequestConflict'),
@@ -240,6 +273,58 @@ class MappingTests(OfflineTestCase):
         with self.assertRaises(s3.TransportDefect):
             tx._translate_client_error('get', STATE_KEY, non_text_message)
 
+    def test_t35_present_null_message_is_transport_defect(self):
+        # F2 regression (Option B). CL-11 §6.1/C11-24: Message is str or absent. A Message
+        # present but not text -- including None, which is how botocore reads an empty
+        # <Message/> element -- is illegible, so it is a TransportDefect with the ClientError
+        # as cause. On 0554765 a present None was normalised to '' and produced
+        # StorageError(403, 'Denied', ''), so this fails on the base. Code may be empty and
+        # the status keeps its integer value.
+        import botocore.exceptions as be
+        tx = self.tx()
+
+        present_null = be.ClientError(
+            {'ResponseMetadata': {'HTTPStatusCode': 403}, 'Error': {'Code': 'Denied', 'Message': 'x'}},
+            'GetObject')
+        present_null.response['Error']['Message'] = None
+        with self.assertRaises(s3.TransportDefect) as caught:
+            tx._translate_client_error('get', STATE_KEY, present_null)
+        self.assertIs(caught.exception.__cause__, present_null)
+
+        # Absent Message key -> '' (a legible empty message).
+        absent = be.ClientError(
+            {'ResponseMetadata': {'HTTPStatusCode': 404}, 'Error': {'Code': 'NoSuchKey'}},
+            'GetObject')
+        absent.response['Error'].pop('Message', None)
+        with self.assertRaises(StorageError) as caught:
+            tx._translate_client_error('get', STATE_KEY, absent)
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code, caught.exception.message),
+            (404, 'NoSuchKey', ''))
+
+    def test_t35_empty_message_element_on_the_wire_is_transport_defect(self):
+        # F2 regression (Option B). An empty <Message></Message> element in a real parsed
+        # <Error> body is read by botocore as Error.Message=None, a present non-text value,
+        # so it becomes a TransportDefect. A <Message> with text maps normally. This drives
+        # the full parse path via the Stubber's add_client_error (text) and a canned wire
+        # body for the empty element.
+        import io
+        import botocore.response
+
+        # Text message through the normal error path -> StorageError.
+        self.stub.add_client_error('get_object', 'AccessDenied', 'you are denied', 403)
+        with self.assertRaises(StorageError) as caught:
+            self.tx().get(STATE_KEY)
+        self.assertEqual((caught.exception.status, caught.exception.code, caught.exception.message),
+                         (403, 'AccessDenied', 'you are denied'))
+
+        # Empty <Message/> element: botocore parses Error.Message = None -> TransportDefect.
+        empty_element = be_client_error_with_empty_message()
+        with self.assertRaises(s3.TransportDefect) as caught:
+            self.tx()._translate_client_error('get', STATE_KEY, empty_element)
+        self.assertIs(caught.exception.__cause__, empty_element)
+        self.stub.assert_no_pending_responses()
+
 
 def _counting_client_calls(client):
     class Counter:
@@ -250,6 +335,31 @@ def _counting_client_calls(client):
         counter.count += 1
     client.meta.events.register('before-send.s3', bump)
     return counter
+
+
+def be_client_error_with_empty_message():
+    """A ClientError whose response botocore parsed from an empty <Message/> element.
+
+    This proves the empty element is read as Error.Message=None by botocore itself, rather
+    than hand-setting None: we parse a real <Error> body with an empty <Message></Message>
+    through the S3 error parser and assert the resulting Message is None, then wrap it.
+    """
+    import botocore.exceptions as be
+    import botocore.parsers
+    import botocore.model
+
+    body = (b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<Error><Code>Denied</Code><Message></Message>'
+            b'<RequestId>r</RequestId><HostId>h</HostId></Error>')
+    parser = botocore.parsers.RestXMLParser()
+    parsed = parser.parse(
+        {'status_code': 403, 'headers': {}, 'body': body},
+        botocore.model.Shape('Error', {'type': 'structure', 'members': {}}))
+    error_info = parsed.get('Error', {})
+    # botocore's own representation of an empty <Message/> element:
+    assert 'Message' in error_info and error_info['Message'] is None, error_info
+    response = {'ResponseMetadata': {'HTTPStatusCode': 403}, 'Error': error_info}
+    return be.ClientError(response, 'GetObject')
 
 
 if __name__ == '__main__':
