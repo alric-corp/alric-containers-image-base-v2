@@ -224,7 +224,7 @@ O snapshot traz:
 Nessas linhas, o texto em forma de credencial é mascarado. As demais linhas viram `[…]`, e o título do Issue fica só como `title_sha256`. Efeitos:
 
 - **Hashes:** `body_sha256` e `title_sha256` são do texto original, então o fingerprint, o escopo e o mapeamento comparam o original.
-- **Replay:** o planejador sempre lê a forma normalizada, ao vivo ou do snapshot, e chega ao mesmo plano.
+- **Replay:** o planejador sempre lê a forma normalizada, ao vivo ou do snapshot. Por isso o replay reproduz o plano, mas só a leitura ao vivo torna uma operação executável.
 - **Rastreabilidade:** o original não pode ser reconstruído a partir do snapshot, mas o GitHub o guarda, e o SHA-256 confere o que foi lido.
 - **Mascaramento:** quando uma linha de protocolo precisou ser mascarada, o conteúdo fica marcado como `tainted`. Um comentário marcado é ignorado (`credential_shaped_text`), e um corpo marcado é inválido.
 
