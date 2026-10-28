@@ -230,9 +230,9 @@ class S3CallGuard:
             port = url.port
             scheme = url.scheme
             hostname = url.hostname
-        except ValueError as error:
+        except ValueError:
             raise TransportDefect(
-                f'{record.method}: send to an unparseable URL {request.url!r}') from error
+                f'{record.method}: send to an unparseable URL {request.url!r}') from None
         if scheme != 'https' or hostname != self._expected_host or port is not None:
             raise TransportDefect(
                 f'{record.method}: send to {request.url!r}, expected host {self._expected_host}')

@@ -214,6 +214,28 @@ class WireTests(OfflineTestCase):
                 tx.get(STATE_KEY)
             self.assertEqual(r.sent, 0, f'{bad_port}: zero sends')
 
+    def test_t23_unparseable_url_refusal_has_no_cause(self):
+        # F5-R regression. CL-11 §6.1 requires a guard refusal to carry no __cause__
+        # (__cause__ is None). On b84c6b4 the unparseable-URL branch raised the
+        # TransportDefect `from error`, chaining the urlsplit ValueError onto __cause__;
+        # the fix raises `from None`, so the refusal exposes no SDK/parse exception.
+        # The refusal and zero-send behaviour (asserted above) are unchanged.
+        host = f'{BUCKET}.s3.us-east-1.amazonaws.com'
+        for bad_port in ('bad', '65536'):
+            tx = self.tx()
+
+            def tamper(request, _p=bad_port, **kwargs):
+                request.url = request.url.replace(
+                    f'{host}/', f'{host}:{_p}/')
+            tx._client.meta.events.register_first('before-send.s3.GetObject', tamper)
+            r = self.responder(tx._client)
+            with self.assertRaises(s3.TransportDefect) as caught:
+                tx.get(STATE_KEY)
+            self.assertIsNone(
+                caught.exception.__cause__,
+                f'{bad_port}: guard refusal must have __cause__ is None (CL-11 §6.1)')
+            self.assertEqual(r.sent, 0, f'{bad_port}: zero sends')
+
     def test_t23_valid_explicit_port_and_other_host_still_refused_as_host(self):
         # Preservation (F5): a parseable but unexpected URL (valid explicit port, http, or a
         # different host) is still refused on the host/scheme/port check, NOT as an
