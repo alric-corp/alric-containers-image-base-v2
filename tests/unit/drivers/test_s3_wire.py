@@ -321,6 +321,99 @@ class WireTests(OfflineTestCase):
                           'PutObject conditional If-Match: __cause__ must be None (CL-11 §6.1)')
         self.assertEqual(r.sent, 0, 'PutObject conditional If-Match: zero sends')
 
+    def test_t23_non_ascii_conditional_header_present_is_refused(self):
+        # CB-01 regression. A conditional header PRESENT on the wire but carrying a non-ASCII
+        # value (bytes that do not decode as ASCII, e.g. b'\xff') was read by the guard as
+        # ABSENT: _header returns None both for an absent header and for a present, non-ASCII
+        # value (UnicodeDecodeError branch), and the conditional-header checks tested presence
+        # off that None. So on 9737a44 a non-ASCII If-Match on a non-conditional GET, or on a
+        # conditional PutObject, slipped through and the request was SENT. The fix judges
+        # presence on the RAW header value, so a present non-decodable conditional header is
+        # refused with TransportDefect, __cause__ None, zero sends (CL-11 §7.1 item 2.7; §6.1).
+        def set_header(name, value):
+            def tamper(request, _n=name, _v=value, **kwargs):
+                request.headers[_n] = _v
+            return tamper
+
+        def set_param_if_match(value):
+            # before-parameter-build: the SDK then signs If-Match and prepares its wire bytes,
+            # so this does not depend on tampering an already-signed request.
+            def tamper(params, _v=value, **kwargs):
+                params['IfMatch'] = _v
+            return tamper
+
+        # Non-conditional GetObject: a present non-ASCII If-Match / If-None-Match must refuse.
+        get_header_cases = [
+            ('If-Match', b'\xff'),            # non-ASCII bytes
+            ('If-Match', b'"\xff"'),          # non-ASCII bytes, quoted
+            ('If-None-Match', bytearray(b'\xff')),  # non-ASCII bytearray
+        ]
+        for name, value in get_header_cases:
+            tx = self.tx()
+            tx._client.meta.events.register_first(
+                'before-send.s3.GetObject', set_header(name, value))
+            r = self.responder(tx._client)
+            with self.assertRaises(s3.TransportDefect) as caught:
+                tx.get(STATE_KEY)
+            self.assertIsNone(caught.exception.__cause__,
+                              f'GET {name}={value!r}: __cause__ must be None (CL-11 §6.1)')
+            self.assertEqual(r.sent, 0, f'GET {name}={value!r}: zero sends')
+
+        # Conditional PutObject: a present non-ASCII If-Match (never allowed) must refuse.
+        tx = self.tx()
+        tx._client.meta.events.register_first(
+            'before-send.s3.PutObject', set_header('If-Match', b'\xff'))
+        r = self.responder(tx._client)
+        with self.assertRaises(s3.TransportDefect) as caught:
+            tx.put_if_absent(STATE_KEY, b'{}')
+        self.assertIsNone(caught.exception.__cause__,
+                          'PUT cond If-Match=non-ASCII: __cause__ must be None (CL-11 §6.1)')
+        self.assertEqual(r.sent, 0, 'PUT cond If-Match=non-ASCII: zero sends')
+
+        # Parameter-build injection: the SDK signs the header and prepares UTF-8 bytes; the
+        # guard must still refuse the present If-Match on a non-conditional GetObject.
+        tx = self.tx()
+        tx._client.meta.events.register_first(
+            'before-parameter-build.s3.GetObject', set_param_if_match('"\u00ff"'))
+        r = self.responder(tx._client)
+        with self.assertRaises(s3.TransportDefect) as caught:
+            tx.get(STATE_KEY)
+        self.assertIsNone(caught.exception.__cause__,
+                          'GET IfMatch param (UTF-8): __cause__ must be None (CL-11 §6.1)')
+        self.assertEqual(r.sent, 0, 'GET IfMatch param (UTF-8): zero sends')
+
+    def test_t23_conditional_header_controls_preserved(self):
+        # CB-01 controls: the fix refuses a present non-decodable conditional header WITHOUT
+        # breaking the valid cases.
+        # (a) ASCII-value conditional header on a non-conditional GET is still refused (it is
+        #     present and forbidden there), as on the base.
+        tx = self.tx()
+
+        def set_if_match_ascii(request, **kwargs):
+            request.headers['If-Match'] = b'"x"'
+        tx._client.meta.events.register_first('before-send.s3.GetObject', set_if_match_ascii)
+        r = self.responder(tx._client)
+        with self.assertRaises(s3.TransportDefect) as caught:
+            tx.get(STATE_KEY)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertEqual(r.sent, 0)
+
+        # (b) Positive control, non-conditional GET: intact request, no conditional header,
+        #     sent exactly once.
+        tx = self.tx()
+        r = self.responder(tx._client)
+        r.respond(200, b'ok', {'Content-Length': '2'})
+        tx.get(STATE_KEY)
+        self.assertEqual(r.sent, 1)
+
+        # (c) Positive control, conditional PUT: the real signer sets If-None-Match: * and no
+        #     If-Match, so the request passes and is sent once. The fix does not reject it.
+        tx = self.tx()
+        r = self.responder(tx._client)
+        r.respond(200, b'', {'x-amz-version-id': 'V1'})
+        tx.put_if_absent(STATE_KEY, b'{}')
+        self.assertEqual(r.sent, 1)
+
     def test_t23_valid_explicit_port_and_other_host_still_refused_as_host(self):
         # Preservation (F5): a parseable but unexpected URL (valid explicit port, http, or a
         # different host) is still refused on the host/scheme/port check, NOT as an

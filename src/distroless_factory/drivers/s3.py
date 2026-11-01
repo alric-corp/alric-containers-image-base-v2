@@ -151,14 +151,16 @@ class _CallRegistry:
 
 
 def _header(headers, name: str):
-    """A request header decoded as ASCII, or None; a non-ASCII value never matches.
+    """A request header's VALUE decoded as ASCII, or None; a non-ASCII value never matches.
 
-    A non-text value a handler may have written into the request is returned unchanged, so
-    the presence checks that read this header (``is not None``, ``!= '*'``) still refuse a
-    conditional header carrying a non-text value, exactly as on the base. The guard's own
-    type check sits where a value is USED as text -- the Authorization ``startswith`` and
-    the URL ``urlsplit`` (PV-1) -- not here, so this helper never turns a present header
-    into an absent one (CL-11 §7.1 items 4-7).
+    None here means "no usable ASCII value" -- the header is absent OR present with a
+    non-ASCII / non-text value. It must NOT be read as proof of ABSENCE: a present but
+    non-decodable value also returns None (CB-01). Callers that need to know whether a
+    header is present on the wire test ``headers.get(name) is not None`` directly (the
+    conditional-header checks in _before_send do this), and use this helper only to compare
+    a header's decoded VALUE (e.g. If-None-Match == '*'). The guard's type checks sit where
+    a value is USED as text -- the Authorization ``startswith`` and the URL ``urlsplit``
+    (PV-1) -- not here (CL-11 §7.1 items 2.7, 4-7; §6.1).
     """
     value = headers.get(name)
     if value is None:
@@ -265,13 +267,20 @@ class S3CallGuard:
             raise TransportDefect(f'{record.method}: request is not SigV4 signed')
         if _header(headers, 'x-amz-expected-bucket-owner') != self._expected_owner:
             raise TransportDefect(f'{record.method}: wrong or missing expected bucket owner')
+        # Presence of a conditional header is judged on the RAW value, not the decoded one:
+        # a header present on the wire counts as present even when it does not decode as
+        # ASCII (CB-01). _header returns None both for an absent header and for a present
+        # non-ASCII value, so reading presence off its result let a present, non-decodable
+        # If-Match slip through as "absent" and the request was sent (CL-11 §7.1 item 2.7;
+        # §6.1). The allowed VALUE (If-None-Match: *) is still compared on the decoded form.
+        if_none_match_present = headers.get('If-None-Match') is not None
+        if_match_present = headers.get('If-Match') is not None
         if_none_match = _header(headers, 'If-None-Match')
-        if_match = _header(headers, 'If-Match')
         if record.operation == 'PutObject' and record.conditional:
-            if if_none_match != '*' or if_match is not None:
+            if if_none_match != '*' or if_match_present:
                 raise TransportDefect(f'{record.method}: conditional write lost If-None-Match: *')
         else:
-            if if_none_match is not None or if_match is not None:
+            if if_none_match_present or if_match_present:
                 raise TransportDefect(f'{record.method}: unexpected conditional header')
         if record.operation == 'PutObject':
             if _header(headers, 'x-amz-content-sha256') != record.content_sha256_hex:
