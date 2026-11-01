@@ -1,0 +1,8 @@
+{
+  "policy": "promotion",
+  "schema_version": 1,
+  "environment": "HOM",
+  "enabled": false,
+  "units": [],
+  "soak_hours": 6
+}

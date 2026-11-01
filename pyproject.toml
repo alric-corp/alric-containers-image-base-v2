@@ -10,6 +10,12 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []
 
+[project.optional-dependencies]
+# Concrete AWS transports (src/distroless_factory/drivers, CL-11 and CL-13). Exact pins:
+# the drivers rely on botocore and urllib3 behaviour (one send per call, no hidden
+# retry or redirect) that offline tests lock in (CL-11 §2).
+aws = ["boto3==1.43.114", "botocore==1.43.114", "urllib3==2.8.0"]
+
 [project.scripts]
 distroless-factory = "distroless_factory.cli:main"
 

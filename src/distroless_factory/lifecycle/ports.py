@@ -143,7 +143,13 @@ class ImageRegistry(Protocol):
     """Registry operations on exact digests. ``stable`` writes are not fenceable (A.4)."""
 
     def read_stable(self, environment: Environment, artifact: str) -> StableObservation:
-        """Where ``stable`` points now. A tag on more than one image raises ``Indeterminate``."""
+        """Where ``stable`` points now in the repository of ``artifact`` in ``environment``.
+
+        ``digest`` is the single image the tag designates; ``None`` only when the registry
+        confirms that no image of that repository carries the tag. An answer that names
+        more than one image for the tag, or that cannot be interpreted, raises
+        ``Indeterminate``; a missing or unreachable repository is never absence.
+        """
         ...
 
     def copy_image(self, image: ImageCandidate, source: Environment, target: Environment) -> None:
@@ -155,6 +161,13 @@ class ImageRegistry(Protocol):
 
     def write_stable(self, environment: Environment, image: ImageCandidate) -> None:
         """Point ``stable`` at ``image.digest`` using its original index manifest.
+
+        The original manifest is the exact bytes stored under ``image.digest`` in the
+        repository of ``image.artifact`` in ``environment``: read by digest, never by tag,
+        never rebuilt or re-serialized, and proven by their SHA-256 before any write.
+        Bytes that do not prove the digest, a repository that does not hold the complete
+        index, or a ``stable`` that cannot move there raise ``RecordIntegrityError``; a
+        proof that fails sends no write.
 
         No compare-and-swap. Idempotent when stable already points there. Success is
         established only by a later ``read_stable``, never by this call returning.

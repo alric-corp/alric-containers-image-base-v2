@@ -1,0 +1,11 @@
+{
+  "policy": "promotion",
+  "schema_version": 1,
+  "environment": "DEV",
+  "enabled": true,
+  "units": [
+    {"unit": "go1-26", "members": ["go1-26", "go1-26-dev"]},
+    {"unit": "python3-14", "members": ["python3-14"]}
+  ],
+  "soak_hours": 0
+}

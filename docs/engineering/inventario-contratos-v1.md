@@ -8,6 +8,18 @@
 | Finalidade | Listar tudo que a V1 expõe para fora dela ou que outro componente consome, para que a V2 classifique cada item antes de escrever código. O plano V2 exige essa classificação: **P** preservar tal qual · **C** substituir com compatibilidade (adapter ou contrato versionado) · **A** alterar deliberadamente (com registro de decisão) · **D** descontinuar |
 | Coluna "Proposta" | Minha recomendação. A coluna **Decisão** fica para o owner |
 
+> **Estado em 2026-10-23: V1 aposentada na AWS.** O owner destruiu todos os recursos AWS da V1, em DEV e HOM: repositórios ECR, imagens (com assinaturas, atestações e referrers), buckets do release store e seus históricos. O que este inventário descreve como recurso vivo deixou de existir, e ele passa a valer só como referência de requisitos, semântica e lições, lida no Git da V1. Nenhum dado, imagem ou registro da V1 é lido, migrado ou adotado pela V2, que constrói o próprio ambiente do zero.
+>
+> | Trecho | Situação |
+> | --- | --- |
+> | §1 contas, regiões, buckets e roles; §2 objetos e históricos do release store | buckets e históricos destruídos; as contas continuam e recebem o ambiente da V2 (CL-10) |
+> | §4 os 32 repositórios `image-base-<framework>`, o `stable`, as assinaturas, atestações e referrers, a mutabilidade e a lifecycle aplicadas | destruídos; nomes, semântica de escrita e políticas seguem como convenção e lição do código da V1 |
+> | §4 e T1: aceitar a identidade de assinatura da V1 durante a transição | sem objeto: não resta artefato da V1 a verificar; a V2 aceita só o próprio produtor (D5, roadmap) |
+> | §10 e T2: alvos mutáveis da V1 e os crons que os escrevem | os alvos não existem; os workflows da V1 seguem desabilitados e não devem ser reativados |
+> | §10.1: certificação FULL do catálogo | o workflow não existe mais; a V2 segue o modelo por unidade |
+> | §1, §11 e T8: roles e trusts da V1, o backend do Terraform da V1 e o bucket de analytics | presumidos destruídos com o resto; confirmados por leitura no inventário de ambiente limpo (KI-09) antes do primeiro apply da V2 |
+> | §14: saúde operacional da V1 | mede recursos destruídos |
+
 Convenção: o que está marcado **(fato)** foi lido no código ou na configuração. O que vem de sessões anteriores e pode ter mudado está marcado **(verificar)**.
 
 ---

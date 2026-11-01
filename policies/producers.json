@@ -1,0 +1,11 @@
+{
+  "policy": "producers",
+  "schema_version": 1,
+  "producers": [
+    {
+      "repository": "alric-corp/alric-containers-image-base-v2",
+      "repository_id": 1424800881,
+      "owner_id": 178685987
+    }
+  ]
+}

@@ -25,16 +25,37 @@ capacidades, com domínio puro e a linha de comando `distroless-factory`.
 > métodos de `TerminalReceipts` sobre um transporte injetado, com JSON canônico,
 > enumeração completa de versões, create-once verificado e a matriz de erros da porta,
 > testado sobre o modelo S3 de referência e um dublê roteirizado, sem SDK, rede ou AWS.
-> O contrato do segundo adapter, `UnitStates` (CL-07 §A), está publicado e em
-> implementação. Isso não comprova conformidade com a AWS nem autoriza operação. Ver
+> A CO-03 foi integrada (`45f6dd3`, merge `c69d75f`): `S3UnitStates` grava os estados
+> mutáveis por artefato com uma escrita sem condição e uma releitura exata. O aceite
+> escrito da demonstração DEV (KI-06, merge `f4cb616`) roda os casos de uso reais sobre
+> os dois adapters S3, offline, e o reforço de testes do backlog entrou em `bd0a24d`
+> (632 testes). Em 2026-10-23 o owner aposentou a V1 na AWS: a próxima fase constrói o
+> ambiente AWS da V2 do zero e começa os testes reais. Isso não comprova conformidade com a AWS nem autoriza operação. Ver
 > [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md) e o
 > [`docs/engineering/roadmap-v2.md`](docs/engineering/roadmap-v2.md), com os marcos
-> até a substituição da V1 e a definição objetiva de pronto.
+> até a entrada em operação da V2 e a definição objetiva de pronto.
+
+A fase AWS tem os contratos CL-08 (políticas/relógio), CL-09 (composição/CLI),
+CL-10 (fundação DEV), CL-11 (transporte S3) e CL-13 (ECR) consolidados nesta
+entrega offline. Nesta rodada sem Claude, Codex coordena a CO-06: Kiro implementa
+o Terraform (48 caminhos), Codex o driver S3 (seis), com revisão cruzada e um gate.
+As confirmações pendentes do owner estão no roadmap; a fundação não foi aplicada.
+A role externa `itau-github-repo-factory-distroless-v2` já foi criada por CLI, com
+autorização do owner: uma única policy inline, ECR limitado ao prefixo `image-base-*`
+na conta/região DEV e trust GitHub OIDC com IDs fixos e
+qualquer branch (`refs/heads/*`). A demonstração real exige um workflow autorizado
+e código publicado; a criação da role não demonstra autenticação ou promoção.
+A role de conformidade continua separada e gerenciada pela IaC. A correção da
+revisão de `885841d` está na base desta rodada; as entregas CO-06 serão integradas
+localmente pelo Codex após as revisões, preservando a worktree e a branch do Claude.
 
 ## Requisitos
 
 - Python 3.12 ou mais novo.
-- Nenhuma dependência de runtime. A instalação baixa `setuptools` para o build.
+- Núcleo sem dependência de runtime. A instalação baixa `setuptools` para o build.
+- Extra opcional `aws` com `boto3`, `botocore` e `urllib3` pinados para os drivers
+  futuros. A adoção continua pendente da confirmação D8j; a declaração do extra
+  não constitui validação hospedada.
 
 ## Instalar
 
@@ -42,6 +63,8 @@ capacidades, com domínio puro e a linha de comando `distroless-factory`.
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -e .   # desenvolvimento
 .venv/bin/python -m pip install .      # instalação normal
+# Após D8j, para desenvolver os drivers/rodar sua suíte (CO-06 em diante):
+.venv/bin/python -m pip install -e '.[aws]'
 ```
 
 ## Testar
@@ -53,7 +76,10 @@ Da raiz do repositório, com o pacote instalado no venv:
 ```
 
 Os testes não acessam rede nem AWS. `tests/architecture` lê o código-fonte e
-recusa dependências fora das fronteiras declaradas.
+recusa dependências fora das fronteiras declaradas por módulo. Os testes futuros
+do driver S3 exigem o extra `aws`, usam credenciais de exemplo em ambiente isolado
+e substituem o envio. Runners hospedados ficam em `hosted/`, fora da descoberta,
+e só rodam em janelas autorizadas.
 
 ## Executar
 
@@ -82,3 +108,4 @@ Em texto, a recusa vai para stderr.
 - [`docs/engineering/acordo-de-trabalho.md`](docs/engineering/acordo-de-trabalho.md): frentes, escritor único, branches e limites.
 - [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md): tarefas com responsável, SHA-base e aceite.
 - [`docs/engineering/inventario-contratos-v1.md`](docs/engineering/inventario-contratos-v1.md) e [`docs/engineering/decisoes-pre-v2-00.md`](docs/engineering/decisoes-pre-v2-00.md): insumos da V1.
+- Fase AWS: [CL-08](docs/engineering/contrato-politicas-relogio-cl-08.md), [CL-09](docs/engineering/contrato-composicao-cli-cl-09.md), [CL-10](docs/engineering/contrato-ambiente-aws-cl-10.md), [CL-11](docs/engineering/contrato-transporte-s3-cl-11.md) e [CL-13](docs/engineering/contrato-registry-ecr-cl-13.md).
