@@ -326,6 +326,22 @@ def _operation_name(kwargs) -> str:
 
 def _validate_client(client, *, bucket: str, expected_owner: str, region: str) -> None:
     """Reject, before any request, every misconfiguration CL-11 §4.2 can detect."""
+    problems = _client_problems(client, bucket=bucket, expected_owner=expected_owner,
+                                region=region)
+    if problems:
+        raise ValueError('S3 client rejected: ' + '; '.join(problems))
+
+
+def _client_problems(client, *, bucket: str, expected_owner: str, region: str) -> list:
+    """The CL-11 §4.2 client/bucket/owner/region problems as a list, without raising for them.
+
+    A wrong-TYPE client still raises ``TypeError`` immediately (§4.2 keeps that class for a
+    client that is not a botocore client), because it cannot be inspected further. Every
+    other misconfiguration is COLLECTED and returned, so the caller can list it alongside
+    the transport-level problems (base_prefix / max_keys) in a single rejection that names
+    all violated rules (PV-2, §4.2). This pure collector reads only the client's declared
+    configuration and never sends a request or registers a hook.
+    """
     problems = []
     if not isinstance(client, botocore.client.BaseClient):
         raise TypeError(f'client must be a botocore client, got {client!r}')
@@ -367,8 +383,7 @@ def _validate_client(client, *, bucket: str, expected_owner: str, region: str) -
             problems.append(f'endpoint_url must be {expected_endpoint}, '
                             f'got {getattr(meta, "endpoint_url", None)!r}')
 
-    if problems:
-        raise ValueError('S3 client rejected: ' + '; '.join(problems))
+    return problems
 
 
 def _retries(config) -> dict:
@@ -389,13 +404,20 @@ class S3Transport:
 
     def __init__(self, client: botocore.client.BaseClient, *, bucket: str, expected_owner: str,
                  region: str, base_prefix: str = '', max_keys: int | None = None) -> None:
+        # Every pure check of BOTH layers runs BEFORE the guard is built, because building
+        # the guard registers the four hooks on the injected client. A rejected construction
+        # must leave no new hook and the client still usable (CL-11 §4.2; F3), and must list
+        # ALL violated rules in one rejection -- the transport-level ones (base_prefix,
+        # max_keys) together with the client ones (bucket, owner, region, config). On the
+        # base, the transport-level checks raised before _validate_client ran, so when both
+        # layers were wrong only the transport rules were named (PV-2). The client problems
+        # are now collected and aggregated here; a wrong-TYPE client still raises TypeError
+        # inside _client_problems (§4.2 keeps that class). No broad capture.
         problems = _base_prefix_problems(base_prefix)
         if max_keys is not None and (type(max_keys) is not int or not 1 <= max_keys <= 1000):
             problems.append('max_keys must be None or an int in 1..1000')
-        # Every transport-level check runs BEFORE the guard is built, because building the
-        # guard registers the four hooks on the injected client. A rejected construction
-        # must leave no new hook and the client still usable (CL-11 §4.2; F3). The guard's
-        # own client validation likewise precedes its hook registration.
+        problems += _client_problems(client, bucket=bucket, expected_owner=expected_owner,
+                                     region=region)
         if problems:
             raise ValueError('S3Transport rejected: ' + '; '.join(problems))
         self._guard = S3CallGuard(client, bucket=bucket, expected_owner=expected_owner,

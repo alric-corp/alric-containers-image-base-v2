@@ -135,6 +135,70 @@ class ConfigTests(OfflineTestCase):
         self.transport(client=self._good_client(), base_prefix='')
         self.transport(client=self._good_client(), base_prefix='runs/w1/')
 
+    def test_t03_rejection_lists_all_violated_rules_across_both_layers(self):
+        # PV-2 regression. CL-11 §4.2 requires the constructor to list ALL violated rules
+        # before registering any hook and without a request. On the base, S3Transport's
+        # transport-level checks (base_prefix / max_keys) raised before the client checks
+        # (bucket / owner / region / config) ran, so a construction that violated BOTH layers
+        # named only the transport rule. The fix aggregates the pure checks of both layers,
+        # so a single ValueError names every violated rule. Each rejection stays ValueError,
+        # with zero sends and zero new guard hooks; the client remains usable afterwards.
+        BUCKET_FRAG = 'bucket must match'
+        MAX_KEYS_FRAG = 'max_keys must be None or an int'
+
+        def hooks(client):
+            return len(list(
+                client.meta.events._emitter._handlers.prefix_search('before-send.s3')))
+
+        def construct(client, **extra):
+            counter = aws_offline.CountingSends()
+            client.meta.events.register('before-send.s3', counter)
+            before = hooks(client)
+            kwargs = dict(bucket=BUCKET, expected_owner=OWNER, region='us-east-1')
+            kwargs.update(extra)
+            error = None
+            message = ''
+            try:
+                s3.S3Transport(client, **kwargs)
+            except (ValueError, TypeError) as exc:
+                error = type(exc).__name__
+                message = str(exc)
+            return error, message, counter.count, hooks(client) - before
+
+        # Isolated client-layer violation: only the bucket rule is named.
+        error, message, sends, added = construct(self._good_client(), bucket='bad.bucket')
+        self.assertEqual(error, 'ValueError')
+        self.assertIn(BUCKET_FRAG, message)
+        self.assertNotIn(MAX_KEYS_FRAG, message)
+        self.assertEqual((sends, added), (0, 0))
+
+        # Isolated transport-layer violation: only the max_keys rule is named.
+        error, message, sends, added = construct(self._good_client(), max_keys=0)
+        self.assertEqual(error, 'ValueError')
+        self.assertIn(MAX_KEYS_FRAG, message)
+        self.assertNotIn(BUCKET_FRAG, message)
+        self.assertEqual((sends, added), (0, 0))
+
+        # Combined violation of both layers: BOTH rules are named in one rejection.
+        error, message, sends, added = construct(
+            self._good_client(), bucket='bad.bucket', max_keys=0)
+        self.assertEqual(error, 'ValueError')
+        self.assertIn(BUCKET_FRAG, message)
+        self.assertIn(MAX_KEYS_FRAG, message)
+        self.assertEqual((sends, added), (0, 0))
+
+        # Positive control: a valid construction builds the guard (hooks installed) and
+        # sends nothing; the client it rejected earlier is still usable here.
+        reused = self._good_client()
+        error, message, sends, added = construct(reused, bucket='bad.bucket', max_keys=0)
+        self.assertEqual(error, 'ValueError')
+        self.assertEqual((sends, added), (0, 0))
+        transport = self.transport(client=reused, base_prefix='runs/w1/')
+        responder = aws_offline.CannedResponder().register(reused)
+        responder.respond(200, b'ok', {'Content-Length': '2'})
+        self.assertEqual(transport.get('v2/DEV/state/go1-26.json'), b'ok')
+        self.assertEqual(responder.sent, 1)
+
     def test_t04_method_signatures_match_the_protocols(self):
         for protocol, methods in ((ReceiptTransport, ('put_if_absent', 'list_versions', 'get_version')),
                                   (StateTransport, ('put', 'get'))):
