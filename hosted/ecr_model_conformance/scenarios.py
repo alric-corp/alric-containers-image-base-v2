@@ -993,16 +993,35 @@ def _switchable_hypotheses() -> list:
         bb.put_image(ACCOUNT, REGION, repositoryName=REPO, imageManifest=m.text, imageTag="r1")
         return bb.batch_get_image(ACCOUNT, REGION, repositoryName=REPO, imageIds=[{"imageTag": "r1"}],
                                   acceptedMediaTypes=[images.DOCKER_MANIFEST_V2])
+    def expect_h04(reading, o):
+        # F1: the declared property is checked, not just that images is non-empty.
+        if not isinstance(o, Returned):
+            return False
+        imgs = o.response.get("images", [])
+        fails = o.response.get("failures", [])
+        stored = IMG["S"].child_manifests()[0]
+        if reading is False:
+            # no translation of a by-tag read whose stored type is not accepted:
+            # the item fails with ImageNotFound, and nothing is returned.
+            return (not imgs and bool(fails)
+                    and fails[0].get("failureCode") == "ImageNotFound")
+        # reading True: exactly one image, carrying the TRANSLATED bytes of the
+        # REQUESTED type, whose sha256 is NOT the stored OCI digest.
+        if len(imgs) != 1 or fails:
+            return False
+        got = imgs[0]
+        manifest = got.get("imageManifest")
+        translated_digest = images._digest(manifest) if isinstance(manifest, str) else None
+        return (got.get("imageManifestMediaType") == images.DOCKER_MANIFEST_V2
+                and isinstance(manifest, str)
+                and manifest != stored.text            # not the stored bytes
+                and translated_digest != stored.digest)  # different sha256
+
     out.append(Scenario("SC-H04", ("H-04", "M-35"), "H-04 switchable", "False (default): no translation, "
-                         "ImageNotFound; True: synthetic bytes of the requested type, different "
-                         "sha256 from the stored digest",
+                         "ImageNotFound; True: synthetic bytes of the requested type "
+                         "(DOCKER_MANIFEST_V2), different sha256 from the stored OCI digest",
                          make("H-04", "translate_on_tag_read", (False, True), b_h04,
-                              expect=lambda r, o: (
-                                  isinstance(o, Returned) and (
-                                      (not o.response.get("images")
-                                       and (o.response.get("failures") or [{}])[0].get("failureCode")
-                                       == "ImageNotFound") if r is False
-                                      else bool(o.response.get("images"))))),
+                              expect=expect_h04),
                          hypothesis_field="translate_on_tag_read",
                          xref="não decidido pela CL-13 (nunca lê por tag)"))
 
@@ -1069,11 +1088,32 @@ def _switchable_hypotheses() -> list:
         _seed_and_put(bb, IMG["A"], tag="r1")
         bb.put_image(ACCOUNT, REGION, repositoryName=REPO, imageManifest=IMG["A"].text, imageTag="stable")
         return bb.describe_images(ACCOUNT, REGION, repositoryName=REPO, imageIds=[{"imageTag": "stable"}])
+    def expect_h13(reading, o):
+        # F1: distinguish one-entry-per-image from one-entry-per-tag by the entry
+        # cardinality, the tags each entry carries, and the shared digest — not by
+        # a non-empty imageDetails. The image (IMG["A"]) carries tags r1 and stable.
+        if not isinstance(o, Returned):
+            return False
+        details = o.response.get("imageDetails", [])
+        if not details:
+            return False
+        digest = IMG["A"].digest
+        if any(d.get("imageDigest") != digest for d in details):
+            return False
+        tag_sets = [set(d.get("imageTags", [])) for d in details]
+        if reading is False:
+            # one entry per image: a single entry carrying BOTH tags.
+            return len(details) == 1 and tag_sets[0] == {"r1", "stable"}
+        # one entry per tag: two entries, each exactly one tag, together {r1, stable}.
+        return (len(details) == 2
+                and all(len(t) == 1 for t in tag_sets)
+                and set().union(*tag_sets) == {"r1", "stable"})
+
     out.append(Scenario("SC-H13", ("H-13",), "H-13 switchable", "False (default): one entry per "
-                         "image with all tags; True: one entry per tag",
+                         "image carrying both tags {r1, stable}; True: one entry per tag "
+                         "(two entries, one tag each, same digest)",
                          make("H-13", "describe_images_entry_per_tag", (False, True), b_h13,
-                              expect=lambda r, o: isinstance(o, Returned)
-                              and bool(o.response.get("imageDetails"))),
+                              expect=expect_h13),
                          hypothesis_field="describe_images_entry_per_tag", xref="K-08 / H-13"))
 
     def b_h18(b, reading):
@@ -1264,45 +1304,59 @@ def _fixed_hypotheses() -> list:
           "disagreeing tag+digest in DescribeImages is ImageNotFoundException (shared with SC-M28)",
           run_h28, xref="K-03 / H-30")
 
-    def run_h29(b):  # re-push of same digest with another declared type keeps stored type
-        # F2: actually perform the SECOND attempt the roteiro describes (the repush
-        # that declares a different media type) and CHECK the stored type is the
-        # one from the first push — not merely assert the final read.
+    def run_h29(b):  # re-push of the SAME digest with another declared type
+        # F2: the second attempt re-pushes the EXACT bytes of the first push (same
+        # digest), declaring a DIFFERENT imageManifestMediaType. Those exact bytes
+        # already carry their own mediaType (OCI_MANIFEST), so the declared type
+        # conflicts with the manifest's own type: under the model's documented
+        # media_type_conflict reading (default "reject") PutImage raises
+        # InvalidParameterException (H-19), so the stored image is untouched — its
+        # type stays the first push's and NO second image is minted. We check the
+        # rejection AND the full inventory (describe_images WITHOUT imageIds), so a
+        # second image anywhere in the repository fails the scenario.
+        #
+        # This uses the model's own H-19 default, not a new reading, so there is no
+        # incompatibility between H-19 and this stimulus; §6/§7 of the roteiro note
+        # the dependency. The bytes are NOT reserialised: re-serialising would be a
+        # different digest, which is the very defect this corrects.
         import json as _json
         _mk(b, "plain", mutability="MUTABLE")
         m = IMG["S"].child_manifests()[0]
-        first_type = _json.loads(m.text)["mediaType"]
+        first_type = _json.loads(m.text)["mediaType"]  # the manifest's own type
+        other_type = images.DOCKER_MANIFEST_V2         # a DIFFERENT declared type
         b.seed_blobs(ACCOUNT, REGION, "plain", *m.blobs)
         first = b.put_image(ACCOUNT, REGION, repositoryName="plain", imageManifest=m.text)
-        # the stimulus: re-push the SAME digest, this time declaring a DIFFERENT type
-        # via imageManifestMediaType on a manifest whose own mediaType is stripped,
-        # so the only declared type is the override.
-        doc = _json.loads(m.text)
-        doc.pop("mediaType", None)
-        typeless = _json.dumps(doc, sort_keys=True, separators=(",", ":"))
-        other_type = images.DOCKER_MANIFEST_V2
-        b.seed_blobs(ACCOUNT, REGION, "plain", *m.blobs)
-        repush = b.put_image(ACCOUNT, REGION, repositoryName="plain", imageManifest=typeless,
+        first_ok = isinstance(first, Returned) and \
+            first.response.get("image", {}).get("imageId", {}).get("imageDigest") == m.digest
+        # the second attempt: the EXACT same bytes, conflicting declared type.
+        repush = b.put_image(ACCOUNT, REGION, repositoryName="plain", imageManifest=m.text,
                              imageManifestMediaType=other_type)
-        # read back and confirm the stored type is still the first push's type,
-        # AND the repush did not mint a second image (same digest kept).
-        read = b.describe_images(ACCOUNT, REGION, repositoryName="plain",
-                                 imageIds=[{"imageDigest": m.digest}])
-        kept = False
-        if isinstance(read, Returned):
-            details = read.response.get("imageDetails", [])
-            kept = (len(details) == 1
-                    and details[0].get("imageManifestMediaType", first_type) == first_type)
-        repush_handled = isinstance(repush, (Returned, Raised))
-        ok = repush_handled and kept
-        return Observation(read,
-                           f"repush declared {other_type}; stored type kept as first push: {kept}; "
-                           f"repush outcome {type(repush).__name__}",
-                           verdict=verdict_from(
-                               ok, "repush of the same digest keeps the first push's media type",
-                               f"repush={type(repush).__name__}, stored_type_kept={kept}"))
-    fixed("H-29", "H-29 fixed", "a re-push of the same digest with another declared type keeps "
-          "the media type stored on the first push", run_h29)
+        rejected = isinstance(repush, Raised) and repush.code == "InvalidParameterException"
+        # full inventory: exactly one image, the first digest, the first type, and
+        # NO second image of any kind.
+        inv = b.describe_images(ACCOUNT, REGION, repositoryName="plain")
+        single_kept = False
+        if isinstance(inv, Returned):
+            details = inv.response.get("imageDetails", [])
+            single_kept = (len(details) == 1
+                           and details[0].get("imageDigest") == m.digest
+                           and details[0].get("imageManifestMediaType") == first_type)
+        ok = first_ok and rejected and single_kept
+        return Observation(
+            inv,
+            f"first push {m.digest[:14]}… type={first_type}; repush of the SAME bytes with "
+            f"{other_type} -> {type(repush).__name__}"
+            + (f"({repush.code})" if isinstance(repush, Raised) else "")
+            + f"; inventory single image kept: {single_kept}",
+            verdict=verdict_from(
+                ok,
+                "repush of the exact first-push bytes with a conflicting declared type is "
+                "InvalidParameterException; inventory keeps exactly one image of the first type",
+                f"first_ok={first_ok}, rejected={rejected}, single_kept={single_kept}"))
+    fixed("H-29", "H-29 fixed", "a re-push of the SAME digest (exact first-push bytes) declaring a "
+          "conflicting media type is rejected (InvalidParameterException under the default "
+          "media_type_conflict reading); the stored type is kept and no second image is created",
+          run_h29)
     return out
 
 
