@@ -125,6 +125,28 @@ class MessageTests(unittest.TestCase):
         parsed = parse_message(review_request(revisor='Kiro Crew'))
         self.assertIn('field revisor must be one of the canonical agents', validate_message(parsed, 'CL-16', GIT))
 
+    def test_github_copilot_is_accepted_in_every_agent_field(self):
+        report = message('IMPLEMENTATION_REPORT', 'CL-16', FINAL, agente='GitHub Copilot', base_sha=BASE,
+                         final_sha=FINAL, testes='3.12 10/10; 3.15 10/10')
+        self.assertEqual(validate_message(parse_message(report), 'CL-16', GIT), [])
+        self.assertEqual(validate_message(parse_message(review_request(solicitante='GitHub Copilot')), 'CL-16', GIT), [])
+        self.assertEqual(validate_message(parse_message(review_request(revisor='GitHub Copilot')), 'CL-16', GIT), [])
+        decision = message('OWNER_DECISION', 'CL-16', 'none', decisao='aceite',
+                           registrado_por='GitHub Copilot', referencia='conversa de 2026-11-01')
+        self.assertEqual(validate_message(parse_message(decision), 'CL-16', GIT), [])
+        integration = message('INTEGRATION_REPORT', 'CL-16', FINAL, integrador='GitHub Copilot', integrated_sha=FINAL,
+                              branch_destino='develop', forma='fast-forward', testes='3.12 10/10; 3.15 10/10')
+        self.assertEqual(validate_message(parse_message(integration), 'CL-16', GIT), [])
+
+    def test_only_the_exact_github_copilot_spelling_is_accepted(self):
+        # The message field block strips surrounding spaces, so a trailing space is
+        # normalized away here; it is rejected at the Project field layer (test_planner).
+        for wrong in ('Copilot', 'Github Copilot', 'GitHub copilot', 'Kiro Crew'):
+            with self.subTest(wrong=wrong):
+                parsed = parse_message(review_request(revisor=wrong))
+                self.assertIn('field revisor must be one of the canonical agents',
+                              validate_message(parsed, 'CL-16', GIT))
+
     def test_implementation_report_must_descend_from_its_base(self):
         good = parse_message(message('IMPLEMENTATION_REPORT', 'CL-16', FINAL, agente='Claude Code', base_sha=BASE,
                                      final_sha=FINAL, testes='3.12 10/10; 3.15 10/10'))

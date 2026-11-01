@@ -1,7 +1,7 @@
 <!-- factory-distroless:v1 msg=IMPLEMENTATION_REPORT task=<TASK-ID> sha=<SHA final, 40 hex> -->
 ## HANDOFF — IMPLEMENTATION_REPORT
 
-- agente: <Kiro Worker, Codex ou Claude Code>
+- agente: <Kiro Worker, Codex, Claude Code ou GitHub Copilot>
 - base_sha: <SHA-base, 40 hex>
 - final_sha: <SHA final, 40 hex, igual ao do marcador>
 - testes: <contagens reais por versão, por exemplo 3.12 98/98; 3.15 98/98; 0 skips>

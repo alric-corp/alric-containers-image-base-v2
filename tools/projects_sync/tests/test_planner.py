@@ -1180,5 +1180,55 @@ class R204CommentIdentityTests(unittest.TestCase):
             plan_for(same_body)
 
 
+class GitHubCopilotAgentTests(unittest.TestCase):
+    """The CL-16 amendment recognizes GitHub Copilot as a canonical agent identity, and nothing else."""
+
+    def test_github_copilot_is_accepted_in_the_project_field_and_the_ledger(self):
+        # Project field: a manifest entry with the Project agent set to GitHub Copilot plans its creation.
+        plan = plan_for(f.github(), [f.entry('CL-16', agente='GitHub Copilot')])
+        self.assertEqual(plan['invalid'], [])
+        self.assertIn(('Agente responsável', 'GitHub Copilot'),
+                      [(o['field'], o['value']) for o in ops(plan, 'set_field')])
+        # Work Ledger: implementador and revisor accept GitHub Copilot without an InputError.
+        ledger = plan_for(f.github(), [f.entry('IN-90', frente='IN', agente='GitHub Copilot')],
+                          ledger=f.ledger({'id': 'IN-90', 'implementador': 'GitHub Copilot',
+                                           'revisor': 'GitHub Copilot'}))
+        self.assertNotIn('ledger_agent_differs', kinds(ledger['signals']))
+
+    def test_only_the_exact_spelling_is_a_canonical_project_value(self):
+        # A near-miss or trailing space is never overwritten: it is kept only as a non-canonical hash.
+        for wrong in ('Copilot', 'Github Copilot', 'GitHub copilot', 'GitHub Copilot ', 'Kiro Crew'):
+            with self.subTest(wrong=wrong):
+                snapshot, manifest, writer_state = f.in_sync()
+                snapshot['items'][0]['fields']['Agente responsável'] = wrong
+                plan = plan_for(snapshot, manifest, writer_state)
+                self.assertEqual(ops(plan, 'set_field'), [])
+                self.assertEqual([(c['kind'], c['field'], c['current']) for c in plan['conflicts']],
+                                 [('non_canonical_value', 'Agente responsável',
+                                   {'non_canonical_sha256': sha256_text(wrong)})])
+
+    def test_a_near_miss_manifest_agent_is_refused(self):
+        for wrong in ('Copilot', 'Github Copilot', 'GitHub copilot', 'GitHub Copilot ', 'Kiro Crew'):
+            with self.subTest(wrong=wrong):
+                plan = plan_for(f.github(), [f.entry('CL-16', agente=wrong)])
+                self.assertEqual(plan['operations'], [])
+                self.assertIn('Agente responsável must be one of the Project values', plan['invalid'][0]['problems'])
+
+    def test_a_near_miss_ledger_agent_is_refused(self):
+        for wrong in ('Copilot', 'Github Copilot', 'GitHub copilot', 'GitHub Copilot ', 'Kiro Crew'):
+            with self.subTest(wrong=wrong):
+                with self.assertRaisesRegex(InputError, 'implementador must be one of the canonical agents'):
+                    plan_for(f.github(), [], ledger=f.ledger({'id': 'IN-90', 'implementador': wrong}))
+
+    def test_github_copilot_reviewing_its_own_implementation_stays_unverified(self):
+        review = reviewed_plan(f.ledger(reviewed(implementer='GitHub Copilot', reviewer='GitHub Copilot')),
+                               comments=[f.comment('C1', review_request(reviewer='GitHub Copilot')),
+                                         f.comment('C2', review_result(reviewer='GitHub Copilot',
+                                                                       parecer_sha256='c' * 64))],
+                               agente='GitHub Copilot')['tasks'][0]['derived']['review']
+        self.assertEqual(review['state'], 'REVIEW_UNVERIFIED')
+        self.assertIn('the reviewer is the implementer', review['reasons'])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -402,6 +402,20 @@ class F5SnapshotTests(unittest.TestCase):
         self.assertEqual(check_issue_sections(issue['body']), [])
         self.assertEqual(normalize_github(snapshot), snapshot)
 
+    def _agent_field(self, value):
+        item = f.item_node(1)
+        item['fieldValues']['nodes'][1]['text'] = value
+        snapshot = read(f.FakeGh(issue_pages=[[f.issue_node(1, body=f.issue_body('CL-16'))]], item_pages=[[item]]))
+        return snapshot['items'][0]['fields']['Agente responsável']
+
+    def test_github_copilot_is_kept_verbatim_as_a_canonical_project_agent(self):
+        self.assertEqual(self._agent_field('GitHub Copilot'), 'GitHub Copilot')
+
+    def test_a_near_miss_github_copilot_agent_is_kept_only_as_a_hash(self):
+        for wrong in ('Copilot', 'Github Copilot', 'GitHub copilot', 'GitHub Copilot ', 'Kiro Crew'):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(self._agent_field(wrong), {'non_canonical_sha256': sha256_text(wrong)})
+
     def test_the_view_reads_like_the_original_for_every_protocol_rule(self):
         request = f.message('REVIEW_REQUEST', 'CL-16', f.SHAS['delivery'], solicitante='Kiro Conductor', revisor='Codex',
                             reviewed_sha=f.SHAS['delivery'], base_sha=f.SHAS['base'])

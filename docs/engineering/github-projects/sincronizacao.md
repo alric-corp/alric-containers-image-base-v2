@@ -102,7 +102,7 @@ A sincronização contínua está especificada, mas **não está ativada**. Nest
 | --- | --- |
 | `codigo_status` | um dos códigos da tabela abaixo |
 | `causa_bloqueio` | texto não vazio, obrigatório com `BLOCKED` |
-| `implementador` | agente canônico: `Kiro Conductor`, `Kiro Worker`, `Codex`, `Claude Code` ou `Owner` |
+| `implementador` | agente canônico: `Kiro Conductor`, `Kiro Worker`, `Codex`, `Claude Code`, `GitHub Copilot` ou `Owner` |
 | `revisor` | agente canônico |
 | `confirmacoes_owner` | lista de confirmações do owner, uma por decisão |
 

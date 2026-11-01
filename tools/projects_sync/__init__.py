@@ -25,7 +25,7 @@ MANIFEST_SCHEMAS = ('factory-distroless.pilot-manifest.v1', 'factory-distroless.
 STATUS_OPTIONS = ('Backlog', 'Em andamento', 'Em revisão', 'Precisa de você', 'Bloqueado', 'Concluído')
 FRENTE_OPTIONS = ('IN', 'CL', 'CO', 'KI')
 PRIORIDADE_OPTIONS = ('P0 Crítica', 'P1 Alta', 'P2 Normal', 'P3 Baixa')
-AGENTS = ('Kiro Conductor', 'Kiro Worker', 'Codex', 'Claude Code', 'Owner')
+AGENTS = ('Kiro Conductor', 'Kiro Worker', 'Codex', 'Claude Code', 'GitHub Copilot', 'Owner')
 
 # Project field name and the key that holds its value in a manifest entry.
 FIELDS = (('Status', 'status'), ('Frente', 'frente'), ('Prioridade', 'prioridade'),

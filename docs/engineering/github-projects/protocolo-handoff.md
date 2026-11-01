@@ -22,7 +22,7 @@ Texto livre.
 - **Campos:** depois de linhas em branco opcionais, um bloco de linhas `- campo: valor`. O bloco termina na primeira linha que não segue esse formato. Valores entre crases são lidos sem elas.
 - **Texto livre:** o que vem depois do bloco é para pessoas e não tem efeito. Um `- campo: valor` no meio do texto livre não é campo.
 - **SHAs:** os campos de SHA têm 40 caracteres hexadecimais minúsculos e precisam existir no clone.
-- **Agentes:** `agente`, `solicitante`, `revisor`, `registrado_por` e `integrador` usam um dos valores canônicos: `Kiro Conductor`, `Kiro Worker`, `Codex`, `Claude Code`, `Owner`. Nos campos estruturados do Work Ledger também só esses nomes valem; "Kiro Crew" é recusado.
+- **Agentes:** `agente`, `solicitante`, `revisor`, `registrado_por` e `integrador` usam um dos valores canônicos: `Kiro Conductor`, `Kiro Worker`, `Codex`, `Claude Code`, `GitHub Copilot`, `Owner`. Nos campos estruturados do Work Ledger também só esses nomes valem; "Kiro Crew" é recusado. A lista reconhece a identidade do agente; o papel de cada um vem do acordo de trabalho e da atribuição de cada tarefa.
 - **Comentário inválido:** um campo repetido, um cabeçalho diferente, um marcador abaixo da linha 1 ou uma tarefa diferente da do Issue tornam a mensagem inválida. Texto em forma de credencial no marcador, no cabeçalho ou no bloco de campos faz o planejador ignorar o comentário (`credential_shaped_text`).
 
 ## 2. Tipos
