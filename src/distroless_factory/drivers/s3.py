@@ -151,7 +151,16 @@ class _CallRegistry:
 
 
 def _header(headers, name: str):
-    """A request header decoded as ASCII, or None; a non-ASCII value never matches."""
+    """A request header decoded as ASCII, or None; a non-ASCII value never matches.
+
+    A header value botocore prepared is ``bytes`` (CL-11 §7.1 item 2; P-04). Only ``str``
+    and ``bytes`` are legible text; any other type (a ``bytearray`` or an ``int`` a
+    before-send handler wrote into the request) is not a header the guard can read, so it
+    is reported as absent. The guard then refuses on the SigV4/owner/conditional checks
+    with ``TransportDefect`` and ``__cause__`` ``None``, never ``str``/``int``-level
+    ``TypeError`` or ``AttributeError`` from calling ``.startswith`` on a non-text value
+    (CL-11 §6.1; PV-1). This is a type check only: no exception is caught here.
+    """
     value = headers.get(name)
     if value is None:
         return None
@@ -160,6 +169,8 @@ def _header(headers, name: str):
             return value.decode('ascii')
         except UnicodeDecodeError:
             return None
+    if not isinstance(value, str):
+        return None
     return value
 
 
@@ -225,6 +236,14 @@ class S3CallGuard:
         # ValueError; that is a guard violation, not caller input, so it becomes a
         # TransportDefect here with zero sends (CL-11 §7.1/§6.1; F5). The narrow scope covers
         # only the URL analysis -- no SDK error is swallowed and no ResponseLost is produced.
+        # A prepared URL is str or bytes (what urlsplit accepts); a non-text value a
+        # before-send handler wrote into the request (e.g. an int) is checked by type here,
+        # BEFORE urlsplit, so it becomes a TransportDefect with __cause__ None rather than an
+        # AttributeError from urlsplit calling a string method on a non-string (CL-11 §6.1;
+        # PV-1). This is a type check, not a broad except around the URL analysis.
+        if not isinstance(request.url, (str, bytes)):
+            raise TransportDefect(
+                f'{record.method}: send to a non-text URL {request.url!r}') from None
         try:
             url = urlsplit(request.url)
             port = url.port

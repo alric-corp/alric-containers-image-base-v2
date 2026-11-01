@@ -236,6 +236,53 @@ class WireTests(OfflineTestCase):
                 f'{bad_port}: guard refusal must have __cause__ is None (CL-11 §6.1)')
             self.assertEqual(r.sent, 0, f'{bad_port}: zero sends')
 
+    def test_t23_non_text_guard_inputs_are_transport_defect(self):
+        # PV-1 regression. A before-send handler that runs before the generic guard writes a
+        # NON-TEXT value into the already-prepared request: the Authorization header as a
+        # bytearray or an int, or the request URL as an int. On 400315a the guard's own
+        # checks then raised TypeError (bytearray.startswith(str)) or AttributeError
+        # (int.startswith / urlsplit(int)) instead of TransportDefect -- the same family as
+        # F5 by another input (CL-11 §6.1; §7.1 items 4-5). The fix type-checks the values
+        # the guard reads before using them, so each is refused with TransportDefect,
+        # __cause__ None and zero sends. register_first so the tamper runs before the guard.
+        host = f'{BUCKET}.s3.us-east-1.amazonaws.com'  # noqa: F841 (parity with other T-23)
+
+        def set_authorization(value):
+            def tamper(request, _v=value, **kwargs):
+                request.headers['Authorization'] = _v
+            return tamper
+
+        def set_url(value):
+            def tamper(request, _v=value, **kwargs):
+                request.url = _v
+            return tamper
+
+        cases = [
+            ('Authorization as bytearray', set_authorization(bytearray(b'AWS4-HMAC-SHA256 x'))),
+            ('Authorization as int', set_authorization(1234)),
+            ('request URL as int', set_url(1234)),
+        ]
+        for label, tamper in cases:
+            tx = self.tx()
+            tx._client.meta.events.register_first('before-send.s3.GetObject', tamper)
+            r = self.responder(tx._client)
+            with self.assertRaises(s3.TransportDefect) as caught:
+                tx.get(STATE_KEY)
+            self.assertIsNone(
+                caught.exception.__cause__,
+                f'{label}: guard refusal must have __cause__ is None (CL-11 §6.1)')
+            self.assertEqual(r.sent, 0, f'{label}: zero sends')
+
+    def test_t23_non_text_guard_inputs_preserve_valid_send(self):
+        # PV-1 positive control: with the request left intact (text Authorization already
+        # SigV4-signed by the real signer, text URL), the guard passes and the request is
+        # sent exactly once. The type checks of the fix never reject a well-formed request.
+        tx = self.tx()
+        r = self.responder(tx._client)
+        r.respond(200, b'ok', {'Content-Length': '2'})
+        tx.get(STATE_KEY)
+        self.assertEqual(r.sent, 1)
+
     def test_t23_valid_explicit_port_and_other_host_still_refused_as_host(self):
         # Preservation (F5): a parseable but unexpected URL (valid explicit port, http, or a
         # different host) is still refused on the host/scheme/port check, NOT as an
