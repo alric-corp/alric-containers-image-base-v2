@@ -133,7 +133,7 @@ O Conductor deve rever essa proposta ao despachar a KI-16; o contrato CL-17 não
 3. o relatório mantém o esquema CL-09 e `executor.revision` é idêntico ao valor de `--version`;
 4. SHA ausente em build pinado e SHA malformado/divergente causam falha explícita, enquanto o caso de desenvolvimento sem revisão não inventa identidade;
 5. instalação de código obtido pelo SHA completo funciona em 3.12 e 3.15, fora da raiz e sem índice de pacotes para a distribuição Factory;
-6. a suíte completa continua passando, com a mesma contagem da base e zero skips.
+6. o relatório discrimina a contagem observada na baseline, confirma a preservação de todos os casos existentes, identifica os testes adicionais exigidos acima e registra a contagem real encontrada na entrega, com zero skips; não se exige que a contagem final permaneça igual à baseline.
 
 ## 8. Verificação e aceite desta entrega
 
