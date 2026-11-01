@@ -20,9 +20,11 @@ nem os contratos (`contrato-*.md`).
   expressamente por contrato/tarefa (acordo §1).
 - **Codex** revisa de forma independente as entregas sensíveis e os componentes
   que não implementou (acordo §1, revisão independente).
-- **Claude Code** está fora desta operação. Sua worktree e sua branch
-  (`v2-00/claude-foundation`) são histórico somente de leitura: não recebem
-  implementação nem integração (acordo §1, §3).
+- **Claude Code** é implementador elegível, em paralelo com o Kiro Worker, em
+  tarefa, branch e worktree próprias. Sua worktree e sua branch anteriores
+  (`v2-00/claude-foundation`) permanecem histórico somente de leitura: não recebem
+  implementação nem integração (acordo §1, §3; §13 — distribuição operacional de
+  2026-11-01).
 
 ## 2. Escrita restrita à worktree e à allowlist
 

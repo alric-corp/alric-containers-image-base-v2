@@ -2,7 +2,7 @@
 
 | Informação | Valor |
 | --- | --- |
-| Data | 2026-10-18; atualizado em 2026-10-19, 2026-10-23 e 2026-10-24 |
+| Data | 2026-10-18; atualizado em 2026-10-19, 2026-10-23, 2026-10-24 e 2026-11-01 |
 | Origem | Decisão do owner "Suspensão total da V1 e início da V2-00" (2026-10-18), "Contrato obrigatório de isolamento entre agentes" (2026-10-19) e "Papéis por capacidade e gate único de aceite" (2026-10-23); delegação da consolidação ao Codex, operator externa ao Terraform e exceção de credenciais administrativas (2026-10-23); criação, nome e trust OIDC da operator, por pedidos específicos do owner; Kiro como implementador e rodada sem participação do Claude (2026-10-24) |
 | Vigência | V2-00 em diante; mudanças pelo integrador vigente. Nesta rodada, o Codex coordena a publicação e a integração local na própria worktree, por delegação do owner, sem modificar a frente do Claude |
 | Quadro de tarefas | [`tarefas-v2-00.md`](tarefas-v2-00.md) |
@@ -25,6 +25,8 @@
 **Rodada atual (owner, 2026-10-24).** A CO-06 mantém uma capacidade e um gate: Kiro implementa os 48 caminhos Terraform da CL-10 §13.1; Codex implementa os seis caminhos do driver S3 da CL-11 §13.2. A divisão não altera as listas, APIs ou requisitos de aceite. Cada autor executa os testes da sua parte; Codex faz a revisão independente do Terraform, incluindo as 22 mutações, e Kiro faz a revisão independente do driver S3. Nenhum dos dois aprova sozinho sua própria entrega sensível. A integração local só ocorre depois das duas entregas e revisões; read-back de infraestrutura coletado pelo próprio autor exige conferência do outro agente. O Codex mantém acordo, quadro, roadmap e responsabilidades dos contratos alinhados nesta rodada. D8j bloqueia o driver, sem impedir a implementação Terraform offline. Apply e janelas AWS continuam com as autorizações específicas da §11.
 
 **Decisão C1 (owner, 2026-10-26).** A atribuição do driver S3 registrada acima na rodada de 2026-10-24 fica substituída: o Kiro Crew implementa os seis caminhos do driver S3 da CL-11 §13.2 e o Codex faz a revisão independente dele. A divisão permanece Terraform pelo Kiro (revisão do Codex) e driver S3 pelo Kiro (revisão do Codex); as listas, APIs, requisitos de aceite e o gate único não mudam. De forma geral nesta decisão, o Kiro Crew implementa e o Codex revisa; a autoria dos contratos CL-12, CL-14 e CL-15 fica com o Claude Code, com revisão do Codex.
+
+**Distribuição operacional (owner, 2026-11-01).** O owner redefiniu a distribuição operacional dos agentes, e ela prevalece a partir de 2026-11-01 sobre as atribuições anteriores com que conflite — em especial a passagem da Decisão C1 acima em que "a autoria dos contratos CL-12, CL-14 e CL-15 fica com o Claude Code". A autoria de arquitetura, contratos e especificações das tarefas transferidas ao GitHub Copilot — a CL-17 (#61) e a CL-18 (#62) — e a autoria futura da CL-12 (#24), da CL-14 (#25) e da CL-15 (#23) ficam com o GitHub Copilot. O Claude Code é implementador elegível, em paralelo com o Kiro Worker, em tarefa, branch e worktree próprias; a worktree e a branch `v2-00/claude-foundation` continuam histórico somente de leitura. O Kiro Crew implementa e faz a integração autorizada. O Codex revisa de forma técnica independente, no SHA exato; nenhum implementador aprova a própria entrega. O Kiro Conductor coordena e mantém o GitHub Projects. O owner dá os aceites e as decisões reservadas. É a distribuição atual, alterável por decisão explícita, e vale para trabalho futuro ou ainda não iniciado; não muda decisões históricas nem a autoria de entregas concluídas, e as regras de aceite, de revisão independente e de integração não mudam. As atribuições anteriores em conflito ficam preservadas como registro histórico das rodadas anteriores, mas não valem mais como atribuição vigente.
 
 ## 2. Escritor único por arquivo
 
@@ -186,6 +188,16 @@ restante deste acordo permanece inalterado.
   Conductor, conforme o ponto **Papéis** acima. A regra de precedência normativa
   (contratos > acordo > AGENTS.md > brief) e todas as regras técnicas e de
   segurança do acordo permanecem inalteradas.
+- **Distribuição operacional (owner, 2026-11-01).** A partir de 2026-11-01, o
+  Claude Code é implementador elegível, em paralelo com o Kiro Worker, em tarefa,
+  branch e worktree próprias, conforme o ponto **Distribuição operacional (owner,
+  2026-11-01)** de §1. Em consequência, o trecho do ponto **Papéis** acima que diz
+  que "O Claude Code está fora desta operação" fica preservado como registro
+  histórico da rodada de 2026-10-24, mas não vale mais como atribuição vigente — a
+  worktree e a branch `v2-00/claude-foundation` continuam histórico somente de
+  leitura. As regras de aceite, de revisão independente, de integração e de
+  precedência normativa, e todas as regras técnicas e de segurança do acordo,
+  permanecem inalteradas.
 - **Checkout principal em `develop`.** O checkout principal passa a `develop`,
   protegido; avança somente por `git merge --ff-only` até um SHA aceito.
 - **Isolamento.** Esta tarefa (IN-01) usa a worktree `kiro-handoff-bootstrap` e a
