@@ -92,10 +92,16 @@ Antes de rodar, `harness.self_check` **falha em alto e bom som** se:
    um campo de hipótese alternável do catálogo não existir em `Hypotheses`;
 5. o contrato de limpeza (`controls.TeardownLedger`) não reprovar uma limpeza
    incompleta ou indeterminada — a checagem prova, offline, que uma sobra e uma
-   releitura indeterminada levantam `CleanupIncomplete` (F5).
+   releitura indeterminada levantam `CleanupIncomplete` (F5);
+6. o oráculo de tradução do `H-04` (`scenarios.h04_translation_ok`) não exigir o
+   **tipo efetivo** do conteúdo — a checagem prova, offline, que ele **recusa** um
+   manifesto OCI inalterado, o mesmo manifesto acrescido de um LF e um texto que
+   não é JSON (todos rotulados por fora como Docker), e **aceita** a tradução
+   sintética cujo `mediaType` interno é o tipo pedido (F1-R). O rótulo externo e um
+   hash diferente não bastam.
 
 A checagem (4) é o que impede o catálogo de divergir do modelo sem ser pego. Quando
-o modelo está ausente (branch da fase 1), (1) a (3) e (5) ainda rodam e (4) é
+o modelo está ausente (branch da fase 1), (1) a (3), (5) e (6) ainda rodam e (4) é
 reportada como "skipped (model absent)", em vez de falhar.
 
 Além da checagem de si mesmo, **cada cenário é decidido por uma expectativa
@@ -111,7 +117,8 @@ esperado só na fase 1, onde o backend real observa a leitura em vez de forçá-
 
 Resultado desta execução (fase 0): **comportamentos 50/50, hipóteses 29/29, 73
 cenários (11 hipóteses alternáveis), 0 FAIL, 0 erros, 0 NOT_EXECUTED,
-model_cross_check: passed, teardown_contract: passed**, em Python 3.12 e 3.15.
+model_cross_check: passed, teardown_contract: passed, h04_oracle: passed**, em
+Python 3.12 e 3.15.
 
 ## 5. Como rodar (sem rede, sem AWS)
 
@@ -180,7 +187,7 @@ por `--roteiro`; qualquer edição no catálogo deve ser refletida regerando-a.
 | SC-FAULT | M-31 | Q-M2 / E-03, E-04, E-18, E-19 | — | an injected before-effect fault raises and changes nothing; after-effect lost response leaves the write applied (model Q-M2) | [PASS] before-effect fault left stable on A: True | confirma/refuta contra o ECR real |
 | SC-H03a | H-03 M-27 | H-03 switchable | K-15 / H-03 | True: ImageNotFoundException for an archived id; False: the entry with its ARCHIVED status | [PASS] H-03a: readings exercised: True=Raised, False=Returned | confirma/refuta contra o ECR real |
 | SC-H03b | H-03 | H-03 switchable | K-15 / H-03 | the per-item failure for a non-ACTIVE image: ImageNotFound (default) or ImageInaccessible | [PASS] H-03b: readings exercised: ImageNotFound=Returned, ImageInaccessible=Returned | confirma/refuta contra o ECR real |
-| SC-H04 | H-04 M-35 | H-04 switchable | não decidido pela CL-13 (nunca lê por tag) | False (default): no translation, ImageNotFound; True: synthetic bytes of the requested type (DOCKER_MANIFEST_V2), different sha256 from the stored OCI digest | [PASS] H-04: readings exercised: False=Returned, True=Returned | confirma/refuta contra o ECR real |
+| SC-H04 | H-04 M-35 | H-04 switchable | não decidido pela CL-13 (nunca lê por tag) | False (default): no translation, ImageNotFound; True: synthetic bytes whose own (effective) mediaType is the requested DOCKER_MANIFEST_V2 — valid JSON, distinct sha256 from the stored OCI digest; the external label alone does not prove conversion | [PASS] H-04: readings exercised: False=Returned, True=Returned | confirma/refuta contra o ECR real |
 | SC-H05 | H-05 | H-05 switchable | K-05 / H-05 | False (default): an index media type in acceptedMediaTypes is InvalidParameterException; True: the index is returned | [PASS] H-05: readings exercised: False=Raised, True=Returned | confirma/refuta contra o ECR real |
 | SC-H06 | H-06 M-21 | H-06 switchable | K-09 / H-06 | ImageAlreadyExistsException (default) or ImageTagAlreadyExistsException for an identical push on an immutable tag | [PASS] H-06: readings exercised: ImageAlreadyExistsException=Raised, ImageTagAlreadyExistsException=Raised | confirma/refuta contra o ECR real |
 | SC-H10 | H-10 M-41 | H-10 switchable | não decidido pela CL-13 (extensão HOM) | 'list' (default): the referrers naming it, possibly none; 'ImageNotFoundException' / 'InvalidParameterException' raise | [PASS] H-10: readings exercised: list=Returned, ImageNotFoundException=Raised, InvalidParameterException=Raised | confirma/refuta contra o ECR real |

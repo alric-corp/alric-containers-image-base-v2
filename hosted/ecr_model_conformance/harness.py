@@ -101,6 +101,15 @@ def self_check(catalog: list, model_fields=None) -> dict:
     if controls_check != "passed":
         problems.append(f"teardown contract: {controls_check}")
 
+    # F1-R: prove the H-04 translation oracle REJECTS a response whose external
+    # label is the requested type but whose content was not converted (the stored
+    # OCI manifest plus a newline, or a non-JSON blob), and ACCEPTS a genuine
+    # translation. A weak oracle (external label + different hash only) passes the
+    # newline/non-JSON payloads; this check fails loudly if the oracle regresses.
+    h04_check = _h04_oracle_check()
+    if h04_check != "passed":
+        problems.append(f"h04 oracle: {h04_check}")
+
     if problems:
         raise SelfCheckError("; ".join(problems))
 
@@ -113,7 +122,46 @@ def self_check(catalog: list, model_fields=None) -> dict:
         "switchable_hypotheses": len(scenarios.SWITCHABLE),
         "model_cross_check": model_check,
         "teardown_contract": controls_check,
+        "h04_oracle": h04_check,
     }
+
+
+def _h04_oracle_check() -> str:
+    """Prove scenarios.h04_translation_ok confirms the EFFECTIVE type (F1-R).
+
+    All offline and in memory, built from the catalog's own IMG["S"]. The genuine
+    synthetic translation (inner mediaType = the requested Docker type) is accepted;
+    four non-conversions are rejected: the stored OCI bytes unchanged, the stored
+    bytes plus a trailing newline (the residual evasion), a non-JSON blob, and a
+    payload whose external label is wrong. Any deviation is a harness failure.
+    """
+    import json as _json
+    from . import images, scenarios as _scenarios
+
+    stored = _scenarios.IMG["S"].child_manifests()[0]
+    requested = images.DOCKER_MANIFEST_V2
+
+    def entry(manifest, external=requested):
+        return {"imageManifest": manifest, "imageManifestMediaType": external}
+
+    # a genuine translation: the model's own observable property (inner mediaType
+    # switched to the requested type, re-serialised so the bytes/hash differ).
+    doc = _json.loads(stored.text)
+    doc["mediaType"] = requested
+    translated = _json.dumps(doc, indent=3)
+
+    cases = [
+        ("genuine_translation", entry(translated), True),
+        ("stored_unchanged", entry(stored.text), False),
+        ("stored_plus_newline", entry(stored.text + "\n"), False),
+        ("non_json", entry("this is not JSON"), False),
+        ("wrong_external_label", entry(translated, external=images.OCI_MANIFEST), False),
+    ]
+    for name, image, want in cases:
+        got = _scenarios.h04_translation_ok(image, stored, requested=requested)
+        if got != want:
+            return f"{name}: oracle returned {got}, expected {want}"
+    return "passed"
 
 
 def _teardown_contract_check() -> str:

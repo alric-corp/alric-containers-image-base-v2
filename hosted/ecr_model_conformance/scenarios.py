@@ -32,6 +32,7 @@ drift between this catalog and the model is caught, not hidden.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -914,6 +915,38 @@ def _matches_reading(reading: str, outcome: ECROutcome) -> bool:
     return isinstance(outcome, (Returned, Raised))
 
 
+def h04_translation_ok(image: dict, stored, *, requested: str) -> bool:
+    """Whether a BatchGetImage image entry is a genuine H-04 translation.
+
+    F1-R: the declared property of H-04's True reading is that the bytes read BY
+    TAG are SYNTHETIC bytes OF THE REQUESTED TYPE — not the stored manifest carried
+    through with only its external label swapped. The external
+    ``imageManifestMediaType`` and a different sha256 are necessary but NOT
+    sufficient: the stored OCI manifest plus a stray newline (or a non-JSON blob)
+    differs in bytes and hash yet was never converted. So the EFFECTIVE type is
+    checked: the returned manifest must be valid JSON whose OWN ``mediaType`` is
+    ``requested``, distinct from the stored bytes and digest. This is the model's
+    observable property (``_synthetic_translation`` sets the inner mediaType to the
+    target type); it does not require a canonical serialisation or copy the model.
+    """
+    manifest = image.get("imageManifest")
+    if not isinstance(manifest, str):
+        return False
+    if image.get("imageManifestMediaType") != requested:   # external label
+        return False
+    if manifest == stored.text:                            # unchanged stored bytes
+        return False
+    if images._digest(manifest) == stored.digest:          # same sha256 as stored
+        return False
+    try:
+        document = json.loads(manifest)                    # must be valid JSON
+    except (ValueError, TypeError):
+        return False
+    # the content's OWN type is the requested one (the effective conversion),
+    # not the stored OCI type carried through unchanged.
+    return isinstance(document, dict) and document.get("mediaType") == requested
+
+
 def _switchable_hypotheses() -> list:
     out = []
 
@@ -999,27 +1032,21 @@ def _switchable_hypotheses() -> list:
             return False
         imgs = o.response.get("images", [])
         fails = o.response.get("failures", [])
-        stored = IMG["S"].child_manifests()[0]
         if reading is False:
             # no translation of a by-tag read whose stored type is not accepted:
             # the item fails with ImageNotFound, and nothing is returned.
             return (not imgs and bool(fails)
                     and fails[0].get("failureCode") == "ImageNotFound")
-        # reading True: exactly one image, carrying the TRANSLATED bytes of the
-        # REQUESTED type, whose sha256 is NOT the stored OCI digest.
+        # reading True: exactly one image whose content is the effective translation.
         if len(imgs) != 1 or fails:
             return False
-        got = imgs[0]
-        manifest = got.get("imageManifest")
-        translated_digest = images._digest(manifest) if isinstance(manifest, str) else None
-        return (got.get("imageManifestMediaType") == images.DOCKER_MANIFEST_V2
-                and isinstance(manifest, str)
-                and manifest != stored.text            # not the stored bytes
-                and translated_digest != stored.digest)  # different sha256
+        return h04_translation_ok(imgs[0], IMG["S"].child_manifests()[0],
+                                  requested=images.DOCKER_MANIFEST_V2)
 
     out.append(Scenario("SC-H04", ("H-04", "M-35"), "H-04 switchable", "False (default): no translation, "
-                         "ImageNotFound; True: synthetic bytes of the requested type "
-                         "(DOCKER_MANIFEST_V2), different sha256 from the stored OCI digest",
+                         "ImageNotFound; True: synthetic bytes whose own (effective) mediaType is the "
+                         "requested DOCKER_MANIFEST_V2 — valid JSON, distinct sha256 from the stored OCI "
+                         "digest; the external label alone does not prove conversion",
                          make("H-04", "translate_on_tag_read", (False, True), b_h04,
                               expect=expect_h04),
                          hypothesis_field="translate_on_tag_read",
