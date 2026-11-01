@@ -5,7 +5,7 @@
 | Data | 2026-10-23 |
 | Tarefa | KI-06 (quadro V2-00), só offline |
 | Base de verificação | `45f6dd3` (CO-03, `S3UnitStates`), na branch `v2-02/kiro-co03-acceptance`. É base de revisão e de testes, não integração nem aceite da CO-03 na branch do integrador |
-| Meta | [`roadmap-v2.md`](roadmap-v2.md) §4, M2-02: "uma release com múltiplas unidades em que uma falha local do Python não impede a promoção elegível do Go 1.26 em DEV, com todos os gates exigidos, recibos, evidências e recuperação de falhas tratados corretamente" |
+| Meta | [`roadmap-v2.md`](roadmap-v2.md) §5, M2-02: "uma release com múltiplas unidades em que uma falha local do Python não impede a promoção elegível do Go 1.26 em DEV, com todos os gates exigidos, recibos, evidências e recuperação de falhas tratados corretamente" |
 | Contratos | [CL-05A](contrato-casos-de-uso-cl-05.md) §4 e §5; [G2](contrato-evidencias-g2.md) §4, §5.1, §5.2 e §8.1; [CL-07](contrato-adapters-s3-cl-07.md) §A |
 | Testes | [`tests/contracts/test_dev_isolation_acceptance.py`](../../tests/contracts/test_dev_isolation_acceptance.py) |
 | Estado | Matriz offline verde sobre os dois adapters S3 e o modelo KI-04. **Não** é a demonstração pelo CLI (M2-01 não existe) nem conformidade AWS (M3) |
