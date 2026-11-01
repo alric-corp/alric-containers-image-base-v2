@@ -283,6 +283,44 @@ class WireTests(OfflineTestCase):
         tx.get(STATE_KEY)
         self.assertEqual(r.sent, 1)
 
+    def test_t23_non_text_conditional_header_stays_refused(self):
+        # PV-1 regression (guard against the first fix's over-reach). The conditional-header
+        # checks in the guard are PRESENCE checks (If-None-Match/If-Match is None, or == '*'
+        # for a conditional put). A non-text value a handler writes into a conditional header
+        # must keep being refused -- a non-conditional operation allows no conditional header,
+        # and a conditional PutObject allows no If-Match -- with TransportDefect, __cause__
+        # None and zero sends, exactly as on the base. The type check at Authorization fixes
+        # PV-1 WITHOUT turning _header into a non-text->absent map, which would have read the
+        # value as absent and let the request through (CL-11 §7.1 item 7; §6.1).
+        def set_header(name, value):
+            def tamper(request, _n=name, _v=value, **kwargs):
+                request.headers[_n] = _v
+            return tamper
+
+        # GetObject (non-conditional): a non-text If-Match / If-None-Match must be refused.
+        for name, value in (('If-Match', 1234), ('If-None-Match', bytearray(b'*'))):
+            tx = self.tx()
+            tx._client.meta.events.register_first(
+                'before-send.s3.GetObject', set_header(name, value))
+            r = self.responder(tx._client)
+            with self.assertRaises(s3.TransportDefect) as caught:
+                tx.get(STATE_KEY)
+            self.assertIsNone(caught.exception.__cause__,
+                              f'GetObject {name}: __cause__ must be None (CL-11 §6.1)')
+            self.assertEqual(r.sent, 0, f'GetObject {name}: zero sends')
+
+        # Conditional PutObject: a non-text If-Match (never allowed on a conditional put)
+        # must be refused, not read as absent.
+        tx = self.tx()
+        tx._client.meta.events.register_first(
+            'before-send.s3.PutObject', set_header('If-Match', 1234))
+        r = self.responder(tx._client)
+        with self.assertRaises(s3.TransportDefect) as caught:
+            tx.put_if_absent(STATE_KEY, b'{}')
+        self.assertIsNone(caught.exception.__cause__,
+                          'PutObject conditional If-Match: __cause__ must be None (CL-11 §6.1)')
+        self.assertEqual(r.sent, 0, 'PutObject conditional If-Match: zero sends')
+
     def test_t23_valid_explicit_port_and_other_host_still_refused_as_host(self):
         # Preservation (F5): a parseable but unexpected URL (valid explicit port, http, or a
         # different host) is still refused on the host/scheme/port check, NOT as an

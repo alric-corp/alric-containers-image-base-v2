@@ -153,13 +153,12 @@ class _CallRegistry:
 def _header(headers, name: str):
     """A request header decoded as ASCII, or None; a non-ASCII value never matches.
 
-    A header value botocore prepared is ``bytes`` (CL-11 §7.1 item 2; P-04). Only ``str``
-    and ``bytes`` are legible text; any other type (a ``bytearray`` or an ``int`` a
-    before-send handler wrote into the request) is not a header the guard can read, so it
-    is reported as absent. The guard then refuses on the SigV4/owner/conditional checks
-    with ``TransportDefect`` and ``__cause__`` ``None``, never ``str``/``int``-level
-    ``TypeError`` or ``AttributeError`` from calling ``.startswith`` on a non-text value
-    (CL-11 §6.1; PV-1). This is a type check only: no exception is caught here.
+    A non-text value a handler may have written into the request is returned unchanged, so
+    the presence checks that read this header (``is not None``, ``!= '*'``) still refuse a
+    conditional header carrying a non-text value, exactly as on the base. The guard's own
+    type check sits where a value is USED as text -- the Authorization ``startswith`` and
+    the URL ``urlsplit`` (PV-1) -- not here, so this helper never turns a present header
+    into an absent one (CL-11 §7.1 items 4-7).
     """
     value = headers.get(name)
     if value is None:
@@ -169,8 +168,6 @@ def _header(headers, name: str):
             return value.decode('ascii')
         except UnicodeDecodeError:
             return None
-    if not isinstance(value, str):
-        return None
     return value
 
 
@@ -256,8 +253,15 @@ class S3CallGuard:
             raise TransportDefect(
                 f'{record.method}: send to {request.url!r}, expected host {self._expected_host}')
         headers = request.headers
+        # Authorization must be text to be SigV4. A non-text value a before-send handler
+        # wrote into the request (a bytearray or an int) is not a signed request, so it is
+        # refused here as unsigned rather than reaching str.startswith on a non-string,
+        # which raised the wrong class (TypeError/AttributeError) on 400315a (CL-11 §6.1;
+        # PV-1). This is a type check at the point of use, so _header stays as the base has
+        # it and the conditional-header presence checks below keep refusing a non-text
+        # If-Match/If-None-Match instead of reading it as absent.
         authorization = _header(headers, 'Authorization')
-        if authorization is None or not authorization.startswith('AWS4-HMAC-SHA256 '):
+        if not isinstance(authorization, str) or not authorization.startswith('AWS4-HMAC-SHA256 '):
             raise TransportDefect(f'{record.method}: request is not SigV4 signed')
         if _header(headers, 'x-amz-expected-bucket-owner') != self._expected_owner:
             raise TransportDefect(f'{record.method}: wrong or missing expected bucket owner')
