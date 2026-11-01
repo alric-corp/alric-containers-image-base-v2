@@ -915,6 +915,16 @@ def _matches_reading(reading: str, outcome: ECROutcome) -> bool:
     return isinstance(outcome, (Returned, Raised))
 
 
+def _reject_json_constant(token: str):
+    """``parse_constant`` hook: reject the non-RFC-8259 tokens (J-01).
+
+    ``json.loads`` calls this only for ``NaN``, ``Infinity`` and ``-Infinity``;
+    raising turns a manifest that carries any of them into a parse error, so the
+    H-04 oracle does not accept Python's permissive JSON extension as valid JSON.
+    """
+    raise ValueError(f"non-RFC-8259 JSON constant: {token}")
+
+
 def h04_translation_ok(image: dict, stored, *, requested: str) -> bool:
     """Whether a BatchGetImage image entry is a genuine H-04 translation.
 
@@ -928,6 +938,13 @@ def h04_translation_ok(image: dict, stored, *, requested: str) -> bool:
     ``requested``, distinct from the stored bytes and digest. This is the model's
     observable property (``_synthetic_translation`` sets the inner mediaType to the
     target type); it does not require a canonical serialisation or copy the model.
+
+    J-01: "valid JSON" means the RFC 8259 grammar. Python's ``json`` accepts the
+    non-standard tokens ``NaN``, ``Infinity`` and ``-Infinity`` by default, so a
+    payload carrying one of them would parse and wrongly pass. ``parse_constant``
+    is called only for exactly those three tokens; raising there rejects them, so a
+    manifest that contains any of them is NOT treated as valid JSON. A quoted
+    ``"NaN"`` is an ordinary string value, not a constant token, so it is untouched.
     """
     manifest = image.get("imageManifest")
     if not isinstance(manifest, str):
@@ -939,7 +956,8 @@ def h04_translation_ok(image: dict, stored, *, requested: str) -> bool:
     if images._digest(manifest) == stored.digest:          # same sha256 as stored
         return False
     try:
-        document = json.loads(manifest)                    # must be valid JSON
+        # strict RFC 8259: reject NaN / Infinity / -Infinity (J-01).
+        document = json.loads(manifest, parse_constant=_reject_json_constant)
     except (ValueError, TypeError):
         return False
     # the content's OWN type is the requested one (the effective conversion),

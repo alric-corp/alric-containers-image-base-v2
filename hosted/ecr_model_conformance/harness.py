@@ -131,9 +131,15 @@ def _h04_oracle_check() -> str:
 
     All offline and in memory, built from the catalog's own IMG["S"]. The genuine
     synthetic translation (inner mediaType = the requested Docker type) is accepted;
-    four non-conversions are rejected: the stored OCI bytes unchanged, the stored
+    the non-conversions are rejected: the stored OCI bytes unchanged, the stored
     bytes plus a trailing newline (the residual evasion), a non-JSON blob, and a
-    payload whose external label is wrong. Any deviation is a harness failure.
+    payload whose external label is wrong.
+
+    J-01: the valid-JSON check must follow the RFC 8259 grammar, where ``NaN``,
+    ``Infinity`` and ``-Infinity`` are NOT valid. A manifest that carries one of
+    those tokens (Python's permissive JSON extension) is rejected; a quoted
+    ``"NaN"`` string value stays valid and is accepted. Any deviation is a harness
+    failure.
     """
     import json as _json
     from . import images, scenarios as _scenarios
@@ -150,12 +156,27 @@ def _h04_oracle_check() -> str:
     doc["mediaType"] = requested
     translated = _json.dumps(doc, indent=3)
 
+    def with_constant(token):
+        # append a `review_constant` member carrying the raw token before the final
+        # brace, as the J-01 probe does — valid Docker mediaType, invalid JSON.
+        return translated.rstrip()[:-1] + ',"review_constant":' + token + '}'
+
+    def with_quoted(value):
+        # a quoted string value: ordinary, valid JSON that must stay accepted.
+        return translated.rstrip()[:-1] + ',"review_constant":' + _json.dumps(value) + '}'
+
     cases = [
         ("genuine_translation", entry(translated), True),
         ("stored_unchanged", entry(stored.text), False),
         ("stored_plus_newline", entry(stored.text + "\n"), False),
         ("non_json", entry("this is not JSON"), False),
         ("wrong_external_label", entry(translated, external=images.OCI_MANIFEST), False),
+        # J-01: non-RFC-8259 numeric constants must be rejected.
+        ("nan_constant", entry(with_constant("NaN")), False),
+        ("infinity_constant", entry(with_constant("Infinity")), False),
+        ("neg_infinity_constant", entry(with_constant("-Infinity")), False),
+        # the quoted string "NaN" is valid JSON and must stay accepted.
+        ("quoted_nan_string", entry(with_quoted("NaN")), True),
     ]
     for name, image, want in cases:
         got = _scenarios.h04_translation_ok(image, stored, requested=requested)
