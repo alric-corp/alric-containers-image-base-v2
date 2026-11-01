@@ -12,8 +12,13 @@ What it does, in order:
      the model's switchable set — so the catalog cannot drift from the model
      without this failing;
    * no scenario cites an M/H id outside the model's own M-01..M-50 / H-01..H-29.
-2. RUN every scenario against the model backend, recording the predicted result
-   and the observed outcome.
+2. RUN every scenario against the model backend, recording for each a STRUCTURED
+   VERDICT (PASS / FAIL / NOT_EXECUTED) decided by comparing the observed outcome
+   against the scenario's declared expectation. The verdict, never a note's text,
+   is what decides the scenario (F1). A scenario that performs no modelled
+   operation reports NOT_EXECUTED and is counted as neither proven nor observed
+   (F3); against the model backend every scenario must execute, so a NOT_EXECUTED
+   is a failure here.
 3. EMIT a JSON result document and, with ``--roteiro``, the ROTEIRO.md table rows.
 
 Run (no network, no AWS):
@@ -22,8 +27,10 @@ Run (no network, no AWS):
     PYTHONPATH=src python3.12 -m hosted.ecr_model_conformance.harness --json
     PYTHONPATH=src python3.12 -m hosted.ecr_model_conformance.harness --roteiro
 
-A non-zero exit means a self-check failed or a scenario errored; the roteiro's
-"resultado contra o modelo" column is only trustworthy on a zero exit.
+A non-zero exit means a self-check failed (exit 2) or at least one scenario
+errored, diverged from its declared expectation (FAIL), or performed no modelled
+operation (NOT_EXECUTED) (exit 1); the roteiro's "resultado contra o modelo"
+column is only trustworthy on a zero exit.
 """
 from __future__ import annotations
 
@@ -87,6 +94,13 @@ def self_check(catalog: list, model_fields=None) -> dict:
                 problems.append(f"{sc.id}: hypothesis_field {sc.hypothesis_field!r} not on Hypotheses")
         model_check = "passed"
 
+    # F5: prove the teardown contract actually FAILS on an incomplete or
+    # indeterminate cleanup, so the plan's "cleanup failure fails the run" is
+    # exercised, not merely asserted in prose.
+    controls_check = _teardown_contract_check()
+    if controls_check != "passed":
+        problems.append(f"teardown contract: {controls_check}")
+
     if problems:
         raise SelfCheckError("; ".join(problems))
 
@@ -98,7 +112,59 @@ def self_check(catalog: list, model_fields=None) -> dict:
         "scenarios_total": len(catalog),
         "switchable_hypotheses": len(scenarios.SWITCHABLE),
         "model_cross_check": model_check,
+        "teardown_contract": controls_check,
     }
+
+
+def _teardown_contract_check() -> str:
+    """Prove TeardownLedger confirms absence and FAILS on a leftover/indeterminate.
+
+    Three cases, all offline and in memory: a clean teardown passes; a resource
+    that survives deletion raises CleanupIncomplete; a resource whose absence
+    cannot be confirmed (indeterminate read) also raises. Any deviation is a
+    harness failure (F5).
+    """
+    from . import controls
+
+    # 1. clean teardown: every resource gone, confirmed absent.
+    store = {("repo", "t"): True, ("image", "i"): True}
+
+    def delete_ok(kind, ref):
+        store.pop((kind, ref), None)
+
+    def exists(kind, ref):
+        return store.get((kind, ref), False)
+
+    ledger = controls.TeardownLedger(delete=delete_ok, exists=exists)
+    ledger.record("repo", "t")
+    ledger.record("image", "i")
+    try:
+        ledger.teardown()
+    except controls.CleanupIncomplete as exc:
+        return f"clean teardown wrongly failed: {exc}"
+
+    # 2. a leftover (delete is a no-op) must raise.
+    def delete_noop(kind, ref):
+        pass
+
+    leftover = controls.TeardownLedger(delete=delete_noop, exists=lambda k, r: True)
+    leftover.record("repo", "t")
+    try:
+        leftover.teardown()
+        return "a leftover resource did NOT fail the teardown"
+    except controls.CleanupIncomplete:
+        pass
+
+    # 3. an indeterminate read (absence not confirmed) must raise.
+    indet = controls.TeardownLedger(delete=delete_noop, exists=lambda k, r: None)
+    indet.record("repo", "t")
+    try:
+        indet.teardown()
+        return "an indeterminate cleanup did NOT fail the teardown"
+    except controls.CleanupIncomplete:
+        pass
+
+    return "passed"
 
 
 def _describe_outcome(outcome) -> str:
@@ -115,12 +181,24 @@ def _describe_outcome(outcome) -> str:
 
 
 def run_catalog(catalog: list, backend_factory) -> list:
-    """Run every scenario on a fresh backend; return a result row per scenario."""
+    """Run every scenario on a fresh backend; return a result row per scenario.
+
+    Each row carries the scenario's STRUCTURED VERDICT (F1): ``verdict`` is PASS,
+    FAIL or NOT_EXECUTED, decided by the scenario comparing its observed outcome
+    against a declared expectation — never by note text. ``error`` is set only when
+    the scenario raised. A row is a scenario failure when ``error`` is set OR the
+    verdict is FAIL; a NOT_EXECUTED verdict means the scenario performed no modelled
+    operation and is counted as neither proven nor observed.
+    """
     rows = []
     for sc in catalog:
         backend = backend_factory()
         try:
             obs = sc.run(backend)
+            verdict = obs.verdict
+            if verdict is None:
+                # a scenario with no declared expectation cannot be trusted green.
+                verdict = _missing_verdict()
             rows.append({
                 "id": sc.id,
                 "covers": list(sc.covers),
@@ -129,6 +207,10 @@ def run_catalog(catalog: list, backend_factory) -> list:
                 "predicted": sc.predicted,
                 "observed_outcome": _describe_outcome(obs.outcome),
                 "observed_note": obs.note,
+                "verdict": verdict.status,
+                "expected": verdict.expected,
+                "actual": verdict.actual,
+                "executed": verdict.executed,
                 "error": None,
             })
         except Exception:  # noqa: BLE001 - a scenario error is a harness failure
@@ -140,9 +222,18 @@ def run_catalog(catalog: list, backend_factory) -> list:
                 "predicted": sc.predicted,
                 "observed_outcome": "ERROR",
                 "observed_note": traceback.format_exc().splitlines()[-1],
+                "verdict": "FAIL",
+                "expected": "a modelled outcome",
+                "actual": "scenario raised",
+                "executed": True,
                 "error": traceback.format_exc(),
             })
     return rows
+
+
+def _missing_verdict():
+    from .backend import Verdict, FAIL
+    return Verdict(FAIL, "a declared expectation", "the scenario declared no verdict")
 
 
 def roteiro_rows(rows: list) -> str:
@@ -154,8 +245,8 @@ def roteiro_rows(rows: list) -> str:
     for r in rows:
         covers = " ".join(r["covers"])
         xref = r["xref"] or "—"
-        observed = r["observed_note"] or r["observed_outcome"]
-        phase1 = "OBSERVA contra o ECR real" if "observed_only" in (r["observed_note"] or "") \
+        observed = f"[{r['verdict']}] " + (r["observed_note"] or r["observed_outcome"])
+        phase1 = "OBSERVA contra o ECR real" if r["verdict"] == "NOT_EXECUTED" \
             else "confirma/refuta contra o ECR real"
         predicted = r["predicted"].replace("|", "\\|")
         observed = observed.replace("|", "\\|")
@@ -183,6 +274,15 @@ def main(argv=None) -> int:
 
     rows = run_catalog(catalog, ModelBackend)
     errors = [r for r in rows if r["error"]]
+    failures = [r for r in rows if r["verdict"] == "FAIL"]
+    not_executed = [r for r in rows if r["verdict"] == "NOT_EXECUTED"]
+
+    # Phase 0 runs against the model backend, which CAN force every reading, so
+    # every scenario must EXECUTE. A NOT_EXECUTED here is therefore a failure (the
+    # expected place for it is the phase-1 real backend, which cannot switch).
+    summary["scenario_failures"] = len(failures)
+    summary["scenario_errors"] = len(errors)
+    summary["not_executed"] = len(not_executed)
 
     if args.roteiro:
         print(roteiro_rows(rows))
@@ -195,13 +295,33 @@ def main(argv=None) -> int:
         print(f"  scenarios          : {summary['scenarios_total']} "
               f"(switchable hypotheses: {summary['switchable_hypotheses']})")
         print(f"  scenario errors    : {len(errors)}")
+        print(f"  scenario failures  : {len(failures)}")
+        print(f"  not executed       : {len(not_executed)}")
         for r in rows:
-            mark = "ERR " if r["error"] else "ok  "
+            if r["error"]:
+                mark = "ERR "
+            elif r["verdict"] == "FAIL":
+                mark = "FAIL"
+            elif r["verdict"] == "NOT_EXECUTED":
+                mark = "N/X "
+            else:
+                mark = "ok  "
             print(f"  {mark}{r['id']:<9} {' '.join(r['covers']):<18} {r['observed_outcome']}")
 
-    if errors:
-        for r in errors:
-            print(f"\n=== ERROR in {r['id']} ===\n{r['error']}", file=sys.stderr)
+    for r in failures:
+        if not r["error"]:
+            print(f"\n=== FAIL in {r['id']}: expected {r['expected']}, got {r['actual']}",
+                  file=sys.stderr)
+    for r in errors:
+        print(f"\n=== ERROR in {r['id']} ===\n{r['error']}", file=sys.stderr)
+    for r in not_executed:
+        print(f"\n=== NOT EXECUTED in {r['id']}: {r['actual']} "
+              f"(phase 0 must execute every scenario)", file=sys.stderr)
+
+    # A non-zero exit on ANY error, FAIL, or NOT_EXECUTED (F1/F3): a divergence
+    # from a declared expectation, a scenario that raised, or a scenario that ran
+    # no modelled operation all fail the run.
+    if errors or failures or not_executed:
         return 1
     return 0
 

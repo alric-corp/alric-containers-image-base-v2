@@ -56,6 +56,7 @@ backend não dependem de nenhum arquivo ausente em `7d1a379`.
 | `hosted/ecr_model_conformance/images.py` | gerador determinístico das imagens A, B, S, L, A-nl, só stdlib | não |
 | `hosted/ecr_model_conformance/scenarios.py` | o catálogo: um cenário por `M-xx` e por `H-xx`, com ID, fonte, resultado previsto e `run(backend)` | não |
 | `hosted/ecr_model_conformance/harness.py` | roda os cenários, confere a si mesmo, emite resultados e este roteiro | não (importa o modelo só ao rodar) |
+| `hosted/ecr_model_conformance/controls.py` | a matriz IAM da fase 1 (F4) e o contrato de limpeza `TeardownLedger` (F5), só stdlib | não |
 | `hosted/ecr_model_conformance/model_backend.py` | **o único** módulo que importa `tests.reference_ecr.model` | sim |
 
 Comprovado nesta fase: importar `backend`, `images` e `scenarios` não carrega
@@ -88,15 +89,29 @@ Antes de rodar, `harness.self_check` **falha em alto e bom som** se:
 3. algum cenário citar um ID fora das faixas `M`/`H` do modelo;
 4. o conjunto de hipóteses alternáveis do catálogo divergir do conjunto real de
    campos de `Hypotheses` do modelo (o `model_backend` fornece os nomes reais), ou
-   um campo de hipótese alternável do catálogo não existir em `Hypotheses`.
+   um campo de hipótese alternável do catálogo não existir em `Hypotheses`;
+5. o contrato de limpeza (`controls.TeardownLedger`) não reprovar uma limpeza
+   incompleta ou indeterminada — a checagem prova, offline, que uma sobra e uma
+   releitura indeterminada levantam `CleanupIncomplete` (F5).
 
 A checagem (4) é o que impede o catálogo de divergir do modelo sem ser pego. Quando
-o modelo está ausente (branch da fase 1), (1) a (3) ainda rodam e (4) é reportada
-como "skipped (model absent)", em vez de falhar.
+o modelo está ausente (branch da fase 1), (1) a (3) e (5) ainda rodam e (4) é
+reportada como "skipped (model absent)", em vez de falhar.
+
+Além da checagem de si mesmo, **cada cenário é decidido por uma expectativa
+estruturada** (F1): o `run` do cenário compara o resultado observado com um
+resultado esperado declarado e devolve um veredito `PASS`/`FAIL`/`NOT_EXECUTED` —
+**nada é decidido pelo texto livre das notas**. Uma divergência é `FAIL` e faz o
+processo terminar com saída diferente de zero. Um cenário que **não executa
+operação** (uma hipótese alternável num backend que não força a leitura) é
+`NOT_EXECUTED`: **não conta como comprovado nem como observado** (F3). Contra o
+backend do modelo (fase 0), toda hipótese alternável é forçada, então todo cenário
+executa — um `NOT_EXECUTED` aqui reprova a execução; o `NOT_EXECUTED` é o estado
+esperado só na fase 1, onde o backend real observa a leitura em vez de forçá-la.
 
 Resultado desta execução (fase 0): **comportamentos 50/50, hipóteses 29/29, 73
-cenários (11 hipóteses alternáveis), 0 erros, model_cross_check: passed**, em
-Python 3.12 e 3.15.
+cenários (11 hipóteses alternáveis), 0 FAIL, 0 erros, 0 NOT_EXECUTED,
+model_cross_check: passed, teardown_contract: passed**, em Python 3.12 e 3.15.
 
 ## 5. Como rodar (sem rede, sem AWS)
 
@@ -226,13 +241,31 @@ sempre com `registryId` explícito:
 
 O harness **cria e apaga** os repositórios de teste (via `create_repository` e o
 teardown), então `ecr:CreateRepository` e `ecr:DeleteRepository` entram na policy
-da role. Nem todo arranjo que o modelo faz localmente tem equivalente de API: na
-fase 1, semear blob é o envio de camadas acima; mudar status
-(`ARCHIVED`/`ACTIVATING`) depende de `ecr:UpdateImageStorageClass`, **só** com
-autorização específica do owner (o caso do arquivamento, correspondente ao K-15 da
-CL-13 §11.3); e as faltas determinísticas (`fail`/`fail_item`) **não existem**
-contra o ECR real — os cenários de falta (`SC-FAULT` e as respostas perdidas) ficam
-só no modelo e são marcados assim.
+da role. A lista acima é **exata e mínima**: é o conjunto em
+`controls.PHASE1_IAM_ACTIONS`, e a checagem de si mesmo cruza a tabela contra ele.
+
+Nem todo arranjo que o modelo faz localmente tem equivalente de API, e alguns
+arranjos **não são executados** contra o ECR real na fase 1:
+
+- **`grant_account` (cenário `SC-M03`, leitura entre contas) — NÃO executado na
+  fase 1.** Mapeá-lo exigiria `ecr:SetRepositoryPolicy`, que **o owner não
+  autorizou**; essa ação fica **fora** da policy da role. Por decisão do owner
+  (F4), o cenário `SC-M03` tem o arranjo `grant_account` **delimitado como não
+  executado** contra o ECR real: o modelo prova a leitura entre contas, mas a
+  fase 1 não aplica política de repositório. A leitura hospedada entre contas
+  permanece uma **pendência preservada** (`controls.PENDING`): se o aceite
+  completo da KI-11 exigir essa operação, ela depende de `ecr:SetRepositoryPolicy`
+  e de autorização própria do owner — o critério **não é reduzido**, a pendência
+  fica registrada.
+- mudar status (`ARCHIVED`/`ACTIVATING`) dependeria de
+  `ecr:UpdateImageStorageClass`, **só** com autorização específica do owner (o
+  arquivamento, K-15 da CL-13 §11.3); também fora da matriz até então.
+- as faltas determinísticas (`fail`/`fail_item`) **não existem** contra o ECR real
+  — os cenários de falta (`SC-FAULT` e as respostas perdidas) ficam só no modelo e
+  são marcados assim.
+
+As ações retidas e o motivo estão em `controls.WITHHELD_ACTIONS`; as operações sem
+ação de API, com a pendência de cada uma, em `controls.NOT_EXECUTED_IN_PHASE1`.
 
 ### 7.2 Recursos que a fase 1 cria
 
@@ -245,10 +278,23 @@ só no modelo e são marcados assim.
 
 ### 7.3 Limpeza
 
-Ao fim de cada execução: `BatchDeleteImage` das imagens de teste e
-`DeleteRepository` dos repositórios de teste. Imagens arquivadas (se o K-15
-equivalente for autorizado) são cobradas pelo mínimo de 90 dias — o owner decide na
-janela se as apaga assim mesmo.
+Ao fim de cada execução, o harness **registra** cada repositório e cada imagem de
+teste que criou e, no teardown, os apaga: `BatchDeleteImage` das imagens de teste e
+`DeleteRepository` dos repositórios de teste.
+
+A limpeza **confere a ausência** do que criou (F5): depois de apagar, o harness
+**relê** cada recurso (`DescribeImages`/`DescribeRepositories`) e só considera a
+limpeza concluída quando cada recurso é confirmado **ausente**. Uma limpeza
+**incompleta** (um recurso que sobrevive à exclusão) ou **indeterminada** (uma
+releitura que não confirma a ausência) **reprova a execução**: o teardown levanta
+`controls.CleanupIncomplete`, e o harness termina com saída diferente de zero. O
+contrato está em `controls.TeardownLedger` e a checagem de si mesmo da fase 0
+prova, offline, que uma sobra e uma releitura indeterminada reprovam
+(`teardown_contract: passed` no resumo).
+
+Imagens arquivadas (se o K-15 equivalente for autorizado) são cobradas pelo mínimo
+de 90 dias — o owner decide na janela se as apaga assim mesmo; enquanto não forem
+apagadas, a releitura as trata como recurso ainda presente.
 
 ### 7.4 Mascaramento do ID da conta nos logs
 
@@ -260,9 +306,11 @@ conta aparece, no máximo, como marcador fixo (ex.: `************`).
 ### 7.5 O que a branch de teste leva a partir de `7d1a379`
 
 A branch de teste da fase 1 é cortada de `7d1a379` e leva **apenas o núcleo
-portátil**: `hosted/ecr_model_conformance/backend.py`, `images.py`, `scenarios.py`
-e `harness.py`. **Não** leva `model_backend.py` (importa o modelo, ausente em
-`7d1a379`), e seleciona o `RealBackend` no lugar. O prefixo dos repositórios e o
+portátil**: `hosted/ecr_model_conformance/backend.py`, `images.py`, `scenarios.py`,
+`harness.py` e `controls.py`. **Não** leva `model_backend.py` (importa o modelo,
+ausente em `7d1a379`), e seleciona o `RealBackend` no lugar. `controls.py` é
+portátil (não importa o modelo nem SDK) e carrega a matriz IAM e o contrato de
+limpeza que a fase 1 preenche. O prefixo dos repositórios e o
 bucket de evidências vêm da autorização do owner, por configuração/segredo, nunca
 escritos em arquivo versionado.
 

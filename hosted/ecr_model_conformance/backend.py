@@ -13,11 +13,11 @@ against:
   list has a concrete shape. It is NEVER executed in phase 0: every method
   raises, and importing this module imports no SDK.
 
-PORTABILITY. This module, ``images.py``, ``scenarios.py`` and ``harness.py``
-depend on nothing under ``tests/reference_ecr/`` and on no file absent from the
-``7d1a379`` develop tree. Only ``model_backend.py`` reads the model. The test
-branch of phase 1 therefore carries this core and chooses ``RealBackend``; it
-never needs the model.
+PORTABILITY. This module, ``images.py``, ``scenarios.py``, ``harness.py`` and
+``controls.py`` depend on nothing under ``tests/reference_ecr/`` and on no file
+absent from the ``7d1a379`` develop tree. Only ``model_backend.py`` reads the
+model. The test branch of phase 1 therefore carries this core and chooses
+``RealBackend``; it never needs the model.
 
 Nothing here reaches the network, loads boto3, or reads a credential.
 """
@@ -26,6 +26,45 @@ from __future__ import annotations
 import abc
 from dataclasses import dataclass
 from typing import Any, Optional
+
+
+# -- structured verdict (F1) -------------------------------------------------
+# A scenario is decided by comparing its OBSERVED result against a DECLARED
+# expectation, never by the free text of a note. The three verdicts below are the
+# only way a scenario reports; the harness reads the verdict, not a note.
+
+PASS = "PASS"
+FAIL = "FAIL"
+NOT_EXECUTED = "NOT_EXECUTED"  # the scenario performed no modelled operation
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """The structured result of checking one scenario against its expectation.
+
+    ``status`` is :data:`PASS`, :data:`FAIL` or :data:`NOT_EXECUTED`. ``expected``
+    and ``actual`` are short, machine-comparable descriptors of what the scenario
+    required and what it observed, so a divergence is explained without reading
+    prose. A :data:`NOT_EXECUTED` verdict is neither proven nor observed: it says
+    the scenario ran no operation (e.g. a switchable hypothesis on a backend that
+    cannot force a reading), and the harness must not count it as covered.
+    """
+
+    status: str
+    expected: str
+    actual: str
+
+    @property
+    def ok(self) -> bool:
+        return self.status == PASS
+
+    @property
+    def executed(self) -> bool:
+        return self.status != NOT_EXECUTED
+
+
+def _outcome_kind(outcome: "ECROutcome") -> str:
+    return type(outcome).__name__
 
 
 class ECROutcome:
@@ -71,6 +110,72 @@ class Unsupported(ECROutcome):
     This is NOT a statement about how hosted ECR responds; a scenario that
     predicts it is exercising something the model does not represent.
     """
+
+
+# -- oracle primitives (F1) --------------------------------------------------
+# A scenario declares what it expects with one of these and gets a Verdict back,
+# so the PASS/FAIL decision is a structured comparison, not a note. These never
+# look at a note string.
+
+
+def expect_raised(outcome: "ECROutcome", code: str, status: Optional[int] = None) -> Verdict:
+    """The call must have Raised ``code`` (and ``status`` when given)."""
+    want = f"Raised({code}" + (f", {status})" if status is not None else ")")
+    if isinstance(outcome, Raised) and outcome.code == code and (status is None or outcome.status == status):
+        return Verdict(PASS, want, want)
+    return Verdict(FAIL, want, _describe(outcome))
+
+
+def expect_returned(outcome: "ECROutcome", predicate: bool = True, detail: str = "") -> Verdict:
+    """The call must have Returned a response; ``predicate`` adds a required fact.
+
+    ``predicate`` is the scenario's own structured check of the response (digest
+    equal, tag set equal, count equal). It is a bool computed from the response,
+    not note text; ``detail`` labels it for the report.
+    """
+    want = "Returned" + (f" & {detail}" if detail else "")
+    if isinstance(outcome, Returned) and predicate:
+        return Verdict(PASS, want, want)
+    if isinstance(outcome, Returned):
+        return Verdict(FAIL, want, f"Returned but check failed ({detail})")
+    return Verdict(FAIL, want, _describe(outcome))
+
+
+def expect_unsupported(outcome: "ECROutcome") -> Verdict:
+    """The input must be outside the modelled subset (``NotModelled``)."""
+    if isinstance(outcome, Unsupported):
+        return Verdict(PASS, "Unsupported", "Unsupported")
+    return Verdict(FAIL, "Unsupported", _describe(outcome))
+
+
+def expect_lost(outcome: "ECROutcome", applied: Optional[bool] = None) -> Verdict:
+    """The request must have ended as a LostResponse (optionally with ``applied``)."""
+    want = "LostResponse" + (f"(applied={applied})" if applied is not None else "")
+    if isinstance(outcome, LostResponse) and (applied is None or outcome.applied == applied):
+        return Verdict(PASS, want, want)
+    return Verdict(FAIL, want, _describe(outcome))
+
+
+def verdict_from(fact: bool, expected: str, actual: str) -> Verdict:
+    """A PASS/FAIL verdict from a scenario's own structured boolean."""
+    return Verdict(PASS if fact else FAIL, expected, actual if not fact else expected)
+
+
+def not_executed(reason: str) -> Verdict:
+    """The scenario performed no modelled operation (neither proven nor observed)."""
+    return Verdict(NOT_EXECUTED, "a modelled operation", reason)
+
+
+def _describe(outcome: "ECROutcome") -> str:
+    if isinstance(outcome, Returned):
+        return "Returned({" + ", ".join(sorted(outcome.response)[:4]) + "})"
+    if isinstance(outcome, Raised):
+        return f"Raised({outcome.code}, {outcome.status})"
+    if isinstance(outcome, LostResponse):
+        return f"LostResponse(applied={outcome.applied})"
+    if isinstance(outcome, Unsupported):
+        return "Unsupported"
+    return repr(outcome)
 
 
 class ConformanceBackend(abc.ABC):
@@ -175,10 +280,22 @@ class RealBackend(ConformanceBackend):
       blobs present; ``ecr:BatchCheckLayerAvailability`` to confirm them)
     * ``list_image_referrers``  -> ``ecr:ListImageReferrers``
     * ``batch_check_layer_availability`` -> ``ecr:BatchCheckLayerAvailability``
-    * teardown -> ``ecr:BatchDeleteImage`` then ``ecr:DeleteRepository``
+    * teardown -> ``ecr:BatchDeleteImage`` then ``ecr:DeleteRepository``, recorded
+      and verified through ``controls.TeardownLedger`` (F5): after deletion each
+      resource is RE-READ, and an incomplete or indeterminate cleanup raises
+      ``controls.CleanupIncomplete`` and fails the run.
+
+    ``grant_account`` has NO phase-1 action (F4): mapping it would need
+    ``ecr:SetRepositoryPolicy``, which the owner did not authorise, so the
+    ``SC-M03`` cross-account arrangement is NOT executed against the real ECR and
+    stays a preserved pending item (``controls.PENDING``). The exact, minimal action
+    set is ``controls.PHASE1_IAM_ACTIONS``; the withheld actions and their reasons
+    are ``controls.WITHHELD_ACTIONS``.
 
     The real backend cannot FORCE a hypothesis reading; it observes the one hosted
-    ECR exhibits, so ``supports_hypothesis_switch`` is always ``False`` here.
+    ECR exhibits, so ``supports_hypothesis_switch`` is always ``False`` here — and
+    every switchable scenario is therefore ``NOT_EXECUTED`` on it, never counted as
+    observed without an effective call.
     """
 
     name = "real-ecr-sketch"

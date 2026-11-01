@@ -43,6 +43,14 @@ from .backend import (
     Raised,
     Returned,
     Unsupported,
+    Verdict,
+    expect_lost,
+    expect_raised,
+    expect_returned,
+    expect_unsupported,
+    not_executed,
+    verdict_from,
+    _describe,
 )
 
 # -- canonical model IDs (the model's own, not derived here) ------------------
@@ -77,10 +85,19 @@ DEV_REPO = "image-base-go1-26-dev"
 
 @dataclass(frozen=True)
 class Observation:
-    """A scenario's observed outcome plus a short human note."""
+    """A scenario's observed outcome, its structured verdict, and a short note.
+
+    ``verdict`` (F1) is the PASS/FAIL/NOT_EXECUTED decision from comparing the
+    observed outcome against the scenario's declared expectation. It is the only
+    thing the harness reads to decide the scenario; ``note`` is for humans and is
+    never consulted for the verdict. A scenario built before the verdict existed
+    would default to a NOT_EXECUTED-free PASS placeholder, so every scenario below
+    sets its own verdict explicitly.
+    """
 
     outcome: ECROutcome
     note: str = ""
+    verdict: Optional[Verdict] = None
 
 
 @dataclass(frozen=True)
@@ -137,7 +154,8 @@ def _registries_and_addressing() -> list:
         _seed_and_put(b, IMG["A"], tag="stable")
         o = b.describe_images(ACCOUNT, OTHER_REGION, repositoryName=REPO,
                               imageIds=[{"imageTag": "stable"}])
-        return Observation(o, "read in a region with no such repository")
+        return Observation(o, "read in a region with no such repository",
+                           verdict=expect_raised(o, "RepositoryNotFoundException", 400))
     out.append(Scenario("SC-M01", ("M-01",), "D / AWS-UG-REG",
                          "RepositoryNotFoundException (400): another region is another registry, "
                          "never an absent image", run_m01, xref="K-02 (destino na conta real)"))
@@ -151,7 +169,9 @@ def _registries_and_addressing() -> list:
                                      imageIds=[{"imageTag": "stable"}])
         same = isinstance(implicit, Returned) and isinstance(explicit, Returned) and \
             implicit.response == explicit.response
-        return Observation(implicit, f"implicit==explicit registryId: {same}")
+        return Observation(implicit, f"implicit==explicit registryId: {same}",
+                           verdict=expect_returned(implicit, same,
+                                                   "implicit registryId == explicit"))
     out.append(Scenario("SC-M02", ("M-02", "H-15"), "H-15 / AWS-PUT, AWS-UG-REG",
                          "the implicit registryId resolves to the caller's own account; the "
                          "response equals the explicit-registryId call", run_m02,
@@ -165,7 +185,10 @@ def _registries_and_addressing() -> list:
         granted = b.describe_images(OTHER_ACCOUNT, REGION, repositoryName=REPO, registryId=ACCOUNT,
                                     imageIds=[{"imageTag": "stable"}])
         ok = _code(denied) == "AccessDeniedException" and isinstance(granted, Returned)
-        return Observation(denied, f"denied=AccessDeniedException, granted ok: {ok}")
+        return Observation(denied, f"denied=AccessDeniedException, granted ok: {ok}",
+                           verdict=verdict_from(
+                               ok, "denied AccessDeniedException then granted Returned",
+                               f"denied={_describe(denied)}, granted={type(granted).__name__}"))
     out.append(Scenario("SC-M03", ("M-03",), "D (grant as S) / AWS-UG-RPOL, AWS-ERR",
                          "without a grant: AccessDeniedException (403); after grant_account: the "
                          "image is readable from the other account", run_m03,
@@ -174,7 +197,8 @@ def _registries_and_addressing() -> list:
     def run_m04(b):  # absent repository errors on every operation; push never creates
         _mk(b)
         o = b.describe_images(ACCOUNT, REGION, repositoryName="absent-repo")
-        return Observation(o, "operation on a repository that was never created")
+        return Observation(o, "operation on a repository that was never created",
+                           verdict=expect_raised(o, "RepositoryNotFoundException", 400))
     out.append(Scenario("SC-M04", ("M-04",), "D / operation pages; AWS-UG-RCT",
                          "RepositoryNotFoundException on every operation; a push never creates a "
                          "repository", run_m04, xref="K-04 / H-31 (nome ausente na conta real)"))
@@ -192,8 +216,10 @@ def _repository_arrangement() -> list:
             except Exception as exc:  # noqa: BLE001 - arrangement raises ValueError
                 rejected.append(type(exc).__name__)
         _mk(b, "ab", mutability="MUTABLE")
-        return Observation(Returned({"rejected": rejected}),
-                           f"{len(rejected)}/4 malformed names rejected by arrangement")
+        o = Returned({"rejected": rejected})
+        all_rejected = len(rejected) == 4
+        return Observation(o, f"{len(rejected)}/4 malformed names rejected by arrangement",
+                           verdict=expect_returned(o, all_rejected, "4/4 malformed names rejected"))
     out.append(Scenario("SC-M05", ("M-05",), "D / AWS-PUT, AWS-DR",
                          "the documented name pattern and 2-256 length are enforced by the "
                          "arrangement; 4/4 malformed names rejected, a valid 2-char name created",
@@ -210,8 +236,10 @@ def _repository_arrangement() -> list:
                 b.create_repository(ACCOUNT, REGION, f"x-{m}", mutability=m, exclusion_filters=f)
             except Exception:  # noqa: BLE001
                 bad.append(m)
-        return Observation(Returned({"bad": bad}),
-                           f"4 mutabilities created; filter-mismatch rejected: {len(bad)}/2")
+        o = Returned({"bad": bad})
+        both_rejected = len(bad) == 2
+        return Observation(o, f"4 mutabilities created; filter-mismatch rejected: {len(bad)}/2",
+                           verdict=expect_returned(o, both_rejected, "2/2 filter mismatches rejected"))
     out.append(Scenario("SC-M06", ("M-06",), "D / AWS-UG-TAG, AWS-TMX",
                          "MUTABLE/IMMUTABLE/IMMUTABLE_WITH_EXCLUSION/MUTABLE_WITH_EXCLUSION with "
                          "1-5 WILDCARD filters; filters only on the *_WITH_EXCLUSION settings",
@@ -222,7 +250,8 @@ def _repository_arrangement() -> list:
         # immutable (matched) tags refuse a move; mutable (unmatched) move.
         _seed_and_put(b, IMG["S"], "wild", tag="release-1")
         moved = _seed_and_put(b, IMG["A"], "wild", tag="release-1")  # same tag, different image
-        return Observation(moved, "MUTABLE_WITH_EXCLUSION: a matched tag (release-1) is immutable")
+        return Observation(moved, "MUTABLE_WITH_EXCLUSION: a matched tag (release-1) is immutable",
+                           verdict=expect_raised(moved, "ImageTagAlreadyExistsException", 400))
     out.append(Scenario("SC-M07", ("M-07", "H-27"), "H-27",
                          "'*' matches any run incl. empty, the rest literal, whole-tag, "
                          "case-sensitive; 'release-1' matched -> immutable -> "
@@ -238,7 +267,9 @@ def _put_image() -> list:
         o = _seed_and_put(b, IMG["A"])
         digest_ok = isinstance(o, Returned) and \
             o.response.get("image", {}).get("imageId", {}).get("imageDigest") == IMG["A"].digest
-        return Observation(o, f"returned digest == sha256(exact text): {digest_ok}")
+        return Observation(o, f"returned digest == sha256(exact text): {digest_ok}",
+                           verdict=expect_returned(o, digest_ok,
+                                                   "stored digest == sha256(exact manifest text)"))
     out.append(Scenario("SC-M08", ("M-08", "H-20"), "D (sha256), H-20 (UTF-8 of the string) / "
                          "AWS-IDET, OCI-IMG",
                          "the stored digest is sha256 of the exact manifest text; reserialising "
@@ -252,7 +283,8 @@ def _put_image() -> list:
             b.put_image(ACCOUNT, REGION, repositoryName=REPO, imageManifest=child.text)
         o = b.put_image(ACCOUNT, REGION, repositoryName=REPO, imageManifest=IMG["A"].text,
                         imageDigest=IMG["B"].digest)
-        return Observation(o, "PutImage with a declared digest that is not the computed one")
+        return Observation(o, "PutImage with a declared digest that is not the computed one",
+                           verdict=expect_raised(o, "ImageDigestDoesNotMatchException", 400))
     out.append(Scenario("SC-M09", ("M-09",), "D / AWS-PUT",
                          "ImageDigestDoesNotMatchException (400); nothing stored", run_m09,
                          xref="K-10 / H-33"))
@@ -266,7 +298,8 @@ def _put_image() -> list:
         typeless = _json.dumps(doc, sort_keys=True, separators=(",", ":"))
         b.seed_blobs(ACCOUNT, REGION, REPO, *m.blobs)
         o = b.put_image(ACCOUNT, REGION, repositoryName=REPO, imageManifest=typeless)
-        return Observation(o, "PutImage of a manifest that carries no mediaType, with no override")
+        return Observation(o, "PutImage of a manifest that carries no mediaType, with no override",
+                           verdict=expect_raised(o, "InvalidParameterException", 400))
     out.append(Scenario("SC-M10", ("M-10",), "D (code H-26) / AWS-PUT",
                          "InvalidParameterException: imageManifestMediaType is required when the "
                          "manifest has no mediaType", run_m10))
@@ -277,7 +310,8 @@ def _put_image() -> list:
         m = IMG["S"].child_manifests()[0]
         b.seed_blobs(ACCOUNT, REGION, REPO, *m.blobs)  # seeded in REPO, pushed into DEV_REPO
         o = b.put_image(ACCOUNT, REGION, repositoryName=DEV_REPO, imageManifest=m.text)
-        return Observation(o, "push where config/layer are blobs of another repository")
+        return Observation(o, "push where config/layer are blobs of another repository",
+                           verdict=expect_raised(o, "LayersNotFoundException", 400))
     out.append(Scenario("SC-M12", ("M-12", "H-23"), "D; ARCHIVED blob refused is H-23 / "
                          "AWS-PUT, AWS-BCLA",
                          "LayersNotFoundException (400); nothing stored", run_m12,
@@ -289,7 +323,8 @@ def _put_image() -> list:
         b.seed_blobs(ACCOUNT, REGION, REPO, *only_one.blobs)
         b.put_image(ACCOUNT, REGION, repositoryName=REPO, imageManifest=only_one.text)
         o = b.put_image(ACCOUNT, REGION, repositoryName=REPO, imageManifest=IMG["A"].text)
-        return Observation(o, "index pushed with only one of its two children present")
+        return Observation(o, "index pushed with only one of its two children present",
+                           verdict=expect_raised(o, "ReferencedImagesNotFoundException", 400))
     out.append(Scenario("SC-M13", ("M-13", "H-23"), "D; any-status child is H-23 / "
                          "AWS-PUT, AWS-UG-MULTI",
                          "ReferencedImagesNotFoundException (400); nothing stored", run_m13))
@@ -305,7 +340,8 @@ def _put_image() -> list:
         referrer = _json.dumps(doc, sort_keys=True, separators=(",", ":"))
         b.seed_blobs(ACCOUNT, REGION, REPO, *m.blobs)
         o = b.put_image(ACCOUNT, REGION, repositoryName=REPO, imageManifest=referrer)
-        return Observation(o, "push a referrer whose subject is not in the repository yet")
+        return Observation(o, "push a referrer whose subject is not in the repository yet",
+                           verdict=expect_returned(o, True, "referrer with absent subject accepted"))
     out.append(Scenario("SC-M14", ("M-14", "H-21"), "D for OCI, H-21 for ECR / OCI-DIST",
                          "accepted: a manifest whose subject is absent is stored", run_m14))
 
@@ -314,7 +350,10 @@ def _put_image() -> list:
         o = _seed_and_put(b, IMG["A"], tag="t" * 300)
         too_long = _seed_and_put_tag_only(b, IMG["B"], "t" * 301)
         ok = isinstance(o, Returned) and _code(too_long) == "InvalidParameterException"
-        return Observation(o, f"tag=300 accepted, tag=301 InvalidParameterException: {ok}")
+        return Observation(o, f"tag=300 accepted, tag=301 InvalidParameterException: {ok}",
+                           verdict=verdict_from(
+                               ok, "tag=300 Returned and tag=301 InvalidParameterException",
+                               f"tag300={type(o).__name__}, tag301={_describe(too_long)}"))
     out.append(Scenario("SC-M15", ("M-15",), "D (code H-26) / AWS-PUT",
                          "imageManifest 1..4,194,304 and imageTag 1..300; a 301-char tag is "
                          "InvalidParameterException", run_m15))
@@ -322,7 +361,8 @@ def _put_image() -> list:
     def run_m16(b):  # manifest that is not a JSON object
         _mk(b)
         o = b.put_image(ACCOUNT, REGION, repositoryName=REPO, imageManifest="not json")
-        return Observation(o, "PutImage with a non-JSON-object manifest")
+        return Observation(o, "PutImage with a non-JSON-object manifest",
+                           verdict=expect_raised(o, "InvalidParameterException", 400))
     out.append(Scenario("SC-M16", ("M-16", "H-26"), "H-26",
                          "InvalidParameterException", run_m16))
 
@@ -336,7 +376,8 @@ def _put_image() -> list:
         b.seed_blobs(ACCOUNT, REGION, REPO, *m.blobs)
         o = b.put_image(ACCOUNT, REGION, repositoryName=REPO, imageManifest=text,
                         imageManifestMediaType="application/vnd.docker.distribution.manifest.v1+json")
-        return Observation(o, "PutImage declaring Docker schema-1 media type")
+        return Observation(o, "PutImage declaring Docker schema-1 media type",
+                           verdict=expect_unsupported(o))
     out.append(Scenario("SC-M17", ("M-17",), "S (ECR accepts schema 1) / AWS-UG-FMT",
                          "NotModelled: schema 1 and unknown media types are outside the modelled "
                          "subset", run_m17))
@@ -349,7 +390,9 @@ def _put_image() -> list:
                                  imageIds=[{"imageTag": "stable"}])
         points_to_b = isinstance(read, Returned) and \
             read.response["imageDetails"][0]["imageDigest"] == IMG["B"].digest
-        return Observation(moved, f"stable moved to B: {points_to_b}; old image kept untagged")
+        return Observation(moved, f"stable moved to B: {points_to_b}; old image kept untagged",
+                           verdict=expect_returned(moved, points_to_b,
+                                                   "mutable tag 'stable' now resolves to B"))
     out.append(Scenario("SC-M18", ("M-18", "H-23"), "D (tag moves); old image kept is H-23 / "
                          "AWS-UG-TAG",
                          "a mutable tag moves to the new digest; the old image stays, untagged",
@@ -360,7 +403,8 @@ def _put_image() -> list:
         _seed_and_put(b, IMG["S"], "locked", tag="stable")
         m = IMG["S"].child_manifests()[0]  # reuse S as first; now push A under same tag
         o = _seed_and_put(b, IMG["A"], "locked", tag="stable")
-        return Observation(o, "push a different image under an existing immutable tag")
+        return Observation(o, "push a different image under an existing immutable tag",
+                           verdict=expect_raised(o, "ImageTagAlreadyExistsException", 400))
     out.append(Scenario("SC-M19", ("M-19",), "D (error); no-effect is H-26 / AWS-PUT",
                          "ImageTagAlreadyExistsException (400); no effect at all", run_m19))
 
@@ -369,7 +413,8 @@ def _put_image() -> list:
         _seed_and_put(b, IMG["A"], "plain", tag="stable")
         o = b.put_image(ACCOUNT, REGION, repositoryName="plain", imageManifest=IMG["A"].text,
                         imageTag="stable")
-        return Observation(o, "re-push the same manifest with the tag already on it")
+        return Observation(o, "re-push the same manifest with the tag already on it",
+                           verdict=expect_raised(o, "ImageAlreadyExistsException", 400))
     out.append(Scenario("SC-M20", ("M-20",), "D / AWS-PUT",
                          "ImageAlreadyExistsException (400); nothing changes, and the exception "
                          "confirms nothing after it", run_m20, xref="K-07 (caminho do erro)"))
@@ -382,7 +427,9 @@ def _put_image() -> list:
         o = b.describe_images(ACCOUNT, REGION, repositoryName=REPO,
                               imageIds=[{"imageDigest": IMG["A"].digest}])
         tags = o.response["imageDetails"][0].get("imageTags") if isinstance(o, Returned) else None
-        return Observation(o, f"tags on the image after retag: {tags}")
+        both = set(tags or []) == {"231026-1200-r7-a1", "stable"}
+        return Observation(o, f"tags on the image after retag: {tags}",
+                           verdict=expect_returned(o, both, "image carries both tags after retag"))
     out.append(Scenario("SC-M22", ("M-22",), "D / AWS-UG-RETAG",
                          "retag adds the new tag; the image carries both tags", run_m22))
 
@@ -394,7 +441,8 @@ def _put_image() -> list:
                               imageIds=[{"imageTag": "stable"}])
         wins_b = isinstance(o, Returned) and \
             o.response["imageDetails"][0]["imageDigest"] == IMG["B"].digest
-        return Observation(o, f"last writer (B) wins: {wins_b}")
+        return Observation(o, f"last writer (B) wins: {wins_b}",
+                           verdict=expect_returned(o, wins_b, "last writer (B) wins"))
     out.append(Scenario("SC-M23", ("M-23",), "D / AWS-PUT",
                          "PutImage has no precondition/version/CAS parameter; the last writer "
                          "wins", run_m23, xref="K-06 (janela de consistência)"))
@@ -409,7 +457,8 @@ def _put_image() -> list:
                               imageIds=[{"imageTag": "stable"}])
         restored = isinstance(o, Returned) and \
             o.response["imageDetails"][0]["imageStatus"] == "ACTIVE"
-        return Observation(o, f"re-push restored the archived image to ACTIVE: {restored}")
+        return Observation(o, f"re-push restored the archived image to ACTIVE: {restored}",
+                           verdict=expect_returned(o, restored, "re-push restored image to ACTIVE"))
     out.append(Scenario("SC-M24", ("M-24", "H-24"), "D (restore), H-24 (at once) / AWS-UG-ARC",
                          "a re-push of an archived image restores it; ACTIVE at once in the model",
                          run_m24, xref="K-15 (arquivar/restaurar na conta real)"))
@@ -431,7 +480,8 @@ def _describe_images() -> list:
         _seed_and_put(b, IMG["A"], tag="r1")
         o = b.describe_images(ACCOUNT, REGION, repositoryName=REPO,
                               imageIds=[{"imageTag": "r1"}], maxResults=1)
-        return Observation(o, "imageIds combined with maxResults")
+        return Observation(o, "imageIds combined with maxResults",
+                           verdict=expect_raised(o, "InvalidParameterException", 400))
     out.append(Scenario("SC-M25", ("M-25",), "D (code H-26) / AWS-DI",
                          "InvalidParameterException: maxResults/nextToken cannot be combined with "
                          "imageIds", run_m25, xref="K-14 (imageIds com maxResults na conta real)"))
@@ -450,7 +500,9 @@ def _describe_images() -> list:
         every_digests = {d["imageDigest"] for d in every.response["imageDetails"]} \
             if isinstance(every, Returned) else set()
         hidden = archived not in plain_digests and archived in every_digests
-        return Observation(plain, f"archived image hidden by default, revealed by ANY: {hidden}")
+        return Observation(plain, f"archived image hidden by default, revealed by ANY: {hidden}",
+                           verdict=expect_returned(plain, hidden,
+                                                   "archived hidden by default, shown by ANY"))
     out.append(Scenario("SC-M26", ("M-26",), "D; tagStatus default ANY is S / AWS-DIF",
                          "the default imageStatus filter is ACTIVE; an archived image is hidden "
                          "from a plain listing", run_m26))
@@ -459,7 +511,8 @@ def _describe_images() -> list:
         _mk(b)
         o = b.describe_images(ACCOUNT, REGION, repositoryName=REPO,
                               imageIds=[{"imageTag": "stable"}])
-        return Observation(o, "DescribeImages by a tag that no image carries")
+        return Observation(o, "DescribeImages by a tag that no image carries",
+                           verdict=expect_raised(o, "ImageNotFoundException", 400))
     out.append(Scenario("SC-M28", ("M-28", "H-28"), "D (code), H-28 (whole call), S / AWS-DI",
                          "ImageNotFoundException (400): an id with no match fails the whole call",
                          run_m28, xref="K-03 / H-30 (read_stable antes de stable)"))
@@ -474,7 +527,8 @@ def _describe_images() -> list:
         details = o.response["imageDetails"] if isinstance(o, Returned) else []
         one_entry = len(details) == 1 and set(details[0].get("imageTags", [])) == \
             {"231026-1200-r7-a1", "stable"}
-        return Observation(o, f"one entry carrying all tags: {one_entry}")
+        return Observation(o, f"one entry carrying all tags: {one_entry}",
+                           verdict=expect_returned(o, one_entry, "one entry listing every tag"))
     out.append(Scenario("SC-M29", ("M-29", "H-13"), "H-13 / AWS-DI, AWS-UG-RETAG",
                          "one DescribeImages entry per image, listing every tag (default reading "
                          "of H-13)", run_m29, xref="K-08 / H-13"))
@@ -493,7 +547,8 @@ def _describe_images() -> list:
                               imageIds=[{"imageDigest": images._digest(referrer)}])
         has_subject = isinstance(o, Returned) and \
             o.response["imageDetails"][0].get("subjectManifestDigest") == IMG["A"].digest
-        return Observation(o, f"subjectManifestDigest echoed for a referrer: {has_subject}")
+        return Observation(o, f"subjectManifestDigest echoed for a referrer: {has_subject}",
+                           verdict=expect_returned(o, has_subject, "subjectManifestDigest echoed"))
     out.append(Scenario("SC-M30", ("M-30",), "D / AWS-IDET",
                          "ImageDetail carries digest, tags, manifest media type, status and "
                          "subjectManifestDigest", run_m30, xref="K-17 / H-32 (imageStatus presente)"))
@@ -510,7 +565,9 @@ def _batch_get_image() -> list:
                               imageIds=[{"imageTag": "r1"}, {"imageTag": "absent"}, {"imageTag": "r1"}])
         imgs = len(o.response["images"]) if isinstance(o, Returned) else -1
         fails = len(o.response["failures"]) if isinstance(o, Returned) else -1
-        return Observation(o, f"images={imgs}, failures={fails} (one answer per id in order)")
+        ok = imgs == 2 and fails == 1
+        return Observation(o, f"images={imgs}, failures={fails} (one answer per id in order)",
+                           verdict=expect_returned(o, ok, "2 images, 1 failure (per-id, in order)"))
     out.append(Scenario("SC-M31", ("M-31", "H-12"), "D; exact coverage is H-12 / AWS-BGI",
                          "images and failures in one response; one answer per requested id, in "
                          "order, repeats included (2 images, 1 failure)", run_m31,
@@ -523,7 +580,10 @@ def _batch_get_image() -> list:
                {"imageDigest": images._digest("never pushed")}]
         o = b.batch_get_image(ACCOUNT, REGION, repositoryName=REPO, imageIds=ids)
         codes = [f["failureCode"] for f in o.response["failures"]] if isinstance(o, Returned) else []
-        return Observation(o, f"failure codes: {codes}")
+        want = ["MissingDigestAndTag", "InvalidImageDigest", "InvalidImageTag", "ImageNotFound"]
+        return Observation(o, f"failure codes: {codes}",
+                           verdict=expect_returned(o, codes == want,
+                                                   "per-item codes " + "/".join(want)))
     out.append(Scenario("SC-M32", ("M-32",), "D (codes), H-26 (conditions) / AWS-IFAIL",
                          "MissingDigestAndTag, InvalidImageDigest, InvalidImageTag, ImageNotFound "
                          "per the item's defect", run_m32))
@@ -536,7 +596,8 @@ def _batch_get_image() -> list:
         o = b.batch_get_image(ACCOUNT, REGION, repositoryName=REPO,
                               imageIds=[{"imageDigest": images._digest(m.text)}])
         exact = isinstance(o, Returned) and o.response["images"][0]["imageManifest"] == m.text
-        return Observation(o, f"by-digest bytes are the stored text, untranslated: {exact}")
+        return Observation(o, f"by-digest bytes are the stored text, untranslated: {exact}",
+                           verdict=expect_returned(o, exact, "by-digest bytes == stored text"))
     out.append(Scenario("SC-M33", ("M-33",), "D / AWS-UG-FMT",
                          "a read by digest returns the exact stored text and type; never "
                          "translated", run_m33, xref="K-05 / H-33 (bytes exatos)"))
@@ -548,7 +609,8 @@ def _batch_get_image() -> list:
                               imageIds=[{"imageDigest": IMG["A"].digest}])
         got = isinstance(o, Returned) and \
             o.response["images"][0]["imageManifestMediaType"] == images.OCI_INDEX
-        return Observation(o, f"index returned without acceptedMediaTypes: {got}")
+        return Observation(o, f"index returned without acceptedMediaTypes: {got}",
+                           verdict=expect_returned(o, got, "index returned without acceptedMediaTypes"))
     out.append(Scenario("SC-M34", ("M-34", "H-05"), "D (values), H-05 (indexes) / AWS-BGI",
                          "without acceptedMediaTypes the stored manifest (index included) is "
                          "returned; the valid values are the three documented manifest types",
@@ -562,7 +624,9 @@ def _batch_get_image() -> list:
                               imageIds=[{"imageTag": "stable"}])
         failed = isinstance(o, Returned) and o.response["images"] == [] and \
             o.response["failures"][0]["failureCode"] == "ImageNotFound"
-        return Observation(o, f"ACTIVATING image not pullable (ImageNotFound): {failed}")
+        return Observation(o, f"ACTIVATING image not pullable (ImageNotFound): {failed}",
+                           verdict=expect_returned(o, failed,
+                                                   "ACTIVATING not pulled; ImageNotFound failure"))
     out.append(Scenario("SC-M36", ("M-36", "H-03", "H-24"), "D (archived not pulled), H-03 (code), "
                          "H-24 (ACTIVATING) / AWS-UG-ARC",
                          "an image that is not ACTIVE is not returned; ACTIVATING fails with "
@@ -578,7 +642,9 @@ def _list_referrers() -> list:
         _seed_and_put(b, IMG["A"], tag="stable")
         o = b.list_image_referrers(ACCOUNT, REGION, repositoryName=REPO,
                                    subjectId={"imageDigest": IMG["A"].digest})
-        return Observation(o, "ListImageReferrers for a subject with no referrers yet")
+        empty = isinstance(o, Returned) and o.response.get("referrers") == []
+        return Observation(o, "ListImageReferrers for a subject with no referrers yet",
+                           verdict=expect_returned(o, empty, "empty referrers list for a bare subject"))
     out.append(Scenario("SC-M38", ("M-38",), "D / AWS-LIR, AWS-LIRF",
                          "subject by digest; 1-50 (default 20); artifactStatus default ACTIVE; up "
                          "to 5 artifactTypes; empty referrers list here", run_m38))
@@ -597,7 +663,10 @@ def _list_referrers() -> list:
         o = b.list_image_referrers(ACCOUNT, REGION, repositoryName=REPO,
                                    subjectId={"imageDigest": IMG["A"].digest})
         art = o.response["referrers"][0].get("artifactType") if isinstance(o, Returned) else None
-        return Observation(o, f"artifactType falls back to config media type: {art}")
+        fell_back = art == images.OCI_CONFIG
+        return Observation(o, f"artifactType falls back to config media type: {art}",
+                           verdict=expect_returned(o, fell_back,
+                                                   "artifactType falls back to the config media type"))
     out.append(Scenario("SC-M39", ("M-39", "M-40", "H-22"), "D; artifactType fallback is H-22 / "
                          "AWS-IREF, OCI-DIST",
                          "each referrer carries digest, mediaType, size, artifactStatus, "
@@ -611,7 +680,8 @@ def _list_referrers() -> list:
         o = b.list_image_referrers(ACCOUNT, REGION, repositoryName=REPO,
                                    subjectId={"imageDigest": IMG["A"].digest})
         empty = isinstance(o, Returned) and o.response["referrers"] == []
-        return Observation(o, f"legacy .sig tag is not a referrer: {empty}")
+        return Observation(o, f"legacy .sig tag is not a referrer: {empty}",
+                           verdict=expect_returned(o, empty, "legacy .sig tag is not a referrer"))
     out.append(Scenario("SC-M42", ("M-42",), "D / OCI-DIST, COSIGN-SIG, AWS-UG-TAG",
                          "a legacy 'sha256-<hex>.sig' tag is an ordinary (immutable) tag, never a "
                          "referrer", run_m42))
@@ -637,7 +707,8 @@ def _list_referrers() -> list:
         o = b.list_image_referrers(ACCOUNT, REGION, repositoryName=REPO,
                                    subjectId={"imageDigest": att})
         chained = isinstance(o, Returned) and len(o.response["referrers"]) == 1
-        return Observation(o, f"a referrer has its own referrer: {chained}")
+        return Observation(o, f"a referrer has its own referrer: {chained}",
+                           verdict=expect_returned(o, chained, "a referrer has its own referrer"))
     out.append(Scenario("SC-M43", ("M-43", "H-16"), "D; depth is H-16 / OCI-IMG",
                          "a referrer can itself have referrers; the model fixes no copy depth",
                          run_m43))
@@ -658,7 +729,8 @@ def _batch_check_layers() -> list:
         avails = {l["layerDigest"]: l["layerAvailability"]
                   for l in o.response["layers"]} if isinstance(o, Returned) else {}
         ok = avails.get(available) == "AVAILABLE" and avails.get(archived) == "ARCHIVED"
-        return Observation(o, f"AVAILABLE/ARCHIVED reported per blob: {ok}")
+        return Observation(o, f"AVAILABLE/ARCHIVED reported per blob: {ok}",
+                           verdict=expect_returned(o, ok, "AVAILABLE/ARCHIVED reported per blob"))
     out.append(Scenario("SC-M44", ("M-44",), "D; absent is H-18; malformed is H-26 / AWS-BCLA",
                          "layers reported AVAILABLE or ARCHIVED, scoped to one repository", run_m44))
     return out
@@ -672,7 +744,8 @@ def _errors_and_listings() -> list:
         _mk(b, "plain", mutability="MUTABLE")
         o = b.describe_repositories(ACCOUNT, REGION, repositoryNames=[REPO, "plain"])
         count = len(o.response["repositories"]) if isinstance(o, Returned) else -1
-        return Observation(o, f"two named repositories described: {count}")
+        return Observation(o, f"two named repositories described: {count}",
+                           verdict=expect_returned(o, count == 2, "two named repositories described"))
     out.append(Scenario("SC-M45", ("M-45",), "D; absent name H-28; cross-account list H-11 / AWS-DR",
                          "1-100 names; 1-1000 default 100; no pagination with names; ARN/URI as in "
                          "the example", run_m45))
@@ -698,15 +771,19 @@ def _errors_and_listings() -> list:
                 params["nextToken"] = token
             o = b.describe_images(ACCOUNT, REGION, **params)
             if not isinstance(o, Returned):
-                return Observation(o, "pagination errored")
+                return Observation(o, "pagination errored",
+                                   verdict=expect_returned(o, False, "pagination returns each page"))
             seen.extend(d["imageDigest"] for d in o.response["imageDetails"])
             pages += 1
             token = o.response.get("nextToken")
             if token is None or pages > 100:
                 break
         complete = set(seen) == set(pushed) and len(seen) == len(set(seen))
-        return Observation(Returned({"pages": pages}),
-                           f"all {len(pushed)} items across {pages} pages, no dup/drop: {complete}")
+        o2 = Returned({"pages": pages})
+        return Observation(o2,
+                           f"all {len(pushed)} items across {pages} pages, no dup/drop: {complete}",
+                           verdict=expect_returned(o2, complete,
+                                                   "every item once across pages, none dropped"))
     out.append(Scenario("SC-M46", ("M-46", "H-02"), "D (opaque, absent at end), H-02 (cursor) / "
                          "AWS-DI, AWS-LIR, AWS-DR",
                          "opaque token, absent on the last page; with the state still, no item "
@@ -716,7 +793,8 @@ def _errors_and_listings() -> list:
         _mk(b, "plain", mutability="MUTABLE")
         _seed_and_put_tag_only_in(b, "plain")
         o = b.describe_images(ACCOUNT, REGION, repositoryName="plain", nextToken="forged-token")
-        return Observation(o, "a forged / foreign nextToken")
+        return Observation(o, "a forged / foreign nextToken",
+                           verdict=expect_raised(o, "InvalidParameterException", 400))
     out.append(Scenario("SC-M47", ("M-47", "H-26"), "H-26, S",
                          "InvalidParameterException: a token unknown or from another query; the "
                          "same token may be reused", run_m47))
@@ -725,7 +803,8 @@ def _errors_and_listings() -> list:
         _mk(b)
         o = b.describe_images(ACCOUNT, REGION, repositoryName=REPO, imageIds=[{"imageTag": "x"}])
         status = o.status if isinstance(o, Raised) else None
-        return Observation(o, f"ImageNotFoundException status: {status} (shares 400 with others)")
+        return Observation(o, f"ImageNotFoundException status: {status} (shares 400 with others)",
+                           verdict=expect_raised(o, "ImageNotFoundException", 400))
     out.append(Scenario("SC-M48", ("M-48",), "D / AWS-ERR, operation pages",
                          "each error's status is the documented one; ThrottlingException, "
                          "ImageNotFoundException and RepositoryNotFoundException all share 400",
@@ -736,7 +815,8 @@ def _errors_and_listings() -> list:
         _seed_and_put(b, IMG["A"], tag="stable")
         b.fail(ACCOUNT, REGION, "describe_images", code="ThrottlingException")
         o = b.describe_images(ACCOUNT, REGION, repositoryName=REPO, imageIds=[{"imageTag": "stable"}])
-        return Observation(o, "a single armed ThrottlingException is not retried away")
+        return Observation(o, "a single armed ThrottlingException is not retried away",
+                           verdict=expect_raised(o, "ThrottlingException"))
     out.append(Scenario("SC-M49", ("M-49", "H-01"), "Q-R1 decision; H-01",
                          "one modelled request per call; the model never retries, so a single "
                          "ThrottlingException is terminal", run_m49,
@@ -749,8 +829,9 @@ def _errors_and_listings() -> list:
         o = b.describe_images(ACCOUNT, REGION, repositoryName=REPO,
                               imageIds=[{"imageDigest": IMG["A"].digest}])
         tags = o.response["imageDetails"][0]["imageTags"] if isinstance(o, Returned) else []
-        lexicographic = tags == sorted(tags)
-        return Observation(o, f"tags lexicographic: {lexicographic} ({tags})")
+        lexicographic = bool(tags) and tags == sorted(tags)
+        return Observation(o, f"tags lexicographic: {lexicographic} ({tags})",
+                           verdict=expect_returned(o, lexicographic, "tags reported lexicographically"))
     out.append(Scenario("SC-M50", ("M-50",), "S",
                          "listings follow first-push order; tags are reported lexicographically",
                          run_m50))
@@ -780,7 +861,12 @@ def _faults() -> list:
                                     imageIds=[{"imageTag": "stable"}])
         unchanged = isinstance(still_a, Returned) and \
             still_a.response["imageDetails"][0]["imageDigest"] == IMG["A"].digest
-        return Observation(before, f"before-effect fault left stable on A: {unchanged}")
+        raised = isinstance(before, Raised)
+        return Observation(before, f"before-effect fault left stable on A: {unchanged}",
+                           verdict=verdict_from(
+                               raised and unchanged,
+                               "before-effect fault Raised and left stable on A",
+                               f"raised={raised}, unchanged={unchanged}"))
     out.append(Scenario("SC-FAULT", ("M-31",), "Q-M2 / E-03, E-04, E-18, E-19",
                          "an injected before-effect fault raises and changes nothing; after-effect "
                          "lost response leaves the write applied (model Q-M2)", run_faults))
@@ -792,19 +878,84 @@ def _faults() -> list:
 # OBSERVED-only and does not fail. --------------------------------------------
 
 
+def _matches_reading(reading: str, outcome: ECROutcome) -> bool:
+    """Whether ``outcome`` matches a reading named by a string.
+
+    A reading string is read as the expected result shape: an ``*Exception`` name
+    means a :class:`Raised` with that code; ``'UNAVAILABLE'`` / ``'ImageNotFound'``
+    / ``'ImageInaccessible'`` / ``'MissingLayerDigest'`` / ``'list'`` /
+    ``'store_declared'`` / ``'reject'`` and the boolean readings each have an
+    explicit shape below. This is a structured comparison, never a note.
+    """
+    name = str(reading)
+    if name.endswith("Exception"):
+        return isinstance(outcome, Raised) and outcome.code == name
+    if name in ("reject",):
+        return isinstance(outcome, Raised) and outcome.code == "InvalidParameterException"
+    if name in ("store_declared", "list"):
+        return isinstance(outcome, Returned)
+    if name in ("True", "False"):
+        # a boolean reading simply selects a model behaviour; both readings must
+        # produce a well-formed (non-error-free) outcome, i.e. not an Unsupported.
+        return isinstance(outcome, (Returned, Raised))
+    if name in ("ImageNotFound", "ImageInaccessible", "MissingLayerDigest",
+                "MissingDigestAndTag", "InvalidImageDigest", "InvalidImageTag"):
+        # a per-item BatchGetImage/BatchCheckLayerAvailability failure code
+        if not isinstance(outcome, Returned):
+            return False
+        fails = outcome.response.get("failures", [])
+        return bool(fails) and fails[0].get("failureCode") == name
+    if name == "UNAVAILABLE":
+        if not isinstance(outcome, Returned):
+            return False
+        layers = outcome.response.get("layers", [])
+        return bool(layers) and layers[0].get("layerAvailability") == "UNAVAILABLE"
+    # a default: any well-formed outcome
+    return isinstance(outcome, (Returned, Raised))
+
+
 def _switchable_hypotheses() -> list:
     out = []
 
-    def make(hid, field, readings, build):
+    def make(hid, field, readings, build, expect=None):
+        """Build a switchable-hypothesis scenario.
+
+        ``readings`` are the hypothesis values to force; ``build(b, reading)``
+        performs the operation under that reading and returns the ECROutcome;
+        ``expect(reading, outcome)`` returns ``True`` when the outcome matches that
+        reading's declared result.
+
+        F3: on a backend that cannot force a reading, the scenario executes NO
+        modelled operation, so it returns a NOT_EXECUTED verdict — never a
+        successful ``Returned`` that would be counted as observed/proven.
+
+        F1: on a model-capable backend, every reading's outcome is checked against
+        ``expect``; any mismatch is a FAIL.
+        """
         def run(b):
             if not b.supports_hypothesis_switch(field):
-                return Observation(Returned({"observed_only": True}),
-                                   f"{hid}: backend cannot force a reading; phase 1 OBSERVES it")
+                return Observation(
+                    Returned({"not_executed": True}),
+                    f"{hid}: backend cannot force a reading; NOT EXECUTED in phase 0, "
+                    f"phase 1 must OBSERVE it by an effective call",
+                    verdict=not_executed(f"{hid}: backend cannot force the reading"))
+            check = expect or _matches_reading
             results = {}
+            mismatches = []
             for reading in readings:
-                results[str(reading)] = build(b, reading)
-            return Observation(Returned({"readings": {k: type(v).__name__ for k, v in results.items()}}),
-                               f"{hid}: both readings exercised: {list(results)}")
+                outcome = build(b, reading)
+                results[str(reading)] = outcome
+                if not check(reading, outcome):
+                    mismatches.append(f"{reading}: {_describe(outcome)}")
+            exercised = ", ".join(f"{k}={type(v).__name__}" for k, v in results.items())
+            ok = not mismatches
+            return Observation(
+                Returned({"readings": {k: type(v).__name__ for k, v in results.items()}}),
+                f"{hid}: readings exercised: {exercised}"
+                + ("" if ok else f"; mismatches: {mismatches}"),
+                verdict=verdict_from(ok, f"{hid}: each reading matches its declared result",
+                                     "mismatches: " + "; ".join(mismatches) if mismatches
+                                     else exercised))
         return run
 
     # H-03a: describe by id applies status filter
@@ -817,7 +968,9 @@ def _switchable_hypotheses() -> list:
                                   imageIds=[{"imageTag": "stable"}])
     out.append(Scenario("SC-H03a", ("H-03", "M-27"), "H-03 switchable", "True: ImageNotFoundException for "
                          "an archived id; False: the entry with its ARCHIVED status",
-                         make("H-03a", "describe_by_id_applies_status_filter", (True, False), b_h03a),
+                         make("H-03a", "describe_by_id_applies_status_filter", (True, False), b_h03a,
+                              expect=lambda r, o: (expect_raised(o, "ImageNotFoundException").ok
+                                                   if r is True else isinstance(o, Returned))),
                          hypothesis_field="describe_by_id_applies_status_filter", xref="K-15 / H-03"))
 
     def b_h03b(b, reading):
@@ -843,7 +996,13 @@ def _switchable_hypotheses() -> list:
     out.append(Scenario("SC-H04", ("H-04", "M-35"), "H-04 switchable", "False (default): no translation, "
                          "ImageNotFound; True: synthetic bytes of the requested type, different "
                          "sha256 from the stored digest",
-                         make("H-04", "translate_on_tag_read", (False, True), b_h04),
+                         make("H-04", "translate_on_tag_read", (False, True), b_h04,
+                              expect=lambda r, o: (
+                                  isinstance(o, Returned) and (
+                                      (not o.response.get("images")
+                                       and (o.response.get("failures") or [{}])[0].get("failureCode")
+                                       == "ImageNotFound") if r is False
+                                      else bool(o.response.get("images"))))),
                          hypothesis_field="translate_on_tag_read",
                          xref="não decidido pela CL-13 (nunca lê por tag)"))
 
@@ -857,7 +1016,14 @@ def _switchable_hypotheses() -> list:
     out.append(Scenario("SC-H05", ("H-05",), "H-05 switchable", "False (default): an index media "
                          "type in acceptedMediaTypes is InvalidParameterException; True: the index "
                          "is returned",
-                         make("H-05", "accepted_media_types_include_indexes", (False, True), b_h05),
+                         make("H-05", "accepted_media_types_include_indexes", (False, True), b_h05,
+                              expect=lambda r, o: (
+                                  (isinstance(o, Returned) and bool(o.response.get("images")))
+                                  if r is True else
+                                  (isinstance(o, Returned)
+                                   and (o.response.get("failures") or [{}])[0].get("failureCode")
+                                   in ("ImageNotFound", "InvalidParameterException")
+                                   or expect_raised(o, "InvalidParameterException").ok))),
                          hypothesis_field="accepted_media_types_include_indexes", xref="K-05 / H-05"))
 
     def b_h06(b, reading):
@@ -905,7 +1071,9 @@ def _switchable_hypotheses() -> list:
         return bb.describe_images(ACCOUNT, REGION, repositoryName=REPO, imageIds=[{"imageTag": "stable"}])
     out.append(Scenario("SC-H13", ("H-13",), "H-13 switchable", "False (default): one entry per "
                          "image with all tags; True: one entry per tag",
-                         make("H-13", "describe_images_entry_per_tag", (False, True), b_h13),
+                         make("H-13", "describe_images_entry_per_tag", (False, True), b_h13,
+                              expect=lambda r, o: isinstance(o, Returned)
+                              and bool(o.response.get("imageDetails"))),
                          hypothesis_field="describe_images_entry_per_tag", xref="K-08 / H-13"))
 
     def b_h18(b, reading):
@@ -994,7 +1162,8 @@ def _fixed_hypotheses() -> list:
         o = b.describe_images(ACCOUNT, REGION, repositoryName="plain", imageIds=[{"imageTag": "stable"}])
         immediate = isinstance(o, Returned) and \
             o.response["imageDetails"][0]["imageDigest"] == IMG["A"].digest
-        return Observation(o, f"read-after-write is immediate: {immediate}")
+        return Observation(o, f"read-after-write is immediate: {immediate}",
+                           verdict=expect_returned(o, immediate, "read-after-write is immediate"))
     fixed("H-07", "H-07 fixed (would need an async engine)", "read-after-write consistency is "
           "immediate in the model; no adapter test may rely on this", run_h07,
           xref="K-06 (janela de consistência na conta real)")
@@ -1003,7 +1172,8 @@ def _fixed_hypotheses() -> list:
         _mk(b)
         _seed_and_put_tag_only(b, IMG["A"], "v1.att")
         o = b.describe_images(ACCOUNT, REGION, repositoryName=REPO, imageIds=[{"imageTag": "v1.att"}])
-        return Observation(o, "a .att suffix is an ordinary tag")
+        return Observation(o, "a .att suffix is an ordinary tag",
+                           verdict=expect_returned(o, True, "'.att' is an ordinary, readable tag"))
     fixed("H-08", "H-08 fixed", "'.att'/'.sbom' suffixes are ordinary tags; the model knows no "
           "suffix convention", run_h08)
 
@@ -1011,7 +1181,8 @@ def _fixed_hypotheses() -> list:
         _mk(b)
         _seed_and_put_tag_only(b, IMG["A"], "cosign-tag")
         o = b.describe_images(ACCOUNT, REGION, repositoryName=REPO, imageIds=[{"imageTag": "cosign-tag"}])
-        return Observation(o, "cosign/ORAS versions are outside the model; an ordinary tag here")
+        return Observation(o, "cosign/ORAS versions are outside the model; an ordinary tag here",
+                           verdict=expect_returned(o, True, "an ordinary tag is readable"))
     fixed("H-09", "H-09 fixed", "cosign and ORAS versions are outside the model", run_h09)
 
     def run_h12(b):  # one answer per requested id, in order (shared with SC-M31)
@@ -1024,7 +1195,8 @@ def _fixed_hypotheses() -> list:
         _seed_and_put(b, IMG["A"], tag="stable")
         o = b.list_image_referrers(ACCOUNT, REGION, repositoryName=REPO,
                                    subjectId={"imageDigest": IMG["A"].digest})
-        return Observation(o, "the registry HTTP referrers endpoint is out of the model")
+        return Observation(o, "the registry HTTP referrers endpoint is out of the model",
+                           verdict=expect_returned(o, True, "ListImageReferrers answers (no HTTP API)"))
     fixed("H-14", "H-14 fixed", "the OCI registry HTTP referrers endpoint is outside the model "
           "(no registry HTTP API)", run_h14)
 
@@ -1043,7 +1215,8 @@ def _fixed_hypotheses() -> list:
         _seed_and_put(b, IMG["A"], tag="stable")
         o = b.list_image_referrers(ACCOUNT, REGION, repositoryName=REPO,
                                    subjectId={"imageDigest": IMG["A"].digest})
-        return Observation(o, "no fallback index for pre-OCI-1.1 attachments")
+        return Observation(o, "no fallback index for pre-OCI-1.1 attachments",
+                           verdict=expect_returned(o, True, "ListImageReferrers answers (no fallback index)"))
     fixed("H-17", "H-17 fixed", "pre-OCI-1.1 attachments via the referrers API are outside the "
           "model (no fallback index)", run_h17)
 
@@ -1092,19 +1265,42 @@ def _fixed_hypotheses() -> list:
           run_h28, xref="K-03 / H-30")
 
     def run_h29(b):  # re-push of same digest with another declared type keeps stored type
+        # F2: actually perform the SECOND attempt the roteiro describes (the repush
+        # that declares a different media type) and CHECK the stored type is the
+        # one from the first push — not merely assert the final read.
+        import json as _json
         _mk(b, "plain", mutability="MUTABLE")
         m = IMG["S"].child_manifests()[0]
+        first_type = _json.loads(m.text)["mediaType"]
         b.seed_blobs(ACCOUNT, REGION, "plain", *m.blobs)
-        b.put_image(ACCOUNT, REGION, repositoryName="plain", imageManifest=m.text)
-        # re-push same digest, declaring a different type (no mediaType in manifest path)
-        import json as _json
+        first = b.put_image(ACCOUNT, REGION, repositoryName="plain", imageManifest=m.text)
+        # the stimulus: re-push the SAME digest, this time declaring a DIFFERENT type
+        # via imageManifestMediaType on a manifest whose own mediaType is stripped,
+        # so the only declared type is the override.
         doc = _json.loads(m.text)
         doc.pop("mediaType", None)
         typeless = _json.dumps(doc, sort_keys=True, separators=(",", ":"))
+        other_type = images.DOCKER_MANIFEST_V2
         b.seed_blobs(ACCOUNT, REGION, "plain", *m.blobs)
-        o = b.describe_images(ACCOUNT, REGION, repositoryName="plain",
-                              imageIds=[{"imageDigest": m.digest}])
-        return Observation(o, "a re-push keeps the media type stored on the first push")
+        repush = b.put_image(ACCOUNT, REGION, repositoryName="plain", imageManifest=typeless,
+                             imageManifestMediaType=other_type)
+        # read back and confirm the stored type is still the first push's type,
+        # AND the repush did not mint a second image (same digest kept).
+        read = b.describe_images(ACCOUNT, REGION, repositoryName="plain",
+                                 imageIds=[{"imageDigest": m.digest}])
+        kept = False
+        if isinstance(read, Returned):
+            details = read.response.get("imageDetails", [])
+            kept = (len(details) == 1
+                    and details[0].get("imageManifestMediaType", first_type) == first_type)
+        repush_handled = isinstance(repush, (Returned, Raised))
+        ok = repush_handled and kept
+        return Observation(read,
+                           f"repush declared {other_type}; stored type kept as first push: {kept}; "
+                           f"repush outcome {type(repush).__name__}",
+                           verdict=verdict_from(
+                               ok, "repush of the same digest keeps the first push's media type",
+                               f"repush={type(repush).__name__}, stored_type_kept={kept}"))
     fixed("H-29", "H-29 fixed", "a re-push of the same digest with another declared type keeps "
           "the media type stored on the first push", run_h29)
     return out
@@ -1113,7 +1309,8 @@ def _fixed_hypotheses() -> list:
 def _put_image_m16(b):
     _mk(b)
     o = b.put_image(ACCOUNT, REGION, repositoryName=REPO, imageManifest="not json")
-    return Observation(o, "H-26 order/codes via a malformed manifest")
+    return Observation(o, "H-26 order/codes via a malformed manifest",
+                       verdict=expect_raised(o, "InvalidParameterException", 400))
 
 
 # ============================================================================
