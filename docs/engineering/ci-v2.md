@@ -3,7 +3,7 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-11-01 |
-| Origem | IN-13 (#28), critérios 1, 2 e 4; pedido do Kiro Conductor de 2026-11-01 |
+| Origem | IN-13 (#28), critérios 1, 2 e 4; pedido do Kiro Conductor de 2026-11-01; correção do achado F1 da revisão do Codex, de 2026-11-01 |
 | Workflow | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) |
 | Estado | Proposta local. O workflow ainda não rodou no remoto: o critério 3 depende do push, que espera a DEC-08. |
 
@@ -25,13 +25,24 @@ Nenhum outro evento dispara o workflow: nem `pull_request_target`, nem `schedule
 3. Mostra a versão efetiva do Python e do pip.
 4. Instala o pacote a partir do checkout, de forma normal (não editável), sem extras: `python -m pip install .`.
 5. Confere, de um diretório fora do checkout, que `distroless_factory` vem do `site-packages` da instalação, e não de `src/`.
-6. Roda a suíte completa fora da árvore de origem: `python -m unittest discover -s <checkout>/tests -t <checkout>`.
-7. Roda `tests/architecture` sozinho, da mesma forma.
+6. Roda a suíte completa fora da árvore de origem, com a mesma execução de `python -m unittest discover -s <checkout>/tests -t <checkout>`. O passo chama o `unittest.main` que esse comando usa, com os mesmos argumentos, e lê o `unittest.TestResult` devolvido.
+7. Roda `tests/architecture` sozinho, da mesma forma e com o mesmo programa.
 
 **Quando o job falha.**
 
-- Cada passo de teste falha com falha, erro, skip, falha esperada ou nenhum teste executado.
-- O `unittest` termina com código 0 quando há skip, por isso o passo confere a linha de resumo e só aceita exatamente `OK`.
+Cada passo de teste decide pelos contadores do `unittest.TestResult`, e não pelo texto do log. O passo falha quando:
+
+- `testsRun` é 0;
+- `failures`, `errors`, `skipped`, `expectedFailures` ou `unexpectedSuccesses` é maior que 0.
+
+O código de saída de `python -m unittest` não basta: ele é 0 com skip e com falha esperada.
+
+A saída dos testes não muda a decisão. O passo não lê nenhuma linha da saída padrão nem da de erro, nem o resumo `OK` ou `FAILED`. Um teste que imprime `OK` não aprova o passo, e um que imprime `FAILED` não o reprova.
+
+**Recibo de aceite.** O programa do passo grava um recibo só depois de aceitar o resultado, num diretório novo criado pelo `mktemp`, e o passo exige esse recibo.
+
+- Se o interpretador terminar com código 0 antes da decisão, como faz um `os._exit(0)` num teste, o recibo não existe e o passo falha.
+- Um `SystemExit` ou `KeyboardInterrupt` que escape do `unittest`, como um `sys.exit(0)` em `setUpModule`, também reprova o passo, com a anotação `the unittest run did not complete`.
 
 ## 2. Permissões e pins
 
@@ -80,7 +91,7 @@ cd <diretório fora da raiz>
 ```
 
 - Repita com `python3.15`.
-- O resultado precisa terminar em `OK`, sem `skipped`.
+- Nesses comandos, o resumo do `unittest` serve só de diagnóstico. Para aplicar o critério do CI, rode o script do passo, copiado do `ci.yml`, com o `<venv>/bin` no `PATH`, `GITHUB_WORKSPACE` na raiz e `RUNNER_TEMP` num diretório fora dela.
 - A instalação editável (`pip install -e .`) continua sendo o modo de desenvolvimento do README. O CI usa a instalação normal.
 
 ## 5. Limites
