@@ -1,0 +1,24 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AssumeByNamedPrincipalsWithSessionName",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "arn:aws:iam::712107929769:user/test-kiro-agent"
+        ]
+      },
+      "Action": [
+        "sts:AssumeRole"
+      ],
+      "Condition": {
+        "StringLike": {
+          "sts:RoleSessionName": [
+            "kiro-*"
+          ]
+        }
+      }
+    }
+  ]
+}

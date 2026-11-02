@@ -1,0 +1,54 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "RecordsBucket",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetBucketPolicy",
+        "s3:GetBucketVersioning",
+        "s3:ListBucket",
+        "s3:ListBucketVersions"
+      ],
+      "Resource": [
+        "arn:aws:s3:::712107929769-distroless-v2-records-dev"
+      ]
+    },
+    {
+      "Sid": "RecordsRead",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectVersion"
+      ],
+      "Resource": [
+        "arn:aws:s3:::712107929769-distroless-v2-records-dev/v2/*"
+      ]
+    },
+    {
+      "Sid": "RecordsWrite",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::712107929769-distroless-v2-records-dev/v2/DEV/receipts/*",
+        "arn:aws:s3:::712107929769-distroless-v2-records-dev/v2/DEV/evidence/*",
+        "arn:aws:s3:::712107929769-distroless-v2-records-dev/v2/DEV/state/*"
+      ]
+    },
+    {
+      "Sid": "ImageBaseRepositories",
+      "Effect": "Allow",
+      "Action": [
+        "ecr:BatchGetImage",
+        "ecr:DescribeImages",
+        "ecr:DescribeRepositories",
+        "ecr:PutImage"
+      ],
+      "Resource": [
+        "arn:aws:ecr:us-east-1:712107929769:repository/image-base-*"
+      ]
+    }
+  ]
+}

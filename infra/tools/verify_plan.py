@@ -1,0 +1,363 @@
+"""Check a saved Terraform plan of infra/bootstrap or infra/dev against CL-10 section 6.9.
+
+Usage:
+    python3 -I -B infra/tools/verify_plan.py --root {bootstrap,dev} --plan-json <file>
+
+The file is the output of ``terraform show -json <plan>``. The expected addresses,
+policy fixtures and ECR lifecycle policies are read relative to this file. Standard
+library only: no network, no AWS and no credential is ever touched. One JSON document
+is printed; the exit status is 0 only when every check passes, and 1 otherwise,
+including an unreadable plan, a duplicated JSON key or an invalid command line.
+"""
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+INFRA = Path(__file__).resolve().parent.parent
+ROOTS = ('bootstrap', 'dev')
+PROVIDER = 'registry.terraform.io/hashicorp/aws'
+CALLER_IDENTITY = 'data.aws_caller_identity.current'
+TRUST_ADDRESS = 'module.conformance_role.aws_iam_role.this'
+IMAGE_BASE_LIFECYCLE = re.compile(r'module\.image_base_repository\["[^"]+"\]\.aws_ecr_lifecycle_policy\.this')
+# A stable release is MAJOR.MINOR.PATCH, optionally followed by SemVer build
+# metadata (``+`` then dot-separated ``[0-9A-Za-z-]`` identifiers, e.g.
+# ``1.11.0+ent``). Build metadata does not change precedence (HashiCorp go-version
+# ignores it when ordering), so a stable release with metadata still satisfies the
+# ``>=1.11.0,<2.0.0`` floor. A prerelease (``1.11.0-alpha1``) is NOT a stable
+# release — range operators do not select prereleases — so it is rejected, with or
+# without metadata. ``fullmatch`` anchors both ends; only the numeric groups are
+# read for the range comparison, metadata being neutral.
+VERSION = re.compile(r'([0-9]+)\.([0-9]+)\.([0-9]+)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
+LIST_FIELDS = ('Action', 'NotAction', 'Resource', 'NotResource')
+PRINCIPAL_FIELDS = ('Principal', 'NotPrincipal')
+
+
+class VerificationError(ValueError):
+    """The plan, a fixture or the command line cannot be read as required."""
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise VerificationError(f'invalid command line: {message}')
+
+
+def _unique_keys(pairs):
+    keys = [key for key, _ in pairs]
+    repeated = sorted({key for key in keys if keys.count(key) > 1})
+    if repeated:
+        raise VerificationError(f'duplicated JSON key(s): {repeated}')
+    return dict(pairs)
+
+
+def loads(text):
+    """Parse JSON text, refusing duplicated keys anywhere in the document."""
+    try:
+        return json.loads(text, object_pairs_hook=_unique_keys)
+    except json.JSONDecodeError as error:
+        raise VerificationError(f'not valid JSON: {error}') from None
+
+
+def load(path):
+    return loads(Path(path).read_text(encoding='utf-8'))
+
+
+def _sorted_values(value):
+    """A scalar counts as a one-item list; order of the values does not matter."""
+    values = value if isinstance(value, list) else [value]
+    if not values or not all(isinstance(item, (str, bool, int, float)) for item in values):
+        raise VerificationError(f'not a scalar or a list of scalars: {value!r}')
+    return sorted(values, key=lambda item: json.dumps(item, sort_keys=True))
+
+
+def canonical_policy(document):
+    """The comparison form of CL-10 section 4.1 for IAM and bucket policies.
+
+    Statements are matched by Sid, which must be present and unique. Scalars equal
+    one-item lists and value order is ignored in Action, NotAction, Resource,
+    NotResource, principal identifiers and condition values. Nothing is discarded:
+    any extra field, operator, condition or statement makes the forms differ.
+    """
+    if not isinstance(document, dict):
+        raise VerificationError('a policy document is a JSON object')
+    statements = document.get('Statement')
+    if isinstance(statements, dict):
+        statements = [statements]
+    if not isinstance(statements, list) or not statements:
+        raise VerificationError('a policy document needs a non-empty Statement')
+    canonical = {key: value for key, value in document.items() if key != 'Statement'}
+    by_sid = {}
+    for statement in statements:
+        if not isinstance(statement, dict):
+            raise VerificationError('every statement is a JSON object')
+        sid = statement.get('Sid')
+        if not isinstance(sid, str) or not sid:
+            raise VerificationError('every statement needs a Sid')
+        if sid in by_sid:
+            raise VerificationError(f'repeated Sid {sid!r}')
+        form = {}
+        for key, value in statement.items():
+            if key in LIST_FIELDS:
+                form[key] = _sorted_values(value)
+            elif key in PRINCIPAL_FIELDS and isinstance(value, dict):
+                form[key] = {kind: _sorted_values(ids) for kind, ids in value.items()}
+            elif key == 'Condition':
+                if not isinstance(value, dict) or not all(isinstance(body, dict) for body in value.values()):
+                    raise VerificationError(f'malformed Condition in {sid!r}')
+                form[key] = {operator: {name: _sorted_values(item) for name, item in body.items()}
+                             for operator, body in value.items()}
+            else:
+                form[key] = value
+        by_sid[sid] = form
+    canonical['Statement'] = by_sid
+    return canonical
+
+
+def expected_addresses(root):
+    lines = (INFRA / root / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii').splitlines()
+    if not lines or any(not line for line in lines):
+        raise VerificationError(f'malformed expected address list of {root}')
+    return lines
+
+
+def expected_policies(root, addresses):
+    """Map each policy address of the root to (comparison kind, file)."""
+    if root == 'bootstrap':
+        return {'module.state_bucket.aws_s3_bucket_policy.this':
+                ('iam', INFRA / 'bootstrap' / 'tests' / 'expected' / 'state-bucket-policy.json')}
+    fixtures = INFRA / 'dev' / 'tests' / 'expected'
+    lifecycles = INFRA / 'dev' / 'policies'
+    policies = {
+        'module.records_bucket.aws_s3_bucket_policy.this': ('iam', fixtures / 'records-bucket-policy.json'),
+        'module.conformance_bucket.aws_s3_bucket_policy.this': ('iam', fixtures / 'conformance-bucket-policy.json'),
+        'module.conformance_unversioned_bucket.aws_s3_bucket_policy.this':
+            ('iam', fixtures / 'conformance-unversioned-bucket-policy.json'),
+        'module.conformance_role.aws_iam_role_policy.this': ('iam', fixtures / 'conformance-permission-policy.json'),
+        'module.conformance_repository.aws_ecr_lifecycle_policy.this':
+            ('json', lifecycles / 'ecr-lifecycle-conformance.json'),
+    }
+    for address in addresses:
+        if IMAGE_BASE_LIFECYCLE.fullmatch(address):
+            policies[address] = ('json', lifecycles / 'ecr-lifecycle-image-base.json')
+    return policies
+
+
+def _state_resources(module):
+    if not isinstance(module, dict):
+        raise VerificationError('malformed module in prior_state')
+    yield from module.get('resources') or []
+    for child in module.get('child_modules') or []:
+        yield from _state_resources(child)
+
+
+def prior_managed(plan):
+    prior = plan.get('prior_state')
+    if prior is None:
+        return []
+    root_module = (prior.get('values') or {}).get('root_module') or {}
+    addresses = [resource.get('address') for resource in _state_resources(root_module)
+                 if isinstance(resource, dict) and resource.get('mode') == 'managed']
+    if not all(isinstance(address, str) for address in addresses):
+        raise VerificationError('a managed resource of prior_state has no address')
+    return addresses
+
+
+def _changes(plan):
+    changes = plan.get('resource_changes')
+    if changes is None:
+        return []
+    if not isinstance(changes, list) or not all(
+            isinstance(change, dict) and isinstance(change.get('address'), str) and isinstance(change.get('change'), dict)
+            for change in changes):
+        raise VerificationError('malformed resource_changes')
+    return changes
+
+
+def _actions(change):
+    actions = change['change'].get('actions')
+    if not isinstance(actions, list):
+        raise VerificationError(f'no action list for {change.get("address")!r}')
+    return actions
+
+
+class Report:
+    def __init__(self, root, plan_json):
+        self.root = root
+        self.plan_json = plan_json
+        self.checks = []
+
+    def add(self, check, passed, detail):
+        self.checks.append({'check': check, 'result': 'PASS' if passed else 'FAIL', 'detail': detail})
+
+    def run(self, check, function):
+        try:
+            passed, detail = function()
+        except (VerificationError, KeyError, TypeError, AttributeError, OSError) as error:
+            passed, detail = False, f'{type(error).__name__}: {error}'
+        self.add(check, passed, detail)
+
+    def document(self):
+        passed = bool(self.checks) and all(check['result'] == 'PASS' for check in self.checks)
+        return {'root': self.root, 'plan_json': self.plan_json,
+                'result': 'PASS' if passed else 'FAIL', 'checks': self.checks}
+
+
+def _version_check(plan):
+    version = plan.get('terraform_version')
+    match = VERSION.fullmatch(version) if isinstance(version, str) else None
+    if match is None:
+        return False, f'unreadable or non-stable terraform_version {version!r}; a prerelease or malformed version does not satisfy a stable floor (build metadata such as +ent is allowed)'
+    number = tuple(int(part) for part in match.groups())
+    return (1, 11, 0) <= number < (2, 0, 0), f'{version}; required >= 1.11.0 and < 2.0.0'
+
+
+def _action_check(change, prior):
+    address = change.get('address')
+    actions = _actions(change)
+    expected = ['no-op'] if address in prior else ['create']
+    problems = []
+    if change.get('mode') != 'managed':
+        problems.append(f'mode {change.get("mode")!r}')
+    if actions != expected:
+        problems.append(f'actions {actions}, expected {expected}')
+    if change.get('provider_name') != PROVIDER:
+        problems.append(f'provider {change.get("provider_name")!r}')
+    if change.get('previous_address') is not None:
+        problems.append(f'previous_address {change["previous_address"]!r}')
+    if change['change'].get('importing') is not None or change.get('importing') is not None:
+        problems.append('importing')
+    return not problems, '; '.join(problems) or f'{actions[0]}'
+
+
+def _data_check(change):
+    address = change.get('address')
+    actions = _actions(change)
+    passed = address == CALLER_IDENTITY and actions == ['read']
+    return passed, f'actions {actions}' if passed else f'only {CALLER_IDENTITY} may be read; got {address!r} {actions}'
+
+
+def _planned(changes, address, attribute):
+    matches = [change for change in changes if change.get('address') == address]
+    if len(matches) != 1:
+        raise VerificationError(f'{address} is planned {len(matches)} time(s)')
+    after = matches[0]['change'].get('after')
+    value = after.get(attribute) if isinstance(after, dict) else None
+    if not isinstance(value, str):
+        raise VerificationError(f'{attribute} of {address} is not a known JSON text')
+    return loads(value)
+
+
+def _json_equal(left, right):
+    """Deep equality that honours JSON types, where ``bool`` is not a number.
+
+    Python makes ``True == 1`` and ``False == 0`` true because ``bool`` subclasses
+    ``int``; a plain ``==`` on two parsed documents would therefore accept a boolean
+    where the contract fixes a number (``rulePriority`` / ``countNumber``), or the
+    reverse. This compares object keys, array order and scalar types faithfully: a
+    boolean matches only a boolean, and a number only a non-boolean number.
+    """
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_json_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right))
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
+    return type(left) is type(right) and left == right
+
+
+def _policy_check(changes, address, kind, path):
+    planned = _planned(changes, address, 'policy')
+    expected = load(path)
+    same = canonical_policy(planned) == canonical_policy(expected) if kind == 'iam' else _json_equal(planned, expected)
+    relative = path.relative_to(INFRA)
+    return same, f'equal to infra/{relative}' if same else f'differs from infra/{relative}'
+
+
+def _trust_check(plan, changes):
+    principals = plan['variables']['trusted_principal_arns']['value']['conformance']
+    if not isinstance(principals, list) or not principals or not all(isinstance(arn, str) for arn in principals):
+        raise VerificationError('variables.trusted_principal_arns.value.conformance is not a non-empty list of ARNs')
+    expected = load(INFRA / 'dev' / 'tests' / 'expected' / 'conformance-trust-policy.json')
+    for statement in expected['Statement']:
+        statement['Principal'] = {'AWS': sorted(principals)}
+    planned = _planned(changes, TRUST_ADDRESS, 'assume_role_policy')
+    same = canonical_policy(planned) == canonical_policy(expected)
+    shown = planned.get('Statement') if isinstance(planned, dict) else None
+    return same, f'principals for human review: {sorted(principals)}; planned statements: {json.dumps(shown)}'
+
+
+def verify(root, plan, plan_json='<memory>'):
+    """Return the CL-10 section 6.9 report of one parsed plan."""
+    report = Report(root, plan_json)
+    if root not in ROOTS:
+        report.add('root', False, f'unknown root {root!r}; expected one of {list(ROOTS)}')
+        return report.document()
+    if not isinstance(plan, dict):
+        report.add('plan_json', False, 'the plan JSON is not an object')
+        return report.document()
+    addresses = expected_addresses(root)
+    report.run('terraform_version', lambda: _version_check(plan))
+    report.run('format_version', lambda: (
+        isinstance(plan.get('format_version'), str) and plan['format_version'].startswith('1.'),
+        f'{plan.get("format_version")!r}'))
+    report.run('plan_is_complete', lambda: (
+        plan.get('complete') is True and plan.get('errored') is False,
+        f'complete={plan.get("complete")!r} errored={plan.get("errored")!r}'))
+    report.run('no_resource_drift', lambda: (
+        plan.get('resource_drift') in (None, []),
+        f'{len(plan.get("resource_drift") or [])} drifted resource(s)'))
+    try:
+        prior = prior_managed(plan)
+        changes = _changes(plan)
+    except (VerificationError, KeyError, TypeError, AttributeError) as error:
+        report.add('plan_structure', False, f'{type(error).__name__}: {error}')
+        return report.document()
+    outside = sorted(set(prior) - set(addresses))
+    report.add('prior_state_within_contract', not outside,
+               f'{len(prior)} managed address(es) in prior state' + (f'; outside the contract: {outside}' if outside else ''))
+    for change in changes:
+        address = change.get('address')
+        if change.get('mode') == 'data':
+            report.run(f'data_source {address}', lambda change=change: _data_check(change))
+        else:
+            report.run(f'action {address}', lambda change=change: _action_check(change, prior))
+    managed = sorted(change.get('address') for change in changes if change.get('mode') != 'data')
+    missing = sorted(set(addresses) - set(managed))
+    extra = sorted(set(managed) - set(addresses))
+    repeated = sorted({address for address in managed if managed.count(address) > 1})
+    report.add('address_set', managed == sorted(addresses),
+               f'{len(managed)} planned, {len(addresses)} expected; missing {missing}; unexpected {extra}; repeated {repeated}')
+    report.run('applyable_matches_changes', lambda: (
+        plan.get('applyable') is any(_actions(change) != ['no-op'] for change in changes),
+        f'applyable={plan.get("applyable")!r}; changes other than no-op: '
+        f'{sum(_actions(change) != ["no-op"] for change in changes)}'))
+    for address, (kind, path) in sorted(expected_policies(root, addresses).items()):
+        report.run(f'policy {address}', lambda address=address, kind=kind, path=path:
+                   _policy_check(changes, address, kind, path))
+    if root == 'dev':
+        report.run(f'trust {TRUST_ADDRESS}', lambda: _trust_check(plan, changes))
+    return report.document()
+
+
+def main(argv=None):
+    root, plan_json = None, None
+    try:
+        parser = _Parser(description='Check a saved Terraform plan against CL-10 section 6.9.')
+        parser.add_argument('--root', required=True, choices=ROOTS)
+        parser.add_argument('--plan-json', required=True)
+        arguments = parser.parse_args(argv)
+        root, plan_json = arguments.root, arguments.plan_json
+        document = verify(root, load(plan_json), plan_json)
+    except (VerificationError, OSError, UnicodeDecodeError) as error:
+        document = {'root': root, 'plan_json': plan_json, 'result': 'FAIL',
+                    'checks': [{'check': 'read_input', 'result': 'FAIL',
+                                'detail': f'{type(error).__name__}: {error}'}]}
+    print(json.dumps(document, indent=2))
+    return 0 if document['result'] == 'PASS' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

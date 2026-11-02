@@ -1,0 +1,12 @@
+# Terraform working files never enter the repository (CL-10 section 6).
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfplan.json
+*_override.tf
+*_override.tf.json
+*.tfvars
+*.tfvars.json
+crash.log
+crash.*.log
