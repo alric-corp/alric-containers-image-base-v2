@@ -54,6 +54,12 @@ Na base, os mesmos documentos são estes: [roadmap](roadmap-v2.md), [decisões a
 | `D05` | <https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments> | 2026-11-01T22:55:57Z | `97aa90b178f03794c9ca8577a4921b4dbcf0f6b47fa6b2adc448c5061bc5b4b9` |
 | `D06` | <https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/about-merge-methods-on-github> | 2026-11-01T22:59:17Z | `4685ac12ac6a19fec825566e7baa829752ea6e33f1f054cae23efdb83a7ae91b` |
 | `D07` | <https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/reviewing-changes-in-pull-requests/approving-a-pull-request-with-required-reviews> | 2026-11-01T22:59:29Z | `fea3b661bec2277ea2215af8c43fd96f8cbc446a676b661efe53b3db86fc2616` |
+| `D08` | <https://docs.github.com/en/rest/branches/branch-protection> | 2026-11-02T14:39:45Z | `e0ba02b192eb4dda8a8c676d497099ab4140ccdfd32c07902823e30762b4719c` |
+| `D09` | <https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks> | 2026-11-02T14:39:45Z | `7cc731d2f58baf48da674f19395fa803538dd7b4296d1d6f3fc4ce6e04c0c78a` |
+
+**Descrição OpenAPI oficial.** `OA` é o arquivo `descriptions/api.github.com/api.github.com.json` do repositório `github/rest-api-description`, no commit `e85aa3d17265bc8a2dd9c1e5357705ee206e9d71`, baixado de <https://raw.githubusercontent.com/github/rest-api-description/e85aa3d17265bc8a2dd9c1e5357705ee206e9d71/descriptions/api.github.com/api.github.com.json> em 2026-11-02T14:39:51Z, com SHA-256 `72e362731e73c6adc9b12a4d18eb7dd8e095400ae55d47daab06c54714331b6d`. Dela vêm os schemas da requisição e da resposta da proteção de branch.
+
+A D08, a D09 e a `OA` entraram na correção do F1 e da O1, pelo [IMPLEMENTATION_REQUEST](https://github.com/alric-corp/alric-containers-image-base-v2/issues/57#issuecomment-6570820971) de 2026-11-02.
 
 ## 1. Resumo
 
@@ -75,7 +81,7 @@ Na base, os mesmos documentos são estes: [roadmap](roadmap-v2.md), [decisões a
    - a regra de proteção não vale para administradores por padrão (D03), e sem aplicá-la aos administradores ela não impede nenhum agente (ST-03);
    - o autor de um PR não pode aprová-lo (D07), e uma aprovação obrigatória travaria todo PR (ST-04).
    Separar a identidade dos agentes é uma decisão nova, proposta como D-IN17-1 (§9.6).
-3. **O botão de merge não preserva o SHA aceito.** O `develop` avança só por fast-forward até um SHA aceito {AG:47-50}. O merge de um PR pelo GitHub cria um commit de merge novo (D06). No `develop`, o PR serve de veículo do CI e da leitura; a chegada é um push fast-forward do SHA aceito. Exigir PR no `develop` contraria essa regra (ST-04).
+3. **O botão de merge não preserva o SHA aceito.** O `develop` avança só por fast-forward até um SHA aceito {AG:47-50}. O merge de um PR pelo botão do GitHub cria um commit de merge novo (D06). No `develop`, a proposta usa o PR como veículo do CI e da leitura, e a chegada é um push fast-forward do SHA aceito (ST-04). A documentação de checks descreve outra rota: um PR atualizado e com os checks aprovados pode ser mergeado localmente e enviado por push à branch protegida (D09). Se essa rota é aceita com PR obrigatório e com as demais regras propostas não foi verificado. Ela fica como hipótese a conferir antes da aplicação, sem ser dada como viável nem como inviável (ND-10).
 4. **Environment muda o subject do OIDC.** Um job que referencia um Environment recebe o subject `environment:<nome>` em vez de `ref:refs/heads/<branch>` (D02). A trust da operator aceita só `ref:refs/heads/*` {CL10:479}. Por isso, nenhum Environment vai nos jobs que assumem a operator (ST-07, §6).
 5. **O CI não roda em PRs para a `main`.** O `ci.yml` da IN-13 só dispara no `develop` {CI:15-19}, e a `main` não existe (L-06). A evidência de R7 é um "PR mergeado em `main` com CI verde" {RM:24}, que hoje não pode ser produzida. Isso fica como lacuna (R7-08).
 6. **A proteção depende do CI já estar no `develop`.** Com o ST-02 e o ST-03, só chega ao `develop` um commit com checks verdes. Enquanto o `develop` publicado não tiver o `ci.yml`, um candidato que também não o tenha não recebe esses checks, porque nenhum workflow roda. Por isso, a proteção só pode ser aplicada depois que a IN-13 estiver integrada e publicada no `develop` (PB-04).
@@ -222,9 +228,9 @@ Uma leitura recusada fica registrada como recusa, não como ausência.
   - por padrão, o GitHub bloqueia force push numa branch protegida (D03);
   - **[ND]** sem ST-03, se isso vale para a identidade admin não foi verificado (§12, ND-07);
   - com a opção c, R7-03 continua como lacuna até a M4-01.
-- **Aplicação futura:** `PUT {R}/branches/develop/protection` com os valores acima e os do ST-02 a ST-04, pelo owner ou pelo Conductor com autorização expressa.
+- **Aplicação futura:** `PUT {R}/branches/develop/protection` com os valores acima e os do ST-02 a ST-04, pelo owner ou pelo Conductor com autorização expressa. O corpo segue o exemplo da requisição depois do ST-04. O `required_signatures` não é campo desse corpo, porque tem endpoint próprio (D08).
 - **Read-back:**
-  - `GET {R}/branches/develop/protection`, com cada campo igual ao valor aprovado;
+  - `GET {R}/branches/develop/protection`, conferido na representação da resposta, que não é a do corpo do `PUT`, como no exemplo do read-back depois do ST-04;
   - `GET {R}/branches/develop`, com `protected` = true.
 
 #### ST-02 — `develop`: required status checks
@@ -248,9 +254,9 @@ Uma leitura recusada fica registrada como recusa, não como ausência.
   - sem ST-03, a identidade admin passa por cima da exigência (D03). O check vira só um sinal posterior;
   - com ST-03, enquanto o `develop` publicado não tiver o `ci.yml`, um candidato sem o arquivo não recebe os checks e não chega ao `develop`. Por isso, a aplicação espera a IN-13 no `develop` publicado (PB-04);
   - mudar a matriz de Python no `ci.yml` muda os nomes dos checks. A troca de required check vai na mesma entrega.
-- **Aplicação futura:** o campo `required_status_checks` do mesmo `PUT` do ST-01, com `checks: [{context, app_id}]`.
+- **Aplicação futura:** o campo `required_status_checks` do mesmo `PUT` do ST-01, com `strict`, `contexts` e `checks: [{context, app_id}]`, como no exemplo da requisição depois do ST-04.
 - **Read-back:**
-  - `GET {R}/branches/develop/protection/required_status_checks`, com contextos e `app_id` iguais aos aprovados;
+  - `GET {R}/branches/develop/protection/required_status_checks`, com os `checks` (`context` e `app_id`) iguais aos aprovados e `strict` = true;
   - `GET {R}/commits/<sha>/check-runs` do primeiro run, com os mesmos nomes.
 
 #### ST-03 — `develop`: aplicar a regra aos administradores
@@ -267,25 +273,87 @@ Uma leitura recusada fica registrada como recusa, não como ausência.
   - uma correção urgente exige desligar a regra, o que é uma mudança de Settings registrável;
   - depois da aplicação, toda publicação no `develop` passa por um PR que rode os checks, qualquer que seja a opção da DEC-08 (§7.3);
   - com false, o ST-02 vira só um sinal.
-- **Aplicação futura:** o campo `enforce_admins` do `PUT` do ST-01.
+- **Aplicação futura:** `"enforce_admins": true` no corpo do `PUT` do ST-01.
 - **Read-back:** `GET {R}/branches/develop/protection/enforce_admins`, com `enabled` igual ao aprovado.
 
 #### ST-04 — `develop`: PR obrigatório e aprovações
 
 - **Fundamento:**
   - o `develop` avança só por fast-forward até um SHA aceito {AG:47-50};
-  - o merge de PR pelo GitHub usa `--no-ff` e cria um commit novo (D06), que não é o SHA aceito;
+  - o merge de PR pelo botão do GitHub usa `--no-ff` e cria um commit novo (D06), que não é o SHA aceito;
   - o autor não aprova o próprio PR (D07);
   - a DEC-31, opção a, cita "sem aprovação obrigatória (perfil LAB da V1)" {LEV:112}, e a V1 exige PR com 0 aprovações (L-30).
 - **Estado atual:** não se aplica, porque não há regra.
-- **Valor proposto:** **[PROP]** não exigir PR no `develop` (`required_pull_request_reviews` ausente). Quando a rota escolhida usar PR (DEC-08, opção c), o PR roda o CI e mostra o diff, e a chegada continua sendo o push fast-forward do SHA aceito.
+- **Valor proposto:** **[PROP]** não exigir PR no `develop`. No corpo do `PUT`, isso é `required_pull_request_reviews` = `null`, que desabilita o requisito (D08, `OA`). Quando a rota escolhida usar PR (DEC-08, opção c), o PR roda o CI e mostra o diff, e a chegada continua sendo o push fast-forward do SHA aceito.
 - **Alternativas:**
-  - **(i) PR obrigatório com 0 aprovações**, como na V1. Com o ST-03 ligado, a regra vale também para administradores (D03), e só o merge de PR entra. O `develop` passaria a ter commits de merge criados pelo GitHub e nunca revisados no SHA exato. Isso contraria {AG:47-50}, e só uma mudança do `AGENTS.md` e do acordo, pelo owner, permitiria essa opção;
+  - **(i) PR obrigatório com 0 aprovações**, como na V1. Com o ST-03 ligado, a regra vale também para administradores (D03). As fontes lidas descrevem duas rotas para um SHA chegar ao `develop` nesse caso:
+    - pelo botão de merge, o `develop` passaria a ter commits de merge criados pelo GitHub e nunca revisados no SHA exato (D06). Isso contraria {AG:47-50}, e só uma mudança do `AGENTS.md` e do acordo, pelo owner, permitiria essa rota;
+    - a documentação de checks descreve também o merge local e o push de um PR atualizado e com os checks aprovados (D09). Pelo Git, o merge local por fast-forward de um PR cuja cabeça é o SHA aceito leva esse mesmo SHA ao `develop`. Isso é propriedade do Git e não mostra que o GitHub aceite o push com PR obrigatório, com o ST-03 e com os checks exigidos. **[ND]** A rota fica como hipótese a conferir antes da aplicação, se o owner considerar esta alternativa, sem ser dada como viável nem como inviável (ND-10);
   - **(ii) PR obrigatório com 1 aprovação ou mais.** É impossível com uma identidade só (D07), salvo com a D-IN17-1.
 - **Decisão:** **[DEC]** DEC-31 e DEC-08, abertas.
 - **Efeito:** com o valor proposto e o ST-03, o push direto continua possível só para commits com checks verdes (ST-02).
-- **Aplicação futura:** não incluir `required_pull_request_reviews` no `PUT` do ST-01.
-- **Read-back:** `GET {R}/branches/develop/protection` sem `required_pull_request_reviews`.
+- **Aplicação futura:** `"required_pull_request_reviews": null` no corpo do `PUT` do ST-01. O campo é obrigatório no schema da requisição, e omiti-lo torna o corpo inválido (D08, `OA`).
+- **Read-back:** `GET {R}/branches/develop/protection` sem o objeto `required_pull_request_reviews`. Essa é a representação da resposta, não a da requisição: o schema da resposta não declara o campo obrigatório nem anulável (`OA`), então o requisito desabilitado não volta como `null`. Que o GET omita o objeto é premissa (PR-05). Um objeto presente reprova o read-back, mesmo com `required_approving_review_count` = 0, porque isso é a alternativa (i).
+
+#### Requisição e read-back da proteção do `develop` (ST-01 a ST-04)
+
+O ST-01 a ST-04 vão num só `PUT {R}/branches/develop/protection`. A requisição e o read-back têm formas diferentes, e cada uma segue o seu schema na `OA`:
+
+- **Requisição.** O corpo tem quatro campos obrigatórios: `required_status_checks`, `enforce_admins`, `required_pull_request_reviews` e `restrictions`. Cada um aceita `null`, que desabilita o requisito, e nenhum pode ser omitido (D08, `OA`).
+- **Read-back.** O `GET` da mesma rota devolve cada booleano do corpo como objeto com `enabled` (`OA`, L-30). O schema da resposta não declara `required_pull_request_reviews` nem `restrictions` obrigatórios ou anuláveis (`OA`). Na L-30, o GET da V1 traz `required_pull_request_reviews` como objeto, porque a V1 exige PR, e não traz `restrictions`.
+
+**Exemplo da requisição.** **[PROP]** Os nomes de check são os candidatos do §5, e o `app_id` 15368 é o da V1 (L-30). O `PUT` real usa os nomes e o `app_id` lidos no PB-03 e aprovados na DEC-31.
+
+```json
+{
+  "required_status_checks": {
+    "strict": true,
+    "contexts": [],
+    "checks": [
+      {"context": "Suite and architecture tests (Python 3.12)", "app_id": 15368},
+      {"context": "Suite and architecture tests (Python 3.15)", "app_id": 15368}
+    ]
+  },
+  "enforce_admins": true,
+  "required_pull_request_reviews": null,
+  "restrictions": null,
+  "required_linear_history": false,
+  "allow_force_pushes": false,
+  "allow_deletions": false,
+  "required_conversation_resolution": false,
+  "lock_branch": false
+}
+```
+
+**Exemplo do read-back esperado.** Trecho do `GET {R}/branches/develop/protection` depois desse `PUT`. Os campos `url`, `contexts` e `contexts_url`, e os demais que não aparecem aqui, não são critério. A exceção é a ausência de `required_pull_request_reviews` e de `restrictions`, que é critério (tabela abaixo).
+
+```json
+{
+  "required_status_checks": {
+    "strict": true,
+    "checks": [
+      {"context": "Suite and architecture tests (Python 3.12)", "app_id": 15368},
+      {"context": "Suite and architecture tests (Python 3.15)", "app_id": 15368}
+    ]
+  },
+  "enforce_admins": {"enabled": true},
+  "required_linear_history": {"enabled": false},
+  "allow_force_pushes": {"enabled": false},
+  "allow_deletions": {"enabled": false},
+  "required_conversation_resolution": {"enabled": false},
+  "lock_branch": {"enabled": false},
+  "required_signatures": {"enabled": false}
+}
+```
+
+| Campo | Corpo do `PUT` | `GET` do read-back |
+| --- | --- | --- |
+| `required_pull_request_reviews` | `null`, obrigatório | ausente (PR-05); um objeto reprova |
+| `restrictions` | `null`, obrigatório: a matriz não propõe restrição de push, e ela não valeria para a identidade admin (RS-2) | ausente, como na L-30; um objeto reprova |
+| `enforce_admins` | `true` | `{"enabled": true}` |
+| `required_linear_history`, `allow_force_pushes`, `allow_deletions`, `required_conversation_resolution`, `lock_branch` | `false` | `{"enabled": false}` |
+| `required_signatures` | não é campo do corpo; tem endpoint próprio (D08) | `{"enabled": false}` |
+| `required_status_checks` | `strict`, `contexts` e `checks`. O `contexts` é obrigatório e está marcado como obsoleto (D08, `OA`); vai vazio, e os checks vão em `checks` (PR-06) | `strict` e `checks`; o `contexts`, que na L-30 repete os nomes, não é critério |
 
 #### ST-05 — Métodos de merge e branch padrão
 
@@ -334,10 +402,10 @@ Uma leitura recusada fica registrada como recusa, não como ausência.
   - o PR de `main` não deve usar palavra de fechamento {PH:177}.
 - **Aplicação futura:**
   - criar o ref, com `POST {R}/git/refs` ou push do SHA;
-  - depois, `PUT {R}/branches/main/protection`.
+  - depois, `PUT {R}/branches/main/protection`, com os mesmos quatro campos obrigatórios da requisição do `develop`. A diferença está no `required_pull_request_reviews`, que aqui é um objeto com `required_approving_review_count` = 0: PR obrigatório com 0 aprovações (D08). O `required_status_checks` é `null` enquanto o `ci.yml` não cobrir a `main`.
 - **Read-back:**
   - `GET {R}/git/ref/heads/main`, igual ao SHA aprovado;
-  - `GET {R}/branches/main/protection`, igual aos valores aprovados.
+  - `GET {R}/branches/main/protection`, na representação da resposta: o objeto `required_pull_request_reviews` presente, com `required_approving_review_count` = 0, e os demais campos como no read-back do `develop`. Enquanto o `required_status_checks` for `null` no `PUT`, o GET não traz esse objeto (PR-05).
 
 #### ST-07 — Environment para os jobs DEV que assumem a operator
 
@@ -557,8 +625,8 @@ Os detalhes estão no §8.
 - **Proposta:** aplicar o ST-01 a ST-05 e o ST-09 a ST-11, com os nomes de check lidos no PB-03.
 - **Pré-condição:** o `ci.yml` está na ponta publicada do `develop`. Na rota H-B, isso já vale. Na rota H-A, só depois da integração e da publicação da IN-13. Sem isso, nenhum commit novo satisfaz o ST-02 com o ST-03 (PR-04).
 - **Decisão:** **[DEC]** DEC-31. Com a opção c ("nada até M4-01"), o passo não acontece, e R7-03 continua como lacuna.
-- **Ação futura:** o owner, que é o único admin (L-24), ou o Conductor com autorização expressa.
-- **Read-back:** os GET de cada linha da matriz, por outro agente.
+- **Ação futura:** o owner, que é o único admin (L-24), ou o Conductor com autorização expressa. O `PUT` da proteção usa o corpo do exemplo da requisição depois do ST-04.
+- **Read-back:** os GET de cada linha da matriz, por outro agente. A proteção é conferida na representação da resposta, como no exemplo do read-back depois do ST-04, e não pelo corpo enviado.
 
 #### PB-05 — Integrações seguintes
 
@@ -606,7 +674,7 @@ Os detalhes estão no §8.
 - **Ação futura:** o owner ou o Conductor, com autorização expressa.
 - **Read-back:**
   - `GET {R}/git/ref/heads/main`;
-  - `GET {R}/branches/main/protection`.
+  - `GET {R}/branches/main/protection`, na representação da resposta descrita no read-back do ST-06.
 
 #### PB-09 — PR de R7
 
@@ -820,6 +888,8 @@ A evidência é um "PR mergeado em `main` com CI verde". **Nenhum item abaixo es
 | PR-02 | [PREM] | com `enforce_admins`, um push sem checks verdes é recusado também para a identidade admin | a primeira publicação depois do AP-06. Não se força um push de teste |
 | PR-03 | [PREM] | o log do job mostra as permissões efetivas do token | AP-04 |
 | PR-04 | [PREM] | num push com vários commits, a exigência de checks se aplica ao SHA da ponta (D03) | a primeira publicação depois do AP-06 |
+| PR-05 | [PREM] | um requisito desabilitado com `null` no corpo do `PUT` não aparece no GET da proteção: o `required_pull_request_reviews` no `develop` e, na `main`, o `required_status_checks` enquanto for `null`. O schema da resposta permite a omissão (`OA`), e a L-30 só mostra o requisito de PR ligado | read-back do AP-06 e do AP-10 |
+| PR-06 | [PREM] | com `contexts` vazio e os checks em `checks`, a regra exige os checks de `checks`, cada um com o seu `app_id`. O schema exige o `contexts` e o marca como obsoleto, sem descrever a combinação (D08, `OA`) | read-back do AP-06, com os `checks` iguais aos aprovados |
 | ND-01 | [ND] | rulesets em repositório privado no Team (RS-1) | read-back da aplicação, se o owner escolher ruleset |
 | ND-02 | [ND] | efeito do ST-10 sobre o workflow dinâmico de grafo de dependências (L-15) | próximo run desse workflow depois do AP-06 |
 | ND-03 | [ND] | estado da opção "Auto-close issues with merged linked pull requests" {PH:176} | owner, pela interface |
@@ -829,6 +899,7 @@ A evidência é um "PR mergeado em `main` com CI verde". **Nenhum item abaixo es
 | ND-07 | [ND] | se o bloqueio de force push e de exclusão vale para a identidade admin sem o ST-03 (D03) | read-back do AP-06. Não se força um push de teste |
 | ND-08 | [ND] | como a `main` deixou de existir (F-03) | owner ou Conductor |
 | ND-09 | [ND] | forma dos nomes de check exibida num PR {CIDOC:77-79} | AP-04 |
+| ND-10 | [ND] | com PR obrigatório no `develop` (ST-04, alternativa i) e o ST-03, se o push de um merge local de PR atualizado e com os checks aprovados (D09) é aceito e leva o SHA aceito ao `develop` | o owner ou o Conductor, antes da aplicação, se o owner considerar essa alternativa: integração local, atualização do PR, reviews e vínculo dos checks ao SHA sob os Settings escolhidos |
 
 ## 13. O que esta proposta não faz
 
