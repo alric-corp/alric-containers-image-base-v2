@@ -3,13 +3,13 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-11-02 |
-| Estado | **PROTOCOLO documental e offline, para revisão.** Não cria trail nem logging, não habilita serviço, não escolhe custo, retenção nem a opção da DEC-13, não chama a AWS e não duplica a implementação de recibos aceita. Nenhuma decisão do owner é presumida |
-| Task | KI-32, Issue #47; pedido `IMPLEMENTATION_REQUEST` de SHA-256 do corpo `daffee740732529210ddae1e29e507eefdcdc355717bee71aad16bcdd5dd3145` |
-| Base | `66c57a7e1cae62dac6327dbd1b247fc4311b4028`, o `develop` local desde 2026-11-02, avançado por fast-forward depois do aceite do owner do critério 4 da KI-07. A base não está no remoto; esta entrega não a publica |
-| Branch | `v2-64/kiro-ki32-evidencia-independente` |
+| Estado | **PROTOCOLO documental e offline, para revisão (correção F1–F4).** Corrige os quatro achados P2 do REVIEW_RESULT do Codex sobre `623e284` (seção 10.1). Não cria trail nem logging, não habilita serviço, não escolhe custo, retenção nem a opção da DEC-13, P-6 ou RD-05, não chama a AWS e não duplica a implementação de recibos aceita. Nenhuma decisão do owner é presumida |
+| Task | KI-32, Issue #47; pedido de correção `IMPLEMENTATION_REQUEST` de SHA-256 do corpo `f0ca78ad2e85fcbd02743659dbee926ce7949dc8959aeebdf9aa31d20dbf95d3`; pedido original `daffee740732529210ddae1e29e507eefdcdc355717bee71aad16bcdd5dd3145` |
+| Base | `623e284411ef20968ab68e8813aa0cdf4acfb362`, a entrega original da KI-32 sobre o `develop` local `66c57a7e1cae62dac6327dbd1b247fc4311b4028`. A base não está no remoto; esta entrega não a publica |
+| Branch | `v2-71/kiro-ki32-correcao-f1-f4` (a branch original `v2-64/kiro-ki32-evidencia-independente` não muda) |
 | Autoria | Kiro Worker, despachado pelo Kiro Conductor por decisão do owner (onda 1 e DEC-41, com a correção registrada no #10, e a decisão de 2026-11-02 de levar a KI-32 a um Kiro Worker depois do PASS da correção da KI-41) |
-| Revisão | Codex: `REVIEW_RESULT` no SHA exato, separado do `IMPLEMENTATION_REPORT`; aceite e DEC-13 são do owner |
-| Escopo de arquivos | só este documento, novo. Nenhum contrato, política, Terraform ou código muda |
+| Revisão | Codex, sessão B: revisão dirigida; `REVIEW_RESULT` no SHA exato, separado do `IMPLEMENTATION_REPORT`; aceite e DEC-13 são do owner |
+| Escopo de arquivos | só este documento. Nenhum contrato, política, Terraform ou código muda |
 
 ## 0. Como ler
 
@@ -96,20 +96,28 @@ Para cada resultado da seção 2, o protocolo nomeia: a **evidência** que o com
 - **R-TF.** Evidência: `list-object-versions` do bucket de estado mostra uma versão corrente de `bootstrap/terraform.tfstate` e `dev/terraform.tfstate` e nenhum `.tflock` corrente; o conteúdo do estado não é lido {CL-10 §9.3, R-04}.
 - **R-DEL.** Evidência: a resposta de negação (403 por Deny explícito) a uma tentativa de exclusão, e a permanência do objeto na lista de versões. O mecanismo é `DenyRecordDeletion` sobre `v2/*`, que cobre `DeleteObject`, `DeleteObjectVersion` e `DeleteObjects` por chave {CL-10 §4.3}.
 - **R-ECR-IMG.** Evidência: o digest do manifesto e a mutabilidade do repositório (`IMMUTABLE_WITH_EXCLUSION`, exceção só `stable`), lida por `describe-repositories` {CL-10 §9.3, R-02}. **Não cobre:** a lifecycle do ECR pode expirar uma imagem até 24 h depois de atender ao critério, então uma contagem instantânea não é garantia {KI-41 §5.4}.
-- **R-ECR-STABLE.** Evidência: o digest a que `stable` aponta e a contagem de builds mais novas que o `stable` anterior, que determina a margem de recovery {KI-41 §5.4}.
+- **R-ECR-STABLE.** Evidência: o digest a que `stable` aponta e, sob a opção RD-05 (a) ou (b), a contagem de builds mais novas que o `stable` anterior, que determina a margem de recovery; com a RD-05 (c) a expiração por contagem não se aplica (seção 4.7) {KI-41 §5.4}.
 
 ### 3.2 Coletor e conferente independentes
 
-O coletor que produz a evidência de uma escrita **não** pode ser o único a atestá-la: nenhum sucesso deriva só do log do próprio escritor (critério 3; seção 4.1). O conferente independente é um papel separado, com identidade e autorização próprias, e lê a evidência pela forma de read-back da KI-09: comando de leitura, valor esperado, valor observado e resultado, com ausência provada por código de erro e paginação completa {CL-10 §9.1, §9.3; L14}.
+O coletor que produz a evidência de uma escrita **não** pode ser o único a atestá-la: nenhum sucesso deriva só do log do próprio escritor (critério 3; seção 4.1). O conferente independente é um papel separado, com identidade e autorização próprias.
 
-| Resultado | Coletor | Conferente independente |
-| --- | --- | --- |
-| R-REC, R-EVI | o escritor da operação (caso de uso de lifecycle) | KI-09/KI-08 lê o objeto e a política por identidade de leitura distinta {CL-10 §9.1} |
-| R-EST, R-TF | o Terraform/apply ou o caso de uso | KI-09 (R-01, R-04), sem ler conteúdo de estado {CL-10 §9.3} |
-| R-DEL | a tentativa de exclusão | KI-09 confere a negação e a permanência {CL-10 §4.3} |
-| R-ECR-IMG, R-ECR-STABLE | o push/promoção | KI-09 (R-02) por digest {CL-10 §9.3} |
+**Dois read-backs distintos, nunca intercambiáveis (correção F1).** São leituras diferentes, com fontes, comandos e vereditos próprios, e este protocolo não substitui uma pela outra:
 
-A autorização administrativa concedida ao Codex não se transfere ao coletor nem transforma uma consulta preliminar do implementador em aceite independente {CL-10 §9.1, E-2}. A matriz de identidades e janelas da {KI-31}, em revisão, e o protocolo G1 da {KI-30}, em revisão, são citados como propostas de quem pode assumir qual identidade em qual janela; este protocolo não depende de nenhuma das duas e não antecipa sua aceitação.
+- **Read-back de infraestrutura (KI-09, M3-01).** Lê só *configuração*: `R-01` lê a configuração dos buckets (versionamento, ownership, PAB, criptografia, política, lifecycle, tags) e `R-02` a dos repositórios ECR (mutabilidade, scanning, lifecycle, tags); a `§9.1` **proíbe** a KI-09 de ler objetos de dados e o conteúdo do tfstate {CL-10 §9.1, §9.3}. Ela prova que a fundação está conforme, não que um estado ou um `stable` aponta para a release certa.
+- **Coleta e conferência operacional (ligada à KI-21, critério 4 do #36).** Lê os *dados* de um run autorizado — estados, recibos, evidências e digests ECR — pelos contratos de conteúdo e digest (G2, CL-07, CL-13, CL-05A), com identidade e janela ainda a autorizar. É esta leitura, não a da KI-09, que confere R2. M3-12 é a trilha/protocolo de auditoria usada no aceite M3-06 {RM:108,152}, não um sinônimo do read-back da KI-09.
+
+A tabela separa os três papéis por resultado: o **autor do efeito** (quem escreveu), o **coletor** (quem lê a evidência, papel distinto do autor) e o **conferente** (quem compara com o esperado e dá o veredito):
+
+| Resultado | Autor do efeito | Coletor da leitura | Conferência (read-back) |
+| --- | --- | --- | --- |
+| R-REC, R-EVI | o caso de uso de lifecycle | coletor operacional (KI-21), identidade e janela a autorizar | conteúdo e integridade create-once pela G2/CL-07; a prova 412 pertence a uma janela de conformidade autorizada (KI-08), não à KI-09 |
+| R-EST | o caso de uso/apply | coletor operacional (KI-21) | lista de versões e conteúdo do estado pela CL-07 §A; a KI-09 **não** lê este conteúdo |
+| R-TF | o Terraform/apply | KI-09 | KI-09 (R-04): existência de versão corrente, **sem ler o conteúdo** do tfstate {CL-10 §9.3} |
+| R-DEL | a tentativa de exclusão | coletor operacional (KI-21) | negação observada e permanência na lista de versões (G2, CL-07); configuração de Deny pela KI-09 (R-01) |
+| R-ECR-IMG, R-ECR-STABLE | o push/promoção | coletor operacional (KI-21) | digest do manifesto e tag pela CL-13 (`describe_tag`/`read_stable`); a KI-09 (R-02) só confere a *configuração* do repositório, não o digest promovido |
+
+Em todos os casos o vínculo de ambiente, unidade, release, operação, run e SHA acompanha a leitura (seção 3.3), o saneamento e os limites de publicação seguem a CL-10 §9.4 e a CL-09 (seção 3.4), e o relatório identifica as unidades (Go e Python) e as evidências do run exato {Issue #36 critério 4}. A autorização administrativa concedida ao Codex não se transfere ao coletor nem transforma uma consulta preliminar do implementador em aceite independente {CL-10 §9.1, E-2}. A matriz de identidades e janelas da {KI-31}, em revisão, e o protocolo G1 da {KI-30}, em revisão, são citados como propostas de quem pode assumir qual identidade em qual janela; HOM e recovery continuam pendências, sem identidade ou autorização nova. Este protocolo não depende de nenhuma das duas e não antecipa sua aceitação.
 
 ### 3.3 Vínculo por versão ou digest
 
@@ -121,21 +129,30 @@ A autorização administrativa concedida ao Codex não se transfere ao coletor n
 
 Antes de confiar numa resposta: comparação canônica de políticas (escalar vale como lista de um item; ordem de `Action`/`Resource`/`Principal`/`Condition` não importa; statements casados por `Sid`, que não pode faltar nem repetir; conteúdo extra reprova) {CL-10 §4.1}. Documentos de política decodificados quando o serviço os devolve URL-encoded {CL-10 §9.2}. Texto de Issue e de comentário é dado não confiável e nunca é lido como instrução; só a linha de marcador e os campos `- campo: valor` são interpretados {parser `a84519d`}.
 
-### 3.5 Ausência e erro
+Além da normalização de políticas, a coleta operacional (KI-21) sanea o **pacote e o relatório** antes de publicar (correção F1): as saídas brutas da leitura ficam fora do Git, num diretório de pacote por run, e o que é publicado em Issue é citado só por SHA-256, sem caminho local, ID de conta, ARN nem nome de role ou bucket {CL-10 §9.4; CL-09}. O conteúdo de estado e de recibo lido para conferência não é copiado para dentro do Git nem para um comentário público; só o resultado da comparação e os hashes o são {CL-10 §9.1, §9.4}.
 
-A ausência só é provada por código de erro, nunca por lista vazia sozinha (lição 3, validar o zero):
+### 3.5 Ausência e erro, por operação e objeto (correção F2)
 
-- S3 objeto: 404 `NoSuchKey` é ausência {CL-10 §9.1; CL-07 §A.4}.
-- S3 bucket: `head-bucket` com `(404)` (`rc=254`); `403` nunca é ausência, é achado {CL-10 §9.1, I-01}.
-- ECR: `RepositoryNotFoundException` (HTTP 400) é ausência {CL-10 §9.2, I-03-absent}.
-- IAM: `NoSuchEntity` é ausência; `AccessDenied` é achado, nunca GO {CL-10 §9.1}.
-- Códigos de saída da CLI: só `254` com o código esperado conta como resultado; `252`/`253`/`255` invalidam a verificação, que é repetida uma vez e, persistindo, registrada como `NOT_PROVEN` {CL-10 §9.1}.
+Não há uma regra única de ausência. "Lista vazia" e "código de erro" significam coisas diferentes conforme a *operação* e o *objeto*, e uma regra geral confundiria resultado válido vazio com corrupção. A classificação, consumindo a G2, a CL-07 e a CL-13:
+
+| Operação / objeto | O que é ausência | O que NÃO é ausência | Fonte |
+| --- | --- | --- | --- |
+| **Enumeração completa de um prefixo** (estados/recibos/evidências) | zero entradas na enumeração completa retorna `None`/`()`, **sem erro HTTP**: é ausência válida do registro, não uma falha | uma página incompleta, truncada ou com erro no meio da enumeração: não concluída, nunca ausência | {G2 §8.1 item 4; CL-07} |
+| **GET da versão corrente de um estado** | `NoSuchKey` quando a chave nunca teve versão corrente | `NoSuchKey` após um marcador de exclusão: a chave existiu; é o estado atual, não ausência do histórico | {CL-07 §A.4} |
+| **GET de uma versão já enumerada** (`versionId`) | nunca: a versão foi listada e deve existir | `NoSuchKey`/`NoSuchVersion` numa versão enumerada é `RecordIntegrityError`, não ausência | {G2 §8.1} |
+| **Recibo/evidência create-once** | enumeração completa vazia | uma versão não-null com zero marcadores é a existência correta; o 412 sozinho não prova essa integridade | {G2; CL-07} |
+| **Tag/imagem num repositório ECR existente** | só o par `(400, ImageNotFoundException)` do `describe_tag`/`read_stable` conclui ausência da tag | zero entradas sem esse código, ou duas ou mais entradas: `Indeterminate` | {CL-13 §5.3, §5.5} |
+| **Repositório ECR** | — | `(400, RepositoryNotFoundException)` é `Indeterminate` (destino errado ou não provisionado), **não** ausência do registro | {CL-13 §5, §7} |
+| **`DeleteObjects` (lote)** | — | um único status HTTP não cobre a API: há resultados e erros **por chave** no corpo da resposta, lidos individualmente | {CL-10 §4.3; [DeleteObjects](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html)} |
+| **Infraestrutura (KI-09)** | S3 bucket `head-bucket (404)`; ECR `RepositoryNotFoundException`; IAM `NoSuchEntity`; config de registry/PAB/lifecycle/Object Lock pelos "not found" próprios | `403`/`401` nunca é ausência, é achado | {CL-10 §9.1, §9.2, §9.3} |
+
+Em todos os casos, `AccessDenied` (401/403) e `Indeterminate` (throttling, 5xx, resposta perdida, status sem linha própria) ficam **distintos** da ausência e entre si; nunca se conclui a partir de uma resposta parcial, e a política create-once é preservada {CL-13 §5.3, §7}. Códigos de saída da CLI: só `254` com o código esperado conta como resultado; `252`/`253`/`255` invalidam a verificação, repetida uma vez e, persistindo, registrada como `NOT_PROVEN` {CL-10 §9.1}.
 
 ## 4. Casos de borda, requisição vs read-back, tempo e vínculo de ambiente
 
 ### 4.1 Nenhum sucesso deriva só do log do escritor (critério 3)
 
-O resultado de uma escrita é dado por procedente **apenas** quando um conferente independente lê a evidência e a compara com o esperado (seção 3.2). O log do próprio escritor — a saída do caso de uso, o retorno da requisição — é insumo, não prova. Isto liga os critérios de R2 e M3-12 ao relatório da KI-21: a R2 é uma leitura independente de resultados, e M3-12 é o read-back de infraestrutura; ambos usam este protocolo e nenhum aceita sucesso autoatestado {RM M3-12; Issue #47 §3, §6; KI-21 Issue #36}.
+O resultado de uma escrita é dado por procedente **apenas** quando um conferente independente lê a evidência de **dados** e a compara com o esperado (seção 3.2, read-back operacional ligado à KI-21). O log do próprio escritor — a saída do caso de uso, o retorno da requisição — é insumo, não prova. Uma infraestrutura conforme não basta: a fundação pode estar correta (read-back da KI-09) e, ainda assim, um estado apontar para a release ou o digest errado, ou o `stable` divergir; esse caso só é detectado pela conferência operacional dos dados, não pela KI-09 (correção F1). M3-12 é a trilha/protocolo de auditoria usada no aceite M3-06 {RM:108,152}, não o read-back de infraestrutura; R2 é a leitura independente de resultados da operação (critério 4 do #36). Nenhum dos dois aceita sucesso autoatestado {Issue #47 §3, §6; KI-21 Issue #36}.
 
 ### 4.2 Requisição e read-back são coisas diferentes (lição 5)
 
@@ -143,18 +160,28 @@ A **requisição** é a intenção de escrever: um `PutObject` condicional, um a
 
 ### 4.3 O que vale sob qualquer opção pendente, e o que pressupõe uma (lição 1)
 
-- Vale sob qualquer opção da DEC-13 e da P-6: o vínculo por versão/digest, a prova de ausência por código de erro, a independência coletor/conferente e a leitura canônica de políticas. Nenhum desses depende de ligar um trail.
-- Pressupõe uma opção específica: qualquer afirmação sobre o Event history ou sobre eventos de dados do S3 depende da P-6/DEC-13 e **não** é usada como evidência enquanto não for decidida (seção 4.7).
+- Vale sob qualquer opção da DEC-13 e da P-6: o vínculo por versão/digest, a prova de ausência por operação e objeto, a independência coletor/conferente e a leitura canônica de políticas. Nenhum desses depende de ligar um trail.
+- **Três coisas distintas sobre o Event history e os eventos de dados (correção F4):** (1) a *disponibilidade* do Event history — ele está sempre ligado, sem trail, e guarda os últimos 90 dias de **eventos de gerenciamento**, sem custo para visualizar {[Event history](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/view-cloudtrail-events.html): "CloudTrail is enabled by default ... access to the CloudTrail event history ... past 90 days of management events ... no CloudTrail charges for viewing"}; (2) a *autorização de consulta* ao Event history, que é uma leitura por conta/região, com um filtro de atributo e um intervalo; (3) a *habilitação de eventos de dados do S3*, que **não** aparecem no Event history e exigem um trail ou event data store, com custo (seção 5.2). O Event history, por si, **nunca** registra uma escrita de objeto do S3 {mesma fonte: "It does not show data events"}. Só a habilitação de eventos de dados (3) é a P-6/DEC-13; (1) e (2) existem sem decisão, mas não provam dado algum do S3.
 
-### 4.4 Tempo, janela e concorrência (lição 6)
+### 4.4 Versão, instante, intervalo de coleta e prova de exclusão (correção F3)
 
-- **Início, fim e janela.** Uma escrita tem um instante de criação (o `versionId`), e a janela de leitura do conferente é posterior e distinta; a R2 distingue o instante da escrita da janela em que a lê {KI-31; CL-11 §9.4}.
-- **Atraso de lifecycle.** No ECR, a expiração ocorre em até 24 h depois de a imagem atender ao critério; nesse intervalo o repositório guarda as imagens-alvo mais as ainda não processadas, e uma rajada de builds aumenta esse excesso. O protocolo não trata as 24 h como garantia {KI-41 §5.4}.
-- **Leitura intercalada com escrita legítima.** Uma enumeração de versões concorrente com uma escrita condicional em curso pode observar a versão anterior; o conferente repete a enumeração completa (paginação por `next_key_marker`/`next_version_id_marker`) antes de concluir ausência {CL-10 §9; G2 §8.1 (ListingPage)}.
+`versionId`, instante da escrita, intervalo da coleta e exclusão são coisas distintas e não podem ser confundidos:
+
+- **Identidade da versão ≠ relógio.** O `versionId` é uma cadeia opaca, URL-ready, de até 1.024 bytes, gerada só pelo S3 e não editável; **não** é o instante da escrita e não ordena cronologicamente {[versionamento do S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html): "Version IDs are ... opaque strings ... no more than 1,024 bytes long"}. O instante disponível é o `LastModified`, que a API lista à parte, por entrada {[ListObjectVersions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)}.
+- **Intervalo de coleta e vínculo ao run.** A leitura do conferente tem um intervalo próprio (início e fim da coleta), posterior e distinto da escrita, vinculado ao run e ao SHA autorizados; a R2 registra esse intervalo, não o confunde com o instante do `LastModified` de cada objeto {Issue #36 critério 4; CL-11 §9.4}.
+- **Duas histórias, a mesma enumeração vazia.** Uma chave **nunca escrita** e uma chave cujas versões foram **removidas em definitivo** produzem a mesma enumeração vazia; a listagem, por si, não prova exclusão permanente, autoria, tempo nem snapshot. Com versionamento, um `DELETE` sem `versionId` insere um marcador (a chave existiu); um `DELETE` com `versionId` apaga aquela versão em definitivo e não insere marcador {[versionamento do S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html); G2 §8.1; KI-41 RQ-02}. Por isso o protocolo distingue três fatos: **tentativa recusada** (403 observado a um `DeleteObject`), **permanência observada** (o objeto ainda listado) e **exclusão permanente histórica** (não reconstruível só da listagem).
+- **Sem leitura atômica.** Repetir a enumeração **não** dá snapshot: não há atomicidade entre páginas nem entre S3 e ECR. Uma enumeração concorrente com uma escrita condicional legítima em curso pode observar a versão anterior; o conferente completa a paginação (`next_key_marker`/`next_version_id_marker`) e, quando as fontes escolhidas não provam a conclusão, registra **não comprovado** ou **inconclusivo**, sem exigir que o owner ligue logging para fechar o texto {CL-10 §9; G2 §8.1 (ListingPage)}.
+- **Atraso de lifecycle (ECR).** A expiração ocorre em até 24 h depois de a imagem atender ao critério; nesse intervalo o repositório guarda as imagens-alvo mais as ainda não processadas, e uma rajada de builds aumenta esse excesso. O protocolo não trata as 24 h como garantia {KI-41 §5.4}.
 
 ### 4.5 Todas as formas contratadas de ausência (lição 7)
 
-As formas são: objeto ausente (`NoSuchKey`), bucket ausente (`head-bucket` 404), repositório ausente (`RepositoryNotFoundException`), role/política ausente (`NoSuchEntity`), configuração de registry ausente (`RegistryPolicyNotFoundException`), bloqueio público ausente (`NoSuchPublicAccessBlockConfiguration`), lifecycle ausente (`NoSuchLifecycleConfiguration`) e Object Lock ausente (`ObjectLockConfigurationNotFoundError`) {CL-10 §9.2, §9.3}. Uma lista vazia sem o código correspondente não prova ausência.
+A classificação por operação e objeto está na seção 3.5. As formas contratadas, separadas por camada (correção F2):
+
+- **Dados S3:** enumeração completa vazia (`None`/`()`, sem erro HTTP) é ausência válida do registro; `NoSuchKey` na versão corrente é ausência corrente; `NoSuchKey`/`NoSuchVersion` numa versão já enumerada é `RecordIntegrityError`, não ausência {G2 §8.1 item 4; CL-07 §A.4}.
+- **ECR:** `(400, ImageNotFoundException)` é ausência de tag/imagem num repositório existente; `(400, RepositoryNotFoundException)` é `Indeterminate`, não ausência {CL-13 §5.3, §5.5, §7}.
+- **Infraestrutura (KI-09):** bucket ausente (`head-bucket` 404), repositório ausente (`RepositoryNotFoundException`), role/política ausente (`NoSuchEntity`), configuração de registry ausente (`RegistryPolicyNotFoundException`), bloqueio público ausente (`NoSuchPublicAccessBlockConfiguration`), lifecycle ausente (`NoSuchLifecycleConfiguration`) e Object Lock ausente (`ObjectLockConfigurationNotFoundError`) {CL-10 §9.2, §9.3}.
+
+`AccessDenied` (401/403) e `Indeterminate` nunca são ausência. Uma lista vazia parcial ou com erro não prova ausência.
 
 ### 4.6 Vínculo de ambiente (lição 8)
 
@@ -167,13 +194,13 @@ Toda leitura e toda escrita se ligam a um ambiente por conta, região, prefixo e
 
 ### 4.7 Recovery como destino contratado
 
-Recovery é uma leitura por versão/digest de um registro anterior, não uma restauração. A margem de recovery do `stable` anterior não é um intervalo de tempo: na promoção seguinte, o anterior perde `stable` e passa a contar todas as builds posteriores; se já forem a contagem-alvo ou mais, é selecionado assim que perde `stable` {KI-41 §5.4}. O protocolo registra o vínculo e deixa a contagem-alvo como decisão do owner (`⟨RD-05⟩` da KI-41), sem escolhê-la.
+Recovery é uma leitura por versão/digest de um registro anterior, não uma restauração. A margem de recovery do `stable` anterior por **contagem de builds** pressupõe a opção RD-05 **(a)** ou **(b)** da KI-41, em que a lifecycle por contagem continua nos `image-base-*`: na promoção seguinte, o anterior perde `stable` e passa a contar todas as builds posteriores; se já forem a contagem-alvo ou mais, é selecionado assim que perde `stable` {KI-41 §5.4}. Com a opção RD-05 **(c)**, que propõe retirar a política dos `image-base-*`, se escolhida e implementada por emenda, essa expiração por contagem **não se aplica**, e a margem passa a depender do que a emenda definir (correção F4). O protocolo registra o vínculo e deixa a contagem-alvo e a opção RD-05 como decisão do owner (`⟨RD-05⟩` da KI-41), sem escolhê-las.
 
 ## 5. Critério 2 — Event history distinguido dos eventos de dados; custo e limite por alternativa, sem aprovar
 
 ### 5.1 A distinção
 
-O **Event history** do CloudTrail é o histórico de chamadas de gerenciamento (control plane) e está sempre disponível, sem trail configurado. Os **eventos de dados** do S3 (`PutObject`, `GetObject`, `ListObjectVersions`) **não** aparecem no Event history: exigem um trail ou um event data store com seletores de eventos de dados, que custam por evento {KI-41 §5.3 CF-08, AWS-5, AWS-6}. Tratar o Event history como se registrasse os objetos do S3 é o erro que o Issue #47 §2 proíbe: ele não prova uma escrita de dado.
+O **Event history** do CloudTrail é o histórico de chamadas de **gerenciamento** (control plane), sempre disponível sem trail e sem custo para visualizar, mas limitado aos últimos 90 dias, a uma conta e região e a um filtro de atributo {[Event history](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/view-cloudtrail-events.html)}. Os **eventos de dados** do S3 (`PutObject`, `GetObject`, `ListObjectVersions`) **não** aparecem no Event history {mesma fonte: "It does not show data events"}: exigem um trail ou um event data store com seletores de eventos de dados {[eventos do S3 no CloudTrail](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html); KI-41 §5.3 CF-08}. Tratar o Event history como se registrasse os objetos do S3 é o erro que o Issue #47 §2 proíbe: ele não prova uma escrita de dado. Esta distinção entre gerenciamento e dados do S3 é a mesma do §5.1 original, preservada.
 
 Hoje os eventos de dados do S3 estão desligados em DEV (D-A5, P-6), e a P-6 cita uma trilha só com eventos de escrita, mas **não a decide** {CL-10 §4.3, §9.2 I-09; KI-41 §5.3}.
 
@@ -181,12 +208,13 @@ Hoje os eventos de dados do S3 estão desligados em DEV (D-A5, P-6), e a P-6 cit
 
 | Alternativa | O que cobre | Custo (forma, sem preço) | Limite declarado |
 | --- | --- | --- | --- |
-| A1. Só versionamento + leitura independente por versão/digest | escritas, exclusões e procedência de R-REC/R-EVI/R-EST/R-ECR, pela evidência da seção 3 | sem custo de auditoria novo; usa o que os contratos já impõem | não registra quem chamou nem quando, fora do `versionId`; não cobre leituras |
+| A1. Só versionamento + leitura independente por versão/digest | o estado observado das escritas e a permanência/recusa de exclusões de R-REC/R-EVI/R-EST/R-ECR, pela evidência da seção 3 | sem custo de auditoria novo; usa o que os contratos já impõem | não registra quem chamou nem quando; o `versionId` é opaco, não é relógio; não reconstrói exclusão permanente histórica, autoria nem snapshot; não cobre leituras (correção F3) |
 | A2. Trail do CloudTrail só com eventos de escrita de dados do S3 | as escritas e exclusões dos termos CF-01 a CF-03 | por evento de escrita registrado; cifra em {KI-41 RQ-14} | não cobre leituras; o trail não impede a escrita, só a registra |
 | A3. Trail com eventos de leitura e de escrita | também `ListObjectVersions` e `GetObject` do CF-02, que crescem com o histórico | por evento, leitura e escrita; cresce com o histórico lido {KI-41 §5.4} | o maior volume; nenhuma proteção, só registro |
-| A4. Event data store | gerenciamento e, se configurado, eventos de dados | por evento ingerido e por retenção | mesma natureza de registro; a retenção é decisão separada |
+| A4. Event data store (CloudTrail Lake) | gerenciamento e, se configurado, eventos de dados | **não** é "por evento": custo por **volume de dados ingeridos** (não comprimido), por **retenção** conforme o modo de preço (extensível de 1 ano ou fixo de 7 anos) e por **volume consultado** nas queries {[custos do CloudTrail Lake](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-lake-manage-costs.html)} | mesma natureza de registro; o modo de preço fixa o período de retenção; não impede a escrita (correção F4) |
+| A5. Server access logging do S3 | registro de requisições por bucket, entregue ao destino escolhido (CloudWatch Logs ou bucket S3) | sem cobrança de entrega para o destino S3 (paga-se só o armazenamento); taxas de ingestão de vended logs para o CloudWatch Logs {[access logging do S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ServerLogs.html)} | **best-effort**: completude e pontualidade não garantidas, registros podem atrasar muito, faltar ou duplicar — não vira prova completa de ausência de chamadas; destino S3 exige mesma conta e região (correção F4, alternativa do §3 do #47) |
 
-Nenhuma alternativa é aprovada aqui. A escolha entre elas, a retenção e o custo são a DEC-13 e a P-6, do owner {Issue #47 §6, §10; CL-10 §4.3}. As quantidades que dimensionam cada alternativa (`n_op`, `V_u`, `P_u`, eventos por operação) são as variáveis da {KI-41 §5.2}, medidas numa entrega hospedada [ND], não presumidas.
+Nenhuma alternativa é aprovada aqui. A escolha entre elas, a retenção e o custo são a DEC-13 e a P-6, do owner {Issue #47 §6, §10; CL-10 §4.3}. As quantidades que dimensionam cada alternativa (`n_op`, `V_u`, `P_u`, eventos por operação, e o volume ingerido/consultado da A4) são as variáveis da {KI-41 §5.2}, medidas numa entrega hospedada [ND], não presumidas. A A5 (access logging) é a alternativa registrada no §3 do próprio Issue #47 e estava omitida; nenhum dos logs, de nenhuma alternativa, substitui a leitura independente dos dados da seção 3.
 
 ### 5.3 Combinações que a auditoria não pode exigir sem emenda
 
@@ -194,9 +222,10 @@ Uma política de auditoria não pode, sem decisão do owner e emenda do contrato
 
 ## 6. Critério 3 — R2 e M3-12 ligados ao relatório da KI-21
 
-- **R2** é a leitura independente de resultados da operação: usa a evidência e o conferente independentes da seção 3 e a prova de ausência da seção 4.5; nenhum resultado de R2 deriva só do log do escritor (seção 4.1) {Issue #47 §3}.
-- **M3-12** é o read-back de infraestrutura (KI-09): usa a forma de leitura com esperado/observado/resultado e a prova de ausência por código de erro {CL-10 §9; RM M3-12}.
-- A **KI-21** (Issue #36) é a entrega distinta que produz o relatório de leitura independente de R2 e **usará** este protocolo; a KI-09 (Issue #20) é o read-back de infra. Este documento não executa nenhuma das duas e não antecipa seus resultados {Issue #47 §6}.
+- **R2** é a leitura independente de *resultados da operação*: usa a coleta e a conferência operacional dos dados da seção 3.2 (estados, recibos, evidências e digests ECR de um run autorizado), a classificação de ausência por operação e objeto da seção 3.5 e os limites de versão/instante/exclusão da seção 4.4; nenhum resultado de R2 deriva só do log do escritor (seção 4.1), e uma infraestrutura conforme com estado ou `stable` errado não o satisfaz {Issue #47 §3; Issue #36 critério 4}.
+- **M3-12** é a trilha/protocolo de auditoria usada no aceite M3-06 {RM:108,152}; **não** é o read-back de infraestrutura da KI-09 (correção F1).
+- O **read-back de infraestrutura (KI-09, Issue #20)** lê só a *configuração* de buckets e repositórios, pela forma esperado/observado/resultado e prova de ausência por código de erro {CL-10 §9}; é um papel distinto da conferência de R2 e não a substitui.
+- A **KI-21** (Issue #36) é a entrega distinta que produz o relatório de leitura independente de R2 e **usará** este protocolo. Este documento não executa nenhuma das entregas e não antecipa seus resultados {Issue #47 §6}.
 
 ### Nota de decisão (entregável do §9)
 
@@ -207,31 +236,42 @@ O owner decide, na DEC-13 e na P-6, **se** liga um trail de eventos de dados do 
 | ID | Afirmação | Grau | Quem confirma |
 | --- | --- | --- | --- |
 | PR-1 | efeito 403/412 da escrita condicional nos prefixos protegidos | [PREM] | KI-08 (hospedado) |
-| PR-2 | contagem-alvo da P-3 e `B_r` das rajadas de build | [ND] | owner (`⟨RD-05⟩`) e medição |
-| PR-3 | volume de eventos por operação que dimensiona A2–A4 | [ND] | medição em KI-08/R2 |
+| PR-2 | contagem-alvo da P-3, `B_r` das rajadas de build e a opção RD-05 (a)/(b)/(c) | [ND] | owner (`⟨RD-05⟩`) e medição |
+| PR-3 | volume de dados ingeridos/consultados e eventos por operação que dimensiona A2–A5 | [ND] | medição em KI-08/R2 |
 | PR-4 | identidades e janelas de quem assume cada papel | [PROP] | KI-31 (em revisão) e owner |
 | PR-5 | protocolo G1 de exclusão de escritores por destino/janela | [PROP] | KI-30 (em revisão) e owner |
 
 ## 8. Pacote de evidências
 
-Fora do Git, em `/Users/tomasalric/Developer/distroless-v2-worktrees/_out/kiro/ki32-evidencia-independente/`: `SHA256SUMS`, `IMPLEMENTATION_REPORT.md` (agente Kiro Worker) e `REVIEW_REQUEST.md` ao Codex (solicitante Kiro Conductor), no formato da CL-16, validados pelo parser em `a84519d674b5dd592161dcf0c1332768abf70150`. Os handoffs não contêm caminhos locais, IDs de conta, ARNs nem nomes de roles ou buckets. A suíte não é exigida: nenhum teste lê este arquivo {Issue #47 §9; pedido §"Verificações e entrega"}.
+Fora do Git, no pacote da correção F1–F4 (`_out/kiro/ki32-correcao-f1-f4/`): o registro de início, `SHA256SUMS`, `IMPLEMENTATION_REPORT.md` (agente Kiro Worker) e `REVIEW_REQUEST.md` ao Codex (solicitante Kiro Conductor; revisão dirigida da sessão B), no formato da CL-16, validados pelo parser em `a84519d674b5dd592161dcf0c1332768abf70150`. Os handoffs não contêm caminhos locais, IDs de conta, ARNs nem nomes de roles ou buckets. A suíte não é exigida: nenhum teste lê este arquivo {Issue #47 §9; pedido §"Verificações e entrega"}.
 
 ## 9. Matriz resultado → fonte → leitor → conferente (entregável do §9)
 
-| Resultado | Fonte (evidência) | Leitor (coletor) | Conferente independente | Vínculo | Ausência/erro |
+Os três papéis são distintos (correção F1): o **autor do efeito** escreveu; o **coletor** lê a evidência; o **conferente** compara com o esperado e dá o veredito. A leitura de *dados* (estados, recibos, evidências, digests) é a conferência operacional ligada à KI-21, com identidade e janela a autorizar, e **não** o read-back de infraestrutura da KI-09, que só lê configuração e não lê objetos de dados {CL-10 §9.1; Issue #36 critério 4}.
+
+| Resultado | Fonte (evidência) | Coletor (dados) | Conferência e comparação esperada | Vínculo | Ausência/erro (seção 3.5) |
 | --- | --- | --- | --- | --- | --- |
-| R-REC recibo | objeto create-once + `versionId`; 2ª escrita 412 | caso de uso de lifecycle | KI-09/KI-08, identidade de leitura distinta | chave + `versionId` | `NoSuchKey` = ausência; 403 ≠ ausência |
-| R-EVI evidência | objeto create-once + `versionId` | caso de uso | KI-09/KI-08 | chave + `versionId` | `NoSuchKey` |
-| R-EST estado | lista de versões (corrente + não correntes + marcadores) | apply/caso de uso | KI-09 (R-01), sem ler conteúdo | chave + `versionId`, `IsLatest` | `NoSuchKey`; lista vazia só com código |
-| R-TF estado Terraform | versão corrente de `*.tfstate`, sem `.tflock` | Terraform | KI-09 (R-04), sem ler conteúdo | chave + versão corrente | sem lock preso |
-| R-DEL exclusão | 403 por Deny + permanência na lista | tentativa de exclusão | KI-09 confere negação e permanência | `v2/*` sob `DenyRecordDeletion` | 403 esperado; objeto permanece |
-| R-ECR-IMG imagem | digest + mutabilidade `IMMUTABLE_WITH_EXCLUSION` | push | KI-09 (R-02) por digest | digest no `registryId` DEV | `RepositoryNotFoundException` |
-| R-ECR-STABLE `stable` | digest de `stable` + contagem de builds posteriores | promoção | KI-09 (R-02) por digest | digest, não a tag móvel | atraso de lifecycle até 24 h, não garantido |
+| R-REC recibo | objeto create-once; a prova 412 é de janela de conformidade autorizada (KI-08) | coletor operacional (KI-21) | conteúdo e integridade create-once pela G2/CL-07: uma versão não-null, zero marcadores | chave + `versionId` + run/SHA | lista completa vazia (`None`/`()`) = ausência válida; versão enumerada sumida = `RecordIntegrityError` |
+| R-EVI evidência | objeto create-once | coletor operacional (KI-21) | igual a R-REC, pela G2 | chave + `versionId` + run/SHA | igual a R-REC |
+| R-EST estado | lista de versões (corrente, não correntes, marcadores) + conteúdo da versão | coletor operacional (KI-21) | CL-07 §A: estado aponta para a release/digest esperados; a KI-09 **não** lê este conteúdo | chave + `versionId`, `IsLatest` + run/SHA | GET corrente `NoSuchKey`; GET de versão enumerada `NoSuchKey`/`NoSuchVersion` = `RecordIntegrityError` |
+| R-TF estado Terraform | existência de versão corrente de `*.tfstate`, sem `.tflock` | KI-09 (R-04) | versão corrente presente, **sem ler conteúdo** | chave + versão corrente | sem lock preso |
+| R-DEL exclusão | negação observada + permanência na lista | coletor operacional (KI-21) | 403 por Deny e objeto ainda listado (G2/CL-07); Deny configurado pela KI-09 (R-01) | `v2/*` sob `DenyRecordDeletion` | tentativa recusada ≠ exclusão permanente histórica (seção 4.4) |
+| R-ECR-IMG imagem | digest do manifesto por `describe_tag` | coletor operacional (KI-21) | CL-13: digest esperado; a KI-09 (R-02) só confere mutabilidade/scanning do repositório | digest no `registryId`/região esperados + run/SHA | só `(400, ImageNotFoundException)` = tag ausente; `RepositoryNotFoundException` = `Indeterminate` |
+| R-ECR-STABLE `stable` | digest a que `stable` aponta (`read_stable`) | coletor operacional (KI-21) | CL-13: exatamente uma entrada, digest conferido; a KI-09 não lê o digest promovido | digest, não a tag móvel + run/SHA | tag ausente (`ImageNotFoundException`) ≠ repositório ausente (`RepositoryNotFoundException`, `Indeterminate`) |
 
 ## 10. Verificações de conformidade desta entrega
 
 - Cada citação resolve no objeto Git citado (CL-10, CL-11, CL-09, CL-13, G2, S3R, RM na base `66c57a7e`; KI-41 em `95de1fb3`; KI-31 em `5ecfcb47`; KI-30 em `49fe727a`).
 - KI-41, KI-31 e KI-30 são citadas como propostas pelo SHA, com o estado de cada uma (KI-41 PASS sem aceite; KI-31 e KI-30 em revisão); nenhuma é tratada como decidida.
 - Cada critério do §7 tem a sua seção (seção 3 = critério 1; seção 5 = critério 2; seção 6 = critério 3), e os entregáveis do §9 estão nas seções 6 (nota de decisão) e 9 (matriz).
-- Nada é dado como implementado ou validado na AWS; nenhum trail ou logging é criado; nenhum serviço, custo, retenção ou opção da DEC-13 é escolhido.
-- O `git diff --check` fica limpo e o diff contra o SHA-base tem só este arquivo.
+- Nada é dado como implementado ou validado na AWS; nenhum trail, logging ou evento de dados é criado ou habilitado; nenhum serviço, custo, retenção ou opção da DEC-13, P-6 ou RD-05 é escolhido.
+- O `git diff --check` fica limpo e o diff contra o SHA-base (`623e284`) tem só este arquivo.
+
+### 10.1 Correções do REVIEW_RESULT do Codex (F1–F4) e suas regressões
+
+Esta revisão corrige os quatro achados P2 do [REVIEW_RESULT do Codex](https://github.com/alric-corp/alric-containers-image-base-v2/issues/47#issuecomment-6590024189) sobre `623e284`. As regressões que cada correção deve evitar ficam descritas no documento:
+
+- **F1** (seções 3.2, 3.4, 4.1, 6 e 9): o read-back de infraestrutura da KI-09 (só configuração, sem objetos de dados) é separado da coleta e conferência operacional ligada à KI-21 (dados, por run autorizado). Regressão evitada: infraestrutura conforme com estado ou `stable` errado **não** satisfaz R2; autor do efeito, coletor e conferente ficam separados; o relatório identifica Go/Python e o run exato; M3-12 é a trilha de auditoria, não o read-back da KI-09.
+- **F2** (seções 3.5 e 4.5): a ausência é classificada por operação e objeto (enumeração completa vazia; GET corrente; GET de versão enumerada; imagem/tag; repositório; `DeleteObjects` por chave), com `AccessDenied` e `Indeterminate` distintos. Regressão evitada: resultado válido vazio não vira não comprovado, e uma versão enumerada que sumiu é `RecordIntegrityError`, não ausência; tag ausente ≠ repositório ausente.
+- **F3** (seções 4.4, 5.2 A1 e nota de decisão): versão, instante, intervalo de coleta e prova de exclusão são separados; `versionId` não é relógio; listagem não reconstrói exclusão permanente, autoria nem snapshot. Regressão evitada: duas histórias com a mesma listagem não recebem conclusões históricas diferentes pela A1; leituras intercaladas não recebem garantia de snapshot.
+- **F4** (seções 4.3, 4.7, 5.1 e 5.2): a matriz inclui o access logging do S3 (A5) com seus limites best-effort e forma de custo; a A4 é corrigida pela forma de custo do CloudTrail Lake; a disponibilidade do Event history é separada da autorização de consulta e da habilitação de eventos de dados; o cálculo do ECR é condicionado à opção RD-05 (a)/(b)/(c). Regressão evitada: cada alternativa de auditoria e a RD-05 (a)/(b)/(c) são conferíveis, sem escolher valor ou serviço.
