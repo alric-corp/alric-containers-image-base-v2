@@ -47,11 +47,30 @@ Uma citação tem a forma `{ALIAS:linhas}`. O alias aponta para um objeto Git fi
 | `TF-MAIN` | `V2@f7e4975:infra/modules/s3-bucket/main.tf` |
 | `TF-S3` | `V2@f7e4975:infra/dev/tests/s3.tftest.hcl` |
 | `TF-BOOT` | `V2@f7e4975:infra/bootstrap/tests/bootstrap.tftest.hcl` |
+| `TF-ECR` | `V2@f7e4975:infra/modules/ecr-repository/main.tf` |
+| `TF-ECR-VAR` | `V2@f7e4975:infra/modules/ecr-repository/variables.tf` |
+| `TF-ECR-OUT` | `V2@f7e4975:infra/modules/ecr-repository/outputs.tf` |
+| `TF-DEV` | `V2@f7e4975:infra/dev/main.tf` |
+| `TF-E1T` | `V2@f7e4975:infra/dev/tests/ecr.tftest.hcl` |
+| `TF-ADDR` | `V2@f7e4975:infra/dev/tests/expected/plan-addresses.txt` |
 | `V1-ECR` | `V1@87e59b4:docs/ecr-retention.md` |
 | `V1-HEALTH` | `V1@87e59b4:policies/operations/health.json` |
 | `V1-OPS` | `V1@87e59b4:docs/m11-m04-operational-health.md` |
 | `EX-VAL` | `EXEC@fd44ef5:.github/workflows/validate-apko-images.yml` (executor compartilhado, o pin citado pela D4) |
 | `EX-RT` | `EXEC@fd44ef5:.github/workflows/test-runtime-images.yml` |
+
+**Fontes oficiais públicas.** Consultadas em 2026-11-02, por GET das páginas públicas, sem chamada às APIs da AWS. As páginas salvas, com SHA-256, horário e trechos usados, estão em `fontes/documentacao-aws-20261102.json`, no pacote da correção (seção 13).
+
+| ID | Fonte | Usada para |
+| --- | --- | --- |
+| AWS-1 | [S3, expiração de objetos](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html) | Expiration num bucket versionado cria marcador; remoção permanente de não correntes; marcador expirado; lifecycle não é barrada por política (RT-01, RT-06) |
+| AWS-2 | [S3, `ListObjectVersions`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html) | `max-keys` é máximo: a página "might contain fewer keys" (CF-02) |
+| AWS-3 | [ECR, lifecycle policies](https://docs.aws.amazon.com/AmazonECR/latest/userguide/LifecyclePolicies.html) | expiração "within 24 hours" depois do critério; ordem de `imageCountMoreThan` (CF-05, seção 5.4) |
+| AWS-4 | [S3, filtros de lifecycle](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-filters.html) | filtro por prefixo, tags e tamanho; sem igualdade de chave (RT-06) |
+| AWS-5 | [CloudTrail, eventos de dados](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/logging-data-events-with-cloudtrail.html) | seletores de leitura e de escrita; `GetObject` é evento de leitura (CF-08) |
+| AWS-6 | [S3, eventos no CloudTrail](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html) | `ListObjectVersions`, `GetObject` e `PutObject` são eventos de dados do S3 (CF-08) |
+| AWS-7 | [S3, ARNs em políticas](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-arn-format.html) | curingas `*` (zero ou mais caracteres) e `?` (um caractere) no recurso (RD-04) |
+| AWS-8 | modelo de serviço do ECR na AWS CLI 2.34.41, lido offline | `GetLifecyclePolicy` sem política: `LifecyclePolicyNotFoundException` (EM-08) |
 
 ## 1. Escopo
 
@@ -105,7 +124,7 @@ Estes requisitos já valem. Uma proposta que contrarie algum deles precisa de em
 | RQ-05 | **Trilha de auditoria (M3-12).** "O histórico de versões do S3 é a evidência das escritas". O `Event history` do CloudTrail cobre eventos de gerenciamento, não os eventos de dados do S3. Eventos de dados só por decisão (P-6) | {RM:108}, {CL-10:1637}, {CL-10:1666} |
 | RQ-06 | **Os recibos são entrada das regras.** Um recibo `FAILED` da mesma release, unidade e ambiente veta nova execução da unidade. Um recibo do mesmo `op_id` também a impede. O alvo de recovery exige um recibo `PROMOTED` da release | {RULES:293-310}, {RULES:479-484} |
 | RQ-07 | **Cada plano lê o histórico inteiro.** O plano lê o histórico completo de recibos de cada unidade da release. O `history` enumera o prefixo da unidade e faz um `GetObject` por versão. A admissão lê recibos de todos os ambientes | {UC:251-268}, {S3R:290-293}, {UC:405} |
-| RQ-08 | **Contagem de recibos e evidências por operação.** Há um recibo terminal por (ambiente, unidade, `op_id`) e no máximo uma evidência por `EvidenceKind` (`STARTED`, `COMPLETED`, `FAILED`) sob `v2/<ENV>/evidence/<unit>/<op_id>/`. Registros e estados têm menos de 1 KB (vetores de 284 a 537 bytes) | {G2:577-584}, {MODEL:356-361}, {CL-11:293} |
+| RQ-08 | **Contagem e tamanho de recibos e evidências por operação.** Há um recibo terminal por (ambiente, unidade, `op_id`) e no máximo uma evidência por `EvidenceKind` (`STARTED`, `COMPLETED`, `FAILED`) sob `v2/<ENV>/evidence/<unit>/<op_id>/`. **Tamanho:** a CL-11 diz que registros e estados têm menos de 1 KB, mas a frase descreve os vetores, de 284 a 537 bytes, e não é um limite. O `detail` de um recibo `FAILED` só precisa ser texto não vazio. Valores aceitos e relidos sobre o modelo passam disso: 5.332 bytes com 5.000 caracteres ASCII, 6.332 com 1.000 acentuados e 5.322 num estado com hold de 5.000 caracteres; o codec aceita mais de 1 MiB. O único teto contratado é o `MAX_BODY_BYTES` de 1 MiB do transporte da CL-11, que recusa escrita e leitura acima dele. Esse transporte ainda não está na base | {G2:577-584}, {MODEL:356-361}, {MODEL:382}, {MODEL:399}, {MODEL:63-64}, {CL-11:293}, {CL-11:150}, {CL-11:274}, {CL-11:288} |
 | RQ-09 | **ECR, proposta P-3 da CL-10.** Pendente do owner. Protege `stable` e conta builds, nunca dias. É a lição L1 da V1: build tags expiraram com o pipeline parado. Não tem regra `untagged`, `any` ou `transition` | {CL-10:67}, {CL-10:1590-1596}, {RM:57} |
 | RQ-10 | **Disponibilidade e arquivamento.** O candidato precisa continuar presente até `write_stable` e o read-back (P-RET). A contagem não garante isso se o candidato ficar atrás de muitas imagens mais novas. Nenhum arquivamento em `image-base-*` (P-ARC); um `stable` `ARCHIVED` é `RecordIntegrityError` | {CL-13:341}, {CL-13:343}, {CL-13:399} |
 | RQ-11 | **Referrers e assinaturas.** Quando um índice expira, os artefatos que o referenciam expiram em até 24 horas. Não está verificado se uma regra `untagged` seleciona referrers de sujeito vivo. Tags de fallback `sha256-<digest>.sig`/`.att` nunca expiram pela regra de build. O modo de armazenamento de assinatura da V2 não está verificado e "é decidido antes de qualquer regra nova (CL-13, M4-10)" | {CL-10:1592-1593}, {CL-10:1812-1815} |
@@ -128,7 +147,7 @@ Estes requisitos já valem. Uma proposta que contrarie algum deles precisa de em
 | RT-03 | DEV | C2 | estado V2, versão corrente | nunca expira | RD-01 |
 | RT-04 | DEV | C2 | estado V2, versões não correntes | reter todas até a KI-32 fixar a fonte de auditoria | RD-03 |
 | RT-05 | DEV | C2 | estado Terraform `*.tfstate` | reter todas as versões | RD-04 |
-| RT-06 | DEV | C2 | `*.tflock` e marcadores | opção de higiene por chave exata | RD-04 |
+| RT-06 | DEV | C2 | `*.tflock` e marcadores | opção de higiene por prefixo igual ao nome do lock | RD-04 |
 | RT-07 | DEV | C3 | candidatos com build tag | contagem da P-3, com critério de dimensionamento | RD-05 |
 | RT-08 | DEV | C4 | `stable` corrente e anterior | regra 1 da P-3; anterior protegido só pela contagem | RD-05 |
 | RT-09 | DEV | C4 | filhos de plataforma sem tag | nenhuma regra até prova hospedada | RD-11 |
@@ -151,9 +170,14 @@ Cada ficha tem os mesmos campos. Os campos de efeito seguem o critério 1 do Iss
 - **Finalidade:** resultado autoritativo de cada unidade numa operação; veto de reexecução após `FAILED`; alvo de recovery; idempotência create-once (RQ-06).
 - **Requisito existente:** RQ-01, RQ-02, RQ-03, RQ-06, RQ-07, RQ-08.
 - **Regra proposta:** [PROP] declarar como política de DEV a ausência de expiração que a D-A5 já impõe; nenhuma regra de lifecycle no bucket de registros; manter `DenyRecordDeletion` e `DenyLifecycleConfiguration`.
-- **Efeito em recovery:** preservado. Expirar um recibo `PROMOTED` tiraria o alvo do `recovery_target` (RQ-06). Expirar um `FAILED` levantaria o veto e reabriria a execução da mesma release.
+- **Efeito em recovery:** preservado enquanto nada expira. Se algo expirasse, o efeito em recovery e em execução dependeria de como a remoção termina. São três casos:
+  - **Expiration da versão corrente, com versionamento `Enabled`:** o S3 não apaga o recibo. Põe um marcador por cima, e a versão anterior continua legível por `versionId` (AWS-1). O `history` da unidade passa a dar `RecordIntegrityError`, não ausência (RQ-02), e todo plano cujo vencedor contenha a unidade é interrompido ({UC:251-268}). O veto `FAILED` não se levanta, e o alvo `PROMOTED` deixa de ser obtido pelo adapter. Basta um marcador em qualquer recibo da unidade, mesmo de uma release que nenhuma regra usaria. Um plano sem vencedor não lê o histórico ({UC:229-231}) e não percebe o marcador.
+  - **Remoção permanente integral, confirmada:** a versão não corrente e o marcador também são apagados, por `NoncurrentVersionExpiration` e pela remoção do marcador expirado (AWS-1). Só aí a enumeração fica vazia e o recibo vira ausência ({G2:618-620}). As regras perdem a entrada. Um `FAILED` da mesma release e unidade deixa de vetar ({RULES:298-300}). Um recibo do mesmo `op_id` deixa de impedir a execução ({RULES:301-302}), e a admissão deixa de ver o reúso do `op_id` ({UC:404-405}). Um `PROMOTED` deixa de ser alvo de recovery ({RULES:479-483}).
+  - **Decisões que não usam aquele recibo:** a remoção integral de um recibo de outra release ou de outra unidade não muda a decisão ({RULES:298-302}).
+
+  Perder o veto não autoriza a promoção. A unidade ainda precisa ser elegível, ter todos os gates `PASSED` e os gates globais confirmados, e, em HOM, a operação só segue com todas as unidades ({RULES:303-309}). A D-A5 continua proibindo qualquer um desses casos (RQ-01).
 - **Efeito em auditoria:** preservado. Um marcador criado por expiração quebraria a leitura com `RecordIntegrityError` (RQ-02). A remoção completa viraria ausência indistinguível de "nunca gravado" ({G2:97}).
-- **Efeito em custo:** CF-01 no armazenamento, limitado por objeto, e CF-02 nas requisições por plano, que crescem com o histórico. Retenção não resolve CF-02 sem mudar a semântica (seção 5.4).
+- **Efeito em custo:** CF-01 no armazenamento, com o tamanho medido por objeto (RQ-08), e CF-02 nas requisições de cada plano com vencedor, que crescem com o histórico. Retenção não resolve CF-02 sem mudar a semântica (seção 5.4).
 - **Decisão:** RD-01.
 - **Teste e read-back:** offline, o TF-S1 já exige "nenhuma regra de lifecycle no bucket de registros" ({CL-10:1058}) e a política igual ao fixture; o Terraform da CO-06 já o implementa ({TF-S3:86-87}). Read-back R-01: lifecycle `NoSuchLifecycleConfiguration` e política canônica igual ({CL-10:1437-1438}).
 
@@ -212,14 +236,18 @@ Cada ficha tem os mesmos campos. Os campos de efeito seguem o critério 1 do Iss
 
 - **Finalidade:** o lock do backend é transitório. Depois de liberado, não tem uso operacional.
 - **Requisito existente:** o Terraform apaga o `.tflock` a cada operação ({CL-10:286}); o R-04 exige "nenhum `.tflock` corrente" ({CL-10:1445}).
-- **Regra proposta:** [PROP] opção de higiene, sem recomendação de adoção imediata. Seria uma regra por chave exata do lock: `dev/terraform.tfstate.tflock` e `bootstrap/terraform.tfstate.tflock`. Ela teria `NoncurrentVersionExpiration` de `⟨RD-04⟩` dias e uma segunda regra com `ExpiredObjectDeleteMarker`. O filtro por prefixo não seleciona sufixo, então o prefixo `dev/terraform.tfstate` também casaria o lock: por isso a regra usa a chave inteira.
-- **Efeito em recovery:** nenhum sobre o estado, se o filtro for a chave exata do lock.
+- **Regra proposta:** [PROP] opção de higiene, sem recomendação de adoção imediata. Seria uma regra por lock, com filtro `Prefix` igual ao nome completo do lock: `dev/terraform.tfstate.tflock` e `bootstrap/terraform.tfstate.tflock`. Ela teria `NoncurrentVersionExpiration` de `⟨RD-04⟩` dias e uma segunda regra com `ExpiredObjectDeleteMarker`.
+  - **O filtro é de prefixo, não de chave exata.** A lifecycle do S3 filtra por prefixo, tags e tamanho, e não oferece igualdade de chave (AWS-4).
+  - **Abrangência:** o prefixo do lock seleciona o lock e qualquer chave que comece com o nome dele, como `dev/terraform.tfstate.tflock.backup`. Não seleciona a chave principal `dev/terraform.tfstate`. Já um prefixo `dev/terraform.tfstate` selecionaria o estado e o lock, por isso a regra usa o nome inteiro do lock.
+  - **Premissa:** nenhuma outra chave do bucket começa com o nome de um lock (PR-06). Se o owner exigir que só o lock possa ser selecionado, a seleção implementável é a opção com guarda de nomes do RD-04, decidida antes de qualquer aplicação.
+- **Efeito em recovery:** nenhum sobre a chave principal do estado, que o prefixo do lock não seleciona. Uma outra chave que começasse com o nome do lock perderia as versões não correntes; a PR-06 diz que ela não existe.
 - **Efeito em auditoria:** perde-se a trilha de quando cada lock existiu. Essa trilha não é exigida por nenhum contrato.
 - **Efeito em custo:** CF-04, com versões e marcadores a cada operação (PR-01).
 - **Decisão:** RD-04.
 - **Teste e read-back:**
-  - TF-B1 passa a exigir as regras exatas;
-  - o verificador recusa um filtro que não termine em `.tflock`;
+  - TF-B1 passa a exigir as regras, com o `Prefix` igual, por texto, ao nome completo de cada lock;
+  - o verificador compara o prefixo com esse nome por igualdade. Conferir que o filtro termina em `.tflock` só valida a grafia do prefixo, não que ele selecione só o lock;
+  - o read-back R-04 enumera as versões sob cada prefixo e exige que todas sejam da chave do lock. Isso confere a PR-06 no momento da leitura, mas não impede uma chave nova depois;
   - antes, a P-5 precisa retirar ou contornar o `DenyLifecycleConfiguration` do bucket de estado (EM-03).
 
 #### RT-07 — DEV, C3, candidatos com build tag `DDMMAA-HHMM-r<run>-a<attempt>`
@@ -229,14 +257,15 @@ Cada ficha tem os mesmos campos. Os campos de efeito seguem o critério 1 do Iss
   - janela de soak;
   - margem de recovery em DEV.
 - **Requisito existente:** RQ-09, RQ-10.
-- **Regra proposta:** [PROP] esta entrega não escolhe a contagem. Ela propõe o critério de dimensionamento da seção 5.4 para confirmar ou trocar a contagem da P-3: a contagem deve cobrir as builds do mesmo repositório entre a criação do candidato e o fim do soak, mais a margem de recovery desejada. Nenhuma regra por idade, `untagged`, `any` ou `transition`.
+- **Regra proposta:** [PROP] esta entrega não escolhe a contagem. Ela propõe o critério de dimensionamento da seção 5.4 para confirmar ou trocar a contagem da P-3: a contagem deve ser maior que o número de builds do mesmo repositório que chegam depois do candidato até o fim do soak, no pior intervalo, não na média. A margem de recovery do `stable` anterior é contada em builds, não em tempo (seção 5.4). Nenhuma regra por idade, `untagged`, `any` ou `transition`.
 - **Efeito em recovery:** em DEV, a janela de recovery para um `stable` anterior é a própria contagem ({CL-10:1595}). Em dias, ela depende da frequência de build (ND-04).
 - **Efeito em auditoria:** de um candidato promovido, o digest continua no recibo `PROMOTED` depois da expiração dos bytes ({MODEL:369-370}); a auditoria do registro sobrevive, a verificação dos bytes não. De um candidato não promovido, o registro de release da CL-12 (M1-03) ainda não existe.
-- **Efeito em custo:** CF-05, proporcional à contagem e ao tamanho das imagens (ND-05).
+- **Efeito em custo:** CF-05, proporcional à contagem-alvo, às builds que o ECR ainda não processou e ao tamanho das imagens (ND-05).
 - **Decisão:** RD-05, que é a própria P-3 ({CL-10:1663}).
 - **Teste e read-back:**
   - TF-E1 compara a lifecycle com o arquivo e recusa regra `untagged` ou `any` ({CL-10:1061});
   - R-02 compara a lifecycle de cada repositório ({CL-10:1441});
+  - com a RD-05(b), os dois comparam com o arquivo novo da EM-04; com a RD-05(c), passam a exigir a ausência da política nos `image-base-*` (EM-08);
   - os estudos de lifecycle (preview) não estão concedidos ({CL-10:1623}) e exigiriam emenda.
 
 #### RT-08 — DEV, C4, sujeito `stable` corrente e o `stable` anterior
@@ -316,7 +345,7 @@ Cada ficha tem os mesmos campos. Os campos de efeito seguem o critério 1 do Iss
 - **Finalidade:** as mesmas do RT-01 e do RT-02. Em HOM, o recovery é o único rollback, porque a V1 não existe mais ({RM:120}).
 - **Requisito existente:** RQ-02, RQ-06 e RQ-07 valem para qualquer ambiente. Não há recurso HOM contratado. A D-A5 manda "rever para HOM" o Object Lock (RQ-12).
 - **Regra proposta:** [PROP] sem expiração, como em DEV, e o Object Lock decidido antes de a KI-26 criar o bucket HOM (RD-07). O modelo da AWS CLI diz que o Object Lock pode ser ligado também num bucket existente (`fontes/modelos-aws-locais.json`). O comportamento combinado com a escrita condicional e com a regra RQ-02 não está verificado (PR-03).
-- **Efeito em recovery:** preservado. Qualquer expiração removeria alvos de recovery HOM.
+- **Efeito em recovery:** preservado. Uma expiração deixaria os alvos de recovery HOM ilegíveis, com marcador, ou ausentes, depois da remoção integral, como no RT-01.
 - **Efeito em auditoria:** preservado. Só o Object Lock, se provado, elevaria a proteção além de "Deny retirável por administrador".
 - **Efeito em custo:** CF-01 e CF-02 em HOM.
 - **Decisão:** RD-02 e RD-07.
@@ -382,10 +411,15 @@ Nenhum preço foi consultado ou presumido (ND-01). Os termos abaixo dizem o que 
 | `n_op(E)` | operações por período no ambiente E | ND-04 |
 | `u` | unidades executadas por operação | até as 9 unidades canônicas da base |
 | `V_u(E)` | recibos acumulados da unidade u em E | só cresce (RQ-01) |
+| `E_u(E)` | entradas listadas sob o prefixo da unidade: versões e marcadores | igual a `V_u` quando cada chave tem uma versão e nenhum marcador (RQ-02) |
+| `m` | máximo de entradas por página de `ListObjectVersions` | até 1000; o transporte só envia `MaxKeys` se configurado ({CL-11:263}) |
+| `P_u(E)` | páginas efetivas da enumeração da unidade u | medidas; a API não garante páginas cheias (AWS-2) |
+| `s_rec`, `s_est` | bytes de um recibo ou evidência, e de uma versão de estado | ND-08; medir; os vetores não são teto (RQ-08) |
 | `w` | escritas de estado por artefato e operação | ND-02; medir no KI-08 ou na R2 |
-| `b_r` | builds por período no repositório r | ND-04 |
+| `b_r` | builds por período no repositório r, em média | ND-04 |
+| `B_r(T)` | maior número de builds do repositório r em qualquer intervalo de duração T | ND-04 |
 | `s_img` | bytes de um índice, com filhos e referrers | ND-05; nenhuma imagem da V2 existe |
-| `N_P3` | contagem de builds da P-3 | `⟨RD-05⟩` |
+| `N_P3` | contagem-alvo de builds da P-3, depois do processamento da lifecycle | `⟨RD-05⟩` |
 | `s_tf` | bytes de um estado do Terraform | ND-03 |
 | `a_p`, `t_p` | bytes e retenção do artifact de prefixo p | ND-06 e `⟨RD-09⟩` |
 
@@ -393,32 +427,34 @@ Nenhum preço foi consultado ou presumido (ND-01). Os termos abaixo dizem o que 
 
 | Termo | O que cresce | Forma | Limite contratual |
 | --- | --- | --- | --- |
-| CF-01 | objetos de recibo e evidência | recibos `u` por operação; evidências até `3u` por operação (RQ-08) | menos de 1 KB por objeto (RQ-08); sem limite de quantidade |
-| CF-02 | requisições por plano | por unidade u da release: `ceil(V_u / 1000)` `ListObjectVersions` mais `V_u` `GetObject` (RQ-07; até 1000 entradas por página, {G2:700}) | nenhum: cresce linearmente com o histórico |
-| CF-03 | versões de estado | uma versão por escrita: `w` por artefato e operação | menos de 1 KB por versão; sem limite de quantidade enquanto o RT-04 retiver tudo |
+| CF-01 | objetos de recibo e evidência | recibos `u` por operação; evidências até `3u` por operação (RQ-08) | `s_rec` por objeto, medido; o único teto contratado é o `MAX_BODY_BYTES` de 1 MiB da CL-11 (RQ-08); sem limite de quantidade |
+| CF-02 | requisições por plano com vencedor | por unidade u da release vencedora: `P_u` `ListObjectVersions` mais `V_u` `GetObject`, um por documento lido (RQ-07). `P_u ≥ 1` sempre que a enumeração ocorre, mesmo com histórico vazio, e `P_u ≥ ceil(E_u / m)`. A API devolve no máximo `m` entradas por página e pode devolver menos (AWS-2), então não há teto garantido para `P_u`. No modelo local, que usa páginas cheias, `P_u = max(1, ceil(E_u / m))` ({G2:700}). Um plano sem vencedor não lê o histórico ({UC:229-231}). A admissão de cada execução tem leituras próprias: uma enumeração por ambiente e unidade canônica, 2 × 9 na base, e um `GetObject` por recibo encontrado ({UC:404-405}) | nenhum: cresce linearmente com o histórico |
+| CF-03 | versões de estado | uma versão por escrita: `w` por artefato e operação | `s_est` por versão, medido, com o mesmo teto da CL-11 (RQ-08); sem limite de quantidade enquanto o RT-04 retiver tudo |
 | CF-04 | estado do Terraform | uma versão de `*.tfstate` por apply que muda o estado; versões de `.tflock` e marcadores por operação com lock (PR-01) | `s_tf` por versão, sem limite de quantidade |
-| CF-05 | imagens com build tag e `stable` | DEV: no máximo `N_P3` imagens com build tag por repositório, mais `stable`; HOM: um índice por artefato promovido, sem limite (RT-16) | `s_img` não tem limite contratual |
+| CF-05 | imagens com build tag e `stable` | DEV: a P-3 seleciona para expiração as imagens com build tag além das `N_P3` mais recentes, e `stable` fica. `N_P3` é o alvo depois do processamento, não um máximo instantâneo. A documentação diz que se deve esperar a expiração em até 24 horas depois que a imagem atende ao critério (AWS-3). Nesse intervalo, o repositório guarda as `N_P3` mais as que ainda não foram processadas, e uma rajada de builds aumenta esse excesso. Esta proposta não trata as 24 horas como garantia. HOM: um índice por artefato promovido, sem limite (RT-16) | `s_img` não tem limite contratual; a contagem instantânea também não |
 | CF-06 | filhos órfãos e tags de fallback | por índice expirado e por assinatura em fallback (RT-09, RT-10) | nenhum |
 | CF-07 | artifacts do Actions | `a_p × t_p` somado pelos prefixos | retenção máxima atual do repositório de 90 dias (seção 2) |
-| CF-08 | eventos de dados do S3, se a P-6 os ligar | escritas e exclusões dos termos CF-01 a CF-03 | cifra registrada em RQ-14 |
+| CF-08 | eventos de dados do S3, se a P-6 os ligar | depende dos seletores que a P-6 decidir, ainda não decididos. O CloudTrail registra `PutObject`, `GetObject` e `ListObjectVersions` como eventos de dados do S3 (AWS-6) e permite escolher eventos de leitura, de escrita ou ambos (AWS-5). Com escrita: as escritas e exclusões dos termos CF-01 a CF-03. Com leitura: também os `ListObjectVersions` e `GetObject` do CF-02, que crescem com o histórico. A P-6 cita uma trilha só com eventos de escrita ({CL-10:1666}), mas não a decide | cifra registrada em RQ-14, por evento registrado |
 
 ### 5.4 Leituras do modelo
 
-**O crescimento de CF-02 vem do desenho dos recibos.** O plano lê todo o histórico de cada unidade (RQ-07), e expirar recibos mudaria as regras (RQ-06). Por isso CF-02 não se resolve por retenção. Um mecanismo que limite o histórico lido, como índice ou compactação, seria mudança da CL-05A e da G2, fora desta entrega. O teto de páginas da enumeração é o B-CL06-1, tratado pela KI-42 e pelo KI-08. Esta entrega só registra o vínculo.
+**O crescimento de CF-02 vem do desenho dos recibos.** Todo plano com vencedor lê o histórico inteiro de cada unidade da release vencedora (RQ-07). Expirar recibos não reduz esse custo. Com versionamento, a Expiration deixa marcadores: a enumeração continua com as mesmas entradas e mais o marcador, e a leitura passa a dar `RecordIntegrityError` (RT-01). Só a remoção permanente integral reduz o histórico lido, e ela tira as entradas das regras de veto e recovery (RT-01, RQ-06). Por isso CF-02 não se resolve por retenção. Um mecanismo que limite o histórico lido, como índice ou compactação, seria mudança da CL-05A e da G2, fora desta entrega. O teto de páginas da enumeração é o B-CL06-1, tratado pela KI-42 e pelo KI-08. Esta entrega só registra o vínculo.
 
-**O dimensionamento da contagem da P-3** (RT-07) segue esta condição:
+**O dimensionamento da contagem da P-3** (RT-07). Com `imageCountMoreThan`, o ECR ordena as imagens da regra da mais nova para a mais antiga e seleciona as que passam da contagem (AWS-3). Um candidato fica enquanto houver menos de `N_P3` imagens com build tag mais novas que ele no repositório. A condição para a P-RET é:
 
 ```text
-N_P3 ≥ b_r × (T_fila + T_soak + T_recovery)
+N_P3 > B_r(T_fila + T_soak)
 ```
 
-- `T_fila`: tempo entre a build e o plano.
+- `T_fila`: tempo entre a build do candidato e o read-back do `write_stable`, fora o soak.
 - `T_soak`: soak do destino. A proposta DEV é soak 0, ainda pendente de confirmação ({CL-10:1672}).
-- `T_recovery`: margem de volta desejada em DEV.
+- `B_r(T)`: o maior número de builds do repositório em qualquer intervalo de duração T, não a média `b_r × T`. Uma rajada acima da média seleciona o candidato antes do fim do intervalo.
 
-Sem `b_r` (ND-04), a janela em dias não pode ser calculada. A contagem protege contra a lição L1, mas não garante a P-RET se `b_r` crescer (RQ-10).
+**A margem de recovery do `stable` anterior não é um intervalo de tempo.** Na promoção seguinte, o anterior perde `stable` e passa a contar todas as builds feitas depois da sua, inclusive as do período em que foi `stable` ({CL-10:1595}). A margem é o que sobra de `N_P3` depois dessas builds. Se elas já forem `N_P3` ou mais, o anterior é selecionado assim que perde `stable`. Nenhum valor de `N_P3` garante um tempo de recovery sem limitar esse período.
 
-**Os registros ocupam pouco.** O armazenamento dos registros tem limite por objeto. O das imagens não tem limite contratual e só pode ser estimado depois da primeira build da V2 (ND-05).
+Sem `B_r` (ND-04), a condição não pode ser conferida. A contagem protege contra a lição L1, mas não garante a P-RET se as builds de um intervalo chegarem a `N_P3` (RQ-10). O atraso de processamento do ECR (CF-05) só adia a expiração, e a condição não conta com ele.
+
+**O tamanho dos registros é medido, não presumido.** Os vetores dos contratos têm de 284 a 537 bytes, mas registros aceitos passam de 5 KB, e o código da base não impõe teto. O único teto contratado é o `MAX_BODY_BYTES` de 1 MiB da CL-11 (RQ-08). O armazenamento dos registros cresce com `s_rec` e `s_est`, medidos depois das primeiras operações (ND-08). O das imagens também não tem limite contratual e só pode ser estimado depois da primeira build da V2 (ND-05).
 
 ## 6. Compatibilidade, o que não é WORM e decisões separadas
 
@@ -463,11 +499,12 @@ As emendas da CL-10 são do integrador, dono dos `contrato-*.md` (RQ-18). O Terr
 | --- | --- | --- | --- |
 | EM-01 | CL-10 §11, linhas "Retenção dos registros" e "Alarmes de orçamento e custo" | trocar o destino "M4-10" pela decisão registrada (RD-01 a RD-04 e RD-12) | depois das decisões |
 | EM-02 | CL-10 §3.3, §4.3, §6.4 e TF-S1; `modules/s3-bucket` | só se o RD-03 escolher a alternativa: valor novo de `lifecycle_profile` ({TF-VAR:40-48}) com a regra exata do RT-04; o `count` atual só conhece `DISPOSABLE_1_DAY` ({TF-MAIN:57-82}). A política do bucket de registros perde o `DenyLifecycleConfiguration` ou ganha um procedimento de troca em dois applies, porque a política tem `depends_on` sobre a lifecycle ({CL-10:909}), e o Deny instalado recusaria a mudança da lifecycle ({CL-10:335}) | antes do apply da mudança |
-| EM-03 | CL-10 §3.2, §4.2 e TF-B1 | só se o RD-04 escolher a regra do `.tflock`: valor novo de `lifecycle_profile` para o bucket de estado, e a mesma questão do `DenyLifecycleConfiguration` | idem |
-| EM-04 | CL-10 §10.4 e `infra/dev/policies/ecr-lifecycle-image-base.json` | só o `countNumber` da regra 2, se o RD-05 trocar a contagem da P-3 | antes do apply da fundação |
+| EM-03 | CL-10 §3.2, §4.2 e TF-B1 | só se o RD-04 escolher (b) ou (c): valor novo de `lifecycle_profile` para o bucket de estado, com as regras de prefixo do RT-06 e, na (c), a dos `*.tfstate`; na (b2), também o Deny da guarda de nomes na política do bucket de estado; e a mesma questão do `DenyLifecycleConfiguration` | idem |
+| EM-04 | CL-10 §10.4 e `infra/dev/policies/ecr-lifecycle-image-base.json` | só se o RD-05 escolher (b): o `countNumber` da regra 2. A política continua presente nos 16 repositórios, com as duas regras | antes do apply da fundação |
 | EM-05 | política versionada de artifacts e lint da V2 | arquivo novo e lint, com a M4-01 | primeiro workflow que sobe artifact |
 | EM-06 | CL-13 §11, casos hospedados | caso novo no repositório de conformidade: seleção de uma regra `untagged` com referrers de sujeito vivo, e expiração de referrers e filhos depois do sujeito | antes de qualquer regra `untagged` |
 | EM-07 | extensão HOM da CL-10 (M3-13, KI-26) | KMS do ECR HOM decidido antes da criação dos repositórios (RD-08), porque a criptografia não muda depois (RQ-13); Object Lock do bucket de registros HOM decidido antes da criação (RD-07); lifecycle HOM conforme o RD-06 | antes do plano HOM |
+| EM-08 | CL-10 §3.3 (tabela dos repositórios, total de recursos e `plan-addresses.txt`), §3.4 (interface do `modules/ecr-repository`), §10.4 (P-3), TF-E1 e R-02; `modules/ecr-repository` e `infra/dev/main.tf` | só se o RD-05 escolher (c): a política sai dos 16 `image-base-*` e continua no repositório de conformidade. Trocar uma contagem não faz isso. No objeto citado, o módulo declara `aws_ecr_lifecycle_policy.this` sem `count` nem `for_each` ({TF-ECR:28-31}), a variável exige um JSON com `rules` ({TF-ECR-VAR:15-23}), a saída `settings` lê o recurso ({TF-ECR-OUT:25-26}) e o root passa o arquivo da P-3 aos 16 ({TF-DEV:43-50}). A emenda precisa: (1) tornar a presença da política uma escolha por chamada do módulo; (2) tirar do plano contratado os 16 endereços `module.image_base_repository["<artefato>"].aws_ecr_lifecycle_policy.this` ({TF-ADDR:20-50}), que passa de 57 para 41 recursos ({CL-10:163}), e fixar o endereço resultante da política de conformidade, hoje `module.conformance_repository.aws_ecr_lifecycle_policy.this` ({TF-ADDR:8}); (3) trocar no TF-E1 a lifecycle exigida em cada repositório ({TF-E1T:45}, {TF-E1T:54}) pela ausência nos `image-base-*`; (4) trocar no R-02 a lifecycle igual ao arquivo ({CL-10:1441}) por `LifecyclePolicyNotFoundException` em cada `image-base-*` (AWS-8). Os testes de ausência de lifecycle dos buckets S3 ({TF-S3:86-87}, {TF-BOOT:72}) não dizem nada sobre o ECR. A forma da mudança é da emenda; esta proposta não a desenha | antes do apply da fundação |
 
 ## 8. Testes e read-back para a aplicação futura
 
@@ -491,8 +528,8 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 - **Pergunta:** a política declarada de DEV mantém sem expiração recibos, evidências e a versão corrente do estado?
 - **Opções:**
   - (a) sim, a D-A5 como política;
-  - (b) expiração `⟨RD-01⟩`, com emenda da G2 §8.1 item 4, das regras de veto e recovery, da D-A5 e da P-5.
-- **Recomendação:** (a). As regras dependem do histórico (RQ-06), e o armazenamento tem limite por objeto (CF-01).
+  - (b) expiração `⟨RD-01⟩`, com emenda da G2 §8.1 item 4, das regras de veto e recovery, da D-A5 e da P-5. A emenda precisa dizer qual dos casos do RT-01 aceita. Só com a Expiration da corrente, ficam marcadores, e os planos cujo vencedor contenha a unidade param com `RecordIntegrityError`. A remoção permanente integral exige também `NoncurrentVersionExpiration` e a remoção do marcador, e tira o veto `FAILED`, o bloqueio de reúso do `op_id` e o alvo de recovery.
+- **Recomendação:** (a). As regras dependem do histórico (RQ-06): com marcador, a leitura falha; com remoção integral, o veto e o alvo somem (RT-01). O armazenamento por objeto é medido, sem teto além do da CL-11 (CF-01).
 - **Bloqueia:** EM-01; nada no caminho crítico.
 - **Origem:** DEC-13, D-A5 e P-5 (CL-10), D8h (G2).
 
@@ -521,9 +558,11 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 - **Pergunta:** reter todas as versões do bucket de estado?
 - **Opções:**
   - (a) reter tudo;
-  - (b) regra de higiene só no `.tflock`, com `⟨RD-04⟩` dias;
-  - (c) também `*.tfstate` não correntes, com `⟨RD-04⟩`.
-- **Recomendação:** (a). A (b) é aceitável se o owner quiser higiene, com o filtro de chave exata. A (c) reduz a profundidade de restauração do estado.
+  - (b) regra de higiene nos locks, com `⟨RD-04⟩` dias e filtro `Prefix` igual ao nome completo de cada lock (RT-06). A lifecycle não oferece igualdade de chave (AWS-4), então a (b) tem duas formas:
+    - (b1) o prefixo com a premissa PR-06, conferida no read-back R-04: detecta outra chave sob o prefixo, mas não a impede;
+    - (b2) o prefixo e uma guarda de nomes: um Deny de `s3:PutObject` na política do bucket de estado para as chaves que estendem o nome do lock, por exemplo o recurso `<bucket>/dev/terraform.tfstate.tflock?*`. O `?` exige um caractere a mais e o `*` aceita qualquer resto (AWS-7). Assim, nenhuma chave além do lock pode ser criada sob o prefixo enquanto a política estiver instalada, e um administrador pode retirá-la (RQ-12). A (b2) muda a política do bucket de estado (EM-03) e não cria outro mecanismo de limpeza;
+  - (c) também `*.tfstate` não correntes, com `⟨RD-04⟩`. Um prefixo `dev/terraform.tfstate` alcança também o lock e qualquer chave que comece com esse nome (RT-06).
+- **Recomendação:** (a). A (b1) é aceitável se o owner quiser higiene e aceitar a premissa PR-06. Se o owner exigir que só o lock possa ser selecionado, só a (b2) o garante, e só enquanto o Deny estiver instalado. A (c) reduz a profundidade de restauração do estado.
 - **Bloqueia:** EM-03.
 - **Origem:** DEC-13; P-5.
 
@@ -531,11 +570,11 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 
 - **Pergunta:** confirmar a contagem proposta na P-3 ou trocá-la?
 - **Opções:**
-  - (a) a contagem da P-3;
-  - (b) outra contagem `⟨RD-05⟩`, dimensionada pela seção 5.4;
-  - (c) nenhuma regra em DEV até a medição de `b_r` e `s_img`.
-- **Recomendação:** nenhuma escolha de valor aqui. A decisão deve usar o critério da seção 5.4 assim que `b_r` for conhecido. A (c) adia o limite de custo, mas nunca expira um candidato.
-- **Bloqueia:** apply da fundação (P-3) e EM-04.
+  - (a) a contagem da P-3, sem emenda;
+  - (b) outra contagem `⟨RD-05⟩`, dimensionada pela seção 5.4, pela EM-04;
+  - (c) nenhuma regra em DEV até a medição de `B_r` e `s_img`, pela EM-08. A política sai dos 16 repositórios, o que a EM-04 não faz.
+- **Recomendação:** nenhuma escolha de valor aqui. A decisão deve usar o critério da seção 5.4 assim que `B_r` for conhecido. A (c) adia o limite de custo, mas nunca expira um candidato.
+- **Bloqueia:** apply da fundação (P-3), EM-04 e EM-08.
 - **Origem:** P-3 (CL-10), O-2 (CL-13), DEC-13.
 
 #### RD-06 — Lifecycle dos repositórios HOM
@@ -619,10 +658,26 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
   2. o owner registra RD-01, RD-03, RD-04, RD-05 e RD-11.
 - **Conteúdo:**
   - EM-01, pelo integrador;
-  - EM-02 a EM-04, só se as opções (b) ou (c) forem escolhidas;
+  - a emenda de cada opção escolhida, conforme a tabela abaixo;
   - os testes e read-backs da seção 8.
 
-  Se o owner escolher as opções recomendadas, a IaC da CO-06 já implementa a política. Os testes já exigem ausência de lifecycle nos buckets de registros e de estado ({TF-S3:86-87}, {TF-BOOT:72}), e o R-01 já espera `NoSuchLifecycleConfiguration` ({CL-10:1437-1438}). A entrega se reduz a registrar as decisões na CL-10 e confirmar a P-3.
+  O recorte cobre cada opção dos pré-requisitos, ou diz o que ela exige fora dele:
+
+  | Decisão | Opção | O que o recorte faz |
+  | --- | --- | --- |
+  | RD-01 | (a) | EM-01; os testes e o R-01 atuais bastam ({TF-S3:86-87}, {CL-10:1437-1438}) |
+  | RD-01 | (b) | fora do recorte: as emendas da G2, das regras de veto e recovery, da D-A5 e da P-5 que o RD-01 (b) lista, conforme o caso do RT-01 aceito; um recorte próprio, revisado antes de qualquer aplicação |
+  | RD-03 | (a) | nada além da EM-01 |
+  | RD-03 | (b) | EM-02 |
+  | RD-04 | (a) | nada além da EM-01; o TF-B1 atual basta ({TF-BOOT:72}) |
+  | RD-04 | (b1), (b2) ou (c) | EM-03, com as regras e, na (b2), o Deny da guarda de nomes |
+  | RD-05 | (a) | confirmar a P-3; o TF-E1 e o R-02 atuais bastam ({TF-E1T:54}, {CL-10:1441}) |
+  | RD-05 | (b) | EM-04 |
+  | RD-05 | (c) | EM-08: a política sai dos 16 `image-base-*` |
+  | RD-11 | (a) | nada; o TF-E1 atual já recusa regra `untagged` ou `any` ({CL-10:1061}) |
+  | RD-11 | (b) | fora do recorte: viola a seção 6.1, itens 1 e 3, e exige antes a EM-06 e a decisão de assinatura da CL-14 |
+
+  Só a combinação RD-01(a), RD-03(a), RD-04(a), RD-05(a) e RD-11(a) dispensa mudança de IaC. Os testes da CO-06 já exigem ausência de lifecycle nos buckets de registros e de estado ({TF-S3:86-87}, {TF-BOOT:72}), o R-01 já espera `NoSuchLifecycleConfiguration` ({CL-10:1437-1438}), e os `image-base-*` têm a política da P-3 ({TF-E1T:54}). Esses testes de S3 não dizem nada sobre o ECR. A RD-05 não tem recomendação de valor, então essa combinação não é uma recomendação deste documento: é a que mantém a P-3 como está. Só nela a entrega se reduz a registrar as decisões na CL-10 e confirmar a P-3.
 - **Não duplica:**
   - a CO-06, que cria a fundação;
   - a KI-26, que estende para HOM e recebe a EM-07;
@@ -640,6 +695,7 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 | PR-03 | O Object Lock convive com o `If-None-Match` obrigatório e com a regra "uma versão, nenhum marcador" da G2 | teste hospedado antes do RD-07 |
 | PR-04 | Uma retenção padrão de Object Lock alcança cada nova versão de estado e impede expirar versões não correntes durante o prazo | documentação AWS e teste hospedado, antes do RD-07 |
 | PR-05 | Um alarme filtrado por tag `Repository` exige ativar a tag de alocação de custo no faturamento da conta | owner, na decisão do RD-12 |
+| PR-06 | Nenhuma chave do bucket de estado além do lock começa com o nome completo de um lock (`dev/terraform.tfstate.tflock`, `bootstrap/terraform.tfstate.tflock`). Fonte: nenhuma role da V2 tem permissão no bucket, só o owner, com o perfil de apply, e o leitor do KI-09 ({CL-10:287}); o Terraform grava o estado e apaga o lock ({CL-10:286}). Nenhuma fonte garante que outra chave nunca seja criada | read-back R-04 depois do primeiro apply e a cada read-back seguinte (KI-09); na RD-04 (b2), a guarda de nomes a impõe |
 
 ## 12. Dados não disponíveis
 
@@ -648,10 +704,11 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 | ND-01 | preços vigentes de S3, ECR, KMS, CloudTrail e armazenamento de artifacts | owner ou financeiro, nas páginas oficiais na data da decisão |
 | ND-02 | escritas de estado por artefato e operação (`w`) | medição no KI-08 ou na demonstração R2 |
 | ND-03 | tamanho do estado do Terraform (`s_tf`) | read-back depois do primeiro apply |
-| ND-04 | frequência de operações e de builds por repositório (`n_op`, `b_r`) | M4-01 e a decisão de cron; primeiras semanas de operação |
+| ND-04 | frequência de operações e de builds por repositório (`n_op`, `b_r`) e o pior intervalo de builds (`B_r`) | M4-01 e a decisão de cron; primeiras semanas de operação |
 | ND-05 | tamanho das imagens da V2 com filhos e referrers (`s_img`) | primeira build da V2 (M2-03), por `DescribeImages` na janela autorizada |
 | ND-06 | cota e consumo de armazenamento de artifacts do plano da organização | owner, no faturamento do GitHub |
 | ND-07 | requisitos corporativos, legais ou de auditoria de prazo mínimo de retenção de evidências | owner, Auditoria, Jurídico e AppSec |
+| ND-08 | tamanho medido de recibos, evidências e versões de estado (`s_rec`, `s_est`) | o `Size` de `ListObjectVersions` no read-back do bucket de registros, depois das primeiras operações (KI-08 ou R2) |
 
 ## 13. Fontes e evidências
 
@@ -662,4 +719,9 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
   - `fontes/modelos-aws-locais.json`, extraído offline dos modelos da AWS CLI 2.34.41, com o SHA-256 de cada modelo;
   - `fontes/levantamento-trechos.json`: DEC-13, DEC-24 e as capacidades V1-A-21, V1-B-27 e V1-C-10 do levantamento `backlog-v2-20261031T0338Z`, cujo SHA256SUMS confere nas 129 entradas;
   - o verificador deste documento e suas contraprovas.
-- **O que não houve:** nenhuma chamada AWS, nenhum preço consultado e nenhuma escrita remota.
+- **Pacote da correção do F1 ao F4:** `_out/claude/ki41-correcao-f1-f4-20261102T0226Z/`, fora do repositório, sobre o parecer do Codex de 2026-11-01. Ele contém:
+  - `fontes/documentacao-aws-20261102.json`: as fontes AWS-1 a AWS-8 do §0.2, com URL, horário da consulta, SHA-256 da página salva e os trechos usados;
+  - as reproduções offline do autor sobre o modelo local: marcador e remoção integral (F1), tamanhos, páginas e contagem do ECR (F2), seleção por prefixo (F3), em Python 3.12 e 3.15;
+  - a leitura estática do Terraform citado e da CL-10 para a RD-05(c) (F4);
+  - o verificador deste documento, as contraprovas e os handoffs.
+- **O que não houve:** nenhuma chamada AWS, nenhum preço consultado e nenhuma escrita remota. As páginas oficiais foram lidas por GET público, sem credencial.
