@@ -59,11 +59,11 @@ Uma citação tem a forma `{ALIAS:linhas}`. O alias aponta para um objeto Git fi
 | `EX-VAL` | `EXEC@fd44ef5:.github/workflows/validate-apko-images.yml` (executor compartilhado, o pin citado pela D4) |
 | `EX-RT` | `EXEC@fd44ef5:.github/workflows/test-runtime-images.yml` |
 
-**Fontes oficiais públicas.** Consultadas em 2026-11-02, por GET das páginas públicas, sem chamada às APIs da AWS. As páginas salvas, com SHA-256, horário e trechos usados, estão em `fontes/documentacao-aws-20261102.json`, no pacote da correção (seção 13).
+**Fontes oficiais públicas.** Consultadas em 2026-11-02, por GET das páginas públicas, sem chamada às APIs da AWS. As páginas salvas, com SHA-256, horário e trechos usados, estão em `fontes/documentacao-aws-20261102.json`, no pacote da correção do F1 ao F4, para a AWS-1 até a AWS-8. A AWS-9, a AWS-10 e a releitura da AWS-1 estão em `fontes/documentacao-aws-f3r-20261102.json`, no pacote da correção do F3-R (seção 13).
 
 | ID | Fonte | Usada para |
 | --- | --- | --- |
-| AWS-1 | [S3, expiração de objetos](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html) | Expiration num bucket versionado cria marcador; remoção permanente de não correntes; marcador expirado; lifecycle não é barrada por política (RT-01, RT-06) |
+| AWS-1 | [S3, expiração de objetos](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html) | Expiration num bucket versionado cria marcador; remoção permanente de não correntes; marcador expirado; lifecycle não é barrada por política; a regra vale para objetos existentes e futuros (RT-01, RT-06, RD-04) |
 | AWS-2 | [S3, `ListObjectVersions`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html) | `max-keys` é máximo: a página "might contain fewer keys" (CF-02) |
 | AWS-3 | [ECR, lifecycle policies](https://docs.aws.amazon.com/AmazonECR/latest/userguide/LifecyclePolicies.html) | expiração "within 24 hours" depois do critério; ordem de `imageCountMoreThan` (CF-05, seção 5.4) |
 | AWS-4 | [S3, filtros de lifecycle](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-filters.html) | filtro por prefixo, tags e tamanho; sem igualdade de chave (RT-06) |
@@ -71,6 +71,8 @@ Uma citação tem a forma `{ALIAS:linhas}`. O alias aponta para um objeto Git fi
 | AWS-6 | [S3, eventos no CloudTrail](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html) | `ListObjectVersions`, `GetObject` e `PutObject` são eventos de dados do S3 (CF-08) |
 | AWS-7 | [S3, ARNs em políticas](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-arn-format.html) | curingas `*` (zero ou mais caracteres) e `?` (um caractere) no recurso (RD-04) |
 | AWS-8 | modelo de serviço do ECR na AWS CLI 2.34.41, lido offline | `GetLifecyclePolicy` sem política: `LifecyclePolicyNotFoundException` (EM-08) |
+| AWS-9 | [IAM, elemento `Resource` e curingas](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_resource.html) | `*` é qualquer combinação de caracteres, inclusive `/`, e `?` é um caractere (RD-04) |
+| AWS-10 | [S3, `DeleteObject`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html) | com versionamento ligado, a exclusão sem `versionId` insere um marcador que vira a versão corrente; a operação exige `s3:DeleteObject` (RD-04) |
 
 ## 1. Escopo
 
@@ -239,7 +241,7 @@ Cada ficha tem os mesmos campos. Os campos de efeito seguem o critério 1 do Iss
 - **Regra proposta:** [PROP] opção de higiene, sem recomendação de adoção imediata. Seria uma regra por lock, com filtro `Prefix` igual ao nome completo do lock: `dev/terraform.tfstate.tflock` e `bootstrap/terraform.tfstate.tflock`. Ela teria `NoncurrentVersionExpiration` de `⟨RD-04⟩` dias e uma segunda regra com `ExpiredObjectDeleteMarker`.
   - **O filtro é de prefixo, não de chave exata.** A lifecycle do S3 filtra por prefixo, tags e tamanho, e não oferece igualdade de chave (AWS-4).
   - **Abrangência:** o prefixo do lock seleciona o lock e qualquer chave que comece com o nome dele, como `dev/terraform.tfstate.tflock.backup`. Não seleciona a chave principal `dev/terraform.tfstate`. Já um prefixo `dev/terraform.tfstate` selecionaria o estado e o lock, por isso a regra usa o nome inteiro do lock.
-  - **Premissa:** nenhuma outra chave do bucket começa com o nome de um lock (PR-06). Se o owner exigir que só o lock possa ser selecionado, a seleção implementável é a opção com guarda de nomes do RD-04, decidida antes de qualquer aplicação.
+  - **Premissa:** nenhuma outra chave do bucket começa com o nome de um lock (PR-06). A PR-06 é conferida antes da ativação da regra e a cada read-back seguinte. Nenhuma opção do RD-04 faz o prefixo selecionar só o lock: a guarda de nomes do RD-04 recusa só as novas gravações por `s3:PutObject`, e o RD-04 diz o que ela não cobre.
 - **Efeito em recovery:** nenhum sobre a chave principal do estado, que o prefixo do lock não seleciona. Uma outra chave que começasse com o nome do lock perderia as versões não correntes; a PR-06 diz que ela não existe.
 - **Efeito em auditoria:** perde-se a trilha de quando cada lock existiu. Essa trilha não é exigida por nenhum contrato.
 - **Efeito em custo:** CF-04, com versões e marcadores a cada operação (PR-01).
@@ -247,7 +249,7 @@ Cada ficha tem os mesmos campos. Os campos de efeito seguem o critério 1 do Iss
 - **Teste e read-back:**
   - TF-B1 passa a exigir as regras, com o `Prefix` igual, por texto, ao nome completo de cada lock;
   - o verificador compara o prefixo com esse nome por igualdade. Conferir que o filtro termina em `.tflock` só valida a grafia do prefixo, não que ele selecione só o lock;
-  - o read-back R-04 enumera as versões sob cada prefixo e exige que todas sejam da chave do lock. Isso confere a PR-06 no momento da leitura, mas não impede uma chave nova depois;
+  - o read-back R-04 enumera as versões e os marcadores do bucket ({CL-10:1424}) e exige que todos os que estão sob cada prefixo sejam da chave do lock. Isso confere a PR-06 no momento da leitura, mas não impede uma chave nova depois;
   - antes, a P-5 precisa retirar ou contornar o `DenyLifecycleConfiguration` do bucket de estado (EM-03).
 
 #### RT-07 — DEV, C3, candidatos com build tag `DDMMAA-HHMM-r<run>-a<attempt>`
@@ -499,7 +501,7 @@ As emendas da CL-10 são do integrador, dono dos `contrato-*.md` (RQ-18). O Terr
 | --- | --- | --- | --- |
 | EM-01 | CL-10 §11, linhas "Retenção dos registros" e "Alarmes de orçamento e custo" | trocar o destino "M4-10" pela decisão registrada (RD-01 a RD-04 e RD-12) | depois das decisões |
 | EM-02 | CL-10 §3.3, §4.3, §6.4 e TF-S1; `modules/s3-bucket` | só se o RD-03 escolher a alternativa: valor novo de `lifecycle_profile` ({TF-VAR:40-48}) com a regra exata do RT-04; o `count` atual só conhece `DISPOSABLE_1_DAY` ({TF-MAIN:57-82}). A política do bucket de registros perde o `DenyLifecycleConfiguration` ou ganha um procedimento de troca em dois applies, porque a política tem `depends_on` sobre a lifecycle ({CL-10:909}), e o Deny instalado recusaria a mudança da lifecycle ({CL-10:335}) | antes do apply da mudança |
-| EM-03 | CL-10 §3.2, §4.2 e TF-B1 | só se o RD-04 escolher (b) ou (c): valor novo de `lifecycle_profile` para o bucket de estado, com as regras de prefixo do RT-06 e, na (c), a dos `*.tfstate`; na (b2), também o Deny da guarda de nomes na política do bucket de estado; e a mesma questão do `DenyLifecycleConfiguration` | idem |
+| EM-03 | CL-10 §3.2, §4.2 e TF-B1 | só se o RD-04 escolher (b) ou (c): valor novo de `lifecycle_profile` para o bucket de estado, com as regras de prefixo do RT-06 e, na (c), a dos `*.tfstate`; na (b2), também o Deny da guarda de nomes na política do bucket de estado; em toda opção com a regra do lock, a conferência da PR-06 antes do apply que ativa a regra, no §9 da CL-10; e a mesma questão do `DenyLifecycleConfiguration` | idem |
 | EM-04 | CL-10 §10.4 e `infra/dev/policies/ecr-lifecycle-image-base.json` | só se o RD-05 escolher (b): o `countNumber` da regra 2. A política continua presente nos 16 repositórios, com as duas regras | antes do apply da fundação |
 | EM-05 | política versionada de artifacts e lint da V2 | arquivo novo e lint, com a M4-01 | primeiro workflow que sobe artifact |
 | EM-06 | CL-13 §11, casos hospedados | caso novo no repositório de conformidade: seleção de uma regra `untagged` com referrers de sujeito vivo, e expiração de referrers e filhos depois do sujeito | antes de qualquer regra `untagged` |
@@ -559,10 +561,14 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 - **Opções:**
   - (a) reter tudo;
   - (b) regra de higiene nos locks, com `⟨RD-04⟩` dias e filtro `Prefix` igual ao nome completo de cada lock (RT-06). A lifecycle não oferece igualdade de chave (AWS-4), então a (b) tem duas formas:
-    - (b1) o prefixo com a premissa PR-06, conferida no read-back R-04: detecta outra chave sob o prefixo, mas não a impede;
-    - (b2) o prefixo e uma guarda de nomes: um Deny de `s3:PutObject` na política do bucket de estado para as chaves que estendem o nome do lock, por exemplo o recurso `<bucket>/dev/terraform.tfstate.tflock?*`. O `?` exige um caractere a mais e o `*` aceita qualquer resto (AWS-7). Assim, nenhuma chave além do lock pode ser criada sob o prefixo enquanto a política estiver instalada, e um administrador pode retirá-la (RQ-12). A (b2) muda a política do bucket de estado (EM-03) e não cria outro mecanismo de limpeza;
+    - (b1) o prefixo com a premissa PR-06, conferida em todas as versões e todos os marcadores sob o prefixo antes da ativação da regra, e depois em cada read-back R-04. A conferência detecta outra chave sob o prefixo, mas não a impede;
+    - (b2) o prefixo, a mesma conferência da PR-06 e uma guarda de nomes: um Deny de `s3:PutObject` na política do bucket de estado para as chaves que estendem o nome de cada lock, por exemplo o recurso `<bucket>/dev/terraform.tfstate.tflock?*`. O `?` exige um caractere a mais e o `*` aceita qualquer resto, inclusive `/` (AWS-7, AWS-9). O padrão casa todo nome que estende o lock, como `.backup`, `x` e `/x` depois dele, e não casa o lock exato nem a chave principal `dev/terraform.tfstate`. A (b2) muda a política do bucket de estado (EM-03) e não cria outro mecanismo de limpeza.
+      - **O que a guarda garante:** enquanto a política estiver instalada, as novas gravações autorizadas pela ação `s3:PutObject` nesses nomes são recusadas. Um administrador pode retirá-la (RQ-12). O R-01 policy confere o texto da política, não o efeito do Deny em requisições reais, que a CL-10 deixa como `NOT_PROVEN` até o KI-08 ({CL-10:1449}).
+      - **O que ela não cobre:** as versões e os marcadores que já existiam sob o prefixo antes da guarda, que a regra continua a selecionar, porque a lifecycle vale para objetos existentes (AWS-1); os marcadores criados por um `DeleteObject` sem `versionId` num nome que estende o lock, porque a operação insere um marcador sob o prefixo e exige `s3:DeleteObject`, que o Deny não recusa (AWS-10); e, em geral, qualquer entrada sob o prefixo que não venha de uma nova gravação por `s3:PutObject`. No modelo de referência, o marcador aparece também num nome sem nenhuma versão anterior; a AWS-10 não trata desse caso, que só uma prova hospedada confirmaria.
+      - **O que o read-back faz:** o R-04 detecta uma violação quando é executado. Ele não transforma o prefixo numa igualdade nem impede que a regra selecione o que já está sob o prefixo.
+      - Por isso a (b2) não impõe a PR-06, que continua premissa independente, conferida como na (b1);
   - (c) também `*.tfstate` não correntes, com `⟨RD-04⟩`. Um prefixo `dev/terraform.tfstate` alcança também o lock e qualquer chave que comece com esse nome (RT-06).
-- **Recomendação:** (a). A (b1) é aceitável se o owner quiser higiene e aceitar a premissa PR-06. Se o owner exigir que só o lock possa ser selecionado, só a (b2) o garante, e só enquanto o Deny estiver instalado. A (c) reduz a profundidade de restauração do estado.
+- **Recomendação:** (a). A (b1) é aceitável se o owner quiser higiene e aceitar a premissa PR-06, conferida antes da ativação. Nenhuma forma da (b) garante que só o lock seja selecionado: a (b2) acrescenta à (b1) só a recusa das novas gravações por `s3:PutObject` nos nomes que estendem o lock, enquanto o Deny estiver instalado. Se o owner exigir a exclusividade contínua de todas as entradas sob o prefixo, o desenho precisa cobrir também os marcadores criados por `DeleteObject` e os dados anteriores à guarda. Esse desenho não está nesta proposta: vai ao owner como emenda proposta (EM-03), revisada antes de qualquer aplicação, sem apagar dados nem criar outro mecanismo de limpeza. A (c) reduz a profundidade de restauração do estado.
 - **Bloqueia:** EM-03.
 - **Origem:** DEC-13; P-5.
 
@@ -670,7 +676,7 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
   | RD-03 | (a) | nada além da EM-01 |
   | RD-03 | (b) | EM-02 |
   | RD-04 | (a) | nada além da EM-01; o TF-B1 atual basta ({TF-BOOT:72}) |
-  | RD-04 | (b1), (b2) ou (c) | EM-03, com as regras e, na (b2), o Deny da guarda de nomes |
+  | RD-04 | (b1), (b2) ou (c) | EM-03, com as regras, a conferência da PR-06 antes da ativação e, na (b2), o Deny da guarda de nomes |
   | RD-05 | (a) | confirmar a P-3; o TF-E1 e o R-02 atuais bastam ({TF-E1T:54}, {CL-10:1441}) |
   | RD-05 | (b) | EM-04 |
   | RD-05 | (c) | EM-08: a política sai dos 16 `image-base-*` |
@@ -695,7 +701,7 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 | PR-03 | O Object Lock convive com o `If-None-Match` obrigatório e com a regra "uma versão, nenhum marcador" da G2 | teste hospedado antes do RD-07 |
 | PR-04 | Uma retenção padrão de Object Lock alcança cada nova versão de estado e impede expirar versões não correntes durante o prazo | documentação AWS e teste hospedado, antes do RD-07 |
 | PR-05 | Um alarme filtrado por tag `Repository` exige ativar a tag de alocação de custo no faturamento da conta | owner, na decisão do RD-12 |
-| PR-06 | Nenhuma chave do bucket de estado além do lock começa com o nome completo de um lock (`dev/terraform.tfstate.tflock`, `bootstrap/terraform.tfstate.tflock`). Fonte: nenhuma role da V2 tem permissão no bucket, só o owner, com o perfil de apply, e o leitor do KI-09 ({CL-10:287}); o Terraform grava o estado e apaga o lock ({CL-10:286}). Nenhuma fonte garante que outra chave nunca seja criada | read-back R-04 depois do primeiro apply e a cada read-back seguinte (KI-09); na RD-04 (b2), a guarda de nomes a impõe |
+| PR-06 | Nenhuma chave do bucket de estado além do lock começa com o nome completo de um lock (`dev/terraform.tfstate.tflock`, `bootstrap/terraform.tfstate.tflock`). Fonte: nenhuma role da V2 tem permissão no bucket, só o owner, com o perfil de apply, e o leitor do KI-09 ({CL-10:287}); o Terraform grava o estado e apaga o lock ({CL-10:286}). Uma chave conta se tiver qualquer versão ou marcador, corrente ou não. Nenhuma fonte garante que outra chave nunca seja criada, e nenhuma opção do RD-04 impõe a premissa: a guarda de nomes da (b2) só recusa novas gravações por `s3:PutObject`. Vale nas opções do RD-04 com a regra do lock, (b1), (b2) e (c); a (a) não tem regra, e na (c) o prefixo `dev/terraform.tfstate` tem abrangência própria, maior (RD-04). Em HOM, vale para os locks do backend HOM, que ainda não existe (RT-15) | **antes da ativação da regra:** o leitor do KI-09 enumera todas as versões e todos os marcadores sob cada prefixo de lock, no bucket de estado do ambiente em que a regra será ativada, e não encontra entrada de outra chave. Em DEV, como o R-04: bucket `712107929769-distroless-v2-tfstate`, `--expected-bucket-owner 712107929769` e sessão aberta pelo R-00 ({CL-10:1424}, {CL-10:1293}); em HOM, o bucket e a conta vêm da extensão HOM da CL-10 (KI-26). A conferência vale para o que a enumeração viu entre o início e o fim da leitura. As gravações e exclusões do próprio lock durante a leitura não a violam, porque são da chave do lock; uma entrada de outra chave criada depois do fim só aparece no read-back seguinte. Uma entrada de outra chave torna a premissa falsa: a regra não é ativada, e o caso volta ao owner, sem apagar dados. **Depois:** o read-back R-04 depois do primeiro apply e a cada read-back seguinte (KI-09), que detecta e não impede |
 
 ## 12. Dados não disponíveis
 
@@ -723,5 +729,9 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
   - `fontes/documentacao-aws-20261102.json`: as fontes AWS-1 a AWS-8 do §0.2, com URL, horário da consulta, SHA-256 da página salva e os trechos usados;
   - as reproduções offline do autor sobre o modelo local: marcador e remoção integral (F1), tamanhos, páginas e contagem do ECR (F2), seleção por prefixo (F3), em Python 3.12 e 3.15;
   - a leitura estática do Terraform citado e da CL-10 para a RD-05(c) (F4);
+  - o verificador deste documento, as contraprovas e os handoffs.
+- **Pacote da correção do F3-R:** `_out/claude/ki41-correcao-f3r/`, fora do repositório, sobre o parecer do Codex de 2026-11-02. Ele contém:
+  - `fontes/documentacao-aws-f3r-20261102.json`: a AWS-9, a AWS-10 e a releitura da AWS-1, com URL, horário da consulta, SHA-256 da página salva e os trechos usados;
+  - as reproduções offline do autor sobre o modelo local: versões anteriores à guarda, marcador criado por `DeleteObject`, read-back que só detecta, conferência da PR-06 e o padrão `<lock>?*`, em Python 3.12 e 3.15;
   - o verificador deste documento, as contraprovas e os handoffs.
 - **O que não houve:** nenhuma chamada AWS, nenhum preço consultado e nenhuma escrita remota. As páginas oficiais foram lidas por GET público, sem credencial.
