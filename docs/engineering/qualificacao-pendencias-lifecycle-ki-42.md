@@ -10,13 +10,14 @@
 | Método | leitura estática de contratos, código e testes. Nenhum teste foi executado, nenhum código foi alterado e não houve chamada AWS. Onde a afirmação é derivada do código, e não de um teste, o texto diz isso |
 | Estado | PROPOSTO para revisão do Codex no SHA exato. Não altera contrato, regra, aceite nem roadmap, e não despacha trabalho |
 | Gate | único, como no [roadmap](roadmap-v2.md): lacuna de prova ou melhoria editorial não reabre aceite técnico |
+| Correção | 2026-11-02, sobre `4060e7a5d7d689c7c98d848b60801c7f1374d693`: só o F1 do [REVIEW_RESULT do Codex](https://github.com/alric-corp/alric-containers-image-base-v2/issues/59#issuecomment-6564933405). O recorte só de testes da D-KI42-2 passa a valer só para a opção A, e a opção B ganha o recorte R-2B (§6). Mudam só as linhas da D-KI42-2 no §1, no §3.2, no §4, no §5 e no §6, e a lista de recortes do §7. Para isso, a correção usou uma sondagem e um protótipo descartável de B, fora do repositório (§6); o resto do método e do documento não muda. A D-KI42-2 continua aberta, e o runtime não muda |
 
 ## 1. Resultado
 
 | Item | Classificação (critério 1) | Comportamento atual | Próxima ação | Quem decide |
 | --- | --- | --- | --- | --- |
 | B-OPEN-1 | **decisão necessária** | o caminho existe no código como consequência da regra genérica do `resume`; a sondagem não está aprovada | o owner escolhe entre aprovar o caminho (e então um teste normativo) e restringi-lo (e então emenda de contrato) | owner, [D-KI42-1](#5-decisões-do-owner) |
-| B-OPEN-2 | **decisão necessária**, só diagnóstica | `INDETERMINATE`, sem escrita, com o veredito mantido e parada dos reparos | confirmar ou inverter a precedência; teste de caracterização depois | owner, D-KI42-2 |
+| B-OPEN-2 | **decisão necessária**, só diagnóstica | `INDETERMINATE`, sem escrita, com o veredito mantido e parada dos reparos | confirmar ou inverter a precedência; depois, R-2A, só de testes, com a opção A, ou R-2B, com emenda da G2 §4.4, mudança em `usecases.py` e testes, com a opção B (§6) | owner, D-KI42-2 |
 | B-OPEN-3 | **decisão necessária**; o lado da CLI já está na CO-07 (CL-09 §8.5) | o `TypeError` propaga, e o relatório da tentativa se perde; os efeitos duráveis ficam e a reconciliação os encontra | decidir se o caso de uso preserva o relatório parcial diante de um defeito | owner, D-KI42-3 |
 | B-OPEN-4 | **decisão necessária** (D5 do G2 §8), sem efeito operacional hoje | `CONFLICT` ou `PROMOTED_UNVERIFIED`, ambos testados, sem escrita e com o mesmo código de saída | manter a D5 pendente, com gatilho explícito | owner, D5 do G2 |
 | B-OPEN-5 | **incorporação a entrega identificada**: KI-25 (#40) | `aggregate_ready` só calculado, com os recibos da própria chamada, nunca persistido | pergunta Q-KI42-5 para a tabela G3 da KI-25 | KI-25 e as decisões dela |
@@ -88,7 +89,7 @@ O contrato não ordena `CONFLICT` por divergência e `INDETERMINATE` por erro nu
 
 **Lacuna.** Só diagnóstica: rótulo e parada. Com a ordem atual, a invocação para os reparos das unidades seguintes. Se a comparação viesse antes, a unidade terminaria em `CONFLICT` sem chegar à leitura do stable, e a invocação não pararia por ela. A invocação seguinte, com o stable legível, já mostra `CONFLICT`.
 
-**Classificação: decisão necessária** (D-KI42-2). Depois dela, um teste de caracterização (R-2).
+**Classificação: decisão necessária** (D-KI42-2). Depois dela, o recorte depende da opção (§6): com A, só um teste de caracterização (R-2A); com B, a emenda da G2 §4.4, a mudança em `usecases.py` e os testes (R-2B).
 
 ### 3.3 B-OPEN-3 — perda do relatório depois de uma porta que viola o tipo
 
@@ -196,7 +197,7 @@ O contrato não ordena `CONFLICT` por divergência e `INDETERMINATE` por erro nu
 | Observação | Contrato | Evidência existente | Lacuna | Próxima ação |
 | --- | --- | --- | --- | --- |
 | B-OPEN-1 | CO-02 crit. 3; CL-05A §3, §5.3 e §9; G2 §9 | teste da regra genérica (`test_rules.py:219`); testes das recusas (`test_i1_regression_boundaries.py:153`, `:202`, `:211`, `:221`); sondagem não versionada | o contrato não decide o caso com recibo `PROMOTED` anterior | D-KI42-1; depois R-1 ou emenda |
-| B-OPEN-2 | G2 §4.4 (precedência) e §5.1 (parada) | `test_g2_evidence.py:503` e `:561`, separados | ordem entre `CONFLICT` por divergência e `INDETERMINATE` por erro no stable | D-KI42-2; depois R-2 |
+| B-OPEN-2 | G2 §4.4 (precedência) e §5.1 (parada) | `test_g2_evidence.py:503` e `:561`, separados | ordem entre `CONFLICT` por divergência e `INDETERMINATE` por erro no stable | D-KI42-2; depois R-2A ou R-2B |
 | B-OPEN-3 | CL-05A §5.2 (só erros de porta); G2 §8.1 item 6; CO-02 §9, item 5 (`TypeError`); CL-09 §8.5 e §16 | propagação testada na reconciliação (`test_g2_evidence.py:272`); na execução, só derivada do código | relatório parcial diante de defeito; linha na matriz §5.2 | D-KI42-3; depois R-3 |
 | B-OPEN-4 | G2 §8, D5 pendente; G2 §5.1, item A | `test_g2_evidence.py:321` | a própria D5 | D5 com gatilho (O-4 na M4-01; KI-25, KI-29) |
 | B-OPEN-5 | CL-05A §6 (G3); CO-02, correção B | `test_rules.py:1005`, `:1020`; `test_usecases.py:565` | procedência no agregado persistido | Q-KI42-5 na KI-25 (#40) |
@@ -218,7 +219,7 @@ Cada decisão tem opções e uma recomendação do analista. A escolha é do own
 
 **D-KI42-2 (B-OPEN-2). Com recibo divergente da release e erro na leitura do stable, qual classe prevalece?**
 - **A. Confirmar a ordem atual:** `INDETERMINATE`, com parada dos reparos.
-- **B. Comparação primeiro:** `CONFLICT`, sem ler o stable e sem parada. Exige mudança em `usecases.py` e uma frase na G2 §4.4.
+- **B. Comparação primeiro:** `CONFLICT`, sem ler o stable e sem parada. Exige mudança em `usecases.py` e uma frase na G2 §4.4. O recorte desta opção é o R-2B (§6), não um teste só.
 - **Recomendação: A.** É a ordem mais conservadora para as outras unidades da invocação. O erro de leitura nunca vira conclusão, e a invocação seguinte com o stable legível já mostra `CONFLICT`.
 
 **D-KI42-3 (B-OPEN-3). Diante de um defeito (porta que viola o tipo), o caso de uso preserva o relatório parcial?**
@@ -235,16 +236,32 @@ Só o que falta de fato. Cada recorte depende da decisão indicada e não é pr�
 | Recorte | Condição | Conteúdo | Arquivos prováveis | Responsável pela regra C1 |
 | --- | --- | --- | --- | --- |
 | R-1 | D-KI42-1 = A | teste normativo do `resume` depois de `PROMOTED` incompleto, com as consequências da opção A e a atualização da docstring, que hoje diz não aprovar esse caminho | `tests/unit/lifecycle/test_i1_regression_boundaries.py`, ou arquivo novo em `tests/unit/lifecycle/` | implementador designado pelo Conductor; revisão do Codex |
-| R-2 | D-KI42-2 decidida | um teste de caracterização: recibo divergente com erro no stable, em `inspect` e em `repair`, inclusive a parada | `tests/unit/lifecycle/test_g2_evidence.py` | junto com R-1 ou com a próxima entrega de testes do lifecycle; sem recorte próprio |
+| R-2A | D-KI42-2 = A | um teste de caracterização da ordem atual: recibo divergente com erro no stable dá `INDETERMINATE`, em `inspect` e em `repair`, inclusive a parada, sem mudança de runtime | `tests/unit/lifecycle/test_g2_evidence.py` | junto com R-1 ou com a próxima entrega de testes do lifecycle; sem recorte próprio |
+| R-2B | D-KI42-2 = B | nesta ordem: (1) a emenda da G2 §4.4, com a comparação recibo × release de um `PROMOTED` antes da leitura do stable; (2) a mudança em `usecases.py`, em `_Reconciliation.unit`, antes da leitura do stable (`usecases.py:982-984`); (3) os testes: `CONFLICT` sem ler o stable e sem parada, com os reparos seguintes da invocação mantidos, em `inspect` e em `repair`. Não é um recorte só de testes | `docs/engineering/contrato-evidencias-g2.md`; `src/distroless_factory/lifecycle/usecases.py`; `tests/unit/lifecycle/test_g2_evidence.py` | autor do contrato G2, depois implementador designado pelo Conductor; revisão do Codex |
 | R-3 | D-KI42-3 decidida | A: linha na matriz da CL-05A §5.2 e teste de caracterização da propagação na execução. B: mudança no caso de uso e emendas da CL-05A §5.2 e da CL-09 §8.5 | A: CL-05A e `tests/unit/lifecycle/`. B: também `src/distroless_factory/lifecycle/usecases.py` e a CL-09 | A: sincronização documental e testes. B: autor de contrato, depois implementador |
 
-**Próximo recorte revisável:** R-1 com R-2, numa só entrega de testes, sem mudança de runtime, depois de D-KI42-1 = A e de D-KI42-2. Se D-KI42-1 for B, o próximo recorte é a emenda de contrato, antes de qualquer código.
+**Próximo recorte revisável.** Depende das duas decisões. Só a opção A da D-KI42-2 admite um recorte só de testes:
+
+| D-KI42-1 | D-KI42-2 | Próximo recorte |
+| --- | --- | --- |
+| A | A | R-1 com R-2A, numa só entrega de testes, sem mudança de runtime |
+| A | B | R-1 sozinho, só de testes, sem mudança de runtime; o R-2B vem em entrega própria, com a emenda antes do código |
+| A | ainda aberta | R-1 sozinho; o R-2 espera a D-KI42-2 |
+| B | qualquer | a emenda de contrato da D-KI42-1, antes de qualquer código; depois, o R-2A ou o R-2B, pela D-KI42-2 |
+| C ou ainda aberta | A | o R-2A sozinho, na próxima entrega de testes do lifecycle |
+| C ou ainda aberta | B | o R-2B |
+| C ou ainda aberta | ainda aberta | nenhum |
+
+**Por que a opção B não cabe num recorte só de testes** (sondagem desta correção, fora do repositório, não versionada). O arranjo tem `go1-26` com recibo `PROMOTED` divergente da release e erro na leitura do stable, e `python3-14` com recibo `FAILED` cujos holds sumiram. Ele foi rodado sobre `git archive` de `4060e7a`, no CPython 3.12.13 e no 3.15.0, com resultados iguais:
+- no código atual, `go1-26` dá `INDETERMINATE` depois de ler o stable, e o `repair` não refaz o hold de `python3-14`, por causa da parada. Um teste que exija o comportamento B falha nesse código;
+- num protótipo descartável de B, `go1-26` dá `CONFLICT` sem ler o stable, e o `repair` grava o hold de `python3-14`;
+- a suíte da base passa nos 632 testes com e sem o protótipo. Nenhum teste existente fixa essa ordem: com o protótipo, nenhum precisou mudar, e o R-2B acrescenta os seus testes.
 
 ## 7. Impactos e limites
 
 - Nenhum contrato, regra, teste, aceite ou roadmap muda com esta entrega. As linhas do backlog continuam abertas até o owner registrar as decisões. Atualizar o roadmap fica para o integrador, depois da integração da etapa 3, para não conflitar com a reescrita do roadmap na linha AWS.
 - Não impõe teto de páginas, não autoriza resume depois de `FAILED` (P1 continua no baseline) e não refaz a revisão aceita dos adapters.
-- Gate único: nenhuma classificação reabre aceite técnico (I1, G2.1, G2.2A, G2.2B, CL-06, KI-04). R-1 a R-3 seriam entregas novas, cada uma com revisão própria.
+- Gate único: nenhuma classificação reabre aceite técnico (I1, G2.1, G2.2A, G2.2B, CL-06, KI-04). R-1, R-2A, R-2B e R-3 seriam entregas novas, cada uma com revisão própria.
 - Não substitui a KI-25 nem a KI-08: entrega a elas uma pergunta (Q-KI42-5) e a confirmação de que o cenário H-07 já é o destino do B-CL06-1.
 - A leitura é estática. Os comportamentos marcados como "derivado do código" não foram executados, e os testes citados não foram rodados nesta entrega. Os números de linha valem para `c9111d9` e, nas fontes da linha AWS, para `721b892`.
 - A atribuição desta entrega ao Claude Code veio de instrução direta do owner, não de um `IMPLEMENTATION_REQUEST` no Issue. A regra C1 (Kiro implementa, Codex revisa) não foi alterada por esta entrega.
