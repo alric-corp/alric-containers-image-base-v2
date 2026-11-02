@@ -74,6 +74,8 @@ Uma citação tem a forma `{ALIAS:linhas}`. O alias aponta para um arquivo no ob
 | `ECRM` | `V2@66c57a7:docs/engineering/modelo-referencia-ecr-premissas.md` |
 | `S3M` | `V2@66c57a7:docs/engineering/modelo-referencia-s3-premissas.md` |
 | `CL10` | `V2@66c57a7:docs/engineering/contrato-ambiente-aws-cl-10.md` |
+| `CL07` | `V2@66c57a7:docs/engineering/contrato-adapters-s3-cl-07.md` |
+| `CL13` | `V2@66c57a7:docs/engineering/contrato-registry-ecr-cl-13.md` |
 | `G2` | `V2@66c57a7:docs/engineering/contrato-evidencias-g2.md` |
 | `TUC` | `V2@66c57a7:tests/unit/lifecycle/test_usecases_contract.py` |
 
@@ -196,7 +198,7 @@ Um cenário pode estar em mais de um arquivo; por isso esses números não se so
 | `LC-32` | Persistent ambiguous readback keeps every member held | I1, ExecutePromotion em DEV | coberto: `test_dev_isolation_acceptance.py`, `test_rules.py`, `test_usecases.py`; KI-06 integrada (`f4cb616`); CO-02 integrada (`ac55cc4`); I1 aprovado tecnicamente no escopo local simulado (`aba2095`) | `OFF`, `ECR` | CO-02, CL-05B, KI-06; KI-10, KI-11 | o read-back indeterminado vem de fake; as respostas reais de throttling e de erro do ECR não foram observadas |
 | `LC-33` | Abrupt interruption after one member leaves holds and no pass | I1, ReconcileOperation | coberto: `test_rules.py`, `test_usecases.py`; CO-02 integrada (`ac55cc4`); I1 aprovado tecnicamente no escopo local simulado (`aba2095`) | `OFF`, `S3` | CO-02, CL-05B, G2; KI-08 | a interrupção é simulada; uma interrupção real do runner não foi exercida |
 | `LC-34` | Metadata failure after the tag writes re holds the pair | I1, ExecutePromotion em DEV | coberto: `test_dev_isolation_acceptance.py`, `test_rules.py`, `test_usecases.py`; KI-06 integrada (`f4cb616`); CO-02 integrada (`ac55cc4`); I1 aprovado tecnicamente no escopo local simulado (`aba2095`) | `OFF`, `S3` | CO-02, CL-05B, KI-06; KI-08 | a perda da resposta do evento está provada sobre o modelo S3; a resposta perdida real e o 403 real no `GetObject` de confirmação não foram observados |
-| `LC-35` | Readback failures are never treated as no stable | I1, ExecutePromotion em DEV | coberto: `test_dev_isolation_acceptance.py`, `test_rules.py`, `test_usecases.py`; KI-06 integrada (`f4cb616`); CO-02 integrada (`ac55cc4`); I1 aprovado tecnicamente no escopo local simulado (`aba2095`) | `OFF`, `ECR` | CO-02, CL-05B, KI-06; KI-10, KI-11 | as formas de falha do read-back vêm de fake e do modelo; `ImageNotFoundException`, `RepositoryNotFoundException`, 403 e throttling reais não foram observados |
+| `LC-35` | Readback failures are never treated as no stable | I1, ExecutePromotion em DEV | coberto: `test_dev_isolation_acceptance.py`, `test_rules.py`, `test_usecases.py`; KI-06 integrada (`f4cb616`); CO-02 integrada (`ac55cc4`); I1 aprovado tecnicamente no escopo local simulado (`aba2095`) | `OFF`, `ECR` | CO-02, CL-05B, KI-06; KI-10, KI-11 | a ausência confirmada e as falhas do read-back vêm de fake e do modelo, e não há adapter ECR (CO-08); nenhuma resposta real foi observada: nem `ImageNotFoundException`, que é ausência, nem `RepositoryNotFoundException`, 403, throttling e resposta ilegível, que não são |
 | `LC-36` | Interruption between manifest and writes completes exactly once | adiado, execução HOM | sem prova | `HOM`, `ECR` | KI-25, M2-06, M3-13 | não há caso de uso HOM nem teste com o ID |
 | `LC-37` | Receipt bound to other content is not a recovery target | adiado, PlanRecovery | parcial: `test_rules.py`; CO-02 integrada (`ac55cc4`) | `REC` | CO-02; KI-28, M2-07 | só a regra tem teste; o `PlanRecovery` não existe |
 | `LC-38` | Expired bytes invalid trust or new vulnerability block recovery | adiado, PlanRecovery | sem prova | `REC`, `VER` | KI-28, M2-07; M1-07 | não há teste com o ID; o recovery e o verificador real não existem, e a vulnerabilidade nova depende da DEC-23 |
@@ -365,7 +367,7 @@ Valem para toda prova no ambiente real. Cada uma aplica uma lição do owner.
    - nos cenários de corrida e de interrupção (`LC-33`, `LC-36`, `A2-10`, `A2-19`), o registro mostra a intercalação, inclusive com escritas legítimas da própria operação.
 6. **Cobertura** (lição 7):
    - cada cenário diz em que destino roda: S3 ou ECR, DEV, HOM ou recovery;
-   - os cenários de ausência (`LC-20`, `LC-35`) cobrem todas as formas contratadas: ausência confirmada, `AccessDenied`, `RecordConflict` e `RecordIntegrityError`, e `Indeterminate` {CL05:25};
+   - os cenários de ausência (`LC-20`, `LC-35`) cobrem todas as formas contratadas {CL05:25}, e cada forma conserva a sua classe. Só a forma contratada de ausência produz ausência: o 404 `NoSuchKey` no S3 {CL07:109} e o `StorageError(400, ImageNotFoundException)` no ECR {CL13:379}. `AccessDenied`, `RecordConflict`, `RecordIntegrityError` e `Indeterminate` nunca viram ausência. Um critério de encerramento recusa tanto "todo erro é ausência" quanto "nenhuma resposta pode ser ausência";
    - no S3, o 404 depende da permissão de listagem {S3M:40};
    - no ECR, os erros do modelo vão de E-01 a E-04 ({ECRM:206}).
 7. **Vínculo de ambiente** (lição 8). Toda leitura e toda escrita dizem a conta, a região e o recurso. A sessão começa pela conferência de identidade, e uma conta ou um ARN divergente encerra a sessão sem outra chamada {CL10:1293}. Um resultado de um ambiente nunca fecha cenário de outro.
@@ -411,7 +413,7 @@ Valem para toda prova no ambiente real. Cada uma aplica uma lição do owner.
 | `LC-32` | E0, E2 | E0 e, no E2, a resposta indeterminada real do read-back mantém o hold de todos os membros |
 | `LC-33` | E0, E1 | E0 e, no E1, a reconciliação sobre os registros reais deixa holds e nenhum resultado de sucesso |
 | `LC-34` | E0, E1 | E0 e, no E1, o KI-08 classifica como conforme a escrita condicional do evento e a releitura depois de resposta perdida |
-| `LC-35` | E0, E2 | E0 e, no E2, cada forma contratada de ausência e de erro do read-back real é classificada, e nenhuma vira "sem stable" |
+| `LC-35` | E0, E2 | E0 e, no E2, pelo adapter da CO-08 no KI-10, cada resposta real do read-back fica na sua classe da CL-13: só `StorageError(400, ImageNotFoundException)` produz `StableObservation(..., None)` {CL13:379}; `RepositoryNotFoundException` e throttling são `Indeterminate`, 401 e 403 são `AccessDenied` {CL13:391} {CL13:405-406}, e a resposta que reprova as conferências tem a classe que a CL-13 dá a ela {CL13:356-371}. Controle positivo: a ausência confirmada. Controles negativos: repositório ausente, acesso negado, throttling e resposta ilegível. Na confirmação da promoção, a ausência não produz `PROMOTED` (`A2-07`). As premissas da ausência confirmada seguem pendentes de validação hospedada {CL13:380-386} |
 | `LC-36` | E6 | E6: teste com o ID e, na R3, a interrupção entre manifesto e escritas completa uma única vez, com início e fim registrados |
 | `LC-37` | E7 | E7: teste com o ID no caso de uso de recovery e execução controlada (R4) |
 | `LC-38` | E7 | E7: teste com o ID e, na R4, bytes expirados, trust inválido ou vulnerabilidade nova bloqueiam o recovery real |
@@ -431,7 +433,7 @@ Valem para toda prova no ambiente real. Cada uma aplica uma lição do owner.
 | `A2-02` | E0 | E0: o teste citado continua verde, sem skip, no SHA de integração, com a rastreabilidade conferida |
 | `A2-03` | D | D: decisão D-KI36-1 do owner e emenda do catálogo pelo integrador; se recusada, contrato e teste próprios |
 | `A2-04` | D | D: decisão D-KI36-1 do owner e emenda do catálogo pelo integrador; se recusada, contrato e teste próprios |
-| `A2-05` | E0, E1 | E0 e, no E1, o KI-08 observa a recusa do `PutObject` sem condição e a escrita condicional aceita |
+| `A2-05` | E0, E1 | E0: a falha ou a indeterminação do segundo hold termina a tentativa na fase `HOLDS`, sem escrita no ECR e sem recibo de sucesso, com o primeiro hold confirmado preservado; a recusa sem efeito (`AccessDenied`, `write_accepted=False`) e o resultado indeterminado antes e depois do efeito ficam distintos, e o hold não confirmado nunca é dado como ausente; o controle com os dois holds confirmados segue para o ECR. E1: na janela e no escopo do KI-08 {CL10:664}, o `put` sem condição do estado e a releitura dele, com a classificação da recusa e da resposta perdida desse `put` {CL07:122-130}. O `If-None-Match` vale só para recibos e evidências {CL07:62} {CL10:302-310} e não fecha a A2-05 |
 | `A2-06` | E0, E2 | E0 e, no E2, o KI-10 classifica a falha observada depois de uma escrita aceita, com os holds mantidos |
 | `A2-07` | E0, E2 | E0 e, no E2, a falha real do read-back nunca produz `PROMOTED` |
 | `A2-08` | E0, E1 | E0 e, no E1, o KI-08 classifica como conforme o `create` condicional com resposta perdida antes e depois do efeito |
@@ -504,6 +506,7 @@ O catálogo e o `catalog.json` têm só o integrador como escritor. Nada abaixo 
   - `matriz_dados.py`, que lê o catálogo e os testes da base, junta a classificação de cada cenário e gera as duas tabelas por cenário deste documento;
   - a lista completa dos testes que reivindicam cada cenário, por método;
   - o verificador deste documento, as contraprovas e os logs da execução de controle.
+- **Pacote da correção do F1 e do F2:** `_out/claude/ki36-correcao-f1-f2/`, fora do repositório, sobre o parecer do Codex de 2026-11-02. Ele contém as reproduções offline dos dois achados e dos critérios corrigidos, o verificador, as contraprovas e os handoffs.
 - **O que não houve:**
   - nenhuma chamada AWS, nenhuma execução hospedada e nenhuma escrita remota além da publicação dos handoffs no #51;
   - nenhuma mudança no catálogo, em contratos, no quadro, em `src/` ou em `tests/`.
