@@ -5,10 +5,11 @@
 | Data | 2026-11-02 |
 | Tarefa | KI-33, [Issue #48](https://github.com/alric-corp/alric-containers-image-base-v2/issues/48), `LOCAL:OPS-SAUDE-DEFINICAO`; entrada da [KI-34](https://github.com/alric-corp/alric-containers-image-base-v2/issues/49) |
 | Pedido | [`IMPLEMENTATION_REQUEST`](https://github.com/alric-corp/alric-containers-image-base-v2/issues/48#issuecomment-6570821646) do Kiro Conductor, de 2026-11-02T06:38:55Z; SHA-256 do corpo `7c3b8a80bd45d4a769e9c6a2ca94203a2196f2ce6ca9a9d51ee49df98a31ab83` |
+| Correção | [`IMPLEMENTATION_REQUEST`](https://github.com/alric-corp/alric-containers-image-base-v2/issues/48#issuecomment-6584656595) da correção, de 2026-11-02T18:11:34Z; SHA-256 do corpo `0c09b757f5b6f13b1be95cb34c79c63936a8954b2cde9e3566929d3dcf8baaef`. Corrige o F1 e o F2 do [`REVIEW_RESULT`](https://github.com/alric-corp/alric-containers-image-base-v2/issues/48#issuecomment-6581967509) do Codex sobre `1439f8f7fc56d9dc8670ff14cb1e004ae5378101`: o SL-01 passa a ser a idade desde o fim do soak (§5.2, §8, D-KI33-3, D-KI33-7, N-01); os sinais compostos só dão FALHA sob observação coerente (§6, §5.2, §10, D-KI33-6); e os cenários H-4, H-5, I-4, I-5 e I-6 (§7) |
 | Estado | **PROPOSTA documental e offline.** Nenhum monitor, alarme, canal, workflow, limiar ou SLA foi criado. Nada aqui está implementado, configurado ou validado na AWS ou no GitHub Actions |
 | Base | `8ed37a731d9bf4257699c621891573ee7b99d45c` (`develop` local, aceite técnico do owner; não está no remoto) |
 | Autor | Claude Code. Revisão independente: Codex. Aceite: owner, depois do PASS |
-| Arquivo | só este, novo |
+| Arquivo | só este: criado em `1439f8f`, alterado só pela correção |
 
 ## 1. Objetivo e limites
 
@@ -54,6 +55,7 @@ Cada afirmação normativa leva uma marca:
 | `UC` | `8ed37a731d9bf4257699c621891573ee7b99d45c:src/distroless_factory/lifecycle/usecases.py` | código na base |
 | `ST` | `8ed37a731d9bf4257699c621891573ee7b99d45c:src/distroless_factory/adapters/s3_states.py` | código na base |
 | `RC` | `8ed37a731d9bf4257699c621891573ee7b99d45c:src/distroless_factory/adapters/s3_receipts.py` | código na base |
+| `PO` | `8ed37a731d9bf4257699c621891573ee7b99d45c:src/distroless_factory/lifecycle/ports.py` | código na base |
 | `V1H` | `alric-corp/alric-containers-image-base@87e59b4f2b5a5a55fa3d23da1cfcd76ab516ee0f:policies/operations/health.json` | V1 aposentada; só referência de lição |
 | `V1A` | `alric-corp/alric-containers-image-base@87e59b4f2b5a5a55fa3d23da1cfcd76ab516ee0f:policies/operations/alerting.json` | idem |
 | `V1O` | `alric-corp/alric-containers-image-base@87e59b4f2b5a5a55fa3d23da1cfcd76ab516ee0f:scripts/pipeline/operations/operational_health.py` | idem |
@@ -194,15 +196,15 @@ Três limites declarados:
 | SA-05 | Job cancelado ou com tempo esgotado | `conclusion` do run e dos jobs (D01, D02) | `cancelled` ou `timed_out` num workflow de escrita | alta | operador da janela; nome `⟨D-KI33-1⟩` | antes da próxima escrita no destino | holds e efeitos desconhecidos {CL09:868}: `inspect` com o `op_id` do run |
 | SH-01 | Hold aberto sem invocação em curso | `reconcile --mode inspect` por descoberta {UC:818-819}, cruzado com o status do run do `op_id` (D01) | classe `INCOMPLETE`, `PROMOTED_INCOMPLETE`, `PROMOTED_UNVERIFIED` ou `FAILED` {CL05:186-190} e o run do `op_id` não está `in_progress` | alta | operador da janela; nome `⟨D-KI33-1⟩` | antes da próxima escrita no destino | seguir a classe: `repair` só em janela; `INCOMPLETE` só por operação nova ou recovery {CL05:189} |
 | SH-02 | Hold sem operação | inspect | classe `V1_HOLD` {CL05:193} | crítica | owner | imediato: parar escritas | a V2 não adota nada da V1 (DEC-36 {LEV:22}), então um hold sem `operation` não tem origem legítima; investigar o escritor |
-| SH-03 | Conflito de registros | inspect; `RecordIntegrityError` em qualquer leitura | classe `CONFLICT` {CL05:192} | crítica | owner | imediato: parar escritas | parar; nenhum reparo |
+| SH-03 | Conflito de registros | inspect; `RecordIntegrityError` em qualquer leitura | classe `CONFLICT` {CL05:192} | crítica; a classe `CONFLICT` só sob observação coerente, e fora dela é INCONCLUSIVO até a confirmação (§6) | owner | imediato: parar escritas; com `CONFLICT` fora da observação coerente, até a confirmação coerente | parar; nenhum reparo |
 | SH-04 | Leitura de saúde inconclusiva | qualquer leitura do §4.2 | INDISPONÍVEL ou INDETERMINADO | média; alta se repetido além de `⟨D-KI33-3⟩` (R-6) | dono da fonte que não concluiu; nome `⟨D-KI33-1⟩` | `⟨D-KI33-3⟩` | repetir; com INDISPONÍVEL, conferir identidade e permissão (D-KI33-5) |
-| SH-05 | Regressão do estado | estado e histórico de recibos da unidade | estado sem hold cuja `current` precede a release do recibo `PROMOTED` mais novo da unidade | crítica | owner | imediato: parar escritas | escritor estranho provável (G1); `inspect --operation` da operação do recibo; nenhum reparo sem decisão |
-| SC-01 | `stable` diverge do estado | estado e `read_stable` do artefato; `STABLE_DIVERGED` no plano {RU:137-138} | estado sem hold e `digest` diferente do `stable` lido | crítica | owner | imediato: parar escritas | o `stable` mudou fora da fábrica; a V2 bloqueia, não adota {CL13:387} |
-| SC-02 | Estado ausente contraditório | estado, `stable` e recibos | estado AUSENTE com `stable` presente ou recibo `PROMOTED` da unidade | crítica | owner | imediato: parar escritas | possível exclusão {CL07:114}; listar as versões da chave numa leitura autorizada |
+| SH-05 | Regressão do estado | estado e histórico de recibos da unidade, numa observação coerente (§6) | estado sem hold cuja `current` precede a release do recibo `PROMOTED` mais novo da unidade | crítica sob observação coerente; fora dela, INCONCLUSIVO até a confirmação (§6) | owner | imediato sob observação coerente: parar escritas; fora dela, até a confirmação coerente | sob observação coerente: escritor estranho provável (G1); `inspect --operation` da operação do recibo; nenhum reparo sem decisão. Fora dela: confirmar antes de concluir (I-5) |
+| SC-01 | `stable` diverge do estado | estado e `read_stable` do artefato, numa observação coerente (§6); `STABLE_DIVERGED` no plano {RU:137-138} | estado sem hold e `digest` diferente do `stable` lido | crítica sob observação coerente; fora dela, INCONCLUSIVO até a confirmação (§6) | owner | imediato sob observação coerente: parar escritas; fora dela, até a confirmação coerente | sob observação coerente: um escritor fora da serialização mudou o estado ou o `stable`; a V2 bloqueia, não adota {CL13:387}. Fora dela: confirmar com uma leitura coerente antes de concluir; uma promoção legítima entre as duas leituras dá a mesma divergência (I-4, I-6) |
+| SC-02 | Estado ausente contraditório | estado, `stable` e recibos, numa observação coerente (§6) | estado AUSENTE com `stable` presente ou recibo `PROMOTED` da unidade | crítica sob observação coerente; fora dela, INCONCLUSIVO até a confirmação (§6) | owner | imediato sob observação coerente: parar escritas; fora dela, até a confirmação coerente | possível exclusão {CL07:114}; listar as versões da chave numa leitura autorizada |
 | SC-03 | `stable` arquivado | `read_stable` | `imageStatus` `ARCHIVED` ou `ACTIVATING` {CL13:370} | crítica | owner | imediato | `RecordIntegrityError`: a V2 exclui arquivamento (P-ARC) {CL13:399-400} |
 | SC-04 | Cobertura do catálogo | catálogo de 16 artefatos e política do ambiente | cada artefato classificado como coerente, em hold, ausente esperado ou com sinal; nenhum sem classe | informativa | dono do contrato de saúde; nome `⟨D-KI33-1⟩` | a cada leitura | um artefato sem classe é defeito da leitura, não do destino |
-| SL-01 | Release elegível não promovida | plano `EXECUTABLE`; desde quando, por `Approval.approved_at` mais o soak da política | `agora - (approved_at + soak) > ⟨D-KI33-3⟩` | média | operador da janela; nome `⟨D-KI33-1⟩` | `⟨D-KI33-3⟩` | abrir a janela de promoção ou registrar por que não; o relatório da CLI não traz o "desde quando" (N-01, D-KI33-7) |
-| SL-02 | Plano bloqueado por fato, não por decisão | `plan.status` `BLOCKED` e os motivos da release mais nova {CL09:756} | motivo `STABLE_DIVERGED`, `WATERMARK_AHEAD` ou `PRODUCER_ORDER_UNDEFINED`; ou `AMBIGUOUS` | alta; crítica com `STABLE_DIVERGED` | owner | antes da próxima janela | seguir SC-01 ou SH-05; `AMBIGUOUS` não se desempata {CL05:80} |
+| SL-01 | Release elegível não promovida, pela idade desde o fim do soak | plano `EXECUTABLE`; o fim do soak, `Approval.approved_at` mais o soak da política, pelas portas ou pelo relatório (D-KI33-7) | plano `EXECUTABLE` e `agora - (approved_at + soak) > ⟨D-KI33-3⟩` | média | operador da janela; nome `⟨D-KI33-1⟩` | `⟨D-KI33-3⟩` | conferir por que a release não foi promovida: um impedimento retirado há pouco, como a quarentena do H-4, ou a janela não aberta; registrar o motivo. A idade não é a espera elegível (§8), e o relatório da CLI não traz nem o fim do soak (N-01, D-KI33-7) |
+| SL-02 | Plano bloqueado por fato, não por decisão | `plan.status` `BLOCKED` e os motivos da release mais nova {CL09:756} | motivo `STABLE_DIVERGED`, `WATERMARK_AHEAD` ou `PRODUCER_ORDER_UNDEFINED`; ou `AMBIGUOUS` | alta; crítica com `STABLE_DIVERGED` sob observação coerente, que fora dela é INCONCLUSIVO até a confirmação (§6) | owner | antes da próxima janela | seguir SC-01 ou SH-05; `AMBIGUOUS` não se desempata {CL05:80} |
 | SL-03 | Estado conhecido por decisão | plano `DISABLED`; motivos `POLICY_DISABLED`, `APPROVAL_MISSING`, `QUARANTINED`, `OUTSIDE_POLICY_SCOPE` | o motivo é decisão registrada | informativa | dono da decisão; nome `⟨D-KI33-1⟩` | nenhum por data (R-4, R-5) | só visível; `DISABLED` sai com 1 de propósito {CL09:621} |
 | SL-04 | Recusa ou falha local de unidade | relatório do `promote` (`execution.units[].outcome`) {CL09:757} | `REFUSED` ou `FAILED` numa unidade | média | dono da unidade; nome `⟨D-KI33-1⟩` | `⟨D-KI33-3⟩` | ler o gate; consumir o estado de suporte da KI-18 e o resultado da KI-17, se adotados (§11.3) |
 | SM-01 | Leitura de saúde ausente | registro das leituras de saúde, fora do próprio job (D-KI33-8) | nenhuma leitura de saúde concluída em `⟨D-KI33-3⟩` | alta | dono do contrato de saúde; nome `⟨D-KI33-1⟩` | `⟨D-KI33-3⟩` | o job não detecta a própria ausência; quem observa é a `⟨D-KI33-8⟩` |
@@ -225,6 +227,25 @@ Fora da tabela, de propósito:
 
 Uma falha conhecida prevalece sobre uma leitura incompleta, mas o relatório lista as duas. CONHECIDO (SL-03) e "não aplicável" (SD-01 a SD-03 sem insumo) não mudam o resultado e continuam visíveis.
 
+**Observação coerente.** [PROP] Alguns sinais comparam leituras de objetos diferentes. São os **sinais compostos**:
+- o SH-05, que compara estado e recibos;
+- o SC-01, que compara estado e `stable`;
+- o SC-02, que compara estado, `stable` e recibos;
+- a classe `CONFLICT` do SH-03, que a reconciliação tira de vários registros {CL05:192};
+- o SL-02 com `STABLE_DIVERGED`, que o plano tira da mesma comparação do SC-01 {RU:137-138}.
+
+Essas leituras não são atômicas: são objetos diferentes, no S3 e no ECR. Uma promoção legítima entre duas delas produz uma divergência que nenhum escritor estranho causou (I-4, I-5).
+- **Quando é coerente.** Uma observação é coerente quando todas as leituras de uma comparação rodam dentro da serialização do mesmo destino, sem invocação de escrita entre a primeira e a última {CL09:850-851}.
+  - Com a D-KI33-6 (a), é a leitura no grupo de concurrency do destino.
+  - Com a (c), é a leitura entre duas invocações de uma janela, depois de observado o código de saída da anterior.
+- **Sob observação coerente,** a divergência é FALHA com a severidade da tabela. Nenhuma escrita serializada cai entre as leituras, e uma promoção legítima termina coerente ou deixa hold (I-3). A divergência só pode ter vindo de um escritor fora da serialização, estranho ao G1 (F-3, F-4, F-5).
+- **Fora dela,** a divergência é INCONCLUSIVO, com a severidade do SH-04, até uma confirmação coerente. Isso vale para a D-KI33-6 (b) e para a leitura do I-3.
+  - A confirmação é uma leitura coerente nova. No I-4 e no I-5, ela dá SAUDÁVEL. No I-6, a reescrita externa real continua lá e dá FALHA crítica.
+  - A releitura não é um algoritmo de leitura consistente sob concorrência: ela só vale quando é coerente.
+  - A confirmação coerente mais próxima já é contratada: o GO/NO_GO de toda janela de escrita roda `plan` e `inspect` dentro da serialização, antes da primeira escrita {CL09:856-860}. Uma divergência real aparece ali antes de qualquer escrita.
+- **No SH-01,** o status do run do `op_id` é lido antes do `inspect`. Um hold visto depois de o run aparecer terminado sobrou dele. Na ordem inversa, o run pode terminar entre as duas leituras, e o hold de uma escrita em curso pareceria abandonado.
+- **Mecanismo e limite.** A coerência vem da serialização contratada {CL09:850}, não de um snapshot dos dois serviços. Ela exclui as escritas dos participantes do grupo ou da janela. Uma escrita de quem não participa continua podendo cair entre as leituras, e é justamente o que a FALHA acusa.
+
 A saúde é leitura. [PROP] O leitor de saúde só chama métodos de leitura: `plan` e `reconcile --mode inspect` pela CLI, ou as leituras das portas. Nunca `promote` nem `repair`. A simulação do §7 mede isso: zero chamadas de escrita e zero versões novas no bucket, em todos os cenários. Isso não muda a natureza da credencial que lê (§10).
 
 ## 7. Cenários saudável, de falha e inconclusivo
@@ -236,28 +257,36 @@ A saúde é leitura. [PROP] O leitor de saúde só chama métodos de leitura: `p
 - **Interpretadores:** CPython 3.12.13 e 3.15.0, com saídas idênticas byte a byte.
 - **Limite:** o arranjo não é S3, ECR, CLI nem GitHub Actions. Os códigos de saída são os que a CL-09 §8.2 e §8.4 dão aos resultados dos casos de uso.
 - **A coluna `stable_age`:** é o que um proxy no estilo da V1 diria, com o limiar histórico de 48 h (V-07), só para comparação.
+- **Observação:** as leituras são coerentes, salvo no I-3 a I-6, que leem fora da serialização (§6). No I-4 e no I-5, um único escritor legítimo, o `execute_promotion` real, roda entre duas leituras e termina `CONCLUDED`, com `PROMOTED`. As escritas dele não contam como escritas da leitura.
 
 | Caso | O que acontece | `plan` | `inspect` | Sinais | Resultado | `stable_age` do par Go | Proxy da V1 alertaria |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | H-1 | r100 promovido nas três unidades; leitura 1 h depois | `NOTHING_TO_DO`, 0 | 0 | nenhum | SAUDÁVEL | 1 h | não |
 | H-2 | o mesmo, 10 dias depois, sem release nova | `NOTHING_TO_DO`, 0 | 0 | nenhum | SAUDÁVEL | 241 h | **sim: falso alarme** |
-| H-3 | r101 aprovada há 7 h; nenhum `promote` depois | `EXECUTABLE`, 0 | 0 | SL-01 com 7 h, à espera de `⟨D-KI33-3⟩` | SAUDÁVEL até o limiar | 0 h | não |
+| H-3 | r101 aprovada há 7 h; nenhum `promote` depois | `EXECUTABLE`, 0 | 0 | SL-01: 7 h desde o fim do soak, à espera de `⟨D-KI33-3⟩` | SAUDÁVEL até o limiar | 0 h | não |
 | F-1 | scan reprovado só em `python3-13`; Go e `python3-14` promovidos | `EXECUTABLE`, 0 | 0 | SL-04 de `python3-13`, só pelo relatório do `promote` (saída 1) | FALHA local | 0 h | não |
 | F-2 | 403 no estado final de `python3-13`; a tentativa termina | `EXECUTABLE`, 0, com `UNIT_HELD` | 3 | SH-01 (`PROMOTED_INCOMPLETE`) | FALHA | 0 h | não |
-| F-3 | um escritor estranho volta o `stable` de `go1-26` para r99 | `BLOCKED`, 1, `STABLE_DIVERGED` | 0 | SC-01, SL-02 | FALHA | 0 h | **não: falha não vista** |
+| F-3 | um escritor estranho volta o `stable` de `go1-26` para r99; leitura coerente | `BLOCKED`, 1, `STABLE_DIVERGED` | 0 | SC-01, SL-02 | FALHA | 0 h | **não: falha não vista** |
 | F-4 | um escritor estranho regrava estado, watermark e `stable` do par Go em r99 | `EXECUTABLE`, 0 | 0 | SH-05 nos dois membros | FALHA | 0 h | **não: falha não vista** |
 | F-5 | marcador de exclusão no estado de `go1-26` | `BLOCKED`, 1, `STABLE_DIVERGED` | 0 | SC-02, SL-02 | FALHA | 0,5 h | não |
 | I-1 | 503 em todo `GetObject` do estado de `python3-14` | sem plano, 3 | 3 (`INDETERMINATE`) | SH-04 | INCONCLUSIVO | 0 h | não |
 | I-2 | `AccessDenied` em todo `read_stable` de `go1-26-dev` | sem plano, 3 | **0** | SH-04 | INCONCLUSIVO | 0 h | não |
-| I-3 | leitura no meio do `promote`, depois do hold de `python3-13` | `EXECUTABLE`, 0 | 3 (`INCOMPLETE`) | SH-01: em andamento com o status do run; FALHA sem ele | SAUDÁVEL com o status; FALHA sem ele | — | — |
+| I-3 | leitura no meio do `promote`, depois do hold de `python3-13`, fora da serialização; nenhuma comparação diverge | `EXECUTABLE`, 0 | 3 (`INCOMPLETE`) | SH-01: em andamento com o status do run; FALHA sem ele | SAUDÁVEL com o status; FALHA sem ele | — | — |
+| H-4 | r100 aprovada há 240 h e em quarentena até agora; a quarentena sai, e a leitura vem logo depois | `EXECUTABLE`, 0 | 0 | SL-01: 240 h desde o fim do soak; a espera elegível foi de 0 h | SAUDÁVEL até o limiar | 0 h | não |
+| H-5 | controle: a mesma aprovação de 240 h, sem quarentena | `EXECUTABLE`, 0 | 0 | SL-01: 240 h desde o fim do soak, a mesma leitura do H-4; a espera elegível foi de 240 h | SAUDÁVEL até o limiar | 0 h | não |
+| I-4 | o `promote` legítimo de r100 roda entre a leitura do estado e a do `stable` de `go1-26` | `EXECUTABLE`, 0 | 0 | SC-01 a confirmar; SL-01 do plano lido antes da promoção | INCONCLUSIVO; a regra de `1439f8f` dava FALHA crítica; a confirmação coerente dá SAUDÁVEL | 0 h | não |
+| I-5 | o `promote` legítimo de r100 roda entre a leitura do `stable` e a dos recibos de `go1-26` | `EXECUTABLE`, 0 | 0 | SH-05 a confirmar; SL-01 do plano lido antes da promoção | INCONCLUSIVO; a regra de `1439f8f` dava FALHA crítica; a confirmação coerente dá SAUDÁVEL | 0 h | não |
+| I-6 | o mesmo escritor estranho do F-3, lido fora da serialização | `BLOCKED`, 1, `STABLE_DIVERGED` | 0 | SC-01 e SL-02 a confirmar | INCONCLUSIVO; a confirmação coerente dá FALHA crítica, como o F-3 | 0 h | não |
 
 ### 7.2 O que os cenários mostram
 
 1. **Run verde não é saúde.** No F-4, `plan` e `inspect` saem com 0. Só o confronto do estado com o recibo `PROMOTED` mais novo (SH-05) acha a regressão. A descoberta por holds não encontra nada, porque não há hold {UC:818-819}.
 2. **A recusa por gate só existe no relatório.** No F-1, a mesma leitura sem o relatório do `promote` dá SAUDÁVEL, como manda {CL05:286}. A saúde precisa consumir os relatórios das invocações (SA-01, SL-04), não só o destino.
 3. **`inspect` com 0 não prova leitura completa.** No I-2, o `stable` está ilegível e o `inspect` sai com 0, porque a descoberta sem holds não lê o `stable`. Só o plano e a leitura do catálogo acusam a falta.
-4. **Hold aberto precisa do status do run.** O I-3 dá FALHA sem o status do run e "em andamento" com ele. O `op_id` traz o run e o attempt do Actions {CL09:589}, e `GET /actions/runs/{run_id}` devolve o `status` (D01). A leitura do I-3 viola a CL-09 §10.2 de propósito {CL09:850}: por isso a leitura pela CLI entra na serialização do destino (D-KI33-6).
+4. **Hold aberto precisa do status do run.** O I-3 dá FALHA sem o status do run e "em andamento" com ele. O `op_id` traz o run e o attempt do Actions {CL09:589}, e `GET /actions/runs/{run_id}` devolve o `status` (D01). A leitura do I-3 viola a CL-09 §10.2 de propósito {CL09:850}: por isso a leitura pela CLI entra na serialização do destino (D-KI33-6). O status só serve ao SH-01, lido antes do `inspect` (§6), e não torna coerentes as leituras dos sinais compostos. O I-3 lê depois do hold; a leitura que começa antes da escrita e termina depois dela é o I-4 e o I-5.
 5. **Ausência confirmada não é saúde.** No F-5, o 404 do estado apagado é a mesma resposta de um estado nunca gravado {CL07:114}. Só o `stable` presente e o recibo `PROMOTED` o tornam contraditório (SC-02).
+6. **Leitura intercalada não é escritor estranho.** No I-4 e no I-5, há um único escritor, legítimo, e a releitura do estado depois da promoção concorda com o `stable`. Mesmo assim, a regra de `1439f8f` dava FALHA crítica, mandava parar escritas e acusava uma mudança fora da fábrica. Com a regra do §6, a leitura fora da serialização dá INCONCLUSIVO, e a confirmação coerente dá SAUDÁVEL. A reescrita externa real continua acusada: FALHA sob observação coerente no F-3 e, no I-6, na confirmação coerente.
+7. **A idade desde o fim do soak não é espera elegível.** O H-4 e o H-5 dão a mesma leitura, com 240 h desde o fim do soak nas duas. A espera elegível foi de 0 h no H-4 e de 240 h no H-5, e os dados atuais não distinguem as duas histórias (§8).
 
 ### 7.3 Bordas das listagens
 
@@ -286,7 +315,13 @@ O histórico de recibos do adapter S3 deu o mesmo número de recibos com página
 1. **Erra nos dois sentidos.** Com um limiar fixo, ele alarma um destino parado e correto (H-2) e cala diante de um `stable` reescrito há minutos (F-3 a F-5). Na V2, um `stable` antigo é o estado esperado quando nenhuma release nova ficou elegível: o plano diz `NOTHING_TO_DO`.
 2. **O ECR não informa quando a tag mudou.** `imagePushedAt` é o momento em que a imagem foi enviada ao repositório (D10), e o transporte da CL-13 nem o copia da resposta {CL13:104-110}. Se um `PutImage` do mesmo manifesto o atualiza é [ND] (N-02). `lastRecordedPullTime` é renovado só "at least once every 24 hours" (D10).
 3. **A V2 já registra a última promoção.** O `completed_at` do recibo `PROMOTED` diz quando a fábrica confirmou o read-back {MD:379}. O transporte S3 não usa `LastModified` {CL11:304}, então nem a idade do objeto de estado é lida.
-4. **O que importa é o atraso de uma release elegível.** Esse atraso é o SL-01, medido desde que a release ficou elegível, não desde a última escrita. O plano só traz `ready_at` para `WAITING` {RU:146-149}. Para `ELIGIBLE`, o "desde quando" vem da aprovação e do soak, lidos pelas portas, e o relatório não o mostra (N-01, D-KI33-7).
+4. **O que importa é o atraso de uma release elegível, e os dados atuais não o medem.** O SL-01 mede outra coisa: a idade desde o fim do soak, `approved_at + soak`, sob a elegibilidade atual.
+   - **Por que não é a espera elegível.** O soak conta a partir de `approved_at` {MD:145}, e o fim dele só marca a espera mínima {RU:146-149}. Antes do soak, o lifecycle avalia os outros impedimentos: política, produtor, pedido, escopo, aprovação, quarentena, holds, watermark e `stable` {RU:97-138}. A elegibilidade começa quando o último deles cessa, que pode ser bem depois do fim do soak.
+   - **O que a idade é.** Um limite superior da espera elegível: a elegibilidade atual nunca começou antes do fim do soak.
+   - **O contraexemplo.** No H-4, uma release aprovada há 240 h e em quarentena até agora dá a mesma leitura que o controle sem quarentena (H-5): 240 h desde o fim do soak nas duas. A espera elegível foi de 0 h numa e de 240 h na outra. Os dados atuais não distinguem as duas histórias.
+   - **Por que os dados não bastam.** As portas de política devolvem só o conjunto em quarentena e a política vigente, sem data {PO:201-212}. O plano só traz `ready_at` para `WAITING` {RU:146-149}, e o relatório não traz nem o fim do soak (N-01).
+   - **O que mediria a espera.** Observar a elegibilidade ao longo do tempo, como na D-KI33-7 (c), ou um registro datado do fim de cada impedimento, que a base não tem para a quarentena nem para a política.
+   - **Para o limiar.** Com a idade desde o fim do soak, um limiar `⟨D-KI33-3⟩` abaixo de 240 h dispara no H-4, logo depois de um bloqueio deliberado. Isso não é atraso do operador, e a ação do SL-01 manda conferir o motivo antes.
 
 ## 9. Requisição e read-back por fonte
 
@@ -319,10 +354,10 @@ A lição da KI-30 vale aqui: o leitor não escrever é propriedade do código d
 | Alternativa | Credencial | Pode escrever? | O que exige | Sinais que perde |
 | --- | --- | --- | --- | --- |
 | (a) operator no próprio job | a da operator, conferida pelo preflight da CL-09 {CL09:438} | **sim, pelo alcance:** `PutObject` em `v2/DEV/*` e `PutImage` nos `image-base-*` {CL10:516-521}, {CL10:529}. A leitura só não escreve porque o código não chama escrita | a leitura pela CLI é uma invocação contra o destino e entra na serialização {CL09:850}; a credencial entra no inventário de escritores do G1 (KI-30) | nenhum |
-| (b) role nova, só de leitura | uma role com as leituras da operator e nenhuma escrita: `GetObject`, `GetObjectVersion`, `ListBucket`, `ListBucketVersions`, `GetBucketVersioning`, `GetBucketPolicy`, `DescribeImages`, `BatchGetImage` e `DescribeRepositories`. As três de configuração servem aos checks que o `plan` roda com plano `EXECUTABLE` {CL09:457-459}, {CL09:474} | não, pelo alcance | emenda da CL-10, trust própria e escrita IAM pelo owner. A CLI aceita a role se a configuração a nomear em `role_arn`, e o preflight confere esse nome {CL09:116}, {CL09:438}. Pela CLI, a leitura continua sendo invocação contra o destino {CL09:850} | nenhum; pelas portas, fora da CLI, lê estados no meio de uma operação, e o SH-01 precisa do status do run (I-3) |
+| (b) role nova, só de leitura | uma role com as leituras da operator e nenhuma escrita: `GetObject`, `GetObjectVersion`, `ListBucket`, `ListBucketVersions`, `GetBucketVersioning`, `GetBucketPolicy`, `DescribeImages`, `BatchGetImage` e `DescribeRepositories`. As três de configuração servem aos checks que o `plan` roda com plano `EXECUTABLE` {CL09:457-459}, {CL09:474} | não, pelo alcance | emenda da CL-10, trust própria e escrita IAM pelo owner. A CLI aceita a role se a configuração a nomear em `role_arn`, e o preflight confere esse nome {CL09:116}, {CL09:438}. Pela CLI, a leitura continua sendo invocação contra o destino {CL09:850} | nenhum, se a leitura for coerente. Pelas portas, fora da CLI e da serialização, nenhuma leitura é coerente: os sinais compostos só dão INCONCLUSIVO até uma confirmação coerente, e o SH-01 depende do status do run, lido antes do `inspect` (§6; I-3 a I-6) |
 | (c) sem AWS | nenhuma; só a API do GitHub e os relatórios da CLI | não | nada novo | SH-05 e SC-01 a SC-04 viram [ND]: a saúde volta a ser um proxy de jobs, como na V1 (V-05, V-06) |
 
-[DEC] A escolha é a D-KI33-5. [PROP] Recomendação: **(a) na primeira fatia**, com a leitura dentro do mesmo grupo de concurrency do destino e sem janela de escrita própria; **(b) quando houver cron**, para que um job periódico não carregue credencial de escrita. A (c) só serve se o owner aceitar perder os sinais do catálogo. Cada alternativa tem fatia própria no §12.
+[DEC] A escolha é a D-KI33-5. [PROP] Recomendação: **(a) na primeira fatia**, com a leitura dentro do mesmo grupo de concurrency do destino e sem janela de escrita própria; **(b) quando houver cron**, para que um job periódico não carregue credencial de escrita, com a leitura no grupo do destino (D-KI33-6 (a)) para continuar coerente. A (c) só serve se o owner aceitar perder os sinais do catálogo. Cada alternativa tem fatia própria no §12.
 
 ## 11. Contrato operacional proposto (critério 3)
 
@@ -404,18 +439,18 @@ Nenhuma DEC do levantamento cobre dono, destino, limiar ou identidade da saúde.
 | --- | --- | --- | --- |
 | D-KI33-1 | Donos nominais: do contrato de saúde, de cada papel do §5.2 e do escalonamento | (a) uma pessoa por papel; (b) o owner para todos até haver equipe; (c) um time do GitHub | (b) agora, com a regra R-1 obrigando o nome em cada sinal |
 | D-KI33-2 | Destino dos alertas e forma do ACK | (a) Issue no repositório da V2, com o ACK por rótulo lido de volta, como o adapter desligado da V1 {V1A:38-41}; (b) só a falha do job, como a V1; (c) canal corporativo externo | (a). A (b) não cumpre a R-2 pelo D08. A (c) depende de integração fora do alcance atual |
-| D-KI33-3 | Limiares de tempo: atraso de elegível (SL-01), agendamento (SA-03), INCONCLUSIVO repetido (SH-04, R-6) e leitura ausente (SM-01) | (a) múltiplo do intervalo do cron; (b) horas absolutas; (c) nenhum limiar de tempo até haver histórico de runs da V2 | (c) na primeira fatia: os sinais estruturais não precisam de número. Os de tempo ficam visíveis sem alertar |
+| D-KI33-3 | Limiares de tempo: idade desde o fim do soak (SL-01), agendamento (SA-03), INCONCLUSIVO repetido (SH-04, R-6) e leitura ausente (SM-01) | (a) múltiplo do intervalo do cron; (b) horas absolutas; (c) nenhum limiar de tempo até haver histórico de runs da V2 | (c) na primeira fatia: os sinais estruturais não precisam de número. Os de tempo ficam visíveis sem alertar |
 | D-KI33-4 | Severidades e prazos de atendimento, sem SLA | (a) a escala do §5.1; (b) a escala da V1 {V1A:8-23}; (c) outra | (a) |
 | D-KI33-5 | Identidade das leituras AWS da saúde | (a), (b) ou (c) do §10 | (a) na primeira fatia; (b) antes de qualquer cron |
-| D-KI33-6 | Serialização da leitura com as escritas | (a) mesmo grupo de concurrency do destino; (b) só leitura pelas portas, sem CLI, fora do grupo, aceitando o I-3; (c) leitura só dentro das janelas | (a) |
-| D-KI33-7 | "Desde quando" a release está elegível | (a) emenda da CL-09 para o relatório trazer `approved_at` e soak, ou o `ready_at` também em `ELIGIBLE`; (b) o leitor lê aprovação e política pelas portas; (c) o leitor guarda o primeiro instante em que viu a release elegível | (b): não muda contrato nem código do lifecycle |
+| D-KI33-6 | Serialização da leitura com as escritas | (a) mesmo grupo de concurrency do destino: a leitura é coerente (§6); (b) só leitura pelas portas, sem CLI, fora do grupo: nenhuma leitura é coerente, e os sinais compostos só dão INCONCLUSIVO até uma confirmação coerente (§6, I-3 a I-6); (c) leitura só dentro das janelas: coerente, mas só quando há janela | (a) |
+| D-KI33-7 | Marco do SL-01: o fim do soak ou a espera elegível observada | (a) emenda da CL-09 para o relatório trazer `approved_at` e soak, ou o `ready_at` também em `ELIGIBLE`: dá o fim do soak, exige mudar o contrato e a CLI, e não dá o início da elegibilidade; (b) o leitor lê aprovação e política pelas portas: dá o mesmo fim do soak sem mudar contrato, exige as leituras da D-KI33-5 (a) ou (b), e não dá o início da elegibilidade; (c) o leitor guarda o primeiro instante em que viu a release elegível e o zera quando a vê não elegível: dá a espera elegível observada, um limite inferior com erro de até um intervalo entre leituras, e exige histórico das leituras de saúde lido de volta (§11.1), retido (SD-03) e sem lacuna (SM-01); com lacuna, ou na primeira leitura, o marco é INDETERMINADO | (b): não muda contrato nem código do lifecycle. Com (a) ou (b), o SL-01 é a idade desde o fim do soak, não a espera elegível (§8); só a (c) mede a espera |
 | D-KI33-8 | Quem observa a ausência da própria leitura de saúde (SM-01) | (a) conferência periódica do owner, com prazo; (b) um segundo agendamento independente; (c) monitor externo | (a) enquanto não houver cron |
 
 ## 14. Dados indisponíveis
 
 | ID | Dado | Quem confirma |
 | --- | --- | --- |
-| N-01 | O relatório da CLI não traz quando uma release `ELIGIBLE` ficou elegível; o plano só traz `ready_at` em `WAITING` {RU:146-149} | o owner, pela D-KI33-7 |
+| N-01 | O relatório da CLI não traz quando uma release `ELIGIBLE` ficou elegível; o plano só traz `ready_at` em `WAITING` {RU:146-149}. As portas não datam a quarentena nem a política vigente {PO:201-212}, então a espera elegível não sai dos dados atuais (§8) | o owner, pela D-KI33-7 |
 | N-02 | Se um `PutImage` de manifesto já existente atualiza `imagePushedAt` | a conformidade hospedada do ECR (M3-09) |
 | N-03 | Se a notificação de falha de um workflow agendado chega ao responsável nesta organização privada, além da regra do D08 | o owner, num run controlado da KI-34 |
 | N-04 | Os códigos de erro dos endpoints de leitura do Actions (403, 404, limite secundário), que as páginas de referência não listam | a KI-34, por leitura controlada |
@@ -427,6 +462,8 @@ Nenhuma DEC do levantamento cobre dono, destino, limiar ou identidade da saúde.
 
 - Não afirma que algum monitor, alarme, canal, workflow ou limiar exista, nem que a saúde esteja implementada ou validada na AWS ou no GitHub Actions.
 - Não afirma que a simulação do §7 prova o S3, o ECR, a CLI ou o Actions: ela prova os casos de uso da base sobre o modelo de referência.
+- Não afirma que o SL-01 mede a espera elegível: ele mede a idade desde o fim do soak (§8).
+- Não afirma que uma divergência lida fora da serialização venha de um escritor estranho, nem que a releitura seja leitura consistente sob concorrência (§6).
 - Não escolhe dono, destino, limiar, severidade ou identidade: são as D-KI33-1 a D-KI33-8.
 - Não trata a ausência de escrita do leitor como garantia da credencial (§10).
 - Não resolve a KI-41 bloqueada, nem antecipa a KI-17 ou a KI-18: consome seus resultados quando existirem.
