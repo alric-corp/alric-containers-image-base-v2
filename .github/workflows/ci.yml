@@ -53,7 +53,7 @@ jobs:
           python -m pip --version
 
       - name: Install the package from the checkout
-        run: python -m pip install .
+        run: python -m pip install '.[aws]'
 
       - name: Check that the installed package is the one imported
         run: |

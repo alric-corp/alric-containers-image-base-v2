@@ -3,7 +3,7 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-11-01 |
-| Origem | IN-13 (#28), critérios 1, 2 e 4; pedido do Kiro Conductor de 2026-11-01; correção do achado F1 da revisão do Codex, de 2026-11-01 |
+| Origem | IN-13 (#28), critérios 1, 2 e 4; pedido do Kiro Conductor de 2026-11-01; correção do achado F1 da revisão do Codex, de 2026-11-01; correção da instalação do CI (extra `aws`), pelo Kiro Worker, de 2026-11-02 |
 | Workflow | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) |
 | Estado | Proposta local. O workflow ainda não rodou no remoto: o critério 3 depende do push, que espera a DEC-08. |
 
@@ -23,7 +23,7 @@ Nenhum outro evento dispara o workflow: nem `pull_request_target`, nem `schedule
 1. Faz o checkout sem gravar credencial no Git local (`persist-credentials: false`).
 2. Instala o Python da matriz.
 3. Mostra a versão efetiva do Python e do pip.
-4. Instala o pacote a partir do checkout, de forma normal (não editável), sem extras: `python -m pip install .`.
+4. Instala o pacote a partir do checkout, de forma normal (não editável), com o extra `aws`: `python -m pip install '.[aws]'`. O extra entra porque, com a CO-06 integrada no `develop`, os módulos de teste do driver S3 (`tests/unit/drivers/`) importam `boto3` e `botocore` no topo do arquivo. Sem o extra, esses módulos falham na importação, como erro e nunca como skip (CL-11 §2.3), e o passo da suíte rejeita qualquer resultado com `errors` maior que 0. O núcleo continua sem dependências de runtime (`dependencies = []`); o `aws` é opcional e só o CI e quem usa os drivers o instalam.
 5. Confere, de um diretório fora do checkout, que `distroless_factory` vem do `site-packages` da instalação, e não de `src/`.
 6. Roda a suíte completa fora da árvore de origem, com a mesma execução de `python -m unittest discover -s <checkout>/tests -t <checkout>`. O passo chama o `unittest.main` que esse comando usa, com os mesmos argumentos, e lê o `unittest.TestResult` devolvido.
 7. Roda `tests/architecture` sozinho, da mesma forma e com o mesmo programa.
@@ -50,6 +50,12 @@ A saída dos testes não muda a decisão. O passo não lê nenhuma linha da saí
 - Ele não pede `id-token`, não referencia segredo nem credencial e não usa AWS.
 - O `actions/setup-python` usa o `GITHUB_TOKEN` padrão do job, com essas mesmas permissões, para baixar o Python das versões publicadas pelo GitHub.
 
+**O que o extra `aws` não muda.** A instalação do extra traz o SDK para dentro do ambiente de teste, mas não muda a postura do job:
+
+- o job continua sem AWS, sem OIDC (`id-token`), sem segredos e sem credenciais reais;
+- os testes do driver S3 usam as chaves de exemplo da documentação da AWS e substituem o envio, de modo que nenhuma chamada sai para a AWS;
+- o núcleo continua sem dependências de runtime (`pyproject.toml` mantém `dependencies = []`), e o T-06 continua provando o import do núcleo com o SDK bloqueado.
+
 Cada action está fixada pelo SHA completo do commit, com a versão em comentário:
 
 | Action | Versão | Commit | Conferência (2026-11-01) |
@@ -64,6 +70,25 @@ Cada action está fixada pelo SHA completo do commit, com a versão em comentár
 - O runner é `ubuntu-24.04`. O rótulo fica fixo para que o job não mude de imagem quando `ubuntu-latest` mudar.
 - As versões `3.12` e `3.15` resolvem para o patch mais recente publicado; em 2026-11-01, eram 3.12.16 e 3.15.2.
 - O `setuptools` do build é resolvido no PyPI a cada execução, dentro da faixa do `pyproject.toml` (`>=69`).
+
+**O que a instalação baixa no runner.** Com o extra `aws`, o passo 4 baixa, além do próprio pacote construído do checkout, o SDK e suas dependências transitivas. O extra fixa três pins exatos no `pyproject.toml`:
+
+| Pacote | Versão | Origem |
+| --- | --- | --- |
+| `boto3` | 1.43.114 | pin exato do extra `aws` |
+| `botocore` | 1.43.114 | pin exato do extra `aws` |
+| `urllib3` | 2.8.0 | pin exato do extra `aws` |
+
+As dependências transitivas não têm pin no `pyproject.toml` e o resolvedor as traz na versão mais recente compatível; na resolução conferida localmente em 2026-11-02, foram:
+
+| Pacote | Versão | Origem |
+| --- | --- | --- |
+| `jmespath` | 1.1.0 | transitiva de `boto3`/`botocore` |
+| `python-dateutil` | 2.9.0.post0 | transitiva de `botocore` |
+| `s3transfer` | 0.19.3 | transitiva de `boto3` |
+| `six` | 1.17.0 | transitiva de `python-dateutil` |
+
+**Lacuna nominal.** Essas versões não são fixadas por hash: no runner, o `pip` baixa do PyPI sem travar o conteúdo por digest. Os três pins do extra travam a versão, mas não o conteúdo; as transitivas não travam nem a versão. Fixar por hash não entra nesta correção.
 
 ## 3. Checks que o GitHub vai mostrar
 
@@ -84,7 +109,7 @@ O GitHub cria um check por job da matriz. O nome de cada check é o nome do job,
 
 ```sh
 python3.12 -m venv <venv>
-<venv>/bin/python -m pip install <raiz>
+<venv>/bin/python -m pip install '<raiz>[aws]'
 cd <diretório fora da raiz>
 <venv>/bin/python -m unittest discover -s <raiz>/tests -t <raiz>
 <venv>/bin/python -m unittest discover -s <raiz>/tests/architecture -t <raiz>
