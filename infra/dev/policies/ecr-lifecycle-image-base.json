@@ -1,0 +1,34 @@
+{
+  "rules": [
+    {
+      "rulePriority": 1,
+      "description": "Protect the image tagged stable; this rule never expires anything",
+      "selection": {
+        "tagStatus": "tagged",
+        "tagPatternList": [
+          "stable"
+        ],
+        "countType": "imageCountMoreThan",
+        "countNumber": 999999
+      },
+      "action": {
+        "type": "expire"
+      }
+    },
+    {
+      "rulePriority": 2,
+      "description": "Keep the 100 most recent build-tagged images; counted in builds, never in days",
+      "selection": {
+        "tagStatus": "tagged",
+        "tagPatternList": [
+          "*-*-r*-a*"
+        ],
+        "countType": "imageCountMoreThan",
+        "countNumber": 100
+      },
+      "action": {
+        "type": "expire"
+      }
+    }
+  ]
+}
