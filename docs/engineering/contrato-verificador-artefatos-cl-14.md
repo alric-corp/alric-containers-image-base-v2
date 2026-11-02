@@ -14,7 +14,7 @@
 1. Cada imagem é verificada **por digest exato do índice** do candidato (`ImageCandidate.digest`). Nenhuma verificação resolve tag (§2).
 2. `verify` devolve exatamente um `GateResult` por gate (`TRUST`, `SCAN`) e por imagem. Verificação que não conclui nunca é `PASSED` (§2.3).
 3. Imagem ausente confirmada é `FAILED` com detalhe de ausência, nos dois gates, sem afirmar que houve verificação (§2.4, CL-05 §6 G5).
-4. A quarentena (CL-08 §7) nunca é atenuada pelo verificador. A consulta pelo verificador é **PENDENTE** de decisão; as invariantes valem nas duas opções (§3).
+4. A quarentena (CL-08 §7) impede a **promoção** do digest, por obra do plano e do lock, e o verificador não a atenua. Que ele devolva `FAILED` por quarentena é consequência da opção B, não regra comum. A consulta pelo verificador é **PENDENTE** de decisão; as invariantes valem nas duas opções (§3).
 5. Toda verificação registra no relatório as versões do cosign e do Trivy e a identificação da base de vulnerabilidades. Sem esse registro, o gate `SCAN` não pode ser `PASSED` (§4).
 6. Nenhum segredo aparece em argumento, log, arquivo ou relatório no acesso ao registro e no scan. A entrega por modo é regra deste incremento só no que protege o segredo; a identidade e os tokens por modo ficam no incremento 2 (§5).
 
@@ -96,7 +96,7 @@ A quarentena é um conjunto global de digests de índice (`sha256:` mais 64 hex 
 
 ### 3.3 Invariantes (valem em qualquer opção)
 
-1. O verificador **nunca transforma** um digest em quarentena em `PASSED` nem relaxa o bloqueio `QUARANTINED` do plano e do lock.
+1. Um digest em quarentena **nunca é promovido**, e o verificador não relaxa o bloqueio `QUARANTINED` do plano e do lock (CL-08 §7.4). Esta invariante trata da promoção, não do resultado do gate: o `PASSED` ou `FAILED` do `verify` só diz o que TRUST e SCAN concluíram sobre o digest. Na opção A, que não entrega a quarentena ao verificador, um digest em quarentena com TRUST e SCAN confirmados recebe `PASSED`, e a unidade é recusada pelo plano e pelo lock (em DEV só ela; em HOM, toda a release). Na opção B, o `FAILED` por quarentena é a consequência da escolha da opção.
 2. A fonte da quarentena é uma só, a da CL-08 (`PolicyProvider.quarantined()`). O verificador não mantém lista própria, cache entre invocações ou arquivo próprio.
 3. A quarentena é conferida no digest do índice. Esta proposta **não** estende a quarentena a manifestos de plataforma ou a referrers: manter o que a CL-08 §15 definiu.
 4. Uma consulta que não conclui é `Indeterminate`, não "sem quarentena".
@@ -106,9 +106,9 @@ A quarentena é um conjunto global de digests de índice (`sha256:` mais 64 hex 
 | Opção | Descrição | Efeito |
 | --- | --- | --- |
 | A (proposta do autor) | O verificador **não consulta** a quarentena. O plano e o lock, que já a avaliam, são a única barreira | Uma fonte, sem divergência; `verify` não depende de `PolicyProvider` |
-| B | O verificador consulta a quarentena e devolve `FAILED` com detalhe de quarentena nos dois gates | Falha mais cedo e mais legível no relatório; exige que a composição entregue o conjunto ao backend e que o instantâneo seja o mesmo do plano |
+| B | O verificador consulta a quarentena e devolve `FAILED` com detalhe de quarentena nos dois gates (o `FAILED` por quarentena só existe nesta opção) | Falha mais cedo e mais legível no relatório; exige que a composição entregue o conjunto ao backend e que o instantâneo seja o mesmo do plano |
 
-A proposta A é do autor e **não é decisão**. Enquanto o owner não registrar a escolha, o contrato fica nas invariantes do §3.3 e a implementação não pode escolher sozinha. Em qualquer caso, os testes de aceitação da quarentena (§6, itens Q) exigem que um digest em quarentena não produza promoção.
+A proposta A é do autor e **não é decisão**. Enquanto o owner não registrar a escolha, o contrato fica nas invariantes do §3.3 e a implementação não pode escolher sozinha. Em qualquer caso, os testes de aceitação da quarentena (§6, itens Q) exigem que um digest em quarentena não seja promovido, sem exigir `FAILED` do verificador.
 
 ## 4. Registro das versões no relatório (critério 2)
 
@@ -138,7 +138,7 @@ A porta `ArtifactVerifier.verify` devolve só `GateResult`, que não carrega as 
 | Forma | Descrição | Custo |
 | --- | --- | --- |
 | 1 (proposta do autor) | Seção própria do relatório, `verifier`, com `tools` e `vulnerability_db` por imagem, alimentada por um canal do backend (por exemplo, um registro que o backend expõe e a composição lê). Exige **emenda da CL-09 §9**, com revisão própria | Mudança de contrato do relatório, nenhuma da porta |
-| 2 | Texto no `detail` do `GateResult` | Sem mudança de porta nem de relatório, mas só alcança `FAILED` e mistura dado e mensagem. **Não recomendada**: o `detail` é texto obrigatório só em `FAILED` e não existe em `PASSED` |
+| 2 | Texto no `detail` do `GateResult` | Sem mudança de porta nem de relatório, mas só alcança `FAILED` mais o que o chamador propaga e mistura dado e mensagem. **Não recomendada**: o `GateResult.detail` é um campo comum, vazio por padrão, que só é obrigatório em `FAILED`; o chamador leva ao motivo da recusa apenas o `detail` de gates `FAILED` (`usecases.py:548`), e a CL-09 §9 não serializa o `GateResult` como registro próprio. Por isso o `detail` de um `PASSED` não chega ao relatório |
 
 A escolha e a emenda da CL-09 são **PENDENTES**. Este contrato não altera a CL-09, a porta nem o modelo. Até a decisão, o critério 2 fica coberto no que o contrato exige (§4.1 e §4.2), não na forma de entrega.
 
@@ -172,7 +172,7 @@ A implementação (KI-20) deve provar, offline e com ferramentas e transporte si
 | D-4 | Imagem ausente confirmada: `FAILED` nos dois gates, detalhe de ausência e de que nada foi verificado | `PASSED`; detalhe que afirma scan executado |
 | D-5 | 401 e 403: `AccessDenied`; throttling, 5xx, resposta perdida, saída ilegível: `Indeterminate` | Esses casos como `FAILED` ou `PASSED` |
 | D-6 | Ferramenta que não termina ou sai com erro desconhecido: `Indeterminate` | `PASSED` por tempo esgotado |
-| Q-1 | Digest em quarentena não produz promoção nem `PASSED` | Quarentena relaxada pelo verificador |
+| Q-1 | Digest em quarentena não é promovido: a unidade é recusada pelo plano e pelo lock em qualquer opção, com o verificador devolvendo `PASSED` (opção A, TRUST e SCAN confirmados) ou `FAILED` por quarentena (opção B). Com todas as unidades em quarentena, o plano bloqueia sem chamar o verificador | Digest em quarentena promovido, ou bloqueio relaxado pelo verificador |
 | Q-2 | Digest de manifesto de plataforma ou referrer em quarentena não bloqueia | Bloqueio por digest que não é de índice |
 | Q-3 | Falha ao consultar a quarentena (se a consulta existir) é `Indeterminate` | "Sem quarentena" por falha de leitura |
 | V-1 | Versões de cosign, Trivy e da base presentes no relatório, lidas da ferramenta | Valor fixo ou vindo de configuração |
