@@ -239,13 +239,45 @@ read-back, não só requisição (lição 5). **Fonte:** A2-16; LC-38; roadmap R
 
 ### 3.5 Escopo integral `[C]`
 
-O recovery tem por escopo a **release inteira**; `PlanRecovery` nunca autoriza
-recovery parcial em HOM, e HOM é global (CL-05A §3; §1, "HOM é global: nenhuma
-promoção parcial", ADR-0011 INV6). Em DEV, `RECOVER` restringe-se a "unidades
-completas contidas em `release.units`", sem granularidade nova (CO-02 §9, regra 2).
-**Critério:** um recovery sobre subconjunto escolhido pelo chamador é recusado
-pela verificação de escopo das funções da CO-02 §9. **Fonte:** CL-05A §1/§3; CO-02
-§9.
+"Escopo integral" é obrigação do **futuro `PlanRecovery` e do contrato operacional
+de execução**, não dos helpers puros atuais da CO-02 §9. Quatro coisas distintas,
+cada uma com sua fonte:
+
+- **(a) Requisito de release inteira do `PlanRecovery`** `[A]`. O futuro
+  `PlanRecovery` tem por escopo a release inteira (CL-05A §3, "o escopo é a release
+  inteira"). Esse requisito pertence ao caso de uso adiado e ao contrato
+  operacional de execução, ainda não escritos; não é hoje exercido por nenhuma
+  função pura. É aí que a verificação de escopo integral de um recovery será
+  imposta (§5.1, item 1; §6.3, pré-condições).
+- **(b) Helpers DEV aceitam subconjuntos completos** `[C]`. Em DEV, a CO-02 §9,
+  regra 2, **permite** `RECOVER` sobre "unidades completas contidas em
+  `release.units`", e o aceite da §9 exige que os três helpers (`holds_for`,
+  `states_after_failure`, `next_phase`) **continuem aceitando** esse caso. Com a
+  release `(GO, PY)` e um `RECOVER` DEV sobre `(GO,)`, os três aceitam o contexto
+  e `next_phase` chega a `REGISTRY_WRITE` — resultado puro, sem escrita nem
+  autorização operacional. Os helpers validam o contexto de um subconjunto
+  completo; eles **não** recusam um recovery por subconjunto escolhido pelo
+  chamador, e **não** implementam a verificação de release inteira do item (a).
+- **(c) HOM recusa escopo parcial** `[C]`. Em HOM, com qualquer ação,
+  `operation.units == release.units`: escopo parcial é recusado pelas três funções
+  (CO-02 §9, regra 2, HOM; §1, "HOM é global: nenhuma promoção parcial", ADR-0011
+  INV6; CL-05A §3, "nunca autoriza recovery parcial em HOM").
+- **(d) `execution_units` ainda recusa `RECOVER`** `[C]`. `execution_units`
+  continua recusando `RECOVER` como capacidade, inclusive sem reduzir o escopo
+  (CO-02 §9, regra 2, "`execution_units` continua recusando `RECOVER`"; CL-05A §3).
+  Essa recusa de capacidade **não** é a verificação de release inteira do item (a):
+  ela nega a execução de recovery, não valida a granularidade de um subconjunto.
+
+**Critério:** o documento separa o requisito de release inteira (futuro
+planejamento/contrato operacional) da granularidade que os helpers puros de hoje
+aceitam (subconjunto completo em DEV), recusam (parcial em HOM) ou não exercem
+(`execution_units` nega `RECOVER`). A verificação de escopo integral de um recovery
+é obrigação do futuro `PlanRecovery` e do contrato operacional, não dos helpers
+atuais (lição 4: o mecanismo e o que ele não cobre). **Fonte:** CL-05A §1/§3; CO-02
+§9, regra 2; caracterizado pelos testes `TransitionContextTests`
+(`test_dev_recovery_helpers_validate_complete_subsets_without_granting_execution`,
+`test_hom_recovery_helpers_still_reject_partial_scope`,
+`test_dev_recovery_helpers_reject_units_outside_release`).
 
 ### 3.6 Hold pós-recovery `[C]`
 
@@ -314,8 +346,11 @@ Recorte revisável para o desenho do recovery da V2, todo `[P]`/`[A]`, condicion
    **pendência nominal** (KI-31 representa `RECOVER` indisponível).
 4. **Re-scan/trust e bloqueios** `[C]`: LC-38 bloqueia por bytes expirados, trust
    inválido ou nova vulnerabilidade.
-5. **Escopo integral e hold pós-recovery** `[C]`: release inteira (CL-05A §1/§3;
-   CO-02 §9), hold pós-recovery mantido (LC-40).
+5. **Escopo integral e hold pós-recovery**: a verificação de release inteira é
+   obrigação do futuro `PlanRecovery`/contrato operacional `[A]` (§3.5, item (a)),
+   não dos helpers puros atuais, que em DEV aceitam subconjuntos completos e em HOM
+   recusam escopo parcial `[C]` (CL-05A §1/§3; CO-02 §9, regra 2; §3.5); hold
+   pós-recovery mantido `[C]` (LC-40).
 6. **Políticas de `FAILED`** `[P]`: P1, P2 e P3, **todas pendentes** com o owner
    (DEC-17), cada uma dizendo o que pressupõe (§2.4).
 
@@ -395,7 +430,11 @@ próprio), a ser decidido e despachado depois — **não** autoriza nada agora:
   R2/R3 (roadmap M2-06 antes de M2-07).
 - **Escopo.** `PlanRecovery` validando autoridade/motivo/conteúdo/artefatos/gates
   (CL-05A §3); execução com re-scan e trust válidos, motivo registrado e hold
-  pós-recovery (roadmap R4); release inteira, nunca parcial.
+  pós-recovery (roadmap R4). A verificação de **release inteira** é obrigação deste
+  futuro `PlanRecovery` e do contrato operacional (§3.5, item (a)), não dos helpers
+  puros atuais da CO-02 §9, que em DEV aceitam subconjuntos completos (§3.5, item
+  (b)); HOM recusa escopo parcial e `execution_units` recusa `RECOVER` como
+  capacidade (§3.5, itens (c) e (d)).
 - **Fora de escopo.** Retorno à V1; aprovar nova tentativa após `FAILED` por
   inferência; persistir recibos por inferência; qualquer AWS; redefinir a
   interface G4/G6; definir nesta análise a identidade/role/janela/executor.
