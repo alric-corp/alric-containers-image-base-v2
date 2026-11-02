@@ -101,7 +101,7 @@ IDs estáveis: `M1-xx` persistência, `M2-xx` execução, `M3-xx` AWS, `M4-xx` o
 | M3-05 | **Conformidade hospedada do S3**: os dois adapters sobre o transporte boto3 no bucket de conformidade (create condicional e 412, PUT condicional sobre marcador corrente, recusa do PUT sem condição pela política, paginação real de versões, marcadores, versão `null`, 403 de permissão ausente, releitura dos estados) | modelo offline | CL-11 → KI-08 | M1-08, M3-02, M3-03 | Kiro | AWS-1 | relatório hospedado com cada hipótese do KI-03 e do KI-04 classificada |
 | M3-06 | **Demonstração DEV na AWS** = R2 | — | todo o AWS-2 | §5 | Claude + Kiro | AWS-2 | R2 |
 | M3-07 | Modo sombra | — | **DESCONTINUADO**: não há histórico da V1 a reproduzir | — | — | — | — |
-| M3-08 | Produtores aceitos = só a V2: `alric-corp/alric-containers-image-base-v2`, `repository_id` 1424800881, `owner_id` 178685987 (API do GitHub, 2026-10-23) | — | confirmação do owner (D5) | — | Owner | AWS-2 | política de produtores registrada (CL-08) |
+| M3-08 | Produtores aceitos = só a V2: `alric-corp/alric-containers-image-base-v2`, `repository_id` 1424800881, `owner_id` 178685987 (API do GitHub, 2026-10-23) | — | D5 confirmada pelo owner em 2026-10-26, opção A (#12 §10) | — | Owner | AWS-2 | política de produtores registrada (CL-08) |
 | M3-09 | Conformidade hospedada do ECR, com imagens de teste no repositório de conformidade | preparação do KI-07 | contrato CL-13 + suíte hospedada | M1-06, M3-02 | Kiro | AWS-2 | relatório hospedado do ECR |
 | M3-10 | Contrato da demonstração no runner GitHub Actions: janela, workflow/SHA registrados, invocação única, preflight GO/NO_GO, o que o §11 do acordo libera | — | na CL-09 | M3-03 | Claude + Kiro | AWS-2 | preflight executado antes da demonstração |
 | M3-11 | Segredos e tokens por modo, sem armazenar nada: token do GitHub com leitura de attestations, token do ECR por stdin, raiz TUF do Sigstore | — | plano na CL-14 | M1-07 | Claude + Kiro | AWS-2 | verificação real sem segredo em argumento, log ou arquivo |
@@ -158,7 +158,7 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 | Claude | fora desta rodada, worktree/branch preservadas | recebe a base publicada e os relatórios na retomada | contratos futuros conforme nova atribuição do owner |
 | Codex | coordenar/publicar a base e delegar Terraform ao Kiro; leitura AWS preliminar no escopo já autorizado | implementar driver S3 após D8j; revisar Terraform/22 mutantes; integrar CO-06 depois das duas revisões | CO-05 → CO-07 → CO-08, conforme dependências |
 | Kiro | implementar os 48 caminhos Terraform CL-10 em branch nova da base publicada; preservar KI-07 | revisar driver S3 do Codex; KI-09 conforme identidade/janela e conferência cruzada | KI-08 → M2-02 → KI-10, conforme bases e autorização própria |
-| Owner | confirmar D8j e D5; Python/soak antes da política operacional | controles da fundação, perfil de leitura, principals da conformance e apply | janelas S3/ECR, D4, aprovação DEV e push; a trust OIDC da operator já foi escolhida e aplicada |
+| Owner | confirmar D8j; D5 confirmada pelo owner em 2026-10-26, opção A (#12 §10); Python/soak antes da política operacional | controles da fundação, perfil de leitura, principals da conformance e apply | janelas S3/ECR, D4, aprovação DEV e push; a trust OIDC da operator já foi escolhida e aplicada |
 
 ## 7. Decisões do owner que bloqueiam
 
@@ -169,7 +169,7 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 | Apply da fundação DEV, com o perfil do owner (CL-10) | M3-02 | AWS-1, passo 4 |
 | Janela de conformidade hospedada: quem, com a role de conformidade, em quais buckets e prefixos (CL-11) | M3-05 | AWS-1, passo 5 |
 | D8j: boto3 como dependência opcional (`aws`); o núcleo continua sem dependência | M1-08, driver S3 da CO-06 | antes de implementar o driver; Terraform offline pode avançar |
-| D5: só a V2 como produtor aceito | M1-04, M1-07 | início CO-05, como CL-08 §14; criação da role para o repositório não confirma a política de produtores por inferência |
+| D5: só a V2 como produtor aceito, confirmada pelo owner em 2026-10-26, opção A (#12 §10) | M1-04, M1-07 | início CO-05, como CL-08 §14; criação da role para o repositório não confirma a política de produtores por inferência |
 | Política DEV: `python3-14` e soak 0 | conteúdo inicial de promoção | antes da demonstração/política operacional; não são gate novo para implementar o loader da CO-05. Soak permanece mecanismo de espera; não descobre consumidores nem retira quarentena automaticamente |
 | Controles da fundação: retenção P-3, Object Lock, KMS, eventos de dados P-6, provider P-7, proteções extras P-5 e namespace P-8 | M3-02, M4-10 | apply; as recomendações da CL-10 continuam propostas até confirmação. Nenhum trecho de decisão ausente é presumido |
 | D4: build por unidade no executor compartilhado ou em workflows próprios | M2-03 | AWS-2, passo 4 |
