@@ -161,22 +161,94 @@ com **criar autoridade**.
 ### 4.3 Interface G4 e G6 (definida só aqui) `[P]`
 
 A CL-05A §6 prevê que G4 e G6 cabem numa única mudança em `ReleaseRecords`. Esta
-extensão propõe a assinatura, para a KI-28 (#43) consumir **sem redefinir** (§6
-da KI-28: uma proposta consolidada, sem dois escritores do contrato):
+extensão propõe a semântica completa, para a KI-28 (#43) consumir **sem
+redefinir** (§6 da KI-28: uma proposta consolidada, sem dois escritores do
+contrato). A proposta continua `[P]`, com a aprovação do owner pendente; a KI-28
+a consome como contrato fixo, sem um segundo escritor.
 
-- **Leitura com digest (G6)** `[P]`. A leitura que produz o `Release` da
-  validação devolve também o digest canônico do documento original completo,
-  vinculado à `ReleaseRef`, numa só leitura imutável. Nunca recalculado a partir
-  do `Release`, nunca de outra leitura.
-- **Cópia de registro entre ambientes (G4)** `[P]`. Uma operação na mesma porta
-  `ReleaseRecords` que recebe ambiente de origem e destino e copia o documento
-  **original verificado por conteúdo** (sem reserializar), confirmando por
-  releitura no destino com o mesmo digest; idêntico existente → `ALREADY_PRESENT`,
-  divergente → `RecordConflict` (LC-25).
+**Limite atual que motiva o vínculo de ambiente** `[C]`. Na base,
+`ReleaseRecords.release(ref)`
+([`src/distroless_factory/lifecycle/ports.py`](../../src/distroless_factory/lifecycle/ports.py),
+linha 73) recebe **só** a `ReleaseRef` e devolve `Release | None`; a porta não
+nomeia ambiente. A CL-05A §6 G6 exige o documento lido **do store HOM**. Para a
+mesma `ReleaseRef` presente no DEV e ausente no HOM, uma leitura ligada ao DEV
+devolve conteúdo e digest, e a leitura exigida em HOM tem de preservar a
+ausência: sem dizer a qual ambiente a leitura se liga, dois consumidores podem
+obter conteúdo de ambientes diferentes para a mesma referência. O `copy_image`
+([`ports.py`](../../src/distroless_factory/lifecycle/ports.py), linhas 155 a
+158) já recebe `source` e `target`; a cópia de **registro** (G4) está hoje fora
+de `ReleaseRecords`, que é só leitura e não recebe ambiente.
 
-A assinatura concreta (nomes de método, tipos) é proposta `[P]` neste documento e
-depende de aprovação; a KI-28 a consome como contrato fixo, sem um segundo
-escritor.
+#### 4.3.1 Vínculo de ambiente (G6) `[P]`
+
+A leitura G6 só é consumível sem um segundo autor se disser **a qual ambiente se
+liga e como isso é verificado** (lição 8 do owner). A proposta `[P]`, sem
+escolher ainda a forma concreta (owner decide):
+
+- **Entrada.** A leitura recebe a `ReleaseRef` **e** o ambiente de destino da
+  leitura, por um dos dois vínculos, equivalentes para o consumidor e
+  mutuamente exclusivos numa mesma instância:
+  - **(a) ambiente explícito por chamada** — a leitura ganha um argumento
+    `Environment` (como `copy_image` já faz com `source`/`target`); a instância
+    de `ReleaseRecords` serve qualquer ambiente, e a chamada o nomeia; **ou**
+  - **(b) instância vinculada ao destino** — a instância de `ReleaseRecords` é
+    construída ligada a um `Environment` fixo (a composição liga uma instância
+    por ambiente), e a leitura herda esse vínculo.
+  Qual das duas fica `[OWNER]`/integrador; a semântica abaixo vale para as
+  duas, e cada uma diz o que a outra exige: **(a)** exige que toda chamada
+  nomeie o ambiente e que a composição recuse a chamada sem ambiente; **(b)**
+  exige uma instância por ambiente e que nenhuma instância sirva dois ambientes.
+- **Verificação do vínculo.** O ambiente lido é observável no resultado: a
+  leitura devolve, além de `Release` e digest, o `Environment` efetivo, e o
+  consumidor confere que ele é o pedido. É o mesmo princípio da verificação de
+  destino da CL-13 §4.2 (ecos conferidos de conta/região), aplicado à leitura de
+  registro.
+- **Resultado.** Numa só leitura imutável, a tripla `(Release, digest, ambiente)`
+  **ou** a ausência confirmada para aquele ambiente:
+  - **presente:** `Release`, o digest canônico do documento original completo
+    (sha256 do JSON canônico do documento lido, nunca recalculado a partir do
+    `Release`, nunca de outra leitura; CL-05A §6 G6), e o ambiente efetivo;
+  - **ausente:** ausência confirmada **daquele ambiente** (o `None` atual da
+    porta), que nunca é lida como ausência de outro ambiente;
+  - **indeterminado:** `Indeterminate`, nunca lido como ausência.
+  A ausência num ambiente e a presença noutro são resultados distintos, cada um
+  ligado ao seu ambiente (lição 7: todas as formas contratadas de ausência).
+
+#### 4.3.2 Associação da cópia à referência e ao documento (G4) `[P]`
+
+A cópia de registro (G4) é uma operação na mesma porta `ReleaseRecords`,
+separada da cópia de imagem (`copy_image`) e sem autoridade (CL-05A §4, fase
+`COPY`):
+
+- **Entrada.** A `ReleaseRef`, o ambiente de **origem** e o ambiente de
+  **destino** (os mesmos dois vínculos do §4.3.1; na forma (b), as instâncias de
+  origem e destino).
+- **Associação.** A cópia lê o documento **original verificado por conteúdo** na
+  origem — a mesma leitura imutável que produz `(Release, digest, ambiente)` do
+  §4.3.1, vinculada à `ReleaseRef` — e escreve esse documento, sem reserializar
+  a partir do `Release`, no destino, sob a mesma `ReleaseRef`. O digest canônico
+  do documento é o elo: a confirmação relê no destino e exige o **mesmo digest**
+  da origem (requisição e read-back são coisas distintas; lição 5).
+- **Resultado (create-once).** Cópia idêntica já existente é `ALREADY_PRESENT`;
+  conteúdo divergente sob a mesma `ReleaseRef` no destino é `RecordConflict`
+  (LC-25). A cópia é durável sem autoridade e não admite a unidade (§4.1).
+
+#### 4.3.3 Oráculos documentais (testes futuros) `[P]`
+
+Para o vínculo de ambiente ser verificável, a proposta fixa dois oráculos, sobre
+fakes/dublês entre dois ambientes, sem AWS (a implementação os realiza na KI-28):
+
+1. **DEV presente / HOM ausente.** Para a mesma `ReleaseRef`, o documento existe
+   no store DEV e não no store HOM. A leitura G6 ligada ao DEV devolve
+   `(Release, digest, DEV)`; a leitura G6 ligada ao HOM devolve a ausência
+   confirmada de HOM. Uma nunca é lida como a outra, e o `recovery_target`
+   histórico (CL-05A §6 G6) só aceita a leitura ligada ao HOM.
+2. **Dois ambientes com conteúdo divergente.** A mesma `ReleaseRef` resolve para
+   documentos diferentes em DEV e em HOM (digests canônicos distintos). Cada
+   leitura G6 devolve o par `(digest, ambiente)` do **seu** ambiente, e os dois
+   digests diferem; a cópia G4 que tentasse gravar o documento da origem sobre um
+   conteúdo divergente já presente no destino é `RecordConflict` (LC-25), nunca
+   `ALREADY_PRESENT`.
 
 ## 5. Critério 3 — O ciclo de apresentação M2-06 ↔ M3-13
 
