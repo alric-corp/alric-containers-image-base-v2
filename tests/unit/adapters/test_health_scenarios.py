@@ -130,7 +130,7 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual((h4.result, h4.findings, h4.catalog, h4.events), (h5.result, h5.findings, h5.catalog, h5.events))
 
     def test_h4_quarantine_is_a_known_state_with_owner_and_motive(self):
-        report = self.check('H-4.em-quarentena', Result.HEALTHY, set())
+        report = self.check('H-4.em-quarentena', Result.HEALTHY, {('SL-03', Outcome.KNOWN, R100)})
         self.assertEqual([(item.reason.value, item.subject, item.owner) for item in report.known],
                          [('QUARANTINED', R100, 'TomasAlric')])
         self.assertTrue(report.known[0].motive)
@@ -180,6 +180,13 @@ class EveryReadingTests(unittest.TestCase):
                 self.assertNotIn('MISSING', dict(report.catalog).values())
                 summary = next(item for item in report.findings if item.signal == 'SC-04' and item.subject == 'DEV')
                 self.assertEqual(sum(count for _, count in summary.detail), 16)
+
+    def test_known_states_are_sl03_findings_and_never_events(self):
+        report = self.reports['H-4.em-quarentena']
+        item = next(item for item in report.findings if item.signal == 'SL-03')
+        self.assertEqual((item.outcome, item.severity, item.deadline, dict(item.detail)),
+                         (Outcome.KNOWN, Severity.INFORMATIONAL, Deadline.NONE_BY_DATE, {'reason': 'QUARANTINED'}))
+        self.assertEqual(report.events, ())
 
     def test_events_carry_owner_destination_and_a_stable_id(self):
         for name, report in self.reports.items():

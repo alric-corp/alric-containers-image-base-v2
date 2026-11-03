@@ -129,6 +129,8 @@ INVALID = {
     'known owner missing': lambda document: document['known'][0].pop('owner'),
     'known motive blank': lambda document: document['known'][0].update(motive=''),
     'input adopted': lambda document: document['inputs']['KI-17'].update(adopted=True),
+    'input adopted with a decided severity': lambda document: (
+        document['inputs']['KI-17'].update(adopted=True), signal_of(document, 'SD-01').update(severity='high')),
     'input missing': lambda document: document['inputs'].pop('KI-41'),
     'input extra': lambda document: document['inputs'].update({'KI-99': {'adopted': False}}),
     'input not a boolean': lambda document: document['inputs']['KI-18'].update(adopted='no'),

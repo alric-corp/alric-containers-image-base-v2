@@ -349,5 +349,18 @@
    ]
   ],
   "expected": "INDETERMINATE"
+ },
+ {
+  "case": "rel=\"next\" com total_count já atingido",
+  "table": false,
+  "filtered": false,
+  "pages": [
+   [
+    100,
+    100,
+    true
+   ]
+  ],
+  "expected": "INDETERMINATE"
  }
 ]

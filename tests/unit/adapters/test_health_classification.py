@@ -249,6 +249,7 @@ class PlanSignalTests(unittest.TestCase):
                                                                  units=[])))
         report = read(observation('H-3'), plan=plan)
         self.assertEqual([(item.reason.value, item.subject) for item in report.known], [('POLICY_DISABLED', 'DEV')])
+        self.assertIn(('SL-03', Outcome.KNOWN, 'DEV'), found(report))
         self.assertIs(report.result, Result.HEALTHY)
 
     def test_unit_outside_the_scope_of_an_executable_plan_is_known(self):

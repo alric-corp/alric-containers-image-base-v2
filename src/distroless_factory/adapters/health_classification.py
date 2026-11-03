@@ -743,8 +743,10 @@ class _Classifier:
                      self.contract.signal('SH-04').severity, Deadline.COHERENT_CONFIRMATION)
 
     def remember(self, reason, subject):
+        """SL-03: a decision, visible with its owner and motive, never an alert by date (R-5)."""
         state = self.contract.known_state(reason)
         self.known.append(KnownFinding(reason, subject, state.owner, state.motive))
+        self.add('SL-03', Outcome.KNOWN, subject, (('reason', reason.value),))
 
     # -- readings -----------------------------------------------------------------------
     def report(self, read):
