@@ -21,7 +21,7 @@ Os caminhos sem uma revisão própria na tabela abaixo referem-se à árvore da 
 | Implementações ainda não integradas | Driver S3: commit `400315ad954e59e7012dabfa6f3393d3f922ade0`; declaração de fronteiras e raiz de composição no teste: commit `30235dddb4be64682fad9c87d4f8176e09c02db6` | O driver concreto de S3 foi registrado em branch; a declaração das fronteiras não significa que `composition.py` exista na árvore factual. |
 | Árvore da base desta entrega | `64fe48767815449bc79a4f120b5c1ae1c0ce80ff`; `git ls-tree` e blob `2a4064757fe08afbeb6f0611837d3eabe286d0ab` | Há `drivers/__init__.py`, mas não há `drivers/s3.py`, `drivers/ecr.py` ou `composition.py`; a CLI atual atende ao catálogo. Os treze testes de fronteira estão presentes. |
 | Direção contratual | [`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md), [`contrato-casos-de-uso-cl-05.md`](contrato-casos-de-uso-cl-05.md), [`contrato-politicas-relogio-cl-08.md`](contrato-politicas-relogio-cl-08.md), [`contrato-composicao-cli-cl-09.md`](contrato-composicao-cli-cl-09.md) e [`contrato-registry-ecr-cl-13.md`](contrato-registry-ecr-cl-13.md), todos na base | As seções e os cabeçalhos de cada contrato definem seu estado específico. CL-08, CL-09 e CL-13 se identificam como consolidações offline; esta referência não os declara integrados nem altera seu estado. |
-| Proposta futura | Este documento e [`../adr/0002-arquitetura-v2.md`](../adr/0002-arquitetura-v2.md), em estado Proposto | A direção arquitetural só passa a ser decisão adotada após o processo de revisão e aceite do owner. |
+| Direção arquitetural adotada | [`../adr/0002-arquitetura-v2.md`](../adr/0002-arquitetura-v2.md), em estado Aceito, e este documento, que a descreve | O ADR-0002 foi aceito pelo owner em 2026-11-02; a direção que ele adota não substitui contratos vigentes nem torna existentes os módulos futuros. |
 
 A falta de `drivers` no `develop` é um fato de estado, não um defeito por si só. O mesmo vale para a falta de `composition.py` na base factual.
 
@@ -108,7 +108,7 @@ As regras não obrigam uma árvore Clean Architecture rígida, divisão universa
 
 ## 8. Propostas pendentes e não adotadas
 
-- O ADR-0002 está **Proposto** e aguarda revisão e aceite do owner; sua direção ainda não substitui os contratos vigentes.
+- O ADR-0002 foi **aceito pelo owner em 2026-11-02**; sua direção descreve a arquitetura da V2, mas não substitui os contratos vigentes nem torna existentes os módulos futuros.
 - Novas capacidades de build, governança, operações ou analytics seguem o roadmap e seus próprios gates. A intenção de evolução não autoriza criar agora módulos, diretórios ou integrações.
 - A adoção de framework de DI, microserviços, plugins, CQRS, Event Sourcing ou de um template Clean rígido não foi aprovada.
 - Pendências e decisões de outros contratos conservam o status e o responsável publicados nas respectivas fontes; esta referência não escolhe alternativas nem converte propostas em requisitos.
@@ -119,7 +119,7 @@ As regras não obrigam uma árvore Clean Architecture rígida, divisão universa
 
 ## 10. Governança documental
 
-O ADR-0002 relacionado permanece Proposto. O ADR-0001 mantém sua finalidade anterior. Como `docs/adr/` e seu índice são tratados pela IN-14 (#29), esta entrega cria apenas `docs/adr/0002-arquitetura-v2.md`; a inclusão no índice é para o integrador responsável.
+O ADR-0002 relacionado foi aceito pelo owner em 2026-11-02. O ADR-0001 mantém sua finalidade anterior. Como `docs/adr/` e seu índice são tratados pela IN-14 (#29), esta entrega cria apenas `docs/adr/0002-arquitetura-v2.md`; a inclusão no índice é para o integrador responsável.
 
 ## 11. Evidências de origem
 

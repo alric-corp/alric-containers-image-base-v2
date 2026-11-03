@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 | --- | --- |
-| Estado | **Proposto** — ainda não aceito pelo owner |
+| Estado | **Aceito** pelo owner em 2026-11-02, pela opção (a) ([OWNER_DECISION no Issue #62](https://github.com/alric-corp/alric-containers-image-base-v2/issues/62#issuecomment-6590091773)) |
 | Data | 2026-11-01 |
 | Decisores | Owner |
 | Autoria desta proposta | GitHub Copilot |
@@ -17,9 +17,9 @@ As regras de lifecycle precisam continuar determinísticas e sem I/O; os casos d
 
 O ADR-0001 tem finalidade distinta: adota ADR-0010 e ADR-0011 como requisitos para a V2, autoriza implementação apenas dentro do escopo V2 e preserva a V1 inalterada. Este ADR não o altera nem o substitui.
 
-## Decisão proposta
+## Decisão
 
-Adotar, após aceite do owner, uma arquitetura modular organizada por capacidades e com fronteiras explícitas:
+Adotar uma arquitetura modular organizada por capacidades e com fronteiras explícitas:
 
 1. regras de domínio permanecem puras e recebem dados completos como valores;
 2. casos de uso orquestram regras e efeitos por Protocols;
@@ -29,7 +29,7 @@ Adotar, após aceite do owner, uma arquitetura modular organizada por capacidade
 6. imports respeitam a direção registrada na referência de arquitetura e verificável por AST;
 7. a evolução adiciona módulos às capacidades existentes, ou uma nova capacidade quando a responsabilidade justificar; não exige reorganização preventiva do código.
 
-Esta decisão é proposta, não uma afirmação de que os módulos futuros já estão implementados ou integrados.
+Esta decisão não afirma que os módulos futuros já estão implementados ou integrados.
 
 ## Alternativas consideradas
 
@@ -43,7 +43,7 @@ Esta decisão é proposta, não uma afirmação de que os módulos futuros já e
 
 ## Consequências
 
-**Positivas, se aceito:**
+**Positivas:**
 
 - limites de efeito e dependências ficam explícitos e passíveis de teste;
 - testes de regras podem operar com valores, enquanto casos de uso usam portas substituíveis;
@@ -67,7 +67,16 @@ Esta decisão é proposta, não uma afirmação de que os módulos futuros já e
 
 ## Adoção
 
-**Pendente do owner.** Enquanto o estado for Proposto, os documentos descrevem a direção pretendida e não substituem contratos vigentes. Se aceito, as regras de CI obrigatórias continuam limitadas às regras explicitamente aprovadas, e sua ativação segue a tarefa de CI e as contraprovas autorizadas.
+**Aceito pelo owner em 2026-11-02** ([OWNER_DECISION no Issue #62](https://github.com/alric-corp/alric-containers-image-base-v2/issues/62#issuecomment-6590091773)).
+
+O que o aceite muda: o ADR passa a ser a referência da arquitetura da V2, e [`../engineering/arquitetura-v2.md`](../engineering/arquitetura-v2.md) descreve os estados factuais e a direção que ele adota. O aceite não faz os módulos futuros existirem: o que não está integrado continua não integrado.
+
+O que o aceite não muda:
+
+- As regras de CI obrigatórias continuam limitadas às já aprovadas e vigentes, que hoje são os testes de fronteira da suíte. O mecanismo que bloqueia é a falha desses testes quando a suíte roda no CI (tarefa IN-13, registrada nos Issues do projeto e fora deste repositório). Isso não cobre um required check de branch protection, que depende da DEC-31 e continua não decidido por este ADR.
+- Transformar em gate os controles ainda propostos e implementar as contraprovas ficam para tarefa própria, depois do primeiro run na AWS DEV. Até lá, a especificação dos controles continua descrevendo propostas, e nenhuma é obrigatória por este aceite.
+- Nada muda no runtime, no `v1_promotion` nem no ADR-0001, que mantém sua finalidade anterior.
+- O ADR não cobre o índice `docs/adr/` (IN-14, #29), o `CONTRIBUTING.md` nem o `AGENTS.md`.
 
 ## Referências
 
