@@ -208,6 +208,7 @@ Três limites declarados:
 | SL-02 | Plano bloqueado por fato, não por decisão | `plan.status` `BLOCKED` e os motivos da release mais nova {CL09:756} | motivo `STABLE_DIVERGED`, `WATERMARK_AHEAD` ou `PRODUCER_ORDER_UNDEFINED`; ou `AMBIGUOUS` | alta; crítica com `STABLE_DIVERGED` sob observação coerente, que fora dela é INCONCLUSIVO até a confirmação (§6) | owner | antes da próxima janela | seguir SC-01 ou SH-05; `AMBIGUOUS` não se desempata {CL05:80} |
 | SL-03 | Estado conhecido por decisão | plano `DISABLED`; motivos `POLICY_DISABLED`, `APPROVAL_MISSING`, `QUARANTINED`, `OUTSIDE_POLICY_SCOPE` | o motivo é decisão registrada | informativa | dono da decisão; nome `⟨D-KI33-1⟩` | nenhum por data (R-4, R-5) | só visível; `DISABLED` sai com 1 de propósito {CL09:621} |
 | SL-04 | Recusa ou falha local de unidade | relatório do `promote` (`execution.units[].outcome`) {CL09:757} | `REFUSED` ou `FAILED` numa unidade | média | dono da unidade; nome `⟨D-KI33-1⟩` | `⟨D-KI33-3⟩` | ler o gate; consumir o estado de suporte da KI-18 e o resultado da KI-17, se adotados (§11.3) |
+| SL-05 | Gate do destino reprovado | bloco `gates` do relatório JSON {CL09:712}: o do `plan` da própria leitura (A-4) e, na leitura que segue um `promote` ou um `repair` no mesmo job, o dessa invocação (A-5) {CL09:473-475} | um check com `result` `FAILED` {CL09:486}, num relatório válido e correspondente à invocação (§6); no `plan`, com `EXECUTABLE`, `gates.passed` `false` e saída 1 {CL09:614} | alta (motivo no §6) | owner, pela D-KI33-1 (b) | antes da próxima janela de escrita no destino, sem limiar de tempo (D-KI33-3 (c)) | não abrir janela: o GO/NO_GO dá NO_GO {CL09:859}; o owner confere se a mudança foi dele ou da fundação e corrige a configuração fora da fábrica, que não tem essa permissão {CL09:465}, ou investiga quem a mudou, como no SH-02; um `plan` novo com todos os checks `PASSED` encerra o sinal |
 | SM-01 | Leitura de saúde ausente | registro das leituras de saúde, fora do próprio job (D-KI33-8) | nenhuma leitura de saúde concluída em `⟨D-KI33-3⟩` | alta | dono do contrato de saúde; nome `⟨D-KI33-1⟩` | `⟨D-KI33-3⟩` | o job não detecta a própria ausência; quem observa é a `⟨D-KI33-8⟩` |
 | SM-02 | Contrato de saúde inválido | carga do contrato | um sinal sem dono, destino ou prazo; severidade ou fonte desconhecida (R-1) | alta | dono do contrato de saúde; nome `⟨D-KI33-1⟩` | antes da próxima leitura | corrigir o contrato; nenhuma leitura roda com contrato inválido |
 | SD-01 | Insumo da KI-17 | resultado do monitor Wolfi da KI-17, quando adotado | o resultado marca retirada anunciada ou APK sem cópia retida numa imagem aprovada | `⟨D-KI33-4⟩` | dono do monitor da KI-17; nome `⟨D-KI33-1⟩` | o da KI-17 | consumir; sem o insumo, o sinal fica "não aplicável", nunca falha (§11.3) |
@@ -252,6 +253,65 @@ Essas leituras não são atômicas: são objetos diferentes, no S3 e no ECR. Uma
 
 A saúde é leitura. [PROP] O leitor de saúde só chama métodos de leitura: `plan` e `reconcile --mode inspect` pela CLI, ou as leituras das portas. Nunca `promote` nem `repair`. A simulação do §7 mede isso: zero chamadas de escrita e zero versões novas no bucket, em todos os cenários. Isso não muda a natureza da credencial que lê (§10).
 
+**Gates do destino reprovados (SL-05).** [DEC] Regra do owner de 2026-11-03 ([registro](https://github.com/alric-corp/alric-containers-image-base-v2/issues/48#issuecomment-6596210510)): **um gate obrigatório explicitamente reprovado, com evidência válida e correspondente à operação, não pode resultar em SAUDÁVEL.** A lacuna é a do [parecer da KI-34](https://github.com/alric-corp/alric-containers-image-base-v2/issues/49#issuecomment-6595418772), resposta 1: com a regra de `1e018a9`, um `plan` `EXECUTABLE` com um check `FAILED` dava SAUDÁVEL, porque nenhum sinal lia os gates. [PROP] A emenda, pedida no [`IMPLEMENTATION_REQUEST`](https://github.com/alric-corp/alric-containers-image-base-v2/issues/48#issuecomment-6596211317) de SHA-256 `29a36e69516666e836a403a8ff768cb3c76c7d64900989d88798cb46210cf6b5`, aplica a regra como abaixo. A CL-09 e a CL-13 em `7d0d9ae36e5baa086f1e73e1f8e407257a43d989` são os mesmos objetos dos aliases `CL09` e `CL13` (blobs `a750436` e `aa8eaa3`), e as linhas citadas valem nas duas bases.
+
+- **De onde sai.** Do bloco `gates` do relatório da CL-09, `{"passed": true, false ou null, "checks": [{"check", "detail", "permission", "result"}]}`, que é `null` quando os checks não rodaram {CL09:712}.
+  - Os checks rodam no `plan` e no `promote` depois de um plano `EXECUTABLE`, no `repair` antes da reconciliação, e nunca no `inspect` {CL09:473-476}.
+  - O SL-05 lê o `gates` do `plan` da própria leitura (A-4) e, na leitura que segue um `promote` ou um `repair` no mesmo job (§11.2), o do relatório dessa invocação (A-5).
+  - No `plan`, `EXECUTABLE` sai com 0 quando `gates.passed` é `true`, com 1 quando é `false` e com 3 quando é `null` {CL09:614}, e o `outcome` é `DONE`, `DECLINED` ou `NOT_CONCLUDED` {CL09:600-603}. Nenhum outro sinal lia a saída 1 com `EXECUTABLE`: o SA-01 só toma 3 ou 70 de uma escrita, o SL-04 só lê unidades executadas, e o SL-02 só lê `BLOCKED` e `AMBIGUOUS`.
+- **Quais gates contam.** Todos os checks do bloco são obrigatórios. Qualquer `FAILED` dá `passed` `false` {CL09:469}, e `false` recusa todas as unidades do `promote` e o reparo {CL09:473}, {CL09:475}. O contrato não tem check opcional, e nenhum check é pulado {CL09:538}.
+  - **Contratados em DEV:** `records-bucket-versioning`, `records-bucket-policy` e `registry-repositories` {CL09:455-459}. A composição DEV recusa um backend de registry que não contribua o terceiro {CL09:469}.
+  - **Hoje, no código:** nenhum. Nos objetos Git de `7d0d9ae` e do `develop` de 2026-11-03 (`34e8d58`), não existem `composition.py`, `adapters/destination.py` nem `drivers/s3_configuration.py`. Os dois checks do bucket chegam com a CO-07 {CL09:932}.
+  - **Com a CO-08:** chega o `registry-repositories`, pela entrada registry da composição, que converte o `RepositoryCheck` de `check_destination` no check da CL-09 {CL13:800}, {CL13:310}.
+  - **Depois:** os backends de registros e de verificação podem contribuir checks próprios, na ordem `releases`, `registry`, `verifier` {CL09:469}. Quais serão é [ND] até a CL-12 e a CL-14. Pela regra de agregação, cada um conta como os outros. Até lá, o modo AWS da CLI continua recusado {CL09:18}.
+  - **HOM e recovery:** a CL-09 só contrata os checks de DEV {CL09:453}. O SL-05 vale para esses destinos quando os gates deles existirem, como os outros sinais (§5.2).
+- **Evidência válida e correspondente.** Um relatório só é evidência do SL-05 se passar nas seis conferências abaixo. Cada uma compara o que a leitura pediu com o que leu de volta.
+  1. **Forma:** `record` `operation-report`, `schema_version` 1 e o `command` esperado {CL09:701-703}; `passed` booleano ou `null`; cada check com as quatro chaves e `result` `PASSED`, `FAILED` ou `NOT_CONCLUDED` {CL09:484-487}; nenhum check repetido; em DEV, os três contratados.
+  2. **Agregado:** `passed` é o que a regra do §6.2 da CL-09 dá aos checks {CL09:469}. `exit_code` e `outcome` são os do §8 para esse `passed`: no `plan`, os do §8.2 {CL09:614}; no `promote`, com `false`, todas as unidades `REFUSED` e saída 1 {CL09:628} e, com `null`, `INVALID_CONTEXT` e saída 3 {CL09:630}; no `repair`, `error.kind` `GATES`, com saída 1 ou 3 {CL09:475}.
+  3. **Mesmo ambiente:** `environment` e `configuration.environment` são o ambiente do destino lido {CL09:704}, {CL09:710}. `preflight.result` é `MATCH`, que confere a conta e a role da sessão contra a configuração {CL09:438}, {CL09:449}. Os checks do bucket levam `ExpectedBucketOwner` com a conta configurada, e o de repositórios, o `registryId` {CL09:457-459}, {CL09:462}.
+  4. **Mesmo destino:** `provenance.config_sha256` é o SHA-256 do arquivo de configuração do destino que a leitura passou à CLI {CL09:724}. A conta, a região e o bucket ficam nesse arquivo, não no contrato de saúde (§11.1).
+  5. **Mesma invocação:** o relatório é o único documento da saída padrão da invocação {CL09:685}, com o `op_id` pedido em `--op-id` {CL09:705}, e o `exit_code` do documento é o código que o processo devolveu. No relatório de um `promote` ou `repair`, o run do `op_id` é o do workflow de escrita da janela (A-7).
+  6. **Atual:** depois da invocação do relatório, nenhuma outra invocação de escrita da fábrica rodou no destino. Toda escrita da fábrica só roda com `passed` `true` {CL09:473}, {CL09:475}, então um `FAILED` anterior a ela foi superado. A ordem vem do job e da serialização (D-KI33-6 (a); {CL09:850-851}), não do relógio: `started_at` e `finished_at` vêm do relógio de parede de cada invocação e só delimitam o intervalo em que os checks rodaram {CL09:728}.
+- **Ausência, inconsistência e dados obsoletos.** As bordas do §7.4 reproduzem cada caso.
+
+| Caso | Classe do §4 | SL-05 | Resultado |
+| --- | --- | --- | --- |
+| plano que não é `EXECUTABLE`, com `gates` `null`: o contrato não roda os checks {CL09:474} | nenhuma: a leitura do gate não é exigida | não aplicável | o dos outros sinais; aqui, SAUDÁVEL não atesta os gates |
+| invocação sem plano (saída 3) ou recusada antes dos checks (saída 2), com `gates` `null` | a da leitura do `plan`, que não concluiu: INDISPONÍVEL no preflight não concluído (§4.2); INDETERMINADO na saída 3 e nas outras recusas da saída 2 | não aplicável | INCONCLUSIVO, pelo SH-04 da leitura do `plan` |
+| plano `EXECUTABLE` com `gates` `null`, sem nenhum check ou sem um dos três de DEV | INDETERMINADO: o relatório contradiz o contrato {CL09:474}, {CL09:469} | não dispara | INCONCLUSIVO, pelo SH-04, salvo outra falha |
+| check `NOT_CONCLUDED` sem nenhum `FAILED` (`passed` `null`, saída 3) | INDETERMINADO: o `detail` é texto {CL09:495}, e a saúde não interpreta texto, então o relatório não separa o 403 do 5xx {CL09:538} | não dispara | INCONCLUSIVO, pelo SH-04, com o check listado, salvo outra falha |
+| `result` desconhecido, `passed` que não é booleano nem `null`, ou check repetido | INDETERMINADO: formato inesperado | não dispara | INCONCLUSIVO, salvo outra falha |
+| agregado que contradiz os checks (`true` com `FAILED` ou `NOT_CONCLUDED`, `false` sem `FAILED`, `null` com `FAILED` ou só com `PASSED`), ou `exit_code` e `outcome` fora do §8 para o `passed` | INDETERMINADO: o documento não é o que o contrato produz, e nenhum dos seus valores vale como evidência | não dispara | INCONCLUSIVO, salvo outra falha; nunca SAUDÁVEL |
+| relatório de outro ambiente, de outro destino (`config_sha256`) ou sem preflight `MATCH` | INDETERMINADO para este destino | não dispara neste destino | INCONCLUSIVO, salvo outra falha |
+| relatório de outra invocação: `op_id`, `command` ou código de saída que não conferem | INDETERMINADO | não dispara | INCONCLUSIVO, salvo outra falha |
+| relatório anterior à última escrita da fábrica no destino | INDETERMINADO, se for o único `plan` da leitura; com o `plan` da própria leitura, o antigo não é consumido | não dispara | o do `plan` da leitura; sem ele, INCONCLUSIVO |
+| um ou mais checks `FAILED`, com as seis conferências cumpridas | nenhuma: a leitura concluiu | um achado por check `FAILED` e por relatório, com o check como sujeito | FALHA |
+
+- **Relação com os três estados.**
+  - **Nunca SAUDÁVEL.** O SL-05 é sinal da tabela: com evidência válida, dá FALHA, e nenhum gate reprovado com evidência válida dá SAUDÁVEL. Uma reprovação também não entra em `known[]` como estado conhecido (R-5): registrar uma decisão não torna a reprovação saudável.
+  - **A FALHA prevalece.** O SL-05 depende só do relatório que o traz, e é avaliado à parte das outras leituras. Uma leitura incompleta de outra fonte não o esconde, e ele não a esconde: o resultado é FALHA, e o relatório lista as duas, pela regra do início deste §6. Isso vale também para um check `NOT_CONCLUDED` ao lado de um `FAILED`, que já dá `passed` `false` {CL09:469}.
+  - **A leitura não concluída não vira falha.** Um gate não concluído, ou um relatório que não passa nas conferências, é tratado como as outras leituras exigidas: INDETERMINADO, INCONCLUSIVO pelo SH-04, e nunca SL-05 por si.
+  - **Não é sinal composto.** Cada check lê uma configuração que nenhuma invocação da fábrica escreve: a role da fábrica não tem `PutBucketVersioning`, `PutBucketPolicy` nem `PutImageTagMutability` {CL09:465}. Uma escrita legítima da fábrica entre duas leituras não produz um `FAILED`, e o SL-05 não precisa de observação coerente. Uma mudança de configuração do owner ou da fundação pode produzir um `FAILED` passageiro, pela consistência eventual {CL09:543}: a leitura dá FALHA, e uma leitura nova, depois da mudança assentada, dá o resultado novo.
+- **Severidade, responsável, prazo e ação.** [PROP]
+  - **Severidade `alta`,** na escala do §5.1, que a D-KI33-4 (a) adota pela [decisão do owner](https://github.com/alric-corp/alric-containers-image-base-v2/issues/49#issuecomment-6593745697) de seguir as recomendações da D-KI33-1 a D-KI33-8.
+    - Não é `crítica`, porque o próprio gate já para as escritas da fábrica no destino: com `false`, o `promote` recusa todas as unidades sem escrita, o reparo não roda {CL09:473}, {CL09:475}, e o GO/NO_GO dá NO_GO {CL09:859}. O F-6 mostra isso no caso de uso real.
+    - Não é `média`, porque, enquanto o sinal durar, nenhuma promoção nem reparo roda no destino, e o destino não cumpre a configuração que o contrato exige. A correção precisa vir antes da próxima janela, que é o prazo da `alta`.
+    - A severidade não presume escritor estranho. Essa configuração só muda fora da fábrica, e quem administra a conta é o owner {CL10:644}.
+  - **Responsável:** o owner, pela D-KI33-1 (b), da mesma decisão.
+  - **Prazo:** antes da próxima janela de escrita no destino, sem limiar de tempo, pela D-KI33-3 (c). O SL-05 não é sinal de tempo, e o prazo continua sendo esse evento com qualquer opção da D-KI33-3.
+  - **Ação:** a da tabela do §5.2. A janela fica em NO_GO enquanto o sinal durar {CL09:859}. O owner confere se a mudança foi dele ou da fundação e corrige a configuração fora da fábrica, ou investiga quem a mudou. Depois da primeira habilitação do versionamento, a primeira escrita espera 15 minutos {CL09:857}. Um `plan` novo, com todos os checks `PASSED`, encerra o sinal.
+- **Alternativas que ainda podem mudar.** A D-KI33-5 passa de (a) para (b) antes de qualquer cron, e a D-KI33-6 (a) volta ao owner antes de qualquer cron, pela mesma decisão.
+  - **D-KI33-5 (a), ou (b) pela CLI:** o `plan` da leitura traz os checks, e o SL-05 vale como acima.
+  - **D-KI33-5 (b) só pelas portas, ou D-KI33-6 (b):** não há relatório do `plan`. O leitor precisa rodar os checks do §6.1 da CL-09 com as funções puras do adapter de destino {CL09:508-512} e o `check_destination` da CL-13 {CL13:290-291}, com as mesmas regras de forma e de agregado. As três leituras de configuração já estão na lista da role (b) (§10). Sem isso, o SL-05 é "não aplicável", e o relatório de saúde diz que os gates não foram lidos. Como o SL-05 não é composto, a falta de coerência não o afeta.
+  - **D-KI33-5 (c):** sem AWS, só os relatórios do `promote` e do `repair` trazem checks, e o SL-05 do `plan` vira [ND], como os sinais do catálogo (§10).
+  - **D-KI33-6 (c):** a leitura dentro das janelas roda o `plan` da janela, e o SL-05 vale para ele.
+- **O que o SL-05 não cobre.**
+  - Com plano que não é `EXECUTABLE`, os checks não rodam {CL09:474}. Uma deriva de configuração num destino sem release elegível só aparece no próximo plano `EXECUTABLE`, e até lá o SAUDÁVEL não atesta os gates. O `promote` dessa release também roda os checks antes de escrever {CL09:473}.
+  - Os checks rodam antes do caso de uso e não se repetem durante a execução {CL09:544}, {CL09:867}: uma mudança depois deles não é vista.
+  - A presença por Sid é alarme de deriva, não prova do efeito da política {CL09:542}. Um `PASSED` no `records-bucket-policy` não prova a política.
+  - O SL-05 não lê a AWS por conta própria: lê o que a CLI relatou, com as conferências acima. Que o relatório descreve o destino real é garantia da CLI e do preflight, não da saúde.
+  - A reprodução do §7.4 usa relatórios sintéticos nos campos que o SL-05 lê, porque a base não tem a CLI. Ela prova a regra, não a CLI nem a AWS.
+
 ## 7. Cenários saudável, de falha e inconclusivo
 
 ### 7.1 Reprodução
@@ -281,6 +341,8 @@ A saúde é leitura. [PROP] O leitor de saúde só chama métodos de leitura: `p
 | I-4 | o `promote` legítimo de r100 roda entre a leitura do estado e a do `stable` de `go1-26` | `EXECUTABLE`, 0 | 0 | SC-01 a confirmar; SL-01 do plano lido antes da promoção | INCONCLUSIVO; a regra de `1439f8f` dava FALHA crítica; a confirmação coerente dá SAUDÁVEL | 0 h | não |
 | I-5 | o `promote` legítimo de r100 roda entre a leitura do `stable` e a dos recibos de `go1-26` | `EXECUTABLE`, 0 | 0 | SH-05 a confirmar; SL-01 do plano lido antes da promoção | INCONCLUSIVO; a regra de `1439f8f` dava FALHA crítica; a confirmação coerente dá SAUDÁVEL | 0 h | não |
 | I-6 | o mesmo escritor estranho do F-3, lido fora da serialização | `BLOCKED`, 1, `STABLE_DIVERGED` | 0 | SC-01 e SL-02 a confirmar | INCONCLUSIVO; a confirmação coerente dá FALHA crítica, como o F-3 | 0 h | não |
+| F-6 | o arranjo do H-3, com o check `records-bucket-versioning` `FAILED`, detalhe `Suspended`, e os outros dois `PASSED`; `gates.passed` `false` | `EXECUTABLE`, 1 (`DECLINED`) | 0 | SL-05 de `records-bucket-versioning`; SL-01 como no H-3 | FALHA; a regra de `1e018a9` dava SAUDÁVEL | 0 h | não |
+| H-6 | controle: o mesmo arranjo, com os três checks `PASSED` e `gates.passed` `true` | `EXECUTABLE`, 0 | 0 | SL-01 como no H-3; nenhum SL-05 | SAUDÁVEL, como no H-3 | 0 h | não |
 
 ### 7.2 O que os cenários mostram
 
@@ -291,6 +353,7 @@ A saúde é leitura. [PROP] O leitor de saúde só chama métodos de leitura: `p
 5. **Ausência confirmada não é saúde.** No F-5, o 404 do estado apagado é a mesma resposta de um estado nunca gravado {CL07:114}. Só o `stable` presente e o recibo `PROMOTED` o tornam contraditório (SC-02).
 6. **Leitura intercalada não é escritor estranho.** No I-4 e no I-5, há um único escritor, legítimo, e a releitura do estado depois da promoção concorda com o `stable`. Mesmo assim, a regra de `1439f8f` dava FALHA crítica, mandava parar escritas e acusava uma mudança fora da fábrica. Com a regra do §6, a leitura fora da serialização dá INCONCLUSIVO, e a confirmação coerente dá SAUDÁVEL. A reescrita externa real continua acusada: FALHA sob observação coerente no F-3 e, no I-6, na confirmação coerente.
 7. **A idade desde o fim do soak não é espera elegível.** O H-4 e o H-5 dão a mesma leitura, com 240 h desde o fim do soak nas duas. A espera elegível foi de 0 h no H-4 e de 240 h no H-5, e os dados atuais não distinguem as duas histórias (§8).
+8. **Gate reprovado não é saúde.** No F-6, o plano continua `EXECUTABLE`, e o `inspect` sai com 0. O `promote` do mesmo plano, no caso de uso real com `global_gates_passed` falso, recusa as três unidades sem nenhuma escrita, e o GO/NO_GO daria NO_GO {CL09:859}. Pela regra de `1e018a9`, a leitura dava SAUDÁVEL, como o revisor da KI-34 reproduziu no código da fatia 1. Com o SL-05, dá FALHA, e o H-6, que só muda os checks, dá o resultado do H-3. O `repair` recusado pelos gates repete a lacuna (B-31, §7.4): a saída 1 não é sinal do SA-01, e a regra de `1e018a9` dava SAUDÁVEL.
 
 ### 7.3 Bordas das listagens
 
@@ -311,6 +374,31 @@ A saúde é leitura. [PROP] O leitor de saúde só chama métodos de leitura: `p
 | `total_count` diferente do que foi lido | INDETERMINADO |
 
 O histórico de recibos do adapter S3 deu o mesmo número de recibos com página de 1, 2 e 1.000 entradas, para 0, 1, 2 e 3 recibos: vazio, página única, página cheia e várias páginas. O estado nunca gravado dá `None` nos dois tamanhos de página. No S3 real, a página tem até 1.000 chaves, e o driver nunca envia `MaxKeys` em produção (D12, {CL11:82}).
+
+### 7.4 Bordas dos gates
+
+[PROP] O F-6, o H-6 e as bordas abaixo rodaram com o arranjo e o protótipo do §7.1, mais a regra do SL-05 (§6), em CPython 3.12.13 e 3.15.0, com saídas idênticas byte a byte.
+- **O que é sintético:** a base não tem a CLI nem os checks do destino, porque a CO-07 e a CO-08 não estão integradas. O bloco `gates` e os campos de topo do relatório são montados com as regras da CL-09: a agregação do §6.2 {CL09:469} e os códigos de saída do §8 {CL09:614}, {CL09:628}, {CL09:475}. É a mesma construção do revisor da KI-34.
+- **O que é real:** o plano, o `inspect` e o catálogo e, no F-6 e na B-30, o `execute_promotion` com `global_gates_passed` falso, que recusa as três unidades com zero escritas e zero versões novas no bucket.
+- **Os cenários existentes não mudam.** As 23 leituras dos 16 cenários anteriores do §7.1, com as confirmações coerentes e a regra de `1439f8f`, relidas com os três checks `PASSED` nos planos `EXECUTABLE` e com `gates` `null` nos outros, dão os mesmos resultados, sem sinal novo. O protótipo da base, reexecutado, dá a mesma saída da entrega aceita.
+
+| Bordas | O que muda em relação ao F-6 | Regra de `1e018a9` | Com o SL-05 |
+| --- | --- | --- | --- |
+| B-01, B-02 | só `records-bucket-policy`, ou só `registry-repositories`, `FAILED` | SAUDÁVEL | FALHA, um SL-05 |
+| B-03 | `records-bucket-versioning` e `records-bucket-policy` `FAILED` | SAUDÁVEL | FALHA, dois SL-05 |
+| B-04 | `records-bucket-versioning` `FAILED` e `registry-repositories` `NOT_CONCLUDED`; `passed` `false` | SAUDÁVEL | FALHA, com o SL-05 e o check não concluído listados |
+| B-05 | um quarto check, de outro backend, `FAILED`, com os três de DEV `PASSED` | SAUDÁVEL | FALHA |
+| B-06 | só `records-bucket-policy` `NOT_CONCLUDED`; `passed` `null`, saída 3 | SAUDÁVEL | INCONCLUSIVO, sem SL-05 |
+| B-07 a B-11 | `gates` `null` com `EXECUTABLE`; nenhum check; um check de DEV a menos; um check repetido; `result` desconhecido | SAUDÁVEL | INCONCLUSIVO (INDETERMINADO) |
+| B-12 a B-17 | `passed` `true` com `FAILED`; `false` sem `FAILED`; `null` com `FAILED`; saída 0 com `false`; `passed` em texto; código do processo diferente do documento | SAUDÁVEL | INCONCLUSIVO (INDETERMINADO) |
+| B-18 a B-23 | relatório de HOM; `configuration.environment` de HOM; outro `config_sha256`; outro `op_id`; preflight sem `MATCH`; `schema_version` 2 | SAUDÁVEL | INCONCLUSIVO (INDETERMINADO) |
+| B-24 | o único `plan` é anterior à última escrita da fábrica | SAUDÁVEL | INCONCLUSIVO (INDETERMINADO) |
+| B-25 | o mesmo relatório antigo, mais o `plan` da leitura com os três `PASSED` | SAUDÁVEL | SAUDÁVEL: o antigo não é consumido |
+| B-26 | o owner registra a reprovação em `known[]` | SAUDÁVEL | FALHA |
+| B-27 | mais `AccessDenied` no `stable` de `java21`, fora da release | INCONCLUSIVO | FALHA, com o SL-05 e o SH-04 listados |
+| B-28, B-29 | `NOTHING_TO_DO`, como no H-1, e `BLOCKED`, como no F-3, com `gates` `null` | SAUDÁVEL e FALHA | os mesmos: SL-05 não aplicável |
+| B-30 | leitura no mesmo job, depois de um `promote` com o mesmo `FAILED`: três `REFUSED`, saída 1 | FALHA, pelo SL-04 | FALHA, com o SL-04 e um SL-05 por relatório |
+| B-31 | leitura depois de um `repair` recusado pelos gates (saída 1, `error.kind` `GATES`), com o plano `NOTHING_TO_DO` | SAUDÁVEL | FALHA |
 
 ## 8. Por que `stable_age` não prova saúde
 
@@ -420,6 +508,7 @@ A saída de cada leitura é um relatório com o resultado de três estados por d
 **Aceite:**
 - o critério 1 da KI-34 vale só com SAUDÁVEL calculado de leituras concluídas, não com a conclusão do job;
 - cada cenário de falha e de inconclusivo do §7 emite o sinal e o responsável definidos;
+- o SL-05 entra na classificação num passo próprio da KI-34, depois do aceite desta emenda e fora da correção da fatia 1: o F-6, o H-6 e as bordas do §7.4 viram fixtures, e nenhum gate reprovado com evidência válida dá SAUDÁVEL (§6);
 - nenhum cron sem autorização específica.
 
 **Fora:** reimplementar a KI-17, criar política de retenção, alarme de custo, recovery e HOM.
