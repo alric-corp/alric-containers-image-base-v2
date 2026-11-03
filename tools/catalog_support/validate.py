@@ -584,12 +584,12 @@ class _Validator:
             by_arch.append(status)
             derived = state_of(s.FIX_INSTALLABLE, status)
             self.compare(f'{path}.channels.{s.FIX_INSTALLABLE}.architectures.{arch}', entry['state'], derived,
-                         counted, hint='instalável exige, para cada pacote, índice, download e instalação '
-                                       'concluídos no repositório autorizado e na versão-alvo')
+                         counted, hint='só conta a evidência do repositório autorizado e da versão-alvo; '
+                                       'instalável exige índice, download e instalação de cada pacote')
             summary['fix_installable_by_architecture'][arch] = derived
         derived = state_of(s.FIX_INSTALLABLE, combine_all(by_arch))
         self.compare(f'{path}.channels.{s.FIX_INSTALLABLE}', installable['state'], derived, (),
-                     hint='o estado da unidade é a composição das arquiteturas: instalável só se todas forem',
+                     hint='a unidade só é instalável se todas as arquiteturas forem',
                      composed=True)
         summary['states'][s.FIX_INSTALLABLE] = derived
         self.units.append(summary)
