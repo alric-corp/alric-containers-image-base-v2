@@ -1,0 +1,129 @@
+C:Q1XG9/i377656rpL5Trl8TvjDXiZE=
+P:npm
+V:12.0.2-r0
+A:x86_64
+S:2199611
+I:9345833
+T:the npm package manager for javascript, mainline
+L:Artistic-2.0
+o:npm
+m:wolfi
+t:1785438518
+c:d2f4e150c4d641a2b255843daf18343beb599882
+D:node-gyp
+
+C:Q1ZdTmwITsmiUdKmzr/B7xWt9T9ws=
+P:nodejs-22
+V:22.23.2-r1
+A:x86_64
+S:28648926
+I:82650833
+T:JavaScript runtime built on V8 engine
+L:MIT
+o:nodejs-22
+m:wolfi
+t:1786120252
+c:bfc495051901d6c413b1bb2ed155e7261412d96b
+D:so:ld-linux-x86-64.so.2 so:libbrotlidec.so.1 so:libbrotlienc.so.1 so:libc.so.6 so:libcares.so.2 so:libcrypto.so.3 so:libgcc_s.so.1 so:libicui18n.so.78 so:libicuuc.so.78 so:libm.so.6 so:libnghttp2.so.14 so:libssl.so.3 so:libstdc++.so.6 so:libuv.so.1 so:libz.so.1
+p:cmd:node=22.23.2-r1 nodejs=22.23.2-r1
+
+C:Q1qyFV0NZAQAnaHoGFhRwUQlzoQC0=
+P:wolfi-baselayout
+V:20230201-r30
+A:x86_64
+S:13933
+I:137722
+T:baselayout data for Wolfi
+L:MIT
+o:wolfi-baselayout
+m:wolfi
+t:1788982796
+c:a4472f6292a5e48d6d611bf24c6e119b1a483e66
+D:ca-certificates-bundle
+p:merged-bin merged-lib merged-sbin merged-usrsbin merged-varrun
+
+C:Q1wv3SO15ByHZNw4WBAi8s2tQLyLI=
+P:openjdk-21-jre
+V:21.0.12.1-r2
+A:x86_64
+S:57119325
+I:175173986
+T:OpenJDK 21 Java Runtime Environment
+L:GPL-2.0 WITH Classpath-exception-2.0
+o:openjdk-21
+m:wolfi
+t:1789389322
+c:81aa858938061827a71cda7442420336ac4fda46
+D:alsa-lib freetype giflib java-cacerts libfontconfig1 libjpeg-turbo libx11 libxext libxi libxrender libxtst so:ld-linux-x86-64.so.2 so:libX11.so.6 so:libXext.so.6 so:libXi.so.6 so:libXrender.so.1 so:libXtst.so.6 so:libasound.so.2 so:libc.so.6 so:libfreetype.so.6 so:libgif.so.7 so:libjpeg.so.8 so:liblcms2.so.2 so:libm.so.6 so:libpng16.so.16 so:libz.so.1 ttf-dejavu
+
+C:Q1MHM0+rPotBcMXgdP2Yoh/s2vpO8=
+P:tzdata
+V:2026e-r0
+A:x86_64
+S:565083
+I:1973055
+T:Timezone data provided by IANA
+L:CC-PDDC
+o:tzdata
+m:wolfi
+t:1790729262
+c:c499c6b9b688160b1f545acfff0d99f73d668e1d
+
+C:Q1zbsxuUTyaGsjqjVdn2gTRDfZs68=
+P:ca-certificates-bundle
+V:20260909-r2
+A:x86_64
+S:118397
+I:232557
+T:
+L:MPL-2.0 AND MIT
+o:ca-certificates
+m:wolfi
+t:1790867562
+c:f47c125470a19db0f450c2e4928a0db14f933d91
+D:merged-usrsbin wolfi-baselayout
+
+C:Q1E98jVU57SR7N3ZF/Zd1t6USp5Ik=
+P:ca-certificates
+V:20261020-r0
+A:x86_64
+S:146641
+I:334170
+T:CA certificates from the Mozilla trusted root program
+L:MPL-2.0 AND MIT
+o:ca-certificates
+m:wolfi
+t:1793012842
+c:8061afafa65af5a9026707a8880e14120dd6f4a0
+D:merged-usrsbin so:ld-linux-x86-64.so.2 so:libc.so.6 so:libcrypto.so.4 wolfi-baselayout
+p:cmd:c_rehash=20261020-r0 cmd:update-ca-certificates=20261020-r0
+
+C:Q1fc8quxdUthBoZCjQQr/XsR6OM0A=
+P:npm-12
+V:12.2.1-r1
+A:x86_64
+S:1914531
+I:8144253
+T:the npm package manager for javascript, mainline
+L:Artistic-2.0
+o:npm-12
+m:wolfi
+t:1792626626
+c:a0a7a2109e83bb076abbe0e0d646acfbcda75849
+D:node-gyp
+p:npm=12.2.1-r1
+
+C:Q1MLrxuPZWCgffAS+3HYGcwHfoEa0=
+P:openjdk-21
+V:21.0.13.0.3-r0
+A:x86_64
+S:78417409
+I:215752307
+T:
+L:GPL-2.0 WITH Classpath-exception-2.0
+o:openjdk-21
+m:wolfi
+t:1793152761
+c:de921786d6135bfb3c94c2ef20fc8d1ee0ec1d7c
+D:alsa-lib freetype giflib java-cacerts lcms2 libfontconfig1 libjpeg-turbo libx11 libxext libxi libxrender libxtst so:ld-linux-x86-64.so.2 so:libX11.so.6 so:libXext.so.6 so:libXi.so.6 so:libXrender.so.1 so:libXtst.so.6 so:libasound.so.2 so:libc.so.6 so:libfreetype.so.6 so:libgif.so.7 so:libjpeg.so.8 so:liblcms2.so.2 so:libm.so.6 so:libpng16.so.16 so:libz.so.1 ttf-dejavu zlib
+
