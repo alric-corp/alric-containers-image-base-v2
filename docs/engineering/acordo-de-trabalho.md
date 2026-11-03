@@ -2,7 +2,7 @@
 
 | Informação | Valor |
 | --- | --- |
-| Data | 2026-10-18; atualizado em 2026-10-19, 2026-10-23 e 2026-10-24 |
+| Data | 2026-10-18; atualizado em 2026-10-19, 2026-10-23, 2026-10-24 e 2026-11-01 |
 | Origem | Decisão do owner "Suspensão total da V1 e início da V2-00" (2026-10-18), "Contrato obrigatório de isolamento entre agentes" (2026-10-19) e "Papéis por capacidade e gate único de aceite" (2026-10-23); delegação da consolidação ao Codex, operator externa ao Terraform e exceção de credenciais administrativas (2026-10-23); criação, nome e trust OIDC da operator, por pedidos específicos do owner; Kiro como implementador e rodada sem participação do Claude (2026-10-24) |
 | Vigência | V2-00 em diante; mudanças pelo integrador vigente. Nesta rodada, o Codex coordena a publicação e a integração local na própria worktree, por delegação do owner, sem modificar a frente do Claude |
 | Quadro de tarefas | [`tarefas-v2-00.md`](tarefas-v2-00.md) |
@@ -16,13 +16,17 @@
 | --- | --- | --- |
 | Integração e contratos compartilhados | Claude, responsável habitual; Codex nesta rodada | O Claude não participa desta rodada. O Codex publica a base, coordena entregas e integra localmente na própria worktree/branch, respeitando o gate e a revisão independente por componente. Worktree e branch do Claude permanecem preservadas |
 | Implementação de componentes e testes | Codex e Kiro Crew | Ambos podem implementar módulos de produção, infraestrutura e testes quando atribuídos expressamente pelo contrato/tarefa. Cada componente tem um único autor responsável, allowlist própria e SHA-base publicado; não há permissão para editar componentes de outro responsável |
-| Testes adversariais, conformidade e revisão independente | Agente que não implementou o componente | Na CO-06, Codex revisa Terraform e os mutantes; Kiro revisa o driver S3. Fixtures, modelos, testes adversariais e conformidade continuam atribuídos por tarefa. Ser implementador não transfere credenciais nem autoriza escrita AWS |
+| Testes adversariais, conformidade e revisão independente | Agente que não implementou o componente | Na CO-06, Codex revisa Terraform e os mutantes; pela decisão C1 do owner de 2026-10-26, o Kiro implementa o driver S3 e o Codex o revisa (antes o driver era implementado pelo Codex e revisado pelo Kiro). Fixtures, modelos, testes adversariais e conformidade continuam atribuídos por tarefa. Ser implementador não transfere credenciais nem autoriza escrita AWS |
 
 **Gate único de aceite por capacidade (owner, 2026-10-23).** Cada capacidade tem um contrato, uma entrega funcional e um aceite na integração. Um defeito material, isto é, comportamento observável contra o contrato ou a porta, bloqueia e volta ao responsável como correção numa branch nova a partir da base de integração. Observações editoriais, redundâncias, lacunas de teste com implementação correta e melhorias vão para o backlog do [`roadmap-v2.md`](roadmap-v2.md) §8, sem nova rodada de revisão. A revisão dupla e independente fica reservada às operações sensíveis: S3, ECR, identidade e estados.
 
 **Delegação pontual (owner, 2026-10-23).** Durante a pausa do Claude, o Codex consolida os rascunhos arquivados da fase AWS e as decisões já registradas, na própria worktree e em branch própria. Essa entrega não modifica a branch de integração do Claude, não integra o KI-07 e não inicia automaticamente a CO-06. A consolidação foi entregue em `885841d`; a continuação corrige os resultados recuperados da revisão do Claude e registra as decisões posteriores de IAM. Nesta delegação, o Codex prepara também este acordo, quadro, roadmap, README, os cinco contratos e os arquivos centrais explicitamente listados na entrega; o integrador os confere e assume na integração. D8j, D5 e as demais confirmações nomeadas no roadmap continuam pendentes; não são substituídas por suposições. O fechamento do workflow de revisão não implica PASS: oito análises retornaram, vinte verificações retornaram e vinte e uma falharam por limite; a triagem de cada item faz parte da entrega de correção.
 
 **Rodada atual (owner, 2026-10-24).** A CO-06 mantém uma capacidade e um gate: Kiro implementa os 48 caminhos Terraform da CL-10 §13.1; Codex implementa os seis caminhos do driver S3 da CL-11 §13.2. A divisão não altera as listas, APIs ou requisitos de aceite. Cada autor executa os testes da sua parte; Codex faz a revisão independente do Terraform, incluindo as 22 mutações, e Kiro faz a revisão independente do driver S3. Nenhum dos dois aprova sozinho sua própria entrega sensível. A integração local só ocorre depois das duas entregas e revisões; read-back de infraestrutura coletado pelo próprio autor exige conferência do outro agente. O Codex mantém acordo, quadro, roadmap e responsabilidades dos contratos alinhados nesta rodada. D8j bloqueia o driver, sem impedir a implementação Terraform offline. Apply e janelas AWS continuam com as autorizações específicas da §11.
+
+**Decisão C1 (owner, 2026-10-26).** A atribuição do driver S3 registrada acima na rodada de 2026-10-24 fica substituída: o Kiro Crew implementa os seis caminhos do driver S3 da CL-11 §13.2 e o Codex faz a revisão independente dele. A divisão permanece Terraform pelo Kiro (revisão do Codex) e driver S3 pelo Kiro (revisão do Codex); as listas, APIs, requisitos de aceite e o gate único não mudam. De forma geral nesta decisão, o Kiro Crew implementa e o Codex revisa; a autoria dos contratos CL-12, CL-14 e CL-15 fica com o Claude Code, com revisão do Codex.
+
+**Distribuição operacional (owner, 2026-11-01).** O owner redefiniu a distribuição operacional dos agentes, e ela prevalece a partir de 2026-11-01 sobre as atribuições anteriores com que conflite — em especial a passagem da Decisão C1 acima em que "a autoria dos contratos CL-12, CL-14 e CL-15 fica com o Claude Code". A autoria de arquitetura, contratos e especificações das tarefas transferidas ao GitHub Copilot — a CL-17 (#61) e a CL-18 (#62) — e a autoria futura da CL-12 (#24), da CL-14 (#25) e da CL-15 (#23) ficam com o GitHub Copilot. O Claude Code é implementador elegível, em paralelo com o Kiro Worker, em tarefa, branch e worktree próprias; a worktree e a branch `v2-00/claude-foundation` continuam histórico somente de leitura. O Kiro Crew implementa e faz a integração autorizada. O Codex revisa de forma técnica independente, no SHA exato; nenhum implementador aprova a própria entrega. O Kiro Conductor coordena e mantém o GitHub Projects. O owner dá os aceites e as decisões reservadas. É a distribuição atual, alterável por decisão explícita, e vale para trabalho futuro ou ainda não iniciado; não muda decisões históricas nem a autoria de entregas concluídas, e as regras de aceite, de revisão independente e de integração não mudam. As atribuições anteriores em conflito ficam preservadas como registro histórico das rodadas anteriores, mas não valem mais como atribuição vigente.
 
 ## 2. Escritor único por arquivo
 
@@ -161,3 +165,46 @@ Cada entrega informa:
 ## 12. Decisões em aberto
 
 D4 (executor compartilhado; proposta em [`decisao-d4-build-por-unidade.md`](decisao-d4-build-por-unidade.md)), D5 (identidade do produtor), D7 (ADR-0001), D8 (revisor HOM), D10 (convenção final), D11 (fatia F0 da V1) e D12 (HGC-04/Athena) seguem com o owner ([`decisoes-pre-v2-00.md`](decisoes-pre-v2-00.md)). A D6 (credenciais do modo sombra) perdeu o objeto com a aposentadoria da V1 na AWS: o modo sombra foi descontinuado (roadmap M3-07). O escopo da V2-00 não depende delas. D1 (`distroless_factory`), D2 (Python 3.12) e D3 (`unittest`) foram adotadas na base e podem ser revistas.
+
+## 13. Bootstrap do handoff (owner, 2026-10-24)
+
+Emenda mínima registrada pelo bootstrap IN-01, limitada aos pontos abaixo. O
+restante deste acordo permanece inalterado.
+
+- **Papéis.** O owner decide a arquitetura e dá o aceite final. O Conductor é o
+  único que organiza e delega tarefas e mantém o Work Ledger. Kiro Crew implementa
+  e integra; Codex revisa de forma independente. O Claude Code está fora desta
+  operação: sua worktree e sua branch são histórico somente de leitura e não
+  recebem implementação.
+- **Precedência dos papéis (owner, 2026-10-24).** Esta atribuição de papéis
+  prevalece, a partir de 2026-10-24, sobre toda menção anterior deste acordo que
+  atribua integração ou coordenação ao Codex ou a outro agente — em especial a
+  linha **Vigência** do cabeçalho ("o Codex coordena a publicação e a integração
+  local"), a linha **Integração e contratos compartilhados** da tabela de §1
+  ("Claude, responsável habitual; Codex nesta rodada") e a passagem de §1 em que o
+  Codex "publica a base, coordena entregas e integra localmente". Esses trechos
+  ficam preservados como registro histórico das rodadas anteriores, mas não valem
+  mais como atribuição vigente: a integração é do Kiro Crew e a coordenação do
+  Conductor, conforme o ponto **Papéis** acima. A regra de precedência normativa
+  (contratos > acordo > AGENTS.md > brief) e todas as regras técnicas e de
+  segurança do acordo permanecem inalteradas.
+- **Distribuição operacional (owner, 2026-11-01).** A partir de 2026-11-01, o
+  Claude Code é implementador elegível, em paralelo com o Kiro Worker, em tarefa,
+  branch e worktree próprias, conforme o ponto **Distribuição operacional (owner,
+  2026-11-01)** de §1. Em consequência, o trecho do ponto **Papéis** acima que diz
+  que "O Claude Code está fora desta operação" fica preservado como registro
+  histórico da rodada de 2026-10-24, mas não vale mais como atribuição vigente — a
+  worktree e a branch `v2-00/claude-foundation` continuam histórico somente de
+  leitura. As regras de aceite, de revisão independente, de integração e de
+  precedência normativa, e todas as regras técnicas e de segurança do acordo,
+  permanecem inalteradas.
+- **Checkout principal em `develop`.** O checkout principal passa a `develop`,
+  protegido; avança somente por `git merge --ff-only` até um SHA aceito.
+- **Isolamento.** Esta tarefa (IN-01) usa a worktree `kiro-handoff-bootstrap` e a
+  branch `v2-05/kiro-handoff-bootstrap`, a partir de `14ac194`. O Claude
+  permanece fora, com worktree e branch preservadas.
+- **Handoff.** O `AGENTS.md` tem precedência abaixo do acordo e acima do brief
+  (contratos > acordo > AGENTS.md > brief). Abre-se uma exceção pontual ao §11
+  apenas para Markdown curto de coordenação em `handoff/tasks/`; logs e demais
+  saídas continuam em `_out/`. A exceção não libera nenhuma escrita AWS, push, PR
+  ou merge remoto.

@@ -37,8 +37,8 @@ capacidades, com domínio puro e a linha de comando `distroless-factory`.
 
 A fase AWS tem os contratos CL-08 (políticas/relógio), CL-09 (composição/CLI),
 CL-10 (fundação DEV), CL-11 (transporte S3) e CL-13 (ECR) consolidados nesta
-entrega offline. Nesta rodada sem Claude, Codex coordena a CO-06: Kiro implementa
-o Terraform (48 caminhos), Codex o driver S3 (seis), com revisão cruzada e um gate.
+entrega offline. A coordenação da CO-06 pelo Codex é registro histórico de rodadas anteriores; pela §13 do acordo, a coordenação vigente é do Conductor e a integração local do Kiro Crew. Kiro implementa
+o Terraform (48 caminhos) e o driver S3 (seis), com revisão independente do Codex nas duas partes e um gate.
 As confirmações pendentes do owner estão no roadmap; a fundação não foi aplicada.
 A role externa `itau-github-repo-factory-distroless-v2` já foi criada por CLI, com
 autorização do owner: uma única policy inline, ECR limitado ao prefixo `image-base-*`

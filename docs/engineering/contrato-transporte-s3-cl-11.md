@@ -6,7 +6,7 @@
 | Estado | **ALINHADO para publicação pelo integrador**, com as correções da revisão adversarial preservadas (§16) e os alinhamentos A, C, E e G incorporados. D8j continua pendente (§12, OD-1); declarar o extra não é aprová-la. Não se declara aqui nova implementação, validação ou execução AWS. A execução hospedada depende de uma janela autorizada (§11) |
 | Base | Referência técnica auditada: `30235dddb4be64682fad9c87d4f8176e09c02db6`, de `v2-00/claude-foundation`; a revisão anterior registrou 634 testes, 0 falhas e 0 skips (632 em `bd0a24d`; REV-01). São contagens históricas, não validação deste alinhamento. Portas, adapters, codecs e casos de uso citados são os dessa referência. A base da CO-06 será o SHA completo que publicar conjuntamente estes contratos, a fronteira por módulo e o extra com três pins (§13.1), informado no brief; uma branch móvel não substitui esse SHA |
 | Regras herdadas | [G2 §8.1](contrato-evidencias-g2.md): item 1 (tipos, exceções e regras do transporte), item 4 (páginas e cursores), item 5 (create-once), item 6 (matriz, relato, defeito que propaga), item 8 (modelo de teste) e item 9 (D8g a D8j). [CL-07 §A](contrato-adapters-s3-cl-07.md): A.1, A.4, A.5 e A.6. [Acordo](acordo-de-trabalho.md): §1, §2, §3, §8 e §11. A fronteira `drivers` e o extra `aws` do integrador (§2.2, §3). Decisões D-A1 a D-A13 e alinhamentos A, C, E e G do integrador (2026-10-23), com pendências do owner no §12 e a role de operação manual conforme decisão posterior do owner. O que este documento não diz vale como lá |
-| Responsáveis | contrato e integração habituais: Claude; nesta rodada ausente, coordenação, publicação e integração local pelo Codex (acordo §1/§6). Driver S3 e testes offline (CO-06): Codex; Terraform: Kiro, revisado pelo Codex (CL-10). Runner hospedado, autoteste e relatório (KI-08); revisão independente do driver no gate da CO-06 (KI-09): Kiro. D8j, perfis, trust da conformidade, janela e autorização: owner. A role operator externa já foi provisionada pelo Codex sob autorização do owner e segue a configuração da CL-10. A role de conformidade é separada, conforme CL-10 |
+| Responsáveis | contrato: Claude, historicamente; nesta rodada ausente, coordenação pelo Conductor e integração local pelo Kiro Crew (acordo §1/§13, owner 2026-10-24). Driver S3 e testes offline (CO-06): Kiro, revisado pelo Codex; Terraform: Kiro, revisado pelo Codex (CL-10). Essa atribuição do driver segue a decisão C1 do owner de 2026-10-26, que substitui a anterior (driver implementado pelo Codex e revisado pelo Kiro). Runner hospedado, autoteste e relatório (KI-08); revisão independente do driver no gate da CO-06 (KI-09): Codex. D8j, perfis, trust da conformidade, janela e autorização: owner. A role operator externa já foi provisionada pelo Codex sob autorização do owner e segue a configuração da CL-10. A role de conformidade é separada, conforme CL-10 |
 | Gate de aceite | um gate único por entrega, na integração (§14): CO-06 (transporte, no mesmo gate da parte Terraform da CO-06, que segue a CL-10) e KI-08 (relatório hospedado); o M1-08 do roadmap fica pronto com o aceite do KI-08. Defeito material bloqueia; observação editorial vai para o backlog do [roadmap](roadmap-v2.md) §8, sem nova rodada |
 | Evidência | pesquisa offline de 2026-10-23 (`research-s3-boto3`, `research-infra`), sondas próprias do rascunho (`draft-cl11`, em especial `probes3`) e a revisão adversarial (`review-cl11`: a suíte em `bd0a24d` e em `30235dd`, a fronteira de `30235dd` com o driver de referência, as sondas do rascunho repetidas sobre `30235dd`, a fronteira em preparação na worktree e as sondas REV-02 a REV-07), todas sem rede para a AWS e sem credenciais; documentação pública e metadados do PyPI conferidos em 2026-10-23 (§15). Marcas: **[V]** verificado, **[P]** provável, **[N]** não verificado |
 
@@ -468,7 +468,7 @@ Variante G3 adotada (RTY-11). Uma resposta 301, 302 ou 307, um 400 `Authorizatio
 | T-34 | `ListObjectVersions` 200 com XML bem formado e membro estruturalmente inválido, por exemplo `<MaxKeys>x</MaxKeys>`, por resposta canônica; os mesmos três tipos injetados antes do marcador (`before-sign.s3`) | `ResponseLost` com a exceção em `__cause__`; antes do marcador, a exceção propaga sem tradução |
 | T-35 | `ClientError` da operação com status `bool`, `Code` ou `Message` não textual e `Error` fora de dicionário; criar uma exceção válida e alterar seu `response` antes da injeção quando o construtor/Stubber não representar a forma ilegível | `TransportDefect` com o `ClientError` em `__cause__`; usar a técnica de `Stubber` ou a injeção de exceção no `before-send` já autorizadas no §8.2 |
 
-O rascunho de referência deste contrato (`draft-cl11/probes3/draft_driver.py`, só evidência, não código do repositório) reproduz T-01 a T-03, T-09, T-10, T-14, T-15, T-17, T-20 a T-28, T-30 e T-31 em Python 3.12.13 e 3.15.0 (P-06 a P-11, P-22, P-23), e a revisão repetiu essas sondas sobre `30235dd` com os mesmos resultados e prototipou T-06, T-07 e T-29 (REV-02, REV-03, REV-05); o Codex implementa contra o contrato, não contra o rascunho.
+O rascunho de referência deste contrato (`draft-cl11/probes3/draft_driver.py`, só evidência, não código do repositório) reproduz T-01 a T-03, T-09, T-10, T-14, T-15, T-17, T-20 a T-28, T-30 e T-31 em Python 3.12.13 e 3.15.0 (P-06 a P-11, P-22, P-23), e a revisão repetiu essas sondas sobre `30235dd` com os mesmos resultados e prototipou T-06, T-07 e T-29 (REV-02, REV-03, REV-05); o Kiro implementa contra o contrato, não contra o rascunho.
 
 ### 8.4 Comando e contagem
 
@@ -648,12 +648,12 @@ Cada linha de `unverified[]` tem `id`, `item`, `reason`, `offline_coverage`, `ad
 
 | Etapa | Quem | Identidade | AWS | O que autoriza |
 | --- | --- | --- | --- | --- |
-| 1. Publicar a CL-11 e os arquivos centrais (§13.1) num SHA-base completo | Codex nesta rodada | nenhuma | nenhuma | delegação do owner no acordo §1/§6 |
-| 2. Driver e testes offline (CO-06, transporte) | Codex | nenhuma credencial; testes com as chaves de exemplo | nenhuma | a tarefa CO-06, depois de OD-1 |
-| 3. Revisão independente do driver, parte da revisão da CO-06 (antes do gate) | Kiro | nenhuma | nenhuma | a tarefa KI-09 (decisão E) |
-| 4. Gate único da CO-06 (§14.1), após revisão independente do Terraform pelo Codex e do driver pelo Kiro | Codex nesta rodada | nenhuma | nenhuma | sem autoaprovação do driver |
+| 1. Publicar a CL-11 e os arquivos centrais (§13.1) num SHA-base completo | Conductor (coordenação) | nenhuma | nenhuma | delegação do owner no acordo §1/§13 |
+| 2. Driver e testes offline (CO-06, transporte) | Kiro | nenhuma credencial; testes com as chaves de exemplo | nenhuma | a tarefa CO-06, depois de OD-1 |
+| 3. Revisão independente do driver, parte da revisão da CO-06 (antes do gate) | Codex | nenhuma | nenhuma | a tarefa KI-09 (decisão E) |
+| 4. Gate único da CO-06 (§14.1), após revisão independente do Terraform pelo Codex e do driver pelo Codex | Kiro Crew | nenhuma | nenhuma | sem autoaprovação do driver |
 | 5. Runner e autoteste offline (KI-08), a partir do SHA que integra a CO-06 | Kiro | nenhuma | nenhuma | a tarefa KI-08 |
-| 6. Revisão independente do runner e integração no SHA usado na janela | Codex nesta rodada | nenhuma | nenhuma | runner implementado pelo Kiro |
+| 6. Revisão independente do runner pelo Codex e integração no SHA usado na janela pelo Kiro Crew | Codex (revisão) e Kiro Crew (integração) | nenhuma | nenhuma | runner implementado pelo Kiro |
 | 7. Apply da fundação (CL-10) | owner | o próprio perfil nomeado | escrita | decisão do owner na CL-10 |
 | 8. Read-back pós-apply (KI-09) | Kiro coleta; Codex confere os recursos Terraform independentemente | perfil de leitura indicado pelo owner para coleta | leitura | janela de leitura da CL-10; sem autoaprovação da infraestrutura |
 | 9. Perfil do Kiro para a role de conformidade | owner | — | nenhuma | o owner cria o perfil (o acordo §11 proíbe aos agentes alterar `~/.aws/`) |
@@ -682,7 +682,7 @@ region = us-east-1
 >
 > Eu, owner, autorizo a janela `<janela>` em `<AAAA-MM-DD>`, das `<HH:MM>` às `<HH:MM>` UTC (no máximo 2 horas), nas condições abaixo e só nelas.
 >
-> 1. **Executor:** Kiro, um único processo de `python -P -m hosted.s3_conformance run`, no SHA completo `<sha>` integrado pelo integrador vigente e registrado no quadro (nesta rodada, na branch própria do Codex), com a worktree limpa e `--foundation-applied-at <AAAA-MM-DDTHH:MM:SSZ>`, o fim do apply que ligou o versionamento dos buckets de conformidade.
+> 1. **Executor:** Kiro, um único processo de `python -P -m hosted.s3_conformance run`, no SHA completo `<sha>` integrado pelo integrador vigente e registrado no quadro (nesta rodada, pelo Kiro Crew, acordo §13), com a worktree limpa e `--foundation-applied-at <AAAA-MM-DDTHH:MM:SSZ>`, o fim do apply que ligou o versionamento dos buckets de conformidade.
 > 2. **Identidade:** o perfil `<perfil>` (proposto: `distroless-v2-dev-conformance-kiro`), que assume `arn:aws:iam::712107929769:role/distroless-v2-dev-conformance` com a sessão `kiro-ki08`. O preflight confere o endpoint `https://sts.us-east-1.amazonaws.com`, a conta `712107929769` e o ARN `arn:aws:sts::712107929769:assumed-role/distroless-v2-dev-conformance/kiro-ki08` antes de qualquer chamada ao S3. `[Primeira janela:]` antes do runner, a prova da trust da CL-10 §5.5, exatamente os casos T-1 a T-4 de lá; o perfil base do Kiro serve só às tentativas de `AssumeRole` que devem ser recusadas (T-2 a T-4), e nenhuma outra chamada é feita com ele. Nenhum outro perfil; nenhuma credencial do owner.
 > 3. **Recursos:** só os buckets `712107929769-distroless-v2-conformance-dev` e `712107929769-distroless-v2-conformance-unversioned-dev`, região us-east-1, sob o prefixo `runs/<janela>/`.
 > 4. **Escritas:** `PutObject` com e sem condição, `DeleteObject` e `DeleteObject` com `versionId`, todas sob `runs/<janela>/`, inclusive a escrita sem condição que a CL-11 §9.6 espera recusada pela política (H-06).
@@ -707,7 +707,7 @@ region = us-east-1
 
 ## 13. Arquivos (lista exata, sem sobreposição)
 
-### 13.1 Integrador (Claude)
+### 13.1 Integrador (Kiro Crew, acordo §13; historicamente Claude)
 
 Já em `30235dd`: `src/distroless_factory/drivers/__init__.py` (só a docstring), `tests/unit/drivers/__init__.py` (vazio) e os padrões do Terraform no `.gitignore` (CL-10).
 
@@ -721,7 +721,7 @@ No SHA que publica esta CL, antes da CO-06:
 
 Antes do KI-08: `tests/unit/hosted/__init__.py`, vazio (acordo §2: os `__init__.py` de `tests/unit/` e subpastas são do integrador).
 
-### 13.2 CO-06, parte de transporte (Codex)
+### 13.2 CO-06, parte de transporte (Kiro)
 
 - `src/distroless_factory/drivers/s3.py`;
 - `tests/unit/drivers/aws_offline.py`;
@@ -756,7 +756,7 @@ O `report.json`, o `report.md` e tudo o que fica em `_out/` nunca entram em comm
 6. T-30 e T-31: os dois adapters sobre o driver, com o vetor V1 e o S1 byte a byte.
 7. Nenhuma credencial lida, nenhuma conexão aberta, ambiente hermético (T-08); efeito na importação dentro do conjunto de T-06; cada pin do extra igual à versão instalada (T-05).
 8. Suíte completa em 3.12 e 3.15, editável e instalada fora da raiz, 0 falhas e 0 skips; todos os testes do SHA de publicação continuam descobertos.
-9. Revisão independente do Kiro (KI-09) nas lentes de envio único, classificação de erros e tradução de chaves; relatório do acordo §10, com as observações não bloqueantes do próprio autor.
+9. Revisão independente do Codex (KI-09) nas lentes de envio único, classificação de erros e tradução de chaves; relatório do acordo §10, com as observações não bloqueantes do próprio autor.
 
 **Defeito material**, que bloqueia: comportamento observável contra os §4 a §7. Por exemplo: um segundo envio possível; uma exceção traduzida para a classe errada; um `ClientError` de outra operação virando `StorageError`; uma exceção não enviada virando `ResponseLost`; uma chave fora do prefixo de base aceita; `ExpectedBucketOwner` ausente; uma escrita com carga não assinada ou sem `x-amz-checksum-sha256`; corpo lido com `with`; um import, builtin ou leitura de relógio do driver fora das regras 1 a 3 do §3; o núcleo dependente do extra na importação; um teste que pula. **Não bloqueia**, e vai para o backlog: nomes internos, redação de mensagens além dos campos exigidos, testes a mais, refatorações.
 

@@ -4,7 +4,7 @@
 | --- | --- |
 | Data | 2026-10-19, consolidado depois da revisão cruzada; estado atualizado depois da integração da CO-02 e do suplemento N1–N4 |
 | Tarefa | CL-05A, contrato de projeto. A implementação é a CL-05B, autorizada pelo owner em 2026-10-19 só para o primeiro incremento (§9); o I1 foi aprovado tecnicamente no escopo local simulado em `aba2095`. Em 2026-10-20 o owner autorizou o G2.1, a leitura de evidência na reconciliação DEV ([contrato G2](contrato-evidencias-g2.md)) |
-| Responsável | Claude (fundação e integração) |
+| Responsável | fundação: Claude (histórico); integração: Kiro Crew (acordo §13, owner 2026-10-24) |
 | Base | `c32ec9e`; interfaces da CL-04 congeladas em `872d626`; versão anterior deste documento em `fda8d76` |
 | Regras puras | CO-02 integrada: entrega `4269409`, merge `ac55cc4`, com B e R1 corrigidos (§2). Os nomes de função citados são os do `4269409`; `next_phase`, `holds_for` e `states_after_failure` recebem `release` só por nome ([`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md) §9) |
 | Fontes | ADR-0010, ADR-0011 e anexo A.1–A.5 da V1 em `87e59b4`; `lifecycle.py` da V1 em `87e59b4`; [`contrato-lifecycle-co-02.md`](contrato-lifecycle-co-02.md); [`catalogo-cenarios-falha.md`](catalogo-cenarios-falha.md); [`cenarios-adicionais-cl-05b.md`](cenarios-adicionais-cl-05b.md) (N1–N4, `0d33729`); revisão cruzada do Codex e do Kiro, tratada como proposta |

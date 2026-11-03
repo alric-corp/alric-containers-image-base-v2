@@ -7,7 +7,7 @@
 | Base | v2-00/claude-foundation no commit que publica este contrato (filho de 30235dd) |
 | Ponto de partida da CO-07 | o SHA do integrador que contiver o commit que publica este contrato (com a regra de fronteira do §2.3), integrar a CO-06 (CL-10 e CL-11) e depois a CO-05 (CL-08), na ordem da decisão E, e republicar este contrato com os nomes de classe dessas entregas no lugar dos papéis usados aqui ("o provedor de políticas por arquivo da CL-08", "os relógios da CL-08", "o driver S3 da CL-11", "a fábrica de clientes da CL-11") |
 | Regras herdadas | [CL-05A](contrato-casos-de-uso-cl-05.md) §3, §4, §5.2 e §6 (G1); N2 de [`cenarios-adicionais-cl-05b.md`](cenarios-adicionais-cl-05b.md); [G2](contrato-evidencias-g2.md) §8.1, itens 1 (transporte: uma requisição por chamada, `StorageError`, `ResponseLost`, nenhuma outra exceção) e 6 (as quatro formas, o fallback e o defeito que propaga); [CL-07](contrato-adapters-s3-cl-07.md) §A; decisões do integrador de 2026-10-23 (nomes, produtor aceito, extra `aws` e capacidade `drivers/`, CL-08, CL-11, janelas e conferência de identidade) e decisões de alinhamento do integrador de 2026-10-23 (A: fronteiras; B: gates do destino; C: clientes, sessão e drivers; E: tarefas e ordem; G: resolução das pendências); [acordo](acordo-de-trabalho.md) §2, §8 e §11. O que este documento não diz, vale como lá |
-| Responsáveis | contrato e integração: Claude; implementação e testes: Codex (CO-07); demonstração offline pela CLI (M2-02, depois da CO-07, decisão E) e revisão independente do preflight e dos gates: Kiro |
+| Responsáveis | contrato: Claude (histórico); integração: Kiro Crew (acordo §13, owner 2026-10-24); implementação e testes: Kiro Crew (CO-07); demonstração offline pela CLI (M2-02, depois da CO-07, decisão E): Kiro Crew; revisão independente do preflight e dos gates: Codex (decisão C1 do owner de 2026-10-26: o Kiro Crew implementa e o Codex revisa; antes a implementação era do Codex e a revisão do Kiro) |
 | Gate de aceite | um só, na integração (§14): defeito material bloqueia; observação editorial ou melhoria vai para o backlog do [roadmap](roadmap-v2.md) §8, sem nova rodada |
 | Insumos | roadmap M1-09, M2-01, M2-02, M2-08, M2-09, M2-11 e M3-10; KI-06 ([`aceite-demonstracao-dev.md`](aceite-demonstracao-dev.md)); pesquisa ECR de 2026-10-23 (IDs `DR-`, `RT-`, `BC-`, `NX-`, `RP-`, `IAM-01`, `Q-T4`); pesquisas de infraestrutura e S3/boto3 de 2026-10-23 (`_out/claude/aws-phase-2026-10-23/research-facts.txt` e `research-s3-facts.txt`, IDs marcados "infra"); verificações desta redação (IDs `V-`, §13) |
 
@@ -15,7 +15,7 @@ Consolidação preparada pelo Codex na branch própria `v2-03/codex-aws-contract
 
 ## Resumo normativo
 
-- **Entrega.** CO-07 (Codex): a raiz de composição `composition.py` (configuração TOML fechada, ordem de composição, preflight de identidade e gates do destino em DEV) e os comandos `plan`, `promote` e `reconcile` em `cli.py`, com relatório JSON e códigos de saída fechados; o modo AWS continua recusado até a CL-12, a CL-13 e a CL-14 entregarem os backends que faltam. M2-02 (Kiro): D-01 a D-14 pela CLI, offline, sobre composições injetadas.
+- **Entrega.** CO-07 (Kiro, com revisão do Codex; decisão C1 do owner de 2026-10-26): a raiz de composição `composition.py` (configuração TOML fechada, ordem de composição, preflight de identidade e gates do destino em DEV) e os comandos `plan`, `promote` e `reconcile` em `cli.py`, com relatório JSON e códigos de saída fechados; o modo AWS continua recusado até a CL-12, a CL-13 e a CL-14 entregarem os backends que faltam. M2-02 (Kiro): D-01 a D-14 pela CLI, offline, sobre composições injetadas.
 - **Conferir primeiro:**
   1. Nenhuma rede antes do passo 6 do §4.2; no preflight, uma única `GetCallerIdentity`, precedida só pelas requisições do provedor de credenciais do perfil, todas com uma tentativa e no endpoint STS regional, sobre a sessão fixada do §4.4; nenhuma porta antes do `MATCH` (§5).
   2. Configuração fechada (§3.2, §3.3): conta e região iguais à tabela fixa de `composition.py` (DEV `712107929769` e `us-east-1`; HOM `248908662184` e `sa-east-1`; O-12); `policies_dir` resolvido para caminho absoluto antes do `PolicyDirectory` da CL-08.
@@ -30,7 +30,7 @@ Consolidação preparada pelo Codex na branch própria `v2-03/codex-aws-contract
 - **Dependências** (decisão E). Este contrato publicado, com a regra de fronteira e o extra `aws`; a CO-06 (CL-10 e CL-11) e depois a CO-05 (CL-08) integradas antes da CO-07; a M2-02 só com a CO-07 integrada.
 - **Fora** (§16). Backends reais de `ReleaseRecords`, `ImageRegistry` e `ArtifactVerifier` (CL-12, CL-13, CL-14); HOM; recovery; workflows; trava técnica, lease e fencing.
 
-Objetivo: dar à V2 um ponto de entrada operacional. Uma raiz de composição monta `LifecyclePorts` a partir de um arquivo de configuração e confere a identidade AWS antes de qualquer porta; os comandos `plan`, `promote` e `reconcile` rodam os casos de uso reais e entregam um relatório JSON e um código de saída fechados. É a entrada da CO-07 (Codex) e da M2-02 (Kiro, a matriz da KI-06 pela CLI). Com a CO-07 integrada, a CLI roda sobre composições injetadas nos testes; o modo AWS continua recusado até que CL-12, CL-13 e CL-14 entreguem os três backends que faltam.
+Objetivo: dar à V2 um ponto de entrada operacional. Uma raiz de composição monta `LifecyclePorts` a partir de um arquivo de configuração e confere a identidade AWS antes de qualquer porta; os comandos `plan`, `promote` e `reconcile` rodam os casos de uso reais e entregam um relatório JSON e um código de saída fechados. É a entrada da CO-07 (Kiro, com revisão do Codex; decisão C1 do owner de 2026-10-26) e da M2-02 (Kiro, a matriz da KI-06 pela CLI). Com a CO-07 integrada, a CLI roda sobre composições injetadas nos testes; o modo AWS continua recusado até que CL-12, CL-13 e CL-14 entreguem os três backends que faltam.
 
 ## 1. Escopo
 
@@ -878,7 +878,7 @@ Nada, por este contrato. A CL-09 define o registro e o GO/NO_GO de uma execuçã
 
 A suíte `tests/` nunca acessa rede nem AWS (acordo §8). Os testes de driver usam as técnicas offline das pesquisas: respostas programadas no evento `before-send`, com o envio real desligado, e `botocore.stub.Stubber` só para a forma dos parâmetros, porque ele contorna o `before-send` (pesquisa infra `STB-01`, `STB-07`). O ambiente é isolado, sem ler arquivos nem credenciais reais. Os testes que precisam do botocore seguem a regra da CL-11 para o extra `aws` (0 skips).
 
-### 11.1 CO-07 (Codex)
+### 11.1 CO-07 (Kiro)
 
 | Módulo | Cobre |
 | --- | --- |
@@ -927,7 +927,7 @@ STS, S3 e ECR reais; IAM; a política real do bucket; o redirecionamento real; a
 
 ## 12. Arquivos (lista exata)
 
-### 12.1 CO-07 (Codex)
+### 12.1 CO-07 (Kiro)
 
 - **Novos:** `src/distroless_factory/composition.py`; `src/distroless_factory/adapters/destination.py`; `src/distroless_factory/drivers/sts.py`; `src/distroless_factory/drivers/s3_configuration.py`; `tests/unit/test_composition.py`; `tests/unit/test_cli_operations.py`; `tests/unit/composition_fakes.py`; `tests/unit/adapters/test_destination.py`; `tests/unit/drivers/test_sts.py`; `tests/unit/drivers/test_s3_bucket_configuration.py`; `tests/fixtures/config/dev.toml`; os 12 arquivos do §11.2 em `tests/fixtures/cli/`.
 - **Alterado, por delegação do integrador:** `src/distroless_factory/cli.py`; a criação de `src/distroless_factory/composition.py` listada acima tem a mesma delegação, somente nos limites desta CL. Nenhum arquivo de `tests/architecture/**` (§2.3).
@@ -995,7 +995,7 @@ Fatos usados aqui que vêm de fora do repositório. As verificações `V-` foram
 9. A CLI chamando portas fora do §7.4, ou chamando os casos de uso de outro jeito (por exemplo, executar um plano diferente do relatado, ou pular a execução de um plano `EXECUTABLE`).
 10. Defeito que não termina em 70 com traceback.
 11. Suíte completa fora do verde em 3.12 e 3.15, inclusive instalada fora da raiz, com 0 falhas e 0 skips (com o extra `aws`, pela regra da CL-11).
-12. Revisão independente do Kiro sem PASS no preflight (`drivers/sts.py`, julgamento da identidade) e nos gates (`adapters/destination.py`, `drivers/s3_configuration.py`): são operações sensíveis de identidade e S3 (acordo §1).
+12. Revisão independente do Codex sem PASS no preflight (`drivers/sts.py`, julgamento da identidade) e nos gates (`adapters/destination.py`, `drivers/s3_configuration.py`): são operações sensíveis de identidade e S3 (acordo §1).
 
 **Observações não bloqueantes** (backlog do roadmap §8, sem nova rodada): texto do resumo; nomes internos e docstrings; redação das mensagens, desde que tragam o caminho, o status e o código; testes adicionais; refatorações sem efeito observável.
 

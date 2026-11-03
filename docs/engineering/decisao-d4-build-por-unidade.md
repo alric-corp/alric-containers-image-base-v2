@@ -36,9 +36,11 @@ O build é por unidade no sentido do modelo da V2: a release lista as unidades q
 | Publicar a história da V2 no GitHub (push e PR) | o executor e o cosign keyless só rodam em workflows do GitHub Actions do repositório da V2 | owner (roadmap M4-07) |
 | Roles OIDC na conta DEV para o workflow de publicação, com o subject imutável do repositório da V2 (`repository_id` 1424800881) e escopo nos repositórios `image-base-*` | push no ECR sem credencial estática | extensão da CL-10; apply do owner |
 | Identidade de assinatura aceita pelo verificador: o workflow de publicação da V2 | o gate de trust (CL-14) precisa saber quem assina | CL-14 |
-| Transplante das definições e dos scripts para os caminhos públicos, com o teste de paridade | contrato Apko do executor | Codex, por um contrato de build (CL-15) |
-| Workflow de publicação por unidade e chamada da CLI para registrar a release | M2-04, M2-05 | Codex, pela CL-15 e pela CL-12 |
+| Transplante das definições e dos scripts para os caminhos públicos, com o teste de paridade | contrato Apko do executor | Kiro Crew implementa, pelo contrato de build CL-15 (autoria da CL-15: Claude Code, revisão do Codex) |
+| Workflow de publicação por unidade e chamada da CLI para registrar a release | M2-04, M2-05 | Kiro Crew implementa, pela CL-15 e pela CL-12 (autoria da CL-15 e da CL-12: Claude Code, revisão do Codex) |
 | Quem produz a aprovação DEV (contrato de runtime por unidade no build, consumidores ou operador) | M2-10 | owner |
+
+> **Nota (2026-10-26, IN-10).** As atribuições das linhas "Transplante das definições e dos scripts" e "Workflow de publicação por unidade" acima foram atualizadas pela decisão C1 do owner de 2026-10-26: a implementação passa ao Kiro Crew, com a autoria da CL-12 e da CL-15 pelo Claude Code e revisão do Codex. O conteúdo da decisão D4 (opção A agora, C depois) não muda.
 
 ## 5. Pergunta ao owner
 

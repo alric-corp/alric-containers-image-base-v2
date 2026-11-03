@@ -6,7 +6,7 @@
 | Estado | PROPOSTO ao owner. Reescrito em 2026-10-23 depois da aposentadoria da V1 na AWS: a fase offline fecha com o que já está integrado, e a próxima é de **testes reais num ambiente AWS da V2 construído do zero**. Substitui as versões publicadas em `0e11fb6` e `c3ad055` |
 | Base | consolidação `885841d989a0c50f1fe78d465885755fccfb2ea6`, sobre `30235dddb4be64682fad9c87d4f8176e09c02db6`; correção dos achados recuperados da revisão nesta entrega, em `v2-03/codex-aws-review-fixes`. A branch do Claude permanece preservada; não se declara merge nem implementação da CO-06 |
 | Decisão do owner (2026-10-23) | A V1 foi uma prova de conceito que cumpriu seu papel. Todos os seus recursos AWS foram destruídos em DEV e HOM (repositórios ECR, imagens, buckets e históricos). O workflow de certificação FULL do catálogo não existe mais: a V2 segue o modelo por release unit. A V2 constrói o próprio ambiente do zero, com as lições aprendidas |
-| Forma de trabalho | Nesta rodada sem Claude, Codex coordena/publica/integra localmente na própria worktree; Kiro também é implementador. CO-06: Terraform pelo Kiro, driver S3 pelo Codex, revisão cruzada por componente. **Um gate por capacidade:** defeito material bloqueia; editorial/melhoria vai ao backlog (§8). Nenhum autor aceita sozinho sua própria entrega sensível |
+| Forma de trabalho | Nesta rodada sem Claude, o Conductor coordena e o Kiro Crew integra localmente (acordo §13, owner 2026-10-24); Kiro também é implementador. CO-06: Terraform pelo Kiro e driver S3 pelo Kiro (decisão C1 do owner de 2026-10-26, que passou o driver do Codex ao Kiro), com revisão independente do Codex por componente. **Um gate por capacidade:** defeito material bloqueia; editorial/melhoria vai ao backlog (§8). Nenhum autor aceita sozinho sua própria entrega sensível |
 | Quadro operacional | [`tarefas-v2-00.md`](tarefas-v2-00.md) (tarefas, SHAs, aceite); este documento tem capacidades, dependências e critérios |
 
 ## 1. Definição de pronto da V2
@@ -66,27 +66,27 @@ IDs estáveis: `M1-xx` persistência, `M2-xx` execução, `M3-xx` AWS, `M4-xx` o
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | M1-01 | `TerminalReceipts` sobre S3 (adapter) | CL-06 | — | — | — | feito | integrado (`bd3c260`) |
 | M1-02 | `UnitStates` sobre S3 (adapter) | CO-03 | — | — | — | feito | integrado (`c69d75f`) |
-| M1-03 | `ReleaseRecords` com registros nativos da V2: release e aprovação gravadas create-once pela própria V2 e lidas pelo lifecycle (substitui a CL-07 §B, obsoleta) | fake | contrato CL-12 (layout `v2/`, produtor no conteúdo e na chave, aprovação DEV), adapter sobre o transporte S3, escritor na publicação | M1-08, M2-05, M2-10 | Claude → Codex | AWS-2 | release e aprovação gravadas pela publicação e lidas pelo `plan` na AWS |
-| M1-04 | `PolicyProvider` por arquivos da V2 (`policies/`), formato próprio, produtores aceitos = só a V2 | fake | CL-08 → CO-05 | M1-08 (capacidade `drivers/`) | Claude → Codex | AWS-2 | políticas da demonstração lidas e validadas antes de qualquer porta |
-| M1-05 | `Clock` do sistema e relógio fixo | fake | na CL-08 | — | Codex (CO-05) | AWS-2 | relógio injetado, nunca lido nas capacidades puras |
-| M1-06 | `ImageRegistry` sobre o ECR (`read_stable`, `write_stable` com o índice original, `copy_image` depois) | fake; preparação do KI-07 (matriz E-01 a E-39, 17 hipóteses, 23 perguntas) | modelo de referência ECR (KI-07), contrato CL-13, adapter e transporte | M1-08 (boto3), M3-02 (repositórios) | Kiro → Claude → Codex | AWS-2 | `read_stable` e `write_stable` reais no ECR DEV da V2, com read-back |
-| M1-07 | `ArtifactVerifier` (cosign, attestations SPDX e provenance, Trivy, quarentena) | fake; G5 | contrato CL-14 + adapter por ferramentas pinadas | M2-04, M1-04, M3-11 | Claude → Codex | AWS-2 | verificação real de uma imagem da V2 |
-| M1-08 | Transporte S3 real (boto3) para os dois adapters | — | CL-11 → CO-06 | D8j (dependência) | Claude → Codex | AWS-1 | conformidade hospedada (M3-05) |
-| M1-09 | Composição das portas por configuração (`LifecyclePorts` a partir de um arquivo de configuração: conta, região, bucket, prefixo, registry, políticas, relógio) | — | CL-09 → CO-07 | M1-04, M1-08 | Claude → Codex | AWS-2 | `compose(config)` testado com portas offline e reais |
+| M1-03 | `ReleaseRecords` com registros nativos da V2: release e aprovação gravadas create-once pela própria V2 e lidas pelo lifecycle (substitui a CL-07 §B, obsoleta) | fake | contrato CL-12 (layout `v2/`, produtor no conteúdo e na chave, aprovação DEV), adapter sobre o transporte S3, escritor na publicação | M1-08, M2-05, M2-10 | Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | release e aprovação gravadas pela publicação e lidas pelo `plan` na AWS |
+| M1-04 | `PolicyProvider` por arquivos da V2 (`policies/`), formato próprio, produtores aceitos = só a V2 | fake | CL-08 → CO-05 | M1-08 (capacidade `drivers/`) | Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | políticas da demonstração lidas e validadas antes de qualquer porta |
+| M1-05 | `Clock` do sistema e relógio fixo | fake | na CL-08 | — | Kiro (CO-05), rev. Codex | AWS-2 | relógio injetado, nunca lido nas capacidades puras |
+| M1-06 | `ImageRegistry` sobre o ECR (`read_stable`, `write_stable` com o índice original, `copy_image` depois) | fake; preparação do KI-07 (matriz E-01 a E-39, 17 hipóteses, 23 perguntas) | modelo de referência ECR (KI-07), contrato CL-13, adapter e transporte | M1-08 (boto3), M3-02 (repositórios) | Kiro (prep) → Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | `read_stable` e `write_stable` reais no ECR DEV da V2, com read-back |
+| M1-07 | `ArtifactVerifier` (cosign, attestations SPDX e provenance, Trivy, quarentena) | fake; G5 | contrato CL-14 + adapter por ferramentas pinadas | M2-04, M1-04, M3-11 | Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | verificação real de uma imagem da V2 |
+| M1-08 | Transporte S3 real (boto3) para os dois adapters | — | CL-11 → CO-06 | D8j (dependência) | Claude (contrato) → Kiro (impl), rev. Codex | AWS-1 | conformidade hospedada (M3-05) |
+| M1-09 | Composição das portas por configuração (`LifecyclePorts` a partir de um arquivo de configuração: conta, região, bucket, prefixo, registry, políticas, relógio) | — | CL-09 → CO-07 | M1-04, M1-08 | Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | `compose(config)` testado com portas offline e reais |
 
 ### M2 — Factory executável de ponta a ponta
 
 | ID | Capacidade | Existe hoje | Falta | Depende de | Papel | Etapa | Pronto quando |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| M2-01 | Executor e CLI de operação (`plan`, `promote`, `reconcile`): `op_id` explícito em testes locais e derivado do run no Actions; execução AWS da operator no runner OIDC; relatório JSON; códigos de saída | CLI só de catálogo | CL-09 → CO-07 | M1-09 | Claude → Codex | AWS-2 | `distroless-factory promote --env DEV` executa o caso de uso real na AWS |
+| M2-01 | Executor e CLI de operação (`plan`, `promote`, `reconcile`): `op_id` explícito em testes locais e derivado do run no Actions; execução AWS da operator no runner OIDC; relatório JSON; códigos de saída | CLI só de catálogo | CL-09 → CO-07 | M1-09 | Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | `distroless-factory promote --env DEV` executa o caso de uso real na AWS |
 | M2-02 | Demonstração DEV offline pela CLI | KI-06 integrada sobre os dois adapters S3 | a mesma matriz pela CLI, com a composição offline injetada nos testes | M2-01 | Kiro | AWS-2 | matriz D-01 a D-14 verde pela CLI |
-| M2-03 | Build por unidade (apko, melange, lock, SBOMs) com as definições de imagem transplantadas do Git da V1 | nada na V2 | decisão D4 (executor compartilhado, que lê caminhos públicos do consumidor, ou workflows próprios); transplante das definições; build por unidade | D4, M3-02, M4-01 | Owner → Claude → Codex | AWS-2 | par `go1-26` e uma unidade Python construídos pela V2 e publicados no ECR DEV da V2 |
-| M2-04 | Gates antes da publicação: assinatura keyless com a identidade do workflow da V2, attestations SPDX e provenance, scan bloqueante, validação do destino | nada | contrato + implementação | M2-03 | Codex + Kiro | AWS-2 | run verde com evidência |
-| M2-05 | Publicação e registro de release (create-once, CL-12) | nada | contrato + implementação | M1-03, M2-04 | Claude → Codex | AWS-2 | release lida pelo `ReleaseRecords` real |
-| M2-06 | Execução HOM (cópia DEV → HOM entre contas, barreira por fase, registro HOM; G3, G4) | `plan_promotion` HOM | ambiente HOM da V2 (M3-13), mudança de porta G4/G6, caso de uso | M3-13, D8 | Claude → Codex | depois | R3 |
-| M2-07 | Recovery (`PlanRecovery` e execução; R2, G5, G6; P1–P3) | regras parciais | decisões P1–P3 + caso de uso | M2-06 | Owner → Claude → Codex | depois | R4 |
+| M2-03 | Build por unidade (apko, melange, lock, SBOMs) com as definições de imagem transplantadas do Git da V1 | nada na V2 | decisão D4 (executor compartilhado, que lê caminhos públicos do consumidor, ou workflows próprios); transplante das definições; build por unidade | D4, M3-02, M4-01 | Owner → Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | par `go1-26` e uma unidade Python construídos pela V2 e publicados no ECR DEV da V2 |
+| M2-04 | Gates antes da publicação: assinatura keyless com a identidade do workflow da V2, attestations SPDX e provenance, scan bloqueante, validação do destino | nada | contrato + implementação | M2-03 | Kiro (impl), rev. Codex | AWS-2 | run verde com evidência |
+| M2-05 | Publicação e registro de release (create-once, CL-12) | nada | contrato + implementação | M1-03, M2-04 | Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | release lida pelo `ReleaseRecords` real |
+| M2-06 | Execução HOM (cópia DEV → HOM entre contas, barreira por fase, registro HOM; G3, G4) | `plan_promotion` HOM | ambiente HOM da V2 (M3-13), mudança de porta G4/G6, caso de uso | M3-13, D8 | Claude (contrato) → Kiro (impl), rev. Codex | depois | R3 |
+| M2-07 | Recovery (`PlanRecovery` e execução; R2, G5, G6; P1–P3) | regras parciais | decisões P1–P3 + caso de uso | M2-06 | Owner → Claude (contrato) → Kiro (impl), rev. Codex | depois | R4 |
 | M2-08 | Exclusão de escritores (G1): na execução AWS, janela com sessão nomeada e invocação única no Actions, com concurrency group por destino; lease e fencing seguem OPEN | pré-condição documentada | desenho operacional | M4-01 | Owner + Claude | AWS-2 | G1 operacional registrado para a janela |
-| M2-09 | Gates globais do destino (`global_gates_passed`): conta do STS igual à configurada; bucket de registros com versionamento `Enabled` e a política esperada; repositórios ECR existentes com a mutabilidade esperada | só o booleano no `ExecutorContext` | contrato na CL-09 (e na CL-13 para o ECR) | M1-08, M1-06 | Claude → Codex | AWS-2 | A2-13 e N2 reproduzidos pela CLI na AWS |
+| M2-09 | Gates globais do destino (`global_gates_passed`): conta do STS igual à configurada; bucket de registros com versionamento `Enabled` e a política esperada; repositórios ECR existentes com a mutabilidade esperada | só o booleano no `ExecutorContext` | contrato na CL-09 (e na CL-13 para o ECR) | M1-08, M1-06 | Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | A2-13 e N2 reproduzidos pela CLI na AWS |
 | M2-10 | Produção da `Approval` DEV e HOM na V2 (quem aprova: contrato de runtime por unidade no build, consumidores ou operador) | fake | decisão do owner + CL-12 | M2-03, M1-03 | Owner → Claude | AWS-2 | aprovação DEV gravada create-once e lida |
 | M2-11 | Procedência da execução no relatório: operador, identidade AWS (ARN, nunca segredo), versão e SHA do executor, argumentos, carimbos UTC, SHA-256 das políticas | nada | esquema do relatório na CL-09 | M2-01 | Claude | AWS-2 | relatório JSON com os campos de procedência |
 
@@ -106,15 +106,15 @@ IDs estáveis: `M1-xx` persistência, `M2-xx` execução, `M3-xx` AWS, `M4-xx` o
 | M3-10 | Contrato da demonstração no runner GitHub Actions: janela, workflow/SHA registrados, invocação única, preflight GO/NO_GO, o que o §11 do acordo libera | — | na CL-09 | M3-03 | Claude + Kiro | AWS-2 | preflight executado antes da demonstração |
 | M3-11 | Segredos e tokens por modo, sem armazenar nada: token do GitHub com leitura de attestations, token do ECR por stdin, raiz TUF do Sigstore | — | plano na CL-14 | M1-07 | Claude + Kiro | AWS-2 | verificação real sem segredo em argumento, log ou arquivo |
 | M3-12 | Trilha de auditoria: o histórico de versões do S3 é a evidência das escritas; o `Event history` do CloudTrail cobre eventos de gerenciamento (IAM, ECR `PutImage`), não os eventos de dados do S3; eventos de dados por decisão do owner | — | decisão do owner (CL-10) | M3-02 | Owner + Kiro | AWS-2 | protocolo de leitura independente usado no aceite de M3-06 |
-| M3-13 | Ambiente HOM da V2 (conta 248908662184, sa-east-1), pela mesma IaC | — | extensão da CL-10 | M2-06 | Claude → Codex | depois | read-back do HOM |
+| M3-13 | Ambiente HOM da V2 (conta 248908662184, sa-east-1), pela mesma IaC | — | extensão da CL-10 | M2-06 | Claude (contrato) → Kiro (impl), rev. Codex | depois | read-back do HOM |
 
 ### M4 — Operação e entrada em operação
 
 | ID | Capacidade | Existe hoje | Falta | Depende de | Papel | Etapa | Pronto quando |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| M4-01 | Workflows da V2 com OIDC e concurrency por destino; cron só depois dos runs manuais | operator DEV criada, sem workflows publicados | workflow DEV usa a operator existente com perfil de web identity; build/publicação tem permissões adicionais ainda não concedidas e contrato próprio | M2-01, M2-03, M4-07 | Claude → Codex | AWS-2 (promote DEV e build) e depois | runs verdes por dispatch no SHA autorizado; sem ampliar a trust para Environment por inferência |
+| M4-01 | Workflows da V2 com OIDC e concurrency por destino; cron só depois dos runs manuais | operator DEV criada, sem workflows publicados | workflow DEV usa a operator existente com perfil de web identity; build/publicação tem permissões adicionais ainda não concedidas e contrato próprio | M2-01, M2-03, M4-07 | Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 (promote DEV e build) e depois | runs verdes por dispatch no SHA autorizado; sem ampliar a trust para Environment por inferência |
 | M4-02 | Settings: proteção de branch, required checks, Environments, revisor HOM (D8) | nada | decisão do owner | D8 | Owner | depois | registrado em `docs/` |
-| M4-03 | Saúde e alertas com dono e prazo | nada | métricas da V2 | M4-01 | Claude → Codex | depois | job de saúde verde |
+| M4-03 | Saúde e alertas com dono e prazo | nada | métricas da V2 | M4-01 | Claude (contrato) → Kiro (impl), rev. Codex | depois | job de saúde verde |
 | M4-04 | Runbooks (`resume`, `recover`, `reconcile`) | — | runbooks da V2 | M2-01, M2-07 | Claude + Kiro | depois | runbook executado em ambiente controlado |
 | M4-05 | Paridade (R1) e aceite hospedado dos cenários marcados | catálogo de 77 cenários | execução hospedada | M3-06 | Kiro | depois | R1 |
 | M4-06 | **Entrada em operação**: consumidores apontam para o ECR da V2; contrato de verificação do consumidor republicado; rollback por recovery da própria V2 (não existe V1 para onde voltar) | — | plano e ensaio | M2-07, M4-01 | Owner + Claude | depois | R6 |
@@ -122,7 +122,7 @@ IDs estáveis: `M1-xx` persistência, `M2-xx` execução, `M3-xx` AWS, `M4-xx` o
 | M4-08 | Documentação para consumidores (verificação, tags, composição) | `docs/` da V1 | transplante seletivo | M2-05 | Claude | depois | docs publicadas |
 | M4-09 | Itens herdados ainda abertos: D12 (SBOM Analytics e HGC-04 na V2 ou não); `main` do executor compartilhado sem proteção; alertas do Dependabot do site | inventário §15 | decisões | D12 | Owner | depois | cada item decidido |
 | M4-10 | Retenção e custo: recibos e evidências só crescem; versões de estado ilimitadas; retenção das build tags e dos referrers no ECR; artifacts do Actions | — | política declarada por ambiente | M3-02 | Claude → Owner | depois | política aplicada na IaC |
-| M4-11 | Empacotamento da CLI: versão por integração, `--version` com o SHA do Git, instalação no runner a partir do SHA pinado | `0.1.0.dev0` | regra + implementação; instalação pinada entra antes da demonstração Actions | M2-01 | Claude | AWS-2 | release da CLI reproduzível |
+| M4-11 | Empacotamento da CLI: versão por integração, `--version` com o SHA do Git, instalação no runner a partir do SHA pinado | `0.1.0.dev0` | regra + implementação; instalação pinada entra antes da demonstração Actions | M2-01 | Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | release da CLI reproduzível |
 
 ## 5. Caminho crítico até a demonstração real
 
@@ -132,10 +132,10 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 
 | Ordem | Item | Pronto quando |
 | --- | --- | --- |
-| 1 | CL-10 e CL-11 publicadas pelo Codex nesta rodada | base completa congelada nos briefs; Claude preservado |
+| 1 | CL-10 e CL-11 publicadas pelo Conductor (coordenação) nesta rodada | base completa congelada nos briefs; Claude preservado |
 | 2 | M3-01 inventário de ambiente limpo (Kiro, só leitura) | relatório entregue ao owner |
-| 3 | CO-06: Terraform pelo Kiro e driver S3 pelo Codex, com testes offline | ambas as entregas e revisão cruzada; D8j só bloqueia driver |
-| 4 | revisão independente Terraform pelo Codex e driver pelo Kiro, gate único; depois apply pelo owner | read-back distingue 57 recursos DEV, 6 bootstrap e operator externa; recursos Terraform coletados pelo autor exigem conferência do outro agente |
+| 3 | CO-06: Terraform pelo Kiro e driver S3 pelo Kiro, com testes offline (driver passado ao Kiro pela decisão C1 do owner de 2026-10-26) | ambas as entregas e revisão independente do Codex; D8j só bloqueia driver |
+| 4 | revisão independente Terraform pelo Codex e driver pelo Codex, gate único; depois apply pelo owner | read-back distingue 57 recursos DEV, 6 bootstrap e operator externa; recursos Terraform coletados pelo autor exigem conferência do outro agente |
 | 5 | M3-05 conformidade hospedada do S3 (Kiro), na janela autorizada | relatório hospedado; os dois adapters funcionam no bucket real e a política recusa o PUT sem condição |
 
 **AWS-2 — demonstração DEV real (= R2).**
@@ -156,8 +156,8 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 | Frente | Agora | Em seguida | Depois |
 | --- | --- | --- | --- |
 | Claude | fora desta rodada, worktree/branch preservadas | recebe a base publicada e os relatórios na retomada | contratos futuros conforme nova atribuição do owner |
-| Codex | coordenar/publicar a base e delegar Terraform ao Kiro; leitura AWS preliminar no escopo já autorizado | implementar driver S3 após D8j; revisar Terraform/22 mutantes; integrar CO-06 depois das duas revisões | CO-05 → CO-07 → CO-08, conforme dependências |
-| Kiro | implementar os 48 caminhos Terraform CL-10 em branch nova da base publicada; preservar KI-07 | revisar driver S3 do Codex; KI-09 conforme identidade/janela e conferência cruzada | KI-08 → M2-02 → KI-10, conforme bases e autorização própria |
+| Codex | revisar o Terraform/22 mutantes do Kiro; leitura AWS preliminar no escopo já autorizado | revisar o driver S3 do Kiro; revisão independente no gate da CO-06 (driver implementado pelo Kiro pela decisão C1 do owner de 2026-10-26) | CO-05 → CO-07 → CO-08, conforme dependências |
+| Kiro | implementar os 48 caminhos Terraform CL-10 em branch nova da base publicada; preservar KI-07 | implementar o driver S3 após D8j; KI-09 conforme identidade/janela e conferência cruzada (driver passado ao Kiro pela decisão C1 do owner de 2026-10-26, com revisão do Codex) | KI-08 → M2-02 → KI-10, conforme bases e autorização própria |
 | Owner | confirmar D8j; D5 confirmada pelo owner em 2026-10-26, opção A (#12 §10); Python/soak antes da política operacional | controles da fundação, perfil de leitura, principals da conformance e apply | janelas S3/ECR, D4, aprovação DEV e push; a trust OIDC da operator já foi escolhida e aplicada |
 
 ## 7. Decisões do owner que bloqueiam
