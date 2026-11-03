@@ -12,11 +12,15 @@ How the classification decides, and what sustains each part:
   UNAVAILABLE, ``RecordIntegrityError`` and ``RecordConflict`` are CONFLICT, and every other
   ``PortError`` is INDETERMINATE (``lifecycle/ports.py``). A port value of ``None`` is the
   port's confirmed absence. A CLI report that cannot be read, has another shape, contradicts
-  its own exit code or binds another environment, command or interval is INDETERMINATE.
+  its own exit code, or binds another environment, command, interval or query (a plan with
+  ``--release`` or ``--resume``, an inspect with ``--operation``) is INDETERMINATE.
 - **Three states (§6).** FAILURE when a signal failed; else INCONCLUSIVE when a reading did
-  not conclude or a signal is INCONCLUSIVE; else HEALTHY. HEALTHY therefore needs every
-  reading of the observation concluded: there is no optional reading, and the catalog can be
-  left out only as alternative (c) of D-KI33-5, whose signals then show as NOT_AVAILABLE.
+  not conclude or a signal is INCONCLUSIVE; else HEALTHY. Every observation carries the plan,
+  the inspect and the Actions listings, and the catalog except under alternative (c) of
+  D-KI33-5, whose signals then show as NOT_AVAILABLE. A reading the rules need and do not
+  find (an artifact, a unit history, the approval of an EXECUTABLE winner, the artifacts of a
+  completed run) is INDETERMINATE, never absence. Which write reports a reading consumes is
+  the caller's choice: after a run, the run's own (§11.2).
 - **Coherence (§6).** The caller asserts ``coherent`` when every reading ran inside the
   destination's serialization (D-KI33-6 (a)). The classifier cannot see the serialization;
   it only withdraws the assertion when a consumed write report overlaps the reading or
@@ -30,8 +34,9 @@ How the classification decides, and what sustains each part:
   started, with the owner and destination of the contract. INFORMATIONAL signals are never
   alerts (§5.1).
 - **No secret in the report (§11.1).** The report carries only closed values, identifiers
-  validated by the lifecycle types, instants, and the owner, destination and motive of the
-  contract, which ``health_contract`` validates. No text of a report or reading is copied.
+  validated by the lifecycle types or by a fixed pattern (artifact, unit, op_id, release,
+  workflow path), instants, and the owner, destination and motive of the contract, which
+  ``health_contract`` validates. No free text of a report or reading is copied.
 
 Pure: no I/O, no clock, no environment.
 """
