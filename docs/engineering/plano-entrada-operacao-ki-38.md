@@ -251,9 +251,9 @@ Cada fase só começa depois de a anterior ter a evidência de saída aceita, sa
 | F4 | HOM: IaC HOM, execução HOM, D8 | F2; D8 | GR-3 | decisão da D8 ausente; NO_GO HOM |
 | F5 | Recovery: contrato operacional, P1 a P3, execução controlada em DEV e em HOM | F2 para DEV, F4 para HOM; DEC-17 | GR-4 | alvo ausente ou indeterminado (§6.3) |
 | F6 | Operação: saúde por dispatch, runbooks ensaiados, paridade hospedada, docs dos consumidores, retenção aplicada | F2, F4 e F5, cada item na sua dependência | PC-01 a PC-06, GR-1 | saúde INCONCLUSIVA ou em FALHA; runbook sem ensaio |
-| F7 | Ensaio da KI-39, pelo brief do §9 | todos os gates com evidência aceita | o checklist do §8.5 preenchido | qualquer ponto de parada do ensaio |
-| F8 | GO ou NO_GO do owner, sobre o checklist | F7 | decisão registrada pelo owner | NO_GO: nada muda nos consumidores |
-| F9 | Adoção dos consumidores, dispatch em operação e cron eventual (§7) | GO | registros por consumidor e por dispatch | qualquer gatilho do §5.1 |
+| F7 | Ensaio da KI-39, pelo brief do §9 | a admissão do §5.2: GR-1 a GR-5 e GR-7 com evidência aceita, os componentes de GR-6 marcados "antes do ensaio" e a autorização do owner | o runbook de entrada executado e o checklist do §8.5 preenchido; GR-6 continua em LACUNA | qualquer ponto de parada do ensaio |
+| F8 | GO ou NO_GO do owner, com a assinatura ou a recusa do checklist | F7 | decisão registrada pelo owner; com GO, o checklist assinado | NO_GO: nada muda nos consumidores |
+| F9 | Adoção dos consumidores, dispatch em operação e cron eventual (§7) | GO | registros por consumidor e por dispatch: a evidência dos componentes de GR-6 marcados "no GO ou depois" (§5.2) | qualquer gatilho do §5.1 |
 
 **[PROP] O GO não é automático.** Nenhuma fase declara pronto. A F8 só registra o que o owner decide, e nenhuma contagem de fases ou de cartões a substitui.
 
@@ -278,6 +278,29 @@ Cada fase só começa depois de a anterior ter a evidência de saída aceita, sa
 | I-05 | alvo de rollback ausente, indeterminado ou com trust ou scan inválidos | §6.3; {CAT:77} |
 | I-06 | evidência citada no GO mudada ou expirada | D-KI38-1 |
 | I-07 | uma decisão de que a fase depende continua aberta | §8 |
+
+### 5.2 Admissão do ensaio e evidência de GR-6
+
+**[REQ]** R6 exige o runbook executado e o checklist de entrada em operação assinado pelo owner, além dos componentes de operação {RM:23}. Parte dessa evidência só nasce no ensaio e depois dele. Por isso, **[PROP]** o ensaio é admitido pelas condições abaixo, e não por GR-6 cumprido.
+
+| Componente de R6 {RM:23} | Quando surge a evidência | Onde |
+| --- | --- | --- |
+| workflows com dispatch | antes do ensaio | runs manuais por dispatch, D-1 a D-6 (§7) |
+| identidade OIDC e trava por destino | antes do ensaio | as janelas de F1 a F6, com o protocolo G1 (PC-03) |
+| kill switches | antes do ensaio | PC-06, CK-13 |
+| saúde e alertas com dono e prazo | antes do ensaio | PC-02, CK-09 |
+| runbooks `resume`, `recover` e `reconcile` | antes do ensaio | KI-35, com o ensaio próprio da M4-04 {RM:118} |
+| rollback por recovery | antes do ensaio | GR-4; o ensaio o repete (§6.6) |
+| runbook de entrada executado | no ensaio | F7, CK-06 |
+| checklist de entrada em operação preenchido | no ensaio | F7, §8.5 |
+| checklist assinado pelo owner | no GO ou depois | F8 |
+| consumidores apontando para o ECR da V2 | no GO ou depois | F9, A-3 a A-5 |
+| cron | no GO ou depois, se houver | F9, pela D-KI38-3 |
+
+- **Admissão do ensaio:** GR-1 a GR-5 e GR-7 com evidência aceita; os componentes marcados "antes do ensaio" com evidência aceita; as decisões do brief (§9); e a autorização do owner para o ensaio. Cada janela com efeito real precisa da própria autorização {CL09:834}.
+- **GR-6 continua em LACUNA durante o ensaio.** O ensaio produz o runbook executado e o checklist preenchido. O checklist não é preenchido antes do ensaio.
+- **O GO (F8)** depende de GR-1 a GR-5 e GR-7 cumpridos, dos componentes "antes do ensaio" e da evidência do ensaio. A assinatura do owner é parte do próprio GO.
+- **R6 só está cumprido** quando todos os componentes da tabela têm evidência aceita, inclusive os marcados "no GO ou depois". O cron conta, salvo emenda explícita do R6 (§8.4, D-KI38-3). Antes disso, nenhuma fase declara a V2 pronta {RM:14}.
 
 ## 6. Rollback por recovery da própria V2
 
@@ -350,7 +373,7 @@ São passos planejados. **Nada é habilitado por este documento.** Cada passo di
 | --- | --- | --- | --- |
 | A-1 | Inventário dos consumidores: quem, de qual registry e por qual referência hoje | owner e donos dos consumidores | **[ND]** sem tarefa (D-KI38-2) |
 | A-2 | Jornada do consumidor publicada e contrato de verificação republicado | KI-40 aceita; DEC-35 | PC-01 |
-| A-3 | Primeiro consumidor, num ambiente, por digest ou por `stable` | GO (F8), D-KI38-2 e janela de adoção (D-KI38-1) | GR-1 a GR-7 cumpridos |
+| A-3 | Primeiro consumidor, num ambiente, por digest ou por `stable` | GO (F8), D-KI38-2 e janela de adoção (D-KI38-1) | GR-1 a GR-5 e GR-7 cumpridos e os componentes de GR-6 anteriores à adoção (§5.2) |
 | A-4 | Verificação pelo consumidor: digest, assinatura, SPDX e provenance pelo contrato aceito | KI-40, critério 1 | PC-01 |
 | A-5 | Demais consumidores, na ordem decidida | D-KI38-2 | A-3 sem gatilho do §5.1 |
 
@@ -430,16 +453,18 @@ Nenhuma DEC do levantamento nem decisão de entrega aceita cobre os temas abaixo
 | --- | --- | --- | --- |
 | D-KI38-1 | Janela e forma do GO da entrada em operação | (a) um GO único para todos os ambientes, sobre o checklist do §8.5, válido para o SHA, a configuração e as evidências citadas; (b) um GO por ambiente, DEV antes de HOM, o que exige emenda do §1 do roadmap {RM:14} | (a): é o que o §1 do roadmap pede |
 | D-KI38-2 | Consumidores: quais, em que ordem, de qual ambiente e por qual referência | referência: (a) digest pinado; (b) tag `stable`; (c) por consumidor. Ambiente: DEV, HOM ou ambos | (a): o verificador da V2 trabalha por digest exato, nunca por tag {C14:14}, e uma promoção legítima durante a adoção não move um consumidor pinado. Com (b), a adoção exige congelar as promoções (§5) |
-| D-KI38-3 | Critérios de ativação do cron | (a) nenhum cron: só dispatch em janela; (b) cron só de leitura, como a saúde, depois dos runs manuais; (c) cron de escrita, com emenda da CL-09 §10 | (b), enquanto lease e fencing estiverem OPEN {CL09:1033} |
+| D-KI38-3 | Critérios de ativação do cron | (a) nenhum cron por ora: só dispatch em janela. Como adiamento, o componente cron de GR-6 continua em LACUNA; excluir o cron da definição de pronto exige emenda explícita do R6 {RM:23}; (b) cron só de leitura, como a saúde, depois dos runs manuais; (c) cron de escrita, com emenda da CL-09 §10 | (b), enquanto lease e fencing estiverem OPEN {CL09:1033} |
 | D-KI38-4 | Confirmar as exclusões do §1 do roadmap que não têm DEC: paralelismo físico e site | (a) confirmar fora do pronto; (b) exigir antes do GO | (a), registrada pelo owner, como pede a IN-18 para a D12 |
 | D-KI38-5 | Gatilho e autoridade do rollback depois do GO | (a) o owner decide cada rollback e abre a janela; (b) uma autorização prévia do owner para um alvo nomeado e um prazo, com emenda da CL-09 §10 | (a), até a KI-29 aceita |
 
 Como cada regra funciona em cada alternativa (lição 1):
 
-- **D-KI38-1 (b)** exige a emenda antes do GO de DEV.
-- **D-KI38-2 (b)** exige o congelamento do §5 durante a adoção.
-- **D-KI38-3 (c)** e **D-KI38-5 (b)** exigem emenda da CL-09 antes de valer.
-- As demais opções cabem no plano como está.
+- **D-KI38-1 (a)** cabe no plano como está. **D-KI38-1 (b)** exige a emenda antes do GO de DEV.
+- **D-KI38-2 (a)** cabe no plano como está. **D-KI38-2 (b)** exige o congelamento do §5 durante a adoção, e **D-KI38-2 (c)** o exige para os consumidores por tag.
+- **D-KI38-3 (a)** é adiamento. O componente cron de GR-6 continua em LACUNA, e R6 não se cumpre enquanto ele estiver aberto (§5.2). Tirar o cron da definição de pronto exige emenda explícita do R6 {RM:23}, pelo integrador, com decisão do owner. Este plano não a propõe nem a escolhe.
+- **D-KI38-3 (b)** produz um cron só de leitura. O R6 não diz quais workflows têm cron {RM:23}, então o owner registra, na própria D-KI38-3, se esse cron basta para o componente.
+- **D-KI38-3 (c)** e **D-KI38-5 (b)** exigem emenda da CL-09 antes de valer. **D-KI38-5 (a)** cabe no plano como está.
+- **D-KI38-4 (a)** cabe no plano como está. **D-KI38-4 (b)** acrescenta um gate novo, ainda sem tarefa (§8.3).
 
 ### 8.5 Checklist de evidências (entregável do §9)
 
@@ -483,7 +508,14 @@ Este checklist **não está preenchido**. Quem preenche é a KI-39, no ensaio, e
 | KI-41 | política e aplicação futura confirmadas | proposta aceita; RD-01 a RD-12 abertas; nada aplicado {K41:104} |
 | KI-29 | entrega aceita e base integrada | sem entrega aceita; a definição da KI-28 é proposta {K28:26-29} |
 
-Além da lista, faltam GR-1 a GR-7 cumpridos e as decisões D-KI38-1 a D-KI38-5 registradas.
+Além da lista, a admissão do ensaio é a do §5.2:
+
+- GR-1 a GR-5 e GR-7 cumpridos;
+- os componentes de GR-6 marcados "antes do ensaio";
+- as decisões D-KI38-1 a D-KI38-5 registradas;
+- a autorização do owner para o ensaio e para cada janela com efeito real.
+
+**GR-6 não entra na admissão:** o ensaio produz parte da evidência dele. O checklist não é preenchido antes do ensaio, e nenhuma autorização de efeito real é dispensada.
 
 **Escopo do ensaio:**
 
@@ -500,7 +532,7 @@ Além da lista, faltam GR-1 a GR-7 cumpridos e as decisões D-KI38-1 a D-KI38-5 
 - reativar a V1, que não existe mais;
 - trocar o aceite técnico por checklist vazio (KI-39 §5).
 
-**Aceite:** revisão do Codex no SHA exato; GO ou NO_GO só do owner, sem declaração automática de pronto (KI-39 §7).
+**Aceite:** revisão do Codex no SHA exato; GO ou NO_GO só do owner, sem declaração automática de pronto (KI-39 §7). R6 continua exigido por inteiro na conclusão (§5.2).
 
 ## 10. Lacunas de validação abertas
 
