@@ -1,0 +1,9 @@
+{
+  "gitVersion": "v3.1.3",
+  "gitCommit": "11926fa5bbbbde47e88fc006b625a17769b743b2",
+  "gitTreeState": "\"clean\"",
+  "buildDate": "2026-08-05T23:43:27Z",
+  "goVersion": "go1.26.5",
+  "compiler": "gc",
+  "platform": "darwin/arm64"
+}

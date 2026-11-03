@@ -1,0 +1,60 @@
+{
+  "purpose": "Outputs of the pinned tools for the ArtifactVerifier tests (KI-20 part 1, CL-14 increment 1). No real credential, account, registry or image.",
+  "fixtures": [
+    {
+      "path": "cosign-version.json",
+      "sha256": "fa0684e5d994a5baef7843cb119edfb29d1d8cc555ca8086de372d00c88639b9",
+      "bytes": 235,
+      "origin": "reproduction",
+      "tool": "cosign v3.1.3 (darwin/arm64, Homebrew build)",
+      "command": "cosign version --json",
+      "conditions": "env -i with PATH=/usr/bin:/bin and HOME and DOCKER_CONFIG set to an empty directory; no network needed; nothing written to that directory",
+      "captured_at": "2026-11-03T20:49:01Z",
+      "sanitized": "nothing to remove: no credential, account, path or request identifier"
+    },
+    {
+      "path": "trivy-report.json",
+      "sha256": "91660c972798faf650ede7df58d5d19a91c7fbd2aae912ee50555c958ef8114d",
+      "bytes": 1123,
+      "origin": "synthetic",
+      "tool": "none",
+      "command": "none",
+      "conditions": "shaped after the JSON report example of the Trivy v0.74 reporting documentation (https://trivy.dev/docs/v0.74/guide/configuration/reporting/): SchemaVersion 2, ArtifactName, Metadata.OS, Metadata.ImageConfig.os/architecture, Results[].Vulnerabilities[]; @REFERENCE@, @OS@ and @ARCHITECTURE@ are replaced by the tests; package, digests and CVE-2099-0001 are invented",
+      "captured_at": "2026-11-03 (session J)",
+      "sanitized": "no real image, package or vulnerability"
+    },
+    {
+      "path": "trivy-version-database-version-only.json",
+      "sha256": "8243c8c5d036d23f78112a901d22e7d91b97d80afa04d75b9b7c8242dcb7741d",
+      "bytes": 21,
+      "origin": "reproduction",
+      "tool": "trivy 0.74.0 (Homebrew build)",
+      "command": "trivy version --format json --cache-dir <dir>",
+      "conditions": "db/metadata.json held only {\"Version\":2}: Trivy omits VulnerabilityDB and exits 0 (the same output for a corrupt or empty metadata object)",
+      "captured_at": "2026-11-03T20:49:26Z",
+      "sanitized": "nothing to remove"
+    },
+    {
+      "path": "trivy-version-with-database.json",
+      "sha256": "d7feaf840d2f9ca7f842d9be9e1f7c0fa1d6c03254e7b5001c1a6345ddda688e",
+      "bytes": 162,
+      "origin": "reproduction",
+      "tool": "trivy 0.74.0 (Homebrew build)",
+      "command": "trivy version --format json --cache-dir <empty dir>",
+      "conditions": "the cache directory held only db/metadata.json, written by hand with {\"Version\":2,\"NextUpdate\":\"2026-11-04T00:00:00Z\",\"UpdatedAt\":\"2026-11-03T00:00:00Z\",\"DownloadedAt\":\"2026-11-03T06:00:00Z\"}; no database was downloaded; the times are synthetic",
+      "captured_at": "2026-11-03T20:49:14Z",
+      "sanitized": "nothing to remove"
+    },
+    {
+      "path": "trivy-version-without-database.json",
+      "sha256": "8243c8c5d036d23f78112a901d22e7d91b97d80afa04d75b9b7c8242dcb7741d",
+      "bytes": 21,
+      "origin": "reproduction",
+      "tool": "trivy 0.74.0 (Homebrew build)",
+      "command": "trivy version --format json --cache-dir <empty dir>",
+      "conditions": "empty cache directory: Trivy omits VulnerabilityDB and exits 0",
+      "captured_at": "2026-11-03T20:49:01Z",
+      "sanitized": "nothing to remove"
+    }
+  ]
+}

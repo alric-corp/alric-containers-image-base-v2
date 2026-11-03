@@ -1,0 +1,44 @@
+{
+  "SchemaVersion": 2,
+  "CreatedAt": "2026-11-03T00:00:00Z",
+  "ArtifactName": "@REFERENCE@",
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "OS": {
+      "Family": "wolfi",
+      "Name": "20230201"
+    },
+    "ImageID": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "DiffIDs": [
+      "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    ],
+    "ImageConfig": {
+      "architecture": "@ARCHITECTURE@",
+      "os": "@OS@",
+      "rootfs": {
+        "type": "layers",
+        "diff_ids": [
+          "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        ]
+      }
+    }
+  },
+  "Results": [
+    {
+      "Target": "@REFERENCE@ (wolfi 20230201)",
+      "Class": "os-pkgs",
+      "Type": "wolfi",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2099-0001",
+          "PkgID": "synthetic-lib@1.0.0-r0",
+          "PkgName": "synthetic-lib",
+          "InstalledVersion": "1.0.0-r0",
+          "FixedVersion": "1.0.0-r1",
+          "Status": "fixed",
+          "Severity": "LOW"
+        }
+      ]
+    }
+  ]
+}
