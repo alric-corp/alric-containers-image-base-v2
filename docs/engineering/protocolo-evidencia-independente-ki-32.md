@@ -3,10 +3,10 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-11-02 |
-| Estado | **PROTOCOLO documental e offline, para revisão (correção F1–F4).** Corrige os quatro achados P2 do REVIEW_RESULT do Codex sobre `623e284` (seção 10.1). Não cria trail nem logging, não habilita serviço, não escolhe custo, retenção nem a opção da DEC-13, P-6 ou RD-05, não chama a AWS e não duplica a implementação de recibos aceita. Nenhuma decisão do owner é presumida |
-| Task | KI-32, Issue #47; pedido de correção `IMPLEMENTATION_REQUEST` de SHA-256 do corpo `f0ca78ad2e85fcbd02743659dbee926ce7949dc8959aeebdf9aa31d20dbf95d3`; pedido original `daffee740732529210ddae1e29e507eefdcdc355717bee71aad16bcdd5dd3145` |
-| Base | `623e284411ef20968ab68e8813aa0cdf4acfb362`, a entrega original da KI-32 sobre o `develop` local `66c57a7e1cae62dac6327dbd1b247fc4311b4028`. A base não está no remoto; esta entrega não a publica |
-| Branch | `v2-71/kiro-ki32-correcao-f1-f4` (a branch original `v2-64/kiro-ki32-evidencia-independente` não muda) |
+| Estado | **PROTOCOLO documental e offline, para revisão (segunda correção, F2-R).** Corrige o achado P2 F2-R do REVIEW_RESULT do Codex sessão B sobre `19f9b65` (seção 10.1); F1, F3 e F4 já resolvidos na correção anterior. Não cria trail nem logging, não habilita serviço, não escolhe custo, retenção nem a opção da DEC-13, P-6 ou RD-05, não chama a AWS e não duplica a implementação de recibos aceita. Nenhuma decisão do owner é presumida |
+| Task | KI-32, Issue #47; pedido da 2ª correção `IMPLEMENTATION_REQUEST` de SHA-256 do corpo `778793ab123c12f4a75bc95d5acbbeb5f7c028cdfa57ac3a91f5fe01c6bb0671`; 1ª correção `f0ca78ad…`; pedido original `daffee74…` |
+| Base | `19f9b658c2420f95af5c329054f797211333a206`, a 1ª correção F1–F4 da KI-32 (sobre `623e284`, sobre o `develop` local `66c57a7e1cae62dac6327dbd1b247fc4311b4028`). A base não está no remoto; esta entrega não a publica |
+| Branch | `v2-77/kiro-ki32-correcao-f2r` (as branches `v2-64/kiro-ki32-evidencia-independente` e `v2-71/kiro-ki32-correcao-f1-f4` não mudam) |
 | Autoria | Kiro Worker, despachado pelo Kiro Conductor por decisão do owner (onda 1 e DEC-41, com a correção registrada no #10, e a decisão de 2026-11-02 de levar a KI-32 a um Kiro Worker depois do PASS da correção da KI-41) |
 | Revisão | Codex, sessão B: revisão dirigida; `REVIEW_RESULT` no SHA exato, separado do `IMPLEMENTATION_REPORT`; aceite e DEC-13 são do owner |
 | Escopo de arquivos | só este documento. Nenhum contrato, política, Terraform ou código muda |
@@ -138,15 +138,23 @@ Não há uma regra única de ausência. "Lista vazia" e "código de erro" signif
 | Operação / objeto | O que é ausência | O que NÃO é ausência | Fonte |
 | --- | --- | --- | --- |
 | **Enumeração completa de um prefixo** (estados/recibos/evidências) | zero entradas na enumeração completa retorna `None`/`()`, **sem erro HTTP**: é ausência válida do registro, não uma falha | uma página incompleta, truncada ou com erro no meio da enumeração: não concluída, nunca ausência | {G2 §8.1 item 4; CL-07} |
-| **GET da versão corrente de um estado** | `NoSuchKey` quando a chave nunca teve versão corrente | `NoSuchKey` após um marcador de exclusão: a chave existiu; é o estado atual, não ausência do histórico | {CL-07 §A.4} |
+| **GET da versão corrente de um estado** | `404 NoSuchKey` → `None`: ausência corrente confirmada, **igual** para a chave nunca escrita e para a chave cujo corrente é um marcador de exclusão (o adapter não distingue as duas) | a ausência **histórica**: `None` não a prova (uma chave já escrita e depois com marcador dá o mesmo `None`); e a ausência corrente, contratada, não é negada por essa limitação | {CL-07 §A.4 (linhas 109–115, 404 `NoSuchKey` → `None` nos dois casos; distinção por versões fica para a validação hospedada)} |
 | **GET de uma versão já enumerada** (`versionId`) | nunca: a versão foi listada e deve existir | `NoSuchKey`/`NoSuchVersion` numa versão enumerada é `RecordIntegrityError`, não ausência | {G2 §8.1} |
 | **Recibo/evidência create-once** | enumeração completa vazia | uma versão não-null com zero marcadores é a existência correta; o 412 sozinho não prova essa integridade | {G2; CL-07} |
-| **Tag/imagem num repositório ECR existente** | só o par `(400, ImageNotFoundException)` do `describe_tag`/`read_stable` conclui ausência da tag | zero entradas sem esse código, ou duas ou mais entradas: `Indeterminate` | {CL-13 §5.3, §5.5} |
+| **Tag/imagem por tag no ECR** (`describe_tag`/`read_stable`) | só o par `(400, ImageNotFoundException)` do `DescribeImages` conclui ausência da tag | zero entradas sem esse código, ou duas ou mais entradas: `Indeterminate` | {CL-13 §5.3, §5.5} |
+| **Manifesto por digest no ECR** (`get_manifest`/`BatchGetImage`) | — | HTTP 200 com `images=()` e uma falha `ImageNotFound` ligada ao digest pedido é `RecordIntegrityError`, **sem** `PutImage`: o candidato aprovado nos gates não está no repositório por digest. Não é o par `(400, ImageNotFoundException)` do `DescribeImages` por tag nem ausência normal da porta | {CL-13 §6.2 W4, §7.3; a resposta de [BatchGetImage](https://docs.aws.amazon.com/AmazonECR/latest/APIReference/API_BatchGetImage.html) traz `images` e `failures` por item} |
 | **Repositório ECR** | — | `(400, RepositoryNotFoundException)` é `Indeterminate` (destino errado ou não provisionado), **não** ausência do registro | {CL-13 §5, §7} |
 | **`DeleteObjects` (lote)** | — | um único status HTTP não cobre a API: há resultados e erros **por chave** no corpo da resposta, lidos individualmente | {CL-10 §4.3; [DeleteObjects](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html)} |
 | **Infraestrutura (KI-09)** | S3 bucket `head-bucket (404)`; ECR `RepositoryNotFoundException`; IAM `NoSuchEntity`; config de registry/PAB/lifecycle/Object Lock pelos "not found" próprios | `403`/`401` nunca é ausência, é achado | {CL-10 §9.1, §9.2, §9.3} |
 
-Em todos os casos, `AccessDenied` (401/403) e `Indeterminate` (throttling, 5xx, resposta perdida, status sem linha própria) ficam **distintos** da ausência e entre si; nunca se conclui a partir de uma resposta parcial, e a política create-once é preservada {CL-13 §5.3, §7}. Códigos de saída da CLI: só `254` com o código esperado conta como resultado; `252`/`253`/`255` invalidam a verificação, repetida uma vez e, persistindo, registrada como `NOT_PROVEN` {CL-10 §9.1}.
+`AccessDenied` e `Indeterminate` ficam **distintos** da ausência e entre si, mas a classificação de um 401/403 depende da **operação e da fase**, pelas tabelas existentes, e não é uma regra única (correção F2-R):
+
+- **Leitura corrente do S3** (`get` em `read`): 403 é `AccessDenied` (a leitura foi recusada); 404 `NoSuchBucket`, 5xx, `ResponseLost` ou status/código sem linha própria é `Indeterminate` {CL-07 §A.4}.
+- **Releitura depois de uma escrita aceita** (`get` depois de `put` aceito): até um 403 é `Indeterminate` com `write_accepted=True` — a escrita foi aceita, mas a confirmação por leitura falhou; não se perde que a escrita ocorreu {CL-07 §A.5 (linha 129); G2 §8.1 item 5, mesma distinção na verificação create-once}.
+- **ECR:** 401/403 é `AccessDenied` nas operações da porta {CL-13 §5.3}.
+- Um `StorageError(401, 'NotAuthorized')` é um dublê **defensivo** dos testes e fica fora da tabela de leitura do S3; reproduz `Indeterminate`, e não se afirma que tenha ocorrido no S3 real.
+
+Nunca se conclui a partir de uma resposta parcial, e a política create-once é preservada {CL-13 §5.3, §7}. Códigos de saída da CLI: só `254` com o código esperado conta como resultado; `252`/`253`/`255` invalidam a verificação, repetida uma vez e, persistindo, registrada como `NOT_PROVEN` {CL-10 §9.1}.
 
 ## 4. Casos de borda, requisição vs read-back, tempo e vínculo de ambiente
 
@@ -177,8 +185,8 @@ A **requisição** é a intenção de escrever: um `PutObject` condicional, um a
 
 A classificação por operação e objeto está na seção 3.5. As formas contratadas, separadas por camada (correção F2):
 
-- **Dados S3:** enumeração completa vazia (`None`/`()`, sem erro HTTP) é ausência válida do registro; `NoSuchKey` na versão corrente é ausência corrente; `NoSuchKey`/`NoSuchVersion` numa versão já enumerada é `RecordIntegrityError`, não ausência {G2 §8.1 item 4; CL-07 §A.4}.
-- **ECR:** `(400, ImageNotFoundException)` é ausência de tag/imagem num repositório existente; `(400, RepositoryNotFoundException)` é `Indeterminate`, não ausência {CL-13 §5.3, §5.5, §7}.
+- **Dados S3:** enumeração completa vazia (`None`/`()`, sem erro HTTP) é ausência válida do registro; o GET corrente `404 NoSuchKey` → `None` é ausência corrente, igual para a chave nunca escrita e para a que tem marcador corrente, sem provar ausência histórica; `NoSuchKey`/`NoSuchVersion` numa versão já enumerada é `RecordIntegrityError`, não ausência {G2 §8.1 item 4; CL-07 §A.4}.
+- **ECR:** por tag, `(400, ImageNotFoundException)` do `DescribeImages` é ausência da tag num repositório existente; por digest, HTTP 200 com `images=()` e falha `ImageNotFound` é `RecordIntegrityError` (sem `PutImage`), não ausência; `(400, RepositoryNotFoundException)` é `Indeterminate`, não ausência {CL-13 §5.3, §5.5, §6.2 W4, §7}.
 - **Infraestrutura (KI-09):** bucket ausente (`head-bucket` 404), repositório ausente (`RepositoryNotFoundException`), role/política ausente (`NoSuchEntity`), configuração de registry ausente (`RegistryPolicyNotFoundException`), bloqueio público ausente (`NoSuchPublicAccessBlockConfiguration`), lifecycle ausente (`NoSuchLifecycleConfiguration`) e Object Lock ausente (`ObjectLockConfigurationNotFoundError`) {CL-10 §9.2, §9.3}.
 
 `AccessDenied` (401/403) e `Indeterminate` nunca são ausência. Uma lista vazia parcial ou com erro não prova ausência.
@@ -243,7 +251,7 @@ O owner decide, na DEC-13 e na P-6, **se** liga um trail de eventos de dados do 
 
 ## 8. Pacote de evidências
 
-Fora do Git, no pacote da correção F1–F4 (`_out/kiro/ki32-correcao-f1-f4/`): o registro de início, `SHA256SUMS`, `IMPLEMENTATION_REPORT.md` (agente Kiro Worker) e `REVIEW_REQUEST.md` ao Codex (solicitante Kiro Conductor; revisão dirigida da sessão B), no formato da CL-16, validados pelo parser em `a84519d674b5dd592161dcf0c1332768abf70150`. Os handoffs não contêm caminhos locais, IDs de conta, ARNs nem nomes de roles ou buckets. A suíte não é exigida: nenhum teste lê este arquivo {Issue #47 §9; pedido §"Verificações e entrega"}.
+Fora do Git, no pacote da 2ª correção F2-R (`_out/kiro/ki32-correcao-f2r/`): o registro de início, `SHA256SUMS`, `IMPLEMENTATION_REPORT.md` (agente Kiro Worker) e `REVIEW_REQUEST.md` ao Codex (solicitante Kiro Conductor; revisão dirigida da sessão B), no formato da CL-16, validados pelo parser em `a84519d674b5dd592161dcf0c1332768abf70150`. Os handoffs não contêm caminhos locais, IDs de conta, ARNs nem nomes de roles ou buckets. A suíte não é exigida: nenhum teste lê este arquivo {Issue #47 §9; pedido §"Verificações e entrega"}.
 
 ## 9. Matriz resultado → fonte → leitor → conferente (entregável do §9)
 
@@ -253,11 +261,11 @@ Os três papéis são distintos (correção F1): o **autor do efeito** escreveu;
 | --- | --- | --- | --- | --- | --- |
 | R-REC recibo | objeto create-once; a prova 412 é de janela de conformidade autorizada (KI-08) | coletor operacional (KI-21) | conteúdo e integridade create-once pela G2/CL-07: uma versão não-null, zero marcadores | chave + `versionId` + run/SHA | lista completa vazia (`None`/`()`) = ausência válida; versão enumerada sumida = `RecordIntegrityError` |
 | R-EVI evidência | objeto create-once | coletor operacional (KI-21) | igual a R-REC, pela G2 | chave + `versionId` + run/SHA | igual a R-REC |
-| R-EST estado | lista de versões (corrente, não correntes, marcadores) + conteúdo da versão | coletor operacional (KI-21) | CL-07 §A: estado aponta para a release/digest esperados; a KI-09 **não** lê este conteúdo | chave + `versionId`, `IsLatest` + run/SHA | GET corrente `NoSuchKey`; GET de versão enumerada `NoSuchKey`/`NoSuchVersion` = `RecordIntegrityError` |
+| R-EST estado | lista de versões (corrente, não correntes, marcadores) + conteúdo da versão | coletor operacional (KI-21) | CL-07 §A: estado aponta para a release/digest esperados; a KI-09 **não** lê este conteúdo | chave + `versionId`, `IsLatest` + run/SHA | GET corrente `404 NoSuchKey` → `None` (igual para nunca-escrita e marcador corrente, sem provar ausência histórica); GET de versão enumerada `NoSuchKey`/`NoSuchVersion` = `RecordIntegrityError` |
 | R-TF estado Terraform | existência de versão corrente de `*.tfstate`, sem `.tflock` | KI-09 (R-04) | versão corrente presente, **sem ler conteúdo** | chave + versão corrente | sem lock preso |
 | R-DEL exclusão | negação observada + permanência na lista | coletor operacional (KI-21) | 403 por Deny e objeto ainda listado (G2/CL-07); Deny configurado pela KI-09 (R-01) | `v2/*` sob `DenyRecordDeletion` | tentativa recusada ≠ exclusão permanente histórica (seção 4.4) |
-| R-ECR-IMG imagem | digest do manifesto por `describe_tag` | coletor operacional (KI-21) | CL-13: digest esperado; a KI-09 (R-02) só confere mutabilidade/scanning do repositório | digest no `registryId`/região esperados + run/SHA | só `(400, ImageNotFoundException)` = tag ausente; `RepositoryNotFoundException` = `Indeterminate` |
-| R-ECR-STABLE `stable` | digest a que `stable` aponta (`read_stable`) | coletor operacional (KI-21) | CL-13: exatamente uma entrada, digest conferido; a KI-09 não lê o digest promovido | digest, não a tag móvel + run/SHA | tag ausente (`ImageNotFoundException`) ≠ repositório ausente (`RepositoryNotFoundException`, `Indeterminate`) |
+| R-ECR-IMG imagem | digest do manifesto por `describe_tag` (tag) e `get_manifest` (digest) | coletor operacional (KI-21) | CL-13: digest esperado; a KI-09 (R-02) só confere mutabilidade/scanning do repositório | digest no `registryId`/região esperados + run/SHA | por tag: `(400, ImageNotFoundException)` = tag ausente; por digest: 200 com `images=()` + `ImageNotFound` = `RecordIntegrityError`, sem `PutImage`; `RepositoryNotFoundException` = `Indeterminate` |
+| R-ECR-STABLE `stable` | digest a que `stable` aponta (`read_stable`) | coletor operacional (KI-21) | CL-13: exatamente uma entrada, digest conferido; a KI-09 não lê o digest promovido | digest, não a tag móvel + run/SHA | tag ausente (`ImageNotFoundException`) ≠ falha por digest (`ImageNotFound` = `RecordIntegrityError`) ≠ repositório ausente (`RepositoryNotFoundException`, `Indeterminate`) |
 
 ## 10. Verificações de conformidade desta entrega
 
@@ -265,13 +273,14 @@ Os três papéis são distintos (correção F1): o **autor do efeito** escreveu;
 - KI-41, KI-31 e KI-30 são citadas como propostas pelo SHA, com o estado de cada uma (KI-41 PASS sem aceite; KI-31 e KI-30 em revisão); nenhuma é tratada como decidida.
 - Cada critério do §7 tem a sua seção (seção 3 = critério 1; seção 5 = critério 2; seção 6 = critério 3), e os entregáveis do §9 estão nas seções 6 (nota de decisão) e 9 (matriz).
 - Nada é dado como implementado ou validado na AWS; nenhum trail, logging ou evento de dados é criado ou habilitado; nenhum serviço, custo, retenção ou opção da DEC-13, P-6 ou RD-05 é escolhido.
-- O `git diff --check` fica limpo e o diff contra o SHA-base (`623e284`) tem só este arquivo.
+- O `git diff --check` fica limpo e o diff contra o SHA-base (`19f9b65`) tem só este arquivo.
 
-### 10.1 Correções do REVIEW_RESULT do Codex (F1–F4) e suas regressões
+### 10.1 Correções dos REVIEW_RESULT do Codex e suas regressões
 
-Esta revisão corrige os quatro achados P2 do [REVIEW_RESULT do Codex](https://github.com/alric-corp/alric-containers-image-base-v2/issues/47#issuecomment-6590024189) sobre `623e284`. As regressões que cada correção deve evitar ficam descritas no documento:
+A 1ª correção (sobre `623e284`, [REVIEW_RESULT](https://github.com/alric-corp/alric-containers-image-base-v2/issues/47#issuecomment-6590024189)) resolveu F1–F4; a 2ª correção (sobre `19f9b65`, [REVIEW_RESULT da sessão B](https://github.com/alric-corp/alric-containers-image-base-v2/issues/47#issuecomment-6592433384)) resolve o F2-R remanescente. As regressões que cada correção deve evitar ficam descritas no documento:
 
 - **F1** (seções 3.2, 3.4, 4.1, 6 e 9): o read-back de infraestrutura da KI-09 (só configuração, sem objetos de dados) é separado da coleta e conferência operacional ligada à KI-21 (dados, por run autorizado). Regressão evitada: infraestrutura conforme com estado ou `stable` errado **não** satisfaz R2; autor do efeito, coletor e conferente ficam separados; o relatório identifica Go/Python e o run exato; M3-12 é a trilha de auditoria, não o read-back da KI-09.
 - **F2** (seções 3.5 e 4.5): a ausência é classificada por operação e objeto (enumeração completa vazia; GET corrente; GET de versão enumerada; imagem/tag; repositório; `DeleteObjects` por chave), com `AccessDenied` e `Indeterminate` distintos. Regressão evitada: resultado válido vazio não vira não comprovado, e uma versão enumerada que sumiu é `RecordIntegrityError`, não ausência; tag ausente ≠ repositório ausente.
+- **F2-R** (segunda correção, seções 3.5, 4.5 e 9): o GET corrente do S3 dá `None` nas **duas** histórias (chave nunca escrita e chave com marcador corrente), mantendo separada a limitação de ausência histórica {CL-07 §A.4}; acrescentada a linha do `get_manifest`/`BatchGetImage` por digest, em que 200 com `images=()` e falha `ImageNotFound` é `RecordIntegrityError` **sem** `PutImage` {CL-13 §6.2 W4, §7.3}; e `AccessDenied`/`Indeterminate` é vinculado à operação e à fase (leitura corrente vs releitura após escrita aceita, em que até 403 é `Indeterminate` com `write_accepted=True`) {CL-07 §A.4, §A.5}, com o 401 defensivo fora da tabela do S3. Regressão evitada: duas histórias com o mesmo GET corrente; tag ausente vs falha por digest vs repositório ausente; leitura S3 recusada antes e depois de escrita aceita; e os casos de F2 já corrigidos (enumeração vazia, paginação incompleta/erro, versão enumerada sumida, múltiplas versões, marcador, `null`, `DeleteObjects` por chave) preservados.
 - **F3** (seções 4.4, 5.2 A1 e nota de decisão): versão, instante, intervalo de coleta e prova de exclusão são separados; `versionId` não é relógio; listagem não reconstrói exclusão permanente, autoria nem snapshot. Regressão evitada: duas histórias com a mesma listagem não recebem conclusões históricas diferentes pela A1; leituras intercaladas não recebem garantia de snapshot.
 - **F4** (seções 4.3, 4.7, 5.1 e 5.2): a matriz inclui o access logging do S3 (A5) com seus limites best-effort e forma de custo; a A4 é corrigida pela forma de custo do CloudTrail Lake; a disponibilidade do Event history é separada da autorização de consulta e da habilitação de eventos de dados; o cálculo do ECR é condicionado à opção RD-05 (a)/(b)/(c). Regressão evitada: cada alternativa de auditoria e a RD-05 (a)/(b)/(c) são conferíveis, sem escolher valor ou serviço.
