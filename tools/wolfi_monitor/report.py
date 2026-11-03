@@ -144,6 +144,20 @@ def load_collections(dirs):
     return out
 
 
+def _notice_id(record):
+    """The number of a notice: ``meta.number``, or the last segment of its URL; the URL otherwise."""
+    number = (record.get('meta') or {}).get('number')
+    if isinstance(number, int) and not isinstance(number, bool):
+        return number
+    tail = record['url'].rstrip('/').rsplit('/', 1)[-1]
+    return int(tail) if tail.isdigit() else record['url']
+
+
+def _index_id(record):
+    """The architecture of an index read (``meta.arch``); without it, the URL, so distinct indexes never merge."""
+    return (record.get('meta') or {}).get('arch') or record['url']
+
+
 def _grouped(items, key):
     groups = collections.defaultdict(list)
     for item in items:
@@ -248,7 +262,7 @@ def _notice_reasons(collected, list_records, acknowledged, ids):
         else:
             reasons.append(f'página de discussões não lida ({_state_text(result)}): avisos novos não detectados')
     notices = [item for item in collected if item[2]['kind'] == 'discussion']
-    for number, items in _grouped(notices, lambda r: (r.get('meta') or {}).get('number')):
+    for number, items in _grouped(notices, _notice_id):
         result = observations.resolve(items, ids)
         sources.append(observations.summary('discussion', number, result))
         if result['state'] != STATE_READ:
@@ -340,7 +354,7 @@ def _mapping(collected, loaded_locks, key_path, key_sha, previous, generated_at,
                                else 'chave publicada com leituras sem ordem demonstrada, e uma delas difere '
                                     'da chave fixada')
     indexes_seen = [item for item in collected if item[2]['kind'] == 'apkindex']
-    for arch, items in _grouped(indexes_seen, lambda r: (r.get('meta') or {}).get('arch')):
+    for arch, items in _grouped(indexes_seen, _index_id):
         result = observations.resolve(items, ids)
         sources.append(observations.summary('apkindex', arch, result))
         by_label = {(ids.get(b), r['label']): r for b, _, r in items}

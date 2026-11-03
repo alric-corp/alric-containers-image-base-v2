@@ -225,6 +225,44 @@ class PageAndNoticeOrderTest(OrderCase):
                       result['withdrawal']['reasons'])
 
 
+class SourceIdentityTest(OrderCase):
+    def test_notices_without_meta_number_are_told_apart_by_their_url(self):
+        # the development collection of the first delivery recorded notices with meta {'title'} only
+        directory = self.collection('sem-numero', instant(1))
+        with open(os.path.join(directory, 'coleta.json'), encoding='utf-8') as handle:
+            document = json.load(handle)
+        body = read_fixture('discussao-63043-amostra.html')
+        with open(os.path.join(directory, 'files', 'aviso-2'), 'wb') as handle:
+            handle.write(body)
+        document['records'].append({'label': 'aviso-2', 'kind': 'discussion', 'method': 'GET', 'outcome': 'ok',
+                                    'url': 'https://github.com/orgs/wolfi-dev/discussions/63043', 'meta': {},
+                                    'started_at': iso(instant(1)), 'finished_at': iso(instant(1)),
+                                    'sha256': hashlib.sha256(body).hexdigest(), 'file': 'files/aviso-2'})
+        for record in document['records']:
+            if record['kind'] == 'discussion':
+                record['meta'] = {'title': 'x'}
+        with open(os.path.join(directory, 'coleta.json'), 'w', encoding='utf-8') as handle:
+            json.dump(document, handle)
+        result = self.verify([directory])
+        notices = sorted(o['source'] for o in result['observations'] if o['kind'] == 'discussion')
+        self.assertEqual(notices, [63043, 78775])
+        self.assertEqual(result['withdrawal']['reasons'], ['aviso 63043 sem lista anexada reconhecida'])
+
+    def test_indexes_without_architecture_do_not_merge(self):
+        directory = self.collection('sem-arch', instant(1))
+        with open(os.path.join(directory, 'coleta.json'), encoding='utf-8') as handle:
+            document = json.load(handle)
+        record = next(r for r in document['records'] if r['kind'] == 'apkindex')
+        record['meta'] = {}
+        other = dict(record, label='indice-arm', url='https://packages.wolfi.dev/os/aarch64/APKINDEX.tar.gz')
+        document['records'].append(other)
+        with open(os.path.join(directory, 'coleta.json'), 'w', encoding='utf-8') as handle:
+            json.dump(document, handle)
+        result = self.verify([directory])
+        self.assertEqual(sorted(result['mapping']['indexes']), sorted([INDEX_URL, other['url']]))
+        self.assertEqual(result['mapping']['recipe_states'], {'index_unavailable': 4})
+
+
 class IndexAndTreeOrderTest(OrderCase):
     def test_tree_change_follows_the_instants_not_the_arguments(self):
         # the review case: the later tree no longer has openjdk-21.yaml

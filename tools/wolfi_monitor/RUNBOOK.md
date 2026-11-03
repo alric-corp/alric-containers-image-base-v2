@@ -130,7 +130,7 @@ Em `coletar`, a saída 11 indica que algum GET falhou; o `coleta.json` diz qual 
 ## 6. Tempo e janelas
 
 - **Instantes da coleta:** cada GET registra o início e o fim. O relatório dá a janela observada, da primeira leitura à última, e separa as datas declaradas das cópias registradas.
-- **Várias leituras da mesma fonte:** quando as coletas trazem a mesma fonte mais de uma vez, a ordem temporal decide, nunca a ordem dos `--coleta`. A fonte é a URL da lista ou da página, o número do aviso, a arquitetura do APKINDEX, a URL da chave ou a árvore de `wolfi-dev/os`.
+- **Várias leituras da mesma fonte:** quando as coletas trazem a mesma fonte mais de uma vez, a ordem temporal decide, nunca a ordem dos `--coleta`. A fonte é a URL da lista ou da página, o número do aviso (o `meta.number` ou, sem ele, o fim da URL), a arquitetura do APKINDEX (sem `meta.arch`, a URL), a URL da chave ou a árvore de `wolfi-dev/os`.
   - Leituras com os mesmos bytes concordam, em qualquer ordem.
   - Fora isso, a leitura atual é a que começa depois do fim de todas as outras. Uma falha só fica superada por um sucesso posterior, e um sucesso nunca esconde uma falha posterior. Janelas que se sobrepõem, ou que só se tocam, não demonstram ordem.
   - A data de uma cópia declarada não é observada. Entre leituras que divergem, ela deixa a ordem sem demonstração.
