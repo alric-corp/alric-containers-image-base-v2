@@ -126,4 +126,3 @@ m:wolfi
 t:1793152761
 c:de921786d6135bfb3c94c2ef20fc8d1ee0ec1d7c
 D:alsa-lib freetype giflib java-cacerts lcms2 libfontconfig1 libjpeg-turbo libx11 libxext libxi libxrender libxtst so:ld-linux-x86-64.so.2 so:libX11.so.6 so:libXext.so.6 so:libXi.so.6 so:libXrender.so.1 so:libXtst.so.6 so:libasound.so.2 so:libc.so.6 so:libfreetype.so.6 so:libgif.so.7 so:libjpeg.so.8 so:liblcms2.so.2 so:libm.so.6 so:libpng16.so.16 so:libz.so.1 ttf-dejavu zlib
-
