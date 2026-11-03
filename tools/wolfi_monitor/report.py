@@ -12,28 +12,35 @@ import collections
 import hashlib
 import json
 import os
+import re
 
-from . import __version__, apkindex, fetch, locks, recipes, withdrawals
+from . import __version__, apkindex, fetch, locks, observations, recipes, withdrawals
+from .observations import READ, STATE_FAILED, STATE_READ, STATE_UNORDERED
 
 REPORT_SCHEMA = 1
 FINDING, INCONCLUSIVE, CLEAR, NOT_REQUESTED = 'ACHADO', 'INCONCLUSIVO', 'SEM_ACHADO', 'NAO_SOLICITADO'
 EXIT = {CLEAR: 0, FINDING: 10, INCONCLUSIVE: 11}
-READ = ('ok', 'declared')  # observed by GET in this run, or a declared local copy
 KEY_SUFFIX = 'wolfi-signing.rsa.pub'
+KINDS = frozenset({'withdrawal_list', 'discussion', 'discussions_page', 'apkindex', 'signing_key', 'recipe_branch',
+                   'recipe_tree'})
+_SHA256 = re.compile(r'[0-9a-f]{64}')
 
 BINDING = {
     'reads': [
         {'what': 'fontes públicas do Wolfi (listas de retirada, páginas das Discussions, APKINDEX, chave '
                  'pública, ramo e árvore de wolfi-dev/os)',
          'where': 'internet pública, só os hosts de fetch.ALLOWED_HOSTS, por GET sem credencial',
-         'verified_by': 'host conferido antes de cada GET e de cada redirecionamento; SHA-256 de cada corpo '
-                        'gravado na coleta e conferido de novo aqui; APKINDEX pela assinatura com a chave fixada'},
+         'verified_by': 'host conferido antes de cada GET e de cada redirecionamento; existência, posição dentro '
+                        'da coleta e SHA-256 de cada corpo lido conferidos de novo aqui, antes do veredito; '
+                        'APKINDEX pela assinatura com a chave fixada; repetições de uma fonte escolhidas pelos '
+                        'instantes observados (observations.py)'},
         {'what': 'locks apko das imagens',
          'where': 'arquivos locais indicados no manifesto de locks',
-         'verified_by': 'SHA-256 de cada lock contra o manifesto'},
+         'verified_by': 'SHA-256 de cada lock contra o expected_sha256 obrigatório do manifesto'},
     ],
     'writes': [{'what': 'relatório e entradas', 'where': 'diretório local --saida', 'verified_by': 'SHA-256 '
-                'de cada arquivo listado no próprio relatório'}],
+                'de entradas.jsonl no próprio relatório; cada arquivo gravado por arquivo temporário e os.replace, '
+                'que substitui um link simbólico em vez de segui-lo'}],
     'factory_environments': 'nenhum: DEV, HOM e recovery, em S3 e ECR, não são lidos nem escritos; '
                             'a publicação vigente das imagens não é verificada',
 }
@@ -45,6 +52,9 @@ NOT_COVERED = [
     'retenção ou cópia de APK (fatia 2, depois da DEC-24)',
     'a lista não traz arquitetura: um nome na lista vale para todas as arquiteturas do lock',
     'frescor do índice: a assinatura prova origem e integridade, não que o índice seja o mais recente',
+    'um manifesto de locks sem nenhum lock não prova cobertura de imagens (ver lock_manifest.locks)',
+    'repeated: true diz que o estado já estava no relatório anterior, não que a coleta é posterior '
+    '(ver source_window dos dois relatórios)',
 ]
 
 
@@ -52,31 +62,93 @@ class InputError(ValueError):
     """An input cannot be used (missing file, hash mismatch, bad format)."""
 
 
+def _body_path(base, record):
+    """The body file of a record, which must stay inside the collection directory."""
+    name = record.get('file')
+    if not isinstance(name, str) or not name or os.path.isabs(name):
+        raise InputError(f'registro sem corpo válido: {record["label"]}')
+    root = os.path.realpath(base)
+    path = os.path.realpath(os.path.join(root, name))
+    if path == root or os.path.commonpath([root, path]) != root:
+        raise InputError(f'corpo fora do diretório da coleta: {record["label"]}')
+    return path
+
+
 def _read_record_body(base, record):
-    path = os.path.join(base, record['file'])
+    """The body of a read record, checked against the SHA-256 the collection recorded."""
+    expected = record.get('sha256')
+    if not isinstance(expected, str) or not _SHA256.fullmatch(expected):
+        raise InputError(f'SHA-256 do registro ausente ou inválido: {record["label"]}')
     try:
-        with open(path, 'rb') as handle:
+        with open(_body_path(base, record), 'rb') as handle:
             body = handle.read()
     except OSError as exc:
         raise InputError(f'corpo da coleta ausente: {record["label"]}: {exc}') from None
-    if hashlib.sha256(body).hexdigest() != record.get('sha256'):
+    if hashlib.sha256(body).hexdigest() != expected:
         raise InputError(f'SHA-256 do corpo diverge do registro da coleta: {record["label"]}')
     return body
 
 
+def _check_record(base, record, labels):
+    """Refuse a record that does not have the form the collector writes."""
+    if not isinstance(record, dict) or not isinstance(record.get('label'), str) or not record['label']:
+        raise InputError(f'registro sem rótulo em {base}')
+    label = record['label']
+    if label in labels:
+        raise InputError(f'rótulo repetido na coleta {base}: {label}')
+    labels.add(label)
+    if record.get('kind') not in KINDS:
+        raise InputError(f'tipo de fonte desconhecido no registro {label}: {record.get("kind")!r}')
+    for name in ('url', 'outcome'):
+        if not isinstance(record.get(name), str) or not record[name]:
+            raise InputError(f'registro {label} sem {name}')
+    method = record.get('method')
+    if method == 'GET':
+        start, end = observations.window(record)
+        if start is None or end is None or end < start or record['outcome'] == 'declared':
+            raise InputError(f'registro GET {label} sem instantes UTC válidos (started_at <= finished_at)')
+    elif method == 'declared':
+        if record['outcome'] != 'declared' or not isinstance(record.get('obtained_at_declared'), str) \
+                or not record['obtained_at_declared']:
+            raise InputError(f'cópia declarada {label} sem resultado declared ou sem instante declarado')
+    else:
+        raise InputError(f'método desconhecido no registro {label}: {method!r}')
+    if record['outcome'] in READ:
+        _read_record_body(base, record)
+
+
 def load_collections(dirs):
-    out = []
+    """Every record of every collection, each checked before any verdict.
+
+    A read record (``ok`` or ``declared``) must have its body inside the
+    collection directory, with the recorded SHA-256; a GET record must have
+    valid UTC instants. Any deviation is an input error (exit 3).
+    """
+    out, seen = [], set()
     for base in dirs:
+        if os.path.realpath(base) in seen:
+            raise InputError(f'coleta repetida nos argumentos: {base}')
+        seen.add(os.path.realpath(base))
         try:
             with open(os.path.join(base, 'coleta.json'), encoding='utf-8') as handle:
                 document = json.load(handle)
         except (OSError, ValueError) as exc:
             raise InputError(f'coleta ilegível em {base}: {exc}') from None
-        if document.get('schema') != 1:
+        if not isinstance(document, dict) or document.get('schema') != 1 \
+                or not isinstance(document.get('records'), list):
             raise InputError(f'coleta fora do esquema 1: {base}')
+        labels = set()
         for record in document['records']:
+            _check_record(base, record, labels)
             out.append((base, record))
     return out
+
+
+def _grouped(items, key):
+    groups = collections.defaultdict(list)
+    for item in items:
+        groups[key(item[2])].append(item)
+    return sorted(groups.items(), key=lambda kv: str(kv[0]))
 
 
 def _source_entry(base_index, record):
@@ -94,74 +166,101 @@ def _window(sources):
             'declared': sorted(set(declared))}
 
 
-def _lists(records):
-    """Parse every withdrawal list, grouped by URL; failed GETs are kept as failures."""
-    parsed, failures = [], []
-    by_sha = {}
-    for base, index, record in records:
-        if record['outcome'] not in READ:
-            failures.append({'label': record['label'], 'url': record['url'], 'outcome': record['outcome']})
-            continue
-        body = _read_record_body(base, record)
-        if record['sha256'] in by_sha:
-            known = by_sha[record['sha256']]
-            known['records'].append(record['label'])
-            if record['url'] not in known['urls']:
-                known['urls'].append(record['url'])
-            continue
-        try:
-            result = withdrawals.parse_list(body)
-        except withdrawals.ListError as exc:
-            raise InputError(f'{record["label"]}: {exc}') from None
-        item = {'url': record['url'], 'urls': [record['url']], 'sha256': record['sha256'], 'records': [record['label']],
-                'date_in_name': (record.get('meta') or {}).get('date_in_name'),
-                'discussions': (record.get('meta') or {}).get('discussions') or [],
-                'status': result['status'], 'counts': result['counts'],
-                'unparsed_samples': result['unparsed_samples'], '_parsed': result}
-        by_sha[record['sha256']] = item
-        parsed.append(item)
-    read_urls = {u for item in parsed for u in item['urls']}
-    for failure in failures:
-        failure['superseded'] = failure['url'] in read_urls
-    by_url = collections.defaultdict(list)
-    for item in parsed:
-        by_url[item['url']].append(item)
-    divergences = []
-    for url, items in sorted(by_url.items()):
-        if len(items) > 1:
-            base = items[0]['_parsed']['exact']
-            for other in items[1:]:
-                exact = other['_parsed']['exact']
-                divergences.append({'url': url, 'sha256_a': items[0]['sha256'], 'sha256_b': other['sha256'],
-                                    'only_in_a': len(base - exact), 'only_in_b': len(exact - base)})
-    return parsed, failures, divergences
+def _state_text(result):
+    """Short text of a source that is not read now, for a reason."""
+    if result['state'] == STATE_FAILED:
+        return f'leitura mais recente: {result["current"][2]["outcome"]}'
+    return f'ordem das leituras não demonstrada: {result["reason"]}'
 
 
-def _notice_reasons(collected, list_records, acknowledged):
-    """Collection-level gaps: the listing page or a notice page not read, or a notice with no list.
+def _lists(records, ids):
+    """Every withdrawal list, resolved per URL by the order of its observations.
 
-    A notice the operator read and declared to have no list to cross (``acknowledged``)
-    is reported as such instead of being a reason; a notice that was not read never is.
+    Each distinct content is parsed once. A content is ``current`` when it is the
+    current read of at least one URL; only a current content can make a finding.
+    Earlier contents, and contents of URLs whose order is unshown, are still
+    crossed: what they reach is inconclusive, never a finding and never "no risk".
     """
-    reasons, noted = [], []
+    contents, failures, sources, divergences = {}, [], [], []
+    for url, items in _grouped(records, lambda r: r['url']):
+        result = observations.resolve(items, ids)
+        sources.append(observations.summary('withdrawal_list', url, result))
+        current = result['current'] if result['state'] == STATE_READ else None
+        roles = {(o['collection'], o['label']): o['role'] for o in result['observations']}
+        seen = []
+        for base, _, record in sorted(items, key=observations.sort_key):
+            role = roles[(ids.get(base), record['label'])]
+            if record['outcome'] not in READ:
+                failures.append({'label': record['label'], 'url': url, 'outcome': record['outcome'],
+                                 'collection': ids.get(base), 'superseded': role == 'superseded',
+                                 'superseded_by': current[2]['label'] if role == 'superseded' else None})
+                continue
+            body = _read_record_body(base, record)
+            item = contents.get(record['sha256'])
+            if item is None:
+                try:
+                    parsed = withdrawals.parse_list(body)
+                except withdrawals.ListError as exc:
+                    raise InputError(f'{record["label"]}: {exc}') from None
+                item = {'url': url, 'urls': [], 'sha256': record['sha256'], 'records': [], 'current_for': [],
+                        'date_in_name': (record.get('meta') or {}).get('date_in_name'),
+                        'discussions': (record.get('meta') or {}).get('discussions') or [],
+                        'status': parsed['status'], 'counts': parsed['counts'],
+                        'unparsed_samples': parsed['unparsed_samples'], '_parsed': parsed}
+                contents[record['sha256']] = item
+            item['records'].append(record['label'])
+            if url not in item['urls']:
+                item['urls'].append(url)
+            if current is not None and current[2] is record and url not in item['current_for']:
+                item['current_for'].append(url)
+            if all(item is not other for other in seen):
+                seen.append(item)
+        if len(seen) > 1:
+            names = [i['_parsed']['exact'] for i in seen]
+            divergences.append({'url': url, 'state': result['state'], 'contents': [
+                {'sha256': i['sha256'], 'current': url in i['current_for'],
+                 'exact_only_here': len(n - set().union(*(m for m in names if m is not n)))}
+                for i, n in zip(seen, names)]})
+    parsed_lists = sorted(contents.values(), key=lambda i: (i['urls'][0], i['sha256']))
+    for item in parsed_lists:
+        item['current'] = bool(item['current_for'])
+    return parsed_lists, failures, divergences, sources
+
+
+def _notice_reasons(collected, list_records, acknowledged, ids):
+    """Collection-level gaps: the listing page or a notice not read now, or a notice with no list.
+
+    Each page (by URL) and each notice (by number) is resolved by the order of
+    its observations, and the body of the current one is checked again before
+    use. A notice the operator read and declared to have no list to cross
+    (``acknowledged``) is reported as such instead of being a reason; a notice
+    that was not read, or whose reads are unordered, never is.
+    """
+    reasons, noted, sources = [], [], []
     linked = {n for _, _, r in list_records if r['outcome'] in READ
               for n in (r.get('meta') or {}).get('discussions') or []}
-    pages = [r for _, _, r in collected if r['kind'] == 'discussions_page']
-    if pages and not any(r['outcome'] in READ for r in pages):
-        reasons.append(f'página de discussões não lida ({pages[-1]["outcome"]}): avisos novos não detectados')
-    notices = collections.defaultdict(list)
-    for _, _, record in collected:
-        if record['kind'] == 'discussion':
-            notices[(record.get('meta') or {}).get('number')].append(record['outcome'])
-    for number, outcomes in sorted(notices.items(), key=lambda kv: str(kv[0])):
-        if not any(o in READ for o in outcomes):
-            reasons.append(f'aviso {number} não lido ({outcomes[-1]})')
-        elif number not in linked:
+    pages = [item for item in collected if item[2]['kind'] == 'discussions_page']
+    for url, items in _grouped(pages, lambda r: r['url']):
+        result = observations.resolve(items, ids)
+        sources.append(observations.summary('discussions_page', url, result))
+        if result['state'] == STATE_READ:
+            _read_record_body(result['current'][0], result['current'][2])
+        else:
+            reasons.append(f'página de discussões não lida ({_state_text(result)}): avisos novos não detectados')
+    notices = [item for item in collected if item[2]['kind'] == 'discussion']
+    for number, items in _grouped(notices, lambda r: (r.get('meta') or {}).get('number')):
+        result = observations.resolve(items, ids)
+        sources.append(observations.summary('discussion', number, result))
+        if result['state'] != STATE_READ:
+            reasons.append(f'aviso {number} não lido ({_state_text(result)})')
+            continue
+        _read_record_body(result['current'][0], result['current'][2])
+        if number not in linked:
             if number in acknowledged:
                 noted.append(number)
             else:
                 reasons.append(f'aviso {number} sem lista anexada reconhecida')
-    return reasons, noted
+    return reasons, noted, sources
 
 
 def _trust_anchor(loaded_locks, key_path, key_sha):
@@ -185,88 +284,117 @@ def _normalized_key(text):
     return ''.join(text.split())
 
 
-def _mapping(collected, loaded_locks, key_path, key_sha, previous, generated_at):
-    reasons, indexes, index_info = [], {}, {}
+def _index_attempt(record):
+    return {'label': record['label'], 'url': record['url'], 'outcome': record['outcome'],
+            'sha256': record.get('sha256'), 'last_modified': (record.get('headers') or {}).get('last-modified'),
+            'fetched_at': record.get('finished_at') or record.get('obtained_at_declared')}
+
+
+def _verified_index(base, record, arch, anchor, attempt):
+    """The index of the current observation, or None with the reason recorded in ``attempt``."""
+    raw = _read_record_body(base, record)
+    try:
+        parsed = apkindex.read(raw)
+    except apkindex.IndexFormatError as exc:
+        attempt['verification'] = {'verified': False, 'reason': str(exc)}
+        return None
+    attempt['verification'] = (apkindex.verify(raw, parsed, anchor['text']) if anchor['text']
+                               else {'verified': False, 'reason': 'sem chave fixada'})
+    attempt['description'] = parsed['description']
+    if not attempt['verification']['verified']:
+        return None
+    records = apkindex.parse_records(parsed['apkindex'])
+    foreign = sum(1 for r in records if r.get('A') and r.get('A') != arch)
+    attempt['records'] = len(records)
+    attempt['records_of_other_architecture'] = foreign
+    if foreign:
+        attempt['verification'] = {**attempt['verification'], 'binding': 'falhou',
+                                   'reason': 'arquitetura dos registros'}
+        return None
+    return apkindex.Index(records, arch)
+
+
+def _mapping(collected, loaded_locks, key_path, key_sha, previous, generated_at, ids):
+    reasons, indexes, index_info, sources = [], {}, {}, []
     anchor = _trust_anchor(loaded_locks, key_path, key_sha)
     anchor_public = {k: anchor.get(k) for k in ('source', 'sha256', 'reason')}
     if anchor['text'] is None:
         reasons.append(anchor['reason'])
-    fetched_keys = [(b, r) for b, _, r in collected if r['kind'] == 'signing_key']
     key_check = []
-    for base, record in fetched_keys:
-        if record['outcome'] not in READ:
-            key_check.append({'label': record['label'], 'outcome': record['outcome']})
+    keys = [item for item in collected if item[2]['kind'] == 'signing_key']
+    for url, items in _grouped(keys, lambda r: r['url']):
+        result = observations.resolve(items, ids)
+        sources.append(observations.summary('signing_key', url, result))
+        if result['state'] == STATE_FAILED:
+            key_check.append({'label': result['current'][2]['label'], 'outcome': result['current'][2]['outcome']})
             continue
-        body = _read_record_body(base, record).decode('ascii', 'replace')
-        same = anchor['text'] is not None and _normalized_key(body) == _normalized_key(anchor['text'])
-        key_check.append({'label': record['label'], 'sha256': record['sha256'], 'equals_anchor': same})
-        if anchor['text'] is not None and not same:
-            reasons.append('a chave publicada hoje difere da chave fixada')
-    attempts = collections.defaultdict(list)
-    for base, _, record in collected:
-        if record['kind'] == 'apkindex':
-            attempts[(record.get('meta') or {}).get('arch')].append((base, record))
-    for arch, tried in sorted(attempts.items(), key=lambda kv: str(kv[0])):
-        info = {'attempts': []}
-        for base, record in reversed(tried):  # newest first; the first verified one is used
-            attempt = {'label': record['label'], 'url': record['url'], 'outcome': record['outcome'],
-                       'sha256': record.get('sha256'),
-                       'last_modified': (record.get('headers') or {}).get('last-modified'),
-                       'fetched_at': record.get('finished_at') or record.get('obtained_at_declared')}
-            info['attempts'].append(attempt)
-            if record['outcome'] not in READ or arch in indexes:
-                continue
-            raw = _read_record_body(base, record)
-            try:
-                parsed = apkindex.read(raw)
-            except apkindex.IndexFormatError as exc:
-                attempt['verification'] = {'verified': False, 'reason': str(exc)}
-                continue
-            attempt['verification'] = (apkindex.verify(raw, parsed, anchor['text']) if anchor['text']
-                                       else {'verified': False, 'reason': 'sem chave fixada'})
-            attempt['description'] = parsed['description']
-            if not attempt['verification']['verified']:
-                continue
-            records = apkindex.parse_records(parsed['apkindex'])
-            foreign = sum(1 for r in records if r.get('A') and r.get('A') != arch)
-            attempt['records'] = len(records)
-            attempt['records_of_other_architecture'] = foreign
-            if foreign:
-                attempt['verification'] = {**attempt['verification'], 'binding': 'falhou'}
-                continue
-            indexes[arch] = apkindex.Index(records, arch)
+        chosen = [result['current']] if result['state'] == STATE_READ else \
+            [i for i in sorted(items, key=observations.sort_key) if i[2]['outcome'] in READ]
+        for base, _, record in chosen:
+            body = _read_record_body(base, record).decode('ascii', 'replace')
+            same = anchor['text'] is not None and _normalized_key(body) == _normalized_key(anchor['text'])
+            key_check.append({'label': record['label'], 'sha256': record['sha256'], 'equals_anchor': same,
+                              'state': result['state']})
+            if anchor['text'] is not None and not same:
+                reasons.append('a chave publicada hoje difere da chave fixada' if result['state'] == STATE_READ
+                               else 'chave publicada com leituras sem ordem demonstrada, e uma delas difere '
+                                    'da chave fixada')
+    indexes_seen = [item for item in collected if item[2]['kind'] == 'apkindex']
+    for arch, items in _grouped(indexes_seen, lambda r: (r.get('meta') or {}).get('arch')):
+        result = observations.resolve(items, ids)
+        sources.append(observations.summary('apkindex', arch, result))
+        by_label = {(ids.get(b), r['label']): r for b, _, r in items}
+        info = {'state': result['state'], 'order_reason': result['reason'], 'attempts': [
+            {**_index_attempt(by_label[(o['collection'], o['label'])]), 'role': o['role']}
+            for o in result['observations']]}
+        current = result['current']
+        if result['state'] == STATE_READ:
+            attempt = next(a for a in info['attempts'] if a['role'] == 'current')
+            index = _verified_index(current[0], current[2], arch, anchor, attempt)
+            if index is not None:
+                indexes[arch] = index
             info.update({k: attempt.get(k) for k in ('label', 'url', 'outcome', 'sha256', 'last_modified',
                                                      'fetched_at', 'verification', 'description', 'records')})
-        if arch not in indexes:
-            last = info['attempts'][0]
-            info.update({k: last.get(k) for k in ('label', 'url', 'outcome', 'sha256', 'last_modified',
-                                                  'fetched_at', 'verification')})
-            reasons.append(f'APKINDEX {arch} sem leitura verificada ({last["outcome"]}, '
-                           f'{(last.get("verification") or {}).get("reason") or "arquitetura dos registros"})')
+            if index is None:
+                reasons.append(f'APKINDEX {arch} sem leitura verificada ({attempt["outcome"]}, '
+                               f'{attempt["verification"].get("reason")})')
+        else:
+            if current is not None:
+                info.update({k: v for k, v in _index_attempt(current[2]).items()})
+            reasons.append(f'APKINDEX {arch} sem leitura verificada ({_state_text(result)})')
         index_info[arch] = info
     tree, tree_info, branches = None, {}, {}
-    for base, _, record in collected:
-        if record['kind'] == 'recipe_branch' and record['outcome'] in READ:
-            branch = json.loads(_read_record_body(base, record))
-            branches[base] = {'commit': (branch.get('commit') or {}).get('sha'),
-                              'commit_date': (((branch.get('commit') or {}).get('commit') or {})
-                                              .get('committer') or {}).get('date')}
-    trees = [(base, record) for base, _, record in collected if record['kind'] == 'recipe_tree']
-    for base, record in reversed(trees):
-        if record['outcome'] in READ:
+    branch_reads = [item for item in collected if item[2]['kind'] == 'recipe_branch' and item[2]['outcome'] in READ]
+    for base, _, record in sorted(branch_reads, key=observations.sort_key):
+        branch = json.loads(_read_record_body(base, record))  # the latest read of each collection wins
+        branches[base] = {'commit': (branch.get('commit') or {}).get('sha'),
+                          'commit_date': (((branch.get('commit') or {}).get('commit') or {})
+                                          .get('committer') or {}).get('date')}
+    trees = [item for item in collected if item[2]['kind'] == 'recipe_tree']
+    if not trees:
+        tree_info = {'state': 'ausente', 'outcome': 'ausente'}
+        reasons.append('árvore de receitas não lida (nenhuma leitura)')
+    else:
+        result = observations.resolve(trees, ids)
+        sources.append(observations.summary('recipe_tree', 'wolfi-dev/os', result))
+        current = result['current']
+        if result['state'] == STATE_READ:
+            base, _, record = current
             tree = recipes.root_recipes(json.loads(_read_record_body(base, record)))
-            commit = (record.get('meta') or {}).get('commit') or branches.get(base, {}).get('commit')
-            tree_info = {'label': record['label'], 'url': record['url'], 'outcome': record['outcome'],
-                         'sha256': record.get('sha256'), 'commit': commit,
-                         'commit_date': branches.get(base, {}).get('commit_date'),
+            branch = branches.get(base, {})
+            tree_info = {'state': result['state'], 'label': record['label'], 'url': record['url'],
+                         'outcome': record['outcome'], 'sha256': record.get('sha256'),
+                         'commit': (record.get('meta') or {}).get('commit') or branch.get('commit'),
+                         'commit_date': branch.get('commit_date'),
                          'fetched_at': record.get('finished_at') or record.get('obtained_at_declared'),
                          'tree_sha': tree['tree_sha'], 'truncated': tree['truncated'],
                          'recipes': len(tree['recipes'])}
-            break
-    if tree is None:
-        tree_info = {'outcome': trees[-1][1]['outcome'] if trees else 'ausente'}
-        reasons.append('árvore de receitas não lida')
-    elif tree['truncated']:
+        else:
+            tree_info = {'state': result['state'], 'order_reason': result['reason'],
+                         'outcome': current[2]['outcome'] if current is not None else None,
+                         'label': current[2]['label'] if current is not None else None}
+            reasons.append(f'árvore de receitas não lida ({_state_text(result)})')
+    if tree is not None and tree['truncated']:
         reasons.append('árvore de receitas truncada')
     cache, rows = {}, []
     for entry in loaded_locks:
@@ -299,7 +427,7 @@ def _mapping(collected, loaded_locks, key_path, key_sha, previous, generated_at)
         'recipe_states': dict(sorted(counts.items())), 'index_presence': dict(sorted(presence.items())),
         'naive_404_without_alarm': sorted({(r['name'], r['recipe']) for r in naive if r['level'] == 'ok'}),
         'naive_404_count': len(naive),
-        'inconclusive': inconclusive, 'rows': rows, 'first_seen': first_seen,
+        'inconclusive': inconclusive, 'rows': rows, 'first_seen': first_seen, 'sources': sources,
     }
 
 
@@ -343,73 +471,86 @@ def verify(collection_dirs, lock_manifest, out_dir, key_path=None, key_sha=None,
     except locks.LockError as exc:
         raise InputError(str(exc)) from None
     list_records = [(b, i, r) for b, i, r in collected if r['kind'] == 'withdrawal_list']
-    reasons, noted = ([], []) if only_lists else _notice_reasons(collected, list_records,
-                                                                  set(acknowledged_notices))
+    reasons, noted, resolved = ([], [], []) if only_lists else _notice_reasons(
+        collected, list_records, set(acknowledged_notices), base_ids)
     if only_lists:
         missing = sorted(set(only_lists) - {r['url'] for _, _, r in list_records})
         if missing:
             raise InputError(f'lista pedida ausente das coletas: {", ".join(missing)}')
         list_records = [(b, i, r) for b, i, r in list_records if r['url'] in set(only_lists)]
-    lists, list_failures, divergences = _lists(list_records)
+    lists, list_failures, divergences, list_sources = _lists(list_records, base_ids)
+    resolved = list_sources + resolved
     if not lists:
         reasons.append('nenhuma lista de retirada lida')
-    for failure in list_failures:
-        if not failure['superseded']:
-            reasons.append(f'lista não lida: {failure["url"]} ({failure["outcome"]})')
+    for source in list_sources:
+        if source['state'] == STATE_FAILED:
+            outcome = next(o['outcome'] for o in source['observations'] if o['role'] == 'current')
+            reasons.append(f'lista não lida: {source["source"]} (leitura mais recente: {outcome})')
+        elif source['state'] == STATE_UNORDERED:
+            reasons.append(f'lista não lida: {source["source"]} (ordem das leituras não demonstrada: '
+                           f'{source["reason"]})')
     for item in lists:
+        if not item['current']:
+            continue
         if item['status'] != 'complete':
             reasons.append(f'lista parcialmente interpretada: {item["url"]} ({item["counts"]["unparsed"]} linhas)')
         elif item['counts']['exact'] == 0 and item['counts']['without_version'] == 0:
             reasons.append(f'lista sem nenhuma entrada: {item["url"]}')
-    entries_path = os.path.join(out_dir, 'entradas.jsonl')
-    os.makedirs(out_dir, exist_ok=True)
-    totals = collections.Counter()
-    per_lock, hits, ambiguous_rows = [], [], []
-    with open(entries_path, 'w', encoding='utf-8') as out:
-        for entry in loaded:
-            summary = {'image': entry['image'], 'variant': entry['variant'], 'build': entry['build'],
-                       'status': entry['status']}
-            if entry['status'] != 'read':
-                summary['reason'] = entry['reason']
-                reasons.append(f'lock ausente: {entry["image"]}/{entry["variant"]} ({entry["reason"]})')
-                per_lock.append(summary)
-                continue
-            counts = collections.Counter()
-            for package in entry['packages']:
-                verdict, lines = package['channel'], []
-                if package['channel'] == 'wolfi':
-                    results = [(item, *withdrawals.match(package['name'], package['version'], item['_parsed']))
-                               for item in lists]
-                    if any(r[1] == 'hit' for r in results):
-                        verdict = 'hit'
-                    elif any(r[1] == 'inconclusive' for r in results):
-                        verdict = 'inconclusive'
-                    else:
-                        verdict = 'miss'
-                    lines = [{'list_sha256': item['sha256'], 'result': res, 'lines': ls}
-                             for item, res, ls in results if res != 'miss']
-                filename = f'{package["name"]}-{package["version"]}.apk'
-                row = {'image': entry['image'], 'variant': entry['variant'],
-                       'build_commit': (entry['build'] or {}).get('commit'),
-                       'build_artifact_id': (entry['build'] or {}).get('artifact_id'),
-                       'architecture': package['architecture'], 'apk_filename': filename,
-                       'channel': package['channel'], 'verdict': verdict, 'lock_sha256': entry['sha256']}
-                if lines:
-                    row['matches'] = lines
-                out.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n')
-                counts[verdict] += 1
-                counts['entries'] += 1
-                if verdict == 'hit':
-                    hits.append(row)
-                elif verdict == 'inconclusive':
-                    ambiguous_rows.append(row)
-            totals.update(counts)
-            summary.update(sha256=entry['sha256'], pinned=bool(entry.get('expected_sha256')),
-                           architectures=sorted({p['architecture'] for p in entry['packages']}),
-                           counts=dict(sorted(counts.items())))
+    totals, causes = collections.Counter(), collections.Counter()
+    per_lock, hits, ambiguous_rows, lines_out = [], [], [], []
+    for entry in loaded:
+        summary = {'image': entry['image'], 'variant': entry['variant'], 'build': entry['build'],
+                   'status': entry['status']}
+        if entry['status'] != 'read':
+            summary['reason'] = entry['reason']
+            reasons.append(f'lock ausente: {entry["image"]}/{entry["variant"]} ({entry["reason"]})')
             per_lock.append(summary)
-    if ambiguous_rows:
-        reasons.append(f'{len(ambiguous_rows)} entradas alcançadas por linha sem versão exata')
+            continue
+        counts = collections.Counter()
+        for package in entry['packages']:
+            verdict, lines = package['channel'], []
+            if package['channel'] == 'wolfi':
+                results = [(item, *withdrawals.match(package['name'], package['version'], item['_parsed']))
+                           for item in lists]
+                stale_hit = any(res == 'hit' and not item['current'] for item, res, _ in results)
+                ambiguous = any(res == 'inconclusive' for _, res, _ in results)
+                if any(res == 'hit' and item['current'] for item, res, _ in results):
+                    verdict = 'hit'
+                elif stale_hit or ambiguous:
+                    verdict = 'inconclusive'
+                    causes.update(['stale'] * stale_hit + ['ambiguous'] * ambiguous)
+                else:
+                    verdict = 'miss'
+                lines = [{'list_sha256': item['sha256'], 'list_current': item['current'], 'result': res,
+                          'lines': ls} for item, res, ls in results if res != 'miss']
+            filename = f'{package["name"]}-{package["version"]}.apk'
+            row = {'image': entry['image'], 'variant': entry['variant'],
+                   'build_commit': (entry['build'] or {}).get('commit'),
+                   'build_artifact_id': (entry['build'] or {}).get('artifact_id'),
+                   'architecture': package['architecture'], 'apk_filename': filename,
+                   'channel': package['channel'], 'verdict': verdict, 'lock_sha256': entry['sha256']}
+            if lines:
+                row['matches'] = lines
+            lines_out.append(json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n')
+            counts[verdict] += 1
+            counts['entries'] += 1
+            if verdict == 'hit':
+                hits.append(row)
+            elif verdict == 'inconclusive':
+                ambiguous_rows.append(row)
+        totals.update(counts)
+        summary.update(sha256=entry['sha256'], pinned=True,
+                       architectures=sorted({p['architecture'] for p in entry['packages']}),
+                       counts=dict(sorted(counts.items())))
+        per_lock.append(summary)
+    os.makedirs(out_dir, exist_ok=True)
+    entries_path = os.path.join(out_dir, 'entradas.jsonl')
+    fetch.write_file(entries_path, ''.join(lines_out).encode('utf-8'))
+    if causes['ambiguous']:
+        reasons.append(f'{causes["ambiguous"]} entradas alcançadas por linha sem versão exata')
+    if causes['stale']:
+        reasons.append(f'{causes["stale"]} entradas alcançadas só por conteúdo de lista que não é a leitura '
+                       f'atual (versão anterior, leitura mais recente falhou ou ordem não demonstrada)')
     withdrawal_verdict = FINDING if hits else (INCONCLUSIVE if reasons else CLEAR)
     report = {
         'schema': REPORT_SCHEMA, 'tool': 'tools/wolfi_monitor', 'tool_version': __version__,
@@ -428,11 +569,13 @@ def verify(collection_dirs, lock_manifest, out_dir, key_path=None, key_sha=None,
                        'inconclusive': ambiguous_rows, 'per_lock': per_lock},
     }
     if mapping:
-        report['mapping'] = _mapping(collected, loaded, key_path, key_sha, previous, generated_at)
+        report['mapping'] = _mapping(collected, loaded, key_path, key_sha, previous, generated_at, base_ids)
+        resolved += report['mapping'].pop('sources')
         mapping_verdict = report['mapping']['verdict']
     else:
         report['mapping'] = {'verdict': NOT_REQUESTED, 'reasons': ['mapeamento não solicitado (--sem-mapeamento)']}
         mapping_verdict = NOT_REQUESTED
+    report['observations'] = resolved
     report['changes'] = _changes(report, previous)
     if withdrawal_verdict == FINDING:
         overall = FINDING
@@ -468,8 +611,9 @@ def render_markdown(report):
         lines.append(f'| {item["url"]} | `{item["sha256"][:16]}…` | {c["lines"]} | {c["exact_unique"]} | '
                      f'{c["without_version"]} | {c["unparsed"]} | {item["status"]} |')
     for d in report['list_divergences']:
-        lines.append(f'\nDivergência em {d["url"]}: {d["only_in_a"]} nomes só em `{d["sha256_a"][:12]}`, '
-                     f'{d["only_in_b"]} só em `{d["sha256_b"][:12]}`.')
+        parts = '; '.join(f'`{c["sha256"][:12]}`{" (atual)" if c["current"] else ""}: {c["exact_only_here"]} nomes '
+                          f'só nele' for c in d['contents'])
+        lines.append(f'\nConteúdos diferentes em {d["url"]} ({d["state"]}): {parts}.')
     t = w['totals']
     lines += ['', '## Cruzamento com os locks', '',
               f'- Entradas de lock: {t.get("entries", 0)} (canal público: '
@@ -506,6 +650,12 @@ def render_markdown(report):
         for row in m['inconclusive'][:30]:
             lines.append(f'  - {row["name"]} {row["version"]} {row["architecture"]}: {row["recipe_state"]}, '
                          f'{row["index_presence"]} — {"; ".join(row["reasons"])}')
+    pending = [o for o in report.get('observations', []) if o['state'] != 'read']
+    if pending:
+        lines += ['', '## Fontes sem leitura atual', '']
+        for o in pending:
+            lines.append(f'- {o["kind"]} {o["source"]}: {o["state"]}'
+                         f'{" — " + o["reason"] if o["reason"] else ""}')
     reasons = w['reasons'] + (m.get('reasons') or [])
     if reasons:
         lines += ['', '## Motivos de inconclusão', ''] + [f'- {r}' for r in reasons]

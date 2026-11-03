@@ -6,7 +6,23 @@ first gzip member holds a tar with one ``.SIGN.RSA256.<key>`` (or legacy
 with ``DESCRIPTION`` and ``APKINDEX``. ``APKINDEX`` is a text of blocks
 separated by blank lines, one ``X:value`` field per line. The fields used here
 follow the apk-tools index format: ``P`` name, ``V`` version, ``A``
-architecture, ``o`` origin (the recipe's main package) and ``p`` provides.
+architecture, ``o`` origin and ``p`` provides.
+
+What ``o`` and ``p`` mean comes from apk-package(5), ``doc/apk-package.5.scd``
+of apk-tools at commit ``84f46aecf4100b943c55eeab327da9ba28aff1d1``:
+
+- *origin* is "Package's source package name";
+- *provides* is a "List of package names (and optionally its version) this
+  package provides in addition to its primary name and version". With a
+  version, "the solver will treat it as-if a real package with the provided
+  name is installed" and the package becomes "the single possible owner for the
+  provided name". Without one, "the package is not considered to own provided
+  name", and a name with only such providers is "a virtual package name";
+- colons in a provided name allow "namespaces for automatically generated
+  names" (``cmd:``, ``so:``, ``pc:``), which are not package names.
+
+So ``provided`` keeps the version of each item, and a non-versioned item is
+kept as virtual (``version`` None) instead of being merged with a versioned one.
 """
 import io
 import re
@@ -118,14 +134,28 @@ def parse_records(text):
     return records
 
 
-def provided_name(item):
-    """Plain package name of a ``p:`` item, or None for ``cmd:``/``so:``/``pc:`` items."""
-    name = re.split(r'[=<>~]', item, maxsplit=1)[0]
-    return None if ':' in name or not name else name
+_PROVIDE = re.compile(r'(?P<name>[^=<>~\s]+)(?:=(?P<version>[^=<>~\s]+))?')
+
+
+def provided(item):
+    """``(name, version)`` of a ``p:`` item, with version None for a non-versioned (virtual) item.
+
+    None for a namespaced name (``cmd:``, ``so:``, ``pc:``) and for an item that is
+    not ``name`` or ``name=version``.
+    """
+    match = _PROVIDE.fullmatch(item)
+    if not match or ':' in match.group('name'):
+        return None
+    return match.group('name'), match.group('version')
 
 
 class Index:
-    """Lookup over the records of one architecture."""
+    """Lookup over the records of one architecture.
+
+    ``providers[name]`` is the set of ``(package, package_version, package_origin,
+    provided_version)`` of every record that provides ``name`` other than as its
+    own primary name; ``provided_version`` is None for a non-versioned item.
+    """
 
     def __init__(self, records, arch):
         self.arch = arch
@@ -134,9 +164,10 @@ class Index:
         for record in records:
             self.versions.setdefault(record['P'], {})[record['V']] = record
             for item in record['p']:
-                name = provided_name(item)
-                if name and name != record['P']:
-                    self.providers.setdefault(name, set()).add((record['P'], record.get('o')))
+                parsed = provided(item)
+                if parsed and parsed[0] != record['P']:
+                    self.providers.setdefault(parsed[0], set()).add(
+                        (record['P'], record['V'], record.get('o'), parsed[1]))
         self.records = len(records)
 
     def exact(self, name, version):

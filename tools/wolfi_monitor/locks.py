@@ -1,12 +1,16 @@
 """Image locks (``apko.lock.json``) read from local files only.
 
 The lock manifest names each lock with its image, variant and build, and the
-SHA-256 of the lock bytes. A lock is a plain file or a member of a local zip
-(the KI-13 cache of retained artifacts); nothing is downloaded here.
+SHA-256 of the lock bytes (``expected_sha256``, 64 lowercase hex digits). A lock
+is a plain file or a member of a local zip (the KI-13 cache of retained
+artifacts); nothing is downloaded here. Every entry that is not ``missing`` must
+carry the expected hash: without it there is no reference to check the lock
+against, and the manifest is refused.
 """
 import hashlib
 import json
 import os
+import re
 import urllib.parse
 import zipfile
 
@@ -14,6 +18,7 @@ MANIFEST_SCHEMA = 1
 WOLFI_HOST = 'packages.wolfi.dev'
 WOLFI_PATH = '/os/'
 LOCK_MEMBER = 'apko.lock.json'
+_SHA256 = re.compile(r'[0-9a-f]{64}')
 
 
 class LockError(ValueError):
@@ -78,18 +83,27 @@ def load(manifest_path):
             manifest = json.load(handle)
     except (OSError, ValueError) as exc:
         raise LockError(f'manifesto de locks ilegível: {exc}') from None
-    if manifest.get('schema') != MANIFEST_SCHEMA or not isinstance(manifest.get('locks'), list):
+    if not isinstance(manifest, dict) or manifest.get('schema') != MANIFEST_SCHEMA \
+            or not isinstance(manifest.get('locks'), list):
         raise LockError('manifesto de locks fora do esquema 1')
     base = os.path.dirname(os.path.abspath(manifest_path))
     loaded = []
     for entry in manifest['locks']:
+        if not isinstance(entry, dict):
+            raise LockError('entrada do manifesto de locks não é um objeto')
         item = {k: entry.get(k) for k in ('image', 'variant', 'build', 'expected_sha256')}
         if entry.get('missing'):
             loaded.append({**item, 'status': 'missing', 'reason': entry.get('reason', 'lock ausente')})
             continue
+        expected = entry.get('expected_sha256')
+        if not isinstance(expected, str) or not _SHA256.fullmatch(expected):
+            raise LockError(f'lock sem SHA-256 esperado válido ({entry.get("image")}/{entry.get("variant")}): '
+                            f'expected_sha256 tem de ter 64 dígitos hexadecimais minúsculos')
+        if not isinstance(entry.get('path'), str) or not entry['path']:
+            raise LockError(f'lock sem caminho ({entry.get("image")}/{entry.get("variant")})')
         data = read_bytes(entry, base)
         digest = sha256(data)
-        if entry.get('expected_sha256') and digest != entry['expected_sha256']:
+        if digest != expected:
             raise LockError(f'SHA-256 do lock não confere ({entry.get("image")}/{entry.get("variant")}): '
                             f'{digest} != {entry["expected_sha256"]}')
         try:

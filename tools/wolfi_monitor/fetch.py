@@ -21,6 +21,7 @@ import os
 import re
 import socket
 import ssl
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,7 +38,7 @@ USER_AGENT = f'factory-distroless-wolfi-monitor/{__version__}'
 MAX_BYTES = 64 * 1024 * 1024
 TIMEOUT = 60
 KEPT_HEADERS = ('content-type', 'content-length', 'last-modified', 'etag', 'date')
-_LABEL = re.compile(r'^[a-z0-9][a-z0-9._-]{0,120}$')
+_LABEL = re.compile(r'[a-z0-9][a-z0-9._-]{0,120}')  # always used with fullmatch: no '/', no leading '.'
 
 
 class HostNotAllowed(Exception):
@@ -123,8 +124,47 @@ def classify(exc):
     return 'error'
 
 
+def check_label(label, records):
+    """Refuse a label that is not a plain file name, or that a record of the collection already uses.
+
+    A label names the body file ``<coleta>/files/<label>``. It is one name of
+    ``[a-z0-9._-]`` that starts with a letter or digit, so it has no directory
+    separator, is never ``.``, ``..``, empty or absolute, and cannot leave
+    ``files``.
+    """
+    if not isinstance(label, str) or not _LABEL.fullmatch(label):
+        raise ValueError(f'rótulo inválido: {label!r} (um nome só de [a-z0-9._-], começando por letra ou '
+                         f'dígito, sem separador de diretório)')
+    if any(r.get('label') == label for r in records):
+        raise ValueError(f'rótulo repetido: {label}')
+
+
+def write_file(path, data):
+    """Write ``data`` to ``path`` through a temporary file in the same directory and ``os.replace``.
+
+    ``os.replace`` renames over the final name, so a symbolic link already at
+    ``path`` is replaced, never followed: nothing is written outside the directory.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, temp = tempfile.mkstemp(prefix='.tmp-', dir=directory)
+    try:
+        os.chmod(temp, 0o644)
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+        os.replace(temp, path)
+    except BaseException:
+        if os.path.lexists(temp):
+            os.unlink(temp)
+        raise
+
+
 class Collector:
-    """Performs GETs and writes ``coleta.json`` plus one file per successful body."""
+    """Performs GETs and writes ``coleta.json`` plus one file per successful body.
+
+    Every body goes to ``<out_dir>/files/<label>``, created exclusively: an
+    existing file or symbolic link at that name, or a ``files`` that is itself a
+    link, is refused before anything is written.
+    """
 
     def __init__(self, out_dir, opener_factory=_build, clock=utc_now, timeout=TIMEOUT, max_bytes=MAX_BYTES):
         self.out_dir = out_dir
@@ -135,9 +175,22 @@ class Collector:
         self.records = []
         os.makedirs(os.path.join(out_dir, 'files'), exist_ok=True)
 
+    def _write_body(self, label, body):
+        files = os.path.join(self.out_dir, 'files')
+        if os.path.islink(files) or not os.path.isdir(files) or \
+                os.path.realpath(files) != os.path.join(os.path.realpath(self.out_dir), 'files'):
+            raise ValueError('destino inválido: <coleta>/files tem de ser um diretório da própria coleta')
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+        try:
+            fd = os.open(os.path.join(files, label), flags, 0o644)
+        except FileExistsError:
+            raise ValueError(f'destino já existe: files/{label}') from None
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(body)
+        return os.path.join('files', label)
+
     def get(self, label, kind, url, meta=None):
-        if not _LABEL.match(label) or any(r['label'] == label for r in self.records):
-            raise ValueError(f'rótulo inválido ou repetido: {label}')
+        check_label(label, self.records)
         record = {'label': label, 'kind': kind, 'method': 'GET', 'url': public_url(url),
                   'meta': meta or {}, 'started_at': iso(self.clock())}
         redirects = _CheckedRedirects()
@@ -157,9 +210,7 @@ class Collector:
                           finished_at=iso(self.clock()))
             self.records.append(record)
             return record, None
-        path = os.path.join('files', label)
-        with open(os.path.join(self.out_dir, path), 'wb') as handle:
-            handle.write(body)
+        path = self._write_body(label, body)
         record.update(outcome='ok' if status == 200 else f'http_{status}', status=status, headers=headers,
                       redirects=redirects.chain, final_url=final, bytes=len(body),
                       sha256=hashlib.sha256(body).hexdigest(), file=path, finished_at=iso(self.clock()))
@@ -167,15 +218,18 @@ class Collector:
         return record, body if status == 200 else None
 
     def add_declared(self, label, kind, path, url, obtained_at, expected_sha256, meta=None):
-        """Register a local copy of a source read earlier (not observed by this run)."""
+        """Register a local copy of a source read earlier (not observed by this run).
+
+        The label is checked first, as in ``get``; then the hash of the copy; only
+        then is ``files/<label>`` created, exclusively.
+        """
+        check_label(label, self.records)
         with open(path, 'rb') as handle:
             body = handle.read()
         digest = hashlib.sha256(body).hexdigest()
         if digest != expected_sha256:
             raise ValueError(f'SHA-256 da cópia local não confere: {digest} != {expected_sha256}')
-        target = os.path.join('files', label)
-        with open(os.path.join(self.out_dir, target), 'wb') as handle:
-            handle.write(body)
+        target = self._write_body(label, body)
         record = {'label': label, 'kind': kind, 'method': 'declared', 'url': public_url(url),
                   'meta': meta or {}, 'obtained_at_declared': obtained_at, 'registered_at': iso(self.clock()),
                   'outcome': 'declared', 'bytes': len(body), 'sha256': digest, 'file': target}
@@ -185,7 +239,6 @@ class Collector:
     def save(self, extra=None):
         document = {'schema': 1, 'tool_version': __version__, 'allowed_hosts': sorted(ALLOWED_HOSTS),
                     'records': self.records, **(extra or {})}
-        with open(os.path.join(self.out_dir, 'coleta.json'), 'w', encoding='utf-8') as handle:
-            json.dump(document, handle, ensure_ascii=False, indent=1)
-            handle.write('\n')
+        text = json.dumps(document, ensure_ascii=False, indent=1) + '\n'
+        write_file(os.path.join(self.out_dir, 'coleta.json'), text.encode('utf-8'))
         return document

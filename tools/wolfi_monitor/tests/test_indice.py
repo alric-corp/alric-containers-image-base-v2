@@ -70,18 +70,23 @@ class RecordsTest(unittest.TestCase):
         self.assertIsNone(self.index.exact('npm', '12.0.2-r1'))
         self.assertEqual(self.index.origins_of('ca-certificates-bundle'), ['ca-certificates'])
 
-    def test_provides_only_plain_names(self):
-        self.assertIn(('npm-12', 'npm-12'), self.index.providers['npm'])
-        self.assertIn(('nodejs-22', 'nodejs-22'), self.index.providers['nodejs'])
+    def test_provides_only_plain_names_with_their_versions(self):
+        # (package, package version, package origin, provided version), from the real index excerpt
+        self.assertEqual(self.index.providers['npm'], {('npm-12', '12.2.1-r1', 'npm-12', '12.2.1-r1')})
+        self.assertEqual({p[0] for p in self.index.providers['nodejs']}, {'nodejs-22'})
         self.assertNotIn('cmd:node', self.index.providers)
         self.assertNotIn('node', self.index.providers)
 
-    def test_provided_name(self):
-        self.assertEqual(apkindex.provided_name('npm=12.2.1-r1'), 'npm')
-        self.assertEqual(apkindex.provided_name('merged-bin'), 'merged-bin')
-        self.assertIsNone(apkindex.provided_name('so:libc.so.6=6'))
-        self.assertIsNone(apkindex.provided_name('cmd:node=22'))
-        self.assertIsNone(apkindex.provided_name('=1'))
+    def test_provided_keeps_the_version_and_marks_virtual_names(self):
+        self.assertEqual(apkindex.provided('npm=12.2.1-r1'), ('npm', '12.2.1-r1'))
+        self.assertEqual(apkindex.provided('merged-bin'), ('merged-bin', None))  # virtual: no version
+        for item in ('so:libc.so.6=6', 'cmd:node=22', 'pc:zlib=1.3', '=1', 'a>1', 'a=', 'a=1=2', ''):
+            with self.subTest(item):
+                self.assertIsNone(apkindex.provided(item))
+
+    def test_versioned_and_virtual_provides_of_the_same_name_stay_apart(self):
+        index = apkindex.Index(apkindex.parse_records('P:a\nV:1-r0\no:a\np:x=1-r0\n\nP:b\nV:2-r0\no:b\np:x\n\n'), 'x86_64')
+        self.assertEqual(index.providers['x'], {('a', '1-r0', 'a', '1-r0'), ('b', '2-r0', 'b', None)})
 
     def test_block_without_name_or_version_is_skipped(self):
         records = apkindex.parse_records('P:a\nV:1-r0\n\nV:2-r0\n\nP:b\n\n')

@@ -148,7 +148,7 @@ class CollectorTest(unittest.TestCase):
     def test_labels(self):
         collector = self.collector(FakeOpener((200, b'x')))
         collector.get('a', 'x', LIST_URL)
-        for label in ('a', '../a', 'A', ''):
+        for label in ('a', '../a', 'A', '', '.', '..', 'a/b', '/a', 'a\n'):
             with self.subTest(label), self.assertRaises(ValueError):
                 collector.get(label, 'x', LIST_URL)
 
@@ -165,6 +165,130 @@ class CollectorTest(unittest.TestCase):
                          ('declared', 'declared', '2026-10-28T17:50:52Z'))
         saved = collector.save()
         self.assertEqual(saved['allowed_hosts'], sorted(fetch.ALLOWED_HOSTS))
+
+
+class LabelContainmentTest(unittest.TestCase):
+    """F4: the label never writes outside ``<coleta>/files``.
+
+    Every case runs in a directory this test creates and removes. A sentinel file
+    sits outside the destination, in the parent of ``--saida`` as in the review
+    reproduction, and another one at the root; after each case every file outside
+    the destination is byte-for-byte what it was.
+    """
+    SENTINEL = b'sentinela: nao pode mudar\n'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.realpath(self.tmp.name)
+        self.parent = os.path.join(self.root, 'pai')
+        self.dest = os.path.join(self.parent, 'coleta')
+        os.makedirs(self.parent)
+        self.sentinel = os.path.join(self.parent, 'sentinela.txt')
+        for target in (self.sentinel, os.path.join(self.root, 'sentinela-raiz.txt')):
+            with open(target, 'wb') as handle:
+                handle.write(self.SENTINEL)
+        self.source = os.path.join(self.root, 'copia.txt')
+        with open(self.source, 'wb') as handle:
+            handle.write(b'zlib-1.3.1-r0.apk\n')
+        self.digest = hashlib.sha256(b'zlib-1.3.1-r0.apk\n').hexdigest()
+
+    def outside(self):
+        """Every file and link outside the destination, with its bytes (or its link target)."""
+        seen = {}
+        for directory, dirs, files in os.walk(self.root):
+            if os.path.realpath(directory).startswith(os.path.realpath(self.dest)):
+                dirs[:] = []
+                continue
+            for name in files + [d for d in dirs if os.path.islink(os.path.join(directory, d))]:
+                full = os.path.join(directory, name)
+                if full.startswith(self.dest + os.sep):
+                    continue
+                if os.path.islink(full):
+                    seen[full] = ('link', os.readlink(full))
+                else:
+                    with open(full, 'rb') as handle:
+                        seen[full] = handle.read()
+        return seen
+
+    def register(self, label, dest=None):
+        from tools.wolfi_monitor import __main__ as cli
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return cli.main(['registrar', '--saida', dest or self.dest, '--rotulo', label, '--tipo', 'withdrawal_list',
+                             '--arquivo', self.source, '--url', LIST_URL, '--obtido-em', '2026-10-28T17:50:52Z',
+                             '--sha256', self.digest])
+
+    def assertRefused(self, label, dest=None):
+        before = self.outside()
+        self.assertEqual(self.register(label, dest), 3)
+        self.assertEqual(self.outside(), before)
+        with open(self.sentinel, 'rb') as handle:
+            self.assertEqual(handle.read(), self.SENTINEL)
+
+    def test_invalid_labels_are_refused_before_any_write(self):
+        for label in ('../../sentinela.txt', '../sentinela.txt', 'x/../../../sentinela.txt', '../../../pai/sentinela.txt',
+                      '../../novo-fora.txt', os.path.join(self.root, 'novo-absoluto.txt'),
+                      self.sentinel, os.path.join(self.root, 'sentinela-raiz.txt'), '', '.', '..', 'a/b', 'a\\b',
+                      'files/x', 'lista\n', 'Lista'):
+            with self.subTest(label=label):
+                self.assertRefused(label)
+
+    def test_duplicate_label(self):
+        self.assertEqual(self.register('lista'), 0)
+        with open(os.path.join(self.dest, 'files', 'lista'), 'rb') as handle:
+            first = handle.read()
+        self.assertRefused('lista')
+        with open(os.path.join(self.dest, 'files', 'lista'), 'rb') as handle:
+            self.assertEqual(handle.read(), first)
+        with open(os.path.join(self.dest, 'coleta.json'), encoding='utf-8') as handle:
+            self.assertEqual([r['label'] for r in json.load(handle)['records']], ['lista'])
+
+    def test_link_already_in_the_destination(self):
+        os.makedirs(os.path.join(self.dest, 'files'))
+        os.symlink(self.sentinel, os.path.join(self.dest, 'files', 'ligada'))
+        self.assertRefused('ligada')
+
+    def test_files_directory_that_is_a_link_to_outside(self):
+        elsewhere = os.path.join(self.root, 'fora')
+        os.makedirs(elsewhere)
+        os.makedirs(self.dest)
+        os.symlink(elsewhere, os.path.join(self.dest, 'files'))
+        self.assertRefused('lista')
+        self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_collection_file_that_is_a_link_to_outside(self):
+        os.makedirs(self.dest)
+        os.symlink(self.sentinel, os.path.join(self.dest, 'coleta.json'))
+        self.assertRefused('lista')
+
+    def test_valid_label(self):
+        before = self.outside()
+        self.assertEqual(self.register('lista-34030887-selada'), 0)
+        self.assertEqual(self.outside(), before)
+        with open(os.path.join(self.dest, 'files', 'lista-34030887-selada'), 'rb') as handle:
+            self.assertEqual(handle.read(), b'zlib-1.3.1-r0.apk\n')
+        with open(os.path.join(self.dest, 'coleta.json'), encoding='utf-8') as handle:
+            record = json.load(handle)['records'][0]
+        self.assertEqual((record['file'], record['outcome']), ('files/lista-34030887-selada', 'declared'))
+
+    def test_get_does_not_follow_a_link_in_the_destination(self):
+        os.makedirs(os.path.join(self.dest, 'files'))
+        os.symlink(self.sentinel, os.path.join(self.dest, 'files', 'lista'))
+        collector = fetch.Collector(self.dest, opener_factory=FakeOpener((200, b'novo')).factory, clock=clock)
+        before = self.outside()
+        with self.assertRaises(ValueError):
+            collector.get('lista', 'withdrawal_list', LIST_URL)
+        self.assertEqual(self.outside(), before)
+
+    def test_save_replaces_a_link_instead_of_following_it(self):
+        os.makedirs(self.dest)
+        os.symlink(self.sentinel, os.path.join(self.dest, 'coleta.json'))
+        before = self.outside()
+        fetch.Collector(self.dest, clock=clock).save()
+        self.assertEqual(self.outside(), before)
+        self.assertFalse(os.path.islink(os.path.join(self.dest, 'coleta.json')))
 
 
 if __name__ == '__main__':

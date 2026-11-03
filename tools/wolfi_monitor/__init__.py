@@ -6,4 +6,4 @@ recipe mapping, so an isolated recipe 404 never becomes an alarm. Standard
 library only. The network is used only by ``coletar``, with GET to the hosts
 in ``fetch.ALLOWED_HOSTS``; everything else reads local files. See RUNBOOK.md.
 """
-__version__ = '1.0.0'
+__version__ = '1.1.0'

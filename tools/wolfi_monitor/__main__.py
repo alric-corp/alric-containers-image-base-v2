@@ -126,8 +126,10 @@ def _collect(args):
 
 
 def _declare(args):
-    collector = fetch.Collector(args.saida)
     path = os.path.join(args.saida, 'coleta.json')
+    if os.path.islink(path):
+        raise report.InputError(f'coleta.json em {args.saida} é um link simbólico')
+    collector = fetch.Collector(args.saida)
     if os.path.exists(path):
         with open(path, encoding='utf-8') as handle:
             collector.records = json.load(handle)['records']
@@ -149,9 +151,7 @@ def _declare(args):
 def _build_locks(args):
     out_dir = os.path.dirname(os.path.abspath(args.saida))
     manifest = locks.build_manifest(args.selecao, args.artefatos, args.layout, out_dir)
-    with open(args.saida, 'w', encoding='utf-8') as handle:
-        json.dump(manifest, handle, ensure_ascii=False, indent=1)
-        handle.write('\n')
+    fetch.write_file(args.saida, (json.dumps(manifest, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
     missing = sum(1 for e in manifest['locks'] if e.get('missing'))
     print(f'{len(manifest["locks"])} locks, {missing} ausentes -> {args.saida}')
     return 0
@@ -163,11 +163,9 @@ def _verify(args):
     result = report.verify(args.coleta, args.locks, args.saida, key_path=args.chave, key_sha=args.chave_sha256,
                            previous_path=args.anterior, mapping=not args.sem_mapeamento,
                            only_lists=args.somente_lista or None, acknowledged_notices=args.aviso_conferido)
-    with open(os.path.join(args.saida, 'relatorio.json'), 'w', encoding='utf-8') as handle:
-        json.dump(result, handle, ensure_ascii=False, indent=1, default=list)
-        handle.write('\n')
-    with open(os.path.join(args.saida, 'relatorio.md'), 'w', encoding='utf-8') as handle:
-        handle.write(report.render_markdown(result))
+    text = json.dumps(result, ensure_ascii=False, indent=1, default=list) + '\n'
+    fetch.write_file(os.path.join(args.saida, 'relatorio.json'), text.encode('utf-8'))
+    fetch.write_file(os.path.join(args.saida, 'relatorio.md'), report.render_markdown(result).encode('utf-8'))
     v, t = result['verdict'], result['withdrawal']['totals']
     print(f'veredito={v["overall"]} retiradas={v["withdrawal"]} mapeamento={v["mapping"]} '
           f'entradas={t.get("entries", 0)} achados={t.get("hit", 0)} inconclusivas={t.get("inconclusive", 0)} '

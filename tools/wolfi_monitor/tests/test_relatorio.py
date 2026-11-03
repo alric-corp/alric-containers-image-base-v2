@@ -39,6 +39,28 @@ def http_error(code):
     return urllib.error.HTTPError(INDEX_URL, code, 'x', email.message.Message(), None)
 
 
+class Serving:
+    """An opener that answers every GET with 200 and the same body."""
+
+    def __init__(self, body):
+        self.body = body
+
+    def factory(self, redirects):
+        return self
+
+    def open(self, request, timeout=None):
+        return Response(request.full_url, self.body)
+
+
+class Response(io.BytesIO):
+    def __init__(self, url, body):
+        super().__init__(body)
+        self.url, self.status, self.headers = url, 200, email.message.Message()
+
+    def geturl(self):
+        return self.url
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -150,12 +172,24 @@ class VerdictTest(Case):
         self.assertEqual(result['list_failures'][0]['outcome'], 'http_5xx')
 
     def test_failure_superseded_by_a_later_read_of_the_same_source(self):
+        # the failure (GET at 02:00) and a later observed read (GET at 02:05) of the same list
+        failing = (('lista-0', 'withdrawal_list', LIST_URL), http_error(503))
+        first = self.collection(name='falhou', skip=('lista', 'indice'), failing=failing)
+        later = fetch.Collector(self.path('depois'), clock=at(5), opener_factory=Serving(read_fixture('lista-amostra.txt')).factory)
+        later.get('lista', 'withdrawal_list', LIST_URL, meta={'discussions': [78775]})
+        later.save()
+        result = self.verify([first, self.collection(name='resto', skip=('lista',)), self.path('depois')],
+                             self.lock_manifest())
+        self.assertEqual(result['verdict']['overall'], 'SEM_ACHADO')
+        self.assertEqual(result['list_failures'], [{'label': 'lista-0', 'url': LIST_URL, 'outcome': 'http_5xx',
+                                                    'collection': 0, 'superseded': True, 'superseded_by': 'lista'}])
+
+    def test_failure_with_only_a_declared_copy_is_not_superseded(self):
         failing = (('lista-0', 'withdrawal_list', LIST_URL), http_error(503))
         first = self.collection(name='falhou', skip=('lista', 'indice'), failing=failing)
         result = self.verify([first, self.collection(name='depois')], self.lock_manifest())
-        self.assertEqual(result['verdict']['overall'], 'SEM_ACHADO')
-        self.assertEqual(result['list_failures'], [{'label': 'lista-0', 'url': LIST_URL, 'outcome': 'http_5xx',
-                                                    'superseded': True}])
+        self.assertEqual(result['verdict']['withdrawal'], 'INCONCLUSIVO')
+        self.assertFalse(result['list_failures'][0]['superseded'])
 
     def test_index_of_the_wrong_architecture_is_not_used(self):
         extra = [('indice-arm', 'apkindex', fixture('APKINDEX-amostra.tar.gz'),
@@ -217,12 +251,18 @@ class VerdictTest(Case):
                 self.assertTrue(any(r.startswith(reason) for r in result['withdrawal']['reasons']))
 
     def test_same_url_read_twice_with_different_content(self):
+        # two declared copies of one URL that differ: their order is not shown, so neither is current
         sealed = self.collection(name='selada')
         updated = self.collection(name='hoje', list_body=read_fixture('lista-amostra.txt') + b'zlib-9-r9.apk\n')
         result = self.verify([sealed, updated], self.lock_manifest())
         self.assertEqual(len(result['lists']), 2)
+        self.assertEqual([item['current'] for item in result['lists']], [False, False])
         divergence = result['list_divergences'][0]
-        self.assertEqual((divergence['only_in_a'], divergence['only_in_b']), (0, 1))
+        self.assertEqual(divergence['state'], 'unordered')
+        self.assertEqual(sorted(c['exact_only_here'] for c in divergence['contents']), [0, 1])
+        self.assertEqual(result['verdict']['withdrawal'], 'INCONCLUSIVO')
+        self.assertTrue(any(r.startswith(f'lista não lida: {LIST_URL} (ordem das leituras não demonstrada')
+                            for r in result['withdrawal']['reasons']))
 
     def test_same_content_read_twice_is_one_list(self):
         result = self.verify([self.collection(name='a'), self.collection(name='b')], self.lock_manifest())
@@ -273,6 +313,121 @@ class IntegrityTest(Case):
     def test_pinned_key_hash(self):
         with self.assertRaises(report.InputError):
             self.verify([self.collection()], self.lock_manifest(), key_sha='0' * 64)
+
+    def with_page(self, name='coleta'):
+        extra = [('pagina', 'discussions_page', fixture('discussoes-amostra.html'),
+                  'https://github.com/orgs/wolfi-dev/discussions/categories/announcements', {})]
+        return self.collection(name=name, extra=extra)
+
+    def test_changed_or_missing_body_of_a_notice_or_the_page(self):
+        # F3: these bodies sustain the coverage of the notices; altered or missing, the input is refused
+        for label, change in (('discussao', 'alterar'), ('discussao', 'remover'), ('pagina', 'alterar'),
+                              ('pagina', 'remover')):
+            with self.subTest(label=label, change=change):
+                directory = self.with_page(name=f'{label}-{change}')
+                body = os.path.join(directory, 'files', label)
+                if change == 'remover':
+                    os.remove(body)
+                else:
+                    with open(body, 'ab') as handle:
+                        handle.write(b'<!-- alterado depois da coleta -->')
+                with self.assertRaises(report.InputError):
+                    self.verify([directory], self.lock_manifest())
+                code, _ = self.run_cli('verificar', '--coleta', directory, '--locks', self.lock_manifest(),
+                                       '--saida', self.path(f'o-{label}-{change}'), '--chave',
+                                       fixture('chave-teste.rsa.pub'), '--chave-sha256', TEST_KEY_SHA)
+                self.assertEqual(code, 3)
+                self.assertFalse(os.path.exists(self.path(f'o-{label}-{change}', 'relatorio.json')))
+
+    def test_unchanged_page_and_notice_are_accepted(self):
+        result = self.verify([self.with_page()], self.lock_manifest())
+        self.assertEqual(result['verdict']['overall'], 'SEM_ACHADO')
+
+    def edit_record(self, directory, which, **changes):
+        with open(os.path.join(directory, 'coleta.json'), encoding='utf-8') as handle:
+            document = json.load(handle)
+        for record in document['records']:
+            if record['label'] == which:
+                for key, value in changes.items():
+                    if value is None:
+                        record.pop(key, None)
+                    else:
+                        record[key] = value
+        with open(os.path.join(directory, 'coleta.json'), 'w', encoding='utf-8') as handle:
+            json.dump(document, handle)
+
+    def test_body_outside_the_collection_or_without_a_valid_hash(self):
+        outside = self.write('fora.txt', read_fixture('lista-amostra.txt'))
+        cases = {
+            'travessia': {'file': '../fora.txt'},
+            'absoluto': {'file': outside},
+            'sem sha256': {'sha256': None},
+            'sha256 vazio': {'sha256': ''},
+            'sha256 inválido': {'sha256': 'A' * 64},
+            'sem file': {'file': None},
+        }
+        for name, changes in cases.items():
+            with self.subTest(name):
+                directory = self.collection(name=f'c-{name.replace(" ", "-")}')
+                self.edit_record(directory, 'lista', **changes)
+                with self.assertRaises(report.InputError):
+                    self.verify([directory], self.lock_manifest())
+
+    def test_body_that_is_a_link_to_outside_the_collection(self):
+        directory = self.collection()
+        target = self.write('fora.txt', read_fixture('lista-amostra.txt'))
+        os.remove(os.path.join(directory, 'files', 'lista'))
+        os.symlink(target, os.path.join(directory, 'files', 'lista'))
+        with self.assertRaises(report.InputError):
+            self.verify([directory], self.lock_manifest())
+
+    def test_malformed_records(self):
+        cases = {'tipo desconhecido': {'kind': 'outro'}, 'método desconhecido': {'method': 'POST'},
+                 'sem url': {'url': None}, 'declarada sem instante': {'obtained_at_declared': None}}
+        for name, changes in cases.items():
+            with self.subTest(name):
+                directory = self.collection(name=f'm-{name.replace(" ", "-")}')
+                self.edit_record(directory, 'lista', **changes)
+                with self.assertRaises(report.InputError):
+                    self.verify([directory], self.lock_manifest())
+        directory = self.collection(name='repetido')
+        self.edit_record(directory, 'discussao', label='lista')
+        with self.assertRaises(report.InputError):
+            self.verify([directory], self.lock_manifest())
+
+    def test_lock_without_a_valid_expected_hash(self):
+        # F3: every lock that is not declared missing needs expected_sha256, 64 lowercase hex digits
+        manifest_path = self.lock_manifest()
+        with open(manifest_path, encoding='utf-8') as handle:
+            manifest = json.load(handle)
+        good = manifest['locks'][0]['expected_sha256']
+        cases = (('ausente', None), ('vazio', ''), ('curto', good[:63]), ('maiúsculo', good.upper()),
+                 ('não hexadecimal', 'g' * 64), ('número', 7), ('outro lock', '0' * 64))
+        for number, (name, value) in enumerate(cases):
+            with self.subTest(name):
+                entry = dict(manifest['locks'][0])
+                if value is None:
+                    entry.pop('expected_sha256')
+                else:
+                    entry['expected_sha256'] = value
+                target = self.write(f'locks-{number}.json', json.dumps({'schema': 1, 'locks': [entry]}).encode())
+                directory = self.collection(name=f'l-{number}')
+                with self.assertRaises(report.InputError):
+                    self.verify([directory], target)
+                code, _ = self.run_cli('verificar', '--coleta', directory, '--locks', target, '--saida',
+                                       self.path(f'ol-{number}'), '--sem-mapeamento')
+                self.assertEqual(code, 3)
+
+    def test_same_collection_twice_is_refused(self):
+        directory = self.collection()
+        with self.assertRaises(report.InputError):
+            self.verify([directory, directory + os.sep], self.lock_manifest())
+
+    def test_declared_missing_lock_needs_no_hash(self):
+        missing = {'image': 'go1-26', 'variant': 'dev', 'build': {}, 'missing': True, 'reason': 'sem apko.lock.json'}
+        result = self.verify([self.collection()], self.lock_manifest(extra_entries=[missing]))
+        self.assertEqual(result['verdict']['withdrawal'], 'INCONCLUSIVO')
+        self.assertEqual(result['withdrawal']['per_lock'][0]['pinned'], True)
 
 
 class ChangesTest(Case):
