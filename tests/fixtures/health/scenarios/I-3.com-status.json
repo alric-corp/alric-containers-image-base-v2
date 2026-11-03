@@ -1,0 +1,416 @@
+{
+ "actions": {
+  "artifacts": {},
+  "report_artifact": "operation-report",
+  "run_status": {
+   "op-promote-r200-a1": {
+    "value": {
+     "op_id": "op-promote-r200-a1",
+     "read_at": "2026-10-19T12:00:00.000000Z",
+     "status": "in_progress"
+    }
+   }
+  },
+  "runs": {
+   "filtered": true,
+   "pages": [
+    {
+     "items": [
+      {
+       "conclusion": null,
+       "op_id": "op-promote-r200-a1",
+       "status": "in_progress"
+      }
+     ],
+     "next_link": false,
+     "total_count": 1
+    }
+   ]
+  },
+  "workflows": {
+   "filtered": false,
+   "pages": [
+    {
+     "items": [
+      {
+       "path": ".github/workflows/promote-dev.yml",
+       "state": "active"
+      }
+     ],
+     "next_link": false,
+     "total_count": 1
+    }
+   ]
+  }
+ },
+ "catalog": {
+  "approval": {
+   "value": {
+    "approved_at": "2026-10-19T05:00:00.000000Z",
+    "environment": "DEV",
+    "release": {
+     "producer": {
+      "owner_id": 10,
+      "repository": "factory/v1",
+      "repository_id": 100
+     },
+     "release_id": "r100-a1"
+    }
+   }
+  },
+  "histories": {
+   "dotnet10": {
+    "value": []
+   },
+   "go1-25": {
+    "value": []
+   },
+   "go1-26": {
+    "value": [
+     {
+      "completed_at": "2026-10-19T12:00:00.000000Z",
+      "detail": "",
+      "digests": [
+       [
+        "go1-26",
+        "sha256:0000000000000000000000000000000000000000000000000000000000002714"
+       ],
+       [
+        "go1-26-dev",
+        "sha256:0000000000000000000000000000000000000000000000000000000000002715"
+       ]
+      ],
+      "environment": "DEV",
+      "failed_phase": null,
+      "op_id": "op-promote-r200-a1",
+      "record_sha256": "5f086c8303e07103a36ea277efde707be55bb7b086790d76ac88d262ba29a33f",
+      "release": {
+       "producer": {
+        "owner_id": 10,
+        "repository": "factory/v1",
+        "repository_id": 100
+       },
+       "release_id": "r100-a1"
+      },
+      "status": "PROMOTED",
+      "unit": "go1-26"
+     }
+    ]
+   },
+   "java21": {
+    "value": []
+   },
+   "java25": {
+    "value": []
+   },
+   "nodejs22": {
+    "value": []
+   },
+   "nodejs24": {
+    "value": []
+   },
+   "python3-13": {
+    "value": []
+   },
+   "python3-14": {
+    "value": []
+   }
+  },
+  "policy": {
+   "value": {
+    "enabled": true,
+    "environment": "DEV",
+    "soak_seconds": 0,
+    "units": [
+     "go1-26",
+     "python3-13",
+     "python3-14"
+    ]
+   }
+  },
+  "stable": {
+   "dotnet10": {
+    "value": {
+     "artifact": "dotnet10",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "dotnet10-dev": {
+    "value": {
+     "artifact": "dotnet10-dev",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "go1-25": {
+    "value": {
+     "artifact": "go1-25",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "go1-25-dev": {
+    "value": {
+     "artifact": "go1-25-dev",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "go1-26": {
+    "value": {
+     "artifact": "go1-26",
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002714",
+     "environment": "DEV"
+    }
+   },
+   "go1-26-dev": {
+    "value": {
+     "artifact": "go1-26-dev",
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002715",
+     "environment": "DEV"
+    }
+   },
+   "java21": {
+    "value": {
+     "artifact": "java21",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "java21-dev": {
+    "value": {
+     "artifact": "java21-dev",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "java25": {
+    "value": {
+     "artifact": "java25",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "java25-dev": {
+    "value": {
+     "artifact": "java25-dev",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "nodejs22": {
+    "value": {
+     "artifact": "nodejs22",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "nodejs22-dev": {
+    "value": {
+     "artifact": "nodejs22-dev",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "nodejs24": {
+    "value": {
+     "artifact": "nodejs24",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "nodejs24-dev": {
+    "value": {
+     "artifact": "nodejs24-dev",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "python3-13": {
+    "value": {
+     "artifact": "python3-13",
+     "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026ba",
+     "environment": "DEV"
+    }
+   },
+   "python3-14": {
+    "value": {
+     "artifact": "python3-14",
+     "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bc",
+     "environment": "DEV"
+    }
+   }
+  },
+  "states": {
+   "dotnet10": {
+    "value": null
+   },
+   "dotnet10-dev": {
+    "value": null
+   },
+   "go1-25": {
+    "value": null
+   },
+   "go1-25-dev": {
+    "value": null
+   },
+   "go1-26": {
+    "value": {
+     "artifact": "go1-26",
+     "current": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r100-a1"
+     },
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002714",
+     "environment": "DEV",
+     "hold": null,
+     "watermark": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r100-a1"
+     }
+    }
+   },
+   "go1-26-dev": {
+    "value": {
+     "artifact": "go1-26-dev",
+     "current": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r100-a1"
+     },
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002715",
+     "environment": "DEV",
+     "hold": null,
+     "watermark": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r100-a1"
+     }
+    }
+   },
+   "java21": {
+    "value": null
+   },
+   "java21-dev": {
+    "value": null
+   },
+   "java25": {
+    "value": null
+   },
+   "java25-dev": {
+    "value": null
+   },
+   "nodejs22": {
+    "value": null
+   },
+   "nodejs22-dev": {
+    "value": null
+   },
+   "nodejs24": {
+    "value": null
+   },
+   "nodejs24-dev": {
+    "value": null
+   },
+   "python3-13": {
+    "value": {
+     "artifact": "python3-13",
+     "current": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r99-a1"
+     },
+     "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026ba",
+     "environment": "DEV",
+     "hold": {
+      "cause": "WRITE_IN_PROGRESS",
+      "detail": "Stable write in progress.",
+      "operation": "op-promote-r200-a1",
+      "pending": {
+       "producer": {
+        "owner_id": 10,
+        "repository": "factory/v1",
+        "repository_id": 100
+       },
+       "release_id": "r100-a1"
+      }
+     },
+     "watermark": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r99-a1"
+     }
+    }
+   },
+   "python3-14": {
+    "value": {
+     "artifact": "python3-14",
+     "current": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r99-a1"
+     },
+     "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bc",
+     "environment": "DEV",
+     "hold": null,
+     "watermark": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r99-a1"
+     }
+    }
+   }
+  },
+  "units": [
+   "dotnet10",
+   "go1-25",
+   "go1-26",
+   "java21",
+   "java25",
+   "nodejs22",
+   "nodejs24",
+   "python3-13",
+   "python3-14"
+  ]
+ },
+ "coherent": false,
+ "environment": "DEV",
+ "finished_at": "2026-10-19T12:00:03.000000Z",
+ "inspect": {
+  "report": "reports/I-3.com-status.inspect.json"
+ },
+ "plan": {
+  "report": "reports/I-3.com-status.plan.json"
+ },
+ "scenario": "I-3.com-status",
+ "started_at": "2026-10-19T12:00:00.000000Z",
+ "story": "leitura no meio do promote, com o status do run lido antes do inspect",
+ "writes": {}
+}

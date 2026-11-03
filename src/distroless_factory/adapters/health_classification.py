@@ -1,0 +1,1103 @@
+"""Three-state health of one destination, from CLI reports and injected readings (KI-34 slice 1).
+
+The specification is docs/engineering/saude-operacional-ki-33.md at 1e018a93 (KI-33): the
+classes of §4, the signals of §5.2, the three-state contract and the coherence rule of §6,
+the listing edges of §7.3 and the report of §11.1. Nothing here reads a port, the AWS, the
+GitHub API or the clock: the reports are bytes in the CL-09 §9 format and every other
+reading arrives as a value, in the types of ``lifecycle.model`` and ``lifecycle.ports``.
+
+How the classification decides, and what sustains each part:
+
+- **Reading classes (§4.1).** A port error becomes a ``Read`` class: ``AccessDenied`` is
+  UNAVAILABLE, ``RecordIntegrityError`` and ``RecordConflict`` are CONFLICT, and every other
+  ``PortError`` is INDETERMINATE (``lifecycle/ports.py``). A port value of ``None`` is the
+  port's confirmed absence. A CLI report that cannot be read, has another shape, contradicts
+  its own exit code or binds another environment, command or interval is INDETERMINATE.
+- **Three states (§6).** FAILURE when a signal failed; else INCONCLUSIVE when a reading did
+  not conclude or a signal is INCONCLUSIVE; else HEALTHY. HEALTHY therefore needs every
+  reading of the observation concluded: there is no optional reading, and the catalog can be
+  left out only as alternative (c) of D-KI33-5, whose signals then show as NOT_AVAILABLE.
+- **Coherence (§6).** The caller asserts ``coherent`` when every reading ran inside the
+  destination's serialization (D-KI33-6 (a)). The classifier cannot see the serialization;
+  it only withdraws the assertion when a consumed write report overlaps the reading or
+  cannot be read. Under coherence a composite signal is FAILURE with its severity; outside
+  it, INCONCLUSIVE with the severity of SH-04 until a coherent confirmation.
+- **Run status (SH-01).** A hold of a run read as in progress is IN_PROGRESS. A run read as
+  not in progress before the ``inspect`` began left the hold behind: FAILURE. Read after it
+  began, it may have ended between the two readings: INCONCLUSIVE. Without the status, the
+  hold is FAILURE (§7.1, I-3).
+- **Events (R-4).** One per alerting signal and subject, dated by the UTC day the reading
+  started, with the owner and destination of the contract. INFORMATIONAL signals are never
+  alerts (§5.1).
+- **No secret in the report (§11.1).** The report carries only closed values, identifiers
+  validated by the lifecycle types, instants, and the owner, destination and motive of the
+  contract, which ``health_contract`` validates. No text of a report or reading is copied.
+
+Pure: no I/O, no clock, no environment.
+"""
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from enum import StrEnum
+import hashlib
+import json
+import re
+
+from distroless_factory.adapters.health_contract import (
+    Deadline, Event, HealthContract, KNOWN_REASONS, Outcome, Severity, event_id, load_contract,
+)
+from distroless_factory.adapters.json_records import (
+    _dump, _parse_release, _reject_constant, _unique_object, _validate_strings,
+)
+from distroless_factory.lifecycle.identity import OperationAction, OperationId, ProducerOrderUndefined, UnitId
+from distroless_factory.lifecycle.model import (
+    Approval, ArtifactState, BlockReason, Eligibility, Environment, PromotionPolicy, StableObservation,
+    TerminalReceipt, TerminalStatus,
+)
+from distroless_factory.lifecycle.ports import AccessDenied, PortError, RecordConflict, RecordIntegrityError
+from distroless_factory.lifecycle.usecases import Attempt, PlanStatus, ReconcileClass, UnitOutcome
+
+# GitHub REST listings: at most 100 items per page, and up to 1,000 results for the runs
+# listing filtered by actor, branch, check_suite_id, created, event, head_sha or status (D01).
+PAGE_MAXIMUM = 100
+FILTER_CAP = 1000
+# Workflow states of D04, and those of SA-04.
+WORKFLOW_STATES = frozenset({'active', 'deleted', 'disabled_fork', 'disabled_inactivity', 'disabled_manually'})
+DISABLED_STATES = frozenset({'disabled_fork', 'disabled_inactivity', 'disabled_manually'})
+# SA-05 conclusions of a write run (D01, D02).
+STOPPED_CONCLUSIONS = frozenset({'cancelled', 'timed_out'})
+# SH-01: open classes of a hold (CL-05A §5.3).
+OPEN_CLASSES = frozenset({ReconcileClass.INCOMPLETE, ReconcileClass.PROMOTED_INCOMPLETE,
+                          ReconcileClass.PROMOTED_UNVERIFIED, ReconcileClass.FAILED})
+# SL-02: reasons that are facts, not decisions (§5.2).
+FACT_REASONS = (BlockReason.STABLE_DIVERGED, BlockReason.WATERMARK_AHEAD, BlockReason.PRODUCER_ORDER_UNDEFINED)
+# CL-09 §8.4, rule 1 of the reconcile exit code.
+_INSPECT_THREE = frozenset({ReconcileClass.PROMOTED_UNVERIFIED, ReconcileClass.PROMOTED_INCOMPLETE,
+                            ReconcileClass.INCOMPLETE, ReconcileClass.INDETERMINATE,
+                            ReconcileClass.CONFLICT, ReconcileClass.V1_HOLD})
+_OUTCOMES = {0: 'DONE', 1: 'DECLINED', 2: 'INVALID_INVOCATION', 3: 'NOT_CONCLUDED', 70: 'DEFECT'}  # CL-09 §8.1
+_REPORT = {'command', 'configuration', 'environment', 'error', 'execution', 'exit_code', 'gates', 'op_id',
+           'outcome', 'plan', 'preflight', 'provenance', 'reconciliation', 'record', 'schema_version',
+           'window'}  # CL-09 §9.2
+_PROVENANCE = {'arguments', 'caller_arn', 'config_sha256', 'executor', 'finished_at', 'operator', 'policies',
+               'started_at'}  # CL-09 §9.3
+_ARGUMENTS = {'command', 'config', 'environment', 'mode', 'op_id', 'operation', 'release', 'resume', 'window'}
+_PLAN = {'decisions', 'environment', 'history', 'now', 'observations', 'op_id', 'operation', 'release',
+         'requested', 'resume', 'status', 'units'}  # CL-09 §9.5
+_DECISION = {'environment', 'ready_at', 'reasons', 'release', 'status'}  # CL-09 §9.4
+_RELEASE = {'images', 'ref', 'source_sha', 'units'}
+_RECONCILIATION = {'mode', 'operation', 'operations'}
+_OPERATION = {'op_id', 'release', 'units'}
+_RECONCILED = {'classification', 'detail', 'evidence', 'repaired', 'unconfirmed', 'unit'}
+_EXECUTION = {'aggregate_ready', 'attempt', 'cause', 'detail', 'promoted', 'replan', 'units'}
+_EXECUTED = {'confirmed', 'effects', 'holds', 'outcome', 'phase', 'reasons', 'receipt', 'unit', 'unknown'}
+_ERROR = {'kind', 'type', 'detail'}
+_GATES = {'passed', 'checks'}
+_INSTANT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z')  # CL-09 §9.4
+# The exception class names a CL-09 report gives in ``error.type`` for a plan that did not conclude.
+_ERROR_CLASSES = {'AccessDenied': 'UNAVAILABLE', 'Indeterminate': 'INDETERMINATE',
+                  'RecordIntegrityError': 'CONFLICT', 'RecordConflict': 'CONFLICT'}
+_WORD = re.compile(r'[a-z_]{1,40}')
+_PATH = re.compile(r'[A-Za-z0-9._/-]{1,255}')
+
+
+class ReadClass(StrEnum):
+    """How one reading ended (§4.1). A concluded read may hold the port's confirmed absence."""
+
+    CONCLUDED = 'CONCLUDED'
+    UNAVAILABLE = 'UNAVAILABLE'
+    INDETERMINATE = 'INDETERMINATE'
+    CONFLICT = 'CONFLICT'
+
+
+class Result(StrEnum):
+    """The three states of §6: SAUDÁVEL, FALHA and INCONCLUSIVO."""
+
+    HEALTHY = 'HEALTHY'
+    FAILURE = 'FAILURE'
+    INCONCLUSIVE = 'INCONCLUSIVE'
+
+
+class Written(StrEnum):
+    """Whether the health report was written and read back identical (§11.1)."""
+
+    CONFIRMED = 'CONFIRMED'
+    INDETERMINATE = 'INDETERMINATE'
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _instance(value, kind, what):
+    if not isinstance(value, kind):
+        raise TypeError(f'{what} must be {kind}, got {type(value).__name__}')
+
+
+def _moment(value, what):
+    _instance(value, datetime, what)
+    _require(value.utcoffset() is not None, f'{what} must be timezone-aware')
+
+
+@dataclass(frozen=True)
+class Read:
+    """One reading as it ended. ``value`` exists only when it concluded."""
+
+    status: ReadClass
+    value: object = None
+
+    def __post_init__(self):
+        _instance(self.status, ReadClass, 'read status')
+        _require(self.status is ReadClass.CONCLUDED or self.value is None, 'a failed read carries no value')
+
+    @classmethod
+    def of(cls, value):
+        return cls(ReadClass.CONCLUDED, value)
+
+    @classmethod
+    def unavailable(cls):
+        return cls(ReadClass.UNAVAILABLE)
+
+    @classmethod
+    def indeterminate(cls):
+        return cls(ReadClass.INDETERMINATE)
+
+    @classmethod
+    def conflict(cls):
+        return cls(ReadClass.CONFLICT)
+
+    @classmethod
+    def failed(cls, error):
+        """The class of a port error (``lifecycle/ports.py``); anything else is a defect, not a reading."""
+        if isinstance(error, AccessDenied):
+            return cls.unavailable()
+        if isinstance(error, (RecordIntegrityError, RecordConflict)):
+            return cls.conflict()
+        if isinstance(error, PortError):
+            return cls.indeterminate()
+        raise TypeError(f'not a port error: {type(error).__name__}')
+
+
+@dataclass(frozen=True)
+class Page:
+    """One page of a GitHub REST listing as received: its items, its ``total_count`` and
+    whether its ``link`` header carried ``rel="next"`` (D05)."""
+
+    items: tuple
+    total_count: int
+    next_link: bool
+
+    def __post_init__(self):
+        _instance(self.items, tuple, 'page items')
+        _require(type(self.total_count) is int and self.total_count >= 0, 'total_count is a natural number')
+        _require(type(self.next_link) is bool, 'next_link is a boolean')
+
+
+@dataclass(frozen=True)
+class Listing:
+    """The pages of one listing, in the order fetched. ``filtered``: a runs listing with one of
+    the D01 filters that cap the results at 1,000."""
+
+    pages: tuple[Page, ...]
+    filtered: bool = False
+
+    def __post_init__(self):
+        _require(isinstance(self.pages, tuple) and all(isinstance(page, Page) for page in self.pages),
+                 'pages must be a tuple of Page')
+        _require(type(self.filtered) is bool, 'filtered is a boolean')
+
+
+def listing_read(listing) -> Read:
+    """The completeness rule of §7.3 for one listing: complete, or INDETERMINATE.
+
+    A listing is complete only if it was read to its last page (every page but the last has
+    a next link, the last has none), no page exceeds the page maximum, every page reports the
+    same ``total_count`` and the items read are exactly that many and distinct, and a filtered
+    runs listing stays below the 1,000 cap. A count that changes between pages means the
+    listing changed while it was read.
+    """
+    if isinstance(listing, Read):
+        return listing
+    _instance(listing, Listing, 'listing')
+    pages = listing.pages
+    if not pages:
+        return Read.indeterminate()
+    if any(len(page.items) > PAGE_MAXIMUM for page in pages):
+        return Read.indeterminate()
+    if any(not page.next_link for page in pages[:-1]) or pages[-1].next_link:
+        return Read.indeterminate()
+    totals = {page.total_count for page in pages}
+    items = tuple(item for page in pages for item in page.items)
+    if len(totals) != 1:
+        return Read.indeterminate()
+    total = totals.pop()
+    if listing.filtered and max(total, len(items)) >= FILTER_CAP:
+        return Read.indeterminate()
+    if len(items) != total or len({_identity(item) for item in items}) != len(items):
+        return Read.indeterminate()
+    return Read.of(items)
+
+
+def _identity(item):
+    identity = getattr(item, 'identity', None)
+    _require(identity is not None, f'a listing item needs an identity, got {type(item).__name__}')
+    return identity
+
+
+def _word(value, what):
+    _require(value is None or (isinstance(value, str) and _WORD.fullmatch(value) is not None),
+             f'{what} must be a lowercase word or None')
+
+
+@dataclass(frozen=True)
+class WorkflowRun:
+    """One attempt of a write workflow run (A-6). ``op_id`` is ``op-promote-r<run_id>-a<run_attempt>``
+    (CL-09 §7.5); ``status`` and ``conclusion`` are the run's, each string or null (D01)."""
+
+    op_id: OperationId
+    status: str | None
+    conclusion: str | None
+
+    def __post_init__(self):
+        _instance(self.op_id, OperationId, 'run op_id')
+        _word(self.status, 'run status')
+        _word(self.conclusion, 'run conclusion')
+
+    @property
+    def identity(self):
+        return self.op_id
+
+
+@dataclass(frozen=True)
+class RunStatus:
+    """The status of the run attempt of one ``op_id`` (A-7) and the instant it was read."""
+
+    op_id: OperationId
+    status: str | None
+    read_at: datetime
+
+    def __post_init__(self):
+        _instance(self.op_id, OperationId, 'run op_id')
+        _word(self.status, 'run status')
+        _moment(self.read_at, 'read_at')
+
+
+@dataclass(frozen=True)
+class ArtifactEntry:
+    """One artifact of a run (A-8, D03)."""
+
+    artifact_id: int
+    name: str
+    expired: bool
+
+    def __post_init__(self):
+        _require(type(self.artifact_id) is int and self.artifact_id > 0, 'artifact id is a positive integer')
+        _require(isinstance(self.name, str) and self.name != '', 'artifact name is text')
+        _require(type(self.expired) is bool, 'expired is a boolean')
+
+    @property
+    def identity(self):
+        return self.artifact_id
+
+
+@dataclass(frozen=True)
+class WorkflowState:
+    """One workflow and its ``state`` (A-9, D04)."""
+
+    path: str
+    state: str
+
+    def __post_init__(self):
+        _require(isinstance(self.path, str) and _PATH.fullmatch(self.path) is not None, 'workflow path')
+        _word(self.state, 'workflow state')
+        _require(self.state is not None, 'a workflow has a state')
+
+    @property
+    def identity(self):
+        return self.path
+
+
+@dataclass(frozen=True)
+class CatalogReading:
+    """The destination's records by the ports (A-1 to A-3; D-KI33-7 (b) for approval and policy).
+
+    ``units``: every unit the destination may hold, from the catalog. ``states`` and ``stable``
+    by artifact, ``histories`` by unit. ``approval`` (of the plan winner) and ``policy`` exist
+    only when the plan is EXECUTABLE. A missing reading is never a confirmed absence.
+    """
+
+    units: tuple[UnitId, ...]
+    states: Mapping[str, Read]
+    stable: Mapping[str, Read]
+    histories: Mapping[UnitId, Read]
+    approval: Read | None = None
+    policy: Read | None = None
+
+    def __post_init__(self):
+        _require(isinstance(self.units, tuple) and self.units != ()
+                 and all(isinstance(unit, UnitId) for unit in self.units)
+                 and len(set(self.units)) == len(self.units), 'units must be distinct UnitId values')
+        for name, mapping, keys in (('states', self.states, set(self.artifacts)),
+                                    ('stable', self.stable, set(self.artifacts)),
+                                    ('histories', self.histories, set(self.units))):
+            _instance(mapping, Mapping, name)
+            _require(set(mapping) <= keys, f'{name} has keys outside the catalog units')
+            _require(all(isinstance(item, Read) for item in mapping.values()), f'{name} values are Read')
+        for name in ('approval', 'policy'):
+            _require(getattr(self, name) is None or isinstance(getattr(self, name), Read), f'{name} is a Read')
+
+    @property
+    def artifacts(self):
+        return tuple(name for unit in self.units for name in unit.unit.members)
+
+
+@dataclass(frozen=True)
+class ActionsReading:
+    """The GitHub Actions readings of §9 (A-6 to A-9), by value."""
+
+    runs: Listing | Read
+    run_status: Mapping[OperationId, Read]
+    artifacts: Mapping[OperationId, Listing | Read]
+    report_artifact: str
+    workflows: Listing | Read
+
+    def __post_init__(self):
+        for name in ('runs', 'workflows'):
+            _require(isinstance(getattr(self, name), (Listing, Read)), f'{name} is a Listing or a Read')
+        _instance(self.run_status, Mapping, 'run_status')
+        _require(all(isinstance(key, OperationId) and isinstance(value, Read)
+                     for key, value in self.run_status.items()), 'run_status maps OperationId to Read')
+        _instance(self.artifacts, Mapping, 'artifacts')
+        _require(all(isinstance(key, OperationId) and isinstance(value, (Listing, Read))
+                     for key, value in self.artifacts.items()), 'artifacts maps OperationId to listings')
+        _require(isinstance(self.report_artifact, str) and self.report_artifact != '', 'report artifact name')
+
+
+@dataclass(frozen=True)
+class Observation:
+    """Everything one health reading of one destination read, by value.
+
+    ``started_at`` and ``finished_at`` bound the reading. ``coherent`` is the caller's
+    assertion that every reading ran inside the destination's serialization, with no write
+    between the first and the last (§6). ``catalog`` is ``None`` only under D-KI33-5 (c).
+    ``writes`` are the promote or repair reports this reading consumes, by their ``op_id``.
+    """
+
+    environment: Environment
+    started_at: datetime
+    finished_at: datetime
+    coherent: bool
+    plan: Read
+    inspect: Read
+    catalog: CatalogReading | None
+    actions: ActionsReading
+    writes: Mapping[OperationId, Read] = field(default_factory=dict)
+
+    def __post_init__(self):
+        _instance(self.environment, Environment, 'environment')
+        _moment(self.started_at, 'started_at')
+        _moment(self.finished_at, 'finished_at')
+        _require(self.started_at <= self.finished_at, 'the reading ends after it starts')
+        _require(type(self.coherent) is bool, 'coherent is a boolean')
+        _instance(self.plan, Read, 'plan')
+        _instance(self.inspect, Read, 'inspect')
+        _require(self.catalog is None or isinstance(self.catalog, CatalogReading), 'catalog')
+        _instance(self.actions, ActionsReading, 'actions')
+        _instance(self.writes, Mapping, 'writes')
+        _require(all(isinstance(key, OperationId) and isinstance(value, Read) for key, value in self.writes.items()),
+                 'writes maps OperationId to Read')
+
+
+@dataclass(frozen=True)
+class Finding:
+    """What one signal said about one subject. ``severity`` and ``deadline`` are the effective
+    ones: under §6 a composite signal outside the serialization takes those of SH-04."""
+
+    signal: str
+    outcome: Outcome
+    subject: str
+    severity: Severity
+    deadline: Deadline
+    detail: tuple[tuple[str, object], ...] = ()
+
+
+@dataclass(frozen=True)
+class KnownFinding:
+    """A plan state that is a decision, with the owner and motive of the contract (SL-03, R-5)."""
+
+    reason: BlockReason
+    subject: str
+    owner: str
+    motive: str
+
+
+@dataclass(frozen=True)
+class HealthReport:
+    """The result of one reading of one destination (§6, §11.1)."""
+
+    contract_sha256: str
+    environment: Environment
+    started_at: datetime
+    finished_at: datetime
+    coherent_claimed: bool
+    coherent: bool
+    catalog_read: bool
+    result: Result
+    plan_status: str | None
+    gates: str
+    catalog: tuple[tuple[str, str], ...]
+    findings: tuple[Finding, ...]
+    events: tuple[Event, ...]
+    known: tuple[KnownFinding, ...]
+
+
+@dataclass(frozen=True)
+class Confirmation:
+    """The outcome after writing the report: HEALTHY only if it was read back identical."""
+
+    report_sha256: str
+    written: Written
+    result: Result
+
+
+def classify(contract, observation) -> HealthReport:
+    """The three-state result of one destination (§6), its findings, events and known states."""
+    _instance(contract, HealthContract, 'contract')
+    _instance(observation, Observation, 'observation')
+    _require(observation.environment in contract.environments,
+             f'the contract does not cover {observation.environment}')
+    return _Classifier(contract, observation).run()
+
+
+def read_health(contract_body, environment, observe: Callable) -> HealthReport:
+    """Load the contract, then read, then classify. A refused contract raises ``ContractRefused``
+    and ``observe`` is never called: no reading runs on an invalid contract (R-1, SM-02)."""
+    contract = load_contract(contract_body)
+    _instance(environment, Environment, 'environment')
+    _require(environment in contract.environments, f'the contract does not cover {environment}')
+    observation = observe(contract, environment)
+    _instance(observation, Observation, 'observation')
+    _require(observation.environment is environment, 'the observation binds another environment')
+    return classify(contract, observation)
+
+
+def render(report) -> bytes:
+    """Canonical bytes of the report (sorted keys, ASCII, no NaN): what is written and read back."""
+    _instance(report, HealthReport, 'report')
+    return _dump(_document(report))
+
+
+def confirm_written(report, read_back) -> Confirmation:
+    """A report that could not be written or read back identical is INDETERMINATE, never
+    HEALTHY (§11.1). A FAILURE stays a FAILURE: a known failure prevails (§6)."""
+    expected = render(report)
+    _instance(read_back, Read, 'read-back')
+    confirmed = read_back.status is ReadClass.CONCLUDED and read_back.value == expected
+    result = report.result
+    if not confirmed and result is Result.HEALTHY:
+        result = Result.INCONCLUSIVE
+    return Confirmation(hashlib.sha256(expected).hexdigest(),
+                        Written.CONFIRMED if confirmed else Written.INDETERMINATE, result)
+
+
+class _Malformed(Exception):
+    """A report that is not a CL-09 §9 document of the expected reading."""
+
+
+def _check(condition):
+    if not condition:
+        raise _Malformed()
+
+
+def _object(value, keys):
+    _check(type(value) is dict and value.keys() == keys)
+    return value
+
+
+def _list(value):
+    _check(type(value) is list)
+    return value
+
+
+def _instant(value):
+    _check(isinstance(value, str) and _INSTANT.fullmatch(value) is not None)
+    try:
+        return datetime.fromisoformat(value[:-1]).replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise _Malformed() from None
+
+
+def _enum(value, kind):
+    _check(isinstance(value, str))
+    try:
+        return kind(value)
+    except ValueError:
+        raise _Malformed() from None
+
+
+def _ref(value):
+    try:
+        return _parse_release(value)
+    except (TypeError, ValueError):
+        raise _Malformed() from None
+
+
+def _parse(value, parse):
+    try:
+        return parse(value)
+    except (TypeError, ValueError):
+        raise _Malformed() from None
+
+
+def _decode_report(body):
+    _check(isinstance(body, bytes))
+    try:
+        text = body.decode('ascii')
+        value = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+        _validate_strings(value)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise _Malformed() from None
+    return _object(value, _REPORT)
+
+
+@dataclass(frozen=True)
+class _Report:
+    command: str
+    mode: str | None
+    operation: object
+    release: object
+    resume: object
+    exit_code: int
+    op_id: OperationId
+    started_at: datetime
+    finished_at: datetime
+    error_kind: str | None
+    error_type: str | None
+    gates: object
+    plan: dict | None
+    reconciliation: tuple | None
+    execution: tuple | None
+
+
+def _report(body, environment):
+    """The fields of a CL-09 §9 report the classification reads, after its shape checks."""
+    document = _decode_report(body)
+    _check(document['record'] == 'operation-report')
+    _check(type(document['schema_version']) is int and document['schema_version'] == 1)
+    command = document['command']
+    _check(command in ('plan', 'promote', 'reconcile'))
+    _check(document['environment'] == environment.value)
+    exit_code = document['exit_code']
+    _check(type(exit_code) is int and exit_code in _OUTCOMES and document['outcome'] == _OUTCOMES[exit_code])
+    op_id = _parse(document['op_id'], OperationId.parse)
+    _check(op_id.action is OperationAction.PROMOTE)
+    configuration = document['configuration']
+    _check(configuration is None or (type(configuration) is dict and configuration.get('environment')
+                                     == environment.value))
+    provenance = _object(document['provenance'], _PROVENANCE)
+    arguments = _object(provenance['arguments'], _ARGUMENTS)
+    _check(arguments['command'] == command and arguments['environment'] == environment.value
+           and arguments['op_id'] == document['op_id'])
+    started_at, finished_at = _instant(provenance['started_at']), _instant(provenance['finished_at'])
+    _check(started_at <= finished_at)
+    error = document['error']
+    if error is not None:
+        _object(error, _ERROR)
+        _check(isinstance(error['kind'], str) and (error['type'] is None or isinstance(error['type'], str)))
+    gates = document['gates']
+    if gates is not None:
+        _object(gates, _GATES)
+        _check(gates['passed'] is None or type(gates['passed']) is bool)
+        gates = gates['passed']
+    else:
+        gates = 'NOT_RUN'
+    plan = None if document['plan'] is None else _plan_block(document['plan'], environment)
+    reconciliation = (None if document['reconciliation'] is None
+                      else _reconciliation_block(document['reconciliation']))
+    execution = None if document['execution'] is None else _execution_block(document['execution'])
+    blocks = (document['plan'], document['reconciliation'], document['execution'])
+    _check(configuration is not None or all(block is None for block in blocks))
+    if plan is not None:
+        _check(plan['op_id'] == document['op_id'])
+    return _Report(command, arguments['mode'], arguments['operation'], arguments['release'], arguments['resume'],
+                   exit_code, op_id, started_at, finished_at,
+                   None if error is None else error['kind'], None if error is None else error['type'],
+                   gates, plan, reconciliation, execution)
+
+
+def _plan_block(value, environment):
+    block = _object(value, _PLAN)
+    _check(block['environment'] == environment.value)
+    decisions = []
+    for item in _list(block['decisions']):
+        decision = _object(item, _DECISION)
+        _check(decision['environment'] == environment.value)
+        reasons = tuple(_enum(reason, BlockReason) for reason in _list(decision['reasons']))
+        decisions.append((_ref(decision['release']), _enum(decision['status'], Eligibility), reasons))
+    winner = None
+    if block['release'] is not None:
+        winner = _ref(_object(block['release'], _RELEASE)['ref'])
+    units = []
+    for item in _list(block['units']):
+        entry = _object(item, {'decision', 'unit'})
+        decision = _object(entry['decision'], _DECISION)
+        _check(decision['environment'] == environment.value)
+        units.append((_parse(entry['unit'], UnitId.parse),
+                      tuple(_enum(reason, BlockReason) for reason in _list(decision['reasons']))))
+    status = _enum(block['status'], PlanStatus)
+    _check((status is PlanStatus.EXECUTABLE) == (winner is not None))
+    _check(type(block['resume']) is bool)
+    return {'status': status, 'now': _instant(block['now']), 'decisions': tuple(decisions), 'winner': winner,
+            'units': tuple(units), 'op_id': block['op_id'], 'requested': block['requested'],
+            'resume': block['resume']}
+
+
+def _reconciliation_block(value):
+    block = _object(value, _RECONCILIATION)
+    groups = []
+    for item in _list(block['operations']):
+        operation = _object(item, _OPERATION)
+        op_id = None if operation['op_id'] is None else _parse(operation['op_id'], OperationId.parse)
+        units = tuple((_parse(_object(unit, _RECONCILED)['unit'], UnitId.parse),
+                       _enum(unit['classification'], ReconcileClass)) for unit in _list(operation['units']))
+        groups.append((op_id, units))
+    return block['mode'], block['operation'], tuple(groups)
+
+
+def _execution_block(value):
+    block = _object(value, _EXECUTION)
+    attempt = _enum(block['attempt'], Attempt)
+    units = tuple((_parse(_object(unit, _EXECUTED)['unit'], UnitId.parse), _enum(unit['outcome'], UnitOutcome))
+                  for unit in _list(block['units']))
+    return attempt, units
+
+
+def _plan_exit(plan, gates):
+    """CL-09 §8.2, ``plan`` column."""
+    if plan['status'] is PlanStatus.EXECUTABLE:
+        return {True: 0, False: 1, None: 3}.get(gates)
+    return 0 if plan['status'] is PlanStatus.NOTHING_TO_DO else 1
+
+
+def _inspect_exit(groups):
+    """CL-09 §8.4 in inspect mode: rule 1, then rule 3, then rule 4."""
+    classes = {cls for _, units in groups for _, cls in units}
+    if classes & _INSPECT_THREE:
+        return 3
+    return 1 if ReconcileClass.FAILED in classes else 0
+
+
+def _not_concluded(report):
+    """The class of a plan or inspect report whose use case gave no result (§4.2)."""
+    if report.exit_code == 2:
+        return ReadClass.UNAVAILABLE if report.error_kind == 'PREFLIGHT' else ReadClass.INDETERMINATE
+    if report.exit_code == 3 and report.error_kind == 'PLAN' and report.error_type in _ERROR_CLASSES:
+        return ReadClass(_ERROR_CLASSES[report.error_type])
+    return ReadClass.INDETERMINATE
+
+
+def _utc(moment):
+    return moment.astimezone(timezone.utc)
+
+
+class _Classifier:
+    def __init__(self, contract, observation):
+        self.contract = contract
+        self.obs = observation
+        self.env = observation.environment
+        self.findings = []
+        self.known = []
+        self.catalog = []
+        self.plan_status = None
+        self.gates = 'NOT_RUN'
+        self.coherent = observation.coherent
+        self.winner = None
+        self.plan_now = None
+
+    # -- findings -----------------------------------------------------------------------
+    def add(self, signal, outcome, subject, detail=(), severity=None, deadline=None):
+        spec = self.contract.signal(signal)
+        self.findings.append(Finding(signal, outcome, subject, severity or spec.severity,
+                                     deadline or spec.ack_deadline, tuple(detail)))
+
+    def failed(self, reading, status, conflict='SH-03'):
+        """A reading that did not conclude: SH-04, or the integrity signal for CONFLICT."""
+        if status is ReadClass.CONFLICT:
+            self.add(conflict, Outcome.FAILURE, reading, (('reading', status.value),))
+        else:
+            self.add('SH-04', Outcome.INCONCLUSIVE, reading, (('reading', status.value),))
+
+    def composite(self, signal, subject, detail=(), like=None):
+        """§6: FAILURE under coherent observation, INCONCLUSIVE until confirmation otherwise."""
+        if self.coherent:
+            spec = self.contract.signal(like or signal)
+            self.add(signal, Outcome.FAILURE, subject, detail, spec.severity, spec.ack_deadline)
+        else:
+            self.add(signal, Outcome.INCONCLUSIVE, subject, tuple(detail) + (('observation', 'not-coherent'),),
+                     self.contract.signal('SH-04').severity, Deadline.COHERENT_CONFIRMATION)
+
+    def remember(self, reason, subject):
+        state = self.contract.known_state(reason)
+        self.known.append(KnownFinding(reason, subject, state.owner, state.motive))
+
+    # -- readings -----------------------------------------------------------------------
+    def report(self, read):
+        """(report, None) or (None, class) for one CLI report reading."""
+        if read.status is not ReadClass.CONCLUDED:
+            return None, read.status
+        try:
+            return _report(read.value, self.env), None
+        except _Malformed:
+            return None, ReadClass.INDETERMINATE
+
+    def inside(self, report):
+        return self.obs.started_at <= report.started_at and report.finished_at <= self.obs.finished_at
+
+    def run(self):
+        writes = self.writes()
+        if self.coherent and any(item is None or (item.started_at <= self.obs.finished_at
+                                                  and self.obs.started_at <= item.finished_at)
+                                 for item in writes):
+            self.coherent = False
+        self.plan()
+        self.inspect()
+        if self.obs.catalog is None:
+            self.not_available()
+        else:
+            self.catalog_reading(self.obs.catalog)
+            self.eligible_age(self.obs.catalog)
+        self.actions(self.obs.actions)
+        self.fixed()
+        return self.result()
+
+    def writes(self):
+        found = []
+        for op_id in sorted(self.obs.writes, key=str):
+            report, status = self.report(self.obs.writes[op_id])
+            if report is not None and (report.op_id != op_id or not (
+                    report.command == 'promote' or (report.command == 'reconcile' and report.mode == 'repair'))):
+                report, status = None, ReadClass.INDETERMINATE
+            if report is None:
+                self.failed(f'write-report:{op_id}', status)
+                found.append(None)
+                continue
+            found.append(report)
+            if report.exit_code in (3, 70):
+                self.add('SA-01', Outcome.FAILURE, str(op_id), (('exit_code', report.exit_code),))
+            if report.command == 'promote' and report.execution is not None:
+                for unit, outcome in report.execution[1]:
+                    if outcome in (UnitOutcome.REFUSED, UnitOutcome.FAILED):
+                        self.add('SL-04', Outcome.FAILURE, f'{op_id}/{unit}', (('outcome', outcome.value),))
+        return found
+
+    def plan(self):
+        report, status = self.report(self.obs.plan)
+        # The health plan is the default plan: no --release and no --resume (CL-09 §7.1, §7.3).
+        if report is not None and (report.command != 'plan' or report.release is not None
+                                   or report.resume is not False or not self.inside(report)):
+            report, status = None, ReadClass.INDETERMINATE
+        if report is not None and report.plan is not None and (report.plan['requested'] is not None
+                                                               or report.plan['resume'] is not False):
+            report, status = None, ReadClass.INDETERMINATE
+        if report is not None and report.plan is None:
+            report, status = None, _not_concluded(report)
+        if report is not None and _plan_exit(report.plan, report.gates) != report.exit_code:
+            report, status = None, ReadClass.INDETERMINATE
+        if report is None:
+            self.failed('plan', status)
+            return
+        plan = report.plan
+        self.plan_status = plan['status'].value
+        self.plan_now = plan['now']
+        if plan['status'] is PlanStatus.EXECUTABLE:
+            self.gates = {True: 'PASSED', False: 'FAILED', None: 'NOT_CONCLUDED'}[report.gates]
+            if report.gates is None:
+                self.failed('plan:gates', ReadClass.INDETERMINATE)
+            self.winner = plan['winner']
+            for unit, reasons in plan['units']:
+                for reason in KNOWN_REASONS:
+                    if reason in reasons:
+                        self.remember(reason, str(unit))
+        elif plan['status'] is PlanStatus.BLOCKED:
+            newest = {}
+            for ref, _, reasons in plan['decisions']:
+                kept = newest.get(ref.producer)
+                if kept is None or kept[0].release_id.build < ref.release_id.build:
+                    newest[ref.producer] = (ref, reasons)
+            for ref, reasons in sorted(newest.values(), key=lambda item: str(item[0])):
+                for reason in FACT_REASONS:
+                    if reason not in reasons:
+                        continue
+                    subject = f'{ref}:{reason.value}'
+                    if reason is BlockReason.STABLE_DIVERGED:
+                        self.composite('SL-02', subject, (('reason', reason.value),), like='SC-01')
+                    else:
+                        self.add('SL-02', Outcome.FAILURE, subject, (('reason', reason.value),))
+                for reason in KNOWN_REASONS:
+                    if reason in reasons:
+                        self.remember(reason, str(ref))
+        elif plan['status'] is PlanStatus.AMBIGUOUS:
+            self.add('SL-02', Outcome.FAILURE, 'AMBIGUOUS', (('status', 'AMBIGUOUS'),))
+        elif plan['status'] is PlanStatus.DISABLED:
+            self.remember(BlockReason.POLICY_DISABLED, self.env.value)
+
+    def inspect(self):
+        report, status = self.report(self.obs.inspect)
+        if report is not None and (report.command != 'reconcile' or report.mode != 'inspect'
+                                   or report.operation is not None or not self.inside(report)):
+            report, status = None, ReadClass.INDETERMINATE
+        if report is not None and report.reconciliation is None:
+            report, status = None, _not_concluded(report)
+        if report is not None:
+            mode, operation, groups = report.reconciliation
+            if mode != 'inspect' or operation is not None or _inspect_exit(groups) != report.exit_code:
+                report, status = None, ReadClass.INDETERMINATE
+        if report is None:
+            self.failed('inspect', status)
+            return
+        for op_id, units in report.reconciliation[2]:
+            for unit, cls in units:
+                subject = str(unit) if op_id is None else f'{op_id}/{unit}'
+                detail = (('class', cls.value),)
+                if cls in OPEN_CLASSES:
+                    self.held(op_id, subject, detail, report.started_at)
+                elif cls is ReconcileClass.V1_HOLD:
+                    self.add('SH-02', Outcome.FAILURE, subject, detail)
+                elif cls is ReconcileClass.CONFLICT:
+                    self.composite('SH-03', subject, detail)
+                elif cls is ReconcileClass.INDETERMINATE:
+                    self.failed(f'inspect:{subject}', ReadClass.INDETERMINATE)
+
+    def held(self, op_id, subject, detail, inspect_started):
+        """SH-01 with the run status read before the inspect (§6)."""
+        read = None if op_id is None else self.obs.actions.run_status.get(op_id)
+        if read is None:
+            self.add('SH-01', Outcome.FAILURE, subject, detail + (('run', 'not-read'),))
+            return
+        run = read.value if read.status is ReadClass.CONCLUDED else None
+        if not isinstance(run, RunStatus) or run.op_id != op_id or run.status is None:
+            self.failed(f'run-status:{op_id}', ReadClass.INDETERMINATE if read.status is ReadClass.CONCLUDED
+                        else read.status)
+            self.add('SH-01', Outcome.FAILURE, subject, detail + (('run', 'not-concluded'),))
+        elif run.status == 'in_progress':
+            self.add('SH-01', Outcome.IN_PROGRESS, subject, detail + (('run', run.status),))
+        elif run.read_at <= inspect_started:
+            self.add('SH-01', Outcome.FAILURE, subject, detail + (('run', run.status),))
+        else:
+            self.add('SH-01', Outcome.INCONCLUSIVE, subject, detail + (('run', run.status),
+                                                                         ('order', 'run-read-after-inspect')),
+                     self.contract.signal('SH-04').severity, self.contract.signal('SH-04').ack_deadline)
+
+    def catalog_reading(self, catalog):
+        histories = {}
+        counts = {}
+        for unit in catalog.units:
+            read = catalog.histories.get(unit)
+            if read is None:
+                histories[unit] = ReadClass.INDETERMINATE
+                self.failed(f'receipts:{unit}', ReadClass.INDETERMINATE)
+                continue
+            value = read.value
+            if read.status is ReadClass.CONCLUDED and not (
+                    isinstance(value, tuple) and all(isinstance(item, TerminalReceipt) and item.unit == unit
+                                                     and item.environment is self.env for item in value)):
+                read = Read.indeterminate()
+            histories[unit] = read.value if read.status is ReadClass.CONCLUDED else read.status
+            if read.status is not ReadClass.CONCLUDED:
+                self.failed(f'receipts:{unit}', read.status)
+        for unit in catalog.units:
+            for artifact in unit.unit.members:
+                cls = self.artifact(catalog, unit, artifact, histories[unit])
+                self.catalog.append((artifact, cls))
+                counts[cls] = counts.get(cls, 0) + 1
+        self.add('SC-04', Outcome.VISIBLE, self.env.value, tuple(sorted(counts.items())))
+
+    def artifact(self, catalog, unit, artifact, history):
+        state_read, stable_read = catalog.states.get(artifact), catalog.stable.get(artifact)
+        if state_read is None or stable_read is None:
+            self.add('SC-04', Outcome.INCONCLUSIVE, artifact, (('reading', 'missing'),))
+            return 'MISSING'
+        if state_read.status is ReadClass.CONCLUDED and not (
+                state_read.value is None or (isinstance(state_read.value, ArtifactState)
+                                             and state_read.value.environment is self.env
+                                             and state_read.value.artifact == artifact)):
+            state_read = Read.indeterminate()
+        if stable_read.status is ReadClass.CONCLUDED and not (
+                isinstance(stable_read.value, StableObservation) and stable_read.value.environment is self.env
+                and stable_read.value.artifact == artifact):
+            stable_read = Read.indeterminate()
+        if state_read.status is not ReadClass.CONCLUDED:
+            self.failed(f'state:{artifact}', state_read.status)
+            return state_read.status.value
+        if stable_read.status is not ReadClass.CONCLUDED:
+            self.failed(f'stable:{artifact}', stable_read.status, conflict='SC-03')
+            return 'ARCHIVED' if stable_read.status is ReadClass.CONFLICT else stable_read.status.value
+        if isinstance(history, ReadClass):
+            return history.value
+        state, stable = state_read.value, stable_read.value.digest
+        promoted = [receipt for receipt in history if receipt.status is TerminalStatus.PROMOTED]
+        if state is None:
+            if stable is None and not promoted:
+                return 'ABSENT_EXPECTED'
+            self.composite('SC-02', artifact, (('stable', stable is not None), ('promoted_receipt', bool(promoted))))
+            return 'ABSENT_CONTRADICTORY'
+        if state.held:
+            return 'HELD'
+        if state.digest != stable:
+            self.composite('SC-01', artifact)
+            return 'DIVERGED'
+        if promoted:
+            try:
+                behind = state.current is None or any(state.current.precedes(item.release) for item in promoted)
+            except ProducerOrderUndefined:
+                self.failed(f'order:{artifact}', ReadClass.INDETERMINATE)
+                return 'INDETERMINATE'
+            if behind:
+                newest = max(promoted, key=lambda item: item.release.release_id.build)
+                self.composite('SH-05', artifact, (('receipt_release', str(newest.release.release_id)),
+                                                   ('state_release', None if state.current is None
+                                                    else str(state.current.release_id))))
+                return 'REGRESSION'
+        return 'COHERENT'
+
+    def eligible_age(self, catalog):
+        """SL-01 (D-KI33-7 (b)): the age since the end of the soak, visible, never an alert (§8)."""
+        if self.winner is None:
+            return
+        approval, policy = catalog.approval, catalog.policy
+        for name, read, kind in (('approval', approval, Approval), ('policy', policy, PromotionPolicy)):
+            if read is None:
+                self.failed(name, ReadClass.INDETERMINATE)
+                return
+            if read.status is not ReadClass.CONCLUDED:
+                self.failed(name, read.status)
+                return
+            if not isinstance(read.value, kind) or read.value.environment is not self.env:
+                self.failed(name, ReadClass.INDETERMINATE)
+                return
+        if approval.value.release != self.winner or not policy.value.enabled:
+            self.failed('approval', ReadClass.INDETERMINATE)
+            return
+        soak_end = approval.value.approved_at + policy.value.soak
+        age = self.plan_now - soak_end
+        if age < timedelta(0):
+            self.failed('approval', ReadClass.INDETERMINATE)
+            return
+        self.add('SL-01', Outcome.VISIBLE, str(self.winner),
+                 (('age_seconds', age // timedelta(seconds=1)), ('soak_end', _text_instant(soak_end))))
+
+    def not_available(self):
+        """D-KI33-5 (c): the catalog is not read, so these signals are [ND]."""
+        for signal in ('SH-05', 'SC-01', 'SC-02', 'SC-03', 'SC-04'):
+            self.add(signal, Outcome.NOT_AVAILABLE, self.env.value, (('catalog', 'not-read'),))
+        if self.winner is not None:
+            self.add('SL-01', Outcome.NOT_AVAILABLE, str(self.winner), (('catalog', 'not-read'),))
+
+    def actions(self, actions):
+        runs = listing_read(actions.runs)
+        if runs.status is not ReadClass.CONCLUDED or not all(isinstance(item, WorkflowRun) for item in runs.value):
+            self.failed('actions:runs', runs.status if runs.status is not ReadClass.CONCLUDED
+                        else ReadClass.INDETERMINATE)
+        else:
+            for run in sorted(runs.value, key=lambda item: str(item.op_id)):
+                if run.conclusion in STOPPED_CONCLUSIONS:
+                    self.add('SA-05', Outcome.FAILURE, str(run.op_id), (('conclusion', run.conclusion),))
+                if run.status is None:
+                    self.failed(f'actions:run:{run.op_id}', ReadClass.INDETERMINATE)
+                elif run.status == 'completed':
+                    self.report_artifact(actions, run.op_id)
+        workflows = listing_read(actions.workflows)
+        if workflows.status is not ReadClass.CONCLUDED or not all(isinstance(item, WorkflowState)
+                                                                  for item in workflows.value):
+            self.failed('actions:workflows', workflows.status if workflows.status is not ReadClass.CONCLUDED
+                        else ReadClass.INDETERMINATE)
+            return
+        for workflow in sorted(workflows.value, key=lambda item: item.path):
+            if workflow.state in DISABLED_STATES:
+                self.add('SA-04', Outcome.FAILURE, workflow.path, (('state', workflow.state),))
+            elif workflow.state not in WORKFLOW_STATES:
+                self.failed(f'actions:workflow:{workflow.path}', ReadClass.INDETERMINATE)
+
+    def report_artifact(self, actions, op_id):
+        """SA-02: a completed run whose report is not in the complete listing of its artifacts."""
+        listing = actions.artifacts.get(op_id)
+        read = Read.indeterminate() if listing is None else listing_read(listing)
+        if read.status is ReadClass.CONCLUDED and not all(isinstance(item, ArtifactEntry) for item in read.value):
+            read = Read.indeterminate()
+        if read.status is not ReadClass.CONCLUDED:
+            self.failed(f'actions:artifacts:{op_id}', read.status)
+            return
+        entries = [item for item in read.value if item.name == actions.report_artifact]
+        if not entries:
+            self.add('SA-02', Outcome.FAILURE, str(op_id), (('report', 'absent'),))
+        elif all(item.expired for item in entries):
+            self.add('SD-03', Outcome.NOT_APPLICABLE, str(op_id), (('report', 'expired'),))
+
+    def fixed(self):
+        self.add('SA-03', Outcome.NOT_APPLICABLE, self.env.value, (('schedule', 'none'),))
+        self.add('SM-01', Outcome.EXTERNAL, self.env.value, (('observer', 'owner-review'),))
+        for signal in ('SD-01', 'SD-02', 'SD-03'):
+            self.add(signal, Outcome.NOT_APPLICABLE, self.env.value, (('input', 'not-adopted'),))
+
+    def result(self):
+        outcomes = {finding.outcome for finding in self.findings}
+        if Outcome.FAILURE in outcomes:
+            result = Result.FAILURE
+        elif Outcome.INCONCLUSIVE in outcomes:
+            result = Result.INCONCLUSIVE
+        else:
+            result = Result.HEALTHY
+        day = _utc(self.obs.started_at).date()
+        events = []
+        seen = set()
+        for finding in self.findings:
+            if finding.outcome not in (Outcome.FAILURE, Outcome.INCONCLUSIVE):
+                continue
+            if finding.severity in (Severity.INFORMATIONAL, Severity.PENDING):
+                continue
+            ident = event_id(finding.signal, finding.subject, day, self.env)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            spec = self.contract.signal(finding.signal)
+            events.append(Event(ident, finding.signal, finding.outcome, finding.severity, finding.subject,
+                                spec.owner, spec.destination, finding.deadline, self.env, day))
+        return HealthReport(self.contract.sha256, self.env, self.obs.started_at, self.obs.finished_at,
+                            self.obs.coherent, self.coherent, self.obs.catalog is not None, result,
+                            self.plan_status, self.gates, tuple(self.catalog), tuple(self.findings),
+                            tuple(events), tuple(self.known))
+
+
+def _text_instant(moment):
+    return _utc(moment).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+
+
+def _document(report):
+    def finding(item):
+        return {'signal': item.signal, 'outcome': item.outcome.value, 'subject': item.subject,
+                'severity': item.severity.value, 'deadline': item.deadline.value, 'detail': dict(item.detail)}
+
+    def event(item):
+        destination = None if item.destination is None else {'kind': item.destination.kind,
+                                                             'repository': item.destination.repository}
+        return {'event_id': item.event_id, 'signal': item.signal, 'outcome': item.outcome.value,
+                'severity': item.severity.value, 'subject': item.subject, 'owner': item.owner,
+                'destination': destination, 'deadline': item.deadline.value,
+                'environment': None if item.environment is None else item.environment.value,
+                'date': None if item.date is None else item.date.isoformat()}
+
+    return {
+        'record': 'health-report', 'schema_version': 1,
+        'contract_sha256': report.contract_sha256, 'environment': report.environment.value,
+        'reading': {'started_at': _text_instant(report.started_at), 'finished_at': _text_instant(report.finished_at),
+                    'coherent_claimed': report.coherent_claimed, 'coherent': report.coherent,
+                    'catalog_read': report.catalog_read},
+        'result': report.result.value,
+        'plan': {'status': report.plan_status, 'gates': report.gates},
+        'catalog': [{'artifact': artifact, 'class': cls} for artifact, cls in report.catalog],
+        'findings': [finding(item) for item in report.findings],
+        'events': [event(item) for item in report.events],
+        'known': [{'reason': item.reason.value, 'subject': item.subject, 'owner': item.owner,
+                   'motive': item.motive} for item in report.known],
+    }

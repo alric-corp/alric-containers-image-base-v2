@@ -1,0 +1,680 @@
+"""Rules of the three-state classification (KI-33 §4, §5.2, §6, §11.1), KI-34 slice 1.
+
+Each test starts from a scenario fixture and changes one reading, so every rule is checked against
+the same data the §7 scenarios use. A changed CLI report is re-serialized in the CL-09 §9.1 format.
+"""
+from dataclasses import replace
+from datetime import timedelta
+import hashlib
+import json
+import unittest
+
+from distroless_factory.adapters.health_classification import (
+    ArtifactEntry, CatalogReading, Listing, Observation, Page, Read, ReadClass, Result, RunStatus, WorkflowRun,
+    WorkflowState, Written, classify, confirm_written, render,
+)
+from distroless_factory.adapters.health_contract import Deadline, Outcome, Severity
+from distroless_factory.lifecycle.identity import OperationId, ProducerIdentity, ReleaseId, ReleaseRef, UnitId
+from distroless_factory.lifecycle.model import (
+    ArtifactState, Environment, PromotionPolicy, StableObservation, TerminalReceipt, TerminalStatus,
+)
+from distroless_factory.lifecycle.ports import AccessDenied, Indeterminate, PortError, RecordConflict, RecordIntegrityError
+from tests.unit.adapters.test_health_fixtures import FIXTURES, contract, instant, observation, scenario
+
+OP = OperationId.parse('op-promote-r200-a1')
+GO, PY13 = UnitId('go1-26'), UnitId('python3-13')
+R100 = 'factory/v1@r100-a1'
+
+
+def body(document):
+    return (json.dumps(document, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + '\n').encode('ascii')
+
+
+def report_of(name, part):
+    return json.loads((FIXTURES / scenario(name)[part]['report']).read_bytes())
+
+
+def edited(name, part, change):
+    document = report_of(name, part)
+    change(document)
+    return Read.of(body(document))
+
+
+def read(observation_, **changes):
+    return classify(contract(), replace(observation_, **changes))
+
+
+def found(report):
+    return {(item.signal, item.outcome, item.subject) for item in report.findings}
+
+
+def sh04(report):
+    return {item.subject: dict(item.detail)['reading'] for item in report.findings if item.signal == 'SH-04'}
+
+
+def no_plan(document, exit_code, kind, kind_type):
+    document.update(plan=None, gates=None, exit_code=exit_code,
+                    outcome={2: 'INVALID_INVOCATION', 3: 'NOT_CONCLUDED', 70: 'DEFECT'}[exit_code],
+                    error={'kind': kind, 'type': kind_type, 'detail': 'x'})
+
+
+class ReadTests(unittest.TestCase):
+    def test_port_errors_map_to_the_classes_of_section_4(self):
+        self.assertIs(Read.failed(AccessDenied('x')).status, ReadClass.UNAVAILABLE)
+        self.assertIs(Read.failed(Indeterminate('x')).status, ReadClass.INDETERMINATE)
+        self.assertIs(Read.failed(RecordIntegrityError('x')).status, ReadClass.CONFLICT)
+        self.assertIs(Read.failed(RecordConflict('x')).status, ReadClass.CONFLICT)
+        self.assertIs(Read.failed(PortError('x')).status, ReadClass.INDETERMINATE)
+
+    def test_only_port_errors_are_readings(self):
+        for error in (ValueError('x'), TypeError('x'), KeyError('x')):
+            with self.assertRaises(TypeError):
+                Read.failed(error)
+
+    def test_a_failed_read_carries_no_value(self):
+        with self.assertRaises(ValueError):
+            Read(ReadClass.UNAVAILABLE, b'body')
+
+
+class ReportShapeTests(unittest.TestCase):
+    """A report that is not a CL-09 §9 document of the expected reading is INDETERMINATE."""
+
+    def assert_plan_indeterminate(self, plan):
+        report = read(observation('H-3'), plan=plan)
+        self.assertEqual(sh04(report), {'plan': 'INDETERMINATE'})
+        self.assertIs(report.result, Result.INCONCLUSIVE)
+        self.assertIsNone(report.plan_status)
+
+    def test_malformed_plan_reports(self):
+        raw = report_of('H-3', 'plan')
+        text = body(raw)
+        cases = {
+            'not bytes': Read.of(text.decode('ascii')),
+            'not ASCII': Read.of(text.replace(b'"window": null', '"window": "janéla"'.encode('utf-8'))),
+            'duplicate key': Read.of(text.replace(b'{\n', b'{\n  "record": "operation-report",\n', 1)),
+            'NaN': Read.of(text.replace(b'"schema_version": 1', b'"schema_version": NaN')),
+            'not JSON': Read.of(text[:-20]),
+        }
+        changes = {
+            'missing top field': lambda d: d.pop('window'),
+            'extra top field': lambda d: d.update(trace='x'),
+            'record': lambda d: d.update(record='plan-report'),
+            'schema boolean': lambda d: d.update(schema_version=True),
+            'schema two': lambda d: d.update(schema_version=2),
+            'exit and outcome disagree': lambda d: d.update(outcome='DECLINED'),
+            'exit and status disagree': lambda d: d.update(exit_code=1, outcome='DECLINED'),
+            'unknown exit code': lambda d: d.update(exit_code=4, outcome='DONE'),
+            'environment': lambda d: d.update(environment='HOM'),
+            'configuration environment': lambda d: d['configuration'].update(environment='HOM'),
+            'argument environment': lambda d: d['provenance']['arguments'].update(environment='HOM'),
+            'plan environment': lambda d: d['plan'].update(environment='HOM'),
+            'recovery op_id': lambda d: (d.update(op_id='op-recover-r9000-a1'),
+                                         d['provenance']['arguments'].update(op_id='op-recover-r9000-a1')),
+            'op_id differs from the argument': lambda d: d.update(op_id='op-promote-r9001-a1'),
+            'started before the reading': lambda d: d['provenance'].update(started_at='2026-10-19T11:00:00.000000Z'),
+            'finished after the reading': lambda d: d['provenance'].update(finished_at='2026-10-20T12:00:00.000000Z'),
+            'instant format': lambda d: d['provenance'].update(started_at='2026-10-19T12:00:00Z'),
+            'impossible instant': lambda d: d['plan'].update(now='2026-13-45T12:00:00.000000Z'),
+            'plan field missing': lambda d: d['plan'].pop('history'),
+            'unknown block reason': lambda d: d['plan']['decisions'][0]['reasons'].append('LATE'),
+            'malformed release ref': lambda d: d['plan']['release']['ref'].update(release_id='100'),
+            'executable without release': lambda d: d['plan'].update(release=None),
+            'unknown plan status': lambda d: d['plan'].update(status='READY'),
+            'gates not boolean': lambda d: d['gates'].update(passed='yes'),
+            'gates as the integer 1': lambda d: d['gates'].update(passed=1),
+            'plan for a requested release': lambda d: d['provenance']['arguments'].update(
+                release='factory/v1@r101-a1'),
+            'plan block with requested': lambda d: d['plan'].update(requested=d['plan']['release']['ref']),
+            'plan with resume': lambda d: d['provenance']['arguments'].update(resume=True),
+            'plan block op_id differs': lambda d: d['plan'].update(op_id='op-promote-r9001-a1'),
+            'unit decision of HOM': lambda d: d['plan']['units'][0]['decision'].update(environment='HOM'),
+            'concluded plan without configuration': lambda d: d.update(configuration=None),
+        }
+        for name, change in changes.items():
+            cases[name] = edited('H-3', 'plan', change)
+        cases['inspect report as plan'] = Read.of((FIXTURES / scenario('H-3')['inspect']['report']).read_bytes())
+        for name, plan in cases.items():
+            with self.subTest(case=name):
+                self.assert_plan_indeterminate(plan)
+
+    def test_malformed_inspect_reports(self):
+        changes = {
+            'mode repair': lambda d: d['provenance']['arguments'].update(mode='repair'),
+            'with --operation': lambda d: d['provenance']['arguments'].update(operation='op-promote-r200-a1'),
+            'block operation': lambda d: d['reconciliation'].update(operation='op-promote-r200-a1'),
+            'block mode': lambda d: d['reconciliation'].update(mode='repair'),
+            'exit lower than the classes': lambda d: d.update(exit_code=0, outcome='DONE'),
+            'unknown class': lambda d: d['reconciliation']['operations'][0]['units'][0].update(classification='OPEN'),
+            'unit field missing': lambda d: d['reconciliation']['operations'][0]['units'][0].pop('evidence'),
+            'command': lambda d: (d.update(command='plan'), d['provenance']['arguments'].update(command='plan')),
+        }
+        for name, change in changes.items():
+            with self.subTest(case=name):
+                report = read(observation('F-2'), inspect=edited('F-2', 'inspect', change))
+                self.assertEqual(sh04(report)['inspect'], 'INDETERMINATE')
+                self.assertNotIn('SH-01', {item.signal for item in report.findings})
+
+
+class NotConcludedTests(unittest.TestCase):
+    def test_plan_without_result(self):
+        cases = {
+            (2, 'PREFLIGHT', 'PreflightRefused'): 'UNAVAILABLE',
+            (2, 'CONFIGURATION', 'ConfigurationError'): 'INDETERMINATE',
+            (70, 'DEFECT', 'TypeError'): 'INDETERMINATE',
+            (3, 'PLAN', 'AccessDenied'): 'UNAVAILABLE',
+            (3, 'PLAN', 'Indeterminate'): 'INDETERMINATE',
+            (3, 'PLAN', 'ValueError'): 'INDETERMINATE',
+        }
+        for (exit_code, kind, kind_type), expected in cases.items():
+            with self.subTest(exit_code=exit_code, kind=kind, type=kind_type):
+                plan = edited('H-3', 'plan', lambda d: no_plan(d, exit_code, kind, kind_type))
+                report = read(observation('H-3'), plan=plan)
+                self.assertEqual(sh04(report), {'plan': expected})
+                self.assertIs(report.result, Result.INCONCLUSIVE)
+
+    def test_an_integrity_error_of_the_plan_is_sh03(self):
+        for kind_type in ('RecordIntegrityError', 'RecordConflict'):
+            plan = edited('H-3', 'plan', lambda d: no_plan(d, 3, 'PLAN', kind_type))
+            report = read(observation('H-3'), plan=plan)
+            self.assertIn(('SH-03', Outcome.FAILURE, 'plan'), found(report))
+            self.assertIs(report.result, Result.FAILURE)
+
+    def test_inspect_without_result(self):
+        def change(document):
+            document.update(reconciliation=None, exit_code=3, outcome='NOT_CONCLUDED',
+                            error={'kind': 'RECONCILE', 'type': 'ValueError', 'detail': 'x'})
+        report = read(observation('H-1'), inspect=edited('H-1', 'inspect', change))
+        self.assertEqual(sh04(report), {'inspect': 'INDETERMINATE'})
+
+    def test_a_report_that_could_not_be_fetched(self):
+        for status in (ReadClass.UNAVAILABLE, ReadClass.INDETERMINATE):
+            report = read(observation('H-1'), plan=Read(status), inspect=Read(status))
+            self.assertEqual(sh04(report), {'plan': status.value, 'inspect': status.value})
+
+
+class GatesTests(unittest.TestCase):
+    def test_executable_plan_with_checks_not_concluded(self):
+        plan = edited('H-3', 'plan', lambda d: (d.update(exit_code=3, outcome='NOT_CONCLUDED'),
+                                                d['gates'].update(passed=None)))
+        report = read(observation('H-3'), plan=plan)
+        self.assertEqual((report.plan_status, report.gates), ('EXECUTABLE', 'NOT_CONCLUDED'))
+        self.assertEqual(sh04(report), {'plan:gates': 'INDETERMINATE'})
+        self.assertIs(report.result, Result.INCONCLUSIVE)
+
+    def test_executable_plan_with_checks_failed_is_visible_and_has_no_signal(self):
+        # §5.2 has no signal for failed destination checks; the report shows them (gap asked in the RR).
+        plan = edited('H-3', 'plan', lambda d: (d.update(exit_code=1, outcome='DECLINED'),
+                                                d['gates'].update(passed=False)))
+        report = read(observation('H-3'), plan=plan)
+        self.assertEqual(report.gates, 'FAILED')
+        self.assertIs(report.result, Result.HEALTHY)
+
+
+class PlanSignalTests(unittest.TestCase):
+    def blocked(self, reasons):
+        def change(document):
+            for decision in document['plan']['decisions']:
+                if decision['status'] == 'BLOCKED':
+                    decision['reasons'] = reasons
+        return edited('F-3', 'plan', change)
+
+    def test_fact_reasons_are_sl02(self):
+        for reason in ('WATERMARK_AHEAD', 'PRODUCER_ORDER_UNDEFINED'):
+            with self.subTest(reason=reason):
+                report = read(observation('F-3'), plan=self.blocked([reason]))
+                item = next(item for item in report.findings if item.signal == 'SL-02')
+                self.assertEqual((item.outcome, item.subject, item.severity),
+                                 (Outcome.FAILURE, f'{R100}:{reason}', Severity.HIGH))
+
+    def test_decision_reasons_are_known_states(self):
+        report = read(observation('F-3'), plan=self.blocked(['APPROVAL_MISSING', 'QUARANTINED']))
+        self.assertNotIn('SL-02', {item.signal for item in report.findings})
+        self.assertEqual([(item.reason.value, item.subject) for item in report.known],
+                         [('APPROVAL_MISSING', R100), ('QUARANTINED', R100)])
+
+    def test_reasons_without_signal(self):
+        report = read(observation('F-3'), plan=self.blocked(['UNIT_HELD', 'NOT_REQUESTED']))
+        self.assertNotIn('SL-02', {item.signal for item in report.findings})
+        self.assertEqual(report.known, ())
+
+    def test_ambiguous_plan(self):
+        plan = edited('H-3', 'plan', lambda d: (d.update(exit_code=1, outcome='DECLINED', gates=None),
+                                                d['plan'].update(status='AMBIGUOUS', release=None)))
+        report = read(observation('H-3'), plan=plan)
+        self.assertIn(('SL-02', Outcome.FAILURE, 'AMBIGUOUS'), found(report))
+
+    def test_disabled_plan_is_a_known_decision(self):
+        plan = edited('H-3', 'plan', lambda d: (d.update(exit_code=1, outcome='DECLINED', gates=None),
+                                                d['plan'].update(status='DISABLED', release=None, decisions=[],
+                                                                 units=[])))
+        report = read(observation('H-3'), plan=plan)
+        self.assertEqual([(item.reason.value, item.subject) for item in report.known], [('POLICY_DISABLED', 'DEV')])
+        self.assertIs(report.result, Result.HEALTHY)
+
+    def test_unit_outside_the_scope_of_an_executable_plan_is_known(self):
+        def change(document):
+            unit = next(item for item in document['plan']['units'] if item['unit'] == 'python3-13')
+            unit['decision'].update(status='BLOCKED', reasons=['OUTSIDE_POLICY_SCOPE'])
+        report = read(observation('H-3'), plan=edited('H-3', 'plan', change))
+        self.assertEqual([(item.reason.value, item.subject) for item in report.known],
+                         [('OUTSIDE_POLICY_SCOPE', 'python3-13')])
+
+    def test_only_the_newest_release_decides_a_blocked_plan(self):
+        def change(document):
+            decisions = document['plan']['decisions']
+            older = dict(decisions[0])
+            older.update(release=dict(decisions[0]['release'], release_id='r98-a1'), status='BLOCKED',
+                         reasons=['WATERMARK_AHEAD'])
+            for decision in decisions:
+                if decision['status'] == 'BLOCKED':
+                    decision['reasons'] = ['QUARANTINED']
+            decisions.insert(0, older)
+        report = read(observation('F-3'), plan=edited('F-3', 'plan', change))
+        self.assertNotIn('SL-02', {item.signal for item in report.findings})
+
+
+class InspectSignalTests(unittest.TestCase):
+    def inspect(self, cls, exit_code, op_id='op-promote-r200-a1'):
+        def change(document):
+            operation = document['reconciliation']['operations'][0]
+            operation['op_id'] = op_id
+            for unit in operation['units']:
+                unit['classification'] = cls
+            document.update(exit_code=exit_code, outcome={0: 'DONE', 1: 'DECLINED', 3: 'NOT_CONCLUDED'}[exit_code])
+        return edited('F-2', 'inspect', change)
+
+    def test_v1_hold_is_critical(self):
+        report = read(observation('F-2'), inspect=self.inspect('V1_HOLD', 3, op_id=None))
+        items = {(item.outcome, item.subject, item.severity) for item in report.findings if item.signal == 'SH-02'}
+        self.assertIn((Outcome.FAILURE, 'python3-13', Severity.CRITICAL), items)
+
+    def test_conflict_needs_a_coherent_observation(self):
+        coherent = read(observation('F-2'), inspect=self.inspect('CONFLICT', 3))
+        self.assertIn(('SH-03', Outcome.FAILURE, f'{OP}/python3-13'), found(coherent))
+        outside = read(observation('F-2'), inspect=self.inspect('CONFLICT', 3), coherent=False)
+        item = next(item for item in outside.findings if item.signal == 'SH-03')
+        self.assertEqual((item.outcome, item.severity, item.deadline),
+                         (Outcome.INCONCLUSIVE, Severity.MEDIUM, Deadline.COHERENT_CONFIRMATION))
+
+    def test_indeterminate_class_is_sh04(self):
+        report = read(observation('F-2'), inspect=self.inspect('INDETERMINATE', 3))
+        self.assertEqual(sh04(report)[f'inspect:{OP}/python3-13'], 'INDETERMINATE')
+
+    def test_failed_class_is_an_open_hold(self):
+        report = read(observation('F-2'), inspect=self.inspect('FAILED', 1))
+        self.assertIn(('SH-01', Outcome.FAILURE, f'{OP}/python3-13'), found(report))
+
+    def run_status(self, value):
+        base = observation('F-2')
+        return read(base, actions=replace(base.actions, run_status=value))
+
+    def test_run_status_rules_of_sh01(self):
+        started = instant(scenario('F-2')['started_at'])
+        inspect_started = started + timedelta(seconds=1)
+        subject = f'{OP}/python3-13'
+        cases = {
+            'completed before the inspect': ({OP: Read.of(RunStatus(OP, 'completed', started))}, Outcome.FAILURE),
+            'completed at the inspect start': ({OP: Read.of(RunStatus(OP, 'completed', inspect_started))},
+                                               Outcome.FAILURE),
+            'completed after the inspect began': ({OP: Read.of(RunStatus(OP, 'completed',
+                                                                         inspect_started + timedelta(seconds=1)))},
+                                                  Outcome.INCONCLUSIVE),
+            'in progress before': ({OP: Read.of(RunStatus(OP, 'in_progress', started))}, Outcome.IN_PROGRESS),
+            'in progress after': ({OP: Read.of(RunStatus(OP, 'in_progress', inspect_started + timedelta(minutes=1)))},
+                                  Outcome.IN_PROGRESS),
+            'not read': ({}, Outcome.FAILURE),
+        }
+        for name, (value, outcome) in cases.items():
+            with self.subTest(case=name):
+                report = self.run_status(value)
+                self.assertEqual({item.outcome for item in report.findings
+                                  if item.signal == 'SH-01' and item.subject == subject}, {outcome})
+
+    def test_a_status_that_does_not_conclude_is_sh04_and_the_hold_fails(self):
+        started = instant(scenario('F-2')['started_at'])
+        other = OperationId.parse('op-promote-r201-a1')
+        for name, value, reading in (('unavailable', Read.unavailable(), 'UNAVAILABLE'),
+                                     ('null status', Read.of(RunStatus(OP, None, started)), 'INDETERMINATE'),
+                                     ('another op_id', Read.of(RunStatus(other, 'completed', started)), 'INDETERMINATE'),
+                                     ('not a status', Read.of('completed'), 'INDETERMINATE'),
+                                     ('absent', Read.of(None), 'INDETERMINATE')):
+            with self.subTest(case=name):
+                report = self.run_status({OP: value})
+                self.assertEqual(sh04(report)[f'run-status:{OP}'], reading)
+                self.assertIn(('SH-01', Outcome.FAILURE, f'{OP}/python3-13'), found(report))
+
+
+class CoherenceTests(unittest.TestCase):
+    """§6: coherence is asserted by the caller and withdrawn when a consumed write overlaps the reading."""
+
+    def write(self, start, end):
+        document = json.loads((FIXTURES / 'reports' / 'H-1.promote.json').read_bytes())
+        document['provenance'].update(started_at=start, finished_at=end)
+        return {OP: Read.of(body(document))}
+
+    def test_an_overlapping_write_withdraws_coherence(self):
+        base = observation('F-3')
+        report = read(base, writes=self.write('2026-10-19T13:30:00.500000Z', '2026-10-19T13:30:01.500000Z'))
+        self.assertEqual((report.coherent_claimed, report.coherent), (True, False))
+        self.assertIn(('SC-01', Outcome.INCONCLUSIVE, 'go1-26'), found(report))
+        self.assertIs(report.result, Result.INCONCLUSIVE)
+
+    def test_a_write_that_ended_before_keeps_coherence(self):
+        report = read(observation('F-3'), writes=self.write('2026-10-19T13:00:00.000000Z', '2026-10-19T13:00:01.000000Z'))
+        self.assertTrue(report.coherent)
+        self.assertIn(('SC-01', Outcome.FAILURE, 'go1-26'), found(report))
+
+    def test_an_unreadable_write_report_withdraws_coherence(self):
+        report = read(observation('F-3'), writes={OP: Read.indeterminate()})
+        self.assertFalse(report.coherent)
+        self.assertEqual(sh04(report)[f'write-report:{OP}'], 'INDETERMINATE')
+
+    def test_a_write_report_under_another_op_id_is_refused(self):
+        other = OperationId.parse('op-promote-r201-a1')
+        report = read(observation('F-3'), writes={other: self.write('2026-10-19T13:00:00.000000Z',
+                                                                    '2026-10-19T13:00:01.000000Z')[OP]})
+        self.assertEqual(sh04(report)[f'write-report:{other}'], 'INDETERMINATE')
+
+    def test_a_repair_that_did_not_conclude_is_sa01(self):
+        document = json.loads((FIXTURES / 'reports' / 'H-1.promote.json').read_bytes())
+        document.update(command='reconcile', exit_code=3, outcome='NOT_CONCLUDED', execution=None, plan=None,
+                        reconciliation={'mode': 'repair', 'operation': None, 'operations': []})
+        document['provenance']['arguments'].update(command='reconcile', mode='repair')
+        report = read(observation('H-1'), writes={OP: Read.of(body(document))})
+        self.assertIn(('SA-01', Outcome.FAILURE, str(OP)), found(report))
+
+    def test_a_plan_report_is_not_a_write_report(self):
+        report = read(observation('H-1'), writes={OP: Read.of((FIXTURES / 'reports' / 'H-1.plan.json').read_bytes())})
+        self.assertEqual(sh04(report)[f'write-report:{OP}'], 'INDETERMINATE')
+
+
+class CatalogEdgeTests(unittest.TestCase):
+    def catalog(self, name='H-1', **changes):
+        base = observation(name)
+        return read(base, catalog=replace(base.catalog, **changes))
+
+    def test_values_bound_to_another_artifact_or_environment(self):
+        base = observation('H-1').catalog
+        state = base.states['go1-26'].value
+        cases = {
+            'state of another artifact': dict(states=dict(base.states, **{'go1-26-dev': Read.of(state)})),
+            'state of HOM': dict(states=dict(base.states, **{'go1-26': Read.of(replace(state, environment=Environment.HOM))})),
+            'stable of HOM': dict(stable=dict(base.stable, **{'go1-26': Read.of(StableObservation(
+                Environment.HOM, 'go1-26', base.stable['go1-26'].value.digest))})),
+            'stable of another artifact': dict(stable=dict(base.stable, **{'go1-26-dev': base.stable['go1-26']})),
+            'not a state': dict(states=dict(base.states, **{'go1-26': Read.of('state')})),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                report = self.catalog(**change)
+                self.assertIn('INDETERMINATE', sh04(report).values())
+                self.assertIs(report.result, Result.INCONCLUSIVE)
+
+    def test_history_bound_to_another_unit(self):
+        base = observation('H-1').catalog
+        report = self.catalog(histories={**base.histories, PY13: base.histories[GO]})
+        self.assertEqual(sh04(report)['receipts:python3-13'], 'INDETERMINATE')
+
+    def test_integrity_errors(self):
+        base = observation('H-1').catalog
+        state = self.catalog(states=dict(base.states, **{'go1-26': Read.conflict()}))
+        self.assertIn(('SH-03', Outcome.FAILURE, 'state:go1-26'), found(state))
+        stable = self.catalog(stable=dict(base.stable, **{'go1-26': Read.conflict()}))
+        self.assertIn(('SC-03', Outcome.FAILURE, 'stable:go1-26'), found(stable))
+        self.assertEqual(dict(stable.catalog)['go1-26'], 'ARCHIVED')
+        history = self.catalog(histories={**base.histories, GO: Read.conflict()})
+        self.assertIn(('SH-03', Outcome.FAILURE, 'receipts:go1-26'), found(history))
+        for report in (state, stable, history):
+            self.assertIs(report.result, Result.FAILURE)
+
+    def test_a_state_without_release_behind_a_promoted_receipt_is_a_regression(self):
+        base = observation('H-1').catalog
+        state = replace(base.states['go1-26'].value, current=None, digest=None)
+        stable = Read.of(StableObservation(Environment.DEV, 'go1-26', None))
+        report = self.catalog(states=dict(base.states, **{'go1-26': Read.of(state)}),
+                              stable=dict(base.stable, **{'go1-26': stable}))
+        self.assertIn(('SH-05', Outcome.FAILURE, 'go1-26'), found(report))
+
+    def test_receipts_of_another_producer_cannot_be_ordered(self):
+        base = observation('H-1').catalog
+        receipt = base.histories[GO].value[0]
+        other = ReleaseRef(ProducerIdentity('factory/v2', 101, 10), receipt.release.release_id)
+        foreign = TerminalReceipt(GO, OperationId.parse('op-promote-r201-a1'), Environment.DEV, other,
+                                  TerminalStatus.PROMOTED, receipt.completed_at, receipt.digests)
+        report = self.catalog(histories={**base.histories, GO: Read.of((receipt, foreign))})
+        self.assertEqual(sh04(report)['order:go1-26'], 'INDETERMINATE')
+
+    def test_an_artifact_without_class_is_a_defect_of_the_reading(self):
+        base = observation('H-1').catalog
+        states = {key: value for key, value in base.states.items() if key != 'python3-13'}
+        report = self.catalog(states=states)
+        self.assertEqual(dict(report.catalog)['python3-13'], 'MISSING')
+        self.assertIn(('SC-04', Outcome.INCONCLUSIVE, 'python3-13'), found(report))
+        self.assertIs(report.result, Result.INCONCLUSIVE)
+        self.assertEqual(report.events, (), 'SC-04 is informational: visible, never an alert')
+
+    def test_a_reading_outside_the_catalog_is_refused(self):
+        base = observation('H-1').catalog
+        with self.assertRaises(ValueError):
+            CatalogReading((GO,), base.states, {}, {})
+
+
+class AgeTests(unittest.TestCase):
+    """SL-01 (D-KI33-7 (b)): the age since the end of the soak, visible and never an alert (§8)."""
+
+    def age(self, name='H-5', **changes):
+        base = observation(name)
+        return read(base, catalog=replace(base.catalog, **changes))
+
+    def test_the_age_follows_the_current_policy(self):
+        # KI-33 §8: eligible for 240 h with soak 0; the policy moves to a soak of 24 h: 216 h.
+        policy = observation('H-5').catalog.policy.value
+        report = self.age(policy=Read.of(replace(policy, soak=timedelta(hours=24))))
+        item = next(item for item in report.findings if item.signal == 'SL-01')
+        self.assertEqual(dict(item.detail)['age_seconds'], 216 * 3600)
+        self.assertIs(report.result, Result.HEALTHY)
+        self.assertEqual(report.events, ())
+
+    def test_readings_that_do_not_give_the_age(self):
+        base = observation('H-5').catalog
+        approval, policy = base.approval.value, base.policy.value
+        other = ReleaseRef(approval.release.producer, ReleaseId.parse('r101-a1'))
+        cases = {
+            'approval not read': (dict(approval=None), 'approval', 'INDETERMINATE'),
+            'approval unavailable': (dict(approval=Read.unavailable()), 'approval', 'UNAVAILABLE'),
+            'approval absent': (dict(approval=Read.of(None)), 'approval', 'INDETERMINATE'),
+            'approval of another release': (dict(approval=Read.of(replace(approval, release=other))), 'approval',
+                                            'INDETERMINATE'),
+            'approval of HOM': (dict(approval=Read.of(replace(approval, environment=Environment.HOM))), 'approval',
+                                'INDETERMINATE'),
+            'policy not read': (dict(policy=None), 'policy', 'INDETERMINATE'),
+            'policy indeterminate': (dict(policy=Read.indeterminate()), 'policy', 'INDETERMINATE'),
+            'policy disabled': (dict(policy=Read.of(replace(policy, enabled=False))), 'approval', 'INDETERMINATE'),
+            'policy of HOM': (dict(policy=Read.of(PromotionPolicy(Environment.HOM, True, policy.units,
+                                                                  timedelta(hours=6)))), 'policy', 'INDETERMINATE'),
+            'soak not ended': (dict(policy=Read.of(replace(policy, soak=timedelta(hours=241)))), 'approval',
+                               'INDETERMINATE'),
+        }
+        for name, (change, subject, reading) in cases.items():
+            with self.subTest(case=name):
+                report = self.age(**change)
+                self.assertEqual(sh04(report).get(subject), reading)
+                self.assertNotIn('SL-01', {item.signal for item in report.findings})
+                self.assertIs(report.result, Result.INCONCLUSIVE)
+
+
+class ActionsTests(unittest.TestCase):
+    def actions(self, name='H-1', **changes):
+        base = observation(name)
+        return read(base, actions=replace(base.actions, **changes))
+
+    def artifacts(self, *entries):
+        return {OP: Listing((Page(tuple(entries), len(entries), False),))}
+
+    def test_completed_run_without_report_is_sa02(self):
+        report = self.actions(artifacts=self.artifacts(ArtifactEntry(7, 'logs', False)))
+        self.assertIn(('SA-02', Outcome.FAILURE, str(OP)), found(report))
+        self.assertIs(report.result, Result.FAILURE)
+
+    def test_expired_report_is_the_retention_input_not_sa02(self):
+        report = self.actions(artifacts=self.artifacts(ArtifactEntry(1, 'operation-report', True)))
+        self.assertIn(('SD-03', Outcome.NOT_APPLICABLE, str(OP)), found(report))
+        self.assertNotIn('SA-02', {item.signal for item in report.findings})
+        self.assertIs(report.result, Result.HEALTHY)
+
+    def runs(self, *items):
+        return Listing((Page(tuple(items), len(items), False),), True)
+
+    def test_stopped_write_runs_are_sa05(self):
+        for conclusion in ('cancelled', 'timed_out'):
+            with self.subTest(conclusion=conclusion):
+                report = self.actions(runs=self.runs(WorkflowRun(OP, 'completed', conclusion)))
+                self.assertIn(('SA-05', Outcome.FAILURE, str(OP)), found(report))
+
+    def test_a_run_without_status_is_sh04(self):
+        report = self.actions(runs=self.runs(WorkflowRun(OP, None, None)))
+        self.assertEqual(sh04(report)[f'actions:run:{OP}'], 'INDETERMINATE')
+
+    def test_a_running_write_needs_no_report_yet(self):
+        report = self.actions(runs=self.runs(WorkflowRun(OP, 'in_progress', None)), artifacts={})
+        self.assertIs(report.result, Result.HEALTHY)
+
+    def workflows(self, state):
+        return Listing((Page((WorkflowState('.github/workflows/promote-dev.yml', state),), 1, False),))
+
+    def test_disabled_workflows_are_sa04(self):
+        for state in ('disabled_manually', 'disabled_inactivity', 'disabled_fork'):
+            with self.subTest(state=state):
+                report = self.actions(workflows=self.workflows(state))
+                self.assertIn(('SA-04', Outcome.FAILURE, '.github/workflows/promote-dev.yml'), found(report))
+
+    def test_other_workflow_states(self):
+        self.assertIs(self.actions(workflows=self.workflows('deleted')).result, Result.HEALTHY)
+        report = self.actions(workflows=self.workflows('paused'))
+        self.assertEqual(sh04(report)['actions:workflow:.github/workflows/promote-dev.yml'], 'INDETERMINATE')
+
+    def test_listings_of_another_type_are_indeterminate(self):
+        wrong = Listing((Page((ArtifactEntry(1, 'x', False),), 1, False),))
+        self.assertEqual(sh04(self.actions(runs=wrong))['actions:runs'], 'INDETERMINATE')
+        self.assertEqual(sh04(self.actions(workflows=wrong))['actions:workflows'], 'INDETERMINATE')
+
+
+class EventTests(unittest.TestCase):
+    def shifted(self, name, delta):
+        base = observation(name)
+        def move(item):
+            document = json.loads(item.value)
+            for key in ('started_at', 'finished_at'):
+                document['provenance'][key] = (instant(document['provenance'][key]) + delta).strftime(
+                    '%Y-%m-%dT%H:%M:%S.%fZ')
+            return Read.of(body(document))
+        return replace(base, started_at=base.started_at + delta, finished_at=base.finished_at + delta,
+                       plan=move(base.plan), inspect=move(base.inspect))
+
+    def test_one_event_per_signal_subject_and_day(self):
+        same = classify(contract(), self.shifted('F-3', timedelta(hours=2)))
+        other = classify(contract(), self.shifted('F-3', timedelta(days=1)))
+        first = classify(contract(), observation('F-3'))
+        self.assertEqual([event.event_id for event in same.events], [event.event_id for event in first.events])
+        self.assertTrue(set(event.event_id for event in other.events).isdisjoint(
+            event.event_id for event in first.events))
+
+    def test_inconclusive_events_take_the_sh04_severity(self):
+        report = classify(contract(), observation('I-6'))
+        for event in report.events:
+            self.assertEqual((event.outcome, event.severity, event.deadline),
+                             (Outcome.INCONCLUSIVE, Severity.MEDIUM, Deadline.COHERENT_CONFIRMATION))
+        reading = classify(contract(), observation('I-1'))
+        for event in reading.events:
+            self.assertEqual((event.signal, event.severity, event.deadline), ('SH-04', Severity.MEDIUM,
+                                                                              Deadline.REVIEW_CYCLE))
+
+    def test_known_states_and_visible_signals_are_never_events(self):
+        for name in ('H-4.em-quarentena', 'H-4', 'I-3.com-status'):
+            self.assertEqual(classify(contract(), observation(name)).events, ())
+
+
+class ConfirmationTests(unittest.TestCase):
+    def setUp(self):
+        self.healthy = classify(contract(), observation('H-1'))
+        self.failure = classify(contract(), observation('F-3'))
+        self.inconclusive = classify(contract(), observation('I-1'))
+
+    def test_identical_read_back_confirms(self):
+        confirmation = confirm_written(self.healthy, Read.of(render(self.healthy)))
+        self.assertEqual((confirmation.written, confirmation.result), (Written.CONFIRMED, Result.HEALTHY))
+        self.assertEqual(confirmation.report_sha256, hashlib.sha256(render(self.healthy)).hexdigest())
+
+    def test_a_report_not_written_or_not_read_back_is_never_healthy(self):
+        written = render(self.healthy)
+        for name, read_back in (('different byte', Read.of(written[:-1] + b' ')),
+                                ('text, not bytes', Read.of(written.decode('ascii'))),
+                                ('absent', Read.of(None)), ('unavailable', Read.unavailable()),
+                                ('indeterminate', Read.indeterminate())):
+            with self.subTest(case=name):
+                confirmation = confirm_written(self.healthy, read_back)
+                self.assertEqual((confirmation.written, confirmation.result),
+                                 (Written.INDETERMINATE, Result.INCONCLUSIVE))
+
+    def test_a_known_failure_prevails(self):
+        self.assertIs(confirm_written(self.failure, Read.unavailable()).result, Result.FAILURE)
+        self.assertIs(confirm_written(self.inconclusive, Read.unavailable()).result, Result.INCONCLUSIVE)
+
+
+class SecretTests(unittest.TestCase):
+    PLANTED = ('arn:aws:sts::210987654321:assumed-role/planted-role/planted-session',
+               'AKIAPLANTEDEXAMPLE01', 'ghp_plantedtoken0123456789', 'https://planted.example/x?X-Amz-Signature=1')
+
+    def test_no_text_of_a_reading_reaches_the_health_report(self):
+        arn, key, token, url = self.PLANTED
+        plan = edited('I-2', 'plan', lambda d: (d['error'].update(detail=f'{arn} {key}'),
+                                                d['provenance'].update(caller_arn=arn, operator=token)))
+        inspect = edited('F-2', 'inspect', lambda d: d['reconciliation']['operations'][0]['units'][0].update(
+            detail=f'{arn} {url}'))
+        promote = json.loads((FIXTURES / 'reports' / 'F-2.promote.json').read_bytes())
+        for unit in promote['execution']['units']:
+            unit['reasons'] = [token, url]
+        promote['preflight']['observed'].update(arn=arn, user_id=key)
+        promote['configuration'].update(role_arn=arn)
+        base = observation('F-2')
+        state = base.catalog.states['python3-13'].value
+        held = replace(state, hold=replace(state.hold, detail=f'{arn} {token}'))
+        catalog = replace(base.catalog, states=dict(base.catalog.states, **{'python3-13': Read.of(held)}))
+        for observation_ in (replace(base, inspect=inspect, writes={OP: Read.of(body(promote))}, catalog=catalog),
+                             replace(observation('I-2'), plan=plan)):
+            text = render(classify(contract(), observation_)).decode('ascii')
+            for secret in self.PLANTED:
+                self.assertNotIn(secret, text)
+            for fragment in ('arn:', 'AKIA', 'ghp_', '://', 'planted'):
+                self.assertNotIn(fragment, text)
+
+
+class ObservationTests(unittest.TestCase):
+    def test_observation_fields_are_checked(self):
+        base = observation('H-1')
+        for change in (dict(started_at=base.finished_at + timedelta(seconds=1)),
+                       dict(started_at=base.started_at.replace(tzinfo=None)),
+                       dict(coherent=1), dict(plan=b'report'), dict(catalog={}), dict(writes={'op': Read.of(b'')})):
+            with self.subTest(change=sorted(change)), self.assertRaises((TypeError, ValueError)):
+                replace(base, **change)
+
+    def test_a_destination_outside_the_contract_is_refused(self):
+        with self.assertRaises(ValueError):
+            classify(contract(), replace(observation('H-1'), environment=Environment.HOM))
+
+    def test_typed_values_check_their_fields(self):
+        for build in (lambda: WorkflowRun('op-promote-r1-a1', 'completed', None),
+                      lambda: WorkflowRun(OP, 'Completed!', None),
+                      lambda: RunStatus(OP, 'completed', instant('2026-10-19T12:00:00.000000Z').replace(tzinfo=None)),
+                      lambda: ArtifactEntry(0, 'x', False), lambda: ArtifactEntry(1, '', False),
+                      lambda: WorkflowState('a b', 'active'), lambda: WorkflowState('x.yml', None)):
+            with self.assertRaises((TypeError, ValueError)):
+                build()
+
+    def test_states_of_the_scenarios_are_artifact_states(self):
+        self.assertIsInstance(observation('H-1').catalog.states['go1-26'].value, ArtifactState)
+        self.assertIsInstance(observation('H-1'), Observation)
+
+
+if __name__ == '__main__':
+    unittest.main()

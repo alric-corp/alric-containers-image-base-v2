@@ -1,0 +1,353 @@
+[
+ {
+  "case": "vazia: 0 itens, sem link, total_count 0",
+  "table": true,
+  "filtered": true,
+  "pages": [
+   [
+    0,
+    0,
+    false
+   ]
+  ],
+  "expected": "CONCLUDED",
+  "items": 0
+ },
+ {
+  "case": "uma página com 1 item",
+  "table": true,
+  "filtered": true,
+  "pages": [
+   [
+    1,
+    1,
+    false
+   ]
+  ],
+  "expected": "CONCLUDED",
+  "items": 1
+ },
+ {
+  "case": "uma página cheia, 100 itens, sem link",
+  "table": true,
+  "filtered": true,
+  "pages": [
+   [
+    100,
+    100,
+    false
+   ]
+  ],
+  "expected": "CONCLUDED",
+  "items": 100
+ },
+ {
+  "case": "uma página cheia com rel=\"next\" não seguido",
+  "table": true,
+  "filtered": true,
+  "pages": [
+   [
+    100,
+    101,
+    true
+   ]
+  ],
+  "expected": "INDETERMINATE"
+ },
+ {
+  "case": "duas páginas, 100 + 1",
+  "table": true,
+  "filtered": true,
+  "pages": [
+   [
+    100,
+    101,
+    true
+   ],
+   [
+    1,
+    101,
+    false
+   ]
+  ],
+  "expected": "CONCLUDED",
+  "items": 101
+ },
+ {
+  "case": "filtrada, com 1.000 resultados",
+  "table": true,
+  "filtered": true,
+  "pages": [
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    false
+   ]
+  ],
+  "expected": "INDETERMINATE"
+ },
+ {
+  "case": "sem filtro, com 1.000 resultados",
+  "table": true,
+  "filtered": false,
+  "pages": [
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    true
+   ],
+   [
+    100,
+    1000,
+    false
+   ]
+  ],
+  "expected": "CONCLUDED",
+  "items": 1000
+ },
+ {
+  "case": "total_count diferente do que foi lido",
+  "table": true,
+  "filtered": false,
+  "pages": [
+   [
+    30,
+    31,
+    false
+   ]
+  ],
+  "expected": "INDETERMINATE"
+ },
+ {
+  "case": "nenhuma página lida",
+  "table": false,
+  "filtered": false,
+  "pages": [],
+  "expected": "INDETERMINATE"
+ },
+ {
+  "case": "página acima do máximo de 100",
+  "table": false,
+  "filtered": false,
+  "pages": [
+   [
+    101,
+    101,
+    false
+   ]
+  ],
+  "expected": "INDETERMINATE"
+ },
+ {
+  "case": "página do meio sem rel=\"next\"",
+  "table": false,
+  "filtered": false,
+  "pages": [
+   [
+    100,
+    101,
+    false
+   ],
+   [
+    1,
+    101,
+    false
+   ]
+  ],
+  "expected": "INDETERMINATE"
+ },
+ {
+  "case": "total_count muda entre páginas",
+  "table": false,
+  "filtered": false,
+  "pages": [
+   [
+    100,
+    101,
+    true
+   ],
+   [
+    1,
+    102,
+    false
+   ]
+  ],
+  "expected": "INDETERMINATE"
+ },
+ {
+  "case": "item repetido entre páginas",
+  "table": false,
+  "filtered": false,
+  "pages": [
+   [
+    100,
+    101,
+    true
+   ],
+   [
+    1,
+    101,
+    false
+   ]
+  ],
+  "repeat": true,
+  "expected": "INDETERMINATE"
+ },
+ {
+  "case": "filtrada, com 999 resultados",
+  "table": false,
+  "filtered": true,
+  "pages": [
+   [
+    100,
+    999,
+    true
+   ],
+   [
+    100,
+    999,
+    true
+   ],
+   [
+    100,
+    999,
+    true
+   ],
+   [
+    100,
+    999,
+    true
+   ],
+   [
+    100,
+    999,
+    true
+   ],
+   [
+    100,
+    999,
+    true
+   ],
+   [
+    100,
+    999,
+    true
+   ],
+   [
+    100,
+    999,
+    true
+   ],
+   [
+    100,
+    999,
+    true
+   ],
+   [
+    99,
+    999,
+    false
+   ]
+  ],
+  "expected": "CONCLUDED",
+  "items": 999
+ },
+ {
+  "case": "filtrada, total_count acima do teto",
+  "table": false,
+  "filtered": true,
+  "pages": [
+   [
+    100,
+    1500,
+    true
+   ]
+  ],
+  "expected": "INDETERMINATE"
+ }
+]
