@@ -86,6 +86,7 @@ A semântica abaixo vem da especificação [Version specifiers](https://packagin
 | Versão local não é publicada em índice público | "Local version identifiers SHOULD NOT be used when publishing upstream projects to a public index server, but MAY be used to identify private builds created directly from the project source" | não aplicável |
 | A versão local ordena depois da mesma versão sem rótulo | Apêndice sobre a ordenação, que "requires that they sort as greater than the same version without a local version" | `0.1.0.dev0+g<SHA>` é maior que `0.1.0.dev0` |
 | Ordem entre versões locais | Seção "Local version identifiers": cada segmento do rótulo, separado por `.`, é comparado à parte; segmento com letra é comparado lexicograficamente, sem distinguir caixa | `g` seguido de SHA é um só segmento, comparado como texto |
+| A igualdade de versões não distingue `1.0` de `1.0.0` | Seção "Final releases", sobre a comparação dos segmentos de release: "the shorter segment is padded out with additional zeros as necessary" | `1.0` e `1.0.0` comparam iguais, e a forma normalizada de `1.0.0` continua `1.0.0` (reprodução desta correção, com `packaging` 26.0); por isso a conferência do §3.2.8 compara o texto normalizado |
 
 #### 3.2.5 Casos de borda e garantias
 
@@ -111,14 +112,50 @@ A versão pública muda só por decisão do owner registrada **antes** do build 
 
 #### 3.2.8 Requisição e read-back
 
+**Requisição.** Tudo o que o read-back é comparado a vir do lado da requisição, não de outro read-back:
+
 | Papel | Valor |
 | --- | --- |
-| Requisição | o SHA completo que o build recebe, já validado contra o checkout (§4.1) |
-| Read-back 1 | a versão lida do pacote instalado, dos metadados incluídos nele |
-| Read-back 2 | a saída do `--version` |
-| Read-back 3 | o `executor.revision` do relatório |
+| `S` | o SHA completo que o build recebe, já validado contra o checkout (§4.1); ausente só no desenvolvimento sem revisão |
+| `P` | a parte pública da versão: o literal `0.1.0.dev0` do pacote (§3.2.3) ou, num lançamento final, a versão pública que o owner autorizou antes do build (§3.2.6) |
+| `L` | o regime do rótulo local do caso: **com rótulo** (a versão esperada é `P+g<S>`) ou **sem rótulo** (a versão esperada é `P`). O desenvolvimento pinado é sempre com rótulo e o desenvolvimento sem revisão é sempre sem; o lançamento final segue a decisão do owner (§3.2.6) |
+| `V` | a versão esperada para o caso, formada por `P`, `L` e `S`, como na linha acima |
 
-Os três se conferem assim: o rótulo local da versão lida (depois do `g`) é igual ao SHA da requisição; a revisão do `--version` é igual a esse SHA; e o `executor.revision` é igual ao valor de `--version`. A versão lida é a forma normalizada pela especificação, e a comparação usa essa forma; como o SHA é minúsculo (§3.2.5, item 5), a normalização não altera o valor comparado. Um build de desenvolvimento sem SHA confere por ausência: versão `0.1.0.dev0`, `revision unavailable` e `executor.revision` `null`, sem rótulo local. A requisição não prova o read-back: o teste da KI-16 compara os três depois de instalar, não só o valor que o build recebeu.
+**Read-back.** Três leituras, depois de instalar:
+
+| Papel | Valor |
+| --- | --- |
+| Leitura 1 | a versão e a revisão lidas dos metadados do pacote instalado: `V1` e `S1` |
+| Leitura 2 | a saída do `--version`: a versão `V2` e a revisão `S2` (ou `revision unavailable`) |
+| Leitura 3 | o `executor.revision` do relatório: `S3` (ou `null`) |
+
+**Comparações.** A versão e a revisão são conferidas cada uma contra a requisição, e as leituras entre si. As comparações da versão são por texto, na forma normalizada pela especificação (§3.2.4, "Case sensitivity" e "Integer Normalization"), e não pelo operador de igualdade de versões: a especificação preenche com zeros o segmento de release mais curto na comparação ("the shorter segment is padded out with additional zeros as necessary"), e `packaging` trata `1.0` e `1.0.0` como iguais na reprodução, de modo que a igualdade de versões aceitaria um texto que o owner não autorizou. A comparação do rótulo, quando existe, é do texto inteiro depois do `+`, que deve ser exatamente `g<S>`, sem outro segmento.
+
+| Cód. | Vale para | Comparação |
+| --- | --- | --- |
+| V-a | todo caso | `V1` é igual a `V`; a presença ou ausência de `+` em `V1` corresponde a `L` |
+| V-b | todo caso | `V2` é igual a `V1` |
+| R-a | com revisão (`S` existe) | `S1` é igual a `S`, e `S2` é igual a `S1` |
+| R-b | com revisão | `S3` é igual a `S2` |
+| R-c | com rótulo | o texto depois do `+` em `V1` é exatamente `g<S>`; as comparações R-a e R-b já fixam que `S`, `S1`, `S2` e `S3` são o mesmo valor |
+| A-a | sem revisão (`S` ausente) | `V1` e `V2` são `0.1.0.dev0`, sem `+`; `S2` é `revision unavailable`; `S3` é `null`; nenhum SHA aparece em nenhuma leitura |
+
+Uma comparação que falha recusa a verificação, e a comparação que falhou é a causa informada. A comparação R-c só existe para as versões que levam o rótulo: num lançamento final sem rótulo ela não se aplica, e `V1` e `V2` não podem ter `+`, mas a igualdade das revisões (R-a e R-b) continua obrigatória, porque a revisão é gravada em todo pacote (§3.2.6). O desenvolvimento sem revisão (A-a) fica separado: ele não compara revisão, porque não há `S`, e não substitui R-a a R-c para os demais casos, nem relaxa o gate do §4.1.
+
+**Os seis casos.** Os valores de `P` do lançamento final abaixo são ilustrativos e condicionais à decisão futura do owner (§3.2.6); não são versões aprovadas. `S` e `T` são dois SHA completos diferentes. Cada linha mostra as três leituras; "recusado por" cita a primeira comparação que falha.
+
+| # | Caso | Requisição | Leitura 1 | Leitura 2 | Leitura 3 | Resultado |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | Desenvolvimento pinado, com rótulo | `P` = `0.1.0.dev0`, com rótulo, `S` | `0.1.0.dev0+g<S>`, `<S>` | `distroless-factory 0.1.0.dev0+g<S> (git <S>)` | `<S>` | passa: V-a, V-b, R-a, R-b e R-c |
+| 2 | Desenvolvimento sem revisão | `P` = `0.1.0.dev0`, sem `S` | `0.1.0.dev0`, sem revisão | `distroless-factory 0.1.0.dev0 revision unavailable` | `null` | passa: V-a, V-b e A-a |
+| 3 | Lançamento final com rótulo | `P` = `0.1.0` (exemplo), com rótulo, `S` | `0.1.0+g<S>`, `<S>` | `distroless-factory 0.1.0+g<S> (git <S>)` | `<S>` | passa, só se o owner decidir por rótulo: V-a, V-b, R-a, R-b e R-c |
+| 4 | Lançamento final sem rótulo | `P` = `0.1.0` (exemplo), sem rótulo, `S` | `0.1.0`, `<S>` | `distroless-factory 0.1.0 (git <S>)` | `<S>` | passa, só se o owner decidir por não ter rótulo: V-a, V-b, R-a e R-b; R-c não se aplica |
+| 5 | Versão da CLI divergente, SHA correto | como o caso 1 | `0.1.0.dev0+g<S>`, `<S>` | `distroless-factory 9.9.9 (git <S>)` | `<S>` | recusado por V-b, embora R-a, R-b e R-c passem |
+| 6 | Revisão divergente | como o caso 1 | `0.1.0.dev0+g<S>`, `<S>` | `distroless-factory 0.1.0.dev0+g<S> (git <T>)` | `<T>` | recusado por R-a (`S2` é `T`, não `S1`); R-b passa porque `S3` é igual a `S2`, o que mostra que a igualdade entre leituras não basta sem a requisição |
+
+Exemplo não é limite. Cada comparação falha por qualquer diferença, não só pelas dos exemplos: `V1` com outro rótulo (`+g<T>`) é recusada por V-a e R-c; `V1` sem rótulo num caso com rótulo, ou com rótulo num caso sem, é recusada por V-a; `S3` diferente de `S2` é recusada por R-b; qualquer SHA ou literal `null` onde o caso é sem revisão é recusado por A-a.
+
+**Mecanismo e limite.** A conferência tem as comparações acima como mecanismo, e o teste da KI-16 as aplica depois de instalar, não só ao valor que o build recebeu: a requisição não prova o read-back. Ela não cobre: a decisão do owner sobre `P` e `L` num lançamento final, que entra como dado da requisição e não é escolhida aqui; o conteúdo do checkout, que o §4.1 valida no build; nem o comportamento de instalação do `pip` ou do backend, que a KI-16 verifica e que este contrato não afirma.
 
 ## 4. SHA de origem no pacote
 
