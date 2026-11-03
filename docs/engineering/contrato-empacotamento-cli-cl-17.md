@@ -153,7 +153,15 @@ Uma comparação que falha recusa a verificação, e a comparação que falhou �
 | 5 | Versão da CLI divergente, SHA correto | como o caso 1 | `0.1.0.dev0+g<S>`, `<S>` | `distroless-factory 9.9.9 (git <S>)` | `<S>` | recusado por V-b, embora R-a, R-b e R-c passem |
 | 6 | Revisão divergente | como o caso 1 | `0.1.0.dev0+g<S>`, `<S>` | `distroless-factory 0.1.0.dev0+g<S> (git <T>)` | `<T>` | recusado por R-a (`S2` é `T`, não `S1`); R-b passa porque `S3` é igual a `S2`, o que mostra que a igualdade entre leituras não basta sem a requisição |
 
-Exemplo não é limite. Cada comparação falha por qualquer diferença, não só pelas dos exemplos: `V1` com outro rótulo (`+g<T>`) é recusada por V-a e R-c; `V1` sem rótulo num caso com rótulo, ou com rótulo num caso sem, é recusada por V-a; `S3` diferente de `S2` é recusada por R-b; qualquer SHA ou literal `null` onde o caso é sem revisão é recusado por A-a.
+Exemplo não é limite. Cada comparação falha por qualquer diferença, não só pelas dos exemplos: `V1` com outro rótulo (`+g<T>`) é recusada por V-a e R-c; `V1` sem rótulo num caso com rótulo, ou com rótulo num caso sem, é recusada por V-a; `S3` diferente de `S2` é recusada por R-b; qualquer SHA ou string JSON `"null"` onde o caso é sem revisão é recusado por A-a.
+
+**Tipo JSON no caso sem revisão.** No caso 2, `null` em `S3` é o valor JSON nulo previsto para `executor.revision` pela CL-09 §9.3 (`"revision": null`; “revision recebe o SHA do Git na M4-11”), não uma string. O RFC 8259 §3 distingue os tipos na gramática `value = false / null / true / object / array / number / string`; portanto, A-a aceita o valor JSON `null` e recusa a string JSON `"null"` ou uma string contendo SHA em `S3`.
+
+| Regressão documental para `S3` no caso sem revisão | Tipo JSON | Resultado |
+| --- | --- | --- |
+| `null` | valor nulo | passa A-a, como no caso 2 |
+| `"null"` | string | recusado por A-a |
+| `"<SHA completo>"` | string | recusado por A-a |
 
 **Mecanismo e limite.** A conferência tem as comparações acima como mecanismo, e o teste da KI-16 as aplica depois de instalar, não só ao valor que o build recebeu: a requisição não prova o read-back. Ela não cobre: a decisão do owner sobre `P` e `L` num lançamento final, que entra como dado da requisição e não é escolhida aqui; o conteúdo do checkout, que o §4.1 valida no build; nem o comportamento de instalação do `pip` ou do backend, que a KI-16 verifica e que este contrato não afirma.
 
