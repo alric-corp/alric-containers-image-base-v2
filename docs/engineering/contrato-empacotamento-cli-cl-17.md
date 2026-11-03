@@ -43,16 +43,82 @@ A revisão é exatamente 40 caracteres hexadecimais minúsculos. Não usar SHA a
 
 O pacote construído duas vezes a partir do mesmo commit e da mesma versão deve reportar a mesma identidade. A revisão não depende do diretório de instalação nem da presença do checkout original.
 
-### 3.2 Escolha do esquema de versão — decisão pendente do owner
+### 3.2 Esquema de versão — opção B, decidida pelo owner em 2026-11-02
 
-O contrato exige que cada integração aceita tenha uma versão declarada e rastreável, mas não escolhe o esquema. As alternativas para decisão são:
+#### 3.2.1 Decisão registrada
 
-| Opção | Exemplo ilustrativo | Consequências |
+Origem: [registro do owner no Issue #61](https://github.com/alric-corp/alric-containers-image-base-v2/issues/61#issuecomment-6590074248), de 2026-11-02. Texto da decisão:
+
+> CL-17: escolho a opção B, a versão local do commit, `0.1.0.dev0+g<SHA completo>`. Um build sem SHA fica em `0.1.0.dev0`, com revision unavailable, e a versão final de um lançamento sai por decisão minha.
+
+Este contrato registra essa escolha e não decide nada além dela. O que a decisão não fixa permanece com o owner (§3.2.7).
+
+#### 3.2.2 Alternativas consideradas
+
+| Opção | Exemplo ilustrativo | Consequências | Estado |
+| --- | --- | --- | --- |
+| A. Sequência de desenvolvimento por integração | `0.1.0.devN` | Ordenação explícita de pré-lançamentos; exige definir quem avança e registra `N` e como a sequência continua após uma versão final | Não escolhida |
+| B. Versão local derivada do commit | `0.1.0.dev0+g<SHA completo>` | A versão distingue commits sem contador separado; acopla a versão ao SHA; não dá ordem entre integrações (§3.2.5) | **Escolhida pelo owner** |
+
+#### 3.2.3 Forma da versão
+
+| Caso | Versão | `--version` | `executor.revision` |
+| --- | --- | --- | --- |
+| Pacote de instalação pinada, com SHA válido | `0.1.0.dev0+g<SHA>` | `distroless-factory 0.1.0.dev0+g<SHA> (git <SHA>)` | `<SHA>` |
+| Build de desenvolvimento sem SHA | `0.1.0.dev0` | versão e `revision unavailable` (§4.3) | `null` |
+| Lançamento final | decidida pelo owner antes do build (§3.2.6) | conforme a decisão | conforme a decisão |
+
+Onde `<SHA>` é o SHA completo do §3.1 e do §4.1, 40 caracteres hexadecimais minúsculos, o mesmo valor em todos os lugares em que aparece. A versão é a parte pública `0.1.0.dev0`, o sinal `+` e o rótulo local `g<SHA>`.
+
+- **Fonte da parte pública:** o literal do pacote que `distroless_factory.__version__` expõe na base (`0.1.0.dev0`). Ela muda só por decisão do owner.
+- **Fonte do rótulo local:** o SHA que o build recebeu e validou contra o checkout (§4.1). Nenhuma outra fonte vale: não há data, contador, nome de branch, tag nem SHA abreviado.
+- Um build sem SHA, de desenvolvimento, não leva rótulo local e não inventa um. Isso **não** relaxa o gate do §4.1: um artefato para instalação pinada sem SHA válido continua falhando o build.
+
+#### 3.2.4 Semântica da especificação oficial
+
+A semântica abaixo vem da especificação [Version specifiers](https://packaging.python.org/en/latest/specifications/version-specifiers/) do Python Packaging User Guide (a antiga PEP 440), consultada em 2026-11-02, e da reprodução registrada no pacote de evidências (`packaging` 26.3). O que não está na especificação nem na reprodução não é afirmado aqui.
+
+| Afirmação do contrato | Trecho da especificação | Reprodução |
 | --- | --- | --- |
-| Sequência PEP 440 de desenvolvimento por integração | `0.1.0.devN` | Ordenação de pré-lançamentos explícita; requer definir quem avança e registra `N`, e como a sequência continua após uma versão final. |
-| Versão local PEP 440 derivada do commit integrado | `0.1.0+g<sha>` | A versão distingue commits sem contador separado; acopla a versão publicada ao SHA e requer definir o tratamento na transição para releases finais. |
+| `0.1.0.dev0+g<SHA>` é um identificador de versão local válido: versão pública mais rótulo | Seção "Local version identifiers": "`<public version identifier>[+<local version label>]`" | aceito |
+| `g<SHA>` é rótulo permitido | "local version labels MUST be limited to … ASCII letters … ASCII digits … periods (.)" e "MUST start and end with an ASCII letter or digit"; o `g` inicial e os 40 hexadecimais cumprem as duas regras | aceito |
+| O rótulo é normalizado em minúsculas; um SHA em maiúsculas vira o mesmo texto minúsculo | Seção "Case sensitivity": "All ascii letters should be interpreted case insensitively within a version and the normal form is lowercase" | `gABCDEF` normaliza para `gabcdef` |
+| Versão local não é publicada em índice público | "Local version identifiers SHOULD NOT be used when publishing upstream projects to a public index server, but MAY be used to identify private builds created directly from the project source" | não aplicável |
+| A versão local ordena depois da mesma versão sem rótulo | Apêndice sobre a ordenação, que "requires that they sort as greater than the same version without a local version" | `0.1.0.dev0+g<SHA>` é maior que `0.1.0.dev0` |
+| Ordem entre versões locais | Seção "Local version identifiers": cada segmento do rótulo, separado por `.`, é comparado à parte; segmento com letra é comparado lexicograficamente, sem distinguir caixa | `g` seguido de SHA é um só segmento, comparado como texto |
 
-Os exemplos não são versões aprovadas. O owner deve escolher o esquema, a regra para releases finais e a fonte de verdade da numeração antes da implementação. Não manter `0.1.0.dev0` para commits diferentes se isso contrariar a interpretação de “versão por integração” que o owner aceitar.
+#### 3.2.5 Casos de borda e garantias
+
+Cada garantia diz o mecanismo que a sustenta e o que ela não cobre.
+
+1. **O mesmo commit, construído duas vezes, dá a mesma versão.** Mecanismo: o rótulo vem só do SHA validado no build (§3.2.3), e a parte pública vem do literal do pacote. Não cobre: um build com SHA divergente do checkout, que o §4.1 recusa e que não produz versão.
+2. **Dois commits diferentes com a mesma parte pública dão versões diferentes.** Mecanismo: o rótulo local tem o SHA completo, que difere (reprodução: dois SHA distintos dão versões distintas). Não cobre: dois commits cujo conteúdo é idêntico, que ainda assim têm SHA diferentes e, portanto, versões diferentes.
+3. **A ordem entre versões locais não segue o Git.** Mecanismo: a comparação é por texto do segmento (§3.2.4); na reprodução, `g` + 40 noves ordena antes de `g` + 40 letras `a`, e isso nada diz sobre qual commit é mais novo. Consequência: a versão **não** dá ordem entre integrações. A ordem vem do histórico do Git, e nenhum consumidor deve usar a comparação de versão como sinal de recência.
+4. **A versão local ordena depois de `0.1.0.dev0` e antes de `0.1.0.dev1` e de `0.1.0`.** Mecanismo: o apêndice da especificação e a reprodução. Não cobre: a política de qual versão pública vem depois, que é do owner (§3.2.6).
+5. **A normalização não muda o SHA hexadecimal minúsculo.** Como o SHA do §3.1 já é minúsculo, a versão normalizada é igual à versão escrita. Se um build recebesse maiúsculas, o §3.1 e o §4.1 já o recusariam; a normalização em minúsculas da especificação é só a segunda barreira, e não substitui a validação.
+6. **SHA abreviado ou com tamanho diferente de 40.** Seria uma versão local válida para a especificação (`g` mais hexadecimais), mas é recusado pelo §3.1 e pelo §4.1. A especificação aceita o que o contrato proíbe, então a barreira é a validação do build, não o parser de versão.
+7. **Saída do `--version` (§4.2).** O SHA aparece duas vezes por construção: dentro da versão (`+g<SHA>`) e como revisão (`git <SHA>`). Os dois valores vêm da mesma fonte de build-info e devem ser iguais; a conferência está em §3.2.8.
+
+#### 3.2.6 Lançamento final
+
+A versão pública muda só por decisão do owner registrada **antes** do build (por exemplo, a passagem de `0.1.0.dev0` para uma versão final). Se um lançamento final leva ou não o rótulo local `+g<SHA>` fica para essa decisão: este contrato não escolhe. Qualquer que seja a decisão, a revisão do §3.1 continua sendo gravada no pacote e continua alimentando o `--version` e o `executor.revision`.
+
+#### 3.2.7 Não decidido por este contrato
+
+- A versão pública e a regra do lançamento final (§3.2.6), com ou sem rótulo local.
+- Se a versão com rótulo local é publicada em algum índice, o que a especificação desaconselha para projetos públicos; o contrato mantém o que o §1 já exclui, nenhum índice.
+- A forma de gerar o `__version__` ou os metadados no build; é da KI-16 (§7), sob a propriedade observável do §4.1.
+
+#### 3.2.8 Requisição e read-back
+
+| Papel | Valor |
+| --- | --- |
+| Requisição | o SHA completo que o build recebe, já validado contra o checkout (§4.1) |
+| Read-back 1 | a versão lida do pacote instalado, dos metadados incluídos nele |
+| Read-back 2 | a saída do `--version` |
+| Read-back 3 | o `executor.revision` do relatório |
+
+Os três se conferem assim: o rótulo local da versão lida (depois do `g`) é igual ao SHA da requisição; a revisão do `--version` é igual a esse SHA; e o `executor.revision` é igual ao valor de `--version`. A versão lida é a forma normalizada pela especificação, e a comparação usa essa forma; como o SHA é minúsculo (§3.2.5, item 5), a normalização não altera o valor comparado. Um build de desenvolvimento sem SHA confere por ausência: versão `0.1.0.dev0`, `revision unavailable` e `executor.revision` `null`, sem rótulo local. A requisição não prova o read-back: o teste da KI-16 compara os três depois de instalar, não só o valor que o build recebeu.
 
 ## 4. SHA de origem no pacote
 
@@ -143,7 +209,7 @@ Esta entrega é documental. Sua verificação é:
 - `git diff --check` está limpo;
 - a suíte completa em Python 3.12 e 3.15 mantém as contagens da base, sem skips.
 
-A revisão independente do Codex deve referir o SHA completo final. PASS de revisão não representa aceite final; o owner decide o aceite e a escolha do esquema de versão.
+A revisão independente do Codex deve referir o SHA completo final. PASS de revisão não representa aceite final; o owner decide o aceite. O esquema de versão é o escolhido pelo owner em 2026-11-02 (§3.2).
 
 ## 9. Referências
 
