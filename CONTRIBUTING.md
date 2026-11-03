@@ -3,7 +3,8 @@
 Este documento resume as regras técnicas e a convenção de commits da V2. A fonte
 das regras é o [acordo de trabalho](docs/engineering/acordo-de-trabalho.md) (§8 e
 §9). Se este arquivo e o acordo divergirem, vale o acordo, e a divergência é um
-defeito a corrigir aqui.
+defeito a corrigir aqui. A exceção é uma decisão formal do owner registrada depois
+do acordo e citada neste arquivo: ela vale até o integrador consolidá-la no acordo.
 
 Este arquivo **não** define Settings, proteção de branch, required checks nem fluxo
 de PR: essas decisões estão em aberto (DEC-31 e DEC-08) e não são presumidas.
@@ -20,6 +21,14 @@ de PR: essas decisões estão em aberto (DEC-31 e DEC-08) e não são presumidas
   ```
 
   Cada agente usa o próprio ambiente virtual em `.venv/`, dentro da própria worktree.
+  A descoberta completa exige o extra opcional `aws` no venv:
+  `tests/unit/drivers/aws_offline.py` (linha 22) importa `boto3`, e sem ele quatro
+  módulos de teste falham na importação. Instale o extra com os pins de
+  `pyproject.toml`, sem dependência nova:
+
+  ```sh
+  .venv/bin/python -m pip install '.[aws]'
+  ```
 - Domínio puro: sem I/O, ambiente, relógio, processos, rede ou AWS.
   `tests/architecture/test_boundaries.py` aplica a regra; abrir uma exceção é
   pedido ao integrador.
