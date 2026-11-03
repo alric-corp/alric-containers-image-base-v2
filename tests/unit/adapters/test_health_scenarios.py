@@ -137,9 +137,15 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(report.events, ())
 
     def test_i4_legitimate_promotion_between_state_and_stable(self):
-        report = self.check('I-4', Result.INCONCLUSIVE, {('SC-01', I, 'go1-26'), ('SL-01', V, R100)})
-        item = finding(report, 'SC-01', 'go1-26')
-        self.assertEqual((item.severity, item.deadline), (Severity.MEDIUM, Deadline.COHERENT_CONFIRMATION))
+        # The §7.1 row lists SC-01 to confirm. The receipts of go1-26 were also read after the
+        # promotion, so the state (r99) precedes the newest PROMOTED receipt (r100): the SH-05
+        # criterion of §5.2 holds as well, and outside the serialization it is to confirm too.
+        # SH-05 compares the state with the receipts only, so SC-01 no longer hides it (§6, F1).
+        report = self.check('I-4', Result.INCONCLUSIVE, {('SC-01', I, 'go1-26'), ('SH-05', I, 'go1-26'),
+                                                         ('SL-01', V, R100)})
+        for signal in ('SC-01', 'SH-05'):
+            item = finding(report, signal, 'go1-26')
+            self.assertEqual((item.severity, item.deadline), (Severity.MEDIUM, Deadline.COHERENT_CONFIRMATION))
         self.check('I-4.confirmacao', Result.HEALTHY, set())
 
     def test_i5_legitimate_promotion_between_stable_and_receipts(self):

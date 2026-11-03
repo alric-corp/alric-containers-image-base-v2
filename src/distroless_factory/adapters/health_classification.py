@@ -35,8 +35,16 @@ How the classification decides, and what sustains each part:
   alerts (§5.1).
 - **No secret in the report (§11.1).** The report carries only closed values, identifiers
   validated by the lifecycle types or by a fixed pattern (artifact, unit, op_id, release,
-  workflow path), instants, and the owner, destination and motive of the contract, which
-  ``health_contract`` validates. No free text of a report or reading is copied.
+  workflow path, run status), instants, and the owner, destination and motive of the
+  contract, which ``health_contract`` refuses with the shapes of ``credential_shape``. No
+  free text of a report or reading is copied. A pattern of allowed characters does not
+  exclude those shapes: a workflow path, a run status and the repository of a release may
+  hold ``ghp_`` or ``github_pat_``. So every subject and every text detail enters the report
+  through ``_Classifier.add`` or ``_Classifier.remember``, which give a text with one of
+  those shapes as ``withheld:sha256:<hex>``, the SHA-256 of the text: the finding and its
+  event stay, the value is never copied, and the same text gives the same subject (R-4).
+  Neither catches a secret without those shapes, nor one inside the contract's own texts
+  beyond what its load refuses.
 
 Pure: no I/O, no clock, no environment.
 """
@@ -49,7 +57,7 @@ import json
 import re
 
 from distroless_factory.adapters.health_contract import (
-    Deadline, Event, HealthContract, KNOWN_REASONS, Outcome, Severity, event_id, load_contract,
+    Deadline, Event, HealthContract, KNOWN_REASONS, Outcome, Severity, credential_shape, event_id, load_contract,
 )
 from distroless_factory.adapters.json_records import (
     _dump, _parse_release, _reject_constant, _unique_object, _validate_strings,
@@ -706,6 +714,14 @@ def _utc(moment):
     return moment.astimezone(timezone.utc)
 
 
+def _disclosed(value):
+    """A text as the report may carry it (§11.1): itself, or, if it has a shape of
+    ``credential_shape``, its SHA-256 in place of the value. Any other value is unchanged."""
+    if credential_shape(value):
+        return 'withheld:sha256:' + hashlib.sha256(value.encode('utf-8')).hexdigest()
+    return value
+
+
 class _Classifier:
     def __init__(self, contract, observation):
         self.contract = contract
@@ -722,9 +738,11 @@ class _Classifier:
 
     # -- findings -----------------------------------------------------------------------
     def add(self, signal, outcome, subject, detail=(), severity=None, deadline=None):
+        """Every finding enters here, its subject and text details through ``_disclosed``."""
         spec = self.contract.signal(signal)
-        self.findings.append(Finding(signal, outcome, subject, severity or spec.severity,
-                                     deadline or spec.ack_deadline, tuple(detail)))
+        self.findings.append(Finding(signal, outcome, _disclosed(subject), severity or spec.severity,
+                                     deadline or spec.ack_deadline,
+                                     tuple((key, _disclosed(value)) for key, value in detail)))
 
     def failed(self, reading, status, conflict='SH-03'):
         """A reading that did not conclude: SH-04, or the integrity signal for CONFLICT."""
@@ -745,7 +763,7 @@ class _Classifier:
     def remember(self, reason, subject):
         """SL-03: a decision, visible with its owner and motive, never an alert by date (R-5)."""
         state = self.contract.known_state(reason)
-        self.known.append(KnownFinding(reason, subject, state.owner, state.motive))
+        self.known.append(KnownFinding(reason, _disclosed(subject), state.owner, state.motive))
         self.add('SL-03', Outcome.KNOWN, subject, (('reason', reason.value),))
 
     # -- readings -----------------------------------------------------------------------
@@ -921,52 +939,79 @@ class _Classifier:
         self.add('SC-04', Outcome.VISIBLE, self.env.value, tuple(sorted(counts.items())))
 
     def artifact(self, catalog, unit, artifact, history):
+        """The signals and the class of one artifact (§5.2, §6, SC-04).
+
+        Each signal reads only what it compares, so a reading that did not conclude never hides
+        a signal that does not depend on it: SC-03 reads the stable alone; SC-01 the state and
+        the stable; SH-05 the state and the unit's receipts; SC-02 the state with the stable or
+        with the receipts, either of which contradicts an absent state. Every reading that did
+        not conclude is listed, and none becomes a failure by itself. The class follows §6: a
+        failure prevails over an incomplete reading, which prevails over HELD, ABSENT_EXPECTED
+        and COHERENT; those three need every reading of the artifact concluded.
+        """
         state_read, stable_read = catalog.states.get(artifact), catalog.stable.get(artifact)
-        if state_read is None or stable_read is None:
-            self.add('SC-04', Outcome.INCONCLUSIVE, artifact, (('reading', 'missing'),))
-            return 'MISSING'
-        if state_read.status is ReadClass.CONCLUDED and not (
+        failures, incomplete = [], []
+        missing = [name for name, read in (('state', state_read), ('stable', stable_read)) if read is None]
+        if missing:
+            self.add('SC-04', Outcome.INCONCLUSIVE, artifact, (('reading', 'missing'), ('missing', '+'.join(missing))))
+            incomplete.append('MISSING')
+        if state_read is not None and state_read.status is ReadClass.CONCLUDED and not (
                 state_read.value is None or (isinstance(state_read.value, ArtifactState)
                                              and state_read.value.environment is self.env
                                              and state_read.value.artifact == artifact)):
             state_read = Read.indeterminate()
-        if stable_read.status is ReadClass.CONCLUDED and not (
+        if stable_read is not None and stable_read.status is ReadClass.CONCLUDED and not (
                 isinstance(stable_read.value, StableObservation) and stable_read.value.environment is self.env
                 and stable_read.value.artifact == artifact):
             stable_read = Read.indeterminate()
-        if state_read.status is not ReadClass.CONCLUDED:
+        state_known = state_read is not None and state_read.status is ReadClass.CONCLUDED
+        stable_known = stable_read is not None and stable_read.status is ReadClass.CONCLUDED
+        if state_read is not None and not state_known:
             self.failed(f'state:{artifact}', state_read.status)
-            return state_read.status.value
-        if stable_read.status is not ReadClass.CONCLUDED:
+            (failures if state_read.status is ReadClass.CONFLICT else incomplete).append(state_read.status.value)
+        if stable_read is not None and not stable_known:
             self.failed(f'stable:{artifact}', stable_read.status, conflict='SC-03')
-            return 'ARCHIVED' if stable_read.status is ReadClass.CONFLICT else stable_read.status.value
+            if stable_read.status is ReadClass.CONFLICT:
+                failures.append('ARCHIVED')
+            else:
+                incomplete.append(stable_read.status.value)
         if isinstance(history, ReadClass):
-            return history.value
-        state, stable = state_read.value, stable_read.value.digest
-        promoted = [receipt for receipt in history if receipt.status is TerminalStatus.PROMOTED]
-        if state is None:
-            if stable is None and not promoted:
-                return 'ABSENT_EXPECTED'
-            self.composite('SC-02', artifact, (('stable', stable is not None), ('promoted_receipt', bool(promoted))))
-            return 'ABSENT_CONTRADICTORY'
-        if state.held:
-            return 'HELD'
-        if state.digest != stable:
-            self.composite('SC-01', artifact)
-            return 'DIVERGED'
-        if promoted:
-            try:
-                behind = state.current is None or any(state.current.precedes(item.release) for item in promoted)
-            except ProducerOrderUndefined:
-                self.failed(f'order:{artifact}', ReadClass.INDETERMINATE)
-                return 'INDETERMINATE'
-            if behind:
-                newest = max(promoted, key=lambda item: item.release.release_id.build)
-                self.composite('SH-05', artifact, (('receipt_release', str(newest.release.release_id)),
-                                                   ('state_release', None if state.current is None
-                                                    else str(state.current.release_id))))
-                return 'REGRESSION'
-        return 'COHERENT'
+            incomplete.append(history.value)
+            promoted = None
+        else:
+            promoted = [receipt for receipt in history if receipt.status is TerminalStatus.PROMOTED]
+        state = state_read.value if state_known else None
+        stable = stable_read.value.digest if stable_known else None
+        healthy = None
+        if state_known and state is None:
+            if (stable_known and stable is not None) or promoted:
+                self.composite('SC-02', artifact, (
+                    ('stable', stable is not None if stable_known else 'MISSING' if stable_read is None
+                     else stable_read.status.value),
+                    ('promoted_receipt', bool(promoted) if promoted is not None else history.value)))
+                failures.append('ABSENT_CONTRADICTORY')
+            healthy = 'ABSENT_EXPECTED'
+        elif state_known and state.held:
+            healthy = 'HELD'
+        elif state_known:
+            if stable_known and state.digest != stable:
+                self.composite('SC-01', artifact)
+                failures.append('DIVERGED')
+            if promoted:
+                try:
+                    behind = state.current is None or any(state.current.precedes(item.release) for item in promoted)
+                except ProducerOrderUndefined:
+                    self.failed(f'order:{artifact}', ReadClass.INDETERMINATE)
+                    incomplete.append('INDETERMINATE')
+                    behind = False
+                if behind:
+                    newest = max(promoted, key=lambda item: item.release.release_id.build)
+                    self.composite('SH-05', artifact, (('receipt_release', str(newest.release.release_id)),
+                                                       ('state_release', None if state.current is None
+                                                        else str(state.current.release_id))))
+                    failures.append('REGRESSION')
+            healthy = 'COHERENT'
+        return (failures or incomplete or [healthy])[0]
 
     def eligible_age(self, catalog):
         """SL-01 (D-KI33-7 (b)): the age since the end of the soak, visible, never an alert (§8)."""

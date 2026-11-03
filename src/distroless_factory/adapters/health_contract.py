@@ -134,6 +134,23 @@ _REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+')
 # and any URL. It refuses those shapes only; it is not a general secret detector.
 _CREDENTIAL = re.compile(r'arn:|x-amz-|://|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_|github_pat_',
                          re.IGNORECASE)
+# Closed values of the contract. A JSON value is one of them only if it is a string and a
+# member: a list or an object is never a member, and testing one against a set would raise.
+_SOURCES = frozenset(member.value for member in Source)
+_SEVERITIES = frozenset(member.value for member in Severity)
+_DEADLINES = frozenset(member.value for member in Deadline) - {Deadline.COHERENT_CONFIRMATION.value}
+_ENVIRONMENTS = frozenset(member.value for member in Environment)
+_KNOWN_VALUES = frozenset(member.value for member in KNOWN_REASONS)
+
+
+def credential_shape(text) -> bool:
+    """Whether ``text`` holds one of the shapes no contract or health report string may hold
+    (§11.1): the documented prefixes above, and any URL. Shapes only, not a secret detector."""
+    return isinstance(text, str) and _CREDENTIAL.search(text) is not None
+
+
+def _member(value, allowed):
+    return isinstance(value, str) and value in allowed
 
 
 class ContractRefused(Exception):
@@ -315,7 +332,7 @@ class _Loader:
                 pending.extend(item.values())
             elif isinstance(item, list):
                 pending.extend(item)
-            elif isinstance(item, str) and _CREDENTIAL.search(item):
+            elif credential_shape(item):
                 self.problem('a contract string has the shape of an ARN, key, token or URL (§11.1)')
                 return
 
@@ -340,7 +357,7 @@ class _Loader:
             return ()
         found = []
         for item in value:
-            if item not in {environment.value for environment in Environment}:
+            if not _member(item, _ENVIRONMENTS):
                 self.problem('environments: an unknown environment')
             elif Environment(item) not in ENVIRONMENTS:
                 self.problem(f'environments: {item} has no signals yet (§5.2, N-07)')
@@ -378,7 +395,7 @@ class _Loader:
                 self.problem(f'signals[{index}] must be an object')
                 continue
             ident = item.get('id')
-            if ident not in SIGNALS:
+            if not _member(ident, SIGNALS):
                 self.problem(f'signals[{index}]: an unknown signal id')
                 continue
             if ident in seen:
@@ -399,12 +416,12 @@ class _Loader:
         start = len(self.problems)
         self.fields(ident, item, _SIGNAL)
         source = item.get('source')
-        if source not in {member.value for member in Source}:
+        if not _member(source, _SOURCES):
             self.problem(f'{ident}: unknown source (R-1)')
         elif Source(source) is not SIGNALS[ident]:
             self.problem(f'{ident}: source {source} is not where the signal is read ({SIGNALS[ident]})')
         severity = item.get('severity')
-        if severity not in {member.value for member in Severity}:
+        if not _member(severity, _SEVERITIES):
             self.problem(f'{ident}: unknown severity (R-1)')
         elif Severity(severity) is Severity.PENDING and (ident not in INPUT_SIGNALS
                                                           or inputs.get(INPUT_SIGNALS[ident]) is not False):
@@ -426,7 +443,7 @@ class _Loader:
         if type(value) is not dict or value.keys() != {'kind', 'repository'}:
             self.problem(f'{ident}: the destination is {{"kind", "repository"}}')
             return None
-        if value['kind'] not in DESTINATION_KINDS:
+        if not _member(value['kind'], DESTINATION_KINDS):
             self.problem(f'{ident}: unknown destination kind (D-KI33-2)')
             return None
         if not isinstance(value['repository'], str) or _REPOSITORY.fullmatch(value['repository']) is None:
@@ -438,8 +455,7 @@ class _Loader:
         if value is None or (isinstance(value, str) and value.strip() == ''):
             self.problem(f'{ident}: no deadline (R-1)')
             return None
-        allowed = {member.value for member in Deadline} - {Deadline.COHERENT_CONFIRMATION.value}
-        if value not in allowed:
+        if not _member(value, _DEADLINES):
             self.problem(f'{ident}: unknown deadline (R-1)')
             return None
         deadline = Deadline(value)
@@ -462,7 +478,7 @@ class _Loader:
                 continue
             self.fields(f'known[{index}]', item, _KNOWN)
             reason = item.get('reason')
-            if reason not in {member.value for member in KNOWN_REASONS}:
+            if not _member(reason, _KNOWN_VALUES):
                 self.problem(f'known[{index}]: not a decision reason of SL-03')
                 continue
             if BlockReason(reason) in found:

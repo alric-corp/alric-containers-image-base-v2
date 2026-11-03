@@ -13,13 +13,15 @@ from distroless_factory.adapters.health_classification import (
     ArtifactEntry, CatalogReading, Listing, Observation, Page, Read, ReadClass, Result, RunStatus, WorkflowRun,
     WorkflowState, Written, classify, confirm_written, render,
 )
-from distroless_factory.adapters.health_contract import Deadline, Outcome, Severity
+from distroless_factory.adapters.health_contract import Deadline, Outcome, Severity, credential_shape
 from distroless_factory.lifecycle.identity import OperationId, ProducerIdentity, ReleaseId, ReleaseRef, UnitId
 from distroless_factory.lifecycle.model import (
     ArtifactState, Environment, PromotionPolicy, StableObservation, TerminalReceipt, TerminalStatus,
 )
 from distroless_factory.lifecycle.ports import AccessDenied, Indeterminate, PortError, RecordConflict, RecordIntegrityError
-from tests.unit.adapters.test_health_fixtures import FIXTURES, contract, instant, observation, scenario
+from tests.unit.adapters.test_health_fixtures import (
+    FIXTURES, SCENARIO_NAMES, contract, instant, observation, scenario,
+)
 
 OP = OperationId.parse('op-promote-r200-a1')
 GO, PY13 = UnitId('go1-26'), UnitId('python3-13')
@@ -460,6 +462,145 @@ class CatalogEdgeTests(unittest.TestCase):
             CatalogReading((GO,), base.states, {}, {})
 
 
+class PrecedenceTests(unittest.TestCase):
+    """§6: a failure proven by valid readings prevails over an incomplete reading, and the report
+    lists both. Each signal reads only what it compares (§5.2): SC-03 the stable; SC-01 the state
+    and the stable; SH-05 the state and the receipts; SC-02 the state with the stable or the
+    receipts. No incomplete reading becomes a failure by itself. (Review F1 on 173df04.)"""
+
+    INCOMPLETE = {'unavailable': Read.unavailable(), 'indeterminate': Read.indeterminate(), 'missing': None}
+
+    def catalog(self, name='H-1', states=None, stable=None, histories=None):
+        base = observation(name)
+        catalog = base.catalog
+
+        def merged(current, changes):
+            result = dict(current)
+            for key, value in (changes or {}).items():
+                if value is None:
+                    result.pop(key, None)
+                else:
+                    result[key] = value
+            return result
+        return read(base, catalog=replace(catalog, states=merged(catalog.states, states),
+                                          stable=merged(catalog.stable, stable),
+                                          histories=merged(catalog.histories, histories)))
+
+    def event_of(self, report, signal, subject):
+        return next(item for item in report.events if item.signal == signal and item.subject == subject)
+
+    def test_an_archived_stable_prevails_over_the_state_reading(self):
+        control = self.catalog(stable={'go1-26': Read.conflict()})
+        self.assertIs(control.result, Result.FAILURE)
+        self.assertNotIn('state:go1-26', sh04(control))
+        for kind, state in self.INCOMPLETE.items():
+            with self.subTest(state=kind):
+                report = self.catalog(states={'go1-26': state}, stable={'go1-26': Read.conflict()})
+                self.assertIs(report.result, Result.FAILURE)
+                self.assertIn(('SC-03', Outcome.FAILURE, 'stable:go1-26'), found(report))
+                event = self.event_of(report, 'SC-03', 'stable:go1-26')
+                self.assertEqual((event.severity, event.deadline), (Severity.CRITICAL, Deadline.IMMEDIATE))
+                self.assertEqual(dict(report.catalog)['go1-26'], 'ARCHIVED')
+                if state is None:
+                    item = next(item for item in report.findings if item.signal == 'SC-04' and item.subject == 'go1-26')
+                    self.assertEqual((item.outcome, dict(item.detail)), (Outcome.INCONCLUSIVE,
+                                                                         {'reading': 'missing', 'missing': 'state'}))
+                else:
+                    self.assertEqual(sh04(report)['state:go1-26'], state.status.value)
+
+    def test_an_archived_stable_needs_no_coherent_observation(self):
+        base = observation('H-1')
+        report = read(base, coherent=False, catalog=replace(base.catalog, states=dict(
+            base.catalog.states, **{'go1-26': Read.unavailable()}), stable=dict(base.catalog.stable, **{
+                'go1-26': Read.conflict()})))
+        self.assertIn(('SC-03', Outcome.FAILURE, 'stable:go1-26'), found(report))
+        self.assertIs(report.result, Result.FAILURE)
+
+    def test_a_divergence_does_not_need_the_receipts(self):
+        diverged = Read.of(StableObservation(Environment.DEV, 'go1-26', 'sha256:' + 'f' * 64))
+        control = self.catalog(stable={'go1-26': diverged})
+        self.assertIn(('SC-01', Outcome.FAILURE, 'go1-26'), found(control))
+        for kind, history in (('unavailable', Read.unavailable()), ('indeterminate', Read.indeterminate()),
+                              ('missing', None)):
+            with self.subTest(receipts=kind):
+                report = self.catalog(stable={'go1-26': diverged}, histories={GO: history})
+                self.assertIs(report.result, Result.FAILURE)
+                self.assertIn(('SC-01', Outcome.FAILURE, 'go1-26'), found(report))
+                event = self.event_of(report, 'SC-01', 'go1-26')
+                self.assertEqual((event.severity, event.deadline), (Severity.CRITICAL, Deadline.IMMEDIATE))
+                self.assertEqual(dict(report.catalog)['go1-26'], 'DIVERGED')
+                self.assertEqual(sh04(report)['receipts:go1-26'],
+                                 'INDETERMINATE' if history is None else history.status.value)
+
+    def test_a_regression_does_not_need_the_stable(self):
+        control = self.catalog('F-4')
+        self.assertIn(('SH-05', Outcome.FAILURE, 'go1-26'), found(control))
+        for kind, stable in (('unavailable', Read.unavailable()), ('indeterminate', Read.indeterminate()),
+                             ('missing', None), ('archived', Read.conflict())):
+            with self.subTest(stable=kind):
+                report = self.catalog('F-4', stable={'go1-26': stable})
+                self.assertIs(report.result, Result.FAILURE)
+                self.assertIn(('SH-05', Outcome.FAILURE, 'go1-26'), found(report))
+                self.assertEqual(dict(report.catalog)['go1-26'], 'ARCHIVED' if kind == 'archived' else 'REGRESSION')
+                if kind == 'archived':
+                    self.assertIn(('SC-03', Outcome.FAILURE, 'stable:go1-26'), found(report))
+                elif stable is not None:
+                    self.assertEqual(sh04(report)['stable:go1-26'], stable.status.value)
+
+    def test_an_absent_state_is_contradicted_by_either_reading(self):
+        control = self.catalog('F-5')
+        item = next(item for item in control.findings if item.signal == 'SC-02')
+        self.assertEqual((item.subject, dict(item.detail)), ('go1-26', {'stable': True, 'promoted_receipt': True}))
+        by_receipt = self.catalog('F-5', stable={'go1-26': Read.unavailable()})
+        by_stable = self.catalog('F-5', histories={GO: Read.unavailable()})
+        for report, detail in ((by_receipt, {'stable': 'UNAVAILABLE', 'promoted_receipt': True}),
+                               (by_stable, {'stable': True, 'promoted_receipt': 'UNAVAILABLE'})):
+            with self.subTest(detail=detail):
+                item = next(item for item in report.findings if item.signal == 'SC-02')
+                self.assertEqual((item.outcome, item.subject, dict(item.detail)), (Outcome.FAILURE, 'go1-26', detail))
+                self.assertEqual(dict(report.catalog)['go1-26'], 'ABSENT_CONTRADICTORY')
+                self.assertIs(report.result, Result.FAILURE)
+        neither = self.catalog('F-5', stable={'go1-26': Read.unavailable()}, histories={GO: Read.unavailable()})
+        self.assertNotIn('SC-02', {item.signal for item in neither.findings})
+        self.assertEqual(dict(neither.catalog)['go1-26'], 'UNAVAILABLE')
+
+    def test_a_state_conflict_prevails_over_a_missing_stable(self):
+        report = self.catalog(states={'go1-26': Read.conflict()}, stable={'go1-26': None})
+        self.assertIn(('SH-03', Outcome.FAILURE, 'state:go1-26'), found(report))
+        self.assertIn(('SC-04', Outcome.INCONCLUSIVE, 'go1-26'), found(report))
+        self.assertEqual(dict(report.catalog)['go1-26'], 'CONFLICT')
+        self.assertIs(report.result, Result.FAILURE)
+
+    def test_a_divergence_and_a_regression_are_both_reported(self):
+        base = observation('F-4').catalog
+        stable = {name: Read.of(StableObservation(Environment.DEV, name, 'sha256:' + 'e' * 64))
+                  for name in ('go1-26', 'go1-26-dev')}
+        report = self.catalog('F-4', stable=stable)
+        for name in ('go1-26', 'go1-26-dev'):
+            self.assertIn(('SC-01', Outcome.FAILURE, name), found(report))
+            self.assertIn(('SH-05', Outcome.FAILURE, name), found(report))
+            self.assertEqual(dict(report.catalog)[name], 'DIVERGED')
+        self.assertEqual(base.states['go1-26'].value.held, False)
+
+    def test_no_incomplete_reading_is_a_failure_by_itself(self):
+        base = observation('H-1').catalog
+        cases = [('state', name) for name in base.states] + [('stable', name) for name in base.stable]
+        cases += [('histories', unit) for unit in base.histories]
+        for part, key in cases:
+            for kind, value in self.INCOMPLETE.items():
+                with self.subTest(part=part, key=str(key), kind=kind):
+                    report = self.catalog(**{'states' if part == 'state' else part: {key: value}})
+                    self.assertIs(report.result, Result.INCONCLUSIVE)
+                    self.assertNotIn(Outcome.FAILURE, {item.outcome for item in report.findings})
+                    listed = sh04(report)
+                    if part == 'histories':
+                        self.assertIn(f'receipts:{key}', listed)
+                    elif value is None:
+                        self.assertIn(('SC-04', Outcome.INCONCLUSIVE, key), found(report))
+                    else:
+                        self.assertEqual(listed[f'{part}:{key}'], value.status.value)
+
+
 class AgeTests(unittest.TestCase):
     """SL-01 (D-KI33-7 (b)): the age since the end of the soak, visible and never an alert (§8)."""
 
@@ -648,6 +789,129 @@ class SecretTests(unittest.TestCase):
                 self.assertNotIn(secret, text)
             for fragment in ('arn:', 'AKIA', 'ghp_', '://', 'planted'):
                 self.assertNotIn(fragment, text)
+
+
+class IdentifierDisclosureTests(unittest.TestCase):
+    """§11.1 for the identifiers that reach the report (review F3 on 173df04). A workflow path, a
+    run status and the repository of a release pass their character patterns with a token prefix.
+    The finding stays, and its subject or detail is withheld: ``withheld:sha256:`` and the SHA-256
+    of the text. Synthetic markers only; none is a credential."""
+
+    PATHS = ('ghp_SYNTHETICMARKER0123', 'github_pat_SYNTHETICMARKER', 'AKIASYNTHETICMARKER1',
+             'x-amz-synthetic-marker', 'gho_SYNTHETICMARKER', 'ghs_SYNTHETICMARKER')
+    STATUSES = ('ghs_syntheticmarker', 'ghu_syntheticmarker', 'github_pat_syntheticmarker')
+
+    @staticmethod
+    def withheld(text):
+        return 'withheld:sha256:' + hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+    def assert_never_copied(self, report, *markers):
+        text = render(report).decode('ascii')
+        for marker in markers:
+            self.assertNotIn(marker, text)
+        strings, pending = [], [json.loads(text)]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+            elif isinstance(item, str):
+                strings.append(item)
+        self.assertEqual([item for item in strings if credential_shape(item)], [])
+
+    def workflows(self, *states):
+        return Listing((Page(tuple(WorkflowState(path, state) for path, state in states), len(states), False),))
+
+    def with_workflows(self, *states):
+        base = observation('H-1')
+        return read(base, actions=replace(base.actions, workflows=self.workflows(*states)))
+
+    def test_a_disabled_workflow_with_a_token_shape_still_fails_without_its_path(self):
+        for marker in self.PATHS:
+            path = f'.github/workflows/{marker}.yml'
+            with self.subTest(marker=marker):
+                report = self.with_workflows((path, 'disabled_manually'))
+                self.assertIn(('SA-04', Outcome.FAILURE, self.withheld(path)), found(report))
+                self.assertIs(report.result, Result.FAILURE)
+                event = next(item for item in report.events if item.signal == 'SA-04')
+                self.assertEqual(event.subject, self.withheld(path))
+                self.assert_never_copied(report, marker, path)
+
+    def test_an_unknown_state_of_such_a_workflow_is_withheld_too(self):
+        path = '.github/workflows/ghp_SYNTHETICMARKER0123.yml'
+        report = self.with_workflows((path, 'paused'))
+        self.assertEqual(sh04(report)[self.withheld(f'actions:workflow:{path}')], 'INDETERMINATE')
+        self.assert_never_copied(report, 'ghp_SYNTHETICMARKER0123')
+
+    def test_a_withheld_subject_is_stable_and_distinct(self):
+        first, second = (f'.github/workflows/{marker}.yml' for marker in self.PATHS[:2])
+        one = self.with_workflows((first, 'disabled_manually'), (second, 'disabled_fork'))
+        again = self.with_workflows((first, 'disabled_manually'), (second, 'disabled_fork'))
+        ids = [item.event_id for item in one.events if item.signal == 'SA-04']
+        self.assertEqual(len(set(ids)), 2)
+        self.assertEqual(ids, [item.event_id for item in again.events if item.signal == 'SA-04'])
+
+    def test_a_run_status_with_a_token_shape_is_withheld_in_the_hold(self):
+        base = observation('I-3.com-status')
+        (op_id, current), = base.actions.run_status.items()
+        for status in self.STATUSES:
+            with self.subTest(status=status):
+                run_status = {op_id: Read.of(replace(current.value, status=status))}
+                report = read(base, actions=replace(base.actions, run_status=run_status))
+                item = next(item for item in report.findings if item.signal == 'SH-01')
+                self.assertEqual((item.outcome, dict(item.detail)['run']), (Outcome.FAILURE, self.withheld(status)))
+                self.assert_never_copied(report, status)
+
+    def test_a_release_repository_with_a_token_shape_is_withheld(self):
+        marker = 'factory/ghp_SYNTHETICMARKER0123'
+
+        def change(document):
+            for decision in document['plan']['decisions']:
+                if decision['status'] == 'BLOCKED':
+                    decision['reasons'] = ['STABLE_DIVERGED', 'QUARANTINED']
+            pending = [document['plan']]
+            while pending:
+                item = pending.pop()
+                for key, value in list(item.items() if isinstance(item, dict) else enumerate(item)):
+                    if key == 'repository' and value == 'factory/v1':
+                        item[key] = marker
+                    elif isinstance(value, (dict, list)):
+                        pending.append(value)
+        report = read(observation('F-3'), plan=edited('F-3', 'plan', change))
+        ref = f'{marker}@r100-a1'
+        self.assertIn(('SL-02', Outcome.FAILURE, self.withheld(f'{ref}:STABLE_DIVERGED')), found(report))
+        self.assertIn(('SL-03', Outcome.KNOWN, self.withheld(ref)), found(report))
+        self.assertEqual([(item.reason.value, item.subject) for item in report.known],
+                         [('QUARANTINED', self.withheld(ref))])
+        self.assert_never_copied(report, 'ghp_SYNTHETICMARKER0123')
+
+    def test_readable_identifiers_stay_as_they_are(self):
+        path = '.github/workflows/promote-dev.yml'
+        report = self.with_workflows((path, 'disabled_manually'))
+        self.assertIn(('SA-04', Outcome.FAILURE, path), found(report))
+        base = observation('I-3.com-status')
+        (op_id, current), = base.actions.run_status.items()
+        held = read(base, actions=replace(base.actions, run_status={op_id: Read.of(replace(current.value,
+                                                                                          status='completed'))}))
+        self.assertEqual(dict(next(item for item in held.findings if item.signal == 'SH-01').detail)['run'], 'completed')
+        blocked = read(observation('F-3'))
+        self.assertIn(('SL-02', Outcome.FAILURE, f'{R100}:STABLE_DIVERGED'), found(blocked))
+
+    def test_no_scenario_report_holds_a_credential_shape(self):
+        for name in SCENARIO_NAMES:
+            with self.subTest(scenario=name):
+                self.assert_never_copied(classify(contract(), observation(name)))
+
+    def test_refused_values_are_not_repeated_in_diagnostics(self):
+        marker = 'ghp_SYNTHETICMARKER0123'
+        for build in (lambda: WorkflowState(f'.github/workflows/{marker} x.yml', 'active'),
+                      lambda: WorkflowState('.github/workflows/promote-dev.yml', marker),
+                      lambda: RunStatus(OP, marker, instant('2026-10-19T12:00:00.000000Z'))):
+            with self.assertRaises(ValueError) as caught:
+                build()
+            self.assertNotIn(marker, str(caught.exception))
 
 
 class ObservationTests(unittest.TestCase):

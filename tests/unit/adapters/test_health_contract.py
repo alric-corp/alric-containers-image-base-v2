@@ -309,6 +309,80 @@ class InvalidContractTests(unittest.TestCase):
             load_contract(contract_bytes().decode('utf-8'))
 
 
+def positions(value, path=()):
+    """Every node of a JSON document but its root, as a key path."""
+    items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
+    for key, item in items:
+        yield path + (key,)
+        yield from positions(item, path + (key,))
+
+
+def placed(path, value):
+    document = reference()
+    current = document
+    for key in path[:-1]:
+        current = current[key]
+    current[path[-1]] = value
+    return encode(document)
+
+
+class UnexpectedTypeTests(unittest.TestCase):
+    """R-1 for JSON values of an unexpected type (review F2 on 173df04): a list or an object
+    where a closed value is expected is refused like any other invalid form, with SM-02 bound to
+    the version and before any reading, never with ``TypeError``."""
+
+    assert_refused = InvalidContractTests.assert_refused
+    # The seven positions of the review, each with an array and an object: 14 cases.
+    POSITIONS = {
+        'source': ('signals', 0, 'source'), 'severity': ('signals', 0, 'severity'), 'id': ('signals', 0, 'id'),
+        'ack_deadline': ('signals', 0, 'ack_deadline'), 'destination.kind': ('signals', 0, 'destination', 'kind'),
+        'known[].reason': ('known', 0, 'reason'), 'environments[]': ('environments', 0),
+    }
+    # The controls that already gave SM-02 on 173df04.
+    CONTROLS = {
+        'unknown source': (('signals', 0, 'source'), 'unknown-source'),
+        'unknown severity': (('signals', 0, 'severity'), 'unknown-severity'),
+        'owner missing': (('signals', 0, 'owner'), None),
+    }
+
+    def test_the_seven_positions_refuse_arrays_and_objects(self):
+        for name, path in self.POSITIONS.items():
+            for value in ([], {}):
+                with self.subTest(position=name, value=type(value).__name__):
+                    refusal = self.assert_refused(placed(path, value))
+                    self.assertEqual(refusal.event.owner, OWNER)
+                    self.assertEqual(refusal.event.destination, Destination('github-issue', REPOSITORY))
+
+    def test_the_controls_still_refuse(self):
+        for name, (path, value) in self.CONTROLS.items():
+            with self.subTest(control=name):
+                self.assertEqual(self.assert_refused(placed(path, value)).event.owner, OWNER)
+
+    def test_every_position_refuses_an_array_or_an_object(self):
+        # Example is not limit: every node of the reference, not only the seven of the review.
+        # No node of the reference takes a container of the other kind, so each one is refused.
+        for path in positions(reference()):
+            for value in ([], {}):
+                with self.subTest(path=path, value=type(value).__name__):
+                    recorder = Recorder()
+                    with self.assertRaises(ContractRefused) as caught:
+                        read_health(placed(path, value), Environment.DEV, recorder)
+                    self.assertEqual((recorder.calls, caught.exception.event.signal), (0, 'SM-02'))
+
+    def test_any_scalar_anywhere_loads_or_is_refused_never_raises_otherwise(self):
+        for path in positions(reference()):
+            for value in (0, 7, True, False, None, 1.5, '', 'x'):
+                with self.subTest(path=path, value=value):
+                    body = placed(path, value)
+                    try:
+                        load_contract(body)
+                    except ContractRefused as refusal:
+                        self.assertEqual(refusal.event.signal, 'SM-02')
+
+    def test_the_reference_still_loads(self):
+        self.assertEqual(load_contract(contract_bytes()).sha256, hashlib.sha256(contract_bytes()).hexdigest())
+
+
 class EventIdTests(unittest.TestCase):
     """R-4: the same signal, subject and date give the same id; another date gives another."""
 
