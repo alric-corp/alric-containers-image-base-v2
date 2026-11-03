@@ -1,0 +1,701 @@
+"""T-01 to T-09 of CL-13 §10.6: the boto3 ECR driver, offline, with the aws extra installed.
+
+Isolation (§10.7), in every test: every inherited ``AWS_*`` and ``BOTO_*`` variable is
+removed; ``AWS_CONFIG_FILE``, ``AWS_SHARED_CREDENTIALS_FILE`` and ``BOTO_CONFIG`` name paths
+that do not exist; ``AWS_EC2_METADATA_DISABLED=true``; sessions carry the example keys of
+the AWS documentation, so the credential chain is never consulted (its resolver is also
+replaced by one that fails); ``botocore.endpoint.Endpoint._send`` is replaced by a function
+that fails, so a request no test handler answers never reaches a socket. No profile is used.
+
+Two response techniques (§10.6): ``Stubber`` answers on ``before-call`` (requests, valid
+answers, absent fields, errors); a ``before-send`` handler answers or raises inside the
+attempt loop (send counts, malformed bodies, transport failures). Failures earlier than the
+send come from a test handler on ``before-sign``. A green run proves the driver against
+botocore 1.43.114 offline; it proves nothing about the hosted service (KI-10).
+"""
+import hashlib
+import io
+import json
+import os
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import boto3
+import botocore.awsrequest
+import botocore.config
+import botocore.endpoint
+import botocore.exceptions
+from botocore.stub import Stubber
+import urllib3
+import urllib3.exceptions
+
+from distroless_factory.adapters.ecr_registry import (
+    ACCEPTED_MEDIA_TYPES, DescribedImage, DescribedRepository, EcrImageRegistry, FetchedManifest, FetchFailure,
+    ImageDescription, ManifestFetch, PutImageEcho, RegistryDestination, RepositoryCheck, RepositoryDescription,
+    image_base_repositories,
+)
+from distroless_factory.adapters.s3_receipts import ResponseLost, StorageError
+from distroless_factory.drivers import ecr, s3
+from distroless_factory.lifecycle.model import Environment, StableObservation
+from distroless_factory.lifecycle.ports import Indeterminate
+from tests.unit.adapters.ecr_model_transport import candidate
+
+# The example keys and accounts of the AWS documentation; never a real credential or account.
+ACCESS_KEY = 'AKIAIOSFODNN7EXAMPLE'
+SECRET_KEY = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
+ACCOUNT = '111122223333'
+REGION = 'us-east-1'
+OTHER_REGION = 'sa-east-1'
+REPO = 'image-base-go1-26'
+ENDPOINT = 'https://api.ecr.us-east-1.amazonaws.com'
+OCI_INDEX = 'application/vnd.oci.image.index.v1+json'
+DIGEST = 'sha256:' + 'a' * 64
+OTHER_DIGEST = 'sha256:' + 'b' * 64
+MISSING = os.path.join(os.sep, 'nonexistent-cl13-offline')
+JSON_HEADERS = {'Content-Type': 'application/x-amz-json-1.1'}
+# Pretty-printed, with a trailing newline and a non-ASCII character: any transformation shows.
+MANIFEST = json.dumps({'schemaVersion': 2, 'mediaType': OCI_INDEX, 'manifests': [],
+                       'annotations': {'note': 'promoção'}}, indent=2, ensure_ascii=False) + '\n'
+
+# (transport method, its arguments, the boto3 method, the ECR operation)
+OPERATIONS = (
+    ('describe_tag', (ACCOUNT, REPO, 'stable'), 'describe_images', 'DescribeImages'),
+    ('get_manifest', (ACCOUNT, REPO, DIGEST, ACCEPTED_MEDIA_TYPES), 'batch_get_image', 'BatchGetImage'),
+    ('put_image', (ACCOUNT, REPO, MANIFEST, OCI_INDEX, 'stable', DIGEST), 'put_image', 'PutImage'),
+    ('describe_repository', (ACCOUNT, REPO), 'describe_repositories', 'DescribeRepositories'),
+)
+
+
+class NetworkAttempt(AssertionError):
+    """A test reached the network layer below botocore."""
+
+
+def _no_network(*args, **kwargs):
+    raise NetworkAttempt('a test reached botocore.endpoint.Endpoint._send')
+
+
+def _no_resolver(*args, **kwargs):
+    raise AssertionError('a test consulted the credential chain')
+
+
+def canned(status, body=b'', headers=None):
+    """An AWSResponse over an in-memory urllib3 response; the parser runs for real."""
+    raw = urllib3.response.HTTPResponse(body=io.BytesIO(body), headers=dict(headers or {}), status=status,
+                                        preload_content=False)
+    return botocore.awsrequest.AWSResponse(ENDPOINT + '/', status, dict(headers or {}), raw)
+
+
+def error_body(code, message='synthetic test message'):
+    return json.dumps({'__type': code, 'message': message}).encode()
+
+
+class Responder:
+    """A before-send handler registered after the driver's marker: answers or raises, and counts sends."""
+
+    def __init__(self, client, *script):
+        self.sent = 0
+        self.requests = []
+        self._script = list(script)
+        client.meta.events.register('before-send.ecr', self)
+
+    def __call__(self, request, **kwargs):
+        self.sent += 1
+        self.requests.append(request)
+        item = self._script.pop(0) if self._script else canned(200, b'{}', JSON_HEADERS)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+def before_sign_raises(client, error):
+    def handler(**kwargs):
+        raise error
+    client.meta.events.register('before-sign.ecr', handler)
+
+
+class EcrOfflineCase(unittest.TestCase):
+    """The isolation of CL-13 §10.7, applied before any session or client exists."""
+
+    def setUp(self):
+        environment = mock.patch.dict(os.environ, clear=False)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in [key for key in os.environ if key.startswith(('AWS_', 'BOTO_'))]:
+            del os.environ[name]
+        self.assertFalse(os.path.exists(MISSING))
+        os.environ['AWS_CONFIG_FILE'] = os.path.join(MISSING, 'config')
+        os.environ['AWS_SHARED_CREDENTIALS_FILE'] = os.path.join(MISSING, 'credentials')
+        os.environ['BOTO_CONFIG'] = os.path.join(MISSING, 'boto')
+        os.environ['AWS_EC2_METADATA_DISABLED'] = 'true'
+        for patcher in (mock.patch.object(botocore.endpoint.Endpoint, '_send', _no_network),
+                        mock.patch('botocore.credentials.create_credential_resolver', _no_resolver)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def session(self):
+        return boto3.session.Session(aws_access_key_id=ACCESS_KEY, aws_secret_access_key=SECRET_KEY,
+                                     region_name=REGION)
+
+    def client(self, region=REGION):
+        return ecr.new_ecr_client(self.session(), region)
+
+    def transport(self, client=None, region=REGION):
+        return ecr.Boto3EcrTransport(client if client is not None else self.client(region), region=region)
+
+
+class IsolationTests(EcrOfflineCase):
+    def test_10_7_environment_credentials_and_network_are_isolated(self):
+        self.assertEqual(sorted(key for key in os.environ if key.startswith(('AWS_', 'BOTO_'))),
+                         ['AWS_CONFIG_FILE', 'AWS_EC2_METADATA_DISABLED', 'AWS_SHARED_CREDENTIALS_FILE', 'BOTO_CONFIG'])
+        for name in ('AWS_CONFIG_FILE', 'AWS_SHARED_CREDENTIALS_FILE', 'BOTO_CONFIG'):
+            self.assertFalse(os.path.exists(os.environ[name]))
+        self.assertEqual(self.session().get_credentials().method, 'explicit')
+        transport = self.transport()
+        with self.assertRaises(NetworkAttempt):  # an unanswered request stops at the ban, untranslated
+            transport.describe_tag(ACCOUNT, REPO, 'stable')
+
+
+# --------------------------------------------------------------------------------------
+# T-01 construction; T-09 factories
+# --------------------------------------------------------------------------------------
+
+class ConstructionTests(EcrOfflineCase):
+    def raw_client(self, region=REGION, **options):
+        return self.session().client('ecr', region_name=region, **options)
+
+    def test_t01_construction_refuses_every_client_the_contract_forbids(self):
+        retries = dict(ecr.RETRIES)
+        cases = {
+            'another service': lambda: self.session().client('sts', region_name=REGION,
+                                                             config=ecr.client_config(REGION)),
+            'another region': lambda: self.client(OTHER_REGION),
+            'no Config (legacy mode)': lambda: self.raw_client(),
+            'mode only': lambda: self.raw_client(config=botocore.config.Config(retries={'mode': 'standard'})),
+            'two attempts': lambda: self.raw_client(config=botocore.config.Config(
+                retries={'total_max_attempts': 2, 'mode': 'standard'})),
+            'adaptive mode': lambda: self.raw_client(config=botocore.config.Config(
+                retries={'total_max_attempts': 1, 'mode': 'adaptive'})),
+            'legacy mode': lambda: self.raw_client(config=botocore.config.Config(
+                retries={'total_max_attempts': 1, 'mode': 'legacy'})),
+            'explicit endpoint': lambda: self.raw_client(endpoint_url='https://elsewhere.example',
+                                                         config=ecr.client_config(REGION)),
+            'endpoint with a trailing slash': lambda: self.raw_client(endpoint_url=ENDPOINT + '/',
+                                                                      config=ecr.client_config(REGION)),
+            'FIPS endpoint': lambda: self.raw_client(config=botocore.config.Config(
+                retries=retries, use_fips_endpoint=True)),
+            'dual-stack endpoint': lambda: self.raw_client(config=botocore.config.Config(
+                retries=retries, use_dualstack_endpoint=True)),
+        }
+        for label, build in cases.items():
+            with self.subTest(client=label):
+                client = build()
+                with mock.patch.object(client.meta.events, 'register_first') as register:
+                    with self.assertRaises(ValueError):
+                        ecr.Boto3EcrTransport(client, region=REGION)
+                register.assert_not_called()  # a rejected construction leaves no marker on the client
+
+    def test_t01_effective_retries_and_endpoint_include_the_environment(self):
+        with self.subTest(case='mode only with AWS_MAX_ATTEMPTS=9'):
+            os.environ['AWS_MAX_ATTEMPTS'] = '9'
+            client = self.raw_client(config=botocore.config.Config(retries={'mode': 'standard'}))
+            self.assertEqual(client.meta.config.retries, {'mode': 'standard', 'total_max_attempts': 9})
+            with self.assertRaises(ValueError):
+                ecr.Boto3EcrTransport(client, region=REGION)
+            del os.environ['AWS_MAX_ATTEMPTS']
+        with self.subTest(case='AWS_ENDPOINT_URL_ECR without ignore_configured_endpoint_urls'):
+            os.environ['AWS_ENDPOINT_URL_ECR'] = 'https://elsewhere.example'
+            client = self.raw_client(config=botocore.config.Config(retries=dict(ecr.RETRIES)))
+            self.assertEqual(client.meta.endpoint_url, 'https://elsewhere.example')
+            self.assertEqual(client.meta.region_name, REGION)  # the region alone would not show it (PB-06)
+            with self.assertRaises(ValueError) as caught:
+                ecr.Boto3EcrTransport(client, region=REGION)
+            self.assertIn(f'endpoint_url must be {ENDPOINT}', str(caught.exception))
+
+    def test_t01_accepts_the_3_4_client_whatever_the_environment_overrides(self):
+        os.environ.update(AWS_ENDPOINT_URL_ECR='https://elsewhere.example', AWS_ENDPOINT_URL='https://other.example',
+                          AWS_MAX_ATTEMPTS='9', AWS_RETRY_MODE='legacy')
+        client = self.client()
+        transport = ecr.Boto3EcrTransport(client, region=REGION)
+        self.assertEqual((transport.region, client.meta.endpoint_url, client.meta.config.retries),
+                         (REGION, ENDPOINT, {'total_max_attempts': 1, 'mode': 'standard'}))
+
+    def test_t01_region_must_match_the_single_pattern(self):
+        client = self.client()
+        for region in ('US-EAST-1', 'us-east-1\n', 'useast1', 'us-east-10', 'u-east-1', '', None, 5):
+            with self.subTest(region=region):
+                with self.assertRaises(ValueError):
+                    ecr.Boto3EcrTransport(client, region=region)
+
+    def test_t01_construction_names_every_violated_rule_at_once(self):
+        with self.assertRaises(ValueError) as caught:
+            ecr.Boto3EcrTransport(self.raw_client(OTHER_REGION), region=REGION)
+        text = str(caught.exception)
+        for fragment in ('client region', 'effective retries', 'endpoint_url must be'):
+            self.assertIn(fragment, text)
+
+    def test_t09_client_config_is_exactly_the_contracted_one(self):
+        config = ecr.client_config(REGION)
+        self.assertEqual(config.retries, {'total_max_attempts': 1, 'mode': 'standard'})
+        self.assertEqual((config.connect_timeout, config.read_timeout), (10, 30))
+        self.assertIs(config.ignore_configured_endpoint_urls, True)
+        self.assertIs(config.use_fips_endpoint, False)
+        self.assertIs(config.use_dualstack_endpoint, False)
+        self.assertIsNone(config.region_name)  # the region reaches the client only by region_name
+        self.assertIsNot(ecr.client_config(REGION).retries, config.retries)
+        for region in ('US-EAST-1', 'us-east-1\n', 'us-east-10', None, 5):
+            with self.subTest(region=region):
+                with self.assertRaises(ValueError):
+                    ecr.client_config(region)
+
+    def test_t09_new_ecr_client_uses_only_the_injected_session_and_sends_nothing(self):
+        session = self.session()
+        with mock.patch.object(session, 'client', wraps=session.client) as spy, \
+                mock.patch('boto3._get_default_session', side_effect=AssertionError('default session used')), \
+                mock.patch.object(botocore.endpoint.Endpoint, 'make_request',
+                                  side_effect=AssertionError('an operation was sent')):
+            client = ecr.new_ecr_client(session, REGION)
+        spy.assert_called_once()
+        (service,), options = spy.call_args
+        self.assertEqual((service, options['region_name']), ('ecr', REGION))
+        self.assertEqual(options['config'].retries, ecr.RETRIES)
+        self.assertEqual(set(options), {'region_name', 'config'})
+        self.assertEqual(client.meta.endpoint_url, ENDPOINT)
+        with self.assertRaises(TypeError):
+            ecr.new_ecr_client(object(), REGION)
+        with mock.patch.object(session, 'client') as never:
+            with self.assertRaises(ValueError):
+                ecr.new_ecr_client(session, 'not-a-region')
+        never.assert_not_called()
+
+
+# --------------------------------------------------------------------------------------
+# T-02 requests and conversion; T-03 ClientError; T-08 the manifest text
+# --------------------------------------------------------------------------------------
+
+class StubbedTests(EcrOfflineCase):
+    def setUp(self):
+        super().setUp()
+        self.client_ = self.client()
+        self.driver = self.transport(self.client_)
+        self.stub = Stubber(self.client_)
+        self.stub.activate()
+        self.addCleanup(self.stub.deactivate)
+
+    def test_t02_describe_tag_exact_request_and_field_by_field_copy(self):
+        detail = {'registryId': ACCOUNT, 'repositoryName': REPO, 'imageDigest': DIGEST,
+                  'imageTags': ['r100', 'stable'], 'imageStatus': 'ACTIVE', 'imageManifestMediaType': OCI_INDEX}
+        expected = {'registryId': ACCOUNT, 'repositoryName': REPO, 'imageIds': [{'imageTag': 'stable'}]}
+        self.stub.add_response('describe_images', {'imageDetails': [detail, {}], 'nextToken': 'n'}, expected)
+        self.stub.add_response('describe_images', {}, expected)
+        self.assertEqual(self.driver.describe_tag(ACCOUNT, REPO, 'stable'), ImageDescription(
+            (DescribedImage(ACCOUNT, REPO, DIGEST, ('r100', 'stable'), 'ACTIVE'),
+             DescribedImage(None, None, None, None, None)), 'n'))
+        self.assertEqual(self.driver.describe_tag(ACCOUNT, REPO, 'stable'), ImageDescription(None, None))
+        self.stub.assert_no_pending_responses()
+
+    def test_t02_get_manifest_exact_request_and_field_by_field_copy(self):
+        expected = {'registryId': ACCOUNT, 'repositoryName': REPO, 'imageIds': [{'imageDigest': DIGEST}],
+                    'acceptedMediaTypes': list(ACCEPTED_MEDIA_TYPES)}
+        self.stub.add_response('batch_get_image', {
+            'images': [{'registryId': ACCOUNT, 'repositoryName': REPO, 'imageId': {'imageDigest': DIGEST},
+                        'imageManifestMediaType': OCI_INDEX, 'imageManifest': MANIFEST}, {}],
+            'failures': [{'imageId': {'imageDigest': OTHER_DIGEST, 'imageTag': 't'}, 'failureCode': 'ImageNotFound',
+                          'failureReason': 'reason'}]}, expected)
+        self.stub.add_response('batch_get_image', {}, expected)
+        self.assertEqual(self.driver.get_manifest(ACCOUNT, REPO, DIGEST, ACCEPTED_MEDIA_TYPES), ManifestFetch(
+            (FetchedManifest(ACCOUNT, REPO, DIGEST, OCI_INDEX, MANIFEST), FetchedManifest(None, None, None, None, None)),
+            (FetchFailure(OTHER_DIGEST, 't', 'ImageNotFound', 'reason'),)))
+        self.assertEqual(self.driver.get_manifest(ACCOUNT, REPO, DIGEST, ACCEPTED_MEDIA_TYPES), ManifestFetch(None, None))
+
+    def test_t02_t08_put_image_sends_the_text_unchanged_and_copies_the_echo(self):
+        expected = {'registryId': ACCOUNT, 'repositoryName': REPO, 'imageManifest': MANIFEST,
+                    'imageManifestMediaType': OCI_INDEX, 'imageTag': 'stable', 'imageDigest': DIGEST}
+        self.stub.add_response('put_image', {'image': {
+            'registryId': ACCOUNT, 'repositoryName': REPO, 'imageId': {'imageDigest': DIGEST, 'imageTag': 'stable'},
+            'imageManifest': MANIFEST, 'imageManifestMediaType': OCI_INDEX}}, expected)
+        self.stub.add_response('put_image', {}, expected)
+        self.stub.add_response('put_image', {'image': {}}, expected)
+        self.assertEqual(self.driver.put_image(ACCOUNT, REPO, MANIFEST, OCI_INDEX, 'stable', DIGEST),
+                         PutImageEcho(ACCOUNT, REPO, DIGEST, 'stable'))
+        self.assertEqual(self.driver.put_image(ACCOUNT, REPO, MANIFEST, OCI_INDEX, 'stable', DIGEST),
+                         PutImageEcho(None, None, None, None))
+        self.assertEqual(self.driver.put_image(ACCOUNT, REPO, MANIFEST, OCI_INDEX, 'stable', DIGEST),
+                         PutImageEcho(None, None, None, None))
+
+    def test_t02_describe_repository_exact_request_and_exclusion_pairs(self):
+        expected = {'registryId': ACCOUNT, 'repositoryNames': [REPO]}
+        arn = f'arn:aws:ecr:{REGION}:{ACCOUNT}:repository/{REPO}'
+        self.stub.add_response('describe_repositories', {'repositories': [{
+            'registryId': ACCOUNT, 'repositoryName': REPO, 'repositoryArn': arn,
+            'repositoryUri': f'{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com/{REPO}',
+            'imageTagMutability': 'IMMUTABLE_WITH_EXCLUSION',
+            'imageTagMutabilityExclusionFilters': [{'filterType': 'WILDCARD', 'filter': 'stable'}]}],
+            'nextToken': 'n'}, expected)
+        self.stub.add_response('describe_repositories', {}, expected)
+        self.assertEqual(self.driver.describe_repository(ACCOUNT, REPO), RepositoryDescription(
+            (DescribedRepository(ACCOUNT, REPO, arn, 'IMMUTABLE_WITH_EXCLUSION', (('WILDCARD', 'stable'),)),), 'n'))
+        self.assertEqual(self.driver.describe_repository(ACCOUNT, REPO), RepositoryDescription(None, None))
+
+    def test_t03_client_errors_become_storage_errors_with_the_cause(self):
+        rows = [('describe_tag', 'describe_images', 'ImageNotFoundException', 400),
+                ('describe_tag', 'describe_images', 'RepositoryNotFoundException', 400),
+                ('describe_tag', 'describe_images', 'ThrottlingException', 400),
+                ('describe_tag', 'describe_images', 'AccessDeniedException', 403),
+                ('describe_tag', 'describe_images', 'ExpiredTokenException', 403),
+                ('describe_tag', 'describe_images', 'ServerException', 500),
+                ('get_manifest', 'batch_get_image', 'LimitExceededException', 400),
+                ('get_manifest', 'batch_get_image', 'InvalidParameterException', 400),
+                ('put_image', 'put_image', 'ImageAlreadyExistsException', 400),
+                ('put_image', 'put_image', 'ImageTagAlreadyExistsException', 400),
+                ('put_image', 'put_image', 'ImageDigestDoesNotMatchException', 400),
+                ('put_image', 'put_image', 'LayersNotFoundException', 400),
+                ('put_image', 'put_image', 'ReferencedImagesNotFoundException', 400),
+                ('put_image', 'put_image', 'KmsException', 400),
+                ('put_image', 'put_image', 'LimitExceededException', 400),
+                ('describe_repository', 'describe_repositories', 'RepositoryNotFoundException', 400)]
+        arguments = {name: args for name, args, _, _ in OPERATIONS}
+        for method, client_method, code, status in rows:
+            with self.subTest(method=method, code=code):
+                fields = {'kmsError': 'KMS key disabled'} if code == 'KmsException' else None
+                self.stub.add_client_error(client_method, service_error_code=code, service_message='diagnostic',
+                                           http_status_code=status, modeled_fields=fields)
+                with self.assertRaises(StorageError) as caught:
+                    getattr(self.driver, method)(*arguments[method])
+                error = caught.exception
+                self.assertEqual((error.status, error.code, error.message), (status, code, 'diagnostic'))
+                self.assertIsInstance(error.__cause__, botocore.exceptions.ClientError)
+
+
+# --------------------------------------------------------------------------------------
+# T-04 one send; T-05 malformed bodies; T-06 propagation; T-09 urllib3
+# --------------------------------------------------------------------------------------
+
+class WireTests(EcrOfflineCase):
+    def call(self, transport, method):
+        arguments = {name: args for name, args, _, _ in OPERATIONS}[method]
+        return getattr(transport, method)(*arguments)
+
+    def test_t04_one_send_per_call_in_every_failure_even_with_legacy_and_nine_attempts(self):
+        os.environ.update(AWS_MAX_ATTEMPTS='9', AWS_RETRY_MODE='legacy')
+        failures = (
+            ('ThrottlingException 400', canned(400, error_body('ThrottlingException'), JSON_HEADERS), StorageError),
+            ('ServerException 500', canned(500, error_body('ServerException'), JSON_HEADERS), StorageError),
+            ('ServiceUnavailable 503', canned(503, error_body('ServiceUnavailable'), JSON_HEADERS), StorageError),
+            ('502 with an HTML body', canned(502, b'<html>Bad Gateway</html>', {'Content-Type': 'text/html'}),
+             StorageError),
+            ('ReadTimeoutError', botocore.exceptions.ReadTimeoutError(endpoint_url=ENDPOINT), ResponseLost),
+            ('ConnectTimeoutError', botocore.exceptions.ConnectTimeoutError(endpoint_url=ENDPOINT), ResponseLost),
+            ('EndpointConnectionError', botocore.exceptions.EndpointConnectionError(endpoint_url=ENDPOINT),
+             ResponseLost),
+            ('ConnectionClosedError', botocore.exceptions.ConnectionClosedError(endpoint_url=ENDPOINT), ResponseLost),
+        )
+        for method, _, _, operation in OPERATIONS:
+            for label, outcome, expected in failures:
+                with self.subTest(method=method, failure=label):
+                    client = self.client()
+                    self.assertEqual(client.meta.config.retries, ecr.RETRIES)
+                    transport = self.transport(client)
+                    responder = Responder(client, outcome)
+                    with self.assertRaises(expected) as caught:
+                        self.call(transport, method)
+                    self.assertEqual(responder.sent, 1)
+                    error = caught.exception
+                    if expected is StorageError:
+                        self.assertEqual(error.status, outcome.status_code)
+                        self.assertIsInstance(error.__cause__, botocore.exceptions.ClientError)
+                        if label.startswith('502'):
+                            self.assertEqual(error.code, '502')  # a numeric code from a non-JSON body (BC-03)
+                    else:
+                        self.assertIs(error.__cause__, outcome)
+                        self.assertTrue(str(error).startswith(f'{operation}: {type(outcome).__name__}'))
+
+    # botocore 1.43.114 raises these native types on these 200 bodies (offline probe
+    # sonda_parser_por_operacao, PB-03): structure as text, number where a list goes, invalid date.
+    MALFORMED = {
+        'describe_tag': ((b'{"imageDetails": ["abc"]}', AttributeError), (b'{"imageDetails": 5}', TypeError),
+                         (b'{"imageDetails": [{"imagePushedAt": "not a date"}]}', ValueError)),
+        'get_manifest': ((b'{"images": ["abc"]}', AttributeError), (b'{"images": 5}', TypeError),
+                         (b'{"failures": ["abc"]}', AttributeError), (b'{"failures": 5}', TypeError),
+                         (b'{"images": [{"imageId": "abc"}]}', AttributeError)),
+        'put_image': ((b'{"image": "abc"}', AttributeError), (b'{"image": 5}', AttributeError),
+                      (b'{"image": {"imageId": "abc"}}', AttributeError)),
+        'describe_repository': ((b'{"repositories": ["abc"]}', AttributeError), (b'{"repositories": 5}', TypeError),
+                                (b'{"repositories": [{"createdAt": "not a date"}]}', ValueError),
+                                (b'{"repositories": [{"imageTagMutabilityExclusionFilters": ["x"]}]}',
+                                 AttributeError)),
+    }
+
+    def test_t05_unparseable_success_body_after_the_parse_marker_is_response_lost(self):
+        for method, _, _, operation in OPERATIONS:
+            for body, cause in self.MALFORMED[method]:
+                with self.subTest(method=method, body=body):
+                    client = self.client()
+                    transport = self.transport(client)
+                    responder = Responder(client, canned(200, body, JSON_HEADERS))
+                    with self.assertRaises(ResponseLost) as caught:
+                        self.call(transport, method)
+                    self.assertEqual(str(caught.exception), f'{operation}: the answer could not be parsed')
+                    self.assertIs(type(caught.exception.__cause__), cause)
+                    self.assertEqual(responder.sent, 1)
+
+    def test_t05_the_three_parser_failures_of_pb_03_on_describe_images(self):
+        for body, cause in ((b'{"imageDetails": ["abc"]}', AttributeError), (b'{"imageDetails": 5}', TypeError),
+                            (b'{"imageDetails": [{"imagePushedAt": "not a date"}]}', ValueError)):
+            with self.subTest(cause=cause.__name__):
+                client = self.client()
+                transport = self.transport(client)
+                responder = Responder(client, canned(200, body, JSON_HEADERS))
+                with self.assertRaises(ResponseLost) as caught:
+                    transport.describe_tag(ACCOUNT, REPO, 'stable')
+                self.assertIsInstance(caught.exception.__cause__, cause)
+                self.assertEqual(responder.sent, 1)
+
+    def test_t05_the_same_exceptions_before_the_markers_propagate_as_defects(self):
+        for error in (TypeError('before send'), AttributeError('before send'), ValueError('before send')):
+            with self.subTest(where='before-sign', error=type(error).__name__):
+                client = self.client()
+                transport = self.transport(client)
+                responder = Responder(client)
+                before_sign_raises(client, error)
+                with self.assertRaises(type(error)) as caught:
+                    transport.describe_tag(ACCOUNT, REPO, 'stable')
+                self.assertIs(caught.exception, error)
+                self.assertEqual(responder.sent, 0)
+            with self.subTest(where='after send, before parse', error=type(error).__name__):
+                client = self.client()
+                transport = self.transport(client)
+                Responder(client, error)  # raised in the attempt loop: sent, never parsed
+                with self.assertRaises(type(error)) as caught:
+                    transport.put_image(ACCOUNT, REPO, MANIFEST, OCI_INDEX, 'stable', DIGEST)
+                self.assertIs(caught.exception, error)
+
+    def test_t05_markers_belong_to_one_call(self):
+        client = self.client()
+        transport = self.transport(client)
+        Responder(client, canned(200, b'{"imageDetails": 5}', JSON_HEADERS),
+                  botocore.exceptions.ReadTimeoutError(endpoint_url=ENDPOINT))
+        with self.assertRaises(ResponseLost):  # parse marker set by this call
+            transport.describe_tag(ACCOUNT, REPO, 'stable')
+        with self.assertRaises(ResponseLost):  # send marker set by this call
+            transport.describe_tag(ACCOUNT, REPO, 'stable')
+        error = TypeError('after two marked calls')
+        before_sign_raises(client, error)
+        for _ in range(2):  # neither marker survives into the next calls
+            with self.assertRaises(TypeError):
+                transport.describe_tag(ACCOUNT, REPO, 'stable')
+        timeout = botocore.exceptions.ConnectTimeoutError(endpoint_url=ENDPOINT)
+        other = self.client()
+        other_transport = self.transport(other)
+        before_sign_raises(other, timeout)
+        with self.assertRaises(botocore.exceptions.ConnectTimeoutError):  # never sent: not ResponseLost
+            other_transport.describe_tag(ACCOUNT, REPO, 'stable')
+
+    def test_t06_credential_and_parameter_validation_errors_propagate_without_a_send(self):
+        client = self.client()
+        transport = self.transport(client)
+        responder = Responder(client)
+        with self.assertRaises(botocore.exceptions.ParamValidationError):
+            transport.put_image(ACCOUNT, REPO, MANIFEST.encode(), OCI_INDEX, 'stable', DIGEST)
+        for error in (botocore.exceptions.NoCredentialsError(), botocore.exceptions.PartialCredentialsError(
+                provider='test', cred_var='secret'), botocore.exceptions.NoRegionError()):
+            with self.subTest(error=type(error).__name__):
+                client = self.client()
+                transport = self.transport(client)
+                responder = Responder(client)
+                before_sign_raises(client, error)
+                with self.assertRaises(type(error)) as caught:
+                    transport.describe_tag(ACCOUNT, REPO, 'stable')
+                self.assertIs(caught.exception, error)
+                self.assertEqual(responder.sent, 0)
+
+    def test_t08_the_wire_body_carries_the_same_text(self):
+        client = self.client()
+        transport = self.transport(client)
+        responder = Responder(client)
+        transport.put_image(ACCOUNT, REPO, MANIFEST, OCI_INDEX, 'stable', DIGEST)
+        body = responder.requests[0].body
+        body = body if isinstance(body, bytes) else body.encode()
+        self.assertTrue(body.isascii())  # botocore escapes non-ASCII (ensure_ascii), PI-02
+        sent = json.loads(body)
+        self.assertEqual(sent['imageManifest'], MANIFEST)
+        self.assertEqual({key: sent[key] for key in sent if key != 'imageManifest'}, {
+            'registryId': ACCOUNT, 'repositoryName': REPO, 'imageManifestMediaType': OCI_INDEX,
+            'imageTag': 'stable', 'imageDigest': DIGEST})
+
+    def test_t09_urllib3_errors_after_the_send_are_response_lost_and_before_it_propagate(self):
+        after = urllib3.exceptions.ProtocolError('connection reset after the send')
+        client = self.client()
+        transport = self.transport(client)
+        Responder(client, after)
+        with self.assertRaises(ResponseLost) as caught:
+            transport.put_image(ACCOUNT, REPO, MANIFEST, OCI_INDEX, 'stable', DIGEST)
+        self.assertIs(caught.exception.__cause__, after)
+        before = urllib3.exceptions.ProtocolError('before the send')
+        client = self.client()
+        transport = self.transport(client)
+        responder = Responder(client)
+        before_sign_raises(client, before)
+        with self.assertRaises(urllib3.exceptions.ProtocolError) as caught:
+            transport.put_image(ACCOUNT, REPO, MANIFEST, OCI_INDEX, 'stable', DIGEST)
+        self.assertIs(caught.exception, before)
+        self.assertEqual(responder.sent, 0)
+
+    def test_requests_carry_no_paging_or_filter_parameter(self):
+        forbidden = {'maxResults', 'nextToken', 'filter'}
+        for method, _, _, operation in OPERATIONS:
+            with self.subTest(method=method):
+                client = self.client()
+                transport = self.transport(client)
+                responder = Responder(client)
+                self.call(transport, method)
+                sent = json.loads(responder.requests[0].body)
+                self.assertFalse(forbidden & set(sent))
+                self.assertEqual(sent['registryId'], ACCOUNT)
+                target = responder.requests[0].headers['X-Amz-Target']
+                target = target.decode() if isinstance(target, bytes) else target
+                self.assertTrue(target.endswith('.' + operation), target)
+
+
+# --------------------------------------------------------------------------------------
+# T-07 illegible ClientError on a minimal client object
+# --------------------------------------------------------------------------------------
+
+class MinimalClient:
+    """Just enough client for the driver: declared configuration, an event system, raising methods."""
+
+    def __init__(self, error):
+        self.meta = SimpleNamespace(
+            service_model=SimpleNamespace(service_name='ecr'), region_name=REGION,
+            config=SimpleNamespace(retries=dict(ecr.RETRIES)), endpoint_url=ENDPOINT,
+            events=SimpleNamespace(register_first=lambda *args, **kwargs: None))
+        self.error = error
+
+    def _raise(self, **params):
+        raise self.error
+
+    describe_images = batch_get_image = put_image = describe_repositories = _raise
+
+
+def client_error(operation='DescribeImages', *, status=400, code='X', message='m', metadata=True, error=True):
+    response = {}
+    if metadata is True:
+        response['ResponseMetadata'] = {'HTTPStatusCode': status}
+    elif metadata is not None:
+        response['ResponseMetadata'] = metadata
+    if error is True:
+        response['Error'] = {'Code': code, **({} if message is None else {'Message': message})}
+    elif error is not None:
+        response['Error'] = error
+    return botocore.exceptions.ClientError(response, operation)
+
+
+class IllegibleClientErrorTests(unittest.TestCase):
+    def outcome(self, error, method='describe_tag'):
+        transport = ecr.Boto3EcrTransport(MinimalClient(error), region=REGION)
+        arguments = {name: args for name, args, _, _ in OPERATIONS}[method]
+        return getattr(transport, method)(*arguments)
+
+    def test_t07_legible_values_are_transported_as_they_are(self):
+        for label, error, expected in (
+                ('message absent', client_error(message=None), (400, 'X', '')),
+                ('status 0 and empty code', client_error(status=0, code=''), (0, '', 'm')),
+                ('a status without a row', client_error(status=302, code=''), (302, '', 'm'))):
+            with self.subTest(case=label):
+                with self.assertRaises(StorageError) as caught:
+                    self.outcome(error)
+                self.assertEqual((caught.exception.status, caught.exception.code, caught.exception.message), expected)
+                self.assertIs(caught.exception.__cause__, error)
+
+    def test_t07_illegible_structures_are_the_shared_transport_defect(self):
+        self.assertIs(ecr.TransportDefect, s3.TransportDefect)
+        def mutated(key, value):
+            # botocore's constructor reads both dictionaries, so the illegible value is set afterwards.
+            error = client_error()
+            if key is None:
+                error.response = value
+            else:
+                error.response[key] = value
+            return error
+        cases = {
+            'status is bool': client_error(status=True), 'status is text': client_error(status='400'),
+            'status absent': client_error(metadata={}), 'metadata not a dict': mutated('ResponseMetadata', 'x'),
+            'metadata absent': client_error(metadata=None), 'error absent': client_error(error=None),
+            'error not a dict': mutated('Error', 'x'), 'code not text': client_error(code=5),
+            'code None': client_error(code=None),
+            'message None': botocore.exceptions.ClientError(
+                {'ResponseMetadata': {'HTTPStatusCode': 400}, 'Error': {'Code': 'X', 'Message': None}}, 'DescribeImages'),
+            'message not text': botocore.exceptions.ClientError(
+                {'ResponseMetadata': {'HTTPStatusCode': 400}, 'Error': {'Code': 'X', 'Message': 5}}, 'DescribeImages'),
+            'response not a dict': mutated(None, 'not a dict'),
+        }
+        for label, error in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(s3.TransportDefect) as caught:
+                    self.outcome(error)
+                self.assertIs(caught.exception.__cause__, error)
+
+    def test_t07_a_client_error_of_another_operation_propagates_untranslated(self):
+        for method, _, _, operation in OPERATIONS:
+            other = 'PutImage' if operation != 'PutImage' else 'DescribeImages'
+            error = client_error(other)
+            with self.subTest(method=method):
+                with self.assertRaises(botocore.exceptions.ClientError) as caught:
+                    self.outcome(error, method)
+                self.assertIs(caught.exception, error)
+
+    def test_reentrant_call_is_a_defect(self):
+        transport = None
+
+        class Reentrant(MinimalClient):
+            def describe_images(self, **params):
+                return transport.describe_tag(ACCOUNT, REPO, 'stable')
+        transport = ecr.Boto3EcrTransport(Reentrant(None), region=REGION)
+        with self.assertRaises(s3.TransportDefect):
+            transport.describe_tag(ACCOUNT, REPO, 'stable')
+
+
+# --------------------------------------------------------------------------------------
+# The adapter over the real driver (Stubber): the two layers agree
+# --------------------------------------------------------------------------------------
+
+class AdapterOverDriverTests(EcrOfflineCase):
+    def test_read_write_and_check_through_the_driver(self):
+        client = self.client()
+        registry = EcrImageRegistry((RegistryDestination(
+            Environment.DEV, ACCOUNT, REGION, image_base_repositories(('go1-26',)), self.transport(client)),))
+        digest = 'sha256:' + hashlib.sha256(MANIFEST.encode()).hexdigest()
+        arn = f'arn:aws:ecr:{REGION}:{ACCOUNT}:repository/{REPO}'
+        with Stubber(client) as stub:
+            stub.add_client_error('describe_images', service_error_code='ImageNotFoundException',
+                                  http_status_code=400)
+            stub.add_response('batch_get_image', {'images': [{
+                'registryId': ACCOUNT, 'repositoryName': REPO, 'imageId': {'imageDigest': digest},
+                'imageManifestMediaType': OCI_INDEX, 'imageManifest': MANIFEST}], 'failures': []},
+                {'registryId': ACCOUNT, 'repositoryName': REPO, 'imageIds': [{'imageDigest': digest}],
+                 'acceptedMediaTypes': list(ACCEPTED_MEDIA_TYPES)})
+            stub.add_response('put_image', {}, {
+                'registryId': ACCOUNT, 'repositoryName': REPO, 'imageManifest': MANIFEST,
+                'imageManifestMediaType': OCI_INDEX, 'imageTag': 'stable', 'imageDigest': digest})
+            stub.add_response('describe_images', {'imageDetails': [{
+                'registryId': ACCOUNT, 'repositoryName': REPO, 'imageDigest': digest, 'imageTags': ['stable']}]},
+                {'registryId': ACCOUNT, 'repositoryName': REPO, 'imageIds': [{'imageTag': 'stable'}]})
+            stub.add_response('describe_repositories', {'repositories': [{
+                'registryId': ACCOUNT, 'repositoryName': REPO, 'repositoryArn': arn,
+                'imageTagMutability': 'IMMUTABLE_WITH_EXCLUSION',
+                'imageTagMutabilityExclusionFilters': [{'filterType': 'WILDCARD', 'filter': 'stable'}]}]},
+                {'registryId': ACCOUNT, 'repositoryNames': [REPO]})
+            stub.add_response('describe_images', {},
+                              {'registryId': ACCOUNT, 'repositoryName': REPO, 'imageIds': [{'imageTag': 'stable'}]})
+            dev = Environment.DEV
+            self.assertEqual(registry.read_stable(dev, 'go1-26'), StableObservation(dev, 'go1-26', None))
+            self.assertIsNone(registry.write_stable(dev, candidate('go1-26', digest)))
+            self.assertEqual(registry.read_stable(dev, 'go1-26').digest, digest)
+            self.assertEqual(registry.check_destination(dev, ('go1-26',)), RepositoryCheck(dev, True, ()))
+            with self.assertRaises(Indeterminate):  # an empty 200 answer is not absence (V3)
+                registry.read_stable(dev, 'go1-26')
+            stub.assert_no_pending_responses()
+
+
+if __name__ == '__main__':
+    unittest.main()
