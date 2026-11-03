@@ -790,6 +790,25 @@ class SecretTests(unittest.TestCase):
             for fragment in ('arn:', 'AKIA', 'ghp_', '://', 'planted'):
                 self.assertNotIn(fragment, text)
 
+    def test_no_free_text_is_copied_even_without_a_credential_shape(self):
+        # The withheld form of §11.1 covers only the shapes of credential_shape. The free texts of a
+        # reading never reach the report at all, so a text without those shapes is checked apart.
+        marker = 'syntheticfreetextmarker'
+        plan = edited('I-2', 'plan', lambda d: (d['error'].update(detail=marker),
+                                                d['provenance'].update(operator=marker)))
+        inspect = edited('F-2', 'inspect', lambda d: d['reconciliation']['operations'][0]['units'][0].update(
+            detail=marker))
+        promote = json.loads((FIXTURES / 'reports' / 'F-2.promote.json').read_bytes())
+        for unit in promote['execution']['units']:
+            unit['reasons'] = [marker]
+        base = observation('F-2')
+        state = base.catalog.states['python3-13'].value
+        held = replace(state, hold=replace(state.hold, detail=marker))
+        catalog = replace(base.catalog, states=dict(base.catalog.states, **{'python3-13': Read.of(held)}))
+        for observation_ in (replace(base, inspect=inspect, writes={OP: Read.of(body(promote))}, catalog=catalog),
+                             replace(observation('I-2'), plan=plan)):
+            self.assertNotIn(marker, render(classify(contract(), observation_)).decode('ascii'))
+
 
 class IdentifierDisclosureTests(unittest.TestCase):
     """§11.1 for the identifiers that reach the report (review F3 on 173df04). A workflow path, a
