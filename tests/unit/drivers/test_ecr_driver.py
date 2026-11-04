@@ -558,6 +558,180 @@ class WireTests(EcrOfflineCase):
 
 
 # --------------------------------------------------------------------------------------
+# F1 of the REVIEW_RESULT of 6527aa5: a success body that is not a JSON object
+# --------------------------------------------------------------------------------------
+# The owner's reading (a) of CL-13 §6.5 and §7.4 A (2026-11-03): such a body is an answer
+# that cannot be interpreted, in the four operations, the empty body included. botocore
+# 1.43.114 reads the first five kinds below as {} (probe sonda_corpo_nao_objeto); the
+# others it already refused with a native exception. (label, body, reason in the message)
+MEMBER = {'describe_tag': 'imageDetails', 'get_manifest': 'images', 'put_image': 'image',
+          'describe_repository': 'repositories'}
+NOT_OBJECTS = (
+    ('HTML', b'<html>upstream failure</html>', 'does not start with {'),
+    ('empty', b'', 'empty'),
+    ('only whitespace', b' \r\n\t', 'only whitespace'),
+    ('object followed by other data', b'{} upstream', 'invalid JSON'),
+    ('two objects', b'{}{}', 'invalid JSON'),
+    ('object cut inside a string', b'{"upstream": "fail', 'invalid JSON'),
+    ('UTF-8 BOM before an object', b'\xef\xbb\xbf{}', 'does not start with {'),
+    ('not UTF-8', b'\xff\xfe{}', 'not UTF-8 text'),
+    ('JSON array', b'["upstream"]', 'does not start with {'),
+    ('empty JSON array', b'[]', 'does not start with {'),
+    ('JSON string', b'"upstream failure"', 'does not start with {'),
+    ('JSON number', b'12', 'does not start with {'),
+    ('negative JSON number', b'-1.5e3', 'does not start with {'),
+    ('JSON null', b'null', 'does not start with {'),
+    ('JSON true', b'true', 'does not start with {'),
+    ('JSON false', b'false', 'does not start with {'),
+    ('array nested beyond the decoder limit', b'[' * 100_000, 'does not start with {'),
+)
+
+
+def not_objects(method):
+    """NOT_OBJECTS plus the truncated JSON of the operation's own member, as in the F1 reproduction."""
+    return NOT_OBJECTS + (('truncated JSON', ('{"%s":' % MEMBER[method]).encode(), 'invalid JSON'),)
+
+
+# A valid JSON object without echo: §6.5 keeps tolerating it, and every operation copies
+# the absent members as None (CL-13 §3.4 "Conversão da resposta").
+WITHOUT_ECHO = {
+    'describe_tag': ImageDescription(entries=None, next_token=None),
+    'get_manifest': ManifestFetch(images=None, failures=None),
+    'put_image': PutImageEcho(None, None, None, None),
+    'describe_repository': RepositoryDescription(repositories=None, next_token=None),
+}
+OBJECTS_WITHOUT_ECHO = (b'{}', b' \n{}\t', b'{"message": "upstream failure"}', b'{"unknownMember": [1, 2]}')
+# A JSON object with the echo of each operation (control) and the typed result it gives.
+WITH_ECHO = {
+    'describe_tag': ({'imageDetails': [{'registryId': ACCOUNT, 'repositoryName': REPO, 'imageDigest': DIGEST,
+                                        'imageTags': ['stable']}]},
+                     ImageDescription(entries=(DescribedImage(registry_id=ACCOUNT, repository=REPO, digest=DIGEST,
+                                                              tags=('stable',), status=None),), next_token=None)),
+    'get_manifest': ({'images': [{'registryId': ACCOUNT, 'repositoryName': REPO, 'imageId': {'imageDigest': DIGEST},
+                                  'imageManifestMediaType': OCI_INDEX, 'imageManifest': MANIFEST}], 'failures': []},
+                     ManifestFetch(images=(FetchedManifest(registry_id=ACCOUNT, repository=REPO, digest=DIGEST,
+                                                           media_type=OCI_INDEX, manifest=MANIFEST),), failures=())),
+    'put_image': ({'image': {'registryId': ACCOUNT, 'repositoryName': REPO,
+                             'imageId': {'imageDigest': DIGEST, 'imageTag': 'stable'}}},
+                  PutImageEcho(registry_id=ACCOUNT, repository=REPO, digest=DIGEST, tag='stable')),
+    'describe_repository': ({'repositories': [{'registryId': ACCOUNT, 'repositoryName': REPO}]},
+                            RepositoryDescription(repositories=(DescribedRepository(
+                                registry_id=ACCOUNT, name=REPO, arn=None, tag_mutability=None,
+                                exclusion_filters=None),), next_token=None)),
+}
+
+
+def refused(operation, body, reason, status=200):
+    """The ResponseLost message of a refused success body: the reason and the size, never the content."""
+    return (f'{operation}: the answer could not be parsed: the HTTP {status} body is not a JSON object '
+            f'({reason}, {len(body)} bytes)')
+
+
+class NonObjectBodyTests(EcrOfflineCase):
+    def call(self, transport, method):
+        arguments = {name: args for name, args, _, _ in OPERATIONS}[method]
+        return getattr(transport, method)(*arguments)
+
+    def answer(self, method, *responses):
+        client = self.client()
+        transport = self.transport(client)
+        responder = Responder(client, *responses)
+        return transport, responder
+
+    def assert_no_content(self, message, body):
+        shown = body.decode('utf-8', 'replace').strip()
+        if shown:
+            self.assertNotIn(shown, message)
+        self.assertNotIn('upstream', message)
+
+    def test_f1_a_success_body_that_is_not_a_json_object_is_response_lost_in_every_operation(self):
+        for method, _, _, operation in OPERATIONS:
+            for label, body, reason in not_objects(method):
+                with self.subTest(method=method, body=label):
+                    transport, responder = self.answer(method, canned(200, body, JSON_HEADERS))
+                    with self.assertRaises(ResponseLost) as caught:
+                        self.call(transport, method)
+                    message = str(caught.exception)
+                    self.assertEqual(message, refused(operation, body, reason))
+                    self.assert_no_content(message, body)
+                    self.assertIsNotNone(caught.exception.__cause__)
+                    self.assertNotIsInstance(caught.exception.__cause__, (AttributeError, TypeError, ValueError))
+                    self.assertEqual(responder.sent, 1)
+
+    def test_f1_json_objects_keep_their_path_without_echo_with_echo_and_malformed(self):
+        for method, _, _, operation in OPERATIONS:
+            for body in OBJECTS_WITHOUT_ECHO:
+                with self.subTest(method=method, body=body, case='valid JSON object without echo (§6.5)'):
+                    transport, responder = self.answer(method, canned(200, body, JSON_HEADERS))
+                    self.assertEqual(self.call(transport, method), WITHOUT_ECHO[method])
+                    self.assertEqual(responder.sent, 1)
+            answer, expected = WITH_ECHO[method]
+            with self.subTest(method=method, case='JSON object with echo (control)'):
+                transport, responder = self.answer(method, canned(200, json.dumps(answer).encode(), JSON_HEADERS))
+                self.assertEqual(self.call(transport, method), expected)
+                self.assertEqual(responder.sent, 1)
+            with self.subTest(method=method, case='object with a malformed member: rule 3 as before'):
+                body = ('{"%s": 12}' % MEMBER[method]).encode()
+                transport, responder = self.answer(method, canned(200, body, JSON_HEADERS))
+                with self.assertRaises(ResponseLost) as caught:
+                    self.call(transport, method)
+                self.assertEqual(str(caught.exception), f'{operation}: the answer could not be parsed')
+                self.assertIsInstance(caught.exception.__cause__, (AttributeError, TypeError))
+                self.assertEqual(responder.sent, 1)
+
+    def test_f1_every_success_status_is_checked_and_error_answers_are_not(self):
+        for method, _, _, operation in OPERATIONS:
+            for status in (201, 204):
+                with self.subTest(method=method, status=status):
+                    transport, responder = self.answer(method, canned(status, b'', JSON_HEADERS))
+                    with self.assertRaises(ResponseLost) as caught:
+                        self.call(transport, method)
+                    self.assertEqual(str(caught.exception), refused(operation, b'', 'empty', status))
+            for status, body in ((400, b''), (400, b'<html>upstream failure</html>'), (403, b''),
+                                 (500, b'<html>upstream failure</html>'), (503, b'')):
+                with self.subTest(method=method, status=status, body=body):
+                    transport, responder = self.answer(method, canned(status, body, {'Content-Type': 'text/html'}))
+                    with self.assertRaises(StorageError) as caught:  # rule 1, as before the correction
+                        self.call(transport, method)
+                    self.assertEqual(caught.exception.status, status)
+                    self.assertIsInstance(caught.exception.__cause__, botocore.exceptions.ClientError)
+                    self.assertEqual(responder.sent, 1)
+
+    def test_f1_the_check_needs_the_bytes_and_the_int_status_of_the_parse_event(self):
+        # botocore 1.43.114 gives both for these four non-streaming operations (probe); a
+        # change there is a defect of the driver's assumption, never a silent acceptance.
+        for label, change in (('body is a stream', lambda response: response.update(body=io.BytesIO(b'{}'))),
+                              ('status is text', lambda response: response.update(status_code='200')),
+                              ('no body', lambda response: response.pop('body'))):
+            with self.subTest(case=label):
+                client = self.client()
+                transport = self.transport(client)
+                responder = Responder(client, canned(200, b'{}', JSON_HEADERS))
+                # A more specific event name runs before the driver's 'before-parse.ecr' handler.
+                client.meta.events.register('before-parse.ecr.DescribeImages',
+                                            lambda response_dict, **kwargs: change(response_dict))
+                with self.assertRaises(s3.TransportDefect) as caught:
+                    transport.describe_tag(ACCOUNT, REPO, 'stable')
+                self.assertIn('DescribeImages: the before-parse event carries no int status and bytes body',
+                              str(caught.exception))
+                self.assertEqual(responder.sent, 1)
+
+    def test_f1_a_refused_body_marks_only_its_own_call(self):
+        client = self.client()
+        transport = self.transport(client)
+        Responder(client, canned(200, b'<html>upstream failure</html>', JSON_HEADERS), canned(200, b'{}', JSON_HEADERS))
+        with self.assertRaises(ResponseLost):
+            transport.put_image(ACCOUNT, REPO, MANIFEST, OCI_INDEX, 'stable', DIGEST)
+        self.assertEqual(transport.put_image(ACCOUNT, REPO, MANIFEST, OCI_INDEX, 'stable', DIGEST),
+                         WITHOUT_ECHO['put_image'])
+        other = self.client()  # the check belongs to the transport's own client and calls only
+        Responder(other, canned(200, b'<html>upstream failure</html>', JSON_HEADERS))
+        self.assertEqual(other.describe_images(registryId=ACCOUNT, repositoryName=REPO,
+                                               imageIds=[{'imageTag': 'stable'}])['ResponseMetadata']['HTTPStatusCode'],
+                         200)
+
+
+# --------------------------------------------------------------------------------------
 # T-07 illegible ClientError on a minimal client object
 # --------------------------------------------------------------------------------------
 
@@ -695,6 +869,98 @@ class AdapterOverDriverTests(EcrOfflineCase):
             with self.assertRaises(Indeterminate):  # an empty 200 answer is not absence (V3)
                 registry.read_stable(dev, 'go1-26')
             stub.assert_no_pending_responses()
+
+
+class AdapterOverDriverBodyTests(EcrOfflineCase):
+    """F1 through the adapter: the port sees the same class as before the correction in the
+    three reads, Indeterminate with put_sent=True in PutImage, and passed None in the check."""
+
+    DIGEST_OF_MANIFEST = 'sha256:' + hashlib.sha256(MANIFEST.encode()).hexdigest()
+
+    def registry(self, *responses):
+        client = self.client()
+        responder = Responder(client, *responses)
+        registry = EcrImageRegistry((RegistryDestination(
+            Environment.DEV, ACCOUNT, REGION, image_base_repositories(('go1-26',)), self.transport(client)),))
+        return registry, responder
+
+    def fetched(self):
+        return canned(200, json.dumps({'images': [{
+            'registryId': ACCOUNT, 'repositoryName': REPO, 'imageId': {'imageDigest': self.DIGEST_OF_MANIFEST},
+            'imageManifestMediaType': OCI_INDEX, 'imageManifest': MANIFEST}], 'failures': []}).encode(), JSON_HEADERS)
+
+    def echo(self):
+        return canned(200, json.dumps({'image': {'registryId': ACCOUNT, 'repositoryName': REPO, 'imageId': {
+            'imageDigest': self.DIGEST_OF_MANIFEST, 'imageTag': 'stable'}}}).encode(), JSON_HEADERS)
+
+    def assert_refused(self, error, operation, body, reason, *, put_sent=None):
+        message = str(error)
+        self.assertIn(f'response lost: {refused(operation, body, reason)}', message)
+        self.assertNotIn('upstream', message)
+        if put_sent is True:
+            self.assertTrue(message.endswith('; put_sent=True; the write may have occurred'), message)
+        elif put_sent is False:
+            self.assertTrue(message.endswith('; put_sent=False'), message)
+        self.assertIsInstance(error.__cause__, ResponseLost)
+
+    def test_f1_read_stable_is_indeterminate_as_before(self):
+        for label, body, reason in not_objects('describe_tag'):
+            with self.subTest(body=label):
+                registry, responder = self.registry(canned(200, body, JSON_HEADERS))
+                with self.assertRaises(Indeterminate) as caught:
+                    registry.read_stable(Environment.DEV, 'go1-26')
+                self.assert_refused(caught.exception, 'DescribeImages', body, reason)
+                self.assertEqual(responder.sent, 1)
+        registry, responder = self.registry(canned(200, b'{}', JSON_HEADERS))
+        with self.assertRaises(Indeterminate) as caught:  # the class the same body had before: V3
+            registry.read_stable(Environment.DEV, 'go1-26')
+        self.assertIn('V3', str(caught.exception))
+
+    def test_f1_write_stable_batch_get_image_is_indeterminate_without_put_image(self):
+        image = candidate('go1-26', self.DIGEST_OF_MANIFEST)
+        for label, body, reason in not_objects('get_manifest'):
+            with self.subTest(body=label):
+                registry, responder = self.registry(canned(200, body, JSON_HEADERS))
+                with self.assertRaises(Indeterminate) as caught:
+                    registry.write_stable(Environment.DEV, image)
+                self.assert_refused(caught.exception, 'BatchGetImage', body, reason, put_sent=False)
+                self.assertEqual(responder.sent, 1)  # §8: no PutImage
+        registry, responder = self.registry(canned(200, b'{}', JSON_HEADERS))
+        with self.assertRaises(Indeterminate) as caught:  # the class the same body had before: W1
+            registry.write_stable(Environment.DEV, image)
+        self.assertIn('W1', str(caught.exception))
+        self.assertEqual(responder.sent, 1)
+
+    def test_f1_write_stable_put_image_is_indeterminate_and_the_write_may_have_occurred(self):
+        image = candidate('go1-26', self.DIGEST_OF_MANIFEST)
+        for label, body, reason in not_objects('put_image'):
+            with self.subTest(body=label):
+                registry, responder = self.registry(self.fetched(), canned(200, body, JSON_HEADERS))
+                with self.assertRaises(Indeterminate) as caught:
+                    registry.write_stable(Environment.DEV, image)
+                self.assert_refused(caught.exception, 'PutImage', body, reason, put_sent=True)
+                self.assertEqual(responder.sent, 2)
+        for label, answer in (('valid JSON object without echo (§6.5)', canned(200, b'{}', JSON_HEADERS)),
+                              ('JSON object with the echo (control)', self.echo())):
+            with self.subTest(body=label):
+                registry, responder = self.registry(self.fetched(), answer)
+                self.assertIsNone(registry.write_stable(Environment.DEV, image))  # only a read-back confirms
+                self.assertEqual(responder.sent, 2)
+
+    def test_f1_check_destination_does_not_conclude_as_before(self):
+        for label, body, reason in not_objects('describe_repository'):
+            with self.subTest(body=label):
+                registry, responder = self.registry(canned(200, body, JSON_HEADERS))
+                check = registry.check_destination(Environment.DEV, ('go1-26',))
+                self.assertIsNone(check.passed)
+                self.assertEqual(len(check.findings), 1)
+                self.assertIn(refused('DescribeRepositories', body, reason), check.findings[0])
+                self.assertNotIn('upstream', check.findings[0])
+                self.assertEqual(responder.sent, 1)
+        registry, responder = self.registry(canned(200, b'{}', JSON_HEADERS))
+        check = registry.check_destination(Environment.DEV, ('go1-26',))  # the class it had before: D2
+        self.assertIsNone(check.passed)
+        self.assertIn('D2', check.findings[0])
 
 
 if __name__ == '__main__':

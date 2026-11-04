@@ -42,7 +42,7 @@ DRIVER_MODULES = {
     'distroless_factory.drivers.sts': (                     # CL-09, identity preflight
         frozenset(), frozenset({'boto3', 'botocore', 'urllib3'})),
     'distroless_factory.drivers.ecr': (                     # CL-13, ECR transport
-        frozenset(), frozenset({'boto3', 'botocore', 'urllib3'})),
+        frozenset({'json'}), frozenset({'boto3', 'botocore', 'urllib3'})),
     'distroless_factory.drivers.policy_files': (            # CL-08, policy file reader
         frozenset({'hashlib', 'os', 'pathlib', 'stat'}), frozenset()),
     'distroless_factory.drivers.clock': (                   # CL-08, system clock

@@ -3,10 +3,10 @@
 ``Boto3EcrTransport`` implements ``RegistryTransport`` over one injected boto3 ECR
 client: one ECR API operation per call, copied into the typed results of CL-13 §3.2
 without coercion, with the SDK errors translated in the order of §3.4. It never
-creates a session or a client, reads no environment, file or credential, validates
-or corrects no answer and writes no log. ``client_config`` and ``new_ecr_client`` are
-the public factories the composition uses (decision G2); they use only the session
-they receive.
+creates a session or a client, reads no environment, file or credential, corrects no
+answer and writes no log. It validates one thing only: a success body must be a JSON
+object (below). ``client_config`` and ``new_ecr_client`` are the public factories the
+composition uses (decision G2); they use only the session they receive.
 
 What "one request per call" rests on: the client's effective
 ``retries == {'total_max_attempts': 1, 'mode': 'standard'}``, checked at construction
@@ -20,7 +20,22 @@ request to the HTTP layer, so "sent" means "may have reached ECR", not "reached 
 before each call and belong to that call only. The transport is not safe for
 concurrent use from several threads: the markers are per instance (``drivers.ecr``
 has no ``threading`` grant), and a reentrant call is refused.
+
+A success body that is not a JSON object is an answer that cannot be interpreted
+(the owner's reading (a) of CL-13 §6.5 and §7.4 A, 2026-11-03). botocore 1.43.114 reads
+a body that is not JSON, and an empty one, as ``{}``, the same as a valid JSON object
+without members, so the check cannot be made on the parsed answer. It is made on the
+bytes that ``before-parse.ecr`` receives, in every operation, for every answer the SDK
+would return as success (status below 300); error answers keep botocore's error parsing
+and rule 1. A body that fails it ends the call as ``ResponseLost`` (rule 3: after the
+parse marker), with the reason and the size, never the content. A body whose first
+non-whitespace character is ``{`` is decoded as botocore decodes it (UTF-8, then
+``json.loads``); any other body is refused without being parsed, so no nesting limit
+applies to it. Not covered: a JSON object nested beyond the decoder's recursion limit,
+which depends on the Python version; ``json.loads`` raises ``RecursionError`` here, as
+botocore's own decoding of the same text would, and it propagates.
 """
+import json
 import re
 
 import boto3
@@ -117,6 +132,37 @@ def _event_operation(kwargs) -> str:
     return event_name.rpartition('.')[2]
 
 
+# The JSON whitespace of RFC 8259 §2, the only characters that may precede the top-level value.
+_JSON_WHITESPACE = ' \t\n\r'
+
+
+def _object_problem(body: bytes) -> str | None:
+    """Why a success body is not a JSON object, or None when it is one. Never quotes the body."""
+    if not body:
+        return 'empty'
+    try:
+        text = body.decode('utf-8')  # botocore's decoding of a JSON body
+    except UnicodeDecodeError:
+        return 'not UTF-8 text'
+    start = text.lstrip(_JSON_WHITESPACE)
+    if not start:
+        return 'only whitespace'
+    if not start.startswith('{'):
+        return 'does not start with {'
+    try:
+        json.loads(text)  # a JSON text that starts with { and decodes is an object
+    except ValueError:
+        return 'invalid JSON'
+    return None
+
+
+class _NotAJsonObject(Exception):
+    """A success body is not a JSON object; raised by the parse marker, converted by ``_call``."""
+
+    def __init__(self, http_status: int, problem: str, size: int) -> None:
+        super().__init__(f'the HTTP {http_status} body is not a JSON object ({problem}, {size} bytes)')
+
+
 class Boto3EcrTransport:
     """RegistryTransport over one injected boto3 ECR client (CL-13 §3.4)."""
 
@@ -195,6 +241,8 @@ class Boto3EcrTransport:
                 raise ResponseLost(f'{operation}: {type(error).__name__} after the request was '
                                    f'handed to the HTTP layer: {error}') from error
             raise
+        except _NotAJsonObject as error:  # rule 3: raised only by the parse marker of this call
+            raise ResponseLost(f'{operation}: the answer could not be parsed: {error}') from error
         except (AttributeError, TypeError, ValueError) as error:
             if marks.parsing:
                 raise ResponseLost(f'{operation}: the answer could not be parsed') from error
@@ -210,8 +258,20 @@ class Boto3EcrTransport:
 
     def _mark_parsing(self, **kwargs):
         marks = self._active
-        if marks is not None and _event_operation(kwargs) == marks.operation:
-            marks.parsing = True
+        if marks is None or _event_operation(kwargs) != marks.operation:
+            return None
+        marks.parsing = True
+        response = kwargs.get('response_dict')
+        response = response if isinstance(response, dict) else {}
+        http_status, body = response.get('status_code'), response.get('body')
+        if type(http_status) is int and http_status >= 300:
+            return None  # an error answer: botocore's error parsing and rule 1 decide
+        if type(http_status) is not int or not isinstance(body, bytes):
+            raise TransportDefect(f'{marks.operation}: the before-parse event carries no int status '
+                                  f'and bytes body to check')
+        problem = _object_problem(body)
+        if problem is not None:
+            raise _NotAJsonObject(http_status, problem, len(body))
         return None
 
 
