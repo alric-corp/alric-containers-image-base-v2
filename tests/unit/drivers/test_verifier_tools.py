@@ -83,7 +83,8 @@ class S1ArgumentAndEnvironmentTests(DriverCase):
         self.assertEqual(seen['env']['PATH'], DEFAULT_SEARCH_PATH)
         self.assertEqual(seen['env']['AWS_EC2_METADATA_DISABLED'], 'true')
 
-    def test_s1_home_config_and_working_directory_are_one_new_empty_sealed_directory(self):
+    def test_s1_home_config_and_working_directory_are_one_new_empty_directory(self):
+        # New, empty and, since the F3 correction, sealed read-only for the tool.
         seen = self.seen(self.run_fake())
         self.assertEqual(seen['env']['HOME'], seen['env']['DOCKER_CONFIG'])
         self.assertEqual(os.path.realpath(seen['cwd']), os.path.realpath(seen['env']['HOME']))
@@ -93,7 +94,8 @@ class S1ArgumentAndEnvironmentTests(DriverCase):
         other = self.seen(self.run_fake())
         self.assertNotEqual(other['cwd'], seen['cwd'])
 
-    def test_s1_a_secret_cannot_take_a_name_the_transport_sets_or_any_other(self):
+    def test_s1_a_secret_cannot_take_a_name_the_transport_sets(self):
+        # Nor any other name than the AWS session credentials (owner's decision on L-20).
         for name in ('PATH', 'HOME', 'DOCKER_CONFIG', 'AWS_EC2_METADATA_DISABLED', 'TRIVY_PASSWORD'):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 SecretEnvironment(((name, 'x'),))
@@ -112,7 +114,8 @@ class S1ArgumentAndEnvironmentTests(DriverCase):
 class S2NoFileTests(DriverCase):
     """S-2 and F3: the directory never receives a secret, not even for an instant."""
 
-    def test_s2_a_run_that_writes_nothing_is_proven_untouched_and_its_directory_removed(self):
+    def test_s2_the_isolated_directory_is_empty_for_the_tool_and_removed_afterwards(self):
+        # And the run that wrote nothing is proven untouched (F3).
         done = self.run_fake()
         seen = self.seen(done)
         self.assertIs(done.isolated_untouched, True)
@@ -138,7 +141,8 @@ class S2NoFileTests(DriverCase):
         self.assertIs(done.isolated_untouched, False)
         self.assertEqual(self.left(), [])
 
-    def test_f3_a_write_left_behind_is_detected_and_removed(self):
+    def test_s2_a_tool_that_writes_its_configuration_is_reported_and_its_file_removed(self):
+        # Since the seal, a tool can write only by reopening the directory: reported, then removed.
         done = self.run_fake(reopen='config.json', keep=True)
         self.assertEqual(self.seen(done)['events']['reopen'], 'on disk')
         self.assertIs(done.isolated_untouched, False)
@@ -166,7 +170,7 @@ class S2NoFileTests(DriverCase):
         self.assertFalse(started.exists())
         self.assertEqual(self.left(), [])
 
-    def test_s2_the_adapter_concludes_nothing_when_a_tool_tries_to_write_there(self):
+    def test_s2_the_adapter_concludes_nothing_when_a_tool_wrote_there(self):
         # Fake cosign writes into DOCKER_CONFIG while printing its version: the seal refuses it.
         world = EndToEnd(self.directory.name)
         world.control(Tool.COSIGN, version_writes=True)

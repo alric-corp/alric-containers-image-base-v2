@@ -261,7 +261,8 @@ class D4AbsenceTests(VerifierCase):
 
 
 class D5ErrorMappingTests(VerifierCase):
-    def test_d5_errors_of_the_index_read_keep_their_class_with_this_modules_text(self):
+    def test_d5_access_denied_and_unknown_outcomes_of_the_index_read_propagate(self):
+        # Each error keeps its class (CL-14 §2.3) with this module's text (F2 correction).
         for error, ending in ((AccessDenied('k20-reader-403'), Ending.ACCESS_DENIED),
                               (Indeterminate('k20-reader-5xx'), Ending.INDETERMINATE),
                               (Indeterminate('k20-reader-lost-response'), Ending.INDETERMINATE),
@@ -329,7 +330,8 @@ class D5ErrorMappingTests(VerifierCase):
         self.assertNeverPassed()
         self.assertEqual(self.tools.scans(), [])
 
-    def test_d5_errors_of_the_injected_checks_keep_their_class_and_never_pass(self):
+    def test_d5_errors_of_the_injected_checks_propagate(self):
+        # Their class propagates, never their text; another error is Indeterminate (F2 correction).
         for error in (AccessDenied('x'), Indeterminate('y'), RuntimeError('z')):
             with self.subTest(error=error):
                 kind = Indeterminate if type(error) is RuntimeError else type(error)
@@ -352,7 +354,8 @@ class D6ToolEndTests(VerifierCase):
                 self.build(tools=ScriptedTools({('trivy', 'image', 'linux/arm64'): answer}))
                 self.assertNeverPassed()
 
-    def test_d6_a_run_without_proof_of_an_untouched_isolated_directory_concludes_nothing(self):
+    def test_d6_a_tool_that_writes_into_the_isolated_directory_concludes_nothing(self):
+        # The transport reports a write as a run without proof of an untouched directory (F3).
         for key in (('trivy', 'image', 'linux/amd64'), ('cosign', 'version'), ('trivy', 'version')):
             with self.subTest(key=key):
                 output = {'cosign': cosign_version(), 'trivy': trivy_version()}[key[0]] if key[1] == 'version' \
@@ -602,7 +605,8 @@ class SecretTests(VerifierCase):
                 self.assertFalse(contains_derivative(outcome), f'{name}: {outcome!r}')
                 self.assertFalse(contains_derivative(self.verifier.records()), name)
 
-    def test_s3_a_failed_detail_is_this_modules_text_whatever_the_check_wrote(self):
+    def test_s3_a_failed_detail_carrying_a_secret_is_withheld(self):
+        # Withheld whatever the check wrote: the detail is this module's text (F2 correction).
         self.build(judge=Judge(Conclusion(False, f'blocked by {MARKERS[1]}')))
         results = self.verify()
         self.assertEqual(results[1].detail, NOT_ACCEPTED[Gate.SCAN])
@@ -629,6 +633,26 @@ class SecretTests(VerifierCase):
             __import__('copy').deepcopy(secrets)
         with self.assertRaises(TypeError):
             __import__('pickle').dumps(secrets)
+
+    def test_s3_secret_names_are_checked(self):
+        # Owner's decision on L-20: any name but the AWS session credentials, or an incomplete
+        # set, is refused, and the message names neither the variable nor the value.
+        refused = ('TRIVY_USERNAME', 'TRIVY_PASSWORD', 'TRIVY_REGISTRY_TOKEN', 'AWS_PROFILE', 'AWS_REGION',
+                   'GITHUB_TOKEN', 'PATH', 'HOME', 'DOCKER_CONFIG', 'AWS_EC2_METADATA_DISABLED', 'lower')
+        cases = [((name, 'x'),) for name in refused]
+        cases += [tuple(zip(SECRET_NAMES[:2], MARKERS)), tuple(zip(SECRET_NAMES[1:], MARKERS)),
+                  (*zip(SECRET_NAMES, MARKERS), ('TRIVY_PASSWORD', 'x')),
+                  (*zip(SECRET_NAMES, MARKERS), (SECRET_NAMES[0], 'again'))]
+        cases += [tuple((name, value) for name, value in zip(SECRET_NAMES, ('', 'b', 'c'))),
+                  tuple((name, value) for name, value in zip(SECRET_NAMES, ('a\x00', 'b', 'c')))]
+        for items in cases:
+            with self.subTest(names=[name for name, _ in items]):
+                with self.assertRaises(ValueError) as caught:
+                    SecretEnvironment(items)
+                for name, value in items:
+                    self.assertNotIn(name, str(caught.exception))
+                    if len(value) > 1:
+                        self.assertNotIn(value, str(caught.exception))
 
     def test_s4_no_secret_survives_the_call_in_the_verifier_even_on_failure(self):
         scenarios = (dict(), dict(tools=self.hostile_tools()),
@@ -658,24 +682,6 @@ class SecretNameTests(VerifierCase):
         reordered = tuple(reversed(tuple(zip(SECRET_NAMES, MARKERS))))
         self.assertEqual(set(SecretEnvironment(reordered).names()), set(SESSION_CREDENTIALS))
         self.assertFalse(SecretEnvironment())
-
-    def test_any_other_name_or_an_incomplete_set_is_refused_without_naming_it(self):
-        refused = ('TRIVY_USERNAME', 'TRIVY_PASSWORD', 'TRIVY_REGISTRY_TOKEN', 'AWS_PROFILE', 'AWS_REGION',
-                   'GITHUB_TOKEN', 'PATH', 'HOME', 'DOCKER_CONFIG', 'AWS_EC2_METADATA_DISABLED', 'lower')
-        cases = [((name, 'x'),) for name in refused]
-        cases += [tuple(zip(SECRET_NAMES[:2], MARKERS)), tuple(zip(SECRET_NAMES[1:], MARKERS)),
-                  (*zip(SECRET_NAMES, MARKERS), ('TRIVY_PASSWORD', 'x')),
-                  (*zip(SECRET_NAMES, MARKERS), (SECRET_NAMES[0], 'again'))]
-        cases += [tuple((name, value) for name, value in zip(SECRET_NAMES, ('', 'b', 'c'))),
-                  tuple((name, value) for name, value in zip(SECRET_NAMES, ('a\x00', 'b', 'c')))]
-        for items in cases:
-            with self.subTest(names=[name for name, _ in items]):
-                with self.assertRaises(ValueError) as caught:
-                    SecretEnvironment(items)
-                for name, value in items:
-                    self.assertNotIn(name, str(caught.exception))
-                    if len(value) > 1:
-                        self.assertNotIn(value, str(caught.exception))
 
     def test_a_provider_that_offers_another_name_gets_no_scan_and_no_text_out(self):
         for names in ((('TRIVY_USERNAME', 'TRIVY_PASSWORD', 'TRIVY_REGISTRY_TOKEN')),
