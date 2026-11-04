@@ -86,7 +86,10 @@ class ReadTests(StubbedCase):
                 self.assertNotIn(NAME, text)
         details = self.real.calls
         self.assertEqual([call["operation"] for call in details],
-                         ["ecr:DescribeImages", "ecr:BatchGetImage", "ecr:ListImageReferrers",
+                         ["DescribeImages", "BatchGetImage", "ListImageReferrers", "BatchCheckLayerAvailability"])
+        # each call records the matrix action that authorizes it: ListImageReferrers by ecr:BatchGetImage
+        self.assertEqual([call["action"] for call in details],
+                         ["ecr:DescribeImages", "ecr:BatchGetImage", "ecr:BatchGetImage",
                           "ecr:BatchCheckLayerAvailability"])
         self.assertTrue(all(call["retry_attempts"] == 0 for call in details))
         self.stub.assert_no_pending_responses()

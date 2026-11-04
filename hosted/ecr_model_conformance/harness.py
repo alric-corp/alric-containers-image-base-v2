@@ -493,12 +493,19 @@ def phase1_self_check(catalog: list) -> list:
     from . import real_backend
 
     problems = []
-    actions = list(real_backend.OPERATION_ACTIONS.values())
-    if len(actions) != len(set(actions)) or set(actions) != set(controls.PHASE1_IAM_ACTIONS):
-        problems.append("the real backend's operations are not exactly PHASE1_IAM_ACTIONS")
+    matrix = list(controls.PHASE1_IAM_ACTIONS)
+    if len(matrix) != len(set(matrix)):
+        problems.append("PHASE1_IAM_ACTIONS repeats an action")
+    for operation, action in sorted(real_backend.OPERATION_ACTIONS.items()):
+        if action not in matrix:
+            problems.append(f"{operation} is authorized by {action}, outside PHASE1_IAM_ACTIONS")
+    used = set(real_backend.OPERATION_ACTIONS.values())
+    for action in matrix:
+        if action not in used:
+            problems.append(f"no operation of the real backend uses the matrix action {action}")
     for action in controls.WITHHELD_ACTIONS:
-        if action in actions:
-            problems.append(f"the real backend calls the withheld {action}")
+        if action in used or action in matrix:
+            problems.append(f"the withheld {action} is in the matrix or the operation map")
     by_id = {sc.id: sc for sc in catalog}
     for scenario_id in real_backend.PHASE1_NOT_EXECUTED:
         if scenario_id not in by_id:
@@ -588,7 +595,7 @@ def run_real_catalog(catalog: list, *, ecr, config, preimages, masker, sleep, cl
         verdict = observation.verdict if observation is not None else None
         operations = {}
         for call in backend.calls:
-            operations[call["operation"]] = operations.get(call["operation"], 0) + 1
+            operations[call["operation"]] = operations.get(call["operation"], 0) + 1  # by API operation
         rows.append(dict(row, **{
             "class": klass, "reason": reason,
             "verdict": None if verdict is None else {"status": verdict.status, "expected": verdict.expected,
@@ -725,7 +732,7 @@ def real_main(args, *, session_factory=None, clients_factory=None, sleep=None, c
         counts = {}
         for row in rows:
             counts[row["class"]] = counts.get(row["class"], 0) + 1
-        used = sorted({call["operation"] for row in rows for call in row.get("calls", [])})
+        used = sorted({call["action"] for row in rows for call in row.get("calls", [])})
         document.update(exit=code, counts=counts, scenarios=list(rows), by_id=rollup(list(rows)),
                         iam_actions_used=([rb.IDENTITY_ACTION] if document["binding"]["identity"] != "not checked"
                                           else []) + used,

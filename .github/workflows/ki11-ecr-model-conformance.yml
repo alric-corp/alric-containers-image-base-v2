@@ -7,7 +7,7 @@
 # repositories under the configured prefix, and writes a masked report (ROTEIRO §7).
 #
 # Running it needs, beforehand: this file on develop (the default branch), the owner's detailed
-# authorisation, the role's inline policy with the 12 actions of controls.PHASE1_IAM_ACTIONS on the test
+# authorisation, the role's inline policy with the 11 actions of controls.PHASE1_IAM_ACTIONS on the test
 # prefix, the owner's read-back of the role, and the four repository variables of the step "Check the
 # configuration". No account, role, prefix or bucket is written here. The only evidence is the masked
 # report, uploaded as an artifact of this run; nothing is written to S3.

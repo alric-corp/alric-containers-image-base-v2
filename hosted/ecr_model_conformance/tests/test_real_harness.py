@@ -277,13 +277,50 @@ class SelfCheckTests(unittest.TestCase):
         with mock.patch.object(rb, "PHASE1_NOT_EXECUTED", reduced):
             self.assertIn("SC-M03 (grant_account) is not declared not executed", harness.phase1_self_check(catalog))
 
+    def test_the_matrix_is_the_11_valid_actions_and_list_image_referrers_is_authorized_by_one_of_them(self):
+        self.assertEqual(controls.PHASE1_IAM_ACTIONS, (
+            "ecr:CreateRepository", "ecr:DescribeRepositories", "ecr:DescribeImages", "ecr:BatchGetImage",
+            "ecr:PutImage", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload",
+            "ecr:BatchCheckLayerAvailability", "ecr:BatchDeleteImage", "ecr:DeleteRepository"))
+        self.assertEqual(rb.OPERATION_ACTIONS["list_image_referrers"], "ecr:BatchGetImage")
+        self.assertIn(rb.OPERATION_ACTIONS["list_image_referrers"], controls.PHASE1_IAM_ACTIONS)
+        self.assertEqual(len(rb.OPERATION_ACTIONS), 12)  # ListImageReferrers stays an operation of the backend
+        self.assertEqual(set(rb.OPERATION_ACTIONS.values()), set(controls.PHASE1_IAM_ACTIONS))
+        for action in ("ecr:ListImageReferrers", "ecr:BatchImportUpstreamImage", "ecr:TagResource"):
+            self.assertNotIn(action, controls.PHASE1_IAM_ACTIONS)
+            self.assertNotIn(action, rb.OPERATION_ACTIONS.values())
+
+    def test_each_new_matrix_check_catches_its_drift(self):
+        catalog = scenarios.all_scenarios()
+        twelve = controls.PHASE1_IAM_ACTIONS + ("ecr:ListImageReferrers",)
+        with mock.patch.object(controls, "PHASE1_IAM_ACTIONS", twelve):
+            self.assertIn("no operation of the real backend uses the matrix action ecr:ListImageReferrers",
+                          harness.phase1_self_check(catalog))
+        with mock.patch.dict(rb.OPERATION_ACTIONS, {"list_image_referrers": "ecr:ListImageReferrers"}):
+            self.assertIn("list_image_referrers is authorized by ecr:ListImageReferrers, outside PHASE1_IAM_ACTIONS",
+                          harness.phase1_self_check(catalog))
+        for extra in ("ecr:BatchImportUpstreamImage", "ecr:TagResource"):
+            with self.subTest(extra=extra, where="matrix"):
+                with mock.patch.object(controls, "PHASE1_IAM_ACTIONS", controls.PHASE1_IAM_ACTIONS + (extra,)):
+                    self.assertIn(f"no operation of the real backend uses the matrix action {extra}",
+                                  harness.phase1_self_check(catalog))
+            with self.subTest(extra=extra, where="map"):
+                with mock.patch.dict(rb.OPERATION_ACTIONS, {"create_repository": extra}):
+                    problems = harness.phase1_self_check(catalog)
+                    self.assertIn(f"create_repository is authorized by {extra}, outside PHASE1_IAM_ACTIONS", problems)
+                    self.assertIn("no operation of the real backend uses the matrix action ecr:CreateRepository", problems)
+        with mock.patch.object(controls, "PHASE1_IAM_ACTIONS", controls.PHASE1_IAM_ACTIONS + ("ecr:BatchGetImage",)):
+            self.assertIn("PHASE1_IAM_ACTIONS repeats an action", harness.phase1_self_check(catalog))
+
     def test_the_roteiro_7_1_table_is_exactly_the_matrix(self):
         self.assertEqual(harness._iam_matrix_check(), "passed")
         text = harness.ROTEIRO.read_text(encoding="utf-8")
         missing = text.replace("| `ecr:DeleteRepository` |", "| — |")
         self.assertIn("does not grant ecr:DeleteRepository", harness._iam_matrix_check(missing))
-        granted = text.replace("| `ecr:ListImageReferrers` |", "| `ecr:ListImageReferrers`, `ecr:SetRepositoryPolicy` |")
+        granted = text.replace("| `ecr:BatchDeleteImage` |", "| `ecr:BatchDeleteImage`, `ecr:SetRepositoryPolicy` |")
         self.assertIn("grants ecr:SetRepositoryPolicy", harness._iam_matrix_check(granted))
+        back = text.replace("| `ecr:BatchDeleteImage` |", "| `ecr:BatchDeleteImage`, `ecr:ListImageReferrers` |")
+        self.assertIn("grants ecr:ListImageReferrers", harness._iam_matrix_check(back))
         self.assertEqual(harness._iam_matrix_check("no section"), "ROTEIRO.md has no §7.1")
 
     def test_the_model_path_reports_the_matrix_check(self):

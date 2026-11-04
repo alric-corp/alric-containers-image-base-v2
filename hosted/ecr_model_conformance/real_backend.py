@@ -69,9 +69,13 @@ from typing import Any, Callable, Optional
 from . import controls, images
 from .backend import ConformanceBackend, ECROutcome, Raised, Returned
 
-# -- the action matrix, as this backend calls it --------------------------------------------------
-# boto3 method -> IAM action. The harness self-check proves this is exactly
-# controls.PHASE1_IAM_ACTIONS; no other ECR method is ever called (see RealBackend._call).
+# -- the operations and the matrix action that authorizes each ------------------------------------
+# boto3 method -> the IAM action of controls.PHASE1_IAM_ACTIONS that authorizes the operation, by the
+# AWS Service Authorization Reference (the AuthorizedActions of each operation, servicereference ecr.json).
+# ListImageReferrers has no action of its own: the reference authorizes it by ecr:BatchGetImage (among
+# others outside the matrix), so it maps to ecr:BatchGetImage (owner's decision (a), #9, 2026-11-04).
+# The harness self-check proves every action here is in the matrix and every matrix action is used; no
+# other ECR method is ever called (see RealBackend._call).
 OPERATION_ACTIONS = {
     "create_repository": "ecr:CreateRepository",
     "describe_repositories": "ecr:DescribeRepositories",
@@ -82,12 +86,17 @@ OPERATION_ACTIONS = {
     "upload_layer_part": "ecr:UploadLayerPart",
     "complete_layer_upload": "ecr:CompleteLayerUpload",
     "batch_check_layer_availability": "ecr:BatchCheckLayerAvailability",
-    "list_image_referrers": "ecr:ListImageReferrers",
+    "list_image_referrers": "ecr:BatchGetImage",
     "batch_delete_image": "ecr:BatchDeleteImage",
     "delete_repository": "ecr:DeleteRepository",
 }
 # The identity read. The STS API reference: "No permissions are required to perform this operation."
 IDENTITY_ACTION = "sts:GetCallerIdentity"
+
+
+def api_name(operation: str) -> str:
+    """The API operation of a boto3 method: list_image_referrers -> ListImageReferrers."""
+    return "".join(part.title() for part in operation.split("_"))
 
 CONNECT_TIMEOUT_SECONDS = 10
 READ_TIMEOUT_SECONDS = 30
@@ -542,7 +551,8 @@ class RealBackend(ConformanceBackend):
             raise self._fault("an operation outside the phase-1 matrix")
         if self.stopped and not cleanup:
             raise RunStopped("the run is stopped")
-        record = {"operation": OPERATION_ACTIONS[operation], "repository": self._alias_of(params),
+        name = api_name(operation)
+        record = {"operation": name, "action": OPERATION_ACTIONS[operation], "repository": self._alias_of(params),
                   "started": self._clock()}
         self.calls.append(record)
         try:
@@ -553,18 +563,18 @@ class RealBackend(ConformanceBackend):
             record.update(ended=self._clock(), outcome="Raised", code=code, status=status)
             self._check_retries(error.response, record)
             if is_inconclusive_answer(code, status):
-                self._event("inconclusive", f"{OPERATION_ACTIONS[operation]} answered {code} ({status})")
+                self._event("inconclusive", f"{name} answered {code} ({status})")
             return Raised(code, status)
         except (BotoConnectionError, HTTPClientError) as error:
             record.update(ended=self._clock(), outcome="no answer", code=type(error).__name__)
-            self._event("inconclusive", f"{OPERATION_ACTIONS[operation]} had no answer: {type(error).__name__}")
+            self._event("inconclusive", f"{name} had no answer: {type(error).__name__}")
             raise Inconclusive(f"{operation}: {type(error).__name__}") from None
         except ParamValidationError:
             record.update(ended=self._clock(), outcome="not sent", code="ParamValidationError")
-            raise self._fault(f"{OPERATION_ACTIONS[operation]} was refused by client-side validation") from None
+            raise self._fault(f"{name} was refused by client-side validation") from None
         except BotoCoreError as error:
             record.update(ended=self._clock(), outcome="not sent", code=type(error).__name__)
-            raise self._fault(f"{OPERATION_ACTIONS[operation]} failed in botocore: {type(error).__name__}") from None
+            raise self._fault(f"{name} failed in botocore: {type(error).__name__}") from None
         record.update(ended=self._clock(), outcome="Returned", status=answer.get("ResponseMetadata", {})
                       .get("HTTPStatusCode"))
         self._check_retries(answer, record)

@@ -274,15 +274,22 @@ sempre com `registryId` explícito:
 | `put_image` | `...put_image` | `ecr:PutImage` |
 | envio dos blobs das imagens de teste (`seed_blobs` na fase 1) | `...seed_blobs` | `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload` |
 | confirmar blobs | `...batch_check_layer_availability` | `ecr:BatchCheckLayerAvailability` |
-| `list_image_referrers` | `...list_image_referrers` | `ecr:ListImageReferrers` |
+| `list_image_referrers` | `...list_image_referrers` (a operação `ListImageReferrers`) | `ecr:BatchGetImage`, a ação da matriz que a autoriza pela Service Authorization Reference da AWS |
 | `batch_check_layer_availability` | `...batch_check_layer_availability` | `ecr:BatchCheckLayerAvailability` |
 | limpeza das imagens | teardown do harness | `ecr:BatchDeleteImage` |
 | limpeza dos repositórios | teardown do harness | `ecr:DeleteRepository` |
 
 O harness **cria e apaga** os repositórios de teste (via `create_repository` e o
 teardown), então `ecr:CreateRepository` e `ecr:DeleteRepository` entram na policy
-da role. A lista acima é **exata e mínima**: é o conjunto em
-`controls.PHASE1_IAM_ACTIONS`, e a checagem de si mesmo cruza a tabela contra ele.
+da role. A lista acima é **exata e mínima**: são as 11 ações de
+`controls.PHASE1_IAM_ACTIONS`, e a checagem de si mesmo cruza a tabela contra ela.
+Pela decisão do owner de 2026-11-04 (alternativa (a)), a matriz não tem uma ação
+própria para `ListImageReferrers`: a Service Authorization Reference não lista essa
+ação, e autoriza a operação por `ecr:BatchGetImage` (entre outras fora da matriz,
+que não entram sem necessidade demonstrada e autorização do owner). O
+`real_backend.OPERATION_ACTIONS` liga cada operação à ação da matriz que a autoriza,
+e a checagem de si mesmo prova que toda ação ligada está na matriz e que toda ação da
+matriz é usada.
 
 Nem todo arranjo que o modelo faz localmente tem equivalente de API, e alguns
 arranjos **não são executados** contra o ECR real na fase 1:
@@ -421,16 +428,14 @@ fase 0 (teste offline).
 
 O que a execução ainda exige, nenhum item preparado aqui: o workflow no `develop` (a
 branch padrão, a única de onde um workflow só de dispatch pode ser disparado); a
-autorização detalhada do owner; a policy inline da role única com as 12 ações de
+autorização detalhada do owner; a policy inline da role única com as 11 ações de
 `PHASE1_IAM_ACTIONS` só no prefixo de teste (emenda da CL-10); o read-back da role
 antes da janela; e as variáveis `FACTORY_V2_DEV_ACCOUNT`,
 `FACTORY_V2_DEV_OPERATOR_ROLE_ARN`, `FACTORY_V2_DEV_ECR_TEST_PREFIX` e
-`FACTORY_V2_DEV_ECR_TEST_REGION`, criadas e confirmadas pelo owner. A matriz continua
-`PHASE1_IAM_ACTIONS`; pela Service Authorization Reference da AWS, `ecr:ListImageReferrers`
-não existe como ação IAM e a operação `ListImageReferrers` é autorizada por
-`ecr:BatchGetImage`, `ecr:BatchImportUpstreamImage` e `ecr:CreateRepository`, ponto que
-está com o owner (#20). A criação dos repositórios de teste não leva tags, porque
-`ecr:TagResource` não está na matriz.
+`FACTORY_V2_DEV_ECR_TEST_REGION`, criadas e confirmadas pelo owner. A matriz são as 11 ações de
+`PHASE1_IAM_ACTIONS` (§7.1), com `ListImageReferrers` autorizada por `ecr:BatchGetImage`,
+pela decisão do owner de 2026-11-04. A criação dos repositórios de teste não leva tags,
+porque `ecr:TagResource` não está na matriz.
 
 ## 8. Perguntas ao owner (leituras do modelo a confirmar)
 

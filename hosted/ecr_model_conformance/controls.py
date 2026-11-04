@@ -41,7 +41,6 @@ PHASE1_IAM_ACTIONS = (
     "ecr:UploadLayerPart",
     "ecr:CompleteLayerUpload",
     "ecr:BatchCheckLayerAvailability",
-    "ecr:ListImageReferrers",
     "ecr:BatchDeleteImage",
     "ecr:DeleteRepository",
 )

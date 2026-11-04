@@ -4,7 +4,7 @@
   the AWS config and credential files at a path that does not exist, forbids the credential chain,
   and bans the network at two levels: botocore's ``Endpoint._send`` and the socket connect calls.
   Every attempt is recorded and fails the test. Clients get synthetic credentials explicitly.
-* :class:`ModelEcrClient` answers the 12 ECR operations of the phase-1 matrix from the KI-07 model
+* :class:`ModelEcrClient` answers the 12 ECR operations the real backend calls from the KI-07 model
   (through ``model_backend``, the package's one model import), raising botocore ``ClientError`` the
   way botocore does, so the whole catalog can run through ``RealBackend`` offline. It touches the
   model's internal records only to delete (the model has no delete), and records every call.
@@ -175,7 +175,7 @@ def client_error(code: str, status: int, operation: str) -> ClientError:
 
 
 class ModelEcrClient:
-    """The 12 phase-1 ECR operations answered by the KI-07 model (offline double of a boto3 client)."""
+    """The 12 ECR operations of the real backend answered by the KI-07 model (offline boto3 client double)."""
 
     OPERATIONS = tuple(rb.OPERATION_ACTIONS)
 
