@@ -151,7 +151,7 @@ Cada passo começa depois de observado o código do anterior, com X-2 antes de c
 | --- | --- | --- | --- | --- | --- |
 | R-0 | GET do status de cada run das operações a superar | — | o GitHub do repositório V2, sem tocar a AWS | `completed` | run em curso (§4) |
 | R-1 | `inspect` por descoberta (item 3 do GO/NO_GO) | `reconcile --config <configuração> --env DEV --op-id <op-1> --mode inspect --window <janela>` | DEV pelo §2 | 3, com as operações `INCOMPLETE` listadas no registro (§6) | o §4 |
-| R-2 | `inspect` de cada operação a superar | `reconcile --config <configuração> --env DEV --op-id <op-k> --mode inspect --operation <op antiga> --window <janela>` | o mesmo | `INCOMPLETE` nas unidades de `REF`, e `release` igual a `REF` | o §4 |
+| R-2 | `inspect` de cada operação a superar | `reconcile --config <configuração> --env DEV --op-id <op-k> --mode inspect --operation <op antiga> --window <janela>` | o mesmo | por unidade de `REF`: `INCOMPLETE` onde a operação antiga tem hold e nenhum recibo; a classe do recibo dela onde ela já tem recibo, como `COMPLETE` na unidade que ela concluiu; `NOT_STARTED` onde ela não tem hold nem recibo {CL05 §5.3:179}, {UC:974-989}. `release` igual a `REF` | o §4 |
 | R-3 | `plan --resume` (item 4 do GO/NO_GO) | `plan --config <configuração> --env DEV --op-id <OP> --release <REF> --resume --window <janela>` | o mesmo, e mais os gates, que o `plan` roda com plano `EXECUTABLE` | §6.1 | o §6.1 |
 | R-4 | atestação do disparo manual | — | — | ver abaixo | **[DEC]** sem atestação, para |
 | R-5 | `promote --resume` | `promote --config <configuração> --env DEV --op-id <OP> --release <REF> --resume --window <janela>` | DEV pelo §2, gates do destino antes da execução | §6.2 | o §6.2 |
@@ -186,7 +186,7 @@ Cada passo começa depois de observado o código do anterior, com X-2 antes de c
 | `execution` e saída | Significado | Próximo passo | Fonte |
 | --- | --- | --- | --- |
 | `CONCLUDED`, todas as unidades `PROMOTED`, saída 0 | promovido | R-6 | {CL09 §8.3:627} |
-| `CONCLUDED` com alguma `REFUSED` ou `FAILED`, saída 1 | `REFUSED`: nada gravado nessa unidade, e o hold da operação antiga fica, então ela continua `INCOMPLETE`. `FAILED`: a operação nova tem recibo `FAILED` e holds conservadores | R-6. Depois, o owner decide `REFUSED` e P1 | {CL09 §8.3:628}, {CL05 §4:130}, {CL05 §5.2:163} |
+| `CONCLUDED` com alguma `REFUSED` ou `FAILED`, saída 1 | `REFUSED`: a operação nova não gravou nada nessa unidade, porque a recusa vem antes do primeiro hold. Um hold da operação antiga só fica se já existia antes da recusa, e então a unidade continua `INCOMPLETE` na antiga. Sem hold antigo, como na unidade que a antiga já tinha concluído (`COMPLETE` no R-2), a classe dela na antiga não muda. A saída continua 1 também nesse caso. `FAILED`: a operação nova tem recibo `FAILED` e holds conservadores | R-6, com as classes por unidade do §6.3. Depois, o owner decide `REFUSED` e P1 | {CL09 §8.3:628}, {CL05 §4:130}, {CL05 §5.2:163}, {UC:314-317}, {UC:533-538} |
 | `ENDED(INVALID_CONTEXT)`, saída 3 | gates `null`, recusa antes de qualquer porta, unidades `NOT_STARTED` | `inspect` antes de tudo; repetir só se a sequência listar | {CL09 §8.3:630}, {CL09 §6.2:473} |
 | `ENDED(OPERATION_REUSED)` ou `ENDED(OPERATION_INCOMPLETE)`, saída 3 | o `op_id` já tinha holds ou recibos em algum ambiente (N4) | reconciliação. O `op_id` do `resume` precisa ser novo | {CL09 §8.3:631}, {CAT:133} |
 | `ENDED(STALE_PLAN)`, saída 3 | o mundo mudou entre o plano e o replanejamento. Sob o G1, pede investigação | §8, suspeita de escritor estranho | {CL09 §8.3:632} |
@@ -198,11 +198,21 @@ Cada passo começa depois de observado o código do anterior, com X-2 antes de c
 Estas expectativas derivam do contrato, não de teste. O ensaio da fatia 2 as confere.
 
 - **A operação nova, com saída 0.** `inspect --operation <OP>` dá `COMPLETE` com `CONSISTENT` em cada unidade da release {G2 §4.4:143}, {KI06 §3:45}.
-- **A operação antiga.**
-  - Os holds dela foram trocados pelos da operação nova {RU:334-340}, e ela não tinha recibo. Por isso `inspect --operation <op antiga>` dá `NOT_STARTED` em todas as unidades, com saída 0 {UC:901-903}.
+- **As duas operações, por unidade.** A classe é de cada par operação/unidade {CL05 §5.3:179}. Uma operação pode ter concluído uma unidade antes de ser interrompida em outra {CL05 §4:132}, e a retomada não apaga recibo nenhum: o recibo é create-once por ambiente, unidade e operação {CL05 §1:32}. Cada unidade de `REF` segue a linha da sua classe no R-2 e do seu resultado no R-5, em `execution.units[].outcome`:
+
+| Unidade no R-2 (operação antiga) | R-5 (operação nova) | Operação antiga no R-6 | Operação nova no R-6 | Fonte |
+| --- | --- | --- | --- | --- |
+| `INCOMPLETE`: hold dela, sem recibo | `PROMOTED` | `NOT_STARTED`: o hold foi trocado pelo da nova, e ela continua sem recibo | `COMPLETE` com `CONSISTENT` | {RU:334-340}, {UC:974-980}, {G2 §4.4:143} |
+| `INCOMPLETE`: hold dela, sem recibo | `FAILED` | `NOT_STARTED`: o hold foi trocado pelo da nova | `FAILED`, com os holds conservadores da nova | {RU:334-340}, {UC:974-980}, {CL05 §5.2:163} |
+| `INCOMPLETE`: hold dela, sem recibo | `REFUSED` | `INCOMPLETE`: nada foi gravado, e o hold dela fica | `NOT_STARTED` | {UC:533-538}, {CL05 §4:130}, {UC:974-978} |
+| recibo dela, como `COMPLETE` | `REFUSED` | a mesma classe do R-2: o recibo fica | `NOT_STARTED` | {UC:533-538}, {UC:981-989} |
+| `NOT_STARTED`: nem hold nem recibo dela | `PROMOTED` | `NOT_STARTED` | `COMPLETE` com `CONSISTENT` | {UC:974-980} |
+
+- **A saída do `inspect --operation <op antiga>`** segue a CL-09 §8.4 sobre essas unidades: 3 se sobrar `INCOMPLETE`, e 0 com só `COMPLETE` e `NOT_STARTED` {CL09 §8.4:642-645}.
+- **Todas `NOT_STARTED`, só num caso.** Quando a operação antiga não tinha recibo nenhum e a nova trocou todos os holds dela, o `inspect --operation <op antiga>` dá `NOT_STARTED` em todas as unidades do catálogo, não só nas de `REF`, com saída 0 {UC:901-903}.
   - Esse `NOT_STARTED` é o mesmo de um `op_id` errado, então a conferência é contra o registro (runbook `reconcile` §1.3).
-  - Um evento terminal sem recibo daria `CONFLICT` {G2 §4.1:108}.
-- **A descoberta, depois de saída 0.** Nenhum hold de `OP` nem da operação antiga {UC:838-853}.
+- **Fora da tabela.** Um evento terminal sem recibo daria `CONFLICT` {G2 §4.1:108}. Uma combinação que a tabela não tem não é prevista aqui: cada classe segue o runbook `reconcile` §5.2.
+- **A descoberta, depois de saída 0.** Nenhum hold de `OP` nem da operação antiga {UC:838-853}. Depois de saída 1, ela traz a operação antiga só se alguma unidade `REFUSED` tinha hold dela antes da recusa, e a nova só se alguma unidade saiu `FAILED`, pelos holds conservadores {CL05 §5.2:163}.
 - **Saída 1 ou 3 no `promote`.** As classes da operação nova e da antiga seguem o runbook `reconcile` §5.2. Um `repair` só roda se estiver na sequência; senão, janela nova {CL09 §10.1:846}.
 
 ## 7. Pontos de parada e quem decide

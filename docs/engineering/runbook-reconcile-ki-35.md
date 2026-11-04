@@ -281,10 +281,31 @@ O operador lê só campos estruturados: `classification`, `evidence`, `repaired`
 | `error.kind` `GATES` e `gates.passed` `null`, saída 3 | parar, sem nada escrito. `inspect` antes de tudo. Repetir só se a sequência listar a repetição; se persistir, o owner decide | {CL09 §8.1:603}, {CL09 §6.4:538} |
 | saída 2: configuração, janela ou preflight | nada foi lido nem escrito (I-2) | {CL09 §8.1:602}, {KI30 §8.4:271} |
 | saída 70 ou 130, ou nenhum relatório | interrupção (§9) | {CL09 §8.1:604}, {CL09 §8.1:607} |
-| alguma `CONFLICT` | §7: parar escritas | {KI33 §5.2:200} |
-| alguma `V1_HOLD` | parar escritas; o owner decide | {KI33 §5.2:199} |
-| algum `repaired` ou `unconfirmed` não vazio, sem `CONFLICT` nem `V1_HOLD` | `repair` número k+1, se k for menor que N, depois de observado o código. Se k = N, janela nova | {CL09 §8.4:649}, {G2 §5.1:230} |
-| `repaired` e `unconfirmed` vazios em todas as unidades | esta é a invocação de confirmação. **Saída 0:** concluído. **Saída 1:** há `FAILED` (§5.2). **Saída 3:** sobrou uma classe da regra 1 sem nada a escrever, e o §5.2 decide: `INCOMPLETE` vai para o runbook `resume`, `INDETERMINATE` se repete depois, e `PROMOTED_UNVERIFIED` ou `PROMOTED_INCOMPLETE` vai para o owner | {CL09 §8.4:640-645} |
+| alguma `CONFLICT` | §7: parar escritas, sem `repair` a mais. A saída é 3, e o `inspect` de controle (abaixo) vem antes de qualquer outra coisa, só como leitura (§7.1) | {KI33 §5.2:200}, {CL09 §8.1:603} |
+| alguma `V1_HOLD` | parar escritas, sem `repair` a mais; o owner decide. A saída é 3, e o `inspect` de controle vem antes de qualquer outra coisa, só como leitura | {KI33 §5.2:199}, {CL09 §8.1:603} |
+| algum `repaired` ou `unconfirmed` não vazio, sem `CONFLICT` nem `V1_HOLD` | a saída é 3, porque um `repair` que escreveu nunca sai com 0. O `inspect` de controle vem antes de qualquer outra coisa, e a tabela dele decide o passo seguinte. Nenhum `repair` sai direto deste relatório | {CL09 §8.4:643}, {CL09 §8.1:603}, {KI30 §8.4:266} |
+| `repaired` e `unconfirmed` vazios em todas as unidades | esta é a invocação de confirmação. **Saída 0:** concluído. **Saída 1:** há `FAILED` (§5.2). **Saída 3:** sobrou uma classe da regra 1 sem nada a escrever. O `inspect` de controle vem antes de qualquer outra coisa, e a tabela dele decide | {CL09 §8.4:640-645}, {CL09 §8.1:603} |
+
+**O `inspect` de controle, depois de cada saída 3 do `repair` número k.**
+- **Por que vem antes de tudo.** Depois da saída 3, o `inspect` vem antes de qualquer outra coisa {CL09 §8.1:603}. A saída 3 é interrupção, e na interrupção para-se e faz-se o `inspect` {KI30 §8.4:266}. Nem N nem a sequência autorizada dispensam esse diagnóstico. Ele também não substitui a confirmação, que continua sendo um `repair` (regra 2).
+- **Onde roda.** Na janela do `repair` k, depois de observado o código dele, com X-2 (§3.2) e as conferências do §2.1. É leitura e está na sequência autorizada, entre as escritas, sob as duas leituras da O-1 (§3.3).
+- **Sobre quais operações.** As que o `repair` k reconciliou, como no §9:
+  - com `--operation`, o `inspect --operation` dela;
+  - sem ele, o `inspect --operation` de cada `reconciliation.operations[].op_id` do relatório do `repair` k, um por vez, e um `inspect` por descoberta, que traz as unidades sem operação;
+  - nunca o `op_id` da própria invocação do `repair`. Nada é gravado sob ele, e o `inspect` dele só mostraria `NOT_STARTED` {G2 §5.1:179}, {G2 §5.2:324}, {UC:901-903}.
+
+**Depois do `inspect` de controle.** As linhas valem nesta ordem, e a primeira que casar decide. "Escreveu" quer dizer algum `repaired` ou `unconfirmed` não vazio no relatório do `repair` k.
+
+| Relatórios | Próximo passo | Fonte |
+| --- | --- | --- |
+| o `inspect` de controle sai com 2, 70 ou 130, ou sem relatório | interrupção (§9): repetir o `inspect` na mesma janela. Nenhum `repair` antes de um `inspect` de controle com relatório | {KI30 §8.4:271}, {CL09 §8.1:604} |
+| alguma `CONFLICT` no `inspect` | §7: parar escritas, sem `repair` a mais | {KI33 §5.2:200} |
+| alguma `V1_HOLD` no `inspect` | parar escritas, sem `repair` a mais; o owner decide | {KI33 §5.2:199} |
+| `NOT_STARTED` em toda unidade de uma operação que o `repair` k reconciliou | parar: o `inspect` não leu a operação reconciliada. Conferir o `op_id` contra o registro (§1.3). Se ele confere, nenhuma invocação da janela explica isso, porque o `repair` não apaga recibo nem libera hold de operação sem recibo (§12): é suspeita de escritor estranho (§9), e o owner decide (D-KI30-1) | {UC:901-903}, {G2 §5.2:264-268}, {KI30 §8.4:273} |
+| o `repair` k escreveu | `repair` número k+1. Com a O-1 (a), na mesma janela, se k for menor que N; se k = N, janela nova (§11). Com a (b), na janela própria, com o GO/NO_GO dela (§3.3) | {CL09 §8.4:649}, {G2 §5.1:230}, {KI30 §7.3:228} |
+| o `repair` k não escreveu, e o `inspect` mostra `INDETERMINATE` | nenhum `repair` agora. Um `inspect` coerente se repete mais tarde, e o resultado dele volta a esta tabela. Se o `INDETERMINATE` persistir, o owner decide (SH-04) | {CL05 §5.3:191}, {KI33 §5.2:201} |
+| o `repair` k não escreveu e teve `INDETERMINATE`, e o `inspect` não tem mais | a leitura que faltava concluiu. O `repair` número k+1 é a repetição que o contrato pede, com o N e as janelas da linha "o `repair` k escreveu" | {CL05 §5.3:191} |
+| o `repair` k não escreveu nem teve `INDETERMINATE` | foi a invocação de confirmação. Nenhum `repair` a mais: o §5.2 decide, unidade por unidade, pelas classes do `inspect`. `INCOMPLETE` vai para o runbook `resume`, e `PROMOTED_UNVERIFIED` ou `PROMOTED_INCOMPLETE` vai para o owner | {CL09 §8.4:649}, {G2 §5.2:262} |
 
 **Por que repetir é seguro e onde isso acaba.**
 - Cada invocação relê todos os fatos e só grava sob as pré-condições. O evento consistente não é regravado, e um membro já final é reconhecido sem nova escrita {G2 §5.1:230}, {G2 §5.2:324}.
@@ -294,7 +315,7 @@ O operador lê só campos estruturados: `classification`, `evidence`, `repaired`
 **`INDETERMINATE` na sequência.**
 - A classe não conclui. A ordem do contrato é repetir depois {CL05 §5.3:191}.
 - As causas são várias: uma leitura recusada, uma resposta perdida, a observação que mudou antes da primeira escrita do G2.2B {G2 §5.2:292}. O runbook não as distingue, porque a causa está em `detail`.
-- Com algo escrito na mesma invocação, a sequência segue até N. Sem nada escrito, ela para, e um `inspect` coerente se repete mais tarde. Se o `INDETERMINATE` persistir, o owner decide (SH-04) {KI33 §5.2:201}.
+- Com algo escrito na mesma invocação, o `inspect` de controle vem primeiro, e a sequência segue depois dele, até N. Sem nada escrito, decide o `inspect` de controle: se ele ainda mostra `INDETERMINATE`, nenhum `repair` agora, e um `inspect` coerente se repete mais tarde; se não mostra mais, o `repair` seguinte é a repetição. Se o `INDETERMINATE` persistir, o owner decide (SH-04) {KI33 §5.2:201}.
 
 ### 5.4 Encerramento
 
