@@ -147,7 +147,7 @@ jobs:
         timeout-minutes: 10
         run: |
           # As the CI (ci.yml): the package of this checkout with its aws extra, from the package index.
-          cd "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE" || exit 1
           python -m pip install '.[aws]'
 
       - name: Check the configuration and the catalog
@@ -156,7 +156,7 @@ jobs:
           # No client, no request: the configuration rules (prefix against the foundation names) and the
           # self-checks of the catalog, the matrix and the phase-1 tables.
           base="$RUNNER_TEMP/ki11"
-          cd "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE" || exit 1
           python -E -s -m hosted.ecr_model_conformance.harness --backend real --check-config \
             --account "$(cat "$base/config/account")" --role-arn "$(cat "$base/config/role_arn")" \
             --session-name "github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-ki11" \
@@ -184,7 +184,7 @@ jobs:
           python_bin="$(command -v python)"
           umask 077
           python3 -I "$GITHUB_WORKSPACE/hosted/ecr_model_conformance/oidc_token.py" "$base/identity/oidc-token"
-          cd "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE" || exit 1
           rc=0
           env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 AWS_EC2_METADATA_DISABLED=true \
             AWS_CONFIG_FILE="$base/identity/aws-config" AWS_SHARED_CREDENTIALS_FILE="$base/identity/no-credentials" \
