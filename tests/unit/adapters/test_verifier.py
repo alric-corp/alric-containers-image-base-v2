@@ -3,11 +3,14 @@
 Each test named after an id of CL-14 §6 (D-1 to D-6, V-1 to V-4, S-1, S-3, S-4) is the
 counterproof of that id: it fails if the rule is violated. Q-1 and Q-2 are in
 ``test_verifier_usecases``, S-2 and the process side of S-1, S-3 and S-4 in
-``tests/unit/drivers/test_verifier_tools``. Q-3 does not apply: with P-1 = A the verifier
-never consults the quarantine. Everything is offline, with scripted tools and synthetic
-markers in place of secrets.
+``tests/unit/drivers/test_verifier_tools``, the six evidences of the owner's decision on L-20
+in ``tests/unit/drivers/test_verifier_l20``. Q-3 does not apply: with P-1 = A the verifier
+never consults the quarantine. The classes F1, F2 and the names of the secret variables are
+the correction of the REVIEW_RESULT BLOCKED on c938755. Everything is offline, with
+scripted tools and synthetic markers in place of secrets.
 """
 import ast
+import base64
 import hashlib
 import inspect
 import json
@@ -16,9 +19,10 @@ import unittest
 
 from distroless_factory.adapters import verifier as module
 from distroless_factory.adapters.verifier import (
-    NO_SECRETS, VERSION_SOURCE, WITHHELD, Conclusion, DatabaseVersion, Ending, IndexObservation, Reading,
-    SecretEnvironment, Tool, ToolCall, ToolCompletion, ToolPins, ToolTimedOut, ToolUnavailable,
-    ToolsArtifactVerifier, VerifierDestination, VerifierTimeouts,
+    CHANGED_DURING_THE_CALL, NO_SECRETS, NOT_ACCEPTED, SESSION_CREDENTIALS, VERSION_SOURCE, Conclusion,
+    DatabaseVersion, Ending, IndexObservation, PlatformScan, Reading, SecretEnvironment, Tool, ToolCall,
+    ToolCompletion, ToolIsolationUnproven, ToolPins, ToolTimedOut, ToolUnavailable, ToolsArtifactVerifier,
+    VerifierDestination, VerifierTimeouts,
 )
 from distroless_factory.lifecycle.model import Environment, Gate, GateResult, GateStatus
 from distroless_factory.lifecycle.ports import (
@@ -26,9 +30,9 @@ from distroless_factory.lifecycle.ports import (
 )
 from tests.contracts.test_fixture_integrity import FORBIDDEN
 from tests.unit.adapters.verifier_doubles import (
-    DATABASE_DIRECTORY, FIXTURES, MARKERS, PINS, PLATFORMS, PRODUCER, SECRET_NAMES, Credentials, Index, Judge,
-    ScriptedTools, Trust, candidate, completion, contains_marker, cosign_version, destination, digest, fixture,
-    reference_of, trivy_report, trivy_version, verifier,
+    DATABASE_DIRECTORY, DERIVED, FIXTURES, MARKERS, PINS, PLATFORMS, PRODUCER, SECRET_NAMES, Credentials, Index,
+    Judge, ScriptedTools, Trust, candidate, completion, contains_derivative, contains_marker, cosign_version,
+    derivatives, destination, digest, fixture, reference_of, trivy_report, trivy_version, verifier,
 )
 
 DEV, HOM = Environment.DEV, Environment.HOM
@@ -212,15 +216,17 @@ class D3CoverageTests(VerifierCase):
         self.build(trust=Trust(Conclusion(False, 'signature not accepted')))
         results = self.verify()
         self.assertEqual([result.status for result in results], [GateStatus.FAILED, GateStatus.PASSED])
-        self.assertEqual(results[0].detail, 'signature not accepted')
+        self.assertEqual(results[0].detail, NOT_ACCEPTED[Gate.TRUST])
 
     def test_d3_a_failed_scan_is_returned_with_its_reason(self):
         self.build(judge=Judge(Conclusion(False, 'CVE-2099-0001 in synthetic-lib')))
         results = self.verify()
         self.assertEqual([result.status for result in results], [GateStatus.PASSED, GateStatus.FAILED])
+        self.assertEqual(results[1].detail, NOT_ACCEPTED[Gate.SCAN])
 
     def test_d3_a_check_without_reason_or_with_another_answer_concludes_nothing(self):
-        for answer in (Conclusion(False, '  '), Conclusion('yes'), None):
+        for answer in (Conclusion(False, '  '), Conclusion('yes'), Conclusion(1), None,
+                       type('Subclass', (Conclusion,), {})(True)):
             with self.subTest(answer=answer):
                 self.build(judge=Judge(answer))
                 self.assertNeverPassed()
@@ -255,15 +261,20 @@ class D4AbsenceTests(VerifierCase):
 
 
 class D5ErrorMappingTests(VerifierCase):
-    def test_d5_access_denied_and_unknown_outcomes_of_the_index_read_propagate(self):
-        for error, ending in ((AccessDenied('403'), Ending.ACCESS_DENIED), (Indeterminate('5xx'), Ending.INDETERMINATE),
-                              (Indeterminate('lost response'), Ending.INDETERMINATE),
-                              (RecordConflict('conflict'), Ending.RECORD_CONFLICT),
-                              (RecordIntegrityError('bad bytes'), Ending.RECORD_INTEGRITY)):
+    def test_d5_errors_of_the_index_read_keep_their_class_with_this_modules_text(self):
+        for error, ending in ((AccessDenied('k20-reader-403'), Ending.ACCESS_DENIED),
+                              (Indeterminate('k20-reader-5xx'), Ending.INDETERMINATE),
+                              (Indeterminate('k20-reader-lost-response'), Ending.INDETERMINATE),
+                              (RecordConflict('k20-reader-conflict'), Ending.RECORD_CONFLICT),
+                              (RecordIntegrityError('k20-reader-bad-bytes'), Ending.RECORD_INTEGRITY),
+                              (RuntimeError('k20-reader-bug'), Ending.INDETERMINATE)):
             with self.subTest(error=error):
                 self.build(index=Index(error=error))
-                self.assertNeverPassed(type(error))
+                caught = self.assertNeverPassed(Indeterminate if type(error) is RuntimeError else type(error))
                 self.assertEqual(self.record().ending, ending)
+                self.assertNotIn(str(error), str(caught))
+                self.assertTrue(str(caught).startswith('ArtifactVerifier: the index read '))
+                self.assertIsNone(caught.__context__)
 
     def test_d5_a_documented_denial_code_from_the_scan_is_access_denied(self):
         for stderr in (b'GET https://registry.example.test/v2/: UNAUTHORIZED: authentication required',
@@ -318,13 +329,14 @@ class D5ErrorMappingTests(VerifierCase):
         self.assertNeverPassed()
         self.assertEqual(self.tools.scans(), [])
 
-    def test_d5_errors_of_the_injected_checks_propagate(self):
-        for error in (AccessDenied('x'), Indeterminate('y')):
+    def test_d5_errors_of_the_injected_checks_keep_their_class_and_never_pass(self):
+        for error in (AccessDenied('x'), Indeterminate('y'), RuntimeError('z')):
             with self.subTest(error=error):
+                kind = Indeterminate if type(error) is RuntimeError else type(error)
                 self.build(trust=Trust(error=error))
-                self.assertNeverPassed(type(error))
+                self.assertNeverPassed(kind)
                 self.build(judge=Judge(error=error))
-                self.assertNeverPassed(type(error))
+                self.assertNeverPassed(kind)
 
 
 class D6ToolEndTests(VerifierCase):
@@ -340,14 +352,25 @@ class D6ToolEndTests(VerifierCase):
                 self.build(tools=ScriptedTools({('trivy', 'image', 'linux/arm64'): answer}))
                 self.assertNeverPassed()
 
-    def test_d6_a_tool_that_writes_into_the_isolated_directory_concludes_nothing(self):
-        for key in (('trivy', 'image', 'linux/amd64'), ('cosign', 'version')):
+    def test_d6_a_run_without_proof_of_an_untouched_isolated_directory_concludes_nothing(self):
+        for key in (('trivy', 'image', 'linux/amd64'), ('cosign', 'version'), ('trivy', 'version')):
             with self.subTest(key=key):
-                self.build(tools=ScriptedTools({key: completion(cosign_version() if key[0] == 'cosign'
-                                                                else trivy_report(self.reference, 'linux/amd64'),
-                                                                isolated_writes=('config.json',))}))
+                output = {'cosign': cosign_version(), 'trivy': trivy_version()}[key[0]] if key[1] == 'version' \
+                    else trivy_report(self.reference, 'linux/amd64')
+                self.build(tools=ScriptedTools({key: completion(output, isolated_untouched=False)}))
                 self.assertNeverPassed()
 
+    def test_d6_a_transport_that_could_not_seal_the_directory_concludes_nothing(self):
+        self.build(tools=ScriptedTools({('trivy', 'image', 'linux/amd64'): ToolIsolationUnproven('trivy')}))
+        caught = self.assertNeverPassed()
+        self.assertIn('isolation could not be proven', str(caught))
+
+    def test_d6_a_transport_answer_of_another_type_concludes_nothing(self):
+        subclass = type('Subclass', (ToolCompletion,), {})
+        for answer in (subclass(0, trivy_report(self.reference, 'linux/amd64'), b'', True), object()):
+            with self.subTest(answer=type(answer).__name__):
+                self.build(tools=ScriptedTools({('trivy', 'image', 'linux/amd64'): answer}))
+                self.assertNeverPassed()
 
 
 class IncrementBoundaryTests(VerifierCase):
@@ -433,7 +456,9 @@ class V2PinTests(VerifierCase):
                                                       completion(trivy_version('0.74.1'))]})
         self.build(tools=tools)
         self.assertNeverPassed()
-        self.assertEqual(self.record().trivy_after_scan.executed, Reading('0.74.1'))
+        # Printed after Trivy held the call's secret, and different: not kept (F2 correction).
+        self.assertEqual(self.record().trivy_after_scan.executed, Reading(reason=CHANGED_DURING_THE_CALL))
+        self.assertEqual(self.record().trivy.executed, Reading('0.74.0'))
 
 
 class V3DatabaseTests(VerifierCase):
@@ -467,7 +492,9 @@ class V3DatabaseTests(VerifierCase):
                                                       completion(trivy_version(database=later))]})
         self.build(tools=tools)
         self.assertNeverPassed()
-        self.assertEqual(self.record().vulnerability_db_after_scan.updated_at, Reading('2026-11-03T06:00:00Z'))
+        self.assertEqual(self.record().vulnerability_db_after_scan.updated_at,
+                         Reading(reason=CHANGED_DURING_THE_CALL))
+        self.assertEqual(self.record().vulnerability_db.updated_at, Reading('2026-11-03T00:00:00Z'))
 
 
 class V4RecordOnEveryEndingTests(VerifierCase):
@@ -571,24 +598,23 @@ class SecretTests(VerifierCase):
                 except (Indeterminate, AccessDenied) as error:
                     outcome = error
                     self.assertIsNone(error.__context__)
-                self.assertFalse(contains_marker(outcome), f'{name}: {outcome!r}')
-                self.assertFalse(contains_marker(self.verifier.records()), name)
-                if isinstance(outcome, tuple):
-                    self.assertTrue(any(WITHHELD in result.detail for result in outcome)
-                                    or not any(marker in result.detail for result in outcome))
+                    self.assertIsNone(error.__cause__)
+                self.assertFalse(contains_derivative(outcome), f'{name}: {outcome!r}')
+                self.assertFalse(contains_derivative(self.verifier.records()), name)
 
-    def test_s3_a_failed_detail_carrying_a_secret_is_withheld(self):
+    def test_s3_a_failed_detail_is_this_modules_text_whatever_the_check_wrote(self):
         self.build(judge=Judge(Conclusion(False, f'blocked by {MARKERS[1]}')))
         results = self.verify()
-        self.assertEqual(results[1].detail, WITHHELD)
+        self.assertEqual(results[1].detail, NOT_ACCEPTED[Gate.SCAN])
 
     def test_s3_credential_errors_are_replaced_without_their_text(self):
         for error, kind in ((AccessDenied(f'denied for {MARKERS[1]}'), AccessDenied),
-                            (Indeterminate(f'expired {MARKERS[2]}'), Indeterminate)):
+                            (Indeterminate(f'expired {MARKERS[2]}'), Indeterminate),
+                            (KeyError(base64.b64encode(MARKERS[2].encode()).decode()), Indeterminate)):
             with self.subTest(error=error):
                 self.build(credentials=Credentials(error=error))
                 caught = self.assertNeverPassed(kind)
-                self.assertFalse(contains_marker(caught))
+                self.assertFalse(contains_derivative(caught))
                 self.assertIsNone(caught.__context__)
                 self.assertEqual(self.tools.scans(), [])
 
@@ -604,12 +630,6 @@ class SecretTests(VerifierCase):
         with self.assertRaises(TypeError):
             __import__('pickle').dumps(secrets)
 
-    def test_s3_secret_names_are_checked(self):
-        for items in ((('PATH', 'x'),), (('HOME', 'x'),), (('DOCKER_CONFIG', 'x'),), (('lower', 'x'),),
-                      (('AWS_X', ''),), (('AWS_X', 'a\x00b'),), (('AWS_X', 'a'), ('AWS_X', 'b'))):
-            with self.subTest(items=items), self.assertRaises(ValueError):
-                SecretEnvironment(items)
-
     def test_s4_no_secret_survives_the_call_in_the_verifier_even_on_failure(self):
         scenarios = (dict(), dict(tools=self.hostile_tools()),
                      dict(tools=ScriptedTools({('trivy', 'image', 'linux/arm64'): ToolTimedOut('trivy')})),
@@ -620,13 +640,291 @@ class SecretTests(VerifierCase):
                 self.build(**options)
                 try:
                     self.verify()
-                except (Indeterminate, RuntimeError):
+                except Indeterminate:
                     pass
                 own = {name: getattr(self.verifier, name) for name in type(self.verifier).__slots__
                        if name not in INJECTED}
-                self.assertFalse(contains_marker(own))
+                self.assertFalse(contains_derivative(own))
                 self.assertIs(self.verifier._tools, self.tools)
                 self.assertIs(self.verifier._credentials, self.credentials)
+
+
+class SecretNameTests(VerifierCase):
+    """Owner's decision on L-20: only the temporary AWS session credentials, all three or none."""
+
+    def test_the_secret_variables_are_exactly_the_aws_session_credentials(self):
+        self.assertEqual(SESSION_CREDENTIALS, ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN'))
+        self.assertEqual(SecretEnvironment(tuple(zip(SECRET_NAMES, MARKERS))).names(), SECRET_NAMES)
+        reordered = tuple(reversed(tuple(zip(SECRET_NAMES, MARKERS))))
+        self.assertEqual(set(SecretEnvironment(reordered).names()), set(SESSION_CREDENTIALS))
+        self.assertFalse(SecretEnvironment())
+
+    def test_any_other_name_or_an_incomplete_set_is_refused_without_naming_it(self):
+        refused = ('TRIVY_USERNAME', 'TRIVY_PASSWORD', 'TRIVY_REGISTRY_TOKEN', 'AWS_PROFILE', 'AWS_REGION',
+                   'GITHUB_TOKEN', 'PATH', 'HOME', 'DOCKER_CONFIG', 'AWS_EC2_METADATA_DISABLED', 'lower')
+        cases = [((name, 'x'),) for name in refused]
+        cases += [tuple(zip(SECRET_NAMES[:2], MARKERS)), tuple(zip(SECRET_NAMES[1:], MARKERS)),
+                  (*zip(SECRET_NAMES, MARKERS), ('TRIVY_PASSWORD', 'x')),
+                  (*zip(SECRET_NAMES, MARKERS), (SECRET_NAMES[0], 'again'))]
+        cases += [tuple((name, value) for name, value in zip(SECRET_NAMES, ('', 'b', 'c'))),
+                  tuple((name, value) for name, value in zip(SECRET_NAMES, ('a\x00', 'b', 'c')))]
+        for items in cases:
+            with self.subTest(names=[name for name, _ in items]):
+                with self.assertRaises(ValueError) as caught:
+                    SecretEnvironment(items)
+                for name, value in items:
+                    self.assertNotIn(name, str(caught.exception))
+                    if len(value) > 1:
+                        self.assertNotIn(value, str(caught.exception))
+
+    def test_a_provider_that_offers_another_name_gets_no_scan_and_no_text_out(self):
+        for names in ((('TRIVY_USERNAME', 'TRIVY_PASSWORD', 'TRIVY_REGISTRY_TOKEN')),
+                      ('TRIVY_PASSWORD', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN'),
+                      ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'TRIVY_REGISTRY_TOKEN')):
+            with self.subTest(names=names):
+                self.build(credentials=Credentials(names=names))
+                caught = self.assertNeverPassed()
+                self.assertEqual(self.tools.scans(), [])
+                self.assertFalse(contains_derivative(caught))
+                self.assertFalse(contains_derivative(self.verifier.records()))
+
+    def test_an_answer_built_around_the_validation_is_refused_by_the_verifier_too(self):
+        def bypass(items):
+            built = object.__new__(SecretEnvironment)
+            object.__setattr__(built, '_items', items)
+            return built
+        subclass = type('Subclass', (SecretEnvironment,), {'__slots__': ()})
+        answers = {
+            'trivy password': bypass((('TRIVY_PASSWORD', MARKERS[1]),)),
+            'trivy token with the aws names': bypass((*zip(SECRET_NAMES, MARKERS), ('TRIVY_REGISTRY_TOKEN', 'x'))),
+            'incomplete': bypass(tuple(zip(SECRET_NAMES[:2], MARKERS))),
+            'not text': bypass(tuple(zip(SECRET_NAMES, (1, 2, 3)))),
+            'empty value': bypass(tuple(zip(SECRET_NAMES, ('', 'b', 'c')))),
+            'no items': object.__new__(SecretEnvironment),
+            'subclass': subclass(tuple(zip(SECRET_NAMES, MARKERS))),
+            'mapping': dict(zip(SECRET_NAMES, MARKERS)),
+        }
+        for name, answer in answers.items():
+            with self.subTest(answer=name):
+                self.build(credentials=Credentials(answer=answer))
+                caught = self.assertNeverPassed()
+                self.assertEqual(self.tools.scans(), [])
+                self.assertFalse(contains_derivative(caught))
+
+    def test_without_credentials_the_scan_runs_with_no_secret(self):
+        self.build(credentials=Credentials(answer=SecretEnvironment()))
+        self.verify()
+        self.assertTrue(all(call.secrets.names() == () for call in self.tools.calls))
+
+
+class EmptyFindingsJudge:
+    """An injected test policy that rejects any finding; it chooses no production policy."""
+
+    def __init__(self):
+        self.calls, self.scans = 0, None
+
+    def judge(self, environment, image, scans):
+        self.calls, self.scans = self.calls + 1, scans
+        assert all(isinstance(scan, PlatformScan) for scan in scans)
+        clear = all(not scan.findings for scan in scans)
+        return Conclusion(clear, '' if clear else 'synthetic finding present')
+
+
+class F1ReportTypeTests(VerifierCase):
+    """REVIEW_RESULT F1: only the JSON forms Trivy v0.74.0 writes mean "no finding" (pkg/types)."""
+
+    def scan_with(self, change):
+        def answer(call):
+            platform = call.arguments[call.arguments.index('--platform') + 1]
+            document = json.loads(trivy_report(call.arguments[-1], platform))
+            change(document)
+            return completion(json.dumps(document).encode())
+        tools = ScriptedTools({('trivy', 'image', platform): answer for platform in PLATFORMS})
+        judge = EmptyFindingsJudge()
+        self.build(tools=tools, judge=judge)
+        return judge
+
+    def assertUnreadable(self, change):
+        judge = self.scan_with(change)
+        self.assertNeverPassed()
+        self.assertEqual(judge.calls, 0)
+
+    def test_f1_invalid_vulnerability_values_are_indeterminate_never_an_empty_scan(self):
+        for bad in (False, 0, '', {}, {'unexpected': 'value'}, None, True, 1, 0.0, 'text', [None], [[]], [0]):
+            with self.subTest(vulnerabilities=bad):
+                self.assertUnreadable(lambda document, bad=bad: document['Results'][0].update(Vulnerabilities=bad))
+
+    def test_f1_the_valid_forms_of_no_finding_are_absence_and_the_empty_list(self):
+        for name, change in (('absent', lambda document: document['Results'][0].pop('Vulnerabilities')),
+                             ('empty list', lambda document: document['Results'][0].update(Vulnerabilities=[])),
+                             ('no results', lambda document: document.pop('Results')),
+                             ('empty results', lambda document: document.update(Results=[]))):
+            with self.subTest(form=name):
+                judge = self.scan_with(change)
+                self.assertEqual([result.status for result in self.verify()], [GateStatus.PASSED, GateStatus.PASSED])
+                self.assertEqual(judge.calls, 1)
+
+    def test_f1_the_valid_fixture_with_a_finding_fails_the_same_judge(self):
+        judge = self.scan_with(lambda document: None)
+        self.assertEqual([result.status for result in self.verify()], [GateStatus.PASSED, GateStatus.FAILED])
+        self.assertEqual(judge.calls, 1)
+
+    def test_f1_the_other_fields_of_the_report_are_read_by_type_too(self):
+        cases = {
+            'results false': lambda d: d.update(Results=False),
+            'results object': lambda d: d.update(Results={}),
+            'results null': lambda d: d.update(Results=None),
+            'results text': lambda d: d.update(Results=''),
+            'result not an object': lambda d: d.update(Results=[[]]),
+            'target missing': lambda d: d['Results'][0].pop('Target'),
+            'target not text': lambda d: d['Results'][0].update(Target=0),
+            'os false': lambda d: d['Metadata'].update(OS=False),
+            'os text': lambda d: d['Metadata'].update(OS='wolfi'),
+            'os null': lambda d: d['Metadata'].update(OS=None),
+            'os empty': lambda d: d['Metadata'].update(OS={}),
+            'os family not text': lambda d: d['Metadata']['OS'].update(Family=1),
+            'os name missing': lambda d: d['Metadata']['OS'].pop('Name'),
+            'schema float': lambda d: d.update(SchemaVersion=2.0),
+            'schema text': lambda d: d.update(SchemaVersion='2'),
+            'schema missing': lambda d: d.pop('SchemaVersion'),
+            'artifact not text': lambda d: d.update(ArtifactName=['x']),
+            'metadata null': lambda d: d.update(Metadata=None),
+            'config os not text': lambda d: d['Metadata']['ImageConfig'].update(os=None),
+            'variant null': lambda d: d['Metadata']['ImageConfig'].update(variant=None),
+            'finding field null': lambda d: d['Results'][0]['Vulnerabilities'][0].update(FixedVersion=None),
+            'finding id empty': lambda d: d['Results'][0]['Vulnerabilities'][0].update(VulnerabilityID=''),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                self.assertUnreadable(change)
+
+    def test_f1_without_a_detected_os_the_scan_is_read_and_says_so(self):
+        # Metadata.OS is omitempty: absent means Trivy detected no OS; the judge sees '' (increment 3).
+        judge = self.scan_with(lambda document: document['Metadata'].pop('OS'))
+        self.verify()
+        self.assertEqual(judge.calls, 1)
+        self.assertEqual({(scan.os_family, scan.os_name) for scan in judge.scans}, {('', '')})
+
+    def test_f1_repeated_keys_and_non_json_constants_are_unreadable(self):
+        report = trivy_report(self.reference, 'linux/amd64').decode()
+        clean = report.replace('"Vulnerabilities": [', '"Vulnerabilities": [], "Vulnerabilities": [', 1)
+        self.assertNotEqual(clean, report)
+        cases = {
+            'repeated vulnerabilities': clean,
+            'repeated results': report[:-1] + ', "Results": []}',
+            'nan': report.replace('"SchemaVersion": 2', '"SchemaVersion": 2, "Size": NaN', 1),
+            'infinity': report.replace('"SchemaVersion": 2', '"SchemaVersion": 2, "Size": Infinity', 1),
+            'deep': '[' * 100000 + ']' * 100000,
+        }
+        for name, text in cases.items():
+            with self.subTest(case=name):
+                tools = ScriptedTools({('trivy', 'image', 'linux/amd64'): completion(text.encode())})
+                judge = EmptyFindingsJudge()
+                self.build(tools=tools, judge=judge)
+                self.assertNeverPassed()
+                self.assertEqual(judge.calls, 0)
+
+    def test_f1_version_outputs_with_repeated_keys_are_not_determined(self):
+        doubled = b'{"gitVersion": "v3.1.3", "gitVersion": "v3.1.3"}'
+        self.build(tools=ScriptedTools({('cosign', 'version'): completion(doubled)}))
+        self.assertNeverPassed()
+        self.assertEqual(self.record().cosign.executed.state, 'NOT_DETERMINED')
+
+
+class F2DiagnosticTests(VerifierCase):
+    """REVIEW_RESULT F2: no secret and no reversible form of it in an exception, detail or record."""
+
+    ERRORS = (AccessDenied, Indeterminate, RecordConflict, RecordIntegrityError, ValueError, KeyError,
+              RuntimeError, SystemExit, KeyboardInterrupt, type('Custom', (BaseException,), {}))
+    KEPT = {AccessDenied: AccessDenied, RecordConflict: RecordConflict, RecordIntegrityError: RecordIntegrityError,
+            KeyboardInterrupt: KeyboardInterrupt}
+
+    def injected(self, where, error):
+        if where == 'index':
+            return dict(index=Index(error=error))
+        if where == 'trust':
+            return dict(trust=Trust(error=error))
+        if where == 'judge':
+            return dict(judge=Judge(error=error))
+        if where == 'credentials':
+            return dict(credentials=Credentials(error=error))
+        return dict(tools=ScriptedTools({('trivy', 'image', 'linux/amd64'): error}))
+
+    def raised(self, expected):
+        """The exception of ``verify``, with its traceback (``assertRaises`` drops it)."""
+        error = None
+        try:
+            self.verify()
+        except BaseException as caught:  # noqa: BLE001 - the test inspects whatever leaves verify
+            error = caught
+        self.assertIs(type(error), expected)
+        return error
+
+    def assertClean(self, caught):
+        self.assertFalse(contains_derivative(caught), repr(caught))
+        self.assertIsNone(caught.__context__)
+        self.assertIsNone(caught.__cause__)
+        frames, tb = [], caught.__traceback__
+        while tb is not None:
+            frames.append(tb.tb_frame)
+            tb = tb.tb_next
+        self.assertEqual(frames[-1].f_code.co_name, 'verify')
+        local = {name: value for name, value in frames[-1].f_locals.items() if name != 'self'}
+        self.assertFalse(contains_derivative(local))
+        self.assertFalse(contains_derivative(self.verifier.records()))
+
+    def test_f2_no_error_of_injected_code_leaves_with_its_text_class_or_traceback(self):
+        for where in ('index', 'trust', 'judge', 'credentials', 'transport'):
+            for kind in self.ERRORS:
+                for form in derivatives(MARKERS[2]):
+                    error = kind(f'synthetic failure: {form}')
+                    with self.subTest(where=where, error=kind.__name__, form=form[:12]):
+                        self.build(**self.injected(where, error))
+                        expected = self.KEPT.get(kind, Indeterminate)
+                        if where == 'transport' and kind is not KeyboardInterrupt:
+                            expected = Indeterminate
+                        self.assertClean(self.raised(expected))
+                        self.assertEqual(self.record().results, ())
+
+    def test_f2_the_reviewers_reproductions(self):
+        self.build(judge=Judge(error=Indeterminate('synthetic scan failure: ' + MARKERS[2])))
+        self.assertClean(self.raised(Indeterminate))
+        encoded = base64.b64encode(MARKERS[2].encode()).decode()
+        self.build(judge=Judge(Conclusion(False, 'synthetic diagnostic: ' + encoded)))
+        results = self.verify()
+        self.assertEqual(results[1].detail, NOT_ACCEPTED[Gate.SCAN])
+        self.assertNotIn(encoded, repr(results) + repr(self.verifier.records()))
+
+    def test_f2_a_check_detail_in_any_reversible_form_is_never_reproduced(self):
+        for form in DERIVED:
+            for gate, options in ((Gate.TRUST, dict(trust=Trust(Conclusion(False, form)))),
+                                  (Gate.SCAN, dict(judge=Judge(Conclusion(False, form))))):
+                with self.subTest(gate=gate, form=form[:12]):
+                    self.build(**options)
+                    results = self.verify()
+                    failed, = [result for result in results if result.status is GateStatus.FAILED]
+                    self.assertEqual(failed.detail, NOT_ACCEPTED[gate])
+                    self.assertFalse(contains_derivative(results))
+                    self.assertFalse(contains_derivative(self.verifier.records()))
+
+    def test_f2_a_version_printed_after_the_scans_is_kept_only_when_unchanged(self):
+        # A Trivy that held the secret prints a pin-shaped version carrying a reversible form of it.
+        carried = '0.74.0-' + base64.b64encode(MARKERS[0].encode()).decode().rstrip('=')
+        self.assertIsNotNone(module.TOOL_VERSION.fullmatch(carried))
+        tools = ScriptedTools({('trivy', 'version'): [completion(trivy_version()), completion(trivy_version(carried))]})
+        self.build(tools=tools)
+        caught = self.assertNeverPassed()
+        self.assertFalse(contains_derivative(caught))
+        self.assertFalse(contains_derivative(self.verifier.records()))
+
+    def test_f2_tool_output_that_carries_a_reversible_form_never_reaches_the_outcome(self):
+        for form in derivatives(MARKERS[1]):
+            for stdout, code, stderr in ((form.encode(), 1, form.encode()), (b'', 1, f'DENIED: {form}'.encode()),
+                                         (trivy_report(self.reference, 'linux/amd64', artifact_name=form), 0, b'')):
+                with self.subTest(form=form[:12], code=code):
+                    self.build(tools=ScriptedTools({('trivy', 'image', 'linux/amd64'): completion(stdout, code, stderr)}))
+                    expected = AccessDenied if stderr.startswith(b'DENIED') else Indeterminate
+                    self.assertClean(self.raised(expected))
 
 
 class FixtureTests(unittest.TestCase):

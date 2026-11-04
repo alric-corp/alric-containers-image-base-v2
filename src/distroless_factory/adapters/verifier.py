@@ -15,7 +15,8 @@ One call of ``verify``, in order:
 2. the versions, ``cosign version --json`` and ``trivy version --format json``, read from
    the tools themselves and compared with the pins (§4.2 items 1 and 4);
 3. the index read: confirmed absence fails both gates and says nothing was verified
-   (§2.4); a different digest fails both gates (§2.2 rule 2); an error propagates (§2.3);
+   (§2.4); a different digest fails both gates (§2.2 rule 2); an error ends the call with
+   its class (§2.3);
 4. with both tools at their pins and the vulnerability database identified (§2.3, §4.2
    item 3): TRUST through the injected check; SCAN as one Trivy scan per platform of the
    index (Trivy loads ``linux/amd64`` unless told otherwise), the database never updated,
@@ -32,12 +33,26 @@ schema and binding in the command-line report belong to the CL-09 §9 amendment,
 Quarantine (P-1 = A): this verifier never consults it and receives no ``PolicyProvider``.
 The plan and the lock refuse a quarantined index digest (CL-08 §7.4).
 
-Secrets (§5.1, owner's strict reading of L-20): a secret comes only from the injected
-``RegistryCredentials``. It is requested once per call, only when the scans are about to
-run, and goes only into ``ToolCall.secrets``, which the transport turns into the child's
-environment. It never enters an argument, a record, a ``detail`` or a message. Text that
-reaches a ``detail``, a record or a message is built here from validated fields; text that
-comes from a tool or an injected check is withheld when it contains a secret value.
+Secrets (§5.1, owner's decision on L-20, #25): a secret comes only from the injected
+``RegistryCredentials``, as the temporary credentials of an AWS session: exactly
+``AWS_ACCESS_KEY_ID``, ``AWS_SECRET_ACCESS_KEY`` and ``AWS_SESSION_TOKEN``, the variables the
+AWS SDK for Go V2 inside Trivy reads (AWS SDKs reference guide). Any other name, including
+``TRIVY_USERNAME``, ``TRIVY_PASSWORD`` and ``TRIVY_REGISTRY_TOKEN``, is refused and the scan
+does not run. The secret is requested once per call, only when the scans are about to run,
+and goes only into ``ToolCall.secrets``, which the transport turns into the child's
+environment.
+
+What reaches a ``detail``, a record or an exception is text of this module, built from the
+call's environment, the candidate, validated digests and platforms, tool names and
+integers. No text that a tool printed after it held the call's secret, and no text or
+exception of injected code (index read, checks, credentials provider, transport), is
+reproduced: an injected check that is not satisfied gives a fixed ``detail``, and an
+injected error ends the call as a new exception of the same port class with a message of
+this module, raised outside the handler, so ``__cause__`` and ``__context__`` stay empty and
+its traceback holds no frame below ``verify``. That covers the secret and every derivative of it,
+reversible or not, in that text. The values a tool prints that the record keeps (versions,
+database schema and times) are read before the call's secret exists, through strict
+formats; after the scans they are kept only when equal to the first read.
 
 What the mechanisms cover, and what they do not:
 
@@ -49,9 +64,16 @@ What the mechanisms cover, and what they do not:
   between the version read and the scan is not detected; the Trivy version and the
   database identity are read again after the scans, which detects a change between the two
   reads, not one that leaves the metadata unchanged.
-- Secrets: only the literal secret values are looked for in tool text; an encoded form
-  printed by a tool is not recognized. The secret stays in this process's memory and in
-  the child's environment during the call. The strict reading does not cover that.
+- Reports: only the JSON forms the pinned Trivy writes (``omitempty`` fields absent, lists,
+  strings) are read; any other type, a repeated key or a non-JSON constant is
+  ``Indeterminate``, never an empty scan.
+- Secrets: the secret stays in this process's memory and in the child's environment during
+  the call; the owner's decision states that limit. A tool that kept a secret of an earlier
+  call outside the isolated directory and printed it inside a version string in the pin's
+  format would not be recognized; the writes outside that directory are the M3-11 proof.
+- Isolation: a run counts only when the transport proves that the isolated directory
+  received nothing during it (``ToolCompletion.isolated_untouched``); without that proof the
+  call is ``Indeterminate``.
 - Access: a tool failure is ``AccessDenied`` only when its error output carries a
   documented denial code (OCI distribution ``UNAUTHORIZED`` or ``DENIED``, AWS
   ``AccessDeniedException``). Any other failure is ``Indeterminate``. If the wording
@@ -67,7 +89,7 @@ from typing import Protocol, runtime_checkable
 from distroless_factory.lifecycle.identity import ProducerIdentity
 from distroless_factory.lifecycle.model import DIGEST, Environment, Gate, GateResult, GateStatus, ImageCandidate
 from distroless_factory.lifecycle.ports import (
-    AccessDenied, Indeterminate, PortError, RecordConflict, RecordIntegrityError,
+    AccessDenied, Indeterminate, RecordConflict, RecordIntegrityError,
 )
 
 TOOL_VERSION = re.compile(r'v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]{1,40})?')
@@ -75,14 +97,20 @@ MOMENT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.
 PLATFORM = re.compile(r'[a-z0-9]+/[a-z0-9_]+(?:/[a-z0-9]+)?')
 REGISTRY = re.compile(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::[0-9]{1,5})?')
 REPOSITORY = re.compile(r'[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*')
-ENVIRONMENT_NAME = re.compile(r'[A-Z_][A-Z0-9_]*')
+# The only secret variables of a child process: the temporary credentials of an AWS session
+# (owner's decision on L-20; AWS SDKs reference guide, "AWS access keys"). All three or none.
+SESSION_CREDENTIALS = ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN')
 # Variables the transport sets itself; a secret never takes one of these names.
 RESERVED_ENVIRONMENT = frozenset({'PATH', 'HOME', 'DOCKER_CONFIG', 'AWS_EC2_METADATA_DISABLED'})
 # Denial codes from the OCI distribution specification and the AWS common errors.
 DENIAL_CODES = re.compile(r'\b(?:UNAUTHORIZED|DENIED|AccessDeniedException)\b')
-ZERO_MOMENT = '0001-01-01T00:00:00Z'
 VERSION_SOURCE = 'read from the running tool'
 WITHHELD = '<withheld: the text contained a secret value>'
+CHANGED_DURING_THE_CALL = 'differs from the read before the scans; the value is not kept'
+# The detail of a gate an injected check did not accept: the check's own text is never
+# reproduced (CL-14 §5.1 rule 4), so the reason is this module's.
+NOT_ACCEPTED = {Gate.TRUST: 'the signature check did not accept the image (its own text is not reproduced)',
+                Gate.SCAN: 'the scan policy did not accept the scans (its own text is not reproduced)'}
 REPORT_SCHEMA = 2
 _GRACE_SECONDS = 30
 
@@ -106,24 +134,28 @@ class ToolTimedOut(ToolError):
     """The tool did not end within the call's timeout; the transport killed it."""
 
 
+class ToolIsolationUnproven(ToolError):
+    """The transport could not prove the isolated directory would receive nothing: not run."""
+
+
 class SecretEnvironment:
-    """Variables for one child process. Their values are secrets: never shown, never kept."""
+    """Variables for one child process. Their values are secrets: never shown, never kept.
+
+    Either empty or exactly ``SESSION_CREDENTIALS``; the messages name neither a variable nor
+    a value.
+    """
 
     __slots__ = ('_items',)
 
     def __init__(self, items: tuple[tuple[str, str], ...] = ()) -> None:
-        if not isinstance(items, tuple) or not all(isinstance(item, tuple) and len(item) == 2 for item in items):
+        if type(items) is not tuple or not all(type(item) is tuple and len(item) == 2 for item in items):
             raise TypeError('secret variables must be a tuple of (name, value) pairs')
         names = [name for name, _ in items]
-        for name, value in items:
-            if not isinstance(name, str) or ENVIRONMENT_NAME.fullmatch(name) is None:
-                raise ValueError(f'not a variable name: {name!r}')
-            if name in RESERVED_ENVIRONMENT:
-                raise ValueError(f'{name} is set by the transport, never by a secret')
-            if not isinstance(value, str) or not value or '\x00' in value:
-                raise ValueError(f'{name}: a secret value must be non-empty text without NUL')
-        if len(set(names)) != len(names):
-            raise ValueError('a secret variable is repeated')
+        if not all(type(name) is str for name in names) or len(set(names)) != len(names) \
+                or set(names) not in (set(), set(SESSION_CREDENTIALS)):
+            raise ValueError('secret variables must be exactly the temporary AWS session credentials, or none')
+        if not all(type(value) is str and value and '\x00' not in value for _, value in items):
+            raise ValueError('a secret value must be non-empty text without NUL')
         self._items = items
 
     def names(self) -> tuple[str, ...]:
@@ -175,21 +207,25 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class ToolCompletion:
-    """How the process ended. Output stays out of ``repr``: a tool may print anything."""
+    """How the process ended. Output stays out of ``repr``: a tool may print anything.
+
+    ``isolated_untouched`` is true only when the transport proved that nothing was created,
+    removed or changed in the isolated configuration directory while the tool ran. Its
+    default is false: an unproven isolation never counts.
+    """
 
     exit_code: int
     stdout: bytes = field(repr=False)
     stderr: bytes = field(repr=False)
-    isolated_writes: tuple[str, ...] = ()       # names the tool left in the isolated configuration directory
+    isolated_untouched: bool = False
 
     def __post_init__(self):
         if not isinstance(self.exit_code, int) or isinstance(self.exit_code, bool):
             raise TypeError('exit code must be an int')
         if not isinstance(self.stdout, bytes) or not isinstance(self.stderr, bytes):
             raise TypeError('output must be bytes')
-        if not isinstance(self.isolated_writes, tuple) or not all(isinstance(name, str)
-                                                                  for name in self.isolated_writes):
-            raise TypeError('isolated writes must be a tuple of names')
+        if not isinstance(self.isolated_untouched, bool):
+            raise TypeError('isolated_untouched must be a bool')
 
 
 @runtime_checkable
@@ -197,7 +233,7 @@ class VerifierTools(Protocol):
     """Runs one pinned tool once (``drivers.verifier_tools``)."""
 
     def run(self, call: ToolCall) -> ToolCompletion:
-        """How the process ended, or ``ToolUnavailable`` / ``ToolTimedOut``."""
+        """How the process ended, or a ``ToolError``."""
         ...
 
 
@@ -235,7 +271,10 @@ class IndexReader(Protocol):
 
 @dataclass(frozen=True)
 class Conclusion:
-    """What an injected check concluded; a reason is required when it is not satisfied."""
+    """What an injected check concluded; a reason is required when it is not satisfied.
+
+    The reason stays with the check: the verifier never reproduces it (CL-14 §5.1 rule 4).
+    """
 
     satisfied: bool
     detail: str = ''
@@ -284,7 +323,7 @@ class ScanJudge(Protocol):
 
 @runtime_checkable
 class RegistryCredentials(Protocol):
-    """Secrets for the scan's child process in one environment (P-4; proof in M3-11)."""
+    """The temporary AWS session credentials for the scan's child process (P-4; proof in M3-11)."""
 
     def child_environment(self, environment: Environment) -> SecretEnvironment:
         ...
@@ -426,21 +465,29 @@ class VerifierRecord:
     cosign: ToolVersion
     trivy: ToolVersion
     vulnerability_db: DatabaseVersion
-    trivy_after_scan: ToolVersion               # read again after the scans
+    trivy_after_scan: ToolVersion               # read again after the scans; kept only when unchanged
     vulnerability_db_after_scan: DatabaseVersion
     platforms: tuple[str, ...]                  # scanned, in index order
     results: tuple[GateResult, ...]             # empty unless the call concluded
     ending: Ending
-    reason: str = ''                            # why it did not conclude; no secret, no path
+    reason: str = ''                            # why it did not conclude; this module's text only
 
 
 _ENDINGS = ((AccessDenied, Ending.ACCESS_DENIED), (RecordConflict, Ending.RECORD_CONFLICT),
             (RecordIntegrityError, Ending.RECORD_INTEGRITY), (Indeterminate, Ending.INDETERMINATE),
             (ValueError, Ending.INVALID))
+# Port classes an error of injected code keeps (CL-14 §2.3), with this module's wording.
+_INJECTED_ENDINGS = ((AccessDenied, 'was denied'), (RecordConflict, 'reported a record conflict'),
+                     (RecordIntegrityError, 'reported a record it cannot trust'),
+                     (Indeterminate, 'did not conclude'))
+# Classes whose message this module wrote; ``verify`` re-raises them as new exceptions.
+_OWN = (AccessDenied, RecordConflict, RecordIntegrityError, Indeterminate, ValueError, TypeError)
+_TRANSPORT_ERRORS = ((ToolTimedOut, 'did not end within {timeout} s'), (ToolUnavailable, 'is not available'),
+                     (ToolIsolationUnproven, 'was not run: its isolation could not be proven'))
 
 
 def _ending(error):
-    return next((ending for kind, ending in _ENDINGS if isinstance(error, kind)), Ending.ERROR)
+    return next((ending for kind, ending in _ENDINGS if issubclass(type(error), kind)), Ending.ERROR)
 
 
 class _Call:
@@ -455,19 +502,53 @@ class _Call:
         self.platforms = ()
 
     def safe(self, text):
-        """``text`` unless it contains a secret value of this call."""
+        """``text`` unless it contains a secret value of this call: a second barrier on own text."""
         return WITHHELD if any(value in text for value in self.secrets.values()) else text
 
     def where(self):
         return f'{self.environment.value} {self.image.artifact} {self.image.digest}'
 
+    def message(self, why):
+        return self.safe(f'ArtifactVerifier: {why} ({self.where()}).')
+
     def indeterminate(self, why):
-        return Indeterminate(self.safe(f'ArtifactVerifier: {why} ({self.where()}).'))
+        return Indeterminate(self.message(why))
 
     def record(self, results, ending, reason):
         return VerifierRecord(self.number, self.environment, self.image.artifact, self.image.digest, self.cosign,
                               self.trivy, self.database, self.trivy_after, self.database_after, self.platforms,
                               results, ending, self.safe(reason))
+
+
+def _injected(call, what, function, *arguments):
+    """``function(*arguments)``, a call into injected code; its exceptions never leave as they are.
+
+    An error keeps its port class (CL-14 §2.3) or becomes ``Indeterminate``, always with this
+    module's message, and is raised outside the handler: the injected exception, its text and
+    its traceback are not attached. A keyboard interrupt stays one, without arguments.
+    """
+    answer = failure = None
+    try:
+        answer = function(*arguments)
+    except KeyboardInterrupt:
+        failure = KeyboardInterrupt()
+    except BaseException as error:  # any error of injected code; nothing of it is kept
+        kind, wording = next(((kind, wording) for kind, wording in _INJECTED_ENDINGS
+                              if issubclass(type(error), kind)), (Indeterminate, 'failed'))
+        failure = kind(call.message(f'the {what} {wording}'))
+    if failure is not None:
+        raise failure
+    return answer
+
+
+def _public(call, error):
+    """The exception ``verify`` raises for ``error``: a new one, with this module's text only."""
+    if issubclass(type(error), KeyboardInterrupt):
+        return KeyboardInterrupt()
+    kind = next((kind for kind in _OWN if issubclass(type(error), kind)), None)
+    if kind is None:
+        return call.indeterminate(f'the verification stopped on an unexpected {type(error).__name__}')
+    return kind(call.safe(str(error)))
 
 
 class ToolsArtifactVerifier:
@@ -527,16 +608,19 @@ class ToolsArtifactVerifier:
                 or not isinstance(image, ImageCandidate):
             raise TypeError('verify needs an Environment, a ProducerIdentity and an ImageCandidate')
         call = _Call(len(self._records) + 1, environment, image, self._pins)
+        results = failure = ending = None
         try:
             results = self._verify(call, producer)
-            self._records.append(call.record(results, Ending.CONCLUDED, ''))
-            return results
-        except BaseException as error:
-            self._records.append(call.record((), _ending(error), str(error) if isinstance(error, PortError)
-                                             else type(error).__name__))
-            raise
+        except BaseException as error:  # replaced below by a new exception with this module's text
+            failure, ending = _public(call, error), _ending(error)
         finally:
             call.secrets = NO_SECRETS
+        if failure is not None:
+            # Raised here, after the handler: no __context__, and no frame of the call below.
+            self._records.append(call.record((), ending, str(failure) or type(failure).__name__))
+            raise failure
+        self._records.append(call.record(results, Ending.CONCLUDED, ''))
+        return results
 
     # --- one call ---------------------------------------------------------------------------
     def _verify(self, call, producer):
@@ -544,24 +628,22 @@ class ToolsArtifactVerifier:
         reference = self.reference(environment, image)
         call.cosign = self._version(call, Tool.COSIGN)
         call.trivy, call.database = self._trivy_version(call)
-        observation = self._index.read_index(environment, image.artifact, image.digest)
+        observation = _injected(call, 'index read', self._index.read_index, environment, image.artifact,
+                                image.digest)
         if observation is None:
             return _both(image, GateStatus.FAILED,
                          f'{image.artifact} {image.digest} is absent from the {environment.value} registry '
                          '(confirmed by the index read): no signature check and no scan were run.')
-        if not isinstance(observation, IndexObservation) or observation.environment is not environment \
-                or observation.artifact != image.artifact:
-            raise call.indeterminate('the index read answered for another environment or artifact')
+        platforms = _observed(call, observation)
         if observation.digest != image.digest:
             return _both(image, GateStatus.FAILED,
                          f'the {environment.value} registry answered {observation.digest} for {image.digest}: '
                          'digest mismatch, nothing was verified on those bytes.')
         self._require_tools(call)
-        if not observation.platforms:
+        if not platforms:
             raise call.indeterminate('the index lists no platform to scan')
         trust = self._trust_conclusion(call, producer, reference)
-        scan = self._scan_conclusion(call, reference, observation.platforms)
-        # Built after both, when the call's secrets are known, so either detail can be withheld.
+        scan = self._scan_conclusion(call, reference, platforms)
         return _result(call, Gate.TRUST, trust), _result(call, Gate.SCAN, scan)
 
     def _require_tools(self, call):
@@ -576,8 +658,9 @@ class ToolsArtifactVerifier:
     def _trust_conclusion(self, call, producer, reference):
         if self._trust is None:
             raise call.indeterminate('no signature check is configured (CL-14 increment 2)')
-        return _conclusion(call, self._trust.check(call.environment, producer, call.image, reference),
-                           'signature check')
+        answer = _injected(call, 'signature check', self._trust.check, call.environment, producer, call.image,
+                           reference)
+        return _satisfied(call, answer, 'signature check')
 
     def _scan_conclusion(self, call, reference, platforms):
         if self._judge is None:
@@ -590,47 +673,47 @@ class ToolsArtifactVerifier:
                 self._timeouts.scan_seconds + _GRACE_SECONDS, secrets=call.secrets)
             scans.append(_platform_scan(call, completion, reference, platform))
             call.platforms = (*call.platforms, platform)
-        call.trivy_after, call.database_after = self._trivy_version(call)
-        if call.trivy_after != call.trivy or call.database_after != call.database:
+        after = self._trivy_version(call)
+        if after != (call.trivy, call.database):
+            # Printed by a tool that held the call's secret: kept only when equal to the first read.
+            call.trivy_after = ToolVersion(Tool.TRIVY, self._pins.trivy, Reading(reason=CHANGED_DURING_THE_CALL))
+            call.database_after = _database(CHANGED_DURING_THE_CALL)
             raise call.indeterminate('Trivy or its vulnerability database changed during the call')
-        return _conclusion(call, self._judge.judge(call.environment, call.image, tuple(scans)), 'scan policy')
+        call.trivy_after, call.database_after = after
+        answer = _injected(call, 'scan policy', self._judge.judge, call.environment, call.image, tuple(scans))
+        return _satisfied(call, answer, 'scan policy')
 
     def _secrets(self, call):
         if self._credentials is None:
             return NO_SECRETS
-        secrets = failure = None
-        try:
-            secrets = self._credentials.child_environment(call.environment)
-        except AccessDenied:
-            failure = AccessDenied(f'ArtifactVerifier: registry credentials denied ({call.where()}).')
-        except PortError:
-            failure = call.indeterminate('registry credentials could not be obtained')
-        # Raised outside the handler: the provider's own error, which may quote a secret, is not kept.
-        if failure is not None:
-            raise failure
-        if not isinstance(secrets, SecretEnvironment):
-            raise call.indeterminate('registry credentials are not a SecretEnvironment')
-        return secrets
+        answer = _injected(call, 'registry credentials provider', self._credentials.child_environment,
+                           call.environment)
+        return _session_credentials(call, answer)
 
     def _run(self, call, tool, arguments, timeout, secrets=NO_SECRETS):
-        """The completion of an exit code 0 run that wrote nothing in the isolated directory."""
+        """The completion of an exit code 0 run whose isolated directory stayed untouched."""
+        request = ToolCall(tool, arguments, timeout, secrets)
         completion = failure = None
         try:
-            completion = self._tools.run(ToolCall(tool, arguments, timeout, secrets))
-        except ToolTimedOut:
-            failure = call.indeterminate(f'{tool} did not end within {timeout} s')
-        except ToolUnavailable:
-            failure = call.indeterminate(f'{tool} is not available')
+            completion = self._tools.run(request)
+        except KeyboardInterrupt:
+            failure = KeyboardInterrupt()
+        except BaseException as error:  # the transport is injected: its text is never kept
+            wording = next((wording for kind, wording in _TRANSPORT_ERRORS if issubclass(type(error), kind)),
+                           'could not be run by the transport')
+            failure = call.indeterminate(f'{tool} {wording.format(timeout=timeout)}')
         if failure is not None:
             raise failure
-        if not isinstance(completion, ToolCompletion):
+        if type(completion) is not ToolCompletion or type(completion.exit_code) is not int \
+                or type(completion.stdout) is not bytes or type(completion.stderr) is not bytes:
             raise call.indeterminate(f'the transport answered {tool} with something else')
-        if completion.isolated_writes:
-            raise call.indeterminate(f'{tool} wrote into the isolated configuration directory')
+        if completion.isolated_untouched is not True:
+            raise call.indeterminate(f'{tool} ran without proof that the isolated configuration directory '
+                                     'received nothing')
         if completion.exit_code != 0:
             if DENIAL_CODES.search(completion.stderr.decode('utf-8', 'replace')):
-                raise AccessDenied(call.safe(f'ArtifactVerifier: {tool} was denied by the registry '
-                                             f'(exit code {completion.exit_code}; {call.where()}).'))
+                raise AccessDenied(call.message(f'{tool} was denied by the registry '
+                                                f'(exit code {completion.exit_code})'))
             raise call.indeterminate(f'{tool} ended with exit code {completion.exit_code}')
         return completion
 
@@ -655,9 +738,11 @@ class ToolsArtifactVerifier:
             why = 'unreadable output'
             return ToolVersion(Tool.TRIVY, self._pins.trivy, Reading(reason=why)), _database(why)
         version = ToolVersion(Tool.TRIVY, self._pins.trivy, _version_reading(call, document.get('Version')))
-        database = document.get('VulnerabilityDB')
-        if not isinstance(database, dict):
+        if 'VulnerabilityDB' not in document:
             return version, _database('trivy reports no vulnerability database')
+        database = document['VulnerabilityDB']
+        if type(database) is not dict:
+            return version, _database('unreadable vulnerability database metadata')
         return version, DatabaseVersion(_schema_reading(database.get('Version')),
                                         _moment_reading(call, database.get('UpdatedAt')),
                                         _moment_reading(call, database.get('DownloadedAt')))
@@ -673,19 +758,55 @@ def _both(image, status, detail):
     return tuple(GateResult(gate, image.artifact, image.digest, status, detail) for gate in Gate)
 
 
-def _conclusion(call, conclusion, what):
-    """The injected check's answer, if it is one; a failure needs a reason."""
-    if not isinstance(conclusion, Conclusion) or not isinstance(conclusion.satisfied, bool) \
-            or not isinstance(conclusion.detail, str):
+def _observed(call, observation):
+    """The platforms of the index read, accepted only as the plain types of this module."""
+    if type(observation) is not IndexObservation or observation.environment is not call.environment \
+            or type(observation.artifact) is not str or observation.artifact != call.image.artifact:
+        raise call.indeterminate('the index read answered for another environment or artifact')
+    platforms = observation.platforms
+    if type(observation.digest) is not str or DIGEST.fullmatch(observation.digest) is None \
+            or type(platforms) is not tuple or len(set(platforms)) != len(platforms) \
+            or not all(type(item) is str and PLATFORM.fullmatch(item) for item in platforms):
+        raise call.indeterminate('the index read answered with something else')
+    return platforms
+
+
+def _satisfied(call, conclusion, what):
+    """Whether the injected check was satisfied; its answer is read only as a plain ``Conclusion``."""
+    if type(conclusion) is not Conclusion or type(conclusion.satisfied) is not bool \
+            or type(conclusion.detail) is not str:
         raise call.indeterminate(f'the {what} answered with something else')
     if not conclusion.satisfied and not conclusion.detail.strip():
         raise call.indeterminate(f'the {what} failed without a reason')
-    return conclusion
+    return conclusion.satisfied
 
 
-def _result(call, gate, conclusion):
-    status = GateStatus.PASSED if conclusion.satisfied else GateStatus.FAILED
-    return GateResult(gate, call.image.artifact, call.image.digest, status, call.safe(conclusion.detail))
+def _result(call, gate, satisfied):
+    if satisfied:
+        return GateResult(gate, call.image.artifact, call.image.digest, GateStatus.PASSED)
+    return GateResult(gate, call.image.artifact, call.image.digest, GateStatus.FAILED, NOT_ACCEPTED[gate])
+
+
+def _session_credentials(call, answer):
+    """The provider's answer, rebuilt from plain text: none, or exactly the AWS session credentials."""
+    if type(answer) is not SecretEnvironment:
+        raise call.indeterminate('the registry credentials are not a SecretEnvironment')
+    items = answer.items() if type(getattr(answer, '_items', None)) is tuple else None
+    if items is None or not all(type(item) is tuple and len(item) == 2 and type(item[0]) is str
+                                and type(item[1]) is str for item in items):
+        raise call.indeterminate('the registry credentials are malformed')
+    names = [name for name, _ in items]
+    if len(set(names)) != len(names) or set(names) not in (set(), set(SESSION_CREDENTIALS)):
+        raise call.indeterminate('the registry credentials name variables other than the temporary AWS '
+                                 'session credentials')
+    rebuilt = failure = None
+    try:
+        rebuilt = SecretEnvironment(tuple(items))
+    except (TypeError, ValueError):
+        failure = call.indeterminate('the registry credentials carry an invalid value')
+    if failure is not None:
+        raise failure
+    return rebuilt
 
 
 def _scan_arguments(database_directory, seconds, platform, reference):
@@ -696,16 +817,32 @@ def _scan_arguments(database_directory, seconds, platform, reference):
             '--cache-dir', database_directory, '--timeout', f'{seconds}s', '--platform', platform, reference)
 
 
+class _NotJson(ValueError):
+    """A document Go's encoder never writes: a repeated key or a non-JSON constant."""
+
+
+def _unique_keys(pairs):
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise _NotJson('repeated key')
+    return dict(pairs)
+
+
+def _no_constant(name):
+    raise _NotJson('not a JSON value')
+
+
 def _json_object(raw):
+    """The JSON object a tool printed, or None: no repeated key, no NaN or Infinity."""
     try:
-        document = json.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, ValueError):
+        document = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_keys, parse_constant=_no_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
-    return document if isinstance(document, dict) else None
+    return document if type(document) is dict else None
 
 
 def _version_reading(call, value):
-    if not isinstance(value, str) or TOOL_VERSION.fullmatch(value) is None:
+    if type(value) is not str or TOOL_VERSION.fullmatch(value) is None:
         return Reading(reason='unrecognized or missing version')
     if call.safe(value) != value:
         return Reading(reason='withheld: matched a secret value')
@@ -713,13 +850,13 @@ def _version_reading(call, value):
 
 
 def _schema_reading(value):
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+    if type(value) is not int or value < 1:
         return Reading(reason='unrecognized or missing database version')
     return Reading(str(value))
 
 
 def _moment_reading(call, value):
-    if not isinstance(value, str) or MOMENT.fullmatch(value) is None or value.startswith('0001-01-01'):
+    if type(value) is not str or MOMENT.fullmatch(value) is None or value.startswith('0001-01-01'):
         return Reading(reason='unrecognized, missing or zero time')
     if call.safe(value) != value:
         return Reading(reason='withheld: matched a secret value')
@@ -727,48 +864,64 @@ def _moment_reading(call, value):
 
 
 def _platform_scan(call, completion, reference, platform):
+    """One Trivy report, read in the JSON forms Trivy v0.74.0 writes (``pkg/types``).
+
+    ``Results``, ``Vulnerabilities`` and ``Metadata.OS`` are ``omitempty``: absent is a valid
+    form, and the lists may be empty. ``Target`` and the OS ``Family`` and ``Name`` are always
+    written. Any other type, ``null`` included, is unreadable: ``Indeterminate``, never an
+    empty scan (CL-14 §2.3, D-5).
+    """
     document = _json_object(completion.stdout)
     if document is None:
         raise call.indeterminate(f'unreadable Trivy report for {platform}')
-    if document.get('SchemaVersion') != REPORT_SCHEMA:
+    schema = document.get('SchemaVersion')
+    if type(schema) is not int or schema != REPORT_SCHEMA:
         raise call.indeterminate(f'Trivy report schema is not {REPORT_SCHEMA} for {platform}')
-    if document.get('ArtifactName') != reference:
+    if type(document.get('ArtifactName')) is not str or document['ArtifactName'] != reference:
         raise call.indeterminate(f'the Trivy report for {platform} names another artifact')
     metadata = document.get('Metadata')
-    config = metadata.get('ImageConfig') if isinstance(metadata, dict) else None
-    if not isinstance(config, dict) or not _same_platform(config, platform):
+    config = metadata.get('ImageConfig') if type(metadata) is dict else None
+    if type(config) is not dict or not _same_platform(config, platform):
         raise call.indeterminate(f'the Trivy report does not show the platform {platform}')
-    found = metadata.get('OS')
-    os_family = found.get('Family', '') if isinstance(found, dict) else ''
-    os_name = found.get('Name', '') if isinstance(found, dict) else ''
-    results = document.get('Results')
-    results = [] if results is None else results
-    if not isinstance(results, list) or not isinstance(os_family, str) or not isinstance(os_name, str):
+    detected = _detected_os(metadata)
+    results = document['Results'] if 'Results' in document else []
+    if detected is None or type(results) is not list:
         raise call.indeterminate(f'unreadable Trivy report for {platform}')
     findings = []
     for result in results:
-        if not isinstance(result, dict):
+        if type(result) is not dict or type(result.get('Target')) is not str:
             raise call.indeterminate(f'unreadable Trivy report for {platform}')
-        vulnerabilities = result.get('Vulnerabilities') or []
-        if not isinstance(vulnerabilities, list) or not isinstance(result.get('Target', ''), str):
-            raise call.indeterminate(f'unreadable Trivy report for {platform}')
+        vulnerabilities = result['Vulnerabilities'] if 'Vulnerabilities' in result else []
+        if type(vulnerabilities) is not list:
+            raise call.indeterminate(f'unreadable vulnerability list in the Trivy report for {platform}')
         for item in vulnerabilities:
             fields = _finding_fields(item)
             if fields is None:
                 raise call.indeterminate(f'unreadable vulnerability in the Trivy report for {platform}')
-            findings.append(ScanFinding(result.get('Target', ''), *fields))
-    return PlatformScan(platform, os_family, os_name, tuple(findings))
+            findings.append(ScanFinding(result['Target'], *fields))
+    return PlatformScan(platform, *detected, tuple(findings))
+
+
+def _detected_os(metadata):
+    """``(family, name)`` of ``Metadata.OS``, ``('', '')`` when Trivy detected none, or None."""
+    if 'OS' not in metadata:
+        return '', ''
+    found = metadata['OS']
+    if type(found) is not dict or type(found.get('Family')) is not str or type(found.get('Name')) is not str:
+        return None
+    return found['Family'], found['Name']
 
 
 def _same_platform(config, platform):
     """OS and architecture equal; the variant, optional in an image config, equal when both carry one."""
     wanted_os, wanted_architecture, *variant = platform.split('/')
-    found_os, found_architecture, found_variant = (config.get('os'), config.get('architecture'),
-                                                   config.get('variant'))
-    if found_variant is not None and not isinstance(found_variant, str):
+    if type(config.get('os')) is not str or type(config.get('architecture')) is not str:
         return False
-    if (found_os, found_architecture) != (wanted_os, wanted_architecture):
+    if 'variant' in config and type(config['variant']) is not str:
         return False
+    if (config['os'], config['architecture']) != (wanted_os, wanted_architecture):
+        return False
+    found_variant = config.get('variant')
     return not (variant and found_variant) or variant[0] == found_variant
 
 
@@ -776,8 +929,8 @@ _FINDING_KEYS = ('VulnerabilityID', 'PkgName', 'InstalledVersion', 'FixedVersion
 
 
 def _finding_fields(item):
-    if not isinstance(item, dict) or not isinstance(item.get('VulnerabilityID'), str) \
-            or not item['VulnerabilityID']:
+    """The fields of one vulnerability: an ID, then text or absent (``omitempty``) for the rest."""
+    if type(item) is not dict or type(item.get('VulnerabilityID')) is not str or not item['VulnerabilityID']:
         return None
     values = tuple(item.get(key, '') for key in _FINDING_KEYS)
-    return values if all(isinstance(value, str) for value in values) else None
+    return values if all(type(value) is str for value in values) else None

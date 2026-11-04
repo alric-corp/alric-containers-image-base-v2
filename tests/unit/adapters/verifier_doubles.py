@@ -5,9 +5,12 @@ Trivy 0.74.0, or shaped after the Trivy documentation; see its PROVENANCE.json).
 secret here is a synthetic marker, never a credential. No double touches the network, a
 registry or AWS.
 """
+import base64
+import codecs
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+from urllib.parse import quote
 
 from distroless_factory.adapters.verifier import (
     Conclusion, IndexObservation, PlatformScan, SecretEnvironment, Tool, ToolCall, ToolCompletion,
@@ -52,8 +55,9 @@ def reference_of(image, registry=REGISTRY):
     return f'{registry}/image-base-{image.artifact}@{image.digest}'
 
 
-def completion(stdout=b'', exit_code=0, stderr=b'', isolated_writes=()):
-    return ToolCompletion(exit_code, stdout, stderr, isolated_writes)
+def completion(stdout=b'', exit_code=0, stderr=b'', isolated_untouched=True):
+    """A run whose isolated directory the transport proved untouched, unless told otherwise."""
+    return ToolCompletion(exit_code, stdout, stderr, isolated_untouched)
 
 
 def trivy_version(version='0.74.0', database=None, *, without_database=False):
@@ -177,16 +181,24 @@ class Judge:
 
 @dataclass
 class Credentials:
-    """RegistryCredentials double with synthetic markers in place of secrets."""
+    """RegistryCredentials double with synthetic markers in place of secrets.
 
-    error: Exception | None = None
+    ``names`` replaces the variable names (built through ``SecretEnvironment``, which refuses
+    any other name); ``answer`` replaces the whole answer.
+    """
+
+    error: BaseException | None = None
+    names: tuple | None = None
+    answer: object = None
     calls: list = field(default_factory=list)
 
     def child_environment(self, environment):
         self.calls.append(environment)
         if self.error is not None:
             raise self.error
-        return SecretEnvironment(tuple(zip(SECRET_NAMES, MARKERS)))
+        if self.answer is not None:
+            return self.answer
+        return SecretEnvironment(tuple(zip(self.names or SECRET_NAMES, MARKERS)))
 
 
 def verifier(*, tools=None, index=None, trust=None, judge=None, credentials=None, destinations=None, pins=PINS,
@@ -204,29 +216,49 @@ def verifier(*, tools=None, index=None, trust=None, judge=None, credentials=None
     return built, tools, index, trust, judge, credentials
 
 
-def contains_marker(value, seen=None):
-    """True when a marker is reachable from ``value``: attributes, slots, containers, exceptions."""
+def derivatives(secret):
+    """Reversible forms of ``secret`` a diagnostic could carry: each one decodes back to it."""
+    raw = secret.encode()
+    forms = {secret, secret[::-1], codecs.encode(secret, 'rot13'), quote(secret, safe=''),
+             raw.hex(), raw.hex().upper(), base64.b16encode(raw).decode()}
+    for encode in (base64.b64encode, base64.urlsafe_b64encode, base64.b32encode, base64.b85encode):
+        text = encode(raw).decode()
+        forms.update({text, text.rstrip('=')})
+    return tuple(sorted(forms))
+
+
+DERIVED = tuple(form for marker in MARKERS for form in derivatives(marker))
+
+
+def contains_marker(value, seen=None, needles=MARKERS):
+    """True when a needle is reachable from ``value``: attributes, slots, containers, exceptions."""
     seen = set() if seen is None else seen
     if id(value) in seen:
         return False
     seen.add(id(value))
+    again = lambda item: contains_marker(item, seen, needles)  # noqa: E731
     if isinstance(value, (str, bytes)):
         text = value.decode('utf-8', 'replace') if isinstance(value, bytes) else value
-        return any(marker in text for marker in MARKERS)
+        return any(needle in text for needle in needles)
     if isinstance(value, (int, float, bool, type(None), Tool, Environment)):
         return False
     if isinstance(value, dict):
-        return any(contains_marker(key, seen) or contains_marker(item, seen) for key, item in value.items())
+        return any(again(key) or again(item) for key, item in value.items())
     if isinstance(value, (list, tuple, set, frozenset)):
-        return any(contains_marker(item, seen) for item in value)
+        return any(again(item) for item in value)
     if isinstance(value, BaseException):
         parts = [value.args, str(value), repr(value), value.__cause__, value.__context__]
-        return any(contains_marker(part, seen) for part in parts)
+        return any(again(part) for part in parts)
     if isinstance(value, SecretEnvironment):
-        return contains_marker(value.items(), seen)
+        return again(value.items())
     found = []
     for name in getattr(type(value), '__slots__', ()):
         if hasattr(value, name):
             found.append(getattr(value, name))
     found.extend(getattr(value, '__dict__', {}).values())
-    return any(contains_marker(item, seen) for item in found) or contains_marker(repr(value), seen)
+    return any(again(item) for item in found) or again(repr(value))
+
+
+def contains_derivative(value):
+    """True when a marker or a reversible form of one (``derivatives``) is reachable from ``value``."""
+    return contains_marker(value, needles=DERIVED)
