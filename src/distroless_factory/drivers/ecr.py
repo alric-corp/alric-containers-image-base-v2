@@ -31,9 +31,19 @@ and rule 1. A body that fails it ends the call as ``ResponseLost`` (rule 3: afte
 parse marker), with the reason and the size, never the content. A body whose first
 non-whitespace character is ``{`` is decoded as botocore decodes it (UTF-8, then
 ``json.loads``); any other body is refused without being parsed, so no nesting limit
-applies to it. Not covered: a JSON object nested beyond the decoder's recursion limit,
-which depends on the Python version; ``json.loads`` raises ``RecursionError`` here, as
-botocore's own decoding of the same text would, and it propagates.
+applies to it. Python's ``json`` also accepts the tokens ``NaN``, ``Infinity`` and
+``-Infinity``, which are not JSON (RFC 8259 §6); the check decodes with a
+``parse_constant`` that refuses them in any position (CO-08 F1-R01, owner 2026-11-04),
+while the string ``"NaN"`` and a number such as ``1e400`` stay accepted. Not covered,
+by the owner's scope and without changing what botocore does:
+
+- a JSON object nested beyond the decoder's recursion limit, which depends on the Python
+  version; ``json.loads`` raises ``RecursionError`` here, as botocore's own decoding of the
+  same text would, and it propagates;
+- repeated names in an object: RFC 8259 §4 says they SHOULD be unique and leaves the
+  behaviour open; Python's ``json``, and so botocore, keep the last value;
+- a lone surrogate escape such as ``"\\ud800"``: the ABNF of RFC 8259 admits it and §8.2
+  calls it unpredictable; Python's ``json`` accepts it as the code point.
 """
 import json
 import re
@@ -150,10 +160,21 @@ def _object_problem(body: bytes) -> str | None:
     if not start.startswith('{'):
         return 'does not start with {'
     try:
-        json.loads(text)  # a JSON text that starts with { and decodes is an object
+        json.loads(text, parse_constant=_refuse_constant)  # starts with {, decodes: an object
+    except _NonJsonConstant:
+        return 'NaN, Infinity or -Infinity token'
     except ValueError:
         return 'invalid JSON'
     return None
+
+
+class _NonJsonConstant(Exception):
+    """``json.loads`` met NaN, Infinity or -Infinity, which JSON does not have (RFC 8259 §6)."""
+
+
+def _refuse_constant(name: str):
+    """The ``parse_constant`` of the check: Python's json calls it only for those three tokens."""
+    raise _NonJsonConstant(name)
 
 
 class _NotAJsonObject(Exception):

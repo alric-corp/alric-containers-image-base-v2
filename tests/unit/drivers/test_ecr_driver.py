@@ -732,6 +732,112 @@ class NonObjectBodyTests(EcrOfflineCase):
 
 
 # --------------------------------------------------------------------------------------
+# F1-R01 of the REVIEW_RESULT of bd68a0a: NaN, Infinity and -Infinity are not JSON
+# --------------------------------------------------------------------------------------
+# Python's json decodes these three tokens, and so does botocore 1.43.114 (probe sonda_tokens);
+# RFC 8259 §6 has no such values. The owner's decision of 2026-11-04 refuses them in any
+# position, in the four operations, and keeps every valid look-alike as it is today.
+CONSTANTS = ('NaN', 'Infinity', '-Infinity')
+CONSTANT_REASON = 'NaN, Infinity or -Infinity token'
+PLACE = '"__PLACE__"'
+POSITIONS = (('a member of the object', False), ('nested in a list inside the echo entry', True))
+# Valid JSON that looks like the tokens, or that Python decodes to an infinite float.
+LOOKALIKES = (('"NaN" as text', '"NaN"'), ('"Infinity" and "-Infinity" as text', '["Infinity", "-Infinity"]'),
+              ('NaN as a member name', '{"NaN": 1}'), ('1e400', '1e400'), ('-1e400', '-1e400'),
+              ('1E400', '1E400'), ('a valid unknown member', '{"a": [null, true, false, 0, 1.5]}'))
+# Spellings Python's json never decoded: refused as invalid JSON since bd68a0a, unchanged.
+OTHER_SPELLINGS = ('nan', '-NaN', '+Infinity', 'Inf', 'infinity')
+
+
+def with_value(answer, value, *, nested):
+    """``answer`` as JSON bytes with one more member holding the JSON text ``value``: at the top
+    level of the object, or nested in a list inside the first entry of the answer's first member."""
+    answer = json.loads(json.dumps(answer))
+    if nested:
+        entry = next(iter(answer.values()))
+        entry = entry[0] if isinstance(entry, list) else entry
+        entry['unused'] = [0, {'deep': '__PLACE__'}]
+    else:
+        answer['unused'] = '__PLACE__'
+    return json.dumps(answer).replace(PLACE, value).encode()
+
+
+def constant_bodies(method):
+    """Every token in every position for the operation's echo, as (label, body)."""
+    rows = []
+    for token in CONSTANTS:
+        for position, nested in POSITIONS:
+            rows.append((f'{token} in {position}', with_value(WITH_ECHO[method][0], token, nested=nested)))
+        rows.append((f'{token} alone in an object', ('{"unused":%s}' % token).encode()))
+        rows.append((f'{token} with spaces in a list', ('{ "unused" : [ 1 , %s ] }' % token).encode()))
+    rows.append(('the three tokens together', b'{"a":NaN,"b":Infinity,"c":-Infinity}'))
+    return rows
+
+
+class NonJsonConstantTests(EcrOfflineCase):
+    call = NonObjectBodyTests.call
+    answer = NonObjectBodyTests.answer
+
+    def test_f1_r01_nan_infinity_and_minus_infinity_are_response_lost_in_every_operation(self):
+        for method, _, _, operation in OPERATIONS:
+            for label, body in constant_bodies(method):
+                with self.subTest(method=method, body=label):
+                    transport, responder = self.answer(method, canned(200, body, JSON_HEADERS))
+                    with self.assertRaises(ResponseLost) as caught:
+                        self.call(transport, method)
+                    message = str(caught.exception)
+                    self.assertEqual(message, refused(operation, body, CONSTANT_REASON))
+                    for content in ('unused', 'deep', DIGEST, REPO):  # the reason is fixed text
+                        self.assertNotIn(content, message)
+                    self.assertIsNotNone(caught.exception.__cause__)
+                    self.assertNotIsInstance(caught.exception.__cause__, (AttributeError, TypeError, ValueError))
+                    self.assertEqual(responder.sent, 1)
+
+    def test_f1_r01_valid_lookalikes_keep_the_result_they_have_today(self):
+        for method, _, _, _ in OPERATIONS:
+            answer, expected = WITH_ECHO[method]
+            for label, value in LOOKALIKES:
+                for position, nested in POSITIONS:
+                    with self.subTest(method=method, value=label, position=position):
+                        body = with_value(answer, value, nested=nested)
+                        transport, responder = self.answer(method, canned(200, body, JSON_HEADERS))
+                        self.assertEqual(self.call(transport, method), expected)
+                        self.assertEqual(responder.sent, 1)
+                with self.subTest(method=method, value=label, position='alone, without echo (§6.5)'):
+                    body = ('{"unused":%s}' % value).encode()
+                    transport, responder = self.answer(method, canned(200, body, JSON_HEADERS))
+                    self.assertEqual(self.call(transport, method), WITHOUT_ECHO[method])
+
+    def test_f1_r01_other_spellings_stay_invalid_json(self):
+        for method, _, _, operation in OPERATIONS:
+            for spelling in OTHER_SPELLINGS:
+                with self.subTest(method=method, spelling=spelling):
+                    body = ('{"unused":%s}' % spelling).encode()
+                    transport, responder = self.answer(method, canned(200, body, JSON_HEADERS))
+                    with self.assertRaises(ResponseLost) as caught:
+                        self.call(transport, method)
+                    self.assertEqual(str(caught.exception), refused(operation, body, 'invalid JSON'))
+                    self.assertEqual(responder.sent, 1)
+
+    def test_f1_r01_the_declared_limits_keep_what_botocore_does(self):
+        # Outside the owner's scope (2026-11-04), kept as they are: RFC 8259 §4 leaves repeated
+        # names open and Python's json keeps the last value; §8.2 calls a lone surrogate
+        # unpredictable and Python's json accepts it. These assertions pin today's behaviour.
+        for method, _, _, _ in OPERATIONS:
+            answer, expected = WITH_ECHO[method]
+            member = MEMBER[method]
+            first = json.dumps(answer[member]).replace(DIGEST, OTHER_DIGEST)
+            with self.subTest(method=method, limit='repeated names: the last value counts'):
+                body = ('{"%s": %s, ' % (member, first) + json.dumps(answer)[1:]).encode()
+                transport, responder = self.answer(method, canned(200, body, JSON_HEADERS))
+                self.assertEqual(self.call(transport, method), expected)
+            with self.subTest(method=method, limit='a lone surrogate escape'):
+                body = with_value(answer, '"\\ud800"', nested=False)
+                transport, responder = self.answer(method, canned(200, body, JSON_HEADERS))
+                self.assertEqual(self.call(transport, method), expected)
+
+
+# --------------------------------------------------------------------------------------
 # T-07 illegible ClientError on a minimal client object
 # --------------------------------------------------------------------------------------
 
@@ -961,6 +1067,79 @@ class AdapterOverDriverBodyTests(EcrOfflineCase):
         check = registry.check_destination(Environment.DEV, ('go1-26',))  # the class it had before: D2
         self.assertIsNone(check.passed)
         self.assertIn('D2', check.findings[0])
+
+    def conformant(self):
+        """The answer of each operation that the adapter accepts in full, as in the F1-R01 reproduction."""
+        digest = self.DIGEST_OF_MANIFEST
+        return {
+            'DescribeImages': {'imageDetails': [{'registryId': ACCOUNT, 'repositoryName': REPO, 'imageDigest': digest,
+                                                 'imageTags': ['stable'], 'imageStatus': 'ACTIVE'}]},
+            'BatchGetImage': {'images': [{'registryId': ACCOUNT, 'repositoryName': REPO,
+                                          'imageId': {'imageDigest': digest}, 'imageManifestMediaType': OCI_INDEX,
+                                          'imageManifest': MANIFEST}], 'failures': []},
+            'PutImage': {'image': {'registryId': ACCOUNT, 'repositoryName': REPO,
+                                   'imageId': {'imageDigest': digest, 'imageTag': 'stable'}}},
+            'DescribeRepositories': {'repositories': [{
+                'registryId': ACCOUNT, 'repositoryName': REPO,
+                'repositoryArn': f'arn:aws:ecr:{REGION}:{ACCOUNT}:repository/{REPO}',
+                'imageTagMutability': 'IMMUTABLE_WITH_EXCLUSION',
+                'imageTagMutabilityExclusionFilters': [{'filterType': 'WILDCARD', 'filter': 'stable'}]}]},
+        }
+
+    def test_f1_r01_a_token_reaches_the_port_as_an_answer_that_cannot_be_interpreted(self):
+        dev, image = Environment.DEV, candidate('go1-26', self.DIGEST_OF_MANIFEST)
+        answers = self.conformant()
+        for token in CONSTANTS:
+            cases = [(position, {operation: with_value(answer, token, nested=nested)
+                                 for operation, answer in answers.items()}) for position, nested in POSITIONS]
+            cases.append(('alone in an object', dict.fromkeys(answers, ('{"unused":%s}' % token).encode())))
+            for position, body in cases:
+                with self.subTest(token=token, position=position, operation='DescribeImages'):
+                    registry, responder = self.registry(canned(200, body['DescribeImages'], JSON_HEADERS))
+                    with self.assertRaises(Indeterminate) as caught:
+                        registry.read_stable(dev, 'go1-26')
+                    self.assert_refused(caught.exception, 'DescribeImages', body['DescribeImages'], CONSTANT_REASON)
+                    self.assertEqual(responder.sent, 1)
+                with self.subTest(token=token, position=position, operation='BatchGetImage'):
+                    registry, responder = self.registry(canned(200, body['BatchGetImage'], JSON_HEADERS))
+                    with self.assertRaises(Indeterminate) as caught:
+                        registry.write_stable(dev, image)
+                    self.assert_refused(caught.exception, 'BatchGetImage', body['BatchGetImage'], CONSTANT_REASON,
+                                        put_sent=False)
+                    self.assertEqual(responder.sent, 1)  # §8: no PutImage
+                with self.subTest(token=token, position=position, operation='PutImage'):
+                    registry, responder = self.registry(self.fetched(), canned(200, body['PutImage'], JSON_HEADERS))
+                    with self.assertRaises(Indeterminate) as caught:
+                        registry.write_stable(dev, image)
+                    self.assert_refused(caught.exception, 'PutImage', body['PutImage'], CONSTANT_REASON, put_sent=True)
+                    self.assertEqual(responder.sent, 2)
+                with self.subTest(token=token, position=position, operation='DescribeRepositories'):
+                    registry, responder = self.registry(canned(200, body['DescribeRepositories'], JSON_HEADERS))
+                    check = registry.check_destination(dev, ('go1-26',))
+                    self.assertIsNone(check.passed)
+                    self.assertEqual(len(check.findings), 1)
+                    self.assertIn(refused('DescribeRepositories', body['DescribeRepositories'], CONSTANT_REASON),
+                                  check.findings[0])
+                    self.assertEqual(responder.sent, 1)
+
+    def test_f1_r01_valid_lookalikes_reach_the_port_as_today(self):
+        dev, image = Environment.DEV, candidate('go1-26', self.DIGEST_OF_MANIFEST)
+        answers = self.conformant()
+        for label, value in LOOKALIKES:
+            for position, nested in POSITIONS:
+                body = {operation: with_value(answer, value, nested=nested) for operation, answer in answers.items()}
+                with self.subTest(value=label, position=position):
+                    registry, responder = self.registry(canned(200, body['DescribeImages'], JSON_HEADERS))
+                    self.assertEqual(registry.read_stable(dev, 'go1-26'),
+                                     StableObservation(dev, 'go1-26', self.DIGEST_OF_MANIFEST))
+                    registry, responder = self.registry(canned(200, body['BatchGetImage'], JSON_HEADERS), self.echo())
+                    self.assertIsNone(registry.write_stable(dev, image))
+                    self.assertEqual(responder.sent, 2)
+                    registry, responder = self.registry(self.fetched(), canned(200, body['PutImage'], JSON_HEADERS))
+                    self.assertIsNone(registry.write_stable(dev, image))
+                    self.assertEqual(responder.sent, 2)
+                    registry, responder = self.registry(canned(200, body['DescribeRepositories'], JSON_HEADERS))
+                    self.assertEqual(registry.check_destination(dev, ('go1-26',)), RepositoryCheck(dev, True, ()))
 
 
 if __name__ == '__main__':

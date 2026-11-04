@@ -1,6 +1,6 @@
-"""F1 of the REVIEW_RESULT of 6527aa5 over ``execute_promotion``, with the real ECR driver.
+"""F1 of the REVIEW_RESULT of 6527aa5 and F1-R01 of that of bd68a0a over ``execute_promotion``, with the real ECR driver.
 
-The scenarios of the reviewer's reproduction, kept as permanent regressions. The release,
+The scenarios of the reviewer's reproductions, kept as permanent regressions. The release,
 the states and the receipts are those of test_ecr_usecase (``arrange``). The registry is
 ``EcrImageRegistry`` over ``Boto3EcrTransport``, whose client is answered in memory by a
 ``before-send`` handler: it decodes each request, runs the same public operation of the
@@ -27,7 +27,7 @@ from tests.unit.adapters.ecr_model_transport import ACCOUNT, REGION, repository_
 from tests.unit.adapters.test_ecr_usecase import (
     MEMBERS, NEWER, OLDER, PUBLISHED, PY13, UNITS, arrange,
 )
-from tests.unit.drivers.test_ecr_driver import JSON_HEADERS, EcrOfflineCase, canned
+from tests.unit.drivers.test_ecr_driver import CONSTANT_REASON, CONSTANTS, JSON_HEADERS, EcrOfflineCase, canned
 from tests.unit.lifecycle.usecase_fakes import DEV, GO, OP, PY, context
 
 MODEL_OPERATIONS = {'DescribeImages': 'describe_images', 'BatchGetImage': 'batch_get_image',
@@ -162,3 +162,47 @@ class DriverPromotionTests(EcrOfflineCase):
                     applied = effect != 'skip'
                     self.assertEqual(outcome[1]['python3-13'],
                                      [(NEWER if applied else OLDER).image('python3-13').digest])
+
+    # F1-R01 of the REVIEW_RESULT of bd68a0a: NaN, Infinity and -Infinity are not JSON.
+    @staticmethod
+    def puts(requests):
+        """The PutImage requests of an execution: in all, and on the witness's repositories."""
+        witness = {repository_of(name) for name in PY.unit.members}
+        writes = [repository for operation, repository in requests if operation == 'PutImage']
+        return len(writes), sum(repository in witness for repository in writes)
+
+    def test_f1_r01_a_put_image_body_with_a_token_ends_like_the_invalid_structure(self):
+        for effect in ('skip', 'apply', 'other-writer'):
+            control = self.shape(self.promote(INVALID_STRUCTURE, effect))
+            for token in CONSTANTS:
+                for position, body in (('alone in an object', ('{"unused":%s}' % token).encode()),
+                                       ('nested in the echo', ('{"image":{"unused":[0,{"deep":%s}]}}' % token).encode())):
+                    with self.subTest(token=token, position=position, effect=effect):
+                        outcome = self.promote(body, effect)
+                        self.assertEqual(self.shape(outcome), control)
+                        report = outcome[0]
+                        self.assertEqual((report.attempt, report.cause), (Attempt.ENDED, EndCause.PORT_ERROR))
+                        self.assertEqual(report.unit(PY).outcome, UnitOutcome.NOT_STARTED)
+                        self.assert_reasons_name_the_body(report)
+                        self.assertTrue(any(f'({CONSTANT_REASON}, {len(body)} bytes)' in reason
+                                            for reason in report.unit(PY13).reasons), report.unit(PY13).reasons)
+                        applied = effect != 'skip'
+                        self.assertEqual(outcome[1]['python3-13'],
+                                         [(NEWER if applied else OLDER).image('python3-13').digest])
+
+    def test_f1_r01_the_promotion_effects_match_the_corrected_html_case(self):
+        # The reviewer's comparison: with HTML, three PutImage in the arrangement and none on the
+        # witness; with a token, before this correction, four, the witness's included.
+        for effect in ('skip', 'apply', 'other-writer'):
+            html = self.puts(self.promote(HTML, effect)[3])
+            self.assertEqual(html, (3, 0))
+            for token in CONSTANTS:
+                with self.subTest(token=token, effect=effect):
+                    self.assertEqual(self.puts(self.promote(('{"unused":%s}' % token).encode(), effect)[3]), html)
+
+    def test_f1_r01_valid_lookalikes_end_like_the_empty_object(self):
+        for effect in ('skip', 'apply', 'other-writer'):
+            control = self.shape(self.promote(b'{}', effect))
+            for value in ('"NaN"', '1e400', '{"a": [null, true, 1.5]}'):
+                with self.subTest(value=value, effect=effect):
+                    self.assertEqual(self.shape(self.promote(('{"unused":%s}' % value).encode(), effect)), control)
