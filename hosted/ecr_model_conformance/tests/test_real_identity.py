@@ -41,11 +41,20 @@ class VerifyIdentityTests(support.OfflineCase):
             "the role itself": caller(Arn=support.ROLE_ARN),
             "a retried answer": caller(ResponseMetadata={"HTTPStatusCode": 200, "RetryAttempts": 1}),
         }
+        expected = {
+            "another account": ["the caller account is not the configured account",
+                                "the caller is not the configured role session"],
+            "another role": ["the caller is not the configured role session"],
+            "another session": ["the caller is not the configured role session"],
+            "an IAM user": ["the caller is not the configured role session"],
+            "the role itself": ["the caller is not the configured role session"],
+            "a retried answer": ["GetCallerIdentity was retried"],
+        }
         for label, answer in cases.items():
             with self.subTest(label=label):
                 self.stub.add_response("get_caller_identity", answer, {})
                 problems = rb.verify_identity(self.sts, support.config())
-                self.assertTrue(problems)
+                self.assertEqual(problems, expected[label])
                 for value in (support.ACCOUNT, other_account, support.ROLE_NAME, support.SESSION):
                     self.assertFalse(any(value in problem for problem in problems), problems)
 

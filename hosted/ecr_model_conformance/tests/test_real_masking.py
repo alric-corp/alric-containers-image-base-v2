@@ -58,6 +58,17 @@ class MaskerTests(support.OfflineCase):
         self.assertNotIn(support.ACCOUNT, (directory / "report-withheld.txt").read_text())
 
 
+class BackendMaskingTests(support.OfflineCase):
+    def test_every_test_name_the_backend_sends_becomes_its_scenario_alias(self):
+        real = self.backend(support.ModelEcrClient(), ordinal=4)
+        first = real._real_name("REPO")
+        second = real._real_name("plain")
+        self.assertEqual((first, second), (TEST_NAME, TEST_NAME[:-2] + "02"))
+        self.assertEqual(real._masker(f"{first} and {second}"), "<s04-r01> and <s04-r02>")
+        self.assertEqual(real._masker.residue(first), ["a test repository name"])
+        self.assertEqual(real._masker.residue(real._masker(first)), [])
+
+
 class EndToEndMaskingTests(support.OfflineCase):
     def test_the_report_and_the_log_of_a_whole_run_carry_no_sensitive_value(self):
         import contextlib

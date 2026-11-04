@@ -78,6 +78,8 @@ class WorkflowTests(unittest.TestCase):
         names = [name for name, _ in self.steps]
         with_vars = [name for name, body in self.steps if "vars." in body]
         self.assertEqual(with_vars, ["Check the configuration"])
+        # no variable anywhere else: not in the workflow or job env, not in another step
+        self.assertEqual(self.text.count("vars."), dict(self.steps)["Check the configuration"].count("vars."))
         self.assertEqual(sorted(set(re.findall(r"vars\.([A-Z0-9_]+)", self.text))),
                          ["FACTORY_V2_DEV_ACCOUNT", "FACTORY_V2_DEV_ECR_TEST_PREFIX", "FACTORY_V2_DEV_ECR_TEST_REGION",
                           "FACTORY_V2_DEV_KI11_EVIDENCE", "FACTORY_V2_DEV_OPERATOR_ROLE_ARN"])
