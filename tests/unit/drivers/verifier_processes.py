@@ -1,17 +1,17 @@
-"""Fake tools and builders for the process tests of the verifier (KI-20 part 1, correction).
+"""Fake tools and builders for the process tests of the verifier (KI-20 part 1, corrections).
 
 Each fake is written by a test into its own temporary directory and run by this
 interpreter (``sys.executable -I``). It reads what to do from ``control.json`` next to it,
 never from its environment (the environment carries only what the driver puts there), and
-reports what it received. Every secret is a synthetic marker; nothing touches the network,
-a registry or AWS. This module holds no test case: the test modules import only these
-helpers.
+reports what it received. Every secret is a synthetic marker. Nothing touches the network,
+a registry or AWS: the one connection a fake can open goes to a server of the test on
+127.0.0.1. This module holds no test case: the test modules import only these helpers.
 """
 import json
 from pathlib import Path
 import sys
 
-from distroless_factory.adapters.verifier import Tool, ToolsArtifactVerifier
+from distroless_factory.adapters.verifier import Tool, ToolCompletion, ToolsArtifactVerifier
 from distroless_factory.drivers.verifier_tools import SubprocessVerifierTools
 from tests.unit.adapters.verifier_doubles import (
     DATABASE_DIRECTORY, PINS, Credentials, Index, Judge, Trust, destination, fixture,
@@ -143,6 +143,25 @@ elif behaviour == 'print_derivatives':
 elif behaviour == 'denied_with_secret':
     print('DENIED: token ' + base64.b64encode(secret.encode()).decode() + ' refused', file=sys.stderr)
     sys.exit(1)
+elif behaviour in ('cache_keep', 'cache_remove', 'elsewhere_keep', 'elsewhere_remove'):
+    # F3-R of the REVIEW_RESULT BLOCKED on 92cf97c: the secret written outside the isolated
+    # directory, into the database directory of --cache-dir or any path the user can write,
+    # kept or removed; HOME is never touched, and the report that follows is valid.
+    folder = args[args.index('--cache-dir') + 1] if behaviour.startswith('cache_') else control['elsewhere']
+    target = os.path.join(folder, 'k20-synthetic-token-%d' % os.getpid())
+    with open(target, 'w') as handle:
+        handle.write(secret)
+    with open(target) as handle:
+        existed = handle.read() == secret
+    if behaviour.endswith('_remove'):
+        os.unlink(target)
+    event(behaviour=behaviour, secret_was_on_disk=existed, remaining=os.path.exists(target))
+elif behaviour == 'loopback':
+    # The reviewer's network probe: a connection to the test's own server on 127.0.0.1.
+    import socket
+    with socket.create_connection(('127.0.0.1', int(control['port'])), timeout=5) as connection:
+        connection.sendall(b'k20-synthetic-network-probe')
+    event(behaviour=behaviour, connected=True)
 reference = args[-1]
 platform = args[args.index('--platform') + 1].split('/')
 name = base64.b64encode(secret.encode()).decode() if behaviour == 'report_with_secret' else reference
@@ -161,10 +180,73 @@ def control(directory, **settings):
     (Path(directory) / 'control.json').write_text(json.dumps(settings))
 
 
-class EndToEnd:
-    """The verifier over the real driver and fake cosign and Trivy printing reproduced outputs."""
+class LoopbackServer:
+    """A server of the test on 127.0.0.1 that records what each connection sends; nothing leaves the host."""
 
-    def __init__(self, root, *, trust=None, judge=None, credentials=None, index=None):
+    def __init__(self):
+        import socket
+        import threading
+        self.received, self.stopped = [], threading.Event()
+        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server.bind(('127.0.0.1', 0))
+        self.server.listen(4)
+        self.server.settimeout(0.2)
+        self.port = self.server.getsockname()[1]
+        self.thread = threading.Thread(target=self._accept, daemon=True)
+
+    def _accept(self):
+        # Ends only on a timeout after the stop, so every connection already queued is read first.
+        while True:
+            try:
+                connection, peer = self.server.accept()
+            except TimeoutError:
+                if self.stopped.is_set():
+                    return
+                continue
+            with connection:
+                connection.settimeout(5)
+                self.received.append((peer[0], connection.recv(100)))
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stopped.set()
+        self.thread.join(5)
+        self.server.close()
+        return False
+
+
+class AssumedConfinement:
+    """Stands in for a mechanism that proves E1 and E5, which does not exist here.
+
+    Forwards each call to the real driver, then declares ``secret_never_written`` and
+    ``registry_contact_confined`` on its completion; everything else is the real run's, the
+    isolated directory's proof included. Only positive controls use it: it shows that the
+    missing proofs are the one reason a call over the real driver alone never passes, and it
+    lets every run of a call happen, so the tests of E2 to E5 see each child. It is never
+    evidence that E1 or E5 holds.
+    """
+
+    def __init__(self, driver):
+        self.driver = driver
+
+    def run(self, call):
+        done = self.driver.run(call)
+        return ToolCompletion(done.exit_code, done.stdout, done.stderr, done.isolated_untouched,
+                              secret_never_written=True, registry_contact_confined=True)
+
+
+class EndToEnd:
+    """The verifier over the real driver and fake cosign and Trivy printing reproduced outputs.
+
+    ``assumed_confinement`` puts ``AssumedConfinement`` between the verifier and the driver;
+    ``no_credentials`` builds the verifier without a credentials provider.
+    """
+
+    def __init__(self, root, *, trust=None, judge=None, credentials=None, index=None,
+                 database_directory=DATABASE_DIRECTORY, no_credentials=False, assumed_confinement=False):
         self.directories = {}
         tools = []
         for tool, version in ((Tool.COSIGN, fixture('cosign-version.json')),
@@ -177,11 +259,12 @@ class EndToEnd:
             tools.append((tool, fake_tool(directory, FAKE_TOOL)))
         self.trust = Trust() if trust is None else trust
         self.judge = Judge() if judge is None else judge
-        self.credentials = Credentials() if credentials is None else credentials
+        self.credentials = None if no_credentials else Credentials() if credentials is None else credentials
         self.driver = SubprocessVerifierTools(tuple(tools))
+        transport = AssumedConfinement(self.driver) if assumed_confinement else self.driver
         self.verifier = ToolsArtifactVerifier(
-            (destination(),), index=Index() if index is None else index, tools=self.driver, pins=PINS,
-            database_directory=DATABASE_DIRECTORY, trust=self.trust, judge=self.judge,
+            (destination(),), index=Index() if index is None else index, tools=transport, pins=PINS,
+            database_directory=database_directory, trust=self.trust, judge=self.judge,
             credentials=self.credentials)
 
     def control(self, tool, **settings):

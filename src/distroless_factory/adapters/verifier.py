@@ -70,10 +70,17 @@ What the mechanisms cover, and what they do not:
 - Secrets: the secret stays in this process's memory and in the child's environment during
   the call; the owner's decision states that limit. A tool that kept a secret of an earlier
   call outside the isolated directory and printed it inside a version string in the pin's
-  format would not be recognized; the writes outside that directory are the M3-11 proof.
-- Isolation: a run counts only when the transport proves that the isolated directory
-  received nothing during it (``ToolCompletion.isolated_untouched``); without that proof the
-  call is ``Indeterminate``.
+  format would not be recognized.
+- Proofs (E1, E5, E6): a run counts only with every proof it needs, each demonstrated by the
+  transport (``ToolCompletion``): the isolated directory untouched, for every run; the secret
+  written to no file, for a run that holds it; no host reached but the destination
+  registry, for the scan. Without one of them the call is ``Indeterminate``. The process
+  driver proves the first, the second only for a run without secret, and never the third:
+  no mechanism in it confines a process's writes outside the isolated directory or its
+  connections. So over that driver every call that reaches the scan is ``Indeterminate``,
+  with or without credentials, and none is ``PASSED``. A mechanism that proves them belongs
+  to the operating system and to a decision of the owner, not to this module; the real tools
+  with a real credential remain the M3-11 proof.
 - Access: a tool failure is ``AccessDenied`` only when its error output carries a
   documented denial code (OCI distribution ``UNAUTHORIZED`` or ``DENIED``, AWS
   ``AccessDeniedException``). Any other failure is ``Indeterminate``. If the wording
@@ -148,6 +155,16 @@ class SecretEnvironment:
     __slots__ = ('_items',)
 
     def __init__(self, items: tuple[tuple[str, str], ...] = ()) -> None:
+        self._items = SecretEnvironment.checked(items)
+
+    @staticmethod
+    def checked(items):
+        """``items`` itself when it is a valid set of secret variables: the rule of the constructor.
+
+        A tuple of (name, value) pairs of the built-in types only, each name once, the names
+        either none or exactly ``SESSION_CREDENTIALS``, each value non-empty text without NUL.
+        Otherwise ``TypeError`` or ``ValueError``, naming neither a variable nor a value.
+        """
         if type(items) is not tuple or not all(type(item) is tuple and len(item) == 2 for item in items):
             raise TypeError('secret variables must be a tuple of (name, value) pairs')
         names = [name for name, _ in items]
@@ -156,7 +173,7 @@ class SecretEnvironment:
             raise ValueError('secret variables must be exactly the temporary AWS session credentials, or none')
         if not all(type(value) is str and value and '\x00' not in value for _, value in items):
             raise ValueError('a secret value must be non-empty text without NUL')
-        self._items = items
+        return items
 
     def names(self) -> tuple[str, ...]:
         return tuple(name for name, _ in self._items)
@@ -183,6 +200,24 @@ class SecretEnvironment:
 NO_SECRETS = SecretEnvironment()
 
 
+def secret_pairs(secrets: SecretEnvironment) -> tuple[tuple[str, str], ...]:
+    """The pairs a transport puts in a child's environment: read once, checked again (F4).
+
+    Only a ``SecretEnvironment`` itself is accepted, never a subclass, which could answer
+    ``names()`` and ``items()`` differently. The pairs are read once, through the class's own
+    method, and checked with the constructor's rule, so a state set after construction is
+    refused too. The tuple and its texts are immutable: the transport builds the environment
+    from the returned value and from nothing else.
+    """
+    if type(secrets) is not SecretEnvironment:
+        raise TypeError('secrets must be a SecretEnvironment itself, not a subclass')
+    try:
+        items = SecretEnvironment.items(secrets)
+    except AttributeError:
+        raise TypeError('the secret variables were never set') from None
+    return SecretEnvironment.checked(items)
+
+
 @dataclass(frozen=True)
 class ToolCall:
     """One run of one tool: arguments without secrets, secrets only for the environment."""
@@ -201,23 +236,32 @@ class ToolCall:
         if not isinstance(self.timeout_seconds, int) or isinstance(self.timeout_seconds, bool) \
                 or not 1 <= self.timeout_seconds <= 7200:
             raise ValueError(f'timeout must be 1 to 7200 seconds, got {self.timeout_seconds!r}')
-        if not isinstance(self.secrets, SecretEnvironment):
-            raise TypeError('secrets must be a SecretEnvironment')
+        if type(self.secrets) is not SecretEnvironment:
+            raise TypeError('secrets must be a SecretEnvironment itself, not a subclass')
 
 
 @dataclass(frozen=True)
 class ToolCompletion:
-    """How the process ended. Output stays out of ``repr``: a tool may print anything.
+    """How the process ended, and what the transport proved of the run.
 
-    ``isolated_untouched`` is true only when the transport proved that nothing was created,
-    removed or changed in the isolated configuration directory while the tool ran. Its
-    default is false: an unproven isolation never counts.
+    Output stays out of ``repr``: a tool may print anything. Each proof is true only when
+    the transport demonstrated it with a mechanism while the tool ran; its default is false,
+    and an unproven guarantee never counts (owner's decision on L-20, E6):
+
+    - ``isolated_untouched``: nothing was created, removed or changed in the isolated
+      configuration directory (E1 and E2, for that directory only);
+    - ``secret_never_written``: the run's secret reached no file anywhere, kept or removed
+      (E1); trivially true for a run that received no secret, and only then;
+    - ``registry_contact_confined``: the process reached no host other than the registry
+      endpoints of the destination (E5).
     """
 
     exit_code: int
     stdout: bytes = field(repr=False)
     stderr: bytes = field(repr=False)
     isolated_untouched: bool = False
+    secret_never_written: bool = False
+    registry_contact_confined: bool = False
 
     def __post_init__(self):
         if not isinstance(self.exit_code, int) or isinstance(self.exit_code, bool):
@@ -226,6 +270,8 @@ class ToolCompletion:
             raise TypeError('output must be bytes')
         if not isinstance(self.isolated_untouched, bool):
             raise TypeError('isolated_untouched must be a bool')
+        if type(self.secret_never_written) is not bool or type(self.registry_contact_confined) is not bool:
+            raise TypeError('every proof must be a bool')
 
 
 @runtime_checkable
@@ -670,7 +716,7 @@ class ToolsArtifactVerifier:
         for platform in platforms:
             completion = self._run(call, Tool.TRIVY, _scan_arguments(
                 self._database_directory, self._timeouts.scan_seconds, platform, reference),
-                self._timeouts.scan_seconds + _GRACE_SECONDS, secrets=call.secrets)
+                self._timeouts.scan_seconds + _GRACE_SECONDS, secrets=call.secrets, reaches_registry=True)
             scans.append(_platform_scan(call, completion, reference, platform))
             call.platforms = (*call.platforms, platform)
         after = self._trivy_version(call)
@@ -690,8 +736,14 @@ class ToolsArtifactVerifier:
                            call.environment)
         return _session_credentials(call, answer)
 
-    def _run(self, call, tool, arguments, timeout, secrets=NO_SECRETS):
-        """The completion of an exit code 0 run whose isolated directory stayed untouched."""
+    def _run(self, call, tool, arguments, timeout, secrets=NO_SECRETS, reaches_registry=False):
+        """The completion of an exit code 0 run that carries every proof it needs (E6).
+
+        Every run needs the untouched isolated directory; a run that receives the secret also
+        needs the proof that the secret reached no file (E1); a run that reaches a registry,
+        the scan, also needs the proof that it reached no other host (E5). The proofs come
+        before the exit code: an unproven run concludes nothing, not even a denial.
+        """
         request = ToolCall(tool, arguments, timeout, secrets)
         completion = failure = None
         try:
@@ -710,6 +762,12 @@ class ToolsArtifactVerifier:
         if completion.isolated_untouched is not True:
             raise call.indeterminate(f'{tool} ran without proof that the isolated configuration directory '
                                      'received nothing')
+        if secrets and completion.secret_never_written is not True:
+            raise call.indeterminate(f'{tool} held the registry credentials without proof that they reached '
+                                     'no file (E1)')
+        if reaches_registry and completion.registry_contact_confined is not True:
+            raise call.indeterminate(f'{tool} ran without proof that it reached no host other than the '
+                                     'destination registry (E5)')
         if completion.exit_code != 0:
             if DENIAL_CODES.search(completion.stderr.decode('utf-8', 'replace')):
                 raise AccessDenied(call.message(f'{tool} was denied by the registry '

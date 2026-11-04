@@ -6,8 +6,12 @@ interpreter. The process gets:
 
 - an environment built here from nothing: ``PATH`` from the construction; ``HOME`` and
   ``DOCKER_CONFIG`` pointing to a new, empty directory; ``AWS_EC2_METADATA_DISABLED=true``;
-  and the call's secrets, which can only be the temporary AWS session credentials
-  (``SESSION_CREDENTIALS``). Nothing is inherited from this process: with ``env``, the given
+  and the call's secrets. These are the pairs read once from the call and checked again with
+  the rule of ``SecretEnvironment`` (``secret_pairs``): only the temporary AWS session
+  credentials (``SESSION_CREDENTIALS``) or none, so never a reserved name; the environment is
+  built from that same tuple. A ``ToolCall`` or a ``SecretEnvironment`` of a subclass, which
+  could answer one way to the check and another to the build, is refused before anything
+  starts (F4). Nothing is inherited from this process: with ``env``, the given
   mapping is used "instead of the default behavior of inheriting the current process'
   environment" (Python ``subprocess``). The AWS SDK of the tools honours
   ``AWS_EC2_METADATA_DISABLED`` (SDK for Go V2, AWS SDKs reference guide), so a call without
@@ -38,18 +42,32 @@ to write and back, or a directory replaced, all change the change time, which an
 unprivileged process cannot set back (POSIX ``utime`` sets it to the current time). Then the
 directory is opened again and removed with whatever it holds (``tempfile.TemporaryDirectory``).
 
-What the mechanisms cover, and what they do not:
+What the run proves, in ``ToolCompletion``, and what it does not:
 
-- Covered: arguments, the environment, standard input and the isolated directory, as built
-  here; a write into that directory during the run, kept or removed, is refused by the seal
-  or seen by the state comparison.
-- Not covered: a tool that writes elsewhere, such as its own temporary files under the
-  system temporary directory or the database directory it is given; a grandchild process
-  that outlives the kill of the child; a tool that runs with more privilege than this
-  process (for example, file capabilities that bypass permissions and set the clock); the
-  secret in this process's memory and in the child's environment during the call. The
-  owner's decision on L-20 states that last limit; the others are proofs of M3-11, with the
-  real tools.
+- ``isolated_untouched``: as above. Arguments, the environment and standard input are as
+  built here; a write into the isolated directory during the run, kept or removed, is
+  refused by the seal or seen by the state comparison.
+- ``secret_never_written``: true only for a run that received no secret, which has nothing
+  to write. For a run with a secret it is false: nothing here confines a write outside the
+  isolated directory (E1).
+- ``registry_contact_confined``: always false. Nothing here confines the process's
+  connections, and the flags of the scan are controls, never a proof (owner's decision on
+  L-20, E5).
+- Not covered, so not claimed:
+  - a write elsewhere, such as the database directory given to the scan, the system
+    temporary directory (``TMPDIR`` is not set, so a Go tool uses ``/tmp``), or any path
+    the user can write;
+  - any connection;
+  - a descendant process that outlives the child, or acts after the second read of the
+    state;
+  - a tool with more privilege than this process (for example, file capabilities that
+    bypass permissions and set the clock);
+  - the secret in this process's memory and in the child's environment during the call,
+    which is the limit the owner's decision states.
+
+  Proving the first two needs a confinement of the process by the operating system: an
+  architecture this driver does not have, left to a decision of the owner. The real tools
+  remain the M3-11 proof.
 - Unix only.
 """
 from pathlib import Path
@@ -58,8 +76,7 @@ import tempfile
 from typing import NamedTuple
 
 from distroless_factory.adapters.verifier import (
-    RESERVED_ENVIRONMENT, SESSION_CREDENTIALS, Tool, ToolCall, ToolCompletion, ToolIsolationUnproven,
-    ToolTimedOut, ToolUnavailable,
+    Tool, ToolCall, ToolCompletion, ToolIsolationUnproven, ToolTimedOut, ToolUnavailable, secret_pairs,
 )
 
 DEFAULT_SEARCH_PATH = '/usr/bin:/bin'
@@ -107,14 +124,14 @@ class SubprocessVerifierTools:
         self._search_path = search_path
 
     def run(self, call: ToolCall) -> ToolCompletion:
-        if not isinstance(call, ToolCall):
-            raise TypeError(f'call must be a ToolCall, got {call!r}')
+        if type(call) is not ToolCall:
+            raise TypeError('call must be a ToolCall itself, not a subclass')
         prefix = self._prefixes.get(call.tool)
         if prefix is None:
             raise ToolUnavailable(f'{call.tool} is not configured')
-        names = set(call.secrets.names())
-        if names & RESERVED_ENVIRONMENT or not names <= set(SESSION_CREDENTIALS):
-            raise ValueError('a secret takes a name other than the temporary AWS session credentials')
+        # F4: one read of the pairs, checked with the constructor's rule; the environment below
+        # is built from this tuple and nothing else. TypeError or ValueError before anything starts.
+        pairs = secret_pairs(call.secrets)
         completed = failure = None
         untouched = False
         with tempfile.TemporaryDirectory(prefix='verifier-') as name:
@@ -124,7 +141,7 @@ class SubprocessVerifierTools:
                 failure = ToolIsolationUnproven(f'{call.tool}: the isolated directory could not be sealed')
             else:
                 environment = {'PATH': self._search_path, 'HOME': name, 'DOCKER_CONFIG': name,
-                               'AWS_EC2_METADATA_DISABLED': 'true', **dict(call.secrets.items())}
+                               'AWS_EC2_METADATA_DISABLED': 'true', **dict(pairs)}
                 try:
                     completed = subprocess.run([*prefix, *call.arguments], env=environment, cwd=name,
                                                stdin=subprocess.DEVNULL, capture_output=True,
@@ -140,7 +157,9 @@ class SubprocessVerifierTools:
         # Raised outside the handler: the exception carries no context with the tool's output.
         if failure is not None:
             raise failure
-        return ToolCompletion(completed.returncode, completed.stdout, completed.stderr, untouched)
+        # E1 holds trivially without a secret, and is never claimed with one; E5 is never claimed.
+        return ToolCompletion(completed.returncode, completed.stdout, completed.stderr, untouched,
+                              secret_never_written=not pairs, registry_contact_confined=False)
 
 
 def _state(directory):

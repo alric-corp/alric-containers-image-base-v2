@@ -6,8 +6,10 @@ counterproof of that id: it fails if the rule is violated. Q-1 and Q-2 are in
 ``tests/unit/drivers/test_verifier_tools``, the six evidences of the owner's decision on L-20
 in ``tests/unit/drivers/test_verifier_l20``. Q-3 does not apply: with P-1 = A the verifier
 never consults the quarantine. The classes F1, F2 and the names of the secret variables are
-the correction of the REVIEW_RESULT BLOCKED on c938755. Everything is offline, with
-scripted tools and synthetic markers in place of secrets.
+the correction of the REVIEW_RESULT BLOCKED on c938755; F3R and F4 the correction of the one
+on 92cf97c. Everything is offline, with scripted tools and synthetic markers in place of
+secrets. The scripted completions carry every proof unless a test takes one away: they stand
+for a transport that has a mechanism for each guarantee, which the process driver does not.
 """
 import ast
 import base64
@@ -22,7 +24,7 @@ from distroless_factory.adapters.verifier import (
     CHANGED_DURING_THE_CALL, NO_SECRETS, NOT_ACCEPTED, SESSION_CREDENTIALS, VERSION_SOURCE, Conclusion,
     DatabaseVersion, Ending, IndexObservation, PlatformScan, Reading, SecretEnvironment, Tool, ToolCall,
     ToolCompletion, ToolIsolationUnproven, ToolPins, ToolTimedOut, ToolUnavailable, ToolsArtifactVerifier,
-    VerifierDestination, VerifierTimeouts,
+    VerifierDestination, VerifierTimeouts, secret_pairs,
 )
 from distroless_factory.lifecycle.model import Environment, Gate, GateResult, GateStatus
 from distroless_factory.lifecycle.ports import (
@@ -721,6 +723,143 @@ class SecretNameTests(VerifierCase):
         self.build(credentials=Credentials(answer=SecretEnvironment()))
         self.verify()
         self.assertTrue(all(call.secrets.names() == () for call in self.tools.calls))
+
+
+class F3RProofTests(VerifierCase):
+    """F3-R of the REVIEW_RESULT BLOCKED on 92cf97c: a run counts only with every proof it needs.
+
+    The isolated directory for every run (first correction); the secret written to no file for a
+    run that holds it (E1); no host but the destination registry for the scan (E5). Without one
+    of them the call is ``Indeterminate`` and the judge is never asked (E6).
+    """
+
+    SCAN = ('trivy', 'image', 'linux/amd64')
+
+    @staticmethod
+    def scan(**proofs):
+        return lambda call: completion(trivy_report(call.arguments[-1], 'linux/amd64'), **proofs)
+
+    def without_provider(self, tools):
+        self.tools, self.judge = tools, Judge()
+        self.verifier = ToolsArtifactVerifier((destination(),), index=Index(), tools=tools, pins=PINS,
+                                              database_directory=DATABASE_DIRECTORY, trust=Trust(), judge=self.judge,
+                                              credentials=None)
+
+    def test_f3r_a_scan_that_holds_the_secret_without_the_e1_proof_concludes_nothing(self):
+        self.build(tools=ScriptedTools({self.SCAN: self.scan(secret_never_written=False)}))
+        caught = self.assertNeverPassed()
+        self.assertIn('held the registry credentials without proof that they reached no file (E1)', str(caught))
+        self.assertEqual(self.judge.calls, [])
+
+    def test_f3r_a_scan_without_the_e5_proof_concludes_nothing(self):
+        self.build(tools=ScriptedTools({self.SCAN: self.scan(registry_contact_confined=False)}))
+        caught = self.assertNeverPassed()
+        self.assertIn('without proof that it reached no host other than the destination registry (E5)', str(caught))
+        self.assertEqual(self.judge.calls, [])
+
+    def test_f3r_without_a_provider_the_scan_still_needs_the_e5_proof(self):
+        self.without_provider(ScriptedTools({self.SCAN: self.scan(registry_contact_confined=False)}))
+        caught = self.assertNeverPassed()
+        self.assertIn('(E5)', str(caught))
+        self.assertEqual(self.judge.calls, [])
+
+    def test_f3r_the_proofs_come_before_the_exit_code_so_an_unproven_denial_is_indeterminate(self):
+        for proofs in (dict(secret_never_written=False), dict(registry_contact_confined=False)):
+            with self.subTest(proofs=proofs):
+                denied = completion(b'', 1, b'DENIED: requested access to the resource is denied', **proofs)
+                self.build(tools=ScriptedTools({self.SCAN: denied}))
+                self.assertNeverPassed(Indeterminate)
+
+    def test_f3r_a_transport_that_knows_only_the_first_proof_concludes_nothing(self):
+        # A completion with the fields of the first correction only: the new proofs default to false.
+        legacy = lambda call: ToolCompletion(0, trivy_report(call.arguments[-1], 'linux/amd64'), b'', True)  # noqa: E731
+        self.build(tools=ScriptedTools({self.SCAN: legacy}))
+        self.assertNeverPassed()
+
+    def test_f3r_control_with_every_proof_the_same_call_passes(self):
+        self.build()
+        self.assertEqual({result.status for result in self.verify()}, {GateStatus.PASSED})
+
+    def test_f3r_control_a_run_without_a_secret_needs_no_e1_proof(self):
+        self.without_provider(ScriptedTools({self.SCAN: self.scan(secret_never_written=False)}))
+        self.assertEqual({result.status for result in self.verify()}, {GateStatus.PASSED})
+        self.assertTrue(all(call.secrets.names() == () for call in self.tools.calls))
+
+    def test_f3r_control_the_version_reads_need_neither_new_proof(self):
+        # They hold no secret and reach no registry: only the isolated directory counts for them.
+        unproven = dict(secret_never_written=False, registry_contact_confined=False)
+        self.build(tools=ScriptedTools({('cosign', 'version'): completion(cosign_version(), **unproven),
+                                        ('trivy', 'version'): completion(trivy_version(), **unproven)}))
+        self.assertEqual({result.status for result in self.verify()}, {GateStatus.PASSED})
+        self.assertEqual((self.record().cosign.executed.value, self.record().trivy.executed.value),
+                         ('v3.1.3', '0.74.0'))
+
+    def test_f3r_every_proof_is_a_bool_and_false_unless_the_transport_says_otherwise(self):
+        done = ToolCompletion(0, b'', b'')
+        self.assertEqual((done.isolated_untouched, done.secret_never_written, done.registry_contact_confined),
+                         (False, False, False))
+        for name in ('secret_never_written', 'registry_contact_confined'):
+            for value in (1, 'yes', None):
+                with self.subTest(proof=name, value=value), self.assertRaises(TypeError):
+                    ToolCompletion(0, b'', b'', True, **{name: value})
+
+
+class _Divergent(SecretEnvironment):
+    """F4 of the REVIEW_RESULT BLOCKED on 92cf97c: no name to check, a forbidden pair to send."""
+
+    __slots__ = ()
+
+    def names(self):
+        return ()
+
+    def items(self):
+        return (('TRIVY_PASSWORD', MARKERS[1]),)
+
+
+class F4PairTests(unittest.TestCase):
+    """F4: one set of pairs, read once and checked with the constructor's rule (``secret_pairs``)."""
+
+    VALID = tuple(zip(SECRET_NAMES, MARKERS))
+
+    @staticmethod
+    def forged(items):
+        built = object.__new__(SecretEnvironment)
+        object.__setattr__(built, '_items', items)
+        return built
+
+    def test_f4_a_valid_set_gives_its_own_pairs(self):
+        self.assertEqual(secret_pairs(SecretEnvironment(self.VALID)), self.VALID)
+        self.assertEqual(secret_pairs(NO_SECRETS), ())
+
+    def test_f4_a_subclass_or_another_type_is_refused_whatever_it_answers(self):
+        plain = type('Plain', (SecretEnvironment,), {'__slots__': ()})
+        for answer in (_Divergent(), plain(self.VALID), None, dict(self.VALID), self.VALID):
+            with self.subTest(answer=type(answer).__name__), self.assertRaises(TypeError):
+                secret_pairs(answer)
+
+    def test_f4_a_state_set_around_the_constructor_is_refused(self):
+        cases = {
+            'trivy username': (('TRIVY_USERNAME', 'x'),), 'trivy password': (('TRIVY_PASSWORD', 'x'),),
+            'trivy registry token': (('TRIVY_REGISTRY_TOKEN', 'x'),),
+            'reserved value': (('AWS_EC2_METADATA_DISABLED', 'false'),),
+            'reserved beside the three': (*self.VALID, ('AWS_EC2_METADATA_DISABLED', 'false')),
+            'two of the three': self.VALID[:2], 'repeated name': (*self.VALID, (SECRET_NAMES[0], 'y')),
+        }
+        for case, items in cases.items():
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                secret_pairs(self.forged(items))
+        changed = SecretEnvironment(self.VALID)
+        object.__setattr__(changed, '_items', (('TRIVY_PASSWORD', 'x'),))
+        with self.assertRaises(ValueError):
+            secret_pairs(changed)
+        with self.assertRaises(TypeError):
+            secret_pairs(object.__new__(SecretEnvironment))
+
+    def test_f4_the_toolcall_refuses_a_subclass_of_the_secrets(self):
+        with self.assertRaises(TypeError):
+            ToolCall(Tool.TRIVY, ('version',), 5, _Divergent())
+        self.assertIs(type(ToolCall(Tool.TRIVY, ('version',), 5, SecretEnvironment(self.VALID)).secrets),
+                      SecretEnvironment)
 
 
 class EmptyFindingsJudge:

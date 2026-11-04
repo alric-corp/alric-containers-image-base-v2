@@ -55,9 +55,16 @@ def reference_of(image, registry=REGISTRY):
     return f'{registry}/image-base-{image.artifact}@{image.digest}'
 
 
-def completion(stdout=b'', exit_code=0, stderr=b'', isolated_untouched=True):
-    """A run whose isolated directory the transport proved untouched, unless told otherwise."""
-    return ToolCompletion(exit_code, stdout, stderr, isolated_untouched)
+def completion(stdout=b'', exit_code=0, stderr=b'', isolated_untouched=True, secret_never_written=True,
+               registry_contact_confined=True):
+    """A run with every proof a transport can report, unless told otherwise.
+
+    These doubles stand for a transport with a mechanism for each guarantee, which the
+    process driver does not have: they are the positive control of the adapter's checks,
+    never evidence that E1 or E5 holds.
+    """
+    return ToolCompletion(exit_code, stdout, stderr, isolated_untouched, secret_never_written,
+                          registry_contact_confined)
 
 
 def trivy_version(version='0.74.0', database=None, *, without_database=False):

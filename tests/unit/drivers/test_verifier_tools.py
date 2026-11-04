@@ -4,7 +4,9 @@ The tools are fakes (``verifier_processes``) run by this interpreter: they repor
 received and, on request, write into their configuration directory, reopen it to write and
 remove, replace it, sleep or exit with a code. F3 of the REVIEW_RESULT BLOCKED on c938755:
 a write into the isolated directory during the run, kept or removed, is refused by the seal
-or seen by the state comparison. Nothing touches the network, a registry or AWS. Every
+or seen by the state comparison. F4 of the REVIEW_RESULT BLOCKED on 92cf97c: the driver
+builds the child's environment only from the pairs it checked, read once, and refuses a
+subclass before any process starts. Nothing touches the network, a registry or AWS. Every
 secret is a synthetic marker.
 """
 import json
@@ -26,6 +28,30 @@ from tests.unit.adapters.verifier_doubles import MARKERS, PRODUCER, SECRET_NAMES
 from tests.unit.drivers.verifier_processes import (
     EXPECTED, RUNTIME_ADDED, SENTINEL, EndToEnd, control, fake_tool,
 )
+
+VALID = tuple(zip(SECRET_NAMES, MARKERS))
+# The four variants of F4 (the reviewer's direct_driver_probes): what must never reach a child.
+F4_VARIANTS = (('TRIVY_USERNAME', 'k20-synthetic-user'), ('TRIVY_PASSWORD', 'k20-synthetic-password'),
+               ('TRIVY_REGISTRY_TOKEN', 'k20-synthetic-registry-token'), ('AWS_EC2_METADATA_DISABLED', 'false'))
+
+
+class _Divergent(SecretEnvironment):
+    """The reviewer's subclass: no name to check, a forbidden pair to send."""
+
+    __slots__ = ('pair',)
+
+    def names(self):
+        return ()
+
+    def items(self):
+        return (self.pair,)
+
+
+def _forged(items):
+    """A SecretEnvironment itself whose pairs were set around the constructor."""
+    built = object.__new__(SecretEnvironment)
+    object.__setattr__(built, '_items', items)
+    return built
 
 
 class DriverCase(unittest.TestCase):
@@ -109,6 +135,85 @@ class S1ArgumentAndEnvironmentTests(DriverCase):
         with self.assertRaises(ValueError):
             self.driver.run(call)
         self.assertFalse((self.tool_directory / 'started').exists())
+
+
+class F4DirectDriverTests(DriverCase):
+    """F4: the pairs the driver checks are the pairs the child gets, at the driver's own entry."""
+
+    def call_with(self, secrets, arguments=('version',)):
+        call = ToolCall(Tool.TRIVY, arguments, 5)
+        object.__setattr__(call, 'secrets', secrets)  # past the ToolCall's own check, to reach the driver
+        return call
+
+    def refused_before_start(self, call, error):
+        started = self.tool_directory / 'started'
+        control(self.tool_directory, pidfile=str(started))
+        with self.assertRaises(error) as caught:
+            self.driver.run(call)
+        self.assertFalse(started.exists())
+        self.assertEqual(self.left(), [])
+        values = MARKERS + tuple(value for name, value in F4_VARIANTS if name.startswith('TRIVY_'))
+        self.assertFalse(contains_marker(caught.exception, needles=values))
+        return caught.exception
+
+    def test_f4_a_subclass_that_hides_a_forbidden_pair_is_refused_before_the_process_starts(self):
+        for pair in F4_VARIANTS:
+            with self.subTest(name=pair[0]):
+                divergent = _Divergent()
+                divergent.pair = pair
+                self.refused_before_start(self.call_with(divergent), TypeError)
+
+    def test_f4_forged_pairs_of_the_class_itself_are_refused_before_the_process_starts(self):
+        cases = {name: ((name, value),) for name, value in F4_VARIANTS}
+        cases.update({
+            'a reserved name beside the three': (*VALID, ('AWS_EC2_METADATA_DISABLED', 'false')),
+            'a Trivy name beside the three': (*VALID, ('TRIVY_PASSWORD', 'k20-synthetic-password')),
+            'a profile': (('AWS_PROFILE', 'k20-synthetic-profile'),),
+            'PATH': (('PATH', '/k20'),), 'HOME': (('HOME', '/k20'),),
+            'two of the three': VALID[:2],
+            'a repeated name': (*VALID, (SECRET_NAMES[0], 'k20-synthetic-other')),
+            'an empty value': (*VALID[:2], (SECRET_NAMES[2], '')),
+            'a value with NUL': (*VALID[:2], (SECRET_NAMES[2], 'k20\x00x')),
+        })
+        for case, items in cases.items():
+            with self.subTest(case=case):
+                self.refused_before_start(self.call_with(_forged(items)), ValueError)
+        for case, items in {'not a tuple': list(VALID), 'not pairs': (('x',),),
+                            'a name not text': ((1, 'x'),), 'a value not text': (*VALID[:2], (SECRET_NAMES[2], 7))}.items():
+            with self.subTest(case=case):
+                self.refused_before_start(self.call_with(_forged(items)), (TypeError, ValueError))
+        with self.subTest(case='never set'):
+            self.refused_before_start(self.call_with(object.__new__(SecretEnvironment)), TypeError)
+
+    def test_f4_a_subclass_of_the_call_is_refused_before_the_process_starts(self):
+        class Call(ToolCall):
+            pass
+        self.refused_before_start(Call(Tool.TRIVY, ('version',), 5, SecretEnvironment(VALID)), TypeError)
+
+    def test_f4_control_the_three_session_credentials_reach_the_child_and_the_reserved_values_stay(self):
+        done = self.driver.run(self.call_with(SecretEnvironment(VALID)))
+        seen = self.seen(done)
+        self.assertEqual(set(seen['env']) - RUNTIME_ADDED, EXPECTED | set(SECRET_NAMES))
+        self.assertEqual({name: seen['env'][name] for name in SECRET_NAMES}, dict(VALID))
+        self.assertEqual(seen['env']['AWS_EC2_METADATA_DISABLED'], 'true')
+        self.assertEqual(seen['env']['PATH'], DEFAULT_SEARCH_PATH)
+        self.assertEqual(seen['env']['HOME'], seen['env']['DOCKER_CONFIG'])
+        self.assertFalse(any(name.startswith('TRIVY_') for name in seen['env']))
+        # And the run reports only what this driver proves: never E1 with a secret, never E5.
+        self.assertEqual((done.isolated_untouched, done.secret_never_written, done.registry_contact_confined),
+                         (True, False, False))
+
+    def test_f4_control_without_secrets_the_child_gets_only_the_reserved_values(self):
+        done = self.driver.run(self.call_with(SecretEnvironment()))
+        self.assertEqual(set(self.seen(done)['env']) - RUNTIME_ADDED, EXPECTED)
+        self.assertEqual((done.isolated_untouched, done.secret_never_written, done.registry_contact_confined),
+                         (True, True, False))
+
+    def test_f4_the_toolcall_itself_refuses_a_subclass_of_the_secrets(self):
+        divergent = _Divergent()
+        divergent.pair = F4_VARIANTS[1]
+        with self.assertRaises(TypeError):
+            ToolCall(Tool.TRIVY, ('version',), 5, divergent)
 
 
 class S2NoFileTests(DriverCase):
@@ -238,7 +343,9 @@ class D6ProcessEndTests(DriverCase):
 
 class EndToEndTests(DriverCase):
     def test_the_verifier_over_real_processes_passes_and_keeps_the_secret_out_of_every_argument(self):
-        world = EndToEnd(self.directory.name)
+        # Positive control since the second correction: it passes only with the stand-in for the
+        # missing mechanism of E1 and E5 (AssumedConfinement); the next test is the real driver alone.
+        world = EndToEnd(self.directory.name, assumed_confinement=True)
         results = world.verifier.verify(Environment.DEV, PRODUCER, candidate())
         self.assertEqual({result.status for result in results}, {GateStatus.PASSED})
         calls = world.calls()
@@ -254,6 +361,22 @@ class EndToEndTests(DriverCase):
         self.assertEqual(record.cosign.executed.value, 'v3.1.3')
         self.assertEqual(record.trivy.executed.value, '0.74.0')
         self.assertEqual(self.left(), [])
+
+    def test_the_verifier_over_the_real_driver_alone_never_passes(self):
+        # F3-R: no mechanism of this driver proves E1 or E5, so every call that reaches the scan
+        # is Indeterminate, with or without credentials; the versions are still read and recorded.
+        for no_credentials in (False, True):
+            with self.subTest(no_credentials=no_credentials):
+                root = Path(self.directory.name) / f'world-{no_credentials}'
+                root.mkdir()
+                world = EndToEnd(root, no_credentials=no_credentials)
+                with self.assertRaises(Indeterminate):
+                    world.verifier.verify(Environment.DEV, PRODUCER, candidate())
+                record = world.verifier.records()[0]
+                self.assertEqual(record.results, ())
+                self.assertEqual((record.cosign.executed.value, record.trivy.executed.value), ('v3.1.3', '0.74.0'))
+                self.assertEqual(len(world.scans()), 1)
+                self.assertEqual(self.left(), [])
 
 
 if __name__ == '__main__':
