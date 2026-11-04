@@ -27,6 +27,7 @@ _REPOSITORY = re.compile(r'[a-z0-9]+(?:[.-][a-z0-9]+)*\Z')
 _VERSION = re.compile(r'[0-9A-Za-z][0-9A-Za-z+._~-]*\Z')
 _SCHEME = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://')
 _EMBEDDED_URL = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://\S*')
+_SURROGATE = re.compile('[\ud800-\udfff]')
 
 # Status of one evidence kind, or of a composition of them.
 POSITIVE, NEGATIVE, INCONCLUSIVE, ABSENT, CONFLICT = 'positive', 'negative', 'inconclusive', 'absent', 'conflict'
@@ -56,6 +57,26 @@ class Evidence(NamedTuple):
     repository: str
     package: str
     version: str
+    source: str = None
+
+
+def source_identity(evidence):
+    """The source of a reading in ``fix_available`` (README, §5.1, "Fonte").
+
+    Two readings are of the same source when they have the same kind and the same
+    ``source`` and, in a reading of a package repository, the same repository and the
+    same package. The version is not part of it: it is what the source says, and a
+    source that announces another version updates itself.
+    """
+    return evidence.kind, evidence.source, evidence.repository, evidence.package
+
+
+def by_source(evidence):
+    """The readings grouped by source, each group in list order."""
+    groups = {}
+    for item in evidence:
+        groups.setdefault(source_identity(item), []).append(item)
+    return list(groups.values())
 
 
 def parse_date(value):
@@ -112,7 +133,11 @@ def combine_all(statuses):
 
 
 def combine_any(statuses):
-    """Any source is enough (fix announced): a negative needs every source concluded."""
+    """Any source is enough (fix announced): a negative needs every source concluded.
+
+    Each status is already the status of one source (``by_source``): readings of
+    different sources are never history of one another.
+    """
     statuses = list(statuses)
     if CONFLICT in statuses:
         return CONFLICT
@@ -149,8 +174,30 @@ def _constant(name):
     raise ValueError(f'constante não permitida: {name}')
 
 
+def _lone_surrogate(document):
+    """The first key or string of ``document`` with a lone surrogate, or None.
+
+    ``json`` decodes an escape such as ``\\ud800`` without its pair into a string that is
+    not Unicode text and cannot be written in UTF-8. Iterative, so nesting depth is no
+    concern here.
+    """
+    pending = [document]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if _SURROGATE.search(key):
+                    return key
+                pending.append(item)
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str) and _SURROGATE.search(value):
+            return value
+    return None
+
+
 def validate_text(text, reference_date):
-    """Parse ``text`` as JSON (duplicate keys and NaN refused) and validate it."""
+    """Parse ``text`` as JSON (duplicate keys, NaN and lone surrogates refused) and validate it."""
     try:
         document = json.loads(text, object_pairs_hook=_pairs, parse_constant=_constant)
     except _DuplicateKey as error:
@@ -159,6 +206,10 @@ def validate_text(text, reference_date):
         return Result((Problem('$', 'JSON aninhado demais'),), ())
     except ValueError as error:
         return Result((Problem('$', f'não é JSON válido: {error}'),), ())
+    surrogate = _lone_surrogate(document)
+    if surrogate is not None:
+        return Result((Problem('$', f'texto com surrogate isolado, que não é Unicode nem se escreve em UTF-8: '
+                                    f'{ascii(surrogate[:60])}'),), ())
     return validate_document(document, reference_date)
 
 
@@ -206,7 +257,11 @@ class _Validator:
         if not _plain(value) or any(c.isspace() for c in value):
             self.fail(path, 'deve ser uma URL https sem espaços')
             return False
-        parts = urllib.parse.urlsplit(value)
+        try:
+            parts = urllib.parse.urlsplit(value)
+        except ValueError as error:  # documented: brackets, IPv6 host, NFKC in the netloc
+            self.fail(path, f'URL malformada, que não se interpreta: {ascii(str(error))}')
+            return False
         if parts.scheme != 'https' or not parts.hostname:
             self.fail(path, 'deve ser uma URL https')
             return False
@@ -365,9 +420,13 @@ class _Validator:
                 else:
                     seen = set()
                     for index, item in enumerate(value['references']):
-                        if not _plain(item) or item in seen:
-                            self.fail(f'{path}.references[{index}]', 'referência vazia ou repetida')
-                        seen.add(item)
+                        if not _plain(item):  # type first: only valid text goes into the set
+                            self.fail(f'{path}.references[{index}]',
+                                      'referência inválida: deve ser texto não vazio, sem espaço nas pontas')
+                        elif item in seen:
+                            self.fail(f'{path}.references[{index}]', f'referência repetida: {item!r}')
+                        else:
+                            seen.add(item)
         if channel == s.FIX_INSTALLABLE:
             parsed['architectures'] = {}
             if 'architectures' in value and self.fields(value['architectures'], f'{path}.architectures',
@@ -454,7 +513,9 @@ class _Validator:
             self.reading(value, path, spec, failure, result, status, sha)
         repository = value.get('repository')
         if spec.repository and 'repository' in value:
-            if repository not in self.known_repositories:
+            if not isinstance(repository, str):  # type first: the set lookup needs text
+                self.fail(f'{path}.repository', f'id de repositório inválido: {repository!r}; deve ser texto')
+            elif repository not in self.known_repositories:
                 self.fail(f'{path}.repository', f'repositório não declarado em $.repositories: {repository!r}')
             elif spec.under_repository and is_url:
                 base = self.repository_urls.get(repository)
@@ -468,7 +529,8 @@ class _Validator:
             self.fail(f'{path}.version', 'versão inválida: texto sem espaços')
         if len(self.problems) != before:
             return None
-        return Evidence(path, kind, at, failure is None, result == spec.positive, repository, package, version)
+        return Evidence(path, kind, at, failure is None, result == spec.positive, repository, package, version,
+                        source)
 
     def reading(self, value, path, spec, failure, result, status, sha):
         """Coherence of one reading: outcome, response, status and SHA-256."""
@@ -548,19 +610,25 @@ class _Validator:
                     advisories.append(e)
                 else:
                     summary['not_counted'].append({'path': e.path, 'reason': 'repositório não autorizado'})
-        derived = state_of(s.FIX_AVAILABLE, combine_any([kind_status(releases), kind_status(advisories)]))
+        # The latest reading decides within each source; only then the sources combine in "or".
+        derived = state_of(s.FIX_AVAILABLE, combine_any(kind_status(group)
+                                                        for group in by_source(releases + advisories)))
         self.compare(f'{path}.channels.{s.FIX_AVAILABLE}', fix['state'], derived, releases + advisories)
         target = fix['version']
         if target is not None and fix['state'] != s.FIX_ANNOUNCED:
             self.fail(f'{path}.channels.{s.FIX_AVAILABLE}.version',
                       f'versão-alvo só existe com {s.FIX_ANNOUNCED}: use null')
-        if kind_status(advisories) == POSITIVE:
-            last = max(e.at for e in advisories if e.concluded)
-            versions = sorted({e.version for e in advisories if e.concluded and e.at == last})
-            if versions != [target]:
-                self.fail(f'{path}.channels.{s.FIX_AVAILABLE}.version',
-                          f'a versão-alvo {target!r} difere da última correção anunciada pelo repositório '
-                          f'autorizado ({", ".join(versions)})')
+        versions = set()
+        for group in by_source(advisories):
+            if kind_status(group) == POSITIVE:
+                last = max(e.at for e in group if e.concluded)
+                versions |= {e.version for e in group if e.concluded and e.at == last}
+        if versions and sorted(versions) != [target]:
+            message = (f'a versão-alvo {target!r} difere da última correção anunciada pelo repositório '
+                       f'autorizado ({", ".join(sorted(versions))})')
+            if len(versions) > 1:
+                message += ': as fontes que anunciam divergem, e a unidade tem uma só versão-alvo'
+            self.fail(f'{path}.channels.{s.FIX_AVAILABLE}.version', message)
         summary['states'][s.FIX_AVAILABLE] = derived
 
         installable = channels[s.FIX_INSTALLABLE]

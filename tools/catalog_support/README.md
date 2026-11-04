@@ -86,8 +86,8 @@ Cada canal tem dois estados concluídos e dois comuns. O estado declarado precis
 | `upstream_support` | `ENCERRADA_PELO_UPSTREAM` | o upstream encerrou a série | a leitura concluída mais recente de `upstream_policy` dá `ended`; com `declared_end`, a data de referência já passou dele |
 | `wolfi_public_channel` | `MANTIDA_NO_CANAL` | a linha tem receita no canal público do Wolfi | a leitura concluída mais recente de `recipe` dá `present` |
 | `wolfi_public_channel` | `RETIRADA_DO_CANAL` | a receita da linha saiu do canal público | a leitura concluída mais recente de `recipe` dá `absent` |
-| `fix_available` | `CORRECAO_ANUNCIADA` | alguma fonte anuncia a correção | `upstream_release` com `released`, ou `advisory` de repositório autorizado com `announces` |
-| `fix_available` | `CORRECAO_NAO_ANUNCIADA` | nenhuma fonte anuncia a correção | toda fonte lida concluiu, e todas negam: `not_released` ou `does_not_announce` |
+| `fix_available` | `CORRECAO_ANUNCIADA` | alguma fonte anuncia a correção | a leitura concluída mais recente de alguma fonte (§5.1) anuncia: `upstream_release` com `released`, ou `advisory` de repositório autorizado com `announces` |
+| `fix_available` | `CORRECAO_NAO_ANUNCIADA` | nenhuma fonte anuncia a correção | toda fonte lida concluiu, e a leitura concluída mais recente de cada uma nega: `not_released` ou `does_not_announce` |
 | `fix_installable` | `INSTALAVEL` | a versão-alvo se instala do repositório autorizado | por arquitetura, para cada pacote: `index` com `listed`, `download` com `downloaded` e `install` com `installed`, no repositório autorizado e na versão-alvo. Na unidade: todas as arquiteturas |
 | `fix_installable` | `NAO_INSTALAVEL` | a versão-alvo não se instala do repositório autorizado | por arquitetura: uma leitura concluída e negativa de algum passo (`not_listed`, `not_found` ou `not_installed`). Na unidade: alguma arquitetura |
 | todos | `LEITURA_INCONCLUSIVA` | uma tentativa que conta falhou, e as leituras concluídas não bastam para um estado concluído | ao menos uma leitura com `failure` que conta, sem leitura concluída que decida (§5.1) |
@@ -127,10 +127,11 @@ Numa leitura concluída, o `http_status` é 2xx, ou 404 e 410 só com o resultad
 
 ### 5.1 Derivação
 
-- **A leitura concluída mais recente decide** cada tipo. As anteriores são histórico. Uma falha posterior não desfaz uma leitura concluída.
-- **Duas leituras concluídas opostas no mesmo instante** mais recente são recusadas: o estado não se deriva.
+- **A leitura concluída mais recente decide** cada tipo e, em `fix_available`, cada fonte. As anteriores são histórico. Uma falha posterior não desfaz uma leitura concluída.
+- **Fonte**, em `fix_available`: duas leituras são da mesma fonte quando têm o mesmo `kind` e a mesma `source` e, no `advisory`, o mesmo `repository` e o mesmo `package`. A `version` não entra: é o que a fonte diz, e uma fonte que passa a anunciar outra versão se atualiza. Leituras de fontes diferentes nunca são histórico uma da outra. A mesma página lida por outra URL é outra fonte, e a leitura antiga continua contando até sair do registro.
+- **Duas leituras concluídas opostas no mesmo instante** mais recente, do mesmo tipo ou, em `fix_available`, da mesma fonte, são recusadas: o estado não se deriva.
 - **Correção instalável é uma composição em "e".** Para cada pacote, os três passos: índice, download e instalação. A ordem das leituras não é conferida; vale a mais recente de cada passo. Para a arquitetura, todos os pacotes. Para a unidade, todas as arquiteturas. Um negativo concluído basta para `NAO_INSTALAVEL`. Sem negativo, `INSTALAVEL` exige todos os positivos; senão, uma falha dá `LEITURA_INCONCLUSIVA`, e a falta de leitura dá `SEM_EVIDENCIA`.
-- **Correção anunciada é uma composição em "ou".** Uma fonte que anuncia basta. `CORRECAO_NAO_ANUNCIADA` exige que toda fonte lida tenha concluído e negado; se alguma falhou, o estado é `LEITURA_INCONCLUSIVA`.
+- **Correção anunciada é uma composição em "ou" entre fontes.** Primeiro, a leitura mais recente decide dentro de cada fonte; só então as fontes se compõem. Uma fonte que anuncia basta, e o negativo de outra fonte não a apaga. `CORRECAO_NAO_ANUNCIADA` exige que toda fonte lida tenha concluído e negado; se alguma só tem leituras com falha, o estado é `LEITURA_INCONCLUSIVA`.
 - O resultado não depende da ordem das evidências na lista.
 
 ### 5.2 As bordas do pedido, com a regra escolhida
@@ -148,7 +149,7 @@ Numa leitura concluída, o `http_status` é 2xx, ou 404 e 410 só com o resultad
 ### 5.3 Versão-alvo
 
 - `version` só existe com `CORRECAO_ANUNCIADA`. Nos outros estados é `null`.
-- Se a leitura concluída mais recente de `advisory` num repositório autorizado anuncia a correção, a versão-alvo é a desse anúncio, e `null` é recusado.
+- Se a leitura concluída mais recente de uma fonte de `advisory` de repositório autorizado anuncia a correção, a versão-alvo é a desse anúncio, e `null` é recusado. Se duas fontes anunciam versões diferentes, o registro é recusado: a unidade tem uma só versão-alvo (§8).
 - Com só a release upstream, a versão-alvo é a que o mantenedor do registro escolhe conferir, e a evidência de instalação a confere.
 
 ### 5.4 Tempo
