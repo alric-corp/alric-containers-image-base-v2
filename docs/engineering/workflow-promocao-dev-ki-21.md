@@ -140,10 +140,48 @@ Cada invocação da CLI (passos 9 a 12) segue a mesma forma:
   - `provenance.operator` igual ao nome de sessão da invocação;
   - `provenance.executor` com o pacote, a versão e a revisão esperados (CL-17, R-b).
 
+- **Coerência do relatório (L01)**, qualquer que seja a saída do processo. Um relatório incoerente é NO_GO nos passos 9 e 10 e "relatório inconsistente" nos passos 11 e 12. Um relatório coerente com código diferente de 0 vale no `promote` e na leitura de encerramento, e o veredito o recusa (passo 13).
+  - **Em todos os modos:**
+    - as chaves `outcome` e `error` existem (CL-09 §9.2);
+    - `outcome` é o do `exit_code` pela tabela fechada (§8.1): 0 `DONE`, 1 `DECLINED`, 2 `INVALID_INVOCATION`, 3 `NOT_CONCLUDED` e 70 `DEFECT`. Outro código não tem `outcome` coerente;
+    - `error` é nulo só com 0, 1 ou 3. Fora disso, é um objeto cujo `kind` admite o código (§8.5, §9.2 e os fluxos do §6.2 e do §7.4):
+      - `CONFIGURATION`, `RELEASE` e `PREFLIGHT`, 2;
+      - `PLAN`, 3;
+      - `GATES`, 1 ou 3;
+      - `RECONCILE`, 3;
+      - `DEFECT`, 70.
+  - **No `plan` e no `promote`, com código diferente de 70** (§8.2):
+    - as chaves `plan` e `gates` existem;
+    - sem plano, o código é 2 ou 3;
+    - no `plan`, um plano `EXECUTABLE` dá 0 com `gates.passed` `true`, 1 com `false` e 3 com `null`;
+    - `NOTHING_TO_DO` dá 0, e `BLOCKED`, `DISABLED` e `AMBIGUOUS` dão 1. No `promote`, esses quatro status não têm execução.
+  - **No `promote` de um plano `EXECUTABLE`, com código diferente de 70:**
+    - a chave `execution` existe;
+    - o código é o da tabela total do §8.3, pela tentativa, pela causa e pelos desfechos das unidades:
+      - `CONCLUDED` sem causa dá 0 com todas as unidades `PROMOTED`, 3 com alguma `UNRESOLVED` ou `NOT_STARTED` e 1 nos demais casos;
+      - `ENDED` com causa dá 3;
+      - `CONCLUDED` com causa ou `ENDED` sem causa dá 70.
+
+      Fica fora do contrato, e é recusada, uma execução sem unidades ou com uma tentativa, uma causa ou um desfecho que a §8.3 não tem. Uma `Operation` cobre pelo menos uma unidade, e a execução relata cada unidade da release (§9.6);
+    - os gates concordam com a execução (§6.2 e §8.3):
+      - `gates.passed` é `true`, `false` ou `null`;
+      - `null` encerra a tentativa com `INVALID_CONTEXT`, e só `null` faz isso;
+      - com `false`, toda unidade é `REFUSED`, ou `NOT_STARTED` quando a tentativa terminou antes dos gates.
+  - **Com 70** (§8.5), `outcome` é `DEFECT` e `error.kind` é `DEFECT`. Os blocos já calculados não são conferidos. `DEFECT` nunca vale como sucesso.
+
 - **O que não cobre.**
   - O GO/NO_GO roda antes do `promote` e não se repete durante ele. Uma escrita estranha entre o `plan` e o `promote` não vira `STALE_PLAN`: o replanejamento compara com o plano da própria invocação (KI-30 §7.1, linhas 210-213).
   - A exclusão nesse intervalo é a do grupo e da declaração da janela (§5).
   - O `promote` refaz o próprio preflight. Um `MISMATCH` nele dá 2, sem porta, e o veredito falha.
+  - A coerência confere os campos enumerados acima, não o esquema inteiro do relatório. Fica de fora:
+    - `error.type` e `error.detail`;
+    - o `kind` do erro segundo o comando;
+    - `aggregate_ready`, que não muda o código (§8.3), `promoted` e `replan`;
+    - a execução e os gates no `plan` e nas leituras;
+    - os gates de um plano que não é `EXECUTABLE`;
+    - a ligação entre as unidades da execução e as da release (L02).
+  - A coerência entre as classes da reconciliação e o código (§8.4) não é conferida. Uma leitura com uma classe que o §8.4 manda para 1 ou 3, relatada com 0, passa no verificador e no veredito.
+  - A política do workflow para um `NOTHING_TO_DO` (sucesso, neutro ou falha) não faz parte do L01. Um `promote` coerente com `NOTHING_TO_DO` tem o mesmo resultado de `f99ffde`.
 
 ## 5. Critério 2: concurrency por destino, sem cancelamento
 

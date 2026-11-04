@@ -555,6 +555,16 @@ REF = {'producer': {'owner_id': 10, 'repository': 'factory/v2', 'repository_id':
 RELEASE_FAILS = 'plan.release is the release of the window record'
 # The (mode, command, label) of the two modes that compare the release.
 RELEASE_MODES = (('plan-go', 'plan', '2-plan'), ('promote', 'promote', '3-promote'))
+# The (mode, command, label) of the four modes.
+MODES = (('inspect-go', 'reconcile', '1-inspect'), ('plan-go', 'plan', '2-plan'), ('promote', 'promote', '3-promote'),
+         ('close', 'reconcile', '4-close'))
+# CL-09 §8.1: the outcome of each exit code.
+OUTCOME = {0: 'DONE', 1: 'DECLINED', 2: 'INVALID_INVOCATION', 3: 'NOT_CONCLUDED', 70: 'DEFECT'}
+# The names of the coherence checks (L01), in the order of the checker.
+COHERENCE = (KEYS_FAILS, OUTCOME_FAILS, ERROR_FAILS, PLAN_FAILS, EXECUTION_FAILS, GATES_FAILS) = (
+    'the report has every key that these checks read', 'outcome is the outcome of exit_code',
+    'error agrees with exit_code', 'plan.status, gates.passed and execution agree with exit_code',
+    'execution agrees with exit_code', 'gates.passed agrees with the execution')
 
 
 def _release(ref=REF):
@@ -562,6 +572,22 @@ def _release(ref=REF):
     return {'images': [{'artifact': 'go1-26', 'build_tag': '041126-1200-r100-a1', 'digest': 'sha256:' + '1' * 64},
                        {'artifact': 'go1-26-dev', 'build_tag': '041126-1200-r100-a1', 'digest': 'sha256:' + '2' * 64}],
             'ref': copy.deepcopy(ref), 'source_sha': 'a' * 40, 'units': ['go1-26']}
+
+
+def _execution(outcomes=('PROMOTED',), attempt='CONCLUDED', cause=None):
+    """An execution block of CL-09 §9.5. The checker reads attempt, cause and the outcome of each unit; it does
+    not compare the units with those of the release (L02), so a second unit only serves the rows of §8.3."""
+    names = ('go1-26', 'python3-14')[:len(outcomes)]
+    return {'aggregate_ready': False, 'attempt': attempt, 'cause': cause, 'detail': '',
+            'promoted': [name for name, outcome in zip(names, outcomes) if outcome == 'PROMOTED'], 'replan': None,
+            'units': [{'confirmed': [], 'effects': 'NONE', 'holds': [], 'outcome': outcome, 'phase': None,
+                       'reasons': [], 'receipt': None, 'unit': name, 'unknown': []}
+                      for name, outcome in zip(names, outcomes)]}
+
+
+def _error(kind='DEFECT'):
+    """An error block of CL-09 §9.2."""
+    return {'kind': kind, 'type': None, 'detail': 'synthetic'}
 
 
 class CheckReportTests(unittest.TestCase):
@@ -580,9 +606,11 @@ class CheckReportTests(unittest.TestCase):
         self.directory.cleanup()
 
     def _report(self, command='plan', label='2-plan', exit_code=0):
+        """A report of CL-09 §9.2, with the outcome of its exit code (§8.1) and, in the promote, an execution
+        that gives 0 (§8.3)."""
         return {
             'record': 'operation-report', 'schema_version': 1, 'command': command, 'environment': 'DEV',
-            'op_id': OP, 'window': WINDOW, 'exit_code': exit_code, 'outcome': 'DONE', 'error': None,
+            'op_id': OP, 'window': WINDOW, 'exit_code': exit_code, 'outcome': OUTCOME.get(exit_code), 'error': None,
             'configuration': {'account': 'synthetic', 'role_arn': 'synthetic'},
             'preflight': {'result': 'MATCH', 'detail': ''},
             'provenance': {
@@ -593,6 +621,7 @@ class CheckReportTests(unittest.TestCase):
             'plan': {'op_id': OP, 'environment': 'DEV', 'resume': False, 'status': 'EXECUTABLE',
                      'release': _release()},
             'gates': {'passed': True, 'checks': []},
+            'execution': _execution() if command == 'promote' else None,
             'reconciliation': None,
         }
 
@@ -820,7 +849,7 @@ class CheckReportTests(unittest.TestCase):
 
     def test_promote_and_close_record_without_requiring_success(self):
         report = self._report('promote', '3-promote', 1)
-        report['outcome'] = 'DECLINED'
+        report['execution'] = _execution(('PROMOTED', 'REFUSED'))
         code, summary, out = self._run('promote', report, 1, label='3-promote')
         self.assertEqual((code, summary['failed']), (0, []))
         self.assertEqual(self._run('close', self._inspect('4-close', 3), 3, label='4-close')[0], 0)
@@ -829,6 +858,246 @@ class CheckReportTests(unittest.TestCase):
         code, summary, out = self._run('promote', report, label='3-promote')
         self.assertEqual(code, 1)
         self.assertIn('::error::inconsistent report: plan.release is the release of the window record', out)
+
+    # L01: the coherence of the report by CL-09 (§6.2, §8.1 to §8.3, §8.5 and §9.2), whatever the exit status.
+
+    def _mode(self, mode, command, label, exit_code=0):
+        return self._inspect(label, exit_code) if command == 'reconcile' else self._report(command, label, exit_code)
+
+    def test_l01_outcome_and_error_that_exit_code_0_never_has_in_the_four_modes(self):
+        """With the process and exit_code at 0, an outcome other than DONE (§8.1), an error (§8.5, §9.2) or one
+        of the two keys missing (§9.2) is refused in each mode: in f99ffde, every one held."""
+        def change(report, values):
+            report = copy.deepcopy(report)
+            for key, value in values.items():
+                if value is KeyError:
+                    del report[key]
+                else:
+                    report[key] = value
+            return report
+
+        cases = [({'outcome': outcome}, [OUTCOME_FAILS])
+                 for outcome in ('DEFECT', 'NOT_CONCLUDED', 'DECLINED', 'INVALID_INVOCATION', 'unexpected', None, 0)]
+        cases += [({'error': error}, [ERROR_FAILS]) for error in (
+            {'kind': 'DEFECT', 'type': 'TypeError', 'detail': 'synthetic'}, _error('PLAN'), _error('GATES'),
+            _error('unexpected'), {}, 'null', 'DEFECT', [])]
+        cases += [({'outcome': KeyError}, [KEYS_FAILS, OUTCOME_FAILS]), ({'error': KeyError}, [KEYS_FAILS]),
+                  ({'outcome': 'DEFECT', 'error': _error()}, [OUTCOME_FAILS, ERROR_FAILS])]
+        for mode, command, label in MODES:
+            verdict = 'NO_GO' if mode.endswith('-go') else 'inconsistent report'
+            report = self._mode(mode, command, label)
+            code, summary, _ = self._run(mode, report, label=label)
+            self.assertEqual((code, summary['failed']), (0, []))
+            for values, names in cases:
+                with self.subTest(mode=mode, change=repr(values)):
+                    code, summary, out = self._run(mode, change(report, values), label=label)
+                    self.assertEqual((code, summary['failed']), (1, names))
+                    for name in names:
+                        self.assertIn(f'::error::{verdict}: {name}', out)
+
+    def test_l01_a_promote_at_0_whose_execution_or_gates_do_not_give_0(self):
+        """With the process and exit_code at 0, a promote of an EXECUTABLE plan whose execution does not give 0
+        by the total table of §8.3, or whose gates contradict the execution by §6.2, is an inconsistent report;
+        in f99ffde, every one held, and the step Verdict only reads the exit status and the checker."""
+        P, F, R, N, U = 'PROMOTED', 'FAILED', 'REFUSED', 'NOT_STARTED', 'UNRESOLVED'
+        cases = {
+            'execution null': (None, True, [EXECUTION_FAILS, GATES_FAILS]),
+            'execution empty': ({}, True, [EXECUTION_FAILS]),
+            'ENDED without a cause (70 by the table)': (_execution((P,), 'ENDED'), True, [EXECUTION_FAILS]),
+            'CONCLUDED with a cause (70 by the table)': (_execution((P,), 'CONCLUDED', 'PORT_ERROR'), True,
+                                                         [EXECUTION_FAILS]),
+            'ENDED by STALE_PLAN': (_execution((N,), 'ENDED', 'STALE_PLAN'), True, [EXECUTION_FAILS]),
+            'ENDED by PORT_ERROR': (_execution((U, N), 'ENDED', 'PORT_ERROR'), True, [EXECUTION_FAILS]),
+            'ENDED by INVALID_CONTEXT with gates true': (_execution((N,), 'ENDED', 'INVALID_CONTEXT'), True,
+                                                         [EXECUTION_FAILS, GATES_FAILS]),
+            'an attempt outside the contract': (_execution((P,), 'unexpected'), True, [EXECUTION_FAILS]),
+            'a cause outside the contract': (_execution((P,), 'ENDED', 'unexpected'), True, [EXECUTION_FAILS]),
+            'a unit outcome outside the contract': (_execution(('unexpected',)), True, [EXECUTION_FAILS]),
+            'no unit': (_execution(()), True, [EXECUTION_FAILS]),
+            'units that are not a list': (dict(_execution(), units='go1-26'), True, [EXECUTION_FAILS]),
+            'a unit that is not an object': (dict(_execution(), units=[P]), True, [EXECUTION_FAILS]),
+            'one unit REFUSED': (_execution((R,)), True, [EXECUTION_FAILS]),
+            'one unit FAILED': (_execution((F,)), True, [EXECUTION_FAILS]),
+            'PROMOTED and REFUSED': (_execution((P, R)), True, [EXECUTION_FAILS]),
+            'PROMOTED and UNRESOLVED': (_execution((P, U)), True, [EXECUTION_FAILS]),
+            'PROMOTED and NOT_STARTED': (_execution((P, N)), True, [EXECUTION_FAILS]),
+            'gates false': (_execution((P,)), False, [GATES_FAILS]),
+            'gates false, two units PROMOTED': (_execution((P, P)), False, [GATES_FAILS]),
+            'gates false, PROMOTED and REFUSED': (_execution((P, R)), False, [EXECUTION_FAILS, GATES_FAILS]),
+            'gates null': (_execution((P,)), None, [GATES_FAILS]),
+            'gates.passed 1': (_execution((P,)), 1, [GATES_FAILS]),
+            'gates.passed text': (_execution((P,)), 'true', [GATES_FAILS]),
+        }
+        for name, (execution, passed, failures) in cases.items():
+            with self.subTest(case=name):
+                report = self._report('promote', '3-promote')
+                report['execution'], report['gates']['passed'] = execution, passed
+                code, summary, out = self._run('promote', report, label='3-promote')
+                self.assertEqual((code, summary['failed']), (1, failures))
+                for failure in failures:
+                    self.assertIn(f'::error::inconsistent report: {failure}', out)
+        for key, failures in (('execution', [KEYS_FAILS, EXECUTION_FAILS, GATES_FAILS]),
+                              ('gates', [KEYS_FAILS, GATES_FAILS])):
+            report = self._report('promote', '3-promote')
+            del report[key]
+            with self.subTest(missing=key):
+                self.assertEqual(self._run('promote', report, label='3-promote')[1]['failed'], failures)
+        report = self._report('promote', '3-promote')
+        report['gates'] = {'checks': []}
+        self.assertEqual(self._run('promote', report, label='3-promote')[1]['failed'], [GATES_FAILS])
+        report['gates'] = None
+        self.assertEqual(self._run('promote', report, label='3-promote')[1]['failed'], [GATES_FAILS])
+
+    def test_coherent_promote_reports_hold_and_only_0_passes_the_verdict(self):
+        """The rows of §8.3 with the gates of §6.2, in the shapes of the CO-07 fixtures promote-*.json: each
+        coherent report holds. The step Verdict refuses every exit status other than 0 (OrderTests)."""
+        P, F, R, N, U = 'PROMOTED', 'FAILED', 'REFUSED', 'NOT_STARTED', 'UNRESOLVED'
+        rows = [
+            (0, True, _execution((P,))), (0, True, _execution((P, P))),
+            (1, True, _execution((P, R))), (1, True, _execution((R,))), (1, True, _execution((F, R))),
+            (1, True, _execution((P, F))), (1, False, _execution((R, R))),
+            (3, True, _execution((P, U))), (3, True, _execution((N, P))),
+            (3, None, _execution((N, N), 'ENDED', 'INVALID_CONTEXT')),
+            # False with an attempt that ends before the gates, as the use case orders them: NOT_STARTED.
+            (3, False, _execution((N, N), 'ENDED', 'STALE_PLAN')), (3, False, _execution((N,), 'ENDED', 'PORT_ERROR')),
+        ]
+        rows += [(3, True, _execution(outcomes, 'ENDED', cause)) for cause in (
+            'OPERATION_INCOMPLETE', 'OPERATION_REUSED', 'STALE_PLAN', 'PORT_ERROR', 'INVALID_RECORD')
+            for outcomes in ((N, N), (U, N), (P, P))]
+        for code, passed, execution in rows:
+            with self.subTest(code=code, passed=passed, execution=(execution['attempt'], execution['cause'],
+                                                                   [unit['outcome'] for unit in execution['units']])):
+                report = self._report('promote', '3-promote', code)
+                report['execution'], report['gates']['passed'] = execution, passed
+                checker, summary, _ = self._run('promote', report, code, label='3-promote')
+                self.assertEqual((checker, summary['failed'], summary['process_exit']), (0, [], code))
+        # 70 is DEFECT, never success: the blocks already computed, whatever they hold, and the error (§8.5).
+        for execution in (None, _execution((P, P), 'CONCLUDED', 'PORT_ERROR'), _execution((P, P), 'ENDED'), {}):
+            with self.subTest(code=70, execution=repr(execution)[:40]):
+                report = self._report('promote', '3-promote', 70)
+                report.update(execution=execution, error=_error())
+                self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [])
+                report['outcome'] = 'DONE'
+                self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [OUTCOME_FAILS])
+                report.update(outcome='DEFECT', error=None)
+                self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [ERROR_FAILS])
+
+    def test_a_promote_whose_code_other_than_0_is_not_the_one_of_its_execution(self):
+        """§8.3 also binds the codes other than 0: an incoherent execution is 70 (DEFECT), never 3, and a unit
+        outcome outside the table gives no code."""
+        P, R, N, U = 'PROMOTED', 'REFUSED', 'NOT_STARTED', 'UNRESOLVED'
+        cases = [
+            (3, True, _execution((P, P), 'CONCLUDED', 'PORT_ERROR'), [EXECUTION_FAILS]),
+            (3, True, _execution((P, P), 'ENDED'), [EXECUTION_FAILS]),
+            (1, True, _execution(('unexpected',)), [EXECUTION_FAILS]),
+            (1, True, dict(_execution(), units=[R]), [EXECUTION_FAILS]),
+            (1, True, _execution((P,)), [EXECUTION_FAILS]),
+            (3, True, _execution((P, R)), [EXECUTION_FAILS]),
+            (1, True, _execution((P, U)), [EXECUTION_FAILS]),
+            (1, True, _execution((N,), 'ENDED', 'STALE_PLAN'), [EXECUTION_FAILS]),
+            (1, False, _execution((N, N), 'ENDED', 'STALE_PLAN'), [EXECUTION_FAILS]),
+            (3, None, _execution((R,)), [EXECUTION_FAILS, GATES_FAILS]),
+            (1, None, _execution((N,), 'ENDED', 'INVALID_CONTEXT'), [EXECUTION_FAILS]),
+            (3, False, _execution((N,), 'ENDED', 'INVALID_CONTEXT'), [GATES_FAILS]),
+        ]
+        for code, passed, execution, failures in cases:
+            with self.subTest(code=code, passed=passed, execution=(execution['attempt'], execution['cause'],
+                                                                   execution['units'])):
+                report = self._report('promote', '3-promote', code)
+                report['execution'], report['gates']['passed'] = execution, passed
+                self.assertEqual(self._run('promote', report, code, label='3-promote')[1]['failed'], failures)
+        report = self._report('promote', '3-promote', 2)
+        report['error'] = _error('CONFIGURATION')
+        self.assertEqual(self._run('promote', report, 2, label='3-promote')[1]['failed'], [EXECUTION_FAILS])
+
+    def test_coherent_plan_reports_by_the_gates(self):
+        """§8.2 for the plan: EXECUTABLE gives 0 with gates true (GO), 1 with false and 3 with null; these two
+        are NO_GO by the rules of the GO alone, never by the coherence. A code that the gates do not give is
+        refused."""
+        for passed, exit_code, failed in ((True, 0, []), (False, 1, ['plan ended with 0', 'gates.passed is true']),
+                                          (None, 3, ['plan ended with 0', 'gates.passed is true'])):
+            with self.subTest(passed=passed):
+                report = self._report(exit_code=exit_code)
+                report['gates']['passed'] = passed
+                code, summary, _ = self._run('plan-go', report, exit_code)
+                self.assertEqual((code, summary['failed']), (1 if failed else 0, failed))
+        for passed, exit_code in ((True, 1), (True, 3), (False, 0), (False, 3), (None, 0), (None, 1)):
+            with self.subTest(passed=passed, exit_code=exit_code):
+                report = self._report(exit_code=exit_code)
+                report['gates']['passed'] = passed
+                self.assertIn(PLAN_FAILS, self._run('plan-go', report, exit_code)[1]['failed'])
+        for gates in (None, {'checks': []}, {'passed': 1, 'checks': []}):
+            with self.subTest(gates=gates):
+                report = self._report()
+                report['gates'] = gates
+                self.assertIn(PLAN_FAILS, self._run('plan-go', report)[1]['failed'])
+
+    def test_without_a_plan(self):
+        """§8.2 and §8.5: without a plan, 3 with the error PLAN or 2 with the kinds of §8.5; never 0 or 1."""
+        for mode, command, label in RELEASE_MODES:
+            for exit_code, error, coherent in ((3, _error('PLAN'), True), (2, _error('CONFIGURATION'), True),
+                                               (2, _error('RELEASE'), True), (2, _error('PREFLIGHT'), True),
+                                               (0, None, False), (1, None, False)):
+                with self.subTest(mode=mode, exit_code=exit_code, kind=error and error['kind']):
+                    report = self._report(command, label, exit_code)
+                    report.update(plan=None, gates=None, execution=None, error=error)
+                    failed = self._run(mode, report, exit_code, label=label)[1]['failed']
+                    self.assertEqual([name for name in failed if name in COHERENCE], [] if coherent else [PLAN_FAILS])
+
+    def test_the_statuses_without_execution_keep_the_result_of_f99ffde(self):
+        """A coherent report of a plan that never executes (§8.2: NOTHING_TO_DO with 0, the others with 1, no
+        execution and no checks) has the result of f99ffde in both modes; with the release null, as the CLI
+        emits a no-op without --release, it is still refused by the release alone. The policy of the workflow
+        for NOTHING_TO_DO (success, neutral or failure) is not part of L01."""
+        for status, exit_code in (('NOTHING_TO_DO', 0), ('BLOCKED', 1), ('DISABLED', 1), ('AMBIGUOUS', 1)):
+            for mode, command, label in RELEASE_MODES:
+                report = self._report(command, label, exit_code)
+                report['plan']['status'] = status
+                report.update(gates=None, execution=None)
+                expected = [] if mode == 'promote' else (['plan ended with 0'] if exit_code else []) + [
+                    'plan.status is EXECUTABLE', 'gates.passed is true']
+                with self.subTest(status=status, mode=mode):
+                    self.assertEqual(self._run(mode, report, exit_code, label=label)[1]['failed'], expected)
+                    report['plan']['release'] = None
+                    self.assertEqual(self._run(mode, report, exit_code, label=label)[1]['failed'],
+                                     [RELEASE_FAILS] + expected)
+                    # A plan that never executes, but a report with an execution: inconsistent (§8.2).
+                    report['plan']['release'] = _release()
+                    report['execution'] = _execution()
+                    if mode == 'promote':
+                        self.assertEqual(self._run(mode, report, exit_code, label=label)[1]['failed'], [PLAN_FAILS])
+                    else:
+                        self.assertEqual(self._run(mode, report, exit_code, label=label)[1]['failed'], expected)
+                    report['plan']['status'] = 'unexpected'
+                    self.assertIn(PLAN_FAILS, self._run(mode, report, exit_code, label=label)[1]['failed'])
+
+    def test_each_error_kind_with_its_exit_codes(self):
+        """§8.5 and §9.2, with the flows of §6.2 and §7.4: no error only with 0, 1 and 3; each kind with its
+        codes; anything else is refused."""
+        codes = {None: (0, 1, 3), 'CONFIGURATION': (2,), 'RELEASE': (2,), 'PREFLIGHT': (2,), 'PLAN': (3,),
+                 'GATES': (1, 3), 'RECONCILE': (3,), 'DEFECT': (70,), 'unexpected': (), 'DONE': ()}
+        for kind, allowed in codes.items():
+            for exit_code in OUTCOME:
+                with self.subTest(kind=kind, exit_code=exit_code):
+                    report = self._inspect('4-close', exit_code)
+                    report['error'] = None if kind is None else _error(kind)
+                    failed = self._run('close', report, exit_code, label='4-close')[1]['failed']
+                    self.assertEqual(failed, [] if exit_code in allowed else [ERROR_FAILS])
+        for error in ({'kind': None}, {'kind': ['DEFECT']}, {'type': 'TypeError'}, 'DEFECT', ['DEFECT'], 70):
+            with self.subTest(error=repr(error)):
+                report = self._inspect('4-close', 70)
+                report['error'] = error
+                self.assertEqual(self._run('close', report, 70, label='4-close')[1]['failed'], [ERROR_FAILS])
+
+    def test_an_exit_code_outside_the_table_of_8_1(self):
+        """A report with a code that §8.1 does not have has no coherent outcome (130 is a signal, without
+        report; §8.1)."""
+        for exit_code in (4, 64, 130, -1, 255):
+            for outcome in ('DONE', 'DEFECT', None):
+                with self.subTest(exit_code=exit_code, outcome=outcome):
+                    report = self._inspect('4-close', exit_code)
+                    report['outcome'] = outcome
+                    self.assertIn(OUTCOME_FAILS, self._run('close', report, exit_code, label='4-close')[1]['failed'])
 
     def test_usage_errors(self):
         out = io.StringIO()
