@@ -33,6 +33,7 @@ from distroless_factory.composition import (
     BackendParts, Command, ConfigurationError, Invocation, PreflightRefused, PreflightResult, compose,
     judge_identity, load_configuration, parse_configuration,
 )
+from distroless_factory.adapters.policy_codec import PolicyConfigurationError
 from distroless_factory.drivers import s3, sts
 from distroless_factory.lifecycle.identity import OperationId, ProducerIdentity
 from distroless_factory.lifecycle.model import Environment
@@ -41,6 +42,7 @@ from tests.reference_s3.model import FakeBucket
 from tests.unit.adapters.model_transport import ModelTransport
 from tests.unit.adapters.test_destination import Scripted
 from tests.unit.composition_fakes import CALLER_ARN, DEV_BYTES, REGISTRY_PASSED, ROOT, wall_clock
+from tests.unit.drivers import test_sts as sts_tests
 from tests.unit.lifecycle.usecase_fakes import NOW, World, release
 
 BASE = DEV_BYTES.decode('utf-8')
@@ -526,33 +528,108 @@ class CompositionOrderTests(unittest.TestCase):
             self.assertIs(Invocation(command, 'c', DEV, OP, mode=mode).writes, writes)
 
 
+HOM_TEXT = 'schema_version = 1\n' + HOM_SECTION
+HOM_ANSWER = dict(ANSWER, Account='248908662184',
+                  Arn='arn:aws:sts::248908662184:assumed-role/hom-operator/github-r200-a1')
+HOM_POLICY = json.dumps({'Statement': [{'Sid': 'DenyInsecureTransport', 'Effect': 'Deny'}]})
+
+
 class RegistryContributionTests(unittest.TestCase):
-    """§6.2 on injected backends: in DEV the registry backend must contribute registry-repositories."""
+    """§6.2 on injected backends, with the owner decision of 2026-11-04 on #17 (CO07-D-F02): the
+    registry backend contributes at most one check, registry-repositories, and exactly one in
+    DEV (CL-13 §13.1); it runs right after the two bucket checks, before the other backends'."""
+
+    def composed(self, checks=(lambda: REGISTRY_PASSED,), environment=DEV, table=None):
+        workspace = Workspace(self, LOCAL if environment is DEV else HOM_TEXT)
+        aws = FakeAws() if environment is DEV else FakeAws(HOM_ANSWER, policy=HOM_POLICY)
+        result = compose(invocation(workspace.config, environment=environment), aws=aws,
+                         backends=table or backends(World(), checks))
+        return result, aws
 
     def destination(self, checks, environment_text=LOCAL, environment=DEV):
-        workspace = Workspace(self, environment_text)
-        world = World()
-        result = compose(invocation(workspace.config, environment=environment), aws=FakeAws(),
-                         backends=backends(world, checks))
-        return result.destination()
+        return self.composed(checks, environment)[0].destination()
+
+    def recorded(self, order, name, check=None, error=None):
+        def run():
+            order.append(name)
+            if error is not None:
+                raise error
+            return check or DestinationCheck(name, CheckResult.PASSED, 'read:Test', 'seen')
+        return run
 
     def test_the_global_checks_run_in_order(self):
-        extra = DestinationCheck('releases-extra', CheckResult.PASSED, 's3:Get', 'seen')
-        workspace = Workspace(self)
+        order = []
         world = World()
-        table = backends(world)
-        table['releases'] = lambda s, c: BackendParts(world.ports.releases, (lambda: extra,))
-        found = compose(invocation(workspace.config), aws=FakeAws(), backends=table).destination()
-        self.assertEqual([item.check for item in found], ['records-bucket-versioning', 'records-bucket-policy',
-                                                          'releases-extra', 'registry-repositories'])
-        self.assertEqual([item.result for item in found], [CheckResult.PASSED] * 4)
+        table = backends(world, (self.recorded(order, 'registry-repositories', REGISTRY_PASSED),))
+        table['releases'] = lambda s, c: BackendParts(world.ports.releases, (
+            self.recorded(order, 'releases-extra'), self.recorded(order, 'releases-second')))
+        table['verifier'] = lambda s, c: BackendParts(world.ports.verifier, (self.recorded(order, 'verifier-extra'),))
+        result, aws = self.composed(table=table)
+        found = result.destination()
+        expected = ['records-bucket-versioning', 'records-bucket-policy', 'registry-repositories', 'releases-extra',
+                    'releases-second', 'verifier-extra']
+        self.assertEqual([item.check for item in found], expected)
+        self.assertEqual(aws.bucket.calls + order, ['versioning_status', 'policy_document'] + expected[2:])
+        self.assertEqual([item.result for item in found], [CheckResult.PASSED] * 6)
+
+    def test_a_raising_additional_check_runs_after_registry_repositories(self):
+        # The reviewer's check-order case with the exception (CO07-D-F02).
+        order = []
+        world = World()
+        table = backends(world, (self.recorded(order, 'registry-repositories', REGISTRY_PASSED),))
+        table['releases'] = lambda s, c: BackendParts(world.ports.releases, (
+            self.recorded(order, 'releases-extra', error=RuntimeError('synthetic releases extra failure')),))
+        result, _ = self.composed(table=table)
+        with self.assertRaisesRegex(RuntimeError, 'synthetic releases extra failure'):
+            result.destination()
+        self.assertEqual(order, ['registry-repositories', 'releases-extra'])
 
     def test_a_dev_registry_backend_without_the_check_is_refused(self):
+        # No check: refused at the assembly, before any check runs. Another name: refused once
+        # it ran, before the checks of the other backends.
+        result = None
+        with self.assertRaisesRegex(ConfigurationError, 'contributes no registry-repositories check in DEV'):
+            result = self.composed(())
+        self.assertIsNone(result)
+        order = []
         other = DestinationCheck('registry-other', CheckResult.PASSED, 'ecr:Describe', 'seen')
-        for checks in ((), (lambda: other,)):
-            with self.subTest(checks=len(checks)), self.assertRaisesRegex(
-                    ConfigurationError, 'contributes no registry-repositories check in DEV'):
-                self.destination(checks)
+        world = World()
+        table = backends(world, (self.recorded(order, 'registry-other', other),))
+        table['releases'] = lambda s, c: BackendParts(world.ports.releases, (self.recorded(order, 'releases-extra'),))
+        composed, aws = self.composed(table=table)
+        with self.assertRaisesRegex(ConfigurationError,
+                                    "the registry backend check is 'registry-other', not registry-repositories"):
+            composed.destination()
+        self.assertEqual(aws.bucket.calls + order, ['versioning_status', 'policy_document', 'registry-other'])
+
+    def test_more_than_one_registry_check_is_refused_at_the_assembly(self):
+        for environment in (DEV, HOM):
+            for count in (2, 3):
+                with self.subTest(environment=environment.value, checks=count):
+                    order = []
+                    checks = tuple(self.recorded(order, f'registry-{index}', REGISTRY_PASSED) for index in range(count))
+                    workspace = Workspace(self, LOCAL if environment is DEV else HOM_TEXT)
+                    aws = FakeAws() if environment is DEV else FakeAws(HOM_ANSWER, policy=HOM_POLICY)
+                    with self.assertRaises(ConfigurationError) as caught:
+                        compose(invocation(workspace.config, environment=environment), aws=aws,
+                                backends=backends(World(), checks))
+                    self.assertEqual(caught.exception.detail, f'configuration: the registry backend contributes '
+                                                              f'{count} checks; at most one, registry-repositories')
+                    self.assertEqual(caught.exception.config_sha256,
+                                     hashlib.sha256(workspace.config.read_bytes()).hexdigest())
+                    self.assertEqual(caught.exception.configuration.environment, environment)
+                    self.assertEqual((order, aws.bucket.calls), ([], []))
+
+    def test_a_registry_check_of_another_name_is_refused_in_every_environment(self):
+        other = DestinationCheck('registry-other', CheckResult.PASSED, 'ecr:Describe', 'seen')
+        for environment in (DEV, HOM):
+            with self.subTest(environment=environment.value):
+                result, _ = self.composed((lambda: other,), environment)
+                with self.assertRaisesRegex(ConfigurationError, "check is 'registry-other', not registry-repositories"):
+                    result.destination()
+        result, _ = self.composed((lambda: REGISTRY_PASSED,), HOM)
+        self.assertEqual([item.check for item in result.destination()],
+                         ['records-bucket-versioning', 'records-bucket-policy', 'registry-repositories'])
 
     def test_hom_does_not_require_it(self):
         text = 'schema_version = 1\n' + HOM_SECTION
@@ -563,10 +640,47 @@ class RegistryContributionTests(unittest.TestCase):
         result = compose(invocation(workspace.config, environment=HOM), aws=aws, backends=backends(World(), ()))
         self.assertEqual(len(result.destination()), 2)
 
+
     def test_a_check_that_returns_something_else_is_a_defect(self):
         with self.assertRaises(TypeError):
             self.destination((lambda: 'PASSED',))
 
+
+class PolicyCauseTests(unittest.TestCase):
+    """Owner reading 4 of 2026-11-04: the CL-08 error is the explicit cause (§4.2, step 5), never rendered."""
+
+    def test_the_policy_error_is_the_explicit_cause_and_never_rendered(self):
+        workspace = Workspace(self)
+        (workspace.root / 'policies' / 'producers.json').write_text('{"policy": "producers"}')
+        aws = FakeAws()
+        with self.assertRaises(ConfigurationError) as caught:
+            compose(invocation(workspace.config), aws=aws, backends=backends(World()))
+        cause = caught.exception.__cause__
+        self.assertIsInstance(cause, PolicyConfigurationError)
+        self.assertTrue(caught.exception.__suppress_context__)        # raise ... from: the cause, explicitly
+        self.assertEqual(caught.exception.detail,
+                         f'configuration: environments.DEV.policies_dir: {cause.name}'
+                         f'{"#" + cause.field if cause.field else ""}: {cause.code}: {cause.detail}')
+        self.assertNotIn(str(workspace.root), caught.exception.detail)
+        self.assertEqual(aws.calls, [])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(['plan', '--config', str(workspace.config), '--env', 'DEV', '--op-id', str(OP)],
+                        compose=functools.partial(compose, aws=FakeAws(), backends=backends(World())),
+                        wall_clock=wall_clock())
+        report = json.loads(out.getvalue())
+        self.assertEqual((code, report['error']['kind'], report['error']['detail']),
+                         (2, 'CONFIGURATION', caught.exception.detail))
+        # The configuration path is the invocation's own argument; the policies directory, where
+        # the CL-08 error points, never appears.
+        self.assertNotIn(str(workspace.root / 'policies'), out.getvalue() + err.getvalue())
+        self.assertNotIn('Traceback', err.getvalue())
+
+    def test_the_other_refusals_keep_no_cause(self):
+        workspace = Workspace(self, variant('repository_prefix = "image-base-"', 'repository_prefix = "image-base2-"'))
+        with self.assertRaises(ConfigurationError) as caught:
+            compose(invocation(workspace.config), aws=FakeAws(), backends=backends(World()))
+        self.assertIsNone(caught.exception.__cause__)
 
 class PreflightTests(unittest.TestCase):
     """§5.2, every row; the judgement is pure and the composition stops before any port."""
@@ -746,6 +860,117 @@ class CommandLineCompositionTests(unittest.TestCase):
         self.assertEqual(aws.bucket.calls, ['versioning_status', 'policy_document'])
         self.assertEqual(aws.model.bucket.list_object_versions('v2/').versions, ())   # a plan writes nothing
         self.assertEqual(candidate.ref.producer, V2)
+
+
+class LateRegistryRefusalTests(unittest.TestCase):
+    """Owner reading 3 of 2026-11-04: the exit 2 of the late registry refusal guarantees that
+    nothing was written, not that nothing was read. The number of registry checks is refused at
+    the assembly, before any read; a check of another name only once it ran, after the plan."""
+
+    def run_main(self, argv, compose_function):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(argv, compose=compose_function, wall_clock=wall_clock())
+        return code, json.loads(out.getvalue()), err.getvalue()
+
+    def argv(self, command, workspace):
+        base = ['--config', str(workspace.config), '--env', 'DEV']
+        return {'plan': ['plan', *base, '--op-id', str(OP)],
+                'promote': ['promote', *base, '--op-id', str(OP), '--window', 'dev-2026102401'],
+                'repair': ['reconcile', *base, '--op-id', 'op-promote-r201-a1', '--mode', 'repair',
+                           '--window', 'dev-2026102401']}[command]
+
+    def case(self, command, checks):
+        workspace = Workspace(self)
+        world = World()
+        world.publish(release(producer=V2))
+        aws = FakeAws()
+        code, report, err = self.run_main(self.argv(command, workspace),
+                                          functools.partial(compose, aws=aws, backends=backends(world, checks)))
+        model_writes = aws.model.bucket.list_object_versions('v2/').versions
+        return code, report, err, world, aws, model_writes
+
+    def test_a_check_of_another_name_is_refused_after_the_plan_reads_with_nothing_written(self):
+        other = DestinationCheck('registry-other', CheckResult.PASSED, 'ecr:Describe', 'seen')
+        for command in ('plan', 'promote'):
+            with self.subTest(command=command):
+                code, report, err, world, aws, model_writes = self.case(command, (lambda: other,))
+                self.assertEqual((code, report['error']['kind']), (2, 'CONFIGURATION'), err)
+                self.assertIn("check is 'registry-other'", report['error']['detail'])
+                self.assertEqual((report['preflight']['result'], report['plan']['status'], report['gates']),
+                                 ('MATCH', 'EXECUTABLE', None))
+                self.assertIn('ReleaseRecords.release', world.names())            # the plan read the model
+                self.assertIn('ImageRegistry.read_stable', world.names())
+                self.assertEqual(aws.bucket.calls, ['versioning_status', 'policy_document'])
+                self.assertEqual((world.writes(), model_writes), ([], ()))         # and wrote nothing
+        code, report, err, world, aws, model_writes = self.case('repair', (lambda: other,))
+        self.assertEqual((code, report['error']['kind'], world.names(), world.writes(), model_writes),
+                         (2, 'CONFIGURATION', [], [], ()))
+
+    def test_a_number_of_registry_checks_refused_at_the_assembly_reads_nothing(self):
+        for checks in ((), (lambda: REGISTRY_PASSED, lambda: REGISTRY_PASSED)):
+            for command in ('plan', 'promote', 'repair'):
+                with self.subTest(checks=len(checks), command=command):
+                    code, report, err, world, aws, model_writes = self.case(command, checks)
+                    self.assertEqual((code, report['error']['kind']), (2, 'CONFIGURATION'), err)
+                    self.assertEqual((report['plan'], report['gates'], report['preflight']), (None, None, None))
+                    self.assertIsNotNone(report['configuration'])
+                    self.assertEqual((world.names(), aws.bucket.calls, world.writes(), model_writes),
+                                     ([], [], [], ()))
+
+
+class PreflightEnvelopeCommandLineTests(sts_tests.HermeticTestCase):
+    """The reviewer's STS cases and the owner readings of 2026-11-04 through main() over the real
+    compose and the real driver: an answer that does not interpret is a preflight NOT_CONCLUDED,
+    exit 2, without a traceback, a port or a write."""
+
+    def invoke(self, command, body):
+        responder = sts_tests.Responder(body)
+        session = self.session(responder=responder)
+
+        class Aws(FakeAws):
+            def open_session(self, profile, region):
+                self.calls.append(('open_session', profile, region))
+                return session
+
+            def caller_identity(self, session, region):
+                self.calls.append(('caller_identity', session, region))
+                return sts.caller_identity(session, region)
+        aws = Aws()
+        workspace = Workspace(self)
+        world = World()
+        world.publish(release(producer=V2))
+        argv = ['--config', str(workspace.config), '--env', 'DEV', '--op-id', str(OP)]
+        argv = [command, *argv] + (['--window', 'dev-2026102401'] if command == 'promote' else [])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(argv, compose=functools.partial(compose, aws=aws, backends=backends(world)),
+                        wall_clock=wall_clock())
+        return code, json.loads(out.getvalue()), err.getvalue(), aws, world, responder
+
+    def test_an_identity_answer_that_does_not_interpret_is_not_concluded(self):
+        bodies = {case: body for case, (body, _) in sts_tests.UNINTERPRETABLE_IDENTITIES.items()}
+        bodies['an empty body'] = b''
+        bodies['a result without its members'] = (f'<GetCallerIdentityResponse xmlns="{sts_tests._NS}">'
+                                                  f'<GetCallerIdentityResult/></GetCallerIdentityResponse>').encode()
+        for case, body in bodies.items():
+            for command in ('plan', 'promote'):
+                with self.subTest(case=case, command=command):
+                    code, report, err, aws, world, responder = self.invoke(command, body)
+                    self.assertEqual((code, report['error']['kind'], report['preflight']['result']),
+                                     (2, 'PREFLIGHT', 'NOT_CONCLUDED'), err)
+                    self.assertNotIn('Traceback', err)
+                    self.assertIsNone(report['preflight']['observed'])
+                    self.assertEqual([call[0] for call in aws.calls], ['open_session', 'caller_identity'])
+                    self.assertEqual((world.names(), world.writes(), len(responder.sends)), ([], [], 1))
+
+    def test_the_documented_envelope_matches(self):
+        for case, body in sts_tests.INTERPRETABLE_IDENTITIES.items():
+            with self.subTest(case=case):
+                code, report, err, aws, world, _ = self.invoke('plan', body)
+                self.assertEqual((code, report['preflight']['result'], report['plan']['status']),
+                                 (0, 'MATCH', 'EXECUTABLE'), err)
+                self.assertEqual(world.writes(), [])
 
 
 def fresh_interpreter(code):

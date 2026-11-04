@@ -45,8 +45,13 @@ ACCOUNTS = {
 }
 DEV_REPOSITORY_PREFIX = 'image-base-'
 REGISTRY_CHECK = 'registry-repositories'
-# Each backend the composition needs, in check order, with the contract that delivers it.
+# Each backend the composition needs, with the contract that delivers it.
 BACKENDS = (('releases', 'CL-12'), ('registry', 'CL-13'), ('verifier', 'CL-14'))
+# §6.2: after the two bucket checks, registry-repositories and then the checks of the other
+# backends, in the order releases, registry, verifier. The registry backend contributes at
+# most one check, registry-repositories (CL-13 §13.1; owner decision of 2026-11-04 on #17),
+# so its slot after releases is always empty and its check runs right after the bucket's.
+CHECK_ORDER = ('registry', 'releases', 'verifier')
 
 _ACCOUNT = re.compile(r'[0-9]{12}')
 _REGION = re.compile(r'[a-z]{2}-[a-z]+-[0-9]')
@@ -480,24 +485,34 @@ class _Drivers:
             configuration.account, configuration.region)
 
 
+def _registry_contribution(parts, configuration, digest):
+    """§6.2 and CL-13 §13.1 on the number of registry checks, known at assembly without running any."""
+    count = len(parts['registry'].checks)
+    if count > 1:
+        raise ConfigurationError(
+            f'configuration: the registry backend contributes {count} checks; at most one, {REGISTRY_CHECK}',
+            config_sha256=digest, configuration=configuration)
+    if count == 0 and configuration.environment is Environment.DEV:
+        raise ConfigurationError(
+            f'configuration: the registry backend contributes no {REGISTRY_CHECK} check in DEV',
+            config_sha256=digest, configuration=configuration)
+
+
 def _destination(transport, configuration, parts):
-    """The global checks of §6.2, in order; each is a read, and all of them run."""
+    """The global checks, in the order of §6.2; each is a read, and all of them run."""
     def run():
         checks = list(check_records_bucket(transport, configuration.records.policy_deny_sids))
-        contributed = {}
-        for name, _ in BACKENDS:
-            contributed[name] = []
+        for name in CHECK_ORDER:
             for check in parts[name].checks:
                 found = check()
                 if not isinstance(found, DestinationCheck):
                     raise TypeError(f'the {name} backend check returned {found!r}, not a DestinationCheck')
-                contributed[name].append(found)
+                if name == 'registry' and found.check != REGISTRY_CHECK:
+                    # Its name is known only now; refused before any later check runs.
+                    raise ConfigurationError(
+                        f'configuration: the registry backend check is {found.check!r}, not {REGISTRY_CHECK}',
+                        configuration=configuration)
                 checks.append(found)
-        if configuration.environment is Environment.DEV \
-                and not any(item.check == REGISTRY_CHECK for item in contributed['registry']):
-            raise ConfigurationError(
-                f'configuration: the registry backend contributes no {REGISTRY_CHECK} check in DEV',
-                configuration=configuration)
         return tuple(checks)
     return run
 
@@ -515,9 +530,12 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
         raise ConfigurationError(f'configuration: environments.{invocation.environment.value}: missing key',
                                  config_sha256=digest)
 
-    def refuse(path, problem):
-        raise ConfigurationError(f'configuration: {path}: {problem}', config_sha256=digest,
-                                 configuration=configuration)
+    def refuse(path, problem, cause=None):
+        error = ConfigurationError(f'configuration: {path}: {problem}', config_sha256=digest,
+                                   configuration=configuration)
+        if cause is not None:
+            raise error from cause
+        raise error
 
     # 3. command restrictions
     _restrictions(invocation, configuration, refuse)
@@ -538,9 +556,12 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
     try:
         policies = FilePolicies(PolicyDirectory(_policies_root(invocation.config, configuration.policies_dir)))
     except PolicyConfigurationError as error:
-        # Only the fields of the CL-08 error, never its __cause__, which may name a local path.
+        # The CL-08 error is the explicit cause (§4.2, step 5; owner reading 4 of 2026-11-04).
+        # The message carries only its fields, never its text or its own __cause__, which may
+        # name a local path; the report renders the message, never the cause.
         refuse(f'environments.{configuration.environment.value}.policies_dir',
-               f'{error.name}{"#" + error.field if error.field else ""}: {error.code}: {error.detail}')
+               f'{error.name}{"#" + error.field if error.field else ""}: {error.code}: {error.detail}',
+               cause=error)
     digests = tuple(sorted((PolicyDigest(name, sha256) for name, sha256 in policies.provenance),
                            key=lambda item: item.path))
     # 6. identity preflight: the first network of the invocation
@@ -574,4 +595,7 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
     ports = LifecyclePorts(releases=parts['releases'].port, states=S3UnitStates(transport),
                            receipts=S3TerminalReceipts(transport), registry=parts['registry'].port,
                            verifier=parts['verifier'].port, clock=clock, policies=policies)
+    # still the assembly: the number of registry checks (§6.2, CL-13 §13.1), known without
+    # running any, refused before the CLI reads anything
+    _registry_contribution(parts, configuration, digest)
     return Composition(ports, configuration, preflight, digest, digests, _destination(bucket, configuration, parts))

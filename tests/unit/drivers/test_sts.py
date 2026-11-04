@@ -5,7 +5,9 @@ keys of the AWS documentation, a fictitious web identity token), the credentials
 ``os.devnull`` and the real send is replaced by one that fails the test. Answers are
 programmed on ``before-send`` registered on the botocore session, so they also reach the
 internal STS client of the credential provider, which the ``Stubber`` cannot (CL-09 §11).
-This proves the SDK's behaviour on the pinned version, not the real STS, IAM or trust.
+The envelope of a GetCallerIdentity answer is checked as the owner read it on 2026-11-04;
+the bodies here are the reviewer's reproductions and their borders. This proves the SDK's
+behaviour on the pinned version, not the real STS, IAM, trust or which bodies STS sends.
 """
 import io
 import os
@@ -17,6 +19,7 @@ import botocore.awsrequest
 import botocore.config
 import botocore.credentials
 import botocore.exceptions
+import botocore.parsers
 import botocore.session
 import botocore.stub
 import urllib3
@@ -52,6 +55,45 @@ def error_body(code, message='synthetic'):
 def canned(status, body):
     raw = urllib3.response.HTTPResponse(body=io.BytesIO(body), headers={}, status=status, preload_content=False)
     return botocore.awsrequest.AWSResponse(url='https://example/', status_code=status, headers={}, raw=raw)
+
+
+RESULT = (f'<GetCallerIdentityResult><Arn>{ARN}</Arn><UserId>AROAEXAMPLE:github-r200-a1</UserId>'
+          f'<Account>712107929769</Account></GetCallerIdentityResult>')
+OTHER_NAMESPACE_RESULT = (f'<x:GetCallerIdentityResult xmlns:x="urn:wrong"><Arn>{ARN}</Arn>'
+                          f'<UserId>AROAEXAMPLE:github-r200-a1</UserId><Account>712107929769</Account>'
+                          f'</x:GetCallerIdentityResult>')
+# 200 bodies of GetCallerIdentity that do not interpret (owner readings of 2026-11-04: the
+# result is absent, or the root is not GetCallerIdentityResponse without a namespace or in the
+# STS one), with the reason the driver gives. The first two are the reviewer's (question 8).
+UNINTERPRETABLE_IDENTITIES = {
+    'another root without a result': (b'<Foo/>', 'root of the body is not'),
+    'the root without a result': (b'<GetCallerIdentityResponse/>', '0 GetCallerIdentityResult'),
+    'the root in the STS namespace without a result':
+        (f'<GetCallerIdentityResponse xmlns="{_NS}"><ResponseMetadata><RequestId>r</RequestId>'
+         f'</ResponseMetadata></GetCallerIdentityResponse>'.encode(), '0 GetCallerIdentityResult'),
+    'an ErrorResponse with status 200': (error_body('Throttling'), 'root of the body is not'),
+    'an HTML page with status 200': (b'<html><body>gateway</body></html>', 'root of the body is not'),
+    'another root with a result inside': (f'<Foo xmlns="{_NS}">{RESULT}</Foo>'.encode(), 'root of the body is not'),
+    'another root without a namespace and a result inside': (f'<Foo>{RESULT}</Foo>'.encode(),
+                                                             'root of the body is not'),
+    'the same name in another namespace with a result':
+        (f'<GetCallerIdentityResponse xmlns="urn:wrong">{RESULT}</GetCallerIdentityResponse>'.encode(),
+         'root of the body is not'),
+    'the result in another namespace than its root':
+        (f'<GetCallerIdentityResponse xmlns="{_NS}">{OTHER_NAMESPACE_RESULT}</GetCallerIdentityResponse>'.encode(),
+         '0 GetCallerIdentityResult'),
+    'two results': (f'<GetCallerIdentityResponse xmlns="{_NS}">{RESULT}{RESULT}</GetCallerIdentityResponse>'.encode(),
+                    '2 GetCallerIdentityResult'),
+}
+# 200 bodies with the documented envelope: the members reach judge_identity unvalidated (§5.2).
+INTERPRETABLE_IDENTITIES = {
+    'the STS namespace, as in the examples': IDENTITY,
+    'no namespace': f'<GetCallerIdentityResponse>{RESULT}</GetCallerIdentityResponse>'.encode(),
+    'the STS namespace by a prefix':
+        (f'<sts:GetCallerIdentityResponse xmlns:sts="{_NS}"><sts:GetCallerIdentityResult><sts:Arn>{ARN}</sts:Arn>'
+         f'<sts:UserId>AROAEXAMPLE:github-r200-a1</sts:UserId><sts:Account>712107929769</sts:Account>'
+         f'</sts:GetCallerIdentityResult></sts:GetCallerIdentityResponse>').encode(),
+}
 
 
 # Hostile settings that would redirect, retry or reshape STS without the pinning of §4.4.
@@ -390,6 +432,68 @@ class CredentialProviderTests(HermeticTestCase):
                 self.assertEqual(error.operation_name, 'AssumeRoleWithWebIdentity')
                 self.assertNotIsInstance(error, StorageError)
                 self.assertEqual([operation for operation, _, _ in responder.sends], ['AssumeRoleWithWebIdentity'])
+
+
+def chain(error):
+    """``error`` and every exception it was raised from or during."""
+    found = []
+    while error is not None and error not in found:
+        found.append(error)
+        error = error.__cause__ or error.__context__
+    return found
+
+
+class EnvelopeTests(HermeticTestCase):
+    """Owner readings of 2026-11-04 (CO07-D-F01, question 8, and the extension to the root): a 200
+    of GetCallerIdentity interprets only as GetCallerIdentityResponse, without a namespace or in
+    the STS one, with exactly one GetCallerIdentityResult in the namespace of the root."""
+
+    def test_a_200_without_the_documented_envelope_does_not_interpret(self):
+        for case, (body, reason) in UNINTERPRETABLE_IDENTITIES.items():
+            with self.subTest(case=case):
+                responder = Responder(body)
+                with self.assertRaises(ResponseLost) as caught:
+                    sts.caller_identity(self.session(responder=responder), REGION)
+                message = str(caught.exception)
+                self.assertIn('caller_identity: GetCallerIdentity: an answer that does not interpret', message)
+                self.assertIn(reason, message)
+                self.assertNotIn(ARN, message)                         # the body is never echoed
+                self.assertIsInstance(caught.exception.__cause__, sts._Uninterpretable)
+                self.assertFalse(any(isinstance(item, KeyError) for item in chain(caught.exception)))
+                self.assertEqual(len(responder.sends), 1)
+
+    def test_the_documented_envelope_interprets_and_returns_the_members_unvalidated(self):
+        for case, body in INTERPRETABLE_IDENTITIES.items():
+            with self.subTest(case=case):
+                answer = sts.caller_identity(self.session(responder=Responder(body)), REGION)
+                self.assertEqual((answer['Account'], answer['Arn'], answer['UserId']),
+                                 ('712107929769', ARN, 'AROAEXAMPLE:github-r200-a1'))
+
+    def test_a_result_without_its_members_still_reaches_the_judge(self):
+        # Not this driver's to refuse: the three members are judged by judge_identity (§5.2).
+        body = f'<GetCallerIdentityResponse xmlns="{_NS}"><GetCallerIdentityResult/></GetCallerIdentityResponse>'
+        answer = sts.caller_identity(self.session(responder=Responder(body)), REGION)
+        self.assertFalse({'Account', 'Arn', 'UserId'} & set(answer))
+
+    def test_an_empty_or_non_xml_200_stays_with_botocore_and_an_error_status_with_its_table(self):
+        for body in (b'', b'not xml', b'<GetCallerIdentityResponse><Get'):
+            with self.subTest(body=body):
+                with self.assertRaises(ResponseLost) as caught:
+                    sts.caller_identity(self.session(responder=Responder(body)), REGION)
+                self.assertIsInstance(caught.exception.__cause__, botocore.parsers.ResponseParserError)
+        with self.assertRaises(StorageError) as caught:
+            sts.caller_identity(self.session(responder=Responder((403, error_body('AccessDenied')))), REGION)
+        self.assertEqual((caught.exception.status, caught.exception.code), (403, 'AccessDenied'))
+
+    def test_the_envelope_rule_of_the_hook(self):
+        self.assertEqual(sts.IDENTITY_ROOTS,
+                         frozenset({'GetCallerIdentityResponse', f'{{{_NS}}}GetCallerIdentityResponse'}))
+        self.assertIsNone(sts.envelope_problem({'status_code': 200, 'body': IDENTITY}))
+        self.assertIsNone(sts.envelope_problem({'status_code': 301, 'body': b'<Foo/>'}))   # botocore's error branch
+        self.assertIsNotNone(sts.envelope_problem({'status_code': 300, 'body': b'<Foo/>'}))
+        self.assertIsNone(sts.envelope_problem({'status_code': 200, 'body': b''}))         # botocore refuses it
+        self.assertIsNotNone(sts.envelope_problem({'status_code': '200', 'body': IDENTITY}))
+        self.assertIsNotNone(sts.envelope_problem(None))
 
 
 class TranslationTests(unittest.TestCase):

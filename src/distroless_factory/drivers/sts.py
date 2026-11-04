@@ -18,6 +18,21 @@ request (``TransportDefect`` otherwise), and its own hooks refuse a send to anot
 a second send, veto any retry and mark the start of parsing. Errors follow the CL-11 table
 (CL-09 §5.1), with this module's own translation.
 
+The answer's envelope is checked before botocore parses it (owner readings of 2026-11-04 on
+#17). botocore's query parser looks for ``GetCallerIdentityResult`` under any root and drops
+namespaces: a 200 whose root is not ``GetCallerIdentityResponse`` but holds a result would
+parse as an identity, and one without a result raises ``KeyError``. The ``before-parse``
+hook of the preflight client reads the body with botocore's own XML binding and parser
+settings (``xml_root`` of ``drivers/s3_configuration.py``) and, for an answer botocore
+would parse as a success (status below 301, its branch in ``ResponseParser.parse``), stops
+the call unless the root is ``GetCallerIdentityResponse``, without a namespace or in
+``https://sts.amazonaws.com/doc/2011-06-15/`` (the namespace of the examples of the API
+page), with exactly one ``GetCallerIdentityResult`` child in the same namespace. The stop is
+this module's own exception, raised from that hook and turned into ``ResponseLost``, so the
+preflight does not conclude; no ``KeyError`` is ever caught. A body that is empty or not XML
+is left to botocore, whose ``ResponseParserError`` is already ``ResponseLost``. The members
+of the result stay unvalidated here: ``judge_identity`` checks them (CL-09 §5.2).
+
 What this does not cover: the real STS, IAM and trust, a hosted OIDC token and the
 renewal of a session near its end (CL-09 §10.4, §11.4).
 """
@@ -33,11 +48,15 @@ import urllib3.exceptions
 
 from distroless_factory.adapters.s3_receipts import ResponseLost, StorageError
 from distroless_factory.drivers.s3 import TransportDefect
+from distroless_factory.drivers.s3_configuration import xml_root
 
 CONNECT_TIMEOUT_SECONDS = 10
 READ_TIMEOUT_SECONDS = 30
 RETRIES = {'mode': 'standard', 'total_max_attempts': 1}
 OPERATION = 'GetCallerIdentity'
+STS_NAMESPACE = 'https://sts.amazonaws.com/doc/2011-06-15/'
+# The roots of a GetCallerIdentity answer that interpret (owner reading of 2026-11-04).
+IDENTITY_ROOTS = frozenset({'GetCallerIdentityResponse', f'{{{STS_NAMESPACE}}}GetCallerIdentityResponse'})
 _REGION = re.compile(r'[a-z]{2}-[a-z]+-[0-9]')
 _PROFILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._@+=,-]{0,127}')
 # Providers after the profile's own in botocore's chain; none of them reads the profile.
@@ -132,6 +151,33 @@ def storage_error(operation: str, error: botocore.exceptions.ClientError) -> Exc
     return StorageError(status, code, message)
 
 
+class _Uninterpretable(Exception):
+    """A GetCallerIdentity answer botocore would parse as a success, without the documented envelope."""
+
+
+def envelope_problem(response_dict: object) -> str | None:
+    """Why an answer botocore would parse as a success lacks the documented envelope; None when it
+    has it, when botocore takes its error branch (status 301 or more) or when the body is empty or
+    not XML, which botocore refuses itself. Never echoes the body."""
+    if not isinstance(response_dict, dict):
+        return 'the answer has no response dictionary'
+    status = response_dict.get('status_code')
+    if type(status) is not int:
+        return f'the status {status!r} is not an int'
+    if status >= 301:
+        return None
+    root = xml_root(response_dict.get('body'))
+    if root is None:
+        return None
+    if root.tag not in IDENTITY_ROOTS:
+        return 'the root of the body is not GetCallerIdentityResponse, without a namespace or in the documented one'
+    namespace = root.tag[:-len('GetCallerIdentityResponse')]
+    results = sum(1 for child in root if child.tag == namespace + 'GetCallerIdentityResult')
+    if results != 1:
+        return f'the body has {results} GetCallerIdentityResult elements in the namespace of its root, not one'
+    return None
+
+
 class _OneSend:
     """The hooks of one preflight client: one send to the expected URL, no retry."""
 
@@ -154,8 +200,11 @@ class _OneSend:
     def no_retry(self, **kwargs):
         return False
 
-    def parsing(self, **kwargs):
+    def parsing(self, response_dict=None, **kwargs):
         self.parsing_started = True
+        problem = envelope_problem(response_dict)
+        if problem is not None:
+            raise _Uninterpretable(problem)
         return None
 
 
@@ -183,7 +232,8 @@ def caller_identity(session: object, region: str) -> object:
     StorageError(status, code, message), and one of another operation propagates; an
     exception of the CL-11 ResponseLost set becomes ResponseLost only if this call sent
     its request; AttributeError, TypeError or ValueError raised by the SDK call after the
-    before-parse marker fired become ResponseLost; anything else propagates unchanged.
+    before-parse marker fired become ResponseLost; an answer without the documented envelope,
+    stopped by the before-parse hook, becomes ResponseLost; anything else propagates unchanged.
     """
     if not isinstance(session, boto3.session.Session):
         raise TypeError(f'caller_identity needs a boto3.session.Session, got {session!r}')
@@ -199,6 +249,8 @@ def caller_identity(session: object, region: str) -> object:
     events.register_first('before-parse.sts', hooks.parsing)
     try:
         return client.get_caller_identity()
+    except _Uninterpretable as error:
+        raise ResponseLost(f'caller_identity: {OPERATION}: an answer that does not interpret: {error}') from error
     except botocore.exceptions.ClientError as error:
         translated = storage_error(OPERATION, error)
         if translated is error:

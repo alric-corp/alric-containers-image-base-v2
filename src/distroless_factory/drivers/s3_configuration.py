@@ -15,11 +15,31 @@ one ``TransportDefect``; an exception of the CL-11 ``ResponseLost`` set becomes
 ``ResponseLost`` only if this call sent its request; ``AttributeError``, ``TypeError`` or
 ``ValueError`` raised by the SDK call after the ``before-parse`` marker become
 ``ResponseLost``; anything else propagates unchanged. The driver does not interpret the
-answer: botocore does not validate responses, and the adapter checks type and presence.
+members: botocore does not validate responses, and the adapter checks type and presence.
+
+The one exception is the root of a ``GetBucketVersioning`` answer (owner reading of
+2026-11-04 on #17): botocore's REST-XML parser reads ``Status`` under any root and drops
+namespaces, so ``<Foo><Status>Enabled</Status></Foo>`` would read as ``Enabled``. A
+``before-parse`` hook of this driver, for that operation only, records the root of the
+body botocore is about to parse, with botocore's own XML binding (``botocore.compat``) and
+the parser settings of ``BaseXMLResponseParser._parse_xml_string_to_dom``. When the SDK call
+returns, the answer is used only if that root is ``VersioningConfiguration`` without a
+namespace, as in the response syntax of the API page, or in the namespace of its three
+examples; another root, another namespace, an empty body or one that is not XML is an
+answer that does not interpret, ``ResponseLost`` (the §6.4 path of a body botocore cannot
+parse), so the check does not conclude. An answer that did not come through the parser at
+all (a short-circuit before the send, as the ``Stubber`` does) is ``TransportDefect``. The
+check runs after the SDK returned, so a 200 that botocore itself turns into an error
+(``_handle_200_error``: a body that is not XML or an ``Error`` root) keeps its own path,
+``StorageError``, whatever the order of the two hooks. ``GetBucketPolicy`` has no root to
+check: its payload is the policy text itself.
 
 What this does not cover: the real bucket, IAM, the real redirect and a configuration
 change after the read (CL-09 §6.5, §11.4).
 """
+import threading
+
+from botocore.compat import ETree, XMLParseError
 import botocore.exceptions
 import botocore.parsers
 import urllib3.exceptions
@@ -28,6 +48,10 @@ from distroless_factory.adapters.s3_receipts import ResponseLost, StorageError
 from distroless_factory.drivers.s3 import S3CallGuard, TransportDefect
 
 OPERATIONS = frozenset({'GetBucketVersioning', 'GetBucketPolicy'})
+S3_NAMESPACE = 'http://s3.amazonaws.com/doc/2006-03-01/'
+# The roots of a GetBucketVersioning answer that interpret: the response syntax of the API
+# page has no namespace, and its three examples use the S3 one (owner reading of 2026-11-04).
+VERSIONING_ROOTS = frozenset({'VersioningConfiguration', f'{{{S3_NAMESPACE}}}VersioningConfiguration'})
 
 # Exactly the classes of the CL-11 ResponseLost set (CL-11 §6.1; CL-09 §5.1).
 RESPONSE_LOST = (
@@ -38,6 +62,32 @@ RESPONSE_LOST = (
     botocore.parsers.ResponseParserError,
     urllib3.exceptions.HTTPError,
 )
+
+
+def xml_root(body: object) -> object:
+    """The root element of ``body`` as botocore's XML parser builds it, or None when the body
+    is not bytes or not XML: the binding and settings of
+    ``BaseXMLResponseParser._parse_xml_string_to_dom`` (botocore 1.43.114)."""
+    if not isinstance(body, bytes):
+        return None
+    try:
+        parser = ETree.XMLParser(target=ETree.TreeBuilder(), encoding='utf-8')
+        parser.feed(body)
+        return parser.close()
+    except XMLParseError:
+        return None
+
+
+def root_problem(body: object, roots: frozenset, name: str) -> str | None:
+    """Why ``body`` does not have one of ``roots`` (None when it does); never echoes the body."""
+    if body == b'':
+        return 'the body is empty'
+    root = xml_root(body)
+    if root is None:
+        return 'the body is not XML'
+    if root.tag not in roots:
+        return f'the root of the body is not {name}, without a namespace or in the documented one'
+    return None
 
 
 def storage_error(operation: str, error: botocore.exceptions.ClientError) -> Exception:
@@ -75,20 +125,35 @@ class S3BucketConfiguration:
         self._client = client
         self._bucket = bucket
         self._expected_owner = expected_owner
+        # What the before-parse hook saw for the GetBucketVersioning call of this thread.
+        self._seen = threading.local()
+        client.meta.events.register('before-parse.s3.GetBucketVersioning', self._versioning_body)
 
     def versioning_status(self) -> object:
-        """GetBucketVersioning: the Status member as returned, None when absent."""
+        """GetBucketVersioning: the Status member as returned, None when absent, from a body
+        whose root is VersioningConfiguration (ResponseLost otherwise)."""
         return self._invoke('versioning_status', 'GetBucketVersioning',
-                            self._client.get_bucket_versioning).get('Status')
+                            self._client.get_bucket_versioning, roots=VERSIONING_ROOTS).get('Status')
 
     def policy_document(self) -> object:
         """GetBucketPolicy: the Policy member as returned."""
         return self._invoke('policy_document', 'GetBucketPolicy', self._client.get_bucket_policy).get('Policy')
 
-    def _invoke(self, method, operation, call):
+    def _versioning_body(self, response_dict=None, **kwargs):
+        seen = self._seen
+        if getattr(seen, 'waiting', False):
+            seen.waiting = False
+            seen.parsed = True
+            body = response_dict.get('body') if isinstance(response_dict, dict) else None
+            seen.problem = root_problem(body, VERSIONING_ROOTS, 'VersioningConfiguration')
+        return None
+
+    def _invoke(self, method, operation, call, roots=None):
         with self._guard.call(method, operation) as scope:
+            seen = self._seen
+            seen.waiting, seen.parsed, seen.problem = roots is not None, False, None
             try:
-                return call(Bucket=self._bucket, ExpectedBucketOwner=self._expected_owner)
+                response = call(Bucket=self._bucket, ExpectedBucketOwner=self._expected_owner)
             except botocore.exceptions.ClientError as error:
                 translated = storage_error(operation, error)
                 if translated is error:
@@ -102,3 +167,11 @@ class S3BucketConfiguration:
                 if scope.parsing_started:
                     raise ResponseLost(f'{method}: {operation}: {type(error).__name__}') from error
                 raise
+            finally:
+                seen.waiting = False
+            if roots is not None:
+                if not seen.parsed:
+                    raise TransportDefect(f'{method}: {operation}: the answer did not come from a parsed response')
+                if seen.problem is not None:
+                    raise ResponseLost(f'{method}: {operation}: an answer that does not interpret: {seen.problem}')
+            return response
