@@ -8,16 +8,15 @@ against:
 * ``model_backend.ModelBackend`` wires the operations to the KI-07 reference
   model (``tests/reference_ecr/model.py``). This is the only backend phase 0
   executes, and the only module that imports the model.
-* ``RealBackend`` (below) is a SKETCH of the phase-1 boto3 backend. It exists so
-  the interface is proven to fit a real ECR client, and so the phase-1 action
-  list has a concrete shape. It is NEVER executed in phase 0: every method
-  raises, and importing this module imports no SDK.
+* ``real_backend.RealBackend`` is the phase-1 boto3 backend (KI-11 phase 1),
+  which replaced the sketch that phase 0 kept here. It runs only by the dispatch
+  workflow, with the owner's authorisation; the harness selects it with
+  ``--backend real``.
 
-PORTABILITY. This module, ``images.py``, ``scenarios.py``, ``harness.py`` and
-``controls.py`` depend on nothing under ``tests/reference_ecr/`` and on no file
-absent from the ``7d1a379`` develop tree. Only ``model_backend.py`` reads the
-model. The test branch of phase 1 therefore carries this core and chooses
-``RealBackend``; it never needs the model.
+PORTABILITY. This module, ``images.py``, ``scenarios.py``, ``harness.py``,
+``controls.py`` and ``real_backend.py`` depend on nothing under
+``tests/reference_ecr/``. Only ``model_backend.py`` reads the model, and the
+phase-1 path of the harness never imports it.
 
 Nothing here reaches the network, loads boto3, or reads a credential.
 """
@@ -252,94 +251,3 @@ class ConformanceBackend(abc.ABC):
         reading holds. The harness uses this to decide whether a switchable
         hypothesis is DECIDED (model) or OBSERVED (phase 1).
         """
-
-
-class RealBackend(ConformanceBackend):
-    """SKETCH of the phase-1 boto3 backend. Never executed in phase 0.
-
-    It records, as the phase-1 action list, the exact ECR API this core needs
-    against hosted ECR, and it proves the :class:`ConformanceBackend` interface
-    fits a real client. Every method raises :class:`PhaseOneNotAuthorized`, and
-    the module imports no SDK. The owner authorises phase 1 separately; only then
-    is a real implementation wired in, on the test branch cut from develop.
-
-    Mapping, for the phase-1 author. Every call is on dedicated test repositories
-    in us-east-1 that the harness CREATES and TEARS DOWN itself; the repository
-    prefix and the evidence location come from the owner's authorisation by
-    configuration, never from a versioned file. Each :class:`ConformanceBackend`
-    method maps to one IAM action:
-
-    * ``create_repository`` -> ``ecr:CreateRepository`` (the harness creates each
-      test repository with its mutability/exclusion-filter arrangement, standing in
-      for the arrangement the model backend does in memory)
-    * ``describe_repositories`` -> ``ecr:DescribeRepositories``
-    * ``describe_images``       -> ``ecr:DescribeImages``
-    * ``batch_get_image``       -> ``ecr:BatchGetImage``
-    * ``put_image``             -> ``ecr:PutImage`` (+ ``ecr:InitiateLayerUpload``,
-      ``ecr:UploadLayerPart``, ``ecr:CompleteLayerUpload`` to make the test image's
-      blobs present; ``ecr:BatchCheckLayerAvailability`` to confirm them)
-    * ``list_image_referrers``  -> ``ecr:ListImageReferrers``
-    * ``batch_check_layer_availability`` -> ``ecr:BatchCheckLayerAvailability``
-    * teardown -> ``ecr:BatchDeleteImage`` then ``ecr:DeleteRepository``, recorded
-      and verified through ``controls.TeardownLedger`` (F5): after deletion each
-      resource is RE-READ, and an incomplete or indeterminate cleanup raises
-      ``controls.CleanupIncomplete`` and fails the run.
-
-    ``grant_account`` has NO phase-1 action (F4): mapping it would need
-    ``ecr:SetRepositoryPolicy``, which the owner did not authorise, so the
-    ``SC-M03`` cross-account arrangement is NOT executed against the real ECR and
-    stays a preserved pending item (``controls.PENDING``). The exact, minimal action
-    set is ``controls.PHASE1_IAM_ACTIONS``; the withheld actions and their reasons
-    are ``controls.WITHHELD_ACTIONS``.
-
-    The real backend cannot FORCE a hypothesis reading; it observes the one hosted
-    ECR exhibits, so ``supports_hypothesis_switch`` is always ``False`` here — and
-    every switchable scenario is therefore ``NOT_EXECUTED`` on it, never counted as
-    observed without an effective call.
-    """
-
-    name = "real-ecr-sketch"
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        raise PhaseOneNotAuthorized(
-            "RealBackend is a phase-1 sketch and is never constructed in phase 0; "
-            "phase 1 runs only under a separate owner authorisation."
-        )
-
-    def _never(self, *_args: Any, **_kwargs: Any) -> ECROutcome:
-        raise PhaseOneNotAuthorized("the real ECR backend is not executed in phase 0")
-
-    describe_repositories = _never  # type: ignore[assignment]
-    describe_images = _never  # type: ignore[assignment]
-    batch_get_image = _never  # type: ignore[assignment]
-    put_image = _never  # type: ignore[assignment]
-    list_image_referrers = _never  # type: ignore[assignment]
-    batch_check_layer_availability = _never  # type: ignore[assignment]
-
-    def create_repository(self, *a: Any, **k: Any) -> None:
-        self._never()
-
-    def grant_account(self, *a: Any, **k: Any) -> None:
-        self._never()
-
-    def seed_blobs(self, *a: Any, **k: Any) -> None:
-        self._never()
-
-    def set_blob_availability(self, *a: Any, **k: Any) -> None:
-        self._never()
-
-    def set_image_status(self, *a: Any, **k: Any) -> None:
-        self._never()
-
-    def fail(self, *a: Any, **k: Any) -> None:
-        self._never()
-
-    def fail_item(self, *a: Any, **k: Any) -> None:
-        self._never()
-
-    def supports_hypothesis_switch(self, field: str) -> bool:
-        return False
-
-
-class PhaseOneNotAuthorized(RuntimeError):
-    """Raised if the never-executed real backend is reached in phase 0."""

@@ -1,4 +1,4 @@
-# KI-11 — Roteiro da conformidade hospedada do modelo ECR (fase 0)
+# KI-11 — Roteiro da conformidade hospedada do modelo ECR (fase 0 e implementação da fase 1)
 
 | Informação | Valor |
 | --- | --- |
@@ -8,6 +8,7 @@
 | Arquivos | só novos, em `hosted/ecr_model_conformance/` |
 | Referência | CL-13 `docs/engineering/contrato-registry-ecr-cl-13.md` em `14ac194fd59ed978b426a9e5947406fa987284ad`, §10 e §11 |
 | O que esta fase prova | que todo comportamento e toda hipótese do modelo têm cenário com resultado previsto, e que o resultado contra o **modelo** confere. Nada é provado contra o ECR hospedado |
+| Fase 1, implementação | pedido do #9 de 2026-11-04 (`mudanca_de_escopo`): o `RealBackend` com boto3, o caminho `--backend real` do harness, o workflow por `workflow_dispatch` e os testes offline, sobre o `develop` em `5e50bcaf696158527ee57f4a1a2e08f7292d1c37`, sem execução (§7) |
 
 ## 0. O que a fase 0 entrega, e o que a fase 1 fará
 
@@ -16,12 +17,21 @@ hipótese do modelo da KI-07, transformar cada item num cenário com o resultado
 previsto, escrever o harness com o modelo como backend e rodar todos os cenários
 contra ele, em Python 3.12 e 3.15. O harness também confere a si mesmo (seção 4).
 
-A **fase 1** (só depois de autorização própria do owner): o **mesmo** catálogo de
-cenários, o **mesmo** gerador de imagens e o **mesmo** harness, agora com o
-backend real (boto3) contra o ECR em `us-east-1`, por um workflow disparado por
-push numa branch de teste cortada de `7d1a37979a6ec4fd1321f019d926b3c42caa79cb`.
-**Nesta fase 0 não há workflow, branch de teste nem credencial** — nada disso é
-preparado aqui.
+A **fase 1** tem duas partes, pela decisão do owner de 2026-11-04:
+
+- **implementação, sem execução:** o `RealBackend` com boto3 (`real_backend.py`), o
+  caminho `--backend real` do harness, o workflow
+  `.github/workflows/ki11-ecr-model-conformance.yml`, só por `workflow_dispatch`, que
+  assume por GitHub OIDC a role única de pipeline do #20, e os testes offline em
+  `tests/`, com stubs do botocore. Nada é executado contra a AWS;
+- **execução, depois:** o **mesmo** catálogo de cenários, o **mesmo** gerador de
+  imagens e o **mesmo** harness contra o ECR, pelo workflow sobre o `develop`, com a
+  autorização detalhada do owner, a policy da role e o read-back dela antes da
+  janela (§7.5).
+
+O plano anterior, um workflow disparado por push numa branch de teste cortada de
+`7d1a37979a6ec4fd1321f019d926b3c42caa79cb`, deixou de valer: o `develop` já tem a
+fase 0 e o modelo. A fase 0 não tinha workflow, branch de teste nem credencial.
 
 ## 1. Taxonomia: os IDs são os do modelo
 
@@ -45,14 +55,18 @@ cruzada". É só citação: a KI-11 não implementa o adapter nem muda a CL-13.
 
 ## 2. Arquitetura (por que o núcleo é portátil)
 
-Na fase 1 o harness roda numa branch cortada de `7d1a379`, o develop atual, que
-**não tem o modelo nem as premissas**. Por isso o núcleo é portátil: os cenários,
-os resultados previstos, o gerador determinístico de imagens e a interface de
-backend não dependem de nenhum arquivo ausente em `7d1a379`.
+O núcleo é portátil: os cenários, os resultados previstos, o gerador
+determinístico de imagens e a interface de backend não dependem do modelo. A fase 1
+roda sobre o `develop`, que tem o modelo, mas o caminho `--backend real` do harness
+não importa `model_backend`, e a conferência de si mesmo roda com
+`model_fields=None` (§7.5).
 
 | Arquivo | Papel | Depende do modelo? |
 | --- | --- | --- |
-| `hosted/ecr_model_conformance/backend.py` | interface `ConformanceBackend` (as seis operações + o arranjo de teste) e o esboço `RealBackend` (boto3, **nunca executado** na fase 0) | não |
+| `hosted/ecr_model_conformance/backend.py` | interface `ConformanceBackend` (as seis operações + o arranjo de teste); o esboço `RealBackend` da fase 0 saiu daqui na implementação da fase 1 | não |
+| `hosted/ecr_model_conformance/real_backend.py` | o `RealBackend` da fase 1, com boto3: configuração, identidade, nomes de teste sob o prefixo, tradução de endereços, limpeza e mascaramento (§7) | não (importa botocore só ao criar o cliente e ao chamar) |
+| `hosted/ecr_model_conformance/oidc_token.py` | o token OIDC do workflow, pelo mecanismo da KI-21, só stdlib | não |
+| `hosted/ecr_model_conformance/tests/` | os testes offline da fase 1; o dublê do cliente usa o modelo por `model_backend` | sim, pelo `model_backend` |
 | `hosted/ecr_model_conformance/images.py` | gerador determinístico das imagens A, B, S, L, A-nl, só stdlib | não |
 | `hosted/ecr_model_conformance/scenarios.py` | o catálogo: um cenário por `M-xx` e por `H-xx`, com ID, fonte, resultado previsto e `run(backend)` | não |
 | `hosted/ecr_model_conformance/harness.py` | roda os cenários, confere a si mesmo, emite resultados e este roteiro | não (importa o modelo só ao rodar) |
@@ -60,8 +74,9 @@ backend não dependem de nenhum arquivo ausente em `7d1a379`.
 | `hosted/ecr_model_conformance/model_backend.py` | **o único** módulo que importa `tests.reference_ecr.model` | sim |
 
 Comprovado nesta fase: importar `backend`, `images` e `scenarios` não carrega
-`tests.reference_ecr` nem `boto3`; só `model_backend` o faz. O `RealBackend`
-levanta `PhaseOneNotAuthorized` em todo método e não importa SDK nenhum.
+`tests.reference_ecr` nem `boto3`; só `model_backend` o faz. Na implementação da
+fase 1, um teste prova que `--backend real --check-config` não carrega
+`model_backend`, `tests.reference_ecr`, botocore nem boto3.
 
 ## 3. As imagens de teste (determinísticas)
 
@@ -294,11 +309,21 @@ ação de API, com a pendência de cada uma, em `controls.NOT_EXECUTED_IN_PHASE1
 
 ### 7.2 Recursos que a fase 1 cria
 
-- Só repositórios de teste dedicados, **criados e apagados pelo próprio harness**;
-- o **prefixo** dos repositórios de teste e o **local das evidências** (bucket)
-  vêm da **autorização do owner, por configuração** — nunca de arquivo versionado,
-  e por isso não aparecem em nenhum arquivo desta branch;
-- em `us-east-1`;
+- Só repositórios de teste dedicados, **criados e apagados pelo próprio harness**,
+  um conjunto novo por cenário, com o nome `<prefixo>r<run>-a<tentativa>-s<NN>-r<NN>`.
+  O catálogo continua com os seus próprios nomes; o `RealBackend` os troca pelos nomes
+  de teste no pedido e destroca na resposta;
+- o **prefixo**, a **região** e o **destino da evidência** vêm de variáveis do
+  repositório (§7.5), nunca de arquivo versionado. Antes de qualquer chamada, o
+  harness recusa um prefixo vazio ou malformado e um prefixo sob o qual caiba um
+  repositório da fundação (os `image-base-<artefato>`, o repositório de conformidade
+  da CL-10 e o nome ausente reservado); recusa também uma região vazia ou malformada.
+  Todo nome enviado é conferido de novo: sob o prefixo, válido para o ECR e nunca da
+  fundação. O valor da janela é o da autorização do owner, e o #9 fixa `us-east-1`;
+- o **destino da evidência** aceito é só `github-artifact`: o relatório mascarado vai
+  como artifact do workflow e não exige permissão AWS. Um prefixo S3 exigiria
+  `s3:PutObject` no objeto sob o prefixo e as condições da policy do bucket; o código
+  não o aceita, e a permissão é pendência da emenda da CL-10;
 - nenhuma chamada em repositórios de imagem de produção.
 
 ### 7.3 Limpeza
@@ -317,6 +342,16 @@ contrato está em `controls.TeardownLedger` e a checagem de si mesmo da fase 0
 prova, offline, que uma sobra e uma releitura indeterminada reprovam
 (`teardown_contract: passed` no resumo).
 
+Na implementação da fase 1, os ganchos são os do `RealBackend`: `BatchDeleteImage`
+por digest e `DeleteRepository` com `force=False`, e a releitura por
+`DescribeImages`/`DescribeRepositories`, repetida na janela de 0, 2, 5 e 10 s até a
+ausência. Só é registrado o que o próprio backend criou ou tentou criar; uma imagem é
+registrada antes do `PutImage`, porque uma resposta perdida pode tê-la gravado. Se um
+nome de teste já existir, a criação falha, a execução para e esse repositório fica
+como estava. As camadas não têm ação de exclusão na API: saem com o repositório, e a
+releitura dele é a última conferência. A limpeza roda depois de cada cenário; uma
+limpeza incompleta para a execução (os cenários seguintes não começam) e a reprova.
+
 Imagens arquivadas (se o K-15 equivalente for autorizado) são cobradas pelo mínimo
 de 90 dias — o owner decide na janela se as apaga assim mesmo; enquanto não forem
 apagadas, a releitura as trata como recurso ainda presente.
@@ -328,16 +363,60 @@ qualquer ARN/URI que o contenha, antes de serem gravados ou publicados; nenhuma
 credencial, token, nome de role, bucket ou repositório de imagem aparece. O ID da
 conta aparece, no máximo, como marcador fixo (ex.: `************`).
 
-### 7.5 O que a branch de teste leva a partir de `7d1a379`
+Na implementação da fase 1, o `real_backend.Masker` troca, nesta ordem, os nomes de
+teste pelo apelido do cenário, todo ARN por `arn:***`, a conta configurada e qualquer
+número isolado de 12 dígitos por `************`, o nome da role e o da sessão, e todo
+nome `image-base-*` por um marcador. O relatório só é gravado se, depois da máscara,
+nada disso sobrar; senão, fica só um aviso. No workflow, a conta, o ARN da role, o
+nome da role e o prefixo viram máscara do log no passo que lê as variáveis. Limite: o
+GitHub não mascara variáveis e mostra o `env` de um passo no cabeçalho dele, antes de
+as máscaras existirem; por isso só o passo "Check the configuration" recebe as
+variáveis, e os outros as leem de arquivos do job. Guardar a conta e o ARN como
+secrets evitaria esse cabeçalho, mas muda o mecanismo da KI-21; a escolha é do owner.
 
-A branch de teste da fase 1 é cortada de `7d1a379` e leva **apenas o núcleo
-portátil**: `hosted/ecr_model_conformance/backend.py`, `images.py`, `scenarios.py`,
-`harness.py` e `controls.py`. **Não** leva `model_backend.py` (importa o modelo,
-ausente em `7d1a379`), e seleciona o `RealBackend` no lugar. `controls.py` é
-portátil (não importa o modelo nem SDK) e carrega a matriz IAM e o contrato de
-limpeza que a fase 1 preenche. O prefixo dos repositórios e o
-bucket de evidências vêm da autorização do owner, por configuração/segredo, nunca
-escritos em arquivo versionado.
+### 7.5 Execução da fase 1: workflow por dispatch sobre o `develop`
+
+Este item substitui a branch de teste cortada de `7d1a379` e o disparo por push. A
+execução usa o workflow `.github/workflows/ki11-ecr-model-conformance.yml`, só por
+`workflow_dispatch`, com as entradas `sha` (o head da branch disparada) e `window` (o
+identificador da janela). Ele tem `contents: read` e `id-token: write`, nenhum
+Environment (que mudaria o subject do token) e uma `concurrency` própria que não
+cancela uma execução em curso. Assume a role única de pipeline do #20 pelo mecanismo
+da KI-21: o ARN por variável do repositório, um token OIDC novo num arquivo do job e
+um perfil de web identity. Cada valor de configuração é conferido antes de o token
+ser pedido.
+
+O harness roda com `--backend real`, sem importar `model_backend`, nesta ordem: a
+configuração e a conferência de si mesmo (com `model_fields=None`, a tabela do §7.1
+contra `PHASE1_IAM_ACTIONS` e as tabelas da fase 1); um `sts:GetCallerIdentity`, que
+não exige permissão e precisa mostrar a conta e a sessão da role configuradas, antes
+de qualquer chamada ao ECR; o catálogo, cenário a cenário, cada um com a sua limpeza;
+o relatório mascarado. Classes por cenário: `CONFORMS`, `DIVERGES` (o ECR difere do
+resultado previsto pelo modelo), `INCONCLUSIVE` (sem resposta, ou com uma resposta que
+nada diz do modelo: 401, 403, 5xx, throttling, limites, KMS), `NOT_EXECUTED`,
+`NOT_STARTED` e `HARNESS_ERROR`. Um `NOT_EXECUTED` nunca conta como comprovado, e um id
+coberto em parte nunca é `CONFORMS`. Saída: 0 só com tudo conforme e toda limpeza
+confirmada; 1 divergência; 2 recusa antes do ECR; 3 limpeza incompleta; 4 erro do
+harness; 5 inconclusivo.
+
+Não executados na fase 1, com o motivo em `real_backend.PHASE1_NOT_EXECUTED`: SC-M01
+(outra região), SC-M02 e SC-H-15 (`registryId` implícito; o backend sempre envia o
+explícito), SC-M03 (`grant_account`, F4), SC-M05 (regras de nome sobre nomes sem
+prefixo), SC-M17 (prevê `Unsupported`, que fala do modelo e não do ECR), SC-M24,
+SC-H-24, SC-M26 e SC-M36 (`set_image_status`), SC-M44 (`set_blob_availability`), SC-M49
+e SC-FAULT (faltas injetadas). As 11 hipóteses alternáveis também ficam
+`NOT_EXECUTED`, porque o backend real não força leitura. São 24 de 73; os outros 49
+rodam. Contra o modelo, atrás de um dublê do cliente, os 49 reproduzem o resultado da
+fase 0 (teste offline).
+
+O que a execução ainda exige, nenhum item preparado aqui: o workflow no `develop` (a
+branch padrão, a única de onde um workflow só de dispatch pode ser disparado); a
+autorização detalhada do owner; a policy inline da role única com as 12 ações de
+`PHASE1_IAM_ACTIONS` só no prefixo de teste (emenda da CL-10); o read-back da role
+antes da janela; e as variáveis `FACTORY_V2_DEV_ACCOUNT`,
+`FACTORY_V2_DEV_OPERATOR_ROLE_ARN`, `FACTORY_V2_DEV_ECR_TEST_PREFIX`,
+`FACTORY_V2_DEV_ECR_TEST_REGION` e `FACTORY_V2_DEV_KI11_EVIDENCE`, criadas e
+confirmadas pelo owner.
 
 ## 8. Perguntas ao owner (leituras do modelo a confirmar)
 

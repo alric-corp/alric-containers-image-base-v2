@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
-"""The hosted ECR model-conformance harness (KI-11, phase 0).
+"""The hosted ECR model-conformance harness (KI-11, phase 0 and phase 1).
 
-What it does, in order:
+``--backend model`` (the default) is phase 0, unchanged: the catalog against the KI-07 model.
+``--backend real`` is phase 1: the same catalog against hosted ECR through
+``real_backend.RealBackend``, from the configuration of the dispatch workflow; it never imports
+``model_backend`` and runs the self-check with ``model_fields=None``. See :func:`real_main`.
+
+What the model path does, in order:
 
 1. SELF-CHECK the catalog (no backend needed), and FAIL LOUDLY on any gap:
    * every behaviour M-01..M-50 and every hypothesis H-01..H-29 has at least one
@@ -36,10 +41,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import pathlib
+import re
 import sys
 import traceback
 
-from . import scenarios
+from . import controls, scenarios
 from .backend import LostResponse, Raised, Returned, Unsupported
 
 
@@ -110,6 +117,12 @@ def self_check(catalog: list, model_fields=None) -> dict:
     if h04_check != "passed":
         problems.append(f"h04 oracle: {h04_check}")
 
+    # F4: the ROTEIRO §7.1 table against controls.PHASE1_IAM_ACTIONS, which the roteiro says this
+    # self-check crosses. Phase 0 defined controls.iam_matrix_problems but never called it.
+    iam_check = _iam_matrix_check()
+    if iam_check != "passed":
+        problems.append(f"iam matrix: {iam_check}")
+
     if problems:
         raise SelfCheckError("; ".join(problems))
 
@@ -123,7 +136,42 @@ def self_check(catalog: list, model_fields=None) -> dict:
         "model_cross_check": model_check,
         "teardown_contract": controls_check,
         "h04_oracle": h04_check,
+        "iam_matrix": iam_check,
     }
+
+
+ROTEIRO = pathlib.Path(__file__).with_name("ROTEIRO.md")
+
+
+def _roteiro_section(text: str, heading: str, next_heading: str) -> str:
+    start = text.find(heading)
+    end = text.find(next_heading, start + 1)
+    return text[start:end] if start >= 0 and end > start else ""
+
+
+def _iam_matrix_check(roteiro_text=None) -> str:
+    """The §7.1 table lists exactly controls.PHASE1_IAM_ACTIONS and no withheld action (F4).
+
+    controls.iam_matrix_problems checks that every action and every not-executed arrangement is
+    named in §7.1; the table rows (the lines that start with ``|``) must also name no other ECR
+    action, so a withheld action never appears as granted.
+    """
+    if roteiro_text is None:
+        try:
+            roteiro_text = ROTEIRO.read_text(encoding="utf-8")
+        except OSError as exc:
+            return f"ROTEIRO.md is not readable ({type(exc).__name__})"
+    section = _roteiro_section(roteiro_text, "### 7.1", "### 7.2")
+    if not section:
+        return "ROTEIRO.md has no §7.1"
+    problems = list(controls.iam_matrix_problems(section))
+    rows = "\n".join(line for line in section.splitlines() if line.startswith("|"))
+    in_table = set(re.findall(r"ecr:[A-Za-z]+", rows))
+    for action in sorted(in_table - set(controls.PHASE1_IAM_ACTIONS)):
+        problems.append(f"the §7.1 table grants {action}, outside PHASE1_IAM_ACTIONS")
+    for action in sorted(set(controls.PHASE1_IAM_ACTIONS) - in_table):
+        problems.append(f"the §7.1 table does not grant {action}")
+    return "; ".join(problems) if problems else "passed"
 
 
 def _h04_oracle_check() -> str:
@@ -323,11 +371,32 @@ def roteiro_rows(rows: list) -> str:
     return "\n".join(lines)
 
 
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="KI-11 phase-0 ECR model-conformance harness")
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="KI-11 ECR model-conformance harness (phase 0 and phase 1)")
     parser.add_argument("--json", action="store_true", help="emit the full JSON result document")
     parser.add_argument("--roteiro", action="store_true", help="emit the ROTEIRO.md table rows")
-    args = parser.parse_args(argv)
+    parser.add_argument("--backend", choices=("model", "real"), default="model",
+                        help="model: phase 0 against the KI-07 model (default); real: phase 1 against hosted ECR")
+    real = parser.add_argument_group("phase 1 (--backend real); every value comes from the dispatch configuration")
+    real.add_argument("--account", help="the account of the run (12 digits)")
+    real.add_argument("--role-arn", help="the ARN of the single pipeline role, without a path")
+    real.add_argument("--session-name", help="the role session name the workflow sets")
+    real.add_argument("--region", help="the region of the run")
+    real.add_argument("--prefix", help="the prefix of every test repository")
+    real.add_argument("--run-token", help="r<run>-a<attempt>, unique per run attempt")
+    real.add_argument("--evidence", help="the evidence destination (accepted: github-artifact)")
+    real.add_argument("--window", help="the window identifier of the owner's authorisation")
+    real.add_argument("--profile", help="the AWS profile with the web identity of the workflow")
+    real.add_argument("--report-dir", help="a new or empty directory for the masked report")
+    real.add_argument("--check-config", action="store_true",
+                      help="validate the configuration and the catalog, create no client and send nothing")
+    return parser
+
+
+def main(argv=None, **real_options) -> int:
+    args = build_parser().parse_args(argv)
+    if args.backend == "real":
+        return real_main(args, **real_options)
 
     catalog = scenarios.all_scenarios()
 
@@ -393,6 +462,311 @@ def main(argv=None) -> int:
     if errors or failures or not_executed:
         return 1
     return 0
+
+
+# ============================================================================
+# Phase 1: the catalog against hosted ECR (--backend real)
+# ============================================================================
+
+# Per-scenario classes of a real run. The verdict of a scenario becomes CONFORMS or DIVERGES only
+# when the scenario ran with no inconclusive answer, no harness fault and no not-executable call.
+CONFORMS = "CONFORMS"            # PASS against hosted ECR
+DIVERGES = "DIVERGES"            # FAIL: hosted ECR differs from the model's predicted result
+INCONCLUSIVE = "INCONCLUSIVE"    # no usable answer (timeout, connection), or one that says nothing
+#                                  about the model (401/403/5xx/throttling/limits), or an arrangement refused
+NOT_EXECUTED = "NOT_EXECUTED"    # declared not executable in phase 1, or a switchable hypothesis
+NOT_STARTED = "NOT_STARTED"      # the run stopped before this scenario
+HARNESS_ERROR = "HARNESS_ERROR"  # the harness could not run or interpret the scenario
+
+# Exit status of a real run, by the worst condition (precedence: 2, 3, 4, 1, 5, 0).
+EXIT_OK = 0
+EXIT_DIVERGENCE = 1
+EXIT_REFUSED = 2        # configuration, self-check or identity refused: no ECR request was sent
+EXIT_CLEANUP = 3        # a cleanup left a resource or could not confirm its absence
+EXIT_HARNESS = 4
+EXIT_INCONCLUSIVE = 5
+
+WINDOW_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{2,62}")
+
+
+def phase1_self_check(catalog: list) -> list:
+    """The phase-1 tables against the catalog and the matrix; empty when consistent."""
+    from . import real_backend
+
+    problems = []
+    actions = list(real_backend.OPERATION_ACTIONS.values())
+    if len(actions) != len(set(actions)) or set(actions) != set(controls.PHASE1_IAM_ACTIONS):
+        problems.append("the real backend's operations are not exactly PHASE1_IAM_ACTIONS")
+    for action in controls.WITHHELD_ACTIONS:
+        if action in actions:
+            problems.append(f"the real backend calls the withheld {action}")
+    by_id = {sc.id: sc for sc in catalog}
+    for scenario_id in real_backend.PHASE1_NOT_EXECUTED:
+        if scenario_id not in by_id:
+            problems.append(f"PHASE1_NOT_EXECUTED names {scenario_id}, absent from the catalog")
+        elif by_id[scenario_id].hypothesis_field is not None:
+            problems.append(f"PHASE1_NOT_EXECUTED names the switchable {scenario_id}")
+    for arrangement in controls.NOT_EXECUTED_IN_PHASE1:
+        for scenario_id in arrangement.scenarios:
+            if scenario_id not in real_backend.PHASE1_NOT_EXECUTED:
+                problems.append(f"{scenario_id} ({arrangement.arrangement}) is not declared not executed")
+    return problems
+
+
+def _iso(moment) -> str:
+    import datetime
+    return datetime.datetime.fromtimestamp(moment, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def classify_real(scenario, observation, error, backend) -> tuple:
+    """(class, reason) of one scenario run on the real backend; see the class constants."""
+    from . import real_backend as rb
+
+    kinds = [event.kind for event in backend.events]
+    first = {kind: next(e.reason for e in backend.events if e.kind == kind) for kind in set(kinds)}
+    if "stop" in kinds or isinstance(error, rb.RunStopped):
+        return HARNESS_ERROR, first.get("stop", "the run is stopped")
+    if "not_executable" in kinds or isinstance(error, rb.NotExecutable):
+        return HARNESS_ERROR, "not executable outside PHASE1_NOT_EXECUTED: " + first.get("not_executable", "")
+    if "harness_error" in kinds or isinstance(error, rb.HarnessFault):
+        return HARNESS_ERROR, first.get("harness_error", "a guard refused a request")
+    if "inconclusive" in kinds or isinstance(error, (rb.Inconclusive, rb.ArrangementRefused)):
+        return INCONCLUSIVE, first.get("inconclusive", type(error).__name__)
+    if error is not None:
+        return HARNESS_ERROR, f"the scenario raised {type(error).__name__}"
+    verdict = observation.verdict if observation is not None else None
+    if verdict is None:
+        return HARNESS_ERROR, "the scenario declared no verdict"
+    if verdict.status == "NOT_EXECUTED":
+        if scenario.hypothesis_field is not None:
+            return NOT_EXECUTED, "switchable hypothesis: the real backend cannot force a reading"
+        return HARNESS_ERROR, "NOT_EXECUTED outside PHASE1_NOT_EXECUTED"
+    if verdict.status == "PASS":
+        return CONFORMS, ""
+    return DIVERGES, f"expected {verdict.expected}; got {verdict.actual}"
+
+
+def run_real_catalog(catalog: list, *, ecr, config, preimages, masker, sleep, clock,
+                     reread_delays=(0, 2, 5, 10)) -> tuple:
+    """Run every scenario on a fresh RealBackend; clean up after each. Return (rows, cleanup_failed).
+
+    A scenario of PHASE1_NOT_EXECUTED is not started. After each started scenario its ledger is torn
+    down; a CleanupIncomplete stops the run (no further scenario starts) and fails it.
+    """
+    from . import real_backend as rb
+
+    rows, cleanup_failed, stop = [], False, None
+    for ordinal, scenario in enumerate(catalog, 1):
+        row = {"id": scenario.id, "covers": list(scenario.covers), "source": scenario.source,
+               "xref": scenario.xref, "predicted": scenario.predicted}
+        if stop is not None:
+            rows.append(dict(row, **{"class": NOT_STARTED, "reason": stop}))
+            continue
+        if scenario.id in rb.PHASE1_NOT_EXECUTED:
+            rows.append(dict(row, **{"class": NOT_EXECUTED, "reason": rb.PHASE1_NOT_EXECUTED[scenario.id]}))
+            continue
+        backend = rb.RealBackend(ecr=ecr, config=config, ordinal=ordinal,
+                                 catalog_account=scenarios.ACCOUNT, catalog_region=scenarios.REGION,
+                                 preimages=preimages, masker=masker, sleep=sleep, clock=clock,
+                                 reread_delays=reread_delays)
+        started, observation, error = clock(), None, None
+        try:
+            observation = scenario.run(backend)
+        except Exception as exc:  # noqa: BLE001 - classified below, never propagated
+            error = exc
+        ended = clock()
+        cleanup = {"recorded": len(backend.ledger.created), "complete": True}
+        try:
+            backend.ledger.teardown()
+        except controls.CleanupIncomplete:
+            cleanup["complete"] = False
+            cleanup_failed = True
+            stop = "the cleanup of an earlier scenario is incomplete"
+        cleanup["events"] = [event.reason for event in backend.events if event.kind == "cleanup"]
+        klass, reason = classify_real(scenario, observation, error, backend)
+        if backend.stopped:
+            stop = "a test repository already existed"
+        verdict = observation.verdict if observation is not None else None
+        operations = {}
+        for call in backend.calls:
+            operations[call["operation"]] = operations.get(call["operation"], 0) + 1
+        rows.append(dict(row, **{
+            "class": klass, "reason": reason,
+            "verdict": None if verdict is None else {"status": verdict.status, "expected": verdict.expected,
+                                                      "actual": verdict.actual},
+            "note": observation.note if observation is not None else "",
+            "events": [{"kind": e.kind, "reason": e.reason} for e in backend.events],
+            "requests": operations,
+            "retry_attempts_max": max((c.get("retry_attempts") or 0 for c in backend.calls), default=0),
+            "calls": [{key: (_iso(value) if key in ("started", "ended") else value)
+                       for key, value in call.items()} for call in backend.calls],
+            "started": _iso(started), "ended": _iso(ended), "cleanup": cleanup,
+        }))
+    return rows, cleanup_failed
+
+
+def rollup(rows: list) -> dict:
+    """The class of every M/H id from the scenarios that cover it; NOT_EXECUTED never confirms."""
+    by_id = {}
+    for row in rows:
+        for cid in row["covers"]:
+            by_id.setdefault(cid, []).append(row["class"])
+    result = {}
+    for cid, classes in sorted(by_id.items()):
+        absent = {NOT_EXECUTED, NOT_STARTED}
+        if DIVERGES in classes:
+            result[cid] = DIVERGES
+        elif INCONCLUSIVE in classes or HARNESS_ERROR in classes:
+            result[cid] = INCONCLUSIVE
+        elif all(klass in absent for klass in classes):
+            result[cid] = NOT_EXECUTED
+        elif any(klass in absent for klass in classes):
+            result[cid] = INCONCLUSIVE  # partly covered: never CONFORMS
+        else:
+            result[cid] = CONFORMS
+    return result
+
+
+def real_exit(rows: list, cleanup_failed: bool) -> int:
+    classes = {row["class"] for row in rows}
+    if cleanup_failed:
+        return EXIT_CLEANUP
+    if HARNESS_ERROR in classes or NOT_STARTED in classes or not ({CONFORMS, DIVERGES, INCONCLUSIVE} & classes):
+        return EXIT_HARNESS
+    if DIVERGES in classes:
+        return EXIT_DIVERGENCE
+    if INCONCLUSIVE in classes:
+        return EXIT_INCONCLUSIVE
+    return EXIT_OK
+
+
+def write_real_report(report_dir: pathlib.Path, document: dict, masker) -> list:
+    """Write report.json and report.md, masked; refuse (write nothing but a note) on any residue."""
+    text = masker(json.dumps(document, indent=2, ensure_ascii=False, sort_keys=True, default=str))
+    problems = masker.residue(text)
+    try:
+        json.loads(text)
+    except ValueError:
+        problems.append("the masked report is not JSON")
+    if problems:
+        (report_dir / "report-withheld.txt").write_text(
+            "the report was withheld: the masking left " + ", ".join(problems) + "\n", encoding="utf-8")
+        return problems
+    (report_dir / "report.json").write_text(text + "\n", encoding="utf-8")
+    lines = ["# KI-11 phase 1 — ECR model conformance (masked)", "",
+             f"exit: {document['exit']}; " + ", ".join(f"{k}: {v}" for k, v in sorted(document["counts"].items())),
+             "", "| ID | Covers | Class | Reason |", "| --- | --- | --- | --- |"]
+    for row in document.get("scenarios", []):
+        reason = str(row.get("reason", "")).replace("|", "\\|")
+        lines.append(f"| {row['id']} | {' '.join(row['covers'])} | {row['class']} | {reason} |")
+    markdown = masker("\n".join(lines) + "\n")
+    if masker.residue(markdown):
+        return ["the markdown summary kept a sensitive value"]
+    (report_dir / "report.md").write_text(markdown, encoding="utf-8")
+    return []
+
+
+def real_main(args, *, session_factory=None, clients_factory=None, sleep=None, clock=None,
+              reread_delays=(0, 2, 5, 10)) -> int:
+    """Phase 1 from the dispatch configuration. Exit status: see the EXIT_* constants.
+
+    Order: configuration and catalog checks (no client); then the clients and the identity check
+    (one GetCallerIdentity, no ECR request); then the catalog, scenario by scenario, each cleaned up
+    before the next; then the masked report. Every refusal before the catalog sends no ECR request.
+    """
+    import time
+    from . import real_backend as rb
+
+    sleep = sleep or time.sleep
+    clock = clock or time.time
+    config = rb.RealConfig(account=args.account, role_arn=args.role_arn, session_name=args.session_name,
+                           region=args.region, prefix=args.prefix, run_token=args.run_token,
+                           evidence=args.evidence)
+    problems = config.problems()
+    if args.window is None or not WINDOW_PATTERN.fullmatch(args.window):
+        problems.append("window is missing or malformed")
+    if not args.check_config and not args.report_dir:
+        problems.append("report_dir is missing")
+    if problems:
+        print("REFUSED: " + "; ".join(problems), file=sys.stderr)
+        return EXIT_REFUSED
+    masker = rb.Masker(config)
+    catalog = scenarios.all_scenarios()
+    try:
+        summary = self_check(catalog, model_fields=None)
+    except SelfCheckError as exc:
+        print(masker(f"SELF-CHECK FAILED: {exc}"), file=sys.stderr)
+        return EXIT_REFUSED
+    phase1 = phase1_self_check(catalog)
+    if phase1:
+        print("SELF-CHECK FAILED: " + "; ".join(phase1), file=sys.stderr)
+        return EXIT_REFUSED
+    if args.check_config:
+        print("configuration and catalog accepted; no client was created")
+        return EXIT_OK
+    report_dir = pathlib.Path(args.report_dir)
+    if report_dir.exists() and (not report_dir.is_dir() or any(report_dir.iterdir())):
+        print("REFUSED: report_dir exists and is not an empty directory", file=sys.stderr)
+        return EXIT_REFUSED
+    report_dir.mkdir(parents=True, exist_ok=True)
+
+    action, resource = rb.EVIDENCE_DESTINATIONS[config.evidence]
+    document = {
+        "task": "KI-11", "phase": 1, "backend": rb.RealBackend.name, "window": args.window,
+        "started": _iso(clock()), "self_check": summary,
+        "binding": {"account": rb.ACCOUNT_MASK, "region": config.region,
+                    "endpoints": rb.endpoints(config.region), "registry_id": "explicit: the configured account",
+                    "repositories": "<test-prefix>-s<scenario>-r<n>, created and deleted by this run",
+                    "identity": "not checked"},
+        "evidence": {"destination": config.evidence, "iam_action": action, "resource": resource,
+                     "not_accepted": {k: {"iam_action": a, "resource": r}
+                                      for k, (a, r) in rb.EVIDENCE_NOT_ACCEPTED.items()}},
+        "matrix": list(controls.PHASE1_IAM_ACTIONS),
+        "not_executed_declared": dict(rb.PHASE1_NOT_EXECUTED),
+    }
+
+    def finish(code, rows=(), cleanup_failed=False):
+        counts = {}
+        for row in rows:
+            counts[row["class"]] = counts.get(row["class"], 0) + 1
+        used = sorted({call["operation"] for row in rows for call in row.get("calls", [])})
+        document.update(exit=code, counts=counts, scenarios=list(rows), by_id=rollup(list(rows)),
+                        iam_actions_used=([rb.IDENTITY_ACTION] if document["binding"]["identity"] != "not checked"
+                                          else []) + used,
+                        cleanup_failed=cleanup_failed, ended=_iso(clock()))
+        withheld = write_real_report(report_dir, document, masker)
+        if withheld:
+            print("REPORT WITHHELD: " + ", ".join(withheld), file=sys.stderr)
+            return EXIT_HARNESS
+        print(f"KI-11 phase 1 — exit {code}; " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+        for row in rows:
+            print(masker(f"  {row['class']:<13} {row['id']:<9} {row.get('reason', '')}"))
+        return code
+
+    try:
+        session = (session_factory or _default_session)(args.profile)
+        ecr, sts = (clients_factory or rb.new_clients)(session, config)
+    except Exception as exc:  # noqa: BLE001 - only the type is reported
+        document["binding"]["identity"] = f"no clients: {type(exc).__name__}"
+        return finish(EXIT_REFUSED)
+    identity = rb.verify_identity(sts, config)
+    if identity:
+        document["binding"]["identity"] = "refused: " + "; ".join(identity)
+        return finish(EXIT_REFUSED)
+    document["binding"]["identity"] = "verified: the configured account and role session"
+    preimages = rb.BlobPreimages()
+    with preimages.recording():
+        rows, cleanup_failed = run_real_catalog(catalog, ecr=ecr, config=config, preimages=preimages,
+                                                masker=masker, sleep=sleep, clock=clock,
+                                                reread_delays=reread_delays)
+    return finish(real_exit(rows, cleanup_failed), rows, cleanup_failed)
+
+
+def _default_session(profile):
+    import boto3
+    if not profile:
+        raise ValueError("a named profile is required")
+    return boto3.session.Session(profile_name=profile)
 
 
 if __name__ == "__main__":
