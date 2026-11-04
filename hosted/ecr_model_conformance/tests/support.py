@@ -28,7 +28,8 @@ import botocore.session
 from botocore.exceptions import ClientError
 
 from hosted.ecr_model_conformance import real_backend as rb
-from hosted.ecr_model_conformance.model_backend import ECRError, FakeWorld
+from hosted.ecr_model_conformance import scenarios
+from hosted.ecr_model_conformance.model_backend import ECRError, FakeWorld, ModelBackend
 
 ACCOUNT = "777788889999"           # the configured account of the tests (an AWS documentation example)
 ROLE_NAME = "example-pipeline-role"
@@ -45,14 +46,14 @@ OK = {"HTTPStatusCode": 200, "RetryAttempts": 0}
 
 def config(**changes) -> rb.RealConfig:
     values = dict(account=ACCOUNT, role_arn=ROLE_ARN, session_name=SESSION, region=REGION, prefix=PREFIX,
-                  run_token=RUN_TOKEN, evidence="github-artifact")
+                  run_token=RUN_TOKEN)
     values.update(changes)
     return rb.RealConfig(**values)
 
 
 def real_args(**changes) -> list:
     values = {"--account": ACCOUNT, "--role-arn": ROLE_ARN, "--session-name": SESSION, "--region": REGION,
-              "--prefix": PREFIX, "--run-token": RUN_TOKEN, "--evidence": "github-artifact",
+              "--prefix": PREFIX, "--run-token": RUN_TOKEN,
               "--window": "ki11-window-1", "--profile": "factory-v2-dev-operator"}
     values.update(changes)
     argv = ["--backend", "real"]
@@ -113,6 +114,59 @@ class OfflineCase(unittest.TestCase):
                               catalog_region="us-east-1", preimages=preimages or rb.BlobPreimages(),
                               masker=rb.Masker(cfg), sleep=sleeps.append, clock=lambda: 1_800_000_000.0,
                               reread_delays=reread_delays)
+
+
+class AddressRecorder(ModelBackend):
+    """The model backend, noting every use of the catalog's other account or other region (lesson 3).
+
+    Every operation and arrangement records its account and region arguments, the request values and the
+    grantee; the switchable scenarios get a recorder too, so their forced readings are covered.
+    """
+
+    OTHER = (scenarios.OTHER_ACCOUNT, scenarios.OTHER_REGION)
+
+    def __init__(self, hypotheses=None, log=None):
+        super().__init__(hypotheses)
+        self.log = log if log is not None else []
+
+    def with_hypotheses(self, **fields):
+        import dataclasses
+        return AddressRecorder(dataclasses.replace(self._hypotheses, **fields), self.log)
+
+    def _note(self, *values):
+        self.log.extend(value for value in values if isinstance(value, str) and value in self.OTHER)
+
+    def _call(self, operation, account, region, params):
+        self._note(account, region, *params.values())
+        return super()._call(operation, account, region, params)
+
+    def create_repository(self, account, region, name, **options):
+        self._note(account, region)
+        return super().create_repository(account, region, name, **options)
+
+    def grant_account(self, account, region, repository_name, grantee):
+        self._note(account, region, grantee)
+        return super().grant_account(account, region, repository_name, grantee)
+
+    def seed_blobs(self, account, region, *rest):
+        self._note(account, region)
+        return super().seed_blobs(account, region, *rest)
+
+    def set_image_status(self, account, region, *rest):
+        self._note(account, region)
+        return super().set_image_status(account, region, *rest)
+
+    def set_blob_availability(self, account, region, *rest):
+        self._note(account, region)
+        return super().set_blob_availability(account, region, *rest)
+
+    def fail(self, account, region, *rest, **options):
+        self._note(account, region)
+        return super().fail(account, region, *rest, **options)
+
+    def fail_item(self, account, region, *rest, **options):
+        self._note(account, region)
+        return super().fail_item(account, region, *rest, **options)
 
 
 def client_error(code: str, status: int, operation: str) -> ClientError:

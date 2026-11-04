@@ -8,8 +8,9 @@
 #
 # Running it needs, beforehand: this file on develop (the default branch), the owner's detailed
 # authorisation, the role's inline policy with the 12 actions of controls.PHASE1_IAM_ACTIONS on the test
-# prefix, the owner's read-back of the role, and the five repository variables of the step "Check the
-# configuration". No account, role, prefix or bucket is written here.
+# prefix, the owner's read-back of the role, and the four repository variables of the step "Check the
+# configuration". No account, role, prefix or bucket is written here. The only evidence is the masked
+# report, uploaded as an artifact of this run; nothing is written to S3.
 #
 # Every configuration value is checked before the OIDC token is requested; a missing or malformed value
 # stops the job with no token and no AWS request.
@@ -88,16 +89,14 @@ jobs:
           FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
           FACTORY_V2_DEV_ECR_TEST_PREFIX: ${{ vars.FACTORY_V2_DEV_ECR_TEST_PREFIX }}
           FACTORY_V2_DEV_ECR_TEST_REGION: ${{ vars.FACTORY_V2_DEV_ECR_TEST_REGION }}
-          FACTORY_V2_DEV_KI11_EVIDENCE: ${{ vars.FACTORY_V2_DEV_KI11_EVIDENCE }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
           account="$FACTORY_V2_DEV_ACCOUNT"
           role_arn="$FACTORY_V2_DEV_OPERATOR_ROLE_ARN"
           prefix="$FACTORY_V2_DEV_ECR_TEST_PREFIX"
           region="$FACTORY_V2_DEV_ECR_TEST_REGION"
-          evidence="$FACTORY_V2_DEV_KI11_EVIDENCE"
-          [ -n "$account" ] && [ -n "$role_arn" ] && [ -n "$prefix" ] && [ -n "$region" ] && [ -n "$evidence" ] \
-            || fail "the repository variables FACTORY_V2_DEV_ACCOUNT, FACTORY_V2_DEV_OPERATOR_ROLE_ARN, FACTORY_V2_DEV_ECR_TEST_PREFIX, FACTORY_V2_DEV_ECR_TEST_REGION and FACTORY_V2_DEV_KI11_EVIDENCE must be set"
+          [ -n "$account" ] && [ -n "$role_arn" ] && [ -n "$prefix" ] && [ -n "$region" ] \
+            || fail "the repository variables FACTORY_V2_DEV_ACCOUNT, FACTORY_V2_DEV_OPERATOR_ROLE_ARN, FACTORY_V2_DEV_ECR_TEST_PREFIX and FACTORY_V2_DEV_ECR_TEST_REGION must be set"
           # The formats of real_backend.RealConfig, checked before any value reaches the log or a file (a
           # value with a newline could carry a workflow command). The messages never repeat a value. The
           # harness checks again, with the foundation names, in the step "Check the configuration and the
@@ -110,7 +109,6 @@ jobs:
           [[ "$prefix" =~ ^[a-z0-9]+((\.|_|__|-+|/)[a-z0-9]+)*(-|/)$ ]] && [ "${#prefix}" -le 120 ] \
             || fail "FACTORY_V2_DEV_ECR_TEST_PREFIX is malformed"
           [[ "$region" =~ ^[a-z]{2}-[a-z]+-[0-9]$ ]] || fail "FACTORY_V2_DEV_ECR_TEST_REGION is malformed"
-          [ "$evidence" = github-artifact ] || fail "FACTORY_V2_DEV_KI11_EVIDENCE accepts only github-artifact"
           for value in "$account" "$role_arn" "$role_name" "$prefix"; do echo "::add-mask::${value}"; done
           umask 077
           base="$RUNNER_TEMP/ki11"
@@ -119,7 +117,6 @@ jobs:
           printf '%s' "$role_arn" > "$base/config/role_arn"
           printf '%s' "$prefix" > "$base/config/prefix"
           printf '%s' "$region" > "$base/config/region"
-          printf '%s' "$evidence" > "$base/config/evidence"
           echo "configuration accepted"
 
       - name: Check out the requested commit
@@ -161,7 +158,7 @@ jobs:
             --account "$(cat "$base/config/account")" --role-arn "$(cat "$base/config/role_arn")" \
             --session-name "github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-ki11" \
             --region "$(cat "$base/config/region")" --prefix "$(cat "$base/config/prefix")" \
-            --run-token "r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" --evidence "$(cat "$base/config/evidence")" \
+            --run-token "r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" \
             --window "$DISPATCH_WINDOW"
 
       - name: Prepare the web identity profile
@@ -192,15 +189,17 @@ jobs:
             --account "$(cat "$base/config/account")" --role-arn "$(cat "$base/config/role_arn")" \
             --session-name "github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-ki11" \
             --region "$(cat "$base/config/region")" --prefix "$(cat "$base/config/prefix")" \
-            --run-token "r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" --evidence "$(cat "$base/config/evidence")" \
+            --run-token "r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" \
             --window "$DISPATCH_WINDOW" --profile factory-v2-dev-operator --report-dir "$base/report" || rc=$?
           rm -f -- "$base/identity/oidc-token"
           echo "$rc" > "$base/run/exit"
           echo "harness exit status ${rc}" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the masked report (retention pending RD-09)
-        # always(): the report goes to the artifact store of GitHub, never to AWS, so a refusal, a failure
-        # or a cancellation keeps its evidence. Only report/ goes: never identity/ or config/.
+        # The only evidence of the run. always(): the report goes to the artifact store of GitHub, never to
+        # AWS, so a refusal, a failure or a cancellation keeps its evidence. Only report/ goes, which holds
+        # nothing but the masked report: never identity/, config/ or run/. The name carries the run and the
+        # attempt, so it is unique (artifact names must be unique; artifacts are immutable).
         if: always()
         timeout-minutes: 10
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -42,6 +42,9 @@ Outcomes (``backend.ECROutcome``):
 Every call and every inconclusive or not-executable event is recorded on the backend, so a scenario
 that catches a broad ``Exception`` around an arrangement cannot hide one from the harness.
 
+Evidence: only the masked report, which the dispatch workflow uploads as a GitHub Actions artifact
+(:data:`EVIDENCE`); no AWS action is used for it, and no S3 client is ever created.
+
 Cleanup (F5, ROTEIRO §7.3): the backend owns a ``controls.TeardownLedger`` whose hooks are
 ``BatchDeleteImage``/``DeleteRepository`` (``force=False``) and a re-read by
 ``DescribeImages``/``DescribeRepositories``. Only what this backend created, or tried to create, is
@@ -108,16 +111,9 @@ REPOSITORY_NAME_LENGTH = (2, 256)
 FOUNDATION_NAMES = ("distroless-v2-conformance", "distroless-v2-conformance-absent")
 FOUNDATION_STEMS = ("image-base-",)
 
-EVIDENCE_DESTINATIONS = {
-    # destination -> (IAM action, resource) the evidence write needs; None: no AWS permission.
-    "github-artifact": (None, None),
-}
-# Destinations the code does NOT accept, with what each would need (lesson 1); a pending item of the
-# CL-10 amendment, never presumed by the run.
-EVIDENCE_NOT_ACCEPTED = {
-    "s3": ("s3:PutObject", "the object ARN under the evidence prefix of the bucket, plus whatever the bucket "
-                           "policy conditions on a write; not implemented"),
-}
+# The only evidence destination (addendum 6638966080 to the request of #9): the masked report, uploaded by
+# the workflow as a GitHub Actions artifact. It needs no AWS action; nothing is written to S3.
+EVIDENCE = "github-artifact"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -130,7 +126,6 @@ class RealConfig:
     region: str
     prefix: str
     run_token: str
-    evidence: str
 
     @property
     def role_name(self) -> str:
@@ -170,9 +165,6 @@ class RealConfig:
         prefix = text("prefix")
         if prefix is not None:
             problems.extend(prefix_problems(prefix))
-        evidence = text("evidence")
-        if evidence is not None and evidence not in EVIDENCE_DESTINATIONS:
-            problems.append("evidence is not an accepted destination")
         return problems
 
 
@@ -628,6 +620,8 @@ class RealBackend(ConformanceBackend):
     def create_repository(self, account, region, name, *, mutability="MUTABLE", exclusion_filters=()):
         bound = self._bind(account, region, {"repositoryName": name}, write=False)
         real = bound["repositoryName"]
+        # No tags: the Service Authorization Reference lists ecr:TagResource for CreateRepository, and
+        # that action is not in the matrix.
         bound["imageTagMutability"] = mutability
         if exclusion_filters:
             bound["imageTagMutabilityExclusionFilters"] = [

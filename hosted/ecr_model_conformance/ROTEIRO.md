@@ -313,17 +313,20 @@ ação de API, com a pendência de cada uma, em `controls.NOT_EXECUTED_IN_PHASE1
   um conjunto novo por cenário, com o nome `<prefixo>r<run>-a<tentativa>-s<NN>-r<NN>`.
   O catálogo continua com os seus próprios nomes; o `RealBackend` os troca pelos nomes
   de teste no pedido e destroca na resposta;
-- o **prefixo**, a **região** e o **destino da evidência** vêm de variáveis do
-  repositório (§7.5), nunca de arquivo versionado. Antes de qualquer chamada, o
+- o **prefixo** e a **região** vêm de variáveis do repositório (§7.5), nunca de
+  arquivo versionado. Antes de qualquer chamada, o
   harness recusa um prefixo vazio ou malformado e um prefixo sob o qual caiba um
   repositório da fundação (os `image-base-<artefato>`, o repositório de conformidade
   da CL-10 e o nome ausente reservado); recusa também uma região vazia ou malformada.
   Todo nome enviado é conferido de novo: sob o prefixo, válido para o ECR e nunca da
   fundação. O valor da janela é o da autorização do owner, e o #9 fixa `us-east-1`;
-- o **destino da evidência** aceito é só `github-artifact`: o relatório mascarado vai
-  como artifact do workflow e não exige permissão AWS. Um prefixo S3 exigiria
-  `s3:PutObject` no objeto sob o prefixo e as condições da policy do bucket; o código
-  não o aceita, e a permissão é pendência da emenda da CL-10;
+- a **evidência** é só o relatório mascarado, que o workflow sobe como artifact do
+  run (adendo do #9 de 2026-11-04): nunca o bucket de registros nem outro destino S3,
+  e nenhuma ação AWS entra por causa dela. A action de upload, pinada por SHA, não
+  tem entrada de token; o nome do artifact leva o run e a tentativa (os nomes são
+  únicos, e um artifact não muda depois de criado); a retenção configurada é de 90
+  dias, o máximo da entrada `retention-days` sem mudança nas configurações do
+  repositório, pendente da RD-09 como na KI-21;
 - nenhuma chamada em repositórios de imagem de produção.
 
 ### 7.3 Limpeza
@@ -394,11 +397,18 @@ de qualquer chamada ao ECR; o catálogo, cenário a cenário, cada um com a sua 
 o relatório mascarado. Classes por cenário: `CONFORMS`, `DIVERGES` (o ECR difere do
 resultado previsto pelo modelo), `INCONCLUSIVE` (sem resposta, ou com uma resposta que
 nada diz do modelo: 401, 403, 5xx, throttling, limites, KMS), `NOT_EXECUTED`,
-`NOT_STARTED` e `HARNESS_ERROR`. Um `NOT_EXECUTED` nunca conta como comprovado, e um id
-coberto em parte nunca é `CONFORMS`. Saída: 0 só com tudo conforme e toda limpeza
-confirmada; 1 divergência; 2 recusa antes do ECR; 3 limpeza incompleta; 4 erro do
-harness; 5 inconclusivo.
+`NOT_STARTED` e `HARNESS_ERROR`, contados à parte. Um `NOT_EXECUTED` nunca conta como
+comprovado, e um id coberto em parte nunca é `CONFORMS`. Saída, pela pior condição: 2
+recusa antes do ECR; 3 limpeza incompleta; 4 erro do harness, ou nenhum cenário
+executado; 1 divergência (`FAIL`); 5 inconclusivo; 0 só com tudo conforme e toda
+limpeza confirmada. Assim, uma execução com inconclusivo e sem pior condição sai com 5;
+uma execução sem `FAIL` com `NOT_EXECUTED` e os demais conformes sai com 0, com os
+`NOT_EXECUTED` contados à parte; uma execução só com `NOT_EXECUTED` sai com 4. Contra o
+modelo, a regra da fase 0 continua: `FAIL` ou `NOT_EXECUTED` reprovam.
 
+Os cenários que usam a outra conta ou a outra região do catálogo, derivados por teste
+contra o modelo, são o SC-M01 (outra região), o SC-M03 e o SC-H11 (outra conta); com o
+`RealBackend` ficam `NOT_EXECUTED`, e contra o modelo continuam executados.
 Não executados na fase 1, com o motivo em `real_backend.PHASE1_NOT_EXECUTED`: SC-M01
 (outra região), SC-M02 e SC-H-15 (`registryId` implícito; o backend sempre envia o
 explícito), SC-M03 (`grant_account`, F4), SC-M05 (regras de nome sobre nomes sem
@@ -414,9 +424,13 @@ branch padrão, a única de onde um workflow só de dispatch pode ser disparado)
 autorização detalhada do owner; a policy inline da role única com as 12 ações de
 `PHASE1_IAM_ACTIONS` só no prefixo de teste (emenda da CL-10); o read-back da role
 antes da janela; e as variáveis `FACTORY_V2_DEV_ACCOUNT`,
-`FACTORY_V2_DEV_OPERATOR_ROLE_ARN`, `FACTORY_V2_DEV_ECR_TEST_PREFIX`,
-`FACTORY_V2_DEV_ECR_TEST_REGION` e `FACTORY_V2_DEV_KI11_EVIDENCE`, criadas e
-confirmadas pelo owner.
+`FACTORY_V2_DEV_OPERATOR_ROLE_ARN`, `FACTORY_V2_DEV_ECR_TEST_PREFIX` e
+`FACTORY_V2_DEV_ECR_TEST_REGION`, criadas e confirmadas pelo owner. A matriz continua
+`PHASE1_IAM_ACTIONS`; pela Service Authorization Reference da AWS, `ecr:ListImageReferrers`
+não existe como ação IAM e a operação `ListImageReferrers` é autorizada por
+`ecr:BatchGetImage`, `ecr:BatchImportUpstreamImage` e `ecr:CreateRepository`, ponto que
+está com o owner (#20). A criação dos repositórios de teste não leva tags, porque
+`ecr:TagResource` não está na matriz.
 
 ## 8. Perguntas ao owner (leituras do modelo a confirmar)
 

@@ -1,7 +1,8 @@
-"""The configuration guards of phase 1: account, role, session, region, prefix, run token, evidence.
+"""The configuration guards of phase 1: account, role, session, region, prefix and run token; the evidence.
 
 Every refusal here happens before any client exists, so no request can leave.
 """
+import dataclasses
 import unittest
 
 from hosted.ecr_model_conformance import real_backend as rb
@@ -14,7 +15,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(support.config().role_name, support.ROLE_NAME)
 
     def test_every_missing_value_is_refused(self):
-        for name in ("account", "role_arn", "session_name", "region", "prefix", "run_token", "evidence"):
+        for name in ("account", "role_arn", "session_name", "region", "prefix", "run_token"):
             for empty in ("", None):
                 with self.subTest(name=name, value=empty):
                     self.assertIn(f"{name} is missing", support.config(**{name: empty}).problems())
@@ -28,7 +29,6 @@ class ConfigurationTests(unittest.TestCase):
             "session_name": ("a", "x" * 65, "has space", "slash/name"),
             "region": ("US-EAST-1", "us-east", "us-gov-west-1", "useast1", "us-east-1 "),
             "run_token": ("r0-a1", "r1-a0", "1-1", "r1", "r1-a1-x"),
-            "evidence": ("s3", "S3://bucket/prefix", "artifact"),
         }
         for name, values in cases.items():
             for value in values:
@@ -91,10 +91,10 @@ class PrefixTests(unittest.TestCase):
 
 
 class EvidenceTests(unittest.TestCase):
-    def test_each_accepted_destination_names_its_permission(self):
-        self.assertEqual(rb.EVIDENCE_DESTINATIONS, {"github-artifact": (None, None)})
-        self.assertEqual(rb.EVIDENCE_NOT_ACCEPTED["s3"][0], "s3:PutObject")
-        self.assertNotIn("s3:PutObject", rb.OPERATION_ACTIONS.values())
+    def test_the_only_evidence_is_the_workflow_artifact_and_needs_no_aws_action(self):
+        self.assertEqual(rb.EVIDENCE, "github-artifact")
+        self.assertFalse(any(action.startswith("s3:") for action in rb.OPERATION_ACTIONS.values()))
+        self.assertNotIn("evidence", [field.name for field in dataclasses.fields(rb.RealConfig)])
 
 
 if __name__ == "__main__":

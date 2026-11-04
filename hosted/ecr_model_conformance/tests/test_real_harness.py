@@ -129,6 +129,91 @@ class CatalogOverTheModelTests(Sweep):
                              for op, params in ecr.calls))
 
 
+class VerdictTests(Sweep):
+    """The verdict of a real run, by exit status: the addendum's runs one by one."""
+
+    def failing_on(self, operation, error_factory):
+        ecr = support.ModelEcrClient()
+        original = getattr(ecr, operation)
+
+        def flaky(**params):  # the first stable read of every scenario has no answer
+            ecr.calls.append((operation, params))
+            if params.get("imageIds") and params["imageIds"][0].get("imageTag") == "stable":
+                raise error_factory()
+            return original(**params)
+        setattr(ecr, operation, flaky)
+        return ecr
+
+    def test_a_connection_error_or_a_timeout_is_inconclusive_with_exit_5_never_pass_or_fail(self):
+        from botocore.exceptions import EndpointConnectionError, ReadTimeoutError
+        endpoint = "https://api.ecr.us-east-1.amazonaws.com"
+        for label, factory in (("connection", lambda: EndpointConnectionError(endpoint_url=endpoint)),
+                               ("timeout", lambda: ReadTimeoutError(endpoint_url=endpoint))):
+            with self.subTest(error=label):
+                code, report, _ = self.sweep(self.failing_on("describe_images", factory))
+                self.assertEqual(code, harness.EXIT_INCONCLUSIVE)
+                classes = {row["id"]: row["class"] for row in report["scenarios"]}
+                self.assertEqual(classes["SC-M18"], "INCONCLUSIVE")
+                self.assertNotIn("DIVERGES", classes.values())
+                self.assertNotIn("HARNESS_ERROR", classes.values())
+                self.assertEqual(set(classes.values()), {"CONFORMS", "INCONCLUSIVE", "NOT_EXECUTED"})
+
+    def run_subset(self, ids):
+        catalog = [sc for sc in scenarios.all_scenarios() if sc.id in ids]
+        preimages = rb.BlobPreimages()
+        with preimages.recording():
+            rows, failed = harness.run_real_catalog(catalog, ecr=support.ModelEcrClient(), config=support.config(),
+                                                    preimages=preimages, masker=rb.Masker(support.config()),
+                                                    sleep=lambda s: None, clock=lambda: 0.0, reread_delays=(0,))
+        return rows, harness.real_exit(rows, failed)
+
+    def test_a_run_with_only_passes_exits_0(self):
+        rows, code = self.run_subset({"SC-M04", "SC-M08", "SC-M18", "SC-M45"})
+        self.assertEqual([row["class"] for row in rows], ["CONFORMS"] * 4)
+        self.assertEqual(code, harness.EXIT_OK)
+
+    def test_a_run_without_fail_with_not_executed_exits_0_and_counts_them_apart(self):
+        code, report, _ = self.sweep()
+        self.assertEqual(code, harness.EXIT_OK)
+        self.assertEqual(report["counts"], {"CONFORMS": 49, "NOT_EXECUTED": 24})
+
+    def test_a_run_with_only_not_executed_exits_4_nothing_was_observed(self):
+        rows, code = self.run_subset({"SC-M01", "SC-M03", "SC-H11", "SC-FAULT"})
+        self.assertEqual({row["class"] for row in rows}, {"NOT_EXECUTED"})
+        self.assertEqual(code, harness.EXIT_HARNESS)
+
+    def test_a_fail_makes_the_exit_1(self):
+        rows, code = self.run_subset({"SC-M04"})
+        self.assertEqual(code, harness.EXIT_OK)
+        self.assertEqual(harness.real_exit([{"class": "CONFORMS"}, {"class": "DIVERGES"}], False), harness.EXIT_DIVERGENCE)
+
+
+class OtherAccountOrRegionTests(Sweep):
+    def test_every_scenario_that_uses_another_account_or_region_is_not_executed_on_the_real_backend(self):
+        users = {}
+        for scenario in scenarios.all_scenarios():
+            recorder = support.AddressRecorder()
+            scenario.run(recorder)
+            if recorder.log:
+                users[scenario.id] = sorted(set(recorder.log))
+        # derived from the catalog against the model, not listed by hand (lesson 3)
+        self.assertEqual(users, {"SC-M01": [scenarios.OTHER_REGION], "SC-M03": [scenarios.OTHER_ACCOUNT],
+                                 "SC-H11": [scenarios.OTHER_ACCOUNT]})
+        _, report, _ = self.sweep()
+        rows = {row["id"]: row for row in report["scenarios"]}
+        for scenario_id in users:
+            with self.subTest(scenario=scenario_id):
+                self.assertEqual(rows[scenario_id]["class"], "NOT_EXECUTED")
+                self.assertTrue(rows[scenario_id]["reason"])
+                self.assertEqual(rows[scenario_id].get("calls", []), [])  # no request reached the client
+
+    def test_against_the_model_they_still_run_and_pass(self):
+        from hosted.ecr_model_conformance.model_backend import ModelBackend
+        rows = harness.run_catalog([sc for sc in scenarios.all_scenarios() if sc.id in ("SC-M01", "SC-M03", "SC-H11")],
+                                   ModelBackend)
+        self.assertEqual([row["verdict"] for row in rows], ["PASS", "PASS", "PASS"])
+
+
 class ClassificationTests(support.OfflineCase):
     def classify(self, scenario_id, observation=None, error=None, events=()):
         scenario = {sc.id: sc for sc in scenarios.all_scenarios()}[scenario_id]
@@ -233,7 +318,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_a_refused_configuration_creates_no_client_and_writes_nothing(self):
         out = pathlib.Path(tempfile.mkdtemp()) / "report"
-        for change in ({"--prefix": "image-base-"}, {"--region": "us-gov-west-1"}, {"--evidence": "s3"},
+        for change in ({"--prefix": "image-base-"}, {"--region": "us-gov-west-1"}, {"--session-name": "has space"},
                        {"--account": "12345"}, {"--window": "W"}, {"--run-token": None}):
             with self.subTest(change=change):
                 result = self.run_module(*support.real_args(**dict({"--report-dir": str(out)}, **change)))

@@ -406,6 +406,18 @@ class ClientTests(support.OfflineCase):
         with self.assertRaises(rb.HarnessFault):
             rb.new_clients(self.session("cn-north-1"), support.config(region="cn-north-1"))
 
+    def test_a_run_creates_only_the_ecr_and_the_sts_clients(self):
+        created = []
+        session = self.session()
+        original = session.client
+
+        def recorded(service, *args, **kwargs):
+            created.append(service)
+            return original(service, *args, **kwargs)
+        session.client = recorded
+        rb.new_clients(session, support.config())
+        self.assertEqual(created, ["ecr", "sts"])  # no S3 client: the evidence never goes to AWS
+
     def test_only_a_boto3_session_is_accepted(self):
         with self.assertRaises(TypeError):
             rb.new_clients(object(), support.config())

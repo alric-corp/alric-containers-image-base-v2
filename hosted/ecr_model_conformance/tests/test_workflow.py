@@ -82,7 +82,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.text.count("vars."), dict(self.steps)["Check the configuration"].count("vars."))
         self.assertEqual(sorted(set(re.findall(r"vars\.([A-Z0-9_]+)", self.text))),
                          ["FACTORY_V2_DEV_ACCOUNT", "FACTORY_V2_DEV_ECR_TEST_PREFIX", "FACTORY_V2_DEV_ECR_TEST_REGION",
-                          "FACTORY_V2_DEV_KI11_EVIDENCE", "FACTORY_V2_DEV_OPERATOR_ROLE_ARN"])
+                          "FACTORY_V2_DEV_OPERATOR_ROLE_ARN"])
         token = [name for name, body in self.steps if "oidc_token.py" in body]
         self.assertEqual(token, ["Run the catalog against hosted ECR"])
         for before in ("Check the dispatch inputs", "Check the configuration", "Check the configuration and the catalog"):
@@ -100,6 +100,18 @@ class WorkflowTests(unittest.TestCase):
         upload = dict(self.steps)["Upload the masked report (retention pending RD-09)"]
         self.assertIn("path: ${{ runner.temp }}/ki11/report/", upload)
         self.assertIn("if: always()", upload)
+
+    def test_the_only_evidence_is_the_masked_report_as_an_artifact_and_nothing_goes_to_s3(self):
+        uploads = [name for name, body in self.steps if "upload-artifact" in body]
+        self.assertEqual(uploads, ["Upload the masked report (retention pending RD-09)"])
+        upload = dict(self.steps)[uploads[0]]
+        self.assertEqual(re.findall(r"^          path: (.+)$", upload, re.M), ["${{ runner.temp }}/ki11/report/"])
+        self.assertIn("name: factory-v2-ki11-ecr-model-conformance-r${{ github.run_id }}-a${{ github.run_attempt }}", upload)
+        retention = int(re.search(r"retention-days: (\d+)", upload).group(1))
+        self.assertTrue(1 <= retention <= 90)  # the input's range, unless the repository settings change it
+        run = dict(self.steps)["Run the catalog against hosted ECR"]
+        self.assertIn('--report-dir "$base/report"', run)
+        self.assertIsNone(re.search(r"\baws s3\b|s3://|s3:[A-Z]", self.text))
 
     def test_no_account_role_or_production_name_is_written(self):
         self.assertIsNone(re.search(r"(?<![0-9])[0-9]{12}(?![0-9])", self.text))

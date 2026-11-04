@@ -384,7 +384,6 @@ def build_parser() -> argparse.ArgumentParser:
     real.add_argument("--region", help="the region of the run")
     real.add_argument("--prefix", help="the prefix of every test repository")
     real.add_argument("--run-token", help="r<run>-a<attempt>, unique per run attempt")
-    real.add_argument("--evidence", help="the evidence destination (accepted: github-artifact)")
     real.add_argument("--window", help="the window identifier of the owner's authorisation")
     real.add_argument("--profile", help="the AWS profile with the web identity of the workflow")
     real.add_argument("--report-dir", help="a new or empty directory for the masked report")
@@ -680,8 +679,7 @@ def real_main(args, *, session_factory=None, clients_factory=None, sleep=None, c
     sleep = sleep or time.sleep
     clock = clock or time.time
     config = rb.RealConfig(account=args.account, role_arn=args.role_arn, session_name=args.session_name,
-                           region=args.region, prefix=args.prefix, run_token=args.run_token,
-                           evidence=args.evidence)
+                           region=args.region, prefix=args.prefix, run_token=args.run_token)
     problems = config.problems()
     if args.window is None or not WINDOW_PATTERN.fullmatch(args.window):
         problems.append("window is missing or malformed")
@@ -710,7 +708,6 @@ def real_main(args, *, session_factory=None, clients_factory=None, sleep=None, c
         return EXIT_REFUSED
     report_dir.mkdir(parents=True, exist_ok=True)
 
-    action, resource = rb.EVIDENCE_DESTINATIONS[config.evidence]
     document = {
         "task": "KI-11", "phase": 1, "backend": rb.RealBackend.name, "window": args.window,
         "started": _iso(clock()), "self_check": summary,
@@ -718,9 +715,8 @@ def real_main(args, *, session_factory=None, clients_factory=None, sleep=None, c
                     "endpoints": rb.endpoints(config.region), "registry_id": "explicit: the configured account",
                     "repositories": "<test-prefix>-s<scenario>-r<n>, created and deleted by this run",
                     "identity": "not checked"},
-        "evidence": {"destination": config.evidence, "iam_action": action, "resource": resource,
-                     "not_accepted": {k: {"iam_action": a, "resource": r}
-                                      for k, (a, r) in rb.EVIDENCE_NOT_ACCEPTED.items()}},
+        "evidence": {"destination": rb.EVIDENCE, "aws_action": None,
+                     "content": "this masked report only, uploaded by the workflow from report_dir"},
         "matrix": list(controls.PHASE1_IAM_ACTIONS),
         "not_executed_declared": dict(rb.PHASE1_NOT_EXECUTED),
     }
