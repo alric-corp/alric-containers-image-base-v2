@@ -4,7 +4,9 @@ The cases are the fixtures of ``tests/fixtures/health/gates``: F-6, H-6 and the 
 generated from the real use cases of the base with synthetic gates blocks (see their manifest). Each
 edge test checks the column "Com o SL-05" of §7.4. The rule tests then change one field of a fixture
 report at a time, for each of the six checks of §6, so that every check has a case that only it
-decides. Offline: no network, no AWS.
+decides. The correction of F1 of the review of 56d9fdc6 adds two cases, B-33.saida-1 and
+B-33.defeito, and the tests of check 2 with the three checks PASSED: the promote by the whole
+CL-09 §8.3 table and §8.5, the repair by §8.4, and ``error`` in each. Offline: no network, no AWS.
 """
 from dataclasses import replace
 import hashlib
@@ -19,7 +21,9 @@ from distroless_factory.adapters.health_contract import (
 )
 from distroless_factory.lifecycle.identity import OperationId
 from distroless_factory.lifecycle.model import Environment
-from tests.unit.adapters.test_health_fixtures import FIXTURES, contract, contract_bytes, observation_of, scenario
+from tests.unit.adapters.test_health_fixtures import (
+    FIXTURES, SCENARIOS, contract, contract_bytes, observation_of, scenario,
+)
 
 GATES = FIXTURES / 'gates'
 VERSIONING, POLICY, REPOSITORIES = DEV_CHECKS
@@ -28,7 +32,8 @@ R101 = 'factory/v1@r101-a1'
 F, I, V = Outcome.FAILURE, Outcome.INCONCLUSIVE, Outcome.VISIBLE
 # Findings every reading carries; the edge tests compare the others.
 FIXED = {'SA-03', 'SM-01', 'SD-01', 'SD-02', 'SD-03'}
-CASES = ('F-6', 'H-6', *(f'B-{number:02d}' for number in range(1, 37)))
+F1_CASES = ('B-33.saida-1', 'B-33.defeito')  # F1 of the review of 56d9fdc6, check 2 with PASSED
+CASES = ('F-6', 'H-6', *(f'B-{number:02d}' for number in range(1, 37)), *F1_CASES)
 
 
 def gates_scenario(name):
@@ -621,6 +626,287 @@ class RelationTests(unittest.TestCase):
         withheld = 'withheld:sha256:' + hashlib.sha256(name.encode('utf-8')).hexdigest()
         self.assertIn((withheld, 'plan'), sl05(report))
         self.assertNotIn('ghp_', render(report).decode('ascii'))
+
+
+OUTCOME_OF = {0: 'DONE', 1: 'DECLINED', 2: 'INVALID_INVOCATION', 3: 'NOT_CONCLUDED', 70: 'DEFECT'}  # CL-09 §8.1
+CODES = tuple(OUTCOME_OF)
+DEFECT = {'kind': 'DEFECT', 'type': 'RuntimeError', 'detail': 'synthetic'}
+B33_OP, DEFECT_OP, R200_OP, REPAIR_OP = ('op-promote-r445-a1', 'op-promote-r449-a1', 'op-promote-r200-a1',
+                                         'op-promote-r9000-a1')
+RULE_1 = ('PROMOTED_UNVERIFIED', 'PROMOTED_INCOMPLETE', 'INCOMPLETE', 'INDETERMINATE', 'CONFLICT', 'V1_HOLD')
+
+
+def any_scenario(name):
+    """A gates case, or a slice 1 scenario (H-1, F-1 and F-2 consume a promote with the checks PASSED)."""
+    return gates_scenario(name) if (GATES / 'scenarios' / f'{name}.json').exists() else scenario(name)
+
+
+def write_read(name, op, change=lambda document: None):
+    """The reading of ``name`` with the report of its write ``op`` changed; the process returned the new code."""
+    value = any_scenario(name)
+    entry = value['writes'][op]
+    document = document_of(entry)
+    change(document)
+    write = Invocation(entry['step'], OperationId.parse(op), document['exit_code'], Read.of(body(document)))
+    return read(observation_of(value), writes={write.op_id: write})
+
+
+def recoded(code, error=None, then=lambda document: None):
+    def change(document):
+        then(document)
+        document.update(exit_code=code, outcome=OUTCOME_OF[code], error=error)
+    return change
+
+
+def from_write(report, op):
+    """The findings the write report ``op`` gives besides SL-05: SA-01 of its exit code and SL-04 of its
+    units. SH-01 of an ``op/unit`` comes from the inspect, not from this report."""
+    return {(item.signal, item.outcome, item.subject) for item in report.findings
+            if item.signal in ('SA-01', 'SL-04') and (item.subject == op or item.subject.startswith(f'{op}/'))}
+
+
+def sa01(report, op):
+    """The exit code SA-01 takes from the write ``op``, or None when there is no SA-01 for it."""
+    codes = [dict(item.detail)['exit_code'] for item in report.findings
+             if item.signal == 'SA-01' and item.subject == op]
+    return codes[0] if codes else None
+
+
+class ConsistencyCase(unittest.TestCase):
+
+    def assert_accepted(self, report, op, code):
+        """The report is evidence: no SH-04 for it, and SA-01 takes its exit code when it is 3 or 70."""
+        self.assertNotIn(f'write-report:{op}', sh04(report))
+        self.assertEqual(sa01(report, op), code if code in (3, 70) else None)
+
+    def assert_refused(self, report, op):
+        """The refusal of ``writes``: INDETERMINATE as a whole, SH-04, and no value of it used (KI-33 §6)."""
+        self.assertEqual(sh04(report).get(f'write-report:{op}'), {'reading': 'INDETERMINATE'})
+        self.assertEqual(from_write(report, op), set())
+        self.assertEqual(sl05(report), [])
+        self.assertIsNot(report.result, Result.HEALTHY)
+
+
+class PassedPromoteTests(ConsistencyCase):
+    """F1 of the review of 56d9fdc6: with the three checks PASSED, a promote is held to check 2 of
+    KI-33 §6 like one with false or null: the whole CL-09 §8.3 table, 70 with DEFECT (§8.5), and no
+    other ``error`` (§9.2)."""
+
+    def test_f1_the_counterexample_of_the_review_is_inconclusive(self):
+        report = classify(contract(), gates_observation('B-33.saida-1'))
+        self.assertIs(report.result, Result.INCONCLUSIVE)
+        self.assert_refused(report, B33_OP)
+        # The case is the construction of the review: B-33 with only exit_code and outcome changed,
+        # the process returning 1, and every other reading of B-33.
+        b33, altered = gates_scenario('B-33'), gates_scenario('B-33.saida-1')
+        before, after = document_of(b33['writes'][B33_OP]), document_of(altered['writes'][B33_OP])
+        self.assertEqual({key for key in before if before[key] != after[key]}, {'exit_code', 'outcome'})
+        self.assertEqual((after['exit_code'], after['outcome'], altered['writes'][B33_OP]['exit_code']),
+                         (1, 'DECLINED', 1))
+        self.assertEqual({key: value for key, value in b33.items() if key not in ('scenario', 'story', 'writes')},
+                         {key: value for key, value in altered.items() if key not in ('scenario', 'story', 'writes')})
+
+    def test_f1_b36_and_the_intact_b33_keep_their_results(self):
+        b36 = classify(contract(), gates_observation('B-36'))
+        self.assertIs(b36.result, Result.INCONCLUSIVE)
+        self.assert_refused(b36, 'op-promote-r448-a1')
+        b33 = classify(contract(), gates_observation('B-33'))
+        self.assertIs(b33.result, Result.FAILURE)
+        self.assertEqual(from_write(b33, B33_OP), {('SA-01', F, B33_OP)})
+        self.assertEqual(sl05(b33), [])
+
+    def test_the_valid_controls_with_the_checks_passed(self):
+        # Concluded with exit 0, a confirmed refusal with 1, ENDED with 3, DEFECT with 70.
+        for name, op, code, result, found in (
+                ('H-1', R200_OP, 0, Result.HEALTHY, set()),
+                ('F-1', R200_OP, 1, Result.FAILURE, {('SL-04', F, f'{R200_OP}/python3-13')}),
+                ('F-2', R200_OP, 3, Result.FAILURE, {('SA-01', F, R200_OP)}),
+                ('B-33', B33_OP, 3, Result.FAILURE, {('SA-01', F, B33_OP)}),
+                ('B-33.defeito', DEFECT_OP, 70, Result.FAILURE, {('SA-01', F, DEFECT_OP)})):
+            with self.subTest(case=name):
+                entry = any_scenario(name)['writes'][op]
+                document = document_of(entry)
+                self.assertEqual((document['exit_code'], entry['exit_code'], document['gates']['passed']),
+                                 (code, code, True))
+                report = classify(contract(), observation_of(any_scenario(name)))
+                self.assertIs(report.result, result)
+                self.assert_accepted(report, op, code)
+                self.assertEqual(from_write(report, op), found)
+                self.assertEqual(sl05(report), [])
+
+    def test_every_other_exit_of_a_valid_control_is_refused(self):
+        for name, op, code in (('H-1', R200_OP, 0), ('F-1', R200_OP, 1), ('F-2', R200_OP, 3),
+                               ('B-33', B33_OP, 3), ('B-33.defeito', DEFECT_OP, 70)):
+            for other in CODES:
+                if other == code:
+                    continue
+                with self.subTest(case=name, exit_code=other):
+                    self.assert_refused(write_read(name, op, recoded(other)), op)
+
+    def test_exit_70_with_defect_is_accepted_after_any_execution(self):
+        # CL-09 §8.5: another exception, with the blocks already computed; SA-01 takes the 70.
+        for name, op in (('H-1', R200_OP), ('F-1', R200_OP), ('F-2', R200_OP), ('B-33', B33_OP)):
+            with self.subTest(case=name):
+                self.assert_accepted(write_read(name, op, recoded(70, DEFECT)), op, 70)
+
+    def test_the_whole_execution_table_with_passed(self):
+        rows = [('CONCLUDED', None, ('PROMOTED',) * 3, 0),
+                ('CONCLUDED', None, ('PROMOTED', 'REFUSED', 'PROMOTED'), 1),
+                ('CONCLUDED', None, ('PROMOTED', 'FAILED', 'REFUSED'), 1),
+                ('CONCLUDED', None, ('PROMOTED', 'UNRESOLVED', 'REFUSED'), 3),
+                ('CONCLUDED', None, ('PROMOTED', 'NOT_STARTED', 'PROMOTED'), 3),
+                *(('ENDED', cause, ('PROMOTED', 'UNRESOLVED', 'NOT_STARTED'), 3)
+                  for cause in ('OPERATION_INCOMPLETE', 'OPERATION_REUSED', 'STALE_PLAN', 'PORT_ERROR',
+                                'INVALID_RECORD')),
+                ('CONCLUDED', 'PORT_ERROR', ('PROMOTED',) * 3, 70),
+                ('ENDED', None, ('NOT_STARTED',) * 3, 70)]
+        for attempt, cause, outcomes, code in rows:
+            def execution(document, attempt=attempt, cause=cause, outcomes=outcomes):
+                document['execution']['attempt'], document['execution']['cause'] = attempt, cause
+                for unit, outcome in zip(document['execution']['units'], outcomes):
+                    unit['outcome'] = outcome
+            for other in CODES:
+                # The code of the row, with DEFECT where it is 70; every other code without an error.
+                error = DEFECT if other == code == 70 else None
+                with self.subTest(attempt=attempt, cause=cause, outcomes=outcomes, exit_code=other):
+                    report = write_read('B-33', B33_OP, recoded(other, error, execution))
+                    if other == code:
+                        self.assert_accepted(report, B33_OP, other)
+                    else:
+                        self.assert_refused(report, B33_OP)
+            with self.subTest(attempt=attempt, cause=cause, outcomes=outcomes, exit_code='70 with DEFECT'):
+                self.assert_accepted(write_read('B-33', B33_OP, recoded(70, DEFECT, execution)), B33_OP, 70)
+
+    def test_invalid_context_with_passed_is_refused(self):
+        def change(document):
+            document['execution']['cause'] = 'INVALID_CONTEXT'  # the CLI gives it only with null (CL-09 §8.3)
+        self.assert_refused(write_read('B-33', B33_OP, change), B33_OP)
+
+    def test_an_error_outside_exit_70_is_refused(self):
+        for kind in ('DEFECT', 'PLAN', 'GATES', 'RECONCILE'):
+            error = {'kind': kind, 'type': None, 'detail': 'x'}
+            with self.subTest(kind=kind):
+                self.assert_refused(write_read('H-1', R200_OP, recoded(0, error)), R200_OP)
+                self.assert_refused(write_read('B-33', B33_OP, recoded(3, error)), B33_OP)
+                self.assert_refused(write_read('B-32', B32_OP, recoded(3, error)), B32_OP)  # false as well
+
+    def test_passed_needs_an_executable_plan_and_an_execution(self):
+        def not_executable(document):
+            document['plan']['status'], document['plan']['release'] = 'NOTHING_TO_DO', None
+        self.assert_refused(write_read('B-33', B33_OP, not_executable), B33_OP)
+        self.assert_refused(write_read('B-33', B33_OP, lambda document: document.update(execution=None)), B33_OP)
+        self.assert_refused(write_read('B-33.defeito', DEFECT_OP, lambda document: document.update(plan=None)),
+                            DEFECT_OP)
+
+
+class PassedRepairTests(ConsistencyCase):
+    """Check 2 for a repair with the checks PASSED, the one of B-24 and B-25: CL-09 §8.4 over its
+    reconciliation, rule 2 first, a ValueError of the use case as 3 with RECONCILE (§7.4), 70 with
+    DEFECT (§8.5), and no other ``error``. The units are synthetic edits of that real repair."""
+
+    @staticmethod
+    def units(*entries):
+        def change(document):
+            units = document['reconciliation']['operations'][0]['units']
+            for unit, (classification, repaired, unconfirmed) in zip(units, entries):
+                unit.update(classification=classification, repaired=list(repaired), unconfirmed=list(unconfirmed))
+        return change
+
+    def test_the_repair_of_b25_is_a_valid_control(self):
+        document = document_of(gates_scenario('B-25')['writes'][REPAIR_OP])
+        self.assertEqual((document['command'], document['exit_code'], document['gates']['passed']),
+                         ('reconcile', 0, True))
+        report = classify(contract(), gates_observation('B-25'))
+        self.assert_accepted(report, REPAIR_OP, 0)
+        self.assertIs(report.result, Result.HEALTHY)
+
+    def test_the_rules_of_cl09_8_4(self):
+        none = ()
+        complete = ('COMPLETE', none, none)
+        rows = [((complete,) * 3, 0),
+                ((complete, ('FAILED', none, none), complete), 1),
+                ((complete, ('NOT_STARTED', none, none), complete), 0),
+                *(((complete, (cls, none, none), complete), 3) for cls in RULE_1),
+                ((('FAILED', none, none), ('INDETERMINATE', none, none), complete), 3),
+                ((complete, ('COMPLETE', ('event',), none), complete), 3),
+                ((('FAILED', none, ('hold:go1-26',)), complete, complete), 3)]
+        for entries, code in rows:
+            for other in CODES:
+                with self.subTest(units=entries, exit_code=other):
+                    report = write_read('B-25', REPAIR_OP, recoded(other, then=self.units(*entries)))
+                    if other == code:
+                        self.assert_accepted(report, REPAIR_OP, other)
+                    else:
+                        self.assert_refused(report, REPAIR_OP)
+
+    def test_no_operation_is_rule_4(self):
+        def empty(document):
+            document['reconciliation']['operations'] = []
+        for other in CODES:
+            with self.subTest(exit_code=other):
+                report = write_read('B-25', REPAIR_OP, recoded(other, then=empty))
+                if other == 0:
+                    self.assert_accepted(report, REPAIR_OP, 0)
+                else:
+                    self.assert_refused(report, REPAIR_OP)
+
+    def test_a_value_error_of_the_use_case_and_a_defect(self):
+        reconcile = {'kind': 'RECONCILE', 'type': 'ValueError', 'detail': 'x'}
+        def without(document):
+            document['reconciliation'] = None
+        for code, error, then, accepted in (
+                (3, reconcile, without, True), (1, reconcile, without, False), (0, None, without, False),
+                (3, None, without, False), (3, reconcile, lambda document: None, False),
+                (70, DEFECT, without, True), (70, DEFECT, lambda document: None, True),
+                (70, None, lambda document: None, False), (70, reconcile, without, False)):
+            with self.subTest(exit_code=code, error=error and error['kind'], reconciliation=then is not without):
+                report = write_read('B-25', REPAIR_OP, recoded(code, error, then))
+                if accepted:
+                    self.assert_accepted(report, REPAIR_OP, code)
+                else:
+                    self.assert_refused(report, REPAIR_OP)
+
+    def test_an_error_with_a_reconciliation_is_refused(self):
+        for kind in ('GATES', 'RECONCILE', 'PLAN', 'DEFECT'):
+            with self.subTest(kind=kind):
+                report = write_read('B-25', REPAIR_OP, recoded(0, {'kind': kind, 'type': None, 'detail': 'x'}))
+                self.assert_refused(report, REPAIR_OP)
+        # The refusal of CL-09 §6.2 needs false or null: with true, GATES with 1 is a contradiction.
+        def gates_refusal(document):
+            document['reconciliation'] = None
+        report = write_read('B-25', REPAIR_OP, recoded(1, {'kind': 'GATES', 'type': None, 'detail': 'x'},
+                                                       gates_refusal))
+        self.assert_refused(report, REPAIR_OP)
+
+    def test_the_reconciliation_is_the_one_asked(self):
+        def mode(document):
+            document['reconciliation']['mode'] = 'inspect'
+        def operation(document):
+            document['reconciliation']['operation'] = 'op-promote-r201-a1'
+        for change in (mode, operation):
+            with self.subTest(change=change.__name__):
+                self.assert_refused(write_read('B-25', REPAIR_OP, change), REPAIR_OP)
+
+    def test_the_writes_of_a_unit_are_lists_of_texts(self):
+        for value in ('event', [1], None):
+            def change(document, value=value):
+                document['reconciliation']['operations'][0]['units'][0]['repaired'] = value
+            with self.subTest(repaired=value):
+                self.assert_refused(write_read('B-25', REPAIR_OP, change), REPAIR_OP)
+
+
+class PassedPlanTests(unittest.TestCase):
+    """Check 2 for a plan with checks: §8.2 already binds the exit code with every ``passed``; the
+    ``error`` is null, since only plan_promotion failing fills it, and then there is no plan (CL-09 §7.4)."""
+
+    def test_a_plan_with_checks_and_an_error_is_refused(self):
+        for name, code in (('H-6', 0), ('F-6', 1)):
+            for kind in ('DEFECT', 'PLAN', 'GATES'):
+                with self.subTest(case=name, kind=kind):
+                    report = with_plan(name, lambda document, kind=kind: document.update(
+                        error={'kind': kind, 'type': None, 'detail': 'x'}))
+                    self.assertTrue(indeterminate_plan(report))
+        self.assertIs(classify(contract(), gates_observation('H-6')).result, Result.HEALTHY)
 
 
 class ContractTests(unittest.TestCase):

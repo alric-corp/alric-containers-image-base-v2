@@ -37,9 +37,13 @@
   "gates/reports/B-32.inspect.json": "e14cfee764388e109dd788008413dac5d3e0bd58f7a3361439288c3fefb5f793",
   "gates/reports/B-32.plan.json": "622ad1bd2f0e95ef42ca9326f0e2bd344a529377c751fe19484d754a553f8394",
   "gates/reports/B-32.promote.json": "603b13282f81b466c3557a2a5c1118cfb6278f63290770bcdb1b158c11535f66",
+  "gates/reports/B-33.defeito.inspect.json": "e14cfee764388e109dd788008413dac5d3e0bd58f7a3361439288c3fefb5f793",
+  "gates/reports/B-33.defeito.plan.json": "622ad1bd2f0e95ef42ca9326f0e2bd344a529377c751fe19484d754a553f8394",
+  "gates/reports/B-33.defeito.promote.json": "5efa88b8d04b89ddebce2fd1246e049565ce714588e60f2119eea6657cfa3224",
   "gates/reports/B-33.inspect.json": "e14cfee764388e109dd788008413dac5d3e0bd58f7a3361439288c3fefb5f793",
   "gates/reports/B-33.plan.json": "622ad1bd2f0e95ef42ca9326f0e2bd344a529377c751fe19484d754a553f8394",
   "gates/reports/B-33.promote.json": "46d85638c572e1639cd8efce4b8efc9d9a5f26b4fff50523f777354a5d7e63f7",
+  "gates/reports/B-33.saida-1.promote.json": "06baca9ec43afb2cbbb4feb5ba5c8227120207026fa6aca03b91cdcbecc27360",
   "gates/reports/B-34.inspect.json": "e14cfee764388e109dd788008413dac5d3e0bd58f7a3361439288c3fefb5f793",
   "gates/reports/B-34.plan.json": "622ad1bd2f0e95ef42ca9326f0e2bd344a529377c751fe19484d754a553f8394",
   "gates/reports/B-34.promote.json": "b5bf7cab6672891d70051146af6a35245b04e430d7efbb133666bf23a0d8a710",
@@ -85,7 +89,9 @@
   "gates/scenarios/B-30.json": "b136b55b3c001601a550ce54e9439afdb847361766a09b60f1a5745ae9008499",
   "gates/scenarios/B-31.json": "82536adbe3a169490d307fc1bf6678472eeeac2163dd61426d61979e46d9e29e",
   "gates/scenarios/B-32.json": "335c63ce55c3cbd726b56f31e685f26937dc9cfd4fc99199af8726f21cc0cad8",
+  "gates/scenarios/B-33.defeito.json": "01fa775765cce7cf5287339c77ff2029b8e4e6ee938b28ae3044954775af7747",
   "gates/scenarios/B-33.json": "5aba6eb1cb19dbda6fa2bd71db5a7e346485b21bbbd31ad9fb2dfdf6e0a4a00b",
+  "gates/scenarios/B-33.saida-1.json": "4cea4c438791469100ac45669504ebc166942ef159c622d458a35e261aabb011",
   "gates/scenarios/B-34.json": "db7000b16e811e219608fe4af585ce3fc698b4e2dd1e983d6da879fe886081c5",
   "gates/scenarios/B-35.json": "718fed37546edf594d637c6f470d5fdbe1d660298959f28777c4383cc869ca05",
   "gates/scenarios/B-36.json": "bb91cd565314dc70e05ed6dd90a596cb93c6945ff00a11b5c546ecb3f554424b",
@@ -94,10 +100,10 @@
  },
  "generator": {
   "name": "gerar_fixtures.py",
-  "package": "ki34-sl05-gate-reprovado",
-  "sha256": "2d9542e3af851429ab048bb24dc7d19905bf88b9c6ba5377d3baf338ad89ba08"
+  "package": "ki34-sl05-correcao",
+  "sha256": "9dcbf25c046fed01879349e9595f7b1fd5cb17e37d18b8fe4ff549a9baba7986"
  },
- "real": "plan, inspect and catalog of every reading; the promote of B-30; the repair of B-24 and B-25; the promotes of B-32 to B-36, each with one injected failure",
+ "real": "plan, inspect and catalog of every reading; the promote of B-30; the repair of B-24 and B-25; the promotes of B-32 to B-36 and of B-33.defeito, each with one injected failure",
  "record": "health-gates-fixtures",
  "specification": "86fe0cf4879bd1fffb12698af066e4f86238d512:docs/engineering/saude-operacional-ki-33.md (blob 3592630f41b06206cc62cfc98366a7c4c29ae5f2), \u00a76 and \u00a77.4",
  "synthetic": "the gates block and the top fields of every report (CL-09 \u00a76.2 and \u00a78); the Actions readings; wall-clock instants"

@@ -419,9 +419,14 @@ class CoherenceTests(unittest.TestCase):
         self.assertEqual(sh04(report)[f'write-report:{other}'], 'INDETERMINATE')
 
     def test_a_repair_that_did_not_conclude_is_sa01(self):
+        # Exit 3 by rule 1 of CL-09 §8.4: one unit INDETERMINATE. With no operation the rule 4 code is
+        # 0, and that report is refused by check 2 of KI-33 §6 (the repair carries the gates of H-1).
         document = json.loads((FIXTURES / 'reports' / 'H-1.promote.json').read_bytes())
+        unit = {'classification': 'INDETERMINATE', 'detail': '', 'evidence': None, 'repaired': [],
+                'unconfirmed': [], 'unit': 'go1-26'}
         document.update(command='reconcile', exit_code=3, outcome='NOT_CONCLUDED', execution=None, plan=None,
-                        reconciliation={'mode': 'repair', 'operation': None, 'operations': []})
+                        reconciliation={'mode': 'repair', 'operation': None, 'operations': [
+                            {'op_id': str(OP), 'release': None, 'units': [unit]}]})
         document['provenance']['arguments'].update(command='reconcile', mode='repair')
         report = read(with_writes(observation('H-1'), {OP: invoked(document)}))
         self.assertIn(('SA-01', Outcome.FAILURE, str(OP)), found(report))

@@ -32,8 +32,10 @@ How the classification decides, and what sustains each part:
   A report is evidence only after the six checks of §6, each sustained as follows:
   1. *form*: the report shape above, ``passed`` a boolean or null, every check with the four
      keys and a known result, no check twice and, in DEV, the three contracted checks;
-  2. *aggregate*: ``passed`` is what CL-09 §6.2 gives to the checks, and the exit code is the
-     one CL-09 §8 gives to that ``passed`` and to the rest of the report;
+  2. *aggregate*: ``passed`` is what CL-09 §6.2 gives to the checks, and the exit code, its
+     ``outcome`` and the ``error`` are what CL-09 §7.4, §8 and §9.2 give to that ``passed`` and
+     to the rest of the report, for every ``passed``, ``true`` included: the plan by §8.2, the
+     promote by §8.3 and §8.5, the repair by §6.2, §8.4 and §8.5;
   3. *same environment*: the environments above, and a ``MATCH`` preflight for any report
      that carries checks;
   4. *same destination*: ``provenance.config_sha256`` is the ``config_sha256`` of the
@@ -48,11 +50,12 @@ How the classification decides, and what sustains each part:
   gives no SL-05, its gates are INDETERMINATE, and the rest of the report stays as before. A
   NOT_CONCLUDED check is a reading that did not conclude, listed by name. SL-05 is not a
   composite signal, so coherence does not change it, and ``known[]`` never holds it (R-5).
-  What this does not cover: the classifier sees only the invocations it is given, so a write
-  that ran and is not among ``writes`` cannot supersede anything; that the ``op_id`` of a
-  write is the run of the window's write workflow (A-7) is the caller's binding; and the
-  reading by the ports (D-KI33-5 (b) by the ports only, D-KI33-6 (b)) and D-KI33-5 (c) are
-  outside this module.
+  What this does not cover: check 2 binds only the reports that carry checks, so a write
+  report without them keeps the rules of slice 1 (SA-01 reads its 3 and 70); the classifier
+  sees only the invocations it is given, so a write that ran and is not among ``writes``
+  cannot supersede anything; that the ``op_id`` of a write is the run of the window's write
+  workflow (A-7) is the caller's binding; and the reading by the ports (D-KI33-5 (b) by the
+  ports only, D-KI33-6 (b)) and D-KI33-5 (c) are outside this module.
 - **Run status (SH-01).** A hold of a run read as in progress is IN_PROGRESS. A run read as
   not in progress before the ``inspect`` began left the hold behind: FAILURE. Read after it
   began, it may have ended between the two readings: INCONCLUSIVE. Without the status, the
@@ -767,15 +770,23 @@ def _plan_block(value, environment):
 
 
 def _reconciliation_block(value):
+    """(mode, operation, groups, wrote): ``wrote`` says whether a unit lists a repaired or an
+    unconfirmed write, rule 2 of CL-09 §8.4."""
     block = _object(value, _RECONCILIATION)
     groups = []
+    wrote = False
     for item in _list(block['operations']):
         operation = _object(item, _OPERATION)
         op_id = None if operation['op_id'] is None else _parse(operation['op_id'], OperationId.parse)
-        units = tuple((_parse(_object(unit, _RECONCILED)['unit'], UnitId.parse),
-                       _enum(unit['classification'], ReconcileClass)) for unit in _list(operation['units']))
-        groups.append((op_id, units))
-    return block['mode'], block['operation'], tuple(groups)
+        units = []
+        for unit in _list(operation['units']):
+            unit = _object(unit, _RECONCILED)
+            writes = _list(unit['repaired']) + _list(unit['unconfirmed'])
+            _check(all(isinstance(write, str) for write in writes))
+            wrote = wrote or bool(writes)
+            units.append((_parse(unit['unit'], UnitId.parse), _enum(unit['classification'], ReconcileClass)))
+        groups.append((op_id, tuple(units)))
+    return block['mode'], block['operation'], tuple(groups), wrote
 
 
 def _execution_block(value):
@@ -809,21 +820,27 @@ def _execution_exit(attempt, cause, outcomes):
 
 
 def _write_exit(report):
-    """KI-33 §6, check 2, for a promote or repair that ran the checks: the exit code is the one CL-09 §8
-    gives to its ``passed`` and to the rest of the report. ``true`` is not constrained here: such a
-    report carries no FAILED, and the SL-05 reads nothing else from it."""
-    if report.gates == 'NOT_RUN' or report.gates is True:
+    """KI-33 §6, check 2, for a promote or repair that ran the checks, whatever their ``passed``: the
+    exit code, its ``outcome`` (bound in ``_report``) and the ``error`` are what CL-09 gives to that
+    ``passed`` and to the rest of the report. A report without checks is outside SL-05."""
+    if report.gates == 'NOT_RUN':
         return True
     if report.command == 'reconcile':
+        if report.gates is True:
+            return _repaired_exit(report)
         # CL-09 §6.2: the CLI refuses the repair before reconcile_operation, 1 with false, 3 with null.
         return report.error_kind == 'GATES' and report.exit_code == (1 if report.gates is False else 3)
     if report.plan is None or report.plan['status'] is not PlanStatus.EXECUTABLE:
         return False  # the promote runs the checks only after an EXECUTABLE plan (CL-09 §6.2)
+    if report.exit_code != 70 and report.error_kind is not None:
+        return False  # CL-09 §7.4, §9.2: after the checks, only the exception of §8.5 fills ``error``
     attempt, units, cause = report.execution if report.execution is not None else (None, (), None)
     if report.gates is None:
         # CL-09 §8.3 with gates null: ENDED(INVALID_CONTEXT) before any port, exit 3 (N2).
         return report.exit_code == 3 and attempt is Attempt.ENDED and cause is EndCause.INVALID_CONTEXT
     outcomes = {outcome for _, outcome in units}
+    if report.gates is True:
+        return _passed_exit(report, attempt, cause, outcomes)
     if outcomes & _EXECUTED_OUTCOMES or cause is EndCause.INVALID_CONTEXT:
         return False  # with false no unit runs, and INVALID_CONTEXT comes only with null
     if report.exit_code == 70:
@@ -831,6 +848,27 @@ def _write_exit(report):
     if report.execution is None:
         return False
     return report.exit_code == _execution_exit(attempt, cause, outcomes)
+
+
+def _passed_exit(report, attempt, cause, outcomes):
+    """Check 2 for a promote with ``passed`` true: the units run, so any row of the CL-09 §8.3 table
+    may hold, and another exception gives 70 with DEFECT (§8.5). INVALID_CONTEXT comes only with null."""
+    if cause is EndCause.INVALID_CONTEXT:
+        return False
+    if report.exit_code == 70 or report.execution is None:
+        return report.exit_code == 70 and report.error_kind == 'DEFECT'
+    return _execution_exit(attempt, cause, outcomes) == report.exit_code
+
+
+def _repaired_exit(report):
+    """Check 2 for a repair with ``passed`` true, which ran reconcile_operation: another exception
+    gives 70 with DEFECT (CL-09 §8.5), a ValueError out of the use case 3 with RECONCILE (§7.4), and
+    a reconciliation the code of §8.4, rule 2 first, then rules 1, 3 and 4, with no ``error``."""
+    if report.exit_code == 70 or report.reconciliation is None:
+        return (report.exit_code, report.error_kind) in ((70, 'DEFECT'), (3, 'RECONCILE'))
+    mode, operation, groups, wrote = report.reconciliation
+    return (report.error_kind is None and mode == 'repair' and operation == report.operation
+            and report.exit_code == (3 if wrote else _inspect_exit(groups)))
 
 
 def _inspect_exit(groups):
@@ -1002,6 +1040,8 @@ class _Classifier:
             report, status = None, _not_concluded(report)
         if report is not None and _plan_exit(report.plan, report.gates) != report.exit_code:
             report, status = None, ReadClass.INDETERMINATE
+        if report is not None and report.gates != 'NOT_RUN' and report.error_kind is not None:
+            report, status = None, ReadClass.INDETERMINATE  # check 2: a plan with checks has no ``error`` (CL-09 §7.4)
         if report is None:
             self.failed('plan', status)
             return
@@ -1047,7 +1087,7 @@ class _Classifier:
         if report is not None and report.reconciliation is None:
             report, status = None, _not_concluded(report)
         if report is not None:
-            mode, operation, groups = report.reconciliation
+            mode, operation, groups, _ = report.reconciliation
             if mode != 'inspect' or operation is not None or _inspect_exit(groups) != report.exit_code:
                 report, status = None, ReadClass.INDETERMINATE
         if report is None:
