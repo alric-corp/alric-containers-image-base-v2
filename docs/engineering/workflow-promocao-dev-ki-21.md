@@ -40,7 +40,7 @@ Lidos por `git show`, sem merge nem cópia para a branch. O SHA-256 é o dos byt
 | KI-32 | `60499b1:docs/engineering/protocolo-evidencia-independente-ki-32.md` | `5176791dfba5cb87d0668082bb4a56d350fd0760` | `c183ee08748f5ca19d6f85454eb6ccf4231d3b19beb51e8a5017a58f8fbafa97` |
 | KI-41 | `95de1fb:docs/engineering/proposta-retencao-custo-ki-41.md` | `e44a5b0901227d98e6c388a073719dfe7cd0da85` | — (só a RD-09 e o RT-11) |
 
-A KI-30, a KI-31, a KI-32 e a KI-41 são entregas aceitas pelo owner, fora do `develop`. **A CL-17 tem o PASS do Codex, sessão C, e o aceite do owner ainda não estava registrado quando este documento foi escrito: ela é citada como proposta.** Se o aceite mudar o texto, a fatia 2 se alinha a ele.
+A KI-30, a KI-31, a KI-32, a KI-41 e a CL-17 são entregas aceitas pelo owner, fora do `develop`. A CL-17 foi aceita em `df2096b`, com o PASS do Codex, sessão C, pelo `OWNER_DECISION` de aceite registrado no #61 em 2026-11-03T23:56:38Z (corpo de SHA-256 `c2942b4f7b245d83779ace2329fc5d93c9bab01128778ba9247a4f597c416f12`). O aceite deixa com o owner a parte pública P e o rótulo L do lançamento final, o índice e o mecanismo de geração; a KI-16 sai por pedido próprio no #27.
 
 ### 2.3 Documentação oficial consultada
 
@@ -367,7 +367,7 @@ repository_prefix = "image-base-"
 - **Tokens.** O artifact nunca tem token: o relatório não tem token por contrato (CL-09 §9.3), e a pasta enviada não tem os arquivos de token. **[PREM]** Se um defeito da CLI imprimisse uma credencial na saída de erro, o arquivo iria ao artifact sem máscara, porque a máscara vale só para o log.
 - **Auditoria.** O que a auditoria exigir além do prazo do artifact vai para os registros create-once, não fica só no artifact (KI-41, RT-11).
 
-## 13. Instalação da CLI (CL-17, proposta, e KI-16)
+## 13. Instalação da CLI (CL-17 e KI-16)
 
 - **Definido sem a KI-16, e presente no arquivo:**
   - o SHA completo por parâmetro explícito (`sha`, CL-17 §5, passo 1);
