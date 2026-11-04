@@ -888,11 +888,15 @@ class PassedRepairTests(ConsistencyCase):
                 self.assert_refused(write_read('B-25', REPAIR_OP, change), REPAIR_OP)
 
     def test_the_writes_of_a_unit_are_lists_of_texts(self):
-        for value in ('event', [1], None):
-            def change(document, value=value):
+        # Exit 3 is the code rule 2 gives to a unit with a write, so only the form decides here.
+        def repaired(value):
+            def change(document):
                 document['reconciliation']['operations'][0]['units'][0]['repaired'] = value
+            return recoded(3, then=change)
+        for value in ('event', [1], None):
             with self.subTest(repaired=value):
-                self.assert_refused(write_read('B-25', REPAIR_OP, change), REPAIR_OP)
+                self.assert_refused(write_read('B-25', REPAIR_OP, repaired(value)), REPAIR_OP)
+        self.assert_accepted(write_read('B-25', REPAIR_OP, repaired(['event'])), REPAIR_OP, 3)
 
 
 class PassedPlanTests(unittest.TestCase):
