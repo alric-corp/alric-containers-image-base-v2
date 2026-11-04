@@ -1,0 +1,45 @@
+{
+  "command": "plan",
+  "configuration": null,
+  "environment": "DEV",
+  "error": {
+    "detail": "configuration: environments.DEV.owner: unknown key",
+    "kind": "CONFIGURATION",
+    "type": "ConfigurationError"
+  },
+  "execution": null,
+  "exit_code": 2,
+  "gates": null,
+  "op_id": "op-promote-r200-a1",
+  "outcome": "INVALID_INVOCATION",
+  "plan": null,
+  "preflight": null,
+  "provenance": {
+    "arguments": {
+      "command": "plan",
+      "config": "tests/fixtures/config/dev.toml",
+      "environment": "DEV",
+      "mode": null,
+      "op_id": "op-promote-r200-a1",
+      "operation": null,
+      "release": null,
+      "resume": false,
+      "window": null
+    },
+    "caller_arn": null,
+    "config_sha256": "8fcef72af5a293b3c7db725bff5edc335f680f0197ace00c572d3f1fe63afe15",
+    "executor": {
+      "package": "distroless-factory",
+      "revision": null,
+      "version": "0.1.0.dev0"
+    },
+    "finished_at": "2026-10-19T12:00:01.500000Z",
+    "operator": null,
+    "policies": [],
+    "started_at": "2026-10-19T12:00:00.000000Z"
+  },
+  "reconciliation": null,
+  "record": "operation-report",
+  "schema_version": 1,
+  "window": null
+}
