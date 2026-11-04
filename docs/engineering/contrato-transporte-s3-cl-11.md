@@ -6,7 +6,7 @@
 | Estado | **ALINHADO para publicação pelo integrador**, com as correções da revisão adversarial preservadas (§16) e os alinhamentos A, C, E e G incorporados. D8j continua pendente (§12, OD-1); declarar o extra não é aprová-la. Não se declara aqui nova implementação, validação ou execução AWS. A execução hospedada depende de uma janela autorizada (§11) |
 | Base | Referência técnica auditada: `30235dddb4be64682fad9c87d4f8176e09c02db6`, de `v2-00/claude-foundation`; a revisão anterior registrou 634 testes, 0 falhas e 0 skips (632 em `bd0a24d`; REV-01). São contagens históricas, não validação deste alinhamento. Portas, adapters, codecs e casos de uso citados são os dessa referência. A base da CO-06 será o SHA completo que publicar conjuntamente estes contratos, a fronteira por módulo e o extra com três pins (§13.1), informado no brief; uma branch móvel não substitui esse SHA |
 | Regras herdadas | [G2 §8.1](contrato-evidencias-g2.md): item 1 (tipos, exceções e regras do transporte), item 4 (páginas e cursores), item 5 (create-once), item 6 (matriz, relato, defeito que propaga), item 8 (modelo de teste) e item 9 (D8g a D8j). [CL-07 §A](contrato-adapters-s3-cl-07.md): A.1, A.4, A.5 e A.6. [Acordo](acordo-de-trabalho.md): §1, §2, §3, §8 e §11. A fronteira `drivers` e o extra `aws` do integrador (§2.2, §3). Decisões D-A1 a D-A13 e alinhamentos A, C, E e G do integrador (2026-10-23), com pendências do owner no §12 e a role de operação manual conforme decisão posterior do owner. O que este documento não diz vale como lá |
-| Responsáveis | contrato: Claude, historicamente; nesta rodada ausente, coordenação pelo Conductor e integração local pelo Kiro Crew (acordo §1/§13, owner 2026-10-24). Driver S3 e testes offline (CO-06): Kiro, revisado pelo Codex; Terraform: Kiro, revisado pelo Codex (CL-10). Essa atribuição do driver segue a decisão C1 do owner de 2026-10-26, que substitui a anterior (driver implementado pelo Codex e revisado pelo Kiro). Runner hospedado, autoteste e relatório (KI-08); revisão independente do driver no gate da CO-06 (KI-09): Codex. D8j, perfis, trust da conformidade, janela e autorização: owner. A role operator externa já foi provisionada pelo Codex sob autorização do owner e segue a configuração da CL-10. A role de conformidade é separada, conforme CL-10 |
+| Responsáveis | contrato: Claude, historicamente; nesta rodada ausente, coordenação pelo Conductor e integração local pelo Kiro Crew (acordo §1/§13, owner 2026-10-24). Driver S3 e testes offline (CO-06): Kiro, revisado pelo Codex; Terraform: Kiro, revisado pelo Codex (CL-10). Essa atribuição do driver segue a decisão C1 do owner de 2026-10-26, que substitui a anterior (driver implementado pelo Codex e revisado pelo Kiro). Runner hospedado, autoteste e relatório (KI-08); revisão independente do driver no gate da CO-06 (KI-09): Codex. D8j, perfis, trust, janela e autorização: owner. A role única de pipeline (a operator existente) foi provisionada pelo Codex sob autorização do owner e segue a configuração da CL-10; não há role de conformidade separada (emenda de 2026-11-04). |
 | Gate de aceite | um gate único por entrega, na integração (§14): CO-06 (transporte, no mesmo gate da parte Terraform da CO-06, que segue a CL-10) e KI-08 (relatório hospedado); o M1-08 do roadmap fica pronto com o aceite do KI-08. Defeito material bloqueia; observação editorial vai para o backlog do [roadmap](roadmap-v2.md) §8, sem nova rodada |
 | Evidência | pesquisa offline de 2026-10-23 (`research-s3-boto3`, `research-infra`), sondas próprias do rascunho (`draft-cl11`, em especial `probes3`) e a revisão adversarial (`review-cl11`: a suíte em `bd0a24d` e em `30235dd`, a fronteira de `30235dd` com o driver de referência, as sondas do rascunho repetidas sobre `30235dd`, a fronteira em preparação na worktree e as sondas REV-02 a REV-07), todas sem rede para a AWS e sem credenciais; documentação pública e metadados do PyPI conferidos em 2026-10-23 (§15). Marcas: **[V]** verificado, **[P]** provável, **[N]** não verificado |
 
@@ -14,15 +14,15 @@ Consolidação preparada pelo Codex a pedido do owner, a partir dos rascunhos do
 
 ## Resumo normativo do alinhamento
 
-1. A CO-06 entrega o driver e os recursos Terraform da CL-10 em um gate. Não cria a role de operação por IaC: ela é externa/manual, com uma única policy inline de menor privilégio. A role de conformidade permanece separada na fundação.
+1. A CO-06 entrega o driver e os recursos Terraform da CL-10 em um gate. Não cria role IAM por IaC: a **role única de pipeline** é externa/manual, com uma única policy inline de menor privilégio, e não há mais role de conformidade separada (emenda de 2026-11-04, CL-10).
 2. Não há sessão implícita: região e sessão são explícitas. CL-09 e runner também fixam na sessão subjacente as opções STS do provedor interno de `AssumeRole`.
 3. A fronteira é por módulo; a CO-06 não a altera. A concessão `urllib3` da CL-13 ao ECR não amplia o driver S3.
 4. O extra `aws` tem os três pins do §2.2, mas D8j continua pendente de resposta explícita do owner. Declarar metadados não aprova a dependência nem autoriza execução.
 5. `S3CallGuard`/`S3CallScope` são as peças públicas reutilizáveis do §4.1. Configuração de bucket usa outro cliente exclusivo e somente `GetBucketVersioning`/`GetBucketPolicy`; `S3Transport` continua com suas três operações.
 6. Configuração de uma tentativa, guarda, veto e supressão do redirecionador impedem reenvio. O marcador `before-parse` distingue três falhas do analisador SDK de defeitos anteriores; não autoriza retry.
 7. `ClientError` ilegível da operação é `TransportDefect`; erro de outra operação propaga. `StorageError` e `ResponseLost` continuam em `adapters/s3_receipts.py` (CL-13 I-4); `s3_states.py` e os drivers os importam de lá, sem duplicar.
-8. A CL-10 é a autoridade IAM: operador lê `v2/*` de DEV/HOM, mas escreve somente os três prefixos DEV do §9.5. Não recebe exclusão nem escrita HOM.
-9. A operator externa `itau-github-repo-factory-distroless-v2` usa OIDC do repositório V2, com IDs exatos e `refs/heads/*` (CL-10). A conformidade mantém trust IAM separada. Este alinhamento não demonstra conformidade hospedada nem autoriza janela; a exceção já executada de preparo IAM pelo Codex não libera outros agentes ou etapas.
+8. A CL-10 é a autoridade IAM: a role única lê `v2/*` de DEV/HOM, mas escreve na produção somente os três prefixos DEV do §9.5. Não recebe exclusão na classe de produção nem escrita HOM; a exclusão existe só nos recursos de teste (CL-10 §4.8, PR-8).
+9. A role única `itau-github-repo-factory-distroless-v2` usa OIDC do repositório V2, com IDs exatos e `refs/heads/*` (CL-10 §4.6); a trust **não distingue workflow**. As conformidades hospedadas rodam como jobs de `workflow_dispatch`, um workflow por conformidade, que assumem essa mesma role por web identity (decisão do owner de 2026-11-04). Este alinhamento não demonstra conformidade hospedada nem autoriza janela; a exceção já executada de preparo IAM pelo Codex não libera outros agentes ou etapas.
 
 Objetivo: o primeiro transporte concreto dos dois adapters S3 já integrados. `S3TerminalReceipts` (CL-06) e `S3UnitStates` (CO-03) continuam iguais, e passam a falar com o S3 da V2 por um driver boto3 que faz exatamente uma requisição HTTP por chamada. A segunda metade do contrato é a suíte hospedada que prova, no bucket de conformidade da V2, o que o modelo offline só supõe (roadmap M1-08 e M3-05, etapa AWS-1).
 
@@ -32,10 +32,10 @@ Objetivo: o primeiro transporte concreto dos dois adapters S3 já integrados. `S
 
 | Fora desta CL | Onde fica |
 | --- | --- |
-| Terraform da fundação DEV (buckets, políticas de recursos, role de conformidade e ECR); especificação da role de operação externa/manual com uma policy inline; read-back da fundação e do IAM efetivo | CL-10 (CO-06 Terraform sem role de operação; role externa já preparada sob autorização do owner; KI-09 confere) |
+| Terraform da fundação DEV (buckets, políticas de recursos e ECR); especificação da role única externa/manual com uma policy inline; read-back da fundação e do IAM efetivo | CL-10 (CO-06 Terraform sem role IAM; role externa já preparada sob autorização do owner; KI-09 confere) |
 | Composição das portas, arquivo de configuração, escolha de bucket e prefixo por ambiente, gates globais (conta, região do bucket, versionamento, política), CLI de operação | CL-09 (CO-07); roadmap M1-09, M2-09 e M3-10 |
 | Os outros drivers de D-A10: leitor de políticas e relógio do sistema | CL-08 (CO-05), na mesma capacidade `drivers`, com as concessões de módulo dela; as regras 1 a 3 do §3 valem só para o driver S3 |
-| Trust e permissões das roles, perfis dos agentes, prova da trust | CL-10; o §9.5 e o §11 desta CL só repetem o que o KI-08 usa, e a CL-10 prevalece |
+| Trust e permissões da role, perfis, prova da trust | CL-10; o §9.5 e o §11 desta CL só repetem o que o KI-08 usa, e a CL-10 prevalece |
 | Leituras de configuração da AWS para os gates globais (STS, `GetBucketVersioning`, `GetBucketPolicy`, região do bucket) | CL-09 (M2-09): o `S3Transport` só aceita três operações (§7) e não serve para isso |
 | ECR | CL-13 e KI-07 |
 | `ReleaseRecords` nativo da V2 | CL-12 |
@@ -489,7 +489,7 @@ PYTHONPATH=<worktree> <worktree>/.venv/bin/python -P -m hosted.s3_conformance pl
 
 # execução: só dentro da janela autorizada (§11)
 PYTHONPATH=<worktree> <worktree>/.venv/bin/python -P -m hosted.s3_conformance run \
-  --profile distroless-v2-dev-conformance-kiro \
+  --profile distroless-v2-pipeline \
   --account 712107929769 \
   --region us-east-1 \
   --session-name kiro-ki08 \
@@ -508,10 +508,10 @@ Opções: `--only H-01,H-02,...` (subconjunto); `--keep-objects` (pula a limpeza
 
 Validação antes de qualquer chamada AWS (saída 2, uso inválido):
 
-- `--profile` obrigatório, não vazio e diferente de `default`: o perfil que o owner criou para o Kiro (`distroless-v2-dev-conformance-kiro`, nome da CL-10 §5.3; o owner pode escolher outro);
+- `--profile` obrigatório, não vazio e diferente de `default`: o perfil nomeado do job que carrega a web identity da role única (CL-09 §4.4; CL-10 §5.3, ilustrativo). Nenhum perfil `source_profile` com IAM local;
 - nenhuma variável de ambiente `AWS_ENDPOINT_URL` ou `AWS_ENDPOINT_URL_*`, `AWS_USE_FIPS_ENDPOINT` ou `AWS_USE_DUALSTACK_ENDPOINT` definida: o runner as recusa, em vez de confiar que cada cliente as ignora (REV-04);
 - `--account` igual a `712107929769` e `--region` igual a `us-east-1`: o runner só conhece o par DEV (D-A2);
-- `--session-name` repete o `role_session_name` desse perfil e casa `^kiro-ki08(?:-[a-z0-9]+)*$` (agente e tarefa, D-A7), dentro do padrão `kiro-*` que a trust da role de conformidade exige (CL-10 §4.6);
+- `--session-name` repete o nome de sessão do perfil e casa `^kiro-ki08(?:-[a-z0-9]+)*$` (agente e tarefa, D-A7). É convenção de rastreio do runner: a trust da role única não impõe nome de sessão (CL-10 §4.6, T-R5). Se o nome passa a ter outro prefixo quando o job não for do Kiro, é decisão da tarefa do runner (KI-08), sem redesenho aqui;
 - `--window` casa `^[a-z0-9][a-z0-9-]{2,38}[a-z0-9]$`, e `--confirm-window` repete o mesmo valor: é o opt-in explícito;
 - `--base-prefix` igual a `runs/<window>/`;
 - `--bucket` e `--unversioned-bucket` iguais aos nomes de D-A4; qualquer outro, em especial o bucket de registros e o de estado do Terraform, é recusado;
@@ -521,15 +521,15 @@ Validação antes de qualquer chamada AWS (saída 2, uso inválido):
 
 ### 9.3 Preflight (GO ou NO_GO, saída 3)
 
-Antes de qualquer escrita, nesta ordem, sem repetição. Na primeira janela, a prova da trust da CL-10 §5.5 vem antes do runner (§11.1, etapa 10).
+Antes de qualquer escrita, nesta ordem, sem repetição. A prova T-3 da CL-10 §5.5 (recusa de IAM local) é do owner, fora do runner (§11.1, etapa 10).
 
 1. O runner segue a sequência completa da CL-09 §4.4: cria primeiro `botocore.session.Session()`, fixa nela região `us-east-1`, STS regional, endpoints configurados ignorados, FIPS/dual-stack desligados, uma tentativa e o default `Config` de 10 s/30 s, e só depois cria `boto3.session.Session(botocore_session=<essa sessão>, profile_name=<perfil>)`. Tudo ocorre antes de criar qualquer cliente ou resolver credenciais, para alcançar também a `AssumeRole` interna. O perfil explícito remove as credenciais do ambiente da cadeia (P-18); nenhuma configuração externa é editada. A conferência observa endpoint e configuração efetivos, conforme a nuance de `meta.config` descrita na CL-09 §4.4 (V-20).
-2. `sts.get_caller_identity()`, com um cliente STS da mesma sessão criado com `Config(region_name='us-east-1', retries={'mode': 'standard', 'total_max_attempts': 1}, connect_timeout=10, read_timeout=30, ignore_configured_endpoint_urls=True, use_fips_endpoint=False, use_dualstack_endpoint=False)`, e só depois de conferir `sts.meta.endpoint_url == 'https://sts.us-east-1.amazonaws.com'`. Sem isso, `AWS_ENDPOINT_URL_STS` ou `AWS_ENDPOINT_URL` mandariam a conferência de identidade para outro endpoint, e `AWS_USE_FIPS_ENDPOINT` mudaria o host (REV-04). `Account` precisa ser `712107929769` e `Arn`, exatamente `arn:aws:sts::712107929769:assumed-role/distroless-v2-dev-conformance/<session-name>` (IAM-06). Senão, NO_GO sem nenhuma chamada ao S3.
+2. `sts.get_caller_identity()`, com um cliente STS da mesma sessão criado com `Config(region_name='us-east-1', retries={'mode': 'standard', 'total_max_attempts': 1}, connect_timeout=10, read_timeout=30, ignore_configured_endpoint_urls=True, use_fips_endpoint=False, use_dualstack_endpoint=False)`, e só depois de conferir `sts.meta.endpoint_url == 'https://sts.us-east-1.amazonaws.com'`. Sem isso, `AWS_ENDPOINT_URL_STS` ou `AWS_ENDPOINT_URL` mandariam a conferência de identidade para outro endpoint, e `AWS_USE_FIPS_ENDPOINT` mudaria o host (REV-04). `Account` precisa ser `712107929769` e `Arn`, exatamente `arn:aws:sts::712107929769:assumed-role/itau-github-repo-factory-distroless-v2/<session-name>` (IAM-06). Senão, NO_GO sem nenhuma chamada ao S3.
 3. Um cliente **observador**, `new_s3_client(session, 'us-east-1')`, sem driver, para as operações que o driver não oferece, usado só depois de conferir `observer.meta.endpoint_url == 'https://s3.us-east-1.amazonaws.com'` (alinhamento C); senão, NO_GO sem chamada ao S3. O observador não tem a garantia de um envio, nunca sustenta uma hipótese sobre o driver, só toca `runs/<janela>/`, fora das leituras de bucket, e manda `ExpectedBucketOwner='712107929769'` em toda chamada: `HeadBucket`, `GetBucketVersioning`, `GetBucketPolicy`, `ListObjectVersions`, `DeleteObject`, `PutObject` e `GetObject` aceitam o parâmetro (REV-04).
 4. `head_bucket(Bucket, ExpectedBucketOwner='712107929769')` nos dois buckets: 200, com `x-amz-bucket-region: us-east-1` (S3-11).
 5. `get_bucket_versioning` nos dois buckets: `Status` igual a `Enabled` no versionado; nenhum `Status` no não versionado, que nunca pode ser ligado (SRV-03).
 6. `list_object_versions(Prefix='runs/<janela>/', MaxKeys=1)` nos dois buckets: nada listado. Uma janela reaproveitada é NO_GO; os marcadores criados pelo ciclo de vida não podem se misturar a outra execução (SRV-10).
-7. `get_bucket_policy` dos dois buckets, se a role tiver permissão: o SHA-256 do texto vai para o relatório. É registro, não bloqueia.
+7. `get_bucket_policy` dos dois buckets (`s3:GetBucketPolicy` é uma leitura; a proibição da CL-10 é de **escrita** de configuração de bucket): o SHA-256 do texto vai para o relatório. É registro, não bloqueia.
 8. O relógio do sistema, no preflight, marca pelo menos 15 minutos depois de `--foundation-applied-at`; senão, NO_GO. Depois de ligar o versionamento, a AWS recomenda esperar 15 minutos antes de escrever, e um GET pode responder 404 `NoSuchKey` nesse intervalo (SRV-01, S3-06).
 
 ### 9.4 O que escreve e onde
@@ -544,13 +544,13 @@ Antes de qualquer escrita, nesta ordem, sem repetição. Na primeira janela, a p
 
 ### 9.5 Permissões que o KI-08 exige (a CL-10 é a fonte)
 
-A CL-10 é a autoridade única para ações, recursos e trust, inclusive a separação entre operador externo/manual e conformidade Terraform. Divergência desta lista é achado antes da janela, não autorização de ampliar IAM pela CL-11. As seções da CL-10 citadas aqui (§4.6 trust, §4.8 e §4.9 permissões, §5.3 perfis, §5.5 prova da trust) seguem a redação paralela de 2026-10-23; se a numeração mudar, vale o conteúdo.
+A CL-10 é a autoridade única para ações, recursos e trust, inclusive as classes de produção, de teste S3 e de teste ECR da role única. Divergência desta lista é achado antes da janela, não autorização de ampliar IAM pela CL-11. As seções da CL-10 citadas aqui (§4.6 trust, §4.7 a §4.9 permissões, §5.3 perfis, §4.10 read-back) seguem a redação de 2026-11-04; se a numeração mudar, vale o conteúdo.
 
 | Role | Recurso | Ações |
 | --- | --- | --- |
-| `distroless-v2-dev-conformance` | os dois buckets de conformidade (ARN do bucket) | `s3:ListBucket` (sem condição de prefixo), `s3:ListBucketVersions`, `s3:GetBucketVersioning`; `s3:GetBucketPolicy` opcional |
-| `distroless-v2-dev-conformance` | `<bucket>/runs/*` | `s3:PutObject`, `s3:GetObject`, `s3:GetObjectVersion`, `s3:DeleteObject`, `s3:DeleteObjectVersion` |
-| `distroless-v2-dev-conformance` | qualquer outro recurso S3, inclusive objetos dos buckets de conformidade fora de `runs/` e o bucket de registros | nenhuma (o H-11 depende disso); permissões ECR da CL-10 §4.8 pertencem ao KI-10, fora do KI-08; sem condição `aws:RequestedRegion` (CL-10 §4.8), e por isso o H-16 espera o erro de região do S3, não um 403 |
+| `itau-github-repo-factory-distroless-v2` (classe de teste S3, CL-10 §4.8) | os dois buckets de conformidade (ARN do bucket) | `s3:ListBucket` (sem condição de prefixo), `s3:ListBucketVersions`, `s3:GetBucketVersioning`; `s3:GetBucketPolicy` opcional |
+| `itau-github-repo-factory-distroless-v2` (classe de teste S3) | `<bucket>/runs/*` | `s3:PutObject`, `s3:GetObject`, `s3:GetObjectVersion`, `s3:DeleteObject`, `s3:DeleteObjectVersion` |
+| `itau-github-repo-factory-distroless-v2` (classe de teste S3) | qualquer outro recurso S3 fora das classes de produção e de teste, inclusive objetos dos buckets de conformidade fora de `runs/` e o bucket de registros | nenhuma (o H-11 depende disso); permissões ECR da CL-10 §4.8 pertencem ao KI-10, fora do KI-08; sem condição `aws:RequestedRegion` (CL-10 §4.8), e por isso o H-16 espera o erro de região do S3, não um 403 |
 | `itau-github-repo-factory-distroless-v2` (fora do KI-08; requisito da CL-10 e da CL-09) | bucket de registros | `s3:ListBucket` sem condição de prefixo, para que a chave ausente responda 404 e não 403 (GET-04, S3-03); `s3:ListBucketVersions`; `s3:GetObject` e `s3:GetObjectVersion` em `v2/*`, os dois ambientes, porque a admissão do `ExecutePromotion` lê as chaves de DEV e de HOM (`usecases.py:402-405`) e, no DEV, um bucket só serve os dois prefixos; `s3:PutObject` somente em `v2/DEV/receipts/*`, `v2/DEV/evidence/*` e `v2/DEV/state/*`; `s3:GetBucketVersioning` e `s3:GetBucketPolicy` no bucket para os gates. A role é externa/manual, com uma única policy inline; a CO-06 não a cria por Terraform. A matriz definitiva é CL-10 §4.9; esta linha não autoriza PUT em HOM |
 
 ### 9.6 Cenários mínimos
@@ -577,7 +577,7 @@ A CL-10 é a autoridade única para ações, recursos e trust, inclusive a separ
 | H-16 | região errada: um driver em us-east-2 (cliente de `new_s3_client(session, 'us-east-2')`) lê uma chave sob `runs/<janela>/` | exatamente um envio e `StorageError` com 301 `PermanentRedirect` [P] ou 400 `AuthorizationHeaderMalformed` [P]. A CL-10 não restringe `aws:RequestedRegion` (§9.5): um 403 é `FAIL`, achado para a CL-10. Um `TransportDefect` de segundo envio é `FAIL`, achado para a CO-06 | RTY-06, RTY-11, D-A9 |
 | H-17 | **Opcional, só com autorização explícita (OD-4).** Uma leitura assinada por HTTP em claro | 403 pelo Deny de TLS. Sem autorização, `NAO_EXECUTADO`, e o Deny fica provado só pela leitura da política (KI-09) | SRV-06 |
 
-Fica para uma janela posterior, fora do KI-08: **H-L1**, o Deny de exclusão em `v2/*` no bucket de registros, por um `DeleteObject` numa chave só de sonda (`v2/DEV/state/__deny-probe__.json`), que deve voltar 403. Nenhuma role da V2 tem `s3:DeleteObject` nesse bucket (CL-10 §4.7 e §4.9), então um 403 do operador não distingue o Deny da política da simples falta de permissão; e a trust OIDC da operator não concede autorização local à identidade base do Kiro. Por isso a sonda é do owner, com o próprio perfil e permissão de exclusão previamente conferida. Só um 403 atribuível ao Deny específico da política do bucket comprova esse efeito; se outras restrições impedirem distinguir a origem da recusa, registrar `NOT_PROVEN`, sem afirmar prova do Deny por um 403 isolado. O Kiro confere por leitura que nada mudou. Se o Deny faltar, a sonda cria um marcador no bucket de registros; por isso exige autorização própria (OD-7).
+Fica para uma janela posterior, fora do KI-08: **H-L1**, o Deny de exclusão em `v2/*` no bucket de registros, por um `DeleteObject` numa chave só de sonda (`v2/DEV/state/__deny-probe__.json`), que deve voltar 403. A role única não tem `s3:DeleteObject` nesse bucket (CL-10 §4.7 e §4.9), então um 403 dela não distingue o Deny da política da simples falta de permissão. Por isso a sonda é do owner, com o próprio perfil e permissão de exclusão previamente conferida. Só um 403 atribuível ao Deny específico da política do bucket comprova esse efeito; se outras restrições impedirem distinguir a origem da recusa, registrar `NOT_PROVEN`, sem afirmar prova do Deny por um 403 isolado. O Kiro confere por leitura que nada mudou. Se o Deny faltar, a sonda cria um marcador no bucket de registros; por isso exige autorização própria (OD-7).
 
 ### 9.7 Classificação das hipóteses
 
@@ -656,21 +656,21 @@ Cada linha de `unverified[]` tem `id`, `item`, `reason`, `offline_coverage`, `ad
 | 6. Revisão independente do runner pelo Codex e integração no SHA usado na janela pelo Kiro Crew | Codex (revisão) e Kiro Crew (integração) | nenhuma | nenhuma | runner implementado pelo Kiro |
 | 7. Apply da fundação (CL-10) | owner | o próprio perfil nomeado | escrita | decisão do owner na CL-10 |
 | 8. Read-back pós-apply (KI-09) | Kiro coleta; Codex confere os recursos Terraform independentemente | perfil de leitura indicado pelo owner para coleta | leitura | janela de leitura da CL-10; sem autoaprovação da infraestrutura |
-| 9. Perfil do Kiro para a role de conformidade | owner | — | nenhuma | o owner cria o perfil (o acordo §11 proíbe aos agentes alterar `~/.aws/`) |
-| 10. Prova da trust (CL-10 §5.5), só na primeira janela e antes do runner | Kiro | T-1: o perfil `distroless-v2-dev-conformance-kiro`; T-2 a T-4: o perfil base do Kiro, só para as tentativas de `AssumeRole` que devem ser recusadas | STS: `GetCallerIdentity` e `AssumeRole` recusado | o texto do §11.2, item 2 |
-| 11. Janela do KI-08: `plan` e depois `run` | Kiro | perfil que assume `distroless-v2-dev-conformance` com a sessão `kiro-ki08` | escritas e leituras do §9.4 | o texto do §11.2, assinado para a janela |
+| 9. Workflow `workflow_dispatch` da conformidade S3 (um workflow por conformidade) | Kiro propõe; owner integra | nenhuma | nenhuma | decisão do owner de 2026-11-04; sem redesenho do runner |
+| 10. Prova de trust | — | sem objeto: a trust é lida pelo owner no read-back da CL-10 §4.10; T-3 é do owner (CL-10 §5.5) | nenhuma | — |
+| 11. Janela do KI-08: `plan` e depois `run` | job do workflow da conformidade, disparado por `workflow_dispatch` | web identity da role única `itau-github-repo-factory-distroless-v2`, sessão de rastreio do runner | escritas e leituras do §9.4 | o texto do §11.2, assinado para a janela |
 | 12. Relatório, resumo saneado e aceite (§14.2) | Kiro, Codex nesta rodada e owner | nenhuma | nenhuma | — |
 
-A disponibilidade de credenciais administrativas locais comunicada pelo owner não substitui os principais explícitos da trust, a identidade do runner nem a autorização delimitada. A role de operação externa/manual com uma policy inline não é a role de conformidade desta janela.
+A disponibilidade de credenciais administrativas locais comunicada pelo owner não substitui os principais explícitos da trust, a identidade do runner nem a autorização delimitada. A role única é a mesma da operação; não existe role de conformidade separada.
 
 O acordo §1 habilita o Kiro a implementar componentes; essa atribuição não concede escrita AWS. As etapas 10 e 11 são a exceção que o acordo §11 (fase AWS) admite, e só com o texto do §11.2 assinado para a janela: quem executa, com qual identidade, sobre quais recursos e quais escritas.
 
-Modelo do perfil, criado pelo owner, fora do repositório (o mesmo da CL-10 §5.3: um perfil por role e frente; a sessão identifica a tarefa):
+Modelo do perfil do job, sem credencial de longa duração, que lê o token OIDC do GitHub (ilustrativo; CL-10 §5.3 não cria perfil local de agente para a role única). Não há `source_profile` nem principal IAM local:
 
 ```ini
-[profile distroless-v2-dev-conformance-kiro]
-role_arn = arn:aws:iam::712107929769:role/distroless-v2-dev-conformance
-source_profile = <perfil base do principal listado em trusted_principal_arns.conformance>
+[profile distroless-v2-pipeline]
+role_arn = arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2
+web_identity_token_file = <arquivo do token OIDC do job>
 role_session_name = kiro-ki08
 duration_seconds = 3600
 region = us-east-1
@@ -683,7 +683,7 @@ region = us-east-1
 > Eu, owner, autorizo a janela `<janela>` em `<AAAA-MM-DD>`, das `<HH:MM>` às `<HH:MM>` UTC (no máximo 2 horas), nas condições abaixo e só nelas.
 >
 > 1. **Executor:** Kiro, um único processo de `python -P -m hosted.s3_conformance run`, no SHA completo `<sha>` integrado pelo integrador vigente e registrado no quadro (nesta rodada, pelo Kiro Crew, acordo §13), com a worktree limpa e `--foundation-applied-at <AAAA-MM-DDTHH:MM:SSZ>`, o fim do apply que ligou o versionamento dos buckets de conformidade.
-> 2. **Identidade:** o perfil `<perfil>` (proposto: `distroless-v2-dev-conformance-kiro`), que assume `arn:aws:iam::712107929769:role/distroless-v2-dev-conformance` com a sessão `kiro-ki08`. O preflight confere o endpoint `https://sts.us-east-1.amazonaws.com`, a conta `712107929769` e o ARN `arn:aws:sts::712107929769:assumed-role/distroless-v2-dev-conformance/kiro-ki08` antes de qualquer chamada ao S3. `[Primeira janela:]` antes do runner, a prova da trust da CL-10 §5.5, exatamente os casos T-1 a T-4 de lá; o perfil base do Kiro serve só às tentativas de `AssumeRole` que devem ser recusadas (T-2 a T-4), e nenhuma outra chamada é feita com ele. Nenhum outro perfil; nenhuma credencial do owner.
+> 2. **Identidade:** o job do workflow `workflow_dispatch` da conformidade, que assume `arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2` por web identity, com a sessão `<nome de sessão>`. O preflight confere o endpoint `https://sts.us-east-1.amazonaws.com`, a conta `712107929769` e o ARN `arn:aws:sts::712107929769:assumed-role/itau-github-repo-factory-distroless-v2/<nome de sessão>` antes de qualquer chamada ao S3. Nenhum outro perfil; nenhuma credencial do owner.
 > 3. **Recursos:** só os buckets `712107929769-distroless-v2-conformance-dev` e `712107929769-distroless-v2-conformance-unversioned-dev`, região us-east-1, sob o prefixo `runs/<janela>/`.
 > 4. **Escritas:** `PutObject` com e sem condição, `DeleteObject` e `DeleteObject` com `versionId`, todas sob `runs/<janela>/`, inclusive a escrita sem condição que a CL-11 §9.6 espera recusada pela política (H-06).
 > 5. **Leituras:** `GetCallerIdentity`; `HeadBucket`, `GetBucketVersioning` e `GetBucketPolicy` dos dois buckets; `ListObjectVersions` e `GetObject` sob o prefixo; no H-11, um `GetObject` fora de `runs/`, que deve ser recusado, e um `ListObjectVersions` fora de `runs/`, que a CL-10 permite e lista o que houver, normalmente nada; as leituras que devem ser recusadas com dono esperado errado (H-13) e em us-east-2 (H-16).
@@ -698,7 +698,7 @@ region = us-east-1
 | # | Decisão | Recomendação | Bloqueia |
 | --- | --- | --- | --- |
 | OD-1 | D8j: adoção de boto3 como extra opcional `aws`, com os três pins do §2.2; núcleo sem dependência | aprovar. Alternativa recusada: faixa `>=1.36.0,<2` (§2.2). Declarar o extra não aprova a D8j; se recusada, o integrador retira o extra | CO-06, transporte |
-| OD-2 | Quem roda a suíte hospedada e quando | Kiro, sozinho, com o perfil da role de conformidade e a sessão `kiro-ki08`; depois do read-back PASS do KI-09 e pelo menos 15 minutos depois do apply; na primeira janela, depois da prova da trust da CL-10 §5.5; no máximo 2 horas; um único processo | M3-05 |
+| OD-2 | Quem roda a suíte hospedada e quando | Kiro, sozinho, por job `workflow_dispatch` com a role única; depois do read-back PASS do KI-09 e pelo menos 15 minutos depois do apply; no máximo 2 horas; um único processo | M3-05 |
 | OD-3 | Texto exato da autorização | o texto do §11.2, assinado por janela | M3-05 |
 | OD-4 | Sonda de TLS por HTTP em claro (H-17) | não autorizar: o pedido assinado e o token de sessão trafegariam sem TLS; o Deny fica provado pela leitura da política no KI-09 | — |
 | OD-5 | Limpeza dos objetos da janela | limpar ao fim; `--keep-objects` só a pedido do owner | — |
@@ -763,11 +763,11 @@ O `report.json`, o `report.md` e tudo o que fica em `_out/` nunca entram em comm
 ### 14.2 KI-08, conformidade hospedada
 
 1. Runner e autoteste integrados e revisados pelo integrador antes da janela; o relatório registra exatamente esse SHA, com a worktree limpa.
-2. Preflight GO registrado: endpoint STS, identidade, região, versionamento, prefixo da janela vazio; na primeira janela, a prova da trust da CL-10 §5.5 registrada antes dele.
+2. Preflight GO registrado: endpoint STS, identidade, região, versionamento, prefixo da janela vazio; a trust é conferida pelo owner no read-back da CL-10 §4.10, fora do runner.
 3. H-01 a H-16 com resultado. É **material** um `FAIL` em H-01, H-02, H-03, H-06, H-07, H-12, H-14 ou H-16: devolve o achado ao responsável, a CO-06 para o driver e a CL-10 para política e IAM. Um `FAIL` em H-04, H-05, H-10, H-11 ou H-13 também é material quando contradiz a G2 §8.1 ou a CL-07 §A. Em H-08, H-09, H-10 (a) e (c) e H-15, o resultado `OBSERVADO` registra o fato e não bloqueia; o integrador corrige a CL-07 A.4 se o H-08 der `'404'`. Um `INCONCLUSIVO` ou `NAO_EXECUTADO` em H-01 a H-16 (saída 5) não é aceite: o cenário volta numa janela nova, com autorização própria.
 4. Cada hipótese do §9.7 classificada; nenhuma declarada coberta sem observação.
 5. Limpeza `PASS`, ou pulada por decisão do owner, e nenhum objeto fora de `runs/<janela>/`; sanitização conferida.
-6. Nenhuma chamada AWS fora da janela, do runner, da prova da trust (§11.2, item 2) e dos recursos do §9.4: o relatório lista cada chamada.
+6. Nenhuma chamada AWS fora da janela, do runner e dos recursos do §9.4: o relatório lista cada chamada.
 7. Resumo saneado no repositório (§13.3) com o SHA-256 do `report.json`.
 
 ## 15. Fontes e estado de verificação
@@ -855,8 +855,8 @@ Achados materiais corrigidos neste texto. Cada um traz a evidência no §15.
 | R-04 | Contagem fixa de 632, que é a de `bd0a24d`; `30235dd` tem 634, e a forma por módulo acrescenta testes (REV-01, REV-07) | §8.4 e §14.1, item 8: todos os testes do SHA de publicação |
 | R-05 | O preflight de identidade usava um cliente STS sem configuração fixa: `AWS_ENDPOINT_URL_STS` ou `AWS_ENDPOINT_URL` desviariam a conferência (REV-04) | §9.2 recusa as variáveis; §9.3 fixa o `Config` do STS e confere o endpoint (C11-21) |
 | R-06 | O observador do runner, que apaga versões, não mandava `ExpectedBucketOwner` | §9.3, §9.8 e §9.10; C11-16 |
-| R-07 | Perfil do Kiro: `distroless-v2-dev-conformance-kiro-ki08` aqui e `distroless-v2-dev-conformance-kiro` na CL-10 §5.3, cada uma dizendo ser "o mesmo" da outra | o nome da CL-10 |
-| R-08 | A CL-10 §5.5 faz a prova da trust na primeira janela do KI-08, com o perfil base do Kiro, mas a autorização daqui proibia outro perfil e qualquer chamada fora do runner | §11.1, etapa 10; §11.2, itens 2 e 6; §14.2 |
+| R-07 | Perfil do Kiro (histórico, superado em 2026-11-04: não há mais perfil local do Kiro nem role de conformidade): `distroless-v2-dev-conformance-kiro-ki08` aqui e `distroless-v2-dev-conformance-kiro` na CL-10 §5.3, cada uma dizendo ser "o mesmo" da outra | o nome da CL-10 |
+| R-08 | (histórico, superado em 2026-11-04: a prova de trust do Kiro deixou de existir) A CL-10 §5.5 faz a prova da trust na primeira janela do KI-08, com o perfil base do Kiro, mas a autorização daqui proibia outro perfil e qualquer chamada fora do runner | §11.1, etapa 10; §11.2, itens 2 e 6; §14.2 |
 | R-09 | 409 `ConditionalRequestConflict` marcado "não aplicada [V]"; a AWS só manda repetir | §6.2: a instrução é [V], a não aplicação é [P] |
 | R-10 | O §9.5 dava ao operador `s3:PutObject` em todo `v2/*`; a CL-10 limita aos três espaços gravados | §9.5 |
 | R-11 | O H-16 aceitava 403 como esperado, mas a CL-10 não tem condição de região | §9.5 e §9.6: 403 é `FAIL` para a CL-10 |
