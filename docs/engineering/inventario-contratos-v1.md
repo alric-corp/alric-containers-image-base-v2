@@ -264,3 +264,33 @@ Os controles que ele reutilizava são classificados separadamente. Diretriz do o
 | **T7** | **Acoplamento policy ↔ workflows.** Crons e retenções precisam bater 1:1 com `health.json` | §5, §9 | Reproduzir o lint ou substituir por desenho declarado |
 | **T8** | **Identidade de execução.** Nenhuma role AWS confia no repo V2 | §11 | Leitura em modo sombra via perfil nomeado local **ou** nova trust (ação IAM externa) |
 | **T9** | **Piso de Python.** CI 3.12; `CONTRIBUTING` 3.9+ (quebrado) | §15 | V2 nasce em 3.12 |
+
+---
+
+## Lacunas de cobertura apontadas pelo levantamento de 2026-10-31
+
+Este inventário foi escrito contra o `develop` da V1 em `8f21ca4` (ver cabeçalho). O
+levantamento de 2026-10-31, que leu a V1 em `87e59b4` (PR #152, posterior a `8f21ca4`),
+produziu três resumos de inventário e registrou, em cada um, as capabilities da V1 que
+este documento ainda não cobre. A contagem por resumo é:
+
+| Resumo | Áreas | Lacunas de cobertura | SHA-256 do resumo |
+| --- | --- | ---: | --- |
+| Grupo A — build, catálogo/identidade/release units, SBOM/assinatura/proveniência | 1, 2, 3 | 17 | `01fad1b97fadc71e48de88893a5796431f6e4472252a15d6781861fa970279cf` |
+| Grupo B — vulnerabilidades, lifecycle, operação | 4, 5, 9 | 16 | `3fc41fc56168b440f26a1893d2e9d467866a9da99f33d2ea7e22432b71d9440d` |
+| Grupo C — infra, CI/CD, testes, consumidores, multiagente, SBOM analytics | 6, 7, 8, 10, 11 | 14 | `1ca08d2c901ee0a2246dd1403a26bf927049d30ef630863bf446e51b779d54de` |
+
+As lacunas detalhadas estão nos resumos (seção "Lacunas de cobertura" de cada um) e nos
+JSON companheiros do levantamento. Em resumo, elas incluem: a diferença trazida pelo
+PR #152 (remoção do portal Docusaurus; o doc ainda o lista); a cadeia de bootstrap de CAs;
+pins e governança de atualização (apko/melange/skopeo e demais ações); a semântica do gate
+de vulnerabilidades (Trivy fixed-only, sem VEX/allowlist) e do relatório informativo de CVEs
+sem correção; o estado real de `promote-hom.json` (`enabled: true`) contra docs que ainda
+dizem `false`; a estrutura de testes e as contagens; os gates de infra fora do CI
+obrigatório; e as decisões do owner de 2026-10-02 ainda não implementadas.
+
+Esta nota apenas **registra a existência** dessas lacunas como insumo. Ela não reclassifica
+nenhuma linha das tabelas acima (as colunas **Proposta** e **Decisão** ficam como estão),
+não cria nova proposta e não converte nenhuma lacuna em decisão: a classificação P/C/A/D de
+cada item, quando couber, é trabalho próprio, com o registro do owner. O levantamento é
+referência de pesquisa; nenhuma implementação da V1 é adotada pela V2 por conta desta nota.

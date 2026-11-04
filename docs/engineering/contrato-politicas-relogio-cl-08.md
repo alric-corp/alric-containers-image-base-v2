@@ -3,7 +3,7 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-10-23 |
-| Estado | CONSOLIDADO OFFLINE para publicação pelo integrador; revisão adversarial e decisões A–G pertinentes incorporadas. CO-05 não iniciada; D5/Python/soak e demais confirmações continuam no §14 |
+| Estado | CONSOLIDADO OFFLINE para publicação pelo integrador; revisão adversarial e decisões A–G pertinentes incorporadas. CO-05 não iniciada. D5, a unidade Python e o soak DEV foram confirmados pelo owner em 2026-10-26 (opção A, #12 §10): só a V2 como produtor aceito, `python3-14` e soak 0; as demais confirmações do §14 continuam pendentes |
 | Base | v2-00/claude-foundation no commit que publica este contrato (filho de 30235dd). Esse commit acrescenta a `30235dd` a regra de fronteira por módulo (§2.2), o extra `aws` com `urllib3`, as docstrings da CL-13 em `ports.py`, os quatro arquivos `policies/**` (§5.4, §6.4, §7.5) e a correção do acordo; a árvore técnica revisada de `885841d` tem 636 testes, 0 skips, em 3.12 e 3.15 (F22); isso não antecipa o resultado de uma futura integração. Código e testes foram lidos em `bd0a24d` (632 testes, F09) e são iguais nessa base, salvo `ports.py`, `tests/architecture/test_boundaries.py` e `pyproject.toml`, citados nela, e os dois `__init__.py` de `drivers`, novos; documentos lidos em `0f433f3`, iguais em `30235dd` |
 | Regras herdadas | D-A1, D-A2, D-A3, D-A4, D-A9, D-A10, D-A11, D-A12 e D-A13 (propostas do integrador de 2026-10-23, sujeitas a veto do owner); acordo §2 (escritor único), §8 (regras técnicas) e §11 (limites vigentes); a regra de fronteira por módulo que o integrador publicou em `tests/architecture/test_boundaries.py` (decisão A; §2.2), nunca redefinida; o rigor da leitura estrita do G2 §8.1 item 2, **sem** a forma canônica dos registros (§1.2) |
 | Tarefa | CO-05 (Kiro, com revisão do Codex; decisão C1 do owner de 2026-10-26), roadmap M1-04, M1-05 e M3-08; é o item 1 do AWS-2 (roadmap §5); na fila única, depois da CO-06 e antes da CO-07 (decisão E; §2.2) |
@@ -34,7 +34,7 @@ As marcas `F01` a `F22` remetem à §16, que dá a fonte e o estado de verifica�
 
 **Arquivos.** Só os dez arquivos novos do §12.1. `policies/**`, `tests/architecture/**`, `pyproject.toml`, `ports.py` e os `__init__.py` são do integrador, já publicados, e a CO-05 não os altera (§12.2, §12.3).
 
-**Dependências.** Fila CO-06 → CO-05 → CO-07 → CO-08 (decisão E; implementação pelo Kiro e revisão pelo Codex desde a decisão C1 do owner de 2026-10-26, sem alterar a ordem): a CO-05 parte do SHA do integrador que integra a CO-06 e contém esta publicação, com a confirmação do D5 registrada (roadmap §7). O owner ainda confirma a unidade Python e o soak DEV (§14).
+**Dependências.** Fila CO-06 → CO-05 → CO-07 → CO-08 (decisão E; implementação pelo Kiro e revisão pelo Codex desde a decisão C1 do owner de 2026-10-26, sem alterar a ordem): a CO-05 parte do SHA do integrador que integra a CO-06 e contém esta publicação, com a confirmação do D5 registrada (roadmap §7). O owner confirmou D5, a unidade Python `python3-14` e o soak DEV 0 em 2026-10-26 (opção A, #12 §10).
 
 **Fora.** Composição, raiz das políticas e relatório (CL-09); verificador e digests de plataforma ou de referrers (CL-14); conteúdo e habilitação da política HOM (M2-06, M3-13); renomeação de produtor; AWS, credencial e Terraform (§12.4, §15).
 
@@ -59,9 +59,9 @@ As marcas `F01` a `F22` remetem à §16, que dá a fonte e o estado de verifica�
 | --- | --- |
 | Formato próprio da V2, esquemas fechados, formatação humana, carregados uma vez num snapshot; arquivo malformado é erro de configuração antes de qualquer porta | D-A11 |
 | Os detalhes do formato: nomes de campos, unidades com membros explícitos, horas inteiras, limites, ordem das conferências, códigos de erro e a classe do erro | especificação desta CL dentro de D-A11, com veto possível do owner |
-| Arquivos em `policies/`, no repositório da V2, publicados pelo integrador com o conteúdo de §5.4, §6.4 e §7.5 | D-A11; roadmap M1-04; decisão D do alinhamento, DECIDIDO em 2026-10-23 (o owner confirma D5, a unidade Python e o soak, §14) |
+| Arquivos em `policies/`, no repositório da V2, publicados pelo integrador com o conteúdo de §5.4, §6.4 e §7.5 | D-A11; roadmap M1-04; decisão D do alinhamento, DECIDIDO em 2026-10-23 (o owner confirmou D5, a unidade Python `python3-14` e o soak DEV 0 em 2026-10-26, opção A, #12 §10) |
 | Parsing puro em `adapters/`; arquivos e relógios em `drivers/`, com as concessões por módulo da regra de fronteira publicada pelo integrador (§2.2); só `composition` e os módulos de `drivers` importam `drivers` | D-A10; decisão A do alinhamento, DECIDIDO em 2026-10-23 |
-| Produtores aceitos: só a V2 (`repository_id` 1424800881, `owner_id` 178685987) | D-A3, consequência da destruição da V1; confirmação do owner pendente (§14, item 1) |
+| Produtores aceitos: só a V2 (`repository_id` 1424800881, `owner_id` 178685987) | D-A3, consequência da destruição da V1; D5 confirmada pelo owner em 2026-10-26 (opção A, #12 §10) |
 | HOM fora deste lote: a política HOM nasce desabilitada | D-A2 |
 | Relógio do sistema em UTC e relógio fixo | D-A11 |
 | Nenhum passo desta CL escreve na AWS, roda Terraform ou usa credencial | D-A12; acordo §11 |
@@ -360,7 +360,7 @@ Cada objeto de `units`:
 
 ### 5.4 Conteúdo inicial
 
-**DEV: habilitada, `go1-26` (par) e `python3-14`, soak 0.** A demonstração real (roadmap R2 e M2-03) é uma release da V2 com o par `go1-26` e uma unidade Python, como no exemplo de lote da D4 (`["go1-26", "go1-26-dev", "python3-14"]`, `decisao-d4-build-por-unidade.md:30`). Como a política precisa autorizar toda unidade da release (`rules.py:103-106`), a unidade Python tem de estar no escopo DEV: só assim a falha local dela fica isolada e o Go é promovido, em vez de a release inteira ficar `OUTSIDE_POLICY_SCOPE`. O soak 0 é o valor da V1 em DEV (`promote-dev.json:8`) e o piso do modelo. O integrador publicou o arquivo com este conteúdo (decisão D); a escolha de `python3-14` e o soak 0 aguardam a confirmação do owner (§14, itens 2 e 3). Os testes offline que usam a unidade testemunha `python3-13` (`aceite-demonstracao-dev.md:22, 27`) injetam as próprias políticas e não dependem destes arquivos.
+**DEV: habilitada, `go1-26` (par) e `python3-14`, soak 0.** A demonstração real (roadmap R2 e M2-03) é uma release da V2 com o par `go1-26` e uma unidade Python, como no exemplo de lote da D4 (`["go1-26", "go1-26-dev", "python3-14"]`, `decisao-d4-build-por-unidade.md:30`). Como a política precisa autorizar toda unidade da release (`rules.py:103-106`), a unidade Python tem de estar no escopo DEV: só assim a falha local dela fica isolada e o Go é promovido, em vez de a release inteira ficar `OUTSIDE_POLICY_SCOPE`. O soak 0 é o valor da V1 em DEV (`promote-dev.json:8`) e o piso do modelo. O integrador publicou o arquivo com este conteúdo (decisão D); a escolha de `python3-14` e o soak 0 foram confirmadas pelo owner em 2026-10-26 (#12 §10). Os testes offline que usam a unidade testemunha `python3-13` (`aceite-demonstracao-dev.md:22, 27`) injetam as próprias políticas e não dependem destes arquivos.
 
 `policies/promotion/DEV.json` (246 bytes; SHA-256 `9e1aa69ddb021d3984dc7005896f9335006b019a690336e427e378b75a9af3ab`):
 
@@ -428,7 +428,7 @@ Cada produtor:
 
 ### 6.4 Conteúdo inicial: só a V2
 
-`alric-corp/alric-containers-image-base-v2`, `repository_id` 1424800881, `owner_id` 178685987, lidos da API do GitHub pelo integrador em 2026-10-23 (D-A3; roadmap M3-08) e não relidos nesta redação, que não tem acesso à API (F11). É consequência da destruição da V1: nenhum artefato da V1 sobrevive (`inventario-contratos-v1.md:11-21`), então o produtor da V1 (`repository_id` 1360616627) não é aceito. Publicado pelo integrador com este conteúdo (decisão D) e pendente de confirmação do owner (§14, item 1); se ele vetar, só este arquivo, republicado pelo integrador, e o teste RP2 mudam.
+`alric-corp/alric-containers-image-base-v2`, `repository_id` 1424800881, `owner_id` 178685987, lidos da API do GitHub pelo integrador em 2026-10-23 (D-A3; roadmap M3-08) e não relidos nesta redação, que não tem acesso à API (F11). É consequência da destruição da V1: nenhum artefato da V1 sobrevive (`inventario-contratos-v1.md:11-21`), então o produtor da V1 (`repository_id` 1360616627) não é aceito. Publicado pelo integrador com este conteúdo (decisão D) e confirmado pelo owner em 2026-10-26 (D5, opção A, #12 §10).
 
 `policies/producers.json` (213 bytes; SHA-256 `b8c78a184efd990752d522799e2ae444efb85a8aede40936af351dc4ea92794d`):
 
@@ -851,13 +851,17 @@ Nenhum passo desta CL acessa a AWS, usa credencial ou perfil ou roda Terraform; 
 
 **Observações não bloqueantes (backlog, sem nova rodada):** texto de `detail` e das mensagens; nomes de helpers de teste; redundância entre testes; docstrings; a docstring de `accepted_producers` (§6.4); casos adversariais a mais que a revisão do Codex sugerir com implementação correta. A entrega traz o relatório do acordo §10, com as observações do próprio autor.
 
-## 14. Decisões do owner pendentes
+## 14. Decisões do owner
 
-| # | Decisão | Recomendação | Bloqueia |
+Os itens 1 a 3 foram confirmados pelo owner em 2026-10-26 (opção A, #12 §10): só a V2
+como produtor aceito, a unidade Python `python3-14` e o soak DEV 0. Os itens 4 e 5
+continuam pendentes ou dependem da CL-09.
+
+| # | Decisão | Estado | Bloqueia |
 | --- | --- | --- | --- |
-| 1 | D5: só a V2 como produtor aceito, com os IDs de §6.4 (D-A3) | confirmar; o arquivo já foi publicado com esse conteúdo (decisão D) | o início da CO-05 (roadmap §7); se vetada, mudam `policies/producers.json`, pelo integrador, e RP2 |
-| 2 | Unidade Python da primeira política DEV | `python3-14`, como no lote de exemplo da D4; alternativa: `python3-13` e `python3-14`, o padrão da testemunha do aceite offline. Com só `python3-14`, última na ordem canônica (`units.py:17-22`), nenhuma unidade roda depois da que falha: a diferença entre falha local e erro de porta aparece só no relatório (`CONCLUDED` ou `ENDED`, `usecases.py:287-294`), não no resultado de outra unidade (`aceite-demonstracao-dev.md:27`) | o conteúdo de `policies/promotion/DEV.json`, já publicado com a recomendação (decisão D); outra escolha do owner é republicada pelo integrador |
-| 3 | Soak DEV da demonstração | 0 h: valor da V1 e piso do modelo; a demonstração não precisa de `WAITING` | idem |
+| 1 | D5: só a V2 como produtor aceito, com os IDs de §6.4 (D-A3) | CONFIRMADA pelo owner em 2026-10-26 (opção A, #12 §10); o arquivo já estava publicado com esse conteúdo (decisão D) | não bloqueia mais o início da CO-05 (roadmap §7) |
+| 2 | Unidade Python da primeira política DEV | CONFIRMADA pelo owner em 2026-10-26 (#12 §10): `python3-14`, como no lote de exemplo da D4. Com só `python3-14`, última na ordem canônica (`units.py:17-22`), nenhuma unidade roda depois da que falha: a diferença entre falha local e erro de porta aparece só no relatório (`CONCLUDED` ou `ENDED`, `usecases.py:287-294`), não no resultado de outra unidade (`aceite-demonstracao-dev.md:27`) | o conteúdo de `policies/promotion/DEV.json`, já publicado com essa escolha (decisão D) |
+| 3 | Soak DEV da demonstração | CONFIRMADO pelo owner em 2026-10-26 (#12 §10): 0 h, valor da V1 e piso do modelo; a demonstração não precisa de `WAITING` | idem |
 | 4 | `FixedClock` fora dos testes, em execuções controladas | só em DEV, nunca posterior ao `SystemClock` no momento da composição, sempre registrado no relatório; decidido na CL-09 | a CL-09; nada da CO-05 |
 | 5 | Quem muda `policies/**` | o integrador como escritor único; cada mudança de conteúdo (habilitar, escopo, soak, produtor, quarentena) por decisão do owner registrada; um caminho de quarentena de emergência fica para os runbooks (M4-04); nesta rodada, nenhuma tarefa de implementação altera `policies/**` (alinhamento do integrador) | nada da CO-05 |
 
