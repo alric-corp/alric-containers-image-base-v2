@@ -62,6 +62,19 @@ RESULT = (f'<GetCallerIdentityResult><Arn>{ARN}</Arn><UserId>AROAEXAMPLE:github-
 OTHER_NAMESPACE_RESULT = (f'<x:GetCallerIdentityResult xmlns:x="urn:wrong"><Arn>{ARN}</Arn>'
                           f'<UserId>AROAEXAMPLE:github-r200-a1</UserId><Account>712107929769</Account>'
                           f'</x:GetCallerIdentityResult>')
+# The same result with an identity of another account, which the preflight judges a MISMATCH.
+DIVERGENT_RESULT = RESULT.replace('712107929769', '999988887777')
+
+
+def foreign(result, namespace='urn:unexpected'):
+    """``result`` with its element, and so its members, in ``namespace`` ('' is no namespace)."""
+    return result.replace('<GetCallerIdentityResult>', f'<GetCallerIdentityResult xmlns="{namespace}">', 1)
+
+
+def wrapped(results):
+    return f'<GetCallerIdentityResponse xmlns="{_NS}">{results}</GetCallerIdentityResponse>'.encode()
+
+
 # 200 bodies of GetCallerIdentity that do not interpret (owner readings of 2026-11-04: the
 # result is absent, or the root is not GetCallerIdentityResponse without a namespace or in the
 # STS one), with the reason the driver gives. The first two are the reviewer's (question 8).
@@ -84,6 +97,33 @@ UNINTERPRETABLE_IDENTITIES = {
          '0 GetCallerIdentityResult'),
     'two results': (f'<GetCallerIdentityResponse xmlns="{_NS}">{RESULT}{RESULT}</GetCallerIdentityResponse>'.encode(),
                     '2 GetCallerIdentityResult'),
+    # CO07-D-F03 (owner decision of 2026-11-04): more than one GetCallerIdentityResult by local
+    # name, in any namespace and in any order, is ambiguous, since botocore parses the first. The
+    # first two are the reviewer's (probe_sts_binding); the next two, its mixed namespaces.
+    'another namespace with the configured identity before the STS result':
+        (wrapped(foreign(RESULT) + DIVERGENT_RESULT), '1 GetCallerIdentityResult elements outside'),
+    'the STS result before another namespace with the configured identity':
+        (wrapped(DIVERGENT_RESULT + foreign(RESULT)), '1 GetCallerIdentityResult elements outside'),
+    'the STS result with the configured identity before another namespace':
+        (wrapped(RESULT + foreign(DIVERGENT_RESULT)), '1 GetCallerIdentityResult elements outside'),
+    'another namespace before the STS result with the configured identity':
+        (wrapped(foreign(DIVERGENT_RESULT) + RESULT), '1 GetCallerIdentityResult elements outside'),
+    'a prefixed result in another namespace after the STS result':
+        (wrapped(DIVERGENT_RESULT + OTHER_NAMESPACE_RESULT), '1 GetCallerIdentityResult elements outside'),
+    'a result without a namespace beside the STS result':
+        (wrapped(foreign(RESULT, '') + DIVERGENT_RESULT), '1 GetCallerIdentityResult elements outside'),
+    'an STS result beside the result of a root without a namespace':
+        (f'<GetCallerIdentityResponse>{DIVERGENT_RESULT}{foreign(RESULT, _NS)}</GetCallerIdentityResponse>'.encode(),
+         '1 GetCallerIdentityResult elements outside'),
+    'two other namespaces beside the STS result':
+        (wrapped(foreign(RESULT) + DIVERGENT_RESULT + foreign(RESULT, 'urn:another')),
+         '2 GetCallerIdentityResult elements outside'),
+    # botocore's pattern does not drop a namespace with a line break, so it would parse the STS
+    # result here; the rule counts the child all the same, by the text after the last brace.
+    'a namespace with a line break beside the STS result':
+        (wrapped(foreign(RESULT, 'urn:a&#10;b') + DIVERGENT_RESULT), '1 GetCallerIdentityResult elements outside'),
+    'two results in the same other namespace':
+        (wrapped(foreign(RESULT) + foreign(DIVERGENT_RESULT)), '0 GetCallerIdentityResult'),
 }
 # 200 bodies with the documented envelope: the members reach judge_identity unvalidated (§5.2).
 INTERPRETABLE_IDENTITIES = {
@@ -446,7 +486,8 @@ def chain(error):
 class EnvelopeTests(HermeticTestCase):
     """Owner readings of 2026-11-04 (CO07-D-F01, question 8, and the extension to the root): a 200
     of GetCallerIdentity interprets only as GetCallerIdentityResponse, without a namespace or in
-    the STS one, with exactly one GetCallerIdentityResult in the namespace of the root."""
+    the STS one, with exactly one GetCallerIdentityResult in the namespace of the root and, by the
+    owner decision on CO07-D-F03, no other child of that local name in any namespace."""
 
     def test_a_200_without_the_documented_envelope_does_not_interpret(self):
         for case, (body, reason) in UNINTERPRETABLE_IDENTITIES.items():
@@ -468,6 +509,25 @@ class EnvelopeTests(HermeticTestCase):
                 answer = sts.caller_identity(self.session(responder=Responder(body)), REGION)
                 self.assertEqual((answer['Account'], answer['Arn'], answer['UserId']),
                                  ('712107929769', ARN, 'AROAEXAMPLE:github-r200-a1'))
+
+    def test_the_identity_returned_is_the_one_of_the_accepted_result(self):
+        # Another identity where botocore 1.43.114 does not look for the result (a child of another
+        # local name, a result below a child of the root) leaves the answer to the accepted result:
+        # a botocore that took the result from elsewhere would fail here, not slip a MISMATCH by.
+        divergent_members = DIVERGENT_RESULT.removeprefix('<GetCallerIdentityResult>').removesuffix(
+            '</GetCallerIdentityResult>')
+        bodies = {
+            'a child of another local name, in another namespace, after it':
+                wrapped(RESULT + f'<x:Other xmlns:x="urn:unexpected">{divergent_members}</x:Other>'),
+            'a child of another local name before it': wrapped(f'<Other>{divergent_members}</Other>' + RESULT),
+            'a result below another child, before it': wrapped(f'<Wrapper>{DIVERGENT_RESULT}</Wrapper>' + RESULT),
+            'a result below another child, after it': wrapped(RESULT + f'<Wrapper>{DIVERGENT_RESULT}</Wrapper>'),
+        }
+        for case, body in bodies.items():
+            with self.subTest(case=case):
+                self.assertIsNone(sts.envelope_problem({'status_code': 200, 'body': body}))
+                answer = sts.caller_identity(self.session(responder=Responder(body)), REGION)
+                self.assertEqual((answer['Account'], answer['Arn']), ('712107929769', ARN))
 
     def test_a_result_without_its_members_still_reaches_the_judge(self):
         # Not this driver's to refuse: the three members are judged by judge_identity (§5.2).

@@ -972,6 +972,39 @@ class PreflightEnvelopeCommandLineTests(sts_tests.HermeticTestCase):
                                  (0, 'MATCH', 'EXECUTABLE'), err)
                 self.assertEqual(world.writes(), [])
 
+    def test_the_reviewers_binding_cases(self):
+        # CO07-D-F03, the reviewer's probe_sts_binding: on 7c71ece the second case was a MATCH, exit 0
+        # and three write_stable. An ambiguous result is now NOT_CONCLUDED before any port, in both
+        # orders; the STS result alone with another identity stays the MISMATCH it was.
+        cases = {
+            'the STS result with another identity alone':
+                (sts_tests.wrapped(sts_tests.DIVERGENT_RESULT), 'MISMATCH', '999988887777'),
+            'another namespace with the configured identity before it':
+                (sts_tests.wrapped(sts_tests.foreign(sts_tests.RESULT) + sts_tests.DIVERGENT_RESULT),
+                 'NOT_CONCLUDED', None),
+            'it before another namespace with the configured identity':
+                (sts_tests.wrapped(sts_tests.DIVERGENT_RESULT + sts_tests.foreign(sts_tests.RESULT)),
+                 'NOT_CONCLUDED', None),
+        }
+        for case, (body, result, account) in cases.items():
+            for command in ('plan', 'promote'):
+                with self.subTest(case=case, command=command):
+                    code, report, err, aws, world, responder = self.invoke(command, body)
+                    self.assertEqual((code, report['error']['kind'], report['preflight']['result']),
+                                     (2, 'PREFLIGHT', result), err)
+                    self.assertNotIn('Traceback', err)
+                    observed = report['preflight']['observed']
+                    self.assertEqual(None if observed is None else observed['account'], account)
+                    self.assertEqual([call[0] for call in aws.calls], ['open_session', 'caller_identity'])
+                    self.assertEqual((world.names(), world.writes(), len(responder.sends)), ([], [], 1))
+
+    def test_the_documented_envelope_promotes(self):
+        # The positive control of the cases above: the same promote with the documented answer
+        # assembles the ports and writes.
+        code, report, err, aws, world, _ = self.invoke('promote', sts_tests.IDENTITY)
+        self.assertEqual((code, report['preflight']['result'], report['error']), (0, 'MATCH', None), err)
+        self.assertEqual(world.names().count('ImageRegistry.write_stable'), 3)
+
 
 def fresh_interpreter(code):
     """Run ``code`` in a new ``-I -B`` interpreter that sees only this installation of the package."""

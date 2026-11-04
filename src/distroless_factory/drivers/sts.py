@@ -27,11 +27,25 @@ settings (``xml_root`` of ``drivers/s3_configuration.py``) and, for an answer bo
 would parse as a success (status below 301, its branch in ``ResponseParser.parse``), stops
 the call unless the root is ``GetCallerIdentityResponse``, without a namespace or in
 ``https://sts.amazonaws.com/doc/2011-06-15/`` (the namespace of the examples of the API
-page), with exactly one ``GetCallerIdentityResult`` child in the same namespace. The stop is
-this module's own exception, raised from that hook and turned into ``ResponseLost``, so the
-preflight does not conclude; no ``KeyError`` is ever caught. A body that is empty or not XML
-is left to botocore, whose ``ResponseParserError`` is already ``ResponseLost``. The members
-of the result stay unvalidated here: ``judge_identity`` checks them (CL-09 §5.2).
+page), with exactly one ``GetCallerIdentityResult`` child in the same namespace and no other
+child of that local name, in any namespace. The stop is this module's own exception, raised
+from that hook and turned into ``ResponseLost``, so the preflight does not conclude; no
+``KeyError`` is ever caught. A body that is empty or not XML is left to botocore, whose
+``ResponseParserError`` is already ``ResponseLost``. The members of the result stay
+unvalidated here: ``judge_identity`` checks them (CL-09 §5.2).
+
+The identity the preflight judges is the one of the result this hook accepted (owner
+decision of 2026-11-04 on #17, CO07-D-F03). botocore 1.43.114 takes the result by its local
+name among the children of the root (``QueryParser._find_result_wrapped_shape`` over
+``_build_name_to_xml_node``, whose ``_node_tag`` drops ``{...}``) and parses the first of
+several, so a second ``GetCallerIdentityResult`` in another namespace, before the accepted one,
+would be the identity judged. Counted by the text after the last ``}`` of the tag, every child
+botocore could name ``GetCallerIdentityResult`` is counted, and one more case is refused that
+botocore would not select (a namespace with a line break, which its pattern does not drop).
+With a single child of that local name, the one botocore parses is the one accepted here,
+whatever its rule among elements of the same name. What this does not bind: the members of
+the accepted result, whose namespace is not checked (owner, outside this correction), and a
+botocore that looked for the result elsewhere than among the children of the root.
 
 What this does not cover: the real STS, IAM and trust, a hosted OIDC token and the
 renewal of a session near its end (CL-09 §10.4, §11.4).
@@ -175,6 +189,11 @@ def envelope_problem(response_dict: object) -> str | None:
     results = sum(1 for child in root if child.tag == namespace + 'GetCallerIdentityResult')
     if results != 1:
         return f'the body has {results} GetCallerIdentityResult elements in the namespace of its root, not one'
+    # botocore would parse the first child of this local name, whatever its namespace (CO07-D-F03).
+    others = sum(1 for child in root if child.tag.rpartition('}')[2] == 'GetCallerIdentityResult') - results
+    if others:
+        return (f'the body has {others} GetCallerIdentityResult elements outside the namespace of its root '
+                f'besides the one in it, an ambiguous result')
     return None
 
 
@@ -227,7 +246,8 @@ def _client_problems(client, region):
 def caller_identity(session: object, region: str) -> object:
     """One GetCallerIdentity on https://sts.<region>.amazonaws.com, never retried.
 
-    Returns the parsed answer as botocore returned it, unvalidated. Errors follow the
+    Returns the parsed answer as botocore returned it, parsed from the one result the envelope
+    check accepted, with its members unvalidated. Errors follow the
     CL-11 S3 driver table (CL-09 §5.1): a ClientError of GetCallerIdentity becomes
     StorageError(status, code, message), and one of another operation propagates; an
     exception of the CL-11 ResponseLost set becomes ResponseLost only if this call sent
