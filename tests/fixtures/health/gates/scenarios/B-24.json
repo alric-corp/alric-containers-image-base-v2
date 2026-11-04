@@ -1,0 +1,11 @@
+{
+ "base": "B-25",
+ "plan": {
+  "exit_code": 1,
+  "op_id": "op-promote-r9000-a1",
+  "report": "gates/reports/B-24.plan.json",
+  "step": 0
+ },
+ "scenario": "B-24",
+ "story": "o \u00fanico plan \u00e9 o anterior ao repair, com o FAILED: passo 0, antes da escrita do passo 1"
+}

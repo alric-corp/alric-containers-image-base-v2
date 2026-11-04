@@ -423,6 +423,18 @@
         "detail": "Enabled",
         "permission": "s3:GetBucketVersioning",
         "result": "PASSED"
+      },
+      {
+        "check": "records-bucket-policy",
+        "detail": "every required Deny Sid present once",
+        "permission": "s3:GetBucketPolicy",
+        "result": "PASSED"
+      },
+      {
+        "check": "registry-repositories",
+        "detail": "the 16 repositories conform",
+        "permission": "ecr:DescribeRepositories",
+        "result": "PASSED"
       }
     ],
     "passed": true

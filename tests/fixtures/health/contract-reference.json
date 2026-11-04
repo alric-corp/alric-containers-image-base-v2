@@ -241,6 +241,19 @@
       "action": "ler o gate; consumir o estado de suporte da KI-18 e o resultado da KI-17, se adotados"
     },
     {
+      "id": "SL-05",
+      "source": "cli-report:gates",
+      "criterion": "um check com result FAILED no bloco gates do plan da leitura ou de um promote ou repair do mesmo job, num relatório válido e correspondente à invocação (seis conferências do §6)",
+      "severity": "high",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "before-next-window",
+      "action": "não abrir janela (GO/NO_GO dá NO_GO); o owner confere se a mudança foi dele ou da fundação e corrige a configuração fora da fábrica, ou investiga quem a mudou; um plan novo com todos os checks PASSED encerra o sinal"
+    },
+    {
       "id": "SM-01",
       "source": "health:reading-log",
       "criterion": "nenhuma leitura de saúde concluída no intervalo da D-KI33-3",

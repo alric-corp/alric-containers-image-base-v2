@@ -424,13 +424,17 @@
   ]
  },
  "coherent": true,
+ "config_sha256": "fbcca18f375f55daa09da383b9613bc2a4fce7e73632bfe54075417fcfed9117",
  "environment": "DEV",
  "finished_at": "2026-10-19T12:01:03.000000Z",
  "inspect": {
   "report": "reports/I-4.confirmacao.inspect.json"
  },
  "plan": {
-  "report": "reports/I-4.confirmacao.plan.json"
+  "exit_code": 0,
+  "op_id": "op-promote-r9000-a1",
+  "report": "reports/I-4.confirmacao.plan.json",
+  "step": 0
  },
  "scenario": "I-4.confirmacao",
  "started_at": "2026-10-19T12:01:00.000000Z",

@@ -1,0 +1,11 @@
+{
+ "base": "F-6",
+ "plan": {
+  "exit_code": 0,
+  "op_id": "op-promote-r9000-a1",
+  "report": "gates/reports/B-15.plan.json",
+  "step": 0
+ },
+ "scenario": "B-15",
+ "story": "passed false com o FAILED, mas sa\u00edda 0 e DONE"
+}

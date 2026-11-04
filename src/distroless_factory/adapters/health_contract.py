@@ -2,7 +2,10 @@
 
 The specification is docs/engineering/saude-operacional-ki-33.md at 1e018a93 (KI-33):
 the contract shape is its §11.1, the signals its §5.2 table and the load rule its R-1
-(§4.3). The owner's decisions for this slice (#49) are D-KI33-1 (b), the owner holds every
+(§4.3). SL-05, the failed destination gate, is the row of the accepted amendment at
+86fe0cf4 (§5.2 and §6): it reads the ``gates`` block of the plan and of a write report,
+and it is a failure, never a known state, so ``known[]`` takes only the decision reasons
+of SL-03. The owner's decisions for this slice (#49) are D-KI33-1 (b), the owner holds every
 role; D-KI33-2 (a), a GitHub Issue of the V2 repository is the destination, with the ACK
 read back as a label (delivery, read-back and ACK are OS-3, not here); D-KI33-3 (c), no
 time threshold; and D-KI33-4 (a), the §5.1 severity scale.
@@ -65,6 +68,7 @@ class Source(StrEnum):
     """Where each signal is read (§5.2 "Origem", §9)."""
 
     WRITE_REPORT = 'cli-report:write'        # promote or repair report (A-5)
+    GATES = 'cli-report:gates'               # gates block of the plan (A-4) and of a promote or repair (A-5)
     PLAN_REPORT = 'cli-report:plan'          # plan report (A-4)
     INSPECT_REPORT = 'cli-report:inspect'    # reconcile --mode inspect by hold discovery (A-4)
     CATALOG = 'ports:catalog'                # state, stable and receipts of every artifact (A-1 to A-3)
@@ -100,7 +104,7 @@ SIGNALS = {
     'SH-04': Source.ANY_READING, 'SH-05': Source.CATALOG,
     'SC-01': Source.CATALOG, 'SC-02': Source.CATALOG, 'SC-03': Source.CATALOG, 'SC-04': Source.CATALOG,
     'SL-01': Source.PLAN_REPORT, 'SL-02': Source.PLAN_REPORT, 'SL-03': Source.PLAN_REPORT,
-    'SL-04': Source.WRITE_REPORT,
+    'SL-04': Source.WRITE_REPORT, 'SL-05': Source.GATES,
     'SM-01': Source.READING_LOG, 'SM-02': Source.CONTRACT,
     'SD-01': Source.INPUT_KI17, 'SD-02': Source.INPUT_KI18, 'SD-03': Source.INPUT_KI41,
 }

@@ -21,12 +21,12 @@ from tests.unit.adapters.test_health_fixtures import contract_bytes
 OWNER = 'TomasAlric'
 REPOSITORY = 'alric-corp/alric-containers-image-base-v2'
 # The §5.2 "Severidade proposta" column on the §5.1 scale (D-KI33-4 (a)); the input signals
-# keep the open ⟨D-KI33-4⟩ as ``pending``.
+# keep the open ⟨D-KI33-4⟩ as ``pending``. SL-05 is the row of the amendment at 86fe0cf4.
 TABLE_SEVERITY = {
     'SA-01': 'high', 'SA-02': 'high', 'SA-03': 'medium', 'SA-04': 'high', 'SA-05': 'high',
     'SH-01': 'high', 'SH-02': 'critical', 'SH-03': 'critical', 'SH-04': 'medium', 'SH-05': 'critical',
     'SC-01': 'critical', 'SC-02': 'critical', 'SC-03': 'critical', 'SC-04': 'informational',
-    'SL-01': 'medium', 'SL-02': 'high', 'SL-03': 'informational', 'SL-04': 'medium',
+    'SL-01': 'medium', 'SL-02': 'high', 'SL-03': 'informational', 'SL-04': 'medium', 'SL-05': 'high',
     'SM-01': 'high', 'SM-02': 'high', 'SD-01': 'pending', 'SD-02': 'pending', 'SD-03': 'pending',
 }
 # The §5.2 "Prazo" column; ⟨D-KI33-3⟩ is ``no-time-threshold`` for the time signals and the
@@ -37,7 +37,7 @@ TABLE_DEADLINE = {
     'SH-02': 'immediate', 'SH-03': 'immediate', 'SH-04': 'review-cycle', 'SH-05': 'immediate',
     'SC-01': 'immediate', 'SC-02': 'immediate', 'SC-03': 'immediate', 'SC-04': 'each-reading',
     'SL-01': 'no-time-threshold', 'SL-02': 'before-next-window', 'SL-03': 'none-by-date',
-    'SL-04': 'review-cycle', 'SM-01': 'no-time-threshold', 'SM-02': 'before-next-reading',
+    'SL-04': 'review-cycle', 'SL-05': 'before-next-window', 'SM-01': 'no-time-threshold', 'SM-02': 'before-next-reading',
     'SD-01': 'input-defined', 'SD-02': 'input-defined', 'SD-03': 'input-defined',
 }
 

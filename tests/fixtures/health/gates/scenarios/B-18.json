@@ -1,0 +1,11 @@
+{
+ "base": "F-6",
+ "plan": {
+  "exit_code": 1,
+  "op_id": "op-promote-r9000-a1",
+  "report": "gates/reports/B-18.plan.json",
+  "step": 0
+ },
+ "scenario": "B-18",
+ "story": "relat\u00f3rio de HOM, com o FAILED, numa leitura de DEV"
+}

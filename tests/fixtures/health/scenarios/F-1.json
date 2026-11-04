@@ -423,20 +423,27 @@
   ]
  },
  "coherent": true,
+ "config_sha256": "fbcca18f375f55daa09da383b9613bc2a4fce7e73632bfe54075417fcfed9117",
  "environment": "DEV",
  "finished_at": "2026-10-19T12:01:03.000000Z",
  "inspect": {
   "report": "reports/F-1.inspect.json"
  },
  "plan": {
-  "report": "reports/F-1.plan.json"
+  "exit_code": 0,
+  "op_id": "op-promote-r9000-a1",
+  "report": "reports/F-1.plan.json",
+  "step": 1
  },
  "scenario": "F-1",
  "started_at": "2026-10-19T12:01:00.000000Z",
  "story": "scan reprovado s\u00f3 em python3-13; go1-26 e python3-14 promovidos",
  "writes": {
   "op-promote-r200-a1": {
-   "report": "reports/F-1.promote.json"
+   "exit_code": 1,
+   "op_id": "op-promote-r200-a1",
+   "report": "reports/F-1.promote.json",
+   "step": 0
   }
  }
 }

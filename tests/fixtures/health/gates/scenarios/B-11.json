@@ -1,0 +1,11 @@
+{
+ "base": "F-6",
+ "plan": {
+  "exit_code": 0,
+  "op_id": "op-promote-r9000-a1",
+  "report": "gates/reports/B-11.plan.json",
+  "step": 0
+ },
+ "scenario": "B-11",
+ "story": "result desconhecido (SKIPPED) em registry-repositories; sa\u00edda 0"
+}

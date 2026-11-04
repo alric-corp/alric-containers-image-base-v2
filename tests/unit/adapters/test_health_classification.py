@@ -2,6 +2,8 @@
 
 Each test starts from a scenario fixture and changes one reading, so every rule is checked against
 the same data the §7 scenarios use. A changed CLI report is re-serialized in the CL-09 §9.1 format.
+A changed plan or write is an ``Invocation`` whose process returned the exit code of the changed
+report, as the CLI does; the SL-05 tests set the two apart on purpose (test_health_gates).
 """
 from dataclasses import replace
 from datetime import timedelta
@@ -10,8 +12,8 @@ import json
 import unittest
 
 from distroless_factory.adapters.health_classification import (
-    ArtifactEntry, CatalogReading, Listing, Observation, Page, Read, ReadClass, Result, RunStatus, WorkflowRun,
-    WorkflowState, Written, classify, confirm_written, render,
+    ArtifactEntry, CatalogReading, Invocation, Listing, Observation, Page, Read, ReadClass, Result, RunStatus,
+    WorkflowRun, WorkflowState, Written, classify, confirm_written, render,
 )
 from distroless_factory.adapters.health_contract import Deadline, Outcome, Severity, credential_shape
 from distroless_factory.lifecycle.identity import OperationId, ProducerIdentity, ReleaseId, ReleaseRef, UnitId
@@ -39,7 +41,28 @@ def report_of(name, part):
 def edited(name, part, change):
     document = report_of(name, part)
     change(document)
+    if part == 'plan':
+        return planned(name, Read.of(body(document)), document['exit_code'])
     return Read.of(body(document))
+
+
+def planned(name, report, exit_code=None):
+    """The plan invocation of a scenario with another report: same step and op_id; the process returned
+    ``exit_code``, or the scenario's when the report is not a document."""
+    entry = scenario(name)['plan']
+    return Invocation(entry['step'], OperationId.parse(entry['op_id']),
+                      entry['exit_code'] if exit_code is None else exit_code, report)
+
+
+def invoked(document, op_id=OP, step=0):
+    """A write invocation whose process returned the exit code of its report."""
+    return Invocation(step, op_id, document['exit_code'], Read.of(body(document)))
+
+
+def with_writes(observation_, writes):
+    """The observation reading ``writes`` before its plan, the job order of A-5."""
+    last = max((item.step for item in writes.values()), default=-1)
+    return replace(observation_, writes=writes, plan=replace(observation_.plan, step=last + 1))
 
 
 def read(observation_, **changes):
@@ -91,11 +114,12 @@ class ReportShapeTests(unittest.TestCase):
         raw = report_of('H-3', 'plan')
         text = body(raw)
         cases = {
-            'not bytes': Read.of(text.decode('ascii')),
-            'not ASCII': Read.of(text.replace(b'"window": null', '"window": "janéla"'.encode('utf-8'))),
-            'duplicate key': Read.of(text.replace(b'{\n', b'{\n  "record": "operation-report",\n', 1)),
-            'NaN': Read.of(text.replace(b'"schema_version": 1', b'"schema_version": NaN')),
-            'not JSON': Read.of(text[:-20]),
+            'not bytes': planned('H-3', Read.of(text.decode('ascii'))),
+            'not ASCII': planned('H-3', Read.of(text.replace(b'"window": null',
+                                                             '"window": "janéla"'.encode('utf-8')))),
+            'duplicate key': planned('H-3', Read.of(text.replace(b'{\n', b'{\n  "record": "operation-report",\n', 1))),
+            'NaN': planned('H-3', Read.of(text.replace(b'"schema_version": 1', b'"schema_version": NaN'))),
+            'not JSON': planned('H-3', Read.of(text[:-20])),
         }
         changes = {
             'missing top field': lambda d: d.pop('window'),
@@ -134,7 +158,8 @@ class ReportShapeTests(unittest.TestCase):
         }
         for name, change in changes.items():
             cases[name] = edited('H-3', 'plan', change)
-        cases['inspect report as plan'] = Read.of((FIXTURES / scenario('H-3')['inspect']['report']).read_bytes())
+        cases['inspect report as plan'] = planned(
+            'H-3', Read.of((FIXTURES / scenario('H-3')['inspect']['report']).read_bytes()))
         for name, plan in cases.items():
             with self.subTest(case=name):
                 self.assert_plan_indeterminate(plan)
@@ -190,26 +215,40 @@ class NotConcludedTests(unittest.TestCase):
 
     def test_a_report_that_could_not_be_fetched(self):
         for status in (ReadClass.UNAVAILABLE, ReadClass.INDETERMINATE):
-            report = read(observation('H-1'), plan=Read(status), inspect=Read(status))
+            base = observation('H-1')
+            report = read(base, plan=replace(base.plan, report=Read(status)), inspect=Read(status))
             self.assertEqual(sh04(report), {'plan': status.value, 'inspect': status.value})
 
 
 class GatesTests(unittest.TestCase):
+    """The gates of the plan in slice 1, and what SL-05 changed (KI-33 amendment at 86fe0cf4). Both ids
+    are kept so that every test of the base is still discovered; test_health_gates has the SL-05 rules."""
+
+    @staticmethod
+    def one_check(result, passed, exit_code):
+        def change(document):
+            document['gates']['checks'][0]['result'] = result
+            document['gates']['passed'] = passed
+            document.update(exit_code=exit_code, outcome={1: 'DECLINED', 3: 'NOT_CONCLUDED'}[exit_code])
+        return edited('H-3', 'plan', change)
+
     def test_executable_plan_with_checks_not_concluded(self):
-        plan = edited('H-3', 'plan', lambda d: (d.update(exit_code=3, outcome='NOT_CONCLUDED'),
-                                                d['gates'].update(passed=None)))
-        report = read(observation('H-3'), plan=plan)
+        # A check NOT_CONCLUDED and no FAILED: passed null, exit 3 (CL-09 §6.2, §8.2). Slice 1 listed
+        # 'plan:gates'; SL-05 lists the check that did not conclude, by name (KI-33 §6).
+        report = read(observation('H-3'), plan=self.one_check('NOT_CONCLUDED', None, 3))
         self.assertEqual((report.plan_status, report.gates), ('EXECUTABLE', 'NOT_CONCLUDED'))
-        self.assertEqual(sh04(report), {'plan:gates': 'INDETERMINATE'})
+        self.assertEqual(sh04(report), {'plan:gates:records-bucket-versioning': 'INDETERMINATE'})
+        self.assertNotIn('SL-05', {item.signal for item in report.findings})
         self.assertIs(report.result, Result.INCONCLUSIVE)
 
     def test_executable_plan_with_checks_failed_is_visible_and_has_no_signal(self):
-        # §5.2 has no signal for failed destination checks; the report shows them (gap asked in the RR).
-        plan = edited('H-3', 'plan', lambda d: (d.update(exit_code=1, outcome='DECLINED'),
-                                                d['gates'].update(passed=False)))
-        report = read(observation('H-3'), plan=plan)
+        # Slice 1 kept this case HEALTHY: §5.2 of 1e018a93 had no signal for a failed check, and the
+        # review of slice 1 declared the gap. The name stays so the base id is still discovered; with
+        # the SL-05 of the amendment the FAILED check is a signal, and the reading is a FAILURE (F-6).
+        report = read(observation('H-3'), plan=self.one_check('FAILED', False, 1))
         self.assertEqual(report.gates, 'FAILED')
-        self.assertIs(report.result, Result.HEALTHY)
+        self.assertIn(('SL-05', Outcome.FAILURE, 'records-bucket-versioning'), found(report))
+        self.assertIs(report.result, Result.FAILURE)
 
 
 class PlanSignalTests(unittest.TestCase):
@@ -353,29 +392,30 @@ class CoherenceTests(unittest.TestCase):
     def write(self, start, end):
         document = json.loads((FIXTURES / 'reports' / 'H-1.promote.json').read_bytes())
         document['provenance'].update(started_at=start, finished_at=end)
-        return {OP: Read.of(body(document))}
+        return {OP: invoked(document)}
 
     def test_an_overlapping_write_withdraws_coherence(self):
         base = observation('F-3')
-        report = read(base, writes=self.write('2026-10-19T13:30:00.500000Z', '2026-10-19T13:30:01.500000Z'))
+        report = read(with_writes(base, self.write('2026-10-19T13:30:00.500000Z', '2026-10-19T13:30:01.500000Z')))
         self.assertEqual((report.coherent_claimed, report.coherent), (True, False))
         self.assertIn(('SC-01', Outcome.INCONCLUSIVE, 'go1-26'), found(report))
         self.assertIs(report.result, Result.INCONCLUSIVE)
 
     def test_a_write_that_ended_before_keeps_coherence(self):
-        report = read(observation('F-3'), writes=self.write('2026-10-19T13:00:00.000000Z', '2026-10-19T13:00:01.000000Z'))
+        report = read(with_writes(observation('F-3'), self.write('2026-10-19T13:00:00.000000Z',
+                                                                 '2026-10-19T13:00:01.000000Z')))
         self.assertTrue(report.coherent)
         self.assertIn(('SC-01', Outcome.FAILURE, 'go1-26'), found(report))
 
     def test_an_unreadable_write_report_withdraws_coherence(self):
-        report = read(observation('F-3'), writes={OP: Read.indeterminate()})
+        report = read(with_writes(observation('F-3'), {OP: Invocation(0, OP, 3, Read.indeterminate())}))
         self.assertFalse(report.coherent)
         self.assertEqual(sh04(report)[f'write-report:{OP}'], 'INDETERMINATE')
 
     def test_a_write_report_under_another_op_id_is_refused(self):
         other = OperationId.parse('op-promote-r201-a1')
-        report = read(observation('F-3'), writes={other: self.write('2026-10-19T13:00:00.000000Z',
-                                                                    '2026-10-19T13:00:01.000000Z')[OP]})
+        write = self.write('2026-10-19T13:00:00.000000Z', '2026-10-19T13:00:01.000000Z')[OP]
+        report = read(with_writes(observation('F-3'), {other: replace(write, op_id=other)}))
         self.assertEqual(sh04(report)[f'write-report:{other}'], 'INDETERMINATE')
 
     def test_a_repair_that_did_not_conclude_is_sa01(self):
@@ -383,11 +423,11 @@ class CoherenceTests(unittest.TestCase):
         document.update(command='reconcile', exit_code=3, outcome='NOT_CONCLUDED', execution=None, plan=None,
                         reconciliation={'mode': 'repair', 'operation': None, 'operations': []})
         document['provenance']['arguments'].update(command='reconcile', mode='repair')
-        report = read(observation('H-1'), writes={OP: Read.of(body(document))})
+        report = read(with_writes(observation('H-1'), {OP: invoked(document)}))
         self.assertIn(('SA-01', Outcome.FAILURE, str(OP)), found(report))
 
     def test_a_plan_report_is_not_a_write_report(self):
-        report = read(observation('H-1'), writes={OP: Read.of((FIXTURES / 'reports' / 'H-1.plan.json').read_bytes())})
+        report = read(with_writes(observation('H-1'), {OP: invoked(report_of('H-1', 'plan'))}))
         self.assertEqual(sh04(report)[f'write-report:{OP}'], 'INDETERMINATE')
 
 
@@ -705,11 +745,13 @@ class EventTests(unittest.TestCase):
     def shifted(self, name, delta):
         base = observation(name)
         def move(item):
-            document = json.loads(item.value)
+            reading = item.report if isinstance(item, Invocation) else item
+            document = json.loads(reading.value)
             for key in ('started_at', 'finished_at'):
                 document['provenance'][key] = (instant(document['provenance'][key]) + delta).strftime(
                     '%Y-%m-%dT%H:%M:%S.%fZ')
-            return Read.of(body(document))
+            moved = Read.of(body(document))
+            return replace(item, report=moved) if isinstance(item, Invocation) else moved
         return replace(base, started_at=base.started_at + delta, finished_at=base.finished_at + delta,
                        plan=move(base.plan), inspect=move(base.inspect))
 
@@ -782,7 +824,7 @@ class SecretTests(unittest.TestCase):
         state = base.catalog.states['python3-13'].value
         held = replace(state, hold=replace(state.hold, detail=f'{arn} {token}'))
         catalog = replace(base.catalog, states=dict(base.catalog.states, **{'python3-13': Read.of(held)}))
-        for observation_ in (replace(base, inspect=inspect, writes={OP: Read.of(body(promote))}, catalog=catalog),
+        for observation_ in (replace(base, inspect=inspect, writes={OP: invoked(promote)}, catalog=catalog),
                              replace(observation('I-2'), plan=plan)):
             text = render(classify(contract(), observation_)).decode('ascii')
             for secret in self.PLANTED:
@@ -805,7 +847,7 @@ class SecretTests(unittest.TestCase):
         state = base.catalog.states['python3-13'].value
         held = replace(state, hold=replace(state.hold, detail=marker))
         catalog = replace(base.catalog, states=dict(base.catalog.states, **{'python3-13': Read.of(held)}))
-        for observation_ in (replace(base, inspect=inspect, writes={OP: Read.of(body(promote))}, catalog=catalog),
+        for observation_ in (replace(base, inspect=inspect, writes={OP: invoked(promote)}, catalog=catalog),
                              replace(observation('I-2'), plan=plan)):
             self.assertNotIn(marker, render(classify(contract(), observation_)).decode('ascii'))
 

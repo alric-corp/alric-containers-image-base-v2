@@ -26,6 +26,33 @@ How the classification decides, and what sustains each part:
   it only withdraws the assertion when a consumed write report overlaps the reading or
   cannot be read. Under coherence a composite signal is FAILURE with its severity; outside
   it, INCONCLUSIVE with the severity of SH-04 until a coherent confirmation.
+- **Failed destination gates (SL-05).** The rule is §6 of the accepted amendment of KI-33 at
+  86fe0cf4: one FAILURE per FAILED check and per report, the check as subject, from the
+  ``gates`` block of the plan (A-4) and of each promote or repair the reading consumes (A-5).
+  A report is evidence only after the six checks of §6, each sustained as follows:
+  1. *form*: the report shape above, ``passed`` a boolean or null, every check with the four
+     keys and a known result, no check twice and, in DEV, the three contracted checks;
+  2. *aggregate*: ``passed`` is what CL-09 §6.2 gives to the checks, and the exit code is the
+     one CL-09 §8 gives to that ``passed`` and to the rest of the report;
+  3. *same environment*: the environments above, and a ``MATCH`` preflight for any report
+     that carries checks;
+  4. *same destination*: ``provenance.config_sha256`` is the ``config_sha256`` of the
+     observation, the SHA-256 of the configuration file the reading passed to the CLI;
+  5. *same invocation*: the report is the one JSON document of the standard output, its
+     ``op_id`` is the one the job passed and its ``exit_code`` the one the process returned,
+     both from the ``Invocation``, never from the report;
+  6. *current*: no write the reading consumes has a later ``step``. The order is the one the
+     caller counts from the job and the serialization (D-KI33-6 (a)), never a clock.
+  Checks 1 to 5 bind the document: a report that fails one is INDETERMINATE as a whole, as
+  every other report this module refuses. Check 6 binds only the gates: a superseded report
+  gives no SL-05, its gates are INDETERMINATE, and the rest of the report stays as before. A
+  NOT_CONCLUDED check is a reading that did not conclude, listed by name. SL-05 is not a
+  composite signal, so coherence does not change it, and ``known[]`` never holds it (R-5).
+  What this does not cover: the classifier sees only the invocations it is given, so a write
+  that ran and is not among ``writes`` cannot supersede anything; that the ``op_id`` of a
+  write is the run of the window's write workflow (A-7) is the caller's binding; and the
+  reading by the ports (D-KI33-5 (b) by the ports only, D-KI33-6 (b)) and D-KI33-5 (c) are
+  outside this module.
 - **Run status (SH-01).** A hold of a run read as in progress is IN_PROGRESS. A run read as
   not in progress before the ``inspect`` began left the hold behind: FAILURE. Read after it
   began, it may have ended between the two readings: INCONCLUSIVE. Without the status, the
@@ -68,7 +95,7 @@ from distroless_factory.lifecycle.model import (
     TerminalReceipt, TerminalStatus,
 )
 from distroless_factory.lifecycle.ports import AccessDenied, PortError, RecordConflict, RecordIntegrityError
-from distroless_factory.lifecycle.usecases import Attempt, PlanStatus, ReconcileClass, UnitOutcome
+from distroless_factory.lifecycle.usecases import Attempt, EndCause, PlanStatus, ReconcileClass, UnitOutcome
 
 # GitHub REST listings: at most 100 items per page, and up to 1,000 results for the runs
 # listing filtered by actor, branch, check_suite_id, created, event, head_sha or status (D01).
@@ -106,6 +133,13 @@ _EXECUTION = {'aggregate_ready', 'attempt', 'cause', 'detail', 'promoted', 'repl
 _EXECUTED = {'confirmed', 'effects', 'holds', 'outcome', 'phase', 'reasons', 'receipt', 'unit', 'unknown'}
 _ERROR = {'kind', 'type', 'detail'}
 _GATES = {'passed', 'checks'}
+_CHECK = {'check', 'detail', 'permission', 'result'}  # CL-09 §9.2
+_CHECK_RESULTS = frozenset({'PASSED', 'FAILED', 'NOT_CONCLUDED'})  # CL-09 §6.3, CheckResult
+# The checks CL-09 §6.1 contracts in DEV; HOM has none yet (CL-09 §6, KI-33 §6).
+DEV_CHECKS = ('records-bucket-versioning', 'records-bucket-policy', 'registry-repositories')
+# With ``passed`` false no unit is executed (CL-09 §6.2, A2-13).
+_EXECUTED_OUTCOMES = frozenset({UnitOutcome.PROMOTED, UnitOutcome.FAILED, UnitOutcome.UNRESOLVED})
+_SHA256 = re.compile(r'[0-9a-f]{64}')
 _INSTANT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z')  # CL-09 §9.4
 # The exception class names a CL-09 report gives in ``error.type`` for a plan that did not conclude.
 _ERROR_CLASSES = {'AccessDenied': 'UNAVAILABLE', 'Indeterminate': 'INDETERMINATE',
@@ -388,24 +422,51 @@ class ActionsReading:
 
 
 @dataclass(frozen=True)
+class Invocation:
+    """One CLI invocation whose report the reading consumes, as the job ran it (KI-33 §6, SL-05).
+
+    The job knows ``step``, ``op_id`` and ``exit_code`` because it ran the process; a report never
+    supplies them. ``step`` is the position of the invocation in the order the job and the
+    destination's serialization give (D-KI33-6 (a)), counted by the caller and never read from a
+    clock; ``op_id`` is the value passed in ``--op-id``; ``exit_code`` is the code the process
+    returned. ``report`` is the reading of its standard output, the bytes of one CL-09 §9 document.
+    """
+
+    step: int
+    op_id: OperationId
+    exit_code: int
+    report: Read
+
+    def __post_init__(self):
+        _require(type(self.step) is int and self.step >= 0, 'step is a natural number')
+        _instance(self.op_id, OperationId, 'invocation op_id')
+        _require(type(self.exit_code) is int, 'exit_code is an integer')
+        _instance(self.report, Read, 'invocation report')
+
+
+@dataclass(frozen=True)
 class Observation:
     """Everything one health reading of one destination read, by value.
 
     ``started_at`` and ``finished_at`` bound the reading. ``coherent`` is the caller's
     assertion that every reading ran inside the destination's serialization, with no write
     between the first and the last (§6). ``catalog`` is ``None`` only under D-KI33-5 (c).
-    ``writes`` are the promote or repair reports this reading consumes, by their ``op_id``.
+    ``writes`` are the promote or repair invocations this reading consumes, by their ``op_id``.
+    ``plan`` and each write are ``Invocation`` values, with distinct steps. ``config_sha256`` is
+    the SHA-256 of the configuration file of the destination that the reading passed to the CLI
+    (KI-33 §6, check 4).
     """
 
     environment: Environment
     started_at: datetime
     finished_at: datetime
     coherent: bool
-    plan: Read
+    plan: Invocation
     inspect: Read
     catalog: CatalogReading | None
     actions: ActionsReading
-    writes: Mapping[OperationId, Read] = field(default_factory=dict)
+    writes: Mapping[OperationId, Invocation] = field(default_factory=dict)
+    config_sha256: str = field(kw_only=True)
 
     def __post_init__(self):
         _instance(self.environment, Environment, 'environment')
@@ -413,13 +474,17 @@ class Observation:
         _moment(self.finished_at, 'finished_at')
         _require(self.started_at <= self.finished_at, 'the reading ends after it starts')
         _require(type(self.coherent) is bool, 'coherent is a boolean')
-        _instance(self.plan, Read, 'plan')
+        _instance(self.plan, Invocation, 'plan')
         _instance(self.inspect, Read, 'inspect')
         _require(self.catalog is None or isinstance(self.catalog, CatalogReading), 'catalog')
         _instance(self.actions, ActionsReading, 'actions')
         _instance(self.writes, Mapping, 'writes')
-        _require(all(isinstance(key, OperationId) and isinstance(value, Read) for key, value in self.writes.items()),
-                 'writes maps OperationId to Read')
+        _require(all(isinstance(key, OperationId) and isinstance(value, Invocation) and value.op_id == key
+                     for key, value in self.writes.items()), 'writes maps OperationId to its Invocation')
+        steps = [self.plan.step, *(value.step for value in self.writes.values())]
+        _require(len(set(steps)) == len(steps), 'two invocations cannot share a step')
+        _require(isinstance(self.config_sha256, str) and _SHA256.fullmatch(self.config_sha256) is not None,
+                 'config_sha256 is a lowercase SHA-256')
 
 
 @dataclass(frozen=True)
@@ -591,6 +656,9 @@ class _Report:
     plan: dict | None
     reconciliation: tuple | None
     execution: tuple | None
+    checks: tuple = ()
+    preflight: object = None
+    config_sha256: object = None
 
 
 def _report(body, environment):
@@ -619,9 +687,12 @@ def _report(body, environment):
         _object(error, _ERROR)
         _check(isinstance(error['kind'], str) and (error['type'] is None or isinstance(error['type'], str)))
     gates = document['gates']
+    checks = ()
     if gates is not None:
         _object(gates, _GATES)
         _check(gates['passed'] is None or type(gates['passed']) is bool)
+        checks = _checks(gates['checks'], environment)
+        _check(gates['passed'] is _gates_passed(checks))  # KI-33 §6, check 2: CL-09 §6.2
         gates = gates['passed']
     else:
         gates = 'NOT_RUN'
@@ -629,14 +700,43 @@ def _report(body, environment):
     reconciliation = (None if document['reconciliation'] is None
                       else _reconciliation_block(document['reconciliation']))
     execution = None if document['execution'] is None else _execution_block(document['execution'])
-    blocks = (document['plan'], document['reconciliation'], document['execution'])
+    blocks = (document['plan'], document['reconciliation'], document['execution'], document['gates'])
     _check(configuration is not None or all(block is None for block in blocks))
     if plan is not None:
         _check(plan['op_id'] == document['op_id'])
+    preflight = document['preflight']
     return _Report(command, arguments['mode'], arguments['operation'], arguments['release'], arguments['resume'],
                    exit_code, op_id, started_at, finished_at,
                    None if error is None else error['kind'], None if error is None else error['type'],
-                   gates, plan, reconciliation, execution)
+                   gates, plan, reconciliation, execution, checks,
+                   preflight.get('result') if type(preflight) is dict else None, provenance['config_sha256'])
+
+
+def _checks(value, environment):
+    """KI-33 §6, check 1, for the ``checks`` of one gates block: each with the four keys of CL-09 §9.2,
+    a non-empty name and a known result, no check twice and, in DEV, the three of CL-09 §6.1."""
+    found = []
+    for item in _list(value):
+        check = _object(item, _CHECK)
+        _check(isinstance(check['check'], str) and check['check'] != '' and isinstance(check['detail'], str)
+               and isinstance(check['permission'], str))
+        _check(isinstance(check['result'], str) and check['result'] in _CHECK_RESULTS)
+        found.append((check['check'], check['result']))
+    names = [name for name, _ in found]
+    _check(len(set(names)) == len(names))
+    if environment is Environment.DEV:
+        _check(set(DEV_CHECKS) <= set(names))
+    return tuple(found)
+
+
+def _gates_passed(checks):
+    """CL-09 §6.2: no check gives null; any FAILED gives false; else any NOT_CONCLUDED gives null."""
+    results = {result for _, result in checks}
+    if not results:
+        return None
+    if 'FAILED' in results:
+        return False
+    return None if 'NOT_CONCLUDED' in results else True
 
 
 def _plan_block(value, environment):
@@ -683,14 +783,54 @@ def _execution_block(value):
     attempt = _enum(block['attempt'], Attempt)
     units = tuple((_parse(_object(unit, _EXECUTED)['unit'], UnitId.parse), _enum(unit['outcome'], UnitOutcome))
                   for unit in _list(block['units']))
-    return attempt, units
+    cause = None if block['cause'] is None else _enum(block['cause'], EndCause)
+    return attempt, units, cause
 
 
 def _plan_exit(plan, gates):
-    """CL-09 §8.2, ``plan`` column."""
+    """CL-09 §8.2, ``plan`` column. The checks run only after an EXECUTABLE plan (CL-09 §6.2), so a
+    plan of another status that carries them has no exit code (KI-33 §6, check 2)."""
     if plan['status'] is PlanStatus.EXECUTABLE:
         return {True: 0, False: 1, None: 3}.get(gates)
+    if gates != 'NOT_RUN':
+        return None
     return 0 if plan['status'] is PlanStatus.NOTHING_TO_DO else 1
+
+
+def _execution_exit(attempt, cause, outcomes):
+    """CL-09 §8.3, the whole table: (Attempt, EndCause or None, unit outcomes) to the exit code."""
+    if attempt is Attempt.CONCLUDED and cause is None:
+        if outcomes <= {UnitOutcome.PROMOTED}:
+            return 0
+        return 3 if outcomes & {UnitOutcome.UNRESOLVED, UnitOutcome.NOT_STARTED} else 1
+    if attempt is Attempt.ENDED and cause is not None:
+        return 3
+    return 70
+
+
+def _write_exit(report):
+    """KI-33 §6, check 2, for a promote or repair that ran the checks: the exit code is the one CL-09 §8
+    gives to its ``passed`` and to the rest of the report. ``true`` is not constrained here: such a
+    report carries no FAILED, and the SL-05 reads nothing else from it."""
+    if report.gates == 'NOT_RUN' or report.gates is True:
+        return True
+    if report.command == 'reconcile':
+        # CL-09 §6.2: the CLI refuses the repair before reconcile_operation, 1 with false, 3 with null.
+        return report.error_kind == 'GATES' and report.exit_code == (1 if report.gates is False else 3)
+    if report.plan is None or report.plan['status'] is not PlanStatus.EXECUTABLE:
+        return False  # the promote runs the checks only after an EXECUTABLE plan (CL-09 §6.2)
+    attempt, units, cause = report.execution if report.execution is not None else (None, (), None)
+    if report.gates is None:
+        # CL-09 §8.3 with gates null: ENDED(INVALID_CONTEXT) before any port, exit 3 (N2).
+        return report.exit_code == 3 and attempt is Attempt.ENDED and cause is EndCause.INVALID_CONTEXT
+    outcomes = {outcome for _, outcome in units}
+    if outcomes & _EXECUTED_OUTCOMES or cause is EndCause.INVALID_CONTEXT:
+        return False  # with false no unit runs, and INVALID_CONTEXT comes only with null
+    if report.exit_code == 70:
+        return report.error_kind == 'DEFECT'  # CL-09 §8.5: another exception, with the blocks computed
+    if report.execution is None:
+        return False
+    return report.exit_code == _execution_exit(attempt, cause, outcomes)
 
 
 def _inspect_exit(groups):
@@ -776,6 +916,35 @@ class _Classifier:
         except _Malformed:
             return None, ReadClass.INDETERMINATE
 
+    def invocation(self, invocation):
+        """(report, None) or (None, class) for one CLI invocation: its report, bound to the invocation and
+        to this destination (KI-33 §6, checks 3 to 5)."""
+        report, status = self.report(invocation.report)
+        if report is not None and not (
+                report.config_sha256 == self.obs.config_sha256
+                and report.op_id == invocation.op_id and report.exit_code == invocation.exit_code
+                and (report.gates == 'NOT_RUN' or report.preflight == 'MATCH')):
+            report, status = None, ReadClass.INDETERMINATE
+        return report, status
+
+    def gate_findings(self, label, report, step):
+        """SL-05 (KI-33 §6) from the gates of one report that passed checks 1 to 5: one FAILURE per
+        FAILED check, the check as subject, if no consumed write comes after the report (check 6). A
+        NOT_CONCLUDED check is listed as a reading that did not conclude; it never fails by itself."""
+        if report.gates == 'NOT_RUN':
+            return
+        if any(write.step > step for write in self.obs.writes.values()):
+            self.add('SH-04', Outcome.INCONCLUSIVE, f'{label}:gates',
+                     (('reading', ReadClass.INDETERMINATE.value), ('gates', 'superseded')))
+            return
+        for check, result in report.checks:
+            if result == 'FAILED':
+                self.add('SL-05', Outcome.FAILURE, check, (('report', label),))
+            elif result == 'NOT_CONCLUDED':
+                self.failed(f'{label}:gates:{check}', ReadClass.INDETERMINATE)
+        if report.gates is None and all(result != 'NOT_CONCLUDED' for _, result in report.checks):
+            self.failed(f'{label}:gates', ReadClass.INDETERMINATE)
+
     def inside(self, report):
         return self.obs.started_at <= report.started_at and report.finished_at <= self.obs.finished_at
 
@@ -799,9 +968,12 @@ class _Classifier:
     def writes(self):
         found = []
         for op_id in sorted(self.obs.writes, key=str):
-            report, status = self.report(self.obs.writes[op_id])
+            invocation = self.obs.writes[op_id]
+            report, status = self.invocation(invocation)
             if report is not None and (report.op_id != op_id or not (
                     report.command == 'promote' or (report.command == 'reconcile' and report.mode == 'repair'))):
+                report, status = None, ReadClass.INDETERMINATE
+            if report is not None and not _write_exit(report):
                 report, status = None, ReadClass.INDETERMINATE
             if report is None:
                 self.failed(f'write-report:{op_id}', status)
@@ -814,10 +986,11 @@ class _Classifier:
                 for unit, outcome in report.execution[1]:
                     if outcome in (UnitOutcome.REFUSED, UnitOutcome.FAILED):
                         self.add('SL-04', Outcome.FAILURE, f'{op_id}/{unit}', (('outcome', outcome.value),))
+            self.gate_findings(f'write-report:{op_id}', report, invocation.step)
         return found
 
     def plan(self):
-        report, status = self.report(self.obs.plan)
+        report, status = self.invocation(self.obs.plan)
         # The health plan is the default plan: no --release and no --resume (CL-09 §7.1, §7.3).
         if report is not None and (report.command != 'plan' or report.release is not None
                                    or report.resume is not False or not self.inside(report)):
@@ -837,8 +1010,7 @@ class _Classifier:
         self.plan_now = plan['now']
         if plan['status'] is PlanStatus.EXECUTABLE:
             self.gates = {True: 'PASSED', False: 'FAILED', None: 'NOT_CONCLUDED'}[report.gates]
-            if report.gates is None:
-                self.failed('plan:gates', ReadClass.INDETERMINATE)
+            self.gate_findings('plan', report, self.obs.plan.step)
             self.winner = plan['winner']
             for unit, reasons in plan['units']:
                 for reason in KNOWN_REASONS:

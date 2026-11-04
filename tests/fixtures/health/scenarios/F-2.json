@@ -443,20 +443,27 @@
   ]
  },
  "coherent": true,
+ "config_sha256": "fbcca18f375f55daa09da383b9613bc2a4fce7e73632bfe54075417fcfed9117",
  "environment": "DEV",
  "finished_at": "2026-10-19T12:01:03.000000Z",
  "inspect": {
   "report": "reports/F-2.inspect.json"
  },
  "plan": {
-  "report": "reports/F-2.plan.json"
+  "exit_code": 0,
+  "op_id": "op-promote-r9000-a1",
+  "report": "reports/F-2.plan.json",
+  "step": 1
  },
  "scenario": "F-2",
  "started_at": "2026-10-19T12:01:00.000000Z",
  "story": "403 no estado final de python3-13; a tentativa termina",
  "writes": {
   "op-promote-r200-a1": {
-   "report": "reports/F-2.promote.json"
+   "exit_code": 3,
+   "op_id": "op-promote-r200-a1",
+   "report": "reports/F-2.promote.json",
+   "step": 0
   }
  }
 }

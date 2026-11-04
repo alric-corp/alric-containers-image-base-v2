@@ -251,7 +251,8 @@ class StableAgeTests(unittest.TestCase):
     def test_without_concluded_readings_there_is_no_healthy(self):
         # Every reading of H-1 left out in turn: never HEALTHY, even with the same stable.
         base = observation('H-1')
-        cases = [replace(base, plan=Read.indeterminate()), replace(base, inspect=Read.unavailable()),
+        cases = [replace(base, plan=replace(base.plan, report=Read.indeterminate())),
+                 replace(base, inspect=Read.unavailable()),
                  replace(base, catalog=replace(base.catalog, states={})),
                  replace(base, catalog=replace(base.catalog, stable={})),
                  replace(base, catalog=replace(base.catalog, histories={})),
