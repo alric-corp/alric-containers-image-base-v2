@@ -6,6 +6,7 @@ and run the two helpers embedded in the file (``oidc_token.py`` and ``check_repo
 synthetic inputs, with no network and no AWS. Standard library only.
 """
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -549,6 +550,18 @@ DIGEST = 'c' * 64
 VERSION = f'0.1.0.dev0+g{SHA}'
 POLICY_FILES = {'producers.json': b'{"producers": []}\n', 'promotion/DEV.json': b'{"dev": true}\n',
                 'promotion/HOM.json': b'{"hom": true}\n', 'quarantine.json': b'{"quarantine": []}\n'}
+# A ReleaseRef of CL-09 §9.4: str(ReleaseRef) is factory/v2@r100-a1, the long form of --release (§7.1).
+REF = {'producer': {'owner_id': 10, 'repository': 'factory/v2', 'repository_id': 100}, 'release_id': 'r100-a1'}
+RELEASE_FAILS = 'plan.release is the release of the window record'
+# The (mode, command, label) of the two modes that compare the release.
+RELEASE_MODES = (('plan-go', 'plan', '2-plan'), ('promote', 'promote', '3-promote'))
+
+
+def _release(ref=REF):
+    """A Release of CL-09 §9.4, {"images", "ref", "source_sha", "units"}: producer and release_id live in ref."""
+    return {'images': [{'artifact': 'go1-26', 'build_tag': '041126-1200-r100-a1', 'digest': 'sha256:' + '1' * 64},
+                       {'artifact': 'go1-26-dev', 'build_tag': '041126-1200-r100-a1', 'digest': 'sha256:' + '2' * 64}],
+            'ref': copy.deepcopy(ref), 'source_sha': 'a' * 40, 'units': ['go1-26']}
 
 
 class CheckReportTests(unittest.TestCase):
@@ -578,8 +591,7 @@ class CheckReportTests(unittest.TestCase):
                 'policies': [{'path': name, 'sha256': hashlib.sha256(data).hexdigest()}
                              for name, data in sorted(POLICY_FILES.items())]},
             'plan': {'op_id': OP, 'environment': 'DEV', 'resume': False, 'status': 'EXECUTABLE',
-                     'release': {'producer': {'owner_id': 10, 'repository': 'factory/v2', 'repository_id': 100},
-                                 'release_id': 'r100-a1'}},
+                     'release': _release()},
             'gates': {'passed': True, 'checks': []},
             'reconciliation': None,
         }
@@ -647,8 +659,9 @@ class CheckReportTests(unittest.TestCase):
             (change(('gates', 'passed'), 1), 'gates.passed is true'),
             (change(('preflight', 'result'), 'MISMATCH'), 'preflight.result is MATCH'),
             (change(('preflight', 'result'), 'NOT_CONCLUDED'), 'preflight.result is MATCH'),
-            (change(('plan', 'release', 'release_id'), 'r100-a2'), 'plan.release is the release of the window record'),
-            (change(('plan', 'release'), None), 'plan.release is the release of the window record'),
+            (change(('plan', 'release', 'ref', 'release_id'), 'r100-a2'), RELEASE_FAILS),
+            (change(('plan', 'release', 'ref'), None), RELEASE_FAILS),
+            (change(('plan', 'release'), None), RELEASE_FAILS),
             (change(('plan', 'resume'), True), 'plan.resume is the resume of the dispatch'),
             (change(('plan', 'resume'), 'false'), 'plan.resume is the resume of the dispatch'),
             (change(('plan', 'op_id'), 'op-promote-r4100-a1'), 'plan.op_id is the op_id of this run'),
@@ -705,6 +718,76 @@ class CheckReportTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('plan.release is the release of the window record', summary['failed'])
 
+    def test_the_release_of_cl09_in_both_forms_and_both_modes(self):
+        """The Release of CL-09 §9.4 is the release of the record, in the short and the long form."""
+        for mode, command, label in RELEASE_MODES:
+            for requested in ('r100-a1', 'factory/v2@r100-a1'):
+                with self.subTest(mode=mode, requested=requested):
+                    code, summary, out = self._run(mode, self._report(command, label), label=label, release=requested)
+                    self.assertEqual((code, summary['failed'], summary['holds']), (0, [], True))
+                    self.assertNotIn('::error::', out)
+
+    def test_a_divergent_release_is_refused_in_both_modes(self):
+        """Another release_id in either form, or, in the long form, another repository of the producer."""
+        for mode, command, label in RELEASE_MODES:
+            verdict = 'NO_GO' if mode == 'plan-go' else 'inconsistent report'
+            for requested in ('r100-a2', 'r101-a1', 'factory/v2@r100-a2', 'factory/v3@r100-a1', 'other/v2@r100-a1'):
+                with self.subTest(mode=mode, requested=requested):
+                    code, summary, out = self._run(mode, self._report(command, label), label=label, release=requested)
+                    self.assertEqual((code, summary['failed']), (1, [RELEASE_FAILS]))
+                    self.assertIn(f'::error::{verdict}: {RELEASE_FAILS}', out)
+            report = self._report(command, label)
+            report['plan']['release']['ref']['producer']['repository'] = 'factory/v3'
+            with self.subTest(mode=mode, producer='factory/v3'):
+                self.assertEqual(self._run(mode, report, label=label, release='factory/v2@r100-a1')[1]['failed'],
+                                 [RELEASE_FAILS])
+                # The short form names no producer: CL-09 §7.3 resolves it to the only accepted one.
+                self.assertEqual(self._run(mode, report, label=label, release='r100-a1')[0], 0)
+
+    def test_the_flat_release_read_by_slice_1_is_refused(self):
+        """KI21-D-F01: a ReleaseRef in the place of the Release is not the release of the record."""
+        mixed = _release(dict(REF, release_id='r100-a2'))
+        mixed.update(copy.deepcopy(REF))
+        for mode, command, label in RELEASE_MODES:
+            for release in (copy.deepcopy(REF), mixed):
+                for requested in ('r100-a1', 'factory/v2@r100-a1'):
+                    with self.subTest(mode=mode, release=sorted(release), requested=requested):
+                        report = self._report(command, label)
+                        report['plan']['release'] = release
+                        code, summary, _ = self._run(mode, report, label=label, release=requested)
+                        self.assertEqual((code, summary['failed']), (1, [RELEASE_FAILS]))
+
+    def test_a_release_without_a_ref_or_a_producer_object_is_refused(self):
+        def without(key):
+            release = _release()
+            del release[key]
+            return release
+
+        def ref(**changes):
+            value = copy.deepcopy(REF)
+            for key, item in changes.items():
+                if item is KeyError:
+                    del value[key]
+                else:
+                    value[key] = item
+            return _release(value)
+
+        variants = {
+            'no ref': without('ref'), 'ref null': _release(None), 'ref text': _release('factory/v2@r100-a1'),
+            'ref list': _release([REF]), 'no producer': ref(producer=KeyError), 'producer null': ref(producer=None),
+            'producer text': ref(producer='factory/v2'), 'producer list': ref(producer=[REF['producer']]),
+            'no release_id': ref(release_id=KeyError), 'release_id number': ref(release_id=100),
+            'release text': 'factory/v2@r100-a1', 'release list': [_release()],
+        }
+        for mode, command, label in RELEASE_MODES:
+            for name, release in variants.items():
+                for requested in ('r100-a1', 'factory/v2@r100-a1'):
+                    with self.subTest(mode=mode, variant=name, requested=requested):
+                        report = self._report(command, label)
+                        report['plan']['release'] = release
+                        code, summary, _ = self._run(mode, report, label=label, release=requested)
+                        self.assertEqual((code, summary['failed']), (1, [RELEASE_FAILS]))
+
     def test_resume_requested(self):
         report = self._report()
         report['plan']['resume'] = True
@@ -742,7 +825,7 @@ class CheckReportTests(unittest.TestCase):
         self.assertEqual((code, summary['failed']), (0, []))
         self.assertEqual(self._run('close', self._inspect('4-close', 3), 3, label='4-close')[0], 0)
         report = self._report('promote', '3-promote')
-        report['plan']['release']['release_id'] = 'r100-a9'
+        report['plan']['release']['ref']['release_id'] = 'r100-a9'
         code, summary, out = self._run('promote', report, label='3-promote')
         self.assertEqual(code, 1)
         self.assertIn('::error::inconsistent report: plan.release is the release of the window record', out)

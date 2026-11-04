@@ -131,7 +131,7 @@ Cada invocação da CLI (passos 9 a 12) segue a mesma forma:
 | 1. registro completo | operador, antes do disparo | o workflow não lê o registro; recebe dele o SHA, a release, a janela e o `config_sha256` |
 | 2. versionamento habilitado há 15 minutos | operador, antes do disparo | o gate da CLI vê o versionamento ligado, não há quanto tempo |
 | 3. `inspect` com 0 | passo 9 | saída 0; **[PROP]** mais estrito que a CL-09, que aceita pendências listadas no registro: o workflow não as recebe, e qualquer pendência é NO_GO |
-| 4. `plan` com o `op_id` do `promote` | passo 10 | saída 0; `plan.status` `EXECUTABLE`; `plan.release` igual à release do registro (o `release_id` e, na forma longa, o repositório); `preflight.result` `MATCH`; `gates.passed` exatamente `true`; `provenance.config_sha256` igual ao do registro; `provenance.policies` igual aos arquivos de `policies/` do commit autorizado |
+| 4. `plan` com o `op_id` do `promote` | passo 10 | saída 0; `plan.status` `EXECUTABLE`; `plan.release` igual à release do registro, lida em `plan.release.ref`, a `ReleaseRef` do `Release` da CL-09 §9.4 (o `release_id` e, na forma longa, o `repository` do produtor; sem `ref` objeto ou sem `producer` objeto, NO_GO); `preflight.result` `MATCH`; `gates.passed` exatamente `true`; `provenance.config_sha256` igual ao do registro; `provenance.policies` igual aos arquivos de `policies/` do commit autorizado |
 | 5. GO só com todos | passos 8 a 10 | qualquer divergência para o job sem escrita |
 
 - **Vínculo de cada relatório com o run**, em todos os modos:

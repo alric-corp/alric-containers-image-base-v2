@@ -319,13 +319,18 @@ jobs:
 
 
           def winner_is(release, requested):
-              """The winner of the plan is the release of the window record (CL-09 §10.3, item 4)."""
-              if not isinstance(release, dict) or not isinstance(release.get('producer'), dict):
+              """The winner of the plan is the release of the window record (CL-09 §10.3, item 4).
+
+              release is a Release of CL-09 §9.4, {"images", "ref", "source_sha", "units"}: producer and
+              release_id are read only in its ref, a ReleaseRef {"producer": {...}, "release_id"}.
+              """
+              ref = release.get('ref') if isinstance(release, dict) else None
+              if not isinstance(ref, dict) or not isinstance(ref.get('producer'), dict):
                   return False
               long = _LONG.fullmatch(requested)
               if long is not None:
-                  return release.get('release_id') == long[2] and release['producer'].get('repository') == long[1]
-              return _SHORT.fullmatch(requested) is not None and release.get('release_id') == requested
+                  return ref.get('release_id') == long[2] and ref['producer'].get('repository') == long[1]
+              return _SHORT.fullmatch(requested) is not None and ref.get('release_id') == requested
 
 
           def _object(value):
