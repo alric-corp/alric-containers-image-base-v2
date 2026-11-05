@@ -435,6 +435,27 @@ class ValidationTests(RunnerCase):
     def test_a_usage_error_never_prints_a_value(self):
         self.refused(self.argv() + ['--unknown', ACCOUNT, f'arn:aws:iam::{ACCOUNT}:role/{ROLE}'])
 
+    def test_a_session_outside_the_pattern_is_refused_even_when_the_profile_names_it(self):
+        # The profile names the same session, so only the pattern of §9.2 (D-A7) decides.
+        for session in ('github-r1-a1', 'kiro-ki11-r1-a1', 'xkiro-ki08-r1', 'kiro-ki08-', 'kiro-ki08--r1',
+                        'Kiro-ki08-r1', 'kiro-ki08-R1', 'kiro-ki08_r1', 'kiro-ki08.r1'):
+            with self.subTest(session=session):
+                self.write_profile(drop=('role_session_name',), extra=(f'role_session_name = {session}',))
+                self.sim.requests.clear()
+                stderr = self.refused(self.argv(session_name=session))
+                self.assertIn('--session-name does not match', stderr)
+                self.assertNotIn('is not the role_session_name of the profile', stderr)
+
+    def test_the_session_name_is_bounded_at_64_characters(self):
+        longest = 'kiro-ki08-' + 'a' * 54
+        self.assertEqual(len(longest), runner.SESSION_MAX)
+        too_long = longest + 'a'
+        self.write_profile(drop=('role_session_name',), extra=(f'role_session_name = {too_long}',))
+        self.assertIn('--session-name does not match', self.refused(self.argv(session_name=too_long)))
+        self.write_profile(drop=('role_session_name',), extra=(f'role_session_name = {longest}',))
+        self.sim = Simulator(caller_session=longest)
+        self.assertEqual(self.main(self.argv(session_name=longest)), runner.EXIT_PASS, self.stdout + self.stderr)
+
     def test_the_out_directory_exists_or_is_inside_git(self):
         (self.tmp / 'out').mkdir()
         self.assertIn('--out already exists', self.refused(out_created=True))
@@ -591,6 +612,19 @@ class NoGoTests(RunnerCase):
                 failed = [item['check'] for item in report['preflight']['checks'] if item['result'] == 'FAIL']
                 self.assertTrue(failed and all(name.startswith('identity') for name in failed), failed)
                 __import__('shutil').rmtree(self.tmp / 'out')
+
+    def test_an_account_that_differs_from_the_one_in_the_caller_arn(self):
+        # GetCallerIdentity answers the expected ARN with another Account: only the account check decides.
+        body = (f'<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
+                f'<GetCallerIdentityResult><Arn>arn:aws:sts::{ACCOUNT}:assumed-role/{ROLE}/{SESSION}</Arn>'
+                f'<UserId>AROAEXAMPLE:{SESSION}</UserId><Account>111122223333</Account></GetCallerIdentityResult>'
+                f'<ResponseMetadata><RequestId>r</RequestId></ResponseMetadata></GetCallerIdentityResponse>'
+                ).encode('utf-8')
+        self.sim.faults.append((lambda item: item.get('operation') == 'GetCallerIdentity',
+                                lambda: _response(200, body), False))
+        report = self.no_go()
+        failed = [item['check'] for item in report['preflight']['checks'] if item['result'] == 'FAIL']
+        self.assertEqual(failed, ['identity: account'])
 
     def test_the_role_name_comes_from_the_configured_arn(self):
         self.write_profile(drop=('role_arn',), extra=(f'role_arn = arn:aws:iam::{ACCOUNT}:role/another-role',))
@@ -857,6 +891,25 @@ class JudgementTests(RunnerCase):
                 self.assertEqual(results['H-16']['steps'][0]['driver_sends'], 1)
                 __import__('shutil').rmtree(self.tmp / 'out')
 
+    def test_h16_two_sends_are_a_failure_even_if_the_driver_let_each_one_out(self):
+        # Two gets of the driver, one send each, inside the one step of H-16: the scenario counts the sends
+        # itself instead of relying on the guard of the driver alone.
+        real = runner.S3Transport
+
+        class Twice(real):
+            def get(self, key):
+                if self._client.meta.region_name == runner.OTHER_REGION:
+                    try:
+                        super().get(key)
+                    except runner.StorageError:
+                        pass
+                return super().get(key)
+        with mock.patch.object(runner, 'S3Transport', Twice):
+            results, _ = self.results(runner.EXIT_FAIL)
+        self.assertEqual(results['H-16']['result'], sc.FAIL)
+        self.assertEqual(results['H-16']['steps'][0]['driver_sends'], 2)
+        self.assertEqual([item['check'] for item in results['H-16']['checks'] if not item['ok']], ['exactly one send'])
+
     def test_a_5xx_makes_the_scenario_inconclusive_and_is_never_repeated(self):
         self.sim.faults.append((lambda item: item.get('key', '').endswith('state/go1-26.json')
                                 and item.get('key', '').startswith(PREFIX) and item['operation'] == 'PutObject',
@@ -965,6 +1018,37 @@ class ObserverTests(RunnerCase):
         client.meta.events.register_first('before-sign.s3', drop)
         with self.assertRaises(runner.Refused):
             observer.head_bucket('versioned')
+        self.assertEqual(self.sim.s3(), [])
+
+    def test_the_parameter_layer_refuses_a_bucket_that_is_not_a_conformance_bucket(self):
+        observer = self.observer()
+        client = observer.holder.client
+        for bucket in (f'{ACCOUNT}-distroless-v2-records-dev', f'{ACCOUNT}-distroless-v2-tfstate', 'example-bucket'):
+            with self.subTest(bucket=bucket):
+                with self.assertRaises(runner.Refused) as caught:
+                    client.head_bucket(Bucket=bucket, ExpectedBucketOwner=ACCOUNT)
+                self.assertIn('the bucket is not a conformance bucket', str(caught.exception))
+        self.assertEqual(self.sim.s3(), [])
+        self.assertEqual(observer.holder._sends, 0)
+
+    def test_the_wire_layer_refuses_another_host_and_plain_http(self):
+        # The parameters are within the boundary; the URL is changed after them, so only the wire check decides.
+        rewrites = {
+            'another bucket': lambda url: url.replace(runner.VERSIONED_BUCKET, 'example-bucket', 1),
+            'another region': lambda url: url.replace('.s3.us-east-1.', '.s3.us-east-2.', 1),
+            'plain http': lambda url: url.replace('https://', 'http://', 1),
+        }
+        for name, rewrite in rewrites.items():
+            with self.subTest(case=name):
+                observer = self.observer()
+
+                def redirect(request=None, rewrite=rewrite, **kwargs):
+                    request.url = rewrite(request.url)
+                observer.holder.client.meta.events.register_first('before-sign.s3', redirect)
+                with self.assertRaises(runner.Refused) as caught:
+                    observer.head_bucket('versioned')
+                self.assertIn('only to the two conformance buckets', str(caught.exception))
+                self.assertEqual(observer.holder._sends, 0)
         self.assertEqual(self.sim.s3(), [])
 
     def test_the_cleanup_never_deletes_outside_the_prefix(self):
