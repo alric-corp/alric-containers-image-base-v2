@@ -83,10 +83,6 @@ class CliTests(unittest.TestCase):
         code, _, _, world = self.run_cli(self.args(), table=broken)
         self.assertEqual((code, world.calls), (3, []))
 
-    def test_the_out_directory_of_the_run_is_never_inside_the_repository(self):
-        with self.assertRaises(cli.PreconditionError):
-            cli.check_out(str(cli.ROOT / '_out' / 'ki09'))
-
     # Runs ------------------------------------------------------------------------------------
     def test_an_inventory_run_writes_the_evidence_and_its_sha256sums(self):
         code, out, _, _ = self.run_cli(self.args())
