@@ -427,6 +427,14 @@ class ValidationTests(RunnerCase):
                 self.sim.requests.clear()
                 self.refused(argv)
 
+    def test_the_records_and_state_buckets_are_refused_by_name(self):
+        self.assertIn('the records bucket', self.refused(self.argv(bucket=f'{ACCOUNT}-distroless-v2-records-dev')))
+        self.assertIn('the Terraform state bucket',
+                      self.refused(self.argv(unversioned_bucket=f'{ACCOUNT}-distroless-v2-tfstate')))
+
+    def test_a_usage_error_never_prints_a_value(self):
+        self.refused(self.argv() + ['--unknown', ACCOUNT, f'arn:aws:iam::{ACCOUNT}:role/{ROLE}'])
+
     def test_the_out_directory_exists_or_is_inside_git(self):
         (self.tmp / 'out').mkdir()
         self.assertIn('--out already exists', self.refused(out_created=True))
@@ -602,6 +610,26 @@ class NoGoTests(RunnerCase):
         self.assertEqual([item['check'] for item in report['preflight']['checks']][-1], 'sts endpoint')
         self.assertFalse([item for item in self.sim.requests if item['operation'] == 'GetCallerIdentity'])
         self.assertIs(runner.sts_client, real)
+
+    def test_a_credential_that_is_not_the_web_identity_of_the_job(self):
+        real = runner.open_session
+
+        def static(core, profile):
+            real(core, profile)
+            return runner.boto3.session.Session(botocore_session=core, aws_access_key_id='AKIAIOSFODNN7EXAMPLE',
+                                                aws_secret_access_key='wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY')
+        with mock.patch.object(runner, 'open_session', static):
+            report = self.no_go()
+        self.assertEqual([item['check'] for item in report['preflight']['checks']][-1], 'credential source')
+        self.assertEqual(self.sim.requests, [], 'no STS request either')
+
+    def test_a_bucket_in_another_region(self):
+        self.sim.buckets[runner.VERSIONED_BUCKET].region = 'us-west-2'
+        self.sim.redirect = (301, 'PermanentRedirect')
+        self.sim.faults.append((lambda item: item.get('operation') == 'HeadBucket',
+                                lambda: _response(200, b'', {'x-amz-bucket-region': 'us-west-2'}), False))
+        report = self.no_go(s3_allowed=True)
+        self.assertEqual([item['check'] for item in report['preflight']['checks']][-1], 'versioned: HeadBucket')
 
     def test_wrong_versioning(self):
         for role, status in (('versioned', 'Suspended'), ('versioned', None), ('unversioned', 'Enabled')):
@@ -921,8 +949,10 @@ class ObserverTests(RunnerCase):
         }
         for name, attempt in attempts.items():
             with self.subTest(case=name):
-                with self.assertRaises(runner.Refused):
+                with self.assertRaises(runner.Refused) as caught:
                     attempt()
+                if name in ('delete without the owner', 'wrong owner'):  # the parameter layer, before signing
+                    self.assertIn('ExpectedBucketOwner is missing or wrong', str(caught.exception))
         self.assertEqual(self.sim.s3(), [])
         self.assertEqual(observer.holder._sends, 0)
 
