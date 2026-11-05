@@ -1,0 +1,434 @@
+{
+  "schema": "factory-distroless.ki09-checks.v1",
+  "source": "CL-10 at the execution SHA (§9.2, §9.3), base 5e50bcaf696158527ee57f4a1a2e08f7292d1c37; role phase from the owner decisions on #20",
+  "lines": [
+    {
+      "id": "I-00",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": true,
+      "origin": "account-inventory",
+      "verification": "identidade",
+      "expected": "Account <conta-dev>; Arn igual a --expected-arn; divergência encerra a fase sem outra chamada"
+    },
+    {
+      "id": "I-01",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": true,
+      "origin": "account-inventory",
+      "verification": "os 4 nomes de bucket da V2",
+      "expected": "HeadBucket com dono esperado: 404 em cada um; 200 ou 403 bloqueiam (nunca adotados)"
+    },
+    {
+      "id": "I-02",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": true,
+      "origin": "account-inventory",
+      "verification": "buckets da V1 e lista da conta",
+      "expected": "ListBuckets sem nome da V2 nem da V1; 404 nos quatro nomes da V1 (um em us-east-2); bucket da V1 vivo bloqueia; 403 num nome da V1 é registro, sem bloquear"
+    },
+    {
+      "id": "I-03",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": true,
+      "origin": "account-inventory",
+      "verification": "repositórios ECR em us-east-1",
+      "expected": "nenhum dos 17 nomes da V2; os demais, registrados"
+    },
+    {
+      "id": "I-03-absent",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": true,
+      "origin": "account-inventory",
+      "verification": "nome reservado não criado",
+      "expected": "RepositoryNotFoundException; existe, acesso negado ou ausência não comprovada bloqueiam"
+    },
+    {
+      "id": "I-04",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": true,
+      "origin": "account-inventory",
+      "verification": "roles por nome e política da V1",
+      "expected": "NoSuchEntity na role de conformidade, nas 6 roles da V1 e na política da V1; presente ou acesso negado bloqueiam"
+    },
+    {
+      "id": "I-04-list",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": false,
+      "origin": "account-inventory",
+      "verification": "lista completa das roles",
+      "expected": "registrada"
+    },
+    {
+      "id": "I-04-operator",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": true,
+      "origin": "external-iam",
+      "verification": "role única (E-9): quatro leituras",
+      "expected": "pela tabela dos requisitos da role (vazia: NOT_PROVEN)",
+      "requirements": true
+    },
+    {
+      "id": "I-05",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": true,
+      "origin": "account-inventory",
+      "verification": "configuração de registry do ECR",
+      "expected": "nenhuma replicação, pull-through cache ou template que cubra image-base ou distroless-v2; scanning e política de registry registrados"
+    },
+    {
+      "id": "I-06",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": true,
+      "origin": "account-inventory",
+      "verification": "confiança no GitHub e no AlricDev",
+      "expected": "provedor presente com audience sts.amazonaws.com; toda outra role do provedor ou com AlricDev aceita pelo owner (nome e SHA-256 canônico) e com vínculo sub; role adicional sem decisão bloqueia"
+    },
+    {
+      "id": "I-06-operator",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": true,
+      "origin": "external-iam",
+      "verification": "trust da role única",
+      "expected": "pela tabela dos requisitos da role (vazia: NOT_PROVEN)",
+      "requirements": true
+    },
+    {
+      "id": "I-07",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": true,
+      "origin": "external-iam",
+      "verification": "principais declarados",
+      "expected": "pela tabela dos requisitos da role (vazia: NOT_PROVEN)",
+      "requirements": true
+    },
+    {
+      "id": "I-08",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": false,
+      "origin": "account-inventory",
+      "verification": "bloqueio de acesso público da conta",
+      "expected": "registrado; NoSuchPublicAccessBlockConfiguration é ausência"
+    },
+    {
+      "id": "I-09",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": false,
+      "origin": "account-inventory",
+      "verification": "trilhas do CloudTrail",
+      "expected": "registradas, com os seletores de evento"
+    },
+    {
+      "id": "I-10",
+      "phase": "inventory",
+      "section": "§9.2",
+      "blocking": false,
+      "origin": "account-inventory",
+      "verification": "Glue e Athena da V1",
+      "expected": "EntityNotFoundException e InvalidRequestException; achado vai ao owner, sem bloquear"
+    },
+    {
+      "id": "R-00",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "account-inventory",
+      "verification": "identidade",
+      "expected": "como I-00"
+    },
+    {
+      "id": "R-01-head",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-bootstrap (bucket de estado) e terraform-dev (os outros três)",
+      "verification": "os 4 buckets: HeadBucket",
+      "expected": "200; BucketRegion us-east-1"
+    },
+    {
+      "id": "R-01-versioning",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-bootstrap (bucket de estado) e terraform-dev (os outros três)",
+      "verification": "os 4 buckets: versionamento",
+      "expected": "Status Enabled no de estado, no de registros e no de conformidade, sem MFADelete; nenhum Status no nunca versionado",
+      "values": {
+        "{account}-distroless-v2-tfstate": "Enabled",
+        "{account}-distroless-v2-records-dev": "Enabled",
+        "{account}-distroless-v2-conformance-dev": "Enabled",
+        "{account}-distroless-v2-conformance-unversioned-dev": null
+      }
+    },
+    {
+      "id": "R-01-ownership",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-bootstrap (bucket de estado) e terraform-dev (os outros três)",
+      "verification": "os 4 buckets: propriedade",
+      "expected": "Rules igual a [{ObjectOwnership: BucketOwnerEnforced}]"
+    },
+    {
+      "id": "R-01-pab",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-bootstrap (bucket de estado) e terraform-dev (os outros três)",
+      "verification": "os 4 buckets: bloqueio de acesso público",
+      "expected": "os quatro campos true"
+    },
+    {
+      "id": "R-01-encryption",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-bootstrap (bucket de estado) e terraform-dev (os outros três)",
+      "verification": "os 4 buckets: criptografia",
+      "expected": "uma regra: AES256 sem KMSMasterKeyID; BucketKeyEnabled false; BlockedEncryptionTypes.EncryptionType [SSE-C]"
+    },
+    {
+      "id": "R-01-policy",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-bootstrap (bucket de estado) e terraform-dev (os outros três)",
+      "verification": "os 4 buckets: política",
+      "expected": "igual, na forma canônica do §4.1, ao fixture do bucket no SHA da execução",
+      "fixtures": {
+        "{account}-distroless-v2-tfstate": "infra/bootstrap/tests/expected/state-bucket-policy.json",
+        "{account}-distroless-v2-records-dev": "infra/dev/tests/expected/records-bucket-policy.json",
+        "{account}-distroless-v2-conformance-dev": "infra/dev/tests/expected/conformance-bucket-policy.json",
+        "{account}-distroless-v2-conformance-unversioned-dev": "infra/dev/tests/expected/conformance-unversioned-bucket-policy.json"
+      }
+    },
+    {
+      "id": "R-01-lifecycle",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-bootstrap (bucket de estado) e terraform-dev (os outros três)",
+      "verification": "os 4 buckets: lifecycle",
+      "expected": "estado e registros: NoSuchLifecycleConfiguration; conformidade: regras A e B do §3.3; nunca versionado: regra A'; filtro de bucket inteiro como {} ou Prefix vazio",
+      "rules": {
+        "{account}-distroless-v2-tfstate": null,
+        "{account}-distroless-v2-records-dev": null,
+        "{account}-distroless-v2-conformance-dev": [
+          {
+            "ID": "expire-after-1-day",
+            "Status": "Enabled",
+            "Filter": {},
+            "Expiration": {
+              "Days": 1
+            },
+            "NoncurrentVersionExpiration": {
+              "NoncurrentDays": 1
+            },
+            "AbortIncompleteMultipartUpload": {
+              "DaysAfterInitiation": 1
+            }
+          },
+          {
+            "ID": "remove-expired-delete-markers",
+            "Status": "Enabled",
+            "Filter": {},
+            "Expiration": {
+              "ExpiredObjectDeleteMarker": true
+            }
+          }
+        ],
+        "{account}-distroless-v2-conformance-unversioned-dev": [
+          {
+            "ID": "expire-after-1-day",
+            "Status": "Enabled",
+            "Filter": {},
+            "Expiration": {
+              "Days": 1
+            },
+            "AbortIncompleteMultipartUpload": {
+              "DaysAfterInitiation": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "R-01-objectlock",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-bootstrap (bucket de estado) e terraform-dev (os outros três)",
+      "verification": "os 4 buckets: Object Lock",
+      "expected": "ObjectLockConfigurationNotFoundError"
+    },
+    {
+      "id": "R-01-tags",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-bootstrap (bucket de estado) e terraform-dev (os outros três)",
+      "verification": "os 4 buckets: tags",
+      "expected": "exatamente as tags do §3.1 com o Purpose do bucket",
+      "tags": {
+        "{account}-distroless-v2-tfstate": {
+          "Root": "infra/bootstrap",
+          "Purpose": "terraform-state"
+        },
+        "{account}-distroless-v2-records-dev": {
+          "Root": "infra/dev",
+          "Purpose": "records"
+        },
+        "{account}-distroless-v2-conformance-dev": {
+          "Root": "infra/dev",
+          "Purpose": "conformance"
+        },
+        "{account}-distroless-v2-conformance-unversioned-dev": {
+          "Root": "infra/dev",
+          "Purpose": "conformance-unversioned"
+        }
+      }
+    },
+    {
+      "id": "R-02",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-dev",
+      "verification": "17 repositórios",
+      "expected": "os 17 na lista; em cada um: registryId <conta-dev>, IMMUTABLE_WITH_EXCLUSION, exclusão [{WILDCARD, stable}], scanOnPush true, AES256 sem kmsKey"
+    },
+    {
+      "id": "R-02-absent",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-dev",
+      "verification": "nome reservado ausente",
+      "expected": "RepositoryNotFoundException"
+    },
+    {
+      "id": "R-02-lifecycle",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-dev",
+      "verification": "lifecycle de cada repositório",
+      "expected": "igual, como JSON, ao arquivo do §10 no SHA da execução",
+      "files": {
+        "image-base": "infra/dev/policies/ecr-lifecycle-image-base.json",
+        "conformance": "infra/dev/policies/ecr-lifecycle-conformance.json"
+      }
+    },
+    {
+      "id": "R-02-policy",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-dev",
+      "verification": "política de cada repositório",
+      "expected": "RepositoryPolicyNotFoundException"
+    },
+    {
+      "id": "R-02-tags",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-dev",
+      "verification": "tags de cada repositório",
+      "expected": "exatamente as tags do §3.1 e do §3.3 (Purpose; Artifact nos image-base-*)"
+    },
+    {
+      "id": "R-03-conformance",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-dev",
+      "verification": "role de conformidade",
+      "expected": "pela tabela dos requisitos da role (vazia: NOT_PROVEN)",
+      "requirements": true
+    },
+    {
+      "id": "R-03-operator",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "external-iam",
+      "verification": "role única (E-9)",
+      "expected": "pela tabela dos requisitos da role (vazia: NOT_PROVEN)",
+      "requirements": true
+    },
+    {
+      "id": "R-04",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "terraform-bootstrap",
+      "verification": "objetos do estado",
+      "expected": "bootstrap/terraform.tfstate e dev/terraform.tfstate com uma versão corrente; nenhum .tflock corrente; sem ler o conteúdo"
+    },
+    {
+      "id": "R-05",
+      "phase": "readback",
+      "section": "§9.3",
+      "blocking": true,
+      "origin": "external-iam",
+      "verification": "trusts completas GitHub e menções a AlricDev",
+      "expected": "o mesmo conjunto aceito no I-06, cada trust igual (SHA-256 canônico) à aceita; provedor presente com a audience"
+    },
+    {
+      "id": "ROLE-00",
+      "phase": "role",
+      "section": "decisão 6631481817, item 5",
+      "blocking": true,
+      "origin": "external-iam",
+      "verification": "identidade",
+      "expected": "Account <conta-dev>; Arn igual a --expected-arn"
+    },
+    {
+      "id": "ROLE-REQ",
+      "phase": "role",
+      "section": "emenda da CL-10, §4.10 (insumo)",
+      "blocking": true,
+      "origin": "external-iam",
+      "verification": "requisitos da role única",
+      "expected": "pela tabela dos requisitos da role (vazia: NOT_PROVEN)",
+      "requirements": true
+    },
+    {
+      "id": "ROLE-HASH-TRUST",
+      "phase": "role",
+      "section": "emenda da CL-10, §4.10 (insumo)",
+      "blocking": true,
+      "origin": "external-iam",
+      "verification": "trust: mudança desde a leitura de referência",
+      "expected": "com --expected-trust-sha256: igual (PASS) ou diferente (NOT_PROVEN, mudou); sem ele, registrado"
+    },
+    {
+      "id": "ROLE-HASH-INLINE",
+      "phase": "role",
+      "section": "emenda da CL-10, §4.10 (insumo)",
+      "blocking": true,
+      "origin": "external-iam",
+      "verification": "inline: mudança desde a leitura de referência",
+      "expected": "com --expected-inline-sha256: igual (PASS) ou diferente (NOT_PROVEN, mudou); sem ele, registrado"
+    }
+  ],
+  "not_proven_by_readback": [
+    "o efeito de cada Deny e de cada permissão em requisições reais (KI-08)",
+    "o comportamento do ECR com imagens (M3-09)",
+    "WORM, que esta fundação não oferece (CL-10 §3.5)"
+  ]
+}

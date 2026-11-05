@@ -1,0 +1,1199 @@
+{
+  "schema": "factory-distroless.ki09-role-requirements.v1",
+  "source": "synthetic test table: every line of the CL-10 amendment \u00a74.10 map (07611e5), not a contract",
+  "rows": [
+    {
+      "id": "T-R1",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role",
+        "I-06-operator"
+      ],
+      "blocking": true,
+      "reading": "GetRole",
+      "kind": "actions_exactly",
+      "params": {
+        "doc": "trust",
+        "actions": [
+          "sts:AssumeRoleWithWebIdentity"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "T-R1-statement",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role",
+        "I-06-operator"
+      ],
+      "blocking": true,
+      "reading": "GetRole",
+      "kind": "statement_count",
+      "params": {
+        "doc": "trust",
+        "equals": 1
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "T-R2",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role",
+        "I-06-operator"
+      ],
+      "blocking": true,
+      "reading": "GetRole",
+      "kind": "principals_exactly",
+      "params": {
+        "doc": "trust",
+        "type": "Federated",
+        "values": [
+          "arn:aws:iam::{account}:oidc-provider/token.actions.githubusercontent.com"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "T-R3",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role",
+        "I-06-operator"
+      ],
+      "blocking": true,
+      "reading": "GetRole",
+      "kind": "condition_values",
+      "params": {
+        "doc": "trust",
+        "operator": "StringEquals",
+        "key": "token.actions.githubusercontent.com:aud",
+        "values": [
+          "sts.amazonaws.com"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "T-R4",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role",
+        "I-06-operator"
+      ],
+      "blocking": true,
+      "reading": "GetRole",
+      "kind": "condition_values",
+      "params": {
+        "doc": "trust",
+        "operator": "StringLike",
+        "key": "token.actions.githubusercontent.com:sub",
+        "values": [
+          "repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881:ref:refs/heads/*"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "T-R4-wildcard",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role",
+        "I-06-operator"
+      ],
+      "blocking": true,
+      "reading": "GetRole",
+      "kind": "condition_wildcards",
+      "params": {
+        "doc": "trust",
+        "operator": "StringLike",
+        "key": "token.actions.githubusercontent.com:sub",
+        "count": 1,
+        "after": "refs/heads/"
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "T-R5",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role",
+        "I-06-operator"
+      ],
+      "blocking": true,
+      "reading": "GetRole",
+      "kind": "conditions_exactly",
+      "params": {
+        "doc": "trust",
+        "conditions": {
+          "StringEquals": {
+            "token.actions.githubusercontent.com:aud": [
+              "sts.amazonaws.com"
+            ]
+          },
+          "StringLike": {
+            "token.actions.githubusercontent.com:sub": [
+              "repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881:ref:refs/heads/*"
+            ]
+          }
+        }
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "T-R6",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role",
+        "I-06-operator"
+      ],
+      "blocking": true,
+      "reading": "GetRole",
+      "kind": "conditions_exactly",
+      "params": {
+        "doc": "trust",
+        "conditions": {
+          "StringEquals": {
+            "token.actions.githubusercontent.com:aud": [
+              "sts.amazonaws.com"
+            ]
+          },
+          "StringLike": {
+            "token.actions.githubusercontent.com:sub": [
+              "repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881:ref:refs/heads/*"
+            ]
+          }
+        }
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-1-path",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRole",
+      "kind": "role_attribute",
+      "params": {
+        "field": "Path",
+        "equals": "/"
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-1-duration",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRole",
+      "kind": "role_attribute",
+      "params": {
+        "field": "MaxSessionDuration",
+        "equals": 3600
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-1-boundary",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRole",
+      "kind": "role_attribute",
+      "params": {
+        "field": "PermissionsBoundary",
+        "absent": true
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-2-inline",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "ListRolePolicies",
+      "kind": "inline_policies",
+      "params": {
+        "count": 1,
+        "named_as_role": true
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-2-managed",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "ListAttachedRolePolicies",
+      "kind": "attached_policies",
+      "params": {
+        "count": 0
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-3-sid",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "sids_unique",
+      "params": {
+        "doc": "inline"
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-3-allow",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "effects_only",
+      "params": {
+        "doc": "inline",
+        "effects": [
+          "Allow"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-3-wildcard",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "no_action_wildcard",
+      "params": {
+        "doc": "inline"
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-3-not",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "forbidden_elements",
+      "params": {
+        "doc": "inline",
+        "elements": [
+          "NotAction",
+          "NotResource",
+          "Principal",
+          "NotPrincipal"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-3-star",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "no_resource_star",
+      "params": {
+        "doc": "inline"
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-3-resources",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "resources_exactly",
+      "params": {
+        "doc": "inline",
+        "resources": [
+          "arn:aws:ecr:{region}:{account}:repository/distroless-v2-conformance",
+          "arn:aws:ecr:{region}:{account}:repository/distroless-v2-conformance-absent",
+          "arn:aws:ecr:{region}:{account}:repository/image-base-*",
+          "arn:aws:ecr:{region}:{account}:repository/ki11-test-*",
+          "arn:aws:s3:::{account}-distroless-v2-conformance-dev",
+          "arn:aws:s3:::{account}-distroless-v2-conformance-dev/runs/*",
+          "arn:aws:s3:::{account}-distroless-v2-conformance-unversioned-dev",
+          "arn:aws:s3:::{account}-distroless-v2-conformance-unversioned-dev/runs/*",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/*",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/evidence/*",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/receipts/*",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/state/*"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-4",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "arns_in_scope",
+      "params": {
+        "doc": "inline",
+        "account": "{account}",
+        "region": "{region}",
+        "global_services": [
+          "s3"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-5",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "forbidden_elements",
+      "params": {
+        "doc": "inline",
+        "elements": [
+          "Condition"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "RG-6",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "max_size",
+      "params": {
+        "doc": "inline",
+        "chars": 10240
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "P-1",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:s3:::{account}-distroless-v2-records-dev",
+        "actions": [
+          "s3:GetBucketPolicy",
+          "s3:GetBucketVersioning",
+          "s3:ListBucket",
+          "s3:ListBucketVersions"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "P-2",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/*",
+        "actions": [
+          "s3:GetObject",
+          "s3:GetObjectVersion"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "P-3-receipts",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/receipts/*",
+        "actions": [
+          "s3:PutObject"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "P-3-evidence",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/evidence/*",
+        "actions": [
+          "s3:PutObject"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "P-3-state",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/state/*",
+        "actions": [
+          "s3:PutObject"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "P-4",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:ecr:{region}:{account}:repository/image-base-*",
+        "actions": [
+          "ecr:BatchGetImage",
+          "ecr:DescribeImages",
+          "ecr:DescribeRepositories",
+          "ecr:PutImage"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "TS-1-versioned",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:s3:::{account}-distroless-v2-conformance-dev",
+        "actions": [
+          "s3:GetBucketPolicy",
+          "s3:GetBucketVersioning",
+          "s3:ListBucket",
+          "s3:ListBucketVersions"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "TS-1-unversioned",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:s3:::{account}-distroless-v2-conformance-unversioned-dev",
+        "actions": [
+          "s3:GetBucketPolicy",
+          "s3:GetBucketVersioning",
+          "s3:ListBucket",
+          "s3:ListBucketVersions"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "TS-2-versioned",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:s3:::{account}-distroless-v2-conformance-dev/runs/*",
+        "actions": [
+          "s3:DeleteObject",
+          "s3:DeleteObjectVersion",
+          "s3:GetObject",
+          "s3:GetObjectVersion",
+          "s3:PutObject"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "TS-2-unversioned",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:s3:::{account}-distroless-v2-conformance-unversioned-dev/runs/*",
+        "actions": [
+          "s3:DeleteObject",
+          "s3:DeleteObjectVersion",
+          "s3:GetObject",
+          "s3:GetObjectVersion",
+          "s3:PutObject"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "TE-1",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:ecr:{region}:{account}:repository/distroless-v2-conformance",
+        "actions": [
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:BatchDeleteImage",
+          "ecr:BatchGetImage",
+          "ecr:CompleteLayerUpload",
+          "ecr:DescribeImages",
+          "ecr:DescribeRepositories",
+          "ecr:InitiateLayerUpload",
+          "ecr:PutImage",
+          "ecr:UploadLayerPart"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "TE-2",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:ecr:{region}:{account}:repository/distroless-v2-conformance-absent",
+        "actions": [
+          "ecr:BatchGetImage",
+          "ecr:DescribeImages",
+          "ecr:DescribeRepositories"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "TE-3",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:ecr:{region}:{account}:repository/ki11-test-*",
+        "actions": [
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:BatchDeleteImage",
+          "ecr:BatchGetImage",
+          "ecr:CompleteLayerUpload",
+          "ecr:CreateRepository",
+          "ecr:DeleteRepository",
+          "ecr:DescribeImages",
+          "ecr:DescribeRepositories",
+          "ecr:InitiateLayerUpload",
+          "ecr:PutImage",
+          "ecr:UploadLayerPart"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PR-1",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "forbidden_on_resources",
+      "params": {
+        "doc": "inline",
+        "resources": [
+          "arn:aws:s3:::{account}-distroless-v2-tfstate",
+          "arn:aws:s3:::{account}-distroless-v2-tfstate/dev/terraform.tfstate"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PR-2-delete",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "forbidden_on_resources",
+      "params": {
+        "doc": "inline",
+        "actions": [
+          "s3:DeleteObject",
+          "s3:DeleteObjectVersion"
+        ],
+        "resources": [
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/state/go1-26.json",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/receipts/x.json",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/other"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PR-2-put",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "forbidden_on_resources",
+      "params": {
+        "doc": "inline",
+        "actions": [
+          "s3:PutObject"
+        ],
+        "resources": [
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/HOM/receipts/x.json",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/other/x.json",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/releases/r1/manifest.json"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PR-3",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "forbidden_actions",
+      "params": {
+        "doc": "inline",
+        "actions": [
+          "s3:PutBucketPolicy",
+          "s3:DeleteBucketPolicy",
+          "s3:PutBucketVersioning",
+          "s3:PutLifecycleConfiguration",
+          "s3:PutEncryptionConfiguration",
+          "s3:PutBucketPublicAccessBlock",
+          "s3:DeletePublicAccessBlock",
+          "s3:PutBucketOwnershipControls",
+          "s3:DeleteBucketOwnershipControls"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PR-4",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "forbidden_on_resources",
+      "params": {
+        "doc": "inline",
+        "actions": [
+          "ecr:BatchDeleteImage",
+          "ecr:DeleteRepository",
+          "ecr:CreateRepository",
+          "ecr:UpdateImageStorageClass",
+          "ecr:PutImageTagMutability",
+          "ecr:PutLifecyclePolicy"
+        ],
+        "resources": [
+          "arn:aws:ecr:{region}:{account}:repository/image-base-go1-26",
+          "arn:aws:ecr:{region}:{account}:repository/image-base-future/child"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PR-5",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "forbidden_on_resources",
+      "params": {
+        "doc": "inline",
+        "actions": [
+          "ecr:PutImage",
+          "ecr:InitiateLayerUpload",
+          "ecr:UploadLayerPart",
+          "ecr:CompleteLayerUpload",
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:BatchDeleteImage",
+          "ecr:CreateRepository",
+          "ecr:DeleteRepository",
+          "ecr:PutLifecyclePolicy",
+          "ecr:SetRepositoryPolicy"
+        ],
+        "resources": [
+          "arn:aws:ecr:{region}:{account}:repository/distroless-v2-conformance-absent"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PR-6",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "forbidden_on_resources",
+      "params": {
+        "doc": "inline",
+        "actions": [
+          "s3:GetObject",
+          "s3:GetObjectVersion",
+          "s3:PutObject",
+          "s3:DeleteObject",
+          "s3:DeleteObjectVersion"
+        ],
+        "resources": [
+          "arn:aws:s3:::{account}-distroless-v2-conformance-dev/outside.json",
+          "arn:aws:s3:::{account}-distroless-v2-conformance-dev/v2/DEV/x.json",
+          "arn:aws:s3:::{account}-distroless-v2-conformance-unversioned-dev/outside.json"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PR-7",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "forbidden_actions",
+      "params": {
+        "doc": "inline",
+        "actions": [
+          "iam:*",
+          "kms:*",
+          "sts:*",
+          "ecr:GetAuthorizationToken"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PR-8",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "destructive_only_on",
+      "params": {
+        "doc": "inline",
+        "actions": [
+          "s3:DeleteObject",
+          "s3:DeleteObjectVersion",
+          "ecr:BatchDeleteImage",
+          "ecr:DeleteRepository"
+        ],
+        "allowed": [
+          "arn:aws:s3:::{account}-distroless-v2-conformance-dev/runs/*",
+          "arn:aws:s3:::{account}-distroless-v2-conformance-unversioned-dev/runs/*",
+          "arn:aws:ecr:{region}:{account}:repository/distroless-v2-conformance",
+          "arn:aws:ecr:{region}:{account}:repository/ki11-test-*"
+        ],
+        "per_action": {
+          "s3:DeleteObject": [
+            "arn:aws:s3:::{account}-distroless-v2-conformance-dev/runs/*",
+            "arn:aws:s3:::{account}-distroless-v2-conformance-unversioned-dev/runs/*"
+          ],
+          "s3:DeleteObjectVersion": [
+            "arn:aws:s3:::{account}-distroless-v2-conformance-dev/runs/*",
+            "arn:aws:s3:::{account}-distroless-v2-conformance-unversioned-dev/runs/*"
+          ],
+          "ecr:BatchDeleteImage": [
+            "arn:aws:ecr:{region}:{account}:repository/distroless-v2-conformance",
+            "arn:aws:ecr:{region}:{account}:repository/ki11-test-*"
+          ],
+          "ecr:DeleteRepository": [
+            "arn:aws:ecr:{region}:{account}:repository/ki11-test-*"
+          ]
+        }
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PT-1",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "test_prefix",
+      "params": {
+        "doc": "inline",
+        "marker_action": "ecr:CreateRepository",
+        "arn_prefix": "arn:aws:ecr:{region}:{account}:repository/",
+        "check": "shape"
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PT-2",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "test_prefix",
+      "params": {
+        "doc": "inline",
+        "marker_action": "ecr:CreateRepository",
+        "arn_prefix": "arn:aws:ecr:{region}:{account}:repository/",
+        "check": "disjoint_prefix",
+        "protected": "image-base-"
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PT-3",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "test_prefix",
+      "params": {
+        "doc": "inline",
+        "marker_action": "ecr:CreateRepository",
+        "arn_prefix": "arn:aws:ecr:{region}:{account}:repository/",
+        "check": "not_covering",
+        "names": [
+          "distroless-v2-conformance"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PT-4",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "test_prefix",
+      "params": {
+        "doc": "inline",
+        "marker_action": "ecr:CreateRepository",
+        "arn_prefix": "arn:aws:ecr:{region}:{account}:repository/",
+        "check": "not_covering",
+        "names": [
+          "distroless-v2-conformance-absent"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PR-9",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "test_prefix",
+      "params": {
+        "doc": "inline",
+        "marker_action": "ecr:CreateRepository",
+        "arn_prefix": "arn:aws:ecr:{region}:{account}:repository/",
+        "check": "not_covering",
+        "names": [
+          "image-base-go1-26",
+          "distroless-v2-conformance",
+          "distroless-v2-conformance-absent"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PR-10",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "forbidden_on_resources",
+      "params": {
+        "doc": "inline",
+        "actions": [
+          "s3:PutObject"
+        ],
+        "resources": [
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/conformance-ecr/run.json",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/ki11/evidence.json"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "PR-11",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "forbidden_actions",
+      "params": {
+        "doc": "inline",
+        "actions": [
+          "ecr:SetRepositoryPolicy",
+          "ecr:UpdateImageStorageClass"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "DEC-14(a)",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "forbidden_actions",
+      "params": {
+        "doc": "inline",
+        "actions": [
+          "s3:PutBucketPolicy",
+          "s3:DeleteBucketPolicy"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "DEC-14(a)-family",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "only_listed_actions_in_family",
+      "params": {
+        "doc": "inline",
+        "family": [
+          "s3:GetBucketPolicy",
+          "s3:PutBucketPolicy",
+          "s3:DeleteBucketPolicy",
+          "s3:GetBucketPolicyStatus"
+        ],
+        "allowed": [
+          "s3:GetBucketPolicy"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "R-03-conformance-absent",
+      "applies_to": [
+        "R-03-conformance"
+      ],
+      "blocking": true,
+      "reading": "GetRole",
+      "kind": "role_exists",
+      "params": {
+        "equals": false
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "I-07-exists",
+      "applies_to": [
+        "I-07"
+      ],
+      "blocking": true,
+      "reading": "GetUser",
+      "kind": "principal_exists",
+      "params": {
+        "equals": true
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "I-07-policies",
+      "applies_to": [
+        "I-07"
+      ],
+      "blocking": true,
+      "reading": "ListAttachedUserPolicies",
+      "kind": "principal_policy_counts",
+      "params": {
+        "attached": 0,
+        "inline": 0
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    },
+    {
+      "id": "I-07-excluded",
+      "applies_to": [
+        "I-07"
+      ],
+      "blocking": true,
+      "reading": "GetUser",
+      "kind": "principal_arn_excludes",
+      "params": {
+        "patterns": [
+          "*/aws-reserved/*",
+          "arn:aws:iam::{account}:role/distroless-v2-*",
+          "arn:aws:iam::{account}:role/itau-github-repo-factory-distroless-v2"
+        ]
+      },
+      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+    }
+  ]
+}
