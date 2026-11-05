@@ -1,0 +1,88 @@
+# Conformidade hospedada do S3 (KI-08, CL-11 §9)
+
+Runner da conformidade hospedada do S3 da CL-11 §9. Ele fica fora de `tests/` e fora do pacote instalado (§9.1) e roda só pelo workflow `.github/workflows/ki08-s3-conformance.yml`, por `workflow_dispatch`, com a role única de pipeline assumida por GitHub OIDC.
+
+A execução espera as condições da decisão do owner: a emenda da CL-10 aceita, a fatia de infra, o apply, o read-back, a permissão de teste do S3 na role, o workflow no `develop`, as variáveis e a janela.
+
+## Como roda
+
+```sh
+# plano: nenhuma chamada AWS; imprime os cenários, as chaves físicas e as chamadas previstas
+PYTHONPATH=<checkout> python -P -m hosted.s3_conformance plan \
+  --window <janela> --base-prefix runs/<janela>/
+
+# execução: só no job do workflow, dentro da janela autorizada (CL-11 §11)
+PYTHONPATH=<checkout> python -P -m hosted.s3_conformance run \
+  --profile distroless-v2-pipeline --account <conta> --region <região> \
+  --session-name kiro-ki08-r<run>-a<tentativa> --bucket <bucket versionado> \
+  --unversioned-bucket <bucket não versionado> --window <janela> --base-prefix runs/<janela>/ \
+  --foundation-applied-at <AAAA-MM-DDTHH:MM:SSZ> --out <diretório novo, fora do Git> \
+  --confirm-window <janela>
+```
+
+O workflow passa a conta, a região e os buckets das variáveis do repositório. O runner os recusa se forem diferentes dos da D-A2 e da D-A4.
+
+## Diferenças em relação ao §9 da CL-11 na base
+
+Cada uma vem de uma decisão do owner (6631481817 e 6637974319 no #20, 6648266892 no #19). A emenda vai escrevê-las na CL-11.
+
+| Onde | Na base | Aqui | Decisão |
+| --- | --- | --- | --- |
+| §9.2, `--profile` | o perfil local do Kiro para a role de conformidade | o perfil de web identity do job: `role_arn`, `web_identity_token_file` e `role_session_name`, sem `source_profile`, sem chave estática e sem outro principal; um perfil de credenciais com o mesmo nome é recusado | 6637974319 |
+| §9.2, ambiente | recusa `AWS_ENDPOINT_URL*`, `AWS_USE_FIPS_ENDPOINT` e `AWS_USE_DUALSTACK_ENDPOINT` | recusa também as variáveis que trariam outra identidade: chaves estáticas, `AWS_PROFILE`, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_SESSION_NAME` e as de credencial de contêiner | 6637974319 |
+| §9.3, passo 2 | o ARN esperado da role de conformidade | `arn:aws:sts::<conta da D-A2>:assumed-role/<role do role_arn configurado>/<sessão>` | 6631481817 |
+| §9.3, abertura; §11.1, etapa 10 | a prova da trust antes do runner | sem prova da trust no runner; a T-3 é do owner | 6637974319 |
+| §9.9 | relatório com a conta e o ARN | relatório e saída mascarados (abaixo); um relatório com resíduo não é gravado | 6648266892 |
+| §9.2, opções | `--keep-objects` e `--with-tls-probe` | recusadas: ficam fora desta fatia, então a H-17 é `NAO_EXECUTADO` e a limpeza sempre roda | 6648266892 |
+
+Tudo o mais segue o §9: a validação do §9.2, o preflight do §9.3, as escritas do §9.4, H-01 a H-16, a classificação do §9.7, a limpeza do §9.8, o relatório e as saídas do §9.9 e o `unverified[]` do §10.
+
+## O que sustenta cada fronteira, e o que ela não cobre
+
+- **Sessão (CL-09 §4.4).** As variáveis e o `Config` padrão vão para a sessão botocore antes de qualquer cliente.
+  - O STS interno da `AssumeRoleWithWebIdentity` herda o `Config` padrão: o `create_client` do botocore 1.43.114 faz o merge. Com perfil explícito, o botocore tira os provedores de ambiente (`disable_env_vars`).
+  - O autoteste prova isso com o provedor real e o envio interceptado.
+  - Não cobre o comportamento de outra versão do botocore.
+- **Sem renovação de credencial.** O passo do runner tem 40 minutos, menos que os 45 minutos depois dos quais o botocore 1.43.114 renovaria uma sessão de 3600 s (`_DEFAULT_ADVISORY_REFRESH_TIMEOUT`, 15 minutos antes do fim). Por isso não há uma segunda `AssumeRoleWithWebIdentity`, e o tempo de vida do token OIDC não importa.
+- **Identidade.** O passo 2 compara a conta e o ARN do chamador com a conta da D-A2 e com a role e a sessão do perfil, antes de qualquer chamada ao S3.
+  - Não prova a trust: a trust não distingue o workflow (6637974319), e qualquer job do repositório numa branch com `id-token: write` pode assumir a role.
+- **Buckets e região.** O runner só aceita os nomes da D-A4 e a região da D-A2, e recusa pelo nome o bucket de registros e o de estado do Terraform.
+  - O observador só envia aos dois buckets de conformidade, em `us-east-1`, por HTTPS.
+  - Cada `S3Transport` tem o próprio cliente.
+- **`ExpectedBucketOwner` e prefixo no observador.** Toda chamada é conferida nos parâmetros (`before-parameter-build`) e de novo no envio (`before-send`), em toda forma da chamada.
+  - Uma listagem precisa de prefixo em `runs/<janela>/` e de marcador nele, e não pode ter delimitador. Uma escrita do observador é sempre condicional.
+  - Só as tentativas que o §9.4 manda fazer saem dessas fronteiras, cada uma pelo próprio cliente do driver: a H-11 (fora de `runs/`), a H-13 (dono esperado errado) e a H-16 (`us-east-2`). É o achado F2 da KI-11.
+- **Propriedade na limpeza (achado F1 da KI-11).** A limpeza apaga, pelo `VersionId`, toda versão e todo marcador sob `runs/<janela>/` nos dois buckets, e só ali. O que sustenta que esse prefixo é só desta execução:
+  - o preflight o encontra vazio antes da primeira escrita, e uma janela reaproveitada é NO_GO;
+  - o grupo de `concurrency` do workflow roda uma conformidade por vez;
+  - o workflow recusa a re-execução de um dispatch (`GITHUB_RUN_ATTEMPT` diferente de 1);
+  - nenhum outro workflow desta fatia escreve nesses buckets.
+
+  O que isso **não** cobre:
+  - outro principal com permissão de escrita no prefixo da janela, durante a execução: a role única e o owner. Um job do repositório que assumisse a role escreveria como ela, porque a trust não distingue o workflow;
+  - um objeto deixado sob o prefixo depois do preflight por outro processo, que a limpeza apagaria como se fosse desta execução.
+- **Mascaramento.** O relatório (`report.json` e `report.md`) e cada linha que o runner imprime trocam a conta, os ARNs, a role, a sessão e os nomes dos buckets por marcadores fixos: `************`, `arn:***`, `<role>`, `<session>`, `<bucket>`, `<unversioned-bucket>`, `<records-bucket>` e `<state-bucket>`.
+  - O relatório só é gravado se nada sobrar. Senão, só uma nota com o que sobrou, e saída 1, ou 4 se a limpeza falhou.
+  - Cada conferência guarda o próprio resultado.
+  - O saneamento do §9.9 continua: só os cabeçalhos da lista e nunca `RequestId`, `HostId`, assinatura ou credencial.
+  - No workflow, o cabeçalho do passo que confere as variáveis mostra os valores antes das máscaras (achado F3 da KI-11). É exposição conhecida.
+
+## Saídas
+
+| Código | Significado |
+| --- | --- |
+| 0 | H-01 a H-16 com `PASS` ou `OBSERVADO` |
+| 1 | algum `FAIL`, ou o relatório retido pelo mascaramento |
+| 2 | uso inválido (§9.2), antes de qualquer chamada AWS |
+| 3 | NO_GO no preflight (§9.3), antes de qualquer escrita |
+| 4 | a limpeza falhou; vale antes da 1 |
+| 5 | nenhum `FAIL`, mas algum de H-01 a H-16 `INCONCLUSIVO` ou `NAO_EXECUTADO` |
+
+## Autoteste offline
+
+`tests/unit/hosted/test_s3_conformance_offline.py` cobre a lista do §9.10, mais:
+- a identidade com o nome da role vindo da configuração;
+- o mascaramento;
+- a recusa de `--keep-objects` e `--with-tls-probe`.
+
+O STS e o S3 são simulados no `before-send` da sessão botocore, com a rede bloqueada. As respostas são as que o §9.6 espera do S3, inclusive as alternativas que ele nomeia. O simulado prova o runner, não o serviço.

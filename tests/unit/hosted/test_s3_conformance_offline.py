@@ -1,0 +1,1007 @@
+"""KI-08: offline self-test of the hosted S3 conformance runner (CL-11 §9.10).
+
+Nothing here reaches AWS. The network send of botocore raises; STS and S3 answer from a simulator
+registered on ``before-send`` of the botocore session, so the real parser, the driver guard, the
+counters of the runner and the web identity provider of botocore 1.43.114 all run. The simulator
+answers as CL-11 §9.6 expects S3 to answer; it is a stand-in to test the runner, never evidence of
+the service. The identity values are the D-A2/D-A4 names of the contract and a synthetic role.
+"""
+import dataclasses
+import datetime
+import hashlib
+import io
+import json
+import os
+import pathlib
+import tempfile
+import unittest
+import urllib.parse
+from unittest import mock
+
+import botocore.awsrequest
+import botocore.credentials
+import botocore.session
+import urllib3
+
+from hosted.s3_conformance import runner, scenarios as sc
+
+ACCOUNT = runner.ACCOUNT
+ROLE = 'example-pipeline-role'
+ROLE_ARN = f'arn:aws:iam::{ACCOUNT}:role/{ROLE}'
+SESSION = 'kiro-ki08-r1001-a1'
+PROFILE = 'distroless-v2-pipeline'
+WINDOW = 'ki08-20261105-01'
+PREFIX = f'runs/{WINDOW}/'
+NOW = datetime.datetime(2026, 11, 5, 12, 0, 0, tzinfo=datetime.timezone.utc)
+APPLIED = '2026-11-05T11:00:00Z'
+TOKEN = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvOmV4YW1wbGUifQ.c2lnbmF0dXJl'
+# §9.9 sanitization: header names, the request ids and the credentials the simulator sends back.
+FORBIDDEN_REPORT_TEXT = ('x-amz-request-id', 'x-amz-id-2', 'RequestId', 'HostId', '"Authorization"', 'AWS4-HMAC-SHA256',
+                         'X-Amz-Signature', 'x-amz-security-token', 'SessionToken', 'SecretAccessKey', TOKEN,
+                         'ASIAEXAMPLE', 'SIMREQ', 'SIMHOST', 'SIMULATEDSESSIONTOKEN')
+
+
+def _response(status, body=b'', headers=None):
+    headers = dict(headers or {})
+    raw = urllib3.response.HTTPResponse(body=io.BytesIO(body), headers=headers, status=status,
+                                        preload_content=False)
+    return botocore.awsrequest.AWSResponse(url='https://simulated/', status_code=status, headers=headers, raw=raw)
+
+
+def _s3_error(status, code, message=None, headers=None):
+    message = f'{code} (simulated)' if message is None else message
+    body = (f'<?xml version="1.0" encoding="UTF-8"?><Error><Code>{code}</Code><Message>{message}</Message>'
+            f'<RequestId>SIMREQ</RequestId><HostId>SIMHOST</HostId></Error>').encode('utf-8')
+    return _response(status, body, dict({'x-amz-request-id': 'SIMREQ', 'x-amz-id-2': 'SIMHOST'}, **(headers or {})))
+
+
+class Bucket:
+    def __init__(self, name, versioned):
+        self.name, self.versioned = name, versioned
+        self.region, self.owner = runner.REGION, ACCOUNT
+        self.status = 'Enabled' if versioned else None
+        self.objects = {}  # key -> [ {id, body, marker, checksum} ] oldest first
+        self._ids = 0
+
+    def new_id(self):
+        if not self.versioned:
+            return 'null'
+        self._ids += 1
+        return f'sv{self._ids:06d}'
+
+    def append(self, key, entry):
+        history = self.objects.setdefault(key, [])
+        if entry['id'] == 'null':
+            history[:] = [item for item in history if item['id'] != 'null']
+        history.append(entry)
+
+    def ordered(self, prefix):
+        rows = []
+        for key in sorted(self.objects):
+            if key.startswith(prefix):
+                for entry in reversed(self.objects[key]):
+                    rows.append((key, entry))
+        return rows
+
+
+class Simulator:
+    """STS and S3 as CL-11 §9.6 expects them, behind before-send; every request is recorded."""
+
+    def __init__(self, *, caller_account=ACCOUNT, caller_role=ROLE, caller_session=SESSION):
+        self.buckets = {runner.VERSIONED_BUCKET: Bucket(runner.VERSIONED_BUCKET, True),
+                        runner.UNVERSIONED_BUCKET: Bucket(runner.UNVERSIONED_BUCKET, False)}
+        self.caller = (caller_account, caller_role, caller_session)
+        self.requests = []          # every request: dict(service, operation, url, headers, key, bucket, region)
+        self.faults = []            # (predicate(request dict), response factory, once)
+        self.delete_marker_404_without_body = False
+        self.redirect = (301, 'PermanentRedirect')
+        self.deny_unconditional_records = True
+        self.sts_assume_status = 200
+
+    # plumbing ------------------------------------------------------------------------------------
+    def install(self, core):
+        core.register('before-send', self)
+        return core
+
+    def __call__(self, request, event_name='', **kwargs):
+        parts = event_name.split('.')
+        service, operation = parts[1], parts[2]
+        url = urllib.parse.urlsplit(request.url)
+        headers = {name.lower(): (value.decode() if isinstance(value, bytes) else value)
+                   for name, value in request.headers.items()}
+        body = request.body
+        if hasattr(body, 'read'):
+            if not hasattr(body, 'tell'):
+                raise AssertionError('an aws-chunked body: the runner sends ChecksumSHA256 with every put')
+            position = body.tell()
+            data = body.read()
+            body.seek(position)
+            body = data
+        body = body or b''
+        if isinstance(body, str):
+            body = body.encode('utf-8')
+        entry = {'service': service, 'operation': operation, 'url': request.url, 'host': url.hostname,
+                 'headers': headers, 'method': request.method}
+        if service == 's3':
+            host = url.hostname or ''
+            entry['bucket'], _, rest = host.partition('.s3.')
+            entry['region'] = rest.split('.amazonaws.com')[0]
+            entry['key'] = urllib.parse.unquote(url.path[1:]) if url.path != '/' else ''
+            entry['query'] = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+        self.requests.append(entry)
+        for fault in list(self.faults):
+            predicate, factory, once = fault
+            if predicate(entry):
+                if once:
+                    self.faults.remove(fault)
+                return factory()
+        if service == 'sts':
+            return self._sts(operation)
+        if service == 's3':
+            return self._s3(operation, entry, headers, body)
+        raise AssertionError(f'unexpected service {service}')
+
+    def s3(self, operation=None):
+        return [item for item in self.requests if item['service'] == 's3'
+                and (operation is None or item['operation'] == operation)]
+
+    # STS -----------------------------------------------------------------------------------------
+    def _sts(self, operation):
+        account, role, session = self.caller
+        if operation == 'AssumeRoleWithWebIdentity':
+            if self.sts_assume_status != 200:
+                return _response(self.sts_assume_status, b'<ErrorResponse><Error><Type>Receiver</Type><Code>'
+                                 b'InternalFailure</Code><Message>m</Message></Error></ErrorResponse>')
+            body = (f'<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
+                    f'<AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>ASIAEXAMPLE</AccessKeyId>'
+                    f'<SecretAccessKey>wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY</SecretAccessKey>'
+                    f'<SessionToken>SIMULATEDSESSIONTOKEN</SessionToken><Expiration>2099-01-01T00:00:00Z'
+                    f'</Expiration></Credentials><AssumedRoleUser><Arn>arn:aws:sts::{account}:assumed-role/{role}/'
+                    f'{session}</Arn><AssumedRoleId>AROAEXAMPLE:{session}</AssumedRoleId></AssumedRoleUser>'
+                    f'</AssumeRoleWithWebIdentityResult><ResponseMetadata><RequestId>r</RequestId>'
+                    f'</ResponseMetadata></AssumeRoleWithWebIdentityResponse>').encode('utf-8')
+            return _response(200, body)
+        if operation == 'GetCallerIdentity':
+            body = (f'<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
+                    f'<GetCallerIdentityResult><Arn>arn:aws:sts::{account}:assumed-role/{role}/{session}</Arn>'
+                    f'<UserId>AROAEXAMPLE:{session}</UserId><Account>{account}</Account></GetCallerIdentityResult>'
+                    f'<ResponseMetadata><RequestId>r</RequestId></ResponseMetadata></GetCallerIdentityResponse>'
+                    ).encode('utf-8')
+            return _response(200, body)
+        raise AssertionError(f'unexpected STS operation {operation}')
+
+    # S3 ------------------------------------------------------------------------------------------
+    def _s3(self, operation, entry, headers, body):
+        bucket = self.buckets.get(entry['bucket'])
+        if bucket is None:
+            return _s3_error(404, 'NoSuchBucket')
+        if entry['region'] != bucket.region:
+            status, code = self.redirect
+            return _s3_error(status, code, headers={'x-amz-bucket-region': bucket.region})
+        if headers.get('x-amz-expected-bucket-owner') != bucket.owner:
+            return _s3_error(403, 'AccessDenied', 'Access Denied')
+        key = entry['key']
+        if operation in ('GetObject', 'PutObject', 'DeleteObject') and not key.startswith('runs/'):
+            return _s3_error(403, 'AccessDenied', f'User: arn:aws:sts::{ACCOUNT}:assumed-role/{ROLE}/{SESSION} '
+                             f'is not authorized to perform this action on {bucket.name}/{key}')
+        handler = getattr(self, f'_{operation}', None)
+        if handler is None:
+            raise AssertionError(f'unexpected S3 operation {operation}')
+        return handler(bucket, key, entry, headers, body)
+
+    def _HeadBucket(self, bucket, key, entry, headers, body):
+        return _response(200, b'', {'x-amz-bucket-region': bucket.region})
+
+    def _GetBucketVersioning(self, bucket, key, entry, headers, body):
+        inner = f'<Status>{bucket.status}</Status>' if bucket.status else ''
+        return _response(200, (f'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{inner}'
+                               f'</VersioningConfiguration>').encode('utf-8'))
+
+    def _GetBucketPolicy(self, bucket, key, entry, headers, body):
+        policy = json.dumps({'Version': '2012-10-17', 'Statement': [{'Sid': 'DenyInsecureTransport'}],
+                             'Resource': f'arn:aws:s3:::{bucket.name}'})
+        return _response(200, policy.encode('utf-8'))
+
+    def _PutObject(self, bucket, key, entry, headers, body):
+        conditional = headers.get('if-none-match')
+        if self.deny_unconditional_records and conditional is None and ('/receipts/' in key or '/evidence/' in key):
+            return _s3_error(403, 'AccessDenied', 'User is not authorized to perform: s3:PutObject with an explicit '
+                             'deny in a resource-based policy')
+        history = bucket.objects.get(key, [])
+        if conditional == '*' and history and not history[-1]['marker']:
+            return _s3_error(412, 'PreconditionFailed', 'At least one of the pre-conditions you specified did not hold')
+        checksum = headers.get('x-amz-checksum-sha256')
+        version_id = bucket.new_id()
+        bucket.append(key, {'id': version_id, 'body': body, 'marker': False, 'checksum': checksum})
+        response_headers = {'ETag': '"e"'}
+        if checksum:
+            response_headers['x-amz-checksum-sha256'] = checksum
+        if bucket.versioned:
+            response_headers['x-amz-version-id'] = version_id
+        return _response(200, b'', response_headers)
+
+    def _GetObject(self, bucket, key, entry, headers, body):
+        history = bucket.objects.get(key, [])
+        version_id = entry['query'].get('versionId', [None])[0]
+        if version_id is None:
+            if not history:
+                return _s3_error(404, 'NoSuchKey', 'The specified key does not exist.')
+            current = history[-1]
+            if current['marker']:
+                marker_headers = {'x-amz-delete-marker': 'true', 'x-amz-version-id': current['id']}
+                if self.delete_marker_404_without_body:
+                    return _response(404, b'', marker_headers)
+                return _s3_error(404, 'NoSuchKey', 'The specified key does not exist.', marker_headers)
+        else:
+            current = next((item for item in history if item['id'] == version_id), None)
+            if current is None:
+                return _s3_error(404, 'NoSuchVersion', 'The specified version does not exist.')
+            if current['marker']:
+                return _s3_error(405, 'MethodNotAllowed', 'The specified method is not allowed against this '
+                                 'resource.', {'x-amz-delete-marker': 'true', 'x-amz-version-id': current['id']})
+        response_headers = {'Content-Length': str(len(current['body'])), 'ETag': '"e"'}
+        if bucket.versioned:
+            response_headers['x-amz-version-id'] = current['id']
+        if current['checksum'] and headers.get('x-amz-checksum-mode') == 'ENABLED':
+            response_headers['x-amz-checksum-sha256'] = current['checksum']
+        return _response(200, current['body'], response_headers)
+
+    def _DeleteObject(self, bucket, key, entry, headers, body):
+        version_id = entry['query'].get('versionId', [None])[0]
+        history = bucket.objects.setdefault(key, [])
+        if version_id is None:
+            marker_id = bucket.new_id()
+            bucket.append(key, {'id': marker_id, 'body': None, 'marker': True, 'checksum': None})
+            response = {'x-amz-delete-marker': 'true'}
+            if bucket.versioned:
+                response['x-amz-version-id'] = marker_id
+            return _response(204, b'', response)
+        found = next((item for item in history if item['id'] == version_id), None)
+        if found is not None:
+            history.remove(found)
+        if not history:
+            bucket.objects.pop(key, None)
+        response = {'x-amz-version-id': version_id}
+        if found is not None and found['marker']:
+            response['x-amz-delete-marker'] = 'true'
+        return _response(204, b'', response)
+
+    def _ListObjectVersions(self, bucket, key, entry, headers, body):
+        query = entry['query']
+        prefix = query.get('prefix', [''])[0]
+        max_keys = int(query.get('max-keys', ['1000'])[0])
+        key_marker = query.get('key-marker', [None])[0]
+        version_marker = query.get('version-id-marker', [None])[0]
+        rows = bucket.ordered(prefix)
+        start = 0
+        if key_marker is not None:
+            for index, (row_key, row) in enumerate(rows):
+                if row_key == key_marker and row['id'] == version_marker:
+                    start = index + 1
+                    break
+            else:
+                start = next((index for index, (row_key, _) in enumerate(rows) if row_key > key_marker), len(rows))
+        page = rows[start:start + max_keys]
+        truncated = start + max_keys < len(rows)
+        parts = ['<?xml version="1.0" encoding="UTF-8"?>',
+                 '<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">',
+                 f'<Name>{bucket.name}</Name><Prefix>{prefix}</Prefix><MaxKeys>{max_keys}</MaxKeys>',
+                 f'<IsTruncated>{"true" if truncated else "false"}</IsTruncated>']
+        if truncated:
+            last_key, last = page[-1]
+            parts.append(f'<NextKeyMarker>{last_key}</NextKeyMarker><NextVersionIdMarker>{last["id"]}'
+                         f'</NextVersionIdMarker>')
+        for row_key, row in page:
+            latest = 'true' if bucket.objects[row_key][-1] is row else 'false'
+            if row['marker']:
+                parts.append(f'<DeleteMarker><Key>{row_key}</Key><VersionId>{row["id"]}</VersionId>'
+                             f'<IsLatest>{latest}</IsLatest></DeleteMarker>')
+            else:
+                parts.append(f'<Version><Key>{row_key}</Key><VersionId>{row["id"]}</VersionId><IsLatest>{latest}'
+                             f'</IsLatest><Size>{len(row["body"])}</Size><StorageClass>STANDARD</StorageClass>'
+                             f'</Version>')
+        parts.append('</ListVersionsResult>')
+        return _response(200, ''.join(parts).encode('utf-8'))
+
+
+def _no_network(*args, **kwargs):
+    raise AssertionError('a test opened the network')
+
+
+class RunnerCase(unittest.TestCase):
+    """A temporary home with the web identity profile of the job, the token, and no network."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='ki08-offline-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(self.tmp, ignore_errors=True))
+        self.token = self.tmp / 'oidc-token'
+        self.token.write_text(TOKEN, encoding='ascii')
+        self.config_file = self.tmp / 'aws-config'
+        self.profile_lines = [f'[profile {PROFILE}]', f'role_arn = {ROLE_ARN}',
+                              f'web_identity_token_file = {self.token}', f'role_session_name = {SESSION}',
+                              'region = us-east-1']
+        self.write_profile()
+        environ = mock.patch.dict(os.environ, clear=False)
+        environ.start()
+        self.addCleanup(environ.stop)
+        for name in [key for key in os.environ if key.startswith('AWS_')]:
+            del os.environ[name]
+        os.environ['AWS_CONFIG_FILE'] = str(self.config_file)
+        os.environ['AWS_SHARED_CREDENTIALS_FILE'] = str(self.tmp / 'no-credentials')
+        os.environ['AWS_EC2_METADATA_DISABLED'] = 'true'
+        send = mock.patch('botocore.httpsession.URLLib3Session.send', _no_network)
+        send.start()
+        self.addCleanup(send.stop)
+        self.sim = Simulator()
+        self.cores = []
+
+    def write_profile(self, extra=(), drop=()):
+        lines = [line for line in self.profile_lines if line.split(' = ')[0] not in drop] + list(extra)
+        self.config_file.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    def core(self):
+        core = botocore.session.Session()
+        self.sim.install(core)
+        self.cores.append(core)
+        return core
+
+    def argv(self, **changes):
+        values = {'--profile': PROFILE, '--account': ACCOUNT, '--region': 'us-east-1', '--session-name': SESSION,
+                  '--bucket': runner.VERSIONED_BUCKET, '--unversioned-bucket': runner.UNVERSIONED_BUCKET,
+                  '--window': WINDOW, '--base-prefix': PREFIX, '--foundation-applied-at': APPLIED,
+                  '--out': str(self.tmp / 'out'), '--confirm-window': WINDOW}
+        flags = []
+        for name, value in changes.items():
+            option = '--' + name.replace('_', '-')
+            if value is True:
+                flags.append(option)
+            elif value is None:
+                values.pop(option, None)
+            else:
+                values[option] = value
+        argv = ['run']
+        for option, value in values.items():
+            argv += [option, value]
+        return argv + flags
+
+    def main(self, argv=None, *, git=lambda root: (True, 'a' * 40), clock=lambda: NOW):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        code = runner.main(self.argv() if argv is None else argv, environ=os.environ, root=self.tmp, git=git,
+                           clock=clock, core_factory=self.core, stdout=stdout, stderr=stderr)
+        self.stdout, self.stderr = stdout.getvalue(), stderr.getvalue()
+        return code
+
+    def report(self):
+        return json.loads((self.tmp / 'out' / 'report.json').read_text(encoding='utf-8'))
+
+    def report_text(self):
+        return (self.tmp / 'out' / 'report.json').read_text(encoding='utf-8')
+
+    def assert_no_aws(self):
+        self.assertEqual(self.sim.requests, [], 'no AWS request before the validation passes')
+
+    def assert_masked(self, text):
+        for value in (ACCOUNT, ROLE, SESSION, runner.VERSIONED_BUCKET, runner.UNVERSIONED_BUCKET, 'arn:aws'):
+            self.assertNotIn(value, text)
+
+
+class ValidationTests(RunnerCase):
+    """§9.2: every refusal is exit 2 with no AWS request; messages never repeat a value."""
+
+    def refused(self, argv=None, *, out_created=False):
+        code = self.main(argv)
+        self.assertEqual(code, runner.EXIT_USAGE, self.stderr)
+        self.assert_no_aws()
+        self.assert_masked(self.stderr)
+        if not out_created:
+            self.assertFalse((self.tmp / 'out').exists(), 'a refused run writes nothing')
+        return self.stderr
+
+    def test_each_argument_refusal(self):
+        cases = {
+            'profile default': self.argv(profile='default'),
+            'profile empty': self.argv(profile=''),
+            'other account': self.argv(account='111122223333'),
+            'other region': self.argv(region='us-east-2'),
+            'session outside the pattern': self.argv(session_name='github-r1-a1'),
+            'session too long': self.argv(session_name='kiro-ki08-' + 'a' * 60),
+            'window outside the pattern': self.argv(window='Ki08', confirm_window='Ki08', base_prefix='runs/Ki08/'),
+            'confirmation differs': self.argv(confirm_window='ki08-20261105-02'),
+            'base prefix differs': self.argv(base_prefix='runs/other/'),
+            'records bucket': self.argv(bucket=f'{ACCOUNT}-distroless-v2-records-dev'),
+            'state bucket': self.argv(unversioned_bucket=f'{ACCOUNT}-distroless-v2-tfstate'),
+            'other bucket': self.argv(bucket='example-bucket'),
+            'buckets swapped': self.argv(bucket=runner.UNVERSIONED_BUCKET, unversioned_bucket=runner.VERSIONED_BUCKET),
+            'instant malformed': self.argv(foundation_applied_at='2026-11-05 11:00'),
+            'instant invalid': self.argv(foundation_applied_at='2026-13-05T11:00:00Z'),
+            'out relative': self.argv(out='out'),
+            'keep objects': self.argv(keep_objects=True),
+            'tls probe': self.argv(with_tls_probe=True),
+            'only H-17': self.argv(only='H-17'),
+            'only unknown': self.argv(only='H-99'),
+            'only repeated': self.argv(only='H-01,H-01'),
+            'missing option': self.argv(confirm_window=None),
+        }
+        for name, argv in cases.items():
+            with self.subTest(case=name):
+                self.sim.requests.clear()
+                self.refused(argv)
+
+    def test_the_out_directory_exists_or_is_inside_git(self):
+        (self.tmp / 'out').mkdir()
+        self.assertIn('--out already exists', self.refused(out_created=True))
+        self.assertEqual(list((self.tmp / 'out').iterdir()), [])
+        (self.tmp / 'out').rmdir()
+        repository = self.tmp / 'repo'
+        (repository / '.git').mkdir(parents=True)
+        self.assertIn('inside a Git worktree', self.refused(self.argv(out=str(repository / 'deep' / 'out'))))
+
+    def test_the_worktree_must_be_clean_with_a_commit(self):
+        for git in (lambda root: (False, 'a' * 40), lambda root: (True, ''), lambda root: (True, 'HEAD')):
+            with self.subTest(git=git):
+                self.assertEqual(self.main(git=git), runner.EXIT_USAGE)
+                self.assert_no_aws()
+
+    def test_each_refused_environment_variable(self):
+        names = ['AWS_ENDPOINT_URL', 'AWS_ENDPOINT_URL_S3', 'AWS_ENDPOINT_URL_STS', 'AWS_USE_FIPS_ENDPOINT',
+                 'AWS_USE_DUALSTACK_ENDPOINT', *runner.REFUSED_IDENTITY_ENVIRONMENT]
+        for name in names:
+            with self.subTest(variable=name):
+                os.environ[name] = 'false' if 'USE' in name else 'https://example.invalid'
+                try:
+                    self.assertIn(name, self.refused())
+                finally:
+                    del os.environ[name]
+
+    def test_the_profile_is_the_web_identity_profile_of_the_job(self):
+        cases = {
+            'no role_arn': dict(drop=('role_arn',)),
+            'no token file': dict(drop=('web_identity_token_file',)),
+            'no session name': dict(drop=('role_session_name',)),
+            'source_profile': dict(extra=('source_profile = base',)),
+            'credential_source': dict(extra=('credential_source = Environment',)),
+            'static key': dict(extra=('aws_access_key_id = AKIAIOSFODNN7EXAMPLE',)),
+            'credential_process': dict(extra=('credential_process = /bin/true',)),
+            'sso': dict(extra=('sso_session = s',)),
+            'other region': dict(drop=('region',), extra=('region = eu-west-1',)),
+            'role in another account': dict(drop=('role_arn',), extra=('role_arn = arn:aws:iam::111122223333:role/r',)),
+            'role with a path': dict(drop=('role_arn',), extra=(f'role_arn = arn:aws:iam::{ACCOUNT}:role/p/r',)),
+            'other session': dict(drop=('role_session_name',), extra=('role_session_name = kiro-ki08-other',)),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                self.write_profile(**change)
+                self.sim.requests.clear()
+                self.refused()
+        self.write_profile()
+        self.assertEqual(self.main(self.argv(profile='missing')), runner.EXIT_USAGE)
+        self.token.unlink()
+        self.assertIn('token file', self.refused())
+
+    def test_static_credentials_for_the_profile_are_refused(self):
+        (self.tmp / 'no-credentials').write_text(f'[{PROFILE}]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\n')
+        self.assertIn('shared credentials file', self.refused())
+
+    def test_plan_makes_no_aws_call_and_lists_the_keys_under_the_window(self):
+        stdout = io.StringIO()
+        code = runner.main(['plan', '--window', WINDOW, '--base-prefix', PREFIX], environ={}, stdout=stdout,
+                           core_factory=self.core)
+        self.assertEqual(code, runner.EXIT_PASS)
+        self.assertEqual(self.cores, [], 'plan builds no session')
+        plan = json.loads(stdout.getvalue())
+        self.assertEqual([item['id'] for item in plan['scenarios']], [s.id for s in sc.SCENARIOS])
+        for scenario in plan['scenarios']:
+            for key in scenario['keys']:
+                with self.subTest(scenario=scenario['id'], key=key['physical_key']):
+                    if key['outside_runs']:
+                        self.assertEqual(scenario['id'], 'H-11')
+                        self.assertFalse(key['physical_key'].startswith('runs/'))
+                    else:
+                        self.assertTrue(key['physical_key'].startswith(PREFIX + 'v2/DEV/'))
+        self.assertEqual(runner.main(['plan', '--window', WINDOW, '--base-prefix', 'runs/x/'], environ={},
+                                     stdout=io.StringIO(), stderr=io.StringIO()), runner.EXIT_USAGE)
+
+
+class SessionTests(RunnerCase):
+    """§9.10: the recipe of CL-09 §4.4 before any client or credential, also for the internal STS."""
+
+    def test_the_recipe_is_on_the_botocore_session_before_any_client(self):
+        core = self.core()
+        session = runner.open_session(core, PROFILE)
+        self.assertEqual(runner.session_problems(core), [])
+        for name, value in runner.SESSION_VARIABLES.items():
+            self.assertEqual(core.get_config_variable(name), value)
+        config = core.get_default_client_config()
+        self.assertEqual((config.connect_timeout, config.read_timeout, config.retries, config.region_name),
+                         (10, 30, {'mode': 'standard', 'total_max_attempts': 1}, 'us-east-1'))
+        self.assertEqual(self.sim.requests, [])
+        self.assertEqual(session.get_credentials().method, 'assume-role-with-web-identity')
+        self.assertEqual(self.sim.requests, [], 'the web identity credentials are deferred')
+
+    def internal_sts(self):
+        created = []
+        real = botocore.credentials.create_nested_client
+
+        def record(*args, **kwargs):
+            client = real(*args, **kwargs)
+            created.append(client)
+            return client
+        patcher = mock.patch('botocore.credentials.create_nested_client', record)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return created
+
+    def assert_internal_sts(self, created):
+        assume = [item for item in self.sim.requests if item['operation'] == 'AssumeRoleWithWebIdentity']
+        self.assertEqual(len(assume), 1, 'one AssumeRoleWithWebIdentity, never retried')
+        self.assertEqual(assume[0]['url'], 'https://sts.us-east-1.amazonaws.com/')
+        self.assertEqual(len(created), 1)
+        config = created[0].meta.config
+        self.assertEqual((config.connect_timeout, config.read_timeout), (10, 30))
+        self.assertEqual(config.retries.get('total_max_attempts'), 1)
+        self.assertEqual(created[0].meta.endpoint_url, 'https://sts.us-east-1.amazonaws.com')
+
+    def test_the_internal_assume_role_with_web_identity_is_regional_with_one_attempt(self):
+        created = self.internal_sts()
+        self.assertEqual(self.main(), runner.EXIT_PASS, self.stdout + self.stderr)
+        self.assert_internal_sts(created)
+
+    def test_the_same_under_a_hostile_configuration_and_environment(self):
+        created = self.internal_sts()
+        self.write_profile(extra=('sts_regional_endpoints = legacy', 'retry_mode = adaptive', 'max_attempts = 9',
+                                  'endpoint_url = https://evil.example', 'use_fips_endpoint = true',
+                                  'connect_timeout = 1', 'read_timeout = 1'))
+        os.environ.update({'AWS_MAX_ATTEMPTS': '9', 'AWS_RETRY_MODE': 'adaptive', 'AWS_STS_REGIONAL_ENDPOINTS':
+                           'legacy', 'AWS_DEFAULT_REGION': 'eu-west-1', 'AWS_REGION': 'eu-west-1'})
+        self.sim.sts_assume_status = 500
+        self.assertEqual(self.main(), runner.EXIT_NO_GO, self.stdout + self.stderr)
+        self.assert_internal_sts(created)
+        self.assertEqual(self.sim.s3(), [], 'no S3 request after a NO_GO')
+
+
+class NoGoTests(RunnerCase):
+    """§9.3: each NO_GO is exit 3, before any write, and before any S3 request for the identity."""
+
+    def no_go(self, *, s3_allowed=False):
+        self.assertEqual(self.main(), runner.EXIT_NO_GO, self.stdout + self.stderr)
+        writes = [item for item in self.sim.s3() if item['operation'] in ('PutObject', 'DeleteObject')]
+        self.assertEqual(writes, [])
+        if not s3_allowed:
+            self.assertEqual(self.sim.s3(), [])
+        report = self.report()
+        self.assertEqual(report['preflight']['result'], 'NO_GO')
+        self.assertTrue(all(item['result'] == sc.NAO_EXECUTADO for item in report['scenarios']))
+        self.assert_masked(self.report_text())
+        return report
+
+    def test_wrong_account_role_or_session(self):
+        for caller in (('111122223333', ROLE, SESSION), (ACCOUNT, 'other-role', SESSION),
+                       (ACCOUNT, ROLE, 'kiro-ki08-other')):
+            with self.subTest(caller=caller):
+                self.sim = Simulator(caller_account=caller[0], caller_role=caller[1], caller_session=caller[2])
+                report = self.no_go()
+                failed = [item['check'] for item in report['preflight']['checks'] if item['result'] == 'FAIL']
+                self.assertTrue(failed and all(name.startswith('identity') for name in failed), failed)
+                __import__('shutil').rmtree(self.tmp / 'out')
+
+    def test_the_role_name_comes_from_the_configured_arn(self):
+        self.write_profile(drop=('role_arn',), extra=(f'role_arn = arn:aws:iam::{ACCOUNT}:role/another-role',))
+        self.sim = Simulator(caller_role='another-role')
+        self.assertEqual(self.main(), runner.EXIT_PASS, self.stdout + self.stderr)
+        __import__('shutil').rmtree(self.tmp / 'out')
+        self.sim = Simulator(caller_role=ROLE)
+        self.no_go()
+
+    def test_an_sts_endpoint_that_is_not_regional(self):
+        real = runner.sts_client
+
+        def global_endpoint(session):
+            return session.client('sts', endpoint_url='https://sts.amazonaws.com')
+        with mock.patch.object(runner, 'sts_client', global_endpoint):
+            report = self.no_go()
+        self.assertEqual([item['check'] for item in report['preflight']['checks']][-1], 'sts endpoint')
+        self.assertFalse([item for item in self.sim.requests if item['operation'] == 'GetCallerIdentity'])
+        self.assertIs(runner.sts_client, real)
+
+    def test_wrong_versioning(self):
+        for role, status in (('versioned', 'Suspended'), ('versioned', None), ('unversioned', 'Enabled')):
+            with self.subTest(bucket=role, status=status):
+                self.sim = Simulator()
+                bucket = runner.VERSIONED_BUCKET if role == 'versioned' else runner.UNVERSIONED_BUCKET
+                self.sim.buckets[bucket].status = status
+                self.no_go(s3_allowed=True)
+                __import__('shutil').rmtree(self.tmp / 'out')
+
+    def test_a_reused_window(self):
+        for bucket in (runner.VERSIONED_BUCKET, runner.UNVERSIONED_BUCKET):
+            with self.subTest(bucket=bucket):
+                self.sim = Simulator()
+                self.sim.buckets[bucket].append(PREFIX + 'left/over.json',
+                                                {'id': 'old', 'body': b'x', 'marker': True, 'checksum': None})
+                report = self.no_go(s3_allowed=True)
+                self.assertIn('runs/<window>/ is empty', [item['check'] for item in report['preflight']['checks']][-1])
+                __import__('shutil').rmtree(self.tmp / 'out')
+
+    def test_the_foundation_was_applied_less_than_15_minutes_ago(self):
+        self.assertEqual(self.main(self.argv(foundation_applied_at='2026-11-05T11:46:00Z')), runner.EXIT_NO_GO)
+        self.assertEqual([item for item in self.sim.s3() if item['operation'] in ('PutObject', 'DeleteObject')], [])
+
+    def test_a_failed_bucket_read(self):
+        self.sim.faults.append((lambda item: item.get('operation') == 'HeadBucket',
+                                lambda: _s3_error(403, 'AccessDenied'), True))
+        self.no_go(s3_allowed=True)
+
+
+class RunTests(RunnerCase):
+    """A whole run against the simulator: results, boundaries, cleanup and the masked report."""
+
+    def run_ok(self, expected=runner.EXIT_PASS):
+        code = self.main()
+        self.assertEqual(code, expected, self.stdout + self.stderr)
+        return self.report()
+
+    def test_every_scenario_against_the_documented_answers(self):
+        report = self.run_ok()
+        results = {item['id']: item['result'] for item in report['scenarios']}
+        self.assertEqual(results, dict({item: sc.PASS for item in sc.REQUIRED}, **{'H-17': sc.NAO_EXECUTADO}),
+                         json.dumps([item for item in report['scenarios'] if item['result'] != 'PASS'], indent=1))
+        self.assertEqual(report['preflight']['result'], 'GO')
+        self.assertEqual(report['cleanup']['result'], 'PASS')
+        self.assertEqual({item['id']: item['classification'] for item in report['hypotheses']}['KI-03 #1'],
+                         sc.CONFIRMADA)
+        self.assertEqual(report['exit_code'], 0)
+        for row in report['unverified']:
+            self.assertEqual(set(row), {'id', 'item', 'reason', 'offline_coverage', 'adapter_fallback', 'status',
+                                        'scenarios'})
+
+    def test_every_request_stays_within_the_boundaries_of_9_4(self):
+        report = self.run_ok()
+        driver_hosts = {}
+        for item in self.sim.s3():
+            with self.subTest(request=(item['operation'], item['key'])):
+                self.assertIn(item['bucket'], (runner.VERSIONED_BUCKET, runner.UNVERSIONED_BUCKET))
+                outside = not item['key'].startswith(PREFIX)
+                bucket_read = item['operation'] in ('HeadBucket', 'GetBucketVersioning', 'GetBucketPolicy')
+                listing = item['operation'] == 'ListObjectVersions'
+                prefix = item['query'].get('prefix', [''])[0] if listing else None
+                if bucket_read:
+                    self.assertEqual(item['key'], '')
+                elif listing:
+                    self.assertTrue(prefix.startswith(PREFIX) or prefix == 'v2/', prefix)
+                elif outside:
+                    self.assertEqual((item['operation'], item['key']), ('GetObject', 'v2/DEV/state/go1-26.json'))
+                if item['region'] == 'us-east-2':
+                    self.assertEqual((item['operation'], item['key']),
+                                     ('GetObject', PREFIX + 'v2/DEV/state/nodejs22.json'))
+                driver_hosts.setdefault(item['headers'].get('x-amz-expected-bucket-owner'), []).append(item)
+        self.assertEqual(set(driver_hosts), {ACCOUNT, runner.WRONG_OWNER})
+        self.assertEqual([(item['operation'], item['key']) for item in driver_hosts[runner.WRONG_OWNER]],
+                         [('GetObject', PREFIX + 'v2/DEV/state/java25.json')])
+        listings_outside = [item for item in self.sim.s3('ListObjectVersions')
+                            if not item['query'].get('prefix', [''])[0].startswith(PREFIX)]
+        self.assertEqual([item['query']['prefix'][0] for item in listings_outside], ['v2/'])
+
+    def test_every_recorded_call_is_one_the_scenario_declares(self):
+        report = self.run_ok()
+        for record in report['scenarios']:
+            declared = set(sc.BY_ID[record['id']].calls)
+            for call in record['calls']:
+                with self.subTest(scenario=record['id'], call=call):
+                    self.assertIn(f"{call['actor']} {call['operation']}", declared)
+        sent = sum(len(record['calls']) for record in report['scenarios'])
+        sent += len(report['preflight']['calls']) + len(report['cleanup']['calls'])
+        self.assertEqual(sent, len(self.sim.s3()), 'the report lists every S3 request (§14.2, item 6)')
+
+    def test_every_key_a_scenario_touches_is_one_it_declares(self):
+        report = self.run_ok()
+        for record in report['scenarios']:
+            scenario = sc.BY_ID[record['id']]
+            declared = {(key.bucket, key.logical if key.outside else PREFIX + key.logical) for key in scenario.keys}
+            for call in record['calls']:
+                bucket = 'versioned' if call['host'].startswith('<bucket>.') else 'unversioned'
+                target = call['query'].get('prefix') if call['operation'] == 'ListObjectVersions' else call['path'][1:]
+                with self.subTest(scenario=record['id'], call=call['operation'], target=target):
+                    self.assertIn((bucket, target), declared)
+
+    def test_every_observer_request_carries_the_expected_owner(self):
+        report = self.run_ok()
+        observer = [call for record in report['scenarios'] for call in record['calls'] if call['actor'] == 'observer']
+        observer += report['preflight']['calls'] + report['cleanup']['calls']
+        self.assertTrue(observer)
+        self.assertTrue(all(call['actor'] == 'observer' for call in report['preflight']['calls']))
+        for item in self.sim.s3():
+            self.assertIn(item['headers'].get('x-amz-expected-bucket-owner'), (ACCOUNT, runner.WRONG_OWNER))
+
+    def test_each_transport_has_its_own_client_and_the_observer_another(self):
+        built = []
+        real = runner.build_transports
+
+        def keep(*args, **kwargs):
+            result = real(*args, **kwargs)
+            built.append(result)
+            return result
+        with mock.patch.object(runner, 'build_transports', keep):
+            self.run_ok()
+        clients = [holder.client for holder in built[0].values()]
+        self.assertEqual(len(clients), len(set(map(id, clients))), 'one client per S3Transport')
+        self.assertEqual(set(built[0]), set(runner.TRANSPORTS))
+
+    def test_the_cleanup_deletes_only_under_the_window_and_leaves_it_empty(self):
+        outside = 'v2/DEV/state/go1-26.json'
+        other_window = 'runs/ki08-20261104-09/v2/DEV/state/go1-26.json'
+        for key in (outside, other_window):
+            self.sim.buckets[runner.VERSIONED_BUCKET].append(key, {'id': 'keep', 'body': b'k', 'marker': False,
+                                                                   'checksum': None})
+        report = self.run_ok()
+        versioned = self.sim.buckets[runner.VERSIONED_BUCKET].objects
+        self.assertEqual(sorted(versioned), sorted([outside, other_window]))
+        self.assertEqual(self.sim.buckets[runner.UNVERSIONED_BUCKET].objects, {})
+        deletes = self.sim.s3('DeleteObject')
+        self.assertTrue(all(item['key'].startswith(PREFIX) for item in deletes))
+        cleanup = report['cleanup']
+        self.assertEqual([entry['remaining'] for entry in cleanup['buckets']], [0, 0])
+        self.assertGreater(sum(entry['deleted_versions'] for entry in cleanup['buckets']), 0)
+
+    def test_the_cleanup_runs_after_a_stop_and_its_failure_is_exit_4(self):
+        self.sim.faults.append((lambda item: item.get('operation') == 'DeleteObject'
+                                and 'versionId' in item.get('query', {}), lambda: _s3_error(500, 'InternalError'),
+                                True))
+        report = self.run_ok(runner.EXIT_CLEANUP)
+        self.assertEqual(report['cleanup']['result'], 'FAIL')
+
+    def test_the_report_is_masked_and_sanitized(self):
+        self.run_ok()
+        text = self.report_text()
+        self.assert_masked(text)
+        for value in FORBIDDEN_REPORT_TEXT:
+            self.assertNotIn(value, text)
+        # §9.9: no profile content (the name of the profile is part of the command line).
+        for value in (str(self.token), 'web_identity_token_file', 'role_session_name', 'role_arn ='):
+            self.assertNotIn(value, text)
+        self.assert_masked(self.stdout)
+        report = json.loads(text)
+        for record in report['scenarios']:
+            for step in record['steps']:
+                self.assertLessEqual(set(step['headers']), set(runner.ALLOWED_HEADERS))
+        self.assertEqual(report['identity'], {'account': runner.ACCOUNT_MASK, 'arn': runner.ARN_MASK})
+        self.assertEqual({entry['name'] for entry in report['buckets']}, {'<bucket>', '<unversioned-bucket>'})
+        markdown = (self.tmp / 'out' / 'report.md').read_text(encoding='utf-8')
+        self.assert_masked(markdown)
+        digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
+        self.assertIn(f'report.json sha256 {digest}', self.stdout)
+
+    def test_the_report_records_what_9_9_asks(self):
+        report = self.run_ok()
+        self.assertEqual(report['schema_version'], 1)
+        self.assertEqual(report['contract'], 'CL-11')
+        self.assertEqual(report['runner']['git_sha'], 'a' * 40)
+        self.assertEqual(set(report['runner']) >= {'python', 'boto3', 'botocore', 'urllib3', 'sts_endpoint',
+                                                  'command_line', 'clean'}, True)
+        self.assertEqual(report['runner']['sts_endpoint'], runner.STS_ENDPOINT)
+        steps = [step for record in report['scenarios'] for step in record['steps']]
+        self.assertTrue(all({'actor', 'call', 'key', 'status', 'code', 'message', 'headers', 'adapter_result',
+                             'driver_sends', 'duration_ms'} <= set(step) for step in steps))
+        self.assertTrue(report['pagination'])
+        self.assertTrue(all({'pages', 'duration_ms', 'sizes'} <= set(item) for item in report['pagination']))
+
+    def test_only_runs_a_subset_and_the_others_are_not_executed(self):
+        self.assertEqual(self.main(self.argv(only='H-12,H-14')), runner.EXIT_INCONCLUSIVE)
+        results = {item['id']: item['result'] for item in self.report()['scenarios']}
+        self.assertEqual({k for k, v in results.items() if v == sc.PASS}, {'H-12', 'H-14'})
+        self.assertEqual(results['H-01'], sc.NAO_EXECUTADO)
+
+
+class JudgementTests(RunnerCase):
+    """The other answers CL-11 §9.6 names: each decides the scenario as the contract says."""
+
+    def results(self, code):
+        self.assertEqual(self.main(), code, self.stdout + self.stderr)
+        report = self.report()
+        return {item['id']: item for item in report['scenarios']}, report
+
+    def test_h08_a_404_without_body_is_observed(self):
+        self.sim.delete_marker_404_without_body = True
+        results, report = self.results(runner.EXIT_PASS)
+        self.assertEqual(results['H-08']['result'], sc.OBSERVADO)
+        self.assertEqual(results['H-08']['facts']['code'], '404')
+        hypotheses = {item['id']: item['classification'] for item in report['hypotheses']}
+        self.assertEqual(hypotheses['GET-02 [P]'], sc.DIVERGENTE)
+
+    def test_h06_without_the_deny_of_the_policy_is_a_failure(self):
+        self.sim.deny_unconditional_records = False
+        results, _ = self.results(runner.EXIT_FAIL)
+        self.assertEqual(results['H-06']['result'], sc.FAIL)
+
+    def test_h12_a_403_on_an_absent_key_is_a_failure(self):
+        self.sim.faults.append((lambda item: item.get('key', '').endswith('state/java21-dev.json'),
+                                lambda: _s3_error(403, 'AccessDenied'), False))
+        results, _ = self.results(runner.EXIT_FAIL)
+        self.assertEqual(results['H-12']['result'], sc.FAIL)
+
+    def test_h16_alternatives(self):
+        for answer, result, code in (((400, 'AuthorizationHeaderMalformed'), sc.PASS, runner.EXIT_PASS),
+                                     ((403, 'AccessDenied'), sc.FAIL, runner.EXIT_FAIL)):
+            with self.subTest(answer=answer):
+                self.sim = Simulator()
+                self.sim.redirect = answer
+                results, _ = self.results(code)
+                self.assertEqual(results['H-16']['result'], result)
+                self.assertEqual(results['H-16']['steps'][0]['driver_sends'], 1)
+                __import__('shutil').rmtree(self.tmp / 'out')
+
+    def test_a_5xx_makes_the_scenario_inconclusive_and_is_never_repeated(self):
+        self.sim.faults.append((lambda item: item.get('key', '').endswith('state/go1-26.json')
+                                and item.get('key', '').startswith(PREFIX) and item['operation'] == 'PutObject',
+                                lambda: _s3_error(503, 'SlowDown'), True))
+        results, report = self.results(runner.EXIT_INCONCLUSIVE)
+        self.assertEqual(results['H-14']['result'], sc.INCONCLUSIVO)
+        puts = [item for item in self.sim.s3('PutObject') if item['key'] == PREFIX + 'v2/DEV/state/go1-26.json']
+        self.assertEqual(len(puts), 1, 'the step is not repeated')
+        self.assertEqual(results['H-15']['result'], sc.PASS, 'the run goes on after an inconclusive scenario')
+
+    def test_a_transport_defect_stops_the_run_and_the_cleanup_still_runs(self):
+        real = runner.S3Transport
+
+        class Defective(real):
+            def get(self, key):
+                if key.endswith('java21-dev.json'):
+                    raise runner.TransportDefect('get: second send of GetObject')
+                return super().get(key)
+        with mock.patch.object(runner, 'S3Transport', Defective):
+            results, report = self.results(runner.EXIT_FAIL)
+        self.assertEqual(results['H-12']['result'], sc.FAIL)
+        self.assertTrue(all(results[item]['result'] == sc.NAO_EXECUTADO for item in ('H-13', 'H-14', 'H-15', 'H-16')))
+        self.assertEqual(report['cleanup']['result'], 'PASS')
+
+    def test_an_interruption_stops_the_run_and_the_cleanup_and_the_report_still_run(self):
+        real = sc.BY_ID['H-05'].run
+
+        def interrupted(ctx):
+            raise runner.Interrupted('signal 15')
+        scenarios = tuple(dataclasses.replace(item, run=interrupted) if item.id == 'H-05' else item
+                          for item in sc.SCENARIOS)
+        with mock.patch.object(sc, 'SCENARIOS', scenarios):
+            results, report = self.results(runner.EXIT_INCONCLUSIVE)
+        self.assertEqual(results['H-05']['result'], sc.INCONCLUSIVO)
+        self.assertTrue(all(results[item]['result'] == sc.NAO_EXECUTADO for item in sc.REQUIRED[5:]))
+        self.assertEqual(report['cleanup']['result'], 'PASS')
+        self.assertEqual(self.sim.buckets[runner.VERSIONED_BUCKET].objects, {})
+        self.assertIs(sc.BY_ID['H-05'].run, real)
+        import signal
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+    def test_a_masking_residue_withholds_the_report(self):
+        with mock.patch.object(runner.Masker, 'residue', lambda self, text: ['a 12-digit number']):
+            code = self.main()
+        self.assertEqual(code, runner.EXIT_FAIL)
+        self.assertFalse((self.tmp / 'out' / 'report.json').exists())
+        self.assertIn('withheld', (self.tmp / 'out' / 'report-withheld.txt').read_text())
+
+    def test_a_masking_residue_after_a_cleanup_failure_keeps_exit_4(self):
+        self.sim.faults.append((lambda item: item.get('operation') == 'DeleteObject'
+                                and 'versionId' in item.get('query', {}), lambda: _s3_error(500, 'InternalError'),
+                                True))
+        with mock.patch.object(runner.Masker, 'residue', lambda self, text: ['a 12-digit number']):
+            self.assertEqual(self.main(), runner.EXIT_CLEANUP)
+
+
+class ObserverTests(RunnerCase):
+    """KI-11 F2: the boundary holds for every form of each observer call, before the send."""
+
+    def observer(self):
+        core = self.core()
+        session = runner.open_session(core, PROFILE)
+        wire = runner.Wire()
+        return runner.Observer(runner.new_s3_client(session, 'us-east-1'), wire=wire, base_prefix=PREFIX,
+                               buckets={'versioned': runner.VERSIONED_BUCKET,
+                                        'unversioned': runner.UNVERSIONED_BUCKET})
+
+    def test_every_form_outside_the_boundary_is_refused_before_the_send(self):
+        observer = self.observer()
+        client = observer.holder.client
+        bucket = runner.VERSIONED_BUCKET
+        attempts = {
+            'listing without a prefix': lambda: client.list_object_versions(Bucket=bucket, ExpectedBucketOwner=ACCOUNT),
+            'listing with only a continuation': lambda: client.list_object_versions(
+                Bucket=bucket, ExpectedBucketOwner=ACCOUNT, Prefix=PREFIX, KeyMarker='v2/', VersionIdMarker='x'),
+            'listing outside the window': lambda: client.list_object_versions(
+                Bucket=bucket, ExpectedBucketOwner=ACCOUNT, Prefix='runs/'),
+            'listing with a delimiter': lambda: client.list_object_versions(
+                Bucket=bucket, ExpectedBucketOwner=ACCOUNT, Prefix=PREFIX, Delimiter='/'),
+            'delete outside the window': lambda: client.delete_object(Bucket=bucket, ExpectedBucketOwner=ACCOUNT,
+                                                                      Key='v2/DEV/state/go1-26.json'),
+            'delete without the owner': lambda: client.delete_object(Bucket=bucket, Key=PREFIX + 'k'),
+            'put without the condition': lambda: client.put_object(Bucket=bucket, ExpectedBucketOwner=ACCOUNT,
+                                                                   Key=PREFIX + 'k', Body=b'x'),
+            'the records bucket': lambda: client.get_bucket_policy(Bucket=f'{ACCOUNT}-distroless-v2-records-dev',
+                                                                   ExpectedBucketOwner=ACCOUNT),
+            'another operation': lambda: client.put_bucket_versioning(
+                Bucket=bucket, ExpectedBucketOwner=ACCOUNT, VersioningConfiguration={'Status': 'Suspended'}),
+            'wrong owner': lambda: client.head_bucket(Bucket=bucket, ExpectedBucketOwner='111122223333'),
+        }
+        for name, attempt in attempts.items():
+            with self.subTest(case=name):
+                with self.assertRaises(runner.Refused):
+                    attempt()
+        self.assertEqual(self.sim.s3(), [])
+        self.assertEqual(observer.holder._sends, 0)
+
+    def test_the_wire_check_refuses_a_request_that_lost_the_owner(self):
+        observer = self.observer()
+        client = observer.holder.client
+
+        def drop(request=None, **kwargs):
+            del request.headers['x-amz-expected-bucket-owner']
+        client.meta.events.register_first('before-sign.s3', drop)
+        with self.assertRaises(runner.Refused):
+            observer.head_bucket('versioned')
+        self.assertEqual(self.sim.s3(), [])
+
+    def test_the_cleanup_never_deletes_outside_the_prefix(self):
+        observer = self.observer()
+        with mock.patch.object(observer, 'list_versions', lambda role, logical: [
+                {'Versions': [{'Key': 'v2/DEV/state/go1-26.json', 'VersionId': 'v'}], 'DeleteMarkers': []}]):
+            report = runner.cleanup(observer, PREFIX, runner.Masker())
+        self.assertEqual(report['result'], 'FAIL')
+        self.assertEqual([entry['refused_outside_prefix'] for entry in report['buckets']], [1, 1])
+        self.assertEqual(self.sim.s3('DeleteObject'), [])
+
+
+class MaskingTests(unittest.TestCase):
+    def test_markers(self):
+        masker = runner.Masker(role_arn=ROLE_ARN, role_name=ROLE, session_name=SESSION)
+        text = (f'{runner.VERSIONED_BUCKET} {runner.UNVERSIONED_BUCKET} arn:aws:sts::{ACCOUNT}:assumed-role/{ROLE}/'
+                f'{SESSION} {ROLE} {SESSION} {ACCOUNT} 000000000000 {ACCOUNT}-distroless-v2-records-dev')
+        masked = masker(text)
+        self.assertEqual(masked, '<bucket> <unversioned-bucket> arn:*** <role> <session> ************ ************ '
+                                 '<records-bucket>')
+        self.assertEqual(masker.residue(masked), [])
+        self.assertEqual(set(masker.residue(text)) >= {'account', 'role', 'session', 'a bucket name', 'an ARN'}, True)
+
+    def test_a_session_with_a_long_run_number_is_masked_whole(self):
+        session = 'kiro-ki08-r123456789012-a1'
+        masker = runner.Masker(role_arn=ROLE_ARN, role_name=ROLE, session_name=session)
+        self.assertEqual(masker(f'session {session}'), 'session <session>')
+
+
+class ExitTests(unittest.TestCase):
+    def test_precedence_after_the_first_write(self):
+        all_pass = {item: sc.PASS for item in sc.REQUIRED}
+        self.assertEqual(runner.exit_code(all_pass, {'result': 'PASS'}), runner.EXIT_PASS)
+        observed = dict(all_pass, **{'H-08': sc.OBSERVADO})
+        self.assertEqual(runner.exit_code(observed, {'result': 'PASS'}), runner.EXIT_PASS)
+        inconclusive = dict(all_pass, **{'H-02': sc.INCONCLUSIVO})
+        self.assertEqual(runner.exit_code(inconclusive, {'result': 'PASS'}), runner.EXIT_INCONCLUSIVE)
+        failed = dict(inconclusive, **{'H-03': sc.FAIL})
+        self.assertEqual(runner.exit_code(failed, {'result': 'PASS'}), runner.EXIT_FAIL)
+        self.assertEqual(runner.exit_code(failed, {'result': 'FAIL'}), runner.EXIT_CLEANUP)
+        self.assertEqual(runner.exit_code(dict(all_pass, **{'H-17': sc.NAO_EXECUTADO}), {'result': 'PASS'}),
+                         runner.EXIT_PASS, 'H-17 never counts (§9.9: H-01 to H-16)')
+
+
+class VectorTests(unittest.TestCase):
+    def test_the_vectors_are_the_ones_of_g2_and_cl07(self):
+        from distroless_factory.adapters.receipt_codec import encode_receipt
+        from distroless_factory.adapters.state_codec import encode_state
+        self.assertEqual(hashlib.sha256(encode_receipt(sc.V1)).hexdigest(), sc.V1_SHA256)
+        self.assertEqual(hashlib.sha256(encode_state(sc.state_s1('go1-26'))).hexdigest(), sc.S1_SHA256)
+        self.assertEqual(hashlib.sha256(encode_state(sc.state_s2('go1-26'))).hexdigest(), sc.S2_SHA256)
+
+    def test_each_scenario_has_its_own_keys(self):
+        seen = {}
+        for scenario in sc.SCENARIOS:
+            for key in scenario.keys:
+                if key.prefix:
+                    continue
+                owner = seen.setdefault((key.bucket, key.logical, key.outside), scenario.id)
+                shared = {('H-02', 'H-03')}  # H-03 writes on the key of H-02 (§9.6)
+                self.assertTrue(owner == scenario.id or (owner, scenario.id) in shared, (key, owner, scenario.id))
+
+    def test_the_hypotheses_name_existing_scenarios(self):
+        for item in sc.HYPOTHESES:
+            for scenario in item.get('scenarios', (item.get('fact', ('',))[0],)):
+                self.assertIn(scenario, sc.BY_ID)
+
+
+if __name__ == '__main__':
+    unittest.main()
