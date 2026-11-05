@@ -22,7 +22,15 @@ Exit status:
   4  the identity is not the expected one, or its read did not conclude; stopped after it, evidence written
   5  credentials or configuration (CLI 253); stopped, evidence written
   6  invalid command (CLI 252), a defect of this tool; stopped, evidence written
-  70 internal defect (an operation or host outside the closed list); stopped, evidence written
+  70 internal defect: an operation or host outside the closed list (stopped, evidence written), or an
+     unexpected error of this tool (stopped; the evidence is absent or incomplete; the message names
+     only the error class and where it happened, never a value read)
+
+Invocation: ``-P`` keeps the current directory out of ``sys.path``, so the root must come from
+``PYTHONPATH``; ``python -P -m tools.aws_dev_inventory`` alone ends in "No module named 'tools'".
+``PYTHONPATH`` puts the root before the standard library: a top-level module in the root with a
+standard library name would shadow it (the root has none). The interpreter needs boto3 and
+botocore, the ``aws`` extra of pyproject.toml.
 """
 
 import argparse
@@ -32,6 +40,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import traceback
 
 from . import ACCOUNT
 from . import evidence, phases
@@ -119,15 +128,40 @@ def repository_state(root):
 
 
 def check_out(out):
+    """The directory the evidence goes to, refused when it exists or when it is inside a Git worktree.
+
+    Both the path as given and its effective destination are checked: a symbolic link among the
+    ancestors (``alias/report`` with ``alias`` pointing into a repository) cannot carry the evidence
+    into a worktree. The evidence is then written to the effective destination checked here. The
+    check is made before the first call; a change of the file system between the check and the
+    write (a link created afterwards) is not covered.
+    """
     path = pathlib.Path(out).expanduser()
     path = path if path.is_absolute() else pathlib.Path.cwd() / path
-    path = pathlib.Path(os.path.normpath(path))
     if path.exists() or path.is_symlink():
         raise PreconditionError('--out already exists')
-    for ancestor in [path, *path.parents]:
-        if (ancestor / '.git').exists():
-            raise PreconditionError('--out is inside a Git worktree')
-    return path
+    effective = pathlib.Path(os.path.realpath(path))
+    if effective.exists() or effective.is_symlink():
+        raise PreconditionError('--out already exists')
+    for candidate in (pathlib.Path(os.path.normpath(path)), effective):
+        for ancestor in [candidate, *candidate.parents]:
+            if os.path.lexists(ancestor / '.git'):
+                raise PreconditionError('--out is inside a Git worktree')
+    return effective
+
+
+def internal_defect(error):
+    """Exit 70 for an unexpected error: the class and the innermost frame, never the message.
+
+    A message could carry a value read (a key of a document, for instance); the class and the place
+    are enough to find the defect, and an uncaught exception would end with status 1, which this
+    tool reserves for NO_GO/FAIL with evidence written.
+    """
+    frames = traceback.extract_tb(error.__traceback__)
+    where = f' at {os.path.basename(frames[-1].filename)}:{frames[-1].lineno}' if frames else ''
+    print(f'stopped: internal defect ({error.__class__.__name__}{where}); the evidence is absent or incomplete',
+          file=sys.stderr)
+    return EXIT['internal-defect']
 
 
 def main(argv=None, *, environ=None, session_factory=None, state=None, clock=utc_now, table_path=None, root=ROOT):
@@ -163,14 +197,18 @@ def main(argv=None, *, environ=None, session_factory=None, state=None, clock=utc
         if error.__class__.__module__.startswith('botocore'):
             print(f'stopped: configuration ({error.__class__.__name__})', file=sys.stderr)
             return EXIT['credentials-or-configuration']
-        raise
-    checks, static = phases.load_checks()
-    meta = {'sha': sha, 'profile': args.profile, 'identity_arn': evidence.identity_arn(outcome),
-            'started_at': started, 'finished_at': clock(),
-            'requirements_table': {'rows': len(table['rows']), 'sha256': sha256_hex(raw), 'source': table.get('source')},
-            'sends': len(guard.sends)}
-    document, final = evidence.build(outcome, checks, static, meta)
-    path = evidence.write(out, args.phase, document)
+        return internal_defect(error)
+    try:
+        checks, static = phases.load_checks()
+        meta = {'sha': sha, 'profile': args.profile, 'identity_arn': evidence.identity_arn(outcome),
+                'started_at': started, 'finished_at': clock(),
+                'requirements_table': {'rows': len(table['rows']), 'sha256': sha256_hex(raw),
+                                       'source': table.get('source')},
+                'sends': len(guard.sends)}
+        document, final = evidence.build(outcome, checks, static, meta)
+        path = evidence.write(out, args.phase, document)
+    except Exception as error:  # noqa: BLE001 - any defect here must not look like a NO_GO with evidence
+        return internal_defect(error)
     counts = {result: sum(1 for line in outcome.lines if line.result == result)
               for result in (phases.PASS, phases.FAIL, phases.NOT_PROVEN, phases.OBSERVED)}
     print(f'{args.phase}: {final} {counts}; evidence in {path}')

@@ -11,14 +11,20 @@ parameters; the account and the region appear only as the placeholders ``{accoun
 ``{region}``, and the role being read as ``{role_name}``. Result of a row (§4.10 of the amendment):
 ``PASS`` when the read returned, the document is readable and the predicate holds; ``FAIL`` when
 the predicate is violated anywhere; ``NOT_PROVEN`` otherwise (a read that failed, access denied, an
-unreadable document, no single inline policy to read).
+unreadable document or one whose shape is not the IAM grammar, no single inline policy to read).
+A line is ``PASS`` only when at least one blocking row applies to it and every blocking row holds.
+
+The detail of a row reaches the evidence. It holds counts, the position of a statement in its
+document and words of the row's own parameters, never a value read from a document: no ``Sid``,
+``Effect``, action, resource, principal kind, condition operator or key (§4.10: the evidence does
+not record the JSON, the action names nor the ARNs read).
 """
 
 import json
 import pathlib
 
 from . import ACCOUNT, REGION
-from .canonical import DocumentError, decode_document, wildcard_match
+from .canonical import DocumentError, decode_document, shape_problem, wildcard_match
 
 TABLE_SCHEMA = 'factory-distroless.ki09-role-requirements.v1'
 TABLE_PATH = pathlib.Path(__file__).resolve().parent / 'data' / 'role_requirements.json'
@@ -64,6 +70,11 @@ def _allow(document):
     return [s for s in _statements(document) if s.get('Effect') == 'Allow']
 
 
+def _allow_positions(document):
+    """(position, statement) of each Allow statement; the position counts from 1 in the document."""
+    return [(n, s) for n, s in enumerate(_statements(document), 1) if s.get('Effect') == 'Allow']
+
+
 def _matches_any(patterns, values, *, ignore_case):
     return any(wildcard_match(p, v, ignore_case=ignore_case) for p in patterns for v in values)
 
@@ -95,10 +106,7 @@ class RoleFacts:
         if which == 'trust':
             if self.role is None:
                 raise _Unproven('GetRole did not conclude')
-            try:
-                return decode_document(self.role.get('AssumeRolePolicyDocument'))
-            except DocumentError as error:
-                raise _Unproven(f'trust unreadable: {error}') from None
+            return _readable(self.role.get('AssumeRolePolicyDocument'), 'trust')
         if which == 'inline':
             if self.inline_names is None or self.inline_documents is None:
                 raise _Unproven('the inline policy reads did not conclude')
@@ -107,11 +115,20 @@ class RoleFacts:
             document = self.inline_documents.get(self.inline_names[0])
             if document is None:
                 raise _Unproven('GetRolePolicy did not conclude')
-            try:
-                return decode_document(document)
-            except DocumentError as error:
-                raise _Unproven(f'inline policy unreadable: {error}') from None
+            return _readable(document, 'inline policy')
         raise _Unproven(f'unknown document {which!r}')
+
+
+def _readable(value, label):
+    """The decoded document, or ``NOT_PROVEN`` when it is not JSON or not of the IAM grammar's shape."""
+    try:
+        document = decode_document(value)
+    except DocumentError as error:
+        raise _Unproven(f'{label} unreadable: {error}') from None
+    problem = shape_problem(document)
+    if problem is not None:
+        raise _Unproven(f'{label} unreadable: {problem}')
+    return document
 
 
 class PrincipalFacts:
@@ -144,7 +161,11 @@ def role_attribute(facts, p):
     field = p['field']
     if p.get('absent'):
         return field not in role, f'{field} {"absent" if field not in role else "present"}'
-    return role.get(field) == p['equals'], f'{field}={role.get(field)!r}'
+    value = role.get(field)
+    ok = value == p['equals']
+    if value is None or isinstance(value, (bool, int)):
+        return ok, f'{field}={value!r}'
+    return ok, f'{field} {"as required" if ok else "differs"}'  # text or a structure: not repeated here
 
 
 def inline_policies(facts, p):
@@ -170,8 +191,9 @@ def sids_unique(facts, p):
 
 
 def effects_only(facts, p):
-    effects = {s.get('Effect') for s in _statements(facts.document(p['doc']))}
-    return effects <= set(p['effects']), f'effects {sorted(map(str, effects))}'
+    statements = _statements(facts.document(p['doc']))
+    outside = sum(1 for s in statements if s.get('Effect') not in p['effects'])
+    return outside == 0, f'{outside} statements with an effect other than {sorted(p["effects"])}'
 
 
 def forbidden_elements(facts, p):
@@ -234,7 +256,9 @@ def principals_exactly(facts, p):
         elif principal is not None:
             found.setdefault('*', set()).update(_as_list(principal))
     ok = set(found) == {p['type']} and found[p['type']] == set(p['values'])
-    return ok, f'principal kinds {sorted(found)}'
+    others = len(set(found) - {p['type']})
+    return ok, (f'{len(found)} principal kinds ({others} other than {p["type"]}), '
+                f'{sum(len(ids) for ids in found.values())} identifiers')
 
 
 def conditions_exactly(facts, p):
@@ -244,7 +268,9 @@ def conditions_exactly(facts, p):
             for key, values in (body or {}).items():
                 found.setdefault(operator, {}).setdefault(key, set()).update(map(str, _as_list(values)))
     expected = {op: {k: set(map(str, v)) for k, v in body.items()} for op, body in p['conditions'].items()}
-    return found == expected, f'condition operators {sorted(found)}'
+    others = len(set(found) - set(expected))
+    return found == expected, (f'{len(found)} condition operators ({others} not in the row), '
+                               f'{sum(len(body) for body in found.values())} condition keys')
 
 
 def condition_values(facts, p):
@@ -276,33 +302,33 @@ def condition_wildcards(facts, p):
 
 
 def forbidden_actions(facts, p):
-    for statement in _allow(facts.document(p['doc'])):
+    for position, statement in _allow_positions(facts.document(p['doc'])):
         if _actions_overlap(_as_list(statement.get('Action')), p['actions']):
-            return False, f'statement {statement.get("Sid")!r} grants a forbidden action'
+            return False, f'statement {position} grants a forbidden action'
     return True, 'no forbidden action'
 
 
 def forbidden_on_resources(facts, p):
     actions = p.get('actions')
-    for statement in _allow(facts.document(p['doc'])):
+    for position, statement in _allow_positions(facts.document(p['doc'])):
         if actions is not None and not _actions_overlap(_as_list(statement.get('Action')), actions):
             continue
         if _matches_any(_as_list(statement.get('Resource')), p['resources'], ignore_case=False):
-            return False, f'statement {statement.get("Sid")!r} reaches a forbidden resource'
+            return False, f'statement {position} reaches a forbidden resource'
     return True, 'no forbidden resource reached'
 
 
 def destructive_only_on(facts, p):
     allowed = set(p['allowed'])
-    for statement in _allow(facts.document(p['doc'])):
+    for position, statement in _allow_positions(facts.document(p['doc'])):
         granted = [a for a in p['actions'] if _actions_overlap(_as_list(statement.get('Action')), [a])]
         if not granted:
             continue
-        for action in granted:
+        for action in granted:  # an action of the row's parameters, not one read from the document
             permitted = set(p.get('per_action', {}).get(action, allowed))
             outside = [r for r in _as_list(statement.get('Resource')) if r not in permitted]
             if outside:
-                return False, f'statement {statement.get("Sid")!r} grants {action} outside the test resources'
+                return False, f'statement {position} grants {action} outside the test resources'
     return True, 'destructive actions only on the test resources'
 
 
@@ -339,10 +365,10 @@ def test_prefix(facts, p):
 
 
 def only_listed_actions_in_family(facts, p):
-    for statement in _allow(facts.document(p['doc'])):
+    for position, statement in _allow_positions(facts.document(p['doc'])):
         for action in _as_list(statement.get('Action')):
             if _actions_overlap([action], p['family']) and action not in p['allowed']:
-                return False, f'statement {statement.get("Sid")!r} grants {action!r}'
+                return False, f'statement {position} grants an action of the family that is not listed'
     return True, 'only the listed actions of the family'
 
 
@@ -414,9 +440,16 @@ def validate(table):
             raise TableError(f'row {rid}: applies_to must name lines of {sorted(LINES)}')
         if not isinstance(row.get('blocking'), bool):
             raise TableError(f'row {rid}: blocking must be true or false')
-        missing = KINDS[kind][1] - set(row.get('params', {}))
+        params = row.get('params', {})
+        if not isinstance(params, dict):
+            raise TableError(f'row {rid}: params must be an object')
+        missing = KINDS[kind][1] - set(params)
         if missing:
             raise TableError(f'row {rid}: missing parameters {sorted(missing)}')
+        if 'doc' in KINDS[kind][1] and params['doc'] not in ('trust', 'inline'):
+            raise TableError(f'row {rid}: doc must be trust or inline')
+        if kind == 'test_prefix' and params['check'] not in ('shape', 'disjoint_prefix', 'not_covering'):
+            raise TableError(f'row {rid}: unknown test_prefix check')
         if (kind in PRINCIPAL_KINDS) != (set(applies) == {'I-07'}):
             raise TableError(f'row {rid}: principal kinds apply only to I-07, and I-07 only to them')
     return table
@@ -458,4 +491,6 @@ def evaluate_line(table, line, facts_list, role_name):
         return FAIL, results, 'a blocking requirement is violated'
     if any(r['result'] == NOT_PROVEN for r in blocking):
         return NOT_PROVEN, results, 'a blocking requirement did not conclude'
+    if not blocking:
+        return NOT_PROVEN, results, 'no blocking requirement applies to this line: non-blocking rows never approve it'
     return PASS, results, f'{len(blocking)} blocking requirements hold'

@@ -79,6 +79,27 @@ class TableTests(unittest.TestCase):
         result, _, _ = req.evaluate_line(table, 'role', [req.RoleFacts('r', None)], 'r')
         self.assertEqual(result, req.NOT_PROVEN)
 
+    def test_a_line_with_only_non_blocking_rows_is_not_proven_even_when_they_hold(self):
+        table = {'schema': req.TABLE_SCHEMA, 'rows': [
+            {'id': 'B', 'applies_to': ['role'], 'blocking': False, 'kind': 'role_exists', 'params': {'equals': True}}]}
+        req.validate(table)
+        result, rows, detail = req.evaluate_line(table, 'role', [req.RoleFacts('r', True)], 'r')
+        self.assertEqual((result, [r['result'] for r in rows]), (req.NOT_PROVEN, [req.PASS]))
+        self.assertIn('no blocking requirement applies', detail)
+
+    def test_parameters_the_engine_cannot_read_are_refused_with_the_table(self):
+        def row(**changes):
+            base = {'id': 'X', 'applies_to': ['role'], 'blocking': True, 'kind': 'statement_count',
+                    'params': {'doc': 'trust', 'equals': 1}}
+            base.update(changes)
+            return {'schema': req.TABLE_SCHEMA, 'rows': [base]}
+        req.validate(row())
+        for table in (row(params={'doc': 'other', 'equals': 1}), row(params=['doc', 'equals']),
+                      row(kind='test_prefix', params={'doc': 'inline', 'check': 'other', 'marker_action': 'a',
+                                                      'arn_prefix': 'p'})):
+            with self.assertRaises(req.TableError):
+                req.validate(table)
+
 
 if __name__ == '__main__':
     unittest.main()

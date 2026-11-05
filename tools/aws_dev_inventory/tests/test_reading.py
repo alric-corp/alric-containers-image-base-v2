@@ -48,6 +48,16 @@ class ReadingTests(unittest.TestCase):
                                  frozenset({'404', 'NoSuchBucket'})))
         self.assertEqual(read.outcome, ACCESS_DENIED)
 
+    def test_a_401_or_403_with_the_expected_not_found_code_is_still_access_denied(self):
+        # §9.1: "401/403 nunca é ausência": the status is decided before the expected code.
+        for status in (403, 401):
+            self.world.fault('iam', 'GetRole', Answer('NoSuchEntity', status))
+            read = self.read(Reading('x', 'I-04', 'iam', 'GetRole', {'RoleName': 'v1'}, frozenset({'NoSuchEntity'})))
+            self.assertEqual((read.outcome, read.code, len(read.attempts)), (ACCESS_DENIED, 'NoSuchEntity', 1), status)
+        self.world.fault('iam', 'GetRole', Answer('NoSuchEntity', 404))
+        read = self.read(Reading('y', 'I-04', 'iam', 'GetRole', {'RoleName': 'v1'}, frozenset({'NoSuchEntity'})))
+        self.assertEqual(read.outcome, EXPECTED)
+
     def test_another_service_error_is_repeated_once(self):
         self.world.fault('iam', 'GetRole', Answer('Throttling', 400))
         read = self.read(Reading('x', 'I-04-operator', 'iam', 'GetRole', {'RoleName': OPERATOR_ROLE}))

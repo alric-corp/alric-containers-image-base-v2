@@ -11,6 +11,30 @@ Three different things, kept apart on purpose:
   identifiers and condition values does not matter, statements are matched by ``Sid``, and nothing
   else is normalised away.
 * ``canonical_json`` is the byte form used to hash a sanitized response.
+
+Choices of version ``cl10-4.10-v1`` where the text of §4.10 leaves room. Each one is pinned by a
+test in ``tests/test_canonical.py``; a reading different from these gives another hash for the
+same document, so a new reading is a new version, never a silent change:
+
+* C1, step 1: only ``Action``, ``Resource`` and ``Principal`` become one-item lists, the principal
+  given as text and the value of each principal kind; ``NotAction``, ``NotResource``,
+  ``NotPrincipal`` and the condition values stay as they are.
+* C2, step 2: every list, at any depth, is sorted and loses its duplicates; text by its UTF-8
+  bytes, any other value by the bytes of its canonical JSON, all in one order.
+* C3, step 3: the statements lose their duplicates like a list and are ordered by the UTF-8 bytes
+  of their ``Sid`` (an absent ``Sid`` counts as empty), ties by their canonical bytes.
+* C4, step 4: keys in code point order, the same as the order of their UTF-8 bytes.
+* C5, step 5: the escapes JSON itself requires stay (``\\"``, ``\\\\`` and the control characters,
+  all ASCII); text outside ASCII is written as UTF-8, never as ``\\u`` escapes; numbers as Python's
+  ``json`` writes them; a text that UTF-8 cannot encode (a lone surrogate) makes the document
+  unreadable.
+* C6: every key of the document besides ``Statement`` (``Version``, ``Id``) is kept.
+
+The two operator documents of 5e50bca reproduce the B1 hashes with these choices. That check
+tells apart C1 for the principal value and for the condition values, C4, the compact form of C5,
+C6, the list order of C2 and the statement order of C3. It does not tell apart the rest: those two
+documents have no duplicate, no statement without ``Sid``, no ``Not*`` element, no number and no
+text outside ASCII.
 """
 
 import hashlib
@@ -27,7 +51,11 @@ _PRINCIPAL_KEYS = ('Principal',)
 
 
 class DocumentError(ValueError):
-    """A document is not readable as an IAM policy: not JSON, a repeated key, or a wrong shape."""
+    """A document is not readable as an IAM policy: not JSON, a repeated key, or a wrong shape.
+
+    Its message names an element of the grammar or the position of a statement, never a key, a
+    value or a ``Sid`` of the document: the message reaches the evidence.
+    """
 
 
 def canonical_json(value):
@@ -43,7 +71,7 @@ def _no_repeated_keys(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise DocumentError(f'repeated key {key!r}')
+            raise DocumentError('an object repeats a key')
         result[key] = value
     return result
 
@@ -77,6 +105,52 @@ def _statements(document):
     if isinstance(statements, list) and all(isinstance(item, dict) for item in statements):
         return list(statements)
     raise DocumentError('Statement is neither an object nor a list of objects')
+
+
+_SCALARS = (str, bool, int, float)
+
+
+def _texts(value):
+    return isinstance(value, str) or (isinstance(value, list) and all(isinstance(item, str) for item in value))
+
+
+def _scalars(value):
+    return isinstance(value, _SCALARS) or (isinstance(value, list)
+                                           and all(isinstance(item, _SCALARS) for item in value))
+
+
+def shape_problem(document):
+    """``None`` when every statement has the shape of the IAM policy grammar; else what differs.
+
+    The grammar the checks read: ``Statement`` an object or a list of objects; ``Sid`` and ``Effect``
+    text; ``Action``, ``NotAction``, ``Resource`` and ``NotResource`` text or a list of text;
+    ``Principal`` and ``NotPrincipal`` text (``*``) or an object of principal kinds to text or lists
+    of text; ``Condition`` an object of operators to objects of keys to a scalar or a list of
+    scalars. A document of another shape is unreadable (amendment §4.10: inconclusive), never a
+    crash. The answer names the element and the position of the statement, never a value.
+    """
+    try:
+        statements = _statements(document)
+    except DocumentError as error:
+        return str(error)
+    for position, statement in enumerate(statements, 1):
+        for key in ('Sid', 'Effect'):
+            if key in statement and not isinstance(statement[key], str):
+                return f'statement {position}: {key} is not text'
+        for key in ('Action', 'NotAction', 'Resource', 'NotResource'):
+            if key in statement and not _texts(statement[key]):
+                return f'statement {position}: {key} is neither text nor a list of text'
+        for key in ('Principal', 'NotPrincipal'):
+            principal = statement.get(key)
+            if key in statement and not (isinstance(principal, str) or (isinstance(principal, dict) and all(
+                    isinstance(kind, str) and _texts(ids) for kind, ids in principal.items()))):
+                return f'statement {position}: {key} has an unexpected shape'
+        condition = statement.get('Condition')
+        if 'Condition' in statement and not (isinstance(condition, dict) and all(
+                isinstance(body, dict) and all(_scalars(values) for values in body.values())
+                for body in condition.values())):
+            return f'statement {position}: Condition has an unexpected shape'
+    return None
 
 
 def _sort_key(item):
@@ -118,14 +192,18 @@ def _step_one(statement):
 def document_bytes(document):
     """The exact byte sequence that ``document_sha256`` hashes (§4.10 steps 1 to 5)."""
     document = decode_document(document)
-    statements = [_normalise(_step_one(statement)) for statement in _statements(document)]
-    unique = {}
-    for statement in statements:
-        unique.setdefault(canonical_json(statement), statement)
-    ordered = sorted(unique.values(), key=lambda s: (str(s.get('Sid', '')).encode('utf-8'), canonical_json(s)))
-    rest = {key: _normalise(value) for key, value in document.items() if key != 'Statement'}
-    rest['Statement'] = ordered
-    return canonical_json(rest)
+    statements = _statements(document)
+    try:
+        statements = [_normalise(_step_one(statement)) for statement in statements]
+        unique = {}
+        for statement in statements:
+            unique.setdefault(canonical_json(statement), statement)
+        ordered = sorted(unique.values(), key=lambda s: (str(s.get('Sid', '')).encode('utf-8'), canonical_json(s)))
+        rest = {key: _normalise(value) for key, value in document.items() if key != 'Statement'}
+        rest['Statement'] = ordered
+        return canonical_json(rest)
+    except UnicodeEncodeError:  # C5: a lone surrogate has no UTF-8 form
+        raise DocumentError('a text that UTF-8 cannot encode') from None
 
 
 def document_sha256(document):
@@ -142,17 +220,21 @@ def policy_comparison_form(document):
     """CL-10 §4.1: the form in which a policy read from AWS is compared with its fixture.
 
     Raises ``DocumentError`` when a statement has no ``Sid`` or a ``Sid`` repeats, because the
-    statements are matched by ``Sid``. Nothing is discarded: any extra field, operator, condition
-    or statement makes two forms differ.
+    statements are matched by ``Sid``, and when a statement does not have the shape of the grammar
+    (``shape_problem``). Nothing is discarded: any extra field, operator, condition or statement
+    makes two forms differ.
     """
     document = decode_document(document)
+    problem = shape_problem(document)
+    if problem is not None:
+        raise DocumentError(problem)
     by_sid = {}
     for statement in _statements(document):
         sid = statement.get('Sid')
         if not isinstance(sid, str) or not sid:
             raise DocumentError('a statement has no Sid')
         if sid in by_sid:
-            raise DocumentError(f'Sid {sid!r} repeats')
+            raise DocumentError('a Sid repeats')
         form = {}
         for key, value in statement.items():
             if key in ('Action', 'NotAction', 'Resource', 'NotResource'):

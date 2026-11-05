@@ -7,6 +7,12 @@ each attempt with its start and end, the outcome and the SHA-256 of the sanitize
 canonical form, for both rounds. Everything goes through ``sanitize`` before it is written: the
 account becomes a marker, request IDs, ``RoleId``, ``UserId`` and credentials are dropped, and no
 document content is kept. No raw response is ever written.
+
+The ``summary`` keeps apart what the owner reads in four groups: the facts collected (the reads
+and their outcomes, the lines only registered), the confirmed absences, the reads denied and the
+indeterminations, and the comparison with the approved expected (divergences, lines as expected,
+and lines that wait for the CL-10 amendment). Every line result stays one of the four of §9.4;
+``limits`` says what the rounds and the hashes do not prove.
 """
 
 import hashlib
@@ -21,6 +27,59 @@ from .sanitize import mask_text, sanitize
 
 SCHEMA = 'factory-distroless.ki09-evidence.v1'
 FILES = {'inventory': 'inventory.json', 'readback': 'readback.json', 'role': 'role.json'}
+LIMITS = (
+    'Two rounds with equal hashes show the same observation at two instants; they do not exclude a change '
+    'between the rounds, even one that was reverted.',
+    'A reference hash (--expected-trust-sha256, --expected-inline-sha256) equal to the current one shows equal '
+    'documents at the two reads; it does not exclude a change between them.',
+    'Each read gives the state at its own instant, not what happened before or after it.',
+    'An absence is confirmed only by the "not found" code each line expects; a 401 or 403 is never an absence.',
+)
+
+
+def _not_proven_reason(line):
+    if line.changed:
+        return 'changed-during-reading'
+    if line.pending_amendment:
+        return 'pending-amendment'
+    if line.denied:
+        return 'access-denied'
+    return line.reason or 'did-not-conclude'
+
+
+def _outcomes(outcome, number):
+    if len(outcome.rounds) < number:
+        return None
+    counts = {}
+    for read in outcome.rounds[number - 1].reads.values():
+        counts[read.outcome] = counts.get(read.outcome, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def _summary(outcome, readings, static_not_proven):
+    lines = outcome.lines
+    return {
+        # 1. facts collected: what was read and what is only registered
+        'facts': {'readings': len(readings), 'outcomes_round_1': _outcomes(outcome, 1),
+                  'outcomes_round_2': _outcomes(outcome, 2)},
+        'observed': [line.id for line in lines if line.result == OBSERVED],
+        # 2. confirmed absences, each by the "not found" code its line expects
+        'absences_confirmed': [line.id for line in lines if line.result == PASS and line.absence_confirmed],
+        # 3. reads denied (a finding, never an absence) and indeterminations
+        'access_denied': [{'line': line.id, 'result': line.result, 'reads': line.denied}
+                          for line in lines if line.denied],
+        'access_denied_registered': [{'line': line.id, 'reads': line.registered_denials}
+                                     for line in lines if line.registered_denials],
+        'not_proven': [line.id for line in lines if line.result == NOT_PROVEN],
+        'not_proven_reasons': {line.id: _not_proven_reason(line) for line in lines if line.result == NOT_PROVEN},
+        'not_proven_by_this_phase': static_not_proven if outcome.phase == 'readback' else [],
+        'changed_reads': outcome.changed_reads,
+        # 4. comparison with the approved expected
+        'divergences': [line.id for line in lines if line.result == FAIL and line.divergent],
+        'as_expected': [line.id for line in lines if line.result == PASS and not line.absence_confirmed],
+        'pending_amendment': [line.id for line in lines if line.pending_amendment],
+        'notes': [f'{line.id}: {note}' for line in lines for note in line.notes],
+    }
 
 
 def _command(read):
@@ -41,6 +100,8 @@ def build(outcome, checks, static_not_proven, meta):
             'command': [_command(reads_by_id[rid]) for rid in line.reads if rid in reads_by_id],
             'observed': line.observed, 'result': line.result, 'detail': line.detail,
             'absence_confirmed': line.absence_confirmed, 'changed_during_reading': line.changed,
+            'divergent': line.divergent, 'access_denied_reads': line.denied,
+            'access_denied_registered': line.registered_denials, 'pending_amendment': line.pending_amendment,
             'notes': line.notes, 'requirement_rows': line.requirement_rows, 'reads': line.reads,
         })
     readings = []
@@ -59,7 +120,6 @@ def build(outcome, checks, static_not_proven, meta):
     stopped = outcome.stopped
     final = verdict(outcome.phase, outcome.lines, checks) if stopped is None else \
         ('NO_GO' if outcome.phase == 'inventory' else 'FAIL')
-    not_proven = [line.id for line in outcome.lines if line.result == NOT_PROVEN]
     document = {
         'schema': SCHEMA,
         'phase': outcome.phase,
@@ -79,15 +139,8 @@ def build(outcome, checks, static_not_proven, meta):
         'requirements_table': meta['requirements_table'],
         'sends_counted': meta.get('sends'),
         'checks': lines,
-        'summary': {
-            'divergences': [line.id for line in outcome.lines if line.result == FAIL],
-            'absences_confirmed': [line.id for line in outcome.lines if line.result == PASS and line.absence_confirmed],
-            'not_proven': not_proven,
-            'not_proven_by_this_phase': static_not_proven if outcome.phase == 'readback' else [],
-            'observed': [line.id for line in outcome.lines if line.result == OBSERVED],
-            'notes': [f'{line.id}: {note}' for line in outcome.lines for note in line.notes],
-            'changed_reads': outcome.changed_reads,
-        },
+        'summary': _summary(outcome, readings, static_not_proven),
+        'limits': list(LIMITS),
         'readings': readings,
     }
     return sanitize(document), final

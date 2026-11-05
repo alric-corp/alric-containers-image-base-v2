@@ -4,10 +4,12 @@ CL-10 §9.1 states the rules for the CLI exit codes. With boto3 they become exce
 (sources in the IMPLEMENTATION_REPORT: AWS CLI "return codes" and the boto3 "error handling"
 guide) is:
 
-* CLI 254 (the service returned an error) = ``botocore.exceptions.ClientError``. With an error code
-  the reading lists as a result (``expected_codes``), it is that result: ``EXPECTED``. With an
+* CLI 254 (the service returned an error) = ``botocore.exceptions.ClientError``. With an
   access-denied code or HTTP 401/403, it is ``ACCESS_DENIED``, a finding, never an absence, and is
-  not repeated. Any other code invalidates the read, which is repeated once.
+  not repeated; this is decided first, so a 401/403 that carries the "not found" code of the
+  reading is still ``ACCESS_DENIED`` (§9.1: "401/403 nunca é ausência"). With an error code the
+  reading lists as a result (``expected_codes``), it is that result: ``EXPECTED``. Any other code
+  invalidates the read, which is repeated once.
 * CLI 252 (invalid command) = ``ParamValidationError``: a defect of this tool, the phase stops.
 * CLI 253 (configuration or credential) = the credential and configuration exceptions below, and
   the service codes that reject the credential itself (``CREDENTIAL_CODES``): the phase stops.
@@ -164,10 +166,10 @@ class Executor:
                 status = error.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
                 if code in CREDENTIAL_CODES:
                     raise PhaseStopped('credentials-or-configuration', reading.rid, code) from None
-                if code in reading.expected_codes:
-                    outcome = EXPECTED
-                elif code in ACCESS_DENIED_CODES or status in (401, 403):
+                if code in ACCESS_DENIED_CODES or status in (401, 403):
                     outcome = ACCESS_DENIED
+                elif code in reading.expected_codes:
+                    outcome = EXPECTED
                 else:
                     outcome = NOT_PROVEN
                 attempts.append(Attempt(number, attempt_start, self._clock(), outcome, code, status,

@@ -50,7 +50,23 @@ class RolePhaseTests(unittest.TestCase):
         self.assertEqual((lines['ROLE-HASH-TRUST'].result, lines['ROLE-HASH-INLINE'].result), (PASS, PASS))
         lines = run_phase(self, 'role', World(), expected_trust_sha256=trust, expected_inline_sha256='0' * 64)[1]
         self.assertEqual(lines['ROLE-HASH-INLINE'].result, NOT_PROVEN)
-        self.assertIn('changed since the reference read', lines['ROLE-HASH-INLINE'].detail)
+        self.assertEqual(lines['ROLE-HASH-INLINE'].reason, 'differs-from-reference')
+        self.assertIn('differs from the reference read', lines['ROLE-HASH-INLINE'].detail)
+
+    def test_equal_hashes_are_stated_as_equal_documents_never_as_a_role_that_did_not_change(self):
+        # Equal at the two reads does not exclude a change between them, even one reverted (A, B, A).
+        trust = document_sha256(b1_trust())
+        line = run_phase(self, 'role', World(), expected_trust_sha256=trust)[1]['ROLE-HASH-TRUST']
+        self.assertEqual(line.result, PASS)
+        self.assertIn('equal to the reference read', line.detail)
+        self.assertIn('is not excluded', line.detail)
+        self.assertNotIn('unchanged', line.detail)
+
+    def test_each_hash_line_rests_only_on_the_reads_of_its_document(self):
+        lines = run_phase(self, 'role', World())[1]
+        self.assertEqual(lines['ROLE-HASH-TRUST'].reads, [f'role:{OPERATOR_ROLE}:GetRole'])
+        self.assertEqual(lines['ROLE-HASH-INLINE'].reads, [f'role:{OPERATOR_ROLE}:ListRolePolicies',
+                                                           f'role:{OPERATOR_ROLE}:GetRolePolicy:{OPERATOR_ROLE}'])
 
     def test_a_role_written_between_the_rounds_is_not_proven(self):
         world = World()

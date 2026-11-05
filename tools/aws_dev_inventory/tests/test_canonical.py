@@ -6,7 +6,7 @@ import unittest
 import urllib.parse
 
 from tools.aws_dev_inventory.canonical import (DocumentError, decode_document, document_bytes, document_sha256,
-                                               policy_comparison_form, wildcard_match)
+                                               policy_comparison_form, shape_problem, wildcard_match)
 
 TRUST = {'Version': '2012-10-17', 'Statement': [{
     'Sid': 'GitHub', 'Effect': 'Allow', 'Principal': {'Federated': 'arn:aws:iam::111122223333:oidc-provider/x'},
@@ -135,6 +135,94 @@ class PolicyComparisonTests(unittest.TestCase):
             policy_comparison_form({'Statement': [{'Effect': 'Allow'}]})
         with self.assertRaises(DocumentError):
             policy_comparison_form({'Statement': [{'Sid': 'A'}, {'Sid': 'A'}]})
+
+
+def one(statement, **document):
+    return dict({'Version': '2012-10-17', 'Statement': [statement]}, **document)
+
+
+class OpenChoicesTests(unittest.TestCase):
+    """The choices of cl10-4.10-v1 where the text of §4.10 leaves room (C1 to C6 in canonical.py).
+
+    Each test pins one choice; another reading gives another hash, so it is a new version. The B1
+    documents do not exercise these cases.
+    """
+
+    def test_c1_not_elements_keep_their_scalar(self):
+        scalar = one({'Sid': 'S', 'Effect': 'Deny', 'NotAction': 's3:GetObject', 'Resource': '*'})
+        listed = copy.deepcopy(scalar)
+        listed['Statement'][0]['NotAction'] = ['s3:GetObject']
+        self.assertNotEqual(document_sha256(scalar), document_sha256(listed))
+        not_principal = one({'Sid': 'S', 'Effect': 'Deny', 'NotPrincipal': {'AWS': 'arn:aws:iam::111122223333:root'},
+                             'Action': 'a:b'})
+        listed = copy.deepcopy(not_principal)
+        listed['Statement'][0]['NotPrincipal']['AWS'] = ['arn:aws:iam::111122223333:root']
+        self.assertNotEqual(document_sha256(not_principal), document_sha256(listed))
+
+    def test_c2_a_list_of_mixed_values_has_one_byte_order(self):
+        doc = one({'Sid': 'S', 'Effect': 'Allow', 'Action': 'a:b', 'Condition': {'Bool': {'k': [True, 'a', 1]}}})
+        reordered = copy.deepcopy(doc)
+        reordered['Statement'][0]['Condition']['Bool']['k'] = [1, True, 'a', 'a']
+        self.assertEqual(document_sha256(doc), document_sha256(reordered))
+        self.assertIn(b'"k":[1,"a",true]', document_bytes(doc))
+
+    def test_c3_a_repeated_statement_counts_once(self):
+        statement = {'Sid': 'S', 'Effect': 'Allow', 'Action': 'a:b', 'Resource': '*'}
+        twice = {'Version': '2012-10-17', 'Statement': [statement, copy.deepcopy(statement)]}
+        self.assertEqual(document_sha256(twice), document_sha256(one(statement)))
+
+    def test_c4_keys_follow_their_code_points(self):
+        doc = one({'Sid': 'S', 'Effect': 'Allow', 'Action': 'a:b', 'Condition': {'StringEquals': {
+            'é': 'x', 'b': 'x', 'B': 'x'}}})
+        text = document_bytes(doc).decode('utf-8')
+        self.assertLess(text.index('"B"'), text.index('"b"'))
+        self.assertLess(text.index('"b"'), text.index('"é"'))
+
+    def test_c5_json_escapes_stay_text_outside_ascii_does_not_and_a_lone_surrogate_is_unreadable(self):
+        doc = one({'Sid': 'S', 'Effect': 'Allow', 'Action': 'a:b',
+                   'Condition': {'StringEquals': {'k': 'quote " backslash \\ line\nend ação'},
+                                 'NumericLessThan': {'n': 1.0}}})
+        data = document_bytes(doc)
+        self.assertIn(b'quote \\" backslash \\\\ line\\nend ' + 'ação'.encode('utf-8'), data)
+        self.assertIn(b'"n":1.0', data)
+        with self.assertRaises(DocumentError) as caught:
+            document_sha256(json.loads('{"Version": "2012-10-17", "Statement": [{"Sid": "\\ud800"}]}'))
+        self.assertEqual(str(caught.exception), 'a text that UTF-8 cannot encode')
+
+    def test_c6_every_key_besides_statement_is_kept(self):
+        statement = {'Sid': 'S', 'Effect': 'Allow', 'Action': 'a:b'}
+        for other in ({'Statement': [statement]}, one(statement, Id='policy-id'),
+                      {'Version': '2008-10-17', 'Statement': [statement]}):
+            self.assertNotEqual(document_sha256(one(statement)), document_sha256(other), other)
+
+
+class ShapeTests(unittest.TestCase):
+
+    def test_the_grammar_of_the_b1_documents_and_of_policies_with_principals_and_conditions_is_readable(self):
+        self.assertIsNone(shape_problem(TRUST))
+        self.assertIsNone(shape_problem(INLINE))
+        self.assertIsNone(shape_problem(one({'Sid': 'S', 'Effect': 'Deny', 'Principal': '*', 'Action': 's3:*',
+                                             'Resource': ['r'], 'Condition': {'Bool': {'k': False},
+                                                                               'NumericLessThan': {'n': [1, 2.5]}}})))
+
+    def test_another_shape_is_named_by_element_and_position_never_by_value(self):
+        marker = 'PLANTED-7f3a9c'
+        cases = {
+            'statement 2: Action is neither text nor a list of text': {'Action': {marker: marker}},
+            'statement 2: Resource is neither text nor a list of text': {'Resource': [marker, 7]},
+            'statement 2: Principal has an unexpected shape': {'Principal': [marker]},
+            'statement 2: NotPrincipal has an unexpected shape': {'NotPrincipal': {marker: [1]}},
+            'statement 2: Condition has an unexpected shape': {'Condition': {marker: [marker]}},
+            'statement 2: Effect is not text': {'Effect': [marker]},
+            'statement 2: Sid is not text': {'Sid': 7},
+        }
+        for expected, element in cases.items():
+            doc = {'Statement': [{'Sid': 'A', 'Effect': 'Allow'}, dict({'Sid': 'B', 'Effect': 'Allow'}, **element)]}
+            self.assertEqual(shape_problem(doc), expected)
+            with self.assertRaises(DocumentError) as caught:
+                policy_comparison_form(doc)
+            self.assertEqual(str(caught.exception), expected)
+        self.assertEqual(shape_problem({'Statement': marker}), 'Statement is neither an object nor a list of objects')
 
 
 class WildcardTests(unittest.TestCase):

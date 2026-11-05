@@ -63,7 +63,7 @@
       "blocking": false,
       "origin": "account-inventory",
       "verification": "lista completa das roles",
-      "expected": "registrada"
+      "expected": "registrada; acesso negado é achado (§9.1), nunca registro"
     },
     {
       "id": "I-04-operator",
@@ -82,7 +82,7 @@
       "blocking": true,
       "origin": "account-inventory",
       "verification": "configuração de registry do ECR",
-      "expected": "nenhuma replicação, pull-through cache ou template que cubra image-base ou distroless-v2; scanning e política de registry registrados"
+      "expected": "nenhuma replicação, pull-through cache ou template que cubra image-base ou distroless-v2; scanning e política de registry registrados (uma leitura negada ou não concluída não registra nada)"
     },
     {
       "id": "I-06",
@@ -120,7 +120,7 @@
       "blocking": false,
       "origin": "account-inventory",
       "verification": "bloqueio de acesso público da conta",
-      "expected": "registrado; NoSuchPublicAccessBlockConfiguration é ausência"
+      "expected": "registrado; NoSuchPublicAccessBlockConfiguration é ausência; acesso negado é achado (§9.1) e impede o GO, embora a linha não bloqueie"
     },
     {
       "id": "I-09",
@@ -129,7 +129,7 @@
       "blocking": false,
       "origin": "account-inventory",
       "verification": "trilhas do CloudTrail",
-      "expected": "registradas, com os seletores de evento"
+      "expected": "registradas, com os seletores de evento; acesso negado é achado (§9.1) e impede o GO, embora a linha não bloqueie"
     },
     {
       "id": "I-10",
@@ -138,7 +138,7 @@
       "blocking": false,
       "origin": "account-inventory",
       "verification": "Glue e Athena da V1",
-      "expected": "EntityNotFoundException e InvalidRequestException; achado vai ao owner, sem bloquear"
+      "expected": "EntityNotFoundException e InvalidRequestException; achado vai ao owner, sem bloquear; acesso negado é achado (§9.1) e impede o GO"
     },
     {
       "id": "R-00",
@@ -414,7 +414,7 @@
       "blocking": true,
       "origin": "external-iam",
       "verification": "trust: mudança desde a leitura de referência",
-      "expected": "com --expected-trust-sha256: igual (PASS) ou diferente (NOT_PROVEN, mudou); sem ele, registrado"
+      "expected": "com --expected-trust-sha256: igual (PASS: o mesmo documento nas duas leituras, sem excluir mudança entre elas) ou diferente (NOT_PROVEN: a janela é inconclusiva); sem ele, registrado"
     },
     {
       "id": "ROLE-HASH-INLINE",
@@ -423,7 +423,7 @@
       "blocking": true,
       "origin": "external-iam",
       "verification": "inline: mudança desde a leitura de referência",
-      "expected": "com --expected-inline-sha256: igual (PASS) ou diferente (NOT_PROVEN, mudou); sem ele, registrado"
+      "expected": "com --expected-inline-sha256: igual (PASS: o mesmo documento nas duas leituras, sem excluir mudança entre elas) ou diferente (NOT_PROVEN: a janela é inconclusiva); sem ele, registrado"
     }
   ],
   "not_proven_by_readback": [
