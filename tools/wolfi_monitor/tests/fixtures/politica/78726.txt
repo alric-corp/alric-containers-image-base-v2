@@ -1,0 +1,27 @@
+=== corpo ===
+Chainguard is scheduled to remove non-latest versions of Wolfi APK packages older than 6 months from public Wolfi repositories as part of our  [https://github.com/orgs/wolfi-dev/discussions/63023] Wolfi package archive policy.
+This is the eleventh package removal notice under the new policy. The removals listed below are scheduled for August 12, 2026.
+Planned Removal Date
+Wednesday, August 12, 2026 (second Wednesday of August)
+Packages Versions Scheduled for Removal
+The full list of packages scheduled for removal is provided in the attached file:
+ [https://github.com/user-attachments/files/30339560/wolfi-withdrawn-packages-20260812.txt] wolfi-withdrawn-packages-20260812.txt
+These packages:
+Were built more than 6 months ago, and
+Are not required as dependencies for other retained packages, and
+Are not used in Chainguard Container Images.
+Why Is This Happening?
+Please reference the  [https://github.com/orgs/wolfi-dev/discussions/63023] Wolfi package archive policy announcement.
+What Do You Need To Do?
+If you pin to specific package versions, check the attached list to ensure your pinned versions are not affected.
+Update to newer package versions as needed.
+Mirror copies of older packages if you require continued access after August 12.
+Future Removal Schedule
+Removals occur monthly on the second Wednesday.
+Next Notice: August 12, 2026 - for packages scheduled to be removed on September 8, 2026.
+Questions or Help
+Paid Chainguard customers: contact your account team.
+Free users: please comment on this discussion on the Wolfi GitHub page if you have questions or comments.
+=== corpo ===
+Garbage collection of packages in this month's batch has been completed. The full list of Wolfi garbage-collected packages:
+ [https://github.com/user-attachments/files/31027333/wolfi-withdrawn-packages.txt] wolfi-withdrawn-packages.txt
