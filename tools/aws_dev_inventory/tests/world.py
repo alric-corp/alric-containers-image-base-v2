@@ -37,6 +37,20 @@ CALLER = f'arn:aws:iam::{ACCOUNT}:user/owner-synthetic'
 WHEN = datetime.datetime(2026, 11, 5, 3, 0, 0, tzinfo=datetime.timezone.utc)
 
 
+def make_checkout(base, name='checkout'):
+    """A clean Git checkout (one commit) that holds a copy of the tool: what the supported recipe runs from."""
+    import shutil
+    import subprocess
+    root = pathlib.Path(base) / name
+    shutil.copytree(ROOT / 'tools' / 'aws_dev_inventory', root / 'tools' / 'aws_dev_inventory',
+                    ignore=shutil.ignore_patterns('__pycache__', 'tests'))
+    env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(base), 'GIT_CONFIG_NOSYSTEM': '1'}
+    for command in (['init', '-q'], ['add', 'tools'],
+                    ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'c']):
+        subprocess.run(['git', '-C', str(root), *command], check=True, capture_output=True, env=env)
+    return root
+
+
 def fixture(relative):
     return json.loads((ROOT / relative).read_text(encoding='utf-8'))
 

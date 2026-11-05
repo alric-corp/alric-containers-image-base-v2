@@ -1,10 +1,14 @@
 """Owner-run, read-only inventory and read-back of the V2 DEV foundation (KI-09, CL-10 §9).
 
-Three phases, run from the repository root with the owner's own identity:
+Three phases, run with the owner's own identity from the root of a clean worktree at the SHA of the run.
+The supported invocation sets ``PYTHONPATH`` to the absolute root of that worktree: ``-P`` keeps the
+current directory out of ``sys.path``, and the literal form without ``PYTHONPATH`` ends in "No module
+named 'tools'" (not supported). The tool refuses (status 3, before any read) a ``PYTHONPATH`` that is
+not one absolute entry equal to the Git root of the worktree the package was imported from.
 
-    PYTHONPATH=<root> python -P -m tools.aws_dev_inventory inventory --profile P --expected-arn ARN --out DIR
-    PYTHONPATH=<root> python -P -m tools.aws_dev_inventory readback  --profile P --expected-arn ARN --out DIR
-    PYTHONPATH=<root> python -P -m tools.aws_dev_inventory role      --profile P --expected-arn ARN --out DIR
+    PYTHONPATH=<absolute root> python -P -m tools.aws_dev_inventory inventory --profile P --expected-arn ARN --out DIR
+    PYTHONPATH=<absolute root> python -P -m tools.aws_dev_inventory readback  --profile P --expected-arn ARN --out DIR
+    PYTHONPATH=<absolute root> python -P -m tools.aws_dev_inventory role      --profile P --expected-arn ARN --out DIR
 
 ``inventory`` is CL-10 §9.2 (before the first apply), ``readback`` is §9.3 (after it) and ``role`` is
 the read-back of the single pipeline role with its four IAM reads. Nothing is ever written to AWS:

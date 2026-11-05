@@ -29,7 +29,7 @@ from tools.aws_dev_inventory import evidence, phases
 from tools.aws_dev_inventory.canonical import document_sha256
 from tools.aws_dev_inventory.phases import FAIL, NOT_PROVEN, OBSERVED, PASS, load_checks, verdict
 from tools.aws_dev_inventory.tests.world import (CALLER, PLANTED, ROOT, Answer, Clock, Sandbox, World, b1_trust,
-                                                full_inline, run_phase)
+                                                full_inline, make_checkout, run_phase)
 
 PRINCIPAL = f'arn:aws:iam::{ACCOUNT}:user/kiro-base'
 DENIED = Answer('AccessDenied', 403)
@@ -329,34 +329,72 @@ class CliTests(unittest.TestCase):
 
 
 class InvocationTests(unittest.TestCase):
-    """The invocation the module documents, from the root, as the owner runs it."""
+    """The supported recipe (F4): PYTHONPATH=<absolute root> python -P -m ..., from a clean checkout."""
 
-    def run_module(self, *args, pythonpath=True):
-        with tempfile.TemporaryDirectory() as home:
-            env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': home}
-            if pythonpath:
-                env['PYTHONPATH'] = str(ROOT)
-            done = subprocess.run([sys.executable, '-P', '-m', 'tools.aws_dev_inventory', *args], cwd=ROOT, env=env,
-                                  capture_output=True, text=True, timeout=120)
-            return done, pathlib.Path(home)
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = pathlib.Path(directory.name)
+        self.checkout = make_checkout(self.base)
 
-    def test_from_the_root_with_pythonpath_the_module_runs(self):
-        done, _ = self.run_module('--help')
+    def run_module(self, *args, pythonpath=None, literal=False):
+        env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(self.base)}
+        if not literal:
+            env['PYTHONPATH'] = str(self.checkout) if pythonpath is None else pythonpath
+        return subprocess.run([sys.executable, '-P', '-m', 'tools.aws_dev_inventory', *args], cwd=self.checkout,
+                              env=env, capture_output=True, text=True, timeout=120)
+
+    def usage_error(self, **kwargs):
+        out = self.base / 'out'
+        done = self.run_module('inventory', '--profile', 'default', '--expected-arn', CALLER, '--out', str(out),
+                               **kwargs)
+        self.assertFalse(out.exists())
+        return done
+
+    def test_the_exact_recipe_from_a_clean_checkout_runs(self):
+        done = self.run_module('--help')
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn('python -P -m tools.aws_dev_inventory', done.stdout)
+        done = self.usage_error()
+        self.assertEqual(done.returncode, 2, done.stderr)  # past the recipe check: the usage error is the tool's
+        self.assertIn('usage error', done.stderr)
 
-    def test_without_pythonpath_minus_p_does_not_find_the_package(self):
-        done, _ = self.run_module('--help', pythonpath=False)
+    def test_the_literal_form_without_pythonpath_is_not_supported_and_ends_before_the_tool(self):
+        done = self.run_module('--help', literal=True)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("No module named 'tools'", done.stderr)
 
-    def test_a_usage_error_of_the_real_entry_point_reads_and_writes_nothing(self):
-        with tempfile.TemporaryDirectory() as base:
-            out = pathlib.Path(base) / 'out'
-            done, _ = self.run_module('inventory', '--profile', 'default', '--expected-arn', CALLER, '--out', str(out))
-            self.assertEqual(done.returncode, 2, done.stderr)
-            self.assertIn('usage error', done.stderr)
-            self.assertFalse(out.exists())
+    def test_a_pythonpath_that_is_not_one_absolute_root_is_refused_with_3_before_anything_is_read(self):
+        other = make_checkout(self.base, 'other')
+        for value in ('.', f'{self.checkout}{os.pathsep}{other}', f'{self.checkout}{os.pathsep}'):
+            done = self.usage_error(pythonpath=value)  # a usage error would show that the tool went on
+            self.assertEqual(done.returncode, 3, (value, done.stderr))
+            self.assertIn('refused: PYTHONPATH', done.stderr)
+        done = self.run_module('--help', pythonpath='.')
+        self.assertEqual(done.returncode, 3, done.stderr)
+        self.assertNotIn('usage:', done.stdout)
+
+    def test_the_check_in_process_refuses_relative_other_worktree_and_not_a_worktree(self):
+        other = make_checkout(self.base, 'other')
+        outside = self.base / 'plain'
+        outside.mkdir()
+        root = self.checkout
+        for environ, tool_root in (({}, root), ({'PYTHONPATH': ''}, root), ({'PYTHONPATH': 'checkout'}, root),
+                                   ({'PYTHONPATH': str(other)}, root), ({'PYTHONPATH': str(root / 'tools')}, root),
+                                   ({'PYTHONPATH': str(root)}, outside), ({'PYTHONPATH': str(root)}, root / 'tools'), ({'PYTHONPATH': str(outside)}, outside)):
+            with self.assertRaises(cli.PreconditionError, msg=(environ, tool_root)):
+                cli.check_invocation(environ, tool_root)
+        cli.check_invocation({'PYTHONPATH': str(root)}, root)
+        link = self.base / 'link'
+        link.symlink_to(root)
+        cli.check_invocation({'PYTHONPATH': str(link)}, root)  # resolved, it is the root
+
+    def test_main_enforces_the_recipe_before_parsing_or_reading(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = cli.main(['--help'], environ={'PYTHONPATH': 'relative'}, root=self.checkout, enforce_recipe=True)
+        self.assertEqual(code, 3)
+        self.assertIn('refused: PYTHONPATH', stderr.getvalue())
 
 
 if __name__ == '__main__':

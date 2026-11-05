@@ -10,7 +10,7 @@ Arguments the owner gives in every phase:
 Optional:
   --principal ARN            (inventory) a principal declared for I-07; repeatable
   --accepted-trust NAME=SHA  (inventory, readback) a role of the GitHub provider or with AlricDev that the
-                             owner accepted, with the SHA-256 of its trust (cl10-4.10-v1); repeatable
+                             owner accepted, with the SHA-256 of its trust (cl10-4.10-v2); repeatable
   --expected-trust-sha256 H  (role) the trust hash of a reference read, to detect a change
   --expected-inline-sha256 H (role) the inline policy hash of a reference read, to detect a change
 
@@ -26,11 +26,20 @@ Exit status:
      unexpected error of this tool (stopped; the evidence is absent or incomplete; the message names
      only the error class and where it happened, never a value read)
 
-Invocation: ``-P`` keeps the current directory out of ``sys.path``, so the root must come from
-``PYTHONPATH``; ``python -P -m tools.aws_dev_inventory`` alone ends in "No module named 'tools'".
-``PYTHONPATH`` puts the root before the standard library: a top-level module in the root with a
-standard library name would shadow it (the root has none). The interpreter needs boto3 and
-botocore, the ``aws`` extra of pyproject.toml.
+Supported invocation (F4 of the KI-09 review), from the root of a clean worktree at the SHA of the run::
+
+    PYTHONPATH=<absolute root of the worktree> python -P -m tools.aws_dev_inventory <phase> ...
+
+``-P`` keeps the current directory out of ``sys.path``, so the root must come from ``PYTHONPATH``.
+The literal form without ``PYTHONPATH`` is NOT supported: it ends in "No module named 'tools'"
+before this code runs, so the tool cannot say anything about it. Before any read, the tool checks
+that ``PYTHONPATH`` is one absolute entry that is, resolved, the Git root of the worktree the package
+was imported from; anything else ends in status 3. The check covers the invocation only: it changes no
+shell configuration, ``pyproject.toml`` or packaging. It does not prove the interpreter, the
+environment or the file system are the owner's; it proves the package comes from the worktree whose
+HEAD and cleanliness the evidence records. ``PYTHONPATH`` puts the root before the standard library: a
+top-level module in the root with a standard library name would shadow it (the root has none). The
+interpreter needs boto3 and botocore, the ``aws`` extra of pyproject.toml.
 """
 
 import argparse
@@ -164,8 +173,31 @@ def internal_defect(error):
     return EXIT['internal-defect']
 
 
-def main(argv=None, *, environ=None, session_factory=None, state=None, clock=utc_now, table_path=None, root=ROOT):
+def check_invocation(environ, root):
+    """The supported recipe: ``PYTHONPATH`` is one absolute entry, the Git root of the worktree of the package."""
+    value = environ.get('PYTHONPATH', '')
+    if not value or os.pathsep in value or not os.path.isabs(value):
+        raise PreconditionError('PYTHONPATH must be one absolute entry: the root of this worktree')
+    done = subprocess.run(['git', '-C', str(root), 'rev-parse', '--show-toplevel'], capture_output=True, text=True,
+                          env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LC_ALL': 'C'})
+    if done.returncode != 0:
+        raise PreconditionError('the tool is not inside a Git worktree')
+    top = os.path.realpath(done.stdout.strip())
+    if os.path.realpath(value) != top or os.path.realpath(root) != top:
+        raise PreconditionError('PYTHONPATH is not the Git root of the worktree this tool was imported from')
+
+
+def main(argv=None, *, environ=None, session_factory=None, state=None, clock=utc_now, table_path=None, root=ROOT,
+         enforce_recipe=False):
+    # shortcut: the recipe is enforced only by the real entry point (``enforce_recipe``); the unit tests
+    # drive ``main`` with a synthetic environment and cover the check apart. Upgrade if main gets a second caller.
     environ = os.environ if environ is None else environ
+    if enforce_recipe:
+        try:
+            check_invocation(environ, root)
+        except PreconditionError as error:
+            print(f'refused: {error}', file=sys.stderr)
+            return EXIT['precondition']
     try:
         args, options = parse(sys.argv[1:] if argv is None else argv)
     except UsageError as error:
@@ -218,4 +250,4 @@ def main(argv=None, *, environ=None, session_factory=None, state=None, clock=utc
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(main(enforce_recipe=True))
