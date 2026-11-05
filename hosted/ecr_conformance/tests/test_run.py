@@ -175,6 +175,25 @@ class OwnershipTests(support.OfflineCase):
         self.assertEqual(code, rc.EXIT_CLEANUP)
         self.assertIn(S.digest, report['cleanup']['not_deleted'])
 
+    def test_a_child_the_service_already_removed_reads_back_absent(self):
+        ecr = support.FakeEcr()
+        original = ecr.BatchDeleteImage
+
+        def with_children(params):
+            status, answer = original(params)
+            digest = params['imageIds'][0]['imageDigest']
+            if digest == A.digest:  # the service removes the children of A with it
+                for child in A.children:
+                    if not any('"' + child.digest + '"' in image['manifest'] for key, image in ecr.images.items()
+                               if key[1] != child.digest):
+                        ecr.images.pop((support.REPOSITORY, child.digest), None)
+            return status, answer
+        ecr.BatchDeleteImage = with_children
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual(code, rc.EXIT_OK)
+        self.assertTrue(report['cleanup']['complete'])
+        self.assertTrue(set(report['cleanup']['already_absent']) <= {child.digest for child in A.children})
+
     def test_a_read_back_that_does_not_confirm_is_a_cleanup_failure(self):
         ecr = support.FakeEcr()
         deleted = []

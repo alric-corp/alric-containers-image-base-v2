@@ -706,8 +706,8 @@ class Run:
         self.residues: list = []       # possible residues: writes without a conclusive answer
         self.wrote = False
         self.fault: Optional[str] = None
-        self.cleanup: dict = {'executed': False, 'deleted': [], 'not_deleted': [], 'confirmed_absent': [],
-                              'not_confirmed': [], 'complete': None}
+        self.cleanup: dict = {'executed': False, 'deleted': [], 'already_absent': [], 'not_deleted': [],
+                              'confirmed_absent': [], 'not_confirmed': [], 'complete': None}
         self.recorders: dict = {}
         self.boundaries: dict = {}
         self.sts = self.driver_client = self.raw = self.transport = self.registry = None
@@ -1411,8 +1411,14 @@ class Run:
                 'batch_delete_image', imageIds=[{'imageDigest': digest}]))
             deleted = ok == 'ok' and any((item or {}).get('imageDigest') == digest
                                          for item in answer.get('imageIds') or [])
-            (self.cleanup['deleted'] if deleted else self.cleanup['not_deleted']).append(digest)
-        for digest in self.cleanup['deleted']:
+            gone = ok == 'ok' and any((item or {}).get('failureCode') == 'ImageNotFound' and
+                                      ((item or {}).get('imageId') or {}).get('imageDigest') == digest
+                                      for item in answer.get('failures') or [])
+            (self.cleanup['deleted'] if deleted else self.cleanup['already_absent'] if gone else
+             self.cleanup['not_deleted']).append(digest)
+        # The read-back decides: an owned image the service already removed (with its index) is fine once
+        # it reads back absent; a deleted one that still reads back is not.
+        for digest in self.cleanup['deleted'] + self.cleanup['already_absent']:
             ok, answer = self.describe_digest(case, digest, f'read-back {digest[:19]}')
             absent = ok == 'error' and error_pair(answer) == (400, 'ImageNotFoundException')
             (self.cleanup['confirmed_absent'] if absent else self.cleanup['not_confirmed']).append(digest)
