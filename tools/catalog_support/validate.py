@@ -32,6 +32,14 @@ _SURROGATE = re.compile('[\ud800-\udfff]')
 # Status of one evidence kind, or of a composition of them.
 POSITIVE, NEGATIVE, INCONCLUSIVE, ABSENT, CONFLICT = 'positive', 'negative', 'inconclusive', 'absent', 'conflict'
 
+# fix_installable with more than one authorized repository (README §5.2). The rule between
+# authorized repositories is not defined, so the channel is accepted only empty. Fixed texts:
+# the same reason for every refused record, whatever the repositories or the evidence.
+MULTIPLE_AUTHORIZED = (f'{s.FIX_INSTALLABLE} com mais de um repositório autorizado só é aceito vazio, sem '
+                       f'evidência de repositório autorizado e em {s.NO_EVIDENCE}: a regra entre repositórios '
+                       'autorizados não está definida')
+MULTIPLE_AUTHORIZED_NOT_COUNTED = 'mais de um repositório autorizado: a regra entre eles não está definida'
+
 
 class Problem(NamedTuple):
     path: str
@@ -632,6 +640,10 @@ class _Validator:
         summary['states'][s.FIX_AVAILABLE] = derived
 
         installable = channels[s.FIX_INSTALLABLE]
+        if len(authorized) > 1:  # README §5.2: no rule between authorized repositories, so only empty
+            self.only_empty(path, installable, authorized, summary)
+            self.units.append(summary)
+            return
         by_arch = []
         for arch in s.ARCHITECTURES:
             entry = installable['architectures'][arch]
@@ -661,6 +673,29 @@ class _Validator:
                      composed=True)
         summary['states'][s.FIX_INSTALLABLE] = derived
         self.units.append(summary)
+
+    def only_empty(self, path, installable, authorized, summary):
+        """fix_installable of a unit with more than one authorized repository (README §5.2).
+
+        Accepted only empty: no evidence from any authorized repository, whether or not it is of
+        the target version, in either architecture, and SEM_EVIDENCIA in both architectures and in
+        the unit. Anything else is refused once, on the channel, with the fixed reason, and no state
+        is derived. Evidence from a repository that is not authorized is recorded and does not
+        count, as with one authorized repository, and does not trigger the refusal.
+        """
+        evidence = [e for arch in s.ARCHITECTURES for e in installable['architectures'][arch]['evidence']]
+        states = [installable['state']] + [installable['architectures'][arch]['state'] for arch in s.ARCHITECTURES]
+        refused = (any(e.repository in authorized for e in evidence)
+                   or any(state != s.NO_EVIDENCE for state in states))
+        for e in evidence:
+            reason = MULTIPLE_AUTHORIZED_NOT_COUNTED if e.repository in authorized else 'repositório não autorizado'
+            summary['not_counted'].append({'path': e.path, 'reason': reason})
+        derived = None if refused else s.NO_EVIDENCE
+        for arch in s.ARCHITECTURES:
+            summary['fix_installable_by_architecture'][arch] = derived
+        summary['states'][s.FIX_INSTALLABLE] = derived
+        if refused:
+            self.fail(f'{path}.channels.{s.FIX_INSTALLABLE}', MULTIPLE_AUTHORIZED)
 
     def compare(self, path, declared, derived, counted, hint=None, composed=False):
         """Refuse a declared state that the evidence does not sustain."""

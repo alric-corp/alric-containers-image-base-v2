@@ -2,7 +2,7 @@
 
 Esta ferramenta define o arquivo de suporte do catálogo da V2 e o valida. Cada unidade do catálogo recebe um estado de suporte em quatro canais: suporte upstream, manutenção no canal público do Wolfi, correção disponível e correção instalável nas duas arquiteturas. Cada estado traz evidência datada, e cada registro traz um `review_by` com dono e prazo.
 
-A fatia 1 entrega o schema, os estados, o validador e os testes. O conteúdo das unidades reais e a política ficam para a fatia 2, depois da DEC-22 e da DEC-23 (§9). Nada aqui bloqueia build, publicação ou promoção.
+A fatia 1 entrega o schema, os estados, o validador e os testes. A fatia 1b acrescenta a guarda que recusa um `fix_installable` com mais de um repositório autorizado (§5.2). O conteúdo das unidades reais e a política ficam para a fatia 2, depois da DEC-22 e da DEC-23 (§9). Nada aqui bloqueia build, publicação ou promoção.
 
 - Origem: [#31](https://github.com/alric-corp/alric-containers-image-base-v2/issues/31), critérios 1 e 2, pela decisão do owner de 2026-11-03.
 - Base de conteúdo: o documento da KI-12 aceito em `f9657480ec73c73a4c55164f34dd8b9218652fef` (`docs/engineering/security/cve-sem-correcao-wolfi-ki-12.md`), em especial o §2.4, o §3.3, o §4, a PR-03, a PR-09 e o §8.
@@ -43,7 +43,7 @@ Um objeto JSON em UTF-8. Todo objeto tem exatamente os campos listados: campo au
 | --- | --- |
 | `unit` | nome da unidade: minúsculas, dígitos e hífens (`unidade-a`). A conferência contra o catálogo é da fatia 2 |
 | `packages` | lista não vazia, sem repetição, dos pacotes da série. São subpacotes da mesma origem e têm uma só versão (§8) |
-| `authorized_repositories` | lista não vazia, sem repetição, de ids declarados em `repositories`. Só a evidência desses repositórios conta nos canais de correção (§5.3) |
+| `authorized_repositories` | lista não vazia, sem repetição, de ids declarados em `repositories`. Só a evidência desses repositórios conta nos canais de correção (§5.3). Com mais de um, `fix_installable` só é aceito vazio (§5.2) |
 | `review_by` | `owner`, dono nominal (texto não vazio), e `due`, prazo (`AAAA-MM-DD`) |
 | `review_decision` | `null`, ou a decisão registrada quando o prazo vence: `by`, `recorded_on` (`AAAA-MM-DD`), `reference` (onde a decisão está registrada) e `summary` |
 | `channels` | os quatro canais, todos obrigatórios: `upstream_support`, `wolfi_public_channel`, `fix_available` e `fix_installable` |
@@ -130,7 +130,7 @@ Numa leitura concluída, o `http_status` é 2xx, ou 404 e 410 só com o resultad
 - **A leitura concluída mais recente decide** cada tipo e, em `fix_available`, cada fonte. As anteriores são histórico. Uma falha posterior não desfaz uma leitura concluída.
 - **Fonte**, em `fix_available`: duas leituras são da mesma fonte quando têm o mesmo `kind` e a mesma `source` e, no `advisory`, o mesmo `repository` e o mesmo `package`. A `version` não entra: é o que a fonte diz, e uma fonte que passa a anunciar outra versão se atualiza. Leituras de fontes diferentes nunca são histórico uma da outra. A mesma página lida por outra URL é outra fonte, e a leitura antiga continua contando até sair do registro.
 - **Duas leituras concluídas opostas no mesmo instante** mais recente, do mesmo tipo ou, em `fix_available`, da mesma fonte, são recusadas: o estado não se deriva.
-- **Correção instalável é uma composição em "e".** Para cada pacote, os três passos: índice, download e instalação. A ordem das leituras não é conferida; vale a mais recente de cada passo. Para a arquitetura, todos os pacotes. Para a unidade, todas as arquiteturas. Um negativo concluído basta para `NAO_INSTALAVEL`. Sem negativo, `INSTALAVEL` exige todos os positivos; senão, uma falha dá `LEITURA_INCONCLUSIVA`, e a falta de leitura dá `SEM_EVIDENCIA`.
+- **Correção instalável é uma composição em "e"**, num só repositório autorizado; com mais de um, o canal só é aceito vazio (§5.2). Para cada pacote, os três passos: índice, download e instalação. A ordem das leituras não é conferida; vale a mais recente de cada passo. Para a arquitetura, todos os pacotes. Para a unidade, todas as arquiteturas. Um negativo concluído basta para `NAO_INSTALAVEL`. Sem negativo, `INSTALAVEL` exige todos os positivos; senão, uma falha dá `LEITURA_INCONCLUSIVA`, e a falta de leitura dá `SEM_EVIDENCIA`.
 - **Correção anunciada é uma composição em "ou" entre fontes.** Primeiro, a leitura mais recente decide dentro de cada fonte; só então as fontes se compõem. Uma fonte que anuncia basta, e o negativo de outra fonte não a apaga. `CORRECAO_NAO_ANUNCIADA` exige que toda fonte lida tenha concluído e negado; se alguma só tem leituras com falha, o estado é `LEITURA_INCONCLUSIVA`.
 - O resultado não depende da ordem das evidências na lista.
 
@@ -145,6 +145,14 @@ Numa leitura concluída, o `http_status` é 2xx, ou 404 e 410 só com o resultad
 | Falha temporária | é leitura inconclusiva, nunca `NAO_INSTALAVEL` (§4.1) |
 | Ausência de evidência | é `SEM_EVIDENCIA`, nunca estado negativo. Estado negativo sem leitura concluída é recusado |
 | Canal público | só a receita decide. Um 404 isolado no índice e um aviso de retirada são complementares: nunca sustentam `RETIRADA_DO_CANAL` sozinhos |
+| Mais de um repositório autorizado | `fix_installable` só é aceito vazio e em `SEM_EVIDENCIA`, como descrito logo abaixo |
+
+**Mais de um repositório autorizado em `fix_installable` (fatia 1b).**
+
+- **Regra.** Numa unidade com mais de um id em `authorized_repositories`, `fix_installable` só é aceito vazio: nenhuma evidência de repositório autorizado, conte ou não pela versão-alvo, em nenhuma arquitetura, e `SEM_EVIDENCIA` nas duas arquiteturas e na unidade. Qualquer outra coisa recusa o registro uma vez, no caminho do canal (`$.units[<i>].channels.fix_installable`), com um motivo fixo, igual em todo caso: a regra entre repositórios autorizados não está definida. A recusa falha fechada. Nenhum estado se deriva: em `units`, o estado do canal e o de cada arquitetura são `null`, e cada leitura do canal aparece em `not_counted`, com o motivo.
+- **Motivo.** Sem regra entre repositórios, a composição em "e" do §5.1 juntava os passos de todos os autorizados. Uma cadeia com o índice e a instalação de um e o download de outro dava `INSTALAVEL`, embora nenhum repositório tivesse a cadeia inteira. O negativo mais recente de um repositório também apagava a cadeia completa de outro. É a limitação L1 da revisão de `c17cf43`. A guarda não escolhe o que esses casos deveriam dar: ela os recusa.
+- **O que fica igual.** Com um só repositório autorizado, a validação e a derivação são as de `c17cf43`. A evidência de repositório declarado e não autorizado continua sem contar, em `not_counted`, e não aciona a guarda. `fix_available` com vários repositórios autorizados continua como está: as fontes se compõem em "ou" (§5.1), e fontes que anunciam versões diferentes são recusadas (§5.3).
+- **O que a guarda não decide.** A regra entre repositórios autorizados, que pode ser um repositório selecionado, a cadeia completa em cada repositório ou um agregado com significado explícito. Também não decide a DEC-22 nem a DEC-23 (§7). Definida a regra, a guarda dá lugar a ela, com testes próprios.
 
 ### 5.3 Versão-alvo
 
@@ -194,11 +202,11 @@ O schema não decide nenhuma delas. Para cada uma, diz o que vale em cada altern
   - com os estados do texto 3, ou com "anunciada não instalável" e "linha retirada", esses estados vivem por CVE na CL-14 e podem citar as evidências daqui;
   - a combinação `CORRECAO_ANUNCIADA` com `NAO_INSTALAVEL` é a leitura da série, não um estado de CVE;
   - os nomes não colidem com nenhum candidato.
-- **DEC-22** (linha Node 22). O schema guarda leituras, não escolhe linha.
-  - **Migrar para 24 ou 26:** a unidade nova tem registro próprio, e a antiga recebe a decisão no `review_by`.
-  - **Build próprio:** o repositório do build é declarado e autorizado, e os canais de correção passam a segui-lo.
-  - **Exceção por CVE com prazo:** é da DEC-23. O prazo da exceção não é o `review_by`.
-  - **Outra distribuição ou canal enterprise:** o repositório é declarado e autorizado.
+- **DEC-22** (linha Node 22). O schema guarda leituras, não escolhe linha. A guarda do §5.2 vale em todas as alternativas, e o que muda é quantos repositórios ficam autorizados.
+  - **Migrar para 24 ou 26:** a unidade nova tem registro próprio, e a antiga recebe a decisão no `review_by`. Com um repositório autorizado em cada uma, nada muda.
+  - **Build próprio:** o repositório do build é declarado e autorizado, e os canais de correção passam a segui-lo. Se ele for o único autorizado, `fix_installable` o segue como hoje. Se for autorizado ao lado do público, o canal só é aceito vazio até haver regra entre os dois.
+  - **Exceção por CVE com prazo:** é da DEC-23. O prazo da exceção não é o `review_by`. A guarda não muda.
+  - **Outra distribuição ou canal enterprise:** o repositório é declarado e autorizado. Vale o mesmo que no build próprio: sozinho, é seguido como hoje; ao lado de outro autorizado, `fix_installable` só é aceito vazio.
   - **Pressuposto:** o canal `wolfi_public_channel` acompanha só o canal público do Wolfi, como o §2 pede. Nas alternativas que tiram a unidade do Wolfi público, a manutenção do outro canal não tem canal neste schema. Seria preciso um quinto canal (versão 2 do schema) ou uma regra da fatia 2.
 - **DEC-23** (exceções e VEX; semântica do `--ignore-unfixed`). O schema não tem campo de exceção, de VEX nem de gate de CVE. As leituras não dependem de o gate filtrar ou não as CVEs sem correção, e o arquivo é o mesmo em qualquer opção.
 - **Duas arquiteturas.** O schema pressupõe as duas da Factory, `aarch64` e `x86_64`. Uma terceira exige mudar `schema.ARCHITECTURES`; as regras de composição já valem para qualquer número de partes (`test_composicao`).
@@ -210,6 +218,7 @@ O schema não decide nenhuma delas. Para cada uma, diz o que vale em cada altern
 - a estrutura exata;
 - que cada estado declarado é o que a evidência sustenta;
 - as bordas do §5.2;
+- que `fix_installable` só deriva estado com um único repositório autorizado. Com mais de um, o registro só passa com o canal vazio. A garantia vem do código, `_Validator.only_empty` em `validate.py`, chamado no lugar da derivação de `fix_installable`, e é conferida por `tests/test_guarda.py`;
 - o `review_by` com dono, prazo e decisão no vencimento;
 - a coerência de cada leitura entre falha, status, resultado e SHA-256.
 
@@ -220,6 +229,7 @@ O schema não decide nenhuma delas. Para cada uma, diz o que vale em cada altern
 - **A conferência contra o catálogo:** se toda unidade do catálogo tem registro e se `packages` é o que a definição instala.
 - **Pacotes de origens diferentes.** O schema pressupõe uma versão para todos os pacotes da unidade, porque são subpacotes da mesma origem. Uma unidade com pacotes de origens diferentes exigiria uma versão-alvo por pacote.
 - **Consumidores.** O consumo pelo verificador (CL-14) e pela saúde (M4-03) fica com os contratos deles.
+- **A regra entre repositórios autorizados.** A guarda do §5.2 impede o uso de `fix_installable` com vários repositórios autorizados, mas não define a regra entre eles. Ela também só vale para quem passa o arquivo pelo validador: um consumidor que lê o arquivo sem validá-lo não é coberto.
 
 ## 9. Fora desta fatia
 
