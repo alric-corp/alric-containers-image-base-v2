@@ -7,7 +7,7 @@ counterproof of that id: it fails if the rule is violated. Q-1 and Q-2 are in
 in ``tests/unit/drivers/test_verifier_l20``. Q-3 does not apply: with P-1 = A the verifier
 never consults the quarantine. The classes F1, F2 and the names of the secret variables are
 the correction of the REVIEW_RESULT BLOCKED on c938755; F3R and F4 the correction of the one
-on 92cf97c. Everything is offline, with scripted tools and synthetic markers in place of
+on 92cf97c; F3R2 the correction of the one on c69dd17 (no run without its proofs declared). Everything is offline, with scripted tools and synthetic markers in place of
 secrets. The scripted completions carry every proof unless a test takes one away: they stand
 for a transport that has a mechanism for each guarantee, which the process driver does not.
 """
@@ -23,8 +23,8 @@ from distroless_factory.adapters import verifier as module
 from distroless_factory.adapters.verifier import (
     CHANGED_DURING_THE_CALL, NO_SECRETS, NOT_ACCEPTED, SESSION_CREDENTIALS, VERSION_SOURCE, Conclusion,
     DatabaseVersion, Ending, IndexObservation, PlatformScan, Reading, SecretEnvironment, Tool, ToolCall,
-    ToolCompletion, ToolIsolationUnproven, ToolPins, ToolTimedOut, ToolUnavailable, ToolsArtifactVerifier,
-    VerifierDestination, VerifierTimeouts, secret_pairs,
+    Proof, ToolCompletion, ToolIsolationUnproven, ToolPins, ToolProofUndeclared, ToolTimedOut, ToolUnavailable,
+    ToolsArtifactVerifier, VerifierDestination, VerifierTimeouts, secret_pairs,
 )
 from distroless_factory.lifecycle.model import Environment, Gate, GateResult, GateStatus
 from distroless_factory.lifecycle.ports import (
@@ -786,10 +786,12 @@ class F3RProofTests(VerifierCase):
         self.assertTrue(all(call.secrets.names() == () for call in self.tools.calls))
 
     def test_f3r_control_the_version_reads_need_neither_new_proof(self):
-        # They hold no secret and reach no registry: only the isolated directory counts for them.
-        unproven = dict(secret_never_written=False, registry_contact_confined=False)
-        self.build(tools=ScriptedTools({('cosign', 'version'): completion(cosign_version(), **unproven),
-                                        ('trivy', 'version'): completion(trivy_version(), **unproven)}))
+        # Name kept from the second correction. Since the third (owner's decision of 2026-11-04),
+        # a version read needs E5 too, before and after it runs (F3R2DeclarationTests); it still
+        # needs no E1, since it holds no secret.
+        no_e1 = dict(secret_never_written=False)
+        self.build(tools=ScriptedTools({('cosign', 'version'): completion(cosign_version(), **no_e1),
+                                        ('trivy', 'version'): completion(trivy_version(), **no_e1)}))
         self.assertEqual({result.status for result in self.verify()}, {GateStatus.PASSED})
         self.assertEqual((self.record().cosign.executed.value, self.record().trivy.executed.value),
                          ('v3.1.3', '0.74.0'))
@@ -802,6 +804,107 @@ class F3RProofTests(VerifierCase):
             for value in (1, 'yes', None):
                 with self.subTest(proof=name, value=value), self.assertRaises(TypeError):
                     ToolCompletion(0, b'', b'', True, **{name: value})
+
+
+class F3R2DeclarationTests(VerifierCase):
+    """F3-R2 of the REVIEW_RESULT BLOCKED on c69dd17: no run is asked for without its proofs declared.
+
+    E5 for every run, the version reads included; E1 for a run that holds the secret. A
+    missing declaration ends the call as ``Indeterminate`` with the reason, and the transport
+    is never called for that run.
+    """
+
+    E5 = 'that the process reaches no host other than the destination registry (E5)'
+    E1 = 'that the registry credentials reach no file (E1)'
+
+    def declaring(self, declared, **options):
+        self.build(tools=ScriptedTools(declared_proofs=declared), **options)
+
+    def test_f3r2_a_transport_that_declares_nothing_is_never_called(self):
+        for declared in (frozenset(), frozenset({Proof.SECRET_NEVER_WRITTEN})):
+            with self.subTest(declared=sorted(declared)):
+                self.declaring(declared)
+                caught = self.assertNeverPassed()
+                self.assertEqual(self.tools.calls, [])
+                self.assertIn('version not determined', str(caught))
+                record = self.record()
+                for version in (record.cosign, record.trivy):
+                    self.assertEqual(version.executed.state, 'NOT_DETERMINED')
+                    self.assertIn('was not run: the transport declares no proof ' + self.E5, version.executed.reason)
+                self.assertEqual((self.trust.calls, self.judge.calls, self.credentials.calls), ([], [], []))
+
+    def test_f3r2_without_e1_declared_the_scan_holding_the_secret_is_never_called(self):
+        self.declaring(frozenset({Proof.REGISTRY_CONTACT_CONFINED}))
+        caught = self.assertNeverPassed()
+        self.assertIn('trivy was not run: the transport declares no proof ' + self.E1, str(caught))
+        self.assertEqual(self.tools.scans(), [])
+        self.assertEqual([call.arguments[0] for call in self.tools.calls], ['version', 'version'])
+        self.assertEqual(self.judge.calls, [])
+
+    def test_f3r2_the_declaration_is_read_before_each_run_and_both_missing_are_named(self):
+        # Lesson 6: a transport that withdraws its declaration after the version reads gets no
+        # scan; the reason names both proofs the scan holding the secret would need.
+        tools = ScriptedTools(declared_proofs=frozenset(Proof))
+
+        def withdraw(call):
+            tools.declared_proofs = frozenset()
+            return completion(trivy_version())
+        tools.answers[('trivy', 'version')] = withdraw
+        self.build(tools=tools)
+        caught = self.assertNeverPassed()
+        self.assertIn('trivy was not run: the transport declares no proof ' + self.E1 + ', nor ' + self.E5,
+                      str(caught))
+        self.assertEqual(self.tools.scans(), [])
+        self.assertEqual(self.judge.calls, [])
+
+    def test_f3r2_control_without_a_provider_e5_alone_lets_every_run_start(self):
+        tools = ScriptedTools(declared_proofs=frozenset({Proof.REGISTRY_CONTACT_CONFINED}))
+        self.tools, self.judge = tools, Judge()
+        self.verifier = ToolsArtifactVerifier((destination(),), index=Index(), tools=tools, pins=PINS,
+                                              database_directory=DATABASE_DIRECTORY, trust=Trust(), judge=self.judge,
+                                              credentials=None)
+        self.assertEqual({result.status for result in self.verify()}, {GateStatus.PASSED})
+        self.assertEqual(len(tools.scans()), len(PLATFORMS))
+
+    def test_f3r2_a_declaration_of_another_form_is_never_trusted(self):
+        for declared in (set(Proof), list(Proof), tuple(Proof), frozenset(proof.value for proof in Proof), None, True):
+            with self.subTest(declared=repr(declared)):
+                self.declaring(declared)
+                self.assertNeverPassed()
+                self.assertEqual(self.tools.calls, [])
+                self.assertIn('declared its proofs in another form', self.record().cosign.executed.reason)
+        without = type('Plain', (), {'run': lambda self, call: completion()})()
+        self.build(tools=without)
+        self.assertNeverPassed()
+        self.assertIn('declares no proof', self.record().cosign.executed.reason)
+
+    def test_f3r2_a_declared_proof_still_has_to_come_back_after_the_run(self):
+        # Declared but not delivered: a version read without E5 in its completion is not read.
+        self.build(tools=ScriptedTools({('cosign', 'version'): completion(cosign_version(),
+                                                                         registry_contact_confined=False)}))
+        self.assertNeverPassed()
+        self.assertIn('(E5)', self.record().cosign.executed.reason)
+
+    def test_f3r2_a_transport_that_refuses_for_a_missing_proof_concludes_nothing(self):
+        self.build(tools=ScriptedTools({('trivy', 'image', 'linux/amd64'): ToolProofUndeclared('trivy')}))
+        caught = self.assertNeverPassed()
+        self.assertIn('was not run: the transport declares no proof the run needs', str(caught))
+
+    def test_f3r2_absence_and_a_different_digest_keep_their_results_with_nothing_run(self):
+        # Item 3 of the request: the gates of these cases are the same with every proof declared
+        # and with none; only the versions differ, read before and not determined after.
+        for case, index in (('absent', Index(absent=True)), ('mismatch', Index(answer_digest=digest(99)))):
+            outcomes = {}
+            for declared in (frozenset(Proof), frozenset()):
+                with self.subTest(case=case, declared=sorted(declared)):
+                    self.build(tools=ScriptedTools(declared_proofs=declared), index=index)
+                    results = self.verify()
+                    outcomes[declared] = [(r.gate, r.status, r.detail) for r in results]
+                    states = (self.record().cosign.executed.state, self.record().trivy.executed.state)
+                    self.assertEqual(states, ('READ', 'READ') if declared else ('NOT_DETERMINED', 'NOT_DETERMINED'))
+                    self.assertEqual(len(self.tools.calls), 2 if declared else 0)
+                    self.assertEqual({r.status for r in results}, {GateStatus.FAILED})
+            self.assertEqual(outcomes[frozenset(Proof)], outcomes[frozenset()])
 
 
 class _Divergent(SecretEnvironment):

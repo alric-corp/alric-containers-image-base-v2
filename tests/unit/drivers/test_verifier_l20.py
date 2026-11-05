@@ -20,6 +20,13 @@ never passes. The tests that need every run of a call to happen, to see
 each child, or a concluded call, as a positive control, put ``AssumedConfinement`` between
 the verifier and the driver and say so: it declares the two missing proofs and changes
 nothing a child receives. It is never evidence that E1 or E5 holds.
+
+Third correction (F3-R2 of the REVIEW_RESULT BLOCKED on c69dd17, owner's decision of
+2026-11-04): no run starts unless its proofs are declared before it, E5 for every run, the
+version reads included, and E1 with a secret. The real driver declares neither, so over it no
+process starts at all: the counterproofs over the real driver now show that no process
+started and no effect happened, and the mechanisms of the isolated directory are checked
+under the stand-in.
 """
 import os
 from pathlib import Path
@@ -41,6 +48,13 @@ from tests.unit.drivers.verifier_processes import EXPECTED, RUNTIME_ADDED, SENTI
 
 E1_UNPROVEN = 'held the registry credentials without proof that they reached no file (E1)'
 E5_UNPROVEN = 'without proof that it reached no host other than the destination registry (E5)'
+# The reason of a run never asked for (third correction): the version reads come first.
+NOT_RUN_E5 = 'was not run: the transport declares no proof that the process reaches no host other than ' \
+             'the destination registry (E5)'
+# The six scenarios of the reviewer's independent probe, as behaviours of the fake Trivy here.
+REVIEWER_SCENARIOS = {'control': '', 'cache_keep': 'cache_keep', 'cache_remove': 'cache_remove',
+                      'sealed_write': 'reviewer_transient', 'reopen_remove': 'reopen_transient',
+                      'loopback': 'loopback'}
 # The F3-R variants of the reviewer: the secret outside HOME, kept or removed; HOME untouched.
 OUTSIDE_HOME = ('cache_keep', 'cache_remove', 'elsewhere_keep', 'elsewhere_remove')
 
@@ -92,6 +106,20 @@ class EvidenceCase(unittest.TestCase):
     def nothing_left(self):
         self.assertEqual(sorted(path.name for path in self.temporary.iterdir()), [])
 
+    def nothing_started(self, world, caught, *folders):
+        """Over the real driver: no process, no file of a tool, nothing left, and the reason said."""
+        self.assertIn(NOT_RUN_E5, str(caught))
+        self.assertEqual((world.calls(), world.events()), ([], []))
+        record = world.verifier.records()[-1]
+        self.assertEqual((record.cosign.executed.state, record.trivy.executed.state),
+                         ('NOT_DETERMINED', 'NOT_DETERMINED'))
+        self.assertIn('(E5)', record.trivy.executed.reason)
+        for folder in folders:
+            self.assertEqual(list(folder.iterdir()), [])
+        self.assertFalse(contains_derivative(caught))
+        self.assertFalse(contains_derivative(world.verifier.records()))
+        self.nothing_left()
+
     def outside(self, name):
         """A directory of the test the user can write, outside every directory the driver makes."""
         folder = Path(self.directory.name) / name
@@ -142,37 +170,44 @@ class E1NoPersistedSecretTests(EvidenceCase):
         self.nothing_left()
 
     def test_e1_over_the_real_driver_alone_the_same_world_never_passes(self):
+        # Third correction: not even a version read starts, so the driver is never asked to run.
         world = self.world()
         proofs, completions = [], []
         with _Spy(world, proofs, completions):
             caught = self.never_passed(world)
-        self.assertIn(E1_UNPROVEN, str(caught))
-        # Both version reads, then the first scan, the one run with the secret; nothing after it.
-        self.assertEqual(completions, [('version', True, True, False), ('version', True, True, False),
-                                       ('image', True, False, False)])
-        self.nothing_left()
+        self.assertEqual(completions, [])
+        self.nothing_started(world, caught)
+        self.assertEqual(world.credentials.calls, [])  # the secret is never even asked for
 
     def test_e1_counterproof_a_secret_written_outside_home_kept_or_removed_never_passes(self):
-        # F3-R: HOME stays untouched and proven so; the secret goes to the database directory of
-        # --cache-dir or to any other path the user can write. Indeterminate does not undo a
-        # kept file: it stays where the tool left it, which only a confinement could prevent.
+        # F3-R2: the tool would write the secret into the database directory of --cache-dir or
+        # any other path the user can write, kept or removed. Over the real driver it never
+        # starts, so nothing is written at all, not even for an instant.
         for behaviour in OUTSIDE_HOME:
             with self.subTest(behaviour=behaviour):
                 database, elsewhere = self.outside(f'database-{behaviour}'), self.outside(f'elsewhere-{behaviour}')
                 world = self.world(database_directory=str(database))
                 world.control(Tool.TRIVY, scan=behaviour, elsewhere=str(elsewhere))
-                proofs, completions = [], []
-                with _Spy(world, proofs, completions):
+                proofs = []
+                with _Spy(world, proofs):
                     caught = self.never_passed(world)
-                self.assertIn(E1_UNPROVEN, str(caught))
-                self.assertEqual(proofs, [True] * 3)
-                self.assertEqual(world.events(), [{'behaviour': behaviour, 'secret_was_on_disk': True,
-                                                   'remaining': behaviour.endswith('_keep')}])
-                folder = database if behaviour.startswith('cache_') else elsewhere
-                kept = [path.read_text() for path in folder.iterdir()]
-                self.assertEqual(kept, [MARKERS[2]] if behaviour.endswith('_keep') else [])
-                self.assertFalse(contains_derivative(caught))
-                self.assertFalse(contains_derivative(world.verifier.records()))
+                self.assertEqual(proofs, [])
+                self.nothing_started(world, caught, database, elsewhere)
+
+    def test_e1_control_the_same_writes_happen_when_a_run_is_let_start(self):
+        # What the refusal prevents: under the stand-in the same tools do write, kept or removed,
+        # and the call still never passes (the second correction's classification, kept).
+        for behaviour in OUTSIDE_HOME:
+            with self.subTest(behaviour=behaviour):
+                database, elsewhere = self.outside(f'db-{behaviour}'), self.outside(f'out-{behaviour}')
+                world = self.world(database_directory=str(database), assumed_confinement=True)
+                world.control(Tool.TRIVY, scan=behaviour, elsewhere=str(elsewhere))
+                results = self.verify(world)
+                self.assertEqual(world.events()[0], {'behaviour': behaviour, 'secret_was_on_disk': True,
+                                                     'remaining': behaviour.endswith('_keep')})
+                # The stand-in's claim is false here, and the call passes on it: an assumed proof is
+                # never a guarantee, which is why only the real driver's refusal counts.
+                self.assertEqual({result.status for result in results}, {GateStatus.PASSED})
 
     def test_e1_counterproof_the_reviewers_transient_write_never_passes_and_never_reaches_the_disk(self):
         # With the stand-in, so that the outcome shows the seal alone: the refused write ends the tool.
@@ -185,7 +220,9 @@ class E1NoPersistedSecretTests(EvidenceCase):
         self.nothing_left()
 
     def test_e1_counterproof_a_tool_that_reopens_the_directory_to_write_and_remove_never_passes(self):
-        world = self.world()
+        # Under the stand-in, so that the state comparison is what catches it (over the real
+        # driver alone the tool never starts: test_e6_no_variant_of_the_reviewer_...).
+        world = self.world(assumed_confinement=True)
         world.control(Tool.TRIVY, scan='reopen_transient')
         caught = self.never_passed(world)
         self.assertIn('without proof that the isolated configuration directory received nothing', str(caught))
@@ -193,7 +230,7 @@ class E1NoPersistedSecretTests(EvidenceCase):
         self.nothing_left()
 
     def test_e1_counterproof_a_tool_that_leaves_its_configuration_never_passes_and_it_is_removed(self):
-        world = self.world()
+        world = self.world(assumed_confinement=True)  # as above: the state comparison at work
         world.control(Tool.TRIVY, scan='reopen_keep')
         self.never_passed(world)
         self.assertEqual(world.events(), [{'secret_was_on_disk': True, 'remaining_files': ['transient-config.json']}])
@@ -272,16 +309,21 @@ class E4ProtectedDiagnosticsTests(EvidenceCase):
                     self.assertClean(world, self.never_passed(world, expected))
 
     def test_e4_injected_code_that_quotes_the_secret_never_reaches_an_outcome(self):
+        # Over the real driver alone the call stops at the versions, before the provider and
+        # the judge (third correction); with the stand-in both are reached, and a denial of the
+        # provider keeps its class.
         for options in (dict(judge=Judge(error=Indeterminate(f'judge saw {MARKERS[2]}'))),
                         dict(judge=Judge(error=RuntimeError(f'bug near {MARKERS[1]}'))),
                         dict(credentials=Credentials(error=AccessDenied(f'denied {MARKERS[0]}')))):
-            for assumed in (False, True):  # with the stand-in the judge is reached
+            for assumed in (False, True):
                 with self.subTest(options=options, assumed_confinement=assumed):
                     world = self.world(assumed_confinement=assumed, **options)
-                    error = AccessDenied if 'credentials' in options else Indeterminate
+                    error = AccessDenied if 'credentials' in options and assumed else Indeterminate
                     self.assertClean(world, self.never_passed(world, error))
                     if 'judge' in options:
                         self.assertEqual(len(world.judge.calls), 1 if assumed else 0)
+                    else:
+                        self.assertEqual(len(world.credentials.calls), 1 if assumed else 0)
 
     def test_e4_counterproof_a_check_detail_with_the_secret_becomes_this_modules_text(self):
         world = self.world(assumed_confinement=True, judge=Judge(Conclusion(False, f'blocked by {MARKERS[2]}')))
@@ -356,35 +398,44 @@ class E5NoUnauthorizedRegistryTests(EvidenceCase):
                 self.assertFalse(set(SESSION_CREDENTIALS) & set(call['env']))
 
     def test_e5_counterproof_a_scan_that_connects_never_passes_with_or_without_credentials(self):
-        # F3-R: the reviewer's loopback probe. The connection happens, arguments and isolated
-        # directory stay as they should, and still nothing passes: without credentials E1 holds
-        # trivially and the missing E5 proof is the reason.
-        for no_credentials, reason in ((False, E1_UNPROVEN), (True, E5_UNPROVEN)):
+        # F3-R2: the reviewer's loopback probe, on the scan and on both version reads. Over the
+        # real driver no process starts, so no connection is ever opened.
+        for no_credentials in (False, True):
             with self.subTest(no_credentials=no_credentials), LoopbackServer() as server:
                 world = self.world(no_credentials=no_credentials)
-                world.control(Tool.TRIVY, scan='loopback', port=server.port)
+                world.control(Tool.TRIVY, scan='loopback', version_connects=True, port=server.port)
+                world.control(Tool.COSIGN, version_connects=True, port=server.port)
                 proofs = []
                 with _Spy(world, proofs):
                     caught = self.never_passed(world)
-                self.assertIn(reason, str(caught))
-                self.assertEqual(proofs, [True] * 3)
-                self.assertEqual(world.events(), [{'behaviour': 'loopback', 'connected': True}])
-                self.assertEqual(registry_violations(world.scans()[0], reference_of(candidate())), [])
-            self.assertEqual(server.received, [('127.0.0.1', b'k20-synthetic-network-probe')])
+                self.assertEqual(proofs, [])
+                self.nothing_started(world, caught)
+            self.assertEqual(server.received, [])
+
+    def test_e5_control_the_same_connections_happen_when_a_run_is_let_start(self):
+        # What the refusal prevents: under the stand-in both version reads and the scans connect.
+        with LoopbackServer() as server:
+            world = self.world(assumed_confinement=True)
+            world.control(Tool.TRIVY, scan='loopback', version_connects=True, port=server.port)
+            world.control(Tool.COSIGN, version_connects=True, port=server.port)
+            self.verify(world)
+        payloads = sorted(payload for _, payload in server.received)
+        self.assertEqual(payloads, [b'k20-synthetic-network-probe'] * 2 + [b'k20-synthetic-version-probe'] * 3)
 
     def test_e5_the_real_driver_never_claims_the_network_proof(self):
+        # Nor any other: it declares none, so the verifier never asks it to run (third correction).
         world = self.world(no_credentials=True)
         completions = []
         with _Spy(world, [], completions):
             caught = self.never_passed(world)
-        self.assertIn(E5_UNPROVEN, str(caught))
-        self.assertEqual([proof[3] for proof in completions], [False] * 3)
-        self.assertEqual([proof[2] for proof in completions], [True] * 3)  # no run held a secret
+        self.assertEqual(world.driver.declared_proofs, frozenset())
+        self.assertEqual(completions, [])
+        self.nothing_started(world, caught)
 
 
 class E6FailSafeTests(EvidenceCase):
     def test_e6_a_seal_this_process_can_write_through_never_starts_the_tool_and_never_passes(self):
-        world = self.world()
+        world = self.world(assumed_confinement=True)  # so that the seal, not the declaration, refuses
         with mock.patch.object(verifier_tools.Path, 'chmod', lambda self, mode: None):
             caught = self.never_passed(world)
         self.assertIn('version not determined', str(caught))
@@ -392,14 +443,14 @@ class E6FailSafeTests(EvidenceCase):
         self.nothing_left()
 
     def test_e6_a_clock_that_does_not_move_never_starts_the_tool_and_never_passes(self):
-        world = self.world()
+        world = self.world(assumed_confinement=True)  # as above
         with mock.patch.object(verifier_tools, '_CLOCK_ATTEMPTS', 0):
             self.never_passed(world)
         self.assertEqual(world.calls(), [])
         self.nothing_left()
 
     def test_e6_a_run_reported_without_proof_never_passes(self):
-        world = self.world()
+        world = self.world(assumed_confinement=True)  # the run happens; its report lacks the proof
         original = verifier_tools.SubprocessVerifierTools.run
 
         def unproven(driver, call):
@@ -416,17 +467,25 @@ class E6FailSafeTests(EvidenceCase):
         self.assertEqual({result.status for result in self.verify(world)}, {GateStatus.PASSED})
 
     def test_e6_no_variant_of_the_reviewer_passes_over_the_real_driver(self):
-        # control, the four F3-R writes outside HOME, the loopback; with and without credentials.
-        for behaviour in ('', *OUTSIDE_HOME, 'loopback'):
+        # F3-R2 regression: the six scenarios of the reviewer's independent probe, plus the two
+        # writes elsewhere, each with the version reads connecting too; with and without
+        # credentials. No process starts, no secret is written, no connection is opened, and the
+        # call is Indeterminate with the reason; the provider is never asked.
+        scenarios = {**REVIEWER_SCENARIOS, 'elsewhere_keep': 'elsewhere_keep', 'elsewhere_remove': 'elsewhere_remove'}
+        for scenario, behaviour in scenarios.items():
             for no_credentials in (False, True):
-                with self.subTest(behaviour=behaviour, no_credentials=no_credentials), LoopbackServer() as server:
-                    world = self.world(no_credentials=no_credentials,
-                                       database_directory=str(self.outside(f'db-{behaviour}-{no_credentials}')))
-                    world.control(Tool.TRIVY, scan=behaviour, port=server.port,
-                                  elsewhere=str(self.outside(f'out-{behaviour}-{no_credentials}')))
+                with self.subTest(scenario=scenario, no_credentials=no_credentials), LoopbackServer() as server:
+                    database = self.outside(f'db-{scenario}-{no_credentials}')
+                    elsewhere = self.outside(f'out-{scenario}-{no_credentials}')
+                    world = self.world(no_credentials=no_credentials, database_directory=str(database))
+                    world.control(Tool.TRIVY, scan=behaviour, port=server.port, elsewhere=str(elsewhere),
+                                  version_connects=True)
+                    world.control(Tool.COSIGN, port=server.port, version_connects=True)
                     caught = self.never_passed(world)
-                    self.assertIn(E5_UNPROVEN if no_credentials else E1_UNPROVEN, str(caught))
-                    self.assertEqual(len(world.scans()), 1)
+                    self.nothing_started(world, caught, database, elsewhere)
+                    if not no_credentials:
+                        self.assertEqual(world.credentials.calls, [])
+                self.assertEqual(server.received, [])
 
 
 if __name__ == '__main__':

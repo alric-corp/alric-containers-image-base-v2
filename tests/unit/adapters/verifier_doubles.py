@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from distroless_factory.adapters.verifier import (
-    Conclusion, IndexObservation, PlatformScan, SecretEnvironment, Tool, ToolCall, ToolCompletion,
+    Conclusion, IndexObservation, PlatformScan, Proof, SecretEnvironment, Tool, ToolCall, ToolCompletion,
     ToolPins, ToolsArtifactVerifier, VerifierDestination,
 )
 from distroless_factory.catalog.units import catalog_artifacts
@@ -111,10 +111,13 @@ class ScriptedTools:
     """VerifierTools double: answers each kind of call from a script, logs every call.
 
     An answer is a ``ToolCompletion``, an exception to raise, a callable of the call, or a
-    list of those consumed in order (the last one repeats).
+    list of those consumed in order (the last one repeats). It declares both proofs before
+    every run (``declared_proofs``), as a transport with a mechanism for each would: the
+    positive control of the adapter's checks, never evidence that E1 or E5 holds.
     """
 
-    def __init__(self, answers=None):
+    def __init__(self, answers=None, declared_proofs=frozenset(Proof)):
+        self.declared_proofs = declared_proofs
         self.calls = []
         self.answers = {('cosign', 'version'): completion(cosign_version()),
                         ('trivy', 'version'): completion(trivy_version())}

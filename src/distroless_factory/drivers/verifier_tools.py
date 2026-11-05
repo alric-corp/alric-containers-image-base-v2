@@ -1,7 +1,19 @@
 """``VerifierTools`` over local processes: KI-20 part 1, CL-14 §5.1 under the owner's decision on L-20.
 
-Each ``run`` starts one process, ``[*prefix, *call.arguments]``. The prefix of each tool is
-fixed at construction: the absolute path of the pinned executable, possibly behind an
+No run starts without its proofs (owner's decision of 2026-11-04 on the third BLOCKED): a
+run needs E5, that the process reaches no host but the destination registry, since any
+process can reach the network, the version reads included; and E1, that the secret reaches
+no file, when it receives the secret. This driver declares neither
+(``declared_proofs`` is empty): nothing in it confines a process. So ``run`` refuses every
+call with ``ToolProofUndeclared``, after the checks of the call and its pairs (F4) and before
+it creates the isolated directory or starts a process. No process, no write, no connection:
+the refusal prevents the effects; it proves nothing about a process, since none exists.
+Letting a run start needs a confinement of the process by the operating system that proves
+E1 and E5, a separate decision of the owner.
+
+What follows is what a run gets when its proofs are declared, which only a test stand-in does
+today. Each ``run`` starts one process, ``[*prefix, *call.arguments]``. The prefix of each
+tool is fixed at construction: the absolute path of the pinned executable, possibly behind an
 interpreter. The process gets:
 
 - an environment built here from nothing: ``PATH`` from the construction; ``HOME`` and
@@ -22,8 +34,10 @@ interpreter. The process gets:
 - a hard timeout: "the child process will be killed and waited for" (``subprocess.run``),
   and the call raises ``ToolTimedOut``.
 
-The directory never receives a secret, not even for an instant: it only keeps the user's
-configuration away (owner's decision on L-20). Before the tool starts, the directory is:
+The directory keeps the user's configuration away (owner's decision on L-20). It is meant to
+receive nothing, and its mechanisms differ: the seal prevents a plain write, while a write by a
+process that reopens the directory (its owner may) happens and is only detected afterwards,
+by the state comparison. Before the tool starts, the directory is:
 
 1. sealed: made read-only for its owner (``SEALED_MODE``), so an entry can be neither
    created nor removed in it;
@@ -46,7 +60,8 @@ What the run proves, in ``ToolCompletion``, and what it does not:
 
 - ``isolated_untouched``: as above. Arguments, the environment and standard input are as
   built here; a write into the isolated directory during the run, kept or removed, is
-  refused by the seal or seen by the state comparison.
+  refused by the seal (a plain write) or seen afterwards by the state comparison (a write
+  after reopening it).
 - ``secret_never_written``: true only for a run that received no secret, which has nothing
   to write. For a run with a secret it is false: nothing here confines a write outside the
   isolated directory (E1).
@@ -65,9 +80,9 @@ What the run proves, in ``ToolCompletion``, and what it does not:
   - the secret in this process's memory and in the child's environment during the call,
     which is the limit the owner's decision states.
 
-  Proving the first two needs a confinement of the process by the operating system: an
-  architecture this driver does not have, left to a decision of the owner. The real tools
-  remain the M3-11 proof.
+  For a run that starts, proving the first two needs a confinement of the process by the
+  operating system, an architecture this driver does not have; that is why it starts none.
+  The real tools remain the M3-11 proof.
 - Unix only.
 """
 from pathlib import Path
@@ -76,7 +91,8 @@ import tempfile
 from typing import NamedTuple
 
 from distroless_factory.adapters.verifier import (
-    Tool, ToolCall, ToolCompletion, ToolIsolationUnproven, ToolTimedOut, ToolUnavailable, secret_pairs,
+    Proof, Tool, ToolCall, ToolCompletion, ToolIsolationUnproven, ToolProofUndeclared, ToolTimedOut,
+    ToolUnavailable, secret_pairs,
 )
 
 DEFAULT_SEARCH_PATH = '/usr/bin:/bin'
@@ -84,6 +100,9 @@ SEALED_MODE = 0o500          # the owner may list and enter the directory, never
 _OPEN_MODE = 0o700
 _PROBE = '.verifier-write-probe'
 _CLOCK_ATTEMPTS = 1_000_000
+# The proofs this driver establishes for a run before it starts: none, since nothing here
+# confines a process (owner's decision of 2026-11-04). Only a test stand-in replaces it.
+_DECLARED_PROOFS = frozenset()
 
 
 class _State(NamedTuple):
@@ -123,6 +142,11 @@ class SubprocessVerifierTools:
         self._prefixes = prefixes
         self._search_path = search_path
 
+    @property
+    def declared_proofs(self) -> frozenset:
+        """The proofs this driver establishes for every run before it starts: none."""
+        return _DECLARED_PROOFS
+
     def run(self, call: ToolCall) -> ToolCompletion:
         if type(call) is not ToolCall:
             raise TypeError('call must be a ToolCall itself, not a subclass')
@@ -132,6 +156,14 @@ class SubprocessVerifierTools:
         # F4: one read of the pairs, checked with the constructor's rule; the environment below
         # is built from this tuple and nothing else. TypeError or ValueError before anything starts.
         pairs = secret_pairs(call.secrets)
+        # F3-R2: no run starts without its proofs declared; with this driver's, none starts.
+        required = {Proof.REGISTRY_CONTACT_CONFINED}   # E5: any process this driver starts can reach the network
+        if pairs:
+            required.add(Proof.SECRET_NEVER_WRITTEN)   # E1: this run would hold the secret
+        undeclared = required - self.declared_proofs
+        if undeclared:
+            raise ToolProofUndeclared(f'{call.tool} was not run: this driver declares no proof of '
+                                      + ' or '.join(sorted(proof.value for proof in undeclared)))
         completed = failure = None
         untouched = False
         with tempfile.TemporaryDirectory(prefix='verifier-') as name:

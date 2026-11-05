@@ -71,16 +71,19 @@ What the mechanisms cover, and what they do not:
   the call; the owner's decision states that limit. A tool that kept a secret of an earlier
   call outside the isolated directory and printed it inside a version string in the pin's
   format would not be recognized.
-- Proofs (E1, E5, E6): a run counts only with every proof it needs, each demonstrated by the
-  transport (``ToolCompletion``): the isolated directory untouched, for every run; the secret
-  written to no file, for a run that holds it; no host reached but the destination
-  registry, for the scan. Without one of them the call is ``Indeterminate``. The process
-  driver proves the first, the second only for a run without secret, and never the third:
-  no mechanism in it confines a process's writes outside the isolated directory or its
-  connections. So over that driver every call that reaches the scan is ``Indeterminate``,
-  with or without credentials, and none is ``PASSED``. A mechanism that proves them belongs
-  to the operating system and to a decision of the owner, not to this module; the real tools
-  with a real credential remain the M3-11 proof.
+- Proofs (E1, E5, E6; owner's decision of 2026-11-04 on the third BLOCKED): no run starts
+  unless the transport declares, before it, every proof the run needs
+  (``VerifierTools.declared_proofs``): that no host is reached but the destination registry
+  (E5), for every run, the version reads included, since any process can reach the
+  network; and that the secret reaches no file (E1), for a run that holds it. A missing
+  declaration ends the call as ``Indeterminate`` naming the proof, and the transport is not
+  called. After a run, its completion must still carry those proofs and the untouched
+  isolated directory (``ToolCompletion``). The process driver declares neither E1 nor E5,
+  so over it no process starts: the versions stay not determined, with the reason, and a
+  call with the index present is ``Indeterminate``; a confirmed absence or a different
+  digest still fails both gates, as before, without any tool run. A mechanism that would
+  let a run start (a confinement of the process by the operating system) is a separate
+  decision of the owner; the real tools with a real credential remain the M3-11 proof.
 - Access: a tool failure is ``AccessDenied`` only when its error output carries a
   documented denial code (OCI distribution ``UNAUTHORIZED`` or ``DENIED``, AWS
   ``AccessDeniedException``). Any other failure is ``Indeterminate``. If the wording
@@ -129,6 +132,13 @@ class Tool(StrEnum):
     TRIVY = 'trivy'
 
 
+class Proof(StrEnum):
+    """A guarantee a transport may declare before a run and must then report in its completion."""
+
+    SECRET_NEVER_WRITTEN = 'secret_never_written'              # E1
+    REGISTRY_CONTACT_CONFINED = 'registry_contact_confined'    # E5
+
+
 class ToolError(Exception):
     """The transport could not run the tool to its end. The message names the tool only."""
 
@@ -143,6 +153,10 @@ class ToolTimedOut(ToolError):
 
 class ToolIsolationUnproven(ToolError):
     """The transport could not prove the isolated directory would receive nothing: not run."""
+
+
+class ToolProofUndeclared(ToolError):
+    """The transport declares no proof the run needs (E1 or E5): not run."""
 
 
 class SecretEnvironment:
@@ -276,7 +290,12 @@ class ToolCompletion:
 
 @runtime_checkable
 class VerifierTools(Protocol):
-    """Runs one pinned tool once (``drivers.verifier_tools``)."""
+    """Runs one pinned tool once (``drivers.verifier_tools``).
+
+    A transport declares, in a ``declared_proofs`` attribute, a ``frozenset`` of ``Proof``: the
+    proofs it establishes for every run before the run starts. Without the attribute it
+    declares none, and nothing runs through it.
+    """
 
     def run(self, call: ToolCall) -> ToolCompletion:
         """How the process ended, or a ``ToolError``."""
@@ -529,7 +548,20 @@ _INJECTED_ENDINGS = ((AccessDenied, 'was denied'), (RecordConflict, 'reported a 
 # Classes whose message this module wrote; ``verify`` re-raises them as new exceptions.
 _OWN = (AccessDenied, RecordConflict, RecordIntegrityError, Indeterminate, ValueError, TypeError)
 _TRANSPORT_ERRORS = ((ToolTimedOut, 'did not end within {timeout} s'), (ToolUnavailable, 'is not available'),
-                     (ToolIsolationUnproven, 'was not run: its isolation could not be proven'))
+                     (ToolIsolationUnproven, 'was not run: its isolation could not be proven'),
+                     (ToolProofUndeclared, 'was not run: the transport declares no proof the run needs'))
+# The reason of a run not asked for, one clause per missing proof, in this order.
+_PROOF_WORDING = ((Proof.SECRET_NEVER_WRITTEN, 'that the registry credentials reach no file (E1)'),
+                  (Proof.REGISTRY_CONTACT_CONFINED, 'that the process reaches no host other than the destination '
+                                                    'registry (E5)'))
+
+
+def _needed(secrets):
+    """The proofs a run needs before it starts (owner's decision of 2026-11-04 on the third BLOCKED)."""
+    needed = {Proof.REGISTRY_CONTACT_CONFINED}      # E5: any process can reach the network, version reads too
+    if secrets:
+        needed.add(Proof.SECRET_NEVER_WRITTEN)      # E1: the run would hold the secret
+    return needed
 
 
 def _ending(error):
@@ -716,7 +748,7 @@ class ToolsArtifactVerifier:
         for platform in platforms:
             completion = self._run(call, Tool.TRIVY, _scan_arguments(
                 self._database_directory, self._timeouts.scan_seconds, platform, reference),
-                self._timeouts.scan_seconds + _GRACE_SECONDS, secrets=call.secrets, reaches_registry=True)
+                self._timeouts.scan_seconds + _GRACE_SECONDS, secrets=call.secrets)
             scans.append(_platform_scan(call, completion, reference, platform))
             call.platforms = (*call.platforms, platform)
         after = self._trivy_version(call)
@@ -736,14 +768,18 @@ class ToolsArtifactVerifier:
                            call.environment)
         return _session_credentials(call, answer)
 
-    def _run(self, call, tool, arguments, timeout, secrets=NO_SECRETS, reaches_registry=False):
+    def _run(self, call, tool, arguments, timeout, secrets=NO_SECRETS):
         """The completion of an exit code 0 run that carries every proof it needs (E6).
 
-        Every run needs the untouched isolated directory; a run that receives the secret also
-        needs the proof that the secret reached no file (E1); a run that reaches a registry,
-        the scan, also needs the proof that it reached no other host (E5). The proofs come
-        before the exit code: an unproven run concludes nothing, not even a denial.
+        Before the run: the transport must declare every proof the run needs (``_needed``), or
+        the run is not asked for at all. After it: the completion must carry those proofs and
+        the untouched isolated directory. The proofs come before the exit code: an unproven
+        run concludes nothing, not even a denial.
         """
+        needed = _needed(secrets) - self._declared(call, tool)
+        missing = [wording for proof, wording in _PROOF_WORDING if proof in needed]
+        if missing:
+            raise call.indeterminate(f'{tool} was not run: the transport declares no proof ' + ', nor '.join(missing))
         request = ToolCall(tool, arguments, timeout, secrets)
         completion = failure = None
         try:
@@ -765,7 +801,7 @@ class ToolsArtifactVerifier:
         if secrets and completion.secret_never_written is not True:
             raise call.indeterminate(f'{tool} held the registry credentials without proof that they reached '
                                      'no file (E1)')
-        if reaches_registry and completion.registry_contact_confined is not True:
+        if completion.registry_contact_confined is not True:
             raise call.indeterminate(f'{tool} ran without proof that it reached no host other than the '
                                      'destination registry (E5)')
         if completion.exit_code != 0:
@@ -774,6 +810,13 @@ class ToolsArtifactVerifier:
                                                 f'(exit code {completion.exit_code})'))
             raise call.indeterminate(f'{tool} ended with exit code {completion.exit_code}')
         return completion
+
+    def _declared(self, call, tool):
+        """The proofs the transport declares before any run: a frozenset of ``Proof``, none if absent."""
+        declared = getattr(self._tools, 'declared_proofs', frozenset())
+        if type(declared) is not frozenset or not all(type(item) is Proof for item in declared):
+            raise call.indeterminate(f'{tool} was not run: the transport declared its proofs in another form')
+        return declared
 
     def _version(self, call, tool):
         try:

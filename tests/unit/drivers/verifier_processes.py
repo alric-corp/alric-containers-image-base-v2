@@ -7,11 +7,14 @@ reports what it received. Every secret is a synthetic marker. Nothing touches th
 a registry or AWS: the one connection a fake can open goes to a server of the test on
 127.0.0.1. This module holds no test case: the test modules import only these helpers.
 """
+import contextlib
 import json
 from pathlib import Path
 import sys
+from unittest import mock
 
-from distroless_factory.adapters.verifier import Tool, ToolCompletion, ToolsArtifactVerifier
+from distroless_factory.adapters.verifier import Proof, Tool, ToolCompletion, ToolsArtifactVerifier
+from distroless_factory.drivers import verifier_tools
 from distroless_factory.drivers.verifier_tools import SubprocessVerifierTools
 from tests.unit.adapters.verifier_doubles import (
     DATABASE_DIRECTORY, PINS, Credentials, Index, Judge, Trust, destination, fixture,
@@ -108,6 +111,12 @@ def event(**found):
 if args[0] == 'version':
     if control.get('version_writes'):
         open(os.path.join(os.environ['DOCKER_CONFIG'], 'config.json'), 'w').close()
+    if control.get('version_connects'):
+        # The reviewer's probe of c69dd17: a version read that reaches the test's own server.
+        import socket
+        with socket.create_connection(('127.0.0.1', int(control['port'])), timeout=5) as connection:
+            connection.sendall(b'k20-synthetic-version-probe')
+        event(behaviour='version_connects', connected=True)
     sys.stdout.write(outputs['version'])
     sys.exit(0)
 secret = os.environ.get('AWS_SESSION_TOKEN', '')
@@ -218,22 +227,38 @@ class LoopbackServer:
         return False
 
 
+@contextlib.contextmanager
+def assumed_declaration():
+    """The real driver as if a mechanism let it declare E1 and E5 before a run: a test assumption.
+
+    Replaces the driver's empty declaration for the duration, so that a run starts and the
+    tests can see what the child gets (S-1 to S-4, D-6, E2 to E4, the F4 controls). Nothing
+    confines that child: it is never evidence that E1 or E5 holds.
+    """
+    with mock.patch.object(verifier_tools, '_DECLARED_PROOFS', frozenset(Proof)):
+        yield
+
+
 class AssumedConfinement:
     """Stands in for a mechanism that proves E1 and E5, which does not exist here.
 
-    Forwards each call to the real driver, then declares ``secret_never_written`` and
+    Declares both proofs before every run, lets the real driver run under the same assumption
+    (``assumed_declaration``), then declares ``secret_never_written`` and
     ``registry_contact_confined`` on its completion; everything else is the real run's, the
     isolated directory's proof included. Only positive controls use it: it shows that the
-    missing proofs are the one reason a call over the real driver alone never passes, and it
-    lets every run of a call happen, so the tests of E2 to E5 see each child. It is never
-    evidence that E1 or E5 holds.
+    missing declaration is the one reason nothing runs over the real driver alone, and it lets
+    every run of a call happen, so the tests of E2 to E5 see each child. It is never evidence
+    that E1 or E5 holds.
     """
+
+    declared_proofs = frozenset(Proof)
 
     def __init__(self, driver):
         self.driver = driver
 
     def run(self, call):
-        done = self.driver.run(call)
+        with assumed_declaration():
+            done = self.driver.run(call)
         return ToolCompletion(done.exit_code, done.stdout, done.stderr, done.isolated_untouched,
                               secret_never_written=True, registry_contact_confined=True)
 
