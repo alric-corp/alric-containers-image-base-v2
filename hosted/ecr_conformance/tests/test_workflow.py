@@ -74,8 +74,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(mask, body.index('> "$base/config/account"'))
         for value in ('"$account"', '"$role_arn"', '"$role_name"', '"$repository"', '"$absent"', '"$session"'):
             self.assertIn(value, body.split('for value in', 1)[1].split('done', 1)[0])
-        self.assertIn('KNOWN EXPOSURE', body)
         self.assertIn('umask 077', body)
+
+    def test_the_header_of_the_configuration_step_is_declared_without_promising_to_hide_it(self):
+        # Addendum 6664410261: the identifiers are configuration and may appear in the job log, also in the
+        # header of the step that receives them; add-mask stays as a defense from where it is registered and
+        # no text promises that it hides what the runner already printed. No value goes to secrets.
+        body = self.body('Check the configuration')
+        comment = ' '.join(line.strip()[1:].strip() for line in body.splitlines() if line.strip().startswith('#'))
+        self.assertIn('WHAT THE HEADER SHOWS', comment)
+        self.assertIn('the header of this step shows the five values', comment)
+        self.assertIn('they do not hide what the runner printed before them', comment)
+        self.assertNotIn('KNOWN EXPOSURE', self.text)
+        self.assertNotIn('secrets.', self.text)
 
     def test_no_message_repeats_a_value(self):
         body = self.body('Check the configuration')

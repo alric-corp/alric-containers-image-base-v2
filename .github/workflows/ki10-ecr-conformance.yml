@@ -84,10 +84,13 @@ jobs:
 
       - name: Check the configuration
         timeout-minutes: 2
-        # The only step that sees the repository variables. KNOWN EXPOSURE (KI-11 review, F3): GitHub does
-        # not mask variables, and the runner prints the env of a step in the header of this step, before the
-        # masks below exist, so the header of this step shows the five values. No other step receives them:
-        # every later step reads them from files of the job, after the masks, and no message repeats one.
+        # The only step that sees the repository variables. WHAT THE HEADER SHOWS (addendum 6664410261 on #21,
+        # owner decision 6664405295 on #9): the runner prints the env of a step in the header of the step, so
+        # the header of this step shows the five values. They are configuration identifiers (account, region,
+        # role ARN, repository names), not credentials, and they may appear in the job log; no credential ever
+        # reaches a log. The masks below are a defense from the point they are registered: they do not hide
+        # what the runner printed before them, such as this header. No other step receives the values in its
+        # env: every later step reads them from files of the job, and no message repeats one.
         env:
           FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
           FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}

@@ -57,6 +57,17 @@ class RawClientTests(BoundaryCase):
                 self.assertRefused(lambda: getattr(self.raw, method)(registryId=ACCOUNT,
                                                                      repositoryName='image-base-go1-26', **params))
 
+    def test_a_call_without_a_repository_name_is_refused_in_every_operation(self):
+        # Request item 5 ("inclusive sem nome") and KI-11 review F2: refused before the call is built, also
+        # where the service model would refuse it later; nothing is sent.
+        for method, params in (('describe_images', {'imageIds': [{'imageTag': 'stable'}]}),
+                               ('batch_get_image', {'imageIds': [{'imageTag': 'stable'}]}),
+                               ('put_image', {'imageManifest': '{}', 'imageTag': 'stable'}),
+                               ('initiate_layer_upload', {}),
+                               ('batch_delete_image', {'imageIds': [{'imageDigest': OWNED}]})):
+            with self.subTest(method=method):
+                self.assertRefused(lambda: getattr(self.raw, method)(registryId=ACCOUNT, **params))
+
     def test_a_listing_without_a_name_or_with_a_token_is_refused(self):
         self.assertRefused(lambda: self.raw.describe_images(registryId=ACCOUNT, repositoryName=REPOSITORY,
                                                             nextToken='t'))
