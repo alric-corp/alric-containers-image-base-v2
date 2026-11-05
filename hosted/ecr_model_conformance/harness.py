@@ -581,17 +581,27 @@ def run_real_catalog(catalog: list, *, ecr, config, preimages, masker, sleep, cl
         except Exception as exc:  # noqa: BLE001 - classified below, never propagated
             error = exc
         ended = clock()
-        cleanup = {"recorded": len(backend.ledger.created), "complete": True}
+        created = [backend._alias_of({"repositoryName": ref}) for kind, ref in backend.ledger.created
+                   if kind == "repository"]
+        cleanup = {"recorded": len(backend.ledger.created), "complete": True, "created": created,
+                   "created_confirmed_absent": created, "possible_leftovers": list(backend.possible_leftovers)}
         try:
             backend.ledger.teardown()
         except controls.CleanupIncomplete:
             cleanup["complete"] = False
+            cleanup["created_confirmed_absent"] = []
             cleanup_failed = True
             stop = "the cleanup of an earlier scenario is incomplete"
+        if backend.possible_leftovers:  # a create without a success answer may have left a repository
+            cleanup["complete"] = False
+            cleanup_failed = True
+            stop = "a repository creation without an answer may have left a repository"
+        elif backend.stopped and stop is None:
+            stop = backend.stop_reason
         cleanup["events"] = [event.reason for event in backend.events if event.kind == "cleanup"]
         klass, reason = classify_real(scenario, observation, error, backend)
-        if backend.stopped:
-            stop = "a test repository already existed"
+        if backend.possible_leftovers:
+            reason += "; possible leftover: " + ", ".join(item["repository"] for item in backend.possible_leftovers)
         verdict = observation.verdict if observation is not None else None
         operations = {}
         for call in backend.calls:
@@ -665,6 +675,9 @@ def write_real_report(report_dir: pathlib.Path, document: dict, masker) -> list:
     for row in document.get("scenarios", []):
         reason = str(row.get("reason", "")).replace("|", "\\|")
         lines.append(f"| {row['id']} | {' '.join(row['covers'])} | {row['class']} | {reason} |")
+    if document.get("possible_leftovers"):
+        lines += ["", "Possible leftovers (a CreateRepository without a success answer; not deleted by this run):", ""]
+        lines += [f"- {item['repository']} ({item['scenario']}): {item['reason']}" for item in document["possible_leftovers"]]
     markdown = masker("\n".join(lines) + "\n")
     if masker.residue(markdown):
         return ["the markdown summary kept a sensitive value"]
@@ -734,6 +747,8 @@ def real_main(args, *, session_factory=None, clients_factory=None, sleep=None, c
             counts[row["class"]] = counts.get(row["class"], 0) + 1
         used = sorted({call["action"] for row in rows for call in row.get("calls", [])})
         document.update(exit=code, counts=counts, scenarios=list(rows), by_id=rollup(list(rows)),
+                        possible_leftovers=[dict(item, scenario=row["id"]) for row in rows
+                                            for item in row.get("cleanup", {}).get("possible_leftovers", [])],
                         iam_actions_used=([rb.IDENTITY_ACTION] if document["binding"]["identity"] != "not checked"
                                           else []) + used,
                         cleanup_failed=cleanup_failed, ended=_iso(clock()))

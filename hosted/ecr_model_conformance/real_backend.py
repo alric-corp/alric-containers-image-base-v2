@@ -47,10 +47,25 @@ Evidence: only the masked report, which the dispatch workflow uploads as a GitHu
 
 Cleanup (F5, ROTEIRO §7.3): the backend owns a ``controls.TeardownLedger`` whose hooks are
 ``BatchDeleteImage``/``DeleteRepository`` (``force=False``) and a re-read by
-``DescribeImages``/``DescribeRepositories``. Only what this backend created, or tried to create, is
-recorded. A repository that already exists is never recorded: its creation fails, the run stops and the
-repository stays. Layers have no delete action in the API; they leave with their repository, whose
-re-read is the last check. The hooks never raise, so every recorded resource is re-read.
+``DescribeImages``/``DescribeRepositories``.
+
+**Ownership** (F1): a repository is recorded, and so ever deleted, only when this run's
+``CreateRepository`` was *answered with success*. The API reference says the answer carries the
+repository that was created and refuses an existing name, and the client never repeats a call, so a
+success is a create by this call. The token in the name is not proof. This does not cover another writer
+that creates the same name after the answer and before the delete (the run token only makes that
+unlikely), and it says nothing about the content (``force=False`` guards that). A create with no answer
+(timeout, closed connection, 5xx) is never recorded and never deleted, and the run stops. When the
+request may have reached the service (anything but a failure while connecting, before any byte is sent)
+the name is reported as a *possible leftover* and the cleanup is incomplete (exit 3). A repository that
+already exists is never recorded: its creation fails, the run stops and the repository stays. An image is
+recorded only in a repository this run created. Layers have no delete action in the API; they leave with
+their repository, whose re-read is the last check. The hooks never raise, so every recorded resource is
+re-read.
+
+Reads (F2): ``DescribeRepositories`` needs ``repositoryNames`` and takes no ``nextToken``/``maxResults``
+(without names the API lists the whole registry); every other read needs its ``repositoryName``. A read
+outside that form is refused before the request. This is a guard of the backend, not of the role.
 
 Not covered here: the 11 switchable hypotheses (``supports_hypothesis_switch`` is False, so the catalog
 itself reports them NOT_EXECUTED); whether hosted ECR accepts the catalog's synthetic blobs and
@@ -249,7 +264,16 @@ class NotExecutable(RuntimeError):
 
 
 class Inconclusive(RuntimeError):
-    """The request had no usable answer: connection error, timeout. Never a LostResponse."""
+    """The request had no usable answer: connection error, timeout. Never a LostResponse.
+
+    ``may_have_reached`` is False only for a failure botocore raises while the connection is being
+    established (ConnectTimeoutError, EndpointConnectionError): no byte of the request was sent. Any other
+    failure (a read timeout, a closed connection) may have come after the service applied the request.
+    """
+
+    def __init__(self, message: str = "", *, may_have_reached: bool = True):
+        super().__init__(message)
+        self.may_have_reached = may_have_reached
 
 
 class ArrangementRefused(RuntimeError):
@@ -471,6 +495,8 @@ class RealBackend(ConformanceBackend):
         self.events = []
         self.calls = []
         self.stopped = False
+        self.stop_reason = ""
+        self.possible_leftovers = []  # {"repository": alias, "reason": text}: a create that may have worked
         self.ledger = controls.TeardownLedger(delete=self._delete, exists=self._exists)
 
     # -- events ------------------------------------------------------------------------------------
@@ -546,7 +572,8 @@ class RealBackend(ConformanceBackend):
 
     def _call(self, operation: str, params: dict, *, cleanup: bool = False) -> ECROutcome:
         from botocore.exceptions import (BotoCoreError, ClientError, ConnectionError as BotoConnectionError,
-                                         HTTPClientError, ParamValidationError)
+                                         ConnectTimeoutError, EndpointConnectionError, HTTPClientError,
+                                         ParamValidationError)
         if operation not in OPERATION_ACTIONS:
             raise self._fault("an operation outside the phase-1 matrix")
         if self.stopped and not cleanup:
@@ -568,7 +595,9 @@ class RealBackend(ConformanceBackend):
         except (BotoConnectionError, HTTPClientError) as error:
             record.update(ended=self._clock(), outcome="no answer", code=type(error).__name__)
             self._event("inconclusive", f"{name} had no answer: {type(error).__name__}")
-            raise Inconclusive(f"{operation}: {type(error).__name__}") from None
+            raise Inconclusive(f"{operation}: {type(error).__name__}",
+                               may_have_reached=not isinstance(error, (ConnectTimeoutError, EndpointConnectionError))
+                               ) from None
         except ParamValidationError:
             record.update(ended=self._clock(), outcome="not sent", code="ParamValidationError")
             raise self._fault(f"{name} was refused by client-side validation") from None
@@ -593,7 +622,26 @@ class RealBackend(ConformanceBackend):
             return f"s{self.ordinal:02d}-{self._aliases[self._catalog_of[name]]}"
         return None
 
+    def _scope(self, operation: str, params: dict) -> None:
+        """Refuse, before any request, a read that is not bound to named test repositories (F2).
+
+        The ECR API lists every repository of the registry when ``repositoryNames`` is absent and pages
+        with ``nextToken``/``maxResults`` (documented as not combinable with names); every other read
+        needs its ``repositoryName``. Mechanism: this check on the public method; it does not cover what
+        the role's policy allows, which is a separate control.
+        """
+        if operation == "describe_repositories":
+            names = params.get("repositoryNames")
+            if not isinstance(names, (list, tuple)) or not names:
+                raise self._fault("DescribeRepositories needs repositoryNames with at least one name")
+            for key in ("nextToken", "maxResults"):
+                if key in params:
+                    raise self._fault(f"DescribeRepositories with {key} lists beyond the named repositories")
+        elif not isinstance(params.get("repositoryName"), str) or not params["repositoryName"]:
+            raise self._fault(f"{api_name(operation)} needs a repositoryName")
+
     def _read(self, operation: str, account: str, region: str, params: dict) -> ECROutcome:
+        self._scope(operation, params)
         return self._call(operation, self._bind(account, region, params, write=False))
 
     # -- the six modelled operations ---------------------------------------------------------------
@@ -638,19 +686,29 @@ class RealBackend(ConformanceBackend):
                 {"filterType": "WILDCARD", "filter": item} for item in exclusion_filters]
         try:
             outcome = self._call("create_repository", bound)
-        except Inconclusive:
-            # The repository may exist now; the name carries this run's token, so it is this run's.
-            self._created.add(real)
-            self.ledger.record("repository", real)
+        except Inconclusive as error:
+            # No answer proves nothing about who created the name: never recorded, never deleted (F1).
+            self._unconfirmed(real, "CreateRepository had no answer", error.may_have_reached)
             raise
         if isinstance(outcome, Returned):
+            # The success answer is the proof that this call created the repository (see the docstring).
             self._created.add(real)
             self.ledger.record("repository", real)
             return None
         if outcome.code == "RepositoryAlreadyExistsException":
-            self.stopped = True
+            self.stopped, self.stop_reason = True, "a test repository already existed"
             self._event("stop", "a test repository already existed; it is left as it was")
+        elif (isinstance(outcome.status, int) and outcome.status >= 500) or outcome.code in ("ServerException", "ServiceUnavailableException"):
+            # A server failure does not say whether the create was applied.
+            self._unconfirmed(real, f"CreateRepository answered {outcome.code}", True)
         raise ArrangementRefused("CreateRepository", outcome.code)
+
+    def _unconfirmed(self, real: str, reason: str, may_have_reached: bool) -> None:
+        """A create without a success answer: stop the run; report the name if the create may have worked."""
+        self.stopped, self.stop_reason = True, "a repository creation was not confirmed"
+        if may_have_reached:
+            self.possible_leftovers.append({"repository": self._alias_of({"repositoryName": real}),
+                                            "reason": self._masker(reason)})
 
     def seed_blobs(self, account, region, repository_name, *digests):
         bound = self._bind(account, region, {"repositoryName": repository_name}, write=True)
