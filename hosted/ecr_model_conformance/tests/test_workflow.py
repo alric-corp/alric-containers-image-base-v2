@@ -137,6 +137,38 @@ class WorkflowTests(unittest.TestCase):
                     shell = subprocess.run(["bash", "-c", f'[[ "$1" =~ {patterns[key]} ]]', "-", value]).returncode == 0
                     self.assertEqual(shell, python[key].fullmatch(value) is not None)
 
+    def test_the_oidc_token_stays_in_a_private_job_file_and_never_reaches_a_log_or_the_artifact(self):
+        token_file = '$base/identity/oidc-token'
+        users = [name for name, body in self.steps if token_file in body]
+        self.assertEqual(users, ["Prepare the web identity profile", "Run the catalog against hosted ECR"])
+        for name, body in self.steps:
+            for line in body.splitlines():
+                if token_file in line and not line.lstrip().startswith("#"):
+                    # the file is only written (by the helper), pointed to by the profile, or removed
+                    self.assertRegex(line, r'oidc_token\.py|web_identity_token_file = |rm -f -- ', (name, line))
+        run = dict(self.steps)["Run the catalog against hosted ECR"]
+        self.assertLess(run.index("umask 077"), run.index("oidc_token.py"))
+        self.assertLess(run.index("--profile factory-v2-dev-operator"), run.index('rm -f -- "$base/identity/oidc-token"'))
+        for forbidden in ("set -x", "xtrace", "printenv", "ACTIONS_ID_TOKEN", "ACTIONS_RUNTIME_TOKEN", "cat \"$base/identity"):
+            self.assertNotIn(forbidden, self.text)
+        upload = dict(self.steps)["Upload the masked report (retention pending RD-09)"]
+        self.assertNotIn("identity", upload.split("path:", 1)[1].split("\n", 1)[0])
+        self.assertNotIn("secrets.", self.text)
+
+    def test_nothing_promises_that_a_variable_or_add_mask_hides_what_the_runner_already_printed(self):
+        roteiro = (ROOT / "hosted" / "ecr_model_conformance" / "ROTEIRO.md").read_text(encoding="utf-8")
+        section = roteiro.split("### 7.4", 1)[1].split("### 7.5", 1)[0]
+        for text in (self.text, section):
+            self.assertIsNone(re.search(r"(?i)(antes de todo log|before (any|every) log|completely mask|fully mask)", text))
+        # the workflow and the roteiro say the opposite, and no longer offer secrets as an alternative
+        self.assertIn("does not hide what the runner has already printed", " ".join(self.text.split("\n# ")).replace("\n        # ", " "))
+        self.assertIn("não promete isso", " ".join(section.split()))
+        self.assertIsNone(re.search(r"(?i)secrets? (evitaria|would avoid)|a escolha é do owner", roteiro))
+        self.assertIn("Eles não vão para secrets por causa do log", " ".join(section.split()))
+        # the add-mask is registered only after the formats are checked (no line break reaches a log)
+        body = dict(self.steps)["Check the configuration"]
+        self.assertLess(body.index("is malformed"), body.index("::add-mask::"))
+
 
 class OidcTokenTests(unittest.TestCase):
     TOKEN = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvIn0.c2lnbmF0dXJl"

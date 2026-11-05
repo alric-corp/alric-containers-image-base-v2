@@ -355,34 +355,71 @@ prova, offline, que uma sobra e uma releitura indeterminada reprovam
 Na implementação da fase 1, os ganchos são os do `RealBackend`: `BatchDeleteImage`
 por digest e `DeleteRepository` com `force=False`, e a releitura por
 `DescribeImages`/`DescribeRepositories`, repetida na janela de 0, 2, 5 e 10 s até a
-ausência. Só é registrado o que o próprio backend criou ou tentou criar; uma imagem é
-registrada antes do `PutImage`, porque uma resposta perdida pode tê-la gravado. Se um
-nome de teste já existir, a criação falha, a execução para e esse repositório fica
-como estava. As camadas não têm ação de exclusão na API: saem com o repositório, e a
-releitura dele é a última conferência. A limpeza roda depois de cada cenário; uma
+ausência. **Propriedade (F1).** Só é registrado, e portanto só é apagado, o repositório
+cuja `CreateRepository` desta execução teve **resposta de sucesso**. Mecanismo: a
+referência da API diz que a resposta traz "o repositório que foi criado" e que um nome
+existente é recusado com `RepositoryAlreadyExistsException`; o cliente não repete a
+chamada (`total_max_attempts == 1`, `RetryAttempts` conferido), então um sucesso é
+uma criação desta chamada. O token da execução no nome **não** prova autoria. O que
+isso não cobre: outro escritor que crie o mesmo nome depois da resposta e antes da
+exclusão (o token no nome só torna isso improvável) e o conteúdo do repositório
+(quem protege é o `force=False`). Uma criação **sem resposta** (timeout de leitura,
+conexão fechada, 5xx) não prova nada: nenhum `DeleteRepository` é enviado para o
+nome, o cenário é `INCONCLUSIVE` e os seguintes não começam. Se a requisição pode ter
+chegado ao serviço (tudo o que não é `ConnectTimeoutError` nem
+`EndpointConnectionError`, que o botocore levanta antes de enviar qualquer byte), o
+nome vai ao relatório, pelo apelido do cenário, como **possível sobra**, a limpeza
+fica incompleta e a saída é 3: o operador confere e remove à mão, com a autorização
+dele. O relatório separa o que a execução criou e confirmou ausente (`created`,
+`created_confirmed_absent`) do que pode ter sobrado (`possible_leftovers`). Uma imagem
+é registrada antes do `PutImage`, porque uma resposta perdida pode tê-la gravado, mas
+só num repositório que a execução criou. Se um nome de teste já existir, a criação
+falha com resposta, a execução para e esse repositório fica como estava. As camadas
+não têm ação de exclusão na API: saem com o repositório, e a releitura dele é a
+última conferência. Leitura: `DescribeRepositories` sem `repositoryNames`, ou com
+`nextToken`/`maxResults`, é recusada antes do envio (sem nomes a API lista todos os
+repositórios do registro); as outras leituras exigem o `repositoryName`. Isso é uma
+guarda do backend e não substitui a policy da role. A limpeza roda depois de cada cenário; uma
 limpeza incompleta para a execução (os cenários seguintes não começam) e a reprova.
 
 Imagens arquivadas (se o K-15 equivalente for autorizado) são cobradas pelo mínimo
 de 90 dias — o owner decide na janela se as apaga assim mesmo; enquanto não forem
 apagadas, a releitura as trata como recurso ainda presente.
 
-### 7.4 Mascaramento do ID da conta nos logs
+### 7.4 Credenciais, identificadores de configuração e saneamento
 
-Todo log e todo relatório da fase 1 mascaram o ID de 12 dígitos da conta e
-qualquer ARN/URI que o contenha, antes de serem gravados ou publicados; nenhuma
-credencial, token, nome de role, bucket ou repositório de imagem aparece. O ID da
-conta aparece, no máximo, como marcador fixo (ex.: `************`).
+Decisão do owner de 2026-11-05 (#9): configuração não é credencial.
+
+- **Credenciais.** O token OIDC e o arquivo dele, as credenciais temporárias da
+  sessão, chaves de acesso, session tokens e senhas nunca aparecem em log, relatório,
+  artifact ou evidência. O token fica num arquivo privado do job (`umask 077`, criado
+  só se não existir), é apagado quando o harness termina e nenhum `secrets.*` é lido.
+  Limite: se o passo for morto antes do `rm`, o arquivo fica no disco do runner até a
+  VM ser descartada; ele não entra no artifact, que leva só `report/`.
+- **Identificadores de configuração.** Conta, região, nome e ARN da role e prefixo são
+  configuração. No log do job eles podem aparecer, inclusive no cabeçalho do passo que
+  os recebe pelo `env`, e isso não é, por si, vazamento de credencial. Eles não vão
+  para secrets por causa do log.
+- **`add-mask`.** Continua, como defesa, a partir do passo que o registra. Nem a
+  variable nem o `add-mask` ocultam o que o runner já imprimiu, como o cabeçalho do
+  próprio passo; este roteiro não promete isso.
+- **Saneamento para exportação.** O relatório, o artifact e os handoffs publicados
+  mascaram o ID de 12 dígitos da conta e qualquer ARN/URI que o contenha, antes de
+  serem gravados ou publicados; o ID da conta aparece, no máximo, como marcador fixo
+  (ex.: `************`), e um relatório com resíduo não é gravado.
+- **Conferência antes do uso.** Cada valor de configuração é conferido no formato
+  antes de qualquer escrita no log, porque um valor com quebra de linha levaria um
+  comando de workflow ao log. Isso é proteção contra injeção, não mascaramento.
 
 Na implementação da fase 1, o `real_backend.Masker` troca, nesta ordem, os nomes de
 teste pelo apelido do cenário, todo ARN por `arn:***`, a conta configurada e qualquer
 número isolado de 12 dígitos por `************`, o nome da role e o da sessão, e todo
 nome `image-base-*` por um marcador. O relatório só é gravado se, depois da máscara,
 nada disso sobrar; senão, fica só um aviso. No workflow, a conta, o ARN da role, o
-nome da role e o prefixo viram máscara do log no passo que lê as variáveis. Limite: o
-GitHub não mascara variáveis e mostra o `env` de um passo no cabeçalho dele, antes de
-as máscaras existirem; por isso só o passo "Check the configuration" recebe as
-variáveis, e os outros as leem de arquivos do job. Guardar a conta e o ARN como
-secrets evitaria esse cabeçalho, mas muda o mecanismo da KI-21; a escolha é do owner.
+nome da role e o prefixo viram máscara do log, como defesa, no passo que lê as
+variáveis. O GitHub não mascara variáveis e mostra o `env` de um passo no cabeçalho
+dele; esse cabeçalho pode trazer os identificadores, e isso é aceito. Só o passo
+"Check the configuration" recebe as variáveis, e os outros as leem de arquivos do job.
 
 ### 7.5 Execução da fase 1: workflow por dispatch sobre o `develop`
 

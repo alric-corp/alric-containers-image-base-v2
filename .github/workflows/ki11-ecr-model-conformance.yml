@@ -13,7 +13,15 @@
 # report, uploaded as an artifact of this run; nothing is written to S3.
 #
 # Every configuration value is checked before the OIDC token is requested; a missing or malformed value
-# stops the job with no token and no AWS request.
+# stops the job with no token and no AWS request. The check also keeps a value with a line break from
+# carrying a workflow command into the log: it guards against injection, it is not masking.
+#
+# Credentials and identifiers are treated apart. The OIDC token, the temporary credentials of the session
+# and any key or password never reach a log, the report or the artifact: the token lives in a private file
+# of the job, is removed when the harness ends, and no repository secret is read. The identifiers
+# (account, region, role ARN and name, prefix) are configuration: they may be shown in the job log. What
+# leaves the job, the masked report, has them replaced by fixed markers, and a report with residue is not
+# written.
 name: KI-11 ECR model conformance (manual dispatch)
 
 run-name: KI-11 ECR model conformance window ${{ inputs.window }}
@@ -81,9 +89,13 @@ jobs:
 
       - name: Check the configuration
         timeout-minutes: 2
-        # The only step that sees the repository variables. GitHub does not mask variables, and it shows
-        # the env of a step in the header of this step, before the masks below exist; every later step
-        # reads the values from files of the job, after the masks.
+        # The only step that sees the repository variables. The account, the role ARN and name, the prefix
+        # and the region are configuration, not credentials (owner's decision of 2026-11-05, #9): GitHub
+        # does not mask variables and prints the env of a step in the header of that step, so they may
+        # appear there, and that is not treated as a leak. The add-mask below is only a defence for what
+        # the later steps print; it does not hide what the runner has already printed, the header of this
+        # step included. Every later step reads the values from files of the job. No credential comes
+        # through here: the OIDC token has its own file (step "Run the catalog against hosted ECR").
         env:
           FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
           FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
