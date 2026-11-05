@@ -661,7 +661,7 @@ Cada linha de `unverified[]` tem `id`, `item`, `reason`, `offline_coverage`, `ad
 | 11. Janela do KI-08: `plan` e depois `run` | job do workflow da conformidade, disparado por `workflow_dispatch` | web identity da role única `itau-github-repo-factory-distroless-v2`, sessão de rastreio do runner | escritas e leituras do §9.4 | o texto do §11.2, assinado para a janela |
 | 12. Relatório, resumo saneado e aceite (§14.2) | Kiro, Codex nesta rodada e owner | nenhuma | nenhuma | — |
 
-A disponibilidade de credenciais administrativas locais comunicada pelo owner não substitui os principais explícitos da trust, a identidade do runner nem a autorização delimitada. A role única é a mesma da operação; não existe role de conformidade separada.
+A disponibilidade de credenciais administrativas locais comunicada pelo owner não substitui a identidade OIDC do job nem a autorização delimitada. A trust não contém principal IAM local e a role única é a mesma da operação; não existe role de conformidade separada.
 
 O acordo §1 habilita o Kiro a implementar componentes; essa atribuição não concede escrita AWS. As etapas 10 e 11 são a exceção que o acordo §11 (fase AWS) admite, e só com o texto do §11.2 assinado para a janela: quem executa, com qual identidade, sobre quais recursos e quais escritas.
 
@@ -687,7 +687,7 @@ region = us-east-1
 > 3. **Recursos:** só os buckets `712107929769-distroless-v2-conformance-dev` e `712107929769-distroless-v2-conformance-unversioned-dev`, região us-east-1, sob o prefixo `runs/<janela>/`.
 > 4. **Escritas:** `PutObject` com e sem condição, `DeleteObject` e `DeleteObject` com `versionId`, todas sob `runs/<janela>/`, inclusive a escrita sem condição que a CL-11 §9.6 espera recusada pela política (H-06).
 > 5. **Leituras:** `GetCallerIdentity`; `HeadBucket`, `GetBucketVersioning` e `GetBucketPolicy` dos dois buckets; `ListObjectVersions` e `GetObject` sob o prefixo; no H-11, um `GetObject` fora de `runs/`, que deve ser recusado, e um `ListObjectVersions` fora de `runs/`, que a CL-10 permite e lista o que houver, normalmente nada; as leituras que devem ser recusadas com dono esperado errado (H-13) e em us-east-2 (H-16).
-> 6. **Proibido:** o bucket de registros, o bucket de estado do Terraform, ECR, IAM, políticas, versionamento, ciclo de vida, criptografia e qualquer chamada fora do runner, salvo a prova da trust do item 2. Sonda de TLS por HTTP (H-17): `[autorizada | não autorizada]`.
+> 6. **Proibido:** acesso ao bucket de registros, ao bucket de estado do Terraform, ECR ou IAM; escritas ou mudanças de configuração de bucket, inclusive `PutBucketPolicy`, `PutBucketVersioning`, configuração de ciclo de vida ou criptografia; e qualquer chamada AWS fora do runner. As leituras `GetBucketVersioning` e `GetBucketPolicy` do item 5 permanecem permitidas. Não há prova de trust pelo runner. Sonda de TLS por HTTP (H-17): `[autorizada | não autorizada]`.
 > 7. **Ao fim:** `[apagar todas as versões e marcadores sob runs/<janela>/ | manter os objetos para inspeção, com expiração pelo ciclo de vida]`.
 > 8. **Interrupção:** o Kiro para no primeiro NO_GO, em qualquer `TransportDefect` de envio fora do previsto ou no fim do horário. Outra janela exige outra autorização.
 >
