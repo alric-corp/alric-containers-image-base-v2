@@ -24,10 +24,17 @@ class SanitizeTests(unittest.TestCase):
         self.assertEqual(mask_text('b-111122223333-us-east-1'), f'b-{OTHER_ACCOUNT_MARKER}-us-east-1')
         self.assertEqual(mask_text('12345678901 and 1234567890123'), '12345678901 and 1234567890123')
 
-    def test_a_digest_is_never_masked_even_with_twelve_digits_inside(self):
-        digest = 'e2bd4523c0890fb8264420172599225ecf9733d7d0f85bd6a123456789012e80'
-        self.assertEqual(mask_text(digest), digest)
-        self.assertEqual(sanitize({'sha256': digest}), {'sha256': digest})
+    def test_a_digest_is_kept_only_where_this_tool_declares_a_hash(self):
+        digest = 'a' * 10 + ACCOUNT + 'b' * (64 - 10 - len(ACCOUNT))  # a digest-shaped text that holds the account
+        masked = digest.replace(ACCOUNT, ACCOUNT_MARKER)
+        self.assertEqual(sanitize({'sha256': digest, 'trust_sha256': digest}), {'sha256': digest, 'trust_sha256': digest})
+        self.assertEqual(sanitize({'inline_sha256': {'name': digest}, 'roles': {'n': digest}}),
+                         {'inline_sha256': {'name': digest}, 'roles': {'n': digest}})
+        # the same text anywhere else is AWS data: a name, a key, a list item, a list under a mapping key
+        self.assertEqual(sanitize({'Name': digest, 'roles': [digest], 'x': [digest]}),
+                         {'Name': masked, 'roles': [masked], 'x': [masked]})
+        self.assertEqual(sanitize({'inline_sha256': {digest: digest}}), {'inline_sha256': {masked: digest}})
+        self.assertEqual(mask_text(digest), masked)
         self.assertEqual(mask_text(f'x{ACCOUNT}y'), f'x{ACCOUNT_MARKER}y')
 
     def test_session_identifiers_are_dropped_at_any_depth(self):

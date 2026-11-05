@@ -497,8 +497,11 @@ def evaluate_inventory(round_, extra, options, table, files):
     read = r['I-03']
     if read.outcome == OK:
         names = sorted(repo.get('repositoryName') for repo in read.data.get('repositories', []))
+        # CL-10 §9.2 I-03, blocking column: any ``image-base-*`` or ``distroless-v2-conformance``, besides
+        # the 17 contracted names. The other names are enumerated and registered, never adopted.
         v2 = set(files.repositories())
-        hit = sorted(set(names) & v2)
+        hit = sorted(name for name in names
+                     if name in v2 or name.startswith(IMAGE_BASE_PREFIX) or name == CONFORMANCE_REPOSITORY)
         result = FAIL if hit else PASS
         results.append(LineResult('I-03', result, f'V2 names present: {hit}' if hit else 'no V2 repository name',
                                   {'repositories': names}, reads=['I-03'], divergent=bool(hit)))

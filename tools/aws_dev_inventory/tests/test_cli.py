@@ -131,7 +131,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         document = json.loads((self.out / 'role.json').read_bytes())
         self.assertEqual(document['verdict'], 'PASS')
-        self.assertEqual(document['hash_representation'], 'cl10-4.10-v1')
+        self.assertEqual(document['hash_representation'], 'cl10-4.10-v2')
 
     def test_the_readback_evidence_lists_what_it_does_not_prove(self):
         code, _, _, _ = self.run_cli(self.args('readback'), world=World(applied=True))

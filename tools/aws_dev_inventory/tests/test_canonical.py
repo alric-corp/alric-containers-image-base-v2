@@ -1,4 +1,4 @@
-"""The hash representation (amendment §4.10, version cl10-4.10-v1) and the CL-10 §4.1 comparison."""
+"""The hash representation (amendment §4.10, version cl10-4.10-v2) and the CL-10 §4.1 comparison."""
 
 import copy
 import json
@@ -142,7 +142,7 @@ def one(statement, **document):
 
 
 class OpenChoicesTests(unittest.TestCase):
-    """The choices of cl10-4.10-v1 where the text of §4.10 leaves room (C1 to C6 in canonical.py).
+    """The choices of cl10-4.10-v2 where the text of §4.10 leaves room (C1 to C6 in canonical.py).
 
     Each test pins one choice; another reading gives another hash, so it is a new version. The B1
     documents do not exercise these cases.

@@ -3,16 +3,17 @@
 Three different things, kept apart on purpose:
 
 * ``document_sha256`` is the versioned hash representation of an IAM document (a trust or an
-  inline policy). Version ``cl10-4.10-v1`` follows steps 1 to 6 of §4.10 of the CL-10 amendment
+  inline policy). Version ``cl10-4.10-v2`` follows steps 1 to 6 of §4.10 of the CL-10 amendment
   delivered in 07611e5 (input, not contract until accepted). The evidence keeps this hash, never
   the document.
 * ``policy_comparison_form`` is the CL-10 §4.1 comparison of a policy read from AWS with a
-  repository fixture: scalars count as one-item lists, the order of actions, resources, principal
-  identifiers and condition values does not matter, statements are matched by ``Sid``, and nothing
-  else is normalised away.
+  repository fixture. The policy is JSON (S3 ``GetBucketPolicy``) and is parsed, never URL-decoded:
+  only an IAM document that arrives as encoded text goes through ``decode_document``. Scalars
+  count as one-item lists, the order of actions, resources, principal identifiers and condition
+  values does not matter, statements are matched by ``Sid``, and nothing else is normalised away.
 * ``canonical_json`` is the byte form used to hash a sanitized response.
 
-Choices of version ``cl10-4.10-v1`` where the text of §4.10 leaves room. Each one is pinned by a
+Choices of version ``cl10-4.10-v2`` where the text of §4.10 leaves room. Each one is pinned by a
 test in ``tests/test_canonical.py``; a reading different from these gives another hash for the
 same document, so a new reading is a new version, never a silent change:
 
@@ -20,7 +21,9 @@ same document, so a new reading is a new version, never a silent change:
   given as text and the value of each principal kind; ``NotAction``, ``NotResource``,
   ``NotPrincipal`` and the condition values stay as they are.
 * C2, step 2: every list, at any depth, is sorted and loses its duplicates; text by its UTF-8
-  bytes, any other value by the bytes of its canonical JSON, all in one order.
+  bytes, any other value by the bytes of its canonical JSON, all in one order. Duplicates are
+  retired by typed identity (the canonical JSON of the value, so ``"1"``, ``1``, ``1.0`` and
+  ``true`` are four values), and a tie in the order is broken by that identity.
 * C3, step 3: the statements lose their duplicates like a list and are ordered by the UTF-8 bytes
   of their ``Sid`` (an absent ``Sid`` counts as empty), ties by their canonical bytes.
 * C4, step 4: keys in code point order, the same as the order of their UTF-8 bytes.
@@ -29,6 +32,12 @@ same document, so a new reading is a new version, never a silent change:
   ``json`` writes them; a text that UTF-8 cannot encode (a lone surrogate) makes the document
   unreadable.
 * C6: every key of the document besides ``Statement`` (``Version``, ``Id``) is kept.
+
+Version history. ``cl10-4.10-v1`` (9d89632) retired duplicates by the sort key, so a text and a
+non-text value with the same key (``"1"`` and ``1``, ``"true"`` and ``true``) collapsed to the first
+one met and the hash depended on the order of the list. ``cl10-4.10-v2`` fixes that and nothing else:
+a document without such a pair has the same bytes and the same hash in both versions (the two B1
+documents among them); a document with such a pair had no stable v1 hash.
 
 The two operator documents of 5e50bca reproduce the B1 hashes with these choices. That check
 tells apart C1 for the principal value and for the condition values, C4, the compact form of C5,
@@ -42,7 +51,7 @@ import json
 import re
 import urllib.parse
 
-HASH_REPRESENTATION = 'cl10-4.10-v1'
+HASH_REPRESENTATION = 'cl10-4.10-v2'
 
 # §4.10 step 1 names exactly these three elements. NotAction, NotResource and NotPrincipal are
 # left as they are: the text does not list them, and version 1 does not add to it.
@@ -76,19 +85,19 @@ def _no_repeated_keys(pairs):
     return result
 
 
-def decode_document(value):
-    """A document as the IAM API gives it: an already decoded object, or URL-encoded JSON text.
+def parse_json_document(value):
+    """A JSON document given as an object or as JSON text, parsed and never decoded (F1).
 
-    botocore decodes IAM policy documents after the call (``json_decode_policies``); a text that
-    still arrives is URL-decoded and parsed here, refusing repeated keys.
+    The ``Policy`` of S3 ``GetBucketPolicy``, the ECR policy texts and the lifecycle text are JSON
+    already: a string inside them keeps its literal content, so ``%2A`` stays ``%2A``. Repeated keys
+    are refused. This is a parse, not a guess: it does not look at the text to decide whether to decode it.
     """
     if isinstance(value, dict):
         return value
     if not isinstance(value, str):
         raise DocumentError('document is neither an object nor text')
-    text = urllib.parse.unquote(value)
     try:
-        document = json.loads(text, object_pairs_hook=_no_repeated_keys)
+        document = json.loads(value, object_pairs_hook=_no_repeated_keys)
     except DocumentError:
         raise
     except ValueError as error:
@@ -96,6 +105,18 @@ def decode_document(value):
     if not isinstance(document, dict):
         raise DocumentError('document is not a JSON object')
     return document
+
+
+def decode_document(value):
+    """An IAM document as the IAM API gives it: an already decoded object, or URL-encoded JSON text.
+
+    botocore decodes IAM policy documents after the call (``json_decode_policies``); a text that
+    still arrives is URL-decoded (RFC 3986, as the IAM operations document) and then parsed. Only
+    for IAM documents: a document that is JSON already goes through ``parse_json_document``.
+    """
+    if isinstance(value, str):
+        value = urllib.parse.unquote(value)
+    return parse_json_document(value)
 
 
 def _statements(document):
@@ -159,11 +180,25 @@ def _sort_key(item):
     return canonical_json(item)
 
 
+def _identity(item):
+    """The typed identity of a value: its canonical JSON, where ``"1"``, ``1``, ``1.0`` and ``true`` differ.
+
+    The sort key above is the C2 order and is not an identity: the text ``1`` and the number ``1``
+    share it. Duplicates are retired by identity, and a tie in the order is broken by identity, so
+    every permutation of a list gives the same bytes.
+    """
+    return canonical_json(item)
+
+
+def _ordered(items):
+    return sorted(items, key=lambda item: (_sort_key(item), _identity(item)))
+
+
 def _sorted_unique(items):
     unique = {}
     for item in items:
-        unique.setdefault(_sort_key(item), item)
-    return [unique[key] for key in sorted(unique)]
+        unique.setdefault(_identity(item), item)
+    return _ordered(unique.values())
 
 
 def _normalise(value):
@@ -213,7 +248,7 @@ def document_sha256(document):
 
 def _as_sorted_list(value):
     items = [value] if not isinstance(value, list) else value
-    return sorted(items, key=_sort_key)
+    return _ordered(items)
 
 
 def policy_comparison_form(document):
@@ -224,7 +259,7 @@ def policy_comparison_form(document):
     (``shape_problem``). Nothing is discarded: any extra field, operator, condition or statement
     makes two forms differ.
     """
-    document = decode_document(document)
+    document = parse_json_document(document)
     problem = shape_problem(document)
     if problem is not None:
         raise DocumentError(problem)
