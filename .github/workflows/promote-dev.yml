@@ -286,9 +286,9 @@ jobs:
           The keys are command, op_id, window, session, config_sha256, sha, version and policies (the
           policies/ directory of the authorized checkout) and, for plan-go and promote, release and
           resume. One summary without identifiers goes to the log and one JSON line to RECORD.
-          Every mode also checks that the report is coherent by CL-09 (§6.2, §8.1 to §8.3, §8.5 and
-          §9.2), whatever EXIT is: a coherent report with a code other than 0 holds in promote and
-          close, and the step "Verdict" refuses it.
+          Every mode also checks that the report is coherent by CL-09 (§6.2, §8.1 to §8.5 and §9.2),
+          whatever EXIT is: a coherent report with a code other than 0 holds in promote and close,
+          and the step "Verdict" refuses it.
           Exit status: 0 when every check of the mode holds (GO, in the GO/NO_GO modes), 1 when one
           fails (NO_GO), 2 on a usage error.
           """
@@ -315,8 +315,13 @@ jobs:
           END_CAUSES = ('INVALID_CONTEXT', 'OPERATION_INCOMPLETE', 'OPERATION_REUSED', 'STALE_PLAN', 'PORT_ERROR',
                         'INVALID_RECORD')
           UNIT_OUTCOMES = ('PROMOTED', 'FAILED', 'REFUSED', 'NOT_STARTED', 'UNRESOLVED')
+          # §6.2: the result of each destination check. §8.4: the code that each reconciliation class
+          # asks for, by its rules in order (3 before 1 before 0; inspect only, so no rule 2).
+          CHECK_RESULTS = ('PASSED', 'FAILED', 'NOT_CONCLUDED')
+          CLASS_CODES = {'COMPLETE': 0, 'NOT_STARTED': 0, 'FAILED': 1, 'PROMOTED_UNVERIFIED': 3,
+                         'PROMOTED_INCOMPLETE': 3, 'INCOMPLETE': 3, 'INDETERMINATE': 3, 'CONFLICT': 3, 'V1_HOLD': 3}
           # The keys that the coherence checks read, by mode; §9.2: every key of the report always exists.
-          READ = {'inspect-go': ('outcome', 'error'), 'close': ('outcome', 'error'),
+          READ = {'inspect-go': ('outcome', 'error', 'reconciliation'), 'close': ('outcome', 'error', 'reconciliation'),
                   'plan-go': ('outcome', 'error', 'plan', 'gates'),
                   'promote': ('outcome', 'error', 'plan', 'gates', 'execution')}
           _ABSENT = object()
@@ -426,6 +431,38 @@ jobs:
                   _object(unit).get('outcome') in ('REFUSED', 'NOT_STARTED') for unit in units))
 
 
+          def gates_aggregate(gates):
+              """gates_passed of CL-09 §6.2 over gates.checks: None without any check (never an empty
+              approval); False with any FAILED; else None with any NOT_CONCLUDED; else True. _ABSENT
+              when the checks are not a list of checks with a result of the contract."""
+              checks = gates.get('checks') if isinstance(gates, dict) else None
+              if not isinstance(checks, list):
+                  return _ABSENT
+              results = [_object(check).get('result') for check in checks]
+              if any(result not in CHECK_RESULTS for result in results):
+                  return _ABSENT
+              if not results:
+                  return None
+              if 'FAILED' in results:
+                  return False
+              return None if 'NOT_CONCLUDED' in results else True
+
+
+          def reconciliation_code(reconciliation):
+              """The code of CL-09 §8.4 in inspect, over every unit of every operation: a class of rule 1
+              gives 3, else FAILED gives 1, else 0 (only COMPLETE and NOT_STARTED, or no operation);
+              None outside the contract."""
+              operations = reconciliation.get('operations') if isinstance(reconciliation, dict) else None
+              if not isinstance(operations, list) or not all(
+                      isinstance(operation, dict) and isinstance(operation.get('units'), list) for operation in operations):
+                  return None
+              classes = [_object(unit).get('classification') for operation in operations for unit in operation['units']]
+              if any(not isinstance(item, str) or item not in CLASS_CODES for item in classes):
+                  return None
+              codes = [CLASS_CODES[item] for item in classes]
+              return 3 if 3 in codes else 1 if 1 in codes else 0
+
+
           def judge(mode, report, process_exit, expected, policies):
               """The names of the checks that fail; empty when every check of the mode holds."""
               if not isinstance(report, dict):
@@ -478,6 +515,15 @@ jobs:
               if mode == 'promote' and code != 70 and _object(report.get('plan')).get('status') == 'EXECUTABLE':
                   need(execution_code(report.get('execution')) == code, 'execution agrees with exit_code')
                   need(gates_agree(report.get('gates'), report.get('execution')), 'gates.passed agrees with the execution')
+              # L01-R01: gates.passed is the aggregate of the checks of the same report (§6.2).
+              if mode in ('plan-go', 'promote') and code != 70 and _object(report.get('plan')).get('status') == 'EXECUTABLE':
+                  aggregate = gates_aggregate(report.get('gates'))
+                  need(aggregate is not _ABSENT and _passed(report.get('gates')) is aggregate,
+                       'gates.passed is the aggregate of gates.checks')
+              # §8.4 in the reads: the code is the one of the classes of an inspect (a repair is refused above).
+              if mode in ('inspect-go', 'close') and code != 70 and _object(report.get('reconciliation')).get('mode') == 'inspect':
+                  need(reconciliation_code(report.get('reconciliation')) == code,
+                       'the reconciliation classes agree with exit_code')
               return failed
 
 

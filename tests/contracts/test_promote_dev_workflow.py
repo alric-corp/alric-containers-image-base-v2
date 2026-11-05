@@ -9,6 +9,7 @@ import contextlib
 import copy
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -560,11 +561,16 @@ MODES = (('inspect-go', 'reconcile', '1-inspect'), ('plan-go', 'plan', '2-plan')
          ('close', 'reconcile', '4-close'))
 # CL-09 §8.1: the outcome of each exit code.
 OUTCOME = {0: 'DONE', 1: 'DECLINED', 2: 'INVALID_INVOCATION', 3: 'NOT_CONCLUDED', 70: 'DEFECT'}
-# The names of the coherence checks (L01), in the order of the checker.
-COHERENCE = (KEYS_FAILS, OUTCOME_FAILS, ERROR_FAILS, PLAN_FAILS, EXECUTION_FAILS, GATES_FAILS) = (
+# The names of the coherence checks (L01, L01-R01 and §8.4), in the order of the checker.
+COHERENCE = (KEYS_FAILS, OUTCOME_FAILS, ERROR_FAILS, PLAN_FAILS, EXECUTION_FAILS, GATES_FAILS, AGGREGATE_FAILS,
+             RECONCILE_FAILS) = (
     'the report has every key that these checks read', 'outcome is the outcome of exit_code',
     'error agrees with exit_code', 'plan.status, gates.passed and execution agree with exit_code',
-    'execution agrees with exit_code', 'gates.passed agrees with the execution')
+    'execution agrees with exit_code', 'gates.passed agrees with the execution',
+    'gates.passed is the aggregate of gates.checks', 'the reconciliation classes agree with exit_code')
+# CL-09 §8.4 in inspect: the code that each reconciliation class asks for.
+CLASS_CODES = {'COMPLETE': 0, 'NOT_STARTED': 0, 'FAILED': 1, 'PROMOTED_UNVERIFIED': 3, 'PROMOTED_INCOMPLETE': 3,
+               'INCOMPLETE': 3, 'INDETERMINATE': 3, 'CONFLICT': 3, 'V1_HOLD': 3}
 
 
 def _release(ref=REF):
@@ -583,6 +589,28 @@ def _execution(outcomes=('PROMOTED',), attempt='CONCLUDED', cause=None):
             'units': [{'confirmed': [], 'effects': 'NONE', 'holds': [], 'outcome': outcome, 'phase': None,
                        'reasons': [], 'receipt': None, 'unit': name, 'unknown': []}
                       for name, outcome in zip(names, outcomes)]}
+
+
+def _gates(passed=True):
+    """A gates block of CL-09 §9.2 whose passed is the aggregate of its checks (§6.2): the three checks of DEV,
+    all PASSED for true, the first FAILED for false and the first NOT_CONCLUDED for null."""
+    first = 'PASSED' if passed is True else 'FAILED' if passed is False else 'NOT_CONCLUDED'
+    assert passed is True or passed is False or passed is None
+    return {'passed': passed, 'checks': [
+        {'check': 'records-bucket-versioning', 'detail': 'synthetic', 'permission': 's3:GetBucketVersioning',
+         'result': first},
+        {'check': 'records-bucket-policy', 'detail': 'synthetic', 'permission': 's3:GetBucketPolicy', 'result': 'PASSED'},
+        {'check': 'registry-repositories', 'detail': 'synthetic', 'permission': 'ecr:DescribeRepositories',
+         'result': 'PASSED'}]}
+
+
+def _reconciliation(*operations):
+    """A reconciliation block of CL-09 §9.5 in inspect, one operation per tuple of classes."""
+    return {'mode': 'inspect', 'operation': None, 'operations': [
+        {'op_id': OP, 'release': copy.deepcopy(REF), 'units': [
+            {'classification': classification, 'detail': '', 'evidence': None, 'repaired': [], 'unconfirmed': [],
+             'unit': unit} for unit, classification in zip(('go1-26', 'python3-14'), classes)]}
+        for classes in operations]}
 
 
 def _error(kind='DEFECT'):
@@ -620,14 +648,17 @@ class CheckReportTests(unittest.TestCase):
                              for name, data in sorted(POLICY_FILES.items())]},
             'plan': {'op_id': OP, 'environment': 'DEV', 'resume': False, 'status': 'EXECUTABLE',
                      'release': _release()},
-            'gates': {'passed': True, 'checks': []},
+            'gates': _gates(),
             'execution': _execution() if command == 'promote' else None,
             'reconciliation': None,
         }
 
     def _inspect(self, label='1-inspect', exit_code=0):
+        """A report of reconcile --mode inspect whose classes give its code by §8.4: one FAILED unit for 1, one
+        INCOMPLETE unit for 3, no operation otherwise."""
         report = self._report('reconcile', label, exit_code)
-        report.update(plan=None, gates=None, reconciliation={'mode': 'inspect', 'operation': None, 'operations': []})
+        classes = {1: [('FAILED',)], 3: [('INCOMPLETE',)]}.get(exit_code, [])
+        report.update(plan=None, gates=None, reconciliation=_reconciliation(*classes))
         return report
 
     def _run(self, mode, report, process_exit=0, label='2-plan', release='r100-a1', resume='false', **changes):
@@ -925,28 +956,32 @@ class CheckReportTests(unittest.TestCase):
             'gates false, two units PROMOTED': (_execution((P, P)), False, [GATES_FAILS]),
             'gates false, PROMOTED and REFUSED': (_execution((P, R)), False, [EXECUTION_FAILS, GATES_FAILS]),
             'gates null': (_execution((P,)), None, [GATES_FAILS]),
-            'gates.passed 1': (_execution((P,)), 1, [GATES_FAILS]),
-            'gates.passed text': (_execution((P,)), 'true', [GATES_FAILS]),
+            'gates.passed 1': (_execution((P,)), 1, [GATES_FAILS, AGGREGATE_FAILS]),
+            'gates.passed text': (_execution((P,)), 'true', [GATES_FAILS, AGGREGATE_FAILS]),
         }
         for name, (execution, passed, failures) in cases.items():
             with self.subTest(case=name):
                 report = self._report('promote', '3-promote')
-                report['execution'], report['gates']['passed'] = execution, passed
+                report['execution'] = execution
+                if passed is True or passed is False or passed is None:
+                    report['gates'] = _gates(passed)
+                else:
+                    report['gates']['passed'] = passed
                 code, summary, out = self._run('promote', report, label='3-promote')
                 self.assertEqual((code, summary['failed']), (1, failures))
                 for failure in failures:
                     self.assertIn(f'::error::inconsistent report: {failure}', out)
         for key, failures in (('execution', [KEYS_FAILS, EXECUTION_FAILS, GATES_FAILS]),
-                              ('gates', [KEYS_FAILS, GATES_FAILS])):
+                              ('gates', [KEYS_FAILS, GATES_FAILS, AGGREGATE_FAILS])):
             report = self._report('promote', '3-promote')
             del report[key]
             with self.subTest(missing=key):
                 self.assertEqual(self._run('promote', report, label='3-promote')[1]['failed'], failures)
         report = self._report('promote', '3-promote')
         report['gates'] = {'checks': []}
-        self.assertEqual(self._run('promote', report, label='3-promote')[1]['failed'], [GATES_FAILS])
+        self.assertEqual(self._run('promote', report, label='3-promote')[1]['failed'], [GATES_FAILS, AGGREGATE_FAILS])
         report['gates'] = None
-        self.assertEqual(self._run('promote', report, label='3-promote')[1]['failed'], [GATES_FAILS])
+        self.assertEqual(self._run('promote', report, label='3-promote')[1]['failed'], [GATES_FAILS, AGGREGATE_FAILS])
 
     def test_coherent_promote_reports_hold_and_only_0_passes_the_verdict(self):
         """The rows of §8.3 with the gates of §6.2, in the shapes of the CO-07 fixtures promote-*.json: each
@@ -968,7 +1003,7 @@ class CheckReportTests(unittest.TestCase):
             with self.subTest(code=code, passed=passed, execution=(execution['attempt'], execution['cause'],
                                                                    [unit['outcome'] for unit in execution['units']])):
                 report = self._report('promote', '3-promote', code)
-                report['execution'], report['gates']['passed'] = execution, passed
+                report['execution'], report['gates'] = execution, _gates(passed)
                 checker, summary, _ = self._run('promote', report, code, label='3-promote')
                 self.assertEqual((checker, summary['failed'], summary['process_exit']), (0, [], code))
         # 70 is DEFECT, never success: the blocks already computed, whatever they hold, and the error (§8.5).
@@ -1004,7 +1039,7 @@ class CheckReportTests(unittest.TestCase):
             with self.subTest(code=code, passed=passed, execution=(execution['attempt'], execution['cause'],
                                                                    execution['units'])):
                 report = self._report('promote', '3-promote', code)
-                report['execution'], report['gates']['passed'] = execution, passed
+                report['execution'], report['gates'] = execution, _gates(passed)
                 self.assertEqual(self._run('promote', report, code, label='3-promote')[1]['failed'], failures)
         report = self._report('promote', '3-promote', 2)
         report['error'] = _error('CONFIGURATION')
@@ -1018,13 +1053,13 @@ class CheckReportTests(unittest.TestCase):
                                           (None, 3, ['plan ended with 0', 'gates.passed is true'])):
             with self.subTest(passed=passed):
                 report = self._report(exit_code=exit_code)
-                report['gates']['passed'] = passed
+                report['gates'] = _gates(passed)
                 code, summary, _ = self._run('plan-go', report, exit_code)
                 self.assertEqual((code, summary['failed']), (1 if failed else 0, failed))
         for passed, exit_code in ((True, 1), (True, 3), (False, 0), (False, 3), (None, 0), (None, 1)):
             with self.subTest(passed=passed, exit_code=exit_code):
                 report = self._report(exit_code=exit_code)
-                report['gates']['passed'] = passed
+                report['gates'] = _gates(passed)
                 self.assertIn(PLAN_FAILS, self._run('plan-go', report, exit_code)[1]['failed'])
         for gates in (None, {'checks': []}, {'passed': 1, 'checks': []}):
             with self.subTest(gates=gates):
@@ -1082,6 +1117,8 @@ class CheckReportTests(unittest.TestCase):
                     report = self._inspect('4-close', exit_code)
                     report['error'] = None if kind is None else _error(kind)
                     failed = self._run('close', report, exit_code, label='4-close')[1]['failed']
+                    # A read that ends with 2 has no classes in the CLI; the classes are not the subject here.
+                    failed = [name for name in failed if name != RECONCILE_FAILS or exit_code != 2]
                     self.assertEqual(failed, [] if exit_code in allowed else [ERROR_FAILS])
         for error in ({'kind': None}, {'kind': ['DEFECT']}, {'type': 'TypeError'}, 'DEFECT', ['DEFECT'], 70):
             with self.subTest(error=repr(error)):
@@ -1098,6 +1135,178 @@ class CheckReportTests(unittest.TestCase):
                     report = self._inspect('4-close', exit_code)
                     report['outcome'] = outcome
                     self.assertIn(OUTCOME_FAILS, self._run('close', report, exit_code, label='4-close')[1]['failed'])
+
+    # L01-R01: gates.passed against gates.checks (§6.2); §8.4: the classes of the reads against the code.
+
+    def test_r01_gates_passed_true_with_no_check_or_a_failed_check(self):
+        """The two counterproofs of the review of 78a2640: an EXECUTABLE plan with gates.checks empty, or with
+        one check FAILED, and gates.passed true was a GO in plan-go and a Verdict 0 in the promote. The
+        aggregate of §6.2 is null and false: inconsistent in both modes."""
+        for mode, command, label in RELEASE_MODES:
+            verdict = 'NO_GO' if mode == 'plan-go' else 'inconsistent report'
+            code, summary, _ = self._run(mode, self._report(command, label), label=label)
+            self.assertEqual((code, summary['failed']), (0, []))
+            for name, change in (('no check', lambda checks: checks.clear()),
+                                 ('one FAILED', lambda checks: checks[0].update(result='FAILED')),
+                                 ('the last one FAILED', lambda checks: checks[-1].update(result='FAILED'))):
+                report = self._report(command, label)
+                change(report['gates']['checks'])
+                with self.subTest(mode=mode, case=name):
+                    code, summary, out = self._run(mode, report, label=label)
+                    self.assertEqual((code, summary['failed']), (1, [AGGREGATE_FAILS]))
+                    self.assertIn(f'::error::{verdict}: {AGGREGATE_FAILS}', out)
+
+    def test_r01_the_aggregate_at_its_borders(self):
+        """Every list of up to three results of §6.2 with each of the three declared values: only the aggregate
+        (no check, null; any FAILED, false; else any NOT_CONCLUDED, null; else true) holds."""
+        def aggregate(results):
+            if not results:
+                return None
+            if 'FAILED' in results:
+                return False
+            return None if 'NOT_CONCLUDED' in results else True
+
+        lists = [()] + [combination for size in (1, 2, 3)
+                        for combination in itertools.product(('PASSED', 'FAILED', 'NOT_CONCLUDED'), repeat=size)]
+        self.assertEqual(len(lists), 40)
+        for mode, command, label in RELEASE_MODES:
+            for results in lists:
+                for declared in (True, False, None):
+                    report = self._report(command, label)
+                    report['gates'] = {'passed': declared, 'checks': [
+                        {'check': f'check-{index}', 'detail': '', 'permission': '', 'result': result}
+                        for index, result in enumerate(results)]}
+                    with self.subTest(mode=mode, results=results, declared=declared):
+                        failed = self._run(mode, report, label=label)[1]['failed']
+                        self.assertEqual(AGGREGATE_FAILS in failed, declared is not aggregate(results))
+
+    def test_r01_checks_outside_the_contract(self):
+        """A check result outside §6.2, a check that is not an object, checks that are not a list, no checks
+        key and no gates object give no aggregate: refused whatever gates.passed says."""
+        variants = {'result PASS': [{'result': 'PASS'}], 'result null': [{'result': None}],
+                    'result true': [{'result': True}], 'no result': [{'check': 'records-bucket-versioning'}],
+                    'a text': ['PASSED'], 'a list': [['PASSED']], 'checks text': 'PASSED', 'checks object': {},
+                    'checks null': None}
+        for mode, command, label in RELEASE_MODES:
+            for name, checks in variants.items():
+                for declared in (True, False, None):
+                    report = self._report(command, label)
+                    report['gates'] = {'passed': declared, 'checks': checks}
+                    with self.subTest(mode=mode, variant=name, declared=declared):
+                        self.assertIn(AGGREGATE_FAILS, self._run(mode, report, label=label)[1]['failed'])
+            report = self._report(command, label)
+            del report['gates']['checks']
+            self.assertIn(AGGREGATE_FAILS, self._run(mode, report, label=label)[1]['failed'])
+
+    def test_r01_the_three_states_where_the_contract_has_them(self):
+        """The three states of the aggregate stay: false with a FAILED check and null with a NOT_CONCLUDED one or
+        with no check are coherent (a plan gives 1 or 3, NO_GO by the rules of the GO alone; a promote gives
+        1 or 3, refused by the Verdict). A DEFECT (70) and a plan that is not EXECUTABLE are not judged here."""
+        R, N = 'REFUSED', 'NOT_STARTED'
+        no_check = {'passed': None, 'checks': []}
+        for gates, exit_code in ((_gates(False), 1), (_gates(None), 3), (no_check, 3)):
+            report = self._report(exit_code=exit_code)
+            report['gates'] = copy.deepcopy(gates)
+            with self.subTest(mode='plan-go', gates=gates['passed'], checks=len(gates['checks'])):
+                self.assertEqual(self._run('plan-go', report, exit_code)[1]['failed'],
+                                 ['plan ended with 0', 'gates.passed is true'])
+        for gates, exit_code, execution in ((_gates(False), 1, _execution((R, R))),
+                                            (_gates(None), 3, _execution((N, N), 'ENDED', 'INVALID_CONTEXT')),
+                                            (no_check, 3, _execution((N, N), 'ENDED', 'INVALID_CONTEXT'))):
+            report = self._report('promote', '3-promote', exit_code)
+            report.update(gates=copy.deepcopy(gates), execution=execution)
+            with self.subTest(mode='promote', gates=gates['passed'], checks=len(gates['checks'])):
+                self.assertEqual(self._run('promote', report, exit_code, label='3-promote')[1]['failed'], [])
+        report = self._report('promote', '3-promote', 70)
+        report.update(error=_error(), gates={'passed': True, 'checks': []})
+        self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [])
+        for mode, command, label in RELEASE_MODES:
+            report = self._report(command, label, 1)
+            report['plan']['status'] = 'BLOCKED'
+            report.update(gates={'passed': True, 'checks': []}, execution=None)
+            self.assertNotIn(AGGREGATE_FAILS, self._run(mode, report, 1, label=label)[1]['failed'])
+
+    def test_8_4_each_class_with_each_code_in_the_reads(self):
+        """§8.4 in inspect-go and close: FAILED asks for 1; PROMOTED_UNVERIFIED, PROMOTED_INCOMPLETE,
+        INCOMPLETE, INDETERMINATE, CONFLICT and V1_HOLD ask for 3; COMPLETE and NOT_STARTED for 0. Any other
+        code below 70 is refused."""
+        self.assertEqual(len(CLASS_CODES), 9)
+        for mode, _, label in (MODES[0], MODES[3]):
+            for classification, expected in CLASS_CODES.items():
+                for exit_code in (0, 1, 3):
+                    report = self._inspect(label, exit_code)
+                    report['reconciliation'] = _reconciliation((classification,))
+                    with self.subTest(mode=mode, classification=classification, exit_code=exit_code):
+                        failed = self._run(mode, report, exit_code, label=label)[1]['failed']
+                        self.assertEqual(RECONCILE_FAILS in failed, exit_code != expected)
+                report = self._inspect(label, 70)
+                report.update(error=_error(), reconciliation=_reconciliation((classification,)))
+                self.assertNotIn(RECONCILE_FAILS, self._run(mode, report, 70, label=label)[1]['failed'])
+
+    def test_8_4_a_class_that_asks_for_1_or_3_declared_with_0(self):
+        """The counterproofs of §8.4 measured in the review: each class that asks for 1 or 3, declared with 0 and
+        DONE, passed inspect-go and close; now refused. The controls COMPLETE, NOT_STARTED and no operation stay
+        a GO and a closing read that holds."""
+        for mode, _, label in (MODES[0], MODES[3]):
+            verdict = 'NO_GO' if mode == 'inspect-go' else 'inconsistent report'
+            for classification, expected in CLASS_CODES.items():
+                report = self._inspect(label)
+                report['reconciliation'] = _reconciliation((classification,))
+                with self.subTest(mode=mode, classification=classification):
+                    code, summary, out = self._run(mode, report, label=label)
+                    if expected:
+                        self.assertEqual((code, summary['failed']), (1, [RECONCILE_FAILS]))
+                        self.assertIn(f'::error::{verdict}: {RECONCILE_FAILS}', out)
+                    else:
+                        self.assertEqual((code, summary['failed']), (0, []))
+            for operations in ((), ((),), (('COMPLETE', 'NOT_STARTED'),), (('COMPLETE',), ('NOT_STARTED',))):
+                report = self._inspect(label)
+                report['reconciliation'] = _reconciliation(*operations)
+                with self.subTest(mode=mode, operations=operations):
+                    code, summary, _ = self._run(mode, report, label=label)
+                    self.assertEqual((code, summary['failed']), (0, []))
+
+    def test_8_4_the_rules_in_order(self):
+        """§8.4, over every unit of every operation: a class of rule 1 gives 3 before FAILED gives 1 (CONFLICT
+        over FAILED, in either order and across operations), and FAILED gives 1 before COMPLETE gives 0."""
+        cases = [((('FAILED', 'CONFLICT'),), 3), ((('CONFLICT', 'FAILED'),), 3), ((('FAILED',), ('CONFLICT',)), 3),
+                 ((('FAILED',), ('V1_HOLD',)), 3), ((('COMPLETE', 'INCOMPLETE'),), 3), ((('FAILED', 'COMPLETE'),), 1),
+                 ((('COMPLETE',), ('FAILED',)), 1), ((('NOT_STARTED', 'FAILED'),), 1), ((('COMPLETE', 'COMPLETE'),), 0)]
+        for operations, expected in cases:
+            for exit_code in (0, 1, 3):
+                report = self._inspect('4-close', exit_code)
+                report['reconciliation'] = _reconciliation(*operations)
+                with self.subTest(operations=operations, exit_code=exit_code):
+                    failed = self._run('close', report, exit_code, label='4-close')[1]['failed']
+                    self.assertEqual(failed, [] if exit_code == expected else [RECONCILE_FAILS])
+
+    def test_8_4_classes_outside_the_contract(self):
+        """A class outside §8.4 (or not a text), a unit that is not an object, units that are not a list, an
+        operation that is not an object and operations that are not a list give no code: refused."""
+        good = _reconciliation(('COMPLETE',))
+        variants = {
+            'unknown class': _reconciliation(('DONE',)), 'class null': _reconciliation((None,)),
+            'class number': _reconciliation((0,)), 'class list': _reconciliation((['FAILED'],)),
+            'unit text': dict(good, operations=[dict(good['operations'][0], units=['COMPLETE'])]),
+            'units text': dict(good, operations=[dict(good['operations'][0], units='COMPLETE')]),
+            'no units': dict(good, operations=[{'op_id': OP, 'release': None}]),
+            'operation text': dict(good, operations=['op']), 'operations object': dict(good, operations={}),
+            'operations null': dict(good, operations=None), 'no operations': {'mode': 'inspect', 'operation': None},
+        }
+        for mode, _, label in (MODES[0], MODES[3]):
+            for name, reconciliation in variants.items():
+                for exit_code in (0, 1, 3):
+                    report = self._inspect(label, exit_code)
+                    report['reconciliation'] = reconciliation
+                    with self.subTest(mode=mode, variant=name, exit_code=exit_code):
+                        self.assertIn(RECONCILE_FAILS, self._run(mode, report, exit_code, label=label)[1]['failed'])
+            # A repair, whose rule 2 the reads never use, is refused by reconciliation.mode, not by the classes.
+            report = self._inspect(label, 3)
+            report['reconciliation'] = dict(_reconciliation(('COMPLETE',)), mode='repair')
+            report['reconciliation']['operations'][0]['units'][0]['repaired'] = ['event']
+            failed = self._run(mode, report, 3, label=label)[1]['failed']
+            self.assertIn('reconciliation.mode is inspect', failed)
+            self.assertNotIn(RECONCILE_FAILS, failed)
 
     def test_usage_errors(self):
         out = io.StringIO()
