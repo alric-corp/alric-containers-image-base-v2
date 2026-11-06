@@ -1265,6 +1265,10 @@ class RequiredObservationTests(CorrectionCase):
         with self.observer_refused('put_if_absent', sc.receipt_key('go1-25', sc.op(401))):
             report = self.run_report(runner.EXIT_FAIL)
         self.assertEqual(self.scenarios(report)['H-04'], sc.FAIL)
+        # The adapter's own checks fail as well; the observation itself must be judged too.
+        failed = [item['check'] for item in next(s for s in report['scenarios'] if s['id'] == 'H-04')['checks']
+                  if not item['ok']]
+        self.assertIn('same bytes: the interleaved observer write is accepted', failed)
 
     def test_h15_a_valid_read_without_the_checksum_header_stays_observed(self):
         self.sim.omit_checksum_header = True
@@ -1549,6 +1553,15 @@ class DeleteGuardTests(CorrectionCase):
         self.observer.delete_physical('versioned', self.key, 'v-own')
         self.observer.delete_physical('versioned', self.key)  # a scenario's marker: names no version
         self.assertEqual(len(self.sim.s3('DeleteObject')), 2)
+
+    def test_the_cleanup_never_deletes_a_recorded_creation_outside_the_window_prefix(self):
+        # Unreachable through the observer (it refuses the write), so the record is forged: defence in depth.
+        outside = 'v2/DEV/state/go1-26.json'
+        self.observer.creations.versions.append(('versioned', outside, 'v-outside', 'version'))
+        report = runner.cleanup(self.observer, PREFIX, runner.Masker())
+        self.assertEqual(report['result'], 'FAIL')
+        self.assertEqual(report['buckets'][0]['refused_outside_prefix'], 1)
+        self.assertNotIn(outside, [item['key'] for item in self.sim.s3('DeleteObject')])
 
     def test_the_never_versioned_bucket_takes_only_if_match_with_the_recorded_etag(self):
         self.refused('unversioned')
