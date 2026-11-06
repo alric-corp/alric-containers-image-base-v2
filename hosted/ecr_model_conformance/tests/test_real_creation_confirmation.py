@@ -222,6 +222,75 @@ class CreationConfirmation(support.OfflineCase):
             configure_sdk=lambda sdk: sdk._endpoint._response_parser_factory.set_parser_defaults(timestamp_parser=fail))
         self.assert_program_error(result)
 
+    def _configure_converter(self, converter):
+        def configure(sdk):
+            self.assertEqual(rb.client_problems(sdk, "ecr", support.REGION), [])
+            sdk._endpoint._response_parser_factory.set_parser_defaults(timestamp_parser=converter)
+            self.assertEqual(rb.client_problems(sdk, "ecr", support.REGION), [])
+        return configure
+
+    def test_converter_introducing_invalid_input_to_native_sdk_is_a_program_error(self):
+        from botocore import utils
+
+        received, introduced = [], []
+
+        def converter(value):
+            received.append(value)
+            introduced.append("not-a-time")
+            return utils.parse_timestamp(introduced[-1])
+
+        result = self.run_case(lambda p: confirmation(p, createdAt=1735689600), applied=True, exported=True,
+                               configure_sdk=self._configure_converter(converter))
+        self.assertEqual(received, [1735689600])
+        self.assertEqual(introduced, ["not-a-time"])
+        self.assertEqual(result["wire"][0]["registryId"], support.ACCOUNT)
+        self.assertEqual(result["answers"], [])
+        self.assert_program_error(result)
+        self.assertNotIn("not-a-time", json.dumps(result["document"]) + result["markdown"])
+
+    def test_converter_forwarding_invalid_response_input_keeps_the_remote_failure(self):
+        from botocore import utils
+
+        received = []
+
+        def converter(value):
+            received.append(value)
+            return utils.parse_timestamp(value)
+
+        result = self.run_case(lambda p: confirmation(p, createdAt="not-a-time"), applied=True, exported=True,
+                               configure_sdk=self._configure_converter(converter))
+        self.assertEqual(received, ["not-a-time"])
+        self.assert_unconfirmed(result, exists=True)
+        self.assertNotIn(harness.HARNESS_ERROR, result["document"]["counts"])
+        self.assertNotIn("not-a-time", json.dumps(result["document"]) + result["markdown"])
+
+    def test_converter_forwarding_valid_input_keeps_confirmation_and_absence_readback(self):
+        from botocore import utils
+
+        received = []
+
+        def converter(value):
+            received.append(value)
+            return utils.parse_timestamp(value)
+
+        result = self.run_case(lambda p: confirmation(p, createdAt=1735689600), applied=True,
+                               configure_sdk=self._configure_converter(converter))
+        self.assertEqual(received, [1735689600])
+        self.assertEqual(result["code"], harness.EXIT_OK)
+        self.assertFalse(result["failed"])
+        self.assertFalse(result["model"]._registry()._repositories)
+        cleanup = result["rows"][0]["cleanup"]
+        self.assertEqual(cleanup["created"], ["s01-r01"])
+        self.assertEqual(cleanup["created_confirmed_absent"], ["s01-r01"])
+        self.assertTrue(cleanup["complete"])
+        name = result["wire"][0]["repositoryName"]
+        calls = result["model"].calls
+        deletion = next(i for i, (op, params) in enumerate(calls)
+                        if op == "delete_repository" and params["repositoryName"] == name)
+        reread = next(i for i, (op, params) in enumerate(calls)
+                      if i > deletion and op == "describe_repositories" and params["repositoryNames"] == [name])
+        self.assertLess(deletion, reread)
+
     def test_the_public_report_stops_and_names_an_uncertain_creation_without_identifiers(self):
         for body in (b"\xff", b"{}", b"<html>synthetic</html>"):
             with self.subTest(body=body):

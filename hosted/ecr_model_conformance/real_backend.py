@@ -265,16 +265,22 @@ def _response_processing_failure(error: Exception, operation: str) -> bool:
 
     botocore 1.43.114 does not wrap malformed JSON structures/timestamps in ResponseParserError.
     Require the actual endpoint frame after receipt, for this operation, and the originating
-    decoder code. A handler, transport, custom converter or caller raising the same exception
-    remains a program error. JSON null returns from the parser before the endpoint fails to merge
-    its result; that separate path is checked explicitly. No frames or response values are logged.
+    decoder code. For a native timestamp failure, also compare the value received by the JSON
+    timestamp handler with the value passed into the native decoder. A converter that introduces
+    a different value does not make that value remote input; a converter forwarding invalid
+    input does not make it a program defect. JSON null returns from the parser before the endpoint
+    fails to merge its result; that separate path is checked explicitly. No frames or values are logged.
     This deliberately depends on the pinned SDK internals; an SDK change needs these wire tests.
+    It recognizes the pinned JSON timestamp path, not arbitrary converter behavior universally.
     """
     from botocore import endpoint, parsers, utils
 
     response_frame = None
     parsing = False
     origin = None
+    timestamp_frame = None
+    timestamp_decoder_frame = None
+    timestamp_codes = (utils.parse_timestamp.__code__, utils._parse_timestamp_with_tzinfo.__code__)
     trace = error.__traceback__
     while trace is not None:
         frame = trace.tb_frame
@@ -284,6 +290,12 @@ def _response_processing_failure(error: Exception, operation: str) -> bool:
                 response_frame = frame
         if frame.f_code is parsers.ResponseParser.parse.__code__:
             parsing = True
+        if timestamp_frame is None and frame.f_globals is vars(parsers) \
+                and frame.f_code is parsers.BaseJSONParser._handle_timestamp.__code__:
+            timestamp_frame = frame
+        if timestamp_frame is not None and timestamp_decoder_frame is None \
+                and frame.f_globals is vars(utils) and frame.f_code in timestamp_codes:
+            timestamp_decoder_frame = frame
         origin = frame
         trace = trace.tb_next
     if response_frame is None or not isinstance(response_frame.f_locals.get("response_dict"), dict):
@@ -298,13 +310,18 @@ def _response_processing_failure(error: Exception, operation: str) -> bool:
                 and getattr(parse, "__func__", None) is parsers.ResponseParser.parse)
     if not parsing or origin is None:
         return False
-    return ((origin.f_globals is vars(parsers)
-             and origin.f_code in (parsers.BaseJSONParser._handle_structure.__code__,
-                                   parsers.ResponseParser._handle_list.__code__,
-                                   parsers.BaseJSONParser._do_error_parse.__code__))
-            or (origin.f_globals is vars(utils)
-                and origin.f_code in (utils.parse_timestamp.__code__,
-                                      utils._parse_timestamp_with_tzinfo.__code__)))
+    if origin.f_globals is vars(utils) and origin.f_code in timestamp_codes:
+        if timestamp_frame is None or timestamp_decoder_frame is None:
+            return False
+        missing = object()
+        received = timestamp_frame.f_locals.get("value", missing)
+        consumed = timestamp_decoder_frame.f_locals.get("value", missing)
+        return (received is not missing and consumed is not missing
+                and (received is consumed or (type(received) is type(consumed) and received == consumed)))
+    return (origin.f_globals is vars(parsers)
+            and origin.f_code in (parsers.BaseJSONParser._handle_structure.__code__,
+                                  parsers.ResponseParser._handle_list.__code__,
+                                  parsers.BaseJSONParser._do_error_parse.__code__))
 
 
 # -- exceptions a scenario may see ------------------------------------------------------------------
