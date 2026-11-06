@@ -1,0 +1,464 @@
+"""The process side of S-1 to S-4 (CL-14 §6), D-6 and F3, with real child processes.
+
+The tools are fakes (``verifier_processes``) run by this interpreter: they report what they
+received and, on request, write into their configuration directory, reopen it to write and
+remove, replace it, sleep or exit with a code. F3 of the REVIEW_RESULT BLOCKED on c938755:
+a write into the isolated directory during the run, kept or removed, is refused by the seal
+or seen by the state comparison. F4 of the REVIEW_RESULT BLOCKED on 92cf97c: the driver
+builds the child's environment only from the pairs it checked, read once, and refuses a
+subclass before any process starts. F3-R2 of the REVIEW_RESULT BLOCKED on c69dd17: the
+driver declares neither E1 nor E5, so it starts no process at all (``NoStartTests``). Every
+other class here runs real children only under ``assumed_declaration``, a test assumption that
+stands for a mechanism this driver does not have, so that what a child would get can still be
+checked; it is never evidence that E1 or E5 holds. Nothing touches the network, a registry or
+AWS. Every secret is a synthetic marker.
+"""
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from distroless_factory.adapters.verifier import (
+    Proof, SecretEnvironment, Tool, ToolCall, ToolCompletion, ToolIsolationUnproven, ToolProofUndeclared,
+    ToolTimedOut, ToolUnavailable,
+)
+from distroless_factory.drivers import verifier_tools
+from distroless_factory.drivers.verifier_tools import DEFAULT_SEARCH_PATH, SEALED_MODE, SubprocessVerifierTools
+from distroless_factory.lifecycle.model import Environment, GateStatus
+from distroless_factory.lifecycle.ports import Indeterminate
+from tests.unit.adapters.verifier_doubles import MARKERS, PRODUCER, SECRET_NAMES, candidate, contains_marker
+from tests.unit.drivers.verifier_processes import (
+    EXPECTED, RUNTIME_ADDED, SENTINEL, EndToEnd, assumed_declaration, control, fake_tool,
+)
+
+VALID = tuple(zip(SECRET_NAMES, MARKERS))
+# The four variants of F4 (the reviewer's direct_driver_probes): what must never reach a child.
+F4_VARIANTS = (('TRIVY_USERNAME', 'k20-synthetic-user'), ('TRIVY_PASSWORD', 'k20-synthetic-password'),
+               ('TRIVY_REGISTRY_TOKEN', 'k20-synthetic-registry-token'), ('AWS_EC2_METADATA_DISABLED', 'false'))
+
+
+class _Divergent(SecretEnvironment):
+    """The reviewer's subclass: no name to check, a forbidden pair to send."""
+
+    __slots__ = ('pair',)
+
+    def names(self):
+        return ()
+
+    def items(self):
+        return (self.pair,)
+
+
+def _forged(items):
+    """A SecretEnvironment itself whose pairs were set around the constructor."""
+    built = object.__new__(SecretEnvironment)
+    object.__setattr__(built, '_items', items)
+    return built
+
+
+class DriverCase(unittest.TestCase):
+    # Since the third correction the real driver starts nothing; these cases look at a child
+    # under the explicit test assumption, unless a class says otherwise.
+    assume_declaration = True
+
+    def setUp(self):
+        if self.assume_declaration:
+            assumption = assumed_declaration()
+            assumption.__enter__()
+            self.addCleanup(assumption.__exit__, None, None, None)
+        self.directory = tempfile.TemporaryDirectory(prefix='k20-driver-test-')
+        self.addCleanup(self.directory.cleanup)
+        # The driver's own temporary directories go here, so the tests can see what is left.
+        self.temporary = Path(self.directory.name) / 'tmp'
+        self.temporary.mkdir()
+        patcher = mock.patch.object(tempfile, 'tempdir', str(self.temporary))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tool_directory = Path(self.directory.name) / 'tool'
+        self.tool_directory.mkdir()
+        self.prefix = fake_tool(self.tool_directory)
+        self.driver = SubprocessVerifierTools(((Tool.TRIVY, self.prefix), (Tool.COSIGN, self.prefix)))
+
+    def run_fake(self, arguments=('image', '--platform', 'linux/amd64', 'ref'), secrets=True, timeout=30,
+                 **settings):
+        control(self.tool_directory, **settings)
+        pairs = tuple(zip(SECRET_NAMES, MARKERS)) if secrets else ()
+        call = ToolCall(Tool.TRIVY, tuple(arguments), timeout, SecretEnvironment(pairs))
+        return self.driver.run(call)
+
+    @staticmethod
+    def seen(done):
+        return json.loads(done.stdout.decode().strip().splitlines()[-1])
+
+    def left(self):
+        return sorted(path.name for path in self.temporary.iterdir())
+
+
+class S1ArgumentAndEnvironmentTests(DriverCase):
+    def test_s1_the_child_gets_no_secret_in_its_arguments(self):
+        done = self.run_fake()
+        seen = self.seen(done)
+        self.assertEqual(seen['argv'], ['image', '--platform', 'linux/amd64', 'ref'])
+        self.assertFalse(contains_marker(seen['argv']))
+        self.assertEqual(seen['stdin'], '')
+
+    def test_s1_the_secrets_reach_the_child_only_through_its_environment(self):
+        seen = self.seen(self.run_fake())
+        for name, marker in zip(SECRET_NAMES, MARKERS):
+            self.assertEqual(seen['env'][name], marker)
+
+    def test_s1_nothing_is_inherited_from_this_process(self):
+        with mock.patch.dict(os.environ, {SENTINEL: 'inherited?', 'TRIVY_PASSWORD': 'inherited?',
+                                          'AWS_PROFILE': 'inherited?'}):
+            seen = self.seen(self.run_fake())
+        names = set(seen['env'])
+        self.assertNotIn(SENTINEL, names)
+        self.assertNotIn('TRIVY_PASSWORD', names)
+        self.assertNotIn('AWS_PROFILE', names)
+        self.assertEqual(names - RUNTIME_ADDED, EXPECTED | set(SECRET_NAMES))
+        self.assertEqual(seen['env']['PATH'], DEFAULT_SEARCH_PATH)
+        self.assertEqual(seen['env']['AWS_EC2_METADATA_DISABLED'], 'true')
+
+    def test_s1_home_config_and_working_directory_are_one_new_empty_directory(self):
+        # New, empty and, since the F3 correction, sealed read-only for the tool.
+        seen = self.seen(self.run_fake())
+        self.assertEqual(seen['env']['HOME'], seen['env']['DOCKER_CONFIG'])
+        self.assertEqual(os.path.realpath(seen['cwd']), os.path.realpath(seen['env']['HOME']))
+        self.assertEqual(seen['cwd_entries'], [])
+        self.assertEqual(seen['cwd_mode'], SEALED_MODE)
+        self.assertNotEqual(os.path.realpath(seen['cwd']), os.path.realpath(os.getcwd()))
+        other = self.seen(self.run_fake())
+        self.assertNotEqual(other['cwd'], seen['cwd'])
+
+    def test_s1_a_secret_cannot_take_a_name_the_transport_sets(self):
+        # Nor any other name than the AWS session credentials (owner's decision on L-20).
+        for name in ('PATH', 'HOME', 'DOCKER_CONFIG', 'AWS_EC2_METADATA_DISABLED', 'TRIVY_PASSWORD'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                SecretEnvironment(((name, 'x'),))
+
+    def test_s1_the_driver_refuses_other_names_even_around_the_validation(self):
+        built = object.__new__(SecretEnvironment)
+        object.__setattr__(built, '_items', (('TRIVY_PASSWORD', MARKERS[1]),))
+        call = ToolCall(Tool.TRIVY, ('image',), 5)
+        object.__setattr__(call, 'secrets', built)
+        control(self.tool_directory, pidfile=str(self.tool_directory / 'started'))
+        with self.assertRaises(ValueError):
+            self.driver.run(call)
+        self.assertFalse((self.tool_directory / 'started').exists())
+
+
+class F4DirectDriverTests(DriverCase):
+    """F4: the pairs the driver checks are the pairs the child gets, at the driver's own entry."""
+
+    def call_with(self, secrets, arguments=('version',)):
+        call = ToolCall(Tool.TRIVY, arguments, 5)
+        object.__setattr__(call, 'secrets', secrets)  # past the ToolCall's own check, to reach the driver
+        return call
+
+    def refused_before_start(self, call, error):
+        started = self.tool_directory / 'started'
+        control(self.tool_directory, pidfile=str(started))
+        with self.assertRaises(error) as caught:
+            self.driver.run(call)
+        self.assertFalse(started.exists())
+        self.assertEqual(self.left(), [])
+        values = MARKERS + tuple(value for name, value in F4_VARIANTS if name.startswith('TRIVY_'))
+        self.assertFalse(contains_marker(caught.exception, needles=values))
+        return caught.exception
+
+    def test_f4_a_subclass_that_hides_a_forbidden_pair_is_refused_before_the_process_starts(self):
+        for pair in F4_VARIANTS:
+            with self.subTest(name=pair[0]):
+                divergent = _Divergent()
+                divergent.pair = pair
+                self.refused_before_start(self.call_with(divergent), TypeError)
+
+    def test_f4_forged_pairs_of_the_class_itself_are_refused_before_the_process_starts(self):
+        cases = {name: ((name, value),) for name, value in F4_VARIANTS}
+        cases.update({
+            'a reserved name beside the three': (*VALID, ('AWS_EC2_METADATA_DISABLED', 'false')),
+            'a Trivy name beside the three': (*VALID, ('TRIVY_PASSWORD', 'k20-synthetic-password')),
+            'a profile': (('AWS_PROFILE', 'k20-synthetic-profile'),),
+            'PATH': (('PATH', '/k20'),), 'HOME': (('HOME', '/k20'),),
+            'two of the three': VALID[:2],
+            'a repeated name': (*VALID, (SECRET_NAMES[0], 'k20-synthetic-other')),
+            'an empty value': (*VALID[:2], (SECRET_NAMES[2], '')),
+            'a value with NUL': (*VALID[:2], (SECRET_NAMES[2], 'k20\x00x')),
+        })
+        for case, items in cases.items():
+            with self.subTest(case=case):
+                self.refused_before_start(self.call_with(_forged(items)), ValueError)
+        for case, items in {'not a tuple': list(VALID), 'not pairs': (('x',),),
+                            'a name not text': ((1, 'x'),), 'a value not text': (*VALID[:2], (SECRET_NAMES[2], 7))}.items():
+            with self.subTest(case=case):
+                self.refused_before_start(self.call_with(_forged(items)), (TypeError, ValueError))
+        with self.subTest(case='never set'):
+            self.refused_before_start(self.call_with(object.__new__(SecretEnvironment)), TypeError)
+
+    def test_f4_a_subclass_of_the_call_is_refused_before_the_process_starts(self):
+        class Call(ToolCall):
+            pass
+        self.refused_before_start(Call(Tool.TRIVY, ('version',), 5, SecretEnvironment(VALID)), TypeError)
+
+    def test_f4_control_the_three_session_credentials_reach_the_child_and_the_reserved_values_stay(self):
+        done = self.driver.run(self.call_with(SecretEnvironment(VALID)))
+        seen = self.seen(done)
+        self.assertEqual(set(seen['env']) - RUNTIME_ADDED, EXPECTED | set(SECRET_NAMES))
+        self.assertEqual({name: seen['env'][name] for name in SECRET_NAMES}, dict(VALID))
+        self.assertEqual(seen['env']['AWS_EC2_METADATA_DISABLED'], 'true')
+        self.assertEqual(seen['env']['PATH'], DEFAULT_SEARCH_PATH)
+        self.assertEqual(seen['env']['HOME'], seen['env']['DOCKER_CONFIG'])
+        self.assertFalse(any(name.startswith('TRIVY_') for name in seen['env']))
+        # And the run reports only what this driver proves: never E1 with a secret, never E5.
+        self.assertEqual((done.isolated_untouched, done.secret_never_written, done.registry_contact_confined),
+                         (True, False, False))
+
+    def test_f4_control_without_secrets_the_child_gets_only_the_reserved_values(self):
+        done = self.driver.run(self.call_with(SecretEnvironment()))
+        self.assertEqual(set(self.seen(done)['env']) - RUNTIME_ADDED, EXPECTED)
+        self.assertEqual((done.isolated_untouched, done.secret_never_written, done.registry_contact_confined),
+                         (True, True, False))
+
+    def test_f4_the_toolcall_itself_refuses_a_subclass_of_the_secrets(self):
+        divergent = _Divergent()
+        divergent.pair = F4_VARIANTS[1]
+        with self.assertRaises(TypeError):
+            ToolCall(Tool.TRIVY, ('version',), 5, divergent)
+
+
+class NoStartTests(DriverCase):
+    """F3-R2: the real driver declares no proof, so it refuses every call before anything exists."""
+
+    assume_declaration = False
+
+    def refused(self, arguments, secrets):
+        started = self.tool_directory / 'started'
+        control(self.tool_directory, pidfile=str(started), write='config.json', print_secret=True)
+        pairs = tuple(zip(SECRET_NAMES, MARKERS)) if secrets else ()
+        with mock.patch.object(verifier_tools, '_seal', wraps=verifier_tools._seal) as seal, \
+                mock.patch.object(verifier_tools.subprocess, 'run', wraps=verifier_tools.subprocess.run) as spawn:
+            with self.assertRaises(ToolProofUndeclared) as caught:
+                self.driver.run(ToolCall(Tool.TRIVY, tuple(arguments), 5, SecretEnvironment(pairs)))
+        self.assertEqual((seal.call_count, spawn.call_count), (0, 0))  # no directory sealed, no process
+        self.assertFalse(started.exists())
+        self.assertEqual(self.left(), [])
+        self.assertFalse(contains_marker(caught.exception))
+        self.assertIsNone(caught.exception.__context__)
+        return str(caught.exception)
+
+    def test_f3r2_the_real_driver_declares_no_proof(self):
+        self.assertEqual(self.driver.declared_proofs, frozenset())
+        self.assertIs(type(self.driver.declared_proofs), frozenset)
+
+    def test_f3r2_a_run_with_the_secret_never_starts_and_names_both_proofs(self):
+        message = self.refused(('image', '--platform', 'linux/amd64', 'ref'), secrets=True)
+        self.assertIn('registry_contact_confined', message)
+        self.assertIn('secret_never_written', message)
+
+    def test_f3r2_a_run_without_secret_never_starts_either_version_reads_included(self):
+        for arguments in (('version', '--json'), ('version', '--format', 'json', '--cache-dir', '/k20'),
+                          ('image', '--platform', 'linux/amd64', 'ref')):
+            with self.subTest(arguments=arguments):
+                message = self.refused(arguments, secrets=False)
+                self.assertIn('registry_contact_confined', message)
+                self.assertNotIn('secret_never_written', message)
+
+    def test_f3r2_each_proof_is_required_on_its_own(self):
+        # E5 alone declared: a run with the secret still never starts; E1 alone: no run starts.
+        for declared, secrets, starts in ((frozenset({Proof.REGISTRY_CONTACT_CONFINED}), True, False),
+                                          (frozenset({Proof.REGISTRY_CONTACT_CONFINED}), False, True),
+                                          (frozenset({Proof.SECRET_NEVER_WRITTEN}), True, False),
+                                          (frozenset({Proof.SECRET_NEVER_WRITTEN}), False, False),
+                                          (frozenset(Proof), True, True)):
+            with self.subTest(declared=sorted(declared), secrets=secrets), \
+                    mock.patch.object(verifier_tools, '_DECLARED_PROOFS', declared):
+                if starts:
+                    self.assertEqual(self.run_fake(secrets=secrets).exit_code, 0)
+                else:
+                    with self.assertRaises(ToolProofUndeclared):
+                        self.run_fake(secrets=secrets)
+                self.assertEqual(self.left(), [])
+
+    def test_f3r2_the_checks_of_the_call_and_its_pairs_still_come_first(self):
+        # F4 as it was: an invalid set is refused as such, before the missing proofs are named.
+        call = ToolCall(Tool.TRIVY, ('version',), 5)
+        object.__setattr__(call, 'secrets', _forged((('TRIVY_PASSWORD', 'k20-synthetic-password'),)))
+        with self.assertRaises(ValueError):
+            self.driver.run(call)
+        with self.assertRaises(ToolUnavailable):
+            SubprocessVerifierTools(((Tool.TRIVY, self.prefix),)).run(ToolCall(Tool.COSIGN, ('version',), 5))
+
+
+class S2NoFileTests(DriverCase):
+    """S-2 and F3: the directory never receives a secret, not even for an instant."""
+
+    def test_s2_the_isolated_directory_is_empty_for_the_tool_and_removed_afterwards(self):
+        # And the run that wrote nothing is proven untouched (F3).
+        done = self.run_fake()
+        seen = self.seen(done)
+        self.assertIs(done.isolated_untouched, True)
+        self.assertEqual(seen['cwd_entries'], [])
+        self.assertFalse(Path(seen['cwd']).exists())
+        self.assertEqual(self.left(), [])
+
+    def test_s2_a_write_into_the_directory_is_refused_so_nothing_reaches_the_disk(self):
+        for settings in ({'write': 'config.json'}, {'transient': 'transient-config.json'}):
+            with self.subTest(settings=settings):
+                done = self.run_fake(**settings)
+                seen = self.seen(done)
+                self.assertEqual(set(seen['events'].values()), {'refused'})
+                self.assertIs(done.isolated_untouched, True)
+                self.assertEqual(self.left(), [])
+
+    def test_f3_a_tool_that_reopens_the_directory_writes_and_removes_is_detected(self):
+        # The secret is on disk for an instant; mode and modification time are put back.
+        done = self.run_fake(reopen='transient-config.json')
+        seen = self.seen(done)
+        self.assertEqual(seen['events']['reopen'], 'on disk')
+        self.assertTrue(seen['events']['mode_and_mtime_restored'])
+        self.assertIs(done.isolated_untouched, False)
+        self.assertEqual(self.left(), [])
+
+    def test_s2_a_tool_that_writes_its_configuration_is_reported_and_its_file_removed(self):
+        # Since the seal, a tool can write only by reopening the directory: reported, then removed.
+        done = self.run_fake(reopen='config.json', keep=True)
+        self.assertEqual(self.seen(done)['events']['reopen'], 'on disk')
+        self.assertIs(done.isolated_untouched, False)
+        self.assertEqual(self.left(), [])
+
+    def test_f3_a_replaced_directory_is_detected(self):
+        done = self.run_fake(replace_directory=True)
+        self.assertTrue(self.seen(done)['events']['replaced'])
+        self.assertIs(done.isolated_untouched, False)
+        self.assertEqual(self.left(), [])
+
+    def test_f3_a_seal_this_process_can_still_write_through_is_unproven_and_the_tool_never_starts(self):
+        started = self.tool_directory / 'started'
+        with mock.patch.object(verifier_tools.Path, 'chmod', lambda self, mode: None):
+            with self.assertRaises(ToolIsolationUnproven):
+                self.run_fake(pidfile=str(started))
+        self.assertFalse(started.exists())
+        self.assertEqual(self.left(), [])
+
+    def test_f3_a_file_system_clock_that_does_not_move_is_unproven_and_the_tool_never_starts(self):
+        started = self.tool_directory / 'started'
+        with mock.patch.object(verifier_tools, '_CLOCK_ATTEMPTS', 0):
+            with self.assertRaises(ToolIsolationUnproven):
+                self.run_fake(pidfile=str(started))
+        self.assertFalse(started.exists())
+        self.assertEqual(self.left(), [])
+
+    def test_s2_the_adapter_concludes_nothing_when_a_tool_wrote_there(self):
+        # Fake cosign writes into DOCKER_CONFIG while printing its version: the seal refuses it.
+        world = EndToEnd(self.directory.name, assumed_confinement=True)
+        world.control(Tool.COSIGN, version_writes=True)
+        with self.assertRaises(Indeterminate):
+            world.verifier.verify(Environment.DEV, PRODUCER, candidate())
+        self.assertEqual(world.verifier.records()[0].cosign.executed.state, 'NOT_DETERMINED')
+
+
+class S3OutputTests(DriverCase):
+    def test_s3_the_completion_never_shows_the_output_of_a_tool_that_prints_the_secret(self):
+        done = self.run_fake(print_secret=True)
+        self.assertIn(MARKERS[1].encode(), done.stderr)
+        self.assertFalse(contains_marker(repr(done)))
+
+    def test_s3_a_timeout_carries_no_output_and_no_context(self):
+        with self.assertRaises(ToolTimedOut) as caught:
+            self.run_fake(sleep=30, print_secret=True, timeout=1)
+        self.assertFalse(contains_marker(caught.exception))
+        self.assertIsNone(caught.exception.__context__)
+        self.assertIsNone(caught.exception.__cause__)
+
+
+class S4NothingKeptTests(DriverCase):
+    def test_s4_the_driver_keeps_no_secret_after_the_call_even_on_failure(self):
+        self.run_fake()
+        with self.assertRaises(ToolTimedOut):
+            self.run_fake(sleep=30, timeout=1)
+        state = {name: getattr(self.driver, name) for name in type(self.driver).__slots__}
+        self.assertFalse(contains_marker(state))
+
+
+class D6ProcessEndTests(DriverCase):
+    def test_d6_a_tool_that_does_not_end_is_killed_and_waited_for(self):
+        pidfile = self.tool_directory / 'pid'
+        started = time.monotonic()
+        with self.assertRaises(ToolTimedOut):
+            self.run_fake(pidfile=str(pidfile), sleep=60, timeout=1)
+        self.assertLess(time.monotonic() - started, 30)
+        pid = int(pidfile.read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertEqual(self.left(), [])
+
+    def test_d6_exit_codes_and_output_come_back_as_they_are(self):
+        done = self.run_fake(secrets=False, exit=3)
+        self.assertEqual(done.exit_code, 3)
+        self.assertIsInstance(done, ToolCompletion)
+        self.assertEqual(self.seen(done)['argv'][0], 'image')
+
+    def test_d6_missing_or_unconfigured_tools_are_unavailable(self):
+        missing = SubprocessVerifierTools(((Tool.TRIVY, ('/nonexistent/k20/trivy',)),))
+        with self.assertRaises(ToolUnavailable):
+            missing.run(ToolCall(Tool.TRIVY, ('version',), 5))
+        with self.assertRaises(ToolUnavailable):
+            missing.run(ToolCall(Tool.COSIGN, ('version',), 5))
+
+    def test_construction_refuses_relative_or_repeated_tools(self):
+        for tools in (((Tool.TRIVY, ('trivy',)),), ((Tool.TRIVY, ()),), (('trivy', ('/bin/true',)),),
+                      ((Tool.TRIVY, ('/bin/true',)), (Tool.TRIVY, ('/bin/true',)))):
+            with self.subTest(tools=tools), self.assertRaises((TypeError, ValueError)):
+                SubprocessVerifierTools(tools)
+        with self.assertRaises(ValueError):
+            SubprocessVerifierTools(((Tool.TRIVY, ('/bin/true',)),), search_path='')
+
+
+class EndToEndTests(DriverCase):
+    assume_declaration = False  # the first test assumes through the stand-in, the second not at all
+
+    def test_the_verifier_over_real_processes_passes_and_keeps_the_secret_out_of_every_argument(self):
+        # Positive control since the second correction: it passes only with the stand-in for the
+        # missing mechanism of E1 and E5 (AssumedConfinement); the next test is the real driver alone.
+        world = EndToEnd(self.directory.name, assumed_confinement=True)
+        results = world.verifier.verify(Environment.DEV, PRODUCER, candidate())
+        self.assertEqual({result.status for result in results}, {GateStatus.PASSED})
+        calls = world.calls()
+        self.assertEqual(len(calls), 5)  # cosign version, trivy version twice, two platform scans
+        for call in calls:
+            with self.subTest(call=call['argv'][:2]):
+                self.assertFalse(contains_marker(call['argv']))
+                self.assertEqual(call['cwd_entries'], [])
+                self.assertEqual(call['cwd_mode'], SEALED_MODE)
+                self.assertEqual(call['secret_seen'], call['argv'][0] == 'image')
+        self.assertFalse(contains_marker(world.verifier.records()))
+        record = world.verifier.records()[0]
+        self.assertEqual(record.cosign.executed.value, 'v3.1.3')
+        self.assertEqual(record.trivy.executed.value, '0.74.0')
+        self.assertEqual(self.left(), [])
+
+    def test_the_verifier_over_the_real_driver_alone_never_passes(self):
+        # F3-R2: the real driver declares neither E1 nor E5, so no process starts, not even a
+        # version read; the call is Indeterminate with the reason, with or without credentials.
+        for no_credentials in (False, True):
+            with self.subTest(no_credentials=no_credentials):
+                root = Path(self.directory.name) / f'world-{no_credentials}'
+                root.mkdir()
+                world = EndToEnd(root, no_credentials=no_credentials)
+                with self.assertRaises(Indeterminate) as caught:
+                    world.verifier.verify(Environment.DEV, PRODUCER, candidate())
+                self.assertIn('was not run: the transport declares no proof', str(caught.exception))
+                record = world.verifier.records()[0]
+                self.assertEqual(record.results, ())
+                self.assertEqual((record.cosign.executed.state, record.trivy.executed.state),
+                                 ('NOT_DETERMINED', 'NOT_DETERMINED'))
+                self.assertIn('(E5)', record.cosign.executed.reason)
+                self.assertEqual(world.calls(), [])
+                self.assertEqual(self.left(), [])
+
+
+if __name__ == '__main__':
+    unittest.main()

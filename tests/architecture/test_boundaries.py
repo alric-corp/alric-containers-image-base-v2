@@ -47,6 +47,8 @@ DRIVER_MODULES = {
         frozenset({'hashlib', 'os', 'pathlib', 'stat'}), frozenset()),
     'distroless_factory.drivers.clock': (                   # CL-08, system clock
         frozenset({'datetime'}), frozenset()),
+    'distroless_factory.drivers.verifier_tools': (          # CL-14, pinned tool processes (KI-20)
+        frozenset({'pathlib', 'subprocess', 'tempfile'}), frozenset()),
 }
 # Clock reads; time reaches the domain only as a value or through the Clock port.
 CLOCK_READS = frozenset({'now', 'utcnow', 'today'})
