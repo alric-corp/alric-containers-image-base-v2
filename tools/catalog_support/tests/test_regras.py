@@ -161,8 +161,10 @@ class AuthorizedChannelTest(Assertions):
         self.assertEqual(len(result.units[0]['not_counted']), 6)
 
     def test_authorizing_the_repository_makes_it_count(self):
+        # One authorized repository: with both authorized, fix_installable is accepted only empty
+        # (README §5.2), and test_guarda refuses this same document with 'publico' kept.
         document = self.other_only(load())
-        unit(document)['authorized_repositories'].append('outro')
+        unit(document)['authorized_repositories'] = ['outro']
         self.assertValid(check(document))
 
     def test_an_announcement_from_an_unauthorized_repository_does_not_count(self):

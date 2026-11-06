@@ -1,0 +1,131 @@
+{
+  "provenance": {
+    "spike_author": "Claude Code",
+    "spike_test_sha256": "f557eb99aaf33036d62fb92fa24adec8ae46d5572b80d54a43cfe1019e20c9d4",
+    "source_notes_sha256": "208a7fd85e658e97d566b5dc8c8f89f2f4904d5838ef9c16e058a551fcce4581",
+    "captured_on": "2026-11-06",
+    "synthetic_variants": "constructed explicitly by tests from the pinned public bodies; not public captures"
+  },
+  "public": {
+    "python-3.13": {
+      "provenance": "captured public bytes by Claude Code spike; copied by AST literal extraction, never imported or fetched",
+      "capture": {
+        "unit": "python3-13",
+        "format": "endoflife_v1",
+        "requested_url": "https://endoflife.date/api/v1/products/python/releases/3.13/",
+        "final_url": "https://endoflife.date/api/v1/products/python/releases/3.13/",
+        "read_at": "2026-11-06T05:35:24Z",
+        "http_status": 200,
+        "body_base64": "eyJzY2hlbWFfdmVyc2lvbiI6IjEuMi4xIiwiZ2VuZXJhdGVkX2F0IjoiMjAyNi0xMS0wNlQwMToyMjoyNyswMDowMCIsInJlc3VsdCI6eyJuYW1lIjoiMy4xMyIsImNvZGVuYW1lIjpudWxsLCJsYWJlbCI6IjMuMTMiLCJyZWxlYXNlRGF0ZSI6IjIwMjQtMTAtMDciLCJpc0x0cyI6ZmFsc2UsImx0c0Zyb20iOm51bGwsImlzRW9hcyI6dHJ1ZSwiZW9hc0Zyb20iOiIyMDI2LTEwLTAxIiwiaXNFb2wiOmZhbHNlLCJlb2xGcm9tIjoiMjAyOS0xMC0zMSIsImlzTWFpbnRhaW5lZCI6dHJ1ZSwibGF0ZXN0Ijp7Im5hbWUiOiIzLjEzLjE4IiwiZGF0ZSI6IjIwMjYtMTAtMjUiLCJsaW5rIjoiaHR0cHM6Ly93d3cucHl0aG9uLm9yZy9kb3dubG9hZHMvcmVsZWFzZS9weXRob24tMzEzMTgvIn0sImN1c3RvbSI6eyJwZXAiOiJQRVAtMDcxOSJ9fX0K",
+        "body_sha256": "2c68df8f7ca68ca519352d52e845ac0055e1fb931336c7de2209530079cfcd0a",
+        "transport_error": null,
+        "official_assertion": null
+      }
+    },
+    "python-3.14": {
+      "provenance": "captured public bytes by Claude Code spike; copied by AST literal extraction, never imported or fetched",
+      "capture": {
+        "unit": "python3-14",
+        "format": "endoflife_v1",
+        "requested_url": "https://endoflife.date/api/v1/products/python/releases/3.14/",
+        "final_url": "https://endoflife.date/api/v1/products/python/releases/3.14/",
+        "read_at": "2026-11-06T05:39:57Z",
+        "http_status": 200,
+        "body_base64": "eyJzY2hlbWFfdmVyc2lvbiI6IjEuMi4xIiwiZ2VuZXJhdGVkX2F0IjoiMjAyNi0xMS0wNlQwMToyMjoyNyswMDowMCIsInJlc3VsdCI6eyJuYW1lIjoiMy4xNCIsImNvZGVuYW1lIjpudWxsLCJsYWJlbCI6IjMuMTQiLCJyZWxlYXNlRGF0ZSI6IjIwMjUtMTAtMDciLCJpc0x0cyI6ZmFsc2UsImx0c0Zyb20iOm51bGwsImlzRW9hcyI6ZmFsc2UsImVvYXNGcm9tIjoiMjAyNy0xMC0wMSIsImlzRW9sIjpmYWxzZSwiZW9sRnJvbSI6IjIwMzAtMTAtMzEiLCJpc01haW50YWluZWQiOnRydWUsImxhdGVzdCI6eyJuYW1lIjoiMy4xNC4xMCIsImRhdGUiOiIyMDI2LTEwLTI1IiwibGluayI6Imh0dHBzOi8vd3d3LnB5dGhvbi5vcmcvZG93bmxvYWRzL3JlbGVhc2UvcHl0aG9uLTMxNDEwLyJ9LCJjdXN0b20iOnsicGVwIjoiUEVQLTA3NDUifX19Cg==",
+        "body_sha256": "b0d92d7657048045a05b11830a6ad54665da0fbe9e293b9437321c93821bbb57",
+        "transport_error": null,
+        "official_assertion": null
+      }
+    },
+    "go-1.25": {
+      "provenance": "captured public bytes by Claude Code spike; copied by AST literal extraction, never imported or fetched",
+      "capture": {
+        "unit": "go1-25",
+        "format": "endoflife_v1",
+        "requested_url": "https://endoflife.date/api/v1/products/go/releases/1.25/",
+        "final_url": "https://endoflife.date/api/v1/products/go/releases/1.25/",
+        "read_at": "2026-11-06T05:39:57Z",
+        "http_status": 200,
+        "body_base64": "eyJzY2hlbWFfdmVyc2lvbiI6IjEuMi4xIiwiZ2VuZXJhdGVkX2F0IjoiMjAyNi0xMS0wNlQwMToyMjoyNyswMDowMCIsInJlc3VsdCI6eyJuYW1lIjoiMS4yNSIsImNvZGVuYW1lIjpudWxsLCJsYWJlbCI6IjEuMjUiLCJyZWxlYXNlRGF0ZSI6IjIwMjUtMDgtMTIiLCJpc0x0cyI6ZmFsc2UsImx0c0Zyb20iOm51bGwsImlzRW9sIjp0cnVlLCJlb2xGcm9tIjoiMjAyNi0wOC0xOSIsImlzTWFpbnRhaW5lZCI6ZmFsc2UsImxhdGVzdCI6eyJuYW1lIjoiMS4yNS4xNCIsImRhdGUiOiIyMDI2LTA4LTE5IiwibGluayI6Imh0dHBzOi8vZ28uZGV2L2RvYy9kZXZlbC9yZWxlYXNlI2dvMS4yNS5taW5vciJ9LCJjdXN0b20iOm51bGx9fQo=",
+        "body_sha256": "7300568266db5bceed8cde43366cb1c35b013e42f0f5cacf14298f5a8df33b01",
+        "transport_error": null,
+        "official_assertion": null
+      }
+    },
+    "go-1.26": {
+      "provenance": "captured public bytes by Claude Code spike; copied by AST literal extraction, never imported or fetched",
+      "capture": {
+        "unit": "go1-26",
+        "format": "endoflife_v1",
+        "requested_url": "https://endoflife.date/api/v1/products/go/releases/1.26/",
+        "final_url": "https://endoflife.date/api/v1/products/go/releases/1.26/",
+        "read_at": "2026-11-06T05:39:58Z",
+        "http_status": 200,
+        "body_base64": "eyJzY2hlbWFfdmVyc2lvbiI6IjEuMi4xIiwiZ2VuZXJhdGVkX2F0IjoiMjAyNi0xMS0wNlQwMToyMjoyNyswMDowMCIsInJlc3VsdCI6eyJuYW1lIjoiMS4yNiIsImNvZGVuYW1lIjpudWxsLCJsYWJlbCI6IjEuMjYiLCJyZWxlYXNlRGF0ZSI6IjIwMjYtMDItMTAiLCJpc0x0cyI6ZmFsc2UsImx0c0Zyb20iOm51bGwsImlzRW9sIjpmYWxzZSwiZW9sRnJvbSI6bnVsbCwiaXNNYWludGFpbmVkIjp0cnVlLCJsYXRlc3QiOnsibmFtZSI6IjEuMjYuMTAiLCJkYXRlIjoiMjAyNi0xMC0xOSIsImxpbmsiOiJodHRwczovL2dvLmRldi9kb2MvZ28xLjI2In0sImN1c3RvbSI6bnVsbH19Cg==",
+        "body_sha256": "b2e1fc4578f94b80d6454076435d7752e4155ee69514405adad4dcc671205793",
+        "transport_error": null,
+        "official_assertion": null
+      }
+    },
+    "nodejs-22": {
+      "provenance": "captured public bytes by Claude Code spike; copied by AST literal extraction, never imported or fetched",
+      "capture": {
+        "unit": "nodejs22",
+        "format": "endoflife_v1",
+        "requested_url": "https://endoflife.date/api/v1/products/nodejs/releases/22/",
+        "final_url": "https://endoflife.date/api/v1/products/nodejs/releases/22/",
+        "read_at": "2026-11-06T05:39:58Z",
+        "http_status": 200,
+        "body_base64": "eyJzY2hlbWFfdmVyc2lvbiI6IjEuMi4xIiwiZ2VuZXJhdGVkX2F0IjoiMjAyNi0xMS0wNlQwMToyMjoyNyswMDowMCIsInJlc3VsdCI6eyJuYW1lIjoiMjIiLCJjb2RlbmFtZSI6bnVsbCwibGFiZWwiOiIyMiAoTFRTKSIsInJlbGVhc2VEYXRlIjoiMjAyNC0wNC0yNCIsImlzTHRzIjp0cnVlLCJsdHNGcm9tIjoiMjAyNC0xMC0yOSIsImlzRW9hcyI6dHJ1ZSwiZW9hc0Zyb20iOiIyMDI1LTEwLTIxIiwiaXNFb2wiOmZhbHNlLCJlb2xGcm9tIjoiMjAyNy0wNC0zMCIsImlzRW9lcyI6ZmFsc2UsImVvZXNGcm9tIjpudWxsLCJpc01haW50YWluZWQiOnRydWUsImxhdGVzdCI6eyJuYW1lIjoiMjIuMjMuNCIsImRhdGUiOiIyMDI2LTEwLTIxIiwibGluayI6Imh0dHBzOi8vZ2l0aHViLmNvbS9ub2RlanMvbm9kZS9ibG9iL21haW4vZG9jL2NoYW5nZWxvZ3MvQ0hBTkdFTE9HX1YyMi5tZCMyMi4yMy40In0sImN1c3RvbSI6bnVsbH19Cg==",
+        "body_sha256": "8c3e6dce786a362485614bb11406271e947ac7d8172300449f1b48fa410d477a",
+        "transport_error": null,
+        "official_assertion": null
+      }
+    },
+    "nodejs-24": {
+      "provenance": "captured public bytes by Claude Code spike; copied by AST literal extraction, never imported or fetched",
+      "capture": {
+        "unit": "nodejs24",
+        "format": "endoflife_v1",
+        "requested_url": "https://endoflife.date/api/v1/products/nodejs/releases/24/",
+        "final_url": "https://endoflife.date/api/v1/products/nodejs/releases/24/",
+        "read_at": "2026-11-06T05:39:58Z",
+        "http_status": 200,
+        "body_base64": "eyJzY2hlbWFfdmVyc2lvbiI6IjEuMi4xIiwiZ2VuZXJhdGVkX2F0IjoiMjAyNi0xMS0wNlQwMToyMjoyNyswMDowMCIsInJlc3VsdCI6eyJuYW1lIjoiMjQiLCJjb2RlbmFtZSI6bnVsbCwibGFiZWwiOiIyNCAoTFRTKSIsInJlbGVhc2VEYXRlIjoiMjAyNS0wNS0wNiIsImlzTHRzIjp0cnVlLCJsdHNGcm9tIjoiMjAyNS0xMC0yOCIsImlzRW9hcyI6dHJ1ZSwiZW9hc0Zyb20iOiIyMDI2LTEwLTIwIiwiaXNFb2wiOmZhbHNlLCJlb2xGcm9tIjoiMjAyOC0wNC0zMCIsImlzRW9lcyI6bnVsbCwiZW9lc0Zyb20iOm51bGwsImlzTWFpbnRhaW5lZCI6dHJ1ZSwibGF0ZXN0Ijp7Im5hbWUiOiIyNC4yMi4yIiwiZGF0ZSI6IjIwMjYtMTAtMjgiLCJsaW5rIjoiaHR0cHM6Ly9naXRodWIuY29tL25vZGVqcy9ub2RlL2Jsb2IvbWFpbi9kb2MvY2hhbmdlbG9ncy9DSEFOR0VMT0dfVjI0Lm1kIzI0LjIyLjIifSwiY3VzdG9tIjpudWxsfX0K",
+        "body_sha256": "d84c59ba637d7fe6142f583a4182a17579f7e926dc04e21c5bd9b54b93018018",
+        "transport_error": null,
+        "official_assertion": null
+      }
+    },
+    "dotnet-10": {
+      "provenance": "captured public bytes by Claude Code spike; copied by AST literal extraction, never imported or fetched",
+      "capture": {
+        "unit": "dotnet10",
+        "format": "endoflife_v1",
+        "requested_url": "https://endoflife.date/api/v1/products/dotnet/releases/10/",
+        "final_url": "https://endoflife.date/api/v1/products/dotnet/releases/10/",
+        "read_at": "2026-11-06T05:39:58Z",
+        "http_status": 200,
+        "body_base64": "eyJzY2hlbWFfdmVyc2lvbiI6IjEuMi4xIiwiZ2VuZXJhdGVkX2F0IjoiMjAyNi0xMS0wNlQwMToyMjoyNyswMDowMCIsInJlc3VsdCI6eyJuYW1lIjoiMTAiLCJjb2RlbmFtZSI6bnVsbCwibGFiZWwiOiIxMCAoTFRTKSIsInJlbGVhc2VEYXRlIjoiMjAyNS0xMS0xMSIsImlzTHRzIjp0cnVlLCJsdHNGcm9tIjpudWxsLCJpc0VvbCI6ZmFsc2UsImVvbEZyb20iOiIyMDI4LTExLTE0IiwiaXNNYWludGFpbmVkIjp0cnVlLCJsYXRlc3QiOnsibmFtZSI6IjEwLjAuMTMiLCJkYXRlIjoiMjAyNi0xMC0xMyIsImxpbmsiOiJodHRwczovL2dpdGh1Yi5jb20vZG90bmV0L2NvcmUvYmxvYi9tYWluL3JlbGVhc2Utbm90ZXMvMTAuMC8xMC4wLjEzLzEwLjAuMTMubWQifSwiY3VzdG9tIjpudWxsfX0K",
+        "body_sha256": "805f8c6dd7c23ff854b9991d2d8a624c51641aca87fe38d557a9355a5b0f8a07",
+        "transport_error": null,
+        "official_assertion": null
+      }
+    },
+    "ausente": {
+      "provenance": "captured public bytes by Claude Code spike; copied by AST literal extraction, never imported or fetched",
+      "capture": {
+        "unit": "python3-13",
+        "format": "endoflife_v1",
+        "requested_url": "https://endoflife.date/api/v1/products/produto-que-nao-existe-spike/",
+        "final_url": "https://endoflife.date/api/v1/products/produto-que-nao-existe-spike/",
+        "read_at": "2026-11-06T05:35:24Z",
+        "http_status": 404,
+        "body_base64": "PCFET0NUWVBFIGh0bWw+CjxodG1sIGxhbmc9ImVuIj4KPGhlYWQ+CiAgPG1ldGEgY2hhcnNldD0iVVRGLTgiPgogIDx0aXRsZT5QYWdlIG5vdCBGb3VuZCB8IGVuZG9mbGlmZS5kYXRlPC90aXRsZT4KICA8c3R5bGU+CiAgICBib2R5IHsKICAgICAgYmFja2dyb3VuZDogIzIyMjsKICAgICAgY29sb3I6ICNmZmY7CiAgICAgIGZvbnQtZmFtaWx5OiAnU2Vnb2UgVUknLCBBcmlhbCwgc2Fucy1zZXJpZjsKICAgICAgdGV4dC1hbGlnbjogY2VudGVyOwogICAgICBwYWRkaW5nOiA1ZW0gMWVtOwogICAgfQogICAgaDEgewogICAgICBmb250LXNpemU6IDVlbTsKICAgICAgbWFyZ2luLWJvdHRvbTogMC4yZW07CiAgICB9CiAgICAuZW1vamkgewogICAgICBmb250LXNpemU6IDVlbTsKICAgICAgbWFyZ2luLWJvdHRvbTogMC4yZW07CiAgICB9CiAgICBwIHsKICAgICAgZm9udC1zaXplOiAxLjVlbTsKICAgICAgbWFyZ2luLWJvdHRvbTogMmVtOwogICAgfQogICAgYSB7CiAgICAgIGNvbG9yOiByZ2IoMTA4LCA3NywgMjM2KTsKICAgICAgdGV4dC1kZWNvcmF0aW9uOiB1bmRlcmxpbmU7CiAgICAgIGZvbnQtd2VpZ2h0OiBib2xkOwogICAgfQogIDwvc3R5bGU+CjwvaGVhZD4KPGJvZHk+CiAgPGRpdiBjbGFzcz0iZW1vamkiPvCfkoA8L2Rpdj4KICA8aDE+NDA0PC9oMT4KICA8cD5UaGlzIHBhZ2UgaGFzIG9mZmljaWFsbHkgcmVhY2hlZCBpdHMgZW5kIG9mIGxpZmUuPC9wPgogIDxhIGhyZWY9Ii8iPkdvIHRvIGhvbWVwYWdlPC9hPgo8L2JvZHk+CjwvaHRtbD4K",
+        "body_sha256": "f54479fc6ddaf1ffe0411c2b790987fe4fa3149f75f95316dc1402a6e86395cb",
+        "transport_error": null,
+        "official_assertion": null
+      }
+    }
+  }
+}
