@@ -356,21 +356,40 @@ Na implementação da fase 1, os ganchos são os do `RealBackend`: `BatchDeleteI
 por digest e `DeleteRepository` com `force=False`, e a releitura por
 `DescribeImages`/`DescribeRepositories`, repetida na janela de 0, 2, 5 e 10 s até a
 ausência. **Propriedade (F1).** Só é registrado, e portanto só é apagado, o repositório
-cuja `CreateRepository` desta execução teve **resposta de sucesso**. Mecanismo: a
+cuja `CreateRepository` desta execução teve **resposta de sucesso validada**. Antes
+da tradução para os nomes do catálogo, a fase 1 exige HTTP 200, nenhuma repetição
+e um objeto `repository` com o `repositoryName` solicitado. Quando a resposta
+contém `registryId`, `repositoryArn` ou `repositoryUri`, cada identidade deve
+corresponder à conta, região e nome vinculados. Esses campos adicionais são
+opcionais na API: sua ausência não comprova a conta ou região; o vínculo também
+depende do `registryId` enviado, do cliente regional conferido e da identidade
+verificada antes do ECR. HTML, JSON vazio ou nome divergente não confirmam criação.
+Mecanismo: a
 referência da API diz que a resposta traz "o repositório que foi criado" e que um nome
 existente é recusado com `RepositoryAlreadyExistsException`; o cliente não repete a
 chamada (`total_max_attempts == 1`, `RetryAttempts` conferido), então um sucesso é
 uma criação desta chamada. O token da execução no nome **não** prova autoria. O que
 isso não cobre: outro escritor que crie o mesmo nome depois da resposta e antes da
 exclusão (o token no nome só torna isso improvável) e o conteúdo do repositório
-(quem protege é o `force=False`). Uma criação **sem resposta** (timeout de leitura,
+(quem protege é o `force=False`). Uma criação **sem confirmação utilizável**
+(resposta insuficiente, erro conhecido de decodificação/parsing, timeout de leitura,
 conexão fechada, 5xx) não prova nada: nenhum `DeleteRepository` é enviado para o
 nome, o cenário é `INCONCLUSIVE` e os seguintes não começam. Se a requisição pode ter
-chegado ao serviço (tudo o que não é `ConnectTimeoutError` nem
-`EndpointConnectionError`, que o botocore levanta antes de enviar qualquer byte), o
+chegado ao serviço, o
 nome vai ao relatório, pelo apelido do cenário, como **possível sobra**, a limpeza
 fica incompleta e a saída é 3: o operador confere e remove à mão, com a autorização
-dele. O relatório separa o que a execução criou e confirmou ausente (`created`,
+dele. `UnicodeDecodeError` e `ResponseParserError` na chamada ao SDK são tratados
+como resposta inutilizável, com `INCONCLUSIVE`; a mensagem ou o corpo recusado não
+é copiado para a evidência. `ConnectTimeoutError` e `EndpointConnectionError` do
+transporte fixado falham ao estabelecer conexão e não inventam possível sobra.
+Validação de parâmetros e ausência de credenciais para assinar, comprovadamente
+anteriores ao envio, continuam erros do harness sem possível efeito. Outras
+exceções de programação não são convertidas em observação remota: propagam e
+continuam `HARNESS_ERROR`. Se interromperem uma tentativa de criação sem
+confirmação nem prova de recusa antes do envio, também impedem continuar e deixam
+limpeza incompleta/saída 3; a classe do cenário permanece erro do harness.
+Uma releitura de existência nunca recupera a autoria do nome incerto.
+O relatório separa o que a execução criou e confirmou ausente (`created`,
 `created_confirmed_absent`) do que pode ter sobrado (`possible_leftovers`). Uma imagem
 é registrada antes do `PutImage`, porque uma resposta perdida pode tê-la gravado, mas
 só num repositório que a execução criou. Se um nome de teste já existir, a criação

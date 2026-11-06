@@ -99,7 +99,9 @@ class StubbedLedgerTests(support.OfflineCase):
         stub.activate()
         self.addCleanup(stub.deactivate)
         real = self.backend(ecr)
-        stub.add_response("create_repository", {"repository": {}, "ResponseMetadata": dict(support.OK)})
+        stub.add_response("create_repository", {"repository": {"repositoryName": NAME,
+                                                               "registryId": support.ACCOUNT},
+                                                "ResponseMetadata": dict(support.OK)})
         real.create_repository(*CATALOG, "REPO")
         stub.add_client_error("describe_repositories", "RepositoryNotFoundException", "x", 400,
                               response_meta={"RetryAttempts": 0})

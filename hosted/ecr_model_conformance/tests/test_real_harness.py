@@ -132,6 +132,31 @@ class CatalogOverTheModelTests(Sweep):
 class VerdictTests(Sweep):
     """The verdict of a real run, by exit status: the addendum's runs one by one."""
 
+    def test_a_program_error_during_creation_is_visible_and_cannot_claim_cleanup(self):
+        ecr = support.ModelEcrClient()
+        original = ecr.create_repository
+        created = []
+
+        def broken(**params):
+            original(**params)
+            created.append(params["repositoryName"])
+            raise RuntimeError("synthetic program defect after the request")
+        ecr.create_repository = broken
+        code, report, _ = self.sweep(ecr)
+        self.assertEqual(len(created), 1)
+        self.assertIn(created[0], ecr._registry()._repositories)
+        self.assertFalse(any(op in ("delete_repository", "batch_delete_image") for op, _ in ecr.calls))
+        index = next(i for i, row in enumerate(report["scenarios"]) if "cleanup" in row)
+        first = report["scenarios"][index]
+        self.assertEqual(first["class"], harness.HARNESS_ERROR)
+        self.assertIn("RuntimeError", first["reason"])
+        self.assertEqual({row["class"] for row in report["scenarios"][index + 1:]}, {harness.NOT_STARTED})
+        self.assertFalse(first["cleanup"]["complete"])
+        self.assertEqual(first["cleanup"]["created"], [])
+        self.assertEqual(len(report["possible_leftovers"]), 1)
+        self.assertTrue(report["cleanup_failed"])
+        self.assertEqual(code, harness.EXIT_CLEANUP)
+
     def failing_on(self, operation, error_factory):
         ecr = support.ModelEcrClient()
         original = getattr(ecr, operation)

@@ -50,7 +50,11 @@ Cleanup (F5, ROTEIRO §7.3): the backend owns a ``controls.TeardownLedger`` whos
 ``DescribeImages``/``DescribeRepositories``.
 
 **Ownership** (F1): a repository is recorded, and so ever deleted, only when this run's
-``CreateRepository`` was *answered with success*. The API reference says the answer carries the
+``CreateRepository`` was *answered with a validated success*. The response must contain a repository
+object with the requested name. Any returned registry ID, ARN or URI must match the bound request and
+client region, before mapping the answer back to the catalog. Those identity fields are optional in
+the API: their absence is not proof of an account or region; that binding also relies on the explicit
+registryId, the checked regional client and the caller check. The API reference says the answer carries the
 repository that was created and refuses an existing name, and the client never repeats a call, so a
 success is a create by this call. The token in the name is not proof. This does not cover another writer
 that creates the same name after the answer and before the delete (the run token only makes that
@@ -264,7 +268,7 @@ class NotExecutable(RuntimeError):
 
 
 class Inconclusive(RuntimeError):
-    """The request had no usable answer: connection error, timeout. Never a LostResponse.
+    """The request had no usable answer: connection, parsing or confirmation failure. Never a LostResponse.
 
     ``may_have_reached`` is False only for a failure botocore raises while the connection is being
     established (ConnectTimeoutError, EndpointConnectionError): no byte of the request was sent. Any other
@@ -571,9 +575,10 @@ class RealBackend(ConformanceBackend):
     # -- the one way a request leaves --------------------------------------------------------------
 
     def _call(self, operation: str, params: dict, *, cleanup: bool = False) -> ECROutcome:
-        from botocore.exceptions import (BotoCoreError, ClientError, ConnectionError as BotoConnectionError,
+        from botocore.exceptions import (ClientError, ConnectionError as BotoConnectionError,
                                          ConnectTimeoutError, EndpointConnectionError, HTTPClientError,
-                                         ParamValidationError)
+                                         NoCredentialsError, ParamValidationError, PartialCredentialsError)
+        from botocore.parsers import ResponseParserError
         if operation not in OPERATION_ACTIONS:
             raise self._fault("an operation outside the phase-1 matrix")
         if self.stopped and not cleanup:
@@ -598,17 +603,50 @@ class RealBackend(ConformanceBackend):
             raise Inconclusive(f"{operation}: {type(error).__name__}",
                                may_have_reached=not isinstance(error, (ConnectTimeoutError, EndpointConnectionError))
                                ) from None
-        except ParamValidationError:
-            record.update(ended=self._clock(), outcome="not sent", code="ParamValidationError")
-            raise self._fault(f"{name} was refused by client-side validation") from None
-        except BotoCoreError as error:
+        except (UnicodeDecodeError, ResponseParserError) as error:
+            # Only identified response-decoding errors at the SDK boundary. Do not catch ValueError,
+            # TypeError or arbitrary program failures and relabel them as a remote observation.
+            record.update(ended=self._clock(), outcome="unusable answer", code=type(error).__name__)
+            self._event("inconclusive", f"{name} could not decode its answer: {type(error).__name__}")
+            raise Inconclusive(f"{operation}: {type(error).__name__}") from None
+        except (ParamValidationError, NoCredentialsError, PartialCredentialsError) as error:
             record.update(ended=self._clock(), outcome="not sent", code=type(error).__name__)
-            raise self._fault(f"{name} failed in botocore: {type(error).__name__}") from None
+            raise self._fault(f"{name} was refused before sending: {type(error).__name__}") from None
+        if operation == "create_repository":
+            if isinstance(answer, dict) and isinstance(answer.get("ResponseMetadata"), dict):
+                self._check_retries(answer, record)  # Preserve a retry violation as a harness error.
+            if not self._creation_confirmed(answer, params):
+                record.update(ended=self._clock(), outcome="unusable answer", code="UnconfirmedCreation")
+                self._event("inconclusive", "CreateRepository returned no matching creation confirmation")
+                raise Inconclusive("CreateRepository returned no matching creation confirmation")
         record.update(ended=self._clock(), outcome="Returned", status=answer.get("ResponseMetadata", {})
                       .get("HTTPStatusCode"))
-        self._check_retries(answer, record)
+        if operation != "create_repository":
+            self._check_retries(answer, record)
         answer = {key: value for key, value in answer.items() if key != "ResponseMetadata"}
         return Returned(self._back(answer))
+
+    def _creation_confirmed(self, answer: Any, params: dict) -> bool:
+        """Validate identity before alias translation, without using a read to recover ownership.
+
+        The API marks the Repository members optional. A matching name is the minimum confirmation
+        this harness requires; any additional identity the service supplies must agree. The region
+        otherwise comes from the checked client, not from an invented region field in the response.
+        """
+        if not isinstance(answer, dict):
+            return False
+        metadata, repository = answer.get("ResponseMetadata"), answer.get("repository")
+        if not isinstance(metadata, dict) or type(metadata.get("HTTPStatusCode")) is not int \
+                or metadata["HTTPStatusCode"] != 200 or type(metadata.get("RetryAttempts")) is not int \
+                or metadata["RetryAttempts"] != 0:
+            return False
+        if not isinstance(repository, dict) or repository.get("repositoryName") != params["repositoryName"]:
+            return False
+        name, account, region = params["repositoryName"], params["registryId"], self.config.region
+        identities = {"registryId": account,
+                      "repositoryArn": f"arn:aws:ecr:{region}:{account}:repository/{name}",
+                      "repositoryUri": f"{account}.dkr.ecr.{region}.amazonaws.com/{name}"}
+        return all(key not in repository or repository[key] == expected for key, expected in identities.items())
 
     def _check_retries(self, answer: dict, record: dict) -> None:
         attempts = answer.get("ResponseMetadata", {}).get("RetryAttempts")
@@ -684,12 +722,22 @@ class RealBackend(ConformanceBackend):
         if exclusion_filters:
             bound["imageTagMutabilityExclusionFilters"] = [
                 {"filterType": "WILDCARD", "filter": item} for item in exclusion_filters]
+        answered, call_count = False, len(self.calls)
         try:
             outcome = self._call("create_repository", bound)
+            answered = True
         except Inconclusive as error:
             # No answer proves nothing about who created the name: never recorded, never deleted (F1).
             self._unconfirmed(real, "CreateRepository had no answer", error.may_have_reached)
             raise
+        finally:
+            # Preserve unexpected exceptions as program/harness errors. Still do not report cleanup
+            # complete when the attempted creation has no confirmation or proven pre-send refusal.
+            if not answered and not self.stopped and len(self.calls) > call_count \
+                    and self.calls[-1].get("outcome") != "not sent":
+                self.calls[-1].setdefault("ended", self._clock())
+                self.calls[-1].setdefault("outcome", "no confirmation")
+                self._unconfirmed(real, "CreateRepository failed before confirmation", True)
         if isinstance(outcome, Returned):
             # The success answer is the proof that this call created the repository (see the docstring).
             self._created.add(real)

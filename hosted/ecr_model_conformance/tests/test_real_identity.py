@@ -72,7 +72,7 @@ class VerifyIdentityTests(support.OfflineCase):
 
 
 class RealMainIdentityTests(support.OfflineCase):
-    def run_main(self, identity_answer):
+    def run_main(self, identity_answer, *, existing_repository=False):
         ecr, sts = self.clients()
         ecr_stub, sts_stub = Stubber(ecr), Stubber(sts)
         ecr_stub.activate()
@@ -86,9 +86,14 @@ class RealMainIdentityTests(support.OfflineCase):
         self.addCleanup(ecr_stub.deactivate)
         self.addCleanup(sts_stub.deactivate)
         sts_stub.add_response("get_caller_identity", identity_answer, {})
+        if existing_repository:
+            ecr_stub.add_client_error("create_repository", "RepositoryAlreadyExistsException", "synthetic collision", 400,
+                                      response_meta={"RetryAttempts": 0})
         out = tempfile.mkdtemp() + "/report"
         code = harness.main(support.real_args(**{"--report-dir": out}), session_factory=lambda profile: self.session(),
                             clients_factory=lambda session, cfg: (Counted(), sts), sleep=lambda seconds: None)
+        ecr_stub.assert_no_pending_responses()
+        sts_stub.assert_no_pending_responses()
         with open(out + "/report.json", encoding="utf-8") as handle:
             report = json.load(handle)
         return code, report, sent
@@ -102,9 +107,9 @@ class RealMainIdentityTests(support.OfflineCase):
         self.assertEqual(report["iam_actions_used"], [rb.IDENTITY_ACTION])
 
     def test_the_configured_identity_is_recorded_as_verified(self):
-        # The catalog then runs; with nothing queued on the ECR stub every request fails in the stub,
-        # which is a harness error, never a conformance.
-        code, report, sent = self.run_main(caller())
+        # After verified identity, an explicit creation collision stops the run (exit 4), without
+        # relying on an unqueued Stubber call to stand for a service or pre-send failure.
+        code, report, sent = self.run_main(caller(), existing_repository=True)
         self.assertEqual(report["binding"]["identity"], "verified: the configured account and role session")
         self.assertEqual(code, harness.EXIT_HARNESS)
         self.assertNotIn("CONFORMS", report["counts"])

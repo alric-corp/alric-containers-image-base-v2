@@ -162,9 +162,13 @@ class ReadTests(StubbedCase):
         self.assertEqual([e.kind for e in self.real.events], ["harness_error"])
 
     def test_client_side_validation_is_a_harness_error_and_nothing_is_sent(self):
-        with self.assertRaises(rb.HarnessFault):
-            self.real.describe_images(CATALOG_ACCOUNT, CATALOG_REGION, repositoryName="REPO", maxResults=0)
+        self.stub.deactivate()  # Let the actual serializer validate, without a missing Stubber response.
+        with mock.patch.object(self.ecr._endpoint, "_send") as send:
+            with self.assertRaises(rb.HarnessFault):
+                self.real.describe_images(CATALOG_ACCOUNT, CATALOG_REGION, repositoryName="REPO", maxResults=0)
+            send.assert_not_called()
         self.assertEqual(self.real.calls[0]["outcome"], "not sent")
+        self.assertEqual(self.real.calls[0]["code"], "ParamValidationError")
 
 
 class NotExecutableTests(StubbedCase):
