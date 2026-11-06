@@ -271,8 +271,10 @@ Os controles que ele reutilizava são classificados separadamente. Diretriz do o
 
 Este inventário foi escrito contra o `develop` da V1 em `8f21ca4` (ver cabeçalho). O
 levantamento de 2026-10-31, que leu a V1 em `87e59b4` (PR #152, posterior a `8f21ca4`),
-produziu três resumos de inventário e registrou, em cada um, as capabilities da V1 que
-este documento ainda não cobre. A contagem por resumo é:
+produziu três resumos e registrou entradas de lacunas, divergências documentais e
+limites de observação ainda ausentes ou incompletos neste documento. São 47 entradas
+de origem, com sobreposições; a contagem não representa 47 capacidades distintas nem
+47 implementações novas. A contagem por resumo é:
 
 | Resumo | Áreas | Lacunas de cobertura | SHA-256 do resumo |
 | --- | --- | ---: | --- |
@@ -280,17 +282,78 @@ este documento ainda não cobre. A contagem por resumo é:
 | Grupo B — vulnerabilidades, lifecycle, operação | 4, 5, 9 | 16 | `3fc41fc56168b440f26a1893d2e9d467866a9da99f33d2ea7e22432b71d9440d` |
 | Grupo C — infra, CI/CD, testes, consumidores, multiagente, SBOM analytics | 6, 7, 8, 10, 11 | 14 | `1ca08d2c901ee0a2246dd1403a26bf927049d30ef630863bf446e51b779d54de` |
 
-As lacunas detalhadas estão nos resumos (seção "Lacunas de cobertura" de cada um) e nos
-JSON companheiros do levantamento. Em resumo, elas incluem: a diferença trazida pelo
-PR #152 (remoção do portal Docusaurus; o doc ainda o lista); a cadeia de bootstrap de CAs;
-pins e governança de atualização (apko/melange/skopeo e demais ações); a semântica do gate
-de vulnerabilidades (Trivy fixed-only, sem VEX/allowlist) e do relatório informativo de CVEs
-sem correção; o estado real de `promote-hom.json` (`enabled: true`) contra docs que ainda
-dizem `false`; a estrutura de testes e as contagens; os gates de infra fora do CI
-obrigatório; e as decisões do owner de 2026-10-02 ainda não implementadas.
+### Origens e alcance desta incorporação
 
-Esta nota apenas **registra a existência** dessas lacunas como insumo. Ela não reclassifica
-nenhuma linha das tabelas acima (as colunas **Proposta** e **Decisão** ficam como estão),
-não cria nova proposta e não converte nenhuma lacuna em decisão: a classificação P/C/A/D de
-cada item, quando couber, é trabalho próprio, com o registro do owner. O levantamento é
-referência de pesquisa; nenhuma implementação da V1 é adotada pela V2 por conta desta nota.
+As sínteses abaixo incorporam o conteúdo das entradas usando a matriz congelada da
+revisão da IN-12, parte 1: `inventory-review/gap-matrix.json`, SHA-256
+`bf43dd6a7508493ca8aae6c425429d2fc49e2446bbcc1c7b5efbae136cf30656`, identificada no
+[parecer #22/6649031810](https://github.com/alric-corp/alric-containers-image-base-v2/issues/22#issuecomment-6649031810)
+e no [pedido corretivo #22/6677933714](https://github.com/alric-corp/alric-containers-image-base-v2/issues/22#issuecomment-6677933714).
+Essa fonte é derivada dos JSON originais, com conteúdo, linha e hash de cada origem;
+esta correção não refez o levantamento da V1. A base relatada é
+`87e59b4f2b5a5a55fa3d23da1cfcd76ab516ee0f`. Os três JSON originais são:
+
+| Prefixo de origem | JSON do levantamento | SHA-256 do JSON |
+| --- | --- | --- |
+| A | `v1-inventory-A-build-catalog-supplychain.json` | `6204f7df08ff6e5c7ba429646c515a9f1fb59b9ca38fcfcfe0e39437f9d49b75` |
+| B | `v1-inventory-B-vulns-lifecycle-operation.json` | `39742ca8f46de154219785781c34e4de43d1d8ce84771d8e4c902beb04a7242b` |
+| C | `v1-inventory-C-infra-cicd-tests-consumers-analytics.json` | `178cf3eebc5b1c52dc7d1657ab30321301c5ae272a6ec00d650806deb5945c58` |
+
+`A-01:3641`, por exemplo, identifica a primeira entrada A e a linha 3641 do JSON A
+pinado acima; não é linha da árvore V2. Origens na mesma linha abaixo são agrupamentos
+de observações relacionadas, sem presumir equivalência de todo o seu alcance. Todas
+as 17 A, 16 B e 14 C têm destino explícito. As tabelas anteriores permanecem como
+retrato da base do cabeçalho; as diferenças posteriores estão registradas neste delta.
+
+### Sínteses rastreáveis e tratamento ainda pendente
+
+Cada fato nesta tabela é **relatado pelo levantamento na base da V1**, não uma
+verificação do ambiente vivo nem um requisito novo da V2. A incorporação documental
+não decide adoção: o tratamento indicado continua pendente, sem nova classificação
+P/C/A/D, prioridade ou atribuição de implementação.
+
+| Origens e linhas nos JSON | Fato relatado e limitação | Tratamento na V2 |
+| --- | --- | --- |
+| A-01:3641; C-01:1715 | O único commit entre `8f21ca4` e `87e59b4` (PR #152) removeu o portal `docs/alric-users-doc-containers` (107 arquivos) e apontou para repositório privado; workflows, scripts, policies e imagens não mudaram. O §15 e os números do portal são anteriores a essa remoção; C conta 45 arquivos em `docs/` nessa base. | Pendente: tratamento do portal externo; os números antigos ficam datados, sem inferir alertas atuais do portal removido. |
+| A-02:3645 | `certificados.sh` usa lockfile SHA-256, metadata e validação de formato/validade; `prepare_anchors.py` separa uma CA por arquivo e perfis public/corporate/test. O manifesto tem perfil public e zero âncoras; `certificados.sha256` pina fixture MOCK, não um bundle corporativo real. | Pendente: classificação da cadeia de CAs e de seus insumos; a fixture não comprova certificados reais. |
+| A-03:3649; C-07:1721 | Há pins Apko/Melange por digest, Skopeo v1.22.3-immutable por digest, cosign-installer v4.1.2, setup-oras v2.0.2, attest-build-provenance v4, QEMU/binfmt e actionlint. C relata 22 pins distintos e seus consumidores, além do pin do executor; A inclui `pin_inventory`, Renovate e Dependabot. | Pendente: classificar pins e governança de atualização; esta síntese não os atualiza nem certifica. |
+| A-04:3653 | `build_image.py` faz `apko lock` e `build --lockfile`, usa data do commit, `--vcs=false`, annotations de versão/licença e `build-inputs.json` com hashes de lock/configuração; permite replay por `LOCKFILE`. O lock não garante retenção dos APKs no Wolfi. | Pendente: tratamento de lock/replay e da disponibilidade dos insumos. |
+| A-05:3657 | A composição assume uid/gid 10000 (appuser/spring), `/app`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, tzdata, runtime sem wolfi-base/shell, BusyBox só em `-dev`, origin budget 10 (11 camadas) e amd64+arm64 declaradas uma vez. | Pendente: classificação desse contrato de runtime; nenhuma composição é alterada aqui. |
+| A-06:3661 | `release_trust.verify_image`, chamado em approve-dev, complete_dev, promote-hom e recover-hom, verifica três SPDX (índice e plataformas) com `cosign verify-attestation`, workflow SHA e comparação do predicate digest ao manifesto. O ADR-0002:207–209 ainda diz não haver gate SBOM. | Pendente: tratamento do gate e da divergência documental; a menção não comprova execução hospedada. |
+| A-07:3665; B-05:1239; C-03:1717 | `promote-hom.json` tem `enabled: true` (PR #149, 2026-10-17), enquanto README, `dev-hom-promotion`, `dev-hom-hosted-acceptance`, `ecr-retention` e o README das policies ainda dizem false em trechos citados pelas fontes. Só `docs/README.md` tem o teste de alinhamento com a policy. | Pendente: tratamento da divergência nas fontes; a policy histórica não autoriza promoção V2. |
+| A-08:3669 | `wolfi-signing-key.md:41–63` reconfirma Apko v1.4.6 em execução; `image-composition.md:34` ainda cita v1.2.43. | Pendente: conciliação documental de versões; a captura não é verificação da ferramenta atual. |
+| A-09:3673 | `config_errors` restringe repositórios ao canal Wolfi e recusa repositórios alternativos, baseimage e includes externos a `distroless/`; `insecure_fallback_errors` procura flags de bypass e keyring remoto. `lock_observation` distingue PINNED_ONLY/UNEXPECTED, mas não alimenta gate; o health compara a chave remota como same/divergent/unavailable. | Pendente: tratamento de cada controle e de seus limites; observação de lock não equivale a gate. |
+| A-10:3677 | `trust_plan` colapsa pares compilados no runtime e mantém Node/Python independentes (11 fixtures para 16 imagens). `certificate_contract.py` constrói temporários com a mesma receita e CA efêmera nas duas arquiteturas; o publicador exige `TRUST_RESULT=success`. | Pendente: classificação do gate de trust; fixtures não certificam o ambiente real. |
+| A-11:3681; B-01:1235 | O scan usa Trivy `--ignore-unfixed`, severidades CRITICAL a LOW, `--scanners vuln,secret` e `--exit-code 1`, com classificação de saídas e falha fechada por arquitetura. `report_unfixed_cves.py` é informativo e não bloqueia; são caminhos distintos. | Pendente: decisão própria de política da V2; nenhuma opção sobre CVEs é escolhida aqui. |
+| A-12:3685 | `tool_versions.py` grava versões efetivas de aws/gh/cosign/python3 e digest do Skopeo em `tool-versions.json` no artifact `publication-*`. | Pendente: tratamento dessa evidência por etapa; pin e versão observada não são a mesma prova. |
+| A-13:3689 | `find_promotion_candidate`, `promotion_batch`, `verify_stable` e `verify_promotion_pairs` formam engine legado por repositório ECR, testado mas não invocado por workflow (ADR-0011 F1/F2); há `MINIMUM_SOAK_HOURS=6` duplicado em código. | Pendente: tratamento do engine e da quarentena; teste não prova uso no workflow. |
+| A-14:3693 | `configuration.verify_execution_identity` compara seis contextos nativos com repository/subject_prefix/branch e recusa pull_request. As trusts desejadas vinculam IDs do owner/repositório e branch develop ou Environment. | Pendente: classificação dos vínculos de identidade; configuração desejada não é trust real conferida. |
+| A-15:3697 | `corporate-file-manifest.md` distingue Copy/Do not copy, mas omite ADR-0008/0010/0011 e catalog-certification, app-certification e dev-stable na base lida. | Pendente: tratamento do manifesto de porte; nenhuma allowlist corporativa é atualizada aqui. |
+| A-16:3701; B-10:1244 | DEV tem lifecycle por idade; HOM não tem expiração por idade. As fontes relatam expiração de referrers com o subject (A detalha até 24 h depois) e ausência de rollback DEV. | Pendente: tratamento de retenção/soak/recovery; não se adota retenção nem rollback por esta nota. |
+| A-17:3705; C-11:1725 | `.github/scripts/README.md` cita executor `0459275b`, mas os callers usam `fd44ef5`; TODO do fluxo e `workflow-identity-portability.md:50` ainda citam setup-trivy `eea2d2f`. C também aponta README com “17 combinações” e docs/CONTRIBUTING com PyArrow 21.0.0 versus pin 26.0.0. O §7 já registrava parte do drift, e T9 só o piso Python. | Pendente: conciliação das referências adicionais; não se trata cada menção como capacidade nova. |
+| B-02:1236 | `lifecycle.py` importa apenas o scan; não produz o relatório de CVEs sem correção em promoção/recovery hospedados DEV/HOM. A chamada está em `promotion_batch.py`, não invocado pelo workflow. | Pendente: tratamento da lacuna de visibilidade hospedada, separado da existência do relatório informativo. |
+| B-03:1237 | O pin do Trivy está no composite setup-trivy do executor `fd44ef5`. O README:565 atribui `TRIVY_VERSION` ao Renovate, mas a fonte não encontrou esse pin fora de testes nem pin da base de vulnerabilidades. | Pendente: tratamento de pin, atualização e drift documental; não se infere pin de DB. |
+| B-04:1238 | Não foram encontrados exceção por CVE, VEX ou `.trivyignore`; `exceptions` é por framework e quarentena é por digest. | Pendente: classificação da ausência e dos mecanismos existentes; nenhuma exceção nova é aprovada. |
+| B-06:1240 | JSON de `docs/evidence/dev-hom-bootstrap/`, datados de 2026-09-30, registram branch main, promoção HOM false e role DEV legada, divergindo da base posterior. | Pendente: indexar a evidência como histórica ao usá-la; não a converter em estado atual do ambiente. |
+| B-07:1241 | `execution_scope.review_by=2026-09-30` causa `execution_scope_review` no health; o ADR-0008 não renova o prazo. `queue_delay_p90_seconds` e `update_pr_stale_days` estão declaradas, mas sem uso. | Pendente: tratamento da falha e das métricas; a causa relatada é de código/configuração naquela base. |
+| B-08:1242 | `alert_delivery.py` implementa adapter github-issues, estados de lifecycle, regras de ACK e 15 testes; `alerting.json` mantém `adapters.github-issues.enabled=false`. | Pendente: classificação da entrega de alertas; implementação e testes não significam adapter habilitado. |
+| B-09:1243 | Dependabot atualiza pip/actions semanalmente, com grupo reusable; Renovate é POC self-hosted, só por dispatch e limitada a Skopeo. Não há gerenciador de pacotes Wolfi nessa automação. | Pendente: tratamento da automação de atualização; sobrepõe a governança de pins de A-03. |
+| B-11:1245 | O canal Wolfi não oferece, no desenho lido, mirror, retenção de APKs ou tratamento de retirada; `MIRROR-ARTIFACTORY.md` é proposta e distingue mirror de version pinning. | Pendente: estratégia de disponibilidade; complementa o limite de replay de A-04 sem escolher mirror. |
+| B-12:1246; C-10:1724 | `catalog-support.json` distingue patch upstream de pacote publicado no Wolfi: Go 1.25 está UPSTREAM_EOL, com decisão pendente, e Node 22 um patch atrás. C registra avisos de migração de 2026-09-09/10 como comunicação a consumidores. | Pendente: tratamento do suporte/depreciação e da comunicação; não decidir Go 1.25 por esta síntese. |
+| B-13:1247 | Os 50 cenários de lifecycle são 23+21+6 nos três módulos citados; os 20 do anexo A.2 do ADR-0011 não têm testes. A fonte conta 90 testes auxiliares, 23 do leitor health e 298 em `tests/unit/pipeline/release`. | Pendente: tratamento da cobertura; contagens de subconjuntos não são somadas como testes únicos. |
+| B-14:1248 | `m11-m04-operational-health.md:193–194` e ADR-0005:70 ainda citam `STABLE_PROMOTION_AUTHORIZED`, aposentada em favor de `promote-hom.json.enabled`. | Pendente: conciliação do controle descrito; nenhuma chave operacional é alterada. |
+| B-15:1249 | O levantamento relata registros do owner de 2026-10-02 sobre baseline FULL permanente de 16 imagens, PAT para leitura de pins entre repositórios e run do Actions como canal de alerta, em divergência com `execution_scope` LAB. | Pendente: conciliação dos registros históricos; não transportar essas decisões da V1 para a V2 por inferência. |
+| B-16:1250 | A proxy `stable_age` do health observa o batch HOM e o fluxo legado, não os jobs approve/promote de `dev-stable.yml`. | Pendente: tratamento da métrica; ela não comprova idade do stable DEV por esse caminho. |
+| C-02:1716 | O §10 cita revisor HOM exigido em leitura de Settings de 2026-10-17; o perfil LAB em `develop-protection.json`, com leitura de 2026-10-13, registra required_reviewers false e MATCH. São retratos datados divergentes, não revalidados pelo levantamento. | Pendente: conciliar a evidência específica antes de afirmar o controle vigente; não escolher nem alterar Settings. |
+| C-04:1718 | A fonte registra bootstrap fechado em falha de `backend.py`, modos verify_state/verify_plan, provas de read-back, guardas de buckets aposentados e 145 testes de infra só nos workflows de infra. Registra TF 1.15.8, módulo ECR 3.2.0, provider lockfile 6.64.0 e backend us-east-2 com recusa de criação em us-east-1. | Pendente: classificação dos gates e do seu alcance; não se afirma cobertura pelo CI geral. |
+| C-05:1719 | `infra/lifecycle/main.tf` define roles DEV/HOM, buckets de release e ECR HOM sem lifecycle por idade; `configure_github.py`, `verify_bootstrap.py` e as evidências dev-hom-bootstrap compõem o bootstrap além da bucket policy já citada no §2. | Pendente: tratamento do bootstrap e da evidência histórica de B-06; nenhuma infraestrutura é operada aqui. |
+| C-06:1720 | Há lint de hardening de workflows (inclusive limites de permissões aninhadas), `pin_inventory` lint/check/trust, `workflow_dependencies`, `repository_protection` lint/verify MATCH/DRIFT e perfis fechados em falha de `pr_execution_scope`, com gate sempre reportado. | Pendente: classificar as verificações e sua cobertura; mencionar ferramenta não comprova todas as suas asserções. |
+| C-08:1722 | A fonte descreve discovery unittest com `-t .`, conjuntos de 88/8/10 módulos e 1224/64/145 funções de teste, infra fora do gate CI, distinção hosted/offline e ausência de pytest/ferramenta de mutação. São medidas dos conjuntos da fonte, diferentes dos totais de linhas do §17. | Pendente: tratamento da estrutura/cobertura e explicitação do método ao reutilizar contagens. |
+| C-09:1723 | `examples/audited-consumer` tem níveis simplified/full-policy, lock, códigos de diagnóstico e 22 testes de integração. `verify-image.sh` tem códigos de saída e contrato `report-dir`; `consumer_apps` tem schema de inventário, regex de immutable_tag, 18 execuções e session policy só de leitura. | Pendente: classificação dos contratos do consumidor; execuções e testes são universos distintos. |
+| C-12:1726 | Critérios de CONTRIBUTING, seções do template de PR, convenção de ADR e protocolo histórico TODO de um milestone por sessão não estavam cobertos no inventário. | Pendente: tratamento das convenções aplicáveis à V2; protocolo histórico não se torna regra vigente. |
+| C-13:1727 | Analytics verifica identidade nativa com `--authorized-event`, usa sparse checkout com isolamento de fixtures, session policies construídas em código (até 2048 caracteres), protocolo de rodada/journal/resume e orçamento de 18 statements. O §13 não detalhava esses controles. | Pendente: classificação dos controles e limites de analytics; nenhuma permissão é criada. |
+| C-14:1728 | Diferenças de contagem incluem analytics 4901 com `__init__`/4900 sem ele, linhas de testes 7091 versus 6903 dos módulos + 187 de suporte = 7090, release 3365/3368 e catálogo 411/305. A fonte as qualifica como diferença de método, não defeito. | Pendente: explicitar base e método ao reutilizar medidas; não corrigir número por comparação de universos distintos. |
+
+Estas sínteses registram o conteúdo associado a F1; os tratamentos da V2 acima
+continuam pendentes. As colunas **Proposta** e **Decisão** das tabelas
+anteriores não mudam, e nenhuma implementação da V1 é adotada por esta síntese.
