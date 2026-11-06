@@ -25,6 +25,11 @@ nem os contratos (`contrato-*.md`).
   (`v2-00/claude-foundation`) permanecem histórico somente de leitura: não recebem
   implementação nem integração (acordo §1, §3; §13 — distribuição operacional de
   2026-11-01).
+- **GitHub Copilot** é autor da arquitetura, dos contratos e das especificações das
+  tarefas atribuídas a ele: a CL-17 (#61) e a CL-18 (#62), e a autoria futura da
+  CL-12 (#24), da CL-14 (#25) e da CL-15 (#23). A revisão independente dessas
+  entregas é do Codex; nenhum implementador aprova a própria entrega (acordo §1 —
+  distribuição operacional de 2026-11-01, decisão do owner).
 
 ## 2. Escrita restrita à worktree e à allowlist
 
@@ -74,11 +79,14 @@ A evidência de que uma entrega contém um commit é dada por SHA completo e por
 `git merge-base --is-ancestor`, nunca por ser o SHA mais recente. Aparecer num
 tip de branch ou estar no mesmo repositório **não é integração** (acordo §6.5).
 
-## 9. Ninguém aceita a própria entrega sensível
+## 9. Independência da revisão: ninguém revisa o que implementou
 
-Operações sensíveis — S3, ECR, identidade, estados, IAM, Terraform — exigem
-revisão independente: o autor nunca é o revisor da própria entrega sensível
-(acordo §1, revisão dupla e independente; gate único de aceite).
+Nenhum implementador revisa o que implementou, em nenhuma entrega; uma designação
+de revisor vale só para os deltas que o designado não escreveu (correção da DEC-41,
+decisão do owner de 2026-11-01). Em cima dessa regra geral, as operações sensíveis —
+S3, ECR, identidade, estados, IAM, Terraform — exigem revisão dupla e independente:
+o autor nunca é o revisor da própria entrega sensível (acordo §1, revisão dupla e
+independente; gate único de aceite).
 
 ## 10. Limites AWS, push, PR e merge remoto
 
