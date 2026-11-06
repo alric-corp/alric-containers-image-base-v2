@@ -35,6 +35,14 @@ Cada uma vem de uma decisão do owner (6631481817 e 6637974319 no #20, 664826689
 | §9.9 | relatório com a conta e o ARN | relatório e saída mascarados (abaixo); um relatório com resíduo não é gravado | 6648266892 |
 | §9.2, opções | `--keep-objects` e `--with-tls-probe` | recusadas: ficam fora desta fatia, então a H-17 é `NAO_EXECUTADO` e a limpeza sempre roda | 6648266892 |
 
+Mais uma mudança de requisito, esta trazida pela exceção contratual do owner 6667177383 no #19 (aplicação do §9.8, registrada pelo Conductor), e não pelas decisões acima. O texto da CL-11 continua o de `5e50bca` até o delta do GitHub Copilot, por pedido próprio. A exceção vale desde o registro para a implementação e a revisão da KI-08.
+
+| Onde | Na base | Aqui | Decisão |
+| --- | --- | --- | --- |
+| §9.8, limpeza | lista tudo sob `runs/<janela>/` nos dois buckets e apaga cada item pelo `VersionId` | apaga só o que a execução criou, provado pela resposta de sucesso a um envio dela; a listagem só relata o que restou e nunca vira registro de propriedade | 6667177383 |
+| §9.4, escritas do observador | `DeleteObject` com `VersionId` na limpeza | a exclusão de limpeza nomeia uma criação do registro: `VersionId` registrado no versionado, `If-Match` com o ETag registrado no nunca versionado | 6667177383 |
+| §9.9, `cleanup` | versões e marcadores apagados e o que restou | acrescenta o que foi preservado e por quê, as possíveis sobras e a resposta de cada exclusão que falhou | 6667177383 |
+
 Tudo o mais segue o §9: a validação do §9.2, o preflight do §9.3, as escritas do §9.4, H-01 a H-16, a classificação do §9.7, a limpeza do §9.8, o relatório e as saídas do §9.9 e o `unverified[]` do §10.
 
 ## O que sustenta cada fronteira, e o que ela não cobre
@@ -52,15 +60,25 @@ Tudo o mais segue o §9: a validação do §9.2, o preflight do §9.3, as escrit
 - **`ExpectedBucketOwner` e prefixo no observador.** Toda chamada é conferida nos parâmetros (`before-parameter-build`) e de novo no envio (`before-send`), em toda forma da chamada.
   - Uma listagem precisa de prefixo em `runs/<janela>/` e de marcador nele, e não pode ter delimitador. Uma escrita do observador é sempre condicional.
   - Só as tentativas que o §9.4 manda fazer saem dessas fronteiras, cada uma pelo próprio cliente do driver: a H-11 (fora de `runs/`), a H-13 (dono esperado errado) e a H-16 (`us-east-2`). É o achado F2 da KI-11.
-- **Propriedade na limpeza (achado F1 da KI-11).** A limpeza apaga, pelo `VersionId`, toda versão e todo marcador sob `runs/<janela>/` nos dois buckets, e só ali. O que sustenta que esse prefixo é só desta execução:
-  - o preflight o encontra vazio antes da primeira escrita, e uma janela reaproveitada é NO_GO;
-  - o grupo de `concurrency` do workflow roda uma conformidade por vez;
-  - o workflow recusa a re-execução de um dispatch (`GITHUB_RUN_ATTEMPT` diferente de 1);
-  - nenhum outro workflow desta fatia escreve nesses buckets.
+- **Propriedade na limpeza (exceção 6667177383, achado F3 do parecer).** A limpeza apaga só o que a execução criou, e a prova é a resposta de sucesso a um envio dela, lida dos eventos do botocore de todo cliente da execução (os dos drivers e o do observador). Uma listagem do prefixo nunca entra no registro; ela só serve para reler e relatar o que restou.
+  - **Bucket versionado:** o `VersionId` de cada `PutObject` e, de cada `DeleteObject` sem `VersionId`, o do marcador (com `x-amz-delete-marker: true`). A exclusão é por esse `VersionId`. Uma versão posterior na mesma chave é outra versão e não é tocada; uma versão `null` não é desta execução e fica.
+  - **Bucket nunca versionado:** toda versão é `null` e pode ser substituída, então o `VersionId` não prova nada. A prova é o ETag da resposta da última escrita própria em cada chave, e a exclusão é `DeleteObject` com `If-Match` igual a esse ETag, avaliado pelo S3 no momento da exclusão (documentação oficial de [exclusões condicionais](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html)). Um 412 ou um 409 deixam o objeto; um 404 só vale como ausência depois da releitura. O conteúdo de cada escrita própria nesse bucket leva um token aleatório de 128 bits desta execução (`secrets.token_bytes(16)`): na `hold.operation` dos estados (o número da execução da operação) e nos `digests` do recibo do H-10, campos que os registros derivados já variam (§9.4). Não muda o que o H-10 observa.
+  - **Resposta que não prova o que foi gravado:** resposta perdida, timeout, erro de conexão, 5xx (ou código de throttling) numa escrita, ou sucesso sem o `VersionId` no versionado ou sem o ETag no nunca versionado. A chave vira possível sobra, com o cenário e o passo, e nada é atribuído por listagem. A limpeza não é declarada completa e a saída é 4. Isso inclui um 5xx numa escrita, que antes dava 5.
+  - **Preservação:** o que está sob o prefixo e não está no registro é preservado e relatado como de origem não comprovada, com a saída 4.
+  - **Resultado:** `PASS` só quando cada criação própria foi apagada e relida como ausente, nenhuma escrita ficou indeterminada e nada restou sob o prefixo. Uma exclusão própria com resposta perdida é decidida pela releitura.
+  - **Guarda:** o observador recusa, antes do envio, uma exclusão de limpeza que não nomeie uma criação do registro: no versionado, um `VersionId` não registrado; no nunca versionado, qualquer exclusão sem `If-Match` com o ETag registrado (inclusive `*`) ou com `VersionId`. As exclusões dos cenários (marcadores do H-05, H-07 e H-08) seguem como no §9.4.
+
+  Continuam no seu alcance, sem valer como prova de propriedade: o nome do prefixo, o prefixo vazio no preflight (NO_GO se não estiver), a `concurrency`, a recusa de re-execução e o `ExpectedBucketOwner`.
 
   O que isso **não** cobre:
-  - outro principal com permissão de escrita no prefixo da janela, durante a execução: a role única e o owner. Um job do repositório que assumisse a role escreveria como ela, porque a trust não distingue o workflow;
-  - um objeto deixado sob o prefixo depois do preflight por outro processo, que a limpeza apagaria como se fosse desta execução.
+  - no bucket nunca versionado, o ETag prova a identidade do conteúdo, não a do escritor: uma cópia byte a byte feita por outro principal não se distingue (o token a torna improvável, não impossível de forjar por quem o leia);
+  - a releitura prova o estado no instante dela; uma escrita de outro principal logo depois não é vista;
+  - um `SIGKILL` ou um cancelamento forçado pulam a limpeza, e a regra de ciclo de vida de 1 dia (CL-10 §3.3) remove o resto;
+  - a semântica da exclusão condicional vem da documentação, e a janela hospedada a observa; o ETag de um objeto com SSE-KMS não é o MD5 do conteúdo, e o runner só o compara, sem interpretá-lo;
+  - o `If-Match` do 409 de uma escrita concorrente é tratado como "preservado", sem nova tentativa.
+- **`--out` (achado F4).** A validação do §9.2 resolve os links simbólicos do destino e confere todos os ancestrais, o digitado e o efetivo, antes de qualquer chamada; o relatório é gravado no destino já resolvido. Não cobre um link criado depois da validação.
+- **Observações obrigatórias (achado F1).** Cada cenário avalia o sucesso, ou a resposta negativa contratada (o 404 do H-08), de cada observação do §9.6. Uma recusa inesperada (um 403 na leitura do observador, por exemplo) reprova o cenário (`FAIL`, saída 1) e nunca vale como observação. 5xx, throttling e resposta perdida seguem `INCONCLUSIVO`.
+- **`unverified[]` e hipóteses (achado F2).** O U-05 só é `OBSERVADO` se o H-08 recebeu o 404 sem corpo XML (código `'404'`); com XML e `NoSuchKey`, ou sem o caso, é `NAO_EXERCITADO`. As hipóteses KI-03 #5 e KI-04 §5 `null` dizem só o que o H-10 mostra (cinco chaves diferentes, cada uma escrita uma vez, num bucket nunca versionado) e listam à parte, em `not_observed`, o que não foi observado: a substituição da mesma chave, o versionamento suspenso e que o `null` não fixa nada.
 - **Mascaramento.** O relatório (`report.json` e `report.md`) e cada linha que o runner imprime trocam a conta, os ARNs, a role, a sessão e os nomes dos buckets por marcadores fixos: `************`, `arn:***`, `<role>`, `<session>`, `<bucket>`, `<unversioned-bucket>`, `<records-bucket>` e `<state-bucket>`.
   - O relatório só é gravado se nada sobrar. Senão, só uma nota com o que sobrou, e saída 1, ou 4 se a limpeza falhou.
   - Cada conferência guarda o próprio resultado.
@@ -75,7 +93,7 @@ Tudo o mais segue o §9: a validação do §9.2, o preflight do §9.3, as escrit
 | 1 | algum `FAIL`, ou o relatório retido pelo mascaramento |
 | 2 | uso inválido (§9.2), antes de qualquer chamada AWS |
 | 3 | NO_GO no preflight (§9.3), antes de qualquer escrita |
-| 4 | a limpeza falhou; vale antes da 1 |
+| 4 | a limpeza falhou, deixou uma possível sobra ou um item de origem não comprovada; vale antes da 1 |
 | 5 | nenhum `FAIL`, mas algum de H-01 a H-16 `INCONCLUSIVO` ou `NAO_EXECUTADO` |
 
 ## Autoteste offline

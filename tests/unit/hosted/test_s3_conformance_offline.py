@@ -6,6 +6,8 @@ counters of the runner and the web identity provider of botocore 1.43.114 all ru
 answers as CL-11 §9.6 expects S3 to answer; it is a stand-in to test the runner, never evidence of
 the service. The identity values are the D-A2/D-A4 names of the contract and a synthetic role.
 """
+import contextlib
+import contextlib
 import dataclasses
 import datetime
 import hashlib
@@ -13,6 +15,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import tempfile
 import unittest
 import urllib.parse
@@ -20,6 +23,7 @@ from unittest import mock
 
 import botocore.awsrequest
 import botocore.credentials
+import botocore.exceptions
 import botocore.session
 import urllib3
 
@@ -53,6 +57,11 @@ def _s3_error(status, code, message=None, headers=None):
     body = (f'<?xml version="1.0" encoding="UTF-8"?><Error><Code>{code}</Code><Message>{message}</Message>'
             f'<RequestId>SIMREQ</RequestId><HostId>SIMHOST</HostId></Error>').encode('utf-8')
     return _response(status, body, dict({'x-amz-request-id': 'SIMREQ', 'x-amz-id-2': 'SIMHOST'}, **(headers or {})))
+
+
+def _etag(body):
+    """The ETag S3 gives a single-part object without KMS: the quoted MD5 of the content."""
+    return '"' + hashlib.md5(body or b'', usedforsecurity=False).hexdigest() + '"'
 
 
 class Bucket:
@@ -94,6 +103,10 @@ class Simulator:
         self.requests = []          # every request: dict(service, operation, url, headers, key, bucket, region)
         self.faults = []            # (predicate(request dict), response factory, once)
         self.delete_marker_404_without_body = False
+        self.omit_version_id = False       # a successful write that does not say which version it made
+        self.omit_etag = False             # the same, in the never-versioned bucket
+        self.omit_checksum_header = False  # a read that carries no x-amz-checksum-sha256
+        self.lose_after_apply = []         # predicates (once): the request is applied, its answer never arrives
         self.redirect = (301, 'PermanentRedirect')
         self.deny_unconditional_records = True
         self.sts_assume_status = 200
@@ -138,7 +151,12 @@ class Simulator:
         if service == 'sts':
             return self._sts(operation)
         if service == 's3':
-            return self._s3(operation, entry, headers, body)
+            response = self._s3(operation, entry, headers, body)
+            for predicate in list(self.lose_after_apply):
+                if predicate(entry):
+                    self.lose_after_apply.remove(predicate)
+                    raise botocore.exceptions.ConnectionClosedError(endpoint_url=request.url)
+            return response
         raise AssertionError(f'unexpected service {service}')
 
     def s3(self, operation=None):
@@ -213,10 +231,10 @@ class Simulator:
         checksum = headers.get('x-amz-checksum-sha256')
         version_id = bucket.new_id()
         bucket.append(key, {'id': version_id, 'body': body, 'marker': False, 'checksum': checksum})
-        response_headers = {'ETag': '"e"'}
+        response_headers = {} if self.omit_etag else {'ETag': _etag(body)}
         if checksum:
             response_headers['x-amz-checksum-sha256'] = checksum
-        if bucket.versioned:
+        if bucket.versioned and not self.omit_version_id:
             response_headers['x-amz-version-id'] = version_id
         return _response(200, b'', response_headers)
 
@@ -239,16 +257,34 @@ class Simulator:
             if current['marker']:
                 return _s3_error(405, 'MethodNotAllowed', 'The specified method is not allowed against this '
                                  'resource.', {'x-amz-delete-marker': 'true', 'x-amz-version-id': current['id']})
-        response_headers = {'Content-Length': str(len(current['body'])), 'ETag': '"e"'}
+        response_headers = {'Content-Length': str(len(current['body'])), 'ETag': _etag(current['body'])}
         if bucket.versioned:
             response_headers['x-amz-version-id'] = current['id']
-        if current['checksum'] and headers.get('x-amz-checksum-mode') == 'ENABLED':
+        if current['checksum'] and headers.get('x-amz-checksum-mode') == 'ENABLED' and not self.omit_checksum_header:
             response_headers['x-amz-checksum-sha256'] = current['checksum']
         return _response(200, current['body'], response_headers)
 
     def _DeleteObject(self, bucket, key, entry, headers, body):
         version_id = entry['query'].get('versionId', [None])[0]
         history = bucket.objects.setdefault(key, [])
+        condition = headers.get('if-match')
+        if condition is not None:  # conditional delete: it looks at the current version only (the S3 docs)
+            current = history[-1] if history else None
+            if current is None:
+                bucket.objects.pop(key, None)
+                return _s3_error(404, 'NoSuchKey', 'The specified key does not exist.')
+            if current['marker']:  # the current version is a delete marker: the object does not exist
+                return _s3_error(412, 'PreconditionFailed', 'the current version is a delete marker')
+            if condition != '*' and condition != _etag(current['body']):
+                return _s3_error(412, 'PreconditionFailed', 'At least one of the pre-conditions you specified '
+                                 'did not hold')
+            history.remove(current)
+            if not history:
+                bucket.objects.pop(key, None)
+            return _response(204, b'', {})
+        if version_id is None and not bucket.versioned:  # a plain delete of a never-versioned bucket
+            bucket.objects.pop(key, None)
+            return _response(204, b'', {})
         if version_id is None:
             marker_id = bucket.new_id()
             bucket.append(key, {'id': marker_id, 'body': None, 'marker': True, 'checksum': None})
@@ -298,8 +334,8 @@ class Simulator:
                              f'<IsLatest>{latest}</IsLatest></DeleteMarker>')
             else:
                 parts.append(f'<Version><Key>{row_key}</Key><VersionId>{row["id"]}</VersionId><IsLatest>{latest}'
-                             f'</IsLatest><Size>{len(row["body"])}</Size><StorageClass>STANDARD</StorageClass>'
-                             f'</Version>')
+                             f'</IsLatest><ETag>{_etag(row["body"]).replace(chr(34), "&quot;")}</ETag>'
+                             f'<Size>{len(row["body"])}</Size><StorageClass>STANDARD</StorageClass></Version>')
         parts.append('</ListVersionsResult>')
         return _response(200, ''.join(parts).encode('utf-8'))
 
@@ -364,10 +400,10 @@ class RunnerCase(unittest.TestCase):
             argv += [option, value]
         return argv + flags
 
-    def main(self, argv=None, *, git=lambda root: (True, 'a' * 40), clock=lambda: NOW):
+    def main(self, argv=None, *, git=lambda root: (True, 'a' * 40), clock=lambda: NOW, token=None):
         stdout, stderr = io.StringIO(), io.StringIO()
         code = runner.main(self.argv() if argv is None else argv, environ=os.environ, root=self.tmp, git=git,
-                           clock=clock, core_factory=self.core, stdout=stdout, stderr=stderr)
+                           clock=clock, core_factory=self.core, stdout=stdout, stderr=stderr, token=token)
         self.stdout, self.stderr = stdout.getvalue(), stderr.getvalue()
         return code
 
@@ -911,14 +947,30 @@ class JudgementTests(RunnerCase):
         self.assertEqual([item['check'] for item in results['H-16']['checks'] if not item['ok']], ['exactly one send'])
 
     def test_a_5xx_makes_the_scenario_inconclusive_and_is_never_repeated(self):
+        # A 5xx on a read stores nothing: the scenario is INCONCLUSIVO (exit 5) and the cleanup is complete.
         self.sim.faults.append((lambda item: item.get('key', '').endswith('state/go1-26.json')
-                                and item.get('key', '').startswith(PREFIX) and item['operation'] == 'PutObject',
+                                and item.get('key', '').startswith(PREFIX) and item['operation'] == 'GetObject',
                                 lambda: _s3_error(503, 'SlowDown'), True))
         results, report = self.results(runner.EXIT_INCONCLUSIVE)
         self.assertEqual(results['H-14']['result'], sc.INCONCLUSIVO)
+        gets = [item for item in self.sim.s3('GetObject') if item['key'] == PREFIX + 'v2/DEV/state/go1-26.json']
+        self.assertEqual(len(gets), 1, 'the step is not repeated')
+        self.assertEqual(results['H-15']['result'], sc.PASS, 'the run goes on after an inconclusive scenario')
+        self.assertEqual(report['cleanup']['result'], 'PASS')
+
+    def test_a_5xx_on_a_write_is_a_possible_leftover_and_the_cleanup_is_not_complete(self):
+        # The same answer on a write may have stored the object: exit 4 (F3), the scenario stays INCONCLUSIVO.
+        self.sim.faults.append((lambda item: item.get('key', '').endswith('state/go1-26.json')
+                                and item.get('key', '').startswith(PREFIX) and item['operation'] == 'PutObject',
+                                lambda: _s3_error(503, 'SlowDown'), True))
+        results, report = self.results(runner.EXIT_CLEANUP)
+        self.assertEqual(results['H-14']['result'], sc.INCONCLUSIVO)
         puts = [item for item in self.sim.s3('PutObject') if item['key'] == PREFIX + 'v2/DEV/state/go1-26.json']
         self.assertEqual(len(puts), 1, 'the step is not repeated')
-        self.assertEqual(results['H-15']['result'], sc.PASS, 'the run goes on after an inconclusive scenario')
+        leftovers = report['cleanup']['buckets'][0]['possible_leftovers']
+        self.assertEqual([(item['key'], item['why']) for item in leftovers],
+                         [(PREFIX + 'v2/DEV/state/go1-26.json', '503 SlowDown')])
+        self.assertIn('H-14', leftovers[0]['where'])
 
     def test_a_transport_defect_stops_the_run_and_the_cleanup_still_runs(self):
         real = runner.S3Transport
@@ -973,9 +1025,9 @@ class ObserverTests(RunnerCase):
         core = self.core()
         session = runner.open_session(core, PROFILE)
         wire = runner.Wire()
+        names = {'versioned': runner.VERSIONED_BUCKET, 'unversioned': runner.UNVERSIONED_BUCKET}
         return runner.Observer(runner.new_s3_client(session, 'us-east-1'), wire=wire, base_prefix=PREFIX,
-                               buckets={'versioned': runner.VERSIONED_BUCKET,
-                                        'unversioned': runner.UNVERSIONED_BUCKET})
+                               buckets=names, creations=runner.Creations(names))
 
     def test_every_form_outside_the_boundary_is_refused_before_the_send(self):
         observer = self.observer()
@@ -1115,6 +1167,442 @@ class VectorTests(unittest.TestCase):
         for item in sc.HYPOTHESES:
             for scenario in item.get('scenarios', (item.get('fact', ('',))[0],)):
                 self.assertIn(scenario, sc.BY_ID)
+
+
+
+# -- the corrections of the BLOCKED review of 1bfd06a (F1 to F4) ---------------------------------------
+
+def _entry(version_id, body=b'not created by this run'):
+    return {'id': version_id, 'body': body, 'marker': False, 'checksum': None}
+
+
+def _state_path(artifact):
+    return PREFIX + sc.state_key(artifact)
+
+
+class CorrectionCase(RunnerCase):
+    """Helpers shared by the tests of the corrections: faults on the observer and foreign writers."""
+
+    def fresh(self):
+        self.sim = Simulator()
+        shutil.rmtree(self.tmp / 'out', ignore_errors=True)
+
+    @contextlib.contextmanager
+    def observer_refused(self, method, logical, status=403, code='AccessDenied'):
+        """The first S3 request of the observer method on ``logical`` gets an error answer."""
+        real = getattr(runner.Observer, method)
+        armed = []
+
+        def arm(observer, role, key, *args, **kwargs):
+            if key == logical and not armed:
+                armed.append(True)
+                self.sim.faults.append((lambda item: item['service'] == 's3',
+                                        lambda: _s3_error(status, code), True))
+            return real(observer, role, key, *args, **kwargs)
+        with mock.patch.object(runner.Observer, method, arm):
+            yield
+        self.assertTrue(armed, 'the observation was never made')
+
+    @contextlib.contextmanager
+    def foreign_after_preflight(self, *writes):
+        """Writes of another writer, after the preflight said GO and before any scenario."""
+        real = runner.build_transports
+
+        def after(*args, **kwargs):
+            for bucket, key, entry in writes:
+                self.sim.buckets[bucket].append(key, entry)
+            return real(*args, **kwargs)
+        with mock.patch.object(runner, 'build_transports', after):
+            yield
+
+    @contextlib.contextmanager
+    def foreign_before_cleanup(self, *writes):
+        """Writes of another writer after the last write of the run and before its cleanup."""
+        real = runner.cleanup
+
+        def before(*args, **kwargs):
+            for bucket, key, entry in writes:
+                self.sim.buckets[bucket].append(key, entry)
+            return real(*args, **kwargs)
+        with mock.patch.object(runner, 'cleanup', before):
+            yield
+
+    def run_report(self, code):
+        self.assertEqual(self.main(), code, self.stdout + self.stderr)
+        return self.report()
+
+    def scenarios(self, report):
+        return {item['id']: item['result'] for item in report['scenarios']}
+
+    def deletes(self, bucket=None):
+        return [item for item in self.sim.s3('DeleteObject') if bucket is None or item['bucket'] == bucket]
+
+
+class RequiredObservationTests(CorrectionCase):
+    """F1: a required observation that is refused is never skipped nor read as a valid observation."""
+
+    CASES = (('H-01', 'list_versions', sc.state_key('dotnet10')),
+             ('H-03', 'list_versions', sc.receipt_key('go1-26', sc.V1_OP)),
+             ('H-05', 'list_versions', sc.receipt_key('java21', sc.op(501))),
+             ('H-06', 'list_versions', sc.receipt_key('java25', sc.op(601))),
+             ('H-08', 'get', sc.state_key('go1-25-dev')),
+             ('H-14', 'list_versions', sc.state_key('go1-26')),
+             ('H-15', 'get', sc.state_key('java25-dev')))
+
+    def test_a_403_on_a_required_observation_fails_the_scenario_and_the_run(self):
+        for scenario, method, logical in self.CASES:
+            with self.subTest(scenario=scenario):
+                self.fresh()
+                with self.observer_refused(method, logical):
+                    report = self.run_report(runner.EXIT_FAIL)
+                self.assertEqual(self.scenarios(report)[scenario], sc.FAIL)
+                self.assertEqual(report['cleanup']['result'], 'PASS')
+                for row in report['hypotheses']:
+                    if scenario in row['decided_by']:
+                        self.assertNotEqual(row['classification'], sc.CONFIRMADA, row['id'])
+
+    def test_a_403_on_the_interleaved_write_of_h04_fails_the_scenario(self):
+        with self.observer_refused('put_if_absent', sc.receipt_key('go1-25', sc.op(401))):
+            report = self.run_report(runner.EXIT_FAIL)
+        self.assertEqual(self.scenarios(report)['H-04'], sc.FAIL)
+
+    def test_h15_a_valid_read_without_the_checksum_header_stays_observed(self):
+        self.sim.omit_checksum_header = True
+        report = self.run_report(runner.EXIT_PASS)
+        self.assertEqual(self.scenarios(report)['H-15'], sc.OBSERVADO)
+
+    def test_h08_both_formats_of_the_404_stay_correct(self):
+        for without_body in (False, True):
+            with self.subTest(without_body=without_body):
+                self.fresh()
+                self.sim.delete_marker_404_without_body = without_body
+                report = self.run_report(runner.EXIT_PASS)
+                self.assertEqual(self.scenarios(report)['H-08'], sc.OBSERVADO if without_body else sc.PASS)
+
+    def test_a_503_on_an_observation_is_still_exit_5(self):
+        with self.observer_refused('list_versions', sc.state_key('go1-26'), 503, 'SlowDown'):
+            report = self.run_report(runner.EXIT_INCONCLUSIVE)
+        self.assertEqual(self.scenarios(report)['H-14'], sc.INCONCLUSIVO)
+        self.assertEqual(report['cleanup']['result'], 'PASS')
+
+
+class UnverifiedEvidenceTests(CorrectionCase):
+    """F2: U-05 follows the case H-08 observed; the null premises are limited to what H-10 shows."""
+
+    def u05(self, report):
+        return {row['id']: row['status'] for row in report['unverified']}['U-05']
+
+    def test_u05_is_observed_only_for_an_error_without_a_body(self):
+        report = self.run_report(runner.EXIT_PASS)  # 404 with an XML body and NoSuchKey
+        self.assertEqual(self.scenarios(report)['H-08'], sc.PASS)
+        self.assertEqual(self.u05(report), 'NAO_EXERCITADO')
+        self.fresh()
+        self.sim.delete_marker_404_without_body = True
+        self.assertEqual(self.u05(self.run_report(runner.EXIT_PASS)), 'OBSERVADO')
+
+    def test_u05_stays_not_exercised_when_h08_did_not_conclude_or_did_not_run(self):
+        self.assertEqual(self.main(self.argv(only='H-12')), runner.EXIT_INCONCLUSIVE)
+        self.assertEqual(self.u05(self.report()), 'NAO_EXERCITADO')
+        self.fresh()
+        self.sim.delete_marker_404_without_body = True
+        self.sim.faults.append((lambda item: item.get('key', '').endswith('state/go1-25-dev.json')
+                                and item['operation'] == 'GetObject', lambda: _s3_error(503, 'SlowDown'), True))
+        report = self.run_report(runner.EXIT_INCONCLUSIVE)
+        self.assertEqual(self.scenarios(report)['H-08'], sc.INCONCLUSIVO)
+        self.assertEqual(self.u05(report), 'NAO_EXERCITADO')
+
+    def test_the_nine_ids_and_the_schema_stay(self):
+        report = self.run_report(runner.EXIT_PASS)
+        self.assertEqual([row['id'] for row in report['unverified']], [f'U-0{n}' for n in range(1, 10)])
+        self.assertEqual(report['schema_version'], 1)
+
+    def test_the_null_hypotheses_say_what_h10_shows_and_what_it_does_not(self):
+        report = self.run_report(runner.EXIT_PASS)
+        rows = {row['id']: row for row in report['hypotheses']}
+        for ident in ('KI-03 #5', 'KI-04 §5 null'):
+            row = rows[ident]
+            self.assertEqual(row['classification'], sc.CONFIRMADA)
+            self.assertIn('five different keys', row['observed'])
+            self.assertIn('never-versioned', row['observed'])
+            self.assertEqual(len(row['not_observed']), 3)
+            self.assertTrue(any('suspended' in item for item in row['not_observed']))
+            self.assertTrue(any('second write' in item for item in row['not_observed']))
+            self.assertNotIn('replaced', row['statement'])
+        h10 = next(item for item in report['scenarios'] if item['id'] == 'H-10')
+        puts = [call['path'] for call in h10['calls'] if call['operation'] == 'PutObject']
+        self.assertEqual(len(puts), 5)
+        self.assertEqual(len(set(puts)), 5, 'no key is written twice')
+
+
+class CreationRecordTests(CorrectionCase):
+    """F3: the cleanup deletes only what the responses of this run proved it created."""
+
+    def own_version_ids(self):
+        return {item['query']['versionId'][0] for item in self.deletes(runner.VERSIONED_BUCKET)
+                if 'versionId' in item['query']}
+
+    def test_every_delete_of_the_cleanup_is_a_creation_of_the_run(self):
+        report = self.run_report(runner.EXIT_PASS)
+        cleanup = report['cleanup']
+        self.assertEqual(cleanup['result'], 'PASS')
+        versioned, unversioned = cleanup['buckets']
+        self.assertEqual(versioned['preserved'], [])
+        self.assertEqual(unversioned['preserved'], [])
+        self.assertGreater(versioned['deleted_markers'], 0)
+        deleted = {(item['key'], item['version_id']) for item in versioned['deleted']}
+        self.assertEqual(len(deleted), versioned['deleted_versions'] + versioned['deleted_markers'])
+        # The versioned deletes name a VersionId; the others are conditional on the recorded ETag.
+        own = self.deletes(runner.UNVERSIONED_BUCKET)
+        self.assertEqual(len(own), 5)
+        for item in own:
+            self.assertNotIn('versionId', item['query'])
+            self.assertTrue(item['headers']['if-match'].startswith('"'), item['headers'])
+        self.assertEqual(self.sim.buckets[runner.UNVERSIONED_BUCKET].objects, {})
+
+    def test_a_version_of_another_writer_after_the_preflight_is_preserved_and_reported(self):
+        foreign = PREFIX + 'external-writer.txt'
+        with self.foreign_after_preflight((runner.VERSIONED_BUCKET, foreign, _entry('foreign-writer-version-1'))):
+            report = self.run_report(runner.EXIT_CLEANUP)
+        versioned = report['cleanup']['buckets'][0]
+        self.assertEqual([(item['key'], item['version_id']) for item in versioned['preserved']],
+                         [(foreign, 'foreign-writer-version-1')])
+        self.assertEqual(versioned['remaining'], 1)
+        self.assertIn(foreign, self.sim.buckets[runner.VERSIONED_BUCKET].objects)
+        self.assertNotIn('foreign-writer-version-1', self.own_version_ids())
+        self.assertEqual(set(self.scenarios(report).values()) - {sc.NAO_EXECUTADO}, {sc.PASS})
+
+    def test_a_null_version_in_the_versioned_bucket_is_not_ours(self):
+        foreign = PREFIX + 'external-null.txt'
+        with self.foreign_after_preflight((runner.VERSIONED_BUCKET, foreign, _entry('null'))):
+            report = self.run_report(runner.EXIT_CLEANUP)
+        self.assertEqual([item['version_id'] for item in report['cleanup']['buckets'][0]['preserved']], ['null'])
+        self.assertIn(foreign, self.sim.buckets[runner.VERSIONED_BUCKET].objects)
+
+    def test_a_version_before_the_preflight_or_in_another_window_is_untouched(self):
+        other = 'runs/another-window/external-writer.txt'
+        with self.foreign_after_preflight((runner.VERSIONED_BUCKET, other, _entry('x'))):
+            self.run_report(runner.EXIT_PASS)
+        self.assertIn(other, self.sim.buckets[runner.VERSIONED_BUCKET].objects)
+        self.fresh()
+        self.sim.buckets[runner.VERSIONED_BUCKET].append(PREFIX + 'early.txt', _entry('early'))
+        self.assertEqual(self.main(), runner.EXIT_NO_GO)
+        self.assertEqual(self.deletes(), [])
+
+    def test_a_later_version_on_a_key_the_run_wrote_is_preserved_in_the_versioned_bucket(self):
+        key = _state_path('go1-26')
+        with self.foreign_before_cleanup((runner.VERSIONED_BUCKET, key, _entry('foreign-over-own'))):
+            report = self.run_report(runner.EXIT_CLEANUP)
+        versioned = report['cleanup']['buckets'][0]
+        self.assertEqual([(item['key'], item['version_id']) for item in versioned['preserved']],
+                         [(key, 'foreign-over-own')])
+        self.assertEqual([entry['id'] for entry in self.sim.buckets[runner.VERSIONED_BUCKET].objects[key]],
+                         ['foreign-over-own'])
+
+    def test_an_object_of_another_writer_in_the_never_versioned_bucket_is_preserved(self):
+        foreign = PREFIX + 'external-writer.txt'
+        with self.foreign_after_preflight((runner.UNVERSIONED_BUCKET, foreign, _entry('null'))):
+            report = self.run_report(runner.EXIT_CLEANUP)
+        unversioned = report['cleanup']['buckets'][1]
+        self.assertEqual([item['key'] for item in unversioned['preserved']], [foreign])
+        self.assertEqual(list(self.sim.buckets[runner.UNVERSIONED_BUCKET].objects), [foreign])
+
+    def test_an_overwrite_by_another_writer_makes_the_conditional_delete_fail_and_preserves_it(self):
+        key = _state_path('nodejs24')
+        with self.foreign_before_cleanup((runner.UNVERSIONED_BUCKET, key, _entry('null', b'replaced by another'))):
+            report = self.run_report(runner.EXIT_CLEANUP)
+        unversioned = report['cleanup']['buckets'][1]
+        self.assertEqual([item['key'] for item in unversioned['preserved']], [key])
+        self.assertEqual(self.sim.buckets[runner.UNVERSIONED_BUCKET].objects[key][-1]['body'],
+                         b'replaced by another')
+        attempts = [item for item in self.deletes(runner.UNVERSIONED_BUCKET) if item['key'] == key]
+        self.assertEqual(len(attempts), 1, 'one conditional delete, answered 412')
+        self.assertEqual(unversioned['deleted_versions'], 4)
+
+
+class IndeterminateWriteTests(CorrectionCase):
+    """F3: a write whose answer does not prove what was stored, and a delete whose answer is lost."""
+
+    def test_a_write_with_a_lost_response_is_a_possible_leftover_and_is_never_attributed_by_listing(self):
+        for bucket, artifact, scenario in ((runner.VERSIONED_BUCKET, 'dotnet10', 'H-01'),
+                                           (runner.UNVERSIONED_BUCKET, 'nodejs22-dev', 'H-10')):
+            with self.subTest(bucket=bucket):
+                self.fresh()
+                key = _state_path(artifact)
+                self.sim.lose_after_apply.append(lambda item, k=key: item['operation'] == 'PutObject'
+                                                 and item['key'] == k)
+                report = self.run_report(runner.EXIT_CLEANUP)
+                self.assertEqual(self.scenarios(report)[scenario], sc.INCONCLUSIVO)
+                entry = report['cleanup']['buckets'][0 if bucket == runner.VERSIONED_BUCKET else 1]
+                self.assertEqual([item['key'] for item in entry['possible_leftovers']], [key])
+                self.assertIn(scenario, entry['possible_leftovers'][0]['where'])
+                self.assertIn(key, self.sim.buckets[bucket].objects, 'the applied write was not attributed')
+                self.assertEqual([item['key'] for item in entry['preserved']], [key])
+                self.assertEqual(report['cleanup']['result'], 'FAIL')
+
+    def test_a_success_that_does_not_prove_what_was_stored_is_a_possible_leftover(self):
+        for flag, index, why in (('omit_version_id', 0, 'success without a VersionId'),
+                                 ('omit_etag', 1, 'success without an ETag')):
+            with self.subTest(flag=flag):
+                self.fresh()
+                setattr(self.sim, flag, True)
+                self.assertEqual(self.main(), runner.EXIT_CLEANUP, self.stdout)
+                entry = self.report()['cleanup']['buckets'][index]
+                self.assertTrue(entry['possible_leftovers'])
+                self.assertEqual({item['why'] for item in entry['possible_leftovers']}, {why})
+
+    def test_a_delete_marker_answer_without_a_version_id_is_a_possible_leftover(self):
+        self.sim.faults.append((lambda item: item.get('operation') == 'DeleteObject'
+                                and item['key'].endswith('state/go1-25-dev.json'),
+                                lambda: _response(204, b'', {'x-amz-delete-marker': 'true'}), True))
+        report = self.run_report(runner.EXIT_CLEANUP)
+        reasons = {item['why'] for item in report['cleanup']['buckets'][0]['possible_leftovers']}
+        self.assertEqual(reasons, {'success without the VersionId of the delete marker'})
+
+    def test_an_own_delete_with_a_lost_response_is_decided_by_the_read_back(self):
+        for versioned in (True, False):
+            for applied in (True, False):
+                with self.subTest(versioned=versioned, applied=applied):
+                    self.fresh()
+                    bucket = runner.VERSIONED_BUCKET if versioned else runner.UNVERSIONED_BUCKET
+
+                    def lost(item, bucket=bucket, versioned=versioned):
+                        return (item['operation'] == 'DeleteObject' and item['bucket'] == bucket
+                                and item['key'].startswith(PREFIX)
+                                and (('versionId' in item['query']) if versioned
+                                     else 'if-match' in item['headers']))
+
+                    def raise_lost():
+                        raise botocore.exceptions.ConnectionClosedError(endpoint_url='https://simulated/')
+                    if applied:
+                        self.sim.lose_after_apply.append(lost)
+                    else:
+                        self.sim.faults.append((lost, raise_lost, True))
+                    code = self.main()
+                    entry = self.report()['cleanup']['buckets'][0 if versioned else 1]
+                    self.assertTrue(entry['delete_errors'], 'the lost answer is recorded, not decisive')
+                    if applied:
+                        self.assertEqual(code, runner.EXIT_PASS, self.stdout)
+                        self.assertEqual(entry['remaining'], 0)
+                    else:
+                        self.assertEqual(code, runner.EXIT_CLEANUP, self.stdout)
+                        self.assertEqual(entry['remaining'], 1)
+
+    def test_the_content_of_every_write_to_the_never_versioned_bucket_carries_the_token(self):
+        token = bytes(range(1, 17))
+        bodies = []
+        original = Simulator._PutObject
+
+        def keep(sim, bucket, key, entry, headers, body):
+            if bucket.name == runner.UNVERSIONED_BUCKET:
+                bodies.append(body)
+            return original(sim, bucket, key, entry, headers, body)
+        with mock.patch.object(Simulator, '_PutObject', keep):
+            self.assertEqual(self.main(token=token), runner.EXIT_PASS, self.stdout)
+        self.assertEqual(len(bodies), 5)
+        run_number = str(int.from_bytes(token, 'big') + 1).encode('ascii')
+        states = [body for body in bodies if b'artifact-state' in body]
+        self.assertEqual(len(states), 4)
+        self.assertTrue(all(run_number in body for body in states))
+        members = sc.UnitId('python3-13').unit.members
+        receipts = [body for body in bodies if b'artifact-state' not in body]
+        self.assertEqual(len(receipts), 1)
+        for member in members:
+            self.assertIn(hashlib.sha256(token + member.encode('utf-8')).hexdigest().encode('ascii'), receipts[0])
+        self.assertGreaterEqual(len(token) * 8, 128)
+
+    def test_the_default_token_is_random_per_run_and_at_least_128_bits(self):
+        sizes = []
+        real = runner.secrets.token_bytes
+
+        def record(count):
+            sizes.append(count)
+            return real(count)
+        with mock.patch.object(runner.secrets, 'token_bytes', record):
+            self.assertEqual(self.main(), runner.EXIT_PASS, self.stdout)
+        self.assertEqual(sizes, [runner.TOKEN_BYTES])
+        self.assertGreaterEqual(runner.TOKEN_BYTES * 8, 128)
+
+
+class DeleteGuardTests(CorrectionCase):
+    """F3: the observer refuses, before the send, a cleanup delete that names no creation of the run."""
+
+    def setUp(self):
+        super().setUp()
+        core = self.core()
+        session = runner.open_session(core, PROFILE)
+        names = {'versioned': runner.VERSIONED_BUCKET, 'unversioned': runner.UNVERSIONED_BUCKET}
+        self.observer = runner.Observer(runner.new_s3_client(session, 'us-east-1'), wire=runner.Wire(),
+                                        base_prefix=PREFIX, buckets=names, creations=runner.Creations(names))
+        self.key = PREFIX + 'k'
+        self.observer.creations.versions.append(('versioned', self.key, 'v-own', 'version'))
+        self.observer.creations.etags[('unversioned', self.key)] = '"own-etag"'
+        self.sim.buckets[runner.UNVERSIONED_BUCKET].append(self.key, _entry('null', b'x'))
+
+    def refused(self, role, **kwargs):
+        with self.assertRaises(runner.Refused):
+            self.observer.delete_physical(role, self.key, **kwargs)
+        self.assertEqual(self.sim.s3(), [], 'refused before the send')
+
+    def test_the_versioned_bucket_takes_only_a_recorded_version_id_or_a_marker_delete(self):
+        self.refused('versioned', version_id='v-foreign')
+        self.refused('versioned', version_id='v-own', if_match='"x"')
+        self.observer.delete_physical('versioned', self.key, 'v-own')
+        self.observer.delete_physical('versioned', self.key)  # a scenario's marker: names no version
+        self.assertEqual(len(self.sim.s3('DeleteObject')), 2)
+
+    def test_the_never_versioned_bucket_takes_only_if_match_with_the_recorded_etag(self):
+        self.refused('unversioned')
+        self.refused('unversioned', if_match='*')
+        self.refused('unversioned', if_match='"other-etag"')
+        self.refused('unversioned', version_id='null')
+        self.refused('unversioned', version_id='null', if_match='"own-etag"')
+        with self.assertRaises(runner.Refused):
+            self.observer.delete_physical('unversioned', PREFIX + 'other-key', if_match='"own-etag"')
+        self.assertEqual(self.sim.s3(), [])
+
+
+class OutDestinationTests(CorrectionCase):
+    """F4: --out is checked where it really lands, links resolved, and so are all its ancestors."""
+
+    def alias_to(self, target):
+        link = self.tmp / 'alias'
+        link.symlink_to(target, target_is_directory=True)
+        return link
+
+    def refused_out(self, out):
+        self.assertEqual(self.main(self.argv(out=str(out))), runner.EXIT_USAGE, self.stderr)
+        self.assert_no_aws()
+        self.assertIn('inside a Git worktree', self.stderr)
+
+    def test_a_direct_path_inside_git_is_refused(self):
+        (self.tmp / 'repo' / '.git').mkdir(parents=True)
+        self.refused_out(self.tmp / 'repo' / 'deep' / 'out')
+
+    def test_an_alias_to_a_directory_inside_git_is_refused_and_nothing_is_written(self):
+        (self.tmp / 'repo' / '.git').mkdir(parents=True)
+        (self.tmp / 'repo' / 'inner').mkdir()
+        link = self.alias_to(self.tmp / 'repo' / 'inner')
+        self.refused_out(link / 'report')
+        self.assertEqual(list((self.tmp / 'repo' / 'inner').iterdir()), [])
+
+    def test_a_dot_dot_path_that_reaches_git_is_refused(self):
+        (self.tmp / 'repo' / '.git').mkdir(parents=True)
+        (self.tmp / 'other').mkdir()
+        self.refused_out(self.tmp / 'other' / '..' / 'repo' / 'out')
+
+    def test_an_alias_whose_target_is_outside_git_works_and_writes_at_the_target(self):
+        target = self.tmp / 'real'
+        target.mkdir()
+        link = self.alias_to(target)
+        self.assertEqual(self.main(self.argv(out=str(link / 'report'))), runner.EXIT_PASS, self.stdout + self.stderr)
+        self.assertTrue((target / 'report' / 'report.json').is_file())
+
+    def test_a_dangling_link_as_the_destination_exists_for_this_purpose(self):
+        link = self.tmp / 'dangling'
+        link.symlink_to(self.tmp / 'nowhere')
+        self.assertEqual(self.main(self.argv(out=str(link))), runner.EXIT_USAGE)
+        self.assertIn('--out already exists', self.stderr)
+        self.assert_no_aws()
 
 
 if __name__ == '__main__':

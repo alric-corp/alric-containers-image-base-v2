@@ -15,7 +15,11 @@ The differences from §9 of CL-11 at the base, all imposed by the owner's decisi
 - the report and every line it prints are masked: account, ARNs, role, session and bucket names
   become fixed markers (as in KI-11), and a report with any residue is withheld;
 - ``--keep-objects`` and ``--with-tls-probe`` are refused: the owner's decision keeps them out of
-  this slice, so H-17 is NAO_EXECUTADO and the cleanup always runs.
+  this slice, so H-17 is NAO_EXECUTADO and the cleanup always runs;
+- the cleanup deletes only what this run created, proved by the success response of each write it sent
+  (the VersionId in the versioned bucket, the ETag with ``If-Match`` in the never-versioned one), and
+  never an item that only a listing shows (owner's contractual exception 6667177383 on #19, which changes
+  the application of §9.8).
 
 What sustains each boundary, and what it does not cover, is in README.md.
 """
@@ -30,6 +34,7 @@ import os
 import pathlib
 import platform
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -68,6 +73,7 @@ WINDOW_PATTERN = re.compile(r'[a-z0-9][a-z0-9-]{2,38}[a-z0-9]')  # §9.2
 ROLE_ARN_PATTERN = re.compile(r'arn:aws:iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_-]{1,64})')  # no path
 INSTANT_PATTERN = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
 SESSION_MAX = 64  # RoleSessionName of AssumeRoleWithWebIdentity
+TOKEN_BYTES = 16  # 128 bits of randomness per run in every write to the never-versioned bucket (F3)
 
 # §9.2: the runner refuses these instead of trusting that each client ignores them (REV-04).
 REFUSED_ENVIRONMENT = ('AWS_USE_FIPS_ENDPOINT', 'AWS_USE_DUALSTACK_ENDPOINT')
@@ -339,9 +345,11 @@ def _out_problems(out):
     path = pathlib.Path(out)
     if not path.is_absolute():
         return ['--out must be an absolute path']
-    if path.exists():
+    if os.path.lexists(path):  # a dangling link counts: mkdir would fail on it
         problems.append('--out already exists')
-    for ancestor in path.parents:
+    # The effective destination: every link resolved, so an alias cannot hide a worktree. Both chains of
+    # ancestors are checked, the one typed and the one the report would be written under.
+    for ancestor in (*path.parents, *path.resolve().parents):
         if (ancestor / '.git').exists():
             problems.append('--out is inside a Git worktree')
             break
@@ -400,7 +408,7 @@ def validate_run(args, environ, core, *, root, git=_git):
     if problems:
         raise UsageError(problems)
     return Run(args.profile, args.account, args.region, session, args.bucket, args.unversioned_bucket, args.window,
-               args.base_prefix, applied, pathlib.Path(args.out), only, match.group(0), match.group(2), sha,
+               args.base_prefix, applied, pathlib.Path(args.out).resolve(), only, match.group(0), match.group(2), sha,
                tuple(getattr(args, 'argv', ())))
 
 
@@ -510,6 +518,117 @@ def _instrument(holder, wire):
     events.register('after-call.s3', holder.capture)
 
 
+class Creations:
+    """What this run created, proved by the success response of each write it sent.
+
+    CL-11 §9.8 as the owner's exception 6667177383 changes it: the cleanup deletes only what is here.
+    A listing of the prefix never adds anything; it only reports what is left.
+
+    - versioned bucket: the ``VersionId`` of each ``PutObject`` and, of each ``DeleteObject`` without a
+      ``VersionId``, the one of the marker (with ``x-amz-delete-marker: true``);
+    - never-versioned bucket: the ETag of the last own ``PutObject`` of each key;
+    - a write whose answer does not prove what was stored (lost response, timeout, connection error, 5xx,
+      or a success without the VersionId or the ETag) is a possible leftover, never attributed by listing.
+
+    The proof is read off every client of the run (the drivers and the observer) from botocore's own
+    events, so an adapter that swallows the answer still leaves it here. shortcut: the ETag proves the
+    content, not the writer (README); revisit if the contract gives the writer an identity of its own.
+    """
+
+    def __init__(self, buckets):
+        self._roles = {name: role for role, name in buckets.items()}
+        self.versions = []   # (role, key, version_id, kind): kind is 'version' or 'marker'
+        self.etags = {}      # (role, key) -> ETag of the last own write in the never-versioned bucket
+        self.possible = []   # {'bucket': role, 'key', 'where', 'why'}
+        self.where = ''      # the scenario and step being run, for a possible leftover
+        self._open = []      # writes that were sent and have no answer yet
+
+    def role(self, bucket):
+        return self._roles.get(bucket)
+
+    def attach(self, client):
+        events = client.meta.events
+        events.register('before-parameter-build.s3', self._attempt)
+        events.register_last('before-send.s3', self._left)
+        events.register('after-call.s3', self._answered)
+
+    def has_version(self, role, key, version_id):
+        return any(item[:3] == (role, key, version_id) for item in self.versions)
+
+    def etag(self, role, key):
+        return self.etags.get((role, key))
+
+    def owned(self, role):
+        """(key, version id, ETag, kind) of every creation of this run in the bucket, in order."""
+        if role == 'versioned':
+            return [(key, version_id, None, kind) for owner, key, version_id, kind in self.versions
+                    if owner == role]
+        return [(key, None, etag, 'object') for (owner, key), etag in self.etags.items() if owner == role]
+
+    def settle(self):
+        """A write that left and was never answered is a possible leftover (a lost response)."""
+        for attempt in self._open:
+            if attempt['sent'] and not attempt['answered']:
+                self._possible(attempt, 'no answer: lost response, timeout or connection error')
+        self._open = []
+
+    def _possible(self, attempt, why):
+        self.possible.append({'bucket': attempt['role'], 'key': attempt['key'], 'where': attempt['where'],
+                              'why': why})
+
+    def _attempt(self, params=None, model=None, context=None, **kwargs):
+        operation = getattr(model, 'name', None)
+        role = self._roles.get(params.get('Bucket')) if isinstance(params, dict) else None
+        if not isinstance(context, dict) or role is None:
+            return None
+        # A write that stores something: every PutObject, and a DeleteObject that names no version (a
+        # marker in the versioned bucket). A delete by VersionId or by If-Match stores nothing.
+        if operation == 'PutObject' or (operation == 'DeleteObject' and role == 'versioned'
+                                        and 'VersionId' not in params and 'IfMatch' not in params):
+            attempt = {'operation': operation, 'role': role, 'key': params.get('Key'), 'where': self.where,
+                       'sent': False, 'answered': False}
+            context['ki08_creation'] = attempt
+            self._open.append(attempt)
+        return None
+
+    def _left(self, request=None, **kwargs):
+        attempt = (getattr(request, 'context', None) or {}).get('ki08_creation')
+        if attempt is not None:
+            attempt['sent'] = True
+        return None
+
+    def _answered(self, http_response=None, parsed=None, context=None, **kwargs):
+        attempt = context.get('ki08_creation') if isinstance(context, dict) else None
+        if attempt is None or http_response is None:
+            return None
+        attempt['answered'] = True
+        parsed = parsed if isinstance(parsed, dict) else {}
+        status = http_response.status_code
+        code = (parsed.get('Error') or {}).get('Code')
+        if 200 <= status < 300:
+            self._created(attempt, parsed)
+        elif status >= 500 or code in THROTTLING_CODES:  # same reading as inconclusive(): conservative
+            self._possible(attempt, f'{status} {code or ""}'.strip())
+        return None
+
+    def _created(self, attempt, parsed):
+        role, key = attempt['role'], attempt['key']
+        if attempt['operation'] == 'DeleteObject':
+            if parsed.get('DeleteMarker') is True and parsed.get('VersionId'):
+                self.versions.append((role, key, parsed['VersionId'], 'marker'))
+            else:
+                self._possible(attempt, 'success without the VersionId of the delete marker')
+        elif role == 'versioned':
+            if parsed.get('VersionId'):
+                self.versions.append((role, key, parsed['VersionId'], 'version'))
+            else:
+                self._possible(attempt, 'success without a VersionId')
+        elif parsed.get('ETag'):
+            self.etags[(role, key)] = parsed['ETag']
+        else:
+            self._possible(attempt, 'success without an ETag')
+
+
 TRANSPORTS = {
     # name: (region, bucket role, base prefix of the window?, expected owner, max_keys)
     'versioned': (REGION, 'versioned', True, ACCOUNT, None),
@@ -522,7 +641,7 @@ TRANSPORTS = {
 }
 
 
-def build_transports(session, config, wire):
+def build_transports(session, config, wire, creations):
     """One client per S3Transport (§9.4; P-06, B21), each from new_s3_client and the same session."""
     buckets = {'versioned': config.bucket, 'unversioned': config.unversioned_bucket}
     built = {}
@@ -532,6 +651,7 @@ def build_transports(session, config, wire):
                                 base_prefix=config.base_prefix if windowed else '', max_keys=max_keys)
         holder = Client(f'driver:{name}', client, Capture(), transport)
         _instrument(holder, wire)
+        creations.attach(client)
         built[name] = holder
     return built
 
@@ -545,15 +665,17 @@ class Observer:
     wire, before the send. It never sustains a hypothesis about the driver.
     """
 
-    def __init__(self, client, *, buckets, base_prefix, wire):
+    def __init__(self, client, *, buckets, base_prefix, wire, creations):
         self.holder = Client('observer', client, Capture())
         self._buckets = dict(buckets)
         self._names = frozenset(buckets.values())
         self._prefix = base_prefix
+        self.creations = creations
         events = client.meta.events
         events.register_first('before-parameter-build.s3', self._check_parameters)
         events.register_first('before-send.s3', self._check_wire)
         _instrument(self.holder, wire)
+        creations.attach(client)
 
     # boundary -------------------------------------------------------------------------------------
     def _check_parameters(self, params=None, model=None, **kwargs):
@@ -569,6 +691,8 @@ class Observer:
                 raise Refused(f'{operation}: the key is outside runs/<window>/')
         if operation == 'PutObject' and params.get('IfNoneMatch') != '*':
             raise Refused('PutObject: the observer writes only with If-None-Match: *')
+        if operation == 'DeleteObject':
+            self._check_delete(params)
         if operation == 'ListObjectVersions':
             if not isinstance(params.get('Prefix'), str) or not params['Prefix'].startswith(self._prefix):
                 raise Refused('ListObjectVersions: the prefix is missing or outside runs/<window>/')
@@ -577,6 +701,27 @@ class Observer:
             marker = params.get('KeyMarker')
             if marker is not None and (not isinstance(marker, str) or not marker.startswith(self._prefix)):
                 raise Refused('ListObjectVersions: the key marker is outside runs/<window>/')
+        return None
+
+    def _check_delete(self, params):
+        """A cleanup delete names a creation of this run (F3); a scenario's marker delete names no version.
+
+        Versioned bucket: no ``If-Match``, and a ``VersionId`` only if the run recorded it. Never-versioned
+        bucket: always ``If-Match`` with exactly the ETag the run recorded for that key (``*`` included),
+        and no ``VersionId``, which proves nothing there.
+        """
+        creations = self.creations
+        role = creations.role(params['Bucket'])
+        key, version_id, if_match = params['Key'], params.get('VersionId'), params.get('IfMatch')
+        if role == 'versioned':
+            if if_match is not None:
+                raise Refused('DeleteObject: no If-Match in the versioned bucket')
+            if version_id is not None and not creations.has_version(role, key, version_id):
+                raise Refused('DeleteObject: the VersionId is not a creation of this run')
+            return None
+        recorded = creations.etag(role, key)
+        if version_id is not None or recorded is None or if_match != recorded:
+            raise Refused('DeleteObject: the never-versioned bucket takes only If-Match with the recorded ETag')
         return None
 
     def _check_wire(self, request=None, **kwargs):
@@ -644,10 +789,12 @@ class Observer:
     def delete(self, role, logical, version_id=None):
         return self.delete_physical(role, self._prefix + logical, version_id)
 
-    def delete_physical(self, role, key, version_id=None):
+    def delete_physical(self, role, key, version_id=None, *, if_match=None):
         params = {'Bucket': self._buckets[role], 'Key': key}
         if version_id is not None:
             params['VersionId'] = version_id
+        if if_match is not None:
+            params['IfMatch'] = if_match
         return self._invoke('delete_object', **params)
 
     def put_if_absent(self, role, logical, body):
@@ -752,12 +899,15 @@ class Walk:
 class Context:
     """What a scenario sees: the transports, the observer, and the record of its steps."""
 
-    def __init__(self, *, transports, observer, base_prefix, masker, clock):
+    def __init__(self, *, transports, observer, base_prefix, masker, clock, token):
         self._transports = transports
         self.observer = observer
         self.base_prefix = base_prefix
         self.mask = masker
         self._clock = clock
+        # Random per run, at least 128 bits: the content of every write to the never-versioned bucket
+        # carries it, so the ETag of a write identifies that write and not only equal bytes (F3).
+        self.token = token
         self.scenario = None
         self.pagination = []
 
@@ -783,6 +933,16 @@ class Context:
     def checksum(data):
         return base64.b64encode(hashlib.sha256(data).digest()).decode('ascii')
 
+    def observation(self, step, label):
+        """A required observation of §9.6: the step must have succeeded, or the scenario fails (F1).
+
+        A refusal the contract does not name (a 403 on a read of the observer, say) is neither skipped nor
+        read as a valid observation. The 5xx, throttling and lost-response cases already stop the scenario
+        as INCONCLUSIVO inside ``call``. Returns whether the observation was made.
+        """
+        self.check(label, step.error is None, step.describe())
+        return step.error is None
+
     def check(self, name, ok, detail=''):
         self.checks.append({'check': name, 'ok': bool(ok), 'detail': self.mask(detail) if detail else ''})
 
@@ -800,6 +960,8 @@ class Context:
         step = Step(actor, call, bucket, key)
         before = holder._sends
         holder.capture.status, holder.capture.headers = None, {}
+        creations = self.observer.creations
+        outer, creations.where = creations.where, f'{self.scenario.id} {actor} {call}'
         started = time.monotonic()
         try:
             step.value = fn()
@@ -809,6 +971,9 @@ class Context:
             raise StopRun(f'{actor} {call}: {type(error).__name__}') from error
         except (StorageError, ResponseLost, PortError) as error:
             step.error = error
+        finally:
+            creations.settle()
+            creations.where = outer
         self._finish(step, holder, before, started)
         if step.error is not None and inconclusive(step.error):
             raise Inconclusive(f'{actor} {call}: {step.describe()}')
@@ -985,8 +1150,9 @@ def preflight(session, core, config, *, clock, wire, masker):
         result = stop()
         result.identity = identity
         return result
-    observer = Observer(new_s3_client(session, REGION), wire=wire, base_prefix=config.base_prefix,
-                        buckets={'versioned': config.bucket, 'unversioned': config.unversioned_bucket})
+    names = {'versioned': config.bucket, 'unversioned': config.unversioned_bucket}
+    observer = Observer(new_s3_client(session, REGION), wire=wire, base_prefix=config.base_prefix, buckets=names,
+                        creations=Creations(names))
     observer_endpoint = observer.holder.client.meta.endpoint_url
     if not check('observer endpoint', S3_ENDPOINT, observer_endpoint, observer_endpoint == S3_ENDPOINT):
         return Preflight(False, checks, sts_endpoint=endpoint, identity=identity)
@@ -1035,46 +1201,73 @@ def _describe(error):
     return type(error).__name__
 
 
-# -- cleanup (§9.8) -----------------------------------------------------------------------------------
+# -- cleanup (§9.8, as the owner's exception 6667177383 changes it) ----------------------------------
 
 def cleanup(observer, base_prefix, masker):
-    """Every version and delete marker under runs/<window>/, in both buckets, deleted by VersionId.
+    """Delete what this run created, and only that, then read the prefix back.
 
-    The ownership boundary is the window prefix: the preflight found it empty before the first write,
-    the concurrency group of the workflow runs one conformance at a time, and the workflow refuses a
-    re-run of the same dispatch. What this does not cover is in README.md (KI-11 F1).
+    The deletions come from the creation record (``observer.creations``): in the versioned bucket each
+    VersionId of a version or marker the run's own responses proved, in the never-versioned bucket the key
+    with ``If-Match`` and the ETag of the last own write. A listing never adds to the record; it only
+    decides the result. Reading ``runs/<window>/`` back, an item that is not in the record is preserved
+    and reported as of unproven origin, an own creation still there is a failed deletion, and a write
+    whose answer did not prove what was stored is a possible leftover. Only an empty prefix, with no
+    unproven item and no possible leftover, is PASS. What this does not cover is in README.md.
     """
+    creations = observer.creations
     report = {'result': 'PASS', 'buckets': []}
     for role in ('versioned', 'unversioned'):
         entry = {'bucket': masker(observer.bucket(role)), 'deleted_versions': 0, 'deleted_markers': 0,
-                 'refused_outside_prefix': 0, 'errors': [], 'remaining': None}
+                 'refused_outside_prefix': 0, 'deleted': [], 'preserved': [], 'delete_errors': [], 'errors': [],
+                 'possible_leftovers': [{'key': masker(item['key']), 'where': masker(item['where']),
+                                         'why': item['why']}
+                                        for item in creations.possible if item['bucket'] == role],
+                 'remaining': None}
         report['buckets'].append(entry)
+        own = []
+        for key, version_id, etag, kind in creations.owned(role):
+            if not isinstance(key, str) or not key.startswith(base_prefix):
+                entry['refused_outside_prefix'] += 1
+                continue
+            own.append((key, version_id, etag, kind))
+            try:
+                observer.delete_physical(role, key, version_id, if_match=etag)
+            except (StorageError, ResponseLost, Refused) as error:
+                # Not decisive: a lost response may have been applied. The read-back below decides.
+                entry['delete_errors'].append(f'{masker(key)}: {_describe(error)}')
         try:
             pages = observer.list_versions(role, '')
         except (StorageError, ResponseLost, Refused) as error:
-            entry['errors'].append(f'listing: {_describe(error)}')
+            entry['errors'].append(f'reading back: {_describe(error)}')
             report['result'] = 'FAIL'
             continue
-        for page in pages:
-            for kind, items in (('deleted_versions', page.get('Versions', [])),
-                                ('deleted_markers', page.get('DeleteMarkers', []))):
-                for item in items:
-                    key, version_id = item.get('Key'), item.get('VersionId')
-                    if not isinstance(key, str) or not key.startswith(base_prefix) or not version_id:
-                        entry['refused_outside_prefix'] += 1
-                        continue
-                    try:
-                        observer.delete_physical(role, key, version_id)
-                        entry[kind] += 1
-                    except (StorageError, ResponseLost, Refused) as error:
-                        entry['errors'].append(f'{masker(key)}: {_describe(error)}')
-        try:
-            remaining = observer.list_versions(role, '')
-            entry['remaining'] = sum(len(page.get('Versions', [])) + len(page.get('DeleteMarkers', []))
-                                     for page in remaining)
-        except (StorageError, ResponseLost, Refused) as error:
-            entry['errors'].append(f'reading back: {_describe(error)}')
-        if entry['errors'] or entry['remaining'] != 0 or entry['refused_outside_prefix']:
+        listed = [('version', item) for page in pages for item in page.get('Versions', [])]
+        listed += [('marker', item) for page in pages for item in page.get('DeleteMarkers', [])]
+        entry['remaining'] = len(listed)
+        present = set()
+        for kind, item in listed:
+            key, version_id = item.get('Key'), item.get('VersionId')
+            if not isinstance(key, str) or not key.startswith(base_prefix) or not version_id:
+                entry['refused_outside_prefix'] += 1
+                continue
+            mine = {(own_key, own_version, own_etag) for own_key, own_version, own_etag, _ in own}
+            if role == 'versioned':
+                own_item = (key, version_id, None) in mine
+                present.add((key, version_id))
+            else:
+                own_item = kind == 'version' and (key, None, item.get('ETag')) in mine
+                present.add(key)
+            if own_item:
+                entry['delete_errors'].append(f'{masker(key)}: still there after the delete')
+            else:
+                entry['preserved'].append({'key': masker(key), 'version_id': version_id, 'kind': kind,
+                                           'why': 'not in the creation record of this run'})
+        for key, version_id, etag, kind in own:
+            if ((key, version_id) if role == 'versioned' else key) not in present:
+                entry['deleted'].append({'key': masker(key), 'version_id': version_id, 'kind': kind})
+                entry['deleted_markers' if kind == 'marker' else 'deleted_versions'] += 1
+        if (entry['errors'] or entry['remaining'] != 0 or entry['refused_outside_prefix']
+                or entry['possible_leftovers']):
             report['result'] = 'FAIL'
     return report
 
@@ -1132,7 +1325,9 @@ def plan_document(plan):
         'contract': 'CL-11', 'command': 'plan', 'window': plan.window, 'base_prefix': plan.base_prefix,
         'preflight_calls': ['sts GetCallerIdentity', 'observer HeadBucket', 'observer GetBucketVersioning',
                             'observer ListObjectVersions (runs/<window>/, MaxKeys 1)', 'observer GetBucketPolicy'],
-        'cleanup_calls': ['observer ListObjectVersions (runs/<window>/)', 'observer DeleteObject (VersionId)'],
+        'cleanup_calls': ['observer DeleteObject (VersionId of a version or marker this run created)',
+                          'observer DeleteObject (If-Match with the ETag of the last own write of a key)',
+                          'observer ListObjectVersions (runs/<window>/, to read back)'],
         'scenarios': [{'id': scenario.id, 'title': scenario.title, 'hypotheses': list(scenario.hypotheses),
                        'expected': scenario.expected, 'selected': scenario.id in plan.only,
                        'transports': list(scenario.transports), 'calls': list(scenario.calls),
@@ -1147,7 +1342,7 @@ def _versions():
             'urllib3': urllib3.__version__}
 
 
-def execute(config, core, *, clock):
+def execute(config, core, *, clock, token=None):
     """Preflight, scenarios and cleanup of one run; returns (exit code, report document)."""
     masker = Masker(role_arn=config.role_arn, role_name=config.role_name, session_name=config.session_name)
     started = clock()
@@ -1169,13 +1364,14 @@ def execute(config, core, *, clock):
         document['scenarios'] = [{'id': scenario.id, 'result': sc.NAO_EXECUTADO, 'notes': ['NO_GO']}
                                  for scenario in sc.SCENARIOS]
         document['hypotheses'] = sc.classify(results, {})
-        document['unverified'] = sc.unverified(results)
+        document['unverified'] = sc.unverified(results, {})
         document['finished_at'] = _instant(clock())
         document['exit_code'] = EXIT_NO_GO
         return EXIT_NO_GO, document, masker
-    transports = build_transports(session, config, wire)
+    transports = build_transports(session, config, wire, checked.observer.creations)
+    token = secrets.token_bytes(TOKEN_BYTES) if token is None else token
     ctx = Context(transports=transports, observer=checked.observer, base_prefix=config.base_prefix,
-                  masker=masker, clock=clock)
+                  masker=masker, clock=clock, token=token)
     results, records, facts = {}, [], {}
     previous = _signals(_interrupt, signal.default_int_handler)
     try:
@@ -1193,7 +1389,7 @@ def execute(config, core, *, clock):
     document['scenarios'] = records
     document['pagination'] = ctx.pagination
     document['hypotheses'] = sc.classify(results, facts)
-    document['unverified'] = sc.unverified(results)
+    document['unverified'] = sc.unverified(results, facts)
     document['finished_at'] = _instant(clock())
     code = exit_code(results, document['cleanup'])
     document['exit_code'] = code
@@ -1224,7 +1420,7 @@ def _utc_now():
 
 
 def main(argv, *, environ=None, root=None, git=_git, clock=_utc_now, core_factory=botocore.session.Session,
-         stdout=None, stderr=None):
+         stdout=None, stderr=None, token=None):
     environ = os.environ if environ is None else environ
     root = pathlib.Path(__file__).resolve().parents[2] if root is None else root
     stdout = sys.stdout if stdout is None else stdout
@@ -1245,7 +1441,7 @@ def main(argv, *, environ=None, root=None, git=_git, clock=_utc_now, core_factor
         for problem in error.problems:
             stderr.write(masker(f'usage: {problem}') + '\n')
         return EXIT_USAGE
-    code, document, masker = execute(config, core, clock=clock)
+    code, document, masker = execute(config, core, clock=clock, token=token)
     digest = write_report(config.out, document, masker)
     if digest is None:
         stderr.write('the masked report was withheld: the masking left a value; see report-withheld.txt\n')

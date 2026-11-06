@@ -12,7 +12,8 @@ derives its own records by changing the unit, the artifact or the ``op_id`` (§9
 What each response of S3 means is the contract's expectation (CL-11 §9.6), observed in the run;
 the facts CL-11 marks [P] or [N] are recorded as observed, never presumed (lesson 2).
 """
-from dataclasses import dataclass
+import hashlib
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -54,10 +55,17 @@ def op(run: int) -> OperationId:
 V1_OP = op(200)
 
 
-def receipt(unit: str, op_id: OperationId, variant: int = 0) -> TerminalReceipt:
-    """V1 with another unit or op_id; ``variant`` moves completed_at to give other bytes."""
+def receipt(unit: str, op_id: OperationId, variant: int = 0, token: bytes = None) -> TerminalReceipt:
+    """V1 with another unit or op_id; ``variant`` moves completed_at to give other bytes.
+
+    With a ``token`` (a write to the never-versioned bucket) each digest is derived from it, so the bytes
+    of the receipt, and the ETag of its write, are the ones of this run alone (F3).
+    """
     members = UnitId(unit).unit.members
     digests = tuple((member, 'sha256:' + 'abcdef'[index % 6] * 64) for index, member in enumerate(members))
+    if token is not None:
+        digests = tuple((member, 'sha256:' + hashlib.sha256(token + member.encode('utf-8')).hexdigest())
+                        for member in members)
     return TerminalReceipt(
         unit=UnitId(unit), op_id=op_id, environment=DEV, release=RELEASE, status=TerminalStatus.PROMOTED,
         completed_at=COMPLETED_AT.replace(microsecond=COMPLETED_AT.microsecond + variant), digests=digests)
@@ -75,6 +83,15 @@ def state_s1(artifact: str) -> ArtifactState:
     return ArtifactState(environment=DEV, artifact=artifact,
                          hold=Hold(HoldCause.WRITE_IN_PROGRESS, 'stable write in progress',
                                    pending=RELEASE, operation=V1_OP))
+
+
+def tokened_state(artifact: str, token: bytes) -> ArtifactState:
+    """S1 whose hold names an operation run taken from the token (128 bits or more), for a write to the
+    never-versioned bucket (F3): the op_id is a field the derived records already vary (§9.4)."""
+    state = state_s1(artifact)
+    run = int.from_bytes(token, 'big') + 1
+    return replace(state, hold=replace(state.hold, operation=OperationId(OperationAction.PROMOTE,
+                                                                         RunAttempt(run, 1))))
 
 
 def state_s2(artifact: str) -> ArtifactState:
@@ -166,7 +183,7 @@ def h01(ctx):
                   [entry.version_id for entry in page.value.entries] == [put.value])
     raw = ctx.call('observer', 'ListObjectVersions', 'versioned', key,
                    lambda: ctx.observer.list_versions('versioned', key))
-    if raw.error is None:
+    if ctx.observation(raw, 'the observer lists the key to record the final page'):
         last = raw.value[-1]
         present = [name for name in ('NextKeyMarker', 'NextVersionIdMarker') if name in last]
         ctx.fact('final_page_next_markers', 'omitted' if not present
@@ -202,7 +219,7 @@ def h03(ctx):
               storage(put, 412, 'PreconditionFailed'), put.describe())
     listed = ctx.call('observer', 'ListObjectVersions', 'versioned', key,
                       lambda: ctx.observer.list_versions('versioned', key))
-    if listed.error is None:
+    if ctx.observation(listed, 'the observer lists the key'):
         versions, markers = versions_of(listed.value, ctx.physical(key))
         ctx.check('the observer lists one version, the original, and no marker',
                   len(versions) == 1 and not markers, f'{len(versions)} versions, {len(markers)} markers')
@@ -215,11 +232,15 @@ def h04(ctx):
     for label, key, record, interleaved, expected in (
             ('same bytes', same_key, same, encode_receipt(same), 'ALREADY_PRESENT'),
             ('other bytes', other_key, mine, encode_receipt(theirs), 'RecordConflict')):
-        proxy = ctx.counting('versioned', before_put=lambda k, body, data=interleaved: ctx.call(
-            'observer', 'PutObject (If-None-Match)', 'versioned', k,
-            lambda: ctx.observer.put_if_absent('versioned', k, data)))
+        interleaving = []
+        proxy = ctx.counting('versioned', before_put=lambda k, body, data=interleaved, seen=interleaving: seen.append(
+            ctx.call('observer', 'PutObject (If-None-Match)', 'versioned', k,
+                     lambda: ctx.observer.put_if_absent('versioned', k, data))))
         result = ctx.call('adapter:versioned', 'S3TerminalReceipts.create', 'versioned', key,
                           lambda: S3TerminalReceipts(proxy).create(record))
+        ctx.check(f'{label}: the interleaved observer write is accepted',
+                  len(interleaving) == 1 and interleaving[0].error is None,
+                  interleaving[0].describe() if interleaving else 'not made')
         if expected == 'ALREADY_PRESENT':
             ok = result.value is CreateOutcome.ALREADY_PRESENT
         else:
@@ -245,7 +266,7 @@ def h05(ctx):
               second.describe())
     listed = ctx.call('observer', 'ListObjectVersions', 'versioned', key,
                       lambda: ctx.observer.list_versions('versioned', key))
-    if listed.error is None:
+    if ctx.observation(listed, 'the observer lists the key'):
         versions, markers = versions_of(listed.value, ctx.physical(key))
         ctx.check('the listing shows the new version, the marker and V1',
                   sorted(versions) == sorted([first.value, second.value]) and len(markers) == 1,
@@ -278,7 +299,7 @@ def h06(ctx):
             ctx.fact(f"denied_message_{key.split('/')[2]}", ctx.mask(put.error.message))
         listed = ctx.call('observer', 'ListObjectVersions', 'versioned', key,
                           lambda k=key: ctx.observer.list_versions('versioned', k))
-        if listed.error is None:
+        if ctx.observation(listed, f"the observer lists the {key.split('/')[2]} key"):
             versions, markers = versions_of(listed.value, ctx.physical(key))
             ctx.check(f"the observer lists nothing at the {key.split('/')[2]} key", not versions and not markers)
     control_key = state_key('dotnet10-dev')
@@ -327,7 +348,11 @@ def h08(ctx):
     get = ctx.call('driver:versioned', 'get', 'versioned', key, lambda: ctx.transport('versioned').get(key))
     ctx.check('get of the current marker is StorageError(404, ...)', storage(get, 404), get.describe())
     seen = ctx.call('observer', 'GetObject', 'versioned', key, lambda: ctx.observer.get('versioned', key))
-    ctx.fact('delete_marker_header', seen.headers.get('x-amz-delete-marker'))
+    # The observation of the contract is a negative answer: the 404 of the marker, with or without a body.
+    # Any other refusal (a 403, say) is not that observation.
+    ctx.check('the observer reads the marker and gets a 404', storage(seen, 404), seen.describe())
+    if storage(seen, 404):
+        ctx.fact('delete_marker_header', seen.headers.get('x-amz-delete-marker'))
     read = ctx.call('adapter:versioned', 'S3UnitStates.read', 'versioned', key, lambda: states.read(DEV, artifact))
     if storage(get, 404, 'NoSuchKey'):
         ctx.fact('code', 'NoSuchKey')
@@ -365,20 +390,21 @@ def h10(ctx):
     unversioned, paged = ctx.transport('unversioned'), ctx.transport('unversioned_paged')
     key_a = state_key('nodejs22-dev')
     put = ctx.call('driver:unversioned', 'put', 'unversioned', key_a,
-                   lambda: unversioned.put(key_a, encode_state(state_s1('nodejs22-dev'))))
+                   lambda: unversioned.put(key_a, encode_state(tokened_state('nodejs22-dev', ctx.token))))
     ctx.check('(a) the put is accepted', put.error is None, put.describe())
     if put.error is None:
         ctx.fact('a_version_id', put.value)
         if put.value is not None:
             ctx.observed('(a) the unversioned put returned a VersionId')
-    record = receipt('python3-13', op(1001))
+    record = receipt('python3-13', op(1001), token=ctx.token)
     created = ctx.call('adapter:unversioned', 'S3TerminalReceipts.create', 'unversioned',
                        receipt_key('python3-13', op(1001)), lambda: S3TerminalReceipts(unversioned).create(record))
     ctx.check('(b) create gives RecordIntegrityError with write_accepted=True',
               raised(created, RecordIntegrityError) and 'write_accepted=True' in str(created.error), created.describe())
     for artifact in ('nodejs24', 'nodejs24-dev'):
         written = ctx.call('driver:unversioned', 'put', 'unversioned', state_key(artifact),
-                           lambda a=artifact: unversioned.put(state_key(a), encode_state(state_s1(a))))
+                           lambda a=artifact: unversioned.put(state_key(a),
+                                                              encode_state(tokened_state(a, ctx.token))))
         ctx.check(f'(c) the put of {artifact} is accepted', written.error is None, written.describe())
     pages = ctx.walk('unversioned_paged', 'unversioned', 'v2/DEV/state/nodejs24')
     ctx.check('(c) two pages of one key each, the continuation reaching page 2', pages.sizes == [1, 1]
@@ -390,7 +416,7 @@ def h10(ctx):
     states = S3UnitStates(unversioned)
     key_d = state_key('python3-13')
     written = ctx.call('adapter:unversioned', 'S3UnitStates.write', 'unversioned', key_d,
-                       lambda: states.write(state_s1('python3-13')))
+                       lambda: states.write(tokened_state('python3-13', ctx.token)))
     ctx.check('(d) S3UnitStates.write is confirmed', written.error is None, written.describe())
 
 
@@ -440,7 +466,7 @@ def h14(ctx):
         ctx.check(f'read gives {label}', read.value == state, read.describe())
     listed = ctx.call('observer', 'ListObjectVersions', 'versioned', key,
                       lambda: ctx.observer.list_versions('versioned', key))
-    if listed.error is None:
+    if ctx.observation(listed, 'the observer lists the key'):
         versions, markers = versions_of(listed.value, ctx.physical(key))
         ctx.check('the observer lists two versions on the key', len(versions) == 2 and not markers,
                   f'{len(versions)} versions, {len(markers)} markers')
@@ -455,12 +481,15 @@ def h15(ctx):
     get = ctx.call('driver:versioned', 'get', 'versioned', key, lambda: ctx.transport('versioned').get(key))
     ctx.check('the get concludes with the written bytes', get.error is None and get.value == body, get.describe())
     seen = ctx.call('observer', 'GetObject', 'versioned', key, lambda: ctx.observer.get('versioned', key))
-    header = seen.headers.get('x-amz-checksum-sha256')
-    ctx.fact('x_amz_checksum_sha256', 'absent' if header is None else 'equal' if header == expected else 'different')
-    if header is None:
-        ctx.observed('no x-amz-checksum-sha256 on the read: the validation on read is not active')
-    else:
-        ctx.check('x-amz-checksum-sha256 is the SHA-256 of the bytes, in base64', header == expected)
+    # A read that failed shows nothing about the header: only a successful read can be OBSERVADO for its absence.
+    if ctx.observation(seen, 'the observer reads the key'):
+        header = seen.headers.get('x-amz-checksum-sha256')
+        ctx.fact('x_amz_checksum_sha256', 'absent' if header is None else 'equal' if header == expected
+                 else 'different')
+        if header is None:
+            ctx.observed('no x-amz-checksum-sha256 on the read: the validation on read is not active')
+        else:
+            ctx.check('x-amz-checksum-sha256 is the SHA-256 of the bytes, in base64', header == expected)
 
 
 def h16(ctx):
@@ -582,6 +611,13 @@ REQUIRED = tuple(scenario.id for scenario in SCENARIOS if scenario.id != 'H-17')
 # CONFIRMADA_HOSPEDADA; any FAIL, DIVERGENTE; otherwise NAO_EXERCITADA. One with ``fact`` is decided by
 # the observed value of that fact against ``expected``, once its scenario concluded.
 
+# What H-10 shows for the premises about null: five different keys, each written once, in a bucket that was
+# never versioned (not one with versioning suspended). The rest of the premises is not observed (F2).
+H10_OBSERVED = ('five different keys of a never-versioned bucket, each written once; no VersionId on the put; '
+                "NextVersionIdMarker 'null' on page 1 of the listing")
+H10_NOT_OBSERVED = ('the replacement of a key by a second write (no key is written twice)',
+                    'versioning suspended (the bucket was never versioned)', 'that null fixes nothing')
+
 HYPOTHESES = (
     {'id': 'KI-03 #1', 'origin': 'KI-03, premise 1', 'statement': 'PutObject with If-None-Match: * gives 412 over a '
      'live current version; the first to complete wins', 'scenarios': ('H-02', 'H-03', 'H-04')},
@@ -591,8 +627,9 @@ HYPOTHESES = (
      '403 is never absence', 'scenarios': ('H-11', 'H-12')},
     {'id': 'KI-03 #4', 'origin': 'KI-03, premise 4', 'statement': 'GET of the versionId of a delete marker gives 405',
      'scenarios': ('H-09',)},
-    {'id': 'KI-03 #5', 'origin': 'KI-03, premise 5', 'statement': 'without versioning the version is null and is '
-     'replaced; null fixes nothing', 'scenarios': ('H-10',)},
+    {'id': 'KI-03 #5', 'origin': 'KI-03, premise 5', 'statement': 'H-10, in a bucket that was never versioned: the '
+     'put returns no VersionId and the listing marker of page 1 is null',
+     'observed': H10_OBSERVED, 'not_observed': H10_NOT_OBSERVED, 'scenarios': ('H-10',)},
     {'id': 'KI-03 #7', 'origin': 'KI-03, premise 7, by analogy with ListObjectVersions', 'statement': 'pages are '
      'truncated with a continuation and never silently partial', 'scenarios': ('H-07',)},
     {'id': 'KI-04 §5 412/409', 'origin': 'KI-04 §5, documented', 'statement': '412 on a conditional create over a '
@@ -603,8 +640,9 @@ HYPOTHESES = (
     {'id': 'KI-04 §5 404/403/405', 'origin': 'KI-04 §5, documented', 'statement': '404 with ListBucket and 403 '
      'without; 403 is not absence; 405 for the versionId of a delete marker', 'scenarios': ('H-08', 'H-09', 'H-11',
                                                                                              'H-12')},
-    {'id': 'KI-04 §5 null', 'origin': 'KI-04 §5, documented', 'statement': 'null under suspended or disabled '
-     'versioning, replaceable', 'scenarios': ('H-10',)},
+    {'id': 'KI-04 §5 null', 'origin': 'KI-04 §5, documented', 'statement': 'H-10, in a bucket that was never '
+     'versioned: the null of the put and of the listing', 'observed': H10_OBSERVED,
+     'not_observed': H10_NOT_OBSERVED, 'scenarios': ('H-10',)},
     {'id': 'KI-04 §5 ListObjectVersions', 'origin': 'KI-04 §5, documented', 'statement': 'prefix, max-keys, both '
      'markers, IsTruncated and the Next markers; versions and delete markers listed',
      'scenarios': ('H-01', 'H-07', 'H-10')},
@@ -656,8 +694,11 @@ def classify(results: dict, facts: dict) -> list:
                 status = CONFIRMADA
             else:
                 status = NAO_EXERCITADA
-        rows.append({'id': item['id'], 'origin': item['origin'], 'statement': item['statement'],
-                     'decided_by': list(decided_by), 'classification': status})
+        row = {'id': item['id'], 'origin': item['origin'], 'statement': item['statement'],
+               'decided_by': list(decided_by), 'classification': status}
+        if 'observed' in item:  # the part observed, apart from the premises left unobserved (F2)
+            row['observed'], row['not_observed'] = item['observed'], list(item['not_observed'])
+        rows.append(row)
     return rows
 
 
@@ -669,7 +710,7 @@ UNVERIFIED = (
     ('U-03', '409 races', 'real concurrency, optional (§9.11)', 'T-17', 'Indeterminate', ()),
     ('U-04', 'whether a write answered 5xx was applied', 'not observable', '-', 'Indeterminate', ()),
     ('U-05', "S3 errors without an XML body (code '404')", 'depends on the service', 'T-28', 'Indeterminate',
-     ('H-08',)),
+     ('H-08',)),  # OBSERVADO only when H-08 got the 404 without a body (F2)
     ('U-06', 'a corrupted IsTruncated without markers', 'limit of botocore (§5.4)', '-', 'declared residual risk', ()),
     ('U-07', 's3:ListBucket with a prefix condition and the 404 (S3-04)', 'depends on CL-10', '-',
      'AccessDenied, never None', ('H-12',)),
@@ -680,10 +721,12 @@ UNVERIFIED = (
 )
 
 
-def unverified(results: dict) -> list:
+def unverified(results: dict, facts: dict) -> list:
     rows = []
     for ident, item, reason, offline, fallback, scenarios in UNVERIFIED:
         observed = scenarios and all(results.get(scenario) in (PASS, OBSERVADO) for scenario in scenarios)
+        if ident == 'U-05':  # the case itself, not the result of the scenario: an error with no XML body
+            observed = observed and facts.get('H-08', {}).get('code') == '404'
         if ident == 'U-04':
             status = 'PERMANENTE'
         elif ident == 'U-06':
