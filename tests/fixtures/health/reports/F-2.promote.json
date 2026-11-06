@@ -1,0 +1,803 @@
+{
+  "command": "promote",
+  "configuration": {
+    "account": "123456789012",
+    "authorized_window": "dev-2026101901",
+    "clock": "system",
+    "environment": "DEV",
+    "fixed_now": null,
+    "policies_dir": "/checkout/policies",
+    "profile": "example-operator",
+    "records": {
+      "base_prefix": "",
+      "bucket": "123456789012-example-records-dev",
+      "policy_deny_sids": []
+    },
+    "region": "us-east-1",
+    "registry": {
+      "repository_prefix": "image-base-"
+    },
+    "role_arn": "arn:aws:iam::123456789012:role/example-operator"
+  },
+  "environment": "DEV",
+  "error": null,
+  "execution": {
+    "aggregate_ready": false,
+    "attempt": "ENDED",
+    "cause": "PORT_ERROR",
+    "detail": "AccessDenied: write: put 'v2/DEV/state/python3-13.json': status=403 code=AccessDenied: ; write_accepted=False",
+    "promoted": [
+      "go1-26"
+    ],
+    "replan": {
+      "decisions": [
+        {
+          "environment": "DEV",
+          "ready_at": null,
+          "reasons": [],
+          "release": {
+            "producer": {
+              "owner_id": 10,
+              "repository": "factory/v1",
+              "repository_id": 100
+            },
+            "release_id": "r99-a1"
+          },
+          "status": "CURRENT"
+        },
+        {
+          "environment": "DEV",
+          "ready_at": null,
+          "reasons": [],
+          "release": {
+            "producer": {
+              "owner_id": 10,
+              "repository": "factory/v1",
+              "repository_id": 100
+            },
+            "release_id": "r100-a1"
+          },
+          "status": "ELIGIBLE"
+        }
+      ],
+      "environment": "DEV",
+      "history": [],
+      "now": "2026-10-19T12:00:00.000000Z",
+      "observations": [
+        {
+          "environment": "DEV",
+          "stable": [
+            {
+              "artifact": "go1-26",
+              "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026b0",
+              "environment": "DEV"
+            },
+            {
+              "artifact": "go1-26-dev",
+              "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026b1",
+              "environment": "DEV"
+            }
+          ],
+          "states": [
+            {
+              "artifact": "go1-26",
+              "current": {
+                "producer": {
+                  "owner_id": 10,
+                  "repository": "factory/v1",
+                  "repository_id": 100
+                },
+                "release_id": "r99-a1"
+              },
+              "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026b0",
+              "environment": "DEV",
+              "hold": null,
+              "watermark": {
+                "producer": {
+                  "owner_id": 10,
+                  "repository": "factory/v1",
+                  "repository_id": 100
+                },
+                "release_id": "r99-a1"
+              }
+            },
+            {
+              "artifact": "go1-26-dev",
+              "current": {
+                "producer": {
+                  "owner_id": 10,
+                  "repository": "factory/v1",
+                  "repository_id": 100
+                },
+                "release_id": "r99-a1"
+              },
+              "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026b1",
+              "environment": "DEV",
+              "hold": null,
+              "watermark": {
+                "producer": {
+                  "owner_id": 10,
+                  "repository": "factory/v1",
+                  "repository_id": 100
+                },
+                "release_id": "r99-a1"
+              }
+            }
+          ],
+          "unit": "go1-26"
+        },
+        {
+          "environment": "DEV",
+          "stable": [
+            {
+              "artifact": "python3-13",
+              "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026ba",
+              "environment": "DEV"
+            }
+          ],
+          "states": [
+            {
+              "artifact": "python3-13",
+              "current": {
+                "producer": {
+                  "owner_id": 10,
+                  "repository": "factory/v1",
+                  "repository_id": 100
+                },
+                "release_id": "r99-a1"
+              },
+              "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026ba",
+              "environment": "DEV",
+              "hold": null,
+              "watermark": {
+                "producer": {
+                  "owner_id": 10,
+                  "repository": "factory/v1",
+                  "repository_id": 100
+                },
+                "release_id": "r99-a1"
+              }
+            }
+          ],
+          "unit": "python3-13"
+        },
+        {
+          "environment": "DEV",
+          "stable": [
+            {
+              "artifact": "python3-14",
+              "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bc",
+              "environment": "DEV"
+            }
+          ],
+          "states": [
+            {
+              "artifact": "python3-14",
+              "current": {
+                "producer": {
+                  "owner_id": 10,
+                  "repository": "factory/v1",
+                  "repository_id": 100
+                },
+                "release_id": "r99-a1"
+              },
+              "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bc",
+              "environment": "DEV",
+              "hold": null,
+              "watermark": {
+                "producer": {
+                  "owner_id": 10,
+                  "repository": "factory/v1",
+                  "repository_id": 100
+                },
+                "release_id": "r99-a1"
+              }
+            }
+          ],
+          "unit": "python3-14"
+        }
+      ],
+      "op_id": "op-promote-r200-a1",
+      "operation": {
+        "environment": "DEV",
+        "op_id": "op-promote-r200-a1",
+        "reason": "",
+        "release": {
+          "producer": {
+            "owner_id": 10,
+            "repository": "factory/v1",
+            "repository_id": 100
+          },
+          "release_id": "r100-a1"
+        },
+        "units": [
+          "go1-26",
+          "python3-13",
+          "python3-14"
+        ]
+      },
+      "release": {
+        "images": [
+          {
+            "artifact": "go1-26",
+            "build_tag": "191026-1200-r100-a1",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002714"
+          },
+          {
+            "artifact": "go1-26-dev",
+            "build_tag": "191026-1200-r100-a1",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002715"
+          },
+          {
+            "artifact": "python3-13",
+            "build_tag": "191026-1200-r100-a1",
+            "digest": "sha256:000000000000000000000000000000000000000000000000000000000000271e"
+          },
+          {
+            "artifact": "python3-14",
+            "build_tag": "191026-1200-r100-a1",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002720"
+          }
+        ],
+        "ref": {
+          "producer": {
+            "owner_id": 10,
+            "repository": "factory/v1",
+            "repository_id": 100
+          },
+          "release_id": "r100-a1"
+        },
+        "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "units": [
+          "go1-26",
+          "python3-13",
+          "python3-14"
+        ]
+      },
+      "requested": null,
+      "resume": false,
+      "status": "EXECUTABLE",
+      "units": [
+        {
+          "decision": {
+            "environment": "DEV",
+            "ready_at": null,
+            "reasons": [],
+            "release": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r100-a1"
+            },
+            "status": "ELIGIBLE"
+          },
+          "unit": "go1-26"
+        },
+        {
+          "decision": {
+            "environment": "DEV",
+            "ready_at": null,
+            "reasons": [],
+            "release": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r100-a1"
+            },
+            "status": "ELIGIBLE"
+          },
+          "unit": "python3-13"
+        },
+        {
+          "decision": {
+            "environment": "DEV",
+            "ready_at": null,
+            "reasons": [],
+            "release": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r100-a1"
+            },
+            "status": "ELIGIBLE"
+          },
+          "unit": "python3-14"
+        }
+      ]
+    },
+    "units": [
+      {
+        "confirmed": [
+          "hold:go1-26",
+          "hold:go1-26-dev",
+          "stable:go1-26",
+          "stable:go1-26-dev",
+          "receipt",
+          "event",
+          "state:go1-26",
+          "state:go1-26-dev"
+        ],
+        "effects": "CONFIRMED",
+        "holds": [],
+        "outcome": "PROMOTED",
+        "phase": null,
+        "reasons": [],
+        "receipt": {
+          "completed_at": "2026-10-19T12:00:00.000000Z",
+          "detail": "",
+          "digests": [
+            [
+              "go1-26",
+              "sha256:0000000000000000000000000000000000000000000000000000000000002714"
+            ],
+            [
+              "go1-26-dev",
+              "sha256:0000000000000000000000000000000000000000000000000000000000002715"
+            ]
+          ],
+          "environment": "DEV",
+          "failed_phase": null,
+          "op_id": "op-promote-r200-a1",
+          "record_sha256": "5f086c8303e07103a36ea277efde707be55bb7b086790d76ac88d262ba29a33f",
+          "release": {
+            "producer": {
+              "owner_id": 10,
+              "repository": "factory/v1",
+              "repository_id": 100
+            },
+            "release_id": "r100-a1"
+          },
+          "status": "PROMOTED",
+          "unit": "go1-26"
+        },
+        "unit": "go1-26",
+        "unknown": []
+      },
+      {
+        "confirmed": [
+          "hold:python3-13",
+          "stable:python3-13",
+          "receipt",
+          "event",
+          "conservative-hold:python3-13"
+        ],
+        "effects": "UNKNOWN",
+        "holds": [
+          {
+            "artifact": "python3-13",
+            "current": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            },
+            "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026ba",
+            "environment": "DEV",
+            "hold": {
+              "cause": "INCOMPLETE_OPERATION",
+              "detail": "Metadata after the stable write is incomplete.",
+              "operation": "op-promote-r200-a1",
+              "pending": {
+                "producer": {
+                  "owner_id": 10,
+                  "repository": "factory/v1",
+                  "repository_id": 100
+                },
+                "release_id": "r100-a1"
+              }
+            },
+            "watermark": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            }
+          }
+        ],
+        "outcome": "UNRESOLVED",
+        "phase": "EVIDENCE",
+        "reasons": [
+          "AccessDenied: write: put 'v2/DEV/state/python3-13.json': status=403 code=AccessDenied: ; write_accepted=False"
+        ],
+        "receipt": {
+          "completed_at": "2026-10-19T12:00:00.000000Z",
+          "detail": "",
+          "digests": [
+            [
+              "python3-13",
+              "sha256:000000000000000000000000000000000000000000000000000000000000271e"
+            ]
+          ],
+          "environment": "DEV",
+          "failed_phase": null,
+          "op_id": "op-promote-r200-a1",
+          "record_sha256": "ed11a97fd3ba445546f06ff99071cb4b07e6ba36422bb6cada74dfd583081ecd",
+          "release": {
+            "producer": {
+              "owner_id": 10,
+              "repository": "factory/v1",
+              "repository_id": 100
+            },
+            "release_id": "r100-a1"
+          },
+          "status": "PROMOTED",
+          "unit": "python3-13"
+        },
+        "unit": "python3-13",
+        "unknown": [
+          "state:python3-13"
+        ]
+      },
+      {
+        "confirmed": [],
+        "effects": "NONE",
+        "holds": [],
+        "outcome": "NOT_STARTED",
+        "phase": null,
+        "reasons": [],
+        "receipt": null,
+        "unit": "python3-14",
+        "unknown": []
+      }
+    ]
+  },
+  "exit_code": 3,
+  "gates": {
+    "checks": [
+      {
+        "check": "records-bucket-versioning",
+        "detail": "Enabled",
+        "permission": "s3:GetBucketVersioning",
+        "result": "PASSED"
+      },
+      {
+        "check": "records-bucket-policy",
+        "detail": "every required Deny Sid present once",
+        "permission": "s3:GetBucketPolicy",
+        "result": "PASSED"
+      },
+      {
+        "check": "registry-repositories",
+        "detail": "the 16 repositories conform",
+        "permission": "ecr:DescribeRepositories",
+        "result": "PASSED"
+      }
+    ],
+    "passed": true
+  },
+  "op_id": "op-promote-r200-a1",
+  "outcome": "NOT_CONCLUDED",
+  "plan": {
+    "decisions": [
+      {
+        "environment": "DEV",
+        "ready_at": null,
+        "reasons": [],
+        "release": {
+          "producer": {
+            "owner_id": 10,
+            "repository": "factory/v1",
+            "repository_id": 100
+          },
+          "release_id": "r99-a1"
+        },
+        "status": "CURRENT"
+      },
+      {
+        "environment": "DEV",
+        "ready_at": null,
+        "reasons": [],
+        "release": {
+          "producer": {
+            "owner_id": 10,
+            "repository": "factory/v1",
+            "repository_id": 100
+          },
+          "release_id": "r100-a1"
+        },
+        "status": "ELIGIBLE"
+      }
+    ],
+    "environment": "DEV",
+    "history": [],
+    "now": "2026-10-19T12:00:00.000000Z",
+    "observations": [
+      {
+        "environment": "DEV",
+        "stable": [
+          {
+            "artifact": "go1-26",
+            "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026b0",
+            "environment": "DEV"
+          },
+          {
+            "artifact": "go1-26-dev",
+            "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026b1",
+            "environment": "DEV"
+          }
+        ],
+        "states": [
+          {
+            "artifact": "go1-26",
+            "current": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            },
+            "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026b0",
+            "environment": "DEV",
+            "hold": null,
+            "watermark": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            }
+          },
+          {
+            "artifact": "go1-26-dev",
+            "current": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            },
+            "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026b1",
+            "environment": "DEV",
+            "hold": null,
+            "watermark": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            }
+          }
+        ],
+        "unit": "go1-26"
+      },
+      {
+        "environment": "DEV",
+        "stable": [
+          {
+            "artifact": "python3-13",
+            "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026ba",
+            "environment": "DEV"
+          }
+        ],
+        "states": [
+          {
+            "artifact": "python3-13",
+            "current": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            },
+            "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026ba",
+            "environment": "DEV",
+            "hold": null,
+            "watermark": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            }
+          }
+        ],
+        "unit": "python3-13"
+      },
+      {
+        "environment": "DEV",
+        "stable": [
+          {
+            "artifact": "python3-14",
+            "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bc",
+            "environment": "DEV"
+          }
+        ],
+        "states": [
+          {
+            "artifact": "python3-14",
+            "current": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            },
+            "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bc",
+            "environment": "DEV",
+            "hold": null,
+            "watermark": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            }
+          }
+        ],
+        "unit": "python3-14"
+      }
+    ],
+    "op_id": "op-promote-r200-a1",
+    "operation": {
+      "environment": "DEV",
+      "op_id": "op-promote-r200-a1",
+      "reason": "",
+      "release": {
+        "producer": {
+          "owner_id": 10,
+          "repository": "factory/v1",
+          "repository_id": 100
+        },
+        "release_id": "r100-a1"
+      },
+      "units": [
+        "go1-26",
+        "python3-13",
+        "python3-14"
+      ]
+    },
+    "release": {
+      "images": [
+        {
+          "artifact": "go1-26",
+          "build_tag": "191026-1200-r100-a1",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002714"
+        },
+        {
+          "artifact": "go1-26-dev",
+          "build_tag": "191026-1200-r100-a1",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002715"
+        },
+        {
+          "artifact": "python3-13",
+          "build_tag": "191026-1200-r100-a1",
+          "digest": "sha256:000000000000000000000000000000000000000000000000000000000000271e"
+        },
+        {
+          "artifact": "python3-14",
+          "build_tag": "191026-1200-r100-a1",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002720"
+        }
+      ],
+      "ref": {
+        "producer": {
+          "owner_id": 10,
+          "repository": "factory/v1",
+          "repository_id": 100
+        },
+        "release_id": "r100-a1"
+      },
+      "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "units": [
+        "go1-26",
+        "python3-13",
+        "python3-14"
+      ]
+    },
+    "requested": null,
+    "resume": false,
+    "status": "EXECUTABLE",
+    "units": [
+      {
+        "decision": {
+          "environment": "DEV",
+          "ready_at": null,
+          "reasons": [],
+          "release": {
+            "producer": {
+              "owner_id": 10,
+              "repository": "factory/v1",
+              "repository_id": 100
+            },
+            "release_id": "r100-a1"
+          },
+          "status": "ELIGIBLE"
+        },
+        "unit": "go1-26"
+      },
+      {
+        "decision": {
+          "environment": "DEV",
+          "ready_at": null,
+          "reasons": [],
+          "release": {
+            "producer": {
+              "owner_id": 10,
+              "repository": "factory/v1",
+              "repository_id": 100
+            },
+            "release_id": "r100-a1"
+          },
+          "status": "ELIGIBLE"
+        },
+        "unit": "python3-13"
+      },
+      {
+        "decision": {
+          "environment": "DEV",
+          "ready_at": null,
+          "reasons": [],
+          "release": {
+            "producer": {
+              "owner_id": 10,
+              "repository": "factory/v1",
+              "repository_id": 100
+            },
+            "release_id": "r100-a1"
+          },
+          "status": "ELIGIBLE"
+        },
+        "unit": "python3-14"
+      }
+    ]
+  },
+  "preflight": {
+    "detail": "",
+    "expected": {
+      "account": "123456789012",
+      "role_arn": "arn:aws:iam::123456789012:role/example-operator"
+    },
+    "observed": {
+      "account": "123456789012",
+      "arn": "arn:aws:sts::123456789012:assumed-role/example-operator/github-r9000-a1",
+      "user_id": "AROAEXAMPLEID:github-r9000-a1"
+    },
+    "result": "MATCH"
+  },
+  "provenance": {
+    "arguments": {
+      "command": "promote",
+      "config": "/checkout/config/dev.toml",
+      "environment": "DEV",
+      "mode": null,
+      "op_id": "op-promote-r200-a1",
+      "operation": null,
+      "release": null,
+      "resume": false,
+      "window": "dev-2026101901"
+    },
+    "caller_arn": "arn:aws:sts::123456789012:assumed-role/example-operator/github-r9000-a1",
+    "config_sha256": "fbcca18f375f55daa09da383b9613bc2a4fce7e73632bfe54075417fcfed9117",
+    "executor": {
+      "package": "distroless-factory",
+      "revision": null,
+      "version": "0.1.0.dev0"
+    },
+    "finished_at": "2026-10-19T12:00:01.000000Z",
+    "operator": "github-r9000-a1",
+    "policies": [],
+    "started_at": "2026-10-19T12:00:00.000000Z"
+  },
+  "reconciliation": null,
+  "record": "operation-report",
+  "schema_version": 1,
+  "window": "dev-2026101901"
+}

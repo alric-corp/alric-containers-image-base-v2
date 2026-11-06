@@ -1,0 +1,11 @@
+{
+ "base": "F-6",
+ "plan": {
+  "exit_code": 0,
+  "op_id": "op-promote-r9000-a1",
+  "report": "gates/reports/B-12.plan.json",
+  "step": 0
+ },
+ "scenario": "B-12",
+ "story": "passed true com records-bucket-versioning FAILED; sa\u00edda 0"
+}

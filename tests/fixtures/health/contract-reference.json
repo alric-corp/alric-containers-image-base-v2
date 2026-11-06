@@ -1,0 +1,358 @@
+{
+  "record": "health-contract",
+  "schema_version": 1,
+  "owner": "TomasAlric",
+  "environments": [
+    "DEV"
+  ],
+  "signals": [
+    {
+      "id": "SA-01",
+      "source": "cli-report:write",
+      "criterion": "exit_code 3 ou 70 no relatório de um promote ou de um repair",
+      "severity": "high",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "before-next-write",
+      "action": "reconcile --mode inspect antes de tudo; nova janela para qualquer reparo"
+    },
+    {
+      "id": "SA-02",
+      "source": "actions:artifacts",
+      "criterion": "run completed cujo relatório não aparece na listagem completa dos artifacts do run; um artifact com expired verdadeiro é o SD-03",
+      "severity": "high",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "before-next-write",
+      "action": "tratar como invocação interrompida: inspect com --operation do run"
+    },
+    {
+      "id": "SA-03",
+      "source": "actions:runs",
+      "criterion": "nenhum run criado no intervalo da D-KI33-3 depois do horário esperado",
+      "severity": "medium",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "no-time-threshold",
+      "action": "conferir o SA-04; o schedule pode atrasar ou descartar jobs sob carga"
+    },
+    {
+      "id": "SA-04",
+      "source": "actions:workflows",
+      "criterion": "state em disabled_manually, disabled_inactivity ou disabled_fork",
+      "severity": "high",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "before-next-schedule",
+      "action": "decidir: reabilitar o workflow ou registrar o estado como conhecido"
+    },
+    {
+      "id": "SA-05",
+      "source": "actions:runs",
+      "criterion": "conclusion cancelled ou timed_out num workflow de escrita",
+      "severity": "high",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "before-next-write",
+      "action": "holds e efeitos desconhecidos: inspect com o op_id do run"
+    },
+    {
+      "id": "SH-01",
+      "source": "cli-report:inspect",
+      "criterion": "classe INCOMPLETE, PROMOTED_INCOMPLETE, PROMOTED_UNVERIFIED ou FAILED, e o run do op_id, lido antes do inspect, não está in_progress",
+      "severity": "high",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "before-next-write",
+      "action": "seguir a classe: repair só em janela; INCOMPLETE só por operação nova ou recovery"
+    },
+    {
+      "id": "SH-02",
+      "source": "cli-report:inspect",
+      "criterion": "classe V1_HOLD",
+      "severity": "critical",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "immediate",
+      "action": "parar escritas; um hold sem operação não tem origem legítima na V2: investigar o escritor"
+    },
+    {
+      "id": "SH-03",
+      "source": "cli-report:inspect",
+      "criterion": "classe CONFLICT sob observação coerente, ou RecordIntegrityError numa leitura",
+      "severity": "critical",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "immediate",
+      "action": "parar; nenhum reparo"
+    },
+    {
+      "id": "SH-04",
+      "source": "any-reading",
+      "criterion": "leitura INDISPONÍVEL ou INDETERMINADA",
+      "severity": "medium",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "review-cycle",
+      "action": "repetir; com INDISPONÍVEL, conferir identidade e permissão"
+    },
+    {
+      "id": "SH-05",
+      "source": "ports:catalog",
+      "criterion": "estado sem hold cuja current precede a release do recibo PROMOTED mais novo da unidade, sob observação coerente",
+      "severity": "critical",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "immediate",
+      "action": "escritor estranho provável: inspect --operation da operação do recibo; nenhum reparo sem decisão"
+    },
+    {
+      "id": "SC-01",
+      "source": "ports:catalog",
+      "criterion": "estado sem hold com digest diferente do stable lido, sob observação coerente",
+      "severity": "critical",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "immediate",
+      "action": "um escritor fora da serialização mudou o estado ou o stable; a V2 bloqueia, não adota"
+    },
+    {
+      "id": "SC-02",
+      "source": "ports:catalog",
+      "criterion": "estado ausente com stable presente ou recibo PROMOTED da unidade, sob observação coerente",
+      "severity": "critical",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "immediate",
+      "action": "possível exclusão: listar as versões da chave numa leitura autorizada"
+    },
+    {
+      "id": "SC-03",
+      "source": "ports:catalog",
+      "criterion": "stable com imageStatus ARCHIVED ou ACTIVATING, que o read_stable recusa com RecordIntegrityError",
+      "severity": "critical",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "immediate",
+      "action": "a V2 exclui o arquivamento (P-ARC)"
+    },
+    {
+      "id": "SC-04",
+      "source": "ports:catalog",
+      "criterion": "cada artefato do catálogo classificado como coerente, em hold, ausente esperado ou com sinal; nenhum sem classe",
+      "severity": "informational",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "each-reading",
+      "action": "um artefato sem classe é defeito da leitura, não do destino"
+    },
+    {
+      "id": "SL-01",
+      "source": "cli-report:plan",
+      "criterion": "plano EXECUTABLE e a idade desde o fim do soak, approved_at mais o soak da política vigente, lidos pelas portas; sem limiar na primeira fatia",
+      "severity": "medium",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "no-time-threshold",
+      "action": "conferir por que a release não foi promovida e registrar o motivo; a idade não é a espera elegível nem um limite dela"
+    },
+    {
+      "id": "SL-02",
+      "source": "cli-report:plan",
+      "criterion": "plan.status BLOCKED com STABLE_DIVERGED, WATERMARK_AHEAD ou PRODUCER_ORDER_UNDEFINED na release mais nova, ou AMBIGUOUS",
+      "severity": "high",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "before-next-window",
+      "action": "seguir o SC-01 ou o SH-05; AMBIGUOUS não se desempata"
+    },
+    {
+      "id": "SL-03",
+      "source": "cli-report:plan",
+      "criterion": "plano DISABLED, ou motivo POLICY_DISABLED, APPROVAL_MISSING, QUARANTINED ou OUTSIDE_POLICY_SCOPE",
+      "severity": "informational",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "none-by-date",
+      "action": "só visível; DISABLED sai com 1 de propósito"
+    },
+    {
+      "id": "SL-04",
+      "source": "cli-report:write",
+      "criterion": "REFUSED ou FAILED numa unidade do relatório de um promote",
+      "severity": "medium",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "review-cycle",
+      "action": "ler o gate; consumir o estado de suporte da KI-18 e o resultado da KI-17, se adotados"
+    },
+    {
+      "id": "SL-05",
+      "source": "cli-report:gates",
+      "criterion": "um check com result FAILED no bloco gates do plan da leitura ou de um promote ou repair do mesmo job, num relatório válido e correspondente à invocação (seis conferências do §6)",
+      "severity": "high",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "before-next-window",
+      "action": "não abrir janela (GO/NO_GO dá NO_GO); o owner confere se a mudança foi dele ou da fundação e corrige a configuração fora da fábrica, ou investiga quem a mudou; um plan novo com todos os checks PASSED encerra o sinal"
+    },
+    {
+      "id": "SM-01",
+      "source": "health:reading-log",
+      "criterion": "nenhuma leitura de saúde concluída no intervalo da D-KI33-3",
+      "severity": "high",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "no-time-threshold",
+      "action": "o job não detecta a própria ausência; quem observa é a conferência periódica do owner"
+    },
+    {
+      "id": "SM-02",
+      "source": "health:contract",
+      "criterion": "um sinal sem dono, destino ou prazo, ou com severidade ou fonte desconhecida",
+      "severity": "high",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "before-next-reading",
+      "action": "corrigir o contrato; nenhuma leitura roda com contrato inválido"
+    },
+    {
+      "id": "SD-01",
+      "source": "input:KI-17",
+      "criterion": "o resultado do monitor marca retirada anunciada ou APK sem cópia retida numa imagem aprovada",
+      "severity": "pending",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "input-defined",
+      "action": "consumir; sem o insumo, o sinal fica não aplicável e nunca falha"
+    },
+    {
+      "id": "SD-02",
+      "source": "input:KI-18",
+      "criterion": "o estado de suporte da unidade promovida não é suportado, ou a evidência datada falta",
+      "severity": "pending",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "input-defined",
+      "action": "consumir; o teste de review_by é da KI-18, não deste job"
+    },
+    {
+      "id": "SD-03",
+      "source": "input:KI-41",
+      "criterion": "relatório de run ausente antes do fim da retenção declarada",
+      "severity": "pending",
+      "owner": "TomasAlric",
+      "destination": {
+        "kind": "github-issue",
+        "repository": "alric-corp/alric-containers-image-base-v2"
+      },
+      "ack_deadline": "input-defined",
+      "action": "sem a política, usar só expired e expires_at do GitHub, sem inferir retenção"
+    }
+  ],
+  "known": [
+    {
+      "reason": "POLICY_DISABLED",
+      "owner": "TomasAlric",
+      "motive": "kill switch da política de promoção do ambiente, decisão do owner"
+    },
+    {
+      "reason": "APPROVAL_MISSING",
+      "owner": "TomasAlric",
+      "motive": "release sem aprovação registrada para o ambiente"
+    },
+    {
+      "reason": "QUARANTINED",
+      "owner": "TomasAlric",
+      "motive": "digest na quarentena das políticas, decisão do owner"
+    },
+    {
+      "reason": "OUTSIDE_POLICY_SCOPE",
+      "owner": "TomasAlric",
+      "motive": "unidade fora do escopo da política do ambiente, decisão do owner"
+    }
+  ],
+  "inputs": {
+    "KI-17": {
+      "adopted": false
+    },
+    "KI-18": {
+      "adopted": false
+    },
+    "KI-41": {
+      "adopted": false
+    }
+  },
+  "budget": {
+    "github_requests": null
+  }
+}

@@ -1,0 +1,13 @@
+{
+ "base": "H-1",
+ "scenario": "B-31",
+ "story": "leitura depois de um repair recusado pelos gates (sa\u00edda 1, error.kind GATES), com o plano NOTHING_TO_DO do H-1",
+ "writes": {
+  "op-promote-r202-a1": {
+   "exit_code": 1,
+   "op_id": "op-promote-r202-a1",
+   "report": "gates/reports/B-31.reconcile.json",
+   "step": 0
+  }
+ }
+}

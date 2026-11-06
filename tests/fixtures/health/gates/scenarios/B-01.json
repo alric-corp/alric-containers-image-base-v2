@@ -1,0 +1,11 @@
+{
+ "base": "F-6",
+ "plan": {
+  "exit_code": 1,
+  "op_id": "op-promote-r9000-a1",
+  "report": "gates/reports/B-01.plan.json",
+  "step": 0
+ },
+ "scenario": "B-01",
+ "story": "s\u00f3 records-bucket-policy FAILED"
+}

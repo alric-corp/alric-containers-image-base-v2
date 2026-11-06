@@ -1,0 +1,113 @@
+{
+  "command": "reconcile",
+  "configuration": {
+    "account": "123456789012",
+    "authorized_window": null,
+    "clock": "system",
+    "environment": "DEV",
+    "fixed_now": null,
+    "policies_dir": "/checkout/policies",
+    "profile": "example-operator",
+    "records": {
+      "base_prefix": "",
+      "bucket": "123456789012-example-records-dev",
+      "policy_deny_sids": []
+    },
+    "region": "us-east-1",
+    "registry": {
+      "repository_prefix": "image-base-"
+    },
+    "role_arn": "arn:aws:iam::123456789012:role/example-operator"
+  },
+  "environment": "DEV",
+  "error": null,
+  "execution": null,
+  "exit_code": 3,
+  "gates": null,
+  "op_id": "op-promote-r9000-a1",
+  "outcome": "NOT_CONCLUDED",
+  "plan": null,
+  "preflight": {
+    "detail": "",
+    "expected": {
+      "account": "123456789012",
+      "role_arn": "arn:aws:iam::123456789012:role/example-operator"
+    },
+    "observed": {
+      "account": "123456789012",
+      "arn": "arn:aws:sts::123456789012:assumed-role/example-operator/github-r9000-a1",
+      "user_id": "AROAEXAMPLEID:github-r9000-a1"
+    },
+    "result": "MATCH"
+  },
+  "provenance": {
+    "arguments": {
+      "command": "reconcile",
+      "config": "/checkout/config/dev.toml",
+      "environment": "DEV",
+      "mode": "inspect",
+      "op_id": "op-promote-r9000-a1",
+      "operation": null,
+      "release": null,
+      "resume": false,
+      "window": null
+    },
+    "caller_arn": "arn:aws:sts::123456789012:assumed-role/example-operator/github-r9000-a1",
+    "config_sha256": "fbcca18f375f55daa09da383b9613bc2a4fce7e73632bfe54075417fcfed9117",
+    "executor": {
+      "package": "distroless-factory",
+      "revision": null,
+      "version": "0.1.0.dev0"
+    },
+    "finished_at": "2026-10-19T12:01:02.000000Z",
+    "operator": "github-r9000-a1",
+    "policies": [],
+    "started_at": "2026-10-19T12:01:01.000000Z"
+  },
+  "reconciliation": {
+    "mode": "inspect",
+    "operation": null,
+    "operations": [
+      {
+        "op_id": "op-promote-r200-a1",
+        "release": {
+          "producer": {
+            "owner_id": 10,
+            "repository": "factory/v1",
+            "repository_id": 100
+          },
+          "release_id": "r100-a1"
+        },
+        "units": [
+          {
+            "classification": "COMPLETE",
+            "detail": "Receipt, final states, stable and the derived event agree. A classification of this read, not a new authority; nothing is written.",
+            "evidence": "CONSISTENT",
+            "repaired": [],
+            "unconfirmed": [],
+            "unit": "go1-26"
+          },
+          {
+            "classification": "PROMOTED_INCOMPLETE",
+            "detail": "The holds stay: inspection writes nothing (only REPAIR finalizes, G2.2B), and the evidence read is CONSISTENT.",
+            "evidence": "CONSISTENT",
+            "repaired": [],
+            "unconfirmed": [],
+            "unit": "python3-13"
+          },
+          {
+            "classification": "NOT_STARTED",
+            "detail": "No hold and no receipt of the operation.",
+            "evidence": "ABSENT",
+            "repaired": [],
+            "unconfirmed": [],
+            "unit": "python3-14"
+          }
+        ]
+      }
+    ]
+  },
+  "record": "operation-report",
+  "schema_version": 1,
+  "window": null
+}

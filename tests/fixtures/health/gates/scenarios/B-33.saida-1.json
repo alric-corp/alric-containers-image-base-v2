@@ -1,0 +1,13 @@
+{
+ "base": "B-33",
+ "scenario": "B-33.saida-1",
+ "story": "contraprova do F1: o relat\u00f3rio da B-33 (tr\u00eas PASSED, ENDED(PORT_ERROR)) com sa\u00edda 1 e DECLINED, e sa\u00edda 1 do processo; o resto da leitura \u00e9 o da B-33",
+ "writes": {
+  "op-promote-r445-a1": {
+   "exit_code": 1,
+   "op_id": "op-promote-r445-a1",
+   "report": "gates/reports/B-33.saida-1.promote.json",
+   "step": 0
+  }
+ }
+}

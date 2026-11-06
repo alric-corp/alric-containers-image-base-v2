@@ -1,0 +1,75 @@
+{
+  "command": "plan",
+  "configuration": {
+    "account": "123456789012",
+    "authorized_window": null,
+    "clock": "system",
+    "environment": "DEV",
+    "fixed_now": null,
+    "policies_dir": "/checkout/policies",
+    "profile": "example-operator",
+    "records": {
+      "base_prefix": "",
+      "bucket": "123456789012-example-records-dev",
+      "policy_deny_sids": []
+    },
+    "region": "us-east-1",
+    "registry": {
+      "repository_prefix": "image-base-"
+    },
+    "role_arn": "arn:aws:iam::123456789012:role/example-operator"
+  },
+  "environment": "DEV",
+  "error": {
+    "detail": "denied",
+    "kind": "PLAN",
+    "type": "AccessDenied"
+  },
+  "execution": null,
+  "exit_code": 3,
+  "gates": null,
+  "op_id": "op-promote-r9000-a1",
+  "outcome": "NOT_CONCLUDED",
+  "plan": null,
+  "preflight": {
+    "detail": "",
+    "expected": {
+      "account": "123456789012",
+      "role_arn": "arn:aws:iam::123456789012:role/example-operator"
+    },
+    "observed": {
+      "account": "123456789012",
+      "arn": "arn:aws:sts::123456789012:assumed-role/example-operator/github-r9000-a1",
+      "user_id": "AROAEXAMPLEID:github-r9000-a1"
+    },
+    "result": "MATCH"
+  },
+  "provenance": {
+    "arguments": {
+      "command": "plan",
+      "config": "/checkout/config/dev.toml",
+      "environment": "DEV",
+      "mode": null,
+      "op_id": "op-promote-r9000-a1",
+      "operation": null,
+      "release": null,
+      "resume": false,
+      "window": null
+    },
+    "caller_arn": "arn:aws:sts::123456789012:assumed-role/example-operator/github-r9000-a1",
+    "config_sha256": "fbcca18f375f55daa09da383b9613bc2a4fce7e73632bfe54075417fcfed9117",
+    "executor": {
+      "package": "distroless-factory",
+      "revision": null,
+      "version": "0.1.0.dev0"
+    },
+    "finished_at": "2026-10-19T13:00:01.000000Z",
+    "operator": "github-r9000-a1",
+    "policies": [],
+    "started_at": "2026-10-19T13:00:00.000000Z"
+  },
+  "reconciliation": null,
+  "record": "operation-report",
+  "schema_version": 1,
+  "window": null
+}
