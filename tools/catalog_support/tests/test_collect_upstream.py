@@ -4,6 +4,7 @@ import copy
 import datetime
 import hashlib
 import io
+import itertools
 import json
 from pathlib import Path
 import tempfile
@@ -496,6 +497,205 @@ class CliAndValidationTests(unittest.TestCase):
         self.assertNotIn('Traceback', stderr)
         with self.assertRaises(c.CaptureError):
             c.strict_json('{"captures":[],"captures":[]}')
+
+
+class CorrectivePrecedenceAndInstantTests(unittest.TestCase):
+    """F1/F2 regressions: current capture provenance, decisive reading and UTC limits."""
+
+    def _secondary(self, ended, at='2026-11-06T07:00:00Z'):
+        capture = synthetic(isEol=ended, isMaintained=not ended, eolFrom=None)
+        capture['read_at'] = at
+        return capture
+
+    def _official(self, ended, at):
+        capture = official(end=None, ended=ended)
+        capture['read_at'] = at
+        return capture
+
+    def _temporal(self, field, value, at='2026-11-06T08:00:00Z'):
+        capture = self._secondary(False, at)
+        payload = json.loads(base64.b64decode(capture['body_base64']))
+        payload[field] = value
+        return raw(capture, json.dumps(payload).encode())
+
+    def _controlled_collect(self, document, captures):
+        try:
+            return c.collect(document, captures, REFERENCE)
+        except OverflowError:
+            self.fail('source UTC conversion escaped instead of producing a controlled reading diagnostic')
+
+    def test_latest_official_beats_later_secondary_history_in_both_directions(self):
+        for ended in [False, True]:
+            prior = c.collect(context(), [self._secondary(not ended)], REFERENCE)['document']
+            earlier = self._official(not ended, '2026-11-06T05:35:24Z')
+            decisive = self._official(ended, '2026-11-06T06:35:24Z')
+            for captures in itertools.permutations([earlier, decisive]):
+                with self.subTest(ended=ended, captures=captures):
+                    result = c.collect(prior, list(captures), REFERENCE)
+                    self.assertTrue(result['valid_document'])
+                    self.assertEqual(channel(result)['state'], s.UPSTREAM_ENDED if ended else s.UPSTREAM_MAINTAINED)
+                    report = result['auxiliary']['units'][0]
+                    self.assertEqual(report['excluded_previous_evidence'],
+                                     prior['units'][0]['channels'][s.UPSTREAM_SUPPORT]['evidence'])
+                    self.assertTrue(any(d.get('historical_evidence') for d in report['divergences']))
+                    self.assertEqual(report['official_decisive']['read_at'], decisive['read_at'])
+
+    def test_all_permutations_preserve_raws_and_only_the_decisive_official_comparison(self):
+        for ended in [False, True]:
+            prior = c.collect(context(), [self._secondary(not ended)], REFERENCE)['document']
+            before = copy.deepcopy(prior)
+            captures = [self._official(not ended, '2026-11-06T05:35:24Z'),
+                        self._official(ended, '2026-11-06T06:35:24Z'),
+                        self._secondary(not ended, '2026-11-06T08:00:00Z')]
+            for ordering in itertools.permutations(captures):
+                with self.subTest(ended=ended, ordering=ordering):
+                    result = c.collect(prior, list(ordering), REFERENCE)
+                    self.assertTrue(result['valid_document'])
+                    self.assertEqual(channel(result)['state'], s.UPSTREAM_ENDED if ended else s.UPSTREAM_MAINTAINED)
+                    self.assertEqual([r['capture'] for r in result['auxiliary']['captures']], list(ordering))
+                    for name in s.CHANNELS[1:]:
+                        self.assertEqual(result['document']['units'][0]['channels'][name],
+                                         before['units'][0]['channels'][name])
+                    self.assertEqual(result['auxiliary']['units'][0]['previous_upstream'],
+                                     before['units'][0]['channels'][s.UPSTREAM_SUPPORT])
+            self.assertEqual(prior, before)
+
+    def test_one_or_multiple_concordant_officials_exclude_opposite_history(self):
+        prior = c.collect(context(), [self._secondary(False)], REFERENCE)['document']
+        first = self._official(True, '2026-11-06T05:35:24Z')
+        second = self._official(True, '2026-11-06T06:35:24Z')
+        for captures in [[first], [first, second]]:
+            result = c.collect(prior, captures, REFERENCE)
+            self.assertEqual(channel(result)['state'], s.UPSTREAM_ENDED)
+            self.assertEqual(len(result['auxiliary']['units'][0]['excluded_previous_evidence']), 1)
+
+    def test_agreeing_secondary_does_not_fabricate_a_new_official_reading(self):
+        prior = c.collect(context(), [self._secondary(True)], REFERENCE)['document']
+        captures = [self._official(False, '2026-11-06T05:35:24Z'),
+                    self._official(True, '2026-11-06T06:35:24Z'),
+                    self._secondary(True, '2026-11-06T08:00:00Z')]
+        result = c.collect(prior, captures, REFERENCE)
+        self.assertEqual(channel(result)['state'], s.UPSTREAM_ENDED)
+        report = result['auxiliary']['units'][0]
+        self.assertEqual(report['excluded_previous_evidence'], [])
+        self.assertEqual(report['official_decisive']['read_at'], '2026-11-06T06:35:24Z')
+        self.assertFalse(report['divergences'][0]['contradictory'])
+        official_evidence = [e for e in channel(result)['evidence'] if e['source'] == c.OFFICIAL_URLS['python']]
+        self.assertEqual([e['read_at'] for e in official_evidence], [x['read_at'] for x in captures[:2]])
+
+    def test_without_current_official_the_existing_latest_reading_rule_is_preserved(self):
+        prior = c.collect(context(), [self._secondary(False)], REFERENCE)['document']
+        result = c.collect(prior, [self._secondary(True, '2026-11-06T08:00:00Z')], REFERENCE)
+        self.assertEqual(channel(result)['state'], s.UPSTREAM_ENDED)
+        self.assertNotIn('official_decisive', result['auxiliary']['units'][0])
+
+    def test_tied_opposite_latest_officials_are_refused_despite_later_secondary_history(self):
+        prior = c.collect(context(), [self._secondary(False)], REFERENCE)['document']
+        captures = [self._official(False, '2026-11-06T06:35:24Z'),
+                    self._official(True, '2026-11-06T06:35:24Z')]
+        for ordering in itertools.permutations(captures):
+            result = c.collect(prior, list(ordering), REFERENCE)
+            self.assertFalse(result['valid_document'])
+            self.assertIsNone(result['document'])
+            report = result['auxiliary']['units'][0]
+            self.assertTrue(report['official_decisive']['conflict'])
+            self.assertIsNone(report['official_decisive']['result'])
+            self.assertFalse(result['auxiliary']['output_validation']['valid'])
+
+    def test_a_later_official_failure_does_not_erase_the_last_completed_official(self):
+        prior = c.collect(context(), [self._secondary(False)], REFERENCE)['document']
+        failed = self._official(False, '2026-11-06T09:00:00Z')
+        failed['http_status'] = 503
+        captures = [self._official(False, '2026-11-06T05:35:24Z'),
+                    self._official(True, '2026-11-06T06:35:24Z'), failed]
+        result = c.collect(prior, captures, REFERENCE)
+        self.assertEqual(channel(result)['state'], s.UPSTREAM_ENDED)
+        self.assertEqual(channel(result)['evidence'][-1]['failure'], 'http_5xx')
+        self.assertEqual(result['auxiliary']['units'][0]['official_decisive']['read_at'],
+                         '2026-11-06T06:35:24Z')
+
+    def test_history_url_alone_is_not_authority_and_original_capture_replay_supplies_provenance(self):
+        original = self._official(True, '2026-11-06T05:35:24Z')
+        prior = c.collect(context(), [original], REFERENCE)['document']
+        later = self._secondary(False)
+        limited = c.collect(prior, [later], REFERENCE)
+        self.assertEqual(channel(limited)['state'], s.UPSTREAM_MAINTAINED)
+        self.assertIn('URL/hash alone do not establish',
+                      limited['auxiliary']['units'][0]['history_provenance_limit'])
+        self.assertNotIn('official_decisive', limited['auxiliary']['units'][0])
+        replay = c.collect(prior, [original, later], REFERENCE)
+        self.assertEqual(channel(replay)['state'], s.UPSTREAM_ENDED)
+        self.assertEqual(replay['auxiliary']['captures'][0]['capture'], original)
+        self.assertEqual(replay['auxiliary']['units'][0]['official_decisive']['read_at'], original['read_at'])
+
+    def test_utc_underflow_and_overflow_are_controlled_for_both_source_instants(self):
+        for field in ['generated_at', 'last_modified']:
+            for value in ['0001-01-01T00:00:00+01:00', '9999-12-31T23:59:59-01:00']:
+                with self.subTest(field=field, value=value):
+                    capture = self._temporal(field, value)
+                    result = self._controlled_collect(context(), [capture])
+                    self.assertTrue(result['valid_document'])
+                    self.assertEqual(channel(result)['state'], s.INCONCLUSIVE)
+                    evidence = channel(result)['evidence'][0]
+                    self.assertEqual(evidence['failure'], 'unreadable')
+                    self.assertIsNone(evidence['result'])
+                    self.assertEqual(evidence['http_status'], 200)
+                    self.assertEqual(evidence['sha256'], capture['body_sha256'])
+                    row = result['auxiliary']['captures'][0]
+                    self.assertEqual(row['capture'], capture)
+                    self.assertTrue(any(field in d and 'OverflowError' in d for d in row['diagnostics']))
+
+    def test_representable_nonzero_offsets_preserve_both_original_source_values(self):
+        capture = self._temporal('generated_at', '2026-11-06T01:00:00+01:00')
+        payload = json.loads(base64.b64decode(capture['body_base64']))
+        payload['last_modified'] = '2026-11-05T23:00:00-01:00'
+        capture = raw(capture, json.dumps(payload).encode())
+        result = self._controlled_collect(context(), [capture])
+        self.assertEqual(channel(result)['state'], s.UPSTREAM_MAINTAINED)
+        facts = result['auxiliary']['captures'][0]['facts']
+        self.assertEqual(facts['generated_at'], payload['generated_at'])
+        self.assertEqual(facts['last_modified'], payload['last_modified'])
+        self.assertEqual(channel(result)['evidence'][0]['read_at'], capture['read_at'])
+
+    def test_invalid_calendar_and_future_capture_controls_remain_distinct(self):
+        invalid = self._temporal('generated_at', '2026-02-30T00:00:00Z')
+        result = self._controlled_collect(context(), [invalid])
+        self.assertEqual(channel(result)['evidence'][0]['failure'], 'unreadable')
+        future = self._secondary(False, '2026-11-07T08:00:00Z')
+        result = self._controlled_collect(context(), [future])
+        self.assertIsNone(result['document'])
+        self.assertFalse(result['valid_document'])
+
+    def test_unreadable_source_time_keeps_a_valid_completed_historical_reading(self):
+        prior = c.collect(context(), [self._secondary(False)], REFERENCE)['document']
+        invalid = self._temporal('generated_at', '0001-01-01T00:00:00+01:00')
+        result = self._controlled_collect(prior, [invalid])
+        self.assertEqual(channel(result)['state'], s.UPSTREAM_MAINTAINED)
+        self.assertEqual(channel(result)['evidence'][-1]['failure'], 'unreadable')
+        self.assertIsNone(channel(result)['evidence'][-1]['result'])
+
+    def test_cli_writes_auxiliary_and_diagnostics_for_both_utc_bounds_and_fields(self):
+        for field in ['generated_at', 'last_modified']:
+            for value in ['0001-01-01T00:00:00+01:00', '9999-12-31T23:59:59-01:00']:
+                with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as temporary:
+                    directory = Path(temporary)
+                    capture = self._temporal(field, value)
+                    (directory / 'input.json').write_text(json.dumps(context()))
+                    (directory / 'captures.json').write_text(json.dumps({'captures': [capture]}))
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    try:
+                        code = c.main([str(directory / 'input.json'), '--captures', str(directory / 'captures.json'),
+                                       '--data-referencia', '2026-11-06', '--auxiliar', str(directory / 'auxiliary.json'),
+                                       '--documento', str(directory / 'document.json')], stdout=stdout, stderr=stderr)
+                    except OverflowError:
+                        self.fail('CLI lost the captured source instead of writing controlled auxiliary output')
+                    self.assertEqual((code, stderr.getvalue()), (0, ''))
+                    output = json.loads(stdout.getvalue())
+                    self.assertEqual(json.loads((directory / 'auxiliary.json').read_text()), output['auxiliary'])
+                    self.assertEqual(json.loads((directory / 'document.json').read_text()), output['document'])
+                    self.assertEqual(output['document']['units'][0]['channels'][s.UPSTREAM_SUPPORT]['state'],
+                                     s.INCONCLUSIVE)
+                    self.assertEqual(output['auxiliary']['captures'][0]['capture'], capture)
 
 
 if __name__ == '__main__':

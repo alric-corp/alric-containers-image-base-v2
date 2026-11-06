@@ -131,8 +131,8 @@ def _instant(value, path):
         raise CaptureError(path + ': expected an ISO instant with offset')
     try:
         return datetime.datetime.fromisoformat(value).astimezone(datetime.timezone.utc)
-    except ValueError:
-        raise CaptureError(path + ': invalid instant') from None
+    except (ValueError, OverflowError) as error:
+        raise CaptureError(path + ': invalid or unrepresentable UTC instant (' + type(error).__name__ + ')') from None
 
 
 def _date_fact(value, path):
@@ -412,19 +412,36 @@ def collect(document, captures, reference_date):
         report = {'unit': name, 'previous_upstream': old, 'excluded_previous_evidence': [],
                   'divergences': [], 'diagnostics': []}
         aux['units'].append(report)
+        if old['evidence']:
+            report['history_provenance_limit'] = (
+                'closed v1 history has no captured body or extraction; URL/hash alone do not establish '
+                'official authority. Replay the original capture with its unchanged read_at to supply '
+                'that provenance. Otherwise the existing latest-concluded-reading rule applies.')
         if name in UNMAPPED_JAVA:
             unit['channels'][s.UPSTREAM_SUPPORT] = {'state': s.NO_EVIDENCE, 'declared_end': None, 'evidence': []}
             report['diagnostics'].append('Wolfi OpenJDK has no verified API vendor mapping; no vendor substituted')
         elif relevant and name in MAPPING:
             primary = [r for r in relevant if r['capture'].get('format') == 'official_policy' and
                        r['classification'] == 'concluded']
+            decisive = []
+            if primary:
+                latest_primary = max(r['evidence']['read_at'] for r in primary)
+                decisive = [r for r in primary if r['evidence']['read_at'] == latest_primary]
+                conclusions = {r['evidence']['result'] for r in decisive}
+                report['official_decisive'] = {'read_at': latest_primary,
+                    'capture_indices': [rows.index(r) for r in decisive],
+                    'result': next(iter(conclusions)) if len(conclusions) == 1 else None,
+                    'conflict': len(conclusions) > 1}
+                if len(conclusions) > 1:
+                    blocked = True
+                    report['diagnostics'].append('opposite official conclusions at the latest instant; no decisive result')
             selected = []
             for row in relevant:
                 if primary and row['capture'].get('format') == 'endoflife_v1' and row['classification'] == 'concluded':
                     report['divergences'].append({'secondary_capture': rows.index(row),
-                        'official_captures': [rows.index(r) for r in primary],
+                        'official_captures': [rows.index(r) for r in decisive],
                         'contradictory': any((r['facts']['isEol'], r['facts']['end']) !=
-                                             (row['facts']['isEol'], row['facts']['end']) for r in primary),
+                                             (row['facts']['isEol'], row['facts']['end']) for r in decisive),
                         'rule': 'identified corresponding official conclusion retained; secondary stays in auxiliary'})
                     continue
                 if row['evidence'] is not None:
@@ -432,10 +449,14 @@ def collect(document, captures, reference_date):
                     selected.append(row)
             history = copy.deepcopy(old['evidence'])
             if primary:
-                conclusions = {r['evidence']['result'] for r in primary}
                 excluded = [e for e in history if e['source'] == release_url(name) and e['failure'] is None
-                            and e['result'] not in conclusions]
+                            and (len(conclusions) > 1 or e['result'] not in conclusions)]
                 report['excluded_previous_evidence'] = excluded
+                for evidence in excluded:
+                    report['divergences'].append({'historical_evidence': copy.deepcopy(evidence),
+                        'official_captures': [rows.index(r) for r in decisive],
+                        'contradictory': True,
+                        'rule': 'secondary history cannot override the decisive current official conclusion'})
                 history = [e for e in history if e not in excluded]
             evidence = history + [r['evidence'] for r in selected]
             concluded = [r for r in selected if r['classification'] == 'concluded']
