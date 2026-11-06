@@ -33,17 +33,19 @@ Usage, from the root of a clean checkout (the workflow ``.github/workflows/ki10-
    but the conformance repository (and, for reads of the raw client, the absent name), a
    ``DescribeRepositories`` without exactly one name, and a ``BatchDeleteImage`` of anything but a digest
    this run owns. ``Recorder`` notes every call: parameters, sends, status, ``RetryAttempts`` and answer.
-5. **Pre-existence (NO_GO and exit 3).** The images have fixed bytes, so a digest of an earlier window
-   can still be there. Before any write, each digest this run will create is confirmed absent by one
-   ``DescribeImages`` by digest; one present or unconfirmed stops the run with no write.
+5. **Pre-existence (NO_GO and exit 3).** Images have fixed bytes within the validated window. Confirm
+   absence of each target digest, the four window tags and stable. Presence or an insufficient answer
+   stops the run before writing. These reads do not establish authorship or mutual exclusion.
 6. **Cases** K-02 to K-14 and K-17, then K-01 over every driver answer; K-15 and K-16 are NAO_EXECUTADO
    (owner decision of 2026-11-04 on #21), with no code that runs them. Each case is CONFORME, DIVERGENTE,
    INCONCLUSIVO, OBSERVADO or NAO_EXECUTADO, and each hypothesis CONFIRMADA, REFUTADA or INCONCLUSIVA; the
    rule of each is in ``HYPOTHESES``. NAO_EXECUTADO never counts as conformance.
-7. **Cleanup (K-18), in a ``finally``.** ``BatchDeleteImage`` of each image this run owns, indexes first,
-   and a read-back by digest. An image is owned only if its absence was confirmed in step 5 and the run's
-   own ``PutImage`` of it got a 200 whose echo names it. A write without an answer proves nothing: that
-   image is never deleted by presumption and is reported as a possible residue (KI-11 review, F1).
+7. **Cleanup (K-18), in a ``finally``.** Confirmed test writes only, under the Owner's A+U1 external
+   exclusivity premise (#21/6689092637). Validate response content/resource/digest/tag, retaining the
+   sent identity when confirmation is unusable. AlreadyExists never confirms creation. Before deleting,
+   reread the digest and preserve external references or insufficient confirmation, including known
+   children of a retained test index. Delete indexes first and confirm absence. This is not atomic:
+   an authorized writer violating exclusivity can still race the last read and deletion.
 8. **Report.** ``report.json`` and ``report.md`` in ``--out``, masked: the account, ARNs, URIs, the role,
    the session and the repository names become fixed markers; each check keeps only its result; a residue
    of any of them after masking writes no report (exit 6). The standard output is masked the same way.
@@ -57,6 +59,9 @@ write, 4 prevails over 6, 6 over 1 and 1 over 5.
 What this does not prove: anything about the hosted ECR before a run (it is offline-tested only); the
 IAM of the single role, the OIDC trust and the GitHub runner; consistency beyond the measured reads; the
 cases K-15 and K-16; the HOM extension. It imports the CO-08 adapter and driver unchanged.
+Any real execution requires a separately authorized Owner window covering all mutators, in-flight
+operations, the entire target repository and the absent name through cleanup. Neither this code,
+an IAM role, workflow concurrency nor an identifier is proof of that operational exclusivity.
 """
 from __future__ import annotations
 
@@ -66,6 +71,7 @@ import dataclasses
 import datetime
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -106,7 +112,7 @@ ENVIRONMENT = Environment.DEV
 CONTRACT = 'CL-13 §11'
 SCHEMA_VERSION = 1
 
-WINDOW_PATTERN = re.compile(r'[a-z0-9][a-z0-9-]{2,62}')
+WINDOW_PATTERN = test_images.WINDOW_PATTERN
 SESSION_PATTERN = re.compile(r'kiro-ki10-([0-9]{8})')
 ROLE_ARN_PATTERN = re.compile(r'arn:aws:iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_-]{1,64})')  # no path
 PROFILE_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._@+=,-]{0,127}')
@@ -582,7 +588,7 @@ def sanitize(value):
 
 
 class Recorder:
-    """Passive notes of every call of one client (never answers, never changes a request)."""
+    """Call evidence and received-byte validation; never supplies a response or changes a request."""
 
     def __init__(self, label: str, now: Callable[[], datetime.datetime], monotonic: Callable[[], float]):
         self.label, self.now, self.monotonic = label, now, monotonic
@@ -599,6 +605,28 @@ class Recorder:
     def on_send(self, **kwargs):
         if self._current is not None:
             self._current['sends'] += 1
+
+    def on_wire(self, response_dict=None, operation_model=None, **kwargs):
+        """Validate received ECR JSON before the SDK converts it, without replaying the converter.
+
+        The evidence is the actual status/bytes and their schema, not an exception
+        class, a stack frame, or the mere fact that before-parse ran. Unexpected
+        decoder/converter/program errors propagate. No SDK exception is relabelled
+        here. STS remains under its separate identity check.
+        """
+        current = self._current
+        if current is None or getattr(operation_model, 'name', None) != current['operation']:
+            raise TransportDefect('ECR response without its active request')
+        if type(response_dict) is not dict or type(response_dict.get('status_code')) is not int \
+                or type(response_dict.get('body')) is not bytes:
+            raise TransportDefect('ECR response event without status and bytes')
+        body, status = response_dict['body'], response_dict['status_code']
+        current.update(response_received=True, status=status, wire_sha256=sha256_hex(body), wire_length=len(body))
+        problem = wire_problem(body, operation_model.output_shape if status < 300 else None)
+        if problem is not None:
+            current['wire_validation'] = problem
+            raise UnusableResponse(problem)
+        current['wire_validation'] = 'VALID'
 
     def on_after_call(self, http_response=None, parsed=None, model=None, **kwargs):
         current = self._current
@@ -630,7 +658,9 @@ def instrument(client, *, label, boundary: Boundary, recorder: Recorder) -> None
     # The recorder sees every attempt first, even one the boundary then refuses (register_first keeps order).
     events.register_first(f'before-parameter-build.{service}', recorder.on_params)
     events.register_first(f'before-parameter-build.{service}', boundary)
-    events.register(f'before-send.{service}', recorder.on_send)
+    events.register_first(f'before-send.{service}', recorder.on_send)
+    if service == 'ecr':
+        events.register_first('before-parse.ecr', recorder.on_wire)
     events.register(f'after-call.{service}', recorder.on_after_call)
 
 
@@ -639,6 +669,102 @@ def instrument(client, *, label, boundary: Boundary, recorder: Recorder) -> None
 
 class Stop(Exception):
     """A fault that ends the cases; the cleanup still runs."""
+
+
+class UnusableResponse(Exception):
+    """A received response failed a concrete bytes/structure check; not a program error."""
+
+
+def wire_problem(body: bytes, shape) -> Optional[str]:
+    """Bounded wire validation. The SDK converter still runs once for valid input.
+
+    This does not validate semantic observations such as an accepted negative
+    probe. Missing optional members are left to their case, except PutImage's
+    confirmation envelope, checked by put_confirmation_problem below.
+    """
+    try:
+        text = body.decode('utf-8')
+    except UnicodeDecodeError:
+        return 'response bytes are not UTF-8'
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError:
+        return 'response bytes are not a JSON object'
+    if type(document) is not dict:
+        return 'response JSON root is not an object'
+
+    def scalar_problem(value):
+        if type(value) is float and not math.isfinite(value):
+            return 'response JSON contains a nonfinite number'
+        if type(value) is str:
+            try:
+                value.encode('utf-8')
+            except UnicodeEncodeError:
+                return 'response JSON contains a non-scalar string'
+        children = value.values() if type(value) is dict else value if type(value) is list else ()
+        return next((problem for child in children if (problem := scalar_problem(child))), None)
+
+    def shape_problem(value, expected):
+        kind = expected.type_name
+        if kind == 'structure':
+            if type(value) is not dict:
+                return 'response structure is not an object'
+            for name, member in expected.members.items():
+                if name in value and value[name] is not None:
+                    problem = shape_problem(value[name], member)
+                    if problem:
+                        return problem
+        elif kind == 'list':
+            if type(value) is not list:
+                return 'response collection is not an array'
+            for item in value:
+                problem = shape_problem(item, expected.member)
+                if problem:
+                    return problem
+        elif kind == 'string' and type(value) is not str:
+            return 'response string has another type'
+        elif kind in ('integer', 'long') and type(value) is not int:
+            return 'response integer has another type'
+        elif kind == 'boolean' and type(value) is not bool:
+            return 'response boolean has another type'
+        return None
+
+    problem = scalar_problem(document)
+    if problem:
+        return problem
+    if shape is None:
+        if any(name in document and type(document[name]) is not str for name in ('__type', 'message', 'Message')):
+            return 'response error fields have invalid types'
+        return None
+    return shape_problem(document, shape)
+
+
+def put_confirmation_problem(call: dict) -> Optional[str]:
+    """Validate a PutImage receipt against the exact request bytes, resource and tag.
+
+    A negative probe may intentionally supply another imageDigest: retain that
+    field as an observation, but a returned manifest must still bind its own
+    digest to the bytes actually sent. Confirmation is not proof of creation.
+    """
+    answer, request = call.get('answer'), call['request']
+    image = answer.get('image') if isinstance(answer, dict) else None
+    identity = image.get('imageId') if isinstance(image, dict) else None
+    if not isinstance(identity, dict) or not isinstance(request.get('imageManifest'), dict):
+        return 'PutImage response lacks image/imageId/manifest'
+    if any(type(image.get(name)) is not str or not image[name]
+           for name in ('registryId', 'repositoryName', 'imageManifestMediaType')):
+        return 'PutImage response lacks resource/media identity'
+    expected = 'sha256:' + request['imageManifest']['sha256']
+    if image.get('registryId') != request.get('registryId') or \
+            image.get('repositoryName') != request.get('repositoryName'):
+        return 'PutImage response resource differs from request'
+    if identity.get('imageDigest') != expected or image.get('imageManifest') != request['imageManifest']:
+        return 'PutImage response digest/content differs from sent manifest'
+    if image.get('imageManifestMediaType') != request.get('imageManifestMediaType'):
+        return 'PutImage response media type differs from request'
+    if identity.get('imageTag') != request.get('imageTag'):
+        return 'PutImage response tag differs from request'
+    return None
 
 
 @dataclasses.dataclass
@@ -697,13 +823,14 @@ class Run:
     def __init__(self, config: RunConfig, session: boto3.session.Session, *, now, monotonic, sleep, log):
         self.config, self.session = config, session
         self.now, self.monotonic, self.sleep, self.log = now, monotonic, sleep, log
-        self.images = test_images.build()
+        self.images = test_images.build(config.window)
         self.cases = {case: CaseRecord(case) for case, _, _ in CASES}
         self.hypotheses = {name: {'results': [], 'observed': []} for name in HYPOTHESES}
         self.identity = {'checks': [], 'result': None}
         self.preexistence = {'checks': [], 'result': None}
-        self.owned: list = []          # digests this run created, in creation order
+        self.owned: list = []          # confirmed test writes under the Owner's external exclusivity premise
         self.residues: list = []       # possible residues: writes without a conclusive answer
+        self.write_attempts: list = []
         self.wrote = False
         self.fault: Optional[str] = None
         self.cleanup: dict = {'executed': False, 'deleted': [], 'already_absent': [], 'not_deleted': [],
@@ -809,15 +936,83 @@ class Run:
             entry['calls'] = self._calls_since(mark)
             case.steps.append(entry)
             raise Stop(f'{case.id} {label}: {type(error).__name__}') from error
-        except (PortError, StorageError, ResponseLost, botocore.exceptions.ClientError, *RESPONSE_LOST) as error:
+        except (PortError, StorageError, ResponseLost, UnusableResponse,
+                botocore.exceptions.ClientError, *RESPONSE_LOST) as error:
+            # Do not inherit the protected driver's broad converter-error translation.
+            # Concrete bad bytes are diagnosed by on_wire; arbitrary program errors
+            # remain defects, with any unfinished write separately recorded below.
+            origin = error
+            while origin.__cause__ is not None:
+                origin = origin.__cause__
+            if isinstance(origin, (AttributeError, TypeError, ValueError)):
+                raise origin
+            observed_calls = self._calls_since(mark)
+            if isinstance(origin, RESPONSE_LOST) and (
+                    not any(call['sends'] or call.get('response_received') for call in observed_calls)
+                    or (observed_calls and observed_calls[-1].get('wire_validation') == 'VALID')):
+                # No dispatch occurred, or the nonstreaming JSON bytes already
+                # passed the wire boundary. A lookalike exception at either point
+                # is not evidence of a lost HTTP response on this pinned path.
+                raise origin
             outcome = ('error', error)
             status, code = error_pair(error)
             entry.update(outcome=type(error).__name__, status=status, code=code, detail=str(error))
+        finally:
+            self._capture_writes(self._calls_since(mark))
         entry['duration_ms'] = round((self.monotonic() - started) * 1000, 1)
         entry['calls'] = self._calls_since(mark)
         if record:
             case.steps.append(entry)
         return outcome
+
+    def _residue(self, digest: str, reason: str, **detail):
+        value = {'digest': digest, 'reason': reason, **detail}
+        if value not in self.residues:
+            self.residues.append(value)
+
+    def _capture_writes(self, calls):
+        """Record attempts/confirmations separately, retaining the sent manifest's identity.
+
+        A before-send marker is not proof of server execution. Missing confirmation
+        after a dispatch attempt is conservatively uncertain; a program exception
+        is never converted into a remote exception by this journal.
+        """
+        for call in calls:
+            if call['operation'] != 'PutImage':
+                continue
+            request = call['request']
+            manifest = request.get('imageManifest')
+            if not isinstance(manifest, dict) or not isinstance(manifest.get('sha256'), str):
+                continue
+            digest = 'sha256:' + manifest['sha256']
+            status = call.get('status')
+            attempt = {'digest': digest, 'requested_digest': request.get('imageDigest'),
+                       'tag': request.get('imageTag'), 'client': call['client'], 'at': call['at'],
+                       'sends': call['sends'], 'status': status, 'code': call.get('code'),
+                       'wire_validation': call.get('wire_validation'), 'result': 'NOT_SENT'}
+            reason = None
+            if status == 200:
+                reason = put_confirmation_problem(call)
+                attempt['result'] = 'CONFIRMED_RESPONSE' if reason is None else 'UNCONFIRMED'
+            elif type(status) is int and 300 <= status < 500 and call.get('outcome') == 'ERROR' \
+                    and call.get('code') not in ('RequestTimeoutException', 'InternalFailure'):
+                attempt['result'] = 'REFUSED'
+            elif call['sends'] or call.get('response_received') or status is not None:
+                reason = 'PutImage attempted without a usable confirmation'
+                attempt['result'] = 'UNCONFIRMED'
+            if reason is not None:
+                image = (call.get('answer') or {}).get('image')
+                identity = image.get('imageId') if isinstance(image, dict) else None
+                echoed = identity.get('imageDigest') if isinstance(identity, dict) else None
+                self._residue(digest, reason, requested_digest=request.get('imageDigest'),
+                              tag=request.get('imageTag'), reported_digest=echoed,
+                              wire_validation=call.get('wire_validation'))
+                attempt['reason'] = reason
+            self.write_attempts.append(attempt)
+
+    def confirmed_put(self, case: CaseRecord) -> bool:
+        calls = [call for call in case.steps[-1]['calls'] if call['operation'] == 'PutImage']
+        return bool(calls) and calls[-1]['status'] == 200 and put_confirmation_problem(calls[-1]) is None
 
     def _driver_calls(self, entry_calls, operation=None) -> list:
         return [call for call in entry_calls if call['client'] == 'driver'
@@ -830,8 +1025,10 @@ class Run:
                                          **params)
 
     def upload(self, case: CaseRecord, image: test_images.ConformanceImage, tag: Optional[str]) -> bool:
-        """Blobs, children without a tag and the top manifest with ``tag``, all with imageDigest; ownership
-        only for a 200 whose echo names the digest (step 5 confirmed the absence)."""
+        """U1: children without a tag, top with its tag, no extra top PutImage.
+
+        Confirmed writes remain conditional on the Owner's external exclusivity.
+        """
         for blob in image.blobs:
             ok, upload = self.step(case, f'InitiateLayerUpload {blob.digest[:19]}',
                                    lambda: self._raw('initiate_layer_upload'))
@@ -859,7 +1056,7 @@ class Run:
         return self.put_manifest(case, image.top, tag=tag)
 
     def put_manifest(self, case: CaseRecord, manifest: test_images.Manifest, *, tag: Optional[str]) -> bool:
-        """PutImage of ``manifest`` with its own imageDigest; owned only for a 200 whose echo names it."""
+        """Confirm the exact response binding; a 200 is not universal proof of creation."""
         params = {'imageManifest': manifest.text, 'imageManifestMediaType': manifest.media_type,
                   'imageDigest': manifest.digest}
         if tag is not None:
@@ -868,20 +1065,15 @@ class Run:
         ok, answer = self.step(case, f'PutImage {manifest.digest[:19]} tag={tag}',
                                lambda: self._raw('put_image', **params))
         if ok == 'ok':
-            echo = (answer.get('image') or {}).get('imageId') or {}
-            if echo.get('imageDigest') == manifest.digest:
+            if self.confirmed_put(case):
                 if manifest.digest in self.expected_digests() and manifest.digest not in self.owned:
                     self.owned.append(manifest.digest)
                 return True
-            case.notes.append(f'the PutImage echo of {manifest.digest} names another digest')
-            self.residues.append({'digest': echo.get('imageDigest'), 'reason': 'PutImage echo with another digest'})
+            case.notes.append(f'the PutImage response does not confirm the write of {manifest.digest}')
             return False
         status, code = error_pair(answer)
         if code == 'ImageAlreadyExistsException':
             case.notes.append(f'{manifest.digest} already existed: not owned by this run')
-            return True
-        if status is None or status >= 500:
-            self.residues.append({'digest': manifest.digest, 'reason': 'PutImage without a conclusive answer'})
         case.notes.append(f'the PutImage of {manifest.digest} failed: {status} {code}')
         return False
 
@@ -903,8 +1095,12 @@ class Run:
     def check_preexistence(self) -> bool:
         holder = CaseRecord('K-18')
         ok_all = True
-        for digest in self.expected_digests():
-            ok, answer = self.describe_digest(holder, digest, f'DescribeImages {digest[:19]}')
+        references = [{'imageDigest': digest} for digest in self.expected_digests()] + \
+            [{'imageTag': tag} for tag in [STABLE_TAG, *[build_tag(self.config.window, name)
+                                                       for name in ('A', 'B', 'S', 'nl')]]]
+        for reference in references:
+            ok, answer = self.step(holder, f'DescribeImages {reference}', lambda: self._raw(
+                'describe_images', imageIds=[reference]))
             if ok == 'error' and error_pair(answer) == (400, 'ImageNotFoundException'):
                 result = 'ABSENT'
             elif ok == 'ok':
@@ -913,7 +1109,7 @@ class Run:
             else:
                 result = 'NOT_CONFIRMED'
                 ok_all = False
-            self.preexistence['checks'].append({'digest': digest, 'result': result})
+            self.preexistence['checks'].append({'reference': reference, 'result': result})
         self.preexistence['steps'] = holder.steps
         self.preexistence['result'] = 'GO' if ok_all else 'NO_GO'
         return ok_all
@@ -1062,7 +1258,11 @@ class Run:
     def _write_stable(self, case: CaseRecord, digest: str, label: str):
         candidate = ImageCandidate(CONFORMANCE_ARTIFACT, digest, BuildTag.parse(CANDIDATE_BUILD_TAG))
         self.wrote = True
-        return self.step(case, label, lambda: self.registry.write_stable(ENVIRONMENT, candidate))
+        outcome = self.step(case, label, lambda: self.registry.write_stable(ENVIRONMENT, candidate))
+        puts = self._driver_calls(case.steps[-1]['calls'], 'PutImage')
+        if outcome[0] == 'ok' and puts and puts[-1]['status'] == 200 and not self.confirmed_put(case):
+            return 'error', UnusableResponse('write_stable response does not confirm the requested write')
+        return outcome
 
     def _h07(self, fresh, stale, unconcluded, label):
         if stale:
@@ -1162,13 +1362,15 @@ class Run:
             ok, answer = self.step(case, f'raw PutImage of {name} with the build tag of A', lambda: self._raw(
                 'put_image', imageManifest=manifest.text, imageManifestMediaType=manifest.media_type,
                 imageTag=tag_a, imageDigest=manifest.digest))
-            pairs[name] = (200, None) if ok == 'ok' else error_pair(answer)
+            pairs[name] = ((200, None) if self.confirmed_put(case) else (None, 'UnconfirmedPutImage')) \
+                if ok == 'ok' else error_pair(answer)
         verdict = OBSERVADO
         if pairs['B'] == (200, None):
             verdict = DIVERGENTE
             case.notes.append('the immutable build tag of A accepted another image')
         elif pairs['B'] != (400, 'ImageTagAlreadyExistsException'):
             case.notes.append(f'B with the tag of A answered {pairs["B"]}')
+            verdict = INCONCLUSIVO
         code_a = pairs['A'][1]
         if code_a == 'ImageAlreadyExistsException':
             self.classify('H-06', CONFIRMADA, 'ImageAlreadyExistsException')
@@ -1213,12 +1415,8 @@ class Run:
         first = (200, None) if ok == 'ok' else error_pair(answer)
         if ok == 'ok':
             echoed = ((answer.get('image') or {}).get('imageId') or {}).get('imageDigest')
-            if echoed == nl.digest and nl.digest not in self.owned:
+            if self.confirmed_put(case) and echoed == nl.digest and nl.digest not in self.owned:
                 self.owned.append(nl.digest)
-            elif echoed != a.digest:
-                self.residues.append({'digest': echoed, 'reason': 'K-11 PutImage echo with an unexpected digest'})
-        elif first[0] is None or first[0] >= 500:
-            self.residues.append({'digest': nl.digest, 'reason': 'PutImage without a conclusive answer'})
         verdicts = []
         if first == (400, 'ImageDigestDoesNotMatchException'):
             verdicts.append(CONFIRMADA)
@@ -1226,19 +1424,19 @@ class Run:
             verdicts.append(REFUTADA)
         else:
             verdicts.append(INCONCLUSIVA)
+        if self.residues:
+            self.classify('H-33', verdicts[0], f'K-11: first {first}; second not attempted after uncertainty')
+            return self.end(case, DIVERGENTE if verdicts[0] == REFUTADA else INCONCLUSIVO,
+                            'K-11 stopped after an unconfirmed first write')
         ok, answer = self.step(case, 'raw PutImage of A-nl without imageDigest', lambda: self._raw(
             'put_image', imageManifest=nl.text, imageManifestMediaType=nl.media_type,
             imageTag=build_tag(self.config.window, 'nl')))
         stored = None
         if ok == 'ok':
             stored = ((answer.get('image') or {}).get('imageId') or {}).get('imageDigest')
-            if stored == nl.digest:
+            if stored == nl.digest and self.confirmed_put(case):
                 if nl.digest not in self.owned:
                     self.owned.append(nl.digest)
-            elif stored != a.digest:
-                self.residues.append({'digest': stored, 'reason': 'K-11 PutImage echo with an unexpected digest'})
-        elif unconcluding(error_pair(answer)):
-            self.residues.append({'digest': nl.digest, 'reason': 'PutImage without a conclusive answer'})
         case.notes.append(f'A-nl without imageDigest stored as its own digest: {stored == nl.digest}; '
                           f'as the digest of A (PI-08): {stored == a.digest}')
         if stored is not None:
@@ -1251,7 +1449,8 @@ class Run:
                 verdicts.append(CONFIRMADA if same and stored == nl.digest else REFUTADA)
             else:
                 verdicts.append(INCONCLUSIVA)
-        elif ok == 'error' and not unconcluding(error_pair(answer)):
+        elif ok == 'error' and not unconcluding(error_pair(answer)) \
+                and error_pair(answer)[1] != 'ImageAlreadyExistsException':
             verdicts.append(REFUTADA)
         else:
             verdicts.append(INCONCLUSIVA)
@@ -1369,14 +1568,19 @@ class Run:
         case = self.cases['K-01']
         case.started_at = case.started_at or iso(self.now())
         calls = self.recorders['driver'].calls if 'driver' in self.recorders else []
-        answered = [call for call in calls if call.get('retry_attempts') is not None]
-        retried = [call for call in calls if (call.get('retry_attempts') or 0) > 0 or call.get('sends', 0) > 1]
-        observed = f'{len(calls)} driver calls, {len(answered)} with RetryAttempts, {len(retried)} retried or ' \
-                   f'sent more than once'
+        answered = [call for call in calls if type(call.get('retry_attempts')) is int
+                    and call['retry_attempts'] >= 0]
+        retried = [call for call in calls if (type(call.get('retry_attempts')) is int
+                                             and call['retry_attempts'] > 0)
+                   or (type(call.get('sends')) is int and call['sends'] > 1)]
+        unknown = [call for call in calls if type(call.get('retry_attempts')) is not int
+                   or call['retry_attempts'] < 0 or type(call.get('sends')) is not int or call['sends'] != 1]
+        observed = f'{len(calls)} driver calls, {len(answered)} with valid RetryAttempts, ' \
+                   f'{len(retried)} retried or sent more than once, {len(unknown)} not fully evidenced'
         if retried:
             self.classify('H-01', REFUTADA, observed)
             return self.end(case, DIVERGENTE, observed)
-        if not answered:
+        if not calls or unknown:
             self.classify('H-01', INCONCLUSIVA, observed)
             return self.end(case, INCONCLUSIVO, observed)
         self.classify('H-01', CONFIRMADA, observed)
@@ -1394,6 +1598,8 @@ class Run:
         for method in (self.k02, self.k03, self.k04, self.k05, self.k06, self.k07, self.k08, self.k09, self.k10,
                        self.k11, self.k12, self.k13, self.k14):
             method()
+            if self.residues:
+                break  # finish the current observation (including both K-09 probes), then stop dependent cases
         self.k17_and_h32()
         self.k01()
 
@@ -1402,11 +1608,44 @@ class Run:
     def run_cleanup(self):
         case = self.begin('K-18')
         self.cleanup['executed'] = True
+        self.cleanup['retained'] = []
         tops = [image.top.digest for image in (self.images['A-nl'], self.images['A'], self.images['B'],
                                                self.images['S'])]
         order = [digest for digest in tops if digest in self.owned] + \
                 [digest for digest in self.owned if digest not in tops]
+        held_children = set()
+
+        def retain(digest, reason):
+            self.cleanup['not_deleted'].append(digest)
+            self.cleanup['retained'].append({'digest': digest, 'reason': reason})
+            self._residue(digest, reason)
+            # Keep the known children of a retained test index too. This does not
+            # claim discovery of arbitrary external referrers or close a race.
+            for image in self.images.values():
+                if image.digest == digest:
+                    held_children.update(child.digest for child in image.children)
+
         for digest in order:
+            uncertain = {entry.get(key) for entry in self.residues for key in ('digest', 'reported_digest')}
+            if digest in uncertain or digest in held_children:
+                retain(digest, 'unconfirmed write or retained parent: no deletion authority')
+                continue
+            ok, before = self.describe_digest(case, digest, f'before-delete {digest[:19]}')
+            if ok == 'error' and error_pair(before) == (400, 'ImageNotFoundException'):
+                self.cleanup['already_absent'].append(digest)
+                continue
+            details = before.get('imageDetails') if ok == 'ok' and isinstance(before, dict) else None
+            entry = details[0] if isinstance(details, list) and len(details) == 1 else None
+            tags = entry.get('imageTags') if isinstance(entry, dict) else None
+            expected_tags = {write['tag'] for write in self.write_attempts
+                             if write['digest'] == digest and write['result'] == 'CONFIRMED_RESPONSE'
+                             and write['tag'] is not None}
+            bound = isinstance(entry, dict) and entry.get('registryId') == self.config.account \
+                and entry.get('repositoryName') == self.config.repository and entry.get('imageDigest') == digest
+            usable_tags = isinstance(tags, list) and all(type(tag) is str and tag for tag in tags)
+            if not bound or not usable_tags or not set(tags) <= expected_tags:
+                retain(digest, 'before-delete read unconfirmed or external reference detected')
+                continue
             ok, answer = self.step(case, f'BatchDeleteImage {digest[:19]}', lambda: self._raw(
                 'batch_delete_image', imageIds=[{'imageDigest': digest}]))
             deleted = ok == 'ok' and any((item or {}).get('imageDigest') == digest
@@ -1489,6 +1728,23 @@ def build_report(run: Optional[Run], config: RunConfig, *, started: str, finishe
                        for name, (statement, rule, cases, assumed) in HYPOTHESES.items()],
         'cleanup': run.cleanup,
         'owned': list(run.owned),
+        'write_attempts': run.write_attempts,
+        'ownership_basis': {
+            'decision': 'Owner #21/6689092637: A+U1',
+            'external_exclusivity': 'required for the whole repository and absent name, from preflight through cleanup',
+            'verified_by_harness': False,
+            'limitation': 'no preservation guarantee against an authorized writer violating that exclusivity; '
+                          'a pre-delete read is not atomic deletion; a 200 is not universal creation proof',
+            'operational_window': 'requires separate specific Owner authorization; this code grants none',
+        },
+        'image_generation': {'rule': 'KI-10 window appended to each synthetic layer; historical build(None) unused',
+                             'window': config.window,
+                             'top_digests': {name: image.digest for name, image in run.images.items()},
+                             'catalog': {name: {'manifests': [{'digest': item.digest, 'bytes': len(item.data)}
+                                                             for item in (*image.children, image.top)],
+                                                 'blobs': [{'digest': item.digest, 'bytes': item.size}
+                                                           for item in image.blobs]}
+                                         for name, image in run.images.items()}},
         'm3_06': run.m3_06(),
         'refused_calls': {label: boundary.refused for label, boundary in run.boundaries.items()},
         'fault': run.fault,
@@ -1513,7 +1769,11 @@ def markdown(report: dict) -> str:
         lines += ['', f"Limpeza: completa {cleanup.get('complete')}; apagadas e confirmadas "
                       f"{len(cleanup.get('confirmed_absent', []))}; possíveis resíduos "
                       f"{len(cleanup.get('residues', []))}.",
-                  '', f"M3-06: {json.dumps(report['m3_06'], ensure_ascii=False)}"]
+                  '', f"M3-06: {json.dumps(report['m3_06'], ensure_ascii=False)}",
+                  '', 'Premissa A+U1: exclusividade operacional externa do repositório inteiro e nome ausente, '
+                  'do preflight ao fim da limpeza. O harness não a comprova. Uma resposta 200 não prova criação '
+                  'exclusiva, e a releitura antes de apagar não fecha a corrida com outro escritor.',
+                  '', 'Execução real exige janela específica autorizada pelo Owner; este relatório não a autoriza.']
     return '\n'.join(lines) + '\n'
 
 
@@ -1584,12 +1844,13 @@ def main(argv=None, *, environ=None, stdout=None, now=utc_now, monotonic=time.mo
         config, today=started.date(), git=git, run=not args.check_config)
     if not args.check_config and args.profile is None:
         problems.append('--profile is required to run')
-    catalog = test_images.build()
-    if len({image.digest for image in catalog.values()}) != len(catalog):
-        problems.append('two test images share a digest')
     if problems:
         for problem in problems:
             log(f'usage: {problem}')
+        return EXIT_USAGE
+    catalog = test_images.build(config.window)
+    if len({image.digest for image in catalog.values()}) != len(catalog):
+        log('usage: two test images share a digest')
         return EXIT_USAGE
     if args.check_config:
         log('configuration accepted')

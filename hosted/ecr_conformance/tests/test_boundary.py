@@ -35,6 +35,24 @@ class RawClientTests(BoundaryCase):
         super().setUp()
         self.raw = self.client('raw')
 
+    def test_boundary_decisions_preserve_names_and_delete_authority(self):
+        # Decision assertions discriminate removed guards even if the SDK would
+        # later reject a malformed request for an unrelated reason.
+        for operation in rc.RAW_OPERATIONS - {'DescribeRepositories'}:
+            for name in (None, '', 'image-base-go1-26'):
+                with self.subTest(operation=operation, name=name):
+                    self.assertTrue(self.boundary.problems(operation, {
+                        'registryId': ACCOUNT, 'repositoryName': name,
+                        'imageIds': [{'imageDigest': OWNED}]}))
+        for digest, refused in ((OWNED, False), ('sha256:' + 'b' * 64, True)):
+            self.assertEqual(bool(self.boundary.problems('BatchDeleteImage', {
+                'registryId': ACCOUNT, 'repositoryName': REPOSITORY,
+                'imageIds': [{'imageDigest': digest}]})), refused)
+        self.assertEqual(self.boundary.problems('DescribeImages', {
+            'registryId': ACCOUNT, 'repositoryName': ABSENT}), [])
+        self.assertTrue(self.boundary.problems('PutImage', {
+            'registryId': ACCOUNT, 'repositoryName': ABSENT}))
+
     def test_describe_repositories_without_names_is_refused(self):
         self.assertRefused(lambda: self.raw.describe_repositories(registryId=ACCOUNT))
 

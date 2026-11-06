@@ -1,0 +1,365 @@
+"""Owner A+U1: real SDK/parser, synthetic wire/effects, no hosted claims.
+
+The logical expected outcomes come from #21/6689139766, not a verdict-producing
+fake. All original test IDs remain in their original modules.
+"""
+import json
+from unittest import mock
+
+import botocore.exceptions
+import botocore.parsers
+
+from hosted.ecr_conformance import images
+from hosted.ecr_conformance import run_conformance as rc
+from hosted.ecr_conformance.tests import support as s
+
+CATALOG = images.build(s.WINDOW)
+A, B, S, NL = (CATALOG[name] for name in ('A', 'B', 'S', 'A-nl'))
+
+
+def result(report, case):
+    return next(item['result'] for item in report['cases'] if item['id'] == case)
+
+
+def hypothesis(report, name):
+    return next(item['result'] for item in report['hypotheses'] if item['id'] == name)
+
+
+class ChangedPut(s.FakeEcr):
+    """Apply a normal model operation, then replace its response bytes once."""
+    def __init__(self, change, predicate=lambda params: True):
+        super().__init__()
+        self.change, self.predicate = change, predicate
+        self.changed = False
+        self.target = None
+
+    def __call__(self, request, **kwargs):
+        target = request.headers['X-Amz-Target']
+        operation = (target.decode() if isinstance(target, bytes) else target).split('.')[-1]
+        params = json.loads(request.body)
+        reply = super().__call__(request, **kwargs)
+        if operation == 'PutImage' and not self.changed and self.predicate(params):
+            self.changed = True
+            self.target = images.sha256_digest(params['imageManifest'].encode())
+            assert reply.status_code == 200 and self.has(self.target)
+            body = self.change(json.loads(reply.content))
+            return s.aws_response(200, body if isinstance(body, bytes) else json.dumps(body).encode())
+        return reply
+
+
+class WireTests(s.OfflineCase):
+    def test_real_sdk_parser_controls_fail_on_the_original_bad_wire_inputs(self):
+        class BytesOnly:
+            service = 'ecr'
+            def __init__(self, body):
+                self.body, self.calls = body, 0
+            def __call__(self, request, **kwargs):
+                self.calls += 1
+                return s.aws_response(200, self.body)
+        for body, exception in ((b'\xff', UnicodeDecodeError), (b'{"image":1}', AttributeError)):
+            with self.subTest(body=body):
+                wire = BytesOnly(body)
+                client = self.session(wire).client('ecr', config=rc.client_config(s.REGION))
+                with self.assertRaises(exception):
+                    client.put_image(registryId=s.ACCOUNT, repositoryName=s.REPOSITORY,
+                                     imageManifest=A.children[0].text)
+                self.assertEqual(wire.calls, 1)
+
+    def test_invalid_wire_after_effect_keeps_the_sent_target_without_adoption_or_false_cleanup(self):
+        bodies = [b'\xff', b'{"image":1}', b'<html>bad gateway</html>', b'', b'{}', b'[]',
+                  b'{"image":null}', b'{"image":{},"extra":NaN}', b'{"extra":Infinity}',
+                  b'{"extra":-Infinity}', b'{"extra":1e999}']
+        for body in bodies:
+            with self.subTest(body=body):
+                ecr = ChangedPut(lambda reply: body)
+                code, report, _ = self.run_main(ecr)
+                self.assertEqual(code, rc.EXIT_CLEANUP)
+                self.assertIsNone(report['fault'])
+                self.assertFalse(report['cleanup']['complete'])
+                self.assertIn(ecr.target, [row['digest'] for row in report['cleanup']['residues']])
+                self.assertNotIn(ecr.target, report['owned'])
+                self.assertNotIn(ecr.target, report['cleanup']['deleted'])
+                self.assertTrue(ecr.has(ecr.target))
+                self.assertEqual(result(report, 'K-08'), rc.NAO_EXECUTADO)
+                self.assertEqual(report['write_attempts'][0]['result'], 'UNCONFIRMED')
+                self.assertEqual(sum(op == 'PutImage' for op, _ in ecr.calls), 1)
+
+    def test_each_confirmation_member_and_content_is_required(self):
+        def changed(path, value, remove=False):
+            def edit(reply):
+                target = reply
+                for key in path[:-1]:
+                    target = target[key]
+                if remove:
+                    target.pop(path[-1])
+                else:
+                    target[path[-1]] = value
+                return reply
+            return edit
+        changes = {
+            'registry': changed(('image', 'registryId'), '111122223333'),
+            'repository': changed(('image', 'repositoryName'), 'another-repository'),
+            'digest': changed(('image', 'imageId', 'imageDigest'), 'sha256:' + '0' * 64),
+            'unsolicited-tag': changed(('image', 'imageId', 'imageTag'), 'foreign-reference'),
+            'media': changed(('image', 'imageManifestMediaType'), images.DOCKER_MANIFEST),
+            'bytes': changed(('image', 'imageManifest'), '{}'),
+            'missing-image': changed(('image',), None, True),
+            'missing-id': changed(('image', 'imageId'), None, True),
+            'missing-manifest': changed(('image', 'imageManifest'), None, True),
+            'missing-registry': changed(('image', 'registryId'), None, True),
+            'missing-repository': changed(('image', 'repositoryName'), None, True),
+            'missing-media': changed(('image', 'imageManifestMediaType'), None, True),
+        }
+        for name, edit in changes.items():
+            with self.subTest(member=name):
+                ecr = ChangedPut(edit)
+                code, report, _ = self.run_main(ecr)
+                self.assertEqual(code, rc.EXIT_CLEANUP)
+                self.assertNotIn(ecr.target, report['owned'])
+                self.assertTrue(ecr.has(ecr.target))
+                self.assertIn(ecr.target, [r['digest'] for r in report['cleanup']['residues']])
+
+    def test_a_tagged_top_requires_the_tag_it_sent(self):
+        def remove_tag(reply):
+            reply['image']['imageId'].pop('imageTag')
+            return reply
+        ecr = ChangedPut(remove_tag, lambda params: params.get('imageTag') == rc.build_tag(s.WINDOW, 'A'))
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual(code, rc.EXIT_CLEANUP)
+        self.assertTrue(ecr.has(A.digest))
+        self.assertNotIn(A.digest, report['owned'])
+
+    def test_valid_envelope_preserves_u1_and_the_complete_control(self):
+        ecr = ChangedPut(lambda reply: reply)
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual(code, rc.EXIT_OK)
+        self.assertEqual(ecr.images, {})
+        self.assertTrue(report['cleanup']['complete'])
+        initial = [params for op, params in ecr.calls if op == 'PutImage' and
+                   params.get('imageTag') == rc.build_tag(s.WINDOW, 'A')]
+        self.assertEqual(initial[0]['imageDigest'], A.digest)
+        self.assertFalse(any(op == 'PutImage' and p.get('imageManifest') == A.top.text and 'imageTag' not in p
+                             for op, p in ecr.calls))
+        self.assertEqual(report['image_generation']['top_digests']['A'], A.digest)
+        self.assertFalse(report['ownership_basis']['verified_by_harness'])
+
+    def test_invalid_response_from_driver_stable_is_also_a_residue(self):
+        ecr = ChangedPut(lambda reply: b'{"image":1}', lambda params: params.get('imageTag') == 'stable')
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual(code, rc.EXIT_CLEANUP)
+        self.assertIsNone(report['fault'])
+        self.assertIn(A.digest, [r['digest'] for r in report['cleanup']['residues']])
+        self.assertTrue(ecr.has(A.digest))
+        self.assertEqual(result(report, 'K-08'), rc.NAO_EXECUTADO)
+
+    def test_program_errors_before_dispatch_do_not_become_remote_failures(self):
+        original = rc.Run._raw
+        errors = [TypeError('program control'), botocore.parsers.ResponseParserError('program control'),
+                  botocore.exceptions.BotoCoreError(), UnicodeDecodeError('utf8', b'\xff', 0, 1, 'control')]
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                def broken(run, method, **params):
+                    if method == 'put_image':
+                        raise error
+                    return original(run, method, **params)
+                ecr = s.FakeEcr()
+                with mock.patch.object(rc.Run, '_raw', broken):
+                    code, report, _ = self.run_main(ecr)
+                self.assertEqual(code, rc.EXIT_FAULT)
+                self.assertIn(type(error).__name__, report['fault'])
+                self.assertEqual(report['write_attempts'], [])
+                self.assertEqual(report['cleanup']['residues'], [])
+                self.assertFalse(any(op == 'PutImage' for op, _ in ecr.calls))
+
+    def test_converter_bug_after_valid_bytes_is_not_relabelled_or_replayed(self):
+        original = botocore.parsers.BaseJSONParser._handle_structure
+        for stage, error in ((stage, error) for stage in ('raw', 'driver-stable')
+                             for error in (TypeError('converter program control'),
+                                           botocore.parsers.ResponseParserError('converter program control'),
+                                           botocore.exceptions.BotoCoreError())):
+            with self.subTest(stage=stage, error=type(error).__name__):
+                conversions = []
+                def broken(parser, shape, value):
+                    if shape.name == 'PutImageResponse' and (stage == 'raw' or
+                            value['image']['imageId'].get('imageTag') == 'stable'):
+                        conversions.append(shape.name)
+                        raise error
+                    return original(parser, shape, value)
+                ecr = s.FakeEcr()
+                with mock.patch.object(botocore.parsers.BaseJSONParser, '_handle_structure', broken):
+                    code, report, _ = self.run_main(ecr)
+                self.assertEqual(conversions, ['PutImageResponse'])
+                self.assertIsNotNone(report['fault'])
+                self.assertIn(type(error).__name__, report['fault'])
+                self.assertEqual(code, rc.EXIT_CLEANUP)  # residue takes precedence over the recorded program fault
+                self.assertEqual(report['write_attempts'][-1]['wire_validation'], 'VALID')
+                self.assertTrue(ecr.has(A.children[0].digest if stage == 'raw' else A.digest))
+                self.assertFalse(report['cleanup']['complete'])
+
+
+class AdmissionAndCleanupTests(s.OfflineCase):
+    def test_preflight_checks_stable_and_all_four_window_tags_before_writes(self):
+        foreign = 'sha256:' + 'f' * 64
+        for tag in ['stable', *[rc.build_tag(s.WINDOW, name) for name in ('A', 'B', 'S', 'nl')]]:
+            with self.subTest(tag=tag):
+                ecr = s.FakeEcr()
+                ecr.images[s.REPOSITORY, foreign] = {'manifest': '{}', 'type': images.OCI_MANIFEST, 'tags': {tag}}
+                code, report, _ = self.run_main(ecr)
+                self.assertEqual(code, rc.EXIT_NO_GO)
+                self.assertTrue(ecr.has(foreign))
+                self.assertFalse(set(ecr.operations()) - rc.READS)
+                self.assertEqual(len(report['preexistence']['checks']), 13)
+
+    def test_unknown_stable_preflight_does_not_write(self):
+        ecr = s.FakeEcr()
+        ecr.faults.append(('DescribeImages', lambda p: p['imageIds'][0].get('imageTag') == 'stable',
+                           (500, 'ServerException')))
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual(code, rc.EXIT_NO_GO)
+        self.assertFalse(set(ecr.operations()) - rc.READS)
+
+    def test_already_exists_does_not_adopt_or_proceed_as_a_created_child(self):
+        ecr = s.FakeEcr()
+        original = ecr.PutImage
+        def interleave(params):
+            digest = params.get('imageDigest')
+            if digest == A.children[0].digest:
+                ecr.images[s.REPOSITORY, digest] = {'manifest': params['imageManifest'],
+                                                   'type': images.OCI_MANIFEST, 'tags': {'foreign-reference'}}
+            return original(params)
+        ecr.PutImage = interleave
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual(code, rc.EXIT_INCONCLUSIVE)
+        self.assertNotIn(A.children[0].digest, report['owned'])
+        self.assertTrue(ecr.has(A.children[0].digest))
+        self.assertFalse(any(op == 'PutImage' and p.get('imageDigest') == A.digest for op, p in ecr.calls))
+
+    def test_valid_200_on_existing_image_is_not_assumed_universally_exclusive(self):
+        ecr = s.FakeEcr()
+        original = ecr.PutImage
+        def interleave(params):
+            if params.get('imageDigest') == A.digest and params.get('imageTag') == rc.build_tag(s.WINDOW, 'A'):
+                ecr.images[s.REPOSITORY, A.digest] = {'manifest': A.top.text, 'type': images.OCI_INDEX,
+                                                     'tags': {'foreign-reference'}}
+            return original(params)  # actual model retag returns 200, never forced to AlreadyExists
+        ecr.PutImage = interleave
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual(code, rc.EXIT_CLEANUP)
+        self.assertTrue(ecr.has(A.digest))
+        self.assertIn('foreign-reference', ecr.images[s.REPOSITORY, A.digest]['tags'])
+        self.assertTrue(all(ecr.has(child.digest) for child in A.children))
+        self.assertIn(A.digest, report['cleanup']['not_deleted'])
+        forbidden = {A.digest, *[child.digest for child in A.children]}
+        self.assertFalse(any(op == 'BatchDeleteImage' and p['imageIds'][0]['imageDigest'] in forbidden
+                             for op, p in ecr.calls))
+
+    def test_tags_added_after_the_last_read_remain_an_explicit_accepted_limit(self):
+        ecr = s.FakeEcr()
+        original = ecr.BatchDeleteImage
+        late = []
+        def interleave(params):
+            if params['imageIds'] == [{'imageDigest': A.digest}]:
+                self.assertEqual(ecr.calls[-2][0], 'DescribeImages')
+                ecr.images[s.REPOSITORY, A.digest]['tags'].add('late-external-reference')
+                late.append(True)
+            return original(params)
+        ecr.BatchDeleteImage = interleave
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual(late, [True])
+        self.assertEqual(code, rc.EXIT_OK)
+        self.assertFalse(ecr.has(A.digest))
+        self.assertFalse(report['ownership_basis']['verified_by_harness'])
+        self.assertIn('no preservation guarantee', report['ownership_basis']['limitation'])
+
+    def test_untagged_existing_200_does_not_hide_a_visible_external_reference(self):
+        ecr = s.FakeEcr(untagged_exists=None)
+        original = ecr.PutImage
+        def interleave(params):
+            if params.get('imageDigest') == A.children[0].digest:
+                ecr.images[s.REPOSITORY, A.children[0].digest] = {
+                    'manifest': params['imageManifest'], 'type': images.OCI_MANIFEST,
+                    'tags': {'foreign-reference'}}
+            return original(params)
+        ecr.PutImage = interleave
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual(code, rc.EXIT_CLEANUP)
+        self.assertTrue(ecr.has(A.children[0].digest))
+        self.assertIn(A.children[0].digest, report['cleanup']['not_deleted'])
+        self.assertEqual(report['write_attempts'][0]['result'], 'CONFIRMED_RESPONSE')
+        self.assertFalse(report['ownership_basis']['verified_by_harness'])
+
+    def test_insufficient_predelete_read_preserves_target(self):
+        for change in ('missing-tags', 'wrong-account', 'extra-entry', '500'):
+            with self.subTest(change=change):
+                ecr = s.FakeEcr()
+                deleting = []
+                delete = ecr.BatchDeleteImage
+                def started(params):
+                    deleting.append(True)
+                    return delete(params)
+                ecr.BatchDeleteImage = started
+                describe = ecr.DescribeImages
+                def changed(params):
+                    status, answer = describe(params)
+                    if deleting and params['imageIds'] == [{'imageDigest': S.digest}] and status == 200:
+                        if change == '500':
+                            return ecr._err(500, 'ServerException')
+                        if change == 'missing-tags':
+                            answer['imageDetails'][0].pop('imageTags')
+                        elif change == 'wrong-account':
+                            answer['imageDetails'][0]['registryId'] = '111122223333'
+                        else:
+                            answer['imageDetails'] *= 2
+                    return status, answer
+                ecr.DescribeImages = changed
+                code, report, _ = self.run_main(ecr)
+                self.assertEqual(code, rc.EXIT_CLEANUP)
+                self.assertTrue(ecr.has(S.digest))
+                self.assertIn(S.digest, report['cleanup']['not_deleted'])
+
+
+class ObservationTests(s.OfflineCase):
+    def test_identical_a_200_refutes_h06_without_inventing_an_operational_failure(self):
+        ecr = s.FakeEcr(identical_push=None)
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual(code, rc.EXIT_OK)
+        self.assertEqual(result(report, 'K-09'), rc.OBSERVADO)
+        self.assertEqual(hypothesis(report, 'H-06'), rc.REFUTADA)
+        self.assertTrue(report['cleanup']['complete'])
+
+    def test_every_inconclusive_b_blocks_success_without_erasing_a(self):
+        faults = [(400, 'ThrottlingException'), (403, 'AccessDeniedException'), (500, 'ServerException'),
+                  (400, 'InvalidParameterException'), 'lost-before', 'lost-after']
+        for fault in faults:
+            with self.subTest(fault=fault):
+                ecr = s.FakeEcr()
+                ecr.faults.append(('PutImage', lambda p: p.get('imageDigest') == B.digest and
+                                   p.get('imageTag') == rc.build_tag(s.WINDOW, 'A'), fault))
+                code, report, _ = self.run_main(ecr)
+                self.assertEqual(result(report, 'K-09'), rc.INCONCLUSIVO)
+                self.assertEqual(hypothesis(report, 'H-06'), rc.CONFIRMADA)
+                self.assertEqual(code, rc.EXIT_CLEANUP if fault in ('lost-before', 'lost-after') or
+                                 (isinstance(fault, tuple) and fault[0] >= 500) else rc.EXIT_INCONCLUSIVE)
+
+    def test_each_metadata_observation_must_support_single_send_and_zero_retries(self):
+        for retry, sends in ((None, 1), (-1, 1), (True, 1), (False, 1), ('0', 1), (0.0, 1), (0, 0)):
+            with self.subTest(retry=retry, sends=sends):
+                clock = s.Clock()
+                run = rc.Run(s.config(), self.session(), now=clock.now, monotonic=clock.monotonic,
+                             sleep=clock.sleep, log=lambda text: None)
+                recorder = rc.Recorder('driver', clock.now, clock.monotonic)
+                recorder.calls = [{'retry_attempts': 0, 'sends': 1}, {'retry_attempts': retry, 'sends': sends}]
+                run.recorders['driver'] = recorder
+                run.k01()
+                self.assertEqual(run.cases['K-01'].result, rc.INCONCLUSIVO)
+                self.assertEqual(run.verdict('H-01'), rc.INCONCLUSIVA)
+
+    def test_known_retry_dominates_an_unknown_observation(self):
+        clock = s.Clock()
+        run = rc.Run(s.config(), self.session(), now=clock.now, monotonic=clock.monotonic,
+                     sleep=clock.sleep, log=lambda text: None)
+        recorder = rc.Recorder('driver', clock.now, clock.monotonic)
+        recorder.calls = [{'retry_attempts': None, 'sends': 0}, {'retry_attempts': 1, 'sends': 2}]
+        run.recorders['driver'] = recorder
+        run.k01()
+        self.assertEqual(run.cases['K-01'].result, rc.DIVERGENTE)

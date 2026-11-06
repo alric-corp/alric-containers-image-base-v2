@@ -175,6 +175,20 @@ class ProfileTests(SessionCase):
 
 
 class ClientCheckTests(SessionCase):
+    def test_signing_region_is_checked_even_with_the_expected_explicit_endpoint(self):
+        self.profile()
+        session, _ = self.open(Answers())
+        for service in ('sts', 'ecr'):
+            with self.subTest(service=service):
+                expected = rc.sts_endpoint(support.REGION) if service == 'sts' else rc.ecr_endpoint(support.REGION)
+                client = session.client(service, region_name='us-west-2', endpoint_url=expected,
+                                        config=rc.client_config('us-west-2'))
+                self.assertEqual(rc.client_problems(client, service, support.REGION),
+                                 ['client region differs from --region'])
+                control = session.client(service, region_name=support.REGION,
+                                         config=rc.client_config(support.REGION))
+                self.assertEqual(rc.client_problems(control, service, support.REGION), [])
+
     def test_a_client_off_the_pins_is_named(self):
         self.profile()
         session, _ = self.open(Answers())

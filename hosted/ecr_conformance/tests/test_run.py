@@ -5,7 +5,7 @@ from hosted.ecr_conformance import images
 from hosted.ecr_conformance import run_conformance as rc
 from hosted.ecr_conformance.tests import support
 
-IMAGES = images.build()
+IMAGES = images.build(support.WINDOW)
 A, B, S, NL = (IMAGES[name] for name in ('A', 'B', 'S', 'A-nl'))
 WRITES = {'PutImage', 'InitiateLayerUpload', 'UploadLayerPart', 'CompleteLayerUpload', 'BatchDeleteImage'}
 
@@ -246,7 +246,9 @@ class ReadingTests(support.OfflineCase):
     def test_throttling_is_one_send_and_inconclusive(self):
         ecr = support.FakeEcr()
         ecr.faults.append(('DescribeImages', lambda p: p['imageIds'][0].get('imageTag') == 'stable' and
-                           not any(op == 'PutImage' for op, _ in ecr.calls), (400, 'ThrottlingException')))
+                           not any(op == 'PutImage' for op, _ in ecr.calls) and
+                           sum(op == 'DescribeImages' and q['imageIds'][0].get('imageTag') == 'stable'
+                               for op, q in ecr.calls) == 2, (400, 'ThrottlingException')))
         code, report, _ = self.run_main(ecr)
         k03 = next(c for c in report['cases'] if c['id'] == 'K-03')
         self.assertEqual(k03['result'], rc.INCONCLUSIVO)

@@ -1,6 +1,7 @@
 """The deterministic test images of CL-13 §11.2 for the KI-10 hosted ECR conformance.
 
-Every byte is fixed, so every digest is a constant the offline tests pin (``tests/test_images.py``):
+Bytes are fixed within a validated window. Calling build(None) preserves the historical offline
+vectors; the harness always passes its window (Owner A+U1, #21/6689092637):
 
 * **A** — an OCI image index with two OCI image manifests (``linux/amd64`` and ``linux/arm64``), each
   with a minimal JSON config and one layer, a gzip of a tar of one file, with the right ``diff_ids``;
@@ -21,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import struct
 import tarfile
 import zlib
@@ -37,6 +39,7 @@ DOCKER_LAYER = 'application/vnd.docker.image.rootfs.diff.tar.gzip'
 
 PLATFORMS = ('amd64', 'arm64')  # architectures, all on os linux
 NAMES = ('A', 'B', 'S', 'A-nl', 'L')
+WINDOW_PATTERN = re.compile(r'[a-z0-9][a-z0-9-]{2,62}')
 
 
 def sha256_digest(data: bytes) -> str:
@@ -128,17 +131,20 @@ class ConformanceImage:
         return self.top.media_type in (OCI_INDEX, DOCKER_LIST)
 
 
-def _layer(image: str, architecture: str, layer_type: str) -> tuple[Blob, str]:
+def _layer(image: str, architecture: str, layer_type: str, window: str | None = None) -> tuple[Blob, str]:
     """The layer of one platform of one image, and the ``diff_id`` of its uncompressed tar."""
     content = f'KI-10 conformance test image {image}, linux/{architecture}\n'.encode('ascii')
+    if window is not None:
+        content += f'KI-10 window {window}\n'.encode('ascii')
     archive = tar_one_file(f'ki10/{image}-{architecture}.txt', content)
     return Blob(layer_type, gzip_stored(archive)), sha256_digest(archive)
 
 
-def _image_manifest(image: str, architecture: str, *, docker: bool = False) -> tuple[Manifest, tuple[Blob, ...]]:
+def _image_manifest(image: str, architecture: str, *, docker: bool = False,
+                    window: str | None = None) -> tuple[Manifest, tuple[Blob, ...]]:
     layer_type, config_type, manifest_type = ((DOCKER_LAYER, DOCKER_CONFIG, DOCKER_MANIFEST) if docker
                                               else (OCI_LAYER, OCI_CONFIG, OCI_MANIFEST))
-    layer, diff_id = _layer(image, architecture, layer_type)
+    layer, diff_id = _layer(image, architecture, layer_type, window)
     config = Blob(config_type, _json({'architecture': architecture, 'os': 'linux',
                                       'rootfs': {'type': 'layers', 'diff_ids': [diff_id]}}))
     manifest = Manifest(manifest_type, _json({'schemaVersion': 2, 'mediaType': manifest_type,
@@ -147,10 +153,10 @@ def _image_manifest(image: str, architecture: str, *, docker: bool = False) -> t
     return manifest, (config, layer)
 
 
-def _index(image: str, *, docker: bool = False) -> ConformanceImage:
+def _index(image: str, *, docker: bool = False, window: str | None = None) -> ConformanceImage:
     children, blobs, entries = [], [], []
     for architecture in PLATFORMS:
-        manifest, manifest_blobs = _image_manifest(image, architecture, docker=docker)
+        manifest, manifest_blobs = _image_manifest(image, architecture, docker=docker, window=window)
         children.append(manifest)
         blobs.extend(manifest_blobs)
         entries.append({'mediaType': manifest.media_type, 'digest': manifest.digest, 'size': manifest.size,
@@ -161,16 +167,22 @@ def _index(image: str, *, docker: bool = False) -> ConformanceImage:
     return ConformanceImage(image, top, tuple(children), tuple(blobs))
 
 
-def build() -> dict[str, ConformanceImage]:
-    """The five test images by name; every call returns the same bytes."""
-    a = _index('A')
-    single, single_blobs = _image_manifest('S', 'amd64')
+def build(window: str | None = None) -> dict[str, ConformanceImage]:
+    """Fixed bytes within a validated window (Owner A+U1, #21/6689092637).
+
+    None preserves the historical vectors for offline consumers; the harness
+    always supplies its window. This namespaces content, not writers or ownership.
+    """
+    if window is not None and (type(window) is not str or WINDOW_PATTERN.fullmatch(window) is None):
+        raise ValueError('window must match ' + WINDOW_PATTERN.pattern)
+    a = _index('A', window=window)
+    single, single_blobs = _image_manifest('S', 'amd64', window=window)
     return {
         'A': a,
-        'B': _index('B'),
+        'B': _index('B', window=window),
         'S': ConformanceImage('S', single, (), single_blobs),
         'A-nl': ConformanceImage('A-nl', Manifest(OCI_INDEX, a.top.text + '\n'), a.children, a.blobs),
-        'L': _index('L', docker=True),
+        'L': _index('L', docker=True, window=window),
     }
 
 

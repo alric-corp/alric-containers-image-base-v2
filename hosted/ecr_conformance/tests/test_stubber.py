@@ -9,7 +9,7 @@ from hosted.ecr_conformance import images
 from hosted.ecr_conformance import run_conformance as rc
 from hosted.ecr_conformance.tests import support
 
-IMAGES = images.build()
+IMAGES = images.build(support.WINDOW)
 A, B = IMAGES['A'], IMAGES['B']
 ACCOUNT, REPOSITORY, ABSENT = support.ACCOUNT, support.REPOSITORY, support.ABSENT
 OK = {'HTTPStatusCode': 200, 'RetryAttempts': 0}
@@ -53,6 +53,15 @@ class K03Tests(StubberCase):
                                      expected_params=self.REQUEST)
         self.run.k03()
         self.assertEqual((self.result('K-03'), self.verdict('H-30')), (rc.CONFORME, rc.CONFIRMADA))
+
+    def test_stubbed_zero_retries_without_a_send_does_not_confirm_h01(self):
+        self.driver.add_client_error('describe_images', 'ImageNotFoundException', 'not found', 400,
+                                     response_meta={'RetryAttempts': 0}, expected_params=self.REQUEST)
+        self.run.k03()
+        self.run.k01()
+        call = self.run.recorders['driver'].calls[-1]
+        self.assertEqual((call['retry_attempts'], call['sends']), (0, 0))
+        self.assertEqual((self.result('K-01'), self.verdict('H-01')), (rc.INCONCLUSIVO, rc.INCONCLUSIVA))
 
     def test_a_present_stable_is_inconclusive(self):
         self.driver.add_response('describe_images', {'imageDetails': [detail(A.digest, ['stable'])],
@@ -123,7 +132,9 @@ class K10Tests(StubberCase):
 
     def test_an_accepted_put_refutes_h33(self):
         self.raw.add_response('put_image', {'image': {'registryId': ACCOUNT, 'repositoryName': REPOSITORY,
-                                                      'imageId': {'imageDigest': B.digest, 'imageTag': 'stable'}}},
+                                                      'imageId': {'imageDigest': B.digest, 'imageTag': 'stable'},
+                                                      'imageManifest': B.top.text,
+                                                      'imageManifestMediaType': images.OCI_INDEX}},
                               self.put)
         self.driver.add_response('describe_images', {'imageDetails': [detail(B.digest, ['stable'])]}, self.read)
         self.run.k10()
@@ -264,7 +275,9 @@ class K07Tests(StubberCase):
 
     def test_a_200_is_recorded_as_an_observation(self):
         self.driver.add_response('put_image', {'image': {'registryId': ACCOUNT, 'repositoryName': REPOSITORY,
-                                                         'imageId': {'imageDigest': A.digest, 'imageTag': 'stable'}},
+                                                         'imageId': {'imageDigest': A.digest, 'imageTag': 'stable'},
+                                                         'imageManifest': A.top.text,
+                                                         'imageManifestMediaType': images.OCI_INDEX},
                                                'ResponseMetadata': OK}, self.put)
         self.driver.add_response('describe_images', {'imageDetails': [detail(A.digest, ['stable'])],
                                                      'ResponseMetadata': OK}, self.read)
@@ -290,7 +303,9 @@ class K09Tests(StubberCase):
         request = {'registryId': ACCOUNT, 'repositoryName': REPOSITORY, 'imageManifest': manifest.text,
                    'imageManifestMediaType': images.OCI_INDEX, 'imageTag': self.tag, 'imageDigest': manifest.digest}
         if code is None:
-            self.raw.add_response('put_image', {'image': {'imageId': {'imageDigest': manifest.digest}}}, request)
+            self.raw.add_response('put_image', {'image': {'registryId': ACCOUNT, 'repositoryName': REPOSITORY,
+                'imageId': {'imageDigest': manifest.digest, 'imageTag': self.tag},
+                'imageManifest': manifest.text, 'imageManifestMediaType': manifest.media_type}}, request)
         else:
             self.raw.add_client_error('put_image', code, 'x', 400, expected_params=request)
 
@@ -322,7 +337,9 @@ class K11Tests(StubberCase):
                        'imageManifestMediaType': images.OCI_INDEX, 'imageTag': rc.build_tag(support.WINDOW, 'nl')}
 
     def stored(self, digest, text):
-        self.raw.add_response('put_image', {'image': {'imageId': {'imageDigest': digest}}}, self.second)
+        self.raw.add_response('put_image', {'image': {'registryId': ACCOUNT, 'repositoryName': REPOSITORY,
+            'imageId': {'imageDigest': digest, 'imageTag': rc.build_tag(support.WINDOW, 'nl')},
+            'imageManifest': text, 'imageManifestMediaType': images.OCI_INDEX}}, self.second)
         self.raw.add_response('batch_get_image', {'images': [{
             'registryId': ACCOUNT, 'repositoryName': REPOSITORY, 'imageId': {'imageDigest': digest},
             'imageManifest': text, 'imageManifestMediaType': images.OCI_INDEX}], 'failures': []}, {
@@ -341,10 +358,14 @@ class K11Tests(StubberCase):
         self.stored(A.digest, A.top.text)
         self.run.k11()
         self.assertEqual((self.result('K-11'), self.verdict('H-33')), (rc.DIVERGENTE, rc.REFUTADA))
-        self.assertEqual((self.run.owned, self.run.residues), ([], []))
+        self.assertEqual(self.run.owned, [])
+        self.assertEqual([row['digest'] for row in self.run.residues], [self.nl.digest])
+        self.assertEqual(self.run.residues[0]['reported_digest'], A.digest)
 
     def test_an_accepted_mismatch_refutes_h33(self):
-        self.raw.add_response('put_image', {'image': {'imageId': {'imageDigest': self.nl.digest}}}, self.first)
+        self.raw.add_response('put_image', {'image': {'registryId': ACCOUNT, 'repositoryName': REPOSITORY,
+            'imageId': {'imageDigest': self.nl.digest}, 'imageManifest': self.nl.text,
+            'imageManifestMediaType': images.OCI_INDEX}}, self.first)
         self.raw.add_client_error('put_image', 'ImageAlreadyExistsException', 'x', 400, expected_params=self.second)
         self.run.k11()
         self.assertEqual(self.verdict('H-33'), rc.REFUTADA)

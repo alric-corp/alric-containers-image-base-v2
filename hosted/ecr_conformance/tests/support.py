@@ -189,13 +189,15 @@ class FakeEcr:
 
     def __init__(self, *, repositories=(REPOSITORY,), mutability='IMMUTABLE_WITH_EXCLUSION',
                  exclusions=(('WILDCARD', 'stable'),), identical_push='ImageAlreadyExistsException',
-                 index_types_accepted=True, image_status=True, stale_reads=0, extra_message=''):
+                 index_types_accepted=True, image_status=True, stale_reads=0, extra_message='',
+                 untagged_exists='ImageAlreadyExistsException'):
         self.repositories = {name: {'mutability': mutability, 'exclusions': exclusions} for name in repositories}
         self.images = {}       # (repository, digest) -> {'manifest', 'type', 'tags'}
         self.layers = set()    # (repository, digest)
         self.uploads = {}
         self.calls = []        # (operation, params)
         self.identical_push = identical_push
+        self.untagged_exists = untagged_exists  # None models 200 without pretending the image was newly created
         self.index_types_accepted = index_types_accepted
         self.image_status = image_status
         self.stale_reads = stale_reads          # reads of stable that still give the old digest after a move
@@ -341,8 +343,9 @@ class FakeEcr:
                           None)
             if holder is not None and holder[1] == digest:
                 code = self.identical_push if not mutable_tag else 'ImageAlreadyExistsException'
-                return self._err(400, code, 'Image with digest and tag already exists')
-            if holder is not None and not mutable_tag:
+                if code is not None:
+                    return self._err(400, code, 'Image with digest and tag already exists')
+            if holder is not None and holder[1] != digest and not mutable_tag:
                 return self._err(400, 'ImageTagAlreadyExistsException', 'The image tag already exists')
             if holder is not None:
                 self.images[holder]['tags'].discard(tag)
@@ -350,8 +353,8 @@ class FakeEcr:
                     old = self._detail(repository, holder[1])
                     old['imageTags'] = sorted(old['imageTags'] + ['stable'])
                     self._stale = [old] * self.stale_reads
-        elif existing is not None:
-            return self._err(400, 'ImageAlreadyExistsException', 'Image with digest already exists')
+        elif existing is not None and self.untagged_exists is not None:
+            return self._err(400, self.untagged_exists, 'Image with digest already exists')
         image = self.images.setdefault((repository, digest), {'manifest': manifest, 'type':
                                                               params.get('imageManifestMediaType'), 'tags': set()})
         if tag is not None:
