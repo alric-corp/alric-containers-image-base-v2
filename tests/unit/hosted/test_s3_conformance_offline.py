@@ -1554,6 +1554,11 @@ class DeleteGuardTests(CorrectionCase):
         self.observer.delete_physical('versioned', self.key)  # a scenario's marker: names no version
         self.assertEqual(len(self.sim.s3('DeleteObject')), 2)
 
+    def test_even_a_recorded_null_version_cannot_authorize_a_cleanup_delete(self):
+        # Admission must refuse this response, but the destructive guard must also stand on its own.
+        self.observer.creations.versions.append(('versioned', self.key, 'null', 'version'))
+        self.refused('versioned', version_id='null')
+
     def test_the_cleanup_never_deletes_a_recorded_creation_outside_the_window_prefix(self):
         # Unreachable through the observer (it refuses the write), so the record is forged: defence in depth.
         outside = 'v2/DEV/state/go1-26.json'
@@ -1616,6 +1621,163 @@ class OutDestinationTests(CorrectionCase):
         self.assertEqual(self.main(self.argv(out=str(link))), runner.EXIT_USAGE)
         self.assertIn('--out already exists', self.stderr)
         self.assert_no_aws()
+
+
+class NullVersionResponseTests(CorrectionCase):
+    """F3-R1: a literal null from a successful write is not immutable ownership evidence."""
+
+    @contextlib.contextmanager
+    def null_response(self, marker):
+        target = _state_path('go1-25-dev' if marker else 'dotnet10')
+        method = '_DeleteObject' if marker else '_PutObject'
+        original = getattr(Simulator, method)
+
+        def response(sim, bucket, key, entry, headers, body):
+            answer = original(sim, bucket, key, entry, headers, body)
+            if (bucket.name == runner.VERSIONED_BUCKET and key == target
+                    and 200 <= answer.status_code < 300 and 'versionId' not in entry['query']):
+                bucket.objects[key][-1]['id'] = 'null'
+                answer.headers['x-amz-version-id'] = 'null'
+            return answer
+        with mock.patch.object(Simulator, method, response):
+            yield target
+
+    def assert_null_preserved(self, report, target, scenario):
+        bucket = report['cleanup']['buckets'][0]
+        self.assertEqual(report['cleanup']['result'], 'FAIL')
+        self.assertEqual(bucket['remaining'], 1)
+        self.assertEqual([(x['key'], x['version_id']) for x in bucket['preserved']], [(target, 'null')])
+        self.assertEqual([x['key'] for x in bucket['possible_leftovers']], [target])
+        self.assertIn(scenario, bucket['possible_leftovers'][0]['where'])
+        self.assertIn('null', bucket['possible_leftovers'][0]['why'])
+        self.assertFalse(any(x['bucket'] == runner.VERSIONED_BUCKET and x['query'].get('versionId') == ['null']
+                             for x in self.sim.s3('DeleteObject')), 'a null version must never be deleted')
+        self.assertIn(target, self.sim.buckets[runner.VERSIONED_BUCKET].objects)
+
+    def test_put_and_marker_null_responses_remain_unproven_and_preserved(self):
+        for marker, scenario in ((False, 'H-01'), (True, 'H-08')):
+            with self.subTest(marker=marker):
+                self.fresh()
+                with self.null_response(marker) as target:
+                    report = self.run_report(runner.EXIT_CLEANUP)
+                self.assert_null_preserved(report, target, scenario)
+
+    def test_a_foreign_overwrite_of_either_null_creation_survives_cleanup(self):
+        for marker, scenario in ((False, 'H-01'), (True, 'H-08')):
+            with self.subTest(marker=marker):
+                self.fresh()
+                with self.null_response(marker) as target:
+                    with self.foreign_before_cleanup((runner.VERSIONED_BUCKET, target,
+                                                       _entry('null', b'foreign bytes after the observation'))):
+                        report = self.run_report(runner.EXIT_CLEANUP)
+                self.assert_null_preserved(report, target, scenario)
+                self.assertEqual(self.sim.buckets[runner.VERSIONED_BUCKET].objects[target][-1]['body'],
+                                 b'foreign bytes after the observation')
+
+
+class H10HypothesisFactsTests(unittest.TestCase):
+    """F2-R1: the two narrowed hypotheses require both observed facts, not a scenario success alone."""
+
+    def rows(self, result, facts):
+        return [row for row in sc.classify({'H-10': result}, {'H-10': facts})
+                if row['id'] in ('KI-03 #5', 'KI-04 §5 null')]
+
+    def assert_classification(self, result, facts, expected):
+        rows = self.rows(result, facts)
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(row['classification'], expected, row)
+            self.assertEqual(row['decided_by'], ['H-10'])
+            self.assertEqual(len(row['not_observed']), 3)
+        return rows
+
+    def test_confirmation_requires_both_matching_facts(self):
+        for result in (sc.PASS, sc.OBSERVADO):
+            with self.subTest(result=result):
+                self.assert_classification(result, {'a_version_id': None, 'c_next_version_id_marker': 'null'},
+                                           'CONFIRMADA_HOSPEDADA')
+
+    def test_put_or_marker_divergence_is_reported_as_the_actual_observation(self):
+        for fact, value in (('a_version_id', 'observed-put-id'),
+                            ('c_next_version_id_marker', 'observed-page-marker'),
+                            ('c_next_version_id_marker', None)):
+            with self.subTest(fact=fact, value=value):
+                facts = dict(a_version_id=None, c_next_version_id_marker='null')
+                facts[fact] = value
+                rows = self.assert_classification(sc.OBSERVADO, facts, 'DIVERGENTE')
+                for row in rows:
+                    self.assertIn(f'{fact}={value!r}', row['observed'])
+                    self.assertNotIn('no VersionId on the put', row['observed'])
+
+    def test_missing_evidence_is_not_the_same_as_an_observed_none(self):
+        for facts, missing in (({}, 'a_version_id'), ({'a_version_id': None}, 'c_next_version_id_marker'),
+                                ({'c_next_version_id_marker': 'null'}, 'a_version_id')):
+            with self.subTest(facts=facts):
+                rows = self.assert_classification(sc.OBSERVADO, facts, 'NAO_EXERCITADA')
+                for row in rows:
+                    self.assertIn(f'{missing}: not observed', row['observed'])
+
+    def test_unexecuted_or_inconclusive_h10_cannot_confirm_even_with_matching_facts(self):
+        for result in (sc.NAO_EXECUTADO, sc.INCONCLUSIVO):
+            with self.subTest(result=result):
+                rows = self.assert_classification(result,
+                                                  {'a_version_id': None, 'c_next_version_id_marker': 'null'},
+                                                  'NAO_EXERCITADA')
+                for row in rows:
+                    self.assertIn(result, row['observed'])
+                    self.assertNotIn('each written once', row['observed'])
+
+    def test_a_failed_h10_retains_the_contracted_divergent_classification(self):
+        self.assert_classification(sc.FAIL, {'a_version_id': None, 'c_next_version_id_marker': 'null'},
+                                   'DIVERGENTE')
+
+
+class H10DivergentObservationTests(CorrectionCase):
+    """A divergent premise changes its hypothesis, not the contracted global OBSERVADO semantics."""
+
+    def test_a_divergent_put_version_is_observed_without_global_failure(self):
+        target = _state_path('nodejs22-dev')
+        original = Simulator._PutObject
+
+        def response(sim, bucket, key, entry, headers, body):
+            answer = original(sim, bucket, key, entry, headers, body)
+            if bucket.name == runner.UNVERSIONED_BUCKET and key == target:
+                answer.headers['x-amz-version-id'] = 'unexpected-version-id'
+            return answer
+        with mock.patch.object(Simulator, '_PutObject', response):
+            report = self.run_report(runner.EXIT_PASS)
+        self.assertEqual(self.scenarios(report)['H-10'], sc.OBSERVADO)
+        self.assertEqual(report['cleanup']['result'], 'PASS')
+        hypotheses = {x['id']: x for x in report['hypotheses']}
+        for ident in ('KI-03 #5', 'KI-04 §5 null', 'PUT-03 [P]'):
+            self.assertEqual(hypotheses[ident]['classification'], 'DIVERGENTE')
+        self.assertIn('unexpected-version-id', hypotheses['KI-03 #5']['observed'])
+
+    def test_a_divergent_page_marker_is_observed_without_global_failure(self):
+        original = Simulator._ListObjectVersions
+        changed = []
+
+        def response(sim, bucket, key, entry, headers, body):
+            answer = original(sim, bucket, key, entry, headers, body)
+            if (bucket.name == runner.UNVERSIONED_BUCKET and not changed
+                    and entry['query'].get('prefix') == [PREFIX + 'v2/DEV/state/nodejs24']):
+                old = b'<NextVersionIdMarker>null</NextVersionIdMarker>'
+                data = answer.content
+                self.assertEqual(data.count(old), 1)
+                changed.append(True)
+                return _response(answer.status_code,
+                                 data.replace(old, b'<NextVersionIdMarker>observed-marker</NextVersionIdMarker>'),
+                                 answer.headers)
+            return answer
+        with mock.patch.object(Simulator, '_ListObjectVersions', response):
+            report = self.run_report(runner.EXIT_PASS)
+        self.assertTrue(changed)
+        self.assertEqual(self.scenarios(report)['H-10'], sc.OBSERVADO)
+        self.assertEqual(report['cleanup']['result'], 'PASS')
+        hypotheses = {x['id']: x for x in report['hypotheses']}
+        for ident in ('KI-03 #5', 'KI-04 §5 null', 'LST-04 [P]'):
+            self.assertEqual(hypotheses[ident]['classification'], 'DIVERGENTE')
+        self.assertIn('observed-marker', hypotheses['KI-04 §5 null']['observed'])
 
 
 if __name__ == '__main__':

@@ -607,14 +607,14 @@ REQUIRED = tuple(scenario.id for scenario in SCENARIOS if scenario.id != 'H-17')
 
 
 # -- CL-11 §9.7: the hypotheses and the scenario that decides each ----------------------------------
-# A hypothesis without ``fact`` is decided by the results of its scenarios: all PASS or OBSERVADO,
+# A hypothesis without ``fact`` or ``facts`` is decided by the results of its scenarios: all PASS or OBSERVADO,
 # CONFIRMADA_HOSPEDADA; any FAIL, DIVERGENTE; otherwise NAO_EXERCITADA. One with ``fact`` is decided by
-# the observed value of that fact against ``expected``, once its scenario concluded.
+# the observed value against ``expected``; ``facts`` requires all named facts to match, once the scenario
+# concluded. A missing fact is not an observed None.
 
 # What H-10 shows for the premises about null: five different keys, each written once, in a bucket that was
 # never versioned (not one with versioning suspended). The rest of the premises is not observed (F2).
-H10_OBSERVED = ('five different keys of a never-versioned bucket, each written once; no VersionId on the put; '
-                "NextVersionIdMarker 'null' on page 1 of the listing")
+H10_NULL_FACTS = (('a_version_id', None), ('c_next_version_id_marker', 'null'))
 H10_NOT_OBSERVED = ('the replacement of a key by a second write (no key is written twice)',
                     'versioning suspended (the bucket was never versioned)', 'that null fixes nothing')
 
@@ -629,7 +629,7 @@ HYPOTHESES = (
      'scenarios': ('H-09',)},
     {'id': 'KI-03 #5', 'origin': 'KI-03, premise 5', 'statement': 'H-10, in a bucket that was never versioned: the '
      'put returns no VersionId and the listing marker of page 1 is null',
-     'observed': H10_OBSERVED, 'not_observed': H10_NOT_OBSERVED, 'scenarios': ('H-10',)},
+     'facts': ('H-10', H10_NULL_FACTS), 'not_observed': H10_NOT_OBSERVED, 'scenarios': ('H-10',)},
     {'id': 'KI-03 #7', 'origin': 'KI-03, premise 7, by analogy with ListObjectVersions', 'statement': 'pages are '
      'truncated with a continuation and never silently partial', 'scenarios': ('H-07',)},
     {'id': 'KI-04 §5 412/409', 'origin': 'KI-04 §5, documented', 'statement': '412 on a conditional create over a '
@@ -641,7 +641,7 @@ HYPOTHESES = (
      'without; 403 is not absence; 405 for the versionId of a delete marker', 'scenarios': ('H-08', 'H-09', 'H-11',
                                                                                              'H-12')},
     {'id': 'KI-04 §5 null', 'origin': 'KI-04 §5, documented', 'statement': 'H-10, in a bucket that was never '
-     'versioned: the null of the put and of the listing', 'observed': H10_OBSERVED,
+     'versioned: the null of the put and of the listing', 'facts': ('H-10', H10_NULL_FACTS),
      'not_observed': H10_NOT_OBSERVED, 'scenarios': ('H-10',)},
     {'id': 'KI-04 §5 ListObjectVersions', 'origin': 'KI-04 §5, documented', 'statement': 'prefix, max-keys, both '
      'markers, IsTruncated and the Next markers; versions and delete markers listed',
@@ -671,11 +671,38 @@ HYPOTHESES = (
 )
 
 
+def _h10_observed(result, facts):
+    """Describe the recorded values, including missing evidence, without asserting the expected values."""
+    parts = [f'H-10 result={result}']
+    if result in (PASS, OBSERVADO):
+        parts.append('five different keys of a never-versioned bucket, each written once')
+    else:
+        parts.append('no completed H-10 observation')
+    for name, _ in H10_NULL_FACTS:
+        parts.append(f'{name}={facts[name]!r}' if name in facts else f'{name}: not observed')
+    return '; '.join(parts)
+
+
 def classify(results: dict, facts: dict) -> list:
     """CL-11 §9.7: one row per hypothesis, with the scenarios that decide it."""
     rows = []
     for item in HYPOTHESES:
-        if 'fact' in item:
+        if 'facts' in item:
+            scenario, expected = item['facts']
+            result = results.get(scenario, NAO_EXECUTADO)
+            observed = facts.get(scenario, {})
+            if result == FAIL:
+                status = DIVERGENTE
+            elif result not in (PASS, OBSERVADO):
+                status = NAO_EXERCITADA
+            elif any(name in observed and observed[name] != value for name, value in expected):
+                status = DIVERGENTE
+            elif all(name in observed for name, _ in expected):
+                status = CONFIRMADA
+            else:
+                status = NAO_EXERCITADA
+            decided_by = (scenario,)
+        elif 'fact' in item:
             scenario, name = item['fact']
             result = results.get(scenario, NAO_EXECUTADO)
             if result == FAIL:
@@ -696,8 +723,9 @@ def classify(results: dict, facts: dict) -> list:
                 status = NAO_EXERCITADA
         row = {'id': item['id'], 'origin': item['origin'], 'statement': item['statement'],
                'decided_by': list(decided_by), 'classification': status}
-        if 'observed' in item:  # the part observed, apart from the premises left unobserved (F2)
-            row['observed'], row['not_observed'] = item['observed'], list(item['not_observed'])
+        if 'facts' in item:  # only the narrowed H-10 hypotheses; keep their unobserved premises separate
+            row['observed'] = _h10_observed(result, observed)
+            row['not_observed'] = list(item['not_observed'])
         rows.append(row)
     return rows
 

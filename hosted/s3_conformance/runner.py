@@ -613,6 +613,9 @@ class Creations:
 
     def _created(self, attempt, parsed):
         role, key = attempt['role'], attempt['key']
+        if role == 'versioned' and parsed.get('VersionId') == 'null':
+            self._possible(attempt, 'success with a null VersionId: no immutable creation proved')
+            return
         if attempt['operation'] == 'DeleteObject':
             if parsed.get('DeleteMarker') is True and parsed.get('VersionId'):
                 self.versions.append((role, key, parsed['VersionId'], 'marker'))
@@ -716,6 +719,8 @@ class Observer:
         if role == 'versioned':
             if if_match is not None:
                 raise Refused('DeleteObject: no If-Match in the versioned bucket')
+            if version_id == 'null':
+                raise Refused('DeleteObject: null is not an immutable creation of this run')
             if version_id is not None and not creations.has_version(role, key, version_id):
                 raise Refused('DeleteObject: the VersionId is not a creation of this run')
             return None
