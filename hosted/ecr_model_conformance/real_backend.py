@@ -260,6 +260,53 @@ def is_inconclusive_answer(code: Optional[str], status: Optional[int]) -> bool:
     return code in INCONCLUSIVE_CODES or status in (401, 403) or (isinstance(status, int) and status >= 500)
 
 
+def _response_processing_failure(error: Exception, operation: str) -> bool:
+    """Recognize built-in errors from the pinned SDK's response decoder, not their names alone.
+
+    botocore 1.43.114 does not wrap malformed JSON structures/timestamps in ResponseParserError.
+    Require the actual endpoint frame after receipt, for this operation, and the originating
+    decoder code. A handler, transport, custom converter or caller raising the same exception
+    remains a program error. JSON null returns from the parser before the endpoint fails to merge
+    its result; that separate path is checked explicitly. No frames or response values are logged.
+    This deliberately depends on the pinned SDK internals; an SDK change needs these wire tests.
+    """
+    from botocore import endpoint, parsers, utils
+
+    response_frame = None
+    parsing = False
+    origin = None
+    trace = error.__traceback__
+    while trace is not None:
+        frame = trace.tb_frame
+        if frame.f_code is endpoint.Endpoint._do_get_response.__code__:
+            model = frame.f_locals.get("operation_model")
+            if model is not None and model.name == api_name(operation):
+                response_frame = frame
+        if frame.f_code is parsers.ResponseParser.parse.__code__:
+            parsing = True
+        origin = frame
+        trace = trace.tb_next
+    if response_frame is None or not isinstance(response_frame.f_locals.get("response_dict"), dict):
+        return False
+    if origin is response_frame:
+        # null is accepted by the JSON parser but cannot be updated by the endpoint. An exception
+        # from a response event handler has its own originating frame and does not enter this path.
+        parser = response_frame.f_locals.get("parser")
+        parse = getattr(parser, "parse", None)
+        return ("parsed_response" in response_frame.f_locals
+                and response_frame.f_locals["parsed_response"] is None
+                and getattr(parse, "__func__", None) is parsers.ResponseParser.parse)
+    if not parsing or origin is None:
+        return False
+    return ((origin.f_globals is vars(parsers)
+             and origin.f_code in (parsers.BaseJSONParser._handle_structure.__code__,
+                                   parsers.ResponseParser._handle_list.__code__,
+                                   parsers.BaseJSONParser._do_error_parse.__code__))
+            or (origin.f_globals is vars(utils)
+                and origin.f_code in (utils.parse_timestamp.__code__,
+                                      utils._parse_timestamp_with_tzinfo.__code__)))
+
+
 # -- exceptions a scenario may see ------------------------------------------------------------------
 
 
@@ -604,8 +651,13 @@ class RealBackend(ConformanceBackend):
                                may_have_reached=not isinstance(error, (ConnectTimeoutError, EndpointConnectionError))
                                ) from None
         except (UnicodeDecodeError, ResponseParserError) as error:
-            # Only identified response-decoding errors at the SDK boundary. Do not catch ValueError,
-            # TypeError or arbitrary program failures and relabel them as a remote observation.
+            # SDK response-decoding exceptions with an explicit type.
+            record.update(ended=self._clock(), outcome="unusable answer", code=type(error).__name__)
+            self._event("inconclusive", f"{name} could not decode its answer: {type(error).__name__}")
+            raise Inconclusive(f"{operation}: {type(error).__name__}") from None
+        except (ValueError, AttributeError, TypeError, RuntimeError) as error:
+            if not _response_processing_failure(error, operation):
+                raise
             record.update(ended=self._clock(), outcome="unusable answer", code=type(error).__name__)
             self._event("inconclusive", f"{name} could not decode its answer: {type(error).__name__}")
             raise Inconclusive(f"{operation}: {type(error).__name__}") from None

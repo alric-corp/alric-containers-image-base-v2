@@ -41,8 +41,11 @@ def confirmation(params, **changes):
 
 
 class CreationConfirmation(support.OfflineCase):
-    def run_case(self, body, *, preexisting=False, applied=False, exported=False, status=200):
+    def run_case(self, body, *, preexisting=False, applied=False, exported=False, status=200,
+                 program_error=None, configure_sdk=None):
         sdk, sts = self.clients()
+        if configure_sdk is not None:
+            configure_sdk(sdk)
         model = support.ModelEcrClient()
         if preexisting:
             model._registry().create_repository(NAME)
@@ -61,6 +64,8 @@ class CreationConfirmation(support.OfflineCase):
                 return original(**params)
             answer = sdk.create_repository(**params)
             answers.append(answer)
+            if program_error is not None:
+                raise program_error
             return answer
 
         model.create_repository = first_create
@@ -139,6 +144,83 @@ class CreationConfirmation(support.OfflineCase):
 
     def test_invalid_utf8_after_creation_is_not_a_pre_send_error(self):
         self.assert_unconfirmed(self.run_case(b"\xff", applied=True), exists=True)
+
+    def test_invalid_timestamp_from_the_real_sdk_is_inconclusive_after_creation(self):
+        result = self.run_case(lambda p: confirmation(p, createdAt="not-a-time"), applied=True, exported=True)
+        self.assert_unconfirmed(result, exists=True)
+        self.assertEqual(result["document"]["counts"][harness.INCONCLUSIVE], 1)
+        self.assertNotIn(harness.HARNESS_ERROR, result["document"]["counts"])
+        self.assertNotIn("not-a-time", json.dumps(result["document"]) + result["markdown"])
+
+    def test_malformed_response_structures_from_the_real_sdk_are_inconclusive(self):
+        for body in (b"null", b"[]", b'"synthetic"', b'{"repository":[]}'):
+            with self.subTest(body=body):
+                result = self.run_case(body, applied=True, exported=True)
+                self.assert_unconfirmed(result, exists=True)
+                self.assertEqual(result["document"]["counts"][harness.INCONCLUSIVE], 1)
+                self.assertNotIn(harness.HARNESS_ERROR, result["document"]["counts"])
+
+    def test_valid_timestamp_keeps_ownership_cleanup_and_absence_readback(self):
+        result = self.run_case(lambda p: confirmation(p, createdAt=1735689600), applied=True)
+        self.assertEqual(result["code"], harness.EXIT_OK)
+        self.assertFalse(result["model"]._registry()._repositories)
+        self.assertEqual(result["answers"][0]["repository"]["createdAt"].timestamp(), 1735689600)
+        cleanup = result["rows"][0]["cleanup"]
+        self.assertEqual(cleanup["created"], ["s01-r01"])
+        self.assertEqual(cleanup["created_confirmed_absent"], ["s01-r01"])
+        self.assertTrue(cleanup["complete"])
+
+    def test_other_malformed_field_shapes_and_timestamp_range_are_response_failures(self):
+        for changes in ({"imageTagMutabilityExclusionFilters": 3}, {"createdAt": 1e100}):
+            with self.subTest(changes=changes):
+                result = self.run_case(lambda p: confirmation(p, **changes), applied=True, exported=True)
+                self.assert_unconfirmed(result, exists=True)
+                self.assertNotIn(harness.HARNESS_ERROR, result["document"]["counts"])
+
+    def test_unusable_error_response_after_possible_creation_is_inconclusive(self):
+        result = self.run_case(b"null", status=500, applied=True, exported=True)
+        self.assert_unconfirmed(result, exists=True)
+        self.assertNotIn(harness.HARNESS_ERROR, result["document"]["counts"])
+
+    def assert_program_error(self, result):
+        rows = result["rows"]
+        index = next(i for i, row in enumerate(rows) if "cleanup" in row)
+        self.assertEqual(rows[index]["class"], harness.HARNESS_ERROR)
+        self.assertEqual({r["class"] for r in rows[index + 1:]}, {harness.NOT_STARTED})
+        self.assertEqual(rows[index]["cleanup"]["recorded"], 0)
+        self.assertEqual(len(rows[index]["cleanup"]["possible_leftovers"]), 1)
+        self.assertFalse(rows[index]["cleanup"]["complete"])
+        self.assertTrue(result["failed"])
+        self.assertEqual(result["code"], harness.EXIT_CLEANUP)
+        self.assertIn(result["wire"][0]["repositoryName"], result["model"]._registry()._repositories)
+        self.assertFalse(any(op == "delete_repository" for op, _ in result["model"].calls))
+        self.assertNotIn(harness.INCONCLUSIVE, result["document"]["counts"])
+
+    def test_program_errors_after_valid_sdk_decoding_remain_harness_errors(self):
+        for error_type in (ValueError, AttributeError, TypeError, RuntimeError):
+            with self.subTest(error=error_type.__name__):
+                result = self.run_case(confirmation, applied=True, exported=True,
+                                       program_error=error_type("synthetic program defect"))
+                self.assertEqual(len(result["answers"]), 1)
+                self.assert_program_error(result)
+
+    def test_program_errors_in_response_hooks_are_not_decoder_errors(self):
+        def fail(**kwargs):
+            raise ValueError("synthetic response hook defect")
+
+        for event in ("before-parse.ecr.CreateRepository", "after-call.ecr.CreateRepository"):
+            with self.subTest(event=event):
+                result = self.run_case(confirmation, applied=True, exported=True,
+                                       configure_sdk=lambda sdk: sdk.meta.events.register(event, fail))
+                self.assert_program_error(result)
+
+    def test_custom_converter_error_inside_the_parser_remains_a_program_error(self):
+        def fail(value):
+            raise ValueError("synthetic converter defect")
+
+        result = self.run_case(lambda p: confirmation(p, createdAt=1735689600), applied=True, exported=True,
+            configure_sdk=lambda sdk: sdk._endpoint._response_parser_factory.set_parser_defaults(timestamp_parser=fail))
+        self.assert_program_error(result)
 
     def test_the_public_report_stops_and_names_an_uncertain_creation_without_identifiers(self):
         for body in (b"\xff", b"{}", b"<html>synthetic</html>"):
