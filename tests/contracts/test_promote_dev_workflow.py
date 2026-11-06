@@ -1,0 +1,1324 @@
+"""Static checks of the DEV promotion workflow (KI-21, slice 1).
+
+The workflow never runs here: these tests read ``.github/workflows/promote-dev.yml`` with a
+reader of the YAML subset that the file uses, check criteria 1, 2 and 5 of KI-21 item by item,
+and run the two helpers embedded in the file (``oidc_token.py`` and ``check_report.py``) on
+synthetic inputs, with no network and no AWS. Standard library only.
+"""
+import contextlib
+import copy
+import hashlib
+import io
+import itertools
+import json
+import os
+import re
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = ROOT / '.github' / 'workflows' / 'promote-dev.yml'
+DOCUMENT = ROOT / 'docs' / 'engineering' / 'workflow-promocao-dev-ki-21.md'
+
+GROUP = 'factory-v2-destination-DEV'
+PINS = {
+    'actions/checkout': '3d3c42e5aac5ba805825da76410c181273ba90b1',
+    'actions/setup-python': '6d4fd22b20465ccc0f7354476588e8df7c9ca0e0',
+    'actions/upload-artifact': 'cf430e030ddbb5b0abf93d22962f4752f3646cd9',
+}
+OP_ID = 'op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"'
+CLI = '"$base/venv/bin/distroless-factory"'
+SESSION_TIMEOUT_LIMIT = 50  # floor((3600 - 600) / 60), KI-30 §8.4
+
+
+# A reader of the YAML subset of the workflow file: block mappings, block sequences of
+# mappings, literal block scalars (|), plain and quoted scalars and comments. Anything else
+# raises, so the file cannot drift into a construct that these tests would misread.
+
+def _indent(line):
+    return len(line) - len(line.lstrip(' '))
+
+
+def _scalar(text):
+    if text[0] in '\'"':
+        end = text.index(text[0], 1)
+        if text[end + 1:].strip() and not text[end + 1:].strip().startswith('#'):
+            raise ValueError(f'text after a quoted scalar: {text!r}')
+        return text[1:end]
+    value = re.sub(r'\s+#.*$', '', text)
+    if value in ('true', 'false'):
+        return value == 'true'
+    if re.fullmatch(r'-?[0-9]+', value):
+        return int(value)
+    if value[0] in '[{&*!|>%@`':
+        raise ValueError(f'construct outside the subset: {text!r}')
+    return value
+
+
+class _Reader:
+    def __init__(self, text):
+        if '\t' in text:
+            raise ValueError('tab in the workflow file')
+        self.lines = text.split('\n')
+        self.at = 0
+
+    def _skip(self):
+        while self.at < len(self.lines) and (not self.lines[self.at].strip()
+                                             or self.lines[self.at].lstrip().startswith('#')):
+            self.at += 1
+
+    def block(self, parent):
+        self._skip()
+        if self.at >= len(self.lines) or _indent(self.lines[self.at]) <= parent:
+            raise ValueError(f'line {self.at + 1}: empty value')
+        line = self.lines[self.at]
+        if line.strip().startswith('- '):
+            return self._sequence(_indent(line))
+        return self._mapping(_indent(line))
+
+    def _mapping(self, indent):
+        result = {}
+        while True:
+            self._skip()
+            if self.at >= len(self.lines):
+                return result
+            line = self.lines[self.at]
+            if _indent(line) < indent or line.strip().startswith('- '):
+                return result
+            if _indent(line) > indent:
+                raise ValueError(f'line {self.at + 1}: unexpected indentation')
+            key, colon, rest = line.strip().partition(':')
+            if not colon or not re.fullmatch(r'[A-Za-z0-9_-]+', key) or (rest and rest[0] != ' '):
+                raise ValueError(f'line {self.at + 1}: not a mapping key')
+            if key in result:
+                raise ValueError(f'line {self.at + 1}: duplicate key {key}')
+            rest = rest.strip()
+            self.at += 1
+            if rest == '|':
+                result[key] = self._literal(indent)
+            elif not rest or rest.startswith('#'):
+                result[key] = self.block(indent)
+            else:
+                result[key] = _scalar(rest)
+
+    def _sequence(self, indent):
+        items = []
+        while True:
+            self._skip()
+            if self.at >= len(self.lines):
+                return items
+            line = self.lines[self.at]
+            if _indent(line) != indent or not line.strip().startswith('- '):
+                if _indent(line) > indent:
+                    raise ValueError(f'line {self.at + 1}: unexpected indentation')
+                return items
+            self.lines[self.at] = ' ' * (indent + 2) + line.strip()[2:]
+            items.append(self._mapping(indent + 2))
+
+    def _literal(self, parent):
+        body, width = [], None
+        while self.at < len(self.lines):
+            line = self.lines[self.at]
+            if line.strip() and _indent(line) <= parent:
+                break
+            if line.strip():
+                width = _indent(line) if width is None else width
+                if _indent(line) < width:
+                    raise ValueError(f'line {self.at + 1}: less indented than its block')
+            body.append(line[width:] if line.strip() else '')
+            self.at += 1
+        while body and not body[-1]:
+            body.pop()
+        return '\n'.join(body) + '\n'
+
+
+def load(text):
+    reader = _Reader(text)
+    document = reader.block(-1)
+    reader._skip()
+    if reader.at != len(reader.lines):
+        raise ValueError(f'line {reader.at + 1}: unread content')
+    return document
+
+
+TEXT = WORKFLOW.read_text(encoding='utf-8')
+DOC = load(TEXT)
+JOB = DOC['jobs']['promote-dev']
+STEPS = JOB['steps']
+
+
+def _step(name):
+    found = [step for step in STEPS if step['name'] == name]
+    if len(found) != 1:
+        raise AssertionError(f'expected one step named {name!r}, found {len(found)}')
+    return found[0]
+
+
+def _cli_steps():
+    return [step for step in STEPS if CLI in step.get('run', '')]
+
+
+def _heredoc(script, opener, terminator):
+    start = script.index(opener) + len(opener)
+    return script[start:script.index(f'\n{terminator}\n', start) + 1]
+
+
+PREPARE = _step('Prepare the configuration and the profiles')['run']
+OIDC_SOURCE = _heredoc(PREPARE, 'cat > "$base/bin/oidc_token.py" <<\'PY\'\n', 'PY')
+CHECK_SOURCE = _heredoc(PREPARE, 'cat > "$base/bin/check_report.py" <<\'PY\'\n', 'PY')
+TEMPLATE = _heredoc(PREPARE, 'cat > "$base/config/dev.toml" <<EOF\n', 'EOF')
+
+
+def _module(source, name):
+    namespace = {'__name__': name}
+    exec(compile(source, f'<{name} embedded in promote-dev.yml>', 'exec'), namespace)
+    return namespace
+
+
+class TriggerTests(unittest.TestCase):
+    """Only a manual dispatch, with the release as an explicit input."""
+
+    def test_top_level_keys(self):
+        self.assertEqual(set(DOC), {'name', 'run-name', 'on', 'permissions', 'defaults', 'jobs'})
+
+    def test_the_only_trigger_is_workflow_dispatch(self):
+        self.assertEqual(set(DOC['on']), {'workflow_dispatch'})
+        for trigger in ('push', 'pull_request', 'pull_request_target', 'schedule', 'workflow_call',
+                        'workflow_run', 'repository_dispatch'):
+            self.assertNotRegex(TEXT, rf'(?m)^\s*{trigger}:', trigger)
+
+    def test_inputs(self):
+        inputs = DOC['on']['workflow_dispatch']['inputs']
+        self.assertEqual(set(inputs), {'sha', 'release', 'window', 'config_sha256', 'resume'})
+        for name in ('sha', 'release', 'window', 'config_sha256'):
+            self.assertIs(inputs[name]['required'], True, name)
+            self.assertEqual(inputs[name]['type'], 'string', name)
+        self.assertEqual((inputs['resume']['type'], inputs['resume']['required'], inputs['resume']['default']),
+                         ('boolean', False, False))
+
+    def test_the_event_and_the_ref_are_checked_before_the_checkout(self):
+        script = _step('Check the dispatch inputs')['run']
+        self.assertIn('[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]', script)
+        self.assertIn('[[ "$GITHUB_REF" =~ ^refs/heads/.+$ ]]', script)
+        self.assertIn('[ "$DISPATCH_SHA" = "$GITHUB_SHA" ]', script)
+        self.assertLess(STEPS.index(_step('Check the dispatch inputs')), STEPS.index(_step('Check out the authorized commit')))
+
+
+class PermissionTests(unittest.TestCase):
+    """Criterion 1: the job only assumes the operator, with no static credential."""
+
+    def test_workflow_permissions(self):
+        self.assertEqual(DOC['permissions'], {'contents': 'read'})
+
+    def test_one_job_asks_for_the_token(self):
+        self.assertEqual(list(DOC['jobs']), ['promote-dev'])
+        self.assertEqual(JOB['permissions'], {'contents': 'read', 'id-token': 'write'})
+        code = [line for line in TEXT.splitlines() if not line.lstrip().startswith('#')]
+        self.assertEqual(sum('id-token' in line for line in code), 1)
+
+    def test_no_environment(self):
+        self.assertNotIn('environment', JOB)
+        self.assertNotRegex(TEXT, r'(?m)^\s*environment:')
+
+    def test_no_secret_and_no_static_credential(self):
+        for forbidden in ('secrets.', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
+                          'aws-actions/', 'source_profile', 'credential_process', 'GITHUB_TOKEN'):
+            self.assertNotIn(forbidden, TEXT, forbidden)
+
+    def test_the_profiles_are_web_identity_profiles(self):
+        self.assertIn('"role_arn = ${role_arn}"', PREPARE)
+        self.assertIn('"web_identity_token_file = $base/identity/$label/oidc-token"', PREPARE)
+        self.assertIn('"role_session_name = github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-${label}"', PREPARE)
+        self.assertIn('for label in 1-inspect 2-plan 3-promote 4-close; do', PREPARE)
+
+    def test_no_identifier_of_an_account_a_role_or_a_bucket(self):
+        for text in (TEXT, DOCUMENT.read_text(encoding='utf-8')):
+            self.assertNotRegex(text, r'\b[0-9]{12}\b')
+            self.assertNotRegex(text, r'arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:[0-9]')
+            self.assertNotRegex(text, r'(?i)itau-|records-dev|distroless-v2-records')
+
+    def test_the_variables_come_only_into_the_step_that_writes_the_configuration(self):
+        uses = [(step['name'], name) for step in STEPS for name in step.get('env', {})
+                if 'vars.' in str(step['env'][name])]
+        self.assertEqual(uses, [('Prepare the configuration and the profiles', name) for name in
+                                ('FACTORY_V2_DEV_ACCOUNT', 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN',
+                                 'FACTORY_V2_DEV_RECORDS_BUCKET')])
+        self.assertEqual(TEXT.count('vars.'), 3)
+
+    def test_the_values_are_masked_only_after_their_formats_are_checked(self):
+        mask = PREPARE.index('echo "::add-mask::${value}"')
+        for check in ('[[ "$account" =~', '[[ "$role_arn" =~', '[ "${BASH_REMATCH[1]}" = "$account" ]',
+                      '[[ "$bucket" =~'):
+            self.assertLess(PREPARE.index(check), mask, check)
+        self.assertLess(mask, PREPARE.index('cat > "$base/config/dev.toml"'))
+
+    def test_no_expression_inside_a_script(self):
+        for step in STEPS:
+            self.assertNotIn('${{', step.get('run', ''), step['name'])
+
+    def test_no_token_reaches_the_log(self):
+        self.assertNotRegex(TEXT, r'set -[A-Za-z]*x|set -o xtrace|BASH_XTRACEFD')
+        for step in STEPS:
+            script = step.get('run', '')
+            for line in script.splitlines():
+                if re.search(r'\b(echo|printf|cat)\b', line):
+                    self.assertNotRegex(line, r'oidc-token|ACTIONS_ID_TOKEN_REQUEST', step['name'])
+        self.assertEqual(OIDC_SOURCE.count('stdout.write('), 1)
+        self.assertIn("stdout.write(f'::add-mask::{value}\\n')", OIDC_SOURCE)
+        self.assertNotIn('print(', OIDC_SOURCE)
+
+
+class ConcurrencyTests(unittest.TestCase):
+    """Criterion 2: one literal group per destination, without cancellation."""
+
+    def test_job_group(self):
+        self.assertEqual(JOB['concurrency'], {'group': GROUP, 'cancel-in-progress': False})
+        self.assertNotIn('concurrency', DOC)
+        self.assertNotIn('${{', JOB['concurrency']['group'])
+
+    def test_no_queue_of_many_pending_runs(self):
+        self.assertNotRegex(TEXT, r'(?m)^\s*queue:')
+
+
+class PinTests(unittest.TestCase):
+    def test_every_action_is_pinned_by_a_full_commit(self):
+        used = {}
+        for step in STEPS:
+            if 'uses' in step:
+                action, _, sha = step['uses'].partition('@')
+                self.assertRegex(sha, r'^[0-9a-f]{40}$', step['name'])
+                used[action] = sha
+        self.assertEqual(used, PINS)
+        for action, sha in PINS.items():
+            self.assertRegex(TEXT, rf'uses: {re.escape(action)}@{sha} # v[0-9]+\.[0-9]+\.[0-9]+\n')
+
+    def test_the_checkout_does_not_keep_credentials(self):
+        checkout = _step('Check out the authorized commit')
+        self.assertEqual(checkout['with'], {'ref': '${{ inputs.sha }}', 'persist-credentials': False})
+
+
+class OrderTests(unittest.TestCase):
+    """Criterion 1 and KI-30 P-3: MISMATCH or NO_GO stops the job before the promote."""
+
+    def test_the_cli_steps_and_their_order(self):
+        names = [step['name'] for step in _cli_steps()]
+        self.assertEqual(names, ['Read back the CLI identity (CL-17 §3.2.8)',
+                                 'GO/NO_GO 1 of 2 - reconcile --mode inspect',
+                                 'GO/NO_GO 2 of 2 - plan with the op_id of the promote',
+                                 'Promote to DEV', 'Closing read - reconcile --mode inspect'])
+
+    def test_the_installation_step_stops_slice_1_before_any_token(self):
+        install = _step('Install the pinned CLI (KI-16, slice 2)')
+        self.assertTrue(install['run'].rstrip().endswith('exit 1'))
+        first_token = min(STEPS.index(step) for step in STEPS if 'oidc_token.py"' in step.get('run', '')
+                          and 'cat >' not in step['run'])
+        self.assertLess(STEPS.index(install), first_token)
+
+    def test_only_the_upload_has_a_condition(self):
+        conditions = [(step['name'], step['if']) for step in STEPS if 'if' in step]
+        self.assertEqual(conditions, [('Upload the reports (retention pending RD-09)', 'always()')])
+        self.assertIs(STEPS[-1], _step('Upload the reports (retention pending RD-09)'))
+        self.assertTrue(STEPS[-1]['uses'].startswith('actions/upload-artifact@'))
+        for function in ('cancelled()', 'failure()', 'success()'):
+            self.assertNotIn(function, TEXT, function)
+        self.assertEqual(TEXT.count('always()'), 2)  # the condition and its comment
+        self.assertNotIn('continue-on-error', TEXT)
+
+    def test_the_go_no_go_steps_stop_on_a_no_go(self):
+        for name in ('GO/NO_GO 1 of 2 - reconcile --mode inspect', 'GO/NO_GO 2 of 2 - plan with the op_id of the promote'):
+            script = _step(name)['run']
+            check = script[script.index('check_report.py'):]
+            self.assertNotIn('||', check, name)  # bash -e: a NO_GO (exit 1) ends the step and the job
+        for name in ('Promote to DEV', 'Closing read - reconcile --mode inspect'):
+            self.assertIn('|| check=$?', _step(name)['run'], name)
+
+    def test_the_verdict_reads_the_promote_and_the_closing_read(self):
+        script = _step('Verdict')['run']
+        self.assertIn('for label in 3-promote 4-close; do', script)
+        self.assertIn('exit "$status"', script)
+
+
+class TimeTests(unittest.TestCase):
+    """The effective session is 3 600 s: every CLI step ends before its last 10 minutes."""
+
+    def test_every_step_has_a_limit(self):
+        for step in STEPS:
+            self.assertIsInstance(step.get('timeout-minutes'), int, step['name'])
+
+    def test_cli_steps_end_before_the_last_ten_minutes(self):
+        for step in _cli_steps():
+            self.assertLessEqual(step['timeout-minutes'], SESSION_TIMEOUT_LIMIT, step['name'])
+
+    def test_the_job_limit_never_ends_a_cli_invocation_first(self):
+        self.assertGreaterEqual(JOB['timeout-minutes'], sum(step['timeout-minutes'] for step in STEPS))
+        self.assertLessEqual(JOB['timeout-minutes'], 360)
+
+    def test_no_duration_field_in_the_profiles(self):
+        self.assertNotIn('duration_seconds', TEXT)
+
+
+class InvocationTests(unittest.TestCase):
+    """CL-09 §3.4, §7.1 and §7.5: arguments, op_id, token file and environment of each call."""
+
+    EXPECTED = {
+        'GO/NO_GO 1 of 2 - reconcile --mode inspect':
+            ('1-inspect', 'reconcile --config "$base/config/dev.toml" --env DEV \\\n'
+                          '  --op-id "$op_id" --mode inspect --window "$DISPATCH_WINDOW" \\\n'),
+        'GO/NO_GO 2 of 2 - plan with the op_id of the promote':
+            ('2-plan', 'plan --config "$base/config/dev.toml" --env DEV \\\n'
+                       '  --op-id "$op_id" --release "$DISPATCH_RELEASE" "${resume_args[@]}" --window "$DISPATCH_WINDOW" \\\n'),
+        'Promote to DEV':
+            ('3-promote', 'promote --config "$base/config/dev.toml" --env DEV \\\n'
+                          '  --op-id "$op_id" --release "$DISPATCH_RELEASE" "${resume_args[@]}" --window "$DISPATCH_WINDOW" \\\n'),
+        'Closing read - reconcile --mode inspect':
+            ('4-close', 'reconcile --config "$base/config/dev.toml" --env DEV \\\n'
+                        '  --op-id "$op_id" --mode inspect --window "$DISPATCH_WINDOW" \\\n'),
+    }
+
+    def test_arguments(self):
+        for name, (label, arguments) in self.EXPECTED.items():
+            script = _step(name)['run']
+            self.assertIn(f'label={label}\n', script, name)
+            self.assertIn(f'{CLI} {arguments}', script, name)
+            self.assertIn(OP_ID, script, name)
+
+    def test_each_invocation_has_its_own_token_and_discards_it(self):
+        for name in self.EXPECTED:
+            script = _step(name)['run']
+            fetch = script.index('python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"')
+            umask = script.index('umask 077')
+            call = script.index(CLI)
+            discard = script.index('rm -f -- "$base/identity/$label/oidc-token"')
+            check = script.index('check_report.py')
+            self.assertLess(umask, fetch, name)
+            self.assertLess(fetch, call, name)
+            self.assertLess(call, discard, name)
+            self.assertLess(discard, check, name)
+
+    def test_the_cli_runs_with_an_empty_environment_outside_the_checkout(self):
+        prefix = ('cd "$base/run"\n'
+                  'rc=0\n'
+                  'env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \\\n'
+                  '  AWS_CONFIG_FILE="$base/identity/$label/aws-config" \\\n'
+                  '  AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \\\n'
+                  f'  {CLI} ')
+        for name in self.EXPECTED:
+            self.assertIn(prefix, _step(name)['run'], name)
+
+    def test_the_report_and_the_exit_status_are_kept(self):
+        for name in self.EXPECTED:
+            script = _step(name)['run']
+            self.assertIn('> "$base/reports/$label.json" 2> "$base/reports/$label.stderr.txt" || rc=$?\n', script)
+            self.assertIn('echo "$rc" > "$base/reports/$label.exit"\n', script)
+
+
+class ResumeTests(unittest.TestCase):
+    """Criterion 5 (LC-41): --resume only with the explicit release and a manual dispatch."""
+
+    GUARD = ('resume_args=()\n'
+             'if [ "$DISPATCH_RESUME" = true ]; then\n')
+    ATTEST = '[ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || { echo "::error::--resume needs a manual dispatch (LC-41)"; exit 1; }\n'
+
+    def test_resume_appears_only_behind_the_guard(self):
+        code = [line for line in TEXT.splitlines() if not line.lstrip().startswith('#')]
+        flags = [line.strip() for line in code if re.search(r'(?<![-\w])--resume(?![-\w])', line)]
+        self.assertEqual(flags, ['description: Pass --resume to plan and promote (LC-41, manual dispatch only)',
+                                 '[ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || { echo "::error::--resume needs a manual dispatch (LC-41)"; exit 1; }',
+                                 'resume_args=(--resume)',
+                                 '[ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || { echo "::error::--resume needs a manual dispatch (LC-41)"; exit 1; }',
+                                 'resume_args=(--resume)'])
+        for name in ('GO/NO_GO 2 of 2 - plan with the op_id of the promote', 'Promote to DEV'):
+            script = _step(name)['run']
+            guard = script.index(self.GUARD)
+            self.assertLess(guard, script.index(self.ATTEST), name)
+            self.assertLess(script.index(self.ATTEST), script.index('resume_args=(--resume)'), name)
+            self.assertIn('--release "$DISPATCH_RELEASE" "${resume_args[@]}"', script, name)
+
+    def test_the_reads_never_resume(self):
+        for name in ('GO/NO_GO 1 of 2 - reconcile --mode inspect', 'Closing read - reconcile --mode inspect'):
+            self.assertNotIn('resume', _step(name)['run'], name)
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_the_template_is_the_one_of_the_document(self):
+        text = DOCUMENT.read_text(encoding='utf-8')
+        marker = '<!-- modelo da configuração operacional: os mesmos bytes do workflow -->\n```toml\n'
+        start = text.index(marker) + len(marker)
+        self.assertEqual(text[start:text.index('```\n', start)], TEMPLATE)
+
+    def test_the_write_restrictions_of_cl09(self):
+        self.assertIn('clock = "system"\n', TEMPLATE)
+        self.assertIn('base_prefix = ""\n', TEMPLATE)
+        self.assertIn('authorized_window = "${DISPATCH_WINDOW}"\n', TEMPLATE)
+        self.assertIn('profile = "factory-v2-dev-operator"\n', TEMPLATE)
+        self.assertIn('region = "us-east-1"\n', TEMPLATE)
+        self.assertIn('repository_prefix = "image-base-"\n', TEMPLATE)
+
+    def test_the_digest_is_compared_before_any_token(self):
+        self.assertIn('[ "$digest" = "$DISPATCH_CONFIG_SHA256" ] || fail', PREPARE)
+        self.assertLess(PREPARE.index('[ "$digest" = "$DISPATCH_CONFIG_SHA256" ]'), PREPARE.index('for label in'))
+
+    def test_the_upload_keeps_only_the_reports(self):
+        upload = _step('Upload the reports (retention pending RD-09)')['with']
+        self.assertEqual(upload['path'], '${{ runner.temp }}/factory-v2/reports/')
+        self.assertEqual(upload['retention-days'], 90)
+        self.assertIs(upload['include-hidden-files'], False)
+        self.assertIn('# PENDING RD-09 (#36)', TEXT)
+
+
+def _jwt(seed='a'):
+    return f'{seed * 20}.{seed * 30}.{seed * 40}'
+
+
+class _Response(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+class OidcTokenTests(unittest.TestCase):
+    ENVIRON = {'ACTIONS_ID_TOKEN_REQUEST_URL': 'https://token.example/request?api-version=2.0',
+               'ACTIONS_ID_TOKEN_REQUEST_TOKEN': 'request-token-value'}
+
+    def setUp(self):
+        self.main = _module(OIDC_SOURCE, 'oidc_token')['main']
+        self.directory = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.directory.name, 'oidc-token')
+        self.requests = []
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def _urlopen(self, body):
+        def urlopen(request, timeout):
+            self.requests.append((request.full_url, dict(request.header_items()), timeout))
+            if isinstance(body, BaseException):
+                raise body
+            return _Response(json.dumps(body).encode())
+        return urlopen
+
+    def test_writes_the_token_alone_with_mode_0600(self):
+        out = io.StringIO()
+        self.assertIsNone(self.main([self.path], self.ENVIRON, self._urlopen({'count': 1, 'value': _jwt()}), out))
+        self.assertEqual(Path(self.path).read_bytes(), _jwt().encode())
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        self.assertEqual(out.getvalue(), f'::add-mask::{_jwt()}\n')
+        url, headers, timeout = self.requests[0]
+        self.assertEqual(url, 'https://token.example/request?api-version=2.0&audience=sts.amazonaws.com')
+        self.assertEqual(headers, {'Authorization': 'bearer request-token-value'})
+        self.assertEqual(timeout, 30)
+
+    def test_a_failed_request_names_only_the_exception_type(self):
+        out = io.StringIO()
+        message = self.main([self.path], self.ENVIRON, self._urlopen(OSError('request-token-value leaked')), out)
+        self.assertEqual(message, 'the OIDC token request failed: OSError')
+        self.assertEqual(out.getvalue(), '')
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_a_missing_request_variable_is_refused(self):
+        message = self.main([self.path], {}, self._urlopen({'value': _jwt()}), io.StringIO())
+        self.assertEqual(message, 'the OIDC token request failed: KeyError')
+        self.assertEqual(self.requests, [])
+
+    def test_a_response_without_a_token_is_refused(self):
+        for body in ({}, {'value': ''}, {'value': 'not a jwt'}, {'value': _jwt() + '\n'}, {'value': 7}, ['x']):
+            out = io.StringIO()
+            message = self.main([self.path], self.ENVIRON, self._urlopen(body), out)
+            self.assertIn(message, ('the OIDC token response has no usable token',
+                                    'the OIDC token request failed: AttributeError'), body)
+            self.assertEqual(out.getvalue(), '', body)
+            self.assertFalse(os.path.exists(self.path), body)
+
+    def test_an_existing_file_is_never_overwritten(self):
+        Path(self.path).write_text('old')
+        message = self.main([self.path], self.ENVIRON, self._urlopen({'value': _jwt()}), io.StringIO())
+        self.assertEqual(message, 'cannot create the token file: FileExistsError')
+        self.assertEqual(Path(self.path).read_text(), 'old')
+
+    def test_usage(self):
+        self.assertEqual(self.main([], self.ENVIRON, self._urlopen({'value': _jwt()}), io.StringIO()),
+                         'usage: oidc_token.py <token file>')
+
+
+SHA = '0123456789abcdef0123456789abcdef01234567'
+OP = 'op-promote-r4100-a2'
+WINDOW = 'dev-2026110401'
+DIGEST = 'c' * 64
+VERSION = f'0.1.0.dev0+g{SHA}'
+POLICY_FILES = {'producers.json': b'{"producers": []}\n', 'promotion/DEV.json': b'{"dev": true}\n',
+                'promotion/HOM.json': b'{"hom": true}\n', 'quarantine.json': b'{"quarantine": []}\n'}
+# A ReleaseRef of CL-09 §9.4: str(ReleaseRef) is factory/v2@r100-a1, the long form of --release (§7.1).
+REF = {'producer': {'owner_id': 10, 'repository': 'factory/v2', 'repository_id': 100}, 'release_id': 'r100-a1'}
+RELEASE_FAILS = 'plan.release is the release of the window record'
+# The (mode, command, label) of the two modes that compare the release.
+RELEASE_MODES = (('plan-go', 'plan', '2-plan'), ('promote', 'promote', '3-promote'))
+# The (mode, command, label) of the four modes.
+MODES = (('inspect-go', 'reconcile', '1-inspect'), ('plan-go', 'plan', '2-plan'), ('promote', 'promote', '3-promote'),
+         ('close', 'reconcile', '4-close'))
+# CL-09 §8.1: the outcome of each exit code.
+OUTCOME = {0: 'DONE', 1: 'DECLINED', 2: 'INVALID_INVOCATION', 3: 'NOT_CONCLUDED', 70: 'DEFECT'}
+# The names of the coherence checks (L01, L01-R01 and §8.4), in the order of the checker.
+COHERENCE = (KEYS_FAILS, OUTCOME_FAILS, ERROR_FAILS, PLAN_FAILS, EXECUTION_FAILS, GATES_FAILS, AGGREGATE_FAILS,
+             RECONCILE_FAILS) = (
+    'the report has every key that these checks read', 'outcome is the outcome of exit_code',
+    'error agrees with exit_code', 'plan.status, gates.passed and execution agree with exit_code',
+    'execution agrees with exit_code', 'gates.passed agrees with the execution',
+    'gates.passed is the aggregate of gates.checks', 'the reconciliation classes agree with exit_code')
+# CL-09 §8.4 in inspect: the code that each reconciliation class asks for.
+CLASS_CODES = {'COMPLETE': 0, 'NOT_STARTED': 0, 'FAILED': 1, 'PROMOTED_UNVERIFIED': 3, 'PROMOTED_INCOMPLETE': 3,
+               'INCOMPLETE': 3, 'INDETERMINATE': 3, 'CONFLICT': 3, 'V1_HOLD': 3}
+
+
+def _release(ref=REF):
+    """A Release of CL-09 §9.4, {"images", "ref", "source_sha", "units"}: producer and release_id live in ref."""
+    return {'images': [{'artifact': 'go1-26', 'build_tag': '041126-1200-r100-a1', 'digest': 'sha256:' + '1' * 64},
+                       {'artifact': 'go1-26-dev', 'build_tag': '041126-1200-r100-a1', 'digest': 'sha256:' + '2' * 64}],
+            'ref': copy.deepcopy(ref), 'source_sha': 'a' * 40, 'units': ['go1-26']}
+
+
+def _execution(outcomes=('PROMOTED',), attempt='CONCLUDED', cause=None):
+    """An execution block of CL-09 §9.5. The checker reads attempt, cause and the outcome of each unit; it does
+    not compare the units with those of the release (L02), so a second unit only serves the rows of §8.3."""
+    names = ('go1-26', 'python3-14')[:len(outcomes)]
+    return {'aggregate_ready': False, 'attempt': attempt, 'cause': cause, 'detail': '',
+            'promoted': [name for name, outcome in zip(names, outcomes) if outcome == 'PROMOTED'], 'replan': None,
+            'units': [{'confirmed': [], 'effects': 'NONE', 'holds': [], 'outcome': outcome, 'phase': None,
+                       'reasons': [], 'receipt': None, 'unit': name, 'unknown': []}
+                      for name, outcome in zip(names, outcomes)]}
+
+
+def _gates(passed=True):
+    """A gates block of CL-09 §9.2 whose passed is the aggregate of its checks (§6.2): the three checks of DEV,
+    all PASSED for true, the first FAILED for false and the first NOT_CONCLUDED for null."""
+    first = 'PASSED' if passed is True else 'FAILED' if passed is False else 'NOT_CONCLUDED'
+    assert passed is True or passed is False or passed is None
+    return {'passed': passed, 'checks': [
+        {'check': 'records-bucket-versioning', 'detail': 'synthetic', 'permission': 's3:GetBucketVersioning',
+         'result': first},
+        {'check': 'records-bucket-policy', 'detail': 'synthetic', 'permission': 's3:GetBucketPolicy', 'result': 'PASSED'},
+        {'check': 'registry-repositories', 'detail': 'synthetic', 'permission': 'ecr:DescribeRepositories',
+         'result': 'PASSED'}]}
+
+
+def _reconciliation(*operations):
+    """A reconciliation block of CL-09 §9.5 in inspect, one operation per tuple of classes."""
+    return {'mode': 'inspect', 'operation': None, 'operations': [
+        {'op_id': OP, 'release': copy.deepcopy(REF), 'units': [
+            {'classification': classification, 'detail': '', 'evidence': None, 'repaired': [], 'unconfirmed': [],
+             'unit': unit} for unit, classification in zip(('go1-26', 'python3-14'), classes)]}
+        for classes in operations]}
+
+
+def _error(kind='DEFECT'):
+    """An error block of CL-09 §9.2."""
+    return {'kind': kind, 'type': None, 'detail': 'synthetic'}
+
+
+class CheckReportTests(unittest.TestCase):
+    def setUp(self):
+        self.main = _module(CHECK_SOURCE, 'check_report')['main']
+        self.directory = tempfile.TemporaryDirectory()
+        base = Path(self.directory.name)
+        self.policies = base / 'policies'
+        for name, data in POLICY_FILES.items():
+            (self.policies / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.policies / name).write_bytes(data)
+        self.report = base / 'report.json'
+        self.record = base / 'checks.jsonl'
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def _report(self, command='plan', label='2-plan', exit_code=0):
+        """A report of CL-09 §9.2, with the outcome of its exit code (§8.1) and, in the promote, an execution
+        that gives 0 (§8.3)."""
+        return {
+            'record': 'operation-report', 'schema_version': 1, 'command': command, 'environment': 'DEV',
+            'op_id': OP, 'window': WINDOW, 'exit_code': exit_code, 'outcome': OUTCOME.get(exit_code), 'error': None,
+            'configuration': {'account': 'synthetic', 'role_arn': 'synthetic'},
+            'preflight': {'result': 'MATCH', 'detail': ''},
+            'provenance': {
+                'operator': f'github-r4100-a2-{label}', 'config_sha256': DIGEST, 'caller_arn': 'synthetic',
+                'executor': {'package': 'distroless-factory', 'version': VERSION, 'revision': SHA},
+                'policies': [{'path': name, 'sha256': hashlib.sha256(data).hexdigest()}
+                             for name, data in sorted(POLICY_FILES.items())]},
+            'plan': {'op_id': OP, 'environment': 'DEV', 'resume': False, 'status': 'EXECUTABLE',
+                     'release': _release()},
+            'gates': _gates(),
+            'execution': _execution() if command == 'promote' else None,
+            'reconciliation': None,
+        }
+
+    def _inspect(self, label='1-inspect', exit_code=0):
+        """A report of reconcile --mode inspect whose classes give its code by §8.4: one FAILED unit for 1, one
+        INCOMPLETE unit for 3, no operation otherwise."""
+        report = self._report('reconcile', label, exit_code)
+        classes = {1: [('FAILED',)], 3: [('INCOMPLETE',)]}.get(exit_code, [])
+        report.update(plan=None, gates=None, reconciliation=_reconciliation(*classes))
+        return report
+
+    def _run(self, mode, report, process_exit=0, label='2-plan', release='r100-a1', resume='false', **changes):
+        if isinstance(report, (dict, list)):
+            self.report.write_text(json.dumps(report, sort_keys=True, indent=2) + '\n')
+        elif isinstance(report, bytes):
+            self.report.write_bytes(report)
+        command = {'inspect-go': 'reconcile', 'close': 'reconcile', 'plan-go': 'plan', 'promote': 'promote'}[mode]
+        keys = {'command': command, 'op_id': OP, 'window': WINDOW, 'session': f'github-r4100-a2-{label}',
+                'config_sha256': DIGEST, 'sha': SHA, 'version': VERSION, 'policies': str(self.policies)}
+        if mode in ('plan-go', 'promote'):
+            keys.update(release=release, resume=resume)
+        keys.update(changes)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = self.main([mode, str(self.report), str(process_exit), str(self.record),
+                              *(f'{key}={value}' for key, value in keys.items())])
+        return code, json.loads(self.record.read_text().splitlines()[-1]), out.getvalue()
+
+    def test_go(self):
+        code, summary, out = self._run('plan-go', self._report())
+        self.assertEqual((code, summary['failed'], summary['holds']), (0, [], True))
+        self.assertEqual(set(summary), {'mode', 'process_exit', 'report_sha256', 'outcome', 'preflight',
+                                        'plan_status', 'gates_passed', 'failed', 'holds'})
+        self.assertNotIn('synthetic', out)
+        self.assertNotIn('factory/v2', out)
+        self.assertEqual(summary['report_sha256'], hashlib.sha256(self.report.read_bytes()).hexdigest())
+
+    def test_only_closed_values_reach_the_log(self):
+        report = self._report()
+        report.update(outcome='leak-outcome\n::warning::x')
+        report['preflight']['result'] = 'leak-preflight'
+        report['plan']['status'] = 'leak-status'
+        report['gates']['passed'] = 'leak-gates'
+        code, summary, out = self._run('plan-go', report)
+        self.assertEqual(code, 1)
+        self.assertEqual((summary['outcome'], summary['preflight'], summary['plan_status'], summary['gates_passed']),
+                         ('other', 'other', 'other', 'other'))
+        self.assertNotIn('leak', out)
+        self.assertNotIn('leak', self.record.read_text())
+        report['gates']['passed'] = 1
+        self.assertEqual(self._run('plan-go', report)[1]['gates_passed'], 'other')
+
+    def test_each_deviation_is_a_no_go(self):
+        def change(path, value):
+            report = self._report()
+            target = report
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            return report
+
+        cases = [
+            (change(('plan', 'status'), 'BLOCKED'), 'plan.status is EXECUTABLE'),
+            (change(('plan', 'status'), 'NOTHING_TO_DO'), 'plan.status is EXECUTABLE'),
+            (change(('gates', 'passed'), False), 'gates.passed is true'),
+            (change(('gates', 'passed'), None), 'gates.passed is true'),
+            (change(('gates', 'passed'), 1), 'gates.passed is true'),
+            (change(('preflight', 'result'), 'MISMATCH'), 'preflight.result is MATCH'),
+            (change(('preflight', 'result'), 'NOT_CONCLUDED'), 'preflight.result is MATCH'),
+            (change(('plan', 'release', 'ref', 'release_id'), 'r100-a2'), RELEASE_FAILS),
+            (change(('plan', 'release', 'ref'), None), RELEASE_FAILS),
+            (change(('plan', 'release'), None), RELEASE_FAILS),
+            (change(('plan', 'resume'), True), 'plan.resume is the resume of the dispatch'),
+            (change(('plan', 'resume'), 'false'), 'plan.resume is the resume of the dispatch'),
+            (change(('plan', 'op_id'), 'op-promote-r4100-a1'), 'plan.op_id is the op_id of this run'),
+            (change(('plan', 'environment'), 'HOM'), 'plan.environment is DEV'),
+            (change(('op_id',), 'op-promote-r4100-a1'), 'op_id is the op_id of this run'),
+            (change(('window',), 'dev-2026110402'), 'window is the window of the dispatch'),
+            (change(('environment',), 'HOM'), 'environment is DEV'),
+            (change(('command',), 'promote'), 'command is the command of this step'),
+            (change(('record',), 'other'), 'record is operation-report'),
+            (change(('schema_version',), True), 'schema_version is 1'),
+            (change(('exit_code',), 1), 'exit_code is the exit status of the process'),
+            (change(('exit_code',), False), 'exit_code is the exit status of the process'),
+            (change(('provenance', 'operator'), 'github-r4100-a2-3-promote'),
+             'provenance.operator is the session of this invocation'),
+            (change(('provenance', 'config_sha256'), 'd' * 64), 'provenance.config_sha256 is the recorded digest'),
+            (change(('provenance', 'executor', 'revision'), None), 'provenance.executor.revision is the authorized commit'),
+            (change(('provenance', 'executor', 'revision'), 'f' * 40), 'provenance.executor.revision is the authorized commit'),
+            (change(('provenance', 'executor', 'version'), '0.1.0.dev0'), 'provenance.executor.version is the expected version'),
+            (change(('provenance', 'executor', 'package'), 'other'), 'provenance.executor.package is distroless-factory'),
+            (change(('provenance', 'policies'), []), 'provenance.policies are the policy files of the authorized commit'),
+        ]
+        for report, name in cases:
+            code, summary, out = self._run('plan-go', report)
+            self.assertEqual(code, 1, name)
+            self.assertIn(name, summary['failed'])
+            self.assertIn(f'::error::NO_GO: {name}', out)
+
+    def test_a_policy_digest_or_set_that_differs_is_a_no_go(self):
+        name = 'provenance.policies are the policy files of the authorized commit'
+        report = self._report()
+        report['provenance']['policies'][0]['sha256'] = 'e' * 64
+        self.assertIn(name, self._run('plan-go', report)[1]['failed'])
+        (self.policies / 'extra.json').write_bytes(b'{}\n')
+        self.assertIn(name, self._run('plan-go', self._report())[1]['failed'])
+        (self.policies / 'extra.json').unlink()
+        (self.policies / 'quarantine.json').unlink()
+        self.assertIn(name, self._run('plan-go', self._report())[1]['failed'])
+
+    def test_a_symbolic_link_among_the_policies_is_a_no_go(self):
+        (self.policies / 'link.json').symlink_to(self.policies / 'producers.json')
+        code, summary, _ = self._run('plan-go', self._report())
+        self.assertEqual(code, 1)
+        self.assertIn('the policies of the authorized checkout are readable and not empty', summary['failed'])
+
+    def test_the_exit_status_of_the_plan(self):
+        for process_exit in (1, 2, 3, 70):
+            code, summary, _ = self._run('plan-go', self._report(exit_code=process_exit), process_exit)
+            self.assertEqual(code, 1, process_exit)
+            self.assertIn('plan ended with 0', summary['failed'])
+
+    def test_the_long_release_form(self):
+        self.assertEqual(self._run('plan-go', self._report(), release='factory/v2@r100-a1')[0], 0)
+        code, summary, _ = self._run('plan-go', self._report(), release='factory/v3@r100-a1')
+        self.assertEqual(code, 1)
+        self.assertIn('plan.release is the release of the window record', summary['failed'])
+
+    def test_the_release_of_cl09_in_both_forms_and_both_modes(self):
+        """The Release of CL-09 §9.4 is the release of the record, in the short and the long form."""
+        for mode, command, label in RELEASE_MODES:
+            for requested in ('r100-a1', 'factory/v2@r100-a1'):
+                with self.subTest(mode=mode, requested=requested):
+                    code, summary, out = self._run(mode, self._report(command, label), label=label, release=requested)
+                    self.assertEqual((code, summary['failed'], summary['holds']), (0, [], True))
+                    self.assertNotIn('::error::', out)
+
+    def test_a_divergent_release_is_refused_in_both_modes(self):
+        """Another release_id in either form, or, in the long form, another repository of the producer."""
+        for mode, command, label in RELEASE_MODES:
+            verdict = 'NO_GO' if mode == 'plan-go' else 'inconsistent report'
+            for requested in ('r100-a2', 'r101-a1', 'factory/v2@r100-a2', 'factory/v3@r100-a1', 'other/v2@r100-a1'):
+                with self.subTest(mode=mode, requested=requested):
+                    code, summary, out = self._run(mode, self._report(command, label), label=label, release=requested)
+                    self.assertEqual((code, summary['failed']), (1, [RELEASE_FAILS]))
+                    self.assertIn(f'::error::{verdict}: {RELEASE_FAILS}', out)
+            report = self._report(command, label)
+            report['plan']['release']['ref']['producer']['repository'] = 'factory/v3'
+            with self.subTest(mode=mode, producer='factory/v3'):
+                self.assertEqual(self._run(mode, report, label=label, release='factory/v2@r100-a1')[1]['failed'],
+                                 [RELEASE_FAILS])
+                # The short form names no producer: CL-09 §7.3 resolves it to the only accepted one.
+                self.assertEqual(self._run(mode, report, label=label, release='r100-a1')[0], 0)
+
+    def test_the_flat_release_read_by_slice_1_is_refused(self):
+        """KI21-D-F01: a ReleaseRef in the place of the Release is not the release of the record."""
+        mixed = _release(dict(REF, release_id='r100-a2'))
+        mixed.update(copy.deepcopy(REF))
+        for mode, command, label in RELEASE_MODES:
+            for release in (copy.deepcopy(REF), mixed):
+                for requested in ('r100-a1', 'factory/v2@r100-a1'):
+                    with self.subTest(mode=mode, release=sorted(release), requested=requested):
+                        report = self._report(command, label)
+                        report['plan']['release'] = release
+                        code, summary, _ = self._run(mode, report, label=label, release=requested)
+                        self.assertEqual((code, summary['failed']), (1, [RELEASE_FAILS]))
+
+    def test_a_release_without_a_ref_or_a_producer_object_is_refused(self):
+        def without(key):
+            release = _release()
+            del release[key]
+            return release
+
+        def ref(**changes):
+            value = copy.deepcopy(REF)
+            for key, item in changes.items():
+                if item is KeyError:
+                    del value[key]
+                else:
+                    value[key] = item
+            return _release(value)
+
+        variants = {
+            'no ref': without('ref'), 'ref null': _release(None), 'ref text': _release('factory/v2@r100-a1'),
+            'ref list': _release([REF]), 'no producer': ref(producer=KeyError), 'producer null': ref(producer=None),
+            'producer text': ref(producer='factory/v2'), 'producer list': ref(producer=[REF['producer']]),
+            'no release_id': ref(release_id=KeyError), 'release_id number': ref(release_id=100),
+            'release text': 'factory/v2@r100-a1', 'release list': [_release()],
+        }
+        for mode, command, label in RELEASE_MODES:
+            for name, release in variants.items():
+                for requested in ('r100-a1', 'factory/v2@r100-a1'):
+                    with self.subTest(mode=mode, variant=name, requested=requested):
+                        report = self._report(command, label)
+                        report['plan']['release'] = release
+                        code, summary, _ = self._run(mode, report, label=label, release=requested)
+                        self.assertEqual((code, summary['failed']), (1, [RELEASE_FAILS]))
+
+    def test_resume_requested(self):
+        report = self._report()
+        report['plan']['resume'] = True
+        self.assertEqual(self._run('plan-go', report, resume='true')[0], 0)
+        self.assertEqual(self._run('plan-go', self._report(), resume='true')[0], 1)
+
+    def test_a_missing_or_unreadable_report_is_a_no_go(self):
+        for content in (None, b'', b'not json', b'{"a": 1}\n{"b": 2}\n', b'\xff\xfe', b'[]\n'):
+            if self.report.exists():
+                self.report.unlink()
+            if content is not None:
+                self.report.write_bytes(content)
+            code, summary, _ = self._run('plan-go', content if content is not None else None, 70)
+            self.assertEqual(code, 1, content)
+            self.assertTrue(summary['failed'], content)
+
+    def test_inspect_go(self):
+        self.assertEqual(self._run('inspect-go', self._inspect(), label='1-inspect')[0], 0)
+        for process_exit in (1, 3):
+            code, summary, _ = self._run('inspect-go', self._inspect(exit_code=process_exit), process_exit, label='1-inspect')
+            self.assertEqual(code, 1)
+            self.assertIn('reconcile --mode inspect ended with 0', summary['failed'])
+        report = self._inspect(exit_code=2)
+        report['preflight']['result'] = 'MISMATCH'
+        code, summary, _ = self._run('inspect-go', report, 2, label='1-inspect')
+        self.assertIn('preflight.result is MATCH', summary['failed'])
+        report = self._inspect()
+        report['reconciliation']['mode'] = 'repair'
+        self.assertIn('reconciliation.mode is inspect', self._run('inspect-go', report, label='1-inspect')[1]['failed'])
+
+    def test_promote_and_close_record_without_requiring_success(self):
+        report = self._report('promote', '3-promote', 1)
+        report['execution'] = _execution(('PROMOTED', 'REFUSED'))
+        code, summary, out = self._run('promote', report, 1, label='3-promote')
+        self.assertEqual((code, summary['failed']), (0, []))
+        self.assertEqual(self._run('close', self._inspect('4-close', 3), 3, label='4-close')[0], 0)
+        report = self._report('promote', '3-promote')
+        report['plan']['release']['ref']['release_id'] = 'r100-a9'
+        code, summary, out = self._run('promote', report, label='3-promote')
+        self.assertEqual(code, 1)
+        self.assertIn('::error::inconsistent report: plan.release is the release of the window record', out)
+
+    # L01: the coherence of the report by CL-09 (§6.2, §8.1 to §8.3, §8.5 and §9.2), whatever the exit status.
+
+    def _mode(self, mode, command, label, exit_code=0):
+        return self._inspect(label, exit_code) if command == 'reconcile' else self._report(command, label, exit_code)
+
+    def test_l01_outcome_and_error_that_exit_code_0_never_has_in_the_four_modes(self):
+        """With the process and exit_code at 0, an outcome other than DONE (§8.1), an error (§8.5, §9.2) or one
+        of the two keys missing (§9.2) is refused in each mode: in f99ffde, every one held."""
+        def change(report, values):
+            report = copy.deepcopy(report)
+            for key, value in values.items():
+                if value is KeyError:
+                    del report[key]
+                else:
+                    report[key] = value
+            return report
+
+        cases = [({'outcome': outcome}, [OUTCOME_FAILS])
+                 for outcome in ('DEFECT', 'NOT_CONCLUDED', 'DECLINED', 'INVALID_INVOCATION', 'unexpected', None, 0)]
+        cases += [({'error': error}, [ERROR_FAILS]) for error in (
+            {'kind': 'DEFECT', 'type': 'TypeError', 'detail': 'synthetic'}, _error('PLAN'), _error('GATES'),
+            _error('unexpected'), {}, 'null', 'DEFECT', [])]
+        cases += [({'outcome': KeyError}, [KEYS_FAILS, OUTCOME_FAILS]), ({'error': KeyError}, [KEYS_FAILS]),
+                  ({'outcome': 'DEFECT', 'error': _error()}, [OUTCOME_FAILS, ERROR_FAILS])]
+        for mode, command, label in MODES:
+            verdict = 'NO_GO' if mode.endswith('-go') else 'inconsistent report'
+            report = self._mode(mode, command, label)
+            code, summary, _ = self._run(mode, report, label=label)
+            self.assertEqual((code, summary['failed']), (0, []))
+            for values, names in cases:
+                with self.subTest(mode=mode, change=repr(values)):
+                    code, summary, out = self._run(mode, change(report, values), label=label)
+                    self.assertEqual((code, summary['failed']), (1, names))
+                    for name in names:
+                        self.assertIn(f'::error::{verdict}: {name}', out)
+
+    def test_l01_a_promote_at_0_whose_execution_or_gates_do_not_give_0(self):
+        """With the process and exit_code at 0, a promote of an EXECUTABLE plan whose execution does not give 0
+        by the total table of §8.3, or whose gates contradict the execution by §6.2, is an inconsistent report;
+        in f99ffde, every one held, and the step Verdict only reads the exit status and the checker."""
+        P, F, R, N, U = 'PROMOTED', 'FAILED', 'REFUSED', 'NOT_STARTED', 'UNRESOLVED'
+        cases = {
+            'execution null': (None, True, [EXECUTION_FAILS, GATES_FAILS]),
+            'execution empty': ({}, True, [EXECUTION_FAILS]),
+            'ENDED without a cause (70 by the table)': (_execution((P,), 'ENDED'), True, [EXECUTION_FAILS]),
+            'CONCLUDED with a cause (70 by the table)': (_execution((P,), 'CONCLUDED', 'PORT_ERROR'), True,
+                                                         [EXECUTION_FAILS]),
+            'ENDED by STALE_PLAN': (_execution((N,), 'ENDED', 'STALE_PLAN'), True, [EXECUTION_FAILS]),
+            'ENDED by PORT_ERROR': (_execution((U, N), 'ENDED', 'PORT_ERROR'), True, [EXECUTION_FAILS]),
+            'ENDED by INVALID_CONTEXT with gates true': (_execution((N,), 'ENDED', 'INVALID_CONTEXT'), True,
+                                                         [EXECUTION_FAILS, GATES_FAILS]),
+            'an attempt outside the contract': (_execution((P,), 'unexpected'), True, [EXECUTION_FAILS]),
+            'a cause outside the contract': (_execution((P,), 'ENDED', 'unexpected'), True, [EXECUTION_FAILS]),
+            'a unit outcome outside the contract': (_execution(('unexpected',)), True, [EXECUTION_FAILS]),
+            'no unit': (_execution(()), True, [EXECUTION_FAILS]),
+            'units that are not a list': (dict(_execution(), units='go1-26'), True, [EXECUTION_FAILS]),
+            'a unit that is not an object': (dict(_execution(), units=[P]), True, [EXECUTION_FAILS]),
+            'one unit REFUSED': (_execution((R,)), True, [EXECUTION_FAILS]),
+            'one unit FAILED': (_execution((F,)), True, [EXECUTION_FAILS]),
+            'PROMOTED and REFUSED': (_execution((P, R)), True, [EXECUTION_FAILS]),
+            'PROMOTED and UNRESOLVED': (_execution((P, U)), True, [EXECUTION_FAILS]),
+            'PROMOTED and NOT_STARTED': (_execution((P, N)), True, [EXECUTION_FAILS]),
+            'gates false': (_execution((P,)), False, [GATES_FAILS]),
+            'gates false, two units PROMOTED': (_execution((P, P)), False, [GATES_FAILS]),
+            'gates false, PROMOTED and REFUSED': (_execution((P, R)), False, [EXECUTION_FAILS, GATES_FAILS]),
+            'gates null': (_execution((P,)), None, [GATES_FAILS]),
+            'gates.passed 1': (_execution((P,)), 1, [GATES_FAILS, AGGREGATE_FAILS]),
+            'gates.passed text': (_execution((P,)), 'true', [GATES_FAILS, AGGREGATE_FAILS]),
+        }
+        for name, (execution, passed, failures) in cases.items():
+            with self.subTest(case=name):
+                report = self._report('promote', '3-promote')
+                report['execution'] = execution
+                if passed is True or passed is False or passed is None:
+                    report['gates'] = _gates(passed)
+                else:
+                    report['gates']['passed'] = passed
+                code, summary, out = self._run('promote', report, label='3-promote')
+                self.assertEqual((code, summary['failed']), (1, failures))
+                for failure in failures:
+                    self.assertIn(f'::error::inconsistent report: {failure}', out)
+        for key, failures in (('execution', [KEYS_FAILS, EXECUTION_FAILS, GATES_FAILS]),
+                              ('gates', [KEYS_FAILS, GATES_FAILS, AGGREGATE_FAILS])):
+            report = self._report('promote', '3-promote')
+            del report[key]
+            with self.subTest(missing=key):
+                self.assertEqual(self._run('promote', report, label='3-promote')[1]['failed'], failures)
+        report = self._report('promote', '3-promote')
+        report['gates'] = {'checks': []}
+        self.assertEqual(self._run('promote', report, label='3-promote')[1]['failed'], [GATES_FAILS, AGGREGATE_FAILS])
+        report['gates'] = None
+        self.assertEqual(self._run('promote', report, label='3-promote')[1]['failed'], [GATES_FAILS, AGGREGATE_FAILS])
+
+    def test_coherent_promote_reports_hold_and_only_0_passes_the_verdict(self):
+        """The rows of §8.3 with the gates of §6.2, in the shapes of the CO-07 fixtures promote-*.json: each
+        coherent report holds. The step Verdict refuses every exit status other than 0 (OrderTests)."""
+        P, F, R, N, U = 'PROMOTED', 'FAILED', 'REFUSED', 'NOT_STARTED', 'UNRESOLVED'
+        rows = [
+            (0, True, _execution((P,))), (0, True, _execution((P, P))),
+            (1, True, _execution((P, R))), (1, True, _execution((R,))), (1, True, _execution((F, R))),
+            (1, True, _execution((P, F))), (1, False, _execution((R, R))),
+            (3, True, _execution((P, U))), (3, True, _execution((N, P))),
+            (3, None, _execution((N, N), 'ENDED', 'INVALID_CONTEXT')),
+            # False with an attempt that ends before the gates, as the use case orders them: NOT_STARTED.
+            (3, False, _execution((N, N), 'ENDED', 'STALE_PLAN')), (3, False, _execution((N,), 'ENDED', 'PORT_ERROR')),
+        ]
+        rows += [(3, True, _execution(outcomes, 'ENDED', cause)) for cause in (
+            'OPERATION_INCOMPLETE', 'OPERATION_REUSED', 'STALE_PLAN', 'PORT_ERROR', 'INVALID_RECORD')
+            for outcomes in ((N, N), (U, N), (P, P))]
+        for code, passed, execution in rows:
+            with self.subTest(code=code, passed=passed, execution=(execution['attempt'], execution['cause'],
+                                                                   [unit['outcome'] for unit in execution['units']])):
+                report = self._report('promote', '3-promote', code)
+                report['execution'], report['gates'] = execution, _gates(passed)
+                checker, summary, _ = self._run('promote', report, code, label='3-promote')
+                self.assertEqual((checker, summary['failed'], summary['process_exit']), (0, [], code))
+        # 70 is DEFECT, never success: the blocks already computed, whatever they hold, and the error (§8.5).
+        for execution in (None, _execution((P, P), 'CONCLUDED', 'PORT_ERROR'), _execution((P, P), 'ENDED'), {}):
+            with self.subTest(code=70, execution=repr(execution)[:40]):
+                report = self._report('promote', '3-promote', 70)
+                report.update(execution=execution, error=_error())
+                self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [])
+                report['outcome'] = 'DONE'
+                self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [OUTCOME_FAILS])
+                report.update(outcome='DEFECT', error=None)
+                self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [ERROR_FAILS])
+
+    def test_a_promote_whose_code_other_than_0_is_not_the_one_of_its_execution(self):
+        """§8.3 also binds the codes other than 0: an incoherent execution is 70 (DEFECT), never 3, and a unit
+        outcome outside the table gives no code."""
+        P, R, N, U = 'PROMOTED', 'REFUSED', 'NOT_STARTED', 'UNRESOLVED'
+        cases = [
+            (3, True, _execution((P, P), 'CONCLUDED', 'PORT_ERROR'), [EXECUTION_FAILS]),
+            (3, True, _execution((P, P), 'ENDED'), [EXECUTION_FAILS]),
+            (1, True, _execution(('unexpected',)), [EXECUTION_FAILS]),
+            (1, True, dict(_execution(), units=[R]), [EXECUTION_FAILS]),
+            (1, True, _execution((P,)), [EXECUTION_FAILS]),
+            (3, True, _execution((P, R)), [EXECUTION_FAILS]),
+            (1, True, _execution((P, U)), [EXECUTION_FAILS]),
+            (1, True, _execution((N,), 'ENDED', 'STALE_PLAN'), [EXECUTION_FAILS]),
+            (1, False, _execution((N, N), 'ENDED', 'STALE_PLAN'), [EXECUTION_FAILS]),
+            (3, None, _execution((R,)), [EXECUTION_FAILS, GATES_FAILS]),
+            (1, None, _execution((N,), 'ENDED', 'INVALID_CONTEXT'), [EXECUTION_FAILS]),
+            (3, False, _execution((N,), 'ENDED', 'INVALID_CONTEXT'), [GATES_FAILS]),
+        ]
+        for code, passed, execution, failures in cases:
+            with self.subTest(code=code, passed=passed, execution=(execution['attempt'], execution['cause'],
+                                                                   execution['units'])):
+                report = self._report('promote', '3-promote', code)
+                report['execution'], report['gates'] = execution, _gates(passed)
+                self.assertEqual(self._run('promote', report, code, label='3-promote')[1]['failed'], failures)
+        report = self._report('promote', '3-promote', 2)
+        report['error'] = _error('CONFIGURATION')
+        self.assertEqual(self._run('promote', report, 2, label='3-promote')[1]['failed'], [EXECUTION_FAILS])
+
+    def test_coherent_plan_reports_by_the_gates(self):
+        """§8.2 for the plan: EXECUTABLE gives 0 with gates true (GO), 1 with false and 3 with null; these two
+        are NO_GO by the rules of the GO alone, never by the coherence. A code that the gates do not give is
+        refused."""
+        for passed, exit_code, failed in ((True, 0, []), (False, 1, ['plan ended with 0', 'gates.passed is true']),
+                                          (None, 3, ['plan ended with 0', 'gates.passed is true'])):
+            with self.subTest(passed=passed):
+                report = self._report(exit_code=exit_code)
+                report['gates'] = _gates(passed)
+                code, summary, _ = self._run('plan-go', report, exit_code)
+                self.assertEqual((code, summary['failed']), (1 if failed else 0, failed))
+        for passed, exit_code in ((True, 1), (True, 3), (False, 0), (False, 3), (None, 0), (None, 1)):
+            with self.subTest(passed=passed, exit_code=exit_code):
+                report = self._report(exit_code=exit_code)
+                report['gates'] = _gates(passed)
+                self.assertIn(PLAN_FAILS, self._run('plan-go', report, exit_code)[1]['failed'])
+        for gates in (None, {'checks': []}, {'passed': 1, 'checks': []}):
+            with self.subTest(gates=gates):
+                report = self._report()
+                report['gates'] = gates
+                self.assertIn(PLAN_FAILS, self._run('plan-go', report)[1]['failed'])
+
+    def test_without_a_plan(self):
+        """§8.2 and §8.5: without a plan, 3 with the error PLAN or 2 with the kinds of §8.5; never 0 or 1."""
+        for mode, command, label in RELEASE_MODES:
+            for exit_code, error, coherent in ((3, _error('PLAN'), True), (2, _error('CONFIGURATION'), True),
+                                               (2, _error('RELEASE'), True), (2, _error('PREFLIGHT'), True),
+                                               (0, None, False), (1, None, False)):
+                with self.subTest(mode=mode, exit_code=exit_code, kind=error and error['kind']):
+                    report = self._report(command, label, exit_code)
+                    report.update(plan=None, gates=None, execution=None, error=error)
+                    failed = self._run(mode, report, exit_code, label=label)[1]['failed']
+                    self.assertEqual([name for name in failed if name in COHERENCE], [] if coherent else [PLAN_FAILS])
+
+    def test_the_statuses_without_execution_keep_the_result_of_f99ffde(self):
+        """A coherent report of a plan that never executes (§8.2: NOTHING_TO_DO with 0, the others with 1, no
+        execution and no checks) has the result of f99ffde in both modes; with the release null, as the CLI
+        emits a no-op without --release, it is still refused by the release alone. The policy of the workflow
+        for NOTHING_TO_DO (success, neutral or failure) is not part of L01."""
+        for status, exit_code in (('NOTHING_TO_DO', 0), ('BLOCKED', 1), ('DISABLED', 1), ('AMBIGUOUS', 1)):
+            for mode, command, label in RELEASE_MODES:
+                report = self._report(command, label, exit_code)
+                report['plan']['status'] = status
+                report.update(gates=None, execution=None)
+                expected = [] if mode == 'promote' else (['plan ended with 0'] if exit_code else []) + [
+                    'plan.status is EXECUTABLE', 'gates.passed is true']
+                with self.subTest(status=status, mode=mode):
+                    self.assertEqual(self._run(mode, report, exit_code, label=label)[1]['failed'], expected)
+                    report['plan']['release'] = None
+                    self.assertEqual(self._run(mode, report, exit_code, label=label)[1]['failed'],
+                                     [RELEASE_FAILS] + expected)
+                    # A plan that never executes, but a report with an execution: inconsistent (§8.2).
+                    report['plan']['release'] = _release()
+                    report['execution'] = _execution()
+                    if mode == 'promote':
+                        self.assertEqual(self._run(mode, report, exit_code, label=label)[1]['failed'], [PLAN_FAILS])
+                    else:
+                        self.assertEqual(self._run(mode, report, exit_code, label=label)[1]['failed'], expected)
+                    report['plan']['status'] = 'unexpected'
+                    self.assertIn(PLAN_FAILS, self._run(mode, report, exit_code, label=label)[1]['failed'])
+
+    def test_each_error_kind_with_its_exit_codes(self):
+        """§8.5 and §9.2, with the flows of §6.2 and §7.4: no error only with 0, 1 and 3; each kind with its
+        codes; anything else is refused."""
+        codes = {None: (0, 1, 3), 'CONFIGURATION': (2,), 'RELEASE': (2,), 'PREFLIGHT': (2,), 'PLAN': (3,),
+                 'GATES': (1, 3), 'RECONCILE': (3,), 'DEFECT': (70,), 'unexpected': (), 'DONE': ()}
+        for kind, allowed in codes.items():
+            for exit_code in OUTCOME:
+                with self.subTest(kind=kind, exit_code=exit_code):
+                    report = self._inspect('4-close', exit_code)
+                    report['error'] = None if kind is None else _error(kind)
+                    failed = self._run('close', report, exit_code, label='4-close')[1]['failed']
+                    # A read that ends with 2 has no classes in the CLI; the classes are not the subject here.
+                    failed = [name for name in failed if name != RECONCILE_FAILS or exit_code != 2]
+                    self.assertEqual(failed, [] if exit_code in allowed else [ERROR_FAILS])
+        for error in ({'kind': None}, {'kind': ['DEFECT']}, {'type': 'TypeError'}, 'DEFECT', ['DEFECT'], 70):
+            with self.subTest(error=repr(error)):
+                report = self._inspect('4-close', 70)
+                report['error'] = error
+                self.assertEqual(self._run('close', report, 70, label='4-close')[1]['failed'], [ERROR_FAILS])
+
+    def test_an_exit_code_outside_the_table_of_8_1(self):
+        """A report with a code that §8.1 does not have has no coherent outcome (130 is a signal, without
+        report; §8.1)."""
+        for exit_code in (4, 64, 130, -1, 255):
+            for outcome in ('DONE', 'DEFECT', None):
+                with self.subTest(exit_code=exit_code, outcome=outcome):
+                    report = self._inspect('4-close', exit_code)
+                    report['outcome'] = outcome
+                    self.assertIn(OUTCOME_FAILS, self._run('close', report, exit_code, label='4-close')[1]['failed'])
+
+    # L01-R01: gates.passed against gates.checks (§6.2); §8.4: the classes of the reads against the code.
+
+    def test_r01_gates_passed_true_with_no_check_or_a_failed_check(self):
+        """The two counterproofs of the review of 78a2640: an EXECUTABLE plan with gates.checks empty, or with
+        one check FAILED, and gates.passed true was a GO in plan-go and a Verdict 0 in the promote. The
+        aggregate of §6.2 is null and false: inconsistent in both modes."""
+        for mode, command, label in RELEASE_MODES:
+            verdict = 'NO_GO' if mode == 'plan-go' else 'inconsistent report'
+            code, summary, _ = self._run(mode, self._report(command, label), label=label)
+            self.assertEqual((code, summary['failed']), (0, []))
+            for name, change in (('no check', lambda checks: checks.clear()),
+                                 ('one FAILED', lambda checks: checks[0].update(result='FAILED')),
+                                 ('the last one FAILED', lambda checks: checks[-1].update(result='FAILED'))):
+                report = self._report(command, label)
+                change(report['gates']['checks'])
+                with self.subTest(mode=mode, case=name):
+                    code, summary, out = self._run(mode, report, label=label)
+                    self.assertEqual((code, summary['failed']), (1, [AGGREGATE_FAILS]))
+                    self.assertIn(f'::error::{verdict}: {AGGREGATE_FAILS}', out)
+
+    def test_r01_the_aggregate_at_its_borders(self):
+        """Every list of up to three results of §6.2 with each of the three declared values: only the aggregate
+        (no check, null; any FAILED, false; else any NOT_CONCLUDED, null; else true) holds."""
+        def aggregate(results):
+            if not results:
+                return None
+            if 'FAILED' in results:
+                return False
+            return None if 'NOT_CONCLUDED' in results else True
+
+        lists = [()] + [combination for size in (1, 2, 3)
+                        for combination in itertools.product(('PASSED', 'FAILED', 'NOT_CONCLUDED'), repeat=size)]
+        self.assertEqual(len(lists), 40)
+        for mode, command, label in RELEASE_MODES:
+            for results in lists:
+                for declared in (True, False, None):
+                    report = self._report(command, label)
+                    report['gates'] = {'passed': declared, 'checks': [
+                        {'check': f'check-{index}', 'detail': '', 'permission': '', 'result': result}
+                        for index, result in enumerate(results)]}
+                    with self.subTest(mode=mode, results=results, declared=declared):
+                        failed = self._run(mode, report, label=label)[1]['failed']
+                        self.assertEqual(AGGREGATE_FAILS in failed, declared is not aggregate(results))
+
+    def test_r01_checks_outside_the_contract(self):
+        """A check result outside §6.2, a check that is not an object, checks that are not a list, no checks
+        key and no gates object give no aggregate: refused whatever gates.passed says."""
+        variants = {'result PASS': [{'result': 'PASS'}], 'result null': [{'result': None}],
+                    'result true': [{'result': True}], 'no result': [{'check': 'records-bucket-versioning'}],
+                    'a text': ['PASSED'], 'a list': [['PASSED']], 'checks text': 'PASSED', 'checks object': {},
+                    'checks null': None}
+        for mode, command, label in RELEASE_MODES:
+            for name, checks in variants.items():
+                for declared in (True, False, None):
+                    report = self._report(command, label)
+                    report['gates'] = {'passed': declared, 'checks': checks}
+                    with self.subTest(mode=mode, variant=name, declared=declared):
+                        self.assertIn(AGGREGATE_FAILS, self._run(mode, report, label=label)[1]['failed'])
+            report = self._report(command, label)
+            del report['gates']['checks']
+            self.assertIn(AGGREGATE_FAILS, self._run(mode, report, label=label)[1]['failed'])
+
+    def test_r01_the_three_states_where_the_contract_has_them(self):
+        """The three states of the aggregate stay: false with a FAILED check and null with a NOT_CONCLUDED one or
+        with no check are coherent (a plan gives 1 or 3, NO_GO by the rules of the GO alone; a promote gives
+        1 or 3, refused by the Verdict). A DEFECT (70) and a plan that is not EXECUTABLE are not judged here."""
+        R, N = 'REFUSED', 'NOT_STARTED'
+        no_check = {'passed': None, 'checks': []}
+        for gates, exit_code in ((_gates(False), 1), (_gates(None), 3), (no_check, 3)):
+            report = self._report(exit_code=exit_code)
+            report['gates'] = copy.deepcopy(gates)
+            with self.subTest(mode='plan-go', gates=gates['passed'], checks=len(gates['checks'])):
+                self.assertEqual(self._run('plan-go', report, exit_code)[1]['failed'],
+                                 ['plan ended with 0', 'gates.passed is true'])
+        for gates, exit_code, execution in ((_gates(False), 1, _execution((R, R))),
+                                            (_gates(None), 3, _execution((N, N), 'ENDED', 'INVALID_CONTEXT')),
+                                            (no_check, 3, _execution((N, N), 'ENDED', 'INVALID_CONTEXT'))):
+            report = self._report('promote', '3-promote', exit_code)
+            report.update(gates=copy.deepcopy(gates), execution=execution)
+            with self.subTest(mode='promote', gates=gates['passed'], checks=len(gates['checks'])):
+                self.assertEqual(self._run('promote', report, exit_code, label='3-promote')[1]['failed'], [])
+        report = self._report('promote', '3-promote', 70)
+        report.update(error=_error(), gates={'passed': True, 'checks': []})
+        self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [])
+        for mode, command, label in RELEASE_MODES:
+            report = self._report(command, label, 1)
+            report['plan']['status'] = 'BLOCKED'
+            report.update(gates={'passed': True, 'checks': []}, execution=None)
+            self.assertNotIn(AGGREGATE_FAILS, self._run(mode, report, 1, label=label)[1]['failed'])
+
+    def test_8_4_each_class_with_each_code_in_the_reads(self):
+        """§8.4 in inspect-go and close: FAILED asks for 1; PROMOTED_UNVERIFIED, PROMOTED_INCOMPLETE,
+        INCOMPLETE, INDETERMINATE, CONFLICT and V1_HOLD ask for 3; COMPLETE and NOT_STARTED for 0. Any other
+        code below 70 is refused."""
+        self.assertEqual(len(CLASS_CODES), 9)
+        for mode, _, label in (MODES[0], MODES[3]):
+            for classification, expected in CLASS_CODES.items():
+                for exit_code in (0, 1, 3):
+                    report = self._inspect(label, exit_code)
+                    report['reconciliation'] = _reconciliation((classification,))
+                    with self.subTest(mode=mode, classification=classification, exit_code=exit_code):
+                        failed = self._run(mode, report, exit_code, label=label)[1]['failed']
+                        self.assertEqual(RECONCILE_FAILS in failed, exit_code != expected)
+                report = self._inspect(label, 70)
+                report.update(error=_error(), reconciliation=_reconciliation((classification,)))
+                self.assertNotIn(RECONCILE_FAILS, self._run(mode, report, 70, label=label)[1]['failed'])
+
+    def test_8_4_a_class_that_asks_for_1_or_3_declared_with_0(self):
+        """The counterproofs of §8.4 measured in the review: each class that asks for 1 or 3, declared with 0 and
+        DONE, passed inspect-go and close; now refused. The controls COMPLETE, NOT_STARTED and no operation stay
+        a GO and a closing read that holds."""
+        for mode, _, label in (MODES[0], MODES[3]):
+            verdict = 'NO_GO' if mode == 'inspect-go' else 'inconsistent report'
+            for classification, expected in CLASS_CODES.items():
+                report = self._inspect(label)
+                report['reconciliation'] = _reconciliation((classification,))
+                with self.subTest(mode=mode, classification=classification):
+                    code, summary, out = self._run(mode, report, label=label)
+                    if expected:
+                        self.assertEqual((code, summary['failed']), (1, [RECONCILE_FAILS]))
+                        self.assertIn(f'::error::{verdict}: {RECONCILE_FAILS}', out)
+                    else:
+                        self.assertEqual((code, summary['failed']), (0, []))
+            for operations in ((), ((),), (('COMPLETE', 'NOT_STARTED'),), (('COMPLETE',), ('NOT_STARTED',))):
+                report = self._inspect(label)
+                report['reconciliation'] = _reconciliation(*operations)
+                with self.subTest(mode=mode, operations=operations):
+                    code, summary, _ = self._run(mode, report, label=label)
+                    self.assertEqual((code, summary['failed']), (0, []))
+
+    def test_8_4_the_rules_in_order(self):
+        """§8.4, over every unit of every operation: a class of rule 1 gives 3 before FAILED gives 1 (CONFLICT
+        over FAILED, in either order and across operations), and FAILED gives 1 before COMPLETE gives 0."""
+        cases = [((('FAILED', 'CONFLICT'),), 3), ((('CONFLICT', 'FAILED'),), 3), ((('FAILED',), ('CONFLICT',)), 3),
+                 ((('FAILED',), ('V1_HOLD',)), 3), ((('COMPLETE', 'INCOMPLETE'),), 3), ((('FAILED', 'COMPLETE'),), 1),
+                 ((('COMPLETE',), ('FAILED',)), 1), ((('NOT_STARTED', 'FAILED'),), 1), ((('COMPLETE', 'COMPLETE'),), 0)]
+        for operations, expected in cases:
+            for exit_code in (0, 1, 3):
+                report = self._inspect('4-close', exit_code)
+                report['reconciliation'] = _reconciliation(*operations)
+                with self.subTest(operations=operations, exit_code=exit_code):
+                    failed = self._run('close', report, exit_code, label='4-close')[1]['failed']
+                    self.assertEqual(failed, [] if exit_code == expected else [RECONCILE_FAILS])
+
+    def test_8_4_classes_outside_the_contract(self):
+        """A class outside §8.4 (or not a text), a unit that is not an object, units that are not a list, an
+        operation that is not an object and operations that are not a list give no code: refused."""
+        good = _reconciliation(('COMPLETE',))
+        variants = {
+            'unknown class': _reconciliation(('DONE',)), 'class null': _reconciliation((None,)),
+            'class number': _reconciliation((0,)), 'class list': _reconciliation((['FAILED'],)),
+            'unit text': dict(good, operations=[dict(good['operations'][0], units=['COMPLETE'])]),
+            'units text': dict(good, operations=[dict(good['operations'][0], units='COMPLETE')]),
+            'no units': dict(good, operations=[{'op_id': OP, 'release': None}]),
+            'operation text': dict(good, operations=['op']), 'operations object': dict(good, operations={}),
+            'operations null': dict(good, operations=None), 'no operations': {'mode': 'inspect', 'operation': None},
+        }
+        for mode, _, label in (MODES[0], MODES[3]):
+            for name, reconciliation in variants.items():
+                for exit_code in (0, 1, 3):
+                    report = self._inspect(label, exit_code)
+                    report['reconciliation'] = reconciliation
+                    with self.subTest(mode=mode, variant=name, exit_code=exit_code):
+                        self.assertIn(RECONCILE_FAILS, self._run(mode, report, exit_code, label=label)[1]['failed'])
+            # A repair, whose rule 2 the reads never use, is refused by reconciliation.mode, not by the classes.
+            report = self._inspect(label, 3)
+            report['reconciliation'] = dict(_reconciliation(('COMPLETE',)), mode='repair')
+            report['reconciliation']['operations'][0]['units'][0]['repaired'] = ['event']
+            failed = self._run(mode, report, 3, label=label)[1]['failed']
+            self.assertIn('reconciliation.mode is inspect', failed)
+            self.assertNotIn(RECONCILE_FAILS, failed)
+
+    def test_usage_errors(self):
+        out = io.StringIO()
+        with contextlib.redirect_stderr(out):
+            self.assertEqual(self.main(['plan-go']), 2)
+            self.assertEqual(self.main(['other', 'r', '0', str(self.record)]), 2)
+            self.assertEqual(self.main(['close', 'r', 'x', str(self.record)]), 2)
+            self.assertEqual(self.main(['close', 'r', '0', str(self.record), 'command=reconcile']), 2)
+            self.assertEqual(self.main(['inspect-go', 'r', '0', str(self.record), *[f'{k}=v' for k in (
+                'command', 'op_id', 'window', 'session', 'config_sha256', 'sha', 'version', 'policies', 'release')]]), 2)
+        self.assertFalse(self.record.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()
