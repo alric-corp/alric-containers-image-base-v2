@@ -7,6 +7,7 @@ import json
 from unittest import mock
 
 import botocore.exceptions
+import botocore.endpoint
 import botocore.parsers
 
 from hosted.ecr_conformance import images
@@ -363,3 +364,259 @@ class ObservationTests(s.OfflineCase):
         run.recorders['driver'] = recorder
         run.k01()
         self.assertEqual(run.cases['K-01'].result, rc.DIVERGENTE)
+
+
+class HttpPut(s.FakeEcr):
+    """One response at the actual HTTP transport, optionally after a model effect."""
+    def __init__(self, status, body, *, effect=True, override=None):
+        super().__init__()
+        self.status, self.body, self.effect, self.override = status, body, effect, override
+        self.changed, self.target, self.events = False, None, []
+
+    def __call__(self, request, **kwargs):
+        target = request.headers['X-Amz-Target']
+        operation = (target.decode() if isinstance(target, bytes) else target).split('.')[-1]
+        params = json.loads(request.body)
+        if operation != 'PutImage' or self.changed:
+            return super().__call__(request, **kwargs)
+        self.changed = True
+        self.target = images.sha256_digest(params['imageManifest'].encode())
+        if self.effect:
+            original = super().__call__(request, **kwargs)
+            assert original.status_code == 200 and self.has(self.target)
+        else:
+            self.calls.append((operation, params))
+        self.events.append({'operation': operation, 'target': self.target, 'effect': self.has(self.target),
+                            'status': self.status, 'body': self.body})
+        response = s.aws_response(self.status, self.body)
+        if self.override is not None:
+            response.headers['x-amzn-query-error'] = self.override
+        return response
+
+
+class HttpMetadata(s.FakeEcr):
+    def __init__(self, member, value):
+        super().__init__()
+        self.member, self.value, self.changed = member, value, False
+
+    def DescribeImages(self, params):
+        status, body = super().DescribeImages(params)
+        if status == 200 and not self.changed and params.get('imageIds') == [{'imageTag': 'stable'}]:
+            self.changed = True
+            body['imageDetails'][0][self.member] = self.value
+        return status, body
+
+
+class HttpIntegrityTests(s.OfflineCase):
+    """F01-R1/F03: Endpoint._send and SDK parsing stay real; only HTTP is synthetic."""
+    http_boundary = True
+
+    def assert_uncertain(self, ecr, report, code, *, fault=None):
+        self.assertEqual(code, rc.EXIT_CLEANUP)
+        if fault is None:
+            self.assertIsNone(report['fault'])
+        else:
+            self.assertIsNotNone(report['fault'])
+            self.assertIn(fault, report['fault'])
+        attempt = report['write_attempts'][-1]
+        self.assertEqual(attempt['result'], 'UNCONFIRMED')
+        self.assertEqual(attempt['sends'], 1)
+        self.assertIn(attempt['digest'], [r['digest'] for r in report['cleanup']['residues']])
+        self.assertNotIn(attempt['digest'], report['owned'])
+        self.assertNotIn(attempt['digest'], report['cleanup']['deleted'])
+        self.assertFalse(report['cleanup']['complete'])
+        self.assertEqual(result(report, 'K-08'), rc.NAO_EXECUTADO)
+        self.assertEqual(sum(op == 'PutImage' for op, _ in ecr.calls), 1)
+        self.assertFalse(any(op == 'BatchDeleteImage' for op, _ in ecr.calls))
+
+    def test_applied_4xx_without_a_functional_envelope_stops_writes_and_keeps_target(self):
+        for status, body in ((400, b'{}'), (400, b'{"message":"proxy error"}'), (404, b'{}'),
+                             (400, b'<html>proxy</html>'), (500, b'{}')):
+            with self.subTest(status=status, body=body):
+                ecr = HttpPut(status, body)
+                code, report, _ = self.run_main(ecr)
+                self.assert_uncertain(ecr, report, code)
+                self.assertTrue(ecr.has(ecr.target))
+                self.assertEqual(ecr.events, [{'operation': 'PutImage', 'target': ecr.target,
+                                               'effect': True, 'status': status, 'body': body}])
+                self.assertEqual(report['write_attempts'][0]['digest'], ecr.target)
+
+    def test_unknown_numeric_and_empty_error_codes_are_not_functional_refusals(self):
+        for code in ('400', '', '#', 'FutureUnknownException', 'RequestTimeoutException', 'InternalFailure'):
+            with self.subTest(code=code):
+                ecr = HttpPut(400, json.dumps({'__type': code, 'message': 'synthetic'}).encode())
+                exit_code, report, _ = self.run_main(ecr)
+                self.assert_uncertain(ecr, report, exit_code)
+                self.assertTrue(ecr.has(ecr.target))
+
+    def test_functional_negative_controls_have_no_artificial_residue(self):
+        for status, error in ((400, 'InvalidParameterException'), (400, 'ThrottlingException'),
+                               (403, 'AccessDeniedException'),
+                               (400, 'com.amazonaws.ecr#InvalidParameterException:suffix')):
+            with self.subTest(status=status, error=error):
+                ecr = HttpPut(status, json.dumps({'__type': error, 'message': 'synthetic'}).encode(), effect=False)
+                code, report, _ = self.run_main(ecr)
+                self.assertEqual(code, rc.EXIT_INCONCLUSIVE)
+                self.assertIsNone(report['fault'])
+                self.assertFalse(ecr.has(ecr.target))
+                self.assertTrue(report['cleanup']['complete'])
+                self.assertEqual(report['cleanup']['residues'], [])
+                self.assertEqual(report['write_attempts'][0]['result'], 'REFUSED')
+                self.assertEqual(report['write_attempts'][0]['sends'], 1)
+                self.assertEqual(report['write_attempts'][0]['wire_error_code'], error.split(':')[0].split('#')[-1])
+
+    def test_error_header_override_cannot_supply_missing_functional_proof(self):
+        ecr = HttpPut(400, b'{"__type":"FutureUnknownException"}',
+                      override='InvalidParameterException;Sender')
+        code, report, _ = self.run_main(ecr)
+        self.assert_uncertain(ecr, report, code)
+        self.assertEqual(report['write_attempts'][0]['code'], 'InvalidParameterException')
+        self.assertEqual(report['write_attempts'][0]['wire_error_code'], 'FutureUnknownException')
+
+    def test_valid_complete_control_keeps_native_endpoint_and_cleans(self):
+        endpoint_send = botocore.endpoint.Endpoint._send
+        self.assertEqual(endpoint_send.__module__, 'botocore.endpoint')
+        ecr = s.FakeEcr()
+        code, report, _ = self.run_main(ecr)
+        self.assertIs(botocore.endpoint.Endpoint._send, endpoint_send)
+        self.assertEqual(code, rc.EXIT_OK)
+        self.assertIsNone(report['fault'])
+        self.assertTrue(report['cleanup']['complete'])
+        self.assertEqual(ecr.images, {})
+        self.assertEqual(result(report, 'K-15'), rc.NAO_EXECUTADO)
+        self.assertEqual(result(report, 'K-16'), rc.NAO_EXECUTADO)
+
+    def test_native_parser_control_really_fails_on_bad_remote_map_and_timestamp(self):
+        for member, value, expected in (
+                ('imageScanFindingsSummary', {'findingSeverityCounts': 1}, AttributeError),
+                ('imagePushedAt', 'not-a-timestamp', ValueError)):
+            with self.subTest(member=member):
+                body = json.dumps({'imageDetails': [{member: value}]}).encode()
+                class Server:
+                    service = 'ecr'
+                    calls = 0
+                    def __call__(self, request, **kwargs):
+                        self.calls += 1
+                        return s.aws_response(200, body)
+                server = Server()
+                client = self.session(server).client('ecr', config=rc.client_config(s.REGION))
+                self.addCleanup(client.close)
+                with self.assertRaises(expected):
+                    client.describe_images(registryId=s.ACCOUNT, repositoryName=s.REPOSITORY,
+                                           imageIds=[{'imageTag': 'stable'}])
+                self.assertEqual(server.calls, 1)
+
+    def test_remote_map_and_timestamp_are_inconclusive_reads_not_program_faults(self):
+        for member, value in (('imageScanFindingsSummary', {'findingSeverityCounts': 1}),
+                              ('imageScanFindingsSummary', {'findingSeverityCounts': {'HIGH': '1'}}),
+                              ('imagePushedAt', 'not-a-timestamp'), ('imagePushedAt', []),
+                              ('imagePushedAt', '9999999999999999999999'), ('imagePushedAt', True)):
+            with self.subTest(member=member, value=value):
+                ecr = HttpMetadata(member, value)
+                code, report, _ = self.run_main(ecr)
+                self.assertTrue(ecr.changed)
+                self.assertEqual(code, rc.EXIT_INCONCLUSIVE)
+                self.assertIsNone(report['fault'])
+                self.assertEqual(result(report, 'K-06'), rc.INCONCLUSIVO)
+                self.assertTrue(report['cleanup']['complete'])
+                self.assertEqual(report['cleanup']['residues'], [])
+                self.assertEqual(ecr.images, {})
+
+    def test_valid_map_and_timestamp_forms_reach_the_native_converter_once(self):
+        original = botocore.parsers.BaseJSONParser._handle_timestamp
+        for value in (1793880000, 1793880000.5, '1793880000', '2026-11-05T12:00:00Z',
+                      'Thu, 05 Nov 2026 12:00:00 GMT'):
+            with self.subTest(value=value):
+                calls = []
+                def convert(parser, shape, data):
+                    calls.append(data)
+                    return original(parser, shape, data)
+                ecr = HttpMetadata('imagePushedAt', value)
+                with mock.patch.object(botocore.parsers.BaseJSONParser, '_handle_timestamp', convert):
+                    code, report, _ = self.run_main(ecr)
+                self.assertEqual(calls, [value])
+                self.assertEqual(code, rc.EXIT_OK)
+                self.assertIsNone(report['fault'])
+                self.assertTrue(report['cleanup']['complete'])
+        code, report, _ = self.run_main(HttpMetadata('imageScanFindingsSummary', {'findingSeverityCounts': {'HIGH': 1}}))
+        self.assertEqual(code, rc.EXIT_OK)
+        self.assertTrue(report['cleanup']['complete'])
+
+    def test_program_exception_before_response_bytes_preserves_fault_and_uncertainty(self):
+        for error in (KeyError('program control'), botocore.parsers.ResponseParserError('program control')):
+            with self.subTest(error=type(error).__name__):
+                class Program(s.FakeEcr):
+                    def __call__(self, request, **kwargs):
+                        target = request.headers['X-Amz-Target']
+                        operation = (target.decode() if isinstance(target, bytes) else target).split('.')[-1]
+                        if operation == 'PutImage':
+                            self.calls.append((operation, json.loads(request.body)))
+                            raise error
+                        return super().__call__(request, **kwargs)
+                ecr = Program()
+                code, report, _ = self.run_main(ecr)
+                self.assert_uncertain(ecr, report, code, fault=type(error).__name__)
+                self.assertEqual(ecr.images, {})  # possible effect, not an invented observed effect
+
+    def test_validator_defect_after_real_valid_bytes_preserves_fault_and_effect(self):
+        original = rc.wire_problem
+        for error in (KeyError('validator control'), botocore.parsers.ResponseParserError('validator control')):
+            with self.subTest(error=type(error).__name__):
+                inputs = []
+                def broken(body, shape):
+                    if shape is not None and shape.name == 'PutImageResponse':
+                        inputs.append(body)
+                        raise error
+                    return original(body, shape)
+                ecr = s.FakeEcr()
+                with mock.patch.object(rc, 'wire_problem', broken):
+                    code, report, _ = self.run_main(ecr)
+                self.assert_uncertain(ecr, report, code, fault=type(error).__name__)
+                self.assertEqual(len(inputs), 1)
+                self.assertEqual(json.loads(inputs[0])['image']['imageId']['imageDigest'], A.children[0].digest)
+                self.assertTrue(ecr.has(A.children[0].digest))
+
+    def test_converter_defect_after_valid_bytes_is_not_replayed_or_lost_by_driver(self):
+        original = botocore.parsers.BaseJSONParser._handle_structure
+        for target in ('raw', 'driver'):
+            with self.subTest(target=target):
+                calls = []
+                def broken(parser, shape, value):
+                    if shape.name == 'PutImageResponse' and (target == 'raw' or
+                            value['image']['imageId'].get('imageTag') == 'stable'):
+                        calls.append(value)
+                        raise botocore.parsers.ResponseParserError('converter control')
+                    return original(parser, shape, value)
+                ecr = s.FakeEcr()
+                with mock.patch.object(botocore.parsers.BaseJSONParser, '_handle_structure', broken):
+                    code, report, _ = self.run_main(ecr)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(code, rc.EXIT_CLEANUP)
+                self.assertIsNotNone(report['fault'])
+                self.assertIn('ResponseParserError', report['fault'])
+                self.assertFalse(report['cleanup']['complete'])
+                self.assertTrue(ecr.has(A.children[0].digest if target == 'raw' else A.digest))
+
+    def test_program_exception_before_sdk_is_fault_without_a_write_attempt(self):
+        original = rc.Run._raw
+        def broken(run, method, **params):
+            if method == 'put_image':
+                raise botocore.parsers.ResponseParserError('before SDK control')
+            return original(run, method, **params)
+        ecr = s.FakeEcr()
+        with mock.patch.object(rc.Run, '_raw', broken):
+            code, report, _ = self.run_main(ecr)
+        self.assertEqual(code, rc.EXIT_FAULT)
+        self.assertIn('ResponseParserError', report['fault'])
+        self.assertEqual(report['write_attempts'], [])
+        self.assertEqual(report['cleanup']['residues'], [])
+        self.assertFalse(any(op == 'PutImage' for op, _ in ecr.calls))
+
+    def test_transport_loss_before_and_after_effect_is_still_uncertain(self):
+        for kind in ('lost-before', 'lost-after'):
+            with self.subTest(kind=kind):
+                ecr = s.FakeEcr()
+                ecr.faults.append(('PutImage', lambda params: True, kind))
+                code, report, _ = self.run_main(ecr)
+                self.assert_uncertain(ecr, report, code)
+                self.assertEqual(ecr.has(A.children[0].digest), kind == 'lost-after')

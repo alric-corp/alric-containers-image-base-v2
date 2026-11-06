@@ -3,6 +3,8 @@
 * :class:`OfflineCase` empties ``os.environ`` during a test, points the AWS files at a path that does not
   exist, forbids the credential chain and bans the network at two levels, botocore's ``Endpoint._send``
   and the socket connect calls; every attempt is recorded and fails the test.
+  With ``http_boundary=True``, Endpoint._send stays native and each client uses
+  a synthetic HTTP session.send; socket and credential-chain guards remain.
 * :class:`FakeEcr` answers the ECR JSON API from ``before-send``, so each answer goes through botocore's
   serialisation, parsing, retry handler and the CO-08 driver's markers, as a real answer would (CL-13
   PB-05). Its defaults follow the readings CL-13 assumes; switches give the other readings and the faults.
@@ -108,6 +110,8 @@ class NetworkAttempt(AssertionError):
 class OfflineCase(unittest.TestCase):
     """No environment, no credential chain, no network."""
 
+    http_boundary = False  # True keeps Endpoint._send; clients must replace HTTP session.send.
+
     def setUp(self):
         self.network_attempts = []
         self.missing = os.path.join(tempfile.gettempdir(), f'ki10-missing-{uuid.uuid4().hex}')
@@ -120,12 +124,14 @@ class OfflineCase(unittest.TestCase):
         def no_chain(*args, **kwargs):
             raise AssertionError('the credential chain was consulted')
 
-        for patcher in (mock.patch.dict(os.environ, {}, clear=True),
-                        mock.patch.object(botocore.endpoint.Endpoint, '_send', banned),
+        patchers = [mock.patch.dict(os.environ, {}, clear=True),
                         mock.patch.object(socket.socket, 'connect', banned),
                         mock.patch.object(socket.socket, 'connect_ex', banned),
                         mock.patch.object(socket, 'create_connection', banned),
-                        mock.patch.object(botocore.credentials, 'create_credential_resolver', no_chain)):
+                        mock.patch.object(botocore.credentials, 'create_credential_resolver', no_chain)]
+        if not self.http_boundary:
+            patchers.append(mock.patch.object(botocore.endpoint.Endpoint, '_send', banned))
+        for patcher in patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
         self.addCleanup(lambda: self.assertEqual(self.network_attempts, [], 'a test tried to reach the network'))
@@ -139,10 +145,20 @@ class OfflineCase(unittest.TestCase):
     def session(self, *responders) -> boto3.session.Session:
         """A session of synthetic credentials whose clients are answered by ``responders`` (before-send)."""
         core = self.core()
-        for responder in responders:
-            core.register(f'before-send.{responder.service}', responder)
-        return boto3.session.Session(botocore_session=core, aws_access_key_id=ACCESS_KEY,
-                                     aws_secret_access_key=SECRET_KEY, region_name=REGION)
+        if not self.http_boundary:
+            for responder in responders:
+                core.register(f'before-send.{responder.service}', responder)
+        session = boto3.session.Session(botocore_session=core, aws_access_key_id=ACCESS_KEY,
+                                        aws_secret_access_key=SECRET_KEY, region_name=REGION)
+        if self.http_boundary:
+            by_service = {responder.service: responder for responder in responders}
+            create_client = session.client
+            def client(service, *args, **kwargs):
+                result = create_client(service, *args, **kwargs)
+                result._endpoint.http_session.send = by_service[service]
+                return result
+            session.client = client
+        return session
 
     def out_dir(self) -> str:
         base = tempfile.mkdtemp(prefix='ki10-report-')

@@ -69,6 +69,7 @@ import argparse
 import calendar
 import dataclasses
 import datetime
+import email.utils
 import hashlib
 import json
 import math
@@ -622,7 +623,8 @@ class Recorder:
             raise TransportDefect('ECR response event without status and bytes')
         body, status = response_dict['body'], response_dict['status_code']
         current.update(response_received=True, status=status, wire_sha256=sha256_hex(body), wire_length=len(body))
-        problem = wire_problem(body, operation_model.output_shape if status < 300 else None)
+        problem, error_code = wire_problem(body, operation_model.output_shape if status < 300 else None)
+        current['wire_error_code'] = error_code
         if problem is not None:
             current['wire_validation'] = problem
             raise UnusableResponse(problem)
@@ -642,6 +644,13 @@ class Recorder:
         current['outcome'] = 'ERROR' if error is not None or (isinstance(current['status'], int)
                                                               and current['status'] >= 300) else 'OK'
         current['code'] = error.get('Code') if error else None
+        # A numeric SDK fallback, an unknown name or a header override is not
+        # proof of a functional refusal. Bind the parsed code to the received
+        # JSON envelope; Stubber/after-call data alone supplies no such proof.
+        current['functional_put_refusal'] = (
+            current['operation'] == 'PutImage' and current.get('wire_validation') == 'VALID'
+            and current.get('wire_error_code') == current['code']
+            and current['code'] in PUT_REFUSAL_CODES)
         current['duration_ms'] = round((self.monotonic() - current.pop('_start')) * 1000, 1)
 
     def since(self, mark: int) -> list:
@@ -675,23 +684,24 @@ class UnusableResponse(Exception):
     """A received response failed a concrete bytes/structure check; not a program error."""
 
 
-def wire_problem(body: bytes, shape) -> Optional[str]:
-    """Bounded wire validation. The SDK converter still runs once for valid input.
+def wire_problem(body: bytes, shape) -> tuple[Optional[str], Optional[str]]:
+    """Return (problem, explicit error code); the SDK converter is never replayed.
 
     This does not validate semantic observations such as an accepted negative
     probe. Missing optional members are left to their case, except PutImage's
-    confirmation envelope, checked by put_confirmation_problem below.
+    confirmation envelope, checked by put_confirmation_problem below. VALID
+    means these bounded checks passed, not that all conversion is infallible.
     """
     try:
         text = body.decode('utf-8')
     except UnicodeDecodeError:
-        return 'response bytes are not UTF-8'
+        return 'response bytes are not UTF-8', None
     try:
         document = json.loads(text)
     except json.JSONDecodeError:
-        return 'response bytes are not a JSON object'
+        return 'response bytes are not a JSON object', None
     if type(document) is not dict:
-        return 'response JSON root is not an object'
+        return 'response JSON root is not an object', None
 
     def scalar_problem(value):
         if type(value) is float and not math.isfinite(value):
@@ -721,6 +731,15 @@ def wire_problem(body: bytes, shape) -> Optional[str]:
                 problem = shape_problem(item, expected.member)
                 if problem:
                     return problem
+        elif kind == 'map':
+            if type(value) is not dict:
+                return 'response map is not an object'
+            for key, item in value.items():
+                problem = shape_problem(key, expected.key) or shape_problem(item, expected.value)
+                if problem:
+                    return problem
+        elif kind == 'timestamp':
+            return timestamp_problem(value)
         elif kind == 'string' and type(value) is not str:
             return 'response string has another type'
         elif kind in ('integer', 'long') and type(value) is not int:
@@ -731,12 +750,61 @@ def wire_problem(body: bytes, shape) -> Optional[str]:
 
     problem = scalar_problem(document)
     if problem:
-        return problem
+        return problem, None
     if shape is None:
         if any(name in document and type(document[name]) is not str for name in ('__type', 'message', 'Message')):
-            return 'response error fields have invalid types'
+            return 'response error fields have invalid types', None
+        # Match the JSON protocol's namespace/suffix normalization, never its
+        # numeric fallback. A syntactically valid unknown code remains only an
+        # observation; PUT_REFUSAL_CODES determines usable negative receipts.
+        code = document.get('__type', '').split(':', 1)[0].rsplit('#', 1)[-1]
+        if re.fullmatch(r'[A-Za-z][A-Za-z0-9]*', code) is None:
+            return 'response error lacks an explicit functional code', None
+        return None, code
+    return shape_problem(document, shape), None
+
+
+def timestamp_problem(value) -> Optional[str]:
+    """Check the SDK's documented epoch/ISO-8601/RFC-822 forms independently.
+
+    No SDK parser/converter is called here or replayed after an exception. The
+    value is left untouched for its single native conversion. This is a wire
+    input check, not evidence about unexpected exceptions in program code.
+    """
+    if type(value) not in (int, float, str):
+        return 'response timestamp has another type'
+    try:
+        number = float(value)
+    except OverflowError:
+        return 'response timestamp is outside the supported range'
+    except ValueError:
+        number = None
+    if number is not None:
+        try:
+            datetime.datetime.fromtimestamp(number, datetime.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return 'response timestamp is outside the supported range'
         return None
-    return shape_problem(document, shape)
+    try:
+        datetime.datetime.fromisoformat(value)
+        return None
+    except ValueError:
+        pass
+    try:
+        email.utils.parsedate_to_datetime(value)
+        return None
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return 'response timestamp is not epoch, ISO-8601 or RFC-822'
+
+
+# Positive functional negatives of PutImage and common request rejection.
+# Unknown errors are not evidence that a possibly sent write had no effect.
+PUT_REFUSAL_CODES = frozenset({
+    'ImageAlreadyExistsException', 'ImageDigestDoesNotMatchException',
+    'ImageTagAlreadyExistsException', 'InvalidParameterException', 'KmsException',
+    'LayersNotFoundException', 'LimitExceededException', 'ReferencedImagesNotFoundException',
+    'RepositoryNotFoundException', 'AccessDeniedException', 'ThrottlingException', 'ValidationException',
+})
 
 
 def put_confirmation_problem(call: dict) -> Optional[str]:
@@ -797,13 +865,14 @@ def error_pair(error) -> tuple:
     return None, type(error).__name__
 
 
-# The CL-11 ResponseLost set (CL-13 §3.4, rule 2): an answer that may have been lost on the way.
+# Transport loss subset of CL-11 (CL-13 §3.4, rule 2). A ResponseParserError
+# alone proves neither malformed remote bytes nor loss; concrete bad wire data
+# is diagnosed above, and unexpected parser/program exceptions retain fault.
 RESPONSE_LOST = (
     botocore.exceptions.ConnectionError,
     botocore.exceptions.HTTPClientError,
     botocore.exceptions.IncompleteReadError,
     botocore.exceptions.FlexibleChecksumError,
-    botocore.parsers.ResponseParserError,
     urllib3.exceptions.HTTPError,
 )
 # What a step records as an answer that did not conclude: no status, 401/403, throttling, 5xx.
@@ -944,14 +1013,14 @@ class Run:
             origin = error
             while origin.__cause__ is not None:
                 origin = origin.__cause__
-            if isinstance(origin, (AttributeError, TypeError, ValueError)):
+            if isinstance(origin, (AttributeError, TypeError, ValueError, botocore.parsers.ResponseParserError)):
                 raise origin
             observed_calls = self._calls_since(mark)
             if isinstance(origin, RESPONSE_LOST) and (
                     not any(call['sends'] or call.get('response_received') for call in observed_calls)
-                    or (observed_calls and observed_calls[-1].get('wire_validation') == 'VALID')):
-                # No dispatch occurred, or the nonstreaming JSON bytes already
-                # passed the wire boundary. A lookalike exception at either point
+                    or (observed_calls and observed_calls[-1].get('response_received'))):
+                # No dispatch occurred, or the entire nonstreaming body was
+                # received. A lookalike transport exception at either point
                 # is not evidence of a lost HTTP response on this pinned path.
                 raise origin
             outcome = ('error', error)
@@ -989,13 +1058,14 @@ class Run:
             attempt = {'digest': digest, 'requested_digest': request.get('imageDigest'),
                        'tag': request.get('imageTag'), 'client': call['client'], 'at': call['at'],
                        'sends': call['sends'], 'status': status, 'code': call.get('code'),
+                       'wire_error_code': call.get('wire_error_code'),
                        'wire_validation': call.get('wire_validation'), 'result': 'NOT_SENT'}
             reason = None
             if status == 200:
                 reason = put_confirmation_problem(call)
                 attempt['result'] = 'CONFIRMED_RESPONSE' if reason is None else 'UNCONFIRMED'
-            elif type(status) is int and 300 <= status < 500 and call.get('outcome') == 'ERROR' \
-                    and call.get('code') not in ('RequestTimeoutException', 'InternalFailure'):
+            elif type(status) is int and 400 <= status < 500 and call.get('outcome') == 'ERROR' \
+                    and call.get('functional_put_refusal') is True:
                 attempt['result'] = 'REFUSED'
             elif call['sends'] or call.get('response_received') or status is not None:
                 reason = 'PutImage attempted without a usable confirmation'

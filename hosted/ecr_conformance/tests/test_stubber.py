@@ -1,6 +1,7 @@
 """Each case with the documented answers, through ``botocore.stub.Stubber``: the exact request of every
 call, the success and the documented errors, and the classification that follows."""
 import datetime
+import json
 import unittest
 
 from botocore.stub import Stubber
@@ -326,9 +327,48 @@ class K09Tests(StubberCase):
         self.assertEqual(self.result('K-09'), rc.DIVERGENTE)
 
 
+class K11Wire:
+    """Ordered HTTP bytes: K-11 needs a functional receipt, which Stubber omits.
+
+    Keep the same request/response fixtures and assertions, but exercise the
+    parser instead of inventing a wire_validation/ownership observation.
+    """
+    service = 'ecr'
+
+    def __init__(self):
+        self.pending = []
+
+    def add_response(self, method, response, expected_params):
+        self.pending.append((method, expected_params, 200, response))
+
+    def add_client_error(self, method, code, message, status, *, expected_params):
+        self.pending.append((method, expected_params, status, {'__type': code, 'message': message}))
+
+    def __call__(self, request, **kwargs):
+        assert self.pending, 'unexpected HTTP call'
+        method, expected, status, response = self.pending.pop(0)
+        target = request.headers['X-Amz-Target']
+        target = target.decode() if isinstance(target, bytes) else target
+        assert target.split('.')[-1] == ''.join(part.title() for part in method.split('_'))
+        assert json.loads(request.body) == expected, 'request differs from the frozen K-11 fixture'
+        return support.aws_response(status, json.dumps(response).encode())
+
+    def assert_no_pending_responses(self):
+        assert not self.pending, 'K-11 did not consume the expected HTTP responses'
+
+
 class K11Tests(StubberCase):
+    http_boundary = True
+
     def setUp(self):
-        super().setUp()
+        support.OfflineCase.setUp(self)
+        self.raw = self.driver = K11Wire()
+        clock = support.Clock()
+        self.run = rc.Run(support.config(), self.session(self.raw), now=clock.now,
+                          monotonic=clock.monotonic, sleep=clock.sleep, log=lambda message: None)
+        self.assertTrue(self.run.open_ecr())
+        self.addCleanup(self.run.raw.close)
+        self.addCleanup(self.run.driver_client.close)
         self.run.uploaded['A'] = True
         self.nl = IMAGES['A-nl'].top
         self.first = {'registryId': ACCOUNT, 'repositoryName': REPOSITORY, 'imageManifest': self.nl.text,
