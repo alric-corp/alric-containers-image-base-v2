@@ -139,7 +139,7 @@ As exceções que ele lista são: "a dependency for other packages in Wolfi, a d
 **O que o relatório mostra, por linha.** Para cada pacote travado cuja origem não tem `<origem>.yaml` na árvore lida, `missing_recipe` traz:
 
 - `build_time`: o `t:` do registro travado no índice verificado, em UTC; sem registro (versão fora do índice) ou com `t:` inválido, fica vazio, com o motivo em `build_time_reason`;
-- `version_rule`: `versao_mais_nova` quando nenhum outro build do mesmo nome é mais novo no índice lido, e então vale a cláusula; `versao_anterior` quando há build mais novo, e então vale a regra geral das versões antigas, que não depende da receita. O 78666 não define "latest"; a leitura pelo `t:` é da ferramenta. A data estimada é a mesma nos dois casos, porque as duas regras usam o mesmo corte;
+- `version_rule`: `versao_mais_nova` quando nenhum outro build do mesmo nome é mais novo no índice lido, e então vale a cláusula; `versao_anterior` quando há build mais novo, e então vale a regra geral das versões antigas, que não depende da receita. O 78666 não define "latest"; a leitura pelo `t:` é da ferramenta. A data estimada é a mesma nos dois casos porque o modelo **supõe** o mesmo corte para as duas regras; isso não é uma regra expressa do 78666;
 - `estimate`, **uma inferência**: a primeira remoção planejada cujo corte alcança o build;
 - `certainty`: a remoção é possível, não certa;
 - `action`: `escalar_ao_owner` ou, com sucessor demonstrado, `refazer_lock_pelo_sucessor`.
@@ -147,15 +147,15 @@ As exceções que ele lista são: "a dependency for other packages in Wolfi, a d
 **Como a data é estimada.** As remoções planejadas são a segunda quarta-feira de cada mês, a partir de 2026-07-08, a primeira depois de 2026-06-13. O corte de cada uma fica à mesma distância que a lista de 11/11 mostra entre a data da remoção, às 00:00Z, e o build mais novo dela: 182 dias e 10:09:02. Um build alcança a remoção quando `build <= corte`. O relatório dá a remoção, o corte, a remoção anterior, o corte dela e:
 
 - `days_before_cut`: quantos dias o build é mais velho que o corte da remoção estimada;
-- `days_after_previous_cut`: quantos dias ele é mais novo que o corte da remoção anterior;
+- `days_after_previous_cut`: quantos dias ele é mais novo que o corte da remoção anterior, arredondados a duas casas para apresentação; o gatilho de três dias usa os timestamps exatos (seção 10), não esse valor;
 - `status`: a data estimada contra a janela da leitura do índice (seção 6).
 
 **O que pode mudar a data.**
 
-- **Para antes:** o corte de 11/11 fica entre o build listado mais novo (13:50:58Z) e o build seguinte do índice, que não está na lista (14:15:33Z). Se o Wolfi contar seis meses de calendário, o corte de outras remoções fica no mesmo instante ou até 3 dias depois. Com `days_after_previous_cut` abaixo de 3, a remoção anterior também é possível.
+- **Para antes:** o build listado mais novo é de 13:50:58Z, e o seguinte do índice, de 14:15:33Z, não está na lista. Esse seguinte só limita o corte por cima **se não for exceção**; sua ausência não prova um limite superior garantido. A estimativa usa o build listado mais novo. Se o Wolfi contar seis meses de calendário, o corte de outras remoções fica no mesmo instante ou até 3 dias depois. O gatilho abaixo de três dias compara `build_time < previous_cut + 72 horas` em UTC, sem arredondamento (seção 10).
 - **A data em si:** os avisos 75618 e 78713 adiaram uma semana a remoção de janeiro e a de junho de 2026, depois de publicada a lista.
 - **Para depois, ou nunca:** as exceções da política não são verificáveis publicamente. Na lista de 11/11, das 556 últimas construções sem receita até 2026-05-11, por origem e arquitetura, 370 ficaram fora e 43 entraram só em parte.
-- Só a lista publicada confirma a remoção. Nos 15 avisos mensais lidos, a lista saiu de 15 a 35 dias antes da data planejada. Quando ela trouxer o APK travado, o cruzamento da seção 4.1 dá ACHADO, como para qualquer retirada.
+- A lista publicada confirma o anúncio e a data planejada, não a execução da remoção. Nos 15 avisos mensais lidos, a lista saiu de 15 a 35 dias antes da data planejada; essa observação não garante antecedência futura. Quando ela trouxer o APK travado, o cruzamento da seção 4.1 dá ACHADO, mesmo se o APK ainda estiver no índice. Estas entradas não comprovam a execução nem a data efetiva da remoção.
 
 **A regra escolhida para cada estado.** `missing_recipe` só aparece nos estados em que a origem do APK travado não tem receita na árvore lida. Nos outros, a cláusula não se aplica ou não pode ser determinada, e o estado continua com a leitura da seção 4.2.
 
@@ -164,7 +164,7 @@ As exceções que ele lista são: "a dependency for other packages in Wolfi, a d
 | `direct`, `subpackage` | não se aplica | a origem tem `<origem>.yaml` na árvore lida |
 | `not_found` | aplica; escalar | a origem não tem receita nem sucessor |
 | `successor_unproven` | aplica; escalar como `not_found` | nenhum provedor tem vínculo demonstrado com o APK travado, então o candidato não o protege |
-| `successor_by_provides` | aplica; refazer o lock, sem escalar | o APK travado pode sair, mas o sucessor demonstrado tem receita e resolve o nome num lock novo |
+| `successor_by_provides` | aplica; encaminhar o lock, sem escalar | o APK travado pode sair; o sucessor demonstrado tem receita e provê o nome. Conferir sua seleção no lock resultante |
 | `origin_unknown` | indeterminada | sem origem mapeada, não se sabe qual receita procurar |
 | `tree_truncated`, `tree_unavailable` | indeterminada | a árvore lida não prova a ausência da receita |
 | `index_unavailable` | indeterminada | sem índice verificado, não há origem nem data de build |
@@ -183,7 +183,7 @@ Um subpacote cuja origem não tem receita (ex.: `go-1.25-doc`, origem `go-1.25`)
 | As entradas não mudaram desde a coleta | Existência, posição e SHA-256 de cada corpo lido, inclusive página e avisos, e SHA-256 obrigatório de cada lock, conferidos em `verificar` antes do veredito | Um corpo e um registro trocados juntos: a coleta é a referência, e a integridade dela depende de onde fica guardada |
 | A leitura usada é a mais recente de cada fonte | `observations.resolve`: a leitura atual é a que começa depois do fim de todas as outras da mesma fonte; sem isso, a fonte fica `unordered` | O relógio da máquina da coleta: os instantes são os que ela mediu |
 | A renomeação de uma receita é comprovada | `recipes._providers`: só um `provides` com versão igual à travada, de uma única origem com receita (apk-package(5), *provides*) | Uma renomeação real em que o sucessor já está em outra versão fica inconclusiva |
-| A cláusula da receita ausente e a data estimada vêm das fontes publicadas | Referência fixa em `policy.py`, com URL, janela e SHA-256 de cada leitura do adendo; os testes conferem cada trecho contra os textos gravados e as datas planejadas dos 15 avisos mensais contra a regra da segunda quarta-feira; a data de build vem do `t:` do índice assinado | As exceções da política; um corte diferente do de 11/11 em outros meses; uma data de remoção adiada; a remoção em si, que só a lista publicada confirma. A referência não é relida: uma mudança da política depois de 2026-11-04 só entra numa fatia nova |
+| A cláusula da receita ausente e a data estimada vêm das fontes publicadas | Referência fixa em `policy.py`, com URL, janela e SHA-256 de cada leitura do adendo; os testes conferem cada trecho contra os textos gravados e as datas planejadas dos 15 avisos mensais contra a regra da segunda quarta-feira; a data de build vem do `t:` do índice assinado | As exceções da política; um corte diferente do de 11/11 em outros meses; uma data de remoção adiada; a execução e a data efetiva da remoção, que estas entradas não comprovam. A lista só confirma o anúncio e a data planejada. A referência não é relida: uma mudança da política depois de 2026-11-04 só entra numa fatia nova |
 | A coleta só grava dentro de `--saida` | `fetch.check_label` (um nome só de `[a-z0-9._-]`), criação exclusiva de `files/<rótulo>` sem seguir link, e `files` próprio da coleta; `coleta.json` e as saídas por arquivo temporário e `os.replace` | — |
 
 ## 6. Tempo e janelas
@@ -198,7 +198,7 @@ Um subpacote cuja origem não tem receita (ex.: `go-1.25-doc`, origem `go-1.25`)
 - **Fontes lidas em momentos diferentes:** o índice, a árvore e as listas vêm de instantes distintos, e uma publicação legítima do Wolfi pode cair entre duas leituras. Por exemplo, uma receita renomeada depois da leitura do índice e antes da árvore aparece como `not_found`.
 - **Confirmação antes de escalar:** um estado inconclusivo só se escala depois de se repetir numa coleta posterior. Com `--anterior`, cada inconclusivo traz `first_seen`, e `repeated: true` quando já existia na execução anterior. `repeated: true` não prova que a coleta é posterior: rodar de novo sobre a mesma coleta também o marca. Compare o `source_window` dos dois relatórios.
 - **Data de cada lista:** a data no nome da lista, quando existe, é a data planejada da remoção. O post de conclusão do Wolfi não prova o dia exato da remoção (REPORT §11.3).
-- **Data estimada da receita ausente:** o build é o instante `t:` do índice, em UTC. A remoção estimada é um dia inteiro em UTC, porque o Wolfi não publica a hora. `status` compara esse dia com a janela da leitura do índice que deu o registro: `futura` quando a leitura terminou antes do dia, `ja_passou` quando ela começou depois do fim do dia e `no_dia` no resto. Com cópia declarada do índice, a comparação usa a data declarada, e `basis` diz `data declarada`. `ja_passou` com o pacote ainda no índice quer dizer que uma exceção ou a lista o poupou naquela remoção; ele pode entrar em qualquer remoção seguinte.
+- **Data estimada da receita ausente:** o build é o instante `t:` do índice, em UTC. A remoção estimada é um dia inteiro em UTC, porque o Wolfi não publica a hora. `status` compara esse dia com a janela da leitura do índice que deu o registro: `futura` quando a leitura terminou antes do dia, `ja_passou` quando ela começou depois do fim do dia e `no_dia` no resto. Com cópia declarada do índice, a comparação usa a data declarada, e `basis` diz `data declarada`. `ja_passou` significa apenas leitura posterior ao dia estimado; não comprova execução, exceção ou causa da permanência do pacote no índice. A linha segue aberta, sem atribuir uma causa nem uma próxima remoção certa.
 
 ## 7. Vínculo de ambiente
 
@@ -240,11 +240,51 @@ Um subpacote cuja origem não tem receita (ex.: `go-1.25-doc`, origem `go-1.25`)
    - `not_found` e `successor_unproven`: seguir o item 5.
    - `version_absent`: confirmar numa segunda coleta.
 5. **Receita ausente (`missing_recipe`, seção 4.3):**
-   1. Confirmar numa coleta posterior: a linha precisa voltar com `repeated: true`, e o `source_window` dos dois relatórios precisa mostrar a coleta mais nova (seção 6).
+   1. Confirmar numa coleta posterior: comparar o `source_window` dos relatórios, exigindo início observado posterior ao fim observado anterior (seção 6). Conferir o mesmo nome, versão, arquitetura, `recipe_state` e `index_presence` nas duas linhas. Depois, distinguir os percursos:
+      - Com `level != ok`, exigir `repeated: true` na linha posterior. Isso cobre `not_found`, `successor_unproven` e qualquer sucessor que continue inconclusivo.
+      - Com `recipe_state = successor_by_provides` e `level = ok`, o campo `repeated` não existe e não é exigido. Conferir `ok` nas duas linhas e o mesmo vínculo não vazio em `successors`, incluindo pacote, versão, origem, `provides`, receita e `link_demonstrated`. O vínculo confirmado permite seguir o item 3. Sem janela observada posterior ou com vínculo diferente, a confirmação continua pendente.
    2. Conferir no GitHub o histórico da receita: o commit que a removeu ou moveu, e para onde. Conferir na árvore se há receita de outro fluxo (as candidatas `<origem>-<N>.yaml` ajudam, sem valer como prova).
-   3. Com `action = refazer_lock_pelo_sucessor`: anotar e refazer o lock no próximo build; sem escalar.
-   4. Com `action = escalar_ao_owner`: escalar logo depois da confirmação, sem esperar a data estimada, porque a lista pode sair só 15 dias antes da remoção. Escalar no mesmo dia, sem esperar a confirmação, quando `status` for `no_dia` ou `ja_passou`, quando a remoção estimada estiver a 35 dias ou menos da leitura do índice, ou quando `days_after_previous_cut` estiver abaixo de 3.
+   3. Com `action = refazer_lock_pelo_sucessor`: anotar e encaminhar a conferência do lock no próximo build autorizado; sem escalar. O `provides` demonstra a possibilidade de resolver o nome, não a seleção num lock novo. Só concluir a substituição depois de ler o lock resultante e conferir que ele selecionou o sucessor demonstrado. Este procedimento não autoriza build nem troca de fluxo.
+   4. Com `action = escalar_ao_owner`: escalar logo depois da confirmação, sem esperar a data estimada, porque a lista pode sair só 15 dias antes da remoção. Escalar no mesmo dia, sem esperar a confirmação, quando `status` for `no_dia` ou `ja_passou`, quando a remoção estimada estiver a 35 dias ou menos da leitura do índice, ou quando **`build_time < previous_cut + 72 horas`**, pelos timestamps exatos em UTC. `days_after_previous_cut` é apresentação arredondada: `3.0` pode esconder uma margem menor. A comparação é estrita: exatamente três dias e um segundo acima não disparam este gatilho específico; os demais gatilhos continuam aplicáveis. Sem build ou corte anterior, esse gatilho não é avaliável e não demonstra ausência de risco.
    5. O escalonamento leva: imagem, variante e build de cada lock afetado; o APK travado e a arquitetura; `build_time`; a remoção estimada, com o corte e as margens; o commit da receita; e a frase de que a data é estimativa e a remoção é possível, não certa.
    6. **O owner decide**, antes da lista da remoção estimada: trocar o fluxo da imagem para um que tem receita no `wolfi-dev/os`, ou espelhar os APKs travados. Sem decisão, a lista que trouxer o APK dá ACHADO, tratado como no item 3 desta seção.
    7. A cada aviso novo, conferir a lista: se ela trouxer o APK, é ACHADO (item 3 desta seção); se a data estimada passar e o APK continuar no índice, `status` fica `ja_passou`, e a linha segue aberta para as remoções seguintes.
 6. **Guardar:** a coleta e o relatório, que trazem os SHA-256 e as datas, vão para a próxima execução.
+
+Os exemplos abaixo executam apenas as comparações dos itens 5.1 e 5.4 sobre relatórios já gravados. Não fazem coleta nem refazem locks. No primeiro, `earlier_row` e `later_row` são as linhas correspondentes em `mapping.rows`. O retorno confirma somente as observações descritas no item 5.1; não comprova seleção num novo lock. No segundo, `None` indica timestamps insuficientes para esse gatilho, e não um veredito. A margem arredondada permanece no relatório, sem mudar cálculo, limiar ou schema.
+
+```python
+# KI17-1B: local checks on saved reports.
+from datetime import datetime, timedelta, timezone
+
+
+def utc(value):
+    instant = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if instant.tzinfo is None:
+        raise ValueError('timestamp must include a timezone')
+    return instant.astimezone(timezone.utc)
+
+
+def confirmed_missing_recipe(earlier, later, earlier_row, later_row):
+    end = earlier['source_window']['observed_end']
+    start = later['source_window']['observed_start']
+    if not end or not start or utc(start) <= utc(end):
+        return False
+    identity = ('name', 'version', 'architecture', 'recipe_state', 'index_presence')
+    if any(earlier_row[k] != later_row[k] for k in identity):
+        return False
+    if later_row['level'] != 'ok':
+        return later_row.get('repeated') is True
+    return (later_row['recipe_state'] == 'successor_by_provides'
+            and earlier_row['level'] == 'ok'
+            and bool(later_row['successors'])
+            and earlier_row['successors'] == later_row['successors'])
+
+
+def margin_below_three_days(missing_recipe):
+    built = missing_recipe.get('build_time')
+    previous_cut = (missing_recipe.get('estimate') or {}).get('previous_cut')
+    if built is None or previous_cut is None:
+        return None
+    return utc(built) < utc(previous_cut) + timedelta(days=3)
+```

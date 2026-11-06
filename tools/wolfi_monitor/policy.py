@@ -128,11 +128,12 @@ METHOD = {
                 'corte: só a lista de 11/11 (SHA-256 24ee75e6…); o 78666 não dá idade própria para a versão mais nova, '
                 'e o FAQ diz "6 months after initial publication"'],
     'can_move_earlier': [
-        'o corte de 11/11 fica entre o build listado mais novo (13:50:58Z) e o build seguinte (14:15:33Z), que não '
-        'está na lista; a estimativa usa o mais cedo dos dois',
+        'o build listado mais novo é de 13:50:58Z, e o seguinte, de 14:15:33Z, não está na lista; só se esse '
+        'seguinte não for exceção ele limita o corte por cima. Sua ausência não garante esse limite; a '
+        'estimativa usa o build listado mais novo',
         'se o Wolfi contar seis meses de calendário, e não uma distância fixa, o corte de outras remoções fica no '
-        'mesmo instante ou até 3 dias depois: um build com dias_depois_do_corte_anterior abaixo de 3 pode entrar '
-        'na remoção anterior à estimada',
+        'mesmo instante ou até 3 dias depois: comparar build_time < previous_cut + 72 horas, sem usar a margem '
+        'arredondada, identifica o gatilho abaixo de três dias para a remoção anterior à estimada',
     ],
     'date_can_move': [
         'a data planejada já mudou depois da lista publicada: 75618 adiou janeiro de 2026 para o dia 21 e 78713 '
@@ -146,8 +147,10 @@ METHOD = {
     ],
     'not_covered': [
         'a regra de 12 meses, anterior a 2026-06-13: nenhuma remoção antes de 2026-07-08 é estimada',
-        'a data real da remoção, que só a lista publicada confirma; nos 15 avisos mensais lidos, a lista saiu de '
-        '15 a 35 dias antes da data planejada',
+        'a execução e a data efetiva da remoção: a lista confirma o anúncio e a data planejada, não a execução; '
+        'nos 15 avisos mensais lidos, a lista saiu de 15 a 35 dias antes da data planejada',
+        'ja_passou significa apenas leitura posterior ao dia estimado; não comprova execução, exceção ou '
+        'causa da permanência do pacote no índice',
     ],
 }
 
@@ -157,8 +160,8 @@ RULE_BY_STATE = {
     'direct': (NOT_APPLICABLE, 'a origem tem <origem>.yaml na árvore lida'),
     'subpackage': (NOT_APPLICABLE, 'a origem o: tem <origem>.yaml na árvore lida'),
     'successor_by_provides': (APPLIES, 'a origem do APK travado não tem receita, e o APK travado pode sair; o '
-                                       'sucessor demonstrado tem receita, então refazer o lock resolve o nome. '
-                                       'Sem escalar'),
+                                       'sucessor demonstrado tem receita e provê o nome; conferir no lock '
+                                       'resultante se ele foi selecionado. Sem escalar'),
     'successor_unproven': (APPLIES, 'a origem não tem receita, e nenhum provedor tem vínculo demonstrado: o '
                                     'candidato não protege o APK travado. Escalar como not_found'),
     'not_found': (APPLIES, 'a origem não tem receita, nem sucessor. Escalar'),
@@ -306,8 +309,11 @@ def reference():
             'faq': FAQ, 'build_time': BUILD_TIME, 'observed_cut': OBSERVED_CUT, 'method': METHOD,
             'version_rule': {'reading': 'mais nova = nenhum outro registro do mesmo nome com t: maior no índice '
                                         'lido; o 78666 não define "latest". A data estimada não depende dessa '
-                                        'leitura: as duas regras usam o mesmo corte',
+                                        'leitura: o modelo supõe o mesmo corte para as duas regras; isso não é '
+                                        'uma regra expressa do 78666',
                              'texts': {str(k): v for k, v in VERSION_RULE_TEXT.items()}},
             'by_state': {state: {'rule': rule, 'why': why} for state, (rule, why) in sorted(RULE_BY_STATE.items())},
             'actions': {ACTION_ESCALATE: 'escalar ao owner depois de confirmar numa coleta posterior (RUNBOOK §10)',
-                        ACTION_RELOCK: 'refazer o lock pelo sucessor demonstrado; sem escalar'}}
+                        ACTION_RELOCK: 'depois de confirmar o vínculo numa coleta posterior, encaminhar o lock '
+                                       'pelo sucessor e conferir sua seleção no lock resultante; sem escalar '
+                                       '(RUNBOOK §10)'}}

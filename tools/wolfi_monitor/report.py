@@ -66,7 +66,9 @@ NOT_COVERED = [
     'repeated: true diz que o estado já estava no relatório anterior, não que a coleta é posterior '
     '(ver source_window dos dois relatórios)',
     'remoção pela cláusula da receita ausente (78666): a data é estimativa a partir de uma única lista, e as '
-    'exceções da política não são verificáveis publicamente; só a lista publicada confirma a remoção',
+    'exceções da política não são verificáveis publicamente; a lista confirma o anúncio e a data planejada, '
+    'não a execução; ja_passou significa apenas leitura posterior ao dia estimado; não comprova execução, '
+    'exceção ou causa da permanência do pacote no índice',
 ]
 
 
@@ -643,7 +645,9 @@ def _missing_recipe_markdown(mapping):
              '- A remoção é possível, não certa: as exceções da política (dependência de outro pacote do Wolfi, uso '
              'em imagens da Chainguard, pull de cliente nos últimos 90 dias) não são verificáveis publicamente.',
              f'- **A data é estimativa (inferência):** {method["estimate"]}; distância {method["offset"]}. O corte foi '
-             f'observado numa única lista, a de 11/11. Só a lista publicada confirma a remoção.',
+             f'observado numa única lista, a de 11/11. A lista confirma o anúncio e a data planejada, não a execução.',
+             '- Usar o mesmo corte para as duas regras é hipótese do modelo. O build seguinte ausente da lista só '
+             'limita o corte por cima se não for exceção; sua ausência não garante esse limite.',
              '- Regra por estado: ' + '; '.join(f'`{s}` {v["rule"]}' for s, v in rule['by_state'].items()), '']
     if not rows:
         return lines + ['Nenhum pacote travado nesta situação.']
@@ -657,10 +661,12 @@ def _missing_recipe_markdown(mapping):
                      f'{block["build_time"] or block["build_time_reason"]} | {block["version_rule"] or "—"} | '
                      f'{est.get("removal") or "—"} | {"—" if after is None else after} | '
                      f'{est.get("status") or "—"} | {block["action"]} |')
-    return lines + ['', '"Dias depois do corte anterior" é quanto o build é mais novo que o corte estimado da remoção '
-                        'anterior: abaixo de 3, essa remoção anterior também é possível (contagem por meses de '
-                        'calendário). "Na leitura do índice" compara a data estimada com a janela da leitura do '
-                        'índice: futura, no_dia ou ja_passou.']
+    return lines + ['', '"Dias depois do corte anterior" é uma apresentação arredondada a duas casas. Para o gatilho '
+                        'abaixo de três dias, comparar os timestamps exatos: build_time < previous_cut + 72 horas '
+                        '(RUNBOOK §10); o valor exibido 3.0 pode ocultar uma margem menor. É uma hipótese por meses '
+                        'de calendário, sem comprovar remoção. "Na leitura do índice" compara o dia estimado com a '
+                        'janela do índice: futura, no_dia ou ja_passou. ja_passou significa apenas leitura posterior '
+                        'ao dia estimado; não comprova execução, exceção ou causa da permanência.']
 
 
 def render_markdown(report):
