@@ -54,7 +54,7 @@ CLOCK_READS = frozenset({'now', 'utcnow', 'today'})
 CLOCK_READERS = frozenset({'distroless_factory.drivers.clock'})
 # Top-level modules outside any capability; only these may touch the process.
 # ``composition`` is the composition root (CL-09); only ``cli`` imports it.
-ENTRYPOINTS = frozenset({'__init__', '__main__', 'cli', 'composition'})
+ENTRYPOINTS = frozenset({'__init__', '__main__', '_build_info', 'cli', 'composition'})
 FORBIDDEN_BUILTINS = frozenset({
     'open', 'print', 'input', 'exec', 'eval', 'compile', '__import__', 'breakpoint',
 })
