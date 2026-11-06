@@ -620,3 +620,139 @@ class HttpIntegrityTests(s.OfflineCase):
                 code, report, _ = self.run_main(ecr)
                 self.assert_uncertain(ecr, report, code)
                 self.assertEqual(ecr.has(A.children[0].digest), kind == 'lost-after')
+
+
+class ResidualIntegrityTests(s.OfflineCase):
+    """F01-R2/F03-R1: contractual negatives and the pinned timestamp parser."""
+    http_boundary = True
+    REJECTED_TIMESTAMPS = (
+        '2026-11-05X12:00:00Z', '2026-W45-4T12:00:00Z', '2026-11-05T12:00:00+00:00:01',
+        '2026-11-05Q12:00:00Z', '2026-11-05\u260312:00:00Z', '2026-11-05T12:00:00+00:00:00.5',
+    )
+    VALID_TIMESTAMPS = (
+        '2026-11-05T12:00:00Z', '2026-11-05 12:00:00Z', '2026-11-05t12:00:00z',
+        '2026-11-05T12:00:00.123456+03:30', '2026-11-05T12:00:00-0300',
+        '2026-11-05T12Z', '2026-11-05T12',
+        '20261105T120000Z', '2026-11-05T120000Z', '2026-11-05\t12:00:00Z',
+        'Thu, 05 Nov 2026 12:00:00 GMT', '05 Nov 2026 12:00:00 +0000',
+        'Thu, 05 Nov 26 12:00:00 GMT', 'Thu, 05 Nov 2026 12:00:00 EST',
+        1793880000, 1793880000.5, '1793880000',
+    )
+
+    def assert_functional_negative(self, status, error):
+        body = json.dumps({'__type': error, 'message': 'synthetic functional refusal'}).encode()
+        ecr = HttpPut(status, body, effect=False)
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual(code, rc.EXIT_INCONCLUSIVE)
+        self.assertIsNone(report['fault'])
+        self.assertTrue(report['cleanup']['complete'])
+        self.assertEqual(report['cleanup']['residues'], [])
+        self.assertEqual(ecr.images, {})
+        self.assertEqual(ecr.events[0]['effect'], False)
+        self.assertEqual(ecr.events[0]['body'], body)
+        attempt = report['write_attempts'][0]
+        self.assertEqual(attempt['result'], 'REFUSED')
+        self.assertEqual(attempt['sends'], 1)
+        self.assertEqual(attempt['status'], status)
+        self.assertEqual(attempt['wire_error_code'], error.split(':')[0].rsplit('#', 1)[-1])
+        self.assertNotIn(ecr.target, report['owned'])
+        self.assertNotIn(ecr.target, report['cleanup']['deleted'])
+
+    def test_all_six_named_auth_negatives_preserve_refusal_without_artificial_residue(self):
+        # Independent oracle from CL-13 §5.6; deliberately not imported from the runtime set.
+        codes = ('AccessDeniedException', 'ExpiredTokenException', 'UnrecognizedClientException',
+                 'IncompleteSignature', 'OptInRequired', 'NotAuthorized')
+        for status in (401, 403):
+            for error in codes:
+                with self.subTest(status=status, error=error):
+                    self.assert_functional_negative(status, error)
+        self.assert_functional_negative(403, 'com.amazonaws.ecr#ExpiredTokenException:suffix')
+
+    def test_named_request_negatives_include_both_validation_spellings(self):
+        for error in ('InvalidParameterException', 'ValidationException', 'ValidationError',
+                      'ThrottlingException', 'LimitExceededException', 'KmsException', 'RepositoryNotFoundException'):
+            with self.subTest(error=error):
+                self.assert_functional_negative(400, error)
+
+    def test_status_alone_unknown_codes_and_wrong_pairs_do_not_prove_a_refusal(self):
+        cases = [(401, b'{}'), (403, b'{"message":"proxy error"}')]
+        for status, error in ((401, 'FutureUnknownException'), (403, 'FutureUnknownException'),
+                              (400, 'FutureUnknownException'), (400, 'ExpiredTokenException'),
+                              (404, 'InvalidParameterException'), (403, 'ThrottlingException'),
+                              (503, 'ExpiredTokenException')):
+            cases.append((status, json.dumps({'__type': error, 'message': 'synthetic'}).encode()))
+        for status, body in cases:
+            with self.subTest(status=status, body=body):
+                ecr = HttpPut(status, body)
+                code, report, _ = self.run_main(ecr)
+                self.assertEqual(code, rc.EXIT_CLEANUP)
+                self.assertIsNone(report['fault'])
+                self.assertFalse(report['cleanup']['complete'])
+                self.assertTrue(ecr.has(ecr.target))
+                self.assertEqual(len(report['write_attempts']), 1)
+                self.assertEqual(report['write_attempts'][0]['result'], 'UNCONFIRMED')
+                self.assertEqual(report['write_attempts'][0]['sends'], 1)
+                self.assertNotIn(ecr.target, report['owned'])
+                self.assertNotIn(ecr.target, report['cleanup']['deleted'])
+
+    def test_received_native_rejected_timestamps_are_inconclusive_reads_with_real_cleanup(self):
+        for value in self.REJECTED_TIMESTAMPS:
+            with self.subTest(value=value):
+                ecr = HttpMetadata('imagePushedAt', value)
+                code, report, _ = self.run_main(ecr)
+                self.assertEqual(code, rc.EXIT_INCONCLUSIVE)
+                self.assertIsNone(report['fault'])
+                self.assertEqual(result(report, 'K-06'), rc.INCONCLUSIVO)
+                self.assertTrue(report['cleanup']['complete'])
+                self.assertEqual(report['cleanup']['residues'], [])
+                self.assertEqual(ecr.images, {})
+
+    def test_supported_timestamps_keep_one_native_conversion_and_complete_control(self):
+        original = botocore.parsers.BaseJSONParser._handle_timestamp
+        for value in self.VALID_TIMESTAMPS:
+            with self.subTest(value=value):
+                conversions = []
+                def convert(parser, shape, data):
+                    conversions.append(data)
+                    return original(parser, shape, data)
+                ecr = HttpMetadata('imagePushedAt', value)
+                with mock.patch.object(botocore.parsers.BaseJSONParser, '_handle_timestamp', convert):
+                    code, report, _ = self.run_main(ecr)
+                self.assertEqual(code, rc.EXIT_OK)
+                self.assertEqual(conversions, [value])
+                self.assertIsNone(report['fault'])
+                self.assertTrue(report['cleanup']['complete'])
+                self.assertEqual(ecr.images, {})
+
+    def test_wire_checks_and_actual_native_parser_discriminate_remote_inputs(self):
+        shape = self.core().get_service_model('ecr').operation_model('DescribeImages').output_shape
+        for value in self.VALID_TIMESTAMPS + self.REJECTED_TIMESTAMPS:
+            with self.subTest(value=value):
+                body = json.dumps({'imageDetails': [{'imagePushedAt': value}]}).encode()
+                parser = botocore.parsers.create_parser('json')
+                response = {'status_code': 200, 'headers': {}, 'body': body}
+                if value in self.REJECTED_TIMESTAMPS:
+                    with self.assertRaises(ValueError):
+                        parser.parse(response, shape)  # exactly one native call, no injected exception
+                    self.assertIsNotNone(rc.wire_problem(body, shape)[0])
+                else:
+                    parsed = parser.parse(response, shape)
+                    self.assertIn('imagePushedAt', parsed['imageDetails'][0])
+                    self.assertIsNone(rc.wire_problem(body, shape)[0])
+
+    def test_timestamp_validator_and_converter_program_errors_keep_fault(self):
+        for stage in ('validator', 'converter'):
+            with self.subTest(stage=stage):
+                def broken(*args, **kwargs):
+                    raise ValueError('deliberate timestamp program defect')
+                patcher = mock.patch.object(rc, 'timestamp_problem', broken) if stage == 'validator' else \
+                    mock.patch.object(botocore.parsers.BaseJSONParser, '_handle_timestamp', broken)
+                ecr = HttpMetadata('imagePushedAt', '2026-11-05T12:00:00Z')
+                with patcher:
+                    code, report, _ = self.run_main(ecr)
+                self.assertEqual(code, rc.EXIT_FAULT)
+                self.assertIsNotNone(report['fault'])
+                self.assertIn('ValueError: deliberate timestamp program defect', report['fault'])
+                self.assertTrue(report['cleanup']['complete'])
+                self.assertEqual(report['cleanup']['residues'], [])
+                self.assertEqual(ecr.images, {})

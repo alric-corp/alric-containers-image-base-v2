@@ -650,7 +650,8 @@ class Recorder:
         current['functional_put_refusal'] = (
             current['operation'] == 'PutImage' and current.get('wire_validation') == 'VALID'
             and current.get('wire_error_code') == current['code']
-            and current['code'] in PUT_REFUSAL_CODES)
+            and ((current['status'] == 400 and current['code'] in PUT_REFUSAL_CODES)
+                 or (current['status'] in (401, 403) and current['code'] in AUTH_REFUSAL_CODES)))
         current['duration_ms'] = round((self.monotonic() - current.pop('_start')) * 1000, 1)
 
     def since(self, mark: int) -> list:
@@ -764,6 +765,16 @@ def wire_problem(body: bytes, shape) -> tuple[Optional[str], Optional[str]]:
     return shape_problem(document, shape), None
 
 
+# Restrict lexical forms before stdlib calendar checks. fromisoformat alone
+# accepts arbitrary separators, week dates and offsets with seconds which the
+# pinned native JSON timestamp converter does not accept. Neither check calls
+# or replays that converter. Dates/offsets still undergo range validation.
+WIRE_ISO_TIMESTAMP = re.compile(
+    r'(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})'
+    r'(?:[Tt\s][0-9]{2}(?::?[0-9]{2}(?::?[0-9]{2}(?:[.,][0-9]+)?)?)?'
+    r'(?:[Zz]|[+-][0-9]{2}(?::?[0-9]{2})?)?)?')
+
+
 def timestamp_problem(value) -> Optional[str]:
     """Check the SDK's documented epoch/ISO-8601/RFC-822 forms independently.
 
@@ -785,25 +796,36 @@ def timestamp_problem(value) -> Optional[str]:
         except (OverflowError, OSError, ValueError):
             return 'response timestamp is outside the supported range'
         return None
-    try:
-        datetime.datetime.fromisoformat(value)
-        return None
-    except ValueError:
-        pass
+    if WIRE_ISO_TIMESTAMP.fullmatch(value):
+        try:
+            datetime.datetime.fromisoformat(value.replace('z', 'Z'))
+            return None
+        except ValueError:
+            return 'response ISO timestamp has invalid date/time fields'
+    # Preserve the existing RFC check, including named zones and short years;
+    # the incompatible ISO constructions above are not RFC dates either.
     try:
         email.utils.parsedate_to_datetime(value)
         return None
     except (TypeError, ValueError, IndexError, OverflowError):
-        return 'response timestamp is not epoch, ISO-8601 or RFC-822'
+        return 'response timestamp is outside the supported epoch/ISO/RFC wire forms'
 
 
-# Positive functional negatives of PutImage and common request rejection.
+# Positive functional negatives of PutImage and common request rejection,
+# paired with HTTP 400 (CL-13 §§6.5/7.2). Auth negatives below need 401/403.
 # Unknown errors are not evidence that a possibly sent write had no effect.
 PUT_REFUSAL_CODES = frozenset({
     'ImageAlreadyExistsException', 'ImageDigestDoesNotMatchException',
     'ImageTagAlreadyExistsException', 'InvalidParameterException', 'KmsException',
     'LayersNotFoundException', 'LimitExceededException', 'ReferencedImagesNotFoundException',
-    'RepositoryNotFoundException', 'AccessDeniedException', 'ThrottlingException', 'ValidationException',
+    'RepositoryNotFoundException', 'ThrottlingException', 'ValidationException', 'ValidationError',
+})
+# CL-13 §5.6 and ERR-01 name all six. The port maps any 401/403 to
+# AccessDenied, but this journal still requires an identifiable contracted
+# negative, not status alone or an arbitrary new code as proof of no write.
+AUTH_REFUSAL_CODES = frozenset({
+    'AccessDeniedException', 'ExpiredTokenException', 'UnrecognizedClientException',
+    'IncompleteSignature', 'OptInRequired', 'NotAuthorized',
 })
 
 
