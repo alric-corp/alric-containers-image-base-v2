@@ -336,7 +336,7 @@ A admissão do `op_id` lê também as chaves `v2/HOM/*` **do bucket DEV** (CL-09
 
 ## 11. Configuração e variáveis do repositório
 
-**[PROP] D-KI21-1: três variáveis de repositório**, não de Environment:
+**Leitura atual do protótipo: três variáveis de repositório**, não de Environment. A D-KI21-1 continua aberta entre (a), repository variables, e (c), arquivo versionado; a resolução do ARN a partir do nome da role também continua com o owner.
 
 | Variável | Conteúdo | Forma conferida |
 | --- | --- | --- |
@@ -346,11 +346,16 @@ A admissão do `op_id` lê também as chaves `v2/HOM/*` **do bucket DEV** (CL-09
 
 - Criá-las é mudança de Settings: decisão e execução do owner, fora desta fatia. Sem elas, o passo 8 para o job antes do primeiro token.
 - O mesmo passo confere as formas da CL-09 §3.2 e a conta do ARN. A CLI valida de novo e compara conta e região com a tabela fixa.
-- As variáveis chegam só ao passo 8. Depois de conferir as formas, o passo registra a máscara da conta, do ARN, do nome da role e do bucket (G05, `add-mask`), e o log passa a trocá-los por `***`. A conferência vem antes porque um valor com quebra de linha levaria um comando de workflow ao log; as mensagens de erro não repetem valores.
+- As variáveis chegam só ao passo 8. Depois de conferir as formas, o passo registra as máscaras da conta, do ARN, do nome da role e do bucket (G05, `add-mask`). Elas atuam a partir do registro, sem ocultar retroativamente o cabeçalho. A conferência do formato vem antes de qualquer escrita no log, por proteção contra injeção: um valor com quebra de linha levaria um comando de workflow ao log; as mensagens de erro não repetem valores.
 - **O que não cobre.**
-  - O GitHub não mascara variáveis de configuração. O cabeçalho do passo 8 pode mostrar os valores antes da máscara.
+  - O cabeçalho do passo 8 pode mostrar os identificadores de configuração antes da máscara; essa presença, por si, não caracteriza vazamento de credencial.
   - O relatório tem a configuração completa (CL-09 §9.2).
-  - Se o owner quiser os valores fora de todo log, a alternativa é guardá-los como secrets, outra decisão de Settings. Ela não muda o resto do arquivo, salvo a origem dos três valores.
+  - A sugestão de usar Secrets para manter esses identificadores fora de todo log foi retirada pelo owner em 2026-11-05, conforme a nota abaixo.
+
+**Retificação documental (owner, 2026-11-05).** A [decisão sobre identificadores e credenciais](https://github.com/alric-corp/alric-containers-image-base-v2/issues/9#issuecomment-6664405295), [aplicada à KI-21](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-6664411637), distingue conta, região, nome/ARN da role e bucket como configuração. A retirada refere-se à proposta de migrá-los para Secrets por causa do log; não é uma proibição geral do serviço Secrets. O protótipo já lê repository variables, e a recomendação original do autor pela alternativa (a) não é escolha do owner. Esta retificação não implementa outro canal de configuração.
+
+Tokens OIDC e seus arquivos, credenciais temporárias, chaves de acesso, session tokens, senhas e chaves privadas continuam protegidos: nunca aparecem em log, relatório, artifact ou evidência. Relatórios, artifacts e evidências que saem do job, inclusive para compartilhamento externo, continuam sujeitos a saneamento: identificadores viram marcadores fixos, e um relatório com resíduo não é gravado. Esse requisito não autoriza divulgar informação corporativa fora do ambiente permitido. Registrá-lo aqui não demonstra que todos os caminhos do workflow já o satisfazem nem altera a CL-09 ou a O-6.
+
 - **Arquivo da configuração.**
   - **[DEC]** O-6 da CL-09 continua do owner. O arquivo pressupõe a opção (a): a configuração fica fora do repositório, com o digest no registro.
   - A opção (b), um arquivo versionado, poria a conta, o ARN e o bucket no repositório, contra a regra desta fatia, e trocaria o passo 8 por uma leitura do arquivo com o mesmo digest.
@@ -455,7 +460,7 @@ repository_prefix = "image-base-"
 
 | ID | Pergunta | Opções | Recomendação | Decide |
 | --- | --- | --- | --- | --- |
-| D-KI21-1 | De onde vêm a conta, o ARN e o bucket | (a) três variáveis de repositório (§11); (b) secrets; (c) arquivo versionado (O-6 b) | (a), com a máscara do §11; (b) se os valores precisarem ficar fora de todo log | owner |
+| D-KI21-1 | De onde vêm a conta, o ARN e o bucket | (a) três variáveis de repositório (§11); (c) arquivo versionado (O-6 b) | (a), recomendação original do autor, sem escolha do owner; máscara limitada ao alcance do §11. A alternativa (b) foi retirada pela decisão de 2026-11-05 citada no §11 | owner |
 | D-KI21-2 | Forma do nome de sessão | (a) `github-r<run>-a<attempt>-<n>-<comando>`, um por invocação; (b) um nome por run | (a): cada invocação emite uma sessão nova, e o F-6 da KI-30 casa cada `AssumeRoleWithWebIdentity` com uma invocação | owner, com a KI-30 |
 | D-KI21-3 | Nome do grupo | o literal `factory-v2-destination-DEV`, e `factory-v2-destination-HOM` depois | fixar e citar nos workflows futuros | owner |
 | D-KI21-4 | `inspect` com `--operation` (F-2, I-3) | (a) um modo só de leitura neste arquivo, no mesmo grupo, com `--operation`; (b) um workflow próprio de leitura; (c) fora do Actions, com outra identidade | (a) ou (b), na fatia 2; (c) não tem identidade autorizada para ler pela CLI | owner |
