@@ -1,0 +1,591 @@
+# Plano de entrada em operação da V2, com rollback por recovery da própria V2 (KI-38)
+
+| Informação | Valor |
+| --- | --- |
+| Data | 2026-11-02 |
+| Tarefa | KI-38, [Issue #53](https://github.com/alric-corp/alric-containers-image-base-v2/issues/53): M4-06 e R6 do roadmap; origem `LOCAL:ENTRADA-DEFINICAO`; entrada da [KI-39](https://github.com/alric-corp/alric-containers-image-base-v2/issues/54) |
+| Pedido | [`IMPLEMENTATION_REQUEST`](https://github.com/alric-corp/alric-containers-image-base-v2/issues/53#issuecomment-6591100064) reemitido pelo Kiro Conductor em 2026-11-02T23:26:42Z; SHA-256 do corpo `3e6409eaddddbf7e9130495ac82e77afdbb1fcb1bc02fecf155b597a9e4f9d74`, igual ao do [registro da retomada](https://github.com/alric-corp/alric-containers-image-base-v2/issues/53#issuecomment-6591100523) |
+| Estado | **PROPOSTA documental e offline.** Nada aqui foi executado, habilitado, aplicado ou ensaiado. Este documento não registra GO, não aponta consumidores, não habilita workflow nem cron e não escolhe nenhuma opção pelo owner |
+| Base | `573cbfe588f3a16cdc9bbd563435f93f7e711c37`, o `develop` local e remoto desde 2026-11-02 |
+| Autor | Claude Code, sessão E. Revisão independente: Codex, sessão B. Aceite: owner, depois do PASS |
+| Arquivo | só este, novo |
+
+## 0. Como ler
+
+### 0.1 Marcas
+
+Cada afirmação normativa leva uma marca:
+
+- **[REQ]** requisito contratado ou decisão já registrada, com a fonte;
+- **[PROP]** proposta deste autor, sem efeito até o aceite;
+- **[PREM]** premissa, com o que a confirmaria;
+- **[ND]** dado indisponível, com quem o fornece;
+- **[DEC]** decisão do owner: existente (D do `decisoes-pre-v2-00.md`, DEC do levantamento ou decisão de uma entrega aceita) ou nova, marcada como proposta.
+
+Uma afirmação que vem de uma entrega sem aceite do owner (§0.2, estado "proposta") é sempre dita como "a proposta da KI-nn". Ela nunca vira [REQ] aqui, e um gate que dependa dela fica como lacuna.
+
+**Estados de um gate.** **CUMPRIDO** exige a evidência citada e aceita. **LACUNA** é tudo o que não tem essa evidência, inclusive o que tem só uma parte dela. Nenhum gate está CUMPRIDO nesta data. Nenhuma contagem de cartões, Issues ou cenários substitui a evidência de R1 a R7 {RM:14}.
+
+### 0.2 Fontes
+
+`{ALIAS:n}` aponta a linha `n` do objeto abaixo; `{ALIAS:a-b}`, o intervalo. Citar uma fonte fora do `develop` não a integra.
+
+| Alias | Objeto | Estado declarado |
+| --- | --- | --- |
+| `RM` | `573cbfe588f3a16cdc9bbd563435f93f7e711c37:docs/engineering/roadmap-v2.md` | base |
+| `DP` | `573cbfe588f3a16cdc9bbd563435f93f7e711c37:docs/engineering/decisoes-pre-v2-00.md` | base |
+| `AC` | `573cbfe588f3a16cdc9bbd563435f93f7e711c37:docs/engineering/acordo-de-trabalho.md` | base |
+| `CL05` | `573cbfe588f3a16cdc9bbd563435f93f7e711c37:docs/engineering/contrato-casos-de-uso-cl-05.md` | base; contrato PARCIAL |
+| `CO02` | `573cbfe588f3a16cdc9bbd563435f93f7e711c37:docs/engineering/contrato-lifecycle-co-02.md` | base |
+| `CL08` | `573cbfe588f3a16cdc9bbd563435f93f7e711c37:docs/engineering/contrato-politicas-relogio-cl-08.md` | base; CO-05 sem entrega |
+| `CL09` | `573cbfe588f3a16cdc9bbd563435f93f7e711c37:docs/engineering/contrato-composicao-cli-cl-09.md` | base; CO-07 sem entrega |
+| `CL10` | `573cbfe588f3a16cdc9bbd563435f93f7e711c37:docs/engineering/contrato-ambiente-aws-cl-10.md` | base; Terraform integrado pela CO-06, nada aplicado |
+| `CAT` | `573cbfe588f3a16cdc9bbd563435f93f7e711c37:docs/engineering/catalogo-cenarios-falha.md` | base |
+| `PDEV` | `573cbfe588f3a16cdc9bbd563435f93f7e711c37:policies/promotion/DEV.json` | base |
+| `PHOM` | `573cbfe588f3a16cdc9bbd563435f93f7e711c37:policies/promotion/HOM.json` | base |
+| `K25` | `83b0be2fb352175082756dbd8e08008e26e3ab03:docs/engineering/extensao-hom-ki-25.md` | aceita pelo owner, fora do `develop` |
+| `K30` | `49fe727a98bf4734bac3af6b9a599d0e2907d251:docs/engineering/protocolo-g1-operacional-ki-30.md` | aceita pelo owner, fora do `develop` |
+| `K41` | `95de1fb3204a5a0802e445607fe61943477f2f49:docs/engineering/proposta-retencao-custo-ki-41.md` | aceita pelo owner, fora do `develop`; RD-01 a RD-12 abertas |
+| `K42` | `19f732f8d3fd5450c8e3074e43fddc7ce143d3c8:docs/engineering/qualificacao-pendencias-lifecycle-ki-42.md` | aceita pelo owner, fora do `develop` |
+| `I17` | `3e25802301790d259e1ad19149ebf2f4816053c9:docs/engineering/proposta-settings-publicacao-in-17.md` | aceita pelo owner, fora do `develop` |
+| `I18` | `59a16156ef8f61fa4826764729de202d41351b68:docs/engineering/destino-itens-herdados-in-18.md` | aceita pelo owner, fora do `develop` |
+| `C14` | `67510989374e7caf75f2a68a739dfddb7d86314a:docs/engineering/contrato-verificador-artefatos-cl-14.md` | incremento 1 aceito pelo owner, fora do `develop`; incrementos 2 e 3 pendentes |
+| `K28` | `47fef00e7e08762e99f0cf2659903c9aec77dd9e:docs/engineering/recovery-v2-ki-28.md` | proposta: correção ainda sem revisão; a entrega `e476cd6c5ff9ece1dc74484865dd4e89c5cfde8f` recebeu BLOCKED |
+| `K31` | `94578a49d3cfac91ba5a89f38b923984c87ce697:docs/engineering/matriz-identidades-janelas-ki-31.md` | proposta: PASS do Codex, sem aceite do owner |
+| `K32` | `19f9b658c2420f95af5c329054f797211333a206:docs/engineering/protocolo-evidencia-independente-ki-32.md` | proposta: correção ainda sem revisão; a entrega `623e284411ef20968ab68e8813aa0cdf4acfb362` recebeu BLOCKED |
+| `K33` | `1e018a937ab7afa7e1c28c5488f3d8c0ceaf0397:docs/engineering/saude-operacional-ki-33.md` | proposta: PASS do Codex, sem aceite do owner |
+| `K36` | `e86d3a4a0aea4f3e09c1b673d96ff7097ec6b4ec:docs/engineering/matriz-paridade-ki-36.md` | proposta: correção em revisão |
+| `LEV` | `LEV:decisoes-pendentes.md`, SHA-256 `92506caf115f95b7ce6e5b63df32ac77462a8a124fc29389f7b5efe4acc6d888` | levantamento `backlog-v2-20261031T0338Z`, fora do Git |
+| `LVT` | `LEV:levantamento.md`, SHA-256 `85859aa840c4e5d2f43722949a7b039dc7b74d976cf22cf4762c1a235fbd9919` | levantamento `backlog-v2-20261031T0338Z`, fora do Git |
+
+Na base, os mesmos documentos estão aqui: [roadmap](roadmap-v2.md), [decisões antes da V2-00](decisoes-pre-v2-00.md), [acordo de trabalho](acordo-de-trabalho.md), [CL-05](contrato-casos-de-uso-cl-05.md), [CO-02](contrato-lifecycle-co-02.md), [CL-08](contrato-politicas-relogio-cl-08.md), [CL-09](contrato-composicao-cli-cl-09.md), [CL-10](contrato-ambiente-aws-cl-10.md) e [catálogo de cenários](catalogo-cenarios-falha.md).
+
+**Decisões do owner registradas no GitHub e usadas como fato:**
+
+- a D5 confirmada, opção A, no [#12 §10](https://github.com/alric-corp/alric-containers-image-base-v2/issues/12), embora o roadmap da base ainda a dê como pendente {RM:172}. O registro no roadmap é um recorte da [IN-12](https://github.com/alric-corp/alric-containers-image-base-v2/issues/22), fora do `develop`;
+- a [DEC-08](https://github.com/alric-corp/alric-containers-image-base-v2/issues/57#issuecomment-6585409996): opção (a) até a proteção do `develop` e (c) depois, só para o `develop`;
+- a [DEC-31](https://github.com/alric-corp/alric-containers-image-base-v2/issues/57#issuecomment-6585411093), opção (a) em princípio, sem aplicação;
+- os aceites da [KI-25](https://github.com/alric-corp/alric-containers-image-base-v2/issues/40#issuecomment-6588771362), da [KI-30](https://github.com/alric-corp/alric-containers-image-base-v2/issues/45#issuecomment-6588783794), da [KI-41](https://github.com/alric-corp/alric-containers-image-base-v2/issues/56#issuecomment-6588772373), da [KI-42](https://github.com/alric-corp/alric-containers-image-base-v2/issues/59#issuecomment-6581248897), da [IN-17](https://github.com/alric-corp/alric-containers-image-base-v2/issues/57#issuecomment-6584597869), da [IN-18](https://github.com/alric-corp/alric-containers-image-base-v2/issues/58#issuecomment-6588784295) e do [incremento 1 da CL-14](https://github.com/alric-corp/alric-containers-image-base-v2/issues/25#issuecomment-6588771917);
+- o [aceite da integração da CO-06](https://github.com/alric-corp/alric-containers-image-base-v2/issues/5), que não autoriza Terraform apply nem operação AWS.
+
+### 0.3 Leituras do GitHub (só GET)
+
+`{repo}` é `alric-corp/alric-containers-image-base-v2`. Os instantes são de 2026-11-02, em UTC. Cada leitura descreve o repositório naquele instante, conferido pelo `full_name` da resposta, e não vale como estado de um instante futuro.
+
+| ID | Leitura | Instante | Resultado |
+| --- | --- | --- | --- |
+| L-01 | `GET /repos/{repo}` | 23:28:15Z a 23:28:21Z | repositório privado; branch padrão `develop` |
+| L-02 | `GET /repos/{repo}/branches` | 23:28:15Z a 23:28:21Z | uma branch, `develop`, em `573cbfe`, `protected: false` |
+| L-03 | `GET /repos/{repo}/branches/develop/protection` | 23:28:15Z a 23:28:21Z | HTTP 404, "Branch not protected" |
+| L-04 | `GET /repos/{repo}/rulesets` | 23:28:15Z a 23:28:21Z | lista vazia |
+| L-05 | `GET /repos/{repo}/environments` | 23:28:15Z a 23:28:21Z | 0 Environments |
+| L-06 | `GET /repos/{repo}/actions/workflows` | 23:28:15Z a 23:28:21Z | um workflow, o dinâmico de grafo de dependências; nenhum workflow da V2 |
+| L-07 | `GET /repos/{repo}/actions/runs` | 23:28:15Z a 23:28:21Z | dois runs, ambos desse workflow dinâmico |
+| L-08 | `GET /repos/{repo}/git/matching-refs/heads/main` e `.../tags` | 23:28:15Z a 23:28:21Z | nenhuma `main` e nenhuma tag |
+| L-09 | `GET /repos/{repo}/pulls?state=all` | 23:28:15Z a 23:28:21Z | nenhum PR |
+| L-10 | `GET /repos/{repo}/actions/oidc/customization/sub` | 23:28:15Z a 23:28:21Z | `use_default` e `use_immutable_subject` verdadeiros |
+| L-11 | `GET /repos/{repo}/issues?state=all` | 23:28:30Z | estado de cada Issue citado nos §3, §9 e §10 |
+| L-12 | `GET` dos comentários de aceite e de decisão citados no §0.2 e do #12 | 23:28:45Z | os registros citados, com o SHA aceito no marcador de cada um |
+
+## 1. Objetivo e limites
+
+O objetivo é dar ao owner a sequência, os gates, as evidências e os critérios GO/NO_GO para começar a operar a V2 e apontar consumidores ao ECR dela, com rollback só por recovery da própria V2 (#53 §2). A M4-06 pede três coisas: consumidores no ECR da V2, contrato de verificação do consumidor republicado e rollback por recovery da própria V2 {RM:120}. R6 exige um runbook executado e um checklist de entrada em operação assinado pelo owner {RM:23}.
+
+- **[REQ] Não existe V1 para onde voltar.** O owner destruiu todos os recursos AWS da V1, em DEV e HOM {CL10:24} {RM:8}. A V2 não adota, não migra e não lê nada da V1 (DEC-36 {LEV:22}).
+- **[REQ] A V2 só está pronta quando R1 a R7 tiverem evidência registrada**, e nenhum critério é "quase" {RM:14}.
+- **[REQ]** A LAC-11 do levantamento registra HOM, recovery (com o rollback pela própria V2), runbooks, saúde, entrada em operação e documentação do consumidor como lacuna sem tarefa, na etapa "depois" {LVT:228}. A KI-38 é a definição da entrada em operação dessa lacuna.
+
+Fora deste documento, pelo pedido e pelo §5 do #53:
+
+- usar a V1 como fallback, apontar consumidores agora, habilitar workflow ou cron, ou decidir exclusões de escopo sem o owner;
+- executar o ensaio da KI-39, preencher o checklist, registrar GO ou colher aceite;
+- definir Settings, required checks ou a sequência de publicação, que são da [IN-17](https://github.com/alric-corp/alric-containers-image-base-v2/issues/57);
+- mudar contrato, roadmap, quadro, acordo, `src/`, `tests/` ou `.github/`.
+
+## 2. Estado de partida
+
+| Item | Estado em 2026-11-02 | Fonte |
+| --- | --- | --- |
+| Código e contratos | `develop` local e remoto em `573cbfe`; a CO-06 (Terraform e driver S3) está integrada | L-02; [#12](https://github.com/alric-corp/alric-containers-image-base-v2/issues/12) |
+| Recursos AWS da V2 | na data do roadmap, só a role operator externa, com a fundação não aplicada; depois, o aceite da CO-06 não autorizou apply | {RM:42}; [#5](https://github.com/alric-corp/alric-containers-image-base-v2/issues/5) |
+| HOM | não existe, e o lote da CL-10 nunca toca a conta HOM | {CL10:27} {CL10:42} |
+| Workflows e runs da V2 | nenhum workflow da V2; só o dinâmico do grafo de dependências | L-06, L-07 |
+| Proteção, rulesets, Environments | nenhum | L-03, L-04, L-05 |
+| `main`, tags e PRs | nenhum | L-08, L-09 |
+| Kill switch de promoção | `enabled` verdadeiro em DEV e falso em HOM, com HOM sem unidades | {PDEV:5} {PHOM:5-6} |
+| Recovery | `PlanRecovery` é capacidade adiada [A], e a CLI recusa a ação `recover` | {CL05:66} {CL09:555} |
+| Consumidores | **[ND]** quais existem, de qual registry consomem hoje e por qual referência. O ECR da V1 não existe mais {CL10:24} | owner (D-KI38-2) |
+
+## 3. Gates R1 a R7
+
+Cada gate diz a evidência exigida, o estado atual com a fonte, a situação, o responsável, o ponto de parada, a janela e o resultado esperado do ensaio da KI-39. **Os sete estão em LACUNA.**
+
+### GR-1 — R1, paridade de comportamento
+
+| Campo | Conteúdo |
+| --- | --- |
+| Evidência exigida | **[REQ]** suíte verde com a rastreabilidade completa dos 77 cenários do catálogo, offline {RM:18} |
+| Estado atual | a CL-05A está PARCIAL {CL05:11}. A proposta da KI-36 conta 22 cenários sem prova offline e 5 só com a regra, e conclui que R1 não está cumprido {K36:282} |
+| Situação | **LACUNA** |
+| Responsável | Conductor despacha as provas que faltam; Codex revisa; owner aceita. Definição: [KI-36](https://github.com/alric-corp/alric-containers-image-base-v2/issues/51), proposta em revisão |
+| Ponto de parada | um cenário sem prova offline impede o GO {RM:14}. R1 não depende de AWS |
+| Janela | nenhuma: R1 é offline {RM:18} |
+| Resultado esperado do ensaio | a suíte no SHA do ensaio, verde, com a matriz aceita citada. **[PROP]** O ensaio hospedado não conta como prova offline de nenhum cenário. A paridade hospedada é a M4-05 {RM:119}, da [KI-37](https://github.com/alric-corp/alric-containers-image-base-v2/issues/52), sem entrega |
+
+### GR-2 — R2, promoção DEV por unidade, real
+
+| Campo | Conteúdo |
+| --- | --- |
+| Evidência exigida | **[REQ]** relatório da execução pela CLI e leitura AWS independente {RM:19}, com GO/NO_GO antes da primeira escrita e `inspect` e leitura independente depois do `promote` {CL09:856-862} |
+| Estado atual | nenhuma execução. A cadeia AWS-1 e AWS-2 do roadmap {RM:131-152} depende da CO-05, da CO-07, da CO-08, da KI-08, da KI-09, da KI-10, da KI-20 à KI-24 e da [KI-21](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36), todas com o Issue aberto (L-11) e nenhuma entre as entregas aceitas. O protocolo G1 está aceito {K30:9}. As identidades da KI-31 e a evidência da KI-32 são propostas {K31:54} {K32:6} |
+| Situação | **LACUNA** |
+| Responsável | owner autoriza a janela e aplica a fundação (DEC-12 {LEV:63-68}); operador da janela; Kiro faz a leitura independente {CL09:862}; Codex revisa |
+| Ponto de parada | o NO_GO da CL-09 {CL09:860} e as interrupções do protocolo G1 {K30:266} |
+| Janela | registro do owner pela CL-09 §10.1 {CL09:834}, com o anexo G1 {K30:389} |
+| Resultado esperado do ensaio | o relatório e a leitura independente de R2 aceitos e citados. **[PROP]** Se o owner autorizar uma promoção DEV no ensaio, ela segue o mesmo protocolo e produz o mesmo par de evidências |
+
+### GR-3 — R3, HOM
+
+| Campo | Conteúdo |
+| --- | --- |
+| Evidência exigida | **[REQ]** execução controlada em HOM e evidência: ambiente HOM pela IaC da V2, `PlanPromotion` e `ExecutePromotion` HOM com cópia por digest, barreira por fase, registro HOM e revisor humano pela D8 {RM:20} |
+| Estado atual | a interface G4/G6 está definida e aceita {K25:8-9}. A fase de execução, que junta o apply HOM e a promoção HOM, é adiada e depende do owner {K25:272-273}. O ambiente HOM não existe {CL10:42}. A política HOM está desligada {PHOM:5} |
+| Situação | **LACUNA** |
+| Responsável | [KI-26](https://github.com/alric-corp/alric-containers-image-base-v2/issues/41) (IaC HOM) e [KI-27](https://github.com/alric-corp/alric-containers-image-base-v2/issues/42) (execução HOM), sem entrega aceita; owner decide a D8 {DP:62} (DEC-16 {LEV:123-124}) e as decisões abertas da KI-25 {K25:303-308} |
+| Ponto de parada | **[REQ]** HOM é global, sem promoção parcial {CL05:28}; imagem ausente em HOM recusa tudo {CL05:247} |
+| Janela | **[ND]** a janela HOM exige refazer para HOM o inventário de escritores do protocolo G1 {K30:154}; a proposta da KI-31 não define a identidade HOM {K31:56} |
+| Resultado esperado do ensaio | a evidência de R3 aceita e citada. **[REQ]** O revisor humano por regra de Environment não existe no plano atual do GitHub para repositório privado {I17:79}, e esse é um insumo da DEC-16 |
+
+### GR-4 — R4, recovery
+
+| Campo | Conteúdo |
+| --- | --- |
+| Evidência exigida | **[REQ]** `PlanRecovery` e execução, com re-scan e trust válidos, motivo registrado e hold pós-recovery, e P1 a P3 decididas; execução controlada e evidência {RM:21} |
+| Estado atual | `PlanRecovery` [A] {CL05:66}; a CLI recusa `recover` {CL09:555}; recovery fora da CL-09 {CL09:1031}. A definição da KI-28 é proposta sem revisão {K28:26-29}. A [KI-29](https://github.com/alric-corp/alric-containers-image-base-v2/issues/44), de execução, tem o Issue aberto (L-11) e nenhuma entrega aceita |
+| Situação | **LACUNA**. O §6 trata do rollback |
+| Responsável | KI-28 (definição) e KI-29 (execução); owner decide a DEC-17 {LEV:126-127} |
+| Ponto de parada | os oráculos do catálogo: LC-15, LC-37, LC-38, LC-39 e LC-40 {CAT:54} {CAT:76-79} |
+| Janela | **[ND]** nenhuma janela de recovery está contratada. A proposta da KI-31 dá a capacidade `RECOVER` como indisponível {K31:57} |
+| Resultado esperado do ensaio | um recovery da V2 em execução controlada, com motivo, alvo, re-scan e trust e hold pós-recovery evidenciados e lidos por outro agente (§6.6) |
+
+### GR-5 — R5, build e gates por unidade
+
+| Campo | Conteúdo |
+| --- | --- |
+| Evidência exigida | **[REQ]** run verde e registro de release lido pela V2: release construída por unidade, assinada com a identidade do workflow da V2, atestada, escaneada e publicada no ECR da V2, com registro create-once {RM:22} |
+| Estado atual | só o incremento 1 da CL-14 está aceito, e os incrementos 2 e 3 estão pendentes {C14:5}. A identidade de assinatura aceita depende da DEC-35 {C14:32}. CL-12 e CL-15 não têm contrato aceito, e a KI-20, a KI-22, a KI-23 e a KI-24 têm o Issue aberto (L-11) e nenhuma entrega aceita |
+| Situação | **LACUNA** |
+| Responsável | contratos CL-12, CL-14 e CL-15; implementação KI-20 a KI-24; owner decide a DEC-35 {LEV:159-163}, a DEC-23 {LEV:89-94} e a DEC-15 {LEV:82-87} |
+| Ponto de parada | uma verificação que não conclui nunca é `PASSED` {C14:15} |
+| Janela | **[ND]** a identidade e a janela de build e publicação: o workflow de publicação tem permissões ainda não concedidas {RM:115} |
+| Resultado esperado do ensaio | o run e o registro de release aceitos e citados, por digest |
+
+### GR-6 — R6, operação
+
+| Campo | Conteúdo |
+| --- | --- |
+| Evidência exigida | **[REQ]** runbook executado e checklist de entrada em operação assinado pelo owner. Componentes: workflows com dispatch e cron, identidade OIDC, trava por destino, kill switches, saúde e alertas com dono e prazo, runbooks `resume`, `recover` e `reconcile`, consumidores no ECR da V2 e rollback por recovery {RM:23} |
+| Estado atual | pré-condições do §4, todas em LACUNA. Nenhum workflow da V2 (L-06); trava só organizacional, com lease e fencing OPEN {K30:9}; saúde só proposta {K33:10}; runbooks sem entrega ([KI-35](https://github.com/alric-corp/alric-containers-image-base-v2/issues/50)); consumidores sem jornada ([KI-40](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55)) |
+| Situação | **LACUNA** |
+| Responsável | KI-21, KI-24, KI-27, KI-29 e [KI-34](https://github.com/alric-corp/alric-containers-image-base-v2/issues/49) (workflows); KI-34 (saúde); KI-35 (runbooks); KI-40 (consumidores); owner assina o checklist do §8.5 |
+| Ponto de parada | qualquer pré-condição do §4 em LACUNA impede o GO |
+| Janela | a entrada em operação tem janela própria, decidida pelo owner (D-KI38-1) |
+| Resultado esperado do ensaio | o runbook executado no ensaio e o checklist do §8.5 preenchido pela KI-39, para o owner assinar ou recusar |
+
+### GR-7 — R7, governança
+
+| Campo | Conteúdo |
+| --- | --- |
+| Evidência exigida | **[REQ]** PR mergeado em `main` com CI verde, cobrindo ADR-0001, `CONTRIBUTING.md`, proteção de branch, IaC e IAM versionados, operator com read-back independente e histórico publicado {RM:24} |
+| Estado atual | a IN-17 lista R7-01 a R7-08 e registrou, na data dela, nenhum item cumprido {I17:870}. Depois dela, a IaC entrou no `develop` e o `develop` foi publicado (L-02). Seguem ausentes a `main` e o PR (L-08, L-09), a proteção (L-03) e o CI, que não dispara na `main` {I17:86} |
+| Situação | **LACUNA** |
+| Responsável | IN-17 (plano), IN-13 (CI), [IN-14](https://github.com/alric-corp/alric-containers-image-base-v2/issues/29) (ADR-0001 e `CONTRIBUTING.md`), KI-09 (read-back da operator) {I17:874-881}; owner decide a DEC-19, a DEC-20 e a D-IN17-1 |
+| Ponto de parada | cada passo que escreve no remoto precisa de autorização própria ou da regra da DEC-08 {I17:710} |
+| Janela | nenhuma janela AWS; as autorizações do GitHub são as do plano da IN-17 |
+| Resultado esperado do ensaio | o PR de R7 mergeado e os `check-runs` verdes, lidos pelo Codex. Este plano não define nem antecipa os passos da IN-17 |
+
+### 3.8 Resumo
+
+| Gate | Critério | Situação | Bloqueio principal | Tarefas |
+| --- | --- | --- | --- | --- |
+| GR-1 | R1 | **LACUNA** | provas offline faltantes | KI-36 (proposta); depois as tarefas de cada falta |
+| GR-2 | R2 | **LACUNA** | fundação não aplicada; CLI, ECR, build e workflow DEV sem entrega | KI-09, KI-08, CO-05, CO-07, CO-08, KI-10, KI-20 a KI-24, KI-21 |
+| GR-3 | R3 | **LACUNA** | ambiente e execução HOM inexistentes; D8 | KI-26, KI-27 |
+| GR-4 | R4 | **LACUNA** | recovery sem contrato operacional nem execução | KI-28 (proposta), KI-29 |
+| GR-5 | R5 | **LACUNA** | contratos CL-12 e CL-15, CL-14 incompleta | KI-20 a KI-24 |
+| GR-6 | R6 | **LACUNA** | pré-condições do §4 | KI-34, KI-35, KI-40 e os workflows |
+| GR-7 | R7 | **LACUNA** | `main`, PR, proteção e CI na `main` | IN-17, IN-13, IN-14, KI-09 |
+
+## 4. Pré-condições consolidadas
+
+As pré-condições de R3 a R7 que não cabem num gate só ficam aqui.
+
+| ID | Pré-condição | Alimenta | Evidência exigida | Estado atual e fonte | Responsável | Ponto de parada | Janela |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| PC-01 | Documentação do consumidor e contrato de verificação republicado | R6, M4-06, M4-08 | **[REQ]** docs publicadas {RM:122} e contrato de verificação republicado {RM:120} | KI-40 sem entrega; CL-14 só no incremento 1 {C14:5}; identidade de assinatura pela DEC-35 {C14:32} | KI-40; owner decide a DEC-35 | um exemplo de verificação que não confere com a identidade aceita | nenhuma |
+| PC-02 | Saúde e alertas com dono e prazo | R6, M4-03 | **[REQ]** job de saúde verde {RM:117} | proposta da KI-33: resultado em três estados, e saúde não é a conclusão verde de um job {K33:25}; KI-34 sem entrega aceita | KI-34; owner decide a D-KI33-1 a D-KI33-8, propostas {K33:446-453} | pela proposta da KI-33, um resultado INCONCLUSIVO nunca vale como saudável {K33:25} | a da execução que a saúde lê, ou fora dela, pela D-KI33-6, proposta {K33:451} |
+| PC-03 | Janelas, identidades e exclusão de escritores | R2 a R6 | **[REQ]** janela registrada pelo owner {CL09:834}; G1 operacional registrado para a janela {RM:88} | protocolo G1 aceito {K30:9}; identidades só propostas {K31:54}; DEC-10, DEC-11, DEC-12 e DEC-39 abertas {K30:384} | owner, Conductor, operador | a declaração de exclusividade é organizacional e não prova exclusão {K30:410} | uma por execução, pela O-1 {CL09:1012} |
+| PC-04 | Auditoria e leitura independente | R2 a R4, M3-12 | **[REQ]** protocolo de leitura independente usado no aceite {RM:108} | proposta da KI-32 {K32:6}; eventos de dados do S3 desligados (P-6) {CL10:1666} | KI-32; owner decide a DEC-13 {LEV:117-118} | sem eventos de dados, uma escrita administrativa direta no bucket de registros não aparece no histórico de eventos {K30:308} | a mesma da execução lida |
+| PC-05 | Retenção por ambiente | R4, R6, M4-10 | **[REQ]** política aplicada na IaC {RM:124} | proposta aceita, sem nada aplicado {K41:6} {K41:104}; recorte de aplicação sem ID {K41:660} | recorte KI-41-APL, ainda sem tarefa; owner decide a RD-01 a RD-12 | uma opção que expire o alvo de rollback (§6.4) | o apply do owner |
+| PC-06 | Kill switch por ambiente | R6 | **[REQ]** o `enabled` da política de promoção é o kill switch: com `false`, a política se desliga e preserva o escopo {CL08:352}, e o plano devolve `DISABLED`, recusa deliberada {CL09:621} | DEV ligado, HOM desligado {PDEV:5} {PHOM:5} | quem integra uma mudança de `policies/`, pela regra de publicação vigente | **[PREM]** desligar só vale para invocações que leiam a política nova. A política é lida antes das portas {RM:70}, então uma invocação em curso não é interrompida. Confirma: os testes da CO-05 | nenhuma janela AWS; o commit passa pela DEC-08 |
+
+**[PROP] O que cada garantia cobre e o que não cobre** (lição 4):
+
+| Garantia | Mecanismo | O que não cobre |
+| --- | --- | --- |
+| Exclusão de escritores | concurrency por destino mais declaração organizacional {K30:410} | escritores fora do grupo; lease e fencing OPEN {CL09:1033} |
+| Kill switch | `enabled` na política, lido pelo plano {CL09:621} | invocação já em curso (PC-06, [PREM]); escrita fora da CLI |
+| Rollback | recovery da V2 para um alvo V2 (§6) | indisponibilidade da própria V2 ou da AWS (§6.5) |
+| Leitura independente | outro agente relê por versão e digest (proposta da KI-32) | autoria e instante da escrita sem eventos de dados (PC-04) |
+
+## 5. Sequência de preparação e de entrada em operação
+
+Cada fase só começa depois de a anterior ter a evidência de saída aceita, salvo onde o texto diz que ela corre em paralelo. **[REQ]** Nenhuma janela nasce deste plano: a autorização de cada janela é do owner {CL09:875} {AC:156}, e push, PR e merge remotos exigem autorização explícita {AC:109}.
+
+| Fase | O que acontece | Entrada | Saída (evidência) | Para se |
+| --- | --- | --- | --- | --- |
+| F0 | Decisões que precedem a primeira janela: DEC-39, DEC-10, DEC-12, DEC-11 e DEC-13 (P-6), a O-1 e a D-KI30-1 {K30:383-385} | — | os registros do owner | uma decisão falta: a fase seguinte não começa |
+| F1 | AWS-1: inventário KI-09, apply da fundação pelo owner, read-back, conformidade S3 da KI-08 {RM:131-139} | F0 | relatório do inventário, read-back com conferência independente, relatório hospedado | achado do inventário sem decisão, ou read-back divergente |
+| F2 | AWS-2 até R2 {RM:141-152}, com R5 na mesma cadeia | F1 | GR-2 e GR-5 | NO_GO {CL09:860} ou interrupção {K30:266} |
+| F3 | Governança R7, pelo plano da IN-17, em paralelo a F1 e F2 | DEC-08 decidida | GR-7 | qualquer passo sem autorização própria {I17:710} |
+| F4 | HOM: IaC HOM, execução HOM, D8 | F2; D8 | GR-3 | decisão da D8 ausente; NO_GO HOM |
+| F5 | Recovery: contrato operacional, P1 a P3, execução controlada em DEV e em HOM | F2 para DEV, F4 para HOM; DEC-17 | GR-4 | alvo ausente ou indeterminado (§6.3) |
+| F6 | Operação: saúde por dispatch, runbooks ensaiados, paridade hospedada, docs dos consumidores, retenção aplicada | F2, F4 e F5, cada item na sua dependência | PC-01 a PC-06, GR-1 | saúde INCONCLUSIVA ou em FALHA; runbook sem ensaio |
+| F7 | Ensaio da KI-39, pelo brief do §9 | a admissão do §5.2: GR-1 a GR-5 e GR-7 com evidência aceita, os componentes de GR-6 marcados "antes do ensaio" e a autorização do owner | o runbook de entrada executado e o checklist do §8.5 preenchido; GR-6 continua em LACUNA | qualquer ponto de parada do ensaio |
+| F8 | GO ou NO_GO do owner, com a assinatura ou a recusa do checklist | F7 | decisão registrada pelo owner; com GO, o checklist assinado | NO_GO: nada muda nos consumidores |
+| F9 | Adoção dos consumidores, dispatch em operação e cron eventual (§7) | GO | registros por consumidor e por dispatch: a evidência dos componentes de GR-6 marcados "no GO ou depois" (§5.2) | qualquer gatilho do §5.1 |
+
+**[PROP] O GO não é automático.** Nenhuma fase declara pronto. A F8 só registra o que o owner decide, e nenhuma contagem de fases ou de cartões a substitui.
+
+**[PROP] Tempo e concorrência** (lição 6):
+
+- Cada evidência tem o instante da leitura. Um read-back vale para o que leu entre o início e o fim da leitura, não para depois.
+- O GO vale para um SHA, uma configuração e um conjunto de evidências. Qualquer mudança em um deles depois do GO exige nova conferência dos gates atingidos (D-KI38-1).
+- Na adoção (F9), uma promoção legítima pode mudar o `stable` entre a leitura que embasou o GO e o primeiro pull do consumidor. Por isso, a janela de adoção congela as promoções no ambiente consumido, como o congelamento do protocolo G1 {K30:252}, ou a adoção é por digest (D-KI38-2).
+
+### 5.1 Condições para prosseguir ou interromper
+
+**Prosseguir** de uma fase a outra exige as evidências de saída da fase aceitas pelo owner, e nenhuma decisão de que a fase seguinte depende em aberto.
+
+**Interromper** é parar, rodar `inspect` e não escrever mais, pela regra da janela {CL09:846}. Interromper nunca é voltar à V1 e nunca muda os consumidores. Gatilhos:
+
+| # | Gatilho | Origem |
+| --- | --- | --- |
+| I-01 | NO_GO de uma janela | {CL09:860} |
+| I-02 | interrupção de `promote` ou `repair`: holds e efeitos desconhecidos | {CL09:868} |
+| I-03 | suspeita de escritor estranho; o owner decide pela D-KI30-1 | {K30:421} |
+| I-04 | saúde em FALHA ou INCONCLUSIVA no destino | proposta da KI-33 {K33:25} |
+| I-05 | alvo de rollback ausente, indeterminado ou com trust ou scan inválidos | §6.3; {CAT:77} |
+| I-06 | evidência citada no GO mudada ou expirada | D-KI38-1 |
+| I-07 | uma decisão de que a fase depende continua aberta | §8 |
+
+### 5.2 Admissão do ensaio e evidência de GR-6
+
+**[REQ]** R6 exige o runbook executado e o checklist de entrada em operação assinado pelo owner, além dos componentes de operação {RM:23}. Parte dessa evidência só nasce no ensaio e depois dele. Por isso, **[PROP]** o ensaio é admitido pelas condições abaixo, e não por GR-6 cumprido.
+
+| Componente de R6 {RM:23} | Quando surge a evidência | Onde |
+| --- | --- | --- |
+| workflows com dispatch | antes do ensaio | runs manuais por dispatch, D-1 a D-6 (§7) |
+| identidade OIDC e trava por destino | antes do ensaio | as janelas de F1 a F6, com o protocolo G1 (PC-03) |
+| kill switches | antes do ensaio | PC-06, CK-13 |
+| saúde e alertas com dono e prazo | antes do ensaio | PC-02, CK-09 |
+| runbooks `resume`, `recover` e `reconcile` | antes do ensaio | KI-35, com o ensaio próprio da M4-04 {RM:118} |
+| rollback por recovery | antes do ensaio | GR-4; o ensaio o repete (§6.6) |
+| runbook de entrada executado | no ensaio | F7, CK-06 |
+| checklist de entrada em operação preenchido | no ensaio | F7, §8.5 |
+| checklist assinado pelo owner | no GO ou depois | F8 |
+| consumidores apontando para o ECR da V2 | no GO ou depois | F9, A-3 a A-5 |
+| cron | no GO ou depois, se houver | F9, pela D-KI38-3 |
+
+- **Admissão do ensaio:** GR-1 a GR-5 e GR-7 com evidência aceita; os componentes marcados "antes do ensaio" com evidência aceita; as decisões do brief (§9); e a autorização do owner para o ensaio. Cada janela com efeito real precisa da própria autorização {CL09:834}.
+- **GR-6 continua em LACUNA durante o ensaio.** O ensaio produz o runbook executado e o checklist preenchido. O checklist não é preenchido antes do ensaio.
+- **O GO (F8)** depende de GR-1 a GR-5 e GR-7 cumpridos, dos componentes "antes do ensaio" e da evidência do ensaio. A assinatura do owner é parte do próprio GO.
+- **R6 só está cumprido** quando todos os componentes da tabela têm evidência aceita, inclusive os marcados "no GO ou depois". O cron conta, salvo emenda explícita do R6 (§8.4, D-KI38-3). Antes disso, nenhuma fase declara a V2 pronta {RM:14}.
+
+## 6. Rollback por recovery da própria V2
+
+### 6.1 Alvo e autoridade
+
+- **[REQ] Alvo.** O recovery tem por escopo a release inteira num ambiente {CL05:66}. Recebe `environment`, `release` explícita, `reason` não vazio, `op_id` de ação `recover` e, quando o histórico tem mais de uma operação, `source_op` {CL05:98}. Na V2, a autoridade de cada unidade é um recibo terminal `PROMOTED` por unidade {CO02:72}, com trust, scan e read-back {CAT:110}.
+- **[REQ] Autoridade de dados.** Um recibo ligado a outro conteúdo não é alvo {CAT:76}. Em HOM, o recovery exige uma promoção HOM anterior bem-sucedida {CAT:54}.
+- **O caminho v1 do `PlanRecovery` não serve de alvo.** **[REQ]** O contrato aceita autoridade do agregado v1 ou de recibos v2 {CL05:66}, e o agregado v1 é autoritativo para o recovery v1 {CL05:33}. Mas os registros da V1 não existem mais {CL10:24}, e a V2 não lê nada da V1 (DEC-36 {LEV:22}). **[PROP]** Por isso, este plano usa só o caminho v2. A não aplicabilidade do cenário v1 é a D-KI36-1 da proposta da KI-36 {K36:485}.
+- **[PROP] Autoridade de decisão.** O owner decide cada rollback e autoriza a janela dele, como qualquer escrita {CL09:875}. A forma do gatilho em operação é a D-KI38-5.
+- **[REQ] Toda execução tem `op_id` novo.** Rerun e recovery geram `op_id` novo {CL05:31}, e um sucesso mantém o hold pós-recovery {CAT:79}.
+
+### 6.2 O que não existe e quem responde
+
+| Lacuna | Estado | Tarefa |
+| --- | --- | --- |
+| contrato operacional de execução do recovery | **[REQ]** o recovery individual v2 exige contrato operacional próprio, e `recovery_target` só valida {CL05:36} | KI-28, definição, proposta {K28:427-430}; KI-29, execução |
+| caso de uso e comando `recover` | `PlanRecovery` [A] {CL05:66}; CLI recusa {CL09:555} | KI-29 |
+| políticas de `FAILED` | P1 a P3 pendentes, e bloqueiam o recovery {RM:179}; o baseline vigente veta a unidade depois de um `FAILED` {CL05:262} | owner, DEC-17 {LEV:126-127} |
+| identidade, role, janela e executor | pendência nominal na proposta da KI-28 {K28:76-79}; `RECOVER` indisponível na proposta da KI-31 {K31:57} | KI-29, com a KI-31 como entrada; sem tarefa própria para a identidade |
+| runbook `recover` ensaiado | KI-35 sem entrega | KI-35 |
+| recovery HOM | depende de HOM (GR-3) | KI-27, KI-29 |
+
+**Este plano não descreve um procedimento de recovery como existente.** O passo de rollback do ensaio (§9) só pode ser executado depois da KI-29 aceita.
+
+### 6.3 Ausência, indeterminação e vínculo de ambiente
+
+Lições 7 e 8:
+
+- **[REQ]** O recovery recebe o ambiente na entrada {CL05:98}, e o ambiente faz parte da identidade congelada do `op_id` {CL05:87}. Uma leitura que não conclui nunca vale como ausência {CL05:87}. **[PROP]** A conferência é a do vínculo G6 aceito na KI-25 {K25:8-9}: o ambiente efetivo da leitura é comparado com o pedido.
+- **[REQ]** Imagem ausente confirmada no recovery recusa tudo {CL05:247}. Bytes expirados, trust inválido ou vulnerabilidade nova bloqueiam o recovery {CAT:77}.
+- **[PROP]** Três situações, nunca confundidas:
+  - **alvo ausente**, confirmado por leitura que concluiu: não há rollback para ele;
+  - **leitura indeterminada**, com erro ou 403: não conclui nada. Para-se e repete-se a leitura, sem dar o alvo como ausente nem como presente;
+  - **alvo presente**: o recovery pode ser planejado, e os gates do destino ainda decidem.
+- **[PROP]** S3 e ECR são conferidos separadamente. O recibo vem dos registros S3 do ambiente, e os bytes e as assinaturas vêm do ECR do mesmo ambiente.
+
+### 6.4 Retenção e existência do alvo
+
+Um rollback só existe se o alvo ainda existe. A KI-41 deixou fora de escopo prometer recovery com alvo expirado {K41:98}, e cita a KI-28 como quem fixa a janela de recovery {K41:691}.
+
+Os efeitos abaixo são os que a KI-41 aceita descreve para cada opção; nenhuma opção está escolhida.
+
+| Decisão | Efeito no alvo de rollback |
+| --- | --- |
+| RD-01 (a) | recibos, evidências e estado corrente sem expiração {K41:530-532}: o recibo do alvo não é expirado por regra |
+| RD-01 (b) | a remoção integral tira o veto `FAILED`, o bloqueio de reúso do `op_id` e o alvo de recovery {K41:533} |
+| RD-05 (a) ou (b) | pela proposta da KI-32, a retenção por contagem continua nos repositórios DEV, e o `stable` anterior perde a margem de recovery à medida que surgem builds novas {K32:197} |
+| RD-05 (c) | nenhuma regra em DEV: nunca expira um candidato {K41:582} |
+| RD-11 (a) | nenhuma regra para filhos sem tag e referrers até o caso hospedado {K41:642}: as assinaturas do alvo não são expiradas por regra. A (b) viola a seção 6.1 da KI-41 {K41:644} |
+
+**[PROP]** Para qualquer opção, o gate do rollback é o read-back do recibo e do digest do alvo no instante da decisão, não uma promessa de retenção. Um alvo que expirou é ausente (§6.3).
+
+### 6.5 O que o rollback não cobre
+
+- **[PROP]** O rollback por recovery corrige uma release ruim dentro da V2. Ele não cobre a V2 indisponível: AWS, conta, registry ou credenciais fora do ar. Nesse caso, não há fallback. O consumidor fica com o último digest que já tem. **[ND]** Se os consumidores têm cópia ou cache próprio é dado do owner e dos donos dos consumidores (D-KI38-2).
+- **[ND]** O efeito de um recovery sobre a tag `stable`, e portanto sobre um consumidor que segue a tag, depende do contrato operacional que ainda não existe (KI-28, KI-29). Um consumidor que pina por digest não é movido por recovery: o rollback dele é trocar o pin, pela jornada da KI-40 (D-KI38-2).
+
+### 6.6 Prova exigida de R4 antes do GO
+
+- **[REQ]** Um recovery em execução controlada, com motivo, re-scan, trust e hold pós-recovery {RM:21}.
+- **[PROP]** Em cada ambiente em que haverá consumidores: DEV, e HOM se o owner incluí-lo (D-KI38-2).
+- **[PROP]** Lido por outro agente pelo protocolo da M3-12.
+- **[PROP]** Inclui um caso de recusa: alvo ausente ou trust inválido, conforme LC-38 {CAT:77}.
+
+## 7. Consumidores, dispatch e cron
+
+São passos planejados. **Nada é habilitado por este documento.** Cada passo diz a autorização que exige.
+
+| # | Passo | Exige | Pressupõe |
+| --- | --- | --- | --- |
+| A-1 | Inventário dos consumidores: quem, de qual registry e por qual referência hoje | owner e donos dos consumidores | **[ND]** sem tarefa (D-KI38-2) |
+| A-2 | Jornada do consumidor publicada e contrato de verificação republicado | KI-40 aceita; DEC-35 | PC-01 |
+| A-3 | Primeiro consumidor, num ambiente, por digest ou por `stable` | GO (F8), D-KI38-2 e janela de adoção (D-KI38-1) | GR-1 a GR-5 e GR-7 cumpridos e os componentes de GR-6 anteriores à adoção (§5.2) |
+| A-4 | Verificação pelo consumidor: digest, assinatura, SPDX e provenance pelo contrato aceito | KI-40, critério 1 | PC-01 |
+| A-5 | Demais consumidores, na ordem decidida | D-KI38-2 | A-3 sem gatilho do §5.1 |
+
+**Dispatch.** **[REQ]** Os workflows rodam por dispatch no SHA autorizado, e o cron só vem depois dos runs manuais {RM:115}. Cada sessão AWS precisa da janela registrada pelo owner que a autoriza {CL09:834}. **[PROP]** A ordem abaixo segue a cadeia AWS-2 {RM:141-152} e a M4-01 {RM:115}:
+
+| # | Workflow | Tarefa | Autorização exigida |
+| --- | --- | --- | --- |
+| D-1 | CI, sem AWS | IN-13 | dispara no push do `develop`, pela DEC-08 (a) |
+| D-2 | build e publicação DEV | KI-24 | janela do owner; as permissões de publicação, ainda não concedidas {RM:115} |
+| D-3 | promoção DEV | KI-21 | janela do owner, com o anexo G1 {K30:389} |
+| D-4 | saúde por dispatch | KI-34 | janela do owner se a leitura assumir a operator, pela D-KI33-5, proposta {K33:446-453} |
+| D-5 | promoção HOM | KI-27 | janela HOM do owner e a D8 |
+| D-6 | recovery | KI-29 | janela do owner por rollback (D-KI38-5) |
+| D-7 | cron | — | D-KI38-3 |
+
+**[REQ]** Pelo protocolo G1 aceito, os workflows futuros de HOM, de `repair` e de recovery usam o mesmo nome literal de grupo por destino que a KI-21 {K30:313}.
+
+**Cron.**
+
+- **[REQ]** Nenhum cron sem os runs manuais e sem decisão de operação {RM:115}.
+- **[PROP]** Com o modelo atual, cada escrita pela operator depende de uma janela registrada pelo owner {CL09:834}. Um cron que escreva precisa de outro modelo de autorização, por emenda da CL-09 §10, decidida pelo owner. Um cron só de leitura, como a saúde, não escreve. A proposta da KI-33 só o admite depois dos runs manuais e com autorização específica {K33:388}, e, na alternativa (a) da D-KI33-6, põe a leitura no grupo do destino {K33:451}. Os critérios de ativação são a D-KI38-3.
+
+## 8. Responsabilidades, decisões e checklist
+
+### 8.1 Papéis vigentes
+
+| Papel | Quem | O que faz neste plano |
+| --- | --- | --- |
+| owner | o owner | decide, autoriza cada janela, aplica a IaC, assina ou recusa o checklist, registra GO ou NO_GO |
+| Conductor | Kiro Conductor | registra, despacha, publica registros e mantém o Work Ledger |
+| revisor e conferente | Codex | revisa no SHA exato e faz o read-back de publicações |
+| implementador | o designado pelo Conductor em cada tarefa | entrega os recortes; não aceita a própria entrega |
+| operador | quem conduz a janela {CL09:834} | executa a sequência registrada |
+
+### 8.2 Decisões existentes reutilizadas [DEC]
+
+| Decisão | Tema | Estado | Gate |
+| --- | --- | --- | --- |
+| D8 / DEC-16 | revisor humano em HOM {DP:62} | aberta {LEV:123-124} | GR-3 |
+| D10 / DEC-20 | convenção de commits e `CONTRIBUTING.md` {DP:64} | aberta {LEV:132-133} | GR-7 |
+| D12 / DEC-18 | SBOM Analytics e HGC-04 {DP:66} | aberta {LEV:129-130}; exclusão não aprovada {I18:152} | §8.3 |
+| D7 / DEC-19 | ADR-0001 | aberta {LEV:132-133} | GR-7 |
+| D5 | produtores aceitos | **decidida**, opção A ([#12 §10](https://github.com/alric-corp/alric-containers-image-base-v2/issues/12)); registro no roadmap pendente {RM:172} | GR-2 |
+| DEC-08 | publicação do `develop` | **decidida** | GR-7, F3 |
+| DEC-31 | Settings | **(a) em princípio**, sem aplicação | GR-7 |
+| DEC-10, DEC-11, DEC-12, DEC-39 | inventário, conformance, apply, trusts | abertas {K30:384} | F0, F1 |
+| DEC-13 | controles da fundação, P-6 | aberta {LEV:117-118} | PC-04, PC-05 |
+| DEC-15 | `Approval` DEV | aberta {LEV:82-87} | GR-5 |
+| DEC-17 | P1 a P3 | aberta {LEV:126-127} | GR-4 |
+| DEC-23, DEC-35 | exceções de vulnerabilidade; Sigstore | abertas {LEV:89-94} {LEV:159-163} | GR-5, PC-01 |
+| DEC-24 | APKs | aberta {LEV:138-139} | §8.3 |
+| O-1 | invocação única {CL09:1012} | aberta | PC-03 |
+| D-KI30-1 | escritor estranho {K30:421} | aberta | I-03 |
+| RD-01 a RD-12 | retenção {K41:6} | abertas | PC-05, §6.4 |
+| D-KI42-1 a D-KI42-3 | pendências do lifecycle {K42:19-22} | abertas | GR-1 |
+| D-IN17-1 | identidade dos agentes no GitHub {I17:817} | aberta | GR-7 |
+| D-KI33-1 a D-KI33-8 | saúde, na proposta da KI-33 {K33:446-453} | propostas, sem aceite | PC-02 |
+
+### 8.3 Itens opcionais e D12
+
+**Nenhuma exclusão é aprovada aqui** (critério 3). **[REQ]** O roadmap põe fora da definição de pronto, "por decisão separada", o paralelismo físico por unidade, o SBOM Analytics e o HGC-04, e o site {RM:26}. A IN-18 lê a exclusão do analytics como condicionada à D12, ainda pendente {I18:152}.
+
+| Item | Decisão | Opções | Efeito no GO |
+| --- | --- | --- | --- |
+| D12: SBOM Analytics e HGC-04 | DEC-18 {LEV:129-130} | as registradas na IN-18 {I18:82} | **[REQ]** nenhuma opção exige trabalho antes de R6 {I18:105}; mas a decisão vem antes da entrada em operação {RM:180} |
+| paralelismo físico por unidade | D-KI38-4, nova | (a) confirmar fora do pronto; (b) exigir antes do GO | (a) nenhum; (b) um gate novo, sem tarefa |
+| site de documentação | D-KI38-4, nova; D-IN18-1 trata dos alertas | (a) confirmar fora do pronto; (b) exigir como destino da PC-01 | (a) a PC-01 publica no destino que a KI-40 definir; (b) um gate novo |
+| APKs (KI-17) | DEC-24 {LEV:138-139} | as da DEC-24 | o levantamento recomenda decidir antes de operar {LEV:139} |
+
+**Melhoria opcional não vira requisito.** Um item só passa a ser condição do GO por registro do owner.
+
+### 8.4 Decisões novas, propostas [DEC]
+
+Nenhuma DEC do levantamento nem decisão de entrega aceita cobre os temas abaixo. As recomendações são opinião do autor; a escolha é do owner.
+
+| ID | Pergunta | Opções | Recomendação do autor |
+| --- | --- | --- | --- |
+| D-KI38-1 | Janela e forma do GO da entrada em operação | (a) um GO único para todos os ambientes, sobre o checklist do §8.5, válido para o SHA, a configuração e as evidências citadas; (b) um GO por ambiente, DEV antes de HOM, o que exige emenda do §1 do roadmap {RM:14} | (a): é o que o §1 do roadmap pede |
+| D-KI38-2 | Consumidores: quais, em que ordem, de qual ambiente e por qual referência | referência: (a) digest pinado; (b) tag `stable`; (c) por consumidor. Ambiente: DEV, HOM ou ambos | (a): o verificador da V2 trabalha por digest exato, nunca por tag {C14:14}, e uma promoção legítima durante a adoção não move um consumidor pinado. Com (b), a adoção exige congelar as promoções (§5) |
+| D-KI38-3 | Critérios de ativação do cron | (a) nenhum cron por ora: só dispatch em janela. Como adiamento, o componente cron de GR-6 continua em LACUNA; excluir o cron da definição de pronto exige emenda explícita do R6 {RM:23}; (b) cron só de leitura, como a saúde, depois dos runs manuais; (c) cron de escrita, com emenda da CL-09 §10 | (b), enquanto lease e fencing estiverem OPEN {CL09:1033} |
+| D-KI38-4 | Confirmar as exclusões do §1 do roadmap que não têm DEC: paralelismo físico e site | (a) confirmar fora do pronto; (b) exigir antes do GO | (a), registrada pelo owner, como pede a IN-18 para a D12 |
+| D-KI38-5 | Gatilho e autoridade do rollback depois do GO | (a) o owner decide cada rollback e abre a janela; (b) uma autorização prévia do owner para um alvo nomeado e um prazo, com emenda da CL-09 §10 | (a), até a KI-29 aceita |
+
+Como cada regra funciona em cada alternativa (lição 1):
+
+- **D-KI38-1 (a)** cabe no plano como está. **D-KI38-1 (b)** exige a emenda antes do GO de DEV.
+- **D-KI38-2 (a)** cabe no plano como está. **D-KI38-2 (b)** exige o congelamento do §5 durante a adoção, e **D-KI38-2 (c)** o exige para os consumidores por tag.
+- **D-KI38-3 (a)** é adiamento. O componente cron de GR-6 continua em LACUNA, e R6 não se cumpre enquanto ele estiver aberto (§5.2). Tirar o cron da definição de pronto exige emenda explícita do R6 {RM:23}, pelo integrador, com decisão do owner. Este plano não a propõe nem a escolhe.
+- **D-KI38-3 (b)** produz um cron só de leitura. O R6 não diz quais workflows têm cron {RM:23}, então o owner registra, na própria D-KI38-3, se esse cron basta para o componente.
+- **D-KI38-3 (c)** e **D-KI38-5 (b)** exigem emenda da CL-09 antes de valer. **D-KI38-5 (a)** cabe no plano como está.
+- **D-KI38-4 (a)** cabe no plano como está. **D-KI38-4 (b)** acrescenta um gate novo, ainda sem tarefa (§8.3).
+
+### 8.5 Checklist de evidências (entregável do §9)
+
+Este checklist **não está preenchido**. Quem preenche é a KI-39, no ensaio, e quem assina ou recusa é o owner. Cada linha recebe "sim", "não" ou "não se aplica", com a evidência citada por link, SHA ou SHA-256 de pacote.
+
+| # | Item | Gate | Evidência | Quem fornece | Quem confere |
+| --- | --- | --- | --- | --- | --- |
+| CK-01 | Suíte verde e matriz de paridade aceita | GR-1 | relatório da suíte no SHA; matriz aceita | implementador | Codex |
+| CK-02 | R2: relatório da CLI e leitura independente | GR-2 | relatórios e pacote da janela | operador; Kiro | Codex |
+| CK-03 | R3: execução HOM e D8 registrada | GR-3 | relatório HOM; registro da DEC-16 | operador | outro agente |
+| CK-04 | R4: recovery controlado, com recusa | GR-4 | relatórios do §6.6 | operador | outro agente |
+| CK-05 | R5: run verde e registro de release lido | GR-5 | run e leitura por digest | implementador | Codex |
+| CK-06 | R6: runbook executado no ensaio | GR-6 | registro do ensaio | KI-39 | Codex |
+| CK-07 | R7: PR mergeado em `main` com CI verde | GR-7 | GET do PR, do merge e dos `check-runs` | Conductor | Codex |
+| CK-08 | Documentação do consumidor e contrato republicados | PC-01 | publicação no destino aprovado | KI-40 | Codex |
+| CK-09 | Saúde SAUDÁVEL calculada de leituras concluídas | PC-02 | relatório da saúde | KI-34 | Codex |
+| CK-10 | Janela de entrada registrada, com o anexo G1 | PC-03 | registro do owner | Conductor | owner |
+| CK-11 | Protocolo de leitura independente aplicado | PC-04 | pacote de leitura | Kiro | Codex |
+| CK-12 | Retenção aplicada e lida de volta | PC-05 | read-back | owner aplica; KI-09 lê | Codex |
+| CK-13 | Kill switch conferido nos dois ambientes | PC-06 | políticas no SHA do GO | Conductor | Codex |
+| CK-14 | Alvo de rollback presente por read-back | §6.4 | recibo e digest, com instante | operador | outro agente |
+| CK-15 | Decisões do §8.2 a §8.4 que o GO exige, registradas | §8 | registros do owner | Conductor | owner |
+| CK-16 | Consumidores, ordem e referência decididos | D-KI38-2 | registro do owner | owner | Conductor |
+
+## 9. Brief proposto ENTRADA-ENSAIO (KI-39)
+
+**[PROP]** Este brief não despacha o ensaio. Ele diz o que falta para que a KI-39 possa ser despachada.
+
+**Objetivo.** Executar o plano num ensaio autorizado, demonstrar os pontos de parada e o recovery da V2 e colher o checklist do §8.5 para o owner (KI-39 §2 e §7).
+
+**O que falta**, pela lista do §6 da KI-39:
+
+| Dependência | Exigência da KI-39 | Estado em 2026-11-02 |
+| --- | --- | --- |
+| KI-38 | entrega aceita e base integrada | este documento, em revisão |
+| KI-35 | entrega aceita e base integrada | sem entrega |
+| KI-34 | entrega aceita e base integrada | sem entrega aceita; a definição da KI-33 é proposta {K33:10} |
+| KI-40 | entrega aceita e base integrada | sem entrega |
+| KI-37 | entrega aceita e base integrada | sem entrega aceita; a definição da KI-36 é proposta {K36:6} |
+| IN-17 | configuração e publicação decididas e evidenciadas | proposta aceita; DEC-08 decidida; DEC-31 em princípio; R7 em LACUNA {I17:870} |
+| KI-41 | política e aplicação futura confirmadas | proposta aceita; RD-01 a RD-12 abertas; nada aplicado {K41:104} |
+| KI-29 | entrega aceita e base integrada | sem entrega aceita; a definição da KI-28 é proposta {K28:26-29} |
+
+Além da lista, a admissão do ensaio é a do §5.2:
+
+- GR-1 a GR-5 e GR-7 cumpridos;
+- os componentes de GR-6 marcados "antes do ensaio";
+- as decisões D-KI38-1 a D-KI38-5 registradas;
+- a autorização do owner para o ensaio e para cada janela com efeito real.
+
+**GR-6 não entra na admissão:** o ensaio produz parte da evidência dele. O checklist não é preenchido antes do ensaio, e nenhuma autorização de efeito real é dispensada.
+
+**Escopo do ensaio:**
+
+1. Conferir cada linha do checklist contra a evidência aceita.
+2. Executar o runbook de entrada, na janela do owner.
+3. Demonstrar pelo menos um ponto de parada de cada tipo: NO_GO, interrupção e alvo ausente.
+4. Executar um recovery da V2 com recusa e com sucesso (§6.6).
+5. Confirmar a verificação pelo consumidor (A-4) com a imagem e o digest da V2.
+
+**Fora:**
+
+- apontar consumidor fora da decisão do owner;
+- habilitar cron;
+- reativar a V1, que não existe mais;
+- trocar o aceite técnico por checklist vazio (KI-39 §5).
+
+**Aceite:** revisão do Codex no SHA exato; GO ou NO_GO só do owner, sem declaração automática de pronto (KI-39 §7). R6 continua exigido por inteiro na conclusão (§5.2).
+
+## 10. Lacunas de validação abertas
+
+| ID | Lacuna | Gate | Tarefa |
+| --- | --- | --- | --- |
+| LV-01 | provas offline dos cenários sem prova | GR-1 | KI-36, proposta; depois as tarefas que ela indicar |
+| LV-02 | paridade hospedada (M4-05) | GR-1 | KI-37 |
+| LV-03 | AWS-1: inventário, apply, read-back, conformidade S3 | GR-2 | KI-09, KI-08 |
+| LV-04 | AWS-2: CLI, ECR, build, gates, publicação, workflow DEV | GR-2, GR-5 | CO-05, CO-07, CO-08, KI-10, KI-20 a KI-24, KI-21 |
+| LV-05 | ambiente e execução HOM | GR-3 | KI-26, KI-27 |
+| LV-06 | contrato operacional e execução de recovery | GR-4 | KI-28, proposta; KI-29 |
+| LV-07 | identidade e janela de recovery | GR-4 | sem tarefa própria; KI-29 com a KI-31 como entrada |
+| LV-08 | saúde e alertas | PC-02 | KI-33, proposta; KI-34 |
+| LV-09 | runbooks ensaiados | GR-6 | KI-35 |
+| LV-10 | documentação do consumidor e contrato republicado | PC-01 | KI-40; CL-14, incrementos 2 e 3 |
+| LV-11 | retenção aplicada | PC-05 | sem tarefa: recorte KI-41-APL sem ID {K41:660} |
+| LV-12 | protocolo de leitura independente | PC-04 | KI-32, proposta |
+| LV-13 | lease e fencing | PC-03 | sem tarefa: OPEN {CL09:1033} |
+| LV-14 | inventário dos consumidores | A-1 | sem tarefa (D-KI38-2) |
+| LV-15 | `main`, CI na `main` e PR de R7 | GR-7 | IN-17, plano; IN-13 |
+| LV-16 | aplicação dos Settings | GR-7 | sem tarefa: a IN-17 registra que a aplicação ainda não tem tarefa {I17:876} |
+| LV-17 | D5 registrada no roadmap | GR-2 | IN-12, recorte da D5 |
+| LV-18 | kill switch em invocação em curso | PC-06 | **[PREM]**: CO-05 |
+| LV-19 | V2 indisponível sem fallback | §6.5 | sem tarefa: limite declarado |
+
+## 11. Lições do owner
+
+1. **lição 1:** cada decisão nova diz o que cada opção exige (§8.4). O rollback vale para as opções da RD-01, da RD-05 e da RD-11 (§6.4), e a adoção vale para digest ou tag (§6.5, §7).
+2. **lição 2:** este plano não introduz semântica nova de serviço. A que usa vem das entregas aceitas que leram a documentação oficial, como os limites do plano do GitHub {I17:79} e o cancelamento no Actions {K30:275}. O que não tem fonte é [ND] ou [PREM] (PC-06, §6.5).
+3. **lição 3:** exemplo não é limite. O ensaio com um consumidor não prova os demais, e a adoção é por consumidor (A-5). R4 é exigido em cada ambiente consumido (§6.6). O recovery vale para a release inteira, com todas as unidades dela {CL05:66}.
+4. **lição 4:** a tabela do §4 diz o mecanismo e o limite de cada garantia.
+5. **lição 5:** registrar o motivo ou pedir uma janela é requisição. A prova é a leitura posterior por outro agente (CK-02, CK-14).
+6. **lição 6:** o §5 separa o instante da leitura, a validade do GO e a janela de adoção, com a promoção intercalada.
+7. **lição 7:** os papéis do §8.1 são os vigentes. O plano cobre S3 e ECR, DEV, HOM e recovery, e separa ausência de indeterminação (§6.3).
+8. **lição 8:** cada leitura e escrita do rollback se liga ao ambiente de entrada (§6.3), e cada leitura do GitHub ao repositório que nomeia (§0.3).
+
+## 12. Premissas e dados indisponíveis
+
+| ID | Marca | Item | Quem confirma |
+| --- | --- | --- | --- |
+| N-01 | [ND] | consumidores, registry e referência atuais | owner e donos dos consumidores |
+| N-02 | [ND] | efeito do recovery sobre o `stable` | KI-28 e KI-29 |
+| N-03 | [ND] | identidade, janela e executor de recovery e de HOM | KI-29, KI-26, KI-27 |
+| N-04 | [PREM] | o kill switch não interrompe uma invocação em curso | testes da CO-05 |
+| N-05 | [ND] | cópia ou cache dos consumidores para a V2 indisponível | owner e donos dos consumidores |
+| N-06 | [ND] | o destino aprovado da documentação do consumidor | KI-40; D-KI38-4 |
+
+## 13. O que este documento não afirma
+
+- que algum gate esteja cumprido, ou que a V2 esteja pronta;
+- que exista procedimento, comando, workflow ou janela de recovery;
+- que algum consumidor tenha sido apontado, consultado ou inventariado;
+- que alguma proposta sem aceite (KI-28, KI-31, KI-32, KI-33, KI-36) valha como requisito;
+- que a V1 sirva de fallback: ela não existe mais;
+- que um cron esteja autorizado ou que o checklist esteja preenchido;
+- que alguma exclusão de escopo esteja aprovada.
