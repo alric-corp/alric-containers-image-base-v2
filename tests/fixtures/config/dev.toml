@@ -1,0 +1,21 @@
+# Factory Distroless V2: operational configuration (CL-09, schema_version 1).
+schema_version = 1
+
+[environments.DEV]
+account = "712107929769"
+region = "us-east-1"
+profile = "itau-github-repo-factory-distroless-v2"
+role_arn = "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
+policies_dir = "../../../policies"
+clock = "system"
+authorized_window = "dev-2026102401"
+
+[environments.DEV.records]
+bucket = "712107929769-distroless-v2-records-dev"
+base_prefix = ""
+policy_deny_sids = ["DenyInsecureTransport", "DenyUnconditionalRecordWrite",
+                    "DenyRecordWriteWithOtherCondition", "DenyRecordDeletion",
+                    "DenyVersioningChange", "DenyLifecycleConfiguration"]
+
+[environments.DEV.registry]
+repository_prefix = "image-base-"
