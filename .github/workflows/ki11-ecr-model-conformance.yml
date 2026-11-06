@@ -1,0 +1,233 @@
+# KI-11 phase 1: the ECR model-conformance catalog against hosted ECR, by manual dispatch only.
+#
+# One job assumes the single pipeline role of #20 through GitHub OIDC, with the identity mechanism of
+# the KI-21 workflow: the role ARN from a repository variable, a fresh OIDC token written to a job file
+# and a web identity profile. It then runs hosted/ecr_model_conformance/harness.py --backend real, which
+# checks the caller with sts:GetCallerIdentity before any ECR request, creates and deletes only test
+# repositories under the configured prefix, and writes a masked report (ROTEIRO §7).
+#
+# Running it needs, beforehand: this file on develop (the default branch), the owner's detailed
+# authorisation, the role's inline policy with the 11 actions of controls.PHASE1_IAM_ACTIONS on the test
+# prefix, the owner's read-back of the role, and the four repository variables of the step "Check the
+# configuration". No account, role, prefix or bucket is written here. The only evidence is the masked
+# report, uploaded as an artifact of this run; nothing is written to S3.
+#
+# Every configuration value is checked before the OIDC token is requested; a missing or malformed value
+# stops the job with no token and no AWS request. The check also keeps a value with a line break from
+# carrying a workflow command into the log: it guards against injection, it is not masking.
+#
+# Credentials and identifiers are treated apart. The OIDC token, the temporary credentials of the session
+# and any key or password never reach a log, the report or the artifact: the token lives in a private file
+# of the job, is removed when the harness ends, and no repository secret is read. The identifiers
+# (account, region, role ARN and name, prefix) are configuration: they may be shown in the job log. What
+# leaves the job, the masked report, has them replaced by fixed markers, and a report with residue is not
+# written.
+name: KI-11 ECR model conformance (manual dispatch)
+
+run-name: KI-11 ECR model conformance window ${{ inputs.window }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA to run; must be the head of the dispatched branch
+        required: true
+        type: string
+      window:
+        description: Window identifier of the owner's authorisation, ^[a-z0-9][a-z0-9-]{2,62}$
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  conformance:
+    name: ECR model conformance (phase 1)
+    runs-on: ubuntu-24.04
+    # Not less than the sum of the step limits below, so that a step limit, never the job limit, ends
+    # the harness, and its own cleanup runs to the end.
+    timeout-minutes: 160
+    # No environment: an environment changes the subject of the OIDC token, and the trust of the role
+    # (DEC-37) admits only the branch subject.
+    permissions:
+      contents: read
+      id-token: write
+    # One run of this conformance at a time; a new dispatch never cancels a run in progress, so the
+    # cleanup of a running harness is not interrupted (it waits as the single pending run).
+    concurrency:
+      group: factory-v2-ki11-ecr-model-conformance
+      cancel-in-progress: false
+    env:
+      DISPATCH_SHA: ${{ inputs.sha }}
+      DISPATCH_WINDOW: ${{ inputs.window }}
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - name: Record the start of the run
+        timeout-minutes: 2
+        run: |
+          {
+            echo "run ${GITHUB_RUN_ID} attempt ${GITHUB_RUN_ATTEMPT}, event ${GITHUB_EVENT_NAME}"
+            echo "ref ${GITHUB_REF} at ${GITHUB_SHA}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the dispatch inputs
+        timeout-minutes: 2
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "only a manual dispatch runs this job"
+          # The trust of the role admits only refs/heads/* (DEC-37); a tag gives another subject.
+          [[ "$GITHUB_REF" =~ ^refs/heads/.+$ ]] || fail "dispatch on a branch"
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "sha must be 40 lowercase hexadecimal digits"
+          [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "sha is not the head of the dispatched branch"
+          [[ "$DISPATCH_WINDOW" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]] || fail "window does not match ^[a-z0-9][a-z0-9-]{2,62}$"
+          echo "inputs accepted"
+
+      - name: Check the configuration
+        timeout-minutes: 2
+        # The only step that sees the repository variables. The account, the role ARN and name, the prefix
+        # and the region are configuration, not credentials (owner's decision of 2026-11-05, #9): GitHub
+        # does not mask variables and prints the env of a step in the header of that step, so they may
+        # appear there, and that is not treated as a leak. The add-mask below is only a defence for what
+        # the later steps print; it does not hide what the runner has already printed, the header of this
+        # step included. Every later step reads the values from files of the job. No credential comes
+        # through here: the OIDC token has its own file (step "Run the catalog against hosted ECR").
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          FACTORY_V2_DEV_ECR_TEST_PREFIX: ${{ vars.FACTORY_V2_DEV_ECR_TEST_PREFIX }}
+          FACTORY_V2_DEV_ECR_TEST_REGION: ${{ vars.FACTORY_V2_DEV_ECR_TEST_REGION }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          account="$FACTORY_V2_DEV_ACCOUNT"
+          role_arn="$FACTORY_V2_DEV_OPERATOR_ROLE_ARN"
+          prefix="$FACTORY_V2_DEV_ECR_TEST_PREFIX"
+          region="$FACTORY_V2_DEV_ECR_TEST_REGION"
+          [ -n "$account" ] && [ -n "$role_arn" ] && [ -n "$prefix" ] && [ -n "$region" ] \
+            || fail "the repository variables FACTORY_V2_DEV_ACCOUNT, FACTORY_V2_DEV_OPERATOR_ROLE_ARN, FACTORY_V2_DEV_ECR_TEST_PREFIX and FACTORY_V2_DEV_ECR_TEST_REGION must be set"
+          # The formats of real_backend.RealConfig, checked before any value reaches the log or a file (a
+          # value with a newline could carry a workflow command). The messages never repeat a value. The
+          # harness checks again, with the foundation names, in the step "Check the configuration and the
+          # catalog".
+          [[ "$account" =~ ^[0-9]{12}$ ]] || fail "FACTORY_V2_DEV_ACCOUNT is not 12 digits"
+          [[ "$role_arn" =~ ^arn:aws:iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_-]{1,64})$ ]] \
+            || fail "FACTORY_V2_DEV_OPERATOR_ROLE_ARN is not an IAM role ARN without a path"
+          [ "${BASH_REMATCH[1]}" = "$account" ] || fail "the role ARN is not in FACTORY_V2_DEV_ACCOUNT"
+          role_name="${BASH_REMATCH[2]}"
+          [[ "$prefix" =~ ^[a-z0-9]+((\.|_|__|-+|/)[a-z0-9]+)*(-|/)$ ]] && [ "${#prefix}" -le 120 ] \
+            || fail "FACTORY_V2_DEV_ECR_TEST_PREFIX is malformed"
+          [[ "$region" =~ ^[a-z]{2}-[a-z]+-[0-9]$ ]] || fail "FACTORY_V2_DEV_ECR_TEST_REGION is malformed"
+          for value in "$account" "$role_arn" "$role_name" "$prefix"; do echo "::add-mask::${value}"; done
+          umask 077
+          base="$RUNNER_TEMP/ki11"
+          mkdir -p "$base/config" "$base/identity" "$base/run"
+          printf '%s' "$account" > "$base/config/account"
+          printf '%s' "$role_arn" > "$base/config/role_arn"
+          printf '%s' "$prefix" > "$base/config/prefix"
+          printf '%s' "$region" > "$base/config/region"
+          echo "configuration accepted"
+
+      - name: Check out the requested commit
+        timeout-minutes: 10
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Confirm the checked-out commit
+        timeout-minutes: 2
+        run: |
+          [ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$DISPATCH_SHA" ] || { echo "::error::HEAD is not the requested commit"; exit 1; }
+          if git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null; then echo "::error::the checkout is not detached"; exit 1; fi
+          [ -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain)" ] || { echo "::error::the checkout is not clean"; exit 1; }
+          echo "checkout at ${DISPATCH_SHA}, detached and clean"
+
+      - name: Set up Python
+        timeout-minutes: 10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the package with the aws extra
+        timeout-minutes: 10
+        run: |
+          # As the CI (ci.yml): the package of this checkout with its aws extra, from the package index.
+          cd "$GITHUB_WORKSPACE" || exit 1
+          python -m pip install '.[aws]'
+
+      - name: Check the configuration and the catalog
+        timeout-minutes: 5
+        run: |
+          # No client, no request: the configuration rules (prefix against the foundation names) and the
+          # self-checks of the catalog, the matrix and the phase-1 tables.
+          base="$RUNNER_TEMP/ki11"
+          cd "$GITHUB_WORKSPACE" || exit 1
+          python -E -s -m hosted.ecr_model_conformance.harness --backend real --check-config \
+            --account "$(cat "$base/config/account")" --role-arn "$(cat "$base/config/role_arn")" \
+            --session-name "github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-ki11" \
+            --region "$(cat "$base/config/region")" --prefix "$(cat "$base/config/prefix")" \
+            --run-token "r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" \
+            --window "$DISPATCH_WINDOW"
+
+      - name: Prepare the web identity profile
+        timeout-minutes: 2
+        run: |
+          base="$RUNNER_TEMP/ki11"
+          umask 077
+          printf '%s\n' \
+            "[profile factory-v2-dev-operator]" \
+            "role_arn = $(cat "$base/config/role_arn")" \
+            "web_identity_token_file = $base/identity/oidc-token" \
+            "role_session_name = github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-ki11" \
+            "region = $(cat "$base/config/region")" > "$base/identity/aws-config"
+          echo "profile ready"
+
+      - name: Run the catalog against hosted ECR
+        timeout-minutes: 100
+        run: |
+          base="$RUNNER_TEMP/ki11"
+          python_bin="$(command -v python)"
+          umask 077
+          python3 -I "$GITHUB_WORKSPACE/hosted/ecr_model_conformance/oidc_token.py" "$base/identity/oidc-token"
+          cd "$GITHUB_WORKSPACE" || exit 1
+          rc=0
+          env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 AWS_EC2_METADATA_DISABLED=true \
+            AWS_CONFIG_FILE="$base/identity/aws-config" AWS_SHARED_CREDENTIALS_FILE="$base/identity/no-credentials" \
+            "$python_bin" -E -s -m hosted.ecr_model_conformance.harness --backend real \
+            --account "$(cat "$base/config/account")" --role-arn "$(cat "$base/config/role_arn")" \
+            --session-name "github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-ki11" \
+            --region "$(cat "$base/config/region")" --prefix "$(cat "$base/config/prefix")" \
+            --run-token "r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" \
+            --window "$DISPATCH_WINDOW" --profile factory-v2-dev-operator --report-dir "$base/report" || rc=$?
+          rm -f -- "$base/identity/oidc-token"
+          echo "$rc" > "$base/run/exit"
+          echo "harness exit status ${rc}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the masked report (retention pending RD-09)
+        # The only evidence of the run. always(): the report goes to the artifact store of GitHub, never to
+        # AWS, so a refusal, a failure or a cancellation keeps its evidence. Only report/ goes, which holds
+        # nothing but the masked report: never identity/, config/ or run/. The name carries the run and the
+        # attempt, so it is unique (artifact names must be unique; artifacts are immutable).
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-ki11-ecr-model-conformance-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ki11/report/
+          if-no-files-found: warn
+          include-hidden-files: false
+          # PENDING RD-09 (#36): the same retention as the KI-21 workflow, not a choice of this task.
+          retention-days: 90
+
+      - name: Verdict
+        timeout-minutes: 2
+        run: |
+          # The exit status of the harness (hosted/ecr_model_conformance/harness.py, EXIT_*): 0 only when
+          # every executed scenario conforms and every cleanup was confirmed.
+          rc="$(cat "$RUNNER_TEMP/ki11/run/exit")"
+          echo "harness exit status ${rc}" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
