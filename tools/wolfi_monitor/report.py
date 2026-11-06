@@ -7,6 +7,11 @@ Alarm rule (KI-17 slice 1): an announced withdrawal that reaches a locked APK
 is a finding (``ACHADO``). A missing recipe alone is never a finding: with the
 origin mapped to a recipe there is nothing to report, and without it the result
 is ``INCONCLUSIVO``, never "no risk".
+
+Slice 1b: a mapping row whose origin has no recipe in the tree read also gets
+``missing_recipe``, the clause of notice 78666 with the build date and an
+estimated removal, marked as an inference (``policy.py``). It changes no
+verdict, reason, level or exit status.
 """
 import collections
 import hashlib
@@ -14,7 +19,7 @@ import json
 import os
 import re
 
-from . import __version__, apkindex, fetch, locks, observations, recipes, withdrawals
+from . import __version__, apkindex, fetch, locks, observations, policy, recipes, withdrawals
 from .observations import READ, STATE_FAILED, STATE_READ, STATE_UNORDERED
 
 REPORT_SCHEMA = 1
@@ -37,6 +42,11 @@ BINDING = {
         {'what': 'locks apko das imagens',
          'where': 'arquivos locais indicados no manifesto de locks',
          'verified_by': 'SHA-256 de cada lock contra o expected_sha256 obrigatório do manifesto'},
+        {'what': 'política de remoção do Wolfi (aviso 78666, avisos mensais, FAQ e o corte da lista de 11/11)',
+         'where': 'referência fixa em policy.py, lida por GET no adendo de 2026-11-04; nenhuma leitura nesta '
+                  'execução',
+         'verified_by': 'URL, janela e SHA-256 de cada leitura no relatório (mapping.missing_recipe_rule); os testes '
+                        'conferem cada trecho contra os textos gravados'},
     ],
     'writes': [{'what': 'relatório e entradas', 'where': 'diretório local --saida', 'verified_by': 'SHA-256 '
                 'de entradas.jsonl no próprio relatório; cada arquivo gravado por arquivo temporário e os.replace, '
@@ -55,6 +65,10 @@ NOT_COVERED = [
     'um manifesto de locks sem nenhum lock não prova cobertura de imagens (ver lock_manifest.locks)',
     'repeated: true diz que o estado já estava no relatório anterior, não que a coleta é posterior '
     '(ver source_window dos dois relatórios)',
+    'remoção pela cláusula da receita ausente (78666): a data é estimativa a partir de uma única lista, e as '
+    'exceções da política não são verificáveis publicamente; a lista confirma o anúncio e a data planejada, '
+    'não a execução; ja_passou significa apenas leitura posterior ao dia estimado; não comprova execução, '
+    'exceção ou causa da permanência do pacote no índice',
 ]
 
 
@@ -353,6 +367,7 @@ def _mapping(collected, loaded_locks, key_path, key_sha, previous, generated_at,
                 reasons.append('a chave publicada hoje difere da chave fixada' if result['state'] == STATE_READ
                                else 'chave publicada com leituras sem ordem demonstrada, e uma delas difere '
                                     'da chave fixada')
+    index_reads = {}
     indexes_seen = [item for item in collected if item[2]['kind'] == 'apkindex']
     for arch, items in _grouped(indexes_seen, _index_id):
         result = observations.resolve(items, ids)
@@ -367,6 +382,9 @@ def _mapping(collected, loaded_locks, key_path, key_sha, previous, generated_at,
             index = _verified_index(current[0], current[2], arch, anchor, attempt)
             if index is not None:
                 indexes[arch] = index
+                index_reads[arch] = {'started_at': current[2].get('started_at'),
+                                     'finished_at': current[2].get('finished_at'),
+                                     'declared': current[2].get('obtained_at_declared')}
             info.update({k: attempt.get(k) for k in ('label', 'url', 'outcome', 'sha256', 'last_modified',
                                                      'fetched_at', 'verification', 'description', 'records')})
             if index is None:
@@ -422,6 +440,10 @@ def _mapping(collected, loaded_locks, key_path, key_sha, previous, generated_at,
                 cache[key] = recipes.map_package(key[0], key[1], indexes.get(key[2]), tree)
                 cache[key]['architecture'] = key[2]
     rows = [cache[k] for k in sorted(cache)]
+    for row in rows:
+        block = policy.assess(row, indexes.get(row['architecture']), index_reads.get(row['architecture']))
+        if block is not None:
+            row['missing_recipe'] = block
     previous_first_seen = (previous or {}).get('mapping', {}).get('first_seen', {})
     first_seen = {}
     for row in rows:
@@ -442,6 +464,8 @@ def _mapping(collected, loaded_locks, key_path, key_sha, previous, generated_at,
         'naive_404_without_alarm': sorted({(r['name'], r['recipe']) for r in naive if r['level'] == 'ok'}),
         'naive_404_count': len(naive),
         'inconclusive': inconclusive, 'rows': rows, 'first_seen': first_seen, 'sources': sources,
+        'missing_recipe_rule': {**policy.reference(),
+                                'rows': sum(1 for r in rows if 'missing_recipe' in r)},
     }
 
 
@@ -607,6 +631,44 @@ def _sha_file(path):
         return hashlib.sha256(handle.read()).hexdigest()
 
 
+def _missing_recipe_markdown(mapping):
+    rule = mapping.get('missing_recipe_rule')
+    if not rule:
+        return []
+    clause, method = rule['clause'], rule['method']
+    rows = [r for r in mapping['rows'] if 'missing_recipe' in r]
+    lines = ['', '## Receita ausente: cláusula do aviso 78666', '',
+             f'> "{clause["quote"]}"', '',
+             f'- Fonte: {clause["url"]}, lida por GET de {clause["read"]["started_at"]} a '
+             f'{clause["read"]["finished_at"]}, corpo SHA-256 `{clause["read"]["body_sha256"]}`. Os avisos mensais '
+             f'não repetem a cláusula: falam só de versões que não são a mais nova.',
+             '- A remoção é possível, não certa: as exceções da política (dependência de outro pacote do Wolfi, uso '
+             'em imagens da Chainguard, pull de cliente nos últimos 90 dias) não são verificáveis publicamente.',
+             f'- **A data é estimativa (inferência):** {method["estimate"]}; distância {method["offset"]}. O corte foi '
+             f'observado numa única lista, a de 11/11. A lista confirma o anúncio e a data planejada, não a execução.',
+             '- Usar o mesmo corte para as duas regras é hipótese do modelo. O build seguinte ausente da lista só '
+             'limita o corte por cima se não for exceção; sua ausência não garante esse limite.',
+             '- Regra por estado: ' + '; '.join(f'`{s}` {v["rule"]}' for s, v in rule['by_state'].items()), '']
+    if not rows:
+        return lines + ['Nenhum pacote travado nesta situação.']
+    lines += ['| pacote | versão | arq. | estado | build (`t:`) | regra da versão | remoção estimada (inferência) | '
+              'dias depois do corte anterior | na leitura do índice | ação |',
+              '| --- | --- | --- | --- | --- | --- | --- | ---: | --- | --- |']
+    for row in rows:
+        block, est = row['missing_recipe'], row['missing_recipe'].get('estimate') or {}
+        after = est.get('days_after_previous_cut')
+        lines.append(f'| {row["name"]} | {row["version"]} | {row["architecture"]} | {row["recipe_state"]} | '
+                     f'{block["build_time"] or block["build_time_reason"]} | {block["version_rule"] or "—"} | '
+                     f'{est.get("removal") or "—"} | {"—" if after is None else after} | '
+                     f'{est.get("status") or "—"} | {block["action"]} |')
+    return lines + ['', '"Dias depois do corte anterior" é uma apresentação arredondada a duas casas. Para o gatilho '
+                        'abaixo de três dias, comparar os timestamps exatos: build_time < previous_cut + 72 horas '
+                        '(RUNBOOK §10); o valor exibido 3.0 pode ocultar uma margem menor. É uma hipótese por meses '
+                        'de calendário, sem comprovar remoção. "Na leitura do índice" compara o dia estimado com a '
+                        'janela do índice: futura, no_dia ou ja_passou. ja_passou significa apenas leitura posterior '
+                        'ao dia estimado; não comprova execução, exceção ou causa da permanência.']
+
+
 def render_markdown(report):
     w, m, v = report['withdrawal'], report['mapping'], report['verdict']
     lines = [
@@ -664,6 +726,7 @@ def render_markdown(report):
         for row in m['inconclusive'][:30]:
             lines.append(f'  - {row["name"]} {row["version"]} {row["architecture"]}: {row["recipe_state"]}, '
                          f'{row["index_presence"]} — {"; ".join(row["reasons"])}')
+        lines += _missing_recipe_markdown(m)
     pending = [o for o in report.get('observations', []) if o['state'] != 'read']
     if pending:
         lines += ['', '## Fontes sem leitura atual', '']

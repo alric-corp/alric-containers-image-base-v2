@@ -1,0 +1,145 @@
+C:Q1D0AHT96Xc+wVFgmtb+yZh3V+RYE=
+P:py3.14-cryptography
+V:46.0.7-r3
+A:x86_64
+S:2099129
+I:6524995
+T:cryptography is a package which provides cryptographic recipes and primitives to Python developers.
+L:Apache-2.0 OR BSD-3-Clause
+o:py3.14-cryptography
+m:wolfi
+t:1778593858
+c:7c12ef3d5f6b6247d663ff122bd692e3a264469d
+D:openssl-provider-legacy py3.14-cffi py3.14-typing-extensions python-3.14-base so:ld-linux-x86-64.so.2 so:libc.so.6 so:libcrypto.so.3 so:libgcc_s.so.1 so:libssl.so.3
+
+C:Q1WIyoNiKPvUk2n0M+XMMJuqg9IPM=
+P:libcmis
+V:0.6.2-r8
+A:x86_64
+S:858392
+I:2319010
+T:C/C++ CMIS client library
+L:GPL-2.0-or-later
+o:libcmis
+m:wolfi
+t:1778595333
+c:0fd2d0c98b9cc98d40824e76fe815d37aec5df97
+D:so:ld-linux-x86-64.so.2 so:libboost_program_options.so.1.91.0 so:libc.so.6 so:libcurl.so.4 so:libgcc_s.so.1 so:libstdc++.so.6 so:libxml2.so.16
+p:cmd:cmis-client=0.6.2-r8 so-ver:libcmis-0.6.so.6=0.6.2-r8 so-ver:libcmis-c-0.6.so.6=0.6.2-r8 so:libcmis-0.6.so.6=6 so:libcmis-c-0.6.so.6=6
+
+C:Q1RUvwFQi5HaqlQbh1NBMaAgQ1Eqs=
+P:go-1.25
+V:1.25.12-r0
+A:x86_64
+S:50439991
+I:161194621
+T:the Go programming language
+L:BSD-3-Clause
+o:go-1.25
+m:wolfi
+t:1783493128
+c:d9524dc9eca93e2a688278489f9648e0f48bb678
+D:bash build-base
+p:go=1.25.12-r0
+
+C:Q1fzbyXsJwR4fLX4v00XG+bbmasvM=
+P:go-1.25-doc
+V:1.25.12-r1
+A:x86_64
+S:151965
+I:535717
+T:go documentation
+L:BSD-3-Clause
+o:go-1.25
+m:wolfi
+t:1784740535
+c:f7bbc9791d0e844d73f18422f376115c6c270c60
+
+C:Q1E+f0Bx7yWhEXyRfmpUjS1ggbfvk=
+P:go-1.25
+V:1.25.12-r1
+A:x86_64
+S:50440668
+I:161194621
+T:the Go programming language
+L:BSD-3-Clause
+o:go-1.25
+m:wolfi
+t:1784740535
+c:f7bbc9791d0e844d73f18422f376115c6c270c60
+D:bash build-base
+p:go=1.25.12-r1
+
+C:Q1dL90mHH89D7DzrRD7jI4ukOc7O0=
+P:nodejs-22
+V:22.23.2-r0
+A:x86_64
+S:28648580
+I:82650833
+T:JavaScript runtime built on V8 engine
+L:MIT
+o:nodejs-22
+m:wolfi
+t:1785749342
+c:a745cbafa9e31011bc61cb416645aeae45d1bb40
+D:so:ld-linux-x86-64.so.2 so:libbrotlidec.so.1 so:libbrotlienc.so.1 so:libc.so.6 so:libcares.so.2 so:libcrypto.so.3 so:libgcc_s.so.1 so:libicui18n.so.78 so:libicuuc.so.78 so:libm.so.6 so:libnghttp2.so.14 so:libssl.so.3 so:libstdc++.so.6 so:libuv.so.1 so:libz.so.1
+p:cmd:node=22.23.2-r0 nodejs=22.23.2-r0
+
+C:Q1ZdTmwITsmiUdKmzr/B7xWt9T9ws=
+P:nodejs-22
+V:22.23.2-r1
+A:x86_64
+S:28648926
+I:82650833
+T:JavaScript runtime built on V8 engine
+L:MIT
+o:nodejs-22
+m:wolfi
+t:1786120252
+c:bfc495051901d6c413b1bb2ed155e7261412d96b
+D:so:ld-linux-x86-64.so.2 so:libbrotlidec.so.1 so:libbrotlienc.so.1 so:libc.so.6 so:libcares.so.2 so:libcrypto.so.3 so:libgcc_s.so.1 so:libicui18n.so.78 so:libicuuc.so.78 so:libm.so.6 so:libnghttp2.so.14 so:libssl.so.3 so:libstdc++.so.6 so:libuv.so.1 so:libz.so.1
+p:cmd:node=22.23.2-r1 nodejs=22.23.2-r1
+
+C:Q1zbsxuUTyaGsjqjVdn2gTRDfZs68=
+P:ca-certificates-bundle
+V:20260909-r2
+A:x86_64
+S:118397
+I:232557
+T:
+L:MPL-2.0 AND MIT
+o:ca-certificates
+m:wolfi
+t:1790867562
+c:f47c125470a19db0f450c2e4928a0db14f933d91
+D:merged-usrsbin wolfi-baselayout
+
+C:Q1lunRYKCDyut2WDWs0mbfFv18doE=
+P:nodejs-24
+V:24.21.0-r4
+A:x86_64
+S:29591668
+I:84982321
+T:JavaScript runtime built on V8 engine
+L:MIT
+o:nodejs-24
+m:wolfi
+t:1790881201
+c:542effced8174fb6e546f23c115f55afc867760b
+D:so:ld-linux-x86-64.so.2 so:libbrotlidec.so.1 so:libbrotlienc.so.1 so:libc.so.6 so:libcares.so.2 so:libcrypto.so.4 so:libgcc_s.so.1 so:libicui18n.so.78 so:libicuuc.so.78 so:libm.so.6 so:libnghttp2.so.14 so:libssl.so.4 so:libstdc++.so.6 so:libuv.so.1 so:libz.so.1
+p:cmd:node=24.21.0-r4 nodejs=24.21.0-r4
+
+C:Q1Zwf1gwpmLLVL+bL/FmnmeeMCoKs=
+P:nodejs-24
+V:24.22.2-r0
+A:x86_64
+S:29817776
+I:85245222
+T:JavaScript runtime built on V8 engine
+L:MIT
+o:nodejs-24
+m:wolfi
+t:1793635213
+c:e09a51a404592fc37e0463562639788154951e2f
+D:so:ld-linux-x86-64.so.2 so:libbrotlidec.so.1 so:libbrotlienc.so.1 so:libc.so.6 so:libcares.so.2 so:libcrypto.so.4 so:libgcc_s.so.1 so:libicui18n.so.79 so:libicuuc.so.79 so:libm.so.6 so:libnghttp2.so.14 so:libssl.so.4 so:libstdc++.so.6 so:libuv.so.1 so:libz.so.1
+p:cmd:node=24.22.2-r0 nodejs=24.22.2-r0
