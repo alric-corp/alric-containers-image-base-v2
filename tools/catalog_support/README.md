@@ -4,6 +4,8 @@ Esta ferramenta define o arquivo de suporte do catálogo da V2 e o valida. Cada 
 
 A fatia 1 entrega o schema, os estados, o validador e os testes. A fatia 1b acrescenta a guarda que recusa um `fix_installable` com mais de um repositório autorizado (§5.2). O conteúdo das unidades reais e a política ficam para a fatia 2, depois da DEC-22 e da DEC-23 (§9). Nada aqui bloqueia build, publicação ou promoção.
 
+O incremento informativo acrescenta `collect_upstream.py`, separado do modo `validar`: recebe capturas fornecidas explicitamente e atualiza somente `upstream_support` (§11). Não faz GET nem lê relógio; mantém a guarda da fatia 1b e usa o mesmo schema fechado e validador.
+
 - Origem: [#31](https://github.com/alric-corp/alric-containers-image-base-v2/issues/31), critérios 1 e 2, pela decisão do owner de 2026-11-03.
 - Base de conteúdo: o documento da KI-12 aceito em `f9657480ec73c73a4c55164f34dd8b9218652fef` (`docs/engineering/security/cve-sem-correcao-wolfi-ki-12.md`), em especial o §2.4, o §3.3, o §4, a PR-03, a PR-09 e o §8.
 - Só biblioteca padrão. A ferramenta não importa `distroless_factory`, não usa rede e nunca lê o relógio.
@@ -247,7 +249,101 @@ O schema não decide nenhuma delas. Para cada uma, diz o que vale em cada altern
 python -m unittest discover -s tools/catalog_support/tests -t .
 ```
 
-- **Fixtures:** todas sintéticas. `tests/fixtures/minimo.json` tem uma unidade; `tests/fixtures/valido.json` tem três, que cobrem um caso instalável, um caso de linha retirada com correção anunciada e não instalável e um caso de leituras inconclusivas e prazo no dia. Toda URL está sob o domínio reservado `exemplo.invalid`, que nunca resolve. Os SHA-256 são de rótulos, não de respostas reais.
-- **Datas:** todo teste passa a data de referência; a dos testes é 2026-11-10.
+- **Fixtures originais:** sintéticas. `tests/fixtures/minimo.json` tem uma unidade; `tests/fixtures/valido.json` tem três, que cobrem um caso instalável, um caso de linha retirada com correção anunciada e não instalável e um caso de leituras inconclusivas e prazo no dia. Suas URLs estão sob o domínio reservado `exemplo.invalid`, que nunca resolve. Seus SHA-256 são de rótulos, não de respostas reais. O coletor acrescenta os oito corpos públicos pinados em `lifecycle_responses.json`; suas variações e as extrações oficiais usadas em contraprovas são explicitamente sintéticas (§11.5).
+- **Datas:** todo teste passa a data de referência. Os testes originais usam 2026-11-10; os do coletor usam a captura de 2026-11-06 e referências explícitas nas bordas temporais.
 - **Rede:** o pacote de testes instala, ao ser importado, um gancho de auditoria (PEP 578) que levanta erro em conexão, envio e resolução de nome de socket, em `urllib.Request` e em criação de processo. `test_rede` confere o gancho.
 - **Regras de código:** `test_rede` também confere, pela árvore sintática, que a ferramenta não chama o relógio, não importa módulo de rede e só importa a biblioteca padrão, sem `distroless_factory`.
+
+## 11. Coletor informativo de capturas upstream
+
+### 11.1 Uso e saídas
+
+```text
+python -m tools.catalog_support.collect_upstream entrada.json --captures leituras.json --data-referencia 2026-11-06 --documento suporte-gerado.json --auxiliar proveniencia.json
+```
+
+Executar na raiz do repositório. É um módulo da árvore de fontes, fora do pacote instalado; não existe promessa de comando instalado. O modo `python -m tools.catalog_support validar ...` permanece igual.
+
+`entrada.json` é um documento v1 já válido na referência fornecida, com unidades, pacotes, repositórios, dono, prazo e eventual decisão definidos pelo chamador. O coletor não os preenche nem os corrige. As três outras chaves de `channels`, incluindo a versão-alvo e as referências da correção, são preservadas semanticamente. A formatação JSON de saída pode mudar. O campo `document` só é emitido quando o validador original aceita o resultado e não há captura sem representação. Se faltar contexto obrigatório, houver vencimento não coberto, captura futura ou limitação sem representação, ele é `null`.
+
+A saída padrão é JSON: `valid_document`, `document` e `auxiliary`. O auxiliar contém todas as capturas brutas, metadados, hashes, erros, fatos com precisão, regras aplicadas, validações reais e resultados informativos por unidade. Os canais em `auxiliary.units[].channel` são candidatos informativos quando o documento completo não pode ser emitido; não são anúncio de validade. Ausência de correspondência Java não impede os demais produtos. Nenhum resultado dispara gate, build, cron, publicação ou promoção.
+
+| Código | Significado |
+| --- | --- |
+| 0 | documento informativo representável e validado; pode conter `SEM_EVIDENCIA` ou `LEITURA_INCONCLUSIVA` |
+| 1 | contexto recusado ou captura sem representação; auxiliar explica a tentativa e conserva os dados; nenhum documento válido é anunciado |
+| 2 | erro de uso, formato dos arquivos de entrada ou I/O local, sem traceback |
+
+Os arquivos indicados por `--auxiliar` e `--documento` precisam ser novos e distintos. Não há sobrescrita. O auxiliar pode ser escrito no código 1; o documento só é escrito no código 0. Ambos são opcionais, pois a saída padrão já contém o resultado completo. A referência é obrigatória e não há hora/data implícita.
+
+### 11.2 Receita da captura e injeção
+
+`leituras.json` tem exatamente `{"captures": [...]}`. Cada entrada tem exatamente os campos abaixo. É um envelope auxiliar da captura, não extensão do schema de suporte.
+
+| Campo | Valor explícito |
+| --- | --- |
+| `unit` | unidade do documento de entrada |
+| `format` | `endoflife_v1` para resposta do endpoint identificado, ou `official_policy` para corpo oficial com extração fornecida |
+| `requested_url`, `final_url` | URL solicitada e final; https sem credencial, query ou fragmento. Sem resposta, `final_url=null` |
+| `read_at` | instante real de fim da captura, UTC com segundos, no formato do §2.3; não será reestampado |
+| `http_status` | status observado; `null` sem resposta |
+| `body_base64` | bytes exatos em base64, inclusive corpo vazio; `null` sem resposta. Preserva inclusive HTML/UTF-8 inválido |
+| `body_sha256` | SHA-256 desses bytes, conferido antes da interpretação; `null` sem resposta |
+| `transport_error` | `null` com resposta; sem resposta, objeto com `kind` e `type`, identificando a classe observada |
+| `official_assertion` | `null` na API secundária; extração explícita descrita no §11.3 para política oficial |
+
+O processo que fez a captura fornece esses fatos. Este módulo não faz requisição, não resolve DNS e não conhece um transporte padrão. Na API Python, `acquire(unit, reader)` chama uma única vez um leitor explicitamente injetado com o endpoint daquela unidade e devolve sua captura, preservando o instante. `collect(document, captures, reference_date)` recebe os mesmos registros e retorna o mesmo envelope da CLI. Injetar um leitor não autoriza execução remota: a aquisição real futura continua fora deste recorte.
+
+Uma amostra reutilizável de `leituras.json`, sem rede, pode ser extraída dos corpos congelados:
+
+```python
+import json
+from pathlib import Path
+
+fixtures = json.loads(Path("tools/catalog_support/tests/fixtures/lifecycle_responses.json").read_text())
+capture = fixtures["public"]["python-3.13"]["capture"]
+Path("leituras.json").write_text(json.dumps({"captures": [capture]}))
+```
+
+A entrada precisa conter `python3-13`, além de todo o contexto obrigatório que seu responsável efetivamente forneceu. A amostra continua com o `read_at` de 2026-11-06; rodá-la depois não a transforma em nova consulta.
+
+### 11.3 Correspondência e autoridade
+
+| Unidade | Produto/ciclo de endoflife.date | Política oficial identificada pelo spike |
+| --- | --- | --- |
+| `dotnet10` | `dotnet` / `10` | `https://dotnet.microsoft.com/platform/support/policy/dotnet-core` |
+| `go1-25`, `go1-26` | `go` / `1.25`, `1.26` | `https://go.dev/doc/devel/release` |
+| `nodejs22`, `nodejs24` | `nodejs` / `22`, `24` | `https://nodejs.org/en/about/previous-releases` |
+| `python3-13`, `python3-14` | `python` / `3.13`, `3.14` | `https://devguide.python.org/versions/` |
+| `java21`, `java25` | nenhuma distribuição correspondente comprovada | não substituída por Oracle, Temurin ou outro fornecedor |
+
+O endpoint secundário é `https://endoflife.date/api/v1/products/<produto>/releases/<ciclo>/`. URLs solicitada/final e nome de ciclo da resposta precisam corresponder ao mapeamento. Produto inexistente, ciclo `latest` ou outro ciclo não provam suporte ou EOL. As unidades Java permanecem `SEM_EVIDENCIA`, com a ausência de correspondência registrada, sem retirar unidades do documento/catalogar fornecedores novos.
+
+endoflife.date é fonte secundária. Uma captura oficial correspondente e concluída prevalece: leituras secundárias conflitantes ficam no auxiliar, com os dois corpos e a divergência, em vez de criar duas evidências opostas para obter um estado. Evidência secundária anterior contraditória da mesma URL identificada também é conservada no auxiliar. As demais leituras anteriores são histórico, mantido pelo coletor. Não se altera a regra do validador “leitura concluída mais recente”; empate real entre conclusões opostas continua recusado.
+
+Para `official_policy`, não há parser HTML geral nem prova de autenticidade por um rótulo. O chamador fornece o corpo original e `official_assertion` com exatamente `product`, `cycle`, `isEol` (booleano), `eolFrom` (data com precisão preservada ou `null`), `end_semantics` e `basis`. `basis` deve ser uma passagem literal do corpo UTF-8, incluindo o ciclo. As URLs precisam coincidir com a política identificada acima e a extração precisa nomear o mesmo produto/ciclo. O auxiliar declara que a extração veio do chamador e não foi autenticada independentemente. A qualidade e veracidade dessa captura/extração continuam fatos a conferir; o coletor não fabrica coleta oficial nem aceita uma URL arbitrária como oficial.
+
+`end_semantics` é `unspecified_transition`, ou `last_supported_day` somente quando a extração explicita um último dia de suporte exato presente na passagem. Não há opção para subtrair um dia de `eolFrom` nem para escolher fornecedor Java. Uma data de transição da API, ainda que exata, nunca vira automaticamente último dia de suporte.
+
+### 11.4 Precisão, tempo e falhas
+
+O resultado usa o booleano explícito `isEol`, separado no auxiliar da data e da inferência local. `isMaintained`, `latest`, LTS e versão de release não decidem correção de CVE, pacote Wolfi, instalação ou saúde. Campos obrigatórios ausentes/null fora do tipo, chaves inesperadas, JSON com duplicação, NaN, UTF-8 inválido ou contradição da fonte dão leitura inconclusiva quando representáveis.
+
+`eolFrom` conserva o valor bruto e precisão `day`, `month`, `year` ou `unknown`. Os limites de um mês/ano são cálculos locais de incerteza, nunca dias declarados pelo upstream. Sem semântica inclusiva comprovada, `declared_end=null`. Na data/intervalo de transição ambígua, ou quando uma captura congelada não demonstra o estado para a referência pedida, não se fabrica conclusão: a limitação fica no auxiliar e não se anuncia documento válido. Go sem data pode ser mantido ou encerrado pelo seu booleano explícito, sem inventar fim de suporte.
+
+`generated_at`, `last_modified` e `read_at` são fatos separados. Geração posterior à consulta, modificação posterior à geração e contradição entre o estado explícito e a data da fonte são recusadas. Reuso conserva `read_at` e é identificado como histórico quando anterior à referência. Não se inventa TTL, dono, prazo, decisão ou nova elegibilidade; vencimento e leitura futura continuam sujeitos às recusas da base. Não se anuncia dado vencido como corrente.
+
+DNS, TLS e timeout só viram os nomes homônimos com status/hash nulos e sem resposta. 401/403, 429 e 5xx conservam o status e hash do corpo e produzem `access_denied`, `http_429` e `http_5xx`. Corpo 2xx ilegível produz `unreadable`. 404/410 HTML, conexão sem classe compatível e outros status não são renomeados para caber no schema: a tentativa fica no auxiliar com diagnóstico e sem evidência válida. Uma falha posterior não apaga uma leitura concluída anterior; eventual estado mantido vem dessa evidência histórica, nunca da falha.
+
+### 11.5 Fontes e testes do incremento
+
+As correspondências e oito corpos públicos foram fornecidos pelo spike exploratório de **Claude Code**, não por nova coleta de Codex. A fixture copia os literais de `test_prototipo.py` sem importar o protótipo, com SHA por corpo e instante conferido em `FONTES.md`. O protótipo não é dependência; suas funções `fetch`/relógio e sua escolha de regra de fim não foram incorporadas.
+
+Pins SHA-256 dos insumos preservados no pacote de evidências:
+
+- `prototipo.py`: `7688caf2fc59d24e41494b56e40657ff2e848e489d97a1f211163b997e3b88ec`;
+- `test_prototipo.py`: `f557eb99aaf33036d62fb92fa24adec8ae46d5572b80d54a43cfe1019e20c9d4`;
+- `FONTES.md`: `208a7fd85e658e97d566b5dc8c8f89f2f4904d5838ef9c16e058a551fcce4581`;
+- `PROPOSTA_INTEGRACAO.md`: `ddf25994b2776e1ce3731456dfd6cfcba4d45551fdc906b350802f24ff196993`.
+
+Os 29 testes relatados pelo spike são históricos, não resultados deste incremento. `test_collect_upstream.py` verifica os corpos pinados, produtos independentes e Java, origem oficial/secundária com os dois brutos, precisão e transição, falhas HTTP/sem resposta/conteúdo, validade/tempo, canais preservados e CLI positiva/negativa com o validador real. Variações de resposta e extrações oficiais são sintéticas e identificadas como tal. A lista exata de módulos de `test_rede` inclui o coletor; todas as proibições de rede, processo, relógio e dependências continuam iguais.

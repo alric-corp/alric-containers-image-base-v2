@@ -49,7 +49,7 @@ class SourceRulesTest(unittest.TestCase):
 
     def test_the_sources_are_the_expected_modules(self):
         self.assertEqual([os.path.basename(p) for p in SOURCES],
-                         ['__init__.py', '__main__.py', 'schema.py', 'validate.py'])
+                         ['__init__.py', '__main__.py', 'collect_upstream.py', 'schema.py', 'validate.py'])
 
     def test_the_tool_never_reads_the_clock(self):
         for name, tree in trees():
