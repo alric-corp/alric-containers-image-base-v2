@@ -54,25 +54,47 @@ declarar; nenhum segredo vai na linha de comando (CL-14 §5.1).
 
 ## Assinatura e attestations — `.github/workflows/sign-dev.yml` (DEC-35)
 
-Workflow `workflow_dispatch` que recebe os dois digests e o run de build, instala o cosign pinado
-(`v3.1.3`, verificado contra o `cosign_checksums.txt` da release), assume a role externa por OIDC
-e, sem rebuild, assina cada digest (keyless, Sigstore público) e anexa as attestations SPDX (o
-SBOM do build, do artifact do run) e provenance (`pipeline/scripts/build_provenance.py`, commit +
-runs + workflow). Preserva como evidência: certificado, logs de sign/attest, versão do cosign e a
-árvore de referrers.
+Workflow `workflow_dispatch` (só em `refs/heads/develop`, a ref que o TrustCheck aceita) que
+recebe os dois digests e o run de build, instala o cosign pinado (`v3.1.3`, verificado contra o
+`cosign_checksums.txt` da release), assume a role externa por OIDC e, sem rebuild, assina cada
+digest (keyless, Sigstore público) e anexa as attestations SPDX (o SBOM do build, do artifact do
+run) e provenance (`pipeline/scripts/build_provenance.py`). Evidência preservada: o **bundle** de
+cada assinatura e attestation (traz o certificado e a entrada do Rekor), os logs, a versão do
+cosign e a árvore de referrers.
 
-**Armazenamento e imutabilidade:** cosign v3 anexa por **referrers OCI 1.1** — um manifesto
-separado com descriptor `subject`, por digest próprio, no mesmo repositório. O workflow força
-`--registry-referrers-mode oci-1-1`, então **nenhuma tag mutável é escrita**; funciona num
+**Autenticação no ECR sem token em disco:** o cosign v3.1.3 embute o
+`amazon-ecr-credential-helper` (`ecr-login`), então a keychain padrão dele autentica no ECR a
+partir da sessão OIDC no ambiente, **sem `cosign login`** e sem gravar token no Docker config ou
+em arquivo (cuidado da L-20, #25). `AWS_ECR_DISABLE_CACHE=true` desliga o cache em disco do
+helper.
+
+**Flags confirmados no binário pinado v3.1.3 (`--help` local, sem contato com registry):**
+- `--registry-referrers-mode` existe **só em `sign`** (valores `legacy, oci-1-1`); `attest`,
+  `verify` e `verify-attestation` **não** têm esse flag. Por isso o `attest` usa o padrão da v3.
+- **não há `--rekor-url` nem `--output-certificate`** na v3.1.3; a assinatura, o certificado e a
+  entrada do Rekor ficam no **bundle** (`--bundle`). Não há `COSIGN_EXPERIMENTAL`/
+  `--experimental-oci11` para referrers: é o padrão da v3.
+- `--type slsaprovenance` mapeia para o predicate type `https://slsa.dev/provenance/v0.2` (por
+  isso a provenance é v0.2, coerente com o `verify-attestation --type slsaprovenance` do
+  TrustCheck); `spdxjson` é tipo válido.
+
+**Armazenamento e imutabilidade:** o cosign v3 anexa por **referrers OCI 1.1 + novo formato de
+bundle, por padrão** — um manifesto separado com descriptor `subject`, por digest próprio, no
+mesmo repositório. **Nenhuma tag mutável é escrita** (o `sign` ainda usa
+`--registry-referrers-mode oci-1-1` explícito; o `attest` usa o mesmo padrão), então funciona num
 repositório `IMMUTABLE_WITH_EXCLUSION` (só `stable` mutável), e um segundo attest é um novo
 manifesto de referrer, não a regravação de uma tag `.sig`/`.att`. `premise: o ECR serve a API de
 referrers para o cosign v3.1.3; o executor confirma no primeiro run real. Se não servir, o cosign
 cairia na tag de referrers, que o repositório imutável recusa — isso é uma parada a reportar, não
 uma tag silenciosa.`
 
-**Rekor público:** o certificado expõe repositório e workflow, o que o Owner aceitou ao escolher
-Sigstore público. A provenance não leva nada sensível (sem caminho local, sem credencial);
-`build_provenance.py` valida cada campo.
+**O que fica público no Rekor (para o Owner):** as entradas no Rekor público são permanentes.
+Cada `sign` grava uma entrada cujo certificado expõe o repositório e o workflow (aceito pelo
+Owner ao escolher Sigstore público). Cada `attest` grava a attestation no Rekor como uma entrada
+DSSE: **o conteúdo do predicate fica público** — para o SPDX, o SBOM da imagem; para a
+provenance, o corpo v0.2 (commit, runs, workflow). Por isso a `build_provenance.py` valida cada
+campo e não leva caminho local nem credencial, e o SBOM é o do build (sem segredo). O Owner deve
+saber que SBOM e provenance ficam legíveis no Rekor público.
 
 ## Fábrica do verificador DEV — `build_dev_verifier`
 

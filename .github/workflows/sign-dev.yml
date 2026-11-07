@@ -57,6 +57,7 @@ jobs:
     permissions:
       contents: read
       id-token: write   # the GitHub OIDC token for keyless signing (Fulcio)
+      actions: read     # download-artifact from another run (run-id) needs actions: read
     # One group per destination, shared by every workflow that writes to DEV (KI-30 §8.6).
     concurrency:
       group: factory-v2-destination-DEV
@@ -72,7 +73,9 @@ jobs:
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
           [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "only a manual dispatch runs this job"
-          [[ "$GITHUB_REF" =~ ^refs/heads/.+$ ]] || fail "dispatch on a branch, not on ${GITHUB_REF}"
+          # Only refs/heads/develop: the ref the TrustCheck accepts. A signature from another
+          # branch would be refused in TRUST and leave useless public entries in Rekor.
+          [ "$GITHUB_REF" = refs/heads/develop ] || fail "dispatch only on refs/heads/develop, not ${GITHUB_REF}"
           for d in "$GO1_26_DIGEST" "$GO1_26_DEV_DIGEST"; do
             [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "a digest is not sha256:<64 hex>"
           done
@@ -137,43 +140,50 @@ jobs:
           observed="$(aws sts get-caller-identity --query Account --output text)"
           [ "$observed" = "$ACCOUNT" ] || { echo "::error::the assumed account is not FACTORY_V2_DEV_ACCOUNT"; exit 1; }
           echo "REGISTRY_ID=$ACCOUNT" >> "$GITHUB_ENV"
-          aws ecr get-login-password --region us-east-1 | "$RUNNER_TEMP/cosign" login \
-            "${ACCOUNT}.dkr.ecr.us-east-1.amazonaws.com" --username AWS --password-stdin
-          # shortcut: cosign login writes an auth entry to DOCKER_CONFIG; HOME/DOCKER_CONFIG are the
-          # runner temp here, wiped at job end. The E1/E5 confinement decision (opcoes-e5-e1.md) is
-          # the owner's; until then the executor runs this under the chosen mechanism.
+          # No `cosign login`: cosign v3.1.3 embeds the amazon-ecr-credential-helper (ecr-login),
+          # so its default keychain authenticates to ECR from the OIDC session in the environment,
+          # with no registry token written to the Docker config or any file (L-20 care, #25).
+          # AWS_ECR_DISABLE_CACHE=true turns off the helper's on-disk credential cache.
 
       - name: Sign and attest each image by digest
         timeout-minutes: 15
         env:
           COSIGN_YES: 'true'
+          # cosign's embedded ECR keychain reads the OIDC session; no token on disk, no cache file.
+          AWS_ECR_DISABLE_CACHE: 'true'
+          AWS_REGION: us-east-1
         run: |
           set -euo pipefail
           reg="${REGISTRY_ID}.dkr.ecr.us-east-1.amazonaws.com"
           mkdir -p "$RUNNER_TEMP/evidence"
+          # cosign v3.1.3 signs and attests with the new bundle format and OCI 1.1 referrers by
+          # default: a separate manifest with a subject descriptor, by its own digest, in the same
+          # repository — no mutable tag, so it works in IMMUTABLE_WITH_EXCLUSION (only `stable`
+          # mutable), and a second attestation is a new referrer manifest, not a tag rewrite.
+          # --registry-referrers-mode exists only on `sign` in v3.1.3 (allowed: legacy, oci-1-1);
+          # `attest` has no such flag and uses the same default. There is no --rekor-url and no
+          # --output-certificate in v3.1.3: the signature, certificate and Rekor entry are in the
+          # bundle (--bundle). The bundle is the signing evidence.
           sign_one() {
-            local repo_short="$1" digest="$2" sbom_dir="$3" ref ev prov
+            local repo_short="$1" digest="$2" sbom_dir="$3" ref ev prov sbom
             ref="${reg}/image-base-${repo_short}@${digest}"
             ev="$RUNNER_TEMP/evidence/${repo_short}"
             mkdir -p "$ev"
-            # Keyless signature on the exact digest, via the OCI 1.1 referrers API (no tag space).
+            # Keyless signature on the exact digest; the bundle holds the cert and the Rekor entry.
             "$RUNNER_TEMP/cosign" sign --registry-referrers-mode oci-1-1 \
-              --output-certificate "$ev/cert.pem" --rekor-url https://rekor.sigstore.dev "$ref" \
-              | tee "$ev/sign.log"
+              --bundle "$ev/signature.bundle.json" "$ref" | tee "$ev/sign.log"
             # The SPDX SBOM the build produced, attested on the same digest.
-            local sbom
-            sbom="$(ls "$sbom_dir"/sbom-index.spdx.json 2>/dev/null || true)"
-            [ -n "$sbom" ] || { echo "::error::SPDX SBOM for ${repo_short} not found in the build artifact"; exit 1; }
-            "$RUNNER_TEMP/cosign" attest --registry-referrers-mode oci-1-1 --type spdxjson \
-              --predicate "$sbom" "$ref" | tee "$ev/attest-spdx.log"
-            # A provenance predicate bound to the commit, build run and this signing run.
+            sbom="${sbom_dir}/sbom-index.spdx.json"
+            [ -f "$sbom" ] || { echo "::error::SPDX SBOM for ${repo_short} not found in the build artifact"; exit 1; }
+            "$RUNNER_TEMP/cosign" attest --type spdxjson --predicate "$sbom" \
+              --bundle "$ev/attest-spdx.bundle.json" "$ref" | tee "$ev/attest-spdx.log"
+            # A SLSA v0.2 provenance predicate; builder.id is the build workflow at the build run.
             prov="$ev/provenance.json"
             python3 -B pipeline/scripts/build_provenance.py \
               "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$BUILD_RUN" "$GITHUB_RUN_ID" \
-              ".github/workflows/sign-dev.yml" "$digest" "$prov"
-            "$RUNNER_TEMP/cosign" attest --registry-referrers-mode oci-1-1 --type slsaprovenance \
-              --predicate "$prov" "$ref" | tee "$ev/attest-provenance.log"
-            # Record the cosign version and the Rekor entries for the evidence.
+              ".github/workflows/build-scan-publish-dev.yml" "$prov"
+            "$RUNNER_TEMP/cosign" attest --type slsaprovenance --predicate "$prov" \
+              --bundle "$ev/attest-provenance.bundle.json" "$ref" | tee "$ev/attest-provenance.log"
             "$RUNNER_TEMP/cosign" version > "$ev/cosign-version.txt"
             "$RUNNER_TEMP/cosign" tree "$ref" > "$ev/referrers.txt" 2>&1 || true
             echo "signed and attested ${ref}" >> "$GITHUB_STEP_SUMMARY"
@@ -183,6 +193,9 @@ jobs:
 
       - name: Read back the signature and attestations by digest
         timeout-minutes: 10
+        env:
+          AWS_ECR_DISABLE_CACHE: 'true'
+          AWS_REGION: us-east-1
         run: |
           set -euo pipefail
           reg="${REGISTRY_ID}.dkr.ecr.us-east-1.amazonaws.com"

@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
-"""Build a minimal SLSA-style provenance predicate for one published index digest (DEC-35).
+"""Build a SLSA provenance v0.2 predicate for the published index (DEC-35).
 
-The predicate binds the candidate to the commit, the build run, the signing workflow and the
-dispatch inputs. It carries nothing sensitive (DEC-35: the public Rekor entry already exposes the
-repo and workflow in the certificate; a local path or a credential must never appear). Only the
-values passed on the command line go in, and they are validated here.
+The predicate body is the SLSA provenance **v0.2** form (``buildType``, ``builder``,
+``invocation``, ``metadata``), matching ``cosign attest --type slsaprovenance`` (which cosign
+v3.1.3 maps to the predicate type ``https://slsa.dev/provenance/v0.2``) and the TrustCheck's
+``verify-attestation --type slsaprovenance``. Cosign wraps it in the in-toto statement and sets
+the subject to the signed digest, so the predicate carries **no subject_digest** of its own.
 
-Usage: build_provenance.py REPO COMMIT BUILD_RUN SIGN_RUN WORKFLOW DIGEST OUT
+``builder.id`` identifies **who built the image**: the build-scan-publish workflow at the build
+run, not the signing run. The signing run is recorded apart, under ``invocation.environment``.
 
-REPO is owner/name; COMMIT a 40-hex SHA; BUILD_RUN and SIGN_RUN are numeric run ids; WORKFLOW the
-signing workflow path; DIGEST the sha256 index digest; OUT the predicate file to write. The
-predicate is the SLSA provenance v1 ``predicate`` body (not a full in-toto statement: cosign
-attest wraps it). Exit 0 on success, 2 on a bad argument.
+It carries nothing sensitive (DEC-35: the public Rekor entry already exposes the repo and
+workflow in the certificate; a local path or a credential must never appear). Only the validated
+command-line values go in.
+
+Usage: build_provenance.py REPO COMMIT BUILD_RUN SIGN_RUN BUILD_WORKFLOW OUT
+
+REPO is owner/name; COMMIT a 40-hex SHA; BUILD_RUN and SIGN_RUN numeric run ids; BUILD_WORKFLOW
+the build workflow path (who built); OUT the predicate file. Exit 0 on success, 2 on a bad
+argument.
 """
 import argparse
 import json
@@ -22,36 +29,39 @@ _REPO = re.compile(r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+')
 _SHA = re.compile(r'[0-9a-f]{40}')
 _RUN = re.compile(r'[1-9][0-9]*')
 _WORKFLOW = re.compile(r'\.github/workflows/[A-Za-z0-9._-]+\.ya?ml')
-_DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
+
+BUILD_TYPE = 'https://github.com/alric-corp/distroless-factory-v2/build-scan-publish@v1'
 
 
-def build(repo, commit, build_run, sign_run, workflow, digest):
+def build(repo, commit, build_run, sign_run, build_workflow):
     for value, pattern, what in ((repo, _REPO, 'REPO'), (commit, _SHA, 'COMMIT'),
                                  (build_run, _RUN, 'BUILD_RUN'), (sign_run, _RUN, 'SIGN_RUN'),
-                                 (workflow, _WORKFLOW, 'WORKFLOW'), (digest, _DIGEST, 'DIGEST')):
+                                 (build_workflow, _WORKFLOW, 'BUILD_WORKFLOW')):
         if pattern.fullmatch(value) is None:
             raise ValueError(f'{what} is not valid: {value!r}')
     server = 'https://github.com'
     return {
-        'buildType': 'https://github.com/alric-corp/distroless-factory-v2/build-scan-publish@v1',
-        'builder': {'id': f'{server}/{repo}/{workflow}@{sign_run}'},
+        'buildType': BUILD_TYPE,
+        # Who built the image: the build workflow at the build run (not the signing run).
+        'builder': {'id': f'{server}/{repo}/{build_workflow}@{build_run}'},
         'invocation': {
             'configSource': {'uri': f'git+{server}/{repo}@refs/heads/develop',
-                             'digest': {'sha1': commit}, 'entryPoint': workflow},
+                             'digest': {'sha1': commit}, 'entryPoint': build_workflow},
+            # The signing run is recorded here, apart from the builder that built the image.
             'environment': {'buildRun': build_run, 'signRun': sign_run, 'repository': repo},
         },
-        'subject_digest': digest,
-        'metadata': {'completeness': {'parameters': True, 'environment': False, 'materials': False}},
+        'metadata': {'completeness': {'parameters': True, 'environment': False, 'materials': False},
+                     'reproducible': False},
     }
 
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('repo', 'commit', 'build_run', 'sign_run', 'workflow', 'digest', 'out'):
+    for name in ('repo', 'commit', 'build_run', 'sign_run', 'build_workflow', 'out'):
         parser.add_argument(name)
     args = parser.parse_args(argv)
     try:
-        predicate = build(args.repo, args.commit, args.build_run, args.sign_run, args.workflow, args.digest)
+        predicate = build(args.repo, args.commit, args.build_run, args.sign_run, args.build_workflow)
     except ValueError as error:
         sys.stderr.write(f'{error}\n')
         return 2
