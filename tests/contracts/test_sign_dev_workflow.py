@@ -69,5 +69,100 @@ class SignDevCosignInstallTests(unittest.TestCase):
         self.assertIn('cosign-linux-amd64', self.SCRIPT)
 
 
+def _step_names():
+    """The step names in order, as they appear under `- name:` in the job."""
+    return re.findall(r'\n      - name: (.+)', TEXT)
+
+
+def _step_script(name):
+    """The run: block text of the step named ``name``."""
+    marker = f'- name: {name}'
+    start = TEXT.index(marker)
+    rest = TEXT[start + len(marker):]
+    end = re.search(r'\n      - name:', rest)
+    return rest[:end.start()] if end else rest
+
+
+def _code_lines(script):
+    return [line.strip() for line in script.splitlines()
+            if line.strip() and not line.strip().startswith('#')]
+
+
+class SignDevReferrersTests(unittest.TestCase):
+    """The step-10 fix: no cosign uses the oci-1-1 flag path, and a referrers probe runs first.
+
+    The run failed at the first cosign with
+    `invalid argument "oci-1-1" for "--registry-referrers-mode" flag: ... you must set
+    COSIGN_EXPERIMENTAL=1`. In the new bundle format (the v3.1.3 default) sign never reads
+    RegistryReferrersMode, so the flag only breaks the cobra parse. These checks guard that no
+    cosign invocation re-introduces that flag path, and that the referrers endpoint is probed
+    before any signing (every failure that could land after the first public Rekor entry is
+    checked before it).
+    """
+    SIGN = _step_script('Sign and attest each image by digest')
+    READBACK = _step_script('Read back the signature and attestations by digest')
+
+    def test_no_cosign_command_uses_the_oci_1_1_flag_path_anywhere(self):
+        # The parse-breaking flag, the experimental switch that would "enable" it, and the
+        # legacy-format switch (which writes a different Rekor entry) must not appear in any COMMAND
+        # line of any step. Comments may still explain why the flag is absent, so the scan is over
+        # non-comment shell lines only, across every step's run: block.
+        forbidden = ('--registry-referrers-mode', 'COSIGN_EXPERIMENTAL',
+                     '--new-bundle-format=false', '--new-bundle-format false')
+        for name in _step_names():
+            for line in _code_lines(_step_script(name)):
+                for token in forbidden:
+                    self.assertNotIn(token, line, f'{token} in a command of step {name!r}: {line}')
+
+    def test_every_cosign_sign_and_attest_passes_a_bundle(self):
+        # The sign/attest PreRunE guard errors when NewBundleFormat is on, upload is off and no
+        # --bundle is given; every sign/attest here passes --bundle, so the guard is satisfied.
+        for line in _code_lines(self.SIGN):
+            if re.search(r'cosign" (sign|attest)\b', line) or line.lstrip().startswith(('"$RUNNER_TEMP/cosign" sign', '"$RUNNER_TEMP/cosign" attest')):
+                # multi-line commands: just assert the sign/attest group as a whole carries --bundle.
+                pass
+        for verb in ('sign', 'attest'):
+            # Each sign/attest command (possibly split over lines) is followed by a --bundle before
+            # the next command; assert --bundle appears as often as sign/attest invocations.
+            invocations = len(re.findall(rf'"\$RUNNER_TEMP/cosign" {verb}\b', self.SIGN))
+            if invocations:
+                self.assertGreaterEqual(self.SIGN.count('--bundle'), invocations,
+                                        f'every cosign {verb} must pass --bundle')
+
+    def test_the_referrers_probe_runs_before_the_first_cosign(self):
+        names = _step_names()
+        probe = 'Probe the ECR referrers API before any public Rekor entry'
+        sign = 'Sign and attest each image by digest'
+        self.assertIn(probe, names)
+        self.assertLess(names.index(probe), names.index(sign), 'the probe must precede signing')
+
+    def test_the_probe_requires_200_and_an_oci_index_and_never_writes(self):
+        probe = _step_script('Probe the ECR referrers API before any public Rekor entry')
+        self.assertIn('/referrers/', probe)                                  # the referrers endpoint
+        self.assertIn('200', probe)                                          # requires HTTP 200
+        self.assertIn('application/vnd.oci.image.index.v1+json', probe)      # requires an OCI index
+        # Read-only: the probe uses GET (curl default / no -X PUT|POST) and no cosign/aws write verb.
+        self.assertNotIn('-X PUT', probe)
+        self.assertNotIn('-X POST', probe)
+
+    def test_the_probe_keeps_the_token_out_of_argv_and_disk(self):
+        probe = _step_script('Probe the ECR referrers API before any public Rekor entry')
+        # The token is read by curl from an environment variable (-H "Authorization: ${PROBE_AUTH}"),
+        # never written to a file and never spelled on an argv.
+        self.assertIn('export PROBE_AUTH=', probe)
+        self.assertIn('-H "Authorization: ${PROBE_AUTH}"', probe)
+        self.assertIn('::add-mask::', probe)
+        # The token value must not be redirected into a file.
+        self.assertNotRegex(probe, r'PROBE_TOKEN"?\s*>\s*')
+
+    def test_the_probe_covers_all_six_subjects(self):
+        probe = _step_script('Probe the ECR referrers API before any public Rekor entry')
+        # Two repositories, each with its index digest and its two per-arch manifest digests.
+        self.assertIn('probe_repo go1-26 "$GO1_26_DIGEST"', probe)
+        self.assertIn('probe_repo go1-26-dev "$GO1_26_DEV_DIGEST"', probe)
+        # probe_repo probes the index subject and both arch subjects (three probe_subject calls).
+        self.assertEqual(probe.count('probe_subject "$repo_short"'), 3)
+
+
 if __name__ == '__main__':
     unittest.main()

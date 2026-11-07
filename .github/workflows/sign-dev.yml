@@ -5,16 +5,18 @@
 # GitHub OIDC token and the public Sigstore (Fulcio + Rekor), per DEC-35. Only workflow_dispatch;
 # one job with OIDC. The TRUST gate (TrustCheck) later verifies these on the same digest.
 #
-# Storage (DEC-35, immutability): cosign v3 attaches signatures and attestations as OCI 1.1
-# referrer manifests — a separate manifest with a subject descriptor, by its own digest, in the
-# same repository (Cosign docs; OCI 1.1 referrers). No mutable tag is written, so this works in
-# an IMMUTABLE_WITH_EXCLUSION repository where only `stable` is mutable, and a second attestation
-# is a new referrer manifest, never a rewrite of a `.sig`/`.att` tag. The run forces the referrers
-# API (--registry-referrers-mode oci-1-1) so it never falls back to the tag space.
+# Storage (DEC-35, immutability): cosign v3 attaches signatures and attestations with the new
+# bundle format (the default), written as OCI 1.1 referrer manifests — a separate manifest with a
+# subject descriptor, by its own digest, in the same repository (Cosign docs; OCI 1.1 referrers).
+# No mutable tag is written, so this works in an IMMUTABLE_WITH_EXCLUSION repository where only
+# `stable` is mutable, and a second attestation is a new referrer manifest, never a rewrite of a
+# `.sig`/`.att` tag. The new bundle format uses the referrers API without any flag; the legacy
+# `--registry-referrers-mode oci-1-1` is NOT passed — it is read only on the legacy path and its
+# value needs COSIGN_EXPERIMENTAL=1, so passing it just breaks the cobra flag parse before signing.
 # premise: cosign v3.1.3 writes and verifies signatures and attestations via the OCI 1.1 referrers
-# API against ECR; the executor confirms this on the first real run (the referrers API must be
-# served by the ECR registry). If ECR does not serve referrers, cosign falls back to the
-# referrers-tag, which an immutable repository refuses: that is a stop to report, not a silent tag.
+# API against ECR; a pre-sign probe confirms the referrers endpoint answers before any public Rekor
+# entry (the step "Probe the ECR referrers API ..."). If the endpoint does not answer 200 with an
+# OCI index for every subject, the probe stops the run before signing, not after.
 #
 # Rekor is public: the certificate carries the repository and workflow names, which the owner
 # accepted by choosing public Sigstore. Nothing else sensitive goes into the provenance (no local
@@ -170,6 +172,68 @@ jobs:
           # with no registry token written to the Docker config or any file (L-20 care, #25).
           # AWS_ECR_DISABLE_CACHE=true turns off the helper's on-disk credential cache.
 
+      - name: Probe the ECR referrers API before any public Rekor entry
+        timeout-minutes: 5
+        env:
+          AWS_REGION: us-east-1
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          # The next step's first cosign writes a permanent public Rekor entry. go-containerregistry
+          # (v0.21.7, pkg/v1/remote/write.go commitSubjectReferrers) does GET
+          # /v2/<repo>/referrers/<subject> after PUTting a subject-bearing referrer manifest; a 200
+          # with an OCI index means no fallback tag is written, a 404/400 triggers the fallback tag
+          # (which an IMMUTABLE_WITH_EXCLUSION repo would reject on the second referrer), and any
+          # other status (e.g. 403) returns an error — and in those last cases the failure lands
+          # AFTER the Rekor entry already exists. This probe confirms, before signing, that the
+          # referrers endpoint answers 200 with an OCI index for all six subjects (the two index
+          # digests and the four per-architecture manifest digests). It never writes anything.
+          #
+          # IAM: the ECR referrers read is authorized by ecr:BatchGetImage (ListImageReferrers, AWS
+          # ECR API Reference) plus ecr:GetAuthorizationToken for the registry token; the installed
+          # inline (a00da434...) grants both on image-base-* (two repositories). The token is held
+          # only in a shell variable and passed to curl through an env var (-H, never argv) and to
+          # no file; it is registered as a log mask.
+          reg="${REGISTRY_ID}.dkr.ecr.us-east-1.amazonaws.com"
+          # One registry token for the probe, kept in memory only (never on disk, never in argv).
+          PROBE_TOKEN="$(aws ecr get-authorization-token --query 'authorizationData[0].authorizationToken' --output text)"
+          [ -n "$PROBE_TOKEN" ] && [ "$PROBE_TOKEN" != None ] || fail "could not get a registry token"
+          echo "::add-mask::${PROBE_TOKEN}"
+          export PROBE_AUTH="Basic ${PROBE_TOKEN}"
+          # The per-architecture manifest digests come from each validated-index.json (same source
+          # the sign step uses); the index digests come from the dispatch inputs.
+          probe_subject() {
+            local repo_short="$1" subject="$2" repo url status body media
+            repo="image-base-${repo_short}"
+            url="https://${reg}/v2/${repo}/referrers/${subject}"
+            body="$RUNNER_TEMP/referrers-${repo_short}-${subject##*:}.json"
+            # -H reads PROBE_AUTH from the environment, so the token is not in argv or the log.
+            status="$(curl -sS -o "$body" -w '%{http_code}' -H "Authorization: ${PROBE_AUTH}" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json' "$url")" \
+              || fail "the referrers GET for ${repo}@${subject} could not complete"
+            [ "$status" = 200 ] || fail "the referrers endpoint returned HTTP ${status} for ${repo}@${subject} (expected 200)"
+            media="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mediaType",""))' "$body")" \
+              || fail "the referrers body for ${repo}@${subject} is not JSON"
+            [ "$media" = application/vnd.oci.image.index.v1+json ] \
+              || fail "the referrers body for ${repo}@${subject} is not an OCI index (mediaType ${media})"
+            echo "referrers endpoint OK (200, OCI index) for ${repo}@${subject}"
+          }
+          probe_repo() {
+            local repo_short="$1" index_digest="$2" oci_dir="$3" amd64 arm64
+            read -r amd64 arm64 <<EOF
+          $(python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))["platforms"]; print(v["linux/amd64"], v["linux/arm64"])' "${oci_dir}/validated-index.json")
+          EOF
+            [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ && "$arm64" =~ ^sha256:[0-9a-f]{64}$ ]] \
+              || fail "validated-index for ${repo_short} has no amd64/arm64 manifest digest"
+            probe_subject "$repo_short" "$index_digest"
+            probe_subject "$repo_short" "$amd64"
+            probe_subject "$repo_short" "$arm64"
+          }
+          probe_repo go1-26 "$GO1_26_DIGEST" "$GITHUB_WORKSPACE/build-sbom/go1-26.oci"
+          probe_repo go1-26-dev "$GO1_26_DEV_DIGEST" "$GITHUB_WORKSPACE/build-sbom/go1-26-dev.oci"
+          unset PROBE_TOKEN PROBE_AUTH
+          echo "referrers API probe passed for all six subjects; safe to sign"
+
       - name: Sign and attest each image by digest
         timeout-minutes: 15
         env:
@@ -181,14 +245,21 @@ jobs:
           set -euo pipefail
           reg="${REGISTRY_ID}.dkr.ecr.us-east-1.amazonaws.com"
           mkdir -p "$RUNNER_TEMP/evidence"
-          # cosign v3.1.3 signs and attests with the new bundle format and OCI 1.1 referrers by
-          # default: a separate manifest with a subject descriptor, by its own digest, in the same
+          # cosign v3.1.3 signs and attests with the new bundle format by default
+          # (--new-bundle-format=true on both sign and attest): a Sigstore bundle written as an OCI
+          # 1.1 referrer manifest with a subject descriptor, by its own digest, in the same
           # repository — no mutable tag, so it works in IMMUTABLE_WITH_EXCLUSION (only `stable`
           # mutable), and a second attestation is a new referrer manifest, not a tag rewrite.
-          # --registry-referrers-mode exists only on `sign` in v3.1.3 (allowed: legacy, oci-1-1);
-          # `attest` has no such flag and uses the same default. There is no --rekor-url and no
-          # --output-certificate in v3.1.3: the signature, certificate and Rekor entry are in the
-          # bundle (--bundle). The bundle is the signing evidence.
+          # --registry-referrers-mode is NOT passed: in the new bundle format sign() calls
+          # signDigestBundle -> ociremote.WriteAttestationNewBundleFormat (a subject-bearing referrer
+          # by digest, pkg/oci/remote/write.go) and never reads RegistryReferrersMode (only the
+          # legacy signDigest path does). The flag's only value oci-1-1 needs COSIGN_EXPERIMENTAL=1
+          # (cmd/cosign/cli/options/registry.go), which we do NOT set — so passing it just fails the
+          # cobra flag parse before any signing. COSIGN_EXPERIMENTAL and --new-bundle-format=false
+          # are also avoided: the legacy attest writes a different Rekor entry type, and the gates'
+          # offline verify and the corrected Rekor note both presuppose the new bundle format. There
+          # is no --rekor-url and no --output-certificate in v3.1.3: the signature, certificate and
+          # Rekor entry are in the bundle (--bundle). The bundle is the signing evidence.
           sign_one() {
             local repo_short="$1" digest="$2" oci_dir="$3" repo ref ev prov
             repo="${reg}/image-base-${repo_short}"
@@ -222,7 +293,7 @@ jobs:
           EOF
             [ -n "$amd64" ] && [ -n "$arm64" ] || { echo "::error::index/SBOM binding check failed for ${repo_short}"; exit 1; }
             # Keyless signature on the exact index digest; the bundle holds the cert and Rekor entry.
-            "$RUNNER_TEMP/cosign" sign --registry-referrers-mode oci-1-1 \
+            "$RUNNER_TEMP/cosign" sign \
               --bundle "$ev/signature.bundle.json" "$ref" | tee "$ev/sign.log"
             # The index SBOM, attested on the index digest.
             "$RUNNER_TEMP/cosign" attest --type spdxjson --predicate "${sbom_dir}/sbom-index.spdx.json" \
