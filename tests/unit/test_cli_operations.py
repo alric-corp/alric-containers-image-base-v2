@@ -488,7 +488,10 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(set(found['provenance']['arguments']), {
                     'command', 'config', 'environment', 'mode', 'op_id', 'operation', 'release', 'resume', 'window'})
                 self.assertEqual((found['record'], found['schema_version']), ('operation-report', 1))
-                self.assertEqual(found['provenance']['executor'], {'package': 'distroless-factory', 'revision': None,
+                # CL-17 §6: executor.revision is the build-info revision (None on a dev build),
+                # read from the one source, never a fabricated SHA.
+                self.assertEqual(found['provenance']['executor'], {'package': 'distroless-factory',
+                                                                   'revision': cli.REVISION,
                                                                    'version': cli.__version__})
                 self.assertEqual((found['provenance']['started_at'], found['provenance']['finished_at']),
                                  ('2026-10-19T12:00:00.000000Z', '2026-10-19T12:00:01.500000Z'))

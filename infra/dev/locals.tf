@@ -39,6 +39,8 @@ locals {
     records = [
       "${local.records_bucket_arn}/v2/*/receipts/*",
       "${local.records_bucket_arn}/v2/*/evidence/*",
+      "${local.records_bucket_arn}/v2/*/releases/*",
+      "${local.records_bucket_arn}/v2/*/approvals/*",
     ]
     conformance = [
       "${local.conformance_bucket_arn}/runs/*/v2/*/receipts/*",

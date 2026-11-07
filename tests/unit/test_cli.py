@@ -17,7 +17,8 @@ from distroless_factory import __version__
 from distroless_factory.catalog.model import (
     IssueCode, ReleaseUnit, Selection, SelectionError, SelectionIssue,
 )
-from distroless_factory.cli import main
+from distroless_factory import cli
+from distroless_factory.cli import main, version_line
 
 GO = ReleaseUnit('go1-26', 'go1-26-dev')
 PYTHON = ReleaseUnit('python3-14')
@@ -112,17 +113,33 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 2)
 
     def test_version(self):
+        # CL-17 §4.2/§4.3: --version carries the program name, the version and the revision from
+        # the one build-info source. parser() binds the string at build time (argparse 'version'
+        # action), so each regime is checked by reparsing under a patched REVISION, not only the
+        # committed development build. git is never run; version_line names no SHA when absent.
+        revision = 'a' * 40
+        cases = ((None, 'distroless-factory 0.1.0.dev0 revision unavailable'),
+                 (revision, f'distroless-factory 0.1.0.dev0+g{revision} (git {revision})'))
+        for build_revision, expected in cases:
+            with self.subTest(revision=build_revision):
+                with mock.patch.object(cli, 'REVISION', build_revision), \
+                        mock.patch.object(cli, '__version__',
+                                          '0.1.0.dev0' if build_revision is None else f'0.1.0.dev0+g{build_revision}'):
+                    self.assertEqual(version_line(), expected)
         out = io.StringIO()
         with redirect_stdout(out), self.assertRaises(SystemExit) as caught:
             main(['--version'], catalog=StandInCatalog())
-        self.assertEqual((caught.exception.code, out.getvalue()), (0, f'distroless-factory {__version__}\n'))
+        self.assertEqual((caught.exception.code, out.getvalue()), (0, version_line() + '\n'))
 
     def test_module_entrypoint_runs_the_same_command_line(self):
         out = io.StringIO()
         with mock.patch.object(sys, 'argv', ['python -m distroless_factory', '--version']), \
                 redirect_stdout(out), self.assertRaises(SystemExit) as caught:
             runpy.run_module('distroless_factory', run_name='__main__')
-        self.assertEqual((caught.exception.code, out.getvalue()), (0, f'distroless-factory {__version__}\n'))
+        # CL-17 §3.2.8 reads exactly "distroless-factory <version> (git <SHA>)": the program name
+        # in --version is the fixed distribution name, not argparse's prog, so the module and the
+        # script entry points print the same line.
+        self.assertEqual((caught.exception.code, out.getvalue()), (0, version_line() + '\n'))
 
 
 class IntegratedCatalogTests(unittest.TestCase):

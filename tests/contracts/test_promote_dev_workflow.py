@@ -309,12 +309,29 @@ class OrderTests(unittest.TestCase):
                                  'GO/NO_GO 2 of 2 - plan with the op_id of the promote',
                                  'Promote to DEV', 'Closing read - reconcile --mode inspect'])
 
-    def test_the_installation_step_stops_slice_1_before_any_token(self):
+    def test_the_installation_builds_pinned_and_installs_without_an_index(self):
+        # KI-16 slice 2 (CL-17 §4.1, §5): the step builds a wheel pinned to this commit and
+        # installs it with no package index for the Factory distribution, before any OIDC token.
         install = _step('Install the pinned CLI (KI-16, slice 2)')
-        self.assertTrue(install['run'].rstrip().endswith('exit 1'))
+        script = install['run']
+        self.assertFalse(script.rstrip().endswith('exit 1'))  # no longer the slice-1 unconditional stop
+        self.assertNotIn('slice 1 has no pinned', script)
+        self.assertIn('DISTROLESS_FACTORY_BUILD_MODE=pinned', script)
+        self.assertIn('DISTROLESS_FACTORY_REVISION="$DISPATCH_SHA"', script)
+        self.assertIn('--wheel', script)
+        self.assertIn('--no-index --no-deps', script)  # the Factory package comes only from the wheel
         first_token = min(STEPS.index(step) for step in STEPS if 'oidc_token.py"' in step.get('run', '')
                           and 'cat >' not in step['run'])
         self.assertLess(STEPS.index(install), first_token)
+
+    def test_the_read_back_checks_the_cl17_comparisons(self):
+        # CL-17 §3.2.8: V-a, V-b, R-a and R-c are checked on the installed CLI; R-b is in the
+        # report, checked by check_report.py.
+        script = _step('Read back the CLI identity (CL-17 §3.2.8)')['run']
+        for code in ('V-a', 'V-b', 'R-a', 'R-c'):
+            self.assertIn(code, script)
+        self.assertIn('_build_info import REVISION', script)
+        self.assertIn('"${v1#*+}" = "g${DISPATCH_SHA}"', script)
 
     def test_only_the_upload_has_a_condition(self):
         conditions = [(step['name'], step['if']) for step in STEPS if 'if' in step]

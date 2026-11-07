@@ -178,12 +178,16 @@ STATE_BUCKET_POLICY = {'Version': '2012-10-17', 'Statement': [
     _deny('DenyLifecycleConfiguration', ['s3:PutLifecycleConfiguration'], [STATE_ARN]),
 ]}
 
+# The create-once Deny statements cover every immutable record space: receipts, evidence and,
+# since CL-12 (recorte DEV), releases and approvals. States (v2/*/state/*) stay mutable and are
+# deliberately absent. The operator inline (RecordsWrite) is extended by the executor and the
+# Owner, not by this root, so OPERATOR_PERMISSION_POLICY below is unchanged.
+RECORD_WRITE_RESOURCES = [RECORDS_ARN + '/v2/*/receipts/*', RECORDS_ARN + '/v2/*/evidence/*',
+                          RECORDS_ARN + '/v2/*/releases/*', RECORDS_ARN + '/v2/*/approvals/*']
 RECORDS_BUCKET_POLICY = {'Version': '2012-10-17', 'Statement': [
     _tls(RECORDS_ARN),
-    _deny('DenyUnconditionalRecordWrite', ['s3:PutObject'],
-          [RECORDS_ARN + '/v2/*/receipts/*', RECORDS_ARN + '/v2/*/evidence/*'], WITHOUT_HEADER),
-    _deny('DenyRecordWriteWithOtherCondition', ['s3:PutObject'],
-          [RECORDS_ARN + '/v2/*/receipts/*', RECORDS_ARN + '/v2/*/evidence/*'], OTHER_VALUE),
+    _deny('DenyUnconditionalRecordWrite', ['s3:PutObject'], RECORD_WRITE_RESOURCES, WITHOUT_HEADER),
+    _deny('DenyRecordWriteWithOtherCondition', ['s3:PutObject'], RECORD_WRITE_RESOURCES, OTHER_VALUE),
     _deny('DenyRecordDeletion', ['s3:DeleteObject', 's3:DeleteObjectVersion'], [RECORDS_ARN + '/v2/*']),
     _deny('DenyVersioningChange', ['s3:PutBucketVersioning'], [RECORDS_ARN]),
     _deny('DenyLifecycleConfiguration', ['s3:PutLifecycleConfiguration'], [RECORDS_ARN]),

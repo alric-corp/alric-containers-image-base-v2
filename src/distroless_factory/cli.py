@@ -21,6 +21,7 @@ import sys
 import traceback
 
 from distroless_factory import __version__
+from distroless_factory._build_info import REVISION
 from distroless_factory.adapters.destination import gates_passed
 from distroless_factory.adapters.receipt_codec import encode_receipt
 from distroless_factory.catalog.model import SelectionError
@@ -88,9 +89,17 @@ def _window(text):
     return text
 
 
+def version_line():
+    """CL-17 §4.2/§4.3: the program name, the version and the revision, from the one build-info
+    source. A pinned build shows ``(git <SHA>)``; a development build shows
+    ``revision unavailable`` and names no SHA. ``git`` is never run and ``.git`` is never read."""
+    suffix = f'(git {REVISION})' if REVISION is not None else 'revision unavailable'
+    return f'distroless-factory {__version__} {suffix}'
+
+
 def parser():
     root = argparse.ArgumentParser(prog='distroless-factory', description='Factory Distroless V2.')
-    root.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
+    root.add_argument('--version', action='version', version=version_line())
     commands = root.add_subparsers(dest='command', required=True, metavar='COMMAND')
     units = commands.add_parser('units', help='release units of the catalog')
     actions = units.add_subparsers(dest='action', required=True, metavar='ACTION')
@@ -476,7 +485,7 @@ class _Run:
                               'window': args.window},
                 'caller_arn': None if minimal else self.caller_arn,
                 'config_sha256': None if minimal else self.config_sha256,
-                'executor': {'package': 'distroless-factory', 'revision': None, 'version': __version__},
+                'executor': {'package': 'distroless-factory', 'revision': REVISION, 'version': __version__},
                 'finished_at': _instant(self.finished_at), 'operator': None if minimal else self.operator,
                 'policies': [] if minimal else self.policies, 'started_at': _instant(self.started_at)},
             **sections,

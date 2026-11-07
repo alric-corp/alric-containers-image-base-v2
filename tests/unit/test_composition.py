@@ -449,13 +449,16 @@ class CompositionOrderTests(unittest.TestCase):
         self.assertIsNone(error.configuration)
         self.assertEqual(error.config_sha256, hashlib.sha256(workspace.config.read_bytes()).hexdigest())
 
-    def test_the_default_compose_refuses_the_aws_mode_naming_the_three_contracts(self):
+    def test_the_default_compose_refuses_the_aws_mode_naming_the_pending_contracts(self):
+        # CL-12 (recorte DEV) wires a default releases backend into compose; the AWS mode now
+        # refuses only on the two still-pending backends, registry (CL-13) and verifier (CL-14),
+        # and still at step 4, before any AWS call.
         workspace = Workspace(self)
         aws = FakeAws()
         with self.assertRaises(ConfigurationError) as caught:
             compose(invocation(workspace.config), aws=aws)
         self.assertEqual(caught.exception.detail, 'configuration: AWS mode cannot be composed yet: no backend for '
-                                                  'releases (CL-12), registry (CL-13), verifier (CL-14)')
+                                                  'registry (CL-13), verifier (CL-14)')
         self.assertEqual(aws.calls, [])
         partial = dict(backends(World()), registry=None)
         with self.assertRaisesRegex(ConfigurationError, r'no backend for registry \(CL-13\)$'):
@@ -513,6 +516,28 @@ class CompositionOrderTests(unittest.TestCase):
         self.assertIsInstance(result.ports, LifecyclePorts)
         self.assertIs(result.ports.states._transport, result.ports.receipts._transport)
         self.assertEqual(aws.bucket.calls, [])              # the checks run only when the CLI asks
+
+    def test_the_default_releases_backend_shares_the_transport_and_binds_the_environment(self):
+        # CL-12 recorte DEV: with registry and verifier supplied but no releases backend, compose
+        # builds the default S3ReleaseRecords over the same records transport as states/receipts,
+        # bound to the invocation's environment, and contributes no destination check.
+        from distroless_factory.adapters.s3_releases import S3ReleaseRecords
+        workspace = Workspace(self)
+        world = World()
+        only_other = {name: factory for name, factory in backends(world).items() if name != 'releases'}
+        result = compose(invocation(workspace.config), aws=FakeAws(), backends=only_other)
+        releases = result.ports.releases
+        self.assertIsInstance(releases, S3ReleaseRecords)
+        self.assertIs(releases._transport, result.ports.states._transport)
+        self.assertIs(releases.environment, DEV)
+
+    def test_an_explicit_none_releases_backend_still_refuses_the_aws_mode(self):
+        # A caller that explicitly passes releases=None opts out of the default and the AWS mode
+        # refuses on it again (the default only fills an omitted key).
+        workspace = Workspace(self)
+        partial = dict(backends(World()), releases=None)
+        with self.assertRaisesRegex(ConfigurationError, r'no backend for releases \(CL-12\)$'):
+            compose(invocation(workspace.config), aws=FakeAws(), backends=partial)
 
     def test_a_port_that_violates_its_type_or_a_bad_backend_is_a_defect(self):
         workspace = Workspace(self)
@@ -1039,7 +1064,7 @@ print(json.dumps([status, report['error'], sorted(name for name in sys.modules i
         status, error, loaded = fresh_interpreter(code)
         self.assertEqual(status, 2)
         self.assertEqual(error, {'kind': 'CONFIGURATION', 'type': 'ConfigurationError', 'detail': (
-            'configuration: AWS mode cannot be composed yet: no backend for releases (CL-12), registry (CL-13), '
+            'configuration: AWS mode cannot be composed yet: no backend for registry (CL-13), '
             'verifier (CL-14)')})
         self.assertEqual(loaded, [])
 

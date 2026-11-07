@@ -133,30 +133,68 @@ jobs:
       - name: Install the pinned CLI (KI-16, slice 2)
         timeout-minutes: 20
         run: |
-          # CL-17 §5, steps 3 and 4: build from this checkout validating the embedded revision,
-          # then install the local artifact into "$RUNNER_TEMP/factory-v2/venv", with no package
-          # index for the Factory package. That is the KI-16 delivery. Slice 1 has no pinned
-          # installation, so the job stops here, before any OIDC token or AWS request.
-          echo "::error::KI-21 slice 1: the pinned CLI installation comes with KI-16 (slice 2); the job stops before any token"
-          exit 1
+          # CL-17 §5, steps 3 and 4: build a wheel from this detached checkout in pinned mode,
+          # validating that the embedded revision equals this commit (setup.py refuses any
+          # divergence, an sdist or an editable build), then install that local wheel into
+          # "$RUNNER_TEMP/factory-v2/venv" with no package index for the Factory distribution.
+          # The build tooling is pinned by the environment, never fetched for the Factory package.
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/venv" "$base/wheel" "$base/build"
+          # The build venv: isolated, with the exact build backend pins of pyproject.toml. pip may
+          # reach its index ONLY for the build backend (setuptools/wheel), never for the Factory
+          # package, which is built from the local checkout and installed from the local wheel.
+          python3 -m venv "$base/buildenv"
+          # shortcut: the build tooling pins only the top-level build/setuptools/wheel versions;
+          # their transitive deps (packaging, pyproject_hooks) are resolved by pip. Upgrade to a
+          # fully hash-locked build requirements file when KI-16 adds one. The Factory package
+          # itself never comes from an index: it is built from the checkout and installed below
+          # with --no-index --no-deps, which is the invariant CL-17 §5 requires.
+          "$base/buildenv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            'build==1.3.0' 'setuptools==80.9.0' 'wheel==0.45.1' || fail "the pinned build tooling did not install"
+          # Build only a wheel, pinned to this commit (CL-17 §4.1). --no-isolation uses the build
+          # venv's pinned backend; setup.py validates HEAD == DISPATCH_SHA and a clean checkout.
+          env DISTROLESS_FACTORY_BUILD_MODE=pinned DISTROLESS_FACTORY_REVISION="$DISPATCH_SHA" \
+            "$base/buildenv/bin/python" -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \
+            || fail "the pinned wheel build failed (CL-17 §4.1: revision must equal the checkout HEAD)"
+          wheel="$(ls "$base/wheel"/distroless_factory-*.whl)"
+          [ -f "$wheel" ] || fail "no wheel was produced"
+          # The runtime venv: install the local wheel with NO index at all for any package, so the
+          # Factory distribution and its (empty) runtime dependencies come only from the wheel.
+          python3 -m venv "$base/venv"
+          "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            --no-index --no-deps "$wheel" || fail "installing the local wheel failed"
+          echo "installed the pinned wheel $(basename "$wheel"), no index for the Factory distribution"
 
       - name: Read back the CLI identity (CL-17 §3.2.8)
         timeout-minutes: 5
         run: |
+          # The read-back of CL-17 §3.2.8, after installing: three readings compared each against
+          # the request (the authorized commit), and the readings between themselves. V is the
+          # expected version of this pinned case, P+g<S> (§3.2.3). git is never run here.
+          set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/run"
           cd "$base/run"
           expected="${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}"
-          # Reading 1: the installed metadata. The revision S1 of that reading comes with KI-16.
+          # Reading 1: the installed metadata version (V1) and the build-info revision (S1).
           v1="$(env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 "$base/venv/bin/python" -I -c \
             'import importlib.metadata as m; print(m.version("distroless-factory"))')"
+          s1="$(env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 "$base/venv/bin/python" -I -c \
+            'from distroless_factory._build_info import REVISION; print(REVISION)')"
           # Reading 2: --version, run outside the repository root.
           v2="$(env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 "$base/venv/bin/distroless-factory" --version)"
-          [ "$v1" = "$expected" ] || { echo "::error::CL-17 V-a and R-c: the installed version is not ${expected}"; exit 1; }
+          # V-a: V1 equals V, and it carries the local label (a pinned case always has one).
+          [ "$v1" = "$expected" ] || { echo "::error::CL-17 V-a: the installed version is not ${expected}"; exit 1; }
+          # R-a: S1 equals S (the authorized commit). R-c: the text after '+' in V1 is exactly g<S>.
+          [ "$s1" = "$DISPATCH_SHA" ] || { echo "::error::CL-17 R-a: the installed revision is not this commit"; exit 1; }
+          [ "${v1#*+}" = "g${DISPATCH_SHA}" ] || { echo "::error::CL-17 R-c: the local label is not g<SHA>"; exit 1; }
+          # V-b: V2 equals V1. R-a (for --version): S2 equals S1, shown as (git <SHA>).
           [ "$v2" = "distroless-factory ${v1} (git ${DISPATCH_SHA})" ] \
             || { echo "::error::CL-17 V-b and R-a: --version does not show the installed version and this commit"; exit 1; }
           # Reading 3 (R-b) is executor.revision in every report, checked by check_report.py.
-          echo "CL-17 read-back: V-a, R-c, V-b and R-a (for --version) hold"
+          echo "CL-17 read-back: V-a, V-b, R-a and R-c hold; R-b holds per report in check_report.py"
 
       - name: Prepare the configuration and the profiles
         timeout-minutes: 5
