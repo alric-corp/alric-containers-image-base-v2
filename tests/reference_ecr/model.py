@@ -413,8 +413,14 @@ class _Repository:
         return excluded
 
     def tags_of(self, digest: str) -> list:
-        # SIMPLIFYING (S): tags are reported in lexicographic order.
-        return sorted(tag for tag, target in self.tags.items() if target == digest)
+        # OBSERVED against hosted ECR (run 42345720092, SC-M50): the order of
+        # imageTags is NOT lexicographic. The API Reference (ImageDetail.imageTags,
+        # "the list of tags associated with this image") documents no order at all,
+        # so the model makes no order guarantee and a consumer must compare tags as
+        # a set. The deterministic enumeration below follows the order in which the
+        # tags were assigned (``self.tags`` keeps insertion order); it is an
+        # arbitrary, non-guaranteed order, not a contract.
+        return [tag for tag, target in self.tags.items() if target == digest]
 
     def ordered_images(self) -> list:
         # SIMPLIFYING (S): listings follow the order of the first push.
@@ -1080,8 +1086,27 @@ class ECRClient:
         without acceptedMediaTypes the stored manifest of any type is returned, and
         index types are not valid values (switchable). HYPOTHESIS (H-03, H-04,
         H-25): the failure for a non-ACTIVE image, translation by tag, and the
-        failure when no accepted type fits are switchable. HYPOTHESIS (H-12): each
-        requested id gets exactly one answer, in request order, repeats included.
+        failure when no accepted type fits are switchable.
+
+        OBSERVED against hosted ECR (run 42345720092, SC-M31/SC-H-12, SC-M32):
+          * a malformed imageId (neither digest nor tag, a digest that is not a
+            sha256, or a tag outside 1-300 characters) is rejected for the WHOLE
+            call with InvalidParameterException, not reported as a per-item
+            ImageFailure. So the only per-item failures the model produces are the
+            lookup outcomes of WELL-FORMED ids (ImageNotFound,
+            ImageTagDoesNotMatchDigest, and the H-03/H-25 readings); the documented
+            MissingDigestAndTag/InvalidImageDigest/InvalidImageTag codes stay in the
+            error table and remain injectable through ``fail_item`` but are never
+            emitted for the request's own malformed input. This matches the
+            DescribeImages id path, which already rejects the same shapes.
+          * the response is correlated BY IDENTIFIER, not by position: ECR neither
+            promises request order nor repeats an answer for a repeated id. The
+            model answers each DISTINCT requested id once; the documentation
+            ("a list of image objects corresponding to the image references") fixes
+            no order, so H-12 (one answer per id, in request order, repeats
+            included) is withdrawn and the model treats order and repeats as not
+            guaranteed. The adapter sends a single id per call and does not depend
+            on either property (CL-13 §6.1).
         """
         world = self._world
         with world._lock:
@@ -1089,11 +1114,23 @@ class ECRClient:
                 "repositoryName": repositoryName, "imageIds": imageIds, "registryId": registryId,
                 "acceptedMediaTypes": acceptedMediaTypes,
             })
-            ids = _image_id_list(imageIds, allow_empty_id=True)
+            ids = _image_id_list(imageIds, allow_empty_id=False)
+            for image_id in ids:
+                # OBSERVED: a malformed id fails the whole call (InvalidParameterException),
+                # it is not a per-item failure (SC-M32). Validate the shape up front.
+                if "imageDigest" in image_id and not _is_sha256_digest(image_id["imageDigest"]):
+                    raise _invalid("imageDigest is not a sha256 digest")
+                if "imageTag" in image_id and not _is_tag(image_id["imageTag"]):
+                    raise _invalid(f"imageTag must hold 1 to {_MAX_TAG_LENGTH} characters")
             accepted = self._accepted_media_types(acceptedMediaTypes)
             registry, repository = self._resolve(request, repositoryName)
-            images, failures = [], []
+            images, failures, seen = [], [], set()
             for image_id in ids:
+                # OBSERVED: correlation by identifier, so a repeated id is answered once.
+                key = (image_id.get("imageDigest"), image_id.get("imageTag"))
+                if key in seen:
+                    continue
+                seen.add(key)
                 injected = world._take_item_fault("batch_get_image", request, dict(image_id))
                 if injected is not None:
                     failures.append(_image_failure(image_id, injected.failure_code, injected.reason))
@@ -1116,15 +1153,12 @@ class ECRClient:
         return tuple(value)
 
     def _get_one(self, registry: FakeRegistry, repository: _Repository, image_id: dict, accepted) -> dict:
+        # The id shape is validated by batch_get_image before this point (a
+        # malformed id fails the whole call, OBSERVED SC-M32), so here the id is
+        # well-formed and only its lookup can fail, per item.
         hypotheses = self._world.hypotheses
         digest = image_id.get("imageDigest")
         tag = image_id.get("imageTag")
-        if digest is None and tag is None:
-            return _image_failure(image_id, "MissingDigestAndTag", "the image id has neither digest nor tag")
-        if digest is not None and not _is_sha256_digest(digest):
-            return _image_failure(image_id, "InvalidImageDigest", "imageDigest is not a sha256 digest")
-        if tag is not None and not _is_tag(tag):
-            return _image_failure(image_id, "InvalidImageTag", f"imageTag must hold 1 to {_MAX_TAG_LENGTH} characters")
         if tag is not None:
             target = repository.tags.get(tag)
             if target is None:
@@ -1183,9 +1217,22 @@ class ECRClient:
         HYPOTHESIS: H-06 (identical push on an immutable tag, switchable), H-19
         (media type conflict, switchable), H-23 (any status of a child satisfies an
         index, an ARCHIVED blob does not satisfy a layer), H-24 (a restore is
-        ACTIVE at once), H-29 (a re-push keeps the stored media type), H-26 (order
-        of checks: parameters, repository, manifest, digest, references, tag). A
-        tag moved away leaves the old image present, untagged (H-23).
+        ACTIVE at once), H-26 (order of checks: parameters, repository, digest,
+        then manifest/references for a NEW image, then tag). A tag moved away
+        leaves the old image present, untagged (H-23).
+
+        OBSERVED against hosted ECR (run 42345720092, SC-H-29): re-pushing the
+        EXACT first-push bytes (same digest, hence no change to the manifest) with
+        a DIFFERENT declared imageManifestMediaType is accepted as "already pushed,
+        nothing changed" and raises ImageAlreadyExistsException (the documented
+        meaning of that error: "no changes to the manifest or image tag after the
+        last push"). ECR decides "no change" by the stored bytes/digest, not by the
+        request's declared media-type header, so the H-19 media-type conflict does
+        NOT override an identical re-push. The model therefore computes the digest
+        and looks up the existing image BEFORE parsing; the H-19 conflict is checked
+        only when a NEW image is minted (``existing is None``). H-29 (the re-push
+        keeps the stored media type) is subsumed by this: an existing image is never
+        reparsed or retyped.
         """
         world = self._world
         with world._lock:
@@ -1202,12 +1249,18 @@ class ECRClient:
                 if value is not None and not isinstance(value, str):
                     raise _invalid(f"{name} must be a string")
             registry, repository = self._resolve(request, repositoryName)
-            parsed = _parse_manifest(imageManifest, imageManifestMediaType, world.hypotheses)
+            # The digest comes from the exact bytes, no parsing needed (H-20). An
+            # existing image is looked up BEFORE parsing so an identical re-push is
+            # "nothing changed" regardless of the declared media type (SC-H-29); the
+            # manifest is parsed (and the H-19 media-type conflict checked) only when
+            # a NEW image is minted.
             digest = manifest_digest(imageManifest)
             if imageDigest is not None and imageDigest != digest:
                 raise ECRError("ImageDigestDoesNotMatchException", f"computed {digest}")
             existing = repository.images.get(digest)
+            parsed = None
             if existing is None:
+                parsed = _parse_manifest(imageManifest, imageManifestMediaType, world.hypotheses)
                 missing = [child for child in parsed.children if child not in repository.images]
                 if missing:
                     raise ECRError("ReferencedImagesNotFoundException", f"missing {missing}")
