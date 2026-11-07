@@ -151,9 +151,12 @@ jobs:
           role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
           aws-region: us-east-1
           role-session-name: gh-sign-r${{ github.run_id }}-a${{ github.run_attempt }}
-          # cosign's embedded ECR keychain uses this session for the registry HTTP API; it needs
-          # ecr:GetAuthorizationToken (Resource *) and ecr:GetDownloadUrlForLayer, which the inline
-          # does not yet grant (delta-iam-gates.md). No static key, no token on disk.
+          # cosign's ecr-login keychain (enabled per command with --k8s-keychain, steps 11-12) uses
+          # this OIDC session for the registry HTTP API. It needs ecr:GetAuthorizationToken
+          # (Resource *) and ecr:GetDownloadUrlForLayer, which the installed inline (a00da434) DOES
+          # grant: GetAuthorizationToken in SignVerifyAuthToken and GetDownloadUrlForLayer in
+          # SignVerifyReadLayers, both on the two image-base-go1-26 repositories. No static key, no
+          # token on disk.
 
       - name: Confirm the assumed identity and the registry account
         timeout-minutes: 5
@@ -167,10 +170,13 @@ jobs:
           observed="$(aws sts get-caller-identity --query Account --output text)"
           [ "$observed" = "$ACCOUNT" ] || { echo "::error::the assumed account is not FACTORY_V2_DEV_ACCOUNT"; exit 1; }
           echo "REGISTRY_ID=$ACCOUNT" >> "$GITHUB_ENV"
-          # No `cosign login`: cosign v3.1.3 embeds the amazon-ecr-credential-helper (ecr-login),
-          # so its default keychain authenticates to ECR from the OIDC session in the environment,
-          # with no registry token written to the Docker config or any file (L-20 care, #25).
-          # AWS_ECR_DISABLE_CACHE=true turns off the helper's on-disk credential cache.
+          # No `cosign login`, no `docker login`: cosign v3.1.3's DEFAULT keychain reads only the
+          # Docker config and would return anonymous (ECR answers 401). The ecr-login helper
+          # (amazon-ecr-credential-helper, bundled in cosign) is only reached via --k8s-keychain,
+          # which steps 11-12 pass on every registry command; it then authenticates to ECR from the
+          # OIDC session in the environment, with no registry token written to any file. L-20 care,
+          # #25: AWS_ECR_DISABLE_CACHE=true (set in steps 11-12) makes the helper use a null cache
+          # (ecr-login v0.12.0 cache.BuildCredentialsCache), so no token reaches ~/.ecr/cache.json.
 
       - name: Probe the ECR referrers API before any public Rekor entry
         timeout-minutes: 5
@@ -240,13 +246,24 @@ jobs:
         timeout-minutes: 15
         env:
           COSIGN_YES: 'true'
-          # cosign's embedded ECR keychain reads the OIDC session; no token on disk, no cache file.
+          # AWS_ECR_DISABLE_CACHE non-empty makes the ecr-login helper use a null credentials cache
+          # (ecr-login v0.12.0 cache.BuildCredentialsCache), so the registry token never reaches
+          # ~/.ecr/cache.json. The helper is reached per command via --k8s-keychain (below).
           AWS_ECR_DISABLE_CACHE: 'true'
           AWS_REGION: us-east-1
         run: |
           set -euo pipefail
           reg="${REGISTRY_ID}.dkr.ecr.us-east-1.amazonaws.com"
           mkdir -p "$RUNNER_TEMP/evidence"
+          # A new, empty, private DOCKER_CONFIG so cosign's DefaultKeychain finds no credential on
+          # the runner and returns anonymous without error: go-containerregistry v0.21.7
+          # pkg/authn/keychain.go finds $HOME/.docker/config.json first and then loads from
+          # $DOCKER_CONFIG via docker/cli config.Load, which returns an empty config (no error) when
+          # $DOCKER_CONFIG/config.json is absent. With --k8s-keychain the multi-keychain then falls
+          # through DefaultKeychain (anonymous) to the ecr-login helper, which uses the OIDC session.
+          DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/docker-config.XXXXXX")"
+          chmod 700 "$DOCKER_CONFIG"
+          export DOCKER_CONFIG
           # cosign v3.1.3 signs and attests with the new bundle format by default
           # (--new-bundle-format=true on both sign and attest): a Sigstore bundle written as an OCI
           # 1.1 referrer manifest with a subject descriptor, by its own digest, in the same
@@ -295,25 +312,26 @@ jobs:
           EOF
             [ -n "$amd64" ] && [ -n "$arm64" ] || { echo "::error::index/SBOM binding check failed for ${repo_short}"; exit 1; }
             # Keyless signature on the exact index digest; the bundle holds the cert and Rekor entry.
-            "$RUNNER_TEMP/cosign" sign \
+            # --k8s-keychain enables the ecr-login helper (the only cosign path that reaches it).
+            "$RUNNER_TEMP/cosign" sign --k8s-keychain \
               --bundle "$ev/signature.bundle.json" "$ref" | tee "$ev/sign.log"
             # The index SBOM, attested on the index digest.
-            "$RUNNER_TEMP/cosign" attest --type spdxjson --predicate "${sbom_dir}/sbom-index.spdx.json" \
+            "$RUNNER_TEMP/cosign" attest --k8s-keychain --type spdxjson --predicate "${sbom_dir}/sbom-index.spdx.json" \
               --bundle "$ev/attest-spdx-index.bundle.json" "$ref" | tee "$ev/attest-spdx-index.log"
             # Point 4: the inventory is per architecture; attest each arch SBOM on its manifest digest.
-            "$RUNNER_TEMP/cosign" attest --type spdxjson --predicate "${sbom_dir}/sbom-x86_64.spdx.json" \
+            "$RUNNER_TEMP/cosign" attest --k8s-keychain --type spdxjson --predicate "${sbom_dir}/sbom-x86_64.spdx.json" \
               --bundle "$ev/attest-spdx-amd64.bundle.json" "${repo}@${amd64}" | tee "$ev/attest-spdx-amd64.log"
-            "$RUNNER_TEMP/cosign" attest --type spdxjson --predicate "${sbom_dir}/sbom-aarch64.spdx.json" \
+            "$RUNNER_TEMP/cosign" attest --k8s-keychain --type spdxjson --predicate "${sbom_dir}/sbom-aarch64.spdx.json" \
               --bundle "$ev/attest-spdx-arm64.bundle.json" "${repo}@${arm64}" | tee "$ev/attest-spdx-arm64.log"
             # A SLSA v0.2 provenance on the index digest; COMMIT is the build run head_sha (point 2).
             prov="$ev/provenance.json"
             python3 -B pipeline/scripts/build_provenance.py \
               "$GITHUB_REPOSITORY" "$BUILD_COMMIT" "$BUILD_RUN" "$GITHUB_RUN_ID" \
               ".github/workflows/build-scan-publish-dev.yml" "$prov"
-            "$RUNNER_TEMP/cosign" attest --type slsaprovenance --predicate "$prov" \
+            "$RUNNER_TEMP/cosign" attest --k8s-keychain --type slsaprovenance --predicate "$prov" \
               --bundle "$ev/attest-provenance.bundle.json" "$ref" | tee "$ev/attest-provenance.log"
             "$RUNNER_TEMP/cosign" version > "$ev/cosign-version.txt"
-            "$RUNNER_TEMP/cosign" tree "$ref" > "$ev/referrers.txt" 2>&1 || true
+            "$RUNNER_TEMP/cosign" tree --k8s-keychain "$ref" > "$ev/referrers.txt" 2>&1 || true
             echo "signed and attested ${ref} (index SBOM + amd64 + arm64 + provenance)" >> "$GITHUB_STEP_SUMMARY"
           }
           sign_one go1-26 "$GO1_26_DIGEST" "$GITHUB_WORKSPACE/build-sbom/go1-26.oci"
@@ -322,14 +340,21 @@ jobs:
       - name: Read back the signature and attestations by digest
         timeout-minutes: 10
         env:
+          # Same as step 11: null credentials cache for the ecr-login helper (no token on disk).
           AWS_ECR_DISABLE_CACHE: 'true'
           AWS_REGION: us-east-1
         run: |
           set -euo pipefail
           reg="${REGISTRY_ID}.dkr.ecr.us-east-1.amazonaws.com"
+          # A new, empty, private DOCKER_CONFIG so DefaultKeychain returns anonymous; --k8s-keychain
+          # (in cv) then reaches the ecr-login helper with the OIDC session (see step 11).
+          DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/docker-config.XXXXXX")"
+          chmod 700 "$DOCKER_CONFIG"
+          export DOCKER_CONFIG
           identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/sign-dev.yml@${GITHUB_REF}"
           issuer=https://token.actions.githubusercontent.com
-          cv() { "$RUNNER_TEMP/cosign" "$@" --certificate-identity "$identity" --certificate-oidc-issuer "$issuer"; }
+          # --k8s-keychain on every verify so the read-back authenticates to ECR like the sign step.
+          cv() { "$RUNNER_TEMP/cosign" "$@" --k8s-keychain --certificate-identity "$identity" --certificate-oidc-issuer "$issuer"; }
           verify_one() {
             local repo_short="$1" digest="$2" oci_dir="$3" repo amd64 arm64
             repo="${reg}/image-base-${repo_short}"

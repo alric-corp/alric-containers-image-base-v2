@@ -192,5 +192,75 @@ class SignDevReferrersTests(unittest.TestCase):
         self.assertEqual(probe.count('probe_subject "$repo_short"'), 3)
 
 
+def _cosign_registry_commands(script):
+    """cosign commands in ``script`` that talk to the registry: sign, attest, tree, verify,
+    verify-attestation. In step 12 the verify/verify-attestation calls go through the shell
+    function ``cv``, so those commands are returned as their ``cv ...`` form plus the ``cv()``
+    definition (which carries the shared flags)."""
+    verbs = ('sign', 'attest', 'tree', 'verify', 'verify-attestation')
+    out = []
+    for command in _cosign_commands(script):
+        # A direct cosign invocation of a registry verb.
+        if re.search(r'"\$RUNNER_TEMP/cosign" (' + '|'.join(verbs) + r')\b', command):
+            out.append(('cosign', command))
+        # A call through the cv() wrapper (step 12) and the cv() definition itself.
+        elif re.match(r'cv (verify|verify-attestation)\b', command):
+            out.append(('cv-call', command))
+        elif command.startswith('cv() {'):
+            out.append(('cv-def', command))
+    return out
+
+
+class SignDevEcrKeychainTests(unittest.TestCase):
+    """The ECR-auth fix: every registry cosign command enables the ecr-login keychain.
+
+    The run failed at the first cosign sign with 401 Unauthorized on the manifest GET: without
+    --k8s-keychain, cosign v3.1.3 uses authn.DefaultKeychain (Docker config only) and returns
+    anonymous (cmd/cosign/cli/options/registry.go). Every registry-touching cosign command must
+    pass --k8s-keychain, steps 11-12 must set DOCKER_CONFIG and AWS_ECR_DISABLE_CACHE, and the
+    workflow must use no login or credential flag.
+    """
+    SIGN_STEP = 'Sign and attest each image by digest'
+    READBACK_STEP = 'Read back the signature and attestations by digest'
+
+    def test_every_registry_cosign_command_uses_k8s_keychain(self):
+        for step in (self.SIGN_STEP, self.READBACK_STEP):
+            script = _step_script(step)
+            found = _cosign_registry_commands(script)
+            self.assertTrue(found, f'no cosign registry command found in step {step!r}')
+            for kind, command in found:
+                if kind == 'cv-call':
+                    # The flag is on the cv() definition, asserted via the cv-def entry below.
+                    continue
+                self.assertIn('--k8s-keychain', command,
+                              f'cosign registry command without --k8s-keychain in {step!r}: {command}')
+            if any(k == 'cv-call' for k, _ in found):
+                defs = [c for k, c in found if k == 'cv-def']
+                self.assertEqual(len(defs), 1, 'exactly one cv() definition expected')
+                self.assertIn('--k8s-keychain', defs[0], 'cv() must add --k8s-keychain')
+
+    def test_the_five_verify_commands_all_run_through_cv(self):
+        # Step 12 has verify + 4 verify-attestation, all via cv (which carries --k8s-keychain).
+        readback = _step_script(self.READBACK_STEP)
+        cv_calls = [c for c in _cosign_commands(readback) if re.match(r'cv (verify|verify-attestation)\b', c)]
+        self.assertEqual(len(cv_calls), 5, 'expected cv verify + 4 cv verify-attestation')
+
+    def test_steps_11_and_12_set_docker_config_and_disable_the_cache(self):
+        for step in (self.SIGN_STEP, self.READBACK_STEP):
+            script = _step_script(step)
+            # A fresh private DOCKER_CONFIG is created and exported so DefaultKeychain finds nothing.
+            self.assertRegex(script, r'DOCKER_CONFIG="\$\(mktemp -d')
+            self.assertIn('export DOCKER_CONFIG', script)
+            # The ecr-login cache is disabled so no token reaches ~/.ecr/cache.json.
+            self.assertRegex(script, r"AWS_ECR_DISABLE_CACHE: 'true'")
+
+    def test_no_login_and_no_credential_flag_anywhere(self):
+        for name in _step_names():
+            for line in _code_lines(_step_script(name)):
+                for forbidden in ('cosign login', 'docker login', '--registry-username',
+                                  '--registry-password', '--registry-token'):
+                    self.assertNotIn(forbidden, line, f'{forbidden} in step {name!r}: {line}')
+
+
 if __name__ == '__main__':
     unittest.main()

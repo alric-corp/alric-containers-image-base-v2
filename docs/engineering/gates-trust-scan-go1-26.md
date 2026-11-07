@@ -88,12 +88,20 @@ desse run (o build 42346308351 rodou em `56bc7e5`), **não** o `GITHUB_SHA` do r
 O `buildType` nomeia o workflow de build real deste repositório, não um repositório inexistente.
 
 **Autenticação no ECR:** o cosign v3.1.3 embute o `amazon-ecr-credential-helper` (`ecr-login`),
-então a keychain padrão autentica no ECR pela sessão OIDC, **sem `cosign login`** e sem token no
-Docker config (cuidado da L-20, #25); `AWS_ECR_DISABLE_CACHE=true` desliga o cache. **Mas** o
-cosign fala com o ECR pela API HTTP do registry, que exige `ecr:GetAuthorizationToken` (só
-`Resource *`, colide com a RG-3) e `ecr:GetDownloadUrlForLayer` para ler os blobs de referrer —
-nenhuma na inline instalada. Ver `delta-iam-gates.md`: é decisão de IAM do Owner, e há a
-alternativa que preserva a RG-3 (publicar por API assinada, verificar offline na opção B).
+mas a keychain **padrão** (`authn.DefaultKeychain`) só lê o Docker config e devolve anônimo — o ECR
+responde `401`. O helper `ecr-login` só é alcançado com `--k8s-keychain`, que monta uma
+multi-keychain (DefaultKeychain, Google, `ecr-login`, ACR, Alibaba, GitHub) e aí autentica pela
+sessão OIDC (`cmd/cosign/cli/options/registry.go`, v3.1.3). Por isso o `sign-dev` passa
+`--k8s-keychain` em todo comando do cosign que fala com o registry (passos 11 e 12) e aponta um
+`DOCKER_CONFIG` novo e vazio para a DefaultKeychain não achar credencial no runner; **sem
+`cosign login`**, sem token no Docker config (cuidado da L-20, #25). `AWS_ECR_DISABLE_CACHE=true`
+desliga o cache do `ecr-login` (null cache, ecr-login v0.12.0). As ações IAM que o cosign usa no
+ECR — `ecr:GetAuthorizationToken` (token), `ecr:BatchGetImage` (GET de manifest/referrers),
+`ecr:BatchCheckLayerAvailability` (HEAD de blob), `ecr:InitiateLayerUpload`/`UploadLayerPart`/
+`CompleteLayerUpload` (upload), `ecr:PutImage` (PUT do manifest) e `ecr:GetDownloadUrlForLayer`
+(GET de blob) — **estão todas** na inline `a00da434` que o Owner gravou (statements
+`SignVerifyAuthToken`, `ImageBaseRepositories`, `ImageBaseGo126Publish` e `SignVerifyReadLayers`),
+nos dois repositórios `image-base-go1-26` e `image-base-go1-26-dev`.
 
 **Flags confirmados no binário pinado v3.1.3 (`--help` local, sem contato com registry):**
 - `--registry-referrers-mode` existe **só em `sign`** (valores `legacy, oci-1-1`); `attest`,
