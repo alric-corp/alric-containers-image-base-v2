@@ -16,9 +16,10 @@ command-line values go in.
 
 Usage: build_provenance.py REPO COMMIT BUILD_RUN SIGN_RUN BUILD_WORKFLOW OUT
 
-REPO is owner/name; COMMIT a 40-hex SHA; BUILD_RUN and SIGN_RUN numeric run ids; BUILD_WORKFLOW
-the build workflow path (who built); OUT the predicate file. Exit 0 on success, 2 on a bad
-argument.
+REPO is owner/name; COMMIT the 40-hex head_sha **of the build run** (the commit the image was
+built from, read from the build run by the signing workflow, not the signing run's GITHUB_SHA);
+BUILD_RUN and SIGN_RUN numeric run ids; BUILD_WORKFLOW the build workflow path (who built); OUT
+the predicate file. Exit 0 on success, 2 on a bad argument.
 """
 import argparse
 import json
@@ -30,7 +31,9 @@ _SHA = re.compile(r'[0-9a-f]{40}')
 _RUN = re.compile(r'[1-9][0-9]*')
 _WORKFLOW = re.compile(r'\.github/workflows/[A-Za-z0-9._-]+\.ya?ml')
 
-BUILD_TYPE = 'https://github.com/alric-corp/distroless-factory-v2/build-scan-publish@v1'
+# The buildType names the real build workflow in this repository, not a non-existent repo.
+BUILD_TYPE = ('https://github.com/alric-corp/alric-containers-image-base-v2'
+              '/.github/workflows/build-scan-publish-dev.yml@v1')
 
 
 def build(repo, commit, build_run, sign_run, build_workflow):

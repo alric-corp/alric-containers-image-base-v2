@@ -14,8 +14,9 @@ DEC-35, the parts this check enforces:
   ref), ``--certificate-oidc-issuer`` is exactly ``https://token.actions.githubusercontent.com``;
   no generic wildcard (no ``--certificate-identity-regexp``);
 - verify the signer identity, not a generic wildcard;
-- verify the SPDX and provenance attestations bound to the same digest;
-- fail closed when the signature or an attestation does not verify or is absent.
+- verify the index SPDX SBOM and the SLSA provenance on the index digest, and each
+  per-architecture SPDX SBOM on its platform manifest digest (DEC-35 point 4);
+- fail closed when the signature or any attestation does not verify or is absent.
 
 The cosign process runs through the same injected ``runner`` the verifier uses for its tools, so
 it inherits the E5/E1 confinement the transport declares (owner's pending decision); this module
@@ -73,19 +74,35 @@ class Runner:
         raise NotImplementedError
 
 
-class CosignTrustCheck:
-    """TrustCheck over pinned cosign: keyless verify of the digest, SPDX and provenance by digest."""
+_MANIFEST_DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 
-    def __init__(self, runner, accepted: AcceptedSigner, *, verify_timeout_seconds: int = 300):
+
+class CosignTrustCheck:
+    """TrustCheck over pinned cosign: keyless signature, SPDX and provenance on the index digest,
+    and the per-architecture SBOMs on each platform manifest digest (DEC-35, point 4).
+
+    The per-architecture SBOMs are attested on the manifest digest of their platform, not the
+    index digest. The CL-14 ``IndexObservation`` carries the platforms but not their manifest
+    digests, so this check takes an injected ``manifest_digests`` resolver
+    (``resolve(environment, artifact, digest) -> {platform: manifest_digest}``, the same
+    read-by-digest the signing side used) to locate and verify each per-arch SBOM. Without it the
+    check cannot conclude PASSED.
+    """
+
+    def __init__(self, runner, accepted: AcceptedSigner, *, manifest_digests=None,
+                 verify_timeout_seconds: int = 300):
         if not hasattr(runner, 'run'):
             raise TypeError('runner must expose run(ToolCall) -> ToolCompletion')
         if not isinstance(accepted, AcceptedSigner):
             raise TypeError('accepted must be an AcceptedSigner')
+        if manifest_digests is not None and not callable(manifest_digests):
+            raise TypeError('manifest_digests must be a callable resolver or None')
         if not isinstance(verify_timeout_seconds, int) or isinstance(verify_timeout_seconds, bool) \
                 or not 1 <= verify_timeout_seconds <= 3600:
             raise ValueError('verify_timeout_seconds must be 1 to 3600')
         self._runner = runner
         self._accepted = accepted
+        self._manifest_resolver = manifest_digests
         self._timeout = verify_timeout_seconds
 
     def check(self, environment: Environment, producer: ProducerIdentity,
@@ -94,21 +111,65 @@ class CosignTrustCheck:
             return Conclusion(False, 'the candidate reference is not repository@sha256:<digest>')
         if not reference.endswith('@' + image.digest):
             return Conclusion(False, 'the reference does not carry the candidate digest')
-        identity = self._accepted.certificate_identity
-        # 1. the signature, keyless, by the accepted identity and issuer, on the exact digest.
-        signature = self._run(('verify', '--certificate-identity', identity,
-                               '--certificate-oidc-issuer', GITHUB_OIDC_ISSUER, reference))
+        repository = reference[:-(len(image.digest) + 1)]   # strip '@<digest>'
+        # 1. the signature, keyless, by the accepted identity and issuer, on the exact index digest.
+        signature = self._verify(('verify',), reference)
         if signature is not True:
             return Conclusion(False, f'the Cosign signature did not verify for the accepted identity ({signature})')
-        # 2. the SPDX SBOM and the SLSA provenance attestations, each bound to the same digest.
+        # 2. the index SBOM and the SLSA provenance, each on the index digest.
         for predicate in (SPDX_PREDICATE, PROVENANCE_PREDICATE):
-            attestation = self._run(('verify-attestation', '--type', predicate,
-                                     '--certificate-identity', identity,
-                                     '--certificate-oidc-issuer', GITHUB_OIDC_ISSUER, reference))
-            if attestation is not True:
-                return Conclusion(False, f'the {predicate} attestation did not verify ({attestation})')
-        return Conclusion(True, 'Cosign signature and SPDX and provenance attestations verified on the digest '
-                          'for the accepted workflow identity and GitHub OIDC issuer')
+            got = self._verify(('verify-attestation', '--type', predicate), reference)
+            if got is not True:
+                return Conclusion(False, f'the {predicate} attestation did not verify on the index ({got})')
+        # 3. the per-architecture SBOMs, each on its platform manifest digest (point 4). The signing
+        # workflow attests those on the manifest digests, which an index reader exposing them lets
+        # this check verify. The CL-14 IndexReader/IndexObservation reports platforms but not their
+        # manifest digests, so an injected ``manifest_digests`` resolver provides them; without one,
+        # the per-arch SBOMs cannot be located and the check does not conclude PASSED (never a pass).
+        digests = self._manifest_digests(environment, image)
+        if isinstance(digests, str):
+            return Conclusion(False, digests)
+        for platform, manifest_digest in digests:
+            got = self._verify(('verify-attestation', '--type', SPDX_PREDICATE),
+                               f'{repository}@{manifest_digest}')
+            if got is not True:
+                return Conclusion(False, f'the {platform} SBOM attestation did not verify ({got})')
+        return Conclusion(True, 'Cosign signature, index SBOM, per-architecture SBOMs and provenance '
+                          'verified for the accepted workflow identity and GitHub OIDC issuer')
+
+    def _manifest_digests(self, environment, image):
+        """(platform, manifest digest) pairs for the per-arch SBOMs, or a reason string.
+
+        Uses the injected ``manifest_digests`` resolver: ``resolve(environment, artifact, digest)
+        -> {platform: manifest_digest}``. The CL-14 ``IndexObservation`` does not carry the
+        per-platform manifest digests (only the platforms), so this is a declared, separate input;
+        it is the same read-by-digest the signing side used (``validated-index.json``). Without a
+        resolver the check cannot verify the per-arch SBOMs and returns a reason (never PASSED).
+        """
+        if self._manifest_resolver is None:
+            return ('no per-platform manifest-digest resolver is configured; the per-architecture '
+                    'SBOMs cannot be verified (CL-14 IndexObservation lacks manifest digests)')
+        resolved = failure = None
+        try:
+            resolved = self._manifest_resolver(environment, image.artifact, image.digest)
+        except BaseException as error:  # injected; its text is not reproduced
+            failure = f'the manifest-digest resolver failed ({type(error).__name__})'
+        if failure is not None:
+            return failure
+        if not isinstance(resolved, dict) or not resolved:
+            return 'the manifest-digest resolver returned no platform'
+        pairs = []
+        for platform, manifest_digest in resolved.items():
+            if not (isinstance(platform, str) and isinstance(manifest_digest, str)
+                    and _MANIFEST_DIGEST.fullmatch(manifest_digest)):
+                return 'the manifest-digest resolver returned an invalid entry'
+            pairs.append((platform, manifest_digest))
+        return tuple(pairs)
+
+    def _verify(self, subcommand, reference):
+        identity = self._accepted.certificate_identity
+        return self._run((*subcommand, '--certificate-identity', identity,
+                          '--certificate-oidc-issuer', GITHUB_OIDC_ISSUER, reference))
 
     def _run(self, arguments):
         """Run cosign with these arguments; True on exit 0, else a short reason (this module's text)."""

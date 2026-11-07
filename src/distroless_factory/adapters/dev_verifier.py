@@ -22,18 +22,21 @@ from distroless_factory.adapters.verifier import (
 
 def build_dev_verifier(*, destinations: tuple[VerifierDestination, ...], index: IndexReader,
                        tools: VerifierTools, pins: ToolPins, database_directory: str,
-                       accepted_signer: AcceptedSigner,
+                       accepted_signer: AcceptedSigner, manifest_digests=None,
                        credentials: RegistryCredentials | None = None,
                        timeouts: VerifierTimeouts = VerifierTimeouts()) -> ToolsArtifactVerifier:
     """A ``ToolsArtifactVerifier`` for DEV with the DEC-23 judge and the DEC-35 trust check.
 
     ``destinations`` must serve DEV; the TrustCheck runs cosign through the same ``tools``
-    transport (so it inherits the E5/E1 confinement the transport declares). Raises the
-    constructors' own ``TypeError``/``ValueError`` on a bad input; adds no default policy.
+    transport (so it inherits the E5/E1 confinement the transport declares). ``manifest_digests``
+    is the per-platform manifest-digest resolver the TrustCheck needs to verify the
+    per-architecture SBOMs (DEC-35 point 4); without it the TrustCheck does not conclude PASSED.
+    Raises the constructors' own ``TypeError``/``ValueError`` on a bad input; adds no default policy.
     """
     if not isinstance(accepted_signer, AcceptedSigner):
         raise TypeError('accepted_signer must be an AcceptedSigner')
-    trust = CosignTrustCheck(tools, accepted_signer, verify_timeout_seconds=timeouts.scan_seconds)
+    trust = CosignTrustCheck(tools, accepted_signer, manifest_digests=manifest_digests,
+                             verify_timeout_seconds=timeouts.scan_seconds)
     judge = DecScanJudge()
     return ToolsArtifactVerifier(destinations, index=index, tools=tools, pins=pins,
                                  database_directory=database_directory, trust=trust, judge=judge,

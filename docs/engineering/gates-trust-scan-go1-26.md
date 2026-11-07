@@ -45,28 +45,55 @@ exato (referência `repositório@sha256:…`, nunca tag):
 1. a **assinatura keyless** com `--certificate-identity` igual à identidade exata do workflow de
    assinatura (URL do workflow na ref aceita, sem regex/coringa) e `--certificate-oidc-issuer
    https://token.actions.githubusercontent.com`;
-2. as **attestations** SPDX (`spdxjson`) e provenance (`slsaprovenance`), cada uma ligada ao
-   mesmo digest.
+2. as **attestations** no digest do índice: o SBOM SPDX do índice (`spdxjson`) e a provenance
+   (`slsaprovenance`);
+3. os **SBOMs por arquitetura** (`spdxjson`) cada um no digest do **manifesto** da sua
+   plataforma (DEC-23/DEC-35 ponto 4). Como o `IndexObservation` da CL-14 traz as plataformas mas
+   **não** os digests dos manifestos, o `CosignTrustCheck` recebe um resolvedor injetado
+   `manifest_digests(environment, artifact, digest) -> {plataforma: digest_do_manifesto}` (a mesma
+   leitura por digest que o lado da assinatura usou, do `validated-index.json`). Sem o resolvedor,
+   os SBOMs por arquitetura não podem ser localizados e o gate **não conclui PASSED**.
 
 Falha ou ausência de qualquer uma → não satisfeito (FAILED), nunca PASSED. O cosign roda pelo
 mesmo transporte (`VerifierTools`) do verificador, herdando o confinamento E5/E1 que o transporte
 declarar; nenhum segredo vai na linha de comando (CL-14 §5.1).
 
+**Lacuna de porta a registrar (CL-14/CL-13):** o `IndexReader`/`IndexObservation` reporta só as
+plataformas, não os digests dos manifestos por plataforma. O `CosignTrustCheck` precisa desses
+digests para verificar os SBOMs por arquitetura, por isso o resolvedor é um insumo injetado
+separado; a ligação final (como a composição o fornece) é do passo de integração do outro worker.
+
 ## Assinatura e attestations — `.github/workflows/sign-dev.yml` (DEC-35)
 
 Workflow `workflow_dispatch` (só em `refs/heads/develop`, a ref que o TrustCheck aceita) que
-recebe os dois digests e o run de build, instala o cosign pinado (`v3.1.3`, verificado contra o
-`cosign_checksums.txt` da release), assume a role externa por OIDC e, sem rebuild, assina cada
-digest (keyless, Sigstore público) e anexa as attestations SPDX (o SBOM do build, do artifact do
-run) e provenance (`pipeline/scripts/build_provenance.py`). Evidência preservada: o **bundle** de
-cada assinatura e attestation (traz o certificado e a entrada do Rekor), os logs, a versão do
-cosign e a árvore de referrers.
+recebe os dois digests e o run de build, instala o cosign pinado (`v3.1.3`, com o **SHA-256
+literal** `4629c757…` do `cosign-linux-amd64` conferido; o checksums da release só pegaria
+corrupção de transporte), assume a role externa por OIDC e, sem rebuild, assina cada índice
+(keyless, Sigstore público) e anexa: o SBOM do índice e a provenance no digest do índice, e cada
+SBOM por arquitetura (`sbom-x86_64`, `sbom-aarch64`) no digest do manifesto da sua plataforma.
+Evidência preservada: o **bundle** de cada assinatura e attestation, os logs, a versão do cosign
+e a árvore de referrers.
 
-**Autenticação no ECR sem token em disco:** o cosign v3.1.3 embute o
-`amazon-ecr-credential-helper` (`ecr-login`), então a keychain padrão dele autentica no ECR a
-partir da sessão OIDC no ambiente, **sem `cosign login`** e sem gravar token no Docker config ou
-em arquivo (cuidado da L-20, #25). `AWS_ECR_DISABLE_CACHE=true` desliga o cache em disco do
-helper.
+**Vínculo conferido antes de qualquer entrada pública no Rekor:** o workflow lê o
+`validated-index.json` do artifact e confirma que o `digest` é o digest de entrada e que o
+`sbom-index` descreve `SPDXRef-Package-sha256-<hex do índice>`; se não bater, **para** antes do
+primeiro `cosign`. Os digests dos manifestos por arquitetura vêm do `validated-index.json`
+(`platforms`), pois o `sbom-index` só lista o índice e os dois manifestos, sem inventário — o
+inventário está nos SBOMs por arquitetura.
+
+**COMMIT da provenance = `head_sha` do run de build:** o workflow lê o run de build pela API
+(`actions: read`) e confirma workflow `build-scan-publish-dev.yml`, evento `workflow_dispatch`,
+branch `develop` e conclusão `success`, falhando fechado; o `COMMIT` da provenance é o `head_sha`
+desse run (o build 42346308351 rodou em `56bc7e5`), **não** o `GITHUB_SHA` do run de assinatura.
+O `buildType` nomeia o workflow de build real deste repositório, não um repositório inexistente.
+
+**Autenticação no ECR:** o cosign v3.1.3 embute o `amazon-ecr-credential-helper` (`ecr-login`),
+então a keychain padrão autentica no ECR pela sessão OIDC, **sem `cosign login`** e sem token no
+Docker config (cuidado da L-20, #25); `AWS_ECR_DISABLE_CACHE=true` desliga o cache. **Mas** o
+cosign fala com o ECR pela API HTTP do registry, que exige `ecr:GetAuthorizationToken` (só
+`Resource *`, colide com a RG-3) e `ecr:GetDownloadUrlForLayer` para ler os blobs de referrer —
+nenhuma na inline instalada. Ver `delta-iam-gates.md`: é decisão de IAM do Owner, e há a
+alternativa que preserva a RG-3 (publicar por API assinada, verificar offline na opção B).
 
 **Flags confirmados no binário pinado v3.1.3 (`--help` local, sem contato com registry):**
 - `--registry-referrers-mode` existe **só em `sign`** (valores `legacy, oci-1-1`); `attest`,
