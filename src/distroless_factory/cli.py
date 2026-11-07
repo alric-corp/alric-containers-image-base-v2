@@ -20,15 +20,16 @@ import re
 import sys
 import traceback
 
+from datetime import datetime as _datetime
 from distroless_factory import __version__
 from distroless_factory._build_info import REVISION
 from distroless_factory.adapters.destination import gates_passed
 from distroless_factory.adapters.receipt_codec import encode_receipt
 from distroless_factory.catalog.model import SelectionError
 from distroless_factory.lifecycle.identity import (
-    IdentityError, OperationAction, OperationId, ProducerIdentity, ReleaseId, ReleaseRef,
+    BuildTag, IdentityError, OperationAction, OperationId, ProducerIdentity, ReleaseId, ReleaseRef,
 )
-from distroless_factory.lifecycle.model import Environment
+from distroless_factory.lifecycle.model import Approval, Environment, ImageCandidate, Release
 from distroless_factory.lifecycle.ports import PortError
 from distroless_factory.lifecycle.usecases import (
     Attempt, ExecutorContext, PlanStatus, ReconcileClass, ReconcileMode, UnitOutcome, execute_promotion,
@@ -89,6 +90,17 @@ def _window(text):
     return text
 
 
+def _instant_arg(text):
+    """An RFC 3339 instant with an offset (the approval time); a naive value is refused."""
+    try:
+        moment = _datetime.fromisoformat(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f'{text!r} is not an RFC 3339 date-time: {error}') from None
+    if moment.utcoffset() is None:
+        raise argparse.ArgumentTypeError(f'{text!r} needs an offset; a local date-time is refused')
+    return moment
+
+
 def version_line():
     """CL-17 §4.2/§4.3: the program name, the version and the revision, from the one build-info
     source. A pinned build shows ``(git <SHA>)``; a development build shows
@@ -125,6 +137,21 @@ def parser():
                                           default=ReconcileMode.INSPECT.value)
     operational['reconcile'].add_argument('--operation', type=_operation_id, metavar='OP')
     root.operational = operational
+    # The record writers of the DEV release wrappers (CL-12 recorte DEV): create-once of the
+    # Release and of the DEV approval, each read back. They touch only the records bucket, so
+    # they compose a records-only path and never need the registry or verifier backends.
+    register = commands.add_parser('register-release', help='record a Release create-once in DEV')
+    register.add_argument('--config', required=True, type=_config, metavar='PATH')
+    register.add_argument('--env', required=True, choices=('DEV',))
+    register.add_argument('--record', required=True, type=_config, metavar='PATH',
+                          help='JSON with the release fields and the provenance references')
+    approve = commands.add_parser('approve', help='record a DEV approval create-once')
+    approve.add_argument('--config', required=True, type=_config, metavar='PATH')
+    approve.add_argument('--env', required=True, choices=('DEV',))
+    approve.add_argument('--release', required=True, type=_release, metavar='REF')
+    approve.add_argument('--approver', required=True, metavar='IDENTITY')
+    approve.add_argument('--approved-at', required=True, type=_instant_arg, metavar='RFC3339')
+    root.writers = {'register-release': register, 'approve': approve}
     return root
 
 
@@ -564,11 +591,168 @@ def operate(args, *, compose=None, wall_clock=None):
     return run.code
 
 
-def main(argv=None, *, catalog=None, compose=None, wall_clock=None):
+# --- record writers of the DEV release wrappers (CL-12 recorte DEV) -----------------------------
+
+WRITER_RECORD = 'release-record-report'
+
+
+def _records_only(config_path, environment):
+    """Build the records adapter for the writers through the composition root (CL-09): the CLI
+    reaches AWS only through ``compose``, never the drivers (architecture boundary D-A10). The
+    record writers use only the ``releases`` port and the accepted producers; the full
+    composition is reused so the preflight MATCH binds the write to the environment (lesson 8).
+
+    Returns (S3ReleaseRecords, config_sha256, caller_arn, accepted_producers). A refusal of the
+    composition (configuration, preflight) propagates as its own ConfigurationError /
+    PreflightRefused, which the writer flow turns into the right exit code.
+
+    LIMIT: ``compose`` assembles the ports only once every backend (releases, registry,
+    verifier) has one; the registry and verifier defaults are the pending final gate wiring, so
+    until they land the real composition refuses here and the writers run only under an injected
+    ``make_records`` (as the tests do). This is the only part of the wrappers that waits on that
+    integration; the create-once logic and the workflows do not.
+    """
+    from distroless_factory import composition
+    invocation = composition.Invocation(composition.Command.PLAN, config_path, environment,
+                                         OperationId.parse('op-promote-r1-a1'))
+    result = composition.compose(invocation)
+    adapter = result.ports.releases
+    producers = result.ports.policies.accepted_producers()
+    caller = result.preflight.observed.arn if result.preflight.observed is not None else None
+    return adapter, result.config_sha256, caller, tuple(producers)
+
+
+def _release_from_record(text, environment):
+    """Build the Release and its provenance from the writer's --record JSON (strict).
+
+    The JSON names the producer ids, the release id, the source commit, the single unit, each
+    member's digest, the build tag stamp, and the provenance references (source run/attempt and
+    the build, scan and signature pointers). No field is inferred; a missing one refuses.
+    """
+    try:
+        value = json.loads(text)
+    except ValueError as error:
+        raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--record is not JSON: {error}', error) from error
+    if not isinstance(value, dict):
+        raise _Stop(INVALID_INVOCATION, 'RELEASE', '--record must be a JSON object')
+    try:
+        producer = value['producer']
+        ref = ReleaseRef(ProducerIdentity(producer['repository'], producer['repository_id'], producer['owner_id']),
+                         ReleaseId.parse(value['release_id']))
+        stamp = value['build_tag_stamp']
+        images = tuple(ImageCandidate(member['artifact'], member['digest'],
+                                      BuildTag(stamp, ref.release_id)) for member in value['members'])
+        release = Release(ref, value['source_sha'], images)
+        provenance = {key: value['provenance'][key] for key in
+                      ('source_run', 'source_attempt', 'build_evidence', 'scan_evidence', 'signature')}
+    except (KeyError, TypeError, ValueError, IdentityError) as error:
+        raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--record is not a valid release: {error}', error) from error
+    return release, provenance
+
+
+def _writer_report(command, environment, outcome, caller, config_sha256,
+                   started_at, finished_at, code, detail, readback):
+    """One JSON report for a record writer: what it wrote and what the read-back confirmed."""
+    return {
+        'record': WRITER_RECORD, 'schema_version': REPORT_SCHEMA_VERSION, 'command': command,
+        'environment': environment.value, 'exit_code': code, 'outcome': OUTCOMES[code],
+        'write': {'outcome': None if outcome is None else outcome.value, 'detail': detail,
+                  'read_back': readback},
+        'provenance': {'caller_arn': caller, 'config_sha256': config_sha256,
+                       'executor': {'package': 'distroless-factory', 'revision': REVISION, 'version': __version__},
+                       'started_at': _instant(started_at), 'finished_at': _instant(finished_at)},
+    }
+
+
+def _run_writer(args, make_records, wall_clock):
+    """ExecutePromotion-style skeleton for the two writers: compose records-only, write
+    create-once, read back, and emit one JSON report. Returns the exit code."""
+    started_at = wall_clock()
+    environment = Environment(args.env)
+    code, detail, readback, outcome = DONE, '', None, None
+    caller, config_sha256 = None, None
+    from distroless_factory import composition
+    try:
+        try:
+            adapter, config_sha256, caller, producers = make_records(args.config, environment)
+        except composition.PreflightRefused as error:
+            raise _Stop(INVALID_INVOCATION, 'PREFLIGHT', str(error), error) from error
+        except composition.ConfigurationError as error:
+            raise _Stop(INVALID_INVOCATION, 'CONFIGURATION', error.detail, error) from error
+        if args.command == 'register-release':
+            with open(args.record, encoding='utf-8') as handle:
+                release, provenance = _release_from_record(handle.read(), environment)
+            outcome = adapter.create_release(release, provenance)
+            record = adapter.release_record(release.ref)
+            if record is None or record.release != release or record.provenance != provenance:
+                raise _Stop(NOT_CONCLUDED, 'READ_BACK', 'the read-back does not match the registered release')
+            readback = {'release_id': str(release.ref.release_id), 'unit': str(release.units[0]),
+                        'digests': {image.artifact: image.digest for image in release.images}}
+            detail = f'release {release.ref.release_id} registered ({outcome.value}) and read back'
+        else:  # approve
+            ref = _release_ref(args.release, producers)
+            # Re-read the Release by this identifier and refuse if it does not exist or is not the
+            # go1-26 unit with its two members (commit 2 of the wrapper): the approval binds the
+            # exact release, whose id comes from the registered record, never invented.
+            registered = adapter.release_record(ref)
+            if registered is None:
+                raise _Stop(INVALID_INVOCATION, 'RELEASE',
+                            f'--release {args.release}: no Release is registered for this identifier')
+            units = [str(unit) for unit in registered.release.units]
+            if units != ['go1-26']:
+                raise _Stop(INVALID_INVOCATION, 'RELEASE',
+                            f'--release {args.release}: the registered unit is {units}, not the go1-26 unit')
+            approval = Approval(ref, environment, args.approved_at)
+            outcome = adapter.create_approval(approval, args.approver)
+            record = adapter.approval_record(ref, environment)
+            if record is None or record.approval != approval or record.approver != args.approver:
+                raise _Stop(NOT_CONCLUDED, 'READ_BACK', 'the read-back does not match the registered approval')
+            readback = {'release_id': str(ref.release_id), 'approver': record.approver,
+                        'approved_at': _instant(approval.approved_at),
+                        'digests': {image.artifact: image.digest for image in registered.release.images}}
+            detail = f'approval of {ref.release_id} by {args.approver} registered ({outcome.value}) and read back'
+    except _Stop as stop:
+        code, detail = stop.code, f'{stop.kind}: {stop.detail}'
+    except (PortError, OSError, ValueError) as error:
+        code, detail = NOT_CONCLUDED, f'{type(error).__name__}: {error}'
+    except Exception as error:   # noqa: BLE001 -- any other failure is a defect, exit 70
+        traceback.print_exception(error, file=sys.stderr)
+        code, detail = DEFECT, f'DEFECT: {error}'
+    finished_at = wall_clock()
+    report = _writer_report(args.command, environment, outcome, caller, config_sha256,
+                            started_at, finished_at, code, detail, readback)
+    try:
+        sys.stdout.write(json.dumps(report, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + '\n')
+    except Exception as error:   # noqa: BLE001
+        traceback.print_exception(error, file=sys.stderr)
+        code = DEFECT
+    sys.stderr.write(f'{args.command} {args.env}: {OUTCOMES[code]} (exit {code}): {detail}\n')
+    return code
+
+
+def _release_ref(text, producers):
+    """The ReleaseRef of an approval's --release, resolved against the accepted producers (the
+    same way plan/promote resolve it, CL-09 §7.3): the producer and its immutable ids are part
+    of the release identity the approval binds, read from the policy, never from the text alone.
+    Exactly one accepted producer must match, else the invocation is refused."""
+    repository, separator, release_id_text = text.rpartition('@')
+    try:
+        release_id = ReleaseId.parse(release_id_text)
+    except IdentityError as error:
+        raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--release {text}: {error}', error) from error
+    candidates = [item for item in producers if not separator or item.repository == repository]
+    if len(candidates) != 1:
+        raise _Stop(INVALID_INVOCATION, 'RELEASE',
+                    f'--release {text}: {len(candidates)} accepted producer(s) match, exactly one is needed')
+    return ReleaseRef(candidates[0], release_id)
+
+
+def main(argv=None, *, catalog=None, compose=None, wall_clock=None, make_records=None):
     """Run one command and return its exit status.
 
-    ``catalog`` defaults to the catalog domain module, ``compose`` to the composition root
-    and ``wall_clock`` to the system time of the report; tests pass stand-ins.
+    ``catalog`` defaults to the catalog domain module, ``compose`` to the composition root,
+    ``wall_clock`` to the system time of the report and ``make_records`` to the records-only
+    composition of the writers; tests pass stand-ins.
     """
     root = parser()
     args = root.parse_args(argv)
@@ -578,5 +762,7 @@ def main(argv=None, *, catalog=None, compose=None, wall_clock=None):
         if args.action == 'list':
             return list_units(catalog, args.format)
         return validate_units(catalog, args.names, args.format)
+    if args.command in ('register-release', 'approve'):
+        return _run_writer(args, make_records or _records_only, wall_clock or _wall_clock)
     _combinations(args, root.operational)
     return operate(args, compose=compose, wall_clock=wall_clock)
