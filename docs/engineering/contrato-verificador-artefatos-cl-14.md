@@ -251,16 +251,35 @@ commit é descartado.
 
 Mecanismo (opção B):
 
-- **Pré-busca por digest**, no mesmo run da verificação, pela API assinada do ECR (`BatchGetImage`
-  e `GetDownloadUrlForLayer`): índice, manifestos e camadas do candidato são lidos por digest e
-  provados (`sha256(bytes) == digest`) antes de entrar no layout OCI local. O artifact do build
-  **não** é a fonte (expira). O banco do Trivy e o trusted root do Sigstore são baixados antes,
-  fora do processo confinado, com origem e hash registrados pelo workflow.
+- **Pré-busca por digest**, no mesmo run da verificação, pela API assinada do ECR
+  (`ListImageReferrers`, `BatchGetImage` e `GetDownloadUrlForLayer`): índice, manifestos por
+  plataforma, suas camadas, **e os referrers** de assinatura/attestation (do índice e de cada
+  manifesto por plataforma) são lidos por digest e provados (`sha256(bytes) == digest`) antes de
+  entrar no layout OCI local; cada manifesto de referrer é provado a apontar de volta ao seu
+  subject. `ListImageReferrers` é autorizada por `ecr:BatchGetImage` (não é uma ação IAM própria) e
+  existe no botocore 1.43.114 pinado. Lista vazia de referrers não é erro na pré-busca — é o gate
+  TRUST que mantém não verificado um subject sem assinatura (o cosign não acha bundle e falha
+  fechado); a pré-busca traz o que existe e nunca transforma lista vazia em layout assinado. O
+  artifact do build **não** é a fonte (expira). O banco do Trivy e o trusted root do Sigstore são
+  baixados antes, fora do processo confinado, com origem e hash registrados pelo workflow.
+- **Formato que o cosign lê offline (confirmado no código-fonte v3.1.3, não presumido)**: com
+  `--new-bundle-format` (o padrão na v3.1.3), `verify --local-image` lê o layout por
+  `getLocalBundleDescriptors` (`pkg/cosign/verify.go`): exige em `index.json` um manifesto com a
+  annotation `kind=dev.cosignproject.cosign/image` nomeando o digest alvo, e varre `blobs/sha256/`
+  por manifestos de referrer com `Subject.Digest == alvo` e camadas
+  `application/vnd.dev.sigstore.bundle`. A pré-busca grava exatamente isso: os referrers que o ECR
+  serve por `subject`, mais a annotation `kind` no alvo. Não usa o caminho legado (tags
+  `.sig`/`.att`).
 - **Ferramenta sem rede**: `SubprocessVerifierTools` recebe um `NoNetworkNamespaceConfinement` que
   roda o processo num namespace de rede sem rota (só `lo`, sem default route), sobre o layout
   local. O scan usa `trivy image --input <layout>` (sem `--image-src remote`, sem
   `--ignore-unfixed`, para as vulnerabilidades sem correção ficarem no relatório) e o cosign usa
   `--local-image --trusted-root`. Como o processo não tem rede, **não recebe credencial**.
+- **Ligação na composição**: `composition.py` liga a opção B só quando os layouts pré-buscados
+  existem em `/opt/factory-v2/layouts/<artifact>/<digest>`: aí passa o confinamento (provado por
+  `NoNetworkNamespaceConfinement.preflight`, que roda `ip route show` no namespace e exige rota
+  vazia) e um resolvedor `local_layout` por candidato ao `build_dev_verifier`. Sem o diretório —
+  toda alternativa que não a B — nem confinamento nem layout, e o verificador fica `Indeterminate`.
 - **Provas declaradas**: com o confinamento, o driver declara `REGISTRY_CONTACT_CONFINED` (E5,
   todo run) e, por o run não ter segredo, `secret_never_written` (E1) é verdadeiro trivialmente.
   Um run que ainda carregasse segredo **não** é admitido (E1 para um segredo retido não é provado

@@ -1,27 +1,36 @@
 #!/usr/bin/env python3
 """Pre-fetch a candidate's index, manifests and layers by digest into a local OCI layout.
 
-Option B of the E5/E1 confinement (opcoes-e5-e1.md): the verification runs with no network, over
-a local layout. This script builds that layout in the same run, before the confined tools start,
-by reading the index, the per-platform manifests and every blob BY DIGEST from ECR through the
-signed API (BatchGetImage and GetDownloadUrlForLayer), proving each object against its digest.
-The build artifact is not the source: it expires. The Trivy database and the Sigstore trusted
-root are fetched separately, before the confined process, with their origin and hash recorded by
-the caller (this script does not fetch them).
+Option B of the E5/E1 confinement: the verification runs with no network, over a local layout.
+This script builds that layout in the same run, before the confined tools start, by reading the
+index, the per-platform manifests, their blobs, and the signature/attestation referrers BY
+DIGEST from ECR through the signed API (ListImageReferrers, BatchGetImage and
+GetDownloadUrlForLayer), proving each object against its digest. The build artifact is not the
+source: it expires. The Trivy database and the Sigstore trusted root are fetched separately,
+before the confined process, with their origin and hash recorded by the caller (this script does
+not fetch them).
 
 Usage: prefetch_candidate.py REGISTRY_ID REGION REPOSITORY INDEX_DIGEST OUT_LAYOUT
 
-It writes an OCI image layout under OUT_LAYOUT (oci-layout, index.json, blobs/sha256/<hex>),
-containing the index, the per-platform image manifests, their configs and layers, verified by
-digest. Exit 0 on success; 1 on any divergence (fail closed), writing a short reason to stderr
-without a secret. The boto3 ECR client is built from the ambient session (the workflow's OIDC
-role); tests inject one.
+It writes the OCI image layout cosign v3 reads offline under OUT_LAYOUT (oci-layout, index.json,
+blobs/sha256/<hex>): the index, the per-platform image manifests, their configs and layers, and
+the OCI 1.1 referrer manifests (cosign bundles) of the index and of each per-platform manifest,
+every object verified by digest. The index.json entry for the index digest carries the
+annotation kind=dev.cosignproject.cosign/image so cosign's offline reader resolves the target
+and finds the referrers by subject (pkg/cosign/verify.go getLocalBundleDescriptors, cosign
+v3.1.3; --new-bundle-format is the v3 default). Exit 0 on success; 1 on any divergence (fail
+closed), writing a short reason to stderr without a secret. The boto3 ECR client is built from
+the ambient session (the workflow's OIDC role); tests inject one.
 
 Mechanism and what it does not cover: every blob and manifest is read by digest and proven
-(sha256(bytes) == digest) before it is written to the layout, so a tampered or wrong object
-fails closed. It proves the bytes stored for each requested digest, not that ECR stores them
-under that digest (KI-10). It reads one registry and says nothing about another writer (G1). It
-reaches the registry host here, in the pre-fetch, which is NOT the confined verification process.
+(sha256(bytes) == digest) before it is written to the layout, and every referrer manifest is
+proven to point back at its subject, so a tampered or wrong object fails closed. ListImageReferrers
+returns what ECR lists; an empty list is not an error here — it is the TRUST gate, not the
+pre-fetch, that keeps a subject with no signature unverified (cosign finds no bundle and fails
+closed), so the pre-fetch brings what exists and never turns an empty list into a signed layout.
+It proves the bytes stored for each requested digest, not that ECR stores them under that digest
+(KI-10). It reads one registry and says nothing about another writer (G1). It reaches the
+registry host here, in the pre-fetch, which is NOT the confined verification process.
 """
 import argparse
 import hashlib
@@ -93,6 +102,55 @@ class Prefetcher:
         with urllib.request.urlopen(url, timeout=120) as response:   # noqa: S310 - presigned ECR/S3 URL
             return response.read()
 
+    def _referrer_digests(self, subject_digest: str):
+        """Every referrer manifest digest ECR lists for ``subject_digest`` (all pages).
+
+        ``ListImageReferrers`` is the OCI 1.1 referrers query of the ECR API (authorized by
+        ``ecr:BatchGetImage``; botocore 1.43.114 models it). The signatures and the SLSA
+        provenance attach to the index digest, the SPDX SBOMs to each per-platform manifest
+        digest (cosign v3 default: OCI 1.1 referrers + the new bundle format). The caller
+        fetches each referrer manifest and its blobs by digest afterwards.
+        """
+        digests, token = [], None
+        while True:
+            params = dict(subjectId={'imageDigest': subject_digest}, **self._ids())
+            if token:
+                params['nextToken'] = token
+            answer = self.client.list_image_referrers(**params)
+            for entry in answer.get('referrers') or []:
+                if not isinstance(entry, dict):
+                    raise PrefetchError('a referrer entry is not an object')
+                digest = entry.get('digest')
+                if not isinstance(digest, str):
+                    raise PrefetchError(f'a referrer of {subject_digest} has no digest')
+                digests.append(digest)
+            token = answer.get('nextToken')
+            if not token:
+                return digests
+
+    def _fetch_referrers(self, subject_digest: str):
+        """Fetch into the layout every referrer of ``subject_digest`` and its blobs, proven by digest.
+
+        Each referrer is an OCI image manifest carrying a ``subject`` descriptor back at
+        ``subject_digest``; its layers are the Sigstore bundle (``application/vnd.dev.sigstore.*``).
+        The referrer manifest is written verbatim (so cosign's offline reader finds it by
+        ``Subject.Digest == subject_digest``), and its config and layers are fetched by digest.
+        An empty referrer list is not an error here: the TRUST gate, not the pre-fetch, decides
+        that a subject with no signature stays unverified — the pre-fetch only brings what exists.
+        """
+        for referrer_digest in self._referrer_digests(subject_digest):
+            manifest_text = self._manifest_text(referrer_digest)
+            self._write_blob(referrer_digest, manifest_text.encode('utf-8'))
+            manifest = json.loads(manifest_text)
+            if manifest.get('subject', {}).get('digest') != subject_digest:
+                raise PrefetchError(f'referrer {referrer_digest} does not point back at its subject')
+            config = manifest.get('config') or {}
+            for descriptor in [config, *(manifest.get('layers') or [])]:
+                blob_digest = descriptor.get('digest')
+                if not isinstance(blob_digest, str):
+                    raise PrefetchError('a referrer blob has no digest')
+                self._write_blob(blob_digest, self._layer(blob_digest))
+
     def fetch(self, index_digest: str):
         index_text = self._manifest_text(index_digest)
         self._write_blob(index_digest, index_text.encode('utf-8'))
@@ -101,7 +159,7 @@ class Prefetcher:
             raise PrefetchError('the index is not a readable multi-arch index')
         for entry in index['manifests']:
             if not isinstance(entry, dict) or 'platform' not in entry:
-                continue  # skip referrers (no platform)
+                continue  # an entry without a platform is not an image we scan here
             manifest_digest = entry.get('digest')
             if not isinstance(manifest_digest, str):
                 raise PrefetchError('an index entry has no manifest digest')
@@ -114,12 +172,22 @@ class Prefetcher:
                 if not isinstance(blob_digest, str):
                     raise PrefetchError('a manifest blob has no digest')
                 self._write_blob(blob_digest, self._layer(blob_digest))
-        # The OCI image layout: oci-layout and an index.json pointing at the index blob.
+            # The SPDX SBOMs attach to each per-platform manifest digest.
+            self._fetch_referrers(manifest_digest)
+        # The signatures and the SLSA provenance attach to the top-level index digest.
+        self._fetch_referrers(index_digest)
+        # The OCI image layout cosign v3 reads offline (pkg/cosign/verify.go,
+        # getLocalBundleDescriptors): oci-layout, plus an index.json whose entry for the index
+        # digest carries the annotation kind=dev.cosignproject.cosign/image so cosign resolves
+        # the target digest, then scans blobs/sha256 for referrer manifests with Subject.Digest
+        # == target and Sigstore-bundle layers. With --new-bundle-format (the v3 default) this is
+        # the only offline path; the referrer manifests and blobs are already in blobs/sha256.
         (self.layout / 'oci-layout').write_text('{"imageLayoutVersion":"1.0.0"}')
         (self.layout / 'index.json').write_text(json.dumps({
             'schemaVersion': 2, 'mediaType': index['mediaType'],
             'manifests': [{'mediaType': index['mediaType'], 'digest': index_digest,
-                           'size': len(index_text.encode('utf-8'))}]}))
+                           'size': len(index_text.encode('utf-8')),
+                           'annotations': {'kind': 'dev.cosignproject.cosign/image'}}]}))
         return index_digest
 
 

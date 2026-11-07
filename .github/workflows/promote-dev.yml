@@ -256,7 +256,9 @@ jobs:
           echo "config_sha256 ${digest}"
           [ "$digest" = "$DISPATCH_CONFIG_SHA256" ] || fail "NO_GO: the configuration is not the one of the window record"
           # One web identity profile per invocation (CL-09 §3.4): its own token file and session name.
-          for label in 1-inspect 2-plan 3-promote 4-close; do
+          # 2b-prefetch is used only by option B, between the plan and the promote; it is harmless
+          # when option B is off (its step does not run).
+          for label in 1-inspect 2-plan 2b-prefetch 3-promote 4-close; do
             mkdir -p "$base/identity/$label"
             printf '%s\n' \
               "[profile factory-v2-dev-operator]" \
@@ -616,6 +618,81 @@ jobs:
           # END check_report.py
           echo "configuration, profiles and helpers ready"
 
+      # --- Option B of the E5/E1 confinement (gates-trust-scan-go1-26.md) --------------------
+      # These three steps run only when the repository variable FACTORY_V2_DEV_OPTION_B is "true":
+      # until the owner chooses the confinement, every other alternative leaves /opt/factory-v2
+      # empty, the composition builds no confinement and no local layout, and the verifier stays
+      # fail-closed (Indeterminate), exactly as before. When option B is on, they install the
+      # pinned tools where the composition expects them (/opt/factory-v2/bin), fetch the Trivy
+      # database and the Sigstore trusted root OUTSIDE the confinement with their origin and hash
+      # recorded, and prove the no-network namespace before any confined run.
+      - name: Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root
+        if: ${{ vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
+        timeout-minutes: 30
+        env:
+          # The pins the gates were reviewed against; mirror composition.VERIFIER_*_PIN and the
+          # literal SHA-256 of the pinned cosign linux-amd64 binary (gates-trust-scan-go1-26.md).
+          COSIGN_PIN: v3.1.3
+          TRIVY_PIN: 0.72.0
+          COSIGN_SHA256: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          sudo install -d -m 0755 /opt/factory-v2/bin /opt/factory-v2/trivy-db /opt/factory-v2/layouts
+          work="$RUNNER_TEMP/option-b"
+          mkdir -p "$work"
+          # cosign: the pinned release binary, verified against the literal SHA-256 before install.
+          cosign_url="https://github.com/sigstore/cosign/releases/download/${COSIGN_PIN}/cosign-linux-amd64"
+          curl -fsSL --retry 3 -o "$work/cosign" "$cosign_url"
+          echo "${COSIGN_SHA256}  ${work}/cosign" | sha256sum -c - || fail "cosign does not match the pinned SHA-256"
+          sudo install -m 0755 "$work/cosign" /opt/factory-v2/bin/cosign
+          cosign_got="$(/opt/factory-v2/bin/cosign version --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["gitVersion"])')"
+          [ "$cosign_got" = "$COSIGN_PIN" ] || fail "installed cosign is ${cosign_got}, not ${COSIGN_PIN}"
+          # Trivy: the pinned release; record its origin and SHA-256 (the checksum file is signed by
+          # the Trivy release and verified by cosign in a later hardening; here the origin is logged).
+          trivy_tgz="trivy_${TRIVY_PIN}_Linux-64bit.tar.gz"
+          trivy_url="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_PIN}/${trivy_tgz}"
+          curl -fsSL --retry 3 -o "$work/${trivy_tgz}" "$trivy_url"
+          curl -fsSL --retry 3 -o "$work/trivy-checksums.txt" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_PIN}/trivy_${TRIVY_PIN}_checksums.txt"
+          ( cd "$work" && grep " ${trivy_tgz}\$" trivy-checksums.txt | sha256sum -c - ) \
+            || fail "Trivy does not match the published checksum"
+          tar -xzf "$work/${trivy_tgz}" -C "$work" trivy
+          sudo install -m 0755 "$work/trivy" /opt/factory-v2/bin/trivy
+          trivy_got="$(/opt/factory-v2/bin/trivy --version --quiet | awk '/^Version:/{print $2}')"
+          [ "$trivy_got" = "$TRIVY_PIN" ] || fail "installed Trivy is ${trivy_got}, not ${TRIVY_PIN}"
+          # The Trivy vulnerability database, fetched now (outside the confinement); the scan runs
+          # with --skip-db-update. Its origin and content digest are recorded for the report.
+          sudo env TRIVY_CACHE_DIR=/opt/factory-v2/trivy-db /opt/factory-v2/bin/trivy \
+            image --download-db-only --cache-dir /opt/factory-v2/trivy-db \
+            || fail "the Trivy database could not be fetched"
+          db_sha="$(sudo sha256sum /opt/factory-v2/trivy-db/db/trivy.db | cut -d' ' -f1)"
+          # The Sigstore public-good trusted root, fetched now (outside the confinement) via cosign
+          # TUF; cosign reads it with --trusted-root. Its origin is the public-good TUF repository.
+          # HOME is the runner-writable work dir so the redirect needs no sudo (SC2024).
+          env HOME="$work" /opt/factory-v2/bin/cosign trusted-root create \
+            > "$work/trusted_root.json" || fail "the trusted root could not be created"
+          sudo install -m 0644 "$work/trusted_root.json" /opt/factory-v2/trusted_root.json
+          root_sha="$(sha256sum "$work/trusted_root.json" | cut -d' ' -f1)"
+          {
+            echo "option B: cosign ${COSIGN_PIN}, Trivy ${TRIVY_PIN} installed in /opt/factory-v2/bin"
+            echo "Trivy DB origin ghcr.io/aquasecurity/trivy-db (fetched now), db sha256 ${db_sha}"
+            echo "trusted root origin sigstore public-good TUF, sha256 ${root_sha}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Option B - prove the no-network namespace has only loopback and no route
+        if: ${{ vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # The mechanism the composition's NoNetworkNamespaceConfinement.preflight asserts: a fresh
+          # --net namespace has only a down loopback and no route. An empty routing table proves it;
+          # any route means the namespace leaked one, and the run must not claim E5.
+          routes="$(unshare --net --map-root-user -- ip -o route show || true)"
+          [ -z "$routes" ] || { echo "::error::the no-network namespace shows a route; E5 not proven"; exit 1; }
+          links="$(unshare --net --map-root-user -- ip -o link show | awk -F': ' '{print $2}' | tr '\n' ' ')"
+          echo "no-network namespace proven: routes empty, interfaces: ${links}"
+
       - name: GO/NO_GO 1 of 2 - reconcile --mode inspect
         timeout-minutes: 50
         run: |
@@ -669,6 +746,56 @@ jobs:
             sha="$DISPATCH_SHA" version="${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}" policies="$GITHUB_WORKSPACE/policies" \
             release="$DISPATCH_RELEASE" resume="$DISPATCH_RESUME"
           echo "GO: CL-09 §10.3 items 3 and 4 hold for this run"
+
+      - name: Option B - pre-fetch each candidate's OCI layout by digest
+        if: ${{ vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
+        timeout-minutes: 40
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          base="$RUNNER_TEMP/factory-v2"
+          label=2b-prefetch
+          account="$FACTORY_V2_DEV_ACCOUNT"
+          [[ "$account" =~ ^[0-9]{12}$ ]] || fail "FACTORY_V2_DEV_ACCOUNT is not 12 digits"
+          echo "::add-mask::${account}"
+          # The candidates to pre-fetch are the (artifact, index digest) pairs the plan resolved:
+          # release.images of the plan report (CL-09 §9.4). The plan is the GO that just passed.
+          mapfile -t pairs < <(python3 -I -c '
+          import json, re, sys
+          report = json.load(open(sys.argv[1]))
+          images = (((report.get("plan") or {}).get("release") or {}).get("images")) or []
+          digest = re.compile(r"^sha256:[0-9a-f]{64}$")
+          artifact = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+          for image in images:
+              a, d = image.get("artifact"), image.get("digest")
+              if not (isinstance(a, str) and artifact.fullmatch(a) and isinstance(d, str) and digest.fullmatch(d)):
+                  sys.exit("a plan image has no usable (artifact, digest)")
+              print(a + " " + d)
+          ' "$base/reports/2-plan.json")
+          [ "${#pairs[@]}" -gt 0 ] || fail "the plan resolved no candidate image to pre-fetch"
+          umask 077
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          repository_prefix=image-base-
+          for pair in "${pairs[@]}"; do
+            artifact="${pair%% *}"; digest="${pair##* }"
+            repository="${repository_prefix}${artifact}"
+            out="/opt/factory-v2/layouts/${artifact}/${digest}"
+            sudo install -d -m 0755 "/opt/factory-v2/layouts/${artifact}"
+            # The signed ECR API reads the index, the per-platform manifests, their blobs and the
+            # signature/attestation referrers BY DIGEST, proving each object (prefetch_candidate.py).
+            sudo env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+              AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+              AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+              AWS_PROFILE=factory-v2-dev-operator \
+              "$base/venv/bin/python" "$GITHUB_WORKSPACE/pipeline/scripts/prefetch_candidate.py" \
+              "$account" us-east-1 "$repository" "$digest" "$out" \
+              || fail "the pre-fetch of ${artifact} failed"
+            echo "pre-fetched ${artifact}@${digest} into ${out}"
+          done
+          rm -f -- "$base/identity/$label/oidc-token"
+          echo "option B: every candidate layout is under /opt/factory-v2/layouts; the composition will confine the verify"
 
       - name: Promote to DEV
         timeout-minutes: 50

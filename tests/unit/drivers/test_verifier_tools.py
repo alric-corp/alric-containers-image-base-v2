@@ -16,6 +16,7 @@ AWS. Every secret is a synthetic marker.
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 import unittest
@@ -316,6 +317,33 @@ class NoStartTests(DriverCase):
         control(self.tool_directory)
         done = driver.run(ToolCall(Tool.TRIVY, ('image', '--input', '/layout'), 30, SecretEnvironment()))
         self.assertFalse(done.registry_contact_confined)   # proven() is False: E5 not claimed
+
+    def test_preflight_an_empty_routing_table_proves_the_namespace(self):
+        # A fresh --net namespace shows no route: ip route show prints nothing, rc 0 -> proven.
+        def runner(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, stdout=b'', stderr=b'')
+        confinement = NoNetworkNamespaceConfinement.preflight(wrapper=('/usr/bin/env', '--'), runner=runner)
+        self.assertTrue(confinement.proven())
+
+    def test_preflight_a_namespace_with_a_route_stays_unproven(self):
+        # The namespace leaked a default route: ip route show prints it -> not proven, no E5.
+        def runner(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, stdout=b'default via 10.0.0.1 dev eth0\n', stderr=b'')
+        confinement = NoNetworkNamespaceConfinement.preflight(wrapper=('/usr/bin/env', '--'), runner=runner)
+        self.assertFalse(confinement.proven())
+        driver = SubprocessVerifierTools(((Tool.TRIVY, self.prefix),), confinement=confinement)
+        control(self.tool_directory)
+        done = driver.run(ToolCall(Tool.TRIVY, ('image', '--input', '/layout'), 30, SecretEnvironment()))
+        self.assertFalse(done.registry_contact_confined)
+
+    def test_preflight_a_failing_route_command_stays_unproven(self):
+        # unshare absent or the check errored: rc != 0 or an exception -> not proven.
+        def runner(argv, **kwargs):
+            raise OSError('unshare not found')
+        self.assertFalse(NoNetworkNamespaceConfinement.preflight(runner=runner).proven())
+        def nonzero(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 1, stdout=b'', stderr=b'operation not permitted')
+        self.assertFalse(NoNetworkNamespaceConfinement.preflight(runner=nonzero).proven())
 
 
 class S2NoFileTests(DriverCase):

@@ -136,7 +136,45 @@ integração (fora da allowlist desta tarefa).
 - o banco de vulnerabilidades do Trivy em `database_directory`, obtido **antes** do run (o scan
   roda com `--skip-db-update`);
 - o trusted root do Sigstore disponível ao cosign;
-- o confinamento E5/E1 do transporte conforme a decisão do Owner (`opcoes-e5-e1.md`).
+- o confinamento E5/E1 do transporte conforme a decisão do Owner.
+
+## Opção B: leitura offline do cosign v3.1.3 (fonte citada)
+
+A verificação confinada da opção B roda sem rede, sobre um layout OCI local pré-buscado. O que o
+cosign v3.1.3 lê offline foi confirmado no código-fonte da tag, não presumido:
+
+- `cosign verify --local-image` e `verify-attestation --local-image` leem um layout de disco. O
+  caminho do novo formato de bundle (`--new-bundle-format`, **o padrão na v3.1.3** — a flag está
+  marcada deprecated e vira o único formato) é `getLocalBundleDescriptors` em
+  `pkg/cosign/verify.go`: exige que o `index.json` tenha um manifesto com a annotation
+  `kind=dev.cosignproject.cosign/image` apontando o **digest alvo**, e então varre
+  `blobs/sha256/` por manifestos de referrer com `Subject.Digest == alvo` e camadas cujo
+  mediaType começa com `application/vnd.dev.sigstore.bundle`.
+- Isso casa com o armazenamento do cosign v3 (referrers OCI 1.1 + novo bundle, acima): o layout
+  da opção B **não** regrava tags `.sig`/`.att`; ele traz os mesmos manifestos de referrer que o
+  ECR serve, por `subject`, e só acrescenta a annotation `kind` que nomeia o alvo. O caminho
+  legado (`layout.SignedImageIndex`, com annotations `.../sigs` e `.../atts`) não é usado.
+- Por isso a pré-busca (`pipeline/scripts/prefetch_candidate.py`) usa `ListImageReferrers`
+  (autorizada por `ecr:BatchGetImage`; no botocore 1.43.114) no digest do índice (assinatura e
+  provenance) e no de cada manifesto por plataforma (SBOMs), e grava cada manifesto de referrer e
+  seus blobs em `blobs/sha256/`, provando cada objeto por digest e que o referrer aponta de volta
+  ao seu subject. Lista vazia nunca vira sucesso: sem bundle no layout, o cosign offline falha
+  fechado e o TRUST fica não verificado.
+
+## Opção B: ligação na composição e no workflow
+
+- `composition.py` liga a opção B **só quando os layouts pré-buscados existem** em
+  `/opt/factory-v2/layouts/<artifact>/<digest>` no runner: aí monta o
+  `NoNetworkNamespaceConfinement` (provado por `preflight`, que roda `ip route show` no namespace
+  `--net` e exige tabela de rotas vazia) e um resolvedor `local_layout` por candidato. Sem o
+  diretório — toda alternativa que não a B — não há confinamento nem layout, e o verificador fica
+  `Indeterminate` (fail-closed), como antes. A ligação, portanto, pressupõe a B sem forçá-la.
+- `promote-dev.yml` ganha passos **gated** por `vars.FACTORY_V2_DEV_OPTION_B == 'true'`: instalar
+  cosign e Trivy pinados em `/opt/factory-v2/bin` (cosign conferido contra o SHA-256 literal),
+  baixar o banco do Trivy e o trusted root do Sigstore **fora** do confinamento com origem e hash
+  registrados, provar o namespace sem rota, e — entre o plan e o promote — rodar a pré-busca por
+  imagem (os digests vêm de `release.images` do relatório do plan, CL-09 §9.4). Inertes enquanto a
+  variável não for `true`.
 
 ## O que os gates não cobrem
 

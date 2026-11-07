@@ -113,9 +113,11 @@ class NoNetworkNamespaceConfinement:
     *down*, and no default route; nothing in the wrapped command brings up an interface or adds a
     route. So the tool (Trivy or cosign) has no way to reach any host — E5 by construction, not by
     an allowlist to check afterwards — and it runs over the pre-fetched local OCI layout with no
-    credential. ``proven()`` is true once the mechanism is verified present on the runner (a
-    preflight step runs ``unshare --net ip route`` and asserts an empty routing table and only
-    ``lo``); the class carries that verified flag.
+    credential. ``proven()`` is true once the mechanism is verified present on the runner by
+    ``preflight``, which runs the wrapper over ``ip route show`` inside the namespace and asserts
+    an empty routing table (a fresh ``--net`` namespace has only a down loopback and no route); a
+    namespace that still shows a route leaves the confinement unproven. The class carries that
+    verified flag.
 
     What it does not cover: a tool with a capability that creates an interface or a route inside
     the namespace (none of the pinned tools do, and the runner is unprivileged); a descendant that
@@ -143,6 +145,33 @@ class NoNetworkNamespaceConfinement:
     def proven(self) -> bool:
         """Whether the no-network mechanism was verified present on this runner before the run."""
         return self._verified
+
+    @classmethod
+    def preflight(cls, wrapper: tuple[str, ...] = ('/usr/bin/unshare', '--net', '--map-root-user', '--'),
+                  *, route_argv: tuple[str, ...] = ('/sbin/ip', '-o', 'route', 'show'),
+                  runner=subprocess.run):
+        """Build a confinement whose ``verified`` reflects an actual no-network check on this runner.
+
+        It runs ``wrapper`` over ``route_argv`` (``ip route show``) inside the fresh network
+        namespace and reads the routing table the namespace exposes. ``verified`` is true only
+        when the command succeeds and its routing table is empty: a fresh ``--net`` namespace has
+        only a loopback (down) and no route, so any route printed means the namespace leaked one
+        (or the wrapper did not isolate the network), and the confinement stays unproven. The
+        isolation is by construction, not by an allowlist: a confinement that fails this check
+        returns ``proven() == False`` and the driver claims no E5 for it.
+
+        ``runner`` and ``route_argv`` are injected so a test can feed a namespace that still has a
+        route without needing privileges; in the workflow the defaults run the real check.
+        """
+        verified = False
+        try:
+            completed = runner((*wrapper, *route_argv), stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError):
+            verified = False
+        else:
+            verified = completed.returncode == 0 and completed.stdout.strip() == b''
+        return cls(wrapper, verified=verified)
 
 
 class _State(NamedTuple):

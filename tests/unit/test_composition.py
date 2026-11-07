@@ -1134,5 +1134,30 @@ print(json.dumps(results))
             self.assertEqual(loaded, [])
 
 
+class OptionBWiringTests(unittest.TestCase):
+    """_option_b_confinement_and_layout: on only when the pre-fetched layouts exist (option B)."""
+
+    def test_without_the_layout_directory_there_is_no_confinement_and_no_resolver(self):
+        # Every alternative other than option B: the remote scan and fail-closed behaviour are unchanged.
+        with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', '/nonexistent/factory-v2/layouts'):
+            confinement, resolver = composition._option_b_confinement_and_layout()
+        self.assertIsNone(confinement)
+        self.assertIsNone(resolver)
+
+    def test_with_the_layout_directory_the_resolver_finds_a_present_candidate_layout(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / 'image-base-go1-26' / 'sha256:abc').mkdir(parents=True)
+            # The resolver reads VERIFIER_LAYOUT_DIRECTORY at call time, so call it under the patch.
+            with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', root):
+                confinement, resolver = composition._option_b_confinement_and_layout()
+                self.assertIsNotNone(confinement)       # a confinement is built (preflight ran)
+                self.assertTrue(hasattr(confinement, 'wrap') and hasattr(confinement, 'proven'))
+                # A pre-fetched candidate resolves to its layout path.
+                self.assertEqual(resolver(None, 'image-base-go1-26', 'sha256:abc'),
+                                 str(Path(root) / 'image-base-go1-26' / 'sha256:abc'))
+                # A candidate that was not pre-fetched resolves to None -> the verifier fails closed.
+                self.assertIsNone(resolver(None, 'image-base-go1-26', 'sha256:missing'))
+
+
 if __name__ == '__main__':
     unittest.main()

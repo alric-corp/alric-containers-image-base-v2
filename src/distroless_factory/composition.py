@@ -66,6 +66,13 @@ VERIFIER_TRIVY_PIN = '0.72.0'
 VERIFIER_DATABASE_DIRECTORY = '/opt/factory-v2/trivy-db'
 VERIFIER_COSIGN_PATH = '/opt/factory-v2/bin/cosign'
 VERIFIER_TRIVY_PATH = '/opt/factory-v2/bin/trivy'
+# Option B of the E5/E1 confinement: the promote-dev workflow pre-fetches each candidate's OCI
+# layout by digest, under VERIFIER_LAYOUT_DIRECTORY/<artifact>/<digest>, before the confined run.
+# The composition turns option B on only when that directory exists on the runner (so the other
+# alternatives leave the remote scan unchanged); without it, no confinement and no local layout,
+# and the verifier stays fail-closed (Indeterminate) as before. These are fixed values, not
+# configuration, so no new config field is introduced.
+VERIFIER_LAYOUT_DIRECTORY = '/opt/factory-v2/layouts'
 ACCEPTED_SIGNER_IDENTITY = ('https://github.com/alric-corp/alric-containers-image-base-v2'
                             '/.github/workflows/sign-dev.yml@refs/heads/develop')
 # §6.2: after the two bucket checks, registry-repositories and then the checks of the other
@@ -565,15 +572,41 @@ def _default_verifier(aws, session, configuration):
     repositories = tuple((artifact, configuration.registry.repository_prefix + artifact)
                          for artifact in catalog_artifacts())
     verifier_destination = VerifierDestination(configuration.environment, registry_host, repositories)
+    # Option B is on only when the pre-fetched layouts exist on the runner; otherwise no
+    # confinement and no local layout, so TRUST and SCAN stay Indeterminate (fail-closed) as before.
+    confinement, local_layout = _option_b_confinement_and_layout()
     tools = SubprocessVerifierTools(((Tool.COSIGN, (VERIFIER_COSIGN_PATH,)),
-                                     (Tool.TRIVY, (VERIFIER_TRIVY_PATH,))))
+                                     (Tool.TRIVY, (VERIFIER_TRIVY_PATH,))), confinement=confinement)
     verifier = build_dev_verifier(
         destinations=(verifier_destination,), index=index, tools=tools,
         pins=ToolPins(cosign=VERIFIER_COSIGN_PIN, trivy=VERIFIER_TRIVY_PIN),
         database_directory=VERIFIER_DATABASE_DIRECTORY,
         accepted_signer=AcceptedSigner(ACCEPTED_SIGNER_IDENTITY),
-        manifest_digests=index.manifest_digests)
+        manifest_digests=index.manifest_digests, local_layout=local_layout)
     return BackendParts(verifier)
+
+
+def _option_b_confinement_and_layout():
+    """Option B's confinement and local-layout resolver when the pre-fetched layouts exist, else None, None.
+
+    The workflow builds the layouts under VERIFIER_LAYOUT_DIRECTORY/<artifact>/<digest> before the
+    confined run (a separate signed-API step). When that directory is present, the composition runs
+    the tools in a no-network namespace (verified by preflight) and resolves each candidate's layout
+    there; the scan reads it offline and takes no credential. When it is absent — every alternative
+    other than option B — both are None, the tools transport declares no proof and the verifier
+    stays fail-closed. So the wiring presupposes option B but does not force it.
+    """
+    from distroless_factory.drivers.verifier_tools import NoNetworkNamespaceConfinement
+    if not os.path.isdir(VERIFIER_LAYOUT_DIRECTORY):
+        return None, None
+    confinement = NoNetworkNamespaceConfinement.preflight()
+
+    def resolve(_environment, artifact, digest):
+        """The pre-fetched layout path for this candidate, or None when it is not there (fail-closed)."""
+        candidate = os.path.join(VERIFIER_LAYOUT_DIRECTORY, artifact, digest)
+        return candidate if os.path.isdir(candidate) else None
+
+    return confinement, resolve
 
 
 def _registry_contribution(parts, configuration, digest):
