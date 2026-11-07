@@ -48,11 +48,26 @@ DEV_REPOSITORY_PREFIX = 'image-base-'
 REGISTRY_CHECK = 'registry-repositories'
 # Each backend the composition needs, with the contract that delivers it.
 BACKENDS = (('releases', 'CL-12'), ('registry', 'CL-13'), ('verifier', 'CL-14'))
-# The releases backend (CL-12, recorte DEV) has a real adapter now: when the caller does not
-# inject one, compose builds it from the same records transport as states and receipts, bound
-# to the invocation's environment. registry (CL-13) and verifier (CL-14) stay without a default
-# until their branches land, so the AWS mode still refuses (M1-09) until all three are present.
+# Each backend has a real default now: when the caller injects none, compose builds releases
+# (CL-12) from the records transport, registry (CL-13) over the ECR transport, and verifier
+# (CL-14) with build_dev_verifier. So the AWS mode no longer refuses at step 4 for lack of them
+# (M1-09 closed). The verifier stays fail-closed: until the tools transport declares E5 and E1,
+# TRUST and SCAN are Indeterminate, never PASSED.
 DEFAULT_RELEASES = 'default-releases'
+DEFAULT_REGISTRY = 'default-registry'
+DEFAULT_VERIFIER = 'default-verifier'
+# The pins and the accepted signing identity of the gates (DEC-35). The signer is the identity
+# sign-dev.yml uses: the signing workflow on the published develop. The pins are the versions the
+# gates were reviewed against (cosign v3.1.3, Trivy v0.72.0). The vulnerability database directory
+# and the tool executables are provided by the promote-dev workflow before the run; these defaults
+# are the fixed values, not configuration, so no new config field is introduced.
+VERIFIER_COSIGN_PIN = 'v3.1.3'
+VERIFIER_TRIVY_PIN = '0.72.0'
+VERIFIER_DATABASE_DIRECTORY = '/opt/factory-v2/trivy-db'
+VERIFIER_COSIGN_PATH = '/opt/factory-v2/bin/cosign'
+VERIFIER_TRIVY_PATH = '/opt/factory-v2/bin/trivy'
+ACCEPTED_SIGNER_IDENTITY = ('https://github.com/alric-corp/alric-containers-image-base-v2'
+                            '/.github/workflows/sign-dev.yml@refs/heads/develop')
 # §6.2: after the two bucket checks, registry-repositories and then the checks of the other
 # backends, in the order releases, registry, verifier. The registry backend contributes at
 # most one check, registry-repositories (CL-13 §13.1; owner decision of 2026-11-04 on #17),
@@ -216,6 +231,7 @@ class AwsDrivers(Protocol):
     def records_transport(self, session: object, configuration: EnvironmentConfiguration) -> object: ...
     def bucket_configuration(self, session: object,
                              configuration: EnvironmentConfiguration) -> BucketConfigurationTransport: ...
+    def ecr_transport(self, session: object, configuration: EnvironmentConfiguration) -> object: ...
 
 
 @dataclass(frozen=True)
@@ -490,6 +506,75 @@ class _Drivers:
             self._s3.new_s3_client(session, configuration.region), configuration.records.bucket,
             configuration.account, configuration.region)
 
+    def ecr_transport(self, session, configuration):
+        from distroless_factory.drivers import ecr
+        return ecr.Boto3EcrTransport(ecr.new_ecr_client(session, configuration.region),
+                                     region=configuration.region)
+
+
+def _registry_destination(aws, session, configuration):
+    """One ``RegistryDestination`` for the environment, from the configured prefix and the ECR transport.
+
+    The repositories are ``prefix + artifact`` for every catalog artifact (never fixing a single
+    unit in code); the prefix is the validated ``registry.repository_prefix`` of the environment.
+    """
+    from distroless_factory.adapters.ecr_registry import RegistryDestination
+    # prefix + artifact for every catalog artifact. In DEV the prefix is exactly 'image-base-'
+    # (checked at parse, agreeing with the decided names of CL-13); built from the prefix for any env.
+    repositories = tuple((artifact, configuration.registry.repository_prefix + artifact)
+                         for artifact in catalog_artifacts())
+    transport = aws.ecr_transport(session, configuration)
+    return RegistryDestination(configuration.environment, configuration.account, configuration.region,
+                               repositories, transport)
+
+
+def _default_registry(aws, session, configuration):
+    """The CL-13 registry backend over the ECR transport, contributing the registry-repositories check."""
+    from distroless_factory.adapters.ecr_registry import EcrImageRegistry
+    destination = _registry_destination(aws, session, configuration)
+    registry = EcrImageRegistry((destination,))
+    artifacts = tuple(catalog_artifacts())
+
+    def check():
+        from distroless_factory.adapters.destination import CheckResult, DestinationCheck
+        found = registry.check_destination(configuration.environment, artifacts)
+        result = (CheckResult.PASSED if found.passed is True else
+                  CheckResult.FAILED if found.passed is False else CheckResult.NOT_CONCLUDED)
+        detail = ' | '.join(found.findings) if found.findings else 'every image-base repository is as expected'
+        return DestinationCheck(REGISTRY_CHECK, result, 'ecr:DescribeRepositories', detail)
+
+    return BackendParts(registry, (check,))
+
+
+def _default_verifier(aws, session, configuration):
+    """The CL-14 verifier backend (build_dev_verifier) with the DEC-23 judge and DEC-35 trust.
+
+    The index reader and the per-platform manifest-digest resolver come from EcrIndexReader over
+    the same ECR transport. The verifier stays fail-closed: the process tools transport declares
+    no E5/E1 here, so TRUST and SCAN are Indeterminate, never PASSED, until the confinement lands.
+    """
+    from distroless_factory.adapters.dev_verifier import build_dev_verifier
+    from distroless_factory.adapters.ecr_index import EcrIndexReader
+    from distroless_factory.adapters.trust_policy import AcceptedSigner
+    from distroless_factory.adapters.verifier import ToolPins, VerifierDestination
+    from distroless_factory.drivers.verifier_tools import SubprocessVerifierTools
+    from distroless_factory.adapters.verifier import Tool
+    destination = _registry_destination(aws, session, configuration)
+    index = EcrIndexReader((destination,))
+    registry_host = f'{configuration.account}.dkr.ecr.{configuration.region}.amazonaws.com'
+    repositories = tuple((artifact, configuration.registry.repository_prefix + artifact)
+                         for artifact in catalog_artifacts())
+    verifier_destination = VerifierDestination(configuration.environment, registry_host, repositories)
+    tools = SubprocessVerifierTools(((Tool.COSIGN, (VERIFIER_COSIGN_PATH,)),
+                                     (Tool.TRIVY, (VERIFIER_TRIVY_PATH,))))
+    verifier = build_dev_verifier(
+        destinations=(verifier_destination,), index=index, tools=tools,
+        pins=ToolPins(cosign=VERIFIER_COSIGN_PIN, trivy=VERIFIER_TRIVY_PIN),
+        database_directory=VERIFIER_DATABASE_DIRECTORY,
+        accepted_signer=AcceptedSigner(ACCEPTED_SIGNER_IDENTITY),
+        manifest_digests=index.manifest_digests)
+    return BackendParts(verifier)
+
 
 def _registry_contribution(parts, configuration, digest):
     """§6.2 and CL-13 §13.1 on the number of registry checks, known at assembly without running any."""
@@ -552,10 +637,12 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
         if unknown:
             raise ValueError(f'unknown backends {sorted(unknown)}')
         table.update(backends)
-    # The releases backend has a default now; a caller may still override it, and the None
-    # of an explicit ``{'releases': None}`` is honoured as "no releases backend".
-    if backends is None or 'releases' not in backends:
-        table['releases'] = DEFAULT_RELEASES
+    # Each backend has a default now; a caller may still override one, and the None of an
+    # explicit ``{'releases': None}`` is honoured as "no such backend".
+    for name, sentinel in (('releases', DEFAULT_RELEASES), ('registry', DEFAULT_REGISTRY),
+                           ('verifier', DEFAULT_VERIFIER)):
+        if backends is None or name not in backends:
+            table[name] = sentinel
     missing = [f'{name} ({contract})' for name, contract in BACKENDS if table[name] is None]
     if missing:
         refuse('AWS mode cannot be composed yet', 'no backend for ' + ', '.join(missing))
@@ -595,12 +682,17 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
     transport = aws.records_transport(session, configuration)
     parts = {}
     for name, _ in BACKENDS:
-        if table[name] is DEFAULT_RELEASES:
+        chosen = table[name]
+        if chosen is DEFAULT_RELEASES:
             # The default releases backend shares the records transport with states and
             # receipts (one S3 client), bound to the invocation's environment (CL-12).
             built = BackendParts(S3ReleaseRecords(transport, configuration.environment))
+        elif chosen is DEFAULT_REGISTRY:
+            built = _default_registry(aws, session, configuration)
+        elif chosen is DEFAULT_VERIFIER:
+            built = _default_verifier(aws, session, configuration)
         else:
-            built = table[name](session, configuration)
+            built = chosen(session, configuration)
         if not isinstance(built, BackendParts):
             raise TypeError(f'the {name} backend built {built!r}, not BackendParts')
         parts[name] = built

@@ -137,6 +137,33 @@ class FakeAws:
         self.calls.append(('bucket_configuration', session))
         return self.bucket
 
+    def ecr_transport(self, session, configuration):
+        self.calls.append(('ecr_transport', session))
+        return FakeEcrTransport(configuration.region)
+
+
+class FakeEcrTransport:
+    """A RegistryTransport stand-in: carries a region (checked at destination construction).
+
+    Its operations are not exercised by compose assembly (only the default registry's lazy check
+    and the index read call them); the default-backend tests assert construction and preflight.
+    """
+
+    def __init__(self, region):
+        self.region = region
+
+    def describe_tag(self, registry_id, repository, tag):  # pragma: no cover - not called at assembly
+        raise AssertionError('describe_tag is not called during composition')
+
+    def get_manifest(self, registry_id, repository, digest, accepted_media_types):  # pragma: no cover
+        raise AssertionError('get_manifest is not called during composition')
+
+    def put_image(self, registry_id, repository, manifest, media_type, tag, digest):  # pragma: no cover
+        raise AssertionError('put_image is not called during composition')
+
+    def describe_repository(self, registry_id, repository):  # pragma: no cover - not called at assembly
+        raise AssertionError('describe_repository is not called during composition')
+
 
 def backends(world, registry_checks=(lambda: REGISTRY_PASSED,)):
     return {'releases': lambda session, configuration: BackendParts(world.ports.releases),
@@ -449,23 +476,24 @@ class CompositionOrderTests(unittest.TestCase):
         self.assertIsNone(error.configuration)
         self.assertEqual(error.config_sha256, hashlib.sha256(workspace.config.read_bytes()).hexdigest())
 
-    def test_the_default_compose_refuses_the_aws_mode_naming_the_pending_contracts(self):
-        # CL-12 (recorte DEV) wires a default releases backend into compose; the AWS mode now
-        # refuses only on the two still-pending backends, registry (CL-13) and verifier (CL-14),
-        # and still at step 4, before any AWS call.
+    def test_the_default_compose_builds_all_three_backends_and_an_explicit_none_still_refuses(self):
+        # All three backends have a default now (releases CL-12, registry CL-13, verifier CL-14):
+        # the default compose no longer refuses at step 4 and reaches the preflight. An explicit
+        # ``{'registry': None}`` is still honoured as "no registry backend" and refuses at step 4,
+        # before any AWS call; an unknown backend name is a ValueError.
         workspace = Workspace(self)
         aws = FakeAws()
-        with self.assertRaises(ConfigurationError) as caught:
-            compose(invocation(workspace.config), aws=aws)
-        self.assertEqual(caught.exception.detail, 'configuration: AWS mode cannot be composed yet: no backend for '
-                                                  'registry (CL-13), verifier (CL-14)')
-        self.assertEqual(aws.calls, [])
-        partial = dict(backends(World()), registry=None)
+        composition = compose(invocation(workspace.config), aws=aws)
+        self.assertIsNotNone(composition.ports.registry)
+        self.assertIsNotNone(composition.ports.verifier)
+        self.assertIn(('ecr_transport', aws.session), aws.calls)       # the default registry/verifier built
+        partial = {'registry': None}
+        refusing = FakeAws()
         with self.assertRaisesRegex(ConfigurationError, r'no backend for registry \(CL-13\)$'):
-            compose(invocation(workspace.config), aws=aws, backends=partial)
+            compose(invocation(workspace.config), aws=refusing, backends=partial)
+        self.assertEqual(refusing.calls, [])                           # refused at step 4, before any AWS
         with self.assertRaises(ValueError):
-            compose(invocation(workspace.config), aws=aws, backends={'ledger': None})
-        self.assertEqual(aws.calls, [])
+            compose(invocation(workspace.config), aws=FakeAws(), backends={'ledger': None})
 
     def test_invalid_policies_refuse_before_any_sts_call_without_the_cause(self):
         workspace = Workspace(self)
@@ -1050,22 +1078,27 @@ class FreshInterpreterTests(unittest.TestCase):
             '("boto3", "botocore", "urllib3") or name.startswith("distroless_factory.drivers"))))')
         self.assertEqual(found, [])
 
-    def test_the_default_refusal_runs_without_any_aws_package_or_driver(self):
-        code = f'''import io, json, contextlib
-from distroless_factory.cli import main
-out = io.StringIO()
-with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-    status = main(['plan', '--config', {str(ROOT / 'tests' / 'fixtures' / 'config' / 'dev.toml')!r}, '--env', 'DEV',
-                   '--op-id', 'op-promote-r200-a1'])
-report = json.loads(out.getvalue())
-print(json.dumps([status, report['error'], sorted(name for name in sys.modules if name.split(".")[0] in
-                  ("boto3", "botocore", "urllib3") or name.startswith("distroless_factory.drivers"))]))
+    def test_a_step_4_backend_refusal_runs_without_any_aws_package_or_driver(self):
+        # All three backends have a default now, so the default plan reaches the preflight (step 6,
+        # which imports the drivers). An explicit {'registry': None} forces the step-4 refusal, and
+        # that refusal still imports no AWS package or driver. Driven through compose (main cannot
+        # pass backends).
+        code = f'''import json
+from distroless_factory.composition import Command, ConfigurationError, Invocation, compose
+from distroless_factory.lifecycle.identity import OperationId
+from distroless_factory.lifecycle.model import Environment
+OP = OperationId.parse('op-promote-r200-a1')
+try:
+    compose(Invocation(Command.PLAN, {str(ROOT / 'tests' / 'fixtures' / 'config' / 'dev.toml')!r},
+                       Environment.DEV, OP), backends={{'registry': None}})
+    raise SystemExit('expected a refusal')
+except ConfigurationError as error:
+    loaded = sorted(name for name in sys.modules if name.split(".")[0] in ("boto3", "botocore", "urllib3")
+                    or name.startswith("distroless_factory.drivers"))
+    print(json.dumps([error.detail, loaded]))
 '''
-        status, error, loaded = fresh_interpreter(code)
-        self.assertEqual(status, 2)
-        self.assertEqual(error, {'kind': 'CONFIGURATION', 'type': 'ConfigurationError', 'detail': (
-            'configuration: AWS mode cannot be composed yet: no backend for registry (CL-13), '
-            'verifier (CL-14)')})
+        detail, loaded = fresh_interpreter(code)
+        self.assertEqual(detail, 'configuration: AWS mode cannot be composed yet: no backend for registry (CL-13)')
         self.assertEqual(loaded, [])
 
     def test_refusals_of_steps_1_to_4_import_no_driver(self):
@@ -1084,7 +1117,7 @@ OP = OperationId.parse('op-promote-r200-a1')
 results = []
 for config, command, window in (({str(Path(directory.name) / 'absent.toml')!r}, Command.PLAN, None),
                                 ({str(bad)!r}, Command.PLAN, None), ({str(hom_only)!r}, Command.PLAN, None),
-                                ({dev!r}, Command.PROMOTE, 'dev-other-window'), ({dev!r}, Command.PLAN, None)):
+                                ({dev!r}, Command.PROMOTE, 'dev-other-window')):
     try:
         compose(Invocation(command, config, Environment.DEV, OP, window=window))
     except ConfigurationError as error:
@@ -1093,7 +1126,10 @@ for config, command, window in (({str(Path(directory.name) / 'absent.toml')!r}, 
 print(json.dumps(results))
 '''
         found = fresh_interpreter(code)
-        self.assertEqual(len(found), 5)
+        # The four cases refuse in steps 1-3 (absent file, bad clock, missing DEV env, wrong window);
+        # the former fifth case (a valid DEV plan) no longer refuses at step 4, since the backends
+        # have defaults now, and is covered by the step-4 {'registry': None} test above.
+        self.assertEqual(len(found), 4)
         for _, loaded in found:
             self.assertEqual(loaded, [])
 
