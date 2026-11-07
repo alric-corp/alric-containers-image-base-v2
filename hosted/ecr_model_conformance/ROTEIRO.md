@@ -183,8 +183,8 @@ por `--roteiro`; qualquer edição no catálogo deve ser refletida regerando-a.
 | SC-M28 | M-28 H-28 | D (code), H-28 (whole call), S / AWS-DI | K-03 / H-30 (read_stable antes de stable) | ImageNotFoundException (400): an id with no match fails the whole call | [PASS] DescribeImages by a tag that no image carries | confirma/refuta contra o ECR real |
 | SC-M29 | M-29 H-13 | H-13 / AWS-DI, AWS-UG-RETAG | K-08 / H-13 | one DescribeImages entry per image, listing every tag (default reading of H-13) | [PASS] one entry carrying all tags: True | confirma/refuta contra o ECR real |
 | SC-M30 | M-30 | D / AWS-IDET | K-17 / H-32 (imageStatus presente) | ImageDetail carries digest, tags, manifest media type, status and subjectManifestDigest | [PASS] subjectManifestDigest echoed for a referrer: True | confirma/refuta contra o ECR real |
-| SC-M31 | M-31 H-12 | D; exact coverage is H-12 / AWS-BGI | K-13 / H-35, H-12 | images and failures in one response; one answer per requested id, in order, repeats included (2 images, 1 failure) | [PASS] images=2, failures=1 (one answer per id in order) | confirma/refuta contra o ECR real |
-| SC-M32 | M-32 | D (codes), H-26 (conditions) / AWS-IFAIL | — | MissingDigestAndTag, InvalidImageDigest, InvalidImageTag, ImageNotFound per the item's defect | [PASS] failure codes: ['MissingDigestAndTag', 'InvalidImageDigest', 'InvalidImageTag', 'ImageNotFound'] | confirma/refuta contra o ECR real |
+| SC-M31 | M-31 H-12 | D; exact coverage is H-12 / AWS-BGI | K-13 / H-35, H-12 | images and failures in one response; one answer per DISTINCT requested id, correlated by identifier, order and repeats not guaranteed (1 image, 1 failure) | [PASS] images=['r1'], failures=['absent'] (one answer per distinct id) | confirma/refuta contra o ECR real |
+| SC-M32 | M-32 | D (InvalidParameterException), H-26 (conditions) / AWS-IFAIL | — | a malformed imageId (missing digest and tag, a non-sha256 digest, or an over-length tag) fails the whole call with InvalidParameterException | [PASS] outcome: Raised(InvalidParameterException, 400) | confirma/refuta contra o ECR real |
 | SC-M33 | M-33 | D / AWS-UG-FMT | K-05 / H-33 (bytes exatos) | a read by digest returns the exact stored text and type; never translated | [PASS] by-digest bytes are the stored text, untranslated: True | confirma/refuta contra o ECR real |
 | SC-M34 | M-34 H-05 | D (values), H-05 (indexes) / AWS-BGI | K-05 / H-05, H-32 | without acceptedMediaTypes the stored manifest (index included) is returned; the valid values are the three documented manifest types | [PASS] index returned without acceptedMediaTypes: True | confirma/refuta contra o ECR real |
 | SC-M36 | M-36 H-03 H-24 | D (archived not pulled), H-03 (code), H-24 (ACTIVATING) / AWS-UG-ARC | K-15 / H-03 | an image that is not ACTIVE is not returned; ACTIVATING fails with ImageNotFound | [PASS] ACTIVATING image not pullable (ImageNotFound): True | confirma/refuta contra o ECR real |
@@ -198,7 +198,7 @@ por `--roteiro`; qualquer edição no catálogo deve ser refletida regerando-a.
 | SC-M47 | M-47 H-26 | H-26, S | — | InvalidParameterException: a token unknown or from another query; the same token may be reused | [PASS] a forged / foreign nextToken | confirma/refuta contra o ECR real |
 | SC-M48 | M-48 | D / AWS-ERR, operation pages | — | each error's status is the documented one; ThrottlingException, ImageNotFoundException and RepositoryNotFoundException all share 400 | [PASS] ImageNotFoundException status: 400 (shares 400 with others) | confirma/refuta contra o ECR real |
 | SC-M49 | M-49 H-01 | Q-R1 decision; H-01 | K-01 / H-01 (RetryAttempts==0 no driver) | one modelled request per call; the model never retries, so a single ThrottlingException is terminal | [PASS] a single armed ThrottlingException is not retried away | confirma/refuta contra o ECR real |
-| SC-M50 | M-50 | S | — | listings follow first-push order; tags are reported lexicographically | [PASS] tags lexicographic: True (['a-tag', 'z-tag']) | confirma/refuta contra o ECR real |
+| SC-M50 | M-50 | D (imageTags without documented order) / AWS-IDET | — | listings follow first-push order; imageTags have NO guaranteed order and are compared as a set | [PASS] tags as a set == {z-tag, a-tag}: True (['z-tag', 'a-tag']) | confirma/refuta contra o ECR real |
 | SC-FAULT | M-31 | Q-M2 / E-03, E-04, E-18, E-19 | — | an injected before-effect fault raises and changes nothing; after-effect lost response leaves the write applied (model Q-M2) | [PASS] before-effect fault left stable on A: True | confirma/refuta contra o ECR real |
 | SC-H03a | H-03 M-27 | H-03 switchable | K-15 / H-03 | True: ImageNotFoundException for an archived id; False: the entry with its ARCHIVED status | [PASS] H-03a: readings exercised: True=Raised, False=Returned | confirma/refuta contra o ECR real |
 | SC-H03b | H-03 | H-03 switchable | K-15 / H-03 | the per-item failure for a non-ACTIVE image: ImageNotFound (default) or ImageInaccessible | [PASS] H-03b: readings exercised: ImageNotFound=Returned, ImageInaccessible=Returned | confirma/refuta contra o ECR real |
@@ -215,7 +215,7 @@ por `--roteiro`; qualquer edição no catálogo deve ser refletida regerando-a.
 | SC-H-07 | H-07 | H-07 fixed (would need an async engine) | K-06 (janela de consistência na conta real) | read-after-write consistency is immediate in the model; no adapter test may rely on this | [PASS] read-after-write is immediate: True | confirma/refuta contra o ECR real |
 | SC-H-08 | H-08 | H-08 fixed | — | '.att'/'.sbom' suffixes are ordinary tags; the model knows no suffix convention | [PASS] a .att suffix is an ordinary tag | confirma/refuta contra o ECR real |
 | SC-H-09 | H-09 | H-09 fixed | — | cosign and ORAS versions are outside the model | [PASS] cosign/ORAS versions are outside the model; an ordinary tag here | confirma/refuta contra o ECR real |
-| SC-H-12 | H-12 | H-12 fixed | K-13 / H-35 | one BatchGetImage answer per requested id, in order, repeats included (shared with SC-M31) | [PASS] images=2, failures=1 (one answer per id in order) | confirma/refuta contra o ECR real |
+| SC-H-12 | H-12 | H-12 fixed | K-13 / H-35 | one BatchGetImage answer per DISTINCT requested id, correlated by identifier; order and repeats are not guaranteed (shared with SC-M31) | [PASS] images=['r1'], failures=['absent'] (one answer per distinct id) | confirma/refuta contra o ECR real |
 | SC-H-14 | H-14 | H-14 fixed | — | the OCI registry HTTP referrers endpoint is outside the model (no registry HTTP API) | [PASS] the registry HTTP referrers endpoint is out of the model | confirma/refuta contra o ECR real |
 | SC-H-15 | H-15 | H-15 fixed | — | the default registry with no registryId is the caller's own, in the endpoint's region (shared with SC-M02) | [PASS] implicit==explicit registryId: True | confirma/refuta contra o ECR real |
 | SC-H-16 | H-16 | H-16 fixed | — | the attachment graph has no depth limit; a referrer can have referrers (shared with SC-M43) | [PASS] a referrer has its own referrer: True | confirma/refuta contra o ECR real |
@@ -228,7 +228,7 @@ por `--roteiro`; qualquer edição no catálogo deve ser refletida regerando-a.
 | SC-H-26 | H-26 | H-26 fixed | — | out-of-range/malformed parameters are InvalidParameterException, never ValidationException; order: fault, parameters, repository, operation; an error leaves no effect (shared with SC-M16) | [PASS] H-26 order/codes via a malformed manifest | confirma/refuta contra o ECR real |
 | SC-H-27 | H-27 | H-27 fixed | — | '*' matches any run incl. empty; the rest literal; whole-tag; case-sensitive (shared with SC-M07) | [PASS] MUTABLE_WITH_EXCLUSION: a matched tag (release-1) is immutable | confirma/refuta contra o ECR real |
 | SC-H-28 | H-28 | H-28 fixed | K-03 / H-30 | one id or name that matches nothing fails the whole call; a disagreeing tag+digest in DescribeImages is ImageNotFoundException (shared with SC-M28) | [PASS] DescribeImages by a tag that no image carries | confirma/refuta contra o ECR real |
-| SC-H-29 | H-29 | H-29 fixed | — | a re-push of the SAME digest (exact first-push bytes) declaring a conflicting media type is rejected (InvalidParameterException under the default media_type_conflict reading); the stored type is kept and no second image is created | [PASS] first push sha256:d794e59… type=application/vnd.oci.image.manifest.v1+json; repush of the SAME bytes with application/vnd.docker.distribution.manifest.v2+json -> Raised(InvalidParameterException); inventory single image kept: True | confirma/refuta contra o ECR real |
+| SC-H-29 | H-29 | H-29 fixed | — | a re-push of the SAME digest (exact first-push bytes) declaring a conflicting media type is accepted as ImageAlreadyExistsException (ECR decides 'no change' by the stored bytes, not the declared header); the stored type is kept and no second image is created | [PASS] first push sha256:d794e59… type=application/vnd.oci.image.manifest.v1+json; repush of the SAME bytes with application/vnd.docker.distribution.manifest.v2+json -> Raised(ImageAlreadyExistsException); inventory single image kept: True | confirma/refuta contra o ECR real |
 <!-- ROTEIRO-TABLE-END -->
 
 As hipóteses alternáveis (`SC-H03a`, `SC-H03b`, `SC-H04`, `SC-H05`, `SC-H06`,
@@ -246,14 +246,15 @@ O `SC-H-29` (hipótese fixa) depende da leitura de **conflito de media type**
 (`H-19`, `media_type_conflict`). O estímulo que o cenário exercita é a **segunda
 tentativa** do roteiro: reenviar os **bytes exatos** do primeiro push (o mesmo
 digest), declarando em `imageManifestMediaType` um tipo **diferente** do `mediaType`
-do próprio manifesto. Sob a leitura **padrão** do modelo (`media_type_conflict =
-"reject"`), esse conflito é `InvalidParameterException`, então o repush é recusado:
-o tipo armazenado continua o do primeiro push e **nenhuma segunda imagem** é criada
-— o cenário confere a recusa e o inventário completo (`describe_images` sem
-`imageIds`), com uma única imagem. Não há incompatibilidade entre `H-19` e este
-estímulo: o `SC-H-29` usa a leitura padrão de `H-19`, não uma leitura nova, e não
-reserializa o manifesto (reserializar daria outro digest, que era justamente o
-defeito corrigido).
+do próprio manifesto. Observado contra o ECR real (run 42345720092, SC-H-29): o ECR
+decide "nada mudou" pelos **bytes armazenados**, não pelo cabeçalho declarado, então
+aceita o reenvio idêntico como `ImageAlreadyExistsException` (o sentido documentado
+desse erro); o tipo armazenado continua o do primeiro push e **nenhuma segunda
+imagem** é criada — o cenário confere o `ImageAlreadyExistsException` e o inventário
+completo (`describe_images` sem `imageIds`), com uma única imagem. O conflito de
+media type (`H-19`) só vale ao **criar uma imagem nova**; num reenvio do mesmo
+digest ele não prevalece. O cenário não reserializa o manifesto (reserializar daria
+outro digest, que era justamente o defeito corrigido na preparação).
 
 ## 7. Fase 1 (só com autorização própria do owner)
 

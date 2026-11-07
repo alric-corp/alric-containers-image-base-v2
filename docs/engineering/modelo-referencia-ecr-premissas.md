@@ -97,8 +97,8 @@ Origem: **D** documentado (fonte oficial na seção 9), **S** simplificação do
 | M-28 | Id sem imagem, ou com tag e digest que não batem, falha a chamada inteira com `ImageNotFoundException`; imagem pedida duas vezes sai uma vez | D (o código), H-28 (a chamada inteira), S (repetição) | AWS-DI | `test_absent_tag_is_image_not_found_exception`, `test_tag_and_digest_that_disagree_is_image_not_found` |
 | M-29 | Uma entrada por imagem, com todas as tags | H-13 | AWS-DI (exemplo), AWS-UG-RETAG | `test_by_tag_one_entry_carries_every_tag`, `test_entry_per_tag_reading_h13` |
 | M-30 | Campos de `ImageDetail` modelados: digest, tags, tipo do manifesto, status, `subjectManifestDigest` | D | AWS-IDET | `test_a_referrer_is_an_image_with_its_subject` |
-| M-31 | `BatchGetImage`: `images` e `failures` na mesma resposta 200; uma resposta por id pedido, na ordem, com repetições | D; a cobertura exata é H-12 | AWS-BGI | `test_images_and_failures_are_reported_per_item`, `test_every_requested_id_gets_one_answer_in_order` |
-| M-32 | Condições dos códigos por item: sem tag e digest `MissingDigestAndTag`; digest malformado `InvalidImageDigest`; tag fora de 1 a 300 `InvalidImageTag`; tag noutro digest `ImageTagDoesNotMatchDigest`; ausente `ImageNotFound` | D (códigos), H-26 (as condições) | AWS-IFAIL | `test_images_and_failures_are_reported_per_item` |
+| M-31 | `BatchGetImage`: `images` e `failures` na mesma resposta 200; uma resposta por id **distinto** pedido, correlacionada por identificador; ordem e repetições não são garantidas (observado no run 42345720092: `[r1, absent, r1]` devolveu 1 imagem e 1 falha) | D; a cobertura exata é H-12; observado contra o ECR real | AWS-BGI | `test_well_formed_ids_report_images_and_failures_per_item`, `test_a_repeated_id_is_answered_once_by_identifier` |
+| M-32 | Id malformado (sem tag e sem digest, digest não-sha256, ou tag fora de 1 a 300) falha a **chamada inteira** com `InvalidParameterException` (observado no run 42345720092), não como falha por item; os códigos `MissingDigestAndTag`/`InvalidImageDigest`/`InvalidImageTag` continuam na tabela de erros e injetáveis por `fail_item`, mas não são emitidos para a entrada malformada do próprio pedido; um id bem-formado que apenas não encontra imagem segue como falha por item (`ImageNotFound`, `ImageTagDoesNotMatchDigest`) | D (`InvalidParameterException`), H-26 (as condições); observado contra o ECR real | AWS-IFAIL, AWS-BGI | `test_a_malformed_id_fails_the_whole_call`, `test_well_formed_ids_report_images_and_failures_per_item` |
 | M-33 | Por digest, o texto armazenado, sem tradução | D | AWS-UG-FMT | `test_by_digest_returns_the_stored_text_and_type`, `test_no_translation_by_digest` |
 | M-34 | Sem `acceptedMediaTypes`, o manifesto armazenado de qualquer tipo, índice inclusive; os valores válidos são os três documentados | D (valores), H-05 (índices) | AWS-BGI | `test_an_index_is_returned_without_accepted_media_types`, `test_accepted_media_types_are_the_documented_values_h05` |
 | M-35 | Tradução na leitura por tag, só manifesto de imagem, Docker V2 schema 2 ↔ OCI | H-04 (desligada) | AWS-UG-FMT | `test_translation_by_tag_is_off_by_default`, `test_translation_by_tag_reading_h04_returns_other_bytes`, `test_an_index_is_never_translated` |
@@ -116,7 +116,7 @@ Origem: **D** documentado (fonte oficial na seção 9), **S** simplificação do
 | M-47 | Token desconhecido ou de outra consulta é `InvalidParameterException`; o mesmo token pode ser reusado | H-26, S | — | `test_a_token_belongs_to_its_query` |
 | M-48 | Código e status de cada erro são os documentados; `ThrottlingException`, `ImageNotFoundException` e `RepositoryNotFoundException` dividem o 400 | D | AWS-ERR e páginas das operações | `test_error_codes_carry_their_documented_status`, `test_throttling_is_a_400_and_the_model_never_retries` |
 | M-49 | Uma requisição por chamada; o modelo nunca repete | decisão Q-R1 do brief | — | `test_throttling_is_a_400_and_the_model_never_retries` |
-| M-50 | Listagens na ordem do primeiro push; tags em ordem lexicográfica | S | — | `test_listing_follows_the_order_of_the_first_push` |
+| M-50 | Listagens na ordem do primeiro push; `imageTags` **sem ordem garantida** (a API Reference não documenta ordem; observado no run 42345720092: tags em ordem de push `['z-tag', 'a-tag']`, não lexicográfica); quem consome compara tags como conjunto | D (`imageTags` sem ordem documentada); observado contra o ECR real | AWS-IDET | `test_listing_follows_the_order_of_the_first_push`, `ImageTagsHaveNoGuaranteedOrder` (regressão) |
 
 ## 4. Hipóteses
 
@@ -135,14 +135,14 @@ As hipóteses H-01 a H-17 são as da preparação; H-18 em diante surgiram na mo
 | H-09 | Versões de cosign e ORAS | fora do modelo | — |
 | H-10 | `ListImageReferrers` com sujeito ausente | devolve os referrers que apontam o digest, talvez nenhum | `referrers_of_absent_subject` (`ImageNotFoundException`, `InvalidParameterException`) |
 | H-11 | Permissão parcial e outra conta | sem concessão, `AccessDeniedException`; repositório inexistente noutra conta também | `cross_account_absent_repository` (`RepositoryNotFoundException`) |
-| H-12 | Cobertura dos ids em lote | uma resposta por id pedido, na ordem, com repetições | — (resposta malformada fica com o dublê roteirizado) |
+| H-12 | Cobertura dos ids em lote | uma resposta por id **distinto** pedido, correlacionada por identificador; ordem e repetições não são garantidas (observado contra o ECR real, run 42345720092; a leitura antiga "na ordem, com repetições" foi retirada) | — (resposta malformada fica com o dublê roteirizado) |
 | H-13 | Várias entradas por digest em `DescribeImages` | uma entrada por imagem, com todas as tags | `describe_images_entry_per_tag` (`True`: uma entrada por tag) |
 | H-14 | Endpoint OCI de referrers | fora (sem API HTTP do registro) | — |
 | H-15 | Registro padrão sem `registryId` | o da conta que chama, na região do endpoint | — |
 | H-16 | Profundidade do grafo de anexos | sem limite: um referrer pode ter referrers; o modelo não define cópia completa | — |
 | H-17 | Anexos anteriores à OCI 1.1 pela API de referrers | fora (sem índice de fallback) | — |
 | H-18 | Camada ausente em `BatchCheckLayerAvailability` | falha `MissingLayerDigest` | `absent_layer` (`UNAVAILABLE`) |
-| H-19 | `imageManifestMediaType` diferente do `mediaType` do conteúdo | `InvalidParameterException` | `media_type_conflict` (`store_declared`) |
+| H-19 | `imageManifestMediaType` diferente do `mediaType` do conteúdo, **ao criar uma imagem nova** | `InvalidParameterException` | `media_type_conflict` (`store_declared`) — a checagem só vale para um push novo; num reenvio do mesmo digest vale H-29 |
 | H-20 | Bytes do digest | sha256 do UTF-8 da string `imageManifest` | — |
 | H-21 | Referrer antes do sujeito no ECR | aceito, como a OCI exige | — |
 | H-22 | `artifactType` de referrer sem o campo | o `mediaType` do config, como na API OCI | — |
@@ -152,7 +152,33 @@ As hipóteses H-01 a H-17 são as da preparação; H-18 em diante surgiram na mo
 | H-26 | Códigos e ordem de validação | parâmetro fora dos limites ou malformado é `InvalidParameterException`, nunca `ValidationException`; ordem: falta, parâmetros, repositório, operação; um erro não deixa efeito; token desconhecido ou de outra consulta é `InvalidParameterException`; filtros só nos dois modos `*_WITH_EXCLUSION` | — |
 | H-27 | Curinga dos filtros | ver M-07 | — |
 | H-28 | Chamada com vários ids ou nomes | um id ou nome ausente falha a chamada inteira; tag e digest que não batem em `DescribeImages` é `ImageNotFoundException` | — |
-| H-29 | Novo push do mesmo digest com outro tipo declarado | o tipo gravado no primeiro push fica | — |
+| H-29 | Novo push do **mesmo digest** (bytes idênticos) com outro tipo declarado | o ECR decide "nada mudou" pelos bytes armazenados, não pelo cabeçalho declarado: aceita como `ImageAlreadyExistsException` (observado contra o ECR real, run 42345720092); o tipo gravado no primeiro push fica e nenhuma segunda imagem é criada; o conflito de tipo (H-19) não prevalece sobre um reenvio idêntico | — |
+
+### 4.1 Ajustes pela conformidade hospedada (run 42345720092)
+
+A conformidade hospedada da KI-11 rodou o catálogo contra o Amazon ECR real (run
+42345720092, janela `dev-v2-j1-20261107`): 44 CONFORMS, 5 DIVERGES, 24
+NOT_EXECUTED. Por decisão do Owner (2026-11-07), o modelo foi **ajustado à
+semântica documentada e observada do ECR** nas cinco divergências, em vez de
+aceitá-las como exceções. As respostas brutas dos runs anteriores são preservadas
+como base de comparação e não são alteradas; os 24 NOT_EXECUTED continuam
+NOT_EXECUTED. Cada ajuste tem um teste de regressão dirigido em
+`tests/reference_ecr/test_real_divergences.py`, alimentado pela resposta real
+gravada (procedência no próprio arquivo), que falha no modelo antigo e passa no
+novo.
+
+| Divergência | Antes (modelo) | Depois (documentado + observado) |
+| --- | --- | --- |
+| SC-M31 / SC-H-12 | uma resposta por id pedido, na ordem, com repetições | correlação por identificador; uma resposta por id **distinto**; ordem e repetições não garantidas (`[r1, absent, r1]` → 1 imagem, 1 falha) |
+| SC-M32 | id malformado vira falha por item (`MissingDigestAndTag`/`InvalidImageDigest`/`InvalidImageTag`) | id malformado falha a **chamada inteira** com `InvalidParameterException`; só o miss de um id bem-formado é falha por item |
+| SC-M50 | `imageTags` em ordem lexicográfica | `imageTags` **sem ordem garantida** (ECR devolveu ordem de push, não lexicográfica); comparar como conjunto |
+| SC-H-29 | reenvio do mesmo digest com tipo declarado em conflito é `InvalidParameterException` (H-19) | é aceito como `ImageAlreadyExistsException` (ECR decide "nada mudou" pelos bytes, não pelo cabeçalho); tipo gravado mantido, sem segunda imagem |
+
+O adapter da promoção (`src/distroless_factory/adapters/ecr_registry.py`) não depende
+de nenhuma das garantias retiradas: envia um único id por chamada, compara tags por
+pertinência (não por ordem) e já trata `ImageAlreadyExistsException` como "já no
+lugar". Por isso `src/` não mudou e os testes que usam o modelo como oráculo
+(`tests/unit/adapters/test_ecr_registry.py`) seguem verdes.
 
 ## 5. Simplificações
 
@@ -163,7 +189,7 @@ As hipóteses H-01 a H-17 são as da preparação; H-18 em diante surgiram na mo
 - A concessão a outra conta cobre todas as operações modeladas, sem documento de política nem lista de ações.
 - A tradução por tag, quando ligada, produz um texto sintético. Ela não reproduz a tradução real do ECR.
 - Mudança de status imediata, sem lifecycle assíncrono; tokens sem expiração.
-- Ordem das listagens pelo primeiro push e tags em ordem lexicográfica.
+- Ordem das listagens pelo primeiro push. As tags (`imageTags`) **não têm ordem garantida**: a API Reference não documenta ordem e o ECR real as devolveu em ordem de push, não lexicográfica (run 42345720092, M-50); a enumeração do modelo segue a ordem de atribuição das tags, que é arbitrária e não um contrato, e quem consome compara como conjunto.
 - Chave opcional sem valor fica ausente da resposta, e `nextToken` some na última página.
 
 ## 6. Modelo × adapter (Q-M4)
