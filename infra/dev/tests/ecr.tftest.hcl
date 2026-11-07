@@ -7,13 +7,6 @@ mock_provider "aws" {
   }
 }
 
-# Fictitious principal: never a real identity (CL-10 section 7.2).
-variables {
-  trusted_principal_arns = {
-    conformance = ["arn:aws:iam::712107929769:user/test-kiro-agent"]
-  }
-}
-
 # TF-E1
 run "repositories_match_the_contract" {
   command = plan

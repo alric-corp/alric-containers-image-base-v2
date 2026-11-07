@@ -31,10 +31,8 @@ RECORDS_ARN = 'arn:aws:s3:::712107929769-distroless-v2-records-dev'
 CONFORMANCE_ARN = 'arn:aws:s3:::712107929769-distroless-v2-conformance-dev'
 UNVERSIONED_ARN = 'arn:aws:s3:::712107929769-distroless-v2-conformance-unversioned-dev'
 REPOSITORY_ARN = 'arn:aws:ecr:us-east-1:712107929769:repository/'
-OPERATOR_ARN = 'arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2'
 OIDC_PROVIDER = 'arn:aws:iam::712107929769:oidc-provider/token.actions.githubusercontent.com'
 OPERATOR_SUBJECT = 'repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881:ref:refs/heads/*'
-TEST_PRINCIPALS = ['arn:aws:iam::712107929769:user/test-kiro-agent']
 PROVIDER = 'registry.terraform.io/hashicorp/aws'
 
 
@@ -209,14 +207,6 @@ BUCKET_POLICIES = {
     DEV_EXPECTED / 'conformance-unversioned-bucket-policy.json': _conformance_bucket_policy(UNVERSIONED_ARN),
 }
 
-CONFORMANCE_TRUST_POLICY = {'Version': '2012-10-17', 'Statement': [{
-    'Sid': 'AssumeByNamedPrincipalsWithSessionName',
-    'Effect': 'Allow',
-    'Principal': {'AWS': ['arn:aws:iam::712107929769:user/test-kiro-agent']},
-    'Action': ['sts:AssumeRole'],
-    'Condition': {'StringLike': {'sts:RoleSessionName': ['kiro-*']}},
-}]}
-
 OPERATOR_TRUST_POLICY = {'Version': '2012-10-17', 'Statement': [{
     'Sid': 'GitHubActionsV2Branches',
     'Effect': 'Allow',
@@ -242,25 +232,6 @@ OPERATOR_PERMISSION_POLICY = {'Version': '2012-10-17', 'Statement': [
     {'Sid': 'ImageBaseRepositories', 'Effect': 'Allow',
      'Action': ['ecr:BatchGetImage', 'ecr:DescribeImages', 'ecr:DescribeRepositories', 'ecr:PutImage'],
      'Resource': ['arn:aws:ecr:us-east-1:712107929769:repository/image-base-*']},
-]}
-
-CONFORMANCE_PERMISSION_POLICY = {'Version': '2012-10-17', 'Statement': [
-    {'Sid': 'ConformanceBuckets', 'Effect': 'Allow',
-     'Action': ['s3:GetBucketPolicy', 's3:GetBucketVersioning', 's3:ListBucket', 's3:ListBucketVersions'],
-     'Resource': ['arn:aws:s3:::712107929769-distroless-v2-conformance-dev',
-                  'arn:aws:s3:::712107929769-distroless-v2-conformance-unversioned-dev']},
-    {'Sid': 'ConformanceObjects', 'Effect': 'Allow',
-     'Action': ['s3:DeleteObject', 's3:DeleteObjectVersion', 's3:GetObject', 's3:GetObjectVersion', 's3:PutObject'],
-     'Resource': ['arn:aws:s3:::712107929769-distroless-v2-conformance-dev/runs/*',
-                  'arn:aws:s3:::712107929769-distroless-v2-conformance-unversioned-dev/runs/*']},
-    {'Sid': 'ConformanceRepository', 'Effect': 'Allow',
-     'Action': ['ecr:BatchCheckLayerAvailability', 'ecr:BatchDeleteImage', 'ecr:BatchGetImage',
-                'ecr:CompleteLayerUpload', 'ecr:DescribeImages', 'ecr:DescribeRepositories',
-                'ecr:InitiateLayerUpload', 'ecr:PutImage', 'ecr:UploadLayerPart'],
-     'Resource': ['arn:aws:ecr:us-east-1:712107929769:repository/distroless-v2-conformance']},
-    {'Sid': 'AbsentConformanceRepositoryRead', 'Effect': 'Allow',
-     'Action': ['ecr:BatchGetImage', 'ecr:DescribeImages', 'ecr:DescribeRepositories'],
-     'Resource': ['arn:aws:ecr:us-east-1:712107929769:repository/distroless-v2-conformance-absent']},
 ]}
 
 # --- Literal transcription of CL-10 sections 10.4 and 10.5 ----------------------------
@@ -353,7 +324,7 @@ class CatalogParityTests(unittest.TestCase):
 
     def test_py03_every_json_file_is_canonical_without_repeated_keys(self):
         paths = list(infra_files('.json'))
-        self.assertEqual(len(paths), 11)
+        self.assertEqual(len(paths), 9)  # 11 before amendment 632c82b removed the two conformance-role fixtures
         for path in paths:
             with self.subTest(path=str(path.relative_to(INFRA))):
                 text = path.read_text(encoding='utf-8')
@@ -372,7 +343,7 @@ class CatalogParityTests(unittest.TestCase):
     def test_py05_planned_addresses_are_sorted_and_cover_every_artifact(self):
         dev = (DEV_EXPECTED / 'plan-addresses.txt').read_text(encoding='ascii')
         bootstrap = (INFRA / 'bootstrap' / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii')
-        for text, count in ((dev, 57), (bootstrap, 6)):
+        for text, count in ((dev, 53), (bootstrap, 6)):  # 57 before amendment 632c82b removed the 4 conformance_role addresses
             lines = text.splitlines()
             self.assertTrue(text.endswith('\n'))
             self.assertEqual(len(lines), count)
@@ -388,7 +359,7 @@ class CatalogParityTests(unittest.TestCase):
 class OfflineTestHygieneTests(unittest.TestCase):
     def test_py06_every_terraform_test_is_a_mocked_plan(self):
         paths = list(infra_files('.tftest.hcl'))
-        self.assertEqual(len(paths), 5)
+        self.assertEqual(len(paths), 4)  # 5 before amendment 632c82b removed infra/dev/tests/iam.tftest.hcl
         for path in paths:
             with self.subTest(path=str(path.relative_to(INFRA))):
                 code = hcl_code(path.read_text(encoding='ascii'))
@@ -406,7 +377,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
                            r'|skip_credentials_validation|skip_requesting_account_id)\b')
         blocks = re.compile(r'\b(assume_role|assume_role_with_web_identity)\s*\{')
         paths = list(infra_files('.tf')) + list(infra_files('.tftest.hcl'))
-        self.assertEqual(len(paths), 29)
+        self.assertEqual(len(paths), 28)  # 29 before amendment 632c82b removed infra/dev/tests/iam.tftest.hcl
         for path in paths:
             with self.subTest(path=str(path.relative_to(INFRA))):
                 code = hcl_code(path.read_text(encoding='ascii'))
@@ -451,7 +422,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
 
     def test_py11_no_v1_identifier_anywhere_in_infra(self):
         paths = list(infra_files())
-        self.assertEqual(len(paths), 47)
+        self.assertEqual(len(paths), 44)  # 47 before amendment 632c82b removed iam.tftest.hcl and two conformance-role fixtures
         for path in paths:
             content = path.read_bytes()
             for identifier in V1_IDENTIFIERS:
@@ -468,7 +439,6 @@ class OfflineTestHygieneTests(unittest.TestCase):
             ('data', 'aws_caller_identity', 'current'), ('module', 'records_bucket', ''),
             ('module', 'conformance_bucket', ''), ('module', 'conformance_unversioned_bucket', ''),
             ('module', 'image_base_repository', ''), ('module', 'conformance_repository', ''),
-            ('module', 'conformance_role', ''),
         ])
         for path in infra_files('.tf'):
             code = hcl_code(path.read_text(encoding='ascii'))
@@ -540,17 +510,16 @@ class PolicyDocumentTests(unittest.TestCase):
             self.assertEqual((versioning['Action'], versioning['Resource']), (['s3:PutBucketVersioning'], [arn]))
 
     def test_py15_inline_policies_grant_exactly_the_contract_actions(self):
+        # The conformance role was removed with amendment 632c82b: the operator role
+        # is external and single, and is the only inline policy this root documents.
         operator = load_json(DEV_EXPECTED / 'operator-permission-policy.json')
-        conformance = load_json(DEV_EXPECTED / 'conformance-permission-policy.json')
         self.assertEqual(operator, OPERATOR_PERMISSION_POLICY)
-        self.assertEqual(conformance, CONFORMANCE_PERMISSION_POLICY)
-        for document in (operator, conformance):
-            for item in document['Statement']:
-                self.assertEqual(item['Effect'], 'Allow')
-                self.assertNotIn('Principal', item)
-                self.assertNotIn('NotAction', item)
-                self.assertNotIn('ecr:ListImageReferrers', item['Action'])
-                self.assertFalse(any('*' in action for action in item['Action']))
+        for item in operator['Statement']:
+            self.assertEqual(item['Effect'], 'Allow')
+            self.assertNotIn('Principal', item)
+            self.assertNotIn('NotAction', item)
+            self.assertNotIn('ecr:ListImageReferrers', item['Action'])
+            self.assertFalse(any('*' in action for action in item['Action']))
         operator_actions = [action for item in operator['Statement'] for action in item['Action']]
         self.assertEqual(sorted(action for action in operator_actions if action.startswith('ecr:')),
                          ['ecr:BatchGetImage', 'ecr:DescribeImages', 'ecr:DescribeRepositories', 'ecr:PutImage'])
@@ -562,23 +531,6 @@ class PolicyDocumentTests(unittest.TestCase):
         self.assertEqual(statement(operator, 'RecordsWrite')['Resource'], [
             RECORDS_ARN + '/v2/DEV/receipts/*', RECORDS_ARN + '/v2/DEV/evidence/*', RECORDS_ARN + '/v2/DEV/state/*'])
         self.assertEqual(statement(operator, 'RecordsRead')['Resource'], [RECORDS_ARN + '/v2/*'])
-        self.assertEqual([item['Sid'] for item in conformance['Statement']], [
-            'ConformanceBuckets', 'ConformanceObjects', 'ConformanceRepository', 'AbsentConformanceRepositoryRead'])
-        existing = statement(conformance, 'ConformanceRepository')
-        self.assertEqual(existing['Resource'], [REPOSITORY_ARN + 'distroless-v2-conformance'])
-        self.assertEqual(len(existing['Action']), 9)
-        absent = statement(conformance, 'AbsentConformanceRepositoryRead')
-        self.assertEqual(absent, {'Sid': 'AbsentConformanceRepositoryRead', 'Effect': 'Allow',
-                                  'Action': ['ecr:BatchGetImage', 'ecr:DescribeImages', 'ecr:DescribeRepositories'],
-                                  'Resource': [REPOSITORY_ARN + 'distroless-v2-conformance-absent']})
-        conformance_actions = {action for item in conformance['Statement'] for action in item['Action']}
-        for refused in ('ecr:GetAuthorizationToken', 'ecr:GetDownloadUrlForLayer', 'ecr:ListImages',
-                        'ecr:StartLifecyclePolicyPreview', 'ecr:GetLifecyclePolicyPreview',
-                        'ecr:UpdateImageStorageClass'):
-            self.assertNotIn(refused, conformance_actions)
-        absent_arn = REPOSITORY_ARN + 'distroless-v2-conformance-absent'
-        self.assertEqual([item['Sid'] for item in conformance['Statement'] if covered(item['Resource'], absent_arn)],
-                         ['AbsentConformanceRepositoryRead'])
 
     def test_py16_operator_writes_only_the_dev_record_spaces(self):
         operator = load_json(DEV_EXPECTED / 'operator-permission-policy.json')
@@ -611,18 +563,8 @@ class PolicyDocumentTests(unittest.TestCase):
             self.assertFalse(covered(images['Resource'], arn), arn)
 
     def test_py18_trusts_are_exact(self):
-        conformance = load_json(DEV_EXPECTED / 'conformance-trust-policy.json')
-        self.assertEqual(conformance, CONFORMANCE_TRUST_POLICY)
-        (assume,) = conformance['Statement']
-        self.assertEqual(assume['Action'], ['sts:AssumeRole'])
-        self.assertEqual(assume['Condition'], {'StringLike': {'sts:RoleSessionName': ['kiro-*']}})
-        principals = assume['Principal']['AWS']
-        self.assertEqual(principals, sorted(principals))
-        for arn in principals:
-            self.assertRegex(arn, r'^arn:aws:iam::712107929769:(user|role)/[A-Za-z0-9_+=,.@/-]+$')
-            self.assertNotIn('/aws-reserved/', arn)
-            self.assertFalse(arn.startswith('arn:aws:iam::712107929769:role/distroless-v2-'))
-            self.assertNotEqual(arn, OPERATOR_ARN)
+        # The conformance role and its trust were removed with amendment 632c82b: the
+        # external operator trust is the only trust document this root documents.
         operator = load_json(DEV_EXPECTED / 'operator-trust-policy.json')
         self.assertEqual(operator, OPERATOR_TRUST_POLICY)
         (federated,) = operator['Statement']
@@ -700,7 +642,6 @@ def _load_verifier():
 
 
 VERIFIER = _load_verifier()
-TRUST = 'module.conformance_role.aws_iam_role.this'
 RECORDS_POLICY = 'module.records_bucket.aws_s3_bucket_policy.this'
 POLICY_FILES = {
     'module.state_bucket.aws_s3_bucket_policy.this': INFRA / 'bootstrap' / 'tests' / 'expected' / 'state-bucket-policy.json',
@@ -708,7 +649,6 @@ POLICY_FILES = {
     'module.conformance_bucket.aws_s3_bucket_policy.this': DEV_EXPECTED / 'conformance-bucket-policy.json',
     'module.conformance_unversioned_bucket.aws_s3_bucket_policy.this':
         DEV_EXPECTED / 'conformance-unversioned-bucket-policy.json',
-    'module.conformance_role.aws_iam_role_policy.this': DEV_EXPECTED / 'conformance-permission-policy.json',
     'module.conformance_repository.aws_ecr_lifecycle_policy.this':
         INFRA / 'dev' / 'policies' / 'ecr-lifecycle-conformance.json',
 }
@@ -718,19 +658,15 @@ def contract_addresses(root):
     return (INFRA / root / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii').splitlines()
 
 
-def planned_after(address, principals):
+def planned_after(address):
     if address in POLICY_FILES:
         return {'policy': POLICY_FILES[address].read_text(encoding='ascii')}
     if address.endswith('.aws_ecr_lifecycle_policy.this'):
         return {'policy': (INFRA / 'dev' / 'policies' / 'ecr-lifecycle-image-base.json').read_text(encoding='ascii')}
-    if address == TRUST:
-        trust = load_json(DEV_EXPECTED / 'conformance-trust-policy.json')
-        trust['Statement'][0]['Principal'] = {'AWS': sorted(principals)}
-        return {'assume_role_policy': json.dumps(trust)}
     return {'tags': {'Environment': 'DEV'}}
 
 
-def synthetic_plan(root, existing=(), principals=TEST_PRINCIPALS):
+def synthetic_plan(root, existing=()):
     """A plan JSON assembled from the contract files: create, resumed or stable."""
     changes = []
     for address in contract_addresses(root):
@@ -738,12 +674,10 @@ def synthetic_plan(root, existing=(), principals=TEST_PRINCIPALS):
         changes.append({'address': address, 'module_address': module, 'mode': 'managed', 'type': kind,
                         'name': 'this', 'provider_name': PROVIDER,
                         'change': {'actions': ['no-op'] if address in existing else ['create'],
-                                   'before': None, 'after': planned_after(address, principals)}})
+                                   'before': None, 'after': planned_after(address)}})
     plan = {'format_version': '1.2', 'terraform_version': '1.15.8', 'resource_changes': changes,
             'applyable': any(change['change']['actions'] != ['no-op'] for change in changes),
             'complete': True, 'errored': False}
-    if root == 'dev':
-        plan['variables'] = {'trusted_principal_arns': {'value': {'conformance': list(principals)}}}
     if existing:
         plan['prior_state'] = {'format_version': '1.0', 'terraform_version': '1.15.8', 'values': {'root_module': {
             'resources': [{'address': 'data.aws_caller_identity.current', 'mode': 'data'}],
@@ -769,7 +703,10 @@ class PlanVerifierTests(unittest.TestCase):
         return report
 
     def test_py23_contract_plans_pass_new_resumed_and_stable(self):
-        for root, count in (('bootstrap', 6), ('dev', 57)):
+        # After amendment 632c82b the DEV root has 53 managed addresses (the four
+        # module.conformance_role.* were removed) and 20 policy checks (the conformance
+        # role inline policy was removed). The dev-only trust check became no_iam_resources.
+        for root, count in (('bootstrap', 6), ('dev', 53)):
             addresses = contract_addresses(root)
             for form, existing in (('new', ()), ('resumed', addresses[: count // 2]), ('stable', addresses)):
                 with self.subTest(root=root, form=form):
@@ -783,8 +720,8 @@ class PlanVerifierTests(unittest.TestCase):
                     self.assertEqual(report['root'], root)
                     checks = [check['check'] for check in report['checks']]
                     self.assertEqual(sum(check.startswith('action ') for check in checks), count)
-                    self.assertEqual(sum(check.startswith('policy ') for check in checks), 1 if root == 'bootstrap' else 21)
-                    self.assertEqual(sum(check.startswith('trust ') for check in checks), int(root == 'dev'))
+                    self.assertEqual(sum(check.startswith('policy ') for check in checks), 1 if root == 'bootstrap' else 20)
+                    self.assertEqual(sum(check == 'no_iam_resources' for check in checks), int(root == 'dev'))
 
     def test_py24_each_deviation_fails_its_check(self):
         dev = contract_addresses('dev')
@@ -816,11 +753,6 @@ class PlanVerifierTests(unittest.TestCase):
 
         def drop(plan):
             plan['resource_changes'].remove(change_of(plan, 'module.records_bucket.aws_s3_bucket.this'))
-
-        def extra_principal(plan):
-            trust = json.loads(change_of(plan, TRUST)['change']['after']['assume_role_policy'])
-            trust['Statement'][0]['Principal']['AWS'].append('arn:aws:iam::712107929769:user/test-other-agent')
-            change_of(plan, TRUST)['change']['after']['assume_role_policy'] = json.dumps(trust)
 
         def altered_policy(plan):
             policy = json.loads(change_of(plan, RECORDS_POLICY)['change']['after']['policy'])
@@ -882,10 +814,13 @@ class PlanVerifierTests(unittest.TestCase):
                                  'policy module.conformance_repository.aws_ecr_lifecycle_policy.this'),
             'format version 2.0': (top('format_version', '2.0'), 'format_version'),
             'drift': (top('resource_drift', [{'address': address}]), 'no_resource_drift'),
-            'extra conformance principal in trust': ((extra_principal, ()), 'trust '),
             'altered managed policy': ((altered_policy, ()), 'policy '),
             'extra policy condition': ((extra_condition, ()), 'policy '),
-            'managed operator role': (extra('module.operator_role.aws_iam_role.this'), 'address_set'),
+            # A reappearing conformance role, or any other aws_iam_* in the DEV plan, is
+            # refused: the operator role is external and single (amendment 632c82b).
+            'managed operator role': (extra('module.operator_role.aws_iam_role.this'), 'no_iam_resources'),
+            'conformance role back in the plan':
+                (extra('module.conformance_role.aws_iam_role.this'), 'no_iam_resources'),
             'data source other than the account guard': ((other_data_source, ()), 'data_source '),
         }
         for name, ((mutate, existing), check) in cases.items():
@@ -932,6 +867,9 @@ class PlanVerifierTests(unittest.TestCase):
                     self.assertEqual(document['result'], 'PASS' if status == 0 else 'FAIL')
 
     def test_py25_iam_equivalent_policies_pass(self):
+        # Scalar-vs-one-item-list and value order do not matter for the iam comparison
+        # form (CL-10 section 4.1). The conformance trust that once also exercised this
+        # was removed with amendment 632c82b; the records bucket policy still proves it.
         plan = synthetic_plan('dev', contract_addresses('dev'))
         after = change_of(plan, RECORDS_POLICY)['change']['after']
         policy = json.loads(after['policy'])
@@ -942,12 +880,6 @@ class PlanVerifierTests(unittest.TestCase):
             item['Resource'] = item['Resource'][::-1]
         policy['Statement'].reverse()
         after['policy'] = json.dumps(policy)
-        trust_after = change_of(plan, TRUST)['change']['after']
-        trust = json.loads(trust_after['assume_role_policy'])
-        trust['Statement'][0]['Principal']['AWS'] = trust['Statement'][0]['Principal']['AWS'][0]
-        trust['Statement'][0]['Action'] = 'sts:AssumeRole'
-        trust['Statement'][0]['Condition']['StringLike']['sts:RoleSessionName'] = 'kiro-*'
-        trust_after['assume_role_policy'] = json.dumps(trust)
         self.assertPasses('dev', plan)
 
     def test_co06f_version_accepts_build_metadata_rejects_prereleases(self):

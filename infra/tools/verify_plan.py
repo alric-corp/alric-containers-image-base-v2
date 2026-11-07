@@ -19,8 +19,10 @@ INFRA = Path(__file__).resolve().parent.parent
 ROOTS = ('bootstrap', 'dev')
 PROVIDER = 'registry.terraform.io/hashicorp/aws'
 CALLER_IDENTITY = 'data.aws_caller_identity.current'
-TRUST_ADDRESS = 'module.conformance_role.aws_iam_role.this'
 IMAGE_BASE_LIFECYCLE = re.compile(r'module\.image_base_repository\["[^"]+"\]\.aws_ecr_lifecycle_policy\.this')
+# The operator role is external and single (CL-10 with amendment 632c82b): the DEV
+# root creates, imports and reads no IAM, so any aws_iam_* in the plan is a defect.
+IAM_RESOURCE = re.compile(r'(^|\.)aws_iam_[A-Za-z0-9_]+\.')
 # A stable release is MAJOR.MINOR.PATCH, optionally followed by SemVer build
 # metadata (``+`` then dot-separated ``[0-9A-Za-z-]`` identifiers, e.g.
 # ``1.11.0+ent``). Build metadata does not change precedence (HashiCorp go-version
@@ -133,7 +135,6 @@ def expected_policies(root, addresses):
         'module.conformance_bucket.aws_s3_bucket_policy.this': ('iam', fixtures / 'conformance-bucket-policy.json'),
         'module.conformance_unversioned_bucket.aws_s3_bucket_policy.this':
             ('iam', fixtures / 'conformance-unversioned-bucket-policy.json'),
-        'module.conformance_role.aws_iam_role_policy.this': ('iam', fixtures / 'conformance-permission-policy.json'),
         'module.conformance_repository.aws_ecr_lifecycle_policy.this':
             ('json', lifecycles / 'ecr-lifecycle-conformance.json'),
     }
@@ -276,17 +277,13 @@ def _policy_check(changes, address, kind, path):
     return same, f'equal to infra/{relative}' if same else f'differs from infra/{relative}'
 
 
-def _trust_check(plan, changes):
-    principals = plan['variables']['trusted_principal_arns']['value']['conformance']
-    if not isinstance(principals, list) or not principals or not all(isinstance(arn, str) for arn in principals):
-        raise VerificationError('variables.trusted_principal_arns.value.conformance is not a non-empty list of ARNs')
-    expected = load(INFRA / 'dev' / 'tests' / 'expected' / 'conformance-trust-policy.json')
-    for statement in expected['Statement']:
-        statement['Principal'] = {'AWS': sorted(principals)}
-    planned = _planned(changes, TRUST_ADDRESS, 'assume_role_policy')
-    same = canonical_policy(planned) == canonical_policy(expected)
-    shown = planned.get('Statement') if isinstance(planned, dict) else None
-    return same, f'principals for human review: {sorted(principals)}; planned statements: {json.dumps(shown)}'
+def _no_iam_check(changes):
+    """The DEV root manages no IAM: the operator role is external and single (CL-10
+    with amendment 632c82b). Any aws_iam_* resource or data source in the plan is a
+    defect, whatever its action (create, no-op, read)."""
+    iam = sorted(change.get('address') for change in changes
+                 if isinstance(change.get('address'), str) and IAM_RESOURCE.search(change['address']))
+    return not iam, f'no aws_iam_* in the plan' if not iam else f'aws_iam_* present: {iam}'
 
 
 def verify(root, plan, plan_json='<memory>'):
@@ -338,7 +335,7 @@ def verify(root, plan, plan_json='<memory>'):
         report.run(f'policy {address}', lambda address=address, kind=kind, path=path:
                    _policy_check(changes, address, kind, path))
     if root == 'dev':
-        report.run(f'trust {TRUST_ADDRESS}', lambda: _trust_check(plan, changes))
+        report.run('no_iam_resources', lambda: _no_iam_check(changes))
     return report.document()
 
 

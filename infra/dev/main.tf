@@ -1,6 +1,7 @@
 # DEV root (CL-10 section 3.3): the records bucket, two conformance buckets, one
-# image-base repository per catalog artifact, the conformance repository and the
-# managed conformance role. Repositories are created empty; no object is written.
+# image-base repository per catalog artifact and the conformance repository. The
+# operator role is external and single (CL-10 with amendment 632c82b): this root
+# creates, imports and reads no IAM. Repositories are created empty; no object is written.
 data "aws_caller_identity" "current" {
   lifecycle {
     postcondition {
@@ -55,14 +56,4 @@ module "conformance_repository" {
   name             = local.conformance_repository_name
   lifecycle_policy = file("${path.module}/policies/ecr-lifecycle-conformance.json")
   tags             = merge(local.tags, { Purpose = "conformance" })
-}
-
-module "conformance_role" {
-  source = "../modules/iam-role"
-
-  name               = local.conformance_role_name
-  description        = "Conformance tests of the V2 S3 and ECR adapters in DEV (CL-10 section 4.8)."
-  assume_role_policy = jsonencode(local.conformance_trust_policy)
-  permission_policy  = jsonencode(local.conformance_permission_policy)
-  tags               = merge(local.tags, { Purpose = "conformance" })
 }
