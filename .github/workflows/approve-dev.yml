@@ -174,6 +174,51 @@ jobs:
             --no-index --no-deps "$wheel" || fail "installing the local wheel failed"
           echo "installed the pinned wheel $(basename "$wheel")"
 
+      - name: Install the pinned AWS SDK into the CLI venv
+        timeout-minutes: 10
+        run: |
+          # The wheel above is installed with --no-index --no-deps (CL-17 §5), so the Factory
+          # distribution comes only from the wheel. Its runtime dependencies are empty
+          # (pyproject dependencies = []); the AWS SDK lives only in the extra `aws`, which that
+          # install does not pull. So `approve` (which composes the S3 records path and imports
+          # boto3) failed with "No module named 'boto3'" (run 42414891596, exit 70). The register
+          # wrapper already installs the SDK separately; this adds the same, into the SAME
+          # $base/venv, with the same pins, before the first step that uses the SDK (the approve).
+          #
+          # What this does NOT cover: the SDK's own transitive deps (jmespath, s3transfer,
+          # python-dateutil, six) are resolved by pip without a pin or a hash; the install needs
+          # PyPI to be reachable; `pip check` confirms the installed set is consistent, not that
+          # any wheel's bytes are the pinned ones (no hash check here).
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          base="$RUNNER_TEMP/factory-v2"
+          "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            'boto3==1.43.114' 'botocore==1.43.114' 'urllib3==2.8.0' || fail "the AWS SDK did not install"
+          # pip check: the installed set is internally consistent.
+          "$base/venv/bin/python" -m pip check || fail "pip check found an inconsistent dependency set"
+          # Prove the interpreter checked below is the one the CLI uses: the distroless-factory
+          # entry point is a script whose shebang points at $base/venv/bin/python.
+          shebang="$(head -n 1 "$base/venv/bin/distroless-factory")"
+          [ "$shebang" = "#!$base/venv/bin/python" ] \
+            || fail "the CLI shebang is ${shebang}, not #!$base/venv/bin/python"
+          # Verify the three modules import and match the pins, in the SAME sandbox the approve
+          # step uses to call the CLI (env -i, isolated -I), with that exact venv interpreter. A
+          # fresh HOME is created because the identity HOME is prepared only in the next step.
+          mkdir -p "$base/sdkcheck"
+          env -i PATH=/usr/bin:/bin HOME="$base/sdkcheck" LANG=C.UTF-8 \
+            "$base/venv/bin/python" -I - <<'PY' || fail "the AWS SDK import/version check failed in the CLI venv"
+          import sys
+          expected = {'boto3': '1.43.114', 'botocore': '1.43.114', 'urllib3': '2.8.0'}
+          import boto3, botocore, urllib3
+          got = {'boto3': boto3.__version__, 'botocore': botocore.__version__, 'urllib3': urllib3.__version__}
+          for name, pin in expected.items():
+              if got[name] != pin:
+                  sys.stderr.write(f'{name} is {got[name]}, not the pin {pin}\n')
+                  raise SystemExit(1)
+          print('AWS SDK present in the CLI venv:', got)
+          PY
+          echo "AWS SDK installed into the CLI venv, pip check clean, imports and versions verified"
+
       - name: Prepare the configuration and the identity profile
         timeout-minutes: 5
         env:

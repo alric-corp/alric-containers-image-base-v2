@@ -114,5 +114,57 @@ class WriteTests(unittest.TestCase):
             self.assertIsInstance(item.get('timeout-minutes'), int, item['name'])
 
 
+class AwsSdkDependencyTests(unittest.TestCase):
+    """Regression (Owner 2026-11-07): the approve CLI venv must carry the AWS SDK. The wheel is
+    installed --no-index --no-deps and the SDK lives only in the `aws` extra, so without a
+    dedicated install the composed records path imports boto3 and fails (run 42414891596, exit 70,
+    "No module named 'boto3'"). These checks fail against the approve-dev.yml of c44f66d and pass
+    on the fix. Stdlib only; the pins are read from the pyproject `aws` extra, never hardcoded."""
+
+    @staticmethod
+    def _aws_pins():
+        import tomllib
+        with open(ROOT / 'pyproject.toml', 'rb') as handle:
+            data = tomllib.load(handle)
+        return data['project']['optional-dependencies']['aws']
+
+    @staticmethod
+    def _index(step_name):
+        return next(i for i, item in enumerate(STEPS) if item['name'] == step_name)
+
+    def test_the_wheel_stays_no_index_no_deps(self):
+        self.assertIn('--no-index --no-deps', step('Install the pinned CLI (CL-17 §5)')['run'])
+
+    def test_the_sdk_is_installed_into_the_cli_venv_after_the_wheel_and_before_the_approve(self):
+        sdk = 'Install the pinned AWS SDK into the CLI venv'
+        names = [item['name'] for item in STEPS]
+        self.assertIn(sdk, names)
+        self.assertLess(self._index('Install the pinned CLI (CL-17 §5)'), self._index(sdk))
+        self.assertLess(self._index(sdk), self._index('Register the approval create-once and read it back'))
+        script = step(sdk)['run']
+        # Each exact pin of the pyproject `aws` extra is installed into $base/venv.
+        self.assertIn('"$base/venv/bin/python" -m pip install', script)
+        for pin in self._aws_pins():
+            self.assertIn(f"'{pin}'", script)
+
+    def test_pip_check_and_import_version_run_in_the_cli_venv_before_the_approve(self):
+        script = step('Install the pinned AWS SDK into the CLI venv')['run']
+        self.assertIn('"$base/venv/bin/python" -m pip check', script)
+        # The import/version check uses the venv interpreter under the same env -i/-I sandbox the
+        # approve step uses, and proves it is the CLI's interpreter via the entry-point shebang.
+        self.assertIn('"$base/venv/bin/distroless-factory"', script)   # shebang read
+        self.assertIn('#!$base/venv/bin/python', script)
+        self.assertIn('env -i PATH=/usr/bin:/bin', script)
+        self.assertIn('"$base/venv/bin/python" -I', script)
+        self.assertIn('import boto3, botocore, urllib3', script)
+        self.assertIn('expected', script)  # versions compared to the pins
+
+    def test_the_sdk_step_names_what_it_does_not_cover(self):
+        script = step('Install the pinned AWS SDK into the CLI venv')['run']
+        self.assertIn('transitive deps', script)
+        self.assertIn('PyPI', script)
+        self.assertIn('not that', script)  # pip check is consistency, not integrity
+
+
 if __name__ == '__main__':
     unittest.main()
