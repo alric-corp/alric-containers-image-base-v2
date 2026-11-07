@@ -1,0 +1,340 @@
+# Build, scan and publish by digest of the go1-26 release unit in DEV (Janela DEV V2 1).
+#
+# The minimal real cut the owner authorised for the window dev-v2-j1-20261107: it BUILDS the
+# pair go1-26 / go1-26-dev, SCANS each image with the pinned Trivy and PUBLISHES each by its
+# index digest to the DEV ECR, with a read-back by digest kept as evidence. It stops there.
+#
+# What this workflow does NOT do, and where the flow stops (see
+# docs/engineering/build-scan-publish-dev-roteiro.md and the gap map):
+#   - no promotion: it never tags `stable`, never runs plan/promote/reconcile. The promotion
+#     path (CL-09) needs a ReleaseRecords (CL-12) source, still an open owner decision, and
+#     the pinned-CLI install of KI-16 (slice 2). It is NOT here.
+#   - no verdict on scan: Trivy runs for real and the JSON is preserved, but no policy judges
+#     it. The V2 SCAN gate stays without a ScanJudge (DEC-23/KI-12). The scan's own exit code
+#     gates this job for visibility; it is not the V2 gate.
+#   - no signature: TRUST (DEC-35) is not run. No cosign signature is produced or claimed.
+#
+# Only workflow_dispatch. One build job with no AWS; one publish job with OIDC to the external
+# operator role, read from repository variables. No static AWS key, nothing scheduled, actions
+# pinned by SHA, tool images by digest, Trivy and crane by version with a checksum check.
+#
+# Provenance of every copied V1 input: pipeline/PROCEDENCIA.md.
+name: Build, scan and publish DEV (go1-26, manual dispatch)
+
+run-name: build-scan-publish DEV go1-26 window ${{ inputs.window }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      window:
+        description: Window identifier, equal to the authorized window (dev-v2-j1-...)
+        required: true
+        type: string
+      publish:
+        description: Publish by digest to DEV ECR after a clean build and scan
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Digests verified in V1 (reusable-workflows validate-apko-images.yml, 2026-09-08). Updating
+  # a tool image requires review; a digest is immutable.
+  APKO_IMAGE: cgr.dev/chainguard/apko@sha256:7fcdcd1ca1fb1e4601fac698458d1b0d6cde7d9e7f0e3cca733aee894889f2e6
+  MELANGE_IMAGE: cgr.dev/chainguard/melange@sha256:15dd85c0e35c099e4142c463d8479da769f319f01ab0f9e6ff427f79d63091f9
+  # The unit, in canonical order: runtime before dev (catalog/units.py).
+  UNIT_FRAMEWORKS: 'go1-26 go1-26-dev'
+
+jobs:
+  # ---------------------------------------------------------------------------------------------
+  # Build + scan. No AWS, no OIDC token, no secret. Produces the OCI layouts, the SBOMs and the
+  # Trivy evidence as run artifacts.
+  build-scan:
+    name: Build and scan go1-26
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      go1-26-digest: ${{ steps.digests.outputs.go1-26 }}
+      go1-26-dev-digest: ${{ steps.digests.outputs.go1-26-dev }}
+    steps:
+      - name: Check the dispatch inputs
+        timeout-minutes: 2
+        env:
+          WINDOW: ${{ inputs.window }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "only a manual dispatch runs this job"
+          [[ "$WINDOW" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]] || fail "window does not match ^[a-z0-9][a-z0-9-]{2,62}$"
+          echo "inputs accepted"
+
+      - name: Check out the authorized commit
+        timeout-minutes: 10
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU for arm64
+        timeout-minutes: 5
+        uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a # v4
+        with:
+          platforms: arm64
+
+      - name: Record the melange version
+        timeout-minutes: 5
+        working-directory: pipeline/melange
+        run: docker run --rm "$MELANGE_IMAGE" version | tee melange-version.txt
+
+      - name: Generate an ephemeral melange signing key
+        timeout-minutes: 5
+        working-directory: pipeline/melange
+        run: docker run --rm -v "$PWD":/work -w /work "$MELANGE_IMAGE" keygen melange.rsa
+
+      - name: Build the reviewed CA anchors package (amd64 + arm64)
+        timeout-minutes: 10
+        working-directory: pipeline/melange
+        run: |
+          set -eu
+          # One process per architecture: the shared workspace has a known race otherwise (V1 M14).
+          for arch in x86_64 aarch64; do
+            docker run --privileged --rm -v "$PWD":/work -w /work "$MELANGE_IMAGE" \
+              build image-base-ca-certificates.yaml --arch "$arch" --signing-key melange.rsa
+          done
+
+      - name: Install the pinned apko
+        timeout-minutes: 5
+        run: |
+          set -eu
+          docker create --name apko-extract "$APKO_IMAGE"
+          docker cp apko-extract:/usr/bin/apko ./apko
+          docker rm apko-extract
+          chmod +x ./apko
+          ./apko version
+
+      - name: Build each image to a multi-arch OCI layout
+        timeout-minutes: 15
+        working-directory: pipeline
+        run: |
+          set -eu
+          for framework in $UNIT_FRAMEWORKS; do
+            mkdir -p "${framework}.oci/sbom"
+            ../apko build --arch x86_64,aarch64 --sbom-path "${framework}.oci/sbom" \
+              --repository-append melange/packages \
+              --keyring-append melange/melange.rsa.pub \
+              "frameworks/${framework}.yaml" "localhost/image-base-${framework}" "${framework}.oci"
+            python3 -B scripts/oci_artifact.py prepare "${framework}.oci"
+          done
+
+      - name: Install the pinned Trivy
+        timeout-minutes: 10
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        env:
+          TRIVY_VERSION: v0.72.0
+        with:
+          version: v0.72.0
+
+      - name: Record the Trivy version
+        timeout-minutes: 2
+        run: trivy --version | tee pipeline/reports-version.txt
+
+      - name: Scan each image, preserve the JSON and the severity counts
+        timeout-minutes: 15
+        working-directory: pipeline
+        run: |
+          set -eu
+          overall=0
+          for framework in $UNIT_FRAMEWORKS; do
+            # The scan database is used as installed, never updated here.
+            python3 -B scripts/scan_counts.py "${framework}.oci" "reports/${framework}" || overall=1
+          done
+          # The scan's own exit code is visibility, not the V2 SCAN gate (no ScanJudge, DEC-23).
+          # A finding fails the job so a dispatcher sees it; it does not assert a policy verdict.
+          [ "$overall" = 0 ] || { echo "::error::Trivy reported findings or failed; see the evidence artifact"; exit 1; }
+
+      - name: Record each index digest
+        id: digests
+        timeout-minutes: 2
+        working-directory: pipeline
+        run: |
+          set -eu
+          for framework in $UNIT_FRAMEWORKS; do
+            digest="$(python3 -B scripts/oci_artifact.py verify "${framework}.oci")"
+            echo "${framework}=${digest}" >> "$GITHUB_OUTPUT"
+            echo "${framework} index ${digest}" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Preserve the SBOMs and the build inputs
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-and-build-inputs-${{ github.run_attempt }}
+          path: |
+            pipeline/go1-26.oci/sbom/
+            pipeline/go1-26.oci/validated-index.json
+            pipeline/go1-26-dev.oci/sbom/
+            pipeline/go1-26-dev.oci/validated-index.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Preserve the scan evidence
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scan-evidence-${{ github.run_attempt }}
+          path: |
+            pipeline/reports/
+            pipeline/reports-version.txt
+            pipeline/melange/melange-version.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Preserve the OCI layouts for the publish job
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oci-layouts-${{ github.run_attempt }}
+          path: |
+            pipeline/go1-26.oci/
+            pipeline/go1-26-dev.oci/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------------------------
+  # Publish by digest to the DEV ECR. The only job that requests an OIDC token and reaches AWS.
+  # Runs only when `publish` is true and the build-scan job succeeded.
+  publish:
+    name: Publish go1-26 by digest to DEV ECR
+    needs: build-scan
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    # One group per destination, shared by every workflow that writes to DEV (KI-30 §8.6).
+    concurrency:
+      group: factory-v2-destination-DEV
+      cancel-in-progress: false
+    env:
+      # crane pins: a version plus the release's own checksums file, checked below. Updating
+      # the version requires review.
+      CRANE_VERSION: v0.20.6
+      GO1_26_DIGEST: ${{ needs.build-scan.outputs.go1-26-digest }}
+      GO1_26_DEV_DIGEST: ${{ needs.build-scan.outputs.go1-26-dev-digest }}
+    steps:
+      - name: Check out the authorized commit
+        timeout-minutes: 10
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the OCI layouts from the build job
+        timeout-minutes: 5
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: oci-layouts-${{ github.run_attempt }}
+          path: pipeline
+
+      - name: Install the pinned crane and verify its checksum
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          base="https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}"
+          tarball="go-containerregistry_Linux_x86_64.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o "$tarball" "${base}/${tarball}"
+          curl -fsSL --retry 3 -o checksums.txt "${base}/checksums.txt"
+          # Fail closed: the release's own checksum manifest, pinned to this version, must match.
+          grep " ${tarball}\$" checksums.txt | sha256sum -c -
+          tar -xzf "$tarball" crane
+          install -m 0755 crane "$RUNNER_TEMP/crane"
+          "$RUNNER_TEMP/crane" version
+
+      - name: Configure AWS credentials by OIDC (external operator role)
+        timeout-minutes: 5
+        uses: aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1
+        with:
+          role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: gh-build-publish-r${{ github.run_id }}-a${{ github.run_attempt }}
+          # No static key, no credentials file kept: the action exports only the session into
+          # the job environment (L-20 care, #25). crane reads it through the ECR login below.
+
+      - name: Confirm the assumed identity and the ECR registry
+        timeout-minutes: 5
+        env:
+          ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          [ -n "$ACCOUNT" ] || { echo "::error::repository variable FACTORY_V2_DEV_ACCOUNT must be set"; exit 1; }
+          [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "::error::FACTORY_V2_DEV_ACCOUNT is not 12 digits"; exit 1; }
+          echo "::add-mask::$ACCOUNT"
+          identity="$(aws sts get-caller-identity --output json)"
+          observed="$(printf '%s' "$identity" | python3 -c 'import json,sys; print(json.load(sys.stdin)["Account"])')"
+          [ "$observed" = "$ACCOUNT" ] || { echo "::error::the assumed account is not FACTORY_V2_DEV_ACCOUNT"; exit 1; }
+          registry="${ACCOUNT}.dkr.ecr.us-east-1.amazonaws.com"
+          echo "::add-mask::$registry"
+          echo "REGISTRY=$registry" >> "$GITHUB_ENV"
+
+      - name: Log crane in to the DEV ECR
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # The ECR token comes from the OIDC session; no static credential touches disk.
+          aws ecr get-login-password --region us-east-1 \
+            | "$RUNNER_TEMP/crane" auth login "$REGISTRY" --username AWS --password-stdin
+
+      - name: Publish each image by digest and read it back
+        timeout-minutes: 10
+        working-directory: pipeline
+        run: |
+          set -euo pipefail
+          mkdir -p reports/publish
+          publish_one() {
+            local framework="$1" expected="$2" repo ref pushed readback
+            repo="${REGISTRY}/image-base-${framework}"
+            # Push the exact multi-arch index; crane returns the index digest it stored.
+            pushed="$("$RUNNER_TEMP/crane" push "${framework}.oci" "$repo" 2>/dev/null)"
+            # Read back by digest: pull the manifest crane now serves at that digest.
+            ref="${repo}@${expected}"
+            readback="$("$RUNNER_TEMP/crane" digest "$ref")"
+            python3 - "$framework" "$repo" "$expected" "$pushed" "$readback" > "reports/publish/${framework}.json" <<'PY'
+          import hashlib, json, sys
+          framework, repo, expected, pushed, readback = sys.argv[1:]
+          # Mask the account in the stored evidence: the repository host carries it.
+          evidence = {
+              "framework": framework,
+              "repository": "image-base-" + framework,
+              "expected_index_digest": expected,
+              "pushed_digest": pushed,
+              "read_back_digest": readback,
+              "read_back_matches": readback == expected,
+          }
+          json.dump(evidence, sys.stdout, indent=2)
+          sys.stdout.write("\n")
+          if readback != expected:
+              sys.exit(1)
+          PY
+            echo "image-base-${framework}: published and read back ${expected}" >> "$GITHUB_STEP_SUMMARY"
+          }
+          publish_one go1-26 "$GO1_26_DIGEST"
+          publish_one go1-26-dev "$GO1_26_DEV_DIGEST"
+
+      - name: Preserve the publish and read-back evidence
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: publish-evidence-${{ github.run_attempt }}
+          path: pipeline/reports/publish/
+          retention-days: 30
+          if-no-files-found: error
