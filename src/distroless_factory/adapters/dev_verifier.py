@@ -24,6 +24,7 @@ def build_dev_verifier(*, destinations: tuple[VerifierDestination, ...], index: 
                        tools: VerifierTools, pins: ToolPins, database_directory: str,
                        accepted_signer: AcceptedSigner, manifest_digests=None,
                        credentials: RegistryCredentials | None = None, local_layout=None,
+                       trust_local_layout=None, trusted_root=None,
                        timeouts: VerifierTimeouts = VerifierTimeouts()) -> ToolsArtifactVerifier:
     """A ``ToolsArtifactVerifier`` for DEV with the DEC-23 judge and the DEC-35 trust check.
 
@@ -31,16 +32,23 @@ def build_dev_verifier(*, destinations: tuple[VerifierDestination, ...], index: 
     transport (so it inherits the E5/E1 confinement the transport declares). ``manifest_digests``
     is the per-platform manifest-digest resolver the TrustCheck needs to verify the
     per-architecture SBOMs (DEC-35 point 4); without it the TrustCheck does not conclude PASSED.
-    ``local_layout`` is option B's resolver of a single-platform view of the pre-fetched OCI layout;
-    it is called once per platform (``environment, artifact, digest, platform``), because Trivy's
-    ``--input`` reads one manifest and ignores ``--platform``. With it the scan reads the view with
-    no network. ``None`` (no option B) keeps the remote scan, so this factory serves both the
+
+    Option B uses two distinct local-layout resolvers, because Trivy and cosign key their local
+    input differently: ``local_layout`` is the SCAN resolver, a single-platform view by
+    ``(environment, artifact, digest, platform)`` for ``trivy --input``; ``trust_local_layout`` is
+    the TRUST resolver, a per-subject view by ``(environment, artifact, subject_digest)`` for
+    ``cosign verify --local-image`` (the subject is the index digest for the signature, index SBOM
+    and provenance, and each manifest digest for its per-arch SBOM). ``trusted_root`` is the path
+    of the Sigstore root fetched outside the confinement; cosign reads it with ``--trusted-root``.
+    ``trust_local_layout`` and ``trusted_root`` are option B together (both or neither). ``None``
+    everywhere keeps the remote scan and the remote cosign verify, so this factory serves both the
     pending E5/E1 alternatives. Raises the constructors' own ``TypeError``/``ValueError`` on a bad
     input; adds no default policy.
     """
     if not isinstance(accepted_signer, AcceptedSigner):
         raise TypeError('accepted_signer must be an AcceptedSigner')
     trust = CosignTrustCheck(tools, accepted_signer, manifest_digests=manifest_digests,
+                             local_layout=trust_local_layout, trusted_root=trusted_root,
                              verify_timeout_seconds=timeouts.scan_seconds)
     judge = DecScanJudge()
     return ToolsArtifactVerifier(destinations, index=index, tools=tools, pins=pins,

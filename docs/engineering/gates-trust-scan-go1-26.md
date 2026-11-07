@@ -115,13 +115,21 @@ referrers para o cosign v3.1.3; o executor confirma no primeiro run real. Se nã
 cairia na tag de referrers, que o repositório imutável recusa — isso é uma parada a reportar, não
 uma tag silenciosa.`
 
-**O que fica público no Rekor (para o Owner):** as entradas no Rekor público são permanentes.
-Cada `sign` grava uma entrada cujo certificado expõe o repositório e o workflow (aceito pelo
-Owner ao escolher Sigstore público). Cada `attest` grava a attestation no Rekor como uma entrada
-DSSE: **o conteúdo do predicate fica público** — para o SPDX, o SBOM da imagem; para a
-provenance, o corpo v0.2 (commit, runs, workflow). Por isso a `build_provenance.py` valida cada
-campo e não leva caminho local nem credencial, e o SBOM é o do build (sem segredo). O Owner deve
-saber que SBOM e provenance ficam legíveis no Rekor público.
+**O que fica público no Rekor (para o Owner):** as entradas no Rekor público são permanentes. Cada
+`sign` e cada `attest` gravam uma entrada cujo **certificado do Fulcio** fica público e expõe o
+repositório, o workflow, o ref, o commit, o run e a visibilidade do repositório; ficam também as
+**assinaturas** e os **hashes**. O **conteúdo do predicate não é gravado**: para uma entrada
+`dsse` do Rekor, o README do tipo diz que só o hash do payload (o conteúdo coberto pela assinatura
+dentro do envelope), o hash do envelope DSSE inteiro (incluindo as assinaturas), as assinaturas e
+os materiais de verificação (chaves ou certificados) são armazenados, e que mesmo com
+armazenamento de attestation o envelope DSSE inteiro **não** é guardado. O sigstore-go v1.2.2 — que
+o cosign v3.1.3 usa (`pkg/sign/transparency.go`) — grava o envelope como entrada `dsse` no Rekor v1
+e como `hashedrekord` sobre o PAE no Rekor v2; em nenhum dos dois o SBOM ou o corpo da provenance
+ficam legíveis. O que **é** indexado são os digests dos subjects, então dá para pesquisar a entrada
+por eles. Por isso a `build_provenance.py` valida cada campo e não leva caminho local nem
+credencial, e o SBOM é o do build (sem segredo). O que o Owner deve saber é que o certificado
+(repositório, workflow, ref, commit, run e visibilidade), as assinaturas, os hashes e os digests
+dos subjects ficam públicos — não o conteúdo do SBOM nem o da provenance.
 
 ## Fábrica do verificador DEV — `build_dev_verifier`
 
@@ -166,9 +174,23 @@ cosign v3.1.3 lê offline foi confirmado no código-fonte da tag, não presumido
 - `composition.py` liga a opção B **só quando os layouts pré-buscados existem** em
   `/opt/factory-v2/layouts/<artifact>/<digest>` no runner: aí monta o
   `NoNetworkNamespaceConfinement` (provado por `preflight`, que roda `ip route show` no namespace
-  `--net` e exige tabela de rotas vazia) e um resolvedor `local_layout` por candidato. Sem o
-  diretório — toda alternativa que não a B — não há confinamento nem layout, e o verificador fica
-  `Indeterminate` (fail-closed), como antes. A ligação, portanto, pressupõe a B sem forçá-la.
+  `--net` e exige tabela de rotas vazia) e **dois** resolvedores, porque Trivy e cosign indexam o
+  insumo local de formas diferentes: o do SCAN dá uma view de uma plataforma por `(artifact,
+  digest, plataforma)` para `trivy --input`; o do TRUST dá uma view por subject por `(artifact,
+  subject_digest)` para `cosign verify --local-image`, com o trusted root em
+  `/opt/factory-v2/trusted_root.json` lido por `--trusted-root`. O subject é o digest do índice
+  (assinatura, SBOM do índice, provenance) e o digest de cada manifesto por arquitetura (o SBOM
+  dele); como o cosign resolve o alvo de um layout local pela annotation
+  `kind=dev.cosignproject.cosign/image`, cada subject recebe sua própria view com essa annotation
+  e as bundles de referrer daquele subject. Sem o diretório — toda alternativa que não a B — não há
+  confinamento nem layout, o `cosign verify` volta à referência remota e ao TUF público, e o
+  verificador fica `Indeterminate` (fail-closed). A ligação, portanto, pressupõe a B sem forçá-la.
+- **Correção do commit 1 de v2-171:** antes, o `CosignTrustCheck` rodava `cosign verify
+  <referência-remota>` **sem** `--local-image` e **sem** `--trusted-root`; sob a opção B (sem rede,
+  sem credencial) o cosign não alcançava o registry nem tinha trusted root, então o TRUST nunca
+  concluía. Só o scan (Trivy) lia o layout local. Agora o `CosignTrustCheck` recebe o resolvedor de
+  view por subject e o caminho do trusted root e roda `--local-image <view> --trusted-root <root>`
+  por subject (ou a referência remota quando não há opção B).
 - `promote-dev.yml` ganha passos **gated** por `vars.FACTORY_V2_DEV_OPTION_B == 'true'`: instalar
   cosign e Trivy pinados em `/opt/factory-v2/bin` (ambos conferidos contra o SHA-256 literal),
   baixar o banco do Trivy e o trusted root do Sigstore **fora** do confinamento com origem e hash

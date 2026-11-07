@@ -90,19 +90,28 @@ class CosignTrustCheck:
     """
 
     def __init__(self, runner, accepted: AcceptedSigner, *, manifest_digests=None,
-                 verify_timeout_seconds: int = 300):
+                 local_layout=None, trusted_root=None, verify_timeout_seconds: int = 300):
         if not hasattr(runner, 'run'):
             raise TypeError('runner must expose run(ToolCall) -> ToolCompletion')
         if not isinstance(accepted, AcceptedSigner):
             raise TypeError('accepted must be an AcceptedSigner')
         if manifest_digests is not None and not callable(manifest_digests):
             raise TypeError('manifest_digests must be a callable resolver or None')
+        if local_layout is not None and not callable(local_layout):
+            raise TypeError('local_layout must be a callable resolver or None')
+        if trusted_root is not None and (not isinstance(trusted_root, str) or not trusted_root.startswith('/')
+                                         or '\x00' in trusted_root):
+            raise ValueError('trusted_root must be an absolute path or None')
+        if (local_layout is None) != (trusted_root is None):
+            raise ValueError('local_layout and trusted_root are option B together: set both or neither')
         if not isinstance(verify_timeout_seconds, int) or isinstance(verify_timeout_seconds, bool) \
                 or not 1 <= verify_timeout_seconds <= 3600:
             raise ValueError('verify_timeout_seconds must be 1 to 3600')
         self._runner = runner
         self._accepted = accepted
         self._manifest_resolver = manifest_digests
+        self._local_layout = local_layout
+        self._trusted_root = trusted_root
         self._timeout = verify_timeout_seconds
 
     def check(self, environment: Environment, producer: ProducerIdentity,
@@ -113,12 +122,13 @@ class CosignTrustCheck:
             return Conclusion(False, 'the reference does not carry the candidate digest')
         repository = reference[:-(len(image.digest) + 1)]   # strip '@<digest>'
         # 1. the signature, keyless, by the accepted identity and issuer, on the exact index digest.
-        signature = self._verify(('verify',), reference)
+        signature = self._verify(('verify',), environment, image.artifact, image.digest, reference)
         if signature is not True:
             return Conclusion(False, f'the Cosign signature did not verify for the accepted identity ({signature})')
         # 2. the index SBOM and the SLSA provenance, each on the index digest.
         for predicate in (SPDX_PREDICATE, PROVENANCE_PREDICATE):
-            got = self._verify(('verify-attestation', '--type', predicate), reference)
+            got = self._verify(('verify-attestation', '--type', predicate), environment, image.artifact,
+                               image.digest, reference)
             if got is not True:
                 return Conclusion(False, f'the {predicate} attestation did not verify on the index ({got})')
         # 3. the per-architecture SBOMs, each on its platform manifest digest (point 4). The signing
@@ -130,8 +140,8 @@ class CosignTrustCheck:
         if isinstance(digests, str):
             return Conclusion(False, digests)
         for platform, manifest_digest in digests:
-            got = self._verify(('verify-attestation', '--type', SPDX_PREDICATE),
-                               f'{repository}@{manifest_digest}')
+            got = self._verify(('verify-attestation', '--type', SPDX_PREDICATE), environment, image.artifact,
+                               manifest_digest, f'{repository}@{manifest_digest}')
             if got is not True:
                 return Conclusion(False, f'the {platform} SBOM attestation did not verify ({got})')
         return Conclusion(True, 'Cosign signature, index SBOM, per-architecture SBOMs and provenance '
@@ -166,10 +176,43 @@ class CosignTrustCheck:
             pairs.append((platform, manifest_digest))
         return tuple(pairs)
 
-    def _verify(self, subcommand, reference):
+    def _verify(self, subcommand, environment, artifact, subject_digest, remote_reference):
+        """Run cosign for one subject digest: offline over its local view (option B), else remote.
+
+        Under option B the process has no network and no credential, so cosign cannot read the
+        registry: the ``local_layout`` resolver gives a per-subject OCI layout whose
+        ``kind=dev.cosignproject.cosign/image`` target is ``subject_digest`` and whose
+        ``blobs/sha256`` carry that subject's referrer bundles, and the run uses ``--local-image``
+        with the ``--trusted-root`` fetched outside the confinement (cosign v3.1.3
+        ``VerifyLocalImageAttestations`` / ``VerifyLocalImageSignatures`` over the new bundle
+        format, the v3 default). Without a resolver the run keeps the remote reference and the
+        public TUF trust, so this check serves both E5/E1 alternatives. A resolver that does not
+        return a view for the subject fails closed (never PASSED)."""
         identity = self._accepted.certificate_identity
-        return self._run((*subcommand, '--certificate-identity', identity,
-                          '--certificate-oidc-issuer', GITHUB_OIDC_ISSUER, reference))
+        common = ('--certificate-identity', identity, '--certificate-oidc-issuer', GITHUB_OIDC_ISSUER)
+        if self._local_layout is None:
+            return self._run((*subcommand, *common, remote_reference))
+        view, reason = self._subject_view(environment, artifact, subject_digest)
+        if view is None:
+            return reason   # fail closed: no view for this subject
+        return self._run((*subcommand, *common, '--trusted-root', self._trusted_root,
+                          '--local-image', view))
+
+    def _subject_view(self, environment, artifact, subject_digest):
+        """``(path, None)`` for the pre-fetched view whose target is ``subject_digest``, else ``(None, reason)``.
+
+        The resolver is injected and called once per subject. Its result is accepted only as a
+        non-empty absolute path without ``:`` (cosign reads the layout from a directory path; a
+        ``:`` in it would be read as a tag or digest separator). A reason string and a valid path
+        are both ``str``, so the two are returned in distinct tuple positions. None from the
+        resolver means the subject was not pre-fetched, which fails the check closed."""
+        try:
+            resolved = self._local_layout(environment, artifact, subject_digest)
+        except BaseException as error:  # injected; its text is not reproduced
+            return None, f'the local-layout resolver failed ({type(error).__name__})'
+        if type(resolved) is not str or not resolved.startswith('/') or '\x00' in resolved or ':' in resolved:
+            return None, 'the local-layout resolver did not return an absolute path without ":"'
+        return resolved, None
 
     def _run(self, arguments):
         """Run cosign with these arguments; True on exit 0, else a short reason (this module's text)."""

@@ -1141,85 +1141,136 @@ class OptionBWiringTests(unittest.TestCase):
     _MANIFEST_MT = 'application/vnd.oci.image.manifest.v1+json'
 
     def _prefetched_layout(self, root, artifact, digest_hex, arches=('amd64', 'arm64')):
-        """A synthetic multi-arch layout in the shape prefetch_candidate.py writes."""
+        """A synthetic multi-arch layout in the shape prefetch_candidate.py writes.
+
+        Returns (layout path, {arch: manifest_digest}); each per-arch manifest carries its arch so
+        the two have distinct digests (the trust resolver finds a subject by its manifest digest).
+        """
         layout = Path(root) / artifact / f'sha256:{digest_hex}'
         blobs = layout / 'blobs' / 'sha256'
         blobs.mkdir(parents=True)
-        manifests = []
+        manifests, manifest_digests = [], {}
         for arch in arches:
             man = json.dumps({'schemaVersion': 2, 'mediaType': self._MANIFEST_MT,
-                              'config': {'digest': 'sha256:' + 'c' * 64}, 'layers': []}, sort_keys=True).encode()
+                              'config': {'digest': 'sha256:' + 'c' * 64}, 'layers': [], 'architecture': arch},
+                             sort_keys=True).encode()
             man_hex = hashlib.sha256(man).hexdigest()
             (blobs / man_hex).write_bytes(man)
             manifests.append({'mediaType': self._MANIFEST_MT, 'digest': f'sha256:{man_hex}',
                               'platform': {'os': 'linux', 'architecture': arch}})
+            manifest_digests[arch] = f'sha256:{man_hex}'
         index = json.dumps({'schemaVersion': 2, 'mediaType': self._INDEX_MT, 'manifests': manifests}).encode()
         (blobs / digest_hex).write_bytes(index)
         (layout / 'index.json').write_text(json.dumps({'schemaVersion': 2, 'mediaType': self._INDEX_MT,
             'manifests': [{'mediaType': self._INDEX_MT, 'digest': f'sha256:{digest_hex}',
                            'annotations': {'kind': 'dev.cosignproject.cosign/image'}}]}))
-        return layout
+        return layout, manifest_digests
 
-    def test_without_the_layout_directory_there_is_no_confinement_and_no_resolver(self):
-        # Every alternative other than option B: the remote scan and fail-closed behaviour are unchanged.
+    def test_without_the_layout_directory_nothing_is_wired(self):
+        # Every alternative other than option B: remote scan, remote cosign verify, fail-closed.
         with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', '/nonexistent/factory-v2/layouts'):
-            confinement, resolver = composition._option_b_confinement_and_layout()
-        self.assertIsNone(confinement)
-        self.assertIsNone(resolver)
+            confinement, scan, trust, root = composition._option_b_confinement_and_layout()
+        self.assertEqual((confinement, scan, trust, root), (None, None, None, None))
 
-    def test_the_resolver_returns_a_colon_free_single_platform_view(self):
+    def test_the_scan_resolver_returns_a_colon_free_single_platform_view(self):
         hexd = 'a' * 64
         with tempfile.TemporaryDirectory() as root:
             self._prefetched_layout(root, 'image-base-go1-26', hexd)
             with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', root):
-                confinement, resolver = composition._option_b_confinement_and_layout()
+                confinement, scan, trust, trusted_root = composition._option_b_confinement_and_layout()
                 self.assertIsNotNone(confinement)
                 self.assertTrue(hasattr(confinement, 'wrap') and hasattr(confinement, 'proven'))
-                view = resolver(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/amd64')
+                self.assertEqual(trusted_root, composition.VERIFIER_TRUSTED_ROOT)
+                view = scan(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/amd64')
                 self.assertIsNotNone(view)
                 self.assertNotIn(':', view)   # Trivy cuts an --input path at the first ':'
-                # The view holds exactly one manifest, of the requested arch, and symlinks the blobs.
                 index = json.loads((Path(view) / 'index.json').read_text())
                 self.assertEqual(len(index['manifests']), 1)
                 self.assertEqual(index['manifests'][0]['platform']['architecture'], 'amd64')
                 self.assertTrue((Path(view) / 'oci-layout').exists())
                 self.assertTrue(os.path.islink(str(Path(view) / 'blobs')))
 
-    def test_each_platform_gets_its_own_view(self):
+    def test_each_platform_gets_its_own_scan_view(self):
         hexd = 'b' * 64
         with tempfile.TemporaryDirectory() as root:
             self._prefetched_layout(root, 'image-base-go1-26', hexd)
             with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', root):
-                _, resolver = composition._option_b_confinement_and_layout()
-                amd = resolver(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/amd64')
-                arm = resolver(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/arm64')
+                _, scan, _, _ = composition._option_b_confinement_and_layout()
+                amd = scan(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/amd64')
+                arm = scan(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/arm64')
                 self.assertNotEqual(amd, arm)
                 self.assertEqual(json.loads((Path(amd) / 'index.json').read_text())
                                  ['manifests'][0]['platform']['architecture'], 'amd64')
                 self.assertEqual(json.loads((Path(arm) / 'index.json').read_text())
                                  ['manifests'][0]['platform']['architecture'], 'arm64')
 
+    def test_the_trust_resolver_targets_the_index_and_each_manifest_subject(self):
+        hexd = 'a' * 64
+        with tempfile.TemporaryDirectory() as root:
+            _, manifest_digests = self._prefetched_layout(root, 'image-base-go1-26', hexd)
+            with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', root):
+                _, _, trust, _ = composition._option_b_confinement_and_layout()
+                kind = 'dev.cosignproject.cosign/image'
+                # The index digest resolves to a view whose cosign target IS the index digest.
+                index_view = trust(None, 'image-base-go1-26', f'sha256:{hexd}')
+                self.assertIsNotNone(index_view)
+                self.assertNotIn(':', index_view)
+                entry = json.loads((Path(index_view) / 'index.json').read_text())['manifests'][0]
+                self.assertEqual(entry['digest'], f'sha256:{hexd}')
+                self.assertEqual(entry['annotations']['kind'], kind)
+                self.assertTrue(os.path.islink(str(Path(index_view) / 'blobs')))
+                # Each per-arch manifest digest resolves to its own view, targeting that manifest.
+                views = set()
+                for arch, manifest_digest in manifest_digests.items():
+                    view = trust(None, 'image-base-go1-26', manifest_digest)
+                    self.assertIsNotNone(view, arch)
+                    views.add(view)
+                    entry = json.loads((Path(view) / 'index.json').read_text())['manifests'][0]
+                    self.assertEqual(entry['digest'], manifest_digest)
+                    self.assertEqual(entry['annotations']['kind'], kind)
+                self.assertEqual(len(views), len(manifest_digests))   # distinct view per subject
+
+    def test_the_trust_resolver_fails_closed_for_an_unknown_subject(self):
+        hexd = 'c' * 64
+        with tempfile.TemporaryDirectory() as root:
+            self._prefetched_layout(root, 'image-base-go1-26', hexd)
+            with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', root):
+                _, _, trust, _ = composition._option_b_confinement_and_layout()
+                self.assertIsNone(trust(None, 'image-base-go1-26', 'sha256:' + 'f' * 64))
+                self.assertIsNone(trust(None, 'image-base-missing', f'sha256:{hexd}'))
+
     def test_a_missing_candidate_or_platform_resolves_to_none(self):
         hexd = 'c' * 64
         with tempfile.TemporaryDirectory() as root:
             self._prefetched_layout(root, 'image-base-go1-26', hexd, arches=('amd64',))
             with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', root):
-                _, resolver = composition._option_b_confinement_and_layout()
+                _, scan, _, _ = composition._option_b_confinement_and_layout()
                 # Not pre-fetched: None (fail-closed).
-                self.assertIsNone(resolver(None, 'image-base-go1-26', 'sha256:' + 'f' * 64, 'linux/amd64'))
+                self.assertIsNone(scan(None, 'image-base-go1-26', 'sha256:' + 'f' * 64, 'linux/amd64'))
                 # Pre-fetched but the platform is absent from the index: None.
-                self.assertIsNone(resolver(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/arm64'))
+                self.assertIsNone(scan(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/arm64'))
 
     def test_platform_view_refuses_a_symlinked_metadata_file(self):
         hexd = 'd' * 64
         with tempfile.TemporaryDirectory() as root:
-            layout = self._prefetched_layout(root, 'image-base-go1-26', hexd)
+            layout, _ = self._prefetched_layout(root, 'image-base-go1-26', hexd)
             # Replace index.json with a symlink: the view builder must refuse it (returns None).
             target = layout / 'real-index.json'
             (layout / 'index.json').rename(target)
             (layout / 'index.json').symlink_to(target)
             dest = Path(root) / 'view'
             self.assertIsNone(composition._platform_view(str(layout), 'linux/amd64', str(dest)))
+
+    def test_subject_view_refuses_a_symlinked_subject_blob(self):
+        hexd = 'e' * 64
+        with tempfile.TemporaryDirectory() as root:
+            layout, _ = self._prefetched_layout(root, 'image-base-go1-26', hexd)
+            # Symlink the index subject blob: the subject-view builder must refuse it.
+            blob = layout / 'blobs' / 'sha256' / hexd
+            real = layout / 'blobs' / 'sha256' / 'real-index-blob'
+            blob.rename(real)
+            blob.symlink_to(real)
+            self.assertIsNone(composition._subject_view(str(layout), f'sha256:{hexd}', str(Path(root) / 'v')))
 
 
 if __name__ == '__main__':
