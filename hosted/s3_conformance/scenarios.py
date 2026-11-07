@@ -421,15 +421,76 @@ def h10(ctx):
 
 
 def h11(ctx):
+    """Outside runs/<window>/: what the role may and may not do (owner's decision 2026-11-07).
+
+    TS-1 (CL-10 §4.8) grants s3:ListBucket/s3:ListBucketVersions on the whole bucket and no
+    s3:GetObject/PutObject/DeleteObject outside runs/*. By the documented S3 semantics
+    (GetObject and HeadObject: 404 with s3:ListBucket, 403 without, to avoid disclosing existence),
+    the run keeps two results apart, and never reads the first as the second:
+
+    - observed absence of the object: a read of an ABSENT key answers 404 (adapter None). Mechanism:
+      s3:ListBucket lets S3 say the key is absent. It does NOT prove that a read outside runs/ is
+      denied; a present key would be needed for that.
+    - demonstrated denial of access: a 403 (adapter AccessDenied). For a READ this needs a key that
+      exists outside runs/, which TS-1 cannot create and this run must not create; so the read-denial
+      guarantee is declared not demonstrated unless the read itself met a present key with a 403. For
+      a WRITE the policy denies it with 403 and stores nothing, so the write-denial counterproof needs
+      no preexisting object.
+
+    A 403 is never fabricated, ListBucket is never removed and no policy is weakened: the run only
+    records what S3 answered to the real role.
+    """
     outside = ctx.transport('outside')
     key = state_key('go1-26')
+
+    # 1. Read outside runs/ of a key this run never wrote: record the status and the code observed.
     read = ctx.call('adapter:outside', 'S3UnitStates.read', 'versioned', key,
                     lambda: S3UnitStates(outside).read(DEV, 'go1-26'), outside_prefix=True)
     cause = read.error.__cause__ if read.error is not None else None
-    ctx.check("the driver read outside runs/ is StorageError(403, 'AccessDenied')",
-              isinstance(cause, StorageError) and cause.status == 403 and cause.code == 'AccessDenied',
-              read.describe())
-    ctx.check('the adapter gives AccessDenied, never None', raised(read, AccessDenied), read.describe())
+    read_status = cause.status if isinstance(cause, StorageError) else read.status
+    read_code = cause.code if isinstance(cause, StorageError) else None
+    ctx.fact('read_status', read_status)
+    ctx.fact('read_code', ctx.mask(read_code) if read_code else None)
+    observed_absence = read.error is None and read.value is None and read_status == 404
+    demonstrated_denial = (isinstance(cause, StorageError) and cause.status == 403
+                           and cause.code == 'AccessDenied' and raised(read, AccessDenied))
+    # The read must land in exactly one of the two contracted outcomes, never a third.
+    ctx.check('the read outside runs/ is observed absence (404 -> adapter None) or demonstrated denial '
+              '(403 -> AccessDenied), and never a third outcome', observed_absence != demonstrated_denial
+              and (observed_absence or demonstrated_denial), read.describe())
+    if observed_absence:
+        ctx.fact('read_result', 'absence_observed')
+        ctx.observed('404 outside runs/: absence of the object observed, not a proof of read denial '
+                     '(s3:ListBucket on the whole bucket, CL-10 §4.8)')
+    elif demonstrated_denial:
+        ctx.fact('read_result', 'denial_demonstrated')
+
+    # 2. The read-denial guarantee. A 403 proof of read denial needs a key that exists outside runs/;
+    #    TS-1 does not grant creating it and this run does not create it, so unless the read above was
+    #    itself a 403 on a present key, the guarantee stays not demonstrated, with the reason.
+    if demonstrated_denial:
+        ctx.fact('read_denial', 'demonstrated')
+    else:
+        ctx.fact('read_denial', 'not_demonstrated')
+        ctx.fact('read_denial_reason', 'needs a preexisting object outside runs/; TS-1 does not grant '
+                 'it and this run does not create it (owner 2026-11-07)')
+        ctx.observed('read denial outside runs/ not demonstrated: it needs a preexisting object there')
+
+    # 3. Write-denial counterproof. A conditional write outside runs/ is refused by the policy (no
+    #    s3:PutObject there) and stores nothing. A success would mean the policy allows a write
+    #    outside runs/: a finding, so the scenario fails.
+    write = ctx.call('driver:outside', 'put_if_absent', 'versioned', key,
+                     lambda: outside.put_if_absent(key, b'{}'), outside_prefix=True)
+    w_status = write.error.status if isinstance(write.error, StorageError) else write.status
+    ctx.fact('write_status', w_status)
+    write_denied = isinstance(write.error, StorageError) and write.error.status == 403 \
+        and write.error.code == 'AccessDenied'
+    ctx.check('a write outside runs/ is denied by the policy (403 AccessDenied) and stores nothing; a '
+              'success would be a finding', write_denied, write.describe())
+    if write_denied:
+        ctx.fact('write_denial', 'demonstrated')
+
+    # 4. Record the listing outside runs/: s3:ListBucketVersions is bucket-wide, so it answers 200.
     listing = ctx.call('driver:outside', 'list_versions', 'versioned', 'v2/',
                        lambda: outside.list_versions('v2/', None, None), outside_prefix=True)
     if listing.error is None:
@@ -573,11 +634,14 @@ SCENARIOS = (
              ('unversioned', 'unversioned_paged'),
              ('driver:unversioned PutObject', 'driver:unversioned GetObject', 'driver:unversioned ListObjectVersions',
               'driver:unversioned_paged ListObjectVersions'), h10),
-    Scenario('H-11', 'missing permission: a driver with base_prefix empty, outside runs/', ('GET-04', 'KI-03 #3'),
-             "StorageError(403, 'AccessDenied'); AccessDenied, never None; list_versions outside runs/ recorded",
+    Scenario('H-11', 'outside runs/ with the real role: absence observed on a read, write denial '
+             'demonstrated, read denial declared not demonstrated', ('GET-04', 'KI-03 #3'),
+             'a read of an absent key outside runs/ is observed absence (404 -> None), never read '
+             'denial; a write outside runs/ is denied (403 AccessDenied) and stores nothing; read '
+             'denial not demonstrated without a preexisting object; list_versions outside runs/ recorded',
              (_key('versioned', state_key('go1-26'), outside=True), _key('versioned', 'v2/', True, outside=True)),
              ('outside',),
-             ('driver:outside GetObject', 'driver:outside ListObjectVersions'), h11),
+             ('driver:outside GetObject', 'driver:outside PutObject', 'driver:outside ListObjectVersions'), h11),
     Scenario('H-12', 'absent key with the exact role: a state never written under runs/<window>/',
              ('GET-04', 'S3-03', 'S3-04'), 'None (404 NoSuchKey with s3:ListBucket); a 403 is FAIL',
              (_key('versioned', state_key('java21-dev')),), ('versioned',),

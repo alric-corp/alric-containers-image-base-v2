@@ -199,9 +199,23 @@ class Simulator:
         if headers.get('x-amz-expected-bucket-owner') != bucket.owner:
             return _s3_error(403, 'AccessDenied', 'Access Denied')
         key = entry['key']
-        if operation in ('GetObject', 'PutObject', 'DeleteObject') and not key.startswith('runs/'):
-            return _s3_error(403, 'AccessDenied', f'User: arn:aws:sts::{ACCOUNT}:assumed-role/{ROLE}/{SESSION} '
-                             f'is not authorized to perform this action on {bucket.name}/{key}')
+        # Outside runs/<window>/, TS-1 (CL-10 §4.8) grants s3:ListBucket on the whole bucket but no
+        # s3:GetObject/PutObject/DeleteObject there. So the real S3 answer is not a blanket 403:
+        #  - a write (PutObject/DeleteObject) is denied with 403 and stores nothing;
+        #  - a read (GetObject) of an ABSENT key is 404 NoSuchKey, because s3:ListBucket lets S3
+        #    disclose that the object does not exist; of a PRESENT key it is 403 (the object exists,
+        #    the caller cannot read it). This is the documented GetObject/HeadObject behaviour
+        #    (404 with s3:ListBucket, 403 without), and the premise the J1 run corrected (H-11).
+        if not key.startswith('runs/'):
+            if operation in ('PutObject', 'DeleteObject'):
+                return _s3_error(403, 'AccessDenied', f'User: arn:aws:sts::{ACCOUNT}:assumed-role/{ROLE}/'
+                                 f'{SESSION} is not authorized to perform this action on {bucket.name}/{key}')
+            if operation == 'GetObject':
+                history = bucket.objects.get(key, [])
+                if not history or history[-1]['marker']:
+                    return _s3_error(404, 'NoSuchKey', 'The specified key does not exist.')
+                return _s3_error(403, 'AccessDenied', f'User: arn:aws:sts::{ACCOUNT}:assumed-role/{ROLE}/'
+                                 f'{SESSION} is not authorized to perform this action on {bucket.name}/{key}')
         handler = getattr(self, f'_{operation}', None)
         if handler is None:
             raise AssertionError(f'unexpected S3 operation {operation}')
@@ -741,8 +755,11 @@ class RunTests(RunnerCase):
     def test_every_scenario_against_the_documented_answers(self):
         report = self.run_ok()
         results = {item['id']: item['result'] for item in report['scenarios']}
-        self.assertEqual(results, dict({item: sc.PASS for item in sc.REQUIRED}, **{'H-17': sc.NAO_EXECUTADO}),
-                         json.dumps([item for item in report['scenarios'] if item['result'] != 'PASS'], indent=1))
+        # H-11 records what it observed (absence vs denial) rather than a binary pass: OBSERVADO.
+        expected = dict({item: sc.PASS for item in sc.REQUIRED}, **{'H-11': sc.OBSERVADO, 'H-17': sc.NAO_EXECUTADO})
+        self.assertEqual(results, expected,
+                         json.dumps([item for item in report['scenarios']
+                                     if item['result'] != expected[item['id']]], indent=1))
         self.assertEqual(report['preflight']['result'], 'GO')
         self.assertEqual(report['cleanup']['result'], 'PASS')
         self.assertEqual({item['id']: item['classification'] for item in report['hypotheses']}['KI-03 #1'],
@@ -767,7 +784,11 @@ class RunTests(RunnerCase):
                 elif listing:
                     self.assertTrue(prefix.startswith(PREFIX) or prefix == 'v2/', prefix)
                 elif outside:
-                    self.assertEqual((item['operation'], item['key']), ('GetObject', 'v2/DEV/state/go1-26.json'))
+                    # H-11 outside runs/: a read of the absent key (observed absence) and a write of
+                    # the same key (denied by the policy, the write-denial counterproof).
+                    self.assertIn((item['operation'], item['key']),
+                                  (('GetObject', 'v2/DEV/state/go1-26.json'),
+                                   ('PutObject', 'v2/DEV/state/go1-26.json')))
                 if item['region'] == 'us-east-2':
                     self.assertEqual((item['operation'], item['key']),
                                      ('GetObject', PREFIX + 'v2/DEV/state/nodejs22.json'))
@@ -1016,6 +1037,96 @@ class JudgementTests(RunnerCase):
                                 True))
         with mock.patch.object(runner.Masker, 'residue', lambda self, text: ['a 12-digit number']):
             self.assertEqual(self.main(), runner.EXIT_CLEANUP)
+
+
+class H11Tests(RunnerCase):
+    """J2 (owner 2026-11-07): outside runs/, absence of the object is kept apart from access denial.
+
+    The real role has s3:ListBucket on the whole bucket (TS-1, CL-10 §4.8), so a read of an absent
+    key outside runs/ answers 404 (absence observed), never a 403 that would prove read denial. A
+    write outside runs/ is denied (403) and stores nothing (the write-denial counterproof). The
+    read-denial guarantee stays not demonstrated unless a preexisting object outside runs/ is read.
+    """
+
+    OUTSIDE = 'v2/DEV/state/go1-26.json'
+
+    def results(self, code=runner.EXIT_PASS):
+        self.assertEqual(self.main(), code, self.stdout + self.stderr)
+        report = self.report()
+        return {item['id']: item for item in report['scenarios']}
+
+    def test_a_404_with_list_bucket_is_recorded_as_observed_absence_not_denial(self):
+        results = self.results()
+        h11 = results['H-11']
+        self.assertEqual(h11['result'], sc.OBSERVADO)
+        self.assertEqual(h11['facts']['read_status'], 404)
+        self.assertEqual(h11['facts']['read_result'], 'absence_observed')
+        self.assertEqual(h11['facts']['read_denial'], 'not_demonstrated')
+        self.assertIn('read_denial_reason', h11['facts'])
+        self.assertTrue(any('absence of the object observed' in note for note in h11['notes']))
+        # The adapter read gave None (absence), not AccessDenied.
+        read = next(step for step in h11['steps'] if step['call'] == 'S3UnitStates.read')
+        self.assertEqual(read['adapter_result'], 'None')
+        self.assertEqual(read['status'], 404)
+
+    def test_a_write_outside_runs_is_denied_and_stores_nothing(self):
+        results = self.results()
+        h11 = results['H-11']
+        self.assertEqual(h11['facts']['write_status'], 403)
+        self.assertEqual(h11['facts']['write_denial'], 'demonstrated')
+        put = next(step for step in h11['steps'] if step['call'] == 'put_if_absent')
+        self.assertEqual(put['status'], 403)
+        self.assertEqual(put['code'], 'AccessDenied')
+        # Nothing was created outside runs/: the write stored no object.
+        self.assertNotIn(self.OUTSIDE, self.sim.buckets[runner.VERSIONED_BUCKET].objects)
+
+    def test_a_403_on_a_present_object_outside_runs_is_demonstrated_denial(self):
+        # A preexisting object outside runs/ makes the read a 403 (object exists, no read permission),
+        # which the scenario records as read denial demonstrated. This run never creates such an object.
+        self.sim.buckets[runner.VERSIONED_BUCKET].append(
+            self.OUTSIDE, {'id': 'foreign', 'body': b'{}', 'marker': False, 'checksum': None})
+        results = self.results()
+        h11 = results['H-11']
+        # A demonstrated denial is a clean positive result, so the scenario is PASS, not OBSERVADO.
+        self.assertEqual(h11['result'], sc.PASS)
+        self.assertEqual(h11['facts']['read_status'], 403)
+        self.assertEqual(h11['facts']['read_code'], 'AccessDenied')
+        self.assertEqual(h11['facts']['read_result'], 'denial_demonstrated')
+        self.assertEqual(h11['facts']['read_denial'], 'demonstrated')
+        read = next(step for step in h11['steps'] if step['call'] == 'S3UnitStates.read')
+        self.assertEqual(read['adapter_result'], 'AccessDenied')
+
+    def test_a_third_outcome_on_the_read_is_a_failure(self):
+        # Neither 404 (absence) nor 403 AccessDenied (denial): a 500 is a third outcome, so H-11 fails.
+        self.sim.faults.append((lambda item: item.get('key') == self.OUTSIDE
+                                and item['operation'] == 'GetObject', lambda: _s3_error(500, 'InternalError'), False))
+        results = self.results(runner.EXIT_INCONCLUSIVE)
+        # A 5xx stops the step as INCONCLUSIVO before the checks (the contract stops on an unusable answer).
+        self.assertEqual(results['H-11']['result'], sc.INCONCLUSIVO)
+
+    def test_a_write_allowed_outside_runs_would_be_a_finding(self):
+        # If the policy ever allowed a write outside runs/, the counterproof check fails (a finding) and
+        # the accepted write becomes a creation the cleanup cannot clear, so exit 4 takes precedence.
+        self.sim.faults.append((lambda item: item.get('key') == self.OUTSIDE
+                                and item['operation'] == 'PutObject',
+                                lambda: _response(200, b'', {'x-amz-version-id': 'allowed'}), False))
+        results = self.results(runner.EXIT_CLEANUP)
+        h11 = results['H-11']
+        self.assertEqual(h11['result'], sc.FAIL)
+        self.assertIn('a write outside runs/ is denied by the policy (403 AccessDenied) and stores nothing; '
+                      'a success would be a finding',
+                      [item['check'] for item in h11['checks'] if not item['ok']])
+
+    def test_h12_inside_runs_is_unchanged_and_stays_pass(self):
+        # The H-12 guarantee (an absent key under runs/ reads as None, 404 NoSuchKey) is untouched.
+        results = self.results()
+        self.assertEqual(results['H-12']['result'], sc.PASS)
+        self.assertEqual(results['H-12']['steps'][0]['adapter_result'], 'None')
+        self.assertEqual(results['H-12']['steps'][0]['status'], 404)
+        # The KI-03 #3 hypothesis (404 only with ListBucket, 403 is never absence) is confirmed by H-11+H-12.
+        report = self.report()
+        hypotheses = {item['id']: item['classification'] for item in report['hypotheses']}
+        self.assertEqual(hypotheses['KI-03 #3'], sc.CONFIRMADA)
 
 
 class ObserverTests(RunnerCase):
@@ -1373,7 +1484,8 @@ class CreationRecordTests(CorrectionCase):
         self.assertEqual(versioned['remaining'], 1)
         self.assertIn(foreign, self.sim.buckets[runner.VERSIONED_BUCKET].objects)
         self.assertNotIn('foreign-writer-version-1', self.own_version_ids())
-        self.assertEqual(set(self.scenarios(report).values()) - {sc.NAO_EXECUTADO}, {sc.PASS})
+        # H-11 records its observations (OBSERVADO); every other executed scenario is PASS.
+        self.assertEqual(set(self.scenarios(report).values()) - {sc.NAO_EXECUTADO}, {sc.PASS, sc.OBSERVADO})
 
     def test_a_null_version_in_the_versioned_bucket_is_not_ours(self):
         foreign = PREFIX + 'external-null.txt'
