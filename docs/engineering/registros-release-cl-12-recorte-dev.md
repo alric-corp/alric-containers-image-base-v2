@@ -63,23 +63,36 @@ sessão precisa ser a role configurada da conta do ambiente, ou a chamada recusa
 de Release depois de reler os digests. A assinatura e o scan vêm dos runs do outro worker
 (sign-dev, gates); a promoção é do `promote-dev.yml`.
 
-## 3. Invólucro da aprovação DEV (opção A; mecanismo pendente de decisão do Owner)
+## 3. Invólucro da aprovação DEV (mecanismo A, decidido pelo Owner em 2026-11-07)
 
-Workflow `.github/workflows/approve-dev.yml`, `workflow_dispatch`, sem agendamento recorrente.
-**Pressupõe a opção A** do mecanismo de aprovação (a escolha final é do Owner). Em ordem:
+Workflow `.github/workflows/approve-dev.yml`, `workflow_dispatch`, sem agendamento recorrente. O
+Owner escolheu o **mecanismo A, "com manifestação explícita do Owner vinculada à release e aos
+digests"** (2026-11-07). Só o Owner dispara, só em `refs/heads/develop`. Em ordem, antes de qualquer
+escrita:
 
-1. **Confere o ator contra a identidade do Owner configurada (opção A)**: `github.actor_id` (o id
-   numérico imutável) deve ser igual ao `FACTORY_V2_OWNER_ACTOR_ID` e `github.triggering_actor` (o
-   login) igual ao `FACTORY_V2_OWNER_LOGIN`, os dois de variáveis de repositório versionadas, nunca
-   fixados no código. O ator é conferido antes de qualquer escrita.
-2. Instala a CLI pinada (CL-17 §5) e compõe o caminho só de registros.
-3. `distroless-factory approve` relê o Release pelo identificador exato e recusa se ele não existir
-   ou não for a unidade `go1-26` com os dois digests; grava a aprovação create-once, ligada à
-   release e ao aprovador, e a relê.
+1. **Confere o ator contra a identidade do Owner configurada**: `github.actor_id` (o id numérico
+   imutável) = `FACTORY_V2_OWNER_ACTOR_ID` e `github.triggering_actor` (o login) =
+   `FACTORY_V2_OWNER_LOGIN`, os dois de variáveis de repositório versionadas, nunca fixados no
+   código.
+2. **Lê o instante da aprovação do próprio run** (`run_started_at` deste run, pela API de Actions),
+   não de um input digitado: um `approved_at` livre gravaria um instante passado ou futuro (em DEV o
+   soak é 0, mas o valor ficaria errado; em HOM seria um atalho do soak).
+3. Instala a CLI pinada (CL-17 §5) e compõe o caminho só de registros.
+4. `distroless-factory approve` relê o Release pelo identificador exato e **recusa, antes de
+   escrever**, se ele não existir, se a unidade não for `go1-26`, se os membros não forem
+   exatamente `go1-26` e `go1-26-dev`, ou se algum digest diferir dos dois digests digitados
+   (`--go-digest`/`--go-dev-digest`). Só então grava a aprovação create-once, ligada à release e ao
+   aprovador (`login:actor_id`), e a relê.
 
-**Só o Owner dispara este workflow.** O que a opção A não cobre (lição 4): o `gh` dos agentes age
-como a conta do Owner, então a conferência do ator **não distingue o Owner de um agente** que aja
-por essa conta — ela vincula a conta, não a pessoa. É o limite do mecanismo, dito no passo do
+**Vínculo (manifestação explícita, lição 4).** O registro de aprovação mantém os campos da CL-12
+(schema inalterado). A evidência do run — step summary e o relatório enviado — registra a release,
+os dois digests, o **SHA-256 dos bytes do Release relido**, o actor id e o login do Owner. O digest
+e o instante não são mais digitados livremente: os digests são conferidos contra o Release
+registrado, e o instante vem do `run_started_at`.
+
+**Só o Owner dispara este workflow.** O que o mecanismo A não cobre (lição 4): o `gh` dos agentes
+age como a conta do Owner, então a conferência do ator **não distingue o Owner de um agente** que
+aja por essa conta — ela vincula a conta, não a pessoa. É o limite do mecanismo, dito no passo do
 workflow e no IMPLEMENTATION_REPORT.
 
 **O que cada alternativa mudaria** (lição 1: nomear o que a decisão pressupõe e o que as outras
@@ -94,5 +107,6 @@ exigiriam):
   environment também não distingue o Owner de um agente da conta.
 
 A escolha entre A, B e C muda a fronteira de confiança da conferência, não o registro em si: o
-`approve` da CLI é neutro ao mecanismo e grava a aprovação que recebe. Enquanto o Owner não decide,
-o `approve-dev.yml` fica em branch, não integrado.
+`approve` da CLI é neutro ao mecanismo e grava a aprovação que recebe, depois de conferir a release,
+os membros e os digests. O Owner escolheu A em 2026-11-07; B e C ficam registradas como as
+alternativas e o que exigiriam.

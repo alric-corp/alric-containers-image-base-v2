@@ -1,16 +1,19 @@
 # Register the DEV approval of a Release (CL-12 recorte DEV), by manual dispatch.
 #
-# PRESUPPOSES OPTION A of the approval mechanism (owner decision pending): the Owner dispatches
-# this wrapper, and the job verifies the actor against the configured Owner identity before the
-# OIDC role writes the approval. What option A does NOT cover: the agents' gh acts as the Owner's
-# own GitHub account, so the actor check does not distinguish the Owner from an agent acting as
-# that account; it binds the account, not the person. See the IMPLEMENTATION_REPORT for what
-# option B (OIDC subject) and option C (environment required reviewer) would change.
+# Mechanism A, chosen by the Owner on 2026-11-07, "with the Owner's explicit assent bound to the
+# release and the digests": the Owner dispatches this wrapper, and the job verifies the actor
+# against the configured Owner identity before the OIDC role writes the approval, which binds the
+# exact release AND its two member digests. What mechanism A does NOT cover: the agents' gh acts as
+# the Owner's own GitHub account, so the actor check does not distinguish the Owner from an agent
+# acting as that account; it binds the account, not the person. The CL-12 recorte-DEV note names
+# what option B (OIDC subject) and option C (environment required reviewer) would change.
 #
 # One job, the only one that may request an OIDC token, assumes the external operator role and,
-# in order: verifies the actor, then runs distroless-factory approve, which re-reads the Release
-# by the exact identifier, refuses if it is absent or not the go1-26 unit, writes the approval
-# create-once and reads it back. No recurring schedule.
+# in order: verifies the actor, reads this run's run_started_at (the approval instant, from the
+# Actions API, not a typed input), then runs distroless-factory approve, which re-reads the Release
+# by the exact identifier and refuses, before any write, if it is absent, not the go1-26 unit, not
+# exactly the members go1-26 and go1-26-dev, or if a member digest differs from the dispatched one;
+# only then writes the approval create-once and reads it back. No recurring schedule.
 name: Approve DEV Release (manual dispatch)
 
 run-name: approve DEV Release ${{ inputs.release }}
@@ -19,15 +22,19 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: Full commit SHA of the authorized source; the head of the dispatched branch
+        description: Full commit SHA of the authorized source; the head of the dispatched branch (develop)
         required: true
         type: string
       release:
         description: Release to approve, <owner>/<name>@r<run>-a<attempt> or r<run>-a<attempt>
         required: true
         type: string
-      approved_at:
-        description: Approval instant, RFC 3339 with an offset (e.g. 2026-11-07T06:00:00Z)
+      go1_26_digest:
+        description: Index digest of image-base-go1-26 the Owner approves, sha256:<64 hex>
+        required: true
+        type: string
+      go1_26_dev_digest:
+        description: Index digest of image-base-go1-26-dev the Owner approves, sha256:<64 hex>
         required: true
         type: string
 
@@ -46,13 +53,15 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      actions: read   # read this run's run_started_at (the approval instant)
     concurrency:
       group: factory-v2-destination-DEV
       cancel-in-progress: false
     env:
       DISPATCH_SHA: ${{ inputs.sha }}
       DISPATCH_RELEASE: ${{ inputs.release }}
-      APPROVED_AT: ${{ inputs.approved_at }}
+      GO_DIGEST: ${{ inputs.go1_26_digest }}
+      GO_DEV_DIGEST: ${{ inputs.go1_26_dev_digest }}
       ACTOR_ID: ${{ github.actor_id }}
       TRIGGERING_ACTOR: ${{ github.triggering_actor }}
       FACTORY_PUBLIC_VERSION: 0.1.0.dev0
@@ -88,17 +97,39 @@ jobs:
           [ "$TRIGGERING_ACTOR" = "$owner_login" ] || fail "the triggering actor is not the configured Owner login"
           echo "actor confirmed against the configured Owner identity (binds the account, not the person)"
 
+      - name: Read this run's start time (the approval instant)
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The approval instant is this run's run_started_at, read from the Actions API, not a
+          # typed input: a free approved_at could record a past or future moment (in DEV the soak is
+          # 0, but the value would be wrong; in HOM it would shortcut the soak).
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          api="repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
+          started="$(gh api "$api" --jq '.run_started_at')" || fail "could not read this run's run_started_at"
+          [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
+            || fail "run_started_at ${started} is not an RFC 3339 UTC instant"
+          echo "APPROVED_AT=${started}" >> "$GITHUB_ENV"
+          echo "approval instant ${started} (this run's run_started_at)"
+
       - name: Check the dispatch inputs
         timeout-minutes: 2
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
-          [[ "$GITHUB_REF" =~ ^refs/heads/.+$ ]] || fail "dispatch on a branch, not on ${GITHUB_REF}"
+          # Only refs/heads/develop, as the sign-dev wrapper restricts: the approval is of a release
+          # on develop, and another branch gives another subject.
+          [ "$GITHUB_REF" = refs/heads/develop ] || fail "dispatch on refs/heads/develop, not on ${GITHUB_REF}"
           [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "sha must be 40 lowercase hexadecimal digits"
           [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "sha is not the head of the dispatched branch"
           short='r[1-9][0-9]*-a[1-9][0-9]*'
           [[ "$DISPATCH_RELEASE" =~ ^${short}$ || "$DISPATCH_RELEASE" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+@${short}$ ]] \
             || fail "release must be r<run>-a<attempt> or <owner>/<name>@r<run>-a<attempt>"
+          for d in "$GO_DIGEST" "$GO_DEV_DIGEST"; do
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "a digest is not sha256:<64 hex>"
+          done
           echo "inputs accepted"
 
       - name: Check out the authorized commit
@@ -230,19 +261,34 @@ jobs:
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
           umask 077
+          # The token leaves the disk whatever happens, including a failed approve (trap on EXIT),
+          # as the Release wrapper does.
+          trap 'rm -f -- "$base/identity/approve/oidc-token"' EXIT
           python3 -I "$base/identity/approve/oidc_token.py" "$base/identity/approve/oidc-token"
           cd "$base/run"
           rc=0
+          # approve re-reads the Release by the exact identifier and refuses, before any write, if
+          # the unit is not go1-26, the members are not exactly go1-26 and go1-26-dev, or a digest
+          # differs from --go-digest / --go-dev-digest. The approver is login:actor_id.
           env -i PATH=/usr/bin:/bin HOME="$base/identity/approve" LANG=C.UTF-8 \
             AWS_CONFIG_FILE="$base/identity/approve/aws-config" \
             AWS_SHARED_CREDENTIALS_FILE="$base/identity/approve/no-credentials" \
             "$base/venv/bin/distroless-factory" approve --config "$base/config/dev.toml" --env DEV \
             --release "$DISPATCH_RELEASE" --approver "${TRIGGERING_ACTOR}:${ACTOR_ID}" --approved-at "$APPROVED_AT" \
+            --go-digest "$GO_DIGEST" --go-dev-digest "$GO_DEV_DIGEST" \
             > "$base/run/approve.json" 2> "$base/run/approve.stderr.txt" || rc=$?
-          rm -f -- "$base/identity/approve/oidc-token"
           echo "$rc" > "$base/run/approve.exit"
           cat "$base/run/approve.json" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$rc" = 0 ] || { echo "::error::approve ended with exit ${rc}"; exit "$rc"; }
+          # The binding evidence of mechanism A: the release, the two digests, the SHA-256 of the
+          # re-read Release bytes, and the Owner actor id and login. The report already carries the
+          # digests and release_sha256 in write.read_back; this names them in the step summary too.
+          {
+            echo "approval of ${DISPATCH_RELEASE} by ${TRIGGERING_ACTOR} (actor id ${ACTOR_ID})"
+            echo "go1-26 digest ${GO_DIGEST}"
+            echo "go1-26-dev digest ${GO_DEV_DIGEST}"
+            echo "release bytes sha256 $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["write"]["read_back"]["release_sha256"])' "$base/run/approve.json")"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           echo "approval registered and read back"
 
       - name: Upload the reports

@@ -1,8 +1,9 @@
-"""Static checks of the DEV approval wrapper (CL-12 recorte DEV, commit 2; option A).
+"""Static checks of the DEV approval wrapper (CL-12 recorte DEV; mechanism A, Owner 2026-11-07).
 
-The workflow never runs here. These checks confirm the option-A actor check against the
-configured Owner identity, the dispatch-only trigger, the pins and the create-once approve
-call, with no network and no AWS. Standard library only.
+The workflow never runs here. These checks confirm mechanism A: the actor check against the
+configured Owner identity, the digests in the dispatch, the approval instant from this run's
+run_started_at (not a typed input), the develop-only trigger, the re-read/refuse on the digests,
+the create-once write, the token trap and the binding evidence. No network, no AWS. Stdlib only.
 """
 import unittest
 from pathlib import Path
@@ -16,6 +17,7 @@ DOC = load(TEXT)
 JOB = DOC['jobs']['approve-dev']
 STEPS = JOB['steps']
 GROUP = 'factory-v2-destination-DEV'
+ACTOR_STEP = 'Check the actor against the configured Owner identity (option A)'
 
 
 def step(name):
@@ -30,56 +32,82 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(list(DOC['on']), ['workflow_dispatch'])
         self.assertNotRegex(TEXT, r'(?m)^\s*schedule:')
 
-    def test_inputs_are_sha_release_and_approved_at(self):
-        self.assertEqual(set(DOC['on']['workflow_dispatch']['inputs']), {'sha', 'release', 'approved_at'})
+    def test_inputs_are_sha_release_and_the_two_digests_not_approved_at(self):
+        # Mechanism A binds the digests; the approval instant is no longer a typed input.
+        inputs = DOC['on']['workflow_dispatch']['inputs']
+        self.assertEqual(set(inputs), {'sha', 'release', 'go1_26_digest', 'go1_26_dev_digest'})
+        self.assertNotIn('approved_at', inputs)
 
     def test_the_destination_lock_is_the_shared_dev_group(self):
         self.assertEqual(JOB['concurrency']['group'], GROUP)
 
-    def test_only_this_job_requests_an_oidc_token(self):
-        self.assertEqual(JOB['permissions'], {'contents': 'read', 'id-token': 'write'})
+    def test_the_job_reads_actions_for_this_runs_start_time(self):
+        self.assertEqual(JOB['permissions'], {'contents': 'read', 'id-token': 'write', 'actions': 'read'})
+
+    def test_the_header_names_mechanism_a_decided_by_the_owner(self):
+        self.assertIn('Mechanism A, chosen by the Owner on 2026-11-07', TEXT)
+        self.assertNotIn('owner decision pending', TEXT)
 
 
-class OptionATests(unittest.TestCase):
+class MechanismATests(unittest.TestCase):
     def test_the_actor_check_uses_actor_id_and_triggering_actor_from_versioned_config(self):
-        actor = step('Check the actor against the configured Owner identity (option A)')
-        script = actor['run']
-        # The numeric actor id and the login come from repository variables, compared here.
+        script = step(ACTOR_STEP)['run']
         self.assertIn('FACTORY_V2_OWNER_ACTOR_ID', script)
         self.assertIn('FACTORY_V2_OWNER_LOGIN', script)
         self.assertIn('[ "$ACTOR_ID" = "$owner_id" ]', script)
         self.assertIn('[ "$TRIGGERING_ACTOR" = "$owner_login" ]', script)
-        # github.actor_id / github.triggering_actor are the env source, not a hardcoded value.
         self.assertEqual(JOB['env']['ACTOR_ID'], '${{ github.actor_id }}')
         self.assertEqual(JOB['env']['TRIGGERING_ACTOR'], '${{ github.triggering_actor }}')
 
-    def test_the_limit_is_stated_in_the_step(self):
-        # The agents' gh acts as the Owner's account, so the check binds the account, not the
-        # person; the step says so (lesson 4: name what the mechanism does not cover).
-        script = step('Check the actor against the configured Owner identity (option A)')['run']
-        self.assertIn('binds the account, not the person', script)
+    def test_only_develop_may_dispatch(self):
+        script = step('Check the dispatch inputs')['run']
+        self.assertIn('[ "$GITHUB_REF" = refs/heads/develop ]', script)
+        for d in ('GO_DIGEST', 'GO_DEV_DIGEST'):
+            self.assertIn(d, script)
+        self.assertIn('sha256:[0-9a-f]{64}', script)  # the two digests are validated
 
-    def test_the_actor_check_runs_before_the_write(self):
+    def test_the_approval_instant_comes_from_this_runs_run_started_at(self):
+        # Not a typed input: the instant is this run's run_started_at via the Actions API.
+        instant = step("Read this run's start time (the approval instant)")['run']
+        self.assertIn('/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}', instant)
+        self.assertIn('.run_started_at', instant)
+        self.assertIn('APPROVED_AT=${started}', instant)
+
+    def test_the_limit_is_stated_in_the_step(self):
+        self.assertIn('binds the account, not the person', step(ACTOR_STEP)['run'])
+
+    def test_the_actor_and_instant_checks_run_before_the_write(self):
         names = [item['name'] for item in STEPS]
-        self.assertLess(names.index('Check the actor against the configured Owner identity (option A)'),
-                        names.index('Register the approval create-once and read it back'))
+        write = names.index('Register the approval create-once and read it back')
+        self.assertLess(names.index(ACTOR_STEP), write)
+        self.assertLess(names.index("Read this run's start time (the approval instant)"), write)
 
 
 class WriteTests(unittest.TestCase):
-    def test_the_write_step_calls_approve_create_once(self):
+    def test_the_write_step_passes_the_digests_and_the_run_instant(self):
         script = step('Register the approval create-once and read it back')['run']
         self.assertIn('approve --config', script)
         self.assertIn('--release "$DISPATCH_RELEASE"', script)
-        self.assertIn('--approver', script)
+        self.assertIn('--approver "${TRIGGERING_ACTOR}:${ACTOR_ID}"', script)
+        self.assertIn('--approved-at "$APPROVED_AT"', script)
+        self.assertIn('--go-digest "$GO_DIGEST" --go-dev-digest "$GO_DEV_DIGEST"', script)
+
+    def test_the_binding_evidence_is_in_the_step_summary(self):
+        script = step('Register the approval create-once and read it back')['run']
+        self.assertIn('go1-26 digest ${GO_DIGEST}', script)
+        self.assertIn('go1-26-dev digest ${GO_DEV_DIGEST}', script)
+        self.assertIn('release_sha256', script)
+        self.assertIn('actor id ${ACTOR_ID}', script)
 
     def test_the_pinned_cli_install_builds_pinned_and_no_index(self):
         script = step('Install the pinned CLI (CL-17 §5)')['run']
         self.assertIn('DISTROLESS_FACTORY_BUILD_MODE=pinned', script)
         self.assertIn('--no-index --no-deps', script)
 
-    def test_the_token_is_removed_after_use(self):
-        self.assertIn('rm -f -- "$base/identity/approve/oidc-token"',
-                      step('Register the approval create-once and read it back')['run'])
+    def test_the_token_leaves_the_disk_even_on_a_failed_approve(self):
+        # A trap on EXIT, as the Release wrapper has, not only the success path.
+        script = step('Register the approval create-once and read it back')['run']
+        self.assertIn("trap 'rm -f -- \"$base/identity/approve/oidc-token\"' EXIT", script)
 
     def test_every_step_has_a_limit(self):
         for item in STEPS:

@@ -133,69 +133,86 @@ class RegisterReleaseTests(unittest.TestCase):
         self.assertIn('RecordConflict', report['write']['detail'])
 
 
+LONG_REF = 'alric-corp/alric-containers-image-base-v2@r42346308351-a1'
+
+
+def approve_argv(release=LONG_REF, approver='TomasAlric:12345', approved_at='2026-11-07T06:17:03+00:00',
+                 go=GO_DIGEST, go_dev=DEV_DIGEST):
+    """A full approve argv with the two expected member digests (mechanism A binds them)."""
+    return ['approve', '--config', 'c.toml', '--env', 'DEV', '--release', release,
+            '--approver', approver, '--approved-at', approved_at,
+            '--go-digest', go, '--go-dev-digest', go_dev]
+
+
 class ApproveTests(unittest.TestCase):
     def registered(self):
         adapter = S3ReleaseRecords(ModelTransport(FakeBucket(page_size=1)), Environment.DEV)
         adapter.create_release(release(), RECORD['provenance'])
         return adapter
 
-    def test_approve_binds_the_registered_release_and_reads_back(self):
+    def test_approve_binds_the_release_digests_and_reads_back(self):
         adapter = self.registered()
-        code, report, _ = run(['approve', '--config', 'c.toml', '--env', 'DEV',
-                               '--release', 'alric-corp/alric-containers-image-base-v2@r42346308351-a1',
-                               '--approver', 'owner:Tomas', '--approved-at', '2026-11-07T06:00:00+00:00'],
-                              stand_in(adapter))
+        code, report, _ = run(approve_argv(), stand_in(adapter))
         self.assertEqual(code, 0)
         self.assertEqual(report['write']['outcome'], 'CREATED')
-        self.assertEqual(report['write']['read_back']['approver'], 'owner:Tomas')
-        self.assertEqual(report['write']['read_back']['release_id'], 'r42346308351-a1')
+        rb = report['write']['read_back']
+        self.assertEqual(rb['approver'], 'TomasAlric:12345')
+        self.assertEqual(rb['release_id'], 'r42346308351-a1')
+        self.assertEqual(rb['digests'], {'go1-26': GO_DIGEST, 'go1-26-dev': DEV_DIGEST})
+        # The binding evidence: the SHA-256 of the re-read Release bytes is reported (CL-12 schema
+        # unchanged), equal to the hash of the canonical Release document.
+        from distroless_factory.adapters.release_codec import encode_release
+        expected = __import__('hashlib').sha256(encode_release(release(), RECORD['provenance'])).hexdigest()
+        self.assertEqual(rb['release_sha256'], expected)
         self.assertEqual(adapter.approval(REF, Environment.DEV).release, REF)
 
     def test_approve_resolves_a_short_release_via_the_accepted_producer(self):
         adapter = self.registered()
-        code, report, _ = run(['approve', '--config', 'c.toml', '--env', 'DEV', '--release', 'r42346308351-a1',
-                               '--approver', 'owner:Tomas', '--approved-at', '2026-11-07T06:00:00+00:00'],
-                              stand_in(adapter))
+        code, report, _ = run(approve_argv(release='r42346308351-a1'), stand_in(adapter))
         self.assertEqual((code, report['write']['outcome']), (0, 'CREATED'))
 
     def test_approve_of_an_unregistered_release_is_refused(self):
         adapter = self.registered()
-        code, report, _ = run(['approve', '--config', 'c.toml', '--env', 'DEV',
-                               '--release', 'alric-corp/alric-containers-image-base-v2@r9999-a1',
-                               '--approver', 'owner:Tomas', '--approved-at', '2026-11-07T06:00:00+00:00'],
+        code, report, _ = run(approve_argv(release='alric-corp/alric-containers-image-base-v2@r9999-a1'),
                               stand_in(adapter))
         self.assertEqual(code, 2)
         self.assertIn('no Release is registered', report['write']['detail'])
 
     def test_approve_of_another_actor_for_the_same_release_is_refused(self):
         adapter = self.registered()
-        argv = ['approve', '--config', 'c.toml', '--env', 'DEV',
-                '--release', 'alric-corp/alric-containers-image-base-v2@r42346308351-a1',
-                '--approved-at', '2026-11-07T06:00:00+00:00']
-        run([*argv, '--approver', 'owner:Tomas'], stand_in(adapter))
-        code, report, _ = run([*argv, '--approver', 'owner:Mallory'], stand_in(adapter))
+        run(approve_argv(approver='TomasAlric:12345'), stand_in(adapter))
+        code, report, _ = run(approve_argv(approver='Mallory:999'), stand_in(adapter))
         self.assertEqual(code, 3)  # RecordConflict on a different approver
         self.assertIn('RecordConflict', report['write']['detail'])
+
+    def test_a_divergent_member_digest_is_refused_before_any_write(self):
+        adapter = self.registered()
+        code, report, _ = run(approve_argv(go='sha256:' + '1' * 64), stand_in(adapter))
+        self.assertEqual(code, 2)
+        self.assertIn('differs from the one given', report['write']['detail'])
+        self.assertIsNone(adapter.approval(REF, Environment.DEV))  # nothing written
+
+    def test_a_malformed_digest_is_refused_by_argparse(self):
+        with self.assertRaises(SystemExit) as caught:
+            with redirect_stderr(io.StringIO()):
+                main(approve_argv(go='not-a-digest'), make_records=stand_in(self.registered()))
+        self.assertEqual(caught.exception.code, 2)
 
     def test_a_naive_approved_at_is_refused_by_argparse(self):
         with self.assertRaises(SystemExit) as caught:
             with redirect_stderr(io.StringIO()):
-                main(['approve', '--config', 'c.toml', '--env', 'DEV', '--release', 'x/y@r1-a1',
-                      '--approver', 'o', '--approved-at', '2026-11-07T06:00:00'], make_records=stand_in(self.registered()))
+                main(approve_argv(approved_at='2026-11-07T06:00:00'), make_records=stand_in(self.registered()))
         self.assertEqual(caught.exception.code, 2)
 
     def test_approve_refuses_a_registered_release_that_is_not_the_go1_26_unit(self):
         # A release of a different unit (python3-14) registered under the same ref: the approval
-        # refuses because the unit is not go1-26 (commit 2 guard).
+        # refuses because the unit is not go1-26.
         from distroless_factory.adapters.release_codec import encode_release as enc
         py = Release(REF, 'a' * 40, (ImageCandidate('python3-14', 'sha256:' + '1' * 64, BuildTag(STAMP, RID)),))
         bucket = FakeBucket(page_size=1)
         bucket.put_object('v2/DEV/releases/1424800881-178685987/r42346308351-a1.json', enc(py, RECORD['provenance']))
         adapter = S3ReleaseRecords(ModelTransport(bucket), Environment.DEV)
-        code, report, _ = run(['approve', '--config', 'c.toml', '--env', 'DEV',
-                               '--release', 'alric-corp/alric-containers-image-base-v2@r42346308351-a1',
-                               '--approver', 'owner:Tomas', '--approved-at', '2026-11-07T06:00:00+00:00'],
-                              stand_in(adapter))
+        code, report, _ = run(approve_argv(), stand_in(adapter))
         self.assertEqual(code, 2)
         self.assertIn('not the go1-26 unit', report['write']['detail'])
 
