@@ -61,50 +61,66 @@ contagem por severidade e o `exit_code` do Trivy por arquitetura.
 
 Grupo de concorrência `factory-v2-destination-DEV` (mesmo literal por destino da KI-30 §8.6).
 
+A publicação usa a **API assinada do ECR por boto3**, não um cliente de registry. Não há
+`docker login` nem `crane auth login` (que gravariam o token do ECR no config do docker do
+runner), nem `ecr:GetAuthorizationToken` (que só se concede com `Resource: *`, proibido pela
+RG-3 da CL-10 §4.7). Nenhuma credencial, nem temporária, vai a disco (cuidado da L-20, #25).
+
 1. **Download OCI layouts** do job anterior (pelo `run_attempt`).
-2. **Install crane** `v0.20.6` e verifica o binário contra o `checksums.txt` da própria release
-   (fail-closed: binário que não bate não roda).
+2. **Set up Python** 3.12 e **install do SDK** `boto3==1.43.114`, `botocore==1.43.114`,
+   `urllib3==2.8.0` (os pinos `[aws]` do `pyproject.toml`).
 3. **Configure AWS credentials** por OIDC, assumindo a role externa de
    `FACTORY_V2_DEV_OPERATOR_ROLE_ARN`, região `us-east-1`. Só a sessão vai ao ambiente do job;
-   nenhuma chave estática em disco (cuidado da L-20, #25).
+   boto3 assina cada requisição com ela. Nenhuma chave estática, nenhum token de registry.
 4. **Confirm identity** — `sts get-caller-identity`; a conta observada tem de ser
-   `FACTORY_V2_DEV_ACCOUNT`, senão o job falha antes de qualquer escrita. Deriva o registry
-   `<conta>.dkr.ecr.us-east-1.amazonaws.com` (mascarado).
-5. **crane auth login** no ECR com `aws ecr get-login-password` (token da sessão OIDC).
-6. **Publish + read-back por digest** — `crane push <layout> image-base-<framework>` e, em
-   seguida, `crane digest image-base-<framework>@<digest esperado>`. A evidência
-   `reports/publish/<framework>.json` traz `expected_index_digest`, `pushed_digest`,
-   `read_back_digest` e `read_back_matches`. Um read-back que não bate falha o passo.
-7. **Artefato** `publish-evidence-*` com os dois JSON de publicação/read-back.
+   `FACTORY_V2_DEV_ACCOUNT`, senão o job falha antes de qualquer escrita. Exporta
+   `REGISTRY_ID` = a conta.
+5. **Publish + read-back por digest** — `scripts/publish_ecr.py` para cada imagem, espelhando
+   `hosted/ecr_conformance/run_conformance.py:1126-1138`: por blob,
+   `BatchCheckLayerAvailability` e, se ausente, `InitiateLayerUpload`, `UploadLayerPart`,
+   `CompleteLayerUpload`; depois `PutImage` dos manifestos filhos e do índice, com `imageDigest`
+   e **sem `imageTag`** (publicação só por digest, nada escrito em tag mutável num repositório
+   `IMMUTABLE_WITH_EXCLUSION`); read-back por `BatchGetImage` pelo digest conferindo o SHA-256
+   dos bytes devolvidos, e `DescribeImages`. Falha fechada em qualquer divergência. A evidência
+   `reports/publish/<framework>.json` traz `expected_index_digest`, `published_digest`,
+   `read_back_digest`, `read_back_matches` e `image_tag_sent: false`.
+6. **Artefato** `publish-evidence-*` com os dois JSON de publicação/read-back.
 
-**Ler de volta:** `read_back_matches: true` nos dois arquivos de `publish-evidence-*`, e o resumo
-do job com "published and read back <digest>" por imagem.
+**Ler de volta:** `read_back_matches: true` e `image_tag_sent: false` nos dois arquivos de
+`publish-evidence-*`, e o resumo do job com "published and read back <digest>" por imagem.
 
-## 4. Ações ECR que a publicação exige (confirmar na inline aprovada; não presumir)
+## 4. Ações ECR que a publicação exige — decisão P-16 do Owner (CL-10 §4.7)
 
-A publicação por digest com `crane push` + login + read-back usa estas ações IAM do serviço
-`ecr` (nomes validados contra a referência de autorização do serviço). Confira que a inline da
-role externa as concede para os recursos
-`arn:aws:ecr:us-east-1:712107929769:repository/image-base-go1-26` e `…/image-base-go1-26-dev`:
+A publicação pela API assinada usa só estas ações IAM do serviço `ecr` (nomes validados contra
+a referência de autorização do serviço), **todas por ARN explícito de repositório**, nenhuma em
+`Resource: *`. Esta é a decisão P-16 do Owner (CL-10 §4.7): acrescentar estas ações à classe de
+produção da inline da role externa, limitadas a estes dois ARNs. O Conductor a leva ao Owner;
+este autor não a presume.
+
+Recursos (ARN explícito, sem `*`):
+
+- `arn:aws:ecr:us-east-1:712107929769:repository/image-base-go1-26`
+- `arn:aws:ecr:us-east-1:712107929769:repository/image-base-go1-26-dev`
 
 | Ação IAM | Para quê | Fase |
 | --- | --- | --- |
-| `ecr:GetAuthorizationToken` | `aws ecr get-login-password` / login do crane (recurso `*`) | login |
-| `ecr:BatchCheckLayerAvailability` | crane confere quais camadas já existem | push |
-| `ecr:InitiateLayerUpload` | início do upload de cada camada nova | push |
-| `ecr:UploadLayerPart` | envio das partes da camada | push |
-| `ecr:CompleteLayerUpload` | conclusão do upload da camada | push |
-| `ecr:PutImage` | gravação do índice e dos manifests por digest | push |
+| `ecr:BatchCheckLayerAvailability` | conferir quais camadas já existem antes de enviar | upload |
+| `ecr:InitiateLayerUpload` | início do upload de cada camada nova | upload |
+| `ecr:UploadLayerPart` | envio das partes da camada | upload |
+| `ecr:CompleteLayerUpload` | conclusão do upload da camada | upload |
+| `ecr:PutImage` | gravação dos manifestos filhos e do índice por digest (sem `imageTag`) | upload |
 | `ecr:BatchGetImage` | read-back do manifesto por digest | read-back |
-| `ecr:GetDownloadUrlForLayer` | crane pode validar camadas ao conferir | push/read-back |
+| `ecr:DescribeImages` | read-back: confirmar o digest publicado | read-back |
 
 Notas:
-- `ecr:GetAuthorizationToken` é autorizada no recurso `*` (não é por repositório).
-- Se a inline aprovada **não** tiver alguma dessas ações, a publicação para no passo
-  correspondente com o erro da AWS. O workflow foi escrito mesmo assim, como o Conductor pedise:
-  ele não desliga nada nem contorna; a falha nomeia a ação que falta.
-- Nenhuma ação de criação de repositório é usada: `CreateRepository` **não** entra; os
-  repositórios são da fundação.
+- **Sem `ecr:GetAuthorizationToken`** (que a AWS só autoriza em `Resource: *`, vedado pela RG-3
+  da CL-10 §4.7): a API assinada não precisa dele. **Sem `ecr:GetDownloadUrlForLayer`** (só o
+  cliente de registry o usaria).
+- Se a inline aprovada **não** conceder alguma dessas ações nos dois ARNs, a publicação para no
+  passo correspondente com o erro da AWS nomeando a ação. O workflow foi escrito mesmo assim: ele
+  não desliga nada nem contorna.
+- Nenhuma ação de criação de repositório: `CreateRepository` **não** entra; os repositórios são
+  da fundação DEV.
 
 ## 5. Onde o fluxo para (etapas 4 e 6 das oito), e o que cada decisão destrava
 
@@ -122,8 +138,9 @@ publicada por digest no ECR DEV**, com read-back — não além. É exatamente o
 - Só `workflow_dispatch`; nada agendado.
 - OIDC com a role externa lida de variáveis do repositório; nenhuma chave estática; nenhuma
   credencial persistida em disco.
-- Actions fixadas por SHA; imagens apko/melange por digest; Trivy e crane por versão com
-  verificação de checksum.
+- Actions fixadas por SHA; imagens apko/melange por digest; Trivy por versão; o SDK AWS pelos
+  pinos `[aws]` (`boto3`/`botocore`/`urllib3`). A publicação é pela API assinada do ECR, sem
+  cliente de registry e sem token em disco.
 - Artefatos guardados (SBOM, evidência de scan, evidência de publicação/read-back).
 - Não toca `infra/`, Terraform, nem o repositório de workflows compartilhados da V1.
 - O scan roda de verdade; não há verifier `AlwaysPass`, scan desligado, assinatura, recibo ou
