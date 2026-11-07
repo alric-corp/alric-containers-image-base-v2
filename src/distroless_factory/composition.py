@@ -30,6 +30,7 @@ from distroless_factory.adapters.destination import (
     BucketConfigurationTransport, DestinationCheck, check_records_bucket,
 )
 from distroless_factory.adapters.s3_receipts import ResponseLost, S3TerminalReceipts, StorageError
+from distroless_factory.adapters.s3_releases import S3ReleaseRecords
 from distroless_factory.adapters.s3_states import S3UnitStates
 from distroless_factory.catalog.units import catalog_artifacts
 from distroless_factory.lifecycle.identity import OperationId
@@ -47,6 +48,11 @@ DEV_REPOSITORY_PREFIX = 'image-base-'
 REGISTRY_CHECK = 'registry-repositories'
 # Each backend the composition needs, with the contract that delivers it.
 BACKENDS = (('releases', 'CL-12'), ('registry', 'CL-13'), ('verifier', 'CL-14'))
+# The releases backend (CL-12, recorte DEV) has a real adapter now: when the caller does not
+# inject one, compose builds it from the same records transport as states and receipts, bound
+# to the invocation's environment. registry (CL-13) and verifier (CL-14) stay without a default
+# until their branches land, so the AWS mode still refuses (M1-09) until all three are present.
+DEFAULT_RELEASES = 'default-releases'
 # §6.2: after the two bucket checks, registry-repositories and then the checks of the other
 # backends, in the order releases, registry, verifier. The registry backend contributes at
 # most one check, registry-repositories (CL-13 §13.1; owner decision of 2026-11-04 on #17),
@@ -546,6 +552,10 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
         if unknown:
             raise ValueError(f'unknown backends {sorted(unknown)}')
         table.update(backends)
+    # The releases backend has a default now; a caller may still override it, and the None
+    # of an explicit ``{'releases': None}`` is honoured as "no releases backend".
+    if backends is None or 'releases' not in backends:
+        table['releases'] = DEFAULT_RELEASES
     missing = [f'{name} ({contract})' for name, contract in BACKENDS if table[name] is None]
     if missing:
         refuse('AWS mode cannot be composed yet', 'no backend for ' + ', '.join(missing))
@@ -585,7 +595,12 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
     transport = aws.records_transport(session, configuration)
     parts = {}
     for name, _ in BACKENDS:
-        built = table[name](session, configuration)
+        if table[name] is DEFAULT_RELEASES:
+            # The default releases backend shares the records transport with states and
+            # receipts (one S3 client), bound to the invocation's environment (CL-12).
+            built = BackendParts(S3ReleaseRecords(transport, configuration.environment))
+        else:
+            built = table[name](session, configuration)
         if not isinstance(built, BackendParts):
             raise TypeError(f'the {name} backend built {built!r}, not BackendParts')
         parts[name] = built
