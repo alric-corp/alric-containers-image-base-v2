@@ -77,8 +77,10 @@ RG-3 da CL-10 §4.7). Nenhuma credencial, nem temporária, vai a disco (cuidado 
    `REGISTRY_ID` = a conta.
 5. **Publish + read-back por digest** — `scripts/publish_ecr.py` para cada imagem, espelhando
    `hosted/ecr_conformance/run_conformance.py:1126-1138`: por blob,
-   `BatchCheckLayerAvailability` e, se ausente, `InitiateLayerUpload`, `UploadLayerPart`,
-   `CompleteLayerUpload`; depois `PutImage` dos manifestos filhos e do índice, com `imageDigest`
+   `BatchCheckLayerAvailability` e, se ausente, `InitiateLayerUpload`, `UploadLayerPart` em
+   partes sequenciais de 8 MiB com faixas inclusivas (a cota do ECR limita cada parte a 10 MiB;
+   `lastByteReceived` é conferido em cada parte, falha fechada), e `CompleteLayerUpload`; depois
+   `PutImage` dos manifestos filhos e do índice, com `imageDigest`
    e **sem `imageTag`** (publicação só por digest, nada escrito em tag mutável num repositório
    `IMMUTABLE_WITH_EXCLUSION`); read-back por `BatchGetImage` pelo digest conferindo o SHA-256
    dos bytes devolvidos, e `DescribeImages`. Falha fechada em qualquer divergência. A evidência

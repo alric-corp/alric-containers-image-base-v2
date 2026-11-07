@@ -100,12 +100,24 @@ class PublishEcrTests(unittest.TestCase):
                                    {'layerDigests': [digest], **self._ids()})
             if digest in available:
                 continue
-            self.stub.add_response('initiate_layer_upload', {'uploadId': 'u-' + digest[7:15]}, self._ids())
-            self.stub.add_response('upload_layer_part', {'uploadId': 'u-' + digest[7:15]},
-                                   {'uploadId': 'u-' + digest[7:15], 'partFirstByte': 0,
-                                    'partLastByte': max(len(data) - 1, 0), 'layerPartBlob': data, **self._ids()})
+            upload_id = 'u-' + digest[7:15]
+            self.stub.add_response('initiate_layer_upload', {'uploadId': upload_id}, self._ids())
+            for first, last in self._parts(len(data)):
+                self.stub.add_response('upload_layer_part', {'uploadId': upload_id, 'lastByteReceived': last},
+                                       {'uploadId': upload_id, 'partFirstByte': first, 'partLastByte': last,
+                                        'layerPartBlob': data[first:last + 1], **self._ids()})
             self.stub.add_response('complete_layer_upload', {'layerDigest': digest},
-                                   {'uploadId': 'u-' + digest[7:15], 'layerDigests': [digest], **self._ids()})
+                                   {'uploadId': upload_id, 'layerDigests': [digest], **self._ids()})
+
+    @staticmethod
+    def _parts(total):
+        """The inclusive (first, last) byte ranges the publisher sends for a blob of ``total`` bytes."""
+        ranges, first = [], 0
+        while first < total:
+            last = min(first + publish_ecr._LAYER_PART_BYTES, total) - 1
+            ranges.append((first, last))
+            first = last + 1
+        return ranges
 
     def _expect_put(self, digest, media_type, manifest_bytes):
         # No imageTag in expected_params: a stubbed call that sent one would not match and would fail.
@@ -176,6 +188,52 @@ class PublishEcrTests(unittest.TestCase):
             with self.assertRaises(publish_ecr.PublishError):
                 publish_ecr.publish_layout(self.client, ACCOUNT, REPO, self.layout, 'sha256:' + '0' * 64)
             self.stub.assert_no_pending_responses()
+
+    def test_a_layer_over_two_parts_is_sent_in_order_with_exact_ranges(self):
+        # A blob larger than two parts: the publisher must send sequential UploadLayerPart with
+        # inclusive ranges, in order, each part at most _LAYER_PART_BYTES, the last part smaller.
+        part = publish_ecr._LAYER_PART_BYTES
+        data = b'x' * (2 * part + 1024)
+        digest = publish_ecr._digest_of(data)
+        expected = self._parts(len(data))
+        self.assertEqual(len(expected), 3)
+        self.assertEqual(expected, [(0, part - 1), (part, 2 * part - 1), (2 * part, len(data) - 1)])
+        self.stub.add_response('batch_check_layer_availability',
+                               {'layers': [{'layerDigest': digest, 'layerAvailability': 'UNAVAILABLE'}]},
+                               {'layerDigests': [digest], **self._ids()})
+        self.stub.add_response('initiate_layer_upload', {'uploadId': 'u-big'}, self._ids())
+        for first, last in expected:
+            self.stub.add_response('upload_layer_part', {'uploadId': 'u-big', 'lastByteReceived': last},
+                                   {'uploadId': 'u-big', 'partFirstByte': first, 'partLastByte': last,
+                                    'layerPartBlob': data[first:last + 1], **self._ids()})
+        self.stub.add_response('complete_layer_upload', {'layerDigest': digest},
+                               {'uploadId': 'u-big', 'layerDigests': [digest], **self._ids()})
+        publisher = publish_ecr.EcrPublisher(self.client, ACCOUNT, REPO)
+        with self.stub:
+            publisher._upload_blob(digest, data)
+            self.stub.assert_no_pending_responses()
+
+    def test_wrong_last_byte_received_fails_closed(self):
+        part = publish_ecr._LAYER_PART_BYTES
+        data = b'y' * (part + 10)
+        digest = publish_ecr._digest_of(data)
+        self.stub.add_response('batch_check_layer_availability',
+                               {'layers': [{'layerDigest': digest, 'layerAvailability': 'UNAVAILABLE'}]},
+                               {'layerDigests': [digest], **self._ids()})
+        self.stub.add_response('initiate_layer_upload', {'uploadId': 'u-bad'}, self._ids())
+        # First part confirmed with a lastByteReceived off by one: fails closed before the next part.
+        self.stub.add_response('upload_layer_part', {'uploadId': 'u-bad', 'lastByteReceived': part - 2},
+                               {'uploadId': 'u-bad', 'partFirstByte': 0, 'partLastByte': part - 1,
+                                'layerPartBlob': data[:part], **self._ids()})
+        publisher = publish_ecr.EcrPublisher(self.client, ACCOUNT, REPO)
+        with self.stub:
+            with self.assertRaises(publish_ecr.PublishError):
+                publisher._upload_blob(digest, data)
+
+    def test_the_layer_part_size_is_within_the_ecr_bounds(self):
+        # ECR: a part is at most 10 MiB and, except the last, at least 5 MiB.
+        self.assertGreaterEqual(publish_ecr._LAYER_PART_BYTES, 5 * 1024 * 1024)
+        self.assertLessEqual(publish_ecr._LAYER_PART_BYTES, 10 * 1024 * 1024)
 
 
 if __name__ == '__main__':

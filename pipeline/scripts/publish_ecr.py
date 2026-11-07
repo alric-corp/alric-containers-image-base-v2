@@ -45,6 +45,11 @@ ACCEPTED_MEDIA_TYPES = (
 )
 _MANIFEST_MEDIA = 'application/vnd.oci.image.manifest.v1+json'
 _INDEX_MEDIA = 'application/vnd.oci.image.index.v1+json'
+# ECR layer-part quotas (AWS ECR service quotas): a part is at most 10 MiB and, except for the
+# last part of a layer, at least 5 MiB, with at most 4,200 parts per layer. A single UploadLayerPart
+# per blob fails with 413 once a layer passes 10 MiB; the layer is sent in sequential fixed-size
+# parts of _LAYER_PART_BYTES (the last part may be smaller). 8 MiB sits inside [5 MiB, 10 MiB].
+_LAYER_PART_BYTES = 8 * 1024 * 1024
 
 
 def _digest_of(data: bytes) -> str:
@@ -117,8 +122,20 @@ class EcrPublisher:
             return  # already in the repository; layers are never deleted by the API
         upload = self.client.initiate_layer_upload(**self._ids())
         upload_id = upload['uploadId']
-        self.client.upload_layer_part(uploadId=upload_id, partFirstByte=0, partLastByte=max(len(data) - 1, 0),
-                                      layerPartBlob=data, **self._ids())
+        # Send the layer in sequential fixed-size parts (ECR caps a part at 10 MiB). Byte ranges
+        # are inclusive; the last part may be smaller, and a blob below one part goes in one part.
+        # shortcut: one layer stays under 4,200 parts at 8 MiB (33 GiB); revisit if a layer exceeds that.
+        total = len(data)
+        first = 0
+        while first < total:
+            last = min(first + _LAYER_PART_BYTES, total) - 1
+            answer = self.client.upload_layer_part(uploadId=upload_id, partFirstByte=first,
+                                                   partLastByte=last, layerPartBlob=data[first:last + 1],
+                                                   **self._ids())
+            received = answer.get('lastByteReceived')
+            if received != last:
+                raise PublishError(f'UploadLayerPart confirmed lastByteReceived {received}, expected {last}')
+            first = last + 1
         try:
             done = self.client.complete_layer_upload(uploadId=upload_id, layerDigests=[digest], **self._ids())
         except Exception as error:  # noqa: BLE001 -- a layer already present is not a failure
