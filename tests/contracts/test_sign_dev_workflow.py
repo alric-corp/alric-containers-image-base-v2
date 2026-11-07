@@ -88,6 +88,24 @@ def _code_lines(script):
             if line.strip() and not line.strip().startswith('#')]
 
 
+def _cosign_commands(script):
+    """Code lines joined across backslash continuations, so each element is one full command.
+
+    Comment lines are dropped first, so a comment that mentions a flag (e.g. --bundle) never
+    merges into a command. Only shell continuations (a line ending in a backslash) are joined.
+    """
+    commands, current = [], ''
+    for line in _code_lines(script):
+        if line.endswith('\\'):
+            current += line[:-1].rstrip() + ' '
+        else:
+            commands.append((current + line).strip())
+            current = ''
+    if current:
+        commands.append(current.strip())
+    return commands
+
+
 class SignDevReferrersTests(unittest.TestCase):
     """The step-10 fix: no cosign uses the oci-1-1 flag path, and a referrers probe runs first.
 
@@ -114,20 +132,17 @@ class SignDevReferrersTests(unittest.TestCase):
                 for token in forbidden:
                     self.assertNotIn(token, line, f'{token} in a command of step {name!r}: {line}')
 
-    def test_every_cosign_sign_and_attest_passes_a_bundle(self):
+    def test_every_cosign_sign_and_attest_command_passes_a_bundle(self):
         # The sign/attest PreRunE guard errors when NewBundleFormat is on, upload is off and no
-        # --bundle is given; every sign/attest here passes --bundle, so the guard is satisfied.
-        for line in _code_lines(self.SIGN):
-            if re.search(r'cosign" (sign|attest)\b', line) or line.lstrip().startswith(('"$RUNNER_TEMP/cosign" sign', '"$RUNNER_TEMP/cosign" attest')):
-                # multi-line commands: just assert the sign/attest group as a whole carries --bundle.
-                pass
-        for verb in ('sign', 'attest'):
-            # Each sign/attest command (possibly split over lines) is followed by a --bundle before
-            # the next command; assert --bundle appears as often as sign/attest invocations.
-            invocations = len(re.findall(rf'"\$RUNNER_TEMP/cosign" {verb}\b', self.SIGN))
-            if invocations:
-                self.assertGreaterEqual(self.SIGN.count('--bundle'), invocations,
-                                        f'every cosign {verb} must pass --bundle')
+        # --bundle is given. Check PER COMMAND, over code lines only (not comments, which mention
+        # --bundle): join backslash-continued lines, then every cosign sign/attest command must
+        # carry its own --bundle.
+        commands = _cosign_commands(self.SIGN)
+        sign_attest = [c for c in commands if re.search(r'"\$RUNNER_TEMP/cosign" (sign|attest)\b', c)]
+        self.assertEqual(len(sign_attest), 5,
+                         'expected 5 cosign sign/attest commands (sign + 4 attest)')
+        for command in sign_attest:
+            self.assertIn('--bundle', command, f'a cosign sign/attest command has no --bundle: {command}')
 
     def test_the_referrers_probe_runs_before_the_first_cosign(self):
         names = _step_names()
@@ -145,13 +160,26 @@ class SignDevReferrersTests(unittest.TestCase):
         self.assertNotIn('-X PUT', probe)
         self.assertNotIn('-X POST', probe)
 
-    def test_the_probe_keeps_the_token_out_of_argv_and_disk(self):
+    def test_the_probe_sends_the_token_to_curl_only_on_stdin(self):
         probe = _step_script('Probe the ECR referrers API before any public Rekor entry')
-        # The token is read by curl from an environment variable (-H "Authorization: ${PROBE_AUTH}"),
-        # never written to a file and never spelled on an argv.
-        self.assertIn('export PROBE_AUTH=', probe)
-        self.assertIn('-H "Authorization: ${PROBE_AUTH}"', probe)
         self.assertIn('::add-mask::', probe)
+        # The token reaches curl via stdin (`-H @-`), fed by the bash builtin printf; no exec sees
+        # it in argv. The old env-expanded `-H "Authorization: ${...}"` put the token on curl's argv.
+        self.assertIn('-H @-', probe)
+        self.assertRegex(probe, r"printf 'Authorization: Basic %s\\n' \"\$PROBE_TOKEN\" \| curl ")
+        # The token must not be exported (env of child processes) nor expanded into any -H argument.
+        self.assertNotIn('export PROBE_AUTH', probe)
+        self.assertNotRegex(probe, r'-H\s+"Authorization:')
+        # $PROBE_TOKEN must not reach the argv of any EXTERNAL command (which would show in
+        # /proc/<pid>/cmdline). It may appear in bash builtins (`[`/test, the capture assignment,
+        # `unset`) and in the printf that pipes it to curl's stdin. Flag it only when it is a word
+        # on a line that execs an external binary without going through the printf|curl stdin pipe.
+        externals = ('curl', 'aws', 'python3', 'install', 'cosign', 'echo', 'tee')
+        for command in _cosign_commands(probe):
+            if 'printf ' in command and '| curl ' in command:
+                continue   # the only legitimate reader of the token, and it feeds stdin
+            if '$PROBE_TOKEN' in command and any(re.search(rf'(^|[\s|])({b})\b', command) for b in externals):
+                self.fail(f'token could reach an external command argv: {command}')
         # The token value must not be redirected into a file.
         self.assertNotRegex(probe, r'PROBE_TOKEN"?\s*>\s*')
 

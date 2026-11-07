@@ -192,14 +192,15 @@ jobs:
           # IAM: the ECR referrers read is authorized by ecr:BatchGetImage (ListImageReferrers, AWS
           # ECR API Reference) plus ecr:GetAuthorizationToken for the registry token; the installed
           # inline (a00da434...) grants both on image-base-* (two repositories). The token is held
-          # only in a shell variable and passed to curl through an env var (-H, never argv) and to
-          # no file; it is registered as a log mask.
+          # only in a shell variable, passed to curl through STANDARD INPUT (`-H @-`, which curl
+          # reads headers from since 7.55; ubuntu-24.04 has 8.5), never on an argv and never to a
+          # file; it is registered as a log mask. The printf that feeds it is a bash builtin, so no
+          # external process receives the token in its argv (it would show in /proc/<pid>/cmdline).
           reg="${REGISTRY_ID}.dkr.ecr.us-east-1.amazonaws.com"
           # One registry token for the probe, kept in memory only (never on disk, never in argv).
           PROBE_TOKEN="$(aws ecr get-authorization-token --query 'authorizationData[0].authorizationToken' --output text)"
           [ -n "$PROBE_TOKEN" ] && [ "$PROBE_TOKEN" != None ] || fail "could not get a registry token"
           echo "::add-mask::${PROBE_TOKEN}"
-          export PROBE_AUTH="Basic ${PROBE_TOKEN}"
           # The per-architecture manifest digests come from each validated-index.json (same source
           # the sign step uses); the index digests come from the dispatch inputs.
           probe_subject() {
@@ -207,9 +208,10 @@ jobs:
             repo="image-base-${repo_short}"
             url="https://${reg}/v2/${repo}/referrers/${subject}"
             body="$RUNNER_TEMP/referrers-${repo_short}-${subject##*:}.json"
-            # -H reads PROBE_AUTH from the environment, so the token is not in argv or the log.
-            status="$(curl -sS -o "$body" -w '%{http_code}' -H "Authorization: ${PROBE_AUTH}" \
-              -H 'Accept: application/vnd.oci.image.index.v1+json' "$url")" \
+            # printf (a bash builtin) feeds the Authorization header to curl on stdin; `-H @-` reads
+            # headers from stdin, so the token is in no argv. curl reads stdin only for the header.
+            status="$(printf 'Authorization: Basic %s\n' "$PROBE_TOKEN" | curl -sS -o "$body" \
+              -w '%{http_code}' -H @- -H 'Accept: application/vnd.oci.image.index.v1+json' "$url")" \
               || fail "the referrers GET for ${repo}@${subject} could not complete"
             [ "$status" = 200 ] || fail "the referrers endpoint returned HTTP ${status} for ${repo}@${subject} (expected 200)"
             media="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mediaType",""))' "$body")" \
@@ -231,7 +233,7 @@ jobs:
           }
           probe_repo go1-26 "$GO1_26_DIGEST" "$GITHUB_WORKSPACE/build-sbom/go1-26.oci"
           probe_repo go1-26-dev "$GO1_26_DEV_DIGEST" "$GITHUB_WORKSPACE/build-sbom/go1-26-dev.oci"
-          unset PROBE_TOKEN PROBE_AUTH
+          unset PROBE_TOKEN
           echo "referrers API probe passed for all six subjects; safe to sign"
 
       - name: Sign and attest each image by digest
