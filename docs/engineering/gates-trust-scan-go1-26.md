@@ -136,7 +136,81 @@ integração (fora da allowlist desta tarefa).
 - o banco de vulnerabilidades do Trivy em `database_directory`, obtido **antes** do run (o scan
   roda com `--skip-db-update`);
 - o trusted root do Sigstore disponível ao cosign;
-- o confinamento E5/E1 do transporte conforme a decisão do Owner (`opcoes-e5-e1.md`).
+- o confinamento E5/E1 do transporte conforme a decisão do Owner.
+
+## Opção B: leitura offline do cosign v3.1.3 (fonte citada)
+
+A verificação confinada da opção B roda sem rede, sobre um layout OCI local pré-buscado. O que o
+cosign v3.1.3 lê offline foi confirmado no código-fonte da tag, não presumido:
+
+- `cosign verify --local-image` e `verify-attestation --local-image` leem um layout de disco. O
+  caminho do novo formato de bundle (`--new-bundle-format`, **o padrão na v3.1.3** — a flag está
+  marcada deprecated e vira o único formato) é `getLocalBundleDescriptors` em
+  `pkg/cosign/verify.go`: exige que o `index.json` tenha um manifesto com a annotation
+  `kind=dev.cosignproject.cosign/image` apontando o **digest alvo**, e então varre
+  `blobs/sha256/` por manifestos de referrer com `Subject.Digest == alvo` e camadas cujo
+  mediaType começa com `application/vnd.dev.sigstore.bundle`.
+- Isso casa com o armazenamento do cosign v3 (referrers OCI 1.1 + novo bundle, acima): o layout
+  da opção B **não** regrava tags `.sig`/`.att`; ele traz os mesmos manifestos de referrer que o
+  ECR serve, por `subject`, e só acrescenta a annotation `kind` que nomeia o alvo. O caminho
+  legado (`layout.SignedImageIndex`, com annotations `.../sigs` e `.../atts`) não é usado.
+- Por isso a pré-busca (`pipeline/scripts/prefetch_candidate.py`) usa `ListImageReferrers`
+  (autorizada por `ecr:BatchGetImage`; no botocore 1.43.114) no digest do índice (assinatura e
+  provenance) e no de cada manifesto por plataforma (SBOMs), e grava cada manifesto de referrer e
+  seus blobs em `blobs/sha256/`, provando cada objeto por digest e que o referrer aponta de volta
+  ao seu subject. Lista vazia nunca vira sucesso: sem bundle no layout, o cosign offline falha
+  fechado e o TRUST fica não verificado.
+
+## Opção B: ligação na composição e no workflow
+
+- `composition.py` liga a opção B **só quando os layouts pré-buscados existem** em
+  `/opt/factory-v2/layouts/<artifact>/<digest>` no runner: aí monta o
+  `NoNetworkNamespaceConfinement` (provado por `preflight`, que roda `ip route show` no namespace
+  `--net` e exige tabela de rotas vazia) e um resolvedor `local_layout` por candidato. Sem o
+  diretório — toda alternativa que não a B — não há confinamento nem layout, e o verificador fica
+  `Indeterminate` (fail-closed), como antes. A ligação, portanto, pressupõe a B sem forçá-la.
+- `promote-dev.yml` ganha passos **gated** por `vars.FACTORY_V2_DEV_OPTION_B == 'true'`: instalar
+  cosign e Trivy pinados em `/opt/factory-v2/bin` (ambos conferidos contra o SHA-256 literal),
+  baixar o banco do Trivy e o trusted root do Sigstore **fora** do confinamento com origem e hash
+  registrados, provar o namespace sem rota, e — entre o plan e o promote — rodar a pré-busca por
+  imagem (os digests vêm de `release.images` do relatório do plan, CL-09 §9.4). Inertes enquanto a
+  variável não for `true`.
+
+### Quatro correções do commit 4 (confirmadas na fonte)
+
+1. **Trusted root precisa de `--with-default-services`.** `cosign trusted-root create` sem flags
+   monta um trusted root **vazio** (só o `mediaType`); o TUF público (Fulcio, Rekor, CT log) só
+   entra com `--with-default-services` (default `false`, cosign v3.1.3
+   `cmd/cosign/cli/options/trustedroot.go`). Sem ele a verificação offline nunca passa. O workflow
+   usa o flag e **falha fechado** se o conteúdo não tiver ao menos uma `certificateAuthority`, um
+   `tlog` e um `ctlog`, com o sha256 registrado.
+2. **O Trivy não lê o caminho com `:` e ignora `--platform` no `--input`.** Na v0.72.0 `--input`
+   corta o caminho no primeiro `:`/`@` (`pkg/fanal/image/archive.go`, `tryOCI`), e `getOCIImage`
+   pega o primeiro manifesto do índice aninhado sem olhar `--platform`. Por isso a composição
+   monta, por plataforma, uma **view de um manifesto só** (como a J1 faz em `scan_counts.py` via
+   `oci_artifact.py`), num caminho **sem `:`**, e passa `--input <view>`. O resolvedor `local_layout`
+   é por `(artifact, digest, plataforma)`; a `ArtifactName` continua amarrada à referência exata.
+3. **O namespace sem rede é bloqueado no runner sem privilégio.** No ubuntu-24.04 hospedado,
+   `kernel.apparmor_restrict_unprivileged_userns=1` faz `unshare --net --map-root-user` sem sudo
+   falhar com "Operation not permitted" (actions/runner-images#10443, só workaround; o PR que
+   mudaria o default foi fechado). O confinamento passa a criar o netns como root e baixar para o
+   uid do runner: `sudo unshare --net -- setpriv --reuid=<uid> --regid=<gid> --init-groups -- <ferramenta>`,
+   sem tocar no sysctl. O `preflight` exige exit 0, rota vazia, só `lo` e `id -u` dentro ≠ 0, e
+   confirma que o uid baixado lê o banco e o trusted root instalados com sudo.
+4. **Origem do banco do Trivy.** A v0.72.0 tenta `mirror.gcr.io/aquasec/trivy-db:2` antes de
+   `ghcr.io` (`pkg/flag/db_flags.go`). O workflow passa `--db-repository ghcr.io/aquasecurity/trivy-db:2`
+   explícito e grava exatamente essa origem, o `metadata.json` (Version, UpdatedAt, NextUpdate,
+   DownloadedAt) e o sha256.
+
+Endurecimento no mesmo commit: o SHA-256 do tarball do Trivy fixado no workflow (o `checksums.txt`
+da mesma release só detecta corrupção); e uma entrada de índice **sem** `platform` falha fechado na
+pré-busca, em vez de ser pulada.
+
+Reprodução local (defeito 2): com o Trivy **0.74.0 (darwin)** disponível — não o pin 0.72.0
+(linux) —, `--input` sobre o caminho com `sha256:` falha (rc 1), e cada view de uma plataforma
+construída por `composition._platform_view` dá `ImageConfig.architecture` correta (amd64 e arm64),
+com a `ArtifactName` na referência exata. O comportamento de `--input`/`tryOCI` e da view por
+manifesto é da mesma família; a confirmação no pin exato fica no run do executor.
 
 ## O que os gates não cobrem
 

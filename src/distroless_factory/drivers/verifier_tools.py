@@ -85,6 +85,7 @@ What the run proves, in ``ToolCompletion``, and what it does not:
   The real tools remain the M3-11 proof.
 - Unix only.
 """
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -105,6 +106,133 @@ _CLOCK_ATTEMPTS = 1_000_000
 _DECLARED_PROOFS = frozenset()
 
 
+def _default_no_network_wrapper():
+    """``sudo unshare --net -- setpriv ...`` that creates the netns as root and drops to this uid.
+
+    On a hosted ubuntu-24.04 runner ``kernel.apparmor_restrict_unprivileged_userns=1`` makes an
+    unprivileged ``unshare --net --map-root-user`` fail with "Operation not permitted" (GitHub
+    actions/runner-images#10443, workaround only; the PR that would change the default was closed).
+    Creating the network namespace as root (``sudo unshare --net``) and then dropping to the
+    runner's own uid/gid with ``setpriv`` works with or without that restriction and touches no
+    sysctl. The tool runs unprivileged over the no-network namespace, and still reads the Trivy
+    database and trusted root that were installed with sudo (world-readable).
+    """
+    return ('/usr/bin/sudo', '/usr/bin/unshare', '--net', '--', '/usr/bin/setpriv',
+            f'--reuid={os.getuid()}', f'--regid={os.getgid()}', '--init-groups', '--')
+
+
+class NoNetworkNamespaceConfinement:
+    """Run a process in a new network namespace left with only loopback — no route out (option B).
+
+    Mechanism: the process is wrapped in ``sudo unshare --net -- setpriv --reuid=<uid>
+    --regid=<gid> --init-groups --``. A fresh network namespace starts with only a loopback device
+    that is *down*, and no default route; nothing in the wrapped command brings up an interface or
+    adds a route. The namespace is created as root (so the AppArmor restriction on unprivileged
+    user namespaces does not block it) and the tool then drops to the runner's own uid/gid, so it
+    runs unprivileged. The tool (Trivy or cosign) has no way to reach any host — E5 by
+    construction, not by an allowlist to check afterwards — and it runs over the pre-fetched local
+    OCI layout with no credential. ``proven()`` is true once the mechanism is verified present on
+    the runner by ``preflight``, which runs the wrapper over ``ip route show`` and asserts the run
+    succeeded, the routing table is empty, only ``lo`` is present and the inner uid is not 0; any
+    deviation leaves the confinement unproven. The class carries that verified flag.
+
+    What it does not cover: a tool with a capability that creates an interface or a route inside
+    the namespace (none of the pinned tools do, and the tool runs as the unprivileged runner uid);
+    a descendant that outlives the tool; the host that served the layers during the *pre-fetch*
+    (that is a separate, signed-API step outside this confined process); and the kernel/unshare
+    implementation itself. It confines the network only: the isolated-directory and secret
+    handling are the driver's.
+    """
+
+    __slots__ = ('_wrapper', '_verified')
+
+    def __init__(self, wrapper: tuple[str, ...] | None = None, *, verified: bool = False) -> None:
+        wrapper = _default_no_network_wrapper() if wrapper is None else wrapper
+        if not isinstance(wrapper, tuple) or not wrapper or not all(
+                isinstance(part, str) and part and '\x00' not in part for part in wrapper):
+            raise ValueError('wrapper must be a non-empty tuple of text')
+        if type(verified) is not bool:
+            raise TypeError('verified must be a bool')
+        self._wrapper = wrapper
+        self._verified = verified
+
+    def wrap(self, argv, environment=None):
+        """``argv`` prefixed with the no-network wrapper, rebuilding ``environment`` after the drop.
+
+        ``sudo`` resets the environment (``env_reset``: HOME=/root, SUDO_*), so the env the driver
+        built would never reach the tool. After ``unshare`` and ``setpriv`` drop to the runner uid,
+        ``/usr/bin/env -i K=V ...`` re-establishes exactly the driver's environment and nothing
+        else, so the documented guarantee (PATH, an empty HOME/DOCKER_CONFIG in the isolated dir,
+        ``AWS_EC2_METADATA_DISABLED``, the call's secrets, and no inheritance) holds inside the
+        confinement. ``environment`` None keeps the bare wrapper (used only where no env is needed).
+        """
+        if not environment:
+            return (*self._wrapper, *argv)
+        assignments = tuple(f'{key}={value}' for key, value in environment.items())
+        return (*self._wrapper, '/usr/bin/env', '-i', *assignments, *argv)
+
+    def proven(self) -> bool:
+        """Whether the no-network mechanism was verified present on this runner before the run."""
+        return self._verified
+
+    # The probe prints one field per line: ``R=`` the route table (its own newlines folded to ``;``
+    # so an empty table gives exactly ``R=``), ``L=`` the comma-joined interface names, ``U=`` the
+    # effective uid. Each printf ends the line itself, so an empty command substitution never
+    # collapses two fields onto one line (the defect of the earlier ``printf R=`` with no newline).
+    _PROBE_SCRIPT = (
+        "printf 'R=%s\\n' \"$(/sbin/ip -o route show | /usr/bin/tr '\\n' ';')\"; "
+        "printf 'L=%s\\n' \"$(/sbin/ip -o link show | /usr/bin/awk -F': ' '{print $2}' | /usr/bin/paste -sd, -)\"; "
+        "printf 'U=%s\\n' \"$(/usr/bin/id -u)\"")
+
+    @classmethod
+    def preflight(cls, wrapper: tuple[str, ...] | None = None, *,
+                  probe_argv: tuple[str, ...] = ('/bin/sh', '-c', _PROBE_SCRIPT),
+                  runner=subprocess.run):
+        """Build a confinement whose ``verified`` reflects an actual no-network check on this runner.
+
+        It runs the wrapper over a probe that prints the routing table (``R=``), the interface
+        names (``L=``) and the effective uid (``U=``) inside the namespace. ``verified`` is true
+        only when the wrapper exits 0 **and** the routing table is empty, the only interface is
+        ``lo``, and the uid is not 0 (``setpriv`` dropped the privilege). A fresh ``--net``
+        namespace has only a down loopback and no route; any route, any other interface, a non-zero
+        exit, or a uid of 0 means the namespace or the drop did not hold, and E5 is not claimed. No
+        ``|| true`` hides a failure: the exit status is required to be 0.
+
+        ``runner`` and ``probe_argv`` are injected so a test can feed a namespace that still has a
+        route (or a failing unshare) without privileges; in the workflow the defaults run the real
+        check. ``wrapper`` defaults to the sudo+setpriv form.
+        """
+        wrapper = _default_no_network_wrapper() if wrapper is None else wrapper
+        verified = False
+        try:
+            completed = runner((*wrapper, *probe_argv), stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return cls(wrapper, verified=False)
+        if completed.returncode == 0:
+            verified = _no_network_probe_holds(completed.stdout)
+        return cls(wrapper, verified=verified)
+
+
+def _no_network_probe_holds(stdout: bytes) -> bool:
+    """True when the probe output shows an empty route table, only ``lo``, and a non-root uid.
+
+    The probe prints one field per line. ``R=`` carries the route table with its newlines folded to
+    ``;``, so an empty table is exactly ``R=`` (any content means a route leaked). ``L=`` is the
+    comma-joined interface names. All three lines must be present, or the probe did not run as
+    expected and nothing is proven.
+    """
+    routes = links = uid = None
+    for line in stdout.decode('utf-8', 'replace').splitlines():
+        if line.startswith('R='):
+            routes = line[2:].strip().strip(';')
+        elif line.startswith('L='):
+            links = [name for name in line[2:].strip().strip(',').split(',') if name]
+        elif line.startswith('U='):
+            uid = line[2:].strip()
+    return routes == '' and links == ['lo'] and uid not in (None, '', '0')
+
+
 class _State(NamedTuple):
     device: int
     inode: int
@@ -116,12 +244,23 @@ class _State(NamedTuple):
 
 
 class SubprocessVerifierTools:
-    """VerifierTools that runs each pinned tool as a child process with a minimal environment."""
+    """VerifierTools that runs each pinned tool as a child process with a minimal environment.
 
-    __slots__ = ('_prefixes', '_search_path')
+    Confinement (option B of opcoes-e5-e1.md): an optional injected ``NetworkConfinement`` runs
+    the process with no network (a network namespace left with only the loopback, no default
+    route) and proves it afterwards. When one is configured, this driver declares
+    ``REGISTRY_CONTACT_CONFINED`` (E5, every run) and ``SECRET_NEVER_WRITTEN`` (E1) only for a run
+    that received no secret — option B's offline scan and verify over the pre-fetched local layout
+    take no credential, so the run needs no secret. A run that still carried a secret would need
+    E1 proven for a held credential, which this network confinement does not establish, so the
+    driver does not declare it for that case and the run is refused upstream. Without a
+    confinement the driver declares nothing and starts no process, as before.
+    """
+
+    __slots__ = ('_prefixes', '_search_path', '_confinement')
 
     def __init__(self, tools: tuple[tuple[Tool, tuple[str, ...]], ...], *,
-                 search_path: str = DEFAULT_SEARCH_PATH) -> None:
+                 search_path: str = DEFAULT_SEARCH_PATH, confinement=None) -> None:
         if not isinstance(tools, tuple) or not tools:
             raise TypeError('tools must be a non-empty tuple of (Tool, command prefix)')
         prefixes = {}
@@ -139,13 +278,27 @@ class SubprocessVerifierTools:
             prefixes[tool] = prefix
         if not isinstance(search_path, str) or not search_path or '\x00' in search_path:
             raise ValueError('the search path must be non-empty text')
+        if confinement is not None and not (hasattr(confinement, 'wrap') and hasattr(confinement, 'proven')):
+            raise TypeError('confinement must expose wrap(argv) and proven() or be None')
         self._prefixes = prefixes
         self._search_path = search_path
+        self._confinement = confinement
 
     @property
     def declared_proofs(self) -> frozenset:
-        """The proofs this driver establishes for every run before it starts: none."""
-        return _DECLARED_PROOFS
+        """The proofs this driver establishes before a run: none without a confinement; with one,
+        only ``REGISTRY_CONTACT_CONFINED`` (E5).
+
+        ``SECRET_NEVER_WRITTEN`` (E1) is never declared, so a run that carries a secret, whose
+        ``_needed`` includes E1, is refused upstream: a network confinement does not prove a held
+        credential reaches no file. A run without a secret does not need E1 (``_needed`` omits it),
+        so option B's offline scan and verify — which take no credential — run under E5 alone, and
+        this driver sets ``secret_never_written`` true for them because there was no secret.
+        """
+        base = _DECLARED_PROOFS
+        if self._confinement is None:
+            return base
+        return base | frozenset({Proof.REGISTRY_CONTACT_CONFINED})
 
     def run(self, call: ToolCall) -> ToolCompletion:
         if type(call) is not ToolCall:
@@ -174,8 +327,14 @@ class SubprocessVerifierTools:
             else:
                 environment = {'PATH': self._search_path, 'HOME': name, 'DOCKER_CONFIG': name,
                                'AWS_EC2_METADATA_DISABLED': 'true', **dict(pairs)}
+                argv = [*prefix, *call.arguments]
+                if self._confinement is not None:
+                    # Run with no network (a namespace with only loopback, no default route). The
+                    # environment is rebuilt inside the confinement (env -i after setpriv), because
+                    # sudo's env_reset would otherwise discard the env passed to subprocess.run.
+                    argv = list(self._confinement.wrap(argv, environment))
                 try:
-                    completed = subprocess.run([*prefix, *call.arguments], env=environment, cwd=name,
+                    completed = subprocess.run(argv, env=environment, cwd=name,
                                                stdin=subprocess.DEVNULL, capture_output=True,
                                                timeout=call.timeout_seconds, check=False, close_fds=True)
                 except subprocess.TimeoutExpired:
@@ -189,9 +348,13 @@ class SubprocessVerifierTools:
         # Raised outside the handler: the exception carries no context with the tool's output.
         if failure is not None:
             raise failure
-        # E1 holds trivially without a secret, and is never claimed with one; E5 is never claimed.
+        # E5 is claimed only when the confinement proves the run reached no network (only loopback,
+        # no route); without a confinement it is never claimed. E1 holds trivially without a secret,
+        # and this driver never runs a secret-carrying run under the network confinement (not
+        # declared), so secret_never_written is simply "there was no secret".
+        confined = self._confinement is not None and bool(self._confinement.proven())
         return ToolCompletion(completed.returncode, completed.stdout, completed.stderr, untouched,
-                              secret_never_written=not pairs, registry_contact_confined=False)
+                              secret_never_written=not pairs, registry_contact_confined=confined)
 
 
 def _state(directory):

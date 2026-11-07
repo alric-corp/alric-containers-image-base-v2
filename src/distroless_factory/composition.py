@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 import hashlib
+import json
 import os
 import re
 import stat
@@ -66,6 +67,13 @@ VERIFIER_TRIVY_PIN = '0.72.0'
 VERIFIER_DATABASE_DIRECTORY = '/opt/factory-v2/trivy-db'
 VERIFIER_COSIGN_PATH = '/opt/factory-v2/bin/cosign'
 VERIFIER_TRIVY_PATH = '/opt/factory-v2/bin/trivy'
+# Option B of the E5/E1 confinement: the promote-dev workflow pre-fetches each candidate's OCI
+# layout by digest, under VERIFIER_LAYOUT_DIRECTORY/<artifact>/<digest>, before the confined run.
+# The composition turns option B on only when that directory exists on the runner (so the other
+# alternatives leave the remote scan unchanged); without it, no confinement and no local layout,
+# and the verifier stays fail-closed (Indeterminate) as before. These are fixed values, not
+# configuration, so no new config field is introduced.
+VERIFIER_LAYOUT_DIRECTORY = '/opt/factory-v2/layouts'
 ACCEPTED_SIGNER_IDENTITY = ('https://github.com/alric-corp/alric-containers-image-base-v2'
                             '/.github/workflows/sign-dev.yml@refs/heads/develop')
 # §6.2: after the two bucket checks, registry-repositories and then the checks of the other
@@ -565,15 +573,110 @@ def _default_verifier(aws, session, configuration):
     repositories = tuple((artifact, configuration.registry.repository_prefix + artifact)
                          for artifact in catalog_artifacts())
     verifier_destination = VerifierDestination(configuration.environment, registry_host, repositories)
+    # Option B is on only when the pre-fetched layouts exist on the runner; otherwise no
+    # confinement and no local layout, so TRUST and SCAN stay Indeterminate (fail-closed) as before.
+    confinement, local_layout = _option_b_confinement_and_layout()
     tools = SubprocessVerifierTools(((Tool.COSIGN, (VERIFIER_COSIGN_PATH,)),
-                                     (Tool.TRIVY, (VERIFIER_TRIVY_PATH,))))
+                                     (Tool.TRIVY, (VERIFIER_TRIVY_PATH,))), confinement=confinement)
     verifier = build_dev_verifier(
         destinations=(verifier_destination,), index=index, tools=tools,
         pins=ToolPins(cosign=VERIFIER_COSIGN_PIN, trivy=VERIFIER_TRIVY_PIN),
         database_directory=VERIFIER_DATABASE_DIRECTORY,
         accepted_signer=AcceptedSigner(ACCEPTED_SIGNER_IDENTITY),
-        manifest_digests=index.manifest_digests)
+        manifest_digests=index.manifest_digests, local_layout=local_layout)
     return BackendParts(verifier)
+
+
+_PLATFORM_ARCH = {'linux/amd64': 'amd64', 'linux/arm64': 'arm64'}
+_OCI_INDEX_MEDIA_TYPES = ('application/vnd.oci.image.index.v1+json',
+                          'application/vnd.docker.distribution.manifest.list.v2+json')
+_HEX64 = re.compile(r'[0-9a-f]{64}')
+
+
+def _option_b_confinement_and_layout():
+    """Option B's confinement and local-layout resolver when the pre-fetched layouts exist, else None, None.
+
+    The workflow builds the layouts under VERIFIER_LAYOUT_DIRECTORY/<artifact>/<digest> before the
+    confined run (a separate signed-API step). When that directory is present, the composition runs
+    the tools in a no-network namespace (verified by preflight) and resolves each candidate's layout
+    there; the scan reads it offline and takes no credential. When it is absent — every alternative
+    other than option B — both are None, the tools transport declares no proof and the verifier
+    stays fail-closed. So the wiring presupposes option B but does not force it.
+    """
+    from distroless_factory.drivers.verifier_tools import NoNetworkNamespaceConfinement
+    if not os.path.isdir(VERIFIER_LAYOUT_DIRECTORY):
+        return None, None
+    confinement = NoNetworkNamespaceConfinement.preflight()
+
+    def resolve(_environment, artifact, digest, platform):
+        """A single-platform view of the pre-fetched layout for ``platform``, or None (fail-closed).
+
+        The resolver is called once per platform. Trivy's ``--input`` reads the first manifest of a
+        layout and ignores ``--platform``, and cuts the path at the first ``:``; so this builds, in
+        a path with no ``:``, a view index.json holding exactly the one manifest of ``platform`` and
+        a symlink to the pre-fetched blobs. None when the candidate was not pre-fetched or has no
+        such platform, which the verifier reads as Indeterminate (fail-closed).
+        """
+        candidate = os.path.join(VERIFIER_LAYOUT_DIRECTORY, artifact, digest)
+        if not os.path.isdir(candidate) or not _HEX64.fullmatch(digest.split(':', 1)[-1]):
+            return None
+        view = os.path.join(VERIFIER_LAYOUT_DIRECTORY, '.views', artifact,
+                            digest.split(':', 1)[-1], _PLATFORM_ARCH.get(platform, platform))
+        return _platform_view(candidate, platform, view)
+
+    return confinement, resolve
+
+
+def _platform_view(layout, platform, destination):
+    """A colon-free OCI layout exposing only ``platform`` of the pre-fetched ``layout``, or None.
+
+    Reads the layout's single index entry, loads the index blob, keeps the one manifest whose
+    platform matches, and writes a view with that manifest in index.json plus a symlink to the
+    pre-fetched blobs (the view reuses the proven blobs; it copies no bytes). Returns the view path
+    or None when the layout is malformed or the platform is absent/ambiguous, so the caller fails
+    closed. It never follows a symlink in the layout's own metadata files.
+    """
+    arch = _PLATFORM_ARCH.get(platform)
+    if arch is None:
+        return None
+    try:
+        entries = json.loads(_read_regular(os.path.join(layout, 'index.json')))['manifests']
+        if len(entries) != 1 or entries[0].get('mediaType') not in _OCI_INDEX_MEDIA_TYPES:
+            return None
+        index_hex = entries[0]['digest'].split(':', 1)[-1]
+        if not _HEX64.fullmatch(index_hex):
+            return None
+        index = json.loads(_read_regular(os.path.join(layout, 'blobs', 'sha256', index_hex)))
+        if index.get('mediaType') not in _OCI_INDEX_MEDIA_TYPES:
+            return None
+        matches = [m for m in index.get('manifests', [])
+                   if isinstance(m, dict) and isinstance(m.get('platform'), dict)
+                   and m['platform'].get('os') == 'linux' and m['platform'].get('architecture') == arch]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if len(matches) != 1:
+        return None
+    os.makedirs(destination, exist_ok=True)
+    index_mediatype = index['mediaType']
+    with open(os.path.join(destination, 'index.json'), 'w', encoding='utf-8') as handle:
+        json.dump({'schemaVersion': 2, 'mediaType': index_mediatype, 'manifests': matches}, handle)
+    with open(os.path.join(destination, 'oci-layout'), 'w', encoding='utf-8') as handle:
+        handle.write('{"imageLayoutVersion":"1.0.0"}')
+    blobs = os.path.join(destination, 'blobs')
+    source_blobs = os.path.join(layout, 'blobs')
+    if os.path.islink(blobs) or os.path.exists(blobs):
+        os.remove(blobs) if os.path.islink(blobs) else None
+    if not os.path.exists(blobs):
+        os.symlink(source_blobs, blobs, target_is_directory=True)
+    return destination
+
+
+def _read_regular(path):
+    """The bytes of a regular file, refusing a symbolic link (the layout metadata must not be one)."""
+    if os.path.islink(path):
+        raise ValueError(f'{path} is a symbolic link')
+    with open(path, 'rb') as handle:
+        return handle.read()
 
 
 def _registry_contribution(parts, configuration, digest):

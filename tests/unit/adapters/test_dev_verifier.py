@@ -58,6 +58,21 @@ class BuildDevVerifierTests(unittest.TestCase):
                 pins=ToolPins(cosign='v3.1.3', trivy='0.74.0'),
                 database_directory='relative/dir', accepted_signer=self.accepted)
 
+    def test_the_local_layout_resolver_is_forwarded_to_the_verifier(self):
+        # Option B: the per-platform resolver reaches the verifier so each scan reads its view.
+        def resolver(environment, artifact, digest, platform):
+            return f'/opt/factory-v2/layouts/.views/{artifact}/{platform}'
+        built = dev_verifier.build_dev_verifier(
+            destinations=(_dev_destination(),), index=self.index, tools=self.tools,
+            pins=ToolPins(cosign='v3.1.3', trivy='0.74.0'),
+            database_directory='/nonexistent/verifier-database', accepted_signer=self.accepted,
+            local_layout=resolver)
+        self.assertIs(built._local_layout, resolver)
+
+    def test_without_option_b_the_verifier_has_no_local_layout(self):
+        # Every alternative other than option B: no resolver, so the remote scan is unchanged.
+        self.assertIsNone(self._build()._local_layout)
+
 
 if __name__ == '__main__':
     unittest.main()

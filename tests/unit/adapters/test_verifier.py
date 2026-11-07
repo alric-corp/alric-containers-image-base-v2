@@ -143,6 +143,29 @@ class PassedPathTests(VerifierCase):
                 self.assertNotIn('--ignore-unfixed', call.arguments)
                 self.assertNotIn('--exit-code', call.arguments)
 
+    def test_option_b_reads_a_per_platform_view_with_input_and_no_remote_source(self):
+        # The resolver is called once per platform and returns a colon-free view path; the scan
+        # uses --input <view> (not --image-src remote), and the report binds to that path.
+        seen = []
+        def resolver(environment, artifact, digest, platform):
+            seen.append(platform)
+            return f'/opt/factory-v2/layouts/.views/{artifact}/{platform.replace("/", "_")}'
+        self.build(local_layout=resolver)
+        self.verify()
+        self.assertEqual(seen, list(PLATFORMS))   # once per platform
+        for call in self.tools.scans():
+            self.assertIn('--input', call.arguments)
+            self.assertNotIn('--image-src', call.arguments)
+            self.assertTrue(call.arguments[-1].startswith('/opt/factory-v2/layouts/.views/'))
+            self.assertNotIn(':', call.arguments[-1])
+
+    def test_option_b_rejects_a_resolver_result_with_a_colon(self):
+        # Trivy cuts an --input path at the first ':'; a path with one is fail-closed Indeterminate.
+        def resolver(environment, artifact, digest, platform):
+            return f'/opt/factory-v2/layouts/{artifact}/{digest}'   # digest carries 'sha256:'
+        self.build(local_layout=resolver)
+        self.assertNeverPassed()
+
     def test_one_tool_call_per_platform_and_three_version_reads(self):
         self.build(index=Index(platforms=('linux/amd64', 'linux/arm64', 'linux/arm/v7')))
         tools = self.tools
