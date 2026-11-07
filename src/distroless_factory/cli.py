@@ -90,6 +90,13 @@ def _window(text):
     return text
 
 
+def _digest_arg(text):
+    """A sha256 index digest, ``sha256:<64 lowercase hex>``."""
+    if re.fullmatch(r'sha256:[0-9a-f]{64}', text) is None:
+        raise argparse.ArgumentTypeError(f'{text!r} must be sha256:<64 lowercase hex>')
+    return text
+
+
 def _instant_arg(text):
     """An RFC 3339 instant with an offset (the approval time); a naive value is refused."""
     try:
@@ -151,6 +158,10 @@ def parser():
     approve.add_argument('--release', required=True, type=_release, metavar='REF')
     approve.add_argument('--approver', required=True, metavar='IDENTITY')
     approve.add_argument('--approved-at', required=True, type=_instant_arg, metavar='RFC3339')
+    # The Owner's explicit assent binds the exact release AND its member digests: the two expected
+    # index digests are checked against the registered Release before the approval is written.
+    approve.add_argument('--go-digest', required=True, type=_digest_arg, metavar='SHA256')
+    approve.add_argument('--go-dev-digest', required=True, type=_digest_arg, metavar='SHA256')
     root.writers = {'register-release': register, 'approve': approve}
     return root
 
@@ -702,14 +713,31 @@ def _run_writer(args, make_records, wall_clock):
             if units != ['go1-26']:
                 raise _Stop(INVALID_INVOCATION, 'RELEASE',
                             f'--release {args.release}: the registered unit is {units}, not the go1-26 unit')
+            # The Owner's explicit assent binds the exact members and their digests: the registered
+            # Release must have exactly go1-26 and go1-26-dev, with the two expected index digests.
+            members = {image.artifact: image.digest for image in registered.release.images}
+            if list(members) != ['go1-26', 'go1-26-dev']:
+                raise _Stop(INVALID_INVOCATION, 'RELEASE',
+                            f'--release {args.release}: the members are {list(members)}, not go1-26 and go1-26-dev')
+            expected = {'go1-26': args.go_digest, 'go1-26-dev': args.go_dev_digest}
+            diverged = [name for name, digest in expected.items() if members[name] != digest]
+            if diverged:
+                raise _Stop(INVALID_INVOCATION, 'RELEASE',
+                            f'--release {args.release}: the registered digest of {", ".join(diverged)} '
+                            'differs from the one given')
+            from distroless_factory.adapters.release_codec import encode_release
+            release_sha256 = hashlib.sha256(
+                encode_release(registered.release, registered.provenance)).hexdigest()
             approval = Approval(ref, environment, args.approved_at)
             outcome = adapter.create_approval(approval, args.approver)
             record = adapter.approval_record(ref, environment)
             if record is None or record.approval != approval or record.approver != args.approver:
                 raise _Stop(NOT_CONCLUDED, 'READ_BACK', 'the read-back does not match the registered approval')
+            # Binding evidence in the report (CL-12 schema unchanged): the release, the two digests,
+            # the SHA-256 of the re-read Release bytes, and the approver (login:actor_id).
             readback = {'release_id': str(ref.release_id), 'approver': record.approver,
-                        'approved_at': _instant(approval.approved_at),
-                        'digests': {image.artifact: image.digest for image in registered.release.images}}
+                        'approved_at': _instant(approval.approved_at), 'digests': members,
+                        'release_sha256': release_sha256}
             detail = f'approval of {ref.release_id} by {args.approver} registered ({outcome.value}) and read back'
     except _Stop as stop:
         code, detail = stop.code, f'{stop.kind}: {stop.detail}'
