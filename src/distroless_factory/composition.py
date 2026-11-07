@@ -74,6 +74,9 @@ VERIFIER_TRIVY_PATH = '/opt/factory-v2/bin/trivy'
 # and the verifier stays fail-closed (Indeterminate) as before. These are fixed values, not
 # configuration, so no new config field is introduced.
 VERIFIER_LAYOUT_DIRECTORY = '/opt/factory-v2/layouts'
+# The Sigstore trusted root the workflow fetches (with --with-default-services) outside the
+# confinement; cosign reads it offline with --trusted-root. A fixed value, not configuration.
+VERIFIER_TRUSTED_ROOT = '/opt/factory-v2/trusted_root.json'
 ACCEPTED_SIGNER_IDENTITY = ('https://github.com/alric-corp/alric-containers-image-base-v2'
                             '/.github/workflows/sign-dev.yml@refs/heads/develop')
 # §6.2: after the two bucket checks, registry-repositories and then the checks of the other
@@ -575,7 +578,7 @@ def _default_verifier(aws, session, configuration):
     verifier_destination = VerifierDestination(configuration.environment, registry_host, repositories)
     # Option B is on only when the pre-fetched layouts exist on the runner; otherwise no
     # confinement and no local layout, so TRUST and SCAN stay Indeterminate (fail-closed) as before.
-    confinement, local_layout = _option_b_confinement_and_layout()
+    confinement, scan_layout, trust_layout, trusted_root = _option_b_confinement_and_layout()
     tools = SubprocessVerifierTools(((Tool.COSIGN, (VERIFIER_COSIGN_PATH,)),
                                      (Tool.TRIVY, (VERIFIER_TRIVY_PATH,))), confinement=confinement)
     verifier = build_dev_verifier(
@@ -583,7 +586,8 @@ def _default_verifier(aws, session, configuration):
         pins=ToolPins(cosign=VERIFIER_COSIGN_PIN, trivy=VERIFIER_TRIVY_PIN),
         database_directory=VERIFIER_DATABASE_DIRECTORY,
         accepted_signer=AcceptedSigner(ACCEPTED_SIGNER_IDENTITY),
-        manifest_digests=index.manifest_digests, local_layout=local_layout)
+        manifest_digests=index.manifest_digests, local_layout=scan_layout,
+        trust_local_layout=trust_layout, trusted_root=trusted_root)
     return BackendParts(verifier)
 
 
@@ -594,37 +598,96 @@ _HEX64 = re.compile(r'[0-9a-f]{64}')
 
 
 def _option_b_confinement_and_layout():
-    """Option B's confinement and local-layout resolver when the pre-fetched layouts exist, else None, None.
+    """Option B's confinement and the SCAN/TRUST local-layout resolvers, else None, None, None, None.
 
-    The workflow builds the layouts under VERIFIER_LAYOUT_DIRECTORY/<artifact>/<digest> before the
-    confined run (a separate signed-API step). When that directory is present, the composition runs
-    the tools in a no-network namespace (verified by preflight) and resolves each candidate's layout
-    there; the scan reads it offline and takes no credential. When it is absent — every alternative
-    other than option B — both are None, the tools transport declares no proof and the verifier
-    stays fail-closed. So the wiring presupposes option B but does not force it.
+    The workflow pre-fetches each candidate under VERIFIER_LAYOUT_DIRECTORY/<artifact>/<digest> and
+    the Sigstore root at VERIFIER_TRUSTED_ROOT before the confined run (a separate signed-API step).
+    When the layout directory is present, the composition runs the tools in a no-network namespace
+    (verified by preflight) and returns two resolvers and the trusted-root path:
+
+    - the SCAN resolver, a single-platform view by ``(environment, artifact, digest, platform)`` for
+      ``trivy --input`` (Trivy reads one manifest and ignores ``--platform``);
+    - the TRUST resolver, a per-subject view by ``(environment, artifact, subject_digest)`` for
+      ``cosign verify --local-image`` (the subject is the index digest for the signature, index SBOM
+      and provenance, and each manifest digest for its per-arch SBOM); cosign resolves the target of
+      a local layout from its ``kind=dev.cosignproject.cosign/image`` annotation, so each subject
+      gets its own view whose target is that subject, with that subject's referrer bundles.
+
+    When the directory is absent — every alternative other than option B — all four are None, the
+    tools transport declares no proof and the verifier stays fail-closed. So the wiring presupposes
+    option B but does not force it.
     """
     from distroless_factory.drivers.verifier_tools import NoNetworkNamespaceConfinement
     if not os.path.isdir(VERIFIER_LAYOUT_DIRECTORY):
-        return None, None
+        return None, None, None, None
     confinement = NoNetworkNamespaceConfinement.preflight()
 
-    def resolve(_environment, artifact, digest, platform):
-        """A single-platform view of the pre-fetched layout for ``platform``, or None (fail-closed).
-
-        The resolver is called once per platform. Trivy's ``--input`` reads the first manifest of a
-        layout and ignores ``--platform``, and cuts the path at the first ``:``; so this builds, in
-        a path with no ``:``, a view index.json holding exactly the one manifest of ``platform`` and
-        a symlink to the pre-fetched blobs. None when the candidate was not pre-fetched or has no
-        such platform, which the verifier reads as Indeterminate (fail-closed).
-        """
+    def scan_resolve(_environment, artifact, digest, platform):
+        """A single-platform view of the pre-fetched layout for ``platform``, or None (fail-closed)."""
         candidate = os.path.join(VERIFIER_LAYOUT_DIRECTORY, artifact, digest)
         if not os.path.isdir(candidate) or not _HEX64.fullmatch(digest.split(':', 1)[-1]):
             return None
         view = os.path.join(VERIFIER_LAYOUT_DIRECTORY, '.views', artifact,
-                            digest.split(':', 1)[-1], _PLATFORM_ARCH.get(platform, platform))
+                            digest.split(':', 1)[-1], 'scan-' + _PLATFORM_ARCH.get(platform, platform))
         return _platform_view(candidate, platform, view)
 
-    return confinement, resolve
+    def trust_resolve(_environment, artifact, subject_digest):
+        """A per-subject view whose cosign target is ``subject_digest``, or None (fail-closed).
+
+        ``subject_digest`` is the index digest (signature, index SBOM, provenance) or a per-arch
+        manifest digest (its SBOM). The candidate layout is always keyed by the index digest; the
+        view re-annotates ``subject_digest`` as the cosign ``kind=image`` target so its referrer
+        bundles (``Subject.Digest == subject_digest``) are the ones cosign verifies offline.
+        """
+        if not _HEX64.fullmatch(subject_digest.split(':', 1)[-1]):
+            return None
+        candidate = _candidate_for_subject(artifact, subject_digest)
+        if candidate is None:
+            return None
+        view = os.path.join(VERIFIER_LAYOUT_DIRECTORY, '.views', artifact, 'trust',
+                            subject_digest.split(':', 1)[-1])
+        return _subject_view(candidate, subject_digest, view)
+
+    return confinement, scan_resolve, trust_resolve, VERIFIER_TRUSTED_ROOT
+
+
+def _candidate_for_subject(artifact, subject_digest):
+    """The pre-fetched layout directory of ``artifact`` whose index or a per-arch manifest is
+    ``subject_digest``; None when none matches. Each candidate is keyed by its index digest, so a
+    per-arch manifest digest is found by reading each candidate's index for a matching manifest."""
+    artifact_dir = os.path.join(VERIFIER_LAYOUT_DIRECTORY, artifact)
+    if not os.path.isdir(artifact_dir):
+        return None
+    direct = os.path.join(artifact_dir, subject_digest)
+    if os.path.isdir(direct):
+        return direct   # the subject is the index digest
+    try:
+        names = sorted(os.listdir(artifact_dir))
+    except OSError:
+        return None
+    for name in names:
+        candidate = os.path.join(artifact_dir, name)
+        if name == '.views' or not os.path.isdir(candidate):
+            continue
+        if subject_digest in _index_manifest_digests(candidate):
+            return candidate
+    return None
+
+
+def _index_manifest_digests(layout):
+    """The per-platform manifest digests listed in ``layout``'s index, or () when unreadable."""
+    try:
+        entries = json.loads(_read_regular(os.path.join(layout, 'index.json')))['manifests']
+        if len(entries) != 1 or entries[0].get('mediaType') not in _OCI_INDEX_MEDIA_TYPES:
+            return ()
+        index_hex = entries[0]['digest'].split(':', 1)[-1]
+        if not _HEX64.fullmatch(index_hex):
+            return ()
+        index = json.loads(_read_regular(os.path.join(layout, 'blobs', 'sha256', index_hex)))
+        return tuple(m['digest'] for m in index.get('manifests', [])
+                     if isinstance(m, dict) and isinstance(m.get('digest'), str) and 'platform' in m)
+    except (OSError, ValueError, KeyError, TypeError):
+        return ()
 
 
 def _platform_view(layout, platform, destination):
@@ -656,18 +719,53 @@ def _platform_view(layout, platform, destination):
         return None
     if len(matches) != 1:
         return None
+    return _write_view(destination, layout, {'schemaVersion': 2, 'mediaType': index['mediaType'],
+                                             'manifests': matches})
+
+
+def _subject_view(layout, subject_digest, destination):
+    """A colon-free OCI layout whose cosign target is ``subject_digest``, or None (fail-closed).
+
+    cosign's offline reader (v3.1.3 ``getLocalBundleDescriptors``) resolves the target from the
+    ``index.json`` entry annotated ``kind=dev.cosignproject.cosign/image`` and then scans
+    ``blobs/sha256`` for referrer manifests whose ``Subject.Digest`` equals it. The pre-fetched
+    layout already holds every subject's referrer bundles in ``blobs/sha256``; this view only
+    writes an ``index.json`` whose single entry is ``subject_digest`` with that annotation and
+    symlinks the proven blobs (it copies no bytes). The subject descriptor's size is read from the
+    pre-fetched blob so the entry is well formed. Returns the view path, or None when the blob is
+    missing or malformed. It never follows a symlink in the layout's own metadata files.
+    """
+    hexd = subject_digest.split(':', 1)[-1]
+    if not _HEX64.fullmatch(hexd):
+        return None
+    subject_blob = os.path.join(layout, 'blobs', 'sha256', hexd)
+    try:
+        if os.path.islink(subject_blob):
+            return None
+        size = os.path.getsize(subject_blob)
+        media_type = json.loads(_read_regular(subject_blob)).get('mediaType')
+    except (OSError, ValueError):
+        return None
+    if not isinstance(media_type, str):
+        return None
+    entry = {'mediaType': media_type, 'digest': subject_digest, 'size': size,
+             'annotations': {'kind': 'dev.cosignproject.cosign/image'}}
+    return _write_view(destination, layout,
+                       {'schemaVersion': 2, 'mediaType': media_type, 'manifests': [entry]})
+
+
+def _write_view(destination, layout, index_json):
+    """Write ``index_json`` and oci-layout into ``destination`` and symlink the pre-fetched blobs."""
     os.makedirs(destination, exist_ok=True)
-    index_mediatype = index['mediaType']
     with open(os.path.join(destination, 'index.json'), 'w', encoding='utf-8') as handle:
-        json.dump({'schemaVersion': 2, 'mediaType': index_mediatype, 'manifests': matches}, handle)
+        json.dump(index_json, handle)
     with open(os.path.join(destination, 'oci-layout'), 'w', encoding='utf-8') as handle:
         handle.write('{"imageLayoutVersion":"1.0.0"}')
     blobs = os.path.join(destination, 'blobs')
-    source_blobs = os.path.join(layout, 'blobs')
-    if os.path.islink(blobs) or os.path.exists(blobs):
-        os.remove(blobs) if os.path.islink(blobs) else None
+    if os.path.islink(blobs):
+        os.remove(blobs)
     if not os.path.exists(blobs):
-        os.symlink(source_blobs, blobs, target_is_directory=True)
+        os.symlink(os.path.join(layout, 'blobs'), blobs, target_is_directory=True)
     return destination
 
 

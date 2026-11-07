@@ -155,5 +155,79 @@ class CosignTrustCheckTests(unittest.TestCase):
             AcceptedSigner('https://github.com/*/*/.github/workflows/*.yml@*')
 
 
+TRUSTED_ROOT = '/opt/factory-v2/trusted_root.json'
+
+
+class OptionBOfflineTrustTests(unittest.TestCase):
+    """Option B: cosign reads each subject's pre-fetched view offline, never the remote registry.
+
+    This is the defect the round fixes: without a local layout the TrustCheck ran
+    ``cosign verify <remote-reference>`` with no ``--local-image`` and no ``--trusted-root``, so
+    under the no-network, no-credential confinement it could never pass.
+    """
+
+    def setUp(self):
+        self.producer = ProducerIdentity('alric-corp/alric-containers-image-base-v2', 1424800881, 178685987)
+        self.accepted = AcceptedSigner(IDENTITY)
+        self.image = _image()
+
+    def _views(self):
+        """A trust resolver returning a per-subject colon-free view path, and the map it uses."""
+        views = {DIGEST: '/opt/factory-v2/layouts/.views/image-base-go1-26/trust/' + 'a' * 64,
+                 AMD64_DIGEST: '/opt/factory-v2/layouts/.views/image-base-go1-26/trust/' + 'c' * 64,
+                 ARM64_DIGEST: '/opt/factory-v2/layouts/.views/image-base-go1-26/trust/' + 'd' * 64}
+        def resolve(environment, artifact, subject_digest):
+            return views.get(subject_digest)
+        return resolve, views
+
+    def _check(self, runner, local_layout):
+        return CosignTrustCheck(runner, self.accepted, manifest_digests=_resolver,
+                                local_layout=local_layout, trusted_root=TRUSTED_ROOT).check(
+            Environment.DEV, self.producer, self.image, REFERENCE)
+
+    def test_every_cosign_run_reads_its_subject_view_offline_with_the_trusted_root(self):
+        runner = FakeRunner()
+        resolve, views = self._views()
+        conclusion = self._check(runner, resolve)
+        self.assertTrue(conclusion.satisfied, conclusion.detail)
+        self.assertEqual(len(runner.calls), 5)   # sig + index SPDX + provenance + amd64 SBOM + arm64 SBOM
+        for call in runner.calls:
+            # No remote reference and no ':' host reaches cosign; the layout is read with --local-image.
+            self.assertIn('--local-image', call.arguments)
+            self.assertIn('--trusted-root', call.arguments)
+            self.assertEqual(call.arguments[call.arguments.index('--trusted-root') + 1], TRUSTED_ROOT)
+            local = call.arguments[call.arguments.index('--local-image') + 1]
+            self.assertNotIn(':', local)
+            self.assertFalse(call.arguments[-1].startswith('712107929769'))   # never the remote ref
+        # The subjects: index (sig, index SPDX, provenance) then each manifest (its SBOM).
+        locals_used = [c.arguments[c.arguments.index('--local-image') + 1] for c in runner.calls]
+        self.assertEqual(locals_used[:3], [views[DIGEST]] * 3)
+        self.assertEqual(set(locals_used[3:]), {views[AMD64_DIGEST], views[ARM64_DIGEST]})
+
+    def test_a_subject_without_a_view_fails_closed(self):
+        # The amd64 subject has no pre-fetched view: the per-arch SBOM cannot be read -> not satisfied.
+        resolve, views = self._views()
+        del views[AMD64_DIGEST]
+        conclusion = self._check(FakeRunner(), resolve)
+        self.assertFalse(conclusion.satisfied)
+        self.assertIn('absolute path', conclusion.detail)
+
+    def test_a_resolver_returning_a_colon_path_fails_closed(self):
+        def resolve(environment, artifact, subject_digest):
+            return '/opt/factory-v2/layouts/image-base-go1-26/' + subject_digest   # carries 'sha256:'
+        conclusion = self._check(FakeRunner(), resolve)
+        self.assertFalse(conclusion.satisfied)
+        self.assertIn('without ":"', conclusion.detail)
+
+    def test_local_layout_and_trusted_root_are_option_b_together(self):
+        resolve, _ = self._views()
+        with self.assertRaises(ValueError):
+            CosignTrustCheck(FakeRunner(), self.accepted, local_layout=resolve)   # no trusted_root
+        with self.assertRaises(ValueError):
+            CosignTrustCheck(FakeRunner(), self.accepted, trusted_root=TRUSTED_ROOT)   # no resolver
+        with self.assertRaises(ValueError):
+            CosignTrustCheck(FakeRunner(), self.accepted, local_layout=resolve, trusted_root='relative')
+
+
 if __name__ == '__main__':
     unittest.main()

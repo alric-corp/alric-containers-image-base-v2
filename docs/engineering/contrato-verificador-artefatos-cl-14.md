@@ -271,11 +271,21 @@ Mecanismo (opção B):
   serve por `subject`, mais a annotation `kind` no alvo. Não usa o caminho legado (tags
   `.sig`/`.att`).
 - **Ferramenta sem rede**: `SubprocessVerifierTools` recebe um `NoNetworkNamespaceConfinement` que
-  roda o processo num namespace de rede sem rota (só `lo`, sem default route), sobre uma **view de
-  uma plataforma** do layout local. O scan usa `trivy image --input <view>` (sem `--image-src
-  remote`, sem `--ignore-unfixed`, para as vulnerabilidades sem correção ficarem no relatório) e o
-  cosign usa `--local-image --trusted-root`. Como o processo não tem rede, **não recebe
-  credencial**.
+  roda o processo num namespace de rede sem rota (só `lo`, sem default route), sobre uma view local.
+  O scan usa `trivy image --input <view-de-uma-plataforma>` (sem `--image-src remote`, sem
+  `--ignore-unfixed`, para as vulnerabilidades sem correção ficarem no relatório). O
+  `CosignTrustCheck` usa `cosign verify/verify-attestation --local-image <view-do-subject>
+  --trusted-root <root>`, uma view por subject (digest do índice e de cada manifesto por
+  arquitetura), porque o cosign resolve o alvo de um layout pela annotation
+  `kind=dev.cosignproject.cosign/image` e uma view só pode ter um alvo. Como o processo não tem
+  rede, **não recebe credencial**.
+- **Correção do TrustCheck offline (commit 1 de v2-171):** antes o `CosignTrustCheck` rodava
+  `cosign verify <referência-remota>` sem `--local-image` e sem `--trusted-root`; sob a opção B o
+  cosign não alcançava o registry nem tinha trusted root, então o TRUST **nunca concluía** PASSED
+  (só o scan lia o layout local). Agora o TrustCheck recebe um resolvedor de view por subject
+  (`local_layout(environment, artifact, subject_digest)`) e o caminho do trusted root, e roda
+  `--local-image --trusted-root` por subject; `local_layout` e `trusted_root` entram juntos (ambos
+  ou nenhum), e sem eles o TrustCheck mantém a referência remota (as outras alternativas do E5/E1).
 - **Correções do commit 4 (fonte citada):** (1) o trusted root é criado com
   `--with-default-services` (sem o flag o `cosign trusted-root create` v3.1.3 grava um root vazio) e
   o workflow falha fechado se faltar CA, tlog ou ctlog; (2) o Trivy v0.72.0 corta o `--input` no
