@@ -1,16 +1,28 @@
 # Register the DEV Release of the go1-26 unit (CL-12 recorte DEV), by manual dispatch.
 #
-# The executor dispatches this wrapper. One job, the only one that may request an OIDC token,
-# assumes the external operator role through the web-identity profile of CL-09 §3.4 and, in
-# order and only after seeing the previous step's exit status:
-#   1. read back the two member digests in the DEV ECR, by digest (no rebuild, no promotion);
-#   2. build the release record from the dispatch inputs and the confirmed digests;
-#   3. register the Release create-once and read it back (distroless-factory register-release).
-# A missing or divergent digest, or a missing evidence reference, stops the job before any write.
+# The executor dispatches this wrapper. The Release content is bound to the BUILD that produced
+# the images, never to the commit that dispatched this wrapper: the source commit, the two member
+# digests and the build-tag stamp all come from the origin build run, read back from GitHub and
+# the ECR, not typed into the dispatch (correction of v2-170; Conductor review of e6025e0).
 #
-# The signature reference comes from the sign-dev run of the gates worker; it is a dispatch
-# input and is never invented. This wrapper writes only the Release record in S3; it never
-# touches ECR except to read the two digests, never promotes, and never signs or scans.
+# One job, the only one that may request an OIDC token, in order and only after seeing the
+# previous step's exit status:
+#   1. resolve the origin run by id through the Actions API (actions: read): fail closed unless it
+#      is build-scan-publish-dev.yml, on develop, concluded success, at the informed attempt; read
+#      its head_sha (the build's source commit) and run_started_at (for the build-tag stamp);
+#   2. download the origin run's publish-evidence-<attempt> artifact and read published_digest per
+#      member repository: the digests of the release come from the build, not from the dispatch;
+#   3. read back the two member digests in the DEV ECR by digest (they exist and the manifest
+#      bytes hash to the digest), confirming the published-evidence digests against the registry;
+#   4. build the release record from the build's source commit, its digests and its stamp;
+#   5. register the Release create-once and read it back (distroless-factory register-release).
+# A wrong workflow, branch, conclusion or attempt; a missing artifact; or a digest that diverges
+# between the publish-evidence and the ECR stops the job before any write.
+#
+# The commit that dispatched this wrapper (inputs.sha) is only the revision of the pinned CLI
+# (CL-17 §5); it is recorded as such in the step summary, never as the release's source commit.
+# The signature reference comes from the sign-dev run; it is a dispatch input and is never
+# invented. This wrapper writes only the Release record; it never promotes, signs or scans.
 #
 # No identifier of an account, role or bucket is written here: they come from repository
 # variables (not masked by GitHub). No recurring schedule.
@@ -22,31 +34,19 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: Full commit SHA of the authorized release source; the head of the dispatched branch
+        description: Full commit SHA of the dispatched branch head; the revision of the pinned CLI only
         required: true
         type: string
       release:
-        description: Release id of the go1-26 unit, r<run>-a<attempt>
+        description: Release id of the go1-26 unit, r<run>-a<attempt> (equal to r<source_run>-a<source_attempt>)
         required: true
         type: string
       source_run:
-        description: GitHub Actions run id of the build that produced the images
+        description: GitHub Actions run id of the origin build (build-scan-publish-dev.yml)
         required: true
         type: string
       source_attempt:
-        description: Run attempt of that build
-        required: true
-        type: string
-      go_digest:
-        description: Index digest of image-base-go1-26, sha256:<64 hex>
-        required: true
-        type: string
-      go_dev_digest:
-        description: Index digest of image-base-go1-26-dev, sha256:<64 hex>
-        required: true
-        type: string
-      build_tag_stamp:
-        description: Build tag stamp of the images, DDMMAA-HHMM
+        description: Run attempt of the origin build
         required: true
         type: string
       build_evidence:
@@ -77,6 +77,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      actions: read   # read the origin run's metadata and download its evidence artifact
     # The same destination lock as the other DEV writers (KI-30 §8.6): one literal group per
     # destination. queue defaults keep at most one pending run and a newer dispatch cancels it.
     concurrency:
@@ -87,12 +88,11 @@ jobs:
       DISPATCH_RELEASE: ${{ inputs.release }}
       SOURCE_RUN: ${{ inputs.source_run }}
       SOURCE_ATTEMPT: ${{ inputs.source_attempt }}
-      GO_DIGEST: ${{ inputs.go_digest }}
-      GO_DEV_DIGEST: ${{ inputs.go_dev_digest }}
-      BUILD_TAG_STAMP: ${{ inputs.build_tag_stamp }}
       BUILD_EVIDENCE: ${{ inputs.build_evidence }}
       SCAN_EVIDENCE: ${{ inputs.scan_evidence }}
       SIGNATURE: ${{ inputs.signature }}
+      BUILD_WORKFLOW: build-scan-publish-dev.yml
+      SOURCE_BRANCH: develop
       FACTORY_PUBLIC_VERSION: 0.1.0.dev0
     steps:
       - name: Record the start of the run
@@ -100,8 +100,8 @@ jobs:
         run: |
           {
             echo "run ${GITHUB_RUN_ID} attempt ${GITHUB_RUN_ATTEMPT}, event ${GITHUB_EVENT_NAME}"
-            echo "ref ${GITHUB_REF} at ${GITHUB_SHA}"
-            echo "release ${DISPATCH_RELEASE} from build run ${SOURCE_RUN} attempt ${SOURCE_ATTEMPT}"
+            echo "dispatch commit (pinned CLI revision only) ${DISPATCH_SHA}"
+            echo "release ${DISPATCH_RELEASE} from origin build run ${SOURCE_RUN} attempt ${SOURCE_ATTEMPT}"
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Check the dispatch inputs
@@ -116,16 +116,84 @@ jobs:
           [[ "$DISPATCH_RELEASE" =~ ^r[1-9][0-9]*-a[1-9][0-9]*$ ]] || fail "release must be r<run>-a<attempt>"
           [[ "$SOURCE_RUN" =~ ^[1-9][0-9]*$ ]] || fail "source_run must be a positive integer"
           [[ "$SOURCE_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || fail "source_attempt must be a positive integer"
-          [[ "$DISPATCH_RELEASE" = "r${SOURCE_RUN}-a${SOURCE_ATTEMPT}" ]] || fail "release must equal r<source_run>-a<source_attempt>"
-          for d in "$GO_DIGEST" "$GO_DEV_DIGEST"; do
-            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "a digest is not sha256:<64 hex>"
-          done
-          [[ "$BUILD_TAG_STAMP" =~ ^[0-9]{6}-[0-9]{4}$ ]] || fail "build_tag_stamp must be DDMMAA-HHMM"
+          [ "$DISPATCH_RELEASE" = "r${SOURCE_RUN}-a${SOURCE_ATTEMPT}" ] || fail "release must equal r<source_run>-a<source_attempt>"
           for ref in "$BUILD_EVIDENCE" "$SCAN_EVIDENCE" "$SIGNATURE"; do
             [ -n "$ref" ] || fail "a verifiable evidence reference is empty"
             printf '%s' "$ref" | LC_ALL=C grep -qE '^[!-~]{1,512}$' || fail "an evidence reference is not single-line printable ASCII"
           done
           echo "inputs accepted"
+
+      - name: Resolve the origin build run (fail closed)
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The origin run's metadata is read through the Actions API (actions: read). The run must
+          # be build-scan-publish-dev.yml, on develop, concluded success, at the informed attempt.
+          # Its head_sha is the build's source commit (what the Release records); run_started_at is
+          # the verifiable time the build-tag stamp derives from. A divergence stops the job.
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          api="repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN}/attempts/${SOURCE_ATTEMPT}"
+          run_json="$(gh api "$api")" || fail "the origin run ${SOURCE_RUN} attempt ${SOURCE_ATTEMPT} could not be read"
+          path="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("path",""))')"
+          base="$(basename "$path")"
+          [ "$base" = "$BUILD_WORKFLOW" ] || fail "the origin run is ${base}, not ${BUILD_WORKFLOW}"
+          branch="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("head_branch",""))')"
+          [ "$branch" = "$SOURCE_BRANCH" ] || fail "the origin run is on ${branch}, not ${SOURCE_BRANCH}"
+          conclusion="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("conclusion",""))')"
+          [ "$conclusion" = success ] || fail "the origin run concluded ${conclusion}, not success"
+          attempt="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("run_attempt",0))')"
+          [ "$attempt" = "$SOURCE_ATTEMPT" ] || fail "the origin run is attempt ${attempt}, not ${SOURCE_ATTEMPT}"
+          head_sha="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("head_sha",""))')"
+          [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || fail "the origin run head_sha is not a full commit SHA"
+          started="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("run_started_at",""))')"
+          # shortcut: no contract fixes the build-tag stamp timezone; derive_stamp.py formats
+          # run_started_at as DDMMAA-HHMM in UTC (the time GitHub reports), pending the owner's rule
+          # (reported as a question). Upgrade the format rule in derive_stamp.py when a contract fixes it.
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base"
+          cat > "$base/derive_stamp.py" <<'PY'
+          """Derive the DDMMAA-HHMM build-tag stamp from the origin run's run_started_at (UTC).
+
+          Reads the RFC 3339 run_started_at on stdin and prints the stamp. shortcut: the timezone is
+          UTC because no contract fixes it; a contract rule replaces this single strftime line.
+          """
+          import datetime, sys
+          text = sys.stdin.read().strip()
+          moment = datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(datetime.timezone.utc)
+          print(moment.strftime("%d%m%y-%H%M"))
+          PY
+          stamp="$(printf '%s' "$started" | python3 "$base/derive_stamp.py")"
+          [[ "$stamp" =~ ^[0-9]{6}-[0-9]{4}$ ]] || fail "could not derive a DDMMAA-HHMM stamp from run_started_at"
+          {
+            echo "SOURCE_SHA=${head_sha}"
+            echo "BUILD_TAG_STAMP=${stamp}"
+          } >> "$GITHUB_ENV"
+          {
+            echo "origin run ${SOURCE_RUN} attempt ${SOURCE_ATTEMPT}: ${BUILD_WORKFLOW} on ${SOURCE_BRANCH}, success"
+            echo "build source commit ${head_sha}"
+            echo "build-tag stamp ${stamp} (from run_started_at ${started}, UTC; timezone pending owner)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Download the origin run's publish evidence
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The two member digests come from the origin run's publish-evidence-<attempt> artifact
+          # (published_digest per repository), not from the dispatch. A missing artifact stops here.
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/evidence"
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" \
+            --name "publish-evidence-${SOURCE_ATTEMPT}" --dir "$base/evidence" \
+            || fail "the publish-evidence-${SOURCE_ATTEMPT} artifact of run ${SOURCE_RUN} is absent"
+          for member in go1-26 go1-26-dev; do
+            [ -f "$base/evidence/${member}.json" ] || fail "the publish evidence has no ${member}.json"
+          done
+          echo "publish evidence downloaded for both members"
 
       - name: Check out the authorized commit
         timeout-minutes: 10
@@ -141,7 +209,7 @@ jobs:
           [ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$DISPATCH_SHA" ] || { echo "::error::HEAD is not the authorized commit"; exit 1; }
           if git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null; then echo "::error::the checkout is not detached"; exit 1; fi
           [ -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain)" ] || { echo "::error::the checkout is not clean"; exit 1; }
-          echo "checkout at ${DISPATCH_SHA}, detached and clean"
+          echo "checkout at ${DISPATCH_SHA} (pinned CLI revision), detached and clean"
 
       - name: Set up Python
         timeout-minutes: 10
@@ -153,7 +221,8 @@ jobs:
         timeout-minutes: 20
         run: |
           # CL-17 §5: build a wheel from this detached checkout pinned to this commit and install
-          # it with no package index for the Factory distribution, exactly as promote-dev does.
+          # it with no package index for the Factory distribution, exactly as promote-dev does. The
+          # dispatch commit is the CLI revision, not the release's source commit.
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
           base="$RUNNER_TEMP/factory-v2"
@@ -174,7 +243,6 @@ jobs:
       - name: Install the pinned AWS SDK for the ECR read-back
         timeout-minutes: 10
         run: |
-          # The ECR read-back uses boto3 under the OIDC session; the pins match pyproject's [aws].
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
           "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
@@ -205,8 +273,6 @@ jobs:
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/config" "$base/run" "$base/identity/register"
           cp -R "$GITHUB_WORKSPACE/policies" "$base/config/policies"
-          # A read-only configuration: non-empty authorized_window is not required for a records
-          # write that is not a promotion, but base_prefix must be '' so the keys are the real v2/* keys.
           cat > "$base/config/dev.toml" <<EOF
           schema_version = 1
 
@@ -234,7 +300,6 @@ jobs:
             "web_identity_token_file = $base/identity/register/oidc-token" \
             "role_session_name = github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-register" \
             "region = us-east-1" > "$base/identity/register/aws-config"
-          # The OIDC token helper and the ECR read-back, both written here to run under the session.
           cat > "$base/identity/register/oidc_token.py" <<'PY'
           import json, os, re, sys, urllib.parse, urllib.request
           AUDIENCE = 'sts.amazonaws.com'
@@ -262,24 +327,31 @@ jobs:
           if __name__ == '__main__':
               sys.exit(main(sys.argv[1:], os.environ, urllib.request.urlopen, sys.stdout))
           PY
-          cat > "$base/identity/register/ecr_readback.py" <<'PY'
-          """Confirm the two member index digests exist in the DEV ECR by digest (no rebuild).
+          # The digest cross-check and ECR read-back: the published_digest of the origin run's
+          # evidence must equal the dispatched member and the ECR image read back by digest.
+          cat > "$base/identity/register/verify_digests.py" <<'PY'
+          """Confirm each member's digest across the publish evidence and the DEV ECR (no rebuild).
 
-          Usage: ecr_readback.py <account> <region> <prefix> <artifact:digest> ...
-          Exit 0 only when BatchGetImage resolves every (repository, digest) to an image whose
-          returned manifest bytes hash to the requested digest. Any divergence fails closed.
+          Usage: verify_digests.py <account> <region> <prefix> <evidence_dir> <artifact>...
+          For each artifact: read published_digest from <evidence_dir>/<artifact>.json, then
+          BatchGetImage by that digest and check the returned manifest hashes to it. Prints the
+          confirmed digest per artifact as ARTIFACT=DIGEST. Any divergence or absence fails closed.
           """
-          import hashlib, sys
+          import hashlib, json, sys
           import boto3
           def main(argv):
-              if len(argv) < 4:
-                  print('usage: ecr_readback.py <account> <region> <prefix> <artifact:digest>...', file=sys.stderr)
+              if len(argv) < 5:
+                  print('usage: verify_digests.py <account> <region> <prefix> <evidence_dir> <artifact>...', file=sys.stderr)
                   return 2
-              account, region, prefix = argv[0], argv[1], argv[2]
+              account, region, prefix, evidence_dir = argv[0], argv[1], argv[2], argv[3]
               client = boto3.client('ecr', region_name=region)
-              for spec in argv[3:]:
-                  artifact, _, digest = spec.partition(':')
-                  digest = spec[len(artifact) + 1:]
+              for artifact in argv[4:]:
+                  with open(f'{evidence_dir}/{artifact}.json', encoding='utf-8') as handle:
+                      evidence = json.load(handle)
+                  digest = evidence.get('published_digest')
+                  if not isinstance(digest, str) or not digest.startswith('sha256:') or len(digest) != 71:
+                      print(f'::error::{artifact}: published_digest is not a sha256 digest', file=sys.stderr)
+                      return 1
                   repository = prefix + artifact
                   answer = client.batch_get_image(registryId=account, repositoryName=repository,
                                                   imageIds=[{'imageDigest': digest}])
@@ -291,16 +363,16 @@ jobs:
                   manifest = images[0]['imageManifest'].encode('utf-8')
                   got = 'sha256:' + hashlib.sha256(manifest).hexdigest()
                   if got != digest:
-                      print(f'::error::{repository}: returned manifest hashes to {got}, not {digest}', file=sys.stderr)
+                      print(f'::error::{repository}: ECR manifest hashes to {got}, not {digest}', file=sys.stderr)
                       return 1
-                  print(f'{repository}@{digest}: confirmed by digest')
+                  print(f'{artifact}={digest}')
               return 0
           if __name__ == '__main__':
               sys.exit(main(sys.argv[1:]))
           PY
           echo "configuration and helpers ready"
 
-      - name: Read back the two member digests in the DEV ECR
+      - name: Confirm the member digests against the evidence and the DEV ECR
         timeout-minutes: 15
         env:
           FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
@@ -309,29 +381,36 @@ jobs:
           base="$RUNNER_TEMP/factory-v2"
           umask 077
           python3 -I "$base/identity/register/oidc_token.py" "$base/identity/register/oidc-token"
-          env -i PATH=/usr/bin:/bin HOME="$base/identity/register" LANG=C.UTF-8 \
+          digests="$(env -i PATH=/usr/bin:/bin HOME="$base/identity/register" LANG=C.UTF-8 \
             AWS_CONFIG_FILE="$base/identity/register/aws-config" \
             AWS_SHARED_CREDENTIALS_FILE="$base/identity/register/no-credentials" \
-            "$base/venv/bin/python" "$base/identity/register/ecr_readback.py" \
-            "$FACTORY_V2_DEV_ACCOUNT" us-east-1 image-base- \
-            "go1-26:${GO_DIGEST}" "go1-26-dev:${GO_DEV_DIGEST}"
+            "$base/venv/bin/python" "$base/identity/register/verify_digests.py" \
+            "$FACTORY_V2_DEV_ACCOUNT" us-east-1 image-base- "$base/evidence" go1-26 go1-26-dev)"
           rm -f -- "$base/identity/register/oidc-token"
-          echo "both member digests confirmed in the DEV ECR"
+          # ARTIFACT=DIGEST lines; export the two confirmed digests for the record.
+          go="$(printf '%s\n' "$digests" | sed -n 's/^go1-26=//p')"
+          go_dev="$(printf '%s\n' "$digests" | sed -n 's/^go1-26-dev=//p')"
+          [ -n "$go" ] && [ -n "$go_dev" ] || { echo "::error::a member digest was not confirmed"; exit 1; }
+          {
+            echo "GO_DIGEST=${go}"
+            echo "GO_DEV_DIGEST=${go_dev}"
+          } >> "$GITHUB_ENV"
+          echo "both member digests confirmed against the publish evidence and the DEV ECR"
 
       - name: Build the release record
         timeout-minutes: 2
         run: |
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
-          # The record is built from the dispatch inputs and the confirmed digests; no field is
-          # inferred. python -c with os.environ avoids any shell quoting of the references.
+          # Built from the BUILD's source commit, the confirmed digests and the derived stamp; no
+          # field is inferred. os.environ avoids any shell quoting of the references.
           "$base/venv/bin/python" - "$base/run/record.json" <<'PY'
           import json, os, sys
           record = {
               'producer': {'repository': 'alric-corp/alric-containers-image-base-v2',
                            'repository_id': 1424800881, 'owner_id': 178685987},
               'release_id': os.environ['DISPATCH_RELEASE'],
-              'source_sha': os.environ['DISPATCH_SHA'],
+              'source_sha': os.environ['SOURCE_SHA'],
               'build_tag_stamp': os.environ['BUILD_TAG_STAMP'],
               'members': [{'artifact': 'go1-26', 'digest': os.environ['GO_DIGEST']},
                           {'artifact': 'go1-26-dev', 'digest': os.environ['GO_DEV_DIGEST']}],
@@ -342,7 +421,7 @@ jobs:
           with open(sys.argv[1], 'w', encoding='utf-8') as handle:
               json.dump(record, handle)
           PY
-          echo "release record built"
+          echo "release record built with the build source commit ${SOURCE_SHA}"
 
       - name: Register the Release create-once and read it back
         timeout-minutes: 15

@@ -39,25 +39,46 @@ lock desta camada.
 ## 2. Invólucro de gravação do Release (executor)
 
 Workflow `.github/workflows/release-register-dev.yml`, `workflow_dispatch`, disparado pelo
-executor. Sem agendamento recorrente. Em ordem, uma invocação por vez:
+executor. Sem agendamento recorrente. **O conteúdo do Release é vinculado ao build que produziu as
+imagens, nunca ao commit que disparou o invólucro** (correção v2-170): o commit de origem, os dois
+digests dos membros e o stamp vêm do run de build de origem, relidos do GitHub e do ECR, não
+digitados no dispatch. Em ordem, uma invocação por vez:
 
-1. Confere os inputs: SHA autorizado (= head do branch), release `r<run>-a<attempt>` igual a
-   `r<source_run>-a<source_attempt>`, os dois digests `sha256:<64 hex>`, o stamp `DDMMAA-HHMM` e as
-   três referências de evidência single-line ASCII não vazias (recusa se faltar alguma).
-2. **Relê no ECR os dois digests dos membros, por digest** (`BatchGetImage`), e confere que o
-   manifesto retornado tem SHA-256 igual ao digest pedido. Sem rebuild, sem promoção. Qualquer
-   digest ausente ou divergente para o job antes de qualquer escrita (lição 5: ler é diferente de
-   gravar).
-3. Monta o registro a partir dos inputs e dos digests confirmados; nenhum campo é inferido.
-4. `distroless-factory register-release` grava o Release create-once e o relê; o subcomando
-   recusa (exit != 0) se o read-back não bater com o registrado.
+1. Confere os inputs: o commit do dispatch (= head do branch, só a revisão da CLI pinada), a
+   release `r<run>-a<attempt>` igual a `r<source_run>-a<source_attempt>`, o run de origem e as três
+   referências de evidência single-line ASCII não vazias (recusa se faltar alguma).
+2. **Resolve o run de origem pela API de Actions** (`actions: read`): falha fechada a menos que seja
+   `build-scan-publish-dev.yml`, na `develop`, com conclusão `success` e na tentativa informada. Lê
+   o `head_sha` (o commit de origem do build, que o Release grava como `source_sha`) e o
+   `run_started_at` (de onde o stamp deriva).
+3. **Baixa o artifact `publish-evidence-<attempt>` do run de origem** e lê `published_digest` por
+   repositório: os digests da release vêm do build, não do dispatch.
+4. **Confere cada digest contra o publish-evidence e o ECR**: `BatchGetImage` por digest confere
+   que a imagem existe e que o manifesto retornado tem SHA-256 igual ao `published_digest`. Qualquer
+   divergência (evidência × ECR), artifact ausente ou digest fora de forma para o job antes de
+   qualquer escrita (lição 5: pedido e read-back são diferentes; lição 2: a prova vem da evidência
+   do run, não de suposição).
+5. Monta o registro com o commit de origem do build, os digests confirmados e o stamp derivado;
+   nenhum campo é inferido nem digitado.
+6. `distroless-factory register-release` grava o Release create-once e o relê; o subcomando recusa
+   (exit != 0) se o read-back não bater com o registrado.
 
-O subcomando `register-release` (`src/distroless_factory/cli.py`) compõe um caminho **só de
-registros**: configuração, ambiente, preflight MATCH e o transporte de registros, reusando as
-primitivas de `composition` (`load_configuration`, `judge_identity`, os drivers `sts`/`s3`). Ele
-não constrói os backends de registry nem de verificador, que a gravação de registros não usa, e
-não altera `composition.py`. O preflight vincula a escrita ao ambiente (lição 8): a identidade da
-sessão precisa ser a role configurada da conta do ambiente, ou a chamada recusa antes de gravar.
+O commit que disparou o invólucro (`inputs.sha`) é **só a revisão da CLI pinada** (CL-17 §5),
+registrado como tal no resumo do run, nunca como commit de origem da release.
+
+**Stamp da build tag (`DDMMAA-HHMM`) — regra de fuso pendente de decisão do Owner.** Nenhum contrato
+fixa o fuso do stamp, e o `build-scan-publish-dev` não emite tag nem stamp (em DEV o ECR não grava
+build tag, P-11 / CL-13 §11.3). A única fonte verificável do run de origem é o `run_started_at` da
+API de Actions. O invólucro deriva o `DDMMAA-HHMM` desse instante **em UTC** (o fuso que o GitHub
+reporta), como atalho documentado até o Owner fixar a regra — reportado `question`. Se o Owner fixar
+um fuso local, muda só a linha de `strftime` do `derive_stamp.py`; a fonte (o `run_started_at`)
+continua a mesma.
+
+O subcomando `register-release` (`src/distroless_factory/cli.py`) monta o adapter de registros
+**pela raiz de composição** (`compose`): a linha de comando alcança a AWS só por `compose`, nunca
+pelos drivers (fronteira D-A10), e `composition.py` não é alterado. O preflight vincula a escrita ao
+ambiente (lição 8): a identidade da sessão precisa ser a role configurada da conta do ambiente, ou a
+chamada recusa antes de gravar.
 
 **O que o invólucro não cobre.** Ele não assina, não escaneia e não promove; só grava o registro
 de Release depois de reler os digests. A assinatura e o scan vêm dos runs do outro worker
