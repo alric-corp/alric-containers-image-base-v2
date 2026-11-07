@@ -653,12 +653,12 @@ class ToolsArtifactVerifier:
     """ArtifactVerifier over pinned cosign and Trivy (CL-14 increment 1; KI-20 part 1)."""
 
     __slots__ = ('_destinations', '_index', '_tools', '_pins', '_database_directory', '_trust', '_judge',
-                 '_credentials', '_timeouts', '_records')
+                 '_credentials', '_timeouts', '_records', '_local_layout')
 
     def __init__(self, destinations: tuple[VerifierDestination, ...], *, index: IndexReader,
                  tools: VerifierTools, pins: ToolPins, database_directory: str,
                  trust: TrustCheck | None = None, judge: ScanJudge | None = None,
-                 credentials: RegistryCredentials | None = None,
+                 credentials: RegistryCredentials | None = None, local_layout=None,
                  timeouts: VerifierTimeouts = VerifierTimeouts()) -> None:
         if not isinstance(destinations, tuple) or not destinations \
                 or not all(isinstance(item, VerifierDestination) for item in destinations):
@@ -677,10 +677,13 @@ class ToolsArtifactVerifier:
         if not isinstance(database_directory, str) or not database_directory.startswith('/') \
                 or '\x00' in database_directory:
             raise ValueError('the database directory must be an absolute path')
+        if local_layout is not None and not callable(local_layout):
+            raise TypeError('local_layout must be a callable resolver or None')
         self._destinations = {item.environment: item for item in destinations}
         self._index, self._tools, self._pins = index, tools, pins
         self._database_directory = database_directory
         self._trust, self._judge, self._credentials = trust, judge, credentials
+        self._local_layout = local_layout
         self._timeouts = timeouts
         self._records = []
 
@@ -763,13 +766,17 @@ class ToolsArtifactVerifier:
     def _scan_conclusion(self, call, reference, platforms):
         if self._judge is None:
             raise call.indeterminate('no scan policy is configured (CL-14 increment 3)')
-        call.secrets = self._secrets(call)
+        # Option B: a local pre-fetched layout scanned with no network. The scan then takes no
+        # secret, and the Trivy ArtifactName is the layout path, so the report is bound to it.
+        local_layout = self._local_layout_path(call) if self._local_layout is not None else None
+        scan_reference = local_layout if local_layout is not None else reference
+        call.secrets = NO_SECRETS if local_layout is not None else self._secrets(call)
         scans = []
         for platform in platforms:
             completion = self._run(call, Tool.TRIVY, _scan_arguments(
-                self._database_directory, self._timeouts.scan_seconds, platform, reference),
+                self._database_directory, self._timeouts.scan_seconds, platform, reference, local_layout),
                 self._timeouts.scan_seconds + _GRACE_SECONDS, secrets=call.secrets)
-            scans.append(_platform_scan(call, completion, reference, platform))
+            scans.append(_platform_scan(call, completion, scan_reference, platform))
             call.platforms = (*call.platforms, platform)
         after = self._trivy_version(call)
         if after != (call.trivy, call.database):
@@ -780,6 +787,19 @@ class ToolsArtifactVerifier:
         call.trivy_after, call.database_after = after
         answer = _injected(call, 'scan policy', self._judge.judge, call.environment, call.image, tuple(scans))
         return _satisfied(call, answer, 'scan policy')
+
+    def _local_layout_path(self, call):
+        """The pre-fetched local OCI layout path for the candidate (option B), or raise Indeterminate.
+
+        The resolver is injected; its result is accepted only as a non-empty absolute path. The
+        pre-fetch (a separate signed-API step) already built the layout by digest; this only names
+        where the scan reads it with no network.
+        """
+        answer = _injected(call, 'local layout resolver', self._local_layout, call.environment,
+                           call.image.artifact, call.image.digest)
+        if type(answer) is not str or not answer.startswith('/') or '\x00' in answer:
+            raise call.indeterminate('the local layout resolver did not return an absolute path')
+        return answer
 
     def _secrets(self, call):
         if self._credentials is None:
@@ -930,17 +950,26 @@ def _session_credentials(call, answer):
     return rebuilt
 
 
-def _scan_arguments(database_directory, seconds, platform, reference):
-    """``trivy image``: remote source only, database never updated, cache in memory, JSON out.
+def _scan_arguments(database_directory, seconds, platform, reference, local_layout=None):
+    """``trivy image``: the database never updated, cache in memory, JSON out, secret scanner on.
 
     The secret scanner runs beside the vulnerability scanner (DEC-23: a confirmed secret is a
     FAILED), so the report carries ``Results[].Secrets``. Secret rules are built into the pinned
-    Trivy and need no database update.
+    Trivy and need no database update. ``--ignore-unfixed`` is never passed, so vulnerabilities
+    without a fix are in the report (DEC-23 records them).
+
+    Source: by default ``--image-src remote`` on the registry reference. Under option B of the
+    E5/E1 confinement ``local_layout`` is the pre-fetched OCI layout path and the scan reads it
+    with ``--input`` (no network), so the Trivy ``ArtifactName`` is that path and the caller binds
+    the report to it.
     """
-    return ('image', '--format', 'json', '--quiet', '--scanners', 'vuln,secret', '--image-src', 'remote',
-            '--skip-db-update', '--skip-java-db-update', '--skip-check-update', '--skip-vex-repo-update',
-            '--skip-version-check', '--disable-telemetry', '--offline-scan', '--cache-backend', 'memory',
-            '--cache-dir', database_directory, '--timeout', f'{seconds}s', '--platform', platform, reference)
+    common = ('image', '--format', 'json', '--quiet', '--scanners', 'vuln,secret',
+              '--skip-db-update', '--skip-java-db-update', '--skip-check-update', '--skip-vex-repo-update',
+              '--skip-version-check', '--disable-telemetry', '--offline-scan', '--cache-backend', 'memory',
+              '--cache-dir', database_directory, '--timeout', f'{seconds}s', '--platform', platform)
+    if local_layout is not None:
+        return (*common, '--input', local_layout)
+    return (*common, '--image-src', 'remote', reference)
 
 
 class _NotJson(ValueError):

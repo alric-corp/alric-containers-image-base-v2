@@ -26,7 +26,9 @@ from distroless_factory.adapters.verifier import (
     ToolTimedOut, ToolUnavailable,
 )
 from distroless_factory.drivers import verifier_tools
-from distroless_factory.drivers.verifier_tools import DEFAULT_SEARCH_PATH, SEALED_MODE, SubprocessVerifierTools
+from distroless_factory.drivers.verifier_tools import (
+    DEFAULT_SEARCH_PATH, SEALED_MODE, NoNetworkNamespaceConfinement, SubprocessVerifierTools,
+)
 from distroless_factory.lifecycle.model import Environment, GateStatus
 from distroless_factory.lifecycle.ports import Indeterminate
 from tests.unit.adapters.verifier_doubles import MARKERS, PRODUCER, SECRET_NAMES, candidate, contains_marker
@@ -290,6 +292,30 @@ class NoStartTests(DriverCase):
             self.driver.run(call)
         with self.assertRaises(ToolUnavailable):
             SubprocessVerifierTools(((Tool.TRIVY, self.prefix),)).run(ToolCall(Tool.COSIGN, ('version',), 5))
+
+    def test_option_b_confinement_declares_e5_runs_no_secret_and_refuses_a_secret(self):
+        # A no-network confinement (transparent wrapper /usr/bin/env -- for the test): the driver
+        # declares E5, a no-secret run starts and the completion reports registry_contact_confined
+        # from the proven mechanism and secret_never_written (no secret given); a secret run is
+        # still refused, because a network confinement does not prove E1 for a held credential.
+        confinement = NoNetworkNamespaceConfinement(wrapper=('/usr/bin/env', '--'), verified=True)
+        driver = SubprocessVerifierTools(((Tool.TRIVY, self.prefix), (Tool.COSIGN, self.prefix)),
+                                         confinement=confinement)
+        self.assertEqual(driver.declared_proofs, frozenset({Proof.REGISTRY_CONTACT_CONFINED}))
+        control(self.tool_directory)
+        done = driver.run(ToolCall(Tool.TRIVY, ('image', '--input', '/layout'), 30, SecretEnvironment()))
+        self.assertTrue(done.registry_contact_confined)
+        self.assertTrue(done.secret_never_written)
+        with self.assertRaises(ToolProofUndeclared):
+            driver.run(ToolCall(Tool.TRIVY, ('image', '--input', '/layout'), 30,
+                                SecretEnvironment(tuple(zip(SECRET_NAMES, MARKERS)))))
+
+    def test_option_b_confinement_not_verified_does_not_claim_e5(self):
+        confinement = NoNetworkNamespaceConfinement(wrapper=('/usr/bin/env', '--'), verified=False)
+        driver = SubprocessVerifierTools(((Tool.TRIVY, self.prefix),), confinement=confinement)
+        control(self.tool_directory)
+        done = driver.run(ToolCall(Tool.TRIVY, ('image', '--input', '/layout'), 30, SecretEnvironment()))
+        self.assertFalse(done.registry_contact_confined)   # proven() is False: E5 not claimed
 
 
 class S2NoFileTests(DriverCase):

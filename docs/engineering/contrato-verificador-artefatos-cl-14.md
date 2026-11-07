@@ -242,6 +242,38 @@ liberação, adoção de política da V1 e a MAP-01. A política de frescor da b
 segue como insumo de workflow (banco obtido antes do run; o scan roda com `--skip-db-update`).
 Esta política vale só para DEV e não resolve HOM/produção, quarentena ou exceções individuais.
 
+## 9bis. Confinamento E5/E1 — opção B (pré-busca por digest + ferramenta sem rede)
+
+Este delta registra só o confinamento E5/E1 na forma que o Owner escolher; está implementado para
+a **opção B** (`opcoes-e5-e1.md`), e o commit que o traz só entra se o Owner escolher a B. Se o
+Owner escolher a C, a pré-busca fica e o confinamento passa a ser o `bwrap`; se escolher a A, este
+commit é descartado.
+
+Mecanismo (opção B):
+
+- **Pré-busca por digest**, no mesmo run da verificação, pela API assinada do ECR (`BatchGetImage`
+  e `GetDownloadUrlForLayer`): índice, manifestos e camadas do candidato são lidos por digest e
+  provados (`sha256(bytes) == digest`) antes de entrar no layout OCI local. O artifact do build
+  **não** é a fonte (expira). O banco do Trivy e o trusted root do Sigstore são baixados antes,
+  fora do processo confinado, com origem e hash registrados pelo workflow.
+- **Ferramenta sem rede**: `SubprocessVerifierTools` recebe um `NoNetworkNamespaceConfinement` que
+  roda o processo num namespace de rede sem rota (só `lo`, sem default route), sobre o layout
+  local. O scan usa `trivy image --input <layout>` (sem `--image-src remote`, sem
+  `--ignore-unfixed`, para as vulnerabilidades sem correção ficarem no relatório) e o cosign usa
+  `--local-image --trusted-root`. Como o processo não tem rede, **não recebe credencial**.
+- **Provas declaradas**: com o confinamento, o driver declara `REGISTRY_CONTACT_CONFINED` (E5,
+  todo run) e, por o run não ter segredo, `secret_never_written` (E1) é verdadeiro trivialmente.
+  Um run que ainda carregasse segredo **não** é admitido (E1 para um segredo retido não é provado
+  por um confinamento de rede): o driver não declara E1 para esse caso e o run é recusado antes de
+  começar. `proven()` é verdadeiro só depois de o workflow verificar o mecanismo (rota vazia, só
+  `lo`); sem verificação, E5 não é reivindicado.
+
+O que o mecanismo **não** cobre: uma ferramenta com capability que crie interface ou rota no
+namespace (as pinadas não criam; o runner é sem privilégio); um descendente que sobreviva ao
+processo; o host que serviu as camadas **na pré-busca** (passo assinado separado, fora do processo
+confinado); e a implementação de `unshare`/kernel. P-3 e P-4 (token do registry no scan) deixam de
+se aplicar nesta opção, porque o processo confinado não fala com o registry nem recebe segredo.
+
 ## 10. Decisões e pendências do owner
 
 | Id | Pendência | Estado |

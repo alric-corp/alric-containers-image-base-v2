@@ -105,6 +105,46 @@ _CLOCK_ATTEMPTS = 1_000_000
 _DECLARED_PROOFS = frozenset()
 
 
+class NoNetworkNamespaceConfinement:
+    """Run a process in a new network namespace left with only loopback — no route out (option B).
+
+    Mechanism: the process is wrapped in ``unshare --net`` (optionally ``--map-root-user`` for an
+    unprivileged runner). A fresh network namespace starts with only a loopback device that is
+    *down*, and no default route; nothing in the wrapped command brings up an interface or adds a
+    route. So the tool (Trivy or cosign) has no way to reach any host — E5 by construction, not by
+    an allowlist to check afterwards — and it runs over the pre-fetched local OCI layout with no
+    credential. ``proven()`` is true once the mechanism is verified present on the runner (a
+    preflight step runs ``unshare --net ip route`` and asserts an empty routing table and only
+    ``lo``); the class carries that verified flag.
+
+    What it does not cover: a tool with a capability that creates an interface or a route inside
+    the namespace (none of the pinned tools do, and the runner is unprivileged); a descendant that
+    outlives the tool; the host that served the layers during the *pre-fetch* (that is a separate,
+    signed-API step outside this confined process); and the kernel/unshare implementation itself.
+    It confines the network only: the isolated-directory and secret handling are the driver's.
+    """
+
+    __slots__ = ('_wrapper', '_verified')
+
+    def __init__(self, wrapper: tuple[str, ...] = ('/usr/bin/unshare', '--net', '--map-root-user', '--'),
+                 *, verified: bool = False) -> None:
+        if not isinstance(wrapper, tuple) or not wrapper or not all(
+                isinstance(part, str) and part and '\x00' not in part for part in wrapper):
+            raise ValueError('wrapper must be a non-empty tuple of text')
+        if type(verified) is not bool:
+            raise TypeError('verified must be a bool')
+        self._wrapper = wrapper
+        self._verified = verified
+
+    def wrap(self, argv):
+        """``argv`` prefixed with the no-network wrapper."""
+        return (*self._wrapper, *argv)
+
+    def proven(self) -> bool:
+        """Whether the no-network mechanism was verified present on this runner before the run."""
+        return self._verified
+
+
 class _State(NamedTuple):
     device: int
     inode: int
@@ -116,12 +156,23 @@ class _State(NamedTuple):
 
 
 class SubprocessVerifierTools:
-    """VerifierTools that runs each pinned tool as a child process with a minimal environment."""
+    """VerifierTools that runs each pinned tool as a child process with a minimal environment.
 
-    __slots__ = ('_prefixes', '_search_path')
+    Confinement (option B of opcoes-e5-e1.md): an optional injected ``NetworkConfinement`` runs
+    the process with no network (a network namespace left with only the loopback, no default
+    route) and proves it afterwards. When one is configured, this driver declares
+    ``REGISTRY_CONTACT_CONFINED`` (E5, every run) and ``SECRET_NEVER_WRITTEN`` (E1) only for a run
+    that received no secret — option B's offline scan and verify over the pre-fetched local layout
+    take no credential, so the run needs no secret. A run that still carried a secret would need
+    E1 proven for a held credential, which this network confinement does not establish, so the
+    driver does not declare it for that case and the run is refused upstream. Without a
+    confinement the driver declares nothing and starts no process, as before.
+    """
+
+    __slots__ = ('_prefixes', '_search_path', '_confinement')
 
     def __init__(self, tools: tuple[tuple[Tool, tuple[str, ...]], ...], *,
-                 search_path: str = DEFAULT_SEARCH_PATH) -> None:
+                 search_path: str = DEFAULT_SEARCH_PATH, confinement=None) -> None:
         if not isinstance(tools, tuple) or not tools:
             raise TypeError('tools must be a non-empty tuple of (Tool, command prefix)')
         prefixes = {}
@@ -139,13 +190,27 @@ class SubprocessVerifierTools:
             prefixes[tool] = prefix
         if not isinstance(search_path, str) or not search_path or '\x00' in search_path:
             raise ValueError('the search path must be non-empty text')
+        if confinement is not None and not (hasattr(confinement, 'wrap') and hasattr(confinement, 'proven')):
+            raise TypeError('confinement must expose wrap(argv) and proven() or be None')
         self._prefixes = prefixes
         self._search_path = search_path
+        self._confinement = confinement
 
     @property
     def declared_proofs(self) -> frozenset:
-        """The proofs this driver establishes for every run before it starts: none."""
-        return _DECLARED_PROOFS
+        """The proofs this driver establishes before a run: none without a confinement; with one,
+        only ``REGISTRY_CONTACT_CONFINED`` (E5).
+
+        ``SECRET_NEVER_WRITTEN`` (E1) is never declared, so a run that carries a secret, whose
+        ``_needed`` includes E1, is refused upstream: a network confinement does not prove a held
+        credential reaches no file. A run without a secret does not need E1 (``_needed`` omits it),
+        so option B's offline scan and verify — which take no credential — run under E5 alone, and
+        this driver sets ``secret_never_written`` true for them because there was no secret.
+        """
+        base = _DECLARED_PROOFS
+        if self._confinement is None:
+            return base
+        return base | frozenset({Proof.REGISTRY_CONTACT_CONFINED})
 
     def run(self, call: ToolCall) -> ToolCompletion:
         if type(call) is not ToolCall:
@@ -174,8 +239,12 @@ class SubprocessVerifierTools:
             else:
                 environment = {'PATH': self._search_path, 'HOME': name, 'DOCKER_CONFIG': name,
                                'AWS_EC2_METADATA_DISABLED': 'true', **dict(pairs)}
+                argv = [*prefix, *call.arguments]
+                if self._confinement is not None:
+                    # Run with no network (a namespace with only loopback, no default route).
+                    argv = list(self._confinement.wrap(argv))
                 try:
-                    completed = subprocess.run([*prefix, *call.arguments], env=environment, cwd=name,
+                    completed = subprocess.run(argv, env=environment, cwd=name,
                                                stdin=subprocess.DEVNULL, capture_output=True,
                                                timeout=call.timeout_seconds, check=False, close_fds=True)
                 except subprocess.TimeoutExpired:
@@ -189,9 +258,13 @@ class SubprocessVerifierTools:
         # Raised outside the handler: the exception carries no context with the tool's output.
         if failure is not None:
             raise failure
-        # E1 holds trivially without a secret, and is never claimed with one; E5 is never claimed.
+        # E5 is claimed only when the confinement proves the run reached no network (only loopback,
+        # no route); without a confinement it is never claimed. E1 holds trivially without a secret,
+        # and this driver never runs a secret-carrying run under the network confinement (not
+        # declared), so secret_never_written is simply "there was no secret".
+        confined = self._confinement is not None and bool(self._confinement.proven())
         return ToolCompletion(completed.returncode, completed.stdout, completed.stderr, untouched,
-                              secret_never_written=not pairs, registry_contact_confined=False)
+                              secret_never_written=not pairs, registry_contact_confined=confined)
 
 
 def _state(directory):
