@@ -59,9 +59,9 @@ class BuildDevVerifierTests(unittest.TestCase):
                 database_directory='relative/dir', accepted_signer=self.accepted)
 
     def test_the_local_layout_resolver_is_forwarded_to_the_verifier(self):
-        # Option B: the resolver reaches the verifier so the scan reads the pre-fetched layout.
-        def resolver(environment, artifact, digest):
-            return f'/opt/factory-v2/layouts/{artifact}/{digest}'
+        # Option B: the per-platform resolver reaches the verifier so each scan reads its view.
+        def resolver(environment, artifact, digest, platform):
+            return f'/opt/factory-v2/layouts/.views/{artifact}/{platform}'
         built = dev_verifier.build_dev_verifier(
             destinations=(_dev_destination(),), index=self.index, tools=self.tools,
             pins=ToolPins(cosign='v3.1.3', trivy='0.74.0'),

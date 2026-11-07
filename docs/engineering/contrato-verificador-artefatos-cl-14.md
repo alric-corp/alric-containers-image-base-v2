@@ -271,10 +271,21 @@ Mecanismo (opção B):
   serve por `subject`, mais a annotation `kind` no alvo. Não usa o caminho legado (tags
   `.sig`/`.att`).
 - **Ferramenta sem rede**: `SubprocessVerifierTools` recebe um `NoNetworkNamespaceConfinement` que
-  roda o processo num namespace de rede sem rota (só `lo`, sem default route), sobre o layout
-  local. O scan usa `trivy image --input <layout>` (sem `--image-src remote`, sem
-  `--ignore-unfixed`, para as vulnerabilidades sem correção ficarem no relatório) e o cosign usa
-  `--local-image --trusted-root`. Como o processo não tem rede, **não recebe credencial**.
+  roda o processo num namespace de rede sem rota (só `lo`, sem default route), sobre uma **view de
+  uma plataforma** do layout local. O scan usa `trivy image --input <view>` (sem `--image-src
+  remote`, sem `--ignore-unfixed`, para as vulnerabilidades sem correção ficarem no relatório) e o
+  cosign usa `--local-image --trusted-root`. Como o processo não tem rede, **não recebe
+  credencial**.
+- **Correções do commit 4 (fonte citada):** (1) o trusted root é criado com
+  `--with-default-services` (sem o flag o `cosign trusted-root create` v3.1.3 grava um root vazio) e
+  o workflow falha fechado se faltar CA, tlog ou ctlog; (2) o Trivy v0.72.0 corta o `--input` no
+  primeiro `:` e ignora `--platform`, então o resolvedor `local_layout` é por `(artifact, digest,
+  plataforma)` e devolve uma view de um manifesto só num caminho sem `:` (como a J1); (3) o netns é
+  criado como root e baixado ao uid do runner (`sudo unshare --net -- setpriv --reuid --regid
+  --init-groups`), porque o AppArmor do ubuntu-24.04 bloqueia `unshare` sem privilégio, e o
+  `preflight` exige exit 0, rota vazia, só `lo` e uid interno ≠ 0; (4) o banco do Trivy é baixado de
+  `--db-repository ghcr.io/aquasecurity/trivy-db:2` explícito (o default tenta `mirror.gcr.io`
+  antes), com origem, `metadata.json` e sha256 registrados.
 - **Ligação na composição**: `composition.py` liga a opção B só quando os layouts pré-buscados
   existem em `/opt/factory-v2/layouts/<artifact>/<digest>`: aí passa o confinamento (provado por
   `NoNetworkNamespaceConfinement.preflight`, que roda `ip route show` no namespace e exige rota

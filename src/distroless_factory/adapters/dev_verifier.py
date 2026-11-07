@@ -31,10 +31,12 @@ def build_dev_verifier(*, destinations: tuple[VerifierDestination, ...], index: 
     transport (so it inherits the E5/E1 confinement the transport declares). ``manifest_digests``
     is the per-platform manifest-digest resolver the TrustCheck needs to verify the
     per-architecture SBOMs (DEC-35 point 4); without it the TrustCheck does not conclude PASSED.
-    ``local_layout`` is option B's resolver of the pre-fetched OCI layout path per candidate; with
-    it the scan reads the layout with no network. ``None`` (no option B) keeps the remote scan, so
-    this factory serves both the pending E5/E1 alternatives. Raises the constructors' own
-    ``TypeError``/``ValueError`` on a bad input; adds no default policy.
+    ``local_layout`` is option B's resolver of a single-platform view of the pre-fetched OCI layout;
+    it is called once per platform (``environment, artifact, digest, platform``), because Trivy's
+    ``--input`` reads one manifest and ignores ``--platform``. With it the scan reads the view with
+    no network. ``None`` (no option B) keeps the remote scan, so this factory serves both the
+    pending E5/E1 alternatives. Raises the constructors' own ``TypeError``/``ValueError`` on a bad
+    input; adds no default policy.
     """
     if not isinstance(accepted_signer, AcceptedSigner):
         raise TypeError('accepted_signer must be an AcceptedSigner')

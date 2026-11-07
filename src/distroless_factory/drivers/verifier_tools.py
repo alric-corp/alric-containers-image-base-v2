@@ -85,6 +85,7 @@ What the run proves, in ``ToolCompletion``, and what it does not:
   The real tools remain the M3-11 proof.
 - Unix only.
 """
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -105,31 +106,48 @@ _CLOCK_ATTEMPTS = 1_000_000
 _DECLARED_PROOFS = frozenset()
 
 
+def _default_no_network_wrapper():
+    """``sudo unshare --net -- setpriv ...`` that creates the netns as root and drops to this uid.
+
+    On a hosted ubuntu-24.04 runner ``kernel.apparmor_restrict_unprivileged_userns=1`` makes an
+    unprivileged ``unshare --net --map-root-user`` fail with "Operation not permitted" (GitHub
+    actions/runner-images#10443, workaround only; the PR that would change the default was closed).
+    Creating the network namespace as root (``sudo unshare --net``) and then dropping to the
+    runner's own uid/gid with ``setpriv`` works with or without that restriction and touches no
+    sysctl. The tool runs unprivileged over the no-network namespace, and still reads the Trivy
+    database and trusted root that were installed with sudo (world-readable).
+    """
+    return ('/usr/bin/sudo', '/usr/bin/unshare', '--net', '--', '/usr/bin/setpriv',
+            f'--reuid={os.getuid()}', f'--regid={os.getgid()}', '--init-groups', '--')
+
+
 class NoNetworkNamespaceConfinement:
     """Run a process in a new network namespace left with only loopback — no route out (option B).
 
-    Mechanism: the process is wrapped in ``unshare --net`` (optionally ``--map-root-user`` for an
-    unprivileged runner). A fresh network namespace starts with only a loopback device that is
-    *down*, and no default route; nothing in the wrapped command brings up an interface or adds a
-    route. So the tool (Trivy or cosign) has no way to reach any host — E5 by construction, not by
-    an allowlist to check afterwards — and it runs over the pre-fetched local OCI layout with no
-    credential. ``proven()`` is true once the mechanism is verified present on the runner by
-    ``preflight``, which runs the wrapper over ``ip route show`` inside the namespace and asserts
-    an empty routing table (a fresh ``--net`` namespace has only a down loopback and no route); a
-    namespace that still shows a route leaves the confinement unproven. The class carries that
-    verified flag.
+    Mechanism: the process is wrapped in ``sudo unshare --net -- setpriv --reuid=<uid>
+    --regid=<gid> --init-groups --``. A fresh network namespace starts with only a loopback device
+    that is *down*, and no default route; nothing in the wrapped command brings up an interface or
+    adds a route. The namespace is created as root (so the AppArmor restriction on unprivileged
+    user namespaces does not block it) and the tool then drops to the runner's own uid/gid, so it
+    runs unprivileged. The tool (Trivy or cosign) has no way to reach any host — E5 by
+    construction, not by an allowlist to check afterwards — and it runs over the pre-fetched local
+    OCI layout with no credential. ``proven()`` is true once the mechanism is verified present on
+    the runner by ``preflight``, which runs the wrapper over ``ip route show`` and asserts the run
+    succeeded, the routing table is empty, only ``lo`` is present and the inner uid is not 0; any
+    deviation leaves the confinement unproven. The class carries that verified flag.
 
     What it does not cover: a tool with a capability that creates an interface or a route inside
-    the namespace (none of the pinned tools do, and the runner is unprivileged); a descendant that
-    outlives the tool; the host that served the layers during the *pre-fetch* (that is a separate,
-    signed-API step outside this confined process); and the kernel/unshare implementation itself.
-    It confines the network only: the isolated-directory and secret handling are the driver's.
+    the namespace (none of the pinned tools do, and the tool runs as the unprivileged runner uid);
+    a descendant that outlives the tool; the host that served the layers during the *pre-fetch*
+    (that is a separate, signed-API step outside this confined process); and the kernel/unshare
+    implementation itself. It confines the network only: the isolated-directory and secret
+    handling are the driver's.
     """
 
     __slots__ = ('_wrapper', '_verified')
 
-    def __init__(self, wrapper: tuple[str, ...] = ('/usr/bin/unshare', '--net', '--map-root-user', '--'),
-                 *, verified: bool = False) -> None:
+    def __init__(self, wrapper: tuple[str, ...] | None = None, *, verified: bool = False) -> None:
+        wrapper = _default_no_network_wrapper() if wrapper is None else wrapper
         if not isinstance(wrapper, tuple) or not wrapper or not all(
                 isinstance(part, str) and part and '\x00' not in part for part in wrapper):
             raise ValueError('wrapper must be a non-empty tuple of text')
@@ -147,31 +165,50 @@ class NoNetworkNamespaceConfinement:
         return self._verified
 
     @classmethod
-    def preflight(cls, wrapper: tuple[str, ...] = ('/usr/bin/unshare', '--net', '--map-root-user', '--'),
-                  *, route_argv: tuple[str, ...] = ('/sbin/ip', '-o', 'route', 'show'),
+    def preflight(cls, wrapper: tuple[str, ...] | None = None, *,
+                  probe_argv: tuple[str, ...] = (
+                      '/bin/sh', '-c',
+                      'printf R=; /sbin/ip -o route show; '
+                      'printf L=; /sbin/ip -o link show | /usr/bin/awk -F": " \'{print $2}\' | /usr/bin/tr "\\n" ","; '
+                      'printf "\\nU=%s\\n" "$(/usr/bin/id -u)"'),
                   runner=subprocess.run):
         """Build a confinement whose ``verified`` reflects an actual no-network check on this runner.
 
-        It runs ``wrapper`` over ``route_argv`` (``ip route show``) inside the fresh network
-        namespace and reads the routing table the namespace exposes. ``verified`` is true only
-        when the command succeeds and its routing table is empty: a fresh ``--net`` namespace has
-        only a loopback (down) and no route, so any route printed means the namespace leaked one
-        (or the wrapper did not isolate the network), and the confinement stays unproven. The
-        isolation is by construction, not by an allowlist: a confinement that fails this check
-        returns ``proven() == False`` and the driver claims no E5 for it.
+        It runs the wrapper over a probe that prints the routing table (``R=``), the interface
+        names (``L=``) and the effective uid (``U=``) inside the namespace. ``verified`` is true
+        only when the wrapper exits 0 **and** the routing table is empty, the only interface is
+        ``lo``, and the uid is not 0 (``setpriv`` dropped the privilege). A fresh ``--net``
+        namespace has only a down loopback and no route; any route, any other interface, a non-zero
+        exit, or a uid of 0 means the namespace or the drop did not hold, and E5 is not claimed. No
+        ``|| true`` hides a failure: the exit status is required to be 0.
 
-        ``runner`` and ``route_argv`` are injected so a test can feed a namespace that still has a
-        route without needing privileges; in the workflow the defaults run the real check.
+        ``runner`` and ``probe_argv`` are injected so a test can feed a namespace that still has a
+        route (or a failing unshare) without privileges; in the workflow the defaults run the real
+        check. ``wrapper`` defaults to the sudo+setpriv form.
         """
+        wrapper = _default_no_network_wrapper() if wrapper is None else wrapper
         verified = False
         try:
-            completed = runner((*wrapper, *route_argv), stdin=subprocess.DEVNULL,
+            completed = runner((*wrapper, *probe_argv), stdin=subprocess.DEVNULL,
                                capture_output=True, timeout=30, check=False)
         except (OSError, subprocess.SubprocessError):
-            verified = False
-        else:
-            verified = completed.returncode == 0 and completed.stdout.strip() == b''
+            return cls(wrapper, verified=False)
+        if completed.returncode == 0:
+            verified = _no_network_probe_holds(completed.stdout)
         return cls(wrapper, verified=verified)
+
+
+def _no_network_probe_holds(stdout: bytes) -> bool:
+    """True when the probe output shows an empty route table, only ``lo``, and a non-root uid."""
+    routes = links = uid = None
+    for line in stdout.decode('utf-8', 'replace').splitlines():
+        if line.startswith('R='):
+            routes = line[2:].strip()
+        elif line.startswith('L='):
+            links = [name for name in line[2:].strip().strip(',').split(',') if name]
+        elif line.startswith('U='):
+            uid = line[2:].strip()
+    return routes == '' and links == ['lo'] and uid not in (None, '', '0')
 
 
 class _State(NamedTuple):

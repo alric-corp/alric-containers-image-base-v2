@@ -767,12 +767,15 @@ class ToolsArtifactVerifier:
         if self._judge is None:
             raise call.indeterminate('no scan policy is configured (CL-14 increment 3)')
         # Option B: a local pre-fetched layout scanned with no network. The scan then takes no
-        # secret, and the Trivy ArtifactName is the layout path, so the report is bound to it.
-        local_layout = self._local_layout_path(call) if self._local_layout is not None else None
-        scan_reference = local_layout if local_layout is not None else reference
-        call.secrets = NO_SECRETS if local_layout is not None else self._secrets(call)
+        # secret. The resolver gives one single-platform view per platform (Trivy's --input reads
+        # the first manifest and ignores --platform), so the Trivy ArtifactName is that view path
+        # and the report is bound to the exact reference passed.
+        option_b = self._local_layout is not None
+        call.secrets = NO_SECRETS if option_b else self._secrets(call)
         scans = []
         for platform in platforms:
+            local_layout = self._local_layout_path(call, platform) if option_b else None
+            scan_reference = local_layout if local_layout is not None else reference
             completion = self._run(call, Tool.TRIVY, _scan_arguments(
                 self._database_directory, self._timeouts.scan_seconds, platform, reference, local_layout),
                 self._timeouts.scan_seconds + _GRACE_SECONDS, secrets=call.secrets)
@@ -788,17 +791,20 @@ class ToolsArtifactVerifier:
         answer = _injected(call, 'scan policy', self._judge.judge, call.environment, call.image, tuple(scans))
         return _satisfied(call, answer, 'scan policy')
 
-    def _local_layout_path(self, call):
-        """The pre-fetched local OCI layout path for the candidate (option B), or raise Indeterminate.
+    def _local_layout_path(self, call, platform):
+        """The pre-fetched single-platform view path for ``platform`` (option B), or Indeterminate.
 
-        The resolver is injected; its result is accepted only as a non-empty absolute path. The
-        pre-fetch (a separate signed-API step) already built the layout by digest; this only names
-        where the scan reads it with no network.
+        The resolver is injected and is called once per platform, because Trivy's ``--input`` reads
+        the first manifest of a layout and ignores ``--platform``: a per-platform view is the only
+        way each scan reads its own architecture. The result is accepted only as a non-empty
+        absolute path without ``:`` (Trivy cuts an ``--input`` path at the first ``:`` looking for a
+        tag or digest). The pre-fetch (a separate signed-API step) built the multi-arch layout by
+        digest; this names where the scan reads one platform of it with no network.
         """
         answer = _injected(call, 'local layout resolver', self._local_layout, call.environment,
-                           call.image.artifact, call.image.digest)
-        if type(answer) is not str or not answer.startswith('/') or '\x00' in answer:
-            raise call.indeterminate('the local layout resolver did not return an absolute path')
+                           call.image.artifact, call.image.digest, platform)
+        if type(answer) is not str or not answer.startswith('/') or '\x00' in answer or ':' in answer:
+            raise call.indeterminate('the local layout resolver did not return an absolute path without ":"')
         return answer
 
     def _secrets(self, call):

@@ -159,7 +159,9 @@ class Prefetcher:
             raise PrefetchError('the index is not a readable multi-arch index')
         for entry in index['manifests']:
             if not isinstance(entry, dict) or 'platform' not in entry:
-                continue  # an entry without a platform is not an image we scan here
+                # Fail closed: a multi-arch index of a candidate carries only per-platform image
+                # manifests; an entry without a platform is unexpected and is not silently skipped.
+                raise PrefetchError('an index entry has no platform')
             manifest_digest = entry.get('digest')
             if not isinstance(manifest_digest, str):
                 raise PrefetchError('an index entry has no manifest digest')

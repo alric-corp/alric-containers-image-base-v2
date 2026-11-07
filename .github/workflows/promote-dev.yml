@@ -631,10 +631,17 @@ jobs:
         timeout-minutes: 30
         env:
           # The pins the gates were reviewed against; mirror composition.VERIFIER_*_PIN and the
-          # literal SHA-256 of the pinned cosign linux-amd64 binary (gates-trust-scan-go1-26.md).
+          # literal SHA-256 of the pinned binaries (gates-trust-scan-go1-26.md). The Trivy tarball
+          # SHA-256 is pinned here too: the release checksums.txt of the same release only detects
+          # corruption, not a swapped release, so the literal pin is the real control.
           COSIGN_PIN: v3.1.3
           TRIVY_PIN: 0.72.0
           COSIGN_SHA256: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
+          TRIVY_SHA256: bbb64b9695866ce4a7a8f5c9592002c5961cab378577fa3f8a040df362b9b2ea
+          # The vulnerability database repository, pinned explicitly: Trivy v0.72.0 defaults to
+          # mirror.gcr.io/aquasec/trivy-db:2 first, then ghcr.io. Pin the ghcr.io source so the
+          # recorded origin is the one actually used (aquasecurity/trivy-db).
+          TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db:2
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
@@ -648,36 +655,49 @@ jobs:
           sudo install -m 0755 "$work/cosign" /opt/factory-v2/bin/cosign
           cosign_got="$(/opt/factory-v2/bin/cosign version --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["gitVersion"])')"
           [ "$cosign_got" = "$COSIGN_PIN" ] || fail "installed cosign is ${cosign_got}, not ${COSIGN_PIN}"
-          # Trivy: the pinned release; record its origin and SHA-256 (the checksum file is signed by
-          # the Trivy release and verified by cosign in a later hardening; here the origin is logged).
+          # Trivy: the pinned release, verified against the literal SHA-256 (not only the release
+          # checksums.txt, which a swapped release would also carry) before install.
           trivy_tgz="trivy_${TRIVY_PIN}_Linux-64bit.tar.gz"
           trivy_url="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_PIN}/${trivy_tgz}"
           curl -fsSL --retry 3 -o "$work/${trivy_tgz}" "$trivy_url"
-          curl -fsSL --retry 3 -o "$work/trivy-checksums.txt" \
-            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_PIN}/trivy_${TRIVY_PIN}_checksums.txt"
-          ( cd "$work" && grep " ${trivy_tgz}\$" trivy-checksums.txt | sha256sum -c - ) \
-            || fail "Trivy does not match the published checksum"
+          echo "${TRIVY_SHA256}  ${work}/${trivy_tgz}" | sha256sum -c - || fail "Trivy does not match the pinned SHA-256"
           tar -xzf "$work/${trivy_tgz}" -C "$work" trivy
           sudo install -m 0755 "$work/trivy" /opt/factory-v2/bin/trivy
           trivy_got="$(/opt/factory-v2/bin/trivy --version --quiet | awk '/^Version:/{print $2}')"
           [ "$trivy_got" = "$TRIVY_PIN" ] || fail "installed Trivy is ${trivy_got}, not ${TRIVY_PIN}"
-          # The Trivy vulnerability database, fetched now (outside the confinement); the scan runs
-          # with --skip-db-update. Its origin and content digest are recorded for the report.
-          sudo env TRIVY_CACHE_DIR=/opt/factory-v2/trivy-db /opt/factory-v2/bin/trivy \
-            image --download-db-only --cache-dir /opt/factory-v2/trivy-db \
+          # The Trivy vulnerability database, fetched now (outside the confinement) from the pinned
+          # repository; the scan runs with --skip-db-update. The origin, the metadata.json and the
+          # content digest are recorded for the report.
+          sudo /opt/factory-v2/bin/trivy image --download-db-only \
+            --cache-dir /opt/factory-v2/trivy-db --db-repository "$TRIVY_DB_REPOSITORY" \
             || fail "the Trivy database could not be fetched"
           db_sha="$(sudo sha256sum /opt/factory-v2/trivy-db/db/trivy.db | cut -d' ' -f1)"
+          sudo install -m 0644 /opt/factory-v2/trivy-db/db/metadata.json "$work/metadata.json"
+          db_meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("Version=%s UpdatedAt=%s NextUpdate=%s DownloadedAt=%s" % (d.get("Version"), d.get("UpdatedAt"), d.get("NextUpdate"), d.get("DownloadedAt")))' "$work/metadata.json")"
           # The Sigstore public-good trusted root, fetched now (outside the confinement) via cosign
-          # TUF; cosign reads it with --trusted-root. Its origin is the public-good TUF repository.
-          # HOME is the runner-writable work dir so the redirect needs no sudo (SC2024).
-          env HOME="$work" /opt/factory-v2/bin/cosign trusted-root create \
+          # TUF. WITHOUT --with-default-services, "trusted-root create" writes an EMPTY root (no
+          # Fulcio, Rekor or CT log), and offline verification never passes; the flag populates it
+          # from the public-good TUF root. HOME is runner-writable so the redirect needs no sudo.
+          env HOME="$work" /opt/factory-v2/bin/cosign trusted-root create --with-default-services \
             > "$work/trusted_root.json" || fail "the trusted root could not be created"
+          # Fail closed on the content: the offline verify needs at least one CA, one tlog and one
+          # ctlog present in the trusted root.
+          python3 -c '
+          import json, sys
+          root = json.load(open(sys.argv[1]))
+          cas = root.get("certificateAuthorities") or []
+          tlogs = root.get("tlogs") or []
+          ctlogs = root.get("ctlogs") or []
+          if not (cas and tlogs and ctlogs):
+              sys.exit("the trusted root is missing a CA, a tlog or a ctlog: %d/%d/%d" % (len(cas), len(tlogs), len(ctlogs)))
+          print("trusted root ok: CAs=%d tlogs=%d ctlogs=%d" % (len(cas), len(tlogs), len(ctlogs)))
+          ' "$work/trusted_root.json" || fail "the trusted root is empty or incomplete"
           sudo install -m 0644 "$work/trusted_root.json" /opt/factory-v2/trusted_root.json
           root_sha="$(sha256sum "$work/trusted_root.json" | cut -d' ' -f1)"
           {
             echo "option B: cosign ${COSIGN_PIN}, Trivy ${TRIVY_PIN} installed in /opt/factory-v2/bin"
-            echo "Trivy DB origin ghcr.io/aquasecurity/trivy-db (fetched now), db sha256 ${db_sha}"
-            echo "trusted root origin sigstore public-good TUF, sha256 ${root_sha}"
+            echo "Trivy DB origin ${TRIVY_DB_REPOSITORY} (fetched now), db sha256 ${db_sha}, ${db_meta}"
+            echo "trusted root origin sigstore public-good TUF (--with-default-services), sha256 ${root_sha}"
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Option B - prove the no-network namespace has only loopback and no route
@@ -685,13 +705,26 @@ jobs:
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          # The mechanism the composition's NoNetworkNamespaceConfinement.preflight asserts: a fresh
-          # --net namespace has only a down loopback and no route. An empty routing table proves it;
-          # any route means the namespace leaked one, and the run must not claim E5.
-          routes="$(unshare --net --map-root-user -- ip -o route show || true)"
+          # The mechanism the composition's NoNetworkNamespaceConfinement.preflight asserts, with the
+          # same wrapper the tools use: the namespace is created as root (sudo unshare --net) so the
+          # AppArmor restriction on unprivileged user namespaces (ubuntu-24.04,
+          # kernel.apparmor_restrict_unprivileged_userns=1; actions/runner-images#10443) does not
+          # block it, then setpriv drops to the runner's own uid/gid. A fresh --net namespace has
+          # only a down loopback and no route. No "|| true": the wrapper must exit 0, the routing
+          # table must be empty, the only interface must be lo, and the inner uid must not be 0
+          # (setpriv dropped privilege). Any deviation fails the step, and E5 is not claimed.
+          uid="$(id -u)"; gid="$(id -g)"
+          wrap() { sudo unshare --net -- setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"; }
+          routes="$(wrap ip -o route show)"
+          links="$(wrap ip -o link show | sed -n 's/^[0-9]*: \([^:]*\):.*/\1/p' | paste -sd, -)"
+          inner_uid="$(wrap id -u)"
           [ -z "$routes" ] || { echo "::error::the no-network namespace shows a route; E5 not proven"; exit 1; }
-          links="$(unshare --net --map-root-user -- ip -o link show | awk -F': ' '{print $2}' | tr '\n' ' ')"
-          echo "no-network namespace proven: routes empty, interfaces: ${links}"
+          [ "$links" = "lo" ] || { echo "::error::the namespace has an interface other than lo: ${links}"; exit 1; }
+          [ -n "$inner_uid" ] && [ "$inner_uid" != 0 ] || { echo "::error::the tool would run as uid 0; setpriv did not drop privilege"; exit 1; }
+          # Confirm the dropped uid still reads the sudo-installed DB and trusted root.
+          wrap test -r /opt/factory-v2/trivy-db/db/trivy.db || { echo "::error::the dropped uid cannot read the Trivy DB"; exit 1; }
+          wrap test -r /opt/factory-v2/trusted_root.json || { echo "::error::the dropped uid cannot read the trusted root"; exit 1; }
+          echo "no-network namespace proven: routes empty, interfaces: ${links}, inner uid ${inner_uid}, DB and trusted root readable"
 
       - name: GO/NO_GO 1 of 2 - reconcile --mode inspect
         timeout-minutes: 50

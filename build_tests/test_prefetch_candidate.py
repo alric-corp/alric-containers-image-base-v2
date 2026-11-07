@@ -167,6 +167,25 @@ class PrefetchTests(unittest.TestCase):
         with self.assertRaises(pf.PrefetchError):
             self._prefetcher(client, layout).fetch(index_d)
 
+    def test_an_index_entry_without_a_platform_fails_closed(self):
+        # Hardening: a candidate's multi-arch index carries only per-platform image manifests; an
+        # entry without a platform is unexpected and is not silently skipped.
+        config = json.dumps({'architecture': 'amd64', 'os': 'linux'}, sort_keys=True).encode()
+        config_d = _digest(config)
+        manifest = json.dumps({'schemaVersion': 2, 'mediaType': 'application/vnd.oci.image.manifest.v1+json',
+                               'config': {'digest': config_d}, 'layers': []}, sort_keys=True).encode()
+        manifest_d = _digest(manifest)
+        entries = [{'mediaType': 'application/vnd.oci.image.manifest.v1+json', 'digest': manifest_d,
+                    'platform': {'os': 'linux', 'architecture': 'amd64'}},
+                   {'mediaType': 'application/vnd.oci.image.manifest.v1+json', 'digest': 'sha256:' + 'e' * 64}]
+        index = json.dumps({'schemaVersion': 2, 'mediaType': 'application/vnd.oci.image.index.v1+json',
+                            'manifests': entries}, sort_keys=True).encode()
+        index_d = _digest(index)
+        client = FakeEcrClient({index_d: index.decode(), manifest_d: manifest.decode()}, {config_d: config})
+        layout = self._layout()
+        with self.assertRaises(pf.PrefetchError):
+            self._prefetcher(client, layout).fetch(index_d)
+
     def test_a_tampered_layer_fails_closed(self):
         index_d, _, _, _, client = _build_world(tamper_layer=True)
         layout = self._layout()

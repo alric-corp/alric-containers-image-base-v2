@@ -318,29 +318,43 @@ class NoStartTests(DriverCase):
         done = driver.run(ToolCall(Tool.TRIVY, ('image', '--input', '/layout'), 30, SecretEnvironment()))
         self.assertFalse(done.registry_contact_confined)   # proven() is False: E5 not claimed
 
-    def test_preflight_an_empty_routing_table_proves_the_namespace(self):
-        # A fresh --net namespace shows no route: ip route show prints nothing, rc 0 -> proven.
+    def test_the_default_wrapper_creates_the_netns_as_root_and_drops_to_this_uid(self):
+        # Defect 3: on ubuntu-24.04 an unprivileged `unshare --net` is blocked by AppArmor, so the
+        # namespace is created with sudo and the tool runs under the runner's own uid via setpriv.
+        wrapped = NoNetworkNamespaceConfinement().wrap(('trivy', 'image'))
+        self.assertEqual(wrapped[:4], ('/usr/bin/sudo', '/usr/bin/unshare', '--net', '--'))
+        self.assertEqual(wrapped[4], '/usr/bin/setpriv')
+        self.assertIn(f'--reuid={os.getuid()}', wrapped)
+        self.assertIn(f'--regid={os.getgid()}', wrapped)
+        self.assertEqual(wrapped[-2:], ('trivy', 'image'))
+
+    def test_preflight_empty_route_only_lo_and_nonroot_uid_proves_the_namespace(self):
         def runner(argv, **kwargs):
-            return subprocess.CompletedProcess(argv, 0, stdout=b'', stderr=b'')
-        confinement = NoNetworkNamespaceConfinement.preflight(wrapper=('/usr/bin/env', '--'), runner=runner)
-        self.assertTrue(confinement.proven())
+            return subprocess.CompletedProcess(argv, 0, stdout=b'R=\nL=lo,\nU=1001\n', stderr=b'')
+        self.assertTrue(NoNetworkNamespaceConfinement.preflight(runner=runner).proven())
 
     def test_preflight_a_namespace_with_a_route_stays_unproven(self):
-        # The namespace leaked a default route: ip route show prints it -> not proven, no E5.
+        # A leaked route leaves proven() False; the driver then never claims E5 for a run (that the
+        # env-wrapper case already exercises end to end in test_option_b_confinement_not_verified...).
         def runner(argv, **kwargs):
-            return subprocess.CompletedProcess(argv, 0, stdout=b'default via 10.0.0.1 dev eth0\n', stderr=b'')
-        confinement = NoNetworkNamespaceConfinement.preflight(wrapper=('/usr/bin/env', '--'), runner=runner)
-        self.assertFalse(confinement.proven())
-        driver = SubprocessVerifierTools(((Tool.TRIVY, self.prefix),), confinement=confinement)
-        control(self.tool_directory)
-        done = driver.run(ToolCall(Tool.TRIVY, ('image', '--input', '/layout'), 30, SecretEnvironment()))
-        self.assertFalse(done.registry_contact_confined)
-
-    def test_preflight_a_failing_route_command_stays_unproven(self):
-        # unshare absent or the check errored: rc != 0 or an exception -> not proven.
-        def runner(argv, **kwargs):
-            raise OSError('unshare not found')
+            return subprocess.CompletedProcess(argv, 0, stdout=b'R=default via 10.0.0.1 dev eth0\nL=lo,\nU=1001\n', stderr=b'')
         self.assertFalse(NoNetworkNamespaceConfinement.preflight(runner=runner).proven())
+
+    def test_preflight_an_extra_interface_or_a_root_uid_stays_unproven(self):
+        # An interface other than lo means the network was not isolated; uid 0 means setpriv did
+        # not drop privilege. Either leaves the confinement unproven.
+        def with_eth0(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, stdout=b'R=\nL=lo,eth0,\nU=1001\n', stderr=b'')
+        self.assertFalse(NoNetworkNamespaceConfinement.preflight(runner=with_eth0).proven())
+        def as_root(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, stdout=b'R=\nL=lo,\nU=0\n', stderr=b'')
+        self.assertFalse(NoNetworkNamespaceConfinement.preflight(runner=as_root).proven())
+
+    def test_preflight_a_failing_wrapper_stays_unproven(self):
+        # unshare absent/blocked or the check errored: rc != 0 or an exception -> not proven.
+        def raises(argv, **kwargs):
+            raise OSError('unshare not found')
+        self.assertFalse(NoNetworkNamespaceConfinement.preflight(runner=raises).proven())
         def nonzero(argv, **kwargs):
             return subprocess.CompletedProcess(argv, 1, stdout=b'', stderr=b'operation not permitted')
         self.assertFalse(NoNetworkNamespaceConfinement.preflight(runner=nonzero).proven())

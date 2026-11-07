@@ -212,7 +212,7 @@ class Credentials:
 
 
 def verifier(*, tools=None, index=None, trust=None, judge=None, credentials=None, destinations=None, pins=PINS,
-             unchecked=False):
+             local_layout=None, unchecked=False):
     """A verifier with every double; ``unchecked`` leaves the trust check and the judge out."""
     tools = ScriptedTools() if tools is None else tools
     index = Index() if index is None else index
@@ -222,7 +222,7 @@ def verifier(*, tools=None, index=None, trust=None, judge=None, credentials=None
     credentials = Credentials() if credentials is None else credentials
     built = ToolsArtifactVerifier(destinations or (destination(),), index=index, tools=tools, pins=pins,
                                   database_directory=DATABASE_DIRECTORY, trust=trust, judge=judge,
-                                  credentials=credentials)
+                                  credentials=credentials, local_layout=local_layout)
     return built, tools, index, trust, judge, credentials
 
 
