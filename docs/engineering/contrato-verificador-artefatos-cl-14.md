@@ -198,29 +198,49 @@ Cada contraprova é um teste que falha se a regra for violada. Mutantes mínimos
 
 O aceite parcial é do owner. Este documento não declara aceite nem PASS.
 
-## 8. Incremento 2 — PENDENTE
+## 8. Incremento 2 — DECIDIDO (DEC-35, J2)
 
-Depende de: **DEC-35 decidida** pelo owner; **CL-15 (#23)**, para o workflow que assina e atesta; e o incremento 1 aceito ou ao menos revisado.
+DEC-35 foi decidida pelo Owner (2026-11-07): Cosign keyless com OIDC do GitHub e Sigstore
+público. O incremento 2 está implementado na J2 (`gates-trust-scan-go1-26.md`); o workflow que
+assina e atesta é `.github/workflows/sign-dev.yml` (ocupa o papel que a CL-15/#23 previa para
+esta unidade). O comportamento decidido:
 
-A ser definido nesse incremento, sem antecipação aqui:
+- **identidade de assinatura aceita:** o `TrustCheck` (`adapters/trust_policy.CosignTrustCheck`)
+  verifica com `--certificate-identity` igual à identidade exata do workflow de assinatura (URL
+  do workflow na ref aceita) e `--certificate-oidc-issuer https://token.actions.githubusercontent.com`,
+  **sem regex ou coringa**. A identidade aceita é lista fechada da V2 (`AcceptedSigner`);
+- **attestations SPDX e provenance:** verificadas por `cosign verify-attestation` ligadas ao
+  mesmo digest; falha ou ausência nunca conclui PASSED;
+- **tokens por modo / instância:** a verificação roda pelo mesmo transporte `VerifierTools`,
+  herdando o confinamento E5/E1 que o transporte declarar; nenhum segredo vai em argumento
+  (§5.1). O token OIDC do GitHub e o trusted root do Sigstore são insumos do workflow;
+- **resto do critério 4:** nenhum segredo em argumento, log, arquivo ou relatório também no
+  caminho de assinatura e attestations (o `TrustCheck` não reproduz texto da ferramenta).
 
-- identidade de assinatura aceita (emissor e workflow), como lista aceita, só da V2 (critério 1);
-- verificação das attestations SPDX e provenance;
-- tokens por modo para essa verificação e a instância decidida (por exemplo, o token do GitHub com leitura de attestations e a raiz de confiança do Sigstore), conforme a decisão;
-- o restante do critério 4.
+## 9. Incremento 3 — DECIDIDO (DEC-23, J2)
 
-Nada deste incremento é decidido ou recomendado como regra neste documento.
+DEC-23 foi decidida pelo Owner (2026-11-07). O incremento 3 está implementado na J2 pelo
+`ScanJudge` injetado `adapters/scan_policy.DecScanJudge`, sobre o relatório real do Trivy que o
+verificador roda por plataforma, ligado ao digest:
 
-## 9. Incremento 3 — PENDENTE
+- vulnerabilidade **corrigível** (Trivy preenche `FixedVersion`) CRITICAL ou HIGH → FAILED;
+- **segredo confirmado** → FAILED. Premissa registrada: segredo confirmado é todo achado que o
+  Trivy pinado reporta (`Results[].Secrets`), depois das regras embutidas dele; a Fábrica não
+  re-julga o match e nunca lê o valor (`Match`/`Code` não são lidos);
+- MEDIUM/LOW → registrados, sem reprovar por severidade neste recorte DEV;
+- vulnerabilidades **sem correção** → registradas explicitamente, sem alegar ausência de CVEs;
+- relatório sem conclusão, ilegível, de origem/digest incompatível ou sem metadado obrigatório →
+  nunca PASSED (decidido no verificador, antes do juízo). Não se reduz a exit code 0, não
+  fabrica contagens e não é AlwaysPass.
 
-Depende de: **KI-12 (#13)** com entrega aceita e base compatível integrada; **DEC-23 decidida**; incrementos 1 e 2.
+Delta do verificador (§5/§6, mínimo para segredos): o scan usa `--scanners vuln,secret`; o
+relatório ganha `Results[].Secrets`, lido em `SecretFinding` (só `RuleID`/`Category`/`Severity`/
+`Title`, nunca o segredo) e exposto em `PlatformScan.secrets`.
 
-A ser definido nesse incremento:
-
-- classificação e status fechado de "sem correção", "anunciada não instalável" e "exceção vigente", sem PASS silencioso (critério 3);
-- tratamento do scan conforme a política decidida.
-
-Ficam fora e continuam com o owner: política de exceções e VEX, `--ignore-unfixed`, regras de liberação, adoção de política da V1 e a MAP-01. A política de frescor da base de vulnerabilidades também é desse incremento (§4.2, item 3).
+Ficam fora e continuam com o owner: política de exceções e VEX, `--ignore-unfixed`, regras de
+liberação, adoção de política da V1 e a MAP-01. A política de frescor da base de vulnerabilidades
+segue como insumo de workflow (banco obtido antes do run; o scan roda com `--skip-db-update`).
+Esta política vale só para DEV e não resolve HOM/produção, quarentena ou exceções individuais.
 
 ## 10. Decisões e pendências do owner
 
@@ -230,8 +250,8 @@ Ficam fora e continuam com o owner: política de exceções e VEX, `--ignore-unf
 | P-2 | Forma de entrega do registro de versões no relatório e emenda da CL-09 §9 (§4.3) | PENDENTE |
 | P-3 | Permissão ECR adicional para o verificador e uso do token do registry no scan (§5.1, itens 6 e 7) | PENDENTE; sem concessão antecipada |
 | P-4 | Canal do segredo por ferramenta e por modo (entrada padrão ou ambiente) (§5.1, item 2) | PENDENTE para a implementação e a M3-11 |
-| P-5 | DEC-35 (identidade de assinatura, attestations, tokens, CL-15) | PENDENTE; incremento 2 |
-| P-6 | DEC-23 e KI-12 (classificação e política de scan) | PENDENTES; incremento 3 |
+| P-5 | DEC-35 (identidade de assinatura, attestations, tokens, CL-15) | DECIDIDA (2026-11-07); incremento 2 implementado na J2 (§8) |
+| P-6 | DEC-23 (classificação e política de scan) | DECIDIDA (2026-11-07); incremento 3 implementado na J2 (§9) |
 | P-7 | MAP-01 | com o owner; fora deste contrato |
 
 ## 11. Referências
