@@ -57,8 +57,9 @@ jobs:
     name: Promote DEV
     runs-on: ubuntu-24.04
     # Not less than the sum of the step limits below, so that a step limit, never the job
-    # limit, ends a CLI invocation.
-    timeout-minutes: 300
+    # limit, ends a CLI invocation. The sum grew with the option-B steps (install, prove the
+    # namespace, pre-fetch), so the job limit is raised to the KI-30 ceiling of 360.
+    timeout-minutes: 360
     permissions:
       contents: read
       id-token: write
@@ -645,7 +646,11 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
-          sudo install -d -m 0755 /opt/factory-v2/bin /opt/factory-v2/trivy-db /opt/factory-v2/layouts
+          # bin and trivy-db stay root-owned 0755 (the tools only read them). layouts is owned by
+          # the runner uid so the pre-fetch runs WITHOUT sudo (least privilege: it carries the role
+          # credential and must not run as root) and the CLI can read index.json and create .views.
+          sudo install -d -m 0755 /opt/factory-v2/bin /opt/factory-v2/trivy-db
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 /opt/factory-v2/layouts
           work="$RUNNER_TEMP/option-b"
           mkdir -p "$work"
           # cosign: the pinned release binary, verified against the literal SHA-256 before install.
@@ -808,23 +813,31 @@ jobs:
               print(a + " " + d)
           ' "$base/reports/2-plan.json")
           [ "${#pairs[@]}" -gt 0 ] || fail "the plan resolved no candidate image to pre-fetch"
-          umask 077
+          # Least privilege: the pre-fetch runs as the runner (NOT sudo) because it carries the role
+          # credential. layouts is already owned by the runner uid (0755), so the CLI reads the
+          # layouts and creates .views, and the uid-dropped tools read the blobs. umask 022 so the
+          # pre-fetch writes 0755 dirs and 0644 files regardless of the step's umask.
+          umask 022
           python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
           repository_prefix=image-base-
           for pair in "${pairs[@]}"; do
             artifact="${pair%% *}"; digest="${pair##* }"
             repository="${repository_prefix}${artifact}"
             out="/opt/factory-v2/layouts/${artifact}/${digest}"
-            sudo install -d -m 0755 "/opt/factory-v2/layouts/${artifact}"
+            install -d -m 0755 "/opt/factory-v2/layouts/${artifact}"
             # The signed ECR API reads the index, the per-platform manifests, their blobs and the
             # signature/attestation referrers BY DIGEST, proving each object (prefetch_candidate.py).
-            sudo env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
               AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
               AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
               AWS_PROFILE=factory-v2-dev-operator \
               "$base/venv/bin/python" "$GITHUB_WORKSPACE/pipeline/scripts/prefetch_candidate.py" \
               "$account" us-east-1 "$repository" "$digest" "$out" \
               || fail "the pre-fetch of ${artifact} failed"
+            # Explicit read modes, independent of the process umask: dirs 0755, files 0644, so the
+            # uid-dropped tools in the confinement read every blob and the index.
+            find "$out" -type d -exec chmod 0755 {} +
+            find "$out" -type f -exec chmod 0644 {} +
             echo "pre-fetched ${artifact}@${digest} into ${out}"
           done
           rm -f -- "$base/identity/$label/oidc-token"

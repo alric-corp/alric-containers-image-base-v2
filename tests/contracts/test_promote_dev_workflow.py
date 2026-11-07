@@ -231,7 +231,8 @@ class PermissionTests(unittest.TestCase):
         self.assertIn('"role_arn = ${role_arn}"', PREPARE)
         self.assertIn('"web_identity_token_file = $base/identity/$label/oidc-token"', PREPARE)
         self.assertIn('"role_session_name = github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-${label}"', PREPARE)
-        self.assertIn('for label in 1-inspect 2-plan 3-promote 4-close; do', PREPARE)
+        # 2b-prefetch is the option-B pre-fetch identity, between the plan and the promote.
+        self.assertIn('for label in 1-inspect 2-plan 2b-prefetch 3-promote 4-close; do', PREPARE)
 
     def test_no_identifier_of_an_account_a_role_or_a_bucket(self):
         for text in (TEXT, DOCUMENT.read_text(encoding='utf-8')):
@@ -240,12 +241,19 @@ class PermissionTests(unittest.TestCase):
             self.assertNotRegex(text, r'(?i)itau-|records-dev|distroless-v2-records')
 
     def test_the_variables_come_only_into_the_step_that_writes_the_configuration(self):
+        # The three config variables enter only the configuration step. The option-B pre-fetch step
+        # reads FACTORY_V2_DEV_ACCOUNT (the registry id for the signed ECR API). The option-B gate
+        # variable FACTORY_V2_DEV_OPTION_B appears only in the `if` of the option-B steps, never in
+        # a script or an env mapping.
         uses = [(step['name'], name) for step in STEPS for name in step.get('env', {})
                 if 'vars.' in str(step['env'][name])]
         self.assertEqual(uses, [('Prepare the configuration and the profiles', name) for name in
                                 ('FACTORY_V2_DEV_ACCOUNT', 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN',
-                                 'FACTORY_V2_DEV_RECORDS_BUCKET')])
-        self.assertEqual(TEXT.count('vars.'), 3)
+                                 'FACTORY_V2_DEV_RECORDS_BUCKET')]
+                         + [("Option B - pre-fetch each candidate's OCI layout by digest", 'FACTORY_V2_DEV_ACCOUNT')])
+        # 3 config vars (one env use each) + the prefetch's ACCOUNT + 3 option-B `if` gates.
+        self.assertEqual(TEXT.count('vars.FACTORY_V2_DEV_OPTION_B'), 3)
+        self.assertEqual(TEXT.count('vars.'), 7)
 
     def test_the_values_are_masked_only_after_their_formats_are_checked(self):
         mask = PREPARE.index('echo "::add-mask::${value}"')
@@ -333,9 +341,16 @@ class OrderTests(unittest.TestCase):
         self.assertIn('_build_info import REVISION', script)
         self.assertIn('"${v1#*+}" = "g${DISPATCH_SHA}"', script)
 
-    def test_only_the_upload_has_a_condition(self):
+    def test_only_the_upload_and_the_option_b_steps_have_a_condition(self):
+        # The upload runs always(); the three option-B steps are gated by the FACTORY_V2_DEV_OPTION_B
+        # variable, so they are inert for every alternative other than option B. No other condition.
+        option_b = "${{ vars.FACTORY_V2_DEV_OPTION_B == 'true' }}"
         conditions = [(step['name'], step['if']) for step in STEPS if 'if' in step]
-        self.assertEqual(conditions, [('Upload the reports (retention pending RD-09)', 'always()')])
+        self.assertEqual(conditions, [
+            ('Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root', option_b),
+            ('Option B - prove the no-network namespace has only loopback and no route', option_b),
+            ("Option B - pre-fetch each candidate's OCI layout by digest", option_b),
+            ('Upload the reports (retention pending RD-09)', 'always()')])
         self.assertIs(STEPS[-1], _step('Upload the reports (retention pending RD-09)'))
         self.assertTrue(STEPS[-1]['uses'].startswith('actions/upload-artifact@'))
         for function in ('cancelled()', 'failure()', 'success()'):
@@ -1335,6 +1350,59 @@ class CheckReportTests(unittest.TestCase):
             self.assertEqual(self.main(['inspect-go', 'r', '0', str(self.record), *[f'{k}=v' for k in (
                 'command', 'op_id', 'window', 'session', 'config_sha256', 'sha', 'version', 'policies', 'release')]]), 2)
         self.assertFalse(self.record.exists())
+
+
+class OptionBWorkflowTests(unittest.TestCase):
+    """Static checks of the option-B steps: least-privilege layouts, trusted root, DB origin, netns."""
+
+    INSTALL = _step('Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root')['run']
+    PROVE = _step('Option B - prove the no-network namespace has only loopback and no route')['run']
+    PREFETCH = _step("Option B - pre-fetch each candidate's OCI layout by digest")['run']
+
+    def test_the_layouts_are_owned_by_the_runner_not_root(self):
+        # Defect 2: bin and trivy-db stay root 0755 (read-only to the tools); layouts is created for
+        # the runner uid so the pre-fetch runs without sudo and the CLI reads it and writes .views.
+        self.assertIn('sudo install -d -m 0755 /opt/factory-v2/bin /opt/factory-v2/trivy-db', self.INSTALL)
+        self.assertIn('sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 /opt/factory-v2/layouts', self.INSTALL)
+
+    def test_the_prefetch_runs_as_the_runner_with_explicit_read_modes(self):
+        # Least privilege: the pre-fetch (which carries the role credential) runs no sudo command,
+        # and it sets 0755 dirs / 0644 files independent of the umask so the uid-dropped tools read.
+        code = [line for line in self.PREFETCH.splitlines() if not line.lstrip().startswith('#')]
+        self.assertFalse(any(re.search(r'(?<![-\w])sudo(?![-\w])', line) for line in code),
+                         'the pre-fetch must run no sudo command')
+        self.assertIn('umask 022', self.PREFETCH)
+        self.assertIn('find "$out" -type d -exec chmod 0755 {} +', self.PREFETCH)
+        self.assertIn('find "$out" -type f -exec chmod 0644 {} +', self.PREFETCH)
+
+    def test_the_trusted_root_uses_default_services_and_is_checked(self):
+        # Defect 1: without --with-default-services the root is empty; the step fails closed unless
+        # it holds a CA, a tlog and a ctlog.
+        self.assertIn('cosign trusted-root create --with-default-services', self.INSTALL)
+        self.assertIn('certificateAuthorities', self.INSTALL)
+        self.assertIn('tlogs', self.INSTALL)
+        self.assertIn('ctlogs', self.INSTALL)
+
+    def test_the_db_repository_is_explicit_and_recorded(self):
+        # Defect 4: v0.72.0 tries mirror.gcr.io first; pin the ghcr.io repository and record metadata.
+        install_step = _step('Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root')
+        self.assertEqual(install_step['env']['TRIVY_DB_REPOSITORY'], 'ghcr.io/aquasecurity/trivy-db:2')
+        self.assertIn('--db-repository "$TRIVY_DB_REPOSITORY"', self.INSTALL)
+        self.assertIn('metadata.json', self.INSTALL)
+
+    def test_both_binaries_are_pinned_by_literal_sha256(self):
+        self.assertIn('COSIGN_SHA256: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71', TEXT)
+        self.assertIn('TRIVY_SHA256: bbb64b9695866ce4a7a8f5c9592002c5961cab378577fa3f8a040df362b9b2ea', TEXT)
+        self.assertIn('echo "${TRIVY_SHA256}  ${work}/${trivy_tgz}" | sha256sum -c -', self.INSTALL)
+
+    def test_the_namespace_proof_creates_the_netns_as_root_and_drops_privilege(self):
+        # Defect 3: sudo unshare creates the netns (AppArmor blocks it unprivileged), setpriv drops
+        # to the runner uid; the check requires empty routes, only lo, and a non-root inner uid.
+        self.assertIn('sudo unshare --net -- setpriv --reuid="$uid" --regid="$gid" --init-groups --', self.PROVE)
+        code = [line for line in self.PROVE.splitlines() if not line.lstrip().startswith('#')]
+        self.assertFalse(any('|| true' in line for line in code), 'no "|| true" may hide a failure')
+        self.assertIn('the no-network namespace shows a route', self.PROVE)
+        self.assertIn('setpriv did not drop privilege', self.PROVE)
 
 
 if __name__ == '__main__':

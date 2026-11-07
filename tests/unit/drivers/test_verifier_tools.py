@@ -319,8 +319,9 @@ class NoStartTests(DriverCase):
         self.assertFalse(done.registry_contact_confined)   # proven() is False: E5 not claimed
 
     def test_the_default_wrapper_creates_the_netns_as_root_and_drops_to_this_uid(self):
-        # Defect 3: on ubuntu-24.04 an unprivileged `unshare --net` is blocked by AppArmor, so the
-        # namespace is created with sudo and the tool runs under the runner's own uid via setpriv.
+        # Defect 3 (round before): on ubuntu-24.04 an unprivileged `unshare --net` is blocked by
+        # AppArmor, so the namespace is created with sudo and the tool runs under the runner's own
+        # uid via setpriv.
         wrapped = NoNetworkNamespaceConfinement().wrap(('trivy', 'image'))
         self.assertEqual(wrapped[:4], ('/usr/bin/sudo', '/usr/bin/unshare', '--net', '--'))
         self.assertEqual(wrapped[4], '/usr/bin/setpriv')
@@ -328,10 +329,76 @@ class NoStartTests(DriverCase):
         self.assertIn(f'--regid={os.getgid()}', wrapped)
         self.assertEqual(wrapped[-2:], ('trivy', 'image'))
 
+    def test_wrap_rebuilds_the_driver_environment_after_the_privilege_drop(self):
+        # Defect 3 (this round): sudo's env_reset discards the env passed to subprocess.run, so the
+        # driver env must be re-established with `env -i K=V ...` AFTER setpriv. The final argv shows
+        # exactly the driver's variables, between the setpriv prefix and the tool.
+        env = {'PATH': '/usr/bin:/bin', 'HOME': '/iso', 'DOCKER_CONFIG': '/iso',
+               'AWS_EC2_METADATA_DISABLED': 'true'}
+        wrapped = NoNetworkNamespaceConfinement().wrap(('trivy', 'image', '--input', '/iso/view'), env)
+        self.assertIn('/usr/bin/env', wrapped)
+        env_at = wrapped.index('/usr/bin/env')
+        self.assertEqual(wrapped[env_at + 1], '-i')
+        assignments = wrapped[env_at + 2:wrapped.index('trivy')]
+        self.assertEqual(set(assignments),
+                         {'PATH=/usr/bin:/bin', 'HOME=/iso', 'DOCKER_CONFIG=/iso',
+                          'AWS_EC2_METADATA_DISABLED=true'})
+        # The tool and its arguments follow, unchanged, after the env.
+        self.assertEqual(wrapped[wrapped.index('trivy'):], ('trivy', 'image', '--input', '/iso/view'))
+        # setpriv comes before env -i: the privilege drop happens first, then the env is set.
+        self.assertLess(wrapped.index('/usr/bin/setpriv'), env_at)
+
     def test_preflight_empty_route_only_lo_and_nonroot_uid_proves_the_namespace(self):
         def runner(argv, **kwargs):
-            return subprocess.CompletedProcess(argv, 0, stdout=b'R=\nL=lo,\nU=1001\n', stderr=b'')
+            return subprocess.CompletedProcess(argv, 0, stdout=b'R=\nL=lo\nU=1001\n', stderr=b'')
         self.assertTrue(NoNetworkNamespaceConfinement.preflight(runner=runner).proven())
+
+    def test_the_real_probe_text_in_the_shell_proves_an_empty_lo_only_namespace(self):
+        # Run the ACTUAL probe string through /bin/sh with the absolute tool paths swapped for
+        # stubs. The earlier probe used `printf R=` with no newline: with an empty route table it
+        # produced `R=L=lo,` on one line, so the parser read a non-empty route and failed on the
+        # CORRECT namespace. This guards the real shell behaviour, not a synthetic string.
+        import stat, textwrap
+        tools = Path(self.tool_directory)
+        ip_empty = tools / 'ip'
+        ip_empty.write_text(textwrap.dedent('''\
+            #!/bin/sh
+            case "$*" in
+              *route*) exit 0 ;;
+              *link*) echo "1: lo: <LOOPBACK,UP>" ;;
+            esac
+        '''))
+        idbin = tools / 'id'
+        idbin.write_text('#!/bin/sh\necho 1001\n')
+        for binary in (ip_empty, idbin):
+            binary.chmod(binary.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+        script = (NoNetworkNamespaceConfinement._PROBE_SCRIPT
+                  .replace('/sbin/ip', str(ip_empty)).replace('/usr/bin/id', str(idbin)))
+        # A transparent wrapper: the probe text itself exercises the real shell parsing.
+        confinement = NoNetworkNamespaceConfinement.preflight(
+            wrapper=('/bin/sh', '-c'), probe_argv=(script,))
+        self.assertTrue(confinement.proven())
+
+    def test_the_real_probe_text_in_the_shell_fails_when_a_route_is_present(self):
+        import stat, textwrap
+        tools = Path(self.tool_directory)
+        ip_route = tools / 'ip'
+        ip_route.write_text(textwrap.dedent('''\
+            #!/bin/sh
+            case "$*" in
+              *route*) echo "default via 10.0.0.1 dev eth0" ;;
+              *link*) echo "1: lo: <LOOPBACK>"; echo "2: eth0: <UP>" ;;
+            esac
+        '''))
+        idbin = tools / 'id'
+        idbin.write_text('#!/bin/sh\necho 1001\n')
+        for binary in (ip_route, idbin):
+            binary.chmod(binary.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+        script = (NoNetworkNamespaceConfinement._PROBE_SCRIPT
+                  .replace('/sbin/ip', str(ip_route)).replace('/usr/bin/id', str(idbin)))
+        confinement = NoNetworkNamespaceConfinement.preflight(
+            wrapper=('/bin/sh', '-c'), probe_argv=(script,))
+        self.assertFalse(confinement.proven())
 
     def test_preflight_a_namespace_with_a_route_stays_unproven(self):
         # A leaked route leaves proven() False; the driver then never claims E5 for a run (that the

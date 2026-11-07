@@ -156,21 +156,37 @@ class NoNetworkNamespaceConfinement:
         self._wrapper = wrapper
         self._verified = verified
 
-    def wrap(self, argv):
-        """``argv`` prefixed with the no-network wrapper."""
-        return (*self._wrapper, *argv)
+    def wrap(self, argv, environment=None):
+        """``argv`` prefixed with the no-network wrapper, rebuilding ``environment`` after the drop.
+
+        ``sudo`` resets the environment (``env_reset``: HOME=/root, SUDO_*), so the env the driver
+        built would never reach the tool. After ``unshare`` and ``setpriv`` drop to the runner uid,
+        ``/usr/bin/env -i K=V ...`` re-establishes exactly the driver's environment and nothing
+        else, so the documented guarantee (PATH, an empty HOME/DOCKER_CONFIG in the isolated dir,
+        ``AWS_EC2_METADATA_DISABLED``, the call's secrets, and no inheritance) holds inside the
+        confinement. ``environment`` None keeps the bare wrapper (used only where no env is needed).
+        """
+        if not environment:
+            return (*self._wrapper, *argv)
+        assignments = tuple(f'{key}={value}' for key, value in environment.items())
+        return (*self._wrapper, '/usr/bin/env', '-i', *assignments, *argv)
 
     def proven(self) -> bool:
         """Whether the no-network mechanism was verified present on this runner before the run."""
         return self._verified
 
+    # The probe prints one field per line: ``R=`` the route table (its own newlines folded to ``;``
+    # so an empty table gives exactly ``R=``), ``L=`` the comma-joined interface names, ``U=`` the
+    # effective uid. Each printf ends the line itself, so an empty command substitution never
+    # collapses two fields onto one line (the defect of the earlier ``printf R=`` with no newline).
+    _PROBE_SCRIPT = (
+        "printf 'R=%s\\n' \"$(/sbin/ip -o route show | /usr/bin/tr '\\n' ';')\"; "
+        "printf 'L=%s\\n' \"$(/sbin/ip -o link show | /usr/bin/awk -F': ' '{print $2}' | /usr/bin/paste -sd, -)\"; "
+        "printf 'U=%s\\n' \"$(/usr/bin/id -u)\"")
+
     @classmethod
     def preflight(cls, wrapper: tuple[str, ...] | None = None, *,
-                  probe_argv: tuple[str, ...] = (
-                      '/bin/sh', '-c',
-                      'printf R=; /sbin/ip -o route show; '
-                      'printf L=; /sbin/ip -o link show | /usr/bin/awk -F": " \'{print $2}\' | /usr/bin/tr "\\n" ","; '
-                      'printf "\\nU=%s\\n" "$(/usr/bin/id -u)"'),
+                  probe_argv: tuple[str, ...] = ('/bin/sh', '-c', _PROBE_SCRIPT),
                   runner=subprocess.run):
         """Build a confinement whose ``verified`` reflects an actual no-network check on this runner.
 
@@ -199,11 +215,17 @@ class NoNetworkNamespaceConfinement:
 
 
 def _no_network_probe_holds(stdout: bytes) -> bool:
-    """True when the probe output shows an empty route table, only ``lo``, and a non-root uid."""
+    """True when the probe output shows an empty route table, only ``lo``, and a non-root uid.
+
+    The probe prints one field per line. ``R=`` carries the route table with its newlines folded to
+    ``;``, so an empty table is exactly ``R=`` (any content means a route leaked). ``L=`` is the
+    comma-joined interface names. All three lines must be present, or the probe did not run as
+    expected and nothing is proven.
+    """
     routes = links = uid = None
     for line in stdout.decode('utf-8', 'replace').splitlines():
         if line.startswith('R='):
-            routes = line[2:].strip()
+            routes = line[2:].strip().strip(';')
         elif line.startswith('L='):
             links = [name for name in line[2:].strip().strip(',').split(',') if name]
         elif line.startswith('U='):
@@ -307,8 +329,10 @@ class SubprocessVerifierTools:
                                'AWS_EC2_METADATA_DISABLED': 'true', **dict(pairs)}
                 argv = [*prefix, *call.arguments]
                 if self._confinement is not None:
-                    # Run with no network (a namespace with only loopback, no default route).
-                    argv = list(self._confinement.wrap(argv))
+                    # Run with no network (a namespace with only loopback, no default route). The
+                    # environment is rebuilt inside the confinement (env -i after setpriv), because
+                    # sudo's env_reset would otherwise discard the env passed to subprocess.run.
+                    argv = list(self._confinement.wrap(argv, environment))
                 try:
                     completed = subprocess.run(argv, env=environment, cwd=name,
                                                stdin=subprocess.DEVNULL, capture_output=True,
