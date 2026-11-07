@@ -1,0 +1,376 @@
+# Register the DEV Release of the go1-26 unit (CL-12 recorte DEV), by manual dispatch.
+#
+# The executor dispatches this wrapper. One job, the only one that may request an OIDC token,
+# assumes the external operator role through the web-identity profile of CL-09 §3.4 and, in
+# order and only after seeing the previous step's exit status:
+#   1. read back the two member digests in the DEV ECR, by digest (no rebuild, no promotion);
+#   2. build the release record from the dispatch inputs and the confirmed digests;
+#   3. register the Release create-once and read it back (distroless-factory register-release).
+# A missing or divergent digest, or a missing evidence reference, stops the job before any write.
+#
+# The signature reference comes from the sign-dev run of the gates worker; it is a dispatch
+# input and is never invented. This wrapper writes only the Release record in S3; it never
+# touches ECR except to read the two digests, never promotes, and never signs or scans.
+#
+# No identifier of an account, role or bucket is written here: they come from repository
+# variables (not masked by GitHub). No recurring schedule.
+name: Register DEV Release (manual dispatch)
+
+run-name: register DEV Release ${{ inputs.release }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA of the authorized release source; the head of the dispatched branch
+        required: true
+        type: string
+      release:
+        description: Release id of the go1-26 unit, r<run>-a<attempt>
+        required: true
+        type: string
+      source_run:
+        description: GitHub Actions run id of the build that produced the images
+        required: true
+        type: string
+      source_attempt:
+        description: Run attempt of that build
+        required: true
+        type: string
+      go_digest:
+        description: Index digest of image-base-go1-26, sha256:<64 hex>
+        required: true
+        type: string
+      go_dev_digest:
+        description: Index digest of image-base-go1-26-dev, sha256:<64 hex>
+        required: true
+        type: string
+      build_tag_stamp:
+        description: Build tag stamp of the images, DDMMAA-HHMM
+        required: true
+        type: string
+      build_evidence:
+        description: Verifiable reference to the build evidence (single-line ASCII)
+        required: true
+        type: string
+      scan_evidence:
+        description: Verifiable reference to the Trivy scan evidence (single-line ASCII)
+        required: true
+        type: string
+      signature:
+        description: Verifiable reference to the signature produced by the sign-dev run (single-line ASCII)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  register-release:
+    name: Register DEV Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    # The same destination lock as the other DEV writers (KI-30 §8.6): one literal group per
+    # destination. queue defaults keep at most one pending run and a newer dispatch cancels it.
+    concurrency:
+      group: factory-v2-destination-DEV
+      cancel-in-progress: false
+    env:
+      DISPATCH_SHA: ${{ inputs.sha }}
+      DISPATCH_RELEASE: ${{ inputs.release }}
+      SOURCE_RUN: ${{ inputs.source_run }}
+      SOURCE_ATTEMPT: ${{ inputs.source_attempt }}
+      GO_DIGEST: ${{ inputs.go_digest }}
+      GO_DEV_DIGEST: ${{ inputs.go_dev_digest }}
+      BUILD_TAG_STAMP: ${{ inputs.build_tag_stamp }}
+      BUILD_EVIDENCE: ${{ inputs.build_evidence }}
+      SCAN_EVIDENCE: ${{ inputs.scan_evidence }}
+      SIGNATURE: ${{ inputs.signature }}
+      FACTORY_PUBLIC_VERSION: 0.1.0.dev0
+    steps:
+      - name: Record the start of the run
+        timeout-minutes: 2
+        run: |
+          {
+            echo "run ${GITHUB_RUN_ID} attempt ${GITHUB_RUN_ATTEMPT}, event ${GITHUB_EVENT_NAME}"
+            echo "ref ${GITHUB_REF} at ${GITHUB_SHA}"
+            echo "release ${DISPATCH_RELEASE} from build run ${SOURCE_RUN} attempt ${SOURCE_ATTEMPT}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the dispatch inputs
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "only a manual dispatch runs this job"
+          [[ "$GITHUB_REF" =~ ^refs/heads/.+$ ]] || fail "dispatch on a branch, not on ${GITHUB_REF}"
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "sha must be 40 lowercase hexadecimal digits"
+          [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "sha is not the head of the dispatched branch"
+          [[ "$DISPATCH_RELEASE" =~ ^r[1-9][0-9]*-a[1-9][0-9]*$ ]] || fail "release must be r<run>-a<attempt>"
+          [[ "$SOURCE_RUN" =~ ^[1-9][0-9]*$ ]] || fail "source_run must be a positive integer"
+          [[ "$SOURCE_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || fail "source_attempt must be a positive integer"
+          [[ "$DISPATCH_RELEASE" = "r${SOURCE_RUN}-a${SOURCE_ATTEMPT}" ]] || fail "release must equal r<source_run>-a<source_attempt>"
+          for d in "$GO_DIGEST" "$GO_DEV_DIGEST"; do
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "a digest is not sha256:<64 hex>"
+          done
+          [[ "$BUILD_TAG_STAMP" =~ ^[0-9]{6}-[0-9]{4}$ ]] || fail "build_tag_stamp must be DDMMAA-HHMM"
+          for ref in "$BUILD_EVIDENCE" "$SCAN_EVIDENCE" "$SIGNATURE"; do
+            [ -n "$ref" ] || fail "a verifiable evidence reference is empty"
+            printf '%s' "$ref" | LC_ALL=C grep -qE '^[!-~]{1,512}$' || fail "an evidence reference is not single-line printable ASCII"
+          done
+          echo "inputs accepted"
+
+      - name: Check out the authorized commit
+        timeout-minutes: 10
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Confirm the checked-out commit
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          [ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$DISPATCH_SHA" ] || { echo "::error::HEAD is not the authorized commit"; exit 1; }
+          if git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null; then echo "::error::the checkout is not detached"; exit 1; fi
+          [ -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain)" ] || { echo "::error::the checkout is not clean"; exit 1; }
+          echo "checkout at ${DISPATCH_SHA}, detached and clean"
+
+      - name: Set up Python
+        timeout-minutes: 10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the pinned CLI (CL-17 §5)
+        timeout-minutes: 20
+        run: |
+          # CL-17 §5: build a wheel from this detached checkout pinned to this commit and install
+          # it with no package index for the Factory distribution, exactly as promote-dev does.
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/venv" "$base/wheel"
+          python3 -m venv "$base/buildenv"
+          "$base/buildenv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            'build==1.3.0' 'setuptools==80.9.0' 'wheel==0.45.1' || fail "the pinned build tooling did not install"
+          env DISTROLESS_FACTORY_BUILD_MODE=pinned DISTROLESS_FACTORY_REVISION="$DISPATCH_SHA" \
+            "$base/buildenv/bin/python" -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \
+            || fail "the pinned wheel build failed (CL-17 §4.1)"
+          wheel="$(ls "$base/wheel"/distroless_factory-*.whl)"
+          [ -f "$wheel" ] || fail "no wheel was produced"
+          python3 -m venv "$base/venv"
+          "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            --no-index --no-deps "$wheel" || fail "installing the local wheel failed"
+          echo "installed the pinned wheel $(basename "$wheel")"
+
+      - name: Install the pinned AWS SDK for the ECR read-back
+        timeout-minutes: 10
+        run: |
+          # The ECR read-back uses boto3 under the OIDC session; the pins match pyproject's [aws].
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            'boto3==1.43.114' 'botocore==1.43.114' 'urllib3==2.8.0' || { echo "::error::the AWS SDK did not install"; exit 1; }
+
+      - name: Prepare the configuration and the identity profile
+        timeout-minutes: 5
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          account="$FACTORY_V2_DEV_ACCOUNT"
+          role_arn="$FACTORY_V2_DEV_OPERATOR_ROLE_ARN"
+          bucket="$FACTORY_V2_DEV_RECORDS_BUCKET"
+          [ -n "$account" ] && [ -n "$role_arn" ] && [ -n "$bucket" ] \
+            || fail "the repository variables FACTORY_V2_DEV_ACCOUNT, FACTORY_V2_DEV_OPERATOR_ROLE_ARN and FACTORY_V2_DEV_RECORDS_BUCKET must be set"
+          [[ "$account" =~ ^[0-9]{12}$ ]] || fail "FACTORY_V2_DEV_ACCOUNT is not 12 digits"
+          [[ "$role_arn" =~ ^arn:aws:iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_-]{1,64})$ ]] \
+            || fail "FACTORY_V2_DEV_OPERATOR_ROLE_ARN is not an IAM role ARN without a path"
+          [ "${BASH_REMATCH[1]}" = "$account" ] || fail "the role ARN is not in FACTORY_V2_DEV_ACCOUNT"
+          [[ "$bucket" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ && "$bucket" != *--* ]] \
+            || fail "FACTORY_V2_DEV_RECORDS_BUCKET is not a bucket name of CL-09 §3.2"
+          for value in "$account" "$role_arn" "$bucket"; do echo "::add-mask::${value}"; done
+          umask 077
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/config" "$base/run" "$base/identity/register"
+          cp -R "$GITHUB_WORKSPACE/policies" "$base/config/policies"
+          # A read-only configuration: non-empty authorized_window is not required for a records
+          # write that is not a promotion, but base_prefix must be '' so the keys are the real v2/* keys.
+          cat > "$base/config/dev.toml" <<EOF
+          schema_version = 1
+
+          [environments.DEV]
+          account = "${account}"
+          region = "us-east-1"
+          profile = "factory-v2-dev-operator"
+          role_arn = "${role_arn}"
+          policies_dir = "policies"
+          clock = "system"
+
+          [environments.DEV.records]
+          bucket = "${bucket}"
+          base_prefix = ""
+          policy_deny_sids = ["DenyInsecureTransport", "DenyUnconditionalRecordWrite",
+                              "DenyRecordWriteWithOtherCondition", "DenyRecordDeletion",
+                              "DenyVersioningChange", "DenyLifecycleConfiguration"]
+
+          [environments.DEV.registry]
+          repository_prefix = "image-base-"
+          EOF
+          printf '%s\n' \
+            "[profile factory-v2-dev-operator]" \
+            "role_arn = ${role_arn}" \
+            "web_identity_token_file = $base/identity/register/oidc-token" \
+            "role_session_name = github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-register" \
+            "region = us-east-1" > "$base/identity/register/aws-config"
+          # The OIDC token helper and the ECR read-back, both written here to run under the session.
+          cat > "$base/identity/register/oidc_token.py" <<'PY'
+          import json, os, re, sys, urllib.parse, urllib.request
+          AUDIENCE = 'sts.amazonaws.com'
+          _JWT = re.compile(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+')
+          def main(argv, environ, urlopen, stdout):
+              if len(argv) != 1:
+                  return 'usage: oidc_token.py <token file>'
+              try:
+                  url = environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(AUDIENCE, safe='')
+                  request = urllib.request.Request(url, headers={'Authorization': 'bearer ' + environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+                  with urlopen(request, timeout=30) as response:
+                      value = json.load(response).get('value')
+              except Exception as error:
+                  return f'the OIDC token request failed: {type(error).__name__}'
+              if not isinstance(value, str) or _JWT.fullmatch(value) is None:
+                  return 'the OIDC token response has no usable token'
+              stdout.write(f'::add-mask::{value}\n'); stdout.flush()
+              try:
+                  descriptor = os.open(argv[0], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+              except OSError as error:
+                  return f'cannot create the token file: {type(error).__name__}'
+              with os.fdopen(descriptor, 'w', encoding='ascii') as handle:
+                  handle.write(value)
+              return None
+          if __name__ == '__main__':
+              sys.exit(main(sys.argv[1:], os.environ, urllib.request.urlopen, sys.stdout))
+          PY
+          cat > "$base/identity/register/ecr_readback.py" <<'PY'
+          """Confirm the two member index digests exist in the DEV ECR by digest (no rebuild).
+
+          Usage: ecr_readback.py <account> <region> <prefix> <artifact:digest> ...
+          Exit 0 only when BatchGetImage resolves every (repository, digest) to an image whose
+          returned manifest bytes hash to the requested digest. Any divergence fails closed.
+          """
+          import hashlib, sys
+          import boto3
+          def main(argv):
+              if len(argv) < 4:
+                  print('usage: ecr_readback.py <account> <region> <prefix> <artifact:digest>...', file=sys.stderr)
+                  return 2
+              account, region, prefix = argv[0], argv[1], argv[2]
+              client = boto3.client('ecr', region_name=region)
+              for spec in argv[3:]:
+                  artifact, _, digest = spec.partition(':')
+                  digest = spec[len(artifact) + 1:]
+                  repository = prefix + artifact
+                  answer = client.batch_get_image(registryId=account, repositoryName=repository,
+                                                  imageIds=[{'imageDigest': digest}])
+                  images = answer.get('images') or []
+                  failures = answer.get('failures') or []
+                  if failures or len(images) != 1:
+                      print(f'::error::{repository}@{digest}: not found by digest ({failures or len(images)})', file=sys.stderr)
+                      return 1
+                  manifest = images[0]['imageManifest'].encode('utf-8')
+                  got = 'sha256:' + hashlib.sha256(manifest).hexdigest()
+                  if got != digest:
+                      print(f'::error::{repository}: returned manifest hashes to {got}, not {digest}', file=sys.stderr)
+                      return 1
+                  print(f'{repository}@{digest}: confirmed by digest')
+              return 0
+          if __name__ == '__main__':
+              sys.exit(main(sys.argv[1:]))
+          PY
+          echo "configuration and helpers ready"
+
+      - name: Read back the two member digests in the DEV ECR
+        timeout-minutes: 15
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          umask 077
+          python3 -I "$base/identity/register/oidc_token.py" "$base/identity/register/oidc-token"
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/register" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/register/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/register/no-credentials" \
+            "$base/venv/bin/python" "$base/identity/register/ecr_readback.py" \
+            "$FACTORY_V2_DEV_ACCOUNT" us-east-1 image-base- \
+            "go1-26:${GO_DIGEST}" "go1-26-dev:${GO_DEV_DIGEST}"
+          rm -f -- "$base/identity/register/oidc-token"
+          echo "both member digests confirmed in the DEV ECR"
+
+      - name: Build the release record
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          # The record is built from the dispatch inputs and the confirmed digests; no field is
+          # inferred. python -c with os.environ avoids any shell quoting of the references.
+          "$base/venv/bin/python" - "$base/run/record.json" <<'PY'
+          import json, os, sys
+          record = {
+              'producer': {'repository': 'alric-corp/alric-containers-image-base-v2',
+                           'repository_id': 1424800881, 'owner_id': 178685987},
+              'release_id': os.environ['DISPATCH_RELEASE'],
+              'source_sha': os.environ['DISPATCH_SHA'],
+              'build_tag_stamp': os.environ['BUILD_TAG_STAMP'],
+              'members': [{'artifact': 'go1-26', 'digest': os.environ['GO_DIGEST']},
+                          {'artifact': 'go1-26-dev', 'digest': os.environ['GO_DEV_DIGEST']}],
+              'provenance': {'source_run': os.environ['SOURCE_RUN'], 'source_attempt': os.environ['SOURCE_ATTEMPT'],
+                             'build_evidence': os.environ['BUILD_EVIDENCE'], 'scan_evidence': os.environ['SCAN_EVIDENCE'],
+                             'signature': os.environ['SIGNATURE']},
+          }
+          with open(sys.argv[1], 'w', encoding='utf-8') as handle:
+              json.dump(record, handle)
+          PY
+          echo "release record built"
+
+      - name: Register the Release create-once and read it back
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          umask 077
+          python3 -I "$base/identity/register/oidc_token.py" "$base/identity/register/oidc-token"
+          cd "$base/run"
+          rc=0
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/register" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/register/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/register/no-credentials" \
+            "$base/venv/bin/distroless-factory" register-release --config "$base/config/dev.toml" --env DEV \
+            --record "$base/run/record.json" > "$base/run/register.json" 2> "$base/run/register.stderr.txt" || rc=$?
+          rm -f -- "$base/identity/register/oidc-token"
+          echo "$rc" > "$base/run/register.exit"
+          cat "$base/run/register.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$rc" = 0 ] || { echo "::error::register-release ended with exit ${rc}"; exit "$rc"; }
+          echo "Release registered and read back"
+
+      - name: Upload the reports
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-dev-register-reports-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/factory-v2/run/
+          if-no-files-found: warn
+          include-hidden-files: false
+          retention-days: 90
