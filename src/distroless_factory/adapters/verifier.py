@@ -368,13 +368,33 @@ class ScanFinding:
 
 
 @dataclass(frozen=True)
+class SecretFinding:
+    """One exposed secret of a Trivy report. Never carries the secret itself.
+
+    Only the metadata Trivy writes (``RuleID``, ``Category``, ``Severity``, ``Title``) and the
+    ``target`` are kept; ``Match`` and ``Code``, which hold the secret text, are never read.
+    """
+
+    target: str
+    rule_id: str
+    category: str
+    severity: str
+    title: str
+
+
+@dataclass(frozen=True)
 class PlatformScan:
-    """The findings of one platform manifest, and the OS Trivy detected ('' when none)."""
+    """The findings of one platform manifest, and the OS Trivy detected ('' when none).
+
+    ``secrets`` holds the exposed-secret findings (secret scanner, DEC-23); it defaults to
+    empty so a scan without the secret scanner, or an older caller, stays valid.
+    """
 
     platform: str
     os_family: str
     os_name: str
     findings: tuple[ScanFinding, ...]
+    secrets: tuple[SecretFinding, ...] = ()
 
 
 @runtime_checkable
@@ -911,8 +931,13 @@ def _session_credentials(call, answer):
 
 
 def _scan_arguments(database_directory, seconds, platform, reference):
-    """``trivy image``: remote source only, database never updated, cache in memory, JSON out."""
-    return ('image', '--format', 'json', '--quiet', '--scanners', 'vuln', '--image-src', 'remote',
+    """``trivy image``: remote source only, database never updated, cache in memory, JSON out.
+
+    The secret scanner runs beside the vulnerability scanner (DEC-23: a confirmed secret is a
+    FAILED), so the report carries ``Results[].Secrets``. Secret rules are built into the pinned
+    Trivy and need no database update.
+    """
+    return ('image', '--format', 'json', '--quiet', '--scanners', 'vuln,secret', '--image-src', 'remote',
             '--skip-db-update', '--skip-java-db-update', '--skip-check-update', '--skip-vex-repo-update',
             '--skip-version-check', '--disable-telemetry', '--offline-scan', '--cache-backend', 'memory',
             '--cache-dir', database_directory, '--timeout', f'{seconds}s', '--platform', platform, reference)
@@ -988,7 +1013,7 @@ def _platform_scan(call, completion, reference, platform):
     results = document['Results'] if 'Results' in document else []
     if detected is None or type(results) is not list:
         raise call.indeterminate(f'unreadable Trivy report for {platform}')
-    findings = []
+    findings, secrets = [], []
     for result in results:
         if type(result) is not dict or type(result.get('Target')) is not str:
             raise call.indeterminate(f'unreadable Trivy report for {platform}')
@@ -1000,7 +1025,16 @@ def _platform_scan(call, completion, reference, platform):
             if fields is None:
                 raise call.indeterminate(f'unreadable vulnerability in the Trivy report for {platform}')
             findings.append(ScanFinding(result['Target'], *fields))
-    return PlatformScan(platform, *detected, tuple(findings))
+        # Secrets is omitempty: absent is valid; a present value must be a list of secret objects.
+        exposed = result['Secrets'] if 'Secrets' in result else []
+        if type(exposed) is not list:
+            raise call.indeterminate(f'unreadable secret list in the Trivy report for {platform}')
+        for item in exposed:
+            fields = _secret_fields(item)
+            if fields is None:
+                raise call.indeterminate(f'unreadable secret in the Trivy report for {platform}')
+            secrets.append(SecretFinding(result['Target'], *fields))
+    return PlatformScan(platform, *detected, tuple(findings), tuple(secrets))
 
 
 def _detected_os(metadata):
@@ -1034,4 +1068,19 @@ def _finding_fields(item):
     if type(item) is not dict or type(item.get('VulnerabilityID')) is not str or not item['VulnerabilityID']:
         return None
     values = tuple(item.get(key, '') for key in _FINDING_KEYS)
+    return values if all(type(value) is str for value in values) else None
+
+
+_SECRET_KEYS = ('RuleID', 'Category', 'Severity', 'Title')
+
+
+def _secret_fields(item):
+    """The safe metadata of one exposed secret; ``Match`` and ``Code`` (the secret) are never read.
+
+    A secret needs a ``RuleID``; the rest is text or absent (``omitempty``). Returns None for any
+    other shape, which the caller turns into Indeterminate (never an empty scan).
+    """
+    if type(item) is not dict or type(item.get('RuleID')) is not str or not item['RuleID']:
+        return None
+    values = tuple(item.get(key, '') for key in _SECRET_KEYS)
     return values if all(type(value) is str for value in values) else None

@@ -1,0 +1,284 @@
+# Keyless Cosign signature and attestations of the go1-26 unit in DEV (Janela DEV V2 2, DEC-35).
+#
+# Signs, by the exact published index digest and without rebuilding, each of the two images of
+# the go1-26 unit, and attaches the SPDX SBOM and a provenance as attestations. Keyless, with the
+# GitHub OIDC token and the public Sigstore (Fulcio + Rekor), per DEC-35. Only workflow_dispatch;
+# one job with OIDC. The TRUST gate (TrustCheck) later verifies these on the same digest.
+#
+# Storage (DEC-35, immutability): cosign v3 attaches signatures and attestations as OCI 1.1
+# referrer manifests — a separate manifest with a subject descriptor, by its own digest, in the
+# same repository (Cosign docs; OCI 1.1 referrers). No mutable tag is written, so this works in
+# an IMMUTABLE_WITH_EXCLUSION repository where only `stable` is mutable, and a second attestation
+# is a new referrer manifest, never a rewrite of a `.sig`/`.att` tag. The run forces the referrers
+# API (--registry-referrers-mode oci-1-1) so it never falls back to the tag space.
+# premise: cosign v3.1.3 writes and verifies signatures and attestations via the OCI 1.1 referrers
+# API against ECR; the executor confirms this on the first real run (the referrers API must be
+# served by the ECR registry). If ECR does not serve referrers, cosign falls back to the
+# referrers-tag, which an immutable repository refuses: that is a stop to report, not a silent tag.
+#
+# Rekor is public: the certificate carries the repository and workflow names, which the owner
+# accepted by choosing public Sigstore. Nothing else sensitive goes into the provenance (no local
+# path, no credential): build_provenance.py validates every field.
+name: Sign DEV (go1-26, keyless, manual dispatch)
+
+run-name: sign DEV go1-26 build ${{ inputs.build_run }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      go1_26_digest:
+        description: Index digest of image-base-go1-26 (sha256:...), as published
+        required: true
+        type: string
+      go1_26_dev_digest:
+        description: Index digest of image-base-go1-26-dev (sha256:...), as published
+        required: true
+        type: string
+      build_run:
+        description: Numeric run id of the build-scan-publish run that produced the images
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  COSIGN_VERSION: v3.1.3
+
+jobs:
+  sign:
+    name: Sign and attest go1-26 by digest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write   # the GitHub OIDC token for keyless signing (Fulcio)
+      actions: read     # download-artifact from another run (run-id) needs actions: read
+    # One group per destination, shared by every workflow that writes to DEV (KI-30 §8.6).
+    concurrency:
+      group: factory-v2-destination-DEV
+      cancel-in-progress: false
+    env:
+      GO1_26_DIGEST: ${{ inputs.go1_26_digest }}
+      GO1_26_DEV_DIGEST: ${{ inputs.go1_26_dev_digest }}
+      BUILD_RUN: ${{ inputs.build_run }}
+    steps:
+      - name: Check the dispatch inputs
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "only a manual dispatch runs this job"
+          # Only refs/heads/develop: the ref the TrustCheck accepts. A signature from another
+          # branch would be refused in TRUST and leave useless public entries in Rekor.
+          [ "$GITHUB_REF" = refs/heads/develop ] || fail "dispatch only on refs/heads/develop, not ${GITHUB_REF}"
+          for d in "$GO1_26_DIGEST" "$GO1_26_DEV_DIGEST"; do
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "a digest is not sha256:<64 hex>"
+          done
+          [[ "$BUILD_RUN" =~ ^[1-9][0-9]*$ ]] || fail "build_run is not a numeric run id"
+          echo "inputs accepted"
+
+      - name: Check out the authorized commit
+        timeout-minutes: 10
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify the build run and read its head_sha
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # actions: read lets us read the build run. Fail closed unless it is the build-scan-publish
+          # workflow, a manual dispatch on develop that concluded success; the provenance commit is
+          # its head_sha, never this signing run's GITHUB_SHA.
+          run_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN}")"
+          read -r path event branch conclusion head <<EOF
+          $(printf '%s' "$run_json" | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r.get("path"), r.get("event"), r.get("head_branch"), r.get("conclusion"), r.get("head_sha"))')
+          EOF
+          [ "$path" = ".github/workflows/build-scan-publish-dev.yml" ] || { echo "::error::build run is workflow ${path}, not build-scan-publish-dev.yml"; exit 1; }
+          [ "$event" = workflow_dispatch ] || { echo "::error::build run event is ${event}, not workflow_dispatch"; exit 1; }
+          [ "$branch" = develop ] || { echo "::error::build run branch is ${branch}, not develop"; exit 1; }
+          [ "$conclusion" = success ] || { echo "::error::build run conclusion is ${conclusion}, not success"; exit 1; }
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::build run head_sha is not a 40-hex SHA"; exit 1; }
+          echo "BUILD_COMMIT=$head" >> "$GITHUB_ENV"
+          echo "build run ${BUILD_RUN} verified: ${path} on develop at ${head}"
+
+      - name: Download the SBOM from the build run
+        timeout-minutes: 5
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sbom-and-build-inputs-1
+          path: build-sbom
+          run-id: ${{ inputs.build_run }}
+          github-token: ${{ github.token }}
+
+      - name: Set up Python
+        timeout-minutes: 10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the pinned cosign and verify its checksum
+        timeout-minutes: 5
+        env:
+          # The literal SHA-256 of cosign-linux-amd64 for COSIGN_VERSION, pinned here. The release
+          # checksums file only catches transport corruption; this literal pins the artifact.
+          COSIGN_SHA256: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
+        run: |
+          set -euo pipefail
+          base="https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o cosign "${base}/cosign-linux-amd64"
+          # Fail closed against the literal pin (not a file downloaded from the same release).
+          echo "${COSIGN_SHA256}  cosign" | sha256sum -c -
+          install -m 0755 cosign "$RUNNER_TEMP/cosign"
+          "$RUNNER_TEMP/cosign" version
+
+      - name: Configure AWS credentials by OIDC (external operator role)
+        timeout-minutes: 5
+        uses: aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1
+        with:
+          role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: gh-sign-r${{ github.run_id }}-a${{ github.run_attempt }}
+          # cosign's embedded ECR keychain uses this session for the registry HTTP API; it needs
+          # ecr:GetAuthorizationToken (Resource *) and ecr:GetDownloadUrlForLayer, which the inline
+          # does not yet grant (delta-iam-gates.md). No static key, no token on disk.
+
+      - name: Confirm the assumed identity and the registry account
+        timeout-minutes: 5
+        env:
+          ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          [ -n "$ACCOUNT" ] || { echo "::error::FACTORY_V2_DEV_ACCOUNT must be set"; exit 1; }
+          [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "::error::FACTORY_V2_DEV_ACCOUNT is not 12 digits"; exit 1; }
+          echo "::add-mask::$ACCOUNT"
+          observed="$(aws sts get-caller-identity --query Account --output text)"
+          [ "$observed" = "$ACCOUNT" ] || { echo "::error::the assumed account is not FACTORY_V2_DEV_ACCOUNT"; exit 1; }
+          echo "REGISTRY_ID=$ACCOUNT" >> "$GITHUB_ENV"
+          # No `cosign login`: cosign v3.1.3 embeds the amazon-ecr-credential-helper (ecr-login),
+          # so its default keychain authenticates to ECR from the OIDC session in the environment,
+          # with no registry token written to the Docker config or any file (L-20 care, #25).
+          # AWS_ECR_DISABLE_CACHE=true turns off the helper's on-disk credential cache.
+
+      - name: Sign and attest each image by digest
+        timeout-minutes: 15
+        env:
+          COSIGN_YES: 'true'
+          # cosign's embedded ECR keychain reads the OIDC session; no token on disk, no cache file.
+          AWS_ECR_DISABLE_CACHE: 'true'
+          AWS_REGION: us-east-1
+        run: |
+          set -euo pipefail
+          reg="${REGISTRY_ID}.dkr.ecr.us-east-1.amazonaws.com"
+          mkdir -p "$RUNNER_TEMP/evidence"
+          # cosign v3.1.3 signs and attests with the new bundle format and OCI 1.1 referrers by
+          # default: a separate manifest with a subject descriptor, by its own digest, in the same
+          # repository — no mutable tag, so it works in IMMUTABLE_WITH_EXCLUSION (only `stable`
+          # mutable), and a second attestation is a new referrer manifest, not a tag rewrite.
+          # --registry-referrers-mode exists only on `sign` in v3.1.3 (allowed: legacy, oci-1-1);
+          # `attest` has no such flag and uses the same default. There is no --rekor-url and no
+          # --output-certificate in v3.1.3: the signature, certificate and Rekor entry are in the
+          # bundle (--bundle). The bundle is the signing evidence.
+          sign_one() {
+            local repo_short="$1" digest="$2" oci_dir="$3" repo ref ev prov
+            repo="${reg}/image-base-${repo_short}"
+            ref="${repo}@${digest}"
+            ev="$RUNNER_TEMP/evidence/${repo_short}"
+            mkdir -p "$ev"
+            # The build artifact lays out go1-26.oci/ at its root (the build job's working dir).
+            local vindex="${oci_dir}/validated-index.json" sbom_dir="${oci_dir}/sbom"
+            [ -f "$vindex" ] || { echo "::error::validated-index.json for ${repo_short} missing in the artifact"; exit 1; }
+            # Point 3: before any public Rekor entry, confirm the artifact names the dispatched index
+            # digest, both in validated-index.json and in sbom-index (SPDXRef-Package-sha256-<hex>).
+            local amd64 arm64
+            read -r amd64 arm64 <<EOF
+          $(python3 - "$vindex" "$digest" "${sbom_dir}/sbom-index.spdx.json" <<'PY'
+          import json, sys
+          vindex, digest, sbom_index = sys.argv[1:]
+          v = json.load(open(vindex))
+          if v.get('digest') != digest:
+              sys.exit(f"validated-index digest {v.get('digest')} != dispatched {digest}")
+          plats = v.get('platforms') or {}
+          a, r = plats.get('linux/amd64'), plats.get('linux/arm64')
+          if not (isinstance(a, str) and a.startswith('sha256:') and isinstance(r, str) and r.startswith('sha256:')):
+              sys.exit("validated-index has no amd64/arm64 manifest digests")
+          idx = json.load(open(sbom_index))
+          want = 'SPDXRef-Package-sha256-' + digest.split(':', 1)[1]
+          if want not in (idx.get('documentDescribes') or []):
+              sys.exit(f"sbom-index does not describe {want}")
+          print(a, r)
+          PY
+          )
+          EOF
+            [ -n "$amd64" ] && [ -n "$arm64" ] || { echo "::error::index/SBOM binding check failed for ${repo_short}"; exit 1; }
+            # Keyless signature on the exact index digest; the bundle holds the cert and Rekor entry.
+            "$RUNNER_TEMP/cosign" sign --registry-referrers-mode oci-1-1 \
+              --bundle "$ev/signature.bundle.json" "$ref" | tee "$ev/sign.log"
+            # The index SBOM, attested on the index digest.
+            "$RUNNER_TEMP/cosign" attest --type spdxjson --predicate "${sbom_dir}/sbom-index.spdx.json" \
+              --bundle "$ev/attest-spdx-index.bundle.json" "$ref" | tee "$ev/attest-spdx-index.log"
+            # Point 4: the inventory is per architecture; attest each arch SBOM on its manifest digest.
+            "$RUNNER_TEMP/cosign" attest --type spdxjson --predicate "${sbom_dir}/sbom-x86_64.spdx.json" \
+              --bundle "$ev/attest-spdx-amd64.bundle.json" "${repo}@${amd64}" | tee "$ev/attest-spdx-amd64.log"
+            "$RUNNER_TEMP/cosign" attest --type spdxjson --predicate "${sbom_dir}/sbom-aarch64.spdx.json" \
+              --bundle "$ev/attest-spdx-arm64.bundle.json" "${repo}@${arm64}" | tee "$ev/attest-spdx-arm64.log"
+            # A SLSA v0.2 provenance on the index digest; COMMIT is the build run head_sha (point 2).
+            prov="$ev/provenance.json"
+            python3 -B pipeline/scripts/build_provenance.py \
+              "$GITHUB_REPOSITORY" "$BUILD_COMMIT" "$BUILD_RUN" "$GITHUB_RUN_ID" \
+              ".github/workflows/build-scan-publish-dev.yml" "$prov"
+            "$RUNNER_TEMP/cosign" attest --type slsaprovenance --predicate "$prov" \
+              --bundle "$ev/attest-provenance.bundle.json" "$ref" | tee "$ev/attest-provenance.log"
+            "$RUNNER_TEMP/cosign" version > "$ev/cosign-version.txt"
+            "$RUNNER_TEMP/cosign" tree "$ref" > "$ev/referrers.txt" 2>&1 || true
+            echo "signed and attested ${ref} (index SBOM + amd64 + arm64 + provenance)" >> "$GITHUB_STEP_SUMMARY"
+          }
+          sign_one go1-26 "$GO1_26_DIGEST" "$GITHUB_WORKSPACE/build-sbom/go1-26.oci"
+          sign_one go1-26-dev "$GO1_26_DEV_DIGEST" "$GITHUB_WORKSPACE/build-sbom/go1-26-dev.oci"
+
+      - name: Read back the signature and attestations by digest
+        timeout-minutes: 10
+        env:
+          AWS_ECR_DISABLE_CACHE: 'true'
+          AWS_REGION: us-east-1
+        run: |
+          set -euo pipefail
+          reg="${REGISTRY_ID}.dkr.ecr.us-east-1.amazonaws.com"
+          identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/sign-dev.yml@${GITHUB_REF}"
+          issuer=https://token.actions.githubusercontent.com
+          cv() { "$RUNNER_TEMP/cosign" "$@" --certificate-identity "$identity" --certificate-oidc-issuer "$issuer"; }
+          verify_one() {
+            local repo_short="$1" digest="$2" oci_dir="$3" repo amd64 arm64
+            repo="${reg}/image-base-${repo_short}"
+            read -r amd64 arm64 <<EOF
+          $(python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))["platforms"]; print(v["linux/amd64"], v["linux/arm64"])' "${oci_dir}/validated-index.json")
+          EOF
+            # On the index digest: the signature, the index SBOM and the provenance.
+            cv verify "${repo}@${digest}" > /dev/null
+            cv verify-attestation --type spdxjson "${repo}@${digest}" > /dev/null
+            cv verify-attestation --type slsaprovenance "${repo}@${digest}" > /dev/null
+            # On each manifest digest: that architecture's SBOM (the three SBOMs of point 4).
+            cv verify-attestation --type spdxjson "${repo}@${amd64}" > /dev/null
+            cv verify-attestation --type spdxjson "${repo}@${arm64}" > /dev/null
+            echo "read back signature, index+amd64+arm64 SBOMs and provenance for ${repo}@${digest}" >> "$GITHUB_STEP_SUMMARY"
+          }
+          verify_one go1-26 "$GO1_26_DIGEST" "$GITHUB_WORKSPACE/build-sbom/go1-26.oci"
+          verify_one go1-26-dev "$GO1_26_DEV_DIGEST" "$GITHUB_WORKSPACE/build-sbom/go1-26-dev.oci"
+
+      - name: Preserve the signing evidence
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signing-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence/
+          retention-days: 30
+          if-no-files-found: error

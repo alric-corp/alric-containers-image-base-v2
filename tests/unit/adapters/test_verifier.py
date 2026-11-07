@@ -138,7 +138,8 @@ class PassedPathTests(VerifierCase):
                     self.assertIn(flag, call.arguments)
                 self.assertEqual(call.arguments[call.arguments.index('--cache-backend') + 1], 'memory')
                 self.assertEqual(call.arguments[call.arguments.index('--image-src') + 1], 'remote')
-                self.assertEqual(call.arguments[call.arguments.index('--scanners') + 1], 'vuln')
+                # DEC-23: the secret scanner runs beside the vulnerability scanner.
+                self.assertEqual(call.arguments[call.arguments.index('--scanners') + 1], 'vuln,secret')
                 self.assertNotIn('--ignore-unfixed', call.arguments)
                 self.assertNotIn('--exit-code', call.arguments)
 
