@@ -134,10 +134,12 @@ jobs:
           set -euo pipefail
           base="https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}"
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o cosign "${base}/cosign-linux-amd64"
+          # Download under the release asset name, so the source and the install destination
+          # ($RUNNER_TEMP/cosign) are different files ("install: ... are the same file" otherwise).
+          curl -fsSL --retry 3 -o cosign-linux-amd64 "${base}/cosign-linux-amd64"
           # Fail closed against the literal pin (not a file downloaded from the same release).
-          echo "${COSIGN_SHA256}  cosign" | sha256sum -c -
-          install -m 0755 cosign "$RUNNER_TEMP/cosign"
+          echo "${COSIGN_SHA256}  cosign-linux-amd64" | sha256sum -c -
+          install -m 0755 cosign-linux-amd64 "$RUNNER_TEMP/cosign"
           "$RUNNER_TEMP/cosign" version
 
       - name: Configure AWS credentials by OIDC (external operator role)
