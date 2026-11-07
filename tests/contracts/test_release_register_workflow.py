@@ -105,11 +105,14 @@ class OriginBindingTests(unittest.TestCase):
     def test_the_origin_run_resolution_fails_closed_on_workflow_branch_conclusion_attempt(self):
         script = step('Resolve the origin build run (fail closed)')['run']
         self.assertIn('/actions/runs/${SOURCE_RUN}/attempts/${SOURCE_ATTEMPT}', script)
-        self.assertIn('is ${base}, not ${BUILD_WORKFLOW}', script)   # workflow identity
+        # The exact workflow path, not the basename: a same-named file elsewhere is refused.
+        self.assertIn('[ "$path" = "$BUILD_WORKFLOW" ]', script)
+        self.assertIn('path is ${path}, not ${BUILD_WORKFLOW}', script)
+        self.assertNotIn('$(basename', script)  # no basename reduction of the path
         self.assertIn('is on ${branch}, not ${SOURCE_BRANCH}', script)  # develop
         self.assertIn('concluded ${conclusion}, not success', script)  # success
         self.assertIn('is attempt ${attempt}, not ${SOURCE_ATTEMPT}', script)  # attempt
-        self.assertEqual(JOB['env']['BUILD_WORKFLOW'], 'build-scan-publish-dev.yml')
+        self.assertEqual(JOB['env']['BUILD_WORKFLOW'], '.github/workflows/build-scan-publish-dev.yml')
         self.assertEqual(JOB['env']['SOURCE_BRANCH'], 'develop')
 
     def test_the_dispatch_commit_is_only_the_pinned_cli_revision(self):
@@ -124,30 +127,42 @@ class OriginBindingTests(unittest.TestCase):
         verify = step('Confirm the member digests against the evidence and the DEV ECR')['run']
         self.assertIn('verify_digests.py', verify)
 
-    def test_the_stamp_derives_from_run_started_at(self):
+    def test_the_stamp_derives_from_run_started_at_in_sao_paulo(self):
         script = step('Resolve the origin build run (fail closed)')['run']
         self.assertIn('run_started_at', script)
         self.assertIn("strftime(\"%d%m%y-%H%M\")", script)
-        # The unfixed-timezone shortcut is named (reported as a question).
-        self.assertIn('no contract fixes the build-tag stamp timezone', script)
+        # The timezone is the V1 convention, applied with zoneinfo (not a fixed offset, not UTC).
+        self.assertIn('America/Sao_Paulo', script)
+        self.assertIn('from zoneinfo import ZoneInfo', script)
+        self.assertNotIn('timezone pending', script)
 
 
 class StampDerivationTests(unittest.TestCase):
-    """Run the embedded stamp snippet on synthetic run_started_at values."""
+    """Run the embedded stamp snippet on synthetic run_started_at values. The timezone is
+    America/Sao_Paulo (the V1 convention), applied with zoneinfo, so daylight saving follows the
+    tz database, not a fixed -03 offset."""
 
     def derive(self, started):
         snippet = embedded('Resolve the origin build run (fail closed)', 'strftime')
         result = subprocess.run([sys.executable, '-c', snippet], input=started, capture_output=True, text=True)
         return result.returncode, result.stdout.strip(), result.stderr
 
-    def test_utc_timestamp_derives_the_expected_ddmmaa_hhmm(self):
-        code, out, err = self.derive('2026-11-07T03:00:12Z')
-        self.assertEqual((code, out), (0, '071126-0300'), err)
+    def test_the_origin_run_started_at_derives_the_expected_sao_paulo_stamp(self):
+        # The real origin run started 2026-11-07T06:17:03Z; Sao Paulo is -03 in Nov 2026 (no DST
+        # since 2019), so 06:17 UTC is 03:17 local -> 071126-0317.
+        code, out, err = self.derive('2026-11-07T06:17:03Z')
+        self.assertEqual((code, out), (0, '071126-0317'), err)
 
-    def test_an_offset_timestamp_is_normalised_to_utc(self):
-        # 2026-11-07T00:00:00-03:00 is 03:00 UTC on the 7th.
-        code, out, _ = self.derive('2026-11-07T00:00:00-03:00')
-        self.assertEqual((code, out), (0, '071126-0300'))
+    def test_daylight_saving_proves_the_tz_database_not_a_fixed_offset(self):
+        # In Nov 2018 Brazil still observed DST (-02), so the same 06:17 UTC is 04:17 local ->
+        # 071118-0417. A fixed -03 would give 0317; the tz database gives 0417.
+        code, out, err = self.derive('2018-11-07T06:17:03Z')
+        self.assertEqual((code, out), (0, '071118-0417'), err)
+
+    def test_a_non_utc_offset_input_is_converted_to_sao_paulo(self):
+        # 2026-11-07T10:17:03+04:00 is 06:17:03Z, i.e. 03:17 in Sao Paulo -> 071126-0317.
+        code, out, err = self.derive('2026-11-07T10:17:03+04:00')
+        self.assertEqual((code, out), (0, '071126-0317'), err)
 
     def test_the_format_matches_the_build_tag_grammar(self):
         code, out, _ = self.derive('2026-12-31T23:59:00+00:00')
@@ -170,8 +185,14 @@ class DigestCrossCheckTests(unittest.TestCase):
         """Run verify_digests.py with a monkeypatched boto3.client returning ecr_manifest."""
         snippet = embedded('Prepare the configuration and the identity profile', 'verify_digests')
         directory = tempfile.mkdtemp()
-        for artifact, digest in evidence.items():
-            Path(directory, f'{artifact}.json').write_text(json.dumps({'published_digest': digest}), encoding='utf-8')
+        for artifact, spec in evidence.items():
+            # spec is a digest string (repository defaults to image-base-<artifact>) or a dict
+            # {'published_digest':..., 'repository':...} to drive the repository-mismatch case.
+            if isinstance(spec, dict):
+                body = spec
+            else:
+                body = {'published_digest': spec, 'repository': f'image-base-{artifact}'}
+            Path(directory, f'{artifact}.json').write_text(json.dumps(body), encoding='utf-8')
         harness = (
             'import hashlib, sys, types\n'
             'MANIFEST = %r\n' % ecr_manifest
@@ -211,9 +232,45 @@ class DigestCrossCheckTests(unittest.TestCase):
         self.assertIn('not found by digest', err)
 
     def test_a_non_sha256_published_digest_is_refused(self):
-        code, _, err = self._run({'go1-26': 'not-a-digest'}, {'image-base-go1-26': 'x'})
+        manifest = 'x'
+        code, _, err = self._run({'go1-26': 'not-a-digest'}, {'image-base-go1-26': manifest})
         self.assertEqual(code, 1)
         self.assertIn('published_digest is not a sha256 digest', err)
+
+    def test_evidence_naming_another_repository_is_refused(self):
+        # The evidence file must name the member's own repository; one that names another
+        # artifact's repository is refused before its digest is read.
+        manifest = 'the-go-manifest-bytes'
+        digest = 'sha256:' + __import__('hashlib').sha256(manifest.encode()).hexdigest()
+        evidence = {'go1-26': {'published_digest': digest, 'repository': 'image-base-go1-26-dev'}}
+        code, _, err = self._run(evidence, {'image-base-go1-26': manifest})
+        self.assertEqual(code, 1)
+        self.assertIn('evidence repository', err)
+
+
+class CredentialTests(unittest.TestCase):
+    def test_the_digest_check_uses_the_profile_the_aws_config_declares(self):
+        # The digest cross-check runs under env -i, so it needs AWS_PROFILE; it must name exactly
+        # the profile the generated aws-config declares ([profile <name>]), or botocore finds no
+        # credential (there is no [default]). This test fails on a32af5c, which had no AWS_PROFILE.
+        check = step('Confirm the member digests against the evidence and the DEV ECR')['run']
+        used = re.search(r'AWS_PROFILE=([A-Za-z0-9._@+=,-]+)', check)
+        self.assertIsNotNone(used, 'the digest-check step sets no AWS_PROFILE')
+        prepare = step('Prepare the configuration and the identity profile')['run']
+        declared = re.search(r'\[profile ([A-Za-z0-9._@+=,-]+)\]', prepare)
+        self.assertIsNotNone(declared, 'the aws-config declares no profile')
+        self.assertEqual(used.group(1), declared.group(1))
+        self.assertNotIn('[default]', prepare)  # no default section; the profile is required
+
+    def test_the_token_leaves_the_disk_even_when_the_digest_check_fails(self):
+        # The digest-check step must remove the OIDC token on failure too: a trap on EXIT, not only
+        # the success path (which a $(...) under set -e would skip). Fails on a32af5c.
+        check = step('Confirm the member digests against the evidence and the DEV ECR')['run']
+        self.assertIn("trap 'rm -f -- \"$base/identity/register/oidc-token\"' EXIT", check)
+        # The register step keeps its own || rc=$? then rm pattern.
+        register = step('Register the Release create-once and read it back')['run']
+        self.assertIn('|| rc=$?', register)
+        self.assertIn('rm -f -- "$base/identity/register/oidc-token"', register)
 
 
 class CommonTests(unittest.TestCase):
@@ -221,11 +278,6 @@ class CommonTests(unittest.TestCase):
         script = step('Register the Release create-once and read it back')['run']
         self.assertIn('register-release --config', script)
         self.assertNotIn('apko', script)
-
-    def test_the_token_is_removed_after_each_use(self):
-        for name in ('Confirm the member digests against the evidence and the DEV ECR',
-                     'Register the Release create-once and read it back'):
-            self.assertIn('rm -f -- "$base/identity/register/oidc-token"', step(name)['run'], name)
 
     def test_every_step_has_a_limit(self):
         for item in STEPS:

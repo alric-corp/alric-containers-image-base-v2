@@ -91,7 +91,7 @@ jobs:
       BUILD_EVIDENCE: ${{ inputs.build_evidence }}
       SCAN_EVIDENCE: ${{ inputs.scan_evidence }}
       SIGNATURE: ${{ inputs.signature }}
-      BUILD_WORKFLOW: build-scan-publish-dev.yml
+      BUILD_WORKFLOW: .github/workflows/build-scan-publish-dev.yml
       SOURCE_BRANCH: develop
       FACTORY_PUBLIC_VERSION: 0.1.0.dev0
     steps:
@@ -137,8 +137,9 @@ jobs:
           api="repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN}/attempts/${SOURCE_ATTEMPT}"
           run_json="$(gh api "$api")" || fail "the origin run ${SOURCE_RUN} attempt ${SOURCE_ATTEMPT} could not be read"
           path="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("path",""))')"
-          base="$(basename "$path")"
-          [ "$base" = "$BUILD_WORKFLOW" ] || fail "the origin run is ${base}, not ${BUILD_WORKFLOW}"
+          # The exact workflow path, not just the basename: a file of the same name under another
+          # directory is a different workflow and is refused.
+          [ "$path" = "$BUILD_WORKFLOW" ] || fail "the origin run path is ${path}, not ${BUILD_WORKFLOW}"
           branch="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("head_branch",""))')"
           [ "$branch" = "$SOURCE_BRANCH" ] || fail "the origin run is on ${branch}, not ${SOURCE_BRANCH}"
           conclusion="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("conclusion",""))')"
@@ -148,20 +149,25 @@ jobs:
           head_sha="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("head_sha",""))')"
           [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || fail "the origin run head_sha is not a full commit SHA"
           started="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("run_started_at",""))')"
-          # shortcut: no contract fixes the build-tag stamp timezone; derive_stamp.py formats
-          # run_started_at as DDMMAA-HHMM in UTC (the time GitHub reports), pending the owner's rule
-          # (reported as a question). Upgrade the format rule in derive_stamp.py when a contract fixes it.
+          # The build-tag stamp timezone is America/Sao_Paulo, the V1 convention the V2 build-tag
+          # format was inherited from (V1 .github/workflows/build-base-images.yml:291,
+          # TZ='America/Sao_Paulo' date +%d%m%y-%H%M; inventario-contratos-v1.md:59). derive_stamp.py
+          # converts run_started_at with zoneinfo, so daylight saving is the tz database's, not a
+          # fixed -03.
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base"
           cat > "$base/derive_stamp.py" <<'PY'
-          """Derive the DDMMAA-HHMM build-tag stamp from the origin run's run_started_at (UTC).
+          """Derive the DDMMAA-HHMM build-tag stamp from the origin run's run_started_at.
 
-          Reads the RFC 3339 run_started_at on stdin and prints the stamp. shortcut: the timezone is
-          UTC because no contract fixes it; a contract rule replaces this single strftime line.
+          Reads the RFC 3339 run_started_at on stdin and prints the stamp in America/Sao_Paulo, the
+          V1 convention the V2 build-tag format inherited (inventario-contratos-v1.md:59; V1
+          build-base-images.yml:291). zoneinfo applies the tz database, so the offset follows
+          daylight saving, never a fixed -03.
           """
           import datetime, sys
+          from zoneinfo import ZoneInfo
           text = sys.stdin.read().strip()
-          moment = datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(datetime.timezone.utc)
+          moment = datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(ZoneInfo("America/Sao_Paulo"))
           print(moment.strftime("%d%m%y-%H%M"))
           PY
           stamp="$(printf '%s' "$started" | python3 "$base/derive_stamp.py")"
@@ -173,7 +179,7 @@ jobs:
           {
             echo "origin run ${SOURCE_RUN} attempt ${SOURCE_ATTEMPT}: ${BUILD_WORKFLOW} on ${SOURCE_BRANCH}, success"
             echo "build source commit ${head_sha}"
-            echo "build-tag stamp ${stamp} (from run_started_at ${started}, UTC; timezone pending owner)"
+            echo "build-tag stamp ${stamp} (from run_started_at ${started}, America/Sao_Paulo)"
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Download the origin run's publish evidence
@@ -348,11 +354,17 @@ jobs:
               for artifact in argv[4:]:
                   with open(f'{evidence_dir}/{artifact}.json', encoding='utf-8') as handle:
                       evidence = json.load(handle)
+                  repository = prefix + artifact
+                  # The evidence must name the member's own repository: an evidence file whose
+                  # repository is another artifact's is refused, not read for its digest.
+                  if evidence.get('repository') != repository:
+                      print(f'::error::{artifact}: evidence repository {evidence.get("repository")!r} is not {repository}',
+                            file=sys.stderr)
+                      return 1
                   digest = evidence.get('published_digest')
                   if not isinstance(digest, str) or not digest.startswith('sha256:') or len(digest) != 71:
                       print(f'::error::{artifact}: published_digest is not a sha256 digest', file=sys.stderr)
                       return 1
-                  repository = prefix + artifact
                   answer = client.batch_get_image(registryId=account, repositoryName=repository,
                                                   imageIds=[{'imageDigest': digest}])
                   images = answer.get('images') or []
@@ -380,13 +392,21 @@ jobs:
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
           umask 077
+          # The token leaves the disk whatever happens, including a failed check (trap on EXIT),
+          # not only on the success path.
+          trap 'rm -f -- "$base/identity/register/oidc-token"' EXIT
           python3 -I "$base/identity/register/oidc_token.py" "$base/identity/register/oidc-token"
+          # AWS_PROFILE names the generated aws-config section: without it, env -i has no profile
+          # and botocore finds no credential ([default] is absent on purpose), the NoCredentialsError
+          # the review found. The profile is exactly the one the aws-config declares.
+          rc=0
           digests="$(env -i PATH=/usr/bin:/bin HOME="$base/identity/register" LANG=C.UTF-8 \
             AWS_CONFIG_FILE="$base/identity/register/aws-config" \
             AWS_SHARED_CREDENTIALS_FILE="$base/identity/register/no-credentials" \
+            AWS_PROFILE=factory-v2-dev-operator \
             "$base/venv/bin/python" "$base/identity/register/verify_digests.py" \
-            "$FACTORY_V2_DEV_ACCOUNT" us-east-1 image-base- "$base/evidence" go1-26 go1-26-dev)"
-          rm -f -- "$base/identity/register/oidc-token"
+            "$FACTORY_V2_DEV_ACCOUNT" us-east-1 image-base- "$base/evidence" go1-26 go1-26-dev)" || rc=$?
+          [ "$rc" = 0 ] || { echo "::error::the digest cross-check failed with exit ${rc}"; exit "$rc"; }
           # ARTIFACT=DIGEST lines; export the two confirmed digests for the record.
           go="$(printf '%s\n' "$digests" | sed -n 's/^go1-26=//p')"
           go_dev="$(printf '%s\n' "$digests" | sed -n 's/^go1-26-dev=//p')"

@@ -66,13 +66,16 @@ digitados no dispatch. Em ordem, uma invocação por vez:
 O commit que disparou o invólucro (`inputs.sha`) é **só a revisão da CLI pinada** (CL-17 §5),
 registrado como tal no resumo do run, nunca como commit de origem da release.
 
-**Stamp da build tag (`DDMMAA-HHMM`) — regra de fuso pendente de decisão do Owner.** Nenhum contrato
-fixa o fuso do stamp, e o `build-scan-publish-dev` não emite tag nem stamp (em DEV o ECR não grava
-build tag, P-11 / CL-13 §11.3). A única fonte verificável do run de origem é o `run_started_at` da
-API de Actions. O invólucro deriva o `DDMMAA-HHMM` desse instante **em UTC** (o fuso que o GitHub
-reporta), como atalho documentado até o Owner fixar a regra — reportado `question`. Se o Owner fixar
-um fuso local, muda só a linha de `strftime` do `derive_stamp.py`; a fonte (o `run_started_at`)
-continua a mesma.
+**Stamp da build tag (`DDMMAA-HHMM`) — fuso `America/Sao_Paulo`, convenção da V1.** O build de
+origem não emite tag nem stamp (em DEV o ECR não grava build tag, P-11 / CL-13 §11.3). A fonte
+verificável do run de origem é o `run_started_at` da API de Actions. O invólucro deriva o
+`DDMMAA-HHMM` desse instante no fuso **`America/Sao_Paulo`**, a convenção da V1 de onde a V2 herdou o
+formato do build tag (V1 `.github/workflows/build-base-images.yml:291`,
+`TZ='America/Sao_Paulo' date +%d%m%y-%H%M`; `inventario-contratos-v1.md:59`). O `derive_stamp.py`
+converte com `zoneinfo`, então o horário de verão segue o banco de fusos, nunca um `-03` fixo (prova:
+`2026-11-07T06:17:03Z` → `071126-0317`, sem horário de verão; `2018-11-07T06:17:03Z` → `071118-0417`,
+com horário de verão). Para o run de origem (42346308351, `run_started_at 2026-11-07T06:17:03Z`), o
+stamp é `071126-0317`.
 
 O subcomando `register-release` (`src/distroless_factory/cli.py`) monta o adapter de registros
 **pela raiz de composição** (`compose`): a linha de comando alcança a AWS só por `compose`, nunca
