@@ -116,9 +116,28 @@ def version_line():
     return f'distroless-factory {__version__} {suffix}'
 
 
+class _VersionAction(argparse.Action):
+    """Print ``version_line()`` verbatim and exit 0.
+
+    argparse's own ``action='version'`` routes the text through HelpFormatter, which wraps it to
+    the terminal width: on a runner (``env -i``, no ``COLUMNS``) the single-line identity gains a
+    newline before ``(git <SHA>)`` and the byte-exact read-back of CL-17 §3.2.8 (V-b/R-a) fails.
+    Writing the line straight to stdout keeps the output one stable line, the same with any COLUMNS,
+    with or without a TTY, and under a pipe or a file redirection."""
+
+    def __init__(self, option_strings, dest, **kwargs):
+        kwargs.setdefault('nargs', 0)
+        kwargs.setdefault('help', 'show the program version and revision, then exit')
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        sys.stdout.write(version_line() + '\n')
+        parser.exit(0)
+
+
 def parser():
     root = argparse.ArgumentParser(prog='distroless-factory', description='Factory Distroless V2.')
-    root.add_argument('--version', action='version', version=version_line())
+    root.add_argument('--version', action=_VersionAction)
     commands = root.add_subparsers(dest='command', required=True, metavar='COMMAND')
     units = commands.add_parser('units', help='release units of the catalog')
     actions = units.add_subparsers(dest='action', required=True, metavar='ACTION')

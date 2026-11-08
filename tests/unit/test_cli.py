@@ -8,7 +8,9 @@ fails here instead of being skipped elsewhere.
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 import runpy
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -170,6 +172,49 @@ class IntegratedCatalogTests(unittest.TestCase):
         status, out, _ = self.run_domain('units', 'validate', '--format', 'json')
         self.assertEqual((status, [issue['code'] for issue in json.loads(out)['issues']]),
                          (1, ['EMPTY_SELECTION']))
+
+
+PINNED_SHA = 'a' * 40
+# The pinned identity line is ~92 characters, longer than any narrow terminal, so argparse's
+# HelpFormatter (action='version') would fold it; the custom action must not. The driver builds the
+# real parser() with REVISION patched to this SHA and runs --version, so the regime under test is
+# the pinned build that the promote-dev read-back (CL-17 §3.2.8) exercises, whatever the checkout bakes.
+_VERSION_DRIVER = (
+    'from unittest import mock\n'
+    'from distroless_factory import cli\n'
+    f'with mock.patch.object(cli, "REVISION", {PINNED_SHA!r}), '
+    f'mock.patch.object(cli, "__version__", "0.1.0.dev0+g{PINNED_SHA}"):\n'
+    '    cli.main(["--version"])\n'
+)
+
+
+class VersionWrappingTests(unittest.TestCase):
+    """--version must print one stable line, never folded to the terminal width (CL-17 §3.2.8).
+
+    The byte-exact read-back of promote-dev step 8 ([ "$v2" = "distroless-factory ... (git <SHA>)" ])
+    broke because argparse's action='version' passes the text through HelpFormatter, which wraps it
+    to COLUMNS; on the runner (env -i, no COLUMNS, no TTY) a newline landed before "(git <SHA>)".
+    These tests run the CLI as a subprocess, stdout to a pipe (no TTY), under narrow and wide COLUMNS.
+    They fail on action='version' (the narrow run folds) and pass on the custom action.
+    """
+
+    def _version_under(self, columns):
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), COLUMNS=str(columns))
+        done = subprocess.run([sys.executable, '-c', _VERSION_DRIVER],
+                              capture_output=True, text=True, env=env, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def test_narrow_columns_do_not_fold_the_version_line(self):
+        narrow = self._version_under(20)
+        expected = f'distroless-factory 0.1.0.dev0+g{PINNED_SHA} (git {PINNED_SHA})\n'
+        # The whole identity is one line: exactly one trailing newline, none inside it.
+        self.assertEqual(narrow, expected)
+        self.assertEqual(narrow.count('\n'), 1)
+        self.assertNotIn('\n(git', narrow)
+
+    def test_output_is_identical_across_terminal_widths(self):
+        self.assertEqual(self._version_under(20), self._version_under(200))
 
 
 if __name__ == '__main__':
