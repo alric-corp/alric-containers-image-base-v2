@@ -92,12 +92,31 @@ jobs:
 
       - name: Check the dispatch inputs
         timeout-minutes: 2
+        env:
+          # The authorized emitter of the DEV attestation (CL-09 §10.6). These come from the GitHub
+          # runner context (github.*), not from the dispatch inputs, so a dispatch cannot forge them.
+          GITHUB_WORKFLOW_REF: ${{ github.workflow_ref }}
+          AUTHORIZED_REPOSITORY: alric-corp/alric-containers-image-base-v2
+          AUTHORIZED_REF: refs/heads/develop
+          AUTHORIZED_WORKFLOW: .github/workflows/promote-dev.yml
         run: |
           fail() { echo "::error::$1"; exit 1; }
           # LC-41 and the only trigger of this file: the attestation is the event of the run.
           [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "only a manual dispatch runs this job"
           # The operator trust admits only refs/heads/* (CL-10 §4.6); a tag gives another subject.
           [[ "$GITHUB_REF" =~ ^refs/heads/.+$ ]] || fail "dispatch on a branch, not on ${GITHUB_REF}"
+          # P1-2 (CL-09 §10.6): the authorized-emitter gate, BEFORE any OIDC token or AWS call. The
+          # DEV attestation replaces the manual window signature, so the run must prove it is the
+          # authorized emitter up front, from the trusted runner context (never dispatch inputs):
+          # the repository, the branch (refs/heads/develop) and this workflow's path. A run from any
+          # other repository, branch or workflow is refused here, before the single write -- not only
+          # recorded as UNAUTHORIZED afterwards. The attestation at close is a posterior record, never
+          # the prior authorization. The same identity is re-checked at close by emitter_result().
+          [ "$GITHUB_REPOSITORY" = "$AUTHORIZED_REPOSITORY" ] || fail "repository is not the authorized emitter"
+          [ "$GITHUB_REF" = "$AUTHORIZED_REF" ] || fail "promote-dev runs only from ${AUTHORIZED_REF}, not ${GITHUB_REF}"
+          # github.workflow_ref is <owner>/<repo>/<path>@<ref>; the authorized workflow is its path.
+          workflow_path="${GITHUB_WORKFLOW_REF#"${GITHUB_REPOSITORY}"/}"; workflow_path="${workflow_path%@*}"
+          [ "$workflow_path" = "$AUTHORIZED_WORKFLOW" ] || fail "the emitting workflow is not ${AUTHORIZED_WORKFLOW}"
           [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "sha must be 40 lowercase hexadecimal digits"
           # The workflow file, the policies and the CLI come from this one commit.
           [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "sha is not the head of the dispatched branch"
@@ -959,30 +978,29 @@ jobs:
           # CL-09 §10.6: the real end of the window, recorded for the DEV attestation.
           date -u +%Y-%m-%dT%H:%M:%SZ > "$base/reports/ended_at"
           echo "closing inspect ended with exit status ${rc}"
-          # CL-09 §10.6: emit the DEV operational attestation that replaces the manual window
-          # signature. It is emitted here (not a new step) so no step is added to the KI-30 job
-          # ceiling; it runs whenever the promote ran and the closing read completed. The builder is
-          # DEV-only, fail-closed on concurrency, and writes create-once; it carries nothing
-          # sensitive (GitHub context claims, pinned inputs and policy digests only). A non-zero
-          # builder exit means the attestation is BLOCKED/incomplete and is recorded as such for the
-          # independent reading (KI-32); it never asserts a false GO and does not re-fail this step.
-          policies_json="$(cd "$GITHUB_WORKSPACE/policies" && \
-            find . -type f | sort | while read -r f; do
-              rel="${f#./}"; printf '{"path":"policies/%s","sha256":"%s"}\n' "$rel" "$(sha256sum "$f" | cut -d' ' -f1)";
-            done | paste -sd, - | sed 's/^/[/; s/$/]/')"
-          started_at="$(cat "$base/reports/started_at" 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
-          ended_at="$(cat "$base/reports/ended_at")"
-          # github.workflow_ref is owner/repo/.github/workflows/<file>@ref; keep only the path.
+          # CL-09 §10.6: build the context for the DEV operational attestation that replaces the
+          # manual window signature. It carries nothing sensitive: the GitHub runner variables of
+          # this run (not the OIDC token), the pinned dispatch inputs, the policy digests, and the
+          # D-G1 concurrency base -- the destination group and the SHA-256 of the §10.6 contract at
+          # the pinned checkout. There is NO concurrency boolean: exclusivity is derived by the
+          # builder from the group, the pinned contract and the gate end-states (fail-closed, D-G1).
+          # The whole context is assembled in Python from the environment, so a policy file name with
+          # a quote cannot break it (P3-3). github.workflow_ref is owner/repo/<path>@ref; keep path.
           workflow_path="${GITHUB_WORKFLOW_REF#"${GITHUB_REPOSITORY}"/}"; workflow_path="${workflow_path%@*}"
-          # Concurrency (CL-09 §10.4, §10.6): the run concluded, but this workflow CANNOT demonstrate
-          # exclusivity against an external writer on its own (no lock, lease or fencing); so it
-          # records exclusive=false and the attestation stays fail-closed (BLOCKED on concurrency)
-          # until the branch-protection / trusted-workflow precondition of §10.6 is in place and an
-          # explicit exclusivity signal is provided. Absence of a concurrent run is not proof.
-          FACTORY_WORKFLOW_PATH="$workflow_path" FACTORY_STARTED_AT="$started_at" \
-          FACTORY_ENDED_AT="$ended_at" FACTORY_POLICIES_JSON="$policies_json" \
-          python3 - "$base/reports/context.json" <<'PY'
-          import json, os, sys
+          contract_sha256="$(sha256sum "$GITHUB_WORKSPACE/docs/engineering/contrato-composicao-cli-cl-09.md" | cut -d' ' -f1)"
+          FACTORY_WORKFLOW_PATH="$workflow_path" FACTORY_CONTRACT_SHA256="$contract_sha256" \
+          python3 - "$base/reports/context.json" "$GITHUB_WORKSPACE/policies" "$base/reports/started_at" "$base/reports/ended_at" <<'PY'
+          import hashlib, json, os, pathlib, sys
+          context_path, policies_dir, started_path, ended_path = sys.argv[1:5]
+          # Policy digests, read in-process so a quoted or odd file name cannot break the shell (P3-3).
+          root = pathlib.Path(policies_dir)
+          policies = [{'path': f'policies/{p.relative_to(root).as_posix()}',
+                       'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}
+                      for p in sorted(root.rglob('*')) if p.is_file() and not p.is_symlink()]
+          ended = pathlib.Path(ended_path).read_text().strip()
+          # started_at is the real start recorded at GO/NO_GO 1. If the file is missing the start is
+          # unknown: record None rather than invent a start equal to or after the end (P3-2).
+          started = pathlib.Path(started_path).read_text().strip() if os.path.exists(started_path) else None
           context = {
               "environment": "DEV",
               "repository": os.environ["GITHUB_REPOSITORY"],
@@ -996,25 +1014,29 @@ jobs:
               "window": os.environ["DISPATCH_WINDOW"],
               "config_sha256": os.environ["DISPATCH_CONFIG_SHA256"],
               "concurrency_group": "factory-v2-destination-DEV",
-              "concurrency_status": "concluded",
-              "concurrency_exclusive": False,
-              "started_at": os.environ["FACTORY_STARTED_AT"],
-              "ended_at": os.environ["FACTORY_ENDED_AT"],
-              "policies": json.loads(os.environ["FACTORY_POLICIES_JSON"]),
+              "concurrency_contract_sha256": os.environ["FACTORY_CONTRACT_SHA256"],
+              "started_at": started,
+              "ended_at": ended,
+              "policies": policies,
           }
-          json.dump(context, open(sys.argv[1], "w"))
+          json.dump(context, open(context_path, "w"))
           PY
           att=0
           python3 -I "$base/bin/window_attestation.py" "$base/reports/context.json" \
             "$base/reports" "$base/reports/attestation.json" || att=$?
-          echo "DEV attestation emitted (builder exit ${att}); see reports/attestation.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "$att" > "$base/reports/attestation.exit"
+          python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["result"])' \
+            "$base/reports/attestation.json" > "$base/reports/attestation.result" 2>/dev/null || echo UNKNOWN > "$base/reports/attestation.result"
+          echo "DEV attestation emitted (builder exit ${att}, result $(cat "$base/reports/attestation.result"))" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Verdict
         timeout-minutes: 5
         run: |
-          # No network. The job fails unless the promote and the closing read ended with 0 and both
-          # reports belong to this run. This is the writer's own account: the independent reading
-          # of KI-32 decides what happened, not this log.
+          # No network. The job fails unless the promote and the closing read ended with 0, both
+          # reports belong to this run, AND the DEV attestation that replaces the manual window
+          # signature was issued PROMOTED (CL-09 §10.6/P1-3): the attestation builder exited 0 and
+          # reports/attestation.result is PROMOTED. A BLOCKED attestation, an error or an
+          # incompatibility fails the run, so a green run cannot coexist with a BLOCKED attestation.
           base="$RUNNER_TEMP/factory-v2"
           status=0
           for label in 3-promote 4-close; do
@@ -1023,6 +1045,10 @@ jobs:
             echo "${label}: exit status ${rc}, report checks ${check}" | tee -a "$GITHUB_STEP_SUMMARY"
             if [ "$rc" != 0 ] || [ "$check" != 0 ]; then status=1; fi
           done
+          att="$(cat "$base/reports/attestation.exit" 2>/dev/null || echo missing)"
+          result="$(cat "$base/reports/attestation.result" 2>/dev/null || echo missing)"
+          echo "attestation: builder exit ${att}, result ${result}" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$att" != 0 ] || [ "$result" != PROMOTED ]; then status=1; fi
           exit "$status"
 
       - name: Upload the reports (retention pending RD-09)

@@ -1,30 +1,37 @@
 """Directed checks of the DEV operational attestation builder (CL-09 §10.6).
 
 The attestation replaces the manual window signature in DEV: the promote-dev workflow calls
-``pipeline/scripts/window_attestation.py`` at the close of the run to emit it. These tests load the
-script as a module and run it on synthetic inputs, with no network, no AWS and no git. They prove:
+``pipeline/scripts/window_attestation.py`` at the close of the run to emit it, and a pre-write gate
+in "Check the dispatch inputs" refuses an unauthorized emitter before any token. These tests load
+the builder and read the workflow with no network, no AWS and no git. They prove, each as a
+red->green pair against the reviewer's findings:
 
-- the attestation carries every required field (identity/OIDC claims, code SHA, release, digests via
-  the step reports, config_sha256, policies, real start/end, concurrency result, final result);
+- every required field is present and a fully-authorized, demonstrated run is PROMOTED;
 - the act is issued by the PIPELINE, explicitly distinct from a human owner signature;
-- concurrency is fail-closed: an inconclusive or non-exclusive observation yields BLOCKED, never a
-  promotion assumed safe;
-- a reader of the old window records (v1..v6, human-signed) is not broken: the new record is a
-  distinct ``record``/``schema_version`` and the old shape still parses;
-- the write is create-once (an existing file is refused);
-- the DEV scope: a non-DEV environment is refused (HOM/production keep the human signature).
+- the emitter fail-closed binds repository, ref AND workflow (P2-1): any mismatch -> BLOCKED;
+- concurrency is the D-G1 base, NOT a boolean (P1-1): missing group, missing contract SHA, or a
+  failed gate -> BLOCKED; there is no boolean a context can set to force PROMOTED;
+- problems are written INTO the document and force BLOCKED (P2-3); HOM or an invalid field (D1/D2)
+  is written as BLOCKED, never PROMOTED;
+- main() exits non-zero whenever the result is not PROMOTED, so the Verdict refuses a green run with
+  a BLOCKED attestation (P1-3);
+- the pre-write gate in the workflow checks repository, develop and this workflow before any token
+  (P1-2);
+- read compatibility with v1..v6 and create-once.
 
 Standard library only.
 """
 import importlib.util
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'pipeline' / 'scripts' / 'window_attestation.py'
+WORKFLOW = ROOT / '.github' / 'workflows' / 'promote-dev.yml'
 
 _spec = importlib.util.spec_from_file_location('window_attestation', SCRIPT)
 attestation = importlib.util.module_from_spec(_spec)
@@ -32,6 +39,7 @@ _spec.loader.exec_module(attestation)
 
 SHA = 'a' * 40
 CONFIG_SHA = 'b' * 64
+CONTRACT_SHA = 'c' * 64
 
 
 def good_context(**overrides):
@@ -48,11 +56,10 @@ def good_context(**overrides):
         'window': 'dev-v2-j2-20261107',
         'config_sha256': CONFIG_SHA,
         'concurrency_group': 'factory-v2-destination-DEV',
-        'concurrency_status': 'concluded',
-        'concurrency_exclusive': True,
+        'concurrency_contract_sha256': CONTRACT_SHA,
         'started_at': '2026-11-08T03:00:00Z',
         'ended_at': '2026-11-08T03:05:00Z',
-        'policies': [{'path': 'policies/promotion/DEV.json', 'sha256': 'c' * 64}],
+        'policies': [{'path': 'policies/promotion/DEV.json', 'sha256': 'd' * 64}],
     }
     context.update(overrides)
     return context
@@ -79,32 +86,33 @@ class RequiredFieldsTests(unittest.TestCase):
             reports_dir(tmp)
             document, problems = attestation.build(good_context(), str(tmp))
         self.assertEqual(problems, [])
-        # Identity / OIDC claims.
         for claim in attestation.IDENTITY_CLAIMS:
             self.assertIn(claim, document['identity'])
             self.assertIsNotNone(document['identity'][claim])
         self.assertEqual(document['identity']['sha'], SHA)
-        # Pinned operation and config.
         self.assertEqual(document['operation']['release'], 'r42346308351-a1')
         self.assertEqual(document['operation']['config_sha256'], CONFIG_SHA)
         self.assertEqual(document['operation']['window'], 'dev-v2-j2-20261107')
-        # Policies, real start/end.
         self.assertTrue(document['policies'])
         self.assertEqual(document['window_times']['started_at'], '2026-11-08T03:00:00Z')
         self.assertEqual(document['window_times']['ended_at'], '2026-11-08T03:05:00Z')
-        # Digests of the release are carried through the per-step report SHA-256 (traceability).
         self.assertTrue(all(step['report_sha256'] for step in document['steps']))
-        # Concurrency demonstrated and final result promoted.
+        # D-G1 base demonstrated and final result promoted.
         self.assertEqual(document['concurrency']['result'], 'DEMONSTRATED')
+        self.assertEqual(document['concurrency']['statement'],
+                         'garantia organizacional, não prova contra escritor externo')
         self.assertEqual(document['result'], 'PROMOTED')
+        self.assertEqual(document['problems'], [])
 
-    def test_missing_context_field_is_reported(self):
+    def test_missing_context_field_is_reported_and_blocks(self):
         context = good_context()
         del context['sha']
         with tempfile.TemporaryDirectory() as raw:
             reports_dir(Path(raw))
-            _, problems = attestation.build(context, raw)
+            document, problems = attestation.build(context, raw)
         self.assertIn('context is missing sha', problems)
+        self.assertEqual(document['result'], 'BLOCKED')
+        self.assertIn('context is missing sha', document['problems'])
 
 
 class PipelineAuthorTests(unittest.TestCase):
@@ -115,7 +123,6 @@ class PipelineAuthorTests(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertEqual(document['issuer']['actor_type'], 'pipeline')
         self.assertIs(document['issuer']['automated'], True)
-        # The hard rule: no human owner signature anywhere in the attestation.
         self.assertNotIn('signature', document)
         self.assertNotIn('TomasAlric', json.dumps(document.get('issuer')))
 
@@ -123,32 +130,7 @@ class PipelineAuthorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             reports_dir(Path(raw))
             document, _ = attestation.build(good_context(), raw)
-        # New artifact: distinct record type. A v1..v6 window record has no such 'record' key with
-        # this value, so a reader keys off (record, schema_version) to classify.
         self.assertEqual((document['record'], document['schema_version']), ('operation-attestation', 1))
-
-
-class ConcurrencyFailClosedTests(unittest.TestCase):
-    def test_inconclusive_concurrency_blocks(self):
-        with tempfile.TemporaryDirectory() as raw:
-            reports_dir(Path(raw))
-            document, _ = attestation.build(good_context(concurrency_status='pending'), raw)
-        self.assertEqual(document['concurrency']['result'], 'BLOCKED')
-        self.assertEqual(document['result'], 'BLOCKED')
-
-    def test_exclusivity_not_claimed_blocks(self):
-        with tempfile.TemporaryDirectory() as raw:
-            reports_dir(Path(raw))
-            document, _ = attestation.build(good_context(concurrency_exclusive=False), raw)
-        self.assertEqual(document['concurrency']['result'], 'BLOCKED')
-        self.assertEqual(document['result'], 'BLOCKED')
-
-    def test_a_failed_gate_blocks_even_when_concurrency_is_demonstrated(self):
-        with tempfile.TemporaryDirectory() as raw:
-            reports_dir(Path(raw), promote=(1, 0))  # promote exited non-zero
-            document, _ = attestation.build(good_context(), raw)
-        self.assertEqual(document['concurrency']['result'], 'DEMONSTRATED')
-        self.assertEqual(document['result'], 'BLOCKED')
 
 
 class EmitterIdentityFailClosedTests(unittest.TestCase):
@@ -160,7 +142,6 @@ class EmitterIdentityFailClosedTests(unittest.TestCase):
         self.assertEqual(document['result'], 'PROMOTED')
 
     def test_an_unauthorized_ref_blocks(self):
-        # Any branch other than the authorized ref (today the trust accepts refs/heads/*).
         with tempfile.TemporaryDirectory() as raw:
             reports_dir(Path(raw))
             document, _ = attestation.build(good_context(ref='refs/heads/attacker'), raw)
@@ -170,27 +151,113 @@ class EmitterIdentityFailClosedTests(unittest.TestCase):
     def test_an_unauthorized_workflow_blocks(self):
         with tempfile.TemporaryDirectory() as raw:
             reports_dir(Path(raw))
-            document, _ = attestation.build(
-                good_context(workflow='.github/workflows/rogue.yml'), raw)
+            document, _ = attestation.build(good_context(workflow='.github/workflows/rogue.yml'), raw)
+        self.assertEqual(document['emitter']['result'], 'UNAUTHORIZED')
+        self.assertEqual(document['result'], 'BLOCKED')
+
+    def test_an_unauthorized_repository_blocks(self):
+        # P2-1: the repository enters the emitter decision; a copy under another owner is refused.
+        with tempfile.TemporaryDirectory() as raw:
+            reports_dir(Path(raw))
+            document, _ = attestation.build(good_context(repository='outro-dono/copia'), raw)
         self.assertEqual(document['emitter']['result'], 'UNAUTHORIZED')
         self.assertEqual(document['result'], 'BLOCKED')
 
 
-class ReadCompatibilityTests(unittest.TestCase):
-    def test_old_window_record_shape_is_untouched(self):
-        # A minimal stand-in of the manual records v1..v6: markdown with a signature section. The
-        # attestation is a separate JSON artifact and does not change how this is read: a reader of
-        # the old record never sees record == 'operation-attestation'.
-        old = ('# Registro da janela — v6\n\n## Assinatura\n- Assinatura do Owner: `<preencher>`\n')
-        self.assertIn('## Assinatura', old)
+class ConcurrencyDG1BaseTests(unittest.TestCase):
+    def test_no_concurrency_boolean_is_read(self):
+        # P1-1: there is no concurrency_exclusive/status field; setting one cannot force PROMOTED,
+        # and removing the real base (contract SHA) blocks even with such a stray boolean present.
+        self.assertNotIn('concurrency_status', attestation.CONTEXT_FIELDS)
+        self.assertNotIn('concurrency_exclusive', attestation.CONTEXT_FIELDS)
+        context = good_context(concurrency_exclusive=True, concurrency_status='concluded')
+        context.pop('concurrency_contract_sha256')
         with tempfile.TemporaryDirectory() as raw:
             reports_dir(Path(raw))
+            document, _ = attestation.build(context, raw)
+        self.assertEqual(document['concurrency']['result'], 'BLOCKED')
+        self.assertEqual(document['result'], 'BLOCKED')
+
+    def test_wrong_group_blocks(self):
+        with tempfile.TemporaryDirectory() as raw:
+            reports_dir(Path(raw))
+            document, _ = attestation.build(good_context(concurrency_group='factory-v2-ki08-s3-conformance'), raw)
+        self.assertEqual(document['concurrency']['result'], 'BLOCKED')
+        self.assertEqual(document['result'], 'BLOCKED')
+
+    def test_invalid_contract_sha_blocks(self):
+        with tempfile.TemporaryDirectory() as raw:
+            reports_dir(Path(raw))
+            document, _ = attestation.build(good_context(concurrency_contract_sha256='not-a-sha'), raw)
+        self.assertEqual(document['concurrency']['result'], 'BLOCKED')
+        self.assertEqual(document['result'], 'BLOCKED')
+
+    def test_a_failed_gate_blocks_even_with_the_base(self):
+        with tempfile.TemporaryDirectory() as raw:
+            reports_dir(Path(raw), promote=(1, 0))  # promote exited non-zero
             document, _ = attestation.build(good_context(), raw)
-        self.assertNotEqual(document['record'], 'window-record')
-        self.assertEqual(document['record'], 'operation-attestation')
+        self.assertEqual(document['concurrency']['result'], 'BLOCKED')
+        self.assertEqual(document['result'], 'BLOCKED')
 
 
-class CreateOnceAndScopeTests(unittest.TestCase):
+class ProblemsWrittenAndBlockedTests(unittest.TestCase):
+    def test_hom_is_written_blocked_not_promoted(self):
+        # D1: environment HOM -> the document is written with result BLOCKED and the problem, and
+        # main() exits non-zero.
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            reports_dir(tmp)
+            context = tmp / 'context.json'
+            context.write_text(json.dumps(good_context(environment='HOM')))
+            out = tmp / 'att.json'
+            rc = attestation.main([str(context), str(tmp), str(out)])
+            written = json.loads(out.read_text())
+        self.assertEqual(rc, 1)
+        self.assertEqual(written['environment'], 'HOM')
+        self.assertEqual(written['result'], 'BLOCKED')
+        self.assertTrue(written['problems'])
+
+    def test_invalid_fields_are_written_blocked(self):
+        # D2: missing started_at + invalid config_sha256 -> BLOCKED written, generator exits non-zero.
+        context = good_context(config_sha256='nao-e-sha')
+        del context['started_at']
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            reports_dir(tmp)
+            cpath = tmp / 'context.json'
+            cpath.write_text(json.dumps(context))
+            out = tmp / 'att.json'
+            rc = attestation.main([str(cpath), str(tmp), str(out)])
+            written = json.loads(out.read_text())
+        self.assertEqual(rc, 1)
+        self.assertEqual(written['result'], 'BLOCKED')
+        self.assertTrue(written['problems'])
+
+
+class GeneratorExitTests(unittest.TestCase):
+    def test_exit_zero_only_on_promoted(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            reports_dir(tmp)
+            cpath = tmp / 'context.json'
+            cpath.write_text(json.dumps(good_context()))
+            rc = attestation.main([str(cpath), str(tmp), str(tmp / 'att.json')])
+        self.assertEqual(rc, 0)
+
+    def test_exit_nonzero_when_blocked(self):
+        # P1-3: a BLOCKED attestation makes the generator exit non-zero, so the Verdict fails.
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            reports_dir(tmp)
+            cpath = tmp / 'context.json'
+            cpath.write_text(json.dumps(good_context(ref='refs/heads/attacker')))
+            rc = attestation.main([str(cpath), str(tmp), str(tmp / 'att.json')])
+            written = json.loads((tmp / 'att.json').read_text())
+        self.assertEqual(rc, 1)
+        self.assertEqual(written['result'], 'BLOCKED')
+
+
+class CreateOnceTests(unittest.TestCase):
     def test_write_is_create_once(self):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
@@ -198,21 +265,36 @@ class CreateOnceAndScopeTests(unittest.TestCase):
             out = tmp / 'attestation.json'
             context = tmp / 'context.json'
             context.write_text(json.dumps(good_context()))
-            rc1 = attestation.main([str(context), str(tmp), str(out)])
-            self.assertEqual(rc1, 0)
+            self.assertEqual(attestation.main([str(context), str(tmp), str(out)]), 0)
             # A second emit onto the same path is refused (create-once).
-            rc2 = attestation.main([str(context), str(tmp), str(out)])
-            self.assertEqual(rc2, 2)
+            self.assertEqual(attestation.main([str(context), str(tmp), str(out)]), 2)
 
-    def test_non_dev_environment_is_refused(self):
-        with tempfile.TemporaryDirectory() as raw:
-            tmp = Path(raw)
-            reports_dir(tmp)
-            out = tmp / 'attestation.json'
-            context = tmp / 'context.json'
-            context.write_text(json.dumps(good_context(environment='HOM')))
-            rc = attestation.main([str(context), str(tmp), str(out)])
-        self.assertEqual(rc, 1)
+
+class WorkflowPreWriteGateTests(unittest.TestCase):
+    """P1-2: the authorized-emitter gate is in 'Check the dispatch inputs', before any token."""
+
+    def setUp(self):
+        self.text = WORKFLOW.read_text()
+        start = self.text.index('- name: Check the dispatch inputs')
+        end = self.text.index('- name: Check out the authorized commit')
+        self.gate = self.text[start:end]
+
+    def test_gate_checks_repository_ref_and_workflow(self):
+        self.assertIn('AUTHORIZED_REPOSITORY', self.gate)
+        self.assertIn('refs/heads/develop', self.gate)
+        self.assertIn('.github/workflows/promote-dev.yml', self.gate)
+        self.assertIn('$GITHUB_REPOSITORY', self.gate)
+        self.assertIn('workflow_path', self.gate)
+
+    def test_gate_is_before_the_first_oidc_token(self):
+        # The gate step precedes any oidc_token.py invocation (the first OIDC token / AWS touch).
+        self.assertLess(self.text.index('- name: Check the dispatch inputs'),
+                        self.text.index('oidc_token.py'))
+
+    def test_verdict_requires_promoted_attestation(self):
+        verdict = self.text[self.text.index('- name: Verdict'):]
+        self.assertIn('attestation.result', verdict)
+        self.assertIn('PROMOTED', verdict)
 
 
 if __name__ == '__main__':
