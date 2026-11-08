@@ -874,6 +874,42 @@ Depois do `promote`: `inspect` e a leitura independente do Kiro (M3-12), que con
 
 Nada, por este contrato. A CL-09 define o registro e o GO/NO_GO de uma execução pela CLI; a autorização de cada janela continua com o owner. O apply do Terraform continua só com o owner, com o próprio perfil nomeado; os agentes não usam esse perfil nem executam apply. A exceção expressa do acordo §11 e da CL-10 §5.2 cobre apenas o Codex usando o perfil administrativo explicitamente declarado para inventário de leitura e preparo IAM da operator DEV; não abrange janelas de conformidade, escritas S3/ECR, promoção ou HOM. A role única de pipeline e sua única inline são externas ao Terraform (CL-10 §4.7), com a trust OIDC do §3.4, e não há mais role de conformidade separada. Esta CL não autoriza push, workflow nem troca da identidade da janela.
 
+### 10.6 Atestado operacional automático em DEV (emenda 2026-11-08)
+
+**Escopo: só DEV.** Esta emenda substitui, **somente em DEV**, a assinatura manual do registro da janela (§10.1) por um **atestado operacional** gerado pela própria automação ao fechar o run. HOM e produção ficam **fora**: continuam exigindo a assinatura humana do §10.1. O escopo DEV é a condição explícita `environment == "DEV"` no gerador (`pipeline/scripts/window_attestation.py`) e neste parágrafo; qualquer outro ambiente é recusado pelo gerador.
+
+**Autor do ato (regra dura).** O atestado é um **ato automatizado da pipeline**, nunca uma assinatura pessoal do owner. O documento traz um bloco `issuer` com `actor_type = "pipeline"` e `automated = true`, e **não** carrega campo de assinatura humana (`signature`). Um leitor distingue o atestado automático de DEV de um registro de janela assinado à mão (v1..v6) por `record == "operation-attestation"` e pelo `issuer.actor_type`, sem adivinhação. O gerador recusa (saída 1) qualquer documento que não seja emitido pela pipeline ou que traga uma assinatura humana.
+
+**Conteúdo mínimo.** O atestado (`record = "operation-attestation"`, `schema_version = 1`) contém, no mínimo:
+- **identidade autenticada da execução** (`identity`), dos claims do token OIDC / contexto do GitHub: `repository`, `ref`, `workflow`, `run_id`, `run_attempt`, `actor` e o `sha` do código;
+- **operação pinada** (`operation`): `release`, `window` e `config_sha256` — os mesmos campos pinados do registro manual;
+- **políticas aplicáveis** (`policies`): o SHA-256 de cada arquivo de `policies/` do checkout autorizado;
+- **tempos reais** (`window_times`): `started_at` e `ended_at` do run;
+- **concorrência** (`concurrency`): o grupo, o status observado, a reivindicação de exclusividade e o `result`;
+- **passos** (`steps`): por etapa (`1-inspect`, `2-plan`, `3-promote`, `4-close`), o código de saída, o veredito do `check_report.py` e o **SHA-256 do relatório** da etapa (por onde entram, rastreáveis, a release e os digests do `plan`/`promote`);
+- **resultado final** (`result`): `PROMOTED` ou `BLOCKED`.
+
+**Integridade, versionamento, rastreabilidade e create-once.** O atestado é escrito **create-once** (`O_EXCL`, `O_NOFOLLOW`, 0600): um arquivo existente é recusado, nunca sobrescrito. A integridade e o versionamento do objeto, quando persistido no bucket de registros, seguem as mesmas garantias do §10.1/CL-12 (bucket versionado, deny de sobrescrita e de deleção); a rastreabilidade vem dos claims de identidade e dos SHA-256 dos relatórios. O atestado é **artefato novo**: não altera a forma dos registros v1..v6 e não quebra quem os lê (compatibilidade de leitura por `record`/`schema_version`).
+
+**Concorrência, fail-closed (regra dura).** A ausência de runs concorrentes **não** é prova absoluta de exclusividade contra escritores externos (§10.4: sem trava, lease nem fencing). O `result` só é `PROMOTED` quando (a) a exclusividade é **demonstrada** — o status de concorrência observado é `concluded` **e** a exclusividade é reivindicada — **e** (b) cada gate obrigatório concluiu com sucesso (`3-promote` e `4-close` com saída 0 e veredito 0). Se as condições exigidas não puderem ser **demonstradas**, o `result` é `BLOCKED` e o atestado registra isso; nunca assume uma promoção como segura. Hoje o `promote-dev.yml` **não** consegue demonstrar exclusividade externa por conta própria (grava `concurrency_exclusive = false`), então o atestado fica fail-closed até a pré-condição de proteção abaixo estar em vigor e um sinal explícito de exclusividade ser fornecido.
+
+**Fail-closed na identidade do emissor (regra dura).** O atestado só é tão forte quanto a assinatura que substitui se puder vir de **exatamente um emissor confiável**. O gerador amarra o atestado a dois claims do OIDC/contexto — `ref` e `workflow` — e marca `emitter.result = "UNAUTHORIZED"` e `result = "BLOCKED"` se eles não forem a ref autorizada (`refs/heads/develop`) e o workflow autorizado (`.github/workflows/promote-dev.yml`). Uma escrita de um emissor não autorizado **nunca** é atestada como confiável. Trocar o emissor autorizado é mudança de contrato, não valor que um dispatch passe.
+
+**Pré-condição de segurança (pressuposta, não configurada aqui).** A revisão de segurança (§4, 2026-11-08) confirmou que **hoje**: a branch `develop` **não** está protegida; a trust da role operator/pipeline aceita `refs/heads/*` (qualquer branch); e 7 workflows têm `id-token: write` sem `environment`. Assim, hoje **qualquer branch** pode assumir a role e escrever em `v2/DEV/*` **contornando** o `promote-dev.yml` e este atestado. Portanto o atestado automático só é confiável sob estas **pré-condições**, que esta emenda **declara** e **pressupõe**, sem configurar (não amplia trust nem IAM):
+1. **`develop` protegida** e a edição de `.github/workflows/**` restrita (só um workflow confiável emite o atestado);
+2. **o subject da trust fechado** para `refs/heads/develop` (não mais `refs/heads/*`), de modo que só um run a partir de `develop` assuma a role;
+3. se exigido, **o emissor amarrado via `job_workflow_ref`** (o claim que fixa o workflow emissor).
+
+Enquanto (1)–(3) não estiverem em vigor, o fail-closed na identidade do emissor acima mantém o `result` em `BLOCKED` para qualquer `ref`/`workflow` fora do autorizado, e a regra de concorrência mantém `BLOCKED` enquanto a exclusividade não for demonstrável. O menor ajuste a levar ao owner são exatamente os itens (1)–(3); a configuração é do owner, não dos agentes.
+
+### 10.7 Aprovação automática por política previamente autorizada (futuro — não no caminho da J2)
+
+**Marcado como futuro.** Para a J2 **atual**, o `ApprovalRecord` **não** muda: a aprovação create-once `r42346308351-a1` é reutilizada como está (mecanismo A, assinada pelo owner). Esta subseção **especifica**, sem implementar o fluxo hospedado agora, a possibilidade futura de **aprovação automática por política previamente autorizada**:
+- a pipeline seria identificada como **responsável pelo ato automatizado** (`actor_type = "pipeline"`), **nunca** se passando por aprovação pessoal do owner;
+- exigiria **alteração explícita do contrato** (uma emenda própria), com a política de aprovação previamente autorizada e versionada, e a mesma regra dura de autoria;
+- preservaria **compatibilidade** com os `ApprovalRecord` e registros anteriores (um aprovador-pipeline é um novo tipo de ator, não uma reescrita do campo `approver` dos registros existentes);
+- ficaria **fora do caminho da J2**: nada nesta subseção autoriza aprovação automática hoje.
+
 ## 11. Testes
 
 A suíte `tests/` nunca acessa rede nem AWS (acordo §8). Os testes de driver usam as técnicas offline das pesquisas: respostas programadas no evento `before-send`, com o envio real desligado, e `botocore.stub.Stubber` só para a forma dos parâmetros, porque ele contorna o `before-send` (pesquisa infra `STB-01`, `STB-07`). O ambiente é isolado, sem ler arquivos nem credenciais reais. Os testes que precisam do botocore seguem a regra da CL-11 para o extra `aws` (0 skips).

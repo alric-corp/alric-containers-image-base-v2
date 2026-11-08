@@ -661,6 +661,10 @@ jobs:
               sys.exit(main(sys.argv[1:]))
           PY
           # END check_report.py
+          # The DEV operational attestation builder (CL-09 §10.6) is a committed, tested script
+          # (pipeline/scripts/window_attestation.py); copy it next to the other helpers instead of
+          # embedding a second copy here, so the source and the test stay the single source of truth.
+          install -m 0755 "$GITHUB_WORKSPACE/pipeline/scripts/window_attestation.py" "$base/bin/window_attestation.py"
           echo "configuration, profiles and helpers ready"
 
       # --- Option B of the E5/E1 confinement (gates-trust-scan-go1-26.md) --------------------
@@ -781,6 +785,8 @@ jobs:
           base="$RUNNER_TEMP/factory-v2"
           label=1-inspect
           op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          # CL-09 §10.6: the real start of the window, recorded once for the DEV attestation.
+          [ -f "$base/reports/started_at" ] || date -u +%Y-%m-%dT%H:%M:%SZ > "$base/reports/started_at"
           umask 077
           python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
           cd "$base/run"
@@ -950,7 +956,58 @@ jobs:
             sha="$DISPATCH_SHA" version="${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}" \
             policies="$GITHUB_WORKSPACE/policies" || check=$?
           echo "$check" > "$base/reports/$label.check"
+          # CL-09 §10.6: the real end of the window, recorded for the DEV attestation.
+          date -u +%Y-%m-%dT%H:%M:%SZ > "$base/reports/ended_at"
           echo "closing inspect ended with exit status ${rc}"
+          # CL-09 §10.6: emit the DEV operational attestation that replaces the manual window
+          # signature. It is emitted here (not a new step) so no step is added to the KI-30 job
+          # ceiling; it runs whenever the promote ran and the closing read completed. The builder is
+          # DEV-only, fail-closed on concurrency, and writes create-once; it carries nothing
+          # sensitive (GitHub context claims, pinned inputs and policy digests only). A non-zero
+          # builder exit means the attestation is BLOCKED/incomplete and is recorded as such for the
+          # independent reading (KI-32); it never asserts a false GO and does not re-fail this step.
+          policies_json="$(cd "$GITHUB_WORKSPACE/policies" && \
+            find . -type f | sort | while read -r f; do
+              rel="${f#./}"; printf '{"path":"policies/%s","sha256":"%s"}\n' "$rel" "$(sha256sum "$f" | cut -d' ' -f1)";
+            done | paste -sd, - | sed 's/^/[/; s/$/]/')"
+          started_at="$(cat "$base/reports/started_at" 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ended_at="$(cat "$base/reports/ended_at")"
+          # github.workflow_ref is owner/repo/.github/workflows/<file>@ref; keep only the path.
+          workflow_path="${GITHUB_WORKFLOW_REF#"${GITHUB_REPOSITORY}"/}"; workflow_path="${workflow_path%@*}"
+          # Concurrency (CL-09 §10.4, §10.6): the run concluded, but this workflow CANNOT demonstrate
+          # exclusivity against an external writer on its own (no lock, lease or fencing); so it
+          # records exclusive=false and the attestation stays fail-closed (BLOCKED on concurrency)
+          # until the branch-protection / trusted-workflow precondition of §10.6 is in place and an
+          # explicit exclusivity signal is provided. Absence of a concurrent run is not proof.
+          FACTORY_WORKFLOW_PATH="$workflow_path" FACTORY_STARTED_AT="$started_at" \
+          FACTORY_ENDED_AT="$ended_at" FACTORY_POLICIES_JSON="$policies_json" \
+          python3 - "$base/reports/context.json" <<'PY'
+          import json, os, sys
+          context = {
+              "environment": "DEV",
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "ref": os.environ["GITHUB_REF"],
+              "workflow": os.environ["FACTORY_WORKFLOW_PATH"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "actor": os.environ["GITHUB_ACTOR"],
+              "sha": os.environ["DISPATCH_SHA"],
+              "release": os.environ["DISPATCH_RELEASE"],
+              "window": os.environ["DISPATCH_WINDOW"],
+              "config_sha256": os.environ["DISPATCH_CONFIG_SHA256"],
+              "concurrency_group": "factory-v2-destination-DEV",
+              "concurrency_status": "concluded",
+              "concurrency_exclusive": False,
+              "started_at": os.environ["FACTORY_STARTED_AT"],
+              "ended_at": os.environ["FACTORY_ENDED_AT"],
+              "policies": json.loads(os.environ["FACTORY_POLICIES_JSON"]),
+          }
+          json.dump(context, open(sys.argv[1], "w"))
+          PY
+          att=0
+          python3 -I "$base/bin/window_attestation.py" "$base/reports/context.json" \
+            "$base/reports" "$base/reports/attestation.json" || att=$?
+          echo "DEV attestation emitted (builder exit ${att}); see reports/attestation.json" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Verdict
         timeout-minutes: 5
