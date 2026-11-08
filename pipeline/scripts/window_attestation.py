@@ -14,14 +14,14 @@ DEV attestation from a human-signed window record (v1..v6) without guessing. HOM
 out of scope: they keep the human signature (the DEV scope is the explicit ``environment == 'DEV'``
 guard here and in §10.6).
 
-EMITTER IDENTITY, FAIL-CLOSED (CL-09 §10.6 §4): the attestation is as strong as the signature it
-replaces only when it can come from exactly one trusted emitter. It binds to two OIDC/context claims
--- ``ref`` and ``workflow`` -- and yields a BLOCKED result unless they are the authorized ref
-(``refs/heads/develop``) and workflow (``.github/workflows/promote-dev.yml``). Today develop is not
-protected and the role trust accepts ``refs/heads/*``, so any branch could present a different ref;
-this check refuses to attest such a run as trusted. The branch-protection / trust-subject /
-job_workflow_ref precondition (§10.6 §4) is what the owner puts in place; this code fails closed
-until then.
+EMITTER IDENTITY, FAIL-CLOSED (CL-09 §10.6): the attestation binds to two OIDC/context claims --
+``ref`` and ``workflow`` -- and yields a BLOCKED result unless they are the authorized ref
+(``refs/heads/develop``) and workflow (``.github/workflows/promote-dev.yml``). This is an
+application-level guarantee of the workflow/attestation, checked at runtime by the run itself; it
+does NOT depend on the role trust or on IAM, and holds whatever the trust is (the role trust keeps
+the ``refs/heads/*`` wildcard, by the owner's decision of 2026-11-08). It is not an IAM barrier: a
+write made outside the authorized emitter is simply never attested as trusted, not prevented at the
+IAM layer (§10.6, limite).
 
 CONCURRENCY, FAIL-CLOSED (CL-09 §10.4, §10.6): the absence of concurrent runs is NOT absolute proof
 of exclusivity against an external writer. When the required operational conditions cannot be
@@ -134,12 +134,13 @@ def steps_summary(reports):
 
 
 def emitter_result(context):
-    """Fail-closed on the emitter identity (CL-09 §10.6 §4). The attestation is trusted ONLY when the
+    """Fail-closed on the emitter identity (CL-09 §10.6). The attestation is trusted ONLY when the
     authenticated run comes from the authorized emitter: ref == AUTHORIZED_REF and the workflow path
-    == AUTHORIZED_WORKFLOW (the OIDC/context claims). Any other ref or workflow -- which today, with
-    develop unprotected and the trust accepting refs/heads/*, any branch could present -- yields
-    'UNAUTHORIZED', and the final result is BLOCKED. This is what makes the attestation as strong as
-    the signature it replaces: a write from an unauthorized emitter is never attested as trusted."""
+    == AUTHORIZED_WORKFLOW (the OIDC/context claims). Any other ref or workflow yields 'UNAUTHORIZED'
+    and the final result is BLOCKED. This runtime check holds whatever the role trust is (it keeps
+    the refs/heads/* wildcard): a write from an unauthorized emitter is never attested as trusted. It
+    is an application-level guarantee, not an IAM barrier -- it does not prevent such a write, only
+    refuses to attest it (§10.6, limite)."""
     if context.get('ref') == AUTHORIZED_REF and context.get('workflow') == AUTHORIZED_WORKFLOW:
         return 'AUTHORIZED'
     return 'UNAUTHORIZED'
