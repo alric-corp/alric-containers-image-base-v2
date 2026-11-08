@@ -770,7 +770,7 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
 
 ### 9.7 Exemplo (abreviado)
 
-`promote` sobre o arranjo de D-02, com composição injetada; valores sintéticos do arranjo da KI-06, com o nome/ARN da role e a sessão de exemplo atualizados à decisão OIDC; trechos omitidos marcados com `…`. Os bytes exatos ficam nas fixtures (§11.2).
+`promote` sobre o arranjo de D-02, com composição injetada; valores sintéticos do arranjo da KI-06, com o nome/ARN da role e a sessão de exemplo atualizados à decisão OIDC; trechos omitidos marcados com `…`. Os bytes exatos ficam nas fixtures (§11.2). Os gates aparecem na ordem em que o fake dos casos de uso e o backend da KI-20 os devolvem, `TRUST` e depois `SCAN`; o relatório repete a ordem devolvida, e nenhuma ordem é exigida (§9.9, item 8).
 
 ```text
 {
@@ -834,11 +834,11 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
                                            "vulnerability_db": {"digest": null, "downloaded_at": "2026-10-19T11:00:00.000000Z",
                                                                 "source": "RUNNING_TOOL", "updated_at": "2026-10-19T08:00:00.000000Z",
                                                                 "version": "2"}},
-       "gates": [{"detail": null, "gate": "SCAN", "status": "PASSED"}, {"detail": null, "gate": "TRUST", "status": "PASSED"}],
+       "gates": [{"detail": null, "gate": "TRUST", "status": "PASSED"}, {"detail": null, "gate": "SCAN", "status": "PASSED"}],
        "image": {"artifact": "go1-26", "build_tag": "…", "digest": "sha256:…2714"},
        "op_id": "op-promote-r200-a1", "result": "PASSED", "sequence": 1},
-      {"environment": "DEV", "evidence": {…}, "gates": [{"detail": null, "gate": "SCAN", "status": "PASSED"},
-                                                         {"detail": "TRUST refused.", "gate": "TRUST", "status": "FAILED"}],
+      {"environment": "DEV", "evidence": {…}, "gates": [{"detail": "TRUST refused.", "gate": "TRUST", "status": "FAILED"},
+                                                         {"detail": null, "gate": "SCAN", "status": "PASSED"}],
        "image": {"artifact": "python3-13", …}, "op_id": "op-promote-r200-a1", "result": "FAILED", "sequence": 3},
       …
     ],
@@ -850,12 +850,12 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
 
 ### 9.8 A seção `verifier`
 
-Emenda da P-2, forma 1 (escolha do owner registrada nos Issues da CL-14 e da CO-07). Ela define a chave, a versão do esquema, o vínculo de cada registro com uma chamada de `verify`, uma imagem e um ambiente, e onde aparece `Indeterminate`. Os campos de versão e de identificação da base de vulnerabilidades seguem o §4 do contrato da CL-14; este contrato não interpreta o valor (a suficiência da identificação e a idade aceitável da base são da KI-20 e da DEC-23).
+Emenda da P-2, forma 1 (escolha do owner registrada nos Issues da CL-14 e da CO-07). Ela define a chave, a versão do esquema, o vínculo de cada registro com uma chamada de `verify`, uma imagem e um ambiente, e onde aparece `Indeterminate`. Os campos de versão e de identificação da base de vulnerabilidades seguem o §4 do contrato da [CL-14](contrato-verificador-artefatos-cl-14.md) (`docs/engineering/contrato-verificador-artefatos-cl-14.md`); este contrato não interpreta o valor (a suficiência da identificação e a idade aceitável da base são da KI-20 e da DEC-23).
 
 **Forma.** `{"calls": [...], "channel": "PROVIDED" | "NOT_PROVIDED" | "REFUSED"}`.
 
-- `verifier` é `null` em `plan`, em `reconcile` e em toda invocação que termina antes de a composição existir (saída 2 antes do §4.2, passo 8). Em `promote`, com a composição criada, é objeto. `plan` e `reconcile` nunca chamam `verify`.
-- `channel` diz de onde veio a evidência: `PROVIDED` (o backend entregou evidência de cada chamada), `NOT_PROVIDED` (o backend não tem canal de evidência, como os fakes dos casos de uso) ou `REFUSED` (a conferência do §9.9 recusou a evidência).
+- `verifier` é `null` em `plan`, em `reconcile` e em toda invocação que termina antes de a composição existir (saída 2 até o §4.2, passo 8, inclusive a recusa por canal ausente do §9.9, item 7). Em `promote`, com a composição criada, é objeto. `plan` e `reconcile` nunca chamam `verify`.
+- `channel` diz de onde veio a evidência: `PROVIDED` (o backend entregou evidência de cada chamada e a barreira do §9.9 aceitou todas), `NOT_PROVIDED` (verificador injetado sem canal de evidência, como os fakes dos casos de uso; só com o dublê do §9.9, item 7, nunca com o backend real em `promote`) ou `REFUSED` (a barreira do §9.9 recusou uma chamada).
 - `calls` é `[]` quando nenhuma chamada foi feita. Imagem sem registro significa que não houve chamada para ela; nunca significa `PASSED`.
 
 **Cada chamada**, na ordem em que ocorreu (a mesma imagem pode repetir-se em tentativas diferentes):
@@ -866,40 +866,51 @@ Emenda da P-2, forma 1 (escolha do owner registrada nos Issues da CL-14 e da CO-
 | `environment` | texto | o ambiente da invocação |
 | `op_id` | texto | a operação da invocação |
 | `image` | objeto | `{"artifact", "build_tag", "digest"}` da imagem verificada (§9.4); nunca o URI do repositório |
-| `result` | texto | `PASSED`, `FAILED`, `INDETERMINATE`, `ACCESS_DENIED`, `STOPPED` (`RecordConflict` ou `RecordIntegrityError`) ou `DEFECT` (qualquer outra exceção) |
-| `gates` | lista | `{"gate", "status", "detail"}` de cada `GateResult` devolvido, na ordem devolvida; `detail` só em `FAILED`, o mesmo texto que o caso de uso recebe; `[]` quando a chamada levantou exceção |
+| `result` | texto | `PASSED`, `FAILED`, `INDETERMINATE`, `ACCESS_DENIED`, `STOPPED` (`RecordConflict` ou `RecordIntegrityError`) ou `DEFECT` (qualquer outra exceção, inclusive a recusa da barreira do §9.9) |
+| `gates` | lista | `{"gate", "status", "detail"}` de cada `GateResult` devolvido, na ordem devolvida, sem reordenar; `detail` só em `FAILED`, o mesmo texto que o caso de uso recebe; `[]` quando a chamada levantou exceção ou foi recusada pela barreira |
 | `evidence` | objeto ou `null` | `null` com `channel` diferente de `PROVIDED`; senão o objeto abaixo |
 
-`result` é `PASSED` quando todos os `GateResult` devolvidos são `PASSED`, e `FAILED` quando algum é `FAILED`. `INDETERMINATE` é a exceção `Indeterminate` do `verify` (CL-14 §2.3): o caso de uso encerra a tentativa com `PORT_ERROR` e saída 3 (§8), e nenhuma imagem posterior é verificada.
+**Derivação do `result`.** Numa chamada que devolveu uma tupla, a cobertura exata é pré-condição do resultado: antes de atribuí-lo, a barreira do §9.9 confere que a tupla tem exatamente um `TRUST` e um `SCAN` (C-7), ligados ao artefato e ao digest da imagem chamada (C-4). Só então `result` é `FAILED`, se algum dos dois é `FAILED`, ou `PASSED`, se os dois são `PASSED`. Cobertura ausente, parcial ou duplicada (tupla vazia, só `TRUST`, só `SCAN`, gate repetido, elemento a mais ou de outra imagem) nunca recebe `PASSED` nem `FAILED`: a barreira recusa a chamada, que fica `DEFECT`, com `gates` `[]`. `INDETERMINATE` é a exceção `Indeterminate` do `verify` (CL-14 §2.3): o caso de uso encerra a tentativa com `PORT_ERROR` e saída 3 (§8), e nenhuma imagem posterior é verificada.
 
 **`evidence`:** `{"cause", "cosign", "trivy", "vulnerability_db"}`.
 
-- `cosign` e `trivy`: `{"source", "pinned", "executed"}`. `source` é `RUNNING_TOOL` (a versão foi lida da ferramenta em execução) ou `NOT_DETERMINED` (não foi lida; `pinned` ainda pode vir da configuração e `executed` é `null`). `pinned` e `executed` são textos de versão ou `null`.
-- `vulnerability_db`: `{"source", "version", "updated_at", "downloaded_at", "digest"}`. `source` como acima. `version` é não nulo quando determinada; `updated_at`, `downloaded_at` e `digest` são `null` quando a ferramenta não os oferece, e nunca são inventados. Base sem versão identificável quando a chamada devolve `SCAN` `PASSED` é recusada pelo §9.9 (C-6).
-- `cause`: não nulo só quando `result` é `INDETERMINATE`, do conjunto fechado `INFRASTRUCTURE`, `TOOL_ABSENT`, `TOOL_VERSION_DIFFERS`, `DB_UNIDENTIFIED`, `OUTPUT_UNREADABLE` (as causas do CL-14 §2.3). Num `INDETERMINATE` o registro traz o que foi lido; o restante fica `NOT_DETERMINED`/`null`.
+- `cosign` e `trivy`: `{"source", "pinned", "executed"}`. `pinned` é a versão pinada pelo adapter (CL-14 §4.2, item 4; o mecanismo de pinagem é da KI-20), conhecida pelo backend com ou sem execução; `executed` é a versão lida da ferramenta em execução (CL-14 §4.2, item 1). `source` diz só de onde veio `executed`: `RUNNING_TOOL` (lida da ferramenta em execução; `executed` e `pinned` não nulos) ou `NOT_DETERMINED` (não lida; `executed` é `null`). `NOT_DETERMINED` não anula `pinned`: o pino conhecido é preservado, por exemplo `{"source": "NOT_DETERMINED", "pinned": "2.4.1", "executed": null}`, e `pinned` só é `null` quando o backend não o conhece; nenhum dos dois é inferido. São três estados distintos: não lida (`NOT_DETERMINED`, `executed` `null`); lida e igual ao pino (`RUNNING_TOOL`, `executed` igual a `pinned`); lida e divergente (`RUNNING_TOOL`, `executed` diferente de `pinned`), válida só em `INDETERMINATE` com `TOOL_VERSION_DIFFERS` (CL-14 §4.2, item 4).
+- `vulnerability_db`: `{"source", "version", "updated_at", "downloaded_at", "digest"}`. A base não tem `pinned`, e nenhum valor dela vem da configuração. `source` diz se a versão foi lida da ferramenta em execução: `RUNNING_TOOL` (`version` não nulo) ou `NOT_DETERMINED` (`version` é `null`). `updated_at`, `downloaded_at` e `digest` são os valores lidos, ou `null` quando a ferramenta não os oferece ou não foram lidos, e nunca são inventados; com `NOT_DETERMINED`, um metadado efetivamente lido continua registrado. Uma base inteiramente não determinada é `{"digest": null, "downloaded_at": null, "source": "NOT_DETERMINED", "updated_at": null, "version": null}`, sem versão nem datas inventadas. Base sem versão identificável quando a chamada devolve `SCAN` `PASSED` é recusada pelo §9.9 (C-6).
+- `cause`: não nulo só quando `result` é `INDETERMINATE`, do conjunto fechado `INFRASTRUCTURE`, `TOOL_ABSENT`, `TOOL_VERSION_DIFFERS`, `DB_UNIDENTIFIED`, `OUTPUT_UNREADABLE` (as situações de `Indeterminate` do CL-14 §2.3 e §4.2). Num `INDETERMINATE` o registro traz o que foi lido; o que não foi lido fica `NOT_DETERMINED`, com `executed` `null` e o pino conhecido preservado nas ferramentas, e com `version` `null` na base.
 - Texto de versão: `[A-Za-z0-9._+-]{1,64}`. Instantes no formato do §9.4.
-- `pinned` e `executed` convivem: versões diferentes só são válidas em `INDETERMINATE` com `TOOL_VERSION_DIFFERS` (CL-14 §4.2).
+- A projeção dos registros do backend nestes campos (por exemplo, leituras feitas antes e depois do scan) é do backend (CL-14 e KI-20); a composição confere só a forma e a coerência do §9.9.
 
 **Nunca no relatório** (acréscimo ao §9.3): tokens, credenciais de registro, linhas de comando, saída bruta das ferramentas, o caminho do diretório de configuração isolado (L-20), URLs de registro e caminhos locais.
 
-**Limite declarado.** O texto livre de `detail` é responsabilidade do backend (CL-14 §2.3 e §5.1.4). A composição confere a forma e a coerência da evidência, mas não prova a ausência de segredo no texto.
+**Limite declarado.** O texto livre de `detail` é responsabilidade do backend (CL-14 §2.3 e §5.1, item 4). A composição confere a forma e a coerência da evidência, mas não prova a ausência de segredo no texto.
 
 ### 9.9 Canal de evidência e composição
 
-O `ArtifactVerifier` continua com a assinatura do §4.1 e do contrato dos casos de uso; nenhuma porta muda.
+O `ArtifactVerifier` continua com a assinatura do §4.1 e do contrato dos casos de uso; nenhuma porta, caso de uso ou tipo do modelo muda.
 
-1. A composição envolve o `ArtifactVerifier` do backend num decorador de contagem, `VerifierCallLog`, que implementa a mesma porta, registra a chamada (ambiente, `op_id`, imagem, resultado) antes de delegar, e devolve ou relança exatamente a mesma tupla ou exceção. O caso de uso se comporta de forma idêntica com ou sem ele.
-2. Módulo novo e puro, `adapters/verifier_report.py` (dentro das fronteiras do §2.3, como `adapters/destination.py`): os tipos de evidência, o `VerifierCallLog`, a conferência abaixo e `VerifierEvidenceError`.
-3. Extensões aditivas dos tipos do §4.1, declaradas aqui porque o texto do §4.1 permanece como estava: `BackendParts` ganha `verification_evidence: Callable[[], tuple[VerificationEvidence, ...]] | None = None`; `Composition` ganha `verifier_log` (obrigatório) e `verifier_evidence` (opcional, o `verification_evidence` do backend). Quem constrói `Composition` diretamente (o `stand_in` de `composition_fakes.py`) passa a fornecer o `verifier_log`.
-4. Depois que o caso de uso devolve ou levanta, a CLI lê o log e a evidência uma única vez, em memória. Isso não é chamada de porta. A evidência da k-ésima chamada é a k-ésima da tupla; o backend registra a evidência antes de levantar qualquer exceção.
-5. Conferências (qualquer falha levanta `VerifierEvidenceError`, tratada pelo §8.5 como defeito, saída 70; o relatório então traz `channel` `REFUSED`, as chamadas e `evidence` `null`, e o `detail` do erro nomeia só o identificador da regra):
-   - C-1: o número de evidências é igual ao de chamadas.
-   - C-2: ambiente e `op_id` de cada chamada são os da invocação.
-   - C-3: a imagem de cada chamada pertence a `plan.release.images`.
-   - C-4: cada `GateResult` devolvido repete o artefato e o digest da imagem (CL-14 §2.2.2).
-   - C-5: o formato da evidência é fechado e os valores são válidos (§9.8).
-   - C-6: se `SCAN` é `PASSED`, `trivy` e a base são `RUNNING_TOOL`, a versão da base é não nula e `pinned` é igual a `executed` no `trivy`; se a chamada é `PASSED`, o mesmo vale para o `cosign`; `cause` é não nulo se, e só se, `result` é `INDETERMINATE`; `NOT_DETERMINED` implica valores `null`.
-6. O contrato não depende da escolha A/B da quarentena (CL-14 §3.4) nem atribui uma ferramenta a um gate além do que o `GateResult` devolve.
+1. **Decorador e barreira preventiva.** A composição envolve o `ArtifactVerifier` do backend num decorador, `VerifierCallLog`, que implementa a mesma porta. Em cada chamada ele registra, antes de delegar, a identidade da chamada: `sequence`, o ambiente e a imagem recebidos e o `op_id` da invocação, que ele recebe da composição. Depois que o backend devolve ou levanta, e antes de entregar qualquer coisa ao caso de uso, aplica a barreira do item 5 a essa chamada. Se a barreira aceita, devolve exatamente a mesma tupla (os mesmos objetos, na mesma ordem) ou relança exatamente a mesma exceção. Se recusa, levanta `VerifierEvidenceError`, encadeada à exceção do backend quando houver; o caso de uso nunca recebe os gates da chamada recusada. Com todas as chamadas aceitas, o caso de uso se comporta de forma idêntica com ou sem o decorador.
+2. Módulo novo e puro, `adapters/verifier_report.py` (dentro das fronteiras do §2.3, como `adapters/destination.py`): os tipos de evidência, o `VerifierCallLog`, a barreira e `VerifierEvidenceError`. Esta não é `PortError` nem `ValueError`, nem subclasse delas, para que o caso de uso não a converta (`execute_promotion` só captura essas duas, `usecases.py` L461-464).
+3. Extensões aditivas dos tipos do §4.1, declaradas aqui porque o texto do §4.1 permanece como estava: `BackendParts` ganha `verification_evidence: Callable[[], tuple[VerificationEvidence, ...]] | None = None`; `Composition` ganha `verifier_log` (obrigatório) e `verifier_evidence` (opcional, o `verification_evidence` do backend). Quem constrói `Composition` diretamente (o `stand_in` de `composition_fakes.py`) passa a fornecer o `verifier_log`. `VerificationEvidence` carrega, além dos campos de `evidence` do §9.8, a identidade da chamada que o backend recebeu: o ambiente e a imagem (`ImageCandidate`). Essa identidade é conferida (C-5) e não é serializada, porque o registro da chamada já a traz.
+4. **Leitura do canal.** `verification_evidence()` devolve, em memória e sem E/S, a tupla acumulada das evidências da composição, uma por chamada, na ordem das chamadas; não é chamada de porta. O backend registra a evidência de cada chamada antes de devolver ou de levantar qualquer exceção. O canal pertence a uma só composição, isto é, a uma só invocação. O decorador lê o canal uma vez por chamada, entre o fim da chamada no backend e a entrega ao caso de uso; a CLI não relê o canal depois do caso de uso, e o relatório usa as cópias conferidas na barreira. Antes de `execute_promotion`, a CLI entrega ao decorador o plano que vai executar, o mesmo objeto do relatório (§7.4); isso também não é chamada de porta.
+5. **Barreira**, aplicada a cada chamada `k` na ordem abaixo; a primeira violação recusa a chamada. As conferências da chamada e dos gates (C-2, C-3, C-7 e C-4) valem com qualquer canal; as de evidência (C-1, C-5 e C-6), só com canal.
+   - C-2: o ambiente recebido é o da invocação, e o `op_id` do plano entregue é o da invocação.
+   - C-3: há plano entregue, e a imagem recebida é, inteira (artefato, build tag e digest), uma de `plan.release.images`.
+   - C-7 (cobertura exata): numa chamada que devolveu, a tupla tem exatamente dois `GateResult`, um `TRUST` e um `SCAN`, em qualquer ordem. Tupla vazia, só um gate, gate repetido, elemento a mais ou elemento que não seja `GateResult` são recusados.
+   - C-4: cada `GateResult` devolvido repete o artefato e o digest da imagem recebida (CL-14 §2.2, item 2).
+   - C-1: a leitura do canal conclui e devolve exatamente `k` evidências, e as `k − 1` primeiras são iguais às já conferidas.
+   - C-5: o formato da `k`-ésima evidência é fechado, os valores são válidos (§9.8), e o ambiente e a imagem que ela carrega são os da chamada `k`.
+   - C-6: a evidência é coerente com o `result` da chamada (derivado pelo §9.8 depois de C-7 e C-4, ou dado pela exceção):
+     - (a) se `TRUST` é `PASSED`, com qualquer `SCAN`, inclusive `FAILED`: `cosign` é `RUNNING_TOOL` e `executed` é igual a `pinned`;
+     - (b) se `SCAN` é `PASSED`: `trivy` é `RUNNING_TOOL` com `executed` igual a `pinned`, e a base é `RUNNING_TOOL` com `version` não nula;
+     - (c) `cause` é não nulo se, e só se, `result` é `INDETERMINATE`;
+     - (d) em `cosign` e em `trivy`: `NOT_DETERMINED` implica `executed` `null`, e só ele (o `pinned` conhecido é preservado e não é motivo de recusa); `RUNNING_TOOL` implica `executed` e `pinned` não nulos (CL-14 §4.2, item 4); com `RUNNING_TOOL`, `executed` diferente de `pinned` só é válido com `result` `INDETERMINATE` e `cause` `TOOL_VERSION_DIFFERS`;
+     - (e) na base: `NOT_DETERMINED` implica `version` `null`; `RUNNING_TOOL` implica `version` não nula.
+6. **Recusa: classificação e relatório.** A `VerifierEvidenceError` atravessa o caso de uso sem conversão e chega à CLI como "qualquer outra exceção" do §8.5: saída 70, `outcome` `DEFECT`, `error` com `kind` `DEFECT`, `type` `VerifierEvidenceError` e um `detail` que nomeia só o identificador da regra, sem valor da evidência nem texto do backend; traceback na saída de erro. `execution` é `null`, porque `execute_promotion` não devolveu relatório; `configuration`, `preflight`, `gates` e `plan` são os já calculados. `verifier` traz `channel` `REFUSED` e as chamadas até a recusada, inclusive: as anteriores com o `result` e os `gates` que o caso de uso recebeu; a recusada com `result` `DEFECT` e `gates` `[]`; todas com `evidence` `null`.
+   - **Mecanismo da garantia de zero escrita.** Todo `verify` de `execute_promotion` ocorre na fase de gates (`_Execution.gates`, `usecases.py` L524-539), chamada em L460, antes do primeiro hold, `stable`, recibo, evento ou estado (L465-470). Uma recusa em qualquer chamada, seja a primeira, uma intermediária ou a última, encerra a invocação antes dessas escritas. A garantia vale para essa ordem do caso de uso na base; se ela mudar, a barreira continua a impedir que gates recusados cheguem ao caso de uso, mas a prova de zero escrita precisa ser refeita.
+   - **O que a barreira não cobre.** Efeitos do próprio backend durante o `verify`, se ele violar a obrigação de ser só leitura (CL-14 §2.2, item 5): eles ocorrem antes que a barreira veja o retorno. As leituras que o caso de uso já fez (admissão e replanejamento) continuam feitas; escrita da promoção não houve. Evidência falsa mas coerente, ou registrada na posição certa e com a identidade certa mas com o conteúdo de outra execução, não é detectável pela composição: a veracidade é obrigação do backend (CL-14 §4.2). Evidência acrescentada ao canal depois da última chamada não é lida. Que o backend tenha lido o registry do ambiente recebido é obrigação dele (CL-14 §2.1); a barreira confere só que a identidade declarada é a da chamada.
+7. **Canal ausente.** `NOT_PROVIDED` é preservado só para o dublê explicitamente identificado: um verificador que chega por injeção, pela tabela passada a `compose(..., backends=…)` ou pela `Composition` que o `stand_in` do §11.1 constrói, caminhos que só os testes contratados usam (§11). Com ele, `channel` é `NOT_PROVIDED`, `evidence` é `null`, e a barreira aplica só as conferências da chamada e dos gates. O backend real é o construtor da tabela padrão (`backends=None`, §4.1), o único caminho da CLI (§7.4). Em `promote`, se o `BackendParts` do verificador real não tem `verification_evidence`, a composição recusa no passo 8 do §4.2, antes de `LifecyclePorts` e de qualquer chamada de porta, com `ConfigurationError` que nomeia o verificador e este item: saída 2, `error.kind` `CONFIGURATION` (§8.5, backend ausente), `verifier` `null`, nada lido nem escrito nos registros, no `stable` ou no registry (§8.1). Isso não é `REFUSED`, que é a saída 70 da evidência fornecida e recusada pela barreira; a evidência que falta numa chamada com canal é recusada por C-1. `plan` e `reconcile` não chamam `verify` e não exigem o canal; por isso um `plan` com saída 0 no GO/NO_GO (§10.3) não prova que o `promote` terá canal. Ausência de evidência nunca é sucesso: um relatório com `NOT_PROVIDED` só existe com dublê injetado e não comprova versões nem base.
+8. **Ordem.** A barreira exige um `TRUST` e um `SCAN` por chamada e nenhuma ordem entre eles; o decorador não reordena a tupla, e o relatório lista os gates na ordem devolvida. A ordem `TRUST`, `SCAN` do exemplo do §9.7 é a do arranjo de referência, não uma obrigação.
+9. O contrato não depende da escolha A/B da quarentena (CL-14 §3.4) nem atribui uma ferramenta a um gate além do que o `GateResult` devolve.
 
 ### 9.10 Esquema e consumidores
 
@@ -968,7 +979,7 @@ A suíte `tests/` nunca acessa rede nem AWS (acordo §8). Os testes de driver us
 | `tests/unit/drivers/test_s3_bucket_configuration.py` | as duas chamadas com `Bucket` e `ExpectedBucketOwner`; cliente exclusivo de `new_s3_client` com os quatro mecanismos da CL-11 e a lista de duas operações: outra operação, outro host e segundo envio recusados pela guarda, sem envio; construtor que recusa cliente de outra região ou com endpoint diferente de `https://s3.<region>.amazonaws.com`; um envio; 301 sem redirecionamento seguido; `ClientError` da operação vira `StorageError(status, code, message)`; timeouts depois do envio viram `ResponseLost`; corpo malformado depois do marcador `before-parse` vira `ResponseLost`; outras exceções propagam |
 | `tests/unit/adapters/test_destination.py` | cada linha do §6.4 com transporte roteirizado; `gates_passed` para toda combinação de resultados, inclusive nenhum check |
 | `tests/unit/test_cli_operations.py` | §7.2: cada uso inválido com saída 2, saída padrão vazia e nenhuma chamada a `compose`; cada linha do §8.2 ao §8.5 com composições injetadas sobre `usecase_fakes`; as fixtures do §11.2 byte a byte; saída padrão com exatamente um documento JSON; resumo na saída de erro; defeito com 70 e traceback; nenhuma chamada de porta além das dos casos de uso, e `accepted_producers` uma vez com `--release`; os testes de `units` continuam intocados e verdes |
-| `tests/unit/test_verifier_report.py` | §9.8 e §9.9: o decorador devolve ou relança exatamente o que o `verify` do backend devolve ou levanta; cada `result` (`PASSED`, `FAILED`, `INDETERMINATE`, `ACCESS_DENIED`, `STOPPED`, `DEFECT`); `channel` `NOT_PROVIDED` com evidência `null`; várias imagens e a mesma imagem em tentativas diferentes, com `sequence`; imagem não chamada sem registro; cada conferência C-1 a C-6 com o caso que a viola, recusada com saída 70 e `REFUSED`; `verifier` `null` em `plan`, em `reconcile` e na saída 2 antes da composição; nenhuma credencial, caminho local, URL de registro ou saída bruta no relatório |
+| `tests/unit/test_verifier_report.py` | §9.8 e §9.9: com a barreira aceitando, o decorador devolve o mesmo objeto de tupla, na mesma ordem, ou relança a mesma exceção que o `verify` do backend devolve ou levanta; cada `result` (`PASSED`, `FAILED`, `INDETERMINATE`, `ACCESS_DENIED`, `STOPPED`, `DEFECT`); `channel` `NOT_PROVIDED` com evidência `null` e só as conferências da chamada e dos gates; várias imagens e a mesma imagem em tentativas diferentes, com `sequence`; imagem não chamada sem registro; cada conferência C-1 a C-7 com o caso que a viola, na primeira, numa intermediária e na última chamada, recusada pela barreira antes de o caso de uso receber os gates: saída 70, `REFUSED`, `execution` `null`, a chamada recusada como `DEFECT` com `gates` `[]` e nenhuma escrita no arranjo; na última chamada, evidência ausente, trocada (de outra imagem, ou com uma entrada já conferida alterada) e incoerente; leitura do canal que levanta; plano não entregue ao decorador; as seis contraprovas do §11.5; canal ausente (§9.9, item 7): `promote` sobre a tabela padrão com um verificador sem `verification_evidence`, colocado nela pelo teste, termina no passo 8 com saída 2, `CONFIGURATION`, `verifier` `null` e nenhuma chamada de porta, e o mesmo verificador injetado por `backends=` dá `NOT_PROVIDED`; `verifier` `null` em `plan`, em `reconcile` e na saída 2 antes da composição; nenhuma credencial, caminho local, URL de registro ou saída bruta no relatório |
 | `tests/unit/composition_fakes.py` | utilitário: `stand_in(ports, *, configuration=…, preflight=…, checks=…, policies=…, config_sha256=…, verifier_evidence=None)` envolve o verificador com o `VerifierCallLog` e devolve um `compose` para `main(argv, compose=...)` e registra cada `Invocation`; constantes de configuração DEV, preflight `MATCH` e checks `PASSED`, `FAILED` e `NOT_CONCLUDED`; uma variante que levanta `ConfigurationError` ou `PreflightRefused`. A M2-02 o usa |
 
 ### 11.2 Fixtures de relatório (`tests/fixtures/cli/`)
@@ -991,7 +1002,7 @@ Bytes exatos, gerados uma vez e revisados, nunca regenerados por variável de am
 | `defect.json` | uma porta que levanta `TypeError` | 70 |
 | `promote-verifier-evidence.json` | várias imagens, uma `PASSED` e uma `FAILED`, com evidência `PROVIDED` | 1 |
 | `promote-verifier-indeterminate.json` | a segunda chamada levanta `Indeterminate`; a terceira imagem não é chamada | 3 |
-| `promote-verifier-refused.json` | evidência incoerente (C-6): `channel` `REFUSED` | 70 |
+| `promote-verifier-refused.json` | evidência incoerente (C-6) na segunda chamada, recusada pela barreira antes de o caso de uso receber os gates: `channel` `REFUSED`, `execution` `null`, nenhuma escrita | 70 |
 
 ### 11.3 M2-02 (Kiro): a demonstração DEV offline pela CLI
 
@@ -1009,6 +1020,21 @@ O Kiro acrescenta a [`aceite-demonstracao-dev.md`](aceite-demonstracao-dev.md) u
 ### 11.4 O que os testes não provam
 
 STS, S3 e ECR reais; IAM; a política real do bucket; o redirecionamento real; a exclusão de escritores (G1); os backends da CL-12, da CL-13 e da CL-14. Isso fica para KI-08, KI-10, M3-06 e M3-12.
+
+### 11.5 Contraprovas da seção `verifier`
+
+Obrigações do `tests/unit/test_verifier_report.py` (§11.1), com canal `PROVIDED` salvo indicação. "Recusada" quer dizer: pela barreira do §9.9, com saída 70, `channel` `REFUSED`, `execution` `null` e nenhuma escrita.
+
+| # | Caso | Esperado | Decidem |
+| --- | --- | --- | --- |
+| 1 | ferramenta ausente com pino conhecido: o backend levanta `Indeterminate` com causa `TOOL_ABSENT`, e `cosign` é `{"source": "NOT_DETERMINED", "pinned": "2.4.1", "executed": null}` | aceita: `result` `INDETERMINATE`, pino preservado, `executed` `null`; o caso de uso encerra com `PORT_ERROR`, saída 3, sem chamada posterior; nunca `REFUSED` | §9.8 (`cosign` e `trivy`, `cause`); C-6 (c) e (d) |
+| 2 | cobertura parcial: só `TRUST`; só `SCAN`; tupla vazia; `TRUST` ou `SCAN` repetido; três elementos; os resultados de duas imagens numa chamada e tupla vazia na seguinte | recusada na primeira chamada defeituosa, nunca `PASSED` nem `FAILED`; o mesmo com `NOT_PROVIDED` | §9.8 (derivação do `result`); C-7 e C-4 |
+| 3 | vetor misto: `TRUST` `PASSED` e `SCAN` `FAILED` | com `cosign` `RUNNING_TOOL` e `executed` igual a `pinned`: aceita, `result` `FAILED`; com `cosign` `NOT_DETERMINED`, ou lido e divergente: recusada | §9.8 (derivação do `result`); C-6 (a) e (d) |
+| 4 | base inteiramente `NOT_DETERMINED` | com `SCAN` `FAILED`, ou em `INDETERMINATE` com `DB_UNIDENTIFIED`: aceita, com `version`, `updated_at`, `downloaded_at` e `digest` `null`; com `SCAN` `PASSED`: recusada; `NOT_DETERMINED` com `version` preenchida: recusada | §9.8 (`vulnerability_db`); C-6 (b) e (e) |
+| 5 | ausência confirmada da imagem (CL-14 §2.4): `TRUST` e `SCAN` `FAILED`, com o detalhe de que nenhuma verificação rodou; ferramentas `NOT_DETERMINED` com pino conhecido e base `NOT_DETERMINED` | aceita, `result` `FAILED`; a unidade é recusada na fase de gates; nenhuma regra exige ferramenta executada. Dois `FAILED` com versões lidas e divergentes são recusados; a CL-14 §4.2, item 4, manda `Indeterminate` com `TOOL_VERSION_DIFFERS`, que é aceito. A precedência entre ausência e divergência é do backend | §9.8; C-7; C-6 (a), (b) e (d) |
+| 6 | ordem: `(SCAN, TRUST)` e `(TRUST, SCAN)` | as duas aceitas; o caso de uso recebe o mesmo objeto de tupla, e o relatório lista a ordem devolvida | §9.8 (`gates`); §9.9, itens 1 e 8; C-7 |
+
+Formas de ausência cobertas: o canal (§9.9, item 7, saída 2), a evidência de uma chamada (C-1), o plano entregue ao decorador (C-3), um gate (C-7, linha 2), a ferramenta (linha 1), a base (linha 4) e a imagem (linha 5).
 
 ## 12. Arquivos (lista exata)
 
