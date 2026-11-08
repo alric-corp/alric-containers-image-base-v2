@@ -311,8 +311,12 @@ class OrderTests(unittest.TestCase):
     """Criterion 1 and KI-30 P-3: MISMATCH or NO_GO stops the job before the promote."""
 
     def test_the_cli_steps_and_their_order(self):
+        # The SDK-install step references the CLI binary (it reads its shebang to prove the
+        # interpreter), so _cli_steps() lists it; it sits after the read-back and before the first
+        # step that invokes the CLI (GO/NO_GO 1).
         names = [step['name'] for step in _cli_steps()]
         self.assertEqual(names, ['Read back the CLI identity (CL-17 §3.2.8)',
+                                 'Install the pinned AWS SDK into the CLI venv',
                                  'GO/NO_GO 1 of 2 - reconcile --mode inspect',
                                  'GO/NO_GO 2 of 2 - plan with the op_id of the promote',
                                  'Promote to DEV', 'Closing read - reconcile --mode inspect'])
@@ -1403,6 +1407,61 @@ class OptionBWorkflowTests(unittest.TestCase):
         self.assertFalse(any('|| true' in line for line in code), 'no "|| true" may hide a failure')
         self.assertIn('the no-network namespace shows a route', self.PROVE)
         self.assertIn('setpriv did not drop privilege', self.PROVE)
+
+
+class AwsSdkDependencyTests(unittest.TestCase):
+    """Regression (Owner 2026-11-08): the promote CLI venv must carry the AWS SDK. The wheel is
+    installed --no-index --no-deps and the SDK lives only in the `aws` extra, so without a
+    dedicated install every CLI command that composes an AWS path (reconcile, plan, promote)
+    imports boto3 and fails (exit 70, "No module named 'boto3'") — GO/NO_GO 1 would hit it, the
+    same gap fixed in approve-dev at 44bcd0c. These checks fail against the promote-dev.yml of
+    44bcd0c and pass on the fix. Stdlib only; the pins are read from the pyproject `aws` extra."""
+
+    SDK_STEP = 'Install the pinned AWS SDK into the CLI venv'
+    WHEEL_STEP = 'Install the pinned CLI (KI-16, slice 2)'
+    FIRST_CLI_STEP = 'GO/NO_GO 1 of 2 - reconcile --mode inspect'
+
+    @staticmethod
+    def _aws_pins():
+        import tomllib
+        with open(ROOT / 'pyproject.toml', 'rb') as handle:
+            data = tomllib.load(handle)
+        return data['project']['optional-dependencies']['aws']
+
+    @staticmethod
+    def _index(step_name):
+        return next(i for i, item in enumerate(STEPS) if item['name'] == step_name)
+
+    def test_the_wheel_stays_no_index_no_deps(self):
+        self.assertIn('--no-index --no-deps', _step(self.WHEEL_STEP)['run'])
+
+    def test_the_sdk_is_installed_into_the_cli_venv_after_the_wheel_and_before_the_first_cli_call(self):
+        names = [item['name'] for item in STEPS]
+        self.assertIn(self.SDK_STEP, names)
+        self.assertLess(self._index(self.WHEEL_STEP), self._index(self.SDK_STEP))
+        self.assertLess(self._index(self.SDK_STEP), self._index(self.FIRST_CLI_STEP))
+        script = _step(self.SDK_STEP)['run']
+        self.assertIn('"$base/venv/bin/python" -m pip install', script)
+        for pin in self._aws_pins():
+            self.assertIn(f"'{pin}'", script)
+
+    def test_pip_check_and_import_version_run_in_the_cli_venv(self):
+        script = _step(self.SDK_STEP)['run']
+        self.assertIn('"$base/venv/bin/python" -m pip check', script)
+        self.assertIn('"$base/venv/bin/distroless-factory"', script)   # shebang read
+        self.assertIn('#!$base/venv/bin/python', script)
+        self.assertIn('env -i PATH=/usr/bin:/bin', script)
+        self.assertIn('"$base/venv/bin/python" -I', script)
+        self.assertIn('import boto3, botocore, urllib3', script)
+        self.assertIn('expected', script)
+
+    def test_the_sdk_step_names_what_it_does_not_cover_and_has_a_limit(self):
+        item = _step(self.SDK_STEP)
+        self.assertIsInstance(item.get('timeout-minutes'), int)
+        script = item['run']
+        self.assertIn('transitive deps', script)
+        self.assertIn('PyPI', script)
+        self.assertIn('not that', script)  # pip check is consistency, not integrity
 
 
 if __name__ == '__main__':
