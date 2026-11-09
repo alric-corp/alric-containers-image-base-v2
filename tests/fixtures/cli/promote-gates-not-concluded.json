@@ -309,6 +309,10 @@
   },
   "reconciliation": null,
   "record": "operation-report",
-  "schema_version": 1,
+  "schema_version": 2,
+  "verifier": {
+    "calls": [],
+    "channel": "NOT_PROVIDED"
+  },
   "window": "dev-2026102401"
 }
