@@ -1,12 +1,14 @@
-# Contrato CL-14 — `ArtifactVerifier` (incremento 1 de 3)
+# Contrato CL-14 — `ArtifactVerifier` (incrementos 1 e 2 de 3)
 
 | Informação | Valor |
 | --- | --- |
-| Estado | PROPOSTA do incremento 1, para revisão independente do Codex no SHA exato. Não é aceite. PASS do Codex não é aceite do owner. Os incrementos 2 e 3 estão **pendentes** (§8 e §9) |
-| Base | `8ed37a731d9bf4257699c621891573ee7b99d45c` |
-| Autoria | GitHub Copilot (Issue #25, pedido do Conductor com o texto aprovado pelo owner, decisão D-R1 de 2026-10-31) |
-| Revisão | Codex, no SHA exato desta entrega. O critério 5 vale para cada incremento |
-| Cobertura | Critério 2 e a parte do critério 4 indicada no §7. Os critérios 1, 3 e o restante do 4 não são cobertos aqui; o critério 5 é por incremento |
+| Estado | **Incremento 1:** aceito pelo owner em `67510989374e7caf75f2a68a739dfddb7d86314a` (#25, 6588771917). **Incremento 2:** PROPOSTA desta republicação, para revisão independente no SHA exato; PASS não é aceite do owner. **Incremento 3:** a DEC-23 foi decidida só para DEV, e o §9, escrito na J2, está **não revisado** (decisão D-4 do owner) |
+| Base | `011df7c0ba902780f02eb7bd29963443c00ccaf0` (develop de 2026-11-08). A versão anterior deste arquivo é o blob `e98b52fe77da76643e0823ee4c64d3f530fbf4f1` |
+| Autoria | **Incremento 1:** GitHub Copilot (decisão D-R1 de 2026-10-31). **§8, §9 e §9bis anteriores:** Kiro, na J2 (`9f26889`, `ec0666a`, `0f52397`, `19dd794` e `ec86798`), sem revisão de incremento. **Esta republicação:** Claude Code, sessão D, pelo pedido 6729796064 do #25 |
+| Revisão | Kiro Worker que não implementou: o Codex está indisponível, e o owner designou o substituto (decisão D-2). O critério 5 do #25 vale por incremento, no SHA exato |
+| Decisões que regem | **#25:** D-R1; P-1 = A (6610353493); P-2 = forma 1 (6613019891); L-20 em leitura estrita (6614952482 e 6620568022); D-1, D-4, D-5, D-8 e D-9 (6729727988). **#10:** DEC-35 e DEC-23 (6703600644); opção B do E5/E1 (6706700756). **Mensagem do owner à sessão D, de 2026-11-08:** D-2 e D-3 |
+| Cobertura | **Critério 2:** conteúdo (incremento 1 e §4). **Critério 1 e restante do critério 4:** este incremento, em DEV. **Critério 3:** incremento 3. A forma do critério 2 no relatório **depende da CL-09 aceita** (§4.3) |
+| Referências a código | `arquivo:linha` no commit `011df7c0`, com `src/distroless_factory/` omitido. Os workflows e `pipeline/` aparecem pelo caminho completo. Onde o código diverge deste texto, o §12 diz qual vence e por qual decisão |
 | Fora do Git | Nenhuma decisão do owner foi inventada. Onde a decisão falta, o texto diz **PENDENTE** |
 
 ## Resumo normativo
@@ -14,27 +16,50 @@
 1. Cada imagem é verificada **por digest exato do índice** do candidato (`ImageCandidate.digest`). Nenhuma verificação resolve tag (§2).
 2. `verify` devolve exatamente um `GateResult` por gate (`TRUST`, `SCAN`) e por imagem. Verificação que não conclui nunca é `PASSED` (§2.3).
 3. Imagem ausente confirmada é `FAILED` com detalhe de ausência, nos dois gates, sem afirmar que houve verificação (§2.4, CL-05 §6 G5).
-4. A quarentena (CL-08 §7) impede a **promoção** do digest, por obra do plano e do lock, e o verificador não a atenua. Que ele devolva `FAILED` por quarentena é consequência da opção B, não regra comum. A consulta pelo verificador é **PENDENTE** de decisão; as invariantes valem nas duas opções (§3).
-5. Toda verificação registra no relatório as versões do cosign e do Trivy e a identificação da base de vulnerabilidades. Sem esse registro, o gate `SCAN` não pode ser `PASSED` (§4).
-6. Nenhum segredo aparece em argumento, log, arquivo ou relatório no acesso ao registro e no scan. A entrega por modo é regra deste incremento só no que protege o segredo; a identidade e os tokens por modo ficam no incremento 2 (§5).
+4. A quarentena (CL-08 §7) impede a **promoção** do digest, por obra do plano e do lock. Pela P-1 = A, o verificador **não consulta** a quarentena (§3.4).
+5. Toda verificação registra as versões do cosign e do Trivy e a identificação da base de vulnerabilidades: versão **e** `UpdatedAt` (decisão D-5). Sem a versão do Trivy no pino e a base identificada, `SCAN` não é `PASSED`. Sem a versão do cosign no pino, `TRUST` não é `PASSED` (§4). A forma do registro no relatório **depende da CL-09 aceita** (§4.3).
+6. Nenhum segredo aparece em argumento, log, arquivo, relatório ou exceção. A L-20, na leitura estrita, é regra do `ArtifactVerifier` (decisão D-8), com as seis evidências do §5.3.
+7. `TRUST` só é `PASSED` para a identidade de assinatura aceita: o workflow `sign-dev.yml` na ref `refs/heads/develop`, com o emissor OIDC do GitHub, sem regex nem coringa (§8.2). Exige também as attestations SPDX e provenance no mesmo digest (§8.3).
+8. **Classificação do `TRUST`:** não verificado é `FAILED`; não concluído é `Indeterminate` (§8.4).
+9. **Em DEV, o confinamento é a opção B** (decisão D-1): pré-busca por digest e ferramentas sem rede e sem credencial. Uma execução que receba segredo é recusada. HOM e recovery decidem quando chegarem (§9bis).
+10. Os modos de token não implementados ficam no contrato, marcados como tal (decisão D-9, §8.5).
 
 ## 1. Escopo e limites
 
-### 1.1 Dentro (incremento 1)
+### 1.1 Dentro (incrementos 1 e 2)
 
-- Verificação por digest exato; relação com os gates `TRUST` e `SCAN` do modelo.
-- Consulta à quarentena e destino do que a CL-08 §15 deixou à CL-14.
-- Registro de versões de cosign, Trivy e da base de vulnerabilidades no relatório.
-- Regra de nenhum segredo em argumento, log ou arquivo no acesso ao registro e no scan (M3-11, parte).
+- **Incremento 1, aceito:**
+  - verificação por digest exato e relação com os gates `TRUST` e `SCAN` do modelo;
+  - destino do que a CL-08 §15 deixou à CL-14, agora com a P-1 = A (§3.4);
+  - conteúdo do registro de versões de cosign, Trivy e da base de vulnerabilidades (§4);
+  - nenhum segredo no acesso ao registry e no scan.
+- **Incremento 2, esta republicação:**
+  - identidade de assinatura aceita (§8.2);
+  - attestations SPDX e provenance (§8.3);
+  - classificação do `TRUST` (§8.4);
+  - tokens por modo da verificação (§8.5);
+  - o §5 refeito na leitura estrita da L-20, com as seis evidências (§5.3);
+  - confinamento E5/E1 em DEV (§9bis);
+  - o `UpdatedAt` obrigatório (§4.2);
+  - as divergências entre este texto e o código do develop (§12);
+  - os fatos de serviço citados e suas fontes (§13).
 
 ### 1.2 Fora (não decidido nem antecipado aqui)
 
-- **Identidade de assinatura aceita** (emissor e workflow), verificação de attestations SPDX e provenance e tokens por modo dessa verificação: incremento 2, governado pela DEC-35 e pelo insumo da CL-15 (#23).
-- **Classificação** de "sem correção", "anunciada não instalável" e "exceção vigente" e o tratamento do scan conforme a política: incremento 3, governado pela KI-12 (#13) e pela DEC-23.
+- **Dependente da CL-09 aceita** (republicação no #17), sem texto provisório aqui:
+  - a forma do registro de versões no relatório (chave, esquema, vínculo por chamada, onde aparece o `Indeterminate`);
+  - o canal de evidência do backend e o `NOT_PROVIDED`;
+  - a barreira preventiva e a definição de "efeito" durante o `verify`;
+  - a redação final de cardinalidade e ordem.
+
+  As lacunas estão nomeadas no §4.3 e no §9bis.
+- **Classificação** de "sem correção", "anunciada não instalável" e "exceção vigente" e o tratamento do scan conforme a política: incremento 3, governado pela KI-12 (#13) e pela DEC-23. O §9, escrito na J2, fica não revisado até lá (decisão D-4).
+- **Mecanismo de confinamento, identidade aceita e tokens em HOM e recovery:** decidem quando chegarem (decisão D-1). Aqui só ficam os requisitos que qualquer alternativa terá de cumprir (§9bis.4).
+- **O workflow que assina.** O `sign-dev.yml` é descrito como fato (decisão D-3). A L-20 não se aplica a ele (decisão D-8). O que dependeria da CL-15 (#23) está marcado no §8.1.
 - Política de exceções e VEX; `--ignore-unfixed`; regras de liberação; adoção da política da V1 como política provisória da V2. Nenhuma foi decidida e nenhuma é pressuposta.
-- Scanner do executor (opção C); a MAP-01 permanece com o owner.
-- Implementação do adapter (KI-20, depois do contrato), empacotamento da CLI (M4-11) e operações AWS.
-- Mudança de `ports.py`, `model.py`, política ou código: este documento não altera nenhum.
+- Scanner do executor (opção C do scanner); a MAP-01 permanece com o owner.
+- Mudança de código, `ports.py`, `model.py`, workflow ou política: este documento não altera nenhum. Onde o código diverge, a convergência é da parte 2 da KI-20 (#64), conforme o §12.
+- O texto da CL-09 que dá o verificador como ausente: pedido próprio da CL-09 (decisão D-7; §12).
 
 ### 1.3 Contratos herdados, não alterados
 
@@ -101,14 +126,21 @@ A quarentena é um conjunto global de digests de índice (`sha256:` mais 64 hex 
 3. A quarentena é conferida no digest do índice. Esta proposta **não** estende a quarentena a manifestos de plataforma ou a referrers: manter o que a CL-08 §15 definiu.
 4. Uma consulta que não conclui é `Indeterminate`, não "sem quarentena".
 
-### 3.4 Opções para a consulta (PENDENTE de decisão do owner)
+### 3.4 Consulta à quarentena: decidida (P-1 = A)
 
-| Opção | Descrição | Efeito |
+| Opção | Descrição | Estado |
 | --- | --- | --- |
-| A (proposta do autor) | O verificador **não consulta** a quarentena. O plano e o lock, que já a avaliam, são a única barreira | Uma fonte, sem divergência; `verify` não depende de `PolicyProvider` |
-| B | O verificador consulta a quarentena e devolve `FAILED` com detalhe de quarentena nos dois gates (o `FAILED` por quarentena só existe nesta opção) | Falha mais cedo e mais legível no relatório; exige que a composição entregue o conjunto ao backend e que o instantâneo seja o mesmo do plano |
+| A | O verificador **não consulta** a quarentena. O plano e o lock, que já a avaliam, são a única barreira | **Decidida** pelo owner em 2026-11-03 (#25, 6610353493) |
+| B | O verificador consultaria a quarentena e devolveria `FAILED` com detalhe de quarentena nos dois gates | Não escolhida |
 
-A proposta A é do autor e **não é decisão**. Enquanto o owner não registrar a escolha, o contrato fica nas invariantes do §3.3 e a implementação não pode escolher sozinha. Em qualquer caso, os testes de aceitação da quarentena (§6, itens Q) exigem que um digest em quarentena não seja promovido, sem exigir `FAILED` do verificador.
+Regras que decorrem da A:
+
+1. **O verificador não recebe `PolicyProvider` nem conjunto de quarentena.**
+   - Código: o construtor não tem esse parâmetro (`adapters/verifier.py:658-662`), e a docstring declara a P-1 = A (`adapters/verifier.py:33-34`). A composição não o entrega (`composition.py:584-590`).
+   - Um digest em quarentena com `TRUST` e `SCAN` confirmados recebe `PASSED`. A unidade é recusada pelo plano e pelo lock (§3.3, item 1).
+2. **A Q-1 do §6 vale só na semântica A.**
+3. **A Q-3 (falha da consulta à quarentena) não se aplica:** não há consulta. Uma falha de leitura da quarentena no plano é da CL-08, não deste contrato.
+4. **O alvo em quarentena na recuperação** é recusado pelo `PlanRecovery`. É uma obrigação da KI-29 e do contrato de recovery (#44), não do verificador.
 
 ## 4. Registro das versões no relatório (critério 2)
 
@@ -120,49 +152,116 @@ Cada verificação registra, no relatório do verificador, para cada ferramenta 
 | --- | --- |
 | `cosign.version` | Versão exata do cosign executado |
 | `trivy.version` | Versão exata do Trivy executado |
-| `vulnerability_db.version` | Versão (e, se a ferramenta a oferece, a data de atualização `UpdatedAt` e a data do download) da base de vulnerabilidades efetivamente consultada |
+| `vulnerability_db.version` | Versão da base de vulnerabilidades efetivamente consultada |
+| `vulnerability_db.updated_at` | `UpdatedAt` da mesma base, **obrigatório** para `SCAN` `PASSED` (decisão D-5) |
+| `vulnerability_db.downloaded_at` | `DownloadedAt`, quando a ferramenta o oferece; nunca inventado |
 | `tools.source` | Como a versão foi obtida: lida da própria ferramenta em execução, nunca de configuração ou de texto fixo |
+
+Os nomes da tabela descrevem o conteúdo. A chave e o esquema no relatório são da CL-09 (§4.3).
 
 ### 4.2 Condições
 
-1. As versões são lidas **da ferramenta em execução** (por exemplo, a saída de versão da ferramenta e a metadata da base), no mesmo processo e antes do resultado do gate. Uma versão copiada de configuração, de variável ou de constante não conta.
-2. O registro acompanha **todo** resultado, inclusive `FAILED`. Em `Indeterminate`, o que já foi lido pode ser relatado; o que não foi lido consta como não determinado, nunca vazio nem preenchido por suposição.
-3. Se a base de vulnerabilidades não tem versão identificável, o gate `SCAN` não pode ser `PASSED` (§2.3). Esta regra não define frescor máximo da base: política de frescor é PENDENTE do incremento 3 e da DEC-23.
-4. As versões de cosign e Trivy devem ser **pinadas** pelo adapter; a versão pinada e a executada são ambas registradas, e diferença entre elas é `Indeterminate`. O mecanismo de pinagem (como e onde) fica para a implementação (KI-20) e para a M4-11; o contrato só exige o registro e a comparação.
-5. O registro das versões não contém segredo, caminho do sistema do operador nem identificador privado (§5).
+1. **As versões são lidas da ferramenta em execução,** antes do resultado do gate. Uma versão copiada de configuração, de variável ou de constante não conta.
+   - Código: `cosign version --json`, campo `gitVersion` (`adapters/verifier.py:867-874`); `trivy version --format json --cache-dir <diretório da base>`, campos `Version` e `VulnerabilityDB.Version`, `UpdatedAt` e `DownloadedAt` (`adapters/verifier.py:876-895`).
+   - **Sob a pré-busca da opção B (§9bis),** a leitura que vale é a da ferramenta sobre o diretório da base que o verificador usa. Nunca vale o registro que o workflow imprime ao baixar a base (`.github/workflows/promote-dev.yml:746-748` e `:771`): esse registro é evidência do workflow, não do verificador.
+2. **O registro acompanha todo resultado,** inclusive `FAILED`. Em `Indeterminate`, o que já foi lido pode ser relatado; o que não foi lido consta como não determinado, nunca vazio nem preenchido por suposição.
+   - Código: um `VerifierRecord` por chamada, também quando ela falha ou levanta (`adapters/verifier.py:29-31`, `:711-724` e `:543-558`).
+3. **A base só está identificada com versão e `UpdatedAt` lidos** (decisão D-5). Sem isso, o `SCAN` nunca é `PASSED`, e a chamada é `Indeterminate` (§2.3).
+   - Código: `DatabaseVersion.identified` exige as duas leituras (`adapters/verifier.py:519-520`), e `_require_tools` recusa antes de qualquer gate (`adapters/verifier.py:756-757`).
+   - Esta regra não define o frescor máximo da base, que é do incremento 3 e da DEC-23.
+4. **Pinos e comparação.** As versões de cosign e Trivy são pinadas; a pinada e a executada são ambas registradas, e a diferença entre elas é `Indeterminate`.
+   - Código: `adapters/verifier.py:750-755`.
+   - **Fonte única do pino:** o pino que o verificador compara é o mesmo que o workflow confere contra o binário instalado, por SHA-256, antes da execução (`.github/workflows/promote-dev.yml:705-708`, `:723-739`).
+   - **Divergência:** o código tem hoje dois literais independentes (`composition.py:65-66` e `.github/workflows/promote-dev.yml:705-706`). Vence este texto (§12, X-4).
+   - **Até a convergência,** dois literais diferentes falham fechado, porque a versão executada não confere com o pino do verificador (`adapters/verifier.py:754-755`).
+   - **Não cobre:** um binário trocado depois da conferência do workflow e antes da execução. A releitura do Trivy depois do scan só detecta mudança entre as duas leituras (`adapters/verifier.py:63-66` e `:784-790`).
+5. **A versão do cosign é obrigatória sempre que `TRUST` é `PASSED`,** inclusive com `SCAN` `FAILED`.
+   - Código: as duas ferramentas precisam estar lidas e no pino antes de qualquer gate concluir (`adapters/verifier.py:743` e `:750-755`). Logo, um `TRUST` `PASSED` implica cosign lido e no pino.
+   - Na ausência confirmada e no digest divergente, os dois gates são `FAILED` sem exigir versão (`adapters/verifier.py:734-742`, §2.4).
+6. **O registro das versões não contém segredo, caminho do sistema do operador nem identificador privado** (§5; `adapters/verifier.py:690-692`).
 
-### 4.3 Onde o registro entra no relatório (PENDENTE)
+### 4.3 Onde o registro entra no relatório: P-2 = forma 1; forma PENDENTE da CL-09
 
-A porta `ArtifactVerifier.verify` devolve só `GateResult`, que não carrega as versões, e o relatório JSON da CL-09 §9 é fechado. Duas formas são possíveis:
+O owner escolheu a **forma 1** em 2026-11-03 (#25, 6613019891): uma seção `verifier` no relatório, pela emenda da CL-09 §9. A forma 2 (texto no `detail` do `GateResult`) não foi escolhida.
 
-| Forma | Descrição | Custo |
-| --- | --- | --- |
-| 1 (proposta do autor) | Seção própria do relatório, `verifier`, com `tools` e `vulnerability_db` por imagem, alimentada por um canal do backend (por exemplo, um registro que o backend expõe e a composição lê). Exige **emenda da CL-09 §9**, com revisão própria | Mudança de contrato do relatório, nenhuma da porta |
-| 2 | Texto no `detail` do `GateResult` | Sem mudança de porta nem de relatório, mas só alcança `FAILED` mais o que o chamador propaga e mistura dado e mensagem. **Não recomendada**: o `GateResult.detail` é um campo comum, vazio por padrão, que só é obrigatório em `FAILED`; o chamador leva ao motivo da recusa apenas o `detail` de gates `FAILED` (`usecases.py:548`), e a CL-09 §9 não serializa o `GateResult` como registro próprio. Por isso o `detail` de um `PASSED` não chega ao relatório |
+A chave, o esquema, o vínculo de cada registro com uma chamada, uma imagem e um ambiente, o lugar do `Indeterminate`, o canal de evidência e o `NOT_PROVIDED` **dependem da CL-09 aceita**. A republicação da CL-09 está no #17, em revisão em `879b339`. Este contrato não traz texto provisório para eles.
 
-A escolha e a emenda da CL-09 são **PENDENTES**. Este contrato não altera a CL-09, a porta nem o modelo. Até a decisão, o critério 2 fica coberto no que o contrato exige (§4.1 e §4.2), não na forma de entrega.
+Lacunas nomeadas até lá:
 
-## 5. Nenhum segredo em argumento, log ou arquivo (critério 4, parte)
+1. **O conteúdo existe, mas ninguém o lê.** O adaptador guarda o conteúdo do §4.1 em `records()` (`adapters/verifier.py:690-692`). A composição monta o backend sem expor esse conteúdo (`composition.py:584-591`), e a CLI não o lê. Logo, hoje nenhuma versão chega ao relatório.
+2. **A projeção do `VerifierRecord`** na forma da CL-09 ainda não existe.
+3. **Sem canal, o `promote` real termina sem gates.** Com a CL-09 em `879b339` aceita, um backend real sem canal deixa o `promote` em saída 2 (D2 dela) até a projeção existir.
+4. **A barreira da CL-09 não aplica a D-5.** A C-6 (b) da CL-09 em `879b339` exige versão da base não nula com `SCAN` `PASSED`, mas não `updated_at` não nulo. A regra D-5 vale pelo verificador (§4.2, item 3); a conferência correspondente na barreira depende da CL-09 aceita.
 
-Cobertura deste incremento: o **acesso ao registry e o scan**. A verificação de assinatura e de attestations, e os tokens que ela exige por modo, são do incremento 2.
+## 5. Nenhum segredo em argumento, log ou arquivo (critério 4) e a L-20
 
-### 5.1 Regras
+### 5.1 Alcance
 
-1. **Argumento.** Nenhum segredo (token do registry, token do GitHub, credencial AWS, senha) é passado na linha de comando de qualquer processo (inclusive `cosign`, `trivy` e `docker`/`oras` equivalentes). Linha de comando é visível a outros processos e vai para logs.
-2. **Entrada.** Quando uma ferramenta exige um segredo, a entrega é por canal que não vira argumento nem arquivo: entrada padrão ou variável de ambiente do processo filho, com o escopo mínimo. A escolha entre elas por ferramenta e por modo é PENDENTE da implementação e da M3-11; o contrato só proíbe argumento e arquivo.
-3. **Arquivo.** Nenhum segredo é gravado em disco: nem arquivo de configuração de registry (por exemplo, `config.json` de credenciais do cliente de registry), nem arquivo temporário, nem cache. Se uma ferramenta grava credencial por padrão, o adapter deve neutralizar isso (diretório de configuração isolado, vazio e descartado) ou a ferramenta não é aceita.
-4. **Log e relatório.** Nenhum segredo, nem derivado reversível, aparece em log, em mensagem de exceção, em `detail` de `GateResult`, em saída de ferramenta reproduzida ou no relatório. A saída das ferramentas só é reproduzida depois de filtrada, e o que não puder ser filtrado com segurança não é reproduzido.
-5. **Armazenamento.** O verificador não guarda segredo entre chamadas. O segredo existe só durante a chamada e é descartado depois, inclusive em falha.
-6. **Privilégio.** O verificador usa a identidade que a composição já validou (CL-09 §5). Ele não amplia permissão por conta própria. Se precisar de permissão ECR além das quatro operações ECR da CL-09 §6.1, a extensão pede decisão específica: a CL-09 §6.1 diz que "o que o verificador real precisar entra pela CL-14" e isso é **PENDENTE**, sem concessão antecipada.
-7. **Token do registry.** A CL-13 §1.3 e a CL-10 deixam o `GetAuthorizationToken` fora das quatro operações do registry. Se o scan de imagem exigir esse token (leitura de camadas), ele é segredo sob as regras 1 a 5 e entra na lista de permissões **só** por decisão específica (PENDENTE).
+A L-20, na leitura estrita, é regra do `ArtifactVerifier` (decisão D-8). Ela vale para:
+- o adaptador (`adapters/verifier.py`);
+- o transporte de processos (`drivers/verifier_tools.py`);
+- o `TrustCheck` (`adapters/trust_policy.py`);
+- a montagem do verificador na composição (`composition.py:560-651`).
 
-### 5.2 Prova exigida
+Ela não vale para o workflow de assinatura, que o §8.5 descreve como fato. Também não vale para a pré-busca do workflow, que corre fora do processo do verificador: o vínculo por digest dela é regra do §9bis, mas o trato da credencial dela não é coberto por este contrato (§8.5).
 
-A prova de que a regra vale é a da M3-11: uma verificação real, sem segredo em argumento, log ou arquivo. Ela exige AWS e operação real, ficam **fora** deste incremento e deste contrato (nada é executado aqui). O contrato fixa o que a prova deverá mostrar (§6, itens S).
+O incremento 1 cobria o acesso ao registry e o scan. Este incremento estende as mesmas regras ao caminho de assinatura e attestations (`cosign verify` e `cosign verify-attestation`).
+
+### 5.2 Regras
+
+1. **Argumento.** Nenhum segredo (token do registry, token do GitHub, credencial AWS, senha) é passado na linha de comando de qualquer processo.
+   - Código: os argumentos e os segredos são campos separados de `ToolCall` (`adapters/verifier.py:235-254`), e a linha de comando é só o prefixo pinado mais os argumentos (`drivers/verifier_tools.py:330`).
+   - O `TrustCheck` monta `ToolCall` sem segredo (`adapters/trust_policy.py:217-219`).
+2. **Entrada.** O único canal de segredo que o código conhece é o ambiente do processo filho, com exatamente as três variáveis da sessão AWS temporária, ou nenhuma. A entrada padrão é `DEVNULL`.
+   - Código: `adapters/verifier.py:110-112`, `:162-190` e `:937-956`; `drivers/verifier_tools.py:328-329` e `:338`.
+   - Em DEV, sob a opção B, nenhum processo do verificador recebe segredo (§9bis), e uma execução que receba segredo é recusada (decisão D-1, regra 3).
+3. **Arquivo, na leitura estrita da L-20.**
+   - O diretório isolado `HOME`/`DOCKER_CONFIG` só afasta a configuração do host e nunca recebe segredo.
+   - Nenhum segredo é gravado em disco, nem temporariamente: configuração, arquivo temporário ou cache.
+   - Não se usa `docker login`, `trivy registry login` ou `cosign login` que persista credencial. Um auxiliar de credencial só serve com o cache em disco desligado.
+   - Mecanismo do diretório isolado: selo e comparação de estado antes e depois (`drivers/verifier_tools.py:37-57` e `:322-347`). O que ele não cobre está declarado em `drivers/verifier_tools.py:71-81`: escrita fora do diretório isolado.
+   - **Por isso a E1 com segredo nunca é declarada** (`drivers/verifier_tools.py:287-301`), e uma execução com segredo é recusada antes de começar (`adapters/verifier.py:579-584` e `:825-828`; `drivers/verifier_tools.py:313-319`).
+4. **`TRIVY_PASSWORD` e `TRIVY_REGISTRY_TOKEN`** (e `TRIVY_USERNAME`) nunca autenticam no ECR. Qualquer nome fora das três variáveis da sessão AWS é recusado (`adapters/verifier.py:36-41` e `:185-187`).
+5. **Log, relatório e exceção.** Nenhum segredo, nem derivado reversível, aparece em log, mensagem de exceção, `detail` de `GateResult`, saída de ferramenta reproduzida ou relatório.
+   - Código: o adaptador só reproduz texto próprio (`adapters/verifier.py:45-55`, `:602-604` e `:621-649`), e o `detail` de um gate não aceito é fixo (`adapters/verifier.py:120-123`).
+   - O `TrustCheck` devolve só motivos próprios e não reproduz a saída do cosign (`adapters/trust_policy.py:217-233`).
+6. **Armazenamento.** O verificador não guarda segredo entre chamadas. O segredo existe só durante a chamada e é descartado depois, inclusive em falha.
+   - Código: `adapters/verifier.py:717-718` e `drivers/verifier_tools.py:345`.
+   - **Não cobre** o segredo na memória do processo e no ambiente do filho durante a chamada, que é o limite que a decisão do owner declara.
+7. **Privilégio.** O verificador usa a identidade que a composição já validou (CL-09 §5) e não amplia permissão.
+   - Em DEV, sob a opção B, o processo do verificador não fala com o registry e não recebe credencial. Logo, a P-3 (permissão ECR adicional e token do registry no scan) e a P-4 (canal por ferramenta) **não se aplicam ao verificador**.
+   - A pré-busca, que é do workflow e fica fora do verificador, lê com a sessão da role (§9bis.1).
+   - Em HOM e recovery, a P-3 e a P-4 ficam **PENDENTES** (decisão D-1).
+8. **As flags não provam nada sozinhas.** `--skip-db-update`, `--offline-scan`, `--cache-backend memory` e afins (`adapters/verifier.py:972-975`) são controles. A prova de rede e de disco é a do §5.3.
+
+### 5.3 As seis evidências da L-20
+
+Cada evidência é um requisito separado, com verificação e contraprova próprias no §6 (linhas E-1 a E-6). Uma garantia que não se comprova impede declarar conformidade: o resultado é `Indeterminate`.
+
+| Id | Evidência (L-20) | Mecanismo no código de `011df7c0` | O que não cobre |
+| --- | --- | --- | --- |
+| E-1 | Ausência de segredo persistido | Sob a opção B, nenhum processo recebe segredo, e `secret_never_written` é verdadeiro porque não havia segredo (`drivers/verifier_tools.py:351-357`). Uma execução com segredo é recusada antes de começar (§5.2, regra 3). O diretório isolado é selado e comparado (`drivers/verifier_tools.py:322-347`) | Escrita fora do diretório isolado por uma execução, que hoje só existiria com segredo, e essa é recusada. Memória do processo pai |
+| E-2 | Isolamento do ambiente do processo filho | Ambiente montado do zero, `cwd` isolado, entrada padrão `DEVNULL` (`drivers/verifier_tools.py:328-339`). Dentro do namespace, o ambiente é reconstruído com `env -i` depois do `sudo` (`drivers/verifier_tools.py:159-172`) | Leitura de arquivos legíveis do host pelo processo |
+| E-3 | Sem herança indevida de variáveis | Os pares são lidos uma vez e conferidos de novo pela regra do construtor (`adapters/verifier.py:217-232`; `drivers/verifier_tools.py:311`). Nomes reservados (`adapters/verifier.py:113-114`). Subclasse recusada (`adapters/verifier.py:226-227` e `:253-254`; `drivers/verifier_tools.py:304-305`) | Procedência e autorização de uma credencial real |
+| E-4 | Proteção de logs, erros e exceções | §5.2, regra 5 | Transporte injetado malicioso; armazenamento fora da chamada |
+| E-5 | Sem contato não autorizado com registries externos | Sob a opção B, um namespace de rede sem rota e só com `lo` (`drivers/verifier_tools.py:124-145`), provado por preflight (`drivers/verifier_tools.py:187-233`). A E5 é declarada antes (`drivers/verifier_tools.py:287-301`) e conferida na conclusão (`adapters/verifier.py:850-852`) | Ver §9bis.3. **Divergência X-3:** o driver declara a E5 com o confinamento presente mesmo sem preflight provado. Vence este texto: a E5 só é declarada com o confinamento provado antes da execução |
+| E-6 | Falha segura | Toda garantia não comprovada termina em `Indeterminate`, com o motivo (`adapters/verifier.py:817-858`) | **Divergência X-1 e X-2:** o caminho do `TRUST` classifica falha de ferramenta como `FAILED` e não confere as provas na conclusão. Vence este texto (§8.4) |
+
+### 5.4 Prova exigida
+
+A prova de que as regras valem numa execução real é a da M3-11: uma verificação hospedada, em janela própria (critério 4 da #35). Nada é executado aqui.
+
+A execução da J2 (promote-dev 42502944210) foi a primeira prova real da opção B em DEV. Ela teve:
+- uma unidade;
+- nenhum caminho `FAILED`;
+- nenhuma execução com segredo;
+- nenhum registro das versões no relatório (§4.3, lacuna 1).
+
+Ela não substitui a M3-11.
 
 ## 6. Verificações e contraprovas exigidas da implementação
 
-A implementação (KI-20) deve provar, offline e com ferramentas e transporte simulados, o que segue. Este contrato não implementa nenhuma delas.
+A implementação (KI-20) deve provar, offline e com ferramentas e transporte simulados, o que segue. Este contrato não implementa nenhuma delas. **Cada linha é um teste próprio.** Versões, base e `UpdatedAt`, cada evidência da L-20, tokens por modo, classificação do `TRUST`, identidade e attestations não se fundem num teste só.
 
 | Id | Verificação | Contraprova (deve falhar) |
 | --- | --- | --- |
@@ -172,52 +271,178 @@ A implementação (KI-20) deve provar, offline e com ferramentas e transporte si
 | D-4 | Imagem ausente confirmada: `FAILED` nos dois gates, detalhe de ausência e de que nada foi verificado | `PASSED`; detalhe que afirma scan executado |
 | D-5 | 401 e 403: `AccessDenied`; throttling, 5xx, resposta perdida, saída ilegível: `Indeterminate` | Esses casos como `FAILED` ou `PASSED` |
 | D-6 | Ferramenta que não termina ou sai com erro desconhecido: `Indeterminate` | `PASSED` por tempo esgotado |
-| Q-1 | Digest em quarentena não é promovido: a unidade é recusada pelo plano e pelo lock em qualquer opção, com o verificador devolvendo `PASSED` (opção A, TRUST e SCAN confirmados) ou `FAILED` por quarentena (opção B). Com todas as unidades em quarentena, o plano bloqueia sem chamar o verificador | Digest em quarentena promovido, ou bloqueio relaxado pelo verificador |
+| Q-1 | P-1 = A. Um digest em quarentena com `TRUST` e `SCAN` confirmados recebe `PASSED` do verificador, e a unidade é recusada pelo plano e pelo lock. Com todas as unidades em quarentena, o plano bloqueia sem chamar o verificador | Digest em quarentena promovido; verificador que recebe ou consulta a quarentena |
 | Q-2 | Digest de manifesto de plataforma ou referrer em quarentena não bloqueia | Bloqueio por digest que não é de índice |
-| Q-3 | Falha ao consultar a quarentena (se a consulta existir) é `Indeterminate` | "Sem quarentena" por falha de leitura |
-| V-1 | Versões de cosign, Trivy e da base presentes no relatório, lidas da ferramenta | Valor fixo ou vindo de configuração |
+| Q-3 | Não se aplica: pela P-1 = A, o verificador não consulta a quarentena (§3.4) | — |
+| V-1 | Versões de cosign, Trivy e da base registradas, lidas da ferramenta em execução. A forma no relatório depende da CL-09 aceita | Valor fixo, vindo de configuração ou do log do workflow |
 | V-2 | Versão executada diferente da pinada: `Indeterminate` | `PASSED` com ferramenta fora do pino |
-| V-3 | Base sem versão identificável: `SCAN` nunca `PASSED` | `PASSED` com base sem identificação |
+| V-3 | Base sem versão **ou sem `UpdatedAt`**: `SCAN` nunca `PASSED`; a chamada é `Indeterminate` (decisão D-5) | `PASSED` com base sem versão ou sem `UpdatedAt` |
 | V-4 | Registro presente também em `FAILED` | Registro só em `PASSED` |
-| S-1 | Nenhum processo recebe segredo em argumento | Segredo em `argv` |
-| S-2 | Nenhum arquivo contém segredo (inclusive configuração do cliente de registry e temporários) | Credencial gravada em disco |
-| S-3 | Nenhum log, exceção, `detail` ou relatório contém segredo, nem com ferramenta que o imprime | Segredo refletido em saída |
+| V-5 | `TRUST` `PASSED` só com cosign lido e no pino, inclusive com `SCAN` `FAILED` | `TRUST` `PASSED` com cosign não lido ou fora do pino |
+| V-6 | O pino comparado pelo verificador é o mesmo que o workflow confere contra o binário por SHA-256 | Dois literais de pino que podem divergir sem teste que os ligue |
+| S-1 | Nenhum processo recebe segredo em argumento, inclusive cosign no `TRUST` | Segredo em `argv` |
+| S-2 | Nenhum arquivo contém segredo (inclusive configuração do cliente de registry, temporários e cache) | Credencial gravada em disco |
+| S-3 | Nenhum log, exceção, `detail` ou relatório contém segredo, nem com ferramenta que o imprime, inclusive no caminho de assinatura e attestations | Segredo refletido em saída |
 | S-4 | Nenhum segredo sobrevive à chamada, nem em falha | Segredo mantido em estado do verificador |
+| E-1 | L-20, ausência de segredo persistido: uma execução com segredo não começa; sem segredo, `secret_never_written` só é verdadeiro porque não havia segredo | Execução com segredo iniciada; `secret_never_written` verdadeiro com segredo |
+| E-2 | L-20, ambiente do filho: só `PATH`, `HOME` e `DOCKER_CONFIG` isolados, `AWS_EC2_METADATA_DISABLED` e os segredos da chamada, também dentro do namespace | Variável do processo pai no filho; ambiente perdido ou ampliado pelo `sudo` |
+| E-3 | L-20, herança: nomes fora das três variáveis da sessão AWS recusados, inclusive `TRIVY_PASSWORD` e `TRIVY_REGISTRY_TOKEN`; subclasse recusada | Nome proibido ou reservado aceito |
+| E-4 | L-20, logs, erros e exceções sem segredo nem derivado, inclusive a saída do cosign no `TRUST` | Texto de ferramenta ou de código injetado reproduzido |
+| E-5 | L-20, rede: nenhuma execução começa sem a E5 declarada, e a E5 só é declarada com o confinamento provado antes da execução; a conclusão sem E5 é `Indeterminate` | E5 declarada com preflight falho; execução concluída sem E5 aceita |
+| E-6 | L-20, falha segura: toda garantia não comprovada é `Indeterminate`, com o motivo, nos dois gates | Garantia não comprovada como `PASSED` ou como `FAILED` |
+| I-1 | `TRUST` exige a identidade aceita exata e o emissor `https://token.actions.githubusercontent.com` | Identidade de outro workflow, de outra ref (tag), de outro repositório ou de outro emissor aceita; uso de regex ou coringa |
+| I-2 | A identidade aceita é uma lista fechada, de um item, sem valor vindo da entrada da invocação | Identidade lida de argumento, variável ou configuração não revisada |
+| I-3 | Assinatura verificada no digest exato do índice | Assinatura de outro digest ou por tag aceita |
+| A-1 | SPDX do índice verificado no digest do índice | `TRUST` `PASSED` sem SPDX do índice |
+| A-2 | SPDX de **cada** manifesto por arquitetura, no digest do manifesto | `TRUST` `PASSED` com a SBOM de uma arquitetura ausente |
+| A-3 | Provenance (`slsaprovenance`) no digest do índice | `TRUST` `PASSED` sem provenance ou com provenance de outro digest |
+| A-4 | Resolvedor de digests por arquitetura ausente, com falha ou com resposta inválida: `Indeterminate` | `PASSED`; ou `FAILED` como se a verificação tivesse rodado |
+| T-1 | Cosign concluído com as provas e saída diferente de zero sobre entradas presentes: `TRUST` `FAILED` (não verificado) | `PASSED`; ou `Indeterminate` que esconda um não verificado |
+| T-2 | Falha de transporte do cosign (tempo esgotado, ferramenta indisponível, prova não declarada, isolamento não provado): `Indeterminate` | `FAILED` ou `PASSED` |
+| T-3 | Conclusão do cosign sem `isolated_untouched` ou sem E5: `Indeterminate`, mesmo com saída zero | `PASSED` |
+| T-4 | Trusted root, view local ou layout pré-buscado ausente ou inválido: `Indeterminate` | `FAILED` como se a verificação tivesse rodado; ou `PASSED` |
+| T-5 | Vetor misto `TRUST` `PASSED` e `SCAN` `FAILED`: dois resultados, cosign no pino | Vetor misto com cosign não lido |
+| C-1 | Opção B em DEV: sem o diretório de layouts, nenhum confinamento e nenhuma execução; resultado `Indeterminate` | Execução sem confinamento |
+| C-2 | Opção B: nenhum processo do verificador recebe credencial | Credencial no ambiente de cosign ou Trivy |
+| C-3 | Opção B: o scan lê uma view de uma só plataforma, sem `:` no caminho; o `TRUST` lê uma view por subject | View com mais de uma plataforma; caminho com `:` aceito |
+| C-4 | Opção B: preflight exige saída zero, tabela de rotas vazia, só `lo` e uid diferente de 0 | Preflight que aceita rota, outra interface, uid 0 ou saída diferente de zero |
+| M-1 | Execução que receba segredo (credencial AWS no filho) é recusada em DEV (decisão D-1) | Execução com segredo iniciada |
+| M-2 | Modos não implementados (attestations do GitHub, ECR por entrada padrão) não têm caminho de execução | Token do GitHub ou do ECR entregue a cosign ou Trivy |
 
-Cada contraprova é um teste que falha se a regra for violada. Mutantes mínimos que a revisão pode exigir: trocar digest por tag; aceitar `PASSED` na ausência; ler a versão de uma constante; passar o token em `argv`.
+Cada contraprova é um teste que falha se a regra for violada. Mutantes mínimos que a revisão pode exigir:
+- trocar digest por tag;
+- aceitar `PASSED` na ausência;
+- ler a versão de uma constante;
+- passar o token em `argv`;
+- aceitar base sem `UpdatedAt`;
+- aceitar identidade por regex;
+- dispensar a SBOM de uma arquitetura;
+- classificar falha de transporte do cosign como `FAILED`;
+- declarar E5 sem preflight provado.
 
 ## 7. Mapa dos critérios de aceite (aceite parcial)
 
 | Critério do Issue #25 | Cobertura | Seções |
 | --- | --- | --- |
-| 1. Identidade de assinatura (lista aceita só V2, emissor e workflow) | **Não coberto.** Incremento 2, DEC-35 | §8 |
-| 2. Versões de cosign, Trivy e da base no relatório do verificador | **Coberto** pela regra de conteúdo e de leitura; a forma de entrega no relatório é PENDENTE (§4.3) | §4, §6 (V-1 a V-4) |
-| 3. Status fechado de "sem correção", "anunciada não instalável" e "exceção vigente" | **Não coberto.** Incremento 3, KI-12 e DEC-23 | §9 |
-| 4. Nenhum segredo em argumento, log ou arquivo (M3-11) | **Parcial:** acesso ao registry e scan. O restante (assinatura, attestations e tokens por modo) é o incremento 2 | §5, §6 (S-1 a S-4), §8 |
-| 5. Revisão independente do Codex PASS | **Por incremento**, no SHA exato; não é dado por este documento | cabeçalho |
+| 1. Identidade de assinatura (lista aceita só V2, emissor e workflow) | **Proposto neste incremento**, em DEV. Em HOM e recovery não é coberto (decisão D-1). O que dependeria da CL-15 está no §8.1 | §8.1 a §8.3, §6 (I-1 a I-3, A-1 a A-4) |
+| 2. Versões de cosign, Trivy e da base no relatório do verificador | **Coberto** no conteúdo e na leitura (incremento 1, com o `UpdatedAt` obrigatório pela decisão D-5). A forma de entrega no relatório **depende da CL-09 aceita** (§4.3) | §4, §6 (V-1 a V-6) |
+| 3. Status fechado de "sem correção", "anunciada não instalável" e "exceção vigente" | **Não coberto.** Incremento 3, KI-12 e DEC-23; o §9 está não revisado (decisão D-4) | §9 |
+| 4. Nenhum segredo em argumento, log ou arquivo (M3-11) | **Incremento 1** para o acesso ao registry e o scan; **proposto neste incremento** para assinatura, attestations e tokens por modo, em DEV. Em HOM e recovery fica PENDENTE. A prova real é a M3-11 (§5.4) | §5, §8.4, §8.5, §9bis, §6 (S, E, T, C, M) |
+| 5. Revisão independente com PASS | **Por incremento**, no SHA exato. O revisor deste incremento é um Kiro Worker (decisão D-2). Não é dado por este documento | cabeçalho |
 
 O aceite parcial é do owner. Este documento não declara aceite nem PASS.
 
-## 8. Incremento 2 — DECIDIDO (DEC-35, J2)
+## 8. Incremento 2 — identidade, attestations e tokens por modo (DEC-35)
 
-DEC-35 foi decidida pelo Owner (2026-11-07): Cosign keyless com OIDC do GitHub e Sigstore
-público. O incremento 2 está implementado na J2 (`gates-trust-scan-go1-26.md`); o workflow que
-assina e atesta é `.github/workflows/sign-dev.yml` (ocupa o papel que a CL-15/#23 previa para
-esta unidade). O comportamento decidido:
+### 8.1 Decisão, fontes e o que dependeria da CL-15
 
-- **identidade de assinatura aceita:** o `TrustCheck` (`adapters/trust_policy.CosignTrustCheck`)
-  verifica com `--certificate-identity` igual à identidade exata do workflow de assinatura (URL
-  do workflow na ref aceita) e `--certificate-oidc-issuer https://token.actions.githubusercontent.com`,
-  **sem regex ou coringa**. A identidade aceita é lista fechada da V2 (`AcceptedSigner`);
-- **attestations SPDX e provenance:** verificadas por `cosign verify-attestation` ligadas ao
-  mesmo digest; falha ou ausência nunca conclui PASSED;
-- **tokens por modo / instância:** a verificação roda pelo mesmo transporte `VerifierTools`,
-  herdando o confinamento E5/E1 que o transporte declarar; nenhum segredo vai em argumento
-  (§5.1). O token OIDC do GitHub e o trusted root do Sigstore são insumos do workflow;
-- **resto do critério 4:** nenhum segredo em argumento, log, arquivo ou relatório também no
-  caminho de assinatura e attestations (o `TrustCheck` não reproduz texto da ferramenta).
+**A DEC-35 do owner** (#10, 6703600644, item 4) diz:
+- Cosign keyless, com o OIDC do GitHub e o Sigstore público;
+- no digest exato dos índices publicados;
+- com o workflow, o emissor e a identidade do assinante exatos, sem coringa;
+- com o SBOM SPDX e a provenance ligados ao candidato;
+- com a versão da ferramenta registrada;
+- e a promoção impedida quando o `TRUST` não concluir ou falhar.
+
+Ela exclui Sigstore privado, chave estática de assinatura e identidade IAM nova. Uma permissão a mais no ECR é apresentada antes, com ação e recurso exatos.
+
+**O workflow que assina é o `.github/workflows/sign-dev.yml` de `011df7c0`**, descrito aqui como fato (decisão D-3):
+- assina por dispatch manual, só na ref `refs/heads/develop` (`.github/workflows/sign-dev.yml:72-86`);
+- tem uma só unidade, a go1-26 (`.github/workflows/sign-dev.yml:24`), e o pino do cosign é `v3.1.3` (`.github/workflows/sign-dev.yml:52`);
+- **no digest do índice:** assina e atesta o SPDX do índice e a provenance SLSA v0.2. A provenance é gerada por `pipeline/scripts/build_provenance.py` com o commit e o run do build;
+- **no digest de cada manifesto por arquitetura:** atesta o SPDX daquela arquitetura (`.github/workflows/sign-dev.yml:314-331`);
+- antes de qualquer entrada pública, confere que o artefato do build nomeia o digest despachado (`.github/workflows/sign-dev.yml:290-310`);
+- relê a assinatura e as attestations com a mesma identidade (`.github/workflows/sign-dev.yml:354-370`).
+
+**O que dependeria da CL-15 (#23), que continua aberta** (lição 1). Cada item abaixo é válido só para a go1-26 em DEV e fica PENDENTE para as demais unidades e ambientes:
+1. **Quem assina e quando:** hoje é um workflow próprio, depois da publicação e sem rebuild. A CL-15 pode pôr a assinatura no build por unidade.
+2. **A identidade aceita:** hoje é o arquivo `sign-dev.yml` na ref `refs/heads/develop`. Outra unidade, outro workflow ou outra ref de release mudam a lista do §8.2.
+3. **O conjunto de attestations por unidade:** hoje são três SPDX (índice, amd64 e arm64) e uma provenance. Uma unidade com outras plataformas muda o conjunto.
+4. **A origem do SBOM e da provenance:** hoje vêm do artefato do build e de `build_provenance.py`. A CL-15 pode fixar outra.
+
+### 8.2 Identidade de assinatura aceita (critério 1)
+
+1. **A lista aceita é fechada, só da V2, com um item:**
+   - identidade (`--certificate-identity`, comparada por igualdade): `https://github.com/alric-corp/alric-containers-image-base-v2/.github/workflows/sign-dev.yml@refs/heads/develop`;
+   - emissor (`--certificate-oidc-issuer`): `https://token.actions.githubusercontent.com`.
+
+   Código: `composition.py:80-81`, `adapters/trust_policy.py:40` e `:192`. `--certificate-identity-regexp` nunca é usado (`adapters/trust_policy.py:12-15`).
+2. **A lista vive no código,** como constante da composição (`composition.py:80-81`), validada na forma por `AcceptedSigner` (`adapters/trust_policy.py:44-47` e `:51-63`). Não vem de argumento, variável nem configuração da invocação. Mudá-la é mudança de código revisada.
+3. **A comparação é exata.** Outra ref (por exemplo, uma tag), outro workflow, outro repositório ou outro emissor não são aceitos.
+   - O certificado do Fulcio liga a identidade ao `job_workflow_ref` do token OIDC (§13, S8).
+   - O workflow de assinatura recusa ref diferente de `refs/heads/develop` antes de assinar (`.github/workflows/sign-dev.yml:78-80`).
+4. **O que não cobre:**
+   - um workflow comprometido em `refs/heads/develop` assina de forma válida: identidade não é integridade do build;
+   - a confiança no Fulcio, no Rekor e no CT log é a do trusted root público obtido pelo workflow (§9bis.1);
+   - o conteúdo da provenance não é conferido contra o Release (§8.3).
+5. **HOM e recovery: não coberto.** Pressupõe que a cópia por digest para HOM leve as assinaturas e os referrers, o que é uma lacuna da KI-27 (#42). A identidade aceita em HOM e na recovery (KI-29, #44) decide quando chegarem (decisão D-1).
+
+### 8.3 Attestations SPDX e provenance
+
+1. **O `TRUST` só é satisfeito com, nesta ordem e para a mesma identidade e o mesmo emissor:**
+   1. a assinatura no digest do índice;
+   2. a attestation `spdxjson` no digest do índice;
+   3. a attestation `slsaprovenance` no digest do índice;
+   4. a attestation `spdxjson` no digest de **cada** manifesto por arquitetura.
+
+   Código: `adapters/trust_policy.py:42-43` e `:117-148`.
+2. **Os digests por arquitetura são uma entrada declarada.** O `IndexObservation` da porta traz as plataformas, mas não os digests dos manifestos (`adapters/verifier.py:305-312`). Por isso eles vêm de um resolvedor injetado (`adapters/trust_policy.py:84-89` e `:150-177`), ligado na composição à leitura do índice por digest (`composition.py:589`).
+3. **"Não verificado" é `FAILED`:** ausência ou invalidez de qualquer item do item 1, concluída pelo cosign (§8.4).
+4. **"Não concluído" é `Indeterminate`:** resolvedor ausente, com falha ou com resposta inválida, inclusive sem nenhuma plataforma (§8.4).
+5. **O que não cobre:** a attestation prova quem assinou o predicado e a que digest ele se liga, não o conteúdo do predicado.
+   - O SBOM não é conferido contra a imagem.
+   - O commit e o run da provenance não são conferidos contra o Release.
+   - Os dois ficam fora deste incremento e não são pressupostos.
+
+### 8.4 Classificação do `TRUST`
+
+| Situação | Resultado | Por quê |
+| --- | --- | --- |
+| O cosign rodou até o fim, com as provas exigidas (§5.3), sobre entradas presentes (trusted root, view do subject), e saiu com código diferente de zero | `FAILED` (não verificado), com o `detail` fixo do verificador | A verificação concluiu e não foi satisfeita. Offline, sem bundle válido o cosign falha com erro próprio (§13, S1) |
+| Falha de transporte: tempo esgotado, ferramenta indisponível, prova não declarada, isolamento não provado | `Indeterminate` | Nada foi verificado (§2.3) |
+| Conclusão do cosign sem `isolated_untouched` ou sem `registry_contact_confined` | `Indeterminate`, mesmo com saída zero | Garantia não comprovada (L-20; §5.3, E-6) |
+| Trusted root, resolvedor de view, view do subject ou resolvedor de digests por arquitetura ausente ou inválido | `Indeterminate` | Entrada da verificação ausente; nada foi verificado |
+| Resposta do transporte de outro tipo | `Indeterminate` | §2.3 |
+| Assinatura e as quatro attestations verificadas | `PASSED` | §8.3 |
+
+**Mecanismo exigido.** As execuções do cosign no `TRUST` passam pelas mesmas conferências de antes e de depois das execuções do adaptador (`adapters/verifier.py:817-858`): as provas declaradas antes, e `isolated_untouched` e E5 na conclusão.
+
+**Divergências X-1, X-2 e X-5 (§12).** No código de `011df7c0`, o `TrustCheck` faz duas coisas que este texto proíbe:
+- converte toda falha de transporte, resposta inválida e entrada ausente em "não satisfeito", que o adaptador transforma em `FAILED` (`adapters/trust_policy.py:162-177`, `:197` e `:208-233`; `adapters/verifier.py:762-764` e `:931-934`);
+- não confere as provas na conclusão (`adapters/trust_policy.py:222-233`).
+
+Vence este texto. A convergência é da parte 2 da KI-20. Hoje, uma falha de ferramenta no `TRUST` dá `FAILED` em vez de `Indeterminate`: a unidade é recusada sem escrita (`lifecycle/usecases.py:524-539`), mas com a classificação errada.
+
+**O que a regra não cobre.** O cosign v3.1.3 não documenta códigos de saída distintos para "assinatura inválida" e "erro interno sobre entradas válidas", e este texto não depende disso. Um erro interno do cosign sobre entradas válidas e presentes fica `FAILED`, que é fail-closed.
+
+### 8.5 Tokens por modo desta verificação
+
+| Modo | Credencial | Canal | Onde existe e quem descarta | O que não cobre | Estado |
+| --- | --- | --- | --- | --- | --- |
+| Testes offline | Nenhuma real | Dublês identificados, que supõem as provas | — | Dublês não provam E1 nem E5 | Implementado |
+| DEV, opção B, processo de cosign e Trivy (decisão D-1) | **Nenhuma** | — | — (`adapters/verifier.py:773-774`; `adapters/trust_policy.py:217-219`) | §9bis.3 | Implementado |
+| DEV, opção B, pré-busca (workflow, fora do verificador) | Sessão OIDC da role do workflow | Arquivo de token de web identity no runner, usado pelo SDK da AWS; URLs pré-assinadas de camadas | O passo apaga o arquivo do token no fim (`.github/workflows/promote-dev.yml:857-913`) | Em falha, o token não é apagado (achado ARG-CP-P3-02 do Argon). O trato dessa credencial **não é coberto por este contrato** | Implementado no workflow |
+| DEV sem o diretório de layouts | — | — | O driver não declara prova, e nenhuma execução começa (`drivers/verifier_tools.py:298-300`) | — | Implementado (fail-closed) |
+| Execução que receba segredo (credenciais AWS no ambiente do filho, canal do incremento 1) | Sessão AWS temporária | Ambiente do filho | O canal existe no código (`adapters/verifier.py:810-815` e `:937-956`), mas uma execução assim é **recusada** antes de começar (§5.2, regra 3; decisão D-1) | — | **Não implementado como modo de execução** (decisão D-9) |
+| Attestations pela API do GitHub | Token do GitHub | — | — | A DEC-35 verifica attestations como referrers OCI no ECR | **Não implementado** (decisão D-9) |
+| ECR por entrada padrão | Token do registry | Entrada padrão | A entrada padrão é `DEVNULL` (`drivers/verifier_tools.py:338`) | — | **Não implementado** (decisão D-9) |
+| Raiz TUF / trusted root | Nenhuma | Arquivo lido pelo cosign com `--trusted-root` (`adapters/trust_policy.py:198`) | Obtido pelo workflow fora do confinamento, com `--with-default-services`, conferido (CA, tlog e ctlog presentes) e com SHA-256 registrado (`.github/workflows/promote-dev.yml:749-772`) | Confia no TUF público no instante da obtenção (§13, S3 e S4) | Implementado |
+| HOM e recovery | — | — | — | Não coberto | **PENDENTE** (decisão D-1) |
+
+**A assinatura (`sign-dev.yml`), como fato e fora da L-20** (decisão D-8):
+- o token OIDC do GitHub vai ao Fulcio (`.github/workflows/sign-dev.yml:59-61`);
+- o cosign autentica no ECR pelo auxiliar `ecr-login` embutido, ativado com `--k8s-keychain`, com `AWS_ECR_DISABLE_CACHE=true` e um `DOCKER_CONFIG` novo e vazio (`.github/workflows/sign-dev.yml:245-266` e `:314-334`; §13, S5 e S6);
+- a sonda dos referrers pede um token do registry (`.github/workflows/sign-dev.yml:207`).
+
+### 8.6 O que a assinatura torna público
+
+Pelos fatos do §13:
+- **o certificado do Fulcio,** com extensões que dão o repositório, o workflow de assinatura e a sua ref, o commit, o evento e a URI do run (S8);
+- **as entradas no Rekor e no CT log.** No tipo `dsse`, o Rekor guarda só os hashes do payload e do envelope, as assinaturas e o material de verificação, e indexa os digests dos subjects para busca (S7). O SBOM e a provenance não ficam públicos no Rekor.
 
 ## 9. Incremento 3 — DECIDIDO (DEC-23, J2)
+
+> **Não revisado até o incremento 3** (decisão D-4 do owner, #25 6729727988). Este §9 foi escrito na J2 sem revisão de incremento e fica como está, byte a byte, abaixo desta nota. Nada nele é aceito por esta republicação.
 
 DEC-23 foi decidida pelo Owner (2026-11-07). O incremento 3 está implementado na J2 pelo
 `ScanJudge` injetado `adapters/scan_policy.DecScanJudge`, sobre o relatório real do Trivy que o
@@ -242,95 +467,149 @@ liberação, adoção de política da V1 e a MAP-01. A política de frescor da b
 segue como insumo de workflow (banco obtido antes do run; o scan roda com `--skip-db-update`).
 Esta política vale só para DEV e não resolve HOM/produção, quarentena ou exceções individuais.
 
-## 9bis. Confinamento E5/E1 — opção B (pré-busca por digest + ferramenta sem rede)
+## 9bis. Confinamento E5/E1 — opção B, regra do verificador em DEV (decisão D-1)
 
-Este delta registra só o confinamento E5/E1 na forma que o Owner escolher; está implementado para
-a **opção B** (`opcoes-e5-e1.md`), e o commit que o traz só entra se o Owner escolher a B. Se o
-Owner escolher a C, a pré-busca fica e o confinamento passa a ser o `bwrap`; se escolher a A, este
-commit é descartado.
+**A decisão.** O owner escolheu a opção B em 2026-11-07 (#10, 6706700756) e fixou o alcance em 2026-11-08 (decisão D-1, #25 6729727988):
+- a opção B é a regra do verificador **em DEV**;
+- HOM e recovery decidem quando chegarem;
+- uma execução que receba segredo continua recusada.
 
-Mecanismo (opção B):
+As alternativas A (namespace com proxy de allowlist) e C (`bwrap`) **não foram escolhidas para DEV**.
 
-- **Pré-busca por digest**, no mesmo run da verificação, pela API assinada do ECR
-  (`ListImageReferrers`, `BatchGetImage` e `GetDownloadUrlForLayer`): índice, manifestos por
-  plataforma, suas camadas, **e os referrers** de assinatura/attestation (do índice e de cada
-  manifesto por plataforma) são lidos por digest e provados (`sha256(bytes) == digest`) antes de
-  entrar no layout OCI local; cada manifesto de referrer é provado a apontar de volta ao seu
-  subject. `ListImageReferrers` é autorizada por `ecr:BatchGetImage` (não é uma ação IAM própria) e
-  existe no botocore 1.43.114 pinado. Lista vazia de referrers não é erro na pré-busca — é o gate
-  TRUST que mantém não verificado um subject sem assinatura (o cosign não acha bundle e falha
-  fechado); a pré-busca traz o que existe e nunca transforma lista vazia em layout assinado. O
-  artifact do build **não** é a fonte (expira). O banco do Trivy e o trusted root do Sigstore são
-  baixados antes, fora do processo confinado, com origem e hash registrados pelo workflow.
-- **Formato que o cosign lê offline (confirmado no código-fonte v3.1.3, não presumido)**: com
-  `--new-bundle-format` (o padrão na v3.1.3), `verify --local-image` lê o layout por
-  `getLocalBundleDescriptors` (`pkg/cosign/verify.go`): exige em `index.json` um manifesto com a
-  annotation `kind=dev.cosignproject.cosign/image` nomeando o digest alvo, e varre `blobs/sha256/`
-  por manifestos de referrer com `Subject.Digest == alvo` e camadas
-  `application/vnd.dev.sigstore.bundle`. A pré-busca grava exatamente isso: os referrers que o ECR
-  serve por `subject`, mais a annotation `kind` no alvo. Não usa o caminho legado (tags
-  `.sig`/`.att`).
-- **Ferramenta sem rede**: `SubprocessVerifierTools` recebe um `NoNetworkNamespaceConfinement` que
-  roda o processo num namespace de rede sem rota (só `lo`, sem default route), sobre uma view local.
-  O scan usa `trivy image --input <view-de-uma-plataforma>` (sem `--image-src remote`, sem
-  `--ignore-unfixed`, para as vulnerabilidades sem correção ficarem no relatório). O
-  `CosignTrustCheck` usa `cosign verify/verify-attestation --local-image <view-do-subject>
-  --trusted-root <root>`, uma view por subject (digest do índice e de cada manifesto por
-  arquitetura), porque o cosign resolve o alvo de um layout pela annotation
-  `kind=dev.cosignproject.cosign/image` e uma view só pode ter um alvo. Como o processo não tem
-  rede, **não recebe credencial**.
-- **Correção do TrustCheck offline (commit 1 de v2-171):** antes o `CosignTrustCheck` rodava
-  `cosign verify <referência-remota>` sem `--local-image` e sem `--trusted-root`; sob a opção B o
-  cosign não alcançava o registry nem tinha trusted root, então o TRUST **nunca concluía** PASSED
-  (só o scan lia o layout local). Agora o TrustCheck recebe um resolvedor de view por subject
-  (`local_layout(environment, artifact, subject_digest)`) e o caminho do trusted root, e roda
-  `--local-image --trusted-root` por subject; `local_layout` e `trusted_root` entram juntos (ambos
-  ou nenhum), e sem eles o TrustCheck mantém a referência remota (as outras alternativas do E5/E1).
-- **Correções do commit 4 (fonte citada):** (1) o trusted root é criado com
-  `--with-default-services` (sem o flag o `cosign trusted-root create` v3.1.3 grava um root vazio) e
-  o workflow falha fechado se faltar CA, tlog ou ctlog; (2) o Trivy v0.72.0 corta o `--input` no
-  primeiro `:` e ignora `--platform`, então o resolvedor `local_layout` é por `(artifact, digest,
-  plataforma)` e devolve uma view de um manifesto só num caminho sem `:` (como a J1); (3) o netns é
-  criado como root e baixado ao uid do runner (`sudo unshare --net -- setpriv --reuid --regid
-  --init-groups`), porque o AppArmor do ubuntu-24.04 bloqueia `unshare` sem privilégio, e o
-  `preflight` exige exit 0, rota vazia, só `lo` e uid interno ≠ 0; (4) o banco do Trivy é baixado de
-  `--db-repository ghcr.io/aquasecurity/trivy-db:2` explícito (o default tenta `mirror.gcr.io`
-  antes), com origem, `metadata.json` e sha256 registrados.
-- **Ligação na composição**: `composition.py` liga a opção B só quando os layouts pré-buscados
-  existem em `/opt/factory-v2/layouts/<artifact>/<digest>`: aí passa o confinamento (provado por
-  `NoNetworkNamespaceConfinement.preflight`, que roda `ip route show` no namespace e exige rota
-  vazia) e um resolvedor `local_layout` por candidato ao `build_dev_verifier`. Sem o diretório —
-  toda alternativa que não a B — nem confinamento nem layout, e o verificador fica `Indeterminate`.
-- **Provas declaradas**: com o confinamento, o driver declara `REGISTRY_CONTACT_CONFINED` (E5,
-  todo run) e, por o run não ter segredo, `secret_never_written` (E1) é verdadeiro trivialmente.
-  Um run que ainda carregasse segredo **não** é admitido (E1 para um segredo retido não é provado
-  por um confinamento de rede): o driver não declara E1 para esse caso e o run é recusado antes de
-  começar. `proven()` é verdadeiro só depois de o workflow verificar o mecanismo (rota vazia, só
-  `lo`); sem verificação, E5 não é reivindicado.
+### 9bis.1 Mecanismo
 
-O que o mecanismo **não** cobre: uma ferramenta com capability que crie interface ou rota no
-namespace (as pinadas não criam; o runner é sem privilégio); um descendente que sobreviva ao
-processo; o host que serviu as camadas **na pré-busca** (passo assinado separado, fora do processo
-confinado); e a implementação de `unshare`/kernel. P-3 e P-4 (token do registry no scan) deixam de
-se aplicar nesta opção, porque o processo confinado não fala com o registry nem recebe segredo.
+1. **Pré-busca por digest, no mesmo run e antes da verificação.**
+   - O passo do workflow (`.github/workflows/promote-dev.yml:857-913`) lê do ECR, pela API assinada (`BatchGetImage`, `ListImageReferrers` e `GetDownloadUrlForLayer`, §13), o índice, os manifestos por plataforma, as suas camadas e os referrers de assinatura e attestation do índice e de cada manifesto.
+   - Cada objeto é provado (`sha256(bytes) == digest`) antes de entrar no layout OCI local, e cada referrer é provado a apontar de volta ao seu subject (`pipeline/scripts/prefetch_candidate.py:25-33`, `:71-97` e `:131-152`).
+   - O artefato do build **não** é a fonte.
+   - Lista vazia de referrers não é erro da pré-busca: é o `TRUST` que mantém não verificado um subject sem assinatura.
+2. **Banco do Trivy e trusted root, antes e fora do confinamento,** com origem e hash registrados (`.github/workflows/promote-dev.yml:697-772`):
+   - o banco vem de `ghcr.io/aquasecurity/trivy-db:2`, explícito;
+   - o trusted root vem de `cosign trusted-root create --with-default-services` (§13, S3 e T2).
+3. **Ferramenta sem rede e sem credencial.**
+   - Cosign e Trivy rodam num namespace de rede criado como root e baixado ao uid do runner: `sudo unshare --net -- setpriv` (`drivers/verifier_tools.py:109-121` e `:124-145`).
+   - Um preflight exige saída zero, tabela de rotas vazia, só `lo` e uid diferente de 0 (`drivers/verifier_tools.py:187-233`). O workflow faz a mesma prova antes (`.github/workflows/promote-dev.yml:775-799`).
+   - Nenhum processo do verificador recebe credencial (`adapters/verifier.py:773-774`; `adapters/trust_policy.py:217-219`).
+4. **Entradas locais por view.**
+   - O scan lê, com `trivy image --input`, uma view de **uma só plataforma**, num caminho sem `:` (`adapters/verifier.py:794-808` e `:959-978`; `composition.py:625-632` e `:693-723`). O Trivy 0.72.0 corta o caminho e lê só o primeiro manifesto (§13, T3).
+   - O `TRUST` lê, com `cosign verify --local-image --trusted-root`, uma view **por subject**, cujo índice nomeia o subject com a anotação `kind=dev.cosignproject.cosign/image` (`adapters/trust_policy.py:179-216`; `composition.py:634-649` e `:726-754`; §13, S1).
+5. **Ligação na composição.**
+   - A opção B liga-se só quando o diretório de layouts pré-buscados existe (`composition.py:600-623`).
+   - Sem ele, não há confinamento nem layout: o driver não declara prova, nenhuma execução começa, e o resultado é `Indeterminate` (`drivers/verifier_tools.py:298-300`).
+6. **Provas.**
+   - Com o confinamento, o driver declara a E5 (`drivers/verifier_tools.py:287-301`) e a reporta na conclusão quando o preflight a provou (`drivers/verifier_tools.py:351-357`).
+   - A E1 é verdadeira porque não há segredo. Uma execução que carregasse segredo não é admitida, porque um confinamento de rede não prova a E1 de uma credencial retida (§5.2, regra 3).
+
+### 9bis.2 Regras
+
+1. **A E5 só é declarada quando o confinamento foi provado** pelo preflight, antes da execução.
+   - **Divergência X-3:** o código declara a E5 com o confinamento apenas presente (`drivers/verifier_tools.py:298-301`), e a composição passa o resultado do preflight mesmo sem prova (`composition.py:623`). Vence este texto, pela decisão do owner de 2026-11-04 (#35, 6638955271: nenhuma execução começa sem as provas exigidas declaradas antes) e pela L-20 (falha segura).
+   - **No código atual,** uma conclusão sem E5 é `Indeterminate` (`adapters/verifier.py:850-852`), e as leituras de versão precedem qualquer gate (`adapters/verifier.py:730-731` e `:750-753`). Logo, sem preflight provado, nenhum gate conclui. Mas um processo chega a rodar.
+2. **Todo byte que a ferramenta lê vem da pré-busca provada por digest.** A view só referencia os blobs pré-buscados por link simbólico e não copia bytes (`composition.py:757-769`).
+3. **Ausência de entrada nunca dá `PASSED`.** Diretório de layouts, view, layout do subject, trusted root ou banco ausente dá `Indeterminate` (§8.4).
+4. **A escrita das views locais durante o `verify`** (`composition.py:757-769`) conta ou não como "efeito" de uma verificação que deveria ser só leitura (CL-14 §2.2, item 5)? A resposta **depende da CL-09 aceita** (barreira preventiva, D1 do #17). Este texto não a resolve.
+
+### 9bis.3 O que o mecanismo não cobre
+
+- Uma ferramenta com capability que crie interface ou rota no namespace. As ferramentas pinadas rodam como o uid do runner (`drivers/verifier_tools.py:139-144`).
+- Um descendente que sobreviva à ferramenta.
+- O host que serviu as camadas **na pré-busca**, que é um passo separado, com credencial e fora do processo confinado.
+- A confiança na origem do banco do Trivy e do TUF público no instante da obtenção.
+- A implementação de `unshare` e do kernel.
+- **Tempo** (lição 6). Os blobs são provados na pré-busca e não são provados de novo na verificação. Uma alteração do layout no runner entre a pré-busca e a execução, no mesmo job, não é detectada pelo verificador. Que o cosign e o Trivy re-hashem o que leem do layout **não foi confirmado** (§13).
+- O trato da credencial da pré-busca (§8.5).
+
+### 9bis.4 HOM e recovery: requisitos para qualquer alternativa (lição 1)
+
+O mecanismo em HOM e na recovery decide quando chegarem (decisão D-1). Qualquer alternativa escolhida, seja a B, a A, a C ou outra, terá de:
+1. provar a E5 antes de **toda** execução, inclusive as leituras de versão;
+2. recusar a execução com segredo, ou provar a E1 por confinamento de sistema de arquivos;
+   - a A sozinha não prova a E1;
+   - a C (`tmpfs` e binds só de leitura) é a alternativa conhecida que provaria a E1 com segredo, a reproduzir;
+3. cumprir as seis evidências do §5.3 e a classificação do §8.4;
+4. nomear o que não cobre;
+5. dizer a qual ambiente cada leitura se liga e como isso é verificado (lição 8).
+
+A P-3 e a P-4 (§5.2, regra 7) reaparecem em qualquer alternativa em que a ferramenta fale com o registry.
 
 ## 10. Decisões e pendências do owner
 
 | Id | Pendência | Estado |
 | --- | --- | --- |
-| P-1 | Consulta à quarentena pelo verificador: opção A ou B (§3.4) | PENDENTE. Opção A é só proposta do autor |
-| P-2 | Forma de entrega do registro de versões no relatório e emenda da CL-09 §9 (§4.3) | PENDENTE |
-| P-3 | Permissão ECR adicional para o verificador e uso do token do registry no scan (§5.1, itens 6 e 7) | PENDENTE; sem concessão antecipada |
-| P-4 | Canal do segredo por ferramenta e por modo (entrada padrão ou ambiente) (§5.1, item 2) | PENDENTE para a implementação e a M3-11 |
-| P-5 | DEC-35 (identidade de assinatura, attestations, tokens, CL-15) | DECIDIDA (2026-11-07); incremento 2 implementado na J2 (§8) |
-| P-6 | DEC-23 (classificação e política de scan) | DECIDIDA (2026-11-07); incremento 3 implementado na J2 (§9) |
-| P-7 | MAP-01 | com o owner; fora deste contrato |
+| P-1 | Consulta à quarentena pelo verificador (§3.4) | **DECIDIDA: A** (#25, 6610353493) |
+| P-2 | Forma de entrega do registro de versões no relatório (§4.3) | **DECIDIDA: forma 1** (#25, 6613019891). A forma (chave, esquema, canal) **depende da CL-09 aceita** |
+| P-3 | Permissão ECR adicional para o verificador e token do registry no scan (§5.2, regra 7) | Em DEV, **não se aplica ao verificador** (opção B, decisão D-1). Em HOM e recovery, **PENDENTE** |
+| P-4 | Canal do segredo por ferramenta e por modo (§5.2, regra 2) | Em DEV, **não se aplica** (nenhum segredo; execução com segredo recusada). Em HOM e recovery, **PENDENTE** |
+| P-5 | DEC-35 (identidade, attestations, tokens) | **DECIDIDA** (#10, 6703600644). O incremento 2 é esta republicação, em revisão. O que dependeria da CL-15 (#23), aberta, está no §8.1 |
+| P-6 | DEC-23 (classificação e política de scan) | **DECIDIDA só para DEV** (#10, 6703600644). O §9 fica não revisado até o incremento 3 (decisão D-4) |
+| P-7 | MAP-01 | Com o owner; fora deste contrato |
+| L-20 | Leitura da regra 3 do §5 | **DECIDIDA: leitura estrita** (#25, 6614952482 e 6620568022). É regra do `ArtifactVerifier`, não da assinatura (decisão D-8) |
+| E5/E1 | Mecanismo de confinamento | **DECIDIDO para DEV: opção B** (#10, 6706700756; decisão D-1). HOM e recovery **PENDENTES** |
+| D-5 | `UpdatedAt` da base | **DECIDIDO: obrigatório** para `SCAN` `PASSED` (#25, 6729727988) |
+| D-9 | Modos de token não implementados | **DECIDIDO:** ficam no contrato, marcados como tal (§8.5) |
 
 ## 11. Referências
 
-- Porta e modelo: `src/distroless_factory/lifecycle/ports.py` (`ArtifactVerifier`) e `src/distroless_factory/lifecycle/model.py` (`Gate`, `GateStatus`, `GateResult`, `ImageCandidate`), na base.
-- [CL-05](contrato-casos-de-uso-cl-05.md) §5.2 e §6; [CL-08](contrato-politicas-relogio-cl-08.md) §7 e §15; [CL-09](contrato-composicao-cli-cl-09.md) §1, §4 e §9; [CL-10](contrato-ambiente-aws-cl-10.md) (permissões ECR); [CL-13](contrato-registry-ecr-cl-13.md) §1.3.
+- **Porta e modelo:** `src/distroless_factory/lifecycle/ports.py` (`ArtifactVerifier`) e `src/distroless_factory/lifecycle/model.py` (`Gate`, `GateStatus`, `GateResult`, `ImageCandidate`), na base.
+- **Implementação citada,** em `011df7c0`:
+  - `src/distroless_factory/adapters/verifier.py`;
+  - `src/distroless_factory/adapters/trust_policy.py`;
+  - `src/distroless_factory/adapters/dev_verifier.py`;
+  - `src/distroless_factory/drivers/verifier_tools.py`;
+  - `src/distroless_factory/composition.py`;
+  - `src/distroless_factory/lifecycle/usecases.py`;
+  - `pipeline/scripts/prefetch_candidate.py`;
+  - `.github/workflows/promote-dev.yml`;
+  - `.github/workflows/sign-dev.yml`.
+- **Outros contratos:**
+  - [CL-05](contrato-casos-de-uso-cl-05.md) §5.2 e §6;
+  - [CL-08](contrato-politicas-relogio-cl-08.md) §7 e §15;
+  - [CL-09](contrato-composicao-cli-cl-09.md) §1, §4 e §9, com a republicação em revisão no #17;
+  - [CL-10](contrato-ambiente-aws-cl-10.md) (permissões ECR);
+  - [CL-13](contrato-registry-ecr-cl-13.md) §1.3.
 - [Catálogo de cenários de falha](catalogo-cenarios-falha.md): LC-18 e LC-38.
 - [Roadmap](roadmap-v2.md): M1-07, M2-04, M3-11, M4-11.
-- Issue #25 (CL-14), decisão D-R1 do owner de 2026-10-31.
-- Linhas ainda não integradas à base, citadas só como contexto e sem depender delas: a linha `64fe48767815449bc79a4f120b5c1ae1c0ce80ff`; a emenda G-2 `dca601c2f78183c4fae6f88fc4aa267f8083597d`; CL-18 `0edced1d6287ffbd79c292dede2941f2ba6cc564` (ADR-0002 **Proposto**, só referência); CL-17 `81eb9645474fbcee74c6669c4ad5e19279035c35` (esquema de versão PENDENTE); G-1 `a84519d674b5dd592161dcf0c1332768abf70150`.
+- Issue #25 (CL-14): D-R1 de 2026-10-31 e as decisões listadas no §10. Issue #35 (KI-20) e #64 (parte 2 da KI-20).
+- **Linhas citadas pelo incremento 1,** hoje integradas à base: a linha `64fe48767815449bc79a4f120b5c1ae1c0ce80ff`; a emenda G-2 `dca601c2f78183c4fae6f88fc4aa267f8083597d`; a CL-18 `0edced1d6287ffbd79c292dede2941f2ba6cc564`; a CL-17 `81eb9645474fbcee74c6669c4ad5e19279035c35`; a G-1 `a84519d674b5dd592161dcf0c1332768abf70150`.
+
+## 12. Divergências entre este texto e o código de `011df7c0`
+
+Pela instrução do owner, onde o código e o texto divergem, este quadro diz qual vence e por qual decisão. A convergência do código é da parte 2 da KI-20 (#64), com pedido próprio. Nada aqui altera código.
+
+| Id | Regra deste texto | Código em `011df7c0` | Vence | Decisão |
+| --- | --- | --- | --- | --- |
+| X-1 | Falha de transporte do cosign no `TRUST` é `Indeterminate` (§8.4) | Convertida em "não satisfeito" e depois em `FAILED` (`adapters/trust_policy.py:217-233`; `adapters/verifier.py:762-764` e `:931-934`) | Texto | CL-14 §2.3 (incremento 1 aceito); L-20 (6620568022: "classificação apropriada de INDETERMINATE"); #35 6638955271 |
+| X-2 | As execuções do cosign no `TRUST` passam pelas conferências de antes e de depois (§8.4) | O `TrustCheck` chama o transporte direto e só olha o código de saída (`adapters/trust_policy.py:222-233`). A guarda de antes do driver vale (`drivers/verifier_tools.py:313-319`); a conferência de depois, não | Texto | L-20, E-6; #35 6638955271 |
+| X-3 | A E5 só é declarada com o confinamento provado (§9bis.2, regra 1) | Declarada com o confinamento presente (`drivers/verifier_tools.py:298-301`); a composição não exige prova (`composition.py:623`) | Texto | #35 6638955271; L-20 |
+| X-4 | Fonte única do pino, ligada ao binário por hash (§4.2, item 4) | Dois literais independentes (`composition.py:65-66`; `.github/workflows/promote-dev.yml:705-706`) | Texto | Pedido 6729796064 (W-8), despachado pelo owner |
+| X-5 | Entrada ausente no `TRUST` (resolvedor, view, trusted root) é `Indeterminate` (§8.4) | Devolvida como "não satisfeito", que dá `FAILED` (`adapters/trust_policy.py:162-177` e `:197-216`) | Texto | Como X-1 |
+| X-6 | A base exige versão e `UpdatedAt` (§4.2, item 3) | Igual (`adapters/verifier.py:519-520`). Diverge da redação anterior deste texto ("se a ferramenta a oferece") | Código e texto, agora iguais | D-5 (#25, 6729727988) |
+| X-7 | O verificador real está ligado na composição de DEV (§9bis.1, item 5) | `composition.py:51-59` e `:560-591` montam o verificador padrão. A CL-09 do develop ainda o dá como ausente | Código e este texto. A CL-09 se corrige em pedido próprio | D-7 (mensagem do owner à sessão D) |
+| X-8 | Docstrings descrevem o estado anterior à opção B | `composition.py:9-11`, `:52-56` e `:563-565`; `drivers/verifier_tools.py:1-86`; `adapters/dev_verifier.py:3-4` e `:13`; `adapters/trust_policy.py:28-30` | Texto. Sem efeito em comportamento | D-1 |
+| X-9 | O conteúdo do §4.1 chega ao relatório | `records()` sem leitor (`adapters/verifier.py:690-692`) | Lacuna, não divergência: depende da CL-09 aceita (§4.3) | P-2 = forma 1 |
+
+## 13. Fatos de serviço citados e fontes
+
+Cada comportamento de ferramenta ou serviço citado neste texto tem fonte oficial no código da versão pinada ou na documentação do fornecedor. Foi lido em 2026-11-09. "Não confirmado" marca o que ficou sem fonte.
+
+| Id | Fato | Fonte |
+| --- | --- | --- |
+| S1 | Cosign v3.1.3: `verify --local-image` encontra os bundles num layout OCI pela entrada de `index.json` com `kind=dev.cosignproject.cosign/image`, procura em `blobs/sha256` manifestos de referrer com `subject` igual ao alvo e camadas `application/vnd.dev.sigstore.bundle…`, e falha com "no valid bundles found in local layout" sem bundle válido. Sem a anotação, volta em silêncio ao caminho legado. Com `--local-image`, o formato é detectado, não lido do flag | `sigstore/cosign` v3.1.3, `pkg/cosign/verify.go` (`getLocalBundleDescriptors`, L1849-L1921) e `cmd/cosign/cli/verify/verify.go` L151-L156 |
+| S2 | Cosign v3.1.3: `--new-bundle-format` tem padrão `true` em `sign`, `attest` e `verify` | `cmd/cosign/cli/options/sign.go` L161, `attest.go` L129, `verify.go` L75, na mesma tag |
+| S3 | Cosign v3.1.3: `trusted-root create --with-default-services` (padrão `false`) preenche o root com os serviços do TUF público. Sem ele e sem flags de serviço, as listas ficam vazias | `cmd/cosign/cli/options/trustedroot.go` L61; `cmd/cosign/cli/trustedroot/trustedroot.go` L100-L116 e L288-L291 |
+| S4 | Cosign v3.1.3: com `--trusted-root`, o material de confiança vem do arquivo e não é buscado no TUF. "Offline" é leitura do código, não texto da ajuda | `cmd/cosign/cli/options/verify.go` L71-L72 e L44; `cmd/cosign/cli/verify/common.go` L139 e L174-L182 |
+| S5 | Cosign v3.1.3: `--k8s-keychain` usa uma cadeia que inclui o auxiliar do ECR embutido. Sem ele, a cadeia padrão lê o `config.json` do Docker (ou `DOCKER_CONFIG`) e, na falta, outros arquivos de autenticação, até cair em anônimo | `cmd/cosign/cli/options/registry.go` L69-L70 e L141-L156; `google/go-containerregistry` v0.21.7, `pkg/authn/keychain.go` L95-L139 |
+| S6 | `amazon-ecr-credential-helper` v0.12.0: `AWS_ECR_DISABLE_CACHE` não vazio desliga o cache de credenciais em arquivo. Que isso valha para o auxiliar embutido no cosign é leitura do código, **não confirmada** por reprodução | `awslabs/amazon-ecr-credential-helper` v0.12.0, `README.md` L322 e `ecr-login/cache/build.go` L32-L35 |
+| S7 | Rekor, tipo `dsse`: guarda só os hashes do payload e do envelope, as assinaturas e o material de verificação, não o envelope inteiro. Os digests dos subjects são indexados para busca | `sigstore/rekor`, `pkg/types/dsse/README.md` (commit `35c4489a`) |
+| S8 | Fulcio, tokens do GitHub Actions: o Build Signer URI vem de `job_workflow_ref`; há extensões para o repositório, o commit, a ref, o evento e a Run Invocation URI. O ID do run só aparece dentro dessa URI | `sigstore/fulcio`, `docs/oid-info.md` (commit `4d394f41`), L124-L222 |
+| S9 | `sigstore-go` v1.2.2: envia o envelope DSSE como `dsse` ao Rekor v1 e como `hashedrekord` ao Rekor v2. Que caminhos do cosign v3.1.3 usam esse assinador: **não confirmado** | `sigstore/sigstore-go` v1.2.2, `pkg/sign/transparency.go` L180-L198 e L236-L246 |
+| T1 | Trivy v0.72.0: `version --format json` traz `Version` e, só quando a base tem `UpdatedAt`, `NextUpdate` e `Version` não nulos, `VulnerabilityDB` com `Version`, `NextUpdate`, `UpdatedAt` e `DownloadedAt` | `aquasecurity/trivy` v0.72.0, `pkg/commands/app.go`, `pkg/types/version.go`; `trivy-db` `pkg/metadata/metadata.go` |
+| T2 | Trivy v0.72.0: o `--db-repository` padrão é `mirror.gcr.io/aquasec/trivy-db:2` e depois `ghcr.io/aquasecurity/trivy-db:2`, em ordem. O seguinte só é tentado em erro transitório ou `BLOB_UNKNOWN` | `pkg/flag/db_flags.go`, `pkg/oci/artifact.go`; `docs/guide/configuration/db.md` |
+| T3 | Trivy v0.72.0: o caminho de `--input` é cortado no primeiro `@` e, sem `@`, no primeiro `:`. Num índice, o Trivy lê o primeiro manifesto, e `--platform` não chega ao leitor de layout OCI | `pkg/fanal/image/oci.go` L18-L29 e L52-L81; `pkg/commands/artifact/scanner.go` L59 |
+| T4 | Trivy v0.72.0: `--skip-db-update` não atualiza a base; `--offline-scan` não faz requisições para identificar dependências e não afeta a base; `--cache-backend memory` descarta o cache ao fim do processo. Nenhum deles prova ausência de rede ou de escrita | `docs/guide/references/configuration/cli/trivy_image.md`, `docs/guide/configuration/cache.md`, `docs/guide/coverage/language/java.md` |
+| A1 | ECR: `ListImageReferrers` é autorizada por `ecr:BatchGetImage`; não existe ação IAM própria | ECR API Reference, `API_ListImageReferrers`; Service Authorization Reference, Amazon ECR |
+| A2 | ECR: `GetDownloadUrlForLayer` devolve uma URL pré-assinada do S3 para a camada. `ecr:GetAuthorizationToken` não aceita recurso específico (`*`) | ECR API Reference, `API_GetDownloadUrlForLayer`; Service Authorization Reference, Amazon ECR |
+| U1 | Ubuntu 24.04: o kernel restringe user namespaces sem privilégio (`kernel.apparmor_restrict_unprivileged_userns`). O perfil padrão nega capabilities dentro do namespace. No runner hospedado, `unshare` sem privilégio falha com "Operation not permitted" (relato, sem documento oficial do runner) | Notas de versão do Ubuntu 24.04; `actions/runner-images` #10443 e #11489 (fechado sem merge) |
+| U2 | Runners hospedados do GitHub rodam com `sudo` sem senha | GitHub Docs, "GitHub-hosted runners", Administrative privileges |
+| N1 | Que o cosign e o Trivy re-hashem os blobs lidos do layout local (§9bis.3) | **Não confirmado** |
+| N2 | Que o cosign distinga, por código de saída, assinatura inválida de erro interno (§8.4) | **Não confirmado**. O texto não depende disso |
