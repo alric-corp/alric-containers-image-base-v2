@@ -216,6 +216,10 @@ class PrefetchTests(unittest.TestCase):
     def test_a_client_of_another_region_endpoint_or_retry_policy_is_refused_before_any_call(self):
         for name, options in (
                 ('another region', {'region': 'us-west-2'}),
+                # The signing region alone: the regional endpoint is right, the client signs for another region.
+                ('another signing region on the right endpoint',
+                 {'region': 'us-west-2', 'endpoint': 'https://api.ecr.us-east-1.amazonaws.com'}),
+                ('no region', {'region': None, 'endpoint': 'https://api.ecr.us-east-1.amazonaws.com'}),
                 ('a configured endpoint', {'endpoint': 'https://outro-endpoint.example.test'}),
                 ('the FIPS endpoint', {'endpoint': 'https://ecr-fips.us-east-1.amazonaws.com'}),
                 ('the dual-stack endpoint', {'endpoint': 'https://ecr.us-east-1.api.aws'}),
