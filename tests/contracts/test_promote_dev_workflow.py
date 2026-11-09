@@ -607,6 +607,18 @@ COHERENCE = (KEYS_FAILS, OUTCOME_FAILS, ERROR_FAILS, PLAN_FAILS, EXECUTION_FAILS
 # CL-09 §8.4 in inspect: the code that each reconciliation class asks for.
 CLASS_CODES = {'COMPLETE': 0, 'NOT_STARTED': 0, 'FAILED': 1, 'PROMOTED_UNVERIFIED': 3, 'PROMOTED_INCOMPLETE': 3,
                'INCOMPLETE': 3, 'INDETERMINATE': 3, 'CONFLICT': 3, 'V1_HOLD': 3}
+# Slice 6a (#85), CL-09 at 879b339: the top-level keys of §9.2 (L699-L717) without verifier, the schema 1;
+# the schema 2 is the same plus verifier (L719, §9.10 L917).
+REPORT_KEYS = {'record', 'schema_version', 'command', 'environment', 'op_id', 'window', 'exit_code', 'outcome',
+               'provenance', 'configuration', 'preflight', 'gates', 'plan', 'execution', 'reconciliation', 'error'}
+# The results of a call of §9.8 (L869).
+CALL_RESULTS = ('PASSED', 'FAILED', 'INDETERMINATE', 'ACCESS_DENIED', 'STOPPED', 'DEFECT')
+# The names of the checks of the schema 2, in the order of the checker.
+VERSION_FAILS, TOP_FAILS = 'schema_version is 1 or 2', 'the top-level keys are those of its schema_version'
+VERIFIER_CHECKS = (NULL_FAILS, OBJECT_FAILS, FORM_FAILS, CHANNEL_FAILS) = (
+    'verifier is null where no composition calls verify',
+    'verifier is an object in a promote with the composition created',
+    'verifier has the closed form of its calls and channel', 'verifier.channel is not NOT_PROVIDED in a promote')
 
 
 def _release(ref=REF):
@@ -652,6 +664,39 @@ def _reconciliation(*operations):
 def _error(kind='DEFECT'):
     """An error block of CL-09 §9.2."""
     return {'kind': kind, 'type': None, 'detail': 'synthetic'}
+
+
+def _call(sequence=1, result='PASSED', channel='PROVIDED'):
+    """One call of CL-09 §9.8 (L863-L871), in the shape of the example of §9.7: an image of the release,
+    TRUST and SCAN as returned for PASSED and FAILED (detail only in FAILED), no gates otherwise (an
+    exception or a refusal, L870), and evidence only with PROVIDED (L871). The values are synthetic: the
+    checker reads the form, not the evidence (§9.9, item 5, stays with the composition)."""
+    image = _release()['images'][(sequence - 1) % 2]
+    gates = {'PASSED': [{'detail': None, 'gate': 'TRUST', 'status': 'PASSED'},
+                        {'detail': None, 'gate': 'SCAN', 'status': 'PASSED'}],
+             'FAILED': [{'detail': 'TRUST refused.', 'gate': 'TRUST', 'status': 'FAILED'},
+                        {'detail': None, 'gate': 'SCAN', 'status': 'PASSED'}]}.get(result, [])
+    tool = {'cosign': '2.4.1', 'trivy': '0.58.0'}
+    evidence = None if channel != 'PROVIDED' else {
+        'cause': 'INFRASTRUCTURE' if result == 'INDETERMINATE' else None,
+        **{name: {'executed': version, 'pinned': version, 'source': 'RUNNING_TOOL'} for name, version in tool.items()},
+        'vulnerability_db': {'digest': None, 'downloaded_at': '2026-11-04T11:00:00.000000Z', 'source': 'RUNNING_TOOL',
+                             'updated_at': '2026-11-04T08:00:00.000000Z', 'version': '2'}}
+    return {'environment': 'DEV', 'evidence': evidence, 'gates': gates, 'image': image, 'op_id': OP, 'result': result,
+            'sequence': sequence}
+
+
+def _verifier(channel='PROVIDED', results=('PASSED', 'PASSED')):
+    """A verifier section of CL-09 §9.8 (L855): one call per result, in order."""
+    return {'calls': [_call(sequence, result, channel) for sequence, result in enumerate(results, start=1)],
+            'channel': channel}
+
+
+def _schema_2(report, verifier=None):
+    """The schema 2 of a schema 1 report (CL-09 §9.2, L719): the same keys plus verifier, nothing else."""
+    report = copy.deepcopy(report)
+    report.update(schema_version=2, verifier=copy.deepcopy(verifier))
+    return report
 
 
 class CheckReportTests(unittest.TestCase):
@@ -767,7 +812,7 @@ class CheckReportTests(unittest.TestCase):
             (change(('environment',), 'HOM'), 'environment is DEV'),
             (change(('command',), 'promote'), 'command is the command of this step'),
             (change(('record',), 'other'), 'record is operation-report'),
-            (change(('schema_version',), True), 'schema_version is 1'),
+            (change(('schema_version',), True), 'schema_version is 1 or 2'),
             (change(('exit_code',), 1), 'exit_code is the exit status of the process'),
             (change(('exit_code',), False), 'exit_code is the exit status of the process'),
             (change(('provenance', 'operator'), 'github-r4100-a2-3-promote'),
@@ -948,7 +993,7 @@ class CheckReportTests(unittest.TestCase):
         cases += [({'error': error}, [ERROR_FAILS]) for error in (
             {'kind': 'DEFECT', 'type': 'TypeError', 'detail': 'synthetic'}, _error('PLAN'), _error('GATES'),
             _error('unexpected'), {}, 'null', 'DEFECT', [])]
-        cases += [({'outcome': KeyError}, [KEYS_FAILS, OUTCOME_FAILS]), ({'error': KeyError}, [KEYS_FAILS]),
+        cases += [({'outcome': KeyError}, [TOP_FAILS, KEYS_FAILS, OUTCOME_FAILS]), ({'error': KeyError}, [TOP_FAILS, KEYS_FAILS]),
                   ({'outcome': 'DEFECT', 'error': _error()}, [OUTCOME_FAILS, ERROR_FAILS])]
         for mode, command, label in MODES:
             verdict = 'NO_GO' if mode.endswith('-go') else 'inconsistent report'
@@ -1007,8 +1052,8 @@ class CheckReportTests(unittest.TestCase):
                 self.assertEqual((code, summary['failed']), (1, failures))
                 for failure in failures:
                     self.assertIn(f'::error::inconsistent report: {failure}', out)
-        for key, failures in (('execution', [KEYS_FAILS, EXECUTION_FAILS, GATES_FAILS]),
-                              ('gates', [KEYS_FAILS, GATES_FAILS, AGGREGATE_FAILS])):
+        for key, failures in (('execution', [TOP_FAILS, KEYS_FAILS, EXECUTION_FAILS, GATES_FAILS]),
+                              ('gates', [TOP_FAILS, KEYS_FAILS, GATES_FAILS, AGGREGATE_FAILS])):
             report = self._report('promote', '3-promote')
             del report[key]
             with self.subTest(missing=key):
@@ -1354,6 +1399,237 @@ class CheckReportTests(unittest.TestCase):
             self.assertEqual(self.main(['inspect-go', 'r', '0', str(self.record), *[f'{k}=v' for k in (
                 'command', 'op_id', 'window', 'session', 'config_sha256', 'sha', 'version', 'policies', 'release')]]), 2)
         self.assertFalse(self.record.exists())
+
+    # Slice 6a (#85): the schema 2 of CL-09 at 879b339 (§9.2, §9.8 and §9.10), on synthetic reports built from
+    # the schema 1 reports above, as the variant B of the KI-34 reader; no fixture file.
+
+    def _modes_2(self):
+        """(mode, label, report) of a coherent schema 2 report of each mode at 0: verifier null in the reads and
+        in plan-go, an object with PROVIDED in the promote (§9.8, L857)."""
+        return [(mode, label, _schema_2(self._mode(mode, command, label), _verifier() if mode == 'promote' else None))
+                for mode, command, label in MODES]
+
+    def _promote_2(self, exit_code, verifier, error=None, plan=True, execution=None):
+        """A schema 2 promote with the blocks that its code has by §8.2, §8.3 and §8.5: with plan False, no plan,
+        no gates and no execution (2, or 3 with PLAN); else the EXECUTABLE plan and the execution given."""
+        report = _schema_2(self._report('promote', '3-promote', exit_code), verifier)
+        report.update(error=error, execution=execution)
+        if not plan:
+            report.update(plan=None, gates=None)
+        return report
+
+    def test_6a_both_schemas_hold_in_the_four_modes(self):
+        """§9.10 (L917): a reader dispatches by schema_version; a coherent 1 and a coherent 2 hold, each with
+        exactly its keys (§9.2, L697-L719)."""
+        for mode, label, schema_2 in self._modes_2():
+            schema_1 = self._mode(mode, *[(command, label) for name, command, label in MODES if name == mode][0])
+            for version, report, keys in ((1, schema_1, REPORT_KEYS), (2, schema_2, REPORT_KEYS | {'verifier'})):
+                with self.subTest(mode=mode, schema_version=version):
+                    self.assertEqual(set(report), keys)
+                    code, summary, out = self._run(mode, report, label=label)
+                    self.assertEqual((code, summary['failed'], summary['holds']), (0, [], True))
+
+    def test_6a_an_unknown_version_is_refused_by_the_version_alone(self):
+        """§9.10 (L917) and §9.2 (L702): an int, 1 or 2; 0, 3, a text, a float, a boolean, null or no version is
+        refused, in each mode and with either key set; the keys are not judged without a version."""
+        for mode, label, schema_2 in self._modes_2():
+            schema_1 = copy.deepcopy(schema_2)
+            del schema_1['verifier']
+            schema_1['schema_version'] = 1
+            for value in (0, 3, -1, 10, '2', '1', 2.0, 1.0, True, False, None, [2], {'v': 2}, KeyError):
+                for shape, report in (('keys of 1', schema_1), ('keys of 2', schema_2)):
+                    with self.subTest(mode=mode, schema_version=repr(value), shape=shape):
+                        report = copy.deepcopy(report)
+                        if value is KeyError:
+                            del report['schema_version']
+                        else:
+                            report['schema_version'] = value
+                        verdict = 'NO_GO' if mode.endswith('-go') else 'inconsistent report'
+                        code, summary, out = self._run(mode, report, label=label)
+                        self.assertEqual((code, summary['failed']), (1, [VERSION_FAILS]))
+                        self.assertIn(f'::error::{verdict}: {VERSION_FAILS}', out)
+
+    def test_6a_no_version_is_taken_for_the_other(self):
+        """§9.10 (L917) and §9.2 (L719): a 1 with verifier, null or an object, and a 2 without verifier are refused
+        by their keys; so is a key that neither version has, or a key of both that is missing."""
+        for mode, label, schema_2 in self._modes_2():
+            schema_1 = copy.deepcopy(schema_2)
+            del schema_1['verifier']
+            schema_1['schema_version'] = 1
+            without_configuration = (copy.deepcopy(schema_1), copy.deepcopy(schema_2))
+            for report in without_configuration:
+                del report['configuration']
+            cases = {
+                'a 1 with verifier null': dict(schema_1, verifier=None),
+                'a 1 with a verifier': dict(schema_1, verifier=_verifier()),
+                'a 1 with NOT_PROVIDED': dict(schema_1, verifier=_verifier('NOT_PROVIDED')),
+                'a 2 without verifier': dict(schema_2, verifier=KeyError),
+                'a 1 with another key': dict(schema_1, extra=None),
+                'a 2 with another key': dict(schema_2, extra=None),
+                'a 1 without configuration': without_configuration[0],
+                'a 2 without configuration': without_configuration[1],
+            }
+            for name, report in cases.items():
+                with self.subTest(mode=mode, case=name):
+                    report = {key: value for key, value in report.items() if value is not KeyError}
+                    self.assertEqual(self._run(mode, report, label=label)[1]['failed'], [TOP_FAILS])
+
+    def test_6a_verifier_is_null_in_plan_and_reconcile(self):
+        """§9.8 (L857): plan and reconcile never call verify. An object there, NOT_PROVIDED included, or any other
+        value, is refused by the null rule alone: neither its form nor its channel is judged."""
+        for mode, label, report in self._modes_2():
+            if mode == 'promote':
+                continue
+            for verifier in (_verifier(), _verifier('NOT_PROVIDED'), _verifier('REFUSED', ('PASSED', 'DEFECT')),
+                             _verifier('PROVIDED', ()), {'calls': [], 'channel': 'UNKNOWN'}, {}, [], 'null', 0, False):
+                with self.subTest(mode=mode, verifier=repr(verifier)[:60]):
+                    code, summary, out = self._run(mode, dict(report, verifier=verifier), label=label)
+                    self.assertEqual((code, summary['failed']), (1, [NULL_FAILS]))
+
+    def test_6a_null_or_object_in_a_promote_by_exit_code_and_error_kind(self):
+        """§9.8 (L857), with §4.2, §7.3, §7.4 and §8.5: null when the invocation ended before the composition
+        existed (2 with CONFIGURATION or PREFLIGHT), an object with the composition created (0, 1 and 3, and 2
+        with RELEASE), either with 70. Only the verifier checks are compared here; a promote without a plan
+        fails the plan checks of the GO by itself (the Verdict refuses any code other than 0)."""
+        P, R, U = 'PROMOTED', 'REFUSED', 'UNRESOLVED'
+        blocked = dict(plan=True, execution=None)
+        rows = [
+            # (name, code, error, blocks, verifier when it is an object, failures with null, with the object)
+            ('0, executed', 0, None, dict(execution=_execution((P,))), _verifier(), [OBJECT_FAILS], []),
+            ('1, executed', 1, None, dict(execution=_execution((P, R))), _verifier('PROVIDED', ('PASSED', 'FAILED')),
+             [OBJECT_FAILS], []),
+            ('3, executed', 3, None, dict(execution=_execution((P, U))), _verifier(), [OBJECT_FAILS], []),
+            ('1, BLOCKED', 1, None, blocked, _verifier('PROVIDED', ()), [OBJECT_FAILS], []),
+            ('3, PLAN', 3, _error('PLAN'), dict(plan=False), _verifier('PROVIDED', ()), [OBJECT_FAILS], []),
+            ('2, RELEASE', 2, _error('RELEASE'), dict(plan=False), _verifier('PROVIDED', ()), [OBJECT_FAILS], []),
+            ('2, CONFIGURATION', 2, _error('CONFIGURATION'), dict(plan=False), _verifier('PROVIDED', ()), [],
+             [NULL_FAILS]),
+            ('2, PREFLIGHT', 2, _error('PREFLIGHT'), dict(plan=False), _verifier('PROVIDED', ()), [], [NULL_FAILS]),
+            ('70, before or after', 70, _error(), dict(plan=False), _verifier('PROVIDED', ()), [], []),
+            ('70, the refusal of §9.9 item 6', 70,
+             {'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-4'}, dict(execution=None),
+             _verifier('REFUSED', ('PASSED', 'DEFECT')), [], []),
+        ]
+        for name, code, error, blocks, verifier, with_null, with_object in rows:
+            for value, expected in ((None, with_null), (verifier, with_object)):
+                with self.subTest(case=name, verifier='object' if value else 'null'):
+                    report = self._promote_2(code, value, error, **blocks)
+                    if blocks is blocked:
+                        report['plan']['status'] = 'BLOCKED'
+                        report['gates'] = None
+                    failed = self._run('promote', report, code, label='3-promote')[1]['failed']
+                    self.assertEqual([item for item in failed if item in VERIFIER_CHECKS], expected)
+                    if blocks.get('plan', True):
+                        self.assertEqual(failed, expected)
+
+    def test_6a_not_provided_is_refused_in_a_promote(self):
+        """§9.8 (L858) and §9.9, item 7 (L911): NOT_PROVIDED is only the injected double, never the real backend in
+        promote, the only path of the CLI. A well-formed NOT_PROVIDED is refused by its channel alone, with or
+        without calls, at each code that carries the object and in a 70."""
+        P, R = 'PROMOTED', 'REFUSED'
+        for code, execution, error in ((0, _execution((P,)), None), (1, _execution((P, R)), None),
+                                       (70, None, _error())):
+            for results in ((), ('PASSED',), ('PASSED', 'FAILED', 'INDETERMINATE')):
+                with self.subTest(code=code, calls=results):
+                    report = self._promote_2(code, _verifier('NOT_PROVIDED', results), error, execution=execution)
+                    code_, summary, out = self._run('promote', report, code, label='3-promote')
+                    self.assertEqual((code_, summary['failed']), (1, [CHANNEL_FAILS]))
+                    self.assertIn(f'::error::inconsistent report: {CHANNEL_FAILS}', out)
+
+    def test_6a_provided_and_refused_well_formed_hold_in_a_promote(self):
+        """§9.8 (L855-L871): PROVIDED with an evidence object per call, as in §9.7, and REFUSED with evidence null,
+        as §9.9, item 6, orders it, hold. Every result of L869 holds: what each one requires of the gates and of
+        the evidence is the barrier's (C-4, C-6, C-7), not read here."""
+        P, N = 'PROMOTED', 'NOT_STARTED'
+        cases = [
+            (0, _execution((P, P)), None, _verifier()),
+            (0, _execution((P,)), None, _verifier('PROVIDED', ())),
+            (3, _execution((N, N), 'ENDED', 'PORT_ERROR'), None, _verifier('PROVIDED', CALL_RESULTS)),
+            (70, None, {'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-7'},
+             _verifier('REFUSED', ('DEFECT',))),
+            (70, None, {'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-6'},
+             _verifier('REFUSED', ('PASSED', 'FAILED', 'DEFECT'))),
+            (70, None, _error(), _verifier('REFUSED', CALL_RESULTS)),
+        ]
+        for code, execution, error, verifier in cases:
+            with self.subTest(code=code, channel=verifier['channel'], calls=len(verifier['calls'])):
+                report = self._promote_2(code, verifier, error, execution=execution)
+                checker, summary, _ = self._run('promote', report, code, label='3-promote')
+                self.assertEqual((checker, summary['failed']), (0, []))
+
+    def test_6a_a_verifier_out_of_its_form_in_a_promote(self):
+        """§9.8 (L855 and L863-L871): each deviation from the form of the section or of a call is refused by the
+        form alone, at its borders."""
+        def changed(verifier=None, call=None, value=KeyError, key=None, gate=None):
+            section = _verifier()
+            target = section if call is None else section['calls'][call]
+            if gate is not None:
+                target = target['gates'][gate]
+            if key is None:
+                return value
+            if value is KeyError:
+                del target[key]
+            else:
+                target[key] = value
+            return section
+
+        def calls(*sequences):
+            section = _verifier('PROVIDED', ('PASSED',) * len(sequences))
+            for item, sequence in zip(section['calls'], sequences):
+                item['sequence'] = sequence
+            return section
+
+        cases = {'not an object': [], 'a text': 'PROVIDED', 'zero': 0, 'true': True, 'empty': {},
+                 'calls missing': changed(key='calls'), 'channel missing': changed(key='channel'),
+                 'another key': changed(key='extra', value=None)}
+        cases.update({f'channel {value!r}': changed(key='channel', value=value)
+                      for value in ('provided', 'UNKNOWN', '', None, 1, ['PROVIDED'])})
+        cases.update({f'calls {value!r}': changed(key='calls', value=value) for value in (None, {}, 'calls', 0)})
+        cases.update({f'call {value!r}': changed(key='calls', value=[value]) for value in ('call', None, [], 1)})
+        cases.update({f'call without {key}': changed(call=0, key=key) for key in (
+            'sequence', 'environment', 'op_id', 'image', 'result', 'gates', 'evidence')})
+        cases['call with another key'] = changed(call=0, key='extra', value=None)
+        cases.update({f'sequence {value!r}': changed(call=0, key='sequence', value=value)
+                      for value in (0, 2, -1, True, '1', 1.0, None)})
+        cases.update({f'sequences {sequences}': calls(*sequences) for sequences in ((2, 1), (1, 1), (1, 3), (0, 1))})
+        cases.update({f'{key} {value!r}': changed(call=1, key=key, value=value)
+                      for key in ('environment', 'op_id') for value in (None, 1, ['DEV'])})
+        cases.update({f'image {value!r}': changed(call=0, key='image', value=value) for value in (
+            None, [], 'go1-26', {'artifact': 'go1-26', 'build_tag': '041126-1200-r100-a1'},
+            {'artifact': 'go1-26', 'build_tag': '041126-1200-r100-a1', 'digest': 'sha256:' + '1' * 64, 'uri': 'x'},
+            {'artifact': 'go1-26', 'build_tag': '041126-1200-r100-a1', 'digest': None})})
+        cases.update({f'result {value!r}': changed(call=0, key='result', value=value)
+                      for value in ('PASS', 'passed', 'NOT_PROVIDED', '', None, 1)})
+        cases.update({f'gates {value!r}': changed(call=0, key='gates', value=value) for value in (None, {}, 'TRUST', 0)})
+        cases.update({f'gate {value!r}': changed(call=0, key='gates', value=[value]) for value in ('TRUST', None, [])})
+        cases.update({f'gate without {key}': changed(call=0, gate=1, key=key) for key in ('gate', 'status', 'detail')})
+        cases['gate with another key'] = changed(call=0, gate=0, key='extra', value=None)
+        cases.update({f'gate {key} {value!r}': changed(call=1, gate=0, key=key, value=value)
+                      for key, value in (('gate', None), ('gate', 1), ('status', None), ('status', True),
+                                         ('detail', 0), ('detail', ['x']))})
+        cases.update({f'PROVIDED, evidence {value!r}': changed(call=1, key='evidence', value=value)
+                      for value in (None, 'evidence', [], 0)})
+        for channel in ('REFUSED', 'NOT_PROVIDED'):
+            section = _verifier(channel, ('PASSED',))
+            section['calls'][0]['evidence'] = _call()['evidence']
+            cases[f'{channel}, evidence an object'] = section
+        for name, verifier in cases.items():
+            with self.subTest(case=name):
+                expected = [FORM_FAILS] + ([CHANNEL_FAILS] if name.startswith('NOT_PROVIDED') else [])
+                report = self._promote_2(0, verifier, execution=_execution(('PROMOTED',)))
+                code, summary, out = self._run('promote', report, label='3-promote')
+                self.assertEqual((code, summary['failed']), (1, expected))
+                self.assertIn(f'::error::inconsistent report: {FORM_FAILS}', out)
+
+    def test_6a_no_value_of_the_verifier_reaches_the_log(self):
+        """Only the names of the checks reach the log and the record, never a value of the section."""
+        verifier = _verifier('leak-channel\n::warning::x', ('PASSED',))
+        verifier['calls'][0].update(environment='leak-environment', result='leak-result')
+        report = self._promote_2(0, verifier, execution=_execution(('PROMOTED',)))
+        code, summary, out = self._run('promote', report, label='3-promote')
+        self.assertEqual((code, summary['failed']), (1, [FORM_FAILS]))
+        self.assertNotIn('leak', out)
+        self.assertNotIn('leak', self.record.read_text())
 
 
 class OptionBWorkflowTests(unittest.TestCase):

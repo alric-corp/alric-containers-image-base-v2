@@ -393,6 +393,9 @@ jobs:
           Every mode also checks that the report is coherent by CL-09 (§6.2, §8.1 to §8.5 and §9.2),
           whatever EXIT is: a coherent report with a code other than 0 holds in promote and close,
           and the step "Verdict" refuses it.
+          The report is read by its schema_version, 1 or 2, each with its own top-level keys (CL-09 at
+          879b339, §9.10); in a 2, the verifier section has the form of §9.8, null where the text puts
+          it, and never NOT_PROVIDED in a promote. The barrier of §9.9, item 5, stays with the composition.
           Exit status: 0 when every check of the mode holds (GO, in the GO/NO_GO modes), 1 when one
           fails (NO_GO), 2 on a usage error.
           """
@@ -428,6 +431,18 @@ jobs:
           READ = {'inspect-go': ('outcome', 'error', 'reconciliation'), 'close': ('outcome', 'error', 'reconciliation'),
                   'plan-go': ('outcome', 'error', 'plan', 'gates'),
                   'promote': ('outcome', 'error', 'plan', 'gates', 'execution')}
+          # CL-09 at 879b339, §9.10 (L917): readers dispatch by schema_version, and a reader of 1 does not take
+          # a 2 by tolerance. §9.2 (L697-L717): every key always exists, and 2 is 1 plus verifier (L719).
+          TOP_KEYS = ('record', 'schema_version', 'command', 'environment', 'op_id', 'window', 'exit_code', 'outcome',
+                      'provenance', 'configuration', 'preflight', 'gates', 'plan', 'execution', 'reconciliation', 'error')
+          SCHEMAS = {1: frozenset(TOP_KEYS), 2: frozenset(TOP_KEYS + ('verifier',))}
+          # §9.8 (L855 and L863-L871): the verifier section and each of its calls; §9.4 (L743): ImageCandidate.
+          VERIFIER_KEYS = frozenset({'calls', 'channel'})
+          CHANNELS = ('PROVIDED', 'NOT_PROVIDED', 'REFUSED')
+          CALL_KEYS = frozenset({'sequence', 'environment', 'op_id', 'image', 'result', 'gates', 'evidence'})
+          IMAGE_KEYS = frozenset({'artifact', 'build_tag', 'digest'})
+          CALL_RESULTS = ('PASSED', 'FAILED', 'INDETERMINATE', 'ACCESS_DENIED', 'STOPPED', 'DEFECT')
+          GATE_KEYS = frozenset({'gate', 'status', 'detail'})
           _ABSENT = object()
 
 
@@ -567,6 +582,41 @@ jobs:
               return 3 if 3 in codes else 1 if 1 in codes else 0
 
 
+          def _gate_form(gate):
+              """One gate of a call (CL-09 §9.8, L870): {"gate", "status", "detail"}, two texts and a text or null."""
+              return (isinstance(gate, dict) and set(gate) == GATE_KEYS and isinstance(gate['gate'], str)
+                      and isinstance(gate['status'], str) and (gate['detail'] is None or isinstance(gate['detail'], str)))
+
+
+          def verifier_form(verifier):
+              """The form of the verifier section of a schema 2 report, and only it (CL-09 at 879b339, §9.8,
+              L851-L881): {"calls", "channel"}, with the channel of the closed set (L855); each call with exactly
+              the keys of L865-L871, sequence 1, 2, 3... in the order of the list (L865), environment and op_id
+              texts, image an ImageCandidate of texts (L868, §9.4), result of the closed set (L869), gates a list
+              of {"gate", "status", "detail"} (L870), and evidence an object with PROVIDED and null otherwise
+              (L871). Not here: the barrier of §9.9, item 5 (L895-L907), which the composition applies to each
+              call before the use case receives its gates. So no call is compared with the invocation, the plan,
+              the execution or another call, and the content of the evidence is not read."""
+              if not isinstance(verifier, dict) or set(verifier) != VERIFIER_KEYS:
+                  return False
+              channel, calls = verifier['channel'], verifier['calls']
+              if not isinstance(channel, str) or channel not in CHANNELS or not isinstance(calls, list):
+                  return False
+              for position, call in enumerate(calls, start=1):
+                  if not isinstance(call, dict) or set(call) != CALL_KEYS:
+                      return False
+                  image, gates, evidence = call['image'], call['gates'], call['evidence']
+                  if (type(call['sequence']) is not int or call['sequence'] != position
+                          or not isinstance(call['environment'], str) or not isinstance(call['op_id'], str)
+                          or not isinstance(image, dict) or set(image) != IMAGE_KEYS
+                          or not all(isinstance(image[key], str) for key in IMAGE_KEYS)
+                          or not isinstance(call['result'], str) or call['result'] not in CALL_RESULTS
+                          or not isinstance(gates, list) or not all(_gate_form(gate) for gate in gates)
+                          or (not isinstance(evidence, dict) if channel == 'PROVIDED' else evidence is not None)):
+                      return False
+              return True
+
+
           def judge(mode, report, process_exit, expected, policies):
               """The names of the checks that fail; empty when every check of the mode holds."""
               if not isinstance(report, dict):
@@ -580,7 +630,10 @@ jobs:
               provenance = _object(report.get('provenance'))
               executor = _object(provenance.get('executor'))
               need(report.get('record') == 'operation-report', 'record is operation-report')
-              need(type(report.get('schema_version')) is int and report.get('schema_version') == 1, 'schema_version is 1')
+              # CL-09 §9.10 (L917): the version picks the keys; a boolean, a text or a float is no version.
+              version = report.get('schema_version') if type(report.get('schema_version')) is int else None
+              need(version in SCHEMAS, 'schema_version is 1 or 2')
+              need(version not in SCHEMAS or set(report) == SCHEMAS[version], 'the top-level keys are those of its schema_version')
               need(report.get('command') == expected['command'], 'command is the command of this step')
               need(report.get('environment') == 'DEV', 'environment is DEV')
               need(report.get('op_id') == expected['op_id'], 'op_id is the op_id of this run')
@@ -628,6 +681,23 @@ jobs:
               if mode in ('inspect-go', 'close') and code != 70 and _object(report.get('reconciliation')).get('mode') == 'inspect':
                   need(reconciliation_code(report.get('reconciliation')) == code,
                        'the reconciliation classes agree with exit_code')
+              # CL-09 §9.8 (L857): verifier is null in plan, in reconcile and in every invocation that ends before the
+              # composition exists, an exit 2 up to §4.2, step 8 (CONFIGURATION, including the missing channel of
+              # §9.9, item 7, and PREFLIGHT; §8.5). In a promote with the composition created it is an object: 0, 1
+              # and 3 come after compose (§7.4, L577-L581), and so does a 2 with RELEASE (§7.3, L570). A 70 (§8.5,
+              # L659: any other exception) can come before or after it, so either holds.
+              if version == 2 and 'verifier' in report:
+                  verifier, kind = report['verifier'], _object(report.get('error')).get('kind')
+                  if mode != 'promote' or (code == 2 and kind in ('CONFIGURATION', 'PREFLIGHT')):
+                      need(verifier is None, 'verifier is null where no composition calls verify')
+                  elif verifier is None:
+                      need(code not in (0, 1, 3) and not (code == 2 and kind == 'RELEASE'),
+                           'verifier is an object in a promote with the composition created')
+                  else:
+                      need(verifier_form(verifier), 'verifier has the closed form of its calls and channel')
+                      # §9.8 (L858) and §9.9, item 7 (L911): NOT_PROVIDED only with the injected double, never with the
+                      # real backend in promote, the only path of the CLI; absence of evidence is never success.
+                      need(_object(verifier).get('channel') != 'NOT_PROVIDED', 'verifier.channel is not NOT_PROVIDED in a promote')
               return failed
 
 
