@@ -1584,6 +1584,14 @@ class CheckReportTests(unittest.TestCase):
                  'another key': changed(key='extra', value=None)}
         cases.update({f'channel {value!r}': changed(key='channel', value=value)
                       for value in ('provided', 'UNKNOWN', '', None, 1, ['PROVIDED'])})
+        # A channel outside the set whose calls are otherwise in form (evidence null, as outside PROVIDED), so that
+        # the closed set of L855 is the only rule that refuses it.
+        for value in ('provided', 'UNKNOWN', '', 'NOT PROVIDED'):
+            section = _verifier('PROVIDED', ('PASSED',))
+            section['channel'] = value
+            section['calls'][0]['evidence'] = None
+            cases[f'channel {value!r}, evidence null'] = section
+            cases[f'channel {value!r}, no call'] = {'calls': [], 'channel': value}
         cases.update({f'calls {value!r}': changed(key='calls', value=value) for value in (None, {}, 'calls', 0)})
         cases.update({f'call {value!r}': changed(key='calls', value=[value]) for value in ('call', None, [], 1)})
         cases.update({f'call without {key}': changed(call=0, key=key) for key in (
