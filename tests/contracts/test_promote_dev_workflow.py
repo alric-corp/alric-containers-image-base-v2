@@ -426,7 +426,11 @@ class InvocationTests(unittest.TestCase):
             fetch = script.index('python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"')
             umask = script.index('umask 077')
             call = script.index(CLI)
-            discard = script.index('rm -f -- "$base/identity/$label/oidc-token"')
+            # P3-02: the trap on EXIT that removes the same file is set before the token exists;
+            # the explicit removal right after the CLI stays (the shortest life on disk).
+            trap = script.index("trap 'rm -f -- \"$base/identity/$label/oidc-token\"' EXIT")
+            discard = script.index('\nrm -f -- "$base/identity/$label/oidc-token"\n') + 1
+            self.assertLess(trap, fetch, name)
             check = script.index('check_report.py')
             self.assertLess(umask, fetch, name)
             self.assertLess(fetch, call, name)
@@ -1442,8 +1446,12 @@ class AwsSdkDependencyTests(unittest.TestCase):
         self.assertLess(self._index(self.SDK_STEP), self._index(self.FIRST_CLI_STEP))
         script = _step(self.SDK_STEP)['run']
         self.assertIn('"$base/venv/bin/python" -m pip install', script)
+        # P2-02: the pins live only in the versioned, hash-locked file, compared with the `aws`
+        # extra by tests/contracts/test_workflow_dependencies.py; the step installs from that file.
+        self.assertIn('--require-hashes --only-binary :all: --no-deps', script)
+        self.assertIn('-r "$GITHUB_WORKSPACE/pipeline/requirements/aws-sdk.txt"', script)
         for pin in self._aws_pins():
-            self.assertIn(f"'{pin}'", script)
+            self.assertNotIn(f"'{pin}'", script)
 
     def test_pip_check_and_import_version_run_in_the_cli_venv(self):
         script = _step(self.SDK_STEP)['run']
@@ -1461,7 +1469,7 @@ class AwsSdkDependencyTests(unittest.TestCase):
         script = item['run']
         self.assertIn('transitive deps', script)
         self.assertIn('PyPI', script)
-        self.assertIn('not that', script)  # pip check is consistency, not integrity
+        self.assertIn('not that', script)  # the hashes prove the bytes, not that the release is benign
 
 
 if __name__ == '__main__':

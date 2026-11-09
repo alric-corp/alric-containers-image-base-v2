@@ -234,8 +234,12 @@ jobs:
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/venv" "$base/wheel"
           python3 -m venv "$base/buildenv"
+          # P2-02 (KI-21 J2 debt; Owner D3): id-token: write job, so the build tooling comes only
+          # from the versioned, hash-locked file (the same contract as promote-dev).
           "$base/buildenv/bin/python" -m pip install --disable-pip-version-check --no-input \
-            'build==1.3.0' 'setuptools==80.9.0' 'wheel==0.45.1' || fail "the pinned build tooling did not install"
+            --require-hashes --only-binary :all: --no-deps \
+            -r "$GITHUB_WORKSPACE/pipeline/requirements/build-tooling.txt" || fail "the hash-locked build tooling did not install"
+          "$base/buildenv/bin/python" -m pip check || fail "pip check found an incomplete build tooling closure"
           env DISTROLESS_FACTORY_BUILD_MODE=pinned DISTROLESS_FACTORY_REVISION="$DISPATCH_SHA" \
             "$base/buildenv/bin/python" -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \
             || fail "the pinned wheel build failed (CL-17 §4.1)"
@@ -249,10 +253,14 @@ jobs:
       - name: Install the pinned AWS SDK for the ECR read-back
         timeout-minutes: 10
         run: |
+          # P2-02 (KI-21 J2 debt; Owner D3): id-token: write job, so the SDK and its whole closure
+          # come only from the versioned, hash-locked file (the same contract as promote-dev).
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
           "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
-            'boto3==1.43.114' 'botocore==1.43.114' 'urllib3==2.8.0' || { echo "::error::the AWS SDK did not install"; exit 1; }
+            --require-hashes --only-binary :all: --no-deps \
+            -r "$GITHUB_WORKSPACE/pipeline/requirements/aws-sdk.txt" || { echo "::error::the hash-locked AWS SDK did not install"; exit 1; }
+          "$base/venv/bin/python" -m pip check || { echo "::error::pip check found an inconsistent dependency set"; exit 1; }
 
       - name: Prepare the configuration and the identity profile
         timeout-minutes: 5
@@ -449,6 +457,9 @@ jobs:
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
           umask 077
+          # P3-02: the token leaves the disk on any exit of this shell, not only after the CLI: a
+          # trap on EXIT (a SIGKILL, the last stage of a cancellation, cannot run it).
+          trap 'rm -f -- "$base/identity/register/oidc-token"' EXIT
           python3 -I "$base/identity/register/oidc_token.py" "$base/identity/register/oidc-token"
           cd "$base/run"
           rc=0

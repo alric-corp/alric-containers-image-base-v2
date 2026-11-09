@@ -393,7 +393,8 @@ class InvocationTests(unittest.TestCase):
                          '--confirm-window "$DISPATCH_WINDOW"'):
             self.assertIn(fragment, command)
         for refused in ('--keep-objects', '--with-tls-probe', '--only'):
-            self.assertNotIn(refused, TEXT)
+            # The runner option itself: pip's --only-binary (P2-02) is another option.
+            self.assertNotRegex(TEXT, re.escape(refused) + r'(?![-A-Za-z])')
 
     def test_the_command_line_is_one_the_runner_accepts(self):
         from hosted.s3_conformance import runner

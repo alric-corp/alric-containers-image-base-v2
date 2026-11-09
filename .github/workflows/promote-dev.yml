@@ -162,17 +162,20 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/venv" "$base/wheel" "$base/build"
-          # The build venv: isolated, with the exact build backend pins of pyproject.toml. pip may
-          # reach its index ONLY for the build backend (setuptools/wheel), never for the Factory
-          # package, which is built from the local checkout and installed from the local wheel.
+          # The build venv: isolated. pip reaches its index ONLY for the build tooling, never for the
+          # Factory package, which is built from the local checkout and installed from the local wheel.
           python3 -m venv "$base/buildenv"
-          # shortcut: the build tooling pins only the top-level build/setuptools/wheel versions;
-          # their transitive deps (packaging, pyproject_hooks) are resolved by pip. Upgrade to a
-          # fully hash-locked build requirements file when KI-16 adds one. The Factory package
-          # itself never comes from an index: it is built from the checkout and installed below
-          # with --no-index --no-deps, which is the invariant CL-17 §5 requires.
+          # P2-02 (KI-21 J2 debt; Owner D3): this job has id-token: write, so code installed here
+          # could ask for the OIDC token. The build tooling comes only from the versioned,
+          # hash-locked file: every distribution of its closure, exact version and sha256, wheels
+          # only (--only-binary :all:, so no setup.py of a dependency runs), no resolution
+          # (--no-deps); pip refuses any file whose sha256 is not in the file, and pip check proves
+          # the closure is complete. Not covered: the hashes are trusted as read from PyPI on
+          # 2026-11-09; pip itself comes from the runner's Python (ensurepip of the venv).
           "$base/buildenv/bin/python" -m pip install --disable-pip-version-check --no-input \
-            'build==1.3.0' 'setuptools==80.9.0' 'wheel==0.45.1' || fail "the pinned build tooling did not install"
+            --require-hashes --only-binary :all: --no-deps \
+            -r "$GITHUB_WORKSPACE/pipeline/requirements/build-tooling.txt" || fail "the hash-locked build tooling did not install"
+          "$base/buildenv/bin/python" -m pip check || fail "pip check found an incomplete build tooling closure"
           # Build only a wheel, pinned to this commit (CL-17 §4.1). --no-isolation uses the build
           # venv's pinned backend; setup.py validates HEAD == DISPATCH_SHA and a clean checkout.
           env DISTROLESS_FACTORY_BUILD_MODE=pinned DISTROLESS_FACTORY_REVISION="$DISPATCH_SHA" \
@@ -225,18 +228,23 @@ jobs:
           # install does not pull. So every CLI command that composes an AWS path (reconcile,
           # plan, promote) would import boto3 and fail with "No module named 'boto3'" (exit 70),
           # the same gap fixed in approve-dev at 44bcd0c. This adds the SDK into the SAME
-          # $base/venv, with the same pins, before the first step that calls the CLI (GO/NO_GO 1).
+          # $base/venv, before the first step that calls the CLI (GO/NO_GO 1).
           #
-          # What this does NOT cover: the SDK's own transitive deps (jmespath, s3transfer,
-          # python-dateutil, six) are resolved by pip without a pin or a hash; the install needs
-          # PyPI to be reachable; `pip check` confirms the installed set is consistent, not that
-          # any wheel's bytes are the pinned ones (no hash check here).
+          # P2-02 (KI-21 J2 debt; Owner D3): this job has id-token: write. The SDK and ALL its
+          # transitive deps (jmespath, s3transfer, python-dateutil, six) come only from the
+          # versioned, hash-locked file pipeline/requirements/aws-sdk.txt, whose direct pins are
+          # the `aws` extra of pyproject.toml: exact versions, sha256 per file, wheels only, no
+          # resolution (--no-deps); pip refuses any file whose sha256 is not in the file, and
+          # `pip check` proves the closure is complete. What this does NOT cover: the install still
+          # needs PyPI to be reachable (an outage fails closed here); the hashes are trusted as
+          # read from PyPI on 2026-11-09, not that the upstream release itself is benign.
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
           base="$RUNNER_TEMP/factory-v2"
           "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
-            'boto3==1.43.114' 'botocore==1.43.114' 'urllib3==2.8.0' || fail "the AWS SDK did not install"
-          # pip check: the installed set is internally consistent.
+            --require-hashes --only-binary :all: --no-deps \
+            -r "$GITHUB_WORKSPACE/pipeline/requirements/aws-sdk.txt" || fail "the hash-locked AWS SDK did not install"
+          # pip check: the installed set is complete and internally consistent.
           "$base/venv/bin/python" -m pip check || fail "pip check found an inconsistent dependency set"
           # Prove the interpreter checked below is the one the CLI uses: the distroless-factory
           # entry point is a script whose shebang points at $base/venv/bin/python.
@@ -807,6 +815,9 @@ jobs:
           # CL-09 §10.6: the real start of the window, recorded once for the DEV attestation.
           [ -f "$base/reports/started_at" ] || date -u +%Y-%m-%dT%H:%M:%SZ > "$base/reports/started_at"
           umask 077
+          # P3-02: the token leaves the disk on any exit of this shell, not only after the CLI: a
+          # trap on EXIT (a SIGKILL, the last stage of a cancellation, cannot run it).
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
           python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
           cd "$base/run"
           rc=0
@@ -836,6 +847,9 @@ jobs:
             resume_args=(--resume)
           fi
           umask 077
+          # P3-02: the token leaves the disk on any exit of this shell, not only after the CLI: a
+          # trap on EXIT (a SIGKILL, the last stage of a cancellation, cannot run it).
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
           python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
           cd "$base/run"
           rc=0
@@ -887,6 +901,9 @@ jobs:
           # layouts and creates .views, and the uid-dropped tools read the blobs. umask 022 so the
           # pre-fetch writes 0755 dirs and 0644 files regardless of the step's umask.
           umask 022
+          # P3-02: the token leaves the disk on any exit of this shell, not only after the CLI: a
+          # trap on EXIT (a SIGKILL, the last stage of a cancellation, cannot run it).
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
           python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
           repository_prefix=image-base-
           for pair in "${pairs[@]}"; do
@@ -926,6 +943,9 @@ jobs:
             resume_args=(--resume)
           fi
           umask 077
+          # P3-02: the token leaves the disk on any exit of this shell, not only after the CLI: a
+          # trap on EXIT (a SIGKILL, the last stage of a cancellation, cannot run it).
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
           python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
           cd "$base/run"
           rc=0
@@ -957,6 +977,9 @@ jobs:
           label=4-close
           op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
           umask 077
+          # P3-02: the token leaves the disk on any exit of this shell, not only after the CLI: a
+          # trap on EXIT (a SIGKILL, the last stage of a cancellation, cannot run it).
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
           python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
           cd "$base/run"
           rc=0

@@ -144,8 +144,12 @@ class AwsSdkDependencyTests(unittest.TestCase):
         script = step(sdk)['run']
         # Each exact pin of the pyproject `aws` extra is installed into $base/venv.
         self.assertIn('"$base/venv/bin/python" -m pip install', script)
+        # P2-02: the pins live only in the versioned, hash-locked file, compared with the `aws`
+        # extra by tests/contracts/test_workflow_dependencies.py; the step installs from that file.
+        self.assertIn('--require-hashes --only-binary :all: --no-deps', script)
+        self.assertIn('-r "$GITHUB_WORKSPACE/pipeline/requirements/aws-sdk.txt"', script)
         for pin in self._aws_pins():
-            self.assertIn(f"'{pin}'", script)
+            self.assertNotIn(f"'{pin}'", script)
 
     def test_pip_check_and_import_version_run_in_the_cli_venv_before_the_approve(self):
         script = step('Install the pinned AWS SDK into the CLI venv')['run']
@@ -163,7 +167,7 @@ class AwsSdkDependencyTests(unittest.TestCase):
         script = step('Install the pinned AWS SDK into the CLI venv')['run']
         self.assertIn('transitive deps', script)
         self.assertIn('PyPI', script)
-        self.assertIn('not that', script)  # pip check is consistency, not integrity
+        self.assertIn('not that', script)  # the hashes prove the bytes, not that the release is benign
 
 
 if __name__ == '__main__':

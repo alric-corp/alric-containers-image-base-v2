@@ -160,9 +160,22 @@ jobs:
       - name: Install the package with the aws extra
         timeout-minutes: 10
         run: |
-          # As the CI (ci.yml): the package of this checkout with its aws extra, from the package index.
-          cd "$GITHUB_WORKSPACE" || exit 1
-          python -m pip install '.[aws]'
+          # The package of this checkout with its aws extra. P2-02 (KI-21 J2 debt; Owner D3): this job
+          # can request the OIDC token, so nothing comes from the package index without a hash. The build
+          # tooling and the AWS SDK come only from the versioned, hash-locked files (every
+          # distribution of each closure, exact version and sha256, wheels only, no resolution); the
+          # package is then built here with that tooling (--no-build-isolation, so pip fetches no
+          # build backend) and installed with --no-index --no-deps. pip check proves the closure.
+          # Not covered: the install still needs PyPI reachable; pip comes from setup-python.
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          python -m pip install --disable-pip-version-check --no-input \
+            --require-hashes --only-binary :all: --no-deps -r pipeline/requirements/build-tooling.txt
+          python -m pip install --disable-pip-version-check --no-input \
+            --require-hashes --only-binary :all: --no-deps -r pipeline/requirements/aws-sdk.txt
+          python -m pip install --disable-pip-version-check --no-input \
+            --no-index --no-deps --no-build-isolation .
+          python -m pip check
 
       - name: Check the configuration and the catalog
         timeout-minutes: 5
@@ -197,6 +210,9 @@ jobs:
           base="$RUNNER_TEMP/ki10"
           python_bin="$(command -v python)"
           umask 077
+          # P3-02: the token leaves the disk on any exit of this shell, not only after the CLI: a
+          # trap on EXIT (a SIGKILL, the last stage of a cancellation, cannot run it).
+          trap 'rm -f -- "$base/identity/oidc-token"' EXIT
           python3 -I "$GITHUB_WORKSPACE/hosted/ecr_conformance/oidc_token.py" "$base/identity/oidc-token"
           cd "$GITHUB_WORKSPACE" || exit 1
           rc=0
