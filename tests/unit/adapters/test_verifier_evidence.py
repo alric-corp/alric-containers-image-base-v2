@@ -11,6 +11,7 @@ or AWS.
 """
 from dataclasses import replace
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -21,7 +22,7 @@ from unittest import mock
 from distroless_factory import composition
 from distroless_factory.adapters.trust_policy import AcceptedSigner, CosignTrustCheck
 from distroless_factory.adapters.verifier import (
-    Conclusion, Ending, IndexObservation, Proof, ToolIsolationUnproven, ToolPins,
+    Conclusion, Ending, IndexObservation, Proof, SecretEnvironment, ToolIsolationUnproven, ToolPins,
     ToolProofUndeclared, ToolTimedOut, ToolUnavailable, ToolsArtifactVerifier, utc_microseconds,
 )
 from distroless_factory.adapters.verifier_evidence import evidence, project
@@ -34,7 +35,8 @@ from distroless_factory.lifecycle.model import Environment, GateStatus
 from distroless_factory.lifecycle.ports import AccessDenied, Indeterminate, RecordConflict
 from distroless_factory.lifecycle.usecases import execute_promotion, plan_promotion
 from tests.unit.adapters.verifier_doubles import (
-    DATABASE_DIRECTORY, PINS, PRODUCER, Credentials, Index, Judge, ScriptedTools, Trust, candidate, completion,
+    DATABASE_DIRECTORY, PINS, PRODUCER, SECRET_NAMES, Credentials, Index, Judge, ScriptedTools, Trust, candidate,
+    completion,
     cosign_version, destination, digest, trivy_report, trivy_version, verifier,
 )
 from tests.unit.composition_fakes import stand_in, wall_clock
@@ -76,6 +78,23 @@ def raw_verifier(*, trust=None, judge=None, tools=None, index=None, local_layout
                                  credentials=credentials or Credentials(), local_layout=local_layout)
 
 
+def forged(kind, **fields):
+    """An instance of a frozen or slotted type with fields its constructor would refuse."""
+    value = object.__new__(kind)
+    for name, item in fields.items():
+        object.__setattr__(value, name, item)
+    return value
+
+
+def report_with(change):
+    """A scan answer for linux/amd64 whose report document ``change`` rewrites."""
+    def answer(call):
+        document = json.loads(trivy_report(call.arguments[-1], 'linux/amd64'))
+        change(document)
+        return completion(json.dumps(document).encode())
+    return answer
+
+
 # --- every raise point, its cause, and the barrier ---------------------------------------------------
 
 def scenarios():
@@ -100,6 +119,9 @@ def scenarios():
          Cause.OUTPUT_UNREADABLE),
         ('the index answered something else', verifier(index=Index(answer='an index'))[0], Indeterminate,
          Cause.OUTPUT_UNREADABLE),
+        ('the index answered platforms in another form', verifier(index=Index(answer=forged(
+            IndexObservation, environment=DEV, artifact=IMAGE.artifact, digest=IMAGE.digest,
+            platforms=['linux/amd64'])))[0], Indeterminate, Cause.OUTPUT_UNREADABLE),
         ('cosign is not available', verifier(tools=tools(cosign, ToolUnavailable('cosign')))[0], Indeterminate,
          Cause.TOOL_ABSENT),
         ('trivy is not available', verifier(tools=tools(trivy, ToolUnavailable('trivy')))[0], Indeterminate,
@@ -157,6 +179,16 @@ def scenarios():
          Indeterminate, Cause.INFRASTRUCTURE),
         ('the credentials are not a SecretEnvironment', verifier(credentials=Credentials(answer=('a', 'b')))[0],
          Indeterminate, Cause.INFRASTRUCTURE),
+        ('the credentials are malformed', verifier(credentials=Credentials(answer=forged(SecretEnvironment)))[0],
+         Indeterminate, Cause.INFRASTRUCTURE),
+        ('the credentials name another variable', verifier(credentials=Credentials(answer=forged(
+            SecretEnvironment, _items=(('TRIVY_PASSWORD', 'v'),))))[0], Indeterminate, Cause.INFRASTRUCTURE),
+        ('the credentials carry an empty value', verifier(credentials=Credentials(answer=forged(
+            SecretEnvironment, _items=tuple(zip(SECRET_NAMES, ('', 'b', 'c'))))))[0], Indeterminate,
+         Cause.INFRASTRUCTURE),
+        ('the scan held the secret without the E1 proof', verifier(tools=tools(scan, lambda call: completion(
+            trivy_report(call.arguments[-1], 'linux/amd64'), secret_never_written=False)))[0], Indeterminate,
+         Cause.INFRASTRUCTURE),
         ('the scan ended non-zero', verifier(tools=tools(scan, completion(b'', exit_code=3)))[0], Indeterminate,
          Cause.INFRASTRUCTURE),
         ('the scan report is unreadable', verifier(tools=tools(scan, completion(b'{')))[0], Indeterminate,
@@ -167,6 +199,20 @@ def scenarios():
             call.arguments[-1], 'linux/amd64', artifact_name='other'))))[0], Indeterminate, Cause.OUTPUT_UNREADABLE),
         ('the scan report shows another platform', verifier(tools=tools(scan, lambda call: completion(trivy_report(
             call.arguments[-1], 'linux/arm64'))))[0], Indeterminate, Cause.OUTPUT_UNREADABLE),
+        ('the scan report results are not a list', verifier(tools=tools(scan, report_with(
+            lambda d: d.update(Results='none'))))[0], Indeterminate, Cause.OUTPUT_UNREADABLE),
+        ('a scan result without a target', verifier(tools=tools(scan, report_with(
+            lambda d: d['Results'][0].pop('Target'))))[0], Indeterminate, Cause.OUTPUT_UNREADABLE),
+        ('the vulnerabilities are not a list', verifier(tools=tools(scan, report_with(
+            lambda d: d['Results'][0].update(Vulnerabilities='none'))))[0], Indeterminate, Cause.OUTPUT_UNREADABLE),
+        ('an unreadable vulnerability', verifier(tools=tools(scan, report_with(
+            lambda d: d['Results'][0].update(Vulnerabilities=[{'VulnerabilityID': 7}]))))[0], Indeterminate,
+         Cause.OUTPUT_UNREADABLE),
+        ('the secrets are not a list', verifier(tools=tools(scan, report_with(
+            lambda d: d['Results'][0].update(Secrets='none'))))[0], Indeterminate, Cause.OUTPUT_UNREADABLE),
+        ('an unreadable secret', verifier(tools=tools(scan, report_with(
+            lambda d: d['Results'][0].update(Secrets=[{'RuleID': 7}]))))[0], Indeterminate,
+         Cause.OUTPUT_UNREADABLE),
         ('trivy changed during the call', verifier(tools=tools(trivy, [completion(trivy_version()),
                                                                        completion(trivy_version('0.74.1'))]))[0],
          Indeterminate, Cause.TOOL_VERSION_DIFFERS),
