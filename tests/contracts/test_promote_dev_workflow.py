@@ -1621,6 +1621,61 @@ class CheckReportTests(unittest.TestCase):
                 self.assertEqual((code, summary['failed']), (1, expected))
                 self.assertIn(f'::error::inconsistent report: {FORM_FAILS}', out)
 
+    def test_6a_the_barrier_is_not_repeated(self):
+        """§9.9, item 5 (L895-L907), stays with the composition, which applies it to each call before the use case
+        receives the gates: a section in the form of §9.8 holds even when a call breaks C-2, C-3, C-5, C-6 or C-7,
+        or does not match the execution or the invocation. The checker binds the report to the run, not the
+        evidence to the backend."""
+        def provided(change, results=('PASSED', 'PASSED')):
+            section = _verifier('PROVIDED', results)
+            change(section['calls'])
+            return section
+
+        def set_(index, *path_value):
+            def change(calls):
+                *path, key, value = path_value
+                target = calls[index]
+                for step in path:
+                    target = target[step]
+                target[key] = value
+            return change
+
+        other_image = {'artifact': 'python3-14', 'build_tag': '041126-1200-r100-a1', 'digest': 'sha256:' + '9' * 64}
+        cases = {
+            'C-2, a call in another environment': provided(set_(0, 'environment', 'HOM')),
+            'a call with another op_id': provided(set_(1, 'op_id', 'op-promote-r1-a1')),
+            'C-3, an image outside the release': provided(set_(0, 'image', other_image)),
+            'C-7, PASSED without gates': provided(set_(0, 'gates', [])),
+            'C-7, PASSED with TRUST twice': provided(set_(0, 'gates', [
+                {'detail': None, 'gate': 'TRUST', 'status': 'PASSED'}] * 2)),
+            'C-7, a gate outside TRUST and SCAN': provided(set_(1, 'gates', [
+                {'detail': None, 'gate': 'OTHER', 'status': 'UNKNOWN'}])),
+            'the result against the gates': provided(set_(0, 'result', 'FAILED')),
+            'C-5, evidence with another key': provided(set_(0, 'evidence', 'extra', None)),
+            'C-5, evidence empty': provided(set_(1, 'evidence', {})),
+            'C-5, a version outside its text': provided(set_(0, 'evidence', 'trivy', 'executed', 'x' * 65)),
+            'C-6 (a), TRUST PASSED without cosign read': provided(set_(0, 'evidence', 'cosign', {
+                'executed': None, 'pinned': '2.4.1', 'source': 'NOT_DETERMINED'})),
+            'C-6 (b), SCAN PASSED without a base version': provided(set_(1, 'evidence', 'vulnerability_db', 'version',
+                                                                        None)),
+            'C-6 (c), a cause with PASSED': provided(set_(0, 'evidence', 'cause', 'INFRASTRUCTURE')),
+            'more calls than the units executed': _verifier('PROVIDED', ('PASSED',) * 5),
+        }
+        for name, verifier in cases.items():
+            with self.subTest(case=name):
+                report = self._promote_2(0, verifier, execution=_execution(('PROMOTED',)))
+                checker, summary, _ = self._run('promote', report, label='3-promote')
+                self.assertEqual((checker, summary['failed']), (0, []))
+        # A promote that never executed (BLOCKED, §8.2) whose section has calls: the relation is not read either.
+        report = self._promote_2(1, _verifier(), execution=None)
+        report['plan']['status'], report['gates'] = 'BLOCKED', None
+        self.assertEqual(self._run('promote', report, 1, label='3-promote')[1]['failed'], [])
+        # The refusal of a C-2 call, recorded with the environment it received (§9.9, items 1 and 6).
+        refused = _verifier('REFUSED', ('PASSED', 'DEFECT'))
+        refused['calls'][1]['environment'] = 'HOM'
+        report = self._promote_2(70, refused, {'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-2'})
+        self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [])
+
     def test_6a_no_value_of_the_verifier_reaches_the_log(self):
         """Only the names of the checks reach the log and the record, never a value of the section."""
         verifier = _verifier('leak-channel\n::warning::x', ('PASSED',))
