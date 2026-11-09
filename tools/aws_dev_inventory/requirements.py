@@ -212,10 +212,32 @@ def no_resource_star(facts, p):
     return '*' not in resources, 'Resource * present' if '*' in resources else 'no Resource *'
 
 
+def _is_named_exception(statement, exception):
+    """The statement is the row's named exception: ``Allow``, its ``Action`` exactly the row's actions
+    (case-insensitive, as IAM reads them) and its ``Resource`` exactly the row's one resource."""
+    actions = _as_list(statement.get('Action'))
+    if statement.get('Effect') != 'Allow' or not all(isinstance(a, str) for a in actions):
+        return False
+    return (sorted(a.lower() for a in actions) == sorted(a.lower() for a in exception['actions'])
+            and _as_list(statement.get('Resource')) == [exception['resource']])
+
+
 def arns_in_scope(facts, p):
+    """Every resource is an ARN of partition ``aws`` in the account and region (empty for the global services).
+
+    The optional ``exception`` names the one resource that is not an ARN and is accepted anyway: the X-1
+    of CL-10 §4.7, ``ecr:GetAuthorizationToken`` on ``*``. It is accepted in one statement only, the first
+    that is exactly the exception (``Allow``, those actions, that resource alone). Any other occurrence,
+    in another statement or next to another action or resource, counts as out of scope (owner decision of
+    2026-11-09: the X-1 is the only ``*`` the role may have).
+    """
     global_services = set(p.get('global_services', ['s3']))
-    bad = 0
+    exception = p.get('exception')
+    bad = accepted = 0
     for statement in _statements(facts.document(p['doc'])):
+        if exception is not None and not accepted and _is_named_exception(statement, exception):
+            accepted = 1
+            continue
         for resource in _as_list(statement.get('Resource')):
             parts = resource.split(':', 5) if isinstance(resource, str) else []
             if len(parts) != 6 or parts[0] != 'arn' or parts[1] != 'aws':
@@ -226,7 +248,10 @@ def arns_in_scope(facts, p):
                 bad += bool(region or account)
             else:
                 bad += not (region == p['region'] and account == p['account'])
-    return bad == 0, f'{bad} resources outside the account and region'
+    detail = f'{bad} resources outside the account and region'
+    if exception is not None:
+        detail += f', {accepted} statement accepted as {exception["name"]}'
+    return bad == 0, detail
 
 
 def max_size(facts, p):
@@ -422,6 +447,15 @@ PRINCIPAL_KINDS = frozenset({'principal_exists', 'principal_policy_counts', 'pri
 
 # Table ------------------------------------------------------------------------------------------
 
+def _exception_valid(exception):
+    def text(value):
+        return isinstance(value, str) and bool(value)
+    return (isinstance(exception, dict) and set(exception) == {'name', 'resource', 'actions'}
+            and text(exception['name']) and text(exception['resource'])
+            and isinstance(exception['actions'], list) and bool(exception['actions'])
+            and all(text(a) for a in exception['actions']))
+
+
 def validate(table):
     if not isinstance(table, dict) or table.get('schema') != TABLE_SCHEMA or not isinstance(table.get('rows'), list):
         raise TableError('the table has no schema or no rows list')
@@ -450,6 +484,8 @@ def validate(table):
             raise TableError(f'row {rid}: doc must be trust or inline')
         if kind == 'test_prefix' and params['check'] not in ('shape', 'disjoint_prefix', 'not_covering'):
             raise TableError(f'row {rid}: unknown test_prefix check')
+        if kind == 'arns_in_scope' and 'exception' in params and not _exception_valid(params['exception']):
+            raise TableError(f'row {rid}: exception must name itself, one resource and its actions')
         if (kind in PRINCIPAL_KINDS) != (set(applies) == {'I-07'}):
             raise TableError(f'row {rid}: principal kinds apply only to I-07, and I-07 only to them')
     return table

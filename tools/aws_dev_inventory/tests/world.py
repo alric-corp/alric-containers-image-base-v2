@@ -66,8 +66,9 @@ def repositories():
 def _synthetic_rows():
     """The parameters of each row of the synthetic requirements table, account and region filled in.
 
-    No document of the single role is versioned (CL-10 §4.6 and §4.7): the trust and the inline of
-    the synthetic world are built from these rows, never read from a file.
+    No document of the single role is versioned (CL-10 §4.6 and §4.7): the trust of the synthetic
+    world is built from these rows, and the B1 inline takes its RecordsWrite resources from them;
+    neither is read from a file.
     """
     def fill(value):
         if isinstance(value, str):
@@ -100,55 +101,64 @@ def b1_trust():
         'Action': action, 'Condition': conditions}]}
 
 
-def b1_inline():
-    """The inline the B1 applied on 2026-11-04, built from the production rows P-1 to P-4 of the table.
+B1_SIDS = ('RecordsBucket', 'RecordsRead', 'RecordsWrite', 'ImageBaseRepositories')
 
-    One statement per class, with the Sids of the read-backs; RecordsWrite holds the three P-3 rows of
-    the amendment of 2026-11-04. It has no test class on purpose (``test_inventory``).
+
+def b1_inline():
+    """The inline the B1 applied on 2026-11-04: the four production statements it had.
+
+    They are the statements of ``full_inline()`` with the Sids of ``B1_SIDS``, with RecordsWrite
+    restricted to the three P-3 rows the amendment of 2026-11-04 gave (receipts, evidence, state):
+    the B1 had no releases/, approvals/, layers, X-1 nor test class (``test_inventory``). Its SHA-256
+    in the §4.10 canonical form is the historical one (``e1d7beea…``, #20 comment 6670863031).
     """
     rows = _synthetic_rows()
-
-    def statement(sid, ids):
-        (actions,) = {tuple(rows[row]['actions']) for row in ids}
-        return {'Sid': sid, 'Effect': 'Allow', 'Action': list(actions), 'Resource': [rows[row]['resource'] for row in ids]}
-    return {'Version': '2012-10-17', 'Statement': [
-        statement('RecordsBucket', ['P-1']), statement('RecordsRead', ['P-2']),
-        statement('RecordsWrite', ['P-3-receipts', 'P-3-evidence', 'P-3-state']),
-        statement('ImageBaseRepositories', ['P-4'])]}
+    b1_write = [rows[row]['resource'] for row in ('P-3-receipts', 'P-3-evidence', 'P-3-state')]
+    statements = [s for s in full_inline()['Statement'] if s['Sid'] in B1_SIDS]
+    for statement in statements:
+        if statement['Sid'] == 'RecordsWrite':
+            statement['Resource'] = [r for r in statement['Resource'] if r in b1_write]
+    return {'Version': '2012-10-17', 'Statement': statements}
 
 
-def full_inline(test_prefix='ki11-test-'):
+def full_inline(test_prefix='distroless-v2-ki11-test-'):
     """A synthetic inline with every class of the synthetic table (for the table tests).
 
-    The synthetic table follows the CL-10 amendment of 2026-11-04, not the table of 2026-11-09
-    (CL-10 §4.7 and §4.8, with releases/, approvals/, the layers of P-4 and the exception X-1): the
-    real rows of the tool come in a KI-09 delta of their own.
+    One statement per line of the CL-10 tables at fbf5c01 (§4.7 P-1 to P-4 and X-1, §4.8 TS-1 to
+    TE-3), with the Sid, the actions and the resources of the line, in the order of the read-back of
+    2026-11-09 (#20 comment 6731211911). With the default test prefix, the SHA-256 of its
+    ``json.dumps(sort_keys=True, separators=(',', ':'))`` is the inline hash that read-back published
+    (``0eaa5dbc…``). The real rows of the tool come in a KI-09 delta of their own.
     """
     s3, ecr = 'arn:aws:s3:::', f'arn:aws:ecr:us-east-1:{ACCOUNT}:repository/'
     records = s3 + RECORDS_BUCKET
+    bucket_reads = ['s3:GetBucketPolicy', 's3:GetBucketVersioning', 's3:ListBucket', 's3:ListBucketVersions']
+    image_reads = ['ecr:BatchGetImage', 'ecr:DescribeImages', 'ecr:DescribeRepositories']
+
+    def statement(sid, actions, resources):
+        return {'Sid': sid, 'Effect': 'Allow', 'Action': actions, 'Resource': resources}
     return {'Version': '2012-10-17', 'Statement': [
-        {'Sid': 'P1', 'Effect': 'Allow', 'Resource': [records],
-         'Action': ['s3:GetBucketPolicy', 's3:GetBucketVersioning', 's3:ListBucket', 's3:ListBucketVersions']},
-        {'Sid': 'P2', 'Effect': 'Allow', 'Resource': [records + '/v2/*'], 'Action': ['s3:GetObject', 's3:GetObjectVersion']},
-        {'Sid': 'P3', 'Effect': 'Allow', 'Action': ['s3:PutObject'],
-         'Resource': [records + '/v2/DEV/receipts/*', records + '/v2/DEV/evidence/*', records + '/v2/DEV/state/*']},
-        {'Sid': 'P4', 'Effect': 'Allow', 'Resource': [ecr + 'image-base-*'],
-         'Action': ['ecr:BatchGetImage', 'ecr:DescribeImages', 'ecr:DescribeRepositories', 'ecr:PutImage']},
-        {'Sid': 'TS1', 'Effect': 'Allow', 'Resource': [s3 + CONFORMANCE_BUCKET, s3 + CONFORMANCE_UNVERSIONED_BUCKET],
-         'Action': ['s3:GetBucketPolicy', 's3:GetBucketVersioning', 's3:ListBucket', 's3:ListBucketVersions']},
-        {'Sid': 'TS2', 'Effect': 'Allow',
-         'Resource': [s3 + CONFORMANCE_BUCKET + '/runs/*', s3 + CONFORMANCE_UNVERSIONED_BUCKET + '/runs/*'],
-         'Action': ['s3:DeleteObject', 's3:DeleteObjectVersion', 's3:GetObject', 's3:GetObjectVersion', 's3:PutObject']},
-        {'Sid': 'TE1', 'Effect': 'Allow', 'Resource': [ecr + CONFORMANCE_REPOSITORY],
-         'Action': ['ecr:BatchCheckLayerAvailability', 'ecr:BatchDeleteImage', 'ecr:BatchGetImage',
-                    'ecr:CompleteLayerUpload', 'ecr:DescribeImages', 'ecr:DescribeRepositories',
-                    'ecr:InitiateLayerUpload', 'ecr:PutImage', 'ecr:UploadLayerPart']},
-        {'Sid': 'TE2', 'Effect': 'Allow', 'Resource': [ecr + ABSENT_REPOSITORY],
-         'Action': ['ecr:BatchGetImage', 'ecr:DescribeImages', 'ecr:DescribeRepositories']},
-        {'Sid': 'TE3', 'Effect': 'Allow', 'Resource': [ecr + test_prefix + '*'],
-         'Action': ['ecr:BatchCheckLayerAvailability', 'ecr:BatchDeleteImage', 'ecr:BatchGetImage',
-                    'ecr:CompleteLayerUpload', 'ecr:CreateRepository', 'ecr:DeleteRepository', 'ecr:DescribeImages',
-                    'ecr:DescribeRepositories', 'ecr:InitiateLayerUpload', 'ecr:PutImage', 'ecr:UploadLayerPart']},
+        statement('RecordsBucket', bucket_reads, [records]),
+        statement('RecordsRead', ['s3:GetObject', 's3:GetObjectVersion'], [records + '/v2/*']),
+        statement('RecordsWrite', ['s3:PutObject'], [records + f'/v2/DEV/{space}/*' for space in
+                                                    ('receipts', 'evidence', 'state', 'releases', 'approvals')]),
+        statement('ImageBaseRepositories', image_reads + ['ecr:PutImage'], [ecr + 'image-base-*']),
+        statement('ImageBasePublishLayers', ['ecr:BatchCheckLayerAvailability', 'ecr:CompleteLayerUpload',
+                                             'ecr:InitiateLayerUpload', 'ecr:UploadLayerPart'], [ecr + 'image-base-*']),
+        statement('SignVerifyReadLayers', ['ecr:GetDownloadUrlForLayer'], [ecr + 'image-base-*']),
+        statement('SignVerifyAuthToken', ['ecr:GetAuthorizationToken'], ['*']),
+        statement('ConformanceTestBuckets', bucket_reads, [s3 + CONFORMANCE_BUCKET, s3 + CONFORMANCE_UNVERSIONED_BUCKET]),
+        statement('ConformanceTestObjects',
+                  ['s3:DeleteObject', 's3:DeleteObjectVersion', 's3:GetObject', 's3:GetObjectVersion', 's3:PutObject'],
+                  [s3 + CONFORMANCE_BUCKET + '/runs/*', s3 + CONFORMANCE_UNVERSIONED_BUCKET + '/runs/*']),
+        statement('Ki10ConformanceRead', image_reads, [ecr + CONFORMANCE_REPOSITORY, ecr + ABSENT_REPOSITORY]),
+        statement('Ki10ConformanceWrite', ['ecr:BatchCheckLayerAvailability', 'ecr:BatchDeleteImage',
+                                           'ecr:CompleteLayerUpload', 'ecr:InitiateLayerUpload', 'ecr:PutImage',
+                                           'ecr:UploadLayerPart'], [ecr + CONFORMANCE_REPOSITORY]),
+        statement('Ki11TestRepositories', ['ecr:BatchCheckLayerAvailability', 'ecr:BatchDeleteImage', 'ecr:BatchGetImage',
+                                           'ecr:CompleteLayerUpload', 'ecr:CreateRepository', 'ecr:DeleteRepository',
+                                           'ecr:DescribeImages', 'ecr:DescribeRepositories', 'ecr:InitiateLayerUpload',
+                                           'ecr:PutImage', 'ecr:UploadLayerPart'], [ecr + test_prefix + '*']),
     ]}
 
 

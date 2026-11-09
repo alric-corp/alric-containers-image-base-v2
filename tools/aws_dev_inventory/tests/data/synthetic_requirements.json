@@ -1,6 +1,6 @@
 {
   "schema": "factory-distroless.ki09-role-requirements.v1",
-  "source": "synthetic test table: every line of the CL-10 amendment \u00a74.10 map (07611e5), not a contract",
+  "source": "synthetic test table: every line of the CL-10 \u00a74.10 map, with the tables of \u00a74.7 to \u00a74.9 at fbf5c01, not a contract; a row whose source names 07611e5 is unchanged since that amendment",
   "rows": [
     {
       "id": "T-R1",
@@ -333,11 +333,15 @@
       ],
       "blocking": true,
       "reading": "GetRolePolicy",
-      "kind": "no_resource_star",
+      "kind": "actions_exactly_on_resource",
       "params": {
-        "doc": "inline"
+        "doc": "inline",
+        "resource": "*",
+        "actions": [
+          "ecr:GetAuthorizationToken"
+        ]
       },
-      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+      "source": "CL-10 at fbf5c01: \u00a74.7 RG-3 (:444) and the \u00a74.10 RG-3 predicate (:588): Resource * only in the X-1 statement, which has only ecr:GetAuthorizationToken"
     },
     {
       "id": "RG-3-resources",
@@ -352,22 +356,25 @@
       "params": {
         "doc": "inline",
         "resources": [
+          "*",
           "arn:aws:ecr:{region}:{account}:repository/distroless-v2-conformance",
           "arn:aws:ecr:{region}:{account}:repository/distroless-v2-conformance-absent",
+          "arn:aws:ecr:{region}:{account}:repository/distroless-v2-ki11-test-*",
           "arn:aws:ecr:{region}:{account}:repository/image-base-*",
-          "arn:aws:ecr:{region}:{account}:repository/ki11-test-*",
           "arn:aws:s3:::{account}-distroless-v2-conformance-dev",
           "arn:aws:s3:::{account}-distroless-v2-conformance-dev/runs/*",
           "arn:aws:s3:::{account}-distroless-v2-conformance-unversioned-dev",
           "arn:aws:s3:::{account}-distroless-v2-conformance-unversioned-dev/runs/*",
           "arn:aws:s3:::{account}-distroless-v2-records-dev",
           "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/*",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/approvals/*",
           "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/evidence/*",
           "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/receipts/*",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/releases/*",
           "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/state/*"
         ]
       },
-      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+      "source": "CL-10 at fbf5c01: every resource of the \u00a74.7 and \u00a74.8 tables (:452-459, :477, :494-499), nothing else"
     },
     {
       "id": "RG-4",
@@ -385,9 +392,16 @@
         "region": "{region}",
         "global_services": [
           "s3"
-        ]
+        ],
+        "exception": {
+          "name": "X-1",
+          "resource": "*",
+          "actions": [
+            "ecr:GetAuthorizationToken"
+          ]
+        }
       },
-      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+      "source": "CL-10 at fbf5c01: \u00a74.7 RG-4 (:445) and the \u00a74.10 RG-4 predicate (:589); the * of the named exception X-1 (\u00a74.7 RG-3 :444, X-1 :477-480; \u00a74.10 RG-3 :588) is the only one accepted, in one statement: owner decision of 2026-11-09 (#77)"
     },
     {
       "id": "RG-5",
@@ -523,6 +537,44 @@
       "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
     },
     {
+      "id": "P-3-releases",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/releases/*",
+        "actions": [
+          "s3:PutObject"
+        ]
+      },
+      "source": "CL-10 at fbf5c01: \u00a74.7 P-3 RecordsWrite (:456), the five DEV spaces (:465)"
+    },
+    {
+      "id": "P-3-approvals",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/approvals/*",
+        "actions": [
+          "s3:PutObject"
+        ]
+      },
+      "source": "CL-10 at fbf5c01: \u00a74.7 P-3 RecordsWrite (:456), the five DEV spaces (:465)"
+    },
+    {
       "id": "P-4",
       "applies_to": [
         "I-04-operator",
@@ -536,13 +588,37 @@
         "doc": "inline",
         "resource": "arn:aws:ecr:{region}:{account}:repository/image-base-*",
         "actions": [
+          "ecr:BatchCheckLayerAvailability",
           "ecr:BatchGetImage",
+          "ecr:CompleteLayerUpload",
           "ecr:DescribeImages",
           "ecr:DescribeRepositories",
-          "ecr:PutImage"
+          "ecr:GetDownloadUrlForLayer",
+          "ecr:InitiateLayerUpload",
+          "ecr:PutImage",
+          "ecr:UploadLayerPart"
         ]
       },
-      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+      "source": "CL-10 at fbf5c01: \u00a74.7 P-4 ImageBaseRepositories, ImageBasePublishLayers and SignVerifyReadLayers (:457-459); the set on the resource is the union of the class lines (:434, :468)"
+    },
+    {
+      "id": "X-1",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "*",
+        "actions": [
+          "ecr:GetAuthorizationToken"
+        ]
+      },
+      "source": "CL-10 at fbf5c01: \u00a74.7 exception X-1 SignVerifyAuthToken (:477) and the \u00a74.10 class line (:591)"
     },
     {
       "id": "TS-1-versioned",
@@ -694,7 +770,7 @@
       "kind": "actions_exactly_on_resource",
       "params": {
         "doc": "inline",
-        "resource": "arn:aws:ecr:{region}:{account}:repository/ki11-test-*",
+        "resource": "arn:aws:ecr:{region}:{account}:repository/distroless-v2-ki11-test-*",
         "actions": [
           "ecr:BatchCheckLayerAvailability",
           "ecr:BatchDeleteImage",
@@ -709,7 +785,7 @@
           "ecr:UploadLayerPart"
         ]
       },
-      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+      "source": "CL-10 at fbf5c01: \u00a74.8 TE-3 Ki11TestRepositories (:499), prefix distroless-v2-ki11-test- (:505)"
     },
     {
       "id": "PR-1",
@@ -723,12 +799,15 @@
       "kind": "forbidden_on_resources",
       "params": {
         "doc": "inline",
+        "actions": [
+          "s3:*"
+        ],
         "resources": [
           "arn:aws:s3:::{account}-distroless-v2-tfstate",
           "arn:aws:s3:::{account}-distroless-v2-tfstate/dev/terraform.tfstate"
         ]
       },
-      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+      "source": "CL-10 at fbf5c01: \u00a74.9 PR-1 (:554); the S3 actions are named because the X-1 * (:477) grants only ecr:GetAuthorizationToken, which has no resource type (:479)"
     },
     {
       "id": "PR-2-delete",
@@ -749,10 +828,12 @@
         "resources": [
           "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/state/go1-26.json",
           "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/receipts/x.json",
-          "arn:aws:s3:::{account}-distroless-v2-records-dev/other"
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/other",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/releases/x.json",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/approvals/x.json"
         ]
       },
-      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+      "source": "CL-10 at fbf5c01: \u00a74.9 PR-2 (:555), no deletion in the records bucket, the new spaces included"
     },
     {
       "id": "PR-2-put",
@@ -772,10 +853,13 @@
         "resources": [
           "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/HOM/receipts/x.json",
           "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/other/x.json",
-          "arn:aws:s3:::{account}-distroless-v2-records-dev/releases/r1/manifest.json"
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/releases/r1/manifest.json",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/HOM/releases/x.json",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/HOM/approvals/x.json",
+          "arn:aws:s3:::{account}-distroless-v2-records-dev/v2/DEV/releases-old/x.json"
         ]
       },
-      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+      "source": "CL-10 at fbf5c01: \u00a74.9 PR-2 (:555), no PutObject in v2/HOM/* nor outside the five DEV spaces of P-3"
     },
     {
       "id": "PR-3",
@@ -902,11 +986,50 @@
         "actions": [
           "iam:*",
           "kms:*",
-          "sts:*",
+          "sts:*"
+        ]
+      },
+      "source": "CL-10 at fbf5c01: \u00a74.9 PR-7 (:560), no IAM, KMS or STS action"
+    },
+    {
+      "id": "PR-7-token",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "destructive_only_on",
+      "params": {
+        "doc": "inline",
+        "actions": [
+          "ecr:GetAuthorizationToken"
+        ],
+        "allowed": [
+          "*"
+        ]
+      },
+      "source": "CL-10 at fbf5c01: \u00a74.9 PR-7 (:560): ecr:GetAuthorizationToken only on Resource * (X-1, :480)"
+    },
+    {
+      "id": "PR-7-star",
+      "applies_to": [
+        "I-04-operator",
+        "R-03-operator",
+        "role"
+      ],
+      "blocking": true,
+      "reading": "GetRolePolicy",
+      "kind": "actions_exactly_on_resource",
+      "params": {
+        "doc": "inline",
+        "resource": "*",
+        "actions": [
           "ecr:GetAuthorizationToken"
         ]
       },
-      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+      "source": "CL-10 at fbf5c01: \u00a74.9 PR-7 (:560): Resource * only for ecr:GetAuthorizationToken, one action (X-1, :480)"
     },
     {
       "id": "PR-8",
@@ -930,7 +1053,7 @@
           "arn:aws:s3:::{account}-distroless-v2-conformance-dev/runs/*",
           "arn:aws:s3:::{account}-distroless-v2-conformance-unversioned-dev/runs/*",
           "arn:aws:ecr:{region}:{account}:repository/distroless-v2-conformance",
-          "arn:aws:ecr:{region}:{account}:repository/ki11-test-*"
+          "arn:aws:ecr:{region}:{account}:repository/distroless-v2-ki11-test-*"
         ],
         "per_action": {
           "s3:DeleteObject": [
@@ -943,14 +1066,14 @@
           ],
           "ecr:BatchDeleteImage": [
             "arn:aws:ecr:{region}:{account}:repository/distroless-v2-conformance",
-            "arn:aws:ecr:{region}:{account}:repository/ki11-test-*"
+            "arn:aws:ecr:{region}:{account}:repository/distroless-v2-ki11-test-*"
           ],
           "ecr:DeleteRepository": [
-            "arn:aws:ecr:{region}:{account}:repository/ki11-test-*"
+            "arn:aws:ecr:{region}:{account}:repository/distroless-v2-ki11-test-*"
           ]
         }
       },
-      "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"
+      "source": "CL-10 at fbf5c01: \u00a74.9 PR-8 (:561), with the TE-3 prefix of :505"
     },
     {
       "id": "PT-1",
