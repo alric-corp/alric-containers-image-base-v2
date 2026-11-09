@@ -357,6 +357,9 @@ class BarrierEdgeTests(unittest.TestCase):
                 trivy=ToolEvidence(Source.RUNNING_TOOL, TRIVY_PIN, None))),
             '(d) RUNNING_TOOL without a pin': (lambda: indeterminate(published()), dict(
                 trivy=ToolEvidence(Source.RUNNING_TOOL, None, TRIVY_PIN))),
+            '(d) RUNNING_TOOL without a pin, even with TOOL_VERSION_DIFFERS': (lambda: indeterminate(published()), dict(
+                cause=Cause.TOOL_VERSION_DIFFERS, cosign=AT_PIN[0], trivy=ToolEvidence(Source.RUNNING_TOOL, None,
+                                                                                         TRIVY_PIN))),
             '(d) divergent in Indeterminate with another cause': (lambda: indeterminate(published()), dict(
                 trivy=ToolEvidence(Source.RUNNING_TOOL, TRIVY_PIN, '0.59.0'))),
             '(e) database NOT_DETERMINED with a version': (lambda: indeterminate(published()), dict(
