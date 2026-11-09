@@ -199,7 +199,7 @@ Cada gate diz a evidência exigida, o estado atual com a fonte, a situação, o 
 | Evidência exigida | **[REQ]** PR mergeado em `main` com CI verde, cobrindo ADR-0001, `CONTRIBUTING.md`, proteção de branch, IaC e IAM versionados, operator com read-back independente e histórico publicado {RM:24} |
 | Estado atual | a IN-17 lista R7-01 a R7-08 e registrou, na data dela, nenhum item cumprido {I17:870}. Depois dela, a IaC entrou no `develop` e o `develop` foi publicado (L-02). Seguem ausentes a `main` e o PR (L-08, L-09), a proteção (L-03) e o CI, que não dispara na `main` {I17:86} |
 | Situação | **LACUNA** |
-| Responsável | IN-17 (plano), IN-13 (CI), [IN-14](https://github.com/alric-corp/alric-containers-image-base-v2/issues/29) (ADR-0001 e `CONTRIBUTING.md`), KI-09 (read-back da operator) {I17:874-881}; owner decide a DEC-19, a DEC-20 e a D-IN17-1 |
+| Responsável | IN-17 (plano), IN-13 (CI), [IN-14](https://github.com/alric-corp/alric-containers-image-base-v2/issues/29) (ADR-0001 e `CONTRIBUTING.md`), KI-09 (read-back da operator) {I17:874-881}; a DEC-19 e a DEC-20 estão decididas (§8.2); owner decide a D-IN17-1 |
 | Ponto de parada | cada passo que escreve no remoto precisa de autorização própria ou da regra da DEC-08 {I17:710} |
 | Janela | nenhuma janela AWS; as autorizações do GitHub são as do plano da IN-17 |
 | Resultado esperado do ensaio | o PR de R7 mergeado e os `check-runs` verdes, lidos pelo Codex. Este plano não define nem antecipa os passos da IN-17 |
