@@ -382,6 +382,15 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(raised.exception.args, ())
 
     # --- X-5, inputs: the manifest-digest resolver ----------------------------------------------
+    def test_a_keyboard_interrupt_in_a_resolver_stays_one(self):
+        def resolve(environment, artifact, digest):
+            raise KeyboardInterrupt('typed')
+        for options in ({'manifest_digests': resolve}, {'local_layout': resolve, 'trusted_root': TRUSTED_ROOT}):
+            with self.subTest(resolver=next(iter(options))):
+                with self.assertRaises(KeyboardInterrupt) as raised:
+                    self.check(FakeRunner(), **options)
+                self.assertEqual(raised.exception.args, ())
+
     def test_a_resolver_error_keeps_its_port_class_or_is_not_concluded(self):
         for error, expected in ((AccessDenied('d'), AccessDenied), (RecordIntegrityError('r'), RecordIntegrityError),
                                 (RecordConflict('c'), RecordConflict), (Indeterminate('i'), Indeterminate),

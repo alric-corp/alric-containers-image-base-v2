@@ -172,10 +172,12 @@ class ClassificationTests(unittest.TestCase):
 
     def test_no_error_of_the_call_is_absence(self):
         # BGI-04: BatchGetImage does not declare ImageNotFoundException; it is no longer absence.
+        # Only an integer status classifies (CL-13 _is_status): bool, text and float fall back.
         for status, code in ((400, 'ImageNotFoundException'), (400, 'RepositoryNotFoundException'),
                              (400, 'ThrottlingException'), (400, 'InvalidParameterException'),
                              (500, 'ServerException'), (503, 'ServiceUnavailable'), (404, 'ImageNotFoundException'),
-                             (True, 'AccessDeniedException'), ('403', 'AccessDeniedException'), (None, None)):
+                             (True, 'AccessDeniedException'), ('403', 'AccessDeniedException'),
+                             (403.0, 'AccessDeniedException'), (401.0, 'NotAuthorized'), (None, None)):
             with self.subTest(status=status, code=code):
                 self.assertEqual(self.both(StorageError(status, code, 'm')), [Indeterminate, Indeterminate])
 
