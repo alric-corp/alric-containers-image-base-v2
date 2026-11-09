@@ -31,7 +31,13 @@ How the classification decides, and what sustains each part:
   ``gates`` block of the plan (A-4) and of each promote or repair the reading consumes (A-5).
   A report is evidence only after the six checks of §6, each sustained as follows:
   1. *form*: the report shape above, ``passed`` a boolean or null, every check with the four
-     keys and a known result, no check twice and, in DEV, the three contracted checks;
+     keys and a known result, no check twice and, in DEV, the three contracted checks. The shape
+     is dispatched by ``schema_version`` (CL-09 §9.10 at 879b339f; §6, check 1, as amended by
+     the KI-34 reader on schema 2): 1 with the 16 keys of §9.2, 2 with those and ``verifier``,
+     any other value INDETERMINATE. In a schema 2 report the ``verifier`` section has the form of
+     CL-09 §9.8 and its minimal coherence with the rest of the report (see ``_verifier``);
+     ``NOT_PROVIDED`` is INDETERMINATE, since it exists only with the injected stand-in and the
+     absence of evidence is never success (CL-09 §9.9, item 7);
   2. *aggregate*: ``passed`` is what CL-09 §6.2 gives to the checks, and the exit code, its
      ``outcome`` and the ``error`` are what CL-09 §7.4, §8 and §9.2 give to that ``passed`` and
      to the rest of the report, for every ``passed``, ``true`` included: the plan by §8.2, the
@@ -55,7 +61,9 @@ How the classification decides, and what sustains each part:
   sees only the invocations it is given, so a write that ran and is not among ``writes``
   cannot supersede anything; that the ``op_id`` of a write is the run of the window's write
   workflow (A-7) is the caller's binding; and the reading by the ports (D-KI33-5 (b) by the
-  ports only, D-KI33-6 (b)) and D-KI33-5 (c) are outside this module.
+  ports only, D-KI33-6 (b)) and D-KI33-5 (c) are outside this module. The ``verifier`` section
+  gives no signal: the exit code 2 of a promote refused for want of the evidence channel is a
+  later item of KI-33 and KI-34, outside this cut.
 - **Run status (SH-01).** A hold of a run read as in progress is IN_PROGRESS. A run read as
   not in progress before the ``inspect`` began left the hold behind: FAILURE. Read after it
   began, it may have ended between the two readings: INCONCLUSIVE. Without the status, the
@@ -92,10 +100,12 @@ from distroless_factory.adapters.health_contract import (
 from distroless_factory.adapters.json_records import (
     _dump, _parse_release, _reject_constant, _unique_object, _validate_strings,
 )
-from distroless_factory.lifecycle.identity import OperationAction, OperationId, ProducerOrderUndefined, UnitId
+from distroless_factory.lifecycle.identity import (
+    BuildTag, OperationAction, OperationId, ProducerOrderUndefined, UnitId,
+)
 from distroless_factory.lifecycle.model import (
-    Approval, ArtifactState, BlockReason, Eligibility, Environment, PromotionPolicy, StableObservation,
-    TerminalReceipt, TerminalStatus,
+    Approval, ArtifactState, BlockReason, Eligibility, Environment, Gate, GateStatus, ImageCandidate, PromotionPolicy,
+    StableObservation, TerminalReceipt, TerminalStatus,
 )
 from distroless_factory.lifecycle.ports import AccessDenied, PortError, RecordConflict, RecordIntegrityError
 from distroless_factory.lifecycle.usecases import Attempt, EndCause, PlanStatus, ReconcileClass, UnitOutcome
@@ -122,6 +132,21 @@ _OUTCOMES = {0: 'DONE', 1: 'DECLINED', 2: 'INVALID_INVOCATION', 3: 'NOT_CONCLUDE
 _REPORT = {'command', 'configuration', 'environment', 'error', 'execution', 'exit_code', 'gates', 'op_id',
            'outcome', 'plan', 'preflight', 'provenance', 'reconciliation', 'record', 'schema_version',
            'window'}  # CL-09 §9.2
+# CL-09 §9.10 at 879b339f: readers dispatch by ``schema_version``; 2 is 1 plus ``verifier`` (§9.2).
+_REPORTS = {1: _REPORT, 2: _REPORT | {'verifier'}}
+# CL-09 §9.8 at 879b339f: the ``verifier`` section.
+_VERIFIER = {'calls', 'channel'}
+_CHANNELS = frozenset({'PROVIDED', 'NOT_PROVIDED', 'REFUSED'})
+_CALL = {'environment', 'evidence', 'gates', 'image', 'op_id', 'result', 'sequence'}
+_IMAGE = {'artifact', 'build_tag', 'digest'}  # CL-09 §9.4, ImageCandidate
+_CALL_RESULTS = frozenset({'PASSED', 'FAILED', 'INDETERMINATE', 'ACCESS_DENIED', 'STOPPED', 'DEFECT'})
+_GATE = {'detail', 'gate', 'status'}
+_EVIDENCE = {'cause', 'cosign', 'trivy', 'vulnerability_db'}
+_TOOL = {'executed', 'pinned', 'source'}
+_DATABASE = {'digest', 'downloaded_at', 'source', 'updated_at', 'version'}
+_SOURCES = frozenset({'RUNNING_TOOL', 'NOT_DETERMINED'})
+_CAUSES = frozenset({'INFRASTRUCTURE', 'TOOL_ABSENT', 'TOOL_VERSION_DIFFERS', 'DB_UNIDENTIFIED', 'OUTPUT_UNREADABLE'})
+_VERSION = re.compile(r'[A-Za-z0-9._+-]{1,64}')
 _PROVENANCE = {'arguments', 'caller_arn', 'config_sha256', 'executor', 'finished_at', 'operator', 'policies',
                'started_at'}  # CL-09 §9.3
 _ARGUMENTS = {'command', 'config', 'environment', 'mode', 'op_id', 'operation', 'release', 'resume', 'window'}
@@ -639,7 +664,12 @@ def _decode_report(body):
         _validate_strings(value)
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise _Malformed() from None
-    return _object(value, _REPORT)
+    # The version picks the keys (CL-09 §9.10): a 1 with ``verifier``, a 2 without it, a boolean or
+    # another version are INDETERMINATE; no version is taken for another by tolerance.
+    _check(type(value) is dict)
+    version = value.get('schema_version')
+    _check(type(version) is int and version in _REPORTS)
+    return _object(value, _REPORTS[version])
 
 
 @dataclass(frozen=True)
@@ -667,8 +697,7 @@ class _Report:
 def _report(body, environment):
     """The fields of a CL-09 §9 report the classification reads, after its shape checks."""
     document = _decode_report(body)
-    _check(document['record'] == 'operation-report')
-    _check(type(document['schema_version']) is int and document['schema_version'] == 1)
+    _check(document['record'] == 'operation-report')  # ``schema_version`` is 1 or 2 (_decode_report)
     command = document['command']
     _check(command in ('plan', 'promote', 'reconcile'))
     _check(document['environment'] == environment.value)
@@ -707,12 +736,116 @@ def _report(body, environment):
     _check(configuration is not None or all(block is None for block in blocks))
     if plan is not None:
         _check(plan['op_id'] == document['op_id'])
+    if document['schema_version'] == 2:
+        _verifier(document['verifier'], command, environment, document['op_id'], exit_code, error,
+                  document['execution'])
     preflight = document['preflight']
     return _Report(command, arguments['mode'], arguments['operation'], arguments['release'], arguments['resume'],
                    exit_code, op_id, started_at, finished_at,
                    None if error is None else error['kind'], None if error is None else error['type'],
                    gates, plan, reconciliation, execution, checks,
                    preflight.get('result') if type(preflight) is dict else None, provenance['config_sha256'])
+
+
+def _verifier(value, command, environment, op_id, exit_code, error, execution):
+    """KI-33 §6, check 1, as amended, for the ``verifier`` section of a schema 2 report: the form of
+    CL-09 §9.8 at 879b339f and its minimal coherence with the rest of the report.
+
+    - ``null`` is the section of ``plan``, of ``reconcile`` and of any invocation that ended
+      before the composition existed; ``plan`` and ``reconcile`` never call ``verify``.
+    - Each call is bound to the report: ``sequence`` 1, 2, 3… in order, and the environment and
+      ``op_id`` of the report (§9.8).
+    - ``REFUSED`` if and only if the report is the refusal of §9.9, item 6: exit 70 with
+      ``DEFECT``, ``error.type`` ``VerifierEvidenceError``, ``execution`` null and the refused
+      call last, ``DEFECT``.
+    - ``NOT_PROVIDED`` is INDETERMINATE even when well formed (§9.9, item 7).
+
+    What this does not cover: whether the evidence sustains each gate (C-6 (a) and (b)), that the
+    images are those of the plan (C-3), the identity of the evidence (C-1, C-5) and how each call
+    relates to the units of ``execution``. Those are the barrier of §9.9, item 5, which the
+    composition applies before the use case receives the gates; repeating them here would bind
+    the reader to the backend. That the evidence is true, and that the free text of ``detail``
+    and of the base ``digest`` holds no secret, are the backend's (§9.8, declared limit). No value
+    of this section reaches the health report."""
+    refusal = error is not None and error['type'] == 'VerifierEvidenceError'
+    if value is None:
+        _check(not refusal)
+        return
+    _check(command == 'promote')
+    section = _object(value, _VERIFIER)
+    channel = section['channel']
+    _check(isinstance(channel, str) and channel in _CHANNELS)
+    calls = _list(section['calls'])
+    for sequence, item in enumerate(calls, start=1):
+        _call(item, sequence, environment, op_id, channel)
+    _check(channel != 'NOT_PROVIDED')
+    _check((channel == 'REFUSED') is refusal)
+    if refusal:
+        _check(exit_code == 70 and error['kind'] == 'DEFECT' and execution is None
+               and bool(calls) and calls[-1]['result'] == 'DEFECT')
+
+
+def _call(value, sequence, environment, op_id, channel):
+    """One call of CL-09 §9.8: its keys and values, the derivation of ``result`` from its gates, and
+    ``evidence`` null unless the channel is ``PROVIDED``."""
+    call = _object(value, _CALL)
+    _check(type(call['sequence']) is int and call['sequence'] == sequence)
+    _check(call['environment'] == environment.value and call['op_id'] == op_id)
+    image = _object(call['image'], _IMAGE)
+    _parse(image, lambda item: ImageCandidate(item['artifact'], item['digest'], BuildTag.parse(item['build_tag'])))
+    result = call['result']
+    _check(isinstance(result, str) and result in _CALL_RESULTS)
+    gates = []
+    for item in _list(call['gates']):
+        gate = _object(item, _GATE)
+        status = _enum(gate['status'], GateStatus)
+        detail = gate['detail']
+        # ``detail`` only in FAILED, the text the use case receives (GateResult requires it there).
+        _check(isinstance(detail, str) and detail != '' if status is GateStatus.FAILED else detail is None)
+        gates.append((_enum(gate['gate'], Gate), status))
+    if result in ('PASSED', 'FAILED'):
+        # Exactly one TRUST and one SCAN, in the order returned; FAILED if either is, else PASSED.
+        _check(sorted(gate for gate, _ in gates) == [Gate.SCAN, Gate.TRUST])
+        _check((result == 'FAILED') is any(status is GateStatus.FAILED for _, status in gates))
+    else:
+        _check(not gates)  # an exception, or a call the barrier refused, returns no gates
+    if channel == 'PROVIDED':
+        _evidence(call['evidence'], result)
+    else:
+        _check(call['evidence'] is None)
+
+
+def _evidence(value, result):
+    """The ``evidence`` of one call (CL-09 §9.8): ``cause`` not null exactly in INDETERMINATE; each
+    tool read (``RUNNING_TOOL``, both versions) or not (``NOT_DETERMINED``, ``executed`` null, the
+    known pin kept), and read and different from the pin only with ``TOOL_VERSION_DIFFERS``; the
+    base read with a version, or ``NOT_DETERMINED`` without one, and its instants in §9.4 format."""
+    evidence = _object(value, _EVIDENCE)
+    cause = evidence['cause']
+    if result == 'INDETERMINATE':
+        _check(isinstance(cause, str) and cause in _CAUSES)
+    else:
+        _check(cause is None)
+    for name in ('cosign', 'trivy'):
+        tool = _object(evidence[name], _TOOL)
+        pinned, executed = tool['pinned'], tool['executed']
+        _check(all(text is None or (isinstance(text, str) and _VERSION.fullmatch(text) is not None)
+                   for text in (pinned, executed)))
+        _check(isinstance(tool['source'], str) and tool['source'] in _SOURCES)
+        if tool['source'] == 'NOT_DETERMINED':
+            _check(executed is None)
+        else:
+            _check(executed is not None and pinned is not None)
+            _check(executed == pinned or cause == 'TOOL_VERSION_DIFFERS')
+    database = _object(evidence['vulnerability_db'], _DATABASE)
+    version = database['version']
+    _check(version is None or (isinstance(version, str) and _VERSION.fullmatch(version) is not None))
+    _check(isinstance(database['source'], str) and database['source'] in _SOURCES)
+    _check((database['source'] == 'RUNNING_TOOL') is (version is not None))
+    for moment in (database['updated_at'], database['downloaded_at']):
+        if moment is not None:
+            _instant(moment)
+    _check(database['digest'] is None or (isinstance(database['digest'], str) and database['digest'] != ''))
 
 
 def _checks(value, environment):
