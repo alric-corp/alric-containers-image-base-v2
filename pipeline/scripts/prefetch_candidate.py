@@ -22,6 +22,18 @@ v3.1.3; --new-bundle-format is the v3 default). Exit 0 on success; 1 on any dive
 closed), writing a short reason to stderr without a secret. The boto3 ECR client is built from
 the ambient session (the workflow's OIDC role); tests inject one.
 
+The ECR client and the layer URLs (ARG-CP-P2-03): the client is built with the CL-13 §3.4 Config
+of ``drivers/ecr.py`` (``client_config``: one attempt, 10 s/30 s, configured endpoint URLs
+ignored, no FIPS or dual-stack), and whatever client the factory returns is used only if its
+region is the requested one, its endpoint is the regional ECR API endpoint and its effective
+retries are one attempt in standard mode; the region itself must match the pattern of
+``drivers/ecr.py``. A layer is downloaded only from an ``https://`` URL with a host, through an
+opener that has no handler for any other scheme, no proxy handler, a certificate-verifying TLS
+context, and a redirect handler that follows only another https URL. The ECR API documents the
+answer as "the pre-signed Amazon S3 download URL" without naming the scheme (botocore 1.43.114
+service model): anything but https fails closed. None of this changes what is proven: the bytes
+of every object must still hash to its digest.
+
 Mechanism and what it does not cover: every blob and manifest is read by digest and proven
 (sha256(bytes) == digest) before it is written to the layout, and every referrer manifest is
 proven to point back at its subject, so a tampered or wrong object fails closed. ListImageReferrers
@@ -36,7 +48,11 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
+import ssl
 import sys
+import urllib.parse
+import urllib.request
 
 INDEX_MEDIA_TYPES = (
     'application/vnd.oci.image.index.v1+json',
@@ -47,6 +63,9 @@ MANIFEST_MEDIA_TYPES = (
     'application/vnd.docker.distribution.manifest.v2+json',
 )
 ACCEPTED_MEDIA_TYPES = INDEX_MEDIA_TYPES + MANIFEST_MEDIA_TYPES
+# The region pattern of drivers/ecr.py (CL-13 §3.4); the regional ECR API endpoint (EP-01).
+REGION = re.compile(r'^[a-z]{2}-[a-z]+-[0-9]$')
+DOWNLOAD_TIMEOUT_SECONDS = 120
 
 
 class PrefetchError(Exception):
@@ -55,6 +74,59 @@ class PrefetchError(Exception):
 
 def _digest_of(data: bytes) -> str:
     return 'sha256:' + hashlib.sha256(data).hexdigest()
+
+
+def _ecr_endpoint(region: str) -> str:
+    return f'https://api.ecr.{region}.amazonaws.com'
+
+
+def _client_problem(client, region: str):
+    """Why ``client`` is not the ECR client of ``region`` this script may use, or None.
+
+    Reads only the client's declared state: the region, the endpoint and the effective retries
+    (``client.meta.config.retries`` already merges the environment and the config file).
+    """
+    meta = getattr(client, 'meta', None)
+    if getattr(meta, 'region_name', None) != region:
+        return f'the ECR client is not bound to region {region}'
+    if getattr(meta, 'endpoint_url', None) != _ecr_endpoint(region):
+        return f'the ECR client endpoint is not {_ecr_endpoint(region)}'
+    retries = getattr(getattr(meta, 'config', None), 'retries', None)
+    if not isinstance(retries, dict) or type(retries.get('total_max_attempts')) is not int \
+            or retries.get('total_max_attempts') != 1 or retries.get('mode') != 'standard':
+        return 'the ECR client is not limited to one attempt in standard mode'
+    return None
+
+
+def _is_https(url) -> bool:
+    """An ``https://`` URL with a host, in printable ASCII without spaces (a pre-signed URL)."""
+    if not isinstance(url, str) or not url.startswith('https://') \
+            or not all(33 <= ord(character) <= 126 for character in url):
+        return False
+    try:
+        return bool(urllib.parse.urlsplit(url).hostname)
+    except ValueError:
+        return False
+
+
+class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to another https URL; any other target fails the pre-fetch closed."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_https(newurl):
+            fp.close()
+            raise PrefetchError('a layer download was redirected to a URL that is not https')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _opener():
+    """An opener for https only: no http, file, ftp or data handler, no proxy, verified TLS."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.UnknownHandler(), urllib.request.HTTPDefaultErrorHandler(),
+                    _HttpsOnlyRedirects(), urllib.request.HTTPErrorProcessor(),
+                    urllib.request.HTTPSHandler(context=ssl.create_default_context())):
+        opener.add_handler(handler)
+    return opener
 
 
 class Prefetcher:
@@ -98,8 +170,10 @@ class Prefetcher:
         return data
 
     def _download(self, url):
-        import urllib.request
-        with urllib.request.urlopen(url, timeout=120) as response:   # noqa: S310 - presigned ECR/S3 URL
+        """The bytes at a pre-signed layer URL: https only, the URL never in a message (it is signed)."""
+        if not _is_https(url):
+            raise PrefetchError('a layer download URL is not an https URL with a host')
+        with _opener().open(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
             return response.read()
 
     def _referrer_digests(self, subject_digest: str):
@@ -194,8 +268,10 @@ class Prefetcher:
 
 
 def _client(region):
+    """The ECR client with the CL-13 §3.4 Config of drivers/ecr.py; creating it sends no request."""
     import boto3
-    return boto3.client('ecr', region_name=region)
+    from distroless_factory.drivers.ecr import client_config
+    return boto3.client('ecr', region_name=region, config=client_config(region))
 
 
 def main(argv, client_factory=_client):
@@ -204,9 +280,14 @@ def main(argv, client_factory=_client):
         parser.add_argument(name)
     args = parser.parse_args(argv)
     layout = Path(args.out_layout)
-    layout.mkdir(parents=True, exist_ok=True)
-    client = client_factory(args.region)
     try:
+        if REGION.fullmatch(args.region) is None:
+            raise PrefetchError('the region is not a region name (drivers/ecr.py pattern)')
+        client = client_factory(args.region)
+        problem = _client_problem(client, args.region)
+        if problem is not None:
+            raise PrefetchError(problem)
+        layout.mkdir(parents=True, exist_ok=True)
         Prefetcher(client, args.registry_id, args.repository, layout).fetch(args.index_digest)
     except PrefetchError as error:
         sys.stderr.write(f'prefetch failed: {error}\n')
