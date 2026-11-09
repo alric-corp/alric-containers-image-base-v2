@@ -1,0 +1,61 @@
+{
+ "sha": "39665f5cb94f565eb2926d01b785e18038bd1858",
+ "truncated": false,
+ "tree": [
+  {
+   "path": "ca-certificates.yaml",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "1ce779e62a83af5234719d9334f68028009cfefe",
+   "size": 11562,
+   "url": "https://api.github.com/repos/wolfi-dev/os/git/blobs/1ce779e62a83af5234719d9334f68028009cfefe"
+  },
+  {
+   "path": "npm-12.yaml",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "8d48739a15970205b0ee44af6db3ee1bfef9a48f",
+   "size": 8017,
+   "url": "https://api.github.com/repos/wolfi-dev/os/git/blobs/8d48739a15970205b0ee44af6db3ee1bfef9a48f"
+  },
+  {
+   "path": "openjdk-21.yaml",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "3170ef4716333c2815e9e2c18817366239c2bebf",
+   "size": 11556,
+   "url": "https://api.github.com/repos/wolfi-dev/os/git/blobs/3170ef4716333c2815e9e2c18817366239c2bebf"
+  },
+  {
+   "path": "tzdata.yaml",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "edc5c870719dc7e123ad27478df444bdb71c4188",
+   "size": 1606,
+   "url": "https://api.github.com/repos/wolfi-dev/os/git/blobs/edc5c870719dc7e123ad27478df444bdb71c4188"
+  },
+  {
+   "path": "wolfi-baselayout.yaml",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "a31bba97d78bb0b93b45a882ec837eadd3800414",
+   "size": 3919,
+   "url": "https://api.github.com/repos/wolfi-dev/os/git/blobs/a31bba97d78bb0b93b45a882ec837eadd3800414"
+  },
+  {
+   "path": ".claude",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "e99760fe58f77d20df7a447041604c50d3deda04",
+   "url": "https://api.github.com/repos/wolfi-dev/os/git/trees/e99760fe58f77d20df7a447041604c50d3deda04"
+  },
+  {
+   "path": ".dir-locals.el",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "429d8a48993cb040cb6265ef1e52fd5c85b6aa47",
+   "size": 697,
+   "url": "https://api.github.com/repos/wolfi-dev/os/git/blobs/429d8a48993cb040cb6265ef1e52fd5c85b6aa47"
+  }
+ ]
+}

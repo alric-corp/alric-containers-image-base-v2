@@ -12,22 +12,12 @@ locals {
   conformance_unversioned_bucket_name = "712107929769-distroless-v2-conformance-unversioned-dev"
   conformance_repository_name         = "distroless-v2-conformance"
   absent_conformance_repository_name  = "distroless-v2-conformance-absent" # G8: never created
-  conformance_role_name               = "distroless-v2-dev-conformance"
   operator_role_name                  = "itau-github-repo-factory-distroless-v2"
 
   records_bucket_arn                 = "arn:aws:s3:::${local.records_bucket_name}"
   conformance_bucket_arn             = "arn:aws:s3:::${local.conformance_bucket_name}"
   conformance_unversioned_bucket_arn = "arn:aws:s3:::${local.conformance_unversioned_bucket_name}"
-  repository_arn_prefix              = "arn:aws:ecr:${local.region}:${local.account_id}:repository/"
-  image_base_repository_arns         = [for artifact in local.artifacts : "${local.repository_arn_prefix}image-base-${artifact}"]
-  conformance_repository_arn         = "${local.repository_arn_prefix}${local.conformance_repository_name}"
-  absent_conformance_repository_arn  = "${local.repository_arn_prefix}${local.absent_conformance_repository_name}"
-  conformance_role_arn               = "arn:aws:iam::${local.account_id}:role/${local.conformance_role_name}"
   operator_role_arn                  = "arn:aws:iam::${local.account_id}:role/${local.operator_role_name}"
-
-  session_name_patterns = {
-    conformance = ["kiro-*"]
-  }
 
   tags = {
     ManagedBy   = "Terraform"
@@ -49,6 +39,8 @@ locals {
     records = [
       "${local.records_bucket_arn}/v2/*/receipts/*",
       "${local.records_bucket_arn}/v2/*/evidence/*",
+      "${local.records_bucket_arn}/v2/*/releases/*",
+      "${local.records_bucket_arn}/v2/*/approvals/*",
     ]
     conformance = [
       "${local.conformance_bucket_arn}/runs/*/v2/*/receipts/*",
@@ -149,73 +141,6 @@ locals {
       local.deny_unconditional_record_write.conformance_unversioned,
       local.deny_record_write_with_other_condition.conformance_unversioned,
       local.deny_versioning_change.conformance_unversioned,
-    ]
-  }
-
-  # CL-10 section 4.6: exact IAM principals approved by the owner, in ascending order.
-  conformance_trust_policy = {
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid       = "AssumeByNamedPrincipalsWithSessionName"
-        Effect    = "Allow"
-        Principal = { AWS = sort(var.trusted_principal_arns.conformance) }
-        Action    = ["sts:AssumeRole"]
-        Condition = { StringLike = { "sts:RoleSessionName" = local.session_name_patterns.conformance } }
-      },
-    ]
-  }
-
-  # CL-10 section 4.8: conformance resources only, objects only under runs/, and three
-  # reads of the reserved absent repository, which nothing ever creates.
-  conformance_permission_policy = {
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid    = "ConformanceBuckets"
-        Effect = "Allow"
-        Action = [
-          "s3:GetBucketPolicy",
-          "s3:GetBucketVersioning",
-          "s3:ListBucket",
-          "s3:ListBucketVersions",
-        ]
-        Resource = [local.conformance_bucket_arn, local.conformance_unversioned_bucket_arn]
-      },
-      {
-        Sid    = "ConformanceObjects"
-        Effect = "Allow"
-        Action = [
-          "s3:DeleteObject",
-          "s3:DeleteObjectVersion",
-          "s3:GetObject",
-          "s3:GetObjectVersion",
-          "s3:PutObject",
-        ]
-        Resource = ["${local.conformance_bucket_arn}/runs/*", "${local.conformance_unversioned_bucket_arn}/runs/*"]
-      },
-      {
-        Sid    = "ConformanceRepository"
-        Effect = "Allow"
-        Action = [
-          "ecr:BatchCheckLayerAvailability",
-          "ecr:BatchDeleteImage",
-          "ecr:BatchGetImage",
-          "ecr:CompleteLayerUpload",
-          "ecr:DescribeImages",
-          "ecr:DescribeRepositories",
-          "ecr:InitiateLayerUpload",
-          "ecr:PutImage",
-          "ecr:UploadLayerPart",
-        ]
-        Resource = [local.conformance_repository_arn]
-      },
-      {
-        Sid      = "AbsentConformanceRepositoryRead"
-        Effect   = "Allow"
-        Action   = ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"]
-        Resource = [local.absent_conformance_repository_arn]
-      },
     ]
   }
 }

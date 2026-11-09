@@ -1,0 +1,37 @@
+=== corpo ===
+Chainguard is scheduled to remove non-latest versions of Wolfi APK packages older than 6 months from public Wolfi repositories as part of our  [https://github.com/orgs/wolfi-dev/discussions/63023] Wolfi package archive policy.
+This is the twelfth package removal notice under the new policy. The removals listed below are scheduled for September 9, 2026.
+Planned Removal Date
+Wednesday, September 9, 2026 (second Wednesday of September)
+Packages Versions Scheduled for Removal
+The full list of packages scheduled for removal is provided in the attached file:
+ [https://github.com/user-attachments/files/31033229/wolfi-withdrawn-packages-20260909.txt] wolfi-withdrawn-packages-20260909.txt
+These packages:
+Were built more than 6 months ago, and
+Are not required as dependencies for other retained packages, and
+Are not used in Chainguard Container Images.
+Why Is This Happening?
+Please reference the  [https://github.com/orgs/wolfi-dev/discussions/63023] Wolfi package archive policy announcement.
+What Do You Need To Do?
+If you pin to specific package versions, check the attached list to ensure your pinned versions are not affected.
+Update to newer package versions as needed.
+Mirror copies of older packages if you require continued access after October 13.
+Future Removal Schedule
+Removals occur monthly on the second Wednesday.
+Next Notice: September 9, 2026 - for packages scheduled to be removed on September 8, 2026.
+Questions or Help
+Paid Chainguard customers: contact your account team.
+Free users: please comment on this discussion on the Wolfi GitHub page if you have questions or comments.
+=== corpo ===
+ [https://github.com/nla33] @nla33
+There was a race condition in our tooling between enumerating which packages are in public images; which version streams are new; which version streams are non-latest; and which packages to move. This resulted  in accidental move of mariadb-12.3 and haproxy-3.4 packages which are now restored. More details is available here:
+ [https://github.com/wolfi-dev/os/commit/c5588dd3d9f360847694a6c4dc2f8cb0086d6324] c5588dd
+In the future monthly package collections we will improve tooling to prevent such race from happening again.
+Thank you for spotting this and notifying us!
+=== corpo ===
+ [https://github.com/xnox] @xnox
+Fantastic!
+Thank you very much for the prompt response, and sorry if my post came across as a bit confrontational. After rereading it, I think I could have worded it differently.
+=== corpo ===
+Garbage collection of packages in this month's batch has been completed. The full list of Wolfi garbage-collected packages:
+ [https://github.com/user-attachments/files/32067283/wolfi-withdrawn-packages.txt] wolfi-withdrawn-packages.txt

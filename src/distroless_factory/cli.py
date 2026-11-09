@@ -3,21 +3,141 @@
 The only layer that touches the process (arguments, streams, exit status). It
 renders catalog results; every rule, including an empty selection, is decided
 by the catalog domain.
+
+The operational commands ``plan``, ``promote`` and ``reconcile`` (CL-09 §7 to §9) build
+their ports through the composition root, imported only inside those commands, run the
+lifecycle use cases on them and write exactly one JSON report to standard output and a
+short summary to standard error. Exit codes are the closed table of CL-09 §8. Besides the
+calls of the use cases, the command line makes one port call of its own,
+``accepted_producers()``, once and only with ``--release`` (§7.4); the destination checks
+are not ports. The command line reads no environment variable.
 """
 import argparse
+from datetime import datetime, timezone
+import hashlib
 import json
+import re
 import sys
+import traceback
 
+from datetime import datetime as _datetime
 from distroless_factory import __version__
+from distroless_factory._build_info import REVISION
+from distroless_factory.adapters.destination import gates_passed
+from distroless_factory.adapters.receipt_codec import encode_receipt
 from distroless_factory.catalog.model import SelectionError
+from distroless_factory.lifecycle.identity import (
+    BuildTag, IdentityError, OperationAction, OperationId, ProducerIdentity, ReleaseId, ReleaseRef,
+)
+from distroless_factory.lifecycle.model import Approval, Environment, ImageCandidate, Release
+from distroless_factory.lifecycle.ports import PortError
+from distroless_factory.lifecycle.usecases import (
+    Attempt, ExecutorContext, PlanStatus, ReconcileClass, ReconcileMode, UnitOutcome, execute_promotion,
+    plan_promotion, reconcile_operation,
+)
 
 SCHEMA_VERSION = 1
 ACCEPTED, REFUSED = 0, 1  # argparse exits 2 on usage errors
 
+# CL-09 §8.1: the closed table of the operational commands.
+DONE, DECLINED, INVALID_INVOCATION, NOT_CONCLUDED, DEFECT = 0, 1, 2, 3, 70
+OUTCOMES = {DONE: 'DONE', DECLINED: 'DECLINED', INVALID_INVOCATION: 'INVALID_INVOCATION',
+            NOT_CONCLUDED: 'NOT_CONCLUDED', DEFECT: 'DEFECT'}
+REPORT_RECORD, REPORT_SCHEMA_VERSION = 'operation-report', 1
+# The sections the flow fills, each at most once; every key always exists, null when it does
+# not apply (§9.2). A section a later contract adds goes here and into its builder only.
+SECTIONS = ('configuration', 'preflight', 'gates', 'plan', 'execution', 'reconciliation', 'error')
+_UNCONCLUDED = frozenset({ReconcileClass.PROMOTED_UNVERIFIED, ReconcileClass.PROMOTED_INCOMPLETE,
+                          ReconcileClass.INCOMPLETE, ReconcileClass.INDETERMINATE, ReconcileClass.CONFLICT,
+                          ReconcileClass.V1_HOLD})
+_WINDOW = re.compile(r'[a-z0-9][a-z0-9-]{2,62}')
+_ACTIONS = list(OperationAction)
+
+
+# --- arguments (CL-09 §7.1, §7.2) ---------------------------------------------------------------
+
+def _config(text):
+    if not text:
+        raise argparse.ArgumentTypeError('must be a non-empty path')
+    return text
+
+
+def _operation_id(text):
+    try:
+        op_id = OperationId.parse(text)
+    except IdentityError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+    if op_id.action is not OperationAction.PROMOTE:
+        raise argparse.ArgumentTypeError(f'{text}: only promote operation ids (recovery is deferred, CL-05A §8)')
+    return op_id
+
+
+def _release(text):
+    """``r<run>-a<attempt>`` or ``<owner>/<name>@r<run>-a<attempt>``, the form of str(ReleaseRef)."""
+    repository, separator, release_id = text.rpartition('@')
+    try:
+        ReleaseId.parse(release_id)
+        if separator:
+            ProducerIdentity(repository, 1, 1)   # the repository text rule of the domain
+    except IdentityError as error:
+        raise argparse.ArgumentTypeError(f'{text}: {error}') from None
+    return text
+
+
+def _window(text):
+    if _WINDOW.fullmatch(text) is None:
+        raise argparse.ArgumentTypeError(f'{text!r} must match {_WINDOW.pattern}')
+    return text
+
+
+def _digest_arg(text):
+    """A sha256 index digest, ``sha256:<64 lowercase hex>``."""
+    if re.fullmatch(r'sha256:[0-9a-f]{64}', text) is None:
+        raise argparse.ArgumentTypeError(f'{text!r} must be sha256:<64 lowercase hex>')
+    return text
+
+
+def _instant_arg(text):
+    """An RFC 3339 instant with an offset (the approval time); a naive value is refused."""
+    try:
+        moment = _datetime.fromisoformat(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f'{text!r} is not an RFC 3339 date-time: {error}') from None
+    if moment.utcoffset() is None:
+        raise argparse.ArgumentTypeError(f'{text!r} needs an offset; a local date-time is refused')
+    return moment
+
+
+def version_line():
+    """CL-17 §4.2/§4.3: the program name, the version and the revision, from the one build-info
+    source. A pinned build shows ``(git <SHA>)``; a development build shows
+    ``revision unavailable`` and names no SHA. ``git`` is never run and ``.git`` is never read."""
+    suffix = f'(git {REVISION})' if REVISION is not None else 'revision unavailable'
+    return f'distroless-factory {__version__} {suffix}'
+
+
+class _VersionAction(argparse.Action):
+    """Print ``version_line()`` verbatim and exit 0.
+
+    argparse's own ``action='version'`` routes the text through HelpFormatter, which wraps it to
+    the terminal width: on a runner (``env -i``, no ``COLUMNS``) the single-line identity gains a
+    newline before ``(git <SHA>)`` and the byte-exact read-back of CL-17 §3.2.8 (V-b/R-a) fails.
+    Writing the line straight to stdout keeps the output one stable line, the same with any COLUMNS,
+    with or without a TTY, and under a pipe or a file redirection."""
+
+    def __init__(self, option_strings, dest, **kwargs):
+        kwargs.setdefault('nargs', 0)
+        kwargs.setdefault('help', 'show the program version and revision, then exit')
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        sys.stdout.write(version_line() + '\n')
+        parser.exit(0)
+
 
 def parser():
     root = argparse.ArgumentParser(prog='distroless-factory', description='Factory Distroless V2.')
-    root.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
+    root.add_argument('--version', action=_VersionAction)
     commands = root.add_subparsers(dest='command', required=True, metavar='COMMAND')
     units = commands.add_parser('units', help='release units of the catalog')
     actions = units.add_subparsers(dest='action', required=True, metavar='ACTION')
@@ -26,8 +146,58 @@ def parser():
     validate.add_argument('names', nargs='*', metavar='ARTIFACT')
     for command in (listing, validate):
         command.add_argument('--format', choices=('text', 'json'), default='text')
+    operational = {
+        'plan': commands.add_parser('plan', help='plan a promotion; reads only'),
+        'promote': commands.add_parser('promote', help='plan and execute a promotion in DEV'),
+        'reconcile': commands.add_parser('reconcile', help='inspect or repair an operation in DEV'),
+    }
+    for name, command in operational.items():
+        command.add_argument('--config', required=True, type=_config, metavar='PATH')
+        command.add_argument('--env', required=True, choices=('DEV', 'HOM') if name == 'plan' else ('DEV',))
+        command.add_argument('--op-id', required=True, type=_operation_id, metavar='OP')
+        command.add_argument('--window', required=name == 'promote', type=_window, metavar='ID')
+        if name != 'reconcile':
+            command.add_argument('--release', type=_release, metavar='REF')
+            command.add_argument('--resume', action='store_true')
+    operational['reconcile'].add_argument('--mode', choices=tuple(mode.value for mode in ReconcileMode),
+                                          default=ReconcileMode.INSPECT.value)
+    operational['reconcile'].add_argument('--operation', type=_operation_id, metavar='OP')
+    root.operational = operational
+    # The record writers of the DEV release wrappers (CL-12 recorte DEV): create-once of the
+    # Release and of the DEV approval, each read back. They touch only the records bucket, so
+    # they compose a records-only path and never need the registry or verifier backends.
+    register = commands.add_parser('register-release', help='record a Release create-once in DEV')
+    register.add_argument('--config', required=True, type=_config, metavar='PATH')
+    register.add_argument('--env', required=True, choices=('DEV',))
+    register.add_argument('--record', required=True, type=_config, metavar='PATH',
+                          help='JSON with the release fields and the provenance references')
+    approve = commands.add_parser('approve', help='record a DEV approval create-once')
+    approve.add_argument('--config', required=True, type=_config, metavar='PATH')
+    approve.add_argument('--env', required=True, choices=('DEV',))
+    approve.add_argument('--release', required=True, type=_release, metavar='REF')
+    approve.add_argument('--approver', required=True, metavar='IDENTITY')
+    approve.add_argument('--approved-at', required=True, type=_instant_arg, metavar='RFC3339')
+    # The Owner's explicit assent binds the exact release AND its member digests: the two expected
+    # index digests are checked against the registered Release before the approval is written.
+    approve.add_argument('--go-digest', required=True, type=_digest_arg, metavar='SHA256')
+    approve.add_argument('--go-dev-digest', required=True, type=_digest_arg, metavar='SHA256')
+    root.writers = {'register-release': register, 'approve': approve}
     return root
 
+
+def _combinations(args, operational):
+    """The rules between arguments (§7.2): parser.error, exit 2, before any composition."""
+    command = operational[args.command]
+    if getattr(args, 'resume', False) and args.release is None:
+        command.error('--resume needs --release (LC-41)')
+    if args.command == 'reconcile':
+        if args.mode == ReconcileMode.REPAIR.value and args.window is None:
+            command.error('--window is required with --mode repair')
+        if args.operation is not None and args.operation == args.op_id:
+            command.error('--operation must differ from --op-id')
+
+
+# --- units (unchanged) --------------------------------------------------------------------------
 
 def unit_document(unit):
     return {'unit_id': unit.unit_id, 'runtime': unit.runtime, 'dev': unit.dev,
@@ -76,14 +246,570 @@ def validate_units(catalog, names, output):
     return ACCEPTED
 
 
-def main(argv=None, *, catalog=None):
+# --- report serialization (CL-09 §9.4, §9.5) ----------------------------------------------------
+
+def _value(item):
+    return None if item is None else item.value
+
+
+def _instant(moment):
+    return None if moment is None else moment.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+
+
+def _ref(ref):
+    if ref is None:
+        return None
+    producer = ref.producer
+    return {'producer': {'owner_id': producer.owner_id, 'repository': producer.repository,
+                         'repository_id': producer.repository_id},
+            'release_id': str(ref.release_id)}
+
+
+def _text(item):
+    return None if item is None else str(item)
+
+
+def _image(image):
+    return {'artifact': image.artifact, 'build_tag': str(image.build_tag), 'digest': image.digest}
+
+
+def _release_record(release):
+    if release is None:
+        return None
+    return {'images': [_image(image) for image in release.images], 'ref': _ref(release.ref),
+            'source_sha': release.source_sha, 'units': [str(unit) for unit in release.units]}
+
+
+def _operation(operation):
+    if operation is None:
+        return None
+    return {'environment': operation.environment.value, 'op_id': str(operation.op_id), 'reason': operation.reason,
+            'release': _ref(operation.release), 'units': [str(unit) for unit in operation.units]}
+
+
+def _decision(decision):
+    return {'environment': decision.environment.value, 'ready_at': _instant(decision.ready_at),
+            'reasons': [reason.value for reason in decision.reasons], 'release': _ref(decision.release),
+            'status': decision.status.value}
+
+
+def _state(state):
+    hold = state.hold
+    return {'artifact': state.artifact, 'current': _ref(state.current), 'digest': state.digest,
+            'environment': state.environment.value,
+            'hold': None if hold is None else {'cause': hold.cause.value, 'detail': hold.detail,
+                                               'operation': _text(hold.operation), 'pending': _ref(hold.pending)},
+            'watermark': None if state.watermark is None else _ref(state.watermark.release)}
+
+
+def _stable(observation):
+    return {'artifact': observation.artifact, 'digest': observation.digest,
+            'environment': observation.environment.value}
+
+
+def _observation(observation):
+    return {'environment': observation.environment.value, 'stable': [_stable(item) for item in observation.stable],
+            'states': [_state(item) for item in observation.states], 'unit': str(observation.unit)}
+
+
+def _receipt(receipt):
+    if receipt is None:
+        return None
+    return {'completed_at': _instant(receipt.completed_at), 'detail': receipt.detail,
+            'digests': [[artifact, digest] for artifact, digest in receipt.digests],
+            'environment': receipt.environment.value, 'failed_phase': _value(receipt.failed_phase),
+            'op_id': str(receipt.op_id), 'record_sha256': hashlib.sha256(encode_receipt(receipt)).hexdigest(),
+            'release': _ref(receipt.release), 'status': receipt.status.value, 'unit': str(receipt.unit)}
+
+
+def _decision_order(decision):
+    producer, build = decision.release.producer, decision.release.release_id.build
+    return producer.repository, producer.repository_id, producer.owner_id, build.run, build.attempt
+
+
+def _history_order(receipt):
+    op_id = receipt.op_id
+    return receipt.unit.position, _ACTIONS.index(op_id.action), op_id.run.run, op_id.run.attempt
+
+
+def _plan(plan):
+    if plan is None:
+        return None
+    return {'decisions': [_decision(item) for item in sorted(plan.decisions, key=_decision_order)],
+            'environment': plan.environment.value,
+            'history': [_receipt(item) for item in sorted(plan.history, key=_history_order)],
+            'now': _instant(plan.now), 'observations': [_observation(item) for item in plan.observations],
+            'op_id': str(plan.op_id), 'operation': _operation(plan.operation), 'release': _release_record(plan.release),
+            'requested': _ref(plan.requested), 'resume': plan.resume, 'status': plan.status.value,
+            'units': [{'decision': _decision(decision), 'unit': str(unit)} for unit, decision in plan.units]}
+
+
+def _execution(report):
+    return {'aggregate_ready': report.aggregate_ready, 'attempt': report.attempt.value, 'cause': _value(report.cause),
+            'detail': report.detail, 'promoted': [str(unit) for unit in report.promoted],
+            'replan': _plan(report.replan),
+            'units': [{'confirmed': list(item.confirmed), 'effects': item.effects.value,
+                       'holds': [_state(state) for state in item.holds], 'outcome': item.outcome.value,
+                       'phase': _value(item.phase), 'reasons': list(item.reasons), 'receipt': _receipt(item.receipt),
+                       'unit': str(item.unit), 'unknown': list(item.unknown)} for item in report.units]}
+
+
+def _reconciliation(mode, operation, operations):
+    return {'mode': mode.value, 'operation': _text(operation), 'operations': [
+        {'op_id': _text(item.op_id), 'release': _ref(item.release), 'units': [
+            {'classification': unit.classification.value, 'detail': unit.detail, 'evidence': _value(unit.evidence),
+             'repaired': list(unit.repaired), 'unconfirmed': list(unit.unconfirmed), 'unit': str(unit.unit)}
+            for unit in item.units]} for item in operations]}
+
+
+def _configuration(configuration):
+    records = configuration.records
+    return {'account': configuration.account, 'authorized_window': configuration.authorized_window,
+            'clock': configuration.clock, 'environment': configuration.environment.value,
+            'fixed_now': _instant(configuration.fixed_now), 'policies_dir': configuration.policies_dir,
+            'profile': configuration.profile,
+            'records': {'base_prefix': records.base_prefix, 'bucket': records.bucket,
+                        'policy_deny_sids': list(records.policy_deny_sids)},
+            'region': configuration.region,
+            'registry': {'repository_prefix': configuration.registry.repository_prefix},
+            'role_arn': configuration.role_arn}
+
+
+def _preflight(preflight):
+    observed = preflight.observed
+    return {'detail': preflight.detail,
+            'expected': {'account': preflight.expected_account, 'role_arn': preflight.expected_role_arn},
+            'observed': None if observed is None else {'account': observed.account, 'arn': observed.arn,
+                                                       'user_id': observed.user_id},
+            'result': preflight.result.value}
+
+
+def _gates(checks, passed):
+    return {'checks': [{'check': item.check, 'detail': item.detail, 'permission': item.permission,
+                        'result': item.result.value} for item in checks], 'passed': passed}
+
+
+# --- exit codes (CL-09 §8) ----------------------------------------------------------------------
+
+def _plan_code(status, passed=None):
+    if status is PlanStatus.EXECUTABLE:
+        return DONE if passed is True else DECLINED if passed is False else NOT_CONCLUDED
+    return DONE if status is PlanStatus.NOTHING_TO_DO else DECLINED
+
+
+def promotion_code(report):
+    """§8.3, total and without overlap; an incoherent report is a defect."""
+    if report.attempt is Attempt.CONCLUDED and report.cause is None:
+        outcomes = [item.outcome for item in report.units]
+        if any(outcome in (UnitOutcome.UNRESOLVED, UnitOutcome.NOT_STARTED) for outcome in outcomes):
+            return NOT_CONCLUDED
+        return DONE if all(outcome is UnitOutcome.PROMOTED for outcome in outcomes) else DECLINED
+    if report.attempt is Attempt.ENDED and report.cause is not None:
+        return NOT_CONCLUDED
+    raise RuntimeError(f'incoherent execution report: attempt {report.attempt} with cause {report.cause}')
+
+
+def reconciliation_code(mode, operations):
+    """§8.4, its rules in order, over every unit of every operation returned."""
+    units = [unit for operation in operations for unit in operation.units]
+    if any(unit.classification in _UNCONCLUDED for unit in units):
+        return NOT_CONCLUDED
+    if mode is ReconcileMode.REPAIR and any(unit.repaired or unit.unconfirmed for unit in units):
+        return NOT_CONCLUDED
+    if any(unit.classification is ReconcileClass.FAILED for unit in units):
+        return DECLINED
+    return DONE
+
+
+# --- the operational flow (CL-09 §7.3, §7.4) ----------------------------------------------------
+
+class _Stop(Exception):
+    """A refusal decided by the command line itself: exit code, error kind and detail."""
+
+    def __init__(self, code, kind, detail, error=None):
+        super().__init__(detail)
+        self.code, self.kind, self.detail, self.error = code, kind, detail, error
+
+
+class _Run:
+    """One operational invocation: what it has learned so far, for the report."""
+
+    def __init__(self, args, started_at):
+        self.args, self.started_at = args, started_at
+        self.sections = dict.fromkeys(SECTIONS)
+        self.config_sha256, self.policies, self.caller_arn, self.operator = None, [], None, None
+        self.finished_at = None
+        self.code = None
+
+    def error(self, kind, error=None, detail=None):
+        self.sections['error'] = {'kind': kind, 'type': None if error is None else type(error).__name__,
+                                  'detail': str(error) if detail is None else detail}
+
+    def preflight(self, preflight):
+        self.sections['preflight'] = _preflight(preflight)
+        if preflight.observed is not None:
+            self.caller_arn, self.operator = preflight.observed.arn, preflight.operator
+
+    def composed(self, composition):
+        self.config_sha256 = composition.config_sha256
+        self.sections['configuration'] = _configuration(composition.configuration)
+        self.preflight(composition.preflight)
+        self.policies = [{'path': item.path, 'sha256': item.sha256} for item in composition.policies]
+
+    def refused(self, error, preflight_refused):
+        """Exit 2 with a report: what the refusal carries fills what is still empty."""
+        if isinstance(error, preflight_refused):
+            self.preflight(error.preflight)
+            self.policies = self.policies or [{'path': item.path, 'sha256': item.sha256} for item in error.policies]
+            kind = 'PREFLIGHT'
+        else:
+            kind = 'CONFIGURATION'
+        if self.config_sha256 is None:
+            self.config_sha256 = error.config_sha256
+        if self.sections['configuration'] is None and error.configuration is not None:
+            self.sections['configuration'] = _configuration(error.configuration)
+        self.error(kind, error)
+        return INVALID_INVOCATION
+
+    def gates(self, composition):
+        checks = composition.destination()
+        passed = gates_passed(checks)
+        self.sections['gates'] = _gates(checks, passed)
+        return passed
+
+    def resolve(self, ports, text):
+        """§7.3: one accepted_producers() call; exactly one producer gives the ReleaseRef."""
+        producers = ports.policies.accepted_producers()
+        repository, separator, release_id = text.rpartition('@')
+        candidates = [item for item in producers if not separator or item.repository == repository]
+        if len(candidates) != 1:
+            raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--release {text}: {len(candidates)} accepted producer(s) '
+                        f'match, exactly one is needed')
+        return ReleaseRef(candidates[0], ReleaseId.parse(release_id))
+
+    def execute(self, invocation, compose, command):
+        composition = compose(invocation)
+        self.composed(composition)
+        ports = composition.ports
+        if invocation.command is command.RECONCILE:
+            return self.reconcile(invocation, composition)
+        requested = None if invocation.release is None else self.resolve(ports, invocation.release)
+        try:
+            plan = plan_promotion(ports, invocation.environment, invocation.op_id, requested=requested,
+                                  resume=invocation.resume)
+        except (PortError, ValueError) as error:
+            raise _Stop(NOT_CONCLUDED, 'PLAN', str(error), error) from error
+        self.sections['plan'] = _plan(plan)
+        if plan.status is not PlanStatus.EXECUTABLE:
+            return _plan_code(plan.status)
+        passed = self.gates(composition)
+        if invocation.command is command.PLAN:
+            return _plan_code(plan.status, passed)
+        report = execute_promotion(ports, plan, ExecutorContext(invocation.environment, invocation.op_id, passed))
+        self.sections['execution'] = _execution(report)
+        return promotion_code(report)
+
+    def reconcile(self, invocation, composition):
+        context = None
+        if invocation.mode is ReconcileMode.REPAIR:
+            passed = self.gates(composition)
+            if passed is not True:
+                raise _Stop(DECLINED if passed is False else NOT_CONCLUDED, 'GATES',
+                            f'the destination gates gave {json.dumps(passed)}; the repair needs true and does not run')
+            context = ExecutorContext(invocation.environment, invocation.op_id, True)
+        try:
+            operations = reconcile_operation(composition.ports, invocation.environment, op_id=invocation.operation,
+                                             mode=invocation.mode, context=context)
+        except ValueError as error:
+            raise _Stop(NOT_CONCLUDED, 'RECONCILE', str(error), error) from error
+        self.sections['reconciliation'] = _reconciliation(invocation.mode, invocation.operation, operations)
+        return reconciliation_code(invocation.mode, operations)
+
+    def document(self, minimal=False):
+        args = self.args
+        sections = dict.fromkeys(SECTIONS) if minimal else self.sections
+        if minimal:
+            sections['error'] = self.sections['error']
+        return {
+            'record': REPORT_RECORD, 'schema_version': REPORT_SCHEMA_VERSION, 'command': args.command,
+            'environment': args.env, 'op_id': str(args.op_id), 'window': args.window,
+            'exit_code': self.code, 'outcome': OUTCOMES[self.code],
+            'provenance': {
+                'arguments': {'command': args.command, 'config': args.config, 'environment': args.env,
+                              'mode': getattr(args, 'mode', None), 'op_id': str(args.op_id),
+                              'operation': _text(getattr(args, 'operation', None)),
+                              'release': getattr(args, 'release', None), 'resume': getattr(args, 'resume', False),
+                              'window': args.window},
+                'caller_arn': None if minimal else self.caller_arn,
+                'config_sha256': None if minimal else self.config_sha256,
+                'executor': {'package': 'distroless-factory', 'revision': REVISION, 'version': __version__},
+                'finished_at': _instant(self.finished_at), 'operator': None if minimal else self.operator,
+                'policies': [] if minimal else self.policies, 'started_at': _instant(self.started_at)},
+            **sections,
+        }
+
+    def summary(self):
+        args = self.args
+        lines = [f'{args.command} {args.env} {args.op_id}: {OUTCOMES[self.code]} (exit {self.code})']
+        execution, plan, reconciliation, error = (self.sections[name] for name in
+                                                  ('execution', 'plan', 'reconciliation', 'error'))
+        if execution is not None:
+            outcomes = {}
+            for unit in execution['units']:
+                outcomes.setdefault(unit['outcome'].lower(), []).append(unit['unit'])
+            lines.append(f'attempt {execution["attempt"]}: '
+                         + '; '.join(f'{outcome} {", ".join(units)}' for outcome, units in outcomes.items()))
+        elif plan is not None:
+            lines.append(f'plan {plan["status"]}')
+        if reconciliation is not None:
+            classes = [unit['classification'] for item in reconciliation['operations'] for unit in item['units']]
+            lines.append(f'reconcile {reconciliation["mode"]}: {len(reconciliation["operations"])} operation(s), '
+                         + (', '.join(sorted(set(classes))) or 'nothing found'))
+        if error is not None:
+            lines.append(f'error {error["kind"]}: {error["detail"]}')
+        return '\n'.join(lines) + '\n'
+
+
+def _render(run):
+    """Exactly one JSON document; a report that cannot be serialized is a defect (§9.1)."""
+    for minimal in (False, True):
+        try:
+            return json.dumps(run.document(minimal), sort_keys=True, indent=2, ensure_ascii=True,
+                              allow_nan=False) + '\n'
+        except Exception as error:   # noqa: BLE001 -- any failure to serialize is a defect (§9.1)
+            traceback.print_exception(error, file=sys.stderr)
+            run.code = DEFECT
+            run.error('DEFECT', error)
+    return ''
+
+
+def _wall_clock():
+    return datetime.now(timezone.utc)
+
+
+def operate(args, *, compose=None, wall_clock=None):
+    """One operational command; returns its exit code (§8)."""
+    from distroless_factory import composition
+    compose = composition.compose if compose is None else compose
+    wall_clock = _wall_clock if wall_clock is None else wall_clock
+    run = _Run(args, wall_clock())
+    command = composition.Command(args.command)
+    invocation = composition.Invocation(
+        command, args.config, Environment(args.env), args.op_id, release=getattr(args, 'release', None),
+        resume=getattr(args, 'resume', False),
+        mode=ReconcileMode(args.mode) if command is composition.Command.RECONCILE else None,
+        operation=getattr(args, 'operation', None), window=args.window)
+    try:
+        run.code = run.execute(invocation, compose, composition.Command)
+    except (composition.ConfigurationError, composition.PreflightRefused) as error:
+        run.code = run.refused(error, composition.PreflightRefused)
+    except _Stop as stop:
+        run.code = stop.code
+        run.error(stop.kind, stop.error, stop.detail)
+    except Exception as error:   # noqa: BLE001 -- §8.5: any other exception is a defect, exit 70
+        traceback.print_exception(error, file=sys.stderr)
+        run.code = DEFECT
+        run.error('DEFECT', error)
+    run.finished_at = wall_clock()
+    rendered = _render(run)
+    sys.stdout.write(rendered)
+    try:
+        summary = run.summary()
+    except Exception:   # noqa: BLE001 -- the summary is no contract (§9.1) and never changes the exit code
+        summary = f'{args.command} {args.env} {args.op_id}: {OUTCOMES[run.code]} (exit {run.code})\n'
+    sys.stderr.write(summary)
+    return run.code
+
+
+# --- record writers of the DEV release wrappers (CL-12 recorte DEV) -----------------------------
+
+WRITER_RECORD = 'release-record-report'
+
+
+def _records_only(config_path, environment):
+    """Build the records adapter for the writers through the composition root (CL-09): the CLI
+    reaches AWS only through ``compose``, never the drivers (architecture boundary D-A10). The
+    record writers use only the ``releases`` port and the accepted producers; the full
+    composition is reused so the preflight MATCH binds the write to the environment (lesson 8).
+
+    Returns (S3ReleaseRecords, config_sha256, caller_arn, accepted_producers). A refusal of the
+    composition (configuration, preflight) propagates as its own ConfigurationError /
+    PreflightRefused, which the writer flow turns into the right exit code.
+
+    LIMIT: ``compose`` assembles the ports only once every backend (releases, registry,
+    verifier) has one; the registry and verifier defaults are the pending final gate wiring, so
+    until they land the real composition refuses here and the writers run only under an injected
+    ``make_records`` (as the tests do). This is the only part of the wrappers that waits on that
+    integration; the create-once logic and the workflows do not.
+    """
+    from distroless_factory import composition
+    invocation = composition.Invocation(composition.Command.PLAN, config_path, environment,
+                                         OperationId.parse('op-promote-r1-a1'))
+    result = composition.compose(invocation)
+    adapter = result.ports.releases
+    producers = result.ports.policies.accepted_producers()
+    caller = result.preflight.observed.arn if result.preflight.observed is not None else None
+    return adapter, result.config_sha256, caller, tuple(producers)
+
+
+def _release_from_record(text, environment):
+    """Build the Release and its provenance from the writer's --record JSON (strict).
+
+    The JSON names the producer ids, the release id, the source commit, the single unit, each
+    member's digest, the build tag stamp, and the provenance references (source run/attempt and
+    the build, scan and signature pointers). No field is inferred; a missing one refuses.
+    """
+    try:
+        value = json.loads(text)
+    except ValueError as error:
+        raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--record is not JSON: {error}', error) from error
+    if not isinstance(value, dict):
+        raise _Stop(INVALID_INVOCATION, 'RELEASE', '--record must be a JSON object')
+    try:
+        producer = value['producer']
+        ref = ReleaseRef(ProducerIdentity(producer['repository'], producer['repository_id'], producer['owner_id']),
+                         ReleaseId.parse(value['release_id']))
+        stamp = value['build_tag_stamp']
+        images = tuple(ImageCandidate(member['artifact'], member['digest'],
+                                      BuildTag(stamp, ref.release_id)) for member in value['members'])
+        release = Release(ref, value['source_sha'], images)
+        provenance = {key: value['provenance'][key] for key in
+                      ('source_run', 'source_attempt', 'build_evidence', 'scan_evidence', 'signature')}
+    except (KeyError, TypeError, ValueError, IdentityError) as error:
+        raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--record is not a valid release: {error}', error) from error
+    return release, provenance
+
+
+def _writer_report(command, environment, outcome, caller, config_sha256,
+                   started_at, finished_at, code, detail, readback):
+    """One JSON report for a record writer: what it wrote and what the read-back confirmed."""
+    return {
+        'record': WRITER_RECORD, 'schema_version': REPORT_SCHEMA_VERSION, 'command': command,
+        'environment': environment.value, 'exit_code': code, 'outcome': OUTCOMES[code],
+        'write': {'outcome': None if outcome is None else outcome.value, 'detail': detail,
+                  'read_back': readback},
+        'provenance': {'caller_arn': caller, 'config_sha256': config_sha256,
+                       'executor': {'package': 'distroless-factory', 'revision': REVISION, 'version': __version__},
+                       'started_at': _instant(started_at), 'finished_at': _instant(finished_at)},
+    }
+
+
+def _run_writer(args, make_records, wall_clock):
+    """ExecutePromotion-style skeleton for the two writers: compose records-only, write
+    create-once, read back, and emit one JSON report. Returns the exit code."""
+    started_at = wall_clock()
+    environment = Environment(args.env)
+    code, detail, readback, outcome = DONE, '', None, None
+    caller, config_sha256 = None, None
+    from distroless_factory import composition
+    try:
+        try:
+            adapter, config_sha256, caller, producers = make_records(args.config, environment)
+        except composition.PreflightRefused as error:
+            raise _Stop(INVALID_INVOCATION, 'PREFLIGHT', str(error), error) from error
+        except composition.ConfigurationError as error:
+            raise _Stop(INVALID_INVOCATION, 'CONFIGURATION', error.detail, error) from error
+        if args.command == 'register-release':
+            with open(args.record, encoding='utf-8') as handle:
+                release, provenance = _release_from_record(handle.read(), environment)
+            outcome = adapter.create_release(release, provenance)
+            record = adapter.release_record(release.ref)
+            if record is None or record.release != release or record.provenance != provenance:
+                raise _Stop(NOT_CONCLUDED, 'READ_BACK', 'the read-back does not match the registered release')
+            readback = {'release_id': str(release.ref.release_id), 'unit': str(release.units[0]),
+                        'digests': {image.artifact: image.digest for image in release.images}}
+            detail = f'release {release.ref.release_id} registered ({outcome.value}) and read back'
+        else:  # approve
+            ref = _release_ref(args.release, producers)
+            # Re-read the Release by this identifier and refuse if it does not exist or is not the
+            # go1-26 unit with its two members (commit 2 of the wrapper): the approval binds the
+            # exact release, whose id comes from the registered record, never invented.
+            registered = adapter.release_record(ref)
+            if registered is None:
+                raise _Stop(INVALID_INVOCATION, 'RELEASE',
+                            f'--release {args.release}: no Release is registered for this identifier')
+            units = [str(unit) for unit in registered.release.units]
+            if units != ['go1-26']:
+                raise _Stop(INVALID_INVOCATION, 'RELEASE',
+                            f'--release {args.release}: the registered unit is {units}, not the go1-26 unit')
+            # The Owner's explicit assent binds the exact members and their digests: the registered
+            # Release must have exactly go1-26 and go1-26-dev, with the two expected index digests.
+            members = {image.artifact: image.digest for image in registered.release.images}
+            if list(members) != ['go1-26', 'go1-26-dev']:
+                raise _Stop(INVALID_INVOCATION, 'RELEASE',
+                            f'--release {args.release}: the members are {list(members)}, not go1-26 and go1-26-dev')
+            expected = {'go1-26': args.go_digest, 'go1-26-dev': args.go_dev_digest}
+            diverged = [name for name, digest in expected.items() if members[name] != digest]
+            if diverged:
+                raise _Stop(INVALID_INVOCATION, 'RELEASE',
+                            f'--release {args.release}: the registered digest of {", ".join(diverged)} '
+                            'differs from the one given')
+            from distroless_factory.adapters.release_codec import encode_release
+            release_sha256 = hashlib.sha256(
+                encode_release(registered.release, registered.provenance)).hexdigest()
+            approval = Approval(ref, environment, args.approved_at)
+            outcome = adapter.create_approval(approval, args.approver)
+            record = adapter.approval_record(ref, environment)
+            if record is None or record.approval != approval or record.approver != args.approver:
+                raise _Stop(NOT_CONCLUDED, 'READ_BACK', 'the read-back does not match the registered approval')
+            # Binding evidence in the report (CL-12 schema unchanged): the release, the two digests,
+            # the SHA-256 of the re-read Release bytes, and the approver (login:actor_id).
+            readback = {'release_id': str(ref.release_id), 'approver': record.approver,
+                        'approved_at': _instant(approval.approved_at), 'digests': members,
+                        'release_sha256': release_sha256}
+            detail = f'approval of {ref.release_id} by {args.approver} registered ({outcome.value}) and read back'
+    except _Stop as stop:
+        code, detail = stop.code, f'{stop.kind}: {stop.detail}'
+    except (PortError, OSError, ValueError) as error:
+        code, detail = NOT_CONCLUDED, f'{type(error).__name__}: {error}'
+    except Exception as error:   # noqa: BLE001 -- any other failure is a defect, exit 70
+        traceback.print_exception(error, file=sys.stderr)
+        code, detail = DEFECT, f'DEFECT: {error}'
+    finished_at = wall_clock()
+    report = _writer_report(args.command, environment, outcome, caller, config_sha256,
+                            started_at, finished_at, code, detail, readback)
+    try:
+        sys.stdout.write(json.dumps(report, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + '\n')
+    except Exception as error:   # noqa: BLE001
+        traceback.print_exception(error, file=sys.stderr)
+        code = DEFECT
+    sys.stderr.write(f'{args.command} {args.env}: {OUTCOMES[code]} (exit {code}): {detail}\n')
+    return code
+
+
+def _release_ref(text, producers):
+    """The ReleaseRef of an approval's --release, resolved against the accepted producers (the
+    same way plan/promote resolve it, CL-09 §7.3): the producer and its immutable ids are part
+    of the release identity the approval binds, read from the policy, never from the text alone.
+    Exactly one accepted producer must match, else the invocation is refused."""
+    repository, separator, release_id_text = text.rpartition('@')
+    try:
+        release_id = ReleaseId.parse(release_id_text)
+    except IdentityError as error:
+        raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--release {text}: {error}', error) from error
+    candidates = [item for item in producers if not separator or item.repository == repository]
+    if len(candidates) != 1:
+        raise _Stop(INVALID_INVOCATION, 'RELEASE',
+                    f'--release {text}: {len(candidates)} accepted producer(s) match, exactly one is needed')
+    return ReleaseRef(candidates[0], release_id)
+
+
+def main(argv=None, *, catalog=None, compose=None, wall_clock=None, make_records=None):
     """Run one command and return its exit status.
 
-    ``catalog`` defaults to the catalog domain module; tests pass a stand-in.
+    ``catalog`` defaults to the catalog domain module, ``compose`` to the composition root,
+    ``wall_clock`` to the system time of the report and ``make_records`` to the records-only
+    composition of the writers; tests pass stand-ins.
     """
-    args = parser().parse_args(argv)
-    if catalog is None:
-        from distroless_factory.catalog import units as catalog
-    if args.action == 'list':
-        return list_units(catalog, args.format)
-    return validate_units(catalog, args.names, args.format)
+    root = parser()
+    args = root.parse_args(argv)
+    if args.command == 'units':
+        if catalog is None:
+            from distroless_factory.catalog import units as catalog
+        if args.action == 'list':
+            return list_units(catalog, args.format)
+        return validate_units(catalog, args.names, args.format)
+    if args.command in ('register-release', 'approve'):
+        return _run_writer(args, make_records or _records_only, wall_clock or _wall_clock)
+    _combinations(args, root.operational)
+    return operate(args, compose=compose, wall_clock=wall_clock)

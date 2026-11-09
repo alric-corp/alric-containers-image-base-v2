@@ -178,7 +178,9 @@ No repositório:
 
 ## 8. Divulgação
 
-Os Issues e o Project #2 são públicos: a API confirmou `visibility: PUBLIC` para o repositório e `public: true` para o Project (leitura de 2026-10-25). Tudo o que entra num Issue ou no Project é, na prática, permanente: a criação entra no feed público e é arquivada por terceiros, e as edições ficam no histórico. Se a visibilidade mudar, estas regras continuam valendo. Por isso, cada rascunho passa por uma varredura antes da publicação. Ficam de fora:
+A leitura de API de 2026-10-25 registrou `visibility: PUBLIC` para o repositório e `public: true` para o Project #2. Esse é o retrato histórico público. A captura de 2026-10-31T03:41:09Z registra `public: false` no Project; as capturas do repositório de 31/10 registram `private: true` e `visibility: private`. A comparação e os pins dessas fontes estão no [parecer da IN-12, parte 1](https://github.com/alric-corp/alric-containers-image-base-v2/issues/22#issuecomment-6649031810): `snapshots/github/project2-meta.json` (SHA-256 `76b4922c5d71285ffec008575143258b59d6cb9dcb6f5a77a5187e61048308aa`), `snapshots/github/capture-time.txt` (`fd0b460a8afc1653e9c4c09ca4ebe0cee82042b0367da4985ea0de5a76032dbd`) e as capturas `repo-before/after` (`c63280e03581c5375d18f004a824244a0521ec6f0c753cb89cba951536b68474`). São fontes datadas, sem nova consulta de API nesta correção; não afirmam a visibilidade atual.
+
+Tudo o que entra num Issue ou no Project é, na prática, permanente: quando o Issue ou o Project é público, a criação entra no feed público e é arquivada por terceiros; as edições ficam no histórico. Se a visibilidade mudar, estas regras continuam valendo. Por isso, cada rascunho passa por uma varredura antes da publicação. Ficam de fora:
 
 - tokens, chaves e credenciais;
 - IDs de conta AWS, ARNs e nomes de roles, buckets e repositórios de imagem;

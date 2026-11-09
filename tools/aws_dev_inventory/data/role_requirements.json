@@ -1,0 +1,6 @@
+{
+  "schema": "factory-distroless.ki09-role-requirements.v1",
+  "source": null,
+  "note": "Empty on purpose. The rows come after the CL-10 amendment (role requirements, its 4.10 map) is accepted, in a delta of their own. A line with no row is NOT_PROVEN and blocks the verdict.",
+  "rows": []
+}

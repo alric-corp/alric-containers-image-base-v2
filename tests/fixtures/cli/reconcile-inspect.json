@@ -1,0 +1,129 @@
+{
+  "command": "reconcile",
+  "configuration": {
+    "account": "712107929769",
+    "authorized_window": "dev-2026102401",
+    "clock": "system",
+    "environment": "DEV",
+    "fixed_now": null,
+    "policies_dir": "../../../policies",
+    "profile": "itau-github-repo-factory-distroless-v2",
+    "records": {
+      "base_prefix": "",
+      "bucket": "712107929769-distroless-v2-records-dev",
+      "policy_deny_sids": [
+        "DenyInsecureTransport",
+        "DenyUnconditionalRecordWrite",
+        "DenyRecordWriteWithOtherCondition",
+        "DenyRecordDeletion",
+        "DenyVersioningChange",
+        "DenyLifecycleConfiguration"
+      ]
+    },
+    "region": "us-east-1",
+    "registry": {
+      "repository_prefix": "image-base-"
+    },
+    "role_arn": "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
+  },
+  "environment": "DEV",
+  "error": null,
+  "execution": null,
+  "exit_code": 3,
+  "gates": null,
+  "op_id": "op-promote-r201-a1",
+  "outcome": "NOT_CONCLUDED",
+  "plan": null,
+  "preflight": {
+    "detail": "",
+    "expected": {
+      "account": "712107929769",
+      "role_arn": "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
+    },
+    "observed": {
+      "account": "712107929769",
+      "arn": "arn:aws:sts::712107929769:assumed-role/itau-github-repo-factory-distroless-v2/github-r200-a1",
+      "user_id": "AROAEXAMPLE:github-r200-a1"
+    },
+    "result": "MATCH"
+  },
+  "provenance": {
+    "arguments": {
+      "command": "reconcile",
+      "config": "tests/fixtures/config/dev.toml",
+      "environment": "DEV",
+      "mode": "inspect",
+      "op_id": "op-promote-r201-a1",
+      "operation": null,
+      "release": null,
+      "resume": false,
+      "window": null
+    },
+    "caller_arn": "arn:aws:sts::712107929769:assumed-role/itau-github-repo-factory-distroless-v2/github-r200-a1",
+    "config_sha256": "6eb7307ee28fc47b279b359f6457502cabe58dea098a641bb4bb1cb83c628f7b",
+    "executor": {
+      "package": "distroless-factory",
+      "revision": null,
+      "version": "0.1.0.dev0"
+    },
+    "finished_at": "2026-10-19T12:00:01.500000Z",
+    "operator": "github-r200-a1",
+    "policies": [
+      {
+        "path": "producers.json",
+        "sha256": "34805bed61ee3f239cf6221032e6541382f2e1af6c4f1836347591ee38831fb9"
+      },
+      {
+        "path": "promotion/DEV.json",
+        "sha256": "4388352448d246e780860683fc6bb884ca142ce536862fc2b91061cd35c70809"
+      },
+      {
+        "path": "promotion/HOM.json",
+        "sha256": "e49f401ca25d95056317d2c3751f78df6e68bb5761dee0cb725aaa510e97915a"
+      },
+      {
+        "path": "quarantine.json",
+        "sha256": "54f1a5089970ac43bb63b74edc7e93f79d5e9e6633bb77de172c7bb7929c76e2"
+      }
+    ],
+    "started_at": "2026-10-19T12:00:00.000000Z"
+  },
+  "reconciliation": {
+    "mode": "inspect",
+    "operation": null,
+    "operations": [
+      {
+        "op_id": "op-promote-r200-a1",
+        "release": {
+          "producer": {
+            "owner_id": 10,
+            "repository": "factory/v1",
+            "repository_id": 100
+          },
+          "release_id": "r100-a1"
+        },
+        "units": [
+          {
+            "classification": "INCOMPLETE",
+            "detail": "Holds of the operation without a receipt: the authority is missing. Only an explicit new operation (resume) or a recovery rebuilds it.",
+            "evidence": "ABSENT",
+            "repaired": [],
+            "unconfirmed": [],
+            "unit": "go1-26"
+          },
+          {
+            "classification": "NOT_STARTED",
+            "detail": "No hold and no receipt of the operation.",
+            "evidence": "ABSENT",
+            "repaired": [],
+            "unconfirmed": [],
+            "unit": "python3-14"
+          }
+        ]
+      }
+    ]
+  },
+  "record": "operation-report",
+  "schema_version": 1,
+  "window": null
+}

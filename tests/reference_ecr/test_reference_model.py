@@ -762,7 +762,11 @@ class BatchGetImageOperation(unittest.TestCase):
         self.arranged.repo()
         self.client = self.arranged.client
 
-    def test_images_and_failures_are_reported_per_item(self):
+    def test_well_formed_ids_report_images_and_failures_per_item(self):
+        # OBSERVED SC-M31/SC-M32: the WELL-FORMED ids each get one answer; the only
+        # per-item failures are the lookup outcomes (ImageNotFound,
+        # ImageTagDoesNotMatchDigest). A per-id set is returned as images+failures;
+        # order and repeats are not relied on, so the answers are compared as sets.
         _, tagged = self.arranged.manifest(RUNTIME, "tagged", tag="r1")
         _, other = self.arranged.manifest(RUNTIME, "other")
         ids = [
@@ -770,22 +774,31 @@ class BatchGetImageOperation(unittest.TestCase):
             {"imageDigest": other},
             {"imageTag": "absent"},
             {"imageTag": "r1", "imageDigest": other},
-            {},
-            {"imageDigest": "sha256:not-hex"},
-            {"imageTag": "t" * 301},
             {"imageDigest": sha256("never pushed")},
         ]
         response = self.client.batch_get_image(repositoryName=RUNTIME, imageIds=ids)
-        self.assertEqual([image["imageId"] for image in response["images"]],
-                         [{"imageDigest": tagged, "imageTag": "r1"}, {"imageDigest": other}])
-        self.assertEqual([(failure["imageId"], failure["failureCode"]) for failure in response["failures"]], [
-            ({"imageTag": "absent"}, "ImageNotFound"),
-            ({"imageTag": "r1", "imageDigest": other}, "ImageTagDoesNotMatchDigest"),
-            ({}, "MissingDigestAndTag"),
-            ({"imageDigest": "sha256:not-hex"}, "InvalidImageDigest"),
-            ({"imageTag": "t" * 301}, "InvalidImageTag"),
-            ({"imageDigest": sha256("never pushed")}, "ImageNotFound"),
-        ])
+        self.assertEqual(
+            {(image["imageId"].get("imageDigest"), image["imageId"].get("imageTag"))
+             for image in response["images"]},
+            {(tagged, "r1"), (other, None)})
+        self.assertEqual(
+            {(tuple(sorted(f["imageId"].items())), f["failureCode"]) for f in response["failures"]},
+            {
+                (tuple(sorted({"imageTag": "absent"}.items())), "ImageNotFound"),
+                (tuple(sorted({"imageTag": "r1", "imageDigest": other}.items())),
+                 "ImageTagDoesNotMatchDigest"),
+                (tuple(sorted({"imageDigest": sha256("never pushed")}.items())), "ImageNotFound"),
+            })
+
+    def test_a_malformed_id_fails_the_whole_call(self):
+        # OBSERVED SC-M32: a malformed id (no digest/tag, a non-sha256 digest, an
+        # over-length tag) is rejected for the WHOLE call with
+        # InvalidParameterException, not reported as a per-item ImageFailure.
+        self.arranged.manifest(RUNTIME, "tagged", tag="r1")
+        for bad in ({}, {"imageDigest": "sha256:not-hex"}, {"imageTag": "t" * 301}):
+            error = raised(self, lambda bad=bad: self.client.batch_get_image(
+                repositoryName=RUNTIME, imageIds=[{"imageTag": "r1"}, bad]))
+            self.assertEqual((error.code, error.status), ("InvalidParameterException", 400))
 
     def test_by_digest_returns_the_stored_text_and_type(self):
         text, digest = self.arranged.manifest(RUNTIME, "docker", media_type=DOCKER_MANIFEST_V2)
@@ -865,18 +878,24 @@ class BatchGetImageOperation(unittest.TestCase):
                                                    acceptedMediaTypes=[DOCKER_MANIFEST_V2])
         self.assertEqual(response["failures"][0]["failureCode"], "ImageInaccessible")
 
-    def test_every_requested_id_gets_one_answer_in_order(self):
+    def test_a_repeated_id_is_answered_once_by_identifier(self):
+        # OBSERVED SC-M31/SC-H-12: ECR correlates answers by identifier, not by
+        # position, and does NOT repeat an answer for a repeated id. A request of
+        # [r1, absent, r1] yields exactly one image and one failure.
         self.arranged.manifest(RUNTIME, "r1", tag="r1")
         response = self.client.batch_get_image(
             repositoryName=RUNTIME, imageIds=[{"imageTag": "r1"}, {"imageTag": "absent"}, {"imageTag": "r1"}])
-        self.assertEqual([image["imageId"]["imageTag"] for image in response["images"]], ["r1", "r1"])
+        self.assertEqual([image["imageId"]["imageTag"] for image in response["images"]], ["r1"])
         self.assertEqual([failure["imageId"] for failure in response["failures"]], [{"imageTag": "absent"}])
 
     def test_image_ids_hold_1_to_100_ids(self):
         for ids in ([], [{"imageTag": "r1"}] * 101, ["r1"], [{"imageTag": "r1", "other": "x"}], [{"imageTag": 1}]):
             error = raised(self, lambda: self.client.batch_get_image(repositoryName=RUNTIME, imageIds=ids))
             self.assertEqual(error.code, "InvalidParameterException")
-        response = self.client.batch_get_image(repositoryName=RUNTIME, imageIds=[{"imageTag": "absent"}] * 100)
+        # 100 DISTINCT absent tags: each is a separate well-formed id, so none is
+        # deduplicated, and each misses with one ImageNotFound failure.
+        distinct = [{"imageTag": f"absent-{n:03d}"} for n in range(100)]
+        response = self.client.batch_get_image(repositoryName=RUNTIME, imageIds=distinct)
         self.assertEqual(len(response["failures"]), 100)
 
 

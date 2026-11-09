@@ -17,11 +17,11 @@ output "repositories" {
 }
 
 # roles.operator is only the nominal ARN of the external role: this plan neither
-# creates it nor proves that it exists (KI-09 does).
+# creates it nor proves that it exists (KI-09 does). The conformance role was
+# removed with amendment 632c82b: the operator role is external and single.
 output "roles" {
-  description = "ARN of the managed conformance role and nominal ARN of the external operator role."
+  description = "Nominal ARN of the external operator role."
   value = {
-    conformance = "arn:aws:iam::${local.account_id}:role/${module.conformance_role.name}"
-    operator    = local.operator_role_arn
+    operator = local.operator_role_arn
   }
 }

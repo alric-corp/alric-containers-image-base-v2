@@ -1,0 +1,1068 @@
+# Promotion to DEV by manual dispatch (KI-21, slice 1).
+#
+# One job, the only one that may request an OIDC token, assumes the external operator role
+# through the web identity profile of CL-09 §3.4 and runs, one invocation at a time and only
+# after observing the exit status of the previous one:
+#   1. reconcile --mode inspect   GO/NO_GO, CL-09 §10.3 item 3
+#   2. plan                       GO/NO_GO, CL-09 §10.3 item 4, with the op_id of the promote
+#   3. promote                    the only write of this workflow
+#   4. reconcile --mode inspect   closing read, CL-09 §10.3 (after the promote)
+# A NO_GO at 1 or 2 stops the job before the promote. Items 1 and 2 of CL-09 §10.3 (complete
+# window record; bucket versioning enabled for 15 minutes) are checked by the operator before
+# the dispatch: this file does not see the record.
+#
+# Slice 1 does not run. The step "Install the pinned CLI" stops the job before any OIDC token
+# or AWS request until KI-16 delivers the pinned installation (CL-17 §5); that is slice 2.
+#
+# No identifier of an account, role or bucket is written here: they come from repository
+# variables (docs/engineering/workflow-promocao-dev-ki-21.md §11), which GitHub does not mask.
+name: Promote DEV (manual dispatch)
+
+run-name: promote DEV ${{ inputs.release }} window ${{ inputs.window }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA of the window record; must be the head of the dispatched branch
+        required: true
+        type: string
+      release:
+        description: Release of the window record, r<run>-a<attempt> or <owner>/<name>@r<run>-a<attempt>
+        required: true
+        type: string
+      window:
+        description: Window identifier, equal to authorized_window
+        required: true
+        type: string
+      config_sha256:
+        description: SHA-256 of the operational configuration, as in the window record
+        required: true
+        type: string
+      resume:
+        description: Pass --resume to plan and promote (LC-41, manual dispatch only)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  promote-dev:
+    name: Promote DEV
+    runs-on: ubuntu-24.04
+    # Not less than the sum of the step limits below, so that a step limit, never the job
+    # limit, ends a CLI invocation. The sum grew with the option-B steps (install, prove the
+    # namespace, pre-fetch), so the job limit is raised to the KI-30 ceiling of 360.
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      id-token: write
+    # One literal group per destination, shared by every workflow that writes to DEV (KI-30 §8.6).
+    # No queue key: the documented default, queue: single, keeps at most one pending run, and a
+    # newer dispatch cancels it before it starts (KI-30 C-2, case I-1). queue: max is not used: it
+    # would start queued runs one after another without the operator seeing each exit status.
+    # The operator checks, by GET, that the dispatched run ran (KI-30 X-2).
+    concurrency:
+      group: factory-v2-destination-DEV
+      cancel-in-progress: false
+    env:
+      DISPATCH_SHA: ${{ inputs.sha }}
+      DISPATCH_RELEASE: ${{ inputs.release }}
+      DISPATCH_WINDOW: ${{ inputs.window }}
+      DISPATCH_CONFIG_SHA256: ${{ inputs.config_sha256 }}
+      DISPATCH_RESUME: ${{ inputs.resume }}
+      # CL-17 §3.2.3: the public part of the version; it changes only by a decision of the owner.
+      FACTORY_PUBLIC_VERSION: 0.1.0.dev0
+    steps:
+      - name: Record the start of the run
+        timeout-minutes: 2
+        run: |
+          # No network, no token. KI-30 X-2 reads this step to confirm that the run ran.
+          {
+            echo "run ${GITHUB_RUN_ID} attempt ${GITHUB_RUN_ATTEMPT}, event ${GITHUB_EVENT_NAME}"
+            echo "ref ${GITHUB_REF} at ${GITHUB_SHA}"
+            echo "op_id op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the dispatch inputs
+        timeout-minutes: 2
+        env:
+          # The authorized emitter of the DEV attestation (CL-09 §10.6). These come from the GitHub
+          # runner context (github.*), not from the dispatch inputs, so a dispatch cannot forge them.
+          GITHUB_WORKFLOW_REF: ${{ github.workflow_ref }}
+          AUTHORIZED_REPOSITORY: alric-corp/alric-containers-image-base-v2
+          AUTHORIZED_REF: refs/heads/develop
+          AUTHORIZED_WORKFLOW: .github/workflows/promote-dev.yml
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          # LC-41 and the only trigger of this file: the attestation is the event of the run.
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "only a manual dispatch runs this job"
+          # The operator trust admits only refs/heads/* (CL-10 §4.6); a tag gives another subject.
+          [[ "$GITHUB_REF" =~ ^refs/heads/.+$ ]] || fail "dispatch on a branch, not on ${GITHUB_REF}"
+          # P1-2 (CL-09 §10.6): the authorized-emitter gate, BEFORE any OIDC token or AWS call. The
+          # DEV attestation replaces the manual window signature, so the run must prove it is the
+          # authorized emitter up front, from the trusted runner context (never dispatch inputs):
+          # the repository, the branch (refs/heads/develop) and this workflow's path. A run from any
+          # other repository, branch or workflow is refused here, before the single write -- not only
+          # recorded as UNAUTHORIZED afterwards. The attestation at close is a posterior record, never
+          # the prior authorization. The same identity is re-checked at close by emitter_result().
+          [ "$GITHUB_REPOSITORY" = "$AUTHORIZED_REPOSITORY" ] || fail "repository is not the authorized emitter"
+          [ "$GITHUB_REF" = "$AUTHORIZED_REF" ] || fail "promote-dev runs only from ${AUTHORIZED_REF}, not ${GITHUB_REF}"
+          # github.workflow_ref is <owner>/<repo>/<path>@<ref>; the authorized workflow is its path.
+          workflow_path="${GITHUB_WORKFLOW_REF#"${GITHUB_REPOSITORY}"/}"; workflow_path="${workflow_path%@*}"
+          [ "$workflow_path" = "$AUTHORIZED_WORKFLOW" ] || fail "the emitting workflow is not ${AUTHORIZED_WORKFLOW}"
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "sha must be 40 lowercase hexadecimal digits"
+          # The workflow file, the policies and the CLI come from this one commit.
+          [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "sha is not the head of the dispatched branch"
+          short='r[1-9][0-9]*-a[1-9][0-9]*'
+          [[ "$DISPATCH_RELEASE" =~ ^${short}$ || "$DISPATCH_RELEASE" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+@${short}$ ]] \
+            || fail "release must be r<run>-a<attempt> or <owner>/<name>@r<run>-a<attempt>"
+          [[ "$DISPATCH_WINDOW" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]] || fail "window does not match ^[a-z0-9][a-z0-9-]{2,62}$"
+          [[ "$DISPATCH_CONFIG_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "config_sha256 must be 64 lowercase hexadecimal digits"
+          [[ "$DISPATCH_RESUME" = true || "$DISPATCH_RESUME" = false ]] || fail "resume must be a boolean"
+          echo "inputs accepted"
+
+      - name: Check out the authorized commit
+        timeout-minutes: 10
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Confirm the checked-out commit
+        timeout-minutes: 2
+        run: |
+          # CL-17 §5, step 2: a detached checkout of exactly this commit.
+          [ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$DISPATCH_SHA" ] || { echo "::error::HEAD is not the authorized commit"; exit 1; }
+          if git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null; then echo "::error::the checkout is not detached"; exit 1; fi
+          [ -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain)" ] || { echo "::error::the checkout is not clean"; exit 1; }
+          echo "checkout at ${DISPATCH_SHA}, detached and clean"
+
+      - name: Set up Python
+        timeout-minutes: 10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the pinned CLI (KI-16, slice 2)
+        timeout-minutes: 20
+        run: |
+          # CL-17 §5, steps 3 and 4: build a wheel from this detached checkout in pinned mode,
+          # validating that the embedded revision equals this commit (setup.py refuses any
+          # divergence, an sdist or an editable build), then install that local wheel into
+          # "$RUNNER_TEMP/factory-v2/venv" with no package index for the Factory distribution.
+          # The build tooling is pinned by the environment, never fetched for the Factory package.
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/venv" "$base/wheel" "$base/build"
+          # The build venv: isolated, with the exact build backend pins of pyproject.toml. pip may
+          # reach its index ONLY for the build backend (setuptools/wheel), never for the Factory
+          # package, which is built from the local checkout and installed from the local wheel.
+          python3 -m venv "$base/buildenv"
+          # shortcut: the build tooling pins only the top-level build/setuptools/wheel versions;
+          # their transitive deps (packaging, pyproject_hooks) are resolved by pip. Upgrade to a
+          # fully hash-locked build requirements file when KI-16 adds one. The Factory package
+          # itself never comes from an index: it is built from the checkout and installed below
+          # with --no-index --no-deps, which is the invariant CL-17 §5 requires.
+          "$base/buildenv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            'build==1.3.0' 'setuptools==80.9.0' 'wheel==0.45.1' || fail "the pinned build tooling did not install"
+          # Build only a wheel, pinned to this commit (CL-17 §4.1). --no-isolation uses the build
+          # venv's pinned backend; setup.py validates HEAD == DISPATCH_SHA and a clean checkout.
+          env DISTROLESS_FACTORY_BUILD_MODE=pinned DISTROLESS_FACTORY_REVISION="$DISPATCH_SHA" \
+            "$base/buildenv/bin/python" -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \
+            || fail "the pinned wheel build failed (CL-17 §4.1: revision must equal the checkout HEAD)"
+          wheel="$(ls "$base/wheel"/distroless_factory-*.whl)"
+          [ -f "$wheel" ] || fail "no wheel was produced"
+          # The runtime venv: install the local wheel with NO index at all for any package, so the
+          # Factory distribution and its (empty) runtime dependencies come only from the wheel.
+          python3 -m venv "$base/venv"
+          "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            --no-index --no-deps "$wheel" || fail "installing the local wheel failed"
+          echo "installed the pinned wheel $(basename "$wheel"), no index for the Factory distribution"
+
+      - name: Read back the CLI identity (CL-17 §3.2.8)
+        timeout-minutes: 5
+        run: |
+          # The read-back of CL-17 §3.2.8, after installing: three readings compared each against
+          # the request (the authorized commit), and the readings between themselves. V is the
+          # expected version of this pinned case, P+g<S> (§3.2.3). git is never run here.
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/run"
+          cd "$base/run"
+          expected="${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}"
+          # Reading 1: the installed metadata version (V1) and the build-info revision (S1).
+          v1="$(env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 "$base/venv/bin/python" -I -c \
+            'import importlib.metadata as m; print(m.version("distroless-factory"))')"
+          s1="$(env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 "$base/venv/bin/python" -I -c \
+            'from distroless_factory._build_info import REVISION; print(REVISION)')"
+          # Reading 2: --version, run outside the repository root.
+          v2="$(env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 "$base/venv/bin/distroless-factory" --version)"
+          # V-a: V1 equals V, and it carries the local label (a pinned case always has one).
+          [ "$v1" = "$expected" ] || { echo "::error::CL-17 V-a: the installed version is not ${expected}"; exit 1; }
+          # R-a: S1 equals S (the authorized commit). R-c: the text after '+' in V1 is exactly g<S>.
+          [ "$s1" = "$DISPATCH_SHA" ] || { echo "::error::CL-17 R-a: the installed revision is not this commit"; exit 1; }
+          [ "${v1#*+}" = "g${DISPATCH_SHA}" ] || { echo "::error::CL-17 R-c: the local label is not g<SHA>"; exit 1; }
+          # V-b: V2 equals V1. R-a (for --version): S2 equals S1, shown as (git <SHA>).
+          [ "$v2" = "distroless-factory ${v1} (git ${DISPATCH_SHA})" ] \
+            || { echo "::error::CL-17 V-b and R-a: --version does not show the installed version and this commit"; exit 1; }
+          # Reading 3 (R-b) is executor.revision in every report, checked by check_report.py.
+          echo "CL-17 read-back: V-a, V-b, R-a and R-c hold; R-b holds per report in check_report.py"
+
+      - name: Install the pinned AWS SDK into the CLI venv
+        timeout-minutes: 10
+        run: |
+          # The wheel above is installed with --no-index --no-deps (CL-17 §5), so the Factory
+          # distribution comes only from the wheel. Its runtime dependencies are empty
+          # (pyproject dependencies = []); the AWS SDK lives only in the extra `aws`, which that
+          # install does not pull. So every CLI command that composes an AWS path (reconcile,
+          # plan, promote) would import boto3 and fail with "No module named 'boto3'" (exit 70),
+          # the same gap fixed in approve-dev at 44bcd0c. This adds the SDK into the SAME
+          # $base/venv, with the same pins, before the first step that calls the CLI (GO/NO_GO 1).
+          #
+          # What this does NOT cover: the SDK's own transitive deps (jmespath, s3transfer,
+          # python-dateutil, six) are resolved by pip without a pin or a hash; the install needs
+          # PyPI to be reachable; `pip check` confirms the installed set is consistent, not that
+          # any wheel's bytes are the pinned ones (no hash check here).
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          base="$RUNNER_TEMP/factory-v2"
+          "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            'boto3==1.43.114' 'botocore==1.43.114' 'urllib3==2.8.0' || fail "the AWS SDK did not install"
+          # pip check: the installed set is internally consistent.
+          "$base/venv/bin/python" -m pip check || fail "pip check found an inconsistent dependency set"
+          # Prove the interpreter checked below is the one the CLI uses: the distroless-factory
+          # entry point is a script whose shebang points at $base/venv/bin/python.
+          shebang="$(head -n 1 "$base/venv/bin/distroless-factory")"
+          [ "$shebang" = "#!$base/venv/bin/python" ] \
+            || fail "the CLI shebang is ${shebang}, not #!$base/venv/bin/python"
+          # Verify the three modules import and match the pins, in the SAME sandbox the CLI steps
+          # use (env -i, isolated -I), with that exact venv interpreter and a HOME of its own.
+          mkdir -p "$base/sdkcheck"
+          env -i PATH=/usr/bin:/bin HOME="$base/sdkcheck" LANG=C.UTF-8 \
+            "$base/venv/bin/python" -I - <<'PY' || fail "the AWS SDK import/version check failed in the CLI venv"
+          import sys
+          expected = {'boto3': '1.43.114', 'botocore': '1.43.114', 'urllib3': '2.8.0'}
+          import boto3, botocore, urllib3
+          got = {'boto3': boto3.__version__, 'botocore': botocore.__version__, 'urllib3': urllib3.__version__}
+          for name, pin in expected.items():
+              if got[name] != pin:
+                  sys.stderr.write(f'{name} is {got[name]}, not the pin {pin}\n')
+                  raise SystemExit(1)
+          print('AWS SDK present in the CLI venv:', got)
+          PY
+          echo "AWS SDK installed into the CLI venv, pip check clean, imports and versions verified"
+
+      - name: Prepare the configuration and the profiles
+        timeout-minutes: 5
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          account="$FACTORY_V2_DEV_ACCOUNT"
+          role_arn="$FACTORY_V2_DEV_OPERATOR_ROLE_ARN"
+          bucket="$FACTORY_V2_DEV_RECORDS_BUCKET"
+          [ -n "$account" ] && [ -n "$role_arn" ] && [ -n "$bucket" ] \
+            || fail "the repository variables FACTORY_V2_DEV_ACCOUNT, FACTORY_V2_DEV_OPERATOR_ROLE_ARN and FACTORY_V2_DEV_RECORDS_BUCKET must be set"
+          # The formats of CL-09 §3.2, checked before any value is written to the log (a value with a
+          # newline could carry a workflow command). The messages never repeat a value. The CLI
+          # validates again and compares account and region with its fixed table (O-12).
+          [[ "$account" =~ ^[0-9]{12}$ ]] || fail "FACTORY_V2_DEV_ACCOUNT is not 12 digits"
+          [[ "$role_arn" =~ ^arn:aws:iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_-]{1,64})$ ]] \
+            || fail "FACTORY_V2_DEV_OPERATOR_ROLE_ARN is not an IAM role ARN without a path"
+          [ "${BASH_REMATCH[1]}" = "$account" ] || fail "the role ARN is not in FACTORY_V2_DEV_ACCOUNT"
+          role_name="${BASH_REMATCH[2]}"
+          [[ "$bucket" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ && "$bucket" != *--* ]] \
+            || fail "FACTORY_V2_DEV_RECORDS_BUCKET is not a bucket name of CL-09 §3.2"
+          # GitHub does not mask variables; from here on the log replaces these values.
+          for value in "$account" "$role_arn" "$role_name" "$bucket"; do echo "::add-mask::${value}"; done
+          umask 077
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/config" "$base/reports" "$base/run" "$base/bin"
+          # policies_dir is relative to the configuration file (CL-09 §3.2): with a copy of the
+          # policies of this commit next to it, the bytes of the file do not depend on the runner.
+          cp -R "$GITHUB_WORKSPACE/policies" "$base/config/policies"
+          # BEGIN operational configuration template (the same bytes as the KI-21 document, §11)
+          cat > "$base/config/dev.toml" <<EOF
+          # Factory Distroless V2: operational configuration (CL-09, schema_version 1), promote-dev.yml.
+          schema_version = 1
+
+          [environments.DEV]
+          account = "${account}"
+          region = "us-east-1"
+          profile = "factory-v2-dev-operator"
+          role_arn = "${role_arn}"
+          policies_dir = "policies"
+          clock = "system"
+          authorized_window = "${DISPATCH_WINDOW}"
+
+          [environments.DEV.records]
+          bucket = "${bucket}"
+          base_prefix = ""
+          policy_deny_sids = ["DenyInsecureTransport", "DenyUnconditionalRecordWrite",
+                              "DenyRecordWriteWithOtherCondition", "DenyRecordDeletion",
+                              "DenyVersioningChange", "DenyLifecycleConfiguration"]
+
+          [environments.DEV.registry]
+          repository_prefix = "image-base-"
+          EOF
+          # END operational configuration template
+          digest="$(sha256sum "$base/config/dev.toml" | cut -d' ' -f1)"
+          echo "config_sha256 ${digest}"
+          [ "$digest" = "$DISPATCH_CONFIG_SHA256" ] || fail "NO_GO: the configuration is not the one of the window record"
+          # One web identity profile per invocation (CL-09 §3.4): its own token file and session name.
+          # 2b-prefetch is used only by option B, between the plan and the promote; it is harmless
+          # when option B is off (its step does not run).
+          for label in 1-inspect 2-plan 2b-prefetch 3-promote 4-close; do
+            mkdir -p "$base/identity/$label"
+            printf '%s\n' \
+              "[profile factory-v2-dev-operator]" \
+              "role_arn = ${role_arn}" \
+              "web_identity_token_file = $base/identity/$label/oidc-token" \
+              "role_session_name = github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-${label}" \
+              "region = us-east-1" > "$base/identity/$label/aws-config"
+          done
+          # BEGIN oidc_token.py
+          cat > "$base/bin/oidc_token.py" <<'PY'
+          """Write a fresh GitHub OIDC token for one CLI invocation (KI-21; CL-09 §3.4).
+
+          Usage: oidc_token.py <token file>
+
+          The token is requested with the audience sts.amazonaws.com, registered as a log mask and
+          written, without a trailing newline (botocore sends the whole file), to a new file of mode
+          0600. Nothing else is printed. An error names only the exception type, never a token.
+          """
+          import json
+          import os
+          import re
+          import sys
+          import urllib.parse
+          import urllib.request
+
+          AUDIENCE = 'sts.amazonaws.com'
+          _JWT = re.compile(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+')
+
+
+          def main(argv, environ, urlopen, stdout):
+              if len(argv) != 1:
+                  return 'usage: oidc_token.py <token file>'
+              try:
+                  url = environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(AUDIENCE, safe='')
+                  request = urllib.request.Request(
+                      url, headers={'Authorization': 'bearer ' + environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+                  with urlopen(request, timeout=30) as response:
+                      value = json.load(response).get('value')
+              except Exception as error:  # the message could carry the URL or a header
+                  return f'the OIDC token request failed: {type(error).__name__}'
+              if not isinstance(value, str) or _JWT.fullmatch(value) is None:
+                  return 'the OIDC token response has no usable token'
+              stdout.write(f'::add-mask::{value}\n')
+              stdout.flush()
+              try:
+                  descriptor = os.open(argv[0], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+              except OSError as error:  # an existing file is refused, never overwritten
+                  return f'cannot create the token file: {type(error).__name__}'
+              with os.fdopen(descriptor, 'w', encoding='ascii') as handle:
+                  handle.write(value)
+              return None
+
+
+          if __name__ == '__main__':
+              sys.exit(main(sys.argv[1:], os.environ, urllib.request.urlopen, sys.stdout))
+          PY
+          # END oidc_token.py
+          # BEGIN check_report.py
+          cat > "$base/bin/check_report.py" <<'PY'
+          """Judge one CLI report against this run (KI-21; CL-09 §8, §9 and §10.3; CL-17 §3.2.8).
+
+          Usage: check_report.py MODE REPORT EXIT RECORD key=value...
+
+          MODE is inspect-go, plan-go, promote or close; EXIT is the exit status of the CLI process.
+          The keys are command, op_id, window, session, config_sha256, sha, version and policies (the
+          policies/ directory of the authorized checkout) and, for plan-go and promote, release and
+          resume. One summary without identifiers goes to the log and one JSON line to RECORD.
+          Every mode also checks that the report is coherent by CL-09 (§6.2, §8.1 to §8.5 and §9.2),
+          whatever EXIT is: a coherent report with a code other than 0 holds in promote and close,
+          and the step "Verdict" refuses it.
+          Exit status: 0 when every check of the mode holds (GO, in the GO/NO_GO modes), 1 when one
+          fails (NO_GO), 2 on a usage error.
+          """
+          import hashlib
+          import json
+          import pathlib
+          import re
+          import sys
+
+          COMMON = ('command', 'op_id', 'window', 'session', 'config_sha256', 'sha', 'version', 'policies')
+          KEYS = {'inspect-go': COMMON, 'close': COMMON,
+                  'plan-go': COMMON + ('release', 'resume'), 'promote': COMMON + ('release', 'resume')}
+          _SHORT = re.compile(r'r[1-9][0-9]*-a[1-9][0-9]*')
+          _LONG = re.compile(r'([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+)@(r[1-9][0-9]*-a[1-9][0-9]*)')
+          # The closed values of CL-09 §5.2, §8.1 and §8.2: only these reach the log as they are.
+          OUTCOMES = {'DONE', 'DECLINED', 'INVALID_INVOCATION', 'NOT_CONCLUDED', 'DEFECT'}
+          PREFLIGHT = {'MATCH', 'MISMATCH', 'NOT_CONCLUDED'}
+          PLAN_STATUS = {'EXECUTABLE', 'NOTHING_TO_DO', 'BLOCKED', 'DISABLED', 'AMBIGUOUS'}
+          # The coherence of a report (L01). §8.1: the outcome of each exit code. §8.5, §9.2 and the flows
+          # of §6.2 and §7.4: the codes of each error kind. §8.3: the end causes and the unit outcomes.
+          CODES = {0: 'DONE', 1: 'DECLINED', 2: 'INVALID_INVOCATION', 3: 'NOT_CONCLUDED', 70: 'DEFECT'}
+          ERROR_CODES = {'CONFIGURATION': (2,), 'RELEASE': (2,), 'PREFLIGHT': (2,), 'PLAN': (3,), 'GATES': (1, 3),
+                         'RECONCILE': (3,), 'DEFECT': (70,)}
+          END_CAUSES = ('INVALID_CONTEXT', 'OPERATION_INCOMPLETE', 'OPERATION_REUSED', 'STALE_PLAN', 'PORT_ERROR',
+                        'INVALID_RECORD')
+          UNIT_OUTCOMES = ('PROMOTED', 'FAILED', 'REFUSED', 'NOT_STARTED', 'UNRESOLVED')
+          # §6.2: the result of each destination check. §8.4: the code that each reconciliation class
+          # asks for, by its rules in order (3 before 1 before 0; inspect only, so no rule 2).
+          CHECK_RESULTS = ('PASSED', 'FAILED', 'NOT_CONCLUDED')
+          CLASS_CODES = {'COMPLETE': 0, 'NOT_STARTED': 0, 'FAILED': 1, 'PROMOTED_UNVERIFIED': 3,
+                         'PROMOTED_INCOMPLETE': 3, 'INCOMPLETE': 3, 'INDETERMINATE': 3, 'CONFLICT': 3, 'V1_HOLD': 3}
+          # The keys that the coherence checks read, by mode; §9.2: every key of the report always exists.
+          READ = {'inspect-go': ('outcome', 'error', 'reconciliation'), 'close': ('outcome', 'error', 'reconciliation'),
+                  'plan-go': ('outcome', 'error', 'plan', 'gates'),
+                  'promote': ('outcome', 'error', 'plan', 'gates', 'execution')}
+          _ABSENT = object()
+
+
+          def policy_digests(root):
+              """SHA-256 of every file below root, by path relative to it; a symbolic link is refused."""
+              root = pathlib.Path(root)
+              found = {}
+              for path in sorted(root.rglob('*')):
+                  if path.is_symlink():
+                      raise ValueError('a policy path is a symbolic link')
+                  if path.is_file():
+                      found[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+              return found
+
+
+          def winner_is(release, requested):
+              """The winner of the plan is the release of the window record (CL-09 §10.3, item 4).
+
+              release is a Release of CL-09 §9.4, {"images", "ref", "source_sha", "units"}: producer and
+              release_id are read only in its ref, a ReleaseRef {"producer": {...}, "release_id"}.
+              """
+              ref = release.get('ref') if isinstance(release, dict) else None
+              if not isinstance(ref, dict) or not isinstance(ref.get('producer'), dict):
+                  return False
+              long = _LONG.fullmatch(requested)
+              if long is not None:
+                  return ref.get('release_id') == long[2] and ref['producer'].get('repository') == long[1]
+              return _SHORT.fullmatch(requested) is not None and ref.get('release_id') == requested
+
+
+          def _object(value):
+              return value if isinstance(value, dict) else {}
+
+
+          def _closed(value, allowed):
+              """A value of a closed set, or 'other'; a text outside the contract never reaches the log."""
+              if value is None or (isinstance(value, str) and value in allowed):
+                  return value
+              return 'other'
+
+
+          def _passed(gates):
+              """gates.passed of checks that ran (CL-09 §9.2): True, False or None; _ABSENT otherwise."""
+              value = gates.get('passed', _ABSENT) if isinstance(gates, dict) else _ABSENT
+              return value if value is None or value is True or value is False else _ABSENT
+
+
+          def error_agrees(error, code):
+              """CL-09 §8.5 and §9.2: no error only with 0, 1 or 3; an error has a kind whose codes hold the code."""
+              if error is None:
+                  return code in (0, 1, 3)
+              kind = error.get('kind') if isinstance(error, dict) else None
+              return isinstance(kind, str) and code in ERROR_CODES.get(kind, ())
+
+
+          def plan_agrees(mode, report, code):
+              """CL-09 §8.2, for a code other than 70: without a plan, 2 or 3. An EXECUTABLE plan gives the
+              code of its gates, and the promote goes on to §8.3. NOTHING_TO_DO gives 0 and the other
+              statuses 1, with no execution in the promote."""
+              plan = report.get('plan')
+              if plan is None:
+                  return code in (2, 3)
+              status = plan.get('status') if isinstance(plan, dict) else None
+              if status == 'EXECUTABLE':
+                  if mode == 'promote':
+                      return True
+                  passed = _passed(report.get('gates'))
+                  return passed is not _ABSENT and code == (0 if passed is True else 1 if passed is False else 3)
+              if status in ('NOTHING_TO_DO', 'BLOCKED', 'DISABLED', 'AMBIGUOUS'):
+                  return (code == (0 if status == 'NOTHING_TO_DO' else 1)
+                          and (mode != 'promote' or report.get('execution') is None))
+              return False
+
+
+          def execution_code(execution):
+              """The code of the total table of CL-09 §8.3, or None outside the contract: also without units,
+              since an Operation covers at least one unit and the execution reports each one (§9.6)."""
+              units = execution.get('units') if isinstance(execution, dict) else None
+              if not isinstance(units, list) or not units:
+                  return None
+              attempt, cause = execution.get('attempt'), execution.get('cause')
+              outcomes = [_object(unit).get('outcome') for unit in units]
+              if (attempt not in ('CONCLUDED', 'ENDED') or (cause is not None and cause not in END_CAUSES)
+                      or any(outcome not in UNIT_OUTCOMES for outcome in outcomes)):
+                  return None
+              if attempt == 'CONCLUDED' and cause is None:
+                  if any(outcome in ('UNRESOLVED', 'NOT_STARTED') for outcome in outcomes):
+                      return 3
+                  return 0 if all(outcome == 'PROMOTED' for outcome in outcomes) else 1
+              return 3 if attempt == 'ENDED' and cause is not None else 70
+
+
+          def gates_agree(gates, execution):
+              """CL-09 §6.2 and §8.3, for the execution of an EXECUTABLE plan, after which the checks ran:
+              None ends the attempt with INVALID_CONTEXT before any port, and only None does; False
+              refuses every unit with no write, so each unit is REFUSED, or NOT_STARTED when the attempt
+              ended before the gates."""
+              passed = _passed(gates)
+              if passed is _ABSENT or not isinstance(execution, dict):
+                  return False
+              if (passed is None) != (execution.get('cause') == 'INVALID_CONTEXT'):
+                  return False
+              units = execution.get('units')
+              return passed is not False or (isinstance(units, list) and all(
+                  _object(unit).get('outcome') in ('REFUSED', 'NOT_STARTED') for unit in units))
+
+
+          def gates_aggregate(gates):
+              """gates_passed of CL-09 §6.2 over gates.checks: None without any check (never an empty
+              approval); False with any FAILED; else None with any NOT_CONCLUDED; else True. _ABSENT
+              when the checks are not a list of checks with a result of the contract."""
+              checks = gates.get('checks') if isinstance(gates, dict) else None
+              if not isinstance(checks, list):
+                  return _ABSENT
+              results = [_object(check).get('result') for check in checks]
+              if any(result not in CHECK_RESULTS for result in results):
+                  return _ABSENT
+              if not results:
+                  return None
+              if 'FAILED' in results:
+                  return False
+              return None if 'NOT_CONCLUDED' in results else True
+
+
+          def reconciliation_code(reconciliation):
+              """The code of CL-09 §8.4 in inspect, over every unit of every operation: a class of rule 1
+              gives 3, else FAILED gives 1, else 0 (only COMPLETE and NOT_STARTED, or no operation);
+              None outside the contract."""
+              operations = reconciliation.get('operations') if isinstance(reconciliation, dict) else None
+              if not isinstance(operations, list) or not all(
+                      isinstance(operation, dict) and isinstance(operation.get('units'), list) for operation in operations):
+                  return None
+              classes = [_object(unit).get('classification') for operation in operations for unit in operation['units']]
+              if any(not isinstance(item, str) or item not in CLASS_CODES for item in classes):
+                  return None
+              codes = [CLASS_CODES[item] for item in classes]
+              return 3 if 3 in codes else 1 if 1 in codes else 0
+
+
+          def judge(mode, report, process_exit, expected, policies):
+              """The names of the checks that fail; empty when every check of the mode holds."""
+              if not isinstance(report, dict):
+                  return ['the report is one JSON object (CL-09 §9.1)']
+              failed = []
+
+              def need(condition, name):
+                  if not condition:
+                      failed.append(name)
+
+              provenance = _object(report.get('provenance'))
+              executor = _object(provenance.get('executor'))
+              need(report.get('record') == 'operation-report', 'record is operation-report')
+              need(type(report.get('schema_version')) is int and report.get('schema_version') == 1, 'schema_version is 1')
+              need(report.get('command') == expected['command'], 'command is the command of this step')
+              need(report.get('environment') == 'DEV', 'environment is DEV')
+              need(report.get('op_id') == expected['op_id'], 'op_id is the op_id of this run')
+              need(report.get('window') == expected['window'], 'window is the window of the dispatch')
+              need(type(report.get('exit_code')) is int and report.get('exit_code') == process_exit,
+                   'exit_code is the exit status of the process')
+              need(_object(report.get('preflight')).get('result') == 'MATCH', 'preflight.result is MATCH')
+              need(provenance.get('operator') == expected['session'], 'provenance.operator is the session of this invocation')
+              need(provenance.get('config_sha256') == expected['config_sha256'], 'provenance.config_sha256 is the recorded digest')
+              need(executor.get('package') == 'distroless-factory', 'provenance.executor.package is distroless-factory')
+              need(executor.get('version') == expected['version'], 'provenance.executor.version is the expected version')
+              need(executor.get('revision') == expected['sha'], 'provenance.executor.revision is the authorized commit')
+              need(provenance.get('policies') == [{'path': path, 'sha256': digest} for path, digest in sorted(policies.items())],
+                   'provenance.policies are the policy files of the authorized commit')
+              if mode in ('inspect-go', 'close'):
+                  need(_object(report.get('reconciliation')).get('mode') == 'inspect', 'reconciliation.mode is inspect')
+              if mode == 'inspect-go':
+                  need(process_exit == 0, 'reconcile --mode inspect ended with 0')
+              if mode in ('plan-go', 'promote'):
+                  plan = _object(report.get('plan'))
+                  need(plan.get('op_id') == expected['op_id'], 'plan.op_id is the op_id of this run')
+                  need(plan.get('environment') == 'DEV', 'plan.environment is DEV')
+                  need(plan.get('resume') is (expected['resume'] == 'true'), 'plan.resume is the resume of the dispatch')
+                  need(winner_is(plan.get('release'), expected['release']), 'plan.release is the release of the window record')
+              if mode == 'plan-go':
+                  need(process_exit == 0, 'plan ended with 0')
+                  need(_object(report.get('plan')).get('status') == 'EXECUTABLE', 'plan.status is EXECUTABLE')
+                  need(_object(report.get('gates')).get('passed') is True, 'gates.passed is true')
+              # L01: the coherence of the report by CL-09, whatever the exit status of the process.
+              code = report.get('exit_code') if type(report.get('exit_code')) is int else None
+              need(all(key in report for key in READ[mode]), 'the report has every key that these checks read')
+              need(code in CODES and report.get('outcome') == CODES[code], 'outcome is the outcome of exit_code')
+              need(error_agrees(report.get('error'), code), 'error agrees with exit_code')
+              if mode in ('plan-go', 'promote') and code != 70:
+                  need(plan_agrees(mode, report, code), 'plan.status, gates.passed and execution agree with exit_code')
+              if mode == 'promote' and code != 70 and _object(report.get('plan')).get('status') == 'EXECUTABLE':
+                  need(execution_code(report.get('execution')) == code, 'execution agrees with exit_code')
+                  need(gates_agree(report.get('gates'), report.get('execution')), 'gates.passed agrees with the execution')
+              # L01-R01: gates.passed is the aggregate of the checks of the same report (§6.2).
+              if mode in ('plan-go', 'promote') and code != 70 and _object(report.get('plan')).get('status') == 'EXECUTABLE':
+                  aggregate = gates_aggregate(report.get('gates'))
+                  need(aggregate is not _ABSENT and _passed(report.get('gates')) is aggregate,
+                       'gates.passed is the aggregate of gates.checks')
+              # §8.4 in the reads: the code is the one of the classes of an inspect (a repair is refused above).
+              if mode in ('inspect-go', 'close') and code != 70 and _object(report.get('reconciliation')).get('mode') == 'inspect':
+                  need(reconciliation_code(report.get('reconciliation')) == code,
+                       'the reconciliation classes agree with exit_code')
+              return failed
+
+
+          def main(argv):
+              if len(argv) < 4 or argv[0] not in KEYS or not re.fullmatch(r'-?[0-9]+', argv[2]):
+                  print('usage: check_report.py MODE REPORT EXIT RECORD key=value...', file=sys.stderr)
+                  return 2
+              mode, report_path, process_exit, record = argv[0], argv[1], int(argv[2]), argv[3]
+              expected = dict(item.partition('=')[::2] for item in argv[4:])
+              if sorted(expected) != sorted(KEYS[mode]) or len(argv[4:]) != len(KEYS[mode]):
+                  print(f'usage: {mode} takes exactly {", ".join(KEYS[mode])}', file=sys.stderr)
+                  return 2
+              try:
+                  data = pathlib.Path(report_path).read_bytes()
+              except OSError:
+                  data = b''
+              try:
+                  report = json.loads(data.decode('utf-8'))
+              except ValueError:
+                  report = None
+              try:
+                  policies = policy_digests(expected['policies'])
+              except (OSError, ValueError):
+                  policies = None
+              failed = judge(mode, report, process_exit, expected, policies or {})
+              if not policies:
+                  failed.append('the policies of the authorized checkout are readable and not empty')
+              report = _object(report)
+              passed = _object(report.get('gates')).get('passed')
+              summary = {
+                  'mode': mode, 'process_exit': process_exit, 'report_sha256': hashlib.sha256(data).hexdigest(),
+                  'outcome': _closed(report.get('outcome'), OUTCOMES),
+                  'preflight': _closed(_object(report.get('preflight')).get('result'), PREFLIGHT),
+                  'plan_status': _closed(_object(report.get('plan')).get('status'), PLAN_STATUS),
+                  'gates_passed': passed if passed is None or passed is True or passed is False else 'other',
+                  'failed': failed, 'holds': not failed,
+              }
+              with open(record, 'a', encoding='utf-8') as handle:
+                  handle.write(json.dumps(summary, sort_keys=True) + '\n')
+              print(json.dumps(summary, sort_keys=True, indent=2))
+              if failed:
+                  verdict = 'NO_GO' if mode.endswith('-go') else 'inconsistent report'
+                  for name in failed:
+                      print(f'::error::{verdict}: {name}')
+                  return 1
+              return 0
+
+
+          if __name__ == '__main__':
+              sys.exit(main(sys.argv[1:]))
+          PY
+          # END check_report.py
+          # The DEV operational attestation builder (CL-09 §10.6) is a committed, tested script
+          # (pipeline/scripts/window_attestation.py); copy it next to the other helpers instead of
+          # embedding a second copy here, so the source and the test stay the single source of truth.
+          install -m 0755 "$GITHUB_WORKSPACE/pipeline/scripts/window_attestation.py" "$base/bin/window_attestation.py"
+          echo "configuration, profiles and helpers ready"
+
+      # --- Option B of the E5/E1 confinement (gates-trust-scan-go1-26.md) --------------------
+      # These three steps run only when the repository variable FACTORY_V2_DEV_OPTION_B is "true":
+      # until the owner chooses the confinement, every other alternative leaves /opt/factory-v2
+      # empty, the composition builds no confinement and no local layout, and the verifier stays
+      # fail-closed (Indeterminate), exactly as before. When option B is on, they install the
+      # pinned tools where the composition expects them (/opt/factory-v2/bin), fetch the Trivy
+      # database and the Sigstore trusted root OUTSIDE the confinement with their origin and hash
+      # recorded, and prove the no-network namespace before any confined run.
+      - name: Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root
+        if: ${{ vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
+        timeout-minutes: 30
+        env:
+          # The pins the gates were reviewed against; mirror composition.VERIFIER_*_PIN and the
+          # literal SHA-256 of the pinned binaries (gates-trust-scan-go1-26.md). The Trivy tarball
+          # SHA-256 is pinned here too: the release checksums.txt of the same release only detects
+          # corruption, not a swapped release, so the literal pin is the real control.
+          COSIGN_PIN: v3.1.3
+          TRIVY_PIN: 0.72.0
+          COSIGN_SHA256: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
+          TRIVY_SHA256: bbb64b9695866ce4a7a8f5c9592002c5961cab378577fa3f8a040df362b9b2ea
+          # The vulnerability database repository, pinned explicitly: Trivy v0.72.0 defaults to
+          # mirror.gcr.io/aquasec/trivy-db:2 first, then ghcr.io. Pin the ghcr.io source so the
+          # recorded origin is the one actually used (aquasecurity/trivy-db).
+          TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db:2
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          # bin and trivy-db stay root-owned 0755 (the tools only read them). layouts is owned by
+          # the runner uid so the pre-fetch runs WITHOUT sudo (least privilege: it carries the role
+          # credential and must not run as root) and the CLI can read index.json and create .views.
+          sudo install -d -m 0755 /opt/factory-v2/bin /opt/factory-v2/trivy-db
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 /opt/factory-v2/layouts
+          work="$RUNNER_TEMP/option-b"
+          mkdir -p "$work"
+          # cosign: the pinned release binary, verified against the literal SHA-256 before install.
+          cosign_url="https://github.com/sigstore/cosign/releases/download/${COSIGN_PIN}/cosign-linux-amd64"
+          curl -fsSL --retry 3 -o "$work/cosign" "$cosign_url"
+          echo "${COSIGN_SHA256}  ${work}/cosign" | sha256sum -c - || fail "cosign does not match the pinned SHA-256"
+          sudo install -m 0755 "$work/cosign" /opt/factory-v2/bin/cosign
+          cosign_got="$(/opt/factory-v2/bin/cosign version --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["gitVersion"])')"
+          [ "$cosign_got" = "$COSIGN_PIN" ] || fail "installed cosign is ${cosign_got}, not ${COSIGN_PIN}"
+          # Trivy: the pinned release, verified against the literal SHA-256 (not only the release
+          # checksums.txt, which a swapped release would also carry) before install.
+          trivy_tgz="trivy_${TRIVY_PIN}_Linux-64bit.tar.gz"
+          trivy_url="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_PIN}/${trivy_tgz}"
+          curl -fsSL --retry 3 -o "$work/${trivy_tgz}" "$trivy_url"
+          echo "${TRIVY_SHA256}  ${work}/${trivy_tgz}" | sha256sum -c - || fail "Trivy does not match the pinned SHA-256"
+          tar -xzf "$work/${trivy_tgz}" -C "$work" trivy
+          sudo install -m 0755 "$work/trivy" /opt/factory-v2/bin/trivy
+          trivy_got="$(/opt/factory-v2/bin/trivy --version --quiet | awk '/^Version:/{print $2}')"
+          [ "$trivy_got" = "$TRIVY_PIN" ] || fail "installed Trivy is ${trivy_got}, not ${TRIVY_PIN}"
+          # The Trivy vulnerability database, fetched now (outside the confinement) from the pinned
+          # repository; the scan runs with --skip-db-update. The origin, the metadata.json and the
+          # content digest are recorded for the report.
+          sudo /opt/factory-v2/bin/trivy image --download-db-only \
+            --cache-dir /opt/factory-v2/trivy-db --db-repository "$TRIVY_DB_REPOSITORY" \
+            || fail "the Trivy database could not be fetched"
+          db_sha="$(sudo sha256sum /opt/factory-v2/trivy-db/db/trivy.db | cut -d' ' -f1)"
+          sudo install -m 0644 /opt/factory-v2/trivy-db/db/metadata.json "$work/metadata.json"
+          db_meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("Version=%s UpdatedAt=%s NextUpdate=%s DownloadedAt=%s" % (d.get("Version"), d.get("UpdatedAt"), d.get("NextUpdate"), d.get("DownloadedAt")))' "$work/metadata.json")"
+          # The Sigstore public-good trusted root, fetched now (outside the confinement) via cosign
+          # TUF. WITHOUT --with-default-services, "trusted-root create" writes an EMPTY root (no
+          # Fulcio, Rekor or CT log), and offline verification never passes; the flag populates it
+          # from the public-good TUF root. HOME is runner-writable so the redirect needs no sudo.
+          env HOME="$work" /opt/factory-v2/bin/cosign trusted-root create --with-default-services \
+            > "$work/trusted_root.json" || fail "the trusted root could not be created"
+          # Fail closed on the content: the offline verify needs at least one CA, one tlog and one
+          # ctlog present in the trusted root.
+          python3 -c '
+          import json, sys
+          root = json.load(open(sys.argv[1]))
+          cas = root.get("certificateAuthorities") or []
+          tlogs = root.get("tlogs") or []
+          ctlogs = root.get("ctlogs") or []
+          if not (cas and tlogs and ctlogs):
+              sys.exit("the trusted root is missing a CA, a tlog or a ctlog: %d/%d/%d" % (len(cas), len(tlogs), len(ctlogs)))
+          print("trusted root ok: CAs=%d tlogs=%d ctlogs=%d" % (len(cas), len(tlogs), len(ctlogs)))
+          ' "$work/trusted_root.json" || fail "the trusted root is empty or incomplete"
+          sudo install -m 0644 "$work/trusted_root.json" /opt/factory-v2/trusted_root.json
+          root_sha="$(sha256sum "$work/trusted_root.json" | cut -d' ' -f1)"
+          {
+            echo "option B: cosign ${COSIGN_PIN}, Trivy ${TRIVY_PIN} installed in /opt/factory-v2/bin"
+            echo "Trivy DB origin ${TRIVY_DB_REPOSITORY} (fetched now), db sha256 ${db_sha}, ${db_meta}"
+            echo "trusted root origin sigstore public-good TUF (--with-default-services), sha256 ${root_sha}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Option B - prove the no-network namespace has only loopback and no route
+        if: ${{ vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # The mechanism the composition's NoNetworkNamespaceConfinement.preflight asserts, with the
+          # same wrapper the tools use: the namespace is created as root (sudo unshare --net) so the
+          # AppArmor restriction on unprivileged user namespaces (ubuntu-24.04,
+          # kernel.apparmor_restrict_unprivileged_userns=1; actions/runner-images#10443) does not
+          # block it, then setpriv drops to the runner's own uid/gid. A fresh --net namespace has
+          # only a down loopback and no route. No "|| true": the wrapper must exit 0, the routing
+          # table must be empty, the only interface must be lo, and the inner uid must not be 0
+          # (setpriv dropped privilege). Any deviation fails the step, and E5 is not claimed.
+          uid="$(id -u)"; gid="$(id -g)"
+          wrap() { sudo unshare --net -- setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"; }
+          routes="$(wrap ip -o route show)"
+          links="$(wrap ip -o link show | sed -n 's/^[0-9]*: \([^:]*\):.*/\1/p' | paste -sd, -)"
+          inner_uid="$(wrap id -u)"
+          [ -z "$routes" ] || { echo "::error::the no-network namespace shows a route; E5 not proven"; exit 1; }
+          [ "$links" = "lo" ] || { echo "::error::the namespace has an interface other than lo: ${links}"; exit 1; }
+          [ -n "$inner_uid" ] && [ "$inner_uid" != 0 ] || { echo "::error::the tool would run as uid 0; setpriv did not drop privilege"; exit 1; }
+          # Confirm the dropped uid still reads the sudo-installed DB and trusted root.
+          wrap test -r /opt/factory-v2/trivy-db/db/trivy.db || { echo "::error::the dropped uid cannot read the Trivy DB"; exit 1; }
+          wrap test -r /opt/factory-v2/trusted_root.json || { echo "::error::the dropped uid cannot read the trusted root"; exit 1; }
+          echo "no-network namespace proven: routes empty, interfaces: ${links}, inner uid ${inner_uid}, DB and trusted root readable"
+
+      - name: GO/NO_GO 1 of 2 - reconcile --mode inspect
+        timeout-minutes: 50
+        run: |
+          base="$RUNNER_TEMP/factory-v2"
+          label=1-inspect
+          op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          # CL-09 §10.6: the real start of the window, recorded once for the DEV attestation.
+          [ -f "$base/reports/started_at" ] || date -u +%Y-%m-%dT%H:%M:%SZ > "$base/reports/started_at"
+          umask 077
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          cd "$base/run"
+          rc=0
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+            "$base/venv/bin/distroless-factory" reconcile --config "$base/config/dev.toml" --env DEV \
+            --op-id "$op_id" --mode inspect --window "$DISPATCH_WINDOW" \
+            > "$base/reports/$label.json" 2> "$base/reports/$label.stderr.txt" || rc=$?
+          rm -f -- "$base/identity/$label/oidc-token"
+          echo "$rc" > "$base/reports/$label.exit"
+          python3 -I "$base/bin/check_report.py" inspect-go "$base/reports/$label.json" "$rc" "$base/reports/checks.jsonl" \
+            command=reconcile op_id="$op_id" window="$DISPATCH_WINDOW" \
+            session="github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-${label}" config_sha256="$DISPATCH_CONFIG_SHA256" \
+            sha="$DISPATCH_SHA" version="${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}" policies="$GITHUB_WORKSPACE/policies"
+
+      - name: GO/NO_GO 2 of 2 - plan with the op_id of the promote
+        timeout-minutes: 50
+        run: |
+          base="$RUNNER_TEMP/factory-v2"
+          label=2-plan
+          op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          resume_args=()
+          if [ "$DISPATCH_RESUME" = true ]; then
+            # LC-41: --resume only with the explicit release and a manual dispatch (CL-09 §7.5).
+            [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || { echo "::error::--resume needs a manual dispatch (LC-41)"; exit 1; }
+            resume_args=(--resume)
+          fi
+          umask 077
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          cd "$base/run"
+          rc=0
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+            "$base/venv/bin/distroless-factory" plan --config "$base/config/dev.toml" --env DEV \
+            --op-id "$op_id" --release "$DISPATCH_RELEASE" "${resume_args[@]}" --window "$DISPATCH_WINDOW" \
+            > "$base/reports/$label.json" 2> "$base/reports/$label.stderr.txt" || rc=$?
+          rm -f -- "$base/identity/$label/oidc-token"
+          echo "$rc" > "$base/reports/$label.exit"
+          python3 -I "$base/bin/check_report.py" plan-go "$base/reports/$label.json" "$rc" "$base/reports/checks.jsonl" \
+            command=plan op_id="$op_id" window="$DISPATCH_WINDOW" \
+            session="github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-${label}" config_sha256="$DISPATCH_CONFIG_SHA256" \
+            sha="$DISPATCH_SHA" version="${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}" policies="$GITHUB_WORKSPACE/policies" \
+            release="$DISPATCH_RELEASE" resume="$DISPATCH_RESUME"
+          echo "GO: CL-09 §10.3 items 3 and 4 hold for this run"
+
+      - name: Option B - pre-fetch each candidate's OCI layout by digest
+        if: ${{ vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
+        timeout-minutes: 40
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          base="$RUNNER_TEMP/factory-v2"
+          label=2b-prefetch
+          account="$FACTORY_V2_DEV_ACCOUNT"
+          [[ "$account" =~ ^[0-9]{12}$ ]] || fail "FACTORY_V2_DEV_ACCOUNT is not 12 digits"
+          echo "::add-mask::${account}"
+          # The candidates to pre-fetch are the (artifact, index digest) pairs the plan resolved:
+          # release.images of the plan report (CL-09 §9.4). The plan is the GO that just passed.
+          mapfile -t pairs < <(python3 -I -c '
+          import json, re, sys
+          report = json.load(open(sys.argv[1]))
+          images = (((report.get("plan") or {}).get("release") or {}).get("images")) or []
+          digest = re.compile(r"^sha256:[0-9a-f]{64}$")
+          artifact = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+          for image in images:
+              a, d = image.get("artifact"), image.get("digest")
+              if not (isinstance(a, str) and artifact.fullmatch(a) and isinstance(d, str) and digest.fullmatch(d)):
+                  sys.exit("a plan image has no usable (artifact, digest)")
+              print(a + " " + d)
+          ' "$base/reports/2-plan.json")
+          [ "${#pairs[@]}" -gt 0 ] || fail "the plan resolved no candidate image to pre-fetch"
+          # Least privilege: the pre-fetch runs as the runner (NOT sudo) because it carries the role
+          # credential. layouts is already owned by the runner uid (0755), so the CLI reads the
+          # layouts and creates .views, and the uid-dropped tools read the blobs. umask 022 so the
+          # pre-fetch writes 0755 dirs and 0644 files regardless of the step's umask.
+          umask 022
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          repository_prefix=image-base-
+          for pair in "${pairs[@]}"; do
+            artifact="${pair%% *}"; digest="${pair##* }"
+            repository="${repository_prefix}${artifact}"
+            out="/opt/factory-v2/layouts/${artifact}/${digest}"
+            install -d -m 0755 "/opt/factory-v2/layouts/${artifact}"
+            # The signed ECR API reads the index, the per-platform manifests, their blobs and the
+            # signature/attestation referrers BY DIGEST, proving each object (prefetch_candidate.py).
+            env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+              AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+              AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+              AWS_PROFILE=factory-v2-dev-operator \
+              "$base/venv/bin/python" "$GITHUB_WORKSPACE/pipeline/scripts/prefetch_candidate.py" \
+              "$account" us-east-1 "$repository" "$digest" "$out" \
+              || fail "the pre-fetch of ${artifact} failed"
+            # Explicit read modes, independent of the process umask: dirs 0755, files 0644, so the
+            # uid-dropped tools in the confinement read every blob and the index.
+            find "$out" -type d -exec chmod 0755 {} +
+            find "$out" -type f -exec chmod 0644 {} +
+            echo "pre-fetched ${artifact}@${digest} into ${out}"
+          done
+          rm -f -- "$base/identity/$label/oidc-token"
+          echo "option B: every candidate layout is under /opt/factory-v2/layouts; the composition will confine the verify"
+
+      - name: Promote to DEV
+        timeout-minutes: 50
+        run: |
+          # The only write of this workflow. Every exit status of the CLI is recorded and judged by
+          # the step "Verdict", after the closing read; a timeout or a cancellation skips both.
+          base="$RUNNER_TEMP/factory-v2"
+          label=3-promote
+          op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          resume_args=()
+          if [ "$DISPATCH_RESUME" = true ]; then
+            [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || { echo "::error::--resume needs a manual dispatch (LC-41)"; exit 1; }
+            resume_args=(--resume)
+          fi
+          umask 077
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          cd "$base/run"
+          rc=0
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+            "$base/venv/bin/distroless-factory" promote --config "$base/config/dev.toml" --env DEV \
+            --op-id "$op_id" --release "$DISPATCH_RELEASE" "${resume_args[@]}" --window "$DISPATCH_WINDOW" \
+            > "$base/reports/$label.json" 2> "$base/reports/$label.stderr.txt" || rc=$?
+          rm -f -- "$base/identity/$label/oidc-token"
+          echo "$rc" > "$base/reports/$label.exit"
+          check=0
+          python3 -I "$base/bin/check_report.py" promote "$base/reports/$label.json" "$rc" "$base/reports/checks.jsonl" \
+            command=promote op_id="$op_id" window="$DISPATCH_WINDOW" \
+            session="github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-${label}" config_sha256="$DISPATCH_CONFIG_SHA256" \
+            sha="$DISPATCH_SHA" version="${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}" policies="$GITHUB_WORKSPACE/policies" \
+            release="$DISPATCH_RELEASE" resume="$DISPATCH_RESUME" || check=$?
+          echo "$check" > "$base/reports/$label.check"
+          echo "promote ended with exit status ${rc}"
+
+      - name: Closing read - reconcile --mode inspect
+        timeout-minutes: 50
+        run: |
+          # Runs only when the promote step completed: the default condition, never after a timeout
+          # or a cancellation. Without --operation: the op_id of the promote is the op_id of this run,
+          # and CL-09 §7.1 refuses --operation equal to --op-id. The inspect with --operation is the
+          # job of a later read (docs/engineering/workflow-promocao-dev-ki-21.md §14).
+          base="$RUNNER_TEMP/factory-v2"
+          label=4-close
+          op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          umask 077
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          cd "$base/run"
+          rc=0
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+            "$base/venv/bin/distroless-factory" reconcile --config "$base/config/dev.toml" --env DEV \
+            --op-id "$op_id" --mode inspect --window "$DISPATCH_WINDOW" \
+            > "$base/reports/$label.json" 2> "$base/reports/$label.stderr.txt" || rc=$?
+          rm -f -- "$base/identity/$label/oidc-token"
+          echo "$rc" > "$base/reports/$label.exit"
+          check=0
+          python3 -I "$base/bin/check_report.py" close "$base/reports/$label.json" "$rc" "$base/reports/checks.jsonl" \
+            command=reconcile op_id="$op_id" window="$DISPATCH_WINDOW" \
+            session="github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-${label}" config_sha256="$DISPATCH_CONFIG_SHA256" \
+            sha="$DISPATCH_SHA" version="${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}" \
+            policies="$GITHUB_WORKSPACE/policies" || check=$?
+          echo "$check" > "$base/reports/$label.check"
+          # CL-09 §10.6: the real end of the window, recorded for the DEV attestation.
+          date -u +%Y-%m-%dT%H:%M:%SZ > "$base/reports/ended_at"
+          echo "closing inspect ended with exit status ${rc}"
+          # CL-09 §10.6: build the context for the DEV operational attestation that replaces the
+          # manual window signature. It carries nothing sensitive: the GitHub runner variables of
+          # this run (not the OIDC token), the pinned dispatch inputs, the policy digests, and the
+          # D-G1 concurrency base -- the destination group and the SHA-256 of the §10.6 contract at
+          # the pinned checkout. There is NO concurrency boolean: exclusivity is derived by the
+          # builder from the group, the pinned contract and the gate end-states (fail-closed, D-G1).
+          # The whole context is assembled in Python from the environment, so a policy file name with
+          # a quote cannot break it (P3-3). github.workflow_ref is owner/repo/<path>@ref; keep path.
+          workflow_path="${GITHUB_WORKFLOW_REF#"${GITHUB_REPOSITORY}"/}"; workflow_path="${workflow_path%@*}"
+          contract_sha256="$(sha256sum "$GITHUB_WORKSPACE/docs/engineering/contrato-composicao-cli-cl-09.md" | cut -d' ' -f1)"
+          FACTORY_WORKFLOW_PATH="$workflow_path" FACTORY_CONTRACT_SHA256="$contract_sha256" \
+          python3 - "$base/reports/context.json" "$GITHUB_WORKSPACE/policies" "$base/reports/started_at" "$base/reports/ended_at" <<'PY'
+          import hashlib, json, os, pathlib, sys
+          context_path, policies_dir, started_path, ended_path = sys.argv[1:5]
+          # Policy digests, read in-process so a quoted or odd file name cannot break the shell (P3-3).
+          root = pathlib.Path(policies_dir)
+          policies = [{'path': f'policies/{p.relative_to(root).as_posix()}',
+                       'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}
+                      for p in sorted(root.rglob('*')) if p.is_file() and not p.is_symlink()]
+          ended = pathlib.Path(ended_path).read_text().strip()
+          # started_at is the real start recorded at GO/NO_GO 1. If the file is missing the start is
+          # unknown: record None rather than invent a start equal to or after the end (P3-2).
+          started = pathlib.Path(started_path).read_text().strip() if os.path.exists(started_path) else None
+          context = {
+              "environment": "DEV",
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "ref": os.environ["GITHUB_REF"],
+              "workflow": os.environ["FACTORY_WORKFLOW_PATH"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "actor": os.environ["GITHUB_ACTOR"],
+              "sha": os.environ["DISPATCH_SHA"],
+              "release": os.environ["DISPATCH_RELEASE"],
+              "window": os.environ["DISPATCH_WINDOW"],
+              "config_sha256": os.environ["DISPATCH_CONFIG_SHA256"],
+              "concurrency_group": "factory-v2-destination-DEV",
+              "concurrency_contract_sha256": os.environ["FACTORY_CONTRACT_SHA256"],
+              "started_at": started,
+              "ended_at": ended,
+              "policies": policies,
+          }
+          json.dump(context, open(context_path, "w"))
+          PY
+          att=0
+          python3 -I "$base/bin/window_attestation.py" "$base/reports/context.json" \
+            "$base/reports" "$base/reports/attestation.json" || att=$?
+          echo "$att" > "$base/reports/attestation.exit"
+          python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["result"])' \
+            "$base/reports/attestation.json" > "$base/reports/attestation.result" 2>/dev/null || echo UNKNOWN > "$base/reports/attestation.result"
+          echo "DEV attestation emitted (builder exit ${att}, result $(cat "$base/reports/attestation.result"))" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Verdict
+        timeout-minutes: 5
+        run: |
+          # No network. The job fails unless the promote and the closing read ended with 0, both
+          # reports belong to this run, AND the DEV attestation that replaces the manual window
+          # signature was issued PROMOTED (CL-09 §10.6/P1-3): the attestation builder exited 0 and
+          # reports/attestation.result is PROMOTED. A BLOCKED attestation, an error or an
+          # incompatibility fails the run, so a green run cannot coexist with a BLOCKED attestation.
+          base="$RUNNER_TEMP/factory-v2"
+          status=0
+          for label in 3-promote 4-close; do
+            rc="$(cat "$base/reports/$label.exit")"
+            check="$(cat "$base/reports/$label.check")"
+            echo "${label}: exit status ${rc}, report checks ${check}" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$rc" != 0 ] || [ "$check" != 0 ]; then status=1; fi
+          done
+          att="$(cat "$base/reports/attestation.exit" 2>/dev/null || echo missing)"
+          result="$(cat "$base/reports/attestation.result" 2>/dev/null || echo missing)"
+          echo "attestation: builder exit ${att}, result ${result}" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$att" != 0 ] || [ "$result" != PROMOTED ]; then status=1; fi
+          exit "$status"
+
+      - name: Upload the reports (retention pending RD-09)
+        # always(): this step sends the reports to the artifact store of GitHub, never to AWS, so
+        # that a NO_GO, a failure or a cancellation keeps its evidence. Only reports/ goes: never
+        # the identity/ directory with the tokens and profiles.
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-dev-promote-reports-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/factory-v2/reports/
+          if-no-files-found: warn
+          include-hidden-files: false
+          # PENDING RD-09 (#36): 90 is the current retention of the repository, read on 2026-11-04,
+          # not a choice. The owner's decision replaces it (docs/engineering/workflow-promocao-dev-ki-21.md §12).
+          retention-days: 90

@@ -7,13 +7,6 @@ mock_provider "aws" {
   }
 }
 
-# Fictitious principal: never a real identity (CL-10 section 7.2).
-variables {
-  trusted_principal_arns = {
-    conformance = ["arn:aws:iam::712107929769:user/test-kiro-agent"]
-  }
-}
-
 # TF-G1
 run "accepts_the_dev_account" {
   command = plan
@@ -78,9 +71,8 @@ run "outputs_name_the_resources" {
 
   assert {
     condition = jsonencode(output.roles) == jsonencode({
-      conformance = "arn:aws:iam::712107929769:role/distroless-v2-dev-conformance"
-      operator    = "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
+      operator = "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
     })
-    error_message = "The roles output gives the managed conformance ARN and the nominal ARN of the external operator."
+    error_message = "The roles output gives only the nominal ARN of the external operator role (conformance role removed with amendment 632c82b)."
   }
 }

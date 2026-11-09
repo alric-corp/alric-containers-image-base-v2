@@ -1,0 +1,174 @@
+{
+  "schema": "catalog_support",
+  "schema_version": 1,
+  "repositories": {
+    "publico": {
+      "url": "https://exemplo.invalid/os"
+    }
+  },
+  "units": [
+    {
+      "unit": "unidade-a",
+      "packages": [
+        "pacote-a"
+      ],
+      "authorized_repositories": [
+        "publico"
+      ],
+      "review_by": {
+        "owner": "Dono Exemplo",
+        "due": "2026-12-01"
+      },
+      "review_decision": null,
+      "channels": {
+        "upstream_support": {
+          "state": "MANTIDA_PELO_UPSTREAM",
+          "declared_end": "2027-04-30",
+          "evidence": [
+            {
+              "kind": "upstream_policy",
+              "source": "https://exemplo.invalid/upstream/politica",
+              "read_at": "2026-10-28T17:00:00Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "20f17a01533b55eab7861692411ba6a205349b481a3f67fad3ac0a260520627b",
+              "result": "maintained"
+            }
+          ]
+        },
+        "wolfi_public_channel": {
+          "state": "MANTIDA_NO_CANAL",
+          "evidence": [
+            {
+              "kind": "recipe",
+              "source": "https://exemplo.invalid/receitas/pacote-a.yaml",
+              "read_at": "2026-10-28T17:01:00Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "ef3133bbcb5f7919bc9e5e49bbb761f24bca76fe5377304d4018e8ee99e6d90e",
+              "result": "present"
+            }
+          ]
+        },
+        "fix_available": {
+          "state": "CORRECAO_ANUNCIADA",
+          "version": "1.2.4-r0",
+          "references": [
+            "EXEMPLO-0001"
+          ],
+          "evidence": [
+            {
+              "kind": "advisory",
+              "source": "https://exemplo.invalid/os/security.json",
+              "read_at": "2026-10-28T17:02:00Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "9d1b9efacd7ac549ccdcd9eea6d4bfc44cb5ddbd78b91eb9550fb7c76345d82d",
+              "result": "announces",
+              "repository": "publico",
+              "package": "pacote-a",
+              "version": "1.2.4-r0"
+            },
+            {
+              "kind": "upstream_release",
+              "source": "https://exemplo.invalid/upstream/releases/1.2.4",
+              "read_at": "2026-10-28T17:03:00Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "59c406b64883643207b049f0842e8ce907c6fbe6613ad00fddeb6930e33fab9d",
+              "result": "released",
+              "version": "1.2.4"
+            }
+          ]
+        },
+        "fix_installable": {
+          "state": "INSTALAVEL",
+          "architectures": {
+            "aarch64": {
+              "state": "INSTALAVEL",
+              "evidence": [
+                {
+                  "kind": "index",
+                  "source": "https://exemplo.invalid/os/aarch64/APKINDEX.tar.gz",
+                  "read_at": "2026-10-28T17:20:00Z",
+                  "http_status": 200,
+                  "failure": null,
+                  "sha256": "d27585ace33c4ca40c576a64d3a0291f4d1d29f97a47f8c7b298e937d709cb8d",
+                  "result": "listed",
+                  "repository": "publico",
+                  "package": "pacote-a",
+                  "version": "1.2.4-r0"
+                },
+                {
+                  "kind": "download",
+                  "source": "https://exemplo.invalid/os/aarch64/pacote-a-1.2.4-r0.apk",
+                  "read_at": "2026-10-28T17:20:10Z",
+                  "http_status": 200,
+                  "failure": null,
+                  "sha256": "b2e49b03df8f01a18eae0c7575abc7e291f9e401e5238d85a239ab52dace106b",
+                  "result": "downloaded",
+                  "repository": "publico",
+                  "package": "pacote-a",
+                  "version": "1.2.4-r0"
+                },
+                {
+                  "kind": "install",
+                  "source": "apk add pacote-a=1.2.4-r0 (ambiente limpo, aarch64)",
+                  "read_at": "2026-10-28T17:20:20Z",
+                  "http_status": null,
+                  "failure": null,
+                  "sha256": "7da1d4f47e2a7d5102a4199422712705455b63aff33fcd49b7b55ca8a794d05f",
+                  "result": "installed",
+                  "repository": "publico",
+                  "package": "pacote-a",
+                  "version": "1.2.4-r0"
+                }
+              ]
+            },
+            "x86_64": {
+              "state": "INSTALAVEL",
+              "evidence": [
+                {
+                  "kind": "index",
+                  "source": "https://exemplo.invalid/os/x86_64/APKINDEX.tar.gz",
+                  "read_at": "2026-10-28T17:25:00Z",
+                  "http_status": 200,
+                  "failure": null,
+                  "sha256": "60797c915f503ce516a49f4151ed17400bc8088a3395ce16104486f0a22cac5e",
+                  "result": "listed",
+                  "repository": "publico",
+                  "package": "pacote-a",
+                  "version": "1.2.4-r0"
+                },
+                {
+                  "kind": "download",
+                  "source": "https://exemplo.invalid/os/x86_64/pacote-a-1.2.4-r0.apk",
+                  "read_at": "2026-10-28T17:25:10Z",
+                  "http_status": 200,
+                  "failure": null,
+                  "sha256": "6b1af541b3553dd535b873a84ba19e773218eebc243bafa55387c44b7fc309aa",
+                  "result": "downloaded",
+                  "repository": "publico",
+                  "package": "pacote-a",
+                  "version": "1.2.4-r0"
+                },
+                {
+                  "kind": "install",
+                  "source": "apk add pacote-a=1.2.4-r0 (ambiente limpo, x86_64)",
+                  "read_at": "2026-10-28T17:25:20Z",
+                  "http_status": null,
+                  "failure": null,
+                  "sha256": "502ddc936e471a22bc1d21cf7ae84ac3ebd0363ddf7bfeef87299f0cce1a080c",
+                  "result": "installed",
+                  "repository": "publico",
+                  "package": "pacote-a",
+                  "version": "1.2.4-r0"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

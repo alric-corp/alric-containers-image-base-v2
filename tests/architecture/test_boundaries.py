@@ -42,11 +42,13 @@ DRIVER_MODULES = {
     'distroless_factory.drivers.sts': (                     # CL-09, identity preflight
         frozenset(), frozenset({'boto3', 'botocore', 'urllib3'})),
     'distroless_factory.drivers.ecr': (                     # CL-13, ECR transport
-        frozenset(), frozenset({'boto3', 'botocore', 'urllib3'})),
+        frozenset({'json'}), frozenset({'boto3', 'botocore', 'urllib3'})),
     'distroless_factory.drivers.policy_files': (            # CL-08, policy file reader
         frozenset({'hashlib', 'os', 'pathlib', 'stat'}), frozenset()),
     'distroless_factory.drivers.clock': (                   # CL-08, system clock
         frozenset({'datetime'}), frozenset()),
+    'distroless_factory.drivers.verifier_tools': (          # CL-14, pinned tool processes (KI-20)
+        frozenset({'os', 'pathlib', 'subprocess', 'tempfile'}), frozenset()),
 }
 # Clock reads; time reaches the domain only as a value or through the Clock port.
 CLOCK_READS = frozenset({'now', 'utcnow', 'today'})
@@ -54,7 +56,7 @@ CLOCK_READS = frozenset({'now', 'utcnow', 'today'})
 CLOCK_READERS = frozenset({'distroless_factory.drivers.clock'})
 # Top-level modules outside any capability; only these may touch the process.
 # ``composition`` is the composition root (CL-09); only ``cli`` imports it.
-ENTRYPOINTS = frozenset({'__init__', '__main__', 'cli', 'composition'})
+ENTRYPOINTS = frozenset({'__init__', '__main__', '_build_info', 'cli', 'composition'})
 FORBIDDEN_BUILTINS = frozenset({
     'open', 'print', 'input', 'exec', 'eval', 'compile', '__import__', 'breakpoint',
 })

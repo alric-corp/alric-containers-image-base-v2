@@ -1,0 +1,443 @@
+{
+ "actions": {
+  "artifacts": {
+   "op-promote-r200-a1": {
+    "filtered": false,
+    "pages": [
+     {
+      "items": [
+       {
+        "artifact_id": 1,
+        "expired": false,
+        "name": "operation-report"
+       }
+      ],
+      "next_link": false,
+      "total_count": 1
+     }
+    ]
+   }
+  },
+  "report_artifact": "operation-report",
+  "run_status": {},
+  "runs": {
+   "filtered": true,
+   "pages": [
+    {
+     "items": [
+      {
+       "conclusion": "success",
+       "op_id": "op-promote-r200-a1",
+       "status": "completed"
+      }
+     ],
+     "next_link": false,
+     "total_count": 1
+    }
+   ]
+  },
+  "workflows": {
+   "filtered": false,
+   "pages": [
+    {
+     "items": [
+      {
+       "path": ".github/workflows/promote-dev.yml",
+       "state": "active"
+      }
+     ],
+     "next_link": false,
+     "total_count": 1
+    }
+   ]
+  }
+ },
+ "catalog": {
+  "approval": null,
+  "histories": {
+   "dotnet10": {
+    "value": []
+   },
+   "go1-25": {
+    "value": []
+   },
+   "go1-26": {
+    "value": [
+     {
+      "completed_at": "2026-10-19T13:00:00.000000Z",
+      "detail": "",
+      "digests": [
+       [
+        "go1-26",
+        "sha256:0000000000000000000000000000000000000000000000000000000000002714"
+       ],
+       [
+        "go1-26-dev",
+        "sha256:0000000000000000000000000000000000000000000000000000000000002715"
+       ]
+      ],
+      "environment": "DEV",
+      "failed_phase": null,
+      "op_id": "op-promote-r200-a1",
+      "record_sha256": "1a963fa3d5e49d4c691ff048cf5ed9076ce4c7257817d734eadbde8d99eb0476",
+      "release": {
+       "producer": {
+        "owner_id": 10,
+        "repository": "factory/v1",
+        "repository_id": 100
+       },
+       "release_id": "r100-a1"
+      },
+      "status": "PROMOTED",
+      "unit": "go1-26"
+     }
+    ]
+   },
+   "java21": {
+    "value": []
+   },
+   "java25": {
+    "value": []
+   },
+   "nodejs22": {
+    "value": []
+   },
+   "nodejs24": {
+    "value": []
+   },
+   "python3-13": {
+    "value": [
+     {
+      "completed_at": "2026-10-19T13:00:00.000000Z",
+      "detail": "",
+      "digests": [
+       [
+        "python3-13",
+        "sha256:000000000000000000000000000000000000000000000000000000000000271e"
+       ]
+      ],
+      "environment": "DEV",
+      "failed_phase": null,
+      "op_id": "op-promote-r200-a1",
+      "record_sha256": "11f7ddcd3fb676ecf1630c4c34bc36126f586af555db873ce9a707664ddab6fa",
+      "release": {
+       "producer": {
+        "owner_id": 10,
+        "repository": "factory/v1",
+        "repository_id": 100
+       },
+       "release_id": "r100-a1"
+      },
+      "status": "PROMOTED",
+      "unit": "python3-13"
+     }
+    ]
+   },
+   "python3-14": {
+    "value": [
+     {
+      "completed_at": "2026-10-19T13:00:00.000000Z",
+      "detail": "",
+      "digests": [
+       [
+        "python3-14",
+        "sha256:0000000000000000000000000000000000000000000000000000000000002720"
+       ]
+      ],
+      "environment": "DEV",
+      "failed_phase": null,
+      "op_id": "op-promote-r200-a1",
+      "record_sha256": "2061f666c06b9b8ddb2b55ad1b8476f2f974a7f4d89453c7a4c9055290ce3ebc",
+      "release": {
+       "producer": {
+        "owner_id": 10,
+        "repository": "factory/v1",
+        "repository_id": 100
+       },
+       "release_id": "r100-a1"
+      },
+      "status": "PROMOTED",
+      "unit": "python3-14"
+     }
+    ]
+   }
+  },
+  "policy": null,
+  "stable": {
+   "dotnet10": {
+    "value": {
+     "artifact": "dotnet10",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "dotnet10-dev": {
+    "value": {
+     "artifact": "dotnet10-dev",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "go1-25": {
+    "value": {
+     "artifact": "go1-25",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "go1-25-dev": {
+    "value": {
+     "artifact": "go1-25-dev",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "go1-26": {
+    "value": {
+     "artifact": "go1-26",
+     "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026b0",
+     "environment": "DEV"
+    }
+   },
+   "go1-26-dev": {
+    "value": {
+     "artifact": "go1-26-dev",
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002715",
+     "environment": "DEV"
+    }
+   },
+   "java21": {
+    "value": {
+     "artifact": "java21",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "java21-dev": {
+    "value": {
+     "artifact": "java21-dev",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "java25": {
+    "value": {
+     "artifact": "java25",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "java25-dev": {
+    "value": {
+     "artifact": "java25-dev",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "nodejs22": {
+    "value": {
+     "artifact": "nodejs22",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "nodejs22-dev": {
+    "value": {
+     "artifact": "nodejs22-dev",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "nodejs24": {
+    "value": {
+     "artifact": "nodejs24",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "nodejs24-dev": {
+    "value": {
+     "artifact": "nodejs24-dev",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "python3-13": {
+    "value": {
+     "artifact": "python3-13",
+     "digest": "sha256:000000000000000000000000000000000000000000000000000000000000271e",
+     "environment": "DEV"
+    }
+   },
+   "python3-14": {
+    "value": {
+     "artifact": "python3-14",
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002720",
+     "environment": "DEV"
+    }
+   }
+  },
+  "states": {
+   "dotnet10": {
+    "value": null
+   },
+   "dotnet10-dev": {
+    "value": null
+   },
+   "go1-25": {
+    "value": null
+   },
+   "go1-25-dev": {
+    "value": null
+   },
+   "go1-26": {
+    "value": {
+     "artifact": "go1-26",
+     "current": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r100-a1"
+     },
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002714",
+     "environment": "DEV",
+     "hold": null,
+     "watermark": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r100-a1"
+     }
+    }
+   },
+   "go1-26-dev": {
+    "value": {
+     "artifact": "go1-26-dev",
+     "current": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r100-a1"
+     },
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002715",
+     "environment": "DEV",
+     "hold": null,
+     "watermark": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r100-a1"
+     }
+    }
+   },
+   "java21": {
+    "value": null
+   },
+   "java21-dev": {
+    "value": null
+   },
+   "java25": {
+    "value": null
+   },
+   "java25-dev": {
+    "value": null
+   },
+   "nodejs22": {
+    "value": null
+   },
+   "nodejs22-dev": {
+    "value": null
+   },
+   "nodejs24": {
+    "value": null
+   },
+   "nodejs24-dev": {
+    "value": null
+   },
+   "python3-13": {
+    "value": {
+     "artifact": "python3-13",
+     "current": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r100-a1"
+     },
+     "digest": "sha256:000000000000000000000000000000000000000000000000000000000000271e",
+     "environment": "DEV",
+     "hold": null,
+     "watermark": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r100-a1"
+     }
+    }
+   },
+   "python3-14": {
+    "value": {
+     "artifact": "python3-14",
+     "current": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r100-a1"
+     },
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002720",
+     "environment": "DEV",
+     "hold": null,
+     "watermark": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r100-a1"
+     }
+    }
+   }
+  },
+  "units": [
+   "dotnet10",
+   "go1-25",
+   "go1-26",
+   "java21",
+   "java25",
+   "nodejs22",
+   "nodejs24",
+   "python3-13",
+   "python3-14"
+  ]
+ },
+ "coherent": true,
+ "config_sha256": "fbcca18f375f55daa09da383b9613bc2a4fce7e73632bfe54075417fcfed9117",
+ "environment": "DEV",
+ "finished_at": "2026-10-19T13:30:03.000000Z",
+ "inspect": {
+  "report": "reports/F-3.inspect.json"
+ },
+ "plan": {
+  "exit_code": 1,
+  "op_id": "op-promote-r9000-a1",
+  "report": "reports/F-3.plan.json",
+  "step": 0
+ },
+ "scenario": "F-3",
+ "started_at": "2026-10-19T13:30:00.000000Z",
+ "story": "um escritor estranho volta o stable de go1-26 para r99",
+ "writes": {}
+}

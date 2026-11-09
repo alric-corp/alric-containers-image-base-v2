@@ -1,0 +1,5 @@
+# Variante "run": nenhum pacote do Go — um binário estático não precisa do
+# toolchain para rodar, só do CA bundle já incluído em distroless/image-base.yaml.
+# Compile em go1-26-dev.yaml (estágio de build) e copie o binário para esta
+# imagem no estágio final: `COPY --from=build /app/servidor /app/servidor`.
+include: distroless/runtime.yaml

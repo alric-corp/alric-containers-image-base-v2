@@ -559,35 +559,41 @@ def _describe_images() -> list:
 def _batch_get_image() -> list:
     out = []
 
-    def run_m31(b):  # images and failures per item, one answer per id in order
+    def run_m31(b):  # images and failures correlated by identifier, not position
+        # OBSERVED (run 42345720092, SC-M31/SC-H-12): ECR answers each DISTINCT
+        # requested id once and does not repeat an answer for a repeated id; order
+        # is not guaranteed. A request of [r1, absent, r1] yields 1 image + 1
+        # failure, compared as sets (not by position).
         _mk(b)
         _seed_and_put_tag_only(b, IMG["A"], "r1")
         o = b.batch_get_image(ACCOUNT, REGION, repositoryName=REPO,
                               imageIds=[{"imageTag": "r1"}, {"imageTag": "absent"}, {"imageTag": "r1"}])
-        imgs = len(o.response["images"]) if isinstance(o, Returned) else -1
-        fails = len(o.response["failures"]) if isinstance(o, Returned) else -1
-        ok = imgs == 2 and fails == 1
-        return Observation(o, f"images={imgs}, failures={fails} (one answer per id in order)",
-                           verdict=expect_returned(o, ok, "2 images, 1 failure (per-id, in order)"))
+        image_tags = {i["imageId"].get("imageTag") for i in o.response["images"]} \
+            if isinstance(o, Returned) else set()
+        failure_tags = {f["imageId"].get("imageTag") for f in o.response["failures"]} \
+            if isinstance(o, Returned) else set()
+        ok = image_tags == {"r1"} and failure_tags == {"absent"}
+        return Observation(o, f"images={sorted(image_tags)}, failures={sorted(failure_tags)} "
+                              f"(one answer per distinct id)",
+                           verdict=expect_returned(o, ok, "1 image (r1) and 1 failure (absent), by identifier"))
     out.append(Scenario("SC-M31", ("M-31", "H-12"), "D; exact coverage is H-12 / AWS-BGI",
-                         "images and failures in one response; one answer per requested id, in "
-                         "order, repeats included (2 images, 1 failure)", run_m31,
-                         xref="K-13 / H-35, H-12"))
+                         "images and failures in one response; one answer per DISTINCT requested id, "
+                         "correlated by identifier, order and repeats not guaranteed (1 image, 1 failure)",
+                         run_m31, xref="K-13 / H-35, H-12"))
 
-    def run_m32(b):  # per-item failure codes
+    def run_m32(b):  # a malformed id fails the whole call
+        # OBSERVED (run 42345720092, SC-M32): a malformed id (no digest/tag, a
+        # non-sha256 digest, or an over-length tag) is rejected for the WHOLE call
+        # with InvalidParameterException (documented), not as a per-item failure.
         _mk(b)
         _seed_and_put_tag_only(b, IMG["A"], "r1")
-        ids = [{}, {"imageDigest": "sha256:not-hex"}, {"imageTag": "t" * 301},
-               {"imageDigest": images._digest("never pushed")}]
+        ids = [{"imageTag": "r1"}, {}, {"imageDigest": "sha256:not-hex"}, {"imageTag": "t" * 301}]
         o = b.batch_get_image(ACCOUNT, REGION, repositoryName=REPO, imageIds=ids)
-        codes = [f["failureCode"] for f in o.response["failures"]] if isinstance(o, Returned) else []
-        want = ["MissingDigestAndTag", "InvalidImageDigest", "InvalidImageTag", "ImageNotFound"]
-        return Observation(o, f"failure codes: {codes}",
-                           verdict=expect_returned(o, codes == want,
-                                                   "per-item codes " + "/".join(want)))
-    out.append(Scenario("SC-M32", ("M-32",), "D (codes), H-26 (conditions) / AWS-IFAIL",
-                         "MissingDigestAndTag, InvalidImageDigest, InvalidImageTag, ImageNotFound "
-                         "per the item's defect", run_m32))
+        return Observation(o, f"outcome: {_describe(o)}",
+                           verdict=expect_raised(o, "InvalidParameterException", 400))
+    out.append(Scenario("SC-M32", ("M-32",), "D (InvalidParameterException), H-26 (conditions) / AWS-IFAIL",
+                         "a malformed imageId (missing digest and tag, a non-sha256 digest, or an "
+                         "over-length tag) fails the whole call with InvalidParameterException", run_m32))
 
     def run_m33(b):  # by digest: stored text, no translation
         _mk(b)
@@ -823,19 +829,23 @@ def _errors_and_listings() -> list:
                          "ThrottlingException is terminal", run_m49,
                          xref="K-01 / H-01 (RetryAttempts==0 no driver)"))
 
-    def run_m50(b):  # listings in first-push order; tags lexicographic
+    def run_m50(b):  # tags have no guaranteed order; compare as a set
+        # OBSERVED (run 42345720092, SC-M50): imageTags order is NOT lexicographic
+        # (the real run returned ['z-tag', 'a-tag'] for tags pushed z then a). The
+        # API Reference documents no order for imageTags, so the model makes no
+        # order guarantee and the two tags are compared as a SET, not sorted.
         _mk(b)
         _seed_and_put(b, IMG["A"], tag="z-tag")
         b.put_image(ACCOUNT, REGION, repositoryName=REPO, imageManifest=IMG["A"].text, imageTag="a-tag")
         o = b.describe_images(ACCOUNT, REGION, repositoryName=REPO,
                               imageIds=[{"imageDigest": IMG["A"].digest}])
         tags = o.response["imageDetails"][0]["imageTags"] if isinstance(o, Returned) else []
-        lexicographic = bool(tags) and tags == sorted(tags)
-        return Observation(o, f"tags lexicographic: {lexicographic} ({tags})",
-                           verdict=expect_returned(o, lexicographic, "tags reported lexicographically"))
-    out.append(Scenario("SC-M50", ("M-50",), "S",
-                         "listings follow first-push order; tags are reported lexicographically",
-                         run_m50))
+        as_set = set(tags) == {"z-tag", "a-tag"}
+        return Observation(o, f"tags as a set == {{z-tag, a-tag}}: {as_set} ({tags})",
+                           verdict=expect_returned(o, as_set, "both tags present, order not asserted"))
+    out.append(Scenario("SC-M50", ("M-50",), "D (imageTags without documented order) / AWS-IDET",
+                         "listings follow first-push order; imageTags have NO guaranteed order and are "
+                         "compared as a set", run_m50))
     return out
 
 
@@ -1270,10 +1280,11 @@ def _fixed_hypotheses() -> list:
                            verdict=expect_returned(o, True, "an ordinary tag is readable"))
     fixed("H-09", "H-09 fixed", "cosign and ORAS versions are outside the model", run_h09)
 
-    def run_h12(b):  # one answer per requested id, in order (shared with SC-M31)
+    def run_h12(b):  # one answer per DISTINCT id, correlated by identifier (shared with SC-M31)
         return _run_by_id("SC-M31", b)
-    fixed("H-12", "H-12 fixed", "one BatchGetImage answer per requested id, in order, repeats "
-          "included (shared with SC-M31)", run_h12, xref="K-13 / H-35")
+    fixed("H-12", "H-12 fixed", "one BatchGetImage answer per DISTINCT requested id, correlated by "
+          "identifier; order and repeats are not guaranteed (shared with SC-M31)", run_h12,
+          xref="K-13 / H-35")
 
     def run_h14(b):  # OCI referrers HTTP endpoint out of model
         _mk(b)
@@ -1350,20 +1361,18 @@ def _fixed_hypotheses() -> list:
           run_h28, xref="K-03 / H-30")
 
     def run_h29(b):  # re-push of the SAME digest with another declared type
-        # F2: the second attempt re-pushes the EXACT bytes of the first push (same
-        # digest), declaring a DIFFERENT imageManifestMediaType. Those exact bytes
-        # already carry their own mediaType (OCI_MANIFEST), so the declared type
-        # conflicts with the manifest's own type: under the model's documented
-        # media_type_conflict reading (default "reject") PutImage raises
-        # InvalidParameterException (H-19), so the stored image is untouched — its
-        # type stays the first push's and NO second image is minted. We check the
-        # rejection AND the full inventory (describe_images WITHOUT imageIds), so a
-        # second image anywhere in the repository fails the scenario.
+        # OBSERVED (run 42345720092, SC-H-29): the second attempt re-pushes the
+        # EXACT bytes of the first push (same digest), declaring a DIFFERENT
+        # imageManifestMediaType. ECR decides "no change to the manifest" by the
+        # stored bytes/digest, NOT by the declared header, so it accepts the re-push
+        # as "already pushed, nothing changed" and raises ImageAlreadyExistsException
+        # (the documented meaning of that error). The declared-type conflict does
+        # not override an identical re-push. The stored type stays the first push's
+        # and NO second image is minted. The full inventory (describe_images WITHOUT
+        # imageIds) confirms a single image of the first type.
         #
-        # This uses the model's own H-19 default, not a new reading, so there is no
-        # incompatibility between H-19 and this stimulus; §6/§7 of the roteiro note
-        # the dependency. The bytes are NOT reserialised: re-serialising would be a
-        # different digest, which is the very defect this corrects.
+        # The bytes are NOT reserialised: re-serialising would be a different digest,
+        # which is the very defect this corrects.
         import json as _json
         _mk(b, "plain", mutability="MUTABLE")
         m = IMG["S"].child_manifests()[0]
@@ -1376,7 +1385,7 @@ def _fixed_hypotheses() -> list:
         # the second attempt: the EXACT same bytes, conflicting declared type.
         repush = b.put_image(ACCOUNT, REGION, repositoryName="plain", imageManifest=m.text,
                              imageManifestMediaType=other_type)
-        rejected = isinstance(repush, Raised) and repush.code == "InvalidParameterException"
+        already = isinstance(repush, Raised) and repush.code == "ImageAlreadyExistsException"
         # full inventory: exactly one image, the first digest, the first type, and
         # NO second image of any kind.
         inv = b.describe_images(ACCOUNT, REGION, repositoryName="plain")
@@ -1386,7 +1395,7 @@ def _fixed_hypotheses() -> list:
             single_kept = (len(details) == 1
                            and details[0].get("imageDigest") == m.digest
                            and details[0].get("imageManifestMediaType") == first_type)
-        ok = first_ok and rejected and single_kept
+        ok = first_ok and already and single_kept
         return Observation(
             inv,
             f"first push {m.digest[:14]}… type={first_type}; repush of the SAME bytes with "
@@ -1395,13 +1404,13 @@ def _fixed_hypotheses() -> list:
             + f"; inventory single image kept: {single_kept}",
             verdict=verdict_from(
                 ok,
-                "repush of the exact first-push bytes with a conflicting declared type is "
-                "InvalidParameterException; inventory keeps exactly one image of the first type",
-                f"first_ok={first_ok}, rejected={rejected}, single_kept={single_kept}"))
+                "repush of the exact first-push bytes with a conflicting declared type is accepted "
+                "as ImageAlreadyExistsException; inventory keeps exactly one image of the first type",
+                f"first_ok={first_ok}, already_exists={already}, single_kept={single_kept}"))
     fixed("H-29", "H-29 fixed", "a re-push of the SAME digest (exact first-push bytes) declaring a "
-          "conflicting media type is rejected (InvalidParameterException under the default "
-          "media_type_conflict reading); the stored type is kept and no second image is created",
-          run_h29)
+          "conflicting media type is accepted as ImageAlreadyExistsException (ECR decides 'no change' "
+          "by the stored bytes, not the declared header); the stored type is kept and no second image "
+          "is created", run_h29)
     return out
 
 

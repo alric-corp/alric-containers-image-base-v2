@@ -1,0 +1,11 @@
+{
+ "base": "F-6",
+ "plan": {
+  "exit_code": 1,
+  "op_id": "op-promote-r9000-a1",
+  "report": "gates/reports/B-20.plan.json",
+  "step": 0
+ },
+ "scenario": "B-20",
+ "story": "config_sha256 de outro arquivo de configura\u00e7\u00e3o"
+}
