@@ -1,7 +1,8 @@
 # Names, ARNs, tags and managed policy documents of the DEV root (CL-10 sections 3, 4
 # and 6.5). ARNs are literal text built from the names, so they are known at plan time.
-# The operator role is external: its trust and permission documents are normative
-# fixtures under tests/expected, never a resource, import or data source of this root.
+# The single pipeline role is external and defined by requirements (CL-10 sections 4.6 to
+# 4.10): no document of it is versioned, and it is never a resource, import, data source
+# or output of this root.
 locals {
   account_id = "712107929769"
   region     = "us-east-1"
@@ -12,12 +13,10 @@ locals {
   conformance_unversioned_bucket_name = "712107929769-distroless-v2-conformance-unversioned-dev"
   conformance_repository_name         = "distroless-v2-conformance"
   absent_conformance_repository_name  = "distroless-v2-conformance-absent" # G8: never created
-  operator_role_name                  = "itau-github-repo-factory-distroless-v2"
 
   records_bucket_arn                 = "arn:aws:s3:::${local.records_bucket_name}"
   conformance_bucket_arn             = "arn:aws:s3:::${local.conformance_bucket_name}"
   conformance_unversioned_bucket_arn = "arn:aws:s3:::${local.conformance_unversioned_bucket_name}"
-  operator_role_arn                  = "arn:aws:iam::${local.account_id}:role/${local.operator_role_name}"
 
   tags = {
     ManagedBy   = "Terraform"

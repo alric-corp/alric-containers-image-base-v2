@@ -26,7 +26,7 @@ from botocore.stub import Stubber
 
 from tools.aws_dev_inventory import (ABSENT_REPOSITORY, ACCOUNT, BASE_TAGS, CONFORMANCE_BUCKET,
                                      CONFORMANCE_REPOSITORY, CONFORMANCE_UNVERSIONED_BUCKET,
-                                     IMAGE_BASE_PREFIX, OIDC_PROVIDER_ARN, OPERATOR_ROLE, RECORDS_BUCKET,
+                                     IMAGE_BASE_PREFIX, OIDC_PROVIDER_ARN, OPERATOR_ROLE, RECORDS_BUCKET, REGION,
                                      STATE_BUCKET, V2_BUCKETS)
 from tools.aws_dev_inventory.session import Clients, Guard, open_session
 
@@ -63,17 +63,67 @@ def repositories():
     return [IMAGE_BASE_PREFIX + a for a in artifacts()] + [CONFORMANCE_REPOSITORY]
 
 
+def _synthetic_rows():
+    """The parameters of each row of the synthetic requirements table, account and region filled in.
+
+    No document of the single role is versioned (CL-10 §4.6 and §4.7): the trust and the inline of
+    the synthetic world are built from these rows, never read from a file.
+    """
+    def fill(value):
+        if isinstance(value, str):
+            return value.replace('{account}', ACCOUNT).replace('{region}', REGION)
+        if isinstance(value, list):
+            return [fill(item) for item in value]
+        if isinstance(value, dict):
+            return {key: fill(item) for key, item in value.items()}
+        return value
+    table = json.loads(SYNTHETIC_TABLE.read_text(encoding='utf-8'))
+    return {row['id']: fill(row.get('params', {})) for row in table['rows']}
+
+
 def b1_trust():
-    """The trust the B1 applied: the CL-10 §4.6 block at 5e50bca, read from the repository fixture."""
-    return fixture('infra/dev/tests/expected/operator-trust-policy.json')
+    """The trust of the single role, built from the trust rows of the synthetic table.
+
+    One statement (T-R1-statement) with the action of T-R1, the federated principal of T-R2 and the
+    conditions of T-R5 (audience T-R3, subject T-R4). Single values are written as text, the shape
+    the owner wrote, and the Sid is the one the read-backs of 2026-11-07 and 2026-11-09 saw. The
+    SHA-256 of its ``json.dumps(sort_keys=True, separators=(',', ':'))`` is the trust hash those
+    read-backs published (``f8deca0f…``, #20 comment 6731211911).
+    """
+    rows = _synthetic_rows()
+    (action,) = rows['T-R1']['actions']
+    (provider,) = rows['T-R2']['values']
+    conditions = {operator: {key: value for key, (value,) in body.items()}
+                  for operator, body in rows['T-R5']['conditions'].items()}
+    return {'Version': '2012-10-17', 'Statement': [{
+        'Sid': 'GitHubActionsV2Branches', 'Effect': 'Allow', 'Principal': {rows['T-R2']['type']: provider},
+        'Action': action, 'Condition': conditions}]}
 
 
 def b1_inline():
-    return fixture('infra/dev/tests/expected/operator-permission-policy.json')
+    """The inline the B1 applied on 2026-11-04, built from the production rows P-1 to P-4 of the table.
+
+    One statement per class, with the Sids of the read-backs; RecordsWrite holds the three P-3 rows of
+    the amendment of 2026-11-04. It has no test class on purpose (``test_inventory``).
+    """
+    rows = _synthetic_rows()
+
+    def statement(sid, ids):
+        (actions,) = {tuple(rows[row]['actions']) for row in ids}
+        return {'Sid': sid, 'Effect': 'Allow', 'Action': list(actions), 'Resource': [rows[row]['resource'] for row in ids]}
+    return {'Version': '2012-10-17', 'Statement': [
+        statement('RecordsBucket', ['P-1']), statement('RecordsRead', ['P-2']),
+        statement('RecordsWrite', ['P-3-receipts', 'P-3-evidence', 'P-3-state']),
+        statement('ImageBaseRepositories', ['P-4'])]}
 
 
 def full_inline(test_prefix='ki11-test-'):
-    """A synthetic inline with every class of the amendment's §4.7 and §4.8 (for the table tests)."""
+    """A synthetic inline with every class of the synthetic table (for the table tests).
+
+    The synthetic table follows the CL-10 amendment of 2026-11-04, not the table of 2026-11-09
+    (CL-10 §4.7 and §4.8, with releases/, approvals/, the layers of P-4 and the exception X-1): the
+    real rows of the tool come in a KI-09 delta of their own.
+    """
     s3, ecr = 'arn:aws:s3:::', f'arn:aws:ecr:us-east-1:{ACCOUNT}:repository/'
     records = s3 + RECORDS_BUCKET
     return {'Version': '2012-10-17', 'Statement': [

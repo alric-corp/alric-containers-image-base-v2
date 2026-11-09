@@ -3,8 +3,9 @@
 
 The owner's care on L-20 (#25) forbids any registry credential on disk, even temporary:
 so this never runs `docker login` / `crane auth login` (which writes the ECR token to the
-runner's docker config) and never calls `ecr:GetAuthorizationToken` (which IAM only grants on
-`Resource: *`, forbidden by CL-10 §4.7 RG-3). It uses the botocore ECR client, which signs
+runner's docker config) and never calls `ecr:GetAuthorizationToken`: the signed ECR API needs no
+registry token. (IAM grants that action only on `Resource: *`; the role holds it only through
+exception X-1 of CL-10 section 4.7, for signing.) It uses the botocore ECR client, which signs
 each request with the OIDC session the workflow already assumed; no token touches a file.
 
 The upload mirrors hosted/ecr_conformance/run_conformance.py:1126-1138 (the `upload` method):

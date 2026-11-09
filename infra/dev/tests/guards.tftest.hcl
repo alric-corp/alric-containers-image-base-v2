@@ -68,11 +68,4 @@ run "outputs_name_the_resources" {
     })
     error_message = "The repositories output names the sixteen image-base repositories and the conformance repository."
   }
-
-  assert {
-    condition = jsonencode(output.roles) == jsonencode({
-      operator = "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
-    })
-    error_message = "The roles output gives only the nominal ARN of the external operator role (conformance role removed with amendment 632c82b)."
-  }
 }

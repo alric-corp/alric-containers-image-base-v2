@@ -15,13 +15,3 @@ output "repositories" {
     conformance = module.conformance_repository.name
   }
 }
-
-# roles.operator is only the nominal ARN of the external role: this plan neither
-# creates it nor proves that it exists (KI-09 does). The conformance role was
-# removed with amendment 632c82b: the operator role is external and single.
-output "roles" {
-  description = "Nominal ARN of the external operator role."
-  value = {
-    operator = local.operator_role_arn
-  }
-}

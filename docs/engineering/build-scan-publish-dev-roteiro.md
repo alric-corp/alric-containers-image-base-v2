@@ -63,8 +63,9 @@ Grupo de concorrência `factory-v2-destination-DEV` (mesmo literal por destino d
 
 A publicação usa a **API assinada do ECR por boto3**, não um cliente de registry. Não há
 `docker login` nem `crane auth login` (que gravariam o token do ECR no config do docker do
-runner), nem `ecr:GetAuthorizationToken` (que só se concede com `Resource: *`, proibido pela
-RG-3 da CL-10 §4.7). Nenhuma credencial, nem temporária, vai a disco (cuidado da L-20, #25).
+runner), nem `ecr:GetAuthorizationToken`: a API assinada não precisa do token. A role o tem só
+pela exceção X-1 da CL-10 §4.7 (a ação só se concede em `Resource: *`), para a assinatura; a
+publicação não o usa. Nenhuma credencial, nem temporária, vai a disco (cuidado da L-20, #25).
 
 1. **Download OCI layouts** do job anterior (pelo `run_attempt`).
 2. **Set up Python** 3.12 e **install do SDK** `boto3==1.43.114`, `botocore==1.43.114`,
@@ -115,9 +116,10 @@ Recursos (ARN explícito, sem `*`):
 | `ecr:DescribeImages` | read-back: confirmar o digest publicado | read-back |
 
 Notas:
-- **Sem `ecr:GetAuthorizationToken`** (que a AWS só autoriza em `Resource: *`, vedado pela RG-3
-  da CL-10 §4.7): a API assinada não precisa dele. **Sem `ecr:GetDownloadUrlForLayer`** (só o
-  cliente de registry o usaria).
+- **Sem `ecr:GetAuthorizationToken`**: a API assinada não precisa dele. A role o tem pela exceção
+  X-1 da CL-10 §4.7 (a AWS só o autoriza em `Resource: *`), para a assinatura; a publicação não o
+  usa. **Sem `ecr:GetDownloadUrlForLayer`**: a role o tem em `image-base-*` (classe P-4, para a
+  assinatura), mas a publicação não lê camadas; só o cliente de registry o usaria.
 - Se a inline aprovada **não** conceder alguma dessas ações nos dois ARNs, a publicação para no
   passo correspondente com o erro da AWS nomeando a ação. O workflow foi escrito mesmo assim: ele
   não desliga nada nem contorna.

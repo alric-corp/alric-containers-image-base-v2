@@ -4,7 +4,8 @@ Usage:
     python3 -I -B infra/tools/verify_plan.py --root {bootstrap,dev} --plan-json <file>
 
 The file is the output of ``terraform show -json <plan>``. The expected addresses,
-policy fixtures and ECR lifecycle policies are read relative to this file. Standard
+bucket policy fixtures and ECR lifecycle policies are read relative to this file; the
+root outputs of the contract are listed below (CL-10 section 3.4). Standard
 library only: no network, no AWS and no credential is ever touched. One JSON document
 is printed; the exit status is 0 only when every check passes, and 1 otherwise,
 including an unreadable plan, a duplicated JSON key or an invalid command line.
@@ -20,8 +21,8 @@ ROOTS = ('bootstrap', 'dev')
 PROVIDER = 'registry.terraform.io/hashicorp/aws'
 CALLER_IDENTITY = 'data.aws_caller_identity.current'
 IMAGE_BASE_LIFECYCLE = re.compile(r'module\.image_base_repository\["[^"]+"\]\.aws_ecr_lifecycle_policy\.this')
-# The operator role is external and single (CL-10 with amendment 632c82b): the DEV
-# root creates, imports and reads no IAM, so any aws_iam_* in the plan is a defect.
+# The single pipeline role is external (CL-10 sections 4.6 to 4.10): the DEV root
+# creates, imports, reads and outputs no IAM, so any aws_iam_* in the plan is a defect.
 IAM_RESOURCE = re.compile(r'(^|\.)aws_iam_[A-Za-z0-9_]+\.')
 # A stable release is MAJOR.MINOR.PATCH, optionally followed by SemVer build
 # metadata (``+`` then dot-separated ``[0-9A-Za-z-]`` identifiers, e.g.
@@ -33,6 +34,11 @@ IAM_RESOURCE = re.compile(r'(^|\.)aws_iam_[A-Za-z0-9_]+\.')
 # read for the range comparison, metadata being neutral.
 VERSION = re.compile(r'([0-9]+)\.([0-9]+)\.([0-9]+)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
 LIST_FIELDS = ('Action', 'NotAction', 'Resource', 'NotResource')
+# Root outputs of the contract (CL-10 section 3.4). Terraform counts a root output
+# change as a change of the plan (v1.15.8, internal/plans/changes_src.go Empty), so the
+# plan that removes an output the state still holds, such as the former ``roles`` of
+# the DEV root, is applyable although every resource is ``no-op``.
+CONTRACT_OUTPUTS = {'bootstrap': ('state_bucket',), 'dev': ('buckets', 'repositories')}
 PRINCIPAL_FIELDS = ('Principal', 'NotPrincipal')
 
 
@@ -74,7 +80,7 @@ def _sorted_values(value):
 
 
 def canonical_policy(document):
-    """The comparison form of CL-10 section 4.1 for IAM and bucket policies.
+    """The comparison form of CL-10 section 4.1 for bucket policies (IAM policy grammar).
 
     Statements are matched by Sid, which must be present and unique. Scalars equal
     one-item lists and value order is ignored in Action, NotAction, Resource,
@@ -127,14 +133,15 @@ def expected_policies(root, addresses):
     """Map each policy address of the root to (comparison kind, file)."""
     if root == 'bootstrap':
         return {'module.state_bucket.aws_s3_bucket_policy.this':
-                ('iam', INFRA / 'bootstrap' / 'tests' / 'expected' / 'state-bucket-policy.json')}
+                ('bucket_policy', INFRA / 'bootstrap' / 'tests' / 'expected' / 'state-bucket-policy.json')}
     fixtures = INFRA / 'dev' / 'tests' / 'expected'
     lifecycles = INFRA / 'dev' / 'policies'
     policies = {
-        'module.records_bucket.aws_s3_bucket_policy.this': ('iam', fixtures / 'records-bucket-policy.json'),
-        'module.conformance_bucket.aws_s3_bucket_policy.this': ('iam', fixtures / 'conformance-bucket-policy.json'),
+        'module.records_bucket.aws_s3_bucket_policy.this': ('bucket_policy', fixtures / 'records-bucket-policy.json'),
+        'module.conformance_bucket.aws_s3_bucket_policy.this':
+            ('bucket_policy', fixtures / 'conformance-bucket-policy.json'),
         'module.conformance_unversioned_bucket.aws_s3_bucket_policy.this':
-            ('iam', fixtures / 'conformance-unversioned-bucket-policy.json'),
+            ('bucket_policy', fixtures / 'conformance-unversioned-bucket-policy.json'),
         'module.conformance_repository.aws_ecr_lifecycle_policy.this':
             ('json', lifecycles / 'ecr-lifecycle-conformance.json'),
     }
@@ -162,6 +169,27 @@ def prior_managed(plan):
     if not all(isinstance(address, str) for address in addresses):
         raise VerificationError('a managed resource of prior_state has no address')
     return addresses
+
+
+def prior_outputs(plan):
+    """Names of the root outputs that the prior state holds."""
+    prior = plan.get('prior_state')
+    if prior is None:
+        return []
+    outputs = (prior.get('values') or {}).get('outputs') or {}
+    if not isinstance(outputs, dict):
+        raise VerificationError('malformed outputs in prior_state')
+    return sorted(outputs)
+
+
+def _output_changes(plan):
+    outputs = plan.get('output_changes')
+    if outputs is None:
+        return {}
+    if not isinstance(outputs, dict) or not all(
+            isinstance(change, dict) and isinstance(change.get('actions'), list) for change in outputs.values()):
+        raise VerificationError('malformed output_changes')
+    return outputs
 
 
 def _changes(plan):
@@ -272,9 +300,24 @@ def _json_equal(left, right):
 def _policy_check(changes, address, kind, path):
     planned = _planned(changes, address, 'policy')
     expected = load(path)
-    same = canonical_policy(planned) == canonical_policy(expected) if kind == 'iam' else _json_equal(planned, expected)
+    same = (canonical_policy(planned) == canonical_policy(expected) if kind == 'bucket_policy'
+            else _json_equal(planned, expected))
     relative = path.relative_to(INFRA)
     return same, f'equal to infra/{relative}' if same else f'differs from infra/{relative}'
+
+
+def _output_check(root, name, change, prior):
+    """A contract output is created when the prior state lacks it and is otherwise
+    unchanged; an output outside the contract may only be deleted, and only when the
+    prior state holds it. ``update`` fails even on a resumed plan: fail closed."""
+    actions = change['actions']
+    if name in CONTRACT_OUTPUTS[root]:
+        expected = ['no-op'] if name in prior else ['create']
+    elif name in prior:
+        expected = ['delete']
+    else:
+        return False, f'actions {actions}; not a contract output and not in the prior state'
+    return actions == expected, f'actions {actions}' + ('' if actions == expected else f', expected {expected}')
 
 
 def _no_iam_check(changes):
@@ -309,6 +352,8 @@ def verify(root, plan, plan_json='<memory>'):
     try:
         prior = prior_managed(plan)
         changes = _changes(plan)
+        outputs = _output_changes(plan)
+        held_outputs = prior_outputs(plan)
     except (VerificationError, KeyError, TypeError, AttributeError) as error:
         report.add('plan_structure', False, f'{type(error).__name__}: {error}')
         return report.document()
@@ -327,10 +372,17 @@ def verify(root, plan, plan_json='<memory>'):
     repeated = sorted({address for address in managed if managed.count(address) > 1})
     report.add('address_set', managed == sorted(addresses),
                f'{len(managed)} planned, {len(addresses)} expected; missing {missing}; unexpected {extra}; repeated {repeated}')
+    for name, change in sorted(outputs.items()):
+        report.run(f'output {name}', lambda name=name, change=change: _output_check(root, name, change, held_outputs))
+    kept = sorted(name for name, change in outputs.items() if change['actions'] != ['delete'])
+    report.add('output_set', kept == sorted(CONTRACT_OUTPUTS[root]),
+               f'{kept} after the plan; expected {sorted(CONTRACT_OUTPUTS[root])}')
     report.run('applyable_matches_changes', lambda: (
-        plan.get('applyable') is any(_actions(change) != ['no-op'] for change in changes),
-        f'applyable={plan.get("applyable")!r}; changes other than no-op: '
-        f'{sum(_actions(change) != ["no-op"] for change in changes)}'))
+        plan.get('applyable') is (any(_actions(change) != ['no-op'] for change in changes)
+                                  or any(change['actions'] != ['no-op'] for change in outputs.values())),
+        f'applyable={plan.get("applyable")!r}; resource changes other than no-op: '
+        f'{sum(_actions(change) != ["no-op"] for change in changes)}; output changes other than no-op: '
+        f'{sum(change["actions"] != ["no-op"] for change in outputs.values())}'))
     for address, (kind, path) in sorted(expected_policies(root, addresses).items()):
         report.run(f'policy {address}', lambda address=address, kind=kind, path=path:
                    _policy_check(changes, address, kind, path))

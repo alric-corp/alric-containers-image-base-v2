@@ -152,11 +152,12 @@ jobs:
           aws-region: us-east-1
           role-session-name: gh-sign-r${{ github.run_id }}-a${{ github.run_attempt }}
           # cosign's ecr-login keychain (enabled per command with --k8s-keychain, steps 11-12) uses
-          # this OIDC session for the registry HTTP API. It needs ecr:GetAuthorizationToken
-          # (Resource *) and ecr:GetDownloadUrlForLayer, which the installed inline (a00da434) DOES
-          # grant: GetAuthorizationToken in SignVerifyAuthToken and GetDownloadUrlForLayer in
-          # SignVerifyReadLayers, both on the two image-base-go1-26 repositories. No static key, no
-          # token on disk.
+          # this OIDC session for the registry HTTP API. It needs ecr:GetAuthorizationToken and
+          # ecr:GetDownloadUrlForLayer, which the owner's inline of 2026-11-09 grants (read-back on
+          # #20, comment 6731211911): GetAuthorizationToken in SignVerifyAuthToken, on Resource *
+          # (exception X-1 of CL-10 section 4.7: the action has no resource type), and
+          # GetDownloadUrlForLayer in SignVerifyReadLayers, on every image-base-* (class P-4). No
+          # static key, no token on disk.
 
       - name: Confirm the assumed identity and the registry account
         timeout-minutes: 5
@@ -196,8 +197,9 @@ jobs:
           # digests and the four per-architecture manifest digests). It never writes anything.
           #
           # IAM: the ECR referrers read is authorized by ecr:BatchGetImage (ListImageReferrers, AWS
-          # ECR API Reference) plus ecr:GetAuthorizationToken for the registry token; the installed
-          # inline (a00da434...) grants both on image-base-* (two repositories). The token is held
+          # ECR API Reference) plus ecr:GetAuthorizationToken for the registry token; the owner's
+          # inline of 2026-11-09 grants the first on every image-base-* (class P-4 of CL-10 section
+          # 4.7) and the second on Resource * (exception X-1). The token is held
           # only in a shell variable, passed to curl through STANDARD INPUT (`-H @-`, which curl
           # reads headers from since 7.55; ubuntu-24.04 has 8.5), never on an argv and never to a
           # file; it is registered as a log mask. The printf that feeds it is a bash builtin, so no
