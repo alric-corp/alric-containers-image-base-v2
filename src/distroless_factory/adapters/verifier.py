@@ -12,11 +12,16 @@ One call of ``verify``, in order:
 
 1. the reference ``<registry>/<repository>@sha256:<digest>`` of the candidate's index
    digest, from the destination of the environment; never a tag (CL-14 §2.2 rule 1);
-2. the versions, ``cosign version --json`` and ``trivy version --format json``, read from
-   the tools themselves and compared with the pins (§4.2 items 1 and 4);
-3. the index read: confirmed absence fails both gates and says nothing was verified
-   (§2.4); a different digest fails both gates (§2.2 rule 2); an error ends the call with
-   its class (§2.3);
+2. the index read, first (decision D-P3; CL-14 §4.4 item 4): confirmed absence fails both
+   gates and says nothing was verified (§2.4); a different digest fails both gates (§2.2
+   rule 2); an error ends the call with its class (§2.3). In the three cases no tool runs,
+   so no version is read and the record keeps both tools and the database not determined,
+   with the pins;
+3. the versions, ``cosign version --json`` and ``trivy version --format json``, read from
+   the tools themselves and compared with the pins (§4.2 items 1 and 4). A version read and
+   different from its pin decides the cause, ``TOOL_VERSION_DIFFERS``, even when the other
+   tool was not determined (the C-6 (d) of CL-09; CL-14 §4.4 item 5); then the first tool
+   not determined, with the cause of its reading; then the database not identified;
 4. with both tools at their pins and the vulnerability database identified (§2.3, §4.2
    item 3): TRUST through the injected check; SCAN as one Trivy scan per platform of the
    index (Trivy loads ``linux/amd64`` unless told otherwise), the database never updated,
@@ -27,8 +32,16 @@ One call of ``verify``, in order:
    does not conclude: no partial result (§2.3).
 
 Every call appends one ``VerifierRecord`` (§4.1, §4.2), also when it fails or raises.
-``records()`` exposes them for the composition to read later (form 1 of §4.3, P-2). The key,
-schema and binding in the command-line report belong to the CL-09 §9 amendment, not here.
+``records()`` exposes them for the composition (form 1 of §4.3, P-2); the projection into
+the evidence of the CL-09 ``verifier`` section is ``adapters/verifier_evidence.py``.
+
+The cause of an ``Indeterminate`` (CL-09 §9.8; CL-14 §4.4; decision D-P2) is a value of the
+closed set of CL-09, written where this module decides it and never inferred from the text
+of the reason. A record carries a cause if, and only if, the exception ``verify`` raises is
+``Indeterminate``: an unexpected error raised again as ``Indeterminate`` has one
+(``INFRASTRUCTURE``); ``AccessDenied``, ``RecordConflict``, ``RecordIntegrityError``,
+``ValueError`` and ``TypeError`` have none. A not-determined reading keeps the cause of its
+failure, so the cause of a tool not determined is the one of that failure.
 
 Quarantine (P-1 = A): this verifier never consults it and receives no ``PolicyProvider``.
 The plan and the lock refuse a quarantined index digest (CL-08 §7.4).
@@ -91,12 +104,14 @@ What the mechanisms cover, and what they do not:
 - Not thread-safe: one verifier serves the sequential calls of one use-case invocation.
 """
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 import json
 import re
 from typing import Protocol, runtime_checkable
 
-from distroless_factory.lifecycle.identity import ProducerIdentity
+from distroless_factory.adapters.verifier_report import Cause
+from distroless_factory.lifecycle.identity import BuildTag, ProducerIdentity
 from distroless_factory.lifecycle.model import DIGEST, Environment, Gate, GateResult, GateStatus, ImageCandidate
 from distroless_factory.lifecycle.ports import (
     AccessDenied, Indeterminate, RecordConflict, RecordIntegrityError,
@@ -104,6 +119,10 @@ from distroless_factory.lifecycle.ports import (
 
 TOOL_VERSION = re.compile(r'v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]{1,40})?')
 MOMENT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})')
+_MOMENT_PARTS = re.compile(r'([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?'
+                           r'(?:Z|([+-])([0-9]{2}):([0-9]{2}))')
+# The longest version text the CL-09 evidence takes (§9.8: [A-Za-z0-9._+-]{1,64}; CL-14 §4.3 item 1, X-14).
+MAX_VERSION_TEXT = 64
 PLATFORM = re.compile(r'[a-z0-9]+/[a-z0-9_]+(?:/[a-z0-9]+)?')
 REGISTRY = re.compile(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::[0-9]{1,5})?')
 REPOSITORY = re.compile(r'[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*')
@@ -471,17 +490,24 @@ class VerifierTimeouts:
 
 @dataclass(frozen=True)
 class Reading:
-    """A value read from a tool, or why it was not determined. Never empty, never guessed."""
+    """A value read from a tool, or why it was not determined. Never empty, never guessed.
+
+    ``cause`` is the closed cause of the failure that left the value not determined (CL-14
+    §4.4 item 1), or None for a value read and for a value never asked for.
+    """
 
     value: str | None = None
     reason: str = ''
+    cause: Cause | None = None
 
     def __post_init__(self):
         if self.value is None:
             if not isinstance(self.reason, str) or not self.reason:
                 raise ValueError('a value not determined needs a reason')
-        elif not isinstance(self.value, str) or not self.value or self.reason:
-            raise ValueError('a read value is non-empty text without a reason')
+            if self.cause is not None and type(self.cause) is not Cause:
+                raise TypeError('the cause of a reading is a Cause or None')
+        elif not isinstance(self.value, str) or not self.value or self.reason or self.cause is not None:
+            raise ValueError('a read value is non-empty text without a reason or a cause')
 
     @property
     def determined(self) -> bool:
@@ -556,6 +582,8 @@ class VerifierRecord:
     results: tuple[GateResult, ...]             # empty unless the call concluded
     ending: Ending
     reason: str = ''                            # why it did not conclude; this module's text only
+    build_tag: BuildTag | None = None           # of the image received: with artifact and digest, its identity
+    cause: Cause | None = None                  # set if, and only if, verify raised Indeterminate
 
 
 _ENDINGS = ((AccessDenied, Ending.ACCESS_DENIED), (RecordConflict, Ending.RECORD_CONFLICT),
@@ -609,13 +637,39 @@ class _Call:
     def message(self, why):
         return self.safe(f'ArtifactVerifier: {why} ({self.where()}).')
 
-    def indeterminate(self, why):
-        return Indeterminate(self.message(why))
+    def indeterminate(self, why, cause):
+        """``Indeterminate`` with this module's text, carrying the closed cause decided here."""
+        return _with_cause(Indeterminate(self.message(why)), cause)
 
-    def record(self, results, ending, reason):
+    def record(self, results, ending, reason, cause=None):
         return VerifierRecord(self.number, self.environment, self.image.artifact, self.image.digest, self.cosign,
                               self.trivy, self.database, self.trivy_after, self.database_after, self.platforms,
-                              results, ending, self.safe(reason))
+                              results, ending, self.safe(reason), self.image.build_tag, cause)
+
+
+def _with_cause(error, cause):
+    """``error`` with the cause this module decided; kept on the inner exception only, never on
+    the one ``verify`` raises (``_public`` builds a new one)."""
+    if type(cause) is not Cause:
+        raise TypeError(f'the cause must be a Cause, got {cause!r}')
+    error.cause = cause
+    return error
+
+
+def _cause_of(error):
+    """The cause a record keeps for the error that ended the call (CL-14 §4.4 item 2).
+
+    ``Indeterminate`` raised here carries its cause; an unexpected error, raised again as
+    ``Indeterminate``, is ``INFRASTRUCTURE`` (D-P2); every other class, and an interruption, has
+    none. An ``Indeterminate`` without a cause (a point that decided none) gives None, which the
+    CL-09 barrier refuses: a defect of this module, never a guessed cause.
+    """
+    if isinstance(error, Indeterminate):
+        cause = getattr(error, 'cause', None)
+        return cause if type(cause) is Cause else None
+    if issubclass(type(error), KeyboardInterrupt) or any(issubclass(type(error), kind) for kind in _OWN):
+        return None
+    return Cause.INFRASTRUCTURE
 
 
 def _injected(call, what, function, *arguments):
@@ -634,6 +688,9 @@ def _injected(call, what, function, *arguments):
         kind, wording = next(((kind, wording) for kind, wording in _INJECTED_ENDINGS
                               if issubclass(type(error), kind)), (Indeterminate, 'failed'))
         failure = kind(call.message(f'the {what} {wording}'))
+        if kind is Indeterminate:
+            # Injected code that did not conclude, or failed: D-P2 (CL-14 §4.4, its table).
+            _with_cause(failure, Cause.INFRASTRUCTURE)
     if failure is not None:
         raise failure
     return answer
@@ -645,7 +702,8 @@ def _public(call, error):
         return KeyboardInterrupt()
     kind = next((kind for kind in _OWN if issubclass(type(error), kind)), None)
     if kind is None:
-        return call.indeterminate(f'the verification stopped on an unexpected {type(error).__name__}')
+        return call.indeterminate(f'the verification stopped on an unexpected {type(error).__name__}',
+                                  Cause.INFRASTRUCTURE)
     return kind(call.safe(str(error)))
 
 
@@ -709,16 +767,17 @@ class ToolsArtifactVerifier:
                 or not isinstance(image, ImageCandidate):
             raise TypeError('verify needs an Environment, a ProducerIdentity and an ImageCandidate')
         call = _Call(len(self._records) + 1, environment, image, self._pins)
-        results = failure = ending = None
+        results = failure = ending = cause = None
         try:
             results = self._verify(call, producer)
         except BaseException as error:  # replaced below by a new exception with this module's text
-            failure, ending = _public(call, error), _ending(error)
+            failure, ending, cause = _public(call, error), _ending(error), _cause_of(error)
         finally:
             call.secrets = NO_SECRETS
         if failure is not None:
             # Raised here, after the handler: no __context__, and no frame of the call below.
-            self._records.append(call.record((), ending, str(failure) or type(failure).__name__))
+            self._records.append(call.record((), ending, str(failure) or type(failure).__name__,
+                                             cause if isinstance(failure, Indeterminate) else None))
             raise failure
         self._records.append(call.record(results, Ending.CONCLUDED, ''))
         return results
@@ -727,8 +786,8 @@ class ToolsArtifactVerifier:
     def _verify(self, call, producer):
         environment, image = call.environment, call.image
         reference = self.reference(environment, image)
-        call.cosign = self._version(call, Tool.COSIGN)
-        call.trivy, call.database = self._trivy_version(call)
+        # D-P3: the index first. Absence, a different digest and a failed read end the call with
+        # no tool run, so no version is read (CL-14 §4.4 item 4).
         observation = _injected(call, 'index read', self._index.read_index, environment, image.artifact,
                                 image.digest)
         if observation is None:
@@ -740,32 +799,48 @@ class ToolsArtifactVerifier:
             return _both(image, GateStatus.FAILED,
                          f'the {environment.value} registry answered {observation.digest} for {image.digest}: '
                          'digest mismatch, nothing was verified on those bytes.')
+        call.cosign = self._version(call, Tool.COSIGN)
+        call.trivy, call.database = self._trivy_version(call)
         self._require_tools(call)
         if not platforms:
-            raise call.indeterminate('the index lists no platform to scan')
+            raise call.indeterminate('the index lists no platform to scan', Cause.OUTPUT_UNREADABLE)
         trust = self._trust_conclusion(call, producer, reference)
         scan = self._scan_conclusion(call, reference, platforms)
         return _result(call, Gate.TRUST, trust), _result(call, Gate.SCAN, scan)
 
     def _require_tools(self, call):
-        for version in (call.cosign, call.trivy):
+        """Both tools read and at their pins, and the database identified, in the order of CL-14 §4.4 item 5.
+
+        A version read and different from its pin comes first, whatever the other tool: the
+        evidence then shows a divergent version, which the CL-09 barrier accepts only with
+        ``TOOL_VERSION_DIFFERS`` (C-6 (d)). Then the first tool not determined, cosign before
+        Trivy, with the cause of its reading; then the database not identified.
+        """
+        tools = (call.cosign, call.trivy)
+        for version in tools:
+            if version.executed.determined and not version.at_pin:
+                raise call.indeterminate(f'{version.tool} {version.executed.value} is not the pinned {version.pinned}',
+                                         Cause.TOOL_VERSION_DIFFERS)
+        for version in tools:
             if not version.executed.determined:
-                raise call.indeterminate(f'{version.tool} version not determined: {version.executed.reason}')
-            if not version.at_pin:
-                raise call.indeterminate(f'{version.tool} {version.executed.value} is not the pinned {version.pinned}')
+                failure = Indeterminate(call.message(f'{version.tool} version not determined: '
+                                                     f'{version.executed.reason}'))
+                if version.executed.cause is not None:   # never guessed: without one, the record has none
+                    _with_cause(failure, version.executed.cause)
+                raise failure
         if not call.database.identified:
-            raise call.indeterminate('the vulnerability database has no identifiable version')
+            raise call.indeterminate('the vulnerability database has no identifiable version', Cause.DB_UNIDENTIFIED)
 
     def _trust_conclusion(self, call, producer, reference):
         if self._trust is None:
-            raise call.indeterminate('no signature check is configured (CL-14 increment 2)')
+            raise call.indeterminate('no signature check is configured (CL-14 increment 2)', Cause.INFRASTRUCTURE)
         answer = _injected(call, 'signature check', self._trust.check, call.environment, producer, call.image,
                            reference)
         return _satisfied(call, answer, 'signature check')
 
     def _scan_conclusion(self, call, reference, platforms):
         if self._judge is None:
-            raise call.indeterminate('no scan policy is configured (CL-14 increment 3)')
+            raise call.indeterminate('no scan policy is configured (CL-14 increment 3)', Cause.INFRASTRUCTURE)
         # Option B: a local pre-fetched layout scanned with no network. The scan then takes no
         # secret. The resolver gives one single-platform view per platform (Trivy's --input reads
         # the first manifest and ignores --platform), so the Trivy ArtifactName is that view path
@@ -784,9 +859,13 @@ class ToolsArtifactVerifier:
         after = self._trivy_version(call)
         if after != (call.trivy, call.database):
             # Printed by a tool that held the call's secret: kept only when equal to the first read.
+            # Cause: a Trivy version read again and different is TOOL_VERSION_DIFFERS; a changed
+            # database, or a second read that did not conclude, is INFRASTRUCTURE (CL-14 §4.4).
+            trivy_changed = after[0].executed.determined and after[0].executed != call.trivy.executed
             call.trivy_after = ToolVersion(Tool.TRIVY, self._pins.trivy, Reading(reason=CHANGED_DURING_THE_CALL))
             call.database_after = _database(CHANGED_DURING_THE_CALL)
-            raise call.indeterminate('Trivy or its vulnerability database changed during the call')
+            raise call.indeterminate('Trivy or its vulnerability database changed during the call',
+                                     Cause.TOOL_VERSION_DIFFERS if trivy_changed else Cause.INFRASTRUCTURE)
         call.trivy_after, call.database_after = after
         answer = _injected(call, 'scan policy', self._judge.judge, call.environment, call.image, tuple(scans))
         return _satisfied(call, answer, 'scan policy')
@@ -804,7 +883,8 @@ class ToolsArtifactVerifier:
         answer = _injected(call, 'local layout resolver', self._local_layout, call.environment,
                            call.image.artifact, call.image.digest, platform)
         if type(answer) is not str or not answer.startswith('/') or '\x00' in answer or ':' in answer:
-            raise call.indeterminate('the local layout resolver did not return an absolute path without ":"')
+            raise call.indeterminate('the local layout resolver did not return an absolute path without ":"',
+                                     Cause.INFRASTRUCTURE)
         return answer
 
     def _secrets(self, call):
@@ -825,7 +905,8 @@ class ToolsArtifactVerifier:
         needed = _needed(secrets) - self._declared(call, tool)
         missing = [wording for proof, wording in _PROOF_WORDING if proof in needed]
         if missing:
-            raise call.indeterminate(f'{tool} was not run: the transport declares no proof ' + ', nor '.join(missing))
+            raise call.indeterminate(f'{tool} was not run: the transport declares no proof ' + ', nor '.join(missing),
+                                     Cause.INFRASTRUCTURE)
         request = ToolCall(tool, arguments, timeout, secrets)
         completion = failure = None
         try:
@@ -835,40 +916,43 @@ class ToolsArtifactVerifier:
         except BaseException as error:  # the transport is injected: its text is never kept
             wording = next((wording for kind, wording in _TRANSPORT_ERRORS if issubclass(type(error), kind)),
                            'could not be run by the transport')
-            failure = call.indeterminate(f'{tool} {wording.format(timeout=timeout)}')
+            absent = issubclass(type(error), ToolUnavailable)
+            failure = call.indeterminate(f'{tool} {wording.format(timeout=timeout)}',
+                                         Cause.TOOL_ABSENT if absent else Cause.INFRASTRUCTURE)
         if failure is not None:
             raise failure
         if type(completion) is not ToolCompletion or type(completion.exit_code) is not int \
                 or type(completion.stdout) is not bytes or type(completion.stderr) is not bytes:
-            raise call.indeterminate(f'the transport answered {tool} with something else')
+            raise call.indeterminate(f'the transport answered {tool} with something else', Cause.INFRASTRUCTURE)
         if completion.isolated_untouched is not True:
             raise call.indeterminate(f'{tool} ran without proof that the isolated configuration directory '
-                                     'received nothing')
+                                     'received nothing', Cause.INFRASTRUCTURE)
         if secrets and completion.secret_never_written is not True:
             raise call.indeterminate(f'{tool} held the registry credentials without proof that they reached '
-                                     'no file (E1)')
+                                     'no file (E1)', Cause.INFRASTRUCTURE)
         if completion.registry_contact_confined is not True:
             raise call.indeterminate(f'{tool} ran without proof that it reached no host other than the '
-                                     'destination registry (E5)')
+                                     'destination registry (E5)', Cause.INFRASTRUCTURE)
         if completion.exit_code != 0:
             if DENIAL_CODES.search(completion.stderr.decode('utf-8', 'replace')):
                 raise AccessDenied(call.message(f'{tool} was denied by the registry '
                                                 f'(exit code {completion.exit_code})'))
-            raise call.indeterminate(f'{tool} ended with exit code {completion.exit_code}')
+            raise call.indeterminate(f'{tool} ended with exit code {completion.exit_code}', Cause.INFRASTRUCTURE)
         return completion
 
     def _declared(self, call, tool):
         """The proofs the transport declares before any run: a frozenset of ``Proof``, none if absent."""
         declared = getattr(self._tools, 'declared_proofs', frozenset())
         if type(declared) is not frozenset or not all(type(item) is Proof for item in declared):
-            raise call.indeterminate(f'{tool} was not run: the transport declared its proofs in another form')
+            raise call.indeterminate(f'{tool} was not run: the transport declared its proofs in another form',
+                                     Cause.INFRASTRUCTURE)
         return declared
 
     def _version(self, call, tool):
         try:
             completion = self._run(call, tool, ('version', '--json'), self._timeouts.version_seconds)
         except (Indeterminate, AccessDenied) as error:
-            return ToolVersion(tool, self._pins.of(tool), Reading(reason=_why(error)))
+            return ToolVersion(tool, self._pins.of(tool), Reading(reason=_why(error), cause=_reading_cause(error)))
         document = _json_object(completion.stdout)
         executed = _version_reading(call, document.get('gitVersion') if document is not None else None)
         return ToolVersion(tool, self._pins.of(tool), executed)
@@ -879,11 +963,13 @@ class ToolsArtifactVerifier:
             completion = self._run(call, Tool.TRIVY, arguments, self._timeouts.version_seconds)
         except (Indeterminate, AccessDenied) as error:
             why = _why(error)
-            return ToolVersion(Tool.TRIVY, self._pins.trivy, Reading(reason=why)), _database(why)
+            return (ToolVersion(Tool.TRIVY, self._pins.trivy, Reading(reason=why, cause=_reading_cause(error))),
+                    _database(why))
         document = _json_object(completion.stdout)
         if document is None:
             why = 'unreadable output'
-            return ToolVersion(Tool.TRIVY, self._pins.trivy, Reading(reason=why)), _database(why)
+            return (ToolVersion(Tool.TRIVY, self._pins.trivy, Reading(reason=why, cause=Cause.OUTPUT_UNREADABLE)),
+                    _database(why))
         version = ToolVersion(Tool.TRIVY, self._pins.trivy, _version_reading(call, document.get('Version')))
         if 'VulnerabilityDB' not in document:
             return version, _database('trivy reports no vulnerability database')
@@ -893,6 +979,15 @@ class ToolsArtifactVerifier:
         return version, DatabaseVersion(_schema_reading(database.get('Version')),
                                         _moment_reading(call, database.get('UpdatedAt')),
                                         _moment_reading(call, database.get('DownloadedAt')))
+
+
+def _reading_cause(error):
+    """The cause of a version read that ended in ``error``: its own, or ``INFRASTRUCTURE`` for a
+    documented denial (D-P2: CL-14 §4.4, "Negação documentada numa leitura de versão")."""
+    if isinstance(error, Indeterminate):
+        cause = getattr(error, 'cause', None)
+        return cause if type(cause) is Cause else None
+    return Cause.INFRASTRUCTURE
 
 
 def _why(error):
@@ -909,12 +1004,13 @@ def _observed(call, observation):
     """The platforms of the index read, accepted only as the plain types of this module."""
     if type(observation) is not IndexObservation or observation.environment is not call.environment \
             or type(observation.artifact) is not str or observation.artifact != call.image.artifact:
-        raise call.indeterminate('the index read answered for another environment or artifact')
+        raise call.indeterminate('the index read answered for another environment or artifact',
+                                 Cause.OUTPUT_UNREADABLE)
     platforms = observation.platforms
     if type(observation.digest) is not str or DIGEST.fullmatch(observation.digest) is None \
             or type(platforms) is not tuple or len(set(platforms)) != len(platforms) \
             or not all(type(item) is str and PLATFORM.fullmatch(item) for item in platforms):
-        raise call.indeterminate('the index read answered with something else')
+        raise call.indeterminate('the index read answered with something else', Cause.OUTPUT_UNREADABLE)
     return platforms
 
 
@@ -922,9 +1018,9 @@ def _satisfied(call, conclusion, what):
     """Whether the injected check was satisfied; its answer is read only as a plain ``Conclusion``."""
     if type(conclusion) is not Conclusion or type(conclusion.satisfied) is not bool \
             or type(conclusion.detail) is not str:
-        raise call.indeterminate(f'the {what} answered with something else')
+        raise call.indeterminate(f'the {what} answered with something else', Cause.INFRASTRUCTURE)
     if not conclusion.satisfied and not conclusion.detail.strip():
-        raise call.indeterminate(f'the {what} failed without a reason')
+        raise call.indeterminate(f'the {what} failed without a reason', Cause.INFRASTRUCTURE)
     return conclusion.satisfied
 
 
@@ -937,20 +1033,20 @@ def _result(call, gate, satisfied):
 def _session_credentials(call, answer):
     """The provider's answer, rebuilt from plain text: none, or exactly the AWS session credentials."""
     if type(answer) is not SecretEnvironment:
-        raise call.indeterminate('the registry credentials are not a SecretEnvironment')
+        raise call.indeterminate('the registry credentials are not a SecretEnvironment', Cause.INFRASTRUCTURE)
     items = answer.items() if type(getattr(answer, '_items', None)) is tuple else None
     if items is None or not all(type(item) is tuple and len(item) == 2 and type(item[0]) is str
                                 and type(item[1]) is str for item in items):
-        raise call.indeterminate('the registry credentials are malformed')
+        raise call.indeterminate('the registry credentials are malformed', Cause.INFRASTRUCTURE)
     names = [name for name, _ in items]
     if len(set(names)) != len(names) or set(names) not in (set(), set(SESSION_CREDENTIALS)):
         raise call.indeterminate('the registry credentials name variables other than the temporary AWS '
-                                 'session credentials')
+                                 'session credentials', Cause.INFRASTRUCTURE)
     rebuilt = failure = None
     try:
         rebuilt = SecretEnvironment(tuple(items))
     except (TypeError, ValueError):
-        failure = call.indeterminate('the registry credentials carry an invalid value')
+        failure = call.indeterminate('the registry credentials carry an invalid value', Cause.INFRASTRUCTURE)
     if failure is not None:
         raise failure
     return rebuilt
@@ -1003,25 +1099,62 @@ def _json_object(raw):
 
 
 def _version_reading(call, value):
-    if type(value) is not str or TOOL_VERSION.fullmatch(value) is None:
-        return Reading(reason='unrecognized or missing version')
+    """A version in the pin's form and in the CL-09 text form (X-14: at most 64 characters)."""
+    if type(value) is not str or TOOL_VERSION.fullmatch(value) is None or len(value) > MAX_VERSION_TEXT:
+        return Reading(reason='unrecognized or missing version', cause=Cause.OUTPUT_UNREADABLE)
     if call.safe(value) != value:
-        return Reading(reason='withheld: matched a secret value')
+        return Reading(reason='withheld: matched a secret value', cause=Cause.INFRASTRUCTURE)
     return Reading(value)
 
 
 def _schema_reading(value):
-    if type(value) is not int or value < 1:
+    if type(value) is not int or value < 1 or len(str(value)) > MAX_VERSION_TEXT:
         return Reading(reason='unrecognized or missing database version')
     return Reading(str(value))
 
 
 def _moment_reading(call, value):
-    if type(value) is not str or MOMENT.fullmatch(value) is None or value.startswith('0001-01-01'):
+    """A time Trivy printed: read only when it is a valid instant in UTC microseconds (D-P1).
+
+    The text is kept as printed; ``utc_microseconds`` gives the value the evidence carries.
+    A time outside the calendar, or one whose offset leaves the year range, is not read.
+    """
+    if type(value) is not str or MOMENT.fullmatch(value) is None or value.startswith('0001-01-01') \
+            or utc_microseconds(value) is None:
         return Reading(reason='unrecognized, missing or zero time')
     if call.safe(value) != value:
         return Reading(reason='withheld: matched a secret value')
     return Reading(value)
+
+
+def utc_microseconds(text):
+    """``text`` (the ``MOMENT`` form: 0 to 9 fraction digits, ``Z`` or an offset) as the CL-09
+    §9.4 instant, ``AAAA-MM-DDTHH:MM:SS.ffffffZ`` in UTC, or None when it is not a valid instant.
+
+    Decision D-P1: the offset is applied; the fraction is **truncated** to six digits, never
+    rounded, and completed with zeros when shorter; no fraction gives ``.000000``. The digits
+    below the microsecond do not reach the report: two instants that differ only there become
+    equal. A date or time outside the calendar (month 13, second 60), an offset beyond 23:59
+    and a conversion that leaves the years 1 to 9999 give None. Example of the J2:
+    ``2026-11-07T12:52:01.765289267Z`` gives ``2026-11-07T12:52:01.765289Z``.
+    """
+    match = _MOMENT_PARTS.fullmatch(text) if type(text) is str else None
+    if match is None:
+        return None
+    year, month, day, hour, minute, second = (int(match[index]) for index in range(1, 7))
+    fraction = (match[7] or '')[:6].ljust(6, '0')
+    try:
+        moment = datetime(year, month, day, hour, minute, second, int(fraction), tzinfo=timezone.utc)
+        if match[8] is not None:
+            hours, minutes = int(match[9]), int(match[10])
+            if hours > 23 or minutes > 59:
+                return None
+            offset = timedelta(hours=hours, minutes=minutes)
+            moment = moment - offset if match[8] == '+' else moment + offset
+    except (ValueError, OverflowError):
+        return None
+    return (f'{moment.year:04d}-{moment.month:02d}-{moment.day:02d}T{moment.hour:02d}:{moment.minute:02d}:'
+            f'{moment.second:02d}.{moment.microsecond:06d}Z')
 
 
 def _platform_scan(call, completion, reference, platform):
@@ -1034,40 +1167,44 @@ def _platform_scan(call, completion, reference, platform):
     """
     document = _json_object(completion.stdout)
     if document is None:
-        raise call.indeterminate(f'unreadable Trivy report for {platform}')
+        raise call.indeterminate(f'unreadable Trivy report for {platform}', Cause.OUTPUT_UNREADABLE)
     schema = document.get('SchemaVersion')
     if type(schema) is not int or schema != REPORT_SCHEMA:
-        raise call.indeterminate(f'Trivy report schema is not {REPORT_SCHEMA} for {platform}')
+        raise call.indeterminate(f'Trivy report schema is not {REPORT_SCHEMA} for {platform}', Cause.OUTPUT_UNREADABLE)
     if type(document.get('ArtifactName')) is not str or document['ArtifactName'] != reference:
-        raise call.indeterminate(f'the Trivy report for {platform} names another artifact')
+        raise call.indeterminate(f'the Trivy report for {platform} names another artifact', Cause.OUTPUT_UNREADABLE)
     metadata = document.get('Metadata')
     config = metadata.get('ImageConfig') if type(metadata) is dict else None
     if type(config) is not dict or not _same_platform(config, platform):
-        raise call.indeterminate(f'the Trivy report does not show the platform {platform}')
+        raise call.indeterminate(f'the Trivy report does not show the platform {platform}', Cause.OUTPUT_UNREADABLE)
     detected = _detected_os(metadata)
     results = document['Results'] if 'Results' in document else []
     if detected is None or type(results) is not list:
-        raise call.indeterminate(f'unreadable Trivy report for {platform}')
+        raise call.indeterminate(f'unreadable Trivy report for {platform}', Cause.OUTPUT_UNREADABLE)
     findings, secrets = [], []
     for result in results:
         if type(result) is not dict or type(result.get('Target')) is not str:
-            raise call.indeterminate(f'unreadable Trivy report for {platform}')
+            raise call.indeterminate(f'unreadable Trivy report for {platform}', Cause.OUTPUT_UNREADABLE)
         vulnerabilities = result['Vulnerabilities'] if 'Vulnerabilities' in result else []
         if type(vulnerabilities) is not list:
-            raise call.indeterminate(f'unreadable vulnerability list in the Trivy report for {platform}')
+            raise call.indeterminate(f'unreadable vulnerability list in the Trivy report for {platform}',
+                                     Cause.OUTPUT_UNREADABLE)
         for item in vulnerabilities:
             fields = _finding_fields(item)
             if fields is None:
-                raise call.indeterminate(f'unreadable vulnerability in the Trivy report for {platform}')
+                raise call.indeterminate(f'unreadable vulnerability in the Trivy report for {platform}',
+                                         Cause.OUTPUT_UNREADABLE)
             findings.append(ScanFinding(result['Target'], *fields))
         # Secrets is omitempty: absent is valid; a present value must be a list of secret objects.
         exposed = result['Secrets'] if 'Secrets' in result else []
         if type(exposed) is not list:
-            raise call.indeterminate(f'unreadable secret list in the Trivy report for {platform}')
+            raise call.indeterminate(f'unreadable secret list in the Trivy report for {platform}',
+                                     Cause.OUTPUT_UNREADABLE)
         for item in exposed:
             fields = _secret_fields(item)
             if fields is None:
-                raise call.indeterminate(f'unreadable secret in the Trivy report for {platform}')
+                raise call.indeterminate(f'unreadable secret in the Trivy report for {platform}',
+                                         Cause.OUTPUT_UNREADABLE)
             secrets.append(SecretFinding(result['Target'], *fields))
     return PlatformScan(platform, *detected, tuple(findings), tuple(secrets))
 
