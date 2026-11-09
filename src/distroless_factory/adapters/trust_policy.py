@@ -18,12 +18,28 @@ DEC-35, the parts this check enforces:
   per-architecture SPDX SBOM on its platform manifest digest (DEC-35 point 4);
 - fail closed when the signature or any attestation does not verify or is absent.
 
-The cosign process runs through the same injected ``runner`` the verifier uses for its tools, so
-it inherits the E5/E1 confinement the transport declares (owner's pending decision); this module
-never passes a secret on the command line (CL-14 §5.1). A tool that cannot run, ends non-zero,
-or whose output cannot be read is ``not satisfied`` with a reason — never satisfied. This module
-reproduces no text the tool printed (it could carry data from the registry): the reason is this
-module's own.
+The cosign process runs through the same injected ``runner`` the verifier uses for its tools, and
+each run passes the same checks as the verifier's own runs (``verifier.py`` ``_run``): before it,
+the transport must declare E5 (``registry_contact_confined``; the runs carry no secret, so E1 is
+not needed); after it, the completion must carry ``isolated_untouched`` and E5. This module never
+passes a secret on the command line (CL-14 §5.1).
+
+Classification (CL-14 §2.3; §8.4 and divergences X-1, X-2, X-5 of the CL-14 increment-2 text;
+ARG-CP-P2-01): only a run that ended with its proofs, over present inputs, and with a non-zero
+exit is ``not satisfied`` (the gate is FAILED). A run that could not be asked for, did not end,
+answered with something else or ended without its proofs, and an input that is absent or invalid
+(the reference, a resolver or what it returned), raise ``Indeterminate``: nothing was verified.
+An error of an injected resolver keeps its port class (``AccessDenied``, ``RecordConflict``,
+``RecordIntegrityError``, ``Indeterminate``) or becomes ``Indeterminate``, as the verifier's
+``_injected`` does. This module reproduces no text the tool or a resolver produced (it could
+carry data from the registry): every reason and message is this module's own.
+
+What it does not cover: cosign v3.1.3 documents no distinct exit code for "did not verify" and
+"internal error over valid inputs", so an internal error over present inputs stays FAILED
+(fail-closed). The trusted root is not read here: this module is a pure capability (no file
+access, ``tests/architecture/test_boundaries.py``), so an absent or incomplete root at verify
+time ends cosign non-zero and stays FAILED. The workflow checks the root's content when it creates
+it (one CA, one tlog, one ctlog) and fails the job otherwise.
 
 shortcut: keyless verification here checks identity + issuer + the two attestations by digest;
 it does not re-pin the Fulcio/Rekor roots in code (the trusted root is a workflow input per the
@@ -32,9 +48,10 @@ E5/E1 decision). Revisit when the confinement mechanism is chosen.
 from dataclasses import dataclass
 import re
 
-from distroless_factory.adapters.verifier import Conclusion, Tool, ToolCall, ToolCompletion
+from distroless_factory.adapters.verifier import Conclusion, Proof, Tool, ToolCall, ToolCompletion
 from distroless_factory.lifecycle.identity import ProducerIdentity
 from distroless_factory.lifecycle.model import Environment, ImageCandidate
+from distroless_factory.lifecycle.ports import AccessDenied, Indeterminate, RecordConflict, RecordIntegrityError
 
 # The only accepted OIDC issuer: GitHub Actions. No other issuer, no wildcard (DEC-35).
 GITHUB_OIDC_ISSUER = 'https://token.actions.githubusercontent.com'
@@ -46,6 +63,33 @@ PROVENANCE_PREDICATE = 'slsaprovenance'
 _IDENTITY = re.compile(
     r'https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@[^\s]+')
 _REFERENCE = re.compile(r'[^\s]+@sha256:[0-9a-f]{64}')
+# Port classes an error of an injected resolver keeps (CL-14 §2.3), as in the verifier's _injected.
+_PORT_ERRORS = (AccessDenied, RecordConflict, RecordIntegrityError, Indeterminate)
+
+
+def _not_concluded(why):
+    """``Indeterminate`` with this module's text: nothing was verified (CL-14 §2.3, §8.4)."""
+    return Indeterminate(f'TrustCheck: {why}')
+
+
+def _resolved(what, function, *arguments):
+    """``function(*arguments)``, a call into an injected resolver.
+
+    An error keeps its port class or becomes ``Indeterminate``, with this module's text, and is
+    raised outside the handler (the injected text and traceback are not attached). A keyboard
+    interrupt stays one, without arguments.
+    """
+    answer = failure = None
+    try:
+        answer = function(*arguments)
+    except KeyboardInterrupt:
+        failure = KeyboardInterrupt()
+    except BaseException as error:  # injected; its text is not reproduced
+        kind = next((kind for kind in _PORT_ERRORS if issubclass(type(error), kind)), Indeterminate)
+        failure = kind(f'TrustCheck: the {what} failed ({type(error).__name__})')
+    if failure is not None:
+        raise failure
+    return answer
 
 
 @dataclass(frozen=True)
@@ -117,9 +161,9 @@ class CosignTrustCheck:
     def check(self, environment: Environment, producer: ProducerIdentity,
               image: ImageCandidate, reference: str) -> Conclusion:
         if not isinstance(reference, str) or _REFERENCE.fullmatch(reference) is None:
-            return Conclusion(False, 'the candidate reference is not repository@sha256:<digest>')
+            raise _not_concluded('the candidate reference is not repository@sha256:<digest>')
         if not reference.endswith('@' + image.digest):
-            return Conclusion(False, 'the reference does not carry the candidate digest')
+            raise _not_concluded('the reference does not carry the candidate digest')
         repository = reference[:-(len(image.digest) + 1)]   # strip '@<digest>'
         # 1. the signature, keyless, by the accepted identity and issuer, on the exact index digest.
         signature = self._verify(('verify',), environment, image.artifact, image.digest, reference)
@@ -135,10 +179,8 @@ class CosignTrustCheck:
         # workflow attests those on the manifest digests, which an index reader exposing them lets
         # this check verify. The CL-14 IndexReader/IndexObservation reports platforms but not their
         # manifest digests, so an injected ``manifest_digests`` resolver provides them; without one,
-        # the per-arch SBOMs cannot be located and the check does not conclude PASSED (never a pass).
+        # the per-arch SBOMs cannot be located and the check does not conclude (Indeterminate).
         digests = self._manifest_digests(environment, image)
-        if isinstance(digests, str):
-            return Conclusion(False, digests)
         for platform, manifest_digest in digests:
             got = self._verify(('verify-attestation', '--type', SPDX_PREDICATE), environment, image.artifact,
                                manifest_digest, f'{repository}@{manifest_digest}')
@@ -148,31 +190,29 @@ class CosignTrustCheck:
                           'verified for the accepted workflow identity and GitHub OIDC issuer')
 
     def _manifest_digests(self, environment, image):
-        """(platform, manifest digest) pairs for the per-arch SBOMs, or a reason string.
+        """(platform, manifest digest) pairs for the per-arch SBOMs, or ``Indeterminate`` (X-5).
 
         Uses the injected ``manifest_digests`` resolver: ``resolve(environment, artifact, digest)
         -> {platform: manifest_digest}``. The CL-14 ``IndexObservation`` does not carry the
         per-platform manifest digests (only the platforms), so this is a declared, separate input;
         it is the same read-by-digest the signing side used (``validated-index.json``). Without a
-        resolver the check cannot verify the per-arch SBOMs and returns a reason (never PASSED).
+        resolver, or with an answer that names no valid platform, nothing can be verified: the
+        check does not conclude. An empty answer is what ``EcrIndexReader`` gives on a confirmed
+        absence; here it follows the verifier's own read, which found the index, so the two reads
+        disagree (an interposed change) and the check does not conclude either.
         """
         if self._manifest_resolver is None:
-            return ('no per-platform manifest-digest resolver is configured; the per-architecture '
-                    'SBOMs cannot be verified (CL-14 IndexObservation lacks manifest digests)')
-        resolved = failure = None
-        try:
-            resolved = self._manifest_resolver(environment, image.artifact, image.digest)
-        except BaseException as error:  # injected; its text is not reproduced
-            failure = f'the manifest-digest resolver failed ({type(error).__name__})'
-        if failure is not None:
-            return failure
+            raise _not_concluded('no per-platform manifest-digest resolver is configured; the per-architecture '
+                                 'SBOMs cannot be verified (CL-14 IndexObservation lacks manifest digests)')
+        resolved = _resolved('manifest-digest resolver', self._manifest_resolver, environment, image.artifact,
+                             image.digest)
         if not isinstance(resolved, dict) or not resolved:
-            return 'the manifest-digest resolver returned no platform'
+            raise _not_concluded('the manifest-digest resolver returned no platform')
         pairs = []
         for platform, manifest_digest in resolved.items():
             if not (isinstance(platform, str) and isinstance(manifest_digest, str)
                     and _MANIFEST_DIGEST.fullmatch(manifest_digest)):
-                return 'the manifest-digest resolver returned an invalid entry'
+                raise _not_concluded('the manifest-digest resolver returned an invalid entry')
             pairs.append((platform, manifest_digest))
         return tuple(pairs)
 
@@ -187,47 +227,61 @@ class CosignTrustCheck:
         ``VerifyLocalImageAttestations`` / ``VerifyLocalImageSignatures`` over the new bundle
         format, the v3 default). Without a resolver the run keeps the remote reference and the
         public TUF trust, so this check serves both E5/E1 alternatives. A resolver that does not
-        return a view for the subject fails closed (never PASSED)."""
+        return a view for the subject does not conclude (Indeterminate, never PASSED)."""
         identity = self._accepted.certificate_identity
         common = ('--certificate-identity', identity, '--certificate-oidc-issuer', GITHUB_OIDC_ISSUER)
         if self._local_layout is None:
             return self._run((*subcommand, *common, remote_reference))
-        view, reason = self._subject_view(environment, artifact, subject_digest)
-        if view is None:
-            return reason   # fail closed: no view for this subject
+        view = self._subject_view(environment, artifact, subject_digest)
         return self._run((*subcommand, *common, '--trusted-root', self._trusted_root,
                           '--local-image', view))
 
     def _subject_view(self, environment, artifact, subject_digest):
-        """``(path, None)`` for the pre-fetched view whose target is ``subject_digest``, else ``(None, reason)``.
+        """The pre-fetched view path whose target is ``subject_digest``, or ``Indeterminate`` (X-5).
 
         The resolver is injected and called once per subject. Its result is accepted only as a
         non-empty absolute path without ``:`` (cosign reads the layout from a directory path; a
-        ``:`` in it would be read as a tag or digest separator). A reason string and a valid path
-        are both ``str``, so the two are returned in distinct tuple positions. None from the
-        resolver means the subject was not pre-fetched, which fails the check closed."""
-        try:
-            resolved = self._local_layout(environment, artifact, subject_digest)
-        except BaseException as error:  # injected; its text is not reproduced
-            return None, f'the local-layout resolver failed ({type(error).__name__})'
+        ``:`` in it would be read as a tag or digest separator). None from the resolver means the
+        subject was not pre-fetched: an absent input, so nothing is verified."""
+        resolved = _resolved('local-layout resolver', self._local_layout, environment, artifact, subject_digest)
         if type(resolved) is not str or not resolved.startswith('/') or '\x00' in resolved or ':' in resolved:
-            return None, 'the local-layout resolver did not return an absolute path without ":"'
-        return resolved, None
+            raise _not_concluded('the local-layout resolver did not return an absolute path without ":"')
+        return resolved
 
     def _run(self, arguments):
-        """Run cosign with these arguments; True on exit 0, else a short reason (this module's text)."""
+        """True on a proven exit 0; a short reason on a proven non-zero exit; else ``Indeterminate``.
+
+        The checks of the verifier's own runs (``verifier.py`` ``_run``; X-1 and X-2).
+        Before the run: the transport declares E5, or the run is not asked for. After it: a
+        ``ToolCompletion`` with ``isolated_untouched`` and E5, checked before the exit code, so an
+        unproven run concludes nothing. Every transport error does not conclude either. The run
+        carries no secret, so ``secret_never_written`` is not needed, as in the verifier.
+        """
+        declared = getattr(self._runner, 'declared_proofs', frozenset())
+        if type(declared) is not frozenset or not all(type(item) is Proof for item in declared):
+            raise _not_concluded('cosign was not run: the transport declared its proofs in another form')
+        if Proof.REGISTRY_CONTACT_CONFINED not in declared:
+            raise _not_concluded('cosign was not run: the transport declares no proof that the process reaches '
+                                 'no host other than the destination registry (E5)')
         call = ToolCall(Tool.COSIGN, arguments, self._timeout)
         completion = failure = None
         try:
             completion = self._runner.run(call)
+        except KeyboardInterrupt:
+            failure = KeyboardInterrupt()
         except BaseException as error:  # the transport is injected; its text is never reproduced
-            failure = f'the transport could not run cosign ({type(error).__name__})'
+            failure = _not_concluded(f'the transport could not run cosign ({type(error).__name__})')
         if failure is not None:
-            return failure
-        if type(completion) is not ToolCompletion or type(completion.exit_code) is not int:
-            return 'the transport answered cosign with something else'
-        # The confinement proofs the verifier enforces apply to the process; here we only need the
-        # exit code of a run the transport already proved. A non-zero exit is "not verified".
+            raise failure
+        if type(completion) is not ToolCompletion or type(completion.exit_code) is not int \
+                or type(completion.stdout) is not bytes or type(completion.stderr) is not bytes:
+            raise _not_concluded('the transport answered cosign with something else')
+        if completion.isolated_untouched is not True:
+            raise _not_concluded('cosign ran without proof that the isolated configuration directory '
+                                 'received nothing')
+        if completion.registry_contact_confined is not True:
+            raise _not_concluded('cosign ran without proof that it reached no host other than the '
+                                 'destination registry (E5)')
         if completion.exit_code != 0:
-            return f'cosign exit code {completion.exit_code}'
+            return f'cosign exit code {completion.exit_code}'   # concluded: not verified (FAILED)
         return True
