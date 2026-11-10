@@ -445,7 +445,7 @@ class VersioningRootCommandLineTests(OfflineTestCase):
                     ('repair', 3, 'NOT_CONCLUDED', 0, None)])
 
     def test_the_documented_root_keeps_the_matrix(self):
-        enabled = [('plan', 0, 'PASSED', 0, None), ('promote', 0, 'PASSED', 13, ('CONCLUDED', None)),
+        enabled = [('plan', 0, 'PASSED', 0, None), ('promote', 0, 'PASSED', 16, ('CONCLUDED', None)),
                    ('repair', 0, 'PASSED', 0, None)]
         never = [('plan', 1, 'FAILED', 0, None), ('promote', 1, 'FAILED', 0, ('CONCLUDED', None)),
                  ('repair', 1, 'FAILED', 0, None)]

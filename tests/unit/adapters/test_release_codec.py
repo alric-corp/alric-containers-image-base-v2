@@ -85,7 +85,8 @@ class ReleaseRecordTests(unittest.TestCase):
         from distroless_factory.lifecycle.identity import UnitId
         multi = Release(REF, 'a' * 40, (
             ImageCandidate('go1-26', GO_DIGEST, TAG), ImageCandidate('go1-26-dev', DEV_DIGEST, TAG),
-            ImageCandidate('python3-14', 'sha256:' + '1' * 64, TAG)))
+            ImageCandidate('python3-14', 'sha256:' + '1' * 64, TAG),
+            ImageCandidate('python3-14-dev', 'sha256:' + '2' * 64, TAG)))
         self.assertEqual(len(multi.units), 2)
         with self.assertRaises(ValueError):
             encode_release(multi, PROVENANCE)

@@ -4,8 +4,15 @@
   "environment": "DEV",
   "enabled": true,
   "units": [
+    {"unit": "dotnet10", "members": ["dotnet10", "dotnet10-dev"]},
+    {"unit": "go1-25", "members": ["go1-25", "go1-25-dev"]},
     {"unit": "go1-26", "members": ["go1-26", "go1-26-dev"]},
-    {"unit": "python3-14", "members": ["python3-14"]}
+    {"unit": "java21", "members": ["java21", "java21-dev"]},
+    {"unit": "java25", "members": ["java25", "java25-dev"]},
+    {"unit": "nodejs22", "members": ["nodejs22", "nodejs22-dev"]},
+    {"unit": "nodejs24", "members": ["nodejs24", "nodejs24-dev"]},
+    {"unit": "python3-13", "members": ["python3-13", "python3-13-dev"]},
+    {"unit": "python3-14", "members": ["python3-14", "python3-14-dev"]}
   ],
   "soak_hours": 0
 }

@@ -3,7 +3,7 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-10-23 |
-| Estado | CONSOLIDADO OFFLINE para publicação pelo integrador; revisão adversarial e decisões A–G pertinentes incorporadas. CO-05 não iniciada. D5, a unidade Python e o soak DEV foram confirmados pelo owner em 2026-10-26 (opção A, #12 §10): só a V2 como produtor aceito, `python3-14` e soak 0; as demais confirmações do §14 continuam pendentes |
+| Estado | CONSOLIDADO OFFLINE para publicação pelo integrador; revisão adversarial e decisões A–G pertinentes incorporadas. CO-05 não iniciada. D5, a unidade Python e o soak DEV foram confirmados pelo owner em 2026-10-26 (opção A, #12 §10): só a V2 como produtor aceito, `python3-14` e soak 0; em 2026-11-10 (rodada 88, ponto 4), o owner ampliou a política DEV para as nove unidades do catálogo, com os dois membros e soak 0 (#122); as demais confirmações do §14 continuam pendentes |
 | Base | v2-00/claude-foundation no commit que publica este contrato (filho de 30235dd). Esse commit acrescenta a `30235dd` a regra de fronteira por módulo (§2.2), o extra `aws` com `urllib3`, as docstrings da CL-13 em `ports.py`, os quatro arquivos `policies/**` (§5.4, §6.4, §7.5) e a correção do acordo; a árvore técnica revisada de `885841d` tem 636 testes, 0 skips, em 3.12 e 3.15 (F22); isso não antecipa o resultado de uma futura integração. Código e testes foram lidos em `bd0a24d` (632 testes, F09) e são iguais nessa base, salvo `ports.py`, `tests/architecture/test_boundaries.py` e `pyproject.toml`, citados nela, e os dois `__init__.py` de `drivers`, novos; documentos lidos em `0f433f3`, iguais em `30235dd` |
 | Regras herdadas | D-A1, D-A2, D-A3, D-A4, D-A9, D-A10, D-A11, D-A12 e D-A13 (propostas do integrador de 2026-10-23, sujeitas a veto do owner); acordo §2 (escritor único), §8 (regras técnicas) e §11 (limites vigentes); a regra de fronteira por módulo que o integrador publicou em `tests/architecture/test_boundaries.py` (decisão A; §2.2), nunca redefinida; o rigor da leitura estrita do G2 §8.1 item 2, **sem** a forma canônica dos registros (§1.2) |
 | Tarefa | CO-05 (Kiro, com revisão do Codex; decisão C1 do owner de 2026-10-26), roadmap M1-04, M1-05 e M3-08; é o item 1 do AWS-2 (roadmap §5); na fila única, depois da CO-06 e antes da CO-07 (decisão E; §2.2) |
@@ -59,7 +59,7 @@ As marcas `F01` a `F22` remetem à §16, que dá a fonte e o estado de verifica�
 | --- | --- |
 | Formato próprio da V2, esquemas fechados, formatação humana, carregados uma vez num snapshot; arquivo malformado é erro de configuração antes de qualquer porta | D-A11 |
 | Os detalhes do formato: nomes de campos, unidades com membros explícitos, horas inteiras, limites, ordem das conferências, códigos de erro e a classe do erro | especificação desta CL dentro de D-A11, com veto possível do owner |
-| Arquivos em `policies/`, no repositório da V2, publicados pelo integrador com o conteúdo de §5.4, §6.4 e §7.5 | D-A11; roadmap M1-04; decisão D do alinhamento, DECIDIDO em 2026-10-23 (o owner confirmou D5, a unidade Python `python3-14` e o soak DEV 0 em 2026-10-26, opção A, #12 §10) |
+| Arquivos em `policies/`, no repositório da V2, publicados pelo integrador com o conteúdo de §5.4, §6.4 e §7.5 | D-A11; roadmap M1-04; decisão D do alinhamento, DECIDIDO em 2026-10-23 (o owner confirmou D5, a unidade Python `python3-14` e o soak DEV 0 em 2026-10-26, opção A, #12 §10); o `DEV.json` foi ampliado para as nove unidades do catálogo em 2026-11-10 (#122), fora do §5.4, pela exceção do owner do §14, decisão 5 |
 | Parsing puro em `adapters/`; arquivos e relógios em `drivers/`, com as concessões por módulo da regra de fronteira publicada pelo integrador (§2.2); só `composition` e os módulos de `drivers` importam `drivers` | D-A10; decisão A do alinhamento, DECIDIDO em 2026-10-23 |
 | Produtores aceitos: só a V2 (`repository_id` 1424800881, `owner_id` 178685987) | D-A3, consequência da destruição da V1; D5 confirmada pelo owner em 2026-10-26 (opção A, #12 §10) |
 | HOM fora deste lote: a política HOM nasce desabilitada | D-A2 |
@@ -360,9 +360,9 @@ Cada objeto de `units`:
 
 ### 5.4 Conteúdo inicial
 
-**DEV: habilitada, `go1-26` (par) e `python3-14`, soak 0.** A demonstração real (roadmap R2 e M2-03) é uma release da V2 com o par `go1-26` e uma unidade Python, como no exemplo de lote da D4 (`["go1-26", "go1-26-dev", "python3-14"]`, `decisao-d4-build-por-unidade.md:30`). Como a política precisa autorizar toda unidade da release (`rules.py:103-106`), a unidade Python tem de estar no escopo DEV: só assim a falha local dela fica isolada e o Go é promovido, em vez de a release inteira ficar `OUTSIDE_POLICY_SCOPE`. O soak 0 é o valor da V1 em DEV (`promote-dev.json:8`) e o piso do modelo. O integrador publicou o arquivo com este conteúdo (decisão D); a escolha de `python3-14` e o soak 0 foram confirmadas pelo owner em 2026-10-26 (#12 §10). Os testes offline que usam a unidade testemunha `python3-13` (`aceite-demonstracao-dev.md:22, 27`) injetam as próprias políticas e não dependem destes arquivos.
+**DEV: habilitada, os pares `go1-26` e `python3-14`, soak 0.** A demonstração real (roadmap R2 e M2-03) é uma release da V2 com o par `go1-26` e uma unidade Python, como no exemplo de lote da D4 (`["go1-26", "go1-26-dev", "python3-14"]`, `decisao-d4-build-por-unidade.md:30`, escrito quando `python3-14` ainda não tinha `-dev`). Como a política precisa autorizar toda unidade da release (`rules.py:103-106`), a unidade Python tem de estar no escopo DEV: só assim a falha local dela fica isolada e o Go é promovido, em vez de a release inteira ficar `OUTSIDE_POLICY_SCOPE`. O soak 0 é o valor da V1 em DEV (`promote-dev.json:8`) e o piso do modelo. O integrador publicou o arquivo (decisão D) com `python3-14` sem `-dev`; o membro `python3-14-dev` entrou pela decisão do owner de 2026-11-10 (#122). A escolha de `python3-14` e o soak 0 foram confirmadas pelo owner em 2026-10-26 (#12 §10). Os testes offline que usam a unidade testemunha `python3-13` (`aceite-demonstracao-dev.md:22, 27`) injetam as próprias políticas e não dependem destes arquivos.
 
-`policies/promotion/DEV.json` (246 bytes; SHA-256 `9e1aa69ddb021d3984dc7005896f9335006b019a690336e427e378b75a9af3ab`):
+`policies/promotion/DEV.json` (264 bytes; SHA-256 `12ec6e5d8412087e53cd4b4d34eb94c764fe79c512169b63e7e2395b147ed7e4`):
 
 ```json
 {
@@ -372,7 +372,7 @@ Cada objeto de `units`:
   "enabled": true,
   "units": [
     {"unit": "go1-26", "members": ["go1-26", "go1-26-dev"]},
-    {"unit": "python3-14", "members": ["python3-14"]}
+    {"unit": "python3-14", "members": ["python3-14", "python3-14-dev"]}
   ],
   "soak_hours": 0
 }
@@ -394,6 +394,8 @@ Cada objeto de `units`:
 ```
 
 Os quatro arquivos iniciais usam indentação de dois espaços, LF, nenhum espaço no fim das linhas e uma quebra de linha final; os tamanhos e os SHA-256 são desses bytes exatos, e os arquivos publicados pelo integrador os têm (F14).
+
+**Ampliação do `DEV.json` (2026-11-10).** Por decisão do owner de 2026-11-10 (rodada 88, ponto 4), registrada no #122, o `policies/promotion/DEV.json` passou a ter as nove unidades do catálogo, cada uma com os dois membros e soak 0 (721 bytes; SHA-256 `03c51040aaf82a92437e2cedda04726670bd9ae2edfc269088cc1fa95381a0ad`). O bloco acima continua sendo o conteúdo inicial e a fixture `DEV_DOCUMENT` dos testes; `tests/contracts/test_dev_promotion_policy.py` confere o arquivo real contra o catálogo.
 
 ## 6. Produtores aceitos: `policies/producers.json` (D5)
 
@@ -647,7 +649,7 @@ Cada linha das matrizes vira um teste ou um `subTest` que confere a classe da ex
 | P04 | DEV com `enabled: false` e as duas unidades | aceita: desligar preserva o escopo |
 | P05 | as nove unidades, em ordem canônica, soak 8760 | aceita: teto exato |
 | P06 | `go1-26` com `members: ["go1-26"]` (incompleta) | `UNIT_MEMBERS`, `/units/0/members` |
-| P07 | `["go1-26-dev", "go1-26"]`; `["go1-26", "go1-26", "go1-26-dev"]`; `python3-14` com `["python3-14", "python3-14-dev"]`; `[]` | `UNIT_MEMBERS`, `/units/<i>/members` |
+| P07 | `["go1-26-dev", "go1-26"]`; `["go1-26", "go1-26", "go1-26-dev"]`; `python3-14` com `["python3-14"]`; `[]` | `UNIT_MEMBERS`, `/units/<i>/members` |
 | P08 | membro que não é texto | `WRONG_TYPE`, `/units/0/members/<j>` |
 | P09 | `python3-14` antes de `go1-26` | `UNIT_ORDER`, `/units/1/unit` |
 | P10 | `go1-26` duas vezes | `DUPLICATE_UNIT`, `/units/1/unit` |
@@ -863,7 +865,7 @@ continuam pendentes ou dependem da CL-09.
 | 2 | Unidade Python da primeira política DEV | CONFIRMADA pelo owner em 2026-10-26 (#12 §10): `python3-14`, como no lote de exemplo da D4. Com só `python3-14`, última na ordem canônica (`units.py:17-22`), nenhuma unidade roda depois da que falha: a diferença entre falha local e erro de porta aparece só no relatório (`CONCLUDED` ou `ENDED`, `usecases.py:287-294`), não no resultado de outra unidade (`aceite-demonstracao-dev.md:27`) | o conteúdo de `policies/promotion/DEV.json`, já publicado com essa escolha (decisão D) |
 | 3 | Soak DEV da demonstração | CONFIRMADO pelo owner em 2026-10-26 (#12 §10): 0 h, valor da V1 e piso do modelo; a demonstração não precisa de `WAITING` | idem |
 | 4 | `FixedClock` fora dos testes, em execuções controladas | só em DEV, nunca posterior ao `SystemClock` no momento da composição, sempre registrado no relatório; decidido na CL-09 | a CL-09; nada da CO-05 |
-| 5 | Quem muda `policies/**` | o integrador como escritor único; cada mudança de conteúdo (habilitar, escopo, soak, produtor, quarentena) por decisão do owner registrada; um caminho de quarentena de emergência fica para os runbooks (M4-04); nesta rodada, nenhuma tarefa de implementação altera `policies/**` (alinhamento do integrador) | nada da CO-05 |
+| 5 | Quem muda `policies/**` | o integrador como escritor único; cada mudança de conteúdo (habilitar, escopo, soak, produtor, quarentena) por decisão do owner registrada; um caminho de quarentena de emergência fica para os runbooks (M4-04); nesta rodada, nenhuma tarefa de implementação altera `policies/**` (alinhamento do integrador). Exceção do owner (2026-11-10, rodada 88, ponto 4): a sessão F escreve o `policies/promotion/DEV.json` no #122, só esse arquivo e só nesse item | nada da CO-05 |
 
 ## 15. Fora deste contrato
 

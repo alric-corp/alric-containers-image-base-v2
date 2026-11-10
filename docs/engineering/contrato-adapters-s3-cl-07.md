@@ -55,7 +55,7 @@ v2/<ENV>/state/<artifact>.json
 
 Por exemplo, `v2/DEV/state/go1-26.json`.
 
-- `<ENV>` é o valor de `Environment`; `<artifact>` é um nome do catálogo (16 artefatos; `ArtifactState` já recusa outro). Grafia canônica: `read` e `write` montam a chave a partir dos tipos; nenhum segmento é interpretado de volta.
+- `<ENV>` é o valor de `Environment`; `<artifact>` é um nome do catálogo (18 artefatos; `ArtifactState` já recusa outro). Grafia canônica: `read` e `write` montam a chave a partir dos tipos; nenhum segmento é interpretado de volta.
 - **Chave × conteúdo:** `environment` e `artifact` do documento iguais aos da chave; diferença é `RecordIntegrityError` na leitura. Na escrita, a chave vem do próprio `state`.
 - **Sem nome de bucket:** só chaves lógicas sob `v2/`; o transporte resolve conta, região, bucket e prefixo (D8g).
 - **Compatibilidade com a V1 (§8.1, item 7):** o adapter não lê nem grava `state/<fw>.json` da V1. Nenhuma migração é pressuposta: o estado inicial da V2 é a ausência, e adotar um `stable` existente sem estado continua operação explícita do cutover (D-BOOT).

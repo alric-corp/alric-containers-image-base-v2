@@ -1,7 +1,9 @@
-"""V2 catalog.units must reproduce the V1 release-unit contract exactly.
+"""V2 catalog.units must reproduce the V1 release-unit contract, plus the two Python -dev members.
 
 Oracle fixtures recorded from ``release_units()`` @ 87e59b4 (see
-``tests/fixtures/v1/release-units/PROVENANCE.json``). The V2 domain
+``tests/fixtures/v1/release-units/PROVENANCE.json``). Since #122 the fixtures also carry
+python3-13-dev and python3-14-dev, which are not V1 data: they come from the owner's decision of
+2026-11-10 (point 3), and ``v2_divergence`` in PROVENANCE.json says what is still V1. The V2 domain
 (``distroless_factory.catalog.units``) is delivered in parallel by CO-01. These
 tests skip ONLY while that module is genuinely absent (not yet integrated); a
 module that exists but fails to import is a defect and propagates as an error,
@@ -66,7 +68,7 @@ class CanonicalMembershipContract(unittest.TestCase):
             self.assertEqual(got_unit.dev, expected['dev'])
             self.assertEqual(list(got_unit.members), expected['members'])
 
-    def test_catalog_artifacts_match_the_sixteen_in_unit_order(self):
+    def test_catalog_artifacts_match_the_eighteen_in_unit_order(self):
         self.assertEqual(list(units.catalog_artifacts()), self.catalog['catalog'])
 
     def test_check_coverage_accepts_the_exact_catalog(self):
@@ -81,7 +83,7 @@ class CanonicalMembershipContract(unittest.TestCase):
 
 @unittest.skipUnless(_HAVE_UNITS, _REASON)
 class AcceptedSelectionEquivalence(unittest.TestCase):
-    """Every one of the 511 complete-unit selections yields the V1 members."""
+    """Every one of the 511 complete-unit selections yields the recorded members (V1 plus the #122 -dev)."""
 
     def test_all_511_accepted_selections_match_the_v1_oracle(self):
         cases = _load('accepted.json')['cases']

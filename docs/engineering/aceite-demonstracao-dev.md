@@ -31,7 +31,7 @@ O owner concluiu a destruição da V1 em DEV e HOM em 2026-10-23: repositórios 
 **Método.** Cada cenário roda duas vezes, com os fakes da aplicação (o oráculo já aceito da CL-05B e do G2) e com os adapters S3, e exige:
 - as mesmas chamadas de porta, com os mesmos argumentos e na mesma ordem;
 - o mesmo relatório; quando há erro de porta, o texto do erro só precisa existir, porque a redação do adapter difere da do fake;
-- os mesmos registros lidos pelas portas: os 16 estados DEV, os recibos, as evidências e o stable;
+- os mesmos registros lidos pelas portas: os 18 estados DEV, os recibos, as evidências e o stable;
 - na reconciliação, as mesmas classes, vereditos, `repaired` e `unconfirmed`.
 
 Os efeitos de armazenamento são observados só por operações públicas do modelo: as chamadas da ponte, registradas em ordem junto com as demais chamadas de porta, e a listagem pública de versões por chave. Nenhum teste lê `FakeBucket.versions` nem ordena pelo texto do `versionId`.
@@ -41,7 +41,7 @@ Os efeitos de armazenamento são observados só por operações públicas do mod
 - Relatório: `CONCLUDED`, sem causa, as três unidades `PROMOTED`, `aggregate_ready` verdadeiro.
 - Por unidade, na ordem do CL-05A §4: o hold `WRITE_IN_PROGRESS` de cada membro, antes da primeira escrita no registry; `write_stable` de cada membro; o read-back de cada membro antes do recibo; o recibo (`create`), o evento (`record`) e só então os estados finais. Uma unidade termina antes de a próxima começar.
 - Cada chave `v2/DEV/state/<artefato>.json` tem três versões: `r99`, o hold e o estado final.
-- Contagens da execução (seção 6): 8 escritas de estado, 3 `create` e 3 `record` no adapter; os mesmos números de `put` e `put_if_absent` no transporte; 8, 3 e 3 versões aceitas.
+- Contagens da execução (seção 6): 12 escritas de estado, 3 `create` e 3 `record` no adapter; os mesmos números de `put` e `put_if_absent` no transporte; 12, 3 e 3 versões aceitas.
 - `INSPECT`: `COMPLETE` com veredito `CONSISTENT` nas três, sem escrita; `REPAIR`: nenhuma escrita.
 - Os fakes de estados, recibos e eventos do mundo S3 ficam intocados: todo efeito dessas portas está no bucket.
 
@@ -56,15 +56,15 @@ Os efeitos de armazenamento são observados só por operações públicas do mod
 | D-03 | `SCAN` reprovado | local | `CONCLUDED` | `REFUSED` em `GATES`, motivo `SCAN python3-13: …` | `PROMOTED` | idem | idem | LC-29, A2-11 | `test_lc_29_…`, `test_a2_11_…` | idem |
 | D-04 | gate global reprovado | local, da release | `CONCLUDED` | `REFUSED` (as três), `Global gates failed (A2-13).` | `REFUSED` | nenhuma escrita no bucket nem no registry | — | A2-13 | `test_a2_13_…` | `test_a2_13_global_gate_failure_refuses_every_unit_without_a_write` |
 | D-05 | `write_stable` sem efeito: retorna, e o stable fica em `r99` | local | `CONCLUDED` | `FAILED(READ_BACK)` com recibo `FAILED`; hold conservador `INCOMPLETE_OPERATION`; sem evento (G2 §4.1) | `PROMOTED` | estados: hold e hold conservador | `FAILED`, `ABSENT`; `REPAIR` sem escrita | LC-12, A2-07, LC-48 | `test_lc_12_…`, `test_a2_17_…`; CO-03 em `python3-14` | `test_lc_12_python_stable_write_without_effect_fails_locally_and_the_attempt_continues` |
-| D-06 | `read_stable` indeterminado nas 3 tentativas | porta | `ENDED(PORT_ERROR)` | `UNRESOLVED(READ_BACK)`, sem recibo, `stable:python3-13` desconhecido, hold `WRITE_IN_PROGRESS` | `NOT_STARTED`, nada escrito | 3 releituras, nenhuma reescrita | `INCOMPLETE`, `ABSENT`; `REPAIR` sem escrita | LC-32, LC-35, A2-07 | `test_lc_32_…`, `test_lc_35_…`; CO-03 em `python3-14`, sem conferir a tentativa | `test_lc_32_lc_35_indeterminate_python_read_back_ends_the_attempt` |
+| D-06 | `read_stable` indeterminado nas 3 tentativas | porta | `ENDED(PORT_ERROR)` | `UNRESOLVED(READ_BACK)`, sem recibo, `stable:python3-13` e `stable:python3-13-dev` desconhecidos, hold `WRITE_IN_PROGRESS` nos dois membros | `NOT_STARTED`, nada escrito | 3 releituras, nenhuma reescrita | `INCOMPLETE`, `ABSENT`; `REPAIR` sem escrita | LC-32, LC-35, A2-07 | `test_lc_32_…`, `test_lc_35_…`; CO-03 em `python3-14`, sem conferir a tentativa | `test_lc_32_lc_35_indeterminate_python_read_back_ends_the_attempt` |
 | D-07 | `create` perde a resposta **antes** do efeito | porta | `ENDED(PORT_ERROR)` | `PROMOTED` em `EVIDENCE`: releitura vazia, segundo `create` do mesmo objeto; holds `WRITE_IN_PROGRESS` mantidos; sem evento | `NOT_STARTED` | 1 versão de recibo | `INSPECT`: `PROMOTED_INCOMPLETE`, `ABSENT`; 1º `REPAIR`: só o evento (G2.2A), holds byte a byte iguais; 2º: estados finais (G2.2B), `COMPLETE`; 3º: nada | A2-08, A2-09 | `test_a2_08_…`, `test_a2_09_…` (fakes) | `test_a2_08_a2_09_lost_create_response_is_reread_and_created_at_most_once_more` |
 | D-08 | `create` perde a resposta **depois** do efeito | porta | `ENDED(PORT_ERROR)` | `PROMOTED` em `EVIDENCE`: a releitura acha o recibo idêntico; nenhum segundo `create` | `NOT_STARTED` | 1 versão de recibo | como D-07 | A2-08 | `test_a2_08_…` | idem |
 | D-09 | `record` perde a resposta antes do efeito | porta | `ENDED(PORT_ERROR)` | `UNRESOLVED(EVIDENCE)`, recibo `PROMOTED`, `event` desconhecido; re-hold do par `INCOMPLETE_OPERATION` (LC-34); `record` nunca repetido | `NOT_STARTED` | sem versão de evento | como D-07 | LC-34 | `test_lc_34_…`; CO-03 no Go | `test_lc_34_lost_event_response_holds_python_again_and_record_is_never_repeated` |
 | D-10 | `record` perde a resposta depois do efeito | porta | `ENDED(PORT_ERROR)` | como D-09 | `NOT_STARTED` | 1 versão de evento | `INSPECT`: `PROMOTED_INCOMPLETE`, `CONSISTENT`; 1º `REPAIR`: estados finais, `COMPLETE`; 2º: nada | LC-34 | idem | idem |
 | D-11 | 403 no `PutObject` do hold de `python3-13` | porta | `ENDED(PORT_ERROR)` | `UNRESOLVED(HOLDS)`, `hold:python3-13` desconhecido, `write_accepted=False` no motivo | `NOT_STARTED` | só a versão `r99`; nenhum `write_stable` | `NOT_STARTED` nos dois modos, sem escrita | A2-05 | `test_a2_05_…` (Indeterminate) | `test_a2_05_denied_hold_write_never_reaches_the_registry` |
 | D-12 | 403 no hold de `go1-26-dev` (primeira unidade) | porta | `ENDED(PORT_ERROR)` | `NOT_STARTED`; o Go fica `UNRESOLVED(HOLDS)` com `hold:go1-26` confirmado | `NOT_STARTED` | nenhuma escrita no registry em toda a release | Go `INCOMPLETE`, sem escrita | A2-05 | idem | idem |
-| D-13 | `PutObject` do estado final aceito; o `GetObject` de confirmação responde 403 | porta | `ENDED(PORT_ERROR)` | `UNRESOLVED(EVIDENCE)`, recibo e evento gravados, `state:python3-13` desconhecido, `write_accepted=True` no motivo; hold conservador gravado depois do final aceito | `NOT_STARTED` | estados: hold, final, hold conservador | `INSPECT`: `PROMOTED_INCOMPLETE`, `CONSISTENT`; 1º `REPAIR`: um `PUT`, `COMPLETE`; 2º: nada | LC-34 | `test_lc_34_…` (403 antes do efeito, fakes) | `test_lc_34_denied_confirmation_of_an_accepted_state_write_is_indeterminate` |
-| D-14 | duas operações: A perde o evento do Go; B, um rerun com `op_id` novo, encontra o Go em `UNIT_HELD`, promove o Python e tem o estado final negado | porta, nas duas execuções | `ENDED` nas duas | — (release `(GO, PY)`) | — | A: recibo do Go, holds conservadores; B: recibo e evento do Python, hold conservador | um `REPAIR` sem `op_id` grava só o evento de A e o estado de B; o Go fica `PROMOTED_INCOMPLETE` com `repaired=('event',)`; o seguinte finaliza o Go; o terceiro não escreve | G2 §5.2, critério 4; rerun do CL-05A §5.2 | `test_a_unit_whose_event_this_call_writes_keeps_its_holds`, `test_units_of_one_call_take_their_own_paths_without_a_batch_barrier` (fakes) | `test_g2_2a_and_g2_2b_repair_two_operations_in_one_invocation_without_finalizing_the_event_unit` |
+| D-13 | `PutObject` do estado final aceito; o `GetObject` de confirmação responde 403 | porta | `ENDED(PORT_ERROR)` | `UNRESOLVED(EVIDENCE)`, recibo e evento gravados, `state:python3-13` desconhecido, `write_accepted=True` no motivo; hold conservador gravado depois do final aceito | `NOT_STARTED` | estados: hold, final, hold conservador (`python3-13-dev`: hold e hold conservador) | `INSPECT`: `PROMOTED_INCOMPLETE`, `CONSISTENT`; 1º `REPAIR`: um `PUT` por membro, `COMPLETE`; 2º: nada | LC-34 | `test_lc_34_…` (403 antes do efeito, fakes) | `test_lc_34_denied_confirmation_of_an_accepted_state_write_is_indeterminate` |
+| D-14 | duas operações: A perde o evento do Go; B, um rerun com `op_id` novo, encontra o Go em `UNIT_HELD`, promove o Python e tem o estado final negado | porta, nas duas execuções | `ENDED` nas duas | — (release `(GO, PY)`) | — | A: recibo do Go, holds conservadores; B: recibo e evento do Python, hold conservador | um `REPAIR` sem `op_id` grava só o evento de A e os estados de B; o Go fica `PROMOTED_INCOMPLETE` com `repaired=('event',)`; o seguinte finaliza o Go; o terceiro não escreve | G2 §5.2, critério 4; rerun do CL-05A §5.2 | `test_a_unit_whose_event_this_call_writes_keeps_its_holds`, `test_units_of_one_call_take_their_own_paths_without_a_batch_barrier` (fakes) | `test_g2_2a_and_g2_2b_repair_two_operations_in_one_invocation_without_finalizing_the_event_unit` |
 
 ## 5. Falha local e erro de porta
 
@@ -78,15 +78,15 @@ Contadas só na chamada de `execute_promotion` e só para a unidade indicada. "A
 
 | # | Unidade | Adapter (write, create, record) | Transporte (put, put_if_absent recibo, put_if_absent evento) | Aceitos (estado, recibo, evento) |
 | --- | --- | --- | --- | --- |
-| D-01 | as três | 8, 3, 3 | 8, 3, 3 | 8, 3, 3 |
+| D-01 | as três | 12, 3, 3 | 12, 3, 3 | 12, 3, 3 |
 | D-02, D-03 | `python3-13` | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 |
-| D-05 | `python3-13` | 2, 1, 0 | 2, 1, 0 | 2, 1, 0 |
-| D-06 | `python3-13` | 1, 0, 0 | 1, 0, 0 | 1, 0, 0 |
-| D-07 | `python3-13` | 1, **2**, 0 | 1, **2**, 0 | 1, **1**, 0 |
-| D-08 | `python3-13` | 1, 1, 0 | 1, 1, 0 | 1, 1, 0 |
-| D-09 | `python3-13` | 2, 1, **1** | 2, 1, 1 | 2, 1, **0** |
-| D-10 | `python3-13` | 2, 1, 1 | 2, 1, 1 | 2, 1, 1 |
-| D-13 | `python3-13` | 3, 1, 1 | 3, 1, 1 | 3, 1, 1 |
+| D-05 | `python3-13` | 4, 1, 0 | 4, 1, 0 | 4, 1, 0 |
+| D-06 | `python3-13` | 2, 0, 0 | 2, 0, 0 | 2, 0, 0 |
+| D-07 | `python3-13` | 2, **2**, 0 | 2, **2**, 0 | 2, **1**, 0 |
+| D-08 | `python3-13` | 2, 1, 0 | 2, 1, 0 | 2, 1, 0 |
+| D-09 | `python3-13` | 4, 1, **1** | 4, 1, 1 | 4, 1, **0** |
+| D-10 | `python3-13` | 4, 1, 1 | 4, 1, 1 | 4, 1, 1 |
+| D-13 | `python3-13` | 5, 1, 1 | 5, 1, 1 | 5, 1, 1 |
 
 - **Três níveis de tentativa (G2 §8.1, item 6):** uma requisição por chamada do transporte; no máximo uma escrita condicional por `create`; no máximo duas chamadas a `create` pelo caso de uso, a segunda só depois de ausência confirmada (A2-09). Em D-07, a chave do recibo recebe 6 enumerações, 2 `put_if_absent` e 1 leitura por `versionId`; em D-08, 4, 1 e 1. O `TerminalReceipts.read` do Python ocorre 3 vezes em DEV (admissão do `op_id`, antes do `create`, releitura) e 1 em HOM (admissão).
 - **`record` não herda o A2-09:** em D-09 e D-10, uma chamada e um `put_if_absent`, com ou sem efeito.

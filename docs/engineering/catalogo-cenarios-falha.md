@@ -93,7 +93,7 @@ obrigatórios e correspondência entre este documento e o JSON.
 | ID | Cenário (V1) | Invariante | Resultado esperado | P/C/A/D | Etapa-alvo V2 |
 | --- | --- | --- | --- | --- | --- |
 | `A2-01` | Identidade composta e não-colisão entre operações | INV7/D-IDENTITY | **retry interno da mesma tentativa** (mesmo run+attempt) → **mesmo `op_id`**, só reescreve conteúdo idêntico; **rerun nativo do GitHub (attempt +1)**, **nova promoção** e **recovery** → **`op_id` novo** (o attempt faz parte do `op_id = op-<action>-r<run>-a<attempt>`), chaves distintas; nenhuma sobrescreve registro anterior | C | V2-02/V2-03 (v2 receipts, lease/cutover; several remain OPEN) |
-| `A2-02` | Membership exato das 9 units | INV1/ADR-0010 | cobertura exata e disjunta 7 pares + 2 singletons | C | V2-02/V2-03 (v2 receipts, lease/cutover; several remain OPEN) |
+| `A2-02` | Membership exato das 9 units | INV1/ADR-0010 | cobertura exata e disjunta 9 pares (na V1, 7 pares + 2 singletons) | C | V2-02/V2-03 (v2 receipts, lease/cutover; several remain OPEN) |
 | `A2-03` | Equivalência de manifestos v1 | INV4 | manifesto v1 lido/recovery OK sem sidecar | C | V2-02/V2-03 (v2 receipts, lease/cutover; several remain OPEN) |
 | `A2-04` | Sidecar v2 ausente/incompleto/inválido/corrompido | INV4 | bloqueia cada variante; nunca degrada v1 | C | V2-02/V2-03 (v2 receipts, lease/cutover; several remain OPEN) |
 | `A2-05` | Falha ao persistir o 2º hold de um par | A.1/§4 | holds mantidos; unit não autorizada; sem recibo | C | V2-02/V2-03 (v2 receipts, lease/cutover; several remain OPEN) |

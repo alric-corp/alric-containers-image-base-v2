@@ -25,14 +25,14 @@ Objetivo: a primeira fundação AWS da V2 em DEV, criada do zero, com recursos S
 - A V2 constrói o próprio ambiente do zero e é dona de tudo o que usa. Nenhum dado, imagem, registro, role, trust ou estado da V1 é lido, migrado, importado ou adotado.
 - Roles e trusts da V1, o bucket de estado do Terraform da V1 (`712107929769-alric-containers-image-base-tfstate`, us-east-2) e o bucket de analytics (`distroless-sbom-analytics`) são presumidos destruídos e são conferidos por leitura no KI-09 (§9.2) antes de qualquer apply.
 - Este lote cobre só DEV: conta `712107929769`, região `us-east-1`. HOM (`248908662184`, `sa-east-1`) fica para a M3-13.
-- Recomendação para a D5, ainda pendente de confirmação do owner: aceitar somente `alric-corp/alric-containers-image-base-v2`, `repository_id` 1424800881, `owner_id` 178685987. A seleção `go1-26` + `python3-14` e soak 0 também aguarda confirmação; não é inferida dos trechos colados ausentes. O catálogo de 16 artefatos não define essa seleção. Nenhum identificador da V1 aparece na IaC (§7.3).
+- Recomendação para a D5, ainda pendente de confirmação do owner: aceitar somente `alric-corp/alric-containers-image-base-v2`, `repository_id` 1424800881, `owner_id` 178685987. A seleção `go1-26` + `python3-14` e soak 0 também aguarda confirmação; não é inferida dos trechos colados ausentes. O catálogo de 18 artefatos não define essa seleção. Nenhum identificador da V1 aparece na IaC (§7.3).
 
 ### 1.2 O que este contrato cria
 
 | Root | Recursos | Recursos gerenciados no plano |
 | --- | --- | --- |
 | `infra/bootstrap` | bucket de estado do Terraform e os seus controles | 6 |
-| `infra/dev` | bucket de registros; dois buckets de conformidade; 16 repositórios `image-base-<artefato>` e o repositório `distroless-v2-conformance`, cada um com a sua lifecycle policy; nenhuma role IAM: a role única de pipeline (a operator da E-9) não é recurso gerido | 53 |
+| `infra/dev` | bucket de registros; dois buckets de conformidade; 18 repositórios `image-base-<artefato>` e o repositório `distroless-v2-conformance`, cada um com a sua lifecycle policy; nenhuma role IAM: a role única de pipeline (a operator da E-9) não é recurso gerido | 57 |
 
 Cada root lê também `data.aws_caller_identity.current`, que só serve de guarda de conta (§6.5).
 
@@ -87,7 +87,7 @@ Cada root lê também `data.aws_caller_identity.current`, que só serve de guard
 
 - Conta `712107929769`, região `us-east-1`, partição `aws`. Nenhum recurso tem o argumento `region` por recurso: vale a região do provider.
 - Os nomes físicos são exatamente os da D-A4. Os ARNs usados em políticas são montados a partir desses nomes, como texto literal, para serem conhecidos no plano (com provider simulado, ARNs computados são desconhecidos no plano, [F21] VERIFICADO): `arn:aws:s3:::<bucket>`, `arn:aws:ecr:us-east-1:712107929769:repository/<nome>`, `arn:aws:iam::712107929769:role/<nome>`.
-- Os 16 artefatos vêm só de `infra/catalog/artifacts.json` (§6.6), lido com `jsondecode(file(...))`.
+- Os 18 artefatos vêm só de `infra/catalog/artifacts.json` (§6.6), lido com `jsondecode(file(...))`.
 - Tags pelo argumento `tags` de cada recurso, nunca por `default_tags` do provider: os testes conferem o valor configurado, e `tags_all` é desconhecido no plano simulado ([F21], VERIFICADO). Base `T`: `ManagedBy = "Terraform"`, `Repository = "alric-corp/alric-containers-image-base-v2"`, `Root = "infra/bootstrap"` ou `"infra/dev"`, `Environment = "DEV"`. Cada recurso acrescenta `Purpose`; os `image-base-*` acrescentam também `Artifact = "<artefato>"`.
 - `lifecycle { prevent_destroy = true }` em todo bucket e em todo repositório ECR. `force_destroy = false` nos buckets e `force_delete = false` nos repositórios.
 - Nenhum `bucket_namespace` é configurado: vale o padrão `global` da D-A4 ([F22], VERIFICADO no esquema do provider 6.70.0). Nenhum `expected_bucket_owner` nos recursos S3: o argumento está depreciado no 6.70.0 ([F22], VERIFICADO).
@@ -143,7 +143,7 @@ Repositórios (chamadas de `modules/ecr-repository`):
 
 | Chamada | Nome físico | Recursos | Lifecycle policy | Tags extras |
 | --- | --- | --- | --- | --- |
-| `module.image_base_repository["<artefato>"]`, `for_each = toset(local.artifacts)`, 16 instâncias | `image-base-<artefato>` | `aws_ecr_repository.this`, `aws_ecr_lifecycle_policy.this` | `infra/dev/policies/ecr-lifecycle-image-base.json` (§10) | `Purpose = "image-base"`, `Artifact = "<artefato>"` |
+| `module.image_base_repository["<artefato>"]`, `for_each = toset(local.artifacts)`, 18 instâncias | `image-base-<artefato>` | `aws_ecr_repository.this`, `aws_ecr_lifecycle_policy.this` | `infra/dev/policies/ecr-lifecycle-image-base.json` (§10) | `Purpose = "image-base"`, `Artifact = "<artefato>"` |
 | `module.conformance_repository` | `distroless-v2-conformance` | idem | `infra/dev/policies/ecr-lifecycle-conformance.json` (§10) | `Purpose = "conformance"` |
 
 Configuração de todo repositório, fixa no módulo: `image_tag_mutability = "IMMUTABLE_WITH_EXCLUSION"`, exatamente um `image_tag_mutability_exclusion_filter { filter = "stable", filter_type = "WILDCARD" }`, `encryption_configuration { encryption_type = "AES256" }`, `image_scanning_configuration { scan_on_push = true }`, `force_delete = false`, `prevent_destroy`. A lifecycle policy usa `repository = aws_ecr_repository.this.name`. Nenhuma `aws_ecr_repository_policy`.
@@ -154,7 +154,7 @@ Role IAM: **nenhuma**. Desde a emenda de 2026-11-04 o Terraform deixa de criar r
 
 O root também tem `data.aws_caller_identity.current`, com a mesma `postcondition` do §3.2.
 
-Total do plano: 6 + 7 + 6 recursos de buckets, 32 dos `image-base-*` e 2 do repositório de conformidade, ou seja, **53** recursos gerenciados (57 antes da emenda, menos os 4 da role de conformidade). Derivação: 19 + 32 + 2 = 53, igual ao número de linhas da lista abaixo; a fatia de implementação a confirma pelo plano. Endereços exatos, o conteúdo de `infra/dev/tests/expected/plan-addresses.txt` (§6.9):
+Total do plano: 6 + 7 + 6 recursos de buckets, 36 dos `image-base-*` e 2 do repositório de conformidade, ou seja, **57** recursos gerenciados (53 até a decisão do owner de 2026-11-10, que acrescentou os 4 de `python3-13-dev` e `python3-14-dev`; antes, 57 até a emenda, que tirou os 4 da role de conformidade). Derivação: 19 + 36 + 2 = 57, igual ao número de linhas da lista abaixo; a fatia de implementação a confirma pelo plano. Endereços exatos, o conteúdo de `infra/dev/tests/expected/plan-addresses.txt` (§6.9):
 
 ```text
 module.conformance_bucket.aws_s3_bucket.this
@@ -202,8 +202,12 @@ module.image_base_repository["nodejs24-dev"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["nodejs24-dev"].aws_ecr_repository.this
 module.image_base_repository["python3-13"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["python3-13"].aws_ecr_repository.this
+module.image_base_repository["python3-13-dev"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["python3-13-dev"].aws_ecr_repository.this
 module.image_base_repository["python3-14"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["python3-14"].aws_ecr_repository.this
+module.image_base_repository["python3-14-dev"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["python3-14-dev"].aws_ecr_repository.this
 module.records_bucket.aws_s3_bucket.this
 module.records_bucket.aws_s3_bucket_ownership_controls.this
 module.records_bucket.aws_s3_bucket_policy.this
@@ -398,7 +402,7 @@ Fixture do bucket nunca versionado: `infra/dev/tests/expected/conformance-unvers
 - A AWS documenta só o valor `*` para `If-None-Match` ([F2], VERIFICADO); o que o S3 faz com outro valor não está documentado (NÃO VERIFICADO). Por isso o segundo Deny recusa um valor presente diferente de `*`; `StringNotEquals` compara sem curinga.
 - **Escolha [D-A5]: `Null` sem `s3:ObjectCreationOperation`.** Mais estrita que o exemplo 2 da AWS: também recusa o início de multipart e a cópia nesses prefixos. O transporte da V2 só usa `PutObject` simples (CL-11), e os registros têm menos de 1 KB. A forma com `Bool s3:ObjectCreationOperation = "true"` (a do bucket de analytics da V1) só seria necessária para permitir multipart, o que este contrato não quer.
 - Efeito esperado nos prefixos protegidos, a confirmar no KI-08: `PutObject` sem cabeçalho, 403 por Deny explícito; com `*`, a política deixa passar e o S3 decide (200 ou 412); com outro valor, 403; `CreateMultipartUpload` e `CopyObject`, 403. É PROVÁVEL pelas fontes acima e precisa de observação hospedada.
-- `*` num ARN de recurso casa qualquer sequência, inclusive `/` ([F3], VERIFICADO): `v2/*/receipts/*` cobre `v2/DEV/receipts/go1-26/op-promote-r200-a1.json`. Nenhuma chave de estado (`v2/<ENV>/state/<artefato>.json`) contém `/receipts/`, `/evidence/`, `/releases/` ou `/approvals/`; o teste Python prova isso para os 16 artefatos, as 9 unidades e os dois ambientes (§7.3).
+- `*` num ARN de recurso casa qualquer sequência, inclusive `/` ([F3], VERIFICADO): `v2/*/receipts/*` cobre `v2/DEV/receipts/go1-26/op-promote-r200-a1.json`. Nenhuma chave de estado (`v2/<ENV>/state/<artefato>.json`) contém `/receipts/`, `/evidence/`, `/releases/` ou `/approvals/`; o teste Python prova isso para os 18 artefatos, as 9 unidades e os dois ambientes (§7.3).
 
 ### 4.6 Trust da role única (requisitos) [D-A7]
 
@@ -540,7 +544,7 @@ A matriz tem **uma coluna de role**, porque há uma role só. O que separa produ
 | conformidade: `runs/*/v2/*/receipts/*`, `runs/*/v2/*/evidence/*` | teste S3 TS-2: `GetObject`, `GetObjectVersion`, `PutObject`, `DeleteObject`, `DeleteObjectVersion` | `PutObject` só com `If-None-Match: *` |
 | conformidade: o resto de `runs/` | teste S3 TS-2: as mesmas cinco ações, `PutObject` sem condição | TLS |
 | conformidade: fora de `runs/` | — (PR-6) | TLS |
-| 16 `image-base-*` | produção P-4: `BatchGetImage`, `DescribeImages`, `DescribeRepositories`, `PutImage`; envio de camadas (`BatchCheckLayerAvailability`, `InitiateLayerUpload`, `UploadLayerPart`, `CompleteLayerUpload`); leitura de camadas (`GetDownloadUrlForLayer`) | — |
+| 18 `image-base-*` | produção P-4: `BatchGetImage`, `DescribeImages`, `DescribeRepositories`, `PutImage`; envio de camadas (`BatchCheckLayerAvailability`, `InitiateLayerUpload`, `UploadLayerPart`, `CompleteLayerUpload`); leitura de camadas (`GetDownloadUrlForLayer`) | — |
 | `distroless-v2-conformance` | teste ECR TE-1: as nove ações do §4.8 | — |
 | `distroless-v2-conformance-absent` (não criado) | teste ECR TE-2: `BatchGetImage`, `DescribeImages`, `DescribeRepositories` | — |
 | repositórios do prefixo de teste `distroless-v2-ki11-test-*` (KI-11 fase 1) | teste ECR TE-3: as onze ações IAM válidas do §4.8; a operação API `ListImageReferrers` é autorizada por `BatchGetImage`, conforme P-13 decidido | — |
@@ -620,7 +624,7 @@ O read-back é feito **pelo owner**, com a identidade dele, não pela role (a ro
 | 7 | decidir cada achado do inventário e as pendências do §12 que bloqueiam o apply | owner | perfil nomeado do owner, se decidir remover algo | — | só as remoções que o owner decidir, fora da IaC da V2 |
 | 8 | apply do `infra/bootstrap` e migração do estado (§8.3, §8.4) | owner | perfil nomeado do owner (E-1) | AUT-2 | cria o bucket de estado; grava o estado |
 | 9 | plano do `infra/dev`, verificador e revisão do plano (§8.5) | owner e Codex nesta rodada | owner: perfil nomeado (o plano só lê, além do lock do estado); Codex: nenhuma, revisa o JSON independente do autor Terraform | AUT-3 | só o objeto `.tflock` do estado |
-| 10 | apply do `infra/dev` (§8.5) | owner | perfil nomeado do owner | AUT-3 | cria os 53 recursos |
+| 10 | apply do `infra/dev` (§8.5) | owner | perfil nomeado do owner | AUT-3 | cria os 57 recursos |
 | 11 | read-back (§9.3) | **owner**, com a identidade dele; Codex confere independentemente o relatório | identidade do owner (a role única não tem ações de IAM); conferência do relatório sem credencial | AUT-4 | nenhuma |
 | 12 | (sem objeto) a prova da trust T-1 a T-4 pela identidade base do Kiro e a role de conformidade foi retirada; T-3 (`AssumeRole` local recusado) segue no §5.5 | — | — | — | — |
 | 13 | conformidades hospedadas (KI-08, KI-10, KI-11 fase 1) como **jobs do GitHub Actions por `workflow_dispatch`, um workflow por conformidade**, que assumem a role única por OIDC; cada workflow vem da tarefa dele (§11, §12) | job do workflow, depois da emenda aceita e da janela da tarefa (CL-11 §11.2) | a role única, por web identity | janela da tarefa | só nos recursos de teste das classes do §4.8 |
@@ -855,7 +859,7 @@ As saídas `settings` existem para os testes: as asserções de um `run` só alc
 
 ### 6.6 Catálogo e paridade
 
-`infra/catalog/artifacts.json`, texto exato (16 nomes, na ordem de `catalog_artifacts()`, formatado com `json.dumps(lista, indent=2) + "\n"`):
+`infra/catalog/artifacts.json`, texto exato (18 nomes, na ordem de `catalog_artifacts()`, formatado com `json.dumps(lista, indent=2) + "\n"`):
 
 ```json
 [
@@ -874,11 +878,13 @@ As saídas `settings` existem para os testes: as asserções de um `run` só alc
   "nodejs24",
   "nodejs24-dev",
   "python3-13",
-  "python3-14"
+  "python3-13-dev",
+  "python3-14",
+  "python3-14-dev"
 ]
 ```
 
-É a única fonte dos 16 nomes na IaC (D-A8). O teste Python compara a lista, na ordem, com `distroless_factory.catalog.units.catalog_artifacts()` ([F49], VERIFICADO em `bd0a24d`); acrescentar uma unidade ao catálogo sem atualizar o arquivo quebra a suíte.
+É a única fonte dos 18 nomes na IaC (D-A8). O teste Python compara a lista, na ordem, com `distroless_factory.catalog.units.catalog_artifacts()` ([F49], VERIFICADO em `bd0a24d`); acrescentar uma unidade ao catálogo sem atualizar o arquivo quebra a suíte.
 
 ### 6.7 Lock file
 
@@ -929,7 +935,7 @@ Uso: `python3 -I -B infra/tools/verify_plan.py --root {bootstrap,dev} --plan-jso
 | `applyable_matches_changes` | `applyable` é `true` quando há pelo menos uma ação de recurso **ou** de saída da raiz diferente de `no-op`, e `false` quando todas são `no-op` ([F59]) |
 | `policy <endereço>` | o `policy` planejado de cada política de bucket e lifecycle do ECR é igual ao fixture ou ao arquivo do §10; políticas de bucket comparadas na forma canônica do §4.1, lifecycles como JSON |
 
-- `plan-addresses.txt`: um endereço por linha, em ordem de bytes (`LC_ALL=C sort`), 6 linhas no `bootstrap` e 53 no `dev`, exatamente os endereços do §3.2 e do §3.3 (os do `dev` com `module.image_base_repository["<artefato>"]` para cada um dos 16).
+- `plan-addresses.txt`: um endereço por linha, em ordem de bytes (`LC_ALL=C sort`), 6 linhas no `bootstrap` e 57 no `dev`, exatamente os endereços do §3.2 e do §3.3 (os do `dev` com `module.image_base_repository["<artefato>"]` para cada um dos 18).
 - O verificador não atesta trust, permissões, existência ou ausência de drift da role única: isso é do read-back do owner (§4.10). Qualquer recurso `aws_iam_*`, `module.conformance_role` ou `module.operator_role` é endereço fora da lista e reprova. O check `trust <endereço>` da versão anterior foi retirado.
 - Aceita o plano novo (tudo `create`), o retomado depois de uma falha parcial (`create` para o que falta, `no-op` para o que já existe) e o estável (tudo `no-op`); recusa qualquer `update`, `delete`, substituição, importação ou endereço fora da lista.
 - Aceita também o primeiro plano do `dev` depois da reconciliação de 2026-11-09: 53 `no-op`, a saída `roles` que o estado ainda guarda com `delete`, `buckets` e `repositories` com `no-op`, e `applyable: true`. É o único efeito esperado da remoção (nenhum recurso muda), e aplicá-lo só reescreve as saídas no estado; a decisão é do owner. Uma saída do contrato com `update` reprova mesmo num plano retomado: falha fechada, e o owner investiga.
@@ -973,12 +979,12 @@ Regras de todo `*.tftest.hcl`:
 | TF-S1 | `dev/tests/s3.tftest.hcl`, `buckets_match_the_contract` | os três nomes da D-A4; controles no bucket certo; proteções, ownership, bloqueios e criptografia como no TF-B1; versionamento `Enabled`, `Enabled` e ausente (nulo) no nunca versionado; cada política igual ao fixture; nenhuma regra de lifecycle no bucket de registros; regras A e B exatas no de conformidade e A' no nunca versionado (ids, `status`, filtro único, `days`, `noncurrent_days`, `expired_object_delete_marker`, `days_after_initiation`, nenhuma transição); tags com `Repository` da V2 |
 | TF-S2 | idem, `bucket_module_refuses_a_policy_without_tls_first` | `module { source = "../modules/s3-bucket" }` com uma política sem `DenyInsecureTransport` primeiro; `expect_failures = [var.policy]` |
 | TF-S3 | idem, `bucket_module_refuses_other_versioning_states` | `versioning = "Suspended"`; `expect_failures = [var.versioning]` |
-| TF-E1 | `dev/tests/ecr.tftest.hcl`, `repositories_match_the_contract` | 16 instâncias, chaves iguais a `artifacts.json`; nomes `image-base-<artefato>` e `distroless-v2-conformance`; nos 17: `IMMUTABLE_WITH_EXCLUSION`, exatamente `[{filter = "stable", filter_type = "WILDCARD"}]`, `["AES256"]`, `scan_on_push`, `force_delete = false`, lifecycle no próprio repositório; lifecycle dos `image-base-*` igual a `ecr-lifecycle-image-base.json` e a do de conformidade igual a `ecr-lifecycle-conformance.json`; nenhuma regra `untagged` ou `any` nos `image-base-*`; tags com `Artifact` |
+| TF-E1 | `dev/tests/ecr.tftest.hcl`, `repositories_match_the_contract` | 18 instâncias, chaves iguais a `artifacts.json`; nomes `image-base-<artefato>` e `distroless-v2-conformance`; nos 19: `IMMUTABLE_WITH_EXCLUSION`, exatamente `[{filter = "stable", filter_type = "WILDCARD"}]`, `["AES256"]`, `scan_on_push`, `force_delete = false`, lifecycle no próprio repositório; lifecycle dos `image-base-*` igual a `ecr-lifecycle-image-base.json` e a do de conformidade igual a `ecr-lifecycle-conformance.json`; nenhuma regra `untagged` ou `any` nos `image-base-*`; tags com `Artifact` |
 | TF-E2 | idem, `repository_module_refuses_an_invalid_name` | `name = "Image_Base"`; `expect_failures = [var.name]` |
 | TF-I1 a TF-I10 | (retirados) `dev/tests/iam.tftest.hcl` e os runs `roles_match_the_contract`, `refuses_*` | **Sem objeto** desde a emenda de 2026-11-04: não há recurso nem variável de IAM. A trust e as permissões da role única são conferidas pelo read-back do owner (§4.10), não por teste offline |
 | TF-G1 | `dev/tests/guards.tftest.hcl`, `accepts_the_dev_account` | a identidade simulada é a conta DEV |
 | TF-G2 | idem, `refuses_the_hom_account` | como o TF-B2, no `dev` |
-| TF-G3 | idem, `outputs_name_the_resources` | as saídas do §3.4: três buckets e 16 repositórios mais o de conformidade; nenhuma saída de role |
+| TF-G3 | idem, `outputs_name_the_resources` | as saídas do §3.4: três buckets e 18 repositórios mais o de conformidade; nenhuma saída de role |
 
 Total mínimo: 2 runs no `bootstrap` e 8 no `dev` (TF-S1 a TF-S3, TF-E1, TF-E2, TF-G1 a TF-G3; o número exato é o da contagem real do autor, que não pode remover nem enfraquecer estes). A CO-06 pode acrescentar runs.
 
@@ -991,8 +997,8 @@ Um módulo só, sob `tests/unit/catalog/` (o `__init__.py` já existe). Só bibl
 | PY-01 | `CatalogParityTests` | `infra/catalog/artifacts.json` é igual, na ordem, a `list(catalog_artifacts())` ([F49]) |
 | PY-02 | idem | o arquivo é exatamente `json.dumps(lista, indent=2) + "\n"` |
 | PY-03 | idem | todo `.json` de `infra/` está nesse formato canônico e não repete chave |
-| PY-04 | idem | os 17 nomes de repositório seguem o padrão do ECR e têm de 2 a 256 caracteres ([F47]) |
-| PY-05 | idem | `dev/tests/expected/plan-addresses.txt` tem 53 linhas em ordem, e as do ECR são exatamente as dos 16 artefatos |
+| PY-04 | idem | os 19 nomes de repositório seguem o padrão do ECR e têm de 2 a 256 caracteres ([F47]) |
+| PY-05 | idem | `dev/tests/expected/plan-addresses.txt` tem 57 linhas em ordem, e as do ECR são exatamente as dos 18 artefatos |
 | PY-06 | `OfflineTestHygieneTests` | todo `*.tftest.hcl` tem `mock_provider "aws"`, nenhum bloco `provider`, nenhum `command = apply`, e um `command = plan` por `run` |
 | PY-07 | idem | nenhum `.tf` ou `.tftest.hcl` contém `profile`, `access_key`, `secret_key`, `token`, `shared_credentials_files`, `shared_config_files`, `skip_credentials_validation`, `skip_requesting_account_id` nem bloco `assume_role` ou `assume_role_with_web_identity` |
 | PY-08 | idem | os dois `versions.tf` dos roots têm `required_version = ">= 1.11.0, < 2.0.0"`, `hashicorp/aws` e `version = "6.70.0"`; os dois locks têm `6.70.0` e os dois `h1:` do §6.7 |
@@ -1351,7 +1357,7 @@ run R-05-provider iam get-open-id-connect-provider --open-id-connect-provider-ar
 | R-01 lifecycle | | estado e registros: `rc=254` e `NoSuchLifecycleConfiguration`; conformidade: regras A e B do §3.3; nunca versionado: regra A'. O filtro de bucket inteiro vale como `{}` ou com `Prefix` vazio (a forma devolvida pelo S3 é NÃO VERIFICADA) |
 | R-01 objectlock | | `rc=254` e `ObjectLockConfigurationNotFoundError` |
 | R-01 tags | | exatamente as tags do §3.1 com o `Purpose` do bucket |
-| R-02 | 17 repositórios | os 17 na lista; em cada um: `registryId` `712107929769`, `imageTagMutability` `IMMUTABLE_WITH_EXCLUSION`, `imageTagMutabilityExclusionFilters` igual a `[{"filterType": "WILDCARD", "filter": "stable"}]`, `scanOnPush` `true`, `encryptionType` `AES256` sem `kmsKey`; a lifecycle igual, como JSON, ao arquivo do §10; `RepositoryPolicyNotFoundException`; tags exatas |
+| R-02 | 19 repositórios | os 19 na lista; em cada um: `registryId` `712107929769`, `imageTagMutability` `IMMUTABLE_WITH_EXCLUSION`, `imageTagMutabilityExclusionFilters` igual a `[{"filterType": "WILDCARD", "filter": "stable"}]`, `scanOnPush` `true`, `encryptionType` `AES256` sem `kmsKey`; a lifecycle igual, como JSON, ao arquivo do §10; `RepositoryPolicyNotFoundException`; tags exatas |
 | R-03 | role única (IAM fora da IaC), **read-back do owner** | as quatro leituras do §4.10 sobre `itau-github-repo-factory-distroless-v2`, pelo owner, conferidas **por requisito** (T-R1 a T-R6, RG-1 a RG-7, P-1 a P-4, TS, TE, PT, PR, DEC-14(a)) com aprovação, falha ou inconclusivo e o SHA-256 do §4.10; substitui R-03-conformance e R-03-operator, que deixam de existir. Provedor presente/audience correta no R-05; Terraform não garante esses fatos |
 | R-02-absent | nome reservado ausente | `RepositoryNotFoundException` 400; nenhum recurso criado com esse nome |
 | R-04 | objetos do estado | `bootstrap/terraform.tfstate` e `dev/terraform.tfstate` com uma versão corrente; nenhum `.tflock` corrente (sem lock preso). Não lê o conteúdo do estado |
@@ -1445,7 +1451,7 @@ Decisão de 2026-11-04: o inventário e o read-back usam a **identidade do owner
 
 ### 10.1 Mutabilidade e exclusão de `stable`
 
-- Os 17 repositórios usam `IMMUTABLE_WITH_EXCLUSION` com exatamente um filtro, `{ filter = "stable", filter_type = "WILDCARD" }`, a regra do ADR-0005 da V1 (`V1@87e59b4:docs/adr/0005-stable-lifecycle-realinhamento-rfc013.md:38-45`). Toda tag, menos `stable`, é imutável: um push que reusa uma tag existente responde `ImageTagAlreadyExistsException`; `stable` pode ser movida pelo `PutImage` do `write_stable` ([F34], VERIFICADO).
+- Os 19 repositórios usam `IMMUTABLE_WITH_EXCLUSION` com exatamente um filtro, `{ filter = "stable", filter_type = "WILDCARD" }`, a regra do ADR-0005 da V1 (`V1@87e59b4:docs/adr/0005-stable-lifecycle-realinhamento-rfc013.md:38-45`). Toda tag, menos `stable`, é imutável: um push que reusa uma tag existente responde `ImageTagAlreadyExistsException`; `stable` pode ser movida pelo `PutImage` do `write_stable` ([F34], VERIFICADO).
 - O valor `stable` não tem curinga, então só a tag `stable` exata fica mutável. O provider recusa mais de 2 curingas por filtro; o limite da API não é documentado ([F34]), e este contrato não usa curinga.
 - O repositório de conformidade tem a mesma regra, para que os testes hospedados do ECR (M3-09) vejam o comportamento de produção.
 
@@ -1653,7 +1659,7 @@ A CO-06 parte do SHA do integrador que publica esta CL-10, a CL-11 e os arquivos
 
 1. Só os arquivos do §13.1 (e os da CL-11 §13.2, na parte de transporte); nenhum outro muda.
 2. Gate offline verde, sem credencial e sem AWS (§7.1): `fmt -check`, `init -backend=false -lockfile=readonly`, `validate` e `test` nos dois roots, com os 2 e os 8 runs do §7.2, todos `pass`; suíte Python completa em 3.12 e 3.15, editável e instalada fora da raiz, 0 falhas e 0 skips; todos os testes do SHA de base continuam descobertos (636 em `885841d`, incluindo a evolução dos testes de fronteira de `30235dd`; a entrega informa contagem real).
-3. Endereços exatamente os do §3.2 e do §3.3 (6 e 53), iguais aos dois `plan-addresses.txt`; cada argumento do §3 com o valor do §3; saídas do §3.4.
+3. Endereços exatamente os do §3.2 e do §3.3 (6 e 57), iguais aos dois `plan-addresses.txt`; cada argumento do §3 com o valor do §3; saídas do §3.4.
 4. Cada documento do §4 e do §10 igual, em conteúdo, ao texto deste contrato, e cada fixture no formato `json.dumps(documento, indent=2) + "\n"`.
 5. Sem variável `trusted_principal_arns` nem arquivo `variables.tf` (§6.3); `versions.tf`, `providers.tf` e `backend.tf` exatamente como no §6.2; os dois locks iguais ao de referência (§6.7).
 6. Verificador com os checks e os códigos de saída do §6.9.

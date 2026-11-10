@@ -15,8 +15,11 @@
     "nodejs24",
     "nodejs24-dev",
     "python3-13",
-    "python3-14"
+    "python3-13-dev",
+    "python3-14",
+    "python3-14-dev"
   ],
+  "description": "The 9 canonical units and the catalog in unit order. V1 at 87e59b4 for every name and pairing, except python3-13-dev and python3-14-dev, which come from the owner decision of 2026-11-10, point 3 (OWNER_DECISION 6773150459 on #122): python3-13 and python3-14 have a -dev variant like the other runtimes (in V1 the two Python units have one member).",
   "units": [
     {
       "dev": "dotnet10-dev",
@@ -82,17 +85,19 @@
       "unit_id": "nodejs24"
     },
     {
-      "dev": null,
+      "dev": "python3-13-dev",
       "members": [
-        "python3-13"
+        "python3-13",
+        "python3-13-dev"
       ],
       "runtime": "python3-13",
       "unit_id": "python3-13"
     },
     {
-      "dev": null,
+      "dev": "python3-14-dev",
       "members": [
-        "python3-14"
+        "python3-14",
+        "python3-14-dev"
       ],
       "runtime": "python3-14",
       "unit_id": "python3-14"

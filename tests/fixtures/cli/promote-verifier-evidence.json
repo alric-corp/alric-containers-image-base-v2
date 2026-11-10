@@ -98,11 +98,24 @@
               "artifact": "python3-14",
               "digest": null,
               "environment": "DEV"
+            },
+            {
+              "artifact": "python3-14-dev",
+              "digest": null,
+              "environment": "DEV"
             }
           ],
           "states": [
             {
               "artifact": "python3-14",
+              "current": null,
+              "digest": null,
+              "environment": "DEV",
+              "hold": null,
+              "watermark": null
+            },
+            {
+              "artifact": "python3-14-dev",
               "current": null,
               "digest": null,
               "environment": "DEV",
@@ -147,6 +160,11 @@
             "artifact": "python3-14",
             "build_tag": "191026-1200-r100-a1",
             "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002720"
+          },
+          {
+            "artifact": "python3-14-dev",
+            "build_tag": "191026-1200-r100-a1",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002721"
           }
         ],
         "ref": {
@@ -354,11 +372,24 @@
             "artifact": "python3-14",
             "digest": null,
             "environment": "DEV"
+          },
+          {
+            "artifact": "python3-14-dev",
+            "digest": null,
+            "environment": "DEV"
           }
         ],
         "states": [
           {
             "artifact": "python3-14",
+            "current": null,
+            "digest": null,
+            "environment": "DEV",
+            "hold": null,
+            "watermark": null
+          },
+          {
+            "artifact": "python3-14-dev",
             "current": null,
             "digest": null,
             "environment": "DEV",
@@ -403,6 +434,11 @@
           "artifact": "python3-14",
           "build_tag": "191026-1200-r100-a1",
           "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002720"
+        },
+        {
+          "artifact": "python3-14-dev",
+          "build_tag": "191026-1200-r100-a1",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002721"
         }
       ],
       "ref": {
@@ -646,6 +682,49 @@
         "op_id": "op-promote-r200-a1",
         "result": "FAILED",
         "sequence": 3
+      },
+      {
+        "environment": "DEV",
+        "evidence": {
+          "cause": null,
+          "cosign": {
+            "executed": "2.4.1",
+            "pinned": "2.4.1",
+            "source": "RUNNING_TOOL"
+          },
+          "trivy": {
+            "executed": "0.58.0",
+            "pinned": "0.58.0",
+            "source": "RUNNING_TOOL"
+          },
+          "vulnerability_db": {
+            "digest": null,
+            "downloaded_at": "2026-10-19T11:00:00.000000Z",
+            "source": "RUNNING_TOOL",
+            "updated_at": "2026-10-19T08:00:00.000000Z",
+            "version": "2"
+          }
+        },
+        "gates": [
+          {
+            "detail": null,
+            "gate": "TRUST",
+            "status": "PASSED"
+          },
+          {
+            "detail": null,
+            "gate": "SCAN",
+            "status": "PASSED"
+          }
+        ],
+        "image": {
+          "artifact": "python3-14-dev",
+          "build_tag": "191026-1200-r100-a1",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002721"
+        },
+        "op_id": "op-promote-r200-a1",
+        "result": "PASSED",
+        "sequence": 4
       }
     ],
     "channel": "PROVIDED"

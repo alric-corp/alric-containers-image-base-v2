@@ -25,12 +25,29 @@ from tests.unit.lifecycle.test_g2_event_repair import (
     ABSENT, CONSISTENT, CONTRADICTORY, EVIDENCE, JAVA, NODE, RECORD, STATE, EventRepairCase,
 )
 from tests.unit.lifecycle.test_g2_evidence import OP2, REPAIRER
+from tests.unit.catalog.test_units import one_member_catalog
 from tests.unit.lifecycle.usecase_fakes import DEV, GO, NOW, OP, OTHER, PY, WRITES, context, digest, release
 
 READ = 'UnitStates.read'
 UNTOUCHED = ('ImageRegistry.write_stable', 'ImageRegistry.copy_image', 'TerminalReceipts.create', 'Clock.now')
 RUNTIME, TOOLS = GO.unit.members
-SINGLE, = PY.unit.members
+# This module tests the one-member unit path ('singleton' cases), which python3-14 exercised until the
+# owner's decision of 2026-11-10 gave it a -dev (#122). It now runs over the pre-#122 catalog, patched in
+# for this module only (setUpModule) and undone after it (tearDownModule).
+SINGLE = 'python3-14'
+_ONE_MEMBER = one_member_catalog()
+
+
+def setUpModule():
+    _ONE_MEMBER.start()
+    if PY.unit.members != (SINGLE,):
+        _ONE_MEMBER.stop()
+        raise AssertionError(f'the one-member catalog is not in place: {PY.unit.members!r}')
+
+
+def tearDownModule():
+    _ONE_MEMBER.stop()
+
 COMPLETE, PROMOTED_INCOMPLETE = ReconcileClass.COMPLETE, ReconcileClass.PROMOTED_INCOMPLETE
 INDETERMINATE, CONFLICT = ReconcileClass.INDETERMINATE, ReconcileClass.CONFLICT
 

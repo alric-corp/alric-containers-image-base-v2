@@ -82,12 +82,14 @@ class EventRepairCase(EvidenceCase):
 
     def assert_continued(self, result, writes, first=()):
         """Over ``wide``: JAVA and NODE record their events and PY gets its conservative hold."""
-        self.assertEqual(self.targets(writes), [*first, (RECORD, JAVA), (RECORD, NODE), (STATE, 'python3-14')])
+        # PY's members: the pair here; one member in test_g2_state_finalization, which runs over the pre-#122 catalog.
+        self.assertEqual(self.targets(writes), [*first, (RECORD, JAVA), (RECORD, NODE),
+                                                *((STATE, name) for name in PY.unit.members)])
         for unit in (JAVA, NODE):
             self.assertEqual((self.judged(result, unit), result.unit(unit).repaired),
                              ((ReconcileClass.COMPLETE, CONSISTENT), ('event',)))
         self.assertEqual((self.judged(result, PY), result.unit(PY).repaired),
-                         ((ReconcileClass.FAILED, ABSENT), ('hold:python3-14',)))
+                         ((ReconcileClass.FAILED, ABSENT), tuple(f'hold:{name}' for name in PY.unit.members)))
         self.assertEqual([item.unit for item in result.units if 'stopped earlier' in item.detail], [])
 
     def assert_stopped(self, result, writes, calls, by=GO, first=()):
@@ -105,8 +107,9 @@ class EventRepairCase(EvidenceCase):
         python = result.unit(PY)
         self.assertEqual((python.classification, python.evidence, python.repaired, python.unconfirmed),
                          (ReconcileClass.FAILED, ABSENT, (), ()))
-        self.assertIn(f'The conservative re-hold of python3-14 is deferred: {cause}', python.detail)
-        self.assertIsNone(self.world.state('python3-14'))
+        self.assertIn(f'The conservative re-hold of {", ".join(PY.unit.members)} is deferred: {cause}', python.detail)
+        for name in PY.unit.members:
+            self.assertIsNone(self.world.state(name))
 
 
 class PostRecoveryGuardTests(EventRepairCase):
@@ -762,6 +765,13 @@ class StopPolicyTests(EventRepairCase):
                 else:
                     self.assertIn('Repairs stop in this invocation', go.detail)
                     self.assert_stopped(result, writes, calls, first=first)
+
+
+
+class CatalogGuardTests(unittest.TestCase):
+    def test_this_module_runs_over_the_real_catalog_where_python3_14_is_a_pair(self):
+        # The helpers above follow PY.unit.members; here they must see the pair of #122.
+        self.assertEqual(PY.unit.members, ('python3-14', 'python3-14-dev'))
 
 
 if __name__ == '__main__':

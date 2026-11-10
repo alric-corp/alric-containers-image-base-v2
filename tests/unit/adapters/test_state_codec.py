@@ -196,7 +196,7 @@ class InvalidStoredStateTests(unittest.TestCase):
         base = json.loads(S2)
         for field, values in (
             ('environment', (None, 'dev', 'PROD', 1, [], {})),
-            ('artifact', (None, 'GO1-26', '../go1-26', 'python3-14-dev', 1, [])),
+            ('artifact', (None, 'GO1-26', '../go1-26', 'python3-15-dev', 1, [])),
             ('digest', ('sha256:'+'A'*64, 'sha256:'+'a'*63, 'sha512:'+'a'*64, '', True, [], {})),
         ):
             for value in values:

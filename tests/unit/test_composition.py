@@ -1056,7 +1056,7 @@ class PreflightEnvelopeCommandLineTests(sts_tests.HermeticTestCase):
         # assembles the ports and writes.
         code, report, err, aws, world, _ = self.invoke('promote', sts_tests.IDENTITY)
         self.assertEqual((code, report['preflight']['result'], report['error']), (0, 'MATCH', None), err)
-        self.assertEqual(world.names().count('ImageRegistry.write_stable'), 3)
+        self.assertEqual(world.names().count('ImageRegistry.write_stable'), 4)
 
 
 def fresh_interpreter(code):

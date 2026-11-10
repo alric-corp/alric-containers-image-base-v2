@@ -135,6 +135,11 @@
               "artifact": "python3-13",
               "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026ba",
               "environment": "DEV"
+            },
+            {
+              "artifact": "python3-13-dev",
+              "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bb",
+              "environment": "DEV"
             }
           ],
           "states": [
@@ -159,6 +164,28 @@
                 },
                 "release_id": "r99-a1"
               }
+            },
+            {
+              "artifact": "python3-13-dev",
+              "current": {
+                "producer": {
+                  "owner_id": 10,
+                  "repository": "factory/v1",
+                  "repository_id": 100
+                },
+                "release_id": "r99-a1"
+              },
+              "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bb",
+              "environment": "DEV",
+              "hold": null,
+              "watermark": {
+                "producer": {
+                  "owner_id": 10,
+                  "repository": "factory/v1",
+                  "repository_id": 100
+                },
+                "release_id": "r99-a1"
+              }
             }
           ],
           "unit": "python3-13"
@@ -169,6 +196,11 @@
             {
               "artifact": "python3-14",
               "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bc",
+              "environment": "DEV"
+            },
+            {
+              "artifact": "python3-14-dev",
+              "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bd",
               "environment": "DEV"
             }
           ],
@@ -184,6 +216,28 @@
                 "release_id": "r99-a1"
               },
               "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bc",
+              "environment": "DEV",
+              "hold": null,
+              "watermark": {
+                "producer": {
+                  "owner_id": 10,
+                  "repository": "factory/v1",
+                  "repository_id": 100
+                },
+                "release_id": "r99-a1"
+              }
+            },
+            {
+              "artifact": "python3-14-dev",
+              "current": {
+                "producer": {
+                  "owner_id": 10,
+                  "repository": "factory/v1",
+                  "repository_id": 100
+                },
+                "release_id": "r99-a1"
+              },
+              "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bd",
               "environment": "DEV",
               "hold": null,
               "watermark": {
@@ -236,9 +290,19 @@
             "digest": "sha256:000000000000000000000000000000000000000000000000000000000000271e"
           },
           {
+            "artifact": "python3-13-dev",
+            "build_tag": "191026-1200-r100-a1",
+            "digest": "sha256:000000000000000000000000000000000000000000000000000000000000271f"
+          },
+          {
             "artifact": "python3-14",
             "build_tag": "191026-1200-r100-a1",
             "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002720"
+          },
+          {
+            "artifact": "python3-14-dev",
+            "build_tag": "191026-1200-r100-a1",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002721"
           }
         ],
         "ref": {
@@ -364,10 +428,13 @@
       {
         "confirmed": [
           "hold:python3-13",
+          "hold:python3-13-dev",
           "stable:python3-13",
+          "stable:python3-13-dev",
           "receipt",
           "event",
-          "state:python3-13"
+          "state:python3-13",
+          "state:python3-13-dev"
         ],
         "effects": "CONFIRMED",
         "holds": [],
@@ -381,12 +448,16 @@
             [
               "python3-13",
               "sha256:000000000000000000000000000000000000000000000000000000000000271e"
+            ],
+            [
+              "python3-13-dev",
+              "sha256:000000000000000000000000000000000000000000000000000000000000271f"
             ]
           ],
           "environment": "DEV",
           "failed_phase": null,
           "op_id": "op-promote-r200-a1",
-          "record_sha256": "11f7ddcd3fb676ecf1630c4c34bc36126f586af555db873ce9a707664ddab6fa",
+          "record_sha256": "0e1a72ccf8fb45d09d2bf6c700dd6e8db57a369a357a661a709d7a07c3a5c2db",
           "release": {
             "producer": {
               "owner_id": 10,
@@ -404,10 +475,13 @@
       {
         "confirmed": [
           "hold:python3-14",
+          "hold:python3-14-dev",
           "stable:python3-14",
+          "stable:python3-14-dev",
           "receipt",
           "event",
-          "state:python3-14"
+          "state:python3-14",
+          "state:python3-14-dev"
         ],
         "effects": "CONFIRMED",
         "holds": [],
@@ -421,12 +495,16 @@
             [
               "python3-14",
               "sha256:0000000000000000000000000000000000000000000000000000000000002720"
+            ],
+            [
+              "python3-14-dev",
+              "sha256:0000000000000000000000000000000000000000000000000000000000002721"
             ]
           ],
           "environment": "DEV",
           "failed_phase": null,
           "op_id": "op-promote-r200-a1",
-          "record_sha256": "2061f666c06b9b8ddb2b55ad1b8476f2f974a7f4d89453c7a4c9055290ce3ebc",
+          "record_sha256": "f42a7b67f942633d65dc9c0abd50a32e1e168a69df75a96675ae380a722b0af3",
           "release": {
             "producer": {
               "owner_id": 10,
@@ -573,6 +651,11 @@
             "artifact": "python3-13",
             "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026ba",
             "environment": "DEV"
+          },
+          {
+            "artifact": "python3-13-dev",
+            "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bb",
+            "environment": "DEV"
           }
         ],
         "states": [
@@ -597,6 +680,28 @@
               },
               "release_id": "r99-a1"
             }
+          },
+          {
+            "artifact": "python3-13-dev",
+            "current": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            },
+            "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bb",
+            "environment": "DEV",
+            "hold": null,
+            "watermark": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            }
           }
         ],
         "unit": "python3-13"
@@ -607,6 +712,11 @@
           {
             "artifact": "python3-14",
             "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bc",
+            "environment": "DEV"
+          },
+          {
+            "artifact": "python3-14-dev",
+            "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bd",
             "environment": "DEV"
           }
         ],
@@ -622,6 +732,28 @@
               "release_id": "r99-a1"
             },
             "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bc",
+            "environment": "DEV",
+            "hold": null,
+            "watermark": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            }
+          },
+          {
+            "artifact": "python3-14-dev",
+            "current": {
+              "producer": {
+                "owner_id": 10,
+                "repository": "factory/v1",
+                "repository_id": 100
+              },
+              "release_id": "r99-a1"
+            },
+            "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bd",
             "environment": "DEV",
             "hold": null,
             "watermark": {
@@ -674,9 +806,19 @@
           "digest": "sha256:000000000000000000000000000000000000000000000000000000000000271e"
         },
         {
+          "artifact": "python3-13-dev",
+          "build_tag": "191026-1200-r100-a1",
+          "digest": "sha256:000000000000000000000000000000000000000000000000000000000000271f"
+        },
+        {
           "artifact": "python3-14",
           "build_tag": "191026-1200-r100-a1",
           "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002720"
+        },
+        {
+          "artifact": "python3-14-dev",
+          "build_tag": "191026-1200-r100-a1",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002721"
         }
       ],
       "ref": {

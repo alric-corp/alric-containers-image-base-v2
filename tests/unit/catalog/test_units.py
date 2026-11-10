@@ -1,10 +1,12 @@
 """Canonical membership, coverage and the shared selection error contract."""
 from itertools import permutations
 import unittest
+from unittest import mock
 
 from distroless_factory.catalog.model import (
     IssueCode, ReleaseUnit, Selection, SelectionError, SelectionIssue,
 )
+from distroless_factory.catalog import units as units_module
 from distroless_factory.catalog.units import (
     canonical_units, catalog_artifacts, check_coverage, validate_selection,
 )
@@ -18,10 +20,52 @@ EXPECTED_MEMBERS = (
     ('java25', 'java25-dev'),
     ('nodejs22', 'nodejs22-dev'),
     ('nodejs24', 'nodejs24-dev'),
-    ('python3-13',),
-    ('python3-14',),
+    ('python3-13', 'python3-13-dev'),
+    ('python3-14', 'python3-14-dev'),
 )
 EXPECTED_ARTIFACTS = tuple(name for members in EXPECTED_MEMBERS for name in members)
+# The catalog before the owner's decision of 2026-11-10 (point 3, #122): the two Python units had one
+# member. The model still accepts a one-member unit, so OneMemberUnitTests (and the modules that need a
+# real one-member unit, such as tests/unit/lifecycle/test_g2_state_finalization.py) run over this
+# membership, patched into the units module and into every import-time copy of the catalog.
+ONE_MEMBER_CATALOG = tuple(
+    ReleaseUnit(*members) for members in EXPECTED_MEMBERS[:7]) + (ReleaseUnit('python3-13'), ReleaseUnit('python3-14'))
+
+
+class _OneMemberCatalog:
+    """Patch the catalog and its import-time copies (identity, use cases, model); undone by stop()."""
+
+    def __init__(self):
+        from distroless_factory.lifecycle import identity, model, usecases
+        artifacts = tuple(name for unit in ONE_MEMBER_CATALOG for name in unit.members)
+        self._patchers = (
+            mock.patch.multiple(units_module, _CANONICAL_UNITS=ONE_MEMBER_CATALOG, _CATALOG_ARTIFACTS=artifacts,
+                                _ARTIFACT_SET=frozenset(artifacts)),
+            mock.patch.multiple(identity, _UNITS={unit.unit_id: unit for unit in ONE_MEMBER_CATALOG},
+                                _POSITION={unit.unit_id: index for index, unit in enumerate(ONE_MEMBER_CATALOG)}),
+            mock.patch.object(model, '_ARTIFACTS', frozenset(artifacts)),
+            mock.patch.object(usecases, '_UNIT_OF', {name: identity.UnitId(unit.unit_id)
+                                                     for unit in ONE_MEMBER_CATALOG for name in unit.members}),
+        )
+
+    def start(self):
+        for patcher in self._patchers:
+            patcher.start()
+
+    def stop(self):
+        for patcher in reversed(self._patchers):
+            patcher.stop()
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop()
+
+
+def one_member_catalog():
+    return _OneMemberCatalog()
 
 
 class CanonicalCatalogTests(unittest.TestCase):
@@ -34,15 +78,15 @@ class CanonicalCatalogTests(unittest.TestCase):
         self.assertEqual(tuple(unit.unit_id for unit in units),
                          tuple(members[0] for members in EXPECTED_MEMBERS))
         self.assertEqual(len({unit.unit_id for unit in units}), 9)
-        self.assertEqual(sum(unit.dev is not None for unit in units), 7)
-        self.assertEqual(sum(unit.dev is None for unit in units), 2)
+        self.assertEqual(sum(unit.dev is not None for unit in units), 9)
+        self.assertEqual(sum(unit.dev is None for unit in units), 0)
 
-    def test_sixteen_artifacts_have_exact_disjoint_coverage_and_order(self):
+    def test_eighteen_artifacts_have_exact_disjoint_coverage_and_order(self):
         artifacts = catalog_artifacts()
         self.assertIsInstance(artifacts, tuple)
         self.assertEqual(artifacts, EXPECTED_ARTIFACTS)
-        self.assertEqual(len(artifacts), 16)
-        self.assertEqual(len(set(artifacts)), 16)
+        self.assertEqual(len(artifacts), 18)
+        self.assertEqual(len(set(artifacts)), 18)
         for name in artifacts:
             with self.subTest(name=name):
                 self.assertEqual(sum(name in unit.members for unit in canonical_units()), 1)
@@ -72,7 +116,7 @@ class CoverageTests(unittest.TestCase):
     def test_missing_artifact_is_rejected(self):
         with self.assertRaises(ValueError) as caught:
             check_coverage(EXPECTED_ARTIFACTS[:-1])
-        self.assertIn("missing=['python3-14']", str(caught.exception))
+        self.assertIn("missing=['python3-14-dev']", str(caught.exception))
         self.assertNotIsInstance(caught.exception, SelectionError)
 
     def test_empty_coverage_reports_every_missing_artifact_sorted(self):
@@ -110,6 +154,7 @@ class CoverageTests(unittest.TestCase):
 
 class ValidSelectionTests(unittest.TestCase):
     def test_every_singleton_and_complete_pair_is_accepted_as_list_or_tuple(self):
+        # Since #122 the real catalog has no one-member unit; OneMemberUnitTests covers that path.
         for members in EXPECTED_MEMBERS:
             for container in (list, tuple):
                 names = container(reversed(members))
@@ -135,7 +180,7 @@ class ValidSelectionTests(unittest.TestCase):
                     self.assertEqual(selection.artifacts, EXPECTED_ARTIFACTS)
 
     def test_input_list_is_not_modified(self):
-        names = ['python3-14', 'go1-26-dev', 'go1-26']
+        names = ['python3-14', 'go1-26-dev', 'python3-14-dev', 'go1-26']
         original = names.copy()
         validate_selection(names)
         self.assertEqual(names, original)
@@ -173,7 +218,7 @@ class InvalidSelectionTests(unittest.TestCase):
 
     def test_names_are_exact_case_sensitive_and_never_trimmed(self):
         for name in ('ruby3', 'Python3-13', 'python3-13 ', ' python3-13',
-                     ' ', 'python3-13-dev', 'go1-26-DEV', 'go1-26\x00'):
+                     ' ', 'python3-15-dev', 'python3-13-DEV', 'go1-26-DEV', 'go1-26\x00'):
             with self.subTest(name=name):
                 self.assert_issues([name], [(IssueCode.UNKNOWN_NAME, name)])
 
@@ -182,12 +227,15 @@ class InvalidSelectionTests(unittest.TestCase):
             (IssueCode.DUPLICATE_NAME, 'go1-26-dev'),
             (IssueCode.DUPLICATE_NAME, 'go1-26'),
         ])
-        self.assert_issues(['python3-13'] * 3, [(IssueCode.DUPLICATE_NAME, 'python3-13')])
+        self.assert_issues(['python3-13'] * 3, [(IssueCode.DUPLICATE_NAME, 'python3-13'),
+                                                (IssueCode.INCOMPLETE_UNIT, 'python3-13')])
 
     def test_duplicate_order_uses_first_appearance_instead_of_first_repeat(self):
         self.assert_issues(['python3-14', 'python3-13', 'python3-13', 'python3-14'], [
             (IssueCode.DUPLICATE_NAME, 'python3-14'),
             (IssueCode.DUPLICATE_NAME, 'python3-13'),
+            (IssueCode.INCOMPLETE_UNIT, 'python3-13'),
+            (IssueCode.INCOMPLETE_UNIT, 'python3-14'),
         ])
 
     def test_repeated_unknown_names_report_both_issues_once_per_name(self):
@@ -204,7 +252,7 @@ class InvalidSelectionTests(unittest.TestCase):
         ])
 
     def test_every_runtime_and_dev_alone_is_rejected_with_missing_companion(self):
-        for runtime, dev in EXPECTED_MEMBERS[:7]:
+        for runtime, dev in EXPECTED_MEMBERS:
             for present, missing in ((runtime, dev), (dev, runtime)):
                 with self.subTest(present=present):
                     issues = self.assert_issues([present], [(IssueCode.INCOMPLETE_UNIT, runtime)])
@@ -222,8 +270,9 @@ class InvalidSelectionTests(unittest.TestCase):
             (IssueCode.INCOMPLETE_UNIT, 'dotnet10'),
             (IssueCode.INCOMPLETE_UNIT, 'go1-25'),
             (IssueCode.INCOMPLETE_UNIT, 'nodejs24'),
+            (IssueCode.INCOMPLETE_UNIT, 'python3-13'),
         ])
-        for issue, missing in zip(issues[-3:], ('dotnet10-dev', 'go1-25', 'nodejs24')):
+        for issue, missing in zip(issues[-4:], ('dotnet10-dev', 'go1-25', 'nodejs24', 'python3-13-dev')):
             self.assertIn(missing, issue.detail)
         self.assertEqual(names, original)
         self.assertEqual(self.assert_issues(names, [(issue.code, issue.subject) for issue in issues]),
@@ -231,8 +280,84 @@ class InvalidSelectionTests(unittest.TestCase):
 
     def test_invalid_selection_does_not_poison_subsequent_valid_calls(self):
         self.assert_issues(['go1-26'], [(IssueCode.INCOMPLETE_UNIT, 'go1-26')])
-        self.assertEqual(validate_selection(['python3-14']).artifacts, ('python3-14',))
+        self.assertEqual(validate_selection(['python3-14-dev', 'python3-14']).artifacts,
+                         ('python3-14', 'python3-14-dev'))
         self.assertEqual(validate_selection(list(EXPECTED_ARTIFACTS)).units, canonical_units())
+
+
+class OneMemberUnitTests(unittest.TestCase):
+    """The one-member unit path, over the pre-#122 membership patched into the units module.
+
+    Before #122 the real python3-13 and python3-14 exercised these cases; the model still accepts
+    a one-member unit (``ReleaseUnit(runtime)``), so the rules must keep holding for it.
+    """
+
+    def setUp(self):
+        patcher = one_member_catalog()
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_patch_is_the_one_member_catalog_and_is_undone(self):
+        self.assertEqual(canonical_units(), ONE_MEMBER_CATALOG)
+        self.assertEqual(len(catalog_artifacts()), 16)
+        self.assertEqual(sum(unit.dev is None for unit in canonical_units()), 2)
+
+    def test_a_one_member_unit_alone_is_complete(self):
+        for container in (list, tuple):
+            with self.subTest(container=container.__name__):
+                selection = validate_selection(container(['python3-14']))
+                self.assertEqual(selection.units, (ReleaseUnit('python3-14'),))
+                self.assertEqual(selection.artifacts, ('python3-14',))
+
+    def test_one_member_and_pair_units_take_canonical_order_for_every_permutation(self):
+        members = ('go1-26', 'go1-26-dev', 'nodejs22', 'nodejs22-dev', 'python3-14')
+        for names in permutations(members):
+            with self.subTest(names=names):
+                self.assertEqual(validate_selection(names).artifacts, members)
+
+    def test_the_dev_name_of_a_one_member_unit_is_unknown(self):
+        for name in ('python3-13-dev', 'python3-14-dev'):
+            with self.subTest(name=name), self.assertRaises(SelectionError) as caught:
+                validate_selection([name])
+            self.assertEqual([(issue.code, issue.subject) for issue in caught.exception.issues],
+                             [(IssueCode.UNKNOWN_NAME, name)])
+
+    def test_a_repeated_one_member_unit_is_only_a_duplicate(self):
+        with self.assertRaises(SelectionError) as caught:
+            validate_selection(['python3-13'] * 3)
+        self.assertEqual([(issue.code, issue.subject) for issue in caught.exception.issues],
+                         [(IssueCode.DUPLICATE_NAME, 'python3-13')])
+
+    def test_a_complete_one_member_unit_does_not_save_an_incomplete_pair(self):
+        with self.assertRaises(SelectionError) as caught:
+            validate_selection(['python3-13', 'nodejs22'])
+        self.assertEqual([(issue.code, issue.subject) for issue in caught.exception.issues],
+                         [(IssueCode.INCOMPLETE_UNIT, 'nodejs22')])
+
+    def test_coverage_counts_a_one_member_unit_once(self):
+        self.assertIsNone(check_coverage(catalog_artifacts()))
+        with self.assertRaises(ValueError) as caught:
+            check_coverage([name for name in catalog_artifacts() if name != 'python3-13'])
+        self.assertIn("missing=['python3-13']", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            check_coverage((*catalog_artifacts(), 'python3-13-dev'))
+        self.assertIn("unknown=['python3-13-dev']", str(caught.exception))
+
+
+class PatchIsolationTests(unittest.TestCase):
+    def test_the_real_catalog_is_back_after_the_one_member_patch(self):
+        from distroless_factory.lifecycle import identity, model, usecases
+        with one_member_catalog():
+            self.assertEqual(len(catalog_artifacts()), 16)
+            self.assertEqual(identity.UnitId('python3-14').unit.members, ('python3-14',))
+            self.assertNotIn('python3-14-dev', model._ARTIFACTS)
+            self.assertNotIn('python3-14-dev', usecases._UNIT_OF)
+        self.assertEqual(catalog_artifacts(), EXPECTED_ARTIFACTS)
+        self.assertEqual(identity.UnitId('python3-14').unit.members, ('python3-14', 'python3-14-dev'))
+        self.assertIn('python3-14-dev', model._ARTIFACTS)
+        self.assertEqual(usecases._UNIT_OF['python3-14-dev'], identity.UnitId('python3-14'))
+        self.assertEqual(validate_selection(['python3-13', 'python3-13-dev']).units,
+                         (ReleaseUnit('python3-13', 'python3-13-dev'),))
 
 
 if __name__ == '__main__':

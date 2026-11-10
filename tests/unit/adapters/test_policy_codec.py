@@ -411,7 +411,7 @@ class MatrixPTests(PolicyCase):
     def test_p07_members_out_of_order_repeated_extra_or_empty(self):
         for index, items in ((0, [unit_item('go1-26', ['go1-26-dev', 'go1-26'])]),
                              (0, [unit_item('go1-26', ['go1-26', 'go1-26', 'go1-26-dev'])]),
-                             (1, [unit_item('go1-26'), unit_item('python3-14', ['python3-14', 'python3-14-dev'])]),
+                             (1, [unit_item('go1-26'), unit_item('python3-14', ['python3-14'])]),
                              (0, [unit_item('go1-26', [])]),
                              (0, [unit_item('go1-26', ['go1-26', 'go1-26-dev', 'go1-25'])])):
             with self.subTest(items=items):

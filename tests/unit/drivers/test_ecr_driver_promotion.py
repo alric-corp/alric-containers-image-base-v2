@@ -47,8 +47,8 @@ def _encode(value):
 class ModelOverHttp:
     """A before-send handler: the KI-07 model behind the real wire format, with one PutImage injectable."""
 
-    def __init__(self, run, body, effect):
-        self.run, self.body, self.effect = run, body, effect
+    def __init__(self, run, body, effect, target=TARGET):
+        self.run, self.body, self.effect, self.target = run, body, effect, target
         self.requests = []
 
     def __call__(self, request, **kwargs):
@@ -57,7 +57,7 @@ class ModelOverHttp:
         params = json.loads(request.body)
         repository = params['repositoryName'] if 'repositoryName' in params else params['repositoryNames'][0]
         self.requests.append((operation, repository))
-        if operation == 'PutImage' and repository == TARGET and self.body is not None:
+        if operation == 'PutImage' and repository == self.target and self.body is not None:
             if self.effect == 'apply':
                 self.run.client.put_image(**params)
             elif self.effect == 'other-writer':
@@ -79,10 +79,10 @@ def hold_shape(state):
 
 
 class DriverPromotionTests(EcrOfflineCase):
-    def promote(self, body=None, effect='skip'):
+    def promote(self, body=None, effect='skip', target=TARGET):
         run = arrange(True)
         client = self.client()
-        handler = ModelOverHttp(run, body, effect)
+        handler = ModelOverHttp(run, body, effect, target)
         client.meta.events.register('before-send.ecr', handler)
         registry = EcrImageRegistry((RegistryDestination(
             DEV, ACCOUNT, REGION, image_base_repositories(MEMBERS), self.transport(client)),))
@@ -137,13 +137,26 @@ class DriverPromotionTests(EcrOfflineCase):
         self.assertIsNotNone(held['python3-13'][4])  # the hold stays in the stored state
         self.assertEqual(report.unit(PY).outcome, UnitOutcome.NOT_STARTED)  # the witness never starts
         self.assertEqual(stable['python3-13'], [OLDER.image('python3-13').digest])
-        report, stable, held, _ = self.promote(INVALID_STRUCTURE, 'apply')  # write applied
+        # Write applied. Until #122 python3-13 had one member, so its write was also the unit's last one.
+        # Since #122 the first member's write ends the attempt before the -dev write: the unit fails there.
+        report, stable, held, _ = self.promote(INVALID_STRUCTURE, 'apply')
+        self.assertEqual((report.attempt, report.cause), (Attempt.ENDED, EndCause.PORT_ERROR))
+        python = report.unit(PY13)
+        self.assertEqual((python.outcome, python.phase), (UnitOutcome.FAILED, OperationPhase.REGISTRY_WRITE))
+        self.assertIsNotNone(held['python3-13'][4])
+        self.assertIsNotNone(held['python3-13-dev'][4])
+        self.assertEqual(report.unit(PY).outcome, UnitOutcome.NOT_STARTED)
+        self.assertEqual(stable['python3-13'], [NEWER.image('python3-13').digest])
+        self.assertEqual(stable['python3-13-dev'], [OLDER.image('python3-13-dev').digest])
+        # The same control on the unit's last write, python3-13-dev: what the one-member unit showed before #122.
+        report, stable, held, _ = self.promote(INVALID_STRUCTURE, 'apply', repository_of('python3-13-dev'))
         self.assertEqual((report.attempt, report.cause), (Attempt.ENDED, EndCause.PORT_ERROR))
         python = report.unit(PY13)
         self.assertEqual((python.outcome, python.phase), (UnitOutcome.PROMOTED, OperationPhase.EVIDENCE))
-        self.assertIsNotNone(held['python3-13'][4])
+        self.assertIsNotNone(held['python3-13-dev'][4])
         self.assertEqual(report.unit(PY).outcome, UnitOutcome.NOT_STARTED)
         self.assertEqual(stable['python3-13'], [NEWER.image('python3-13').digest])
+        self.assertEqual(stable['python3-13-dev'], [NEWER.image('python3-13-dev').digest])
         self.assertEqual(report.unit(GO).outcome, UnitOutcome.PROMOTED)  # the unit before is untouched
 
     def test_f1_a_put_image_body_that_is_not_a_json_object_ends_like_the_invalid_structure(self):
