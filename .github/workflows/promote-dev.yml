@@ -776,14 +776,6 @@ jobs:
         if: ${{ vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
         timeout-minutes: 30
         env:
-          # The pins the gates were reviewed against; mirror composition.VERIFIER_*_PIN and the
-          # literal SHA-256 of the pinned binaries (gates-trust-scan-go1-26.md). The Trivy tarball
-          # SHA-256 is pinned here too: the release checksums.txt of the same release only detects
-          # corruption, not a swapped release, so the literal pin is the real control.
-          COSIGN_PIN: v3.1.3
-          TRIVY_PIN: 0.72.0
-          COSIGN_SHA256: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
-          TRIVY_SHA256: bbb64b9695866ce4a7a8f5c9592002c5961cab378577fa3f8a040df362b9b2ea
           # The vulnerability database repository, pinned explicitly: Trivy v0.72.0 defaults to
           # mirror.gcr.io/aquasec/trivy-db:2 first, then ghcr.io. Pin the ghcr.io source so the
           # recorded origin is the one actually used (aquasecurity/trivy-db).
@@ -791,6 +783,26 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
+          # X-4 (CL-14 §4.2, item 4, and §12): the four pins come from their single source,
+          # drivers/verifier_tools.py, imported from the CLI installed above from the wheel of this
+          # commit (owner decision on #88), never from a copy in this file. They are read and
+          # checked before anything is created or downloaded: a failed import, a missing or extra
+          # value, or a value out of its format fails the step closed. The SHA-256 of each asset
+          # stays the real control: the release checksums.txt of the same release only detects
+          # corruption, not a swapped release. Not covered: a binary swapped after its check and
+          # before the run (CL-14 §4.2, item 4); other platforms.
+          base="$RUNNER_TEMP/factory-v2"
+          pins="$(env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 "$base/venv/bin/python" -I -c \
+            'import distroless_factory.drivers.verifier_tools as v; print(v.COSIGN_PIN, v.COSIGN_SHA256, v.TRIVY_PIN, v.TRIVY_SHA256)')" \
+            || fail "the pins could not be read from the installed CLI"
+          read -r COSIGN_PIN COSIGN_SHA256 TRIVY_PIN TRIVY_SHA256 _ <<< "$pins"
+          [ "$pins" = "${COSIGN_PIN} ${COSIGN_SHA256} ${TRIVY_PIN} ${TRIVY_SHA256}" ] \
+            || fail "the installed CLI did not give exactly four pins on one line"
+          [[ "$COSIGN_PIN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the cosign pin is not v<major>.<minor>.<patch>"
+          [[ "$TRIVY_PIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the Trivy pin is not <major>.<minor>.<patch>"
+          [[ "$COSIGN_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "the cosign SHA-256 is not 64 lowercase hex digits"
+          [[ "$TRIVY_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "the Trivy SHA-256 is not 64 lowercase hex digits"
+          echo "pins read from the installed CLI: cosign ${COSIGN_PIN}, Trivy ${TRIVY_PIN}"
           # bin and trivy-db stay root-owned 0755 (the tools only read them). layouts is owned by
           # the runner uid so the pre-fetch runs WITHOUT sudo (least privilege: it carries the role
           # credential and must not run as root) and the CLI can read index.json. The CLI writes its
@@ -799,14 +811,14 @@ jobs:
           sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 /opt/factory-v2/layouts
           work="$RUNNER_TEMP/option-b"
           mkdir -p "$work"
-          # cosign: the pinned release binary, verified against the literal SHA-256 before install.
+          # cosign: the pinned release binary, verified against the pinned SHA-256 before install.
           cosign_url="https://github.com/sigstore/cosign/releases/download/${COSIGN_PIN}/cosign-linux-amd64"
           curl -fsSL --retry 3 -o "$work/cosign" "$cosign_url"
           echo "${COSIGN_SHA256}  ${work}/cosign" | sha256sum -c - || fail "cosign does not match the pinned SHA-256"
           sudo install -m 0755 "$work/cosign" /opt/factory-v2/bin/cosign
           cosign_got="$(/opt/factory-v2/bin/cosign version --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["gitVersion"])')"
           [ "$cosign_got" = "$COSIGN_PIN" ] || fail "installed cosign is ${cosign_got}, not ${COSIGN_PIN}"
-          # Trivy: the pinned release, verified against the literal SHA-256 (not only the release
+          # Trivy: the pinned release, verified against the pinned SHA-256 (not only the release
           # checksums.txt, which a swapped release would also carry) before install.
           trivy_tgz="trivy_${TRIVY_PIN}_Linux-64bit.tar.gz"
           trivy_url="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_PIN}/${trivy_tgz}"

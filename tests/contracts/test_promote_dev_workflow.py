@@ -1739,9 +1739,10 @@ class OptionBWorkflowTests(unittest.TestCase):
         self.assertIn('metadata.json', self.INSTALL)
 
     def test_both_binaries_are_pinned_by_literal_sha256(self):
-        self.assertIn('COSIGN_SHA256: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71', TEXT)
-        self.assertIn('TRIVY_SHA256: bbb64b9695866ce4a7a8f5c9592002c5961cab378577fa3f8a040df362b9b2ea', TEXT)
+        self.assertIn(self.READ_PINS, self.INSTALL)
+        self.assertEqual(self._pin_copies(TEXT), [], 'a pin or a SHA-256 of the source is written in the workflow')
         self.assertIn('echo "${TRIVY_SHA256}  ${work}/${trivy_tgz}" | sha256sum -c -', self.INSTALL)
+        self.assertIn('echo "${COSIGN_SHA256}  ${work}/cosign" | sha256sum -c -', self.INSTALL)
 
     def test_the_namespace_proof_creates_the_netns_as_root_and_drops_privilege(self):
         # Defect 3: sudo unshare creates the netns (AppArmor blocks it unprivileged), setpriv drops
@@ -1751,6 +1752,176 @@ class OptionBWorkflowTests(unittest.TestCase):
         self.assertFalse(any('|| true' in line for line in code), 'no "|| true" may hide a failure')
         self.assertIn('the no-network namespace shows a route', self.PROVE)
         self.assertIn('setpriv did not drop privilege', self.PROVE)
+
+    # X-4 (CL-14 §4.2, item 4, and §12; #88, owner decision 6768698817): the four pins come from
+    # their single source, drivers/verifier_tools.py, imported from the CLI the job installed from
+    # the wheel of this commit, and are checked before anything is created or downloaded.
+    PIN_CODE = ('import distroless_factory.drivers.verifier_tools as v; '
+                'print(v.COSIGN_PIN, v.COSIGN_SHA256, v.TRIVY_PIN, v.TRIVY_SHA256)')
+    READ_PINS = ('pins="$(env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 "$base/venv/bin/python" -I -c \\\n'
+                 f"  '{PIN_CODE}')\" \\\n"
+                 '  || fail "the pins could not be read from the installed CLI"\n')
+    UNREAD = 'the pins could not be read from the installed CLI'
+    NOT_FOUR = 'the installed CLI did not give exactly four pins on one line'
+    BAD_COSIGN_PIN = 'the cosign pin is not v<major>.<minor>.<patch>'
+    BAD_TRIVY_PIN = 'the Trivy pin is not <major>.<minor>.<patch>'
+    BAD_COSIGN_SHA256 = 'the cosign SHA-256 is not 64 lowercase hex digits'
+    BAD_TRIVY_SHA256 = 'the Trivy SHA-256 is not 64 lowercase hex digits'
+    PIN_CHECKS = (
+        'read -r COSIGN_PIN COSIGN_SHA256 TRIVY_PIN TRIVY_SHA256 _ <<< "$pins"\n',
+        '[ "$pins" = "${COSIGN_PIN} ${COSIGN_SHA256} ${TRIVY_PIN} ${TRIVY_SHA256}" ] \\\n'
+        f'  || fail "{NOT_FOUR}"\n',
+        f'[[ "$COSIGN_PIN" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]] || fail "{BAD_COSIGN_PIN}"\n',
+        f'[[ "$TRIVY_PIN" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]] || fail "{BAD_TRIVY_PIN}"\n',
+        f'[[ "$COSIGN_SHA256" =~ ^[0-9a-f]{{64}}$ ]] || fail "{BAD_COSIGN_SHA256}"\n',
+        f'[[ "$TRIVY_SHA256" =~ ^[0-9a-f]{{64}}$ ]] || fail "{BAD_TRIVY_SHA256}"\n',
+    )
+
+    @staticmethod
+    def _source():
+        from distroless_factory.drivers import verifier_tools
+        return verifier_tools
+
+    @classmethod
+    def _pin_copies(cls, text):
+        """``(line, text)`` for each line of ``text``, outside a whole-line comment, with a copy.
+
+        A copy is one of the four values of drivers/verifier_tools.py, as the driver's own scan
+        counts it: each pin with or without its ``v`` but not inside a longer version, each
+        SHA-256 in any letter case.
+        """
+        source = cls._source()
+        patterns = [re.compile(rf'(?<![0-9.])v?{re.escape(getattr(source, name).removeprefix("v"))}(?![0-9]|\.[0-9])')
+                    for name in ('COSIGN_PIN', 'TRIVY_PIN')]
+        patterns += [re.compile(re.escape(getattr(source, name)), re.IGNORECASE)
+                     for name in ('COSIGN_SHA256', 'TRIVY_SHA256')]
+        return [(number, line.strip()) for number, line in enumerate(text.split('\n'), 1)
+                if not line.lstrip().startswith('#') and any(pattern.search(line) for pattern in patterns)]
+
+    def _run_install(self, reading, code=0):
+        """Run the whole install step with stand-ins for the CLI's python, sudo and curl.
+
+        The stand-in python records its arguments and environment, prints ``reading`` and exits
+        with ``code``. sudo and curl only record their arguments, and curl then fails, so a step
+        that gets past the pins stops at its first download.
+        """
+        import subprocess
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            stubs, venv_bin = root / 'stubs', root / 'runner' / 'factory-v2' / 'venv' / 'bin'
+            stubs.mkdir()
+            venv_bin.mkdir(parents=True)
+            (root / 'reading').write_text(reading, encoding='utf-8')
+            programs = {
+                venv_bin / 'python': (f'#!/bin/sh\nprintf "%s\\n" "$*" > "{root}/python-args"\n'
+                                      f'env > "{root}/python-env"\ncat "{root}/reading"\nexit {code}\n'),
+                stubs / 'sudo': f'#!/bin/sh\necho "sudo $*" >> "{root}/actions"\n',
+                stubs / 'curl': f'#!/bin/sh\necho "curl $*" >> "{root}/actions"\nexit 22\n',
+            }
+            for program, text in programs.items():
+                program.write_text(text, encoding='utf-8')
+                program.chmod(0o755)
+            env = {'PATH': f'{stubs}:/usr/bin:/bin', 'HOME': str(root), 'LANG': 'C.UTF-8',
+                   'RUNNER_TEMP': str(root / 'runner'), 'FACTORY_TEST_OUTER': 'outer'}
+            done = subprocess.run(['bash', '-c', self.INSTALL], env=env, cwd=root, capture_output=True, text=True)
+            recorded = {name: (root / name).read_text(encoding='utf-8') if (root / name).exists() else None
+                        for name in ('actions', 'python-args', 'python-env')}
+            recorded['work'] = (root / 'runner' / 'option-b').exists()
+            return done, recorded
+
+    def test_x4_the_step_env_holds_no_pin(self):
+        install_step = _step('Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root')
+        self.assertEqual(list(install_step['env']), ['TRIVY_DB_REPOSITORY'])
+
+    def test_x4_the_pins_are_read_and_checked_before_anything_is_created_or_downloaded(self):
+        lines = self.INSTALL.split('\n')
+        actions = [number for number, line in enumerate(lines)
+                   if not line.lstrip().startswith('#') and re.search(r'(?<![-\w])(sudo|mkdir|curl)(?![-\w])', line)]
+        self.assertTrue(actions)
+        first_action = sum(len(line) + 1 for line in lines[:actions[0]])
+        for text in (self.READ_PINS,) + self.PIN_CHECKS:
+            with self.subTest(text=text):
+                self.assertEqual(self.INSTALL.count(text), 1)
+                self.assertLessEqual(self.INSTALL.index(text) + len(text), first_action)
+
+    def test_x4_the_code_the_step_runs_prints_the_four_pins_of_the_source(self):
+        import subprocess
+        import sys
+        source = self._source()
+        with tempfile.TemporaryDirectory() as home:
+            done = subprocess.run([sys.executable, '-I', '-c', self.PIN_CODE], cwd=home, capture_output=True,
+                                  text=True, env={'PATH': '/usr/bin:/bin', 'HOME': home, 'LANG': 'C.UTF-8'})
+        self.assertEqual((done.returncode, done.stderr), (0, ''))
+        self.assertEqual(done.stdout, f'{source.COSIGN_PIN} {source.COSIGN_SHA256} {source.TRIVY_PIN} {source.TRIVY_SHA256}\n')
+
+    def test_x4_the_step_downloads_with_the_values_it_read(self):
+        source = self._source()
+        readings = {
+            'the source': (source.COSIGN_PIN, source.COSIGN_SHA256, source.TRIVY_PIN, source.TRIVY_SHA256),
+            'other well-formed values': ('v10.20.30', 'a' * 64, '1.2.3', '0123456789abcdef' * 4),
+        }
+        for label, (cosign, cosign_sha256, trivy, trivy_sha256) in readings.items():
+            with self.subTest(label):
+                done, recorded = self._run_install(f'{cosign} {cosign_sha256} {trivy} {trivy_sha256}\n')
+                self.assertEqual(done.returncode, 22, done.stdout + done.stderr)
+                self.assertIn(f'pins read from the installed CLI: cosign {cosign}, Trivy {trivy}\n', done.stdout)
+                self.assertEqual(recorded['python-args'], f'-I -c {self.PIN_CODE}\n')
+                self.assertNotIn('FACTORY_TEST_OUTER', recorded['python-env'])
+                self.assertIn('PATH=/usr/bin:/bin\n', recorded['python-env'])
+                last = recorded['actions'].splitlines()[-1]
+                self.assertTrue(last.startswith('curl ') and last.endswith(
+                    f' https://github.com/sigstore/cosign/releases/download/{cosign}/cosign-linux-amd64'), last)
+                self.assertTrue(recorded['work'])
+
+    def test_x4_a_bad_reading_fails_closed_before_anything_is_created_or_downloaded(self):
+        source = self._source()
+        c, cs, t, ts = source.COSIGN_PIN, source.COSIGN_SHA256, source.TRIVY_PIN, source.TRIVY_SHA256
+        cases = {
+            'the import fails after printing the pins': (f'{c} {cs} {t} {ts}\n', 1, self.UNREAD),
+            'the import fails with nothing printed': ('', 1, self.UNREAD),
+            'nothing is printed': ('', 0, self.NOT_FOUR),
+            'a value is missing': (f'{c} {cs} {t}\n', 0, self.NOT_FOUR),
+            'a value too many': (f'{c} {cs} {t} {ts} {ts}\n', 0, self.NOT_FOUR),
+            'a second line': (f'{c} {cs} {t} {ts}\n{c}\n', 0, self.NOT_FOUR),
+            'a leading space': (f' {c} {cs} {t} {ts}\n', 0, self.NOT_FOUR),
+            'two spaces between values': (f'{c}  {cs} {t} {ts}\n', 0, self.NOT_FOUR),
+            'a tab between values': (f'{c}\t{cs} {t} {ts}\n', 0, self.NOT_FOUR),
+            'the values in another order': (f'{cs} {c} {t} {ts}\n', 0, self.BAD_COSIGN_PIN),
+            'None for the cosign pin': (f'None {cs} {t} {ts}\n', 0, self.BAD_COSIGN_PIN),
+            'the cosign pin without its v': (f'{c.removeprefix("v")} {cs} {t} {ts}\n', 0, self.BAD_COSIGN_PIN),
+            'the cosign pin with two parts': (f'v1.2 {cs} {t} {ts}\n', 0, self.BAD_COSIGN_PIN),
+            'the cosign pin with a suffix': (f'{c}-rc.1 {cs} {t} {ts}\n', 0, self.BAD_COSIGN_PIN),
+            'the Trivy pin with a v': (f'{c} {cs} v{t} {ts}\n', 0, self.BAD_TRIVY_PIN),
+            'the Trivy pin with four parts': (f'{c} {cs} {t}.1 {ts}\n', 0, self.BAD_TRIVY_PIN),
+            'the cosign SHA-256 one digit short': (f'{c} {cs[:-1]} {t} {ts}\n', 0, self.BAD_COSIGN_SHA256),
+            'the cosign SHA-256 one digit long': (f'{c} {cs}0 {t} {ts}\n', 0, self.BAD_COSIGN_SHA256),
+            'the cosign SHA-256 in upper case': (f'{c} {cs.upper()} {t} {ts}\n', 0, self.BAD_COSIGN_SHA256),
+            'the cosign SHA-256 as a digest': (f'{c} sha256:{cs} {t} {ts}\n', 0, self.BAD_COSIGN_SHA256),
+            'the Trivy SHA-256 one digit short': (f'{c} {cs} {t} {ts[:-1]}\n', 0, self.BAD_TRIVY_SHA256),
+            'the Trivy SHA-256 one digit long': (f'{c} {cs} {t} {ts}0\n', 0, self.BAD_TRIVY_SHA256),
+            'the Trivy SHA-256 with a non-hex digit': (f'{c} {cs} {t} g{ts[1:]}\n', 0, self.BAD_TRIVY_SHA256),
+            'the Trivy SHA-256 in upper case': (f'{c} {cs} {t} {ts.upper()}\n', 0, self.BAD_TRIVY_SHA256),
+        }
+        for label, (reading, code, message) in cases.items():
+            with self.subTest(label):
+                done, recorded = self._run_install(reading, code)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertEqual(done.stdout.splitlines()[-1:], [f'::error::{message}'])
+                self.assertEqual((recorded['actions'], recorded['work']), (None, False))
+
+    def test_x4_the_sha256_and_version_checks_stay_around_each_install(self):
+        for check, install, version in (
+                ('echo "${COSIGN_SHA256}  ${work}/cosign" | sha256sum -c - || fail',
+                 'sudo install -m 0755 "$work/cosign" /opt/factory-v2/bin/cosign',
+                 '[ "$cosign_got" = "$COSIGN_PIN" ] || fail'),
+                ('echo "${TRIVY_SHA256}  ${work}/${trivy_tgz}" | sha256sum -c - || fail',
+                 'sudo install -m 0755 "$work/trivy" /opt/factory-v2/bin/trivy',
+                 '[ "$trivy_got" = "$TRIVY_PIN" ] || fail')):
+            with self.subTest(install=install):
+                for text in (check, install, version):
+                    self.assertEqual(self.INSTALL.count(text), 1, text)
+                order = [self.INSTALL.index(text) for text in (check, install, version)]
+                self.assertEqual(order, sorted(order))
 
 
 class AwsSdkDependencyTests(unittest.TestCase):
