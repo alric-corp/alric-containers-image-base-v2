@@ -444,6 +444,11 @@ class ApproveAnyUnitTests(unittest.TestCase):
         # The identifier of another producer: no accepted producer answers for it.
         self.refused(member_argv(pairs_of(item), release='another-owner/another-repository@r42346308351-a1'),
                      adapter, '0 accepted producer(s) match, exactly one is needed')
+        # The same release id registered by another producer only: for the accepted one it is absent.
+        theirs = unit_release(PAIR, ReleaseRef(ProducerIdentity('another-owner/another-repository', 7, 9), RID))
+        adapter, bucket = registered(theirs)
+        self.refused(member_argv(pairs_of(theirs)), adapter, 'no Release is registered for this identifier')
+        self.assertEqual([key for key in bucket.versions if '/approvals/' in key], [])
 
     def test_a_stored_release_that_is_not_one_catalog_unit_is_refused_by_the_adapter(self):
         # These shapes cannot be registered: ImageCandidate, Release and the record codec refuse
@@ -610,7 +615,8 @@ class ApproveGuardsBeyondTheCodecTests(unittest.TestCase):
 
     def test_a_unit_the_catalog_does_not_have_is_refused(self):
         record = SimpleNamespace(release=ReleaseStandIn([OUTSIDE], [OUTSIDE]), provenance=provenance(REF))
-        self.refused(member_argv([(OUTSIDE, digest(1))]), record, f'the registered unit {OUTSIDE} is not in the catalog')
+        self.refused(member_argv([(OUTSIDE, digest(1))]), record,
+                     f'the registered unit {OUTSIDE} is not in the catalog')
 
     def test_registered_members_that_are_not_the_ones_of_the_catalog_are_refused(self):
         for name, artifacts in (('a member less', PAIR.members[:1]), ('a member more', PAIR.members + (OUTSIDE,)),
