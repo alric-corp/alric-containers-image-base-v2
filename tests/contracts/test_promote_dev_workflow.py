@@ -620,6 +620,14 @@ VERIFIER_CHECKS = (NULL_FAILS, OBJECT_FAILS, FORM_FAILS, CHANNEL_FAILS, REFUSED_
     'verifier is an object in a promote with the composition created',
     'verifier has the closed form of its calls and channel', 'verifier.channel is not NOT_PROVIDED in a promote',
     'verifier.channel REFUSED only with exit 70, execution null and the refused call last')
+# The names of the increment of the 6c (owner's block 9): the type both ways and the gates of the refused call.
+REFUSAL_CHECKS = (TYPE_ONLY_FAILS, REFUSED_TYPE_FAILS, REFUSED_GATES_FAILS) = (
+    'error.type VerifierEvidenceError only with verifier.channel REFUSED',
+    'verifier.channel REFUSED only with error.type VerifierEvidenceError',
+    'verifier.channel REFUSED with no gates on the refused call')
+VERIFIER_CHECKS += REFUSAL_CHECKS
+# The error of the refusal of §9.9, item 6 (L908).
+REFUSAL = {'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-4'}
 
 
 def _release(ref=REF):
@@ -1509,7 +1517,7 @@ class CheckReportTests(unittest.TestCase):
             ('70, before or after', 70, _error(), dict(plan=False), _verifier('PROVIDED', ()), [], []),
             ('70, the refusal of §9.9 item 6', 70,
              {'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-4'}, dict(execution=None),
-             _verifier('REFUSED', ('PASSED', 'DEFECT')), [], []),
+             _verifier('REFUSED', ('PASSED', 'DEFECT')), [TYPE_ONLY_FAILS], []),
         ]
         for name, code, error, blocks, verifier, with_null, with_object in rows:
             for value, expected in ((None, with_null), (verifier, with_object)):
@@ -1550,7 +1558,7 @@ class CheckReportTests(unittest.TestCase):
              _verifier('REFUSED', ('DEFECT',))),
             (70, None, {'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-6'},
              _verifier('REFUSED', ('PASSED', 'FAILED', 'DEFECT'))),
-            (70, None, _error(), _verifier('REFUSED', CALL_RESULTS)),
+            (70, None, REFUSAL, _verifier('REFUSED', CALL_RESULTS)),
         ]
         for code, execution, error, verifier in cases:
             with self.subTest(code=code, channel=verifier['channel'], calls=len(verifier['calls'])):
@@ -1625,7 +1633,7 @@ class CheckReportTests(unittest.TestCase):
         for name, verifier in cases.items():
             with self.subTest(case=name):
                 expected = ([FORM_FAILS] + ([CHANNEL_FAILS] if name.startswith('NOT_PROVIDED') else [])
-                            + ([REFUSED_FAILS] if name.startswith('REFUSED') else []))
+                            + ([REFUSED_FAILS, REFUSED_TYPE_FAILS, REFUSED_GATES_FAILS] if name.startswith('REFUSED') else []))
                 report = self._promote_2(0, verifier, execution=_execution(('PROMOTED',)))
                 code, summary, out = self._run('promote', report, label='3-promote')
                 self.assertEqual((code, summary['failed']), (1, expected))
@@ -1748,56 +1756,136 @@ class CheckReportTests(unittest.TestCase):
         """§9.9, item 6 (L908): a refusal reaches the CLI as a 70 (§8.5) with execution null, and the section lists
         the calls up to the refused one, which is last and DEFECT. REFUSED in any other place is refused."""
         P, R, U = 'PROMOTED', 'REFUSED', 'UNRESOLVED'
-        error = {'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-4'}
+        error = REFUSAL
+        # At 0, 1 and 3 the error is null (§8.5), so the type of the refusal is missing too (the increment, block 9);
+        # a last call PASSED or FAILED carries gates, which the refused call cannot (block 9).
+        no_type, gates = [REFUSED_FAILS, REFUSED_TYPE_FAILS], [REFUSED_FAILS, REFUSED_GATES_FAILS]
         cases = [
-            ('exit 0', 0, None, dict(execution=_execution((P,))), ('PASSED', 'DEFECT')),
-            ('exit 1', 1, None, dict(execution=_execution((P, R))), ('PASSED', 'DEFECT')),
-            ('exit 3', 3, None, dict(execution=_execution((P, U))), ('DEFECT',)),
-            ('exit 70 with an execution', 70, error, dict(execution=_execution((P,))), ('PASSED', 'DEFECT')),
-            ('exit 70 with no call', 70, error, {}, ()),
+            ('exit 0', 0, None, dict(execution=_execution((P,))), ('PASSED', 'DEFECT'), no_type),
+            ('exit 1', 1, None, dict(execution=_execution((P, R))), ('PASSED', 'DEFECT'), no_type),
+            ('exit 3', 3, None, dict(execution=_execution((P, U))), ('DEFECT',), no_type),
+            ('exit 70 with an execution', 70, error, dict(execution=_execution((P,))), ('PASSED', 'DEFECT'),
+             [REFUSED_FAILS]),
+            ('exit 70 with no call', 70, error, {}, (), gates),
         ]
-        cases += [(f'exit 70, the last call {result}', 70, error, {}, ('PASSED', result))
+        cases += [(f'exit 70, the last call {result}', 70, error, {}, ('PASSED', result),
+                   gates if result in ('PASSED', 'FAILED') else [REFUSED_FAILS])
                   for result in CALL_RESULTS if result != 'DEFECT']
-        cases.append(('exit 70, DEFECT before the last', 70, error, {}, ('DEFECT', 'PASSED')))
+        cases.append(('exit 70, DEFECT before the last', 70, error, {}, ('DEFECT', 'PASSED'), gates))
         # The exit alone: coherent reports with no execution and the last call DEFECT, at a code other than 70.
-        cases += [('exit 1, BLOCKED, no execution', 1, None, dict(execution=None), ('PASSED', 'DEFECT')),
-                  ('exit 3, PLAN, no plan', 3, _error('PLAN'), dict(plan=False), ('DEFECT',)),
-                  ('exit 2, RELEASE, no plan', 2, _error('RELEASE'), dict(plan=False), ('PASSED', 'DEFECT'))]
-        for name, code, error_, blocks, results in cases:
+        cases += [('exit 1, BLOCKED, no execution', 1, None, dict(execution=None), ('PASSED', 'DEFECT'), no_type),
+                  ('exit 3, PLAN, no plan', 3, _error('PLAN'), dict(plan=False), ('DEFECT',), no_type),
+                  ('exit 2, RELEASE, no plan', 2, _error('RELEASE'), dict(plan=False), ('PASSED', 'DEFECT'), no_type)]
+        for name, code, error_, blocks, results, expected in cases:
             with self.subTest(case=name):
                 report = self._promote_2(code, _verifier('REFUSED', results), error_, **blocks)
                 if name.startswith('exit 1, BLOCKED'):
                     report['plan']['status'], report['gates'] = 'BLOCKED', None
                 checker, summary, out = self._run('promote', report, code, label='3-promote')
                 if blocks.get('plan', True):
-                    self.assertEqual((checker, summary['failed']), (1, [REFUSED_FAILS]))
+                    self.assertEqual((checker, summary['failed']), (1, expected))
                 else:  # a promote without a plan also fails the plan checks of the GO (see the 6a test above)
-                    self.assertEqual([item for item in summary['failed'] if item in VERIFIER_CHECKS], [REFUSED_FAILS])
+                    self.assertEqual([item for item in summary['failed'] if item in VERIFIER_CHECKS], expected)
                 self.assertIn(f'::error::inconsistent report: {REFUSED_FAILS}', out)
         report = self._promote_2(70, _verifier('REFUSED', ('PASSED', 'FAILED', 'DEFECT')), error)
         self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [])
 
     def test_6c_what_the_item_6_rule_does_not_read(self):
-        """The owner's rule (round 83, item 12) is the exit, the execution and the last call. It does not read
-        error.type, the gates of the refused call nor the results before it: those hold here."""
+        """The owner's rule (round 83, item 12, and block 9) is the exit, the execution, the last call, the type of the
+        error both ways and the gates of the refused call. It does not read the results before the refused call, their
+        gates, nor the detail of the error: those hold here."""
         P = 'PROMOTED'
         sections = {
-            'error.type other than VerifierEvidenceError': (_error(), ('PASSED', 'DEFECT')),
-            'error.type null': ({'kind': 'DEFECT', 'type': None, 'detail': 'x'}, ('DEFECT',)),
-            'a DEFECT before the refused one': (_error(), ('DEFECT', 'DEFECT')),
-            'every result before the refused one': (_error(), CALL_RESULTS),
+            'a DEFECT before the refused one': (REFUSAL, ('DEFECT', 'DEFECT')),
+            'every result before the refused one': (REFUSAL, CALL_RESULTS),
+            'any detail of the error': (dict(REFUSAL, detail='another rule'), ('PASSED', 'DEFECT')),
+            'a null detail of the error': (dict(REFUSAL, detail=None), ('DEFECT',)),
         }
         for name, (error, results) in sections.items():
             with self.subTest(case=name):
                 report = self._promote_2(70, _verifier('REFUSED', results), error)
                 self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [])
-        with_gates = _verifier('REFUSED', ('PASSED', 'DEFECT'))
-        with_gates['calls'][1]['gates'] = [{'detail': None, 'gate': 'TRUST', 'status': 'PASSED'}]
-        report = self._promote_2(70, with_gates, _error())
-        self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [])
         # PROVIDED with a last call DEFECT, at exit 0, is the barrier's matter, not this rule's.
         report = self._promote_2(0, _verifier('PROVIDED', ('PASSED', 'DEFECT')), execution=_execution((P,)))
         self.assertEqual(self._run('promote', report, label='3-promote')[1]['failed'], [])
+
+    def test_6c_refused_requires_the_type_of_the_refusal(self):
+        """Block 9, the first way: §9.9, item 6 (L908) records the refusal with error.type VerifierEvidenceError. A
+        REFUSED section with any other error at 70 is refused: a null type, another type, another case, spaces, a
+        type that is not a text, or a null error (which also breaks the error of a 70, §8.5)."""
+        types = [None, 'OtherError', 'verifierevidenceerror', 'VerifierEvidenceError ', ' VerifierEvidenceError',
+                 'VerifierEvidence', 1, True, ['VerifierEvidenceError'], {'name': 'VerifierEvidenceError'}]
+        for value in types:
+            with self.subTest(type=value):
+                report = self._promote_2(70, _verifier('REFUSED', ('PASSED', 'DEFECT')), dict(REFUSAL, type=value))
+                checker, summary, out = self._run('promote', report, 70, label='3-promote')
+                self.assertEqual((checker, summary['failed']), (1, [REFUSED_TYPE_FAILS]))
+                self.assertIn(f'::error::inconsistent report: {REFUSED_TYPE_FAILS}', out)
+        report = self._promote_2(70, _verifier('REFUSED', ('PASSED', 'DEFECT')), None)
+        failed = self._run('promote', report, 70, label='3-promote')[1]['failed']
+        self.assertEqual([item for item in failed if item in VERIFIER_CHECKS], [REFUSED_TYPE_FAILS])
+        self.assertIn('error agrees with exit_code', failed)
+
+    def test_6c_the_type_of_the_refusal_requires_refused(self):
+        """Block 9, the other way: error.type VerifierEvidenceError only with a REFUSED section, in a schema 2 report of
+        any mode. With PROVIDED, NOT_PROVIDED or a null verifier it is refused; a schema 1 report has no verifier and
+        is not read by this check."""
+        P = 'PROMOTED'
+        sections = {'PROVIDED': (_verifier('PROVIDED', ('PASSED', 'DEFECT')), [TYPE_ONLY_FAILS]),
+                    'NOT_PROVIDED': (_verifier('NOT_PROVIDED', ('DEFECT',)), [TYPE_ONLY_FAILS, CHANNEL_FAILS]),
+                    'a null verifier': (None, [TYPE_ONLY_FAILS])}
+        for name, (section, expected) in sections.items():
+            with self.subTest(promote=name):
+                report = self._promote_2(70, section, REFUSAL)
+                checker, summary, out = self._run('promote', report, 70, label='3-promote')
+                self.assertEqual((checker, summary['failed']), (1, expected))
+                self.assertIn(f'::error::inconsistent report: {TYPE_ONLY_FAILS}', out)
+        # The same with an execution: PROVIDED at 0 with the type of the refusal (an error at 0 also breaks §8.5).
+        report = self._promote_2(0, _verifier(), REFUSAL, execution=_execution((P,)))
+        failed = self._run('promote', report, label='3-promote')[1]['failed']
+        self.assertEqual([item for item in failed if item in VERIFIER_CHECKS], [TYPE_ONLY_FAILS])
+        # Every mode of a schema 2 report: the verifier is null there (the 6a), and the type of the refusal is refused.
+        for mode, label, report in self._modes_2():
+            with self.subTest(mode=mode):
+                report = copy.deepcopy(report)
+                report['error'] = dict(REFUSAL)
+                code = report['exit_code']
+                failed = self._run(mode, report, code, label=label)[1]['failed']
+                self.assertEqual([item for item in failed if item in VERIFIER_CHECKS], [TYPE_ONLY_FAILS])
+        # A schema 1 report is not read by the check: the type adds no failure of it.
+        report = self._promote_2(70, None, REFUSAL)
+        del report['verifier']
+        report['schema_version'] = 1
+        failed = self._run('promote', report, 70, label='3-promote')[1]['failed']
+        self.assertNotIn(TYPE_ONLY_FAILS, failed)
+        self.assertEqual(failed, [])
+
+    def test_6c_the_refused_call_has_no_gates(self):
+        """Block 9, and §9.9, item 6 (L908) and §9.8 (L870): the refused call, the last one, has gates []. The calls
+        before it keep the gates the use case received, or none after an exception."""
+        TRUST = {'detail': None, 'gate': 'TRUST', 'status': 'PASSED'}
+        refused_gates = [[TRUST], [TRUST, dict(TRUST, gate='SCAN')], [{'detail': 'x', 'gate': 'TRUST', 'status': 'FAILED'}]]
+        for gates in refused_gates:
+            with self.subTest(gates=gates):
+                section = _verifier('REFUSED', ('PASSED', 'DEFECT'))
+                section['calls'][1]['gates'] = gates
+                report = self._promote_2(70, section, REFUSAL)
+                checker, summary, out = self._run('promote', report, 70, label='3-promote')
+                self.assertEqual((checker, summary['failed']), (1, [REFUSED_GATES_FAILS]))
+                self.assertIn(f'::error::inconsistent report: {REFUSED_GATES_FAILS}', out)
+        for results in (('DEFECT',), ('PASSED', 'FAILED', 'DEFECT'), ('INDETERMINATE', 'STOPPED', 'DEFECT')):
+            with self.subTest(results=results):
+                report = self._promote_2(70, _verifier('REFUSED', results), REFUSAL)
+                self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [])
+
+    def test_6c_the_kind_of_the_refusal_comes_from_the_exit(self):
+        """The reader of KI-34 also asks error.kind DEFECT. Here it needs no rule of its own: a 70 only agrees with the
+        kind DEFECT (ERROR_CODES, error_agrees, §8.5), and REFUSED needs a 70, so any other kind fails that check."""
+        for kind in ('PLAN', 'GATES', 'CONFIGURATION', None):
+            with self.subTest(kind=kind):
+                report = self._promote_2(70, _verifier('REFUSED', ('PASSED', 'DEFECT')), dict(REFUSAL, kind=kind))
+                failed = self._run('promote', report, 70, label='3-promote')[1]['failed']
+                self.assertEqual(failed, ['error agrees with exit_code'])
 
 class OptionBWorkflowTests(unittest.TestCase):
     """Static checks of the option-B steps: least-privilege layouts, trusted root, DB origin, netns."""
