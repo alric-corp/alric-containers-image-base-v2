@@ -154,14 +154,14 @@ class ContractInventoryTests(unittest.TestCase):
         self.assertEqual((group, tuple(inside), tuple(outside)), STATED)
         self.assertFalse(set(inside) & set(outside))
 
-    def test_a_contract_without_the_inventory_or_with_it_twice_is_refused(self):
+    def test_an_inventory_not_stated_once_in_the_one_10_6_is_refused(self):
         text = CONTRACT.read_text(encoding='utf-8')
         sentence = INVENTORY.search(text).group(0)
         heading = re.search(r'(?m)^### 10\.6 .*$', text).group(0)
         variants = (text.replace(sentence, ''), text.replace(sentence, sentence + ' ' + sentence),
                     text.replace(heading, '### 10.6b'), text.replace('`sign-dev`, ', 'sign-dev, '),
                     text.replace(sentence, '').replace(heading, sentence + '\n\n' + heading),
-                    text.replace(heading, '### 10.6 Outra seção\n\nTexto.\n\n' + heading))
+                    text + '\n### 10.6 Outra seção\n\nTexto.\n\n### 10.99 Fim\n')
         for broken in variants:
             with self.subTest(length=len(broken)), self.assertRaises(AssertionError):
                 contract_inventory(broken)
