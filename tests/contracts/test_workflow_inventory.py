@@ -168,6 +168,9 @@ class ContractInventoryTests(unittest.TestCase):
 
 
 class WorkflowInventoryTests(unittest.TestCase):
+    """Each case changes a copy of the workflows of this commit and expects only the problems its change
+    adds, so a drift of the real files fails test_the_workflows_of_this_commit_match_the_inventory alone."""
+
     def setUp(self):
         self.contract = CONTRACT.read_text(encoding='utf-8')
         self.fresh()
@@ -177,6 +180,7 @@ class WorkflowInventoryTests(unittest.TestCase):
         self.addCleanup(holder.cleanup)
         self.copy = Path(holder.name) / 'workflows'
         shutil.copytree(WORKFLOWS, self.copy)
+        self.baseline = inventory_problems(self.copy, self.contract)
 
     def edit(self, name, old, new):
         path = self.copy / name
@@ -185,7 +189,7 @@ class WorkflowInventoryTests(unittest.TestCase):
         path.write_text(text.replace(old, new), encoding='utf-8')
 
     def problems(self):
-        return inventory_problems(self.copy, self.contract)
+        return [problem for problem in inventory_problems(self.copy, self.contract) if problem not in self.baseline]
 
     def test_the_workflows_of_this_commit_match_the_inventory(self):
         self.assertEqual(inventory_problems(WORKFLOWS, self.contract), [])
