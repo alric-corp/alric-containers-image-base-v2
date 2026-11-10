@@ -199,7 +199,7 @@ Cada gate diz a evidência exigida, o estado atual com a fonte, a situação, o 
 | Evidência exigida | **[REQ]** PR mergeado em `main` com CI verde, cobrindo ADR-0001, `CONTRIBUTING.md`, proteção de branch, IaC e IAM versionados, operator com read-back independente e histórico publicado {RM:24} |
 | Estado atual | a IN-17 lista R7-01 a R7-08 e registrou, na data dela, nenhum item cumprido {I17:870}. Depois dela, a IaC entrou no `develop` e o `develop` foi publicado (L-02). Seguem ausentes a `main` e o PR (L-08, L-09), a proteção (L-03) e o CI, que não dispara na `main` {I17:86} |
 | Situação | **LACUNA** |
-| Responsável | IN-17 (plano), IN-13 (CI), [IN-14](https://github.com/alric-corp/alric-containers-image-base-v2/issues/29) (ADR-0001 e `CONTRIBUTING.md`), KI-09 (read-back da operator) {I17:874-881}; owner decide a DEC-19, a DEC-20 e a D-IN17-1 |
+| Responsável | IN-17 (plano), IN-13 (CI), [IN-14](https://github.com/alric-corp/alric-containers-image-base-v2/issues/29) (ADR-0001 e `CONTRIBUTING.md`), KI-09 (read-back da operator) {I17:874-881}; a DEC-19 e a DEC-20 estão decididas (§8.2); owner decide a D-IN17-1 |
 | Ponto de parada | cada passo que escreve no remoto precisa de autorização própria ou da regra da DEC-08 {I17:710} |
 | Janela | nenhuma janela AWS; as autorizações do GitHub são as do plano da IN-17 |
 | Resultado esperado do ensaio | o PR de R7 mergeado e os `check-runs` verdes, lidos pelo Codex. Este plano não define nem antecipa os passos da IN-17 |
@@ -413,9 +413,9 @@ São passos planejados. **Nada é habilitado por este documento.** Cada passo di
 | Decisão | Tema | Estado | Gate |
 | --- | --- | --- | --- |
 | D8 / DEC-16 | revisor humano em HOM {DP:62} | aberta {LEV:123-124} | GR-3 |
-| D10 / DEC-20 | convenção de commits e `CONTRIBUTING.md` {DP:64} | aberta {LEV:132-133} | GR-7 |
+| D10 / DEC-20 | convenção de commits e `CONTRIBUTING.md` {DP:64} | **decidida**, opção (a) ([registro do #29](https://github.com/alric-corp/alric-containers-image-base-v2/issues/29#issuecomment-6591821983), 2026-11-03) | GR-7 |
 | D12 / DEC-18 | SBOM Analytics e HGC-04 {DP:66} | aberta {LEV:129-130}; exclusão não aprovada {I18:152} | §8.3 |
-| D7 / DEC-19 | ADR-0001 | aberta {LEV:132-133} | GR-7 |
+| D7 / DEC-19 | ADR-0001 | **decidida**, opção (a) ([registro do #29](https://github.com/alric-corp/alric-containers-image-base-v2/issues/29#issuecomment-6591821983), 2026-11-03) | GR-7 |
 | D5 | produtores aceitos | **decidida**, opção A ([#12 §10](https://github.com/alric-corp/alric-containers-image-base-v2/issues/12)); registro no roadmap pendente {RM:172} | GR-2 |
 | DEC-08 | publicação do `develop` | **decidida** | GR-7, F3 |
 | DEC-31 | Settings | **(a) em princípio**, sem aplicação | GR-7 |
@@ -453,7 +453,7 @@ Nenhuma DEC do levantamento nem decisão de entrega aceita cobre os temas abaixo
 | --- | --- | --- | --- |
 | D-KI38-1 | Janela e forma do GO da entrada em operação | (a) um GO único para todos os ambientes, sobre o checklist do §8.5, válido para o SHA, a configuração e as evidências citadas; (b) um GO por ambiente, DEV antes de HOM, o que exige emenda do §1 do roadmap {RM:14} | (a): é o que o §1 do roadmap pede |
 | D-KI38-2 | Consumidores: quais, em que ordem, de qual ambiente e por qual referência | referência: (a) digest pinado; (b) tag `stable`; (c) por consumidor. Ambiente: DEV, HOM ou ambos | (a): o verificador da V2 trabalha por digest exato, nunca por tag {C14:14}, e uma promoção legítima durante a adoção não move um consumidor pinado. Com (b), a adoção exige congelar as promoções (§5) |
-| D-KI38-3 | Critérios de ativação do cron | (a) nenhum cron por ora: só dispatch em janela. Como adiamento, o componente cron de GR-6 continua em LACUNA; excluir o cron da definição de pronto exige emenda explícita do R6 {RM:23}; (b) cron só de leitura, como a saúde, depois dos runs manuais; (c) cron de escrita, com emenda da CL-09 §10 | (b), enquanto lease e fencing estiverem OPEN {CL09:1033} |
+| D-KI38-3 | Critérios de ativação do cron | (a) nenhum cron por ora: só dispatch em janela. Como adiamento, o componente cron de GR-6 continua em LACUNA; excluir o cron da definição de pronto exige emenda explícita do R6 {RM:23}; (b) cron só de leitura, como a saúde, depois dos runs manuais; (c) cron de escrita, com emenda da CL-09 §10 | **decidida** pelo owner: (a) ([OWNER_DECISION no #53](https://github.com/alric-corp/alric-containers-image-base-v2/issues/53#issuecomment-6725476071), registrada em 2026-11-08). Adiamento: só dispatch em janela; o cron continua no R6 {RM:23}, o componente cron de GR-6 continua em LACUNA (§5.2) e a decisão não habilita agendamento |
 | D-KI38-4 | Confirmar as exclusões do §1 do roadmap que não têm DEC: paralelismo físico e site | (a) confirmar fora do pronto; (b) exigir antes do GO | (a), registrada pelo owner, como pede a IN-18 para a D12 |
 | D-KI38-5 | Gatilho e autoridade do rollback depois do GO | (a) o owner decide cada rollback e abre a janela; (b) uma autorização prévia do owner para um alvo nomeado e um prazo, com emenda da CL-09 §10 | (a), até a KI-29 aceita |
 
