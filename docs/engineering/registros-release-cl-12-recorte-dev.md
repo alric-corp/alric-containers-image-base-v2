@@ -105,14 +105,19 @@ escrita:
    soak é 0, mas o valor ficaria errado; em HOM seria um atalho do soak).
 3. Instala a CLI pinada (CL-17 §5) e compõe o caminho só de registros.
 4. `distroless-factory approve` relê o Release pelo identificador exato e **recusa, antes de
-   escrever**, se ele não existir, se a unidade não for `go1-26`, se os membros não forem
-   exatamente `go1-26` e `go1-26-dev`, ou se algum digest diferir dos dois digests digitados
-   (`--go-digest`/`--go-dev-digest`). Só então grava a aprovação create-once, ligada à release e ao
-   aprovador (`login:actor_id`), e a relê.
+   escrever**, se ele não existir, se não for uma unidade do catálogo, se os membros não forem
+   exatamente os que o catálogo dá a essa unidade, ou se algum digest dado, por membro, diferir do
+   registrado. Os digests vêm em `--member-digest NOME=sha256:<64 hex>`, um por membro da unidade,
+   sem nome faltando, sobrando ou repetido; `--go-digest`/`--go-dev-digest` são apelidos dos dois
+   membros da `go1-26` e valem só para essa unidade, até o workflow passar a usar
+   `--member-digest`. Só então grava a aprovação create-once, ligada à release e ao aprovador
+   (`login:actor_id`), e a relê. O que esta conferência não cobre (lição 4): o catálogo é o do
+   binário instalado, e a política de promoção (`policies/promotion/DEV.json`) é outra coisa e não
+   é conferida aqui.
 
 **Vínculo (manifestação explícita, lição 4).** O registro de aprovação mantém os campos da CL-12
 (schema inalterado). A evidência do run — step summary e o relatório enviado — registra a release,
-os dois digests, o **SHA-256 dos bytes do Release relido**, o actor id e o login do Owner. O digest
+o digest de cada membro, o **SHA-256 dos bytes do Release relido**, o actor id e o login do Owner. O digest
 e o instante não são mais digitados livremente: os digests são conferidos contra o Release
 registrado, e o instante vem do `run_started_at`.
 
