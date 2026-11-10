@@ -506,8 +506,9 @@ class SchemaTwoTests(unittest.TestCase):
 
     A schema 2 report with a well-formed ``verifier`` section reads as the same report in schema 1: the
     section gives no signal. A section outside the form of §9.8, outside its minimal coherence with the
-    report, with the channel ``NOT_PROVIDED``, or null in a ``promote`` that ended 0, 1 or 3 (CL-09 L857 and
-    §7.4, owner decision on #97) makes the report INDETERMINATE."""
+    report, with the channel ``NOT_PROVIDED``, null in a ``promote`` that ended 0, 1 or 3 (CL-09 L857 and §7.4,
+    owner decision on #97) or 2 with ``RELEASE`` (§7.3, owner decision on #103), or with a blank ``detail`` in a
+    FAILED gate (``strip()``, as ``GateResult`` and the 6c, #103) makes the report INDETERMINATE."""
 
     def promote(self, name):
         return json.loads((FIXTURES / 'reports' / f'{name}.promote.json').read_bytes())
@@ -605,23 +606,63 @@ class SchemaTwoTests(unittest.TestCase):
                 two = read(observation(name), inspect=Read.of(body(dict(inspect, schema_version=2, verifier=None))))
                 self.assertEqual(render(two), render(one))
 
-    def test_a_null_section_outside_exits_0_1_and_3_reads_as_before(self):
-        # Declared limit (owner decision on #97): the rule names 0, 1 and 3. A 2 with RELEASE comes after the
-        # composition (CL-09 §7.3) and a 70 before or after it (§8.5); their null section is read as before.
-        release = self.promote('H-1')
-        no_plan(release, 2, 'RELEASE', None)
-        release.update(execution=None)
+    def test_a_promote_that_ended_2_with_release_without_its_section_is_refused(self):
+        # CL-09 §7.3 (L570): the release is resolved after the composition, so a promote that ended 2 with RELEASE
+        # (§8.5, L657) has its section as an object (L857); null there is refused (owner decision on #103).
+        for name in ('H-1', 'F-1', 'F-2'):
+            with self.subTest(scenario=name):
+                one = self.promote(name)
+                no_plan(one, 2, 'RELEASE', None)
+                one.update(execution=None)
+                self.assert_read(name, one, dict(one, schema_version=2, verifier={'calls': [], 'channel': 'PROVIDED'}))
+                self.assert_refused(name, dict(one, schema_version=2, verifier=None))
+
+    def test_a_null_section_before_the_composition_or_at_70_reads_as_before(self):
+        # Declared limit: a promote that ended 2 before the composition existed (CONFIGURATION or PREFLIGHT, before
+        # step 8 of §4.2) has a null section (L857), and a 70 may come before or after the composition (§8.5); the
+        # exit alone does not say which. Their null section is read as before. (Was ..._outside_exits_0_1_and_3_...)
+        configuration = self.promote('H-1')
+        no_plan(configuration, 2, 'CONFIGURATION', 'ConfigurationError')
+        configuration.update(execution=None)
+        preflight = self.promote('H-1')
+        no_plan(preflight, 2, 'PREFLIGHT', 'PreflightRefused')
+        preflight.update(execution=None, preflight=dict(preflight['preflight'], result='MISMATCH'))
         after = refused(self.promote('H-1'))
         after.update(verifier=None, error=dict(after['error'], type='RuntimeError'))
         before = self.promote('H-1')
         no_plan(before, 70, 'DEFECT', 'RuntimeError')
         before.update(execution=None, configuration=None, preflight=None)
-        for case, two in {'2 with RELEASE': release, '70 after the composition': after,
-                          '70 before the composition': before}.items():
+        for case, two in {'2 with CONFIGURATION': configuration, '2 with PREFLIGHT': preflight,
+                          '70 after the composition': after, '70 before the composition': before}.items():
             with self.subTest(case=case):
                 two = dict(two, schema_version=2, verifier=None)
                 one = {key: value for key, value in two.items() if key != 'verifier'}
                 self.assert_read('H-1', dict(one, schema_version=1), two)
+
+    def test_a_failed_gate_with_a_blank_detail_is_refused(self):
+        # GateResult requires non-blank text in FAILED (lifecycle.model._text: ``strip() != ''``), as the 6c does
+        # (owner decision on #103). The rule is str.strip(), so a Unicode space is blank too.
+        blanks = {'empty': '', 'a space': ' ', 'a tab': '\t', 'a newline': '\n', 'a mix': ' \t\r\n\x0b\x0c ',
+                  'a no-break space': '\xa0', 'an ideographic space': '\u3000'}
+        for gate in ('TRUST', 'SCAN'):
+            for name, blank in blanks.items():
+                with self.subTest(gate=gate, detail=name):
+                    self.assert_refused('F-1', verified(self.promote('F-1'), failed={'python3-13': (gate, blank)}))
+
+    def test_a_failed_gate_with_text_reads_as_before(self):
+        for gate in ('TRUST', 'SCAN'):
+            for detail in ('critical finding', '  critical finding\n', '\xa0x\xa0', '.'):
+                with self.subTest(gate=gate, detail=detail):
+                    two = verified(self.promote('F-1'), failed={'python3-13': (gate, detail)})
+                    self.assert_read('F-1', self.promote('F-1'), two)
+
+    def test_a_passed_gate_with_any_detail_is_refused_as_before(self):
+        # Only FAILED carries a detail; a PASSED gate with text, blank or empty, is refused before and after #103.
+        for detail in ('ok', ' ', ''):
+            with self.subTest(detail=repr(detail)):
+                two = verified(self.promote('F-1'))
+                call(two)['gates'][0].update(detail=detail)
+                self.assert_refused('F-1', two)
 
     def test_not_provided_is_indeterminate(self):
         # CL-09 §9.9, item 7: only the injected stand-in has no channel, and the absence of evidence is never

@@ -38,8 +38,9 @@ How the classification decides, and what sustains each part:
      CL-09 §9.8 and its minimal coherence with the rest of the report (see ``_verifier``);
      ``NOT_PROVIDED`` is INDETERMINATE, since it exists only with the injected stand-in and the
      absence of evidence is never success (CL-09 §9.9, item 7); and a ``promote`` that ended 0, 1
-     or 3 ran after the composition (CL-09 §7.4), where the section is an object (CL-09 L857), so
-     a null section there is INDETERMINATE;
+     or 3 (CL-09 §7.4), or 2 with ``RELEASE`` (the release is resolved after the composition, §7.3),
+     ran after the composition, where the section is an object (CL-09 L857), so a null section
+     there is INDETERMINATE;
   2. *aggregate*: ``passed`` is what CL-09 §6.2 gives to the checks, and the exit code, its
      ``outcome`` and the ``error`` are what CL-09 §7.4, §8 and §9.2 give to that ``passed`` and
      to the rest of the report, for every ``passed``, ``true`` included: the plan by §8.2, the
@@ -65,10 +66,10 @@ How the classification decides, and what sustains each part:
   workflow (A-7) is the caller's binding; and the reading by the ports (D-KI33-5 (b) by the
   ports only, D-KI33-6 (b)) and D-KI33-5 (c) are outside this module. The ``verifier`` section
   gives no signal: the exit code 2 of a promote refused for want of the evidence channel is a
-  later item of KI-33 and KI-34, outside this cut. A null section is refused only in a promote
-  that ended 0, 1 or 3 (owner decision of 2026-11-10 on #97); in a promote that ended 2 or 70
-  it is read as before, though a 2 with ``RELEASE`` comes after the composition (CL-09 §7.3)
-  and a 70 may come before or after it (§8.5).
+  later item of KI-33 and KI-34, outside this cut. A null section is refused in a promote that
+  ended 0, 1 or 3 (owner decision on #97) or 2 with ``RELEASE`` (owner decision on #103); in a
+  promote that ended 2 before the composition (``CONFIGURATION``, ``PREFLIGHT``) or 70 it is read
+  as before, since a 70 may come before or after the composition (CL-09 §8.5).
 - **Run status (SH-01).** A hold of a run read as in progress is IN_PROGRESS. A run read as
   not in progress before the ``inspect`` began left the hold behind: FAILURE. Read after it
   began, it may have ended between the two readings: INCONCLUSIVE. Without the status, the
@@ -758,8 +759,9 @@ def _verifier(value, command, environment, op_id, exit_code, error, execution):
 
     - ``null`` is the section of ``plan``, of ``reconcile`` and of any invocation that ended
       before the composition existed; ``plan`` and ``reconcile`` never call ``verify``. A
-      ``promote`` calls ``compose`` before ``plan_promotion`` (§7.4), so one that ended 0, 1 or 3
-      ran after the composition and its section is an object (L857): null there is refused.
+      ``promote`` calls ``compose`` before ``plan_promotion`` (§7.4) and resolves the release after
+      it (§7.3), so one that ended 0, 1 or 3, or 2 with ``RELEASE``, ran after the composition and
+      its section is an object (L857): null there is refused.
     - Each call is bound to the report: ``sequence`` 1, 2, 3… in order, and the environment and
       ``op_id`` of the report (§9.8).
     - ``REFUSED`` if and only if the report is the refusal of §9.9, item 6: exit 70 with
@@ -773,14 +775,16 @@ def _verifier(value, command, environment, op_id, exit_code, error, execution):
     composition applies before the use case receives the gates; repeating them here would bind
     the reader to the backend. That the evidence is true, and that the free text of ``detail``
     and of the base ``digest`` holds no secret, are the backend's (§9.8, declared limit). A null
-    section in a promote that ended 2 or 70 is read: the owner's rule names 0, 1 and 3 only,
-    though a 2 with ``RELEASE`` comes after the composition (§7.3) and a 70 may come before or
-    after it (§8.5). No value of this section reaches the health report."""
+    section in a promote that ended 2 before the composition (``CONFIGURATION``, ``PREFLIGHT``) or
+    70 is read: a 70 may come before or after the composition (§8.5), and the exit alone does not
+    say which. No value of this section reaches the health report."""
     refusal = error is not None and error['type'] == 'VerifierEvidenceError'
     if value is None:
         _check(not refusal)
-        # CL-09 L857 and §7.4 at 879b339f: a promote that ended 0, 1 or 3 ran after the composition.
-        _check(command != 'promote' or exit_code not in (0, 1, 3))
+        # CL-09 L857, §7.3 and §7.4 at 879b339f: a promote that ended 0, 1 or 3, or 2 with RELEASE, ran after
+        # the composition.
+        release = exit_code == 2 and error is not None and error['kind'] == 'RELEASE'
+        _check(command != 'promote' or not (exit_code in (0, 1, 3) or release))
         return
     _check(command == 'promote')
     section = _object(value, _VERIFIER)
@@ -811,8 +815,9 @@ def _call(value, sequence, environment, op_id, channel):
         gate = _object(item, _GATE)
         status = _enum(gate['status'], GateStatus)
         detail = gate['detail']
-        # ``detail`` only in FAILED, the text the use case receives (GateResult requires it there).
-        _check(isinstance(detail, str) and detail != '' if status is GateStatus.FAILED else detail is None)
+        # ``detail`` only in FAILED, the text the use case receives: non-blank after ``strip()``, as GateResult
+        # requires it there (``lifecycle.model._text``).
+        _check(isinstance(detail, str) and detail.strip() != '' if status is GateStatus.FAILED else detail is None)
         gates.append((_enum(gate['gate'], Gate), status))
     if result in ('PASSED', 'FAILED'):
         # Exactly one TRUST and one SCAN, in the order returned; FAILED if either is, else PASSED.
