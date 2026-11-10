@@ -18,12 +18,22 @@ DEC-35, the parts this check enforces:
   per-architecture SPDX SBOM on its platform manifest digest (DEC-35 point 4);
 - fail closed when the signature or any attestation does not verify or is absent.
 
-The cosign process runs through the same injected ``runner`` the verifier uses for its tools, so
-it inherits the E5/E1 confinement the transport declares (owner's pending decision); this module
-never passes a secret on the command line (CL-14 §5.1). A tool that cannot run, ends non-zero,
-or whose output cannot be read is ``not satisfied`` with a reason — never satisfied. This module
-reproduces no text the tool printed (it could carry data from the registry): the reason is this
-module's own.
+The cosign process runs through the same injected ``runner`` the verifier uses for its tools, and
+each run passes the same checks as the verifier's own runs (``verifier.py`` ``_run``): before it,
+the transport must declare E5 (``registry_contact_confined``; the runs carry no secret, so E1 is
+not needed); after it, the completion must carry ``isolated_untouched`` and E5. This module never
+passes a secret on the command line (CL-14 §5.1).
+
+Classification of a run (CL-14 §2.3; §8.4 and divergences X-1 and X-2 of the CL-14 increment-2
+text; ARG-CP-P2-01): a run that ended with its proofs and a non-zero exit is ``not satisfied``
+(the gate is FAILED). A run that could not be asked for, did not end, answered with something
+else or ended without its proofs raises ``Indeterminate``: nothing was verified. An absent or
+invalid input (the reference, a resolver or what it returned) is still ``not satisfied`` with a
+reason; its reclassification as ``Indeterminate`` is divergence X-5, assigned to KI-20 part 2.
+This module reproduces no text the tool printed (it could carry data from the registry): the
+reason is this module's own. Not covered: cosign v3.1.3 documents no distinct exit code for "did
+not verify" and "internal error over valid inputs", so an internal error over present inputs
+stays FAILED (fail-closed).
 
 shortcut: keyless verification here checks identity + issuer + the two attestations by digest;
 it does not re-pin the Fulcio/Rekor roots in code (the trusted root is a workflow input per the
@@ -32,9 +42,10 @@ E5/E1 decision). Revisit when the confinement mechanism is chosen.
 from dataclasses import dataclass
 import re
 
-from distroless_factory.adapters.verifier import Conclusion, Tool, ToolCall, ToolCompletion
+from distroless_factory.adapters.verifier import Conclusion, Proof, Tool, ToolCall, ToolCompletion
 from distroless_factory.lifecycle.identity import ProducerIdentity
 from distroless_factory.lifecycle.model import Environment, ImageCandidate
+from distroless_factory.lifecycle.ports import Indeterminate
 
 # The only accepted OIDC issuer: GitHub Actions. No other issuer, no wildcard (DEC-35).
 GITHUB_OIDC_ISSUER = 'https://token.actions.githubusercontent.com'
@@ -46,6 +57,11 @@ PROVENANCE_PREDICATE = 'slsaprovenance'
 _IDENTITY = re.compile(
     r'https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@[^\s]+')
 _REFERENCE = re.compile(r'[^\s]+@sha256:[0-9a-f]{64}')
+
+
+def _not_concluded(why):
+    """``Indeterminate`` with this module's text: nothing was verified (CL-14 §2.3)."""
+    return Indeterminate(f'TrustCheck: {why}')
 
 
 @dataclass(frozen=True)
@@ -215,19 +231,39 @@ class CosignTrustCheck:
         return resolved, None
 
     def _run(self, arguments):
-        """Run cosign with these arguments; True on exit 0, else a short reason (this module's text)."""
+        """True on a proven exit 0; a short reason on a proven non-zero exit; else ``Indeterminate``.
+
+        The checks of the verifier's own runs (``verifier.py`` ``_run``; X-1 and X-2). Before the
+        run: the transport declares E5, or the run is not asked for. After it: a ``ToolCompletion``
+        with ``isolated_untouched`` and E5, checked before the exit code, so an unproven run
+        concludes nothing. No transport error concludes either. The run carries no secret, so
+        ``secret_never_written`` is not needed, as in the verifier.
+        """
+        declared = getattr(self._runner, 'declared_proofs', frozenset())
+        if type(declared) is not frozenset or not all(type(item) is Proof for item in declared):
+            raise _not_concluded('cosign was not run: the transport declared its proofs in another form')
+        if Proof.REGISTRY_CONTACT_CONFINED not in declared:
+            raise _not_concluded('cosign was not run: the transport declares no proof that the process reaches '
+                                 'no host other than the destination registry (E5)')
         call = ToolCall(Tool.COSIGN, arguments, self._timeout)
         completion = failure = None
         try:
             completion = self._runner.run(call)
+        except KeyboardInterrupt:
+            failure = KeyboardInterrupt()
         except BaseException as error:  # the transport is injected; its text is never reproduced
-            failure = f'the transport could not run cosign ({type(error).__name__})'
+            failure = _not_concluded(f'the transport could not run cosign ({type(error).__name__})')
         if failure is not None:
-            return failure
-        if type(completion) is not ToolCompletion or type(completion.exit_code) is not int:
-            return 'the transport answered cosign with something else'
-        # The confinement proofs the verifier enforces apply to the process; here we only need the
-        # exit code of a run the transport already proved. A non-zero exit is "not verified".
+            raise failure
+        if type(completion) is not ToolCompletion or type(completion.exit_code) is not int \
+                or type(completion.stdout) is not bytes or type(completion.stderr) is not bytes:
+            raise _not_concluded('the transport answered cosign with something else')
+        if completion.isolated_untouched is not True:
+            raise _not_concluded('cosign ran without proof that the isolated configuration directory '
+                                 'received nothing')
+        if completion.registry_contact_confined is not True:
+            raise _not_concluded('cosign ran without proof that it reached no host other than the '
+                                 'destination registry (E5)')
         if completion.exit_code != 0:
-            return f'cosign exit code {completion.exit_code}'
+            return f'cosign exit code {completion.exit_code}'   # concluded: not verified (FAILED)
         return True

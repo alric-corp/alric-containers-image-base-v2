@@ -5,9 +5,9 @@ action already in the inline), never by tag (CL-13 §6.1):
 
 - ``EcrIndexReader`` implements the verifier's ``IndexReader``: it reads the candidate's index by
   digest and returns an ``IndexObservation`` with the platforms, or ``None`` on confirmed
-  absence, or a ``PortError`` (the verifier turns a bad read into ``Indeterminate``, never a
-  pass). This closes the CL-14 increment-1 gap where the real index read "arrives with the
-  composition, after CO-08".
+  absence, or a ``PortError`` (``AccessDenied``, ``Indeterminate`` or ``RecordIntegrityError``;
+  the verifier keeps the class, never a pass). This closes the CL-14 increment-1 gap where the
+  real index read "arrives with the composition, after CO-08".
 - ``manifest_digests`` is the resolver the ``CosignTrustCheck`` needs to verify the
   per-architecture SBOMs: ``(environment, artifact, digest) -> {platform: manifest_digest}``,
   read from the same index. The ``IndexObservation`` carries only the platforms, not their
@@ -28,6 +28,19 @@ Mechanism and what it does not cover:
   KI-10), only that the bytes returned for the requested digest are that index. It reads one
   registry; it says nothing about another writer (G1).
 
+Classification (CL-14 §2.3 and D-5; CL-13 §7.2 and W3; ARG-CP-P2-04), always without a write:
+
+- 401 or 403, any code: ``AccessDenied``, never absence.
+- Confirmed absence (``None``; ``{}`` from ``manifest_digests``): only a per-item failure
+  ``ImageNotFound`` whose ``digest`` is the requested one, in an answer with exactly one item.
+  ``BatchGetImage`` does not declare ``ImageNotFoundException`` (BGI-04): absence comes as a
+  per-item failure in a 200 answer (M-31, observed against the real ECR).
+- Everything else (any other status or code, ``(400, ImageNotFoundException)`` included, a lost
+  response, a failure that does not bind the requested digest, another failure code):
+  ``Indeterminate``.
+- Not covered: ``ImageNotFound`` is also the answer for an archived image (H-03, M-36). Reading
+  it as absence rests on premise P-ARC of CL-13 (no archiving in the V2 repositories).
+
 One registry per environment, like ``EcrImageRegistry``: a destination maps an environment to
 ``(registry_id, region, repositories, transport)``.
 """
@@ -41,7 +54,7 @@ from distroless_factory.adapters.ecr_registry import (
 from distroless_factory.adapters.s3_receipts import ResponseLost, StorageError
 from distroless_factory.adapters.verifier import IndexObservation
 from distroless_factory.lifecycle.model import DIGEST, Environment
-from distroless_factory.lifecycle.ports import Indeterminate, PortError, RecordIntegrityError
+from distroless_factory.lifecycle.ports import AccessDenied, Indeterminate, PortError, RecordIntegrityError
 
 
 class _NonJsonConstant(Exception):
@@ -135,9 +148,9 @@ class EcrIndexReader:
             fetch = destination.transport.get_manifest(destination.registry_id, repository, digest,
                                                        ACCEPTED_MEDIA_TYPES)
         except StorageError as error:
-            # Confirmed absence only from the documented (400, ImageNotFound) of BatchGetImage.
-            if error.status == 400 and error.code == 'ImageNotFoundException':
-                return None
+            # 401/403 is a denial (CL-13 §7.2); no error of the call is absence (BGI-04).
+            if type(error.status) is int and error.status in (401, 403):
+                raise AccessDenied(f'{where}: {type(error).__name__}: {error}')
             raise self._remote(where, error)
         except ResponseLost as error:
             raise self._remote(where, error)
@@ -160,6 +173,9 @@ class EcrIndexReader:
             raise Indeterminate(f'{where}: expected one item, got {len(images)} images and {len(failures)} failures')
         if failures:
             failure = failures[0]
+            if getattr(failure, 'digest', None) != digest:
+                # W3 of CL-13 §6.2: a failure that does not bind the requested digest concludes nothing.
+                raise Indeterminate(f'{where}: the BatchGetImage failure does not bind the requested digest')
             if getattr(failure, 'code', None) == 'ImageNotFound':
                 # A by-digest BatchGetImage that fails with ImageNotFound is absence by failure.
                 raise _Absent()
