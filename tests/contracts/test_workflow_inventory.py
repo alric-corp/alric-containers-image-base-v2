@@ -6,14 +6,16 @@ conformance workflows are outside it. §10.6 also says that if a managed writer 
 same destination outside this control, the gate blocks until it is corrected. Before this test
 nothing enumerated the workflows, so that promise had no check.
 
-The test reads every ``.yml`` and ``.yaml`` file at the top of ``.github/workflows`` (GitHub runs no
-other file) and the §10.6 text, and fails when:
+The test reads every ``.yml`` and ``.yaml`` file under ``.github/workflows``, also in
+subdirectories, which GitHub may not run (counting them can only over-count), and the §10.6 text.
+It fails when:
 
 - a workflow of the inventory no longer obtains the token, or one that obtains it is not listed;
 - a job that obtains the token in a workflow of the group is not in the group;
 - a job that obtains the token in a workflow listed outside the group is in the group;
 - a workflow has no top-level ``permissions``, or mentions the token in a form the YAML subset of
-  these tests cannot read (fail-closed).
+  these tests cannot read, or two files have the same name (fail-closed);
+- the inventory is not stated exactly once, inside the one §10.6, as lists of names.
 
 How a job obtains the token. GitHub's workflow syntax says the OIDC token "requires ``id-token:
 write``", and "If you specify the access for any of these permissions, all of those that are not
@@ -100,27 +102,28 @@ def token_jobs(document):
 def workflow_writers(directory):
     """({workflow: token_jobs}, problems) over the workflow files of the directory."""
     writers, problems, seen = {}, [], {}
-    for path in sorted(directory.iterdir()):
+    for path in sorted(directory.rglob('*')):
         if path.suffix not in ('.yml', '.yaml') or not path.is_file():
             continue
+        name = path.relative_to(directory).as_posix()
         if path.stem in seen:
-            problems.append(f'{path.name}: same workflow name as {seen[path.stem]}')
+            problems.append(f'{name}: same workflow name as {seen[path.stem]}')
             continue
-        seen[path.stem] = path.name
+        seen[path.stem] = name
         code = _code(path.read_text(encoding='utf-8'))
         if re.search(r'(?m)^permissions:', code) is None:
-            problems.append(f'{path.name}: no top-level permissions, so the token access is not stated')
+            problems.append(f'{name}: no top-level permissions, so the token access is not stated')
             continue
         if 'id-token' not in code and 'write-all' not in code:
             continue
         try:
             document = load(path.read_text(encoding='utf-8'))
         except ValueError as error:
-            problems.append(f'{path.name}: names the token, but the YAML subset cannot read it ({error})')
+            problems.append(f'{name}: names the token, but the YAML subset cannot read it ({error})')
             continue
         jobs = document.get('jobs')
         if not isinstance(jobs, dict) or not all(isinstance(job, dict) for job in jobs.values()):
-            problems.append(f'{path.name}: names the token, but its jobs cannot be read')
+            problems.append(f'{name}: names the token, but its jobs cannot be read')
             continue
         jobs = token_jobs(document)
         if jobs:
@@ -155,8 +158,11 @@ class ContractInventoryTests(unittest.TestCase):
         text = CONTRACT.read_text(encoding='utf-8')
         sentence = INVENTORY.search(text).group(0)
         heading = re.search(r'(?m)^### 10\.6 .*$', text).group(0)
-        for broken in (text.replace(sentence, ''), text.replace(sentence, sentence + ' ' + sentence),
-                       text.replace(heading, '### 10.6b'), text.replace('`sign-dev`, ', 'sign-dev, ')):
+        variants = (text.replace(sentence, ''), text.replace(sentence, sentence + ' ' + sentence),
+                    text.replace(heading, '### 10.6b'), text.replace('`sign-dev`, ', 'sign-dev, '),
+                    text.replace(sentence, '').replace(heading, sentence + '\n\n' + heading),
+                    text.replace(heading, '### 10.6 Outra seção\n\nTexto.\n\n' + heading))
+        for broken in variants:
             with self.subTest(length=len(broken)), self.assertRaises(AssertionError):
                 contract_inventory(broken)
 
@@ -227,6 +233,25 @@ class WorkflowInventoryTests(unittest.TestCase):
                                  ['approve-dev: job approve-dev obtains the token outside the group '
                                   'factory-v2-destination-DEV'])
 
+    def test_a_workflow_level_grant_reaches_a_job_that_does_not_ask_for_it(self):
+        self.edit('build-scan-publish-dev.yml', 'permissions:\n  contents: read\n', 'permissions: write-all\n')
+        self.assertEqual(self.problems(),
+                         ['build-scan-publish-dev: job build-scan obtains the token outside the group '
+                          'factory-v2-destination-DEV'])
+
+    def test_a_writer_whose_jobs_cannot_be_read_fails_closed(self):
+        (self.copy / 'odd.yml').write_text('permissions:\n  id-token: write\njobs:\n  odd: text\n', encoding='utf-8')
+        (self.copy / 'bare.yml').write_text('permissions:\n  id-token: write\n', encoding='utf-8')
+        self.assertEqual(self.problems(), ['bare.yml: names the token, but its jobs cannot be read',
+                                           'odd.yml: names the token, but its jobs cannot be read'])
+
+    def test_a_writer_in_a_subdirectory_counts(self):
+        (self.copy / 'nested').mkdir()
+        shutil.copy(self.copy / 'promote-dev.yml', self.copy / 'nested' / 'promote-dev-nested.yml')
+        shutil.copy(self.copy / 'sign-dev.yml', self.copy / 'nested' / 'sign-dev.yml')
+        self.assertEqual(self.problems(), ['sign-dev.yml: same workflow name as nested/sign-dev.yml',
+                                           'promote-dev-nested: obtains the token, but is not listed in §10.6'])
+
     def test_a_writer_of_the_group_that_leaves_it_fails(self):
         self.edit('promote-dev.yml', '      group: factory-v2-destination-DEV\n', '      group: factory-v2-promote\n')
         self.assertEqual(self.problems(),
@@ -270,11 +295,11 @@ class WorkflowInventoryTests(unittest.TestCase):
                                            'approve-dev: listed in §10.6, but no workflow of that name obtains '
                                            'the token'])
 
-    def test_comments_other_files_and_workflows_without_the_token_are_not_writers(self):
+    def test_comments_other_files_folders_and_workflows_without_the_token_are_not_writers(self):
         self.edit('ci.yml', 'permissions:\n  contents: read\n', 'permissions:\n  contents: read\n  # id-token: write\n')
         (self.copy / 'notes.txt').write_text('permissions: write-all\n', encoding='utf-8')
-        (self.copy / 'nested').mkdir()
-        shutil.copy(self.copy / 'promote-dev.yml', self.copy / 'nested' / 'promote-dev-nested.yml')
+        (self.copy / 'folder.yml').mkdir()
+        (self.copy / 'folder.yml' / 'notes.md').write_text('id-token: write\n', encoding='utf-8')
         shutil.copy(self.copy / 'ci.yml', self.copy / 'lint.yml')
         self.assertEqual(self.problems(), [])
 
