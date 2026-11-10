@@ -212,12 +212,22 @@ class ResolvedBeforeAnythingElseTests(unittest.TestCase):
     def test_a_member_loop_never_shares_standard_input_with_what_it_runs(self):
         # The list is read into an array first: a command inside the loop (cosign, apko, curl) that
         # read standard input would take a line of the list and leave a member out without an error.
+        found = 0
         for name, job in RESOLVE:
             for item in steps(name, job) + (steps(name, 'publish') if 'publish' in DOCS[name]['jobs'] else []):
                 script = item.get('run', '')
-                for loop in re.findall(r'while IFS=[^\n]*read -r[^\n]*\n(.*?)\n\s+done [^\n]*', script, re.S):
+                loops = re.findall(r'while IFS=[^\n]*read -r[^\n]*\n(.*?)\n[ \t]*done\b', script, re.S)
+                found += len(loops)
+                for loop in loops:
                     with self.subTest(workflow=name, step=item['name']):
-                        self.assertNotRegex(loop, r'cosign|apko|curl|docker|python3|publish_ecr|aws ')
+                        self.assertNotRegex(loop, r'cosign|apko|curl|docker|python3|publish_ecr|aws |trivy|'
+                                                  r'sign_one|verify_one|probe_repo|probe_subject')
+                        # A loop over the list only fills an array, checks a line or prints it.
+                        for line in loop.split('\n'):
+                            self.assertRegex(line.strip(), r'^(\w+\+=\(.*\)|\[ -n "\$pair" \] \|\| continue|'
+                                             r'\[\[ "\$pair" =~ .* \]\] \\|\|\| \{ echo "::error::.*; exit 1; \}|'
+                                             r'echo "\$\{member\} digest \$\{digest\}")$')
+        self.assertGreater(found, len(RESOLVE))     # every workflow has such loops; the check is not vacuous
 
 
 class Runner:
@@ -236,7 +246,7 @@ class Runner:
         self.output = Path(self.directory.name) / 'output'
         self.workspace = ROOT
 
-    def run(self, script, **env):
+    def run(self, script, cwd=None, **env):
         self.summary.write_text('', encoding='utf-8')
         self.output.write_text('', encoding='utf-8')
         environment = {'PATH': f'{Path(sys.executable).parent}:/usr/bin:/bin', 'RUNNER_TEMP': str(self.temp),
@@ -244,7 +254,7 @@ class Runner:
                        'GITHUB_OUTPUT': str(self.output), 'LANG': 'C.UTF-8', **env}
         if 'PYTHONPATH' in os.environ:
             environment['PYTHONPATH'] = os.environ['PYTHONPATH']
-        done = subprocess.run(['bash', '-c', script], cwd=self.directory.name, env=environment,
+        done = subprocess.run(['bash', '-c', script], cwd=cwd or self.directory.name, env=environment,
                               capture_output=True, text=True, timeout=120, check=False)
         return done.returncode, done.stdout, done.stderr
 
@@ -266,7 +276,7 @@ class ResolveStepsRunTests(unittest.TestCase):
     def script(self, workflow, job):
         return step(workflow, job, RESOLVE[workflow, job])['run']
 
-    def test_the_build_job_resolves_every_unit_and_gives_the_upload_paths_of_its_members(self):
+    def test_the_build_job_resolves_every_unit_of_the_catalog(self):
         script = self.script('build-scan-publish-dev.yml', 'build-scan')
         for unit, members in UNITS:
             with self.subTest(unit=unit):
@@ -274,11 +284,59 @@ class ResolveStepsRunTests(unittest.TestCase):
                 code, out, err = runner.run(script, DISPATCH_UNIT=unit)
                 self.assertEqual((code, err), (0, ''), out)
                 self.assertEqual(runner.lines('members'), list(members))
-                self.assertEqual(runner.outputs(), {
-                    'sbom_paths': [path for name in members for path in (f'pipeline/{name}.oci/sbom/',
-                                                                        f'pipeline/{name}.oci/validated-index.json')],
-                    'layout_paths': [f'pipeline/{name}.oci/' for name in members]})
+                self.assertEqual(runner.outputs(), {})
                 self.assertEqual(runner.summary.read_text(encoding='utf-8'), f'unit {unit}: {" ".join(members)}\n')
+
+    def test_the_build_job_stages_one_folder_per_artifact_with_a_level_per_member(self):
+        # Whatever the number of members, each artifact has <member>.oci/ at its root: the layout
+        # the sign and the publish jobs read. The SBOMs are copied and the layouts are moved.
+        script = step('build-scan-publish-dev.yml', 'build-scan', 'Stage the artifacts of the members')['run']
+        sizes = set()
+        for unit, members in UNITS:
+            sizes.add(len(members))
+            with self.subTest(unit=unit):
+                runner = Runner(self)
+                pipeline = Path(runner.directory.name) / 'pipeline'
+                (runner.base / 'unit').mkdir()
+                (runner.base / 'unit' / 'members').write_text(''.join(f'{name}\n' for name in members), encoding='utf-8')
+                files = ('sbom/sbom-index.spdx.json', 'sbom/sbom-x86_64.spdx.json', 'validated-index.json',
+                         'index.json', 'blobs/sha256/layer')
+                for name in members:
+                    for relative in files:
+                        path = pipeline / f'{name}.oci' / relative
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(f'{name} {relative}', encoding='utf-8')
+                (pipeline / 'upload-sbom').mkdir()
+                (pipeline / 'upload-sbom' / 'left-over').write_text('of another run', encoding='utf-8')
+                code, out, err = runner.run(script, cwd=pipeline)
+                self.assertEqual((code, err), (0, ''), out)
+                found = {folder: sorted(str(path.relative_to(pipeline / folder))
+                                        for path in (pipeline / folder).rglob('*') if path.is_file())
+                         for folder in ('upload-sbom', 'upload-layouts')}
+                self.assertEqual(found['upload-sbom'], sorted(f'{name}.oci/{relative}' for name in members
+                                                             for relative in files[:3]))
+                self.assertEqual(found['upload-layouts'], sorted(f'{name}.oci/{relative}' for name in members
+                                                                for relative in files))
+                self.assertEqual(sorted(path.name for path in pipeline.iterdir()), ['upload-layouts', 'upload-sbom'])
+                self.assertEqual((pipeline / 'upload-layouts' / f'{members[0]}.oci' / 'index.json').read_text(),
+                                 f'{members[0]} index.json')
+        self.assertTrue(sizes)
+
+    def test_the_staging_step_stops_without_members_or_without_what_a_member_built(self):
+        script = step('build-scan-publish-dev.yml', 'build-scan', 'Stage the artifacts of the members')['run']
+        unit, members = PAIR
+        for name, listed, built in (('no member listed', [], members), ('a member that was not built', members, members[:-1])):
+            with self.subTest(case=name):
+                runner = Runner(self)
+                pipeline = Path(runner.directory.name) / 'pipeline'
+                (runner.base / 'unit').mkdir()
+                (runner.base / 'unit' / 'members').write_text(''.join(f'{item}\n' for item in listed), encoding='utf-8')
+                for item in built:
+                    (pipeline / f'{item}.oci' / 'sbom').mkdir(parents=True)
+                    (pipeline / f'{item}.oci' / 'validated-index.json').write_text('{}', encoding='utf-8')
+                pipeline.mkdir(exist_ok=True)
+                code, _, _ = runner.run(script, cwd=pipeline)
+                self.assertNotEqual(code, 0)
 
     def test_the_build_job_refuses_a_member_without_a_build_definition_before_building(self):
         script = self.script('build-scan-publish-dev.yml', 'build-scan')
@@ -448,17 +506,22 @@ class PublishStepRunTests(unittest.TestCase):
         self.assertIn('echo "digests<<DIGESTS" >> "$GITHUB_OUTPUT"', record['run'])
         self.assertIn('echo "${framework}=${digest}" >> "$GITHUB_OUTPUT"', record['run'])
 
-    def test_the_uploads_take_the_paths_of_the_members_and_keep_their_names(self):
+    def test_the_uploads_take_the_staged_folders_and_keep_their_names(self):
         build = {item['name']: item for item in steps('build-scan-publish-dev.yml', 'build-scan')}
-        self.assertEqual(step('build-scan-publish-dev.yml', 'build-scan',
-                              RESOLVE['build-scan-publish-dev.yml', 'build-scan'])['id'], 'unit')
+        names = list(build)
         expected = {'Preserve the SBOMs and the build inputs': ('sbom-and-build-inputs-${{ github.run_attempt }}',
-                                                               '${{ steps.unit.outputs.sbom_paths }}'),
+                                                               'pipeline/upload-sbom/'),
                     'Preserve the OCI layouts for the publish job': ('oci-layouts-${{ github.run_attempt }}',
-                                                                    '${{ steps.unit.outputs.layout_paths }}')}
+                                                                    'pipeline/upload-layouts/')}
         for name, (artifact, path) in expected.items():
             with self.subTest(step=name):
                 self.assertEqual((build[name]['with']['name'], build[name]['with']['path']), (artifact, path))
+                self.assertLess(names.index('Stage the artifacts of the members'), names.index(name))
+        self.assertLess(names.index('Record each index digest'), names.index('Stage the artifacts of the members'))
+        self.assertEqual(build['Stage the artifacts of the members']['working-directory'], 'pipeline')
+        # The publish job still extracts the layouts into pipeline/, where <member>.oci/ is read.
+        download = step('build-scan-publish-dev.yml', 'publish', 'Download the OCI layouts from the build job')
+        self.assertEqual(download['with'], {'name': 'oci-layouts-${{ github.run_attempt }}', 'path': 'pipeline'})
 
 
 class ApproveCallTests(unittest.TestCase):

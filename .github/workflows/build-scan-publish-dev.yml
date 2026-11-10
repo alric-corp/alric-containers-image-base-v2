@@ -145,13 +145,11 @@ jobs:
           echo "installed the pinned wheel $(basename "$wheel")"
 
       - name: Resolve the unit from the catalog and check its build definitions
-        id: unit
         timeout-minutes: 5
         run: |
           # The members are the ones the catalog of the installed CLI gives the dispatched unit
           # (units list and units validate), never a list written here. A member with no build
-          # definition stops the job before anything is built. The upload paths of the members
-          # are the ones of before, one .oci layout per member. What this does not cover: the
+          # definition stops the job before anything is built. What this does not cover: the
           # catalog is the one of the CLI of the dispatched commit; the register wrapper checks
           # the evidence of this run against the members of its own installed CLI.
           set -euo pipefail
@@ -170,19 +168,6 @@ jobs:
             [ -f "$GITHUB_WORKSPACE/pipeline/frameworks/${member}.yaml" ] \
               || fail "the member ${member} has no pipeline/frameworks/${member}.yaml"
           done
-          {
-            echo "sbom_paths<<PATHS"
-            for member in "${members[@]}"; do
-              echo "pipeline/${member}.oci/sbom/"
-              echo "pipeline/${member}.oci/validated-index.json"
-            done
-            echo "PATHS"
-            echo "layout_paths<<PATHS"
-            for member in "${members[@]}"; do
-              echo "pipeline/${member}.oci/"
-            done
-            echo "PATHS"
-          } >> "$GITHUB_OUTPUT"
           echo "unit ${DISPATCH_UNIT}: ${members[*]}" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Set up QEMU for arm64
@@ -291,12 +276,39 @@ jobs:
           done
           echo "DIGESTS" >> "$GITHUB_OUTPUT"
 
+      - name: Stage the artifacts of the members
+        timeout-minutes: 5
+        working-directory: pipeline
+        run: |
+          # Each artifact below is one staged folder with a <member>.oci/ level per member, the
+          # layout the artifacts always had. With a list of paths, upload-artifact takes their
+          # common ancestor as the root of the artifact, so the layout would depend on the number
+          # of members; a single folder has its contents at the root, whatever the unit. The SBOMs
+          # are copied; the layouts are moved, a rename inside pipeline/, since no later step of
+          # this job reads them.
+          set -eu
+          members=()
+          while IFS= read -r member; do
+            members+=("$member")
+          done < "$RUNNER_TEMP/factory-v2/unit/members"
+          [ "${#members[@]}" -gt 0 ] || { echo "::error::no member to stage"; exit 1; }
+          rm -rf upload-sbom upload-layouts
+          mkdir upload-sbom upload-layouts
+          for member in "${members[@]}"; do
+            mkdir "upload-sbom/${member}.oci"
+            cp -R "${member}.oci/sbom" "upload-sbom/${member}.oci/sbom"
+            cp "${member}.oci/validated-index.json" "upload-sbom/${member}.oci/validated-index.json"
+          done
+          for member in "${members[@]}"; do
+            mv "${member}.oci" "upload-layouts/${member}.oci"
+          done
+
       - name: Preserve the SBOMs and the build inputs
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom-and-build-inputs-${{ github.run_attempt }}
-          path: ${{ steps.unit.outputs.sbom_paths }}
+          path: pipeline/upload-sbom/
           # RD-09 (#36, owner decision D3, and the answer to Q2 on #87): 90 days, declared in
           # .github/artifact-retention.json and checked against this line by tests/contracts/test_artifact_retention.py.
           retention-days: 90
@@ -322,7 +334,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oci-layouts-${{ github.run_attempt }}
-          path: ${{ steps.unit.outputs.layout_paths }}
+          path: pipeline/upload-layouts/
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
