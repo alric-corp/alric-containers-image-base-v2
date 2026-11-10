@@ -403,7 +403,10 @@ jobs:
           and the step "Verdict" refuses it.
           The report is read by its schema_version, 1 or 2, each with its own top-level keys (CL-09 at
           879b339, §9.10); in a 2, the verifier section has the form of §9.8, null where the text puts
-          it, and never NOT_PROVIDED in a promote. The barrier of §9.9, item 5, stays with the composition.
+          it, and never NOT_PROVIDED in a promote; its gates have closed values and a detail only in
+          FAILED, and REFUSED holds only as §9.9, item 6 records it, with error.type VerifierEvidenceError
+          both ways and no gates on the refused call. The barrier of §9.9, item 5, stays with the
+          composition.
           Exit status: 0 when every check of the mode holds (GO, in the GO/NO_GO modes), 1 when one
           fails (NO_GO), 2 on a usage error.
           """
@@ -450,6 +453,9 @@ jobs:
           CALL_KEYS = frozenset({'sequence', 'environment', 'op_id', 'image', 'result', 'gates', 'evidence'})
           IMAGE_KEYS = frozenset({'artifact', 'build_tag', 'digest'})
           CALL_RESULTS = ('PASSED', 'FAILED', 'INDETERMINATE', 'ACCESS_DENIED', 'STOPPED', 'DEFECT')
+          # The values of a gate (L870): Gate and GateStatus of src/distroless_factory/lifecycle/model.py (L454-L463).
+          GATE_NAMES = ('TRUST', 'SCAN')
+          GATE_STATUSES = ('PASSED', 'FAILED')
           GATE_KEYS = frozenset({'gate', 'status', 'detail'})
           _ABSENT = object()
 
@@ -591,9 +597,15 @@ jobs:
 
 
           def _gate_form(gate):
-              """One gate of a call (CL-09 §9.8, L870): {"gate", "status", "detail"}, two texts and a text or null."""
-              return (isinstance(gate, dict) and set(gate) == GATE_KEYS and isinstance(gate['gate'], str)
-                      and isinstance(gate['status'], str) and (gate['detail'] is None or isinstance(gate['detail'], str)))
+              """One gate of a call (CL-09 §9.8, L870): {"gate", "status", "detail"}, with gate TRUST or SCAN and status
+              PASSED or FAILED (Gate and GateStatus, model.py L454-L463), and the detail only in FAILED: null with PASSED,
+              non-blank text with FAILED (L870; GateResult, model.py L481-L482, and _text, L63-L64). Only the values: the
+              exact coverage, one TRUST and one SCAN per call, is C-7 of the barrier (§9.9, item 5)."""
+              if not isinstance(gate, dict) or set(gate) != GATE_KEYS:
+                  return False
+              status, detail = gate['status'], gate['detail']
+              return (gate['gate'] in GATE_NAMES and status in GATE_STATUSES
+                      and (detail is None if status == 'PASSED' else isinstance(detail, str) and detail.strip() != ''))
 
 
           def verifier_form(verifier):
@@ -601,7 +613,8 @@ jobs:
               L851-L881): {"calls", "channel"}, with the channel of the closed set (L855); each call with exactly
               the keys of L865-L871, sequence 1, 2, 3... in the order of the list (L865), environment and op_id
               texts, image an ImageCandidate of texts (L868, §9.4), result of the closed set (L869), gates a list
-              of {"gate", "status", "detail"} (L870), and evidence an object with PROVIDED and null otherwise
+              of {"gate", "status", "detail"} with closed values and the detail only in FAILED (L870, _gate_form),
+              and evidence an object with PROVIDED and null otherwise
               (L871). Not here: the barrier of §9.9, item 5 (L895-L907), which the composition applies to each
               call before the use case receives its gates. So no call is compared with the invocation, the plan,
               the execution or another call, and the content of the evidence is not read."""
@@ -696,6 +709,11 @@ jobs:
               # L659: any other exception) can come before or after it, so either holds.
               if version == 2 and 'verifier' in report:
                   verifier, kind = report['verifier'], _object(report.get('error')).get('kind')
+                  # §9.9, item 6 (L908): the refusal of the barrier is the VerifierEvidenceError, and it records a REFUSED
+                  # section; the type and the channel go together, in a report of any mode (the owner's block 9).
+                  refusal = _object(report.get('error')).get('type') == 'VerifierEvidenceError'
+                  need(not refusal or _object(verifier).get('channel') == 'REFUSED',
+                       'error.type VerifierEvidenceError only with verifier.channel REFUSED')
                   if mode != 'promote' or (code == 2 and kind in ('CONFIGURATION', 'PREFLIGHT')):
                       need(verifier is None, 'verifier is null where no composition calls verify')
                   elif verifier is None:
@@ -706,6 +724,17 @@ jobs:
                       # §9.8 (L858) and §9.9, item 7 (L911): NOT_PROVIDED only with the injected double, never with the
                       # real backend in promote, the only path of the CLI; absence of evidence is never success.
                       need(_object(verifier).get('channel') != 'NOT_PROVIDED', 'verifier.channel is not NOT_PROVIDED in a promote')
+                      # §9.9, item 6 (L908): a refusal of the barrier reaches the CLI as a 70 (error.kind DEFECT, by
+                      # error_agrees) with execution null and error.type VerifierEvidenceError, and the section ends with the
+                      # refused call, DEFECT, with no gates. Not read: the results before it and the detail of the error (the
+                      # owner's rule, round 83, item 12, and block 9).
+                      if _object(verifier).get('channel') == 'REFUSED':
+                          calls = _object(verifier).get('calls')
+                          last = _object(calls[-1]) if isinstance(calls, list) and calls else {}
+                          need(code == 70 and report.get('execution') is None and last.get('result') == 'DEFECT',
+                               'verifier.channel REFUSED only with exit 70, execution null and the refused call last')
+                          need(refusal, 'verifier.channel REFUSED only with error.type VerifierEvidenceError')
+                          need(last.get('gates') == [], 'verifier.channel REFUSED with no gates on the refused call')
               return failed
 
 
