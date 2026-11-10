@@ -1,0 +1,461 @@
+"""Static contract of the dependencies and the OIDC token in every workflow (KI-21, J2 debt).
+
+P2-02 (Owner D3, #36 6729725289): every ``pip install`` in a job with ``id-token: write`` is
+either ``--no-index`` (nothing from a package index) or ``--require-hashes --only-binary :all:
+--no-deps -r <versioned file>``, the versioned files being ``pipeline/requirements/*.txt`` with
+every distribution pinned by an exact version and a sha256. The direct pins of the SDK file are
+the ``aws`` extra of ``pyproject.toml``.
+
+P3-02: every step that writes an OIDC token to disk sets, before the write, a trap on EXIT that
+removes that same file, so the token leaves the disk on any exit of the step's shell, not only
+after the CLI. A SIGKILL (the last stage of a cancellation) cannot run a trap: not covered.
+
+Every workflow file is enumerated, never a fixed list. A file the YAML-subset reader cannot read
+is accepted only if its text never mentions ``id-token`` nor ``write-all`` (fail closed). The
+workflows never run here: no network, no AWS. Standard library only.
+"""
+import re
+import shlex
+import tomllib
+import unittest
+from pathlib import Path
+
+from tests.contracts.test_promote_dev_workflow import load
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / '.github' / 'workflows'
+REQUIREMENTS = ROOT / 'pipeline' / 'requirements'
+SDK_FILE = 'pipeline/requirements/aws-sdk.txt'
+BUILD_FILE = 'pipeline/requirements/build-tooling.txt'
+
+_PIP = re.compile(r'pip(3(\.[0-9]+)?)?')
+_INSTALLERS = {'install', 'download', 'wheel'}
+_READ_ONLY = {'check', 'list', 'show', 'freeze', 'hash', 'debug', 'inspect', 'help', 'cache', 'config'}
+_ENTER = re.compile(r'\s*cd\s+"?(?:\$GITHUB_WORKSPACE|\$\{GITHUB_WORKSPACE\})"?\s*(?:\|\|.*)?')
+_OTHER_INSTALLERS = {'uv', 'pipx', 'easy_install', 'poetry', 'pdm', 'conda', 'pip-sync'}
+_VALUE_OPTIONS = {'-r', '--requirement', '-c', '--constraint', '-i', '--index-url', '--extra-index-url',
+                  '-f', '--find-links', '--only-binary', '--no-binary', '--trusted-host', '-t', '--target',
+                  '--prefix', '--root', '--src', '-e', '--editable', '--platform', '--python-version',
+                  '--implementation', '--abi', '--progress-bar', '--report', '-d', '--dest', '-w',
+                  '--wheel-dir', '--log', '--cache-dir', '-C', '--config-settings', '--global-option',
+                  '--build-option'}
+_FORBIDDEN = {'-i', '--index-url', '--extra-index-url', '-f', '--find-links', '--trusted-host', '-e',
+              '--editable', '-c', '--constraint'}
+_VERSIONED = re.compile(r'(?:\$GITHUB_WORKSPACE/|\$\{GITHUB_WORKSPACE\}/)?(pipeline/requirements/[A-Za-z0-9._-]+\.txt)')
+_LINE = re.compile(r'([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9A-Za-z.!+_-]+)((?: --hash=sha256:[0-9a-f]{64})+)')
+_FETCH = re.compile(r'\s*python3?\s+(?:-[A-Za-z]+\s+)*("?[^"\s]*oidc_token\.py"?)\s+("?[^"\s]+"?)\s*')
+_TRAP = re.compile(r"\s*trap 'rm -f -- (\"[^\"]+\")' EXIT\s*")
+_RUNNER_VARIABLES = {'RUNNER_TEMP', 'GITHUB_WORKSPACE'}
+
+
+def _name(text):
+    return re.sub(r'[-_.]+', '-', text).lower()  # PEP 503 normalization
+
+
+def _code_lines(script):
+    """The shell lines of a run: block, without heredoc bodies and without comment lines."""
+    lines, terminator = [], None
+    for line in script.split('\n'):
+        if terminator is not None:
+            if line.strip() == terminator:
+                terminator = None
+            continue
+        opener = re.search(r"<<-?\s*'?\"?([A-Za-z_][A-Za-z0-9_]*)'?\"?", line)
+        if opener and '<<<' not in line:
+            terminator = opener.group(1)
+        if line.strip().startswith('#'):
+            continue
+        lines.append(line)
+    return lines
+
+
+def _logical_lines(script):
+    """Code lines with backslash continuations joined."""
+    result, pending = [], ''
+    for line in _code_lines(script):
+        if line.rstrip().endswith('\\'):
+            pending += line.rstrip()[:-1] + ' '
+            continue
+        result.append(pending + line)
+        pending = ''
+    if pending:
+        result.append(pending)
+    return result
+
+
+def _commands(line):
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=';&|()')
+    lexer.whitespace_split = True
+    command = []
+    for token in lexer:
+        if token and set(token) <= set(';&|()'):
+            if command:
+                yield command
+            command = []
+        else:
+            command.append(token)
+    if command:
+        yield command
+
+
+def _parse_options(arguments):
+    options, positionals, at = [], [], 0
+    while at < len(arguments):
+        token = arguments[at]
+        if token.startswith('--') and '=' in token:
+            name, value = token.split('=', 1)
+            options.append((name, value))
+        elif token in _VALUE_OPTIONS:
+            options.append((token, arguments[at + 1] if at + 1 < len(arguments) else None))
+            at += 1
+        elif token.startswith('-'):
+            options.append((token, None))
+        else:
+            positionals.append(token)
+        at += 1
+    return options, positionals
+
+
+def requirement_violations(relative):
+    """Each line of a versioned requirements file: name==version and one or more sha256."""
+    path = ROOT / relative
+    if not path.is_file():
+        return [f'{relative}: not a file in the repository']
+    problems, seen = [], set()
+    for number, line in enumerate(path.read_text(encoding='utf-8').split('\n'), 1):
+        if not line.strip() or line.startswith('#'):
+            continue
+        match = _LINE.fullmatch(line)
+        if match is None:
+            problems.append(f'{relative}:{number}: not "name==version --hash=sha256:<64 hex>"')
+            continue
+        if _name(match.group(1)) in seen:
+            problems.append(f'{relative}:{number}: {match.group(1)} appears twice')
+        seen.add(_name(match.group(1)))
+    if not seen:
+        problems.append(f'{relative}: no requirement')
+    return problems
+
+
+def pins(relative):
+    pinned = {}
+    for line in (ROOT / relative).read_text(encoding='utf-8').split('\n'):
+        match = _LINE.fullmatch(line)
+        if match:
+            pinned[_name(match.group(1))] = match.group(2)
+    return pinned
+
+
+def install_violations(script, where):
+    """P2-02 for the run: block of one step of a job with id-token: write."""
+    problems = []
+    entered_workspace = False
+    for line in _logical_lines(script):
+        if _ENTER.fullmatch(line):
+            entered_workspace = True
+            continue
+        if not re.search(r'\bpip|\b(uv|pipx|easy_install|poetry|pdm|conda)\b|-m\s+build\b', line):
+            continue
+        try:
+            commands = list(_commands(line))
+        except ValueError:
+            problems.append(f'{where}: a line that installs cannot be read: {line.strip()!r}')
+            continue
+        for command in commands:
+            names = [token.rsplit('/', 1)[-1] for token in command]
+            if _OTHER_INSTALLERS & set(names):
+                problems.append(f'{where}: an installer other than pip: {" ".join(command)}')
+            for at, token in enumerate(command[:-1]):
+                if token == '-m' and command[at + 1] == 'build' and not {'--no-isolation', '-n'} & set(command):
+                    problems.append(f'{where}: python -m build without --no-isolation fetches its backend')
+            at = next((i for i, name in enumerate(names) if _PIP.fullmatch(name)), None)
+            if at is None:
+                continue
+            rest = command[at + 1:]
+            subcommand = next((token for token in rest if not token.startswith('-')), None)
+            if subcommand is None or subcommand in _READ_ONLY:
+                continue
+            if subcommand not in _INSTALLERS:
+                problems.append(f'{where}: a pip command this contract does not know: {" ".join(command)}')
+                continue
+            options, positionals = _parse_options(rest[rest.index(subcommand) + 1:])
+            names_given = {name for name, _ in options}
+            text = ' '.join(command)
+            for name in sorted(names_given & _FORBIDDEN):
+                problems.append(f'{where}: {name} is not allowed in a job with id-token: write: {text}')
+            if '--no-index' in names_given:
+                continue
+            if '--require-hashes' not in names_given:
+                problems.append(f'{where}: pip {subcommand} from an index without --require-hashes: {text}')
+            if ('--only-binary', ':all:') not in options:
+                problems.append(f'{where}: pip {subcommand} from an index without --only-binary :all:: {text}')
+            if '--no-deps' not in names_given:
+                problems.append(f'{where}: pip {subcommand} from an index without --no-deps: {text}')
+            if positionals:
+                problems.append(f'{where}: requirements outside the versioned file: {positionals}')
+            files = [value for name, value in options if name in ('-r', '--requirement')]
+            if not files:
+                problems.append(f'{where}: pip {subcommand} from an index without -r <versioned file>: {text}')
+            for value in files:
+                match = _VERSIONED.fullmatch(value or '')
+                if match is None:
+                    problems.append(f'{where}: -r {value} is not a versioned pipeline/requirements file')
+                    continue
+                if not value.startswith(('$GITHUB_WORKSPACE/', '${GITHUB_WORKSPACE}/')) and not entered_workspace:
+                    problems.append(f'{where}: -r {value} is relative, but the step never enters the checkout')
+                problems.extend(f'{where}: {problem}' for problem in requirement_violations(match.group(1)))
+    return problems
+
+
+def token_violations(script, where):
+    """P3-02 for the run: block of one step: a trap on EXIT removes the token before it is written."""
+    lines = _code_lines(script)
+    problems = []
+    if any('ACTIONS_ID_TOKEN_REQUEST' in line for line in lines):
+        problems.append(f'{where}: the token is requested inline, outside oidc_token.py')
+    fetches = [(at, _FETCH.fullmatch(line).group(2)) for at, line in enumerate(lines) if _FETCH.fullmatch(line)]
+    if not fetches:
+        return problems
+    traps = [at for at, line in enumerate(lines) if re.match(r'\s*trap\b', line)]
+    if len(traps) != 1:
+        return problems + [f'{where}: expected exactly one trap command, found {len(traps)}']
+    trap = _TRAP.fullmatch(lines[traps[0]])
+    if trap is None:
+        return problems + [f'{where}: the trap is not "trap \'rm -f -- <token file>\' EXIT"']
+    for at, path in fetches:
+        if path != trap.group(1):
+            problems.append(f'{where}: the trap removes {trap.group(1)}, the token is written to {path}')
+        if traps[0] > at:
+            problems.append(f'{where}: the trap is set after the token is written')
+    for variable in re.findall(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)', trap.group(1)):
+        if variable in _RUNNER_VARIABLES:
+            continue
+        if not any(re.match(rf'\s*{variable}=', line) for line in lines[:traps[0]]):
+            problems.append(f'{where}: ${variable} is not assigned before the trap')
+    return problems
+
+
+def _id_token_write(permissions):
+    return permissions == 'write-all' or (isinstance(permissions, dict) and permissions.get('id-token') == 'write')
+
+
+def workflow_violations(name, text, check_installs=True, check_tokens=True):
+    try:
+        document = load(text)
+    except ValueError as error:
+        if 'id-token' in text or 'write-all' in text:
+            return [f'{name}: unreadable by the subset reader ({error}) and mentions id-token or write-all']
+        return []
+    problems = []
+    for job_name, job in document['jobs'].items():
+        permissions = job['permissions'] if 'permissions' in job else document.get('permissions', 'write-all')
+        token_job = _id_token_write(permissions)
+        if token_job and 'steps' not in job:
+            problems.append(f'{name}/{job_name}: an id-token job without steps cannot be checked')
+            continue
+        for step in job.get('steps', []):
+            script = step.get('run')
+            if not isinstance(script, str):
+                continue
+            where = f'{name}/{job_name}/{step.get("name")}'
+            if token_job and check_installs:
+                problems.extend(install_violations(script, where))
+            if check_tokens:
+                problems.extend(token_violations(script, where))
+    return problems
+
+
+def _all_workflows():
+    files = sorted(WORKFLOWS.glob('*.yml')) + sorted(WORKFLOWS.glob('*.yaml'))
+    return [(path.name, path.read_text(encoding='utf-8')) for path in files]
+
+
+class DependencyContractTests(unittest.TestCase):
+    """P2-02 on the workflows of this commit."""
+
+    def test_every_workflow_is_enumerated(self):
+        names = [name for name, _ in _all_workflows()]
+        self.assertIn('promote-dev.yml', names)
+        self.assertGreaterEqual(len(names), 9)
+
+    def test_every_pip_install_in_an_id_token_job_is_no_index_or_hash_locked(self):
+        for name, text in _all_workflows():
+            with self.subTest(workflow=name):
+                self.assertEqual(workflow_violations(name, text, check_tokens=False), [])
+
+    def test_the_hash_locked_installs_are_present_where_expected(self):
+        # The contract above passes vacuously on a workflow with no install at all, so the jobs
+        # that build the CLI or need the SDK are named here (lesson 3: the example is not the limit).
+        expected = {'promote-dev.yml': {BUILD_FILE, SDK_FILE}, 'approve-dev.yml': {BUILD_FILE, SDK_FILE},
+                    'release-register-dev.yml': {BUILD_FILE, SDK_FILE}, 'build-scan-publish-dev.yml': {SDK_FILE},
+                    'ki08-s3-conformance.yml': {BUILD_FILE, SDK_FILE},
+                    'ki10-ecr-conformance.yml': {BUILD_FILE, SDK_FILE},
+                    'ki11-ecr-model-conformance.yml': {BUILD_FILE, SDK_FILE}}
+        texts = dict(_all_workflows())
+        for name, files in expected.items():
+            for relative in files:
+                with self.subTest(workflow=name, file=relative):
+                    self.assertIn(relative, texts[name])
+
+    def test_every_versioned_requirements_file_is_well_formed_and_used(self):
+        files = sorted(path.relative_to(ROOT).as_posix() for path in REQUIREMENTS.glob('*'))
+        self.assertEqual(files, sorted([SDK_FILE, BUILD_FILE]))
+        everything = '\n'.join(text for _, text in _all_workflows())
+        for relative in files:
+            with self.subTest(file=relative):
+                self.assertEqual(requirement_violations(relative), [])
+                self.assertIn(relative, everything)
+
+
+class PinTests(unittest.TestCase):
+    """The direct pins of the versioned files against pyproject.toml."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(ROOT / 'pyproject.toml', 'rb') as handle:
+            cls.project = tomllib.load(handle)
+
+    def test_the_sdk_file_pins_exactly_the_aws_extra(self):
+        sdk = pins(SDK_FILE)
+        extra = self.project['project']['optional-dependencies']['aws']
+        self.assertTrue(extra)
+        for requirement in extra:
+            name, _, version = requirement.partition('==')
+            with self.subTest(requirement=requirement):
+                self.assertTrue(version, 'the aws extra must pin an exact version')
+                self.assertEqual(sdk.get(_name(name)), version)
+
+    def test_the_sdk_file_carries_the_closure_of_botocore_and_boto3(self):
+        # The transitive deps of boto3 1.43.114 and botocore 1.43.114 on CPython >= 3.10 (their
+        # Requires-Dist, read from the wheels in the evidence package): pip check enforces it in CI.
+        self.assertEqual(set(pins(SDK_FILE)), {'boto3', 'botocore', 'jmespath', 'python-dateutil', 's3transfer',
+                                               'six', 'urllib3'})
+
+    def test_the_build_file_satisfies_the_build_system(self):
+        build = pins(BUILD_FILE)
+        self.assertIn('build', build)  # the steps run python -m build
+        requires = self.project['build-system']['requires']
+        for requirement in requires:
+            match = re.fullmatch(r'([A-Za-z0-9._-]+)>=([0-9.]+)', requirement)
+            self.assertIsNotNone(match, requirement)
+            pinned = build.get(_name(match.group(1)))
+            self.assertIsNotNone(pinned, requirement)
+            as_tuple = lambda text: tuple(int(part) for part in text.split('.'))  # noqa: E731
+            self.assertGreaterEqual(as_tuple(pinned), as_tuple(match.group(2)), requirement)
+        self.assertEqual(set(build), {'build', 'packaging', 'pyproject-hooks', 'setuptools', 'wheel'})
+
+
+class TokenContractTests(unittest.TestCase):
+    """P3-02 on the workflows of this commit."""
+
+    def test_every_token_write_is_preceded_by_its_trap(self):
+        for name, text in _all_workflows():
+            with self.subTest(workflow=name):
+                self.assertEqual(workflow_violations(name, text, check_installs=False), [])
+
+    def test_the_steps_that_write_a_token_are_found(self):
+        # Not vacuous: the count of steps that write a token, per workflow, at this commit.
+        expected = {'promote-dev.yml': 5, 'approve-dev.yml': 1, 'release-register-dev.yml': 2,
+                    'ki08-s3-conformance.yml': 1, 'ki10-ecr-conformance.yml': 1, 'ki11-ecr-model-conformance.yml': 1}
+        for name, text in _all_workflows():
+            try:
+                document = load(text)
+            except ValueError:  # unreadable: accepted above only without id-token, so no token step
+                document = {'jobs': {}}
+            count = sum(1 for job in document['jobs'].values() for step in job.get('steps', [])
+                        if any(_FETCH.fullmatch(line) for line in _code_lines(step.get('run') or '')))
+            with self.subTest(workflow=name):
+                self.assertEqual(count, expected.get(name, 0))
+
+
+class RuleTests(unittest.TestCase):
+    """Each rule rejects its counterexample (synthetic run: blocks, not workflow files)."""
+
+    HASHED = ('"$base/venv/bin/python" -m pip install --no-input --require-hashes --only-binary :all: --no-deps '
+              '-r "$GITHUB_WORKSPACE/pipeline/requirements/aws-sdk.txt"\n')
+
+    def _install(self, script):
+        return install_violations(script, 'x')
+
+    def test_the_accepted_forms(self):
+        self.assertEqual(self._install(self.HASHED), [])
+        self.assertEqual(self._install('"$base/venv/bin/python" -m pip install --no-index --no-deps "$wheel"\n'), [])
+        self.assertEqual(self._install('cd "$GITHUB_WORKSPACE"\npython -m pip install --require-hashes '
+                                       '--only-binary=:all: --no-deps -r pipeline/requirements/aws-sdk.txt\n'), [])
+        self.assertEqual(self._install('python -m pip check\npython -m pip --version\n'), [])
+        self.assertNotEqual(self._install('python -m pip --log x install boto3\n'), [])  # unknown: refused
+
+    def test_each_missing_flag_is_refused(self):
+        for flag in ('--require-hashes ', '--only-binary :all: ', '--no-deps '):
+            with self.subTest(flag=flag):
+                self.assertNotEqual(self._install(self.HASHED.replace(flag, '')), [])
+
+    def test_a_pin_on_the_command_line_is_refused(self):
+        self.assertNotEqual(self._install("pip install 'boto3==1.43.114'\n"), [])
+        self.assertNotEqual(self._install(self.HASHED.rstrip('\n') + " 'boto3==1.43.114'\n"), [])
+        self.assertNotEqual(self._install("python -m pip install '.[aws]'\n"), [])
+
+    def test_an_unversioned_or_missing_file_is_refused(self):
+        self.assertNotEqual(self._install(self.HASHED.replace('$GITHUB_WORKSPACE/pipeline/requirements',
+                                                              '$RUNNER_TEMP')), [])
+        self.assertNotEqual(self._install(self.HASHED.replace('aws-sdk.txt', 'missing.txt')), [])
+        self.assertNotEqual(self._install('python -m pip install --require-hashes --only-binary :all: --no-deps '
+                                          '-r pipeline/requirements/aws-sdk.txt\n'), [])  # never cd'd
+
+    def test_index_options_and_other_installers_are_refused(self):
+        self.assertNotEqual(self._install(self.HASHED.rstrip('\n') + ' --extra-index-url https://example.invalid\n'), [])
+        self.assertNotEqual(self._install('pip install --no-index -f https://example.invalid/x x\n'), [])
+        self.assertNotEqual(self._install('uv pip install boto3\n'), [])
+        self.assertNotEqual(self._install('pip3 download boto3\n'), [])
+        self.assertNotEqual(self._install('"$base/venv/bin/pip" wheel boto3\n'), [])
+
+    def test_a_continued_line_and_a_heredoc_are_read(self):
+        self.assertNotEqual(self._install('"$py" -m pip install --no-input \\\n  boto3\n'), [])
+        self.assertEqual(self._install("cat > x <<'PY'\npip install boto3\nPY\n"), [])  # a heredoc is not run here
+
+    def test_build_isolation_is_refused(self):
+        self.assertNotEqual(self._install('"$py" -m build --wheel --outdir "$out" "$GITHUB_WORKSPACE"\n'), [])
+        self.assertEqual(self._install('"$py" -m build --wheel --no-isolation --outdir "$out" .\n'), [])
+
+    def test_the_requirements_line_format(self):
+        good = 'boto3==1.43.114 --hash=sha256:' + 'a' * 64
+        self.assertIsNotNone(_LINE.fullmatch(good))
+        for bad in ('boto3>=1.43.114 --hash=sha256:' + 'a' * 64, 'boto3==1.43.114',
+                    'boto3==1.43.114 --hash=sha256:' + 'a' * 63, 'boto3==1.43.114 --hash=md5:' + 'a' * 32,
+                    '-r other.txt', '--index-url https://example.invalid', 'https://example.invalid/x.whl'):
+            with self.subTest(line=bad):
+                self.assertIsNone(_LINE.fullmatch(bad))
+
+    def test_permissions(self):
+        self.assertTrue(_id_token_write({'id-token': 'write'}))
+        self.assertTrue(_id_token_write('write-all'))
+        self.assertFalse(_id_token_write({'id-token': 'none', 'contents': 'read'}))
+        self.assertFalse(_id_token_write('read-all'))
+        inherited = ("on:\n  workflow_dispatch:\n    inputs:\n      x:\n        type: string\npermissions:\n"
+                     "  id-token: write\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                     "      - name: s\n        run: |\n          pip install boto3\n")
+        self.assertNotEqual(workflow_violations('w.yml', inherited, check_tokens=False), [])
+        self.assertNotEqual(workflow_violations('w.yml', 'on: [push]\npermissions: write-all\n'), [])
+        self.assertEqual(workflow_violations('w.yml', 'on: [push]\n'), [])
+
+    def test_the_token_trap(self):
+        good = ('base="$RUNNER_TEMP/x"\nlabel=1\numask 077\n'
+                "trap 'rm -f -- \"$base/identity/$label/oidc-token\"' EXIT\n"
+                'python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"\n')
+        self.assertEqual(token_violations(good, 'x'), [])
+        cases = {
+            'no trap': good.replace("trap 'rm -f -- \"$base/identity/$label/oidc-token\"' EXIT\n", ''),
+            'trap after the write': good.replace("trap 'rm -f -- \"$base/identity/$label/oidc-token\"' EXIT\n", '')
+            + "trap 'rm -f -- \"$base/identity/$label/oidc-token\"' EXIT\n",
+            'another path': good.replace("trap 'rm -f -- \"$base/identity/$label", "trap 'rm -f -- \"$base/identity/z"),
+            'a second trap replaces it': good + "trap 'echo done' EXIT\n",
+            'label after the trap': good.replace('label=1\n', '') + 'label=1\n',
+            'inline request': good + 'curl -H "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL"\n',
+        }
+        for case, script in cases.items():
+            with self.subTest(case=case):
+                self.assertNotEqual(token_violations(script, 'x'), [])
+
+
+if __name__ == '__main__':
+    unittest.main()

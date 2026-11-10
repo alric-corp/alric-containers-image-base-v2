@@ -251,10 +251,15 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          # The publish uses the signed ECR API through boto3; the versions are the [aws] pins of
+          # The publish uses the signed ECR API through boto3; the direct pins are the [aws] pins of
           # pyproject.toml. No registry client, no token on disk (L-20 care, #25).
-          python3 -m pip install --disable-pip-version-check \
-            'boto3==1.43.114' 'botocore==1.43.114' 'urllib3==2.8.0'
+          # P2-02 (KI-21 J2 debt; Owner D3): this job has id-token: write, so the SDK and its whole
+          # closure come only from the versioned, hash-locked file: exact versions, sha256 per
+          # file, wheels only, no resolution; pip check proves the closure is complete.
+          python3 -m pip install --disable-pip-version-check --no-input \
+            --require-hashes --only-binary :all: --no-deps \
+            -r "$GITHUB_WORKSPACE/pipeline/requirements/aws-sdk.txt"
+          python3 -m pip check
 
       - name: Configure AWS credentials by OIDC (external operator role)
         timeout-minutes: 5
