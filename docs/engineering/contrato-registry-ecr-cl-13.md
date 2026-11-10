@@ -428,7 +428,7 @@ No máximo duas requisições e um `PutImage`; nenhuma leitura no adapter depois
 | # | Conferência | Se falha |
 | --- | --- | --- |
 | W1 | o retorno é `ManifestFetch`, e `images` e `failures` são tuplas | `Indeterminate` (RP-01) |
-| W2 | exatamente um item entre `images` e `failures` | `Indeterminate` (H-12) |
+| W2 | um só item entre `images` e `failures`; ou, com `failures` vazia, duas ou mais imagens iguais entre si nos cinco campos do `FetchedManifest` (`registry_id`, `repository`, `digest`, `media_type` e `manifest`), que valem como uma imagem só | `Indeterminate` (H-12): nenhum item; imagem e falha juntas; duas ou mais falhas; imagens que diferem em qualquer dos cinco campos, inclusive só no tipo de mídia |
 | W3 | se é falha: `FetchFailure` com `digest` igual ao pedido | `Indeterminate` |
 | W4 | falha `ImageNotFound` | `RecordIntegrityError`: o candidato aprovado nos gates deste ambiente não está no repositório por digest; nada escrito. A referência não descreve o gatilho por código (BGI-03, VERIFIED; H-35) |
 | W5 | falha de outro código: `InvalidImageDigest`, `MissingDigestAndTag`, `InvalidImageTag`, `ImageTagDoesNotMatchDigest`, `KmsError`, `ImageInaccessible`, `Upstream*`, `ImageReferencedByManifestList` ou desconhecido | `Indeterminate`, com o código; códigos desconhecidos passam pelo botocore (BGI-03) |
@@ -436,6 +436,8 @@ No máximo duas requisições e um `PutImage`; nenhuma leitura no adapter depois
 | W7 | `media_type` é texto | `Indeterminate`. O campo consta da sintaxe da resposta, mas a amostra de 2016 não o traz (BGI-02a); presença no K-05 (H-32) |
 | W8 | `media_type` é um dos dois tipos de índice | `RecordIntegrityError`: o digest designa `<tipo>`, não o índice que a porta exige; nada escrito |
 | W9 | `manifest` é texto não vazio | `Indeterminate` |
+
+**W2 com imagens repetidas.** No K-07 da janela DEV de 2026-11-10 (`dev-v2-ki10-20261109`, run 42735858377), o `BatchGetImage` por digest de um índice com duas tags (`stable` e a build tag) respondeu 200 com duas imagens e `failures` vazia. As duas tinham o mesmo `imageDigest`, o mesmo tipo de mídia, o mesmo registro e repositório e o mesmo manifesto, e diferiam só em `imageId.imageTag`, que o `FetchedManifest` não guarda (§3.2). Isso foi observado uma vez, não documentado: a referência do `BatchGetImage` não diz quantas entradas uma imagem de várias tags gera. A W2 não depende disso: vale para quaisquer imagens iguais e não diz quantas o serviço devolve. Com as imagens iguais, a W6 a W9 e a prova dos bytes (§6.3) seguem sobre a primeira, e o `PutImage` continua um só (§6.1). Uma entrada que não é `FetchedManifest` não tem os cinco campos: a W2 não a compara, e a W6 a recusa. Um campo que não é texto nem `None` nunca conta como igual.
 
 ### 6.3 Prova dos bytes
 
@@ -608,7 +610,7 @@ A suíte `tests/` nunca acessa rede nem AWS (roadmap §3, princípio 6).
 
 `ScriptedTransport` (`tests/unit/adapters/scripted_transport.py`) ganha `describe_tag`, `get_manifest`, `put_image`, `describe_repository` e o atributo `region`, com as regras de hoje: chamada fora do roteiro falha o teste, e `assert_finished` exige o roteiro completo. Não é um segundo registry: só produz os retornos tipados que o modelo não produz.
 - `ImageDescription`: `entries` `None`; zero entradas; duas entradas, com o mesmo digest e com digests distintos; elemento que não é `DescribedImage`; `tags` como lista de caracteres, com `None` e sem `'stable'`; digest inválido ou de outro tipo; ecos ausentes ou de outro destino; `next_token` presente; `status` `ACTIVATING`, desconhecido ou não texto; `imageStatus` ausente, aceito como `ACTIVE` pela V9.
-- `ManifestFetch`: `images` ou `failures` `None`; os dois com itens; duas imagens; imagem ou falha de outro digest; falhas `KmsError`, `ImageInaccessible` e `SomethingNew`; `media_type` ausente ou de manifesto; `manifest` vazio, não texto, com substituto isolado ou reserializado de forma compacta.
+- `ManifestFetch`: `images` ou `failures` `None`; os dois com itens; duas imagens diferentes; imagem ou falha de outro digest; falhas `KmsError`, `ImageInaccessible` e `SomethingNew`; `media_type` ausente ou de manifesto; `manifest` vazio, não texto, com substituto isolado ou reserializado de forma compacta.
 - `PutImageEcho` com digest ou tag contraditórios; `RepositoryDescription` malformada ou bem formada mas divergente: nome, `registryId`, ARN de outra região ou conta e `filterType` diferente de `WILDCARD`.
 - Pares defensivos `StorageError` fora da tabela do modelo: `(404, 'ImageNotFoundException')`, `(403, 'IncompleteSignature')`, `(403, 'OptInRequired')`, `(413, 'RequestEntityTooLargeException')`, `(404, 'UnknownOperationException')`, `(302, '')` e `(0, '')`. São respostas roteirizadas, não comportamento hospedado demonstrado.
 - Retorno de outro tipo em cada operação.
