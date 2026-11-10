@@ -793,7 +793,8 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           # bin and trivy-db stay root-owned 0755 (the tools only read them). layouts is owned by
           # the runner uid so the pre-fetch runs WITHOUT sudo (least privilege: it carries the role
-          # credential and must not run as root) and the CLI can read index.json and create .views.
+          # credential and must not run as root) and the CLI can read index.json. The CLI writes its
+          # views in an area of its own outside layouts, removed when each call ends (X-15 of #74).
           sudo install -d -m 0755 /opt/factory-v2/bin /opt/factory-v2/trivy-db
           sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 /opt/factory-v2/layouts
           work="$RUNNER_TEMP/option-b"
@@ -968,7 +969,8 @@ jobs:
           [ "${#pairs[@]}" -gt 0 ] || fail "the plan resolved no candidate image to pre-fetch"
           # Least privilege: the pre-fetch runs as the runner (NOT sudo) because it carries the role
           # credential. layouts is already owned by the runner uid (0755), so the CLI reads the
-          # layouts and creates .views, and the uid-dropped tools read the blobs. umask 022 so the
+          # layouts (it writes its views in an area of its own outside layouts, X-15 of #74), and the
+          # uid-dropped tools read the blobs. umask 022 so the
           # pre-fetch writes 0755 dirs and 0644 files regardless of the step's umask.
           umask 022
           # P3-02: the token leaves the disk on any exit of this shell, not only after the CLI: a

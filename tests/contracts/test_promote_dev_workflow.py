@@ -1708,7 +1708,8 @@ class OptionBWorkflowTests(unittest.TestCase):
 
     def test_the_layouts_are_owned_by_the_runner_not_root(self):
         # Defect 2: bin and trivy-db stay root 0755 (read-only to the tools); layouts is created for
-        # the runner uid so the pre-fetch runs without sudo and the CLI reads it and writes .views.
+        # the runner uid so the pre-fetch runs without sudo and the CLI reads it; the CLI writes its
+        # views in an area of its own outside it (X-15 of #74).
         self.assertIn('sudo install -d -m 0755 /opt/factory-v2/bin /opt/factory-v2/trivy-db', self.INSTALL)
         self.assertIn('sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 /opt/factory-v2/layouts', self.INSTALL)
 
