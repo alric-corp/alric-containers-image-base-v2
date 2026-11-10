@@ -1,0 +1,283 @@
+"""P2-N2 (owner decision D3 of KI-21): the workflows are enumerated against the inventory of CL-09 §10.6.
+
+§10.6 names the workflows with ``id-token: write`` (inventory of 2026-11-08). Five are the managed
+writers of the DEV destination, in the concurrency group ``factory-v2-destination-DEV``, and three
+conformance workflows are outside it. §10.6 also says that if a managed writer could compete for the
+same destination outside this control, the gate blocks until it is corrected. Before this test
+nothing enumerated the workflows, so that promise had no check.
+
+The test reads every ``.yml`` and ``.yaml`` file at the top of ``.github/workflows`` (GitHub runs no
+other file) and the §10.6 text, and fails when:
+
+- a workflow of the inventory no longer obtains the token, or one that obtains it is not listed;
+- a job that obtains the token in a workflow of the group is not in the group;
+- a job that obtains the token in a workflow listed outside the group is in the group;
+- a workflow has no top-level ``permissions``, or mentions the token in a form the YAML subset of
+  these tests cannot read (fail-closed).
+
+How a job obtains the token. GitHub's workflow syntax says the OIDC token "requires ``id-token:
+write``", and "If you specify the access for any of these permissions, all of those that are not
+specified are set to ``none``". The test counts a job as obtaining the token when its own
+``permissions`` or the workflow's grant ``id-token: write`` or ``write-all``. That counts both
+levels without relying on how GitHub combines them, so it can only over-count, never miss. Every
+workflow must set top-level ``permissions``, because the documentation read does not give the
+default access of ``id-token``. Whole-line comments are not read.
+
+A job is in a group when its own ``concurrency`` or the workflow's names it.
+
+What it does not cover:
+- the scopes where the workflows outside the group write (the conformance buckets and repository,
+  CL-10 §4.4 and §10): IAM and CL-10, read here only by name;
+- a writer that is not a workflow of this commit, such as a local credential or a workflow changed
+  on another branch that assumes the same role (§10.6, "Limite");
+- the files of any commit other than the one under test.
+
+Standard library only; no network, no AWS, no git.
+"""
+import re
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from tests.contracts.test_promote_dev_workflow import load
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / '.github' / 'workflows'
+CONTRACT = ROOT / 'docs' / 'engineering' / 'contrato-composicao-cli-cl-09.md'
+SECTION = re.compile(r'(?ms)^### 10\.6 .*?(?=^### )')
+INVENTORY = re.compile(
+    r'Inventário dos workflows com `id-token: write` \([0-9]{4}-[0-9]{2}-[0-9]{2}\): '
+    r'no grupo `(?P<group>[^`]+)` \(escritores gerenciados do destino\): (?P<inside>[^.]+)\. '
+    r'\*\*Fora\*\* do grupo: (?P<outside>[^—]+?) — ')
+NAMES = re.compile(r'`[a-z0-9][a-z0-9-]*`(?:(?:, | e )`[a-z0-9][a-z0-9-]*`)*')
+# The inventory of 2026-11-08 as §10.6 states it; it only guards the reading of the text.
+STATED = ('factory-v2-destination-DEV',
+          ('promote-dev', 'release-register-dev', 'sign-dev', 'build-scan-publish-dev', 'approve-dev'),
+          ('ki08-s3-conformance', 'ki10-ecr-conformance', 'ki11-ecr-model-conformance'))
+
+
+def contract_inventory(text):
+    """(group, inside, outside) as §10.6 states them, each list in the order of the text. The
+    inventory must be stated exactly once, inside §10.6, and each list must hold names only."""
+    sections = SECTION.findall(text)
+    if len(sections) != 1:
+        raise AssertionError(f'CL-09 must have one §10.6, found {len(sections)}')
+    found = list(INVENTORY.finditer(text))
+    if len(found) != 1 or found[0].group(0) not in sections[0]:
+        raise AssertionError(f'§10.6 must state the inventory once, found {len(found)} in the contract')
+    lists = []
+    for part in ('inside', 'outside'):
+        segment = found[0][part]
+        if NAMES.fullmatch(segment) is None:
+            raise AssertionError(f'the {part} list of §10.6 is not a list of names: {segment!r}')
+        lists.append(re.findall(r'`([^`]+)`', segment))
+    return found[0]['group'], lists[0], lists[1]
+
+
+def _code(text):
+    return '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+
+
+def _grants(permissions):
+    return permissions == 'write-all' or (isinstance(permissions, dict) and permissions.get('id-token') == 'write')
+
+
+def _group(concurrency):
+    return concurrency.get('group') if isinstance(concurrency, dict) else concurrency
+
+
+def token_jobs(document):
+    """{job: the groups it is in} for the jobs that obtain the OIDC token."""
+    jobs = {}
+    for name, job in document['jobs'].items():
+        if _grants(document.get('permissions')) or _grants(job.get('permissions')):
+            jobs[name] = {group for group in (_group(document.get('concurrency')), _group(job.get('concurrency')))
+                          if group is not None}
+    return jobs
+
+
+def workflow_writers(directory):
+    """({workflow: token_jobs}, problems) over the workflow files of the directory."""
+    writers, problems, seen = {}, [], {}
+    for path in sorted(directory.iterdir()):
+        if path.suffix not in ('.yml', '.yaml') or not path.is_file():
+            continue
+        if path.stem in seen:
+            problems.append(f'{path.name}: same workflow name as {seen[path.stem]}')
+            continue
+        seen[path.stem] = path.name
+        code = _code(path.read_text(encoding='utf-8'))
+        if re.search(r'(?m)^permissions:', code) is None:
+            problems.append(f'{path.name}: no top-level permissions, so the token access is not stated')
+            continue
+        if 'id-token' not in code and 'write-all' not in code:
+            continue
+        try:
+            document = load(path.read_text(encoding='utf-8'))
+        except ValueError as error:
+            problems.append(f'{path.name}: names the token, but the YAML subset cannot read it ({error})')
+            continue
+        jobs = document.get('jobs')
+        if not isinstance(jobs, dict) or not all(isinstance(job, dict) for job in jobs.values()):
+            problems.append(f'{path.name}: names the token, but its jobs cannot be read')
+            continue
+        jobs = token_jobs(document)
+        if jobs:
+            writers[path.stem] = jobs
+    return writers, problems
+
+
+def inventory_problems(directory, contract_text):
+    """Everything that keeps the workflows of the directory from matching the §10.6 inventory."""
+    group, inside, outside = contract_inventory(contract_text)
+    writers, problems = workflow_writers(directory)
+    listed = set(inside) | set(outside)
+    problems += [f'{name}: listed in §10.6, but no workflow of that name obtains the token'
+                 for name in sorted(listed - set(writers))]
+    problems += [f'{name}: obtains the token, but is not listed in §10.6' for name in sorted(set(writers) - listed)]
+    for name in sorted(set(writers) & set(inside)):
+        problems += [f'{name}: job {job} obtains the token outside the group {group}'
+                     for job, groups in sorted(writers[name].items()) if group not in groups]
+    for name in sorted(set(writers) & set(outside)):
+        problems += [f'{name}: job {job} is in the group {group}, but §10.6 lists it outside'
+                     for job, groups in sorted(writers[name].items()) if group in groups]
+    return problems
+
+
+class ContractInventoryTests(unittest.TestCase):
+    def test_the_contract_states_the_inventory_once_in_10_6(self):
+        group, inside, outside = contract_inventory(CONTRACT.read_text(encoding='utf-8'))
+        self.assertEqual((group, tuple(inside), tuple(outside)), STATED)
+        self.assertFalse(set(inside) & set(outside))
+
+    def test_a_contract_without_the_inventory_or_with_it_twice_is_refused(self):
+        text = CONTRACT.read_text(encoding='utf-8')
+        sentence = INVENTORY.search(text).group(0)
+        heading = re.search(r'(?m)^### 10\.6 .*$', text).group(0)
+        for broken in (text.replace(sentence, ''), text.replace(sentence, sentence + ' ' + sentence),
+                       text.replace(heading, '### 10.6b'), text.replace('`sign-dev`, ', 'sign-dev, ')):
+            with self.subTest(length=len(broken)), self.assertRaises(AssertionError):
+                contract_inventory(broken)
+
+
+class WorkflowInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.contract = CONTRACT.read_text(encoding='utf-8')
+        self.fresh()
+
+    def fresh(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.copy = Path(holder.name) / 'workflows'
+        shutil.copytree(WORKFLOWS, self.copy)
+
+    def edit(self, name, old, new):
+        path = self.copy / name
+        text = path.read_text(encoding='utf-8')
+        self.assertEqual(text.count(old), 1, (name, old))
+        path.write_text(text.replace(old, new), encoding='utf-8')
+
+    def problems(self):
+        return inventory_problems(self.copy, self.contract)
+
+    def test_the_workflows_of_this_commit_match_the_inventory(self):
+        self.assertEqual(inventory_problems(WORKFLOWS, self.contract), [])
+        writers, _ = workflow_writers(WORKFLOWS)
+        _, inside, outside = contract_inventory(self.contract)
+        self.assertEqual(sorted(writers), sorted(inside + outside))
+        self.assertEqual({job for jobs in writers.values() for job in jobs},
+                         {'promote-dev', 'register-release', 'sign', 'publish', 'approve-dev', 'conformance'})
+
+    def test_a_listed_writer_that_disappears_fails(self):
+        (self.copy / 'sign-dev.yml').unlink()
+        self.assertEqual(self.problems(),
+                         ['sign-dev: listed in §10.6, but no workflow of that name obtains the token'])
+
+    def test_a_listed_writer_that_loses_the_token_fails(self):
+        self.edit('ki10-ecr-conformance.yml', '      id-token: write\n', '      id-token: none\n')
+        self.assertEqual(self.problems(),
+                         ['ki10-ecr-conformance: listed in §10.6, but no workflow of that name obtains the token'])
+
+    def test_an_unlisted_writer_fails(self):
+        shutil.copy(self.copy / 'promote-dev.yml', self.copy / 'promote-dev-copy.yml')
+        shutil.copy(self.copy / 'ki08-s3-conformance.yml', self.copy / 'other.yaml')
+        self.assertEqual(self.problems(), ['other: obtains the token, but is not listed in §10.6',
+                                           'promote-dev-copy: obtains the token, but is not listed in §10.6'])
+
+    def test_a_job_of_a_workflow_without_the_token_that_gains_it_fails(self):
+        self.edit('build-scan-publish-dev.yml', '    name: Build and scan go1-26\n    runs-on: ubuntu-24.04\n'
+                  '    timeout-minutes: 30\n    permissions:\n      contents: read\n',
+                  '    name: Build and scan go1-26\n    runs-on: ubuntu-24.04\n'
+                  '    timeout-minutes: 30\n    permissions: write-all\n')
+        self.assertEqual(self.problems(),
+                         ['build-scan-publish-dev: job build-scan obtains the token outside the group '
+                          'factory-v2-destination-DEV'])
+
+    def test_write_all_and_the_top_level_grant_count(self):
+        for old, new in (('permissions:\n  contents: read\n', 'permissions: write-all\n'),
+                         ('permissions:\n  contents: read\n', 'permissions:\n  contents: read\n  id-token: write\n')):
+            with self.subTest(new=new):
+                self.fresh()
+                self.edit('release-register-dev.yml', old, new)
+                self.assertEqual(self.problems(), [])
+                self.edit('approve-dev.yml', old, new)
+                self.edit('approve-dev.yml', '    concurrency:\n      group: factory-v2-destination-DEV\n', '')
+                self.assertEqual(self.problems(),
+                                 ['approve-dev: job approve-dev obtains the token outside the group '
+                                  'factory-v2-destination-DEV'])
+
+    def test_a_writer_of_the_group_that_leaves_it_fails(self):
+        self.edit('promote-dev.yml', '      group: factory-v2-destination-DEV\n', '      group: factory-v2-promote\n')
+        self.assertEqual(self.problems(),
+                         ['promote-dev: job promote-dev obtains the token outside the group '
+                          'factory-v2-destination-DEV'])
+
+    def test_a_workflow_level_group_counts(self):
+        self.edit('sign-dev.yml', '    concurrency:\n      group: factory-v2-destination-DEV\n'
+                  '      cancel-in-progress: false\n', '')
+        self.assertEqual(self.problems(),
+                         ['sign-dev: job sign obtains the token outside the group factory-v2-destination-DEV'])
+        self.edit('sign-dev.yml', '\njobs:\n', '\nconcurrency: factory-v2-destination-DEV\n\njobs:\n')
+        self.assertEqual(self.problems(), [])
+
+    def test_a_writer_listed_outside_that_joins_the_group_fails(self):
+        self.edit('ki11-ecr-model-conformance.yml', '      group: factory-v2-ki11-ecr-model-conformance\n',
+                  '      group: factory-v2-destination-DEV\n')
+        self.assertEqual(self.problems(), ['ki11-ecr-model-conformance: job conformance is in the group '
+                                           'factory-v2-destination-DEV, but §10.6 lists it outside'])
+
+    def test_a_contract_that_moves_a_workflow_fails_until_the_workflows_follow(self):
+        self.contract = self.contract.replace('`sign-dev`, ', '', 1).replace(
+            '`ki08-s3-conformance`, ', '`ki08-s3-conformance`, `sign-dev`, ', 1)
+        self.assertEqual(self.problems(), ['sign-dev: job sign is in the group factory-v2-destination-DEV, '
+                                           'but §10.6 lists it outside'])
+
+    def test_a_workflow_without_top_level_permissions_fails(self):
+        self.edit('ci.yml', 'permissions:\n  contents: read\n', '')
+        self.assertEqual(self.problems(), ['ci.yml: no top-level permissions, so the token access is not stated'])
+
+    def test_a_token_the_subset_cannot_read_fails_closed(self):
+        self.edit('ci.yml', 'permissions:\n  contents: read\n', 'permissions:\n  contents: read\n  id-token: write\n')
+        problems = self.problems()
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith('ci.yml: names the token, but the YAML subset cannot read it ('),
+                        problems)
+
+    def test_the_same_name_twice_fails(self):
+        shutil.copy(self.copy / 'ci.yml', self.copy / 'approve-dev.yaml')
+        self.assertEqual(self.problems(), ['approve-dev.yml: same workflow name as approve-dev.yaml',
+                                           'approve-dev: listed in §10.6, but no workflow of that name obtains '
+                                           'the token'])
+
+    def test_comments_other_files_and_workflows_without_the_token_are_not_writers(self):
+        self.edit('ci.yml', 'permissions:\n  contents: read\n', 'permissions:\n  contents: read\n  # id-token: write\n')
+        (self.copy / 'notes.txt').write_text('permissions: write-all\n', encoding='utf-8')
+        (self.copy / 'nested').mkdir()
+        shutil.copy(self.copy / 'promote-dev.yml', self.copy / 'nested' / 'promote-dev-nested.yml')
+        shutil.copy(self.copy / 'ci.yml', self.copy / 'lint.yml')
+        self.assertEqual(self.problems(), [])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -41,6 +41,14 @@ detections already run by the gates hold (STALE_PLAN, OPERATION_REUSED, RecordIn
 closing read). The attestation records this as an ORGANIZATIONAL guarantee, not proof against an
 external writer. When the base is not demonstrated, the result is BLOCKED.
 
+EFFECTIVE PROMOTION, FAIL-CLOSED (P2-N1, owner decision D3 of KI-21): the attestation never says
+PROMOTED without a promotion. A promote whose plan is NOTHING_TO_DO ends with 0 and no execution
+(CL-09 §8.2), and its report check holds, so the exit and the check of the step cannot tell it
+from a real promotion. The builder therefore reads the promote report itself: the promotion is
+effective only when the plan is EXECUTABLE and ``execution.promoted`` names at least one unit.
+Otherwise the missing element is a problem written into the document and the result is BLOCKED.
+This does not decide the NOTHING_TO_DO policy, which stays with the owner.
+
 READ COMPATIBILITY (CL-09 §10.6): this is a NEW artifact (``record: operation-attestation``) and
 does not change the shape of the manual window records v1..v6. A reader of the old records keeps
 working; a reader of the new one keys off ``record`` and ``schema_version``.
@@ -58,8 +66,9 @@ inputs (see ``CONTEXT_FIELDS``). REPORTS is the directory with the per-step CLI 
 
 Exit 0 only when the attestation is written AND ``result == 'PROMOTED'``; 1 when any required field
 is missing/invalid, the environment is not DEV, the emitter is unauthorized, the concurrency base is
-not demonstrated, or a gate did not conclude (the document is written with ``result: BLOCKED`` and
-the problems); 2 on a usage or input error. Standard library only; no network, no AWS, no git.
+not demonstrated, a gate did not conclude, or the promote report shows no effective promotion (the
+document is written with ``result: BLOCKED`` and the problems); 2 on a usage or input error.
+Standard library only; no network, no AWS, no git.
 """
 import argparse
 import hashlib
@@ -115,6 +124,11 @@ CONTEXT_FIELDS = (('environment',) + IDENTITY_CLAIMS + OPERATION_FIELDS
 # the check verdict, and carries the SHA-256 of the exact report bytes for traceability.
 STEPS = ('1-inspect', '2-plan', '3-promote', '4-close')
 
+# P2-N1: the step whose report shows whether anything was promoted, and the statuses of a plan
+# (CL-09 §8.2). Only EXECUTABLE runs; with any other status the promote ends with no execution.
+PROMOTE_STEP = '3-promote'
+PLAN_STATUSES = ('EXECUTABLE', 'NOTHING_TO_DO', 'BLOCKED', 'DISABLED', 'AMBIGUOUS')
+
 
 def _read_text(path):
     try:
@@ -158,6 +172,50 @@ def steps_summary(reports):
             'report_sha256': _digest(report_bytes),
         })
     return summary
+
+
+def promotion_problems(reports):
+    """P2-N1 (D3): the problems that keep a run with no effective promotion from PROMOTED.
+
+    The exit and the check of the promote step cannot tell a promotion from a promote whose plan was
+    NOTHING_TO_DO: that one ends with 0 and no execution (CL-09 §8.2), and its report check holds.
+    So the promote report is read here. The promotion is effective only when:
+
+    - the plan is EXECUTABLE, the only status that runs (CL-09 §8.2); and
+    - ``execution.promoted`` is a list naming at least one unit, each a non-empty text. It is the
+      health view (CL-09 §9.5, LC-29): the units whose outcome is PROMOTED, and a PROMOTED outcome
+      names a terminal receipt that this execution confirmed.
+
+    Each missing element is one problem, written into the document, so the result is BLOCKED and the
+    reader sees why. The two conditions agree in any report the CLI writes; both are read, so an
+    incoherent report never passes on one of them alone.
+
+    What this does not cover: it trusts the coherence of the report to the report check of the step
+    (GO/NO_GO 3). It does not read the records bucket or the registry back: that is the closing read
+    (4-close) and the independent read of KI-32. It does not decide the NOTHING_TO_DO policy, which
+    stays with the owner: whatever it becomes, a run with nothing promoted is never PROMOTED, and
+    BLOCKED is the only other result that §10.6 has today."""
+    data = _read_text(os.path.join(reports, f'{PROMOTE_STEP}.json'))
+    if data is None:
+        return ['the promote report is missing, so no promotion is shown']
+    try:
+        report = json.loads(data.decode('utf-8'))
+    except ValueError:  # also UnicodeDecodeError
+        report = None
+    if not isinstance(report, dict):
+        return ['the promote report is not one JSON object, so no promotion is shown']
+    problems = []
+    plan = report.get('plan')
+    status = plan.get('status') if isinstance(plan, dict) else None
+    if status != 'EXECUTABLE':
+        named = status if status in PLAN_STATUSES else 'absent or outside CL-09 §8.2'
+        problems.append(f'the promote plan is {named}, not EXECUTABLE, so nothing was promoted')
+    execution = report.get('execution')
+    promoted = execution.get('promoted') if isinstance(execution, dict) else None
+    if (not isinstance(promoted, list) or not promoted
+            or not all(isinstance(unit, str) and unit for unit in promoted)):
+        problems.append('the promote report names no promoted unit (execution.promoted)')
+    return problems
 
 
 def emitter_result(context):
@@ -208,8 +266,8 @@ def final_result(steps, concurrency, emitter, problems):
     required gate concluded with success AND there are no validation problems; otherwise BLOCKED
     (fail-closed). A gate concluded with success means the promote and the closing read each ended
     with exit 0 and report-check 0 (the workflow's own Verdict rule). Any unauthorized emitter,
-    undemonstrated base, failed gate or validation problem (e.g. environment != DEV, an invalid
-    field) blocks."""
+    undemonstrated base, failed gate or problem blocks: a validation problem (e.g. environment !=
+    DEV, an invalid field) or the absence of an effective promotion (P2-N1, ``promotion_problems``)."""
     if problems or emitter != 'AUTHORIZED' or concurrency != 'DEMONSTRATED':
         return 'BLOCKED'
     by_step = {entry['step']: entry for entry in steps}
@@ -247,6 +305,8 @@ def build(context, reports):
     if not isinstance(context, dict):
         context = {}
     problems = _validate_context(context)
+    # P2-N1: never PROMOTED without an effective promotion; the reason goes into the problems.
+    problems.extend(promotion_problems(reports))
     steps = steps_summary(reports)
     emitter = emitter_result(context)
     concurrency = concurrency_result(context, steps)
