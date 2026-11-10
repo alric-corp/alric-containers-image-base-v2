@@ -1721,12 +1721,14 @@ class CheckReportTests(unittest.TestCase):
         bad += [(value, 'PASSED') for value in ('OTHER', 'trust', 'TRUST ', '', None, 1, True, ['TRUST'], {'TRUST': 1})]
         bad += [('SCAN', value) for value in ('UNKNOWN', 'passed', 'PASSED ', '', None, 1, False, ['PASSED'], 'DEFECT')]
         for gate, status in bad:
-            for code, channel in ((0, 'PROVIDED'), (70, 'REFUSED')):
-                with self.subTest(gate=gate, status=status, channel=channel):
-                    checker, summary, out = self._gates_case([{'detail': None, 'gate': gate, 'status': status}],
-                                                             code, channel)
-                    self.assertEqual((checker, summary['failed']), (1, [FORM_FAILS]))
-                    self.assertIn(f'::error::inconsistent report: {FORM_FAILS}', out)
+            # Each status out of the set, also with a detail text, so that the detail rule cannot refuse it first.
+            for detail in (None, 'refused.'):
+                for code, channel in ((0, 'PROVIDED'), (70, 'REFUSED')):
+                    with self.subTest(gate=gate, status=status, detail=detail, channel=channel):
+                        checker, summary, out = self._gates_case([{'detail': detail, 'gate': gate, 'status': status}],
+                                                                 code, channel)
+                        self.assertEqual((checker, summary['failed']), (1, [FORM_FAILS]))
+                        self.assertIn(f'::error::inconsistent report: {FORM_FAILS}', out)
 
     def test_6c_detail_only_in_failed(self):
         """§9.8 (L870): detail only in FAILED, the same text the use case receives; GateResult (model.py L481-L482)
@@ -1757,11 +1759,20 @@ class CheckReportTests(unittest.TestCase):
         cases += [(f'exit 70, the last call {result}', 70, error, {}, ('PASSED', result))
                   for result in CALL_RESULTS if result != 'DEFECT']
         cases.append(('exit 70, DEFECT before the last', 70, error, {}, ('DEFECT', 'PASSED')))
+        # The exit alone: coherent reports with no execution and the last call DEFECT, at a code other than 70.
+        cases += [('exit 1, BLOCKED, no execution', 1, None, dict(execution=None), ('PASSED', 'DEFECT')),
+                  ('exit 3, PLAN, no plan', 3, _error('PLAN'), dict(plan=False), ('DEFECT',)),
+                  ('exit 2, RELEASE, no plan', 2, _error('RELEASE'), dict(plan=False), ('PASSED', 'DEFECT'))]
         for name, code, error_, blocks, results in cases:
             with self.subTest(case=name):
                 report = self._promote_2(code, _verifier('REFUSED', results), error_, **blocks)
+                if name.startswith('exit 1, BLOCKED'):
+                    report['plan']['status'], report['gates'] = 'BLOCKED', None
                 checker, summary, out = self._run('promote', report, code, label='3-promote')
-                self.assertEqual((checker, summary['failed']), (1, [REFUSED_FAILS]))
+                if blocks.get('plan', True):
+                    self.assertEqual((checker, summary['failed']), (1, [REFUSED_FAILS]))
+                else:  # a promote without a plan also fails the plan checks of the GO (see the 6a test above)
+                    self.assertEqual([item for item in summary['failed'] if item in VERIFIER_CHECKS], [REFUSED_FAILS])
                 self.assertIn(f'::error::inconsistent report: {REFUSED_FAILS}', out)
         report = self._promote_2(70, _verifier('REFUSED', ('PASSED', 'FAILED', 'DEFECT')), error)
         self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [])
