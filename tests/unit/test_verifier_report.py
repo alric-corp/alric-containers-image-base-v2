@@ -45,6 +45,7 @@ DIVERGENT = ToolEvidence(Source.RUNNING_TOOL, COSIGN_PIN, '2.4.2')
 DATABASE_UNREAD = DatabaseEvidence(Source.NOT_DETERMINED, None, None, None, None)
 ONLY_VERSION_READ = replace(DATABASE_READ, updated_at=None)                    # §11.5, line 7: RUNNING_TOOL
 ONLY_UPDATED_AT_READ = replace(DATABASE_UNREAD, updated_at=DATABASE_READ.updated_at)   # and NOT_DETERMINED
+VERSION_AND_DIGEST_READ = replace(ONLY_VERSION_READ, digest='sha256:' + 'd' * 64)    # and updated_at still null
 WINDOW = 'dev-2026102401'
 CALL_KEYS = {'environment', 'evidence', 'gates', 'image', 'op_id', 'result', 'sequence'}
 
@@ -525,7 +526,7 @@ class ControlTests(unittest.TestCase):
 
 
 class CounterproofTests(unittest.TestCase):
-    """CL-09 §11.5, the six counterproofs, with a channel unless said otherwise."""
+    """CL-09 §11.5, the seven counterproofs, with a channel unless said otherwise."""
 
     def promote(self, world, **script):
         code, stdout, _ = run(promote_args(), with_evidence(world, **script))
@@ -707,6 +708,17 @@ class CounterproofTests(unittest.TestCase):
             with self.subTest(edge='RUNNING_TOOL with neither read, SCAN PASSED', position=k):
                 world, neither = published(), replace(DATABASE_READ, version=None, updated_at=None)
                 refused(*self.promote(world, evidence=at_call(k, vulnerability_db=neither)), world, k, 'C-6')
+            # a digest read does not stand in for the updated_at: refused with SCAN PASSED; the SCAN FAILED
+            # control is accepted with every read value, the digest included (P3-1 of the review of #109)
+            with self.subTest(edge='RUNNING_TOOL with version and digest read, updated_at null', scan='PASSED',
+                              position=k):
+                world = published()
+                refused(*self.promote(world, evidence=at_call(k, vulnerability_db=VERSION_AND_DIGEST_READ)), world,
+                        k, 'C-6')
+            with self.subTest(edge='RUNNING_TOOL with version and digest read, updated_at null', scan='FAILED',
+                              position=k):
+                code, found = self.promote(failed(k), evidence=at_call(k, vulnerability_db=VERSION_AND_DIGEST_READ))
+                accepted(code, found, k, 1, 'FAILED', dict(version_only, digest=VERSION_AND_DIGEST_READ.digest))
             with self.subTest(edge='TRUST FAILED and SCAN PASSED, version only', position=k):
                 world = failed(k, Gate.TRUST)
                 refused(*self.promote(world, evidence=at_call(k, vulnerability_db=ONLY_VERSION_READ)), world, k,
@@ -720,6 +732,7 @@ class CounterproofTests(unittest.TestCase):
                         world, malformed = build(k), replace(ONLY_VERSION_READ, updated_at=form)
                         refused(*self.promote(world, evidence=at_call(k, vulnerability_db=malformed)), world, k,
                                 'C-5')
+
 
 def _copy_world(world):
     """A new published world with the same gate failures and faults (each scenario needs its own)."""
