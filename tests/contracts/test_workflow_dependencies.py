@@ -467,6 +467,9 @@ PUBLISH_ORDER = ('Set up Python', 'Install the pinned AWS SDK', DOWNLOAD_STEP,
                  'Configure AWS credentials by OIDC (external operator role)',
                  'Publish each image by digest and read it back (signed ECR API)')
 DOWNLOAD_WITH = {'name': 'oci-layouts-${{ github.run_attempt }}', 'path': 'pipeline'}
+# The step keys that let steps run concurrently (GitHub docs, workflow syntax, jobs.<job_id>.steps[*].background
+# and .parallel, with .wait, .wait-all and .cancel): with any of them the order no longer means "finished before".
+CONCURRENT_STEP_KEYS = ('background', 'parallel', 'wait', 'wait-all', 'cancel')
 
 
 def _is_download(step):
@@ -497,13 +500,21 @@ def _installs_or_reads_requirements(script):
 
 def publish_order_violations(text):
     """#94 on the publish job only: the five steps once each and in order, exactly one download-artifact
-    step (the named one, with the base inputs), and no install or requirements read after it."""
-    job = load(text)['jobs'].get(PUBLISH_JOB)
+    step (the named one, with the base inputs), no install or requirements read after it, and no step
+    that runs concurrently with the others."""
+    try:
+        job = load(text)['jobs'].get(PUBLISH_JOB)
+    except ValueError as error:
+        return [f'unreadable by the subset reader: {error}']
     if not isinstance(job, dict) or not isinstance(job.get('steps'), list):
         return [f'{PUBLISH_JOB}: no job with steps']
     steps = job['steps']
     names = [step.get('name') for step in steps]
     problems, at = [], {}
+    for step in steps:
+        for key in CONCURRENT_STEP_KEYS:
+            if key in step:
+                problems.append(f'{PUBLISH_JOB}: a step uses {key}: the order would not mean finished before')
     for name in PUBLISH_ORDER:
         found = [index for index, value in enumerate(names) if value == name]
         if len(found) == 1:
@@ -591,7 +602,8 @@ class PublishDownloadOrderTests(unittest.TestCase):
                 'Download the OCI layouts from the build job', 'Fetch'),), 'found 2'),
             'the named step is not a download': (tuple(
                 key if key != 'download' else '      - name: Download the OCI layouts from the build job\n'
-                '        run: |\n          gh run download "$GITHUB_RUN_ID" -D pipeline\n' for key in _GOOD), 'found 0'),
+                '        run: |\n          gh run download "$GITHUB_RUN_ID" -D pipeline\n'
+                for key in _GOOD), 'found 0'),
             'the only download is under another name': (tuple(
                 second if key == 'download' else key for key in _GOOD), 'the download-artifact step is'),
             'path is not pipeline': (tuple(download.replace('path: pipeline', 'path: pipeline/scripts')
@@ -609,8 +621,23 @@ class PublishDownloadOrderTests(unittest.TestCase):
                 (_GOOD + ('      - name: Look\n        working-directory: pipeline\n        run: |\n'
                           '          cat requirements/aws-sdk.txt\n',), 'after the download'),
             'another installer after the download':
-                (_GOOD + ('      - name: Other\n        run: |\n          uv pip install boto3\n',), 'after the download'),
+                (_GOOD + ('      - name: Other\n        run: |\n          uv pip install boto3\n',),
+                 'after the download'),
             'no publish job': (None, 'no job with steps'),
+            'the install in the background': (tuple(_STEP['install'].replace(
+                'AWS SDK\n', 'AWS SDK\n        background: true\n', 1) if key == 'install' else key for key in _GOOD),
+                'uses background'),
+            'the download in the background': (tuple(download.replace(
+                'build job\n', 'build job\n        background: true\n', 1) if key == 'download' else key
+                for key in _GOOD), 'uses background'),
+            'the install and the download in a parallel group': (_GOOD[:2] + ('      - parallel:\n' + ''.join(
+                '    ' + line if line else line for line in (_STEP['install'] + download).splitlines(True)),)
+                + _GOOD[4:], 'uses parallel'),
+            'a wait step': (_GOOD[:4] + ('      - name: Wait\n        wait: install\n',) + _GOOD[4:], 'uses wait'),
+            'a cancel step': (_GOOD[:4] + ('      - name: Stop\n        cancel: install\n',) + _GOOD[4:],
+                              'uses cancel'),
+            'a wait-all step (no value: unreadable, fail closed)':
+                (_GOOD[:4] + ('      - wait-all:\n',) + _GOOD[4:], 'unreadable by the subset reader'),
         }
         for case, (publish, expected) in cases.items():
             with self.subTest(case=case):
