@@ -32,10 +32,11 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(list(DOC['on']), ['workflow_dispatch'])
         self.assertNotRegex(TEXT, r'(?m)^\s*schedule:')
 
-    def test_inputs_are_sha_release_and_the_two_digests_not_approved_at(self):
-        # Mechanism A binds the digests; the approval instant is no longer a typed input.
+    def test_inputs_are_sha_release_and_the_member_digests_not_approved_at(self):
+        # Mechanism A binds the digests; the approval instant is no longer a typed input. No input
+        # names a unit or a member: one NAME=DIGEST pair per member, in a single input (#123).
         inputs = DOC['on']['workflow_dispatch']['inputs']
-        self.assertEqual(set(inputs), {'sha', 'release', 'go1_26_digest', 'go1_26_dev_digest'})
+        self.assertEqual(set(inputs), {'sha', 'release', 'digests'})
         self.assertNotIn('approved_at', inputs)
 
     def test_the_destination_lock_is_the_shared_dev_group(self):
@@ -62,9 +63,8 @@ class MechanismATests(unittest.TestCase):
     def test_only_develop_may_dispatch(self):
         script = step('Check the dispatch inputs')['run']
         self.assertIn('[ "$GITHUB_REF" = refs/heads/develop ]', script)
-        for d in ('GO_DIGEST', 'GO_DEV_DIGEST'):
-            self.assertIn(d, script)
-        self.assertIn('sha256:[0-9a-f]{64}', script)  # the two digests are validated
+        self.assertIn('"$DISPATCH_DIGESTS"', script)
+        self.assertIn('sha256:[0-9a-f]{64}', script)  # the shape of every digest is validated
 
     def test_the_approval_instant_comes_from_this_runs_run_started_at(self):
         # Not a typed input: the instant is this run's run_started_at via the Actions API.
@@ -90,12 +90,19 @@ class WriteTests(unittest.TestCase):
         self.assertIn('--release "$DISPATCH_RELEASE"', script)
         self.assertIn('--approver "${TRIGGERING_ACTOR}:${ACTOR_ID}"', script)
         self.assertIn('--approved-at "$APPROVED_AT"', script)
-        self.assertIn('--go-digest "$GO_DIGEST" --go-dev-digest "$GO_DEV_DIGEST"', script)
+        # One --member-digest per pair the catalog check accepted (#123); the two aliases of the
+        # first unit are no longer called.
+        self.assertIn('member_digests+=(--member-digest "$pair")', script)
+        self.assertIn('done < "$base/unit/digests"', script)
+        self.assertIn('"${member_digests[@]}"', script)
+        self.assertNotIn('--go-digest', TEXT)
+        self.assertNotIn('--go-dev-digest', TEXT)
 
     def test_the_binding_evidence_is_in_the_step_summary(self):
         script = step('Register the approval create-once and read it back')['run']
-        self.assertIn('go1-26 digest ${GO_DIGEST}', script)
-        self.assertIn('go1-26-dev digest ${GO_DEV_DIGEST}', script)
+        # One line per member, read from the pairs the catalog check accepted (#123).
+        self.assertIn("while IFS='=' read -r member digest; do", script)
+        self.assertIn('echo "${member} digest ${digest}"', script)
         self.assertIn('release_sha256', script)
         self.assertIn('actor id ${ACTOR_ID}', script)
 

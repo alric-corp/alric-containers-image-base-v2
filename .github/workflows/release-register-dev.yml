@@ -1,9 +1,12 @@
-# Register the DEV Release of the go1-26 unit (CL-12 recorte DEV), by manual dispatch.
+# Register the DEV Release of one unit of the catalog (CL-12 recorte DEV), by manual dispatch.
 #
 # The executor dispatches this wrapper. The Release content is bound to the BUILD that produced
-# the images, never to the commit that dispatched this wrapper: the source commit, the two member
+# the images, never to the commit that dispatched this wrapper: the source commit, the member
 # digests and the build-tag stamp all come from the origin build run, read back from GitHub and
 # the ECR, not typed into the dispatch (correction of v2-170; Conductor review of e6025e0).
+#
+# No unit and no member is written here: the dispatch names the unit, and its members come from
+# the catalog of the installed CLI (pipeline/scripts/catalog_unit.py), one unit per release.
 #
 # One job, the only one that may request an OIDC token, in order and only after seeing the
 # previous step's exit status:
@@ -12,11 +15,13 @@
 #      its head_sha (the build's source commit) and run_started_at (for the build-tag stamp);
 #   2. download the origin run's publish-evidence-<attempt> artifact and read published_digest per
 #      member repository: the digests of the release come from the build, not from the dispatch;
-#   3. read back the two member digests in the DEV ECR by digest (they exist and the manifest
+#      the evidence must have exactly one file per member of the unit, none missing and none more;
+#   3. read back each member digest in the DEV ECR by digest (it exists and the manifest
 #      bytes hash to the digest), confirming the published-evidence digests against the registry;
 #   4. build the release record from the build's source commit, its digests and its stamp;
 #   5. register the Release create-once and read it back (distroless-factory register-release).
-# A wrong workflow, branch, conclusion or attempt; a missing artifact; or a digest that diverges
+# A wrong workflow, branch, conclusion or attempt; a unit the catalog does not have; a missing
+# artifact; an evidence that is not exactly the members of the unit; or a digest that diverges
 # between the publish-evidence and the ECR stops the job before any write.
 #
 # The commit that dispatched this wrapper (inputs.sha) is only the revision of the pinned CLI
@@ -37,8 +42,12 @@ on:
         description: Full commit SHA of the dispatched branch head; the revision of the pinned CLI only
         required: true
         type: string
+      unit:
+        description: Release unit to register, a unit id of the catalog; its members come from the installed CLI
+        required: true
+        type: string
       release:
-        description: Release id of the go1-26 unit, r<run>-a<attempt> (equal to r<source_run>-a<source_attempt>)
+        description: Release id, r<run>-a<attempt> (equal to r<source_run>-a<source_attempt>)
         required: true
         type: string
       source_run:
@@ -86,6 +95,7 @@ jobs:
     env:
       DISPATCH_SHA: ${{ inputs.sha }}
       DISPATCH_RELEASE: ${{ inputs.release }}
+      DISPATCH_UNIT: ${{ inputs.unit }}
       SOURCE_RUN: ${{ inputs.source_run }}
       SOURCE_ATTEMPT: ${{ inputs.source_attempt }}
       BUILD_EVIDENCE: ${{ inputs.build_evidence }}
@@ -114,6 +124,8 @@ jobs:
           [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "sha must be 40 lowercase hexadecimal digits"
           [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "sha is not the head of the dispatched branch"
           [[ "$DISPATCH_RELEASE" =~ ^r[1-9][0-9]*-a[1-9][0-9]*$ ]] || fail "release must be r<run>-a<attempt>"
+          # The shape only; the catalog of the installed CLI says whether it is a unit, after the install.
+          [[ "$DISPATCH_UNIT" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail "unit must be one unit id, ^[a-z0-9][a-z0-9-]{0,62}$"
           [[ "$SOURCE_RUN" =~ ^[1-9][0-9]*$ ]] || fail "source_run must be a positive integer"
           [[ "$SOURCE_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || fail "source_attempt must be a positive integer"
           [ "$DISPATCH_RELEASE" = "r${SOURCE_RUN}-a${SOURCE_ATTEMPT}" ] || fail "release must equal r<source_run>-a<source_attempt>"
@@ -187,8 +199,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The two member digests come from the origin run's publish-evidence-<attempt> artifact
-          # (published_digest per repository), not from the dispatch. A missing artifact stops here.
+          # The member digests come from the origin run's publish-evidence-<attempt> artifact
+          # (published_digest per repository), not from the dispatch. A missing artifact stops here;
+          # its files are checked against the members of the unit once the CLI is installed.
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
           base="$RUNNER_TEMP/factory-v2"
@@ -196,10 +209,7 @@ jobs:
           gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" \
             --name "publish-evidence-${SOURCE_ATTEMPT}" --dir "$base/evidence" \
             || fail "the publish-evidence-${SOURCE_ATTEMPT} artifact of run ${SOURCE_RUN} is absent"
-          for member in go1-26 go1-26-dev; do
-            [ -f "$base/evidence/${member}.json" ] || fail "the publish evidence has no ${member}.json"
-          done
-          echo "publish evidence downloaded for both members"
+          echo "publish evidence downloaded"
 
       - name: Check out the authorized commit
         timeout-minutes: 10
@@ -249,6 +259,28 @@ jobs:
           "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
             --no-index --no-deps "$wheel" || fail "installing the local wheel failed"
           echo "installed the pinned wheel $(basename "$wheel")"
+
+      - name: Resolve the unit from the catalog and check the evidence files
+        timeout-minutes: 5
+        run: |
+          # The members are the ones the catalog of the installed CLI gives the dispatched unit
+          # (units list and units validate), never a list written here. The evidence must have
+          # exactly one <member>.json per member: one missing or one more stops the job before any
+          # token is requested. What this does not cover: the catalog is the one of the CLI of the
+          # dispatched commit; a build made with another catalog shows as an evidence that does
+          # not match these members.
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/unit"
+          python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" members \
+            "$base/venv/bin/distroless-factory" "$DISPATCH_UNIT" > "$base/unit/members" \
+            || fail "the dispatched unit is not one unit of the catalog of the installed CLI"
+          [ -s "$base/unit/members" ] || fail "the unit has no member"
+          expected="$(sed 's/$/.json/' "$base/unit/members" | LC_ALL=C sort)"
+          found="$(cd "$base/evidence" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)"
+          [ "$found" = "$expected" ] || fail "the publish evidence does not have exactly one file per member of the unit"
+          echo "unit ${DISPATCH_UNIT}: $(tr '\n' ' ' < "$base/unit/members")" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Install the pinned AWS SDK for the ECR read-back
         timeout-minutes: 10
@@ -407,23 +439,27 @@ jobs:
           # AWS_PROFILE names the generated aws-config section: without it, env -i has no profile
           # and botocore finds no credential ([default] is absent on purpose), the NoCredentialsError
           # the review found. The profile is exactly the one the aws-config declares.
+          members=()
+          while IFS= read -r member; do
+            members+=("$member")
+          done < "$base/unit/members"
           rc=0
           digests="$(env -i PATH=/usr/bin:/bin HOME="$base/identity/register" LANG=C.UTF-8 \
             AWS_CONFIG_FILE="$base/identity/register/aws-config" \
             AWS_SHARED_CREDENTIALS_FILE="$base/identity/register/no-credentials" \
             AWS_PROFILE=factory-v2-dev-operator \
             "$base/venv/bin/python" "$base/identity/register/verify_digests.py" \
-            "$FACTORY_V2_DEV_ACCOUNT" us-east-1 image-base- "$base/evidence" go1-26 go1-26-dev)" || rc=$?
+            "$FACTORY_V2_DEV_ACCOUNT" us-east-1 image-base- "$base/evidence" "${members[@]}")" || rc=$?
           [ "$rc" = 0 ] || { echo "::error::the digest cross-check failed with exit ${rc}"; exit "$rc"; }
-          # ARTIFACT=DIGEST lines; export the two confirmed digests for the record.
-          go="$(printf '%s\n' "$digests" | sed -n 's/^go1-26=//p')"
-          go_dev="$(printf '%s\n' "$digests" | sed -n 's/^go1-26-dev=//p')"
-          [ -n "$go" ] && [ -n "$go_dev" ] || { echo "::error::a member digest was not confirmed"; exit 1; }
-          {
-            echo "GO_DIGEST=${go}"
-            echo "GO_DEV_DIGEST=${go_dev}"
-          } >> "$GITHUB_ENV"
-          echo "both member digests confirmed against the publish evidence and the DEV ECR"
+          # ARTIFACT=DIGEST lines, one per member and in the order of the catalog; they are kept
+          # for the record, and anything else is refused.
+          printf '%s\n' "$digests" > "$base/unit/confirmed"
+          [ "$(cut -d= -f1 "$base/unit/confirmed")" = "$(cat "$base/unit/members")" ] \
+            || { echo "::error::a member digest was not confirmed"; exit 1; }
+          if grep -q -v -E '^[a-z0-9][a-z0-9-]{0,62}=sha256:[0-9a-f]{64}$' "$base/unit/confirmed"; then
+            echo "::error::a confirmed line is not MEMBER=sha256:<64 hex>"; exit 1
+          fi
+          echo "every member digest confirmed against the publish evidence and the DEV ECR"
 
       - name: Build the release record
         timeout-minutes: 2
@@ -431,17 +467,19 @@ jobs:
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
           # Built from the BUILD's source commit, the confirmed digests and the derived stamp; no
-          # field is inferred. os.environ avoids any shell quoting of the references.
-          "$base/venv/bin/python" - "$base/run/record.json" <<'PY'
+          # field is inferred. os.environ avoids any shell quoting of the references. The members are
+          # the confirmed lines, in the order of the catalog.
+          "$base/venv/bin/python" - "$base/run/record.json" "$base/unit/confirmed" <<'PY'
           import json, os, sys
+          with open(sys.argv[2], encoding='utf-8') as handle:
+              confirmed = [line.partition('=') for line in handle.read().splitlines()]
           record = {
               'producer': {'repository': 'alric-corp/alric-containers-image-base-v2',
                            'repository_id': 1424800881, 'owner_id': 178685987},
               'release_id': os.environ['DISPATCH_RELEASE'],
               'source_sha': os.environ['SOURCE_SHA'],
               'build_tag_stamp': os.environ['BUILD_TAG_STAMP'],
-              'members': [{'artifact': 'go1-26', 'digest': os.environ['GO_DIGEST']},
-                          {'artifact': 'go1-26-dev', 'digest': os.environ['GO_DEV_DIGEST']}],
+              'members': [{'artifact': artifact, 'digest': digest} for artifact, _, digest in confirmed],
               'provenance': {'source_run': os.environ['SOURCE_RUN'], 'source_attempt': os.environ['SOURCE_ATTEMPT'],
                              'build_evidence': os.environ['BUILD_EVIDENCE'], 'scan_evidence': os.environ['SCAN_EVIDENCE'],
                              'signature': os.environ['SIGNATURE']},

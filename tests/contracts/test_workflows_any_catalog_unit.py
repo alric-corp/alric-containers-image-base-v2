@@ -1,0 +1,473 @@
+"""The four DEV workflows of the chain accept any unit of the catalog and write none (KI-21, #123).
+
+build-scan-publish-dev, sign-dev, release-register-dev and approve-dev take the unit, or the member
+digests, from the dispatch and ask the installed CLI for the members through
+pipeline/scripts/catalog_unit.py. These checks derive every name from ``canonical_units()`` and
+``catalog_artifacts()``, with no number of units or members written, and confirm that:
+
+- no workflow of the four has a unit or an image of the catalog in any line, and promote-dev has
+  none in a line of code;
+- the dispatch inputs are the ones of the design, and reach a shell only through ``env:``;
+- the CLI is installed and the unit resolved before the first step that builds, requests a token
+  or reaches AWS;
+- the steps that resolve the unit, run here with bash against the real CLI, give the members of
+  every unit of the catalog and stop on a dispatch that is not exactly one unit.
+
+No workflow runs here: setup-python, the install of the CLI on the runner, the effective
+permissions and AWS stay unproven. No network, no AWS. Standard library only.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from distroless_factory.catalog.units import canonical_units, catalog_artifacts
+from tests.contracts.test_promote_dev_workflow import load
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / '.github' / 'workflows'
+FOUR = ('build-scan-publish-dev.yml', 'sign-dev.yml', 'release-register-dev.yml', 'approve-dev.yml')
+TEXTS = {name: (WORKFLOWS / name).read_text(encoding='utf-8') for name in FOUR + ('promote-dev.yml',)}
+DOCS = {name: load(TEXTS[name]) for name in FOUR}
+INSTALL = 'Install the pinned CLI (CL-17 §5)'
+# job -> the step that resolves the unit, or the digests, from the catalog of the installed CLI
+RESOLVE = {
+    ('build-scan-publish-dev.yml', 'build-scan'): 'Resolve the unit from the catalog and check its build definitions',
+    ('sign-dev.yml', 'sign'): 'Resolve the unit from the catalog and check the dispatched digests',
+    ('release-register-dev.yml', 'register-release'): 'Resolve the unit from the catalog and check the evidence files',
+    ('approve-dev.yml', 'approve-dev'): 'Check the dispatched digests against the catalog of the installed CLI',
+}
+INPUTS = {
+    'build-scan-publish-dev.yml': {'sha', 'unit', 'window', 'publish'},
+    'sign-dev.yml': {'sha', 'unit', 'digests', 'build_run'},
+    'release-register-dev.yml': {'sha', 'unit', 'release', 'source_run', 'source_attempt', 'build_evidence',
+                                 'scan_evidence', 'signature'},
+    'approve-dev.yml': {'sha', 'release', 'digests'},
+}
+UNITS = [(unit.unit_id, unit.members) for unit in canonical_units()]
+OUTSIDE = 'ruby3-4'                                        # a well-formed name the catalog does not have
+PAIR = next(unit for unit in UNITS if len(unit[1]) > 1)
+OTHER = next(unit for unit in UNITS if unit != PAIR)
+
+
+def steps(workflow, job):
+    return DOCS[workflow]['jobs'][job]['steps']
+
+
+def step(workflow, job, name):
+    found = [item for item in steps(workflow, job) if item['name'] == name]
+    if len(found) != 1:
+        raise AssertionError(f'{workflow}: expected exactly one step {name!r} in {job}, found {len(found)}')
+    return found[0]
+
+
+def names_of(text):
+    """The catalog names a text has, in any of the ways a workflow would write one.
+
+    A unit id is the name of its runtime image. A name counts after a prefix such as ``image-base-``
+    and before a suffix such as ``.oci`` or ``-digest``, and also with ``_`` in place of ``-`` and
+    in upper case, as the name of an input or of an environment variable would have it.
+    """
+    found = set()
+    for name in catalog_artifacts():
+        for written in {name, name.replace('-', '_'), name.replace('-', '_').upper()}:
+            if re.search(rf'(?<![A-Za-z0-9]){re.escape(written)}(?![A-Za-z0-9])', text):
+                found.add(name)
+    return sorted(found)
+
+
+def code_lines(text):
+    return '\n'.join(line for line in text.split('\n') if not line.lstrip().startswith('#'))
+
+
+def digest(number):
+    return 'sha256:' + format(number, '064x')
+
+
+def text_of(members, first=1):
+    return ' '.join(f'{name}={digest(first + index)}' for index, name in enumerate(members))
+
+
+class NoUnitWrittenTests(unittest.TestCase):
+    def test_the_detector_finds_a_unit_or_an_image_written_in_a_text(self):
+        self.assertTrue(UNITS)
+        for unit, members in UNITS:
+            for name in members:
+                with self.subTest(name=name):
+                    under = name.replace('-', '_')
+                    for text in (f'      - run: build image-base-{name} here', f"UNIT_FRAMEWORKS: '{name}'",
+                                 f'            pipeline/{name}.oci/', f'      {name}-digest: x',
+                                 f'      {under}_digest:', f'      {under.upper()}_DIGEST: x',
+                                 f'probe_repo {name} "$D"'):
+                        self.assertIn(name, names_of(text), text)
+        self.assertEqual(names_of(f'{OUTSIDE} units members digests image-base- .oci python3 -I -B setup-python'), [])
+
+    def test_no_unit_and_no_image_of_the_catalog_is_written_in_the_four_workflows(self):
+        for name in FOUR:
+            with self.subTest(workflow=name):
+                self.assertEqual(names_of(TEXTS[name]), [])
+
+    def test_promote_dev_has_no_unit_and_no_image_in_a_line_of_code(self):
+        self.assertEqual(names_of(code_lines(TEXTS['promote-dev.yml'])), [])
+
+    def test_no_list_of_members_survives_under_another_name(self):
+        for name in FOUR:
+            with self.subTest(workflow=name):
+                self.assertNotIn('UNIT_FRAMEWORKS', TEXTS[name])
+                # The names the two aliases of the first unit had, which no catalog name gives.
+                self.assertNotRegex(TEXTS[name], r'(?i)(?<![a-z])go[-_](dev[-_])?digest')
+
+
+class DispatchInputsTests(unittest.TestCase):
+    def test_the_inputs_are_the_ones_of_the_design(self):
+        for name, expected in INPUTS.items():
+            with self.subTest(workflow=name):
+                self.assertEqual(set(DOCS[name]['on']['workflow_dispatch']['inputs']), expected)
+
+    def test_no_input_reaches_a_shell_except_through_env(self):
+        for name in FOUR:
+            for job, body in DOCS[name]['jobs'].items():
+                for item in body['steps']:
+                    with self.subTest(workflow=name, job=job, step=item['name']):
+                        self.assertNotIn('${{', item.get('run', ''))
+
+    def test_every_input_is_an_env_value_or_an_action_input_and_nothing_else(self):
+        for name in FOUR:
+            used = re.findall(r'^(.*)\$\{\{ inputs\.([a-z_]+) \}\}', TEXTS[name], re.M)
+            self.assertEqual({item for _, item in used}, INPUTS[name], name)
+            for before, item in used:
+                with self.subTest(workflow=name, input=item):
+                    self.assertRegex(before, r'^(run-name: .*|\s+[A-Z_]+: |\s+(ref|run-id): |\s+if: )$')
+
+
+class ResolvedBeforeAnythingElseTests(unittest.TestCase):
+    SENSITIVE = (r'aws-actions/configure-aws-credentials', r'oidc_token\.py" "\$base', r'(?<![-\w])aws (sts|ecr) ',
+                 r'docker (run|create)', r'apko build', r'/cosign" ', r'(?<![-\w/.])trivy ', r'publish_ecr\.py',
+                 r'verify_digests\.py" \\?\s', r'distroless-factory" (approve|register-release)')
+
+    def sensitive(self, item):
+        text = f"{item.get('uses', '')}\n{item.get('run', '')}"
+        return [pattern for pattern in self.SENSITIVE if re.search(pattern, text)]
+
+    def test_the_detector_knows_the_steps_that_build_ask_for_a_token_or_reach_aws(self):
+        found = {(name, job): [item['name'] for item in steps(name, job) if self.sensitive(item)]
+                 for name, job in RESOLVE}
+        for key, items in found.items():
+            with self.subTest(job=key):
+                self.assertTrue(items)
+        self.assertIn('Configure AWS credentials by OIDC (external operator role)', found['sign-dev.yml', 'sign'])
+        self.assertIn('Build each image to a multi-arch OCI layout',
+                      found['build-scan-publish-dev.yml', 'build-scan'])
+        self.assertIn('Register the approval create-once and read it back', found['approve-dev.yml', 'approve-dev'])
+        self.assertIn('Confirm the member digests against the evidence and the DEV ECR',
+                      found['release-register-dev.yml', 'register-release'])
+
+    def test_the_cli_is_installed_and_the_unit_resolved_before_any_such_step(self):
+        for (name, job), resolve in RESOLVE.items():
+            with self.subTest(workflow=name, job=job):
+                names = [item['name'] for item in steps(name, job)]
+                self.assertEqual((names.count(INSTALL), names.count(resolve)), (1, 1))
+                self.assertLess(names.index(INSTALL), names.index(resolve))
+                before = steps(name, job)[:names.index(resolve) + 1]
+                self.assertEqual([item['name'] for item in before if self.sensitive(item)], [])
+
+    def test_the_install_is_the_pinned_wheel_with_the_hash_locked_tooling(self):
+        for name, job in RESOLVE:
+            with self.subTest(workflow=name):
+                script = step(name, job, INSTALL)['run']
+                self.assertIn('--require-hashes --only-binary :all: --no-deps', script)
+                self.assertIn('-r "$GITHUB_WORKSPACE/pipeline/requirements/build-tooling.txt"', script)
+                self.assertIn('DISTROLESS_FACTORY_BUILD_MODE=pinned DISTROLESS_FACTORY_REVISION="$DISPATCH_SHA"', script)
+                self.assertIn('--no-index --no-deps "$wheel"', script)
+
+    def test_the_commit_of_the_cli_is_the_head_of_the_dispatched_branch(self):
+        for name, job in RESOLVE:
+            with self.subTest(workflow=name):
+                check = step(name, job, 'Check the dispatch inputs')['run']
+                self.assertIn('[ "$DISPATCH_SHA" = "$GITHUB_SHA" ]', check)
+                self.assertEqual(step(name, job, 'Check out the authorized commit')['with']['ref'],
+                                 '${{ inputs.sha }}')
+                self.assertIn('[ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$DISPATCH_SHA" ]',
+                              step(name, job, 'Confirm the checked-out commit')['run'])
+
+    def test_every_step_that_reads_the_members_comes_after_the_one_that_resolves_them(self):
+        for (name, job), resolve in RESOLVE.items():
+            names = [item['name'] for item in steps(name, job)]
+            readers = [item['name'] for item in steps(name, job)
+                       if re.search(r'unit/(members|digests|confirmed)', item.get('run', ''))]
+            with self.subTest(workflow=name):
+                self.assertEqual(readers[0], resolve)
+                self.assertGreater(len(readers), 1)
+                self.assertTrue(all(names.index(reader) >= names.index(resolve) for reader in readers))
+
+    def test_the_sign_wrapper_installs_the_cli_before_the_artifact_of_the_build_run_arrives(self):
+        names = [item['name'] for item in steps('sign-dev.yml', 'sign')]
+        self.assertLess(names.index(RESOLVE['sign-dev.yml', 'sign']), names.index('Download the SBOM from the build run'))
+
+    def test_a_member_loop_never_shares_standard_input_with_what_it_runs(self):
+        # The list is read into an array first: a command inside the loop (cosign, apko, curl) that
+        # read standard input would take a line of the list and leave a member out without an error.
+        for name, job in RESOLVE:
+            for item in steps(name, job) + (steps(name, 'publish') if 'publish' in DOCS[name]['jobs'] else []):
+                script = item.get('run', '')
+                for loop in re.findall(r'while IFS=[^\n]*read -r[^\n]*\n(.*?)\n\s+done [^\n]*', script, re.S):
+                    with self.subTest(workflow=name, step=item['name']):
+                        self.assertNotRegex(loop, r'cosign|apko|curl|docker|python3|publish_ecr|aws ')
+
+
+class Runner:
+    """A step script run with bash as the runner would, over a temporary runner directory."""
+
+    def __init__(self, case):
+        self.directory = tempfile.TemporaryDirectory()
+        case.addCleanup(self.directory.cleanup)
+        self.temp = Path(self.directory.name) / 'runner-temp'
+        self.base = self.temp / 'factory-v2'
+        (self.base / 'venv' / 'bin').mkdir(parents=True)
+        cli = self.base / 'venv' / 'bin' / 'distroless-factory'
+        cli.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m distroless_factory "$@"\n', encoding='utf-8')
+        cli.chmod(0o755)
+        self.summary = Path(self.directory.name) / 'summary'
+        self.output = Path(self.directory.name) / 'output'
+        self.workspace = ROOT
+
+    def run(self, script, **env):
+        self.summary.write_text('', encoding='utf-8')
+        self.output.write_text('', encoding='utf-8')
+        environment = {'PATH': f'{Path(sys.executable).parent}:/usr/bin:/bin', 'RUNNER_TEMP': str(self.temp),
+                       'GITHUB_WORKSPACE': str(self.workspace), 'GITHUB_STEP_SUMMARY': str(self.summary),
+                       'GITHUB_OUTPUT': str(self.output), 'LANG': 'C.UTF-8', **env}
+        if 'PYTHONPATH' in os.environ:
+            environment['PYTHONPATH'] = os.environ['PYTHONPATH']
+        done = subprocess.run(['bash', '-c', script], cwd=self.directory.name, env=environment,
+                              capture_output=True, text=True, timeout=120, check=False)
+        return done.returncode, done.stdout, done.stderr
+
+    def lines(self, name):
+        path = self.base / 'unit' / name
+        return path.read_text(encoding='utf-8').splitlines() if path.exists() else None
+
+    def outputs(self):
+        """The multi-line outputs of the step, as GITHUB_OUTPUT gives them: name<<DELIMITER ... DELIMITER."""
+        found, text = {}, self.output.read_text(encoding='utf-8')
+        for name, delimiter, body in re.findall(r'^([a-z_]+)<<([A-Z]+)\n(.*?)^\2\n', text, re.M | re.S):
+            found[name] = body.splitlines()
+        return found
+
+
+class ResolveStepsRunTests(unittest.TestCase):
+    """The steps that resolve the unit, run with bash against the real CLI, for the whole catalog."""
+
+    def script(self, workflow, job):
+        return step(workflow, job, RESOLVE[workflow, job])['run']
+
+    def test_the_build_job_resolves_every_unit_and_gives_the_upload_paths_of_its_members(self):
+        script = self.script('build-scan-publish-dev.yml', 'build-scan')
+        for unit, members in UNITS:
+            with self.subTest(unit=unit):
+                runner = Runner(self)
+                code, out, err = runner.run(script, DISPATCH_UNIT=unit)
+                self.assertEqual((code, err), (0, ''), out)
+                self.assertEqual(runner.lines('members'), list(members))
+                self.assertEqual(runner.outputs(), {
+                    'sbom_paths': [path for name in members for path in (f'pipeline/{name}.oci/sbom/',
+                                                                        f'pipeline/{name}.oci/validated-index.json')],
+                    'layout_paths': [f'pipeline/{name}.oci/' for name in members]})
+                self.assertEqual(runner.summary.read_text(encoding='utf-8'), f'unit {unit}: {" ".join(members)}\n')
+
+    def test_the_build_job_refuses_a_member_without_a_build_definition_before_building(self):
+        script = self.script('build-scan-publish-dev.yml', 'build-scan')
+        unit, members = PAIR
+        for absent in members:
+            with self.subTest(absent=absent):
+                runner = Runner(self)
+                runner.workspace = Path(runner.directory.name) / 'workspace'
+                shutil.copytree(ROOT / 'pipeline' / 'frameworks', runner.workspace / 'pipeline' / 'frameworks')
+                shutil.copytree(ROOT / 'pipeline' / 'scripts', runner.workspace / 'pipeline' / 'scripts')
+                (runner.workspace / 'pipeline' / 'frameworks' / f'{absent}.yaml').unlink()
+                code, out, _ = runner.run(script, DISPATCH_UNIT=unit)
+                self.assertEqual(code, 1)
+                self.assertIn(f'::error::the member {absent} has no pipeline/frameworks/{absent}.yaml', out)
+                self.assertEqual(runner.outputs(), {})
+
+    def test_every_job_refuses_a_dispatch_that_is_not_one_unit_of_the_catalog(self):
+        unit, members = PAIR
+        bad = {'a name outside the catalog': OUTSIDE, 'a member': members[-1], 'two units': f'{unit} {OTHER[0]}',
+               'no name': '', 'a command': f'{unit};id', 'a substitution': f'$({unit})', 'a line break': f'{unit}\n{unit}'}
+        for workflow, job in (('build-scan-publish-dev.yml', 'build-scan'), ('sign-dev.yml', 'sign'),
+                              ('release-register-dev.yml', 'register-release')):
+            for name, value in bad.items():
+                with self.subTest(workflow=workflow, unit=name):
+                    runner = Runner(self)
+                    (runner.base / 'evidence').mkdir()
+                    code, out, _ = runner.run(self.script(workflow, job), DISPATCH_UNIT=value,
+                                              DISPATCH_DIGESTS=text_of(members))
+                    self.assertEqual(code, 1)
+                    self.assertIn('::error::the dispatched unit is not one unit of the catalog of the installed CLI', out)
+                    self.assertFalse(runner.lines('members'))
+                    self.assertEqual(runner.outputs(), {})
+
+    def test_the_sign_job_gives_the_digest_of_every_member_in_catalog_order(self):
+        script = self.script('sign-dev.yml', 'sign')
+        for unit, members in UNITS:
+            given = [f'{name}={digest(index + 1)}' for index, name in enumerate(members)]
+            with self.subTest(unit=unit):
+                runner = Runner(self)
+                code, out, err = runner.run(script, DISPATCH_UNIT=unit, DISPATCH_DIGESTS=' '.join(reversed(given)))
+                self.assertEqual((code, err), (0, ''), out)
+                self.assertEqual((runner.lines('members'), runner.lines('digests')), (list(members), given))
+
+    def test_the_sign_job_refuses_digests_that_are_not_exactly_the_members_of_the_unit(self):
+        script = self.script('sign-dev.yml', 'sign')
+        unit, members = PAIR
+        bad = {'a member less': text_of(members[:-1]), 'a name of another unit': text_of(members + OTHER[1][:1]),
+               'a name outside the catalog': text_of(members + (OUTSIDE,)),
+               'a name twice': f'{text_of(members)} {members[0]}={digest(9)}',
+               'a malformed digest': f'{text_of(members[1:])} {members[0]}=sha256:abc',
+               'a pair without a digest': f'{text_of(members[1:])} {members[0]}',
+               'the members of another unit': text_of(OTHER[1]), 'nothing': ''}
+        for name, text in bad.items():
+            with self.subTest(digests=name):
+                runner = Runner(self)
+                code, out, _ = runner.run(script, DISPATCH_UNIT=unit, DISPATCH_DIGESTS=text)
+                self.assertEqual(code, 1)
+                self.assertIn('::error::the dispatched digests are not exactly the member digests of the unit', out)
+                self.assertFalse(runner.lines('digests'))
+
+    def test_the_approve_job_takes_the_unit_from_the_names_of_the_digests(self):
+        script = self.script('approve-dev.yml', 'approve-dev')
+        for unit, members in UNITS:
+            given = [f'{name}={digest(index + 1)}' for index, name in enumerate(members)]
+            with self.subTest(unit=unit):
+                runner = Runner(self)
+                code, out, err = runner.run(script, DISPATCH_DIGESTS=' '.join(reversed(given)))
+                self.assertEqual((code, err), (0, ''), out)
+                self.assertEqual(runner.lines('digests'), given)
+
+    def test_the_approve_job_refuses_digests_that_are_not_the_members_of_one_unit(self):
+        script = self.script('approve-dev.yml', 'approve-dev')
+        members = PAIR[1]
+        bad = {'a member less': text_of(members[:-1]), 'the members of two units': text_of(members + OTHER[1]),
+               'a name outside the catalog': text_of(members + (OUTSIDE,)),
+               'a name twice': f'{text_of(members)} {members[0]}={digest(9)}',
+               'a malformed digest': f'{text_of(members[1:])} {members[0]}=sha256:abc', 'nothing': ''}
+        for name, text in bad.items():
+            with self.subTest(digests=name):
+                runner = Runner(self)
+                code, out, _ = runner.run(script, DISPATCH_DIGESTS=text)
+                self.assertEqual(code, 1)
+                self.assertIn('::error::the dispatched digests are not exactly the member digests of one unit', out)
+                self.assertFalse(runner.lines('digests'))
+
+    def test_the_register_job_wants_exactly_one_evidence_file_per_member(self):
+        script = self.script('release-register-dev.yml', 'register-release')
+        for unit, members in UNITS:
+            with self.subTest(unit=unit, evidence='one file per member'):
+                runner = self.evidence([f'{name}.json' for name in members])
+                code, out, err = runner.run(script, DISPATCH_UNIT=unit)
+                self.assertEqual((code, err), (0, ''), out)
+                self.assertEqual(runner.lines('members'), list(members))
+        unit, members = PAIR
+        every = [f'{name}.json' for name in members]
+        bad = {'a member less': every[:-1], 'only the last member': every[-1:], 'no file': [],
+               'a file of another unit': every + [f'{OTHER[1][0]}.json'], 'a file outside the catalog': every + ['other.json'],
+               'a file in a folder': every + ['folder/x.json'], 'a member under another name': every[:-1] + [f'{members[-1]}.txt']}
+        for name, files in bad.items():
+            with self.subTest(evidence=name):
+                runner = self.evidence(files)
+                code, out, _ = runner.run(script, DISPATCH_UNIT=unit)
+                self.assertEqual(code, 1)
+                self.assertIn('::error::the publish evidence does not have exactly one file per member of the unit', out)
+
+    def evidence(self, files):
+        runner = Runner(self)
+        for name in files:
+            path = runner.base / 'evidence' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{}', encoding='utf-8')
+        (runner.base / 'evidence').mkdir(exist_ok=True)
+        return runner
+
+
+class PublishStepRunTests(unittest.TestCase):
+    """The publish step of the build workflow, run with bash and a stand-in for python3."""
+
+    STEP = 'Publish each image by digest and read it back (signed ECR API)'
+
+    def run_step(self, digests):
+        script = step('build-scan-publish-dev.yml', 'publish', self.STEP)['run']
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / 'bin').mkdir()
+        (root / 'pipeline').mkdir()
+        fake = root / 'bin' / 'python3'
+        fake.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$CALLS"\n', encoding='utf-8')
+        fake.chmod(0o755)
+        calls, summary = root / 'calls', root / 'summary'
+        calls.write_text('', encoding='utf-8')
+        summary.write_text('', encoding='utf-8')
+        done = subprocess.run(['bash', '-c', script], cwd=root / 'pipeline', capture_output=True, text=True, timeout=60,
+                              env={'PATH': f'{root / "bin"}:/usr/bin:/bin', 'REGISTRY_ID': '000000000000',
+                                   'UNIT_DIGESTS': digests, 'CALLS': str(calls), 'GITHUB_STEP_SUMMARY': str(summary)})
+        return done.returncode, done.stdout, calls.read_text().splitlines(), summary.read_text().splitlines()
+
+    def test_one_publication_per_member_with_the_repository_and_the_layout_of_its_name(self):
+        for unit, members in UNITS:
+            pairs = [(name, digest(index + 1)) for index, name in enumerate(members)]
+            with self.subTest(unit=unit):
+                code, _, calls, summary = self.run_step(''.join(f'{name}={value}\n' for name, value in pairs))
+                self.assertEqual(code, 0)
+                self.assertEqual(calls, [f'-B scripts/publish_ecr.py 000000000000 us-east-1 image-base-{name} '
+                                         f'{name}.oci {value} reports/publish/{name}.json' for name, value in pairs])
+                self.assertEqual(summary, [f'image-base-{name}: published and read back {value}'
+                                           for name, value in pairs])
+
+    def test_a_line_that_is_not_member_and_digest_publishes_nothing(self):
+        name, good = PAIR[1][0], digest(1)
+        for label, text in (('no line', ''), ('blank lines only', '\n\n'), ('a malformed digest', f'{name}=sha256:abc\n'),
+                            ('a command', f'{name}={good};id\n'), ('a path', f'../{name}={good}\n'),
+                            ('a good line and a bad one', f'{name}={good}\nx y\n')):
+            with self.subTest(digests=label):
+                code, out, calls, summary = self.run_step(text)
+                self.assertEqual(code, 1)
+                self.assertIn('::error::', out)
+                self.assertEqual((calls, summary), ([], []))
+
+    def test_the_digests_come_from_the_build_job_in_one_output(self):
+        document = DOCS['build-scan-publish-dev.yml']
+        self.assertEqual(document['jobs']['build-scan']['outputs'], {'digests': '${{ steps.digests.outputs.digests }}'})
+        self.assertEqual(document['jobs']['publish']['env'], {'UNIT_DIGESTS': '${{ needs.build-scan.outputs.digests }}'})
+        record = step('build-scan-publish-dev.yml', 'build-scan', 'Record each index digest')
+        self.assertEqual(record['id'], 'digests')
+        self.assertIn('echo "digests<<DIGESTS" >> "$GITHUB_OUTPUT"', record['run'])
+        self.assertIn('echo "${framework}=${digest}" >> "$GITHUB_OUTPUT"', record['run'])
+
+    def test_the_uploads_take_the_paths_of_the_members_and_keep_their_names(self):
+        build = {item['name']: item for item in steps('build-scan-publish-dev.yml', 'build-scan')}
+        self.assertEqual(step('build-scan-publish-dev.yml', 'build-scan',
+                              RESOLVE['build-scan-publish-dev.yml', 'build-scan'])['id'], 'unit')
+        expected = {'Preserve the SBOMs and the build inputs': ('sbom-and-build-inputs-${{ github.run_attempt }}',
+                                                               '${{ steps.unit.outputs.sbom_paths }}'),
+                    'Preserve the OCI layouts for the publish job': ('oci-layouts-${{ github.run_attempt }}',
+                                                                    '${{ steps.unit.outputs.layout_paths }}')}
+        for name, (artifact, path) in expected.items():
+            with self.subTest(step=name):
+                self.assertEqual((build[name]['with']['name'], build[name]['with']['path']), (artifact, path))
+
+
+class ApproveCallTests(unittest.TestCase):
+    def test_the_approval_gives_one_member_digest_per_pair_and_never_an_alias(self):
+        script = step('approve-dev.yml', 'approve-dev', 'Register the approval create-once and read it back')['run']
+        self.assertIn('member_digests+=(--member-digest "$pair")', script)
+        self.assertIn('"${member_digests[@]}"', script)
+        self.assertNotRegex(TEXTS['approve-dev.yml'], r'--go-(dev-)?digest')
+
+
+if __name__ == '__main__':
+    unittest.main()
