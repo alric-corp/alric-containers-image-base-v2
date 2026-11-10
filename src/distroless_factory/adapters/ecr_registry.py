@@ -502,8 +502,8 @@ class EcrImageRegistry:
             if all(compared(entry) == first for entry in fetch.images[1:]):
                 items = 1  # identical entries are one image (observed in the K-07 window, one per tag)
         if items != 1:
-            fail(Indeterminate, 'W2', f'expected exactly one item for one id, got {len(fetch.images)} '
-                                      f'images and {len(fetch.failures)} failures')
+            fail(Indeterminate, 'W2', f'expected one item for one id, or only equal images and no failure, '
+                                      f'got {len(fetch.images)} images and {len(fetch.failures)} failures')
         destination = call.destination
         if fetch.failures:
             failure = fetch.failures[0]

@@ -187,8 +187,12 @@ HYPOTHESES = {
              ('K-06', 'K-08'), False),
     'H-11': ('partial permission gives AccessDenied (in part)', 'decided only by K-16, NAO_EXECUTADO', ('K-16',),
              False),
-    'H-12': ('a batch read answers once per requested id (one id)', 'CONFIRMADA: exactly one item between '
-             'images and failures; REFUTADA: another count', ('K-13',), False),
+    'H-12': ('a batch read answers once per requested id (one id); equal images of the one digest count as '
+             'one (CL-13 W2)', 'CONFIRMADA: exactly one item between images and failures, or, with failures '
+             'an empty list, two or more images equal in registryId, repositoryName, imageId.imageDigest, '
+             'imageManifestMediaType and imageManifest (as recorded, its SHA-256 and length), whatever their '
+             'imageTag; REFUTADA: another count, images that differ in any of those fields, an entry that is '
+             'not an object or a field that is not text or null', ('K-13',), False),
     'H-13': ('DescribeImages by tag gives one entry per image, with every tag (CL-13 V4)', 'CONFIRMADA: one '
              'entry for stable, with stable and the build tag of B; REFUTADA: one entry per tag or a missing tag',
              ('K-08',), True),
@@ -586,6 +590,45 @@ def sanitize(value):
     if isinstance(value, bytes):
         return {'sha256': sha256_hex(value), 'length': len(value)}
     return repr(value)
+
+
+def h12_items(images, failures) -> int:
+    """The H-12 count of one recorded BatchGetImage answer for one id (K-13): the items of images and
+    failures, except that two or more images, with failures an empty list, count as one when they are
+    equal in the five fields CL-13 W2 compares (§6.2). The tag is not compared: the driver does not keep
+    it. An entry that is not an object, an imageId that is not an object, or a field of another type
+    never matches."""
+    items = sum(len(part) for part in (images, failures) if isinstance(part, list))
+    if items > 1 and isinstance(failures, list) and not failures and isinstance(images, list):
+        first = _h12_fields(images[0])
+        if first is not None and all(_h12_fields(entry) == first for entry in images[1:]):
+            return 1
+    return items
+
+
+def _h12_fields(entry):
+    """registryId, repositoryName, imageId.imageDigest, imageManifestMediaType and imageManifest of one
+    recorded image, each text or None; the manifest as recorded (its SHA-256 and length, ``sanitize``)
+    or as text. None when the entry can never be equal to another."""
+    if not isinstance(entry, dict):
+        return None
+    image_id = entry.get('imageId')
+    if not (image_id is None or isinstance(image_id, dict)):
+        return None
+    manifest = entry.get('imageManifest')
+    if isinstance(manifest, dict):
+        recorded = manifest.get('sha256'), manifest.get('length')
+        if set(manifest) != {'sha256', 'length'} or not isinstance(recorded[0], str) \
+                or type(recorded[1]) is not int:
+            return None
+        manifest = recorded
+    elif not (manifest is None or isinstance(manifest, str)):
+        return None
+    fields = (entry.get('registryId'), entry.get('repositoryName'), (image_id or {}).get('imageDigest'),
+              entry.get('imageManifestMediaType'))
+    if not all(field is None or isinstance(field, str) for field in fields):
+        return None
+    return fields + (manifest,)
 
 
 class Recorder:
@@ -1590,8 +1633,10 @@ class Run:
         answer = fetches[-1].get('answer') if fetches else None
         if isinstance(answer, dict) and fetches[-1]['status'] == 200:
             images, failures = answer.get('images'), answer.get('failures')
-            items = sum(len(part) for part in (images, failures) if isinstance(part, list))
-            self.classify('H-12', CONFIRMADA if items == 1 else REFUTADA, f'{items} items')
+            items = h12_items(images, failures)
+            merged = items == 1 and isinstance(images, list) and len(images) > 1
+            self.classify('H-12', CONFIRMADA if items == 1 else REFUTADA,
+                          f'{items} items' + (f' ({len(images)} equal images)' if merged else ''))
             shape = images == [] and isinstance(failures, list) and len(failures) == 1 and \
                 (failures[0].get('imageId') or {}).get('imageDigest') == digest and \
                 failures[0].get('failureCode') == 'ImageNotFound'

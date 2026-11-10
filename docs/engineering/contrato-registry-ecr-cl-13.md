@@ -737,14 +737,14 @@ O envio usa só a API do ECR, assinada por SigV4 e sem token de registro: para c
 | K-10 | cru: `PutImage` de `stable` com o `imageDigest` de A e os bytes de B dá `ImageDigestDoesNotMatchException`, e `stable` fica intocado | PI-04 |
 | K-11 | cru: `PutImage` de A-nl com o `imageDigest` de A; e sem `imageDigest`, com a tag `ki10-<janela>-nl`, lendo de volta por digest | H-33; PI-08 |
 | K-12 | `write_stable(S)` dá `RecordIntegrityError` antes de qualquer `PutImage`; o que o `BatchGetImage` devolve para S | W8; H-05 |
-| K-13 | `write_stable` de um digest ausente dá `RecordIntegrityError`; forma exata de `images` e `failures` | H-12 para um id; H-35 |
+| K-13 | `write_stable` de um digest ausente dá `RecordIntegrityError`; forma exata de `images` e `failures` | H-12 para um id, em que duas ou mais imagens iguais do mesmo digest, com `failures` vazia, contam como um item, como na W2 (§6.2); H-35 |
 | K-14 | cru: `imageIds=[stable]` com `maxResults`, e com `filter={'imageStatus': 'ANY'}` | H-34; DI-02, DI-03 |
 | K-15 | só com autorização: arquivar a imagem com `stable`; `DescribeImages` com e sem filtro e `BatchGetImage` por digest; restaurar e cronometrar `ACTIVATING` até `ACTIVE`; `PutImage` do manifesto arquivado | H-03; §5.5 |
 | K-16 | opcional: sessão com política de sessão que nega `ecr:DescribeImages`; `read_stable` levanta `AccessDenied` | H-11, em parte |
 | K-17 | presença de `imageStatus` nas entradas `ACTIVE` | H-32 |
 | K-18 | limpeza: `BatchDeleteImage` das imagens de teste. As arquivadas também podem ser apagadas, mas são cobradas pelo mínimo de 90 dias (ARC-01); o owner decide na janela | — |
 
-Decide H-01 (só para o boto3), H-03 (com o K-15), H-05, H-06, H-07, H-11 em parte, H-12 para um id, H-13 e as novas H-30 a H-35. Não decide, e fica para a extensão HOM: H-02, H-04 (a CL-13 nunca lê por tag), H-08, H-09, H-10, H-14, H-15 (irrelevante com `registryId` explícito), H-16 e H-17.
+Decide H-01 (só para o boto3), H-03 (com o K-15), H-05, H-06, H-07, H-11 em parte, H-12 para um id (imagens iguais do mesmo digest, sem falha, contam como uma, como na W2 do §6.2), H-13 e as novas H-30 a H-35. Não decide, e fica para a extensão HOM: H-02, H-04 (a CL-13 nunca lê por tag), H-08, H-09, H-10, H-14, H-15 (irrelevante com `registryId` explícito), H-16 e H-17.
 
 ### 11.4 Hipóteses novas
 

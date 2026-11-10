@@ -866,8 +866,8 @@ class W2RepeatedEntryTests(RegistryCase):
         _, registry = self.scripted(get_step(answer))
         error = self.write_fails(Indeterminate, candidate(GO, INDEX_DIGEST), registry)
         self.assert_report(error, method='write_stable', operation='BatchGetImage', subject=f'digest={INDEX_DIGEST}',
-                           condition=f'W2: expected exactly one item for one id, got {images} images and '
-                                     f'{failures} failures', put_sent=False)
+                           condition=f'W2: expected one item for one id, or only equal images and no failure, '
+                                     f'got {images} images and {failures} failures', put_sent=False)
 
     def test_w2_k07_window_answer_two_equal_entries_reach_one_put_image(self):
         first, second = fetched_image(), fetched_image(''.join(list(INDEX_TEXT)))
