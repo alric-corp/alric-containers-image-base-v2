@@ -2,7 +2,7 @@
 
 | Informação | Valor |
 | --- | --- |
-| Estado | **Proposto** — aguarda a revisão independente do Codex e o aceite do owner (roadmap R7) |
+| Estado | **Aceito** pelo owner em 2026-11-03, sobre `a99e57fd23dc9fe633e0f3bd252ccf6d87e64473`, depois do PASS do Codex ([OWNER_DECISION no Issue #29](https://github.com/alric-corp/alric-containers-image-base-v2/issues/29#issuecomment-6618579047)). O R7 continua pedindo o PR mergeado em `main` com CI verde |
 | Decisão do owner | DEC-19, opção (a), no [registro do #29](https://github.com/alric-corp/alric-containers-image-base-v2/issues/29#issuecomment-6591821983) |
 | Base | `develop` em `573cbfe588f3a16cdc9bbd563435f93f7e711c37` |
 | Fonte | V1 em `87e59b4f2b5a5a55fa3d23da1cfcd76ab516ee0f`, lida só pelos objetos Git |
@@ -16,8 +16,8 @@
 
 ## Estado
 
-Proposto. O owner decidiu escrever este ADR (DEC-19 (a)). O aceite formal é do
-owner, depois do PASS do Codex, e muda só a linha de Estado.
+Aceito. O owner decidiu escrever este ADR (DEC-19 (a)). O aceite formal foi do
+owner, em 2026-11-03, depois do PASS do Codex, e mudou só o Estado deste ADR.
 
 ## Contexto
 
@@ -164,7 +164,7 @@ do arquivo na base:
   Quando for, a evidência é de outro gate.
 
 O ADR-0002 (arquitetura, [CL-18](https://github.com/alric-corp/alric-containers-image-base-v2/issues/62))
-é uma decisão de outra linha, **fora do `develop`**, e não é fonte desta tabela.
+é uma decisão de outra linha, que entrou no `develop` depois da base `573cbfe`, e não é fonte desta tabela.
 
 ## Consequências
 

@@ -5,12 +5,13 @@ está declarado no próprio ADR.
 
 | ADR | Título | Estado |
 | --- | --- | --- |
-| [0001](0001-v2-adota-adr-0010-e-adr-0011-da-v1.md) | A V2 adota o ADR-0010 e o ADR-0011 da V1 como requisitos | Proposto |
+| [0001](0001-v2-adota-adr-0010-e-adr-0011-da-v1.md) | A V2 adota o ADR-0010 e o ADR-0011 da V1 como requisitos | Aceito |
+| [0002](0002-arquitetura-v2.md) | arquitetura modular por capacidades da Factory V2 | Aceito |
 
 ## ADRs de outras linhas
 
 O ADR-0002 (arquitetura da V2) é da [CL-18](https://github.com/alric-corp/alric-containers-image-base-v2/issues/62)
-e está **fora do `develop`**. Por isso não tem link nem linha na tabela acima.
+e está no `develop` desde a integração do corte 3 B da IN-15. Por isso tem link e linha na tabela acima.
 
 ## Como um ADR entra neste índice
 
