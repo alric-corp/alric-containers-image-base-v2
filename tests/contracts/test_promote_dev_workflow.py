@@ -354,8 +354,8 @@ class OrderTests(unittest.TestCase):
             ('Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root', option_b),
             ('Option B - prove the no-network namespace has only loopback and no route', option_b),
             ("Option B - pre-fetch each candidate's OCI layout by digest", option_b),
-            ('Upload the reports (retention pending RD-09)', 'always()')])
-        self.assertIs(STEPS[-1], _step('Upload the reports (retention pending RD-09)'))
+            ('Upload the reports (retention RD-09)', 'always()')])
+        self.assertIs(STEPS[-1], _step('Upload the reports (retention RD-09)'))
         self.assertTrue(STEPS[-1]['uses'].startswith('actions/upload-artifact@'))
         for function in ('cancelled()', 'failure()', 'success()'):
             self.assertNotIn(function, TEXT, function)
@@ -497,11 +497,12 @@ class ConfigurationTests(unittest.TestCase):
         self.assertLess(PREPARE.index('[ "$digest" = "$DISPATCH_CONFIG_SHA256" ]'), PREPARE.index('for label in'))
 
     def test_the_upload_keeps_only_the_reports(self):
-        upload = _step('Upload the reports (retention pending RD-09)')['with']
+        upload = _step('Upload the reports (retention RD-09)')['with']
         self.assertEqual(upload['path'], '${{ runner.temp }}/factory-v2/reports/')
         self.assertEqual(upload['retention-days'], 90)
         self.assertIs(upload['include-hidden-files'], False)
-        self.assertIn('# PENDING RD-09 (#36)', TEXT)
+        self.assertIn('# RD-09 (#36, owner decision D3): 90 days, declared in .github/artifact-retention.json', TEXT)
+        self.assertNotIn('PENDING RD-09', TEXT)
 
 
 def _jwt(seed='a'):

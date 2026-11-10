@@ -207,7 +207,7 @@ jobs:
           echo "$rc" > "$base/run/exit"
           echo "harness exit status ${rc}" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload the masked report (retention pending RD-09)
+      - name: Upload the masked report (retention RD-09)
         # The only evidence of the run. always(): the report goes to the artifact store of GitHub, never to
         # AWS, so a refusal, a failure or a cancellation keeps its evidence. Only report/ goes, which holds
         # nothing but the masked report: never identity/, config/ or run/. The name carries the run and the
@@ -220,7 +220,8 @@ jobs:
           path: ${{ runner.temp }}/ki11/report/
           if-no-files-found: warn
           include-hidden-files: false
-          # PENDING RD-09 (#36): the same retention as the KI-21 workflow, not a choice of this task.
+          # RD-09 (#36, owner decision D3): 90 days, declared in .github/artifact-retention.json and
+          # checked against this line by tests/contracts/test_artifact_retention.py.
           retention-days: 90
 
       - name: Verdict

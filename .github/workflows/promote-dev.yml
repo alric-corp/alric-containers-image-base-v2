@@ -1051,7 +1051,7 @@ jobs:
           if [ "$att" != 0 ] || [ "$result" != PROMOTED ]; then status=1; fi
           exit "$status"
 
-      - name: Upload the reports (retention pending RD-09)
+      - name: Upload the reports (retention RD-09)
         # always(): this step sends the reports to the artifact store of GitHub, never to AWS, so
         # that a NO_GO, a failure or a cancellation keeps its evidence. Only reports/ goes: never
         # the identity/ directory with the tokens and profiles.
@@ -1063,6 +1063,6 @@ jobs:
           path: ${{ runner.temp }}/factory-v2/reports/
           if-no-files-found: warn
           include-hidden-files: false
-          # PENDING RD-09 (#36): 90 is the current retention of the repository, read on 2026-11-04,
-          # not a choice. The owner's decision replaces it (docs/engineering/workflow-promocao-dev-ki-21.md §12).
+          # RD-09 (#36, owner decision D3): 90 days, declared in .github/artifact-retention.json and
+          # checked against this line by tests/contracts/test_artifact_retention.py.
           retention-days: 90
