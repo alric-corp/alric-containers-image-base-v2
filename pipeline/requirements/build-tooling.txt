@@ -2,12 +2,12 @@
 # id-token: write (KI-21, J2 debt P2-02; Owner D3, #36 6729725289). The whole closure on
 # CPython >= 3.11 on Linux (build's colorama, importlib-metadata and tomli apply only to Windows
 # or Python < 3.11): one exact version per distribution and the sha256 of its only wheel on PyPI,
-# all py3-none-any. The versions are the ones the J2 DEV runs resolved. Install ONLY as:
+# all py3-none-any. build is 1.6.1 for Python 3.15 (#93): 1.3.0 fails there. Install ONLY as:
 #   pip install --require-hashes --only-binary :all: --no-deps -r pipeline/requirements/build-tooling.txt
-# then `pip check`. setuptools satisfies [build-system] requires of pyproject.toml. Source of the
-# hashes: the PyPI JSON API (urls[].digests.sha256), read 2026-11-09, equal to the sha256 of the
-# downloaded wheels.
-build==1.3.0 --hash=sha256:7145f0b5061ba90a1500d60bd1b13ca0a8a4cebdd0cc16ed8adf1c0e739f43b4
+# then `pip check`. setuptools satisfies [build-system] requires of pyproject.toml. The other
+# versions are the ones the J2 DEV runs resolved. Source of the hashes: the PyPI JSON API
+# (urls[].digests.sha256), read 2026-11-09 (build 1.6.1: 2026-11-10), equal to the downloaded wheels.
+build==1.6.1 --hash=sha256:ecd351a4be9d35a9eaaba244a7687143c9c7d4aea6ac964e7e7ddab20cbcf4e7
 packaging==26.3 --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
 pyproject_hooks==1.3.3 --hash=sha256:5fc53fdac9f7bd63fbcdc868fb5f90b4784d78a53a3d3388cd738b807441a20b
 setuptools==80.9.0 --hash=sha256:062d34222ad13e0cc312a4c02d73f059e86a4acbfbdea8f8f76b28c99f306922

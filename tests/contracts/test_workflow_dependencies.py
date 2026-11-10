@@ -344,6 +344,15 @@ class PinTests(unittest.TestCase):
             self.assertGreaterEqual(as_tuple(pinned), as_tuple(match.group(2)), requirement)
         self.assertEqual(set(build), {'build', 'packaging', 'pyproject-hooks', 'setuptools', 'wheel'})
 
+    def test_the_build_file_pins_build_1_6_1_by_the_sha256_of_its_wheel(self):
+        # #93 (Owner, round 87 point 4): `python -m build` of build 1.3.0 fails on Python 3.15 (argparse
+        # passes color= to its HelpFormatter); 1.6.1 declares Python 3.15 on PyPI, and the sha256 is the
+        # one of its only wheel, build-1.6.1-py3-none-any.whl.
+        found = [line for line in (ROOT / BUILD_FILE).read_text(encoding='utf-8').split('\n')
+                 if _LINE.fullmatch(line) and _name(_LINE.fullmatch(line).group(1)) == 'build']
+        self.assertEqual(found, ['build==1.6.1 --hash=sha256:'
+                                 'ecd351a4be9d35a9eaaba244a7687143c9c7d4aea6ac964e7e7ddab20cbcf4e7'])
+
 
 class TokenContractTests(unittest.TestCase):
     """P3-02 on the workflows of this commit."""
@@ -455,6 +464,116 @@ class RuleTests(unittest.TestCase):
         for case, script in cases.items():
             with self.subTest(case=case):
                 self.assertNotEqual(token_violations(script, 'x'), [])
+
+
+class PythonVersionTests(unittest.TestCase):
+    """#93 (Owner 2026-11-09, #28 6746714783, items 1 and 2): one Python, 3.15, in every workflow.
+
+    The eight operational workflows set up '3.15', and the matrix of ci.yml is ['3.15'] only, so its
+    single check is the job name with 3.15. ci.yml is outside the YAML subset of load(): it is read
+    as text, as the hosted/ tests read it.
+    """
+
+    VERSION = '3.15'
+    OPERATIONAL = ('approve-dev.yml', 'build-scan-publish-dev.yml', 'ki08-s3-conformance.yml',
+                   'ki10-ecr-conformance.yml', 'ki11-ecr-model-conformance.yml', 'promote-dev.yml',
+                   'release-register-dev.yml', 'sign-dev.yml')
+
+    def test_each_operational_workflow_sets_up_python_3_15(self):
+        texts = dict(_all_workflows())
+        for name in self.OPERATIONAL:
+            with self.subTest(workflow=name):
+                document = load(texts[name])
+                setups = [step.get('with') for job in document['jobs'].values() for step in job.get('steps', [])
+                          if str(step.get('uses', '')).partition('@')[0] == 'actions/setup-python']
+                self.assertEqual(setups, [{'python-version': self.VERSION}])
+
+    def test_no_workflow_sets_up_another_python(self):
+        allowed = {f"'{self.VERSION}'", f"['{self.VERSION}']", '${{ matrix.python-version }}'}
+        with_python = []
+        for name, text in _all_workflows():
+            values = re.findall(r'^\s+python-version: (.+?)\s*$', text, re.M)
+            if values:
+                with_python.append(name)
+            with self.subTest(workflow=name):
+                self.assertLessEqual(set(values), allowed)
+                self.assertNotIn('3.12', text)
+        self.assertEqual(with_python, sorted(self.OPERATIONAL + ('ci.yml',)))  # not vacuous
+
+    def test_the_ci_matrix_is_3_15_only_and_the_job_keeps_its_name(self):
+        text = (WORKFLOWS / 'ci.yml').read_text(encoding='utf-8')
+        self.assertEqual(re.findall(r'^      matrix:\n((?:        .*\n)+)', text, re.M),
+                         [f"        python-version: ['{self.VERSION}']\n"])
+        self.assertEqual(re.findall(r'^  ([A-Za-z0-9_-]+):$', text.split('\njobs:\n', 1)[1], re.M), ['tests'])
+        self.assertEqual(re.findall(r'^    name: (.+)$', text, re.M),
+                         ['Suite and architecture tests (Python ${{ matrix.python-version }})'])
+
+
+class CiHostedStepsTests(unittest.TestCase):
+    """#93 (Owner 2026-11-10, round 84 block 13): the CI also runs the hosted/ packages that have tests.
+
+    One step per hosted/<package>/tests directory, in the single job of ci.yml, right after
+    tests/architecture. Each step is the program of that step (the TestResult counters and the
+    receipt) with only its name and start directory changed, and no new action. hosted/s3_conformance
+    has no tests/ directory and no step.
+    """
+
+    ARCHITECTURE = 'Run tests/architecture on its own'
+    RULE = ("          if counts['testsRun'] == 0 or any(counts[name] for name in (\n"
+            "                  'failures', 'errors', 'skipped', 'expectedFailures', 'unexpectedSuccesses')):\n"
+            "              print(f'::error::unittest result rejected for {start}: {summary}', flush=True)\n"
+            "              sys.exit(1)\n")
+    ACTIONS = ['actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
+               'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0']
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (WORKFLOWS / 'ci.yml').read_text(encoding='utf-8')
+        chunks = re.split(r'\n      - name: ', '\n' + cls.text.split('\n    steps:\n', 1)[1])
+        cls.steps = [(chunk.split('\n', 1)[0], chunk.rstrip('\n')) for chunk in chunks[1:]]
+        cls.packages = sorted(path.parent.name for path in (ROOT / 'hosted').glob('*/tests') if path.is_dir())
+
+    @staticmethod
+    def _step_name(package):
+        return f'Run hosted/{package}/tests on its own'
+
+    def test_the_hosted_packages_with_tests(self):
+        self.assertEqual(self.packages, ['ecr_conformance', 'ecr_model_conformance'])
+        self.assertTrue((ROOT / 'hosted' / 's3_conformance').is_dir())
+        self.assertFalse((ROOT / 'hosted' / 's3_conformance' / 'tests').exists())
+
+    def test_one_step_per_hosted_package_right_after_tests_architecture(self):
+        names = [name for name, _ in self.steps]
+        self.assertEqual(names[names.index(self.ARCHITECTURE) + 1:], [self._step_name(p) for p in self.packages])
+        for package in self.packages:
+            with self.subTest(package=package):
+                starts = [name for name, body in self.steps if f'"$GITHUB_WORKSPACE/hosted/{package}/tests"' in body]
+                self.assertEqual(starts, [self._step_name(package)])
+
+    def test_each_hosted_step_is_the_architecture_program_with_its_own_start(self):
+        steps = dict(self.steps)
+        architecture = steps[self.ARCHITECTURE]
+        self.assertIn(self.RULE, architecture)
+        self.assertIn('python - "$GITHUB_WORKSPACE/tests/architecture" "$GITHUB_WORKSPACE" "$accepted"', architecture)
+        self.assertIn('          if [ ! -f "$accepted" ]; then\n', architecture)
+        for package in self.packages:
+            name = self._step_name(package)
+            with self.subTest(package=package):
+                body = steps[name]
+                self.assertIn(self.RULE, body)
+                self.assertIn(f'python - "$GITHUB_WORKSPACE/hosted/{package}/tests" "$GITHUB_WORKSPACE" "$accepted"',
+                              body)
+                back = body.replace(name, self.ARCHITECTURE)
+                back = back.replace(f'/hosted/{package}/tests"', '/tests/architecture"')
+                self.assertEqual(back, architecture)
+
+    def test_no_new_action_and_nothing_that_lets_a_step_fail_quietly(self):
+        self.assertEqual(sorted(re.findall(r'uses: (\S+)', self.text)), self.ACTIONS)
+        self.assertNotIn('continue-on-error', self.text)
+        self.assertIsNone(re.search(r'^\s+if:', self.text, re.M))
+        for package in self.packages:
+            with self.subTest(package=package):
+                self.assertNotIn('uses:', dict(self.steps)[self._step_name(package)])
 
 
 if __name__ == '__main__':
