@@ -43,6 +43,8 @@ IMAGES = release().images                      # go1-26, go1-26-dev (unit go1-26
 OTHER_TAG = replace(IMAGES[0], build_tag=BuildTag('201026-1300', IMAGES[0].build_tag.release_id))
 DIVERGENT = ToolEvidence(Source.RUNNING_TOOL, COSIGN_PIN, '2.4.2')
 DATABASE_UNREAD = DatabaseEvidence(Source.NOT_DETERMINED, None, None, None, None)
+ONLY_VERSION_READ = replace(DATABASE_READ, updated_at=None)                    # §11.5, line 7: RUNNING_TOOL
+ONLY_UPDATED_AT_READ = replace(DATABASE_UNREAD, updated_at=DATABASE_READ.updated_at)   # and NOT_DETERMINED
 WINDOW = 'dev-2026102401'
 CALL_KEYS = {'environment', 'evidence', 'gates', 'image', 'op_id', 'result', 'sequence'}
 
@@ -636,6 +638,88 @@ class CounterproofTests(unittest.TestCase):
                 self.assertEqual([item['gate'] for item in log.report()['calls'][0]['gates']],
                                  [handed[0][0].gate.value, handed[0][1].gate.value])
 
+    def test_7_a_database_with_only_one_of_the_two_read(self):
+        """§11.5, line 7: a database with only one of ``version`` and ``updated_at`` read.
+
+        The line, and the ``updated_at`` that C-6 (b) asks with SCAN PASSED (D-5 of CL-14), come from
+        the amendment of #75, CL-09 at ab5c2b2a, not yet integrated in develop at this test's base.
+        The line, literally: case "base com só um dos dois lidos: RUNNING_TOOL com version preenchida
+        e updated_at null; NOT_DETERMINED com updated_at preenchido e version null"; expected "com SCAN
+        PASSED: as duas recusadas; com SCAN FAILED, ou em INDETERMINATE com DB_UNIDENTIFIED: as duas
+        aceitas, com o valor lido preservado e o outro null"; decided by §9.8 (vulnerability_db) and
+        C-6 (b), (c) and (e). Refused is the barrier's (§11.5): rule C-6, exit 70, REFUSED, execution
+        null and no write. Each case at the first, an intermediate and the last call, with the edges.
+        """
+        def refused(code, found, world, k, rule):
+            verifier = found['verifier']
+            self.assertEqual((code, found['outcome'], found['error']),
+                             (70, 'DEFECT', {'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': rule}))
+            self.assertIsNone(found['execution'])
+            self.assertEqual((verifier['channel'], len(verifier['calls'])), ('REFUSED', k))
+            self.assertEqual((verifier['calls'][-1]['result'], verifier['calls'][-1]['gates']), ('DEFECT', []))
+            self.assertTrue(all(call['result'] in ('PASSED', 'FAILED') for call in verifier['calls'][:-1]))
+            self.assertEqual(world.writes(), [])
+
+        def accepted(code, found, k, expected_code, result, database):
+            verifier = found['verifier']
+            self.assertEqual((code, verifier['channel'], found['error']), (expected_code, 'PROVIDED', None))
+            evidence = verifier['calls'][k - 1]['evidence']
+            self.assertEqual((verifier['calls'][k - 1]['result'], evidence['vulnerability_db']), (result, database))
+            return evidence
+
+        version_only = {'digest': None, 'downloaded_at': DATABASE_READ.downloaded_at, 'source': 'RUNNING_TOOL',
+                        'updated_at': None, 'version': DATABASE_READ.version}
+        updated_at_only = {'digest': None, 'downloaded_at': None, 'source': 'NOT_DETERMINED',
+                           'updated_at': DATABASE_READ.updated_at, 'version': None}
+        cases = (('version only', ONLY_VERSION_READ, version_only),
+                 ('updated_at only', ONLY_UPDATED_AT_READ, updated_at_only))
+        both_read = dict(version_only, updated_at=DATABASE_READ.updated_at)
+
+        def at_call(k, **fields):
+            return {k: lambda item: replace(item, **fields)}
+
+        def failed(k, which=Gate.SCAN):
+            world, artifact = published(), IMAGES[k - 1].artifact
+            world.gate_failures[(artifact, which)] = f'{which} {artifact}: critical finding.'
+            return world
+
+        def indeterminate(k):
+            world, artifact = published(), IMAGES[k - 1].artifact
+            world.fail('ArtifactVerifier.verify', Indeterminate(f'the database of {artifact} is not identified'),
+                       when=lambda environment, producer, image: image.artifact == artifact)
+            return world
+        for k in (1, 2, 3):
+            for name, database, rendered in cases:
+                with self.subTest(case=name, scan='PASSED', position=k):
+                    world = published()
+                    refused(*self.promote(world, evidence=at_call(k, vulnerability_db=database)), world, k, 'C-6')
+                with self.subTest(case=name, scan='FAILED', position=k):
+                    code, found = self.promote(failed(k), evidence=at_call(k, vulnerability_db=database))
+                    accepted(code, found, k, 1, 'FAILED', rendered)
+                with self.subTest(case=name, scan='INDETERMINATE with DB_UNIDENTIFIED', position=k):
+                    code, found = self.promote(indeterminate(k), evidence=at_call(
+                        k, cause=Cause.DB_UNIDENTIFIED, cosign=AT_PIN[0], vulnerability_db=database))
+                    read = accepted(code, found, k, 3, 'INDETERMINATE', rendered)
+                    self.assertEqual((read['cause'], len(found['verifier']['calls'])), ('DB_UNIDENTIFIED', k))
+            # the edges (lesson 3)
+            with self.subTest(edge='both read, SCAN PASSED: the control that already passes', position=k):
+                accepted(*self.promote(published()), k, 0, 'PASSED', both_read)
+            with self.subTest(edge='RUNNING_TOOL with neither read, SCAN PASSED', position=k):
+                world, neither = published(), replace(DATABASE_READ, version=None, updated_at=None)
+                refused(*self.promote(world, evidence=at_call(k, vulnerability_db=neither)), world, k, 'C-6')
+            with self.subTest(edge='TRUST FAILED and SCAN PASSED, version only', position=k):
+                world = failed(k, Gate.TRUST)
+                refused(*self.promote(world, evidence=at_call(k, vulnerability_db=ONLY_VERSION_READ)), world, k,
+                        'C-6')
+            with self.subTest(edge='TRUST FAILED and SCAN PASSED, both read', position=k):
+                accepted(*self.promote(failed(k, Gate.TRUST)), k, 1, 'FAILED', both_read)
+            for form in ('', '2026-10-19T08:00:00Z', '2026-02-30T08:00:00.000000Z',
+                         '2026-10-19T08:00:00.000000+00:00'):
+                for scan, build in (('PASSED', lambda k: published()), ('FAILED', failed)):
+                    with self.subTest(edge='updated_at not in the form of §9.4', form=form, scan=scan, position=k):
+                        world, malformed = build(k), replace(ONLY_VERSION_READ, updated_at=form)
+                        refused(*self.promote(world, evidence=at_call(k, vulnerability_db=malformed)), world, k,
+                                'C-5')
 
 def _copy_world(world):
     """A new published world with the same gate failures and faults (each scenario needs its own)."""
