@@ -441,8 +441,9 @@ class NoStartTests(DriverCase):
                         self.assertIn('registry_contact_confined', self.refused(arguments, secrets=secrets))
 
     def test_x3_only_a_namespace_the_preflight_proved_declares_e5(self):
-        # The composition passes NoNetworkNamespaceConfinement.preflight() as it is (composition.py
-        # stays with #64). Each outcome of the preflight reaches the driver: only the proven one runs.
+        # The composition hands NoNetworkNamespaceConfinement.preflight() on only when its proven() is
+        # exactly True (_option_b_confinement_and_layout, #74). Here each outcome of the preflight reaches
+        # the driver directly: only the proven one runs.
         def answering(stdout, code=0):
             return lambda argv, **kwargs: subprocess.CompletedProcess(argv, code, stdout=stdout, stderr=b'')
 
