@@ -1,16 +1,21 @@
-"""Offline parity of infra/ with the catalog and with CL-10 (CO-06, PY-01 to PY-25).
+"""Offline parity of infra/ with the catalog and with CL-10 (CO-06, PY-01 to PY-29).
 
-Standard library and the package only. The module reads files under infra/; it never
-runs Terraform, opens a connection, reads a credential, uses the current date or skips
-a test. Every expected policy and lifecycle document below is a literal transcription
-of CL-10 sections 4 and 10, independent of the fixture files and of the HCL locals they
-check. Each test name starts with its PY identifier; tests without one are additions.
+Standard library and the package only. The module reads files under infra/ and the
+requirement tables of the single role in CL-10 sections 4.7 and 4.8; it never runs
+Terraform, opens a connection, reads a credential, uses the current date or skips a
+test. Every expected bucket policy and lifecycle document below is a literal
+transcription of CL-10 sections 4 and 10, independent of the fixture files and of the
+HCL locals they check. No document of the single role exists in the repository: its
+requirements are the CL-10 table, transcribed below as REQUIREMENT_TABLE and checked
+against the contract text and against the rules of CL-10 sections 4.7 to 4.9. Each test
+name starts with its PY identifier; tests without one are additions.
 """
 import copy
 import importlib.util
 import io
 import json
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -21,7 +26,9 @@ from distroless_factory.catalog.units import canonical_units, catalog_artifacts
 from distroless_factory.lifecycle.identity import BuildTag, OperationId
 from distroless_factory.lifecycle.model import Environment, EvidenceKind
 
-INFRA = Path(__file__).resolve().parents[3] / 'infra'
+ROOT = Path(__file__).resolve().parents[3]
+INFRA = ROOT / 'infra'
+CL10 = ROOT / 'docs' / 'engineering' / 'contrato-ambiente-aws-cl-10.md'
 DEV_EXPECTED = INFRA / 'dev' / 'tests' / 'expected'
 WORKING_DIRECTORIES = frozenset({'.terraform', '__pycache__'})
 
@@ -31,8 +38,6 @@ RECORDS_ARN = 'arn:aws:s3:::712107929769-distroless-v2-records-dev'
 CONFORMANCE_ARN = 'arn:aws:s3:::712107929769-distroless-v2-conformance-dev'
 UNVERSIONED_ARN = 'arn:aws:s3:::712107929769-distroless-v2-conformance-unversioned-dev'
 REPOSITORY_ARN = 'arn:aws:ecr:us-east-1:712107929769:repository/'
-OIDC_PROVIDER = 'arn:aws:iam::712107929769:oidc-provider/token.actions.githubusercontent.com'
-OPERATOR_SUBJECT = 'repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881:ref:refs/heads/*'
 PROVIDER = 'registry.terraform.io/hashicorp/aws'
 
 
@@ -180,8 +185,8 @@ STATE_BUCKET_POLICY = {'Version': '2012-10-17', 'Statement': [
 
 # The create-once Deny statements cover every immutable record space: receipts, evidence and,
 # since CL-12 (recorte DEV), releases and approvals. States (v2/*/state/*) stay mutable and are
-# deliberately absent. The operator inline (RecordsWrite) is extended by the executor and the
-# Owner, not by this root, so OPERATOR_PERMISSION_POLICY below is unchanged.
+# deliberately absent. The write grant of the single role over the same spaces is row P-3 of
+# the CL-10 requirement table (REQUIREMENT_TABLE below), not a document of this root.
 RECORD_WRITE_RESOURCES = [RECORDS_ARN + '/v2/*/receipts/*', RECORDS_ARN + '/v2/*/evidence/*',
                           RECORDS_ARN + '/v2/*/releases/*', RECORDS_ARN + '/v2/*/approvals/*']
 RECORDS_BUCKET_POLICY = {'Version': '2012-10-17', 'Statement': [
@@ -211,32 +216,192 @@ BUCKET_POLICIES = {
     DEV_EXPECTED / 'conformance-unversioned-bucket-policy.json': _conformance_bucket_policy(UNVERSIONED_ARN),
 }
 
-OPERATOR_TRUST_POLICY = {'Version': '2012-10-17', 'Statement': [{
-    'Sid': 'GitHubActionsV2Branches',
-    'Effect': 'Allow',
-    'Principal': {'Federated': 'arn:aws:iam::712107929769:oidc-provider/token.actions.githubusercontent.com'},
-    'Action': 'sts:AssumeRoleWithWebIdentity',
-    'Condition': {
-        'StringEquals': {'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com'},
-        'StringLike': {'token.actions.githubusercontent.com:sub':
-                       'repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881:ref:refs/heads/*'},
-    },
-}]}
+# --- Literal transcription of the requirement table of CL-10 sections 4.7 and 4.8 ----------
+# One row per class and Sid: (class, Sid, resource patterns, exact actions). The Sids are the
+# twelve of the owner's read-back of 2026-11-09 (#20, comment 6731211911); Ki10ConformanceRead
+# serves two classes (TE-1 and TE-2) with the same three reads. X-1 is the named exception to
+# RG-3: the only row on '*', because ecr:GetAuthorizationToken has no resource type.
 
-OPERATOR_PERMISSION_POLICY = {'Version': '2012-10-17', 'Statement': [
-    {'Sid': 'RecordsBucket', 'Effect': 'Allow',
-     'Action': ['s3:GetBucketPolicy', 's3:GetBucketVersioning', 's3:ListBucket', 's3:ListBucketVersions'],
-     'Resource': ['arn:aws:s3:::712107929769-distroless-v2-records-dev']},
-    {'Sid': 'RecordsRead', 'Effect': 'Allow', 'Action': ['s3:GetObject', 's3:GetObjectVersion'],
-     'Resource': ['arn:aws:s3:::712107929769-distroless-v2-records-dev/v2/*']},
-    {'Sid': 'RecordsWrite', 'Effect': 'Allow', 'Action': ['s3:PutObject'],
-     'Resource': ['arn:aws:s3:::712107929769-distroless-v2-records-dev/v2/DEV/receipts/*',
-                  'arn:aws:s3:::712107929769-distroless-v2-records-dev/v2/DEV/evidence/*',
-                  'arn:aws:s3:::712107929769-distroless-v2-records-dev/v2/DEV/state/*']},
-    {'Sid': 'ImageBaseRepositories', 'Effect': 'Allow',
-     'Action': ['ecr:BatchGetImage', 'ecr:DescribeImages', 'ecr:DescribeRepositories', 'ecr:PutImage'],
-     'Resource': ['arn:aws:ecr:us-east-1:712107929769:repository/image-base-*']},
-]}
+BUCKET_READS = ('s3:GetBucketPolicy', 's3:GetBucketVersioning', 's3:ListBucket', 's3:ListBucketVersions')
+OBJECT_READS = ('s3:GetObject', 's3:GetObjectVersion')
+ECR_READS = ('ecr:BatchGetImage', 'ecr:DescribeImages', 'ecr:DescribeRepositories')
+LAYER_UPLOAD = ('ecr:BatchCheckLayerAvailability', 'ecr:CompleteLayerUpload', 'ecr:InitiateLayerUpload',
+                'ecr:UploadLayerPart')
+IMAGE_BASE = REPOSITORY_ARN + 'image-base-*'
+CONFORMANCE_REPOSITORY = REPOSITORY_ARN + 'distroless-v2-conformance'
+ABSENT_REPOSITORY = REPOSITORY_ARN + 'distroless-v2-conformance-absent'
+TEST_PREFIX = 'distroless-v2-ki11-test-'
+RECORD_SPACES = ('receipts', 'evidence', 'state', 'releases', 'approvals')
+READBACK_SIDS = frozenset({
+    'RecordsBucket', 'RecordsRead', 'RecordsWrite', 'ImageBaseRepositories', 'ImageBasePublishLayers',
+    'SignVerifyReadLayers', 'SignVerifyAuthToken', 'ConformanceTestBuckets', 'ConformanceTestObjects',
+    'Ki10ConformanceRead', 'Ki10ConformanceWrite', 'Ki11TestRepositories'})
+
+REQUIREMENT_TABLE = (
+    ('P-1', 'RecordsBucket', (RECORDS_ARN,), BUCKET_READS),
+    ('P-2', 'RecordsRead', (RECORDS_ARN + '/v2/*',), OBJECT_READS),
+    ('P-3', 'RecordsWrite', tuple(f'{RECORDS_ARN}/v2/DEV/{space}/*' for space in RECORD_SPACES), ('s3:PutObject',)),
+    ('P-4', 'ImageBaseRepositories', (IMAGE_BASE,), ECR_READS + ('ecr:PutImage',)),
+    ('P-4', 'ImageBasePublishLayers', (IMAGE_BASE,), LAYER_UPLOAD),
+    ('P-4', 'SignVerifyReadLayers', (IMAGE_BASE,), ('ecr:GetDownloadUrlForLayer',)),
+    ('X-1', 'SignVerifyAuthToken', ('*',), ('ecr:GetAuthorizationToken',)),
+    ('TS-1', 'ConformanceTestBuckets', (CONFORMANCE_ARN, UNVERSIONED_ARN), BUCKET_READS),
+    ('TS-2', 'ConformanceTestObjects', (CONFORMANCE_ARN + '/runs/*', UNVERSIONED_ARN + '/runs/*'),
+     ('s3:DeleteObject', 's3:DeleteObjectVersion') + OBJECT_READS + ('s3:PutObject',)),
+    ('TE-1', 'Ki10ConformanceRead', (CONFORMANCE_REPOSITORY,), ECR_READS),
+    ('TE-1', 'Ki10ConformanceWrite', (CONFORMANCE_REPOSITORY,),
+     ('ecr:BatchCheckLayerAvailability', 'ecr:BatchDeleteImage', 'ecr:CompleteLayerUpload',
+      'ecr:InitiateLayerUpload', 'ecr:PutImage', 'ecr:UploadLayerPart')),
+    ('TE-2', 'Ki10ConformanceRead', (ABSENT_REPOSITORY,), ECR_READS),
+    ('TE-3', 'Ki11TestRepositories', (REPOSITORY_ARN + TEST_PREFIX + '*',),
+     ('ecr:BatchCheckLayerAvailability', 'ecr:BatchDeleteImage', 'ecr:BatchGetImage', 'ecr:CompleteLayerUpload',
+      'ecr:CreateRepository', 'ecr:DeleteRepository', 'ecr:DescribeImages', 'ecr:DescribeRepositories',
+      'ecr:InitiateLayerUpload', 'ecr:PutImage', 'ecr:UploadLayerPart')),
+)
+
+CLASS_ID = re.compile(r'(P|X|TS|TE)-[0-9]+')
+BACKTICKED = re.compile(r'`([^`]+)`')
+IAM_ACTION = re.compile(r'[a-z0-9-]+:[A-Za-z0-9*?]+')
+
+
+def requirement_rows(text):
+    """(class, Sid, resources, actions) of each class row of CL-10 sections 4.7 and 4.8.
+
+    A row is a Markdown table line whose first cell is a class identifier (P-n, X-n,
+    TS-n, TE-n); its six cells are ID, Sid, resource, actions, consumers and source. The
+    resources are the backticked ARNs (or the literal '*') of the third cell and the
+    actions the backticked IAM action names of the fourth; both are returned sorted.
+    """
+    section = text[text.index('\n### 4.7 '):text.index('\n### 4.9 ')]
+    rows = []
+    for line in section.splitlines():
+        if not line.startswith('| '):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip('|').split('|')]
+        if not CLASS_ID.fullmatch(cells[0]):
+            continue
+        if len(cells) != 6:
+            raise ValueError(f'row {cells[0]} has {len(cells)} cells, not 6')
+        (sid,) = BACKTICKED.findall(cells[1])
+        resources = tuple(sorted(token for token in BACKTICKED.findall(cells[2])
+                                 if token == '*' or token.startswith('arn:')))
+        actions = tuple(sorted(token for token in BACKTICKED.findall(cells[3]) if IAM_ACTION.fullmatch(token)))
+        rows.append((cells[0], sid, resources, actions))
+    return rows
+
+
+def normalized(table):
+    return [(cls, sid, tuple(sorted(resources)), tuple(sorted(actions))) for cls, sid, resources, actions in table]
+
+
+def release_keys(environment):
+    """Release and approval keys of the CL-12 recorte DEV layout (s3_releases.py)."""
+    return [f'v2/{environment.value}/{space}/1424800881-178685987/{release}.json'
+            for space in ('releases', 'approvals') for release in ('r42346308351-a1', 'r1-a12')]
+
+
+DESTRUCTIVE_CLASSES = {'s3:DeleteObject': {'TS-2'}, 's3:DeleteObjectVersion': {'TS-2'},
+                       'ecr:BatchDeleteImage': {'TE-1', 'TE-3'}, 'ecr:DeleteRepository': {'TE-3'}}
+PRODUCTION_FORBIDDEN = ('ecr:BatchDeleteImage', 'ecr:DeleteRepository', 'ecr:CreateRepository',
+                        'ecr:UpdateImageStorageClass', 'ecr:PutImageTagMutability', 'ecr:PutLifecyclePolicy')
+WITHHELD = ('ecr:SetRepositoryPolicy', 'ecr:UpdateImageStorageClass')
+S3_CONFIGURATION_WRITE = re.compile(r's3:(Put|Delete)(Bucket|Lifecycle|Encryption|AccountPublicAccess|Replication)')
+CATALOG_REPOSITORIES = [f'image-base-{artifact}' for artifact in catalog_artifacts()]
+V2_BUCKET_ARNS = (RECORDS_ARN, CONFORMANCE_ARN, UNVERSIONED_ARN)
+OUTSIDE_IMAGE_BASE = ('distroless-v2-conformance', 'distroless-v2-conformance-absent', TEST_PREFIX + 'r1',
+                      'imagebase-go1-26', 'base-image-go1-26')
+
+
+def requirement_problems(table):
+    """Each rule of CL-10 sections 4.7 to 4.9 that the requirement table breaks (tags)."""
+    problems = []
+    # The token of X-1 has no resource type: its reach is the X-1 rule below, not an ARN.
+    grants = [(cls, resource, action) for cls, _, resources, actions in table
+              for resource in resources for action in actions
+              if (resource, action) != ('*', 'ecr:GetAuthorizationToken')]
+
+    def reaches(resource, action, arn):
+        """The grant of ``action`` on ``resource`` covers ``arn`` (same service, IAM matching)."""
+        return action.split(':')[0] == arn.split(':')[2] and iam_matches(resource, arn)
+
+    def granted(action, arn, classes=None):
+        return any(grant == action and (classes is None or cls in classes) and reaches(resource, grant, arn)
+                   for cls, resource, grant in grants)
+
+    sids = {}
+    for cls, sid, resources, actions in table:
+        sids.setdefault(sid, set()).add(tuple(sorted(actions)))
+        for action in actions:
+            if not re.fullmatch(r'(s3|ecr):[A-Za-z]+', action):
+                problems.append('PR-7' if not action.startswith(('s3:', 'ecr:')) else 'RG-3 action wildcard')
+        if '*' in resources and (cls != 'X-1' or tuple(resources) != ('*',)
+                                 or tuple(actions) != ('ecr:GetAuthorizationToken',)):
+            problems.append('RG-3 resource star')
+        if 'ecr:GetAuthorizationToken' in actions and tuple(resources) != ('*',):
+            problems.append('X-1 token outside the exception')
+        for resource in resources:
+            if resource != '*' and not resource.startswith(REPOSITORY_ARN) and not any(
+                    resource == bucket or resource.startswith(bucket + '/') for bucket in V2_BUCKET_ARNS):
+                problems.append('RG-4')
+    if any(len(action_sets) > 1 for action_sets in sids.values()):
+        problems.append('one Sid with two action sets')
+    if set(sids) != READBACK_SIDS:
+        problems.append('Sids differ from the read-back')
+    if any(reaches(resource, action, STATE_ARN + key) for _, resource, action in grants
+           for key in ('', '/dev/terraform.tfstate', '/bootstrap/terraform.tfstate')):
+        problems.append('PR-1')
+    for key in record_keys(Environment.DEV) + state_keys(Environment.DEV) + release_keys(Environment.DEV):
+        if not granted('s3:PutObject', f'{RECORDS_ARN}/{key}'):
+            problems.append('P-3 misses a DEV record space')
+            break
+    refused = record_keys(Environment.HOM) + state_keys(Environment.HOM) + release_keys(Environment.HOM) + [
+        'v2/DEV/other/x.json', 'state/go1-26.json', 'releases/r1-a1/manifest.json', 'v2/DEV/receipts',
+        'v2/dev/receipts/go1-26/op-promote-r200-a1.json', 'go1-26.json', 'v2/DEV/releasesx/r1.json']
+    if any(granted('s3:PutObject', f'{RECORDS_ARN}/{key}') for key in refused):
+        problems.append('PR-2 put outside the DEV spaces')
+    if any(granted(action, f'{RECORDS_ARN}/{key}') for action in ('s3:DeleteObject', 's3:DeleteObjectVersion')
+           for key in ALL_RECORD_KEYS + ALL_STATE_KEYS + release_keys(Environment.DEV)):
+        problems.append('PR-2 delete')
+    if any(S3_CONFIGURATION_WRITE.match(action) for _, _, action in grants):
+        problems.append('PR-3')
+    for name in CATALOG_REPOSITORIES + ['image-base-ruby3-4', 'image-base-team/go1-27']:
+        if any(granted(action, REPOSITORY_ARN + name) for action in PRODUCTION_FORBIDDEN):
+            problems.append('PR-4')
+            break
+        if not all(granted(action, REPOSITORY_ARN + name, {'P-4'})
+                   for action in ECR_READS + ('ecr:PutImage', 'ecr:GetDownloadUrlForLayer') + LAYER_UPLOAD):
+            problems.append('P-4 misses an image-base repository')
+            break
+    if any(cls == 'P-4' and reaches(resource, action, REPOSITORY_ARN + name)
+           for cls, resource, action in grants for name in OUTSIDE_IMAGE_BASE):
+        problems.append('P-4 reaches a repository outside image-base-*')
+    if any(reaches(resource, action, ABSENT_REPOSITORY) and action not in ECR_READS for _, resource, action in grants):
+        problems.append('PR-5')
+    for bucket in (CONFORMANCE_ARN, UNVERSIONED_ARN):
+        if any(granted(action, bucket + '/outside.json') for action in OBJECT_READS + (
+                's3:PutObject', 's3:DeleteObject', 's3:DeleteObjectVersion')):
+            problems.append('PR-6')
+            break
+    for cls, resource, action in grants:
+        if action in DESTRUCTIVE_CLASSES and cls not in DESTRUCTIVE_CLASSES[action]:
+            problems.append('PR-8')
+            break
+    if any(action in WITHHELD for _, _, action in grants):
+        problems.append('PR-11')
+    test_patterns = [resource for cls, _, resources, _ in table if cls == 'TE-3' for resource in resources]
+    for pattern in test_patterns:
+        prefix = pattern[len(REPOSITORY_ARN):-1] if pattern.startswith(REPOSITORY_ARN) and pattern.endswith('*') else ''
+        if not prefix or '*' in prefix or '?' in prefix:
+            problems.append('PT-1')
+            continue
+        if 'image-base-'.startswith(prefix) or prefix.startswith('image-base-'):
+            problems.append('PT-2')
+        if 'distroless-v2-conformance'.startswith(prefix):
+            problems.append('PT-3')
+        if 'distroless-v2-conformance-absent'.startswith(prefix):
+            problems.append('PT-4')
+    return problems
+
 
 # --- Literal transcription of CL-10 sections 10.4 and 10.5 ----------------------------
 
@@ -328,7 +493,7 @@ class CatalogParityTests(unittest.TestCase):
 
     def test_py03_every_json_file_is_canonical_without_repeated_keys(self):
         paths = list(infra_files('.json'))
-        self.assertEqual(len(paths), 9)  # 11 before amendment 632c82b removed the two conformance-role fixtures
+        self.assertEqual(len(paths), 7)  # 9 before session F removed the two operator-role fixtures
         for path in paths:
             with self.subTest(path=str(path.relative_to(INFRA))):
                 text = path.read_text(encoding='utf-8')
@@ -381,7 +546,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
                            r'|skip_credentials_validation|skip_requesting_account_id)\b')
         blocks = re.compile(r'\b(assume_role|assume_role_with_web_identity)\s*\{')
         paths = list(infra_files('.tf')) + list(infra_files('.tftest.hcl'))
-        self.assertEqual(len(paths), 28)  # 29 before amendment 632c82b removed infra/dev/tests/iam.tftest.hcl
+        self.assertEqual(len(paths), 23)  # 28 before session F removed modules/iam-role (4) and dev/variables.tf
         for path in paths:
             with self.subTest(path=str(path.relative_to(INFRA))):
                 code = hcl_code(path.read_text(encoding='ascii'))
@@ -406,7 +571,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
         self.assertEqual((INFRA / 'bootstrap' / 'backend.tf').read_text(encoding='ascii'),
                          backend_tf('bootstrap/terraform.tfstate', BOOTSTRAP_BACKEND_COMMENT))
         self.assertEqual((INFRA / 'dev' / 'backend.tf').read_text(encoding='ascii'), backend_tf('dev/terraform.tfstate'))
-        for module in ('s3-bucket', 'ecr-repository', 'iam-role'):
+        for module in ('s3-bucket', 'ecr-repository'):
             self.assertEqual((INFRA / 'modules' / module / 'versions.tf').read_text(encoding='ascii'),
                              MODULE_VERSIONS_TF)
 
@@ -426,7 +591,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
 
     def test_py11_no_v1_identifier_anywhere_in_infra(self):
         paths = list(infra_files())
-        self.assertEqual(len(paths), 44)  # 47 before amendment 632c82b removed iam.tftest.hcl and two conformance-role fixtures
+        self.assertEqual(len(paths), 37)  # the 37 infra/ paths of CL-10 section 13.1 (44 before session F)
         for path in paths:
             content = path.read_bytes()
             for identifier in V1_IDENTIFIERS:
@@ -513,78 +678,207 @@ class PolicyDocumentTests(unittest.TestCase):
             versioning = statement(load_json(path), 'DenyVersioningChange')
             self.assertEqual((versioning['Action'], versioning['Resource']), (['s3:PutBucketVersioning'], [arn]))
 
-    def test_py15_inline_policies_grant_exactly_the_contract_actions(self):
-        # The conformance role was removed with amendment 632c82b: the operator role
-        # is external and single, and is the only inline policy this root documents.
-        operator = load_json(DEV_EXPECTED / 'operator-permission-policy.json')
-        self.assertEqual(operator, OPERATOR_PERMISSION_POLICY)
-        for item in operator['Statement']:
-            self.assertEqual(item['Effect'], 'Allow')
-            self.assertNotIn('Principal', item)
-            self.assertNotIn('NotAction', item)
-            self.assertNotIn('ecr:ListImageReferrers', item['Action'])
-            self.assertFalse(any('*' in action for action in item['Action']))
-        operator_actions = [action for item in operator['Statement'] for action in item['Action']]
-        self.assertEqual(sorted(action for action in operator_actions if action.startswith('ecr:')),
-                         ['ecr:BatchGetImage', 'ecr:DescribeImages', 'ecr:DescribeRepositories', 'ecr:PutImage'])
-        self.assertFalse([action for action in operator_actions
-                          if 'Delete' in action or action.split(':')[0] in ('iam', 'sts', 'kms')
-                          or action == 'ecr:GetAuthorizationToken'])
-        self.assertEqual([item['Sid'] for item in operator['Statement'] if 's3:PutObject' in item['Action']],
-                         ['RecordsWrite'])
-        self.assertEqual(statement(operator, 'RecordsWrite')['Resource'], [
-            RECORDS_ARN + '/v2/DEV/receipts/*', RECORDS_ARN + '/v2/DEV/evidence/*', RECORDS_ARN + '/v2/DEV/state/*'])
-        self.assertEqual(statement(operator, 'RecordsRead')['Resource'], [RECORDS_ARN + '/v2/*'])
+    def test_cl10_bucket_policy_blocks_are_the_fixtures(self):
+        # The JSON block of each bucket in CL-10 sections 4.2 to 4.4 is the fixture it names.
+        # Before session F the section 4.3 block lacked releases/ and approvals/ (applied 2026-11-07).
+        text = CL10.read_text(encoding='utf-8')
+        section = text[text.index('\n### 4.2 '):text.index('\n### 4.5 ')]
+        blocks = re.findall(r'Fixture(?: do bucket [a-z ]+)?: `([^`]+)`\.\s*\n\s*\n```json\n(.*?)```', section, re.S)
+        self.assertEqual([name for name, _ in blocks], [
+            'infra/bootstrap/tests/expected/state-bucket-policy.json', 'infra/dev/tests/expected/records-bucket-policy.json',
+            'infra/dev/tests/expected/conformance-bucket-policy.json',
+            'infra/dev/tests/expected/conformance-unversioned-bucket-policy.json'])
+        for name, block in blocks:
+            with self.subTest(fixture=name):
+                self.assertEqual(json.loads(block), load_json(ROOT / name))
 
-    def test_py16_operator_writes_only_the_dev_record_spaces(self):
-        operator = load_json(DEV_EXPECTED / 'operator-permission-policy.json')
-        write = statement(operator, 'RecordsWrite')['Resource']
-        read = statement(operator, 'RecordsRead')['Resource']
-        dev_keys = record_keys(Environment.DEV) + state_keys(Environment.DEV)
-        for key in object_arns(RECORDS_ARN, dev_keys):
-            self.assertTrue(covered(write, key), key)
-        refused = record_keys(Environment.HOM) + state_keys(Environment.HOM) + [
-            'v2/DEV/other/x.json', 'state/go1-26.json', 'releases/r1-a1/manifest.json', 'v2/DEV/receipts',
-            'v2/dev/receipts/go1-26/op-promote-r200-a1.json', 'go1-26.json']
-        for key in object_arns(RECORDS_ARN, refused):
-            self.assertFalse(covered(write, key), key)
-        for key in object_arns(RECORDS_ARN, ALL_RECORD_KEYS + ALL_STATE_KEYS):
-            self.assertTrue(covered(read, key), key)
 
-    def test_py17_operator_repositories_are_the_image_base_prefix(self):
-        images = statement(load_json(DEV_EXPECTED / 'operator-permission-policy.json'), 'ImageBaseRepositories')
-        self.assertEqual(images['Resource'], ['arn:aws:ecr:us-east-1:712107929769:repository/image-base-*'])
-        self.assertEqual(images['Action'],
-                         ['ecr:BatchGetImage', 'ecr:DescribeImages', 'ecr:DescribeRepositories', 'ecr:PutImage'])
-        names = [f'image-base-{artifact}' for artifact in catalog_artifacts()]
-        names += ['image-base-ruby3-4', 'image-base-ruby3-4-dev', 'image-base-team/go1-27']
-        for name in names:
-            self.assertTrue(covered(images['Resource'], REPOSITORY_ARN + name), name)
-        for arn in (REPOSITORY_ARN + 'distroless-v2-conformance', REPOSITORY_ARN + 'distroless-v2-conformance-absent',
-                    REPOSITORY_ARN + 'imagebase-go1-26', REPOSITORY_ARN + 'base-image-go1-26',
-                    'arn:aws:ecr:us-east-1:248908662184:repository/image-base-go1-26',
-                    'arn:aws:ecr:sa-east-1:712107929769:repository/image-base-go1-26'):
-            self.assertFalse(covered(images['Resource'], arn), arn)
+def role_leftovers(infra):
+    """Every document or piece of code of a role under an infra/ tree (CL-10 sections 4.6 and 6)."""
+    found = []
+    for path in sorted(infra.rglob('*')):
+        relative = path.relative_to(infra)
+        if not path.is_file() or WORKING_DIRECTORIES & set(relative.parts):
+            continue
+        name = relative.as_posix()
+        if name.startswith('modules/iam-role/') or name == 'dev/variables.tf':
+            found.append(f'{name}: role scaffolding')
+        if path.suffix == '.json':
+            document = load_json(path)
+            statements = document.get('Statement', []) if isinstance(document, dict) else []
+            for item in statements if isinstance(statements, list) else [statements]:
+                actions = item.get('Action', [])
+                actions = [actions] if isinstance(actions, str) else actions
+                if item.get('Effect') != 'Deny' or isinstance(item.get('Principal'), dict) \
+                        or any(action.startswith('sts:') for action in actions):
+                    found.append(f'{name}: role document')
+                    break
+        if path.name.endswith(('.tf', '.tftest.hcl')):
+            code = hcl_code(path.read_text(encoding='ascii'))
+            for word in ('aws_iam_', 'operator_role', 'itau-github-repo-factory-distroless-v2', 'output "roles"'):
+                if word in code:
+                    found.append(f'{name}: {word}')
+    return found
 
-    def test_py18_trusts_are_exact(self):
-        # The conformance role and its trust were removed with amendment 632c82b: the
-        # external operator trust is the only trust document this root documents.
-        operator = load_json(DEV_EXPECTED / 'operator-trust-policy.json')
-        self.assertEqual(operator, OPERATOR_TRUST_POLICY)
-        (federated,) = operator['Statement']
-        self.assertEqual(set(federated), {'Sid', 'Effect', 'Principal', 'Action', 'Condition'})
-        self.assertEqual(federated['Principal'], {'Federated': OIDC_PROVIDER})
-        self.assertEqual(federated['Action'], 'sts:AssumeRoleWithWebIdentity')
-        self.assertEqual(set(federated['Condition']), {'StringEquals', 'StringLike'})
-        self.assertEqual(federated['Condition']['StringEquals'],
-                         {'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com'})
-        self.assertEqual(federated['Condition']['StringLike'], {'token.actions.githubusercontent.com:sub': OPERATOR_SUBJECT})
-        subject = federated['Condition']['StringLike']['token.actions.githubusercontent.com:sub']
-        self.assertEqual(subject.count('*'), 1)
-        self.assertTrue(subject.endswith(':ref:refs/heads/*'))
-        self.assertNotIn('?', subject)
-        self.assertFalse(any(name.endswith('IfExists') or name.startswith(('ForAnyValue:', 'ForAllValues:'))
-                             for name in federated['Condition']))
+
+def declared_outputs(root):
+    names = []
+    for path in sorted(root.glob('*.tf')):
+        names += re.findall(r'^output\s+"([^"]+)"', hcl_code(path.read_text(encoding='ascii')), re.MULTILINE)
+    return sorted(names)
+
+
+class RoleRequirementTests(unittest.TestCase):
+    """The single role without JSON: no role in infra/, and the CL-10 requirement table."""
+
+    def infra_copy(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        copy_root = Path(directory.name) / 'infra'
+        shutil.copytree(INFRA, copy_root, ignore=shutil.ignore_patterns(*WORKING_DIRECTORIES))
+        return copy_root
+
+    def test_py26_no_role_document_or_role_code_in_infra(self):
+        self.assertEqual(role_leftovers(INFRA), [])
+        trust = {'Version': '2012-10-17', 'Statement': [{
+            'Sid': 'Back', 'Effect': 'Allow', 'Action': 'sts:AssumeRoleWithWebIdentity',
+            'Principal': {'Federated': f'arn:aws:iam::{ACCOUNT}:oidc-provider/token.actions.githubusercontent.com'}}]}
+        permissions = {'Version': '2012-10-17', 'Statement': [{
+            'Sid': 'Back', 'Effect': 'Allow', 'Action': ['s3:GetObject'], 'Resource': [RECORDS_ARN + '/v2/*']}]}
+        mutants = {
+            'trust fixture back': ('dev/tests/expected/operator-trust-policy.json',
+                                   json.dumps(trust, indent=2) + '\n', 'role document'),
+            'permission fixture back': ('dev/tests/expected/operator-permission-policy.json',
+                                        json.dumps(permissions, indent=2) + '\n', 'role document'),
+            'iam-role module back': ('modules/iam-role/main.tf', 'resource "aws_iam_role" "this" {}\n',
+                                     'role scaffolding'),
+            'variables back': ('dev/variables.tf', '# no variable\n', 'role scaffolding'),
+            'roles output back': ('dev/outputs_roles.tf', 'output "roles" {\n  value = {}\n}\n', 'output "roles"'),
+            'operator local back': ('dev/locals_role.tf', 'locals {\n  operator_role_name = "x"\n}\n',
+                                    'operator_role'),
+            'role name in HCL': ('dev/data_role.tf', 'locals {\n  name = "itau-github-repo-factory-distroless-v2"\n}\n',
+                                 'itau-github-repo-factory-distroless-v2'),
+        }
+        for name, (relative, content, expected) in mutants.items():
+            with self.subTest(mutant=name):
+                copy_root = self.infra_copy()
+                (copy_root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (copy_root / relative).write_text(content, encoding='ascii')
+                self.assertTrue(any(expected in item for item in role_leftovers(copy_root)), role_leftovers(copy_root))
+
+    def test_py27_root_outputs_are_the_contract_outputs(self):
+        for root, expected in (('bootstrap', ['state_bucket']), ('dev', ['buckets', 'repositories'])):
+            with self.subTest(root=root):
+                self.assertEqual(declared_outputs(INFRA / root), expected)
+                self.assertEqual(VERIFIER.CONTRACT_OUTPUTS[root], tuple(expected))
+        copy_root = self.infra_copy()
+        with (copy_root / 'dev' / 'outputs.tf').open('a', encoding='ascii') as handle:
+            handle.write('\noutput "roles" {\n  value = { operator = "x" }\n}\n')
+        self.assertEqual(declared_outputs(copy_root / 'dev'), ['buckets', 'repositories', 'roles'])
+
+    def test_py28_requirement_table_of_cl10_is_the_transcription(self):
+        text = CL10.read_text(encoding='utf-8')
+        rows = requirement_rows(text)
+        self.assertEqual(rows, normalized(REQUIREMENT_TABLE))
+        self.assertEqual({sid for _, sid, _, _ in rows}, READBACK_SIDS)
+        self.assertEqual(len(rows), 13)
+        p1 = '| `s3:GetBucketPolicy`, `s3:GetBucketVersioning`, `s3:ListBucket`, `s3:ListBucketVersions` | promoção'
+        mutants = {
+            'one more action': (p1, p1.replace('`s3:ListBucketVersions`', '`s3:ListBucketVersions`, `s3:GetObjectTagging`')),
+            'renamed Sid': ('| P-4 | `SignVerifyReadLayers` |', '| P-4 | `SignVerifyLayers` |'),
+            'token on a repository': ('| X-1 | `SignVerifyAuthToken` | `*` |',
+                                      f'| X-1 | `SignVerifyAuthToken` | `{IMAGE_BASE}` |'),
+            'whole DEV space': (f'`{RECORDS_ARN}/v2/DEV/approvals/*` |', f'`{RECORDS_ARN}/v2/DEV/*` |'),
+        }
+        for name, (old, new) in mutants.items():
+            with self.subTest(mutant=name):
+                self.assertEqual(text.count(old), 1, old)
+                self.assertNotEqual(requirement_rows(text.replace(old, new)), normalized(REQUIREMENT_TABLE))
+        with self.subTest(mutant='row removed'):
+            line = next(line for line in text.splitlines() if line.startswith('| TE-2 |'))
+            self.assertNotEqual(requirement_rows(text.replace(line + '\n', '')), normalized(REQUIREMENT_TABLE))
+        with self.subTest(mutant='a column less'):
+            line = next(line for line in text.splitlines() if line.startswith('| TE-2 |'))
+            with self.assertRaises(ValueError):
+                requirement_rows(text.replace(line, line.rsplit('|', 2)[0] + '|'))
+
+    def test_py29_requirement_table_keeps_the_contract_rules(self):
+        self.assertEqual(requirement_problems(REQUIREMENT_TABLE), [])
+
+        def row(table, cls, sid=None):
+            return next(index for index, item in enumerate(table) if item[0] == cls and (sid is None or item[1] == sid))
+
+        def change(cls, sid=None, resources=None, actions=None, add=()):
+            def mutate(table):
+                index = row(table, cls, sid)
+                old_cls, old_sid, old_resources, old_actions = table[index]
+                table[index] = (old_cls, old_sid, resources if resources is not None else old_resources,
+                                (actions if actions is not None else old_actions) + tuple(add))
+            return mutate
+
+        def extra(cls, sid, resources, actions):
+            return lambda table: table.append((cls, sid, resources, actions))
+
+        def rename(cls, sid, new):
+            def mutate(table):
+                index = row(table, cls, sid)
+                table[index] = (table[index][0], new) + table[index][2:]
+            return mutate
+
+        state_object = STATE_ARN + '/dev/terraform.tfstate'
+        mutants = {
+            'action wildcard': (change('P-2', add=('s3:Get*',)), 'RG-3 action wildcard'),
+            'star on a class': (change('P-4', 'ImageBaseRepositories', resources=(IMAGE_BASE, '*')), 'RG-3 resource star'),
+            'exception widened': (change('X-1', add=('ecr:DescribeRepositories',)), 'RG-3 resource star'),
+            'token on a repository': (change('X-1', resources=(IMAGE_BASE,)), 'X-1 token outside the exception'),
+            'token in another statement': (change('P-4', 'SignVerifyReadLayers', add=('ecr:GetAuthorizationToken',)),
+                                           'X-1 token outside the exception'),
+            'HOM repository': (change('P-4', 'ImageBaseRepositories',
+                                      resources=('arn:aws:ecr:sa-east-1:248908662184:repository/image-base-*',)), 'RG-4'),
+            'state bucket': (extra('P-2', 'RecordsRead', (state_object,), OBJECT_READS), 'PR-1'),
+            'P-3 without approvals': (change('P-3', resources=tuple(
+                f'{RECORDS_ARN}/v2/DEV/{space}/*' for space in RECORD_SPACES[:-1])), 'P-3 misses a DEV record space'),
+            'P-3 on the whole DEV space': (change('P-3', resources=(RECORDS_ARN + '/v2/DEV/*',)),
+                                           'PR-2 put outside the DEV spaces'),
+            'P-3 on HOM': (change('P-3', resources=tuple(
+                f'{RECORDS_ARN}/v2/*/{space}/*' for space in RECORD_SPACES)), 'PR-2 put outside the DEV spaces'),
+            'delete on records': (change('P-3', add=('s3:DeleteObject',)), 'PR-2 delete'),
+            'destructive in production': (change('P-3', add=('s3:DeleteObjectVersion',)), 'PR-8'),
+            'bucket policy write': (change('P-1', add=('s3:PutBucketPolicy',)), 'PR-3'),
+            'iam action': (extra('X-1', 'SignVerifyAuthToken', ('*',), ('iam:PassRole',)), 'PR-7'),
+            'create on image-base': (change('P-4', 'ImageBaseRepositories', add=('ecr:CreateRepository',)), 'PR-4'),
+            'P-4 narrowed to go1-26': (change('P-4', 'SignVerifyReadLayers', resources=(
+                REPOSITORY_ARN + 'image-base-go1-26', REPOSITORY_ARN + 'image-base-go1-26-dev')),
+                'P-4 misses an image-base repository'),
+            'P-4 on every repository': (change('P-4', 'ImageBaseRepositories', resources=(REPOSITORY_ARN + '*',)),
+                                        'P-4 reaches a repository outside image-base-*'),
+            'write on the absent name': (change('TE-2', add=('ecr:PutImage',)), 'PR-5'),
+            'object outside runs': (change('TS-2', resources=(CONFORMANCE_ARN + '/*', UNVERSIONED_ARN + '/runs/*')),
+                                    'PR-6'),
+            'repository deletion on conformance': (change('TE-1', 'Ki10ConformanceWrite', add=('ecr:DeleteRepository',)),
+                                                   'PR-8'),
+            'withheld action': (change('TE-3', add=('ecr:SetRepositoryPolicy',)), 'PR-11'),
+            'test prefix image-': (change('TE-3', resources=(REPOSITORY_ARN + 'image-*',)), 'PT-2'),
+            'test prefix image-base-x': (change('TE-3', resources=(REPOSITORY_ARN + 'image-base-x*',)), 'PT-2'),
+            'test prefix conformance': (change('TE-3', resources=(REPOSITORY_ARN + 'distroless-v2-conformance*',)),
+                                        'PT-3'),
+            'test prefix conformance-': (change('TE-3', resources=(REPOSITORY_ARN + 'distroless-v2-conformance-*',)),
+                                         'PT-4'),
+            'test prefix with a middle wildcard': (change('TE-3', resources=(REPOSITORY_ARN + 'ki*11-*',)), 'PT-1'),
+            'Sid renamed': (rename('TE-3', 'Ki11TestRepositories', 'Ki11Test'), 'Sids differ from the read-back'),
+            'shared Sid diverges': (change('TE-2', add=('ecr:ListImages',)), 'one Sid with two action sets'),
+        }
+        for name, (mutate, expected) in mutants.items():
+            with self.subTest(mutant=name):
+                table = list(REQUIREMENT_TABLE)
+                mutate(table)
+                self.assertIn(expected, requirement_problems(table))
+        prefixes = {'distroless-v2-conformance-t-': [], TEST_PREFIX: []}
+        for prefix, expected in prefixes.items():
+            with self.subTest(prefix=prefix):
+                table = list(REQUIREMENT_TABLE)
+                change('TE-3', resources=(REPOSITORY_ARN + prefix + '*',))(table)
+                self.assertEqual([item for item in requirement_problems(table) if item.startswith('PT-')], expected)
 
 
 class EcrLifecycleTests(unittest.TestCase):
@@ -670,8 +964,16 @@ def planned_after(address):
     return {'tags': {'Environment': 'DEV'}}
 
 
-def synthetic_plan(root, existing=()):
-    """A plan JSON assembled from the contract files: create, resumed or stable."""
+CONTRACT_OUTPUTS = {'bootstrap': ('state_bucket',), 'dev': ('buckets', 'repositories')}
+
+
+def synthetic_plan(root, existing=(), outputs_held=None, extra_outputs=None):
+    """A plan JSON assembled from the contract files: create, resumed or stable.
+
+    The root outputs are created when the plan creates everything and are otherwise held
+    by the prior state and unchanged, unless ``outputs_held`` says which outputs the prior
+    state holds. ``extra_outputs`` maps an output name to its planned actions.
+    """
     changes = []
     for address in contract_addresses(root):
         module, kind, _ = address.rsplit('.', 2)
@@ -679,14 +981,25 @@ def synthetic_plan(root, existing=()):
                         'name': 'this', 'provider_name': PROVIDER,
                         'change': {'actions': ['no-op'] if address in existing else ['create'],
                                    'before': None, 'after': planned_after(address)}})
+    held = list(CONTRACT_OUTPUTS[root] if existing else ()) if outputs_held is None else list(outputs_held)
+    outputs = {name: {'actions': ['no-op'] if name in held else ['create'], 'before': None, 'after': None,
+                      'after_unknown': False} for name in CONTRACT_OUTPUTS[root]}
+    for name, actions in (extra_outputs or {}).items():
+        outputs[name] = {'actions': actions, 'before': None, 'after': None, 'after_unknown': False}
+        if actions != ['create']:
+            held.append(name)
     plan = {'format_version': '1.2', 'terraform_version': '1.15.8', 'resource_changes': changes,
-            'applyable': any(change['change']['actions'] != ['no-op'] for change in changes),
+            'output_changes': outputs,
+            'applyable': any(change['change']['actions'] != ['no-op'] for change in changes)
+            or any(change['actions'] != ['no-op'] for change in outputs.values()),
             'complete': True, 'errored': False}
-    if existing:
-        plan['prior_state'] = {'format_version': '1.0', 'terraform_version': '1.15.8', 'values': {'root_module': {
-            'resources': [{'address': 'data.aws_caller_identity.current', 'mode': 'data'}],
-            'child_modules': [{'address': address.rsplit('.', 2)[0],
-                               'resources': [{'address': address, 'mode': 'managed'}]} for address in existing]}}}
+    if existing or held:
+        plan['prior_state'] = {'format_version': '1.0', 'terraform_version': '1.15.8', 'values': {
+            'outputs': {name: {'sensitive': False, 'value': {}, 'type': ['object', {}]} for name in held},
+            'root_module': {
+                'resources': [{'address': 'data.aws_caller_identity.current', 'mode': 'data'}],
+                'child_modules': [{'address': address.rsplit('.', 2)[0],
+                                   'resources': [{'address': address, 'mode': 'managed'}]} for address in existing]}}}
     return plan
 
 
@@ -726,6 +1039,15 @@ class PlanVerifierTests(unittest.TestCase):
                     self.assertEqual(sum(check.startswith('action ') for check in checks), count)
                     self.assertEqual(sum(check.startswith('policy ') for check in checks), 1 if root == 'bootstrap' else 20)
                     self.assertEqual(sum(check == 'no_iam_resources' for check in checks), int(root == 'dev'))
+                    self.assertEqual(sum(check.startswith('output ') for check in checks), len(CONTRACT_OUTPUTS[root]))
+                    self.assertIn('output_set', checks)
+        with self.subTest(root='dev', form='reconciled: the former roles output is deleted'):
+            # The first DEV plan after session F: 53 no-op, roles deleted, applyable true.
+            plan = synthetic_plan('dev', contract_addresses('dev'), extra_outputs={'roles': ['delete']})
+            self.assertTrue(plan['applyable'])
+            self.assertTrue(all(change['change']['actions'] == ['no-op'] for change in plan['resource_changes']))
+            report = self.assertPasses('dev', plan)
+            self.assertIn('output roles', [check['check'] for check in report['checks']])
 
     def test_py24_each_deviation_fails_its_check(self):
         dev = contract_addresses('dev')
@@ -827,6 +1149,51 @@ class PlanVerifierTests(unittest.TestCase):
                 (extra('module.conformance_role.aws_iam_role.this'), 'no_iam_resources'),
             'data source other than the account guard': ((other_data_source, ()), 'data_source '),
         }
+        stable = tuple(dev)
+
+        def outputs(extra=None, held=None, mutate=None, existing=stable):
+            def build():
+                plan = synthetic_plan('dev', existing, outputs_held=held, extra_outputs=extra)
+                if mutate:
+                    mutate(plan)
+                return plan
+            return build
+
+        def set_actions(name, actions):
+            def mutate(plan):
+                plan['output_changes'][name]['actions'] = actions
+            return mutate
+
+        def drop_output(name):
+            def mutate(plan):
+                del plan['output_changes'][name]
+            return mutate
+
+        output_cases = {
+            'roles kept': (outputs({'roles': ['no-op']}), 'output roles'),
+            'roles created': (outputs({'roles': ['create']}), 'output roles'),
+            'roles updated': (outputs({'roles': ['update']}), 'output roles'),
+            'roles deleted but absent from the state': (outputs({'roles': ['delete']}, mutate=lambda plan: plan[
+                'prior_state']['values']['outputs'].pop('roles')), 'output roles'),
+            'contract output deleted': (outputs(mutate=set_actions('buckets', ['delete'])), 'output_set'),
+            'contract output updated': (outputs(mutate=set_actions('repositories', ['update'])), 'output repositories'),
+            'contract output missing': (outputs(mutate=drop_output('buckets')), 'output_set'),
+            'contract output created over the state': (outputs(mutate=set_actions('buckets', ['create'])),
+                                                       'output buckets'),
+            'contract output unchanged without state': (outputs(held=(), existing=(),
+                                                                mutate=set_actions('buckets', ['no-op'])),
+                                                        'output buckets'),
+            'output change with applyable false': (outputs({'roles': ['delete']}, mutate=lambda plan: plan.update(
+                applyable=False)), 'applyable_matches_changes'),
+            'malformed output_changes': (outputs(mutate=lambda plan: plan.update(output_changes=['buckets'])),
+                                         'plan_structure'),
+        }
+        for name, (build, check) in output_cases.items():
+            with self.subTest(name):
+                report = VERIFIER.verify('dev', build())
+                self.assertEqual(report['result'], 'FAIL')
+                self.assertTrue(any(failed.startswith(check) for failed in failed_checks(report)),
+                                failed_checks(report))
         for name, ((mutate, existing), check) in cases.items():
             with self.subTest(name):
                 plan = synthetic_plan('dev', existing)
@@ -839,6 +1206,9 @@ class PlanVerifierTests(unittest.TestCase):
             plan = synthetic_plan('dev', dev)
             plan['applyable'] = True
             self.assertIn('applyable_matches_changes', failed_checks(VERIFIER.verify('dev', plan)))
+        with self.subTest('bootstrap output other than the contract'):
+            plan = synthetic_plan('bootstrap', extra_outputs={'roles': ['create']})
+            self.assertIn('output roles', failed_checks(VERIFIER.verify('bootstrap', plan)))
         with self.subTest('bootstrap policy altered'):
             plan = synthetic_plan('bootstrap')
             target = change_of(plan, 'module.state_bucket.aws_s3_bucket_policy.this')['change']['after']

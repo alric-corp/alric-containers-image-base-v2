@@ -99,9 +99,11 @@ desliga o cache do `ecr-login` (null cache, ecr-login v0.12.0). As ações IAM q
 ECR — `ecr:GetAuthorizationToken` (token), `ecr:BatchGetImage` (GET de manifest/referrers),
 `ecr:BatchCheckLayerAvailability` (HEAD de blob), `ecr:InitiateLayerUpload`/`UploadLayerPart`/
 `CompleteLayerUpload` (upload), `ecr:PutImage` (PUT do manifest) e `ecr:GetDownloadUrlForLayer`
-(GET de blob) — **estão todas** na inline `a00da434` que o Owner gravou (statements
-`SignVerifyAuthToken`, `ImageBaseRepositories`, `ImageBaseGo126Publish` e `SignVerifyReadLayers`),
-nos dois repositórios `image-base-go1-26` e `image-base-go1-26-dev`.
+(GET de blob) — **estão todas** na inline final que o Owner gravou em 2026-11-09 (read-back no
+#20, comentário 6731211911), definida por requisitos na CL-10 §4.7: os `Sid`
+`ImageBaseRepositories`, `ImageBasePublishLayers` e `SignVerifyReadLayers` da classe P-4, em todo
+`image-base-*`, e o `SignVerifyAuthToken` da exceção X-1 (`ecr:GetAuthorizationToken` em `*`,
+porque a ação não tem tipo de recurso). O que o token não cobre está na própria exceção.
 
 **Flags confirmados no binário pinado v3.1.3 (`--help` local, sem contato com registry):**
 - `--registry-referrers-mode` existe **só em `sign`** (valores `legacy, oci-1-1`); `attest`,
