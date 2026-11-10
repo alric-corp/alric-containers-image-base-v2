@@ -106,10 +106,11 @@ from distroless_factory.adapters.verifier import (
 # - TRIVY_SHA256: the release asset ``trivy_<TRIVY_PIN>_Linux-64bit.tar.gz``, which is the archive
 #   the binary is extracted from, not the extracted binary.
 # Not covered: other platforms; a binary swapped after the workflow's check and before the run
-# (CL-14 §4.2, item 4); this module checks no hash itself. Until #64 wires the composition to
-# these names and slice 6 of #36 makes the workflow read them, composition.py and
-# promote-dev.yml keep their own copies. The test of this module allows exactly the two
-# assignments of composition.py, named "pendente da #64".
+# (CL-14 §4.2, item 4); this module checks no hash itself. composition.py imports the two pins
+# (#74), and promote-dev.yml imports all four from the CLI it installs from the same commit
+# (#88). The test of this module allows no copy elsewhere in the package, and the workflow's test
+# none in promote-dev.yml. sign-dev.yml (the cosign pin and its SHA-256) and
+# build-scan-publish-dev.yml (the Trivy pin) still keep their own copies.
 COSIGN_PIN = 'v3.1.3'
 COSIGN_SHA256 = '4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71'
 TRIVY_PIN = '0.72.0'

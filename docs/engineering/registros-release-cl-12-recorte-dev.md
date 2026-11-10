@@ -27,8 +27,10 @@ O segmento de produtor usa os ids numéricos imutáveis do GitHub (nunca o texto
 toda leitura e escrita é vinculada ao ambiente que o adapter serve (lição 8). As chaves ficam sob
 `v2/<ENV>/*`, dentro do grant do bucket de registros; a política do bucket estende o create-once
 (`DenyUnconditionalRecordWrite`, `DenyRecordWriteWithOtherCondition`) a `releases/*` e `approvals/*`
-(aplicada em DEV em 2026-11-07). A permissão `RecordsWrite` da inline da role recebe os dois
-prefixos pelo executor/Owner (`delta-iam-release.md`).
+(aplicada em DEV em 2026-11-07). A permissão `RecordsWrite` da inline da role única concede
+`s3:PutObject` nos cinco espaços DEV da classe P-3 da CL-10 §4.7, entre eles `v2/DEV/releases/*`
+e `v2/DEV/approvals/*`: é o estado que o read-back do owner de 2026-11-09 leu (#20, comentário
+6731211911). Escrita em `v2/HOM/*` não é concedida (CL-10 §4.9, PR-2).
 
 **O que o create-once cobre e o que não cobre.** Mecanismo: `put_if_absent` mais um read-back que
 prova os bytes gravados iguais ao pedido; uma segunda gravação de conteúdo diferente é recusada

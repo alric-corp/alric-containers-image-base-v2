@@ -173,6 +173,149 @@ class K13Tests(StubberCase):
         self.run.k13()
         self.assertEqual(self.verdict('H-12'), rc.REFUTADA)
 
+    # H-12 coherent with CL-13 W2 (#108): equal images of the one digest count as one item.
+
+    def image(self, tag, **change):
+        """One entry of the answer seen in K-07 of the DEV window (run 42735858377): the requested digest,
+        an index, one tag."""
+        entry = {'registryId': ACCOUNT, 'repositoryName': REPOSITORY,
+                 'imageId': {'imageDigest': self.digest, 'imageTag': tag},
+                 'imageManifestMediaType': images.OCI_INDEX, 'imageManifest': A.top.text}
+        entry.update(change)
+        return entry
+
+    def h12(self, answer):
+        """K-13 on a fresh run whose BatchGetImage answers 200 with ``answer``: the H-12 verdict, what it
+        observed, and how many PutImage the case sent."""
+        clock = support.Clock()
+        run = rc.Run(support.config(), self.session(), now=clock.now, monotonic=clock.monotonic,
+                     sleep=clock.sleep, log=lambda message: None)
+        self.assertTrue(run.open_ecr())
+        with Stubber(run.raw) as raw, Stubber(run.driver_client) as driver:
+            driver.add_response('batch_get_image', {**answer, 'ResponseMetadata': OK}, self.request)
+            run.k13()
+            raw.assert_no_pending_responses()
+            driver.assert_no_pending_responses()
+        calls = run.cases['K-13'].steps[-1]['calls']
+        puts = [call for call in calls if call['operation'] == 'PutImage']
+        return run.verdict('H-12'), run.hypotheses['H-12']['observed'], len(puts)
+
+    def test_equal_images_of_the_one_digest_confirm_h12_as_in_the_k07_window(self):
+        for tags in (['stable', 'ki10-build'], ['stable', 'ki10-build', 'other'], [f't{n}' for n in range(100)],
+                     ['stable', 'stable']):
+            with self.subTest(images=len(tags), tags=tags[:2]):
+                answer = {'images': [self.image(tag) for tag in tags], 'failures': []}
+                self.assertEqual(self.h12(answer),
+                                 (rc.CONFIRMADA, [f'CONFIRMADA: 1 items ({len(tags)} equal images)'], 0))
+        untagged = {'images': [self.image('x'), self.image('x')], 'failures': []}
+        for entry in untagged['images']:
+            del entry['imageId']['imageTag']
+        self.assertEqual(self.h12(untagged), (rc.CONFIRMADA, ['CONFIRMADA: 1 items (2 equal images)'], 0))
+
+    def test_images_that_differ_in_any_of_the_five_fields_refute_h12(self):
+        changes = {
+            'registryId': {'registryId': 'another-registry'},
+            'repositoryName': {'repositoryName': 'another-repository'},
+            'imageId.imageDigest': {'imageId': {'imageDigest': B.digest, 'imageTag': 'ki10-build'}},
+            'imageManifestMediaType': {'imageManifestMediaType': images.DOCKER_LIST},
+            'imageManifest': {'imageManifest': A.top.text + '\n'},
+        }
+        for field, change in changes.items():
+            for entries in ([self.image('stable'), self.image('ki10-build', **change)],
+                            [self.image('stable'), self.image('stable'), self.image('ki10-build', **change)]):
+                with self.subTest(field=field, images=len(entries)):
+                    verdict, observed, puts = self.h12({'images': entries, 'failures': []})
+                    self.assertEqual((verdict, observed, puts), (rc.REFUTADA, [f'REFUTADA: {len(entries)} items'], 0))
+
+    def test_failures_or_no_item_keep_the_count_and_refute_h12(self):
+        failure = {'imageId': {'imageDigest': self.digest}, 'failureCode': 'ImageNotFound'}
+        equal = [self.image('stable'), self.image('ki10-build')]
+        answers = {
+            'equal images and a failure': ({'images': equal, 'failures': [failure]}, 3),
+            'one image and a failure': ({'images': equal[:1], 'failures': [failure]}, 2),
+            'two failures': ({'images': [], 'failures': [failure, failure]}, 2),
+            'no item': ({'images': [], 'failures': []}, 0),
+            'equal images and no failures list': ({'images': equal}, 2),
+        }
+        for name, (answer, items) in answers.items():
+            with self.subTest(name):
+                self.assertEqual(self.h12(answer), (rc.REFUTADA, [f'REFUTADA: {items} items'], 0))
+
+    def test_one_image_alone_still_confirms_h12(self):
+        self.assertEqual(self.h12({'images': [self.image('stable')], 'failures': []}),
+                         (rc.CONFIRMADA, ['CONFIRMADA: 1 items'], 0))
+
+    def test_entries_that_are_not_objects_and_fields_that_are_not_text_never_match(self):
+        # The Stubber refuses these shapes, so they go to the count as the recorder would keep them.
+        image = rc.sanitize(self.image('stable'))
+        record = image['imageManifest']
+        self.assertEqual(set(record), {'sha256', 'length'})
+        pairs = {
+            'two equal strings': ('x', 'x'),
+            'two None': (None, None),
+            'two equal lists': ([image], [image]),
+            'an image and a string': (image, 'x'),
+            'imageId a string': (dict(image, imageId='x'), dict(image, imageId='x')),
+            'registryId a number': (dict(image, registryId=1), dict(image, registryId=1)),
+            'repositoryName a list': (dict(image, repositoryName=['r']), dict(image, repositoryName=['r'])),
+            'imageDigest a number': (dict(image, imageId={'imageDigest': 1}), dict(image, imageId={'imageDigest': 1})),
+            'media type a boolean': (dict(image, imageManifestMediaType=True),
+                                     dict(image, imageManifestMediaType=True)),
+            'manifest a number': (dict(image, imageManifest=5), dict(image, imageManifest=5)),
+            'manifest record with a numeric sha256': (dict(image, imageManifest={'sha256': 1, 'length': 2}),
+                                                      dict(image, imageManifest={'sha256': 1, 'length': 2})),
+            'manifest record with a boolean length': (dict(image, imageManifest=dict(record, length=True)),
+                                                      dict(image, imageManifest=dict(record, length=True))),
+            'manifest record with another key': (dict(image, imageManifest=dict(record, extra='x')),
+                                                 dict(image, imageManifest=dict(record, extra='x'))),
+            'manifest as text and as its record': (dict(image, imageManifest=A.top.text), image),
+            # #110: only images whose imageId.imageDigest is text are "of the same digest".
+            'no imageId': ({key: value for key, value in image.items() if key != 'imageId'},
+                           {key: value for key, value in image.items() if key != 'imageId'}),
+            'imageId null': (dict(image, imageId=None), dict(image, imageId=None)),
+            'imageId without a digest': (dict(image, imageId={'imageTag': 'stable'}),
+                                         dict(image, imageId={'imageTag': 'ki10-build'})),
+            'imageDigest null': (dict(image, imageId={'imageDigest': None}),
+                                 dict(image, imageId={'imageDigest': None})),
+        }
+        for name, entries in pairs.items():
+            with self.subTest(name):
+                self.assertEqual(rc.h12_items(list(entries), []), 2)
+        other_tag = dict(image, imageId=dict(image['imageId'], imageTag='ki10-build'))
+        self.assertEqual(rc.h12_items([image, other_tag], []), 1)
+        as_text = dict(image, imageManifest=A.top.text)
+        self.assertEqual(rc.h12_items([as_text, dict(as_text)], []), 1)
+        # Unlike W2 of the adapter, which matches None with None and then refuses the image (W6 to W9), the
+        # count joins only images whose digest is text (#110): images with no digest stay one item each.
+        self.assertEqual(rc.h12_items([{}, {'imageId': {}}, {'imageId': None}], []), 3)
+        self.assertEqual(rc.h12_items([{}, {}, {}], []), 3)
+        # The owner's text says "text"; read literally, an empty or blank digest is text (declared in the IR).
+        empty = dict(image, imageId={'imageDigest': ''})
+        self.assertEqual(rc.h12_items([empty, dict(empty)], []), 1)
+        self.assertEqual(rc.h12_items([empty, dict(image, imageId={'imageDigest': ' '})], []), 2)
+        self.assertEqual(rc.h12_items(None, None), 0)
+        self.assertEqual(rc.h12_items([image, image], ()), 2)
+
+    def test_images_without_a_text_digest_refute_h12(self):
+        # #110 (P3-1 of the review of #108): the finding's shape, live through K-13.
+        def without_digest(tag):
+            entry = self.image(tag)
+            del entry['imageId']['imageDigest']
+            return entry
+
+        no_image_id = [{key: value for key, value in self.image(tag).items() if key != 'imageId'}
+                       for tag in ('a', 'b', 'c')]
+        answers = {
+            'three images without imageId': ({'images': no_image_id, 'failures': []}, 3),
+            'two images whose imageId has only a tag': (
+                {'images': [without_digest('stable'), without_digest('ki10-build')], 'failures': []}, 2),
+        }
+        for name, (answer, items) in answers.items():
+            with self.subTest(name):
+                self.assertEqual(self.h12(answer), (rc.REFUTADA, [f'REFUTADA: {items} items'], 0))
+        with_digest = {'images': [self.image('stable'), self.image('ki10-build')], 'failures': []}
+        self.assertEqual(self.h12(with_digest), (rc.CONFIRMADA, ['CONFIRMADA: 1 items (2 equal images)'], 0))
+
 
 class K14Tests(StubberCase):
     def setUp(self):

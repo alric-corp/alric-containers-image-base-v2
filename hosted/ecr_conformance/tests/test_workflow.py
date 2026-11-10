@@ -130,15 +130,26 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn(name, body)
         self.assertIn('-E -s -m hosted.ecr_conformance.run_conformance', body)
         self.assertIn('--profile factory-v2-dev-operator --out "$base/report"', body)
-        self.assertLess(body.index('|| rc=$?'), body.index('rm -f -- "$base/identity/oidc-token"'))
-        self.assertLess(body.index('rm -f -- "$base/identity/oidc-token"'), body.index('> "$base/run/exit"'))
+        # The same rm is in two lines: the trap set before the token exists, and the explicit removal after the
+        # command. Each is told by its whole line, never by the first occurrence of the text.
+        lines = [line.strip() for line in body.splitlines()]
+        trap = 'trap \'rm -f -- "$base/identity/oidc-token"\' EXIT'
+        removal = 'rm -f -- "$base/identity/oidc-token"'
+        self.assertEqual((lines.count(trap), lines.count(removal)), (1, 1))
+        write = [index for index, line in enumerate(lines) if 'oidc_token.py" "$base/identity/oidc-token"' in line]
+        command = [index for index, line in enumerate(lines) if line.endswith('|| rc=$?')]
+        exit_file = [index for index, line in enumerate(lines) if line.endswith('> "$base/run/exit"')]
+        self.assertEqual((len(write), len(command), len(exit_file)), (1, 1, 1))
+        self.assertLess(lines.index(trap), write[0])
+        self.assertLess(command[0], lines.index(removal))
+        self.assertLess(lines.index(removal), exit_file[0])
 
     def test_the_only_evidence_is_the_report_as_an_artifact(self):
-        body = self.body('Upload the masked report (retention pending RD-09)')
+        body = self.body('Upload the masked report (retention RD-09)')
         self.assertIn('if: always()', body)
         self.assertIn('path: ${{ runner.temp }}/ki10/report/', body)
         self.assertIn('retention-days: 90', body)
-        self.assertIn('PENDING RD-09', body)
+        self.assertNotIn('PENDING RD-09', body)
         self.assertIn('-r${{ github.run_id }}-a${{ github.run_attempt }}', body)
         self.assertNotRegex(self.text, r'aws s3|s3api|put-object')
 

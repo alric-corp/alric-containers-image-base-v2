@@ -38,7 +38,7 @@ STEP_NAMES = ['Record the start of the run', 'Check the dispatch inputs', 'Check
               'Check out the requested commit', 'Confirm the checked-out commit', 'Set up Python',
               'Install the package with the aws extra', 'Plan the scenarios (no AWS call)',
               'Prepare the web identity profile', 'Run the conformance against hosted S3',
-              'Upload the masked report (retention pending RD-09)', 'Verdict']
+              'Upload the masked report (retention RD-09)', 'Verdict']
 
 # Synthetic values of the right shapes; never real identifiers.
 ACCOUNT = '111122223333'
@@ -341,8 +341,8 @@ class OrderTests(unittest.TestCase):
 
     def test_only_the_upload_has_a_condition(self):
         conditional = [step['name'] for step in STEPS if 'if' in step]
-        self.assertEqual(conditional, ['Upload the masked report (retention pending RD-09)'])
-        self.assertEqual(_step('Upload the masked report (retention pending RD-09)')['if'], 'always()')
+        self.assertEqual(conditional, ['Upload the masked report (retention RD-09)'])
+        self.assertEqual(_step('Upload the masked report (retention RD-09)')['if'], 'always()')
 
     def test_the_verdict_is_the_exit_status_of_the_runner(self):
         verdict = _step('Verdict')['run']
@@ -422,12 +422,13 @@ class InvocationTests(unittest.TestCase):
 
 class UploadTests(unittest.TestCase):
     def test_the_upload_keeps_only_the_masked_report(self):
-        upload = _step('Upload the masked report (retention pending RD-09)')
+        upload = _step('Upload the masked report (retention RD-09)')
         self.assertEqual(upload['with'], {
             'name': 'factory-v2-ki08-s3-conformance-r${{ github.run_id }}-a${{ github.run_attempt }}',
             'path': '${{ runner.temp }}/ki08/report/', 'if-no-files-found': 'warn', 'include-hidden-files': False,
             'retention-days': 90})
-        self.assertIn('PENDING RD-09 (#36)', TEXT)
+        self.assertIn('# RD-09 (#36, owner decision D3): 90 days, declared in .github/artifact-retention.json', TEXT)
+        self.assertNotIn('PENDING RD-09', TEXT)
         self.assertIn('--out "$base/report"', RUN_STEP['run'])
 
 

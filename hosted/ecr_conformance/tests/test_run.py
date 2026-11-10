@@ -1,5 +1,11 @@
 """The harness end to end over the fake ECR: cases, hypotheses, ownership, cleanup and exit codes."""
+import copy
+import hashlib
+import itertools
 import unittest
+from unittest import mock
+
+import botocore.exceptions
 
 from hosted.ecr_conformance import images
 from hosted.ecr_conformance import run_conformance as rc
@@ -284,6 +290,254 @@ class FaultTests(support.OfflineCase):
         self.assertTrue(report['cleanup']['complete'])
         self.assertNotIn('image-base-go1-26', [p.get('repositoryName') for _, p in ecr.calls])
         self.assertEqual(results(report)['K-13'], rc.NAO_EXECUTADO)
+
+
+CHILDREN = [child.digest for image in (A, B) for child in image.children]
+CHILD = A.children[0].digest
+RECORDED_KEYS = {'artifactMediaType', 'imageDigest', 'imageManifestMediaType', 'imagePushedAt', 'imageSizeInBytes',
+                 'imageStatus', 'registryId', 'repositoryName'}
+UNCONFIRMED = 'before-delete read unconfirmed or external reference detected'
+NO_AUTHORITY = 'unconfirmed write or retained parent: no deletion authority'
+
+
+def deleted(ecr):
+    return [params['imageIds'][0]['imageDigest'] for operation, params in ecr.calls if operation == 'BatchDeleteImage']
+
+
+def cleanup_steps(report, digest):
+    k18 = next(case for case in report['cases'] if case['id'] == 'K-18')
+    return [step for step in k18['steps'] if step['step'] == f'before-delete {digest[:19]}']
+
+
+class UntaggedCleanupTests(support.OfflineCase):
+    """Owner item 13 on #98: the service leaves imageTags out of an untagged image, so an absent key is no tag and
+    the run deletes the child it wrote; everything else the guard retained, it still retains (K-18, CL-13 §11.3)."""
+
+    def parsed_reading(self, digest, change, ecr=None):
+        """The run with ``change(ok, answer)`` applied to the before-delete reading of ``digest`` as the guard gets
+        it, after botocore; the fake gives every untagged image in the recorded shape."""
+        original = rc.Run.describe_digest
+
+        def describe(run, case, target, label):
+            ok, answer = original(run, case, target, label)
+            if target == digest and label.startswith('before-delete'):
+                return change(ok, copy.deepcopy(answer))
+            return ok, answer
+        ecr = ecr or support.FakeEcr(recorded_untagged=True)
+        with mock.patch.object(rc.Run, 'describe_digest', describe):
+            return (ecr, *self.run_main(ecr))
+
+    def wire_reading(self, digest, change):
+        """The run with ``change(answer)`` applied to the JSON the fake sends for the before-delete reading of
+        ``digest``, before botocore parses it."""
+        ecr = support.FakeEcr(recorded_untagged=True)
+        original, cleanup, cleaning = ecr.DescribeImages, rc.Run.run_cleanup, []
+
+        def describe(params):
+            status, answer = original(params)
+            ids = params.get('imageIds') or []
+            if cleaning and status == 200 and ids and ids[0].get('imageDigest') == digest:
+                answer = change(copy.deepcopy(answer))
+            return status, answer
+
+        def flagged(run):
+            cleaning.append(True)
+            return cleanup(run)
+        ecr.DescribeImages = describe
+        with mock.patch.object(rc.Run, 'run_cleanup', flagged):
+            return (ecr, *self.run_main(ecr))
+
+    def assert_deleted(self, ecr, report, code, digests):
+        self.assertEqual(code, rc.EXIT_OK)
+        self.assertEqual(results(report)['K-18'], rc.CONFORME)
+        self.assertTrue(report['cleanup']['complete'])
+        self.assertEqual(report['cleanup']['retained'], [])
+        self.assertTrue(set(digests) <= set(deleted(ecr)) & set(report['cleanup']['confirmed_absent']))
+        self.assertFalse(ecr.images)
+
+    def assert_retained(self, ecr, report, code, digest, reason=UNCONFIRMED):
+        self.assertEqual(code, rc.EXIT_CLEANUP)
+        self.assertEqual(results(report)['K-18'], rc.DIVERGENTE)
+        self.assertFalse(report['cleanup']['complete'])
+        self.assertIn({'digest': digest, 'reason': reason}, report['cleanup']['retained'])
+        self.assertNotIn(digest, deleted(ecr))
+        self.assertTrue(ecr.has(digest))
+
+    def test_the_recorded_answer_of_an_untagged_child_is_deleted_and_read_back_absent(self):
+        ecr = support.FakeEcr(recorded_untagged=True)
+        code, report, out = self.run_main(ecr)
+        self.assertEqual(len(CHILDREN), 4)
+        for digest in CHILDREN:
+            with self.subTest(child=digest[:19]):
+                entry = cleanup_steps(report, digest)[0]['calls'][0]['answer']['imageDetails'][0]
+                self.assertEqual(set(entry), RECORDED_KEYS)  # the reading the window had: no imageTags
+        self.assert_deleted(ecr, report, code, CHILDREN)
+        self.assertEqual(code, rc.EXIT_OK, out)
+
+    def test_an_absent_key_and_an_empty_list_are_both_no_tag(self):
+        for name, change in {'absent': lambda ok, answer: (ok, answer),
+                             'empty list': lambda ok, answer: (ok, {**answer, 'imageDetails': [
+                                 {**answer['imageDetails'][0], 'imageTags': []}]})}.items():
+            with self.subTest(reading=name):
+                ecr, code, report, _ = self.parsed_reading(CHILD, change)
+                self.assert_deleted(ecr, report, code, [CHILD])
+
+    def test_a_null_on_the_wire_reaches_the_guard_as_an_absent_key(self):
+        # The wire check skips null members (wire_problem) and botocore leaves them out of the parsed answer, so the
+        # guard cannot tell a null from the recorded shape: it is no tag too.
+        ecr, code, report, _ = self.wire_reading(CHILD, lambda answer: {**answer, 'imageDetails': [
+            {**answer['imageDetails'][0], 'imageTags': None}]})
+        self.assertNotIn('imageTags', cleanup_steps(report, CHILD)[0]['calls'][0]['answer']['imageDetails'][0])
+        self.assert_deleted(ecr, report, code, [CHILD])
+
+    def test_a_wire_imagetags_that_is_not_a_list_is_an_unusable_reading_and_retained(self):
+        for name, value in {'text': 'stable', 'number': 7}.items():
+            with self.subTest(wire=name):
+                ecr, code, report, _ = self.wire_reading(CHILD, lambda answer: {**answer, 'imageDetails': [
+                    {**answer['imageDetails'][0], 'imageTags': value}]})
+                step = cleanup_steps(report, CHILD)[0]
+                self.assertEqual((step['outcome'], step['calls'][0]['wire_validation']),
+                                 ('UnusableResponse', 'response collection is not an array'))
+                self.assert_retained(ecr, report, code, CHILD)
+
+    def test_every_other_reading_is_still_retained(self):
+        def tags(value):
+            return lambda ok, answer: (ok, {**answer, 'imageDetails': [{**answer['imageDetails'][0],
+                                                                         'imageTags': value}]})
+
+        def entry(**values):
+            return lambda ok, answer: (ok, {**answer, 'imageDetails': [{**answer['imageDetails'][0], **values}]})
+
+        error = botocore.exceptions.ClientError({'Error': {'Code': 'ServerException', 'Message': 'x'},
+                                                 'ResponseMetadata': {'HTTPStatusCode': 500}}, 'DescribeImages')
+        cases = {
+            'imageTags null': tags(None),
+            'imageTags empty text': tags(''),
+            'imageTags text': tags('stable'),
+            'imageTags number': tags(7),
+            'an empty tag': tags(['']),
+            'a tag that is not text': tags([1]),
+            'a null tag': tags([None]),
+            'a tag outside the expected': tags(['keep-me']),
+            'another registry': entry(registryId='another-registry'),
+            'another repository': entry(repositoryName='another-repository'),
+            'another digest': entry(imageDigest='sha256:' + '0' * 64),
+            'two entries': lambda ok, answer: (ok, {**answer, 'imageDetails': answer['imageDetails'] * 2}),
+            'no entry': lambda ok, answer: (ok, {**answer, 'imageDetails': []}),
+            'an entry that is not an object': lambda ok, answer: (ok, {**answer, 'imageDetails': ['x']}),
+            'a read error': lambda ok, answer: ('error', error),
+        }
+        for name, change in cases.items():
+            with self.subTest(reading=name):
+                ecr, code, report, _ = self.parsed_reading(CHILD, change)
+                self.assert_retained(ecr, report, code, CHILD)
+
+    def test_the_children_of_a_retained_index_are_retained_unread(self):
+        ecr, code, report, _ = self.parsed_reading(A.digest, lambda ok, answer: (ok, {
+            **answer, 'imageDetails': [{**answer['imageDetails'][0], 'imageTags': ['keep-me']}]}))
+        self.assert_retained(ecr, report, code, A.digest)
+        for child in A.children:
+            with self.subTest(child=child.digest[:19]):
+                self.assert_retained(ecr, report, code, child.digest, NO_AUTHORITY)
+                self.assertEqual(cleanup_steps(report, child.digest), [])
+
+    def test_an_untagged_image_the_run_did_not_write_is_never_read_or_deleted(self):
+        # A child another writer pushed just before this run did: the run's PutImage is refused, so it does not own it.
+        ecr = support.FakeEcr(recorded_untagged=True)
+        original = ecr.PutImage
+
+        def racing(params):
+            digest = 'sha256:' + hashlib.sha256(params['imageManifest'].encode('utf-8')).hexdigest()
+            if digest == CHILD and not ecr.has(CHILD):
+                ecr.images[(support.REPOSITORY, CHILD)] = {'manifest': params['imageManifest'], 'tags': set(),
+                                                           'type': params.get('imageManifestMediaType')}
+            return original(params)
+        ecr.PutImage = racing
+        other = images.sha256_digest(b'{"schemaVersion":2,"other":true}')
+        ecr.images[(support.REPOSITORY, other)] = {'manifest': '{"schemaVersion":2,"other":true}', 'tags': set(),
+                                                   'type': images.OCI_MANIFEST}
+        code, report, out = self.run_main(ecr)
+        self.assertIsNone(report['fault'], out)
+        for digest in (CHILD, other):
+            with self.subTest(digest=digest[:19]):
+                self.assertNotIn(digest, report['owned'])
+                self.assertEqual(cleanup_steps(report, digest), [])
+                self.assertNotIn(digest, deleted(ecr))
+                self.assertTrue(ecr.has(digest))
+
+
+PLANTED_TEXT = f'{support.ACCOUNT} {support.ROLE_ARN} {support.REPOSITORY}'
+
+
+def caused(cause):
+    error = rc.Indeterminate(f'the read did not conclude {PLANTED_TEXT}')
+    error.__cause__ = cause
+    return error
+
+
+class ReadReasonTests(support.OfflineCase):
+    """Owner item 13 on #98: a read of a series that did not conclude says why, by the status and code of the remote
+    answer and the class of the deepest cause, masked and never the free text; the concluded reads, ``value`` and
+    the counts do not change."""
+
+    UNCONCLUDED = {
+        2: (caused(botocore.exceptions.ClientError(
+            {'Error': {'Code': 'ServiceUnavailableException', 'Message': PLANTED_TEXT},
+             'ResponseMetadata': {'HTTPStatusCode': 503}}, 'BatchGetImage')),
+            (503, 'ServiceUnavailableException', 'ClientError')),
+        3: (caused(rc.StorageError(500, 'ServerException', PLANTED_TEXT)), (500, 'ServerException', 'StorageError')),
+        5: (rc.Indeterminate(f'W2: expected exactly one item {PLANTED_TEXT}'), (None, 'Indeterminate', 'Indeterminate')),
+        7: (caused(rc.ResponseLost(PLANTED_TEXT)), (None, 'Indeterminate', 'ResponseLost')),
+    }
+
+    def setUp(self):
+        super().setUp()
+        errors = {index: error for index, (error, _) in self.UNCONCLUDED.items()}
+        original = rc.Run.read_series
+
+        def series(run, case, expected, old):
+            if case.id != 'K-06':
+                return original(run, case, expected, old)
+            registry, counter = type(run.registry), itertools.count()
+            read = registry.read_stable
+
+            def failing(this, *args, **kwargs):
+                index = next(counter)
+                if index in errors:
+                    raise errors[index]
+                return read(this, *args, **kwargs)
+            with mock.patch.object(registry, 'read_stable', failing):
+                return original(run, case, expected, old)
+        with mock.patch.object(rc.Run, 'read_series', series):
+            self.code, self.report, self.out = self.run_main(support.FakeEcr())
+        k06 = next(case for case in self.report['cases'] if case['id'] == 'K-06')
+        self.series = next(step for step in k06['steps'] if step['step'] == 'read series')
+
+    def test_each_unconcluded_read_has_its_status_code_and_class(self):
+        for index, (_, reason) in self.UNCONCLUDED.items():
+            with self.subTest(index=index):
+                read = self.series['reads'][index]
+                self.assertEqual(set(read), {'index', 'spacing_ms', 'at', 'value', 'status', 'code', 'class'})
+                self.assertEqual(read['value'], 'Indeterminate')
+                self.assertEqual((read['status'], read['code'], read['class']), reason)
+
+    def test_the_concluded_reads_and_the_counts_do_not_change(self):
+        for read in self.series['reads']:
+            if read['index'] not in self.UNCONCLUDED:
+                self.assertEqual(set(read), {'index', 'spacing_ms', 'at', 'value'})
+                self.assertEqual(read['value'], 'NEW')
+        self.assertEqual((self.series['fresh'], self.series['stale'], self.series['unconcluded']), (77, 0, 4))
+        self.assertEqual(results(self.report)['K-06'], rc.INCONCLUSIVO)
+        self.assertEqual(verdicts(self.report)['H-07'], rc.INCONCLUSIVA)
+
+    def test_the_free_text_never_comes_out_and_the_report_has_no_residue(self):
+        self.assertIn('report.json', self.last_texts)  # write_report found no residue
+        self.assertNotIn('report-refused.json', self.last_texts)
+        for name, text in self.last_texts.items():
+            for value in (support.ACCOUNT, support.ROLE_ARN, support.REPOSITORY, 'the read did not conclude',
+                          'W2: expected exactly one item'):
+                with self.subTest(output=name, value=value[:16]):
+                    self.assertNotIn(value, text)
 
 
 if __name__ == '__main__':

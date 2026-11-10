@@ -612,12 +612,14 @@ class WriteStableTests(RegistryCase):
 
     def test_s15_w1_to_w6_malformed_fetches_are_indeterminate(self):
         image = FetchedManifest(ACCOUNT, REPO, INDEX_DIGEST, OCI_INDEX, INDEX_TEXT)
+        other = FetchedManifest(ACCOUNT, REPO, OTHER_DIGEST, OCI_INDEX, 'another index')
         failure = FetchFailure(INDEX_DIGEST, None, 'ImageNotFound', 'x')
         cases = [
             ('W1', 'not a fetch', 'x'), ('W1', 'None', None), ('W1', 'other type', ImageDescription((), None)),
             ('W1', 'images None', ManifestFetch(None, ())), ('W1', 'failures None', ManifestFetch((image,), None)),
             ('W1', 'images list', ManifestFetch([image], ())),
-            ('W2', 'nothing', ManifestFetch((), ())), ('W2', 'two images', ManifestFetch((image, image), ())),
+            ('W2', 'nothing', ManifestFetch((), ())),
+            ('W2', 'two different images', ManifestFetch((image, other), ())),  # two equal ones: W2RepeatedEntryTests
             ('W2', 'image and failure', ManifestFetch((image,), (failure,))),
             ('W2', 'two failures', ManifestFetch((), (failure, failure))),
             ('W3', 'failure of another digest', failed('ImageNotFound', digest=OTHER_DIGEST)),
@@ -812,6 +814,166 @@ class WriteStableTests(RegistryCase):
             'application/vnd.docker.distribution.manifest.list.v2+json',
             'application/vnd.oci.image.manifest.v1+json',
             'application/vnd.docker.distribution.manifest.v2+json'))  # never reduced to fit the model
+
+
+# --------------------------------------------------------------------------------------
+# W2 with repeated entries (§6.2; K-07 of the DEV window of 2026-11-10)
+# --------------------------------------------------------------------------------------
+
+def fetched_image(manifest=INDEX_TEXT, *, media_type=OCI_INDEX, digest=INDEX_DIGEST, registry_id=ACCOUNT,
+                  repository=REPO):
+    """A new FetchedManifest per call, as the driver builds one per entry; the entry's tag is not kept."""
+    return FetchedManifest(registry_id, repository, digest, media_type, manifest)
+
+
+def repeated(*images, failures=()):
+    return ManifestFetch(tuple(images), tuple(failures))
+
+
+class RaisingEquality:
+    """A field value whose __eq__ W2 must never call."""
+
+    def __eq__(self, other):
+        raise AssertionError('W2 compared a field that is not text')
+
+    __hash__ = object.__hash__
+
+
+class W2RepeatedEntryTests(RegistryCase):
+    """Several images for the one digest asked are one image when all are equal in the five
+    FetchedManifest fields and ``failures`` is empty; every other count stays W2.
+
+    The K-07 answer of the window had two entries of one index, one per tag (``stable`` and the
+    build tag), and the driver keeps no tag, so they reach the adapter as two equal objects. That
+    the service answers so was observed once, not documented; these tests use the double and do
+    not depend on how many entries the service returns."""
+
+    echo = PutImageEcho(ACCOUNT, REPO, INDEX_DIGEST, STABLE_TAG)
+
+    @staticmethod
+    def already_exists():
+        return StorageError(400, 'ImageAlreadyExistsException', 'scripted')
+
+    def write_returns(self, answer, put_answer):
+        """write_stable reaches exactly one PutImage and returns None; the recorded calls are returned."""
+        transport = Recorder(ScriptedTransport((get_step(answer), put_step(put_answer)), region=REGION))
+        self.addCleanup(transport.inner.assert_finished)
+        self.assertIsNone(adapter(transport).write_stable(DEV, candidate(GO, INDEX_DIGEST)))
+        self.assertEqual((transport.count('get_manifest'), transport.count('put_image')), (1, 1))
+        return transport.calls
+
+    def assert_w2(self, answer, images, failures):
+        _, registry = self.scripted(get_step(answer))
+        error = self.write_fails(Indeterminate, candidate(GO, INDEX_DIGEST), registry)
+        self.assert_report(error, method='write_stable', operation='BatchGetImage', subject=f'digest={INDEX_DIGEST}',
+                           condition=f'W2: expected one item for one id, or only equal images and no failure, '
+                                     f'got {images} images and {failures} failures', put_sent=False)
+
+    def test_w2_k07_window_answer_two_equal_entries_reach_one_put_image(self):
+        first, second = fetched_image(), fetched_image(''.join(list(INDEX_TEXT)))
+        self.assertIsNot(first, second)
+        self.assertIsNot(first.manifest, second.manifest)
+        self.assertEqual(first, second)
+        for label, put_answer in (('ImageAlreadyExistsException returns (Q-R3)', self.already_exists()),
+                                  ('200 with the right echo returns', self.echo)):
+            with self.subTest(put=label):
+                get, put = self.write_returns(repeated(first, second), put_answer)
+                self.assertEqual(get, ('get_manifest', ACCOUNT, REPO, INDEX_DIGEST, ACCEPTED_MEDIA_TYPES))
+                self.assertEqual(put, ('put_image', ACCOUNT, REPO, INDEX_TEXT, OCI_INDEX, STABLE_TAG, INDEX_DIGEST))
+                self.assertIs(put[3], first.manifest)  # W3 to W9 and the proof ran on the first entry
+
+    def test_w2_three_and_a_hundred_equal_entries_are_one_image(self):
+        for count in (3, 100):
+            with self.subTest(entries=count):
+                self.write_returns(repeated(*(fetched_image() for _ in range(count))), self.already_exists())
+
+    def test_w2_entries_that_differ_in_any_of_the_five_fields_stay_indeterminate(self):
+        other_text = index_document([sha256('child-a'), sha256('child-b')], 'another index, same platforms')
+        self.assertEqual(json.loads(other_text)['manifests'], json.loads(INDEX_TEXT)['manifests'])
+        self.assertEqual(INDEX_MEDIA_TYPES, (OCI_INDEX, 'application/vnd.docker.distribution.manifest.list.v2+json'))
+        variants = (
+            ('digest', fetched_image(digest=OTHER_DIGEST)),
+            ('manifest', fetched_image(other_text)),
+            ('media type, both index types', fetched_image(media_type=INDEX_MEDIA_TYPES[1])),
+            ('registry', fetched_image(registry_id=OTHER_ACCOUNT)),
+            ('repository', fetched_image(repository=repository_of(GO_DEV))),
+            ('registry absent in one', fetched_image(registry_id=None)),
+            ('manifest absent in one', fetched_image(None)),
+        )
+        for field, other in variants:
+            for order, entries in (('asked image first', (fetched_image(), other)),
+                                   ('asked image last', (other, fetched_image())),
+                                   ('only the third differs', (fetched_image(), fetched_image(), other))):
+                with self.subTest(field=field, order=order):
+                    self.assert_w2(repeated(*entries), len(entries), 0)
+
+    def test_w2_fields_that_are_not_text_never_match(self):
+        for label, field in (('equal bytes', dict(manifest=INDEX_TEXT.encode())), ('equal int', dict(digest=5)),
+                             ('a value with its own __eq__', dict(manifest=RaisingEquality()))):
+            with self.subTest(case=label):
+                fields = dict(field)
+                manifest = fields.pop('manifest', INDEX_TEXT)
+                self.assert_w2(repeated(fetched_image(manifest, **fields), fetched_image(manifest, **fields)), 2, 0)
+
+    def test_w2_equal_entries_with_a_failure_and_failures_alone_stay_indeterminate(self):
+        not_found = FetchFailure(INDEX_DIGEST, None, 'ImageNotFound', 'scripted')
+        kms = FetchFailure(INDEX_DIGEST, None, 'KmsError', 'scripted')
+        cases = (
+            ('equal entries and ImageNotFound', repeated(fetched_image(), fetched_image(), failures=(not_found,)), 2, 1),
+            ('equal entries and KmsError', repeated(fetched_image(), fetched_image(), failures=(kms,)), 2, 1),
+            ('one entry and one failure', repeated(fetched_image(), failures=(not_found,)), 1, 1),
+            ('two failures', repeated(failures=(not_found, not_found)), 0, 2),
+            ('three failures', repeated(failures=(not_found, kms, not_found)), 0, 3),
+            ('nothing', repeated(), 0, 0),
+        )
+        for label, answer, images, failures in cases:
+            with self.subTest(case=label):
+                self.assert_w2(answer, images, failures)
+
+    def test_w2_w6_to_w9_and_the_byte_proof_run_on_the_single_image(self):
+        compact = json.dumps(json.loads(INDEX_TEXT), separators=(',', ':'))
+        cases = (
+            ('W6: ', Indeterminate, 'a digest other than the one asked', dict(digest=OTHER_DIGEST)),
+            ('W6: ', Indeterminate, 'no registry echo', dict(registry_id=None)),
+            ('W7: ', Indeterminate, 'no media type', dict(media_type=None)),
+            ('W8: ', RecordIntegrityError, 'a manifest, not an index', dict(media_type=OCI_MANIFEST)),
+            ('W9: ', Indeterminate, 'an empty manifest', dict(manifest='')),
+            ('W9: ', Indeterminate, 'no manifest', dict(manifest=None)),
+            ('the bytes received do not prove the candidate digest', RecordIntegrityError,
+             'bytes that do not prove the digest (§6.3)', dict(manifest=compact)),
+        )
+        for condition, error_type, label, fields in cases:
+            with self.subTest(case=label):
+                _, registry = self.scripted(get_step(repeated(fetched_image(**fields), fetched_image(**fields))))
+                error = self.write_fails(error_type, candidate(GO, INDEX_DIGEST), registry)
+                self.assert_report(error, method='write_stable', operation='BatchGetImage',
+                                   subject=f'digest={INDEX_DIGEST}', condition=condition, put_sent=False)
+
+    def test_w2_untyped_entries_are_left_to_w6_and_never_reach_put_image(self):
+        typed, raw = fetched_image(), {'imageManifest': INDEX_TEXT}
+        cases = (
+            ('two equal dictionaries', ({'imageManifest': INDEX_TEXT}, {'imageManifest': INDEX_TEXT}), 'W6: '),
+            ('one dictionary twice', (raw, raw), 'W6: '),
+            ('two different dictionaries', (raw, {'imageManifest': 'x'}), 'W6: '),
+            ('a dictionary, then a FetchedManifest', (raw, typed), 'W2: '),
+            ('a FetchedManifest, then a dictionary', (typed, raw), 'W2: '),
+        )
+        for label, entries, condition in cases:
+            with self.subTest(case=label):
+                _, registry = self.scripted(get_step(repeated(*entries)))
+                error = self.write_fails(Indeterminate, candidate(GO, INDEX_DIGEST), registry)
+                self.assert_report(error, method='write_stable', operation='BatchGetImage',
+                                   subject=f'digest={INDEX_DIGEST}', condition=condition, put_sent=False)
+
+    def test_w2_one_entry_and_one_failure_are_unchanged(self):
+        self.write_returns(repeated(fetched_image()), self.echo)
+        for code, error_type, condition in (('ImageNotFound', RecordIntegrityError, 'W4: '),
+                                            ('KmsError', Indeterminate, "W5: failure code 'KmsError'")):
+            with self.subTest(code=code):
+                _, registry = self.scripted(get_step(failed(code)))
+                error = self.write_fails(error_type, candidate(GO, INDEX_DIGEST), registry)
+                self.assert_report(error, method='write_stable', operation='BatchGetImage',
+                                   subject=f'digest={INDEX_DIGEST}', condition=condition, put_sent=False)
 
 
 # --------------------------------------------------------------------------------------

@@ -354,8 +354,8 @@ class OrderTests(unittest.TestCase):
             ('Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root', option_b),
             ('Option B - prove the no-network namespace has only loopback and no route', option_b),
             ("Option B - pre-fetch each candidate's OCI layout by digest", option_b),
-            ('Upload the reports (retention pending RD-09)', 'always()')])
-        self.assertIs(STEPS[-1], _step('Upload the reports (retention pending RD-09)'))
+            ('Upload the reports (retention RD-09)', 'always()')])
+        self.assertIs(STEPS[-1], _step('Upload the reports (retention RD-09)'))
         self.assertTrue(STEPS[-1]['uses'].startswith('actions/upload-artifact@'))
         for function in ('cancelled()', 'failure()', 'success()'):
             self.assertNotIn(function, TEXT, function)
@@ -501,11 +501,12 @@ class ConfigurationTests(unittest.TestCase):
         self.assertLess(PREPARE.index('[ "$digest" = "$DISPATCH_CONFIG_SHA256" ]'), PREPARE.index('for label in'))
 
     def test_the_upload_keeps_only_the_reports(self):
-        upload = _step('Upload the reports (retention pending RD-09)')['with']
+        upload = _step('Upload the reports (retention RD-09)')['with']
         self.assertEqual(upload['path'], '${{ runner.temp }}/factory-v2/reports/')
         self.assertEqual(upload['retention-days'], 90)
         self.assertIs(upload['include-hidden-files'], False)
-        self.assertIn('# PENDING RD-09 (#36)', TEXT)
+        self.assertIn('# RD-09 (#36, owner decision D3): 90 days, declared in .github/artifact-retention.json', TEXT)
+        self.assertNotIn('PENDING RD-09', TEXT)
 
 
 def _jwt(seed='a'):
@@ -619,10 +620,19 @@ REPORT_KEYS = {'record', 'schema_version', 'command', 'environment', 'op_id', 'w
 CALL_RESULTS = ('PASSED', 'FAILED', 'INDETERMINATE', 'ACCESS_DENIED', 'STOPPED', 'DEFECT')
 # The names of the checks of the schema 2, in the order of the checker.
 VERSION_FAILS, TOP_FAILS = 'schema_version is 1 or 2', 'the top-level keys are those of its schema_version'
-VERIFIER_CHECKS = (NULL_FAILS, OBJECT_FAILS, FORM_FAILS, CHANNEL_FAILS) = (
+VERIFIER_CHECKS = (NULL_FAILS, OBJECT_FAILS, FORM_FAILS, CHANNEL_FAILS, REFUSED_FAILS) = (
     'verifier is null where no composition calls verify',
     'verifier is an object in a promote with the composition created',
-    'verifier has the closed form of its calls and channel', 'verifier.channel is not NOT_PROVIDED in a promote')
+    'verifier has the closed form of its calls and channel', 'verifier.channel is not NOT_PROVIDED in a promote',
+    'verifier.channel REFUSED only with exit 70, execution null and the refused call last')
+# The names of the increment of the 6c (owner's block 9): the type both ways and the gates of the refused call.
+REFUSAL_CHECKS = (TYPE_ONLY_FAILS, REFUSED_TYPE_FAILS, REFUSED_GATES_FAILS) = (
+    'error.type VerifierEvidenceError only with verifier.channel REFUSED',
+    'verifier.channel REFUSED only with error.type VerifierEvidenceError',
+    'verifier.channel REFUSED with no gates on the refused call')
+VERIFIER_CHECKS += REFUSAL_CHECKS
+# The error of the refusal of §9.9, item 6 (L908).
+REFUSAL = {'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-4'}
 
 
 def _release(ref=REF):
@@ -1512,7 +1522,7 @@ class CheckReportTests(unittest.TestCase):
             ('70, before or after', 70, _error(), dict(plan=False), _verifier('PROVIDED', ()), [], []),
             ('70, the refusal of §9.9 item 6', 70,
              {'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-4'}, dict(execution=None),
-             _verifier('REFUSED', ('PASSED', 'DEFECT')), [], []),
+             _verifier('REFUSED', ('PASSED', 'DEFECT')), [TYPE_ONLY_FAILS], []),
         ]
         for name, code, error, blocks, verifier, with_null, with_object in rows:
             for value, expected in ((None, with_null), (verifier, with_object)):
@@ -1553,7 +1563,7 @@ class CheckReportTests(unittest.TestCase):
              _verifier('REFUSED', ('DEFECT',))),
             (70, None, {'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-6'},
              _verifier('REFUSED', ('PASSED', 'FAILED', 'DEFECT'))),
-            (70, None, _error(), _verifier('REFUSED', CALL_RESULTS)),
+            (70, None, REFUSAL, _verifier('REFUSED', CALL_RESULTS)),
         ]
         for code, execution, error, verifier in cases:
             with self.subTest(code=code, channel=verifier['channel'], calls=len(verifier['calls'])):
@@ -1627,7 +1637,8 @@ class CheckReportTests(unittest.TestCase):
             cases[f'{channel}, evidence an object'] = section
         for name, verifier in cases.items():
             with self.subTest(case=name):
-                expected = [FORM_FAILS] + ([CHANNEL_FAILS] if name.startswith('NOT_PROVIDED') else [])
+                expected = ([FORM_FAILS] + ([CHANNEL_FAILS] if name.startswith('NOT_PROVIDED') else [])
+                            + ([REFUSED_FAILS, REFUSED_TYPE_FAILS, REFUSED_GATES_FAILS] if name.startswith('REFUSED') else []))
                 report = self._promote_2(0, verifier, execution=_execution(('PROMOTED',)))
                 code, summary, out = self._run('promote', report, label='3-promote')
                 self.assertEqual((code, summary['failed']), (1, expected))
@@ -1660,8 +1671,6 @@ class CheckReportTests(unittest.TestCase):
             'C-7, PASSED without gates': provided(set_(0, 'gates', [])),
             'C-7, PASSED with TRUST twice': provided(set_(0, 'gates', [
                 {'detail': None, 'gate': 'TRUST', 'status': 'PASSED'}] * 2)),
-            'C-7, a gate outside TRUST and SCAN': provided(set_(1, 'gates', [
-                {'detail': None, 'gate': 'OTHER', 'status': 'UNKNOWN'}])),
             'the result against the gates': provided(set_(0, 'result', 'FAILED')),
             'C-5, evidence with another key': provided(set_(0, 'evidence', 'extra', None)),
             'C-5, evidence empty': provided(set_(1, 'evidence', {})),
@@ -1699,6 +1708,190 @@ class CheckReportTests(unittest.TestCase):
         self.assertNotIn('leak', self.record.read_text())
 
 
+    def _gates_case(self, gates, code=0, channel='PROVIDED'):
+        """A promote of code 0 (PROVIDED) or 70 (REFUSED) whose first call has the gates given."""
+        if channel == 'PROVIDED':
+            verifier = _verifier('PROVIDED', ('PASSED', 'FAILED'))
+            report_args = dict(execution=_execution(('PROMOTED',)))
+        else:
+            verifier = _verifier('REFUSED', ('PASSED', 'DEFECT'))
+            report_args = dict(error={'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-7'})
+        verifier['calls'][0]['gates'] = gates
+        report = self._promote_2(code, verifier, **report_args)
+        return self._run('promote', report, code, label='3-promote')
+
+    def test_6c_gate_and_status_have_closed_values(self):
+        """CL-09 at 879b339, §9.8 (L870), with Gate and GateStatus of model.py (L454-L463): gate is TRUST or SCAN,
+        status PASSED or FAILED, in every call and channel. Only the values: the coverage is C-7 of the barrier."""
+        for gate, status in itertools.product(('TRUST', 'SCAN'), ('PASSED', 'FAILED')):
+            detail = None if status == 'PASSED' else 'refused.'
+            for code, channel in ((0, 'PROVIDED'), (70, 'REFUSED')):
+                with self.subTest(gate=gate, status=status, channel=channel):
+                    checker, summary, _ = self._gates_case([{'detail': detail, 'gate': gate, 'status': status}],
+                                                           code, channel)
+                    self.assertEqual((checker, summary['failed']), (0, []))
+        bad = [('OTHER', 'UNKNOWN')]
+        bad += [(value, 'PASSED') for value in ('OTHER', 'trust', 'TRUST ', '', None, 1, True, ['TRUST'], {'TRUST': 1})]
+        bad += [('SCAN', value) for value in ('UNKNOWN', 'passed', 'PASSED ', '', None, 1, False, ['PASSED'], 'DEFECT')]
+        for gate, status in bad:
+            # Each status out of the set, also with a detail text, so that the detail rule cannot refuse it first.
+            for detail in (None, 'refused.'):
+                for code, channel in ((0, 'PROVIDED'), (70, 'REFUSED')):
+                    with self.subTest(gate=gate, status=status, detail=detail, channel=channel):
+                        checker, summary, out = self._gates_case([{'detail': detail, 'gate': gate, 'status': status}],
+                                                                 code, channel)
+                        self.assertEqual((checker, summary['failed']), (1, [FORM_FAILS]))
+                        self.assertIn(f'::error::inconsistent report: {FORM_FAILS}', out)
+
+    def test_6c_detail_only_in_failed(self):
+        """§9.8 (L870): detail only in FAILED, the same text the use case receives; GateResult (model.py L481-L482)
+        requires it non-blank (_text, L63-L64). With PASSED it is null."""
+        holds = [('PASSED', None), ('FAILED', 'TRUST refused.'), ('FAILED', 'x'), ('FAILED', ' x ')]
+        refused = [('PASSED', ''), ('PASSED', 'ok'), ('PASSED', ' '), ('FAILED', None), ('FAILED', ''),
+                   ('FAILED', '   '), ('FAILED', '\n\t'), ('FAILED', 0), ('FAILED', ['x']), ('FAILED', {'text': 'x'})]
+        expectations = [(case, (0, [])) for case in holds] + [(case, (1, [FORM_FAILS])) for case in refused]
+        for (status, detail), expected in expectations:
+            for code, channel in ((0, 'PROVIDED'), (70, 'REFUSED')):
+                with self.subTest(status=status, detail=detail, channel=channel):
+                    checker, summary, _ = self._gates_case([{'detail': detail, 'gate': 'TRUST', 'status': status}],
+                                                           code, channel)
+                    self.assertEqual((checker, summary['failed']), expected)
+
+    def test_6c_refused_only_as_the_refusal_of_item_6(self):
+        """§9.9, item 6 (L908): a refusal reaches the CLI as a 70 (§8.5) with execution null, and the section lists
+        the calls up to the refused one, which is last and DEFECT. REFUSED in any other place is refused."""
+        P, R, U = 'PROMOTED', 'REFUSED', 'UNRESOLVED'
+        error = REFUSAL
+        # At 0, 1 and 3 the error is null (§8.5), so the type of the refusal is missing too (the increment, block 9);
+        # a last call PASSED or FAILED carries gates, which the refused call cannot (block 9).
+        no_type, gates = [REFUSED_FAILS, REFUSED_TYPE_FAILS], [REFUSED_FAILS, REFUSED_GATES_FAILS]
+        cases = [
+            ('exit 0', 0, None, dict(execution=_execution((P,))), ('PASSED', 'DEFECT'), no_type),
+            ('exit 1', 1, None, dict(execution=_execution((P, R))), ('PASSED', 'DEFECT'), no_type),
+            ('exit 3', 3, None, dict(execution=_execution((P, U))), ('DEFECT',), no_type),
+            ('exit 70 with an execution', 70, error, dict(execution=_execution((P,))), ('PASSED', 'DEFECT'),
+             [REFUSED_FAILS]),
+            ('exit 70 with no call', 70, error, {}, (), gates),
+        ]
+        cases += [(f'exit 70, the last call {result}', 70, error, {}, ('PASSED', result),
+                   gates if result in ('PASSED', 'FAILED') else [REFUSED_FAILS])
+                  for result in CALL_RESULTS if result != 'DEFECT']
+        cases.append(('exit 70, DEFECT before the last', 70, error, {}, ('DEFECT', 'PASSED'), gates))
+        # The exit alone: coherent reports with no execution and the last call DEFECT, at a code other than 70.
+        cases += [('exit 1, BLOCKED, no execution', 1, None, dict(execution=None), ('PASSED', 'DEFECT'), no_type),
+                  ('exit 3, PLAN, no plan', 3, _error('PLAN'), dict(plan=False), ('DEFECT',), no_type),
+                  ('exit 2, RELEASE, no plan', 2, _error('RELEASE'), dict(plan=False), ('PASSED', 'DEFECT'), no_type)]
+        for name, code, error_, blocks, results, expected in cases:
+            with self.subTest(case=name):
+                report = self._promote_2(code, _verifier('REFUSED', results), error_, **blocks)
+                if name.startswith('exit 1, BLOCKED'):
+                    report['plan']['status'], report['gates'] = 'BLOCKED', None
+                checker, summary, out = self._run('promote', report, code, label='3-promote')
+                if blocks.get('plan', True):
+                    self.assertEqual((checker, summary['failed']), (1, expected))
+                else:  # a promote without a plan also fails the plan checks of the GO (see the 6a test above)
+                    self.assertEqual([item for item in summary['failed'] if item in VERIFIER_CHECKS], expected)
+                self.assertIn(f'::error::inconsistent report: {REFUSED_FAILS}', out)
+        report = self._promote_2(70, _verifier('REFUSED', ('PASSED', 'FAILED', 'DEFECT')), error)
+        self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [])
+
+    def test_6c_what_the_item_6_rule_does_not_read(self):
+        """The owner's rule (round 83, item 12, and block 9) is the exit, the execution, the last call, the type of the
+        error both ways and the gates of the refused call. It does not read the results before the refused call, their
+        gates, nor the detail of the error: those hold here."""
+        P = 'PROMOTED'
+        sections = {
+            'a DEFECT before the refused one': (REFUSAL, ('DEFECT', 'DEFECT')),
+            'every result before the refused one': (REFUSAL, CALL_RESULTS),
+            'any detail of the error': (dict(REFUSAL, detail='another rule'), ('PASSED', 'DEFECT')),
+            'a null detail of the error': (dict(REFUSAL, detail=None), ('DEFECT',)),
+        }
+        for name, (error, results) in sections.items():
+            with self.subTest(case=name):
+                report = self._promote_2(70, _verifier('REFUSED', results), error)
+                self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [])
+        # PROVIDED with a last call DEFECT, at exit 0, is the barrier's matter, not this rule's.
+        report = self._promote_2(0, _verifier('PROVIDED', ('PASSED', 'DEFECT')), execution=_execution((P,)))
+        self.assertEqual(self._run('promote', report, label='3-promote')[1]['failed'], [])
+
+    def test_6c_refused_requires_the_type_of_the_refusal(self):
+        """Block 9, the first way: §9.9, item 6 (L908) records the refusal with error.type VerifierEvidenceError. A
+        REFUSED section with any other error at 70 is refused: a null type, another type, another case, spaces, a
+        type that is not a text, or a null error (which also breaks the error of a 70, §8.5)."""
+        types = [None, 'OtherError', 'verifierevidenceerror', 'VerifierEvidenceError ', ' VerifierEvidenceError',
+                 'VerifierEvidence', 1, True, ['VerifierEvidenceError'], {'name': 'VerifierEvidenceError'}]
+        for value in types:
+            with self.subTest(type=value):
+                report = self._promote_2(70, _verifier('REFUSED', ('PASSED', 'DEFECT')), dict(REFUSAL, type=value))
+                checker, summary, out = self._run('promote', report, 70, label='3-promote')
+                self.assertEqual((checker, summary['failed']), (1, [REFUSED_TYPE_FAILS]))
+                self.assertIn(f'::error::inconsistent report: {REFUSED_TYPE_FAILS}', out)
+        report = self._promote_2(70, _verifier('REFUSED', ('PASSED', 'DEFECT')), None)
+        failed = self._run('promote', report, 70, label='3-promote')[1]['failed']
+        self.assertEqual([item for item in failed if item in VERIFIER_CHECKS], [REFUSED_TYPE_FAILS])
+        self.assertIn('error agrees with exit_code', failed)
+
+    def test_6c_the_type_of_the_refusal_requires_refused(self):
+        """Block 9, the other way: error.type VerifierEvidenceError only with a REFUSED section, in a schema 2 report of
+        any mode. With PROVIDED, NOT_PROVIDED or a null verifier it is refused; a schema 1 report has no verifier and
+        is not read by this check."""
+        P = 'PROMOTED'
+        sections = {'PROVIDED': (_verifier('PROVIDED', ('PASSED', 'DEFECT')), [TYPE_ONLY_FAILS]),
+                    'NOT_PROVIDED': (_verifier('NOT_PROVIDED', ('DEFECT',)), [TYPE_ONLY_FAILS, CHANNEL_FAILS]),
+                    'a null verifier': (None, [TYPE_ONLY_FAILS])}
+        for name, (section, expected) in sections.items():
+            with self.subTest(promote=name):
+                report = self._promote_2(70, section, REFUSAL)
+                checker, summary, out = self._run('promote', report, 70, label='3-promote')
+                self.assertEqual((checker, summary['failed']), (1, expected))
+                self.assertIn(f'::error::inconsistent report: {TYPE_ONLY_FAILS}', out)
+        # The same with an execution: PROVIDED at 0 with the type of the refusal (an error at 0 also breaks §8.5).
+        report = self._promote_2(0, _verifier(), REFUSAL, execution=_execution((P,)))
+        failed = self._run('promote', report, label='3-promote')[1]['failed']
+        self.assertEqual([item for item in failed if item in VERIFIER_CHECKS], [TYPE_ONLY_FAILS])
+        # Every mode of a schema 2 report: the verifier is null there (the 6a), and the type of the refusal is refused.
+        for mode, label, report in self._modes_2():
+            with self.subTest(mode=mode):
+                report = copy.deepcopy(report)
+                report['error'] = dict(REFUSAL)
+                code = report['exit_code']
+                failed = self._run(mode, report, code, label=label)[1]['failed']
+                self.assertEqual([item for item in failed if item in VERIFIER_CHECKS], [TYPE_ONLY_FAILS])
+        # A schema 1 report is not read by the check: the type adds no failure of it.
+        report = self._promote_2(70, None, REFUSAL)
+        del report['verifier']
+        report['schema_version'] = 1
+        failed = self._run('promote', report, 70, label='3-promote')[1]['failed']
+        self.assertNotIn(TYPE_ONLY_FAILS, failed)
+        self.assertEqual(failed, [])
+
+    def test_6c_the_refused_call_has_no_gates(self):
+        """Block 9, and §9.9, item 6 (L908) and §9.8 (L870): the refused call, the last one, has gates []. The calls
+        before it keep the gates the use case received, or none after an exception."""
+        TRUST = {'detail': None, 'gate': 'TRUST', 'status': 'PASSED'}
+        refused_gates = [[TRUST], [TRUST, dict(TRUST, gate='SCAN')], [{'detail': 'x', 'gate': 'TRUST', 'status': 'FAILED'}]]
+        for gates in refused_gates:
+            with self.subTest(gates=gates):
+                section = _verifier('REFUSED', ('PASSED', 'DEFECT'))
+                section['calls'][1]['gates'] = gates
+                report = self._promote_2(70, section, REFUSAL)
+                checker, summary, out = self._run('promote', report, 70, label='3-promote')
+                self.assertEqual((checker, summary['failed']), (1, [REFUSED_GATES_FAILS]))
+                self.assertIn(f'::error::inconsistent report: {REFUSED_GATES_FAILS}', out)
+        for results in (('DEFECT',), ('PASSED', 'FAILED', 'DEFECT'), ('INDETERMINATE', 'STOPPED', 'DEFECT')):
+            with self.subTest(results=results):
+                report = self._promote_2(70, _verifier('REFUSED', results), REFUSAL)
+                self.assertEqual(self._run('promote', report, 70, label='3-promote')[1]['failed'], [])
+
+    def test_6c_the_kind_of_the_refusal_comes_from_the_exit(self):
+        """The reader of KI-34 also asks error.kind DEFECT. Here it needs no rule of its own: a 70 only agrees with the
+        kind DEFECT (ERROR_CODES, error_agrees, §8.5), and REFUSED needs a 70, so any other kind fails that check."""
+        for kind in ('PLAN', 'GATES', 'CONFIGURATION', None):
+            with self.subTest(kind=kind):
+                report = self._promote_2(70, _verifier('REFUSED', ('PASSED', 'DEFECT')), dict(REFUSAL, kind=kind))
+                failed = self._run('promote', report, 70, label='3-promote')[1]['failed']
+                self.assertEqual(failed, ['error agrees with exit_code'])
+
 class OptionBWorkflowTests(unittest.TestCase):
     """Static checks of the option-B steps: least-privilege layouts, trusted root, DB origin, netns."""
 
@@ -1708,7 +1901,8 @@ class OptionBWorkflowTests(unittest.TestCase):
 
     def test_the_layouts_are_owned_by_the_runner_not_root(self):
         # Defect 2: bin and trivy-db stay root 0755 (read-only to the tools); layouts is created for
-        # the runner uid so the pre-fetch runs without sudo and the CLI reads it and writes .views.
+        # the runner uid so the pre-fetch runs without sudo and the CLI reads it; the CLI writes its
+        # views in an area of its own outside it (X-15 of #74).
         self.assertIn('sudo install -d -m 0755 /opt/factory-v2/bin /opt/factory-v2/trivy-db', self.INSTALL)
         self.assertIn('sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 /opt/factory-v2/layouts', self.INSTALL)
 
@@ -1738,9 +1932,10 @@ class OptionBWorkflowTests(unittest.TestCase):
         self.assertIn('metadata.json', self.INSTALL)
 
     def test_both_binaries_are_pinned_by_literal_sha256(self):
-        self.assertIn('COSIGN_SHA256: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71', TEXT)
-        self.assertIn('TRIVY_SHA256: bbb64b9695866ce4a7a8f5c9592002c5961cab378577fa3f8a040df362b9b2ea', TEXT)
+        self.assertIn(self.READ_PINS, self.INSTALL)
+        self.assertEqual(self._pin_copies(TEXT), [], 'a pin or a SHA-256 of the source is written in the workflow')
         self.assertIn('echo "${TRIVY_SHA256}  ${work}/${trivy_tgz}" | sha256sum -c -', self.INSTALL)
+        self.assertIn('echo "${COSIGN_SHA256}  ${work}/cosign" | sha256sum -c -', self.INSTALL)
 
     def test_the_namespace_proof_creates_the_netns_as_root_and_drops_privilege(self):
         # Defect 3: sudo unshare creates the netns (AppArmor blocks it unprivileged), setpriv drops
@@ -1750,6 +1945,176 @@ class OptionBWorkflowTests(unittest.TestCase):
         self.assertFalse(any('|| true' in line for line in code), 'no "|| true" may hide a failure')
         self.assertIn('the no-network namespace shows a route', self.PROVE)
         self.assertIn('setpriv did not drop privilege', self.PROVE)
+
+    # X-4 (CL-14 §4.2, item 4, and §12; #88, owner decision 6768698817): the four pins come from
+    # their single source, drivers/verifier_tools.py, imported from the CLI the job installed from
+    # the wheel of this commit, and are checked before anything is created or downloaded.
+    PIN_CODE = ('import distroless_factory.drivers.verifier_tools as v; '
+                'print(v.COSIGN_PIN, v.COSIGN_SHA256, v.TRIVY_PIN, v.TRIVY_SHA256)')
+    READ_PINS = ('pins="$(env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 "$base/venv/bin/python" -I -c \\\n'
+                 f"  '{PIN_CODE}')\" \\\n"
+                 '  || fail "the pins could not be read from the installed CLI"\n')
+    UNREAD = 'the pins could not be read from the installed CLI'
+    NOT_FOUR = 'the installed CLI did not give exactly four pins on one line'
+    BAD_COSIGN_PIN = 'the cosign pin is not v<major>.<minor>.<patch>'
+    BAD_TRIVY_PIN = 'the Trivy pin is not <major>.<minor>.<patch>'
+    BAD_COSIGN_SHA256 = 'the cosign SHA-256 is not 64 lowercase hex digits'
+    BAD_TRIVY_SHA256 = 'the Trivy SHA-256 is not 64 lowercase hex digits'
+    PIN_CHECKS = (
+        'read -r COSIGN_PIN COSIGN_SHA256 TRIVY_PIN TRIVY_SHA256 _ <<< "$pins"\n',
+        '[ "$pins" = "${COSIGN_PIN} ${COSIGN_SHA256} ${TRIVY_PIN} ${TRIVY_SHA256}" ] \\\n'
+        f'  || fail "{NOT_FOUR}"\n',
+        f'[[ "$COSIGN_PIN" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]] || fail "{BAD_COSIGN_PIN}"\n',
+        f'[[ "$TRIVY_PIN" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]] || fail "{BAD_TRIVY_PIN}"\n',
+        f'[[ "$COSIGN_SHA256" =~ ^[0-9a-f]{{64}}$ ]] || fail "{BAD_COSIGN_SHA256}"\n',
+        f'[[ "$TRIVY_SHA256" =~ ^[0-9a-f]{{64}}$ ]] || fail "{BAD_TRIVY_SHA256}"\n',
+    )
+
+    @staticmethod
+    def _source():
+        from distroless_factory.drivers import verifier_tools
+        return verifier_tools
+
+    @classmethod
+    def _pin_copies(cls, text):
+        """``(line, text)`` for each line of ``text``, outside a whole-line comment, with a copy.
+
+        A copy is one of the four values of drivers/verifier_tools.py, as the driver's own scan
+        counts it: each pin with or without its ``v`` but not inside a longer version, each
+        SHA-256 in any letter case.
+        """
+        source = cls._source()
+        patterns = [re.compile(rf'(?<![0-9.])v?{re.escape(getattr(source, name).removeprefix("v"))}(?![0-9]|\.[0-9])')
+                    for name in ('COSIGN_PIN', 'TRIVY_PIN')]
+        patterns += [re.compile(re.escape(getattr(source, name)), re.IGNORECASE)
+                     for name in ('COSIGN_SHA256', 'TRIVY_SHA256')]
+        return [(number, line.strip()) for number, line in enumerate(text.split('\n'), 1)
+                if not line.lstrip().startswith('#') and any(pattern.search(line) for pattern in patterns)]
+
+    def _run_install(self, reading, code=0):
+        """Run the whole install step with stand-ins for the CLI's python, sudo and curl.
+
+        The stand-in python records its arguments and environment, prints ``reading`` and exits
+        with ``code``. sudo and curl only record their arguments, and curl then fails, so a step
+        that gets past the pins stops at its first download.
+        """
+        import subprocess
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            stubs, venv_bin = root / 'stubs', root / 'runner' / 'factory-v2' / 'venv' / 'bin'
+            stubs.mkdir()
+            venv_bin.mkdir(parents=True)
+            (root / 'reading').write_text(reading, encoding='utf-8')
+            programs = {
+                venv_bin / 'python': (f'#!/bin/sh\nprintf "%s\\n" "$*" > "{root}/python-args"\n'
+                                      f'env > "{root}/python-env"\ncat "{root}/reading"\nexit {code}\n'),
+                stubs / 'sudo': f'#!/bin/sh\necho "sudo $*" >> "{root}/actions"\n',
+                stubs / 'curl': f'#!/bin/sh\necho "curl $*" >> "{root}/actions"\nexit 22\n',
+            }
+            for program, text in programs.items():
+                program.write_text(text, encoding='utf-8')
+                program.chmod(0o755)
+            env = {'PATH': f'{stubs}:/usr/bin:/bin', 'HOME': str(root), 'LANG': 'C.UTF-8',
+                   'RUNNER_TEMP': str(root / 'runner'), 'FACTORY_TEST_OUTER': 'outer'}
+            done = subprocess.run(['bash', '-c', self.INSTALL], env=env, cwd=root, capture_output=True, text=True)
+            recorded = {name: (root / name).read_text(encoding='utf-8') if (root / name).exists() else None
+                        for name in ('actions', 'python-args', 'python-env')}
+            recorded['work'] = (root / 'runner' / 'option-b').exists()
+            return done, recorded
+
+    def test_x4_the_step_env_holds_no_pin(self):
+        install_step = _step('Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root')
+        self.assertEqual(list(install_step['env']), ['TRIVY_DB_REPOSITORY'])
+
+    def test_x4_the_pins_are_read_and_checked_before_anything_is_created_or_downloaded(self):
+        lines = self.INSTALL.split('\n')
+        actions = [number for number, line in enumerate(lines)
+                   if not line.lstrip().startswith('#') and re.search(r'(?<![-\w])(sudo|mkdir|curl)(?![-\w])', line)]
+        self.assertTrue(actions)
+        first_action = sum(len(line) + 1 for line in lines[:actions[0]])
+        for text in (self.READ_PINS,) + self.PIN_CHECKS:
+            with self.subTest(text=text):
+                self.assertEqual(self.INSTALL.count(text), 1)
+                self.assertLessEqual(self.INSTALL.index(text) + len(text), first_action)
+
+    def test_x4_the_code_the_step_runs_prints_the_four_pins_of_the_source(self):
+        import subprocess
+        import sys
+        source = self._source()
+        with tempfile.TemporaryDirectory() as home:
+            done = subprocess.run([sys.executable, '-I', '-c', self.PIN_CODE], cwd=home, capture_output=True,
+                                  text=True, env={'PATH': '/usr/bin:/bin', 'HOME': home, 'LANG': 'C.UTF-8'})
+        self.assertEqual((done.returncode, done.stderr), (0, ''))
+        self.assertEqual(done.stdout, f'{source.COSIGN_PIN} {source.COSIGN_SHA256} {source.TRIVY_PIN} {source.TRIVY_SHA256}\n')
+
+    def test_x4_the_step_downloads_with_the_values_it_read(self):
+        source = self._source()
+        readings = {
+            'the source': (source.COSIGN_PIN, source.COSIGN_SHA256, source.TRIVY_PIN, source.TRIVY_SHA256),
+            'other well-formed values': ('v10.20.30', 'a' * 64, '1.2.3', '0123456789abcdef' * 4),
+        }
+        for label, (cosign, cosign_sha256, trivy, trivy_sha256) in readings.items():
+            with self.subTest(label):
+                done, recorded = self._run_install(f'{cosign} {cosign_sha256} {trivy} {trivy_sha256}\n')
+                self.assertEqual(done.returncode, 22, done.stdout + done.stderr)
+                self.assertIn(f'pins read from the installed CLI: cosign {cosign}, Trivy {trivy}\n', done.stdout)
+                self.assertEqual(recorded['python-args'], f'-I -c {self.PIN_CODE}\n')
+                self.assertNotIn('FACTORY_TEST_OUTER', recorded['python-env'])
+                self.assertIn('PATH=/usr/bin:/bin\n', recorded['python-env'])
+                last = recorded['actions'].splitlines()[-1]
+                self.assertTrue(last.startswith('curl ') and last.endswith(
+                    f' https://github.com/sigstore/cosign/releases/download/{cosign}/cosign-linux-amd64'), last)
+                self.assertTrue(recorded['work'])
+
+    def test_x4_a_bad_reading_fails_closed_before_anything_is_created_or_downloaded(self):
+        source = self._source()
+        c, cs, t, ts = source.COSIGN_PIN, source.COSIGN_SHA256, source.TRIVY_PIN, source.TRIVY_SHA256
+        cases = {
+            'the import fails after printing the pins': (f'{c} {cs} {t} {ts}\n', 1, self.UNREAD),
+            'the import fails with nothing printed': ('', 1, self.UNREAD),
+            'nothing is printed': ('', 0, self.NOT_FOUR),
+            'a value is missing': (f'{c} {cs} {t}\n', 0, self.NOT_FOUR),
+            'a value too many': (f'{c} {cs} {t} {ts} {ts}\n', 0, self.NOT_FOUR),
+            'a second line': (f'{c} {cs} {t} {ts}\n{c}\n', 0, self.NOT_FOUR),
+            'a leading space': (f' {c} {cs} {t} {ts}\n', 0, self.NOT_FOUR),
+            'two spaces between values': (f'{c}  {cs} {t} {ts}\n', 0, self.NOT_FOUR),
+            'a tab between values': (f'{c}\t{cs} {t} {ts}\n', 0, self.NOT_FOUR),
+            'the values in another order': (f'{cs} {c} {t} {ts}\n', 0, self.BAD_COSIGN_PIN),
+            'None for the cosign pin': (f'None {cs} {t} {ts}\n', 0, self.BAD_COSIGN_PIN),
+            'the cosign pin without its v': (f'{c.removeprefix("v")} {cs} {t} {ts}\n', 0, self.BAD_COSIGN_PIN),
+            'the cosign pin with two parts': (f'v1.2 {cs} {t} {ts}\n', 0, self.BAD_COSIGN_PIN),
+            'the cosign pin with a suffix': (f'{c}-rc.1 {cs} {t} {ts}\n', 0, self.BAD_COSIGN_PIN),
+            'the Trivy pin with a v': (f'{c} {cs} v{t} {ts}\n', 0, self.BAD_TRIVY_PIN),
+            'the Trivy pin with four parts': (f'{c} {cs} {t}.1 {ts}\n', 0, self.BAD_TRIVY_PIN),
+            'the cosign SHA-256 one digit short': (f'{c} {cs[:-1]} {t} {ts}\n', 0, self.BAD_COSIGN_SHA256),
+            'the cosign SHA-256 one digit long': (f'{c} {cs}0 {t} {ts}\n', 0, self.BAD_COSIGN_SHA256),
+            'the cosign SHA-256 in upper case': (f'{c} {cs.upper()} {t} {ts}\n', 0, self.BAD_COSIGN_SHA256),
+            'the cosign SHA-256 as a digest': (f'{c} sha256:{cs} {t} {ts}\n', 0, self.BAD_COSIGN_SHA256),
+            'the Trivy SHA-256 one digit short': (f'{c} {cs} {t} {ts[:-1]}\n', 0, self.BAD_TRIVY_SHA256),
+            'the Trivy SHA-256 one digit long': (f'{c} {cs} {t} {ts}0\n', 0, self.BAD_TRIVY_SHA256),
+            'the Trivy SHA-256 with a non-hex digit': (f'{c} {cs} {t} g{ts[1:]}\n', 0, self.BAD_TRIVY_SHA256),
+            'the Trivy SHA-256 in upper case': (f'{c} {cs} {t} {ts.upper()}\n', 0, self.BAD_TRIVY_SHA256),
+        }
+        for label, (reading, code, message) in cases.items():
+            with self.subTest(label):
+                done, recorded = self._run_install(reading, code)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertEqual(done.stdout.splitlines()[-1:], [f'::error::{message}'])
+                self.assertEqual((recorded['actions'], recorded['work']), (None, False))
+
+    def test_x4_the_sha256_and_version_checks_stay_around_each_install(self):
+        for check, install, version in (
+                ('echo "${COSIGN_SHA256}  ${work}/cosign" | sha256sum -c - || fail',
+                 'sudo install -m 0755 "$work/cosign" /opt/factory-v2/bin/cosign',
+                 '[ "$cosign_got" = "$COSIGN_PIN" ] || fail'),
+                ('echo "${TRIVY_SHA256}  ${work}/${trivy_tgz}" | sha256sum -c - || fail',
+                 'sudo install -m 0755 "$work/trivy" /opt/factory-v2/bin/trivy',
+                 '[ "$trivy_got" = "$TRIVY_PIN" ] || fail')):
+            with self.subTest(install=install):
+                for text in (check, install, version):
+                    self.assertEqual(self.INSTALL.count(text), 1, text)
+                order = [self.INSTALL.index(text) for text in (check, install, version)]
+                self.assertEqual(order, sorted(order))
 
 
 class AwsSdkDependencyTests(unittest.TestCase):

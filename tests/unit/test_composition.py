@@ -1135,10 +1135,39 @@ print(json.dumps(results))
 
 
 class OptionBWiringTests(unittest.TestCase):
-    """_option_b_confinement_and_layout and _platform_view: on only with the pre-fetched layouts."""
+    """_option_b_confinement_and_layout and _platform_view: on only with the pre-fetched layouts and a
+    proven confinement (X-3); each call's views in an area of its own, removed when the call ends (X-15).
+
+    No test runs the real preflight (``sudo unshare``): each one gets a confinement whose proof is
+    given, proven unless the test says otherwise. The X-15 tests run the port of ``_default_verifier``
+    over a real ``ToolsArtifactVerifier`` with the doubles of ``verifier_doubles`` (or, where a test
+    needs an exception the verifier would convert, a scripted verifier), with the composition's own
+    resolvers writing real views in real temporary directories. Nothing here depends on macOS: the
+    failed removal is either injected or a symbolic link in place of the area, which ``rmtree``
+    refuses on Linux and macOS, for root too.
+    """
 
     _INDEX_MT = 'application/vnd.oci.image.index.v1+json'
     _MANIFEST_MT = 'application/vnd.oci.image.manifest.v1+json'
+    _FIXED = 'the verifier could not remove the views of the call'
+
+    def setUp(self):
+        from distroless_factory.drivers.verifier_tools import NoNetworkNamespaceConfinement
+        self.proof = NoNetworkNamespaceConfinement(('/usr/bin/env', '--'), verified=True)
+        self.preflight = self.enterContext(mock.patch.object(
+            NoNetworkNamespaceConfinement, 'preflight', side_effect=lambda *args, **kwargs: self.proof))
+        self.views = []          # the holder handed to _option_b_confinement_and_layout by these tests
+        self.areas = set()       # every area a test saw, removed at the end whatever the test did
+        self.addCleanup(self._remove_areas, shutil.rmtree)
+
+    def _remove_areas(self, rmtree):
+        for area in sorted(self.areas | set(self.views)):
+            if os.path.islink(area):
+                os.remove(area)
+            elif os.path.isdir(area):
+                rmtree(area)
+            if os.path.isdir(area + '-moved'):
+                rmtree(area + '-moved')
 
     def _prefetched_layout(self, root, artifact, digest_hex, arches=('amd64', 'arm64')):
         """A synthetic multi-arch layout in the shape prefetch_candidate.py writes.
@@ -1166,89 +1195,137 @@ class OptionBWiringTests(unittest.TestCase):
                            'annotations': {'kind': 'dev.cosignproject.cosign/image'}}]}))
         return layout, manifest_digests
 
+    # --- the wiring, X-3 ------------------------------------------------------------------------
+
+    def _wired(self, root):
+        self.enterContext(mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', root))
+        return composition._option_b_confinement_and_layout(self.views)
+
     def test_without_the_layout_directory_nothing_is_wired(self):
         # Every alternative other than option B: remote scan, remote cosign verify, fail-closed.
-        with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', '/nonexistent/factory-v2/layouts'):
-            confinement, scan, trust, root = composition._option_b_confinement_and_layout()
-        self.assertEqual((confinement, scan, trust, root), (None, None, None, None))
+        self.assertEqual(self._wired('/nonexistent/factory-v2/layouts'), (None, None, None, None))
+        self.preflight.assert_not_called()
+        self.assertEqual(self.views, [])
+
+    def test_x3_an_unproven_confinement_wires_nothing(self):
+        # X-3 (CL-14 §9bis.2, rule 1): the preflight ran and did not prove the namespace, so neither
+        # the confinement nor a layout nor the trusted root is handed on: the verifier stays fail-closed.
+        from distroless_factory.drivers.verifier_tools import NoNetworkNamespaceConfinement
+        self.proof = NoNetworkNamespaceConfinement(('/usr/bin/env', '--'), verified=False)
+        with tempfile.TemporaryDirectory() as root:
+            self._prefetched_layout(root, 'image-base-go1-26', 'a' * 64)
+            self.assertEqual(self._wired(root), (None, None, None, None))
+            self.preflight.assert_called_once_with()
+            self.assertEqual(sorted(os.listdir(root)), ['image-base-go1-26'])
+        self.assertEqual(self.views, [])
+
+    def test_x3_only_exactly_true_is_a_proof(self):
+        # Exemplo não é limite: a truthy answer that is not True proves nothing.
+        class Answering:
+            def __init__(self, answer):
+                self.answer = answer
+
+            def wrap(self, argv, environment=None):
+                return tuple(argv)
+
+            def proven(self):
+                return self.answer
+
+        with tempfile.TemporaryDirectory() as root:
+            self._prefetched_layout(root, 'image-base-go1-26', 'a' * 64)
+            for answer in (1, 'True', [True], object(), None, False):
+                with self.subTest(answer=answer):
+                    self.proof = Answering(answer)
+                    self.assertEqual(self._wired(root), (None, None, None, None))
+            self.proof = Answering(True)
+            self.assertIs(self._wired(root)[0], self.proof)
+
+    def test_x3_the_default_verifier_without_the_proof_declares_nothing(self):
+        # Through _default_verifier: no confinement reaches the tools transport, which then declares
+        # no proof (E5 and E1 absent), and no resolver or trusted root reaches the verifier.
+        from distroless_factory.drivers.verifier_tools import NoNetworkNamespaceConfinement
+        self.proof = NoNetworkNamespaceConfinement(('/usr/bin/env', '--'), verified=False)
+        given = {}
+        with tempfile.TemporaryDirectory() as root:
+            self._prefetched_layout(root, 'image-base-go1-26', 'a' * 64)
+            self._port(root, lambda **kwargs: given.update(kwargs) or self._Inert())
+        self.assertEqual((given['local_layout'], given['trust_local_layout'], given['trusted_root']),
+                         (None, None, None))
+        self.assertEqual(given['tools'].declared_proofs, frozenset())
 
     def test_the_scan_resolver_returns_a_colon_free_single_platform_view(self):
         hexd = 'a' * 64
         with tempfile.TemporaryDirectory() as root:
             self._prefetched_layout(root, 'image-base-go1-26', hexd)
-            with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', root):
-                confinement, scan, trust, trusted_root = composition._option_b_confinement_and_layout()
-                self.assertIsNotNone(confinement)
-                self.assertTrue(hasattr(confinement, 'wrap') and hasattr(confinement, 'proven'))
-                self.assertEqual(trusted_root, composition.VERIFIER_TRUSTED_ROOT)
-                view = scan(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/amd64')
-                self.assertIsNotNone(view)
-                self.assertNotIn(':', view)   # Trivy cuts an --input path at the first ':'
-                index = json.loads((Path(view) / 'index.json').read_text())
-                self.assertEqual(len(index['manifests']), 1)
-                self.assertEqual(index['manifests'][0]['platform']['architecture'], 'amd64')
-                self.assertTrue((Path(view) / 'oci-layout').exists())
-                self.assertTrue(os.path.islink(str(Path(view) / 'blobs')))
+            confinement, scan, trust, trusted_root = self._wired(root)
+            self.assertIs(confinement, self.proof)
+            self.assertIs(confinement.proven(), True)
+            self.assertEqual(trusted_root, composition.VERIFIER_TRUSTED_ROOT)
+            view = scan(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/amd64')
+            self.assertIsNotNone(view)
+            self.assertNotIn(':', view)   # Trivy cuts an --input path at the first ':'
+            index = json.loads((Path(view) / 'index.json').read_text())
+            self.assertEqual(len(index['manifests']), 1)
+            self.assertEqual(index['manifests'][0]['platform']['architecture'], 'amd64')
+            self.assertTrue((Path(view) / 'oci-layout').exists())
+            self.assertTrue(os.path.islink(str(Path(view) / 'blobs')))
 
     def test_each_platform_gets_its_own_scan_view(self):
         hexd = 'b' * 64
         with tempfile.TemporaryDirectory() as root:
             self._prefetched_layout(root, 'image-base-go1-26', hexd)
-            with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', root):
-                _, scan, _, _ = composition._option_b_confinement_and_layout()
-                amd = scan(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/amd64')
-                arm = scan(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/arm64')
-                self.assertNotEqual(amd, arm)
-                self.assertEqual(json.loads((Path(amd) / 'index.json').read_text())
-                                 ['manifests'][0]['platform']['architecture'], 'amd64')
-                self.assertEqual(json.loads((Path(arm) / 'index.json').read_text())
-                                 ['manifests'][0]['platform']['architecture'], 'arm64')
+            _, scan, _, _ = self._wired(root)
+            amd = scan(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/amd64')
+            arm = scan(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/arm64')
+            self.assertNotEqual(amd, arm)
+            self.assertEqual(json.loads((Path(amd) / 'index.json').read_text())
+                             ['manifests'][0]['platform']['architecture'], 'amd64')
+            self.assertEqual(json.loads((Path(arm) / 'index.json').read_text())
+                             ['manifests'][0]['platform']['architecture'], 'arm64')
 
     def test_the_trust_resolver_targets_the_index_and_each_manifest_subject(self):
         hexd = 'a' * 64
         with tempfile.TemporaryDirectory() as root:
             _, manifest_digests = self._prefetched_layout(root, 'image-base-go1-26', hexd)
-            with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', root):
-                _, _, trust, _ = composition._option_b_confinement_and_layout()
-                kind = 'dev.cosignproject.cosign/image'
-                # The index digest resolves to a view whose cosign target IS the index digest.
-                index_view = trust(None, 'image-base-go1-26', f'sha256:{hexd}')
-                self.assertIsNotNone(index_view)
-                self.assertNotIn(':', index_view)
-                entry = json.loads((Path(index_view) / 'index.json').read_text())['manifests'][0]
-                self.assertEqual(entry['digest'], f'sha256:{hexd}')
+            _, _, trust, _ = self._wired(root)
+            kind = 'dev.cosignproject.cosign/image'
+            # The index digest resolves to a view whose cosign target IS the index digest.
+            index_view = trust(None, 'image-base-go1-26', f'sha256:{hexd}')
+            self.assertIsNotNone(index_view)
+            self.assertNotIn(':', index_view)
+            entry = json.loads((Path(index_view) / 'index.json').read_text())['manifests'][0]
+            self.assertEqual(entry['digest'], f'sha256:{hexd}')
+            self.assertEqual(entry['annotations']['kind'], kind)
+            self.assertTrue(os.path.islink(str(Path(index_view) / 'blobs')))
+            # Each per-arch manifest digest resolves to its own view, targeting that manifest.
+            views = set()
+            for arch, manifest_digest in manifest_digests.items():
+                view = trust(None, 'image-base-go1-26', manifest_digest)
+                self.assertIsNotNone(view, arch)
+                views.add(view)
+                entry = json.loads((Path(view) / 'index.json').read_text())['manifests'][0]
+                self.assertEqual(entry['digest'], manifest_digest)
                 self.assertEqual(entry['annotations']['kind'], kind)
-                self.assertTrue(os.path.islink(str(Path(index_view) / 'blobs')))
-                # Each per-arch manifest digest resolves to its own view, targeting that manifest.
-                views = set()
-                for arch, manifest_digest in manifest_digests.items():
-                    view = trust(None, 'image-base-go1-26', manifest_digest)
-                    self.assertIsNotNone(view, arch)
-                    views.add(view)
-                    entry = json.loads((Path(view) / 'index.json').read_text())['manifests'][0]
-                    self.assertEqual(entry['digest'], manifest_digest)
-                    self.assertEqual(entry['annotations']['kind'], kind)
-                self.assertEqual(len(views), len(manifest_digests))   # distinct view per subject
+            self.assertEqual(len(views), len(manifest_digests))   # distinct view per subject
 
     def test_the_trust_resolver_fails_closed_for_an_unknown_subject(self):
         hexd = 'c' * 64
         with tempfile.TemporaryDirectory() as root:
             self._prefetched_layout(root, 'image-base-go1-26', hexd)
-            with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', root):
-                _, _, trust, _ = composition._option_b_confinement_and_layout()
-                self.assertIsNone(trust(None, 'image-base-go1-26', 'sha256:' + 'f' * 64))
-                self.assertIsNone(trust(None, 'image-base-missing', f'sha256:{hexd}'))
+            _, _, trust, _ = self._wired(root)
+            self.assertIsNone(trust(None, 'image-base-go1-26', 'sha256:' + 'f' * 64))
+            self.assertIsNone(trust(None, 'image-base-missing', f'sha256:{hexd}'))
+        self.assertEqual(self.views, [])   # nothing to write, so no area either
 
     def test_a_missing_candidate_or_platform_resolves_to_none(self):
         hexd = 'c' * 64
         with tempfile.TemporaryDirectory() as root:
             self._prefetched_layout(root, 'image-base-go1-26', hexd, arches=('amd64',))
-            with mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', root):
-                _, scan, _, _ = composition._option_b_confinement_and_layout()
-                # Not pre-fetched: None (fail-closed).
-                self.assertIsNone(scan(None, 'image-base-go1-26', 'sha256:' + 'f' * 64, 'linux/amd64'))
-                # Pre-fetched but the platform is absent from the index: None.
-                self.assertIsNone(scan(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/arm64'))
+            _, scan, _, _ = self._wired(root)
+            # Not pre-fetched: None (fail-closed).
+            self.assertIsNone(scan(None, 'image-base-go1-26', 'sha256:' + 'f' * 64, 'linux/amd64'))
+            # Pre-fetched but the platform is absent from the index: None.
+            self.assertIsNone(scan(None, 'image-base-go1-26', f'sha256:{hexd}', 'linux/arm64'))
 
     def test_platform_view_refuses_a_symlinked_metadata_file(self):
         hexd = 'd' * 64
@@ -1271,6 +1348,409 @@ class OptionBWiringTests(unittest.TestCase):
             blob.rename(real)
             blob.symlink_to(real)
             self.assertIsNone(composition._subject_view(str(layout), f'sha256:{hexd}', str(Path(root) / 'v')))
+
+    # --- the port of _default_verifier, X-15 -----------------------------------------------------
+
+    class _Inert:
+        def verify(self, environment, producer, image):
+            raise AssertionError('not called')
+
+        def records(self):
+            return ()
+
+    def _port(self, root, build):
+        """The BackendParts of _default_verifier over ``root``, with ``build`` as build_dev_verifier."""
+        from tests.unit.composition_fakes import DEV_CONFIGURATION
+        self.enterContext(mock.patch.object(composition, 'VERIFIER_LAYOUT_DIRECTORY', root))
+        self.enterContext(mock.patch('distroless_factory.adapters.dev_verifier.build_dev_verifier', build))
+        return composition._default_verifier(FakeAws(), FakeAws().session, DEV_CONFIGURATION)
+
+    def _candidate_layout(self, root):
+        """The pre-fetched layout of the doubles' candidate (go1-26, digest 1), and its blob hashes."""
+        from tests.unit.adapters.verifier_doubles import candidate
+        image = candidate()
+        layout, _ = self._prefetched_layout(root, image.artifact, image.digest.split(':', 1)[1])
+        return image, layout
+
+    @staticmethod
+    def _hashes(layout):
+        return {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in sorted((Path(layout) / 'blobs' / 'sha256').iterdir())}
+
+    @staticmethod
+    def _tree(root):
+        return sorted(str(path.relative_to(root)) for path in Path(root).rglob('*'))
+
+    def _note(self, seen, kind, view):
+        """Record a resolver's answer with what the view held at that moment."""
+        if view is not None:
+            area = str(Path(view).parents[2 if kind == 'scan' else 1])
+            self.areas.add(area)
+            held = sorted(os.listdir(view))
+            linked = os.path.islink(os.path.join(view, 'blobs'))
+            seen.append((kind, view, area, held, linked, oct(os.stat(area).st_mode & 0o777)))
+        else:
+            seen.append((kind, None, None, None, None, None))
+        return view
+
+    def _real(self, seen, tools=None):
+        """build_dev_verifier as the real ToolsArtifactVerifier over the doubles, with the
+        composition's own SCAN resolver and a TRUST double that asks the composition's TRUST
+        resolver for the subject's view and, like CosignTrustCheck (X-5), does not conclude
+        without one; every answer is recorded in ``seen``."""
+        from distroless_factory.adapters.verifier import Conclusion
+        from distroless_factory.lifecycle.ports import Indeterminate
+        from tests.unit.adapters.verifier_doubles import verifier
+
+        def build(**given):
+            note = self._note
+
+            class ViewTrust:
+                def check(self, environment, producer, image, reference):
+                    view = note(seen, 'trust', given['trust_local_layout'](environment, image.artifact,
+                                                                           image.digest))
+                    if view is None:
+                        raise Indeterminate('TrustCheck: the local-layout resolver gave no view')
+                    return Conclusion(True)
+
+            def scan(*arguments):
+                return note(seen, 'scan', given['local_layout'](*arguments))
+            return verifier(tools=tools, local_layout=scan, trust=ViewTrust())[0]
+        return build
+
+    def _scripted(self, seen, outcome, during=None):
+        """build_dev_verifier as a verifier that asks both resolvers, runs ``during``, then ends
+        with ``outcome``: an exception to raise, or the results to return."""
+        def build(**given):
+            note = self._note
+
+            class Scripted:
+                def verify(self, environment, producer, image):
+                    note(seen, 'scan', given['local_layout'](environment, image.artifact, image.digest,
+                                                             'linux/amd64'))
+                    note(seen, 'trust', given['trust_local_layout'](environment, image.artifact, image.digest))
+                    if during is not None:
+                        during(seen)
+                    if isinstance(outcome, BaseException):
+                        raise outcome
+                    return outcome
+
+                def records(self):
+                    return ()
+            return Scripted()
+        return build
+
+    def test_x15_t1_the_views_live_in_an_area_of_the_call_outside_the_layouts(self):
+        from tests.unit.adapters.verifier_doubles import PRODUCER
+        seen = []
+        with tempfile.TemporaryDirectory() as root:
+            image, _ = self._candidate_layout(root)
+            before = self._tree(root)
+            parts = self._port(root, self._real(seen))
+            parts.port.verify(Environment.DEV, PRODUCER, image)
+            self.assertEqual(self._tree(root), before)            # nothing created under the layouts
+        layouts = os.path.realpath(root)
+        self.assertEqual(sorted(kind for kind, *_ in seen), ['scan', 'scan', 'trust'])
+        self.assertEqual(len({area for _, _, area, *_ in seen}), 1)   # one area for the call
+        for kind, view, area, *_ in seen:
+            with self.subTest(kind=kind, view=view):
+                self.assertTrue(os.path.basename(area).startswith('factory-verifier-views-'))
+                self.assertTrue(os.path.isabs(area))
+                self.assertNotEqual(os.path.commonpath((os.path.realpath(area), layouts)), layouts)
+                self.assertTrue(view.startswith(os.path.join(area, kind) + os.sep))
+                self.assertNotIn('.views', view)
+        self.assertEqual({mode for *_, mode in seen}, {'0o700'})
+
+    def test_x15_t2_after_a_call_that_returns_the_area_is_gone_and_the_blobs_intact(self):
+        from distroless_factory.lifecycle.model import GateStatus
+        from tests.unit.adapters.verifier_doubles import PRODUCER
+        seen = []
+        with tempfile.TemporaryDirectory() as root:
+            image, layout = self._candidate_layout(root)
+            blobs = self._hashes(layout)
+            parts = self._port(root, self._real(seen))
+            results = parts.port.verify(Environment.DEV, PRODUCER, image)
+            self.assertEqual({item.status for item in results}, {GateStatus.PASSED})
+            self.assertFalse(os.path.lexists(seen[0][2]))
+            self.assertEqual(self._hashes(layout), blobs)
+            # records and every other attribute are the verifier's own; the channel reads them.
+            self.assertEqual(len(parts.port.records()), 1)
+            self.assertEqual(len(parts.verification_evidence()), 1)
+
+    def test_x15_t3_after_an_indeterminate_call_the_area_is_gone_and_the_blobs_intact(self):
+        from distroless_factory.adapters.verifier import ToolUnavailable
+        from distroless_factory.adapters.verifier_report import Cause
+        from distroless_factory.lifecycle.ports import Indeterminate
+        from tests.unit.adapters.verifier_doubles import PRODUCER, ScriptedTools
+        seen = []
+        tools = ScriptedTools({('trivy', 'image', 'linux/arm64'): ToolUnavailable('trivy')})
+        with tempfile.TemporaryDirectory() as root:
+            image, layout = self._candidate_layout(root)
+            blobs = self._hashes(layout)
+            parts = self._port(root, self._real(seen, tools))
+            with self.assertRaises(Indeterminate):
+                parts.port.verify(Environment.DEV, PRODUCER, image)
+            self.assertEqual(sorted(kind for kind, view, *_ in seen if view is not None), ['scan', 'scan', 'trust'])
+            self.assertFalse(os.path.lexists(seen[0][2]))
+            self.assertEqual(self._hashes(layout), blobs)
+            self.assertIs(parts.verification_evidence()[0].cause, Cause.TOOL_ABSENT)
+
+    def test_x15_t4_after_any_exception_or_ctrl_c_the_area_is_gone_and_the_exception_the_same(self):
+        from tests.unit.adapters.verifier_doubles import PRODUCER
+        for raised in (RuntimeError('a defect of the verifier'), KeyboardInterrupt(), SystemExit(9)):
+            with self.subTest(raised=type(raised).__name__), tempfile.TemporaryDirectory() as root:
+                seen = []
+                image, layout = self._candidate_layout(root)
+                blobs = self._hashes(layout)
+                parts = self._port(root, self._scripted(seen, raised))
+                with self.assertRaises(BaseException) as caught:
+                    parts.port.verify(Environment.DEV, PRODUCER, image)
+                self.assertIs(caught.exception, raised)
+                self.assertEqual(len({area for _, _, area, *_ in seen}), 1)
+                self.assertFalse(os.path.lexists(seen[0][2]))
+                self.assertEqual(self._hashes(layout), blobs)
+
+    def test_x15_t5_a_view_holds_only_its_index_the_layout_marker_and_the_blobs_link(self):
+        from tests.unit.adapters.verifier_doubles import PRODUCER
+        seen = []
+        with tempfile.TemporaryDirectory() as root:
+            image, layout = self._candidate_layout(root)
+            parts = self._port(root, self._real(seen))
+            parts.port.verify(Environment.DEV, PRODUCER, image)
+            for kind, view, area, held, linked, _ in seen:
+                with self.subTest(kind=kind, view=view):
+                    self.assertEqual(held, ['blobs', 'index.json', 'oci-layout'])
+                    self.assertTrue(linked)
+        # The link points at the pre-fetched blobs; the view copies no byte of them.
+
+    def _failed_removal(self):
+        """shutil.rmtree failing for a views area only, with the OSError the real one gives (path
+        included) and, like the real one, silent under ``ignore_errors``; any other directory, such
+        as a test's own, is removed as usual."""
+        real = shutil.rmtree
+
+        def failing(path, ignore_errors=False, *args, **kwargs):
+            if os.path.basename(os.fspath(path)).startswith('factory-verifier-views-'):
+                if ignore_errors:
+                    return None
+                raise PermissionError(13, 'Permission denied', os.path.join(path, 'scan'))
+            return real(path, ignore_errors, *args, **kwargs)
+        self.enterContext(mock.patch.object(shutil, 'rmtree', failing))
+
+    def _assert_fixed(self, error, area):
+        """The fixed text, from None, and no path in the message, the chain or the printed traceback."""
+        import traceback
+        self.assertIs(type(error), RuntimeError)
+        self.assertEqual(str(error), self._FIXED)
+        self.assertIsNone(error.__cause__)
+        self.assertTrue(error.__suppress_context__)
+        printed = ''.join(traceback.format_exception(error))
+        self.assertNotIn(area, printed)
+        self.assertNotIn(os.path.basename(area), printed)
+        self.assertNotIn('PermissionError', printed)
+        chained, current = [], error
+        while current is not None and len(chained) < 10:
+            chained.append(current)
+            current = current.__cause__ or current.__context__
+        for item in chained:
+            self.assertNotIn(os.path.basename(area), repr(item.args))
+            self.assertNotIsInstance(item, OSError)
+
+    def test_x15_t6_a_failed_removal_is_a_fixed_text_and_the_call_ends_defect(self):
+        # D-X15-1 (a): through the CL-09 decorator, with and without the evidence channel.
+        from distroless_factory.adapters.verifier_report import Channel, VerifierCallLog
+        from tests.unit.adapters.verifier_doubles import PRODUCER
+        for channel in (False, True):
+            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as root:
+                seen = []
+                image, _ = self._candidate_layout(root)
+                parts = self._port(root, self._real(seen))
+                self._failed_removal()
+                log = VerifierCallLog(parts.port, environment=Environment.DEV, op_id=OP,
+                                      evidence=parts.verification_evidence if channel else None)
+                log.deliver_plan(mock.Mock(op_id=OP, release=mock.Mock(images=(image,))))
+                with self.assertRaises(RuntimeError) as caught:
+                    log.verify(Environment.DEV, PRODUCER, image)
+                self._assert_fixed(caught.exception, seen[0][2])
+                report = log.report()
+                self.assertEqual([call['result'] for call in report['calls']], ['DEFECT'])
+                self.assertEqual(log.channel, Channel.PROVIDED if channel else Channel.NOT_PROVIDED)
+
+    def test_x15_t6_a_failed_removal_after_an_indeterminate_call_is_refused_by_c6(self):
+        # The record has the cause of the Indeterminate, the call ends DEFECT: C-6 (c) refuses it and
+        # the channel stays REFUSED; the refusal's traceback carries no path either.
+        import traceback
+        from distroless_factory.adapters.verifier import ToolUnavailable
+        from distroless_factory.adapters.verifier_report import Channel, VerifierCallLog, VerifierEvidenceError
+        from tests.unit.adapters.verifier_doubles import PRODUCER, ScriptedTools
+        seen = []
+        tools = ScriptedTools({('trivy', 'image', 'linux/arm64'): ToolUnavailable('trivy')})
+        with tempfile.TemporaryDirectory() as root:
+            image, _ = self._candidate_layout(root)
+            parts = self._port(root, self._real(seen, tools))
+            self._failed_removal()
+            log = VerifierCallLog(parts.port, environment=Environment.DEV, op_id=OP,
+                                  evidence=parts.verification_evidence)
+            log.deliver_plan(mock.Mock(op_id=OP, release=mock.Mock(images=(image,))))
+            with self.assertRaises(VerifierEvidenceError) as caught:
+                log.verify(Environment.DEV, PRODUCER, image)
+            self.assertEqual(str(caught.exception), 'C-6')
+            self._assert_fixed(caught.exception.__cause__, seen[0][2])
+            self.assertNotIn(seen[0][2], ''.join(traceback.format_exception(caught.exception)))
+            self.assertEqual(log.channel, Channel.REFUSED)
+            self.assertEqual([call['result'] for call in log.report()['calls']], ['DEFECT'])
+
+    def test_x15_t6_a_real_failed_removal_a_link_in_place_of_the_area(self):
+        # Not injected: the area is swapped for a symbolic link during the call, which rmtree refuses
+        # (on Linux and macOS, for root too). The call ends with the fixed text; the link is left.
+        from tests.unit.adapters.verifier_doubles import PRODUCER
+
+        def swap(seen):
+            area = seen[0][2]
+            os.rename(area, area + '-moved')
+            os.symlink(area + '-moved', area)
+
+        seen = []
+        with tempfile.TemporaryDirectory() as root:
+            image, _ = self._candidate_layout(root)
+            parts = self._port(root, self._scripted(seen, (), during=swap))
+            with self.assertRaises(RuntimeError) as caught:
+                parts.port.verify(Environment.DEV, PRODUCER, image)
+            self._assert_fixed(caught.exception, seen[0][2])
+            self.assertTrue(os.path.islink(seen[0][2]))
+            self.assertTrue(os.path.isdir(seen[0][2] + '-moved'))   # the link was not followed
+
+    def test_x15_t6_a_failed_removal_under_ctrl_c_lets_the_interrupt_cross_unchanged(self):
+        # CL-09 §8.1: a BaseException that is not an Exception crosses unchanged; the area stays.
+        from tests.unit.adapters.verifier_doubles import PRODUCER
+        for raised in (KeyboardInterrupt(), SystemExit(9)):
+            with self.subTest(raised=type(raised).__name__), tempfile.TemporaryDirectory() as root:
+                seen = []
+                image, _ = self._candidate_layout(root)
+                parts = self._port(root, self._scripted(seen, raised))
+                self._failed_removal()
+                with self.assertRaises(BaseException) as caught:
+                    parts.port.verify(Environment.DEV, PRODUCER, image)
+                self.assertIs(caught.exception, raised)
+                self.assertTrue(os.path.isdir(seen[0][2]))
+
+    def test_x15_t7_an_area_that_cannot_be_created_is_an_indeterminate_infrastructure(self):
+        from distroless_factory.adapters.verifier_report import Cause
+        from distroless_factory.lifecycle.ports import Indeterminate
+        from tests.unit.adapters.verifier_doubles import PRODUCER
+        for error in (OSError(28, 'No space left on device'), PermissionError(13, 'Permission denied'),
+                      FileNotFoundError(2, 'No usable temporary directory found')):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as root:
+                seen = []
+                image, _ = self._candidate_layout(root)
+                before = self._tree(root)
+                parts = self._port(root, self._real(seen))
+                with mock.patch.object(tempfile, 'mkdtemp', side_effect=error):
+                    with self.assertRaises(Indeterminate):
+                        parts.port.verify(Environment.DEV, PRODUCER, image)
+                    # The resolver itself answers None: the error does not leave it (the verifier
+                    # would turn one into Indeterminate too, which is not the resolver's contract).
+                    _, scan, trust, _ = composition._option_b_confinement_and_layout(self.views)
+                    self.assertIsNone(scan(None, image.artifact, image.digest, 'linux/amd64'))
+                    self.assertIsNone(trust(None, image.artifact, image.digest))
+                    self.assertEqual(self.views, [])
+                self.assertEqual({view for _, view, *_ in seen}, {None})
+                self.assertIs(parts.verification_evidence()[-1].cause, Cause.INFRASTRUCTURE)
+                self.assertEqual(self._tree(root), before)
+
+    def test_x15_t8_an_area_inside_the_layouts_is_refused(self):
+        # A temporary directory pointed inside the layouts, directly or through a link, or a layouts
+        # directory reached through a link: the resolvers answer None, the call is Indeterminate,
+        # and the area created there is gone when the call ends.
+        from distroless_factory.adapters.verifier_report import Cause
+        from distroless_factory.lifecycle.ports import Indeterminate
+        from tests.unit.adapters.verifier_doubles import PRODUCER
+        for shape in ('inside', 'link to inside', 'layouts through a link'):
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as root, \
+                    tempfile.TemporaryDirectory() as outside:
+                seen = []
+                image, _ = self._candidate_layout(root)
+                inside = os.path.join(root, 'tmp')
+                os.mkdir(inside)
+                layouts, tmp = root, inside
+                if shape == 'link to inside':
+                    tmp = os.path.join(outside, 'tmp-link')
+                    os.symlink(inside, tmp)
+                elif shape == 'layouts through a link':
+                    layouts = os.path.join(outside, 'layouts-link')
+                    os.symlink(root, layouts)
+                    tmp = os.path.realpath(inside)
+                before = self._tree(root)
+                parts = self._port(layouts, self._real(seen))
+                with mock.patch.object(tempfile, 'tempdir', tmp):
+                    with self.assertRaises(Indeterminate):
+                        parts.port.verify(Environment.DEV, PRODUCER, image)
+                    self.assertEqual(self._tree(root), before)     # the port removed the area it refused
+                    _, scan, trust, _ = composition._option_b_confinement_and_layout(self.views)
+                    self.assertIsNone(trust(None, image.artifact, image.digest))
+                    self.assertIsNone(scan(None, image.artifact, image.digest, 'linux/amd64'))
+                self.assertEqual({view for _, view, *_ in seen}, {None})
+                self.assertIs(parts.verification_evidence()[-1].cause, Cause.INFRASTRUCTURE)
+                # Called directly, outside a port, the refused area stays with this holder's owner.
+                self.assertEqual(os.listdir(inside), [os.path.basename(area) for area in self.views])
+                shutil.rmtree(self.views.pop())
+
+    def test_x15_t9_each_call_has_its_own_area_removed_before_the_next(self):
+        from distroless_factory.lifecycle.model import GateStatus
+        from tests.unit.adapters.verifier_doubles import PRODUCER
+        seen = []
+        with tempfile.TemporaryDirectory() as root:
+            image, layout = self._candidate_layout(root)
+            blobs = self._hashes(layout)
+            parts = self._port(root, self._real(seen))
+            first = parts.port.verify(Environment.DEV, PRODUCER, image)
+            first_area = seen[-1][2]
+            self.assertFalse(os.path.lexists(first_area))
+            second = parts.port.verify(Environment.DEV, PRODUCER, image)
+            second_area = seen[-1][2]
+            self.assertEqual(self._hashes(layout), blobs)
+        self.assertEqual({item.status for item in first + second}, {GateStatus.PASSED})
+        self.assertNotEqual(first_area, second_area)
+        self.assertEqual(len({area for _, _, area, *_ in seen}), 2)
+        self.assertFalse(os.path.lexists(second_area))
+
+
+class VerifierPinsTests(unittest.TestCase):
+    """X-4 (CL-14 §4.2, item 4): the default verifier takes its pins from drivers/verifier_tools.py.
+
+    Its two SHA-256 names have no reader in the composition (ToolPins takes no hash); the promote-dev
+    workflow checks the assets, and reading them there is slice 6 of #36 (#88).
+    """
+
+    def _pins(self):
+        from tests.unit.composition_fakes import DEV_CONFIGURATION
+        given = {}
+
+        def build(**kwargs):
+            given.update(kwargs)
+            return object()
+        with mock.patch.object(composition, '_option_b_confinement_and_layout', return_value=(None,) * 4), \
+                mock.patch('distroless_factory.adapters.dev_verifier.build_dev_verifier', build):
+            composition._default_verifier(FakeAws(), FakeAws().session, DEV_CONFIGURATION)
+        return given['pins']
+
+    def test_the_pins_are_the_single_source(self):
+        from distroless_factory.adapters.verifier import ToolPins
+        from distroless_factory.drivers import verifier_tools
+        self.assertEqual(self._pins(), ToolPins(cosign=verifier_tools.COSIGN_PIN, trivy=verifier_tools.TRIVY_PIN))
+
+    def test_a_changed_source_changes_the_pins(self):
+        # A copy kept in the composition, even one equal to the source today, would not follow.
+        from distroless_factory.adapters.verifier import ToolPins
+        from distroless_factory.drivers import verifier_tools
+        with mock.patch.object(verifier_tools, 'COSIGN_PIN', 'v9.8.7'), \
+                mock.patch.object(verifier_tools, 'TRIVY_PIN', '9.8.7'):
+            self.assertEqual(self._pins(), ToolPins(cosign='v9.8.7', trivy='9.8.7'))
+
+    def test_the_composition_keeps_no_pin_of_its_own(self):
+        for name in ('VERIFIER_COSIGN_PIN', 'VERIFIER_TRIVY_PIN'):
+            with self.subTest(name=name):
+                self.assertFalse(hasattr(composition, name))
 
 
 if __name__ == '__main__':

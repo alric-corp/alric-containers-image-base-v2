@@ -55,12 +55,14 @@ class CleanInventoryTests(unittest.TestCase):
         self.assertEqual(verdict('inventory', outcome.lines, checks), 'GO', {i: (l.result, l.detail) for i, l in lines.items()})
         self.assertTrue(all(r['result'] == PASS for r in lines['I-04-operator'].requirement_rows))
 
-    def test_the_inline_the_b1_applied_misses_every_test_class_under_the_synthetic_table(self):
+    def test_the_inline_the_b1_applied_misses_what_came_after_it_under_the_synthetic_table(self):
+        # The B1 of 2026-11-04 had no test class, no releases/ nor approvals/, no layers and no X-1.
         lines = run_phase(self, 'inventory', World(), synthetic=True,
                           principals=(f'arn:aws:iam::{ACCOUNT}:user/kiro-base',))[1]
         failed = {r['row'] for r in lines['I-04-operator'].requirement_rows if r['result'] == FAIL}
         self.assertEqual(failed, {'RG-3-resources', 'TS-1-versioned', 'TS-1-unversioned', 'TS-2-versioned',
-                                  'TS-2-unversioned', 'TE-1', 'TE-2', 'TE-3', 'PT-1', 'PT-2', 'PT-3', 'PT-4', 'PR-9'})
+                                  'TS-2-unversioned', 'TE-1', 'TE-2', 'TE-3', 'PT-1', 'PT-2', 'PT-3', 'PT-4', 'PR-9',
+                                  'P-3-releases', 'P-3-approvals', 'P-4', 'X-1', 'RG-3-star', 'PR-7-star'})
 
     def test_the_two_rounds_read_the_same_and_the_calls_are_reads(self):
         world = World()
