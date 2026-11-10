@@ -148,7 +148,17 @@ class WorkflowTests(unittest.TestCase):
                     self.assertRegex(line, r'oidc_token\.py|web_identity_token_file = |rm -f -- ', (name, line))
         run = dict(self.steps)["Run the catalog against hosted ECR"]
         self.assertLess(run.index("umask 077"), run.index("oidc_token.py"))
-        self.assertLess(run.index("--profile factory-v2-dev-operator"), run.index('rm -f -- "$base/identity/oidc-token"'))
+        # The same rm is in two lines: the trap set before the token exists, and the explicit removal after the
+        # command. Each is told by its whole line, never by the first occurrence of the text.
+        lines = [line.strip() for line in run.splitlines()]
+        trap = "trap 'rm -f -- \"$base/identity/oidc-token\"' EXIT"
+        removal = 'rm -f -- "$base/identity/oidc-token"'
+        self.assertEqual((lines.count(trap), lines.count(removal)), (1, 1))
+        write = [index for index, line in enumerate(lines) if 'oidc_token.py' in line and token_file in line]
+        command = [index for index, line in enumerate(lines) if "--profile factory-v2-dev-operator" in line]
+        self.assertEqual((len(write), len(command)), (1, 1))
+        self.assertLess(lines.index(trap), write[0])
+        self.assertLess(command[0], lines.index(removal))
         for forbidden in ("set -x", "xtrace", "printenv", "ACTIONS_ID_TOKEN", "ACTIONS_RUNTIME_TOKEN", "cat \"$base/identity"):
             self.assertNotIn(forbidden, self.text)
         upload = dict(self.steps)["Upload the masked report (retention pending RD-09)"]
