@@ -486,9 +486,24 @@ class EcrImageRegistry:
         if not (isinstance(fetch, ManifestFetch) and isinstance(fetch.images, tuple)
                 and isinstance(fetch.failures, tuple)):
             fail(Indeterminate, 'W1', 'the answer is not a ManifestFetch with images and failures lists')
-        if len(fetch.images) + len(fetch.failures) != 1:
-            fail(Indeterminate, 'W2', f'expected exactly one item for one id, got {len(fetch.images)} '
-                                      f'images and {len(fetch.failures)} failures')
+        untyped = object()
+
+        def compared(entry):
+            """What W2 compares: the five fields, when each is text or None. An entry that is not a
+            FetchedManifest is left to W6, which refuses it; a field of another type never matches."""
+            if not isinstance(entry, FetchedManifest):
+                return untyped
+            fields = (entry.registry_id, entry.repository, entry.digest, entry.media_type, entry.manifest)
+            return fields if all(field is None or _is_text(field) for field in fields) else object()
+
+        items = len(fetch.images) + len(fetch.failures)
+        if items > 1 and not fetch.failures:
+            first = compared(fetch.images[0])
+            if all(compared(entry) == first for entry in fetch.images[1:]):
+                items = 1  # identical entries are one image (observed in the K-07 window, one per tag)
+        if items != 1:
+            fail(Indeterminate, 'W2', f'expected one item for one id, or only equal images and no failure, '
+                                      f'got {len(fetch.images)} images and {len(fetch.failures)} failures')
         destination = call.destination
         if fetch.failures:
             failure = fetch.failures[0]
