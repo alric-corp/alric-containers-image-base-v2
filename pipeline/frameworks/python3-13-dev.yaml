@@ -1,0 +1,13 @@
+# Variante "dev": usada só no estágio de build (multi-stage) da aplicação,
+# para rodar `pip install` das dependências. Nunca deve ser a imagem final
+# publicada em produção — para isso use python3-13.yaml (sem pip/busybox/shell).
+#
+# busybox entra pelo mesmo motivo do nodejs-dev: sem shell, um `RUN pip
+# install ...` normal (shell-form) num Dockerfile falha com "/bin/sh: no
+# such file or directory".
+include: distroless/runtime.yaml
+contents:
+  packages:
+    - python-3.13
+    - py3.13-pip
+    - busybox
