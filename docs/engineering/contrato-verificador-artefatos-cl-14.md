@@ -2,12 +2,12 @@
 
 | Informação | Valor |
 | --- | --- |
-| Estado | **Incremento 1:** aceito pelo owner em `67510989374e7caf75f2a68a739dfddb7d86314a` (#25, 6588771917). **Incremento 2:** PROPOSTA desta republicação, para revisão independente no SHA exato; PASS não é aceite do owner. **Incremento 3:** a DEC-23 foi decidida só para DEV, e o §9, escrito na J2, está **não revisado** (decisão D-4 do owner) |
-| Base | `011df7c0ba902780f02eb7bd29963443c00ccaf0` (develop de 2026-11-08). A versão anterior deste arquivo é o blob `e98b52fe77da76643e0823ee4c64d3f530fbf4f1` |
-| Autoria | **Incremento 1:** GitHub Copilot (decisão D-R1 de 2026-10-31). **§8, §9 e §9bis anteriores:** Kiro, na J2 (`9f26889`, `ec0666a`, `0f52397`, `19dd794` e `ec86798`), sem revisão de incremento. **Esta republicação:** Claude Code, sessão D, pelo pedido 6729796064 do #25 |
+| Estado | **Incremento 1:** aceito pelo owner em `67510989374e7caf75f2a68a739dfddb7d86314a` (#25, 6588771917). **Incremento 2:** em duas partes, cada uma revista no SHA exato. A republicação (`a12e25653c078c47a52965675e12bef5a99bbb30`) foi aceita pelo owner no escopo revisado (#25, 6732200966). A parte que dependia da CL-09 (§4.3 a §4.6), sobre a CL-09 aceita em `879b339fef8d1678dca6b4d82dad65305e45eb19` (#17, 6731578194), é PROPOSTA deste commit; PASS não é aceite do owner. **Incremento 3:** a DEC-23 foi decidida só para DEV, e o §9, escrito na J2, está **não revisado** (decisão D-4 do owner) |
+| Base | `011df7c0ba902780f02eb7bd29963443c00ccaf0` (develop de 2026-11-08), para o código citado. A versão anterior deste arquivo é o blob `e98b52fe77da76643e0823ee4c64d3f530fbf4f1`; a parte da CL-09 aplica-se sobre o blob `0681b126ea9d2b920a3ca41f9cc60a8b72c8c1c6` (`a12e256`) |
+| Autoria | **Incremento 1:** GitHub Copilot (decisão D-R1 de 2026-10-31). **§8, §9 e §9bis anteriores:** Kiro, na J2 (`9f26889`, `ec0666a`, `0f52397`, `19dd794` e `ec86798`), sem revisão de incremento. **Esta republicação:** Claude Code, sessão D, pelo pedido 6729796064 do #25. **Parte da CL-09:** Claude Code, sessão D, pelo pedido 6732221148 do #25 |
 | Revisão | Kiro Worker que não implementou: o Codex está indisponível, e o owner designou o substituto (decisão D-2). O critério 5 do #25 vale por incremento, no SHA exato |
-| Decisões que regem | **#25:** D-R1; P-1 = A (6610353493); P-2 = forma 1 (6613019891); L-20 em leitura estrita (6614952482 e 6620568022); D-1, D-4, D-5, D-8 e D-9 (6729727988). **#10:** DEC-35 e DEC-23 (6703600644); opção B do E5/E1 (6706700756). **Mensagem do owner à sessão D, de 2026-11-08:** D-2 e D-3 |
-| Cobertura | **Critério 2:** conteúdo (incremento 1 e §4). **Critério 1 e restante do critério 4:** este incremento, em DEV. **Critério 3:** incremento 3. A forma do critério 2 no relatório **depende da CL-09 aceita** (§4.3) |
+| Decisões que regem | **#25:** D-R1; P-1 = A (6610353493); P-2 = forma 1 (6613019891); L-20 em leitura estrita (6614952482 e 6620568022); D-1, D-4, D-5, D-8 e D-9 (6729727988); D-3 (6732207165); aceite de `a12e256` (6732200966); decisões da parte da CL-09 (6732206859). **#10:** DEC-35 e DEC-23 (6703600644); opção B do E5/E1 (6706700756). **#17 (CL-09):** aceite em `879b339` (6731578194, sobre o PASS 6731488885); decisões 6729723431; D-P1, D-P2 e D-P3 (6731215783), com a D-P3 também no digest divergente (6732206239). **#64:** escopo da parte 2 da KI-20 (6731217731 e 6732205940). **Mensagem do owner à sessão D, de 2026-11-08:** D-2 |
+| Cobertura | **Critério 2:** conteúdo (incremento 1 e §4) e forma no relatório, a seção `verifier` da CL-09 (§4.3 a §4.6). **Critério 1 e restante do critério 4:** este incremento, em DEV. **Critério 3:** incremento 3 |
 | Referências a código | `arquivo:linha` no commit `011df7c0`, com `src/distroless_factory/` omitido. Os workflows e `pipeline/` aparecem pelo caminho completo. Onde o código diverge deste texto, o §12 diz qual vence e por qual decisão |
 | Fora do Git | Nenhuma decisão do owner foi inventada. Onde a decisão falta, o texto diz **PENDENTE** |
 
@@ -17,12 +17,13 @@
 2. `verify` devolve exatamente um `GateResult` por gate (`TRUST`, `SCAN`) e por imagem. Verificação que não conclui nunca é `PASSED` (§2.3).
 3. Imagem ausente confirmada é `FAILED` com detalhe de ausência, nos dois gates, sem afirmar que houve verificação (§2.4, CL-05 §6 G5).
 4. A quarentena (CL-08 §7) impede a **promoção** do digest, por obra do plano e do lock. Pela P-1 = A, o verificador **não consulta** a quarentena (§3.4).
-5. Toda verificação registra as versões do cosign e do Trivy e a identificação da base de vulnerabilidades: versão **e** `UpdatedAt` (decisão D-5). Sem a versão do Trivy no pino e a base identificada, `SCAN` não é `PASSED`. Sem a versão do cosign no pino, `TRUST` não é `PASSED` (§4). A forma do registro no relatório **depende da CL-09 aceita** (§4.3).
+5. Toda verificação registra as versões do cosign e do Trivy e a identificação da base de vulnerabilidades: versão **e** `UpdatedAt` (decisão D-5). Sem a versão do Trivy no pino e a base identificada, `SCAN` não é `PASSED`. Sem a versão do cosign no pino, `TRUST` não é `PASSED` (§4). O registro vai na seção `verifier` do relatório, na forma da CL-09 §9.8, pelo canal de evidência da CL-09 §9.9, com instantes em microssegundos e causa em todo `Indeterminate` (§4.3 a §4.5).
 6. Nenhum segredo aparece em argumento, log, arquivo, relatório ou exceção. A L-20, na leitura estrita, é regra do `ArtifactVerifier` (decisão D-8), com as seis evidências do §5.3.
 7. `TRUST` só é `PASSED` para a identidade de assinatura aceita: o workflow `sign-dev.yml` na ref `refs/heads/develop`, com o emissor OIDC do GitHub, sem regex nem coringa (§8.2). Exige também as attestations SPDX e provenance no mesmo digest (§8.3).
 8. **Classificação do `TRUST`:** não verificado é `FAILED`; não concluído é `Indeterminate` (§8.4).
 9. **Em DEV, o confinamento é a opção B** (decisão D-1): pré-busca por digest e ferramentas sem rede e sem credencial. Uma execução que receba segredo é recusada. HOM e recovery decidem quando chegarem (§9bis).
 10. Os modos de token não implementados ficam no contrato, marcados como tal (decisão D-9, §8.5).
+11. Nenhuma situação de ferramenta, de registry ou de entrada termina na saída 70 da barreira da CL-09: cada uma produz uma evidência que a barreira aceita. A saída 70 fica para defeito de código (§4.6).
 
 ## 1. Escopo e limites
 
@@ -43,19 +44,18 @@
   - o `UpdatedAt` obrigatório (§4.2);
   - as divergências entre este texto e o código do develop (§12);
   - os fatos de serviço citados e suas fontes (§13).
+- **Incremento 2, parte que dependia da CL-09** (sobre a CL-09 em `879b339`):
+  - a forma do registro de versões no relatório e a regra dos instantes (§4.3);
+  - a causa de cada `Indeterminate` e a ordem entre ausência e versões (§4.4);
+  - o canal de evidência e o `NOT_PROVIDED` (§4.5);
+  - o que a barreira da CL-09 confere deste contrato, a cardinalidade e a ordem (§4.6).
 
 ### 1.2 Fora (não decidido nem antecipado aqui)
 
-- **Dependente da CL-09 aceita** (republicação no #17), sem texto provisório aqui:
-  - a forma do registro de versões no relatório (chave, esquema, vínculo por chamada, onde aparece o `Indeterminate`);
-  - o canal de evidência do backend e o `NOT_PROVIDED`;
-  - a barreira preventiva e a definição de "efeito" durante o `verify`;
-  - a redação final de cardinalidade e ordem.
-
-  As lacunas estão nomeadas no §4.3 e no §9bis.
+- **Depende da emenda da CL-09,** no pedido de acompanhamento dela, junto com o "verificador ausente" (#25, 6732206859), sem texto provisório aqui: a conferência do `UpdatedAt` pela barreira (§4.6).
 - **Classificação** de "sem correção", "anunciada não instalável" e "exceção vigente" e o tratamento do scan conforme a política: incremento 3, governado pela KI-12 (#13) e pela DEC-23. O §9, escrito na J2, fica não revisado até lá (decisão D-4).
 - **Mecanismo de confinamento, identidade aceita e tokens em HOM e recovery:** decidem quando chegarem (decisão D-1). Aqui só ficam os requisitos que qualquer alternativa terá de cumprir (§9bis.4).
-- **O workflow que assina.** O `sign-dev.yml` é descrito como fato (decisão D-3). A L-20 não se aplica a ele (decisão D-8). O que dependeria da CL-15 (#23) está marcado no §8.1.
+- **O workflow que assina.** O `sign-dev.yml` em develop é a fonte factual da identidade e das attestations deste incremento, e a CL-15 continua sendo o contrato do build por unidade (decisão D-3, #25 6732207165). A L-20 não se aplica a ele (decisão D-8). O que dependeria da CL-15 (#23) está marcado no §8.1.
 - Política de exceções e VEX; `--ignore-unfixed`; regras de liberação; adoção da política da V1 como política provisória da V2. Nenhuma foi decidida e nenhuma é pressuposta.
 - Scanner do executor (opção C do scanner); a MAP-01 permanece com o owner.
 - Mudança de código, `ports.py`, `model.py`, workflow ou política: este documento não altera nenhum. Onde o código diverge, a convergência é da parte 2 da KI-20 (#64), conforme o §12.
@@ -69,7 +69,7 @@
 | `Gate`, `GateStatus`, `GateResult` em `lifecycle/model.py` | Gates `TRUST` e `SCAN`; status `PASSED` ou `FAILED`; `detail` é texto obrigatório quando `FAILED`; o resultado liga artefato e digest |
 | CL-05 §5.2 e §6 (G5) | `Indeterminate` ou `AccessDenied` em `verify` deixa todas as unidades NÃO_INICIADA e encerra a tentativa; `FAILED` confirmado dá RECUSADA sem recibo; em HOM recusa tudo |
 | CL-08 §7 e §15 | Quarentena é conjunto global de digests de índice; só o digest do índice conta |
-| CL-09 §1, §4 e §9 | Backend `verifier` hoje ausente (recusa); clientes com uma tentativa, timeouts de 10 s e 30 s; o relatório JSON nunca traz credenciais, tokens, configuração bruta, variáveis de ambiente, metadados de resposta, identificadores de requisição, cabeçalhos nem URLs assinadas |
+| CL-09 §1, §4 e §9 | Backend `verifier` hoje ausente (recusa); clientes com uma tentativa, timeouts de 10 s e 30 s; o relatório JSON nunca traz credenciais, tokens, configuração bruta, variáveis de ambiente, metadados de resposta, identificadores de requisição, cabeçalhos nem URLs assinadas. Em `879b339`: a seção `verifier` (§9.8), o canal de evidência e a barreira (§9.9) e o esquema 2 do relatório (§9.10) |
 | CL-13 §1.3 | Assinatura, attestations, scan, quarentena e imagem ausente em `verify` pertencem à CL-14; as quatro operações do registry não usam o token do registry |
 | LC-18 | Em DEV, scan ou trust atrasado ou falho não pode escrever `stable` |
 
@@ -157,7 +157,7 @@ Cada verificação registra, no relatório do verificador, para cada ferramenta 
 | `vulnerability_db.downloaded_at` | `DownloadedAt`, quando a ferramenta o oferece; nunca inventado |
 | `tools.source` | Como a versão foi obtida: lida da própria ferramenta em execução, nunca de configuração ou de texto fixo |
 
-Os nomes da tabela descrevem o conteúdo. A chave e o esquema no relatório são da CL-09 (§4.3).
+Os nomes da tabela descrevem o conteúdo. Os campos no relatório são os da CL-09 §9.8, pelo mapa do §4.3.
 
 ### 4.2 Condições
 
@@ -180,18 +180,144 @@ Os nomes da tabela descrevem o conteúdo. A chave e o esquema no relatório são
    - Na ausência confirmada e no digest divergente, os dois gates são `FAILED` sem exigir versão (`adapters/verifier.py:734-742`, §2.4).
 6. **O registro das versões não contém segredo, caminho do sistema do operador nem identificador privado** (§5; `adapters/verifier.py:690-692`).
 
-### 4.3 Onde o registro entra no relatório: P-2 = forma 1; forma PENDENTE da CL-09
+### 4.3 Onde o registro entra no relatório: P-2 = forma 1, na seção `verifier` da CL-09
 
-O owner escolheu a **forma 1** em 2026-11-03 (#25, 6613019891): uma seção `verifier` no relatório, pela emenda da CL-09 §9. A forma 2 (texto no `detail` do `GateResult`) não foi escolhida.
+O owner escolheu a **forma 1** em 2026-11-03 (#25, 6613019891): uma seção `verifier` no relatório. A forma 2 (texto no `detail` do `GateResult`) não foi escolhida.
 
-A chave, o esquema, o vínculo de cada registro com uma chamada, uma imagem e um ambiente, o lugar do `Indeterminate`, o canal de evidência e o `NOT_PROVIDED` **dependem da CL-09 aceita**. A republicação da CL-09 está no #17, em revisão em `879b339`. Este contrato não traz texto provisório para eles.
+A chave, o esquema 2, o vínculo de cada registro com uma chamada, uma imagem e um ambiente e o lugar do `Indeterminate` são da CL-09 em `879b339` (§9.8 e §9.10 dela), e este contrato não os repete. Aqui ficam o que cabe ao verificador:
+- como ele preenche cada campo da evidência (este §4.3);
+- a causa de cada `Indeterminate` (§4.4);
+- como a evidência chega à composição (§4.5);
+- o que a barreira da CL-09 confere deste contrato (§4.6).
 
-Lacunas nomeadas até lá:
+| Conteúdo (§4.1) | Campo da evidência (CL-09 §9.8) | Regra | Origem em `011df7c0` |
+| --- | --- | --- | --- |
+| Versão do cosign | `cosign`: `source`, `pinned` e `executed` | `executed` é o `gitVersion` lido. `source` é `RUNNING_TOOL` quando lido e `NOT_DETERMINED` quando não, com `executed` `null`. `pinned` é o pino do verificador, sempre conhecido, também quando a versão não foi lida | `adapters/verifier.py:499-507` e `:867-874` |
+| Versão do Trivy | `trivy`: os mesmos campos | Como no cosign, com a leitura feita antes dos scans. A releitura depois dos scans não entra na evidência (§4.4) | `adapters/verifier.py:876-895` e `:784-790` |
+| Versão da base | `vulnerability_db.version` e `source` | O número `VulnerabilityDB.Version` como texto; `RUNNING_TOOL` quando lido | `adapters/verifier.py:1013-1016` |
+| `UpdatedAt` e `DownloadedAt` | `vulnerability_db.updated_at` e `downloaded_at` | O instante lido, pela regra dos instantes abaixo (decisão D-P1), ou `null` quando não lido. Um metadado lido continua registrado mesmo com a versão não determinada (CL-09 §9.8) | `adapters/verifier.py:1019-1024` |
+| Digest da base | `vulnerability_db.digest` | Sempre `null`. O Trivy v0.72.0 não o imprime em `version` (§13, T1), e o SHA-256 que o workflow registra ao baixar a base não é leitura do verificador (§4.2, item 1) | `.github/workflows/promote-dev.yml:746-748` |
+| Por que a chamada não concluiu | `cause` | §4.4 | — |
+| Ambiente e imagem da chamada | identidade da evidência, conferida e não serializada (CL-09 §9.9, item 3) | O ambiente e a imagem inteira recebidos: artefato, tag de build e digest (§4.5, item 5) | `adapters/verifier.py:542-558` |
 
-1. **O conteúdo existe, mas ninguém o lê.** O adaptador guarda o conteúdo do §4.1 em `records()` (`adapters/verifier.py:690-692`). A composição monta o backend sem expor esse conteúdo (`composition.py:584-591`), e a CLI não o lê. Logo, hoje nenhuma versão chega ao relatório.
-2. **A projeção do `VerifierRecord`** na forma da CL-09 ainda não existe.
-3. **Sem canal, o `promote` real termina sem gates.** Com a CL-09 em `879b339` aceita, um backend real sem canal deixa o `promote` em saída 2 (D2 dela) até a projeção existir.
-4. **A barreira da CL-09 não aplica a D-5.** A C-6 (b) da CL-09 em `879b339` exige versão da base não nula com `SCAN` `PASSED`, mas não `updated_at` não nulo. A regra D-5 vale pelo verificador (§4.2, item 3); a conferência correspondente na barreira depende da CL-09 aceita.
+**Formato dos valores.**
+
+1. **Texto de versão.** A CL-09 aceita `[A-Za-z0-9._+-]{1,64}`. Uma versão impressa fora desse formato não conta como lida: é saída que não se interpreta (§2.3).
+   - Numa ferramenta, a causa é `OUTPUT_UNREADABLE`. Na base, ela fica não identificada.
+   - Hoje o leitor aceita versão de qualquer comprimento (`adapters/verifier.py:105` e `:1005-1016`). Uma versão de mais de 64 caracteres terminaria na saída 70 pela C-5 da CL-09 (§12, X-14).
+2. **Instantes (decisão D-P1).**
+   - Um `UpdatedAt` ou `DownloadedAt` só conta como lido se tiver a forma que o leitor já aceita (`adapters/verifier.py:106`), calendário e fuso válidos e representação em UTC no formato da CL-09 §9.4. O instante zero do Go (`0001-01-01…`) continua não lido (`adapters/verifier.py:1019-1024`).
+   - O valor registrado é esse instante em UTC, `AAAA-MM-DDTHH:MM:SS.ffffffZ`, com a fração **truncada** para seis casas, nunca arredondada, e completada com zeros quando tem menos.
+   - Exemplos:
+     - o `UpdatedAt` da J2, `2026-11-07T12:52:01.765289267Z`, vira `2026-11-07T12:52:01.765289Z` (§13, T5);
+     - o `DownloadedAt` da J2, `2026-11-07T14:30:48.557292Z`, fica igual;
+     - `2026-11-07T09:52:01.5-03:00` vira `2026-11-07T12:52:01.500000Z`.
+   - **Perda declarada:** os nanossegundos não chegam ao relatório, e dois instantes que só diferem abaixo do microssegundo ficam iguais. Nenhuma regra deste contrato compara instantes da base (o frescor é do incremento 3), então a perda não muda resultado.
+   - **Instante inválido não é lido.** Sem `UpdatedAt` lido, a base não está identificada (§4.2, item 3), e a causa é `DB_UNIDENTIFIED`. Sem `DownloadedAt` lido, o campo fica `null`, sem efeito na identificação.
+   - Hoje o leitor guarda o texto do Trivy como veio: de 0 a 9 casas, com fuso e sem conferir o calendário (`adapters/verifier.py:106` e `:1019-1024`). Sem a normalização, toda execução real terminaria na saída 70 pela C-5 da CL-09, como mostra o valor da J2 (§12, X-13).
+
+### 4.4 Causa do `Indeterminate` e ordem entre ausência e versões (decisões D-P2 e D-P3)
+
+A CL-09 exige `cause` não nulo se, e só se, o `result` é `INDETERMINATE` (C-6 (c) dela). O valor vem do conjunto fechado:
+- `INFRASTRUCTURE`;
+- `TOOL_ABSENT`;
+- `TOOL_VERSION_DIFFERS`;
+- `DB_UNIDENTIFIED`;
+- `OUTPUT_UNREADABLE`.
+
+Ela só admite versão lida e diferente do pino com `TOOL_VERSION_DIFFERS` (C-6 (d) dela). Uma causa ausente ou incoerente faz a barreira recusar a chamada, com saída 70 no lugar da saída 3.
+
+1. **O verificador grava a causa no ponto em que decide o `Indeterminate`.** É um valor do conjunto fechado, gravado junto do registro da chamada e nunca inferido do texto do motivo. Uma leitura não determinada guarda a classe da falha. Assim a causa de uma ferramenta não determinada é a dessa falha (§12, X-12).
+2. **A causa acompanha a exceção levantada, não o `ending` do registro.**
+   - Só a chamada que termina em `Indeterminate` tem causa. `AccessDenied`, `RecordConflict`, `RecordIntegrityError`, `ValueError` e `TypeError` não têm.
+   - O `ending` `ERROR` cobre dois casos (`adapters/verifier.py:561-569`, `:587-588` e `:642-649`): a exceção inesperada, que sai como `Indeterminate` e tem causa; e o `TypeError`, que sai como ele mesmo e não tem.
+3. **Situações e causas.** Na coluna "Base", "firme" é a situação escrita no §2.3, no §4.2 ou no §8.4, e "D-P2" é a situação ambígua, que o owner mandou classificar como `INFRASTRUCTURE`.
+
+| Situação | Causa | Base | Ponto em `011df7c0` |
+| --- | --- | --- | --- |
+| Rede, throttling, 5xx ou resposta perdida na leitura do índice | `INFRASTRUCTURE` | Firme (§2.3) | `adapters/verifier.py:732-733` |
+| Ferramenta que não termina no tempo | `INFRASTRUCTURE` | Firme (§2.3) | `adapters/verifier.py:570-572` e `:832-838` |
+| Ferramenta ausente: o transporte a dá como indisponível | `TOOL_ABSENT` | Firme (§2.3) | `adapters/verifier.py:570-572` e `:832-838` |
+| Ferramenta que sai com código diferente de zero sem negação documentada, ou que o transporte não consegue rodar | `INFRASTRUCTURE` | Firme (§2.3; §6, D-6) | `adapters/verifier.py:832-838` e `:853-857` |
+| Saída que não se interpreta. Na versão: ilegível ou fora do formato, ou saída do `trivy version` ilegível. No índice: sem plataforma, de outra forma, de outro ambiente ou de outro artefato. No relatório do Trivy: ilegível, de outro esquema, de outro artefato ou de outra plataforma | `OUTPUT_UNREADABLE` | Firme (§2.3) | `adapters/verifier.py:1005-1010`, `:883-886`, `:744-745`, `:908-918` e `:1027-1070` |
+| Versão lida diferente do pino, inclusive a releitura do Trivy depois dos scans, quando lida e diferente | `TOOL_VERSION_DIFFERS` | Firme (§4.2, item 4) | `adapters/verifier.py:754-755` e `:784-789` |
+| Base sem versão ou sem `UpdatedAt` lidos, inclusive com instante inválido (§4.3) | `DB_UNIDENTIFIED` | Firme (§4.2, item 3) | `adapters/verifier.py:756-757` |
+| Falha do `TRUST` que o §8.4 classifica como `Indeterminate` | A da linha desta tabela para a mesma situação | Firme (§8.4) | Hoje sai `FAILED` (§12, X-1, X-2 e X-5) |
+| Prova de confinamento ou de isolamento não declarada, declarada em outra forma ou não comprovada na conclusão (E5, E1, `isolated_untouched`), inclusive nas leituras de versão | `INFRASTRUCTURE` | D-P2 | `adapters/verifier.py:825-828`, `:832-838`, `:844-852` e `:860-865` |
+| Configuração ausente: sem `TrustCheck`, sem `ScanJudge`, resolvedor de layout sem caminho válido ou entrada do `TRUST` ausente (§8.4) | `INFRASTRUCTURE` | D-P2 | `adapters/verifier.py:760-761`, `:767-768` e `:804-807` |
+| Credenciais do registry ausentes ou malformadas. Inalcançável sob a opção B (`adapters/verifier.py:773-774`) | `INFRASTRUCTURE` | D-P2 | `adapters/verifier.py:810-815` e `:937-956` |
+| Resposta de forma inesperada de código injetado (transporte, check ou juiz), ou falha sem motivo | `INFRASTRUCTURE` | D-P2 | `adapters/verifier.py:841-843` e `:921-928` |
+| Código injetado que não concluiu e cuja exceção o verificador não guarda (§5.2, regra 5): `TrustCheck`, `ScanJudge` ou resolvedor de layout | `INFRASTRUCTURE` | D-P2 | `adapters/verifier.py:621-638`, `:762` e `:791` |
+| Exceção inesperada, convertida em `Indeterminate` | `INFRASTRUCTURE` | D-P2 | `adapters/verifier.py:642-649` |
+| A base mudou durante a chamada, ou a releitura depois dos scans não concluiu | `INFRASTRUCTURE` | D-P2 | `adapters/verifier.py:784-789` |
+| Negação documentada numa leitura de versão, que deixa a versão não determinada | `INFRASTRUCTURE` | D-P2 | `adapters/verifier.py:853-856` e `:867-871` |
+| Versão impressa igual a um segredo da chamada, que fica retida. Inalcançável sob a opção B | `INFRASTRUCTURE` | D-P2 | `adapters/verifier.py:1008-1009` |
+
+4. **Ordem entre ausência e versões (decisão D-P3; #17, 6731215783 e 6732206239).**
+   - O verificador lê o índice **antes** das versões. Três casos terminam a chamada sem nenhuma versão lida: a ausência confirmada (§2.4), o digest divergente (§2.2, regra 2) e a falha da leitura do índice. No registro, as duas ferramentas e a base ficam `NOT_DETERMINED`, com o pino preservado.
+   - **Por quê:** com as versões lidas antes, uma imagem ausente com uma ferramenta fora do pino daria `FAILED` com versão divergente. A C-6 (d) da CL-09 recusa isso, com saída 70. Com o índice antes:
+     - a ausência sai `FAILED` nos dois gates;
+     - a unidade é recusada sem recibo (CL-05 §6);
+     - nenhuma ferramenta roda para uma imagem que não está no registry, como diz o §2.4.
+   - **Divergência X-10:** hoje as versões são lidas antes do índice (`adapters/verifier.py:730-732`). Vence este texto (§12).
+5. **Entre as ferramentas, decide a C-6 (d) da CL-09,** que vale para as duas (decisão do owner, #25 6732206859).
+   - Se o registro traz uma versão lida e diferente do pino, a causa é `TOOL_VERSION_DIFFERS`, mesmo que a outra ferramenta não tenha sido determinada. Exemplo: cosign indisponível e Trivy lido fora do pino dão `TOOL_VERSION_DIFFERS`, não `TOOL_ABSENT`.
+   - Sem versão divergente, a causa é a da primeira ferramenta não determinada, na ordem cosign, Trivy. Depois vem a base não identificada.
+   - **Divergência X-11:** hoje o `_require_tools` confere o cosign inteiro antes do Trivy e levantaria pela ausência do cosign (`adapters/verifier.py:750-757`). Vence este texto (§12).
+6. **O que a regra não cobre.**
+   - A causa só informa. Qualquer `INDETERMINATE` encerra a tentativa com `PORT_ERROR` e saída 3 (CL-09 §9.8).
+   - A barreira confere a presença da causa e a coerência com a versão divergente, mas não se a causa é a certa (§4.6). Uma causa errada mas coerente não é detectada pela composição; a prova é o teste R-3 do §6.
+
+### 4.5 Canal de evidência e `NOT_PROVIDED`
+
+1. **O verificador real entrega o canal.**
+   - O verificador da tabela padrão, montado em `composition.py:560-591`, é o backend real da CL-09 §9.9, item 7.
+   - Ele entrega `verification_evidence`: a projeção, pelo §4.3 e pelo §4.4, dos registros da mesma instância que a composição põe na porta.
+   - **Divergência X-9:** hoje `composition.py:591` devolve o backend sem canal. Com a CL-09 integrada, um `promote` sobre ele termina na saída 2, `CONFIGURATION`, até o canal existir (§12).
+2. **Uma evidência por chamada, antes de devolver ou de levantar.** O verificador já grava um registro por chamada, também na falha, antes de levantar (`adapters/verifier.py:711-724`). A evidência `k` é a projeção do registro `k`.
+   - **Borda:** um `verify` com argumento de tipo errado levanta `TypeError` antes de gravar registro (`adapters/verifier.py:708-710`). A barreira recusa por falta de evidência (C-1 da CL-09).
+   - As duas saídas seriam 70, e o caso de uso nunca chama assim (`lifecycle/usecases.py:530`).
+3. **A projeção é função pura do registro.**
+   - O mesmo registro dá a mesma evidência em qualquer leitura, sem relógio, sem E/S e sem estado.
+   - É isso que mantém as `k − 1` evidências anteriores iguais às já conferidas (C-1 da CL-09).
+   - Os registros são imutáveis (`adapters/verifier.py:542-558`), e `records()` devolve uma tupla nova (`adapters/verifier.py:690-692`).
+4. **Um verificador por composição.**
+   - A numeração dos registros é da instância (`adapters/verifier.py:711`), e a composição cria um verificador por invocação (`composition.py:560-591`).
+   - Um verificador reaproveitado entre invocações traz registros a mais, e a barreira recusa (C-1 da CL-09). Isso vale também para os dublês com canal.
+5. **A identidade da chamada vai na evidência:** o ambiente e a imagem inteira que o verificador recebeu (CL-09 §9.9, item 3).
+   - Hoje o registro guarda o artefato e o digest, mas não a tag de build (`adapters/verifier.py:542-558`; §12, X-12).
+6. **Nada além do §4.1.**
+   - A evidência não leva o texto do motivo, as plataformas, os achados do scan, a releitura depois dos scans, o `NextUpdate`, caminho local nem segredo.
+   - Acrescentar um campo exige nova versão do esquema (CL-09 §9.10).
+7. **`NOT_PROVIDED`.**
+   - Só o dublê injetado dos testes (§8.5, "Testes offline") pode não ter canal (CL-09 §9.9, item 7).
+   - Um relatório com `NOT_PROVIDED` não comprova versões nem base: o critério 2 só se comprova com `channel` `PROVIDED` (§7).
+
+### 4.6 O que a barreira da CL-09 confere deste contrato
+
+| Regra deste contrato | Conferência da barreira (CL-09 §9.9, item 5) | Fora da barreira |
+| --- | --- | --- |
+| Um resultado por gate e por imagem, `TRUST` e `SCAN`, sem resultado parcial (§2.3) | C-7, sem ordem entre os gates (CL-09 §9.9, item 8) | — |
+| O resultado repete o artefato e o digest da chamada (§2.2, regra 2) | C-4 | — |
+| Cosign lido e no pino com `TRUST` `PASSED` (§4.2, item 5) | C-6 (a) | Que a versão tenha sido lida da ferramenta em execução (§4.2, item 1) |
+| Trivy lido e no pino e base com versão, com `SCAN` `PASSED` (§4.2, itens 3 e 4) | C-6 (b) | O `UpdatedAt` (decisão D-5), que a C-6 (b) não exige: **depende da emenda da CL-09** |
+| Não determinado preserva o pino, e a base não tem pino (§4.2, item 2; §4.3) | C-6 (d) e (e) | — |
+| Versão divergente só em `Indeterminate` com `TOOL_VERSION_DIFFERS` (§4.2, item 4; §4.4) | C-6 (d) | — |
+| Causa em todo `Indeterminate`, e só nele (§4.4) | C-6 (c) | Se a causa é a certa |
+| Formato dos valores e identidade da chamada (§4.3; §4.5, item 5) | C-5 | — |
+| Uma evidência por chamada, estável (§4.5, itens 2 a 4) | C-1 | Evidência falsa mas coerente (CL-09 §9.9, item 6) |
+
+**Princípio.** Nenhuma situação do §2.3, do §4.2 e do §8.4 termina na saída 70.
+- Cada uma produz uma evidência que a barreira aceita, e o caso de uso recebe `FAILED`, `Indeterminate` ou `AccessDenied`.
+- A recusa da barreira fica para defeito de código do verificador.
+- É isso que as regras dos instantes (D-P1), das causas (D-P2) e da ordem (D-P3) garantem.
+
+**A D-5 na barreira depende da emenda da CL-09.**
+- Na CL-09 em `879b339`, uma evidência com `SCAN` `PASSED` e `updated_at` `null` passa pela barreira.
+- O owner decidiu que a exigência entra por emenda da CL-09, no pedido de acompanhamento dela, junto com o "verificador ausente" (#25, 6732206859). A emenda toca a C-6 (b) e não precisa de campo novo nem de nova versão do esquema.
+- Até a CL-09 emendada, a garantia é só do verificador (`adapters/verifier.py:519-520` e `:756-757`) e do teste V-3. Este contrato não traz texto provisório para a barreira.
+
+**Efeitos durante o `verify`.** A barreira não cobre efeitos do backend durante a chamada e remete à obrigação de leitura do §2.2, item 5 (CL-09 §9.9, item 6). As views locais não contam como efeito nas três condições do §9bis.2, item 4.
 
 ## 5. Nenhum segredo em argumento, log ou arquivo (critério 4) e a L-20
 
@@ -223,6 +349,7 @@ O incremento 1 cobria o acesso ao registry e o scan. Este incremento estende as 
    - **Por isso a E1 com segredo nunca é declarada** (`drivers/verifier_tools.py:287-301`), e uma execução com segredo é recusada antes de começar (`adapters/verifier.py:579-584` e `:825-828`; `drivers/verifier_tools.py:313-319`).
 4. **`TRIVY_PASSWORD` e `TRIVY_REGISTRY_TOKEN`** (e `TRIVY_USERNAME`) nunca autenticam no ECR. Qualquer nome fora das três variáveis da sessão AWS é recusado (`adapters/verifier.py:36-41` e `:185-187`).
 5. **Log, relatório e exceção.** Nenhum segredo, nem derivado reversível, aparece em log, mensagem de exceção, `detail` de `GateResult`, saída de ferramenta reproduzida ou relatório.
+   - A CL-09 §9.8 cita esta regra pela numeração anterior à republicação, como "CL-14 §5.1, item 4".
    - Código: o adaptador só reproduz texto próprio (`adapters/verifier.py:45-55`, `:602-604` e `:621-649`), e o `detail` de um gate não aceito é fixo (`adapters/verifier.py:120-123`).
    - O `TrustCheck` devolve só motivos próprios e não reproduz a saída do cosign (`adapters/trust_policy.py:217-233`).
 6. **Armazenamento.** O verificador não guarda segredo entre chamadas. O segredo existe só durante a chamada e é descartado depois, inclusive em falha.
@@ -255,7 +382,7 @@ A execução da J2 (promote-dev 42502944210) foi a primeira prova real da opçã
 - uma unidade;
 - nenhum caminho `FAILED`;
 - nenhuma execução com segredo;
-- nenhum registro das versões no relatório (§4.3, lacuna 1).
+- nenhum registro das versões no relatório (§4.5, item 1; §12, X-9).
 
 Ela não substitui a M3-11.
 
@@ -274,12 +401,20 @@ A implementação (KI-20) deve provar, offline e com ferramentas e transporte si
 | Q-1 | P-1 = A. Um digest em quarentena com `TRUST` e `SCAN` confirmados recebe `PASSED` do verificador, e a unidade é recusada pelo plano e pelo lock. Com todas as unidades em quarentena, o plano bloqueia sem chamar o verificador | Digest em quarentena promovido; verificador que recebe ou consulta a quarentena |
 | Q-2 | Digest de manifesto de plataforma ou referrer em quarentena não bloqueia | Bloqueio por digest que não é de índice |
 | Q-3 | Não se aplica: pela P-1 = A, o verificador não consulta a quarentena (§3.4) | — |
-| V-1 | Versões de cosign, Trivy e da base registradas, lidas da ferramenta em execução. A forma no relatório depende da CL-09 aceita | Valor fixo, vindo de configuração ou do log do workflow |
+| V-1 | Versões de cosign, Trivy e da base registradas, lidas da ferramenta em execução, e entregues na seção `verifier` da CL-09 com `channel` `PROVIDED` | Valor fixo, vindo de configuração ou do log do workflow |
 | V-2 | Versão executada diferente da pinada: `Indeterminate` | `PASSED` com ferramenta fora do pino |
 | V-3 | Base sem versão **ou sem `UpdatedAt`**: `SCAN` nunca `PASSED`; a chamada é `Indeterminate` (decisão D-5) | `PASSED` com base sem versão ou sem `UpdatedAt` |
 | V-4 | Registro presente também em `FAILED` | Registro só em `PASSED` |
 | V-5 | `TRUST` `PASSED` só com cosign lido e no pino, inclusive com `SCAN` `FAILED` | `TRUST` `PASSED` com cosign não lido ou fora do pino |
 | V-6 | O pino comparado pelo verificador é o mesmo que o workflow confere contra o binário por SHA-256 | Dois literais de pino que podem divergir sem teste que os ligue |
+| R-1 | Projeção campo a campo do §4.3: `source`, `pinned` e `executed` de cada ferramenta, com a leitura do Trivy de antes dos scans; versão, `updated_at` e `downloaded_at` da base, com `digest` `null` | Valor vindo de configuração; `pinned` nulo com o pino conhecido; `digest` preenchido com o registro do workflow |
+| R-2 | Instantes (decisão D-P1): os valores da J2 viram microssegundos em UTC por truncamento; o fuso é convertido; a fração curta é completada; instante com calendário ou fuso inválido não é lido, e a base fica não identificada | Arredondamento; fuso preservado; nanossegundos no relatório; instante inválido aceito como lido |
+| R-3 | Causa por situação (§4.4): cada linha da tabela, forçada com o transporte e os dublês, dá a causa da tabela, e a evidência passa na barreira da CL-09. Um mutante que apague ou troque a causa de um ponto qualquer morre | Causa inferida do texto do motivo; causa ausente em `Indeterminate`; causa presente fora dele |
+| R-4 | Ordem (decisão D-P3): imagem ausente e digest divergente, com ferramenta fora do pino, dão `FAILED` nos dois gates sem leitura de versão, e a barreira aceita. Cosign indisponível com Trivy divergente dá `TOOL_VERSION_DIFFERS` | Saída 70 nesses casos; versão lida antes do índice |
+| R-5 | Canal (§4.5): uma evidência por chamada, também em falha; duas leituras do canal dão as mesmas evidências; um verificador por composição; identidade com a tag de build | Evidência a menos ou a mais; projeção que muda entre leituras; registro sem tag de build |
+| R-6 | `promote` pela CLI sobre o verificador real com canal: `channel` `PROVIDED`, e cada chamada com cosign e Trivy `RUNNING_TOOL` no pino e a base identificada | Relatório sem `verifier`; `NOT_PROVIDED` com o verificador real |
+| R-7 | Texto de versão fora do formato da CL-09 (mais de 64 caracteres) não conta como lido | Saída 70 pela C-5 da CL-09 |
+| R-8 | Nenhuma situação do §2.3, do §4.2 e do §8.4 termina na saída 70 (§4.6, princípio) | Recusa da barreira numa situação de ferramenta, de registry ou de entrada |
 | S-1 | Nenhum processo recebe segredo em argumento, inclusive cosign no `TRUST` | Segredo em `argv` |
 | S-2 | Nenhum arquivo contém segredo (inclusive configuração do cliente de registry, temporários e cache) | Credencial gravada em disco |
 | S-3 | Nenhum log, exceção, `detail` ou relatório contém segredo, nem com ferramenta que o imprime, inclusive no caminho de assinatura e attestations | Segredo refletido em saída |
@@ -318,14 +453,20 @@ Cada contraprova é um teste que falha se a regra for violada. Mutantes mínimos
 - aceitar identidade por regex;
 - dispensar a SBOM de uma arquitetura;
 - classificar falha de transporte do cosign como `FAILED`;
-- declarar E5 sem preflight provado.
+- declarar E5 sem preflight provado;
+- arredondar o instante em vez de truncar;
+- inferir a causa do texto do motivo;
+- ler as versões antes do índice;
+- dar `TOOL_ABSENT` com uma versão divergente lida;
+- preencher o `digest` da base com o registro do workflow;
+- omitir a tag de build da identidade.
 
 ## 7. Mapa dos critérios de aceite (aceite parcial)
 
 | Critério do Issue #25 | Cobertura | Seções |
 | --- | --- | --- |
 | 1. Identidade de assinatura (lista aceita só V2, emissor e workflow) | **Proposto neste incremento**, em DEV. Em HOM e recovery não é coberto (decisão D-1). O que dependeria da CL-15 está no §8.1 | §8.1 a §8.3, §6 (I-1 a I-3, A-1 a A-4) |
-| 2. Versões de cosign, Trivy e da base no relatório do verificador | **Coberto** no conteúdo e na leitura (incremento 1, com o `UpdatedAt` obrigatório pela decisão D-5). A forma de entrega no relatório **depende da CL-09 aceita** (§4.3) | §4, §6 (V-1 a V-6) |
+| 2. Versões de cosign, Trivy e da base no relatório do verificador | **Coberto** no conteúdo e na leitura (incremento 1, com o `UpdatedAt` obrigatório pela decisão D-5). **Proposto nesta parte** na forma: a seção `verifier` da CL-09, pelo canal de evidência (§4.3 a §4.6). Só um relatório real com `channel` `PROVIDED` comprova; `NOT_PROVIDED` não comprova | §4, §6 (V-1 a V-6, R-1 a R-8) |
 | 3. Status fechado de "sem correção", "anunciada não instalável" e "exceção vigente" | **Não coberto.** Incremento 3, KI-12 e DEC-23; o §9 está não revisado (decisão D-4) | §9 |
 | 4. Nenhum segredo em argumento, log ou arquivo (M3-11) | **Incremento 1** para o acesso ao registry e o scan; **proposto neste incremento** para assinatura, attestations e tokens por modo, em DEV. Em HOM e recovery fica PENDENTE. A prova real é a M3-11 (§5.4) | §5, §8.4, §8.5, §9bis, §6 (S, E, T, C, M) |
 | 5. Revisão independente com PASS | **Por incremento**, no SHA exato. O revisor deste incremento é um Kiro Worker (decisão D-2). Não é dado por este documento | cabeçalho |
@@ -346,7 +487,7 @@ O aceite parcial é do owner. Este documento não declara aceite nem PASS.
 
 Ela exclui Sigstore privado, chave estática de assinatura e identidade IAM nova. Uma permissão a mais no ECR é apresentada antes, com ação e recurso exatos.
 
-**O workflow que assina é o `.github/workflows/sign-dev.yml` de `011df7c0`**, descrito aqui como fato (decisão D-3):
+**O workflow que assina é o `.github/workflows/sign-dev.yml` de `011df7c0`**, descrito aqui como fato (decisão D-3, #25 6732207165):
 - assina por dispatch manual, só na ref `refs/heads/develop` (`.github/workflows/sign-dev.yml:72-86`);
 - tem uma só unidade, a go1-26 (`.github/workflows/sign-dev.yml:24`), e o pino do cosign é `v3.1.3` (`.github/workflows/sign-dev.yml:52`);
 - **no digest do índice:** assina e atesta o SPDX do índice e a provenance SLSA v0.2. A provenance é gerada por `pipeline/scripts/build_provenance.py` com o commit e o run do build;
@@ -505,9 +646,17 @@ As alternativas A (namespace com proxy de allowlist) e C (`bwrap`) **não foram 
 1. **A E5 só é declarada quando o confinamento foi provado** pelo preflight, antes da execução.
    - **Divergência X-3:** o código declara a E5 com o confinamento apenas presente (`drivers/verifier_tools.py:298-301`), e a composição passa o resultado do preflight mesmo sem prova (`composition.py:623`). Vence este texto, pela decisão do owner de 2026-11-04 (#35, 6638955271: nenhuma execução começa sem as provas exigidas declaradas antes) e pela L-20 (falha segura).
    - **No código atual,** uma conclusão sem E5 é `Indeterminate` (`adapters/verifier.py:850-852`), e as leituras de versão precedem qualquer gate (`adapters/verifier.py:730-731` e `:750-753`). Logo, sem preflight provado, nenhum gate conclui. Mas um processo chega a rodar.
+   - **Com a ordem do §4.4 (decisão D-P3),** a ausência confirmada e o digest divergente concluem `FAILED` sem nenhum processo. Os gates que dependem de ferramenta continuam sem concluir.
 2. **Todo byte que a ferramenta lê vem da pré-busca provada por digest.** A view só referencia os blobs pré-buscados por link simbólico e não copia bytes (`composition.py:757-769`).
 3. **Ausência de entrada nunca dá `PASSED`.** Diretório de layouts, view, layout do subject, trusted root ou banco ausente dá `Indeterminate` (§8.4).
-4. **A escrita das views locais durante o `verify`** (`composition.py:757-769`) conta ou não como "efeito" de uma verificação que deveria ser só leitura (CL-14 §2.2, item 5)? A resposta **depende da CL-09 aceita** (barreira preventiva, D1 do #17). Este texto não a resolve.
+4. **As views locais que o verificador grava durante o `verify` não contam como efeito do §2.2, item 5** (decisão do owner, #25 6732206859), desde que cumpram as três condições:
+   1. **Área própria:** ficam na área temporária do próprio verificador, fora do layout pré-buscado e de qualquer área de outra etapa;
+   2. **Sem segredo:** contêm só o `index.json`, o `oci-layout` e o link para os blobs pré-buscados, nunca credencial, token ou outro segredo (§5.2, regra 3);
+   3. **Apagadas no fim:** o próprio verificador as remove quando termina de usá-las, no mais tardar ao fim da invocação, também quando a chamada falha.
+   - Fora das três condições, vale o §2.2, item 5: a escrita da view é efeito, e a verificação deixa de ser só leitura.
+   - A CL-09 em `879b339` não define "efeito": a barreira não cobre efeitos do backend durante a chamada e remete a este item (CL-09 §9.9, item 6). A escrita das views não toca registros, `stable` nem registry, que são o objeto da garantia de zero escrita da CL-09.
+   - **Divergência X-15:** no código de `011df7c0`, só a segunda condição vale. As views ficam sob o diretório de layouts que o workflow cria para a pré-busca (`composition.py:630-631` e `:647-648`; `.github/workflows/promote-dev.yml:716-720`), e nada as remove (`composition.py:757-769`). Vence este texto (§12).
+   - **Não cobre:** o término abrupto do processo, que deixa as views para trás; e o que outro processo do runner faça na área durante a chamada.
 
 ### 9bis.3 O que o mecanismo não cobre
 
@@ -537,7 +686,7 @@ A P-3 e a P-4 (§5.2, regra 7) reaparecem em qualquer alternativa em que a ferra
 | Id | Pendência | Estado |
 | --- | --- | --- |
 | P-1 | Consulta à quarentena pelo verificador (§3.4) | **DECIDIDA: A** (#25, 6610353493) |
-| P-2 | Forma de entrega do registro de versões no relatório (§4.3) | **DECIDIDA: forma 1** (#25, 6613019891). A forma (chave, esquema, canal) **depende da CL-09 aceita** |
+| P-2 | Forma de entrega do registro de versões no relatório (§4.3) | **DECIDIDA: forma 1** (#25, 6613019891), na seção `verifier` da CL-09 em `879b339` (§4.3 a §4.6) |
 | P-3 | Permissão ECR adicional para o verificador e token do registry no scan (§5.2, regra 7) | Em DEV, **não se aplica ao verificador** (opção B, decisão D-1). Em HOM e recovery, **PENDENTE** |
 | P-4 | Canal do segredo por ferramenta e por modo (§5.2, regra 2) | Em DEV, **não se aplica** (nenhum segredo; execução com segredo recusada). Em HOM e recovery, **PENDENTE** |
 | P-5 | DEC-35 (identidade, attestations, tokens) | **DECIDIDA** (#10, 6703600644). O incremento 2 é esta republicação, em revisão. O que dependeria da CL-15 (#23), aberta, está no §8.1 |
@@ -547,6 +696,14 @@ A P-3 e a P-4 (§5.2, regra 7) reaparecem em qualquer alternativa em que a ferra
 | E5/E1 | Mecanismo de confinamento | **DECIDIDO para DEV: opção B** (#10, 6706700756; decisão D-1). HOM e recovery **PENDENTES** |
 | D-5 | `UpdatedAt` da base | **DECIDIDO: obrigatório** para `SCAN` `PASSED` (#25, 6729727988) |
 | D-9 | Modos de token não implementados | **DECIDIDO:** ficam no contrato, marcados como tal (§8.5) |
+| D-P1 | Instantes da base no relatório | **DECIDIDO:** truncados para microssegundos, em UTC (§4.3). #17, 6731215783 |
+| D-P2 | Causa das situações ambíguas | **DECIDIDO:** `INFRASTRUCTURE` (§4.4). #17, 6731215783 |
+| D-P3 | Ordem entre ausência e versões | **DECIDIDO:** a ausência da imagem antes das versões, com o índice lido primeiro, e o mesmo para o digest divergente (§4.4). #17, 6731215783 e 6732206239 |
+| Efeito local | Escrita das views durante o `verify` (§9bis.2, item 4) | **DECIDIDO:** não conta como efeito com as três condições: área temporária própria, sem segredo e apagadas no fim (#25, 6732206859) |
+| D-5 na barreira | Conferência do `UpdatedAt` pela barreira da CL-09 (§4.6) | **DECIDIDO:** emenda da CL-09 no pedido de acompanhamento dela, junto com o "verificador ausente" (#25, 6732206859). Até lá, **depende da CL-09 emendada** |
+| C-6 (d) | Precedência entre as duas ferramentas (§4.4, item 5) | **DECIDIDO:** a C-6 (d) da CL-09 vale para as duas (#25, 6732206859) |
+| X-11 e X-14 | Destino da convergência do código (§12) | **DECIDIDO:** #64, com a sessão A (#25, 6732206859; #64, 6732205940) |
+| X-15 | Destino da convergência das views (§12) | **PENDENTE** |
 
 ## 11. Referências
 
@@ -564,12 +721,12 @@ A P-3 e a P-4 (§5.2, regra 7) reaparecem em qualquer alternativa em que a ferra
 - **Outros contratos:**
   - [CL-05](contrato-casos-de-uso-cl-05.md) §5.2 e §6;
   - [CL-08](contrato-politicas-relogio-cl-08.md) §7 e §15;
-  - [CL-09](contrato-composicao-cli-cl-09.md) §1, §4 e §9, com a republicação em revisão no #17;
+  - [CL-09](contrato-composicao-cli-cl-09.md) §1, §4 e §9, em `879b339` (#17): §9.4, §9.8, §9.9 e §9.10;
   - [CL-10](contrato-ambiente-aws-cl-10.md) (permissões ECR);
   - [CL-13](contrato-registry-ecr-cl-13.md) §1.3.
 - [Catálogo de cenários de falha](catalogo-cenarios-falha.md): LC-18 e LC-38.
 - [Roadmap](roadmap-v2.md): M1-07, M2-04, M3-11, M4-11.
-- Issue #25 (CL-14): D-R1 de 2026-10-31 e as decisões listadas no §10. Issue #35 (KI-20) e #64 (parte 2 da KI-20).
+- Issue #25 (CL-14): D-R1 de 2026-10-31 e as decisões listadas no §10. Issue #35 (KI-20) e #64 (parte 2 da KI-20). Issue #17 (CO-07, CL-09).
 - **Linhas citadas pelo incremento 1,** hoje integradas à base: a linha `64fe48767815449bc79a4f120b5c1ae1c0ce80ff`; a emenda G-2 `dca601c2f78183c4fae6f88fc4aa267f8083597d`; a CL-18 `0edced1d6287ffbd79c292dede2941f2ba6cc564`; a CL-17 `81eb9645474fbcee74c6669c4ad5e19279035c35`; a G-1 `a84519d674b5dd592161dcf0c1332768abf70150`.
 
 ## 12. Divergências entre este texto e o código de `011df7c0`
@@ -586,7 +743,15 @@ Pela instrução do owner, onde o código e o texto divergem, este quadro diz qu
 | X-6 | A base exige versão e `UpdatedAt` (§4.2, item 3) | Igual (`adapters/verifier.py:519-520`). Diverge da redação anterior deste texto ("se a ferramenta a oferece") | Código e texto, agora iguais | D-5 (#25, 6729727988) |
 | X-7 | O verificador real está ligado na composição de DEV (§9bis.1, item 5) | `composition.py:51-59` e `:560-591` montam o verificador padrão. A CL-09 do develop ainda o dá como ausente | Código e este texto. A CL-09 se corrige em pedido próprio | D-7 (mensagem do owner à sessão D) |
 | X-8 | Docstrings descrevem o estado anterior à opção B | `composition.py:9-11`, `:52-56` e `:563-565`; `drivers/verifier_tools.py:1-86`; `adapters/dev_verifier.py:3-4` e `:13`; `adapters/trust_policy.py:28-30` | Texto. Sem efeito em comportamento | D-1 |
-| X-9 | O conteúdo do §4.1 chega ao relatório | `records()` sem leitor (`adapters/verifier.py:690-692`) | Lacuna, não divergência: depende da CL-09 aceita (§4.3) | P-2 = forma 1 |
+| X-9 | O verificador real entrega o canal de evidência (§4.5, item 1) | `records()` sem leitor (`adapters/verifier.py:690-692`), e `_default_verifier` devolve o backend sem canal (`composition.py:591`) | Texto | P-2 = forma 1; CL-09 §9.9, item 7 |
+| X-10 | O índice é lido antes das versões (§4.4, item 4) | As versões são lidas antes do índice (`adapters/verifier.py:730-732`) | Texto | D-P3 |
+| X-11 | Com versão divergente lida, a causa é `TOOL_VERSION_DIFFERS` (§4.4, item 5) | O `_require_tools` levanta pela primeira ferramenta não determinada (`adapters/verifier.py:750-757`) | Texto | CL-09 C-6 (d) |
+| X-12 | Causa gravada em todo `Indeterminate`, e identidade com a tag de build (§4.4, item 1; §4.5, item 5) | O registro guarda o `ending` e o motivo em texto, e o artefato e o digest sem a tag de build (`adapters/verifier.py:542-558`). A leitura não determinada guarda só texto (`adapters/verifier.py:472-492`) | Texto | D-P2; CL-09 C-5 e C-6 (c) |
+| X-13 | Instantes em microssegundos UTC, com calendário válido (§4.3, item 2) | O texto do Trivy é guardado como veio, de 0 a 9 casas e com fuso, sem conferir o calendário (`adapters/verifier.py:106` e `:1019-1024`) | Texto | D-P1 |
+| X-14 | Texto de versão com até 64 caracteres (§4.3, item 1) | Sem limite de comprimento (`adapters/verifier.py:105` e `:1005-1016`) | Texto | CL-09 §9.8 (formato) |
+| X-15 | Views locais na área temporária do próprio verificador, sem segredo e apagadas no fim (§9bis.2, item 4) | Gravadas sob o diretório de layouts da pré-busca (`composition.py:630-631` e `:647-648`) e nunca removidas (`composition.py:757-769`) | Texto | Decisão do owner (#25, 6732206859) |
+
+X-9 a X-14 vão para a parte 2 da KI-20 (#64), com a sessão A: X-9, X-10, X-12 e X-13 pelo registro de escopo (6731217731); X-11 e X-14 pela decisão do owner (#25, 6732206859; #64, 6732205940). A #64 entra no mesmo corte da fatia 2 da CO-07, e nenhuma das duas entra sozinha (#17, 6729723431). O destino de X-15 fica **PENDENTE** (§10).
 
 ## 13. Fatos de serviço citados e fontes
 
@@ -607,6 +772,7 @@ Cada comportamento de ferramenta ou serviço citado neste texto tem fonte oficia
 | T2 | Trivy v0.72.0: o `--db-repository` padrão é `mirror.gcr.io/aquasec/trivy-db:2` e depois `ghcr.io/aquasecurity/trivy-db:2`, em ordem. O seguinte só é tentado em erro transitório ou `BLOB_UNKNOWN` | `pkg/flag/db_flags.go`, `pkg/oci/artifact.go`; `docs/guide/configuration/db.md` |
 | T3 | Trivy v0.72.0: o caminho de `--input` é cortado no primeiro `@` e, sem `@`, no primeiro `:`. Num índice, o Trivy lê o primeiro manifesto, e `--platform` não chega ao leitor de layout OCI | `pkg/fanal/image/oci.go` L18-L29 e L52-L81; `pkg/commands/artifact/scanner.go` L59 |
 | T4 | Trivy v0.72.0: `--skip-db-update` não atualiza a base; `--offline-scan` não faz requisições para identificar dependências e não afeta a base; `--cache-backend memory` descarta o cache ao fim do processo. Nenhum deles prova ausência de rede ou de escrita | `docs/guide/references/configuration/cli/trivy_image.md`, `docs/guide/configuration/cache.md`, `docs/guide/coverage/language/java.md` |
+| T5 | Base `trivy-db:2` usada na J2: `UpdatedAt` com nove casas decimais (`2026-11-07T12:52:01.765289267Z`) e `DownloadedAt` com seis (`2026-11-07T14:30:48.557292Z`) | Reprodução: ensaio de gates da J2, metadado da base, SHA-256 `2a962658a1142d75349633a587ea87f838b73688b69e50d48e27205160a23204` |
 | A1 | ECR: `ListImageReferrers` é autorizada por `ecr:BatchGetImage`; não existe ação IAM própria | ECR API Reference, `API_ListImageReferrers`; Service Authorization Reference, Amazon ECR |
 | A2 | ECR: `GetDownloadUrlForLayer` devolve uma URL pré-assinada do S3 para a camada. `ecr:GetAuthorizationToken` não aceita recurso específico (`*`) | ECR API Reference, `API_GetDownloadUrlForLayer`; Service Authorization Reference, Amazon ECR |
 | U1 | Ubuntu 24.04: o kernel restringe user namespaces sem privilégio (`kernel.apparmor_restrict_unprivileged_userns`). O perfil padrão nega capabilities dentro do namespace. No runner hospedado, `unshare` sem privilégio falha com "Operation not permitted" (relato, sem documento oficial do runner) | Notas de versão do Ubuntu 24.04; `actions/runner-images` #10443 e #11489 (fechado sem merge) |
