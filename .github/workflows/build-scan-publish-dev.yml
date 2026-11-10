@@ -180,7 +180,9 @@ jobs:
             pipeline/go1-26.oci/validated-index.json
             pipeline/go1-26-dev.oci/sbom/
             pipeline/go1-26-dev.oci/validated-index.json
-          retention-days: 30
+          # RD-09 (#36, owner decision D3, and the answer to Q2 on #87): 90 days, declared in
+          # .github/artifact-retention.json and checked against this line by tests/contracts/test_artifact_retention.py.
+          retention-days: 90
           if-no-files-found: error
 
       - name: Preserve the scan evidence
@@ -193,7 +195,9 @@ jobs:
             pipeline/reports/
             pipeline/reports-version.txt
             pipeline/melange/melange-version.txt
-          retention-days: 30
+          # RD-09 (#36, owner decision D3, and the answer to Q2 on #87): 90 days, declared in
+          # .github/artifact-retention.json and checked against this line by tests/contracts/test_artifact_retention.py.
+          retention-days: 90
           if-no-files-found: error
 
       - name: Preserve the OCI layouts for the publish job
@@ -303,5 +307,7 @@ jobs:
         with:
           name: publish-evidence-${{ github.run_attempt }}
           path: pipeline/reports/publish/
-          retention-days: 30
+          # RD-09 (#36, owner decision D3, and the answer to Q2 on #87): 90 days, declared in
+          # .github/artifact-retention.json and checked against this line by tests/contracts/test_artifact_retention.py.
+          retention-days: 90
           if-no-files-found: error

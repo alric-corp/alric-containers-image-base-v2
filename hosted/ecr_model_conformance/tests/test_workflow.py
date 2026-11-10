@@ -97,13 +97,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('AWS_SHARED_CREDENTIALS_FILE="$base/identity/no-credentials"', body)
         self.assertIn("--backend real", body)
         self.assertIn('rm -f -- "$base/identity/oidc-token"', body)
-        upload = dict(self.steps)["Upload the masked report (retention pending RD-09)"]
+        upload = dict(self.steps)["Upload the masked report (retention RD-09)"]
         self.assertIn("path: ${{ runner.temp }}/ki11/report/", upload)
         self.assertIn("if: always()", upload)
 
     def test_the_only_evidence_is_the_masked_report_as_an_artifact_and_nothing_goes_to_s3(self):
         uploads = [name for name, body in self.steps if "upload-artifact" in body]
-        self.assertEqual(uploads, ["Upload the masked report (retention pending RD-09)"])
+        self.assertEqual(uploads, ["Upload the masked report (retention RD-09)"])
         upload = dict(self.steps)[uploads[0]]
         self.assertEqual(re.findall(r"^          path: (.+)$", upload, re.M), ["${{ runner.temp }}/ki11/report/"])
         self.assertIn("name: factory-v2-ki11-ecr-model-conformance-r${{ github.run_id }}-a${{ github.run_attempt }}", upload)
@@ -151,7 +151,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(run.index("--profile factory-v2-dev-operator"), run.index('rm -f -- "$base/identity/oidc-token"'))
         for forbidden in ("set -x", "xtrace", "printenv", "ACTIONS_ID_TOKEN", "ACTIONS_RUNTIME_TOKEN", "cat \"$base/identity"):
             self.assertNotIn(forbidden, self.text)
-        upload = dict(self.steps)["Upload the masked report (retention pending RD-09)"]
+        upload = dict(self.steps)["Upload the masked report (retention RD-09)"]
         self.assertNotIn("identity", upload.split("path:", 1)[1].split("\n", 1)[0])
         self.assertNotIn("secrets.", self.text)
 

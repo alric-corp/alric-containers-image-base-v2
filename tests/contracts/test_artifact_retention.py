@@ -15,7 +15,9 @@ subdirectories, which GitHub may not run (counting them can only over-count). It
   prefix;
 - two steps of a workflow share a prefix, a step's prefix is not in the policy, or a policy entry
   matches no step;
-- an entry decided by RD-09 is not the decided ``rd09_days``, or an entry still pending names no question;
+- an entry of basis ``RD-09`` is not the decided ``rd09_days``, or an entry of basis ``handoff`` (an artifact one job
+  hands to the next, not evidence, as the owner answered Q2 on #87) states no reason. There is no other basis:
+  every retention is decided;
 - a retention is outside 1..90. The upload accepts 1 to 90, and 0 means the repository default (U01,
   docs/engineering/workflow-promocao-dev-ki-21.md §12, L402). The repository allows 90 at most, read
   on 2026-11-04 (same document, §2.4, L82);
@@ -47,7 +49,7 @@ POLICY = ROOT / '.github' / 'artifact-retention.json'
 RECORD = 'artifact-retention-policy'
 KEYS = {'record', 'schema_version', 'decision', 'rd09_days', 'artifacts'}
 DECIDED = {'workflow', 'name_prefix', 'retention_days', 'basis'}
-PENDING = DECIDED | {'question'}
+HANDOFF = DECIDED | {'reason'}
 UPLOAD = 'actions/upload-artifact'
 MARKER = 'PENDING RD-09'
 MIN_DAYS, MAX_DAYS = 1, 90
@@ -80,9 +82,9 @@ def policy_problems(policy):
     for index, entry in enumerate(entries):
         where = f'artifacts[{index}]'
         basis = entry.get('basis') if isinstance(entry, dict) else None
-        keys = {'RD-09': DECIDED, 'pending': PENDING}.get(basis)
+        keys = {'RD-09': DECIDED, 'handoff': HANDOFF}.get(basis)
         if keys is None or set(entry) != keys:
-            problems.append(f'{where} has the keys of its basis, RD-09 or pending')
+            problems.append(f'{where} has the keys of its basis, RD-09 or handoff')
             continue
         workflow, prefix, days = entry['workflow'], entry['name_prefix'], entry['retention_days']
         if not _text(workflow) or not workflow.endswith(('.yml', '.yaml')):
@@ -93,8 +95,8 @@ def policy_problems(policy):
             problems.append(f'{where}: retention_days is a whole number of days from {MIN_DAYS} to {MAX_DAYS}')
         elif basis == 'RD-09' and days != policy['rd09_days']:
             problems.append(f'{where}: an RD-09 entry keeps rd09_days')
-        if basis == 'pending' and not _text(entry['question']):
-            problems.append(f'{where}: a pending entry names the question that decides it')
+        if basis == 'handoff' and not _text(entry['reason']):
+            problems.append(f'{where}: a handoff entry states its reason')
         if (workflow, prefix) in seen:
             problems.append(f'{where}: {workflow} {prefix!r} is declared twice')
         seen.add((workflow, prefix))
@@ -183,6 +185,11 @@ class PolicyTests(unittest.TestCase):
         decided = [entry for entry in policy['artifacts'] if entry['basis'] == 'RD-09']
         self.assertTrue(decided)
         self.assertEqual({entry['retention_days'] for entry in decided}, {RD09_DAYS})
+        # The answer to Q2 on #87: the only other basis is the OCI layouts handed from job to job, kept 1 day.
+        others = [(item['workflow'], item['name_prefix'], item['retention_days'], item['basis'])
+                  for item in policy['artifacts'] if item['basis'] != 'RD-09']
+        self.assertEqual(others, [('build-scan-publish-dev.yml', 'oci-layouts-', 1, 'handoff')])
+        self.assertEqual(len(decided), 10)
 
     def test_a_policy_out_of_form_is_refused(self):
         def changed(change):
@@ -193,7 +200,7 @@ class PolicyTests(unittest.TestCase):
         def entry(index, **values):
             return lambda policy: policy['artifacts'][index].update(values)
 
-        first_pending = next(index for index, item in enumerate(read_policy()['artifacts']) if item['basis'] == 'pending')
+        first_handoff = next(index for index, item in enumerate(read_policy()['artifacts']) if item['basis'] == 'handoff')
         broken = [
             lambda policy: policy.pop('decision'),
             lambda policy: policy.update(extra=1),
@@ -218,8 +225,12 @@ class PolicyTests(unittest.TestCase):
             entry(0, name_prefix='factory-${{ github.run_id }}'),
             entry(0, workflow='approve-dev'),
             entry(0, workflow=''),
-            entry(first_pending, question=''),
-            lambda policy: policy['artifacts'][first_pending].pop('question'),
+            entry(0, basis='pending'),
+            entry(first_handoff, reason=''),
+            entry(first_handoff, reason=None),
+            entry(first_handoff, question='issue #87'),
+            entry(first_handoff, basis='RD-09'),
+            lambda policy: policy['artifacts'][first_handoff].pop('reason'),
             lambda policy: policy['artifacts'].append(copy.deepcopy(policy['artifacts'][0])),
             lambda policy: policy['artifacts'].append('approve-dev.yml'),
         ]
@@ -229,15 +240,15 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(policy_problems([]))
 
     def test_the_bounds_hold_where_no_other_rule_sees_them(self):
-        # A pending entry is not compared with rd09_days, and rd09_days moved with every RD-09 entry
+        # A handoff entry is not compared with rd09_days, and rd09_days moved with every RD-09 entry
         # keeps them equal: only the bounds of 1 to 90 days, as whole numbers, refuse these.
-        first_pending = next(index for index, item in enumerate(read_policy()['artifacts']) if item['basis'] == 'pending')
+        first_handoff = next(index for index, item in enumerate(read_policy()['artifacts']) if item['basis'] == 'handoff')
         for days in (0, 91, True, 1.5, -1):
-            with self.subTest(pending=days):
+            with self.subTest(handoff=days):
                 policy = read_policy()
-                policy['artifacts'][first_pending]['retention_days'] = days
+                policy['artifacts'][first_handoff]['retention_days'] = days
                 self.assertEqual(policy_problems(policy), [
-                    f'artifacts[{first_pending}]: retention_days is a whole number of days from 1 to 90'])
+                    f'artifacts[{first_handoff}]: retention_days is a whole number of days from 1 to 90'])
             with self.subTest(rd09=days):
                 policy = read_policy()
                 policy['rd09_days'] = days
@@ -250,7 +261,7 @@ class PolicyTests(unittest.TestCase):
         for days in (1, 90):
             with self.subTest(edge=days):
                 policy = read_policy()
-                policy['artifacts'][first_pending]['retention_days'] = days
+                policy['artifacts'][first_handoff]['retention_days'] = days
                 self.assertEqual(policy_problems(policy), [])
 
 
@@ -291,7 +302,7 @@ class WorkflowRetentionTests(unittest.TestCase):
     def test_a_policy_that_drifts_from_the_workflows_fails(self):
         for item in self.policy['artifacts']:
             if item['workflow'] == 'ki11-ecr-model-conformance.yml':
-                item.update(basis='pending', retention_days=30, question='issue #87')
+                item.update(basis='handoff', retention_days=30, reason='a synthetic handoff')
         self.assertEqual(self.problems(), ["ki11-ecr-model-conformance.yml: job conformance: the artifact "
                                            "'factory-v2-ki11-ecr-model-conformance-r' keeps 90 days, the policy says 30"])
 
