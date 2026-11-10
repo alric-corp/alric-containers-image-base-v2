@@ -506,7 +506,8 @@ class SchemaTwoTests(unittest.TestCase):
 
     A schema 2 report with a well-formed ``verifier`` section reads as the same report in schema 1: the
     section gives no signal. A section outside the form of §9.8, outside its minimal coherence with the
-    report, or with the channel ``NOT_PROVIDED`` makes the report INDETERMINATE."""
+    report, with the channel ``NOT_PROVIDED``, or null in a ``promote`` that ended 0, 1 or 3 (CL-09 L857 and
+    §7.4, owner decision on #97) makes the report INDETERMINATE."""
 
     def promote(self, name):
         return json.loads((FIXTURES / 'reports' / f'{name}.promote.json').read_bytes())
@@ -564,6 +565,63 @@ class SchemaTwoTests(unittest.TestCase):
         report = self.classified('H-1', two)
         self.assertNotIn(f'write-report:{OP}', sh04(report))
         self.assertNotIn('SA-01', {item.signal for item in report.findings})
+
+    def assert_null_refused(self, name, exit_code):
+        # CL-09 L857 and §7.4 at 879b339f: a promote calls ``compose`` before ``plan_promotion``, so its exits 0, 1
+        # and 3 come after the composition, where the section is an object (owner decision on #97).
+        one = self.promote(name)
+        self.assertEqual((one['command'], one['exit_code']), ('promote', exit_code))
+        self.assert_read(name, one, verified(one))
+        self.assert_refused(name, dict(one, schema_version=2, verifier=None))
+
+    def test_a_promote_that_ended_0_without_its_section_is_refused(self):
+        self.assert_null_refused('H-1', 0)
+
+    def test_a_promote_that_ended_1_without_its_section_is_refused(self):
+        self.assert_null_refused('F-1', 1)
+
+    def test_a_promote_that_ended_3_without_its_section_is_refused(self):
+        self.assert_null_refused('F-2', 3)
+
+    def test_a_promote_whose_plan_did_not_conclude_without_its_section_is_refused(self):
+        # CL-09 §7.4: exit 3 with PLAN comes from ``plan_promotion``, after ``compose``, with no plan and no call.
+        one = self.promote('H-1')
+        no_plan(one, 3, 'PLAN', 'PortError')
+        one.update(execution=None)
+        self.assert_read('H-1', one, dict(one, schema_version=2, verifier={'calls': [], 'channel': 'PROVIDED'}))
+        self.assert_refused('H-1', dict(one, schema_version=2, verifier=None))
+
+    def test_plan_and_inspect_of_every_scenario_read_a_null_section(self):
+        # The rule binds only the promote: ``plan`` and ``reconcile`` never call ``verify`` (CL-09 L857), at any exit.
+        for name in SCENARIO_NAMES:
+            plan, inspect = report_of(name, 'plan'), report_of(name, 'inspect')
+            with self.subTest(scenario=name, part='plan', exit_code=plan['exit_code']):
+                one = read(observation(name), plan=planned(name, Read.of(body(plan))))
+                two = read(observation(name), plan=planned(name, Read.of(body(dict(plan, schema_version=2,
+                                                                                     verifier=None)))))
+                self.assertEqual(render(two), render(one))
+            with self.subTest(scenario=name, part='inspect', exit_code=inspect['exit_code']):
+                one = read(observation(name), inspect=Read.of(body(inspect)))
+                two = read(observation(name), inspect=Read.of(body(dict(inspect, schema_version=2, verifier=None))))
+                self.assertEqual(render(two), render(one))
+
+    def test_a_null_section_outside_exits_0_1_and_3_reads_as_before(self):
+        # Declared limit (owner decision on #97): the rule names 0, 1 and 3. A 2 with RELEASE comes after the
+        # composition (CL-09 §7.3) and a 70 before or after it (§8.5); their null section is read as before.
+        release = self.promote('H-1')
+        no_plan(release, 2, 'RELEASE', None)
+        release.update(execution=None)
+        after = refused(self.promote('H-1'))
+        after.update(verifier=None, error=dict(after['error'], type='RuntimeError'))
+        before = self.promote('H-1')
+        no_plan(before, 70, 'DEFECT', 'RuntimeError')
+        before.update(execution=None, configuration=None, preflight=None)
+        for case, two in {'2 with RELEASE': release, '70 after the composition': after,
+                          '70 before the composition': before}.items():
+            with self.subTest(case=case):
+                two = dict(two, schema_version=2, verifier=None)
+                one = {key: value for key, value in two.items() if key != 'verifier'}
+                self.assert_read('H-1', dict(one, schema_version=1), two)
 
     def test_not_provided_is_indeterminate(self):
         # CL-09 §9.9, item 7: only the injected stand-in has no channel, and the absence of evidence is never
