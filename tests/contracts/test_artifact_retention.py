@@ -228,6 +228,31 @@ class PolicyTests(unittest.TestCase):
                 self.assertTrue(policy_problems(changed(change)))
         self.assertTrue(policy_problems([]))
 
+    def test_the_bounds_hold_where_no_other_rule_sees_them(self):
+        # A pending entry is not compared with rd09_days, and rd09_days moved with every RD-09 entry
+        # keeps them equal: only the bounds of 1 to 90 days, as whole numbers, refuse these.
+        first_pending = next(index for index, item in enumerate(read_policy()['artifacts']) if item['basis'] == 'pending')
+        for days in (0, 91, True, 1.5, -1):
+            with self.subTest(pending=days):
+                policy = read_policy()
+                policy['artifacts'][first_pending]['retention_days'] = days
+                self.assertEqual(policy_problems(policy), [
+                    f'artifacts[{first_pending}]: retention_days is a whole number of days from 1 to 90'])
+            with self.subTest(rd09=days):
+                policy = read_policy()
+                policy['rd09_days'] = days
+                for item in policy['artifacts']:
+                    if item['basis'] == 'RD-09':
+                        item['retention_days'] = days
+                problems = policy_problems(policy)
+                self.assertIn('rd09_days is a whole number of days from 1 to 90', problems)
+                self.assertTrue(all('whole number of days' in problem for problem in problems), problems)
+        for days in (1, 90):
+            with self.subTest(edge=days):
+                policy = read_policy()
+                policy['artifacts'][first_pending]['retention_days'] = days
+                self.assertEqual(policy_problems(policy), [])
+
 
 class WorkflowRetentionTests(unittest.TestCase):
     """Each case changes a copy of the workflows (or of the policy) of this commit and expects only the
