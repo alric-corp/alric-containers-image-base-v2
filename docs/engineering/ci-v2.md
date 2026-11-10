@@ -9,7 +9,7 @@
 
 ## 1. O que o workflow faz
 
-O workflow `CI - Test suite` tem um job, repetido para Python 3.12 e 3.15.
+O workflow `CI - Test suite` tem um job, em Python 3.15.
 
 **Gatilhos.**
 
@@ -27,6 +27,10 @@ Nenhum outro evento dispara o workflow: nem `pull_request_target`, nem `schedule
 5. Confere, de um diretório fora do checkout, que `distroless_factory` vem do `site-packages` da instalação, e não de `src/`.
 6. Roda a suíte completa fora da árvore de origem, com a mesma execução de `python -m unittest discover -s <checkout>/tests -t <checkout>`. O passo chama o `unittest.main` que esse comando usa, com os mesmos argumentos, e lê o `unittest.TestResult` devolvido.
 7. Roda `tests/architecture` sozinho, da mesma forma e com o mesmo programa.
+8. Roda os testes de `hosted/ecr_conformance` (`<checkout>/hosted/ecr_conformance/tests`, com `-t <checkout>`), da mesma forma e com o mesmo programa.
+9. Roda os testes de `hosted/ecr_model_conformance` (`<checkout>/hosted/ecr_model_conformance/tests`, com `-t <checkout>`), da mesma forma e com o mesmo programa.
+
+Os pacotes de `hosted/` ficam fora de `tests/`, e por isso o passo 6 não os descobre. O `hosted/s3_conformance` não tem pasta `tests/` e não tem passo.
 
 **Quando o job falha.**
 
@@ -68,7 +72,7 @@ Cada action está fixada pelo SHA completo do commit, com a versão em comentár
 **Runner e versões resolvidas.**
 
 - O runner é `ubuntu-24.04`. O rótulo fica fixo para que o job não mude de imagem quando `ubuntu-latest` mudar.
-- As versões `3.12` e `3.15` resolvem para o patch mais recente publicado; em 2026-11-01, eram 3.12.16 e 3.15.2.
+- A versão `3.15` resolve para o patch mais recente publicado; em 2026-11-01, era o 3.15.2.
 - O `setuptools` do build é resolvido no PyPI a cada execução, dentro da faixa do `pyproject.toml` (`>=69`).
 
 **O que a instalação baixa no runner.** Com o extra `aws`, o passo 4 baixa, além do próprio pacote construído do checkout, o SDK e suas dependências transitivas. O extra fixa três pins exatos no `pyproject.toml`:
@@ -92,14 +96,13 @@ As dependências transitivas não têm pin no `pyproject.toml` e o resolvedor as
 
 ## 3. Checks que o GitHub vai mostrar
 
-O GitHub cria um check por job da matriz. O nome de cada check é o nome do job, com a versão já incluída:
+O GitHub cria um check por job da matriz, e a matriz tem uma versão só. O nome do check é o nome do job, com a versão já incluída:
 
 | Check | Python |
 | --- | --- |
-| `Suite and architecture tests (Python 3.12)` | 3.12 |
 | `Suite and architecture tests (Python 3.15)` | 3.15 |
 
-- **Na lista de checks de um pull request,** a forma usual é `CI - Test suite / Suite and architecture tests (Python 3.12) (pull_request)`, e o mesmo para 3.15.
+- **Na lista de checks de um pull request,** a forma usual é `CI - Test suite / Suite and architecture tests (Python 3.15) (pull_request)`.
 - **Num push no `develop`,** o sufixo é `(push)`.
 - Essa forma ainda não foi conferida num run.
 
@@ -108,14 +111,16 @@ O GitHub cria um check por job da matriz. O nome de cada check é o nome do job,
 ## 4. Reproduzir localmente
 
 ```sh
-python3.12 -m venv <venv>
+python3.15 -m venv <venv>
 <venv>/bin/python -m pip install '<raiz>[aws]'
 cd <diretório fora da raiz>
 <venv>/bin/python -m unittest discover -s <raiz>/tests -t <raiz>
 <venv>/bin/python -m unittest discover -s <raiz>/tests/architecture -t <raiz>
+<venv>/bin/python -m unittest discover -s <raiz>/hosted/ecr_conformance/tests -t <raiz>
+<venv>/bin/python -m unittest discover -s <raiz>/hosted/ecr_model_conformance/tests -t <raiz>
 ```
 
-- Repita com `python3.15`.
+- O CI roda só em Python 3.15, e a reprodução usa a mesma versão.
 - Nesses comandos, o resumo do `unittest` serve só de diagnóstico. Para aplicar o critério do CI, rode o script do passo, copiado do `ci.yml`, com o `<venv>/bin` no `PATH`, `GITHUB_WORKSPACE` na raiz e `RUNNER_TEMP` num diretório fora dela.
 - A instalação editável (`pip install -e .`) continua sendo o modo de desenvolvimento do README. O CI usa a instalação normal.
 

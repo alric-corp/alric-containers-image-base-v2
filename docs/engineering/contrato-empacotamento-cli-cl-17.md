@@ -235,7 +235,7 @@ A KI-16 é planejamento, não autorização vigente. Para executar este contrato
 | `src/distroless_factory/_build_info.py` | metadados de build com revisão completa ou ausente |
 | `src/distroless_factory/cli.py` | saída de `--version` com versão e revisão |
 | `tests/unit/test_cli_version.py` | versão, revisão válida, revisão ausente e erro de metadado inválido |
-| `tests/packaging/test_cli_install.py` | build/instalação por SHA completo e execução fora da raiz em Python 3.12 e 3.15 |
+| `tests/packaging/test_cli_install.py` | build/instalação por SHA completo e execução fora da raiz em Python 3.15 |
 
 O Conductor deve rever essa proposta ao despachar a KI-16; o contrato CL-17 não amplia a allowlist da KI-16. Os testes futuros devem, no mínimo, provar:
 
@@ -243,7 +243,7 @@ O Conductor deve rever essa proposta ao despachar a KI-16; o contrato CL-17 não
 2. execução de `--version` e geração do relatório não leem `.git` nem chamam `git`;
 3. o relatório mantém o esquema CL-09 e `executor.revision` é idêntico ao valor de `--version`;
 4. SHA ausente em build pinado e SHA malformado/divergente causam falha explícita, enquanto o caso de desenvolvimento sem revisão não inventa identidade;
-5. instalação de código obtido pelo SHA completo funciona em 3.12 e 3.15, fora da raiz e sem índice de pacotes para a distribuição Factory;
+5. instalação de código obtido pelo SHA completo funciona em 3.15, fora da raiz e sem índice de pacotes para a distribuição Factory;
 6. o relatório discrimina a contagem observada na baseline, confirma a preservação de todos os casos existentes, identifica os testes adicionais exigidos acima e registra a contagem real encontrada na entrega, com zero skips; não se exige que a contagem final permaneça igual à baseline.
 
 ## 8. Verificação e aceite desta entrega
