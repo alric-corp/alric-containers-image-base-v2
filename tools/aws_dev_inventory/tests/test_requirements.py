@@ -100,6 +100,24 @@ class TableTests(unittest.TestCase):
             with self.assertRaises(req.TableError):
                 req.validate(table)
 
+    def test_the_rg4_exception_is_the_x1_row_and_must_name_itself_one_resource_and_its_actions(self):
+        rows = {row['id']: row for row in self.synthetic['rows']}
+        exception = rows['RG-4']['params']['exception']
+        self.assertEqual((exception['name'], exception['resource'], exception['actions']),
+                         ('X-1', rows['X-1']['params']['resource'], rows['X-1']['params']['actions']))
+
+        def table(value):
+            t = copy.deepcopy(self.synthetic)
+            next(r for r in t['rows'] if r['id'] == 'RG-4')['params']['exception'] = value
+            return t
+        req.validate(table(dict(exception)))
+        for broken in ('*', [], {k: v for k, v in exception.items() if k != 'name'}, dict(exception, name=''),
+                       dict(exception, resource=['*']), dict(exception, actions=[]), dict(exception, actions=[1]),
+                       dict(exception, actions=exception['actions'][0]), dict(exception, actions=['']),
+                       dict(exception, sid='SignVerifyAuthToken')):
+            with self.assertRaises(req.TableError):
+                req.validate(table(broken))
+
 
 if __name__ == '__main__':
     unittest.main()
