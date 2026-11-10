@@ -134,11 +134,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(body.index('rm -f -- "$base/identity/oidc-token"'), body.index('> "$base/run/exit"'))
 
     def test_the_only_evidence_is_the_report_as_an_artifact(self):
-        body = self.body('Upload the masked report (retention pending RD-09)')
+        body = self.body('Upload the masked report (retention RD-09)')
         self.assertIn('if: always()', body)
         self.assertIn('path: ${{ runner.temp }}/ki10/report/', body)
         self.assertIn('retention-days: 90', body)
-        self.assertIn('PENDING RD-09', body)
+        self.assertNotIn('PENDING RD-09', body)
         self.assertIn('-r${{ github.run_id }}-a${{ github.run_attempt }}', body)
         self.assertNotRegex(self.text, r'aws s3|s3api|put-object')
 

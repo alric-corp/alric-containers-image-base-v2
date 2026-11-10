@@ -1,0 +1,19 @@
+{
+  "record": "artifact-retention-policy",
+  "schema_version": 1,
+  "decision": "RD-09: 90 days for the artifacts of the V2 workflows (owner decision D3 of KI-21, issue #36 comment 6729725289); KI-41 RT-11, option (a): this declared policy and an offline lint, with no change to the repository setting. The answer to Q2 on #87 (comment 6758682341): 90 days for the four evidence artifacts of the build and of the signature, and 1 day for the OCI layouts that one job hands to the next, which are not evidence",
+  "rd09_days": 90,
+  "artifacts": [
+    {"workflow": "approve-dev.yml", "name_prefix": "factory-v2-dev-approve-reports-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "build-scan-publish-dev.yml", "name_prefix": "sbom-and-build-inputs-", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "build-scan-publish-dev.yml", "name_prefix": "scan-evidence-", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "build-scan-publish-dev.yml", "name_prefix": "oci-layouts-", "retention_days": 1, "basis": "handoff", "reason": "the OCI layouts the build-scan job hands to the publish job of the same run, not evidence (the answer to Q2 on #87, comment 6758682341)"},
+    {"workflow": "build-scan-publish-dev.yml", "name_prefix": "publish-evidence-", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "ki08-s3-conformance.yml", "name_prefix": "factory-v2-ki08-s3-conformance-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "ki10-ecr-conformance.yml", "name_prefix": "factory-v2-ki10-ecr-conformance-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "ki11-ecr-model-conformance.yml", "name_prefix": "factory-v2-ki11-ecr-model-conformance-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "promote-dev.yml", "name_prefix": "factory-v2-dev-promote-reports-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "release-register-dev.yml", "name_prefix": "factory-v2-dev-register-reports-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "sign-dev.yml", "name_prefix": "signing-evidence-", "retention_days": 90, "basis": "RD-09"}
+  ]
+}

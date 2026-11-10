@@ -382,5 +382,7 @@ jobs:
         with:
           name: signing-evidence-${{ github.run_attempt }}
           path: ${{ runner.temp }}/evidence/
-          retention-days: 30
+          # RD-09 (#36, owner decision D3, and the answer to Q2 on #87): 90 days, declared in
+          # .github/artifact-retention.json and checked against this line by tests/contracts/test_artifact_retention.py.
+          retention-days: 90
           if-no-files-found: error
