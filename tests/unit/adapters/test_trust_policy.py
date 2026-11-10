@@ -18,7 +18,7 @@ from distroless_factory.adapters.verifier import (
 )
 from distroless_factory.lifecycle.identity import BuildTag, ProducerIdentity
 from distroless_factory.lifecycle.model import Environment, Gate, GateStatus, ImageCandidate
-from distroless_factory.lifecycle.ports import AccessDenied, Indeterminate
+from distroless_factory.lifecycle.ports import AccessDenied, Indeterminate, RecordConflict, RecordIntegrityError
 from tests.unit.adapters import verifier_doubles as doubles
 
 IDENTITY = ('https://github.com/alric-corp/alric-containers-image-base-v2'
@@ -112,12 +112,38 @@ class CosignTrustCheckTests(unittest.TestCase):
         self.assertEqual(refs[-1], f'{REPO}@{ARM64_DIGEST}')
 
     def test_without_a_manifest_resolver_the_per_arch_sboms_are_not_verified(self):
+        # X-5 (#64; CL-14 §8.4): an absent input concludes nothing -- Indeterminate, no longer "not satisfied".
         runner = FakeRunner()
-        conclusion = self.check(runner, manifest_digests=None)
-        self.assertFalse(conclusion.satisfied)
-        self.assertIn('manifest-digest resolver', conclusion.detail)
+        with self.assertRaises(Indeterminate) as caught:
+            self.check(runner, manifest_digests=None)
+        self.assertIn('manifest-digest resolver', str(caught.exception))
         # It verified the index signature, index SBOM and provenance, then stopped (3 calls).
         self.assertEqual(len(runner.calls), 3)
+
+    def test_x5_every_absent_or_invalid_answer_of_the_manifest_resolver_is_indeterminate(self):
+        def raising(error):
+            def resolve(environment, artifact, digest):
+                raise error
+            return resolve
+        rows = {'no platform': lambda e, a, d: {}, 'not a dict': lambda e, a, d: [('linux/amd64', AMD64_DIGEST)],
+                'an invalid digest': lambda e, a, d: {'linux/amd64': 'sha256:short'},
+                'a platform that is not text': lambda e, a, d: {1: AMD64_DIGEST},
+                'None': lambda e, a, d: None, 'a failure': raising(RuntimeError('the index broke'))}
+        for name, resolver in rows.items():
+            with self.subTest(case=name), self.assertRaises(Indeterminate) as caught:
+                self.check(FakeRunner(), manifest_digests=resolver)
+            self.assertNotIn('the index broke', str(caught.exception))
+            self.assertIsNone(caught.exception.__cause__)
+        for error in (AccessDenied('denied'), RecordConflict('c'), RecordIntegrityError('i'), Indeterminate('x')):
+            with self.subTest(keeps=type(error).__name__), self.assertRaises(type(error)) as caught:
+                self.check(FakeRunner(), manifest_digests=raising(error))
+            self.assertIsNot(caught.exception, error)          # a new exception, with this module's text
+            self.assertEqual(str(caught.exception), 'TrustCheck: the manifest-digest resolver failed')
+        def interrupted(environment, artifact, digest):
+            raise KeyboardInterrupt('ctrl-c')
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            self.check(FakeRunner(), manifest_digests=interrupted)
+        self.assertEqual(caught.exception.args, ())
 
     def test_a_failed_per_arch_sbom_is_not_satisfied(self):
         # The amd64 SBOM (4th call) fails: the FakeRunner fails every spdx verify, but the index
@@ -231,19 +257,59 @@ class OptionBOfflineTrustTests(unittest.TestCase):
         self.assertEqual(set(locals_used[3:]), {views[AMD64_DIGEST], views[ARM64_DIGEST]})
 
     def test_a_subject_without_a_view_fails_closed(self):
-        # The amd64 subject has no pre-fetched view: the per-arch SBOM cannot be read -> not satisfied.
+        # The amd64 subject has no pre-fetched view: an absent input concludes nothing (X-5, #64).
         resolve, views = self._views()
         del views[AMD64_DIGEST]
-        conclusion = self._check(FakeRunner(), resolve)
-        self.assertFalse(conclusion.satisfied)
-        self.assertIn('absolute path', conclusion.detail)
+        runner = FakeRunner()
+        with self.assertRaises(Indeterminate) as caught:
+            self._check(runner, resolve)
+        self.assertIn('absolute path', str(caught.exception))
+        self.assertEqual(len(runner.calls), 3)   # the three index subjects ran; amd64, the first per-arch, never did
 
     def test_a_resolver_returning_a_colon_path_fails_closed(self):
         def resolve(environment, artifact, subject_digest):
             return '/opt/factory-v2/layouts/image-base-go1-26/' + subject_digest   # carries 'sha256:'
-        conclusion = self._check(FakeRunner(), resolve)
+        runner = FakeRunner()
+        with self.assertRaises(Indeterminate) as caught:
+            self._check(runner, resolve)
+        self.assertIn('without ":"', str(caught.exception))
+        self.assertEqual(runner.calls, [])
+
+    def test_x5_a_view_resolver_that_fails_keeps_the_port_class_or_is_indeterminate(self):
+        for error, kind in ((RuntimeError('broke'), Indeterminate), (AccessDenied('no'), AccessDenied)):
+            def resolve(environment, artifact, subject_digest, error=error):
+                raise error
+            with self.subTest(error=type(error).__name__), self.assertRaises(kind) as caught:
+                self._check(FakeRunner(), resolve)
+            self.assertEqual(str(caught.exception), 'TrustCheck: the local-layout resolver failed')
+
+    def test_x5_the_trusted_root_resolver_answers_the_path_or_concludes_nothing(self):
+        resolve, _ = self._views()
+        present = lambda: TRUSTED_ROOT   # noqa: E731
+        runner = FakeRunner()
+        conclusion = CosignTrustCheck(runner, self.accepted, manifest_digests=_resolver, local_layout=resolve,
+                                      trusted_root=present).check(Environment.DEV, self.producer, self.image,
+                                                                  REFERENCE)
+        self.assertTrue(conclusion.satisfied, conclusion.detail)
+        self.assertTrue(all(c.arguments[c.arguments.index('--trusted-root') + 1] == TRUSTED_ROOT
+                            for c in runner.calls))
+
+        def failing():
+            raise OSError('the file vanished')
+        for name, root in (('absent', lambda: None), ('relative', lambda: 'trusted_root.json'),
+                           ('a NUL', lambda: '/opt/x\x00'), ('not text', lambda: 7), ('a failure', failing)):
+            runner = FakeRunner()
+            with self.subTest(case=name), self.assertRaises(Indeterminate) as caught:
+                CosignTrustCheck(runner, self.accepted, manifest_digests=_resolver, local_layout=resolve,
+                                 trusted_root=root).check(Environment.DEV, self.producer, self.image, REFERENCE)
+            self.assertEqual(runner.calls, [])
+            self.assertNotIn('vanished', str(caught.exception))
+
+    def test_x5_a_cosign_that_ended_non_zero_over_present_inputs_stays_not_satisfied(self):
+        resolve, _ = self._views()
+        runner = FakeRunner(verify=1)   # the signature run ends non-zero, with every input present
+        conclusion = self._check(runner, resolve)
         self.assertFalse(conclusion.satisfied)
-        self.assertIn('without ":"', conclusion.detail)
 
     def test_local_layout_and_trusted_root_are_option_b_together(self):
         resolve, _ = self._views()
@@ -253,6 +319,8 @@ class OptionBOfflineTrustTests(unittest.TestCase):
             CosignTrustCheck(FakeRunner(), self.accepted, trusted_root=TRUSTED_ROOT)   # no resolver
         with self.assertRaises(ValueError):
             CosignTrustCheck(FakeRunner(), self.accepted, local_layout=resolve, trusted_root='relative')
+        with self.assertRaises(ValueError):
+            CosignTrustCheck(FakeRunner(), self.accepted, trusted_root=lambda: TRUSTED_ROOT)   # no resolver
 
 
 class ClassificationTests(unittest.TestCase):

@@ -528,16 +528,21 @@ class V3DatabaseTests(VerifierCase):
 
 class V4RecordOnEveryEndingTests(VerifierCase):
     def test_v4_the_record_is_present_in_failed(self):
-        for options in ({'index': Index(absent=True)}, {'index': Index(answer_digest=digest(7))},
-                        {'trust': Trust(Conclusion(False, 'no'))}):
+        # Since the D-P3 (#64), absence and a different digest end the call before any version is
+        # read: the record keeps the tools not determined, with the pins (CL-14 §4.4 item 4).
+        for options, read in (({'index': Index(absent=True)}, False), ({'index': Index(answer_digest=digest(7))}, False),
+                              ({'trust': Trust(Conclusion(False, 'no'))}, True)):
             with self.subTest(options=options):
                 self.build(**options)
                 results = self.verify()
                 self.assertIn(GateStatus.FAILED, {result.status for result in results})
                 record = self.record()
                 self.assertEqual(record.results, results)
-                self.assertEqual(record.cosign.executed, Reading('v3.1.3'))
-                self.assertTrue(record.vulnerability_db.identified)
+                self.assertEqual(record.cosign.executed.determined, read)
+                self.assertEqual(record.cosign.pinned, 'v3.1.3')
+                self.assertEqual(record.vulnerability_db.identified, read)
+                if read:
+                    self.assertEqual(record.cosign.executed, Reading('v3.1.3'))
 
     def test_v4_indeterminate_keeps_what_was_read_and_marks_the_rest(self):
         tools = ScriptedTools({('trivy', 'version'): ToolTimedOut('trivy')})
@@ -916,7 +921,8 @@ class F3R2DeclarationTests(VerifierCase):
 
     def test_f3r2_absence_and_a_different_digest_keep_their_results_with_nothing_run(self):
         # Item 3 of the request: the gates of these cases are the same with every proof declared
-        # and with none; only the versions differ, read before and not determined after.
+        # and with none. Since the D-P3 (#64), the index is read first, so in both cases no tool
+        # runs and no version is read, with or without the proofs (CL-14 §4.4 item 4).
         for case, index in (('absent', Index(absent=True)), ('mismatch', Index(answer_digest=digest(99)))):
             outcomes = {}
             for declared in (frozenset(Proof), frozenset()):
@@ -925,8 +931,8 @@ class F3R2DeclarationTests(VerifierCase):
                     results = self.verify()
                     outcomes[declared] = [(r.gate, r.status, r.detail) for r in results]
                     states = (self.record().cosign.executed.state, self.record().trivy.executed.state)
-                    self.assertEqual(states, ('READ', 'READ') if declared else ('NOT_DETERMINED', 'NOT_DETERMINED'))
-                    self.assertEqual(len(self.tools.calls), 2 if declared else 0)
+                    self.assertEqual(states, ('NOT_DETERMINED', 'NOT_DETERMINED'))
+                    self.assertEqual(len(self.tools.calls), 0)
                     self.assertEqual({r.status for r in results}, {GateStatus.FAILED})
             self.assertEqual(outcomes[frozenset(Proof)], outcomes[frozenset()])
 

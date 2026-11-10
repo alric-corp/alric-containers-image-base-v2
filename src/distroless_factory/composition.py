@@ -576,6 +576,7 @@ def _default_verifier(aws, session, configuration):
     from distroless_factory.adapters.verifier import ToolPins, VerifierDestination
     from distroless_factory.drivers.verifier_tools import SubprocessVerifierTools
     from distroless_factory.adapters.verifier import Tool
+    from distroless_factory.adapters.verifier_evidence import project
     destination = _registry_destination(aws, session, configuration)
     index = EcrIndexReader((destination,))
     registry_host = f'{configuration.account}.dkr.ecr.{configuration.region}.amazonaws.com'
@@ -585,6 +586,11 @@ def _default_verifier(aws, session, configuration):
     # Option B is on only when the pre-fetched layouts exist on the runner; otherwise no
     # confinement and no local layout, so TRUST and SCAN stay Indeterminate (fail-closed) as before.
     confinement, scan_layout, trust_layout, trusted_root = _option_b_confinement_and_layout()
+    # X-5 (#64): the TrustCheck reads no file, so the trusted root goes as a resolver, asked before
+    # each cosign run, that answers the path only while it is a regular file; otherwise the TRUST
+    # input is absent and the call is Indeterminate (CL-14 §8.4), never FAILED nor PASSED.
+    present_root = None if trusted_root is None else (
+        lambda path=trusted_root: path if os.path.isfile(path) else None)
     tools = SubprocessVerifierTools(((Tool.COSIGN, (VERIFIER_COSIGN_PATH,)),
                                      (Tool.TRIVY, (VERIFIER_TRIVY_PATH,))), confinement=confinement)
     verifier = build_dev_verifier(
@@ -593,8 +599,10 @@ def _default_verifier(aws, session, configuration):
         database_directory=VERIFIER_DATABASE_DIRECTORY,
         accepted_signer=AcceptedSigner(ACCEPTED_SIGNER_IDENTITY),
         manifest_digests=index.manifest_digests, local_layout=scan_layout,
-        trust_local_layout=trust_layout, trusted_root=trusted_root)
-    return BackendParts(verifier)
+        trust_local_layout=trust_layout, trusted_root=present_root)
+    # The evidence channel of CL-09 §9.9 (#64): the projection of this instance's records, read by
+    # the VerifierCallLog once per call. One verifier per composition, so one per invocation.
+    return BackendParts(verifier, verification_evidence=lambda: project(verifier.records()))
 
 
 _PLATFORM_ARCH = {'linux/amd64': 'amd64', 'linux/arm64': 'arm64'}
