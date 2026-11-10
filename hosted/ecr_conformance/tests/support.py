@@ -8,6 +8,8 @@
 * :class:`FakeEcr` answers the ECR JSON API from ``before-send``, so each answer goes through botocore's
   serialisation, parsing, retry handler and the CO-08 driver's markers, as a real answer would (CL-13
   PB-05). Its defaults follow the readings CL-13 assumes; switches give the other readings and the faults.
+  ``recorded_untagged=True`` answers DescribeImages for an untagged image in the shape the service gave in
+  the KI-10 window (no ``imageTags`` key), from ``fixtures/describe-images-untagged-child.json``.
 * :class:`FakeSts` answers ``GetCallerIdentity`` the same way.
 
 The credentials are the AWS documentation's examples. The account is the DEV account of D-A2, which the
@@ -51,6 +53,16 @@ CALLER_ARN = f'arn:aws:sts::{ACCOUNT}:assumed-role/{ROLE_NAME}/{SESSION}'
 REPOSITORY = rc.CONFORMANCE_REPOSITORY
 ABSENT = rc.ABSENT_REPOSITORY
 TARGET_PREFIX = 'AmazonEC2ContainerRegistry_V20150921.'
+UNTAGGED_CHILD = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fixtures',
+                              'describe-images-untagged-child.json')
+
+
+def recorded_untagged_detail(repository: str, digest: str) -> dict:
+    """The recorded DescribeImages entry of an untagged child, filled with the fake's account and ``repository``."""
+    with open(UNTAGGED_CHILD, encoding='ascii') as handle:
+        detail = json.load(handle)['imageDetail']
+    markers = {'<ACCOUNT>': ACCOUNT, '<REPOSITORY>': repository, '<DIGEST>': digest}
+    return {key: markers.get(value, value) if isinstance(value, str) else value for key, value in detail.items()}
 
 
 def argv(**changes) -> list:
@@ -206,7 +218,7 @@ class FakeEcr:
     def __init__(self, *, repositories=(REPOSITORY,), mutability='IMMUTABLE_WITH_EXCLUSION',
                  exclusions=(('WILDCARD', 'stable'),), identical_push='ImageAlreadyExistsException',
                  index_types_accepted=True, image_status=True, stale_reads=0, extra_message='',
-                 untagged_exists='ImageAlreadyExistsException'):
+                 untagged_exists='ImageAlreadyExistsException', recorded_untagged=False):
         self.repositories = {name: {'mutability': mutability, 'exclusions': exclusions} for name in repositories}
         self.images = {}       # (repository, digest) -> {'manifest', 'type', 'tags'}
         self.layers = set()    # (repository, digest)
@@ -220,6 +232,7 @@ class FakeEcr:
         self._stale = []
         self.extra_message = extra_message
         self.faults = []       # (operation, predicate(params), kind): 'lost-after', 'lost-before', (status, code)
+        self.recorded_untagged = recorded_untagged  # an untagged image reads back without imageTags, as recorded
 
     # --- plumbing ------------------------------------------------------------------------------------------
 
@@ -267,6 +280,8 @@ class FakeEcr:
 
     def _detail(self, repository, digest):
         image = self.images[(repository, digest)]
+        if self.recorded_untagged and not image['tags']:
+            return recorded_untagged_detail(repository, digest)
         detail = {'registryId': ACCOUNT, 'repositoryName': repository, 'imageDigest': digest,
                   'imageTags': sorted(image['tags']), 'imageSizeInBytes': len(image['manifest']),
                   'imageManifestMediaType': image['type']}
@@ -367,7 +382,7 @@ class FakeEcr:
                 self.images[holder]['tags'].discard(tag)
                 if tag == 'stable' and self.stale_reads:
                     old = self._detail(repository, holder[1])
-                    old['imageTags'] = sorted(old['imageTags'] + ['stable'])
+                    old['imageTags'] = sorted(old.get('imageTags', []) + ['stable'])
                     self._stale = [old] * self.stale_reads
         elif existing is not None and self.untagged_exists is not None:
             return self._err(400, self.untagged_exists, 'Image with digest already exists')

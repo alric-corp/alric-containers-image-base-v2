@@ -289,34 +289,51 @@ class AdmissionAndCleanupTests(s.OfflineCase):
         self.assertEqual(report['write_attempts'][0]['result'], 'CONFIRMED_RESPONSE')
         self.assertFalse(report['ownership_basis']['verified_by_harness'])
 
+    def predelete(self, change):
+        """The run with ``change`` applied to the pre-delete reading of S, once the cleanup started deleting."""
+        ecr = s.FakeEcr()
+        deleting = []
+        delete = ecr.BatchDeleteImage
+        def started(params):
+            deleting.append(True)
+            return delete(params)
+        ecr.BatchDeleteImage = started
+        describe = ecr.DescribeImages
+        def changed(params):
+            status, answer = describe(params)
+            if deleting and params['imageIds'] == [{'imageDigest': S.digest}] and status == 200:
+                if change == '500':
+                    return ecr._err(500, 'ServerException')
+                if change == 'missing-tags':
+                    answer['imageDetails'][0].pop('imageTags')
+                elif change == 'empty-tags':
+                    answer['imageDetails'][0]['imageTags'] = []
+                elif change == 'wrong-account':
+                    answer['imageDetails'][0]['registryId'] = '111122223333'
+                else:
+                    answer['imageDetails'] *= 2
+            return status, answer
+        ecr.DescribeImages = changed
+        code, report, _ = self.run_main(ecr)
+        return ecr, code, report
+
     def test_insufficient_predelete_read_preserves_target(self):
-        for change in ('missing-tags', 'wrong-account', 'extra-entry', '500'):
+        for change in ('wrong-account', 'extra-entry', '500'):
             with self.subTest(change=change):
-                ecr = s.FakeEcr()
-                deleting = []
-                delete = ecr.BatchDeleteImage
-                def started(params):
-                    deleting.append(True)
-                    return delete(params)
-                ecr.BatchDeleteImage = started
-                describe = ecr.DescribeImages
-                def changed(params):
-                    status, answer = describe(params)
-                    if deleting and params['imageIds'] == [{'imageDigest': S.digest}] and status == 200:
-                        if change == '500':
-                            return ecr._err(500, 'ServerException')
-                        if change == 'missing-tags':
-                            answer['imageDetails'][0].pop('imageTags')
-                        elif change == 'wrong-account':
-                            answer['imageDetails'][0]['registryId'] = '111122223333'
-                        else:
-                            answer['imageDetails'] *= 2
-                    return status, answer
-                ecr.DescribeImages = changed
-                code, report, _ = self.run_main(ecr)
+                ecr, code, report = self.predelete(change)
                 self.assertEqual(code, rc.EXIT_CLEANUP)
                 self.assertTrue(ecr.has(S.digest))
                 self.assertIn(S.digest, report['cleanup']['not_deleted'])
+
+    def test_a_predelete_read_without_tags_deletes_the_owned_target(self):
+        # Owner item 13 on #98: the service leaves imageTags out of an untagged image, so an absent key is no tag,
+        # as an empty list already was; no tag outside the expected ones, so the run deletes what it wrote.
+        for change in ('missing-tags', 'empty-tags'):
+            with self.subTest(change=change):
+                ecr, code, report = self.predelete(change)
+                self.assertEqual(code, rc.EXIT_OK)
+                self.assertFalse(ecr.has(S.digest))
+                self.assertIn(S.digest, report['cleanup']['confirmed_absent'])
 
 
 class ObservationTests(s.OfflineCase):

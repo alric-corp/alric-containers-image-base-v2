@@ -1,0 +1,13 @@
+{
+  "note": "One entry of the DescribeImages answer the service gave, in the KI-10 window of 2026-11-10 (#73), for a child manifest of a test index written without a tag: the before-delete reading of K-18 in report.json of run 42735858377 (artifact sha256:4ac9f8e1fa8f81b59eed213e079e0c3d868a32033772a978f861032d0b92264f). The key set is the recorded one, the same in the four retained children, with no imageTags. The account and repository are the harness markers, the digest is filled in by the test, and imagePushedAt is the recorded instant in the epoch form of the JSON protocol, read as UTC (the report kept it as the parsed datetime).",
+  "imageDetail": {
+    "artifactMediaType": "application/vnd.oci.image.config.v1+json",
+    "imageDigest": "<DIGEST>",
+    "imageManifestMediaType": "application/vnd.oci.image.manifest.v1+json",
+    "imagePushedAt": 1794274041.048,
+    "imageSizeInBytes": 2222,
+    "imageStatus": "ACTIVE",
+    "registryId": "<ACCOUNT>",
+    "repositoryName": "<REPOSITORY>"
+  }
+}

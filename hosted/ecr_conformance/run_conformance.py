@@ -1341,8 +1341,15 @@ class Run:
                               'value': 'OLD' if value.digest == old else 'OTHER', 'digest': value.digest})
             else:
                 unconcluded += 1
+                # Why the read did not conclude: the status and code of the remote answer, if any (error_pair),
+                # and the class of the deepest cause, as ``step`` reads it; never the free text of the error.
+                status, code = error_pair(value)
+                origin = value
+                while origin.__cause__ is not None:
+                    origin = origin.__cause__
                 reads.append({'index': index, 'spacing_ms': spacing, 'at': iso(self.now()),
-                              'value': type(value).__name__})
+                              'value': type(value).__name__, 'status': status, 'code': code,
+                              'class': type(origin).__name__})
         case.steps.append({'step': 'read series', 'reads': reads, 'fresh': fresh, 'stale': stale,
                            'unconcluded': unconcluded})
         return fresh, stale, unconcluded
@@ -1728,7 +1735,9 @@ class Run:
                 continue
             details = before.get('imageDetails') if ok == 'ok' and isinstance(before, dict) else None
             entry = details[0] if isinstance(details, list) and len(details) == 1 else None
-            tags = entry.get('imageTags') if isinstance(entry, dict) else None
+            # The service leaves imageTags out of an untagged image (a child of an index, written without a tag):
+            # an absent key is no tag. A present imageTags must still be a list of non-empty strings.
+            tags = entry.get('imageTags', []) if isinstance(entry, dict) else None
             expected_tags = {write['tag'] for write in self.write_attempts
                              if write['digest'] == digest and write['result'] == 'CONFIRMED_RESPONSE'
                              and write['tag'] is not None}
