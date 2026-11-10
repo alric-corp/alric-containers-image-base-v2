@@ -190,6 +190,21 @@ class EdgeTests(unittest.TestCase):
                 report = self.edge(name, Result.INCONCLUSIVE, [], {'plan': 'INDETERMINATE'})
                 self.assertIsNone(report.plan_status)
 
+    def test_b23_is_schema_2_without_its_verifier_section(self):
+        # §7.4 as amended: B-23 is the F-6 plan with ``schema_version`` 2 and the keys of 1. The version picks
+        # the keys (CL-09 §9.10 at 879b339f): the same document with ``verifier`` null reads as F-6, and with
+        # ``schema_version`` 3 it is still refused.
+        document = document_of(gates_scenario('B-23')['plan'])
+        self.assertEqual((document['schema_version'], 'verifier' in document), (2, False))
+        b23 = gates_observation('B-23')
+        two = read(b23, plan=replace(b23.plan, report=Read.of(body(dict(document, verifier=None)))))
+        self.assertIs(two.result, Result.FAILURE)
+        self.assertEqual(signals(two), signals(classify(contract(), gates_observation('F-6'))))
+        three = read(b23, plan=replace(b23.plan, report=Read.of(body(dict(document, schema_version=3,
+                                                                              verifier=None)))))
+        self.assertIs(three.result, Result.INCONCLUSIVE)
+        self.assertEqual(sh04(three)['plan']['reading'], 'INDETERMINATE')
+
     def test_b24_a_plan_before_the_last_write_is_not_current(self):
         report = self.edge('B-24', Result.INCONCLUSIVE, [], {'plan:gates': 'INDETERMINATE'})
         self.assertEqual(sh04(report)['plan:gates']['gates'], 'superseded')

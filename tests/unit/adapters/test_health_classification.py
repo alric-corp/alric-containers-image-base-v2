@@ -83,6 +83,47 @@ def no_plan(document, exit_code, kind, kind_type):
                     error={'kind': kind, 'type': kind_type, 'detail': 'x'})
 
 
+# CL-09 schema 2 (§9.2, §9.8 to §9.10 at 879b339f). The values are those of the example of §9.7.
+COSIGN = {'executed': '2.4.1', 'pinned': '2.4.1', 'source': 'RUNNING_TOOL'}
+TRIVY = {'executed': '0.58.0', 'pinned': '0.58.0', 'source': 'RUNNING_TOOL'}
+DATABASE = {'digest': None, 'downloaded_at': '2026-10-19T11:00:00.000000Z', 'source': 'RUNNING_TOOL',
+            'updated_at': '2026-10-19T08:00:00.000000Z', 'version': '2'}
+UNREAD = {'digest': None, 'downloaded_at': None, 'source': 'NOT_DETERMINED', 'updated_at': None, 'version': None}
+
+
+def evidence(cause=None, cosign=COSIGN, trivy=TRIVY, database=DATABASE):
+    return {'cause': cause, 'cosign': dict(cosign), 'trivy': dict(trivy), 'vulnerability_db': dict(database)}
+
+
+def verified(document, channel='PROVIDED', failed=None):
+    """``document`` in schema 2, with one call of ``verify`` per image of its plan's release, in order: TRUST and
+    SCAN PASSED, except the gate ``failed`` names for an artifact, ``{artifact: (gate, detail)}``."""
+    failed = failed or {}
+    calls = []
+    for sequence, image in enumerate(document['plan']['release']['images'], start=1):
+        gates = [{'detail': None, 'gate': 'TRUST', 'status': 'PASSED'},
+                 {'detail': None, 'gate': 'SCAN', 'status': 'PASSED'}]
+        if image['artifact'] in failed:
+            gate, detail = failed[image['artifact']]
+            gates[('TRUST', 'SCAN').index(gate)].update(status='FAILED', detail=detail)
+        calls.append({'environment': document['environment'], 'evidence': evidence() if channel == 'PROVIDED' else None,
+                      'gates': gates, 'image': dict(image), 'op_id': document['op_id'],
+                      'result': 'FAILED' if image['artifact'] in failed else 'PASSED', 'sequence': sequence})
+    return dict(document, schema_version=2, verifier={'calls': calls, 'channel': channel})
+
+
+def refused(document):
+    """The refusal of the barrier (CL-09 §9.9, item 6): the second call refused, exit 70 with DEFECT, no execution."""
+    two = verified(document)
+    first, second = two['verifier']['calls'][:2]
+    first.update(evidence=None)
+    second.update(result='DEFECT', gates=[], evidence=None)
+    two.update(exit_code=70, outcome='DEFECT', execution=None,
+               error={'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-6'},
+               verifier={'calls': [first, second], 'channel': 'REFUSED'})
+    return two
+
+
 class ReadTests(unittest.TestCase):
     def test_port_errors_map_to_the_classes_of_section_4(self):
         self.assertIs(Read.failed(AccessDenied('x')).status, ReadClass.UNAVAILABLE)
@@ -119,6 +160,9 @@ class ReportShapeTests(unittest.TestCase):
                                                              '"window": "janéla"'.encode('utf-8')))),
             'duplicate key': planned('H-3', Read.of(text.replace(b'{\n', b'{\n  "record": "operation-report",\n', 1))),
             'NaN': planned('H-3', Read.of(text.replace(b'"schema_version": 1', b'"schema_version": NaN'))),
+            'document is a list': planned('H-3', Read.of(b'[1, 2]\n')),
+            'NaN in schema two': planned('H-3', Read.of(body(dict(raw, schema_version=2, verifier=None)).replace(
+                b'"schema_version": 2', b'"schema_version": NaN'))),
             'not JSON': planned('H-3', Read.of(text[:-20])),
         }
         changes = {
@@ -126,7 +170,17 @@ class ReportShapeTests(unittest.TestCase):
             'extra top field': lambda d: d.update(trace='x'),
             'record': lambda d: d.update(record='plan-report'),
             'schema boolean': lambda d: d.update(schema_version=True),
-            'schema two': lambda d: d.update(schema_version=2),
+            # CL-09 §9.10: the version picks the keys, and no version is taken for another by tolerance.
+            'schema two without verifier': lambda d: d.update(schema_version=2),
+            'schema one with verifier': lambda d: d.update(verifier=None),
+            'schema boolean with verifier': lambda d: d.update(schema_version=True, verifier=None),
+            'schema three': lambda d: d.update(schema_version=3, verifier=None),
+            'schema zero': lambda d: d.update(schema_version=0),
+            'schema two as text': lambda d: d.update(schema_version='2', verifier=None),
+            'schema two as a float': lambda d: d.update(schema_version=2.0, verifier=None),
+            'schema missing': lambda d: d.pop('schema_version'),
+            'plan with a verifier section': lambda d: d.update(schema_version=2,
+                                                               verifier={'calls': [], 'channel': 'PROVIDED'}),
             'exit and outcome disagree': lambda d: d.update(outcome='DECLINED'),
             'exit and status disagree': lambda d: d.update(exit_code=1, outcome='DECLINED'),
             'unknown exit code': lambda d: d.update(exit_code=4, outcome='DONE'),
@@ -174,6 +228,9 @@ class ReportShapeTests(unittest.TestCase):
             'unknown class': lambda d: d['reconciliation']['operations'][0]['units'][0].update(classification='OPEN'),
             'unit field missing': lambda d: d['reconciliation']['operations'][0]['units'][0].pop('evidence'),
             'command': lambda d: (d.update(command='plan'), d['provenance']['arguments'].update(command='plan')),
+            'schema two without verifier': lambda d: d.update(schema_version=2),
+            'inspect with a verifier section': lambda d: d.update(schema_version=2,
+                                                                  verifier={'calls': [], 'channel': 'PROVIDED'}),
         }
         for name, change in changes.items():
             with self.subTest(case=name):
@@ -434,6 +491,265 @@ class CoherenceTests(unittest.TestCase):
     def test_a_plan_report_is_not_a_write_report(self):
         report = read(with_writes(observation('H-1'), {OP: invoked(report_of('H-1', 'plan'))}))
         self.assertEqual(sh04(report)[f'write-report:{OP}'], 'INDETERMINATE')
+
+
+def call(document, index=0):
+    return document['verifier']['calls'][index]
+
+
+def not_read(pinned):
+    return {'executed': None, 'pinned': pinned, 'source': 'NOT_DETERMINED'}
+
+
+class SchemaTwoTests(unittest.TestCase):
+    """CL-09 schema 2 dispatched by version (KI-33 §6, check 1, as amended; CL-09 §9.8 to §9.10 at 879b339f).
+
+    A schema 2 report with a well-formed ``verifier`` section reads as the same report in schema 1: the
+    section gives no signal. A section outside the form of §9.8, outside its minimal coherence with the
+    report, or with the channel ``NOT_PROVIDED`` makes the report INDETERMINATE."""
+
+    def promote(self, name):
+        return json.loads((FIXTURES / 'reports' / f'{name}.promote.json').read_bytes())
+
+    def classified(self, name, document):
+        return read(with_writes(observation(name), {OP: invoked(document)}))
+
+    def assert_read(self, name, one, two):
+        report = self.classified(name, two)
+        self.assertNotIn(f'write-report:{OP}', sh04(report))
+        self.assertEqual(render(report), render(self.classified(name, one)))
+
+    def assert_refused(self, name, document):
+        report = self.classified(name, document)
+        self.assertEqual(sh04(report)[f'write-report:{OP}'], 'INDETERMINATE')
+        self.assertNotIn('SA-01', {item.signal for item in report.findings})
+
+    def test_plan_and_inspect_read_as_in_schema_one(self):
+        plan = report_of('H-3', 'plan')
+        one = read(observation('H-3'), plan=planned('H-3', Read.of(body(plan))))
+        two = read(observation('H-3'), plan=planned('H-3', Read.of(body(dict(plan, schema_version=2, verifier=None)))))
+        self.assertIs(two.result, Result.HEALTHY)
+        self.assertEqual(render(two), render(one))
+        inspect = report_of('F-2', 'inspect')
+        one = read(observation('F-2'), inspect=Read.of(body(inspect)))
+        two = read(observation('F-2'), inspect=Read.of(body(dict(inspect, schema_version=2, verifier=None))))
+        self.assertNotIn('inspect', sh04(two))
+        self.assertEqual(render(two), render(one))
+
+    def test_a_promote_reads_as_in_schema_one(self):
+        cases = {
+            'H-1': verified(self.promote('H-1')),
+            'F-1': verified(self.promote('F-1'), failed={'python3-13': ('SCAN', 'critical finding')}),
+            'F-2': verified(self.promote('F-2')),
+        }
+        for name, two in cases.items():
+            with self.subTest(scenario=name):
+                self.assert_read(name, self.promote(name), two)
+
+    def test_the_refusal_of_the_barrier_reads_as_any_other_defect(self):
+        # CL-09 §9.9, item 6: exit 70 as another exception of §8.5, so SA-01 reads it (KI-33 §5.2).
+        two = refused(self.promote('H-1'))
+        report = self.classified('H-1', two)
+        self.assertIn(('SA-01', Outcome.FAILURE, str(OP)), found(report))
+        one = dict(two, schema_version=1, error=dict(two['error'], type='RuntimeError'))
+        del one['verifier']
+        self.assert_read('H-1', one, two)
+
+    def test_a_promote_without_the_evidence_channel_has_no_signal_in_this_cut(self):
+        # CL-09 §9.9, item 7: exit 2 with CONFIGURATION before any port, ``verifier`` null. The report is read
+        # and gives no signal; that signal is a later item of KI-33 and KI-34 (owner decision on #49, item 7).
+        two = dict(self.promote('H-1'), schema_version=2, verifier=None, exit_code=2, outcome='INVALID_INVOCATION',
+                   plan=None, gates=None, execution=None,
+                   error={'kind': 'CONFIGURATION', 'type': 'ConfigurationError', 'detail': 'x'})
+        report = self.classified('H-1', two)
+        self.assertNotIn(f'write-report:{OP}', sh04(report))
+        self.assertNotIn('SA-01', {item.signal for item in report.findings})
+
+    def test_not_provided_is_indeterminate(self):
+        # CL-09 §9.9, item 7: only the injected stand-in has no channel, and the absence of evidence is never
+        # success (owner decision on #49, item 7).
+        for calls in ('one per image', 'none'):
+            with self.subTest(calls=calls):
+                two = verified(self.promote('H-1'), channel='NOT_PROVIDED')
+                if calls == 'none':
+                    two['verifier']['calls'] = []
+                self.assert_refused('H-1', two)
+
+    def test_every_form_of_section_9_8_is_read(self):
+        def last(document, result, gates=None, **values):
+            # The third call ends the verification, as an exception of ``verify`` does (CL-09 §9.8).
+            document['verifier']['calls'] = document['verifier']['calls'][:3]
+            call(document, 2).update(result=result, gates=[] if gates is None else gates, evidence=evidence(**values))
+
+        def unread(cause):
+            return lambda d: last(d, 'INDETERMINATE', cause=cause, cosign=not_read('2.4.1'),
+                                  trivy=not_read('0.58.0'), database=UNREAD)
+
+        failed = [{'detail': 'image not found', 'gate': 'TRUST', 'status': 'FAILED'},
+                  {'detail': 'image not found', 'gate': 'SCAN', 'status': 'FAILED'}]
+        scan_failed = [{'detail': None, 'gate': 'TRUST', 'status': 'PASSED'},
+                       {'detail': 'critical finding', 'gate': 'SCAN', 'status': 'FAILED'}]
+        cases = {
+            'gates in the order SCAN, TRUST': lambda d: call(d)['gates'].reverse(),  # §9.9, item 8
+            'no call': lambda d: d['verifier'].update(calls=[]),
+            'the same image twice': lambda d: call(d, 1).update(image=dict(call(d)['image'])),
+            **{f'INDETERMINATE, {cause}': unread(cause) for cause in (
+                'INFRASTRUCTURE', 'TOOL_ABSENT', 'DB_UNIDENTIFIED', 'OUTPUT_UNREADABLE')},
+            'a tool not read and its pin unknown': lambda d: last(d, 'INDETERMINATE', cause='TOOL_ABSENT',
+                                                                  cosign=not_read(None)),
+            'a tool read and different from its pin': lambda d: last(
+                d, 'INDETERMINATE', cause='TOOL_VERSION_DIFFERS',
+                trivy={'executed': '0.59.0', 'pinned': '0.58.0', 'source': 'RUNNING_TOOL'}),
+            'the base not determined, SCAN FAILED': lambda d: last(d, 'FAILED', scan_failed, database=UNREAD),
+            'the base not determined, a date read': lambda d: last(
+                d, 'FAILED', scan_failed, database=dict(UNREAD, downloaded_at='2026-10-19T11:00:00.000000Z')),
+            'the base digest read': lambda d: call(d)['evidence']['vulnerability_db'].update(
+                digest='sha256:' + '0' * 64),
+            'the image absent: two FAILED and nothing run': lambda d: last(
+                d, 'FAILED', failed, cosign=not_read('2.4.1'), trivy=not_read('0.58.0'), database=UNREAD),
+            **{f'{result}, no gates': lambda d, result=result: last(
+                d, result, cosign=not_read('2.4.1'), trivy=not_read('0.58.0'), database=UNREAD)
+               for result in ('ACCESS_DENIED', 'STOPPED', 'DEFECT')},
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                two = verified(self.promote('F-2'))
+                change(two)
+                self.assert_read('F-2', self.promote('F-2'), two)
+
+    def test_the_calls_are_not_bound_to_the_execution_or_to_the_gates(self):
+        # Declared limit (owner decision on #49, item 7): the form only. Whether each call agrees with the units
+        # of ``execution`` and whether the evidence sustains each gate (C-6 (a) and (b)) are the barrier's,
+        # CL-09 §9.9, item 5. Here H-1 promoted every unit, and the third call says FAILED.
+        two = verified(self.promote('H-1'), failed={'python3-13': ('TRUST', 'TRUST refused.')})
+        call(two, 3).update(evidence=evidence(cosign=not_read('2.4.1')))
+        self.assert_read('H-1', self.promote('H-1'), two)
+
+    def test_malformed_verifier_sections(self):
+        def gates(document, *items):
+            call(document)['gates'] = [dict(item) for item in items]
+
+        trust = {'detail': None, 'gate': 'TRUST', 'status': 'PASSED'}
+        scan = {'detail': None, 'gate': 'SCAN', 'status': 'PASSED'}
+        cases = {
+            'section not an object': lambda d: d.update(verifier=[]),
+            'section without calls': lambda d: d['verifier'].pop('calls'),
+            'section with another key': lambda d: d['verifier'].update(order='x'),
+            'unknown channel': lambda d: d['verifier'].update(channel='ABSENT'),
+            'unknown channel without evidence': lambda d: (d['verifier'].update(channel='ABSENT'),
+                                                           [item.update(evidence=None)
+                                                            for item in d['verifier']['calls']]),
+            'channel in lower case': lambda d: d['verifier'].update(channel='provided'),
+            'channel null': lambda d: d['verifier'].update(channel=None),
+            'calls not a list': lambda d: d['verifier'].update(calls={}),
+            'call not an object': lambda d: d['verifier']['calls'].append('x'),
+            'call without image': lambda d: call(d).pop('image'),
+            'call with another key': lambda d: call(d).update(attempt=1),
+            'sequence from zero': lambda d: [item.update(sequence=item['sequence'] - 1)
+                                             for item in d['verifier']['calls']],
+            'sequence out of order': lambda d: (call(d).update(sequence=2), call(d, 1).update(sequence=1)),
+            'sequence boolean': lambda d: call(d).update(sequence=True),
+            'sequence as text': lambda d: call(d).update(sequence='1'),
+            'call of HOM': lambda d: call(d).update(environment='HOM'),
+            'call of another operation': lambda d: call(d).update(op_id='op-promote-r201-a1'),
+            'image without build tag': lambda d: call(d)['image'].pop('build_tag'),
+            'image as a repository URI': lambda d: call(d).update(
+                image='registry/image-base-go1-26@sha256:' + 'a' * 64),
+            'image outside the catalog': lambda d: call(d)['image'].update(artifact='nodejs'),
+            'image digest malformed': lambda d: call(d)['image'].update(digest='sha256:xyz'),
+            'image build tag malformed': lambda d: call(d)['image'].update(build_tag='latest'),
+            'unknown result': lambda d: call(d).update(result='ERROR'),
+            'unknown result without gates': lambda d: call(d).update(result='ERROR', gates=[]),
+            'result in lower case': lambda d: call(d).update(result='passed'),
+            'PASSED with TRUST only': lambda d: gates(d, trust),
+            'PASSED with TRUST twice': lambda d: gates(d, trust, trust),
+            'PASSED with a third gate': lambda d: gates(d, trust, scan, scan),
+            'PASSED with no gate': lambda d: gates(d),
+            'unknown gate': lambda d: gates(d, trust, dict(scan, gate='SIGN')),
+            'unknown gate status': lambda d: gates(d, trust, dict(scan, status='SKIPPED')),
+            'gate without detail': lambda d: call(d)['gates'][0].pop('detail'),
+            'PASSED gate with a detail': lambda d: gates(d, dict(trust, detail='ok'), scan),
+            'FAILED gate without detail': lambda d: (gates(d, dict(trust, status='FAILED'), scan),
+                                                     call(d).update(result='FAILED')),
+            'FAILED gate with an empty detail': lambda d: (gates(d, dict(trust, status='FAILED', detail=''), scan),
+                                                           call(d).update(result='FAILED')),
+            'PASSED with a FAILED gate': lambda d: gates(d, dict(trust, status='FAILED', detail='x'), scan),
+            'FAILED with both gates PASSED': lambda d: call(d).update(result='FAILED'),
+            'DEFECT with gates': lambda d: call(d).update(result='DEFECT'),
+            'INDETERMINATE with gates': lambda d: call(d).update(
+                result='INDETERMINATE', evidence=evidence(cause='INFRASTRUCTURE')),
+            'evidence null with PROVIDED': lambda d: call(d).update(evidence=None),
+            'evidence without trivy': lambda d: call(d)['evidence'].pop('trivy'),
+            'evidence with another tool': lambda d: call(d)['evidence'].update(grype=dict(TRIVY)),
+            'a cause with PASSED': lambda d: call(d)['evidence'].update(cause='INFRASTRUCTURE'),
+            'INDETERMINATE without a cause': lambda d: call(d).update(result='INDETERMINATE', gates=[]),
+            'unknown cause': lambda d: call(d).update(result='INDETERMINATE', gates=[],
+                                                      evidence=evidence(cause='TIMEOUT')),
+            'unknown tool source': lambda d: call(d)['evidence']['cosign'].update(source='CONFIGURATION'),
+            'tool without its pin key': lambda d: call(d)['evidence']['cosign'].pop('pinned'),
+            'a tool read without the version': lambda d: call(d)['evidence']['cosign'].update(executed=None),
+            'a tool read without the pin': lambda d: call(d)['evidence']['cosign'].update(pinned=None),
+            'a tool read with neither version': lambda d: call(d)['evidence']['cosign'].update(executed=None,
+                                                                                               pinned=None),
+            'a tool not read with a version': lambda d: call(d)['evidence']['cosign'].update(source='NOT_DETERMINED'),
+            'a version with a space': lambda d: call(d)['evidence']['cosign'].update(executed='2.4 1', pinned='2.4 1'),
+            'a version of 65 characters': lambda d: call(d)['evidence']['trivy'].update(executed='9' * 65,
+                                                                                        pinned='9' * 65),
+            'a version as a number': lambda d: call(d)['evidence']['trivy'].update(executed=2, pinned=2),
+            'read and different from the pin, PASSED': lambda d: call(d)['evidence']['cosign'].update(executed='2.4.2'),
+            'read and different from the pin, another cause': lambda d: call(d).update(
+                result='INDETERMINATE', gates=[], evidence=evidence(
+                    cause='INFRASTRUCTURE', cosign={'executed': '2.4.2', 'pinned': '2.4.1', 'source': 'RUNNING_TOOL'})),
+            'unknown base source': lambda d: call(d)['evidence']['vulnerability_db'].update(source='CACHE'),
+            'unknown base source without version': lambda d: call(d)['evidence']['vulnerability_db'].update(
+                source='CACHE', version=None),
+            'base version with a space': lambda d: call(d)['evidence']['vulnerability_db'].update(version='v 2'),
+            'base without digest key': lambda d: call(d)['evidence']['vulnerability_db'].pop('digest'),
+            'base read without the version': lambda d: call(d)['evidence']['vulnerability_db'].update(version=None),
+            'base not determined with a version': lambda d: call(d)['evidence']['vulnerability_db'].update(
+                source='NOT_DETERMINED'),
+            'base instant without microseconds': lambda d: call(d)['evidence']['vulnerability_db'].update(
+                updated_at='2026-10-19T08:00:00Z'),
+            'base instant in nanoseconds': lambda d: call(d)['evidence']['vulnerability_db'].update(
+                updated_at='2026-10-19T08:00:00.000000000Z'),
+            'base instant impossible': lambda d: call(d)['evidence']['vulnerability_db'].update(
+                downloaded_at='2026-13-45T08:00:00.000000Z'),
+            'base instant as a number': lambda d: call(d)['evidence']['vulnerability_db'].update(downloaded_at=0),
+            'base digest empty': lambda d: call(d)['evidence']['vulnerability_db'].update(digest=''),
+            'base digest as a number': lambda d: call(d)['evidence']['vulnerability_db'].update(digest=1),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                two = verified(self.promote('H-1'))
+                change(two)
+                self.assert_refused('H-1', two)
+
+    def test_refused_if_and_only_if_the_report_is_the_refusal_of_the_barrier(self):
+        def last_passed(document):
+            first, second = document['verifier']['calls']
+            document['verifier']['calls'] = [dict(second, sequence=1),
+                                             dict(first, sequence=2)]
+
+        def barrier_error(document):
+            document.update(exit_code=70, outcome='DEFECT', execution=None,
+                            error={'kind': 'DEFECT', 'type': 'VerifierEvidenceError', 'detail': 'C-6'})
+
+        h1 = self.promote('H-1')
+        cases = {
+            'another exception': lambda d: d['error'].update(type='RuntimeError'),
+            'with an execution': lambda d: d.update(execution=h1['execution']),
+            'the refused call not last': last_passed,
+            'no call': lambda d: d['verifier'].update(calls=[]),
+            'the refused call with gates': lambda d: call(d, 1).update(gates=call(verified(h1), 1)['gates']),
+            'a call with evidence': lambda d: call(d).update(evidence=evidence()),
+            'the barrier exception with PROVIDED': lambda d: (d.update(verified(h1)), barrier_error(d)),
+            'the barrier exception without a section': lambda d: d.update(verifier=None),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                two = refused(self.promote('H-1'))
+                change(two)
+                self.assert_refused('H-1', two)
 
 
 class CatalogEdgeTests(unittest.TestCase):
