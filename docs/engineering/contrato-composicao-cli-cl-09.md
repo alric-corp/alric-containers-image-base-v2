@@ -5,7 +5,7 @@
 | Data | 2026-10-23 |
 | Estado | CONSOLIDADO OFFLINE para publicação pelo integrador; CO-07 não iniciada, dependências e confirmações do owner preservadas |
 | Base | v2-00/claude-foundation no commit que publica este contrato (filho de 30235dd) |
-| Ponto de partida da CO-07 | o SHA do integrador que contiver o commit que publica este contrato (com a regra de fronteira do §2.3), integrar a CO-06 (CL-10 e CL-11) e depois a CO-05 (CL-08), na ordem da decisão E, e republicar este contrato com os nomes de classe dessas entregas no lugar dos papéis usados aqui ("o provedor de políticas por arquivo da CL-08", "os relógios da CL-08", "o driver S3 da CL-11", "a fábrica de clientes da CL-11") |
+| Ponto de partida da CO-07 | o SHA do integrador que contiver o commit que publica este contrato (com a regra de fronteira do §2.3), integrar a CO-06 (CL-10 e CL-11) e depois a CO-05 (CL-08), na ordem da decisão E, e republicar este contrato com os nomes de classe dessas entregas no lugar dos papéis da versão anterior: `FilePolicies` (CL-08), `SystemClock` e `FixedClock` (CL-08), `S3Transport` (CL-11) e `new_s3_client` (CL-11) |
 | Regras herdadas | [CL-05A](contrato-casos-de-uso-cl-05.md) §3, §4, §5.2 e §6 (G1); N2 de [`cenarios-adicionais-cl-05b.md`](cenarios-adicionais-cl-05b.md); [G2](contrato-evidencias-g2.md) §8.1, itens 1 (transporte: uma requisição por chamada, `StorageError`, `ResponseLost`, nenhuma outra exceção) e 6 (as quatro formas, o fallback e o defeito que propaga); [CL-07](contrato-adapters-s3-cl-07.md) §A; decisões do integrador de 2026-10-23 (nomes, produtor aceito, extra `aws` e capacidade `drivers/`, CL-08, CL-11, janelas e conferência de identidade) e decisões de alinhamento do integrador de 2026-10-23 (A: fronteiras; B: gates do destino; C: clientes, sessão e drivers; E: tarefas e ordem; G: resolução das pendências); [acordo](acordo-de-trabalho.md) §2, §8 e §11. O que este documento não diz, vale como lá |
 | Responsáveis | contrato: Claude (histórico); integração: Kiro Crew (acordo §13, owner 2026-10-24); implementação e testes: Kiro Crew (CO-07); demonstração offline pela CLI (M2-02, depois da CO-07, decisão E): Kiro Crew; revisão independente do preflight e dos gates: Codex (decisão C1 do owner de 2026-10-26: o Kiro Crew implementa e o Codex revisa; antes a implementação era do Codex e a revisão do Kiro) |
 | Gate de aceite | um só, na integração (§14): defeito material bloqueia; observação editorial ou melhoria vai para o backlog do [roadmap](roadmap-v2.md) §8, sem nova rodada |
@@ -22,7 +22,7 @@ Consolidação preparada pelo Codex na branch própria `v2-03/codex-aws-contract
   3. Gates do destino (§6.4): 401, 403, 5xx, resposta perdida ou não interpretável e status ou código sem linha própria são `NOT_CONCLUDED`; só um fato confirmado diferente do esperado é `FAILED`; `gates_passed` dá `None` sem nenhum check, `False` com algum `FAILED`, senão `None` com algum `NOT_CONCLUDED`, senão `True` (§6.2).
   4. Repositórios (§6.1): `check_destination` da CL-13, um `DescribeRepositories` por repositório, sobre os 16 artefatos do catálogo; a composição converte o `RepositoryCheck` no único registro de check, `DestinationCheck`.
   5. Clientes (§4.3): 10 s para conectar e 30 s para ler; `ignore_configured_endpoint_urls=True` e endpoint regional conferido no STS e no S3; `drivers/s3_configuration.py` instala, num cliente exclusivo de `new_s3_client`, os quatro mecanismos de um envio com as peças do `drivers/s3.py` da CL-11 e a lista `GetBucketVersioning` e `GetBucketPolicy`.
-  6. Erros de `drivers/sts.py` e `drivers/s3_configuration.py` (§5.1): a tabela do driver S3 da CL-11 (`ClientError` pela operação, `ResponseLost` pelo envio) mais a regra do marcador `before-parse`; o resto propaga como defeito (saída 70).
+  6. Erros de `drivers/sts.py` e `drivers/s3_configuration.py` (§5.1): a tabela de `S3Transport` (CL-11) (`ClientError` pela operação, `ResponseLost` pelo envio) mais a regra do marcador `before-parse`; o resto propaga como defeito (saída 70).
   7. Códigos de saída do §8, totais e sem sobreposição; relatório do §9, determinístico, com exatamente um documento JSON na saída padrão.
   8. Fronteiras publicadas pelo integrador (§2.3): só `composition` e os módulos de `drivers` importam `drivers`; os dois drivers desta CL importam só o que lhes foi concedido.
 - **Arquivos da CO-07** (§12.1). Novos em `src/distroless_factory/`: `composition.py`, `adapters/destination.py`, `drivers/sts.py` e `drivers/s3_configuration.py`; em `tests/unit/`: `test_composition.py`, `test_cli_operations.py`, `composition_fakes.py`, `adapters/test_destination.py`, `drivers/test_sts.py` e `drivers/test_s3_bucket_configuration.py`; `tests/fixtures/config/dev.toml` e os 12 arquivos de `tests/fixtures/cli/` (§11.2). Alterado, por delegação: `src/distroless_factory/cli.py`. Nunca `tests/architecture/**`, `pyproject.toml`, `ports.py`, `policies/**` nem os `__init__.py`.
@@ -64,7 +64,7 @@ Fora, com o destino de cada item: §16.
 | `src/distroless_factory/cli.py` (alterado) | ponto de entrada | biblioteca padrão; `catalog`, `lifecycle`, `adapters`; `composition` só dentro dos comandos operacionais, como já faz com o catálogo (`cli.py` L85-86) | argumentos, resolução da release, fluxo dos comandos, relatório, resumo e código de saída |
 | `src/distroless_factory/adapters/destination.py` (novo) | capacidade pura `adapters` | o que `adapters` já pode: `lifecycle`, `datetime`, `hashlib`, `json` e `PURE_STDLIB` (`30235dd`) | interpretação dos checks do bucket de registros e agregação dos gates |
 | `src/distroless_factory/drivers/sts.py` (novo) | `drivers` (`DRIVER_CAPABILITIES`; concessão própria em `DRIVER_MODULES`, §2.3) | `drivers`, `adapters`, `lifecycle` e `PURE_STDLIB`; de terceiros, `boto3`, `botocore` e `urllib3` | sessão do perfil nomeado e `GetCallerIdentity` |
-| `src/distroless_factory/drivers/s3_configuration.py` (novo) | `drivers` (`DRIVER_CAPABILITIES`; concessão própria em `DRIVER_MODULES`, §2.3) | `drivers` (as peças do driver S3 da CL-11), `adapters`, `lifecycle`, `PURE_STDLIB` e `threading`; de terceiros, `boto3`, `botocore` e `urllib3` | `GetBucketVersioning` e `GetBucketPolicy` |
+| `src/distroless_factory/drivers/s3_configuration.py` (novo) | `drivers` (`DRIVER_CAPABILITIES`; concessão própria em `DRIVER_MODULES`, §2.3) | `drivers` (as peças de `drivers/s3.py`: `S3CallGuard`, `S3CallScope` e `TransportDefect`), `adapters`, `lifecycle`, `PURE_STDLIB` e `threading`; de terceiros, `boto3`, `botocore` e `urllib3` | `GetBucketVersioning` e `GetBucketPolicy` |
 
 A sessão fica em `drivers/sts.py` (`open_session`, §4.4); a CL-11 não abre sessão. O `drivers/s3.py` da CL-11 (CO-06) expõe `client_config(region)`, `new_s3_client(session, region)` e as peças reutilizáveis dos quatro mecanismos de um envio, que `drivers/s3_configuration.py` usa (§4.3; decisão C).
 
@@ -111,7 +111,7 @@ Uma concessão nova é mudança do integrador: se a implementação precisar de 
 | `schema_version` | inteiro | sim | exatamente `1`; tipo `int`, nunca booleano (`true` é lido como `True`, que é `int` no Python, V-03) |
 | `environments` | tabela | sim | chaves só `DEV` e `HOM` (valores de `Environment`); pelo menos uma |
 | `environments.<ENV>.account` | texto | sim | `^[0-9]{12}$` (texto: uma conta pode começar com zero) e igual à conta do ambiente na tabela fixa (O-12, abaixo) |
-| `….region` | texto | sim | `^[a-z]{2}-[a-z]+-[0-9]$`, o mesmo padrão do construtor do driver S3 da CL-11 (decisão C), e igual à região do ambiente na tabela fixa (O-12, abaixo) |
+| `….region` | texto | sim | `^[a-z]{2}-[a-z]+-[0-9]$`, o mesmo padrão do construtor de `S3Transport` (decisão C), e igual à região do ambiente na tabela fixa (O-12, abaixo) |
 | `….profile` | texto | sim | perfil nomeado da configuração AWS disponível ao processo (na execução real, no runner); `^[A-Za-z0-9][A-Za-z0-9._@+=,-]{0,127}$`; nunca `default`, sem distinguir caixa |
 | `….role_arn` | texto | sim | `^arn:aws:iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_-]{1,64})$`: sem caminho, e a conta do ARN é `account` (V-12; pesquisa infra `IAM-08`) |
 | `….policies_dir` | texto | sim | caminho não vazio, sem NUL; relativo ao diretório do arquivo de configuração, nunca ao diretório corrente; a composição o resolve para caminho absoluto antes de construir o `PolicyDirectory` da CL-08, que recusa raiz relativa (decisão C; §4.2, passo 5) |
@@ -119,7 +119,7 @@ Uma concessão nova é mudança do integrador: se a implementação precisar de 
 | `….fixed_now` | data-hora com deslocamento | só com `clock = "fixed"` | `tzinfo` definido (data-hora local é recusada, V-03); convertida para UTC; proibida com `system` |
 | `….authorized_window` | texto | não | `^[a-z0-9][a-z0-9-]{2,62}$` |
 | `….records.bucket` | texto | sim | 3 a 63 caracteres de `[a-z0-9-]`, começando e terminando com letra ou dígito, sem `--` |
-| `….records.base_prefix` | texto | sim | `""` ou segmentos de `[A-Za-z0-9._-]+`, cada um terminado por `/`, sem `.` nem `..`, até 256 caracteres; se a regra do driver S3 da CL-11 for mais estrita, vale a dela |
+| `….records.base_prefix` | texto | sim | `""` ou segmentos de `[A-Za-z0-9._-]+`, cada um terminado por `/`, sem `.` nem `..`, até 256 caracteres; se a regra de `S3Transport` (CL-11) for mais estrita, vale a dela |
 | `….records.policy_deny_sids` | lista de textos | sim | 1 a 32 itens distintos, cada um `^[A-Za-z0-9]{1,128}$` (V-13) |
 | `….registry.repository_prefix` | texto | sim | em DEV, exatamente `image-base-`, o prefixo do helper `image_base_repositories` (CL-13 §4.1) e do ARN `repository/image-base-*` da policy operator (CL-10 §4.7); outro valor é `ConfigurationError` com o caminho pontuado, antes de qualquer porta. Em HOM, `prefixo + artefato` mantém a validação lexical de nome ECR (2 a 256 caracteres, DR-04), sem autorizar a operação HOM, que continua fora desta fatia |
 
@@ -330,7 +330,7 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
 ```
 
 - `parse_configuration` é a única função que valida a configuração; os construtores das dataclasses não validam, e só os testes as constroem diretamente (o `stand_in` do §11.1).
-- `aws=None` usa os drivers reais, importados só dentro de `compose`: `open_session` e `caller_identity` de `drivers/sts.py` (§5.1), `records_transport` com o driver S3 da CL-11, que implementa `ReceiptTransport` e `StateTransport`, e `bucket_configuration` com `S3BucketConfiguration` (§6.3). Os dois últimos criam cada um o próprio cliente S3, exclusivo, por `new_s3_client(session, region)` da CL-11 (§4.3).
+- `aws=None` usa os drivers reais, importados só dentro de `compose`: `open_session` e `caller_identity` de `drivers/sts.py` (§5.1), `records_transport` com `S3Transport` (CL-11), que implementa `ReceiptTransport` e `StateTransport`, e `bucket_configuration` com `S3BucketConfiguration` (§6.3). Os dois últimos criam cada um o próprio cliente S3, exclusivo, por `new_s3_client(session, region)` da CL-11 (§4.3).
 - `backends=None` usa `{'releases': None, 'registry': None, 'verifier': None}`. CL-12, CL-13 e CL-14 preenchem esta tabela com seus construtores; nenhuma delas muda a CLI. `checks` são chamáveis sem argumento que devolvem `DestinationCheck`.
 
 ### 4.2 Ordem
@@ -341,7 +341,7 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
 4. **Backends:** cada porta tem construtor. Faltando algum, `ConfigurationError` que nomeia todos os ausentes e o contrato de cada um, por exemplo `configuration: AWS mode cannot be composed yet: no backend for releases (CL-12), registry (CL-13), verifier (CL-14)`. Nenhum driver foi importado até aqui.
 5. **Políticas:** a composição resolve `policies_dir` para caminho absoluto, a partir do diretório do arquivo de configuração (§3.2), e o provedor por arquivo da CL-08 carrega o snapshot pelo `PolicyDirectory` dessa raiz absoluta e devolve os SHA-256 dos arquivos que leu (`provenance`, CL-08). O erro de configuração da CL-08 vira `ConfigurationError`, com a causa em `__cause__`. A composição nunca relê os arquivos para calcular digests.
 6. **Preflight** (§5): `aws.open_session(configuration.profile, configuration.region)` fixa a sessão antes de qualquer cliente ou credencial (§4.4); a primeira rede da invocação: uma única `GetCallerIdentity` e, antes dela, as requisições do provedor de credenciais do perfil (para o perfil web identity do §3.4, uma `AssumeRoleWithWebIdentity`; §4.4).
-7. **Montagem**, sem chamada nenhuma (criar cliente não envia requisição): o driver S3 da CL-11 com `bucket`, `base_prefix` e o dono esperado (`account`), se a CL-11 o pedir; `S3UnitStates` e `S3TerminalReceipts` sobre **o mesmo** transporte, como na KI-06; o relógio da CL-08 (`SystemClock`, ou `FixedClock(fixed_now)`); os três backends; os checks do §6.
+7. **Montagem**, sem chamada nenhuma (criar cliente não envia requisição): `S3Transport` com `bucket`, `base_prefix` e o dono esperado (`account`), se a CL-11 o pedir; `S3UnitStates` e `S3TerminalReceipts` sobre **o mesmo** transporte, como na KI-06; o relógio (`SystemClock`, ou `FixedClock(fixed_now)`); os três backends; os checks do §6.
 8. `LifecyclePorts(...)`, cuja construção confere o tipo de cada porta (`usecases.py` L79-95), e `Composition`.
 
 **Invariantes:** nenhuma rede antes do passo 6; no passo 6, uma única `GetCallerIdentity` e as requisições do provedor de credenciais do perfil, todas com uma tentativa e no endpoint STS regional (§4.4, V-17); nenhuma chamada de porta dentro de `compose`; os checks do destino só rodam quando a CLI chama `destination()` (§6.2). "Uma única requisição STS" não é invariante possível: o perfil web identity do §3.4 chama `AssumeRoleWithWebIdentity` antes da `GetCallerIdentity`; um perfil IAM local pode chamar `AssumeRole`. Ambos os clientes internos recebem a configuração fixada na sessão do §4.4, não apenas o `Config` do cliente de preflight (V-17/V-20 para a sondagem histórica de `AssumeRole`).
@@ -425,7 +425,7 @@ def caller_identity(session: object, region: str) -> object:
 
 `StorageError` e `ResponseLost` são os de `adapters/s3_receipts.py`, importados, não duplicados, como já faz `s3_states.py`. O julgamento é puro, em `composition.judge_identity(answer, configuration) -> Preflight`.
 
-**Tradução de erros de `drivers/sts.py` e `drivers/s3_configuration.py` (decisão C).** É a tabela do driver S3 da CL-11, sem linha própria desta CL:
+**Tradução de erros de `drivers/sts.py` e `drivers/s3_configuration.py` (decisão C).** É a tabela de `S3Transport` (CL-11), sem linha própria desta CL:
 - `ClientError` cujo `operation_name` é a operação chamada vira `StorageError(status, code, message)`, com os valores da resposta (BC-01): `response.ResponseMetadata` e `response.Error` são dicionários, `type(HTTPStatusCode) is int` (sem impor faixa nova; `bool` é recusado), `Error.Code` é `str`, inclusive vazio; `Error.Message`, se ausente, vira `''`, e, se presente, é `str`. Estrutura ou tipo ilegível é o defeito `TransportDefect` da CL-11, com o `ClientError` em `__cause__`. O `ClientError` de outra operação, como a `AssumeRole` ou a `AssumeRoleWithWebIdentity` do provedor de credenciais, propaga (pesquisa infra `RTY-09`);
 - uma exceção do conjunto `ResponseLost` da CL-11 (`ConnectionError`, `HTTPClientError`, `IncompleteReadError`, `FlexibleChecksumError` e `ResponseParserError` do botocore, e `urllib3.exceptions.HTTPError`) vira `ResponseLost` só se esta chamada enviou o pedido, registrado no `before-send` do próprio cliente; sem envio, propaga (NX-01);
 - `AttributeError`, `TypeError` ou `ValueError` levantados pela chamada do SDK depois que o marcador `before-parse` disparou viram `ResponseLost`: é o corpo que o botocore não consegue analisar. Antes do marcador, propagam como defeito. O marcador é desligado antes de cada chamada, e só a chamada do SDK fica dentro do `try` (regra do marcador, CL-13);
@@ -520,7 +520,7 @@ class S3BucketConfiguration:
     def __init__(self, client: object, bucket: str, expected_owner: str, region: str) -> None: ...
 ```
 
-O construtor confere o cliente como o construtor do driver S3 da CL-11 o confere, sem nenhuma requisição (serviço `s3`, região igual a `region`, tentativas, tempos e `meta.endpoint_url` igual a `https://s3.<region>.amazonaws.com`), e só então instala os quatro mecanismos (§4.3). A tradução de erros é a do §5.1, com `status = e.response['ResponseMetadata']['HTTPStatusCode']`, `code = e.response['Error']['Code']` e `message = e.response['Error'].get('Message', '')` (BC-01). O driver não interpreta a resposta: o botocore não valida respostas (RP-01), e a conferência de tipo e presença é do adapter.
+O construtor confere o cliente como o construtor de `S3Transport` o confere, sem nenhuma requisição (serviço `s3`, região igual a `region`, tentativas, tempos e `meta.endpoint_url` igual a `https://s3.<region>.amazonaws.com`), e só então instala os quatro mecanismos (§4.3). A tradução de erros é a do §5.1, com `status = e.response['ResponseMetadata']['HTTPStatusCode']`, `code = e.response['Error']['Code']` e `message = e.response['Error'].get('Message', '')` (BC-01). O driver não interpreta a resposta: o botocore não valida respostas (RP-01), e a conferência de tipo e presença é do adapter.
 
 ### 6.4 Matriz dos checks do bucket
 
@@ -699,7 +699,7 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
 | Campo | Tipo | Valor |
 | --- | --- | --- |
 | `record` | texto | `operation-report` |
-| `schema_version` | inteiro | `1` |
+| `schema_version` | inteiro | `2` (§9.10) |
 | `command` | texto | `plan`, `promote` ou `reconcile` |
 | `environment` | texto | `DEV` ou `HOM` |
 | `op_id` | texto | `--op-id` |
@@ -714,6 +714,9 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
 | `execution` | objeto ou `null` | §9.5 |
 | `reconciliation` | objeto ou `null` | §9.5 |
 | `error` | objeto ou `null` | `{"kind", "type", "detail"}`: `kind` do §8.5 (mais `PLAN`, `GATES` e `RECONCILE`), `type` o nome da classe da exceção ou `null`, `detail` a mensagem |
+| `verifier` | objeto ou `null` | §9.8: as chamadas de `verify` da invocação, com as versões das ferramentas e a identificação da base de vulnerabilidades; `null` quando nenhuma chamada era possível |
+
+**Versão do esquema.** O relatório de `schema_version` 2 é o de `schema_version` 1 mais a chave `verifier`; nenhuma outra chave, tipo ou regra muda, inclusive o bloco `executor` (§9.3). A fatia 1 da CO-07 emite `schema_version` 1, sem `verifier`, pela redação anterior deste contrato; a partir da fatia 2, a CLI emite só `schema_version` 2. A compatibilidade com os consumidores está no §9.10.
 
 ### 9.3 Procedência (M2-11)
 
@@ -767,7 +770,7 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
 
 ### 9.7 Exemplo (abreviado)
 
-`promote` sobre o arranjo de D-02, com composição injetada; valores sintéticos do arranjo da KI-06, com o nome/ARN da role e a sessão de exemplo atualizados à decisão OIDC; trechos omitidos marcados com `…`. Os bytes exatos ficam nas fixtures (§11.2).
+`promote` sobre o arranjo de D-02, com composição injetada; valores sintéticos do arranjo da KI-06, com o nome/ARN da role e a sessão de exemplo atualizados à decisão OIDC; trechos omitidos marcados com `…`. Os bytes exatos ficam nas fixtures (§11.2). Os gates aparecem na ordem em que o fake dos casos de uso e o backend da KI-20 os devolvem, `TRUST` e depois `SCAN`; o relatório repete a ordem devolvida, e nenhuma ordem é exigida (§9.9, item 8).
 
 ```text
 {
@@ -822,10 +825,99 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
                  "finished_at": "…", "operator": "github-r200-a1", "policies": […], "started_at": "…"},
   "reconciliation": null,
   "record": "operation-report",
-  "schema_version": 1,
+  "schema_version": 2,
+  "verifier": {
+    "calls": [
+      {"environment": "DEV", "evidence": {"cause": null,
+                                           "cosign": {"executed": "2.4.1", "pinned": "2.4.1", "source": "RUNNING_TOOL"},
+                                           "trivy": {"executed": "0.58.0", "pinned": "0.58.0", "source": "RUNNING_TOOL"},
+                                           "vulnerability_db": {"digest": null, "downloaded_at": "2026-10-19T11:00:00.000000Z",
+                                                                "source": "RUNNING_TOOL", "updated_at": "2026-10-19T08:00:00.000000Z",
+                                                                "version": "2"}},
+       "gates": [{"detail": null, "gate": "TRUST", "status": "PASSED"}, {"detail": null, "gate": "SCAN", "status": "PASSED"}],
+       "image": {"artifact": "go1-26", "build_tag": "…", "digest": "sha256:…2714"},
+       "op_id": "op-promote-r200-a1", "result": "PASSED", "sequence": 1},
+      {"environment": "DEV", "evidence": {…}, "gates": [{"detail": "TRUST refused.", "gate": "TRUST", "status": "FAILED"},
+                                                         {"detail": null, "gate": "SCAN", "status": "PASSED"}],
+       "image": {"artifact": "python3-13", …}, "op_id": "op-promote-r200-a1", "result": "FAILED", "sequence": 3},
+      …
+    ],
+    "channel": "PROVIDED"
+  },
   "window": "dev-2026102401"
 }
 ```
+
+### 9.8 A seção `verifier`
+
+Emenda da P-2, forma 1 (escolha do owner registrada nos Issues da CL-14 e da CO-07). Ela define a chave, a versão do esquema, o vínculo de cada registro com uma chamada de `verify`, uma imagem e um ambiente, e onde aparece `Indeterminate`. Os campos de versão e de identificação da base de vulnerabilidades seguem o §4 do contrato da [CL-14](contrato-verificador-artefatos-cl-14.md) (`docs/engineering/contrato-verificador-artefatos-cl-14.md`); este contrato não interpreta o valor (a suficiência da identificação e a idade aceitável da base são da KI-20 e da DEC-23).
+
+**Forma.** `{"calls": [...], "channel": "PROVIDED" | "NOT_PROVIDED" | "REFUSED"}`.
+
+- `verifier` é `null` em `plan`, em `reconcile` e em toda invocação que termina antes de a composição existir (saída 2 até o §4.2, passo 8, inclusive a recusa por canal ausente do §9.9, item 7). Em `promote`, com a composição criada, é objeto. `plan` e `reconcile` nunca chamam `verify`.
+- `channel` diz de onde veio a evidência: `PROVIDED` (o backend entregou evidência de cada chamada e a barreira do §9.9 aceitou todas), `NOT_PROVIDED` (verificador injetado sem canal de evidência, como os fakes dos casos de uso; só com o dublê do §9.9, item 7, nunca com o backend real em `promote`) ou `REFUSED` (a barreira do §9.9 recusou uma chamada).
+- `calls` é `[]` quando nenhuma chamada foi feita. Imagem sem registro significa que não houve chamada para ela; nunca significa `PASSED`.
+
+**Cada chamada**, na ordem em que ocorreu (a mesma imagem pode repetir-se em tentativas diferentes):
+
+| Chave | Tipo | Conteúdo |
+| --- | --- | --- |
+| `sequence` | inteiro | 1, 2, 3…, a ordem das chamadas na invocação |
+| `environment` | texto | o ambiente da invocação |
+| `op_id` | texto | a operação da invocação |
+| `image` | objeto | `{"artifact", "build_tag", "digest"}` da imagem verificada (§9.4); nunca o URI do repositório |
+| `result` | texto | `PASSED`, `FAILED`, `INDETERMINATE`, `ACCESS_DENIED`, `STOPPED` (`RecordConflict` ou `RecordIntegrityError`) ou `DEFECT` (qualquer outra exceção, inclusive a recusa da barreira do §9.9) |
+| `gates` | lista | `{"gate", "status", "detail"}` de cada `GateResult` devolvido, na ordem devolvida, sem reordenar; `detail` só em `FAILED`, o mesmo texto que o caso de uso recebe; `[]` quando a chamada levantou exceção ou foi recusada pela barreira |
+| `evidence` | objeto ou `null` | `null` com `channel` diferente de `PROVIDED`; senão o objeto abaixo |
+
+**Derivação do `result`.** Numa chamada que devolveu uma tupla, a cobertura exata é pré-condição do resultado: antes de atribuí-lo, a barreira do §9.9 confere que a tupla tem exatamente um `TRUST` e um `SCAN` (C-7), ligados ao artefato e ao digest da imagem chamada (C-4). Só então `result` é `FAILED`, se algum dos dois é `FAILED`, ou `PASSED`, se os dois são `PASSED`. Cobertura ausente, parcial ou duplicada (tupla vazia, só `TRUST`, só `SCAN`, gate repetido, elemento a mais ou de outra imagem) nunca recebe `PASSED` nem `FAILED`: a barreira recusa a chamada, que fica `DEFECT`, com `gates` `[]`. `INDETERMINATE` é a exceção `Indeterminate` do `verify` (CL-14 §2.3): o caso de uso encerra a tentativa com `PORT_ERROR` e saída 3 (§8), e nenhuma imagem posterior é verificada.
+
+**`evidence`:** `{"cause", "cosign", "trivy", "vulnerability_db"}`.
+
+- `cosign` e `trivy`: `{"source", "pinned", "executed"}`. `pinned` é a versão pinada pelo adapter (CL-14 §4.2, item 4; o mecanismo de pinagem é da KI-20), conhecida pelo backend com ou sem execução; `executed` é a versão lida da ferramenta em execução (CL-14 §4.2, item 1). `source` diz só de onde veio `executed`: `RUNNING_TOOL` (lida da ferramenta em execução; `executed` e `pinned` não nulos) ou `NOT_DETERMINED` (não lida; `executed` é `null`). `NOT_DETERMINED` não anula `pinned`: o pino conhecido é preservado, por exemplo `{"source": "NOT_DETERMINED", "pinned": "2.4.1", "executed": null}`, e `pinned` só é `null` quando o backend não o conhece; nenhum dos dois é inferido. São três estados distintos: não lida (`NOT_DETERMINED`, `executed` `null`); lida e igual ao pino (`RUNNING_TOOL`, `executed` igual a `pinned`); lida e divergente (`RUNNING_TOOL`, `executed` diferente de `pinned`), válida só em `INDETERMINATE` com `TOOL_VERSION_DIFFERS` (CL-14 §4.2, item 4).
+- `vulnerability_db`: `{"source", "version", "updated_at", "downloaded_at", "digest"}`. A base não tem `pinned`, e nenhum valor dela vem da configuração. `source` diz se a versão foi lida da ferramenta em execução: `RUNNING_TOOL` (`version` não nulo) ou `NOT_DETERMINED` (`version` é `null`). `updated_at`, `downloaded_at` e `digest` são os valores lidos, ou `null` quando a ferramenta não os oferece ou não foram lidos, e nunca são inventados; com `NOT_DETERMINED`, um metadado efetivamente lido continua registrado. Uma base inteiramente não determinada é `{"digest": null, "downloaded_at": null, "source": "NOT_DETERMINED", "updated_at": null, "version": null}`, sem versão nem datas inventadas. Base sem versão identificável quando a chamada devolve `SCAN` `PASSED` é recusada pelo §9.9 (C-6).
+- `cause`: não nulo só quando `result` é `INDETERMINATE`, do conjunto fechado `INFRASTRUCTURE`, `TOOL_ABSENT`, `TOOL_VERSION_DIFFERS`, `DB_UNIDENTIFIED`, `OUTPUT_UNREADABLE` (as situações de `Indeterminate` do CL-14 §2.3 e §4.2). Num `INDETERMINATE` o registro traz o que foi lido; o que não foi lido fica `NOT_DETERMINED`, com `executed` `null` e o pino conhecido preservado nas ferramentas, e com `version` `null` na base.
+- Texto de versão: `[A-Za-z0-9._+-]{1,64}`. Instantes no formato do §9.4.
+- A projeção dos registros do backend nestes campos (por exemplo, leituras feitas antes e depois do scan) é do backend (CL-14 e KI-20); a composição confere só a forma e a coerência do §9.9.
+
+**Nunca no relatório** (acréscimo ao §9.3): tokens, credenciais de registro, linhas de comando, saída bruta das ferramentas, o caminho do diretório de configuração isolado (L-20), URLs de registro e caminhos locais.
+
+**Limite declarado.** O texto livre de `detail` é responsabilidade do backend (CL-14 §2.3 e §5.1, item 4). A composição confere a forma e a coerência da evidência, mas não prova a ausência de segredo no texto.
+
+### 9.9 Canal de evidência e composição
+
+O `ArtifactVerifier` continua com a assinatura do §4.1 e do contrato dos casos de uso; nenhuma porta, caso de uso ou tipo do modelo muda.
+
+1. **Decorador e barreira preventiva.** A composição envolve o `ArtifactVerifier` do backend num decorador, `VerifierCallLog`, que implementa a mesma porta. Em cada chamada ele registra, antes de delegar, a identidade da chamada: `sequence`, o ambiente e a imagem recebidos e o `op_id` da invocação, que ele recebe da composição. Depois que o backend devolve ou levanta, e antes de entregar qualquer coisa ao caso de uso, aplica a barreira do item 5 a essa chamada. Se a barreira aceita, devolve exatamente a mesma tupla (os mesmos objetos, na mesma ordem) ou relança exatamente a mesma exceção. Se recusa, levanta `VerifierEvidenceError`, encadeada à exceção do backend quando houver; o caso de uso nunca recebe os gates da chamada recusada. Com todas as chamadas aceitas, o caso de uso se comporta de forma idêntica com ou sem o decorador.
+2. Módulo novo e puro, `adapters/verifier_report.py` (dentro das fronteiras do §2.3, como `adapters/destination.py`): os tipos de evidência, o `VerifierCallLog`, a barreira e `VerifierEvidenceError`. Esta não é `PortError` nem `ValueError`, nem subclasse delas, para que o caso de uso não a converta (`execute_promotion` só captura essas duas, `usecases.py` L461-464).
+3. Extensões aditivas dos tipos do §4.1, declaradas aqui porque o texto do §4.1 permanece como estava: `BackendParts` ganha `verification_evidence: Callable[[], tuple[VerificationEvidence, ...]] | None = None`; `Composition` ganha `verifier_log` (obrigatório) e `verifier_evidence` (opcional, o `verification_evidence` do backend). Quem constrói `Composition` diretamente (o `stand_in` de `composition_fakes.py`) passa a fornecer o `verifier_log`. `VerificationEvidence` carrega, além dos campos de `evidence` do §9.8, a identidade da chamada que o backend recebeu: o ambiente e a imagem (`ImageCandidate`). Essa identidade é conferida (C-5) e não é serializada, porque o registro da chamada já a traz.
+4. **Leitura do canal.** `verification_evidence()` devolve, em memória e sem E/S, a tupla acumulada das evidências da composição, uma por chamada, na ordem das chamadas; não é chamada de porta. O backend registra a evidência de cada chamada antes de devolver ou de levantar qualquer exceção. O canal pertence a uma só composição, isto é, a uma só invocação. O decorador lê o canal uma vez por chamada, entre o fim da chamada no backend e a entrega ao caso de uso; a CLI não relê o canal depois do caso de uso, e o relatório usa as cópias conferidas na barreira. Antes de `execute_promotion`, a CLI entrega ao decorador o plano que vai executar, o mesmo objeto do relatório (§7.4); isso também não é chamada de porta.
+5. **Barreira**, aplicada a cada chamada `k` na ordem abaixo; a primeira violação recusa a chamada. As conferências da chamada e dos gates (C-2, C-3, C-7 e C-4) valem com qualquer canal; as de evidência (C-1, C-5 e C-6), só com canal.
+   - C-2: o ambiente recebido é o da invocação, e o `op_id` do plano entregue é o da invocação.
+   - C-3: há plano entregue, e a imagem recebida é, inteira (artefato, build tag e digest), uma de `plan.release.images`.
+   - C-7 (cobertura exata): numa chamada que devolveu, a tupla tem exatamente dois `GateResult`, um `TRUST` e um `SCAN`, em qualquer ordem. Tupla vazia, só um gate, gate repetido, elemento a mais ou elemento que não seja `GateResult` são recusados.
+   - C-4: cada `GateResult` devolvido repete o artefato e o digest da imagem recebida (CL-14 §2.2, item 2).
+   - C-1: a leitura do canal conclui e devolve exatamente `k` evidências, e as `k − 1` primeiras são iguais às já conferidas.
+   - C-5: o formato da `k`-ésima evidência é fechado, os valores são válidos (§9.8), e o ambiente e a imagem que ela carrega são os da chamada `k`.
+   - C-6: a evidência é coerente com o `result` da chamada (derivado pelo §9.8 depois de C-7 e C-4, ou dado pela exceção):
+     - (a) se `TRUST` é `PASSED`, com qualquer `SCAN`, inclusive `FAILED`: `cosign` é `RUNNING_TOOL` e `executed` é igual a `pinned`;
+     - (b) se `SCAN` é `PASSED`: `trivy` é `RUNNING_TOOL` com `executed` igual a `pinned`, e a base é `RUNNING_TOOL` com `version` não nula;
+     - (c) `cause` é não nulo se, e só se, `result` é `INDETERMINATE`;
+     - (d) em `cosign` e em `trivy`: `NOT_DETERMINED` implica `executed` `null`, e só ele (o `pinned` conhecido é preservado e não é motivo de recusa); `RUNNING_TOOL` implica `executed` e `pinned` não nulos (CL-14 §4.2, item 4); com `RUNNING_TOOL`, `executed` diferente de `pinned` só é válido com `result` `INDETERMINATE` e `cause` `TOOL_VERSION_DIFFERS`;
+     - (e) na base: `NOT_DETERMINED` implica `version` `null`; `RUNNING_TOOL` implica `version` não nula.
+6. **Recusa: classificação e relatório.** A `VerifierEvidenceError` atravessa o caso de uso sem conversão e chega à CLI como "qualquer outra exceção" do §8.5: saída 70, `outcome` `DEFECT`, `error` com `kind` `DEFECT`, `type` `VerifierEvidenceError` e um `detail` que nomeia só o identificador da regra, sem valor da evidência nem texto do backend; traceback na saída de erro. `execution` é `null`, porque `execute_promotion` não devolveu relatório; `configuration`, `preflight`, `gates` e `plan` são os já calculados. `verifier` traz `channel` `REFUSED` e as chamadas até a recusada, inclusive: as anteriores com o `result` e os `gates` que o caso de uso recebeu; a recusada com `result` `DEFECT` e `gates` `[]`; todas com `evidence` `null`.
+   - **Mecanismo da garantia de zero escrita.** Todo `verify` de `execute_promotion` ocorre na fase de gates (`_Execution.gates`, `usecases.py` L524-539), chamada em L460, antes do primeiro hold, `stable`, recibo, evento ou estado (L465-470). Uma recusa em qualquer chamada, seja a primeira, uma intermediária ou a última, encerra a invocação antes dessas escritas. A garantia vale para essa ordem do caso de uso na base; se ela mudar, a barreira continua a impedir que gates recusados cheguem ao caso de uso, mas a prova de zero escrita precisa ser refeita.
+   - **O que a barreira não cobre.** Efeitos do próprio backend durante o `verify`, se ele violar a obrigação de ser só leitura (CL-14 §2.2, item 5): eles ocorrem antes que a barreira veja o retorno. As leituras que o caso de uso já fez (admissão e replanejamento) continuam feitas; escrita da promoção não houve. Evidência falsa mas coerente, ou registrada na posição certa e com a identidade certa mas com o conteúdo de outra execução, não é detectável pela composição: a veracidade é obrigação do backend (CL-14 §4.2). Evidência acrescentada ao canal depois da última chamada não é lida. Que o backend tenha lido o registry do ambiente recebido é obrigação dele (CL-14 §2.1); a barreira confere só que a identidade declarada é a da chamada.
+7. **Canal ausente.** `NOT_PROVIDED` é preservado só para o dublê explicitamente identificado: um verificador que chega por injeção, pela tabela passada a `compose(..., backends=…)` ou pela `Composition` que o `stand_in` do §11.1 constrói, caminhos que só os testes contratados usam (§11). Com ele, `channel` é `NOT_PROVIDED`, `evidence` é `null`, e a barreira aplica só as conferências da chamada e dos gates. O backend real é o construtor da tabela padrão (`backends=None`, §4.1), o único caminho da CLI (§7.4). Em `promote`, se o `BackendParts` do verificador real não tem `verification_evidence`, a composição recusa no passo 8 do §4.2, antes de `LifecyclePorts` e de qualquer chamada de porta, com `ConfigurationError` que nomeia o verificador e este item: saída 2, `error.kind` `CONFIGURATION` (§8.5, backend ausente), `verifier` `null`, nada lido nem escrito nos registros, no `stable` ou no registry (§8.1). Isso não é `REFUSED`, que é a saída 70 da evidência fornecida e recusada pela barreira; a evidência que falta numa chamada com canal é recusada por C-1. `plan` e `reconcile` não chamam `verify` e não exigem o canal; por isso um `plan` com saída 0 no GO/NO_GO (§10.3) não prova que o `promote` terá canal. Ausência de evidência nunca é sucesso: um relatório com `NOT_PROVIDED` só existe com dublê injetado e não comprova versões nem base.
+8. **Ordem.** A barreira exige um `TRUST` e um `SCAN` por chamada e nenhuma ordem entre eles; o decorador não reordena a tupla, e o relatório lista os gates na ordem devolvida. A ordem `TRUST`, `SCAN` do exemplo do §9.7 é a do arranjo de referência, não uma obrigação.
+9. O contrato não depende da escolha A/B da quarentena (CL-14 §3.4) nem atribui uma ferramenta a um gate além do que o `GateResult` devolve.
+
+### 9.10 Esquema e consumidores
+
+- **Compatibilidade.** `schema_version` 2 é o 1 mais a chave `verifier`. Os leitores devem despachar por `schema_version`; um leitor de 1 não deve aceitar 2 por tolerância.
+- **Por que 2 e não "1 mais uma chave".** O leitor de saúde da KI-34 (fatia 1, em revisão) exige o conjunto exato de chaves do topo e `schema_version` igual a 1; com chave a mais ou com 2, recusa o relatório como `INDETERMINATE`, sem falso `HEALTHY`. As duas alternativas exigem mudança no leitor; a versão 2 deixa a mudança explícita e verificável. Essa mudança no leitor está fora desta CL e da allowlist da CO-07, e é dependência a registrar com o Conductor e o owner antes de a fatia 2 ser integrada.
+- **Outros consumidores.** A M2-02 lê campos por nome e não é afetada. O bloco `executor` (§9.3) não muda. Todas as fixtures do §11.2 mudam.
+- **Evolução.** Acrescentar outra ferramenta ou campo à evidência (por exemplo, no incremento 2 da CL-14) exige nova versão do esquema.
 
 ## 10. Execução controlada pela CLI e G1 (M2-08, M3-10)
 
@@ -931,11 +1023,12 @@ A suíte `tests/` nunca acessa rede nem AWS (acordo §8). Os testes de driver us
 | `tests/unit/drivers/test_s3_bucket_configuration.py` | as duas chamadas com `Bucket` e `ExpectedBucketOwner`; cliente exclusivo de `new_s3_client` com os quatro mecanismos da CL-11 e a lista de duas operações: outra operação, outro host e segundo envio recusados pela guarda, sem envio; construtor que recusa cliente de outra região ou com endpoint diferente de `https://s3.<region>.amazonaws.com`; um envio; 301 sem redirecionamento seguido; `ClientError` da operação vira `StorageError(status, code, message)`; timeouts depois do envio viram `ResponseLost`; corpo malformado depois do marcador `before-parse` vira `ResponseLost`; outras exceções propagam |
 | `tests/unit/adapters/test_destination.py` | cada linha do §6.4 com transporte roteirizado; `gates_passed` para toda combinação de resultados, inclusive nenhum check |
 | `tests/unit/test_cli_operations.py` | §7.2: cada uso inválido com saída 2, saída padrão vazia e nenhuma chamada a `compose`; cada linha do §8.2 ao §8.5 com composições injetadas sobre `usecase_fakes`; as fixtures do §11.2 byte a byte; saída padrão com exatamente um documento JSON; resumo na saída de erro; defeito com 70 e traceback; nenhuma chamada de porta além das dos casos de uso, e `accepted_producers` uma vez com `--release`; os testes de `units` continuam intocados e verdes |
-| `tests/unit/composition_fakes.py` | utilitário: `stand_in(ports, *, configuration=…, preflight=…, checks=…, policies=…, config_sha256=…)` devolve um `compose` para `main(argv, compose=...)` e registra cada `Invocation`; constantes de configuração DEV, preflight `MATCH` e checks `PASSED`, `FAILED` e `NOT_CONCLUDED`; uma variante que levanta `ConfigurationError` ou `PreflightRefused`. A M2-02 o usa |
+| `tests/unit/test_verifier_report.py` | §9.8 e §9.9: com a barreira aceitando, o decorador devolve o mesmo objeto de tupla, na mesma ordem, ou relança a mesma exceção que o `verify` do backend devolve ou levanta; cada `result` (`PASSED`, `FAILED`, `INDETERMINATE`, `ACCESS_DENIED`, `STOPPED`, `DEFECT`); `channel` `NOT_PROVIDED` com evidência `null` e só as conferências da chamada e dos gates; várias imagens e a mesma imagem em tentativas diferentes, com `sequence`; imagem não chamada sem registro; cada conferência C-1 a C-7 com o caso que a viola, na primeira, numa intermediária e na última chamada, recusada pela barreira antes de o caso de uso receber os gates: saída 70, `REFUSED`, `execution` `null`, a chamada recusada como `DEFECT` com `gates` `[]` e nenhuma escrita no arranjo; na última chamada, evidência ausente, trocada (de outra imagem, ou com uma entrada já conferida alterada) e incoerente; leitura do canal que levanta; plano não entregue ao decorador; as seis contraprovas do §11.5; canal ausente (§9.9, item 7): `promote` sobre a tabela padrão com um verificador sem `verification_evidence`, colocado nela pelo teste, termina no passo 8 com saída 2, `CONFIGURATION`, `verifier` `null` e nenhuma chamada de porta, e o mesmo verificador injetado por `backends=` dá `NOT_PROVIDED`; `verifier` `null` em `plan`, em `reconcile` e na saída 2 antes da composição; nenhuma credencial, caminho local, URL de registro ou saída bruta no relatório |
+| `tests/unit/composition_fakes.py` | utilitário: `stand_in(ports, *, configuration=…, preflight=…, checks=…, policies=…, config_sha256=…, verifier_evidence=None)` envolve o verificador com o `VerifierCallLog` e devolve um `compose` para `main(argv, compose=...)` e registra cada `Invocation`; constantes de configuração DEV, preflight `MATCH` e checks `PASSED`, `FAILED` e `NOT_CONCLUDED`; uma variante que levanta `ConfigurationError` ou `PreflightRefused`. A M2-02 o usa |
 
 ### 11.2 Fixtures de relatório (`tests/fixtures/cli/`)
 
-Bytes exatos, gerados uma vez e revisados, nunca regenerados por variável de ambiente; relógios, identidade e digests fixos.
+Bytes exatos, gerados uma vez e revisados, nunca regenerados por variável de ambiente; relógios, identidade e digests fixos. Com `schema_version` 2 (§9.10), as 12 fixtures originais passam a ter a chave `verifier` (`null` ou objeto, conforme o §9.8), e há três fixtures novas, num total de 15. Valores de versão e de base de vulnerabilidades são sintéticos.
 
 | Arquivo | Cenário | Saída |
 | --- | --- | --- |
@@ -951,6 +1044,9 @@ Bytes exatos, gerados uma vez e revisados, nunca regenerados por variável de am
 | `preflight-mismatch.json` | outra role no ARN observado | 2 |
 | `configuration-error.json` | chave desconhecida | 2 |
 | `defect.json` | uma porta que levanta `TypeError` | 70 |
+| `promote-verifier-evidence.json` | várias imagens, uma `PASSED` e uma `FAILED`, com evidência `PROVIDED` | 1 |
+| `promote-verifier-indeterminate.json` | a segunda chamada levanta `Indeterminate`; a terceira imagem não é chamada | 3 |
+| `promote-verifier-refused.json` | evidência incoerente (C-6) na segunda chamada, recusada pela barreira antes de o caso de uso receber os gates: `channel` `REFUSED`, `execution` `null`, nenhuma escrita | 70 |
 
 ### 11.3 M2-02 (Kiro): a demonstração DEV offline pela CLI
 
@@ -969,9 +1065,30 @@ O Kiro acrescenta a [`aceite-demonstracao-dev.md`](aceite-demonstracao-dev.md) u
 
 STS, S3 e ECR reais; IAM; a política real do bucket; o redirecionamento real; a exclusão de escritores (G1); os backends da CL-12, da CL-13 e da CL-14. Isso fica para KI-08, KI-10, M3-06 e M3-12.
 
+### 11.5 Contraprovas da seção `verifier`
+
+Obrigações do `tests/unit/test_verifier_report.py` (§11.1), com canal `PROVIDED` salvo indicação. "Recusada" quer dizer: pela barreira do §9.9, com saída 70, `channel` `REFUSED`, `execution` `null` e nenhuma escrita.
+
+| # | Caso | Esperado | Decidem |
+| --- | --- | --- | --- |
+| 1 | ferramenta ausente com pino conhecido: o backend levanta `Indeterminate` com causa `TOOL_ABSENT`, e `cosign` é `{"source": "NOT_DETERMINED", "pinned": "2.4.1", "executed": null}` | aceita: `result` `INDETERMINATE`, pino preservado, `executed` `null`; o caso de uso encerra com `PORT_ERROR`, saída 3, sem chamada posterior; nunca `REFUSED` | §9.8 (`cosign` e `trivy`, `cause`); C-6 (c) e (d) |
+| 2 | cobertura parcial: só `TRUST`; só `SCAN`; tupla vazia; `TRUST` ou `SCAN` repetido; três elementos; os resultados de duas imagens numa chamada e tupla vazia na seguinte | recusada na primeira chamada defeituosa, nunca `PASSED` nem `FAILED`; o mesmo com `NOT_PROVIDED` | §9.8 (derivação do `result`); C-7 e C-4 |
+| 3 | vetor misto: `TRUST` `PASSED` e `SCAN` `FAILED` | com `cosign` `RUNNING_TOOL` e `executed` igual a `pinned`: aceita, `result` `FAILED`; com `cosign` `NOT_DETERMINED`, ou lido e divergente: recusada | §9.8 (derivação do `result`); C-6 (a) e (d) |
+| 4 | base inteiramente `NOT_DETERMINED` | com `SCAN` `FAILED`, ou em `INDETERMINATE` com `DB_UNIDENTIFIED`: aceita, com `version`, `updated_at`, `downloaded_at` e `digest` `null`; com `SCAN` `PASSED`: recusada; `NOT_DETERMINED` com `version` preenchida: recusada | §9.8 (`vulnerability_db`); C-6 (b) e (e) |
+| 5 | ausência confirmada da imagem (CL-14 §2.4): `TRUST` e `SCAN` `FAILED`, com o detalhe de que nenhuma verificação rodou; ferramentas `NOT_DETERMINED` com pino conhecido e base `NOT_DETERMINED` | aceita, `result` `FAILED`; a unidade é recusada na fase de gates; nenhuma regra exige ferramenta executada. Dois `FAILED` com versões lidas e divergentes são recusados; a CL-14 §4.2, item 4, manda `Indeterminate` com `TOOL_VERSION_DIFFERS`, que é aceito. A precedência entre ausência e divergência é do backend | §9.8; C-7; C-6 (a), (b) e (d) |
+| 6 | ordem: `(SCAN, TRUST)` e `(TRUST, SCAN)` | as duas aceitas; o caso de uso recebe o mesmo objeto de tupla, e o relatório lista a ordem devolvida | §9.8 (`gates`); §9.9, itens 1 e 8; C-7 |
+
+Formas de ausência cobertas: o canal (§9.9, item 7, saída 2), a evidência de uma chamada (C-1), o plano entregue ao decorador (C-3), um gate (C-7, linha 2), a ferramenta (linha 1), a base (linha 4) e a imagem (linha 5).
+
 ## 12. Arquivos (lista exata)
 
 ### 12.1 CO-07 (Kiro)
+
+**Emenda da seção `verifier` (P-2, forma 1).** Para a fatia 2, valem os acréscimos abaixo; em caso de divergência com o Resumo normativo, com o cabeçalho ou com o §14, vale este §12.1.
+
+- **Novos adicionais:** `src/distroless_factory/adapters/verifier_report.py`; `tests/unit/test_verifier_report.py`; as três fixtures novas do §11.2 em `tests/fixtures/cli/` (15 ao todo).
+- **Alterados adicionais:** as 12 fixtures originais (versão 2 e chave `verifier`); `tests/unit/composition_fakes.py` (§11.1).
+- **Fora desta CL e da CO-07:** a mudança do leitor de saúde da KI-34 para aceitar `schema_version` 2 (§9.10).
 
 - **Novos:** `src/distroless_factory/composition.py`; `src/distroless_factory/adapters/destination.py`; `src/distroless_factory/drivers/sts.py`; `src/distroless_factory/drivers/s3_configuration.py`; `tests/unit/test_composition.py`; `tests/unit/test_cli_operations.py`; `tests/unit/composition_fakes.py`; `tests/unit/adapters/test_destination.py`; `tests/unit/drivers/test_sts.py`; `tests/unit/drivers/test_s3_bucket_configuration.py`; `tests/fixtures/config/dev.toml`; os 12 arquivos do §11.2 em `tests/fixtures/cli/`.
 - **Alterado, por delegação do integrador:** `src/distroless_factory/cli.py`; a criação de `src/distroless_factory/composition.py` listada acima tem a mesma delegação, somente nos limites desta CL. Nenhum arquivo de `tests/architecture/**` (§2.3).
