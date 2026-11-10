@@ -231,6 +231,10 @@ class PolicyTests(unittest.TestCase):
             entry(first_handoff, question='issue #87'),
             entry(first_handoff, basis='RD-09'),
             lambda policy: policy['artifacts'][first_handoff].pop('reason'),
+            # A whole pending entry, of the form the policy had before the owner answered Q2 on #87: no basis
+            # but RD-09 and handoff is left, so it is refused.
+            lambda policy: policy['artifacts'][first_handoff].update(basis='pending', question='issue #87')
+            or policy['artifacts'][first_handoff].pop('reason'),
             lambda policy: policy['artifacts'].append(copy.deepcopy(policy['artifacts'][0])),
             lambda policy: policy['artifacts'].append('approve-dev.yml'),
         ]
