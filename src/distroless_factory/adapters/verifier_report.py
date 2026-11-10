@@ -189,9 +189,11 @@ def _coherent(evidence, result, statuses):
     # (a) TRUST PASSED, with any SCAN, needs cosign read and at its pin
     if statuses.get(Gate.TRUST) is GateStatus.PASSED and not _at_pin(cosign):
         return False
-    # (b) SCAN PASSED needs trivy read and at its pin, and the database version read
+    # (b) SCAN PASSED needs trivy read and at its pin, and the database identified: its version and its
+    # updated_at read (D-5 of CL-14, brought into C-6 (b) by the amendment of #75; line 7 of §11.5)
     if statuses.get(Gate.SCAN) is GateStatus.PASSED and not (
-            _at_pin(trivy) and database.source is Source.RUNNING_TOOL and database.version is not None):
+            _at_pin(trivy) and database.source is Source.RUNNING_TOOL and database.version is not None
+            and database.updated_at is not None):
         return False
     # (c) a cause if, and only if, the call was Indeterminate
     if (evidence.cause is not None) != (result is CallResult.INDETERMINATE):
