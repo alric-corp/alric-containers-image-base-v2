@@ -28,7 +28,7 @@ Consolidação preparada pelo Codex na branch própria `v2-03/codex-aws-contract
 - **Arquivos da CO-07** (§12.1). Novos em `src/distroless_factory/`: `composition.py`, `adapters/destination.py`, `drivers/sts.py` e `drivers/s3_configuration.py`; em `tests/unit/`: `test_composition.py`, `test_cli_operations.py`, `composition_fakes.py`, `adapters/test_destination.py`, `drivers/test_sts.py` e `drivers/test_s3_bucket_configuration.py`; `tests/fixtures/config/dev.toml` e os 12 arquivos de `tests/fixtures/cli/` (§11.2). Alterado, por delegação: `src/distroless_factory/cli.py`. Nunca `tests/architecture/**`, `pyproject.toml`, `ports.py`, `policies/**` nem os `__init__.py`.
 - **Arquivos da M2-02** (§12.2). Novo: `tests/contracts/test_dev_isolation_cli.py`; alterado: `docs/engineering/aceite-demonstracao-dev.md`.
 - **Dependências** (decisão E). Este contrato publicado, com a regra de fronteira e o extra `aws`; a CO-06 (CL-10 e CL-11) e depois a CO-05 (CL-08) integradas antes da CO-07; a M2-02 só com a CO-07 integrada.
-- **Fora** (§16). Backends reais de `ReleaseRecords`, `ImageRegistry` e `ArtifactVerifier` (CL-12, CL-13, CL-14), e o do `ArtifactVerifier` já é o padrão da composição no `develop` `011df7c0` (§1); HOM; recovery; workflows; trava técnica, lease e fencing.
+- **Fora** (§16). Backends reais de `ReleaseRecords`, `ImageRegistry` e `ArtifactVerifier` (CL-12, CL-13, CL-14), que faltavam na entrega da CO-07 e são, os três, o padrão da composição no `develop` `011df7c0` (§1; `composition.py:51-59` e `:841-846`); HOM; recovery; workflows; trava técnica, lease e fencing.
 
 Objetivo: dar à V2 um ponto de entrada operacional. Uma raiz de composição monta `LifecyclePorts` a partir de um arquivo de configuração e confere a identidade AWS antes de qualquer porta; os comandos `plan`, `promote` e `reconcile` rodam os casos de uso reais e entregam um relatório JSON e um código de saída fechados. É a entrada da CO-07 (Kiro, com revisão do Codex; decisão C1 do owner de 2026-10-26) e da M2-02 (Kiro, a matriz da KI-06 pela CLI). Com a CO-07 integrada, a CLI roda sobre composições injetadas nos testes; o modo AWS ficava recusado até que CL-12, CL-13 e CL-14 entregassem os três backends que faltavam, e no `develop` `011df7c0` os três têm padrão, montado no passo 7 (`composition.py:51-59`, `:841-846` e `:881-894`; §1).
 
@@ -42,7 +42,7 @@ Objetivo: dar à V2 um ponto de entrada operacional. Uma raiz de composição mo
 
 **Backends por porta.** "Modo AWS" é a única composição real; não há modo offline na configuração, e os testes injetam composições completas (§11).
 
-| Porta | Backend no modo AWS | Contrato | Na CO-07 |
+| Porta | Backend no modo AWS | Contrato | Na entrega da CO-07 e no `develop` `011df7c0` (`composition.py:903-905`) |
 | --- | --- | --- | --- |
 | `UnitStates` | `S3UnitStates` sobre o driver S3 | CL-07 §A, CL-11 | composto |
 | `TerminalReceipts` | `S3TerminalReceipts` sobre o mesmo driver | G2 §8.1, CL-11 | composto |
@@ -337,14 +337,14 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
 
 - `parse_configuration` é a única função que valida a configuração; os construtores das dataclasses não validam, e só os testes as constroem diretamente (o `stand_in` do §11.1).
 - `aws=None` usa os drivers reais, importados só dentro de `compose`: `open_session` e `caller_identity` de `drivers/sts.py` (§5.1), `records_transport` com `S3Transport` (CL-11), que implementa `ReceiptTransport` e `StateTransport`, e `bucket_configuration` com `S3BucketConfiguration` (§6.3). Os dois últimos criam cada um o próprio cliente S3, exclusivo, por `new_s3_client(session, region)` da CL-11 (§4.3).
-- `backends=None` usa `{'releases': None, 'registry': None, 'verifier': None}`. CL-12, CL-13 e CL-14 preenchem esta tabela com seus construtores; nenhuma delas muda a CLI. `checks` são chamáveis sem argumento que devolvem `DestinationCheck`.
+- Na entrega da CO-07, `backends=None` usava `{'releases': None, 'registry': None, 'verifier': None}`, e a CL-12, a CL-13 e a CL-14 preencheriam esta tabela com seus construtores; no `develop` `011df7c0` elas já a preencheram: `backends=None` põe os três padrões na tabela (`composition.py:835-846`), montados no passo 7 (`:885-894`). Nenhuma delas muda a CLI. `checks` são chamáveis sem argumento que devolvem `DestinationCheck`.
 
 ### 4.2 Ordem
 
 1. **Configuração:** `load_configuration(invocation.config)` e validação (§3).
 2. **Ambiente:** `invocation.environment` existe na configuração; senão, `ConfigurationError`.
 3. **Restrições do comando** (§3.3).
-4. **Backends:** cada porta tem construtor. Faltando algum, `ConfigurationError` que nomeia todos os ausentes e o contrato de cada um, por exemplo `configuration: AWS mode cannot be composed yet: no backend for releases (CL-12), registry (CL-13), verifier (CL-14)`. Nenhum driver foi importado até aqui.
+4. **Backends:** cada porta tem construtor. Faltando algum, `ConfigurationError` que nomeia todos os ausentes e o contrato de cada um, por exemplo `configuration: AWS mode cannot be composed yet: no backend for releases (CL-12), registry (CL-13), verifier (CL-14)`. Nenhum driver foi importado até aqui. Na entrega da CO-07, essa era a recusa do `compose` padrão; no `develop` `011df7c0` o `compose` padrão tem os três padrões e passa deste passo (`composition.py:841-846`), e a recusa vem só do `None` passado em `backends` para um nome, a forma de ausência (1) do §1 (`:841-849`).
 5. **Políticas:** a composição resolve `policies_dir` para caminho absoluto, a partir do diretório do arquivo de configuração (§3.2), e o provedor por arquivo da CL-08 carrega o snapshot pelo `PolicyDirectory` dessa raiz absoluta e devolve os SHA-256 dos arquivos que leu (`provenance`, CL-08). O erro de configuração da CL-08 vira `ConfigurationError`, com a causa em `__cause__`. A composição nunca relê os arquivos para calcular digests.
 6. **Preflight** (§5): `aws.open_session(configuration.profile, configuration.region)` fixa a sessão antes de qualquer cliente ou credencial (§4.4); a primeira rede da invocação: uma única `GetCallerIdentity` e, antes dela, as requisições do provedor de credenciais do perfil (para o perfil web identity do §3.4, uma `AssumeRoleWithWebIdentity`; §4.4).
 7. **Montagem**, sem chamada nenhuma (criar cliente não envia requisição): `S3Transport` com `bucket`, `base_prefix` e o dono esperado (`account`), se a CL-11 o pedir; `S3UnitStates` e `S3TerminalReceipts` sobre **o mesmo** transporte, como na KI-06; o relógio (`SystemClock`, ou `FixedClock(fixed_now)`); os três backends; os checks do §6.
@@ -352,7 +352,7 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
 
 **Invariantes:** nenhuma rede antes do passo 6; no passo 6, uma única `GetCallerIdentity` e as requisições do provedor de credenciais do perfil, todas com uma tentativa e no endpoint STS regional (§4.4, V-17); nenhuma chamada de porta dentro de `compose`; os checks do destino só rodam quando a CLI chama `destination()` (§6.2). "Uma única requisição STS" não é invariante possível: o perfil web identity do §3.4 chama `AssumeRoleWithWebIdentity` antes da `GetCallerIdentity`; um perfil IAM local pode chamar `AssumeRole`. Ambos os clientes internos recebem a configuração fixada na sessão do §4.4, não apenas o `Config` do cliente de preflight (V-17/V-20 para a sondagem histórica de `AssumeRole`).
 
-Na CO-07 todos os backends do passo 4 são `None`: sem injeção, toda invocação operacional termina com saída 2 no passo 4, sem tocar a AWS. É a recusa do modo AWS pedida pelo M1-09 até a chegada da CL-12, da CL-13 e da CL-14.
+Na entrega da CO-07 todos os backends do passo 4 eram `None`: sem injeção, toda invocação operacional terminava com saída 2 no passo 4, sem tocar a AWS. Era a recusa do modo AWS pedida pelo M1-09 até a chegada da CL-12, da CL-13 e da CL-14. No `develop` `011df7c0` as três chegaram: sem injeção, o passo 4 põe os três padrões na tabela e a invocação segue para o passo 5 (`composition.py:841-849`); a recusa do passo 4 fica para o `None` passado em `backends` (a forma de ausência (1) do §1), e um `compose` padrão que volte a recusar o modo AWS por falta de backend é defeito material (§14, item 3).
 
 ### 4.3 Clientes AWS
 
@@ -1110,7 +1110,7 @@ Fatos usados aqui que vêm de fora do repositório. As verificações `V-` foram
 **Defeitos materiais** (comportamento observável contra este contrato; bloqueiam e voltam à CO-07 numa branch nova a partir da base de integração):
 1. Arquivo fora do §12.1, inclusive qualquer mudança em `tests/architecture/**`, `pyproject.toml`, `ports.py`, `policies/**` ou nos `__init__.py`; dependência de runtime nova; `src` importando `tests`.
 2. Qualquer mudança no comportamento ou nos códigos de `units`.
-3. Rede antes do passo 6 do §4.2; mais de uma `GetCallerIdentity`, ou requisição STS com nova tentativa ou fora do endpoint regional (inclusive `AssumeRole`/`AssumeRoleWithWebIdentity` do provedor de credenciais, §4.4); porta construída antes do `MATCH`; ou `compose` padrão que não recuse o modo AWS nomeando os contratos dos backends ainda ausentes: CL-12/CL-13/CL-14 na entrega CO-07; CL-12/CL-14 depois da entrada registry da CO-08 (CL-13 §13.1); nenhum no `develop` `011df7c0`, em que os três têm padrão (§1; `composition.py:841-846`).
+3. Rede antes do passo 6 do §4.2; mais de uma `GetCallerIdentity`, ou requisição STS com nova tentativa ou fora do endpoint regional (inclusive `AssumeRole`/`AssumeRoleWithWebIdentity` do provedor de credenciais, §4.4); porta construída antes do `MATCH`; ou `compose` padrão que não recuse o modo AWS nomeando os contratos dos backends ainda ausentes: CL-12/CL-13/CL-14 na entrega CO-07; CL-12/CL-14 depois da entrada registry da CO-08 (CL-13 §13.1); nenhum no `develop` `011df7c0`, em que os três têm padrão (§1; `composition.py:841-846`); ou, a partir desse `develop`, `compose` padrão (sem `backends` passado) que volte a recusar o modo AWS por falta de backend. Não é defeito o `None` passado em `backends` para um nome, a forma de ausência (1) do §1, que continua recusando no passo 4 (§4.2; `composition.py:841-849`), nem as formas (2) e (3) do §1: o canal ausente (§9.9, item 7) e as provas ausentes (§9.8).
 4. Configuração aceita fora do §3.2 e do §3.3, ou recusada dentro deles; mensagem sem o caminho pontuado.
 5. Preflight com resultado diferente do §5.2 em qualquer linha; perfil `default` aceito; credencial do ambiente usada com perfil explícito; endpoint STS não regional aceito.
 6. Check do destino com resultado diferente do §6.4, inclusive 401 ou 403 que não seja `NOT_CONCLUDED`; leitura do bucket com mais de um envio, redirecionamento seguido, endpoint não regional aceito ou guarda que não use as peças da CL-11 (§4.3); tradução de erro diferente do §5.1 em `drivers/sts.py` ou `drivers/s3_configuration.py`; `promote` que não entrega o agregado ao caso de uso; reparo que roda sem `True`; checks em `inspect`.
@@ -1150,7 +1150,7 @@ O-2, O-8 e O-12 estão decididas pelo integrador (decisões de alinhamento B e C
 
 | Item | Destino |
 | --- | --- |
-| backends reais de `ReleaseRecords`, `ImageRegistry` (com o check `registry-repositories`) e `ArtifactVerifier` (o deste já é o padrão da composição no `develop` `011df7c0`, §1) | CL-12, CL-13, CL-14 |
+| backends reais de `ReleaseRecords`, `ImageRegistry` (com o check `registry-repositories`) e `ArtifactVerifier`, que faltavam na entrega da CO-07 (no `develop` `011df7c0` os três já são o padrão da composição, §1; `composition.py:51-59` e `:841-846`) | CL-12, CL-13, CL-14 |
 | composição, gates e admissão do HOM, inclusive leitura entre contas | M2-06, M3-13 |
 | recovery e um comando `recover` | M2-07 |
 | workflows: `op_id` do run, concurrency por destino, janela no Actions, atestação do `resume` (LC-41) | M4-01 |
