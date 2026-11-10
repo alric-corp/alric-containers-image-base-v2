@@ -33,6 +33,7 @@ from distroless_factory.adapters.destination import (
 from distroless_factory.adapters.s3_receipts import ResponseLost, S3TerminalReceipts, StorageError
 from distroless_factory.adapters.s3_releases import S3ReleaseRecords
 from distroless_factory.adapters.s3_states import S3UnitStates
+from distroless_factory.adapters.verifier_report import VerifierCallLog
 from distroless_factory.catalog.units import catalog_artifacts
 from distroless_factory.lifecycle.identity import OperationId
 from distroless_factory.lifecycle.model import Environment
@@ -229,6 +230,9 @@ class PreflightRefused(Exception):
 class BackendParts:
     port: object
     checks: tuple[Callable[[], DestinationCheck], ...] = ()
+    # CL-09 §9.9, item 3: the verifier backend's evidence channel, read in memory once per call
+    # by the VerifierCallLog; None for every other backend and for a verifier without one.
+    verification_evidence: Callable[[], tuple] | None = None
 
 
 Backend = Callable[[object, EnvironmentConfiguration], BackendParts]   # (session, configuration)
@@ -253,6 +257,8 @@ class Composition:
     config_sha256: str
     policies: tuple[PolicyDigest, ...]             # sorted by path
     destination: Callable[[], tuple[DestinationCheck, ...]]   # the global checks (§6), run by the CLI
+    verifier_log: VerifierCallLog                  # the decorator around ports.verifier (CL-09 §9.9, item 1)
+    verifier_evidence: Callable[[], tuple] | None = None   # the verifier backend's channel, if any
 
 
 # --- configuration (CL-09 §3) -------------------------------------------------------------------
@@ -900,10 +906,23 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
     clock = SystemClock() if configuration.clock == 'system' else FixedClock(configuration.fixed_now)
     bucket = aws.bucket_configuration(session, configuration)
     # 8. the ports, whose construction checks each type
+    evidence = parts['verifier'].verification_evidence
+    if evidence is not None and not callable(evidence):
+        raise TypeError(f'the verifier backend built an evidence channel {evidence!r} that is not callable')
+    if invocation.command is Command.PROMOTE and table['verifier'] is DEFAULT_VERIFIER and evidence is None:
+        # CL-09 §9.9, item 7 (D2): the real verifier without an evidence channel cannot promote.
+        # Refused here, before LifecyclePorts and any port call: exit 2, CONFIGURATION (§8.5,
+        # backend absent). Only an injected verifier (backends= or a stand-in) may run without one.
+        raise ConfigurationError(
+            'configuration: the verifier backend (CL-14) gives no evidence channel; promote needs one '
+            'for the real verifier (CL-09 §9.9, item 7)', config_sha256=digest, configuration=configuration)
+    log = VerifierCallLog(parts['verifier'].port, environment=configuration.environment, op_id=invocation.op_id,
+                          evidence=evidence)
     ports = LifecyclePorts(releases=parts['releases'].port, states=S3UnitStates(transport),
                            receipts=S3TerminalReceipts(transport), registry=parts['registry'].port,
-                           verifier=parts['verifier'].port, clock=clock, policies=policies)
+                           verifier=log, clock=clock, policies=policies)
     # still the assembly: the number of registry checks (§6.2, CL-13 §13.1), known without
     # running any, refused before the CLI reads anything
     _registry_contribution(parts, configuration, digest)
-    return Composition(ports, configuration, preflight, digest, digests, _destination(bucket, configuration, parts))
+    return Composition(ports, configuration, preflight, digest, digests, _destination(bucket, configuration, parts),
+                       log, evidence)

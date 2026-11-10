@@ -31,8 +31,8 @@ from distroless_factory.lifecycle.usecases import (
 )
 from tests.unit.adapters.test_destination import Scripted
 from tests.unit.composition_fakes import (
-    DEV_CONFIGURATION, FAILED_CHECKS, FIXTURES, NOT_CONCLUDED_CHECKS, PASSED_CHECKS, REGISTRY_PASSED, ROOT,
-    configuration_error, preflight_refused, refusing, stand_in, wall_clock,
+    COSIGN_ABSENT, DEV_CONFIGURATION, FAILED_CHECKS, FIXTURES, NOT_CONCLUDED_CHECKS, PASSED_CHECKS, REGISTRY_PASSED,
+    ROOT, EvidenceVerifier, configuration_error, preflight_refused, refusing, stand_in, wall_clock,
 )
 from tests.unit.lifecycle.usecase_fakes import (
     DEV, GO, NOW, OP, OTHER, PRODUCER, PY, World, context, release,
@@ -43,7 +43,7 @@ WINDOW = 'dev-2026102401'
 SELF = 'op-promote-r201-a1'
 CL10_POLICY = (ROOT / 'infra' / 'dev' / 'tests' / 'expected' / 'records-bucket-policy.json').read_text()
 KEYS = {'command', 'configuration', 'environment', 'error', 'execution', 'exit_code', 'gates', 'op_id', 'outcome',
-        'plan', 'preflight', 'provenance', 'reconciliation', 'record', 'schema_version', 'window'}
+        'plan', 'preflight', 'provenance', 'reconciliation', 'record', 'schema_version', 'verifier', 'window'}
 
 
 def plan_args(*extra):
@@ -99,6 +99,12 @@ def event_lost_world():
     return world
 
 
+def with_evidence(world, **kwargs):
+    """A stand-in whose verifier is an EvidenceVerifier over the world's, with its channel."""
+    backend = EvidenceVerifier(world.ports.verifier, **kwargs)
+    return stand_in(replace(world.ports, verifier=backend), verifier_evidence=backend.channel)
+
+
 # The scenarios of the §11.2 fixtures: (argv, compose, expected exit code).
 def scenarios():
     gate_world = published()
@@ -109,6 +115,11 @@ def scenarios():
     defect_world.fail('UnitStates.read', TypeError('a port answered outside its type'))
     unknown_key = (FIXTURES.parent / 'config' / 'dev.toml').read_text().replace(
         'account = "712107929769"', 'owner = "someone"\naccount = "712107929769"')
+    mixed_world = published()
+    mixed_world.gate_failures[('python3-14', Gate.SCAN)] = 'SCAN python3-14: critical finding.'
+    indeterminate_world = published()
+    indeterminate_world.fail('ArtifactVerifier.verify', Indeterminate('cosign is not available'),
+                             when=lambda environment, producer, image: image.artifact == 'go1-26-dev')
     return {
         'plan-executable.json': (plan_args(), stand_in(published().ports), 0),
         'plan-blocked.json': (plan_args('--release', 'r999-a1'), stand_in(published().ports), 1),
@@ -123,11 +134,15 @@ def scenarios():
         'preflight-mismatch.json': (plan_args(), refusing(preflight_refused()), 2),
         'configuration-error.json': (plan_args(), refusing(configuration_error(unknown_key)), 2),
         'defect.json': (plan_args(), stand_in(defect_world.ports), 70),
+        'promote-verifier-evidence.json': (promote_args(), with_evidence(mixed_world), 1),
+        'promote-verifier-indeterminate.json': (promote_args(), with_evidence(indeterminate_world), 3),
+        'promote-verifier-refused.json': (promote_args(), with_evidence(
+            published(), evidence={2: lambda item: replace(item, cosign=COSIGN_ABSENT)}), 70),
     }
 
 
 class FixtureTests(unittest.TestCase):
-    def test_the_twelve_fixtures_byte_for_byte(self):
+    def test_the_fifteen_fixtures_byte_for_byte(self):
         found = scenarios()
         self.assertEqual(sorted(found), sorted(path.name for path in FIXTURES.glob('*.json')))
         for name, (argv, compose, expected) in found.items():
@@ -487,7 +502,7 @@ class ReportTests(unittest.TestCase):
                                                             'finished_at', 'operator', 'policies', 'started_at'})
                 self.assertEqual(set(found['provenance']['arguments']), {
                     'command', 'config', 'environment', 'mode', 'op_id', 'operation', 'release', 'resume', 'window'})
-                self.assertEqual((found['record'], found['schema_version']), ('operation-report', 1))
+                self.assertEqual((found['record'], found['schema_version']), ('operation-report', 2))
                 # CL-17 §6: executor.revision is the build-info revision (None on a dev build),
                 # read from the one source, never a fabricated SHA.
                 self.assertEqual(found['provenance']['executor'], {'package': 'distroless-factory',

@@ -43,10 +43,16 @@ ACCEPTED, REFUSED = 0, 1  # argparse exits 2 on usage errors
 DONE, DECLINED, INVALID_INVOCATION, NOT_CONCLUDED, DEFECT = 0, 1, 2, 3, 70
 OUTCOMES = {DONE: 'DONE', DECLINED: 'DECLINED', INVALID_INVOCATION: 'INVALID_INVOCATION',
             NOT_CONCLUDED: 'NOT_CONCLUDED', DEFECT: 'DEFECT'}
-REPORT_RECORD, REPORT_SCHEMA_VERSION = 'operation-report', 1
+# The operation report is schema 2 from the CO-07 slice 2 on (CL-09 §9.2, §9.10): schema 1 plus
+# the ``verifier`` key. The record writers keep their own report and its schema 1; the two
+# constants are separate so that one never moves the other.
+REPORT_RECORD, REPORT_SCHEMA_VERSION = 'operation-report', 2
+WRITER_SCHEMA_VERSION = 1
 # The sections the flow fills, each at most once; every key always exists, null when it does
 # not apply (§9.2). A section a later contract adds goes here and into its builder only.
-SECTIONS = ('configuration', 'preflight', 'gates', 'plan', 'execution', 'reconciliation', 'error')
+# ``verifier`` is rendered from the composition's VerifierCallLog when the document is built
+# (§9.8), so a refusal or a defect still reports the calls up to it.
+SECTIONS = ('configuration', 'preflight', 'gates', 'plan', 'execution', 'reconciliation', 'error', 'verifier')
 _UNCONCLUDED = frozenset({ReconcileClass.PROMOTED_UNVERIFIED, ReconcileClass.PROMOTED_INCOMPLETE,
                           ReconcileClass.INCOMPLETE, ReconcileClass.INDETERMINATE, ReconcileClass.CONFLICT,
                           ReconcileClass.V1_HOLD})
@@ -440,6 +446,7 @@ class _Run:
         self.config_sha256, self.policies, self.caller_arn, self.operator = None, [], None, None
         self.finished_at = None
         self.code = None
+        self.verifier_log = None     # the VerifierCallLog of a promote, once composed (§9.8)
 
     def error(self, kind, error=None, detail=None):
         self.sections['error'] = {'kind': kind, 'type': None if error is None else type(error).__name__,
@@ -490,6 +497,10 @@ class _Run:
     def execute(self, invocation, compose, command):
         composition = compose(invocation)
         self.composed(composition)
+        if invocation.command is command.PROMOTE:
+            # §9.8: in promote, with the composition created, ``verifier`` is an object; plan and
+            # reconcile never call verify, and their ``verifier`` stays null.
+            self.verifier_log = composition.verifier_log
         ports = composition.ports
         if invocation.command is command.RECONCILE:
             return self.reconcile(invocation, composition)
@@ -505,6 +516,8 @@ class _Run:
         passed = self.gates(composition)
         if invocation.command is command.PLAN:
             return _plan_code(plan.status, passed)
+        # §9.9, item 4: the decorator gets the very plan object the report shows and the use case executes.
+        composition.verifier_log.deliver_plan(plan)
         report = execute_promotion(ports, plan, ExecutorContext(invocation.environment, invocation.op_id, passed))
         self.sections['execution'] = _execution(report)
         return promotion_code(report)
@@ -530,6 +543,8 @@ class _Run:
         sections = dict.fromkeys(SECTIONS) if minimal else self.sections
         if minimal:
             sections['error'] = self.sections['error']
+        elif self.verifier_log is not None:
+            sections = {**sections, 'verifier': self.verifier_log.report()}
         return {
             'record': REPORT_RECORD, 'schema_version': REPORT_SCHEMA_VERSION, 'command': args.command,
             'environment': args.env, 'op_id': str(args.op_id), 'window': args.window,
@@ -684,7 +699,7 @@ def _writer_report(command, environment, outcome, caller, config_sha256,
                    started_at, finished_at, code, detail, readback):
     """One JSON report for a record writer: what it wrote and what the read-back confirmed."""
     return {
-        'record': WRITER_RECORD, 'schema_version': REPORT_SCHEMA_VERSION, 'command': command,
+        'record': WRITER_RECORD, 'schema_version': WRITER_SCHEMA_VERSION, 'command': command,
         'environment': environment.value, 'exit_code': code, 'outcome': OUTCOMES[code],
         'write': {'outcome': None if outcome is None else outcome.value, 'detail': detail,
                   'read_back': readback},
