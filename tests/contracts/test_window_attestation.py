@@ -17,11 +17,17 @@ red->green pair against the reviewer's findings:
   a BLOCKED attestation (P1-3);
 - the pre-write gate in the workflow checks repository, develop and this workflow before any token
   (P1-2);
-- read compatibility with v1..v6 and create-once.
+- read compatibility with v1..v6 and create-once;
+- P2-N1 (owner decision D3): never PROMOTED without an effective promotion. A promote whose plan
+  is NOTHING_TO_DO ends with 0 and no execution (CL-09 §8.2; reproduced by the CLI test
+  ``test_statuses_without_execution``), so its exit and check are those of a real promotion; the
+  builder reads the promote report and blocks.
 
 Standard library only.
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -40,6 +46,14 @@ _spec.loader.exec_module(attestation)
 SHA = 'a' * 40
 CONFIG_SHA = 'b' * 64
 CONTRACT_SHA = 'c' * 64
+# A promote report the CLI wrote (CL-09 §11.2 fixture): EXECUTABLE, both units PROMOTED, exit 0.
+CLI_CONCLUDED = ROOT / 'tests' / 'fixtures' / 'cli' / 'promote-concluded.json'
+# P2-N1: the problems the builder writes when the promote report shows no effective promotion.
+PLAN_PROBLEM = 'the promote plan is {}, not EXECUTABLE, so nothing was promoted'
+UNIT_PROBLEM = 'the promote report names no promoted unit (execution.promoted)'
+MISSING_PROBLEM = 'the promote report is missing, so no promotion is shown'
+OBJECT_PROBLEM = 'the promote report is not one JSON object, so no promotion is shown'
+OUTSIDE = 'absent or outside CL-09 §8.2'
 
 
 def good_context(**overrides):
@@ -65,11 +79,25 @@ def good_context(**overrides):
     return context
 
 
-def reports_dir(tmp, promote=(0, 0), close=(0, 0)):
+def promote_report(status='EXECUTABLE', promoted=('go1-26',)):
+    """A promote report reduced to what the attestation reads (CL-09 §9.5). With ``promoted`` None
+    there is no execution, as in a promote whose plan is not EXECUTABLE (CL-09 §8.2)."""
+    execution = None if promoted is None else {
+        'aggregate_ready': True, 'attempt': 'CONCLUDED', 'cause': None, 'detail': '', 'promoted': list(promoted),
+        'replan': None, 'units': [{'outcome': 'PROMOTED', 'unit': unit} for unit in promoted]}
+    return {'record': 'operation-report', 'schema_version': 1, 'command': 'promote', 'exit_code': 0,
+            'outcome': 'DONE', 'plan': {'status': status}, 'execution': execution}
+
+
+def reports_dir(tmp, promote=(0, 0), close=(0, 0), promote_body=None):
     """A reports directory with the exit/check receipts of a successful run, plus report bodies
-    whose SHA-256 the attestation records."""
+    whose SHA-256 the attestation records. The promote report shows an effective promotion unless
+    ``promote_body`` replaces it (P2-N1)."""
     for label in ('1-inspect', '2-plan', '3-promote', '4-close'):
-        (tmp / f'{label}.json').write_text(json.dumps({'record': 'operation-report', 'command': label}))
+        body = {'record': 'operation-report', 'command': label}
+        if label == '3-promote':
+            body = promote_report() if promote_body is None else promote_body
+        (tmp / f'{label}.json').write_text(json.dumps(body))
     (tmp / '1-inspect.exit').write_text('0\n')
     (tmp / '2-plan.exit').write_text('0\n')
     (tmp / '3-promote.exit').write_text(f'{promote[0]}\n')
@@ -268,6 +296,112 @@ class CreateOnceTests(unittest.TestCase):
             self.assertEqual(attestation.main([str(context), str(tmp), str(out)]), 0)
             # A second emit onto the same path is refused (create-once).
             self.assertEqual(attestation.main([str(context), str(tmp), str(out)]), 2)
+
+
+class EffectivePromotionTests(unittest.TestCase):
+    """P2-N1 (D3): never PROMOTED without an effective promotion, whatever the NOTHING_TO_DO policy
+    becomes. Every case keeps exit 0 and check 0 on the promote and the close, the authorized
+    emitter and the D-G1 base, so the promote report alone decides."""
+
+    def build(self, body=None, raw=None, missing=False):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            reports_dir(tmp, promote_body=body)
+            if raw is not None:
+                (tmp / '3-promote.json').write_bytes(raw)
+            if missing:
+                (tmp / '3-promote.json').unlink()
+            return attestation.build(good_context(), directory)
+
+    def assertBlockedBy(self, built, expected):
+        document, problems = built
+        self.assertEqual((document['emitter']['result'], document['concurrency']['result']),
+                         ('AUTHORIZED', 'DEMONSTRATED'))
+        self.assertEqual(problems, expected)
+        self.assertEqual(document['problems'], expected)
+        self.assertEqual(document['result'], 'BLOCKED')
+
+    def test_nothing_to_do_with_exit_and_check_zero_is_blocked(self):
+        # The defect: CL-09 §8.2 gives 0 with no execution, and the check holds it.
+        self.assertBlockedBy(self.build(promote_report('NOTHING_TO_DO', promoted=None)),
+                             [PLAN_PROBLEM.format('NOTHING_TO_DO'), UNIT_PROBLEM])
+
+    def test_a_real_promotion_is_promoted(self):
+        for promoted in (('go1-26',), ('go1-26', 'python3-14')):
+            with self.subTest(promoted=promoted):
+                document, problems = self.build(promote_report(promoted=promoted))
+                self.assertEqual((problems, document['result']), ([], 'PROMOTED'))
+
+    def test_the_report_the_cli_wrote_for_a_concluded_promote_is_promoted(self):
+        document, problems = self.build(raw=CLI_CONCLUDED.read_bytes())
+        self.assertEqual((problems, document['result']), ([], 'PROMOTED'))
+
+    def test_every_other_plan_status_blocks(self):
+        for status in ('NOTHING_TO_DO', 'BLOCKED', 'DISABLED', 'AMBIGUOUS'):
+            with self.subTest(status=status):
+                self.assertBlockedBy(self.build(promote_report(status, promoted=None)),
+                                     [PLAN_PROBLEM.format(status), UNIT_PROBLEM])
+
+    def test_a_status_outside_the_contract_is_named_as_such(self):
+        plans = [{'status': value} for value in (None, 'executable', 'EXECUTABLE ', ['EXECUTABLE'], 1, True)]
+        for plan in plans + [{}, None, ['EXECUTABLE'], 'EXECUTABLE']:
+            body = promote_report()
+            body['plan'] = plan
+            with self.subTest(plan=plan):
+                self.assertBlockedBy(self.build(body), [PLAN_PROBLEM.format(OUTSIDE)])
+        body = promote_report()
+        del body['plan']
+        self.assertBlockedBy(self.build(body), [PLAN_PROBLEM.format(OUTSIDE)])
+
+    def test_promoted_units_do_not_rescue_a_plan_that_is_not_executable(self):
+        # Incoherent with CL-09 §8.2, so the check would refuse it; the builder does not rely on that.
+        self.assertBlockedBy(self.build(promote_report('NOTHING_TO_DO')), [PLAN_PROBLEM.format('NOTHING_TO_DO')])
+
+    def test_an_executable_plan_that_names_no_promoted_unit_blocks(self):
+        executions = [None, [], 'go1-26', {}]
+        executions += [dict(promote_report()['execution'], promoted=value)
+                       for value in ([], None, 'go1-26', [''], [None], ['go1-26', ''], [['go1-26']], {'go1-26': 1})]
+        for execution in executions:
+            body = promote_report()
+            body['execution'] = execution
+            with self.subTest(execution=execution):
+                self.assertBlockedBy(self.build(body), [UNIT_PROBLEM])
+        body = promote_report()
+        del body['execution']
+        self.assertBlockedBy(self.build(body), [UNIT_PROBLEM])
+
+    def test_a_missing_or_unreadable_promote_report_blocks(self):
+        self.assertBlockedBy(self.build(missing=True), [MISSING_PROBLEM])
+        for raw in (b'', b'{', b'\xff\xfe{}', b'[]', b'null', b'"EXECUTABLE"', b'7'):
+            with self.subTest(raw=raw):
+                self.assertBlockedBy(self.build(raw=raw), [OBJECT_PROBLEM])
+
+    def test_the_context_problems_come_first_and_the_promotion_ones_follow(self):
+        context = good_context(environment='HOM')
+        with tempfile.TemporaryDirectory() as raw:
+            reports_dir(Path(raw), promote_body=promote_report('NOTHING_TO_DO', promoted=None))
+            document, problems = attestation.build(context, raw)
+        self.assertEqual(problems, ['environment is DEV (the automatic attestation is DEV-only)',
+                                    PLAN_PROBLEM.format('NOTHING_TO_DO'), UNIT_PROBLEM])
+        self.assertEqual(document['result'], 'BLOCKED')
+
+    def test_main_writes_the_problems_and_exits_non_zero(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            reports_dir(tmp, promote_body=promote_report('NOTHING_TO_DO', promoted=None))
+            cpath = tmp / 'context.json'
+            cpath.write_text(json.dumps(good_context()))
+            out = tmp / 'att.json'
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = attestation.main([str(cpath), str(tmp), str(out)])
+            written = json.loads(out.read_text())
+        self.assertEqual(rc, 1)
+        self.assertEqual((written['result'], written['problems']),
+                         ('BLOCKED', [PLAN_PROBLEM.format('NOTHING_TO_DO'), UNIT_PROBLEM]))
+        self.assertIn(f"::error::attestation incomplete: {PLAN_PROBLEM.format('NOTHING_TO_DO')}\n", stderr.getvalue())
+        self.assertIn('::error::attestation result is BLOCKED, not PROMOTED\n', stderr.getvalue())
+        self.assertEqual(json.loads(stdout.getvalue())['result'], 'BLOCKED')
 
 
 class WorkflowPreWriteGateTests(unittest.TestCase):
