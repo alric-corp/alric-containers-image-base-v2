@@ -191,8 +191,9 @@ HYPOTHESES = {
              'one (CL-13 W2)', 'CONFIRMADA: exactly one item between images and failures, or, with failures '
              'an empty list, two or more images equal in registryId, repositoryName, imageId.imageDigest, '
              'imageManifestMediaType and imageManifest (as recorded, its SHA-256 and length), whatever their '
-             'imageTag; REFUTADA: another count, images that differ in any of those fields, an entry that is '
-             'not an object or a field that is not text or null', ('K-13',), False),
+             'imageTag; REFUTADA: another count, images that differ in any of those fields, an image whose '
+             'imageId.imageDigest is not text (missing or null included), an entry that is not an object or '
+             'another field that is not text or null', ('K-13',), False),
     'H-13': ('DescribeImages by tag gives one entry per image, with every tag (CL-13 V4)', 'CONFIRMADA: one '
              'entry for stable, with stable and the build tag of B; REFUTADA: one entry per tag or a missing tag',
              ('K-08',), True),
@@ -595,9 +596,11 @@ def sanitize(value):
 def h12_items(images, failures) -> int:
     """The H-12 count of one recorded BatchGetImage answer for one id (K-13): the items of images and
     failures, except that two or more images, with failures an empty list, count as one when they are
-    equal in the five fields CL-13 W2 compares (§6.2). The tag is not compared: the driver does not keep
-    it. An entry that is not an object, an imageId that is not an object, or a field of another type
-    never matches."""
+    equal in the five fields CL-13 W2 compares (§6.2) and their imageId.imageDigest is text: equal images
+    "of the same digest" (#110). The tag is not compared: the driver does not keep it. An entry that is
+    not an object, an imageId that is not an object, a digest that is not text (missing or null
+    included), or another field of another type never matches. Here the classifier is stricter than W2,
+    which matches None with None and then refuses the image (W6 to W9)."""
     items = sum(len(part) for part in (images, failures) if isinstance(part, list))
     if items > 1 and isinstance(failures, list) and not failures and isinstance(images, list):
         first = _h12_fields(images[0])
@@ -607,9 +610,9 @@ def h12_items(images, failures) -> int:
 
 
 def _h12_fields(entry):
-    """registryId, repositoryName, imageId.imageDigest, imageManifestMediaType and imageManifest of one
-    recorded image, each text or None; the manifest as recorded (its SHA-256 and length, ``sanitize``)
-    or as text. None when the entry can never be equal to another."""
+    """registryId, repositoryName and imageManifestMediaType of one recorded image, each text or None,
+    then imageId.imageDigest, which must be text, and imageManifest, as recorded (its SHA-256 and length,
+    ``sanitize``) or as text. None when the entry can never be equal to another."""
     if not isinstance(entry, dict):
         return None
     image_id = entry.get('imageId')
@@ -624,11 +627,11 @@ def _h12_fields(entry):
         manifest = recorded
     elif not (manifest is None or isinstance(manifest, str)):
         return None
-    fields = (entry.get('registryId'), entry.get('repositoryName'), (image_id or {}).get('imageDigest'),
-              entry.get('imageManifestMediaType'))
-    if not all(field is None or isinstance(field, str) for field in fields):
+    digest = (image_id or {}).get('imageDigest')
+    fields = (entry.get('registryId'), entry.get('repositoryName'), entry.get('imageManifestMediaType'))
+    if not isinstance(digest, str) or not all(field is None or isinstance(field, str) for field in fields):
         return None
-    return fields + (manifest,)
+    return fields + (digest, manifest)
 
 
 class Recorder:

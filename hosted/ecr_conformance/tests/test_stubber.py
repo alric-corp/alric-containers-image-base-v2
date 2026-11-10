@@ -269,6 +269,14 @@ class K13Tests(StubberCase):
             'manifest record with another key': (dict(image, imageManifest=dict(record, extra='x')),
                                                  dict(image, imageManifest=dict(record, extra='x'))),
             'manifest as text and as its record': (dict(image, imageManifest=A.top.text), image),
+            # #110: only images whose imageId.imageDigest is text are "of the same digest".
+            'no imageId': ({key: value for key, value in image.items() if key != 'imageId'},
+                           {key: value for key, value in image.items() if key != 'imageId'}),
+            'imageId null': (dict(image, imageId=None), dict(image, imageId=None)),
+            'imageId without a digest': (dict(image, imageId={'imageTag': 'stable'}),
+                                         dict(image, imageId={'imageTag': 'ki10-build'})),
+            'imageDigest null': (dict(image, imageId={'imageDigest': None}),
+                                 dict(image, imageId={'imageDigest': None})),
         }
         for name, entries in pairs.items():
             with self.subTest(name):
@@ -277,10 +285,36 @@ class K13Tests(StubberCase):
         self.assertEqual(rc.h12_items([image, other_tag], []), 1)
         as_text = dict(image, imageManifest=A.top.text)
         self.assertEqual(rc.h12_items([as_text, dict(as_text)], []), 1)
-        # As in the adapter, a missing field is None and None matches None; W6 to W9 then refuse the image.
-        self.assertEqual(rc.h12_items([{}, {'imageId': {}}, {'imageId': None}], []), 1)
+        # Unlike W2 of the adapter, which matches None with None and then refuses the image (W6 to W9), the
+        # count joins only images whose digest is text (#110): images with no digest stay one item each.
+        self.assertEqual(rc.h12_items([{}, {'imageId': {}}, {'imageId': None}], []), 3)
+        self.assertEqual(rc.h12_items([{}, {}, {}], []), 3)
+        # The owner's text says "text"; read literally, an empty or blank digest is text (declared in the IR).
+        empty = dict(image, imageId={'imageDigest': ''})
+        self.assertEqual(rc.h12_items([empty, dict(empty)], []), 1)
+        self.assertEqual(rc.h12_items([empty, dict(image, imageId={'imageDigest': ' '})], []), 2)
         self.assertEqual(rc.h12_items(None, None), 0)
         self.assertEqual(rc.h12_items([image, image], ()), 2)
+
+    def test_images_without_a_text_digest_refute_h12(self):
+        # #110 (P3-1 of the review of #108): the finding's shape, live through K-13.
+        def without_digest(tag):
+            entry = self.image(tag)
+            del entry['imageId']['imageDigest']
+            return entry
+
+        no_image_id = [{key: value for key, value in self.image(tag).items() if key != 'imageId'}
+                       for tag in ('a', 'b', 'c')]
+        answers = {
+            'three images without imageId': ({'images': no_image_id, 'failures': []}, 3),
+            'two images whose imageId has only a tag': (
+                {'images': [without_digest('stable'), without_digest('ki10-build')], 'failures': []}, 2),
+        }
+        for name, (answer, items) in answers.items():
+            with self.subTest(name):
+                self.assertEqual(self.h12(answer), (rc.REFUTADA, [f'REFUTADA: {items} items'], 0))
+        with_digest = {'images': [self.image('stable'), self.image('ki10-build')], 'failures': []}
+        self.assertEqual(self.h12(with_digest), (rc.CONFIRMADA, ['CONFIRMADA: 1 items (2 equal images)'], 0))
 
 
 class K14Tests(StubberCase):

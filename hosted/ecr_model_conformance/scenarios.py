@@ -1283,8 +1283,10 @@ def _fixed_hypotheses() -> list:
     def run_h12(b):  # one answer per DISTINCT id, correlated by identifier (shared with SC-M31)
         return _run_by_id("SC-M31", b)
     fixed("H-12", "H-12 fixed", "one BatchGetImage answer per DISTINCT requested id, correlated by "
-          "identifier; order and repeats are not guaranteed (shared with SC-M31)", run_h12,
-          xref="K-13 / H-35")
+          "identifier; order and repeats are not guaranteed (shared with SC-M31). For one id, images "
+          "equal in the five M-31 fields that differ only in the tag count as one answer: observed once "
+          "(run 42735858377), not documented; the model returns one entry per id and does not reproduce "
+          "that shape", run_h12, xref="K-13 / H-35")
 
     def run_h14(b):  # OCI referrers HTTP endpoint out of model
         _mk(b)
