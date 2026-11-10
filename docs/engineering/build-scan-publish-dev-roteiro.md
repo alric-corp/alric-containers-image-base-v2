@@ -67,9 +67,10 @@ runner), nem `ecr:GetAuthorizationToken`: a API assinada não precisa do token. 
 pela exceção X-1 da CL-10 §4.7 (a ação só se concede em `Resource: *`), para a assinatura; a
 publicação não o usa. Nenhuma credencial, nem temporária, vai a disco (cuidado da L-20, #25).
 
-1. **Download OCI layouts** do job anterior (pelo `run_attempt`).
-2. **Set up Python** 3.12 e **install do SDK** `boto3==1.43.114`, `botocore==1.43.114`,
+1. **Set up Python** 3.12 e **install do SDK** `boto3==1.43.114`, `botocore==1.43.114`,
    `urllib3==2.8.0` (os pinos `[aws]` do `pyproject.toml`).
+2. **Download OCI layouts** do job anterior (pelo `run_attempt`), depois da instalação: assim o
+   artifact, extraído em `pipeline/`, não troca o arquivo de requisitos que a instalação lê (#94).
 3. **Configure AWS credentials** por OIDC, assumindo a role externa de
    `FACTORY_V2_DEV_OPERATOR_ROLE_ARN`, região `us-east-1`. Só a sessão vai ao ambiente do job;
    boto3 assina cada requisição com ela. Nenhuma chave estática, nenhum token de registry.
