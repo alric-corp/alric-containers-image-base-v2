@@ -65,9 +65,10 @@ What the run proves, in ``ToolCompletion``, and what it does not:
 - ``secret_never_written``: true only for a run that received no secret, which has nothing
   to write. For a run with a secret it is false: nothing here confines a write outside the
   isolated directory (E1).
-- ``registry_contact_confined``: always false. Nothing here confines the process's
-  connections, and the flags of the scan are controls, never a proof (owner's decision on
-  L-20, E5).
+- ``registry_contact_confined``: false without a proven confinement. Nothing else here confines
+  the process's connections, and the flags of the scan are controls, never a proof (owner's
+  decision on L-20, E5). With a proven confinement (option B, ``SubprocessVerifierTools``), it
+  is true only when ``proven()`` returns exactly ``True`` both before the run and after it.
 - Not covered, so not claimed:
   - a write elsewhere, such as the database directory given to the scan, the system
     temporary directory (``TMPDIR`` is not set, so a Go tool uses ``/tmp``), or any path
@@ -96,8 +97,26 @@ from distroless_factory.adapters.verifier import (
     ToolUnavailable, secret_pairs,
 )
 
+# X-4 (CL-14 §4.2, item 4, and §12): the single source of the verifier's pins, each bound to
+# its release asset by SHA-256. Each pin is written as the tool reports its own version, which
+# is what the verifier compares: cosign ``gitVersion``, with the ``v``; Trivy ``Version``,
+# without it. The promote-dev workflow checks each downloaded asset against its SHA-256 before it
+# installs the tool. What each hash covers:
+# - COSIGN_SHA256: the release asset ``cosign-linux-amd64`` of COSIGN_PIN, which is the binary;
+# - TRIVY_SHA256: the release asset ``trivy_<TRIVY_PIN>_Linux-64bit.tar.gz``, which is the archive
+#   the binary is extracted from, not the extracted binary.
+# Not covered: other platforms; a binary swapped after the workflow's check and before the run
+# (CL-14 §4.2, item 4); this module checks no hash itself. Until #64 wires the composition to
+# these names and slice 6 of #36 makes the workflow read them, composition.py and
+# promote-dev.yml keep their own copies. The test of this module allows exactly the two
+# assignments of composition.py, named "pendente da #64".
+COSIGN_PIN = 'v3.1.3'
+COSIGN_SHA256 = '4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71'
+TRIVY_PIN = '0.72.0'
+TRIVY_SHA256 = 'bbb64b9695866ce4a7a8f5c9592002c5961cab378577fa3f8a040df362b9b2ea'
+
 DEFAULT_SEARCH_PATH = '/usr/bin:/bin'
-SEALED_MODE = 0o500          # the owner may list and enter the directory, never create or remove in it
+SEALED_MODE = 0o500         # the owner may list and enter the directory, never create or remove in it
 _OPEN_MODE = 0o700
 _PROBE = '.verifier-write-probe'
 _CLOCK_ATTEMPTS = 1_000_000
@@ -248,13 +267,16 @@ class SubprocessVerifierTools:
 
     Confinement (option B of opcoes-e5-e1.md): an optional injected ``NetworkConfinement`` runs
     the process with no network (a network namespace left with only the loopback, no default
-    route) and proves it afterwards. When one is configured, this driver declares
-    ``REGISTRY_CONTACT_CONFINED`` (E5, every run) and ``SECRET_NEVER_WRITTEN`` (E1) only for a run
-    that received no secret — option B's offline scan and verify over the pre-fetched local layout
-    take no credential, so the run needs no secret. A run that still carried a secret would need
-    E1 proven for a held credential, which this network confinement does not establish, so the
-    driver does not declare it for that case and the run is refused upstream. Without a
-    confinement the driver declares nothing and starts no process, as before.
+    route). This driver declares ``REGISTRY_CONTACT_CONFINED`` (E5) only when that confinement is
+    proven: when its ``proven()`` returns exactly ``True``, which for
+    ``NoNetworkNamespaceConfinement`` means the preflight proved the namespace (X-3, CL-14 §12).
+    A confinement that is merely present is not a proof. With an unproven one, as without one,
+    the driver declares nothing, and ``run`` refuses every call before it creates the isolated
+    directory or starts a process. ``SECRET_NEVER_WRITTEN`` (E1) holds only for a run that
+    received no secret. Option B's offline scan and verify over the pre-fetched local layout take
+    no credential, so they need no secret. A run that still carried a secret would need E1 proven
+    for a held credential, which this network confinement does not establish. The driver never
+    declares E1, so that run is refused.
     """
 
     __slots__ = ('_prefixes', '_search_path', '_confinement')
@@ -286,8 +308,13 @@ class SubprocessVerifierTools:
 
     @property
     def declared_proofs(self) -> frozenset:
-        """The proofs this driver establishes before a run: none without a confinement; with one,
-        only ``REGISTRY_CONTACT_CONFINED`` (E5).
+        """The proofs this driver establishes before a run. Without a proven confinement, none.
+        With one, only ``REGISTRY_CONTACT_CONFINED`` (E5).
+
+        X-3 (CL-14 §12, §9bis.2 rule 1): E5 is declared only when the confinement's ``proven()``
+        returns exactly ``True``. ``False``, ``None``, any other truthy value, and a confinement
+        that is only present all declare nothing. An exception raised by ``proven()`` propagates,
+        and nothing starts. Each reading asks the confinement again.
 
         ``SECRET_NEVER_WRITTEN`` (E1) is never declared, so a run that carries a secret, whose
         ``_needed`` includes E1, is refused upstream: a network confinement does not prove a held
@@ -296,7 +323,7 @@ class SubprocessVerifierTools:
         this driver sets ``secret_never_written`` true for them because there was no secret.
         """
         base = _DECLARED_PROOFS
-        if self._confinement is None:
+        if self._confinement is None or self._confinement.proven() is not True:
             return base
         return base | frozenset({Proof.REGISTRY_CONTACT_CONFINED})
 
@@ -349,10 +376,12 @@ class SubprocessVerifierTools:
         if failure is not None:
             raise failure
         # E5 is claimed only when the confinement proves the run reached no network (only loopback,
-        # no route); without a confinement it is never claimed. E1 holds trivially without a secret,
-        # and this driver never runs a secret-carrying run under the network confinement (not
-        # declared), so secret_never_written is simply "there was no secret".
-        confined = self._confinement is not None and bool(self._confinement.proven())
+        # no route); without a confinement it is never claimed. The run started on one reading of
+        # proven() (the declaration above). This second reading, after the run, must also return
+        # exactly True (X-3); either reading failing leaves E5 unclaimed. E1 holds trivially
+        # without a secret, and this driver never runs a secret-carrying run under the network
+        # confinement (not declared), so secret_never_written is simply "there was no secret".
+        confined = self._confinement is not None and self._confinement.proven() is True
         return ToolCompletion(completed.returncode, completed.stdout, completed.stderr, untouched,
                               secret_never_written=not pairs, registry_contact_confined=confined)
 
