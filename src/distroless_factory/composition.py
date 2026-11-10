@@ -58,13 +58,12 @@ BACKENDS = (('releases', 'CL-12'), ('registry', 'CL-13'), ('verifier', 'CL-14'))
 DEFAULT_RELEASES = 'default-releases'
 DEFAULT_REGISTRY = 'default-registry'
 DEFAULT_VERIFIER = 'default-verifier'
-# The pins and the accepted signing identity of the gates (DEC-35). The signer is the identity
-# sign-dev.yml uses: the signing workflow on the published develop. The pins are the versions the
-# gates were reviewed against (cosign v3.1.3, Trivy v0.72.0). The vulnerability database directory
+# The accepted signing identity of the gates (DEC-35). The signer is the identity sign-dev.yml
+# uses: the signing workflow on the published develop. The tool pins are not copied here: X-4
+# (CL-14 §4.2, item 4) keeps them in drivers/verifier_tools.py, the single source that
+# _default_verifier reads. The vulnerability database directory
 # and the tool executables are provided by the promote-dev workflow before the run; these defaults
 # are the fixed values, not configuration, so no new config field is introduced.
-VERIFIER_COSIGN_PIN = 'v3.1.3'
-VERIFIER_TRIVY_PIN = '0.72.0'
 VERIFIER_DATABASE_DIRECTORY = '/opt/factory-v2/trivy-db'
 VERIFIER_COSIGN_PATH = '/opt/factory-v2/bin/cosign'
 VERIFIER_TRIVY_PATH = '/opt/factory-v2/bin/trivy'
@@ -568,13 +567,27 @@ def _default_verifier(aws, session, configuration):
 
     The index reader and the per-platform manifest-digest resolver come from EcrIndexReader over
     the same ECR transport. The verifier stays fail-closed: the process tools transport declares
-    no E5/E1 here, so TRUST and SCAN are Indeterminate, never PASSED, until the confinement lands.
+    no E5/E1 without a proven confinement, so TRUST and SCAN are Indeterminate, never PASSED.
+
+    X-4 (CL-14 §4.2, item 4): the pins come from the single source, drivers/verifier_tools.py
+    (COSIGN_PIN and TRIVY_PIN). Its two SHA-256 names have no reader here: the composition and
+    ToolPins take no hash, and the promote-dev workflow is the one that checks each asset.
+
+    X-15 (CL-14 §9bis.2, item 4): the port handed to BackendParts removes, when each ``verify``
+    ends, the area where that call's resolvers wrote their views, however the call ends. A failed
+    removal raises a fixed text with no path (owner's decision D-X15-1 (a)), so the call ends
+    DEFECT, or, if it had raised ``Indeterminate``, the barrier refuses it (C-6 (c)). With a
+    ``BaseException`` that is not an ``Exception`` already crossing (Ctrl-C), a failed removal
+    raises nothing, so that exception crosses unchanged (CL-09 §8.1) and the area stays. Not
+    covered: an abrupt end (SIGKILL, ``os._exit``), another process of the same uid acting in the
+    area during the call, and a descendant of a tool that outlives it.
     """
+    import shutil
     from distroless_factory.adapters.dev_verifier import build_dev_verifier
     from distroless_factory.adapters.ecr_index import EcrIndexReader
     from distroless_factory.adapters.trust_policy import AcceptedSigner
     from distroless_factory.adapters.verifier import ToolPins, VerifierDestination
-    from distroless_factory.drivers.verifier_tools import SubprocessVerifierTools
+    from distroless_factory.drivers.verifier_tools import COSIGN_PIN, TRIVY_PIN, SubprocessVerifierTools
     from distroless_factory.adapters.verifier import Tool
     from distroless_factory.adapters.verifier_evidence import project
     destination = _registry_destination(aws, session, configuration)
@@ -583,9 +596,12 @@ def _default_verifier(aws, session, configuration):
     repositories = tuple((artifact, configuration.registry.repository_prefix + artifact)
                          for artifact in catalog_artifacts())
     verifier_destination = VerifierDestination(configuration.environment, registry_host, repositories)
-    # Option B is on only when the pre-fetched layouts exist on the runner; otherwise no
-    # confinement and no local layout, so TRUST and SCAN stay Indeterminate (fail-closed) as before.
-    confinement, scan_layout, trust_layout, trusted_root = _option_b_confinement_and_layout()
+    # Option B is on only when the pre-fetched layouts exist on the runner and the preflight proved
+    # the confinement; otherwise no confinement and no local layout, so TRUST and SCAN stay
+    # Indeterminate (fail-closed) as before. ``views`` holds the views area of the call in progress
+    # (X-15): the resolvers create it on first use, and the port below removes it when the call ends.
+    views = []
+    confinement, scan_layout, trust_layout, trusted_root = _option_b_confinement_and_layout(views)
     # X-5 (#64): the TrustCheck reads no file, so the trusted root goes as a resolver, asked before
     # each cosign run, that answers the path only while it is a regular file; otherwise the TRUST
     # input is absent and the call is Indeterminate (CL-14 §8.4), never FAILED nor PASSED.
@@ -595,14 +611,51 @@ def _default_verifier(aws, session, configuration):
                                      (Tool.TRIVY, (VERIFIER_TRIVY_PATH,))), confinement=confinement)
     verifier = build_dev_verifier(
         destinations=(verifier_destination,), index=index, tools=tools,
-        pins=ToolPins(cosign=VERIFIER_COSIGN_PIN, trivy=VERIFIER_TRIVY_PIN),
+        pins=ToolPins(cosign=COSIGN_PIN, trivy=TRIVY_PIN),
         database_directory=VERIFIER_DATABASE_DIRECTORY,
         accepted_signer=AcceptedSigner(ACCEPTED_SIGNER_IDENTITY),
         manifest_digests=index.manifest_digests, local_layout=scan_layout,
         trust_local_layout=trust_layout, trusted_root=present_root)
+
+    def remove_views(interrupted):
+        """Remove the views area of the call that just ended, if one was created (X-15)."""
+        if not views:
+            return
+        area = views.pop()
+        failed = False
+        try:
+            shutil.rmtree(area)
+        except OSError:
+            failed = True
+        if failed and not interrupted:
+            # Fixed text, raised outside the handler and from None: neither the message nor the
+            # traceback carries the area's path (the OSError has it; the command line prints both).
+            raise RuntimeError('the verifier could not remove the views of the call') from None
+
+    class ViewsRemovingVerifier:
+        """The verifier port: ``verify`` runs the verifier, then removes the call's views area.
+
+        Every other attribute (``records`` among them) is the verifier's own.
+        """
+        __slots__ = ()
+
+        def verify(self, environment, producer, image):
+            interrupted = False
+            try:
+                return verifier.verify(environment, producer, image)
+            except BaseException as error:
+                interrupted = not isinstance(error, Exception)
+                raise
+            finally:
+                remove_views(interrupted)
+
+        def __getattr__(self, name):
+            return getattr(verifier, name)
+
     # The evidence channel of CL-09 §9.9 (#64): the projection of this instance's records, read by
-    # the VerifierCallLog once per call. One verifier per composition, so one per invocation.
-    return BackendParts(verifier, verification_evidence=lambda: project(verifier.records()))
+    # the VerifierCallLog once per call. One verifier per composition, so one per invocation. The
+    # views area is gone before that read: the port removes it before ``verify`` hands back.
+    return BackendParts(ViewsRemovingVerifier(), verification_evidence=lambda: project(verifier.records()))
 
 
 _PLATFORM_ARCH = {'linux/amd64': 'amd64', 'linux/arm64': 'arm64'}
@@ -611,13 +664,13 @@ _OCI_INDEX_MEDIA_TYPES = ('application/vnd.oci.image.index.v1+json',
 _HEX64 = re.compile(r'[0-9a-f]{64}')
 
 
-def _option_b_confinement_and_layout():
+def _option_b_confinement_and_layout(views):
     """Option B's confinement and the SCAN/TRUST local-layout resolvers, else None, None, None, None.
 
     The workflow pre-fetches each candidate under VERIFIER_LAYOUT_DIRECTORY/<artifact>/<digest> and
     the Sigstore root at VERIFIER_TRUSTED_ROOT before the confined run (a separate signed-API step).
-    When the layout directory is present, the composition runs the tools in a no-network namespace
-    (verified by preflight) and returns two resolvers and the trusted-root path:
+    When the layout directory is present and the preflight proved the no-network namespace, the
+    composition runs the tools in it and returns two resolvers and the trusted-root path:
 
     - the SCAN resolver, a single-platform view by ``(environment, artifact, digest, platform)`` for
       ``trivy --input`` (Trivy reads one manifest and ignores ``--platform``);
@@ -630,19 +683,50 @@ def _option_b_confinement_and_layout():
     When the directory is absent — every alternative other than option B — all four are None, the
     tools transport declares no proof and the verifier stays fail-closed. So the wiring presupposes
     option B but does not force it.
+
+    X-3 (CL-14 §9bis.2, rule 1, and §12): the confinement is handed on only when its ``proven()``
+    returns exactly ``True``. Without that proof, all four are None, as without the directory: no
+    confinement, no layout, no trusted root, and the verifier stays fail-closed.
+
+    X-15 (CL-14 §9bis.2, item 4): the views are written in an area of the verifier's own, a new
+    ``tempfile.mkdtemp`` directory (mode 0700, absolute path) created by the first resolver that
+    needs it and kept in ``views``, the one-element holder whose owner removes it when the call
+    ends (the port of _default_verifier). The views live at ``<area>/scan/<hex>/<arch>`` and
+    ``<area>/trust/<hex>``, never under VERIFIER_LAYOUT_DIRECTORY: an area whose real path falls
+    inside the layouts directory (a temporary directory pointed there), or one that cannot be
+    created, makes the resolver answer None, which the verifier reads as an absent input
+    (Indeterminate). The area is created in ``tempfile.gettempdir()`` (TMPDIR, TEMP, TMP, then
+    /tmp); its value on the runner is not checked here.
     """
+    import tempfile
     from distroless_factory.drivers.verifier_tools import NoNetworkNamespaceConfinement
     if not os.path.isdir(VERIFIER_LAYOUT_DIRECTORY):
         return None, None, None, None
     confinement = NoNetworkNamespaceConfinement.preflight()
+    if confinement.proven() is not True:
+        return None, None, None, None
+
+    def area():
+        """The views area of the call in progress, created on first use, or None (fail-closed)."""
+        if not views:
+            try:
+                views.append(tempfile.mkdtemp(prefix='factory-verifier-views-'))
+            except OSError:
+                return None
+        layouts = os.path.realpath(VERIFIER_LAYOUT_DIRECTORY)
+        if os.path.commonpath((os.path.realpath(views[0]), layouts)) == layouts:
+            return None
+        return views[0]
 
     def scan_resolve(_environment, artifact, digest, platform):
         """A single-platform view of the pre-fetched layout for ``platform``, or None (fail-closed)."""
         candidate = os.path.join(VERIFIER_LAYOUT_DIRECTORY, artifact, digest)
         if not os.path.isdir(candidate) or not _HEX64.fullmatch(digest.split(':', 1)[-1]):
             return None
-        view = os.path.join(VERIFIER_LAYOUT_DIRECTORY, '.views', artifact,
-                            digest.split(':', 1)[-1], 'scan-' + _PLATFORM_ARCH.get(platform, platform))
+        own = area()
+        if own is None:
+            return None
+        view = os.path.join(own, 'scan', digest.split(':', 1)[-1], _PLATFORM_ARCH.get(platform, platform))
         return _platform_view(candidate, platform, view)
 
     def trust_resolve(_environment, artifact, subject_digest):
@@ -658,8 +742,10 @@ def _option_b_confinement_and_layout():
         candidate = _candidate_for_subject(artifact, subject_digest)
         if candidate is None:
             return None
-        view = os.path.join(VERIFIER_LAYOUT_DIRECTORY, '.views', artifact, 'trust',
-                            subject_digest.split(':', 1)[-1])
+        own = area()
+        if own is None:
+            return None
+        view = os.path.join(own, 'trust', subject_digest.split(':', 1)[-1])
         return _subject_view(candidate, subject_digest, view)
 
     return confinement, scan_resolve, trust_resolve, VERIFIER_TRUSTED_ROOT

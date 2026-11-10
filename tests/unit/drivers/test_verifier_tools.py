@@ -95,12 +95,6 @@ class _ScriptedConfinement:
 
 # X-4: the four names of the single source, in drivers/verifier_tools.py.
 SOURCE_NAMES = ('COSIGN_PIN', 'COSIGN_SHA256', 'TRIVY_PIN', 'TRIVY_SHA256')
-# The only exception, "pendente da #64": the two pin assignments of composition.py, identified by
-# their content, (file, assigned name, name of the source value). They are lines 65 and 66 of
-# composition.py at 011df7c0, and lines 66 and 67 at 3fc14ff0 and 7e794570. The #64 increment
-# wires the composition to the single source and removes this exception in that same commit.
-PENDING_64 = (('composition.py', 'VERIFIER_COSIGN_PIN', 'COSIGN_PIN'),
-              ('composition.py', 'VERIFIER_TRIVY_PIN', 'TRIVY_PIN'))
 
 
 def _pin_patterns():
@@ -801,27 +795,19 @@ class X4PinSourceTests(unittest.TestCase):
 
     def test_x4_no_other_literal_of_a_pin_or_its_sha256_in_the_package(self):
         source = Counter(('drivers/verifier_tools.py', name, getattr(verifier_tools, name)) for name in SOURCE_NAMES)
-        pending = Counter((file, target, getattr(verifier_tools, value)) for file, target, value in PENDING_64)
         found = _package_literals()
         seen = Counter((file, name, value) for file, _, value, name in found)
-        others = [(file, line, value) for file, line, value, name in found if (file, name, value) not in source + pending]
-        self.assertEqual(others, [], 'a pin or a SHA-256 outside drivers/verifier_tools.py and the exception '
-                                     '"pendente da #64"')
+        others = [(file, line, value) for file, line, value, name in found if (file, name, value) not in source]
+        self.assertEqual(others, [], 'a pin or a SHA-256 outside drivers/verifier_tools.py')
         # The source itself: each of the four names assigned exactly once, at module level, to its literal.
         self.assertEqual({key: seen[key] for key in source}, dict(source))
-        # Each assignment of the exception occurs at most once (the next test requires at least once).
-        self.assertEqual({key: count for key, count in seen.items() if key in pending and count > 1}, {})
 
-    def test_x4_the_exception_pendente_da_64_still_matches_the_two_assignments_of_the_composition(self):
-        # A stale exception would let a copy back in: when #64 wires the composition to the single
-        # source, its commit removes PENDING_64 together with the two assignments.
-        found = _package_literals()
-        for file, target, value in PENDING_64:
-            expected = (file, target, getattr(verifier_tools, value))
-            with self.subTest(target=target):
-                self.assertEqual(sum(1 for f, _, v, name in found if (f, name, v) == expected), 1,
-                                 f'"pendente da #64": {file} no longer assigns {target} = {expected[2]!r}; '
-                                 'remove the exception in the commit that wires #64')
+    def test_x4_the_composition_holds_no_copy_since_the_exception_pendente_da_64_left(self):
+        # Inverted on #74: composition.py held the only exception ("pendente da #64", its two pin
+        # assignments) until the increment wired it to the single source. This fails if a copy, or
+        # an exception that would let one in, comes back to it.
+        self.assertEqual([(line, value) for file, line, value, _ in _package_literals() if file == 'composition.py'],
+                         [])
 
     def test_x4_the_scan_finds_every_form_of_a_copy(self):
         patterns = _pin_patterns()
