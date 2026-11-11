@@ -1457,6 +1457,24 @@ class OutputUpdateTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertOnlyRepositoriesFails(changed(mutate), reason)
 
+    def test_only_a_created_repository_counts_and_only_for_the_repositories_output(self):
+        # A replaced repository is not a creation: its entry does not justify the update.
+        plan = catalog_growth_plan()
+        change_of(plan, 'module.image_base_repository["python3-14-dev"].aws_ecr_repository.this')['change'][
+            'actions'] = ['delete', 'create']
+        self.assertIn('output repositories', failed_checks(VERIFIER.verify('dev', plan)))
+        # A created lifecycle policy without its repository being created is not a creation either.
+        plan = catalog_growth_plan()
+        change_of(plan, 'module.image_base_repository["python3-14-dev"].aws_ecr_repository.this')['change'][
+            'actions'] = ['no-op']
+        self.assertIn('output repositories', failed_checks(VERIFIER.verify('dev', plan)))
+        # The same additive shape on another contract output is still an update that fails.
+        plan = catalog_growth_plan()
+        shaped = copy.deepcopy(plan['output_changes']['repositories'])
+        plan['output_changes']['buckets'] = shaped
+        plan['prior_state']['values']['outputs']['buckets']['value'] = copy.deepcopy(shaped['before'])
+        self.assertIn('output buckets', failed_checks(VERIFIER.verify('dev', plan)))
+
     def test_the_rule_reaches_no_other_output_and_no_resource(self):
         plan = catalog_growth_plan()
         plan['output_changes']['buckets']['actions'] = ['update']
