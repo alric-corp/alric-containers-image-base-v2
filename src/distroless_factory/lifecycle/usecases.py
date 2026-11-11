@@ -776,14 +776,17 @@ class ReceiptState(StrEnum):
     binds the key it was read under, the release of the operation and, when PROMOTED, the member
     digests of that release; and the derived evidence last read for the unit does not contradict
     it. Only READ carries the record.
-    ABSENT: the receipt read concluded and found no record, and nothing read contradicts the absence.
+    ABSENT: the receipt read concluded and found no record, every read made for the unit concluded,
+    and none contradicts the absence. The reason says which reads back it.
     UNREADABLE: a read did not conclude, or the port answered it against its own contract, before
     the receipt was validated (the receipt, a state of the unit, the release record, the history or
-    the derived evidence), or the evidence read that follows a repair write.
-    DIVERGENT: a record was read, but it is not the receipt of this operation and release: it binds
-    another unit, operation, environment or release, or other member digests; the holds and receipts
-    of the operation name different releases; the release record is missing or another; the unit is
-    outside the release; or the history does not match the receipt read.
+    the derived evidence, the confirmation read of an event repair included), whatever the receipt
+    read itself gave.
+    DIVERGENT: a record was read, but the reconciliation did not bind it to this operation and
+    release: it binds another unit, operation, environment or release, or other member digests; the
+    history does not match the receipt read; the holds and receipts of the operation name different
+    releases; the release record is missing or another; the unit is outside the release; or the
+    operation is a recovery one, outside the first increment.
     CONTRADICTORY: the derived evidence, read validly, contradicts the receipt or its absence.
 
     No state is assumed: each one comes from a read that concluded or names the read that did not.
