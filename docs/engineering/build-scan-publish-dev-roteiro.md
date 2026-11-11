@@ -1,13 +1,13 @@
-# Roteiro do executor — build, scan e publicação por digest da unidade `go1-26` (Janela DEV V2 1)
+# Roteiro do executor — build, scan e publicação por digest de uma unidade do catálogo (Janela DEV V2 1, feita com a `go1-26`)
 
 | Informação | Valor |
 | --- | --- |
 | Janela | `dev-v2-j1-20261107` |
-| Unidade | `go1-26` (par `go1-26` + `go1-26-dev`) |
+| Unidade | a da entrada `unit`, qualquer unidade do catálogo; na janela J1, a `go1-26` (par `go1-26` + `go1-26-dev`) |
 | Workflow | `.github/workflows/build-scan-publish-dev.yml` |
 | Base | branch `v2-158/kiro-release-unit-minima` sobre `d113cea7d4a6a6e14bf903538c3ad572ae65abe9` |
 | Alvo | conta DEV `712107929769`, região `us-east-1`, role externa `itau-github-repo-factory-distroless-v2` |
-| Escrita AWS | só a publicação por digest nos repositórios `image-base-go1-26` e `image-base-go1-26-dev` |
+| Escrita AWS | só a publicação por digest no repositório `image-base-<membro>` de cada membro da unidade; na janela J1, `image-base-go1-26` e `image-base-go1-26-dev` |
 
 Este workflow faz **build + scan + publicação por digest** e para aí. Não promove, não marca
 `stable`, não assina, não emite recibo. Ver "Onde o fluxo para".
@@ -19,7 +19,7 @@ Este workflow faz **build + scan + publicação por digest** e para aí. Não pr
 2. Variáveis do repositório definidas (o GitHub não as mascara; o workflow as mascara no log):
    - `FACTORY_V2_DEV_OPERATOR_ROLE_ARN` = ARN da role externa de pipeline da conta DEV;
    - `FACTORY_V2_DEV_ACCOUNT` = `712107929769`.
-3. Os repositórios ECR `image-base-go1-26` e `image-base-go1-26-dev` existem na conta DEV
+3. Os repositórios ECR `image-base-<membro>` dos membros da unidade existem na conta DEV
    (são da **fundação DEV**, não deste recorte; se não existirem, a publicação falha no push —
    não os crie por aqui).
 4. A inline da role externa concede as ações ECR da seção 4. **Não presuma**: confira antes.
@@ -28,6 +28,8 @@ Este workflow faz **build + scan + publicação por digest** e para aí. Não pr
 
 | Entrada | Obrigatória | Valor |
 | --- | --- | --- |
+| `sha` | sim | o SHA completo do head da branch despachada; é a revisão da CLI pinada e do build |
+| `unit` | sim | o `unit_id` de uma unidade do catálogo, por exemplo `go1-26`; os membros vêm do catálogo pela CLI instalada, nunca do YAML |
 | `window` | sim | `dev-v2-j1-20261107` (ou a janela autorizada vigente) |
 | `publish` | não (padrão `false`) | `false` = só build+scan; `true` = build+scan e, se limpo, publica por digest |
 
@@ -40,21 +42,25 @@ Dois jobs. `build-scan` sempre roda (sem AWS); `publish` só com `publish=true` 
 
 ### Job `build-scan` (sem AWS, sem token OIDC)
 
-1. **Check the dispatch inputs** — valida evento `workflow_dispatch` e `window`.
+1. **Check the dispatch inputs** — valida evento `workflow_dispatch`, `window`, `sha` (o head da
+   branch despachada) e a forma de `unit`. Depois do checkout nesse commit, **Install the pinned
+   CLI** instala a CLI pinada e **Resolve the unit** pede a ela os membros da unidade
+   (`pipeline/scripts/catalog_unit.py`): uma unidade que o catálogo não tem, ou um membro sem
+   `pipeline/frameworks/<membro>.yaml`, para o job antes de qualquer build.
 2. **Build melange** — `melange keygen` efêmero + build do pacote `image-base-ca-certificates`
    nas duas arquiteturas (`x86_64`, `aarch64`), imagem melange fixada por digest.
-3. **apko build** — para `go1-26` e `go1-26-dev`, OCI multi-arch (amd64+arm64) com SBOM; depois
+3. **apko build** — para cada membro da unidade, OCI multi-arch (amd64+arm64) com SBOM; depois
    `oci_artifact.py prepare` embrulha o índice.
 4. **Trivy** — versão `v0.72.0` fixada; `scan_counts.py` roda uma varredura por arquitetura,
    grava `reports/<framework>/trivy-<arch>.json` e `evidence-<arch>.json` com os dígitos de
    índice/manifesto, o `exit_code` do Trivy e a contagem por severidade. Um achado **falha o
    job** (visibilidade); isso **não** é o gate SCAN da V2.
-5. **Record each index digest** — grava `go1-26=<sha256>` e `go1-26-dev=<sha256>` nas saídas do
-   job e no resumo.
+5. **Record each index digest** — grava uma linha `<membro>=<sha256>` por membro na saída
+   `digests` do job e no resumo.
 6. **Artefatos preservados** do run: `sbom-and-build-inputs-*`, `scan-evidence-*`,
    `oci-layouts-*` (este último com retenção 1 dia, insumo do job de publicação).
 
-**Ler de volta:** o resumo do job mostra os dois dígitos de índice; a evidência de scan traz a
+**Ler de volta:** o resumo do job mostra o dígito de índice de cada membro; a evidência de scan traz a
 contagem por severidade e o `exit_code` do Trivy por arquitetura.
 
 ### Job `publish` (OIDC → ECR DEV; só com `publish=true`)
@@ -88,9 +94,9 @@ publicação não o usa. Nenhuma credencial, nem temporária, vai a disco (cuida
    dos bytes devolvidos, e `DescribeImages`. Falha fechada em qualquer divergência. A evidência
    `reports/publish/<framework>.json` traz `expected_index_digest`, `published_digest`,
    `read_back_digest`, `read_back_matches` e `image_tag_sent: false`.
-6. **Artefato** `publish-evidence-*` com os dois JSON de publicação/read-back.
+6. **Artefato** `publish-evidence-*` com um JSON de publicação/read-back por membro.
 
-**Ler de volta:** `read_back_matches: true` e `image_tag_sent: false` nos dois arquivos de
+**Ler de volta:** `read_back_matches: true` e `image_tag_sent: false` em cada arquivo de
 `publish-evidence-*`, e o resumo do job com "published and read back <digest>" por imagem.
 
 ## 4. Ações ECR que a publicação exige — decisão P-16 do Owner (CL-10 §4.7)

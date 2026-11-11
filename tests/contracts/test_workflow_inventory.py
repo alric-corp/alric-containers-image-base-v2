@@ -216,9 +216,9 @@ class WorkflowInventoryTests(unittest.TestCase):
                                            'promote-dev-copy: obtains the token, but is not listed in §10.6'])
 
     def test_a_job_of_a_workflow_without_the_token_that_gains_it_fails(self):
-        self.edit('build-scan-publish-dev.yml', '    name: Build and scan go1-26\n    runs-on: ubuntu-24.04\n'
+        self.edit('build-scan-publish-dev.yml', '    name: Build and scan the unit\n    runs-on: ubuntu-24.04\n'
                   '    timeout-minutes: 30\n    permissions:\n      contents: read\n',
-                  '    name: Build and scan go1-26\n    runs-on: ubuntu-24.04\n'
+                  '    name: Build and scan the unit\n    runs-on: ubuntu-24.04\n'
                   '    timeout-minutes: 30\n    permissions: write-all\n')
         self.assertEqual(self.problems(),
                          ['build-scan-publish-dev: job build-scan obtains the token outside the group '

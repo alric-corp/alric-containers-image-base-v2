@@ -6,7 +6,9 @@ tests use, check the invariants of the corrected wrapper item by item, and run t
 snippets the file embeds (the build-tag stamp derivation and the digest cross-check) on synthetic
 inputs, with no network and no AWS. Standard library only, except boto3 for the stubbed ECR check.
 """
+import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -62,10 +64,11 @@ class TriggerTests(unittest.TestCase):
 
     def test_inputs_name_the_origin_run_and_evidence_not_the_digests_or_stamp(self):
         # The digests and the stamp are no longer typed into the dispatch; they come from the
-        # origin build run. The inputs are the dispatch commit (CLI revision), the release, the
-        # origin run id/attempt and the three evidence references.
+        # origin build run. The inputs are the dispatch commit (CLI revision), the unit (#123: its
+        # members come from the catalog of the installed CLI), the release, the origin run
+        # id/attempt and the three evidence references.
         inputs = DOC['on']['workflow_dispatch']['inputs']
-        self.assertEqual(set(inputs), {'sha', 'release', 'source_run', 'source_attempt',
+        self.assertEqual(set(inputs), {'sha', 'unit', 'release', 'source_run', 'source_attempt',
                                        'build_evidence', 'scan_evidence', 'signature'})
         self.assertNotIn('go_digest', inputs)
         self.assertNotIn('go_dev_digest', inputs)
@@ -271,6 +274,74 @@ class CredentialTests(unittest.TestCase):
         register = step('Register the Release create-once and read it back')['run']
         self.assertIn('|| rc=$?', register)
         self.assertIn('rm -f -- "$base/identity/register/oidc-token"', register)
+
+
+class RecordOfAnyUnitTests(unittest.TestCase):
+    """#123: the record is built from the confirmed lines of the unit, whatever the unit is.
+
+    The step's own Python runs here. For the first unit the JSON keeps the bytes it had: the hash
+    below was measured by running the step of 9eac7d37 with these values, where the two members
+    and their digests were written in the step.
+    """
+
+    ENV = {'DISPATCH_RELEASE': 'r42346308351-a1', 'SOURCE_SHA': 'a' * 40, 'BUILD_TAG_STAMP': '071126-0300',
+           'SOURCE_RUN': '42346308351', 'SOURCE_ATTEMPT': '1', 'BUILD_EVIDENCE': 'build-ref',
+           'SCAN_EVIDENCE': 'scan-ref', 'SIGNATURE': 'sig-ref', 'PATH': '/usr/bin:/bin'}
+    FIRST = (('go1-26', 'sha256:' + 'f' * 64), ('go1-26-dev', 'sha256:' + 'b' * 64))
+    FIRST_SHA256 = 'd57265c0c3a1090bc834bb3d2ff1cca0dc529144bb4e733576346005c3a96ff0'
+
+    def _record(self, confirmed):
+        script = embedded('Build the release record', "'members'")
+        with tempfile.TemporaryDirectory() as directory:
+            lines, out = os.path.join(directory, 'confirmed'), os.path.join(directory, 'record.json')
+            with open(lines, 'w', encoding='utf-8') as handle:
+                handle.write(''.join(f'{name}={digest}\n' for name, digest in confirmed))
+            done = subprocess.run([sys.executable, '-', out, lines], input=script, text=True, capture_output=True,
+                                  env=self.ENV)
+            self.assertEqual((done.returncode, done.stderr), (0, ''))
+            with open(out, 'rb') as handle:
+                return handle.read()
+
+    def test_the_record_of_the_first_unit_keeps_the_bytes_it_had(self):
+        body = self._record(self.FIRST)
+        self.assertEqual(hashlib.sha256(body).hexdigest(), self.FIRST_SHA256)
+        self.assertEqual(json.loads(body)['members'], [{'artifact': name, 'digest': digest}
+                                                        for name, digest in self.FIRST])
+
+    def test_the_record_has_the_members_of_any_unit_in_the_order_confirmed(self):
+        from distroless_factory.catalog.units import canonical_units
+        self.assertTrue(canonical_units())
+        for unit in canonical_units():
+            confirmed = [(name, 'sha256:' + format(index + 1, '064x')) for index, name in enumerate(unit.members)]
+            with self.subTest(unit=unit.unit_id):
+                record = json.loads(self._record(confirmed))
+                self.assertEqual(record['members'], [{'artifact': name, 'digest': digest}
+                                                     for name, digest in confirmed])
+                self.assertEqual(sorted(record), ['build_tag_stamp', 'members', 'producer', 'provenance',
+                                                  'release_id', 'source_sha'])
+
+    def test_the_record_has_one_member_per_confirmed_line_whatever_their_number(self):
+        # Sizes the catalog may not have: the step counts no member, it follows the confirmed lines.
+        for names in (('solo',), ('trio', 'trio-dev', 'trio-debug')):
+            confirmed = [(name, 'sha256:' + format(index + 1, '064x')) for index, name in enumerate(names)]
+            with self.subTest(members=len(names)):
+                record = json.loads(self._record(confirmed))
+                self.assertEqual(record['members'], [{'artifact': name, 'digest': digest}
+                                                     for name, digest in confirmed])
+
+    def test_the_step_writes_no_member_and_reads_the_confirmed_lines(self):
+        script = step('Build the release record')['run']
+        self.assertIn('"$base/run/record.json" "$base/unit/confirmed" <<\'PY\'', script)
+        self.assertIn("'members': [{'artifact': artifact, 'digest': digest} for artifact, _, digest in confirmed]",
+                      script)
+
+    def test_the_digest_check_asks_for_the_members_of_the_unit_and_keeps_their_lines(self):
+        check = step('Confirm the member digests against the evidence and the DEV ECR')['run']
+        self.assertIn('done < "$base/unit/members"', check)
+        self.assertIn('us-east-1 image-base- "$base/evidence" "${members[@]}")" || rc=$?', check)
+        # One confirmed line per member, in the order asked, and nothing else.
+        self.assertIn('[ "$(cut -d= -f1 "$base/unit/confirmed")" = "$(cat "$base/unit/members")" ]', check)
+        self.assertIn("grep -q -v -E '^[a-z0-9][a-z0-9-]{0,62}=sha256:[0-9a-f]{64}$' \"$base/unit/confirmed\"", check)
 
 
 class CommonTests(unittest.TestCase):

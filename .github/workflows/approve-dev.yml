@@ -3,7 +3,7 @@
 # Mechanism A, chosen by the Owner on 2026-11-07, "with the Owner's explicit assent bound to the
 # release and the digests": the Owner dispatches this wrapper, and the job verifies the actor
 # against the configured Owner identity before the OIDC role writes the approval, which binds the
-# exact release AND its two member digests. What mechanism A does NOT cover: the agents' gh acts as
+# exact release AND the digest of each of its members. What mechanism A does NOT cover: the agents' gh acts as
 # the Owner's own GitHub account, so the actor check does not distinguish the Owner from an agent
 # acting as that account; it binds the account, not the person. The CL-12 recorte-DEV note names
 # what option B (OIDC subject) and option C (environment required reviewer) would change.
@@ -11,9 +11,15 @@
 # One job, the only one that may request an OIDC token, assumes the external operator role and,
 # in order: verifies the actor, reads this run's run_started_at (the approval instant, from the
 # Actions API, not a typed input), then runs distroless-factory approve, which re-reads the Release
-# by the exact identifier and refuses, before any write, if it is absent, not the go1-26 unit, not
-# exactly the members go1-26 and go1-26-dev, or if a member digest differs from the dispatched one;
-# only then writes the approval create-once and reads it back. No recurring schedule.
+# by the exact identifier and refuses, before any write, if it is absent, not one unit of the
+# catalog, or if the digests dispatched are not exactly the digests of its members; only then
+# writes the approval create-once and reads it back. No recurring schedule.
+#
+# No unit and no member is written here. The dispatch gives one NAME=DIGEST pair per member, and
+# pipeline/scripts/catalog_unit.py asks the installed CLI for the unit those names form, before any
+# token is requested: a member missing, a name of another unit or outside the catalog, a name twice
+# or a malformed digest stops the job there. The CLI then derives the unit from the registered
+# Release and checks the same pairs against it.
 name: Approve DEV Release (manual dispatch)
 
 run-name: approve DEV Release ${{ inputs.release }}
@@ -29,12 +35,8 @@ on:
         description: Release to approve, <owner>/<name>@r<run>-a<attempt> or r<run>-a<attempt>
         required: true
         type: string
-      go1_26_digest:
-        description: Index digest of image-base-go1-26 the Owner approves, sha256:<64 hex>
-        required: true
-        type: string
-      go1_26_dev_digest:
-        description: Index digest of image-base-go1-26-dev the Owner approves, sha256:<64 hex>
+      digests:
+        description: Index digest the Owner approves for each member, NAME=sha256:<64 hex> pairs separated by spaces
         required: true
         type: string
 
@@ -60,8 +62,7 @@ jobs:
     env:
       DISPATCH_SHA: ${{ inputs.sha }}
       DISPATCH_RELEASE: ${{ inputs.release }}
-      GO_DIGEST: ${{ inputs.go1_26_digest }}
-      GO_DEV_DIGEST: ${{ inputs.go1_26_dev_digest }}
+      DISPATCH_DIGESTS: ${{ inputs.digests }}
       ACTOR_ID: ${{ github.actor_id }}
       TRIGGERING_ACTOR: ${{ github.triggering_actor }}
       FACTORY_PUBLIC_VERSION: 0.1.0.dev0
@@ -127,9 +128,10 @@ jobs:
           short='r[1-9][0-9]*-a[1-9][0-9]*'
           [[ "$DISPATCH_RELEASE" =~ ^${short}$ || "$DISPATCH_RELEASE" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+@${short}$ ]] \
             || fail "release must be r<run>-a<attempt> or <owner>/<name>@r<run>-a<attempt>"
-          for d in "$GO_DIGEST" "$GO_DEV_DIGEST"; do
-            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "a digest is not sha256:<64 hex>"
-          done
+          # The shape only; the names and the digests are checked against the catalog of the
+          # installed CLI in its own step, after the install and before any token.
+          pair='[a-z0-9][a-z0-9-]{0,62}=sha256:[0-9a-f]{64}'
+          [[ "$DISPATCH_DIGESTS" =~ ^${pair}(\ +${pair})*$ ]] || fail "digests must be NAME=sha256:<64 hex> pairs separated by spaces"
           echo "inputs accepted"
 
       - name: Check out the authorized commit
@@ -177,6 +179,23 @@ jobs:
           "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
             --no-index --no-deps "$wheel" || fail "installing the local wheel failed"
           echo "installed the pinned wheel $(basename "$wheel")"
+
+      - name: Check the dispatched digests against the catalog of the installed CLI
+        timeout-minutes: 5
+        run: |
+          # The unit is the one whose members are exactly the names dispatched (units validate of
+          # the installed CLI); the pairs come back one per line, in catalog order. Nothing is
+          # written and no token exists yet. What this does not cover: the catalog is the one of
+          # the CLI of the dispatched commit, and the registered Release is checked by the approve.
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/unit"
+          python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" digests \
+            "$base/venv/bin/distroless-factory" - "$DISPATCH_DIGESTS" > "$base/unit/digests" \
+            || fail "the dispatched digests are not exactly the member digests of one unit of the catalog"
+          [ -s "$base/unit/digests" ] || fail "no member digest was resolved"
+          echo "member digests accepted for $(wc -l < "$base/unit/digests" | tr -d ' ') member(s)"
 
       - name: Install the pinned AWS SDK into the CLI venv
         timeout-minutes: 10
@@ -322,25 +341,32 @@ jobs:
           cd "$base/run"
           rc=0
           # approve re-reads the Release by the exact identifier and refuses, before any write, if
-          # the unit is not go1-26, the members are not exactly go1-26 and go1-26-dev, or a digest
-          # differs from --go-digest / --go-dev-digest. The approver is login:actor_id.
+          # it is not one unit of the catalog, if a member has no digest or a name is not a member,
+          # or if a digest differs from the registered one. One --member-digest per pair checked
+          # above. The approver is login:actor_id.
+          member_digests=()
+          while IFS= read -r pair; do
+            member_digests+=(--member-digest "$pair")
+          done < "$base/unit/digests"
+          [ "${#member_digests[@]}" -gt 0 ] || { echo "::error::no member digest to approve"; exit 1; }
           env -i PATH=/usr/bin:/bin HOME="$base/identity/approve" LANG=C.UTF-8 \
             AWS_CONFIG_FILE="$base/identity/approve/aws-config" \
             AWS_SHARED_CREDENTIALS_FILE="$base/identity/approve/no-credentials" \
             "$base/venv/bin/distroless-factory" approve --config "$base/config/dev.toml" --env DEV \
             --release "$DISPATCH_RELEASE" --approver "${TRIGGERING_ACTOR}:${ACTOR_ID}" --approved-at "$APPROVED_AT" \
-            --go-digest "$GO_DIGEST" --go-dev-digest "$GO_DEV_DIGEST" \
+            "${member_digests[@]}" \
             > "$base/run/approve.json" 2> "$base/run/approve.stderr.txt" || rc=$?
           echo "$rc" > "$base/run/approve.exit"
           cat "$base/run/approve.json" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$rc" = 0 ] || { echo "::error::approve ended with exit ${rc}"; exit "$rc"; }
-          # The binding evidence of mechanism A: the release, the two digests, the SHA-256 of the
-          # re-read Release bytes, and the Owner actor id and login. The report already carries the
-          # digests and release_sha256 in write.read_back; this names them in the step summary too.
+          # The binding evidence of mechanism A: the release, the digest of each member, the SHA-256
+          # of the re-read Release bytes, and the Owner actor id and login. The report already carries
+          # the digests and release_sha256 in write.read_back; this names them in the step summary too.
           {
             echo "approval of ${DISPATCH_RELEASE} by ${TRIGGERING_ACTOR} (actor id ${ACTOR_ID})"
-            echo "go1-26 digest ${GO_DIGEST}"
-            echo "go1-26-dev digest ${GO_DEV_DIGEST}"
+            while IFS='=' read -r member digest; do
+              echo "${member} digest ${digest}"
+            done < "$base/unit/digests"
             echo "release bytes sha256 $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["write"]["read_back"]["release_sha256"])' "$base/run/approve.json")"
           } | tee -a "$GITHUB_STEP_SUMMARY"
           echo "approval registered and read back"

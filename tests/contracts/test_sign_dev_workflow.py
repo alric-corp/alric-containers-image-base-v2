@@ -183,13 +183,29 @@ class SignDevReferrersTests(unittest.TestCase):
         # The token value must not be redirected into a file.
         self.assertNotRegex(probe, r'PROBE_TOKEN"?\s*>\s*')
 
-    def test_the_probe_covers_all_six_subjects(self):
+    def test_the_probe_covers_the_three_subjects_of_every_member(self):
         probe = _step_script('Probe the ECR referrers API before any public Rekor entry')
-        # Two repositories, each with its index digest and its two per-arch manifest digests.
-        self.assertIn('probe_repo go1-26 "$GO1_26_DIGEST"', probe)
-        self.assertIn('probe_repo go1-26-dev "$GO1_26_DEV_DIGEST"', probe)
+        # One repository per member of the unit (#123: the members come from the catalog of the
+        # installed CLI), each with its index digest and its two per-arch manifest digests.
+        self.assertIn('done < "$RUNNER_TEMP/factory-v2/unit/digests"', probe)
+        self.assertIn('for pair in "${pairs[@]}"; do', probe)
+        self.assertIn('probe_repo "${pair%%=*}" "${pair#*=}" "$GITHUB_WORKSPACE/build-sbom/${pair%%=*}.oci"', probe)
+        self.assertEqual(probe.count('probe_repo "'), 1)
         # probe_repo probes the index subject and both arch subjects (three probe_subject calls).
         self.assertEqual(probe.count('probe_subject "$repo_short"'), 3)
+
+    def test_the_sign_and_the_read_back_cover_every_member(self):
+        # #123: the same list of pairs, read into an array before any cosign runs.
+        calls = {'Sign and attest each image by digest': 'sign_one', 'Read back the signature and attestations by digest':
+                 'verify_one'}
+        for name, function in calls.items():
+            with self.subTest(step=name):
+                script = _step_script(name)
+                self.assertIn('done < "$RUNNER_TEMP/factory-v2/unit/digests"', script)
+                self.assertIn('for pair in "${pairs[@]}"; do', script)
+                self.assertIn(f'{function} "${{pair%%=*}}" "${{pair#*=}}" "$GITHUB_WORKSPACE/build-sbom/${{pair%%=*}}.oci"',
+                              script)
+                self.assertEqual(script.count(f'{function} "'), 1)
 
 
 def _cosign_registry_commands(script):

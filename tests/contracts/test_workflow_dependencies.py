@@ -287,7 +287,9 @@ class DependencyContractTests(unittest.TestCase):
         # The contract above passes vacuously on a workflow with no install at all, so the jobs
         # that build the CLI or need the SDK are named here (lesson 3: the example is not the limit).
         expected = {'promote-dev.yml': {BUILD_FILE, SDK_FILE}, 'approve-dev.yml': {BUILD_FILE, SDK_FILE},
-                    'release-register-dev.yml': {BUILD_FILE, SDK_FILE}, 'build-scan-publish-dev.yml': {SDK_FILE},
+                    'release-register-dev.yml': {BUILD_FILE, SDK_FILE},
+                    # #123: the build job and sign-dev install the pinned CLI to read the catalog.
+                    'build-scan-publish-dev.yml': {BUILD_FILE, SDK_FILE}, 'sign-dev.yml': {BUILD_FILE},
                     'ki08-s3-conformance.yml': {BUILD_FILE, SDK_FILE},
                     'ki10-ecr-conformance.yml': {BUILD_FILE, SDK_FILE},
                     'ki11-ecr-model-conformance.yml': {BUILD_FILE, SDK_FILE}}
@@ -478,6 +480,9 @@ class PythonVersionTests(unittest.TestCase):
     OPERATIONAL = ('approve-dev.yml', 'build-scan-publish-dev.yml', 'ki08-s3-conformance.yml',
                    'ki10-ecr-conformance.yml', 'ki11-ecr-model-conformance.yml', 'promote-dev.yml',
                    'release-register-dev.yml', 'sign-dev.yml')
+    # One setup-python per job that needs Python. The build workflow has two since #123: its build
+    # job installs the pinned CLI to read the catalog, and its publish job already had one.
+    SETUPS = {'build-scan-publish-dev.yml': 2}
 
     def test_each_operational_workflow_sets_up_python_3_15(self):
         texts = dict(_all_workflows())
@@ -486,7 +491,7 @@ class PythonVersionTests(unittest.TestCase):
                 document = load(texts[name])
                 setups = [step.get('with') for job in document['jobs'].values() for step in job.get('steps', [])
                           if str(step.get('uses', '')).partition('@')[0] == 'actions/setup-python']
-                self.assertEqual(setups, [{'python-version': self.VERSION}])
+                self.assertEqual(setups, [{'python-version': self.VERSION}] * self.SETUPS.get(name, 1))
 
     def test_no_workflow_sets_up_another_python(self):
         allowed = {f"'{self.VERSION}'", f"['{self.VERSION}']", '${{ matrix.python-version }}'}

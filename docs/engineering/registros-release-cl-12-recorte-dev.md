@@ -42,19 +42,23 @@ lock desta camada.
 
 Workflow `.github/workflows/release-register-dev.yml`, `workflow_dispatch`, disparado pelo
 executor. Sem agendamento recorrente. **O conteúdo do Release é vinculado ao build que produziu as
-imagens, nunca ao commit que disparou o invólucro** (correção v2-170): o commit de origem, os dois
+imagens, nunca ao commit que disparou o invólucro** (correção v2-170): o commit de origem, os
 digests dos membros e o stamp vêm do run de build de origem, relidos do GitHub e do ECR, não
-digitados no dispatch. Em ordem, uma invocação por vez:
+digitados no dispatch. O dispatch nomeia a unidade (`unit`), e os membros dela vêm do catálogo pela
+CLI instalada (`pipeline/scripts/catalog_unit.py`), nunca de uma lista no YAML. Em ordem, uma
+invocação por vez:
 
-1. Confere os inputs: o commit do dispatch (= head do branch, só a revisão da CLI pinada), a
-   release `r<run>-a<attempt>` igual a `r<source_run>-a<source_attempt>`, o run de origem e as três
-   referências de evidência single-line ASCII não vazias (recusa se faltar alguma).
+1. Confere os inputs: o commit do dispatch (= head do branch, só a revisão da CLI pinada), a forma
+   da unidade, a release `r<run>-a<attempt>` igual a `r<source_run>-a<source_attempt>`, o run de
+   origem e as três referências de evidência single-line ASCII não vazias (recusa se faltar alguma).
 2. **Resolve o run de origem pela API de Actions** (`actions: read`): falha fechada a menos que seja
    `build-scan-publish-dev.yml`, na `develop`, com conclusão `success` e na tentativa informada. Lê
    o `head_sha` (o commit de origem do build, que o Release grava como `source_sha`) e o
    `run_started_at` (de onde o stamp deriva).
 3. **Baixa o artifact `publish-evidence-<attempt>` do run de origem** e lê `published_digest` por
-   repositório: os digests da release vêm do build, não do dispatch.
+   repositório: os digests da release vêm do build, não do dispatch. Com a CLI pinada instalada,
+   resolve a unidade no catálogo e confere que a evidência tem exatamente um arquivo por membro: um
+   faltando ou um a mais para o job antes de qualquer token.
 4. **Confere cada digest contra o publish-evidence e o ECR**: `BatchGetImage` por digest confere
    que a imagem existe e que o manifesto retornado tem SHA-256 igual ao `published_digest`. Qualquer
    divergência (evidência × ECR), artifact ausente ou digest fora de forma para o job antes de
@@ -103,7 +107,9 @@ escrita:
 2. **Lê o instante da aprovação do próprio run** (`run_started_at` deste run, pela API de Actions),
    não de um input digitado: um `approved_at` livre gravaria um instante passado ou futuro (em DEV o
    soak é 0, mas o valor ficaria errado; em HOM seria um atalho do soak).
-3. Instala a CLI pinada (CL-17 §5) e compõe o caminho só de registros.
+3. Instala a CLI pinada (CL-17 §5) e compõe o caminho só de registros. Antes de pedir qualquer
+   token, confere os `digests` do dispatch contra o catálogo da CLI instalada: os nomes têm de ser
+   exatamente os membros de uma unidade (`pipeline/scripts/catalog_unit.py`).
 4. `distroless-factory approve` relê o Release pelo identificador exato e **recusa, antes de
    escrever**, se ele não existir, se não for uma unidade do catálogo, se os membros não forem
    exatamente os que o catálogo dá a essa unidade, ou se algum digest dado, por membro, diferir do
