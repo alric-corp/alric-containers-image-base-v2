@@ -226,6 +226,11 @@ def appended(world, receipt):
 
 
 # name: (arrangement, the operation to reconcile or None for discovery, unit, class, state, text of the reason)
+# What backs an absence: every read of the unit, the reads an unbound operation makes, or the receipt read alone.
+ABSENT_CHECKED = 'no receipt, the history lists none for the operation, and no terminal event exists.'
+ABSENT_UNBOUND = 'no receipt, and no terminal event exists; the history of the unit was not read.'
+ABSENT_STOPPED = 'no receipt; the history and the evidence of the unit were not read.'
+
 CASES = {
     'read: a FAILED receipt': (failed, None, GO, ReconcileClass.FAILED, READ, ''),
     'read: a PROMOTED receipt of a complete unit': (promoted, OP, GO, ReconcileClass.COMPLETE, READ, ''),
@@ -237,14 +242,14 @@ CASES = {
         lambda: failing(failed, 'ImageRegistry.read_stable', ERRORS[0], in_artifact(MEMBER)),
         None, GO, ReconcileClass.INDETERMINATE, READ, ''),
     'absent: holds of the operation and no receipt': (
-        interrupted, None, GO, ReconcileClass.INCOMPLETE, ABSENT, 'found no receipt'),
+        interrupted, None, GO, ReconcileClass.INCOMPLETE, ABSENT, ABSENT_CHECKED),
     'absent: a unit the operation never reached': (
-        stopped_after_failure, None, PY, ReconcileClass.NOT_STARTED, ABSENT, 'found no receipt'),
-    'absent: an operation that never ran': (published, OP, GO, ReconcileClass.NOT_STARTED, ABSENT, 'found no receipt'),
+        stopped_after_failure, None, PY, ReconcileClass.NOT_STARTED, ABSENT, ABSENT_CHECKED),
+    'absent: an operation that never ran': (published, OP, GO, ReconcileClass.NOT_STARTED, ABSENT, ABSENT_UNBOUND),
     'absent: the operation stops on its holds, and the unit has no receipt': (
-        split_holds, None, GO, ReconcileClass.CONFLICT, ABSENT, 'found no receipt'),
+        split_holds, None, GO, ReconcileClass.CONFLICT, ABSENT, ABSENT_STOPPED),
     'absent: holds of a recovery operation and no receipt': (
-        lambda: recovery_hold(False), None, GO, ReconcileClass.CONFLICT, ABSENT, 'found no receipt'),
+        lambda: recovery_hold(False), None, GO, ReconcileClass.CONFLICT, ABSENT, ABSENT_STOPPED),
     'unreadable: a state read fails before the receipt is validated': (
         lambda: failing(failed, 'UnitStates.read', ERRORS[0], in_artifact(DEV_MEMBER)),
         None, GO, ReconcileClass.INDETERMINATE, UNREADABLE, 'A state read raised Indeterminate'),

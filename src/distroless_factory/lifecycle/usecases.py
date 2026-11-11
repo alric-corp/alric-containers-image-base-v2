@@ -858,7 +858,11 @@ def _unreadable(unit, error, evidence=None, note=''):
     return UnitReconciliation(unit, ReconcileClass.CONFLICT, f'{_describe(error)}; stop.{note}', evidence=evidence)
 
 
-_NO_RECEIPT = 'The receipt read found no receipt.'
+# What backs an ABSENT receipt evidence: always the receipt read, and whatever else the path of the unit read.
+_NO_RECEIPT = 'The receipt read found no receipt'
+_ABSENT = f'{_NO_RECEIPT}, the history lists none for the operation, and no terminal event exists.'
+_ABSENT_UNBOUND = f'{_NO_RECEIPT}, and no terminal event exists; the history of the unit was not read.'
+_ABSENT_STOPPED = f'{_NO_RECEIPT}; the history and the evidence of the unit were not read.'
 
 
 def _witnessed(result, state, detail='', receipt=None):
@@ -1013,7 +1017,7 @@ class _Reconciliation:
                 return _witnessed(item, ReceiptState.UNREADABLE, (
                     f'The release record read raised {_describe(error)}; the receipt was not validated.'))
             if found is None:
-                return _witnessed(item, ReceiptState.ABSENT, _NO_RECEIPT)
+                return _witnessed(item, ReceiptState.ABSENT, _ABSENT_STOPPED)
             return _witnessed(item, ReceiptState.DIVERGENT, item.detail)
         return replace(result, units=tuple(map(seen, result.units)))
 
@@ -1062,7 +1066,8 @@ class _Reconciliation:
         if stop is not None:
             return stop
         return _witnessed(UnitReconciliation(unit, ReconcileClass.NOT_STARTED, (
-            'No hold and no receipt of the operation.' + note), evidence=verdict), ReceiptState.ABSENT, _NO_RECEIPT)
+            'No hold and no receipt of the operation.' + note), evidence=verdict), ReceiptState.ABSENT,
+            _ABSENT_UNBOUND)
 
     def unit(self, release, unit, receipt):
         states = tuple(self.scan[name] for name in unit.unit.members)
@@ -1094,9 +1099,9 @@ class _Reconciliation:
                 return _witnessed(UnitReconciliation(unit, ReconcileClass.INCOMPLETE, (
                     'Holds of the operation without a receipt: the authority is missing. Only an explicit '
                     'new operation (resume) or a recovery rebuilds it.' + note), evidence=verdict),
-                    ReceiptState.ABSENT, _NO_RECEIPT)
+                    ReceiptState.ABSENT, _ABSENT)
             return _witnessed(UnitReconciliation(unit, ReconcileClass.NOT_STARTED, (
-                'No hold and no receipt of the operation.' + note), evidence=verdict), ReceiptState.ABSENT, _NO_RECEIPT)
+                'No hold and no receipt of the operation.' + note), evidence=verdict), ReceiptState.ABSENT, _ABSENT)
         try:
             stable = tuple(_stable(self.ports, self.environment, name) for name in unit.unit.members)
         except PortError as error:

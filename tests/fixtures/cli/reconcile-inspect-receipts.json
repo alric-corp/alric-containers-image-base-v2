@@ -139,7 +139,7 @@
             "detail": "No hold and no receipt of the operation.",
             "evidence": "ABSENT",
             "receipt": {
-              "detail": "The receipt read found no receipt.",
+              "detail": "The receipt read found no receipt, the history lists none for the operation, and no terminal event exists.",
               "record": null,
               "state": "ABSENT"
             },
