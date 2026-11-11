@@ -503,7 +503,7 @@ class CatalogParityTests(unittest.TestCase):
     def test_py04_repository_names_follow_the_ecr_rules(self):
         names = [f'image-base-{artifact}' for artifact in load_json(INFRA / 'catalog' / 'artifacts.json')]
         names.append('distroless-v2-conformance')
-        self.assertEqual(len(names), 17)
+        self.assertEqual(len(names), 19)
         for name in names:
             with self.subTest(name=name):
                 self.assertTrue(2 <= len(name) <= 256)
@@ -512,7 +512,7 @@ class CatalogParityTests(unittest.TestCase):
     def test_py05_planned_addresses_are_sorted_and_cover_every_artifact(self):
         dev = (DEV_EXPECTED / 'plan-addresses.txt').read_text(encoding='ascii')
         bootstrap = (INFRA / 'bootstrap' / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii')
-        for text, count in ((dev, 53), (bootstrap, 6)):  # 57 before amendment 632c82b removed the 4 conformance_role addresses
+        for text, count in ((dev, 57), (bootstrap, 6)):  # 53 after 632c82b; 57 with the Python -dev pair
             lines = text.splitlines()
             self.assertTrue(text.endswith('\n'))
             self.assertEqual(len(lines), count)
@@ -1023,7 +1023,8 @@ class PlanVerifierTests(unittest.TestCase):
         # After amendment 632c82b the DEV root has 53 managed addresses (the four
         # module.conformance_role.* were removed) and 20 policy checks (the conformance
         # role inline policy was removed). The dev-only trust check became no_iam_resources.
-        for root, count in (('bootstrap', 6), ('dev', 53)):
+        # The two Python -dev repositories (#122) add 4 addresses and 2 lifecycle policies: 57 and 22.
+        for root, count in (('bootstrap', 6), ('dev', 57)):
             addresses = contract_addresses(root)
             for form, existing in (('new', ()), ('resumed', addresses[: count // 2]), ('stable', addresses)):
                 with self.subTest(root=root, form=form):
@@ -1037,12 +1038,12 @@ class PlanVerifierTests(unittest.TestCase):
                     self.assertEqual(report['root'], root)
                     checks = [check['check'] for check in report['checks']]
                     self.assertEqual(sum(check.startswith('action ') for check in checks), count)
-                    self.assertEqual(sum(check.startswith('policy ') for check in checks), 1 if root == 'bootstrap' else 20)
+                    self.assertEqual(sum(check.startswith('policy ') for check in checks), 1 if root == 'bootstrap' else 22)
                     self.assertEqual(sum(check == 'no_iam_resources' for check in checks), int(root == 'dev'))
                     self.assertEqual(sum(check.startswith('output ') for check in checks), len(CONTRACT_OUTPUTS[root]))
                     self.assertIn('output_set', checks)
         with self.subTest(root='dev', form='reconciled: the former roles output is deleted'):
-            # The first DEV plan after session F: 53 no-op, roles deleted, applyable true.
+            # The first DEV plan after session F: every address no-op (53 then, 57 now), roles deleted, applyable true.
             plan = synthetic_plan('dev', contract_addresses('dev'), extra_outputs={'roles': ['delete']})
             self.assertTrue(plan['applyable'])
             self.assertTrue(all(change['change']['actions'] == ['no-op'] for change in plan['resource_changes']))

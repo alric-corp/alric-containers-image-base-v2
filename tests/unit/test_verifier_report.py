@@ -39,7 +39,9 @@ from tests.unit.test_cli_operations import (
 from tests.unit.test_composition import V2, FakeAws, Workspace, backends as composition_backends
 
 P, F = GateStatus.PASSED, GateStatus.FAILED
-IMAGES = release().images                      # go1-26, go1-26-dev (unit go1-26), python3-14 (unit python3-14)
+IMAGES = release().images                      # go1-26, go1-26-dev (unit go1-26), python3-14, python3-14-dev (#122)
+# The first, an intermediate and the last call (the docstring); 3 was the last call until #122 gave python3-14 a -dev.
+POSITIONS = (1, 2, len(IMAGES))
 OTHER_TAG = replace(IMAGES[0], build_tag=BuildTag('201026-1300', IMAGES[0].build_tag.release_id))
 DIVERGENT = ToolEvidence(Source.RUNNING_TOOL, COSIGN_PIN, '2.4.2')
 DATABASE_UNREAD = DatabaseEvidence(Source.NOT_DETERMINED, None, None, None, None)
@@ -164,7 +166,7 @@ class AcceptanceTests(unittest.TestCase):
             log.verify(DEV, PRODUCER, image)
         log.report()
         log.report()
-        self.assertEqual(channel.reads, 3)
+        self.assertEqual(channel.reads, 4)
 
     def test_the_report_renders_the_copies_the_barrier_accepted(self):
         fresh = {1: lambda item: replace(item, cosign=ToolEvidence(Source.RUNNING_TOOL, COSIGN_PIN, COSIGN_PIN))}
@@ -217,8 +219,8 @@ class BarrierByRuleTests(unittest.TestCase):
         return caught.exception
 
     def test_every_rule_at_every_position(self):
-        for k in (1, 2, 3):
-            other = IMAGES[k % 3]
+        for k in POSITIONS:
+            other = IMAGES[k % len(IMAGES)]
             rows = {
                 'C-1': dict(read=at(k, lambda recorded: recorded[:-1])),
                 'C-2': dict(environment=lambda n, k=k: HOM if n == k else DEV),
@@ -410,8 +412,8 @@ def _both_failed(world):
 def refusal_scenarios():
     """The 25 defect scenarios: (name, position, rule, world, EvidenceVerifier script, coverage)."""
     rows = []
-    for k in (1, 2, 3):
-        image, other = IMAGES[k - 1], IMAGES[k % 3]
+    for k in POSITIONS:
+        image, other = IMAGES[k - 1], IMAGES[k % len(IMAGES)]
         rows += [
             ('evidence absent', k, 'C-1', published(), dict(read=at(k, lambda recorded: recorded[:-1])), False),
             ('evidence of another image', k, 'C-5', published(),
@@ -498,7 +500,7 @@ class ControlTests(unittest.TestCase):
 
     def test_the_9_controls(self):
         for case, code in (('reversed order', 0), ('valid mix', 1), ('Indeterminate with the pin kept', 3)):
-            for k in (1, 2, 3):
+            for k in POSITIONS:
                 with self.subTest(case=case, position=k):
                     world, script = self.arranged(case, k)
                     found_code, stdout, _ = run(promote_args(), with_evidence(world, **script))
@@ -515,7 +517,7 @@ class ControlTests(unittest.TestCase):
                         continue
                     reference, _ = self.arranged(case, k)
                     self.assertEqual(world.calls, self.direct(reference, script))
-                    self.assertEqual(len(verifier['calls']), 3)
+                    self.assertEqual(len(verifier['calls']), 4)
                     if case == 'reversed order':
                         self.assertEqual([item['gate'] for item in verifier['calls'][k - 1]['gates']], ['SCAN', 'TRUST'])
                     else:
@@ -859,7 +861,7 @@ class MissingChannelTests(unittest.TestCase):
     def test_the_same_verifier_injected_is_not_provided(self):
         code, found, err, world, _ = self.run_default('promote', lambda world: BackendParts(world.ports.verifier),
                                                       inject=True)
-        self.assertEqual((code, found['verifier']['channel'], len(found['verifier']['calls'])), (0, 'NOT_PROVIDED', 3),
+        self.assertEqual((code, found['verifier']['channel'], len(found['verifier']['calls'])), (0, 'NOT_PROVIDED', 4),
                          err)
 
     def test_the_default_verifier_with_a_channel_promotes(self):
@@ -869,7 +871,7 @@ class MissingChannelTests(unittest.TestCase):
         code, found, err, world, _ = self.run_default('promote', parts)
         self.assertEqual((code, found['verifier']['channel']), (0, 'PROVIDED'), err)
         self.assertEqual([call['evidence']['cosign']['source'] for call in found['verifier']['calls']],
-                         ['RUNNING_TOOL'] * 3)
+                         ['RUNNING_TOOL'] * 4)
 
     def test_plan_and_reconcile_never_need_the_channel(self):
         for command in ('plan', 'inspect'):

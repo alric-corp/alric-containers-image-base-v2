@@ -108,7 +108,7 @@ class StateStorageTests(unittest.TestCase):
     def test_invalid_read_identity_is_refused_before_transport(self):
         cases = (('DEV', 'go1-26'), (None, 'go1-26'), (1, 'go1-26'),
                  (DEV, '../go1-26'), (DEV, 'go1-26.json'), (DEV, 'GO1-26'),
-                 (DEV, 'python3-14-dev'), (DEV, ''), (DEV, None))
+                 (DEV, 'python3-15-dev'), (DEV, ''), (DEV, None))
         for environment, artifact in cases:
             with self.subTest(environment=environment, artifact=artifact):
                 bucket, transport, adapter = arrangement()

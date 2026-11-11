@@ -18,8 +18,9 @@ _CANONICAL_UNITS = tuple(
     ReleaseUnit(runtime, runtime + DEV_SUFFIX)
     for runtime in (
         'dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs22', 'nodejs24',
+        'python3-13', 'python3-14',
     )
-) + (ReleaseUnit('python3-13'), ReleaseUnit('python3-14'))
+)
 _CATALOG_ARTIFACTS = tuple(name for unit in _CANONICAL_UNITS for name in unit.members)
 _ARTIFACT_SET = frozenset(_CATALOG_ARTIFACTS)
 
@@ -30,7 +31,7 @@ def canonical_units() -> tuple[ReleaseUnit, ...]:
 
 
 def catalog_artifacts() -> tuple[str, ...]:
-    """Return all sixteen artifacts in unit order, runtime before dev."""
+    """Return all eighteen artifacts in unit order, runtime before dev."""
     return _CATALOG_ARTIFACTS
 
 

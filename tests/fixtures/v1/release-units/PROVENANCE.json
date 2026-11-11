@@ -16,24 +16,31 @@
     {
       "path": "catalog.json",
       "origin": "SCENARIOS + CATALOG @ 87e59b4",
-      "content": "16 catalog artifacts and the 9 canonical units (unit_id/runtime/dev/members).",
-      "sha256": "bdee775e8d80fc11c16d908739704d134c7c5a4ea499884e3b13ef3b8fd1aeef"
+      "content": "18 catalog artifacts and the 9 canonical units (unit_id/runtime/dev/members): the 16 of V1 plus python3-13-dev and python3-14-dev (#122).",
+      "sha256": "a5fcad9a9b1b2627f435a1bc3516ad4406857fce55de83e340f5c71c3721aaa1"
     },
     {
       "path": "accepted.json",
       "origin": "release_units() @ 87e59b4, all 511 complete-unit selections",
       "content": "Every non-empty selection formed by complete units (2**9 - 1 = 511), each with its expected `units` (list of member lists in canonical order) and `unit_ids`.",
-      "sha256": "38fd14b7978806409273fb8643335038ea6b593ba4319a0f07b2de3636b721c9"
+      "sha256": "dc88ccbff5839ebad15c4c8fb7b3a00a2dfee2ac4ea65b750ef402f818e1c127"
     },
     {
       "path": "refused.json",
       "origin": "release_units() @ 87e59b4 for refused inputs + V2 IssueCode mapping (CO-01 acceptance)",
       "content": "Representative refused selections, each with the exact V1 error message and the IssueCode(s) the V2 validate_selection must raise; plus invalid-type (caller-error/TypeError) cases.",
-      "sha256": "96bae904b621d646b4c3e346ec376480ff3668563cc55162edac3b73a7b484d5"
+      "sha256": "5a8b2e2dc53b02907f04d4e3a147a6006cf002a7f0de10c285b8548557363211"
     }
   ],
   "sanitization": {
     "forbidden_material_scan": "grep for AKIA/ASIA/X-Amz-/Authorization/request-id/ECR-registry/arn:aws/PRIVATE KEY and any 12-digit account id: none present",
     "account_ids_or_bucket_names": "none required by these contracts; none present"
+  },
+  "v2_divergence": {
+    "item": "#122 (KI-21)",
+    "source": "owner decision of 2026-11-10, point 3 (OWNER_DECISION 6773150459 on #122): python3-13 and python3-14 have a -dev variant like the other runtimes",
+    "not_from_v1": "the names python3-13-dev and python3-14-dev, the two-member Python units, the -dev members in accepted.json, and the selection of refused.json case singleton-plus-incomplete",
+    "still_from_v1": "the input rule (a non-empty list of distinct catalog names), the complete runtime/dev pair rule, the canonical order, the seven other pairs, the 511 cases and their unit_ids, and every V1 error message",
+    "transformation": "the base files at 7a36c200, with each python3-13 or python3-14 followed by its -dev wherever it appears; refused.json keeps the V1 cases and adds python-runtime-only and python-dev-only"
   }
 }

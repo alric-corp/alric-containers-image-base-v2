@@ -89,9 +89,10 @@
     },
     {
       "id": "singleton-plus-incomplete",
-      "note": "valid singleton + an incomplete pair",
+      "note": "complete Python pair + an incomplete pair (in V1, python3-13 alone was the valid singleton of this case; #122)",
       "selection": [
         "python3-13",
+        "python3-13-dev",
         "nodejs22"
       ],
       "v1": {
@@ -101,9 +102,43 @@
       "v2_issue_codes": [
         "INCOMPLETE_UNIT"
       ]
+    },
+    {
+      "id": "python-runtime-only",
+      "note": "python3-14 without its -dev: a complete one-member unit in V1, an incomplete pair since #122",
+      "selection": [
+        "python3-14"
+      ],
+      "source": "owner decision of 2026-11-10, point 3 (OWNER_DECISION 6773150459 on #122): python3-13 and python3-14 have a -dev variant like the other runtimes",
+      "v1": {
+        "accepted": true,
+        "units": [
+          [
+            "python3-14"
+          ]
+        ]
+      },
+      "v2_issue_codes": [
+        "INCOMPLETE_UNIT"
+      ]
+    },
+    {
+      "id": "python-dev-only",
+      "note": "python3-14-dev without its runtime: not a V1 catalog name, an incomplete pair since #122",
+      "selection": [
+        "python3-14-dev"
+      ],
+      "source": "owner decision of 2026-11-10, point 3 (OWNER_DECISION 6773150459 on #122): python3-13 and python3-14 have a -dev variant like the other runtimes",
+      "v1": {
+        "message": "release must contain distinct catalog frameworks",
+        "raises": "ValueError"
+      },
+      "v2_issue_codes": [
+        "INCOMPLETE_UNIT"
+      ]
     }
   ],
-  "description": "Refused selections: V1 behavior + expected V2 IssueCode mapping.",
+  "description": "Refused selections: V1 behavior + expected V2 IssueCode mapping. Since #122 the expected V2 codes follow the catalog of 18; the two python-* cases record where V1 and V2 now differ.",
   "invalid_types": [
     {
       "id": "type-str",

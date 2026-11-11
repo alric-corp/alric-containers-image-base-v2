@@ -439,7 +439,7 @@ class ExecutePromotionTests(UseCaseCase):
                    when=lambda environment, name: name == 'go1-26-dev' and world.written(name),
                    times=READ_BACK_ATTEMPTS - 1)
         self.assertEqual(self.execute().promoted, (GO, PY))
-        self.assertEqual(world.names().count('ImageRegistry.write_stable'), 3)
+        self.assertEqual(world.names().count('ImageRegistry.write_stable'), 4)
 
     def test_lc_34_metadata_failure_after_the_tag_writes_holds_the_pair_again(self):
         self.world.fail('TerminalReceipts.record', Indeterminate('Event store timeout.'))

@@ -226,10 +226,24 @@
      "environment": "DEV"
     }
    },
+   "python3-13-dev": {
+    "value": {
+     "artifact": "python3-13-dev",
+     "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bb",
+     "environment": "DEV"
+    }
+   },
    "python3-14": {
     "value": {
      "artifact": "python3-14",
      "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bc",
+     "environment": "DEV"
+    }
+   },
+   "python3-14-dev": {
+    "value": {
+     "artifact": "python3-14-dev",
+     "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bd",
      "environment": "DEV"
     }
    }
@@ -355,6 +369,30 @@
      }
     }
    },
+   "python3-13-dev": {
+    "value": {
+     "artifact": "python3-13-dev",
+     "current": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r99-a1"
+     },
+     "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bb",
+     "environment": "DEV",
+     "hold": null,
+     "watermark": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r99-a1"
+     }
+    }
+   },
    "python3-14": {
     "value": {
      "artifact": "python3-14",
@@ -367,6 +405,30 @@
       "release_id": "r99-a1"
      },
      "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bc",
+     "environment": "DEV",
+     "hold": null,
+     "watermark": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r99-a1"
+     }
+    }
+   },
+   "python3-14-dev": {
+    "value": {
+     "artifact": "python3-14-dev",
+     "current": {
+      "producer": {
+       "owner_id": 10,
+       "repository": "factory/v1",
+       "repository_id": 100
+      },
+      "release_id": "r99-a1"
+     },
+     "digest": "sha256:00000000000000000000000000000000000000000000000000000000000026bd",
      "environment": "DEV",
      "hold": null,
      "watermark": {
