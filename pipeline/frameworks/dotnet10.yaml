@@ -1,0 +1,8 @@
+# Variante "run": runtime ASP.NET Core (aspnet-10-runtime), sem o SDK —
+# sem `dotnet build`/`dotnet publish`/compilador. Publique em
+# dotnet10-dev.yaml (estágio de build) e copie a saída de
+# `dotnet publish` para esta imagem no estágio final.
+include: distroless/runtime.yaml
+contents:
+  packages:
+    - aspnet-10-runtime

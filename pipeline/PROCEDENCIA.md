@@ -30,6 +30,21 @@ reusa o mesmo fluxo apko/melange da V1.
 | `melange/certificates/manifest.json` | `melange/certificates/manifest.json` | `bf1593c9175a5c1e031798dc06c279879462033db081f2971c3a63982ef68ead` |
 | `melange/certificates/anchors/.gitkeep` | `melange/certificates/anchors/.gitkeep` | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` (vazio) |
 | `scripts/oci_artifact.py` | `scripts/pipeline/artifacts/oci_artifact.py` | `c09aad3760a73cbb8bb32563132901f5c55e9b95e9324a539e959ccde844674f` |
+| `frameworks/dotnet10.yaml` | `frameworks/dotnet10.yaml` | `783cf4bcdf05b09fa74cf9c6588410358ff72afe02f9038cbedaeeb76dd020be` |
+| `frameworks/dotnet10-dev.yaml` | `frameworks/dotnet10-dev.yaml` | `39b5c6f4c0b40fcd0b4ff4ab43ca4d47b7a4642239d2df7cdd7dbb639c0a1736` |
+| `frameworks/go1-25.yaml` | `frameworks/go1-25.yaml` | `1af91a2da5b6ec3137aa5e8cec6248b72883d849d3c2c6ebe0105756b6093772` |
+| `frameworks/go1-25-dev.yaml` | `frameworks/go1-25-dev.yaml` | `101ed27fd56865bce73b923fe077d90b14f09bb52d80d2a1f252ab64ba7a30a8` |
+| `frameworks/java21.yaml` | `frameworks/java21.yaml` | `1dc25de7e7018756241614d7f7ac4cd813fd006cfd4c1ba789e9fb1be2e84265` |
+| `frameworks/java21-dev.yaml` | `frameworks/java21-dev.yaml` | `3950e8a94b594308018b3c7e147d93b2935a0fbfbca4bb6dbe265549ca748ac8` |
+| `frameworks/java25.yaml` | `frameworks/java25.yaml` | `0db95a0108559226b1a7420830ffc095f7c43dcd4890f072d6ed1cbfd549a7d7` |
+| `frameworks/java25-dev.yaml` | `frameworks/java25-dev.yaml` | `95ab03f791995190cef2169fb1b3ab218b2c5986e88c5e663989669e0067268f` |
+| `frameworks/nodejs22.yaml` | `frameworks/nodejs22.yaml` | `d20e6275cd7cd83a54aaca32ac0cbf491a58b90392f311250a5c3f54f1082623` |
+| `frameworks/nodejs22-dev.yaml` | `frameworks/nodejs22-dev.yaml` | `d8491324eed8206a84fe6dbc7451e1b31eec3cf1d6aa7fa44c5c9993b0f279f0` |
+| `frameworks/nodejs24.yaml` | `frameworks/nodejs24.yaml` | `0870092c3982d767eea234bfbf1cb54e1cf82f7b0a15a5422902a189c97b8253` |
+| `frameworks/nodejs24-dev.yaml` | `frameworks/nodejs24-dev.yaml` | `5f663e2c465fc7fd0f5b9d8c247398eb46d40321c064ef0b109cc0e203a2b5e3` |
+| `frameworks/python3-13.yaml` | `frameworks/python3-13.yaml` | `40723abae96fab3b6da8844459155ffd1ad870b14574dbefc4a179cfb985a503` |
+| `frameworks/python3-14.yaml` | `frameworks/python3-14.yaml` | `76de6e07507335697b53fdfb76f1b499263c1500bb94d82d0acad9390258be4e` |
+| `distroless/java.yaml` | `distroless/java.yaml` | `1955285921f050e063026734e65ad086d84006b4babc467e7bab157711665183` |
 
 Observações:
 
@@ -46,6 +61,10 @@ Observações:
   copiados o verificador `scripts/pipeline/governance/wolfi_trust.py` nem o `build_image.py`
   travado da V1: o build desta janela usa o caminho `apko build` direto (não travado), o mesmo
   que a V1 roda quando `locked-build: false`.
+- `frameworks/python3-13-dev.yaml` e `frameworks/python3-14-dev.yaml` **não vêm da V1**, que não tem variante
+  `-dev` de Python: foram escritas para a V2 (#126) pelo padrão das outras `-dev` — a inclusão da variante `run`
+  (`distroless/runtime.yaml`), o pacote da linguagem, o `pip` da mesma versão e `busybox`. O SHA-256 delas é o do
+  conteúdo no commit desta entrega.
 
 ## Arquivos autorados para a V2 (não copiados)
 

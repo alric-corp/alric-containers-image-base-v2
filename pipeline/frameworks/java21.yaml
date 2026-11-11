@@ -1,0 +1,11 @@
+# Variante "run": openjdk-21-jre (JRE), sem javac/jmods/javadoc/demos —
+# sem compilador. Compile em java21-dev.yaml (estágio de build) e copie o
+# JAR/classes para esta imagem no estágio final.
+include: distroless/java.yaml
+contents:
+  packages:
+    - openjdk-21-jre
+
+environment:
+  JAVA_HOME: /usr/lib/jvm/java-21-openjdk
+  PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/jvm/java-21-openjdk/bin
