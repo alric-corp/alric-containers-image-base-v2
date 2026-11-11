@@ -1333,3 +1333,177 @@ class PlanVerifierTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# --- #132: an update of the DEV repositories output that only adds the created repositories ---
+
+NEW_ARTIFACTS = ('python3-13-dev', 'python3-14-dev')
+
+
+def catalog_artifacts():
+    return json.loads((INFRA / 'catalog' / 'artifacts.json').read_text(encoding='utf-8'))
+
+
+def catalog_growth_plan(new=NEW_ARTIFACTS):
+    """The expected plan of #122 (P6 of 6775109423): the repository and lifecycle of each new
+    artifact created, every other address no-op, roles deleted, and repositories updated from the
+    value the prior state holds to the same value plus one entry per new artifact."""
+    created = {f'module.image_base_repository["{artifact}"].{kind}.this' for artifact in new
+               for kind in ('aws_ecr_repository', 'aws_ecr_lifecycle_policy')}
+    plan = synthetic_plan('dev', [address for address in contract_addresses('dev') if address not in created],
+                          extra_outputs={'roles': ['delete']})
+    artifacts = catalog_artifacts()
+    before = {'image_base': {a: f'image-base-{a}' for a in artifacts if a not in new},
+              'conformance': 'distroless-v2-conformance'}
+    after = {'image_base': {a: f'image-base-{a}' for a in artifacts}, 'conformance': 'distroless-v2-conformance'}
+    plan['output_changes']['repositories'] = {'actions': ['update'], 'before': before, 'after': after,
+                                              'after_unknown': False, 'before_sensitive': False,
+                                              'after_sensitive': False}
+    plan['prior_state']['values']['outputs']['repositories']['value'] = copy.deepcopy(before)
+    plan['applyable'] = True
+    return plan
+
+
+class OutputUpdateTests(unittest.TestCase):
+    """#132 (CL-10 §6.9): the only update of a contract output that passes is the DEV
+    ``repositories`` output gaining one entry per image-base repository the same plan creates.
+    Every resource check is as before: a change to an existing resource still fails."""
+
+    def assertOnlyRepositoriesFails(self, plan, reason):
+        report = VERIFIER.verify('dev', plan)
+        self.assertEqual(report['result'], 'FAIL')
+        self.assertEqual(failed_checks(report), ['output repositories'])
+        detail = next(check['detail'] for check in report['checks'] if check['check'] == 'output repositories')
+        self.assertIn(reason, detail)
+
+    def test_the_expected_plan_of_122_passes(self):
+        report = VERIFIER.verify('dev', catalog_growth_plan())
+        self.assertEqual(failed_checks(report), [])
+        self.assertEqual(report['result'], 'PASS')
+        detail = next(check['detail'] for check in report['checks'] if check['check'] == 'output repositories')
+        self.assertIn("['python3-13-dev', 'python3-14-dev'] added", detail)
+
+    def test_one_new_artifact_passes_too(self):
+        self.assertEqual(failed_checks(VERIFIER.verify('dev', catalog_growth_plan(('python3-14-dev',)))), [])
+
+    def test_each_other_change_of_the_value_fails_on_its_own(self):
+        def changed(mutate):
+            plan = catalog_growth_plan()
+            mutate(plan['output_changes']['repositories'], plan)
+            return plan
+
+        def drop(change, plan):
+            del change['after']['image_base']['go1-26']
+
+        def rename(change, plan):
+            change['after']['image_base']['go1-26'] = 'image-base-go1-26-v2'
+
+        def replace_entry(change, plan):
+            del change['after']['image_base']['go1-26']
+            change['after']['image_base']['go1-26-x'] = 'image-base-go1-26-x'
+
+        def extra_entry(change, plan):
+            change['after']['image_base']['ghost'] = 'image-base-ghost'
+
+        def missing_entry(change, plan):
+            del change['after']['image_base']['python3-14-dev']
+
+        def wrong_name(change, plan):
+            change['after']['image_base']['python3-14-dev'] = 'other-name'
+
+        def conformance(change, plan):
+            change['after']['conformance'] = 'other-conformance'
+
+        def new_key(change, plan):
+            change['after']['roles'] = {}
+
+        def unknown(change, plan):
+            change['after_unknown'] = {'image_base': {'python3-14-dev': True}}
+
+        def sensitive_after(change, plan):
+            change['after_sensitive'] = True
+
+        def sensitive_before(change, plan):
+            change['before_sensitive'] = {'image_base': {'go1-26': True}}
+
+        def sensitive_state(change, plan):
+            plan['prior_state']['values']['outputs']['repositories']['sensitive'] = True
+
+        def other_before(change, plan):
+            change['before']['image_base']['go1-26'] = 'image-base-elsewhere'
+            change['after']['image_base']['go1-26'] = 'image-base-elsewhere'
+
+        def nothing_added(change, plan):
+            change['after'] = copy.deepcopy(change['before'])
+
+        def not_an_object(change, plan):
+            change['after'] = ['image-base-go1-26']
+
+        cases = {'an entry deleted': (drop, 'entries removed'), 'an entry renamed': (rename, 'entries changed'),
+                 'an entry replaced': (replace_entry, 'entries removed'),
+                 'an entry without a created repository': (extra_entry, 'but the plan creates'),
+                 'a created repository without its entry': (missing_entry, 'but the plan creates'),
+                 'a new entry with another name': (wrong_name, 'not named image-base-<artifact>'),
+                 'conformance changed': (conformance, 'conformance changed'),
+                 'a new key beside image_base and conformance': (new_key, 'is not {image_base'),
+                 'a new value partly unknown': (unknown, 'unknown'),
+                 'a sensitive new value': (sensitive_after, 'sensitive'),
+                 'a sensitive old value': (sensitive_before, 'sensitive'),
+                 'a sensitive output in the state': (sensitive_state, 'non-sensitive'),
+                 'before not the value of the state': (other_before, 'before is not the value'),
+                 'nothing added': (nothing_added, 'no entry added'),
+                 'a value that is not an object': (not_an_object, 'is not {image_base')}
+        for name, (mutate, reason) in cases.items():
+            with self.subTest(name):
+                self.assertOnlyRepositoriesFails(changed(mutate), reason)
+
+    def test_only_a_created_repository_counts_and_only_for_the_repositories_output(self):
+        # A replaced repository is not a creation: its entry does not justify the update.
+        plan = catalog_growth_plan()
+        change_of(plan, 'module.image_base_repository["python3-14-dev"].aws_ecr_repository.this')['change'][
+            'actions'] = ['delete', 'create']
+        self.assertIn('output repositories', failed_checks(VERIFIER.verify('dev', plan)))
+        # A created lifecycle policy without its repository being created is not a creation either.
+        plan = catalog_growth_plan()
+        change_of(plan, 'module.image_base_repository["python3-14-dev"].aws_ecr_repository.this')['change'][
+            'actions'] = ['no-op']
+        self.assertIn('output repositories', failed_checks(VERIFIER.verify('dev', plan)))
+        # The same additive shape on another contract output is still an update that fails.
+        plan = catalog_growth_plan()
+        shaped = copy.deepcopy(plan['output_changes']['repositories'])
+        plan['output_changes']['buckets'] = shaped
+        plan['prior_state']['values']['outputs']['buckets']['value'] = copy.deepcopy(shaped['before'])
+        self.assertIn('output buckets', failed_checks(VERIFIER.verify('dev', plan)))
+
+    def test_the_rule_reaches_no_other_output_and_no_resource(self):
+        plan = catalog_growth_plan()
+        plan['output_changes']['buckets']['actions'] = ['update']
+        self.assertIn('output buckets', failed_checks(VERIFIER.verify('dev', plan)))
+        plan = synthetic_plan('bootstrap', contract_addresses('bootstrap'))
+        plan['output_changes']['state_bucket'].update(actions=['update'], before={}, after={})
+        plan['applyable'] = True
+        self.assertIn('output state_bucket', failed_checks(VERIFIER.verify('bootstrap', plan)))
+        # An update of an existing resource still fails its action check (no loosening of resources).
+        plan = catalog_growth_plan()
+        change_of(plan, 'module.records_bucket.aws_s3_bucket.this')['change']['actions'] = ['update']
+        self.assertEqual(failed_checks(VERIFIER.verify('dev', plan)), ['action module.records_bucket.aws_s3_bucket.this'])
+        plan = catalog_growth_plan()
+        change_of(plan, 'module.image_base_repository["go1-26"].aws_ecr_repository.this')['change']['actions'] = [
+            'delete', 'create']
+        self.assertIn('action module.image_base_repository["go1-26"].aws_ecr_repository.this',
+                      failed_checks(VERIFIER.verify('dev', plan)))
+
+    def test_an_update_is_never_admitted_without_the_output_in_the_state_or_with_another_action(self):
+        # A new output (not in the prior state) must be created; a removed contract output fails the set.
+        plan = catalog_growth_plan()
+        del plan['prior_state']['values']['outputs']['repositories']
+        self.assertIn('output repositories', failed_checks(VERIFIER.verify('dev', plan)))
+        plan = catalog_growth_plan()
+        plan['output_changes']['repositories']['actions'] = ['delete']
+        self.assertTrue({'output repositories', 'output_set'} <= set(failed_checks(VERIFIER.verify('dev', plan))))
+        plan = catalog_growth_plan()
+        plan['output_changes']['repositories']['actions'] = ['delete', 'create']
+        self.assertIn('output repositories', failed_checks(VERIFIER.verify('dev', plan)))
+        plan = catalog_growth_plan()
+        plan['output_changes']['ghost'] = {'actions': ['create'], 'before': None, 'after': {}, 'after_unknown': False}
+        self.assertTrue({'output ghost', 'output_set'} <= set(failed_checks(VERIFIER.verify('dev', plan))))

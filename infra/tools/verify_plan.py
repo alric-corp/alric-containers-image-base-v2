@@ -21,6 +21,7 @@ ROOTS = ('bootstrap', 'dev')
 PROVIDER = 'registry.terraform.io/hashicorp/aws'
 CALLER_IDENTITY = 'data.aws_caller_identity.current'
 IMAGE_BASE_LIFECYCLE = re.compile(r'module\.image_base_repository\["[^"]+"\]\.aws_ecr_lifecycle_policy\.this')
+IMAGE_BASE_REPOSITORY = re.compile(r'module\.image_base_repository\["([^"]+)"\]\.aws_ecr_repository\.this')
 # The single pipeline role is external (CL-10 sections 4.6 to 4.10): the DEV root
 # creates, imports, reads and outputs no IAM, so any aws_iam_* in the plan is a defect.
 IAM_RESOURCE = re.compile(r'(^|\.)aws_iam_[A-Za-z0-9_]+\.')
@@ -182,6 +183,15 @@ def prior_outputs(plan):
     return sorted(outputs)
 
 
+def prior_output_values(plan):
+    """The root outputs of the prior state, as held: {name: {"sensitive", "value", ...}}."""
+    prior = plan.get('prior_state')
+    outputs = ((prior or {}).get('values') or {}).get('outputs') or {}
+    if not isinstance(outputs, dict):
+        raise VerificationError('malformed outputs in prior_state')
+    return outputs
+
+
 def _output_changes(plan):
     outputs = plan.get('output_changes')
     if outputs is None:
@@ -306,12 +316,81 @@ def _policy_check(changes, address, kind, path):
     return same, f'equal to infra/{relative}' if same else f'differs from infra/{relative}'
 
 
-def _output_check(root, name, change, prior):
+def _marked(value):
+    """Whether a Terraform marker (after_unknown, *_sensitive) marks any part: a true
+    anywhere in a nested object or list. Absent or all-false marks nothing."""
+    if value is True:
+        return True
+    if isinstance(value, dict):
+        return any(_marked(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_marked(item) for item in value)
+    return False
+
+
+def _created_image_base(changes):
+    """The artifacts whose image-base repository this plan creates."""
+    created = set()
+    for change in changes:
+        match = IMAGE_BASE_REPOSITORY.fullmatch(change.get('address') or '')
+        if match and change['change'].get('actions') == ['create']:
+            created.add(match[1])
+    return created
+
+
+def _repositories_update(change, held_value, created):
+    """CL-10 section 6.9 (#132): the DEV ``repositories`` output may be updated only to add
+    one ``image_base`` entry per image-base repository that the same plan creates, as
+    ``image-base-<artifact>``. ``before`` is the value the prior state holds; every entry of
+    it stays as it is, ``conformance`` included; nothing is removed, renamed or replaced;
+    no part is unknown or sensitive. Anything else fails, as before."""
+    before, after = change.get('before'), change.get('after')
+    problems = []
+    if _marked(change.get('after_unknown')):
+        problems.append('a part of the new value is unknown')
+    if _marked(change.get('before_sensitive')) or _marked(change.get('after_sensitive')):
+        problems.append('a part of the value is sensitive')
+    if not isinstance(held_value, dict) or held_value.get('sensitive') is not False:
+        problems.append('the prior state does not hold it as a non-sensitive value')
+    elif not _json_equal(held_value.get('value'), before):
+        problems.append('before is not the value the prior state holds')
+    shape = all(isinstance(value, dict) and set(value) == {'image_base', 'conformance'}
+                and isinstance(value['image_base'], dict) for value in (before, after))
+    if not shape:
+        problems.append('before or after is not {image_base = {...}, conformance}')
+    else:
+        old, new = before['image_base'], after['image_base']
+        removed = sorted(set(old) - set(new))
+        changed = sorted(key for key in set(old) & set(new) if not _json_equal(old[key], new[key]))
+        added = sorted(set(new) - set(old))
+        if removed:
+            problems.append(f'entries removed: {removed}')
+        if changed:
+            problems.append(f'entries changed: {changed}')
+        if not _json_equal(before['conformance'], after['conformance']):
+            problems.append('conformance changed')
+        if not added:
+            problems.append('no entry added')
+        if added != sorted(created):
+            problems.append(f'entries added {added}, but the plan creates the repositories of {sorted(created)}')
+        wrong = sorted(key for key in added if new[key] != f'image-base-{key}')
+        if wrong:
+            problems.append(f'new entries not named image-base-<artifact>: {wrong}')
+    return not problems, '; '.join(problems) or (
+        f"actions ['update']: only the entries {sorted(created)} added, one per image-base repository created")
+
+
+def _output_check(root, name, change, prior, held_value=None, created=frozenset()):
     """A contract output is created when the prior state lacks it and is otherwise
     unchanged; an output outside the contract may only be deleted, and only when the
-    prior state holds it. ``update`` fails even on a resumed plan: fail closed."""
+    prior state holds it. The single ``update`` admitted is the DEV ``repositories``
+    output gaining exactly the entries of the image-base repositories the same plan
+    creates (_repositories_update, #132); any other ``update`` fails, also on a resumed
+    plan: fail closed."""
     actions = change['actions']
     if name in CONTRACT_OUTPUTS[root]:
+        if (root, name) == ('dev', 'repositories') and name in prior and actions == ['update']:
+            return _repositories_update(change, held_value, created)
         expected = ['no-op'] if name in prior else ['create']
     elif name in prior:
         expected = ['delete']
@@ -354,6 +433,8 @@ def verify(root, plan, plan_json='<memory>'):
         changes = _changes(plan)
         outputs = _output_changes(plan)
         held_outputs = prior_outputs(plan)
+        held_values = prior_output_values(plan)
+        created = _created_image_base(changes)
     except (VerificationError, KeyError, TypeError, AttributeError) as error:
         report.add('plan_structure', False, f'{type(error).__name__}: {error}')
         return report.document()
@@ -373,7 +454,8 @@ def verify(root, plan, plan_json='<memory>'):
     report.add('address_set', managed == sorted(addresses),
                f'{len(managed)} planned, {len(addresses)} expected; missing {missing}; unexpected {extra}; repeated {repeated}')
     for name, change in sorted(outputs.items()):
-        report.run(f'output {name}', lambda name=name, change=change: _output_check(root, name, change, held_outputs))
+        report.run(f'output {name}', lambda name=name, change=change: _output_check(
+            root, name, change, held_outputs, held_values.get(name), created))
     kept = sorted(name for name, change in outputs.items() if change['actions'] != ['delete'])
     report.add('output_set', kept == sorted(CONTRACT_OUTPUTS[root]),
                f'{kept} after the plan; expected {sorted(CONTRACT_OUTPUTS[root])}')
