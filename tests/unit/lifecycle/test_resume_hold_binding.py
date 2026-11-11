@@ -423,8 +423,9 @@ class RuleTests(unittest.TestCase):
         # the unit of a HOM observation, the operation of its hold and the pending release.
         world = World()
         candidate = world.publish(release(101, units=(GO,)), environments=(DEV, HOM))
-        observation = UnitObservation(GO, HOM, tuple(ArtifactState(HOM, name, hold=owned()) for name in GO.unit.members),
-                                      tuple(StableObservation(HOM, name, None) for name in GO.unit.members))
+        observation = UnitObservation(
+            GO, HOM, tuple(ArtifactState(HOM, name, hold=owned()) for name in GO.unit.members),
+            tuple(StableObservation(HOM, name, None) for name in GO.unit.members))
         facts = (candidate, world.approvals[candidate.ref, HOM], (observation,), world.policy[HOM], world.producers,
                  world.quarantine, world.now)
         for name, superseded, held in (('no binding', None, False), ('empty', (), True),
