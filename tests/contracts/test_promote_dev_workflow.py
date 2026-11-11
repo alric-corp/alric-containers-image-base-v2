@@ -7,7 +7,9 @@ synthetic inputs, with no network and no AWS. Standard library only.
 """
 import contextlib
 import copy
+import email.message
 import hashlib
+import http.server
 import io
 import itertools
 import json
@@ -15,7 +17,10 @@ import os
 import re
 import stat
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -583,6 +588,266 @@ class OidcTokenTests(unittest.TestCase):
     def test_usage(self):
         self.assertEqual(self.main([], self.ENVIRON, self._urlopen({'value': _jwt()}), io.StringIO()),
                          'usage: oidc_token.py <token file>')
+
+
+def _http_error(code, headers=None, body=b''):
+    message = email.message.Message()
+    for name, value in (headers or {}).items():
+        message[name] = value
+    return urllib.error.HTTPError('https://token.example/request?api-version=2.0', code, 'reason', message, io.BytesIO(body))
+
+
+class OidcTokenRetryTests(unittest.TestCase):
+    """#138: a transient failure of the token request is retried, anything else fails closed."""
+    ENVIRON = OidcTokenTests.ENVIRON
+    TRANSIENT = (408, 425, 429, 500, 502, 503, 504)
+    URL = 'https://token.example/request?api-version=2.0&audience=sts.amazonaws.com'
+
+    def setUp(self):
+        self.main = _module(OIDC_SOURCE, 'oidc_token')['main']
+        self.directory = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.directory.name, 'oidc-token')
+        self.requests = []
+        self.sleeps = []
+        self.out = io.StringIO()
+        self.err = io.StringIO()
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def _urlopen(self, *steps):
+        """The steps in order; the last one repeats. An exception is raised, a dict is the JSON body."""
+        pending = list(steps)
+
+        def urlopen(request, timeout):
+            self.requests.append((request, request.full_url, dict(request.header_items()), timeout))
+            step = pending.pop(0) if len(pending) > 1 else pending[0]
+            if isinstance(step, BaseException):
+                raise step
+            return _Response(json.dumps(step).encode())
+        return urlopen
+
+    def _run(self, *steps, environ=None):
+        return self.main([self.path], self.ENVIRON if environ is None else environ, self._urlopen(*steps), self.out, self.err,
+                         self.sleeps.append)
+
+    def test_a_first_success_is_one_request_without_pause_or_stderr(self):
+        self.assertIsNone(self._run({'value': _jwt()}))
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual((self.sleeps, self.err.getvalue()), ([], ''))
+        self.assertEqual(self.out.getvalue(), f'::add-mask::{_jwt()}\n')
+
+    def test_each_transient_status_is_retried_with_a_new_request(self):
+        for code in self.TRANSIENT:
+            with self.subTest(code=code):
+                self.requests.clear()
+                self.sleeps.clear()
+                self.out, self.err = io.StringIO(), io.StringIO()
+                Path(self.path).unlink(missing_ok=True)
+                self.assertIsNone(self._run(_http_error(code), {'value': _jwt()}))
+                self.assertEqual(len(self.requests), 2)
+                self.assertIsNot(self.requests[0][0], self.requests[1][0])
+                for _, url, headers, timeout in self.requests:
+                    self.assertEqual((url, headers, timeout), (self.URL, {'Authorization': 'bearer request-token-value'}, 30))
+                self.assertEqual(self.sleeps, [2])
+                self.assertEqual(self.err.getvalue(), f'OIDC token request attempt 1 of 3 failed: HTTPError {code}; retrying\n')
+                self.assertEqual(self.out.getvalue(), f'::add-mask::{_jwt()}\n')
+                self.assertEqual(Path(self.path).read_bytes(), _jwt().encode())
+                self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+
+    def test_two_transient_failures_then_success_use_the_two_pauses(self):
+        self.assertIsNone(self._run(_http_error(503), _http_error(502), {'value': _jwt()}))
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(self.sleeps, [2, 6])
+        self.assertEqual(self.err.getvalue().count('retrying'), 2)
+
+    def test_exhausting_the_three_attempts_fails_closed_with_the_status(self):
+        message = self._run(_http_error(503))
+        self.assertEqual(message, 'the OIDC token request failed: HTTPError 503 after 3 attempts')
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(self.sleeps, [2, 6])
+        self.assertEqual(self.out.getvalue(), '')
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(self.err.getvalue().count('retrying'), 2)
+
+    def test_a_definitive_status_is_one_request_without_pause(self):
+        for code in (400, 401, 403, 404, 410, 422):
+            with self.subTest(code=code):
+                self.requests.clear()
+                self.err = io.StringIO()
+                self.assertEqual(self._run(_http_error(code)), f'the OIDC token request failed: HTTPError {code}')
+                self.assertEqual(len(self.requests), 1)
+                self.assertEqual((self.sleeps, self.err.getvalue(), self.out.getvalue()), ([], '', ''))
+                self.assertFalse(os.path.exists(self.path))
+
+    def test_a_definitive_status_after_a_transient_one_stops_there(self):
+        self.assertEqual(self._run(_http_error(503), _http_error(403)),
+                         'the OIDC token request failed: HTTPError 403 after 2 attempts')
+        self.assertEqual((len(self.requests), self.sleeps), (2, [2]))
+
+    def test_network_errors_and_timeouts_are_retried(self):
+        for error in (urllib.error.URLError('connection refused'), TimeoutError(), ConnectionResetError(),
+                      BrokenPipeError(), ConnectionAbortedError()):
+            with self.subTest(error=type(error).__name__):
+                self.requests.clear()
+                self.sleeps.clear()
+                self.out, self.err = io.StringIO(), io.StringIO()
+                Path(self.path).unlink(missing_ok=True)
+                self.assertIsNone(self._run(error, {'value': _jwt()}))
+                self.assertEqual((len(self.requests), self.sleeps), (2, [2]))
+                self.assertIn(f'failed: {type(error).__name__}; retrying', self.err.getvalue())
+
+    def test_a_network_error_that_persists_fails_closed_with_its_type(self):
+        self.assertEqual(self._run(urllib.error.URLError('connection refused')),
+                         'the OIDC token request failed: URLError after 3 attempts')
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(self._run(TimeoutError()), 'the OIDC token request failed: TimeoutError after 3 attempts')
+
+    def test_other_failures_are_not_retried(self):
+        for error in (OSError('x'), ValueError('x'), FileExistsError('x'), RuntimeError('x'), KeyError('x')):
+            with self.subTest(error=type(error).__name__):
+                self.requests.clear()
+                self.assertEqual(self._run(error), f'the OIDC token request failed: {type(error).__name__}')
+                self.assertEqual((len(self.requests), self.sleeps, self.err.getvalue()), (1, [], ''))
+
+    def test_a_missing_variable_makes_no_request(self):
+        self.assertEqual(self._run({'value': _jwt()}, environ={}), 'the OIDC token request failed: KeyError')
+        self.assertEqual((self.requests, self.sleeps), ([], []))
+
+    def test_a_200_without_a_usable_token_is_not_retried(self):
+        for body in ({}, {'value': ''}, {'value': 'not a jwt'}, {'value': 7}):
+            with self.subTest(body=body):
+                self.requests.clear()
+                self.out = io.StringIO()
+                self.assertEqual(self._run(body), 'the OIDC token response has no usable token')
+                self.assertEqual((len(self.requests), self.sleeps, self.out.getvalue()), (1, [], ''))
+                self.assertFalse(os.path.exists(self.path))
+
+    def test_a_broken_json_body_is_not_retried(self):
+        def urlopen(request, timeout):
+            self.requests.append(request)
+            return _Response(b'<html>')
+        message = self.main([self.path], self.ENVIRON, urlopen, self.out, self.err, self.sleeps.append)
+        self.assertEqual(message, 'the OIDC token request failed: JSONDecodeError')
+        self.assertEqual((len(self.requests), self.sleeps), (1, []))
+
+    def test_retry_after_in_whole_seconds_is_honoured_up_to_ten(self):
+        for header, pause in (('3', 3), ('0', 0), ('10', 10), ('60', 10), (' 5 ', 5), ('999999', 10)):
+            with self.subTest(header=header):
+                self.sleeps.clear()
+                self.requests.clear()
+                Path(self.path).unlink(missing_ok=True)
+                self.assertIsNone(self._run(_http_error(429, {'Retry-After': header}), {'value': _jwt()}))
+                self.assertEqual(self.sleeps, [pause])
+
+    def test_a_retry_after_that_is_not_whole_seconds_is_ignored(self):
+        for header in ('abc', '-1', '1.5', 'Wed, 21 Oct 2026 07:28:00 GMT', '', '1234567', '١٢'):
+            with self.subTest(header=header):
+                self.sleeps.clear()
+                Path(self.path).unlink(missing_ok=True)
+                self.assertIsNone(self._run(_http_error(503, {'Retry-After': header}), {'value': _jwt()}))
+                self.assertEqual(self.sleeps, [2])
+
+    def test_the_total_wait_and_the_request_count_are_bounded(self):
+        self._run(_http_error(503, {'Retry-After': '999'}))
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(self.sleeps, [10, 10])
+        # At most 3 requests of 30 s and 2 pauses of 10 s.
+        self.assertLessEqual(sum(request[3] for request in self.requests) + sum(self.sleeps), 110)
+
+    def test_no_message_carries_the_token_the_url_or_a_header(self):
+        secrets = ('request-token-value', _jwt(), 'token.example', 'api-version', 'Authorization')
+        leaking = _http_error(503, {'X-Echo': _jwt(), 'Authorization': 'bearer request-token-value'},
+                              json.dumps({'value': _jwt(), 'url': self.URL}).encode())
+        for steps in ((leaking, {'value': _jwt('b')}), (leaking,), (_http_error(403, {'X-Echo': _jwt()}),),
+                      (urllib.error.URLError(f'{self.URL} {_jwt()} request-token-value'),),
+                      (OSError('request-token-value leaked'),)):
+            with self.subTest(steps=[type(step).__name__ for step in steps]):
+                self.out, self.err = io.StringIO(), io.StringIO()
+                Path(self.path).unlink(missing_ok=True)
+                message = self._run(*steps)
+                everything = (message or '') + self.err.getvalue()
+                for secret in secrets:
+                    self.assertNotIn(secret, everything)
+                self.assertNotIn(_jwt(), self.out.getvalue().replace(f'::add-mask::{_jwt("b")}', ''))
+
+    def test_the_mask_is_written_once_and_only_for_the_token_that_is_kept(self):
+        self.assertIsNone(self._run(_http_error(503), {'value': _jwt('c')}))
+        self.assertEqual(self.out.getvalue(), f'::add-mask::{_jwt("c")}\n')
+        self.assertEqual(Path(self.path).read_bytes(), _jwt('c').encode())
+
+    def test_the_default_stderr_is_the_process_stderr(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(self.main([self.path], self.ENVIRON, self._urlopen(_http_error(503), {'value': _jwt()}),
+                                        self.out, sleep=self.sleeps.append))
+        self.assertIn('attempt 1 of 3 failed: HTTPError 503; retrying', err.getvalue())
+
+    def test_against_a_local_server_a_503_is_retried_and_three_503_fail_closed(self):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        for statuses, expected in (((503, 200), None),
+                                   ((503, 503, 503), 'the OIDC token request failed: HTTPError 503 after 3 attempts'),
+                                   ((403,), 'the OIDC token request failed: HTTPError 403')):
+            with self.subTest(statuses=statuses):
+                hits = []
+                pending = list(statuses)
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    def do_GET(handler):
+                        hits.append((handler.path, handler.headers.get('Authorization')))
+                        status = pending.pop(0)
+                        body = json.dumps({'value': _jwt()}).encode() if status == 200 else b'{}'
+                        handler.send_response(status)
+                        handler.send_header('Content-Length', str(len(body)))
+                        handler.end_headers()
+                        handler.wfile.write(body)
+
+                    def log_message(handler, *args):
+                        pass
+
+                server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    environ = {'ACTIONS_ID_TOKEN_REQUEST_URL': f'http://127.0.0.1:{server.server_port}/token?api-version=2.0',
+                               'ACTIONS_ID_TOKEN_REQUEST_TOKEN': 'request-token-value'}
+                    Path(self.path).unlink(missing_ok=True)
+                    self.sleeps.clear()
+                    self.out, self.err = io.StringIO(), io.StringIO()
+                    message = self.main([self.path], environ, opener, self.out, self.err, self.sleeps.append)
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join()
+                self.assertEqual(message, expected)
+                self.assertEqual(len(hits), len(statuses))
+                for path, authorization in hits:
+                    self.assertEqual((path, authorization),
+                                     ('/token?api-version=2.0&audience=sts.amazonaws.com', 'bearer request-token-value'))
+
+
+class OidcTokenCallSiteTests(unittest.TestCase):
+    """#138: the five invocations still fail the step when the token cannot be had."""
+
+    def test_no_invocation_masks_the_exit_status(self):
+        fetches = 0
+        for step in STEPS:
+            script = step.get('run', '')
+            for line in script.split('\n'):
+                if 'oidc_token.py"' in line and 'cat >' not in line:
+                    fetches += 1
+                    self.assertEqual(line.strip(), 'python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"')
+            if 'oidc_token.py"' in script:
+                for forbidden in ('set +e', '|| true', '|| :'):
+                    self.assertNotIn(forbidden, script, step['name'])
+        self.assertEqual(fetches, 5)
+
+    def test_the_embedded_client_keeps_the_limits(self):
+        self.assertIn('ATTEMPTS = 3\n', OIDC_SOURCE)
+        self.assertIn('PAUSES = (2, 6)\n', OIDC_SOURCE)
+        self.assertIn('MAX_RETRY_AFTER = 10\n', OIDC_SOURCE)
+        self.assertIn('RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})\n', OIDC_SOURCE)
+        self.assertIn('timeout=30', OIDC_SOURCE)
 
 
 SHA = '0123456789abcdef0123456789abcdef01234567'

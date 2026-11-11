@@ -261,7 +261,8 @@ O passo 1 é indício, não prova: um disparo entre a leitura e o próprio dispa
   - pede o token com `ACTIONS_ID_TOKEN_REQUEST_URL`, `&audience=sts.amazonaws.com` e o portador de `ACTIONS_ID_TOKEN_REQUEST_TOKEN`;
   - lê o campo `value`;
   - registra a máscara do token (G05, `add-mask`), como o `setSecret` do toolkit;
-  - grava o token num arquivo novo (`O_EXCL`, `O_NOFOLLOW`, `0600`), dentro de um diretório `0700`.
+  - grava o token num arquivo novo (`O_EXCL`, `O_NOFOLLOW`, `0600`), dentro de um diretório `0700`;
+  - repete o pedido, com um pedido novo, só em falha transitória (HTTP 408, 425, 429, 500, 502, 503 ou 504, erro de rede ou timeout): até 3 pedidos, com pausa de 2 s e de 6 s (ou o `Retry-After` em segundos inteiros, no máximo 10 s). Qualquer outro erro, e a última falha transitória, encerra o passo com a mensagem do tipo e do status HTTP (`HTTPError 503 after 3 attempts`), sem token, URL nem cabeçalho (#138). O que o cliente repete não muda o atestado: o passo continua falhando fechado.
 - **Sem quebra de linha final.** O botocore lê o arquivo inteiro e o envia como `WebIdentityToken` (B03, `FileWebIdentityTokenLoader`). Uma quebra de linha iria junto.
 - **Por que um token por invocação.** O botocore relê o arquivo a cada busca de credencial: na primeira requisição assinada e em cada renovação (B02, `AssumeRoleWithWebIdentityCredentialFetcher`; B03). Um token pedido uma vez para as quatro invocações poderia vencer antes da terceira. O prazo do token é o `exp` do JWT (G03); o valor não foi lido, **[ND]**, e o desenho não depende dele, desde que seja maior que os segundos entre o pedido e a primeira requisição assinada.
 - **Renovação.** Entre 15 e 10 minutos do fim da sessão, o botocore tenta renovar, e uma falha é ignorada (CL-09 §10.4). Com o limite de 50 minutos, a invocação acaba antes da janela em que a falha de renovação se propaga.
