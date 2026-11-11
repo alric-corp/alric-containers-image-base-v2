@@ -799,13 +799,15 @@ class ReceiptsTests(unittest.TestCase):
         with self.subTest(row='ValueError of the use case'), \
                 mock.patch.object(cli, 'reconcile_operation', side_effect=ValueError('broken read contract')):
             both((), lambda: stand_in(published().ports), 3, 'RECONCILE')
+        minimal = {}
         for extra, version in (((), 2), (('--receipts',), 3)):
             with self.subTest(row='minimal document', receipts=bool(extra)), \
                     mock.patch.object(cli, '_reconciliation', return_value={'operations': float('nan')}):
-                code, stdout, _ = run(reconcile_args(*extra), stand_in(failed().ports))
-                found = document(stdout)
+                code, minimal[version], _ = run(reconcile_args(*extra), stand_in(failed().ports))
+                found = document(minimal[version])
                 self.assertEqual((code, found['schema_version'], found['reconciliation'], found['error']['kind']),
                                  (70, version, None, 'DEFECT'))
+        self.assertEqual(as_schema_2(minimal[3]), minimal[2])
 
     def test_the_group_without_an_operation_has_a_null_receipt(self):
         world = published()
