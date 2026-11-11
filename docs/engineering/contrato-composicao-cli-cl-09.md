@@ -564,8 +564,9 @@ O construtor confere o cliente como o construtor de `S3Transport` o confere, sem
 | `--window ID` | opcional | obrigatório | obrigatório com `--mode repair`; opcional com `inspect` | `^[a-z0-9][a-z0-9-]{2,62}$`; igual a `authorized_window` (§3.3) |
 | `--mode MODE` | — | — | opcional: `inspect` (padrão) ou `repair` | valores de `ReconcileMode` |
 | `--operation OP` | — | — | opcional: a operação reconciliada; sem ele, a descoberta pelos holds | `OperationId.parse`, ação `promote`, diferente de `--op-id` |
+| `--receipts` | — | — | opcional, sem valor: pede o relatório de `schema_version` 3, com a evidência do recibo de cada unidade reconciliada (§9.5, §9.10); vale com `inspect` e com `repair` | marcador sem valor; não muda leitura, escrita, classe nem código de saída (§8.4), só o relatório |
 
-Os comandos operacionais não têm `--format`: o relatório JSON vai sempre para a saída padrão (§9.1). `units list` e `units validate` não mudam.
+Os comandos operacionais não têm `--format`: o relatório JSON vai sempre para a saída padrão (§9.1). `units list` e `units validate` não mudam. `--receipts` (emenda de 2026-11-11) existe só no `reconcile`: em outro comando, ou com um valor, é uso inválido (§7.2).
 
 ### 7.2 Uso inválido
 
@@ -705,7 +706,7 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
 | Campo | Tipo | Valor |
 | --- | --- | --- |
 | `record` | texto | `operation-report` |
-| `schema_version` | inteiro | `2` (§9.10) |
+| `schema_version` | inteiro | `2`; `3` só no `reconcile` que recebeu `--receipts` (§9.10) |
 | `command` | texto | `plan`, `promote` ou `reconcile` |
 | `environment` | texto | `DEV` ou `HOM` |
 | `op_id` | texto | `--op-id` |
@@ -722,7 +723,13 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
 | `error` | objeto ou `null` | `{"kind", "type", "detail"}`: `kind` do §8.5 (mais `PLAN`, `GATES` e `RECONCILE`), `type` o nome da classe da exceção ou `null`, `detail` a mensagem |
 | `verifier` | objeto ou `null` | §9.8: as chamadas de `verify` da invocação, com as versões das ferramentas e a identificação da base de vulnerabilidades; `null` quando nenhuma chamada era possível |
 
-**Versão do esquema.** O relatório de `schema_version` 2 é o de `schema_version` 1 mais a chave `verifier`; nenhuma outra chave, tipo ou regra muda, inclusive o bloco `executor` (§9.3). A fatia 1 da CO-07 emite `schema_version` 1, sem `verifier`, pela redação anterior deste contrato; a partir da fatia 2, a CLI emite só `schema_version` 2. A compatibilidade com os consumidores está no §9.10.
+**Versão do esquema.** O relatório de `schema_version` 2 é o de `schema_version` 1 mais a chave `verifier`; nenhuma outra chave, tipo ou regra muda, inclusive o bloco `executor` (§9.3). A fatia 1 da CO-07 emite `schema_version` 1, sem `verifier`, pela redação anterior deste contrato; a partir da fatia 2, a CLI emite só `schema_version` 2, salvo o pedido explícito da versão 3, descrito abaixo. A compatibilidade com os consumidores está no §9.10.
+
+**Versão 3 (emenda de 2026-11-11, decisão do owner no #135).** O relatório de `schema_version` 3 é o de 2 mais a chave `receipt` em cada unidade do bloco `reconciliation` (§9.5). Nenhuma outra chave, tipo ou regra muda, inclusive as chaves do topo e `provenance.arguments` (§9.3), que não ganha chave: o pedido fica registrado pela própria versão.
+
+- Só o `reconcile` que recebeu `--receipts` emite 3. Sem o argumento, o `reconcile` emite o relatório de 2, byte a byte o de antes desta emenda. `plan` e `promote` não têm o argumento e emitem só 2.
+- A versão segue o argumento, e não o desfecho. A recusa antes da reconciliação (saída 2), o reparo recusado pelos gates, o `ValueError` do caso de uso (3), o defeito (70) e o relatório mínimo (§8.5, §9.1) também saem com 3, com `reconciliation` `null`. Assim, um leitor que só conhece 2 nunca recebe como seu o relatório de uma invocação que pediu 3.
+- Com os mesmos relógios e as mesmas respostas das portas (§9.6), o relatório de 3, sem `schema_version` e sem `receipt`, é igual byte a byte ao de 2 da invocação sem o argumento; o código de saída, o resumo da saída de erro e as chamadas às portas são os mesmos.
 
 ### 9.3 Procedência (M2-11)
 
@@ -754,9 +761,15 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
 | `StableObservation` | `{"artifact", "digest", "environment"}` |
 | `UnitObservation` | `{"environment", "stable", "states", "unit"}` |
 | `TerminalReceipt` | `{"completed_at", "detail", "digests", "environment", "failed_phase", "op_id", "record_sha256", "release", "status", "unit"}`; `digests` é a lista de pares `[artefato, digest]`; `record_sha256` é o SHA-256 hexadecimal de `encode_receipt(receipt)`, os bytes canônicos da CL-06 |
+| `ReceiptEvidence` (só no esquema 3) | `{"detail", "record", "state"}`; `state` é `READ`, `ABSENT`, `UNREADABLE`, `DIVERGENT` ou `CONTRADICTORY` (§9.5); `record` é o `TerminalReceipt` desta tabela, com `record_sha256`, quando `state` é `READ`, e `null` nos outros quatro; `detail` é `""` em `READ` e o motivo, em texto, nos outros |
 | tupla de textos | lista |
 
 `record_sha256` é o elo com a leitura independente (M3-12): para cada recibo, o SHA-256 dos bytes do objeto gravado no bucket precisa ser igual (conferido no protótipo para os três recibos de D-01, V-16). Ele não depende do backend composto: é sempre a codificação canônica da CL-06.
+
+**`record_sha256` no esquema 3 (emenda de 2026-11-11).** O `record_sha256` de `receipt.record` é calculado do mesmo modo, sobre o recibo que a porta devolveu na leitura desta invocação, e só existe quando o estado é `READ`. Nenhum digest informado por quem dispara entra no relatório ou é comparado no lugar dele.
+
+- **Mecanismo.** O adapter S3 só devolve um recibo se os bytes lidos forem iguais à codificação canônica do objeto decodificado (`_decode`, em `adapters/json_records.py`) e se a chave do objeto for a do documento (`read_version`, em `adapters/s3_receipts.py`); senão levanta `RecordIntegrityError`, e o estado é `UNREADABLE`. Por isso o SHA-256 da codificação canônica é o SHA-256 dos bytes lidos.
+- **O que não cobre.** A igualdade é do adapter, e não do caso de uso nem da CLI. Uma porta que não a aplique, como um duplo de teste, entrega o SHA-256 da codificação canônica do objeto que devolveu, que pode não ser o dos bytes que guarda. O digest é o do recibo lido nesta invocação: não diz que o objeto continua o mesmo depois dela.
 
 ### 9.5 Blocos dos casos de uso
 
@@ -764,9 +777,21 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
 | --- | --- |
 | `plan` | `{"decisions", "environment", "history", "now", "observations", "op_id", "operation", "release", "requested", "resume", "status", "units"}`; `units` é `[{"decision", "unit"}]` |
 | `execution` | `{"aggregate_ready", "attempt", "cause", "detail", "promoted", "replan", "units"}`; cada unidade é `{"confirmed", "effects", "holds", "outcome", "phase", "reasons", "receipt", "unit", "unknown"}`; `ExecutionReport.plan` não é repetido: é o `plan` de topo, o mesmo objeto que a CLI executou |
-| `reconciliation` | `{"mode", "operation", "operations"}`; cada operação é `{"op_id", "release", "units"}`, e cada unidade, `{"classification", "detail", "evidence", "repaired", "unconfirmed", "unit"}` |
+| `reconciliation` | `{"mode", "operation", "operations"}`; cada operação é `{"op_id", "release", "units"}`, e cada unidade, `{"classification", "detail", "evidence", "repaired", "unconfirmed", "unit"}`; no esquema 3 (§9.10), cada unidade tem também `receipt`: o `ReceiptEvidence` do §9.4, ou `null` no grupo sem `op_id`, onde não há chave de recibo a ler |
 
 `promoted` (a visão de saúde, LC-29), `effects` (`Knowledge`) e `Release.units` (§9.4) são as únicas propriedades derivadas do relatório; nenhuma outra entra (por exemplo `Plan.winners`, `ArtifactState.held`, `UnitObservation.held`, `TerminalReceipt.evidence` e `Operation.action`).
+
+**Evidência do recibo (esquema 3, emenda de 2026-11-11).** `receipt` diz o que a reconciliação estabeleceu sobre o recibo terminal de cada (operação, unidade), só com as leituras que ela já faz: nenhuma leitura ou escrita a mais, e nenhuma mudança de classe, de `detail`, de `evidence`, de reparo ou de código de saída. O recibo de cada (operação, unidade) é lido uma vez, no início da reconciliação daquela operação e antes de qualquer escrita feita para ela, e o `reconcile` nunca cria nem altera recibo: nenhuma escrita da invocação muda o que o relatório diz ter lido. Os cinco estados são fechados, e nenhum é presumido: cada um vem de uma leitura que concluiu ou nomeia a que não concluiu.
+
+| `state` | Quando |
+| --- | --- |
+| `READ` | a leitura do recibo encontrou um registro; o histórico da unidade lista esse registro, e só ele, para a operação; o registro nomeia a chave sob a qual foi lido (unidade, operação e ambiente), a release da operação e, se `PROMOTED`, os digests dos membros dessa release; e a evidência derivada lida por último para a unidade não o contradiz. Só este estado traz `record` |
+| `ABSENT` | a leitura do recibo concluiu sem encontrar registro, toda leitura feita para a unidade concluiu, e nenhuma contradiz a ausência. O `detail` diz o que a sustenta: numa unidade da release, também o histórico e a evidência; numa operação que nada vincula a uma release, a evidência, sem o histórico; numa parada da operação inteira, ou numa unidade vinculada à operação fora da release dela, só a leitura do recibo |
+| `UNREADABLE` | uma leitura não concluiu (`Indeterminate`, `AccessDenied`), ou a porta a respondeu contra o próprio contrato (`RecordIntegrityError`, ou uma leitura de evidência com registro fora da chave ou com dois do mesmo tipo), antes de o recibo ser validado: a do recibo, a de um estado da unidade, a do registro da release, a do histórico ou a da evidência derivada, inclusive a leitura de confirmação de um reparo de evento. Vale também quando a leitura do recibo já tinha concluído: nada é dado por lido nem por ausente |
+| `DIVERGENT` | um registro foi lido, mas a reconciliação não o vinculou a esta operação e a esta release: ele nomeia outra unidade, operação, ambiente ou release, ou outros digests de membro; o histórico não bate com o recibo lido (lista outro registro, mais de um, ou um que a leitura não encontrou); os holds e os recibos da operação nomeiam releases diferentes; o registro da release falta ou é outro; a unidade está fora da release; ou a operação é de recovery, fora do primeiro incremento |
+| `CONTRADICTORY` | a evidência derivada, lida validamente, contradiz o recibo ou a ausência dele: um evento que não descreve o recibo (outro desfecho ou outra release), um evento do desfecho do recibo que não é o que ele deriva, ou um evento terminal sem recibo |
+
+O estado do recibo e a classe são independentes: a classe é a de sempre, e o estado diz só o que se pode afirmar sobre o recibo. Um consumidor que precise do recibo exige `READ`, qualquer que seja a classe. O texto de `detail` não é contrato, como o do `detail` da unidade (§8.4): o consumidor lê `state`. Ele nomeia a classe de um erro de porta e nunca repete a mensagem dele, que fica onde a reconciliação já a põe, no `detail` da unidade: a evidência do recibo não leva ao relatório texto vindo do serviço.
 
 ### 9.6 Determinismo
 
@@ -924,6 +949,8 @@ O `ArtifactVerifier` continua com a assinatura do §4.1 e do contrato dos casos 
 - **Por que 2 e não "1 mais uma chave".** O leitor de saúde da KI-34 (fatia 1, em revisão) exige o conjunto exato de chaves do topo e `schema_version` igual a 1; com chave a mais ou com 2, recusa o relatório como `INDETERMINATE`, sem falso `HEALTHY`. As duas alternativas exigem mudança no leitor; a versão 2 deixa a mudança explícita e verificável. Essa mudança no leitor está fora desta CL e da allowlist da CO-07, e é dependência a registrar com o Conductor e o owner antes de a fatia 2 ser integrada.
 - **Outros consumidores.** A M2-02 lê campos por nome e não é afetada. O bloco `executor` (§9.3) não muda. Todas as fixtures do §11.2 mudam.
 - **Evolução.** Acrescentar outra ferramenta ou campo à evidência (por exemplo, no incremento 2 da CL-14) exige nova versão do esquema.
+- **Campo novo pede versão nova (emenda de 2026-11-11).** A regra vale para qualquer bloco do relatório, e não só para a evidência: os leitores exigem o conjunto exato de chaves de cada objeto, então uma chave a mais sob uma versão conhecida seria recusada por um leitor e aceita por tolerância por outro. Por isso a evidência do recibo entra como `schema_version` 3 (§9.2, §9.5), e só sob pedido explícito, com `--receipts` (§7.1).
+- **Nenhum consumidor adota a versão 3 por esta emenda.** O leitor de saúde (`adapters/health_classification.py`) conhece 1 e 2 e classifica um relatório de 3 como `INDETERMINATE`. O conferente do `promote-dev.yml` (`check_report.py`) aceita 1 e 2 e responde `NO_GO` a um relatório de 3. Nenhum workflow chama `reconcile` com `--receipts`, em nenhuma grafia que o `argparse` aceite como esse argumento (um prefixo único, de `--r` a `--receipts`). As três afirmações são conferidas em `tests/contracts/test_reconcile_receipt_consumers.py`. A adoção por um consumidor exige pedido e testes próprios.
 
 ## 10. Execução controlada pela CLI e G1 (M2-08, M3-10)
 
@@ -1040,7 +1067,7 @@ A suíte `tests/` nunca acessa rede nem AWS (acordo §8). Os testes de driver us
 
 ### 11.2 Fixtures de relatório (`tests/fixtures/cli/`)
 
-Bytes exatos, gerados uma vez e revisados, nunca regenerados por variável de ambiente; relógios, identidade e digests fixos. Com `schema_version` 2 (§9.10), as 12 fixtures originais passam a ter a chave `verifier` (`null` ou objeto, conforme o §9.8), e há três fixtures novas, num total de 15. Valores de versão e de base de vulnerabilidades são sintéticos.
+Bytes exatos, gerados uma vez e revisados, nunca regenerados por variável de ambiente; relógios, identidade e digests fixos. Com `schema_version` 2 (§9.10), as 12 fixtures originais passam a ter a chave `verifier` (`null` ou objeto, conforme o §9.8), e há três fixtures novas, num total de 15. Valores de versão e de base de vulnerabilidades são sintéticos. A emenda de 2026-11-11 acrescenta uma fixture de `schema_version` 3, a última da tabela, num total de 16; as 15 anteriores não mudam um byte.
 
 | Arquivo | Cenário | Saída |
 | --- | --- | --- |
@@ -1059,6 +1086,7 @@ Bytes exatos, gerados uma vez e revisados, nunca regenerados por variável de am
 | `promote-verifier-evidence.json` | várias imagens, uma `PASSED` e uma `FAILED`, com evidência `PROVIDED` | 1 |
 | `promote-verifier-indeterminate.json` | a segunda chamada levanta `Indeterminate`; a terceira imagem não é chamada | 3 |
 | `promote-verifier-refused.json` | evidência incoerente (C-6) na segunda chamada, recusada pela barreira antes de o caso de uso receber os gates: `channel` `REFUSED`, `execution` `null`, nenhuma escrita | 70 |
+| `reconcile-inspect-receipts.json` | `reconcile --receipts` (`schema_version` 3) depois de um `promote` em que `go1-26` falhou no read-back e a tentativa terminou: `go1-26` `FAILED` com recibo `READ` e `record_sha256`; `python3-14` `NOT_STARTED` com recibo `ABSENT` | 1 |
 
 ### 11.3 M2-02 (Kiro): a demonstração DEV offline pela CLI
 

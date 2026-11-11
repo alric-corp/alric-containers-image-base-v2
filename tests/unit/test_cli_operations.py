@@ -18,6 +18,7 @@ from distroless_factory import cli
 from distroless_factory.adapters.destination import check_records_bucket
 from distroless_factory.adapters.receipt_codec import encode_receipt
 from distroless_factory.adapters.s3_receipts import ResponseLost
+from distroless_factory.adapters.s3_receipts import S3TerminalReceipts
 from distroless_factory.cli import main, reconciliation_code
 from distroless_factory.composition import ConfigurationError
 from distroless_factory.lifecycle.identity import OperationId
@@ -29,11 +30,15 @@ from distroless_factory.lifecycle.usecases import (
     Attempt, EndCause, ExecutionReport, OperationReconciliation, ReconcileClass, ReconcileMode,
     UnitOutcome, UnitReconciliation, UnitReport, execute_promotion, plan_promotion, reconcile_operation,
 )
+from tests.reference_s3.model import FakeBucket
+from tests.unit.adapters.model_transport import ModelTransport
 from tests.unit.adapters.test_destination import Scripted
 from tests.unit.composition_fakes import (
     COSIGN_ABSENT, DEV_CONFIGURATION, FAILED_CHECKS, FIXTURES, NOT_CONCLUDED_CHECKS, PASSED_CHECKS, REGISTRY_PASSED,
     ROOT, EvidenceVerifier, configuration_error, preflight_refused, refusing, stand_in, wall_clock,
 )
+from tests.unit.lifecycle.test_reconcile_receipt_evidence import CASES, event_lost, failed, stopped_after_failure
+from tests.unit.lifecycle.usecase_fakes import WRITES
 from tests.unit.lifecycle.usecase_fakes import (
     DEV, GO, NOW, OP, OTHER, PRODUCER, PY, World, context, release,
 )
@@ -138,6 +143,8 @@ def scenarios():
         'promote-verifier-indeterminate.json': (promote_args(), with_evidence(indeterminate_world), 3),
         'promote-verifier-refused.json': (promote_args(), with_evidence(
             published(), evidence={2: lambda item: replace(item, cosign=COSIGN_ABSENT)}), 70),
+        # Schema 3 (CL-09 §9.10): the same reconcile with --receipts, after a FAILED unit ended the attempt.
+        'reconcile-inspect-receipts.json': (reconcile_args('--receipts'), stand_in(stopped_after_failure().ports), 1),
     }
 
 
@@ -594,6 +601,322 @@ class PortCallTests(unittest.TestCase):
         run(reconcile_args(), stand_in(world.ports))
         self.assertEqual((len(world.writes()), world.states, world.receipts, world.events),
                          (before, states, receipts, events))
+
+
+# --- reconcile --receipts: schema 3 only on request (CL-09 §9.10; #141, slice 1 of #135) ---------------
+
+UNIT_KEYS = {'classification', 'detail', 'evidence', 'repaired', 'unconfirmed', 'unit'}
+RECEIPT_STATES = ('READ', 'ABSENT', 'UNREADABLE', 'DIVERGENT', 'CONTRADICTORY')
+ARGUMENT_KEYS = {'command', 'config', 'environment', 'mode', 'op_id', 'operation', 'release', 'resume', 'window'}
+RECORD_KEYS = {'completed_at', 'detail', 'digests', 'environment', 'failed_phase', 'op_id', 'record_sha256', 'release',
+               'status', 'unit'}
+
+
+def reconciled(arrange, operation, *extra):
+    """One reconcile of a new arrangement: the world, the exit code, both outputs and the port calls."""
+    world = arrange()
+    argv = reconcile_args(*extra) if operation is None else reconcile_args('--operation', str(operation), *extra)
+    before = len(world.calls)
+    code, stdout, stderr = run(argv, stand_in(world.ports))
+    return world, code, stdout, stderr, world.calls[before:]
+
+
+def unit_block(report, unit):
+    """The block of ``unit`` in the only operation of the report that lists it."""
+    found = [item for group in report['reconciliation']['operations'] if group['op_id'] is not None
+             for item in group['units'] if item['unit'] == str(unit)]
+    if len(found) != 1:
+        raise AssertionError(f'expected {unit} in one operation, found {len(found)}')
+    return found[0]
+
+
+def as_schema_2(stdout):
+    """A schema 3 report with what schema 3 adds taken out: the version and the receipt of each unit."""
+    report = json.loads(stdout)
+    report['schema_version'] = 2
+    for group in (report['reconciliation'] or {'operations': ()})['operations']:
+        for item in group['units']:
+            del item['receipt']
+    return json.dumps(report, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + '\n'
+
+
+def code_of(report):
+    """CL-09 §8.4 in inspect, from the classes of the report."""
+    classes = [item['classification'] for group in report['reconciliation']['operations'] for item in group['units']]
+    if set(classes) - {'COMPLETE', 'NOT_STARTED', 'FAILED'}:
+        return 3
+    return 1 if 'FAILED' in classes else 0
+
+
+class ReceiptsTests(unittest.TestCase):
+    """The owner's contract of 2026-11-11: without --receipts nothing changes; with it, schema 3 and the
+    receipt evidence of each unit, read, absent, unreadable, divergent or contradictory, and nothing else."""
+
+    def test_the_argument_exists_only_in_reconcile_and_takes_no_value(self):
+        compose = stand_in(published().ports)
+        unknown, valued = 'unrecognized arguments: --receipts', "argument --receipts: ignored explicit argument '1'"
+        for argv, reason in ((plan_args('--receipts'), unknown), (promote_args('--receipts'), unknown),
+                             (['units', 'list', '--receipts'], unknown), (['units', 'validate', '--receipts'], unknown),
+                             (reconcile_args('--receipts', 'yes'), 'unrecognized arguments: yes'),
+                             (reconcile_args('--receipts=1'), valued)):
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(argv=argv), redirect_stdout(out), redirect_stderr(err), \
+                    self.assertRaises(SystemExit) as caught:
+                main(argv, compose=compose, wall_clock=wall_clock())
+            self.assertEqual((caught.exception.code, out.getvalue()), (2, ''))
+            self.assertIn('usage:', err.getvalue())
+            self.assertIn(reason, err.getvalue())
+        self.assertEqual(compose.invocations, [])
+
+    def test_the_help_of_no_other_command_names_the_argument(self):
+        def usage(*command):
+            out = io.StringIO()
+            with redirect_stdout(out), self.assertRaises(SystemExit) as caught:
+                main([*command, '--help'], compose=None, wall_clock=wall_clock())
+            self.assertEqual(caught.exception.code, 0)
+            return out.getvalue()
+        for command in ((), ('units',), ('units', 'list'), ('units', 'validate'), ('plan',), ('promote',),
+                        ('register-release',), ('approve',)):
+            with self.subTest(command=command):
+                self.assertNotIn('--receipts', usage(*command))
+        self.assertIn('[--receipts]', usage('reconcile'))
+
+    def test_no_spelling_of_the_argument_gives_a_third_report(self):
+        # The parser takes a unique prefix of any option, as it always did. What it takes as this argument
+        # gives the schema 3 report of --receipts; what it refuses gives no report at all.
+        wanted = reconciled(failed, None, '--receipts')[2]
+        self.assertEqual(document(wanted)['schema_version'], 3)
+        for end in range(len('--r'), len('--receipts')):
+            spelling, out, err = '--receipts'[:end], io.StringIO(), io.StringIO()
+            with self.subTest(spelling=spelling), redirect_stdout(out), redirect_stderr(err):
+                try:
+                    main(reconcile_args(spelling), compose=stand_in(failed().ports), wall_clock=wall_clock())
+                except SystemExit as stop:
+                    self.assertEqual((stop.code, out.getvalue()), (2, ''))
+                else:
+                    self.assertEqual(out.getvalue(), wanted)
+
+    def test_without_the_argument_the_report_is_schema_2_with_no_receipt_anywhere(self):
+        for name, (arrange, operation, _, _, _, _) in CASES.items():
+            with self.subTest(case=name):
+                _, _, stdout, _, _ = reconciled(arrange, operation)
+                found = document(stdout)
+                self.assertEqual((found['schema_version'], set(found)), (2, KEYS))
+                self.assertEqual(set(found['provenance']['arguments']), ARGUMENT_KEYS)
+                for group in found['reconciliation']['operations']:
+                    for item in group['units']:
+                        self.assertEqual(set(item), UNIT_KEYS)
+                # The key, not the word: the details of today already say "receipt".
+                self.assertNotIn('"receipt"', stdout)
+                self.assertNotIn('"record_sha256"', stdout)
+
+    def test_with_the_argument_the_report_is_schema_3_and_every_key_is_closed(self):
+        for name, (arrange, operation, _, _, _, _) in CASES.items():
+            with self.subTest(case=name):
+                _, _, stdout, _, _ = reconciled(arrange, operation, '--receipts')
+                found = document(stdout)
+                self.assertEqual((found['schema_version'], set(found)), (3, KEYS))
+                self.assertEqual(set(found['provenance']['arguments']), ARGUMENT_KEYS)
+                self.assertEqual(set(found['reconciliation']), {'mode', 'operation', 'operations'})
+                for group in found['reconciliation']['operations']:
+                    self.assertEqual(set(group), {'op_id', 'release', 'units'})
+                    for item in group['units']:
+                        self.assertEqual(set(item), UNIT_KEYS | {'receipt'})
+                        if group['op_id'] is None:
+                            self.assertIsNone(item['receipt'])
+                            continue
+                        self.assertEqual(set(item['receipt']), {'detail', 'record', 'state'})
+                        self.assertIn(item['receipt']['state'], RECEIPT_STATES)
+                        self.assertEqual(item['receipt']['record'] is None, item['receipt']['state'] != 'READ')
+                        if item['receipt']['record'] is not None:
+                            self.assertEqual(set(item['receipt']['record']), RECORD_KEYS)
+
+    def test_every_case_through_the_command_line(self):
+        # One counter-proof per way a state arises: the class and the exit code are the ones of the same
+        # reconcile without the argument, and a state that is not READ has no record and no digest.
+        for name, (arrange, operation, unit, classification, state, reason) in CASES.items():
+            with self.subTest(case=name):
+                _, plain_code, plain_out, _, _ = reconciled(arrange, operation)
+                world, code, stdout, _, _ = reconciled(arrange, operation, '--receipts')
+                found = document(stdout)
+                item = unit_block(found, unit)
+                self.assertEqual((item['classification'], item['receipt']['state']),
+                                 (classification.value, state.value))
+                self.assertEqual(item['classification'], unit_block(document(plain_out), unit)['classification'])
+                self.assertEqual((code, code), (plain_code, code_of(found)))
+                self.assertIn(reason, item['receipt']['detail'])
+                if state.value == 'READ':
+                    record = world.receipts[DEV, unit, OP]
+                    self.assertEqual(item['receipt']['record'], cli._receipt(record))
+                    self.assertEqual(item['receipt']['record']['record_sha256'],
+                                     hashlib.sha256(encode_receipt(record)).hexdigest())
+                    self.assertEqual(item['receipt']['detail'], '')
+                else:
+                    self.assertIsNone(item['receipt']['record'])
+                    self.assertNotEqual(item['receipt']['detail'].strip(), '')
+                    # No digest of this unit leaves the report by another door.
+                    self.assertNotIn('record_sha256', json.dumps(item))
+
+    def test_schema_3_is_schema_2_plus_the_receipt_of_each_unit_and_nothing_else(self):
+        # Byte for byte: the same arrangement, with and without the argument. The exit code, the summary on
+        # standard error and the port calls are the same too.
+        for name, (arrange, operation, _, _, _, _) in CASES.items():
+            with self.subTest(case=name):
+                _, plain_code, plain_out, plain_err, plain_calls = reconciled(arrange, operation)
+                _, code, stdout, stderr, calls = reconciled(arrange, operation, '--receipts')
+                self.assertEqual(as_schema_2(stdout), plain_out)
+                self.assertEqual((code, stderr), (plain_code, plain_err))
+                self.assertEqual([call[0] for call in calls], [call[0] for call in plain_calls])
+                self.assertEqual(len(calls), len(plain_calls))
+
+    def test_the_version_follows_the_argument_whatever_the_outcome(self):
+        # A refusal (exit 2), a refused repair (the gates), a ValueError of the use case (3), a defect (70)
+        # and the minimal document of a report that cannot be serialized: schema 3 with --receipts, schema 2
+        # without, and the same otherwise.
+        unknown_key = (FIXTURES.parent / 'config' / 'dev.toml').read_text().replace(
+            'account = "712107929769"', 'owner = "someone"\naccount = "712107929769"')
+
+        def defect():
+            world = published()
+            world.fail('UnitStates.read', TypeError('a port answered outside its type'))
+            return stand_in(world.ports)
+        rows = (('preflight', (), lambda: refusing(preflight_refused()), 2, 'PREFLIGHT'),
+                ('configuration', (), lambda: refusing(configuration_error(unknown_key)), 2, 'CONFIGURATION'),
+                ('gates of the repair', ('--mode', 'repair', '--window', WINDOW),
+                 lambda: stand_in(event_lost().ports, checks=FAILED_CHECKS), 1, 'GATES'),
+                ('defect', (), defect, 70, 'DEFECT'))
+        def both(extra, compose, expected, kind):
+            plain_code, plain_out, _ = run(reconcile_args(*extra), compose())
+            code, stdout, _ = run(reconcile_args(*extra, '--receipts'), compose())
+            found = document(stdout)
+            self.assertEqual((plain_code, code, found['error']['kind']), (expected, expected, kind))
+            self.assertEqual((document(plain_out)['schema_version'], found['schema_version']), (2, 3))
+            self.assertIsNone(found['reconciliation'])
+            self.assertEqual(as_schema_2(stdout), plain_out)
+        for name, extra, compose, expected, kind in rows:
+            with self.subTest(row=name):
+                both(extra, compose, expected, kind)
+        with self.subTest(row='ValueError of the use case'), \
+                mock.patch.object(cli, 'reconcile_operation', side_effect=ValueError('broken read contract')):
+            both((), lambda: stand_in(published().ports), 3, 'RECONCILE')
+        minimal = {}
+        for extra, version in (((), 2), (('--receipts',), 3)):
+            with self.subTest(row='minimal document', receipts=bool(extra)), \
+                    mock.patch.object(cli, '_reconciliation', return_value={'operations': float('nan')}):
+                code, minimal[version], _ = run(reconcile_args(*extra), stand_in(failed().ports))
+                found = document(minimal[version])
+                self.assertEqual((code, found['schema_version'], found['reconciliation'], found['error']['kind']),
+                                 (70, version, None, 'DEFECT'))
+        self.assertEqual(as_schema_2(minimal[3]), minimal[2])
+
+    def test_the_group_without_an_operation_has_a_null_receipt(self):
+        world = published()
+        world.states[DEV, 'go1-26'] = ArtifactState(DEV, 'go1-26', hold=Hold(HoldCause.INCOMPLETE_OPERATION, 'V1.'))
+        code, stdout, _ = run(reconcile_args('--receipts'), stand_in(world.ports))
+        group, = document(stdout)['reconciliation']['operations']
+        self.assertEqual((code, group['op_id'], [(item['classification'], item['receipt']) for item in group['units']]),
+                         (3, None, [('V1_HOLD', None)]))
+
+    def test_a_repair_with_the_argument_writes_what_it_wrote_without_it(self):
+        # One operation here: every receipt read comes before the first write, and a repair never writes a
+        # receipt, so no write of the invocation can change what the report says was read.
+        repair = ('--mode', 'repair', '--window', WINDOW)
+        plain_world, plain_code, plain_out, plain_err, plain_calls = reconciled(event_lost, None, *repair)
+        world, code, stdout, stderr, calls = reconciled(event_lost, None, *repair, '--receipts')
+        self.assertEqual((code, stderr, calls), (plain_code, plain_err, plain_calls))
+        self.assertEqual((code, as_schema_2(stdout)), (3, plain_out))
+        self.assertEqual((world.states, world.receipts, world.events),
+                         (plain_world.states, plain_world.receipts, plain_world.events))
+        item = unit_block(document(stdout), GO)
+        self.assertEqual((item['classification'], item['repaired'], item['receipt']['state']),
+                         ('PROMOTED_INCOMPLETE', ['event'], 'READ'))
+        self.assertEqual(item['receipt']['record'], cli._receipt(world.receipts[DEV, GO, OP]))
+        names = [call[0] for call in calls]
+        self.assertEqual([name for name in names if name in WRITES], ['TerminalReceipts.record'])
+        self.assertLess(max(index for index, name in enumerate(names) if name == 'TerminalReceipts.read'),
+                        min(index for index, name in enumerate(names) if name in WRITES))
+
+    def test_two_inspections_around_a_change_report_two_records(self):
+        world = failed()
+        first = unit_block(document(run(reconcile_args('--receipts'), stand_in(world.ports))[1]), GO)['receipt']
+        again = unit_block(document(run(reconcile_args('--receipts'), stand_in(world.ports))[1]), GO)['receipt']
+        self.assertEqual(first, again)
+        world.receipts[DEV, GO, OP] = replace(world.receipts[DEV, GO, OP], detail='Another failure text.')
+        after = unit_block(document(run(reconcile_args('--receipts'), stand_in(world.ports))[1]), GO)['receipt']
+        self.assertEqual((first['state'], after['state']), ('READ', 'READ'))
+        self.assertNotEqual(first['record']['record_sha256'], after['record']['record_sha256'])
+        self.assertEqual(after['record']['record_sha256'],
+                         hashlib.sha256(encode_receipt(world.receipts[DEV, GO, OP])).hexdigest())
+
+
+def receipt_key(unit, op_id=OP):
+    """The key of a DEV receipt in the records bucket (the layout of CL-07)."""
+    return f'v2/DEV/receipts/{unit}/{op_id}.json'
+
+
+def over_the_bucket(world, stored=None):
+    """Move the receipts and events of ``world`` into the reference bucket (KI-04) and read them with the
+    real S3 adapter instead of the double. ``stored`` gives the bytes kept under the key of the go1-26
+    receipt, from its canonical bytes; without it, the canonical bytes themselves."""
+    bucket = FakeBucket()
+    port = S3TerminalReceipts(ModelTransport(bucket))
+    for (_, unit, op_id), receipt in world.receipts.items():
+        body = encode_receipt(receipt)
+        bucket.put_object(receipt_key(unit, op_id), stored(body) if stored is not None and unit == GO else body)
+    for event in world.events.values():
+        port.record(event)
+    world.ports = replace(world.ports, receipts=port)
+    return bucket
+
+
+class ReceiptBytesTests(unittest.TestCase):
+    """CL-09 §9.4: record_sha256 is the SHA-256 of the bytes read, because the S3 adapter only returns a
+    receipt whose stored bytes are its canonical form and whose key is the one of the document. The doubles
+    of the other tests do not apply that rule; here the real adapter reads the reference bucket. No AWS."""
+
+    def inspect(self, stored=None):
+        world = failed()
+        bucket = over_the_bucket(world, stored)
+        code, stdout, _ = run(reconcile_args('--receipts'), stand_in(world.ports))
+        return code, unit_block(document(stdout), GO), bucket.get_object(receipt_key(GO)).body
+
+    def test_the_digest_is_the_sha256_of_the_bytes_the_adapter_read(self):
+        code, item, body = self.inspect()
+        self.assertEqual((code, item['classification'], item['receipt']['state']), (1, 'FAILED', 'READ'))
+        self.assertEqual(item['receipt']['record']['record_sha256'], hashlib.sha256(body).hexdigest())
+        # The double gives the same report for the same destination.
+        plain = failed()
+        self.assertEqual(item, unit_block(document(run(reconcile_args('--receipts'), stand_in(plain.ports))[1]), GO))
+
+    def test_another_canonical_record_under_the_key_has_the_digest_of_its_own_bytes(self):
+        # Content that is canonical and names the key is a receipt for the adapter: only the digest tells
+        # one record from another, which is what the digest is for.
+        other = encode_receipt(replace(failed().receipts[DEV, GO, OP], detail='Another failure text.'))
+        code, item, body = self.inspect(lambda canonical: other)
+        self.assertEqual((body, item['receipt']['state']), (other, 'READ'))
+        self.assertEqual(item['receipt']['record']['record_sha256'], hashlib.sha256(other).hexdigest())
+        untouched = self.inspect()[1]['receipt']['record']['record_sha256']
+        self.assertNotEqual(item['receipt']['record']['record_sha256'], untouched)
+
+    def test_bytes_the_adapter_refuses_give_no_record_and_no_digest(self):
+        other_unit = encode_receipt(failed().receipts[DEV, PY, OP])
+        cases = {
+            'a line break after the canonical bytes': lambda canonical: canonical + b'\n',
+            'the same document with other spacing': lambda canonical: json.dumps(
+                json.loads(canonical), indent=1).encode(),
+            'the same document with another key order': lambda canonical: json.dumps(
+                dict(reversed(list(json.loads(canonical).items()))), separators=(',', ':')).encode(),
+            'the canonical receipt of another unit': lambda canonical: other_unit,
+            'bytes that are not JSON': lambda canonical: canonical[:-1],
+        }
+        for name, stored in cases.items():
+            with self.subTest(case=name):
+                code, item, body = self.inspect(stored)
+                self.assertNotEqual(body, self.inspect()[2])
+                self.assertEqual((code, item['classification'], item['receipt']['state'], item['receipt']['record']),
+                                 (3, 'CONFLICT', 'UNREADABLE', None))
+                self.assertIn('The receipt read raised RecordIntegrityError', item['receipt']['detail'])
+                self.assertNotIn('record_sha256', json.dumps(item))
 
 
 if __name__ == '__main__':

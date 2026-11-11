@@ -47,6 +47,10 @@ OUTCOMES = {DONE: 'DONE', DECLINED: 'DECLINED', INVALID_INVOCATION: 'INVALID_INV
 # the ``verifier`` key. The record writers keep their own report and its schema 1; the two
 # constants are separate so that one never moves the other.
 REPORT_RECORD, REPORT_SCHEMA_VERSION = 'operation-report', 2
+# ``reconcile --receipts`` asks for schema 3 (CL-09 §9.10): schema 2 plus the receipt evidence of each
+# reconciled unit. The version follows the argument alone, whatever the outcome of the invocation, and
+# without the argument the report is the schema 2 one, byte for byte.
+RECEIPTS_SCHEMA_VERSION = 3
 WRITER_SCHEMA_VERSION = 1
 # The sections the flow fills, each at most once; every key always exists, null when it does
 # not apply (§9.2). A section a later contract adds goes here and into its builder only.
@@ -176,6 +180,7 @@ def parser():
     operational['reconcile'].add_argument('--mode', choices=tuple(mode.value for mode in ReconcileMode),
                                           default=ReconcileMode.INSPECT.value)
     operational['reconcile'].add_argument('--operation', type=_operation_id, metavar='OP')
+    operational['reconcile'].add_argument('--receipts', action='store_true')
     root.operational = operational
     # The record writers of the DEV release wrappers (CL-12 recorte DEV): create-once of the
     # Release and of the DEV approval, each read back. They touch only the records bucket, so
@@ -401,11 +406,22 @@ def _execution(report):
                        'unit': str(item.unit), 'unknown': list(item.unknown)} for item in report.units]}
 
 
-def _reconciliation(mode, operation, operations):
+def _receipt_evidence(evidence):
+    """Schema 3: what the reconciliation established about the receipt of one unit. The record, with the
+    ``record_sha256`` of the receipt the port returned, exists only when the state is READ; the block is
+    null in the group without an operation, where there is no receipt key to read."""
+    if evidence is None:
+        return None
+    return {'detail': evidence.detail, 'record': _receipt(evidence.receipt), 'state': evidence.state.value}
+
+
+def _reconciliation(mode, operation, operations, receipts=False):
+    """The block of §9.5. Only with ``receipts`` (schema 3) each unit also carries ``receipt``."""
     return {'mode': mode.value, 'operation': _text(operation), 'operations': [
         {'op_id': _text(item.op_id), 'release': _ref(item.release), 'units': [
             {'classification': unit.classification.value, 'detail': unit.detail, 'evidence': _value(unit.evidence),
-             'repaired': list(unit.repaired), 'unconfirmed': list(unit.unconfirmed), 'unit': str(unit.unit)}
+             'repaired': list(unit.repaired), 'unconfirmed': list(unit.unconfirmed), 'unit': str(unit.unit),
+             **({'receipt': _receipt_evidence(unit.receipt)} if receipts else {})}
             for unit in item.units]} for item in operations]}
 
 
@@ -576,7 +592,8 @@ class _Run:
                                              mode=invocation.mode, context=context)
         except ValueError as error:
             raise _Stop(NOT_CONCLUDED, 'RECONCILE', str(error), error) from error
-        self.sections['reconciliation'] = _reconciliation(invocation.mode, invocation.operation, operations)
+        self.sections['reconciliation'] = _reconciliation(invocation.mode, invocation.operation, operations,
+                                                          receipts=getattr(self.args, 'receipts', False))
         return reconciliation_code(invocation.mode, operations)
 
     def document(self, minimal=False):
@@ -586,8 +603,9 @@ class _Run:
             sections['error'] = self.sections['error']
         elif self.verifier_log is not None:
             sections = {**sections, 'verifier': self.verifier_log.report()}
+        version = RECEIPTS_SCHEMA_VERSION if getattr(args, 'receipts', False) else REPORT_SCHEMA_VERSION
         return {
-            'record': REPORT_RECORD, 'schema_version': REPORT_SCHEMA_VERSION, 'command': args.command,
+            'record': REPORT_RECORD, 'schema_version': version, 'command': args.command,
             'environment': args.env, 'op_id': str(args.op_id), 'window': args.window,
             'exit_code': self.code, 'outcome': OUTCOMES[self.code],
             'provenance': {
