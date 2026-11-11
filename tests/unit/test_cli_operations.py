@@ -767,8 +767,9 @@ class ReceiptsTests(unittest.TestCase):
                 self.assertEqual(len(calls), len(plain_calls))
 
     def test_the_version_follows_the_argument_whatever_the_outcome(self):
-        # A refusal (exit 2), a refused repair (the gates), a defect (70) and the minimal document of a
-        # report that cannot be serialized: schema 3 with --receipts, schema 2 without, and the same otherwise.
+        # A refusal (exit 2), a refused repair (the gates), a ValueError of the use case (3), a defect (70)
+        # and the minimal document of a report that cannot be serialized: schema 3 with --receipts, schema 2
+        # without, and the same otherwise.
         unknown_key = (FIXTURES.parent / 'config' / 'dev.toml').read_text().replace(
             'account = "712107929769"', 'owner = "someone"\naccount = "712107929769"')
 
@@ -781,15 +782,20 @@ class ReceiptsTests(unittest.TestCase):
                 ('gates of the repair', ('--mode', 'repair', '--window', WINDOW),
                  lambda: stand_in(event_lost().ports, checks=FAILED_CHECKS), 1, 'GATES'),
                 ('defect', (), defect, 70, 'DEFECT'))
+        def both(extra, compose, expected, kind):
+            plain_code, plain_out, _ = run(reconcile_args(*extra), compose())
+            code, stdout, _ = run(reconcile_args(*extra, '--receipts'), compose())
+            found = document(stdout)
+            self.assertEqual((plain_code, code, found['error']['kind']), (expected, expected, kind))
+            self.assertEqual((document(plain_out)['schema_version'], found['schema_version']), (2, 3))
+            self.assertIsNone(found['reconciliation'])
+            self.assertEqual(as_schema_2(stdout), plain_out)
         for name, extra, compose, expected, kind in rows:
             with self.subTest(row=name):
-                plain_code, plain_out, _ = run(reconcile_args(*extra), compose())
-                code, stdout, _ = run(reconcile_args(*extra, '--receipts'), compose())
-                found = document(stdout)
-                self.assertEqual((plain_code, code, found['error']['kind']), (expected, expected, kind))
-                self.assertEqual((document(plain_out)['schema_version'], found['schema_version']), (2, 3))
-                self.assertIsNone(found['reconciliation'])
-                self.assertEqual(as_schema_2(stdout), plain_out)
+                both(extra, compose, expected, kind)
+        with self.subTest(row='ValueError of the use case'), \
+                mock.patch.object(cli, 'reconcile_operation', side_effect=ValueError('broken read contract')):
+            both((), lambda: stand_in(published().ports), 3, 'RECONCILE')
         for extra, version in (((), 2), (('--receipts',), 3)):
             with self.subTest(row='minimal document', receipts=bool(extra)), \
                     mock.patch.object(cli, '_reconciliation', return_value={'operations': float('nan')}):
@@ -807,7 +813,8 @@ class ReceiptsTests(unittest.TestCase):
                          (3, None, [('V1_HOLD', None)]))
 
     def test_a_repair_with_the_argument_writes_what_it_wrote_without_it(self):
-        # The receipt is read before any write of the invocation, and a repair never writes a receipt.
+        # One operation here: every receipt read comes before the first write, and a repair never writes a
+        # receipt, so no write of the invocation can change what the report says was read.
         repair = ('--mode', 'repair', '--window', WINDOW)
         plain_world, plain_code, plain_out, plain_err, plain_calls = reconciled(event_lost, None, *repair)
         world, code, stdout, stderr, calls = reconciled(event_lost, None, *repair, '--receipts')
