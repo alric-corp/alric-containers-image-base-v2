@@ -7,6 +7,7 @@ está declarado no próprio ADR.
 | --- | --- | --- |
 | [0001](0001-v2-adota-adr-0010-e-adr-0011-da-v1.md) | A V2 adota o ADR-0010 e o ADR-0011 da V1 como requisitos | Aceito |
 | [0002](0002-arquitetura-v2.md) | arquitetura modular por capacidades da Factory V2 | Aceito |
+| [0003](0003-catalogo-de-nove-unidades-de-dois-membros.md) | catálogo de nove unidades de dois membros | Aceito |
 
 ## ADRs de outras linhas
 
