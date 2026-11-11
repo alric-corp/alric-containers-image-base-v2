@@ -320,6 +320,15 @@ class RecordOfAnyUnitTests(unittest.TestCase):
                 self.assertEqual(sorted(record), ['build_tag_stamp', 'members', 'producer', 'provenance',
                                                   'release_id', 'source_sha'])
 
+    def test_the_record_has_one_member_per_confirmed_line_whatever_their_number(self):
+        # Sizes the catalog may not have: the step counts no member, it follows the confirmed lines.
+        for names in (('solo',), ('trio', 'trio-dev', 'trio-debug')):
+            confirmed = [(name, 'sha256:' + format(index + 1, '064x')) for index, name in enumerate(names)]
+            with self.subTest(members=len(names)):
+                record = json.loads(self._record(confirmed))
+                self.assertEqual(record['members'], [{'artifact': name, 'digest': digest}
+                                                     for name, digest in confirmed])
+
     def test_the_step_writes_no_member_and_reads_the_confirmed_lines(self):
         script = step('Build the release record')['run']
         self.assertIn('"$base/run/record.json" "$base/unit/confirmed" <<\'PY\'', script)
