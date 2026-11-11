@@ -576,5 +576,202 @@ class CiHostedStepsTests(unittest.TestCase):
                 self.assertNotIn('uses:', dict(self.steps)[self._step_name(package)])
 
 
+# #94 (KI-21 J2 debt): in the publish job of build-scan-publish-dev.yml, the SDK install reads
+# pipeline/requirements/aws-sdk.txt before the build-scan artifact is extracted into pipeline/, and the
+# download still comes before the OIDC step. The mechanism is the order of the steps, read from the text.
+PUBLISH_WORKFLOW = 'build-scan-publish-dev.yml'
+PUBLISH_JOB = 'publish'
+DOWNLOAD_STEP = 'Download the OCI layouts from the build job'
+PUBLISH_ORDER = ('Set up Python', 'Install the pinned AWS SDK', DOWNLOAD_STEP,
+                 'Configure AWS credentials by OIDC (external operator role)',
+                 'Publish each image by digest and read it back (signed ECR API)')
+DOWNLOAD_WITH = {'name': 'oci-layouts-${{ github.run_attempt }}', 'path': 'pipeline'}
+# The step keys that let steps run concurrently (GitHub docs, workflow syntax, jobs.<job_id>.steps[*].background
+# and .parallel, with .wait, .wait-all and .cancel): with any of them the order no longer means "finished before".
+CONCURRENT_STEP_KEYS = ('background', 'parallel', 'wait', 'wait-all', 'cancel')
+
+
+def _is_download(step):
+    uses = step.get('uses')
+    return isinstance(uses, str) and uses.split('@', 1)[0].endswith('/download-artifact')
+
+
+def _installs_or_reads_requirements(script):
+    """A run: block that installs (any installer) or names a requirements/ path, comments aside."""
+    if 'requirements/' in '\n'.join(_code_lines(script)):
+        return True
+    for line in _logical_lines(script):
+        if not re.search(r'\bpip(3(\.[0-9]+)?)?\b|\b(uv|pipx|easy_install|poetry|pdm|conda)\b', line):
+            continue
+        try:
+            commands = list(_commands(line))
+        except ValueError:
+            return True  # an installing line that cannot be read: fail closed
+        for command in commands:
+            names = [token.rsplit('/', 1)[-1] for token in command]
+            if _OTHER_INSTALLERS & set(names):
+                return True
+            at = next((i for i, name in enumerate(names) if _PIP.fullmatch(name)), None)
+            if at is not None and next((t for t in command[at + 1:] if not t.startswith('-')), None) in _INSTALLERS:
+                return True
+    return False
+
+
+def publish_order_violations(text):
+    """#94 on the publish job only: the five steps once each and in order, exactly one download-artifact
+    step (the named one, with the base inputs), no install or requirements read after it, and no step
+    that runs concurrently with the others."""
+    try:
+        job = load(text)['jobs'].get(PUBLISH_JOB)
+    except ValueError as error:
+        return [f'unreadable by the subset reader: {error}']
+    if not isinstance(job, dict) or not isinstance(job.get('steps'), list):
+        return [f'{PUBLISH_JOB}: no job with steps']
+    steps = job['steps']
+    names = [step.get('name') for step in steps]
+    problems, at = [], {}
+    for step in steps:
+        for key in CONCURRENT_STEP_KEYS:
+            if key in step:
+                problems.append(f'{PUBLISH_JOB}: a step uses {key}: the order would not mean finished before')
+    for name in PUBLISH_ORDER:
+        found = [index for index, value in enumerate(names) if value == name]
+        if len(found) == 1:
+            at[name] = found[0]
+        else:
+            problems.append(f'{PUBLISH_JOB}: expected one step named {name!r}, found {len(found)}')
+    present = [name for name in PUBLISH_ORDER if name in at]
+    for first, second in zip(present, present[1:]):
+        if at[first] > at[second]:
+            problems.append(f'{PUBLISH_JOB}: {first!r} comes after {second!r}')
+    downloads = [index for index, step in enumerate(steps) if _is_download(step)]
+    if len(downloads) != 1:
+        problems.append(f'{PUBLISH_JOB}: expected exactly one download-artifact step, found {len(downloads)}')
+    elif names[downloads[0]] != DOWNLOAD_STEP:
+        problems.append(f'{PUBLISH_JOB}: the download-artifact step is {names[downloads[0]]!r}')
+    if DOWNLOAD_STEP in at and steps[at[DOWNLOAD_STEP]].get('with') != DOWNLOAD_WITH:
+        problems.append(f'{PUBLISH_JOB}: {DOWNLOAD_STEP!r} takes {steps[at[DOWNLOAD_STEP]].get("with")!r}')
+    for step in steps[min(downloads):] if downloads else []:
+        if isinstance(step.get('run'), str) and _installs_or_reads_requirements(step['run']):
+            problems.append(f'{PUBLISH_JOB}: {step.get("name")!r} installs or reads requirements/ after the download')
+    return problems
+
+
+_STEP = {
+    'checkout': '      - name: Check out the authorized commit\n        uses: actions/checkout@x\n',
+    'python': '      - name: Set up Python\n        uses: actions/setup-python@x\n',
+    'install': ('      - name: Install the pinned AWS SDK\n        run: |\n'
+                '          python3 -m pip install --require-hashes --only-binary :all: --no-deps \\\n'
+                '            -r "$GITHUB_WORKSPACE/pipeline/requirements/aws-sdk.txt"\n'
+                '          python3 -m pip check\n'),
+    'download': ('      - name: Download the OCI layouts from the build job\n'
+                 '        uses: actions/download-artifact@x\n        with:\n'
+                 '          name: oci-layouts-${{ github.run_attempt }}\n          path: pipeline\n'),
+    'oidc': ('      - name: Configure AWS credentials by OIDC (external operator role)\n'
+             '        uses: aws-actions/configure-aws-credentials@x\n'),
+    'confirm': ('      - name: Confirm the assumed identity and the registry account\n        run: |\n'
+                '          aws sts get-caller-identity\n'),
+    'publish': ('      - name: Publish each image by digest and read it back (signed ECR API)\n'
+                '        working-directory: pipeline\n        run: |\n'
+                '          python3 -B scripts/publish_ecr.py "$REGISTRY_ID" us-east-1 x go1-26.oci "$D" r.json\n'),
+}
+_GOOD = ('checkout', 'python', 'install', 'download', 'oidc', 'confirm', 'publish')
+
+
+def _synthetic(publish=_GOOD, build_scan=('checkout',)):
+    """A two-job workflow; a key of _STEP is that step, any other string is a step written out."""
+    steps = lambda keys: ''.join(_STEP.get(key, key) for key in keys)  # noqa: E731
+    text = 'jobs:\n  build-scan:\n    runs-on: ubuntu-24.04\n    steps:\n' + steps(build_scan)
+    if publish is not None:
+        text += '  publish:\n    needs: build-scan\n    runs-on: ubuntu-24.04\n    steps:\n' + steps(publish)
+    return text
+
+
+class PublishDownloadOrderTests(unittest.TestCase):
+    """#94: the artifact is extracted into pipeline/ only after the install has read its requirements file."""
+
+    def test_the_publish_job_installs_before_it_downloads(self):
+        self.assertEqual(publish_order_violations(dict(_all_workflows())[PUBLISH_WORKFLOW]), [])
+
+    def test_the_synthetic_good_order_is_accepted(self):
+        self.assertEqual(publish_order_violations(_synthetic()), [])
+        after = '      - name: Read back\n        run: |\n          python3 -m pip check\n          pip list\n'
+        self.assertEqual(publish_order_violations(_synthetic(_GOOD + (after,))), [])
+
+    def test_each_violation_is_refused(self):
+        download = _STEP['download']
+        without = tuple(key for key in _GOOD if key != 'download')
+        second = download.replace('Download the OCI layouts from the build job', 'Download more')
+        forked = download.replace('actions/download-artifact@', 'someone/download-artifact@')
+        reinstall = _STEP['install'].replace('Install the pinned AWS SDK', 'Install again')
+        cases = {
+            'the download before Set up Python (the base order)':
+                (('checkout', 'download', 'python', 'install', 'oidc', 'confirm', 'publish'), 'comes after'),
+            'the download between Set up Python and the install':
+                (('checkout', 'python', 'download', 'install', 'oidc', 'confirm', 'publish'), 'comes after'),
+            'the download after the OIDC step':
+                (('checkout', 'python', 'install', 'oidc', 'download', 'confirm', 'publish'), 'comes after'),
+            'the download after the publish step': (without + ('download',), 'comes after'),
+            'Set up Python after the install':
+                (('checkout', 'install', 'python', 'download', 'oidc', 'confirm', 'publish'), 'comes after'),
+            'no download': (without, 'found 0'),
+            'the download step twice': (_GOOD[:4] + ('download',) + _GOOD[4:], 'found 2'),
+            'a second download under another name': (_GOOD[:4] + (second,) + _GOOD[4:], 'found 2'),
+            'a second download from another action': (_GOOD + (forked.replace(
+                'Download the OCI layouts from the build job', 'Fetch'),), 'found 2'),
+            'the named step is not a download': (tuple(
+                key if key != 'download' else '      - name: Download the OCI layouts from the build job\n'
+                '        run: |\n          gh run download "$GITHUB_RUN_ID" -D pipeline\n'
+                for key in _GOOD), 'found 0'),
+            'the only download is under another name': (tuple(
+                second if key == 'download' else key for key in _GOOD), 'the download-artifact step is'),
+            'path is not pipeline': (tuple(download.replace('path: pipeline', 'path: pipeline/scripts')
+                                           if key == 'download' else key for key in _GOOD), 'takes'),
+            'path is the workspace': (tuple(download.replace('path: pipeline', 'path: .')
+                                            if key == 'download' else key for key in _GOOD), 'takes'),
+            'another artifact': (tuple(download.replace('oci-layouts-', 'other-') if key == 'download' else key
+                                       for key in _GOOD), 'takes'),
+            'another run': (tuple(download + '          run-id: 1\n          github-token: x\n'
+                                  if key == 'download' else key for key in _GOOD), 'takes'),
+            'a missing step': (tuple(key for key in _GOOD if key != 'python'), "named 'Set up Python', found 0"),
+            'a step twice': (_GOOD[:3] + ('install',) + _GOOD[3:], 'found 2'),
+            'a reinstall after the download': (_GOOD + (reinstall,), 'after the download'),
+            'a requirements read in pipeline/ after the download':
+                (_GOOD + ('      - name: Look\n        working-directory: pipeline\n        run: |\n'
+                          '          cat requirements/aws-sdk.txt\n',), 'after the download'),
+            'another installer after the download':
+                (_GOOD + ('      - name: Other\n        run: |\n          uv pip install boto3\n',),
+                 'after the download'),
+            'no publish job': (None, 'no job with steps'),
+            'the install in the background': (tuple(_STEP['install'].replace(
+                'AWS SDK\n', 'AWS SDK\n        background: true\n', 1) if key == 'install' else key for key in _GOOD),
+                'uses background'),
+            'the download in the background': (tuple(download.replace(
+                'build job\n', 'build job\n        background: true\n', 1) if key == 'download' else key
+                for key in _GOOD), 'uses background'),
+            'the install and the download in a parallel group': (_GOOD[:2] + ('      - parallel:\n' + ''.join(
+                '    ' + line if line else line for line in (_STEP['install'] + download).splitlines(True)),)
+                + _GOOD[4:], 'uses parallel'),
+            'a wait step': (_GOOD[:4] + ('      - name: Wait\n        wait: install\n',) + _GOOD[4:], 'uses wait'),
+            'a cancel step': (_GOOD[:4] + ('      - name: Stop\n        cancel: install\n',) + _GOOD[4:],
+                              'uses cancel'),
+            'a wait-all step (no value: unreadable, fail closed)':
+                (_GOOD[:4] + ('      - wait-all:\n',) + _GOOD[4:], 'unreadable by the subset reader'),
+        }
+        for case, (publish, expected) in cases.items():
+            with self.subTest(case=case):
+                problems = publish_order_violations(_synthetic(publish))
+                self.assertTrue(any(expected in problem for problem in problems), problems)
+
+    def test_the_reading_is_limited_to_the_publish_job(self):
+        without = tuple(key for key in _GOOD if key != 'download')
+        # A homonymous download in build-scan does not satisfy the publish job...
+        problems = publish_order_violations(_synthetic(without, build_scan=('checkout', 'download')))
+        self.assertTrue(any('found 0' in problem for problem in problems), problems)
+        # ...and the order of the build-scan job is not read.
+        disorder = ('download', 'install', 'python', 'download')
+        self.assertEqual(publish_order_violations(_synthetic(build_scan=disorder)), [])
+
+
 if __name__ == '__main__':
     unittest.main()

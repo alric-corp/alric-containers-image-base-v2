@@ -238,13 +238,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download the OCI layouts from the build job
-        timeout-minutes: 5
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: oci-layouts-${{ github.run_attempt }}
-          path: pipeline
-
       - name: Set up Python
         timeout-minutes: 10
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -264,6 +257,18 @@ jobs:
             --require-hashes --only-binary :all: --no-deps \
             -r "$GITHUB_WORKSPACE/pipeline/requirements/aws-sdk.txt"
           python3 -m pip check
+
+      # KI-21 J2 debt (#94): the layouts are extracted into pipeline/ only after the install has
+      # read pipeline/requirements/aws-sdk.txt from the checkout, so the artifact cannot replace
+      # that file; and still before the OIDC step, so no session exists yet. Not covered:
+      # scripts/publish_ecr.py and the rest of pipeline/ are read after the download; what the
+      # artifact can write is bounded by the two .oci/ folders of the build-scan upload.
+      - name: Download the OCI layouts from the build job
+        timeout-minutes: 5
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: oci-layouts-${{ github.run_attempt }}
+          path: pipeline
 
       - name: Configure AWS credentials by OIDC (external operator role)
         timeout-minutes: 5
