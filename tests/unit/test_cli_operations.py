@@ -18,6 +18,7 @@ from distroless_factory import cli
 from distroless_factory.adapters.destination import check_records_bucket
 from distroless_factory.adapters.receipt_codec import encode_receipt
 from distroless_factory.adapters.s3_receipts import ResponseLost
+from distroless_factory.adapters.s3_receipts import S3TerminalReceipts
 from distroless_factory.cli import main, reconciliation_code
 from distroless_factory.composition import ConfigurationError
 from distroless_factory.lifecycle.identity import OperationId
@@ -29,6 +30,8 @@ from distroless_factory.lifecycle.usecases import (
     Attempt, EndCause, ExecutionReport, OperationReconciliation, ReconcileClass, ReconcileMode,
     UnitOutcome, UnitReconciliation, UnitReport, execute_promotion, plan_promotion, reconcile_operation,
 )
+from tests.reference_s3.model import FakeBucket
+from tests.unit.adapters.model_transport import ModelTransport
 from tests.unit.adapters.test_destination import Scripted
 from tests.unit.composition_fakes import (
     COSIGN_ABSENT, DEV_CONFIGURATION, FAILED_CHECKS, FIXTURES, NOT_CONCLUDED_CHECKS, PASSED_CHECKS, REGISTRY_PASSED,
@@ -842,6 +845,76 @@ class ReceiptsTests(unittest.TestCase):
         self.assertNotEqual(first['record']['record_sha256'], after['record']['record_sha256'])
         self.assertEqual(after['record']['record_sha256'],
                          hashlib.sha256(encode_receipt(world.receipts[DEV, GO, OP])).hexdigest())
+
+
+def receipt_key(unit, op_id=OP):
+    """The key of a DEV receipt in the records bucket (the layout of CL-07)."""
+    return f'v2/DEV/receipts/{unit}/{op_id}.json'
+
+
+def over_the_bucket(world, stored=None):
+    """Move the receipts and events of ``world`` into the reference bucket (KI-04) and read them with the
+    real S3 adapter instead of the double. ``stored`` gives the bytes kept under the key of the go1-26
+    receipt, from its canonical bytes; without it, the canonical bytes themselves."""
+    bucket = FakeBucket()
+    port = S3TerminalReceipts(ModelTransport(bucket))
+    for (_, unit, op_id), receipt in world.receipts.items():
+        body = encode_receipt(receipt)
+        bucket.put_object(receipt_key(unit, op_id), stored(body) if stored is not None and unit == GO else body)
+    for event in world.events.values():
+        port.record(event)
+    world.ports = replace(world.ports, receipts=port)
+    return bucket
+
+
+class ReceiptBytesTests(unittest.TestCase):
+    """CL-09 §9.4: record_sha256 is the SHA-256 of the bytes read, because the S3 adapter only returns a
+    receipt whose stored bytes are its canonical form and whose key is the one of the document. The doubles
+    of the other tests do not apply that rule; here the real adapter reads the reference bucket. No AWS."""
+
+    def inspect(self, stored=None):
+        world = failed()
+        bucket = over_the_bucket(world, stored)
+        code, stdout, _ = run(reconcile_args('--receipts'), stand_in(world.ports))
+        return code, unit_block(document(stdout), GO), bucket.get_object(receipt_key(GO)).body
+
+    def test_the_digest_is_the_sha256_of_the_bytes_the_adapter_read(self):
+        code, item, body = self.inspect()
+        self.assertEqual((code, item['classification'], item['receipt']['state']), (1, 'FAILED', 'READ'))
+        self.assertEqual(item['receipt']['record']['record_sha256'], hashlib.sha256(body).hexdigest())
+        # The double gives the same report for the same destination.
+        plain = failed()
+        self.assertEqual(item, unit_block(document(run(reconcile_args('--receipts'), stand_in(plain.ports))[1]), GO))
+
+    def test_another_canonical_record_under_the_key_has_the_digest_of_its_own_bytes(self):
+        # Content that is canonical and names the key is a receipt for the adapter: only the digest tells
+        # one record from another, which is what the digest is for.
+        other = encode_receipt(replace(failed().receipts[DEV, GO, OP], detail='Another failure text.'))
+        code, item, body = self.inspect(lambda canonical: other)
+        self.assertEqual((body, item['receipt']['state']), (other, 'READ'))
+        self.assertEqual(item['receipt']['record']['record_sha256'], hashlib.sha256(other).hexdigest())
+        untouched = self.inspect()[1]['receipt']['record']['record_sha256']
+        self.assertNotEqual(item['receipt']['record']['record_sha256'], untouched)
+
+    def test_bytes_the_adapter_refuses_give_no_record_and_no_digest(self):
+        other_unit = encode_receipt(failed().receipts[DEV, PY, OP])
+        cases = {
+            'a line break after the canonical bytes': lambda canonical: canonical + b'\n',
+            'the same document with other spacing': lambda canonical: json.dumps(
+                json.loads(canonical), indent=1).encode(),
+            'the same document with another key order': lambda canonical: json.dumps(
+                dict(reversed(list(json.loads(canonical).items()))), separators=(',', ':')).encode(),
+            'the canonical receipt of another unit': lambda canonical: other_unit,
+            'bytes that are not JSON': lambda canonical: canonical[:-1],
+        }
+        for name, stored in cases.items():
+            with self.subTest(case=name):
+                code, item, body = self.inspect(stored)
+                self.assertNotEqual(body, self.inspect()[2])
+                self.assertEqual((code, item['classification'], item['receipt']['state'], item['receipt']['record']),
+                                 (3, 'CONFLICT', 'UNREADABLE', None))
+                self.assertIn('The receipt read raised RecordIntegrityError', item['receipt']['detail'])
+                self.assertNotIn('record_sha256', json.dumps(item))
 
 
 if __name__ == '__main__':

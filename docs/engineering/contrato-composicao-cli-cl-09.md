@@ -723,7 +723,7 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
 | `error` | objeto ou `null` | `{"kind", "type", "detail"}`: `kind` do §8.5 (mais `PLAN`, `GATES` e `RECONCILE`), `type` o nome da classe da exceção ou `null`, `detail` a mensagem |
 | `verifier` | objeto ou `null` | §9.8: as chamadas de `verify` da invocação, com as versões das ferramentas e a identificação da base de vulnerabilidades; `null` quando nenhuma chamada era possível |
 
-**Versão do esquema.** O relatório de `schema_version` 2 é o de `schema_version` 1 mais a chave `verifier`; nenhuma outra chave, tipo ou regra muda, inclusive o bloco `executor` (§9.3). A fatia 1 da CO-07 emite `schema_version` 1, sem `verifier`, pela redação anterior deste contrato; a partir da fatia 2, a CLI emite só `schema_version` 2. A compatibilidade com os consumidores está no §9.10.
+**Versão do esquema.** O relatório de `schema_version` 2 é o de `schema_version` 1 mais a chave `verifier`; nenhuma outra chave, tipo ou regra muda, inclusive o bloco `executor` (§9.3). A fatia 1 da CO-07 emite `schema_version` 1, sem `verifier`, pela redação anterior deste contrato; a partir da fatia 2, a CLI emite só `schema_version` 2, salvo o pedido explícito da versão 3, descrito abaixo. A compatibilidade com os consumidores está no §9.10.
 
 **Versão 3 (emenda de 2026-11-11, decisão do owner no #135).** O relatório de `schema_version` 3 é o de 2 mais a chave `receipt` em cada unidade do bloco `reconciliation` (§9.5). Nenhuma outra chave, tipo ou regra muda, inclusive as chaves do topo e `provenance.arguments` (§9.3), que não ganha chave: o pedido fica registrado pela própria versão.
 
@@ -791,7 +791,7 @@ Todas as chaves existem sempre, com `null` quando não se aplicam.
 | `DIVERGENT` | um registro foi lido, mas a reconciliação não o vinculou a esta operação e a esta release: ele nomeia outra unidade, operação, ambiente ou release, ou outros digests de membro; o histórico não bate com o recibo lido (lista outro registro, mais de um, ou um que a leitura não encontrou); os holds e os recibos da operação nomeiam releases diferentes; o registro da release falta ou é outro; a unidade está fora da release; ou a operação é de recovery, fora do primeiro incremento |
 | `CONTRADICTORY` | a evidência derivada, lida validamente, contradiz o recibo ou a ausência dele: um evento que não descreve o recibo (outro desfecho ou outra release), um evento do desfecho do recibo que não é o que ele deriva, ou um evento terminal sem recibo |
 
-O estado do recibo e a classe são independentes: a classe é a de sempre, e o estado diz só o que se pode afirmar sobre o recibo. Um consumidor que precise do recibo exige `READ`, qualquer que seja a classe. O texto de `detail` não é contrato, como o do `detail` da unidade (§8.4): o consumidor lê `state`.
+O estado do recibo e a classe são independentes: a classe é a de sempre, e o estado diz só o que se pode afirmar sobre o recibo. Um consumidor que precise do recibo exige `READ`, qualquer que seja a classe. O texto de `detail` não é contrato, como o do `detail` da unidade (§8.4): o consumidor lê `state`. Ele nomeia a classe de um erro de porta e nunca repete a mensagem dele, que fica onde a reconciliação já a põe, no `detail` da unidade: a evidência do recibo não leva ao relatório texto vindo do serviço.
 
 ### 9.6 Determinismo
 

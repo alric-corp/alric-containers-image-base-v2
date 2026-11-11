@@ -354,6 +354,19 @@ class StateTests(unittest.TestCase):
                     self.assertIsNone(found.receipt)
                     self.assertNotEqual(found.detail.strip(), '')
 
+    def test_a_reason_names_the_class_of_a_port_error_and_never_its_message(self):
+        # The message of a port error may carry text of the service. It stays in the detail of the unit,
+        # where the reconciliation already put it; the receipt evidence adds none of it to a report.
+        messages = [str(error) for error in ERRORS] + ['read-back did not conclude']
+        seen = 0
+        for name, (arrange, operation, unit, _, state, _) in CASES.items():
+            with self.subTest(case=name):
+                found = reconciled(arrange(), operation, unit).receipt
+                for message in messages:
+                    self.assertNotIn(message, found.detail)
+                seen += any(type(error).__name__ in found.detail for error in ERRORS)
+        self.assertGreaterEqual(seen, 12)
+
     def test_the_five_states_are_all_in_the_table_and_no_other_exists(self):
         self.assertEqual({state for *_, state, _ in CASES.values()}, set(ReceiptState))
         self.assertEqual([state.value for state in ReceiptState],
@@ -382,6 +395,24 @@ class StateTests(unittest.TestCase):
         group, = reconcile_operation(published().ports, DEV, op_id=OP)
         self.assertGreater(len(group.units), 2)
         self.assertEqual({item.receipt.state for item in group.units}, {ABSENT})
+
+    def test_two_operations_of_one_reconciliation_each_have_their_own_evidence(self):
+        # go1-26 failed under one operation, which promoted python3-14; another operation then holds
+        # python3-14 and has no receipt. Each (operation, unit) answers for its own key.
+        world = failed()
+        for name in PY.unit.members:
+            held(world, name, OTHER_OP, release(100).ref)
+        before = len(world.calls)
+        first, second = reconcile_operation(world.ports, DEV)
+        found = {(group.op_id, item.unit): (item.classification, item.receipt.state, item.receipt.receipt)
+                 for group in (first, second) for item in group.units}
+        self.assertEqual(found, {
+            (OP, GO): (ReconcileClass.FAILED, READ, stored(world, GO)),
+            (OP, PY): (ReconcileClass.CONFLICT, READ, stored(world, PY)),
+            (OTHER_OP, GO): (ReconcileClass.NOT_STARTED, ABSENT, None),
+            (OTHER_OP, PY): (ReconcileClass.INCOMPLETE, ABSENT, None)})
+        reads = [call[1:] for call in world.calls[before:] if call[0] == 'TerminalReceipts.read']
+        self.assertEqual((len(reads), len(set(reads)), {call[2] for call in reads}), (18, 18, {OP, OTHER_OP}))
 
     def test_the_group_without_an_operation_has_no_receipt_to_speak_of(self):
         # A hold written by V1 names no operation: there is no receipt key to read.

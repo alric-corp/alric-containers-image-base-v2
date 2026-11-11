@@ -870,11 +870,17 @@ def _witnessed(result, state, detail='', receipt=None):
     return replace(result, receipt=ReceiptEvidence(state, detail, receipt))
 
 
+def _kind(error):
+    """The class of a port error, for a receipt reason. The message of the port stays where the
+    reconciliation already reports it, the detail of the unit: the receipt evidence repeats none of it."""
+    return type(error).__name__
+
+
 def _unread(receipt, error):
     """Why the receipt evidence is UNREADABLE when a unit stops on its first reads."""
     if error is receipt:
-        return f'The receipt read raised {_describe(error)}.'
-    return f'A state read raised {_describe(error)}; the receipt was not validated.'
+        return f'The receipt read raised {_kind(error)}.'
+    return f'A state read raised {_kind(error)}; the receipt was not validated.'
 
 
 def reconcile_operation(ports: LifecyclePorts, environment: Environment, *, op_id: OperationId | None = None,
@@ -993,29 +999,28 @@ class _Reconciliation:
                                                             'release.'), receipts)
         outside = [unit for unit in touched if unit not in release.units]
         units = [self.unit(release, unit, receipts[unit]) for unit in release.units]
-        units += [UnitReconciliation(unit, ReconcileClass.CONFLICT, 'Bound to the operation outside its release.')
-                  for unit in outside]
-        return self.witness(OperationReconciliation(self.op_id, ref, tuple(units)), receipts)
+        # Each unit of the release says its own receipt evidence; only the units outside it are witnessed here.
+        beyond = self.witness(self.conflict(ref, outside, 'Bound to the operation outside its release.'), receipts)
+        return OperationReconciliation(self.op_id, ref, tuple(units) + beyond.units)
 
     def conflict(self, ref, units, detail):
         return OperationReconciliation(self.op_id, ref, tuple(
             UnitReconciliation(unit, ReconcileClass.CONFLICT, detail) for unit in units))
 
     def witness(self, result, receipts, error=None):
-        """The receipt evidence of the units that a stop of the whole operation left without one. With
-        ``error``, the read of the release record did not conclude: nothing was validated, so nothing is
-        READ or ABSENT. Otherwise the operation stopped on facts read validly: a read that found no
-        record stays ABSENT, and a record that was read is DIVERGENT, with the reason of the stop,
-        because it was never bound to an operation and a release."""
+        """The receipt evidence of units that never reach ``unit``: those a stop of the whole operation
+        answers, and those bound to the operation outside its release. With ``error``, the read of the
+        release record did not conclude: nothing was validated, so nothing is READ or ABSENT. Otherwise
+        the stop rests on facts read validly: a read that found no record stays ABSENT, and a record that
+        was read is DIVERGENT, with the reason of the stop, because it was never bound to an operation
+        and a release."""
         def seen(item):
             found = receipts[item.unit]
-            if item.receipt is not None:
-                return item
             if isinstance(found, PortError):
-                return _witnessed(item, ReceiptState.UNREADABLE, f'The receipt read raised {_describe(found)}.')
+                return _witnessed(item, ReceiptState.UNREADABLE, f'The receipt read raised {_kind(found)}.')
             if error is not None:
                 return _witnessed(item, ReceiptState.UNREADABLE, (
-                    f'The release record read raised {_describe(error)}; the receipt was not validated.'))
+                    f'The release record read raised {_kind(error)}; the receipt was not validated.'))
             if found is None:
                 return _witnessed(item, ReceiptState.ABSENT, _ABSENT_STOPPED)
             return _witnessed(item, ReceiptState.DIVERGENT, item.detail)
@@ -1081,7 +1086,7 @@ class _Reconciliation:
                        if item.op_id == self.op_id]
         except PortError as error:
             return _witnessed(self.unreadable(unit, receipt, error, 'the receipt history'), ReceiptState.UNREADABLE,
-                              f'The receipt history read raised {_describe(error)}.')
+                              f'The receipt history read raised {_kind(error)}.')
         if len(history) > 1 or history != ([] if receipt is None else [receipt]):
             return _witnessed(self.untrusted(unit, any(map(_repairable, (receipt, *history))),
                                              'Receipt history contradicts the receipt.'), ReceiptState.DIVERGENT, (
@@ -1121,7 +1126,7 @@ class _Reconciliation:
             events = self.ports.receipts.evidence(self.environment, unit, self.op_id)
         except PortError as error:
             return None, '', _witnessed(self.unreadable(unit, receipt, error, 'the evidence read'),
-                                        ReceiptState.UNREADABLE, f'The evidence read raised {_describe(error)}.'), ()
+                                        ReceiptState.UNREADABLE, f'The evidence read raised {_kind(error)}.'), ()
         verdict, note = _evidence_verdict(self.environment, unit, self.op_id, receipt, events)
         if verdict is None:
             return verdict, note, _witnessed(self.untrusted(unit, _repairable(receipt), (
