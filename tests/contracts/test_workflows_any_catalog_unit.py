@@ -11,11 +11,16 @@ pipeline/scripts/catalog_unit.py. These checks derive every name from ``canonica
 - the CLI is installed and the unit resolved before the first step that builds, requests a token
   or reaches AWS;
 - the steps that resolve the unit, run here with bash against the real CLI, give the members of
-  every unit of the catalog and stop on a dispatch that is not exactly one unit.
+  every unit of the catalog and stop on a dispatch that is not exactly one unit;
+- the same steps, over a stand-in CLI held to the real one, take a unit of one member and a unit
+  of three: the catalog decides the number of members, and no step assumes it.
 
 No workflow runs here: setup-python, the install of the CLI on the runner, the effective
 permissions and AWS stay unproven. No network, no AWS. Standard library only.
 """
+from contextlib import redirect_stderr, redirect_stdout
+import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -27,6 +32,7 @@ import tempfile
 import unittest
 
 from distroless_factory.catalog.units import canonical_units, catalog_artifacts
+from distroless_factory.cli import main as cli_main
 from tests.contracts.test_promote_dev_workflow import load
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -53,6 +59,51 @@ UNITS = [(unit.unit_id, unit.members) for unit in canonical_units()]
 OUTSIDE = 'ruby3-4'                                        # a well-formed name the catalog does not have
 PAIR = next(unit for unit in UNITS if len(unit[1]) > 1)
 OTHER = next(unit for unit in UNITS if unit != PAIR)
+# A catalog no release has, with units of one, two and three members. The real catalog decides how
+# many members its units have; these show that no step of the workflows assumes that number.
+SYNTHETIC = [(OUTSIDE, (OUTSIDE,)), ('rust1-90', ('rust1-90', 'rust1-90-dev')),
+             ('zig0-15', ('zig0-15', 'zig0-15-dev', 'zig0-15-debug'))]
+
+
+def stand_in_answer(catalog, arguments):
+    """What a CLI whose catalog is ``catalog`` answers to ``units list`` and ``units validate``.
+
+    Returns (exit code, document). It is a model of the two answers pipeline/scripts/catalog_unit.py
+    reads, with the rules of validate_selection: an empty selection, a name given twice, a name the
+    catalog does not have and a unit selected in part are refused, and an accepted selection comes
+    back as whole units in catalog order. ``AnyNumberOfMembersTests`` holds it to the real CLI on
+    the real catalog. It gives ``unit_id`` and ``members`` of a unit and no other field, and has
+    no INVALID_NAME (an empty name), which catalog_unit.py never sends.
+    """
+    catalog = [(unit, tuple(members)) for unit, members in catalog]
+    arguments = list(arguments)
+    if len(arguments) < 4 or arguments[0] != 'units' or arguments[-2:] != ['--format', 'json']:
+        return 64, {}
+    command, names = arguments[1], arguments[2:-2]
+
+    def entries(units):
+        return [{'unit_id': unit, 'members': list(members)} for unit, members in units]
+    if command == 'list' and not names:
+        return 0, {'schema_version': 1, 'units': entries(catalog)}
+    if command != 'validate':
+        return 64, {}
+    known = {name for _, members in catalog for name in members}
+    chosen = [(unit, members) for unit, members in catalog if set(members) & set(names)]
+    issues = [('EMPTY_SELECTION', '')] if not names else []
+    issues += [('DUPLICATE_NAME', name) for name in dict.fromkeys(names) if names.count(name) > 1]
+    issues += [('UNKNOWN_NAME', name) for name in dict.fromkeys(names) if name not in known]
+    issues += [('INCOMPLETE_UNIT', unit) for unit, members in chosen if not set(members) <= set(names)]
+    if issues:
+        return 1, {'schema_version': 1, 'valid': False,
+                   'issues': [{'code': code, 'subject': subject} for code, subject in issues]}
+    return 0, {'schema_version': 1, 'valid': True, 'units': entries(chosen),
+               'artifacts': [name for _, members in chosen for name in members]}
+
+
+# The same function as a program: <python> stand-in.py <catalog.json> units ... --format json
+STAND_IN = ('import json\nimport sys\n\n\n' + inspect.getsource(stand_in_answer) + '\n\n'
+            'code, document = stand_in_answer(json.load(open(sys.argv[1], encoding="utf-8")), sys.argv[2:])\n'
+            'print(json.dumps(document))\nsys.exit(code)\n')
 
 
 def steps(workflow, job):
@@ -233,14 +284,21 @@ class ResolvedBeforeAnythingElseTests(unittest.TestCase):
 class Runner:
     """A step script run with bash as the runner would, over a temporary runner directory."""
 
-    def __init__(self, case):
+    def __init__(self, case, catalog=None):
+        # The installed CLI is the real one of this interpreter, or the stand-in over ``catalog``.
         self.directory = tempfile.TemporaryDirectory()
         case.addCleanup(self.directory.cleanup)
         self.temp = Path(self.directory.name) / 'runner-temp'
         self.base = self.temp / 'factory-v2'
         (self.base / 'venv' / 'bin').mkdir(parents=True)
         cli = self.base / 'venv' / 'bin' / 'distroless-factory'
-        cli.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m distroless_factory "$@"\n', encoding='utf-8')
+        if catalog is None:
+            cli.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m distroless_factory "$@"\n', encoding='utf-8')
+        else:
+            program, listing = Path(self.directory.name) / 'stand-in.py', Path(self.directory.name) / 'catalog.json'
+            program.write_text(STAND_IN, encoding='utf-8')
+            listing.write_text(json.dumps(catalog), encoding='utf-8')
+            cli.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I -B "{program}" "{listing}" "$@"\n', encoding='utf-8')
         cli.chmod(0o755)
         self.summary = Path(self.directory.name) / 'summary'
         self.output = Path(self.directory.name) / 'output'
@@ -270,6 +328,42 @@ class Runner:
         return found
 
 
+STAGED = ('sbom/sbom-index.spdx.json', 'sbom/sbom-x86_64.spdx.json', 'validated-index.json', 'index.json',
+          'blobs/sha256/layer')
+
+
+def check_staging(case, members):
+    """Run the staging step of the build job over what ``members`` built and check the two folders."""
+    script = step('build-scan-publish-dev.yml', 'build-scan', 'Stage the artifacts of the members')['run']
+    runner = Runner(case)
+    pipeline = Path(runner.directory.name) / 'pipeline'
+    (runner.base / 'unit').mkdir()
+    (runner.base / 'unit' / 'members').write_text(''.join(f'{name}\n' for name in members), encoding='utf-8')
+    for name in members:
+        for relative in STAGED:
+            path = pipeline / f'{name}.oci' / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f'{name} {relative}', encoding='utf-8')
+    (pipeline / 'upload-sbom').mkdir()
+    (pipeline / 'upload-sbom' / 'left-over').write_text('of another run', encoding='utf-8')
+    code, out, err = runner.run(script, cwd=pipeline)
+    case.assertEqual((code, err), (0, ''), out)
+    found = {folder: sorted(str(path.relative_to(pipeline / folder))
+                            for path in (pipeline / folder).rglob('*') if path.is_file())
+             for folder in ('upload-sbom', 'upload-layouts')}
+    case.assertEqual(found['upload-sbom'], sorted(f'{name}.oci/{relative}' for name in members
+                                                 for relative in STAGED[:3]))
+    case.assertEqual(found['upload-layouts'], sorted(f'{name}.oci/{relative}' for name in members
+                                                    for relative in STAGED))
+    case.assertEqual(sorted(path.name for path in pipeline.iterdir()), ['upload-layouts', 'upload-sbom'])
+    case.assertEqual((pipeline / 'upload-layouts' / f'{members[0]}.oci' / 'index.json').read_text(),
+                     f'{members[0]} index.json')
+    # The root of each artifact is its staged folder: one <member>.oci/ per member and nothing else.
+    for folder in ('upload-sbom', 'upload-layouts'):
+        case.assertEqual(sorted(path.name for path in (pipeline / folder).iterdir()),
+                         sorted(f'{name}.oci' for name in members))
+
+
 class ResolveStepsRunTests(unittest.TestCase):
     """The steps that resolve the unit, run with bash against the real CLI, for the whole catalog."""
 
@@ -288,39 +382,12 @@ class ResolveStepsRunTests(unittest.TestCase):
                 self.assertEqual(runner.summary.read_text(encoding='utf-8'), f'unit {unit}: {" ".join(members)}\n')
 
     def test_the_build_job_stages_one_folder_per_artifact_with_a_level_per_member(self):
-        # Whatever the number of members, each artifact has <member>.oci/ at its root: the layout
-        # the sign and the publish jobs read. The SBOMs are copied and the layouts are moved.
-        script = step('build-scan-publish-dev.yml', 'build-scan', 'Stage the artifacts of the members')['run']
-        sizes = set()
+        # Each artifact has <member>.oci/ at its root: the layout the sign and the publish jobs
+        # read. The SBOMs are copied and the layouts are moved.
+        self.assertTrue(UNITS)
         for unit, members in UNITS:
-            sizes.add(len(members))
             with self.subTest(unit=unit):
-                runner = Runner(self)
-                pipeline = Path(runner.directory.name) / 'pipeline'
-                (runner.base / 'unit').mkdir()
-                (runner.base / 'unit' / 'members').write_text(''.join(f'{name}\n' for name in members), encoding='utf-8')
-                files = ('sbom/sbom-index.spdx.json', 'sbom/sbom-x86_64.spdx.json', 'validated-index.json',
-                         'index.json', 'blobs/sha256/layer')
-                for name in members:
-                    for relative in files:
-                        path = pipeline / f'{name}.oci' / relative
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        path.write_text(f'{name} {relative}', encoding='utf-8')
-                (pipeline / 'upload-sbom').mkdir()
-                (pipeline / 'upload-sbom' / 'left-over').write_text('of another run', encoding='utf-8')
-                code, out, err = runner.run(script, cwd=pipeline)
-                self.assertEqual((code, err), (0, ''), out)
-                found = {folder: sorted(str(path.relative_to(pipeline / folder))
-                                        for path in (pipeline / folder).rglob('*') if path.is_file())
-                         for folder in ('upload-sbom', 'upload-layouts')}
-                self.assertEqual(found['upload-sbom'], sorted(f'{name}.oci/{relative}' for name in members
-                                                             for relative in files[:3]))
-                self.assertEqual(found['upload-layouts'], sorted(f'{name}.oci/{relative}' for name in members
-                                                                for relative in files))
-                self.assertEqual(sorted(path.name for path in pipeline.iterdir()), ['upload-layouts', 'upload-sbom'])
-                self.assertEqual((pipeline / 'upload-layouts' / f'{members[0]}.oci' / 'index.json').read_text(),
-                                 f'{members[0]} index.json')
-        self.assertTrue(sizes)
+                check_staging(self, members)
 
     def test_the_staging_step_stops_without_members_or_without_what_a_member_built(self):
         script = step('build-scan-publish-dev.yml', 'build-scan', 'Stage the artifacts of the members')['run']
@@ -452,28 +519,184 @@ class ResolveStepsRunTests(unittest.TestCase):
         return runner
 
 
-class PublishStepRunTests(unittest.TestCase):
-    """The publish step of the build workflow, run with bash and a stand-in for python3."""
+class AnyNumberOfMembersTests(unittest.TestCase):
+    """The same steps over a stand-in CLI whose catalog has units of one, two and three members."""
 
-    STEP = 'Publish each image by digest and read it back (signed ECR API)'
+    def script(self, workflow, job):
+        return step(workflow, job, RESOLVE[workflow, job])['run']
+
+    def building(self, definitions):
+        """A runner whose workspace has the scripts of the repository and these build definitions."""
+        runner = Runner(self, SYNTHETIC)
+        runner.workspace = Path(runner.directory.name) / 'workspace'
+        shutil.copytree(ROOT / 'pipeline' / 'scripts', runner.workspace / 'pipeline' / 'scripts')
+        (runner.workspace / 'pipeline' / 'frameworks').mkdir()
+        for name in definitions:
+            (runner.workspace / 'pipeline' / 'frameworks' / f'{name}.yaml').write_text('', encoding='utf-8')
+        return runner
+
+    def test_the_synthetic_catalog_has_other_sizes_and_no_name_of_the_real_one(self):
+        self.assertEqual(sorted(len(members) for _, members in SYNTHETIC), [1, 2, 3])
+        names = {name for unit, members in SYNTHETIC for name in (unit,) + members}
+        self.assertEqual(names & set(catalog_artifacts()), set())
+        self.assertEqual(names_of(' '.join(sorted(names))), [])
+
+    def test_the_stand_in_answers_as_the_real_cli_on_the_real_catalog(self):
+        def real(arguments):
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                code = cli_main(list(arguments))
+            return code, json.loads(out.getvalue())
+
+        def essentials(answer):
+            code, document = answer
+            return (code, document.get('schema_version'), document.get('valid'),
+                    [(item['unit_id'], tuple(item['members'])) for item in document.get('units', [])],
+                    document.get('artifacts'),
+                    [(issue['code'], issue['subject']) for issue in document.get('issues', [])])
+        unit, members = PAIR
+        selections = [list(names) for _, names in UNITS] + [list(reversed(names)) for _, names in UNITS]
+        selections += [[name] for _, names in UNITS for name in names]
+        selections += [list(members + OTHER[1]), list(OTHER[1] + members), list(catalog_artifacts()), [],
+                       [OUTSIDE], list(members) + [OUTSIDE], [OUTSIDE, members[0], OTHER[1][-1]],
+                       list(members) + [members[0]], [members[-1], members[-1]], [OUTSIDE, OUTSIDE, unit]]
+        accepted = refused = 0
+        for names in selections:
+            with self.subTest(validate=names):
+                arguments = ['units', 'validate', *names, '--format', 'json']
+                expected = essentials(real(arguments))
+                self.assertEqual(essentials(stand_in_answer(UNITS, arguments)), expected)
+                accepted, refused = accepted + (expected[0] == 0), refused + (expected[0] != 0)
+        self.assertTrue(accepted and refused)
+        listing = ['units', 'list', '--format', 'json']
+        self.assertEqual(essentials(stand_in_answer(UNITS, listing)), essentials(real(listing)))
+        # And as the program the steps run: the same answer through the stand-in executable.
+        runner = Runner(self, UNITS)
+        done = subprocess.run([str(runner.base / 'venv' / 'bin' / 'distroless-factory'), 'units', 'validate',
+                               *reversed(members), '--format', 'json'], capture_output=True, text=True, check=False)
+        self.assertEqual(essentials((done.returncode, json.loads(done.stdout))),
+                         essentials(real(['units', 'validate', *members, '--format', 'json'])))
+
+    def test_the_build_job_resolves_a_unit_of_any_number_of_members(self):
+        script = self.script('build-scan-publish-dev.yml', 'build-scan')
+        for unit, members in SYNTHETIC:
+            with self.subTest(unit=unit, members=len(members)):
+                runner = self.building(members)
+                code, out, err = runner.run(script, DISPATCH_UNIT=unit)
+                self.assertEqual((code, err), (0, ''), out)
+                self.assertEqual(runner.lines('members'), list(members))
+            for absent in members:
+                with self.subTest(unit=unit, without_the_definition_of=absent):
+                    runner = self.building([name for name in members if name != absent])
+                    code, out, _ = runner.run(script, DISPATCH_UNIT=unit)
+                    self.assertEqual(code, 1)
+                    self.assertIn(f'::error::the member {absent} has no pipeline/frameworks/{absent}.yaml', out)
+
+    def test_the_sign_job_wants_the_digest_of_each_member_of_a_unit_of_any_size(self):
+        script = self.script('sign-dev.yml', 'sign')
+        for unit, members in SYNTHETIC:
+            given = [f'{name}={digest(index + 1)}' for index, name in enumerate(members)]
+            with self.subTest(unit=unit, members=len(members)):
+                runner = Runner(self, SYNTHETIC)
+                code, out, err = runner.run(script, DISPATCH_UNIT=unit, DISPATCH_DIGESTS=' '.join(reversed(given)))
+                self.assertEqual((code, err), (0, ''), out)
+                self.assertEqual((runner.lines('members'), runner.lines('digests')), (list(members), given))
+            other = next(names for name, names in SYNTHETIC if name != unit)
+            bad = {'a member less': ' '.join(given[:-1]),
+                   'a member of another unit more': f'{" ".join(given)} {other[0]}={digest(9)}'}
+            for name, text in bad.items():
+                with self.subTest(unit=unit, digests=name):
+                    runner = Runner(self, SYNTHETIC)
+                    code, out, _ = runner.run(script, DISPATCH_UNIT=unit, DISPATCH_DIGESTS=text)
+                    self.assertEqual(code, 1)
+                    self.assertIn('::error::the dispatched digests are not exactly the member digests of the unit', out)
+                    self.assertFalse(runner.lines('digests'))
+
+    def test_the_approve_job_takes_a_unit_of_any_size_from_the_names(self):
+        script = self.script('approve-dev.yml', 'approve-dev')
+        for unit, members in SYNTHETIC:
+            given = [f'{name}={digest(index + 1)}' for index, name in enumerate(members)]
+            with self.subTest(unit=unit, members=len(members)):
+                runner = Runner(self, SYNTHETIC)
+                code, out, err = runner.run(script, DISPATCH_DIGESTS=' '.join(reversed(given)))
+                self.assertEqual((code, err), (0, ''), out)
+                self.assertEqual(runner.lines('digests'), given)
+            other = next(names for name, names in SYNTHETIC if name != unit)
+            bad = {'the members of two units': f'{" ".join(given)} {text_of(other, first=7)}'}
+            if len(members) > 1:
+                bad['a member less'] = ' '.join(given[:-1])
+            for name, text in bad.items():
+                with self.subTest(unit=unit, digests=name):
+                    runner = Runner(self, SYNTHETIC)
+                    code, out, _ = runner.run(script, DISPATCH_DIGESTS=text)
+                    self.assertEqual(code, 1)
+                    self.assertIn('::error::the dispatched digests are not exactly the member digests of one unit', out)
+                    self.assertFalse(runner.lines('digests'))
+
+    def test_the_register_job_wants_one_evidence_file_per_member_of_a_unit_of_any_size(self):
+        script = self.script('release-register-dev.yml', 'register-release')
+        for unit, members in SYNTHETIC:
+            every = [f'{name}.json' for name in members]
+            other = next(names for name, names in SYNTHETIC if name != unit)
+            cases = {'one file per member': (every, 0), 'a member less': (every[:-1], 1),
+                     'a file of another unit more': (every + [f'{other[0]}.json'], 1)}
+            for name, (files, expected) in cases.items():
+                with self.subTest(unit=unit, members=len(members), evidence=name):
+                    runner = Runner(self, SYNTHETIC)
+                    (runner.base / 'evidence').mkdir()
+                    for file in files:
+                        (runner.base / 'evidence' / file).write_text('{}', encoding='utf-8')
+                    code, out, err = runner.run(script, DISPATCH_UNIT=unit)
+                    self.assertEqual(code, expected, out + err)
+                    if expected:
+                        self.assertIn('::error::the publish evidence does not have exactly one file per member', out)
+                    else:
+                        self.assertEqual(runner.lines('members'), list(members))
+
+    def test_the_staged_folders_keep_a_level_per_member_for_any_number_of_members(self):
+        # A list of upload paths would give the artifact of a unit of one member another root:
+        # the staged folder has <member>.oci/ at its root for one member as for three.
+        for unit, members in SYNTHETIC:
+            with self.subTest(unit=unit, members=len(members)):
+                check_staging(self, members)
+
+    def test_the_publish_step_publishes_any_number_of_members(self):
+        for unit, members in SYNTHETIC:
+            pairs = [(name, digest(index + 1)) for index, name in enumerate(members)]
+            with self.subTest(unit=unit, members=len(members)):
+                code, _, calls, summary = run_publish(self, ''.join(f'{name}={value}\n' for name, value in pairs))
+                self.assertEqual(code, 0)
+                self.assertEqual(calls, [f'-B scripts/publish_ecr.py 000000000000 us-east-1 image-base-{name} '
+                                         f'{name}.oci {value} reports/publish/{name}.json' for name, value in pairs])
+                self.assertEqual(len(summary), len(members))
+
+
+def run_publish(case, digests):
+    """The publish step of the build workflow, run with bash and a stand-in for python3."""
+    script = step('build-scan-publish-dev.yml', 'publish',
+                  'Publish each image by digest and read it back (signed ECR API)')['run']
+    directory = tempfile.TemporaryDirectory()
+    case.addCleanup(directory.cleanup)
+    root = Path(directory.name)
+    (root / 'bin').mkdir()
+    (root / 'pipeline').mkdir()
+    fake = root / 'bin' / 'python3'
+    fake.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$CALLS"\n', encoding='utf-8')
+    fake.chmod(0o755)
+    calls, summary = root / 'calls', root / 'summary'
+    calls.write_text('', encoding='utf-8')
+    summary.write_text('', encoding='utf-8')
+    done = subprocess.run(['bash', '-c', script], cwd=root / 'pipeline', capture_output=True, text=True, timeout=60,
+                          env={'PATH': f'{root / "bin"}:/usr/bin:/bin', 'REGISTRY_ID': '000000000000',
+                               'UNIT_DIGESTS': digests, 'CALLS': str(calls), 'GITHUB_STEP_SUMMARY': str(summary)})
+    return done.returncode, done.stdout, calls.read_text().splitlines(), summary.read_text().splitlines()
+
+
+class PublishStepRunTests(unittest.TestCase):
+    """The publish step of the build workflow over the units of the catalog and over bad lines."""
 
     def run_step(self, digests):
-        script = step('build-scan-publish-dev.yml', 'publish', self.STEP)['run']
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        root = Path(directory.name)
-        (root / 'bin').mkdir()
-        (root / 'pipeline').mkdir()
-        fake = root / 'bin' / 'python3'
-        fake.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$CALLS"\n', encoding='utf-8')
-        fake.chmod(0o755)
-        calls, summary = root / 'calls', root / 'summary'
-        calls.write_text('', encoding='utf-8')
-        summary.write_text('', encoding='utf-8')
-        done = subprocess.run(['bash', '-c', script], cwd=root / 'pipeline', capture_output=True, text=True, timeout=60,
-                              env={'PATH': f'{root / "bin"}:/usr/bin:/bin', 'REGISTRY_ID': '000000000000',
-                                   'UNIT_DIGESTS': digests, 'CALLS': str(calls), 'GITHUB_STEP_SUMMARY': str(summary)})
-        return done.returncode, done.stdout, calls.read_text().splitlines(), summary.read_text().splitlines()
+        return run_publish(self, digests)
 
     def test_one_publication_per_member_with_the_repository_and_the_layout_of_its_name(self):
         for unit, members in UNITS:

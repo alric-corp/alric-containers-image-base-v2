@@ -5,8 +5,10 @@ never imports the catalog. Here the CLI is the real one of the installed package
 derived from its own ``units list``: nothing below says how many units or members the catalog has,
 so the tests follow a catalog change. A doctored CLI answers what the real one never would (a unit
 listed with a member less, a repeated unit, another schema, no JSON), to show the script refuses
-instead of trusting. The script lives in pipeline/scripts and is not the installed package, so this
-test imports it by path and lives in build_tests/.
+instead of trusting. A model of the two answers, held to the real CLI on the real catalog, gives the
+script units of one member and of three, sizes the real catalog may not have. The script lives in
+pipeline/scripts and is not the installed package, so this test imports it by path and lives in
+build_tests/.
 
 Run, without network, from the repository root, with the package installed:
 
@@ -78,6 +80,37 @@ def run_main(argv, ask):
     out, err = io.StringIO(), io.StringIO()
     code = catalog_unit.main(argv, ask=ask, stdout=out, stderr=err)
     return code, out.getvalue(), err.getvalue()
+
+
+def model(units):
+    """An ``ask`` that answers ``list`` and ``validate`` as a CLI whose catalog is ``units`` would.
+
+    The rules are the ones of validate_selection: an empty selection, a name given twice, a name the
+    catalog does not have and a unit selected in part are refused; an accepted selection comes back
+    as whole units in catalog order. It gives ``unit_id`` and ``members`` of a unit and no other
+    field, and has no INVALID_NAME (an empty name), which the script never sends.
+    """
+    units = [(unit, tuple(members)) for unit, members in units]
+
+    def entries(chosen):
+        return [{'unit_id': unit, 'members': list(members)} for unit, members in chosen]
+
+    def ask(arguments):
+        command, names = arguments[0], list(arguments[1:])
+        if command == 'list':
+            return 0, {'schema_version': 1, 'units': entries(units)}
+        known = {name for _, members in units for name in members}
+        chosen = [(unit, members) for unit, members in units if set(members) & set(names)]
+        issues = [('EMPTY_SELECTION', '')] if not names else []
+        issues += [('DUPLICATE_NAME', name) for name in dict.fromkeys(names) if names.count(name) > 1]
+        issues += [('UNKNOWN_NAME', name) for name in dict.fromkeys(names) if name not in known]
+        issues += [('INCOMPLETE_UNIT', unit) for unit, members in chosen if not set(members) <= set(names)]
+        if issues:
+            return 1, {'schema_version': 1, 'valid': False,
+                       'issues': [{'code': code, 'subject': subject} for code, subject in issues]}
+        return 0, {'schema_version': 1, 'valid': True, 'units': entries(chosen),
+                   'artifacts': [name for _, members in chosen for name in members]}
+    return ask
 
 
 class TheCatalogOfTheTestTests(unittest.TestCase):
@@ -299,6 +332,72 @@ class UnitOfTheDigestsTests(unittest.TestCase):
             return code, document
         with self.assertRaisesRegex(Refused, f'units list does not have the unit {unit}'):
             catalog_unit.unit_of(doctored(listing=without), text_of(members))
+
+
+class AnyNumberOfMembersTests(unittest.TestCase):
+    """Units of one, two and three members: the catalog decides the number, the script assumes none."""
+
+    SIZES = [(OUTSIDE, (OUTSIDE,)), ('rust1-90', ('rust1-90', 'rust1-90-dev')),
+             ('zig0-15', ('zig0-15', 'zig0-15-dev', 'zig0-15-debug'))]
+
+    def test_the_model_answers_as_the_real_cli_on_the_real_catalog(self):
+        def essentials(answer):
+            code, document = answer
+            return (code, document.get('schema_version'), document.get('valid'),
+                    [(item['unit_id'], tuple(item['members'])) for item in document.get('units', [])],
+                    document.get('artifacts'),
+                    [(issue['code'], issue['subject']) for issue in document.get('issues', [])])
+        unit, members = PAIR
+        selections = [list(names) for _, names in UNITS] + [list(reversed(names)) for _, names in UNITS]
+        selections += [[name] for name in MEMBERS]
+        selections += [list(members + OTHER[1]), list(OTHER[1] + members), list(MEMBERS), [], [OUTSIDE],
+                       list(members) + [OUTSIDE], [OUTSIDE, members[0], OTHER[1][-1]], list(members) + [members[0]],
+                       [members[-1], members[-1]], [OUTSIDE, OUTSIDE, unit]]
+        ask, accepted, refused = model(UNITS), 0, 0
+        for names in selections:
+            with self.subTest(validate=names):
+                expected = essentials(real(['validate', *names]))
+                self.assertEqual(essentials(ask(['validate', *names])), expected)
+                accepted, refused = accepted + (expected[0] == 0), refused + (expected[0] != 0)
+        self.assertTrue(accepted and refused)
+        self.assertEqual(essentials(ask(['list'])), essentials(real(['list'])))
+
+    def test_the_sizes_are_not_the_ones_of_the_real_catalog_alone(self):
+        self.assertEqual(sorted(len(members) for _, members in self.SIZES), [1, 2, 3])
+        self.assertEqual({name for unit, members in self.SIZES for name in (unit,) + members} & set(MEMBERS), set())
+
+    def test_a_unit_of_any_number_of_members_resolves_and_takes_its_digests(self):
+        ask = model(self.SIZES)
+        self.assertEqual(catalog_unit.catalog(ask), self.SIZES)
+        for unit, members in self.SIZES:
+            given = [f'{name}={digest(index + 1)}' for index, name in enumerate(members)]
+            text = ' '.join(reversed(given))
+            with self.subTest(unit=unit, members=len(members)):
+                self.assertEqual(catalog_unit.members_of(ask, unit), members)
+                self.assertEqual(run_main(['members', 'cli', unit], ask),
+                                 (0, ''.join(f'{name}\n' for name in members), ''))
+                self.assertEqual(catalog_unit.unit_of(ask, text), (unit, members))
+                for named in (unit, '-'):
+                    self.assertEqual(run_main(['digests', 'cli', named, text], ask),
+                                     (0, ''.join(f'{item}\n' for item in given), ''))
+
+    def test_a_unit_of_any_number_of_members_wants_exactly_its_members(self):
+        ask = model(self.SIZES)
+        for unit, members in self.SIZES:
+            other = next(names for name, names in self.SIZES if name != unit)
+            more = text_of(members + other[:1])
+            with self.subTest(unit=unit, members=len(members), digests='a member of another unit more'):
+                self.assertEqual(run_main(['digests', 'cli', unit, more], ask)[:2], (1, ''))
+                self.assertEqual(run_main(['digests', 'cli', '-', more], ask)[:2], (1, ''))
+            for absent in members:
+                less = text_of([name for name in members if name != absent])
+                with self.subTest(unit=unit, members=len(members), without=absent):
+                    self.assertEqual(run_main(['digests', 'cli', unit, less], ask)[:2], (1, ''))
+                    self.assertEqual(run_main(['digests', 'cli', '-', less], ask)[:2], (1, ''))
+            for name in members[1:]:
+                with self.subTest(unit=unit, member_given_as_the_unit=name):
+                    with self.assertRaisesRegex(Refused, f'{name} is a member of the unit {unit}, not a unit'):
+                        catalog_unit.members_of(ask, name)
 
 
 class CommandLineTests(unittest.TestCase):
