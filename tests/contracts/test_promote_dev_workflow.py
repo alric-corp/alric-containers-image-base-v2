@@ -1955,6 +1955,77 @@ class OptionBWorkflowTests(unittest.TestCase):
         self.assertIn('assert d.get("Version") == 1', self.INSTALL)
         self.assertIn('echo "$java_sha" > "$work/java-db.sha256"', self.INSTALL)
 
+    GUARD_OPENER = ('python3 - "$jdb/trivy-java.db" <<\'PY\' '
+                    '|| fail "the Trivy Java database is incomplete or damaged"\n')
+
+    def _java_db_guard(self, path):
+        """Run the workflow's own Java DB guard (the heredoc of the install step) on ``path``."""
+        import subprocess
+        import sys
+        code = _heredoc(self.INSTALL, self.GUARD_OPENER, 'PY')
+        return subprocess.run([sys.executable, '-I', '-c', code, str(path)], capture_output=True, text=True)
+
+    @staticmethod
+    def _java_db(path, tables=('artifacts', 'indices')):
+        """A valid SQLite file of about 3 MiB with the tables Trivy reads (stand-in for trivy-java.db)."""
+        import sqlite3
+        connection = sqlite3.connect(path)
+        for table in tables:
+            connection.execute(f'create table {table} (id integer primary key, body blob)')
+            connection.executemany(f'insert into {table} (body) values (?)',
+                                   ((bytes([n % 251]) * 4000,) for n in range(400)))
+        connection.commit()
+        connection.close()
+
+    def test_the_java_db_guard_runs_on_a_valid_truncated_zeroed_damaged_or_empty_database(self):
+        # P2 of the review of a228635b: a base cut at 100 MiB of 1.5 GB, or with its body zeroed,
+        # passed the 1 MiB floor and Trivy still ended with exit 0. The guard now runs here on
+        # small stand-ins; the real 1.5 GB base also passes it (about 10 s), see the R97 package.
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            good = root / 'good.db'
+            self._java_db(good)
+            self.assertGreater(good.stat().st_size, 1048576)
+            data = good.read_bytes()
+            page = 4096 * 4
+            # Each case names the check that must reject it, so dropping any one check fails here.
+            cases = {
+                'truncated above 1 MiB': (data[:len(data) // 2], 'pages x'),
+                'truncated on a page boundary': (data[:len(data) // 2 // page * page], 'pages x'),
+                'padded past the header size': (data + bytes(page), 'pages x'),
+                'header only': (data[:100], 'pages x'),
+                'body zeroed after the first pages': (data[:8192] + bytes(len(data) - 8192), 'quick_check'),
+                'damaged in the middle': (data[:len(data) // 2] + b'\xff' * 65536 + data[len(data) // 2 + 65536:],
+                                          'quick_check'),
+                'not SQLite at all': (b'x' * len(data), 'not a SQLite header'),
+                'empty': (b'', 'not a SQLite header'),
+            }
+            for name, (content, reason) in cases.items():
+                with self.subTest(case=name):
+                    bad = root / 'bad.db'
+                    bad.write_bytes(content)
+                    result = self._java_db_guard(bad)
+                    self.assertNotEqual(result.returncode, 0, name)
+                    self.assertIn(reason, result.stderr)
+            other = root / 'other.db'
+            self._java_db(other, tables=('other',))
+            with self.subTest(case='without the tables Trivy reads'):
+                result = self._java_db_guard(other)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('missing tables', result.stderr)
+            with self.subTest(case='valid'):
+                result = self._java_db_guard(good)
+                self.assertEqual((result.returncode, result.stderr), (0, ''))
+
+    def test_the_cache_is_made_readable_and_read_only_for_the_dropped_uid(self):
+        # P3-1: the chmod is what lets the uid-dropped scanner read the root-owned cache.
+        self.assertIn('sudo chmod -R go+rX,go-w /opt/factory-v2/trivy-db\n', self.INSTALL)
+
+    def test_the_comment_says_where_the_hash_is_rechecked(self):
+        # P3-2: the re-check is in the namespace proof (next step), not "right before the confined runs".
+        self.assertIn('re-checked by the unprivileged uid in the next step', self.INSTALL)
+        self.assertNotIn('right before the confined runs', self.INSTALL)
+
     def test_the_namespace_proof_reads_the_java_db_as_the_dropped_uid_and_rechecks_its_hash(self):
         for line in ('wrap test -r "$jdb/trivy-java.db"', 'wrap test -r "$jdb/metadata.json"',
                      '[ "$(wrap head -c 15 "$jdb/trivy-java.db")" = "SQLite format 3" ]',

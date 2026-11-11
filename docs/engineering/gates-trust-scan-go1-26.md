@@ -237,9 +237,14 @@ cosign v3.1.3 lê offline foi confirmado no código-fonte da tag, não presumido
    cache, uma imagem com `.jar` terminava com exit 1 (run 43024307652, `java25`: INDETERMINATE),
    no 0.72.0 e no 0.76.2 (reproduzido). O workflow baixa `ghcr.io/aquasecurity/trivy-java-db:1`
    com `--download-java-db-only` no mesmo `--cache-dir`, fora do confinamento, e **falha fechado**
-   se faltar, estiver truncada, sem o cabeçalho SQLite ou com `metadata.json` ilegível. O Trivy
-   **não** falha com a base Java corrompida (exit 0, sem cobertura de `.jar`): por isso o guarda é
-   nosso. O sha256 gravado ao baixar é conferido de novo, pelo uid baixado, antes do scan. Não
+   se faltar, se o `metadata.json` for ilegível ou não for `Version 1`, ou se o arquivo não for um
+   SQLite inteiro: cabeçalho `SQLite format 3`, tamanho igual a páginas × tamanho de página do
+   cabeçalho (pega a base truncada de qualquer tamanho), `PRAGMA quick_check` `ok` (pega o corpo
+   zerado ou corrompido) e as tabelas `artifacts` e `indices` presentes. O Trivy **não** falha com a
+   base Java truncada ou corrompida (exit 0, sem cobertura de `.jar`; revisão do a228635b): por isso
+   o guarda é nosso, e o teste o executa sobre bases pequenas. O sha256 gravado ao baixar é
+   conferido de novo, pelo uid baixado, no passo que prova o namespace sem rede; entre esse passo e
+   o scan ele não é conferido de novo. Não
    coberto: o verificador em Python não lê o bloco `JavaDB` de `trivy version --format json`.
 
 Endurecimento no mesmo commit: o SHA-256 do tarball do Trivy fixado no workflow (o `checksums.txt`

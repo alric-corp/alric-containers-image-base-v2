@@ -872,10 +872,12 @@ jobs:
           db_meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("Version=%s UpdatedAt=%s NextUpdate=%s DownloadedAt=%s" % (d.get("Version"), d.get("UpdatedAt"), d.get("NextUpdate"), d.get("DownloadedAt")))' "$work/metadata.json")"
           # The Java index database, fetched now (outside the confinement) into the SAME cache-dir
           # as the scanner; the scan runs with --skip-java-db-update and no network. Trivy does NOT
-          # fail on a corrupt Java DB (it ends with exit 0 and no jar coverage), so the precondition
-          # is checked here, fail closed: metadata.json readable with Version 1, and the file
-          # present, non-trivial and with the SQLite header. Its sha256 is recorded and re-checked
-          # right before the confined runs (next step).
+          # fail on a corrupt or truncated Java DB (it ends with exit 0 and no jar coverage), so the
+          # precondition is checked here, fail closed: metadata.json readable with Version 1, and
+          # the file a whole SQLite database (size equal to the header's pages x page size,
+          # PRAGMA quick_check ok, the tables Trivy reads present). Its sha256 is recorded and
+          # re-checked by the unprivileged uid in the next step (the no-network namespace proof),
+          # before the confined runs; it is not re-checked again between that step and the scans.
           sudo /opt/factory-v2/bin/trivy image --download-java-db-only \
             --cache-dir /opt/factory-v2/trivy-db --java-db-repository "$TRIVY_JAVA_DB_REPOSITORY" \
             || fail "the Trivy Java database could not be fetched"
@@ -883,6 +885,29 @@ jobs:
           sudo chmod -R go+rX,go-w /opt/factory-v2/trivy-db
           [ "$(sudo head -c 15 "$jdb/trivy-java.db")" = "SQLite format 3" ] || fail "the Trivy Java database is not a SQLite file"
           [ "$(sudo stat -c %s "$jdb/trivy-java.db")" -ge 1048576 ] || fail "the Trivy Java database is truncated"
+          python3 - "$jdb/trivy-java.db" <<'PY' || fail "the Trivy Java database is incomplete or damaged"
+          import os, sqlite3, struct, sys
+          path = sys.argv[1]
+          with open(path, 'rb') as handle:
+              header = handle.read(100)
+          if len(header) < 100 or header[:16] != b'SQLite format 3\x00':
+              sys.exit('not a SQLite header')
+          page = struct.unpack('>H', header[16:18])[0]
+          page = 65536 if page == 1 else page
+          pages = struct.unpack('>I', header[28:32])[0]
+          if pages * page != os.path.getsize(path):
+              sys.exit('size %d is not %d pages x %d bytes' % (os.path.getsize(path), pages, page))
+          try:
+              connection = sqlite3.connect('file:%s?mode=ro&immutable=1' % path, uri=True)
+              checked = connection.execute('PRAGMA quick_check(1)').fetchone()
+              tables = {row[0] for row in connection.execute("select name from sqlite_master where type = 'table'")}
+          except sqlite3.DatabaseError as error:
+              sys.exit('unreadable: %s' % error)
+          if checked != ('ok',):
+              sys.exit('quick_check: %s' % (checked,))
+          if not {'artifacts', 'indices'} <= tables:
+              sys.exit('missing tables: %s' % sorted({'artifacts', 'indices'} - tables))
+          PY
           sudo install -m 0644 "$jdb/metadata.json" "$work/java-metadata.json"
           java_meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("Version") == 1, "Java DB Version != 1"; print("Version=%s UpdatedAt=%s NextUpdate=%s DownloadedAt=%s" % (d.get("Version"), d.get("UpdatedAt"), d.get("NextUpdate"), d.get("DownloadedAt")))' "$work/java-metadata.json")" \
             || fail "the Trivy Java database metadata is unreadable or not Version 1"
