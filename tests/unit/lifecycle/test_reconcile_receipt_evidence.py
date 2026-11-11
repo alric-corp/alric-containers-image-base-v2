@@ -225,12 +225,12 @@ def appended(world, receipt):
     return world
 
 
-# name: (arrangement, the operation to reconcile or None for discovery, unit, class, state, text of the reason)
 # What backs an absence: every read of the unit, the reads an unbound operation makes, or the receipt read alone.
 ABSENT_CHECKED = 'no receipt, the history lists none for the operation, and no terminal event exists.'
 ABSENT_UNBOUND = 'no receipt, and no terminal event exists; the history of the unit was not read.'
 ABSENT_STOPPED = 'no receipt; the history and the evidence of the unit were not read.'
 
+# name: (arrangement, the operation to reconcile or None for discovery, unit, class, state, text of the reason)
 CASES = {
     'read: a FAILED receipt': (failed, None, GO, ReconcileClass.FAILED, READ, ''),
     'read: a PROMOTED receipt of a complete unit': (promoted, OP, GO, ReconcileClass.COMPLETE, READ, ''),
@@ -262,6 +262,17 @@ CASES = {
     'unreadable: the receipt read fails where no receipt exists': (
         lambda: failing(interrupted, 'TerminalReceipts.read', ERRORS[0], in_unit(GO)),
         None, GO, ReconcileClass.INDETERMINATE, UNREADABLE, 'The receipt read raised Indeterminate'),
+    # The two other places a read that did not conclude is met: an operation nothing binds to a release, and
+    # a stop of the whole operation. Neither may answer ABSENT for the unit whose read failed.
+    'unreadable: the receipt read fails for an operation that never ran': (
+        lambda: failing(published, 'TerminalReceipts.read', ERRORS[0], in_unit(GO)),
+        OP, GO, ReconcileClass.INDETERMINATE, UNREADABLE, 'The receipt read raised Indeterminate'),
+    'unreadable: a state read fails for an operation that never ran': (
+        lambda: failing(published, 'UnitStates.read', ERRORS[0], in_artifact(MEMBER)),
+        OP, GO, ReconcileClass.INDETERMINATE, UNREADABLE, 'A state read raised Indeterminate'),
+    'unreadable: the receipt read fails and the operation stops on its holds': (
+        lambda: failing(split_holds, 'TerminalReceipts.read', ERRORS[0], in_unit(GO)),
+        None, GO, ReconcileClass.CONFLICT, UNREADABLE, 'The receipt read raised Indeterminate'),
     'divergent: the receipt names another release': (
         lambda: restored(failed(), release=other_ref()),
         None, GO, ReconcileClass.CONFLICT, DIVERGENT, 'name different releases'),
