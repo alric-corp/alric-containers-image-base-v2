@@ -132,12 +132,13 @@ def _evaluate(release, approval, observations, policy, producers, quarantined, n
             if image.digest in quarantined:
                 reasons.add(BlockReason.QUARANTINED)
             # Without a binding, resume supersedes every hold, as it always did. With one, only the hold
-            # of an authorized (unit, operation) whose pending release is the one bound: never a hold
-            # without an operation (V1), never a POST_RECOVERY pause, never another owner.
+            # of an authorized (unit, operation) whose pending release is the one bound, and never a
+            # POST_RECOVERY pause. A hold of V1 has no operation, so no binding ever names it.
+            bound = None if not state.held or authorized is None else authorized.get(
+                (observation.unit, state.hold.operation))
             if state.held and not (resume and (authorized is None or (
-                    state.hold.operation is not None and state.hold.pending is not None
-                    and state.hold.cause is not HoldCause.POST_RECOVERY
-                    and authorized.get((observation.unit, state.hold.operation)) == state.hold.pending))):
+                    bound is not None and bound == state.hold.pending
+                    and state.hold.cause is not HoldCause.POST_RECOVERY))):
                 reasons.add(BlockReason.UNIT_HELD)
             if state.current == release.ref:
                 _require(state.digest == image.digest, 'Recorded release binds different image content.')
