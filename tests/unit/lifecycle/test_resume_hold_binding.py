@@ -234,6 +234,30 @@ class PlanTests(unittest.TestCase):
         self.assertEqual({name: world.state(name) for name in GO.unit.members}, states)
         self.assertNotIn((DEV, GO, NEW_OP), world.receipts)
 
+    def test_m_the_operation_verified_for_one_unit_does_not_supersede_its_hold_on_another(self):
+        # The same operation failed on the two units, and each has its FAILED receipt. Only python3-14 is
+        # authorized, with the digest of its own receipt: it is promoted, and go1-26 stays held.
+        world = World()
+        world.publish(release(100))
+        world.lost_writes = {DEV_MEMBER, PY.unit.members[1]}
+        execute_promotion(world.ports, plan_promotion(world.ports, DEV, OP), context())
+        world.lost_writes.clear()
+        candidate = world.publish(release(101))
+        receipts = {unit: world.receipts[DEV, unit, OP] for unit in (GO, PY)}
+        self.assertEqual({item.status for item in receipts.values()}, {TerminalStatus.FAILED})
+        states = {name: world.state(name) for name in GO.unit.members}
+        # The digest of one receipt never verifies the other one: nothing is superseded, and both stay held.
+        crossed = resume(world, candidate, ((GO, OP, record_sha256(receipts[PY])),))
+        found, = [item for item in crossed.decisions if item.release == candidate.ref]
+        self.assertEqual((crossed.status, crossed.superseded, found.reasons), (PlanStatus.BLOCKED, (), HELD))
+        plan = resume(world, candidate, ((PY, OP, record_sha256(receipts[PY])),))
+        self.assertEqual((plan.status, plan.superseded, decision(plan).reasons, decision(plan, PY).status),
+                         (PlanStatus.EXECUTABLE, (receipts[PY],), HELD, Eligibility.ELIGIBLE))
+        report, _ = execute(world, plan)
+        self.assertEqual((report.unit(GO).outcome, report.unit(PY).outcome),
+                         (UnitOutcome.REFUSED, UnitOutcome.PROMOTED))
+        self.assertEqual({name: world.state(name) for name in GO.unit.members}, states)
+
     def test_a_binding_that_names_no_hold_changes_nothing(self):
         # An authorization for a unit that is not held: the plan is the one of a resume of today.
         world, candidate = failed((GO, PY))
