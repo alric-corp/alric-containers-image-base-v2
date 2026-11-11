@@ -20,13 +20,16 @@ from distroless_factory.adapters.receipt_codec import encode_receipt
 from distroless_factory.lifecycle import rules
 from distroless_factory.lifecycle.identity import OperationId, ReleaseId, ReleaseRef
 from distroless_factory.lifecycle.model import (
-    BlockReason, Eligibility, Hold, HoldCause, OperationPhase, TerminalReceipt, TerminalStatus,
+    ArtifactState, BlockReason, Eligibility, Hold, HoldCause, OperationPhase, StableObservation, TerminalReceipt,
+    TerminalStatus, UnitObservation,
 )
 from distroless_factory.lifecycle.ports import Indeterminate
 from distroless_factory.lifecycle.usecases import (
     Attempt, EndCause, PlanStatus, UnitOutcome, execute_promotion, plan_promotion,
 )
-from tests.unit.lifecycle.usecase_fakes import DEV, GO, NOW, OP, PRODUCER, PY, WRITES, World, context, release
+from tests.unit.lifecycle.usecase_fakes import (
+    DEV, GO, HOM, NOW, OP, PRODUCER, PY, WRITES, World, context, release,
+)
 
 NEW_OP = OperationId.parse('op-promote-r300-a1')
 OTHER_OP = OperationId.parse('op-promote-r250-a1')
@@ -220,6 +223,18 @@ class PlanTests(unittest.TestCase):
             plan = plan_promotion(world.ports, DEV, NEW_OP, **options)
             self.assertEqual(plan.status, PlanStatus.BLOCKED)
 
+    def test_the_binding_does_not_reopen_the_release_that_failed(self):
+        # The veto of the same release (P1 baseline) is another rule, and it stays: an authorized resume of
+        # release 100 itself plans, and the execution refuses the unit without writing.
+        world, _ = failed()
+        states, receipts = dict(world.states), dict(world.receipts)
+        plan = plan_promotion(world.ports, DEV, NEW_OP, requested=ref(100), resume=True,
+                              superseding=(declared(world),), receipt_digest=record_sha256)
+        self.assertEqual((plan.status, decision(plan).status), (PlanStatus.EXECUTABLE, Eligibility.ELIGIBLE))
+        report, writes = execute(world, plan)
+        self.assertEqual((report.unit(GO).outcome, writes), (UnitOutcome.REFUSED, []))
+        self.assertEqual((dict(world.states), dict(world.receipts)), (states, receipts))
+
     def test_the_binding_reaches_one_unit_and_leaves_the_other_as_it_was(self):
         # (m) again, on a release of two units: python3-14 has no hold and is promoted; go1-26 is held by
         # an operation authorized only for python3-14, and nothing of it is written.
@@ -381,6 +396,10 @@ class RuleTests(unittest.TestCase):
             ('one member held by another operation', (verified,),
              lambda world: hold(world, DEV_MEMBER, owned(OTHER_OP)), HELD),
             ('one member with no hold', (verified,), lambda world: hold(world, DEV_MEMBER, None), ()),
+            ('each member held by its own verified operation', (verified, (GO, OTHER_OP, ref(99))),
+             lambda world: hold(world, DEV_MEMBER, owned(OTHER_OP, pending=99)), ()),
+            ('each member held by an operation, one of them not verified', (verified,),
+             lambda world: hold(world, DEV_MEMBER, owned(OTHER_OP, pending=99)), HELD),
         )
         for name, superseded, change, reasons in cases:
             with self.subTest(case=name):
@@ -398,6 +417,25 @@ class RuleTests(unittest.TestCase):
                                         ('a text for the release', ((GO, OP, 'r100-a1'),), TypeError)):
             with self.subTest(case=name):
                 self.assertRaises(error, self.units, superseded)
+
+    def test_the_binding_decides_unit_held_in_hom_as_in_dev(self):
+        # The plan of HOM is read only (its execution is outside the first increment). The rule is the same:
+        # the unit of a HOM observation, the operation of its hold and the pending release.
+        world = World()
+        candidate = world.publish(release(101, units=(GO,)), environments=(DEV, HOM))
+        observation = UnitObservation(GO, HOM, tuple(ArtifactState(HOM, name, hold=owned()) for name in GO.unit.members),
+                                      tuple(StableObservation(HOM, name, None) for name in GO.unit.members))
+        facts = (candidate, world.approvals[candidate.ref, HOM], (observation,), world.policy[HOM], world.producers,
+                 world.quarantine, world.now)
+        for name, superseded, held in (('no binding', None, False), ('empty', (), True),
+                                       ('verified', ((GO, OP, ref(100)),), False),
+                                       ('another operation', ((GO, OTHER_OP, ref(100)),), True)):
+            with self.subTest(binding=name):
+                found = rules.evaluate(*facts, requested=candidate.ref, resume=True, superseded=superseded)
+                units = dict(rules.evaluate_units(*facts, requested=candidate.ref, resume=True,
+                                                  superseded=superseded))
+                self.assertEqual((BlockReason.UNIT_HELD in found.reasons, BlockReason.UNIT_HELD in units[GO].reasons),
+                                 (held, held))
 
     def test_the_binding_never_lifts_another_reason(self):
         # Quarantine, the watermark and the approval stay as they are: the binding only decides UNIT_HELD.
