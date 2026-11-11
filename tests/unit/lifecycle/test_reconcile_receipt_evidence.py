@@ -499,7 +499,7 @@ class RepairTests(unittest.TestCase):
                 self.assertEqual((found.classification, found.evidence, writes),
                                  (error_class(error), None, ['TerminalReceipts.record']))
                 self.assertEqual((found.receipt.state, found.receipt.receipt), (UNREADABLE, None))
-                self.assertIn('after the repair wrote', found.receipt.detail)
+                self.assertIn('The confirmation read of the event repair did not conclude', found.receipt.detail)
 
     def test_the_evidence_read_after_the_event_write_contradicts_the_receipt(self):
         world, reads = without_event(), []
@@ -515,7 +515,8 @@ class RepairTests(unittest.TestCase):
         self.assertEqual((found.classification, found.evidence, writes),
                          (ReconcileClass.CONFLICT, EvidenceVerdict.CONTRADICTORY, ['TerminalReceipts.record']))
         self.assertEqual((found.receipt.state, found.receipt.receipt), (CONTRADICTORY, None))
-        self.assertIn('after the repair wrote', found.receipt.detail)
+        self.assertIn('The confirmation read of the event repair found evidence that contradicts',
+                      found.receipt.detail)
 
     def test_the_final_states_are_written_and_the_receipt_stays_read(self):
         world = event_lost()

@@ -1020,8 +1020,8 @@ class _Reconciliation:
     def bound(self, result, receipt, release):
         """The evidence of a receipt that passed the checks of the entry. It is READ only if the record also
         binds the key it was read under and, when PROMOTED, the member digests of its release, and if the
-        evidence last read for the unit does not contradict it: a repair that writes the missing event reads
-        the evidence again, after the receipt and before nothing else."""
+        evidence last read for the unit does not contradict it: a repair that tries to write the missing
+        event reads the evidence again (the confirmation read of G2.2A), whatever the write answered."""
         unit = result.unit
         if (receipt.unit, receipt.op_id, receipt.environment, receipt.release) != (
                 unit, self.op_id, self.environment, release.ref):
@@ -1033,10 +1033,10 @@ class _Reconciliation:
                               'The PROMOTED receipt binds member digests other than its release.')
         if result.evidence is EvidenceVerdict.CONTRADICTORY:
             return _witnessed(result, ReceiptState.CONTRADICTORY,
-                              'The derived evidence read after the repair wrote contradicts the receipt.')
+                              'The confirmation read of the event repair found evidence that contradicts the receipt.')
         if result.evidence is None:
             return _witnessed(result, ReceiptState.UNREADABLE, (
-                'The derived evidence read after the repair wrote did not conclude or broke its contract.'))
+                'The confirmation read of the event repair did not conclude or broke its contract.'))
         return _witnessed(result, ReceiptState.READ, receipt=receipt)
 
     def unreadable(self, unit, receipt, error, read, evidence=None, note=''):
