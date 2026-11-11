@@ -815,7 +815,7 @@ def reconcile_operation(ports: LifecyclePorts, environment: Environment, *, op_i
     final states of its members still held with an eligible cause (G2.2B). Never writes
     stable, creates or changes a receipt, or releases any other hold.
 
-    Without ``op_id`` the operations are discovered from ``Hold.operation`` on the 16
+    Without ``op_id`` the operations are discovered from ``Hold.operation`` on the 18
     artifacts. REPAIR needs the same executor context as ExecutePromotion.
     """
     _typed(ports, LifecyclePorts, 'ports')

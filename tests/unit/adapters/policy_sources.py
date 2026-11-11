@@ -31,7 +31,7 @@ DEV_DOCUMENT = (
     b'  "enabled": true,\n'
     b'  "units": [\n'
     b'    {"unit": "go1-26", "members": ["go1-26", "go1-26-dev"]},\n'
-    b'    {"unit": "python3-14", "members": ["python3-14"]}\n'
+    b'    {"unit": "python3-14", "members": ["python3-14", "python3-14-dev"]}\n'
     b'  ],\n'
     b'  "soak_hours": 0\n'
     b'}\n'
@@ -73,9 +73,9 @@ INITIAL_DOCUMENTS = {
     QUARANTINE_FILE: QUARANTINE_DOCUMENT,
 }
 # Sizes and SHA-256 published in CL-08 §5.4, §6.4 and §7.5 (F14).
-INITIAL_SIZES = {DEV_FILE: 246, HOM_FILE: 129, PRODUCERS_FILE: 213, QUARANTINE_FILE: 69}
+INITIAL_SIZES = {DEV_FILE: 264, HOM_FILE: 129, PRODUCERS_FILE: 213, QUARANTINE_FILE: 69}
 INITIAL_SHA256 = {
-    DEV_FILE: '9e1aa69ddb021d3984dc7005896f9335006b019a690336e427e378b75a9af3ab',
+    DEV_FILE: '12ec6e5d8412087e53cd4b4d34eb94c764fe79c512169b63e7e2395b147ed7e4',
     HOM_FILE: 'f10f02fe653f469a443c4da26864e8a65fa83d167370af59940cfae8e160fa14',
     PRODUCERS_FILE: 'b8c78a184efd990752d522799e2ae444efb85a8aede40936af351dc4ea92794d',
     QUARANTINE_FILE: '00266fda6755350f4e0c3660478a16489fa9db2f9af143c260aadf4319198506',

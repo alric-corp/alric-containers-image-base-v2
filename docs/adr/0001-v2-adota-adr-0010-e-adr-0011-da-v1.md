@@ -34,8 +34,8 @@ contrato que a fonte ainda marca como não autorizado. O gate §2.4 de
 
 1. A V2 **adota como requisitos** o conteúdo normativo do ADR-0010 e do ADR-0011,
    na versão do SHA acima:
-   - **ADR-0010:** a fonte canônica única do membership, de 9 release units (7 pares
-     runtime/`-dev`, incluindo `nodejs22` e `nodejs24`, e 2 singletons Python), com
+   - **ADR-0010:** a fonte canônica única do membership, de 9 release units (no SHA, 7 pares
+     runtime/`-dev`, incluindo `nodejs22` e `nodejs24`, e 2 singletons Python; na V2, 9 pares desde a decisão do owner de 2026-11-10), com
      domínio puro, e as invariantes I1 a I4 (linhas 72 a 103).
    - **ADR-0011:** D-MEMBERSHIP, D-IDENTITY, D-TERMINAL, D-PERSISTENCE e D-LEASE de
      transição (linhas 86 a 137), as invariantes INV1 a INV8 (linhas 141 a 163), o
@@ -88,7 +88,7 @@ arquivo, linha 433).
 | 1 | ADR-0011 linhas 124 a 126 (D-PERSISTENCE): caminhos novos sob o segmento `/units/<unit_id>/` | `v2/<ENV>/receipts/<unit>/<op_id>.json` e `v2/<ENV>/evidence/<unit>/<op_id>/<KIND>.json`, com `KIND` em `STARTED`, `COMPLETED` e `FAILED` | G2 §8.1 item 3, `contrato-evidencias-g2.md` linhas 577 a 582 e 587; `adapters/s3_receipts.py` linhas 77 a 100; `EvidenceKind` em `lifecycle/model.py` linhas 356 a 361 |
 | 2 | ADR-0011 linhas 124 e 185 a 187 e anexo linhas 33 a 36: chaves da V1 preservadas (`releases/<rid>/{manifest,candidate}.json`, `events/r<run>-a<attempt>/...`, `promoted/<rid>.json`) | Não há chave da V1 a preservar: a V1 foi destruída e nenhum dado dela é lido, migrado ou adotado. O adapter não lê nem grava chave da V1. Os registros de release da V2 ainda não têm contrato (pendente) | CL-10 §1.1, `contrato-ambiente-aws-cl-10.md` linhas 24 e 25; CL-07 §A.2, `contrato-adapters-s3-cl-07.md` linha 61; CL-07 §B, linhas 171 a 173 |
 | 3 | ADR-0011 linha 126 e anexo linhas 41 a 47: create-once só sob `releases/*`, `promoted/*` e `events/*` | create-once sob `v2/*/receipts/*` e `v2/*/evidence/*`, imposto pela política do bucket de registros DEV; `v2/*/state/*` mutável por desenho | CL-10 §4.3, linhas 303 a 311 e 337; CL-07 §A.2, linha 62; G2 §8.1 item 3, linha 593 |
-| 4 | Anexo linhas 33 a 36 e 45 (`state/<framework>.json`) | `v2/<ENV>/state/<artifact>.json`, um por artefato do catálogo (16) | CL-07 §A.2, linha 53; `adapters/s3_states.py` linha 33 |
+| 4 | Anexo linhas 33 a 36 e 45 (`state/<framework>.json`) | `v2/<ENV>/state/<artifact>.json`, um por artefato do catálogo (18 desde a decisão do owner de 2026-11-10; 16 na base `573cbfe`) | CL-07 §A.2, linha 53; `adapters/s3_states.py` linha 33 |
 | 5 | Anexo linhas 48 e 99 a 101 (A.1 e A.3): `releases/<rid>/units/<unit_id>/ops/<op_id>/receipt.json` | `v2/<ENV>/receipts/<unit>/<op_id>.json`. A release não está na chave: o `op_id` fixa uma, e produtor e release ficam no conteúdo | G2 §8.1 item 3, linhas 586 e 591; `adapters/s3_receipts.py` linhas 89 a 90 |
 | 6 | Anexo linha 49: `events/<op_id>/units/<unit_id>/{started,completed,failed}.json` | `v2/<ENV>/evidence/<unit>/<op_id>/<KIND>.json`. A grafia `completed.json` é `RecordIntegrityError` | G2 §8.1 item 3, linha 587; `adapters/s3_receipts.py` linhas 103 a 120 |
 | 7 | Anexo linha 47: recibo agregado `promoted/<rid>.json`, all-or-nothing | A V2 não define chave nem adapter para o agregado v2 persistido: está fora de escopo | `lifecycle/usecases.py` linhas 18 a 20 |
@@ -132,7 +132,7 @@ conformidade completa; o limite de cada linha diz o que ela **não** cobre.
 
 | Requisito adotado | Estado na V2 | Fonte na base | Limite |
 | --- | --- | --- | --- |
-| ADR-0010 D1: 9 units, 16 artifacts, ordem canônica | Presente | [`catalog/units.py`](../../src/distroless_factory/catalog/units.py) linhas 17 a 34; [`test_release_units_contract.py`](../../tests/contracts/test_release_units_contract.py) linhas 60 a 71 | Prova a lista no código, não a confirmação do owner da DEC-09 |
+| ADR-0010 D1: 9 units, 16 artifacts (18 desde a decisão do owner de 2026-11-10), ordem canônica | Presente | [`catalog/units.py`](../../src/distroless_factory/catalog/units.py) linhas 17 a 34; [`test_release_units_contract.py`](../../tests/contracts/test_release_units_contract.py) linhas 60 a 71 | Prova a lista no código, não a confirmação do owner da DEC-09 |
 | ADR-0010 I1: cobertura exata e disjunta | Presente | `check_coverage` em `catalog/units.py` linhas 37 a 50, que reporta faltantes, desconhecidos e repetidos; no contrato, [`test_release_units_contract.py`](../../tests/contracts/test_release_units_contract.py) linhas 72 a 80 (aceita o catálogo exato; recusa um artefato a menos e um desconhecido a mais); a repetição é coberta por [`test_units.py`](../../tests/unit/catalog/test_units.py) linhas 89 a 94 | Cobre o que passa por `check_coverage`; uma receita nova só é pega se o chamador a passar por ela. Os testes do arquivo de contrato não cobrem repetição |
 | ADR-0010 I2: equivalência com o manifesto v1 | Presente contra uma fixture da V1 | `test_all_511_accepted_selections_match_the_v1_oracle`, linha 86 do mesmo teste: compara membros e ordem das units das 511 seleções | Equivale à fixture `tests/fixtures/v1/release-units/accepted.json`, não ao manifesto vivo da V1 nem aos bytes do manifesto |
 | ADR-0010 I3: domínio puro e acíclico | Presente | `PURE_CAPABILITIES` (linha 22) e os testes de fronteira em [`test_boundaries.py`](../../tests/architecture/test_boundaries.py) a partir da linha 149 | Verifica imports; não prova ausência de efeito por outro caminho |

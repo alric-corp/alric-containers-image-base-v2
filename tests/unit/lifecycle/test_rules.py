@@ -367,7 +367,7 @@ class IsolationRulesTests(RuleCase):
             execution_units(operation(candidate, Environment.HOM, units=(GO,)), candidate,
                             self.decisions(candidate, environment=Environment.HOM),
                             gates(release(units=(GO,))), global_gates_passed=True)
-        self.assertEqual(len(candidate.images), 3)
+        self.assertEqual(len(candidate.images), 4)
 
     def test_lc_48_v1_all_unit_hold_vs_v2_failure_does_not_poison_other_unit(self):
         candidate = release(units=(GO, PY))
@@ -1011,7 +1011,8 @@ class RecoveryRulesTests(RuleCase):
         self.assertTrue(aggregate_ready(candidate, Environment.HOM, receipts, observed, evidence))
         self.assertFalse(aggregate_ready(candidate, Environment.HOM, receipts[:1], observed, evidence[:1]))
         self.assertFalse(aggregate_ready(candidate, Environment.HOM, receipts, observed, ()))
-        drifted = (observed[0], replace(observed[1], stable=(replace(observed[1].stable[0], digest=digest(77)),)))
+        drifted = (observed[0], replace(observed[1], stable=(replace(observed[1].stable[0], digest=digest(77)),
+                                                             *observed[1].stable[1:])))
         self.assertFalse(aggregate_ready(candidate, Environment.HOM, receipts, drifted, evidence))
         self.assertFalse(aggregate_ready(candidate, Environment.HOM, receipts,
                                          observations(candidate, Environment.HOM, current=candidate,

@@ -99,11 +99,24 @@
               "artifact": "python3-14",
               "digest": null,
               "environment": "DEV"
+            },
+            {
+              "artifact": "python3-14-dev",
+              "digest": null,
+              "environment": "DEV"
             }
           ],
           "states": [
             {
               "artifact": "python3-14",
+              "current": null,
+              "digest": null,
+              "environment": "DEV",
+              "hold": null,
+              "watermark": null
+            },
+            {
+              "artifact": "python3-14-dev",
               "current": null,
               "digest": null,
               "environment": "DEV",
@@ -148,6 +161,11 @@
             "artifact": "python3-14",
             "build_tag": "191026-1200-r100-a1",
             "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002720"
+          },
+          {
+            "artifact": "python3-14-dev",
+            "build_tag": "191026-1200-r100-a1",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002721"
           }
         ],
         "ref": {
@@ -255,10 +273,13 @@
       {
         "confirmed": [
           "hold:python3-14",
+          "hold:python3-14-dev",
           "stable:python3-14",
+          "stable:python3-14-dev",
           "receipt",
           "event",
-          "state:python3-14"
+          "state:python3-14",
+          "state:python3-14-dev"
         ],
         "effects": "CONFIRMED",
         "holds": [],
@@ -272,12 +293,16 @@
             [
               "python3-14",
               "sha256:0000000000000000000000000000000000000000000000000000000000002720"
+            ],
+            [
+              "python3-14-dev",
+              "sha256:0000000000000000000000000000000000000000000000000000000000002721"
             ]
           ],
           "environment": "DEV",
           "failed_phase": null,
           "op_id": "op-promote-r200-a1",
-          "record_sha256": "b4e0264c607af51a0a606a09d0abac243bdee6c4060b2ad4b9a241b7f03b1c0d",
+          "record_sha256": "ee96b07e4e3a8466d06295b428b7da45df6562da7f1354636d2109e349d80009",
           "release": {
             "producer": {
               "owner_id": 10,
@@ -382,11 +407,24 @@
             "artifact": "python3-14",
             "digest": null,
             "environment": "DEV"
+          },
+          {
+            "artifact": "python3-14-dev",
+            "digest": null,
+            "environment": "DEV"
           }
         ],
         "states": [
           {
             "artifact": "python3-14",
+            "current": null,
+            "digest": null,
+            "environment": "DEV",
+            "hold": null,
+            "watermark": null
+          },
+          {
+            "artifact": "python3-14-dev",
             "current": null,
             "digest": null,
             "environment": "DEV",
@@ -431,6 +469,11 @@
           "artifact": "python3-14",
           "build_tag": "191026-1200-r100-a1",
           "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002720"
+        },
+        {
+          "artifact": "python3-14-dev",
+          "build_tag": "191026-1200-r100-a1",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002721"
         }
       ],
       "ref": {
@@ -617,6 +660,30 @@
         "op_id": "op-promote-r200-a1",
         "result": "PASSED",
         "sequence": 3
+      },
+      {
+        "environment": "DEV",
+        "evidence": null,
+        "gates": [
+          {
+            "detail": null,
+            "gate": "TRUST",
+            "status": "PASSED"
+          },
+          {
+            "detail": null,
+            "gate": "SCAN",
+            "status": "PASSED"
+          }
+        ],
+        "image": {
+          "artifact": "python3-14-dev",
+          "build_tag": "191026-1200-r100-a1",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002721"
+        },
+        "op_id": "op-promote-r200-a1",
+        "result": "PASSED",
+        "sequence": 4
       }
     ],
     "channel": "NOT_PROVIDED"

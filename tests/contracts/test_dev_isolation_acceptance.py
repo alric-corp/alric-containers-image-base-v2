@@ -404,8 +404,8 @@ class DemonstrationTests(AcceptanceCase):
                     self.assertEqual(self.held_as(self.state_writes(s3, name)), [(HoldCause.WRITE_IN_PROGRESS, OP),
                                                                                  'final'])
                     self.assertEqual(len(listing(s3.bucket, state_key(name))), 3)  # r99, hold, final
-        self.assertEqual(self.counts(s3, *UNITS), {'adapter': (8, 3, 3), 'transport': (8, 3, 3),
-                                                   'accepted': (8, 3, 3)})
+        self.assertEqual(self.counts(s3, *UNITS), {'adapter': (12, 3, 3), 'transport': (12, 3, 3),
+                                                   'accepted': (12, 3, 3)})
         # The S3 run never touched the application fakes of the two persisted ports.
         self.assertEqual((s3.world.receipts, s3.world.events, s3.world.states), ({}, {}, s3.seed))
         groups, _ = self.reconcile((fake, s3), INSPECT)
@@ -458,7 +458,7 @@ class DemonstrationTests(AcceptanceCase):
                          [(HoldCause.WRITE_IN_PROGRESS, OP), (HoldCause.INCOMPLETE_OPERATION, OP)])
         self.assertEqual(s3.world.stable[DEV, 'python3-13'], OLDER.image('python3-13').digest)
         # A FAILED receipt gets no event in the I1 baseline (G2 §4.1).
-        self.assertEqual(self.counts(s3, PY13), {'adapter': (2, 1, 0), 'transport': (2, 1, 0), 'accepted': (2, 1, 0)})
+        self.assertEqual(self.counts(s3, PY13), {'adapter': (4, 1, 0), 'transport': (4, 1, 0), 'accepted': (4, 1, 0)})
         groups, _ = self.reconcile((fake, s3), INSPECT)
         self.assertEqual(self.classified(groups, PY13), (ReconcileClass.FAILED, EvidenceVerdict.ABSENT, ()))
         groups, writes = self.reconcile((fake, s3), REPAIR)
@@ -476,13 +476,14 @@ class DemonstrationTests(AcceptanceCase):
         self.assert_go_complete(s3)
         python = s3.report.unit(PY13)
         self.assertEqual((python.outcome, python.phase, python.receipt, python.unknown),
-                         (UnitOutcome.UNRESOLVED, OperationPhase.READ_BACK, None, ('stable:python3-13',)))
-        self.assertEqual(self.held_as(python.holds), [(HoldCause.WRITE_IN_PROGRESS, OP)])
+                         (UnitOutcome.UNRESOLVED, OperationPhase.READ_BACK, None,
+                          ('stable:python3-13', 'stable:python3-13-dev')))
+        self.assertEqual(self.held_as(python.holds), [(HoldCause.WRITE_IN_PROGRESS, OP)] * 2)
         first = next(i for i, call in enumerate(s3.window()) if call[0] == 'ImageRegistry.write_stable'
                      and call[2].artifact == 'python3-13')
         self.assertEqual(sum(call[0] == 'ImageRegistry.read_stable' and call[2] == 'python3-13'
                              for call in s3.window()[first:]), READ_BACK_ATTEMPTS)
-        self.assertEqual(self.counts(s3, PY13), {'adapter': (1, 0, 0), 'transport': (1, 0, 0), 'accepted': (1, 0, 0)})
+        self.assertEqual(self.counts(s3, PY13), {'adapter': (2, 0, 0), 'transport': (2, 0, 0), 'accepted': (2, 0, 0)})
         groups, _ = self.reconcile((fake, s3), INSPECT)
         self.assertEqual(self.classified(groups, PY13), (ReconcileClass.INCOMPLETE, EvidenceVerdict.ABSENT, ()))
         groups, writes = self.reconcile((fake, s3), REPAIR)
@@ -502,14 +503,14 @@ class PersistenceFailureTests(AcceptanceCase):
                 python = report.unit(PY13)
                 self.assertEqual((python.outcome, python.phase, python.receipt.status),
                                  (UnitOutcome.PROMOTED, OperationPhase.EVIDENCE, TerminalStatus.PROMOTED))
-                self.assertEqual(self.held_as(python.holds), [(HoldCause.WRITE_IN_PROGRESS, OP)])
+                self.assertEqual(self.held_as(python.holds), [(HoldCause.WRITE_IN_PROGRESS, OP)] * 2)
                 self.assertIn(f"create: put_if_absent '{receipt_key(PY13)}': response lost", python.reasons[0])
                 creates = [call[1] for call in s3.calls
                            if call[0] == 'TerminalReceipts.create' and call[1].unit == PY13]
                 self.assertEqual(len(creates), 1 if applied else 2)
                 self.assertTrue(all(item == creates[0] for item in creates))  # same object, completed_at included
-                self.assertEqual(self.counts(s3, PY13), {'adapter': (1, len(creates), 0),
-                                                         'transport': (1, len(creates), 0), 'accepted': (1, 1, 0)})
+                self.assertEqual(self.counts(s3, PY13), {'adapter': (2, len(creates), 0),
+                                                         'transport': (2, len(creates), 0), 'accepted': (2, 1, 0)})
                 # CL-06 item 6, three levels: one request per transport call; at most one conditional write per
                 # create; at most two creates by the use case. Every create enumerates first; only an accepted
                 # write is enumerated again and read by versionId (page_size=1: one page per enumeration).
@@ -532,12 +533,12 @@ class PersistenceFailureTests(AcceptanceCase):
                 python = report.unit(PY13)
                 self.assertEqual((python.outcome, python.phase, python.receipt.status, python.unknown),
                                  (UnitOutcome.UNRESOLVED, OperationPhase.EVIDENCE, TerminalStatus.PROMOTED, ('event',)))
-                self.assertEqual(self.held_as(python.holds), [(HoldCause.INCOMPLETE_OPERATION, OP)])
+                self.assertEqual(self.held_as(python.holds), [(HoldCause.INCOMPLETE_OPERATION, OP)] * 2)
                 self.assertIn(f"record: put_if_absent '{event_key(PY13)}': response lost", python.reasons[0])
                 self.assertEqual(self.held_as(self.state_writes(s3, 'python3-13')),
                                  [(HoldCause.WRITE_IN_PROGRESS, OP), (HoldCause.INCOMPLETE_OPERATION, OP)])
-                self.assertEqual(self.counts(s3, PY13), {'adapter': (2, 1, 1), 'transport': (2, 1, 1),
-                                                         'accepted': (2, 1, int(applied))})
+                self.assertEqual(self.counts(s3, PY13), {'adapter': (4, 1, 1), 'transport': (4, 1, 1),
+                                                         'accepted': (4, 1, int(applied))})
                 self.assert_event_then_states((fake, s3), PY13, event_absent=not applied)
 
     def test_a2_05_denied_hold_write_never_reaches_the_registry(self):
@@ -568,19 +569,21 @@ class PersistenceFailureTests(AcceptanceCase):
         self.assertEqual((python.outcome, python.phase, python.receipt.status, python.unknown),
                          (UnitOutcome.UNRESOLVED, OperationPhase.EVIDENCE, TerminalStatus.PROMOTED,
                           ('state:python3-13',)))
-        self.assertEqual(self.held_as(python.holds), [(HoldCause.INCOMPLETE_OPERATION, OP)])
+        self.assertEqual(self.held_as(python.holds), [(HoldCause.INCOMPLETE_OPERATION, OP)] * 2)
         self.assertIn(f"write: get '{state_key('python3-13')}': status=403 code=AccessDenied", python.reasons[0])
         self.assertIn('write_accepted=True', python.reasons[0])
         self.assertEqual(self.held_as(self.state_writes(s3, 'python3-13')),
                          [(HoldCause.WRITE_IN_PROGRESS, OP), 'final', (HoldCause.INCOMPLETE_OPERATION, OP)])
-        self.assertEqual(self.counts(s3, PY13), {'adapter': (3, 1, 1), 'transport': (3, 1, 1), 'accepted': (3, 1, 1)})
+        # python3-13: hold, final, re-hold; python3-13-dev: hold, re-hold (its final write never starts).
+        self.assertEqual(self.counts(s3, PY13), {'adapter': (5, 1, 1), 'transport': (5, 1, 1), 'accepted': (5, 1, 1)})
         groups, _ = self.reconcile((fake, s3), INSPECT)
         self.assertEqual(self.classified(groups, PY13),
                          (ReconcileClass.PROMOTED_INCOMPLETE, EvidenceVerdict.CONSISTENT, ()))
         groups, writes = self.reconcile((fake, s3), REPAIR)
         self.assertEqual((self.classified(groups, PY13), writes), ((ReconcileClass.COMPLETE, EvidenceVerdict.CONSISTENT,
-                                                                    ('state:python3-13',)),
-                                                                   [('S3.put', state_key('python3-13'))]))
+                                                                    ('state:python3-13', 'state:python3-13-dev')),
+                                                                   [('S3.put', state_key('python3-13')),
+                                                                    ('S3.put', state_key('python3-13-dev'))]))
         self.assertEqual(self.reconcile((fake, s3), REPAIR)[1], [])
 
     def assert_event_then_states(self, runs, unit, *, event_absent):
@@ -637,11 +640,13 @@ class RepairSeparationTests(AcceptanceCase):
         self.assertEqual((second.unit(GO).outcome, second.unit(PY).outcome), (UnitOutcome.REFUSED,
                                                                                UnitOutcome.UNRESOLVED))
         groups, writes = self.reconcile(runs, REPAIR, op_id=None)
-        self.assertEqual(writes, [('S3.put_if_absent', event_key(GO, OP)), ('S3.put', state_key('python3-14'))])
+        self.assertEqual(writes, [('S3.put_if_absent', event_key(GO, OP)), ('S3.put', state_key('python3-14')),
+                                  ('S3.put', state_key('python3-14-dev'))])
         self.assertEqual(self.classified(groups, GO, OP),
                          (ReconcileClass.PROMOTED_INCOMPLETE, EvidenceVerdict.CONSISTENT, ('event',)))
         self.assertEqual(self.classified(groups, PY, OP_B),
-                         (ReconcileClass.COMPLETE, EvidenceVerdict.CONSISTENT, ('state:python3-14',)))
+                         (ReconcileClass.COMPLETE, EvidenceVerdict.CONSISTENT,
+                          ('state:python3-14', 'state:python3-14-dev')))
         groups, writes = self.reconcile(runs, REPAIR, op_id=None)
         self.assertEqual(writes, [('S3.put', state_key('go1-26')), ('S3.put', state_key('go1-26-dev'))])
         self.assertEqual(self.classified(groups, GO, OP),

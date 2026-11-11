@@ -23,6 +23,8 @@ from distroless_factory import cli
 from distroless_factory.cli import main, version_line
 
 GO = ReleaseUnit('go1-26', 'go1-26-dev')
+# A one-member unit, which the model allows: the stand-in keeps the CLI rendering of a unit without dev
+# covered, although the real python3-14 has a -dev since #122 (IntegratedCatalogTests uses the real catalog).
 PYTHON = ReleaseUnit('python3-14')
 ISSUES = (SelectionIssue(IssueCode.UNKNOWN_NAME, 'ruby3', 'ruby3 is not a catalog artifact'),
           SelectionIssue(IssueCode.INCOMPLETE_UNIT, 'go1-26', 'go1-26 also needs go1-26-dev'))
@@ -153,14 +155,15 @@ class IntegratedCatalogTests(unittest.TestCase):
             status = main(list(argv))
         return status, out.getvalue(), err.getvalue()
 
-    def test_list_reports_nine_units_covering_sixteen_artifacts(self):
+    def test_list_reports_nine_units_covering_eighteen_artifacts(self):
         status, out, err = self.run_domain('units', 'list', '--format', 'json')
         self.assertEqual((status, err), (0, ''))
         units = json.loads(out)['units']
         self.assertEqual(len(units), 9)
-        self.assertEqual(sum(len(unit['members']) for unit in units), 16)
-        self.assertEqual([unit['unit_id'] for unit in units if unit['dev'] is None],
-                         ['python3-13', 'python3-14'])
+        self.assertEqual(sum(len(unit['members']) for unit in units), 18)
+        self.assertEqual([unit['unit_id'] for unit in units if unit['dev'] is None], [])
+        self.assertEqual([unit['dev'] for unit in units if unit['unit_id'].startswith('python3-')],
+                         ['python3-13-dev', 'python3-14-dev'])
 
     def test_validate_accepts_a_pair_and_refuses_half_of_one(self):
         self.assertEqual(self.run_domain('units', 'validate', 'go1-26-dev', 'go1-26')[0], 0)

@@ -93,14 +93,14 @@ Algumas regras dependem só dos argumentos: a presença, os padrões, `--operati
 
 | Modo | Lê | Escreve | Gates do destino | Fonte |
 | --- | --- | --- | --- | --- |
-| `inspect` | os estados dos 16 artefatos, os recibos, o histórico, a evidência, o `stable` e o registro da release | nada | nunca rodam | {CL05 §5.3:179}, {CL09 §6.2:476}, {KI06 §7:100} |
+| `inspect` | os estados dos 18 artefatos, os recibos, o histórico, a evidência, o `stable` e o registro da release | nada | nunca rodam | {CL05 §5.3:179}, {CL09 §6.2:476}, {KI06 §7:100} |
 | `repair` | o mesmo | só três coisas: o re-hold conservador de um `FAILED` cujo hold sumiu (I1); o evento terminal ausente de um `PROMOTED` (G2.2A); os estados finais dos membros ainda em hold próprio elegível (G2.2B). Nunca o `stable`, um recibo, o hold de outra operação nem o hold da V1 | rodam antes, e o reparo só roda com `gates.passed` `true` | {CL05 §5.3:180}, {UC:812-816}, {CL09 §10.1:844}, {CL09 §6.2:475}, {CL09 §7.4:583} |
 
 O `repair` é comando de escrita. Ele exige `--window` igual a `authorized_window`, `clock = "system"` e `records.base_prefix = ""`. Qualquer violação é saída 2, antes de qualquer chamada AWS {CL09 §3.3:132-139}.
 
 ### 1.3 Descoberta e `--operation`
 
-- **Sem `--operation`**, a CLI reconcilia as operações que têm hold nos 16 artefatos. Um hold sem `operation` vira `V1_HOLD` {UC:838-853}, {CL05 §3:102}.
+- **Sem `--operation`**, a CLI reconcilia as operações que têm hold nos 18 artefatos. Um hold sem `operation` vira `V1_HOLD` {UC:838-853}, {CL05 §3:102}.
   - Uma operação sem hold não é descoberta: a concluída, a superada, a `FAILED` cujos holds sumiram ou a que nunca existiu. Ela só aparece com `--operation` {KI30 §8.5:301}.
 - **Com `--operation` de uma operação sem hold e sem recibo**, todas as unidades saem `NOT_STARTED`, e a saída é 0, se nenhuma leitura falhar e nenhuma evidência da operação aparecer {UC:901-903}, {UC:943-952}.
   - O resultado é o mesmo para uma operação nunca iniciada, para uma substituída sem recibo e para um `op_id` digitado errado. A saída 0 não prova que a operação existiu.

@@ -575,7 +575,7 @@ class EnumerationIdentityRegressionTests(unittest.TestCase):
 
     def test_receipt_payload_for_another_unit_is_rejected_without_filter_or_write(self):
         foreign = replace(RECEIPT, unit=UnitId.parse('python3-13'),
-                          digests=(('python3-13', 'sha256:' + 'c' * 64),))
+                          digests=(('python3-13', 'sha256:' + 'c' * 64), ('python3-13-dev', 'sha256:' + 'd' * 64)))
         body = encode_receipt(foreign)
         for method, args in (('read', (ENV, UNIT, OP)), ('history', (ENV, UNIT)),
                              ('create', (RECEIPT,))):
@@ -866,7 +866,8 @@ class RemoteBoundaryRegressionTests(unittest.TestCase):
     def test_read_history_and_evidence_bind_every_key_identity_dimension(self):
         receipt_changes = (
             {'environment': Environment.HOM},
-            {'unit': UnitId('python3-13'), 'digests': (('python3-13', 'sha256:' + 'c' * 64),)},
+            {'unit': UnitId('python3-13'), 'digests': (('python3-13', 'sha256:' + 'c' * 64),
+                                                        ('python3-13-dev', 'sha256:' + 'd' * 64))},
             {'op_id': OperationId.parse('op-promote-r201-a1')},
         )
         event_changes = (

@@ -13,10 +13,10 @@ run "repositories_match_the_contract" {
 
   assert {
     condition = (
-      length(module.image_base_repository) == 16 &&
+      length(module.image_base_repository) == 18 &&
       toset(keys(module.image_base_repository)) == toset(jsondecode(file("${path.module}/../catalog/artifacts.json")))
     )
-    error_message = "One image-base repository per artifact of infra/catalog/artifacts.json, sixteen in total."
+    error_message = "One image-base repository per artifact of infra/catalog/artifacts.json, eighteen in total."
   }
 
   assert {
@@ -38,7 +38,7 @@ run "repositories_match_the_contract" {
         repository.settings.lifecycle_repository == repository.name
       )
     ])
-    error_message = "All 17 repositories: immutable tags except exactly stable, AES256, scan on push, no force delete, lifecycle on the same repository."
+    error_message = "All 19 repositories: immutable tags except exactly stable, AES256, scan on push, no force delete, lifecycle on the same repository."
   }
 
   assert {

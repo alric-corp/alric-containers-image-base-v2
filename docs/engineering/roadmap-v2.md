@@ -30,7 +30,7 @@ Fora da definição de pronto, por decisão separada: paralelismo físico por un
 | Capacidade | Situação | Evidência |
 | --- | --- | --- |
 | Fundação Python, arquitetura, CLI (`units list/validate`) | concluída localmente | CL-01 a CL-03 |
-| Catálogo de 9 unidades e 16 artefatos | concluído | CO-01, KI-01 |
+| Catálogo de 9 unidades e 16 artefatos (18 desde a decisão do owner de 2026-11-10, #122) | concluído | CO-01, KI-01 |
 | Regras de seleção, elegibilidade e isolamento DEV | concluídas | CO-02 (`4269409`) |
 | Casos de uso DEV (plan, execute, reconcile) | validados sobre portas simuladas | CL-05B I1, G2.1, G2.2A, G2.2B |
 | Modelo S3 de referência (offline, só testes) | integrado | KI-04 (`d88d390`) |
@@ -95,7 +95,7 @@ IDs estáveis: `M1-xx` persistência, `M2-xx` execução, `M3-xx` AWS, `M4-xx` o
 | ID | Capacidade | Existe hoje | Falta | Depende de | Papel | Etapa | Pronto quando |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | M3-01 | **Inventário de ambiente limpo**, só leitura, antes do primeiro apply: nomes livres; roles e trusts remanescentes, inclusive trusts de `token.actions.githubusercontent.com` não aprovadas (a operator V2 é comparada integralmente com a trust registrada) e a `github-actions-pipeline` que confiava em `repo:AlricDev/*` com `IAMFullAccess`; buckets e repositórios da V1; backend do Terraform da V1; bucket de analytics; trails | — | perfil de leitura indicado pelo owner | Owner | Kiro (KI-09) | AWS-1 | relatório sem colisão nem trust pendurada, ou decisão do owner sobre cada achado |
-| M3-02 | **Fundação DEV em Terraform** (CL-10): backend de estado; bucket de registros; buckets de conformidade; 16 repositórios `image-base-<artefato>` e um de conformidade; role `distroless-v2-dev-conformance`; operator externa com uma inline | — | CL-10 → Terraform Kiro → revisão Codex → gate CO-06 com driver → apply owner → read-back com conferência independente | M3-01 | Kiro → Codex → Owner | AWS-1 | cada recurso/política conferido; leitura coletada pelo autor não substitui a conferência independente |
+| M3-02 | **Fundação DEV em Terraform** (CL-10): backend de estado; bucket de registros; buckets de conformidade; 18 repositórios `image-base-<artefato>` e um de conformidade; role `distroless-v2-dev-conformance`; operator externa com uma inline | — | CL-10 → Terraform Kiro → revisão Codex → gate CO-06 com driver → apply owner → read-back com conferência independente | M3-01 | Kiro → Codex → Owner | AWS-1 | cada recurso/política conferido; leitura coletada pelo autor não substitui a conferência independente |
 | M3-03 | Identidade e janelas: perfis de leitura/conformance para agentes e perfil de web identity no runner da operator, com sessão nomeada; autorização escrita do owner por janela; conferência da identidade no início de cada sessão | — | texto de autorização (CL-10, CL-11) | M3-02 | Owner | AWS-1 | janela autorizada registrada no quadro |
 | M3-04 | Fonte das imagens: a própria V2 (M2-03); não existe fonte na V1 | — | — | M2-03 | — | AWS-2 | imagens da V2 no ECR DEV da V2 |
 | M3-05 | **Conformidade hospedada do S3**: os dois adapters sobre o transporte boto3 no bucket de conformidade (create condicional e 412, PUT condicional sobre marcador corrente, recusa do PUT sem condição pela política, paginação real de versões, marcadores, versão `null`, 403 de permissão ausente, releitura dos estados) | modelo offline | CL-11 → KI-08 | M1-08, M3-02, M3-03 | Kiro | AWS-1 | relatório hospedado com cada hipótese do KI-03 e do KI-04 classificada |
@@ -170,7 +170,7 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 | Janela de conformidade hospedada: quem, com a role de conformidade, em quais buckets e prefixos (CL-11) | M3-05 | AWS-1, passo 5 |
 | D8j: boto3 como dependência opcional (`aws`); o núcleo continua sem dependência | M1-08, driver S3 da CO-06 | antes de implementar o driver; Terraform offline pode avançar |
 | D5: só a V2 como produtor aceito, confirmada pelo owner em 2026-10-26, opção A (#12 §10) | M1-04, M1-07 | início CO-05, como CL-08 §14; criação da role para o repositório não confirma a política de produtores por inferência |
-| Política DEV: `python3-14` e soak 0 | conteúdo inicial de promoção | antes da demonstração/política operacional; não são gate novo para implementar o loader da CO-05. Soak permanece mecanismo de espera; não descobre consumidores nem retira quarentena automaticamente |
+| Política DEV: `python3-14` e soak 0 (ampliada em 2026-11-10 para as nove unidades do catálogo, #122) | conteúdo inicial de promoção | antes da demonstração/política operacional; não são gate novo para implementar o loader da CO-05. Soak permanece mecanismo de espera; não descobre consumidores nem retira quarentena automaticamente |
 | Controles da fundação: retenção P-3, Object Lock, KMS, eventos de dados P-6, provider P-7, proteções extras P-5 e namespace P-8 | M3-02, M4-10 | apply; as recomendações da CL-10 continuam propostas até confirmação. Nenhum trecho de decisão ausente é presumido |
 | D4: build por unidade no executor compartilhado ou em workflows próprios | M2-03 | AWS-2, passo 4 |
 | M2-10: quem produz a aprovação DEV | M2-05 | AWS-2, passo 4 |

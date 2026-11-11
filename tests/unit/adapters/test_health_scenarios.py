@@ -179,13 +179,13 @@ class EveryReadingTests(unittest.TestCase):
                                          ('SD-03', Outcome.NOT_APPLICABLE)})
 
     def test_every_artifact_of_the_catalog_has_a_class(self):
-        # SC-04: 16 artifacts, none without class.
+        # SC-04: 18 artifacts, none without class.
         for name, report in self.reports.items():
             with self.subTest(scenario=name):
-                self.assertEqual(len(report.catalog), 16)
+                self.assertEqual(len(report.catalog), 18)
                 self.assertNotIn('MISSING', dict(report.catalog).values())
                 summary = next(item for item in report.findings if item.signal == 'SC-04' and item.subject == 'DEV')
-                self.assertEqual(sum(count for _, count in summary.detail), 16)
+                self.assertEqual(sum(count for _, count in summary.detail), 18)
 
     def test_known_states_are_sl03_findings_and_never_events(self):
         report = self.reports['H-4.em-quarentena']

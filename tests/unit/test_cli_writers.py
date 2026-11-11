@@ -208,7 +208,8 @@ class ApproveTests(unittest.TestCase):
         # A release of a different unit (python3-14) registered under the same ref: the approval
         # refuses because the unit is not go1-26.
         from distroless_factory.adapters.release_codec import encode_release as enc
-        py = Release(REF, 'a' * 40, (ImageCandidate('python3-14', 'sha256:' + '1' * 64, BuildTag(STAMP, RID)),))
+        py = Release(REF, 'a' * 40, (ImageCandidate('python3-14', 'sha256:' + '1' * 64, BuildTag(STAMP, RID)),
+                                     ImageCandidate('python3-14-dev', 'sha256:' + '2' * 64, BuildTag(STAMP, RID))))
         bucket = FakeBucket(page_size=1)
         bucket.put_object('v2/DEV/releases/1424800881-178685987/r42346308351-a1.json', enc(py, RECORD['provenance']))
         adapter = S3ReleaseRecords(ModelTransport(bucket), Environment.DEV)
