@@ -87,7 +87,7 @@ e os ajustes de caminho); confira pelo `git show` do commit desta entrega.
 | --- | --- | --- |
 | apko (imagem) | `cgr.dev/chainguard/apko@sha256:7fcdcd1ca1fb1e4601fac698458d1b0d6cde7d9e7f0e3cca733aee894889f2e6` | V1 `validate-apko-images.yml` |
 | melange (imagem) | `cgr.dev/chainguard/melange@sha256:15dd85c0e35c099e4142c463d8479da769f319f01ab0f9e6ff427f79d63091f9` | V1 `validate-apko-images.yml` |
-| Trivy | `v0.72.0`, via `aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567` (v0.3.1) | V1 `actions/setup-trivy/action.yml` |
+| Trivy | `v0.76.2`, via `aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567` (v0.3.1) | V1 `actions/setup-trivy/action.yml` |
 | boto3 / botocore / urllib3 | `1.43.114` / `1.43.114` / `2.8.0` (pinos `[aws]` do `pyproject.toml`) | publicação pela API assinada do ECR, sem cliente de registry |
 | actions/checkout | `@3d3c42e5aac5ba805825da76410c181273ba90b1` (v7.0.1) | V2 `ci.yml` |
 | actions/setup-python | `@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0` (v7.1.0) | V2 `ci.yml` |

@@ -805,10 +805,14 @@ jobs:
         if: ${{ vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
         timeout-minutes: 30
         env:
-          # The vulnerability database repository, pinned explicitly: Trivy v0.72.0 defaults to
+          # The vulnerability database repository, pinned explicitly: Trivy defaults to
           # mirror.gcr.io/aquasec/trivy-db:2 first, then ghcr.io. Pin the ghcr.io source so the
           # recorded origin is the one actually used (aquasecurity/trivy-db).
           TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db:2
+          # The Java index database, pinned the same way (aquasecurity/trivy-java-db). The scan runs
+          # with --skip-java-db-update, so without this database any image with a jar made Trivy
+          # end with exit 1 (run 43024307652, java25: INDETERMINATE).
+          TRIVY_JAVA_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-java-db:1
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
@@ -866,6 +870,24 @@ jobs:
           db_sha="$(sudo sha256sum /opt/factory-v2/trivy-db/db/trivy.db | cut -d' ' -f1)"
           sudo install -m 0644 /opt/factory-v2/trivy-db/db/metadata.json "$work/metadata.json"
           db_meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("Version=%s UpdatedAt=%s NextUpdate=%s DownloadedAt=%s" % (d.get("Version"), d.get("UpdatedAt"), d.get("NextUpdate"), d.get("DownloadedAt")))' "$work/metadata.json")"
+          # The Java index database, fetched now (outside the confinement) into the SAME cache-dir
+          # as the scanner; the scan runs with --skip-java-db-update and no network. Trivy does NOT
+          # fail on a corrupt Java DB (it ends with exit 0 and no jar coverage), so the precondition
+          # is checked here, fail closed: metadata.json readable with Version 1, and the file
+          # present, non-trivial and with the SQLite header. Its sha256 is recorded and re-checked
+          # right before the confined runs (next step).
+          sudo /opt/factory-v2/bin/trivy image --download-java-db-only \
+            --cache-dir /opt/factory-v2/trivy-db --java-db-repository "$TRIVY_JAVA_DB_REPOSITORY" \
+            || fail "the Trivy Java database could not be fetched"
+          jdb=/opt/factory-v2/trivy-db/java-db
+          sudo chmod -R go+rX,go-w /opt/factory-v2/trivy-db
+          [ "$(sudo head -c 15 "$jdb/trivy-java.db")" = "SQLite format 3" ] || fail "the Trivy Java database is not a SQLite file"
+          [ "$(sudo stat -c %s "$jdb/trivy-java.db")" -ge 1048576 ] || fail "the Trivy Java database is truncated"
+          sudo install -m 0644 "$jdb/metadata.json" "$work/java-metadata.json"
+          java_meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("Version") == 1, "Java DB Version != 1"; print("Version=%s UpdatedAt=%s NextUpdate=%s DownloadedAt=%s" % (d.get("Version"), d.get("UpdatedAt"), d.get("NextUpdate"), d.get("DownloadedAt")))' "$work/java-metadata.json")" \
+            || fail "the Trivy Java database metadata is unreadable or not Version 1"
+          java_sha="$(sudo sha256sum "$jdb/trivy-java.db" | cut -d' ' -f1)"
+          echo "$java_sha" > "$work/java-db.sha256"
           # The Sigstore public-good trusted root, fetched now (outside the confinement) via cosign
           # TUF. WITHOUT --with-default-services, "trusted-root create" writes an EMPTY root (no
           # Fulcio, Rekor or CT log), and offline verification never passes; the flag populates it
@@ -889,6 +911,7 @@ jobs:
           {
             echo "option B: cosign ${COSIGN_PIN}, Trivy ${TRIVY_PIN} installed in /opt/factory-v2/bin"
             echo "Trivy DB origin ${TRIVY_DB_REPOSITORY} (fetched now), db sha256 ${db_sha}, ${db_meta}"
+            echo "Trivy Java DB origin ${TRIVY_JAVA_DB_REPOSITORY} (fetched now), java db sha256 ${java_sha}, ${java_meta}"
             echo "trusted root origin sigstore public-good TUF (--with-default-services), sha256 ${root_sha}"
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -915,8 +938,16 @@ jobs:
           [ -n "$inner_uid" ] && [ "$inner_uid" != 0 ] || { echo "::error::the tool would run as uid 0; setpriv did not drop privilege"; exit 1; }
           # Confirm the dropped uid still reads the sudo-installed DB and trusted root.
           wrap test -r /opt/factory-v2/trivy-db/db/trivy.db || { echo "::error::the dropped uid cannot read the Trivy DB"; exit 1; }
+          # The Java DB must be readable by the dropped uid, with the SQLite header and the sha256
+          # recorded when it was fetched: absent, unreadable or altered fails the step closed.
+          jdb=/opt/factory-v2/trivy-db/java-db
+          wrap test -r "$jdb/trivy-java.db" || { echo "::error::the dropped uid cannot read the Trivy Java DB"; exit 1; }
+          wrap test -r "$jdb/metadata.json" || { echo "::error::the dropped uid cannot read the Trivy Java DB metadata"; exit 1; }
+          [ "$(wrap head -c 15 "$jdb/trivy-java.db")" = "SQLite format 3" ] || { echo "::error::the Trivy Java DB read by the dropped uid is not SQLite"; exit 1; }
+          [ "$(wrap sha256sum "$jdb/trivy-java.db" | cut -d' ' -f1)" = "$(cat "$RUNNER_TEMP/option-b/java-db.sha256")" ] \
+            || { echo "::error::the Trivy Java DB changed since it was fetched"; exit 1; }
           wrap test -r /opt/factory-v2/trusted_root.json || { echo "::error::the dropped uid cannot read the trusted root"; exit 1; }
-          echo "no-network namespace proven: routes empty, interfaces: ${links}, inner uid ${inner_uid}, DB and trusted root readable"
+          echo "no-network namespace proven: routes empty, interfaces: ${links}, inner uid ${inner_uid}, DB, Java DB and trusted root readable"
 
       - name: GO/NO_GO 1 of 2 - reconcile --mode inspect
         timeout-minutes: 50

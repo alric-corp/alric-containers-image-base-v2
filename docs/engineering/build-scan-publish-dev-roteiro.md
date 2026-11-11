@@ -51,7 +51,7 @@ Dois jobs. `build-scan` sempre roda (sem AWS); `publish` só com `publish=true` 
    nas duas arquiteturas (`x86_64`, `aarch64`), imagem melange fixada por digest.
 3. **apko build** — para cada membro da unidade, OCI multi-arch (amd64+arm64) com SBOM; depois
    `oci_artifact.py prepare` embrulha o índice.
-4. **Trivy** — versão `v0.72.0` fixada; `scan_counts.py` roda uma varredura por arquitetura,
+4. **Trivy** — versão `v0.76.2` fixada; `scan_counts.py` roda uma varredura por arquitetura,
    grava `reports/<framework>/trivy-<arch>.json` e `evidence-<arch>.json` com os dígitos de
    índice/manifesto, o `exit_code` do Trivy e a contagem por severidade. Um achado **falha o
    job** (visibilidade); isso **não** é o gate SCAN da V2.

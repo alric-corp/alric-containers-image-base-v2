@@ -1925,11 +1925,55 @@ class OptionBWorkflowTests(unittest.TestCase):
         self.assertIn('ctlogs', self.INSTALL)
 
     def test_the_db_repository_is_explicit_and_recorded(self):
-        # Defect 4: v0.72.0 tries mirror.gcr.io first; pin the ghcr.io repository and record metadata.
+        # Defect 4: Trivy tries mirror.gcr.io first; pin the ghcr.io repository and record metadata.
         install_step = _step('Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root')
         self.assertEqual(install_step['env']['TRIVY_DB_REPOSITORY'], 'ghcr.io/aquasecurity/trivy-db:2')
         self.assertIn('--db-repository "$TRIVY_DB_REPOSITORY"', self.INSTALL)
         self.assertIn('metadata.json', self.INSTALL)
+
+    def test_the_java_db_is_fetched_outside_the_confinement_into_the_scanner_cache(self):
+        # Run 43024307652 (java25): the scan runs with --skip-java-db-update, so an image with a jar
+        # and no Java DB in the cache ended with exit 1 (INDETERMINATE). The Java DB is fetched here,
+        # from an explicit origin, into the same cache-dir as the Trivy DB.
+        install_step = _step('Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root')
+        self.assertEqual(install_step['env']['TRIVY_JAVA_DB_REPOSITORY'], 'ghcr.io/aquasecurity/trivy-java-db:1')
+        self.assertIn('--download-java-db-only \\\n  --cache-dir /opt/factory-v2/trivy-db '
+                      '--java-db-repository "$TRIVY_JAVA_DB_REPOSITORY"', self.INSTALL)
+        self.assertIn('|| fail "the Trivy Java database could not be fetched"', self.INSTALL)
+        self.assertIn('Trivy Java DB origin ${TRIVY_JAVA_DB_REPOSITORY} (fetched now), java db sha256 ${java_sha}',
+                      self.INSTALL)
+
+    def test_the_java_db_precondition_fails_closed_on_a_missing_or_corrupt_database(self):
+        # Trivy ends with exit 0, with no jar coverage, on a corrupt Java DB: the guard is ours.
+        for message in ('the Trivy Java database is not a SQLite file', 'the Trivy Java database is truncated',
+                        'the Trivy Java database metadata is unreadable or not Version 1'):
+            with self.subTest(message=message):
+                self.assertIn(f'fail "{message}"', self.INSTALL)
+        self.assertIn('[ "$(sudo head -c 15 "$jdb/trivy-java.db")" = "SQLite format 3" ] '
+                      '|| fail "the Trivy Java database is not a SQLite file"\n', self.INSTALL)
+        self.assertIn('-ge 1048576 ] || fail "the Trivy Java database is truncated"\n', self.INSTALL)
+        self.assertIn('assert d.get("Version") == 1', self.INSTALL)
+        self.assertIn('echo "$java_sha" > "$work/java-db.sha256"', self.INSTALL)
+
+    def test_the_namespace_proof_reads_the_java_db_as_the_dropped_uid_and_rechecks_its_hash(self):
+        for line in ('wrap test -r "$jdb/trivy-java.db"', 'wrap test -r "$jdb/metadata.json"',
+                     '[ "$(wrap head -c 15 "$jdb/trivy-java.db")" = "SQLite format 3" ]',
+                     '[ "$(wrap sha256sum "$jdb/trivy-java.db" | cut -d\' \' -f1)" = '
+                     '"$(cat "$RUNNER_TEMP/option-b/java-db.sha256")" ]',
+                     'the Trivy Java DB changed since it was fetched'):
+            with self.subTest(line=line):
+                self.assertIn(line, self.PROVE)
+
+    def test_no_confined_step_downloads_a_database(self):
+        # No download during the confined scan: only the install step fetches; every scan flag
+        # that forbids a fetch stays in the verifier (adapters/verifier.py, _scan_arguments).
+        for step in STEPS:
+            run = step.get('run', '')
+            if step.get('name') == 'Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root':
+                continue
+            with self.subTest(step=step.get('name')):
+                self.assertNotIn('--download-java-db-only', run)
+                self.assertNotIn('--download-db-only', run)
 
     def test_both_binaries_are_pinned_by_literal_sha256(self):
         self.assertIn(self.READ_PINS, self.INSTALL)
@@ -2024,7 +2068,7 @@ class OptionBWorkflowTests(unittest.TestCase):
 
     def test_x4_the_step_env_holds_no_pin(self):
         install_step = _step('Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root')
-        self.assertEqual(list(install_step['env']), ['TRIVY_DB_REPOSITORY'])
+        self.assertEqual(list(install_step['env']), ['TRIVY_DB_REPOSITORY', 'TRIVY_JAVA_DB_REPOSITORY'])
 
     def test_x4_the_pins_are_read_and_checked_before_anything_is_created_or_downloaded(self):
         lines = self.INSTALL.split('\n')

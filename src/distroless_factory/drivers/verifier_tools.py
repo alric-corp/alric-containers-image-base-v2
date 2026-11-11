@@ -113,8 +113,8 @@ from distroless_factory.adapters.verifier import (
 # build-scan-publish-dev.yml (the Trivy pin) still keep their own copies.
 COSIGN_PIN = 'v3.1.3'
 COSIGN_SHA256 = '4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71'
-TRIVY_PIN = '0.72.0'
-TRIVY_SHA256 = 'bbb64b9695866ce4a7a8f5c9592002c5961cab378577fa3f8a040df362b9b2ea'
+TRIVY_PIN = '0.76.2'
+TRIVY_SHA256 = 'bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf'
 
 DEFAULT_SEARCH_PATH = '/usr/bin:/bin'
 SEALED_MODE = 0o500         # the owner may list and enter the directory, never create or remove in it

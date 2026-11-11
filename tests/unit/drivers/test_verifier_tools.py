@@ -794,6 +794,20 @@ class X4PinSourceTests(unittest.TestCase):
                 self.assertRegex(getattr(verifier_tools, name), r'\A[0-9a-f]{64}\Z')
         self.assertNotEqual(verifier_tools.COSIGN_SHA256, verifier_tools.TRIVY_SHA256)
 
+    def test_the_trivy_pin_is_the_official_0_76_2_release_asset(self):
+        # trivy_0.76.2_Linux-64bit.tar.gz: the digest of the GitHub release API, of
+        # trivy_0.76.2_checksums.txt and of the downloaded file, and a Sigstore bundle verified
+        # against the reusable-release.yaml identity of the tag v0.76.2 (#124, R96).
+        self.assertEqual(verifier_tools.TRIVY_PIN, '0.76.2')
+        self.assertEqual(verifier_tools.TRIVY_SHA256,
+                         'bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf')
+
+    def test_the_build_workflow_installs_the_same_trivy_version_as_the_pin(self):
+        text = (Path(__file__).resolve().parents[3] / '.github' / 'workflows'
+                / 'build-scan-publish-dev.yml').read_text(encoding='utf-8')
+        self.assertEqual(re.findall(r'^\s*(?:TRIVY_VERSION|version): (v0\.\d+\.\d+)$', text, re.M),
+                         ['v' + verifier_tools.TRIVY_PIN] * 2)
+
     def test_x4_no_other_literal_of_a_pin_or_its_sha256_in_the_package(self):
         source = Counter(('drivers/verifier_tools.py', name, getattr(verifier_tools, name)) for name in SOURCE_NAMES)
         found = _package_literals()
