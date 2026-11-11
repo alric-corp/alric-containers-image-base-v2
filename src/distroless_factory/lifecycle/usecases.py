@@ -161,6 +161,13 @@ class Plan:
     per-unit ``units`` decisions, the ``observations`` they were made on and the validated
     receipt ``history`` of the release's units, which the rules receive at execution
     (``execution_units(previous_receipts=...)``).
+
+    ``superseding`` is the optional hold binding of a resume, an input like ``resume``: for each
+    hold the caller authorizes the plan to supersede, the unit, the operation of the hold and the
+    record_sha256 declared for the FAILED receipt of that operation; ``receipt_digest`` is the
+    function the caller gives to compute that value from a receipt the plan read. ``superseded``
+    are the receipts of ``history`` the plan verified that way, the only holds the rules let the
+    resume supersede. None is no binding, and then a resume supersedes every hold, as it always did.
     """
 
     status: PlanStatus
@@ -175,6 +182,9 @@ class Plan:
     units: tuple[tuple[UnitId, EligibilityDecision], ...] = ()
     observations: tuple[UnitObservation, ...] = ()
     history: tuple[TerminalReceipt, ...] = ()
+    superseding: tuple[tuple[UnitId, OperationId, str], ...] | None = None
+    receipt_digest: object = None
+    superseded: tuple[TerminalReceipt, ...] = ()
 
     @property
     def winners(self) -> tuple[EligibilityDecision, ...]:
@@ -182,12 +192,16 @@ class Plan:
 
 
 def plan_promotion(ports: LifecyclePorts, environment: Environment, op_id: OperationId, *,
-                   requested: ReleaseRef | None = None, resume: bool = False) -> Plan:
+                   requested: ReleaseRef | None = None, resume: bool = False,
+                   superseding: tuple[tuple[UnitId, OperationId, str], ...] | None = None,
+                   receipt_digest=None) -> Plan:
     """PlanPromotion: read the facts, evaluate, select and summarize. Never writes.
 
     A port error propagates: an interrupted plan is no plan (LC-20, LC-28). Trust and
     scan are not run here; they belong to the execution, under the lock (LC-18).
     ``resume`` is a manual authorization the entry point already verified (LC-41).
+    ``superseding`` binds the resume to the holds it may supersede (see ``Plan``); with it,
+    ``receipt_digest`` is required. No entry point passes the binding yet.
     """
     _typed(ports, LifecyclePorts, 'ports')
     _typed(environment, Environment, 'environment')
@@ -196,14 +210,33 @@ def plan_promotion(ports: LifecyclePorts, environment: Environment, op_id: Opera
     if requested is not None:
         _typed(requested, ReleaseRef, 'requested release')
     _require(type(resume) is bool, 'resume must be a boolean.')
-    return _plan(ports, environment, op_id, requested, resume)
+    return _plan(ports, environment, op_id, requested, resume, superseding, receipt_digest)
 
 
-def _plan(ports, environment, op_id, requested, resume):
+def _plan(ports, environment, op_id, requested, resume, superseding=None, receipt_digest=None):
+    if superseding is None:
+        _require(receipt_digest is None, 'A receipt digest function comes only with a hold binding.')
+    else:
+        # Refused before any read: the binding needs resume, names each (unit, operation) once and
+        # declares a whole SHA-256 for it. No wildcard exists: an empty binding supersedes nothing.
+        _require(resume is True, 'A hold binding requires resume.')
+        _require(isinstance(superseding, tuple), 'A hold binding is a tuple of (unit, operation, record_sha256).')
+        named = set()
+        for item in superseding:
+            _require(isinstance(item, tuple) and len(item) == 3,
+                     'A hold binding names a unit, the operation of the hold and the record_sha256 of its receipt.')
+            _typed(item[0], UnitId, 'bound unit')
+            _typed(item[1], OperationId, 'bound operation')
+            _require(isinstance(item[2], str) and len(item[2]) == 64 and not set(item[2]) - set('0123456789abcdef'),
+                     'The record_sha256 of a hold binding is 64 lowercase hexadecimal digits.')
+            _require(item[:2] not in named, 'A hold binding names an operation twice for one unit.')
+            named.add(item[:2])
+        _require(callable(receipt_digest), 'A hold binding needs the function that gives the record_sha256.')
     now = ports.clock.now()
     policy = _typed(ports.policies.promotion(environment), PromotionPolicy, 'policy')
     _require(policy.environment is environment, 'The policy belongs to another environment.')
-    plan = Plan(PlanStatus.DISABLED, environment, op_id, now, requested, resume)
+    plan = Plan(PlanStatus.DISABLED, environment, op_id, now, requested, resume, superseding=superseding,
+                receipt_digest=receipt_digest)
     if not policy.enabled:
         return plan
     producers = ports.policies.accepted_producers()
@@ -229,8 +262,23 @@ def _plan(ports, environment, op_id, requested, resume):
     if plan.winners:
         release, approval, observations = facts[plan.winners[0].release]
         history = _receipt_history(ports, environment, release)
+        bound = {}
+        if superseding is not None:
+            # The winner was found as a resume always finds it, every hold ignored. With the binding the
+            # release is judged again on the same facts and the history just read: a hold is superseded
+            # only if its (unit, operation) is bound and the receipt of that operation, in this history,
+            # is a FAILED one whose record_sha256 is the declared one. No read is added.
+            verified = tuple(receipt for unit, operation, declared in superseding for receipt in history
+                             if (receipt.unit, receipt.op_id) == (unit, operation)
+                             and receipt.status is TerminalStatus.FAILED and receipt_digest(receipt) == declared)
+            bound = {'superseded': tuple((receipt.unit, receipt.op_id, receipt.release) for receipt in verified)}
+            again = rules.evaluate(release, approval, observations, policy, producers, quarantined, now,
+                                   requested=requested, resume=resume, **bound)
+            selected = tuple(again if item.release == release.ref else item for item in selected)
+            plan = replace(plan, decisions=selected, superseded=verified)
+    if plan.winners:
         units = rules.evaluate_units(release, approval, observations, policy, producers, quarantined, now,
-                                     requested=requested, resume=resume)
+                                     requested=requested, resume=resume, **bound)
         return replace(plan, status=PlanStatus.EXECUTABLE, release=release,
                        operation=Operation(op_id, environment, release.ref, release.units),
                        units=units, observations=observations, history=history)
@@ -427,6 +475,17 @@ def _plan_difference(plan, replan):
         return 'A unit decision or its reasons changed.'
     if set(replan.decisions) != set(plan.decisions):
         return 'A release decision or its reasons changed.'
+    if plan.superseding is not None:
+        # A bound resume also rests on the receipts it read and on the holds it supersedes: both must be
+        # the same under the lock. This covers the two reads only; after the replan nothing fences a writer.
+        def held(item):
+            return [(state.artifact, state.hold.cause, state.hold.operation, state.hold.pending)
+                    for (_, decision), observation in zip(item.units, item.observations)
+                    if decision.status is Eligibility.ELIGIBLE for state in observation.states if state.held]
+        if set(replan.history) != set(plan.history):
+            return 'The receipt history of the units changed.'
+        if held(replan) != held(plan):
+            return 'A hold the resume supersedes changed.'
     return ''
 
 
@@ -453,7 +512,8 @@ def execute_promotion(ports: LifecyclePorts, plan: Plan, context: ExecutorContex
         used = _operation_use(ports, plan.operation)
         if used is not None:
             return run.report(*used)
-        run.replan = _plan(ports, plan.environment, plan.op_id, plan.requested, plan.resume)
+        run.replan = _plan(ports, plan.environment, plan.op_id, plan.requested, plan.resume, plan.superseding,
+                           plan.receipt_digest)
         difference = _plan_difference(plan, run.replan)
         if difference:
             return run.report(EndCause.STALE_PLAN, difference)

@@ -1,0 +1,505 @@
+"""KI-21 (#145): a resume bound to the holds it may supersede (slice 2 of #135).
+
+Today a resume supersedes every hold of the units it promotes, whoever owns it. The binding is optional
+and no entry point passes it: with it, the plan lets the resume supersede a hold only when the caller
+named its (unit, operation) and the receipt of that operation, in the history the plan already reads, is
+a FAILED one whose record_sha256 is the declared one. Any other hold keeps the UNIT_HELD of always. Under
+the lock, a bound resume also compares the holds it supersedes and the receipt history with the plan.
+
+Each counter-proof of the request, (a) to (p), has a line here, with the result it must give. Two forms
+of execution are used: the rules, with the holds already verified, and the use cases, with the digests
+declared. The doubles of ``usecase_fakes`` model the port contracts only; nothing here proves S3 or ECR.
+The digest function is the one of the CLI: the lifecycle layer may not import the codec, so the caller
+hands it over.
+"""
+from dataclasses import replace
+import hashlib
+import unittest
+
+from distroless_factory.adapters.receipt_codec import encode_receipt
+from distroless_factory.lifecycle import rules
+from distroless_factory.lifecycle.identity import OperationId, ReleaseId, ReleaseRef
+from distroless_factory.lifecycle.model import (
+    BlockReason, Eligibility, Hold, HoldCause, OperationPhase, TerminalReceipt, TerminalStatus,
+)
+from distroless_factory.lifecycle.ports import Indeterminate
+from distroless_factory.lifecycle.usecases import (
+    Attempt, EndCause, PlanStatus, UnitOutcome, execute_promotion, plan_promotion,
+)
+from tests.unit.lifecycle.usecase_fakes import DEV, GO, NOW, OP, PRODUCER, PY, WRITES, World, context, release
+
+NEW_OP = OperationId.parse('op-promote-r300-a1')
+OTHER_OP = OperationId.parse('op-promote-r250-a1')
+MEMBER, DEV_MEMBER = GO.unit.members
+HELD = (BlockReason.UNIT_HELD,)
+
+
+def record_sha256(receipt):
+    """The record_sha256 of the CLI: the SHA-256 of the canonical bytes of the receipt (CL-09 §9.4)."""
+    return hashlib.sha256(encode_receipt(receipt)).hexdigest()
+
+
+def ref(run):
+    return ReleaseRef(PRODUCER, ReleaseId.parse(f'r{run}-a1'))
+
+
+# --- arrangements: each returns a new world and the release a resume asks for ---------------------------
+
+def failed(units=(GO,)):
+    """Release 100 fails on go1-26 under OP: a FAILED receipt and conservative holds on its two members.
+    Release 101 is published after it. Any other unit of the release was promoted by OP."""
+    world = World()
+    world.publish(release(100, units=units))
+    world.lost_writes = {DEV_MEMBER}
+    execute_promotion(world.ports, plan_promotion(world.ports, DEV, OP), context())
+    world.lost_writes.clear()
+    return world, world.publish(release(101, units=units))
+
+
+def interrupted():
+    """The read-back of release 100 never concludes: holds of OP and no receipt."""
+    world = World()
+    world.publish(release(100, units=(GO,)))
+    world.fail('ImageRegistry.read_stable', Indeterminate('read-back did not conclude'),
+               when=lambda environment, artifact: world.written(artifact), times=3)
+    execute_promotion(world.ports, plan_promotion(world.ports, DEV, OP), context())
+    return world, world.publish(release(101, units=(GO,)))
+
+
+def promoted_with_holds():
+    """Release 100 is PROMOTED under OP, but its event write did not conclude: the holds stay."""
+    world = World()
+    world.publish(release(100, units=(GO,)))
+    world.fail('TerminalReceipts.record', Indeterminate('the event write did not conclude'))
+    execute_promotion(world.ports, plan_promotion(world.ports, DEV, OP), context())
+    return world, world.publish(release(101, units=(GO,)))
+
+
+def hold(world, name, value):
+    """Record ``value`` (a Hold or None) as the hold of ``name``, as another writer would."""
+    world.states[DEV, name] = replace(world.state(name), hold=value)
+
+
+def owned(operation=OP, pending=100, cause=HoldCause.INCOMPLETE_OPERATION):
+    return Hold(cause, 'Arranged.', None if pending is None else ref(pending), operation)
+
+
+def everywhere(value):
+    """A change of the world: ``value`` becomes the hold of the two members of go1-26."""
+    def change(world):
+        for name in GO.unit.members:
+            hold(world, name, value)
+    return change
+
+
+def other_receipt(world, run=100):
+    """A receipt of another operation, for release ``run``, joins the history of go1-26."""
+    world.receipts[DEV, GO, OTHER_OP] = TerminalReceipt(GO, OTHER_OP, DEV, ref(run), TerminalStatus.FAILED, NOW,
+                                                        failed_phase=OperationPhase.READ_BACK, detail='Another.')
+
+
+def rewritten(world):
+    """The FAILED receipt of OP is written again with other content, as only a foreign writer could."""
+    world.receipts[DEV, GO, OP] = replace(world.receipts[DEV, GO, OP], detail='Another failure text.')
+
+
+def declared(world, unit=GO, operation=OP):
+    """The binding a caller declares for the hold of ``operation`` on ``unit``, from the receipt stored."""
+    return unit, operation, record_sha256(world.receipts[DEV, GO, OP])
+
+
+def resume(world, candidate, superseding, digest=record_sha256):
+    return plan_promotion(world.ports, DEV, NEW_OP, requested=candidate.ref, resume=True,
+                          superseding=superseding, receipt_digest=digest)
+
+
+def execute(world, plan):
+    """(report, the write calls of the execution)."""
+    mark = len(world.calls)
+    report = execute_promotion(world.ports, plan, context(op_id=NEW_OP))
+    return report, [call[0] for call in world.calls[mark:] if call[0] in WRITES]
+
+
+def decision(plan, unit=GO):
+    return dict(plan.units)[unit]
+
+
+# --- the counter-proofs of the plan: one line per way a hold is not superseded ---------------------------
+# name: (arrangement, a change of the world before the plan or None, the binding from the world, the plan
+# status, and the reasons of go1-26 when the plan is not executable for it)
+REFUSED = {
+    '(g) the operation of the hold is not the one authorized': (
+        failed, None, lambda world: ((GO, OTHER_OP, record_sha256(world.receipts[DEV, GO, OP])),)),
+    '(h) a hold of V1, with no operation': (
+        failed, everywhere(Hold(HoldCause.INCOMPLETE_OPERATION, 'V1.')), lambda world: (declared(world),)),
+    '(i) a POST_RECOVERY pause, even of the authorized operation': (
+        failed, everywhere(owned(cause=HoldCause.POST_RECOVERY)), lambda world: (declared(world),)),
+    '(i) a POST_RECOVERY pause with no operation': (
+        failed, everywhere(Hold(HoldCause.POST_RECOVERY, 'Paused after a recovery.')),
+        lambda world: (declared(world),)),
+    '(j) the authorized operation has a PROMOTED receipt': (
+        promoted_with_holds, None, lambda world: (declared(world),)),
+    '(k) the receipt has another digest than the declared one': (
+        failed, None, lambda world: ((GO, OP, 'f' * 64),)),
+    '(k) the receipt was rewritten after its digest was declared': (
+        failed, None, lambda world: (declared(world), rewritten(world))[:1]),
+    '(l) the authorized operation has no receipt': (
+        interrupted, None, lambda world: ((GO, OP, 'a' * 64),)),
+    '(m) the operation is authorized for another unit of the release': (
+        failed, None, lambda world: (declared(world, unit=PY),)),
+    '(n) an empty binding': (failed, None, lambda world: ()),
+    '(e) the pending release of the hold is not the release of the authorized operation': (
+        failed, everywhere(owned(pending=99)), lambda world: (declared(world),)),
+    'the hold of one member is of another operation': (
+        failed, lambda world: hold(world, DEV_MEMBER, owned(OTHER_OP)), lambda world: (declared(world),)),
+}
+
+# --- the counter-proofs of the replan: the world changes between the plan and the replan -----------------
+# name: (the change, the text the difference must carry)
+STALE = {
+    '(a) the hold passes to another operation, same pending release': (
+        everywhere(owned(OTHER_OP)), 'BLOCKED'),
+    '(b) the hold is removed': (everywhere(None), ''),
+    '(b) the hold of one member is removed': (lambda world: hold(world, DEV_MEMBER, None), ''),
+    '(d) the cause becomes POST_RECOVERY': (everywhere(owned(cause=HoldCause.POST_RECOVERY)), 'BLOCKED'),
+    '(e) the pending release becomes another release': (everywhere(owned(pending=99)), ''),
+    '(f) a receipt of another operation joins the history': (other_receipt, 'receipt history'),
+    '(f) the receipt of the authorized operation is rewritten': (rewritten, 'BLOCKED'),
+    'the hold becomes a hold of V1': (everywhere(Hold(HoldCause.INCOMPLETE_OPERATION, 'V1.')), 'BLOCKED'),
+}
+
+
+class PlanTests(unittest.TestCase):
+    """The owner rule through the use case: the digests are declared, and the plan verifies them."""
+
+    def test_an_authorized_hold_with_its_failed_receipt_is_superseded(self):
+        world, candidate = failed()
+        plan = resume(world, candidate, (declared(world),))
+        self.assertEqual((plan.status, decision(plan).status), (PlanStatus.EXECUTABLE, Eligibility.ELIGIBLE))
+        self.assertEqual((plan.superseding, plan.superseded), ((declared(world),), (world.receipts[DEV, GO, OP],)))
+        report, writes = execute(world, plan)
+        self.assertEqual((report.attempt, report.cause, report.unit(GO).outcome),
+                         (Attempt.CONCLUDED, None, UnitOutcome.PROMOTED))
+        self.assertTrue(writes)
+        self.assertEqual([world.state(name).current for name in GO.unit.members], [candidate.ref] * 2)
+        self.assertEqual(world.receipts[DEV, GO, NEW_OP].status, TerminalStatus.PROMOTED)
+
+    def test_each_hold_that_is_not_authorized_keeps_the_unit_held_and_nothing_is_written(self):
+        for name, (arrange, change, binding) in REFUSED.items():
+            with self.subTest(case=name):
+                world, candidate = arrange()
+                if change is not None:
+                    change(world)
+                superseding = binding(world)
+                kept = dict(world.states), dict(world.receipts), dict(world.stable)
+                mark = len(world.writes())
+                plan = resume(world, candidate, superseding)
+                self.assertEqual((plan.status, plan.release, plan.operation, plan.units),
+                                 (PlanStatus.BLOCKED, None, None, ()))
+                found, = [item for item in plan.decisions if item.release == candidate.ref]
+                self.assertEqual((found.status, found.reasons), (Eligibility.BLOCKED, HELD))
+                self.assertRaises(ValueError, execute_promotion, world.ports, plan, context(op_id=NEW_OP))
+                self.assertEqual((len(world.writes()), dict(world.states), dict(world.receipts), dict(world.stable)),
+                                 (mark, *kept))
+
+    def test_the_same_holds_are_superseded_without_the_binding_as_today(self):
+        # The control of every line above: with no binding the resume ignores the hold, whoever owns it.
+        for name, (arrange, change, _) in REFUSED.items():
+            with self.subTest(case=name):
+                world, candidate = arrange()
+                if change is not None:
+                    change(world)
+                plan = plan_promotion(world.ports, DEV, NEW_OP, requested=candidate.ref, resume=True)
+                self.assertEqual((plan.status, decision(plan).status, plan.superseding, plan.superseded,
+                                  plan.receipt_digest),
+                                 (PlanStatus.EXECUTABLE, Eligibility.ELIGIBLE, None, (), None))
+
+    def test_without_resume_every_hold_blocks_with_or_without_a_change(self):
+        world, candidate = failed()
+        for options in ({}, {'requested': candidate.ref}):
+            plan = plan_promotion(world.ports, DEV, NEW_OP, **options)
+            self.assertEqual(plan.status, PlanStatus.BLOCKED)
+
+    def test_the_binding_reaches_one_unit_and_leaves_the_other_as_it_was(self):
+        # (m) again, on a release of two units: python3-14 has no hold and is promoted; go1-26 is held by
+        # an operation authorized only for python3-14, and nothing of it is written.
+        world, candidate = failed((GO, PY))
+        states = {name: world.state(name) for name in GO.unit.members}
+        plan = resume(world, candidate, (declared(world, unit=PY),))
+        self.assertEqual((plan.status, decision(plan).reasons, decision(plan, PY).status),
+                         (PlanStatus.EXECUTABLE, HELD, Eligibility.ELIGIBLE))
+        report, _ = execute(world, plan)
+        self.assertEqual((report.unit(GO).outcome, report.unit(PY).outcome),
+                         (UnitOutcome.REFUSED, UnitOutcome.PROMOTED))
+        self.assertEqual({name: world.state(name) for name in GO.unit.members}, states)
+        self.assertNotIn((DEV, GO, NEW_OP), world.receipts)
+
+    def test_a_binding_that_names_no_hold_changes_nothing(self):
+        # An authorization for a unit that is not held: the plan is the one of a resume of today.
+        world, candidate = failed((GO, PY))
+        plain = plan_promotion(world.ports, DEV, NEW_OP, requested=candidate.ref, resume=True)
+        hold_free = World()
+        hold_free.publish(release(100))
+        bound = plan_promotion(hold_free.ports, DEV, NEW_OP, requested=ref(100), resume=True,
+                               superseding=((GO, OP, 'a' * 64),), receipt_digest=record_sha256)
+        self.assertEqual((bound.status, bound.superseded, plain.status),
+                         (PlanStatus.EXECUTABLE, (), PlanStatus.EXECUTABLE))
+        self.assertEqual([item.status for _, item in bound.units], [Eligibility.ELIGIBLE] * 2)
+
+    def test_the_plan_reads_what_a_resume_of_today_reads_and_nothing_else(self):
+        # No read is added, moved or dropped by the binding: executable, blocked by it, or empty.
+        for name, superseding in (('authorized', lambda world: (declared(world),)), ('empty', lambda world: ()),
+                                  ('another digest', lambda world: ((GO, OP, 'f' * 64),))):
+            with self.subTest(binding=name):
+                world, candidate = failed((GO, PY))
+                mark = len(world.calls)
+                plan_promotion(world.ports, DEV, NEW_OP, requested=candidate.ref, resume=True)
+                plain, mark = world.calls[mark:], len(world.calls)
+                resume(world, candidate, superseding(world))
+                self.assertEqual(world.calls[mark:], plain)
+                self.assertFalse([call for call in plain if call[0] in WRITES])
+
+    def test_the_digest_is_computed_from_the_receipt_the_plan_read(self):
+        # The function is called with the receipt of the history, never with a value of the caller.
+        world, candidate = failed()
+        seen = []
+
+        def digest(receipt):
+            seen.append(receipt)
+            return record_sha256(receipt)
+        resume(world, candidate, (declared(world),), digest)
+        self.assertEqual(seen, [world.receipts[DEV, GO, OP]])
+        self.assertIs(seen[0], world.receipts[DEV, GO, OP])
+
+
+class InputTests(unittest.TestCase):
+    """(o) and (p): a binding that is not exactly one is refused before any read."""
+
+    def refused(self, error, **options):
+        world, candidate = failed()
+        mark = len(world.calls)
+        options.setdefault('requested', candidate.ref)
+        options.setdefault('receipt_digest', record_sha256)
+        with self.assertRaises(error):
+            plan_promotion(world.ports, DEV, NEW_OP, **options)
+        self.assertEqual(world.calls[mark:], [])
+
+    def test_p_a_binding_without_resume_is_refused(self):
+        self.refused(ValueError, resume=False, superseding=())
+        self.refused(ValueError, superseding=((GO, OP, 'a' * 64),))
+        self.refused(ValueError, resume=False, superseding=((GO, OP, 'a' * 64),))
+
+    def test_o_duplicates_wrong_types_and_wildcards_are_refused(self):
+        entry = (GO, OP, 'a' * 64)
+        for name, superseding, error in (
+                ('the same pair twice', (entry, entry), ValueError),
+                ('the same pair with two digests', (entry, (GO, OP, 'b' * 64)), ValueError),
+                ('a list', [entry], ValueError),
+                ('a set', frozenset({entry}), ValueError),
+                ('a pair, with no digest', ((GO, OP),), ValueError),
+                ('a text for the unit', (('go1-26', OP, 'a' * 64),), TypeError),
+                ('a text for the operation', ((GO, str(OP), 'a' * 64),), TypeError),
+                ('no operation', ((GO, None, 'a' * 64),), TypeError),
+                ('a wildcard for the unit', (('*', OP, 'a' * 64),), TypeError),
+                ('a short digest', ((GO, OP, 'a' * 63),), ValueError),
+                ('an uppercase digest', ((GO, OP, 'A' * 64),), ValueError),
+                ('a prefixed digest', ((GO, OP, 'sha256:' + 'a' * 57),), ValueError),
+                ('no digest', ((GO, OP, None),), ValueError),
+                ('a wildcard for the digest', ((GO, OP, '*'),), ValueError)):
+            with self.subTest(case=name):
+                self.refused(error, resume=True, superseding=superseding)
+
+    def test_the_digest_function_comes_with_the_binding_and_only_with_it(self):
+        self.refused(ValueError, resume=True, superseding=(), receipt_digest=None)
+        self.refused(ValueError, resume=True, superseding=(), receipt_digest='sha256')
+        self.refused(ValueError, resume=True, receipt_digest=record_sha256)
+        self.refused(ValueError, receipt_digest=record_sha256)
+
+    def test_n_an_empty_binding_is_not_the_absence_of_one(self):
+        world, candidate = failed()
+        self.assertEqual(resume(world, candidate, ()).status, PlanStatus.BLOCKED)
+        self.assertEqual(plan_promotion(world.ports, DEV, NEW_OP, requested=candidate.ref, resume=True).status,
+                         PlanStatus.EXECUTABLE)
+
+
+class RuleTests(unittest.TestCase):
+    """The same rule in the rules, the second form of execution: the holds arrive already verified, as
+    (unit, operation, pending release)."""
+
+    def facts(self, change=None):
+        world, candidate = failed((GO, PY))
+        if change is not None:
+            change(world)
+        plan = plan_promotion(world.ports, DEV, NEW_OP, requested=candidate.ref, resume=True)
+        return (candidate, world.approvals[candidate.ref, DEV], plan.observations, world.policy[DEV],
+                world.producers, world.quarantine, world.now), candidate
+
+    def units(self, superseded, change=None, resume=True):
+        facts, candidate = self.facts(change)
+        found = dict(rules.evaluate_units(*facts, requested=candidate.ref, resume=resume, superseded=superseded))
+        whole = rules.evaluate(*facts, requested=candidate.ref, resume=resume, superseded=superseded)
+        return found[GO].reasons, found[PY].status, whole.status
+
+    def test_only_the_verified_hold_of_its_unit_operation_and_release_is_superseded(self):
+        verified = (GO, OP, ref(100))
+        cases = (
+            ('no binding, as today', None, None, ()),
+            ('the verified hold', (verified,), None, ()),
+            ('(n) an empty binding', (), None, HELD),
+            ('(g) another operation verified', ((GO, OTHER_OP, ref(100)),), None, HELD),
+            ('(m) the operation verified for another unit', ((PY, OP, ref(100)),), None, HELD),
+            ('(e) another pending release verified', ((GO, OP, ref(99)),), None, HELD),
+            ('(h) a hold of V1', (verified,), everywhere(Hold(HoldCause.INCOMPLETE_OPERATION, 'V1.')), HELD),
+            ('(i) a POST_RECOVERY pause of the operation', (verified,),
+             everywhere(owned(cause=HoldCause.POST_RECOVERY)), HELD),
+            ('a hold with no pending release', (verified,), everywhere(owned(pending=None)), HELD),
+            ('(a) a hold of another operation', (verified,), everywhere(owned(OTHER_OP)), HELD),
+            ('one member held by another operation', (verified,),
+             lambda world: hold(world, DEV_MEMBER, owned(OTHER_OP)), HELD),
+            ('one member with no hold', (verified,), lambda world: hold(world, DEV_MEMBER, None), ()),
+        )
+        for name, superseded, change, reasons in cases:
+            with self.subTest(case=name):
+                found, other, whole = self.units(superseded, change)
+                self.assertEqual((found, other, whole), (reasons, Eligibility.ELIGIBLE, Eligibility.ELIGIBLE))
+
+    def test_p_o_the_rules_refuse_a_binding_without_resume_and_a_malformed_one(self):
+        entry = (GO, OP, ref(100))
+        self.assertRaises(ValueError, self.units, (), None, False)
+        self.assertRaises(ValueError, self.units, (entry,), None, False)
+        for name, superseded, error in (('twice', (entry, entry), ValueError), ('a list', [entry], ValueError),
+                                        ('a pair', ((GO, OP),), ValueError),
+                                        ('a text for the unit', (('go1-26', OP, ref(100)),), TypeError),
+                                        ('no operation', ((GO, None, ref(100)),), TypeError),
+                                        ('a text for the release', ((GO, OP, 'r100-a1'),), TypeError)):
+            with self.subTest(case=name):
+                self.assertRaises(error, self.units, superseded)
+
+    def test_the_binding_never_lifts_another_reason(self):
+        # Quarantine, the watermark and the approval stay as they are: the binding only decides UNIT_HELD.
+        facts, candidate = self.facts()
+        for name, changed, reason in (
+                ('quarantined', {5: frozenset({candidate.image(MEMBER).digest})}, BlockReason.QUARANTINED),
+                ('no approval', {1: None}, BlockReason.APPROVAL_MISSING)):
+            with self.subTest(case=name):
+                arguments = tuple(changed.get(index, value) for index, value in enumerate(facts))
+                found = dict(rules.evaluate_units(*arguments, requested=candidate.ref, resume=True,
+                                                  superseded=((GO, OP, ref(100)),)))
+                self.assertIn(reason, found[GO].reasons)
+                self.assertNotIn(BlockReason.UNIT_HELD, found[GO].reasons)
+
+
+class ReplanTests(unittest.TestCase):
+    """Under the lock: what the bound resume superseded and read must be what the replan finds."""
+
+    def planned(self):
+        world, candidate = failed()
+        plan = resume(world, candidate, (declared(world),))
+        self.assertEqual(plan.status, PlanStatus.EXECUTABLE)
+        return world, candidate, plan
+
+    def test_nothing_changed_and_the_bound_resume_promotes(self):
+        world, candidate, plan = self.planned()
+        report, writes = execute(world, plan)
+        self.assertEqual((report.attempt, report.unit(GO).outcome), (Attempt.CONCLUDED, UnitOutcome.PROMOTED))
+        self.assertEqual((report.replan.history, report.replan.superseded), (plan.history, plan.superseded))
+
+    def test_each_change_between_the_plan_and_the_replan_is_a_stale_plan_with_no_write(self):
+        for name, (change, text) in STALE.items():
+            with self.subTest(case=name):
+                world, candidate, plan = self.planned()
+                change(world)
+                kept = dict(world.states), dict(world.receipts), dict(world.stable), dict(world.events)
+                report, writes = execute(world, plan)
+                self.assertEqual((report.attempt, report.cause, report.unit(GO).outcome, writes),
+                                 (Attempt.ENDED, EndCause.STALE_PLAN, UnitOutcome.NOT_STARTED, []))
+                self.assertIn(text, report.detail)
+                self.assertEqual((dict(world.states), dict(world.receipts), dict(world.stable), dict(world.events)),
+                                 kept)
+
+    def test_c_a_hold_added_on_another_member_is_a_stale_plan(self):
+        # Only one member is held when the plan reads; the authorized operation holds the other one before
+        # the replan. No decision changes, so only the comparison of the holds can see it.
+        world, candidate = failed()
+        hold(world, DEV_MEMBER, None)
+        world.stable[DEV, DEV_MEMBER] = world.state(DEV_MEMBER).digest
+        plan = resume(world, candidate, (declared(world),))
+        self.assertEqual(plan.status, PlanStatus.EXECUTABLE)
+        hold(world, DEV_MEMBER, owned())
+        report, writes = execute(world, plan)
+        self.assertEqual((report.cause, writes, report.detail),
+                         (EndCause.STALE_PLAN, [], 'A hold the resume supersedes changed.'))
+
+    def test_the_owner_changes_between_the_read_of_the_plan_and_the_read_of_the_replan(self):
+        # Lesson 6: the change is interposed inside the execution call, at its first state read, before
+        # the replan reads the states. The replan sees the new owner.
+        world, candidate, plan = self.planned()
+        fired = []
+
+        def interpose(environment, artifact):
+            if not fired:
+                fired.append(artifact)
+                everywhere(owned(OTHER_OP))(world)
+            return False
+        world.fail('UnitStates.read', Indeterminate('never raised'), when=interpose)
+        report, writes = execute(world, plan)
+        self.assertEqual((len(fired), report.cause, writes), (1, EndCause.STALE_PLAN, []))
+        self.assertEqual({world.state(name).hold.operation for name in GO.unit.members}, {OTHER_OP})
+
+    def test_not_covered_the_owner_changes_after_the_replan_and_the_hold_is_superseded(self):
+        # Lesson 6, the other side, and a limit of this slice: after the replan nothing compares again.
+        # The change is interposed at the first gate call, after the replan and before the first write.
+        # The real result is asserted, not the wanted one: the execution writes over the new owner.
+        world, candidate, plan = self.planned()
+        fired = []
+
+        def interpose(environment, producer, image):
+            if not fired:
+                fired.append(image.artifact)
+                everywhere(owned(OTHER_OP))(world)
+            return False
+        world.fail('ArtifactVerifier.verify', Indeterminate('never raised'), when=interpose)
+        report, writes = execute(world, plan)
+        self.assertEqual((len(fired), report.attempt, report.cause, report.unit(GO).outcome),
+                         (1, Attempt.CONCLUDED, None, UnitOutcome.PROMOTED))
+        self.assertIn('UnitStates.write', writes)
+        self.assertEqual([world.state(name).current for name in GO.unit.members], [candidate.ref] * 2)
+
+
+class UnboundResumeTests(unittest.TestCase):
+    """Without the binding nothing of this slice applies: the resume of today, also under the lock."""
+
+    def test_a_resume_without_the_binding_still_supersedes_a_hold_that_changed_owner(self):
+        # The three changes today's replan does not see. They stay unseen without the binding.
+        for name, change in (('another operation, same pending release', everywhere(owned(OTHER_OP))),
+                             ('a POST_RECOVERY pause', everywhere(Hold(HoldCause.POST_RECOVERY, 'Paused.'))),
+                             ('a hold of V1', everywhere(Hold(HoldCause.INCOMPLETE_OPERATION, 'V1.')))):
+            with self.subTest(change=name):
+                world, candidate = failed()
+                plan = plan_promotion(world.ports, DEV, NEW_OP, requested=candidate.ref, resume=True)
+                change(world)
+                report, writes = execute(world, plan)
+                self.assertEqual((report.attempt, report.cause, report.unit(GO).outcome),
+                                 (Attempt.CONCLUDED, None, UnitOutcome.PROMOTED))
+                self.assertEqual(len(writes), 8)
+
+    def test_a_resume_without_the_binding_ignores_a_receipt_that_joins_the_history(self):
+        world, candidate = failed()
+        plan = plan_promotion(world.ports, DEV, NEW_OP, requested=candidate.ref, resume=True)
+        other_receipt(world)
+        report, _ = execute(world, plan)
+        self.assertEqual((report.attempt, report.unit(GO).outcome), (Attempt.CONCLUDED, UnitOutcome.PROMOTED))
+
+    def test_a_promotion_without_resume_is_not_compared_on_holds_or_history(self):
+        # The receipt that joins is of an older release: the veto of the same release (P1) is another rule.
+        world = World()
+        candidate = world.publish(release(100, units=(GO,)))
+        plan = plan_promotion(world.ports, DEV, NEW_OP)
+        other_receipt(world, run=90)
+        report, _ = execute(world, plan)
+        self.assertEqual((report.attempt, report.unit(GO).outcome), (Attempt.CONCLUDED, UnitOutcome.PROMOTED))
+        self.assertEqual(world.state(MEMBER).current, candidate.ref)
+
+
+if __name__ == '__main__':
+    unittest.main()
