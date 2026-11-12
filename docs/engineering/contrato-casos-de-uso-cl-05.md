@@ -267,6 +267,12 @@ Nenhuma delas vale no I1. O I1 usa o baseline de cada uma.
   - motivo registrado;
   - a sequência completa: gates, holds, escrita, read-back e recibo.
   Os holds da operação que falhou só são superados pelo `resume` explícito. A execução agendada continua excluindo a unidade, e nada é reexecutado automaticamente.
+- **Vinculação do `resume` aos holds que ele supera (preparação offline, 2026-11-11, #145).** Não decide P1 e não vale na operação: nenhum argumento da CLI e nenhum workflow a passam, e o `resume` pelo workflow continua não liberado.
+  - **O que é.** Uma lista opcional de quem chama o plano: para cada hold que o `resume` pode superar, a unidade, a operação do hold e o `record_sha256` declarado do recibo `FAILED` dessa operação.
+  - **A regra.** Com a lista, um hold só é superado se as três coisas valem: o par (unidade, operação) está na lista; o recibo dessa operação naquela unidade, no histórico que o plano já lê, é um `FAILED` com o `record_sha256` declarado; e a `pending` do hold é a release desse recibo. Qualquer outro hold dá o `UNIT_HELD` de sempre: de outra operação, da V1 (sem operação), pausa `POST_RECOVERY`, operação com recibo `PROMOTED`, recibo ausente ou com outro digest.
+  - **Bordas.** Lista vazia não supera nada. Sem a lista, o `resume` é o de hoje e supera todo hold, de qualquer proprietário; o risco que isso mantém está no §9. A lista sem `resume` é entrada inválida, e não existe coringa.
+  - **O que não muda.** `failed_before` em `execution_units`, os motivos de bloqueio (nenhum `BlockReason` novo), as leituras do plano e os relatórios.
+  - **O digest.** A conta do `record_sha256` é a do relatório da CLI, sobre o recibo que o plano leu. Quem chama entrega a função, porque esta camada não importa o codec.
 - **Consequências:**
   - muda `failed_before` em `execution_units`: é pedido novo ao Codex;
   - pede um cenário novo no KI-02;
@@ -347,6 +353,8 @@ Uma unidade com `PROMOTED` confirmado e holds da operação não fica necessaria
 - **Reconciliação:** sem G2, o `repair` não a libera (§5.3).
 - **Execução normal:** a finalização do `ExecutePromotion`, que grava e confirma o próprio recibo e evento, é outro caminho.
 - **`resume` manual com `op_id` novo (LC-41):** um disparo manual com `requested` explícito pode promovê-la por uma operação nova. Isso foi observado só numa sondagem do autor; ainda precisa de teste permanente e de conferência independente, e não está aprovado.
+- **`resume` vinculado (2026-11-11, #145; preparação, sem quem o chame):** quando o plano traz a vinculação do §7 (P1), o replanejamento compara também o histórico de recibos das unidades e os holds que o plano supera (artefato, causa, operação e `pending`). Uma diferença dá `STALE_PLAN`, sem escrita. Sem a vinculação, o replanejamento compara o que sempre comparou, e o `resume` de hoje não muda. O que isso não cobre: depois do replanejamento nada é comparado de novo, e um escritor fora da serialização do destino não é barrado; não há trava, lease nem fencing.
+- **`resume` sem a vinculação: o risco de troca de proprietário continua (decisão do owner de 2026-11-11, no #145).** Esse caminho fica como está, com as mesmas saídas, os mesmos planos e os mesmos efeitos. Ele supera todo hold das unidades que promove, de qualquer proprietário. E o replanejamento dele não acusa o hold que muda entre o plano e o replanejamento: passa a outra operação com a mesma `pending`, nos dois membros ou num só; vira pausa `POST_RECOVERY`; vira hold da V1; a `pending` vira a de uma release mais antiga; ou um hold entra ou some num membro sem mudar nenhuma decisão. Também não acusa o recibo de outra operação que entra no histórico, nem o recibo `FAILED` regravado. Em todos esses casos a execução conclui e escreve por cima. A remoção de um hold só já dava `STALE_PLAN` quando deixa sem explicação um stable divergente: aí a decisão da unidade muda, e o replanejamento sempre comparou as decisões. `tests/unit/lifecycle/test_resume_hold_binding.py` fixa esses resultados sobre portas em memória, para que não mudem sem decisão. O `resume` pelo workflow continua não liberado (§7, P1).
 - **Operação anterior:** o sucesso da operação nova não repara a evidência histórica da anterior.
 - **Depois de `FAILED`:** nenhuma extensão da política está autorizada (P1).
 

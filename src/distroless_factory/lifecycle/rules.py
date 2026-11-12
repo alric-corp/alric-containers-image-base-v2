@@ -70,7 +70,8 @@ def _observations(release, environment, observations):
     return tuple(by_unit[unit] for unit in release.units)
 
 
-def _inputs(release, approval, observations, policy, producers, quarantined, now, requested, resume):
+def _inputs(release, approval, observations, policy, producers, quarantined, now, requested, resume,
+            superseded=None):
     _typed(release, Release)
     _typed(policy, PromotionPolicy)
     _moment(now)
@@ -88,11 +89,27 @@ def _inputs(release, approval, observations, policy, producers, quarantined, now
         _require(approval.release == release.ref and approval.environment is policy.environment,
                  'Approval does not bind this release and environment.')
         _require(approval.approved_at <= now, 'Approval timestamp is in the future.')
-    return _observations(release, policy.environment, observations), producers
+    # The optional binding of a resume: the holds it may supersede, each already verified by the caller
+    # against the FAILED receipt of its operation. None is no binding, and an empty tuple supersedes nothing.
+    authorized = None
+    if superseded is not None:
+        _require(resume, 'A hold binding requires resume.')
+        _require(isinstance(superseded, tuple), 'A hold binding must be a tuple of (unit, operation, release).')
+        authorized = {}
+        for item in superseded:
+            _require(isinstance(item, tuple) and len(item) == 3,
+                     'A hold binding names a unit, the operation of the hold and its pending release.')
+            unit, operation, pending = item
+            _typed(unit, UnitId)
+            _typed(operation, OperationId)
+            _typed(pending, ReleaseRef)
+            _require((unit, operation) not in authorized, 'A hold binding names an operation twice for one unit.')
+            authorized[unit, operation] = pending
+    return _observations(release, policy.environment, observations), producers, authorized
 
 
 def _evaluate(release, approval, observations, policy, producers, quarantined, now,
-              requested, resume, units):
+              requested, resume, units, authorized=None):
     reasons = set()
     if not policy.enabled:
         reasons.add(BlockReason.POLICY_DISABLED)
@@ -114,7 +131,14 @@ def _evaluate(release, approval, observations, policy, producers, quarantined, n
             image = release.image(state.artifact)
             if image.digest in quarantined:
                 reasons.add(BlockReason.QUARANTINED)
-            if state.held and not resume:
+            # Without a binding, resume supersedes every hold, as it always did. With one, only the hold
+            # of an authorized (unit, operation) whose pending release is the one bound, and never a
+            # POST_RECOVERY pause. A hold of V1 has no operation, so no binding ever names it.
+            bound = None if not state.held or authorized is None else authorized.get(
+                (observation.unit, state.hold.operation))
+            if state.held and not (resume and (authorized is None or (
+                    bound is not None and bound == state.hold.pending
+                    and state.hold.cause is not HoldCause.POST_RECOVERY))):
                 reasons.add(BlockReason.UNIT_HELD)
             if state.current == release.ref:
                 _require(state.digest == image.digest, 'Recorded release binds different image content.')
@@ -151,7 +175,8 @@ def _evaluate(release, approval, observations, policy, producers, quarantined, n
 
 def evaluate(release: Release, approval: Approval | None, observations: tuple[UnitObservation, ...],
              policy: PromotionPolicy, producers: tuple[ProducerIdentity, ...], quarantined: frozenset[str],
-             now: datetime, *, requested: ReleaseRef | None = None, resume: bool = False) -> EligibilityDecision:
+             now: datetime, *, requested: ReleaseRef | None = None, resume: bool = False,
+             superseded: tuple[tuple[UnitId, OperationId, ReleaseRef], ...] | None = None) -> EligibilityDecision:
     """Decide release selection, preserving global authorization and local DEV isolation.
 
     Approval is admission to DEV validation soak or HOM's DEV-stable soak.
@@ -160,14 +185,18 @@ def evaluate(release: Release, approval: Approval | None, observations: tuple[Un
     DEV remains selectable if at least one complete unit is eligible and there
     is no global blocker. Local reasons remain in evaluate_units; an ELIGIBLE
     release decision does not authorize every unit. HOM remains global.
+    ``superseded`` binds a resume to the holds it may supersede: (unit, operation,
+    pending release) of each, already verified by the caller against the FAILED
+    receipt of that operation. Without it a resume supersedes every hold; with it,
+    any other hold keeps UNIT_HELD, and an empty tuple supersedes nothing.
     """
-    observations, producers = _inputs(release, approval, observations, policy, producers,
-                                     quarantined, now, requested, resume)
+    observations, producers, authorized = _inputs(release, approval, observations, policy, producers,
+                                                 quarantined, now, requested, resume, superseded)
     if policy.environment is Environment.HOM:
         return _evaluate(release, approval, observations, policy, producers, quarantined,
-                         now, requested, resume, release.units)
+                         now, requested, resume, release.units, authorized)
     decisions = tuple(_evaluate(release, approval, observations, policy, producers, quarantined,
-                                now, requested, resume, (unit,)) for unit in release.units)
+                                now, requested, resume, (unit,), authorized) for unit in release.units)
     reasons = {reason for decision in decisions for reason in decision.reasons}
     if not reasons.intersection(_GLOBAL_BLOCK_REASONS):
         if any(decision.status is Eligibility.ELIGIBLE for decision in decisions):
@@ -184,22 +213,24 @@ def evaluate(release: Release, approval: Approval | None, observations: tuple[Un
 
 def evaluate_units(release: Release, approval: Approval | None, observations: tuple[UnitObservation, ...],
                    policy: PromotionPolicy, producers: tuple[ProducerIdentity, ...], quarantined: frozenset[str],
-                   now: datetime, *, requested: ReleaseRef | None = None,
-                   resume: bool = False) -> tuple[tuple[UnitId, EligibilityDecision], ...]:
+                   now: datetime, *, requested: ReleaseRef | None = None, resume: bool = False,
+                   superseded: tuple[tuple[UnitId, OperationId, ReleaseRef], ...] | None = None,
+                   ) -> tuple[tuple[UnitId, EligibilityDecision], ...]:
     """Assess complete DEV units without changing the release or its approval.
 
     All input integrity checks run before any decision. Policy must authorize
     every release unit before local DEV eligibility can allow execution. HOM
     repeats the global release decision: it never gains partial selection.
+    ``superseded`` is the hold binding of ``evaluate``, with the same meaning.
     """
-    observations, producers = _inputs(release, approval, observations, policy, producers,
-                                     quarantined, now, requested, resume)
+    observations, producers, authorized = _inputs(release, approval, observations, policy, producers,
+                                                 quarantined, now, requested, resume, superseded)
     if policy.environment is Environment.HOM:
         decision = _evaluate(release, approval, observations, policy, producers, quarantined,
-                             now, requested, resume, release.units)
+                             now, requested, resume, release.units, authorized)
         return tuple((unit, decision) for unit in release.units)
     return tuple((unit, _evaluate(release, approval, observations, policy, producers, quarantined,
-                                  now, requested, resume, (unit,))) for unit in release.units)
+                                  now, requested, resume, (unit,), authorized)) for unit in release.units)
 
 
 def select(decisions: tuple[EligibilityDecision, ...]) -> tuple[EligibilityDecision, ...]:
