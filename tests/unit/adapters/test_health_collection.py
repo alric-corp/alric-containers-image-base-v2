@@ -130,6 +130,7 @@ def at(value, path):
 
 
 def texts(value):
+    """Every text of a capture, keys included."""
     if isinstance(value, str):
         yield value
     elif isinstance(value, dict):
@@ -246,21 +247,14 @@ class CompositionTests(CollectorTestCase):
         self.assertEqual((found['plan']['report'], found['inspect']['report'], found['writes'][str(OP)]['report']),
                          ('reports/plan.json', 'reports/inspect.json', f'reports/{OP}.json'))
 
-    def test_resolve_gives_every_collected_report_and_refuses_any_other_path(self):
-        collection = collected(observation('H-1'))
+    def test_resolve_gives_every_collected_report(self):
+        expected = observation('H-1')
+        collection = collected(expected)
         self.assertEqual(len(collection.reports), 3)
         for path, body in collection.reports:
             self.assertEqual(collection.resolve(path), body)
-        for path in ('reports/other.json', 'reports/plan.json/', 'plan.json', '', None, 3):
-            with self.subTest(path=path):
-                with self.assertRaises(CollectionRefused) as refused:
-                    collection.resolve(path)
-                self.assertIs(refused.exception.reason, Refusal.UNKNOWN_REPORT)
-        # A capture that names a report the collection does not hold is refused by the HC-1 decoder.
-        changed = document(collection)
-        changed['plan']['report'] = 'reports/other.json'
-        with self.assertRaises(CaptureRefused):
-            read_capture(contract_bytes(), json.dumps(changed).encode('ascii'), collection.resolve)
+        self.assertEqual({collection.resolve(path) for path, _ in collection.reports},
+                         {expected.plan.report.value, expected.inspect.value, expected.writes[OP].report.value})
 
     def test_a_collection_cannot_be_changed_after_the_read_back(self):
         collection = collected(observation('H-1'))
@@ -654,9 +648,12 @@ class RefusalTests(CollectorTestCase):
             ('an instant no UTC text can carry', {'moment': returning(before_time)}, {}),
             ('an instant as text', {'moment': returning('2026-10-19T14:00:00.000000Z')}, {}),
             ('a source that is not callable', {}, {'moment': base.started_at}),
-            ('cli that is not the group', {}, {'cli': base}),
-            ('actions that is not the group', {}, {'actions': base.actions}),
-            ('catalog that is not the group', {}, {'catalog': base.catalog}),
+            ('cli that is not the group', {}, {'cli': object()}),
+            ('cli that is nothing', {}, {'cli': None}),
+            ('actions that is not the group', {}, {'actions': object()}),
+            ('actions that is nothing', {}, {'actions': None}),
+            ('catalog that is not the group', {}, {'catalog': object()}),
+            ('catalog that is the reading itself', {}, {'catalog': base.catalog}),
             ('a story in bytes', {}, {'story': b'bytes'}),
             ('a story that is a list of texts', {}, {'story': ['text']}),
             ('a story that is a number', {}, {'story': 3}),
@@ -752,6 +749,19 @@ class RefusalTests(CollectorTestCase):
             with self.assertRaises(CollectionRefused) as refused:  # decoded, but not to what was collected
                 collected(base)
         self.assertIs(refused.exception.reason, Refusal.NOT_READ_BACK)
+
+    def test_resolve_of_a_path_that_was_not_collected_is_refused(self):
+        collection = collected(observation('H-1'))
+        for path in ('reports/other.json', 'reports/plan.json/', 'plan.json', '', None, 3):
+            with self.subTest(path=path):
+                with self.assertRaises(CollectionRefused) as refused:
+                    collection.resolve(path)
+                self.assertIs(refused.exception.reason, Refusal.UNKNOWN_REPORT)
+        # A capture that names a report the collection does not hold is refused by the HC-1 decoder.
+        changed = document(collection)
+        changed['plan']['report'] = 'reports/other.json'
+        with self.assertRaises(CaptureRefused):
+            read_capture(contract_bytes(), json.dumps(changed).encode('ascii'), collection.resolve)
 
     def test_a_refusal_carries_its_reason_and_copies_no_value(self):
         base = observation('H-1')
