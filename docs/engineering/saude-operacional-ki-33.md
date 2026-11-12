@@ -172,10 +172,66 @@ Três limites declarados:
 | --- | --- | --- |
 | R-1 | **Sem dono nominal, destino e prazo, o sinal não existe como alerta.** O contrato de saúde que tiver um sinal sem esses três campos é recusado na carga, antes de qualquer leitura. A recusa vai ao dono do próprio contrato, uma vez por versão do contrato, não a cada run | dono declarado sem efeito (V-02) |
 | R-2 | **Uma entrega só conta com read-back no destino.** A falha de um job não é entrega: a notificação de um workflow agendado vai a quem criou o workflow, a quem mudou o cron por último ou a quem o reabilitou (D08). Nenhuma dessas regras liga a notificação ao dono do sinal, e a página não diz como as preferências dessa pessoa afetam o caso agendado (N-03) | canal = falha do job (V-01) |
-| R-3 | **ACK lido de volta, com prazo e escalonamento.** O ACK é lido no destino, nunca inferido da entrega. Sem ACK no prazo do sinal, o evento escala para o owner. A V1 já tinha essa regra no contrato, mas sem destino ativo (V-04) | ACK `NOT_PROVEN` para sempre (V-04) |
-| R-4 | **Data de revisão gera um evento por item e por data, com o dono do item.** O `event_id` estável deduplica as ocorrências, como o G05 da V1 fazia com origem, métrica e assunto {V1E:142-145}. A data vencida nunca deixa o job vermelho todo dia sem dono, e nenhuma regra do lifecycle falha por data {CL08:496} | `review_by` vencido em alerta diário (V-03) |
+| R-3 | **ACK lido de volta, com prazo e escalonamento.** O ACK é lido no destino, nunca inferido da entrega. Sem ACK no prazo do sinal, o evento escala para o owner. A V1 já tinha essa regra no contrato, mas sem destino ativo (V-04) **O ACK só vale com o evento de aplicação do rótulo e o `actor` autorizado, comparado por `id` numérico (§4.4, A-1 a A-6). O prazo do sinal é o `ack_deadline` do contrato, sem mudança; o §4.4 (P-1 a P-5) separa os prazos que um evento comprova dos que exigem um limiar de tempo ou uma fonte ainda não definidos. O escalonamento não está implementado: um prazo sem prova de vencimento não escala, não vira prazo cumprido e nunca vira sucesso, resolução nem ACK, e o acompanhamento humano continua necessário.** | ACK `NOT_PROVEN` para sempre (V-04) |
+| R-4 | **Data de revisão gera um evento por item e por data, com o dono do item.** O `event_id` estável deduplica as ocorrências, como o G05 da V1 fazia com origem, métrica e assunto {V1E:142-145}. A data vencida nunca deixa o job vermelho todo dia sem dono, e nenhuma regra do lifecycle falha por data {CL08:496}. **O `event_id` identifica a ocorrência (inclui a data UTC) e não muda. O `incident_key` identifica a condição (sem data) e correlaciona as ocorrências da mesma condição: uma condição ativa tem um Issue principal, com as ocorrências no histórico deduplicadas por `event_id`. Fechamento, reabertura e ACK seguem o §4.4 e nunca se presumem de um Issue fechado nem do estado atual dos rótulos.** | `review_by` vencido em alerta diário (V-03); um Issue por dia para a mesma falha persistente |
 | R-5 | **Um estado conhecido tem dono e motivo.** Kill switch desligado, unidade fora do escopo e quarentena são decisões: aparecem como CONHECIDO, com o dono da decisão, e nunca como alerta por data | — |
 | R-6 | **INCONCLUSIVO repetido escala.** Repetido além de `⟨D-KI33-3⟩` leituras ou horas, o INCONCLUSIVO escala ao dono da fonte que não concluiu. Nunca vira SAUDÁVEL por cansaço | proxy cego tratado como verde (V-05) |
+
+### 4.4 Ciclo de vida do incidente, ACK e prazos (R-3, R-4)
+
+**Vocabulário.** *Ocorrência*: um `Event` (um `event_id`). *Incidente*: as ocorrências com o mesmo `incident_key`. *Issue principal*: o Issue do incidente. *Ciclo*: o intervalo em que um ACK pode valer; começa na criação do Issue principal e a cada reabertura após resolução comprovada (C-3). *Leitura*: tudo que o módulo recebe do provedor de evidências injetado; só conta se for concluída, completa e do ambiente do evento. *Responsável autorizado*: o login do `Event.owner`, verificado e resolvido para o `id` numérico (§5).
+
+**Regra geral (fail-closed), G-1.** Leitura `UNAVAILABLE`, `INDETERMINATE` ou `CONFLICT`, listagem truncada ou com próxima página não seguida, evento do Issue faltando, histórico contraditório, relatório não confirmado ou evidência ausente **não** é entrega, resolução, ACK nem prazo vencido. O resultado é "não provado" e **nenhuma escrita que dependa do que não foi lido**. O estado atual dos rótulos nunca é prova isolada.
+
+**Identidade e histórico**
+
+- **I-1.** `event_id` e `incident_key` como no §2; os dois completos (64 hex) ficam em marcador legível por máquina no Issue principal e em cada registro do histórico. O formato é do módulo e fica no seu docstring.
+- **I-2 (Issue principal único).** No máximo **um** Issue por `incident_key`, aberto ou fechado, achado pelo rótulo `factory-alert`, estado `all`, listagem completa; o `incident_key` completo no corpo é a prova, não o título. Dois ou mais com o mesmo `incident_key` = **CONFLITO**: nenhuma escrita, nenhum Issue adotado. Zero com listagem incompleta = **não provado ausente**: não cria.
+- **I-3 (ocorrência).** Cada `event_id` entra **uma vez** no histórico. Já presente: nenhuma escrita. Histórico incompleto, paginado sem conclusão ou contraditório (por exemplo, o mesmo `event_id` com `incident_key` diferente, ou dois registros de ciclo incompatíveis): nenhuma escrita.
+- **I-4 (entrega).** *Entregue* só se o read-back mostra o marcador do `incident_key`, os rótulos esperados e a ocorrência do `event_id`. Pedido de escrita não é entrega (R-2); entrega não implica ACK (R-3).
+
+**Resolução, fechamento, reabertura**
+
+- **C-1 (resolução comprovada).** Para o incidente K, só com uma leitura posterior L tal que: mesmo ambiente de K; mesmo `contract_sha256` do relatório da última ocorrência de K; `L.started_at` **maior** que o `finished_at` desse relatório (ordem pelos relatórios, não por relógio); a confirmação de L é `CONFIRMED` (`confirm_written`, `health_classification.py:603-613`); L é **coerente** (`coherent` verdadeiro); e o resultado de L é SAUDÁVEL (HEALTHY), que só existe sem INCONCLUSIVO e sem FALHA (`health_classification.py:1456-1463`). **Um Issue não é resolvido porque a falha sumiu de um relatório incompleto, não confirmado, incoerente, de outro ambiente ou de outro contrato.** O SM-02 não se resolve por leitura (a versão recusada só é substituída por outra, que tem outro `incident_key`).
+- **C-2 (fechar).** O módulo só planeja fechar com C-1 satisfeita **e** registrada no histórico (transição RESOLVIDO, com a referência à leitura L). Sem C-1, nunca planeja fechar.
+- **C-3 (reaparecimento após resolução comprovada).** Ocorrência nova de K, com `event_id` fora do histórico e de relatório posterior à transição RESOLVIDO: Issue fechado, reabrir, remover o rótulo de ACK, abrir o **ciclo n+1** e registrar REABERTO e NOVO_CICLO com o estado anterior; Issue aberto, abrir o ciclo n+1 e remover o ACK sem reabrir. Ocorrência de relatório que não é posterior à transição RESOLVIDO: não avaliada (ordem não provada).
+- **C-4 (fechado sem prova de resolução, mesmo ciclo — D-F-3).** Issue fechado **sem** transição RESOLVIDO no histórico é "FECHADO SEM PROVA"; não é resolução (G-1) e **não cria incidente novo**. Com a condição ainda presente (ocorrência nova de K, ou ocorrência de K sem leitura L posterior que a resolva): planejar **reabrir no mesmo ciclo**, registrando REABERTO_SEM_PROVA com o estado anterior. O ACK do ciclo **só é preservado** se A-6 provar que ainda vale; senão o estado é `NOT_PROVEN`.
+- **C-5.** Nada disso muda o `event_id`: ocorrências em dias UTC diferentes têm `event_id` diferentes e o mesmo `incident_key` (I-3).
+
+**ACK**
+
+- **A-1 (o que prova).** `ACKED` = o rótulo `factory-alert-ack` presente no read-back **e** um evento `labeled` desse rótulo, na linha do tempo completa do Issue, cujo `actor` é o responsável autorizado (por `id` numérico, §5), com `created_at` **igual ou posterior** ao início do ciclo, e **sem** evento `unlabeled` do mesmo rótulo depois dele. Rótulo presente sem esse evento = `NOT_PROVEN`.
+- **A-2 (estados).** `ACKED`; `NOT_ACKED` (rótulo ausente com linha do tempo completa, ou removido depois, com histórico completo); `NOT_PROVEN` (rótulo sem autoria válida, `actor` ausente (`null`), de outro usuário ou automatizado, eventos incompletos, paginados sem conclusão, indisponíveis ou inconsistentes, responsável não verificado).
+- **A-3.** O estado do rótulo reconstruído pelos eventos, em ordem, **tem de coincidir** com os rótulos do read-back; divergência = `NOT_PROVEN`.
+- **A-4.** ACK de ciclo anterior não vale no ciclo seguinte (C-3 manda removê-lo; enquanto estiver lá, o estado é `NOT_ACKED`).
+- **A-5.** Quem aplicou o rótulo é o `actor` do evento, não o autor do Issue, do comentário nem o executor do módulo. Nome nominal, texto de comentário e presença do rótulo nunca provam isoladamente.
+- **A-6 (continuidade do ACK na reabertura do mesmo ciclo).** O ACK é preservado só se **todas** valerem: (a) mesmo `incident_key` e mesmo ciclo; (b) o responsável autorizado atual tem o mesmo `id` e o mesmo `contract_sha256` registrados no registro do ciclo em que o ACK foi provado; (c) o evento `labeled` tem `actor` válido e autorizado (A-1); (d) não há evento posterior que o revogue (`unlabeled`, ou NOVO_CICLO). **Se o responsável, a autoridade de reconhecimento ou o contrato mudou, o ACK antigo não se presume válido:** é `NOT_PROVEN` até haver um novo evento `labeled` por um `actor` autorizado, com `created_at` posterior ao registro que declarou a mudança. Histórico incompleto, paginado sem conclusão, inconsistente ou `actor` não comprovado = `NOT_PROVEN`.
+- **A-7.** O módulo não aplica o rótulo de ACK por conta própria. Se o ACK é `NOT_PROVEN`, o módulo não remove nem acrescenta o rótulo `factory-alert-ack` (só C-3 o remove); apenas registra o estado e o motivo.
+
+**Preservação do estado anterior**
+
+- **P-6.** Remoção de ACK, resolução e reabertura **preservam** o estado anterior: cada transição é um **novo** registro no histórico (RESOLVIDO, REABERTO, REABERTO_SEM_PROVA, NOVO_CICLO, ACK_REMOVIDO, RESPONSAVEL_ALTERADO) com o estado anterior, o ciclo, o `id` do responsável, o `contract_sha256` e a referência à evidência; nenhum registro anterior é editado ou apagado. A interface do cliente **não tem** operação de editar nem apagar comentário.
+
+**Prazos (R-3; D-F-2)**
+
+- **P-1.** O `ack_deadline` de cada sinal é o do contrato. O módulo não troca, não encurta e não deduz prazo, e não calcula vencimento automático sem evidência temporal suficiente (D-KI33-3 (c)).
+- **P-2 (classes).** Os onze valores de `Deadline` (`health_contract.py:54-63`):
+
+| Classe | Valores | Evidência do vencimento |
+| --- | --- | --- |
+| Verificável por evento, fonte já existente | `before-next-reading`, `coherent-confirmation` | leitura posterior do mesmo ambiente e contrato, relatório `CONFIRMED` (e, no segundo, `coherent` verdadeiro) |
+| Verificável por evento, fonte **ainda não definida** | `before-next-write`, `before-next-window`, `before-next-schedule` | o relatório não traz escrita, janela nem agendamento (`health_classification.py:548-565`); no OS-3a só um provedor de teste simula |
+| Exige limiar de tempo | `immediate`, `review-cycle`, `no-time-threshold` | **nunca** provado vencido nem cumprido por leitura |
+| Não gera evento | `each-reading`, `none-by-date`, `input-defined` | sinais informativos ou pendentes nunca viram evento (`health_classification.py:1470-1471`) |
+
+- **P-3 (veredito do prazo).** O módulo devolve um de três vereditos, nunca um booleano: `VENCIDO_PROVADO`, `CUMPRIDO_PROVADO` ou `NAO_PROVADO_VENCIDO`. Só as duas primeiras classes de P-2 podem dar um dos dois primeiros:
+  - `VENCIDO_PROVADO`: existe evidência do evento do prazo **posterior** à ocorrência, uma leitura do ACK **posterior** a essa evidência, concluída e completa, e o ACK é `NOT_ACKED`.
+  - `CUMPRIDO_PROVADO`: o ACK é `ACKED` (A-1) e o `created_at` do `labeled` é **anterior** à evidência do evento do prazo.
+  - `NAO_PROVADO_VENCIDO`: todo o resto, e **sempre** a classe de limiar e as que não geram evento. **Não é "prazo cumprido" nem "sem urgência".**
+- **P-4 (o que o prazo não faz).** Nenhum veredito de prazo torna o incidente SAUDÁVEL, resolvido ou `ACKED`. Um alerta crítico com `immediate` continua crítico: o módulo não rebaixa gravidade e a ação operacional do contrato continua exigida. A ausência de prazo numérico não é ausência de urgência.
+- **P-5 (acompanhamento humano e escalonamento).** O resultado traz `acompanhamento_humano` verdadeiro **sempre que a resolução não está comprovada por C-1**, e nos prazos de limiar mesmo com ACK. O **escalonamento não está implementado:** o módulo não aplica `factory-alert-escalated`, não muda assignee e não notifica; o rótulo fica reservado. Implementação e limiares ficam para fatia posterior, com evidência contratualmente válida.
+
+**Limitações desta fatia (registro operacional, D-F-1).** (1) A resolução automática só vale com leitura integral SAUDÁVEL (C-1): uma condição individual pode permanecer aberta enquanto outra condição impedir a saúde global; o fechamento manual é C-4. (2) A resolução por sinal ou fonte é incremento próprio, sem mudar o classificador. (3) Prazos de limiar, escalonamento e as fontes de escrita, janela e agendamento ficam para fatia posterior. (4) O módulo não prova que as evidências vieram do GitHub, só decide sobre o que o provedor injetado devolve.
 
 ## 5. Sinais (critério 1)
 
@@ -474,7 +530,7 @@ A lição da KI-30 vale aqui: o leitor não escrever é propriedade do código d
 - `budget`: o orçamento de requisições à API do GitHub (§9);
 - nenhuma credencial, ARN de sessão, token ou URL assinada, como os relatórios da CL-09 {CL09:730}.
 
-A saída de cada leitura é um relatório com o resultado de três estados por destino, os sinais com classe e sujeito, as leituras que não concluíram e um evento por sinal, com `event_id` estável (R-4). O relatório é lido de volta antes de o job terminar. Um relatório que não pôde ser gravado é INDETERMINADO, nunca SAUDÁVEL.
+A saída de cada leitura é um relatório com o resultado de três estados por destino, os sinais com classe e sujeito, as leituras que não concluíram e um evento por sinal, com `event_id` estável (R-4). O relatório é lido de volta antes de o job terminar. Um relatório que não pôde ser gravado é INDETERMINADO, nunca SAUDÁVEL. A entrega correlaciona as ocorrências por `incident_key` (§4.4).
 
 ### 11.2 Quando a leitura roda
 
@@ -512,7 +568,8 @@ A saída de cada leitura é um relatório com o resultado de três estados por d
 | OS-2a | D-KI33-5 = (a) | job por dispatch que roda `plan` e `inspect` com a operator, no grupo de concurrency do destino, e a leitura do catálogo pelas portas; nenhum `promote` ou `repair` | workflow novo, na base da KI-21 |
 | OS-2b | D-KI33-5 = (b) | emenda da CL-10 com a role de leitura, escrita IAM pelo owner, depois o job com essa role, pelas portas | contrato CL-10, depois workflow |
 | OS-2c | D-KI33-5 = (c) | job só com a API do GitHub e os relatórios; os sinais SH-05 e SC-01 a SC-04 declarados [ND] no relatório | workflow novo |
-| OS-3 | D-KI33-2 decidida | entrega no destino escolhido, com read-back e ACK (R-2, R-3) | adapter do destino |
+| OS-3a | D-KI33-2 decidida | módulo puro de entrega, ACK, ciclo de vida do incidente e prova de prazo (R-2, R-3, R-4, §4.4), com provedor de evidências e cliente injetados, só fixtures | `adapters/health_delivery.py` |
+| OS-3b | OS-3a aceito e autorização do owner | ligação real ao GitHub (leitura, escrita, token), sem autorização | workflow e cliente real |
 
 **Aceite:**
 - o critério 1 da KI-34 vale só com SAUDÁVEL calculado de leituras concluídas, não com a conclusão do job;
