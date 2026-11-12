@@ -28,7 +28,7 @@ from distroless_factory.adapters.health_collection import (
     ActionsSources, CatalogSources, CliSources, Collection, CollectionRefused, Refusal, collect, default_report_path,
 )
 from distroless_factory.adapters.health_contract import ContractRefused, credential_shape
-from distroless_factory.lifecycle.identity import OperationId, UnitId
+from distroless_factory.lifecycle.identity import OperationId, ProducerIdentity, UnitId
 from distroless_factory.lifecycle.model import (
     ArtifactState, Environment, Hold, HoldCause, OperationPhase, PromotionPolicy, StableObservation, TerminalReceipt,
     TerminalStatus,
@@ -246,6 +246,21 @@ class CompositionTests(CollectorTestCase):
         found = document(collection)
         self.assertEqual((found['plan']['report'], found['inspect']['report'], found['writes'][str(OP)]['report']),
                          ('reports/plan.json', 'reports/inspect.json', f'reports/{OP}.json'))
+
+    def test_report_path_is_asked_once_for_each_report_that_was_read(self):
+        base = observation('H-1')
+        labels = []
+
+        def named(label):
+            labels.append(label)
+            return f'reports/{label}.json'
+
+        collected(base, report_path=named)
+        self.assertEqual(labels, ['plan', 'inspect', str(OP)])
+        del labels[:]
+        collected(replace(base, plan=replace(base.plan, report=Read.unavailable()), inspect=Read.indeterminate()),
+                  report_path=named)
+        self.assertEqual(labels, [str(OP)])  # a reading that did not conclude has no report to name
 
     def test_resolve_gives_every_collected_report(self):
         expected = observation('H-1')
@@ -860,12 +875,28 @@ class NoInferenceTests(CollectorTestCase):
                                   Read.of(StableObservation(Environment.HOM, stable.artifact, stable.digest))),
              ('catalog', 'stable', 'go1-26', 'value', 'environment')),
         )
+        receipt = base.catalog.histories[GO].value[0]
+        cases += (('receipt', with_entry(base, 'catalog', 'histories', GO,
+                                         Read.of((replace(receipt, environment=Environment.HOM),))),
+                   ('catalog', 'histories', 'go1-26', 'value', 0, 'environment')),)
         for label, changed, path in cases:
             with self.subTest(record=label):
                 collection = collected(changed)
                 self.assertEqual(at(document(collection), path), 'HOM')
                 self.assertIs(health(collection).result, Result.INCONCLUSIVE)
         self.assertIsInstance(state, ArtifactState)
+
+    def test_the_operation_of_each_record_leaves_as_it_entered(self):
+        # The status read for one operation names another: carried as read, and the classifier does not take it.
+        base = observation('I-3.com-status')
+        status = base.actions.run_status[OP].value
+        self.assertIs(health(collected(base)).result, Result.HEALTHY)
+        changed = with_entry(base, 'actions', 'run_status', OP, Read.of(RunStatus(OTHER_OP, status.status,
+                                                                                  status.read_at)))
+        collection = collected(changed)
+        self.assertEqual(document(collection)['actions']['run_status'][str(OP)]['value']['op_id'], str(OTHER_OP))
+        self.assertIs(health(collection).result, Result.FAILURE)
+        self.assertEqual(render(health(collection)), render(classify(contract(), changed)))
         # A collection of an environment the contract does not cover gives no health result at all.
         hom = collected(replace(base, environment=Environment.HOM))
         self.assertEqual(document(hom)['environment'], 'HOM')
@@ -939,11 +970,23 @@ class SecretTests(CollectorTestCase):
                     refused = self.assert_refused(Refusal.SECRET_SHAPE, changed, **changes)
                     self.assertNotIn(shape, str(refused))
         token = SHAPES[2]
-        self.assert_refused(Refusal.SECRET_SHAPE,
-                            with_actions(base, workflows=Listing((Page((WorkflowState(f'{token}/w.yml', 'active'),),
-                                                                       1, False),))))
-        self.assert_refused(Refusal.SECRET_SHAPE,
-                            with_actions(base, runs=Listing((Page((WorkflowRun(op, 'ghp_', None),), 1, False),), True)))
+        current = state.current
+        marked = replace(current, producer=ProducerIdentity(f'owner/{token}', current.producer.repository_id,
+                                                            current.producer.owner_id))
+        cases = (
+            ('workflow path', with_actions(base, workflows=Listing((Page((WorkflowState(f'{token}/w.yml', 'active'),),
+                                                                         1, False),)))),
+            ('workflow state', with_actions(base, workflows=Listing((Page((WorkflowState('w.yml', 'gho_'),),
+                                                                          1, False),)))),
+            ('run status', with_actions(base, runs=Listing((Page((WorkflowRun(op, 'ghp_', None),), 1, False),), True))),
+            ('run conclusion',
+             with_actions(base, runs=Listing((Page((WorkflowRun(op, 'completed', 'ghs_'),), 1, False),), True))),
+            ('repository of a release',
+             with_entry(base, 'catalog', 'states', state.artifact, Read.of(replace(state, current=marked)))),
+        )
+        for label, changed in cases:
+            with self.subTest(text=label):
+                self.assert_refused(Refusal.SECRET_SHAPE, changed)
 
     def test_the_report_bytes_are_opaque_and_are_not_scanned(self):
         # A CL-09 report holds the caller ARN by contract: the declared limit of the rule above.
