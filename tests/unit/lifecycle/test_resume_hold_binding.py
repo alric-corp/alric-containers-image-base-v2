@@ -99,10 +99,23 @@ def everywhere(value):
     return change
 
 
-def other_receipt(world, run=100):
-    """A receipt of another operation, for release ``run``, joins the history of go1-26."""
-    world.receipts[DEV, GO, OTHER_OP] = TerminalReceipt(GO, OTHER_OP, DEV, ref(run), TerminalStatus.FAILED, NOW,
-                                                        failed_phase=OperationPhase.READ_BACK, detail='Another.')
+def held_on_one_member():
+    """As ``failed``, but go1-26-dev has no hold: only one member of the unit is held."""
+    world, candidate = failed()
+    hold(world, DEV_MEMBER, None)
+    world.stable[DEV, DEV_MEMBER] = world.state(DEV_MEMBER).digest
+    return world, candidate
+
+
+def two_units():
+    """As ``failed``, on a release of two units: python3-14 was promoted by OP and has no hold."""
+    return failed((GO, PY))
+
+
+def other_receipt(world, run=100, unit=GO):
+    """A receipt of another operation, for release ``run``, joins the history of ``unit``."""
+    world.receipts[DEV, unit, OTHER_OP] = TerminalReceipt(unit, OTHER_OP, DEV, ref(run), TerminalStatus.FAILED, NOW,
+                                                          failed_phase=OperationPhase.READ_BACK, detail='Another.')
 
 
 def rewritten(world):
@@ -167,27 +180,45 @@ REFUSED = {
 }
 
 # --- the counter-proofs of the replan: the world changes between the plan and the replan -----------------
-# name: (the change, the difference the execution reports, the reasons of the release in the replan)
-# The last two say what caught the change. UNIT_HELD: the owner rule, recomputed by the replan, no longer
-# lets the resume supersede the hold. HOLDS and HISTORY: no decision changed, and only the comparisons of
-# this slice see it. STABLE_DIVERGED: the comparison of the decisions, which a resume without the binding
-# also makes.
-BLOCKED_REPLAN = 'The replan under the lock is BLOCKED.'
+# name: (arrangement, the change, the difference a bound resume reports, the reasons of the release in its
+# replan, whether a resume WITHOUT the binding also ends on it)
+# The third and the fourth say what caught the change. UNIT_HELD: the owner rule, recomputed by the replan,
+# no longer lets the resume supersede the hold; on a release of two units the release stays eligible by
+# the other unit, and the same rule shows as DECISIONS, with go1-26 held. HOLDS and HISTORY: no decision
+# changed, and only the comparisons of this slice see it. STABLE_DIVERGED: the comparison of the decisions
+# that every execution makes, with or without the binding. The last element is the risk the path without
+# the binding keeps: False means that a resume of today concludes over the change, and
+# ``UnboundResumeTests`` asserts it.
+BLOCKED_REPLAN, DECISIONS = 'The replan under the lock is BLOCKED.', 'A unit decision or its reasons changed.'
 HOLDS, HISTORY = 'A hold the resume supersedes changed.', 'The receipt history of the units changed.'
+DIVERGED = (BlockReason.STABLE_DIVERGED,)
 STALE = {
     '(a) the hold passes to another operation, same pending release': (
-        everywhere(owned(OTHER_OP)), BLOCKED_REPLAN, HELD),
+        failed, everywhere(owned(OTHER_OP)), BLOCKED_REPLAN, HELD, False),
+    '(a) the hold of one member passes to another operation': (
+        failed, lambda world: hold(world, DEV_MEMBER, owned(OTHER_OP)), BLOCKED_REPLAN, HELD, False),
+    '(a) on a release of two units, the hold of go1-26 passes to another operation': (
+        two_units, everywhere(owned(OTHER_OP)), DECISIONS, (), False),
     '(b) the hold is removed, and the stable tag it explained blocks the unit': (
-        everywhere(None), BLOCKED_REPLAN, (BlockReason.STABLE_DIVERGED,)),
-    '(b) the hold of one member is removed, and no decision changes': (
-        lambda world: hold(world, DEV_MEMBER, None), HOLDS, ()),
-    '(d) the cause becomes POST_RECOVERY': (
-        everywhere(owned(cause=HoldCause.POST_RECOVERY)), BLOCKED_REPLAN, HELD),
-    '(e) the pending release becomes another release': (everywhere(owned(pending=99)), BLOCKED_REPLAN, HELD),
-    '(f) a receipt of another operation joins the history': (other_receipt, HISTORY, ()),
-    '(f) the receipt of the authorized operation is rewritten': (rewritten, BLOCKED_REPLAN, HELD),
+        failed, everywhere(None), BLOCKED_REPLAN, DIVERGED, True),
+    '(b) the hold is removed on the member whose stable tag diverged': (
+        failed, lambda world: hold(world, MEMBER, None), BLOCKED_REPLAN, DIVERGED, True),
+    '(b) the hold is removed on the other member, and no decision changes': (
+        failed, lambda world: hold(world, DEV_MEMBER, None), HOLDS, (), False),
+    '(c) the authorized operation holds a member that was not held, and no decision changes': (
+        held_on_one_member, lambda world: hold(world, DEV_MEMBER, owned()), HOLDS, (), False),
+    '(d) the cause becomes POST_RECOVERY, of the same operation': (
+        failed, everywhere(owned(cause=HoldCause.POST_RECOVERY)), BLOCKED_REPLAN, HELD, False),
+    '(d) the hold becomes a POST_RECOVERY pause with no operation': (
+        failed, everywhere(Hold(HoldCause.POST_RECOVERY, 'Paused.')), BLOCKED_REPLAN, HELD, False),
+    '(e) the pending release becomes another release': (
+        failed, everywhere(owned(pending=99)), BLOCKED_REPLAN, HELD, False),
+    '(f) a receipt of another operation joins the history': (failed, other_receipt, HISTORY, (), False),
+    '(f) on a release of two units, a receipt joins the history of the unit that is not held': (
+        two_units, lambda world: other_receipt(world, unit=PY), HISTORY, (), False),
+    '(f) the receipt of the authorized operation is rewritten': (failed, rewritten, BLOCKED_REPLAN, HELD, False),
     'the hold becomes a hold of V1': (
-        everywhere(Hold(HoldCause.INCOMPLETE_OPERATION, 'V1.')), BLOCKED_REPLAN, HELD),
+        failed, everywhere(Hold(HoldCause.INCOMPLETE_OPERATION, 'V1.')), BLOCKED_REPLAN, HELD, False),
 }
 
 
@@ -485,31 +516,23 @@ class ReplanTests(unittest.TestCase):
         self.assertEqual((report.replan.history, report.replan.superseded), (plan.history, plan.superseded))
 
     def test_each_change_between_the_plan_and_the_replan_is_a_stale_plan_with_no_write(self):
-        for name, (change, text, reasons) in STALE.items():
+        # No write call, no unit started, and the destination holds what it held: on a release of two
+        # units, the unit that did not change is not promoted either.
+        for name, (arrange, change, text, reasons, _) in STALE.items():
             with self.subTest(case=name):
-                world, candidate, plan = self.planned()
+                world, candidate = arrange()
+                plan = resume(world, candidate, (declared(world),))
+                self.assertEqual(plan.status, PlanStatus.EXECUTABLE)
                 change(world)
                 kept = stores(world)
                 report, writes = execute(world, plan)
-                self.assertEqual((report.attempt, report.cause, report.unit(GO).outcome, writes),
-                                 (Attempt.ENDED, EndCause.STALE_PLAN, UnitOutcome.NOT_STARTED, []))
+                self.assertEqual((report.attempt, report.cause, writes), (Attempt.ENDED, EndCause.STALE_PLAN, []))
+                self.assertEqual({item.outcome for item in report.units}, {UnitOutcome.NOT_STARTED})
                 found, = [item for item in report.replan.decisions if item.release == candidate.ref]
                 self.assertEqual((report.detail, found.reasons), (text, reasons))
+                held = [unit for unit, item in report.replan.units if BlockReason.UNIT_HELD in item.reasons]
+                self.assertEqual(held, [GO] if text == DECISIONS else [])
                 self.assertEqual(stores(world), kept)
-
-    def test_c_a_hold_added_on_another_member_is_a_stale_plan(self):
-        # Only one member is held when the plan reads; the authorized operation holds the other one before
-        # the replan. No decision changes, so only the comparison of the holds can see it.
-        world, candidate = failed()
-        hold(world, DEV_MEMBER, None)
-        world.stable[DEV, DEV_MEMBER] = world.state(DEV_MEMBER).digest
-        plan = resume(world, candidate, (declared(world),))
-        self.assertEqual(plan.status, PlanStatus.EXECUTABLE)
-        hold(world, DEV_MEMBER, owned())
-        kept = stores(world)
-        report, writes = execute(world, plan)
-        self.assertEqual((report.cause, writes, report.detail), (EndCause.STALE_PLAN, [], HOLDS))
-        self.assertEqual(stores(world), kept)
 
     def test_the_owner_changes_between_the_read_of_the_plan_and_the_read_of_the_replan(self):
         # Lesson 6: the change is interposed inside the execution call, at its first state read, before
@@ -554,56 +577,48 @@ class UnboundResumeTests(unittest.TestCase):
 
     The risk that stays on this path, by the owner's decision of 2026-11-11 on #145: a resume without the
     binding supersedes a hold whoever owns it, and its replan does not see the hold, or the receipt
-    history, that changed after the plan. The real results are asserted, not the wanted ones."""
+    history, that changed after the plan. The changes are the ones of ``STALE``, each read here without
+    the binding. The real results are asserted, not the wanted ones."""
 
-    def promoted_over(self, change):
-        """A resume of today plans, the world changes, and the execution concludes over the change."""
-        world, candidate = failed()
+    def executed(self, arrange, change):
+        """A resume of today plans, the world changes, and the execution runs."""
+        world, candidate = arrange()
         plan = plan_promotion(world.ports, DEV, NEW_OP, requested=candidate.ref, resume=True)
+        self.assertEqual(plan.status, PlanStatus.EXECUTABLE)
         change(world)
+        kept = stores(world)
         report, writes = execute(world, plan)
-        self.assertEqual((report.attempt, report.cause, report.unit(GO).outcome, len(writes)),
-                         (Attempt.CONCLUDED, None, UnitOutcome.PROMOTED, 8))
-        self.assertEqual([(world.state(name).current, world.state(name).hold) for name in GO.unit.members],
-                         [(candidate.ref, None)] * 2)
+        return world, candidate, report, writes, kept
 
-    def test_a_resume_without_the_binding_still_supersedes_a_hold_that_changed_owner(self):
-        # The changes of a hold today's replan does not see. They stay unseen without the binding, and the
-        # execution writes over the hold of the new owner.
-        for name, change in (
-                ('another operation, same pending release', everywhere(owned(OTHER_OP))),
-                ('another operation on one member only', lambda world: hold(world, DEV_MEMBER, owned(OTHER_OP))),
-                ('a POST_RECOVERY pause of the operation', everywhere(owned(cause=HoldCause.POST_RECOVERY))),
-                ('a POST_RECOVERY pause with no operation', everywhere(Hold(HoldCause.POST_RECOVERY, 'Paused.'))),
-                ('a hold of V1', everywhere(Hold(HoldCause.INCOMPLETE_OPERATION, 'V1.'))),
-                ('the pending release of an older release', everywhere(owned(pending=99))),
-                ('removed on the member whose stable tag did not diverge',
-                 lambda world: hold(world, DEV_MEMBER, None))):
-            with self.subTest(change=name):
-                self.promoted_over(change)
-
-    def test_a_resume_without_the_binding_ignores_a_change_of_the_receipt_history(self):
-        for name, change in (('a receipt of another operation joins', other_receipt),
-                             ('the FAILED receipt is rewritten', rewritten)):
-            with self.subTest(change=name):
-                self.promoted_over(change)
+    def test_a_resume_without_the_binding_concludes_over_each_change_it_does_not_see(self):
+        # A hold that passed to another owner, became a pause or a hold of V1, changed its pending
+        # release, was added or removed without changing a decision; a receipt that joined the history or
+        # was rewritten. The execution concludes, and writes over the hold of the new owner.
+        unseen = {name: line for name, line in STALE.items() if not line[4]}
+        self.assertEqual(len(unseen), 12)
+        for name, (arrange, change, *_) in unseen.items():
+            with self.subTest(case=name):
+                world, candidate, report, writes, _ = self.executed(arrange, change)
+                self.assertEqual((report.attempt, report.cause, len(writes)),
+                                 (Attempt.CONCLUDED, None, 8 * len(report.units)))
+                self.assertEqual({item.outcome for item in report.units}, {UnitOutcome.PROMOTED})
+                self.assertEqual({(world.state(member).current, world.state(member).hold)
+                                  for item in report.units for member in item.unit.unit.members},
+                                 {(candidate.ref, None)})
 
     def test_a_resume_without_the_binding_sees_a_removed_hold_only_by_the_stable_tag_it_explained(self):
         # A removal was already a stale plan, but not by the hold: without the hold of go1-26 the stable
         # tag that diverged blocks the unit, and the replan always compared the decisions. The removal on
-        # the member whose stable tag did not diverge is in the table above: unseen, like the others.
-        for name, change in (('both members', everywhere(None)),
-                             ('the member whose stable tag diverged', lambda world: hold(world, MEMBER, None))):
-            with self.subTest(removed=name):
-                world, candidate = failed()
-                plan = plan_promotion(world.ports, DEV, NEW_OP, requested=candidate.ref, resume=True)
-                change(world)
-                kept = stores(world)
-                report, writes = execute(world, plan)
+        # the member whose stable tag did not diverge is in the test above: unseen, like the others.
+        seen = {name: line for name, line in STALE.items() if line[4]}
+        self.assertEqual(len(seen), 2)
+        for name, (arrange, change, text, reasons, _) in seen.items():
+            with self.subTest(case=name):
+                world, candidate, report, writes, kept = self.executed(arrange, change)
                 self.assertEqual((report.attempt, report.cause, report.detail, writes),
-                                 (Attempt.ENDED, EndCause.STALE_PLAN, BLOCKED_REPLAN, []))
+                                 (Attempt.ENDED, EndCause.STALE_PLAN, text, []))
                 found, = [item for item in report.replan.decisions if item.release == candidate.ref]
-                self.assertEqual(found.reasons, (BlockReason.STABLE_DIVERGED,))
+                self.assertEqual((reasons, found.reasons), (DIVERGED, DIVERGED))
                 self.assertEqual(stores(world), kept)
 
     def test_a_promotion_without_resume_is_not_compared_on_holds_or_history(self):
