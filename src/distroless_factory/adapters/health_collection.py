@@ -290,11 +290,12 @@ def _listing(value, encode):
 
 
 def _texts(value):
+    """Todo texto que a captura carrega como valor. As chaves são nomes de campo ou identificadores
+    que os tipos do domínio já validaram: artefato e unidade do catálogo, e ``op_id``."""
     if isinstance(value, str):
         yield value
     elif isinstance(value, dict):
-        for name, item in value.items():
-            yield from _texts(name)
+        for item in value.values():
             yield from _texts(item)
     elif isinstance(value, list):
         for item in value:
