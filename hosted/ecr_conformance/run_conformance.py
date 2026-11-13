@@ -1487,12 +1487,26 @@ class Run:
             self.classify('H-13', INCONCLUSIVA, f'{error_pair(answer)}')
             verdict = INCONCLUSIVO if verdict == CONFORME else verdict
         ok, answer = self.describe_digest(case, self.images['A'].digest, 'raw DescribeImages of A (DR-03)')
-        if ok == 'ok':
-            details = answer.get('imageDetails') or [{}]
-            moved = STABLE_TAG not in (details[0].get('imageTags') or [])
-            case.notes.append(f'DR-03: stable left A: {moved}')
-            if not moved:
+        digest_a = self.images['A'].digest
+        if ok != 'ok':
+            case.notes.append(f'DR-03: the read of A failed {error_pair(answer)}')
+            verdict = INCONCLUSIVO if verdict == CONFORME else verdict
+        else:
+            details = answer.get('imageDetails') if isinstance(answer, dict) else None
+            entries = details if isinstance(details, list) else []
+            if any(isinstance(item, dict) and item.get('imageDigest') == digest_a
+                   and isinstance(item.get('imageTags'), list) and STABLE_TAG in item['imageTags']
+                   for item in entries):
+                case.notes.append('DR-03: stable left A: False')
                 verdict = DIVERGENTE
+            elif len(entries) == 1 and isinstance(entries[0], dict) and entries[0].get('imageDigest') == digest_a \
+                    and ('imageTags' not in entries[0] or (isinstance(entries[0]['imageTags'], list)
+                                                           and all(isinstance(tag, str)
+                                                                   for tag in entries[0]['imageTags']))):
+                case.notes.append('DR-03: stable left A: True')
+            else:
+                case.notes.append('DR-03: the answer is not proof about A (no single valid entry of its digest)')
+                verdict = INCONCLUSIVO if verdict == CONFORME else verdict
         self.end(case, verdict)
 
     def k09(self):

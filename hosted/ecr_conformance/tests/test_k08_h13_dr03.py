@@ -13,8 +13,12 @@ the arming (the series uses the same request shape, so only the position tells t
 first ``DescribeImages`` by digest of A after the arming. The tests assert the position of both calls, so a change
 in the K-08 call sequence breaks them on purpose.
 
-Not covered, by decision: a read of A that fails or comes back empty (K-08 stays CONFORME); no test fixes or
-requires that behaviour.
+Corrective (#165). DR-03 no longer treats a missing proof as a confirmation. The ``stable`` tag leaving A is
+accepted (K-08 stays CONFORME) only from a valid answer about the expected resource: ``imageDetails`` is a list of
+exactly one object whose ``imageDigest`` is the digest of A and whose ``imageTags`` is absent (an untagged image) or a
+list of texts without ``stable``. A read of A that fails, or an answer of another shape, makes a CONFORME K-08
+INCONCLUSIVO. ``stable`` found on an entry of A is a proven DIVERGENTE, judged first and kept even with strange
+entries around it; a DIVERGENTE or INCONCLUSIVO reached earlier (H-07, H-13) is never lowered or replaced.
 """
 import copy
 import unittest
@@ -225,6 +229,118 @@ class Dr03Tests(K08Case):
         self.assertEqual(ecr.digest_target, ecr.tag_target + 1)
         self.assertNotIn('stable', ecr.digest_answer['imageDetails'][0]['imageTags'])  # A read without stable
         self.assert_only_the_target_changed(ecr, ecr.tag_target, report, base_ecr, base_report)
+
+
+def raises(status, code):
+    return lambda a: (status, code)
+
+
+class Dr03InsufficientTests(K08Case):
+    def insufficient(self, rewrite, *, exit_code=rc.EXIT_INCONCLUSIVE, case_result=rc.INCONCLUSIVO):
+        base_ecr, base_report = self.baseline()
+        ecr, code, report = self.armed_run(by_digest=rewrite)
+        self.assertEqual(code, exit_code)
+        self.assertEqual(results(report)['K-08'], case_result)
+        self.assertEqual(verdicts(report)['H-13'], rc.CONFIRMADA)
+        self.assertEqual(report['m3_06']['cl13_premises_refuted'], [])
+        self.assertEqual(ecr.digest_target, ecr.tag_target + 1)
+        self.assertEqual(ecr.calls[ecr.digest_target], ('DescribeImages', {
+            'registryId': support.ACCOUNT, 'repositoryName': support.REPOSITORY,
+            'imageIds': [{'imageDigest': A.digest}]}))
+        self.assert_only_the_target_changed(ecr, ecr.tag_target, report, base_ecr, base_report)
+        return report
+
+    def test_a_failed_read_of_a_is_inconclusive(self):
+        for status, name in ((500, 'ServerException'), (400, 'ThrottlingException'),
+                             (400, 'ImageNotFoundException')):
+            with self.subTest(error=name):
+                report = self.insufficient(raises(status, name))
+                notes = next(c for c in report['cases'] if c['id'] == 'K-08')['notes']
+                self.assertTrue(any('DR-03' in n and name in n for n in notes), notes)
+
+    def test_an_answer_that_is_not_proof_about_a_is_inconclusive(self):
+        bad = 'x'
+        shapes = {
+            'imageDetails absent': lambda a: {},
+            'imageDetails null': lambda a: {'imageDetails': None},
+            'imageDetails empty': lambda a: {'imageDetails': []},
+            'imageDetails an object': lambda a: {'imageDetails': entry(A.digest, [])},
+            # the raw layer refuses a non-object entry (UnusableResponse): it reaches DR-03 as a failed read
+            'entry not an object': lambda a: {'imageDetails': ['text']},
+            'entry of another digest, no tags': lambda a: {'imageDetails': [entry(B.digest, None)]},
+            'entry without imageDigest': lambda a: {'imageDetails': [
+                {k: v for k, v in entry(A.digest, []).items() if k != 'imageDigest'}]},
+            'imageDigest not a text': lambda a: {'imageDetails': [entry(5, [])]},
+            'two entries of A, no stable': lambda a: {'imageDetails': [entry(A.digest, []), entry(A.digest, [])]},
+            'imageTags not a list': lambda a: {'imageDetails': [entry(A.digest, bad)]},
+            'imageTags with an item that is not a text': lambda a: {'imageDetails': [entry(A.digest, [1])]},
+        }
+        for name, rewrite in shapes.items():
+            with self.subTest(shape=name):
+                if name == 'entry without imageDigest':
+                    # the missing digest also refutes H-32 later in the harness (exit 1): outside K-08
+                    base_ecr, base_report = self.baseline()
+                    ecr, code, report = self.armed_run(by_digest=rewrite)
+                    self.assertEqual(results(report)['K-08'], rc.INCONCLUSIVO)
+                    self.assertEqual(verdicts(report)['H-13'], rc.CONFIRMADA)
+                    self.assertEqual(ecr.digest_target, ecr.tag_target + 1)
+                else:
+                    self.insufficient(rewrite)
+
+
+class Dr03PreservedTests(K08Case):
+    def test_stable_on_a_stays_divergent_with_strange_entries(self):
+        base_ecr, base_report = self.baseline()
+        shapes = {
+            'stable plus an entry of another digest': lambda a: {'imageDetails': [
+                entry(A.digest, ['stable']), entry(B.digest, None)]},
+            'two entries of A, one with stable': lambda a: {'imageDetails': [
+                entry(A.digest, []), entry(A.digest, ['stable'])]},
+            'stable among other tags': lambda a: {'imageDetails': [entry(A.digest, ['x', 'stable'])]},
+        }
+        for name, rewrite in shapes.items():
+            with self.subTest(shape=name):
+                ecr, code, report = self.armed_run(by_digest=rewrite)
+                self.assertEqual((code, results(report)['K-08']), (rc.EXIT_DIVERGENT, rc.DIVERGENTE))
+                self.assertEqual(ecr.digest_target, ecr.tag_target + 1)
+
+    def test_a_valid_read_without_stable_keeps_conforming_with_and_without_tags(self):
+        base_ecr, base_report = self.baseline()
+        shapes = {
+            'with the build tag of A': lambda a: a,
+            'imageTags key absent': lambda a: {'imageDetails': [entry(A.digest, None)]},
+            'imageTags empty': lambda a: {'imageDetails': [entry(A.digest, [])]},
+        }
+        for name, rewrite in shapes.items():
+            with self.subTest(shape=name):
+                ecr, code, report = self.armed_run(by_digest=rewrite)
+                self.assertEqual((code, results(report)['K-08']), (rc.EXIT_OK, rc.CONFORME))
+                self.assert_only_the_target_changed(ecr, ecr.tag_target, report, base_ecr, base_report)
+
+
+class Dr03PrecedenceTests(K08Case):
+    def run_both(self, by_tag, by_digest):
+        ecr, code, report = self.armed_run(by_tag=by_tag, by_digest=by_digest)
+        self.assertEqual(ecr.digest_target, ecr.tag_target + 1)
+        return code, results(report)['K-08'], verdicts(report)['H-13']
+
+    def test_insufficient_dr03_does_not_lower_a_refuted_h13(self):
+        wrong = lambda a: {'imageDetails': []}
+        for name, by_digest in (('error', raises(500, 'ServerException')), ('empty', lambda a: {})):
+            with self.subTest(dr03=name):
+                self.assertEqual(self.run_both(wrong, by_digest),
+                                 (rc.EXIT_DIVERGENT, rc.DIVERGENTE, rc.REFUTADA))
+
+    def test_insufficient_dr03_with_inconclusive_h13_is_inconclusive(self):
+        for name, by_digest in (('error', raises(500, 'ServerException')), ('empty', lambda a: {})):
+            with self.subTest(dr03=name):
+                self.assertEqual(self.run_both(raises(500, 'ServerException'), by_digest),
+                                 (rc.EXIT_INCONCLUSIVE, rc.INCONCLUSIVO, rc.INCONCLUSIVA))
+
+    def test_stable_on_a_with_inconclusive_h13_is_divergent(self):
+        keeps = lambda a: {'imageDetails': [entry(A.digest, ['stable'])]}
+        self.assertEqual(self.run_both(raises(500, 'ServerException'), keeps),
+                         (rc.EXIT_DIVERGENT, rc.DIVERGENTE, rc.INCONCLUSIVA))
 
 
 if __name__ == '__main__':
