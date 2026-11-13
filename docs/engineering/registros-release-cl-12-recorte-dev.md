@@ -5,13 +5,13 @@
 | Escopo | O recorte DEV da CL-12: os registros create-once de Release e de aprovação sobre as portas e modelos V2, e os invólucros de workflow que os gravam. O contrato CL-12 completo não é deste documento. |
 | Base | `ceee979ed85518397260732a5690f1f724317702` (develop) |
 | Decisão do Owner | 2026-11-07: implementar o menor caminho DEV para `ReleaseRecords` usando as portas e modelos V2 existentes; registro create-once, relido depois da escrita; aprovação ligada à identidade do Owner e ao identificador exato da release; sem segundo mecanismo de registro; sem mudar a V1. |
-| Emenda F-0 (#116), 2026-11-13 | §4: releases com várias unidades, contrato para a F-1 (#117) e a F-2. Base `c0a0bf0a1cd058e235c83775ce5423c9a38f9976`. Decisões: Q-1 B1, Q-3 (b1) e Q-5 (b) (OWNER_DECISION 6771537297, #112); exceção para o desenvolvimento offline da F-0 e da F-1 (OWNER_DECISION 6844154595, #116). |
+| Emenda F-0 (#116), 2026-11-13 | §4: releases com várias unidades, contrato para a F-1 (#117) e a F-2. Base `c0a0bf0a1cd058e235c83775ce5423c9a38f9976`. Decisões: Q-1 B1, Q-3 (b1) e Q-5 (b) (OWNER_DECISION 6771537297, #112); exceção para o desenvolvimento offline da F-0 e da F-1 (OWNER_DECISION 6844154595, #116); escolhas (a-i) e (b1) do Owner em 2026-11-13, em resposta à pergunta 6855989258 (#116). |
 
 Precedência: contratos > acordo > AGENTS.md > brief. Os §1 a §3 descrevem o que já está
 implementado e verificado; cada garantia nomeia o mecanismo e o que ele não cobre. O §4 (emenda F-0)
 é contrato ainda **não implementado**: cada regra dele separa o que vale na base do que fica
-contratado, e as marcadas **[proposta pendente]** esperam a resposta do Owner à pergunta publicada no
-#116 e não valem como decididas.
+contratado. As duas escolhas que eram do Owner, a convivência dos registros (§4.2) e a assinatura por
+unidade (§4.3), foram decididas em 2026-11-13.
 
 ## 1. Os dois registros e o layout
 
@@ -197,8 +197,9 @@ lacuna faltam:
 - o create-once com comparação de bytes (`src/distroless_factory/adapters/s3_releases.py:312-365`).
   Um documento existente igual é `ALREADY_PRESENT`; um documento diferente é `RecordConflict`.
 
-**Regra de versão [proposta pendente (a), alternativa (i), recomendada].** O número de unidades
-decide o esquema.
+**Regra de versão (decisão (a-i) do Owner, 2026-11-13).** O número de unidades decide o esquema.
+Registros antigos não são convertidos, e não há regra de migração implícita: um registro gravado fica
+com os bytes que tem.
 
 | Unidades da release | `schema_version` | Campos de topo | Bytes esperados |
 | --- | --- | --- | --- |
@@ -244,8 +245,8 @@ plano, não só o daquela release.
 - **O que não cobre:** uma CLI anterior à F-1, rodada fora dos workflows, falha fechada no plano
   inteiro com `RecordIntegrityError`.
 
-**O que a alternativa (ii) exigiria.** Na (ii), todo registro novo vai no esquema 2, mesmo com uma
-unidade, e o leitor aceita os dois esquemas. Ela não é a recomendada, porque exigiria três coisas:
+**Alternativa (ii), não escolhida.** Na (ii), todo registro novo iria no esquema 2, mesmo com uma
+unidade, e o leitor aceitaria os dois esquemas. Fica registrada pelo que exigiria:
 1. Uma regra para a regravação de um registro antigo. O escritor codificaria a mesma release no
    esquema 2, com outros bytes, e o create-once daria `RecordConflict` (`s3_releases.py:361-365`). O
    escritor teria de ler antes e repetir o esquema guardado.
@@ -254,7 +255,7 @@ unidade, e o leitor aceita os dois esquemas. Ela não é a recomendada, porque e
 3. Duas representações válidas para uma release de uma unidade. Os vetores de hoje seguiriam valendo
    para os registros antigos, mas uma release nova de uma unidade teria outros bytes.
 
-A escolha fixa um formato persistido create-once, e por isso é do Owner.
+O Owner escolheu a (i).
 
 ### 4.3 Referência de assinatura por unidade (L-05)
 
@@ -269,8 +270,8 @@ do `release-register-dev` (`release_codec.py:91`; `.github/workflows/release-reg
 ao registrar, para aquela unidade. Não afirma que a assinatura existe, que é válida ou que é da
 identidade aceita: isso é do `TRUST`, no momento da promoção.
 
-**Esquema 2 [proposta pendente (b), alternativa (b1), recomendada].** `provenance.signatures` é um
-objeto com exatamente uma chave por unidade de `units`. Cada valor é um destes dois:
+**Esquema 2 (decisão (b1) do Owner, 2026-11-13).** `provenance.signatures` é um objeto com
+exatamente uma chave por unidade de `units`. Cada valor é um destes dois:
 - **Referência:** o run do `sign-dev` que assinou aquela unidade, com a mesma forma de `signature`
   (`release_codec.py:38`). Duas unidades podem apontar para o mesmo run, se a F-2 assinar várias num
   run só.
@@ -278,10 +279,18 @@ objeto com exatamente uma chave por unidade de `units`. Cada valor é um destes 
   - O `null` não afirma que a imagem não tem assinatura. Afirma só que o registro não nomeia uma.
   - Uma assinatura posta depois do registro, como na Q-7 (b), não muda o registro, que é
     create-once. O `TRUST` a vê na promoção.
+  - O `null` não concede nem tira `TRUST`: a promoção continua sujeita à verificação de confiança
+    de cada digest.
 
-Pelo menos um valor tem de ser referência. A razão é manter a regra de hoje: o registro de uma
-unidade é recusado sem referência (§1). Um `signatures` com todos os valores `null` é recusado na
-codificação e na leitura.
+**Uma referência vale só para a sua unidade.** A referência de uma unidade não é prova de
+assinatura de nenhuma outra, nem quando duas unidades apontam para o mesmo run. Nenhum leitor deriva
+de uma referência a assinatura de outra unidade.
+
+**Pelo menos uma referência não nula.** Um `signatures` com todos os valores `null` é recusado na
+codificação e na leitura. A razão é manter a regra de hoje: o registro de uma unidade é recusado sem
+referência (§1). No lote do R2 a exigência fica assim:
+- **sob A-1:** a referência não nula é a da `go1-26`. Se ela também faltar, o registro é recusado;
+- **sob A-2:** as duas unidades têm referência.
 
 **Como a regra fica sob cada alternativa da Q-2 (decisão vigente A-1, condicionada aos ensaios E-1 e
 E-2).**
@@ -295,7 +304,7 @@ concluído sobre aqueles digests. A F-1 pode acrescentar essa conferência ao in
 evidência de assinatura do run nomeado. Se não acrescentar, a referência continua sendo um ponteiro
 declarado, como é hoje.
 
-**Outras alternativas para a pergunta (b).**
+**Alternativas não escolhidas para (b).**
 - **(b2)** Omitir de `signatures` a unidade não assinada. A ausência fica implícita e se confunde com
   um erro do escritor.
 - **(b3)** Manter um `signature` da release inteira e acrescentar a lista das unidades não assinadas.
@@ -360,22 +369,23 @@ evidência do run grava o digest de cada membro e o SHA-256 dos bytes do Release
 
 ### 4.7 Matriz de compatibilidade
 
-| Caso | Base | Depois da F-1, com (i) | Depois da F-1, com (ii) |
-| --- | --- | --- | --- |
-| Ler um registro antigo de esquema 1 | lê | lê, sem mudança | lê |
-| Regravar idêntico um registro antigo | `ALREADY_PRESENT` | `ALREADY_PRESENT`, com os mesmos bytes | `RecordConflict`, salvo a regra extra da (ii) |
-| Gravar uma release nova de uma unidade | esquema 1 | esquema 1, com os bytes de hoje | esquema 2 |
-| Gravar uma release de duas ou mais unidades | recusada na codificação | esquema 2 | esquema 2 |
-| Ler um registro de esquema 2 | `RecordIntegrityError`, que derruba todo plano | lê | lê |
-| `approve` de uma release de uma unidade | aceita, com os digests da unidade | sem mudança | sem mudança |
-| `approve` de uma release de duas ou mais unidades | recusada com saída 2 | aceita, com os digests de todos os membros | idem |
-| Registro de aprovação | esquema 1 | esquema 1, sem mudança | esquema 1, sem mudança |
+| Caso | Base | Depois da F-1 |
+| --- | --- | --- |
+| Ler um registro antigo de esquema 1 | lê | lê, sem mudança |
+| Regravar idêntico um registro antigo | `ALREADY_PRESENT` | `ALREADY_PRESENT`, com os mesmos bytes; nenhum registro é convertido |
+| Gravar uma release nova de uma unidade | esquema 1 | esquema 1, com os bytes de hoje |
+| Gravar uma release de duas ou mais unidades | recusada na codificação | esquema 2 |
+| Ler um registro de esquema 2 | `RecordIntegrityError`, que derruba todo plano | lê |
+| `approve` de uma release de uma unidade | aceita, com os digests da unidade | sem mudança |
+| `approve` de uma release de duas ou mais unidades | recusada com saída 2 | aceita, com os digests de todos os membros |
+| Registro de aprovação | esquema 1 | esquema 1, sem mudança |
 
 ### 4.8 Critérios verificáveis para a F-1 (#117)
 
 1. **Compatibilidade.** Os bytes de hoje de um registro de uma unidade decodificam e recodificam
    idênticos. Isso vale para `FIRST_SHA256` e para os vetores da caracterização monounidade da #117.
-   Sobre o modelo S3, a regravação dá `ALREADY_PRESENT`.
+   Sobre o modelo S3, a regravação dá `ALREADY_PRESENT`. Nenhum caminho da F-1 grava de novo, com
+   outros bytes, um registro existente.
 2. **Duas unidades.** Uma release com `go1-26` e `python3-14` (quatro membros) é codificada no
    esquema 2, gravada create-once e relida byte a byte pelo adapter sobre o modelo S3. A segunda
    gravação idêntica dá `ALREADY_PRESENT`; uma divergente dá `RecordConflict`.
@@ -406,7 +416,4 @@ evidência do run grava o digest de cada membro e o SHA-256 dos bytes do Release
    - trocar a ordem de `units`;
    - o `approve` aceitar digest faltando.
 8. **Nenhum leitor novo da referência.** Nenhum leitor do lifecycle passa a tratar `signatures` como
-   prova de assinatura.
-
-Os critérios 1 a 3 valem com a alternativa (i). Com a (ii), o critério 1 muda: uma release nova de uma
-unidade sai no esquema 2, e a regravação de um registro antigo segue a regra extra.
+   prova de assinatura, nem a referência de uma unidade como prova de outra.
