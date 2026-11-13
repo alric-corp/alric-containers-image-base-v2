@@ -12,7 +12,7 @@
 
 O workflow promove uma release para DEV por disparo manual. Um único job assume a role operator externa por OIDC, com o perfil de web identity da CL-09 §3.4, e roda o GO/NO_GO da CL-09 §10.3 antes da única escrita, o `promote`.
 
-Esta fatia não executa nada. O passo "Install the pinned CLI (KI-16, slice 2)" para o job com `exit 1` antes de qualquer token. A instalação pinada da CLI é da KI-16, e o primeiro run e a demonstração R2 são da fatia 2 (§15). Integrar e publicar o arquivo é decisão do owner: publicado no `develop`, ele pode ser disparado e pode pedir a role operator (§10).
+Esta fatia não executa nada. O passo "Install the pinned CLI (KI-16, slice 2)" constrói a wheel pinada do commit autorizado e a instala sem índice (CL-17 §5), e o passo seguinte lê a identidade instalada (CL-17 §3.2.8). O primeiro run e a demonstração R2 continuam da fatia 2 (§15). Integrar e publicar o arquivo é decisão do owner: publicado no `develop`, ele pode ser disparado e pode pedir a role operator (§10).
 
 Valem aqui os critérios 1, 2 e 5 do #36, conferidos estaticamente, e, do critério 3, a revisão do Codex e o aceite do owner. O run verde e o R2 (critérios 3 e 4) ficam para a fatia 2.
 
@@ -92,7 +92,7 @@ Um job, `promote-dev`, em `ubuntu-24.04`. Os passos rodam em sequência, cada um
 | 3 | Check out the authorized commit | GitHub | não | `actions/checkout` no SHA, `persist-credentials: false` |
 | 4 | Confirm the checked-out commit | não | não | `HEAD` igual ao SHA, destacado e limpo (CL-17 §5, passo 2) |
 | 5 | Set up Python | GitHub | não | `actions/setup-python`, 3.12 |
-| 6 | Install the pinned CLI (KI-16, slice 2) | — | não | **para o job na fatia 1** (§13) |
+| 6 | Install the pinned CLI (KI-16, slice 2) | — | não | constrói a wheel pinada do commit autorizado e a instala sem índice (CL-17 §5, passos 3 e 4; §13) |
 | 7 | Read back the CLI identity | não | não | leituras 1 e 2 da CL-17 §3.2.8 |
 | 8 | Prepare the configuration and the profiles | não | não | confere as variáveis, registra a máscara delas, escreve a configuração e compara o SHA-256 com o do registro (NO_GO se diferente); escreve um perfil por invocação e os dois auxiliares |
 | 9 | GO/NO_GO 1 of 2 | GitHub (token) | sim | `reconcile --mode inspect`; NO_GO se a saída não for 0 ou o relatório não for deste run |
@@ -430,10 +430,10 @@ repository_prefix = "image-base-"
   - o build que valida e embute a revisão (§4.1) e a instalação do artefato local em `$RUNNER_TEMP/factory-v2/venv`, sem índice de pacotes para a Factory (§5, passos 3 e 4);
   - a fonte da revisão `S1` nos metadados instalados, para R-a completa;
   - as ferramentas de build pinadas e a origem das dependências do extra `aws`;
-  - a forma exata da saída do `--version`. O arquivo espera a forma recomendada `distroless-factory <versão> (git <SHA>)`, e qualquer outra forma é recusada até a fatia 2 alinhar.
-- **Fatia 1.** O passo 6 sai com 1 e diz por quê: nada aqui é instalação pinada.
+  - a forma exata da saída do `--version`. O arquivo espera a forma recomendada `distroless-factory <versão> (git <SHA>)`, que o `--version` da CLI integrada imprime; qualquer outra forma é recusada.
+- **Instalação pinada.** O passo 6 faz o build pinado e a instalação local; a recusa do build (CL-17 §4.1) para o job antes de qualquer token.
 - **Mecanismo e limite.**
-  - O mesmo passo impede que o arquivo, mesmo publicado, peça um token antes da fatia 2.
+  - O mesmo passo impede que o job peça um token com uma CLI que não é a do commit autorizado.
   - Não impede uma cópia alterada em outra branch (§10).
 - Na base, a CLI não tem `plan`, `promote` nem `reconcile`: a CO-07 os traz. Mesmo instalada, a composição recusa o modo AWS até a CL-12, a CL-13 e a CL-14 (CL-09 §4.2, passo 4).
 
