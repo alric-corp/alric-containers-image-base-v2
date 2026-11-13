@@ -115,7 +115,12 @@ def ok(document, next_page=None, link=None):
 
 
 def answer(status):
-    return Response(status, {}, b'{"message": "fake"}')
+    """A non-200 answer whose body would decode as a valid answer of any of the endpoints: only the status
+    may refuse it."""
+    document = {'message': 'fake', 'total_count': 0, 'workflows': [], 'workflow_runs': [], 'artifacts': [],
+                'id': 200, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'failure', 'path': WRITE,
+                'head_sha': SHA}
+    return Response(status, {}, body(document))
 
 
 def run_item(number, attempt=1, *, status='completed', conclusion='success', path=WRITE, head_sha=SHA, **extra):
@@ -412,9 +417,13 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(api.requests, [page_path(WORKFLOWS, 1), page_path(WORKFLOWS, 2)])
 
     def test_a_failed_request_counts(self):
+        api = Api(world(**{attempt_path(200, 1): answer(403)}), limit=4)
+        readings = read_all(sources(api, budget=4))
+        self.assertEqual(readings, (EXPECTED_WORKFLOWS, EXPECTED_RUNS, {OP: Read.unavailable()},
+                                    {OP: Read.indeterminate()}))
+        self.assertEqual(api.requests, ORDER[:4])
         api = Api(world(**{page_path(WORKFLOWS, 1): answer(403)}), limit=1)
-        workflows, runs, run_status, artifacts = read_all(sources(api, budget=1))
-        self.assertEqual((workflows, runs, run_status, artifacts), (Read.unavailable(), Read.indeterminate(), {}, {}))
+        self.assertEqual(read_all(sources(api, budget=1)), (Read.unavailable(), Read.indeterminate(), {}, {}))
         self.assertEqual(api.requests, [page_path(WORKFLOWS, 1)])
 
     def test_the_budget_is_shared_by_the_sources_of_one_instance_only(self):
@@ -448,8 +457,9 @@ class OperationIdTests(unittest.TestCase):
                 self.assertEqual(sources(Api(routes)).runs(), Read.indeterminate())
 
     def test_an_op_id_that_is_not_a_promote_is_indeterminate_without_a_request(self):
+        # The window would give a head_sha even to the recovery: the action alone stops the request.
         api = Api(world())
-        actions = sources(api, op_ids=lambda: (RECOVER_OP,))
+        actions = sources(api, op_ids=lambda: (RECOVER_OP,), head_sha_of=lambda op_id: SHA)
         self.assertEqual(actions.run_status(), {OP: EXPECTED_STATUS, RECOVER_OP: Read.indeterminate()})
         self.assertEqual(api.requests, ORDER[:4])
 
