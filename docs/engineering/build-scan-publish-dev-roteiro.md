@@ -196,6 +196,14 @@ promoção parcial no atestado (Q-3 (b1)) é da emenda do §10.6 da CL-09.
      aprovar.
    - Um **erro** do scan não é achado: Trivy que não rodou ou relatório ilegível continua falhando o
      job, porque sem evidência não há o que registrar (CL-12 §2, `scan_evidence`).
+   - **A base não separa os dois casos.** Hoje `scan_counts.py` sai com 1 tanto para achado quanto
+     para erro de varredura ou de arquitetura (`pipeline/scripts/scan_counts.py:20-22`), e o passo só
+     lê esse código (`build-scan-publish-dev.yml:254-258`). A F-2 separa os dois pela evidência que
+     o script já grava por arquitetura: `exit_code`, `counts` e `error` (`scan_counts.py:81-90`).
+     Nunca pelo texto do log.
+   - **[NV] Código de saída do Trivy.** Este texto não presume que o Trivy dê códigos de saída
+     diferentes para achado e para erro. Qual combinação dos três campos separa os dois casos, a F-2
+     prova por documentação oficial ou por reprodução.
    - **Só no lote multiunidade (decisão (d-i) do Owner, 2026-11-13).** Nesta etapa a Q-5 (b) vale só
      para o lote multiunidade do R2: um disparo com duas ou mais unidades. O run de uma unidade mantém
      o scan e os gates de hoje, e um achado continua falhando o job.
