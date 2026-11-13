@@ -1,0 +1,231 @@
+"""K-08 of the harness: the negative branches of H-13 and DR-03, over the fake ECR.
+
+Characterisation of what ``run_conformance.py`` does today; nothing here changes or hardens it.
+
+* H-13 (raw ``DescribeImages imageIds=[stable]`` after ``stable`` moved to B): any ``ok`` answer that is not one
+  entry, with the digest of B and exactly ``[stable, build tag of B]`` (compared sorted) is REFUTADA and makes K-08
+  DIVERGENTE; a read error is INCONCLUSIVA and makes a CONFORME K-08 INCONCLUSIVO.
+* DR-03 (raw ``DescribeImages`` of A by digest): ``stable`` still among the tags of A makes K-08 DIVERGENTE.
+
+Arming: :class:`ArmedEcr` arms after the ``PutImage`` of ``stable`` that points at B. The raw read by tag is
+the call that follows the read series of H-07, i.e. the ``len(series) + 1``-th ``DescribeImages`` by tag after
+the arming (the series uses the same request shape, so only the position tells them apart); the raw read of A is the
+first ``DescribeImages`` by digest of A after the arming. The tests assert the position of both calls, so a change
+in the K-08 call sequence breaks them on purpose.
+
+Not covered, by decision: a read of A that fails or comes back empty (K-08 stays CONFORME); no test fixes or
+requires that behaviour.
+"""
+import copy
+import unittest
+
+from hosted.ecr_conformance import images
+from hosted.ecr_conformance import run_conformance as rc
+from hosted.ecr_conformance.tests import support
+
+IMAGES = images.build(support.WINDOW)
+A, B = IMAGES['A'], IMAGES['B']
+TAG_B = rc.build_tag(support.WINDOW, 'B')
+SERIES = 1 + len(rc.READ_SCHEDULE_MS) * rc.READS_PER_STEP
+WRITES = {'PutImage', 'InitiateLayerUpload', 'UploadLayerPart', 'CompleteLayerUpload', 'BatchDeleteImage'}
+TAG_ID = [{'imageTag': 'stable'}]
+
+
+def results(report):
+    return {case['id']: case['result'] for case in report['cases']}
+
+
+def verdicts(report):
+    return {item['id']: item['result'] for item in report['hypotheses']}
+
+
+class ArmedEcr(support.FakeEcr):
+    """A FakeEcr that rewrites one DescribeImages answer of K-08.
+
+    ``by_tag(answer)`` rewrites the raw read of ``stable`` and ``by_digest(answer)`` the raw read of A; either may
+    return a tuple ``(status, code)`` to answer with that service error. Indices of the touched calls are kept.
+    """
+
+    def __init__(self, *, by_tag=None, by_digest=None, **kwargs):
+        super().__init__(**kwargs)
+        self.by_tag, self.by_digest = by_tag, by_digest
+        self.armed = False
+        self.tag_reads = 0
+        self.digest_done = False
+        self.digest_answer = None
+        self.tag_target = self.digest_target = None   # indices in self.calls
+        self.armed_at = None
+
+    def PutImage(self, params):
+        status, answer = super().PutImage(params)
+        if status == 200 and params.get('imageTag') == 'stable' and params.get('imageDigest') == B.digest:
+            self.armed, self.armed_at = True, len(self.calls) - 1
+        return status, answer
+
+    def DescribeImages(self, params):
+        status, answer = super().DescribeImages(params)
+        ids = params.get('imageIds') or []
+        if not self.armed or status != 200:
+            return status, answer
+        if ids == TAG_ID:
+            self.tag_reads += 1
+            if self.tag_reads == SERIES + 1:
+                self.tag_target = len(self.calls) - 1
+                if self.by_tag is not None:
+                    return self._rewrite(self.by_tag, answer)
+        elif ids == [{'imageDigest': A.digest}] and not self.digest_done:
+            self.digest_done = True
+            self.digest_target = len(self.calls) - 1
+            self.digest_answer = copy.deepcopy(answer)
+            if self.by_digest is not None:
+                return self._rewrite(self.by_digest, answer)
+        return status, answer
+
+    def _rewrite(self, rewrite, answer):
+        changed = rewrite(copy.deepcopy(answer))
+        if isinstance(changed, tuple):
+            return self._err(*changed)
+        return 200, changed
+
+
+def entry(digest, tags):
+    value = {'registryId': support.ACCOUNT, 'repositoryName': support.REPOSITORY, 'imageDigest': digest,
+             'imageSizeInBytes': 1, 'imageManifestMediaType': rc.INDEX_MEDIA_TYPES[0]}
+    if tags is not None:
+        value['imageTags'] = tags
+    return value
+
+
+class K08Case(support.OfflineCase):
+    def baseline(self):
+        ecr = support.FakeEcr()
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual(code, rc.EXIT_OK)
+        return ecr, report
+
+    def armed_run(self, **kwargs):
+        ecr = ArmedEcr(**kwargs)
+        code, report, out = self.run_main(ecr)
+        self.assertIsNotNone(report, out)
+        return ecr, code, report
+
+    def assert_only_the_target_changed(self, ecr, target, report, base_ecr, base_report):
+        """The arming reached only the raw read: the calls before it, the writes and the earlier cases are the same."""
+        self.assertIsNotNone(target, 'the targeted read was not reached')
+        self.assertEqual(ecr.calls[:target], base_ecr.calls[:target])
+        self.assertEqual([c for c in ecr.calls if c[0] in WRITES][:len([c for c in base_ecr.calls[:target]
+                                                                       if c[0] in WRITES])],
+                         [c for c in base_ecr.calls[:target] if c[0] in WRITES])
+        self.assertEqual(ecr.operations().count('PutImage') + ecr.operations().count('BatchDeleteImage'),
+                         base_ecr.operations().count('PutImage') + base_ecr.operations().count('BatchDeleteImage'))
+        for case in ('K-01', 'K-02', 'K-03', 'K-04', 'K-05', 'K-06', 'K-07'):
+            self.assertEqual(results(report)[case], results(base_report)[case], case)
+        self.assertEqual(verdicts(report)['H-07'], verdicts(base_report)['H-07'])
+
+    def assert_tag_read(self, ecr, base_ecr):
+        """The target is the raw read by tag that follows the series, and the series itself was not touched."""
+        self.assertEqual(ecr.tag_target, ecr.armed_at + 1 + SERIES)
+        self.assertEqual(ecr.calls[ecr.tag_target], ('DescribeImages', {
+            'registryId': support.ACCOUNT, 'repositoryName': support.REPOSITORY, 'imageIds': TAG_ID}))
+        self.assertEqual(base_ecr.calls[ecr.tag_target][0], 'DescribeImages')  # the same slot exists in the baseline
+
+
+class H13RefutedTests(K08Case):
+    def refuted(self, rewrite):
+        base_ecr, base_report = self.baseline()
+        ecr, code, report = self.armed_run(by_tag=rewrite)
+        self.assertEqual(code, rc.EXIT_DIVERGENT)
+        self.assertEqual(verdicts(report)['H-13'], rc.REFUTADA)
+        self.assertEqual(results(report)['K-08'], rc.DIVERGENTE)
+        self.assertIn('H-13', report['m3_06']['cl13_premises_refuted'])
+        self.assertEqual(verdicts(report)['H-07'], rc.CONFIRMADA)  # the series is not what diverged
+        self.assert_tag_read(ecr, base_ecr)
+        self.assert_only_the_target_changed(ecr, ecr.tag_target, report, base_ecr, base_report)
+
+    def test_each_wrong_shape_of_the_answer_by_tag_refutes_h13(self):
+        shapes = {
+            'two entries, one per tag': lambda a: {'imageDetails': [entry(B.digest, ['stable']),
+                                                                     entry(B.digest, [TAG_B])]},
+            'two identical entries, the first one correct': lambda a: {'imageDetails': [
+                entry(B.digest, ['stable', TAG_B]), entry(B.digest, ['stable', TAG_B])]},
+            'the correct entry followed by one of A': lambda a: {'imageDetails': [
+                entry(B.digest, ['stable', TAG_B]), entry(A.digest, [])]},
+            'one entry with stable only': lambda a: {'imageDetails': [entry(B.digest, ['stable'])]},
+            'one entry with the build tag only': lambda a: {'imageDetails': [entry(B.digest, [TAG_B])]},
+            'one entry with an extra tag': lambda a: {'imageDetails': [entry(B.digest, ['stable', TAG_B, 'extra'])]},
+            'one entry of another digest (A)': lambda a: {'imageDetails': [entry(A.digest, ['stable', TAG_B])]},
+            'imageDetails absent': lambda a: {},
+            'imageDetails null': lambda a: {'imageDetails': None},
+            'imageDetails empty': lambda a: {'imageDetails': []},
+            'imageTags absent in the only entry': lambda a: {'imageDetails': [entry(B.digest, None)]},
+            'imageTags empty': lambda a: {'imageDetails': [entry(B.digest, [])]},
+        }
+        for name, rewrite in shapes.items():
+            with self.subTest(shape=name):
+                self.refuted(rewrite)
+
+    def test_the_same_tags_in_another_order_do_not_refute_h13(self):
+        base_ecr, base_report = self.baseline()
+        reverse = sorted([TAG_B, 'stable'], reverse=True)  # the order the harness sorts away
+        self.assertNotEqual(reverse, sorted(reverse))
+        ecr, code, report = self.armed_run(by_tag=lambda a: {'imageDetails': [entry(B.digest, reverse)]})
+        self.assertEqual((code, verdicts(report)['H-13'], results(report)['K-08']),
+                         (rc.EXIT_OK, rc.CONFIRMADA, rc.CONFORME))
+        self.assert_tag_read(ecr, base_ecr)
+        self.assert_only_the_target_changed(ecr, ecr.tag_target, report, base_ecr, base_report)
+
+    def test_the_answer_of_the_fake_unchanged_is_the_confirmed_shape(self):
+        ecr, code, report = self.armed_run(by_tag=lambda a: a)
+        self.assertEqual((code, verdicts(report)['H-13'], results(report)['K-08']),
+                         (rc.EXIT_OK, rc.CONFIRMADA, rc.CONFORME))
+
+
+class H13InconclusiveTests(K08Case):
+    def test_a_service_error_on_the_raw_read_by_tag_is_inconclusive_not_refuted(self):
+        base_ecr, base_report = self.baseline()
+        for status, code_name in ((500, 'ServerException'), (400, 'ThrottlingException')):
+            with self.subTest(error=code_name):
+                ecr, code, report = self.armed_run(by_tag=lambda a: (status, code_name))
+                self.assertEqual(verdicts(report)['H-13'], rc.INCONCLUSIVA)
+                self.assertEqual(results(report)['K-08'], rc.INCONCLUSIVO)
+                self.assertEqual(code, rc.EXIT_INCONCLUSIVE)
+                self.assertNotEqual(verdicts(report)['H-13'], rc.REFUTADA)
+                self.assertNotEqual(results(report)['K-08'], rc.DIVERGENTE)
+                self.assertNotIn('H-13', report['m3_06']['cl13_premises_refuted'])
+                self.assertEqual(verdicts(report)['H-07'], rc.CONFIRMADA)  # the series was not affected
+                self.assert_tag_read(ecr, base_ecr)
+                self.assert_only_the_target_changed(ecr, ecr.tag_target, report, base_ecr, base_report)
+
+
+class Dr03Tests(K08Case):
+    def test_stable_still_on_a_makes_k08_divergent_with_h13_confirmed(self):
+        base_ecr, base_report = self.baseline()
+
+        def keeps_stable(answer):
+            answer['imageDetails'][0]['imageTags'] = sorted(answer['imageDetails'][0].get('imageTags', []) +
+                                                            ['stable'])
+            return answer
+        ecr, code, report = self.armed_run(by_digest=keeps_stable)
+        self.assertEqual(code, rc.EXIT_DIVERGENT)
+        self.assertEqual(results(report)['K-08'], rc.DIVERGENTE)
+        self.assertEqual(verdicts(report)['H-13'], rc.CONFIRMADA)  # the divergence is DR-03 alone
+        self.assertEqual(verdicts(report)['H-07'], rc.CONFIRMADA)
+        self.assertEqual(report['m3_06']['cl13_premises_refuted'], [])
+        self.assertEqual(ecr.digest_target, ecr.tag_target + 1)  # the read of A follows the raw read by tag
+        self.assertEqual(ecr.calls[ecr.digest_target], ('DescribeImages', {
+            'registryId': support.ACCOUNT, 'repositoryName': support.REPOSITORY,
+            'imageIds': [{'imageDigest': A.digest}]}))
+        self.assert_only_the_target_changed(ecr, ecr.tag_target, report, base_ecr, base_report)
+
+    def test_a_without_stable_keeps_k08_conforming(self):
+        base_ecr, base_report = self.baseline()
+        ecr, code, report = self.armed_run(by_digest=lambda a: a)
+        self.assertEqual((code, results(report)['K-08'], verdicts(report)['H-13']),
+                         (rc.EXIT_OK, rc.CONFORME, rc.CONFIRMADA))
+        self.assertEqual(ecr.digest_target, ecr.tag_target + 1)
+        self.assertNotIn('stable', ecr.digest_answer['imageDetails'][0]['imageTags'])  # A read without stable
+        self.assert_only_the_target_changed(ecr, ecr.tag_target, report, base_ecr, base_report)
+
+
+if __name__ == '__main__':
+    unittest.main()
