@@ -174,7 +174,7 @@ promoção parcial no atestado (Q-3 (b1)) é da emenda do §10.6 da CL-09.
    - O disparo nomeia as unidades. Os membros vêm do catálogo pela CLI instalada, como hoje, e nenhuma
      lista é escrita no YAML.
    - Só entram unidades completas, sem nome repetido ou desconhecido, na ordem canônica
-     (`src/distroless_factory/catalog/units.py:54-111`).
+     (`src/distroless_factory/catalog/units.py:54-107`).
    - O que não cobre: o catálogo é o do binário instalado no commit do disparo.
 2. **Um run é uma release.**
    - O identificador é `r<run>-a<attempt>` do run de build (CL-12 recorte DEV, §2). Todas as imagens
