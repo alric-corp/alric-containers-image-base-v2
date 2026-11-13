@@ -8,6 +8,7 @@
 | Base | branch `v2-158/kiro-release-unit-minima` sobre `d113cea7d4a6a6e14bf903538c3ad572ae65abe9` |
 | Alvo | conta DEV `712107929769`, região `us-east-1`, role externa `itau-github-repo-factory-distroless-v2` |
 | Escrita AWS | só a publicação por digest no repositório `image-base-<membro>` de cada membro da unidade; na janela J1, `image-base-go1-26` e `image-base-go1-26-dev` |
+| Emenda F-0 (#116), 2026-11-13 | §7: o recorte DEV de um lote com várias unidades, contrato para a F-2, ainda não implementado. As seções 1 a 6 continuam descrevendo o run de uma unidade da base |
 
 Este workflow faz **build + scan + publicação por digest** e para aí. Não promove, não marca
 `stable`, não assina, não emite recibo. Ver "Onde o fluxo para".
@@ -156,3 +157,79 @@ publicada por digest no ECR DEV**, com read-back — não além. É exatamente o
 - Não toca `infra/`, Terraform, nem o repositório de workflows compartilhados da V1.
 - O scan roda de verdade; não há verifier `AlwaysPass`, scan desligado, assinatura, recibo ou
   digest fabricado; a promoção não é simulada.
+
+## 7. Lote com várias unidades (emenda F-0, #116, 2026-11-13)
+
+Contrato para a F-2, ainda **não implementado**. Na base, a entrada `unit` nomeia uma unidade, e um
+achado do Trivy falha o job (§3, item 4; `.github/workflows/build-scan-publish-dev.yml:254-258`).
+Decisões aplicadas (OWNER_DECISION 6771537297, #112):
+- **Q-1 B1:** o lote é `go1-26` + `python3-14`, pelo recorte de build atual;
+- **Q-5 (b) em DEV:** o scan do build vira só evidência;
+- **Q-2 A-1:** decisão vigente, mas condicionada aos ensaios E-1 e E-2.
+
+O registro e a aprovação do lote estão em `registros-release-cl-12-recorte-dev.md` §4. O resultado da
+promoção parcial no atestado (Q-3 (b1)) é da emenda do §10.6 da CL-09.
+
+1. **O lote é feito de unidades completas do catálogo.**
+   - O disparo nomeia as unidades. Os membros vêm do catálogo pela CLI instalada, como hoje, e nenhuma
+     lista é escrita no YAML.
+   - Só entram unidades completas, sem nome repetido ou desconhecido, na ordem canônica
+     (`src/distroless_factory/catalog/units.py:54-111`).
+   - O que não cobre: o catálogo é o do binário instalado no commit do disparo.
+2. **Um run é uma release.**
+   - O identificador é `r<run>-a<attempt>` do run de build (CL-12 recorte DEV, §2). Todas as imagens
+     do lote têm o mesmo commit de origem e o mesmo stamp.
+   - O lote tem um registro só, na forma do CL-12 §4.2.
+   - Um novo run é outra release, mesmo com o mesmo lote.
+3. **Não há isolamento de build.**
+   - Qualquer falha falha o job `build-scan`, e nenhum membro é publicado. Vale para falha de build,
+     de embrulho do layout, de registro do digest ou de erro do scan, em qualquer membro.
+   - O job `publish` só roda com `build-scan` concluído (§3).
+   - O isolamento de uma unidade existe só na promoção (CL-12 §4.1).
+4. **No lote, o scan do build é só evidência (Q-5 (b)).**
+   - O Trivy roda por membro e por arquitetura, e a evidência é preservada e resumida como hoje.
+   - Um achado não falha o job. O gate é o `SCAN` da promoção, que reprova vulnerabilidade
+     corrigível `CRITICAL` ou `HIGH` e segredo (DEC-23;
+     `src/distroless_factory/adapters/scan_policy.py:37`).
+   - Uma imagem com achado é publicada por digest, sem tag, e só chega a `stable` se o gate `SCAN`
+     aprovar.
+   - Um **erro** do scan não é achado: Trivy que não rodou ou relatório ilegível continua falhando o
+     job, porque sem evidência não há o que registrar (CL-12 §2, `scan_evidence`).
+   - **Run de uma unidade: [proposta pendente (d)].** A Q-5 foi perguntada sobre o lote, e a decisão
+     diz "em DEV". Este texto não muda o run de uma unidade enquanto o Owner não responder: hoje um
+     achado falha o job.
+5. **A publicação e a evidência são por artefato.**
+   - O job `publish` publica cada membro de cada unidade por digest, sem tag, com o read-back de hoje
+     (§3).
+   - Ele grava um arquivo por membro em `publish-evidence-<attempt>`.
+   - O registro confere exatamente um arquivo por membro de todas as unidades (CL-12 §2, passo 3, e
+     §4.5).
+6. **O que fica no ECR quando o encadeamento para.**
+   - *No build ou no scan com erro:* nada é publicado.
+   - *No meio do `publish`:* os membros publicados antes da falha ficam no ECR, por digest e sem tag.
+     O run não termina com `success`, e o registro recusa esse run (CL-12 §2, passo 2). Nada vira
+     release.
+   - *Depois do `publish`, sem assinatura, sem registro ou sem aprovação:* todas as imagens do lote
+     ficam por digest e sem tag. Nenhuma vira `stable`, e não há estado nem recibo.
+   - **Retenção.** A lifecycle dos `image-base-*` não tem regra para imagem sem tag (CL-10 §10.4), e
+     nenhum passo desta cadeia apaga imagem. O que fica, fica até alguém removê-lo por fora.
+   - **[NV] Digest já presente.** Um novo run pode publicar um digest que já existe. O que o
+     `PutImage` sem tag faz nesse caso não está verificado aqui. A F-2 o prova por documentação
+     oficial ou por reprodução; até lá, o read-back de hoje falha fechado em qualquer divergência.
+7. **A assinatura é por unidade.**
+   - O `sign-dev` assina pelo digest publicado, sem rebuild. Na base, assina uma unidade por disparo
+     (`.github/workflows/sign-dev.yml:1-8`).
+   - No lote, o subconjunto das unidades assinadas é nomeado no disparo da assinatura e registrado na
+     evidência dela (`signing-evidence-<attempt>`).
+   - O registro da release nomeia, por unidade, o run que a assinou, ou `null` (CL-12 §4.3).
+   - Sob a A-1, a `python3-14` fica fora do subconjunto, e a omissão é declarada na autorização da
+     janela. Sob a A-2, as duas são assinadas.
+   - Nada aqui assina uma unidade fora do subconjunto nomeado.
+   - A F-2 escolhe entre um disparo por unidade e um disparo com várias. As duas formas cabem no
+     registro.
+8. **O que este parágrafo não cobre.**
+   - A escolha entre A-1 e A-2: depende dos ensaios E-1 (cosign real sobre um layout sem assinatura)
+     e E-2 (build do lote sem AWS), que não são respondidos aqui.
+   - O resultado da promoção parcial.
+   - HOM.
+   - A demonstração do R2: a janela é autorizada à parte, pelo Owner.
