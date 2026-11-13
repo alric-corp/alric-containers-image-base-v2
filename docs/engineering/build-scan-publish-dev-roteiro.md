@@ -164,7 +164,8 @@ Contrato para a F-2, ainda **não implementado**. Na base, a entrada `unit` nome
 achado do Trivy falha o job (§3, item 4; `.github/workflows/build-scan-publish-dev.yml:254-258`).
 Decisões aplicadas (OWNER_DECISION 6771537297, #112):
 - **Q-1 B1:** o lote é `go1-26` + `python3-14`, pelo recorte de build atual;
-- **Q-5 (b) em DEV:** o scan do build vira só evidência;
+- **Q-5 (b) em DEV:** o scan do build vira só evidência, só no lote multiunidade (decisão (d-i) do
+  Owner, 2026-11-13, em resposta à pergunta 6855989258, #116);
 - **Q-2 A-1:** decisão vigente, mas condicionada aos ensaios E-1 e E-2.
 
 O registro e a aprovação do lote estão em `registros-release-cl-12-recorte-dev.md` §4. O resultado da
@@ -195,9 +196,11 @@ promoção parcial no atestado (Q-3 (b1)) é da emenda do §10.6 da CL-09.
      aprovar.
    - Um **erro** do scan não é achado: Trivy que não rodou ou relatório ilegível continua falhando o
      job, porque sem evidência não há o que registrar (CL-12 §2, `scan_evidence`).
-   - **Run de uma unidade: [proposta pendente (d)].** A Q-5 foi perguntada sobre o lote, e a decisão
-     diz "em DEV". Este texto não muda o run de uma unidade enquanto o Owner não responder: hoje um
-     achado falha o job.
+   - **Só no lote multiunidade (decisão (d-i) do Owner, 2026-11-13).** Nesta etapa a Q-5 (b) vale só
+     para o lote multiunidade do R2: um disparo com duas ou mais unidades. O run de uma unidade mantém
+     o scan e os gates de hoje, e um achado continua falhando o job.
+   - A decisão não muda a política de CVE, não contorna o gate `SCAN` da promoção e não serve para
+     desbloquear a `nodejs22`.
 5. **A publicação e a evidência são por artefato.**
    - O job `publish` publica cada membro de cada unidade por digest, sem tag, com o read-back de hoje
      (§3).
