@@ -57,10 +57,12 @@ NAMES = re.compile(r'`[a-z0-9][a-z0-9-]*`(?:(?:, | e )`[a-z0-9][a-z0-9-]*`)*')
 # The inventory of 2026-11-08 as §10.6 states it; it only guards the reading of the text.
 # The readers in the group (only reads, serialized with the writers) since the amendment of
 # 2026-11-11 (#124): they are in the group like a writer, and listed apart because they write nothing.
+# The amendment of 2026-11-13 (#158) adds health-collect-dev, whose identity can write: it reads
+# only by its code and its tests (the guard of AWS operations), not by IAM.
 STATED = ('factory-v2-destination-DEV',
           ('promote-dev', 'release-register-dev', 'sign-dev', 'build-scan-publish-dev', 'approve-dev'),
           ('ki08-s3-conformance', 'ki10-ecr-conformance', 'ki11-ecr-model-conformance'),
-          ('inspect-dev',))
+          ('inspect-dev', 'health-collect-dev'))
 
 
 def contract_inventory(text):
@@ -204,7 +206,7 @@ class WorkflowInventoryTests(unittest.TestCase):
         self.assertEqual(sorted(writers), sorted(inside + outside + readers))
         self.assertEqual({job for jobs in writers.values() for job in jobs},
                          {'promote-dev', 'register-release', 'sign', 'publish', 'approve-dev', 'conformance',
-                          'inspect-dev'})
+                          'inspect-dev', 'health-collect-dev'})
 
     def test_a_listed_writer_that_disappears_fails(self):
         (self.copy / 'sign-dev.yml').unlink()
@@ -274,6 +276,13 @@ class WorkflowInventoryTests(unittest.TestCase):
         self.edit('inspect-dev.yml', '      group: factory-v2-destination-DEV\n', '      group: factory-v2-inspect\n')
         self.assertEqual(self.problems(),
                          ['inspect-dev: job inspect-dev obtains the token outside the group '
+                          'factory-v2-destination-DEV'])
+
+    def test_the_health_collection_that_leaves_the_group_fails(self):
+        # #158: health-collect-dev reads by its code, with an identity that can write; out of the group it fails.
+        self.edit('health-collect-dev.yml', '      group: factory-v2-destination-DEV\n', '      group: factory-v2-health\n')
+        self.assertEqual(self.problems(),
+                         ['health-collect-dev: job health-collect-dev obtains the token outside the group '
                           'factory-v2-destination-DEV'])
 
     def test_a_workflow_level_group_counts(self):
