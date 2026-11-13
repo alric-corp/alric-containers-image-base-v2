@@ -225,7 +225,9 @@ O esquema 2:
 - esquema 2 com `units` diferente das unidades cobertas pelos membros, ou fora da ordem canônica:
   recusado;
 - esquema 2 com chaves de `signatures` diferentes de `units`, ou com a forma do §4.3 violada: recusado;
-- qualquer outro `schema_version`: recusado (`RecordIntegrityError`).
+- qualquer outro `schema_version`: recusado (`RecordIntegrityError`);
+- um conjunto de campos de topo diferente do da tabela, nos dois esquemas: recusado, como o leitor de
+  hoje já faz por conjunto fixo (`release_codec.py:41`, `:110`).
 
 **Consequências.**
 - **Registro antigo:** continua válido, porque o leitor do esquema 1 não muda.
@@ -240,10 +242,15 @@ O esquema 2:
 plano, não só o daquela release.
 - **Regra:** nenhum registro de esquema 2 é gravado antes de toda leitura do bucket DEV usar uma CLI
   que lê o esquema 2.
-- **Mecanismo:** os workflows instalam a CLI pinada no commit do disparo, que é o head do `develop`
-  (CL-17 §5). Leitor e escritor do esquema 2 entram juntos na F-1.
-- **O que não cobre:** uma CLI anterior à F-1, rodada fora dos workflows, falha fechada no plano
-  inteiro com `RecordIntegrityError`.
+- **Mecanismo:** cada workflow instala a CLI pinada no commit do disparo (CL-17 §5), e leitor e
+  escritor do esquema 2 entram juntos na F-1. O commit do disparo nem sempre é o head do `develop`:
+  - o `approve-dev` exige `refs/heads/develop` (`.github/workflows/approve-dev.yml:125`);
+  - o `release-register-dev` aceita qualquer `refs/heads/*` cujo head seja o `sha` do disparo
+    (`release-register-dev.yml:123-125`). Só o run de build de origem tem de ser do `develop` (§2,
+    passo 2).
+- **O que não cobre:** uma CLI anterior à F-1, rodada fora dos workflows ou disparada de uma branch
+  antiga, falha fechada no plano inteiro com `RecordIntegrityError`. Um `register-release` disparado
+  de uma branch antiga recusa a release de várias unidades na codificação, sem escrever.
 
 **Alternativa (ii), não escolhida.** Na (ii), todo registro novo iria no esquema 2, mesmo com uma
 unidade, e o leitor aceitaria os dois esquemas. Fica registrada pelo que exigiria:
