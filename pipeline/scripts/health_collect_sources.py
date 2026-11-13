@@ -24,12 +24,16 @@ Nothing here calls ``collect``, ``read_health``, ``classify`` or ``decode_captur
 declares ``coherent``: that is the assertion of the step that composes the sources with the
 collector, later (OS-2a-2 and after), which the collector does not check either.
 
-``main`` is the step of ``health-collect-dev.yml``: it installs the guard before it imports the
-CLI, then calls each source once, in the order of the collector (``plan``, ``inspect``, states,
-``stable``, histories, approval, policy, ``writes``), each reading with its own AWS profile, and
-writes the reports of the CLI as they came and a record of closed values (``collection.json``):
-classes, counts, SHA-256 digests and image digests; never an account, ARN, role, bucket or the
-text of an exception. The job judges the collection only, never health.
+``main`` runs the steps of ``health-collect-dev.yml``. ``plan``, ``inspect`` and ``catalog`` are one
+reading each, in its own process, with its own AWS profile and its own fresh OIDC token (the token of
+GitHub lives minutes, and the helper of promote-dev.yml gives one token to one CLI invocation). Each
+installs the guard before it imports the CLI, builds the typed sources and calls only the source of its
+step, in the order of the collector (``plan``; ``inspect``; states, ``stable``, histories, approval,
+policy and ``writes``). The catalog step takes the winner from the ``plan`` report the plan step wrote.
+Each writes the reports of the CLI as they came and a record of closed values
+(``<reading>.record.json``): classes, counts, SHA-256 digests and image digests; never an account,
+ARN, role, bucket or the text of an exception. ``verdict`` reads no AWS: it joins the three records
+into ``collection.json``. The job judges the collection only, never health.
 """
 import argparse
 import contextlib
@@ -38,7 +42,6 @@ import hashlib
 import importlib.util
 import io
 import json
-import os
 import pathlib
 import re
 import sys
@@ -49,8 +52,8 @@ from distroless_factory.lifecycle.identity import OperationId, ProducerIdentity,
 from distroless_factory.lifecycle.ports import PortError
 
 ENVIRONMENT = 'DEV'
-LABELS = ('plan', 'inspect', 'catalog')
-_LABEL = re.compile(r'(plan|inspect|catalog)=(.+)')
+READINGS = ('plan', 'inspect', 'catalog')
+READING_RECORD = 'health-collection-reading'
 _WINDOW = re.compile(r'[a-z0-9][a-z0-9-]{2,62}')
 
 
@@ -224,50 +227,61 @@ def _policy(value):
     return entry
 
 
-def record_of(guard, plan, inspect, values, op_id, window):
-    """The record of one collection, from the values the sources gave."""
-    return {
-        'record': 'health-collection', 'schema_version': 1, 'environment': ENVIRONMENT,
-        'op_id': str(op_id), 'window': window,
-        'guard': {'allowed': {service: sorted(names) for service, names in sorted(guard.allowed.items())},
-                  'seen': sorted({f'{service} {operation}' for service, operation in guard.seen}),
-                  'refused': [f'{service} {operation}' for service, operation in guard.refused]},
-        'plan': {'step': plan.step, 'exit_code': plan.exit_code, 'read': _class(plan.report),
-                 'report_sha256': _sha256(plan.report.value) if plan.report.status is ReadClass.CONCLUDED else None},
-        'inspect': {'read': _class(inspect),
-                    'report_sha256': _sha256(inspect.value) if inspect.status is ReadClass.CONCLUDED else None},
-        'catalog': None if values is None else {
-            'units': [str(unit) for unit in values['units']],
+def guard_entry(guard):
+    """What the guard of one process allowed, let through and refused: closed names only."""
+    return {'allowed': {service: sorted(names) for service, names in sorted(guard.allowed.items())},
+            'seen': sorted({f'{service} {operation}' for service, operation in guard.seen}),
+            'refused': [f'{service} {operation}' for service, operation in guard.refused]}
+
+
+def plan_entry(plan):
+    """The closed values of the ``plan`` Invocation."""
+    return {'step': plan.step, 'exit_code': plan.exit_code, 'read': _class(plan.report),
+            'report_sha256': _sha256(plan.report.value) if plan.report.status is ReadClass.CONCLUDED else None}
+
+
+def inspect_entry(inspect):
+    """The closed values of the ``inspect`` reading."""
+    return {'read': _class(inspect),
+            'report_sha256': _sha256(inspect.value) if inspect.status is ReadClass.CONCLUDED else None}
+
+
+def catalog_entry(values):
+    """The closed values of the catalog readings."""
+    return {'units': [str(unit) for unit in values['units']],
             'states': {name: _state(value) for name, value in sorted(values['states'].items())},
             'stable': {name: _stable(value) for name, value in sorted(values['stable'].items())},
             'histories': {str(unit): _history(value) for unit, value in sorted(values['histories'].items(), key=str)},
-            'approval': _approval(values['approval']), 'policy': _policy(values['policy'])},
-        'writes': {},
-    }
+            'approval': _approval(values['approval']), 'policy': _policy(values['policy'])}
 
 
-# --- the step of the workflow ---------------------------------------------------------------------------------
+def _write_json(path, document):
+    path.write_text(json.dumps(document, sort_keys=True, indent=2) + '\n', encoding='ascii')
+
+
+# --- the steps of the workflow --------------------------------------------------------------------------------
+
+_OP = re.compile(r'op-promote-r[1-9][0-9]*-a[1-9][0-9]*')
+
 
 def _arguments(argv):
     parser = argparse.ArgumentParser(prog='health_collect_sources.py')
-    parser.add_argument('--config', required=True)
-    parser.add_argument('--op-id', required=True)
-    parser.add_argument('--window', required=True)
-    parser.add_argument('--aws-config', action='append', default=[], metavar='LABEL=PATH')
-    parser.add_argument('--out', required=True)
+    steps = parser.add_subparsers(dest='step', required=True)
+    for step in READINGS + ('verdict',):
+        sub = steps.add_parser(step)
+        if step != 'verdict':
+            sub.add_argument('--config', required=True)
+        sub.add_argument('--op-id', required=True)
+        sub.add_argument('--window', required=True)
+        sub.add_argument('--out', required=True)
     args = parser.parse_args(argv)
+    # CL-09 §7: the op_id of a workflow is op-promote-r<run>-a<attempt>, the run and the attempt of the job.
+    if _OP.fullmatch(args.op_id) is None:
+        parser.error('--op-id is not op-promote-r<run>-a<attempt>')
     OperationId.parse(args.op_id)
     if _WINDOW.fullmatch(args.window) is None:
         parser.error('--window does not match ^[a-z0-9][a-z0-9-]{2,62}$')
-    profiles = {}
-    for item in args.aws_config:
-        found = _LABEL.fullmatch(item)
-        if found is None or found[1] in profiles:
-            parser.error('--aws-config is LABEL=PATH, once per label: plan, inspect, catalog')
-        profiles[found[1]] = found[2]
-    if sorted(profiles) != sorted(LABELS):
-        parser.error('one --aws-config for each of plan, inspect and catalog')
-    return args, profiles
+    return args
 
 
 def guard_module():
@@ -281,9 +295,14 @@ def guard_module():
 
 
 def main(argv=None, *, guard=None):
-    """The collection step: 0 when every source was called and the guard refused nothing, 1 otherwise.
+    """One step of health-collect-dev.yml: a reading (``plan``, ``inspect`` or ``catalog``), in its own
+    process and under the guard, or the ``verdict``. Exit 0 when the step completed (for a reading: its
+    source was called, nothing failed and the guard refused nothing), 1 otherwise, 2 for a usage error.
     ``guard`` is the module of the guard; tests pass a fresh copy."""
-    args, profiles = _arguments(argv)
+    args = _arguments(argv)
+    out = pathlib.Path(args.out)
+    if args.step == 'verdict':
+        return verdict(out, op_id=args.op_id, window=args.window)
     guard = (guard or guard_module()).install()   # before the CLI is imported
     from distroless_factory import cli
     from distroless_factory.catalog.units import canonical_units
@@ -291,21 +310,11 @@ def main(argv=None, *, guard=None):
     from distroless_factory.lifecycle.model import Environment
 
     op_id = OperationId.parse(args.op_id)
-    out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    runs = {}
-
-    def profile(label, call):
-        def reading():
-            os.environ['AWS_CONFIG_FILE'] = profiles[label]
-            return call()
-        return reading
-
-    composed = {}
+    runs, composed, plan_report = {}, {}, {}
 
     def ports():
         if 'ports' not in composed:
-            os.environ['AWS_CONFIG_FILE'] = profiles['catalog']
             composed['ports'] = compose(Call(Command.PLAN, args.config, Environment.DEV, op_id,
                                              window=args.window)).ports
         return composed['ports']
@@ -316,48 +325,84 @@ def main(argv=None, *, guard=None):
         return reading
 
     def winner():
-        return plan_winner(runs['plan'][1]) if 'plan' in runs else None
+        return plan_winner(plan_report['body'])
 
     units = tuple(UnitId.of(unit) for unit in canonical_units())
-    catalog = CatalogReads(units, lazy('states'), lazy('stable'), lazy('histories'), lazy('approval'),
-                           lazy('policy'))
     cli_sources, catalog_sources = build_sources(
-        run_plan=profile('plan', cli_plan(cli.main, config=args.config, op_id=op_id, window=args.window, step=1,
-                                          record=runs)),
-        run_inspect=profile('inspect', cli_inspect(cli.main, config=args.config, op_id=op_id, window=args.window,
-                                                   record=runs)),
-        catalog_reads=catalog)
-    complete = False
-    plan = inspect = None
-    values = None
+        run_plan=cli_plan(cli.main, config=args.config, op_id=op_id, window=args.window, step=1, record=runs),
+        run_inspect=cli_inspect(cli.main, config=args.config, op_id=op_id, window=args.window, record=runs),
+        catalog_reads=CatalogReads(units, lazy('states'), lazy('stable'), lazy('histories'), lazy('approval'),
+                                   lazy('policy')))
+    entry = failure = None
     try:
-        plan = cli_sources.plan()
-        inspect = cli_sources.inspect()
-        values = {'units': catalog_sources.units, 'states': catalog_sources.states(),
-                  'stable': catalog_sources.stable(), 'histories': catalog_sources.histories(),
-                  'approval': catalog_sources.approval(), 'policy': catalog_sources.policy()}
-        if cli_sources.writes() != {}:
-            raise RuntimeError('the collection runs no write')
-        complete = True
-    except Exception as error:   # noqa: BLE001 -- recorded by its class only, the step fails
+        if args.step == 'plan':
+            entry = plan_entry(cli_sources.plan())
+        elif args.step == 'inspect':
+            entry = inspect_entry(cli_sources.inspect())
+        else:
+            # The winner is the one of the report the plan step of this job wrote: a missing report
+            # fails this reading, it never stands for "no winner".
+            plan_report['body'] = (out / 'plan.json').read_bytes()
+            values = {'units': catalog_sources.units, 'states': catalog_sources.states(),
+                      'stable': catalog_sources.stable(), 'histories': catalog_sources.histories(),
+                      'approval': catalog_sources.approval(), 'policy': catalog_sources.policy()}
+            if cli_sources.writes() != {}:
+                raise RuntimeError('the collection runs no write')
+            body = plan_report['body']
+            entry = dict(catalog_entry(values), writes={}, plan_report_sha256=_sha256(body) if body else None)
+    except Exception as error:   # noqa: BLE001 -- recorded by its class only; the step fails
         failure = type(error).__name__
-    else:
-        failure = None
-    for label in ('plan', 'inspect'):
-        if label in runs:
-            code, body, err = runs[label]
-            (out / f'{label}.json').write_bytes(body)
-            (out / f'{label}.stderr.txt').write_text(err, encoding='utf-8')
-            (out / f'{label}.exit').write_text(f'{code}\n', encoding='ascii')
-    document = record_of(guard, plan, inspect, values, op_id, args.window) if complete else {
-        'record': 'health-collection', 'schema_version': 1, 'environment': ENVIRONMENT, 'op_id': str(op_id),
-        'window': args.window, 'failure': failure,
-        'guard': {'refused': [f'{service} {operation}' for service, operation in guard.refused]}}
-    document['complete'] = complete and not guard.refused
-    (out / 'collection.json').write_text(json.dumps(document, sort_keys=True, indent=2) + '\n', encoding='ascii')
-    print(json.dumps({'complete': document['complete'], 'refused': document['guard']['refused'],
-                      'failure': document.get('failure')}, sort_keys=True))
-    return 0 if document['complete'] else 1
+    if args.step in runs:
+        code, body, err = runs[args.step]
+        (out / f'{args.step}.json').write_bytes(body)
+        (out / f'{args.step}.stderr.txt').write_text(err, encoding='utf-8')
+        (out / f'{args.step}.exit').write_text(f'{code}\n', encoding='ascii')
+    complete = failure is None and not guard.refused
+    document = {'record': READING_RECORD, 'schema_version': 1, 'reading': args.step, 'environment': ENVIRONMENT,
+                'op_id': str(op_id), 'window': args.window, 'guard': guard_entry(guard), args.step: entry,
+                'failure': failure, 'complete': complete}
+    _write_json(out / f'{args.step}.record.json', document)
+    print(json.dumps({'reading': args.step, 'complete': complete, 'refused': document['guard']['refused'],
+                      'failure': failure}, sort_keys=True))
+    return 0 if complete else 1
+
+
+def verdict(out, *, op_id, window):
+    """``collection.json`` from the records of the three readings, and 0 only when each reading of this
+    operation and window completed, with its own record, and no guard refused anything. Reads no AWS."""
+    problems, records = [], {}
+    for name in READINGS:
+        try:
+            document = json.loads((out / f'{name}.record.json').read_text(encoding='ascii'))
+        except (OSError, ValueError):
+            document = None
+        if not isinstance(document, dict):
+            problems.append(f'{name}: no record of the reading')
+            continue
+        records[name] = document
+        expected = {'record': READING_RECORD, 'schema_version': 1, 'reading': name, 'environment': ENVIRONMENT,
+                    'op_id': op_id, 'window': window}
+        if any(document.get(key) != value for key, value in expected.items()):
+            problems.append(f'{name}: the record is not of this reading, operation and window')
+        if document.get('complete') is not True or document.get('failure') is not None \
+                or not isinstance(document.get(name), dict):
+            problems.append(f'{name}: the reading did not complete')
+        if not isinstance(document.get('guard'), dict) or document['guard'].get('refused') != []:
+            problems.append(f'{name}: the guard refused an operation')
+    plan = (records.get('plan') or {}).get('plan')
+    catalog = (records.get('catalog') or {}).get('catalog')
+    if isinstance(plan, dict) and isinstance(catalog, dict) \
+            and catalog.get('plan_report_sha256') != plan.get('report_sha256'):
+        problems.append('catalog: the winner was not taken from the plan report of this collection')
+    complete = not problems
+    out.mkdir(parents=True, exist_ok=True)
+    _write_json(out / 'collection.json', {
+        'record': 'health-collection', 'schema_version': 1, 'environment': ENVIRONMENT, 'op_id': op_id,
+        'window': window, 'readings': {name: records[name].get(name) for name in READINGS if name in records},
+        'guard': {name: records[name].get('guard') for name in READINGS if name in records},
+        'problems': problems, 'complete': complete})
+    print(json.dumps({'complete': complete, 'problems': problems}, sort_keys=True))
+    return 0 if complete else 1
 
 
 if __name__ == '__main__':

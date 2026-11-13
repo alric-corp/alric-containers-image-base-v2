@@ -13,6 +13,7 @@ on their syntax trees. ``coherent`` is passed to ``collect`` as False by the tes
 assertion of the collection.
 """
 import ast
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -31,7 +32,8 @@ from distroless_factory.lifecycle.identity import OperationId, UnitId
 from distroless_factory.lifecycle.model import Environment, StableObservation
 from distroless_factory.lifecycle.ports import AccessDenied, Indeterminate, RecordConflict, RecordIntegrityError
 from tests.contracts.test_health_collect_guard import (
-    ACCOUNT, BUCKET, DEV, OP, PY, RELEASE, ROLE, SCRIPTS, UNITS, Offline, first_promotion, interrupted, load,
+    ACCOUNT, BUCKET, DEV, OP, PY, RELEASE, ROLE, SCRIPTS, UNITS, Offline, client, first_promotion, interrupted,
+    load,
 )
 
 WINDOW = 'dev-2026102401'
@@ -281,79 +283,193 @@ class ProductionTests(unittest.TestCase):
 
 
 class StepTests(Offline):
-    """main, the step of the workflow, over the simulator: three profiles, one guarded process."""
+    """main, the steps of the workflow, over the simulator: one process per reading, then the verdict.
 
-    def run_main(self, world):
+    A new process is a fresh copy of the guard module and botocore put back as it was (``fresh``)."""
+
+    def step(self, reading, out, world, *, guard_module=None):
+        self.fresh()
         sources = load('health_collect_sources')
-        guard = load('health_collect_guard')
+        guard_module = guard_module or load('health_collect_guard')
         simulator = self.simulate(world)
-        profiles = []
-        for label in ('plan', 'inspect', 'catalog'):
-            token = self.tmp / f'token-{label}'
-            token.write_text('eyJ' + label, encoding='ascii')
-            profiles.append(self.profile(label, token))
+        token = self.tmp / f'token-{reading}'
+        token.write_text('eyJ' + reading, encoding='ascii')
+        os.environ['AWS_CONFIG_FILE'] = str(self.profile(reading, token))   # the env -i of its step
+        code = sources.main([reading, '--config', str(self.config), '--op-id', str(OP), '--window', WINDOW,
+                             '--out', str(out)], guard=guard_module)
+        return code, simulator
+
+    def verdict(self, out, op_id=OP):
+        return load('health_collect_sources').main(['verdict', '--op-id', str(op_id), '--window', WINDOW,
+                                                    '--out', str(out)])
+
+    def collection(self, world):
         out = self.tmp / 'reports'
-        seen = []
+        codes = [self.step(reading, out, world)[0] for reading in ('plan', 'inspect', 'catalog')]
+        return codes, self.verdict(out), out
+
+    def test_the_steps_collect_under_the_guard_and_record_closed_values_only(self):
+        codes, verdict, out = self.collection(interrupted())
+        self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+        record = json.loads((out / 'collection.json').read_text(encoding='ascii'))
+        self.assertEqual((record['complete'], record['problems']), (True, []))
+        self.assertEqual(sorted(record['readings']), ['catalog', 'inspect', 'plan'])
+        catalog = record['readings']['catalog']
+        self.assertEqual(catalog['writes'], {})
+        self.assertEqual(sorted(catalog['states']), sorted(member for unit in UNITS for member in unit.unit.members))
+        self.assertEqual(len(catalog['histories'][str(PY)]['receipts']), 3)
+        self.assertEqual(catalog['plan_report_sha256'], record['readings']['plan']['report_sha256'])
+        for name, guard in record['guard'].items():
+            with self.subTest(reading=name):
+                self.assertEqual(guard['refused'], [])
+                self.assertTrue(guard['seen'])
+        self.assertEqual(sorted(path.name for path in out.iterdir()),
+                         ['catalog.record.json', 'collection.json', 'inspect.exit', 'inspect.json',
+                          'inspect.record.json', 'inspect.stderr.txt', 'plan.exit', 'plan.json', 'plan.record.json',
+                          'plan.stderr.txt'])
+        self.assertEqual(json.loads((out / 'plan.json').read_bytes())['op_id'], str(OP))
+        for path in out.glob('*.json'):
+            if path.name in ('plan.json', 'inspect.json'):
+                continue   # the reports of the CLI as they came; the sanitize step of the workflow cleans them
+            text = path.read_text(encoding='ascii')
+            with self.subTest(record=path.name):
+                for identifier in (ACCOUNT, BUCKET, ROLE, 'arn:', 'coherent'):
+                    self.assertNotIn(identifier, text)
+
+    def test_the_catalog_takes_the_winner_from_the_plan_report_of_this_collection(self):
+        codes, verdict, out = self.collection(first_promotion())
+        self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+        catalog = json.loads((out / 'catalog.record.json').read_text(encoding='ascii'))['catalog']
+        self.assertEqual((catalog['approval']['read'], catalog['policy']['read']), ('CONCLUDED', 'CONCLUDED'))
+        self.assertEqual(catalog['approval']['release'], str(RELEASE.ref.release_id))
+        # Without the report of the plan step, the catalog reading fails: never "no winner".
+        alone = self.tmp / 'alone'
+        code, _ = self.step('catalog', alone, first_promotion())
+        record = json.loads((alone / 'catalog.record.json').read_text(encoding='ascii'))
+        self.assertEqual((code, record['failure'], record['catalog'], record['complete']),
+                         (1, 'FileNotFoundError', None, False))
+        # A catalog record that read another plan report does not make a collection.
+        changed = json.loads((out / 'catalog.record.json').read_text(encoding='ascii'))
+        changed['catalog']['plan_report_sha256'] = '0' * 64
+        (out / 'catalog.record.json').write_text(json.dumps(changed), encoding='ascii')
+        self.assertEqual(self.verdict(out), 1)
+        self.assertIn('catalog: the winner was not taken from the plan report of this collection',
+                      json.loads((out / 'collection.json').read_text(encoding='ascii'))['problems'])
+
+    def test_a_write_during_a_reading_is_refused_by_the_guard_and_fails_the_step(self):
+        # The guard is installed before the CLI is imported and run: a write inside the reading is
+        # refused by the guard before it is signed, never by the transport, and the step fails on it.
+        sources = load('health_collect_sources')
+        guard_module = load('health_collect_guard')
         real = sources.cli_plan
 
-        def watched(*args, **kwargs):
+        def writing(*args, **kwargs):
             run = real(*args, **kwargs)
 
             def run_plan():
-                seen.append(os.environ['AWS_CONFIG_FILE'])
+                with contextlib.suppress(guard_module.WriteRefused):
+                    client('s3').put_object(Bucket=BUCKET, Key='v2/DEV/state/go1-26.json', Body=b'{}')
                 return run()
             return run_plan
 
-        with mock.patch.object(sources, 'cli_plan', watched):
-            code = sources.main(['--config', str(self.config), '--op-id', str(OP), '--window', WINDOW,
-                                 '--aws-config', f'plan={profiles[0]}', '--aws-config', f'inspect={profiles[1]}',
-                                 '--aws-config', f'catalog={profiles[2]}', '--out', str(out)], guard=guard)
-        return code, out, simulator, profiles, seen
+        out = self.tmp / 'reports'
+        with mock.patch.object(sources, 'cli_plan', writing):
+            self.fresh()
+            simulator = self.simulate(interrupted())
+            code = sources.main(['plan', '--config', str(self.config), '--op-id', str(OP), '--window', WINDOW,
+                                 '--out', str(out)], guard=guard_module)
+        record = json.loads((out / 'plan.record.json').read_text(encoding='ascii'))
+        self.assertEqual((code, record['complete'], record['failure']), (1, False, None))
+        self.assertEqual(record['guard']['refused'], ['s3 PutObject'])
+        self.assertNotIn(('s3', 'PutObject'), simulator.requests)
+        self.assertEqual(json.loads((out / 'plan.json').read_bytes())['command'], 'plan')   # the reading still ran
 
-    def test_the_step_collects_under_the_guard_and_records_closed_values_only(self):
-        code, out, simulator, profiles, seen = self.run_main(interrupted())
-        self.assertEqual(code, 0)
-        self.assertEqual(seen, [str(profiles[0])])
-        self.assertEqual(os.environ['AWS_CONFIG_FILE'], str(profiles[2]))   # the catalog was read last
-        record = json.loads((out / 'collection.json').read_text(encoding='ascii'))
-        self.assertEqual((record['complete'], record['guard']['refused'], record['writes']), (True, [], {}))
-        self.assertNotIn('coherent', record)
-        self.assertEqual(sorted(record['catalog']['states']), sorted(member for unit in UNITS for member in unit.unit.members))
-        self.assertEqual(len(record['catalog']['histories'][str(PY)]['receipts']), 3)
-        text = (out / 'collection.json').read_text(encoding='ascii')
-        for identifier in (ACCOUNT, BUCKET, ROLE, 'arn:'):
-            self.assertNotIn(identifier, text)
-        self.assertEqual(sorted(path.name for path in out.iterdir()),
-                         ['collection.json', 'inspect.exit', 'inspect.json', 'inspect.stderr.txt', 'plan.exit',
-                          'plan.json', 'plan.stderr.txt'])
-        self.assertEqual(json.loads((out / 'plan.json').read_bytes())['op_id'], str(OP))
-
-    def test_the_step_fails_when_the_guard_refuses_or_a_reading_breaks(self):
+    def test_a_broken_reading_fails_its_step_and_the_verdict(self):
         sources = load('health_collect_sources')
         guard_module = load('health_collect_guard')
-        self.simulate(interrupted())
-        out = self.tmp / 'broken'
-        profiles = [self.profile(label, self.tmp / 'oidc-token') for label in ('plan', 'inspect', 'catalog')]
+        out = self.tmp / 'reports'
+        self.assertEqual(self.step('plan', out, interrupted())[0], 0)
+        self.assertEqual(self.step('inspect', out, interrupted())[0], 0)
         with mock.patch.object(sources, 'port_reads', side_effect=guard_module.WriteRefused('s3 PutObject is not a read')):
-            code = sources.main(['--config', str(self.config), '--op-id', str(OP), '--window', WINDOW,
-                                 '--aws-config', f'plan={profiles[0]}', '--aws-config', f'inspect={profiles[1]}',
-                                 '--aws-config', f'catalog={profiles[2]}', '--out', str(out)], guard=guard_module)
-        record = json.loads((out / 'collection.json').read_text(encoding='ascii'))
-        self.assertEqual((code, record['complete'], record['failure']), (1, False, 'WriteRefused'))
-        self.assertNotIn('catalog', record)
+            self.fresh()
+            self.simulate(interrupted())
+            code = sources.main(['catalog', '--config', str(self.config), '--op-id', str(OP), '--window', WINDOW,
+                                 '--out', str(out)], guard=guard_module)
+        record = json.loads((out / 'catalog.record.json').read_text(encoding='ascii'))
+        self.assertEqual((code, record['complete'], record['failure'], record['catalog']), (1, False, 'WriteRefused', None))
+        self.assertEqual(self.verdict(out), 1)
+        self.assertEqual(json.loads((out / 'collection.json').read_text(encoding='ascii'))['problems'],
+                         ['catalog: the reading did not complete'])
 
-    def test_the_arguments_take_no_credential_and_one_profile_per_reading(self):
+    def test_the_verdict_needs_the_record_of_each_reading_of_this_collection(self):
+        out = self.tmp / 'records'
+        out.mkdir()
+
+        def write(name, **changes):
+            document = {'record': 'health-collection-reading', 'schema_version': 1, 'reading': name,
+                        'environment': 'DEV', 'op_id': str(OP), 'window': WINDOW,
+                        'guard': {'allowed': {}, 'seen': [], 'refused': []},
+                        name: {'report_sha256': None} if name != 'catalog' else {'plan_report_sha256': None},
+                        'failure': None, 'complete': True}
+            document.update(changes)
+            (out / f'{name}.record.json').write_text(json.dumps(document), encoding='ascii')
+
+        def problems():
+            code = self.verdict(out)
+            return code, json.loads((out / 'collection.json').read_text(encoding='ascii'))['problems']
+
+        for name in ('plan', 'inspect', 'catalog'):
+            write(name)
+        self.assertEqual(problems(), (0, []))
+        cases = {
+            'inspect: no record of the reading': lambda: (out / 'inspect.record.json').unlink(),
+            'plan: the record is not of this reading, operation and window': lambda: write('plan', op_id='op-promote-r1-a1'),
+            'catalog: the record is not of this reading, operation and window': lambda: write('catalog', window='dev-other'),
+            'plan: the reading did not complete': lambda: write('plan', complete=False),
+            'inspect: the guard refused an operation': lambda: write('inspect', guard={'refused': ['s3 PutObject']}),
+            'catalog: the reading did not complete': lambda: write('catalog', failure='PortError'),
+        }
+        for expected, change in cases.items():
+            with self.subTest(case=expected):
+                for name in ('plan', 'inspect', 'catalog'):
+                    write(name)
+                change()
+                code, found = problems()
+                self.assertEqual(code, 1)
+                self.assertIn(expected, found)
+        (out / 'plan.record.json').write_text('not json', encoding='ascii')
+        self.assertIn('plan: no record of the reading', problems()[1])
+
+    def test_the_arguments_take_no_credential_and_no_profile(self):
         sources = load('health_collect_sources')
-        for argv in ([], ['--config', 'c', '--op-id', str(OP), '--window', WINDOW, '--out', 'o'],
-                     ['--config', 'c', '--op-id', str(OP), '--window', WINDOW, '--out', 'o',
-                      '--aws-config', 'plan=a', '--aws-config', 'plan=b', '--aws-config', 'catalog=c'],
-                     ['--config', 'c', '--op-id', 'not-an-op', '--window', WINDOW, '--out', 'o'],
-                     ['--config', 'c', '--op-id', str(OP), '--window', 'X', '--out', 'o']):
-            with self.subTest(argv=argv), mock.patch('sys.stderr'), self.assertRaises((SystemExit, ValueError)):
+        good = ['--config', 'c', '--op-id', str(OP), '--window', WINDOW, '--out', 'o']
+        for argv in ([], ['plan'], good, ['plan', *good, '--aws-config', 'plan=a'], ['verdict', *good],
+                     ['plan', '--config', 'c', '--op-id', 'not-an-op', '--window', WINDOW, '--out', 'o'],
+                     ['plan', '--config', 'c', '--op-id', 'op-recover-r1-a1', '--window', WINDOW, '--out', 'o'],
+                     ['inspect', '--config', 'c', '--op-id', str(OP), '--window', 'X', '--out', 'o'],
+                     ['promote', *good]):
+            with self.subTest(argv=argv), mock.patch('sys.stderr'), self.assertRaises(SystemExit) as refused:
                 sources.main(argv)
+            self.assertEqual(refused.exception.code, 2)
         source = (SCRIPTS / 'health_collect_sources.py').read_text(encoding='utf-8')
-        options = set(re.findall(r"add_argument\('(--[a-z-]+)'", source))
-        self.assertEqual(options, {'--config', '--op-id', '--window', '--aws-config', '--out'})
+        self.assertEqual(set(re.findall(r"add_argument\('(--[a-z-]+)'", source)), {'--config', '--op-id', '--window', '--out'})
+        self.assertEqual(sources.READINGS, ('plan', 'inspect', 'catalog'))
+        # The profile of a reading is the environment its step gives: the module never sets one.
+        self.assertIsNone(re.search(r'\bimport os\b|\benviron\b|putenv', source))
+
+    def test_the_cli_runs_only_plan_and_reconcile_inspect(self):
+        sources = load('health_collect_sources')
+        argvs = []
+
+        def main(argv):
+            argvs.append(argv)
+            return 0
+
+        sources.cli_plan(main, config='c', op_id=OP, window=WINDOW, step=1, record={})()
+        sources.cli_inspect(main, config='c', op_id=OP, window=WINDOW, record={})()
+        self.assertEqual(argvs, [['plan', '--config', 'c', '--env', 'DEV', '--op-id', str(OP), '--window', WINDOW],
+                                 ['reconcile', '--config', 'c', '--env', 'DEV', '--op-id', str(OP), '--mode', 'inspect',
+                                  '--window', WINDOW]])
 
 
 if __name__ == '__main__':
