@@ -272,6 +272,7 @@ class Dr03InsufficientTests(K08Case):
                 {k: v for k, v in entry(A.digest, []).items() if k != 'imageDigest'}]},
             'imageDigest not a text': lambda a: {'imageDetails': [entry(5, [])]},
             'two entries of A, no stable': lambda a: {'imageDetails': [entry(A.digest, []), entry(A.digest, [])]},
+            # the raw layer (response parsing) also refuses the next two before DR-03 sees them
             'imageTags not a list': lambda a: {'imageDetails': [entry(A.digest, bad)]},
             'imageTags with an item that is not a text': lambda a: {'imageDetails': [entry(A.digest, [1])]},
         }
@@ -294,8 +295,6 @@ class Dr03PreservedTests(K08Case):
         shapes = {
             'stable plus an entry of another digest': lambda a: {'imageDetails': [
                 entry(A.digest, ['stable']), entry(B.digest, None)]},
-            'two entries of A, one with stable': lambda a: {'imageDetails': [
-                entry(A.digest, []), entry(A.digest, ['stable'])]},
             'stable among other tags': lambda a: {'imageDetails': [entry(A.digest, ['x', 'stable'])]},
         }
         for name, rewrite in shapes.items():
@@ -303,6 +302,13 @@ class Dr03PreservedTests(K08Case):
                 ecr, code, report = self.armed_run(by_digest=rewrite)
                 self.assertEqual((code, results(report)['K-08']), (rc.EXIT_DIVERGENT, rc.DIVERGENTE))
                 self.assertEqual(ecr.digest_target, ecr.tag_target + 1)
+
+    def test_stable_in_a_later_entry_of_a_is_divergent(self):
+        # new with the corrective: the base read only the first entry and concluded CONFORME here
+        ecr, code, report = self.armed_run(by_digest=lambda a: {'imageDetails': [
+            entry(A.digest, []), entry(A.digest, ['stable'])]})
+        self.assertEqual((code, results(report)['K-08']), (rc.EXIT_DIVERGENT, rc.DIVERGENTE))
+        self.assertEqual(ecr.digest_target, ecr.tag_target + 1)
 
     def test_a_valid_read_without_stable_keeps_conforming_with_and_without_tags(self):
         base_ecr, base_report = self.baseline()
