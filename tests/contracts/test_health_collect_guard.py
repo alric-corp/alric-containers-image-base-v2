@@ -293,8 +293,8 @@ class Offline(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='health-collect-'))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        original = botocore.session.Session.create_client
-        self.addCleanup(setattr, botocore.session.Session, 'create_client', original)
+        self.original = botocore.session.Session.create_client
+        self.addCleanup(setattr, botocore.session.Session, 'create_client', self.original)
         environ = mock.patch.dict(os.environ, clear=False)
         environ.start()
         self.addCleanup(environ.stop)
@@ -335,6 +335,10 @@ class Offline(unittest.TestCase):
 
     def guard(self):
         return load('health_collect_guard').install()
+
+    def fresh(self):
+        """botocore as it was before this test: no guard and no simulator installed yet."""
+        botocore.session.Session.create_client = self.original
 
 
 def client(service):
