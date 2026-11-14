@@ -642,6 +642,12 @@ Em todos: a CLI lê o relógio de parede (`started_at`), monta a `Invocation`, c
 
 A tabela é total e sem sobreposição: cada combinação de `Attempt`, `EndCause` (ou nenhuma) e unidades cai em exatamente uma linha (V-19). O código não depende de `aggregate_ready`, que é calculado e nunca persistido (G3).
 
+**Unidade já corrente (L-11; decisão (c-i) do owner, 2026-11-13; emenda F-0 de 2026-11-14, #116).** A tabela e os códigos não mudam. Esta nota só diz onde cai a unidade que já está corrente na release pedida, como a CLI a relata hoje, sem classe nova. São dois casos, que não se confundem:
+- **Execução mista.** Numa release de várias unidades em DEV, com pelo menos uma unidade corrente e pelo menos uma elegível, o plano é `EXECUTABLE` e a execução acontece. A unidade corrente fica fora do conjunto executável e pode sair `REFUSED`, na fase `GATES`, com `reasons == ["CURRENT"]` e nenhuma escrita. A execução cai então na segunda linha da tabela ("pelo menos uma `REFUSED` ou `FAILED`"), e a saída é 1, mesmo que as outras unidades sejam promovidas.
+- **Operação posterior com todas as unidades correntes.** Sem unidade elegível e com todas correntes, a decisão da release é `CURRENT`, o plano pode ser `NOTHING_TO_DO`, e o `promote` sai com 0, sem execução (§8.2): `execution` é nulo, e esta tabela não se aplica.
+
+Por isso **nem toda segunda operação sobre a mesma release é `REFUSED`**: o resultado depende do estado de cada unidade quando a operação planeja. Uma unidade com o conteúdo da release mas com hold, ou com o `stable` divergente, não é `CURRENT`: fica `BLOCKED` pelo motivo dela. O mecanismo é a avaliação por unidade em DEV (`evaluate_units` e `execution_units`, em `lifecycle/rules.py`) e o motivo que o caso de uso copia da decisão (`_Execution.refusal`, em `lifecycle/usecases.py`). Os dois casos estão fixados pelos testes de caracterização da #121 (`tests/unit/lifecycle/test_caracterizacao_unidade_corrente.py` e `tests/unit/test_cli_caracterizacao_unidade_corrente.py`). A nota **não** cobre: a política do `NOTHING_TO_DO`, que é do owner (#121), nem se `REFUSED` é o nome certo para "nada a fazer nesta unidade"; uma segunda operação ainda mista, que não tem teste; e HOM, onde a decisão é global e não há execução mista. Um leitor que conte `REFUSED` como recusa precisa ler `reasons`. No atestado do §10.6 a unidade aparece como a CLI a relata.
+
 ### 8.4 `reconcile`
 
 As regras valem nesta ordem, sobre todas as unidades de todas as operações devolvidas:
