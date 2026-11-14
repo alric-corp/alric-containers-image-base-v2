@@ -287,9 +287,9 @@ class StepTests(Offline):
 
     A new process is a fresh copy of the guard module and botocore put back as it was (``fresh``)."""
 
-    def step(self, reading, out, world, *, guard_module=None):
+    def step(self, reading, out, world, *, guard_module=None, source_module=None):
         self.fresh()
-        sources = load('health_collect_sources')
+        sources = source_module or load('health_collect_sources')
         guard_module = guard_module or load('health_collect_guard')
         simulator = self.simulate(world)
         token = self.tmp / f'token-{reading}'
@@ -307,6 +307,210 @@ class StepTests(Offline):
         out = self.tmp / 'reports'
         codes = [self.step(reading, out, world)[0] for reading in ('plan', 'inspect', 'catalog')]
         return codes, self.verdict(out), out
+
+    def record(self, out, name):
+        return json.loads((out / f'{name}.record.json').read_text(encoding='ascii'))
+
+    def collection_record(self, out):
+        return json.loads((out / 'collection.json').read_text(encoding='ascii'))
+
+    def catalog_error(self, out, name, error, key=None):
+        sources = load('health_collect_sources')
+        original = sources.port_reads
+        routes = {'states': ('states', 'read'), 'stable': ('registry', 'read_stable'),
+                  'histories': ('receipts', 'history'), 'approval': ('releases', 'approval'),
+                  'policy': ('policies', 'promotion')}
+        selected, _ = routes[name]
+        observed = []
+
+        def reads(ports, environment, units, winner):
+            def answer(service, args):
+                if service == selected and (key is None or args[1] == key):
+                    observed.append(service)
+                    return error
+                _, method = next(value for value in routes.values() if value[0] == service)
+                return getattr(getattr(ports, service), method)(*args)
+            return original(Ports(answer), environment, units, winner)
+
+        with mock.patch.object(sources, 'port_reads', side_effect=reads):
+            code, simulator = self.step('catalog', out, first_promotion(), source_module=sources)
+        return code, simulator, observed
+
+    def test_r1_plan_without_stdout_fails_the_step_and_verdict_even_with_exit_zero(self):
+        from distroless_factory import cli
+        for exit_code in (0, 1, 2, 3, 70):
+            with self.subTest(exit_code=exit_code):
+                codes, verdict, out = self.collection(interrupted())
+                self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+                with mock.patch.object(cli, 'main', return_value=exit_code):
+                    code, _ = self.step('plan', out, interrupted())
+                self.step('catalog', out, interrupted())
+                verdict = self.verdict(out)
+                record = self.record(out, 'plan')
+                self.assertEqual(record['plan']['read'], 'INDETERMINATE')
+                self.assertEqual(record['plan']['exit_code'], exit_code)
+                self.assertIsNone(record['plan']['report_sha256'])
+                self.assertEqual((out / 'plan.json').read_bytes(), b'')
+                self.assertEqual((code, record['complete'], verdict, self.collection_record(out)['complete']),
+                                 (1, False, 1, False))
+
+    def test_r1_inspect_without_stdout_fails_the_step_and_verdict(self):
+        from distroless_factory import cli
+        codes, verdict, out = self.collection(interrupted())
+        self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+        with mock.patch.object(cli, 'main', return_value=0):
+            code, _ = self.step('inspect', out, interrupted())
+        verdict = self.verdict(out)
+        record = self.record(out, 'inspect')
+        self.assertEqual(record['inspect']['read'], 'INDETERMINATE')
+        self.assertEqual((code, record['complete'], verdict, self.collection_record(out)['complete']),
+                         (1, False, 1, False))
+
+    def test_r1_unreadable_cli_report_preserves_stdout_and_is_not_a_concluded_reading(self):
+        from distroless_factory import cli
+        for reading in ('plan', 'inspect'):
+            for body in ('not-json', '[]'):
+                with self.subTest(reading=reading, kind='syntax' if body == 'not-json' else 'shape'):
+                    codes, verdict, out = self.collection(interrupted())
+                    self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+                    def unreadable(argv):
+                        print(body)
+                        return 0
+                    with mock.patch.object(cli, 'main', side_effect=unreadable):
+                        code, _ = self.step(reading, out, interrupted())
+                    self.step('catalog', out, interrupted())
+                    verdict = self.verdict(out)
+                    record = self.record(out, reading)
+                    self.assertEqual((out / f'{reading}.json').read_bytes(), (body + '\n').encode())
+                    self.assertEqual(record[reading]['read'], 'INDETERMINATE')
+                    self.assertEqual((code, record['complete'], verdict, self.collection_record(out)['complete']),
+                                     (1, False, 1, False))
+
+    def test_r1_business_negative_with_a_concluded_report_remains_complete(self):
+        codes, verdict, out = self.collection(interrupted())
+        record = self.record(out, 'plan')
+        self.assertEqual(record['plan']['exit_code'], 1)
+        self.assertEqual(record['plan']['read'], 'CONCLUDED')
+        self.assertEqual((codes, verdict, record['complete'], self.collection_record(out)['complete']),
+                         ([0, 0, 0], 0, True, True))
+        self.assertIsNone(self.record(out, 'catalog')['catalog']['approval'])
+        self.assertIsNone(self.record(out, 'catalog')['catalog']['policy'])
+
+    def test_r1_confirmed_absence_is_concluded_and_optional_sources_follow_the_winner(self):
+        codes, verdict, out = self.collection(first_promotion())
+        self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+        catalog = self.record(out, 'catalog')['catalog']
+        self.assertTrue(all(entry['read'] == 'CONCLUDED' for entry in catalog['states'].values()))
+        self.assertTrue(all(entry['value'] is None for entry in catalog['states'].values()))
+        self.assertTrue(all(entry['read'] == 'CONCLUDED' and entry['digest'] is None
+                            for entry in catalog['stable'].values()))
+        self.assertEqual((catalog['approval']['read'], catalog['policy']['read']), ('CONCLUDED', 'CONCLUDED'))
+        codes, verdict, out = self.collection(interrupted())
+        self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+        catalog = self.record(out, 'catalog')['catalog']
+        self.assertIsNone(catalog['approval'])
+        self.assertIsNone(catalog['policy'])
+
+    def test_r1_each_catalog_reading_and_port_error_keeps_its_class_and_refuses_completeness(self):
+        codes, verdict, out = self.collection(first_promotion())
+        self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+        artifacts = tuple(member for unit in UNITS for member in unit.unit.members)
+        for name, keys in (('states', artifacts), ('stable', artifacts), ('histories', UNITS),
+                           ('approval', (None,)), ('policy', (None,))):
+            for key in keys:
+                for error, status in ((AccessDenied, 'UNAVAILABLE'), (Indeterminate, 'INDETERMINATE'),
+                                      (RecordConflict, 'CONFLICT'), (RecordIntegrityError, 'CONFLICT')):
+                    with self.subTest(reading=name, key=str(key), error=error.__name__):
+                        code, simulator, seen = self.catalog_error(out, name, error('injected port failure'), key)
+                        verdict = self.verdict(out)
+                        record = self.record(out, 'catalog')
+                        entry = record['catalog'][name]
+                        entry = entry[str(key)] if name in ('states', 'stable', 'histories') else entry
+                        self.assertEqual(entry['read'], status)
+                        self.assertIsNone(record['failure'])
+                        self.assertEqual(seen, [{'states': 'states', 'stable': 'registry', 'histories': 'receipts',
+                                                'approval': 'releases', 'policy': 'policies'}[name]])
+                        self.assertEqual(record['guard']['refused'], [])
+                        self.assertFalse(any(op in ('PutObject', 'PutImage', 'DeleteObject') for _, op in simulator.requests))
+                        self.assertEqual((code, record['complete'], verdict, self.collection_record(out)['complete']),
+                                         (1, False, 1, False))
+
+    def test_r1_each_cli_source_class_is_required_even_with_exit_zero(self):
+        for reading in ('plan', 'inspect'):
+            for status in (ReadClass.UNAVAILABLE, ReadClass.INDETERMINATE, ReadClass.CONFLICT):
+                with self.subTest(reading=reading, status=status.value):
+                    codes, verdict, out = self.collection(interrupted())
+                    self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+                    sources = load('health_collect_sources')
+                    def failed(*args, **kwargs):
+                        kwargs['record'][reading] = (0, b'', '')
+                        value = Read(status)
+                        return lambda: Invocation(1, OP, 0, value) if reading == 'plan' else value
+                    with mock.patch.object(sources, 'cli_' + reading, side_effect=failed):
+                        code, _ = self.step(reading, out, interrupted(), source_module=sources)
+                    self.step('catalog', out, interrupted())
+                    verdict = self.verdict(out)
+                    record = self.record(out, reading)
+                    self.assertEqual(record[reading]['read'], status.value)
+                    self.assertIsNone(record['failure'])
+                    self.assertEqual((code, record['complete'], verdict, self.collection_record(out)['complete']),
+                                     (1, False, 1, False))
+
+    def test_r1_truncated_history_does_not_complete_the_catalog_or_collection(self):
+        codes, verdict, out = self.collection(interrupted())
+        self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+        original = self.simulate
+        def paged(world, *, cut):
+            simulator = original(world)
+            simulator.page, simulator.cut_listing = 1, cut
+            return simulator
+        with mock.patch.object(self, 'simulate', side_effect=lambda world: paged(world, cut=False)):
+            code, _ = self.step('catalog', out, interrupted())
+        self.assertEqual((code, self.verdict(out)), (0, 0))
+        self.assertEqual(len(self.record(out, 'catalog')['catalog']['histories'][str(PY)]['receipts']), 3)
+        with mock.patch.object(self, 'simulate', side_effect=lambda world: paged(world, cut=True)):
+            code, _ = self.step('catalog', out, interrupted())
+        verdict = self.verdict(out)
+        record = self.record(out, 'catalog')
+        self.assertEqual(record['catalog']['histories'][str(PY)]['read'], 'INDETERMINATE')
+        self.assertEqual((code, record['complete'], verdict, self.collection_record(out)['complete']),
+                         (1, False, 1, False))
+
+    def test_r1_verdict_rechecks_every_required_class_despite_a_true_complete_flag(self):
+        codes, verdict, out = self.collection(first_promotion())
+        self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+        originals = {name: (out / f'{name}.record.json').read_bytes() for name in ('plan', 'inspect', 'catalog')}
+        for name in ('plan', 'inspect', 'states', 'stable', 'histories', 'approval', 'policy'):
+            for status in ('UNAVAILABLE', 'INDETERMINATE', 'CONFLICT'):
+                with self.subTest(reading=name, status=status):
+                    for step, raw in originals.items():
+                        (out / f'{step}.record.json').write_bytes(raw)
+                    step = name if name in ('plan', 'inspect') else 'catalog'
+                    record = self.record(out, step)
+                    entry = record[step] if step != 'catalog' else record['catalog'][name]
+                    if name in ('states', 'stable', 'histories'):
+                        entry = next(iter(entry.values()))
+                    entry['read'] = status
+                    self.assertTrue(record['complete'])
+                    (out / f'{step}.record.json').write_text(json.dumps(record), encoding='ascii')
+                    self.assertEqual(self.verdict(out), 1)
+                    self.assertFalse(self.collection_record(out)['complete'])
+                    self.assertEqual(self.collection_record(out)['readings'][step], record[step])
+
+    def test_r1_verdict_cannot_assume_a_missing_or_unknown_class_is_concluded(self):
+        codes, verdict, out = self.collection(interrupted())
+        self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+        original = self.record(out, 'inspect')
+        for status in (None, True, 'FUTURE', 'missing'):
+            with self.subTest(status=status):
+                record = json.loads(json.dumps(original))
+                if status == 'missing':
+                    record['inspect'].pop('read')
+                else:
+                    record['inspect']['read'] = status
+                (out / 'inspect.record.json').write_text(json.dumps(record), encoding='ascii')
+                self.assertEqual(self.verdict(out), 1)
+                self.assertFalse(self.collection_record(out)['complete'])
 
     def test_the_steps_collect_under_the_guard_and_record_closed_values_only(self):
         codes, verdict, out = self.collection(interrupted())
@@ -406,10 +610,18 @@ class StepTests(Offline):
         out.mkdir()
 
         def write(name, **changes):
+            entry = {'read': 'CONCLUDED', 'report_sha256': 'a' * 64}
+            if name == 'catalog':
+                artifacts = [member for unit in UNITS for member in unit.unit.members]
+                entry = {'units': [str(unit) for unit in UNITS], 'plan_report_sha256': 'a' * 64,
+                         'states': {key: {'read': 'CONCLUDED', 'value': None} for key in artifacts},
+                         'stable': {key: {'read': 'CONCLUDED', 'digest': None} for key in artifacts},
+                         'histories': {str(unit): {'read': 'CONCLUDED', 'receipts': []} for unit in UNITS},
+                         'approval': None, 'policy': None, 'writes': {}}
             document = {'record': 'health-collection-reading', 'schema_version': 1, 'reading': name,
                         'environment': 'DEV', 'op_id': str(OP), 'window': WINDOW,
                         'guard': {'allowed': {}, 'seen': [], 'refused': []},
-                        name: {'report_sha256': None} if name != 'catalog' else {'plan_report_sha256': None},
+                        name: entry,
                         'failure': None, 'complete': True}
             document.update(changes)
             (out / f'{name}.record.json').write_text(json.dumps(document), encoding='ascii')

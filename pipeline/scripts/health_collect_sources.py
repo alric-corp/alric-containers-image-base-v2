@@ -135,8 +135,13 @@ def run_cli(main, argv):
 
 
 def report_read(body):
-    """The reading of one CLI report: its bytes, or INDETERMINATE when the run wrote none."""
-    return Read.of(body) if body else Read.indeterminate()
+    """The bytes of a readable JSON report; absent or unreadable output is INDETERMINATE."""
+    try:
+        if isinstance(json.loads(body), dict):
+            return Read.of(body)
+    except (ValueError, TypeError):
+        pass
+    return Read.indeterminate()
 
 
 def cli_plan(main, *, config, op_id, window, step, record):
@@ -255,6 +260,24 @@ def catalog_entry(values):
             'approval': _approval(values['approval']), 'policy': _policy(values['policy'])}
 
 
+def _concluded(reading, entry):
+    """Qualify the existing read classes, including confirmed absence and explicit waivers."""
+    if not isinstance(entry, dict):
+        return False
+    if reading in ('plan', 'inspect'):
+        return entry.get('read') == ReadClass.CONCLUDED.value
+    groups = [entry.get(name) for name in ('states', 'stable', 'histories')]
+    if not all(isinstance(group, dict) for group in groups):
+        return False
+    required = [value for group in groups for value in group.values()]
+    for name in ('approval', 'policy'):
+        if name not in entry:
+            return False
+        if entry[name] is not None:
+            required.append(entry[name])
+    return all(isinstance(value, dict) and value.get('read') == ReadClass.CONCLUDED.value for value in required)
+
+
 def _write_json(path, document):
     path.write_text(json.dumps(document, sort_keys=True, indent=2) + '\n', encoding='ascii')
 
@@ -297,7 +320,7 @@ def guard_module():
 def main(argv=None, *, guard=None):
     """One step of health-collect-dev.yml: a reading (``plan``, ``inspect`` or ``catalog``), in its own
     process and under the guard, or the ``verdict``. Exit 0 when the step completed (for a reading: its
-    source was called, nothing failed and the guard refused nothing), 1 otherwise, 2 for a usage error.
+    required reads concluded, nothing failed and the guard refused nothing), 1 otherwise, 2 for a usage error.
     ``guard`` is the module of the guard; tests pass a fresh copy."""
     args = _arguments(argv)
     out = pathlib.Path(args.out)
@@ -357,7 +380,7 @@ def main(argv=None, *, guard=None):
         (out / f'{args.step}.json').write_bytes(body)
         (out / f'{args.step}.stderr.txt').write_text(err, encoding='utf-8')
         (out / f'{args.step}.exit').write_text(f'{code}\n', encoding='ascii')
-    complete = failure is None and not guard.refused
+    complete = failure is None and not guard.refused and _concluded(args.step, entry)
     document = {'record': READING_RECORD, 'schema_version': 1, 'reading': args.step, 'environment': ENVIRONMENT,
                 'op_id': str(op_id), 'window': args.window, 'guard': guard_entry(guard), args.step: entry,
                 'failure': failure, 'complete': complete}
@@ -385,7 +408,7 @@ def verdict(out, *, op_id, window):
         if any(document.get(key) != value for key, value in expected.items()):
             problems.append(f'{name}: the record is not of this reading, operation and window')
         if document.get('complete') is not True or document.get('failure') is not None \
-                or not isinstance(document.get(name), dict):
+                or not _concluded(name, document.get(name)):
             problems.append(f'{name}: the reading did not complete')
         if not isinstance(document.get('guard'), dict) or document['guard'].get('refused') != []:
             problems.append(f'{name}: the guard refused an operation')
