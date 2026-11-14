@@ -272,6 +272,129 @@ class ContractTests(unittest.TestCase):
                     sources(Api(world()), **change).run_status()
 
 
+class RunFilterCoverageTests(unittest.TestCase):
+    """Isolated A-6 filters, their unfiltered controls and continuation, over the fake transport only."""
+
+    FILTER_CASES = (
+        ('created', '>=2026-11-01', '&created=%3E%3D2026-11-01'),
+        ('branch', 'feature/a b-ç', '&branch=feature%2Fa%20b-%C3%A7'),
+    )
+
+    def _runs(self, filters, query, pages=None, budget=1000):
+        if pages is None:
+            pages = [([run_item(200)], 1, False)]
+        api = Api(world(**listing_routes(RUNS, 'workflow_runs', pages, query)), limit=budget)
+        return sources(api, run_filters=filters, budget=budget).runs(), api
+
+    def test_created_alone_is_encoded_and_marks_the_listing_filtered(self):
+        query = '&created=%3E%3D2026-11-01'
+        reading, api = self._runs({'created': '>=2026-11-01'}, query)
+        self.assertEqual(api.requests, [page_path(WORKFLOWS, 1), page_path(RUNS, 1, query)])
+        self.assertEqual(reading, one_page([WorkflowRun(OP, 'completed', 'success')], filtered=True))
+        self.assertIs(reading.filtered, True)
+
+    def test_branch_alone_is_encoded_and_marks_the_listing_filtered(self):
+        query = '&branch=feature%2Fa%20b-%C3%A7'
+        reading, api = self._runs({'branch': 'feature/a b-ç'}, query)
+        self.assertEqual(api.requests, [page_path(WORKFLOWS, 1), page_path(RUNS, 1, query)])
+        self.assertEqual(reading, one_page([WorkflowRun(OP, 'completed', 'success')], filtered=True))
+        self.assertIs(reading.filtered, True)
+
+    def test_none_and_empty_filters_leave_the_same_listing_and_request_unfiltered(self):
+        for filters in (None, {}):
+            with self.subTest(filters=filters):
+                reading, api = self._runs(filters, '')
+                self.assertEqual(api.requests, [page_path(WORKFLOWS, 1), page_path(RUNS, 1)])
+                self.assertEqual(reading, one_page([WorkflowRun(OP, 'completed', 'success')]))
+                self.assertIs(reading.filtered, False)
+
+    def test_singletons_and_pairs_have_the_same_query_in_either_insertion_order(self):
+        event = ('event', 'workflow_dispatch')
+        created = ('created', '>=2026-11-01')
+        branch = ('branch', 'feature/a b-ç')
+        vectors = (
+            ((event,), '&event=workflow_dispatch'),
+            ((created,), '&created=%3E%3D2026-11-01'),
+            ((branch,), '&branch=feature%2Fa%20b-%C3%A7'),
+            ((event, branch), '&branch=feature%2Fa%20b-%C3%A7&event=workflow_dispatch'),
+            ((event, created), '&created=%3E%3D2026-11-01&event=workflow_dispatch'),
+            ((created, branch), '&branch=feature%2Fa%20b-%C3%A7&created=%3E%3D2026-11-01'),
+        )
+        for items, query in vectors:
+            for ordered in (items, tuple(reversed(items))):
+                with self.subTest(filters=ordered):
+                    reading, api = self._runs(dict(ordered), query)
+                    self.assertEqual(api.requests, [page_path(WORKFLOWS, 1), page_path(RUNS, 1, query)])
+                    self.assertEqual(reading, one_page([WorkflowRun(OP, 'completed', 'success')], filtered=True))
+                    self.assertIs(reading.filtered, True)
+
+    def test_each_filter_rejects_invalid_values_and_unknown_keys_before_any_request(self):
+        invalid = [{name: value} for name in ('event', 'branch', 'created')
+                   for value in ('', None, 1, True, b'branch', [], {})]
+        invalid += [{'actor': 'example'}, {'status': 'completed'}, {'created': 'today', 'unknown': 'x'}]
+        for filters in invalid:
+            with self.subTest(filters=filters):
+                api = Api(limit=0)
+                with self.assertRaises(ValueError):
+                    sources(api, run_filters=filters)
+                self.assertEqual(api.requests, [])
+
+    def test_each_isolated_filter_is_retained_on_both_pages(self):
+        pages = [([run_item(number) for number in range(200, 300)], 101, True),
+                 ([run_item(300)], 101, False)]
+        for name, value, query in self.FILTER_CASES:
+            with self.subTest(filter=name):
+                reading, api = self._runs({name: value}, query, pages)
+                self.assertIsInstance(reading, Listing)
+                self.assertIs(reading.filtered, True)
+                self.assertEqual(tuple(len(page.items) for page in reading.pages), (100, 1))
+                self.assertEqual(tuple(page.total_count for page in reading.pages), (101, 101))
+                self.assertEqual(tuple(page.next_link for page in reading.pages), (True, False))
+                self.assertIs(listing_read(reading).status, ReadClass.CONCLUDED)
+                self.assertEqual(api.requests, [page_path(WORKFLOWS, 1), page_path(RUNS, 1, query),
+                                                page_path(RUNS, 2, query)])
+
+    def test_each_isolated_filter_cut_by_the_budget_returns_no_partial_listing(self):
+        pages = [([run_item(number) for number in range(200, 300)], 101, True),
+                 ([run_item(300)], 101, False)]
+        for name, value, query in self.FILTER_CASES:
+            with self.subTest(filter=name):
+                reading, api = self._runs({name: value}, query, pages, budget=2)
+                self.assertEqual(reading, Read.indeterminate())
+                self.assertEqual(api.requests, [page_path(WORKFLOWS, 1), page_path(RUNS, 1, query)])
+
+    def test_each_isolated_filter_failing_on_the_second_page_returns_no_partial_listing(self):
+        pages = [([run_item(number) for number in range(200, 300)], 101, True),
+                 ([run_item(300)], 101, False)]
+        for name, value, query in self.FILTER_CASES:
+            for response, expected in ((answer(403), Read.unavailable()),
+                                       (Response(200, {}, b'{'), Read.indeterminate())):
+                with self.subTest(filter=name, response=response):
+                    routes = world(**listing_routes(RUNS, 'workflow_runs', pages, query))
+                    routes[page_path(RUNS, 2, query)] = response
+                    api = Api(routes, limit=3)
+                    reading = sources(api, run_filters={name: value}, budget=3).runs()
+                    self.assertEqual(reading, expected)
+                    self.assertEqual(api.requests, [page_path(WORKFLOWS, 1), page_path(RUNS, 1, query),
+                                                    page_path(RUNS, 2, query)])
+
+    def test_the_filtered_ceiling_and_unfiltered_controls_use_the_same_thousand_runs(self):
+        items = [run_item(number) for number in range(200, 1200)]
+        pages = [(items[offset:offset + 100], 1000, offset < 900) for offset in range(0, 1000, 100)]
+        vectors = [(None, '', False, ReadClass.CONCLUDED), ({}, '', False, ReadClass.CONCLUDED)]
+        vectors += [({name: value}, query, True, ReadClass.INDETERMINATE)
+                    for name, value, query in self.FILTER_CASES]
+        for filters, query, filtered, status in vectors:
+            with self.subTest(filters=filters):
+                reading, api = self._runs(filters, query, pages)
+                self.assertIsInstance(reading, Listing)
+                self.assertIs(reading.filtered, filtered)
+                self.assertEqual(sum(len(page.items) for page in reading.pages), 1000)
+                self.assertIs(listing_read(reading).status, status)
+                self.assertEqual(api.requests, [page_path(WORKFLOWS, 1)]
+                                 + [page_path(RUNS, number, query) for number in range(1, 11)])
+
+
 class ListingEdgeTests(unittest.TestCase):
     """Line 1: every edge of tests/fixtures/health/listing-edges.json (the eight rows of the §7.3 table and
     the others), served as GitHub pages, read by the reader and given to ``listing_read``."""
