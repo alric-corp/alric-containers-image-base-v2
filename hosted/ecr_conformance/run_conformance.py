@@ -675,6 +675,13 @@ class Recorder:
             current['wire_validation'] = problem
             raise UnusableResponse(problem)
         current['wire_validation'] = 'VALID'
+        if current['operation'] == 'DescribeImages' and status < 300:
+            # The SDK drops null structure members. Preserve only this bounded fact
+            # from the received bytes; DR-03 alone interprets it, on its own call.
+            details = json.loads(body).get('imageDetails')
+            if isinstance(details, list) and any(isinstance(item, dict) and 'imageTags' in item
+                                                 and item['imageTags'] is None for item in details):
+                current['image_tags_null_on_wire'] = True
 
     def on_after_call(self, http_response=None, parsed=None, model=None, **kwargs):
         current = self._current
@@ -1503,7 +1510,12 @@ class Run:
                     and ('imageTags' not in entries[0] or (isinstance(entries[0]['imageTags'], list)
                                                            and all(isinstance(tag, str)
                                                                    for tag in entries[0]['imageTags']))):
-                case.notes.append('DR-03: stable left A: True')
+                if any(call.get('image_tags_null_on_wire') is True for call in case.steps[-1]['calls']
+                       if call['client'] == 'raw' and call['operation'] == 'DescribeImages'):
+                    case.notes.append('DR-03: imageTags is null on the wire (insufficient evidence)')
+                    verdict = INCONCLUSIVO if verdict == CONFORME else verdict
+                else:
+                    case.notes.append('DR-03: stable left A: True')
             else:
                 case.notes.append('DR-03: the answer is not proof about A (no single valid entry of its digest)')
                 verdict = INCONCLUSIVO if verdict == CONFORME else verdict
