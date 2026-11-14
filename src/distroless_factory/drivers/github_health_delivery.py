@@ -192,6 +192,11 @@ def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
 
 
+def _page_position(url):
+    query = dict(parse_qsl(urlsplit(url).query))
+    return query.get('page', '1'), query.get('after'), query.get('before')
+
+
 def _app(raw):
     if 'performed_via_github_app' not in raw:
         return Provenance.UNKNOWN
@@ -408,6 +413,8 @@ class GithubHealthDelivery:
                 items.append(item)
             next_url = next((target for target, rel in links if rel == 'next'), None)
             if next_url is None:
+                _need(all(_page_position(target) == _page_position(url)
+                          for target, rel in links if rel == 'last'), 'terminal-link-contradiction')
                 return items, at
             url = next_url
 
@@ -543,10 +550,13 @@ class GithubHealthDelivery:
             before = self._issue(before_raw, number)
             key = _envelope(before.body, 'health-incident')['incident_key']
             collections = []
+            instants = [_instant(before_raw['updated_at'])]
             for _ in range(2):
                 comments, _ = self._all('/issues/' + str(number) + '/comments')
                 events, _ = self._all('/issues/' + str(number) + '/events')
                 labels, _ = self._all('/issues/' + str(number) + '/labels')
+                instants.extend(_instant(raw[field]) for raw in comments + events
+                                for field in ('created_at', 'updated_at') if field in raw)
                 collections.append((self._comments(comments, number, key), self._events(events), _labels(labels)))
             _need(collections[0] == collections[1], 'snapshot-reread-diverges', ReadClass.CONFLICT)
             after_raw, at, _ = self._get(url)
@@ -555,7 +565,8 @@ class GithubHealthDelivery:
                   and before_raw['updated_at'] == after_raw['updated_at'], 'issue-reread-diverges', ReadClass.CONFLICT)
             history, timeline, labels = collections[1]
             _need(labels == after.labels, 'label-reread-diverges', ReadClass.CONFLICT)
-            _need(at >= max((after.created_at, *(x.created_at for x in history), *(x.created_at for x in timeline))),
+            _need(at >= max((after.created_at, _instant(after_raw['updated_at']), *instants,
+                             *(receipt.date for receipt in self._receipts))),
                   'snapshot-date-before-evidence')
             _need(number not in self._observed_at or at >= self._observed_at[number], 'snapshot-date-regressed')
             old = self._prefixes.get(number, ())
@@ -566,7 +577,8 @@ class GithubHealthDelivery:
 
     def identity(self, login):
         def read():
-            _need(type(login) is str and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}', login), 'invalid-login')
+            _need(type(login) is str and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}', login)
+                  and not credential_shape(login), 'invalid-login')
             raw, _, _ = self._get(API + '/users/' + quote(login, safe=''))
             name, ident, kind = _identity(raw)
             _need(name == login and kind == 'User', 'owner-not-verified')

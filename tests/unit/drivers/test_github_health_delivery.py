@@ -158,6 +158,46 @@ def driver(http=None, **kwargs):
                                 issuers=(ISSUER,), reports=lambda key: listed(), **kwargs)
 
 
+def pagination_fixture(suffix, size, *, first='next', terminal='current'):
+    """Put projected evidence after an ignored page, using only supplied Links."""
+    http = HttpFixture()
+    if suffix == '/issues':
+        head = [{'id': n + 2000, 'pull_request': {}} for n in range(size)]
+        tail = [deepcopy(http.issue[1])]
+    elif suffix.endswith('/comments'):
+        head = [{'id': n + 1, 'body': 'ordinary comment', 'user': {'id': 123},
+                 'issue_url': API + '/repos/' + REPOSITORY + '/issues/1'} for n in range(size)]
+        tail = [deepcopy(http.data[suffix][0])]
+        tail[0]['id'] = size + 1
+    elif suffix.endswith('/events'):
+        head = [{'id': n + 1, 'event': 'renamed', 'created_at': iso(T)} for n in range(size)]
+        tail = [{'id': size + 1, 'event': 'labeled', 'created_at': iso(T + timedelta(minutes=1)),
+                 'label': {'name': BASE_LABEL}, 'actor': user(), 'performed_via_github_app': None}]
+    else:
+        head = [{'id': n + 1, 'name': 'ordinary-' + str(n)} for n in range(size)]
+        tail = [{'id': size + 1, 'name': BASE_LABEL}]
+        if suffix != '/labels':
+            http.issue[1]['labels'] = deepcopy(head + tail)
+
+    def pages(req, count):
+        query = {k: v[0] for k, v in parse_qs(urlsplit(req.url).query).items()}
+        page = query.get('page', '1')
+        query['page'] = '2' if page == '1' or terminal == 'current' else '1'
+        target = API + '/repositories/' + str(REPO_ID) + suffix + '?' + urlencode(dict(reversed(tuple(query.items()))))
+        if page == '1':
+            link = '<' + target + '>; rel="' + first + '"'
+            if first == 'malformed':
+                link = 'malformed'
+            elif first == 'foreign':
+                link = '<https://invalid.example/issues>; rel="last"'
+            return http.response(req, head, headers={'Link': link})
+        headers = {} if terminal == 'absent' else {'Link': '<' + target + '>; rel="last"'}
+        return http.response(req, tail, headers=headers)
+
+    http.rules[suffix] = pages
+    return http
+
+
 class GithubEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.http = HttpFixture()
@@ -287,6 +327,57 @@ class GithubEvidenceTests(unittest.TestCase):
             with self.subTest(kind=type(value).__name__):
                 self.http.rules['/issues'] = lambda req, count: self.http.response(req, value)
                 self.failed(self.driver.issues(BASE_LABEL, 'all'))
+
+    def test_r1_valid_next_reaches_evidence_with_current_or_absent_last(self):
+        for suffix in ('/issues', '/issues/1/comments', '/issues/1/events', '/labels', '/issues/1/labels'):
+            for size in (1, 100):
+                for terminal in ('current', 'absent'):
+                    with self.subTest(suffix=suffix, size=size, terminal=terminal):
+                        self.http = pagination_fixture(suffix, size, terminal=terminal)
+                        self.driver = driver(self.http)
+                        reading = self.driver.issues(BASE_LABEL, 'all') if suffix in ('/issues', '/labels') else self.driver.readback(1)
+                        value = self.concluded(reading)
+                        if suffix in ('/issues', '/labels'):
+                            self.assertEqual(tuple(x.number for x in value), (1,))
+                        elif suffix.endswith('/comments'):
+                            self.assertEqual(len(value.history.value), 1)
+                        elif suffix.endswith('/events'):
+                            self.assertEqual(len(value.timeline.value), 1)
+                        else:
+                            self.assertEqual(len(value.issue.labels), size + 1)
+                        self.assertTrue(any(parse_qs(urlsplit(x.url).query).get('page') == ['2'] for x in self.http.calls))
+                        self.assertTrue(all(x.method == 'GET' for x in self.http.calls))
+
+    def test_r1_last_ahead_without_next_never_concludes_partial_evidence(self):
+        for suffix in ('/issues', '/issues/1/comments', '/issues/1/events', '/labels', '/issues/1/labels'):
+            for size in (1, 100):
+                with self.subTest(suffix=suffix, size=size):
+                    self.http = pagination_fixture(suffix, size, first='last')
+                    self.driver = driver(self.http)
+                    reading = self.driver.issues(BASE_LABEL, 'all') if suffix in ('/issues', '/labels') else self.driver.readback(1)
+                    self.failed(reading, ReadClass.INDETERMINATE)
+                    self.assertEqual(self.driver.failure.reason, 'terminal-link-contradiction')
+                    self.assertTrue(any(rel == 'last' for r in self.driver.receipts for _, rel in r.links))
+                    self.assertFalse(any(parse_qs(urlsplit(x.url).query).get('page') == ['2'] for x in self.http.calls))
+
+    def test_r1_last_before_current_page_is_also_a_contradictory_terminal(self):
+        for suffix in ('/issues', '/issues/1/comments', '/issues/1/events', '/labels', '/issues/1/labels'):
+            with self.subTest(suffix=suffix):
+                self.http = pagination_fixture(suffix, 100, terminal='prior')
+                self.driver = driver(self.http)
+                reading = self.driver.issues(BASE_LABEL, 'all') if suffix in ('/issues', '/labels') else self.driver.readback(1)
+                self.failed(reading, ReadClass.INDETERMINATE)
+                self.assertEqual(self.driver.failure.reason, 'terminal-link-contradiction')
+
+    def test_r1_malformed_or_foreign_last_never_reaches_its_target(self):
+        for suffix in ('/issues', '/issues/1/comments', '/issues/1/events', '/labels', '/issues/1/labels'):
+            for first in ('malformed', 'foreign'):
+                with self.subTest(suffix=suffix, first=first):
+                    self.http = pagination_fixture(suffix, 100, first=first)
+                    self.driver = driver(self.http)
+                    reading = self.driver.issues(BASE_LABEL, 'all') if suffix in ('/issues', '/labels') else self.driver.readback(1)
+                    self.failed(reading)
+                    self.assertEqual(self.http.counts[suffix], 1)
 
     def test_f07_repeated_ids_and_inventory_reread_changes(self):
         self.http.data['/issues'] = [{'id': 10, 'pull_request': {}}, {'id': 10, 'pull_request': {}}]
@@ -514,6 +605,113 @@ class GithubEvidenceTests(unittest.TestCase):
         self.http.date = 'Tue, 03 Nov 2026 12:00:00 GMT'
         self.failed(self.driver.readback(1))
 
+    def test_r2_each_response_date_in_both_passes_must_fit_final_service_date(self):
+        for suffix, count in (('', 1), ('/issues/1', 1), ('/issues/1/comments', 1),
+                              ('/issues/1/events', 1), ('/issues/1/labels', 1),
+                              ('/issues/1/comments', 2), ('/issues/1/events', 2), ('/issues/1/labels', 2)):
+            with self.subTest(suffix=suffix, count=count):
+                self.http = HttpFixture()
+                self.driver = driver(self.http)
+                def future(req, seen):
+                    if seen == count:
+                        raw = ({'id': REPO_ID, 'full_name': REPOSITORY} if suffix == '' else
+                               self.http.issue[1] if suffix == '/issues/1' else self.http.data[suffix])
+                        return self.http.response(req, raw, headers={'Date': 'Tue, 03 Nov 2026 13:01:00 GMT'})
+                self.http.rules[suffix] = future
+                self.failed(self.driver.readback(1), ReadClass.INDETERMINATE)
+                self.assertEqual(self.driver.failure.reason, 'snapshot-date-before-evidence')
+                self.assertTrue(any(r.date == T + timedelta(hours=1, minutes=1) for r in self.driver.receipts))
+                self.assertEqual(self.driver.receipts[-1].date, T + timedelta(hours=1))
+
+    def test_r2_updated_at_after_final_date_is_not_compatible_even_by_a_fraction(self):
+        for delta in (timedelta(microseconds=1), timedelta(minutes=1)):
+            with self.subTest(delta=delta):
+                self.http = HttpFixture()
+                self.http.issue[1]['updated_at'] = iso(T + timedelta(hours=1) + delta)
+                self.driver = driver(self.http)
+                self.failed(self.driver.readback(1), ReadClass.INDETERMINATE)
+                self.assertEqual(self.driver.failure.reason, 'snapshot-date-before-evidence')
+
+    def test_r2_dates_on_each_page_of_either_pass_are_evidence(self):
+        for suffix in ('/issues/1/comments', '/issues/1/events', '/issues/1/labels'):
+            for count in (1, 2, 3, 4):
+                with self.subTest(suffix=suffix, request=count):
+                    self.http = pagination_fixture(suffix, 100)
+                    self.driver = driver(self.http)
+                    original = self.http.rules[suffix]
+                    def future(req, seen):
+                        response = original(req, seen)
+                        if seen == count:
+                            response = replace(response, headers={**response.headers, 'Date': 'Tue, 03 Nov 2026 13:01:00 GMT'})
+                        return response
+                    self.http.rules[suffix] = future
+                    self.failed(self.driver.readback(1), ReadClass.INDETERMINATE)
+                    self.assertEqual(self.driver.failure.reason, 'snapshot-date-before-evidence')
+                    self.assertEqual(self.http.counts[suffix], 4)
+
+    def test_r2_discarded_timestamps_from_either_pass_still_bound_the_snapshot(self):
+        for suffix, fields in (('/issues/1/comments', ('created_at', 'updated_at')),
+                               ('/issues/1/events', ('created_at',))):
+            for field in fields:
+                for count in (1, 2):
+                    with self.subTest(suffix=suffix, field=field, count=count):
+                        self.http = HttpFixture()
+                        self.driver = driver(self.http)
+                        common = ({'id': 900, 'body': 'ordinary comment', 'created_at': iso(T), 'updated_at': iso(T),
+                                   'issue_url': API + '/repos/' + REPOSITORY + '/issues/1'}
+                                  if suffix.endswith('/comments') else
+                                  {'id': 900, 'event': 'renamed', 'created_at': iso(T)})
+                        self.http.data[suffix].append(common)
+                        def future(req, seen):
+                            rows = deepcopy(self.http.data[suffix])
+                            if seen == count:
+                                rows[-1][field] = iso(T + timedelta(hours=1, minutes=1))
+                            return self.http.response(req, rows)
+                        self.http.rules[suffix] = future
+                        self.failed(self.driver.readback(1), ReadClass.INDETERMINATE)
+                        self.assertEqual(self.driver.failure.reason, 'snapshot-date-before-evidence')
+
+    def test_r2_created_at_of_each_projected_kind_must_fit_final_date(self):
+        for kind in ('issue', 'comment', 'event'):
+            with self.subTest(kind=kind):
+                self.http = HttpFixture(fake(acked=True))
+                self.driver = driver(self.http)
+                raw = (self.http.issue[1] if kind == 'issue' else
+                       self.http.data['/issues/1/' + ('comments' if kind == 'comment' else 'events')][0])
+                raw['created_at'] = iso(T + timedelta(hours=1, minutes=1))
+                if kind == 'comment':
+                    raw['updated_at'] = raw['created_at']
+                self.failed(self.driver.readback(1))
+
+    def test_r2_compatible_bounds_use_actual_final_date_and_keep_local_fraction_separate(self):
+        for minutes, updated in ((0, T + timedelta(minutes=30)), (0, T + timedelta(hours=1)),
+                                 (1, T + timedelta(hours=1, minutes=1))):
+            with self.subTest(minutes=minutes, updated=updated):
+                self.http = HttpFixture()
+                self.http.issue[1]['updated_at'] = iso(updated)
+                self.http.data['/issues/1/comments'].append({
+                    'id': 900, 'body': 'ordinary comment', 'created_at': iso(updated), 'updated_at': iso(updated),
+                    'issue_url': API + '/repos/' + REPOSITORY + '/issues/1'})
+                def final(req, count):
+                    if count == 2:
+                        return self.http.response(req, self.http.issue[1], headers={
+                            'Date': 'Tue, 03 Nov 2026 13:0' + str(minutes) + ':00 GMT'})
+                self.http.rules['/issues/1'] = final
+                self.driver = GithubHealthDelivery(REPOSITORY, REPO_ID, self.http,
+                    lambda: T + timedelta(hours=1, microseconds=999999), issuers=(ISSUER,))
+                snapshot = self.concluded(self.driver.readback(1))
+                self.assertEqual(snapshot.read_at, T + timedelta(hours=1, minutes=minutes))
+                self.assertEqual(snapshot.read_at, self.driver.receipts[-1].date)
+                self.assertEqual(snapshot.read_at.microsecond, 0)
+
+    def test_r2_rejected_temporal_evidence_does_not_advance_observed_snapshot(self):
+        first = self.concluded(self.driver.readback(1))
+        self.http.issue[1]['updated_at'] = iso(T + timedelta(hours=1, minutes=1))
+        self.failed(self.driver.readback(1))
+        self.assertEqual(self.driver._observed_at[1], first.read_at)
+        self.http.issue[1]['updated_at'] = iso(T + timedelta(minutes=30))
+        self.assertEqual(self.concluded(self.driver.readback(1)).read_at, first.read_at)
+
     def test_f24_reports_and_deadlines_only_delegate_or_fail_closed(self):
         self.assertIsInstance(self.driver.reports('a' * 64), type(listed()))
         self.failed(self.driver.deadline(occurrence()), ReadClass.UNAVAILABLE)
@@ -534,6 +732,56 @@ class GithubEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(WritesDisabled, 'github-writes-disabled'):
                     getattr(self.driver, name)(*args)
         self.assertEqual(self.http.calls, [])
+
+    def test_r3_synthetic_login_is_rejected_before_transport_and_receipts(self):
+        login = 'AK' + 'IA' + 'A' * 16
+        self.assertTrue(credential_shape(login))
+        reading = self.driver.identity(login)
+        self.assertFalse(bool(self.http.calls), 'unexpected transport call')
+        self.assertFalse(any(login in r.requested_url or login in r.effective_url for r in self.driver.receipts))
+        self.assertFalse(bool(self.driver.records))
+        self.assertFalse(bool(self.driver.projections))
+        self.failed(reading, ReadClass.INDETERMINATE)
+        self.assertEqual(self.driver.failure.reason, 'invalid-login')
+
+    def test_r3_each_http_argument_is_gated_before_any_request_or_receipt(self):
+        synthetic = 'AS' + 'IA' + 'A' * 16
+        for name, method, args in (
+                ('login-shape', 'identity', (synthetic,)), ('login-path', 'identity', ('../unexpected',)),
+                ('login-type', 'identity', (None,)), ('number-shape', 'readback', (synthetic,)),
+                ('number-bool', 'readback', (True,)), ('number-zero', 'readback', (0,)),
+                ('number-negative', 'readback', (-1,)), ('number-fraction', 'readback', (1.5,)),
+                ('label-shape', 'issues', (synthetic, 'all')), ('label-other', 'issues', ('other', 'all')),
+                ('state-shape', 'issues', (BASE_LABEL, synthetic)), ('state-other', 'issues', (BASE_LABEL, 'open'))):
+            with self.subTest(argument=name):
+                self.http = HttpFixture()
+                self.driver = driver(self.http)
+                reading = getattr(self.driver, method)(*args)
+                self.assertFalse(bool(self.http.calls), 'unexpected transport call')
+                self.assertFalse(bool(self.driver.receipts))
+                self.assertFalse(bool(self.driver.records))
+                self.assertFalse(bool(self.driver.projections))
+                self.failed(reading)
+
+    def test_r3_valid_identity_keeps_its_legitimate_url_receipt(self):
+        actor = self.concluded(self.driver.identity(OWNER.login))
+        self.assertEqual(actor.id, OWNER.id)
+        self.assertEqual(len(self.http.calls), 1)
+        self.assertEqual(len(self.driver.receipts), 1)
+        self.assertEqual(self.driver.receipts[0].requested_url, API + '/users/' + OWNER.login)
+
+    def test_r3_reports_and_deadline_keep_source_contracts_without_http_or_receipts(self):
+        calls, reports, deadline = [], Read.of(()), Read.of(T)
+        reader = GithubHealthDelivery(REPOSITORY, REPO_ID, self.http, lambda: T,
+            reports=lambda key: (calls.append(('reports', key)), reports)[1],
+            deadline=lambda item: (calls.append(('deadline', item)), deadline)[1])
+        key, item = 'a' * 64, occurrence()
+        self.assertIs(reader.reports(key), reports)
+        self.assertIs(reader.deadline(item), deadline)
+        self.assertEqual(tuple(x[0] for x in calls), ('reports', 'deadline'))
+        self.assertTrue(calls[0][1] is key and calls[1][1] is item)
+        self.assertFalse(bool(self.http.calls))
+        self.assertFalse(bool(reader.receipts))
 
     def test_f25_route_and_permission_gates_run_before_transport(self):
         for url in (API + '/repos/' + REPOSITORY + '/issues/1/comments/55',
