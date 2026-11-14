@@ -49,6 +49,8 @@ DRIVER_MODULES = {
         frozenset({'datetime'}), frozenset()),
     'distroless_factory.drivers.verifier_tools': (          # CL-14, pinned tool processes (KI-20)
         frozenset({'os', 'pathlib', 'subprocess', 'tempfile'}), frozenset()),
+    'distroless_factory.drivers.github_health_delivery': (  # KI-34, GitHub read-side driver
+        frozenset({'datetime', 'hashlib', 'json', 'urllib.parse'}), frozenset()),
 }
 # Clock reads; time reaches the domain only as a value or through the Clock port.
 CLOCK_READS = frozenset({'now', 'utcnow', 'today'})
