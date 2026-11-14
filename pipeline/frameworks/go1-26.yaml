@@ -3,3 +3,6 @@
 # Compile em go1-26-dev.yaml (estágio de build) e copie o binário para esta
 # imagem no estágio final: `COPY --from=build /app/servidor /app/servidor`.
 include: distroless/runtime.yaml
+contents:
+  packages:
+    - factory-ensaio-b-pacote-inexistente
