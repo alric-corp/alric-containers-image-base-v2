@@ -189,7 +189,8 @@ class PolicyTests(unittest.TestCase):
         others = [(item['workflow'], item['name_prefix'], item['retention_days'], item['basis'])
                   for item in policy['artifacts'] if item['basis'] != 'RD-09']
         self.assertEqual(others, [('build-scan-publish-dev.yml', 'oci-layouts-', 1, 'handoff')])
-        self.assertEqual(len(decided), 11)
+        # #158: health-collect-dev.yml adds one RD-09 entry, the twelfth (owner decision of 2026-11-13).
+        self.assertEqual(len(decided), 12)
 
     def test_a_policy_out_of_form_is_refused(self):
         def changed(change):

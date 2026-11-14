@@ -14,15 +14,18 @@ from the repository root, with a <python> that has pip (a venv). The tests never
 missing input is an error. Every build runs ``pip wheel --no-index --find-links`` with build
 isolation, so setuptools comes only from that directory.
 
-The tests are numbered as the verifications of the KI-16 request. The read-backs are the first
-reading of CL-17 §3.2.8 (the installed metadata); ``--version`` and ``executor.revision`` are
-slice 2.
+The tests are numbered as the verifications of the KI-16 request. Tests 1 to 7 are the first
+reading of CL-17 §3.2.8 (the installed metadata). Tests 8 to 12 (slice 2) run the installed CLI,
+outside any git tree, in a minimal environment: the second reading (``--version``), the third
+(``executor.revision`` of an operation report), the six comparisons of §3.2.8 as a pure
+function, and the absence of git at runtime.
 """
 import hashlib
 import itertools
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -413,6 +416,244 @@ class BuildIdentityTests(unittest.TestCase):
                             "PUBLIC_VERSION = '0.1.0.dev0'", "PUBLIC_VERSION = '0.1.0-dev0'")
         self.assertRefused(build(source, mode='pinned', revision=odd),
                            f"the version '0.1.0-dev0+g{odd}' is not in normal form")
+
+
+# --- slice 2 (KI-16, #27): the installed CLI, the readings 2 and 3, and the comparisons of §3.2.8 ---
+
+OPERATION = 'op-promote-r201-a1'
+SHA = re.compile(r'[0-9a-f]{40}')
+LINE = re.compile(r'distroless-factory (\S+) (?:\(git (\S+)\)|(revision unavailable))')
+MINIMAL = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+CLI_PROBE = PROBE.partition('import distroless_factory,')[0] + r'''
+import contextlib, io
+argv = json.loads(sys.argv[2])
+sink, code = io.StringIO(), None
+with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(io.StringIO()):
+    from distroless_factory import cli
+    try:
+        code = cli.main(argv)
+    except SystemExit as stop:
+        code = stop.code
+if sys.argv[1] == 'control':
+    import subprocess
+    subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True)
+    with open(os.path.join('.git', 'HEAD')) as head:
+        head.read()
+sys.__stdout__.write(json.dumps({'code': code, 'out': sink.getvalue(), 'seen': seen}))
+'''
+
+
+def same_version(read, expected):
+    """CL-17 §3.2.8: versions are compared as normalized text, never by version equality."""
+    return read == expected
+
+
+def parse_version_line(text):
+    """``--version`` output as (version, revision or None), or None when it is not the §4.2 form."""
+    found = LINE.fullmatch(text)
+    return None if found is None else (found[1], found[2])
+
+
+def readback_failure(public, labelled, sha, v1, s1, line, s3):
+    """The first comparison of CL-17 §3.2.8 that fails, or None when all hold.
+
+    Request: ``public`` (P), ``labelled`` (L) and ``sha`` (S, None when the build has no revision).
+    Readings: ``v1``/``s1`` (installed metadata and build info), ``line`` (the ``--version`` text,
+    no newline) and ``s3`` (``executor.revision`` as read from the JSON report).
+    """
+    expected = f'{public}+g{sha}' if labelled else public
+    v2, s2 = parse_version_line(line) or (None, None)
+    if not (isinstance(v1, str) and same_version(v1, expected) and ('+' in v1) == labelled):
+        return 'V-a'
+    if v2 is None or not same_version(v2, v1):
+        return 'V-b'
+    if sha is None:
+        shown = ' '.join(str(part) for part in (v1, s1, line, s3))
+        clean = s1 is None and s2 is None and s3 is None and SHA.search(shown) is None
+        return None if clean else 'A-a'
+    if not (isinstance(s1, str) and s1 == sha and isinstance(s2, str) and s2 == s1):
+        return 'R-a'
+    if not (isinstance(s3, str) and s3 == s2):
+        return 'R-b'
+    if labelled and v1.partition('+')[2] != f'g{sha}':
+        return 'R-c'
+    return None
+
+
+def installed(command, argv, cwd, **env):
+    """The installed CLI, as a runner would call it: no inherited environment, outside any tree."""
+    command = command if isinstance(command, list) else [command]
+    return subprocess.run([str(part) for part in (*command, *argv)], cwd=cwd,
+                          env={**MINIMAL, 'HOME': str(cwd), **env}, capture_output=True, text=True)
+
+
+def installed_case(wheel, name):
+    """(python, cli, outside directory, the --version text without the newline, the JSON report)."""
+    python = install(wheel, name)
+    outside = new_dir(f'outside-{name}')
+    cli = python.parent / 'distroless-factory'
+    shown = installed(cli, ['--version'], outside)
+    assert (shown.returncode, shown.stderr) == (0, ''), shown
+    assert shown.stdout.endswith('\n') and shown.stdout.count('\n') == 1, repr(shown.stdout)
+    done = installed(cli, ['plan', '--config', str(outside / 'absent.yaml'), '--env', 'DEV', '--op-id', OPERATION],
+                     outside)
+    assert done.returncode == 2, done
+    return python, cli, outside, shown.stdout[:-1], json.loads(done.stdout)
+
+
+class InstalledCliTests(unittest.TestCase):
+    maxDiff = None
+    SHA_S = 'a' * 40
+    SHA_T = 'b' * 40
+
+    def test_8_installed_version_of_a_pinned_build_is_one_stable_line(self):
+        python, cli, outside, line, _ = installed_case(pinned_wheel(), 'cli-pinned')
+        self.assertEqual(line, f'distroless-factory {PUBLIC}+g{COMMIT} (git {COMMIT})')
+        expected = line + '\n'
+        runs = {
+            'narrow columns': installed(cli, ['--version'], outside, COLUMNS='20'),
+            'module': installed([python, '-I', '-B', '-m', 'distroless_factory'], ['--version'], outside),
+            'wide columns': installed(cli, ['--version'], outside, COLUMNS='400'),
+        }
+        for name, done in runs.items():
+            with self.subTest(run=name):
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, expected, ''))
+        target = outside / 'redirected'
+        with target.open('w') as handle:
+            done = subprocess.run([str(cli), '--version'], cwd=outside, env={**MINIMAL, 'HOME': str(outside)},
+                                  stdout=handle, stderr=subprocess.PIPE, text=True)
+        self.assertEqual((done.returncode, target.read_text(), done.stderr), (0, expected, ''))
+
+    def test_9_installed_version_of_a_development_build_names_no_revision(self):
+        code, output, files, out = build(checkout('co-cli-development'))
+        self.assertEqual((code, len(files)), (0, 1), output)
+        python, cli, outside, line, _ = installed_case(out / files[0], 'cli-development')
+        self.assertEqual(line, f'distroless-factory {PUBLIC} revision unavailable')
+        self.assertNotIn('+', line)
+        self.assertIsNone(SHA.search(line))
+        narrow = installed(cli, ['--version'], outside, COLUMNS='20')
+        module = installed([python, '-I', '-B', '-m', 'distroless_factory'], ['--version'], outside)
+        self.assertEqual([narrow.stdout, module.stdout], [line + '\n'] * 2)
+
+    def test_10_executor_of_a_real_report_matches_the_version_and_the_revision(self):
+        # Reading 3, from a plan that stops at the missing configuration: exit 2, no network, no AWS.
+        _, _, _, line, report = installed_case(pinned_wheel(), 'report-pinned')
+        self.assertEqual(report['outcome'], 'INVALID_INVOCATION')
+        self.assertEqual(report['error']['kind'], 'CONFIGURATION')
+        executor = report['provenance']['executor']
+        self.assertEqual(sorted(executor), ['package', 'revision', 'version'])
+        self.assertEqual(executor, {'package': 'distroless-factory', 'revision': COMMIT,
+                                    'version': f'{PUBLIC}+g{COMMIT}'})
+        self.assertEqual(f"distroless-factory {executor['version']} (git {executor['revision']})", line)
+        code, output, files, out = build(checkout('co-report-development'))
+        self.assertEqual((code, len(files)), (0, 1), output)
+        python, _, _, line, report = installed_case(out / files[0], 'report-development')
+        executor = report['provenance']['executor']
+        self.assertEqual(executor, {'package': 'distroless-factory', 'revision': None, 'version': PUBLIC})
+        self.assertIsNone(executor['revision'])           # the JSON null, not the string "null"
+        self.assertIn('"revision": null', json.dumps(report['provenance']['executor']))
+        self.assertEqual(line, f'distroless-factory {PUBLIC} revision unavailable')
+        # The three readings of both real cases against the request, by the comparisons of §3.2.8.
+        for name, wheel, labelled, sha in (('pinned', pinned_wheel(), True, COMMIT),
+                                          ('development', out / files[0], False, None)):
+            with self.subTest(case=name):
+                python, _, outside, line, report = installed_case(wheel, f'readback-{name}')
+                identity = read_identity(python, outside, COMMIT)
+                self.assertIsNone(readback_failure(PUBLIC, labelled, sha, identity['metadata_version'],
+                                                   identity['revision'], line,
+                                                   report['provenance']['executor']['revision']))
+
+    def test_11_the_six_comparisons_fail_by_any_difference(self):
+        S, T = self.SHA_S, self.SHA_T
+        one = (PUBLIC, True, S, f'{PUBLIC}+g{S}', S, f'distroless-factory {PUBLIC}+g{S} (git {S})', S)
+        two = (PUBLIC, False, None, PUBLIC, None, f'distroless-factory {PUBLIC} revision unavailable', None)
+
+        def altered(base, **changes):
+            names = ('public', 'labelled', 'sha', 'v1', 's1', 'line', 's3')
+            return [changes.get(name, value) for name, value in zip(names, base)]
+
+        # The six cases of the table (readings of cases 1 and 2 are the real ones in test 10).
+        self.assertIsNone(readback_failure(*one))                                                         # 1
+        self.assertIsNone(readback_failure(*two))                                                         # 2
+        self.assertIsNone(readback_failure(*altered(one, public='0.1.0', v1=f'0.1.0+g{S}',               # 3
+                                                    line=f'distroless-factory 0.1.0+g{S} (git {S})')))
+        self.assertIsNone(readback_failure('0.1.0', False, S, '0.1.0', S,                                 # 4
+                                           f'distroless-factory 0.1.0 (git {S})', S))
+        self.assertEqual(readback_failure(*altered(one, line=f'distroless-factory 9.9.9 (git {S})')), 'V-b')  # 5
+        self.assertEqual(readback_failure(*altered(one, line=f'distroless-factory {PUBLIC}+g{S} (git {T})',
+                                                   s3=T)), 'R-a')                                         # 6
+        # Edges of the contract: each one fails on its own comparison and no other.
+        v = f'distroless-factory {PUBLIC}+g{S} (git {S})'
+        cases = {
+            'V-a': [altered(one, v1=f'{PUBLIC}+g{T}'),                 # another label
+                    altered(one, v1=PUBLIC),                           # no label where there is one
+                    altered(one, v1=f'{PUBLIC}+{S}'),                  # label without g
+                    altered(one, v1=f'{PUBLIC}+g{S}.1'),               # more after the label
+                    altered(one, v1='0.1.dev0+g' + S),                 # equal as a version, other text
+                    altered(one, v1=f'{PUBLIC}+g{S.upper()}'),
+                    altered(one, v1=None),
+                    altered(two, v1=f'{PUBLIC}+g{S}'),                 # label where there is none
+                    altered(two, v1='0.1.dev0')],
+            'V-b': [altered(one, line=f'distroless-factory 0.1.dev0+g{S} (git {S})'),
+                    altered(one, line=v + '\n'), altered(one, line='distroless-factory'),
+                    altered(one, line=f'distroless-factory {PUBLIC} (git {S})'),
+                    altered(two, line=f'distroless-factory 0.1.dev0 revision unavailable')],
+            'R-a': [altered(one, s1=T), altered(one, s1=S[:7]), altered(one, s1=None),
+                    altered(one, line=f'distroless-factory {PUBLIC}+g{S} revision unavailable'),
+                    altered(one, line=f'distroless-factory {PUBLIC}+g{S} (git {S[:7]})')],
+            'R-b': [altered(one, s3=T), altered(one, s3=None), altered(one, s3='null'), altered(one, s3=S[:7])],
+            'R-c': [],     # shortcut: R-c is implied by V-a (text equality with P+g<S>); only the order is tested
+            'A-a': [altered(two, s3='null'), altered(two, s3=S), altered(two, s1=S),
+                    altered(two, line=f'distroless-factory {PUBLIC} (git {S})')],
+        }
+        for code, rows in cases.items():
+            for row in rows:
+                with self.subTest(code=code, row=row):
+                    self.assertEqual(readback_failure(*row), code)
+        # R-c alone: the label is the whole text after "+", with S, S1, S2 and S3 all equal.
+        self.assertEqual(readback_failure(PUBLIC, True, S, f'{PUBLIC}+g{S}', S, v, S), None)
+        # A version where the text comparison and version equality disagree is refused by V-a.
+        self.assertEqual(readback_failure('0.1.0', True, S, f'0.1+g{S}', S, f'distroless-factory 0.1+g{S} (git {S})', S),
+                         'V-a')
+        # The order is the table's: V-a before V-b before R-a before R-b.
+        self.assertEqual(readback_failure(*altered(one, v1=f'{PUBLIC}+g{T}', s1=T, s3=T)), 'V-a')
+        self.assertEqual(readback_failure(*altered(one, line=f'distroless-factory 9.9.9 (git {T})', s3=T)), 'V-b')
+        self.assertEqual(readback_failure(*altered(one, s1=T, s3=T)), 'R-a')
+        self.assertEqual(readback_failure(*altered(one, s3=T)), 'R-b')
+
+    def test_12_the_installed_cli_runs_no_git_and_reads_no_git_directory(self):
+        # The SHA comes only from the module written at build time: the checkout of the build is gone.
+        source = checkout('co-cli-no-git')
+        wheel = wheel_of('cli-no-git', source=source, mode='pinned', revision=COMMIT)
+        shutil.rmtree(source)
+        python = install(wheel, 'cli-no-git')
+        cwd = checkout('co-cli-probe')       # a checkout with .git as the working directory
+        trap = new_dir('trap-12')
+        (trap / 'git').write_text(f'#!/bin/sh\necho "$@" >> {trap / "ran"}\nexit 1\n')
+        (trap / 'git').chmod(0o755)
+        env = clean_env(PATH=f'{trap}{os.pathsep}{os.environ["PATH"]}')
+        config = str(new_dir('config-12') / 'absent.yaml')
+        for name, argv in (('--version', ['--version']),
+                           ('report', ['plan', '--config', config, '--env', 'DEV', '--op-id', OPERATION])):
+            with self.subTest(argv=name):
+                code, output = run([python, '-I', '-B', '-c', CLI_PROBE, 'read', json.dumps(argv)], cwd=cwd, env=env)
+                self.assertEqual(code, 0, output)
+                probed = json.loads(output)
+                self.assertEqual(probed['seen'], [])
+                if name == '--version':
+                    self.assertEqual((probed['code'], probed['out']),
+                                     (0, f'distroless-factory {PUBLIC}+g{COMMIT} (git {COMMIT})\n'))
+                else:
+                    report = json.loads(probed['out'])
+                    self.assertEqual(probed['code'], 2)
+                    self.assertEqual(report['provenance']['executor']['revision'], COMMIT)
+                # The probe and the trap detect what they look for, around the same two paths.
+                code, output = run([python, '-I', '-B', '-c', CLI_PROBE, 'control', json.dumps(argv)], cwd=cwd, env=env)
+                self.assertEqual(code, 0, output)
+                seen = json.loads(output)['seen']
+                self.assertTrue(any(event.startswith(('subprocess.Popen', 'os.posix_spawn')) for event in seen), seen)
+                self.assertIn('open .git/HEAD', seen)
+        self.assertTrue((trap / 'ran').exists())
 
 
 STATIC = r'''
