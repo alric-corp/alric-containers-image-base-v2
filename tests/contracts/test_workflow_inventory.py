@@ -62,7 +62,7 @@ NAMES = re.compile(r'`[a-z0-9][a-z0-9-]*`(?:(?:, | e )`[a-z0-9][a-z0-9-]*`)*')
 STATED = ('factory-v2-destination-DEV',
           ('promote-dev', 'release-register-dev', 'sign-dev', 'build-scan-publish-dev', 'approve-dev'),
           ('ki08-s3-conformance', 'ki10-ecr-conformance', 'ki11-ecr-model-conformance'),
-          ('inspect-dev', 'health-collect-dev'))
+          ('inspect-dev', 'health-collect-dev', 'independent-read-dev'))
 
 
 def contract_inventory(text):
@@ -206,7 +206,7 @@ class WorkflowInventoryTests(unittest.TestCase):
         self.assertEqual(sorted(writers), sorted(inside + outside + readers))
         self.assertEqual({job for jobs in writers.values() for job in jobs},
                          {'promote-dev', 'register-release', 'sign', 'publish', 'approve-dev', 'conformance',
-                          'inspect-dev', 'health-collect-dev'})
+                          'inspect-dev', 'health-collect-dev', 'independent-read-dev'})
 
     def test_a_listed_writer_that_disappears_fails(self):
         (self.copy / 'sign-dev.yml').unlink()

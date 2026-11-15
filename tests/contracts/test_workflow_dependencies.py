@@ -369,7 +369,7 @@ class TokenContractTests(unittest.TestCase):
         # inspect-dev.yml (#124): one token per read (directed, discovery, independent reads).
         # health-collect-dev.yml (#158): one fresh token per reading (plan, inspect, catalog).
         expected = {'promote-dev.yml': 5, 'approve-dev.yml': 1, 'release-register-dev.yml': 2, 'inspect-dev.yml': 3,
-                    'health-collect-dev.yml': 3,
+                    'health-collect-dev.yml': 3, 'independent-read-dev.yml': 1,
                     'ki08-s3-conformance.yml': 1, 'ki10-ecr-conformance.yml': 1, 'ki11-ecr-model-conformance.yml': 1}
         for name, text in _all_workflows():
             try:
@@ -480,7 +480,8 @@ class PythonVersionTests(unittest.TestCase):
     """
 
     VERSION = '3.15'
-    OPERATIONAL = ('approve-dev.yml', 'build-scan-publish-dev.yml', 'health-collect-dev.yml', 'inspect-dev.yml',
+    OPERATIONAL = ('approve-dev.yml', 'build-scan-publish-dev.yml', 'health-collect-dev.yml',
+                   'independent-read-dev.yml', 'inspect-dev.yml',
                    'ki08-s3-conformance.yml',
                    'ki10-ecr-conformance.yml', 'ki11-ecr-model-conformance.yml', 'promote-dev.yml',
                    'release-register-dev.yml', 'sign-dev.yml')

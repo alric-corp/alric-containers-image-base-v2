@@ -1,0 +1,276 @@
+# F-4/#125: independent DEV data reads. Manual only; no operational writes.
+# The existing pipeline role/policy CAN WRITE; this is NOT IAM read-only.
+# The collector installs health_collect_guard before AWS clients, default-deny before signing.
+# The workflow contract fixes the steps; the facade exposes reads only. The guard does not cover
+# prior clients, child processes, other SDKs, direct AWS HTTP or deliberate removal of hooks.
+# CL-09 requires the destination group to serialize managed jobs; this is NOT an AWS lock:
+# external writers can interleave and the report is sequential, never an atomic snapshot.
+# GitHub contents:read checks out code, actions:read reads exact run attempts, id-token:write
+# obtains the AWS web identity. Artifact upload is evidence output, not a Factory record write.
+name: Independent DEV reads (manual dispatch)
+
+run-name: independent DEV release ${{ inputs.release }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full collector commit SHA; must be the dispatched develop head
+        required: true
+        type: string
+        default: ''
+      window:
+        description: Authorized DEV window identifier
+        required: true
+        type: string
+        default: ''
+      config_sha256:
+        description: SHA-256 of the DEV operational configuration
+        required: true
+        type: string
+        default: ''
+      release:
+        description: Source build identity, r<run>-a<attempt>; must already have its canonical release record
+        required: true
+        type: string
+        default: ''
+      source_sha:
+        description: Full source build SHA; distinct from the collector and operation SHAs
+        required: true
+        type: string
+        default: ''
+      units:
+        description: Space-separated catalog unit names; exact complete release selection
+        required: true
+        type: string
+        default: ''
+      operation:
+        description: Optional existing op-promote-r<run>-a<attempt>; adds approval, receipts, events, states and stable
+        required: false
+        type: string
+        default: ''
+      operation_sha:
+        description: Full SHA of that operational run; required exactly when operation is supplied
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  independent-read-dev:
+    name: Independent DEV reads
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    # Coherence of managed jobs only, per CL-09; no AWS exclusion or atomicity guarantee.
+    concurrency:
+      group: factory-v2-destination-DEV
+      cancel-in-progress: false
+    env:
+      DISPATCH_SHA: ${{ inputs.sha }}
+      DISPATCH_WINDOW: ${{ inputs.window }}
+      DISPATCH_CONFIG_SHA256: ${{ inputs.config_sha256 }}
+      READ_RELEASE: ${{ inputs.release }}
+      READ_SOURCE_SHA: ${{ inputs.source_sha }}
+      READ_UNITS: ${{ inputs.units }}
+      READ_OPERATION: ${{ inputs.operation }}
+      READ_OPERATION_SHA: ${{ inputs.operation_sha }}
+      FACTORY_PUBLIC_VERSION: 0.1.0.dev0
+    steps:
+      - name: Check the dispatch inputs
+        timeout-minutes: 2
+        env:
+          GITHUB_WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "manual dispatch required"
+          [ "$GITHUB_REPOSITORY" = alric-corp/alric-containers-image-base-v2 ] || fail "unauthorized emitter"
+          [ "$GITHUB_REF" = refs/heads/develop ] || fail "develop required"
+          [ "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/independent-read-dev.yml@refs/heads/develop" ] || fail "unexpected emitting workflow"
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ && "$DISPATCH_SHA" = "$GITHUB_SHA" ]] || fail "collector sha must equal dispatched head"
+          [[ "$DISPATCH_WINDOW" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]] || fail "invalid window"
+          [[ "$DISPATCH_CONFIG_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "invalid config digest"
+          [[ "$READ_RELEASE" =~ ^r[1-9][0-9]*-a[1-9][0-9]*$ ]] || fail "invalid source execution/release"
+          [[ "$READ_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "invalid source sha"
+          [[ "$READ_UNITS" =~ ^[a-z0-9][a-z0-9[:space:]-]*$ ]] || fail "invalid unit selection"
+          if [ -n "$READ_OPERATION" ]; then
+            [[ "$READ_OPERATION" =~ ^op-promote-r[1-9][0-9]*-a[1-9][0-9]*$ && "$READ_OPERATION_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "operation and its sha required together"
+          else
+            [ -z "$READ_OPERATION_SHA" ] || fail "operation sha requires operation"
+          fi
+          echo "inputs accepted; catalog membership checked by the installed distribution before AWS"
+
+      - name: Check out the authorized commit
+        timeout-minutes: 10
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Confirm the checked-out commit
+        timeout-minutes: 2
+        run: |
+          [ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$DISPATCH_SHA" ] || { echo "::error::HEAD is not the authorized commit"; exit 1; }
+          if git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null; then echo "::error::the checkout is not detached"; exit 1; fi
+          [ -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain)" ] || { echo "::error::the checkout is not clean"; exit 1; }
+          echo "checkout at ${DISPATCH_SHA}, detached and clean"
+
+      - name: Set up Python
+        timeout-minutes: 10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Extract the shared steps of promote-dev.yml
+        timeout-minutes: 2
+        run: |
+          # The shared steps are read from the promote-dev.yml of this same checked-out commit, by
+          # their exact names, as GitHub reads a literal run block (indentation of the block removed,
+          # one final newline). Each extract is recorded by SHA-256; a missing or repeated step fails.
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/shared"
+          python3 -I - "$GITHUB_WORKSPACE/.github/workflows/promote-dev.yml" "$base/shared" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import hashlib, pathlib, sys
+          SHARED = {
+              'install-cli.sh': 'Install the pinned CLI (KI-16, slice 2)',
+              'read-back.sh': 'Read back the CLI identity (CL-17 §3.2.8)',
+              'install-sdk.sh': 'Install the pinned AWS SDK into the CLI venv',
+              'prepare.sh': 'Prepare the configuration and the profiles',
+          }
+          lines = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8').split('\n')
+          out = pathlib.Path(sys.argv[2])
+          for file, name in SHARED.items():
+              starts = [i for i, line in enumerate(lines) if line == f'      - name: {name}']
+              if len(starts) != 1:
+                  sys.exit(f'promote-dev.yml has {len(starts)} steps named {name!r}')
+              i = starts[0] + 1
+              while i < len(lines) and lines[i] != '        run: |':
+                  if lines[i].startswith('      - name: '):
+                      sys.exit(f'the step {name!r} has no literal run block')
+                  i += 1
+              body = []
+              for line in lines[i + 1:]:
+                  if line.strip() and not line.startswith(' ' * 10):
+                      break
+                  body.append(line[10:])
+              while body and not body[-1]:
+                  body.pop()
+              if not body:
+                  sys.exit(f'the step {name!r} has an empty run block')
+              text = '\n'.join(body) + '\n'
+              (out / file).write_text(text, encoding='utf-8')
+              print(f'shared step {name!r}: sha256 {hashlib.sha256(text.encode()).hexdigest()}')
+          PY
+
+      - name: Install the pinned CLI (shared with promote-dev)
+        timeout-minutes: 20
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/install-cli.sh"
+
+      - name: Read back the CLI identity (shared with promote-dev)
+        timeout-minutes: 5
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/read-back.sh"
+
+      - name: Install the pinned AWS SDK (shared with promote-dev)
+        timeout-minutes: 10
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/install-sdk.sh"
+
+      - name: Prepare the configuration, the profiles and the helpers (shared with promote-dev)
+        timeout-minutes: 5
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          bash --noprofile --norc -eo pipefail "$base/shared/prepare.sh"
+          install -m 0755 "$GITHUB_WORKSPACE/pipeline/scripts/independent_read_dev.py" "$base/bin/independent_read_dev.py"
+          install -m 0644 "$GITHUB_WORKSPACE/pipeline/scripts/health_collect_guard.py" "$base/bin/health_collect_guard.py"
+
+      - name: Collect independent DEV reads
+        timeout-minutes: 25
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          label=1-inspect
+          umask 077
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          cd "$base/run"
+          # env -i removes alternate AWS credentials/endpoints, proxies and ambient Python paths.
+          # Only GetCallerIdentity (+ web identity exchange), S3 GetObject/ListObjectVersions,
+          # ECR DescribeImages/BatchGetImage and GET of exact GitHub run attempts are executed.
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+            GITHUB_TOKEN="$GITHUB_TOKEN" \
+            "$base/venv/bin/python" -I "$base/bin/independent_read_dev.py" \
+            --config "$base/config/dev.toml" --config-sha256 "$DISPATCH_CONFIG_SHA256" --window "$DISPATCH_WINDOW" \
+            --collector-run "r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" --collector-sha "$DISPATCH_SHA" \
+            --release "$READ_RELEASE" --source-sha "$READ_SOURCE_SHA" --units "$READ_UNITS" \
+            --operation "$READ_OPERATION" --operation-sha "$READ_OPERATION_SHA" \
+            --out "$base/reports/independent-read.json" \
+            > "$base/reports/collector.stdout.txt" 2> "$base/reports/collector.stderr.txt"
+
+      - name: Sanitize the reports
+        # always(): a failed read keeps its evidence; only the sanitized copy is uploaded.
+        if: always()
+        timeout-minutes: 5
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/public"
+          [ -d "$base/reports" ] || { echo "no reports to sanitize"; exit 0; }
+          python3 -I - "$base/reports" "$base/public" <<'PY'
+          import os, pathlib, re, sys
+          source, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          account = os.environ.get('FACTORY_V2_DEV_ACCOUNT', '')
+          role_arn = os.environ.get('FACTORY_V2_DEV_OPERATOR_ROLE_ARN', '')
+          bucket = os.environ.get('FACTORY_V2_DEV_RECORDS_BUCKET', '')
+          if not (account and role_arn and bucket):
+              sys.exit('the identifiers to remove are not known; nothing is published')
+          role = role_arn.rpartition('/')[2]
+          rules = [(re.compile(r'arn:aws[a-z-]*:[^"\s]*'), '<ARN>'), (re.compile(r'\bARO[A-Z0-9]{12,}'), '<ROLE-ID>')]
+          literals = [(role_arn, '<ARN>'), (bucket, '<BUCKET>'), (role, '<ROLE>'), (account, '<ACCOUNT>')]
+          for path in sorted(source.iterdir()):
+              if not path.is_file() or path.is_symlink():
+                  continue
+              text = path.read_text(encoding='utf-8', errors='replace')
+              for literal, placeholder in literals:
+                  text = text.replace(literal, placeholder)
+              for pattern, placeholder in rules:
+                  text = pattern.sub(placeholder, text)
+              if any(literal in text for literal, _ in literals) or 'arn:aws' in text:
+                  sys.exit(f'{path.name}: an identifier remains after sanitizing; nothing is published')
+              (target / path.name).write_text(text, encoding='utf-8')
+          print(f'sanitized {len(list(target.iterdir()))} file(s)')
+          PY
+
+      - name: Upload the sanitized reports (retention RD-09)
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-dev-independent-read-reports-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/factory-v2/public/
+          if-no-files-found: error
+          include-hidden-files: false
+          # RD-09: 90 days, declared in .github/artifact-retention.json.
+          retention-days: 90
