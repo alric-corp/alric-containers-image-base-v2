@@ -22,7 +22,7 @@
 # (account, region, role ARN and name, prefix) are configuration: they may be shown in the job log. What
 # leaves the job, the masked report, has them replaced by fixed markers, and a report with residue is not
 # written.
-name: KI-11 ECR model conformance (manual dispatch)
+name: Factory - Conformidade do modelo ECR (manual)
 
 run-name: KI-11 ECR model conformance window ${{ inputs.window }}
 

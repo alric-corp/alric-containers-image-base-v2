@@ -23,7 +23,7 @@
 # recorte DEV §4.4; F-1, #117), and the approval is of the release, never of a unit. The CLI then
 # derives the units from the registered Release and checks the same pairs against it: names that
 # are whole units but not exactly the members of that Release are refused there, before any write.
-name: Approve DEV Release (manual dispatch)
+name: Factory - Aprovação de release DEV (manual)
 
 run-name: approve DEV Release ${{ inputs.release }}
 

@@ -44,7 +44,7 @@
 #
 # No identifier of an account, role or bucket is written here: they come from repository
 # variables (not masked by GitHub). No recurring schedule.
-name: Register DEV Release (manual dispatch)
+name: Factory - Registro de release DEV (manual)
 
 run-name: register DEV Release ${{ inputs.release }}
 
