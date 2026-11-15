@@ -53,7 +53,8 @@ RESOLVE = {
     ('approve-dev.yml', 'approve-dev'): 'Check the dispatched digests against the catalog of the installed CLI',
 }
 INPUTS = {
-    'build-scan-publish-dev.yml': {'sha', 'unit', 'window', 'publish'},
+    # F-2A (#177): ``units`` is the form of a batch of two or more units.
+    'build-scan-publish-dev.yml': {'sha', 'unit', 'units', 'window', 'publish'},
     'sign-dev.yml': {'sha', 'unit', 'digests', 'build_run'},
     # F-1 (#117): ``units`` and ``signatures`` are the form of a release of two or more units.
     'release-register-dev.yml': {'sha', 'unit', 'units', 'release', 'source_run', 'source_attempt', 'build_evidence',

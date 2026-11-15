@@ -1,4 +1,5 @@
-# Build, scan and publish by digest of one release unit of the catalog in DEV (Janela DEV V2 1).
+# Build, scan and publish by digest of one release unit of the catalog in DEV (Janela DEV V2 1),
+# or of a batch of two or more units in one run (R2 F-2A, #177).
 #
 # The minimal real cut the owner authorised for the window dev-v2-j1-20261107, now for any unit:
 # it BUILDS the members of the dispatched unit, SCANS each image with the pinned Trivy and
@@ -7,8 +8,23 @@
 #
 # No unit and no member is written here. The dispatch names the unit, and its members come from
 # the catalog of the installed CLI (pipeline/scripts/catalog_unit.py: units list and units
-# validate), one unit per run. A member with no pipeline/frameworks/<member>.yaml stops the job
-# before anything is built.
+# validate). A member with no pipeline/frameworks/<member>.yaml stops the job before anything is
+# built.
+#
+# One unit is dispatched with `unit`, and runs as it always did: a finding of the scan fails the
+# job. Two or more whole units are dispatched with `units` (build-scan-publish-dev-roteiro.md §7),
+# never both forms at once:
+#   - the members are the ones of every unit named, in catalog order, whatever the order given;
+#   - the batch is one run: one source commit, one run_started_at and one release id,
+#     r<run_id>-a<run_attempt>, for every image. Nothing is derived per member;
+#   - a finding of the scan is evidence and does not fail the job (Q-5 (b), only in a batch). A
+#     scan error does: a Trivy that did not run, a report that cannot be read, another
+#     architecture than the one asked, or evidence that is not complete. The two are told apart
+#     by exit codes and files (scan_counts.py --batch, scan_batch_summary.py), never by the log;
+#   - there is no build isolation inside the batch: a failure of any member fails the job, and
+#     nothing is published;
+#   - the publish job publishes every member by digest and keeps one evidence file per member.
+#     What the build job writes never says an image was published.
 #
 # What this workflow does NOT do, and where the flow stops (see
 # docs/engineering/build-scan-publish-dev-roteiro.md and the gap map):
@@ -27,7 +43,8 @@
 # Provenance of every copied V1 input: pipeline/PROCEDENCIA.md.
 name: Build, scan and publish DEV (manual dispatch)
 
-run-name: build-scan-publish DEV ${{ inputs.unit }} window ${{ inputs.window }}
+# Exactly one of unit and units is given, so the title shows the selection of the dispatch.
+run-name: build-scan-publish DEV ${{ inputs.unit }}${{ inputs.units }} window ${{ inputs.window }}
 
 on:
   workflow_dispatch:
@@ -37,8 +54,12 @@ on:
         required: true
         type: string
       unit:
-        description: Release unit to build, a unit id of the catalog; its members come from the installed CLI
-        required: true
+        description: Release unit to build, a unit id of the catalog; its members come from the installed CLI. Empty when units is given
+        required: false
+        type: string
+      units:
+        description: Only for a batch of two or more units, their unit ids separated by spaces; unit stays empty
+        required: false
         type: string
       window:
         description: Window identifier, equal to the authorized window (dev-v2-j1-...)
@@ -79,6 +100,7 @@ jobs:
     env:
       DISPATCH_SHA: ${{ inputs.sha }}
       DISPATCH_UNIT: ${{ inputs.unit }}
+      DISPATCH_UNITS: ${{ inputs.units }}
     steps:
       - name: Check the dispatch inputs
         timeout-minutes: 2
@@ -90,8 +112,17 @@ jobs:
           [[ "$WINDOW" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]] || fail "window does not match ^[a-z0-9][a-z0-9-]{2,62}$"
           [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "sha must be 40 lowercase hexadecimal digits"
           [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "sha is not the head of the dispatched branch"
-          # The shape only; the catalog of the installed CLI says whether it is a unit, after the install.
-          [[ "$DISPATCH_UNIT" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail "unit must be one unit id, ^[a-z0-9][a-z0-9-]{0,62}$"
+          # One unit is dispatched with unit; two or more with units. The two forms are never
+          # combined. The shape only; the catalog of the installed CLI says what is a unit, after
+          # the install.
+          if [ -z "${DISPATCH_UNITS:-}" ]; then
+            [[ "$DISPATCH_UNIT" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail "unit must be one unit id, ^[a-z0-9][a-z0-9-]{0,62}$"
+          else
+            [ -z "${DISPATCH_UNIT:-}" ] || fail "units is the form of two or more units: unit must be empty"
+            name='[a-z0-9][a-z0-9-]{0,62}'
+            [[ "$DISPATCH_UNITS" =~ ^${name}(\ +${name})+$ ]] \
+              || fail "units must be two or more unit ids separated by spaces"
+          fi
           echo "inputs accepted"
 
       - name: Check out the authorized commit
@@ -145,6 +176,7 @@ jobs:
           echo "installed the pinned wheel $(basename "$wheel")"
 
       - name: Resolve the unit from the catalog and check its build definitions
+        id: selection
         timeout-minutes: 5
         run: |
           # The members are the ones the catalog of the installed CLI gives the dispatched unit
@@ -152,13 +184,26 @@ jobs:
           # definition stops the job before anything is built. What this does not cover: the
           # catalog is the one of the CLI of the dispatched commit; the register wrapper checks
           # the evidence of this run against the members of its own installed CLI.
+          #
+          # With units, the members are the ones of every unit named, in catalog order whatever
+          # the order given. members-of-units answers only for two or more whole units, so the
+          # batch output below is true exactly when the resolved selection has two or more units;
+          # the scan steps read it, and nothing else decides between one unit and a batch.
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/unit"
-          python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" members \
-            "$base/venv/bin/distroless-factory" "$DISPATCH_UNIT" > "$base/unit/members" \
-            || fail "the dispatched unit is not one unit of the catalog of the installed CLI"
+          if [ -z "${DISPATCH_UNITS:-}" ]; then
+            python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" members \
+              "$base/venv/bin/distroless-factory" "$DISPATCH_UNIT" > "$base/unit/members" \
+              || fail "the dispatched unit is not one unit of the catalog of the installed CLI"
+            batch=false
+          else
+            python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" members-of-units \
+              "$base/venv/bin/distroless-factory" "$DISPATCH_UNITS" > "$base/unit/members" \
+              || fail "the dispatched units are not two or more units of the catalog of the installed CLI"
+            batch=true
+          fi
           members=()
           while IFS= read -r member; do
             members+=("$member")
@@ -168,7 +213,12 @@ jobs:
             [ -f "$GITHUB_WORKSPACE/pipeline/frameworks/${member}.yaml" ] \
               || fail "the member ${member} has no pipeline/frameworks/${member}.yaml"
           done
-          echo "unit ${DISPATCH_UNIT}: ${members[*]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$batch" = true ]; then
+            echo "units ${DISPATCH_UNITS}: ${members[*]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "unit ${DISPATCH_UNIT}: ${members[*]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "batch=${batch}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU for arm64
         timeout-minutes: 5
@@ -240,6 +290,8 @@ jobs:
         run: trivy --version | tee pipeline/reports-version.txt
 
       - name: Scan each image, preserve the JSON and the severity counts
+        # One unit: the scan and its gate of always. A batch takes the next step instead.
+        if: ${{ steps.selection.outputs.batch != 'true' }}
         timeout-minutes: 15
         working-directory: pipeline
         run: |
@@ -256,6 +308,111 @@ jobs:
           # The scan's own exit code is visibility, not the V2 SCAN gate (no ScanJudge, DEC-23).
           # A finding fails the job so a dispatcher sees it; it does not assert a policy verdict.
           [ "$overall" = 0 ] || { echo "::error::Trivy reported findings or failed; see the evidence artifact"; exit 1; }
+
+      - name: Scan each image of the batch, a finding is evidence and an error fails the job
+        if: ${{ steps.selection.outputs.batch == 'true' }}
+        timeout-minutes: 15
+        working-directory: pipeline
+        env:
+          WINDOW: ${{ inputs.window }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          # Two or more units (roteiro §7 item 4, Q-5 (b)): the scan of the build is evidence. A
+          # finding does not fail the job; the gate is the SCAN of the promotion, which this
+          # workflow neither runs nor changes. A scan error still fails the job, since without
+          # evidence there is nothing to register.
+          #
+          # Only exit codes and files are read here, never the text of a log:
+          #   scan_counts.py --batch      0 = both platforms scanned, the report read and the
+          #                               architecture matched, with or without a finding;
+          #                               anything else = an error in some platform;
+          #   scan_batch_summary.py       0 = the evidence of every member is complete;
+          #                               anything else = it is not.
+          # Every member is scanned even after an error of another, so the evidence of all of
+          # them exists; the job fails at the end if any exit code was not 0. What this does not
+          # cover: what Trivy saw is decided by those two scripts, not here.
+          #
+          # The summary of the job has the inputs as received and what the scan found. Nothing in
+          # it, and no file of this job, says an image was published: that is the publish job's.
+          set -eu
+          fail() { echo "::error::$1"; exit 1; }
+          members=()
+          while IFS= read -r member; do
+            members+=("$member")
+          done < "$RUNNER_TEMP/factory-v2/unit/members"
+          [ "${#members[@]}" -gt 0 ] || fail "the batch has no member"
+          # One run is one release: the id comes from the run, never from a member.
+          release="r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          errors=0
+          for framework in "${members[@]}"; do
+            code=0
+            # The scan database is used as installed, never updated here.
+            python3 -B scripts/scan_counts.py "${framework}.oci" "reports/${framework}" --batch || code=$?
+            if [ "$code" != 0 ]; then
+              errors=$((errors + 1))
+              echo "::error::the scan of ${framework} ended with exit ${code}: a scan error, not a finding"
+            fi
+          done
+          summary=0
+          python3 -B scripts/scan_batch_summary.py reports "$RUNNER_TEMP/factory-v2/unit/members" \
+            reports/batch-summary.json --release-id "$release" --sha "$DISPATCH_SHA" --window "$WINDOW" \
+            --publish "$PUBLISH" --units "$DISPATCH_UNITS" || summary=$?
+          {
+            echo "### Batch ${release}"
+            echo ""
+            echo "- release: ${release}"
+            echo "- sha: ${DISPATCH_SHA}"
+            echo "- units, as received: ${DISPATCH_UNITS}"
+            echo "- window: ${WINDOW}"
+            echo "- publish, as received: ${PUBLISH}"
+            echo "- members with a scan error: ${errors}"
+            echo "- exit of the batch summary: ${summary}"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          table=0
+          python3 -I -B - "$RUNNER_TEMP/factory-v2/unit/members" reports >> "$GITHUB_STEP_SUMMARY" <<'PY' || table=$?
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          SEVERITIES = ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN')
+          FINDINGS = ('vulnerabilities', 'secrets')
+
+
+          def shown(value, pattern):
+              """A value of the evidence as text, or ? when it is not what the column holds."""
+              text = str(value) if isinstance(value, (str, int)) and not isinstance(value, bool) else ''
+              return text if re.fullmatch(pattern, text) else '?'
+
+
+          def numbers(value, names):
+              return [shown(value.get(name) if isinstance(value, dict) else None, r'[0-9]{1,9}') for name in names]
+
+
+          print('| member | platform | index digest | classification | ' + ' | '.join(SEVERITIES + FINDINGS) + ' |')
+          print('|' + ' --- |' * (4 + len(SEVERITIES) + len(FINDINGS)))
+          for member in Path(sys.argv[1]).read_text(encoding='utf-8').split():
+              files = sorted((Path(sys.argv[2]) / member).glob('evidence-*.json'))
+              if not files:
+                  print(f'| {member} | no evidence file |' + ' ? |' * (2 + len(SEVERITIES) + len(FINDINGS)))
+              for path in files:
+                  try:
+                      evidence = json.loads(path.read_text(encoding='utf-8'))
+                  except (OSError, ValueError):
+                      evidence = None
+                  evidence = evidence if isinstance(evidence, dict) else {}
+                  cells = [member, shown(evidence.get('platform'), r'[a-z0-9]+/[a-z0-9]+'),
+                           shown(evidence.get('index_digest'), r'sha256:[0-9a-f]{64}'),
+                           shown(evidence.get('classification'), r'[A-Z]{1,16}'),
+                           *numbers(evidence.get('counts'), SEVERITIES),
+                           *numbers(evidence.get('finding_counts'), FINDINGS)]
+                  print('| ' + ' | '.join(cells) + ' |')
+          PY
+          [ "$errors" = 0 ] || fail "the scan of ${errors} member(s) of the batch ended in error; see the evidence artifact"
+          [ "$summary" = 0 ] || fail "the batch summary ended with exit ${summary}: the scan evidence is not complete"
+          [ "$table" = 0 ] || fail "the table of the job summary could not be written"
+          echo "batch ${release}: the scan evidence of ${#members[@]} members is complete; findings, if any, are evidence"
 
       - name: Record each index digest
         id: digests
