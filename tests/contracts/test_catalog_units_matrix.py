@@ -205,9 +205,10 @@ class CatalogUnitsMatrixTests(unittest.TestCase):
         first, second = list(cells())[:2]
         destination = Destination()
         code, report = destination.register(first[1], first[2] + second[2])
-        self.assertNotEqual(code, 0)
+        self.assertEqual(code, 2)
         self.assertIsNone(report['write']['outcome'])
-        self.assertIn('a release of two or more units must carry exactly', report['write']['detail'])
+        self.assertIn('its provenance carries signatures, one entry per unit, not signature',
+                      report['write']['detail'])
         self.assertEqual(list(destination.bucket.versions), [])
 
 

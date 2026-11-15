@@ -10,6 +10,9 @@ cases ``plan_promotion`` and ``execute_promotion``. What is a double: the bucket
 reference model, and the states, the receipts, the registry, the verifier and the clock are the
 use-case fakes of ``tests/unit``. Nothing here proves S3, ECR, cosign or a workflow run, and no
 build produces a release of several units yet (F-2): the records are written through the adapter.
+
+Every digest, run number and signature reference here is a synthetic fixture (``digest(n)`` is the
+number ``n`` in 64 hex digits): none names a real image, a real signature or a real run.
 """
 from dataclasses import fields, replace
 from datetime import datetime, timezone
