@@ -260,7 +260,7 @@ def _report(reports, label, steps):
         return 'CHANGED', None
     try:
         report = json.loads(data.decode('utf-8'))
-    except ValueError:  # also UnicodeDecodeError
+    except (ValueError, RecursionError):  # ValueError is also UnicodeDecodeError; a nesting too deep to decode
         report = None
     return ('READ', report) if isinstance(report, dict) else ('UNREADABLE', None)
 
@@ -351,7 +351,11 @@ def closing_problems(promote, units, close_state, close, steps):
     read, and the condition does not ask for it, the same limit the PROMOTED result has. The REFUSED
     units stay out of the comparison: nothing was written for them. Not covered: the coherence of
     the closing report with its exit code (the report check of the step), any read of the records
-    bucket or of the registry, and a writer between the execution and the closing read (§10.4)."""
+    bucket or of the registry, and a writer between the execution and the closing read (§10.4).
+
+    Every key the comparison reads is checked before it is read: a block that lacks one is outside
+    §9.5 and is a problem, so a closing report the check of the step lets through never stops the
+    builder before the attestation is written."""
     problems = []
     entry = {item['step']: item for item in steps}[CLOSE_STEP]
     if entry['report_check'] != 0:
@@ -367,7 +371,8 @@ def closing_problems(promote, units, close_state, close, steps):
     reconciliation = close.get('reconciliation')
     operations = reconciliation.get('operations') if isinstance(reconciliation, dict) else None
     formed = isinstance(operations, list) and all(
-        isinstance(operation, dict) and (operation.get('op_id') is None or isinstance(operation['op_id'], str))
+        isinstance(operation, dict) and 'op_id' in operation
+        and (operation['op_id'] is None or isinstance(operation['op_id'], str))
         and isinstance(operation.get('units'), list) and all(
             isinstance(unit, dict) and isinstance(unit.get('unit'), str) and isinstance(unit.get('classification'), str)
             for unit in operation['units'])

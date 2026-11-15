@@ -179,6 +179,27 @@ FAILED = Case(promote(unit('python3-14', 'PROMOTED'), unit('go1-26', 'FAILED', R
               closing(operation(OP, ('python3-14', 'COMPLETE'), ('go1-26', 'FAILED'))), close=(1, 0))
 
 
+REMOVED = object()
+
+
+def paths(node, prefix=()):
+    """Every path of a JSON value: the keys of each object and the positions of each list, at any depth."""
+    items = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
+    for key, value in items:
+        yield prefix + (key,)
+        yield from paths(value, prefix + (key,))
+
+
+def replace_at(body, path, value):
+    """Put ``value`` at ``path`` of ``body``, or remove what is there when ``value`` is REMOVED."""
+    for key in path[:-1]:
+        body = body[key]
+    if value is REMOVED:
+        del body[path[-1]]
+    else:
+        body[path[-1]] = value
+
+
 def edited(case, report, change):
     """A copy of ``case`` whose ``report`` ('promote_body' or 'close_body') went through ``change``."""
     body = copy.deepcopy(getattr(case, report))
@@ -607,6 +628,11 @@ class ClosingReadTests(Assertions):
                    'operations an object': lambda body: body['reconciliation'].update(operations={}),
                    'an operation that is a text': lambda body: body['reconciliation']['operations'].append(OP),
                    'an op_id that is a number': lambda body: body['reconciliation']['operations'][0].update(op_id=4100),
+                   # The checker of the step lets this one through: it reads the classes, not the op_id.
+                   'an operation with no op_id': lambda body: body['reconciliation']['operations'][0].pop('op_id'),
+                   'an operation with no op_id, after the one of this run':
+                       lambda body: body['reconciliation']['operations'].append(
+                           {'release': OTHER_REF, 'units': [{'unit': 'ruby3-4', 'classification': 'COMPLETE'}]}),
                    'no units': lambda body: body['reconciliation']['operations'][0].pop('units'),
                    'a unit with no name': lambda body: body['reconciliation']['operations'][0]['units'][0].pop('unit'),
                    'a unit with no class':
@@ -619,6 +645,32 @@ class ClosingReadTests(Assertions):
         for name, change in changes.items():
             with self.subTest(change=name):
                 self.assertBlocked(edited(FAILED, 'close_body', change), [BLOCK_FORM])
+
+    def test_a_closing_report_nested_too_deep_to_decode_is_unreadable(self):
+        deep = b'{"reconciliation":' * 200000 + b'null' + b'}' * 200000
+        for case in (REFUSED, FAILED):
+            self.assertBlocked(case.but(close_body=deep), [CLOSE_OBJECT])
+
+    def test_no_single_edit_of_a_report_stops_the_builder(self):
+        # Every key and every value of the two reports, one at a time: removed, or replaced by a value of
+        # another type. The builder always answers, and a mixed execution is PARTIAL or BLOCKED, never an
+        # exception with no attestation and never PROMOTED.
+        junk = (None, 0, 1, 1.5, True, '', 'x', [], {}, [None], {'x': 1})
+        for name, case in (('FAILED', FAILED), ('REFUSED', REFUSED)):
+            results = {'PARTIAL': 0, 'BLOCKED': 0}
+            for report in ('promote_body', 'close_body'):
+                for path in paths(getattr(case, report)):
+                    for value in (REMOVED,) + junk:
+                        with self.subTest(case=name, report=report, path=path, value=value):
+                            document, problems = edited(case, report, lambda body: replace_at(body, path, value)).build()
+                            results[document['result']] += 1
+                            self.assertEqual(document['schema_version'], 2 if document['result'] == 'PARTIAL' else 1)
+                            self.assertEqual('units' in document, document['result'] == 'PARTIAL')
+                            # BLOCKED with no problem is the run that the edit made not mixed, as before the F-3.
+                            self.assertTrue(problems == [] or document['result'] == 'BLOCKED')
+            # The sweep is not vacuous: edits that do not matter stay PARTIAL, and the others are BLOCKED.
+            self.assertGreater(results['PARTIAL'], 100)
+            self.assertGreater(results['BLOCKED'], 100)
 
     def test_a_promote_report_with_no_op_id(self):
         for value in (None, '', 4100, [OP]):
@@ -965,6 +1017,19 @@ class ChainTests(unittest.TestCase):
             document = self.assertRed(Chain(self, failed_read_back(), close_world=other_release), 1, 1, 'BLOCKED')
             self.assertEqual((document['schema_version'], document['problems'], 'units' in document),
                              (1, [OTHER_RELEASE], False))
+
+    def test_a_closing_report_with_no_op_id_in_its_operation_is_blocked_and_red(self):
+        # The control is the expected local failure, PARTIAL. With the op_id of the operation removed from
+        # the closing report, the checker of the workflow still holds it (0), and the builder writes BLOCKED.
+        chain = Chain(self, failed_read_back())
+        answer = chain.base / 'answers' / 'reconcile.json'
+        report = json.loads(answer.read_text(encoding='utf-8'))
+        self.assertEqual([item['op_id'] for item in report['reconciliation']['operations']], [str(RUN)])
+        del report['reconciliation']['operations'][0]['op_id']
+        answer.write_text(json.dumps(report), encoding='utf-8')
+        document = self.assertRed(chain, 1, 1, 'BLOCKED')
+        self.assertEqual((document['schema_version'], document['problems'], 'units' in document),
+                         (1, [BLOCK_FORM], False))
 
     def test_a_unit_not_resolved_is_blocked_and_red(self):
         # One unit promoted and one whose read-back did not conclude: the promote and the closing read end with 3.
