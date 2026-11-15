@@ -66,7 +66,7 @@ alto** que a evidência alcança.
 | `recover` | Planejado | `cli.py`; CL-05A §8 |
 | Exceção, allowlist e VEX de CVE | Planejado | não existe no código; capítulo 7 |
 | Atualização automática de dependências | Planejado | não há `dependabot.yml`, Renovate nem `schedule`; capítulo 6 |
-| Nome visível padronizado dos workflows (`Factory - ... (manual)`) | Planejado | os `name:` dos YAMLs do commit de base não seguem o padrão; capítulo 3.1 |
+| Nome visível padronizado dos workflows (`Factory - ... (manual)`) | Implementado e integrado para 8 dos 11 workflows; planejado para `build-scan-publish-dev`, `promote-dev` e `sign-dev` | `name:` dos YAMLs no `develop`; capítulo 3.1 |
 | Lock de versões de pacote das imagens | Planejado | não há `apko.lock.json` em `pipeline/`; capítulo 4.1 |
 
 Os workflows de conformidade, de inspeção e de saúde têm contrato testado no repositório;

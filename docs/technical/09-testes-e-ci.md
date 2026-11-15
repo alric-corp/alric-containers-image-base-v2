@@ -6,7 +6,7 @@ guia, no commit de base, em Python 3.15 (seção 9.3).
 
 ## 9.1 O que o CI faz
 
-`ci.yml` (nome visível `CI - Test suite`), um job `Suite and architecture tests (Python 3.15)`:
+`ci.yml` (nome visível `Factory - CI (automático)`), um job `Suite and architecture tests (Python 3.15)`:
 
 | Item | Valor |
 | --- | --- |

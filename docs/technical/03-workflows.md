@@ -10,24 +10,27 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 
 ## 3.1 Visão geral
 
-| Arquivo | Nome visível hoje (`name:`) | Gatilho | Grupo de concorrência | OIDC | Escreve em AWS? |
+| Arquivo | Nome visível (`name:`) | Gatilho | Grupo de concorrência | OIDC | Escreve em AWS? |
 | --- | --- | --- | --- | --- | --- |
-| `ci.yml` | `CI - Test suite` | `push` e `pull_request` em `develop` | nenhum | não | não |
+| `ci.yml` | `Factory - CI (automático)` | `push` e `pull_request` em `develop` | nenhum | não | não |
 | `build-scan-publish-dev.yml` | `Build, scan and publish DEV (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` (só o job `publish`) | só o job `publish` | ECR (publicação por digest) |
 | `sign-dev.yml` | `Sign DEV (keyless, manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim (AWS e Sigstore) | ECR (assinaturas e attestations como referrers) |
-| `release-register-dev.yml` | `Register DEV Release (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (registro da Release) |
-| `approve-dev.yml` | `Approve DEV Release (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (aprovação) |
+| `release-register-dev.yml` | `Factory - Registro de release DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (registro da Release) |
+| `approve-dev.yml` | `Factory - Aprovação de release DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (aprovação) |
 | `promote-dev.yml` | `Promote DEV (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (recibos, estados) e ECR (tag `stable`) |
-| `inspect-dev.yml` | `Inspect DEV (manual dispatch, read only)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não (só leitura) |
-| `health-collect-dev.yml` | `Health collection DEV (manual dispatch, guarded reads)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código; ver 3.9 |
-| `ki08-s3-conformance.yml` | `KI-08 S3 conformance (manual dispatch)` | `workflow_dispatch` | `factory-v2-ki08-s3-conformance` | sim | S3 de teste (prefixo da janela) |
-| `ki10-ecr-conformance.yml` | `KI-10 ECR conformance (manual dispatch)` | `workflow_dispatch` | `factory-v2-ki10-ecr-conformance` | sim | ECR de conformidade |
-| `ki11-ecr-model-conformance.yml` | `KI-11 ECR model conformance (manual dispatch)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
+| `inspect-dev.yml` | `Factory - Inspeção DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não (só leitura) |
+| `health-collect-dev.yml` | `Factory - Saúde DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código; ver 3.9 |
+| `ki08-s3-conformance.yml` | `Factory - Conformidade S3 (manual)` | `workflow_dispatch` | `factory-v2-ki08-s3-conformance` | sim | S3 de teste (prefixo da janela) |
+| `ki10-ecr-conformance.yml` | `Factory - Conformidade ECR (manual)` | `workflow_dispatch` | `factory-v2-ki10-ecr-conformance` | sim | ECR de conformidade |
+| `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
 
-**Nomes visíveis.** Os nomes acima são os do YAML hoje. A frente de legibilidade prevê o
-padrão `Factory - <ação e ambiente> (manual)` sem renomear arquivos, jobs ou checks
-obrigatórios. Isso está **planejado**: não está no YAML do commit de base. Ao renomear,
-atualize esta tabela.
+**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para sete
+workflows de DEV e de conformidade e para o CI (`Factory - CI (automático)`), sem renomear
+arquivos, jobs ou checks obrigatórios. Os nomes da tabela vêm dos YAMLs do `develop` que
+contém a integração. **Quatro workflows mantêm o nome antigo**, porque a frente dona de cada
+um aplicará o novo nome: `build-scan-publish-dev.yml`, `promote-dev.yml`, `sign-dev.yml` e o
+workflow de leitura independente que ainda não existe neste commit. Ao renomear, atualize
+esta tabela e o mapa do README.
 
 **Nenhum workflow tem `schedule`.** `grep -n "schedule\|cron" .github/workflows/*.yml` não
 acha nada fora de comentários. A operação automática agendada é **planejada**
