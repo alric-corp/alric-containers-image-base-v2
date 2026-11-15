@@ -81,15 +81,20 @@ class ReleaseRecordTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         encode_release(release(), {**PROVENANCE, field: value})
 
-    def test_release_rejects_a_multi_unit_selection(self):
-        from distroless_factory.lifecycle.identity import UnitId
+    def test_a_release_of_two_units_is_refused_in_the_form_of_one_unit(self):
+        # F-1 (#117, CL-12 recorte DEV §4.2): a release of two or more units is written in schema 2,
+        # with one ``signatures`` entry per unit. What is still refused is the form of one unit, the
+        # single ``signature``; tests/unit/adapters/test_release_record_multiunidade.py has the rest.
         multi = Release(REF, 'a' * 40, (
             ImageCandidate('go1-26', GO_DIGEST, TAG), ImageCandidate('go1-26-dev', DEV_DIGEST, TAG),
             ImageCandidate('python3-14', 'sha256:' + '1' * 64, TAG),
             ImageCandidate('python3-14-dev', 'sha256:' + '2' * 64, TAG)))
         self.assertEqual(len(multi.units), 2)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, 'a release of two or more units must carry exactly'):
             encode_release(multi, PROVENANCE)
+        plural = {key: value for key, value in PROVENANCE.items() if key != 'signature'}
+        plural['signatures'] = {'go1-26': 'cosign:pending', 'python3-14': None}
+        self.assertEqual(json.loads(encode_release(multi, plural))['schema_version'], 2)
 
     def test_decode_rejects_non_canonical_and_tampered_documents(self):
         good = encode_release(release(), PROVENANCE)
