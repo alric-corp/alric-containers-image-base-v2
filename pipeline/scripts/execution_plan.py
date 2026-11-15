@@ -190,6 +190,7 @@ def monitor(groups):
         complete = complete and result['state'] == wolfi_observations.STATE_READ
         current = result['current']
         material.append({'source': source, 'sha256': current[2].get('sha256') if current else None})
+    material.sort(key=lambda item: item['source'])
     return fingerprint(material), sorted(public, key=lambda g: g['source']), complete
 
 

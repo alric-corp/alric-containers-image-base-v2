@@ -337,6 +337,33 @@ class IdempotencyTests(unittest.TestCase):
 
 
 class MonitorReuseTests(unittest.TestCase):
+    def test_monitor_origin_refresh_preserves_material_basis_with_two_sources(self):
+        args = settled()
+        groups = wolfi([reading('source-a', digest='7' * 64)])
+        other = copy.deepcopy(groups[0])
+        other['source'] = 'recipe-tree-b'
+        other['records'] = [reading('source-b', digest='8' * 64)]
+        groups.append(other)
+        args['observations']['units'][0]['wolfi'] = groups
+        baseline = first(ep.plan(**args))
+        args['previous']['units'][0]['last_successful'] = {'basis': baseline['basis'], 'origin': origin()}
+        before = first(ep.plan(**args))
+        self.assertEqual(before['reason'], 'NOTHING_TO_DO')
+        for field, value in (('evidence_sha256', 'f' * 64), ('run', '999'), ('attempt', '2'), ('sha', 'f' * 40)):
+            changed = copy.deepcopy(args)
+            changed['observations']['units'][0]['wolfi'][0]['origin'][field] = value
+            result = ep.plan(**changed)
+            after = first(result)
+            with self.subTest(origin_field=field):
+                self.assertEqual(after['reason'], 'NOTHING_TO_DO')
+                self.assertFalse(after['selected'])
+                self.assertEqual(after['stages'], [])
+                self.assertEqual(after['basis'], before['basis'])
+                self.assertEqual(after['cycle_key'], before['cycle_key'])
+                self.assertEqual(after['origin']['wolfi'][0]['origin'][field], value)
+                changed['observations']['units'][0]['wolfi'].reverse()
+                self.assertEqual(ep.canonical(ep.plan(**changed)), ep.canonical(result))
+
     def test_conclusive_support_is_information_and_content_changes_request_evaluation(self):
         args = arguments(support=conclusive_support(), reference_date='2026-11-15')
         row = first(ep.plan(**args))
