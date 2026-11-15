@@ -929,6 +929,192 @@ class BatchTests(Case):
         self.assertEqual(split['summary']['promotion'], {'PROMOTED': [], 'PARTIAL': []})
 
 
+# ---- facts of real runs, for the replay ------------------------------------------------------
+# Read from the run metadata and the artifacts GitHub keeps for two real DEV executions of this
+# repository, and written here sanitized: run ids, attempts, commits, artifact names and digests,
+# release and operation ids and image digests. No account, role, bucket or address. The script
+# that reads the saved files and the trace of what it read are in the evidence package.
+#   - release r43631324998-a1 (2026-11-14): one unit, the eight stages, every run on develop;
+#   - build 43737597701 (2026-11-15): a batch of two units, built and published, nothing after.
+# A replay is not a run of the chain: the core is given what those runs left, after the fact.
+REAL_SOURCE = '6d2be1e26c32cbff0017134e082bc6c0b8e5c350'   # the commit of the build run, and of the signing run
+REAL_LATER = '2a8772ba8a46df69776d736a76fd2fb820240a14'    # develop when register, approve and promote ran
+REAL_READ = '6b9b4dfcb0c0704990eb5e061accd08a020c17e1'     # develop when the independent read ran
+REAL_WINDOW = 'dev-v2-mvp-python3-13-20261114'
+REAL_CONFIG = '9a4900e22810a2ffd62b298f6624985c72ef7698f1db629c4904c40a79e8b85b'
+REAL_DIGESTS = {
+    'python3-13': 'sha256:8292de850e0a6d6286909e320a09cd44c46350581ffa82a831c012b60716eff2',
+    'python3-13-dev': 'sha256:0a9bc1f63854b8c5de388ca61dd8ff56d7c94e9ce61a556cb92dc8b7cd824c4e',
+}
+REAL_RUNS = (   # stage, run, commit the workflow ran at, artifact, SHA-256 of the artifact, outputs
+    ('build', '43631324998', REAL_SOURCE, 'sbom-and-build-inputs-1',
+     '8d394f2f56be294aa18ca0eb92c17596d48ccb9f6f79c85c9f78dc731fd5525a',
+     {'evidence_reference': 'run 43631324998#artifact:publish-evidence-1,sbom-and-build-inputs-1',
+      'release_id': 'r43631324998-a1'}),
+    ('scan', '43631324998', REAL_SOURCE, 'scan-evidence-1',
+     '19e206f642cbbd836409dad94b2ce7b4a5919801b0818f63bb5db9cabac9e886',
+     {'evidence_reference': 'run 43631324998#artifact:scan-evidence-1'}),
+    ('publish', '43631324998', REAL_SOURCE, 'publish-evidence-1',
+     '5e305d6284d009a2904a33229d0aba2d08323e072142639042a0008ae9a5a989', {}),
+    ('sign', '43631563951', REAL_SOURCE, 'signing-evidence-1',
+     'ee290caa2eef6ca266f7c37a10d667ba529057a7c45936348b97995db3315261',
+     {'evidence_reference': 'run 43631563951#artifact:signing-evidence-1'}),
+    ('register', '43631805320', REAL_LATER, 'factory-v2-dev-register-reports-r43631805320-a1',
+     '96e639b02a5de36537aabfeb747ed031cbf43ae01b1c2a1ed44572da3cbf57b2',
+     {'release_id': 'r43631324998-a1'}),
+    ('approve', '43631901776', REAL_LATER, 'factory-v2-dev-approve-reports-r43631901776-a1',
+     '5181f161de9081cba1973835ada5f900159bc4800607151dc8a42acfb91fd87e',
+     {'release_id': 'r43631324998-a1'}),
+    ('promote', '43632074978', REAL_LATER, 'factory-v2-dev-promote-reports-r43632074978-a1',
+     'a2a1620446a5dafaa0acd5724552a9e2ca3bcaa5707a0f2521b118d818f06368',
+     {'attestation': 'PROMOTED', 'op_id': 'op-promote-r43632074978-a1', 'release_id': 'r43631324998-a1',
+      'receipt_sha256': 'c520e2678bc473f1c04ee824e30f469d6090532591173f5de8b275e191cd4b2f',
+      'unit_outcome': 'PROMOTED'}),
+    ('independent_read', '43765438436', REAL_READ, 'factory-v2-dev-independent-read-reports-r43765438436-a1',
+     'bb4797264349149cfb8669be8da7e637d755fe40342d7fbc46e36bf695b27636',
+     {'release_id': 'r43631324998-a1'}),
+)
+REAL_REGISTER_THAT_FAILED_FIRST = '43631758217'   # same commit, stopped at the check of its inputs
+REAL_BATCH_SOURCE = '7a62a8446549dd7358c136e12f452ab2341a49fa'   # head of a branch that is not develop
+REAL_BATCH = {   # unit: the digests the one run published, read back
+    'go1-26': {
+        'go1-26': 'sha256:5902f7f0d95acdfee1db869b443c8dd9ce50737c138791f096e9d248ed7ec21a',
+        'go1-26-dev': 'sha256:4b52f5e2fa2de35c7300c13c9f857609d57910b8b7786b0dc68714fbf21fbd45',
+    },
+    'python3-14': {
+        'python3-14': 'sha256:4828e01da2d33d4af557bad67684c38db969ba85a425b7bc9166d638cb478854',
+        'python3-14-dev': 'sha256:9493a3ea2c3a77f9cf29c7d29c996c1162fad24582cacd1a66cad10222c260e8',
+    },
+}
+REAL_BATCH_RUN = '43737597701'
+REAL_BATCH_ARTIFACTS = {
+    'build': ('sbom-and-build-inputs-1', 'cd3de200a7ec2ea4ddb9337ed5bc015f4e8a1d1b6ac5b43098f8ce6f32a54c8f'),
+    'scan': ('scan-evidence-1', '45ab964406fa2277d31e91b8a17808aef6633597b41bc4942a22017840e09348'),
+    'publish': ('publish-evidence-1', '60475fc4e14aa0891955f92b6711020d120ffa4aef9e4cd9b6b7c6dfb5d362d2'),
+}
+
+
+def real(value, source=REAL_SOURCE):
+    """A plan of the tests with the commit, the window and the configuration of the real runs."""
+    if isinstance(value, dict):
+        return {key: real(item, source) for key, item in value.items()}
+    if isinstance(value, list):
+        return [real(item, source) for item in value]
+    return {SOURCE: source, WINDOW: REAL_WINDOW, CONFIG: REAL_CONFIG}.get(value, value) if isinstance(value, str) else value
+
+
+def real_result(name, each, run, commit, source, digests, artifact, sha, outputs, before, **status):
+    return {'unit': name, 'stage': each, 'status': 'SUCCEEDED', 'failure': None,
+            'identity': {'workflow': WORKFLOWS[each], 'run_id': run, 'attempt': '1', 'workflow_sha': commit,
+                         'source_sha': source},
+            'previous': before and {'stage': before['stage'], 'run_id': before['identity']['run_id'], 'attempt': '1',
+                                    'evidence_sha256': before['evidence']['sha256']},
+            'digests': digests, 'evidence': artifact and {'sha256': sha, 'origin': f'artifact {artifact} of run {run}, attempt 1'},
+            'outputs': dict(outputs), **status}
+
+
+def real_chain():
+    """The eight results release r43631324998-a1 left, each naming the one before it."""
+    results = []
+    for each, run, commit, artifact, sha, outputs in REAL_RUNS:
+        results.append(real_result('python3-13', each, run, commit, REAL_SOURCE, dict(REAL_DIGESTS), artifact, sha, outputs,
+                                   results[-1] if results else None))
+    return results
+
+
+def real_batch():
+    """The plan of the batch as a plan would name it, and what its one run left for the two units."""
+    units = real(batch('lote', *REAL_BATCH), REAL_BATCH_SOURCE)
+    results = []
+    for name, digests in REAL_BATCH.items():
+        before = None
+        for each in core.BUILD_GROUP:
+            # No release record was written for this build; the references are composed as a record composes them.
+            outputs = {'build': {'release_id': f'r{REAL_BATCH_RUN}-a1', 'evidence_reference':
+                                 f'run {REAL_BATCH_RUN}#artifact:publish-evidence-1,sbom-and-build-inputs-1'},
+                       'scan': {'evidence_reference': f'run {REAL_BATCH_RUN}#artifact:scan-evidence-1'}, 'publish': {}}[each]
+            before = real_result(name, each, REAL_BATCH_RUN, REAL_BATCH_SOURCE, REAL_BATCH_SOURCE, dict(digests),
+                                 *REAL_BATCH_ARTIFACTS[each], outputs, before)
+            results.append(before)
+    return plan(*units, source_sha=REAL_BATCH_SOURCE), results
+
+
+class ReplayTests(Case):
+    """What real runs left, given to the core after the fact. Nothing here is a run of the chain."""
+
+    def setUp(self):
+        self.plan = real(plan(put(unit('python3-13'), ['members'], list(REAL_DIGESTS))))
+        self.results = real_chain()
+
+    def test_a_real_chain_whose_later_stages_ran_at_other_commits_is_followed_to_the_end(self):
+        for index, name in enumerate(STAGES):
+            with self.subTest(next=name):
+                entry = of(report(self.plan, self.results[:index]), 'python3-13')
+                self.assertEqual((entry['state'], entry['stop'], entry['next_action']['stage']), ('ACTION_PENDING', None, name))
+        done = report(self.plan, self.results)
+        entry = of(done, 'python3-13')
+        self.assertEqual((entry['state'], entry['promotion'], entry['pending'], states(done, 'python3-13')),
+                         ('COMPLETE', 'PROMOTED', [], ['PROVEN'] * 8))
+        # Three commits ran the workflows of one chain; the commit the images were built from is one.
+        self.assertEqual([record['identity']['workflow_sha'] for record in entry['stages']],
+                         [REAL_SOURCE] * 4 + [REAL_LATER] * 3 + [REAL_READ])
+        self.assertEqual([record['workflow_sha_is_the_source'] for record in entry['stages']], [True] * 4 + [False] * 4)
+        self.assertEqual({record['identity']['source_sha'] for record in entry['stages']}, {REAL_SOURCE})
+        self.assertEqual(done['summary']['execution']['results'], {'accepted': 8, 'repeated': 0, 'refused': 0})
+
+    def test_the_inputs_the_core_resolves_are_the_ones_the_real_dispatches_were_given(self):
+        value = lambda index: {name: binding['value'] for name, binding in
+                               of(report(self.plan, self.results[:index]), 'python3-13')['next_action']['bindings'].items()}
+        self.assertEqual(value(3), {'build_run': '43631324998', 'digests': [
+            {'member': member, 'digest': REAL_DIGESTS[member]} for member in ('python3-13', 'python3-13-dev')]})
+        # As the release record of the real run names them (its provenance block).
+        self.assertEqual({key: value(4)[key] for key in ('release', 'source_run', 'source_attempt')},
+                         {'release': 'r43631324998-a1', 'source_run': '43631324998', 'source_attempt': '1'})
+        # As the report of the real independent read names them: the operation and the commit of its run.
+        self.assertEqual(value(7), {'release': 'r43631324998-a1', 'operation': 'op-promote-r43632074978-a1',
+                                    'operation_sha': REAL_LATER})
+        read = of(report(self.plan, self.results[:7]), 'python3-13')['next_action']
+        self.assertEqual((read['inputs']['source_sha'], read['bindings']['operation_sha']['run_id']),
+                         (REAL_SOURCE, '43632074978'))
+
+    def test_the_register_run_that_failed_first_is_not_weighed_against_the_one_that_passed(self):
+        first = real_result('python3-13', 'register', REAL_REGISTER_THAT_FAILED_FIRST, REAL_LATER, REAL_SOURCE, None, None,
+                            None, {}, self.results[3], status='FAILED', failure='ERROR')
+        then = report(self.plan, self.results[:4] + [first])
+        self.stopped(then, 'python3-13', 'STAGE_FAILED', 'register')
+        self.assertEqual(then['summary']['execution']['actions'], [])
+        # The operator dispatched again. With the two runs, the core does not pick: it asks for the reconciled one.
+        both = report(self.plan, self.results[:5] + [first])
+        self.not_taken(both, 'python3-13', 'register', 'MULTIPLE_ATTEMPTS')
+        self.assertEqual(at(both, 'python3-13', 'register')['attempts_seen'], ['43631758217/1', '43631805320/1'])
+        self.stopped(both, 'python3-13', 'STATE_UNKNOWN', 'register')
+        self.assertEqual(of(report(self.plan, self.results[:5]), 'python3-13')['next_action']['stage'], 'approve')
+
+    def test_a_real_batch_build_is_one_run_for_two_units(self):
+        a_plan, results = real_batch()
+        found = report(a_plan, results)
+        self.assertEqual({name: states(found, name)[:4] for name in REAL_BATCH},
+                         dict.fromkeys(REAL_BATCH, ['PROVEN'] * 3 + ['NOT_STARTED']))
+        self.assertEqual({record['identity']['run_id'] for name in REAL_BATCH for record in of(found, name)['stages'][:3]},
+                         {REAL_BATCH_RUN})
+        self.assertEqual([of(found, name)['build_isolation'] for name in REAL_BATCH], ['NOT_GUARANTEED_IN_A_BATCH'] * 2)
+        self.assertEqual(acting(found), [('go1-26', 'sign', 'OPERATOR_AUTHORIZATION'),
+                                         ('python3-14', 'sign', 'OPERATOR_AUTHORIZATION')])
+        # What one unit alone hands in is not the result of the batch.
+        half = report(a_plan, results[:3])
+        self.assertEqual((of(half, 'go1-26')['state'], of(half, 'go1-26')['waiting_for']), ('WAITING_FOR_SET', ['python3-14']))
+        self.stopped(half, 'python3-14', 'SET_RESULT_INCOMPLETE', 'build')
+
+    def test_the_core_is_not_told_the_branch_of_a_run(self):
+        """A limit, on real data: that batch ran on a branch that is not develop, and the signature is still offered.
+
+        The signing workflow reads the build run and refuses one that is not of develop; the core
+        reads no service, and the identity of a result has no branch. The refusal stays there.
+        """
+        self.assertEqual(core.IDENTITY_FIELDS, ('workflow', 'run_id', 'attempt', 'workflow_sha', 'source_sha'))
+        self.assertIn('NO_REMOTE_READ', report(*real_batch())['limits'])
+
+
 def shuffled(value, chance):
     """The same JSON value with its objects written in another key order."""
     if isinstance(value, dict):
