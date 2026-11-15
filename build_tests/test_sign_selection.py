@@ -42,11 +42,11 @@ def run_document(attempt=3):
 
 
 def artifact_pages(context):
-    return [{"total_count": 2, "artifacts": [
+    return [{"total_count": 3, "artifacts": [
         {"id": 41 + i, "name": prefix + context["build_attempt"], "expired": False,
          "size_in_bytes": 123, "workflow_run": {"id": 17, "head_sha": BUILD_SHA,
                                                "head_branch": "develop"}}
-    ]} for i, prefix in enumerate(("sbom-and-build-inputs-", "publish-evidence-"))]
+    ]} for i, prefix in enumerate(("sbom-and-build-inputs-", "publish-evidence-", "oci-layouts-"))]
 
 
 def layout_fixture(root, member):
@@ -154,7 +154,7 @@ class BuildContextTests(unittest.TestCase):
     def test_artifacts_on_separate_pages_bind_ids_and_attempt(self):
         context = ss.build_context(run_document(), REPO, "17")
         result = ss.artifact_context(artifact_pages(context), context)
-        self.assertEqual([a["id"] for a in result["artifacts"]], [41, 42])
+        self.assertEqual([a["id"] for a in result["artifacts"]], [41, 42, 43])
         self.assertEqual(result["build_attempt"], "3")
 
     def test_wrong_attempt_missing_duplicate_expired_or_foreign_artifacts_are_refused(self):
@@ -165,8 +165,12 @@ class BuildContextTests(unittest.TestCase):
                            ("workflow_run", {"id": 18, "head_sha": BUILD_SHA, "head_branch": "develop"}),
                            ("workflow_run", {"id": 17, "head_sha": SIGN_SHA, "head_branch": "develop"})):
             pages = artifact_pages(context); pages[0]["artifacts"][0][key] = value; cases.append(pages)
-        cases += [[], artifact_pages(context)[:1],
+        cases += [[], artifact_pages(context)[:1], artifact_pages(context)[:2],
                   artifact_pages(context) + artifact_pages(context)[:1]]
+        for key, value in (("expired", True), ("name", "oci-layouts-1")):
+            pages = artifact_pages(context)
+            pages[2]["artifacts"][0][key] = value
+            cases.append(pages)
         for pages in cases:
             with self.subTest(pages=pages), self.assertRaises(ValueError):
                 ss.artifact_context(pages, context)
@@ -190,7 +194,7 @@ class EvidenceTests(unittest.TestCase):
 
     def prepare(self):
         ss.prepare(self.root / "selected.json", self.root / "context.json", self.root / "artifacts.json",
-                   self.root / "build-sbom", self.root / "build-publish", self.evidence,
+                   self.root / "build-layouts", self.root / "build-sbom", self.root / "build-publish", self.evidence,
                    self.plan, "29", "2")
 
     def signed_files(self, member):
@@ -215,18 +219,17 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(all(ss.read(p)["state"] == "PENDING"
                             for p in (self.evidence / "units").iterdir()))
 
-    def test_real_staging_shape_needs_only_the_signing_sbom_artifact(self):
+    def test_real_staging_shape_uses_separate_layout_and_sbom_artifacts(self):
         staged = self.root / "build-sbom/alpha.oci"
         self.assertFalse((staged / "index.json").exists())
         self.assertFalse((staged / "blobs").exists())
-        (self.root / "build-layouts").rename(self.root / "expired-layouts")
         self.prepare()
         plan = ss.read(self.plan)
+        self.assertEqual(plan["layouts"], str((self.root / "build-layouts").resolve()))
         self.assertEqual(plan["sboms"], str((self.root / "build-sbom").resolve()))
-        self.assertNotIn("layouts", plan)
 
-    def test_missing_prepared_index_is_refused(self):
-        (self.root / "build-sbom/alpha.oci/validated-index.json").unlink()
+    def test_full_layout_missing_is_not_replaced_by_sbom_metadata(self):
+        (self.root / "build-layouts/alpha.oci/index.json").unlink()
         with self.assertRaises((ValueError, OSError)):
             self.prepare()
         self.assertFalse(self.plan.exists())
@@ -294,7 +297,16 @@ class EvidenceTests(unittest.TestCase):
 
     def test_invalid_oci_config_or_sbom_is_refused(self):
         path = self.root / "build-sbom/alpha.oci/sbom/sbom-x86_64.spdx.json"
-        ss.write(path, {"spdxVersion": "SPDX-2.3", "packages": []})
+        original = ss.read(path)
+        for value in ({"spdxVersion": "SPDX-2.3", "packages": []},
+                      {**original, "name": "different-but-valid-SBOM"}):
+            ss.write(path, value)
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.prepare()
+        ss.write(path, original)
+        index = self.root / "build-sbom/alpha.oci/validated-index.json"
+        value = ss.read(index); value["digest"] = self.digests["beta"]
+        ss.write(index, value)
         with self.assertRaises(ValueError):
             self.prepare()
 

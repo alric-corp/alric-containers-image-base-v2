@@ -125,7 +125,8 @@ class SelectiveWorkflowTests(unittest.TestCase):
         self.assertEqual(self.env["BUILD_ATTEMPT"], "3")
         self.assertEqual(self.env["BUILD_COMMIT"], fixture.BUILD_SHA)
         for step, key in (("Download the SBOM from the build run", "SBOM_ARTIFACT_ID"),
-                          ("Download the verified publication evidence", "PUBLISH_ARTIFACT_ID")):
+                          ("Download the verified publication evidence", "PUBLISH_ARTIFACT_ID"),
+                          ("Download the verified OCI layouts", "LAYOUT_ARTIFACT_ID")):
             args = STEPS[step]["with"]
             self.assertEqual(args["artifact-ids"], "$" + "{{ env." + key + " }}")
             self.assertNotIn("name", args)
@@ -154,8 +155,6 @@ class SelectiveWorkflowTests(unittest.TestCase):
         unit = self.units[0]
         self.env.update(DISPATCH_UNIT=unit.unit_id, DISPATCH_UNITS="",
                         DISPATCH_DIGESTS=" ".join(m + "=" + self.digests[m] for m in unit.members))
-        # The old signing input remains admissible after only oci-layouts expires.
-        (self.workspace / "build-layouts").rename(self.workspace / "expired-layouts")
         self.prepare()
         for name in (SIGN, VERIFY, FINISH):
             done = self.run_step(name); self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -177,6 +176,17 @@ class SelectiveWorkflowTests(unittest.TestCase):
         done = self.run_step("Check the dispatch inputs")
         self.assertEqual(done.returncode, 1)
         self.assertIn("unit and units are exclusive", done.stdout)
+        self.assertEqual(self.observed(), [])
+
+    def test_single_unit_missing_full_layout_is_refused_before_signing(self):
+        unit = self.units[0]
+        self.env.update(DISPATCH_UNIT=unit.unit_id, DISPATCH_UNITS="",
+                        DISPATCH_DIGESTS=" ".join(m + "=" + self.digests[m] for m in unit.members))
+        (self.workspace / "build-layouts").rename(self.workspace / "unavailable-layouts")
+        for name in ("Check the dispatch inputs", RESOLVE, BUILD, ARTIFACTS):
+            done = self.run_step(name)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotEqual(self.run_step(PREPARE).returncode, 0)
         self.assertEqual(self.observed(), [])
 
     def test_missing_extra_and_partial_selected_digests_stop_before_signing(self):
