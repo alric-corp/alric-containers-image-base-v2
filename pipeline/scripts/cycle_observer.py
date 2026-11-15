@@ -1,0 +1,693 @@
+"""Cycle observer (#179, KI-21): operational facts of one DEV cycle, read from GitHub, S3 and ECR.
+
+A thin layer of facts, apart from the pure cores (the plan resolver and the cycle orchestrator):
+it decides nothing, approves nothing and writes nothing operational. One cycle is one source build,
+``r<run>-a<attempt>`` (the release id), its expected source SHA and its catalog units. For each unit
+and each step (build, scan, publish, sign, register, approve, promote, independent_read) the report
+carries what each service answered: runs and attempts with the SHA each one ran at, jobs, records,
+receipts, events, states, image digests and platforms, the origin of every value, the service times
+and the interval of each reading.
+
+Reuse, not a second implementation. S3 and ECR are read through the existing adapters and drivers
+(``S3ReleaseRecords``, ``S3TerminalReceipts``, ``S3UnitStates``, ``EcrIndexReader``,
+``EcrImageRegistry``; ``drivers.sts``, ``drivers.s3``, ``drivers.ecr``). The per-call journal, the
+read-only transport facade, the child-manifest check and the read classes are the ones of the
+independent reading of #125 (``independent_read_dev.py``, loaded from this directory), and the guard
+is ``health_collect_guard``. The GitHub pagination rule is the one of ``adapters/health_actions.py``.
+What differs from #125 is the question: #125 verifies one finished promotion and stops at the first
+missing record; a cycle is observed while it runs, so a confirmed absence is a fact here.
+
+Read classes (per reading): FOUND; ABSENT_CONFIRMED (the service answered that the object does not
+exist: S3 404 NoSuchKey of a current object, an empty version listing, ECR ImageNotFound of a digest
+or of the ``stable`` tag, which holds while nothing archives images (CL-13 P-ARC), no run with the
+label in a complete listing); ACCESS_DENIED (401/403); INCOMPLETE (a lost or cut GitHub answer, a
+listing that changed or hit the 1,000 cap, the request budget); INDETERMINATE (anything else, a
+GitHub 404 and 429 included: on a private repository a 404 does not prove absence). A fact carries
+the class its port concluded (a lost S3 or ECR answer is INDETERMINATE there), and the journal keeps
+the class of each request. A fact that could not be asked says NOT_READ and why. Nothing is presumed
+from absence of evidence.
+
+Identity binding. ``--identity role``: the caller must be the single pipeline role of the
+configuration (``judge_identity`` MATCH), as in the workflows. ``--identity local``: an explicitly
+named local profile of the same account; the report then says LOCAL_PRINCIPAL and
+``proves_pipeline_role_permission`` false: a read that works for a local principal proves nothing
+about the role. Either way the role and the local principal CAN WRITE; read-only is a property of
+this code: the guard is installed before any client (default deny, before signing) and the facade
+exposes reads only. Not covered: clients created before the guard, child processes, another SDK.
+
+What an observation is not: an atomic snapshot (readings are sequential, each with its own interval,
+and external writers can interleave); a signature or source verification; a promotion authorization.
+``grants_promotion_authorization`` is always false. A run is linked to the cycle by its id (build),
+by a receipt ``op_id`` (promote) or by its run name, which is a label the workflow derives from its
+inputs, not a proof; the report says which. DEV only; HOM and recovery are out of scope.
+
+``permissions`` compares the text of ONE identity policy (the single inline of the role, read by the
+owner: the role cannot read itself) with the actions and resources this observer uses. It does not
+evaluate conditions, boundaries, SCP/RCP, session or resource policies, and it changes nothing.
+
+Exit: 0 the observation completed and its links agree (whatever the state of the cycle); 1 a reading
+was denied, incomplete or indeterminate, or two sources contradict; 2 invocation or configuration
+refused.
+"""
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from http.client import IncompleteRead as HTTPIncompleteRead
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from distroless_factory.adapters.ecr_index import EcrIndexReader
+from distroless_factory.adapters.ecr_registry import EcrImageRegistry, RegistryDestination
+# The single D05 pagination rule and strict JSON of the Actions reader (#159) are reused as they are.
+from distroless_factory.adapters.health_actions import Response, _following, _json
+from distroless_factory.adapters.s3_receipts import S3TerminalReceipts
+from distroless_factory.adapters.s3_releases import S3ReleaseRecords
+from distroless_factory.adapters.s3_states import S3UnitStates
+from distroless_factory.composition import PreflightResult, judge_identity, load_configuration
+from distroless_factory.lifecycle.identity import ReleaseId, ReleaseRef, UnitId
+from distroless_factory.lifecycle.model import Environment
+from distroless_factory.lifecycle.ports import RecordIntegrityError
+
+
+def _sibling(name):
+    """A script of this directory by its path (``python -I`` puts no script directory on sys.path)."""
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+reader = _sibling('independent_read_dev')   # journal, facade, child check and classes of #125
+REPOSITORY = reader.REPOSITORY
+FOUND, ABSENT, DENIED = reader.FOUND, reader.ABSENT, reader.DENIED
+INCOMPLETE, UNKNOWN, NOT_READ = reader.INCOMPLETE, reader.UNKNOWN, 'NOT_READ'
+CONCLUDED = frozenset({FOUND, ABSENT})
+ROLE, LOCAL = 'PIPELINE_ROLE', 'LOCAL_PRINCIPAL'
+STEPS = ('build', 'scan', 'publish', 'sign', 'register', 'approve', 'promote', 'independent_read')
+WORKFLOWS = {
+    'build': '.github/workflows/build-scan-publish-dev.yml',
+    'sign': '.github/workflows/sign-dev.yml',
+    'register': '.github/workflows/release-register-dev.yml',
+    'approve': '.github/workflows/approve-dev.yml',
+    'promote': '.github/workflows/promote-dev.yml',
+    'independent_read': '.github/workflows/independent-read-dev.yml',
+}
+# The jobs of build-scan-publish-dev.yml by their names, the only key the jobs API gives.
+BUILD_JOBS = {'Build and scan the unit': ('build', 'scan'),
+              'Publish the unit by digest to DEV ECR': ('publish',)}
+READ_OPERATIONS = {
+    's3': frozenset({'GetObject', 'ListObjectVersions'}),
+    'ecr': frozenset({'DescribeImages', 'BatchGetImage'}),
+    'sts': frozenset({'GetCallerIdentity', 'AssumeRoleWithWebIdentity'}),
+}
+# SDK operation -> IAM actions and resource class it needs (Service Authorization Reference of S3
+# and ECR; CL-10 §4.7: GetObject of a version needs GetObjectVersion, and a missing key answers 404
+# only with ListBucket). sts:GetCallerIdentity needs no permission.
+IAM_REQUIREMENTS = (
+    ('s3', 'GetObject', 's3:GetObject', 'records-object'),
+    ('s3', 'GetObject', 's3:GetObjectVersion', 'records-object'),
+    ('s3', 'GetObject', 's3:ListBucket', 'records-bucket'),
+    ('s3', 'ListObjectVersions', 's3:ListBucketVersions', 'records-bucket'),
+    ('ecr', 'DescribeImages', 'ecr:DescribeImages', 'image-repository'),
+    ('ecr', 'BatchGetImage', 'ecr:BatchGetImage', 'image-repository'),
+)
+RECORD_SPACES = ('releases', 'approvals', 'receipts', 'evidence', 'state')
+# Providers after the profile's own in botocore's chain; the same tuple as drivers/sts.py.
+NOT_THE_PROFILE = ('ec2-credentials-file', 'boto-config', 'container-role', 'iam-role')
+LISTING_CAP = 1000   # GitHub: a filtered run listing returns at most 1,000 results
+SHA = re.compile(r'[0-9a-f]{40}')
+HEX = re.compile(r'[0-9a-f]{64}')
+_RUN_FIELDS = ('status', 'conclusion', 'event', 'head_sha', 'head_branch', 'created_at',
+               'run_started_at', 'updated_at')
+
+
+class _GitHub:
+    """The GitHub readings of one observation: journal, budget and complete listings only."""
+
+    def __init__(self, transport, trace, producer, budget):
+        self.transport, self.trace, self.producer, self.left = transport, trace, producer, budget
+        self.base = f'/repos/{producer.repository}/actions'
+
+    def get(self, path):
+        """One GET inside the budget, journaled: (document, link header)."""
+        def invoke():
+            if self.left < 1:
+                raise reader.IncompleteRead('request budget exhausted')
+            self.left -= 1
+            response = self.transport(path)
+            if not isinstance(response, Response):
+                raise reader.IncompleteRead('not a response')
+            if response.status != 200:
+                raise reader.GitHubReadError(response.status)
+            try:
+                document = _json(response.body)
+            except (ValueError, UnicodeError):
+                raise reader.IncompleteRead('unreadable response') from None
+            if not isinstance(document, dict):
+                raise reader.IncompleteRead('not an object')
+            return document, response.headers.get('link')
+        return self.trace.call('github', 'GET', path, invoke, raw=True)
+
+    def listing(self, path, field, query=''):
+        """Every page of a listing, or an exception: never a shorter list."""
+        items, number, total = [], 1, None
+        while True:
+            document, link = self.get(f'{path}?per_page=100&page={number}{query}')
+            page, count = document.get(field), document.get('total_count')
+            if type(page) is not list or type(count) is not int or not all(isinstance(i, dict) for i in page):
+                raise reader.IncompleteRead('invalid page')
+            if total is not None and count != total:
+                raise reader.IncompleteRead('the listing changed between pages')
+            total = count
+            items += page
+            try:
+                following = _following(link, number)
+            except ValueError:
+                raise reader.IncompleteRead('invalid continuation') from None
+            if not following:
+                break
+            number += 1
+        if len(items) != total or (query and total > LISTING_CAP):
+            raise reader.IncompleteRead('the listing is cut or capped')
+        return tuple(items)
+
+    def bound(self, run, workflow, run_id=None, attempt=None):
+        """A run document only counts for this repository and workflow (and run and attempt)."""
+        repository = run.get('repository') if isinstance(run.get('repository'), dict) else {}
+        owner = repository.get('owner') if isinstance(repository.get('owner'), dict) else {}
+        if not (type(run.get('id')) is int and type(run.get('run_attempt')) is int
+                and run.get('path') == workflow and repository.get('full_name') == self.producer.repository
+                and repository.get('id') == self.producer.repository_id
+                and owner.get('id') == self.producer.owner_id
+                and (run_id is None or run['id'] == run_id)
+                and (attempt is None or run['run_attempt'] == attempt)):
+            raise RecordIntegrityError('a run of another context')
+        return run
+
+
+def _run_fact(run, link):
+    # A listed run is described by its latest attempt; ``earlier_attempts_not_read`` says how many
+    # attempts came before it. An earlier attempt is read only when a receipt names it.
+    fact = {'run': run['id'], 'attempt': run['run_attempt'], 'linked_by': [link]}
+    if link == 'RUN_NAME_LABEL':
+        fact['earlier_attempts_not_read'] = run['run_attempt'] - 1
+    fact.update({name: run.get(name) if isinstance(run.get(name), str) else None for name in _RUN_FIELDS})
+    return fact
+
+
+def _labels(step, release_id, unit):
+    """The run name each workflow gives a run of this cycle: a label, not a proof. The sign label names
+    the build run without its attempt, so it does not tell two attempts of the same build apart."""
+    release, run = str(release_id), release_id.build.run
+    return {'sign': (f'sign DEV {unit} build {run}', False),
+            'register': (f'register DEV Release {release}', False),
+            'approve': (f'approve DEV Release {release}', False),
+            'promote': (f'promote DEV {release} window ', True),
+            'independent_read': (f'independent DEV release {release}', False)}[step]
+
+
+def observe(request, configuration, producer, *, binding, identity, s3, ecr, github,
+            clock=reader._now, budget=200):
+    """The facts of one cycle over injected transports; the same code runs over the offline models."""
+    trace = reader.Trace(request, configuration.region, clock)
+    release_id, units = request.release_id, request.units
+    report = dict(record='cycle-observation', schema_version=1, environment='DEV',
+                  cycle=dict(release=str(release_id), build_run=release_id.build.run,
+                             build_attempt=release_id.build.attempt, units=[str(unit) for unit in units]),
+                  observer=dict(run=request.observer_run, sha=request.observer_sha),
+                  identity=dict(binding=binding, judgement=None, account_matches_expected=False,
+                                proves_pipeline_role_permission=False),
+                  started_at=clock(), reads=trace.rows, checks=[], units=[], complete=False, consistent=False,
+                  temporal_consistency='SEQUENTIAL_NON_ATOMIC', grants_promotion_authorization=False,
+                  signature_verification_performed=False, iam_read_only=False,
+                  region=configuration.region, account='[REDACTED]')
+
+    def check(name, matches):
+        report['checks'].append(dict(check=name, matches=bool(matches)))
+
+    def read(service, operation, subject, function, **kwargs):
+        position = len(trace.rows)
+        value = trace.read(service, operation, subject, function, **kwargs)
+        result = trace.rows[position]['result']
+        if result == ABSENT:
+            # The journal of #125 names one raw absence, the S3 one. When the ECR adapter concludes that
+            # ``stable`` is absent, it did so from the exact pair (400, ImageNotFoundException) of its
+            # DescribeImages (CL-13 §5): that request is the confirmed absence, said with its reason.
+            for row in trace.rows[position + 1:]:
+                if (row['raw'], row['service'], row['operation'], row['result']) == (
+                        True, 'ecr', 'DescribeImages', UNKNOWN) and 'reason' not in row:
+                    row.update(result=ABSENT, reason='ADAPTER_CONFIRMED_ABSENCE')
+        return value, result
+
+    def finish():
+        report['completed_at'] = clock()
+        check('observation_interval', reader._interval(report['started_at'], report['completed_at']))
+        counts = {}
+        for row in trace.rows:
+            counts[row['result']] = counts.get(row['result'], 0) + 1
+        report['read_classes'] = dict(sorted(counts.items()))
+        report['complete'] = bool(trace.rows) and all(row['result'] in CONCLUDED for row in trace.rows)
+        report['consistent'] = all(row['matches'] for row in report['checks'])
+        report['exit_code'] = 0 if report['complete'] and report['consistent'] else 1
+        return report
+
+    # --- identity: the environment binding of every AWS reading that follows ---------------------
+    answer, _ = read('sts', 'GetCallerIdentity', 'DEV caller', identity, raw=True)
+    judged = judge_identity(answer, configuration)
+    same_account = judged.observed is not None and judged.observed.account == configuration.account
+    is_role = judged.result is PreflightResult.MATCH
+    accepted = is_role if binding == ROLE else (
+        same_account and judged.result in (PreflightResult.MATCH, PreflightResult.MISMATCH))
+    report['identity'].update(judgement=judged.result.value, account_matches_expected=same_account,
+                              proves_pipeline_role_permission=binding == ROLE and is_role)
+    check('caller_bound_to_configured_destination', accepted)
+    if not accepted:
+        if trace.rows[-1]['result'] == FOUND:
+            trace.rows[-1].update(result=UNKNOWN, reason='DESTINATION_MISMATCH')
+        return finish()   # nothing else is read after a mismatch, a denial or an unanswered identity
+
+    # --- GitHub: the build attempt, its jobs, and the runs of the other workflows ----------------
+    hub = _GitHub(github, trace, producer, budget)
+    build = release_id.build
+    exact = f'{hub.base}/runs/{build.run}/attempts/{build.attempt}'
+    origin, origin_read = read('github', 'build_attempt', str(release_id),
+                               lambda: hub.bound(hub.get(exact)[0], WORKFLOWS['build'], build.run, build.attempt))
+    latest, latest_read = read('github', 'build_run', str(build.run),
+                               lambda: hub.bound(hub.get(f'{hub.base}/runs/{build.run}')[0], WORKFLOWS['build'],
+                                                 build.run))
+    jobs, jobs_read = read('github', 'build_jobs', str(release_id), lambda: hub.listing(exact + '/jobs', 'jobs'))
+    stored, stored_read = read('github', 'build_artifacts', str(build.run),
+                               lambda: hub.listing(f'{hub.base}/runs/{build.run}/artifacts', 'artifacts'))
+    # The evidence artifacts of the build run, by name, size and the SHA-256 GitHub gives the archive.
+    # Their content is not downloaded here, so the published image digest is not read from them.
+    artifacts_fact = dict(read=stored_read, artifacts=sorted((dict(
+        name=item.get('name'), bytes=item.get('size_in_bytes'), archive_digest=item.get('digest'),
+        expired=item.get('expired'), created_at=item.get('created_at')) for item in stored or ()),
+        key=lambda item: str(item['name'])))
+    build_fact = dict(runs_read=origin_read, runs=[_run_fact(origin, 'RUN_ID')] if origin else [],
+                      latest_attempt=dict(read=latest_read, attempt=latest['run_attempt'] if latest else None),
+                      evidence_artifacts=artifacts_fact)
+    check('build_run_head_is_source_sha', origin is None or origin.get('head_sha') == request.source_sha)
+    job_facts = {step: dict(read=jobs_read if jobs is None else ABSENT) for step in ('build', 'scan', 'publish')}
+    for job in jobs or ():
+        for step in BUILD_JOBS.get(job.get('name'), ()):
+            job_facts[step] = dict(read=FOUND, name=job['name'], **{
+                name: job.get(name) if isinstance(job.get(name), str) else None
+                for name in ('status', 'conclusion', 'started_at', 'completed_at')})
+    since = origin.get('created_at') if origin and isinstance(origin.get('created_at'), str) else None
+    query = '&created=' + quote('>=' + since, safe='') if since else ''
+    listings = {}
+    for step in ('sign', 'register', 'approve', 'promote', 'independent_read'):
+        path = f'{hub.base}/workflows/{WORKFLOWS[step].rpartition("/")[2]}/runs'
+        runs, result = read('github', 'runs', step,
+                            lambda p=path, s=step: tuple(hub.bound(run, WORKFLOWS[s])
+                                                         for run in hub.listing(p, 'workflow_runs', query)))
+        listings[step] = (runs, result)
+
+    def labelled(step, unit):
+        runs, result = listings[step]
+        if runs is None:
+            return dict(runs_read=result, runs=[])
+        text, prefix = _labels(step, release_id, unit)
+        chosen = [run for run in runs if isinstance(run.get('display_title'), str) and (
+            run['display_title'].startswith(text) if prefix else run['display_title'] == text)]
+        chosen.sort(key=lambda run: run['id'])
+        return dict(runs_read=FOUND if chosen else ABSENT,
+                    runs=[_run_fact(run, 'RUN_NAME_LABEL') for run in chosen])
+
+    # --- S3 and ECR, through the existing adapters ----------------------------------------------
+    observed_s3, observed_ecr = reader.ReadTransport(s3, trace), reader.ReadTransport(ecr, trace)
+    releases = S3ReleaseRecords(observed_s3, Environment.DEV)
+    receipts, states = S3TerminalReceipts(observed_s3), S3UnitStates(observed_s3)
+    ref = ReleaseRef(producer, release_id)
+    record, record_read = read('s3', 'release_record', str(release_id), lambda: releases.release_record(ref),
+                               absent=lambda value: value is None)
+    approval, approval_read = read('s3', 'approval_record', str(release_id),
+                                   lambda: releases.approval_record(ref, Environment.DEV),
+                                   absent=lambda value: value is None)
+    release = record.release if record is not None else None
+    images = {image.artifact: image.digest for image in release.images} if release else {}
+    register = dict(read=record_read)
+    if release is not None:
+        provenance = record.provenance
+        register.update(source_sha=release.source_sha, units=[str(unit) for unit in release.units],
+                        images=dict(sorted(images.items())), source_run=provenance.get('source_run'),
+                        source_attempt=provenance.get('source_attempt'))
+        check('release_source_sha', release.source_sha == request.source_sha)
+        check('release_source_run_attempt', provenance.get('source_run') == str(build.run)
+              and provenance.get('source_attempt') == str(build.attempt))
+    approve = dict(read=approval_read)
+    if approval is not None:
+        approve.update(binds_release=approval.approval.release == ref,
+                       approved_at=approval.approval.approved_at.isoformat())
+        check('approval_binds_release', approval.approval.release == ref)
+    artifacts = tuple(member for unit in units for member in unit.unit.members)
+    destination = RegistryDestination(Environment.DEV, configuration.account, configuration.region,
+                                      tuple((a, configuration.registry.repository_prefix + a) for a in artifacts),
+                                      observed_ecr)
+    index_reader, registry = EcrIndexReader((destination,)), EcrImageRegistry((destination,))
+
+    def signature(unit):
+        if record is None:
+            return dict(read=NOT_READ, reason='NO_RELEASE_RECORD')
+        value = record.provenance.get('signature') if len(release.units) == 1 else (
+            record.provenance.get('signatures') or {}).get(str(unit))
+        return dict(read=FOUND if isinstance(value, str) else ABSENT, origin='RELEASE_RECORD_PROVENANCE',
+                    reference_sha256=hashlib.sha256(value.encode()).hexdigest() if isinstance(value, str) else None)
+
+    def image(artifact):
+        fact = dict(repository=destination.repository_of(artifact), digest=images.get(artifact))
+        if artifact not in images:
+            # The digest of a publication is only known from the release record here (the publish
+            # evidence artifact is listed, not opened): without it the index cannot be asked, which
+            # says nothing about the publication itself.
+            fact.update(read=NOT_READ, reason='NO_DIGEST_SOURCE', platforms={}, manifests={})
+            return fact
+        platforms, result = read('ecr', 'index_by_digest', artifact,
+                                 lambda: index_reader.manifest_digests(Environment.DEV, artifact, images[artifact]),
+                                 absent=lambda value: value == {})
+        fact.update(read=result, digest_origin='RELEASE_RECORD', platforms=dict(sorted((platforms or {}).items())),
+                    manifests={})
+        if platforms is not None:
+            check('platforms:' + artifact, set(platforms) == reader.PLATFORMS)
+        for platform, digest in sorted((platforms or {}).items()):
+            fact['manifests'][platform] = read(
+                'ecr', 'platform_manifest', artifact + ':' + platform,
+                lambda d=digest: reader._child(observed_ecr, destination, artifact, d))[1]
+        return fact
+
+    def promotion(unit):
+        history, result = read('s3', 'receipt_history', str(unit), lambda: receipts.history(Environment.DEV, unit),
+                               absent=lambda value: value == ())
+        fact = dict(history_read=result, receipts=[], states={}, stable={})
+        for receipt in history or ():
+            if receipt.release != ref:
+                continue
+            events, events_read = read('s3', 'events', f'{unit}:{receipt.op_id}',
+                                       lambda r=receipt: receipts.evidence(Environment.DEV, unit, r.op_id),
+                                       absent=lambda value: value == ())
+            digests = dict(receipt.digests)
+            fact['receipts'].append(dict(
+                op_id=str(receipt.op_id), run=receipt.op_id.run.run, attempt=receipt.op_id.run.attempt,
+                status=receipt.status.value, completed_at=receipt.completed_at.isoformat(),
+                failed_phase=getattr(receipt.failed_phase, 'value', receipt.failed_phase),
+                digests=dict(sorted(digests.items())),
+                events=dict(read=events_read, kinds=sorted(event.kind.value for event in events or ()))))
+            check(f'receipt_digests:{unit}:{receipt.op_id}', all(
+                images.get(artifact) == digest for artifact, digest in digests.items()) or not images)
+        for artifact in unit.unit.members:
+            state, state_read = read('s3', 'state', artifact, lambda a=artifact: states.read(Environment.DEV, a),
+                                     absent=lambda value: value is None)
+            fact['states'][artifact] = dict(read=state_read) if state is None else dict(
+                read=state_read, digest=state.digest, hold=state.hold is not None,
+                current=str(state.current.release_id) if state.current is not None else None,
+                current_is_release=state.current == ref,
+                watermark=str(state.watermark.release.release_id) if state.watermark is not None else None)
+            stable, stable_read = read('ecr', 'stable', artifact,
+                                       lambda a=artifact: registry.read_stable(Environment.DEV, a),
+                                       absent=lambda value: value.digest is None)
+            fact['stable'][artifact] = dict(read=stable_read, digest=getattr(stable, 'digest', None),
+                                            is_release_digest=stable is not None and artifact in images
+                                            and stable.digest == images[artifact])
+        return fact
+
+    for unit in units:
+        if release is not None:
+            check('unit_in_release:' + str(unit), unit in release.units)
+        promote = labelled('promote', unit)
+        promote.update(promotion(unit))
+        known = {(run['run'], run['attempt']): run for run in promote['runs']}
+        for receipt in promote['receipts']:
+            if (receipt['run'], receipt['attempt']) in known:
+                known[receipt['run'], receipt['attempt']]['linked_by'].append('RECEIPT_OP_ID')
+            else:   # the receipt names an attempt the labelled listing did not give: read that exact attempt
+                path = f'{hub.base}/runs/{receipt["run"]}/attempts/{receipt["attempt"]}'
+                run, result = read('github', 'promote_attempt', receipt['op_id'],
+                                   lambda p=path, r=receipt: hub.bound(hub.get(p)[0], WORKFLOWS['promote'],
+                                                                       r['run'], r['attempt']))
+                promote['runs'].append(_run_fact(run, 'RECEIPT_OP_ID') if run else dict(
+                    run=receipt['run'], attempt=receipt['attempt'], linked_by=['RECEIPT_OP_ID'], read=result))
+        sign = labelled('sign', unit)
+        sign.update(signature=signature(unit), signature_verification_performed=False)
+        steps = dict(
+            build=dict(build_fact, job=job_facts['build'], granularity='JOB_BUILD_AND_SCAN'),
+            scan=dict(build_fact, job=job_facts['scan'], granularity='JOB_BUILD_AND_SCAN'),
+            publish=dict(build_fact, job=job_facts['publish'],
+                         images={artifact: image(artifact) for artifact in unit.unit.members}),
+            sign=sign,
+            register=dict(labelled('register', unit), record=register),
+            approve=dict(labelled('approve', unit), record=approve),
+            promote=promote,
+            independent_read=labelled('independent_read', unit))
+        report['units'].append(dict(unit=str(unit), members=list(unit.unit.members), steps=steps))
+    report['sha_roles'] = dict(
+        source=dict(expected=request.source_sha, build_run_head=origin.get('head_sha') if origin else None,
+                    release_record=release.source_sha if release else None),
+        observer=request.observer_sha,
+        **{step: sorted({run['head_sha'] for unit in report['units'] for run in unit['steps'][step]['runs']
+                         if run.get('head_sha')}) for step in ('sign', 'register', 'approve', 'promote',
+                                                                'independent_read')})
+    return finish()
+
+
+# --- the text of one identity policy against what this observer uses ---------------------------------
+
+def canonical_policy(document):
+    """The canonical bytes of CL-10 §4.10 (scalars as lists, sorted lists, statements by Sid)."""
+    def normal(value, key=None):
+        if isinstance(value, dict):
+            return {name: normal([item] if name in ('Action', 'Resource', 'NotAction', 'NotResource')
+                                 and isinstance(item, str) else item, name) for name, item in value.items()}
+        if isinstance(value, list):
+            items = [normal(item) for item in value]
+            return sorted(set(items), key=lambda text: text.encode()) if all(
+                isinstance(item, str) for item in items) else items
+        return value
+    document = normal(document)
+    statements = document.get('Statement')
+    document['Statement'] = sorted([statements] if isinstance(statements, dict) else statements,
+                                   key=lambda statement: statement.get('Sid', ''))
+    return json.dumps(document, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+
+
+def _glob(pattern, text, *, fold=False):
+    expression = re.escape(pattern).replace(r'\*', '.*').replace(r'\?', '.')
+    return re.fullmatch(expression, text, re.IGNORECASE if fold else 0) is not None
+
+
+def permissions(policy, configuration, artifacts, seen=None):
+    """Each (action, resource) this observer needs: COVERED, MISSING, DENIED or NOT_EVALUATED."""
+    statements = policy.get('Statement') if isinstance(policy, dict) else None
+    statements = [statements] if isinstance(statements, dict) else statements
+    if not (isinstance(statements, list) and all(isinstance(item, dict) for item in statements)):
+        raise ValueError('not a policy document')
+    bucket = 'arn:aws:s3:::' + configuration.records.bucket
+    resources = {
+        'records-bucket': [bucket],
+        'records-object': [f'{bucket}/v2/DEV/{space}/x' for space in RECORD_SPACES],
+        'image-repository': [f'arn:aws:ecr:{configuration.region}:{configuration.account}:repository/'
+                             f'{configuration.registry.repository_prefix}{artifact}' for artifact in artifacts],
+    }
+
+    def strings(statement, key):
+        value = statement.get(key)
+        return [value] if isinstance(value, str) else value if isinstance(value, list) else []
+
+    def judge(action, resource):
+        allowed, unclear = [], False
+        for statement in statements:
+            plain = not ({'Condition', 'NotAction', 'NotResource', 'Principal', 'NotPrincipal'} & set(statement))
+            matches = (any(_glob(pattern, action, fold=True) for pattern in strings(statement, 'Action'))
+                       and any(_glob(pattern, resource) for pattern in strings(statement, 'Resource')))
+            if statement.get('Effect') == 'Deny' and plain and matches:
+                return 'DENIED', [statement.get('Sid')]
+            if not plain and (matches or {'NotAction', 'NotResource'} & set(statement)):
+                unclear = True   # a condition or a negated element this reader does not evaluate
+            elif statement.get('Effect') == 'Allow' and matches:
+                allowed.append(statement.get('Sid'))
+        if unclear:
+            return 'NOT_EVALUATED', []
+        return ('COVERED', allowed) if allowed else ('MISSING', [])
+
+    rows = []
+    for service, operation, action, kind in IAM_REQUIREMENTS:
+        results = [judge(action, resource) for resource in resources[kind]]
+        worst = next((name for name in ('DENIED', 'NOT_EVALUATED', 'MISSING')
+                      if any(result == name for result, _ in results)), 'COVERED')
+        rows.append(dict(operation=f'{service} {operation}', action=action, resource_class=kind,
+                         resources=len(results), result=worst,
+                         statements=sorted({sid for _, sids in results for sid in sids if isinstance(sid, str)})))
+    mapped = {f'{service} {operation}' for service, operation, _, _ in IAM_REQUIREMENTS} | {
+        'sts GetCallerIdentity', 'sts AssumeRoleWithWebIdentity'}
+    unmapped = sorted(set(seen or ()) - mapped)
+    gaps = [row for row in rows if row['result'] != 'COVERED']
+    return dict(record='cycle-observer-permissions', schema_version=1, environment='DEV',
+                policy_sha256=hashlib.sha256(canonical_policy(policy)).hexdigest(), statements=len(statements),
+                requirements=rows, unmapped_operations=unmapped, gap=bool(gaps or unmapped),
+                evaluated='IDENTITY_POLICY_TEXT_ONLY', exit_code=1 if gaps or unmapped else 0)
+
+
+# --- the real transports and the command line --------------------------------------------------------
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+_PATH = re.compile(r'/repos/' + re.escape(REPOSITORY) + r'/actions/(?:workflows/[a-z0-9-]+\.yml/runs|runs/[1-9][0-9]*'
+                   r'(?:/artifacts|/attempts/[1-9][0-9]*(?:/jobs)?)?)(?:\?[A-Za-z0-9_=&%.-]*)?')
+
+
+def github_transport(token):
+    """GET of the Actions read endpoints only: bounded answer, no redirect, no retry, no error text."""
+    opener = build_opener(_NoRedirect())
+
+    def get(path):
+        if _PATH.fullmatch(path) is None:
+            raise ValueError('non-read GitHub endpoint refused')
+        request = Request('https://api.github.com' + path, method='GET', headers={
+            'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'factory-cycle-observer'})
+        try:
+            with opener.open(request, timeout=30) as response:
+                body = response.read(4_000_001)
+                length = response.headers.get('Content-Length')
+                if len(body) > 4_000_000 or (length is not None and (not length.isdigit() or int(length) != len(body))):
+                    raise reader.IncompleteRead('incomplete response bytes')
+                headers = {'link': response.headers['Link']} if response.headers.get('Link') else {}
+                return Response(response.status, headers, body)
+        except HTTPError as error:
+            return Response(error.code, {}, b'')
+        except (OSError, URLError, HTTPIncompleteRead):
+            raise reader.IncompleteRead('GitHub response unavailable or incomplete') from None
+    return get
+
+
+def local_session(profile, region):
+    """A session of an explicitly named local profile, pinned as the driver pins its own (CL-09 §4.4).
+
+    ``drivers.sts.open_session`` refuses ``default`` by contract; this is the local, read-only entry the
+    owner authorizes by naming the profile, and its report never claims the pipeline role."""
+    import boto3
+    import botocore.credentials
+    import botocore.session
+    from distroless_factory.drivers import sts
+    core = botocore.session.Session(profile=profile)
+    for name, value in sts.session_variables(region).items():
+        core.set_config_variable(name, value)
+    core.set_default_client_config(sts.client_config(region))
+    resolver = botocore.credentials.create_credential_resolver(core, region_name=region)
+    for name in NOT_THE_PROFILE:
+        resolver.remove(name)
+    core.register_component('credential_provider', resolver)
+    return boto3.session.Session(botocore_session=core)
+
+
+def _units(text):
+    units = [UnitId.parse(name) for name in text.split()]
+    if not units or len(set(units)) != len(units):
+        raise ValueError('nonempty distinct catalog units required')
+    return tuple(sorted(units, key=lambda unit: unit.position))
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(prog='cycle_observer.py')
+    commands = parser.add_subparsers(dest='command', required=True)
+    look = commands.add_parser('observe')
+    for name in ('config', 'config-sha256', 'release', 'source-sha', 'units', 'out'):
+        look.add_argument('--' + name, required=True)
+    look.add_argument('--identity', required=True, choices=('role', 'local'))
+    look.add_argument('--profile', default='')
+    look.add_argument('--observer-run', default=None)
+    look.add_argument('--observer-sha', default=None)
+    look.add_argument('--budget', type=int, default=200)
+    compare = commands.add_parser('permissions')
+    for name in ('config', 'policy-file', 'out'):
+        compare.add_argument('--' + name, required=True)
+    compare.add_argument('--units', default='')
+    compare.add_argument('--observation', default='')
+    args = parser.parse_args(argv)
+    if args.command == 'observe':
+        args.release_id = ReleaseId.parse(args.release)
+        if not (SHA.fullmatch(args.source_sha) and HEX.fullmatch(args.config_sha256) and 1 <= args.budget <= 1000
+                and (args.observer_sha is None or SHA.fullmatch(args.observer_sha))
+                and (args.observer_run is None or re.fullmatch(r'r[1-9][0-9]*-a[1-9][0-9]*', args.observer_run))):
+            raise ValueError('invalid identity')
+        if (args.identity == 'local') != bool(args.profile):
+            raise ValueError('--profile names the local profile, exactly with --identity local')
+        args.units = _units(args.units)
+    return args
+
+
+def _write(path, document, secrets):
+    text = json.dumps(document, sort_keys=True, indent=2) + '\n'
+    if 'arn:aws' in text or any(secret and secret in text for secret in secrets):
+        raise ValueError('an identifier would be published')
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding='utf-8')
+
+
+def main(argv):
+    try:
+        args = arguments(argv)
+        configuration, digest = load_configuration(args.config)
+        dev = next(item for item in configuration.environments if item.environment is Environment.DEV)
+        if dev.records.base_prefix != '' or dev.region != 'us-east-1' or dev.registry.repository_prefix != 'image-base-':
+            raise ValueError('configuration does not match the DEV destination')
+        secrets = (dev.account, dev.role_arn, dev.role_arn.rpartition('/')[2], dev.records.bucket)
+        if args.command == 'permissions':
+            from distroless_factory.catalog.units import canonical_units
+            units = _units(args.units) if args.units else tuple(UnitId.of(unit) for unit in canonical_units())
+            seen = json.loads(Path(args.observation).read_text(encoding='utf-8'))['guard']['seen'] \
+                if args.observation else None
+            policy = json.loads(Path(args.policy_file).read_text(encoding='utf-8'))
+            result = permissions(policy, dev, tuple(m for unit in units for m in unit.unit.members), seen)
+            result['config_sha256'] = digest
+            _write(args.out, result, secrets)
+            print(json.dumps(dict(gap=result['gap'], requirements=len(result['requirements']),
+                                  exit_code=result['exit_code'])))
+            return result['exit_code']
+        if digest != args.config_sha256:
+            raise ValueError('configuration is not the declared one')
+        from distroless_factory.adapters.file_policies import FilePolicies
+        from distroless_factory.drivers.policy_files import PolicyDirectory
+        policies = FilePolicies(PolicyDirectory(Path(args.config).parent / dev.policies_dir))
+        producers = [p for p in policies.accepted_producers() if p.repository == REPOSITORY]
+        if len(producers) != 1 or not os.environ.get('GITHUB_TOKEN'):
+            raise ValueError('one accepted producer and GitHub read credential required')
+        local = args.identity == 'local'
+        allowed = dict(READ_OPERATIONS, sts=frozenset({'GetCallerIdentity'})) if local else READ_OPERATIONS
+        guard = _sibling('health_collect_guard').install(allowed)   # before drivers, sessions and clients
+        from distroless_factory.drivers import ecr, s3, sts
+        session = local_session(args.profile, dev.region) if local else sts.open_session(dev.profile, dev.region)
+        storage = s3.S3Transport(s3.new_s3_client(session, dev.region), bucket=dev.records.bucket,
+                                 expected_owner=dev.account, region=dev.region)
+        registry = ecr.Boto3EcrTransport(ecr.new_ecr_client(session, dev.region), region=dev.region)
+        report = observe(args, dev, producers[0], binding=LOCAL if local else ROLE,
+                         identity=lambda: sts.caller_identity(session, dev.region), s3=storage, ecr=registry,
+                         github=github_transport(os.environ['GITHUB_TOKEN']), budget=args.budget)
+        report['guard'] = dict(allowed={service: sorted(names) for service, names in sorted(allowed.items())},
+                               seen=sorted({f'{service} {operation}' for service, operation in guard.seen}),
+                               refused=[f'{service} {operation}' for service, operation in guard.refused])
+        report['config_sha256'] = digest
+        if guard.refused:
+            report.update(complete=False, exit_code=1)
+        _write(args.out, report, secrets)
+        print(json.dumps(dict(complete=report['complete'], consistent=report['consistent'],
+                              reads=len(report['reads']), classes=report.get('read_classes'),
+                              exit_code=report['exit_code'])))
+        return report['exit_code']
+    except (Exception, SystemExit):
+        print('cycle observation refused: invalid invocation/configuration or unavailable observer', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))
