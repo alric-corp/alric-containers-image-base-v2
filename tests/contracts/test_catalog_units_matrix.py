@@ -199,12 +199,16 @@ class CatalogUnitsMatrixTests(unittest.TestCase):
                     self.assertEqual((destination.stable(), destination.world.writes()), ({}, []))
 
     def test_a_release_of_two_units_is_not_registered(self):
+        # F-1 (#117): what is refused is the --record of two units in the form of one unit, with the
+        # single ``signature`` this destination writes. A release of two or more units carries
+        # ``signatures``, one entry per unit (tests/unit/test_cli_writers_multiunidade.py).
         first, second = list(cells())[:2]
         destination = Destination()
         code, report = destination.register(first[1], first[2] + second[2])
-        self.assertNotEqual(code, 0)
+        self.assertEqual(code, 2)
         self.assertIsNone(report['write']['outcome'])
-        self.assertIn('exactly one canonical unit', report['write']['detail'])
+        self.assertIn('its provenance carries signatures, one entry per unit, not signature',
+                      report['write']['detail'])
         self.assertEqual(list(destination.bucket.versions), [])
 
 

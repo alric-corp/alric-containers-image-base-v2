@@ -11,15 +11,18 @@
 # One job, the only one that may request an OIDC token, assumes the external operator role and,
 # in order: verifies the actor, reads this run's run_started_at (the approval instant, from the
 # Actions API, not a typed input), then runs distroless-factory approve, which re-reads the Release
-# by the exact identifier and refuses, before any write, if it is absent, not one unit of the
+# by the exact identifier and refuses, before any write, if it is absent, not made of units of the
 # catalog, or if the digests dispatched are not exactly the digests of its members; only then
 # writes the approval create-once and reads it back. No recurring schedule.
 #
 # No unit and no member is written here. The dispatch gives one NAME=DIGEST pair per member, and
-# pipeline/scripts/catalog_unit.py asks the installed CLI for the unit those names form, before any
-# token is requested: a member missing, a name of another unit or outside the catalog, a name twice
-# or a malformed digest stops the job there. The CLI then derives the unit from the registered
-# Release and checks the same pairs against it.
+# pipeline/scripts/catalog_unit.py asks the installed CLI for the units those names form, before any
+# token is requested: a unit named in part, a name outside the catalog, a name twice or a malformed
+# digest stops the job there. The names may be the members of one whole unit or of several: a
+# release of two or more units is approved with the digest of every member of every unit (CL-12
+# recorte DEV §4.4; F-1, #117), and the approval is of the release, never of a unit. The CLI then
+# derives the units from the registered Release and checks the same pairs against it: names that
+# are whole units but not exactly the members of that Release are refused there, before any write.
 name: Approve DEV Release (manual dispatch)
 
 run-name: approve DEV Release ${{ inputs.release }}
@@ -183,17 +186,18 @@ jobs:
       - name: Check the dispatched digests against the catalog of the installed CLI
         timeout-minutes: 5
         run: |
-          # The unit is the one whose members are exactly the names dispatched (units validate of
-          # the installed CLI); the pairs come back one per line, in catalog order. Nothing is
-          # written and no token exists yet. What this does not cover: the catalog is the one of
-          # the CLI of the dispatched commit, and the registered Release is checked by the approve.
+          # The names dispatched must be exactly the members of whole units of the catalog, one
+          # unit or several (units validate of the installed CLI); the pairs come back one per
+          # line, in catalog order. Nothing is written and no token exists yet. What this does not
+          # cover: the catalog is the one of the CLI of the dispatched commit, and whether these
+          # units are the ones of the registered Release is checked by the approve.
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/unit"
           python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" digests \
             "$base/venv/bin/distroless-factory" - "$DISPATCH_DIGESTS" > "$base/unit/digests" \
-            || fail "the dispatched digests are not exactly the member digests of one unit of the catalog"
+            || fail "the dispatched digests are not exactly the member digests of whole units of the catalog"
           [ -s "$base/unit/digests" ] || fail "no member digest was resolved"
           echo "member digests accepted for $(wc -l < "$base/unit/digests" | tr -d ' ') member(s)"
 
@@ -401,9 +405,9 @@ jobs:
           cd "$base/run"
           rc=0
           # approve re-reads the Release by the exact identifier and refuses, before any write, if
-          # it is not one unit of the catalog, if a member has no digest or a name is not a member,
-          # or if a digest differs from the registered one. One --member-digest per pair checked
-          # above. The approver is login:actor_id.
+          # it is not made of units of the catalog, if a member of any of its units has no digest
+          # or a name is not a member, or if a digest differs from the registered one. One
+          # --member-digest per pair checked above. The approver is login:actor_id.
           member_digests=()
           while IFS= read -r pair; do
             member_digests+=(--member-digest "$pair")

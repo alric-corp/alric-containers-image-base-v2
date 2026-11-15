@@ -590,14 +590,19 @@ class ApproveGuardsBeyondTheCodecTests(unittest.TestCase):
         return ReleaseRecord(item, provenance(REF)), [unit.unit_id for unit in units]
 
     def test_a_release_of_two_units_is_refused_whatever_the_digests_given(self):
+        # The id of this test is kept; what it holds changed with the F-1 (#117): "whatever the digests"
+        # is now whatever digests of one unit alone. CL-12 recorte DEV §4.4: an approval needs one digest
+        # per member of every unit. The digests of one unit alone are refused, with the members
+        # missing named; every member given is accepted (tests/unit/test_cli_writers_multiunidade.py).
         record, units = self.two_units()
         every = pairs_of(record.release)
-        for name, pairs in (('every member of the two units', every),
-                            ('the members of the first unit', every[:2]),
-                            ('the members of the second unit', every[2:])):
+        expected = ' and '.join(name for name, _ in every)
+        for name, pairs, missing in (('the members of the first unit', every[:2], every[2:]),
+                                     ('the members of the second unit', every[2:], every[:2])):
             with self.subTest(digests=name):
                 self.refused(member_argv(pairs), record,
-                             f'the registered release has the units {units}, and an approval binds exactly one unit')
+                             f'the units {", ".join(units)} have the members {expected}; digest missing for '
+                             f'{[member for member, _ in missing]}, not a member: []')
 
     def test_the_aliases_refuse_a_release_of_two_units_with_the_text_of_before(self):
         record, units = self.two_units()

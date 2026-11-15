@@ -295,15 +295,20 @@ class UnitOfTheDigestsTests(unittest.TestCase):
             expected = [f'{name}={digest(index + 1)}' for index, name in enumerate(members)]
             for name, text in (('catalog order', ' '.join(expected)), ('reversed', ' '.join(reversed(expected)))):
                 with self.subTest(unit=unit, text=name):
-                    self.assertEqual(catalog_unit.unit_of(real, text), (unit, members))
+                    self.assertEqual(catalog_unit.units_of(real, text), [(unit, members)])
                     code, out, err = run_main(['digests', 'cli', '-', text], real)
                     self.assertEqual((code, out, err), (0, ''.join(f'{item}\n' for item in expected), ''))
 
     def test_names_that_are_not_the_members_of_one_unit_are_refused(self):
+        # The id of this test is kept; the rule is now "of whole units", one or several.
+        # F-1 (#117, CL-12 recorte DEV §4.4): the names of a dispatch without a unit may be the
+        # members of several whole units, so "the members of two units" is no longer refused (see
+        # SeveralUnitsOfTheDigestsTests). A unit named in part still is.
         unit, members = PAIR
         cases = {
             'a member less': (text_of(members[:-1]), 'INCOMPLETE_UNIT'),
-            'the members of two units': (text_of(members + OTHER[1]), 'exactly one unit'),
+            'a unit and a part of another': (text_of(members + OTHER[1][:-1]), 'INCOMPLETE_UNIT')
+            if len(OTHER[1]) > 1 else (text_of(members[:-1]), 'INCOMPLETE_UNIT'),
             'a name outside the catalog': (text_of(members + (OUTSIDE,)), 'UNKNOWN_NAME'),
             'only a name outside the catalog': (text_of((OUTSIDE,)), 'UNKNOWN_NAME'),
             'no name': ('', 'the digests name no member'),
@@ -313,7 +318,7 @@ class UnitOfTheDigestsTests(unittest.TestCase):
         for name, (text, reason) in cases.items():
             with self.subTest(case=name):
                 with self.assertRaisesRegex(Refused, reason):
-                    catalog_unit.unit_of(real, text)
+                    catalog_unit.units_of(real, text)
                 code, out, err = run_main(['digests', 'cli', '-', text], real)
                 self.assertEqual((code, out), (1, ''))
                 self.assertRegex(err, reason)
@@ -322,7 +327,7 @@ class UnitOfTheDigestsTests(unittest.TestCase):
         for text in (f'{PAIR[1][0]}=x', f'$(id)={digest(1)}', f'{PAIR[1][0]}={digest(1)} {PAIR[1][0]}={digest(1)}', ''):
             with self.subTest(text=text):
                 with self.assertRaises(Refused):
-                    catalog_unit.unit_of(never, text)
+                    catalog_unit.units_of(never, text)
 
     def test_a_units_list_that_disagrees_with_units_validate_is_refused(self):
         unit, members = PAIR
@@ -331,7 +336,158 @@ class UnitOfTheDigestsTests(unittest.TestCase):
             document['units'] = [item for item in document['units'] if item['unit_id'] != unit]
             return code, document
         with self.assertRaisesRegex(Refused, f'units list does not have the unit {unit}'):
-            catalog_unit.unit_of(doctored(listing=without), text_of(members))
+            catalog_unit.units_of(doctored(listing=without), text_of(members))
+
+
+class SeveralUnitsOfTheDigestsTests(unittest.TestCase):
+    """F-1 (#117): a dispatch without a unit may name the members of several whole units (§4.4)."""
+
+    def test_the_members_of_several_whole_units_are_taken_in_catalog_order(self):
+        every = [(unit, members) for unit, members in UNITS]
+        for name, chosen in (('two units', [PAIR, OTHER]), ('three units', every[:3]), ('the whole catalog', every)):
+            chosen = [item for item in every if item in chosen]             # catalog order
+            members = [member for _, names in chosen for member in names]
+            expected = [f'{member}={digest(index + 1)}' for index, member in enumerate(members)]
+            for order, text in (('catalog order', ' '.join(expected)), ('reversed', ' '.join(reversed(expected)))):
+                with self.subTest(units=name, text=order):
+                    self.assertEqual(catalog_unit.units_of(real, text), chosen)
+                    code, out, err = run_main(['digests', 'cli', '-', text], real)
+                    self.assertEqual((code, out, err), (0, ''.join(f'{item}\n' for item in expected), ''))
+
+    def test_a_unit_named_in_part_next_to_whole_units_is_refused(self):
+        unit, members = PAIR
+        for absent in OTHER[1]:
+            names = members + tuple(name for name in OTHER[1] if name != absent)
+            if len(names) == len(members):
+                continue                                                    # a unit of one member has no part
+            with self.subTest(absent=absent):
+                code, out, err = run_main(['digests', 'cli', '-', text_of(names)], real)
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn('INCOMPLETE_UNIT', err)
+
+    def test_a_named_unit_still_takes_only_its_own_members(self):
+        # ``digests <unit>`` is the mode of one unit, unchanged: the members of two units are refused.
+        unit, members = PAIR
+        code, out, err = run_main(['digests', 'cli', unit, text_of(members + OTHER[1])], real)
+        self.assertEqual((code, out), (1, ''))
+        self.assertIn('not a member', err)
+
+    def test_an_answer_of_units_validate_that_is_not_the_whole_units_asked_is_refused(self):
+        unit, members = PAIR
+        text = text_of(members + OTHER[1])
+
+        def one_unit_less(code, document):
+            document['units'] = document['units'][:1]
+            return code, document
+
+        def other_artifacts(code, document):
+            document['artifacts'] = list(reversed(document['artifacts']))
+            return code, document
+
+        def no_unit(code, document):
+            document.update(units=[], artifacts=[])
+            return code, document
+        for name, change in (('a unit less', one_unit_less), ('other artifacts', other_artifacts), ('no unit', no_unit)):
+            with self.subTest(answer=name):
+                with self.assertRaisesRegex(Refused, 'units validate did not return whole units for exactly'):
+                    catalog_unit.units_of(doctored(validation=change), text)
+
+
+class MembersOfUnitsTests(unittest.TestCase):
+    """F-1 (#117): the members of the two or more units a release-register dispatch names."""
+
+    def test_two_or_more_units_give_their_members_in_catalog_order(self):
+        for name, chosen in (('two units', [PAIR, OTHER]), ('three units', UNITS[:3]), ('the whole catalog', UNITS)):
+            chosen = [item for item in UNITS if item in chosen]
+            expected = ''.join(f'{member}\n' for _, names in chosen for member in names)
+            units = [unit for unit, _ in chosen]
+            for order, text in (('catalog order', ' '.join(units)), ('reversed', '  '.join(reversed(units)))):
+                with self.subTest(units=name, text=order):
+                    self.assertEqual(catalog_unit.named_units(real, text), chosen)
+                    self.assertEqual(run_main(['members-of-units', 'cli', text], real), (0, expected, ''))
+
+    def test_what_is_not_two_or_more_units_of_the_catalog_is_refused(self):
+        unit, members = PAIR
+        other = OTHER[0]
+        cases = {
+            'one unit': (unit, 'a release of one unit is dispatched with its unit, not as units'),
+            'no unit': ('', 'the units must be unit ids'),
+            'blanks only': ('   ', 'the units must be unit ids'),
+            'a unit twice': (f'{unit} {other} {unit}', f'the units name {unit} more than once'),
+            'a member': (f'{unit} {members[-1]}', f'{members[-1]} is a member of the unit {unit}, not a unit')
+            if len(members) > 1 else (f'{unit} {OUTSIDE}', f'{OUTSIDE} is not a unit of the catalog'),
+            'a name outside the catalog': (f'{unit} {OUTSIDE}', f'{OUTSIDE} is not a unit of the catalog'),
+            'an upper-case name': (f'{unit} {other.upper()}', 'the units must be unit ids'),
+            'a comma': (f'{unit},{other}', 'the units must be unit ids'),
+            'a command': (f'{unit} {other};id', 'the units must be unit ids'),
+        }
+        for name, (text, reason) in cases.items():
+            with self.subTest(units=name):
+                code, out, err = run_main(['members-of-units', 'cli', text], real)
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn(reason, err)
+                self.assertEqual(err.count('\n'), 1)
+
+    def test_the_shape_is_checked_before_the_cli_is_asked_anything(self):
+        for text in ('', PAIR[0], f'{PAIR[0]} {PAIR[0]}', f'{PAIR[0]} $(id)', None):
+            with self.subTest(text=text):
+                with self.assertRaises(Refused):
+                    catalog_unit.named_units(never, text)
+
+    def test_units_the_cli_does_not_validate_whole_are_refused(self):
+        def one_unit_less(code, document):
+            document['units'] = document['units'][:1]
+            return code, document
+        with self.assertRaisesRegex(Refused, 'units validate did not return whole units'):
+            catalog_unit.named_units(doctored(validation=one_unit_less), f'{PAIR[0]} {OTHER[0]}')
+
+
+class SignaturesTests(unittest.TestCase):
+    """F-1 (#117, CL-12 recorte DEV §4.3): one signature reference or ``null`` per unit of the dispatch."""
+
+    UNITS_TEXT = f'{PAIR[0]} {OTHER[0]}'
+    ORDER = [unit for unit, _ in UNITS if unit in (PAIR[0], OTHER[0])]
+
+    def test_every_unit_gets_its_reference_or_null_in_catalog_order(self):
+        first, second = self.ORDER
+        for name, pairs in (('a reference and null', [(first, 'sign-dev/run-1'), (second, 'null')]),
+                            ('null and a reference', [(first, 'null'), (second, 'sign-dev/run-1')]),
+                            ('the same run twice', [(first, 'run-1'), (second, 'run-1')]),
+                            ('a reference with an equals sign', [(first, 'run=1?a=b'), (second, 'null')]),
+                            ('the longest reference', [(first, 'x' * 512), (second, 'null')])):
+            expected = ''.join(f'{unit}={value}\n' for unit, value in pairs)
+            for order, given in (('catalog order', pairs), ('reversed', list(reversed(pairs)))):
+                with self.subTest(signatures=name, text=order):
+                    text = ' '.join(f'{unit}={value}' for unit, value in given)
+                    self.assertEqual(run_main(['signatures', 'cli', self.UNITS_TEXT, text], real), (0, expected, ''))
+
+    def test_signatures_that_are_not_one_per_unit_with_a_reference_are_refused(self):
+        first, second = self.ORDER
+        third = next(unit for unit, _ in UNITS if unit not in self.ORDER)
+        cases = {
+            'every unit null': (f'{first}=null {second}=null', 'the signatures name no reference'),
+            'a unit without a pair': (f'{first}=run-1', f"missing ['{second}'], not a unit []"),
+            'a pair of another unit': (f'{first}=run-1 {second}=null {third}=null', f"missing [], not a unit ['{third}']"),
+            'a pair of a member': (f'{first}=run-1 {second}=null {PAIR[1][-1]}=run-1', 'not a unit [')
+            if PAIR[1][-1] not in self.ORDER else (f'{first}=run-1', 'missing ['),
+            'a unit twice': (f'{first}=run-1 {second}=null {first}=run-2', f'the signatures name {first} more than once'),
+            'no pair': ('', 'missing ['),
+            'a pair without a value': (f'{first}= {second}=null', 'a signature pair is not UNIT=REFERENCE or UNIT=null'),
+            'a name alone': (f'{first} {second}=null', 'a signature pair is not UNIT=REFERENCE or UNIT=null'),
+            'a reference too long': (f'{first}={"x" * 513} {second}=null', 'a signature pair is not'),
+            'a reference that is not ASCII': (f'{first}=caf\u00e9 {second}=null', 'a signature pair is not'),
+        }
+        for name, (text, reason) in cases.items():
+            with self.subTest(signatures=name):
+                code, out, err = run_main(['signatures', 'cli', self.UNITS_TEXT, text], real)
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn(reason, err)
+                self.assertEqual(err.count('\n'), 1)
+
+    def test_the_units_are_checked_as_in_members_of_units(self):
+        code, out, err = run_main(['signatures', 'cli', PAIR[0], f'{PAIR[0]}=run-1'], real)
+        self.assertEqual((code, out), (1, ''))
+        self.assertIn('a release of one unit is dispatched with its unit, not as units', err)
 
 
 class AnyNumberOfMembersTests(unittest.TestCase):
@@ -376,7 +532,7 @@ class AnyNumberOfMembersTests(unittest.TestCase):
                 self.assertEqual(catalog_unit.members_of(ask, unit), members)
                 self.assertEqual(run_main(['members', 'cli', unit], ask),
                                  (0, ''.join(f'{name}\n' for name in members), ''))
-                self.assertEqual(catalog_unit.unit_of(ask, text), (unit, members))
+                self.assertEqual(catalog_unit.units_of(ask, text), [(unit, members)])
                 for named in (unit, '-'):
                     self.assertEqual(run_main(['digests', 'cli', named, text], ask),
                                      (0, ''.join(f'{item}\n' for item in given), ''))
@@ -388,7 +544,15 @@ class AnyNumberOfMembersTests(unittest.TestCase):
             more = text_of(members + other[:1])
             with self.subTest(unit=unit, members=len(members), digests='a member of another unit more'):
                 self.assertEqual(run_main(['digests', 'cli', unit, more], ask)[:2], (1, ''))
-                self.assertEqual(run_main(['digests', 'cli', '-', more], ask)[:2], (1, ''))
+                # Without a unit named, the extra name is refused unless it is a whole unit by
+                # itself: then the names are two whole units (F-1, #117), in catalog order.
+                code, out, _ = run_main(['digests', 'cli', '-', more], ask)
+                if len(other) == 1:
+                    given = dict(pair.split('=') for pair in more.split())
+                    order = [name for _, names in self.SIZES for name in names if name in given]
+                    self.assertEqual((code, out), (0, ''.join(f'{name}={given[name]}\n' for name in order)))
+                else:
+                    self.assertEqual((code, out), (1, ''))
             for absent in members:
                 less = text_of([name for name in members if name != absent])
                 with self.subTest(unit=unit, members=len(members), without=absent):
@@ -449,7 +613,10 @@ class CommandLineTests(unittest.TestCase):
 
     def test_a_usage_error_exits_2_and_asks_nothing(self):
         for arguments in ([], ['members'], ['members', 'cli'], ['members', 'cli', 'a', 'b'], ['digests', 'cli', 'a'],
-                          ['digests', 'cli', 'a', 'b', 'c'], ['unit', 'cli', 'a'], ['list', 'cli']):
+                          ['digests', 'cli', 'a', 'b', 'c'], ['unit', 'cli', 'a'], ['list', 'cli'],
+                          ['members-of-units', 'cli'], ['members-of-units', 'cli', 'a', 'b'],
+                          ['signatures', 'cli', 'a b'], ['signatures', 'cli', 'a b', 'a=x b=y', 'c'],
+                          ['units', 'cli', 'a b']):
             with self.subTest(arguments=arguments):
                 code, out, err = run_main(arguments, never)
                 self.assertEqual((code, out), (2, ''))

@@ -197,10 +197,11 @@ def parser():
     approve.add_argument('--approver', required=True, metavar='IDENTITY')
     approve.add_argument('--approved-at', required=True, type=_instant_arg, metavar='RFC3339')
     # The Owner's explicit assent binds the exact release AND its member digests: one expected
-    # index digest per member of the unit, checked against the registered Release before the
-    # approval is written. --go-digest/--go-dev-digest are the aliases of the go1-26 unit.
+    # index digest per member of every unit of the release, checked against the registered Release
+    # before the approval is written. --go-digest/--go-dev-digest are the aliases of the go1-26
+    # unit, valid only for the release whose units are exactly that one.
     approve.add_argument('--member-digest', action='append', type=_member_digest_arg, dest='member_digests',
-                         metavar='NAME=SHA256', help='once per member of the unit of the release')
+                         metavar='NAME=SHA256', help='once per member of every unit of the release')
     approve.add_argument('--go-digest', type=_digest_arg, metavar='SHA256',
                          help='alias, go1-26 unit only: the digest of its runtime member')
     approve.add_argument('--go-dev-digest', type=_digest_arg, metavar='SHA256',
@@ -729,9 +730,16 @@ def _records_only(config_path, environment):
 def _release_from_record(text, environment):
     """Build the Release and its provenance from the writer's --record JSON (strict).
 
-    The JSON names the producer ids, the release id, the source commit, the single unit, each
-    member's digest, the build tag stamp, and the provenance references (source run/attempt and
-    the build, scan and signature pointers). No field is inferred; a missing one refuses.
+    The JSON names the producer ids, the release id, the source commit, each member's digest,
+    the build tag stamp, and the provenance references (source run/attempt and the build, scan
+    and signature pointers). No field is inferred; a missing one refuses. The units are never
+    listed in it: they are the ones the catalog of this binary gives the members.
+
+    The signature pointer has one form per number of units (CL-12 recorte DEV §4.2 and §4.3):
+    ``provenance.signature`` for a release of one unit, and ``provenance.signatures``, an object
+    with one entry per unit (a reference or null), for a release of two or more. The other form,
+    or the two together, is refused here, before anything is written; what the entries hold is
+    checked by the record codec, also before the storage is touched.
     """
     try:
         value = json.loads(text)
@@ -747,11 +755,35 @@ def _release_from_record(text, environment):
         images = tuple(ImageCandidate(member['artifact'], member['digest'],
                                       BuildTag(stamp, ref.release_id)) for member in value['members'])
         release = Release(ref, value['source_sha'], images)
-        provenance = {key: value['provenance'][key] for key in
-                      ('source_run', 'source_attempt', 'build_evidence', 'scan_evidence', 'signature')}
+        given = value['provenance']
+        if not isinstance(given, dict):
+            raise TypeError('provenance must be a JSON object')
+        form = _signature_form(given, [str(unit) for unit in release.units])
+        provenance = {key: given[key] for key in
+                      ('source_run', 'source_attempt', 'build_evidence', 'scan_evidence', form)}
     except (KeyError, TypeError, ValueError, IdentityError) as error:
         raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--record is not a valid release: {error}', error) from error
     return release, provenance
+
+
+def _signature_form(provenance, units):
+    """The signature field the --record must carry for these units: ``signature`` for one unit,
+    ``signatures`` for two or more. The two together, or the form of the other case, stop the
+    writer with exit 2: a record is never converted from one form to the other."""
+    single, plural = 'signature' in provenance, 'signatures' in provenance
+    if single and plural:
+        raise _Stop(INVALID_INVOCATION, 'RELEASE', '--record carries both provenance.signature and '
+                    'provenance.signatures: a release of one unit has the first, a release of two or '
+                    'more units has the second')
+    if len(units) == 1:
+        if plural:
+            raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--record: the release has the one unit {units[0]}, '
+                        'and its provenance carries signature, not signatures')
+        return 'signature'
+    if not plural:
+        raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--record: the release has the units {units}, and its '
+                    'provenance carries signatures, one entry per unit, not signature')
+    return 'signatures'
 
 
 def _writer_report(command, environment, outcome, caller, config_sha256,
@@ -790,14 +822,20 @@ def _run_writer(args, make_records, wall_clock):
             record = adapter.release_record(release.ref)
             if record is None or record.release != release or record.provenance != provenance:
                 raise _Stop(NOT_CONCLUDED, 'READ_BACK', 'the read-back does not match the registered release')
-            readback = {'release_id': str(release.ref.release_id), 'unit': str(release.units[0]),
-                        'digests': {image.artifact: image.digest for image in release.images}}
+            # Every unit of the release is reported. A release of one unit keeps the ``unit`` key
+            # its report always had; a release of two or more has ``units``, in catalog order.
+            units = [str(unit) for unit in release.units]
+            readback = {'release_id': str(release.ref.release_id),
+                        'digests': {image.artifact: image.digest for image in release.images},
+                        **({'unit': units[0]} if len(units) == 1 else {'units': units})}
             detail = f'release {release.ref.release_id} registered ({outcome.value}) and read back'
         else:  # approve
             ref = _release_ref(args.release, producers)
-            # Re-read the Release by this identifier and refuse, before any write, unless it is one
-            # unit of the catalog and the digests given are the ones of its members: the approval
-            # binds the exact release, whose id comes from the registered record, never invented.
+            # Re-read the Release by this identifier and refuse, before any write, unless it is made
+            # of units of the catalog and the digests given are the ones of every member of every
+            # unit (CL-12 recorte DEV §4.4): the approval binds the exact release, whose id comes
+            # from the registered record, never invented. The approval is of the release, not of a
+            # unit: there is no partial approval.
             registered = adapter.release_record(ref)
             if registered is None:
                 raise _Stop(INVALID_INVOCATION, 'RELEASE',
@@ -810,31 +848,36 @@ def _run_writer(args, make_records, wall_clock):
             if args.go_aliases and units != [_GO_UNIT]:
                 raise _Stop(INVALID_INVOCATION, 'RELEASE',
                             f'--release {args.release}: the registered unit is {units}, not the {_GO_UNIT} unit')
-            if len(units) != 1:
-                raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--release {args.release}: the registered '
-                            f'release has the units {units}, and an approval binds exactly one unit')
-            # The members expected are the ones the catalog of this binary gives the unit, never a
+            if not units:
+                raise _Stop(INVALID_INVOCATION, 'RELEASE',
+                            f'--release {args.release}: the registered release has no unit')
+            # The members expected are the ones the catalog of this binary gives each unit, never a
             # list written here; the registered Release must have exactly them, in that order.
             from distroless_factory.catalog import units as catalog
-            known = {unit.unit_id: unit for unit in catalog.canonical_units()}.get(units[0])
-            if known is None:
-                raise _Stop(INVALID_INVOCATION, 'RELEASE',
-                            f'--release {args.release}: the registered unit {units[0]} is not in the catalog')
-            expected = known.members
+            catalog_units = {unit.unit_id: unit for unit in catalog.canonical_units()}
+            absent = [name for name in units if name not in catalog_units]
+            if absent:
+                raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--release {args.release}: the registered '
+                            f'unit {", ".join(absent)} is not in the catalog')
+            known = [catalog_units[name] for name in units]
+            expected = tuple(member for unit in known for member in unit.members)
             members = {image.artifact: image.digest for image in registered.release.images}
             if tuple(members) != expected:
                 raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--release {args.release}: the members are '
                             f'{list(members)}, not {" and ".join(expected)}')
             # The Owner's explicit assent binds the exact members and their digests: one digest
-            # given per member, none missing and no other name, each equal to the registered one.
-            # The aliases name no member: they are the runtime and the -dev of the unit.
-            given = ({known.runtime: args.go_digest, known.dev: args.go_dev_digest} if args.go_aliases
+            # given per member of every unit, none missing and no other name, each equal to the
+            # registered one. The aliases name no member: they are the runtime and the -dev of the
+            # go1-26 unit, and are refused above for any release that is not exactly that unit.
+            given = ({known[0].runtime: args.go_digest, known[0].dev: args.go_dev_digest} if args.go_aliases
                      else dict(args.member_digests))
             missing = [name for name in expected if name not in given]
             unknown = [name for name in given if name not in expected]
             if missing or unknown:
+                subject = (f'the unit {units[0]} has' if len(units) == 1
+                           else f'the units {", ".join(units)} have')
                 raise _Stop(INVALID_INVOCATION, 'RELEASE',
-                            f'--release {args.release}: the unit {units[0]} has the members '
+                            f'--release {args.release}: {subject} the members '
                             f'{" and ".join(expected)}; digest missing for {missing}, not a member: {unknown}')
             diverged = [name for name in expected if members[name] != given[name]]
             if diverged:

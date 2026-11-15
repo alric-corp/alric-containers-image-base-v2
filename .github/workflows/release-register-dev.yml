@@ -1,4 +1,5 @@
-# Register the DEV Release of one unit of the catalog (CL-12 recorte DEV), by manual dispatch.
+# Register the DEV Release of one unit of the catalog, or of two or more units (CL-12 recorte DEV
+# §4), by manual dispatch.
 #
 # The executor dispatches this wrapper. The Release content is bound to the BUILD that produced
 # the images, never to the commit that dispatched this wrapper: the source commit, the member
@@ -6,7 +7,17 @@
 # the ECR, not typed into the dispatch (correction of v2-170; Conductor review of e6025e0).
 #
 # No unit and no member is written here: the dispatch names the unit, and its members come from
-# the catalog of the installed CLI (pipeline/scripts/catalog_unit.py), one unit per release.
+# the catalog of the installed CLI (pipeline/scripts/catalog_unit.py).
+#
+# Two forms of dispatch, never combined (CL-12 recorte DEV §4.2 and §4.3; F-1, #117):
+#   - one unit: `unit` and `signature`, as before; the record is schema 1, with the bytes it had;
+#   - two or more units: `units` (the unit ids, separated by spaces) and `signatures` (one
+#     UNIT=reference or UNIT=null pair per unit, with at least one reference); `unit` and
+#     `signature` stay empty, and the record is schema 2. `null` says the dispatch names no
+#     signature run for that unit; it is not a statement about the image, and a reference is no
+#     proof of a signature: the TRUST gate of the promotion decides that, digest by digest.
+# The form of two or more units is exercised by contract tests only: a build run produces one unit
+# today (the batch build is another item), so no real run has such a release to register yet.
 #
 # One job, the only one that may request an OIDC token, in order and only after seeing the
 # previous step's exit status:
@@ -15,18 +26,20 @@
 #      its head_sha (the build's source commit) and run_started_at (for the build-tag stamp);
 #   2. download the origin run's publish-evidence-<attempt> artifact and read published_digest per
 #      member repository: the digests of the release come from the build, not from the dispatch;
-#      the evidence must have exactly one file per member of the unit, none missing and none more;
+#      the evidence must have exactly one file per member of the unit, or of every unit of the
+#      dispatch, none missing and none more;
 #   3. read back each member digest in the DEV ECR by digest (it exists and the manifest
 #      bytes hash to the digest), confirming the published-evidence digests against the registry;
 #   4. build the release record from the build's source commit, its digests and its stamp;
 #   5. register the Release create-once and read it back (distroless-factory register-release).
-# A wrong workflow, branch, conclusion or attempt; a unit the catalog does not have; a missing
-# artifact; an evidence that is not exactly the members of the unit; or a digest that diverges
-# between the publish-evidence and the ECR stops the job before any write.
+# A wrong workflow, branch, conclusion or attempt; a unit the catalog does not have; signatures
+# that are not one per unit; a missing artifact; an evidence that is not exactly the members of
+# the units dispatched; or a digest that diverges between the publish-evidence and the ECR stops
+# the job before any write.
 #
 # The commit that dispatched this wrapper (inputs.sha) is only the revision of the pinned CLI
 # (CL-17 §5); it is recorded as such in the step summary, never as the release's source commit.
-# The signature reference comes from the sign-dev run; it is a dispatch input and is never
+# A signature reference comes from the sign-dev run; it is a dispatch input and is never
 # invented. This wrapper writes only the Release record; it never promotes, signs or scans.
 #
 # No identifier of an account, role or bucket is written here: they come from repository
@@ -43,8 +56,12 @@ on:
         required: true
         type: string
       unit:
-        description: Release unit to register, a unit id of the catalog; its members come from the installed CLI
-        required: true
+        description: Release unit to register, a unit id of the catalog; its members come from the installed CLI. Empty when units is given
+        required: false
+        type: string
+      units:
+        description: Only for a release of two or more units, their unit ids separated by spaces; unit and signature stay empty
+        required: false
         type: string
       release:
         description: Release id, r<run>-a<attempt> (equal to r<source_run>-a<source_attempt>)
@@ -67,8 +84,12 @@ on:
         required: true
         type: string
       signature:
-        description: Verifiable reference to the signature produced by the sign-dev run (single-line ASCII)
-        required: true
+        description: Verifiable reference to the signature produced by the sign-dev run (single-line ASCII). Empty when signatures is given
+        required: false
+        type: string
+      signatures:
+        description: Only with units, one UNIT=reference or UNIT=null pair per unit, separated by spaces; at least one reference
+        required: false
         type: string
 
 permissions:
@@ -96,11 +117,13 @@ jobs:
       DISPATCH_SHA: ${{ inputs.sha }}
       DISPATCH_RELEASE: ${{ inputs.release }}
       DISPATCH_UNIT: ${{ inputs.unit }}
+      DISPATCH_UNITS: ${{ inputs.units }}
       SOURCE_RUN: ${{ inputs.source_run }}
       SOURCE_ATTEMPT: ${{ inputs.source_attempt }}
       BUILD_EVIDENCE: ${{ inputs.build_evidence }}
       SCAN_EVIDENCE: ${{ inputs.scan_evidence }}
       SIGNATURE: ${{ inputs.signature }}
+      SIGNATURES: ${{ inputs.signatures }}
       BUILD_WORKFLOW: .github/workflows/build-scan-publish-dev.yml
       SOURCE_BRANCH: develop
       FACTORY_PUBLIC_VERSION: 0.1.0.dev0
@@ -124,12 +147,27 @@ jobs:
           [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "sha must be 40 lowercase hexadecimal digits"
           [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "sha is not the head of the dispatched branch"
           [[ "$DISPATCH_RELEASE" =~ ^r[1-9][0-9]*-a[1-9][0-9]*$ ]] || fail "release must be r<run>-a<attempt>"
-          # The shape only; the catalog of the installed CLI says whether it is a unit, after the install.
-          [[ "$DISPATCH_UNIT" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail "unit must be one unit id, ^[a-z0-9][a-z0-9-]{0,62}$"
+          # One unit is dispatched with unit and signature; two or more with units and signatures.
+          # The two forms are never combined: a release has one form of record (CL-12 recorte DEV
+          # §4.2). The shape only; the catalog of the installed CLI says what is a unit, after the
+          # install.
+          if [ -z "${DISPATCH_UNITS:-}" ] && [ -z "${SIGNATURES:-}" ]; then
+            [[ "$DISPATCH_UNIT" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail "unit must be one unit id, ^[a-z0-9][a-z0-9-]{0,62}$"
+            references=("$BUILD_EVIDENCE" "$SCAN_EVIDENCE" "$SIGNATURE")
+          else
+            [ -z "$DISPATCH_UNIT" ] && [ -z "$SIGNATURE" ] \
+              || fail "units and signatures are the form of two or more units: unit and signature must be empty"
+            name='[a-z0-9][a-z0-9-]{0,62}'
+            [[ "${DISPATCH_UNITS:-}" =~ ^${name}(\ +${name})+$ ]] \
+              || fail "units must be two or more unit ids separated by spaces"
+            [[ "${SIGNATURES:-}" =~ ^${name}=[!-~]+(\ +${name}=[!-~]+)+$ ]] \
+              || fail "signatures must be UNIT=reference or UNIT=null pairs separated by spaces, one per unit"
+            references=("$BUILD_EVIDENCE" "$SCAN_EVIDENCE")
+          fi
           [[ "$SOURCE_RUN" =~ ^[1-9][0-9]*$ ]] || fail "source_run must be a positive integer"
           [[ "$SOURCE_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || fail "source_attempt must be a positive integer"
           [ "$DISPATCH_RELEASE" = "r${SOURCE_RUN}-a${SOURCE_ATTEMPT}" ] || fail "release must equal r<source_run>-a<source_attempt>"
-          for ref in "$BUILD_EVIDENCE" "$SCAN_EVIDENCE" "$SIGNATURE"; do
+          for ref in "${references[@]}"; do
             [ -n "$ref" ] || fail "a verifiable evidence reference is empty"
             printf '%s' "$ref" | LC_ALL=C grep -qE '^[!-~]{1,512}$' || fail "an evidence reference is not single-line printable ASCII"
           done
@@ -269,18 +307,41 @@ jobs:
           # token is requested. What this does not cover: the catalog is the one of the CLI of the
           # dispatched commit; a build made with another catalog shows as an evidence that does
           # not match these members.
+          #
+          # With units, the members are the ones of every unit named, in catalog order, and the
+          # signatures are checked here too: one pair per unit, a reference or null, at least one
+          # reference. The evidence must then have one file per member of every unit.
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/unit"
-          python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" members \
-            "$base/venv/bin/distroless-factory" "$DISPATCH_UNIT" > "$base/unit/members" \
-            || fail "the dispatched unit is not one unit of the catalog of the installed CLI"
+          if [ -z "${DISPATCH_UNITS:-}" ]; then
+            python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" members \
+              "$base/venv/bin/distroless-factory" "$DISPATCH_UNIT" > "$base/unit/members" \
+              || fail "the dispatched unit is not one unit of the catalog of the installed CLI"
+            scope="the unit"
+          else
+            python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" members-of-units \
+              "$base/venv/bin/distroless-factory" "$DISPATCH_UNITS" > "$base/unit/members" \
+              || fail "the dispatched units are not two or more units of the catalog of the installed CLI"
+            python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" signatures \
+              "$base/venv/bin/distroless-factory" "$DISPATCH_UNITS" "${SIGNATURES:-}" > "$base/unit/signatures" \
+              || fail "the dispatched signatures are not one reference or null per unit, with at least one reference"
+            [ -s "$base/unit/signatures" ] || fail "no signature pair was resolved"
+            scope="the units"
+          fi
           [ -s "$base/unit/members" ] || fail "the unit has no member"
           expected="$(sed 's/$/.json/' "$base/unit/members" | LC_ALL=C sort)"
           found="$(cd "$base/evidence" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)"
-          [ "$found" = "$expected" ] || fail "the publish evidence does not have exactly one file per member of the unit"
-          echo "unit ${DISPATCH_UNIT}: $(tr '\n' ' ' < "$base/unit/members")" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$found" = "$expected" ] || fail "the publish evidence does not have exactly one file per member of ${scope}"
+          if [ -z "${DISPATCH_UNITS:-}" ]; then
+            echo "unit ${DISPATCH_UNIT}: $(tr '\n' ' ' < "$base/unit/members")" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "units $(cut -d= -f1 "$base/unit/signatures" | tr '\n' ' '): $(tr '\n' ' ' < "$base/unit/members")"
+              echo "signature references by unit (null names no run): $(tr '\n' ' ' < "$base/unit/signatures")"
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Install the pinned AWS SDK for the ECR read-back
         timeout-minutes: 10
@@ -528,11 +589,23 @@ jobs:
           base="$RUNNER_TEMP/factory-v2"
           # Built from the BUILD's source commit, the confirmed digests and the derived stamp; no
           # field is inferred. os.environ avoids any shell quoting of the references. The members are
-          # the confirmed lines, in the order of the catalog.
+          # the confirmed lines, in the order of the catalog. One unit carries the single signature
+          # reference; two or more carry one entry per unit, as the resolve step checked them, where
+          # the text null becomes the JSON null (no run named for that unit). The units themselves
+          # are never written in the record: the CLI derives them from the members.
           "$base/venv/bin/python" - "$base/run/record.json" "$base/unit/confirmed" <<'PY'
           import json, os, sys
           with open(sys.argv[2], encoding='utf-8') as handle:
               confirmed = [line.partition('=') for line in handle.read().splitlines()]
+          provenance = {'source_run': os.environ['SOURCE_RUN'], 'source_attempt': os.environ['SOURCE_ATTEMPT'],
+                        'build_evidence': os.environ['BUILD_EVIDENCE'], 'scan_evidence': os.environ['SCAN_EVIDENCE']}
+          if os.environ.get('DISPATCH_UNITS'):
+              with open(os.path.join(os.path.dirname(sys.argv[2]), 'signatures'), encoding='utf-8') as handle:
+                  pairs = [line.partition('=') for line in handle.read().splitlines()]
+              provenance['signatures'] = {unit: None if reference == 'null' else reference
+                                          for unit, _, reference in pairs}
+          else:
+              provenance['signature'] = os.environ['SIGNATURE']
           record = {
               'producer': {'repository': 'alric-corp/alric-containers-image-base-v2',
                            'repository_id': 1424800881, 'owner_id': 178685987},
@@ -540,9 +613,7 @@ jobs:
               'source_sha': os.environ['SOURCE_SHA'],
               'build_tag_stamp': os.environ['BUILD_TAG_STAMP'],
               'members': [{'artifact': artifact, 'digest': digest} for artifact, _, digest in confirmed],
-              'provenance': {'source_run': os.environ['SOURCE_RUN'], 'source_attempt': os.environ['SOURCE_ATTEMPT'],
-                             'build_evidence': os.environ['BUILD_EVIDENCE'], 'scan_evidence': os.environ['SCAN_EVIDENCE'],
-                             'signature': os.environ['SIGNATURE']},
+              'provenance': provenance,
           }
           with open(sys.argv[1], 'w', encoding='utf-8') as handle:
               json.dump(record, handle)
