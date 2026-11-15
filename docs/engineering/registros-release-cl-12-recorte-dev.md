@@ -5,9 +5,13 @@
 | Escopo | O recorte DEV da CL-12: os registros create-once de Release e de aprovação sobre as portas e modelos V2, e os invólucros de workflow que os gravam. O contrato CL-12 completo não é deste documento. |
 | Base | `ceee979ed85518397260732a5690f1f724317702` (develop) |
 | Decisão do Owner | 2026-11-07: implementar o menor caminho DEV para `ReleaseRecords` usando as portas e modelos V2 existentes; registro create-once, relido depois da escrita; aprovação ligada à identidade do Owner e ao identificador exato da release; sem segundo mecanismo de registro; sem mudar a V1. |
+| Emenda F-0 (#116), 2026-11-13 | §4: releases com várias unidades, contrato para a F-1 (#117) e a F-2. Base `c0a0bf0a1cd058e235c83775ce5423c9a38f9976`. Decisões: Q-1 B1, Q-3 (b1) e Q-5 (b) (OWNER_DECISION 6771537297, #112); exceção para o desenvolvimento offline da F-0 e da F-1 (OWNER_DECISION 6844154595, #116); escolhas (a-i) e (b1) do Owner em 2026-11-13, em resposta à pergunta 6855989258 (#116). |
 
-Precedência: contratos > acordo > AGENTS.md > brief. Este documento descreve o que já está
-implementado e verificado nesta branch; cada garantia nomeia o mecanismo e o que ele não cobre.
+Precedência: contratos > acordo > AGENTS.md > brief. Os §1 a §3 descrevem o que já está
+implementado e verificado; cada garantia nomeia o mecanismo e o que ele não cobre. O §4 (emenda F-0)
+é contrato ainda **não implementado**: cada regra dele separa o que vale na base do que fica
+contratado. As duas escolhas que eram do Owner, a convivência dos registros (§4.2) e a assinatura por
+unidade (§4.3), foram decididas em 2026-11-13.
 
 ## 1. Os dois registros e o layout
 
@@ -15,7 +19,8 @@ O adapter `S3ReleaseRecords` (`src/distroless_factory/adapters/s3_releases.py`) 
 de registros DEV, dois registros create-once (`If-None-Match: *`) relidos depois da escrita:
 
 - **Release**: `v2/<ENV>/releases/<repository_id>-<owner_id>/<release_id>.json`. Carrega o
-  `Release` puro (a unidade canônica única, os membros, seus digests, o commit de origem) e a
+  `Release` puro (a unidade canônica única no registro de esquema 1, que é o único que a base grava;
+  a release com várias unidades segue o §4, emenda F-0; os membros, seus digests, o commit de origem) e a
   proveniência de nível de adapter: `source_run`, `source_attempt` e as referências verificáveis
   de build, scan e assinatura. A referência de assinatura vem do run do sign-dev; sem valor
   inventado, e o registro recusa se faltar alguma referência (lição 5).
@@ -119,7 +124,9 @@ escrita:
    `--member-digest`. Só então grava a aprovação create-once, ligada à release e ao aprovador
    (`login:actor_id`), e a relê. O que esta conferência não cobre (lição 4): o catálogo é o do
    binário instalado, e a política de promoção (`policies/promotion/DEV.json`) é outra coisa e não
-   é conferida aqui.
+   é conferida aqui. Na base, uma release com mais de uma unidade é recusada aqui ("an approval
+   binds exactly one unit", `src/distroless_factory/cli.py:813-815`); a emenda F-0 substitui essa
+   restrição pela regra do §4.4, que a F-1 implementa.
 
 **Vínculo (manifestação explícita, lição 4).** O registro de aprovação mantém os campos da CL-12
 (schema inalterado). A evidência do run — step summary e o relatório enviado — registra a release,
@@ -147,3 +154,273 @@ A escolha entre A, B e C muda a fronteira de confiança da conferência, não o 
 `approve` da CLI é neutro ao mecanismo e grava a aprovação que recebe, depois de conferir a release,
 os membros e os digests. O Owner escolheu A em 2026-11-07; B e C ficam registradas como as
 alternativas e o que exigiriam.
+
+## 4. Releases com várias unidades (emenda F-0, #116, 2026-11-13)
+
+Contrato para a F-1 (#117: registro e aprovação) e para a F-2 (lote de build e assinatura). Nada deste
+parágrafo está implementado na base. O recorte DEV do lote (build, scan, publicação e assinatura por
+unidade) está em `build-scan-publish-dev-roteiro.md` §7. O resultado da promoção parcial no atestado
+(Q-3 (b1)) é da emenda do §10.6 da CL-09, que não está neste documento.
+
+### 4.1 O que vale na base e a lacuna até o R2
+
+- **Uma unidade por release, em toda a cadeia.** `build-scan-publish-dev`, `sign-dev` e
+  `release-register-dev` aceitam qualquer unidade do catálogo, mas uma por disparo (entrada `unit`).
+  O `approve` aceita qualquer unidade (#129), mas recusa uma release com mais de uma
+  (`src/distroless_factory/cli.py:813-815`). O codec grava e lê só registros de uma unidade, com
+  `schema_version` 1 (`src/distroless_factory/adapters/release_codec.py:100`, `:112-113`, `:118-119`).
+- **Registros já gravados.** Todo registro de release já gravado em DEV é de esquema 1 e de uma
+  unidade, porque é a única forma que o codec da base grava. Este contrato não diz quantos são:
+  depende das cadeias já executadas.
+- **Seleção do plano.** O plano mantém um vencedor elegível por produtor e ambiente
+  (`src/distroless_factory/lifecycle/rules.py:236-262`). Com uma release por unidade, uma operação de
+  `promote` promove a release de uma unidade só. As outras releases elegíveis do mesmo produtor ficam
+  `NOT_SELECTED`, ou `NOT_REQUESTED` quando a release é pinada (`rules.py:118-119`).
+
+**A lacuna.** O R2 pede "uma release com várias unidades": a falha local da Python isolada e a Go
+promovida na mesma operação (`docs/engineering/roadmap-v2.md:19`). A cadeia já aceita qualquer unidade,
+uma por release, e isso **não satisfaz o R2**. Ela nunca põe duas unidades na mesma release, na mesma
+aprovação e na mesma operação. Por isso o isolamento por unidade dentro de uma release, que o
+`evaluate` já faz em DEV (`rules.py:198-211`), nunca roda com mais de uma unidade. Para fechar a
+lacuna faltam:
+- este §4;
+- a F-1 (registro e aprovação);
+- a F-2 (lote de build e assinatura);
+- a F-3 (resultado parcial no atestado).
+
+### 4.2 Forma do registro e regra de versão (L-01)
+
+**Mecanismo comum, que não muda.** Três peças sustentam o registro:
+- a codificação canônica (`src/distroless_factory/adapters/json_records.py:72-75`): chaves ordenadas,
+  separadores sem espaço, ASCII e nenhuma quebra de linha final;
+- a decodificação que exige a ida e volta byte a byte (`json_records.py:90-104`);
+- o create-once com comparação de bytes (`src/distroless_factory/adapters/s3_releases.py:312-365`).
+  Um documento existente igual é `ALREADY_PRESENT`; um documento diferente é `RecordConflict`.
+
+**Regra de versão (decisão (a-i) do Owner, 2026-11-13).** O número de unidades decide o esquema.
+Registros antigos não são convertidos, e não há regra de migração implícita: um registro gravado fica
+com os bytes que tem.
+
+| Unidades da release | `schema_version` | Campos de topo | Bytes esperados |
+| --- | --- | --- | --- |
+| 1 | 1 | `images`, `provenance`, `record`, `ref`, `schema_version`, `source_sha`, `unit` | exatamente os de hoje (§1). Fixados por `FIRST_SHA256` em `tests/contracts/test_release_register_workflow.py:291` e pelos vetores da caracterização monounidade da #117 |
+| 2 ou mais | 2 | `images`, `provenance`, `record`, `ref`, `schema_version`, `source_sha`, `units` | a codificação canônica do objeto descrito abaixo |
+| 0 | — | — | não existe: uma seleção vazia é recusada antes de virar `Release` (`src/distroless_factory/catalog/units.py:64-67`) |
+
+O esquema 2:
+- `units` é a lista dos `unit_id`, na ordem canônica do catálogo (`units.py:17-23`), igual a
+  `Release.units` (`src/distroless_factory/lifecycle/model.py:131-134`), com duas ou mais entradas;
+- `images` segue a regra do esquema 1: uma imagem por membro de cada unidade, na ordem canônica dos
+  artefatos (`model.py:124-126`), todas com o mesmo stamp e a mesma release;
+- `provenance` traz `source_run`, `source_attempt`, `build_evidence` e `scan_evidence` como no
+  esquema 1, porque um run de build produz um conjunto de artifacts. A referência única `signature`
+  dá lugar a `signatures` (§4.3);
+- o esquema 2 não tem `unit` nem `signature`.
+
+**A leitura é total.** Cada forma de documento tem um destino:
+- esquema 1 com uma unidade igual à cobertura dos membros: lido como hoje;
+- esquema 1 com outra unidade ou com mais de uma: recusado, como hoje;
+- esquema 2 com menos de duas unidades: recusado. Assim cada `Release` tem uma só representação, e a
+  ida e volta byte a byte continua valendo;
+- esquema 2 com `units` diferente das unidades cobertas pelos membros, ou fora da ordem canônica:
+  recusado;
+- esquema 2 com chaves de `signatures` diferentes de `units`, ou com a forma do §4.3 violada: recusado;
+- qualquer outro `schema_version`: recusado (`RecordIntegrityError`);
+- um conjunto de campos de topo diferente do da tabela, nos dois esquemas: recusado, como o leitor de
+  hoje já faz por conjunto fixo (`release_codec.py:41`, `:110`).
+
+**Consequências.**
+- **Registro antigo:** continua válido, porque o leitor do esquema 1 não muda.
+- **Regravação idêntica de um registro antigo:** uma release de uma unidade volta a ser codificada no
+  esquema 1, com os mesmos bytes, e o create-once devolve `ALREADY_PRESENT`.
+- **SHA-256 da aprovação:** o `release_sha256` que o `approve` grava na evidência recodifica o registro
+  relido (`cli.py:845-846`). Com uma representação por release, ele continua igual ao SHA-256 dos
+  bytes guardados.
+
+**Ordem de implantação (lição 6).** O `plan` lê todos os registros do produtor
+(`src/distroless_factory/lifecycle/usecases.py:247-250`). Um registro que não decodifica derruba todo
+plano, não só o daquela release.
+- **Regra:** nenhum registro de esquema 2 é gravado antes de toda leitura do bucket DEV usar uma CLI
+  que lê o esquema 2.
+- **Mecanismo:** cada workflow instala a CLI pinada no commit do disparo (CL-17 §5), e leitor e
+  escritor do esquema 2 entram juntos na F-1. O commit do disparo nem sempre é o head do `develop`:
+  - o `approve-dev` exige `refs/heads/develop` (`.github/workflows/approve-dev.yml:125`);
+  - o `release-register-dev` aceita qualquer `refs/heads/*` cujo head seja o `sha` do disparo
+    (`release-register-dev.yml:123-125`). Só o run de build de origem tem de ser do `develop` (§2,
+    passo 2).
+- **O que não cobre:** uma CLI anterior à F-1, rodada fora dos workflows ou disparada de uma branch
+  antiga, falha fechada no plano inteiro com `RecordIntegrityError`. Um `register-release` disparado
+  de uma branch antiga recusa a release de várias unidades na codificação, sem escrever.
+
+**Alternativa (ii), não escolhida.** Na (ii), todo registro novo iria no esquema 2, mesmo com uma
+unidade, e o leitor aceitaria os dois esquemas. Fica registrada pelo que exigiria:
+1. Uma regra para a regravação de um registro antigo. O escritor codificaria a mesma release no
+   esquema 2, com outros bytes, e o create-once daria `RecordConflict` (`s3_releases.py:361-365`). O
+   escritor teria de ler antes e repetir o esquema guardado.
+2. Um portador que lembre o esquema lido. Sem isso, o `release_sha256` do `approve` deixaria de ser o
+   SHA-256 dos bytes guardados para um registro de esquema 1.
+3. Duas representações válidas para uma release de uma unidade. Os vetores de hoje seguiriam valendo
+   para os registros antigos, mas uma release nova de uma unidade teria outros bytes.
+
+O Owner escolheu a (i).
+
+### 4.3 Referência de assinatura por unidade (L-05)
+
+**Vigente.** O registro tem uma referência `signature`, texto ASCII de uma linha que vem do disparo
+do `release-register-dev` (`release_codec.py:91`; `.github/workflows/release-register-dev.yml:29-30`,
+`:69-70`).
+- O invólucro exige que ela exista e tenha a forma. Ele não confere o run do `sign-dev` que ela nomeia.
+- Nenhum leitor do lifecycle usa essa referência. Quem decide a assinatura é o gate `TRUST` da
+  promoção, que verifica cada digest no registry (CL-14), não o registro.
+
+**O que a referência afirma, nos dois esquemas.** Afirma o run do `sign-dev` que o executor nomeou,
+ao registrar, para aquela unidade. Não afirma que a assinatura existe, que é válida ou que é da
+identidade aceita: isso é do `TRUST`, no momento da promoção.
+
+**Esquema 2 (decisão (b1) do Owner, 2026-11-13).** `provenance.signatures` é um objeto com
+exatamente uma chave por unidade de `units`. Cada valor é um destes dois:
+- **Referência:** o run do `sign-dev` que assinou aquela unidade, com a mesma forma de `signature`
+  (`release_codec.py:38`). Duas unidades podem apontar para o mesmo run, se a F-2 assinar várias num
+  run só.
+- **`null`:** nenhum run de assinatura foi nomeado para aquela unidade ao registrar.
+  - O `null` não afirma que a imagem não tem assinatura. Afirma só que o registro não nomeia uma.
+  - Uma assinatura posta depois do registro, como na Q-7 (b), não muda o registro, que é
+    create-once. O `TRUST` a vê na promoção.
+  - O `null` não concede nem tira `TRUST`: a promoção continua sujeita à verificação de confiança
+    de cada digest.
+
+**Uma referência vale só para a sua unidade.** A referência de uma unidade não é prova de
+assinatura de nenhuma outra, nem quando duas unidades apontam para o mesmo run. Nenhum leitor deriva
+de uma referência a assinatura de outra unidade.
+
+**Pelo menos uma referência não nula.** Um `signatures` com todos os valores `null` é recusado na
+codificação e na leitura. A razão é manter a regra de hoje: o registro de uma unidade é recusado sem
+referência (§1). No lote do R2 a exigência fica assim:
+- **sob A-1:** a referência não nula é a da `go1-26`. Se ela também faltar, o registro é recusado;
+- **sob A-2:** as duas unidades têm referência.
+
+**Como a regra fica sob cada alternativa da Q-2 (decisão vigente A-1, condicionada aos ensaios E-1 e
+E-2).**
+- **A-1:** a `go1-26` leva a referência do run que a assinou, e a `python3-14` leva `null`. A omissão
+  continua declarada na autorização da janela; o registro não substitui essa declaração.
+- **A-2:** as duas unidades levam referência, e nenhum `null` aparece. A regra não muda.
+- **Esquema 1:** não muda, e não admite `null`.
+
+**O que não cobre.** O registro não prova que a referência aponta para um run de assinatura
+concluído sobre aqueles digests. A F-1 pode acrescentar essa conferência ao invólucro, lendo a
+evidência de assinatura do run nomeado. Se não acrescentar, a referência continua sendo um ponteiro
+declarado, como é hoje.
+
+**Alternativas não escolhidas para (b).**
+- **(b2)** Omitir de `signatures` a unidade não assinada. A ausência fica implícita e se confunde com
+  um erro do escritor.
+- **(b3)** Manter um `signature` da release inteira e acrescentar a lista das unidades não assinadas.
+  A referência única continua sugerindo uma assinatura da release inteira, que é o problema da L-05.
+- **(b4)** Recusar registrar uma release com unidade não assinada. Só funciona sob a A-2; sob a A-1,
+  que é a decisão vigente, impede o R2.
+
+### 4.4 Aprovação ligada aos digests de todos os membros (L-02)
+
+O mecanismo A continua (§3). O registro de aprovação não muda: mesmo esquema 1 e mesmos campos
+(`release_codec.py:44`, `:144-154`), para release de uma ou de várias unidades. A aprovação é da
+release, não da unidade (`model.py:144-158`). Não existe aprovação parcial.
+
+**Regra do `approve` para uma release de várias unidades (F-1).** Antes de qualquer escrita, o
+`approve` relê o Release pelo identificador exato. Ele exige um `--member-digest NOME=sha256:<64 hex>`
+para cada membro de cada unidade da release registrada. Os membros esperados vêm do registro relido,
+conferido contra o catálogo do binário instalado, nunca do disparo.
+
+Ele recusa com saída 2 (`INVALID_INVOCATION`), sem escrever nada, nestes casos:
+- release inexistente;
+- release que não é feita de unidades do catálogo;
+- membros registrados diferentes dos que o catálogo dá às unidades;
+- digest faltando, nome que não é membro ou nome repetido;
+- digest diferente do registrado, o que inclui digests trocados entre membros.
+
+`--go-digest`/`--go-dev-digest` continuam valendo só para a release cujas unidades são exatamente
+`[go1-26]`.
+
+**Workflow `approve-dev.yml` (F-1).** Hoje o passo 3 confere os nomes do disparo contra os membros de
+uma unidade (`.github/workflows/approve-dev.yml:18-19`, `:194`). Com a F-1, ele passa a conferir que
+os nomes formam unidades completas do catálogo. O `approve` então confere a igualdade exata com a
+release registrada.
+
+**Vínculo.** A aprovação nomeia a release. A release, create-once e imutável, nomeia os digests. A
+evidência do run grava o digest de cada membro e o SHA-256 dos bytes do Release relido (§3).
+
+**O que não cobre.**
+- O registro de aprovação não carrega os digests: quem tem só a aprovação precisa reler o Release.
+- Que o Release não muda depois da aprovação é garantia do create-once (§1), não desta camada.
+- O mecanismo A vincula a conta, não a pessoa (§3).
+
+### 4.5 Formas de ausência
+
+| Ausência | Onde é detectada | Efeito | O que não cobre |
+| --- | --- | --- | --- |
+| Unidade sem assinatura nomeada | registro: `null` em `signatures` (esquema 2); o esquema 1 recusa | o registro é gravado; a promoção decide pelo `TRUST` | a classificação real do cosign sobre um layout sem assinatura (`FAILED` ou indeterminada) não foi reproduzida (L-09, ensaio E-1, aberto). Se for indeterminada, a tentativa termina sem promover nenhuma unidade |
+| Unidade sem evidência de publicação | `release-register-dev`, passo 3 (§2): exatamente um arquivo por membro de todas as unidades (`release-register-dev.yml:268-282`) | o job para antes de qualquer token; nenhum registro | — |
+| Membro ausente do ECR | `release-register-dev`, passo 4: `BatchGetImage` por digest (`release-register-dev.yml:443-468`) | o job para antes de qualquer escrita; nenhum registro | a ausência depois do registro é da promoção (gates e read-back, CL-05 e CL-14); este contrato não muda a classificação dela |
+| Run de build não concluído com `success` | `release-register-dev`, passo 2 (`release-register-dev.yml:157-158`) | nenhum registro, mesmo com membros já publicados | — |
+| Registro ausente | `approve`: recusa com saída 2. `plan` com a release pinada: `BLOCKED`, e o `promote` sai com 1 (CL-09 §8.2) | nada é escrito | — |
+| Aprovação ausente | `plan`: `APPROVAL_MISSING`, motivo global (`rules.py:27-30`, `:124-125`) que bloqueia a release inteira | nenhuma unidade é promovida | — |
+| Unidade da release fora da política | `OUTSIDE_POLICY_SCOPE`, motivo global (`rules.py:122-123`): a política nunca autoriza uma visão aparada da release | a release inteira fica bloqueada | a política de DEV é a de `policies/promotion/DEV.json`, que este contrato não muda |
+
+### 4.6 HOM, recovery e vínculo de ambiente
+
+- **Só DEV.** HOM não tem escritor de registros (CL-10 §4.9, PR-2). Em HOM a decisão é global: uma
+  release de várias unidades nunca ganha seleção parcial (`rules.py:195-197`). Este §4 não muda isso.
+- **Recovery:** não muda.
+- **Ambiente (lição 8):** toda leitura e escrita deste §4 passa pelo adapter vinculado a DEV (§1), e
+  as chaves continuam `v2/DEV/releases/…` e `v2/DEV/approvals/…`. O registro não grava o ambiente: o
+  vínculo é a chave e o adapter.
+
+### 4.7 Matriz de compatibilidade
+
+| Caso | Base | Depois da F-1 |
+| --- | --- | --- |
+| Ler um registro antigo de esquema 1 | lê | lê, sem mudança |
+| Regravar idêntico um registro antigo | `ALREADY_PRESENT` | `ALREADY_PRESENT`, com os mesmos bytes; nenhum registro é convertido |
+| Gravar uma release nova de uma unidade | esquema 1 | esquema 1, com os bytes de hoje |
+| Gravar uma release de duas ou mais unidades | recusada na codificação | esquema 2 |
+| Ler um registro de esquema 2 | `RecordIntegrityError`, que derruba todo plano | lê |
+| `approve` de uma release de uma unidade | aceita, com os digests da unidade | sem mudança |
+| `approve` de uma release de duas ou mais unidades | recusada com saída 2 | aceita, com os digests de todos os membros |
+| Registro de aprovação | esquema 1 | esquema 1, sem mudança |
+
+### 4.8 Critérios verificáveis para a F-1 (#117)
+
+1. **Compatibilidade.** Os bytes de hoje de um registro de uma unidade decodificam e recodificam
+   idênticos. Isso vale para `FIRST_SHA256` e para os vetores da caracterização monounidade da #117.
+   Sobre o modelo S3, a regravação dá `ALREADY_PRESENT`. Nenhum caminho da F-1 grava de novo, com
+   outros bytes, um registro existente.
+2. **Duas unidades.** Uma release com `go1-26` e `python3-14` (quatro membros) é codificada no
+   esquema 2, gravada create-once e relida byte a byte pelo adapter sobre o modelo S3. A segunda
+   gravação idêntica dá `ALREADY_PRESENT`; uma divergente dá `RecordConflict`.
+3. **Recusas na leitura e na codificação.** Esquema 2 com uma unidade; esquema 1 com duas; `units`
+   fora da ordem canônica ou diferente da cobertura dos membros; `signatures` com chave faltando ou
+   sobrando, ou com todos os valores nulos; `signature` ou `unit` no esquema 2; `schema_version` 3.
+4. **`approve`.** Ele recusa, antes de escrever, cada uma destas bordas:
+   - digest faltando;
+   - digest sobrando;
+   - nome repetido;
+   - digests trocados entre membros;
+   - um digest divergente;
+   - release inexistente;
+   - os apelidos da `go1-26` numa release de duas unidades.
+
+   Sobre o modelo, ele grava a aprovação de esquema 1 de uma release de duas unidades, com os quatro
+   digests na evidência.
+5. **Plano.** `plan_promotion`, sobre `S3ReleaseRecords` e o modelo S3, com os arquivos de
+   `policies/`, lê no mesmo plano a release de duas unidades e um registro antigo de esquema 1 do
+   mesmo produtor.
+6. **Relatório.** O relatório do `register-release` mostra todas as unidades; hoje mostra só a
+   primeira (`cli.py:793`).
+7. **Mutantes.** Um por regra, cada um morto por um teste:
+   - aceitar esquema 2 com uma unidade;
+   - aceitar esquema 1 com duas;
+   - aceitar chave faltando em `signatures`;
+   - aceitar todos os valores nulos;
+   - trocar a ordem de `units`;
+   - o `approve` aceitar digest faltando.
+8. **Nenhum leitor novo da referência.** Nenhum leitor do lifecycle passa a tratar `signatures` como
+   prova de assinatura, nem a referência de uma unidade como prova de outra.
