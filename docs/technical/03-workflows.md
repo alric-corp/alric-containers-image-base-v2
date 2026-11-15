@@ -1,7 +1,8 @@
 # 3. Catálogo dos workflows
 
-Os onze workflows de `.github/workflows/` foram lidos arquivo por arquivo no commit de base
-deste guia. Para cada um: nome visível no GitHub, arquivo, propósito, gatilho, inputs,
+Onze dos doze workflows de `.github/workflows/` foram lidos arquivo por arquivo no commit de base
+deste guia. O décimo segundo, `independent-read-dev.yml` (F-4, #125), entrou depois no `develop`:
+esta versão o lista na tabela 3.1, sem seção própria. Para cada um: nome visível no GitHub, arquivo, propósito, gatilho, inputs,
 permissões, uso de OIDC, concorrência, artifacts, o que lê e o que escreve, e como
 diagnosticar uma falha.
 
@@ -23,13 +24,14 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `ki08-s3-conformance.yml` | `Factory - Conformidade S3 (manual)` | `workflow_dispatch` | `factory-v2-ki08-s3-conformance` | sim | S3 de teste (prefixo da janela) |
 | `ki10-ecr-conformance.yml` | `Factory - Conformidade ECR (manual)` | `workflow_dispatch` | `factory-v2-ki10-ecr-conformance` | sim | ECR de conformidade |
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
+| `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
 
 **Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para sete
 workflows de DEV e de conformidade e para o CI (`Factory - CI (automático)`), sem renomear
 arquivos, jobs ou checks obrigatórios. Os nomes da tabela vêm dos YAMLs do `develop` que
 contém a integração. **Quatro workflows mantêm o nome antigo**, porque a frente dona de cada
-um aplicará o novo nome: `build-scan-publish-dev.yml`, `promote-dev.yml`, `sign-dev.yml` e o
-workflow de leitura independente que ainda não existe neste commit. Ao renomear, atualize
+um aplicará o novo nome: `build-scan-publish-dev.yml`, `promote-dev.yml`, `sign-dev.yml` e
+`independent-read-dev.yml`. Ao renomear, atualize
 esta tabela e o mapa do README.
 
 **Nenhum workflow tem `schedule`.** `grep -n "schedule\|cron" .github/workflows/*.yml` não
@@ -84,7 +86,8 @@ repetem valores de configuração.
 
 ## 3.2 `build-scan-publish-dev.yml`: build, scan e publicação por digest
 
-**Propósito.** Constrói os membros de **uma** unidade do catálogo, varre cada imagem com o
+**Propósito.** Constrói os membros de **uma** unidade do catálogo (ou, com `units`, de duas ou mais
+unidades num lote; ver os limites), varre cada imagem com o
 Trivy pinado e, se `publish=true`, publica cada uma por digest no ECR de DEV, relendo-a por
 digest. Para aí: não assina, não registra, não promove, não cria tag.
 
@@ -93,7 +96,8 @@ digest. Para aí: não assina, não registra, não promove, não cria tag.
 | Input | Obrigatório | Tipo | Regra |
 | --- | --- | --- | --- |
 | `sha` | sim | string | 40 hex minúsculos, igual ao head da ref disparada |
-| `unit` | sim | string | `^[a-z0-9][a-z0-9-]{0,62}$` e uma unidade do catálogo da CLI instalada |
+| `unit` | não (exatamente um de `unit` e `units`) | string | `^[a-z0-9][a-z0-9-]{0,62}$` e uma unidade do catálogo da CLI instalada; vazio quando `units` é dado |
+| `units` | não (exatamente um de `unit` e `units`) | string | duas ou mais unidades separadas por espaço (lote); `unit` fica vazio |
 | `window` | sim | string | `^[a-z0-9][a-z0-9-]{2,62}$` |
 | `publish` | não (padrão `false`) | boolean | `true` roda o job `publish` |
 
@@ -131,12 +135,17 @@ repositório `image-base-<membro>`.
 **Limites (do código).**
 - O workflow não tem guarda de ref. Para a cadeia seguir, o build precisa rodar em
   `develop`: `sign-dev` e `release-register-dev` recusam um run de build de outra branch.
-- O scan do job **não é o gate `SCAN` da promoção**: qualquer achado do Trivy ou erro do
-  script (`scan_counts.py` sai com 1) falha o job `build-scan`, e então nada é publicado.
+- O scan do job **não é o gate `SCAN` da promoção**. Com `unit`, qualquer achado do Trivy ou
+  erro do script (`scan_counts.py` sai com 1) falha o job `build-scan`, e então nada é
+  publicado. Com `units` (lote), um achado é evidência e não falha o job; um erro de scan ou
+  evidência incompleta falha (`scan_counts.py --batch`, `scan_batch_summary.py`).
   O veredito de política é do verificador na promoção (capítulo 7).
 - Uma falha em qualquer membro falha o job inteiro; não há isolamento de build por membro.
-- O workflow aceita **uma** unidade por run. O lote com várias unidades está **planejado**
-  (`docs/engineering/build-scan-publish-dev-roteiro.md`, seção 7).
+- Lote com `units`: um run, um `sha`, um `run_started_at` e um release id `r<run_id>-a<tentativa>`
+  para todas as imagens; uma falha de qualquer membro falha o job e nada é publicado
+  (`docs/engineering/build-scan-publish-dev-roteiro.md`, seção 7; integrado pela #177). Os
+  passos e artifacts acima foram lidos para o caso de uma unidade; este guia não leu run
+  hospedado do lote.
 - A região do registro está escrita no passo de publicação.
 
 **Falhas comuns.**

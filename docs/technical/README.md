@@ -20,7 +20,7 @@ Este guia **não** substitui os contratos (`docs/engineering/contrato-*.md`), os
 | --- | --- | --- |
 | 1 | [Arquitetura](01-arquitetura.md) | Camadas do pacote, sentido das dependências, testes de fronteira, comandos e códigos de saída da CLI |
 | 2 | [Estrutura do repositório](02-estrutura-do-repositorio.md) | Cada diretório relevante: o que é, se se edita, se entra no runtime |
-| 3 | [Workflows](03-workflows.md) | Os onze workflows: propósito, gatilho, inputs, permissões, OIDC, artifacts, leitura e escrita, diagnóstico |
+| 3 | [Workflows](03-workflows.md) | Os workflows (onze detalhados, mais `independent-read-dev.yml` só listado): propósito, gatilho, inputs, permissões, OIDC, artifacts, leitura e escrita, diagnóstico |
 | 4 | [Pipeline e scripts](04-pipeline-e-scripts.md) | Definições de imagem (apko e melange), scripts de `pipeline/scripts/` e o papel de cada um |
 | 5 | [Adicionar e atualizar uma unidade](05-adicionar-e-atualizar-unidade.md) | Passos, arquivos, testes e resultado esperado, com um experimento que mede o alcance |
 | 6 | [Atualizar os componentes da Factory](06-atualizar-componentes.md) | Onde cada ferramenta e dependência está fixada e como provar uma troca |
@@ -60,13 +60,13 @@ alto** que a evidência alcança.
 | Retenção declarada dos artifacts | Implementado e integrado | `.github/artifact-retention.json`; `tests/contracts/test_artifact_retention.py` |
 | Fundação AWS de DEV em Terraform | Validado offline (gate do CL-10 §7.1); aplicação é do owner | `infra/`; `tests/unit/catalog/test_infra_parity.py` |
 | Monitor de retirada de pacotes do Wolfi | Implementado e integrado como ferramenta manual | `tools/wolfi_monitor/RUNBOOK.md` |
-| Build de várias unidades num só run | Planejado | `build-scan-publish-dev-roteiro.md`, seção 7 |
+| Build de várias unidades num só run (`units`) | Implementado e integrado (#177); sem run hospedado lido neste guia | `build-scan-publish-dev-roteiro.md`, seção 7; `build-scan-publish-dev.yml` |
 | Operação agendada (`schedule`) | Planejado | nenhum workflow tem `schedule` |
 | HOM | Planejado | `policies/promotion/HOM.json`: `enabled: false`, sem unidades |
 | `recover` | Planejado | `cli.py`; CL-05A §8 |
 | Exceção, allowlist e VEX de CVE | Planejado | não existe no código; capítulo 7 |
 | Atualização automática de dependências | Planejado | não há `dependabot.yml`, Renovate nem `schedule`; capítulo 6 |
-| Nome visível padronizado dos workflows (`Factory - ... (manual)`) | Implementado e integrado para 8 dos 11 workflows; planejado para `build-scan-publish-dev`, `promote-dev` e `sign-dev` | `name:` dos YAMLs no `develop`; capítulo 3.1 |
+| Nome visível padronizado dos workflows (`Factory - ... (manual)`) | Implementado e integrado para 8 dos 12 workflows; planejado para `build-scan-publish-dev`, `promote-dev`, `sign-dev` e `independent-read-dev` | `name:` dos YAMLs no `develop`; capítulo 3.1 |
 | Lock de versões de pacote das imagens | Planejado | não há `apko.lock.json` em `pipeline/`; capítulo 4.1 |
 
 Os workflows de conformidade, de inspeção e de saúde têm contrato testado no repositório;

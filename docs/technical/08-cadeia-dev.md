@@ -26,7 +26,8 @@ falhas comuns. Ele **reaproveita por referência** os roteiros já revisados e n
 | Aprovação | Demonstrado no DEV | run de `approve-dev.yml` da `python3-13` |
 | Promoção a `stable` | Demonstrado no DEV | run de `promote-dev.yml` da `python3-13` |
 | Consumo da imagem promovida | Demonstrado no DEV, **só `linux/arm64`** | roteiro de consumo, seção 4; amd64 não foi executada |
-| Cadeia de várias unidades num só run (lote) | Planejado | `build-scan-publish-dev-roteiro.md`, seção 7 |
+| Build, scan e publicação de várias unidades num só run (lote, input `units`) | Implementado e integrado no workflow de build (#177); este guia não leu run hospedado | `build-scan-publish-dev-roteiro.md`, seção 7; `build-scan-publish-dev.yml` |
+| Cadeia de várias unidades num só run (sign, register, approve, promote em lote) | Planejado | `build-scan-publish-dev-roteiro.md`, seção 7 |
 | Operação agendada | Planejado | nenhum workflow tem `schedule` |
 | HOM | Planejado | `policies/promotion/HOM.json` desabilitada |
 | `recover` | Planejado | `cli.py` recusa; CL-05A §8 |

@@ -28,7 +28,7 @@ runtime* (não entra na wheel).
 | `tools/` | Ferramentas do mantenedor que não são o pacote (inventário AWS do owner, monitor Wolfi, suporte do catálogo, sincronização do Project) | edita, fora do runtime |
 | `docs/` | `technical/` (este guia), `engineering/` (contratos, roteiros, decisões), `adr/` | edita |
 | `handoff/` | Evidências de entrega por tarefa, citadas por SHA completo. Não é fonte de status | evidência |
-| `.github/workflows/` | Os onze workflows; ver capítulo 3 | edita |
+| `.github/workflows/` | Os doze workflows; ver capítulo 3 | edita |
 | `.github/artifact-retention.json` | Política declarada de retenção dos artifacts (90 dias, 1 dia para os layouts de passagem) | edita |
 
 Arquivos que **nunca** entram no Git (`.gitignore`): `__pycache__/`, `.venv/`, `build/`,
