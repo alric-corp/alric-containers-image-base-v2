@@ -372,6 +372,38 @@ class NotAPartialTests(Assertions):
                 self.assertBlocked(edited(REFUSED, 'promote_body', lambda body: body['execution'].update(change)),
                                    expected)
 
+    def test_a_plan_that_is_not_executable_is_blocked(self):
+        # Condition 3. Incoherent with §8.2, where only an EXECUTABLE plan has an execution: the builder
+        # reads the status all the same (promotion_problems), and that problem keeps condition 1 from holding.
+        for status in ('NOTHING_TO_DO', 'BLOCKED', 'DISABLED', 'AMBIGUOUS'):
+            for case in (REFUSED, FAILED):
+                with self.subTest(status=status):
+                    self.assertBlocked(edited(case, 'promote_body', lambda body: body['plan'].update(status=status)),
+                                       [f'the promote plan is {status}, not EXECUTABLE, so nothing was promoted'])
+        self.assertBlocked(edited(REFUSED, 'promote_body', lambda body: body['plan'].pop('status')),
+                           ['the promote plan is absent or outside CL-09 §8.2, not EXECUTABLE, so nothing was promoted'])
+
+    def test_no_problem_names_a_unit_or_copies_a_text_of_a_report(self):
+        # The problems go to the log of the step; a name or a text of a report never reaches them.
+        marks = ('unit-of-the-report', 'reason-of-the-report', 'cause-of-the-report', 'class-of-the-report',
+                 'op-of-the-report')
+        body = promote(unit('python3-14', 'PROMOTED'), unit(marks[0], 'outcome-of-the-report', marks[1]),
+                       unit('go1-26', 'FAILED', marks[1]))
+        body['execution'].update(attempt=marks[2], cause=marks[2])
+        listed = closing(operation(marks[4], (marks[0], 'FAILED'), ('go1-26', marks[3])),
+                         operation(OP, ('python3-14', marks[3]), (marks[0], 'FAILED'), ref=OTHER_REF))
+        case = Case(body, listed, promote=(3, 1), close=(1, 1))
+        document, problems = case.build()
+        self.assertEqual(document['result'], 'BLOCKED')
+        self.assertEqual(problems, [
+            EXIT.format(3), CHECK.format(1), ATTEMPT.format(OUTSIDE), CAUSE.format(OUTSIDE), OUTCOME.format(OUTSIDE),
+            CLOSE_CHECK.format(1), OTHER_RELEASE, NOT_COMPLETE, ELSEWHERE, NOT_REPORTED, NOT_CLASSIFIED])
+        code, written, err = case.written()
+        for text in (json.dumps(problems), err):
+            for mark in marks + ('outcome-of-the-report', 'python3-14', 'go1-26', OP, 'r101-a1'):
+                self.assertNotIn(mark, text)
+        self.assertEqual(code, 1)
+
     def test_the_exit_and_the_check_of_the_promote(self):
         for code in (0, 2, 3, 70, None):
             with self.subTest(exit=code):
