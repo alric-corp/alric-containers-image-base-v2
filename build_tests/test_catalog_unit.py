@@ -299,7 +299,8 @@ class UnitOfTheDigestsTests(unittest.TestCase):
                     code, out, err = run_main(['digests', 'cli', '-', text], real)
                     self.assertEqual((code, out, err), (0, ''.join(f'{item}\n' for item in expected), ''))
 
-    def test_names_that_are_not_the_members_of_whole_units_are_refused(self):
+    def test_names_that_are_not_the_members_of_one_unit_are_refused(self):
+        # The id of this test is kept; the rule is now "of whole units", one or several.
         # F-1 (#117, CL-12 recorte DEV §4.4): the names of a dispatch without a unit may be the
         # members of several whole units, so "the members of two units" is no longer refused (see
         # SeveralUnitsOfTheDigestsTests). A unit named in part still is.

@@ -81,8 +81,9 @@ class ReleaseRecordTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         encode_release(release(), {**PROVENANCE, field: value})
 
-    def test_a_release_of_two_units_is_refused_in_the_form_of_one_unit(self):
-        # F-1 (#117, CL-12 recorte DEV §4.2): a release of two or more units is written in schema 2,
+    def test_release_rejects_a_multi_unit_selection(self):
+        # The id of this test is kept; what it holds changed with the F-1 (#117): the selection of two
+        # units is refused in the form of one unit only. CL-12 recorte DEV §4.2: it is written in schema 2,
         # with one ``signatures`` entry per unit. What is still refused is the form of one unit, the
         # single ``signature``; tests/unit/adapters/test_release_record_multiunidade.py has the rest.
         multi = Release(REF, 'a' * 40, (

@@ -589,8 +589,9 @@ class ApproveGuardsBeyondTheCodecTests(unittest.TestCase):
                                             in enumerate(member for unit in units for member in unit.members)))
         return ReleaseRecord(item, provenance(REF)), [unit.unit_id for unit in units]
 
-    def test_a_release_of_two_units_is_refused_without_the_digests_of_every_unit(self):
-        # F-1 (#117, CL-12 recorte DEV §4.4): an approval is of the release, so it needs one digest
+    def test_a_release_of_two_units_is_refused_whatever_the_digests_given(self):
+        # The id of this test is kept; what it holds changed with the F-1 (#117): "whatever the digests"
+        # is now whatever digests of one unit alone. CL-12 recorte DEV §4.4: an approval needs one digest
         # per member of every unit. The digests of one unit alone are refused, with the members
         # missing named; every member given is accepted (tests/unit/test_cli_writers_multiunidade.py).
         record, units = self.two_units()

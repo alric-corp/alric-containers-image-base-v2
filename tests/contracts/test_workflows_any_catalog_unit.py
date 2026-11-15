@@ -571,7 +571,8 @@ class ResolveStepsRunTests(unittest.TestCase):
                 self.assertEqual((code, err), (0, ''), out)
                 self.assertEqual(runner.lines('digests'), given)
 
-    def test_the_approve_job_refuses_digests_that_are_not_the_members_of_whole_units(self):
+    def test_the_approve_job_refuses_digests_that_are_not_the_members_of_one_unit(self):
+        # The id of this test is kept; the rule is now "of whole units", one or several.
         # F-1 (#117, CL-12 recorte DEV §4.4): the members of two whole units are no longer refused
         # here (the next test); a unit named in part still is, alone or next to a whole unit.
         script = self.script('approve-dev.yml', 'approve-dev')
