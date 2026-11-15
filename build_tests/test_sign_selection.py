@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -84,11 +85,15 @@ def layout_fixture(root, member):
 
 def fixtures(root, members):
     root = Path(root)
-    layouts, published = root / "build-sbom", root / "build-publish"
-    layouts.mkdir(); published.mkdir()
+    layouts, sboms, published = root / "build-layouts", root / "build-sbom", root / "build-publish"
+    layouts.mkdir(); sboms.mkdir(); published.mkdir()
     digests = {}
     for member in members:
         digest = layout_fixture(layouts, member)
+        staged = sboms / (member + ".oci")
+        staged.mkdir()
+        shutil.copy2(layouts / (member + ".oci/validated-index.json"), staged / "validated-index.json")
+        shutil.copytree(layouts / (member + ".oci/sbom"), staged / "sbom")
         digests[member] = digest
         ss.write(published / (member + ".json"),
                  {"repository": "image-base-" + member, "expected_index_digest": digest,
@@ -160,7 +165,8 @@ class BuildContextTests(unittest.TestCase):
                            ("workflow_run", {"id": 18, "head_sha": BUILD_SHA, "head_branch": "develop"}),
                            ("workflow_run", {"id": 17, "head_sha": SIGN_SHA, "head_branch": "develop"})):
             pages = artifact_pages(context); pages[0]["artifacts"][0][key] = value; cases.append(pages)
-        cases += [[], artifact_pages(context)[:1], artifact_pages(context) + artifact_pages(context)[:1]]
+        cases += [[], artifact_pages(context)[:1],
+                  artifact_pages(context) + artifact_pages(context)[:1]]
         for pages in cases:
             with self.subTest(pages=pages), self.assertRaises(ValueError):
                 ss.artifact_context(pages, context)
@@ -208,6 +214,22 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse((self.evidence / "gamma").exists())
         self.assertTrue(all(ss.read(p)["state"] == "PENDING"
                             for p in (self.evidence / "units").iterdir()))
+
+    def test_real_staging_shape_needs_only_the_signing_sbom_artifact(self):
+        staged = self.root / "build-sbom/alpha.oci"
+        self.assertFalse((staged / "index.json").exists())
+        self.assertFalse((staged / "blobs").exists())
+        (self.root / "build-layouts").rename(self.root / "expired-layouts")
+        self.prepare()
+        plan = ss.read(self.plan)
+        self.assertEqual(plan["sboms"], str((self.root / "build-sbom").resolve()))
+        self.assertNotIn("layouts", plan)
+
+    def test_missing_prepared_index_is_refused(self):
+        (self.root / "build-sbom/alpha.oci/validated-index.json").unlink()
+        with self.assertRaises((ValueError, OSError)):
+            self.prepare()
+        self.assertFalse(self.plan.exists())
 
     def test_complete_units_have_own_reference_and_member_readbacks(self):
         self.prepare()
@@ -346,4 +368,3 @@ class EvidenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

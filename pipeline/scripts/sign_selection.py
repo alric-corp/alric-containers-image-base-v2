@@ -4,7 +4,7 @@
 select CLI UNIT UNITS DIGESTS OUT_DIR
 build RUN_JSON REPOSITORY RUN_ID OUT_JSON
 artifacts PAGES_JSON CONTEXT_JSON OUT_JSON
-prepare SELECTION CONTEXT ARTIFACTS LAYOUTS PUBLISHED EVIDENCE PLAN SIGN_RUN SIGN_ATTEMPT
+prepare SELECTION CONTEXT ARTIFACTS SBOMS PUBLISHED EVIDENCE PLAN SIGN_RUN SIGN_ATTEMPT
 mark PLAN EVIDENCE MEMBER SIGNING|SIGNED|VERIFIED
 state PLAN EVIDENCE MEMBER
 finish PLAN EVIDENCE JOB_STATUS
@@ -156,18 +156,26 @@ def artifact_context(pages, context):
                 and run.get("head_sha") == context["head_sha"] and run.get("head_branch") == "develop",
                 "artifact belongs to another build")
         selected.append({"id": item["id"], "name": name})
-    require(selected[0]["id"] != selected[1]["id"], "artifact ids reused")
+    require(len({a["id"] for a in selected}) == len(selected), "artifact ids reused")
     return {"build_run": context["build_run"], "build_attempt": context["build_attempt"],
             "head_sha": context["head_sha"], "artifacts": selected}
 
 
-def member_binding(layout, published, member, digest):
+def member_binding(sbom, published, member, digest):
     require(NAME.fullmatch(member) and DIGEST.fullmatch(digest), "invalid member/digest")
-    layout, published = Path(layout), Path(published)
-    require(not layout.is_symlink() and layout.is_dir(), "invalid layout directory")
-    validated = oci_artifact.verify(layout, require_sbom=True)
-    require(read(layout / "validated-index.json") == validated and validated["digest"] == digest,
-            "layout differs from selected digest")
+    sbom, published = Path(sbom), Path(published)
+    require(not sbom.is_symlink() and sbom.is_dir(), "invalid SBOM artifact directory")
+    # The signing artifact deliberately has no index.json or blobs. The producer
+    # verified those before staging validated-index.json and these three SBOMs.
+    validated = read(sbom / "validated-index.json")
+    require(type(validated) is dict, "invalid prepared index evidence")
+    platforms = validated.get("platforms", {})
+    require(type(platforms) is dict and set(platforms) == {"linux/amd64", "linux/arm64"}
+            and all(type(d) is str and DIGEST.fullmatch(d) for d in platforms.values()),
+            "invalid prepared platform digests")
+    require(validated == {"digest": digest, "platforms": platforms,
+                          "sboms": oci_artifact.sboms(sbom, digest, platforms)},
+            "prepared digest/SBOM binding differs from selection")
     receipt = read(published)
     require(type(receipt) is dict and receipt.get("repository") == "image-base-" + member,
             "publication evidence belongs to another member")
@@ -175,7 +183,8 @@ def member_binding(layout, published, member, digest):
                 ("expected_index_digest", "published_digest", "read_back_digest"))
             and receipt.get("read_back_matches") is True and receipt.get("image_tag_sent") is False,
             "publication digest/read-back mismatch")
-    return {"digest": digest, "oci": validated, "publish_sha256": sha256(published)}
+    return {"digest": digest, "prepared_index": validated, "publish_sha256": sha256(published),
+            "sbom_validation_sha256": sha256(sbom / "validated-index.json")}
 
 
 def unit_path(evidence, unit):
@@ -183,12 +192,12 @@ def unit_path(evidence, unit):
     return Path(evidence) / "units" / (unit + ".json")
 
 
-def prepare(selection, context, artifacts, layouts, published, evidence, plan, sign_run, sign_attempt):
+def prepare(selection, context, artifacts, sboms, published, evidence, plan, sign_run, sign_attempt):
     require(NUMBER.fullmatch(sign_run) and NUMBER.fullmatch(sign_attempt), "invalid signing run/attempt")
     selected, source, artifact = read(selection), read(context), read(artifacts)
     require(all(artifact.get(k) == source[k] for k in ("build_run", "build_attempt", "head_sha")),
             "artifact context mismatch")
-    published, layouts = Path(published), Path(layouts)
+    published, sboms = Path(published), Path(sboms)
     require(published.is_dir() and not published.is_symlink(), "publication evidence absent")
     for path in published.iterdir():
         require(path.is_file() and not path.is_symlink() and path.suffix == ".json"
@@ -200,11 +209,12 @@ def prepare(selection, context, artifacts, layouts, published, evidence, plan, s
         require(not unit_path(evidence, unit["unit"]).exists(), "old unit evidence must be preserved")
         for member, digest in unit["members"].items():
             require(member not in bindings, "member selected twice")
-            bindings[member] = member_binding(layouts / (member + ".oci"),
+            bindings[member] = member_binding(sboms / (member + ".oci"),
                                                published / (member + ".json"), member, digest)
     record = {"schema_version": 1, "source": source, "artifact_context": artifact,
               "selection_sha256": sha256(selection), "units": units, "members": bindings,
-              "layouts": str(layouts.resolve()), "published": str(published.resolve()),
+              "sboms": str(sboms.resolve()),
+              "published": str(published.resolve()),
               "sign_run": sign_run, "sign_attempt": sign_attempt}
     write(plan, record)
     for unit in units:
@@ -238,7 +248,7 @@ def mark(plan, evidence, member, stage):
     value = receipt["members"][member]
     before = {"SIGNING": "PENDING", "SIGNED": "SIGNING", "VERIFIED": "SIGNED"}
     require(value["state"] == before[stage], "invalid signing transition")
-    binding = member_binding(Path(record["layouts"]) / (member + ".oci"),
+    binding = member_binding(Path(record["sboms"]) / (member + ".oci"),
                              Path(record["published"]) / (member + ".json"),
                              member, record["members"][member]["digest"])
     require(binding == record["members"][member], "build evidence changed while signing")
@@ -334,4 +344,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
-

@@ -131,6 +131,9 @@ class SelectiveWorkflowTests(unittest.TestCase):
             self.assertNotIn("name", args)
             self.assertEqual(args["run-id"], "$" + "{{ inputs.build_run }}")
         self.assertNotIn("sbom-and-build-inputs-1", TEXT)
+        member = self.selected[0].members[0]
+        self.assertFalse((self.workspace / "build-sbom" / (member + ".oci/index.json")).exists())
+        self.assertTrue((self.workspace / "build-layouts" / (member + ".oci/index.json")).is_file())
 
     def test_complete_selected_subset_only_signs_attests_and_reads_its_members(self):
         self.prepare()
@@ -151,6 +154,8 @@ class SelectiveWorkflowTests(unittest.TestCase):
         unit = self.units[0]
         self.env.update(DISPATCH_UNIT=unit.unit_id, DISPATCH_UNITS="",
                         DISPATCH_DIGESTS=" ".join(m + "=" + self.digests[m] for m in unit.members))
+        # The old signing input remains admissible after only oci-layouts expires.
+        (self.workspace / "build-layouts").rename(self.workspace / "expired-layouts")
         self.prepare()
         for name in (SIGN, VERIFY, FINISH):
             done = self.run_step(name); self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -242,4 +247,3 @@ class SelectiveWorkflowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
