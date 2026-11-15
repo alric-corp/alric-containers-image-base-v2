@@ -537,7 +537,7 @@ def _observe_unit(unit,request,release,source,receipts,states,registry,trace,rep
             for row in trace.rows[start:]:
                 if row['result']==ABSENT:row['expected_absence']=True
                 # EcrImageRegistry concludes tag absence only on its exact service/code pair.
-                elif row['result']==UNKNOWN and row['operation']=='DescribeImages':
+                elif row['result']==UNKNOWN and row['operation']=='DescribeImages' and not row.get('reason'):
                     row.update(transport_result=UNKNOWN,result=ABSENT,expected_absence=True,
                                classification_basis='ECR_PORT_CONFIRMED_TAG_ABSENCE')
         return value

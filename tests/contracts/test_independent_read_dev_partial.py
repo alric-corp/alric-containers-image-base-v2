@@ -250,6 +250,30 @@ class PartialObservationTests(unittest.TestCase):
             self.assertTrue(any(row['result']==reader.INCOMPLETE for row in r['reads']))
             self.assertFalse(any(row['result']==reader.ABSENT and row['subject']=='python3-14' and row['operation']=='receipt' for row in r['reads']))
 
+    def test_confirmed_tag_absence_does_not_hide_an_invalid_transport_read_interval(self):
+        f=arrange();old=f.ecr.describe_tag._mock_wraps
+        replace_document(f,'3-promote.json',lambda p:p['execution']['replan']['observations'][1]['stable'][1].update(digest=None))
+        def describe(account,repo,tag):
+            if repo.endswith('python3-14-dev'):raise StorageError(400,'ImageNotFoundException')
+            return old(account,repo,tag)
+        f.ecr.describe_tag.side_effect=describe
+        self.assertTrue(collect(f)['complete'])  # legitimate confirmed absence remains supported
+        holder={};trace_class=reader.Trace
+        def trace(*args,**kwargs):
+            value=trace_class(*args,**kwargs);holder['trace']=value;return value
+        def clock():
+            rows=holder['trace'].rows
+            if rows and rows[-1]['operation']=='stable' and rows[-1]['subject']=='python3-14-dev' and rows[-1]['result']==reader.UNKNOWN:
+                return '2026-11-15T15:01:00+00:00'
+            return STAMP
+        with patch.object(reader,'Trace',side_effect=trace):
+            r=reader.collect(f.request,CONFIG,PRODUCER,identity=f.identity,s3=f.s3,ecr=f.ecr,
+                             github_get=f.github,clock=clock,promotion_source=lambda trace:f.blobs)
+        self.assertFalse(r['complete'])
+        row=next(v for v in r['reads'] if v['operation']=='DescribeImages' and v['subject']=='image-base-python3-14-dev')
+        self.assertEqual(row['reason'],'INVALID_READING_INTERVAL')
+        self.assertEqual(row['result'],reader.UNKNOWN)
+
     def test_promoted_stable_difference_does_not_rewrite_reported_outcome(self):
         f=arrange('PROMOTED');old=f.ecr.describe_tag._mock_wraps
         f.ecr.describe_tag.side_effect=lambda account,repo,tag:replace(old(account,repo,tag),
