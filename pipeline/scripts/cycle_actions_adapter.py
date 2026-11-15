@@ -7,9 +7,9 @@ not resolve inputs, does not read the catalog or a policy, and does not import t
 the plan resolver: the only format it consumes is declared below, in one place.
 
 Dry-run is the default and the only mode of the command line. Nothing in this module opens a
-network connection, starts a process or calls AWS: a prepared request goes through an object the
-caller injects (`Transport`). The module ships no real implementation of it, and `--execute` is
-refused with exit 3.
+network connection, starts a process or calls AWS: every read and every dispatch goes through an
+object the caller injects (`Reader`, `Transport`). The module ships no real implementation of
+either, and `--execute` is refused with exit 3.
 
 What each part guarantees, by which mechanism, and what it does not cover:
 
@@ -26,10 +26,16 @@ What each part guarantees, by which mechanism, and what it does not cover:
 - Correlation. No workflow of the chain has a correlation input, and none is invented. A dispatch
   is correlated by the run id of the dispatch response, read back, and otherwise by the run title
   the workflow's `run-name` renders from the inputs. Inputs that are not in the title are named.
+- Dispatch without an answer. A timeout does not prove that nothing started. The adapter
+  reconciles by listing and never dispatches twice; an ambiguous result blocks repetition.
 - Exclusion by destination. Every workflow that writes to a destination shares one concurrency
   group with `queue: single` semantics: at most one pending run, and a newer one cancels it. The
-  report names the group and every workflow in it. Not covered: nothing here reads the state of
-  the group; this commit only prepares.
+  adapter dispatches only when no run of the group is active, and refuses to run while its own
+  caller holds that group. Not covered: the check is not a lock; a dispatch from elsewhere can
+  arrive between the check and the dispatch, and the read-back is what detects it.
+- Queries. Run, attempt, jobs, conclusion and artifacts are read with exact identity: the run id,
+  the attempt, the repository, the workflow path and the commit are compared, and a mixture of
+  origins is refused. An unreadable answer is UNKNOWN, never failure and never success.
 
 The adapter never approves, never runs a repair or a resume, and never enables a schedule.
 """
@@ -103,6 +109,9 @@ INPUT_SHAPES = {
 
 MAX_INPUTS = 25            # documented limit of top-level inputs of a dispatch
 MAX_INPUT_PAYLOAD = 65535  # documented limit of the inputs payload, in characters
+MAX_PAGES = 50
+PAGE_SIZE = 100
+ACTIVE_STATUSES = ('in_progress', 'pending', 'queued', 'requested', 'waiting')
 
 NOT_VERIFIED = (
     'the authorization of any dispatch: this report authorizes nothing',
@@ -120,6 +129,12 @@ class ShapeError(Exception):
 
 class DispatchRefused(Exception):
     """The transport was asked to dispatch and does not dispatch."""
+
+
+class Reader(Protocol):
+    """Read-only access to the GitHub REST API: one GET, the status and the decoded body."""
+
+    def get(self, path: str, query: dict) -> tuple: ...
 
 
 class Transport(Protocol):
@@ -149,6 +164,10 @@ def canonical(value):
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=True,
                                      separators=(',', ':')).encode('ascii')).hexdigest()
+
+
+def _object(value):
+    return value if isinstance(value, dict) else {}
 
 
 def refusal(code, detail):
@@ -726,6 +745,402 @@ def prepare_document(document, workflows_directory, transport=None):
         report['steps'].append({'step_sha256': key, 'occurrences': occurrences[key],
                                 'outcome': 'REFUSED', 'refusals': _sorted_refusals(refused[key])})
     return close(membership)
+
+
+# ---------------------------------------------------------------------------------------------
+# Queries: run, attempt, jobs, conclusion and artifacts, with exact identity.
+# ---------------------------------------------------------------------------------------------
+
+def _get(reader, path, query=None):
+    """One GET. ('OK', body), ('NOT_FOUND', None) or ('UNREADABLE', reason): never a guess."""
+    try:
+        status, body = reader.get(path, dict(query or {}))
+    except Exception as error:  # a transport defect is an unreadable answer, not a verdict
+        return 'UNREADABLE', type(error).__name__
+    if status == 200 and isinstance(body, dict):
+        return 'OK', body
+    if status == 404:
+        return 'NOT_FOUND', None
+    return 'UNREADABLE', f'status {status}'
+
+
+def _listing(reader, path, query, key):
+    """A whole listing, read to its end, or UNREADABLE. A partial listing is never returned.
+
+    A filtered run listing returns at most 1,000 results: one that has more is never read to its
+    end, so it is UNREADABLE by the same rule.
+    """
+    items = {}
+    total = None
+    for page in range(1, MAX_PAGES + 1):
+        state, body = _get(reader, path, dict(query, per_page=PAGE_SIZE, page=page))
+        if state != 'OK':
+            return 'UNREADABLE', body if state == 'UNREADABLE' else 'not found'
+        total, rows = body.get('total_count'), body.get(key)
+        if not isinstance(total, int) or isinstance(total, bool) or not isinstance(rows, list) \
+                or not all(isinstance(row, dict) and isinstance(row.get('id'), int) for row in rows):
+            return 'UNREADABLE', 'malformed listing'
+        for row in rows:
+            items[row['id']] = row
+        if len(items) >= total or not rows:
+            break
+    if total is None or len(items) != total:
+        return 'UNREADABLE', 'the listing was not read to its end'
+    return 'OK', [items[identifier] for identifier in sorted(items)]
+
+
+_RUN_TEXT = ('path', 'event', 'status', 'head_branch', 'head_sha', 'display_title', 'created_at')
+
+
+def _run_facts(body, repository):
+    """The fields of a run the adapter uses, or the reason the body is refused."""
+    if not all(isinstance(body.get(name), str) for name in _RUN_TEXT) \
+            or not all(isinstance(body.get(name), int) and not isinstance(body.get(name), bool)
+                       for name in ('id', 'run_attempt')) \
+            or not _full(SHA, body['head_sha']) \
+            or not (body.get('conclusion') is None or isinstance(body['conclusion'], str)):
+        return None, 'malformed run'
+    if _object(body.get('repository')).get('full_name') != repository:
+        return None, 'the run is of another repository'
+    facts = {name: body[name] for name in _RUN_TEXT + ('id', 'run_attempt', 'conclusion')}
+    facts['run_started_at'] = body.get('run_started_at')
+    return facts, None
+
+
+def _artifact_attempt(name, run_id):
+    """The attempt an artifact name carries, by the naming of this repository; None when none."""
+    match = re.search(r'-r([1-9][0-9]*)-a([1-9][0-9]*)$', name)
+    if match:
+        return int(match.group(2)) if int(match.group(1)) == run_id else 'OTHER_RUN'
+    match = re.search(r'-([1-9][0-9]*)$', name)
+    return int(match.group(1)) if match else None
+
+
+def observe_run(reader, repository, run_id, attempt, expect=None):
+    """One attempt of one run, its jobs and the artifacts of the run, compared with `expect`.
+
+    `expect` may name path, head_branch, head_sha, event and display_title. `state` is COMPLETED,
+    IN_FLIGHT, NOT_FOUND, REFUSED (a mixture of origins) or UNKNOWN (something was not read).
+    """
+    base = f'/repos/{repository}/actions/runs/{run_id}'
+    out = {'identity': {'repository': repository, 'run_id': run_id, 'attempt': attempt},
+           'read': {'attempt': None, 'jobs': None, 'artifacts': None}, 'run': None, 'jobs': [],
+           'artifacts': [], 'refusals': [], 'state': 'UNKNOWN', 'conclusion': None}
+    state, body = _get(reader, f'{base}/attempts/{attempt}')
+    out['read']['attempt'] = state
+    if state != 'OK':
+        out['state'] = 'NOT_FOUND' if state == 'NOT_FOUND' else 'UNKNOWN'
+        return out
+    run, reason = _run_facts(body, repository)
+    if run is None:
+        mixed = reason == 'the run is of another repository'
+        out['read']['attempt'] = 'OK' if mixed else 'UNREADABLE'
+        if mixed:
+            out['refusals'].append(refusal('mixed_origin', reason))
+            out['state'] = 'REFUSED'
+        return out
+    out['run'] = run
+    if run['id'] != run_id or run['run_attempt'] != attempt:
+        out['refusals'].append(refusal('mixed_origin', 'the answer is of another run or attempt'))
+    for name, wanted in sorted((expect or {}).items()):
+        if wanted is None:
+            continue
+        got = ' '.join(run[name].split()) if name == 'display_title' else run[name]
+        if got != wanted:
+            out['refusals'].append(refusal('identity_mismatch', f'{name} is not the expected one'))
+
+    state, jobs = _listing(reader, f'{base}/attempts/{attempt}/jobs', {}, 'jobs')
+    out['read']['jobs'] = state
+    if state == 'OK':
+        for job in jobs:
+            if job.get('run_attempt') != attempt or job.get('head_sha') != run['head_sha'] \
+                    or job.get('run_id', run_id) != run_id:
+                out['refusals'].append(refusal('mixed_origin', f"job {job['id']} is of another origin"))
+            out['jobs'].append({'id': job['id'], 'name': job.get('name'), 'status': job.get('status'),
+                                'conclusion': job.get('conclusion'),
+                                'steps': len(job['steps']) if isinstance(job.get('steps'), list) else 0})
+
+    state, artifacts = _listing(reader, f'{base}/artifacts', {}, 'artifacts')
+    out['read']['artifacts'] = state
+    if state == 'OK':
+        for artifact in artifacts:
+            origin = _object(artifact.get('workflow_run'))
+            carried = _artifact_attempt(str(artifact.get('name')), run_id)
+            if origin.get('id') != run_id or origin.get('head_sha') != run['head_sha'] \
+                    or carried == 'OTHER_RUN':
+                out['refusals'].append(
+                    refusal('mixed_origin', f"artifact {artifact['id']} is of another origin"))
+                continue
+            # The API does not say which attempt produced an artifact; only the name may.
+            out['artifacts'].append({
+                'id': artifact['id'], 'name': artifact.get('name'), 'attempt': carried,
+                'of_this_attempt': carried == attempt, 'expired': artifact.get('expired'),
+                'digest': artifact.get('digest'), 'size_in_bytes': artifact.get('size_in_bytes')})
+
+    out['refusals'] = _sorted_refusals(out['refusals'])
+    if out['refusals']:
+        out['state'] = 'REFUSED'
+    elif 'UNREADABLE' in out['read'].values() or 'NOT_FOUND' in out['read'].values():
+        out['state'] = 'UNKNOWN'
+    elif run['status'] == 'completed':
+        out['state'], out['conclusion'] = 'COMPLETED', run['conclusion']
+    elif run['status'] in ACTIVE_STATUSES:
+        out['state'] = 'IN_FLIGHT'
+    return out
+
+
+def classify(observation, writer_jobs):
+    """What an observed attempt allows one to say about the destination. It never says "repeat".
+
+    `writer_jobs` are the names of the jobs of the workflow that write to the destination. A red
+    run is not proof that nothing was written: a partial promotion ends with a failed job. Only a
+    writer job that did not run (absent, skipped, or cancelled before its first step) leaves the
+    destination untouched by this attempt.
+    """
+    if observation['state'] != 'COMPLETED':
+        return {'outcome': observation['state'], 'writers': {}, 'destination_effect': 'UNKNOWN'}
+    by_name = {job['name']: job for job in observation['jobs']}
+    writers = {}
+    for name in sorted(writer_jobs):
+        job = by_name.get(name)
+        if job is None or job['conclusion'] == 'skipped' \
+                or (job['conclusion'] == 'cancelled' and job['steps'] == 0):
+            writers[name] = 'NOT_RUN'
+        elif job['status'] == 'completed' and job['conclusion'] == 'success':
+            writers[name] = 'RAN_SUCCESS'
+        else:
+            writers[name] = 'RAN_EFFECT_UNKNOWN'
+    if observation['conclusion'] == 'success':
+        outcome, effect = 'SUCCESS', 'AS_THE_WRITERS_SAY'
+    elif all(state == 'NOT_RUN' for state in writers.values()):
+        outcome, effect = 'FAILURE_WITHOUT_WRITER', 'NONE_BY_THIS_ATTEMPT'
+    else:
+        outcome, effect = 'FAILURE_EFFECT_UNKNOWN', 'UNKNOWN_READ_THE_DESTINATION'
+    return {'outcome': outcome, 'writers': writers, 'destination_effect': effect}
+
+
+def writer_jobs(facts, destination=ADMITTED_DESTINATION):
+    """The job names of a workflow that are in the group of the destination."""
+    group = DESTINATION_GROUP.format(destination=destination)
+    return sorted(job['name'] for job in facts['jobs'].values()
+                  if job['concurrency'] and job['concurrency']['group'] == group)
+
+
+def check_build_origin(observation, source_sha):
+    """Whether an observed run is an admissible build origin of the plan; the reasons when not.
+
+    A build is admissible only as a successful build-scan-publish run of `develop` at the source
+    commit of the plan. A run of another branch does not become one by inference.
+    """
+    if observation['state'] == 'REFUSED':
+        return [refusal('origin_not_admissible', 'the answer about the origin mixes origins')]
+    if observation['state'] != 'COMPLETED':
+        return [refusal('origin_not_read', f"the origin run is {observation['state']}")]
+    run = observation['run']
+    out = []
+    if run['path'] != f'{WORKFLOWS_DIRECTORY}/{BUILD_WORKFLOW}':
+        out.append(refusal('origin_not_admissible', 'the origin is not a build-scan-publish run'))
+    if run['head_branch'] != ADMITTED_REF:
+        out.append(refusal('origin_not_admissible', f'the origin is not a run of {ADMITTED_REF}'))
+    if run['event'] != 'workflow_dispatch':
+        out.append(refusal('origin_not_admissible', 'the origin is not a workflow_dispatch run'))
+    if observation['conclusion'] != 'success':
+        out.append(refusal('origin_not_admissible', 'the origin did not conclude success'))
+    if run['head_sha'] != source_sha:
+        out.append(refusal('origin_not_admissible', 'the origin is not of the plan source_sha'))
+    return _sorted_refusals(out)
+
+
+def runs_like(reader, dispatch):
+    """Every run of the workflow and branch of a dispatch that has its title: ('OK', runs) or UNKNOWN."""
+    title = dispatch['correlation']['expected_display_title']
+    if title is None:
+        return 'UNKNOWN', 'the run title cannot be predicted'
+    repository = dispatch['repository']
+    state, rows = _listing(reader, f"/repos/{repository}/actions/workflows/{dispatch['workflow']}/runs",
+                           {'branch': dispatch['ref'], 'event': 'workflow_dispatch'}, 'workflow_runs')
+    if state != 'OK':
+        return 'UNKNOWN', rows
+    runs = []
+    for row in rows:
+        facts, reason = _run_facts(row, repository)
+        if facts is None:
+            return 'UNKNOWN', reason
+        if ' '.join(facts['display_title'].split()) == title:
+            runs.append(facts)
+    return 'OK', runs
+
+
+def destination_state(reader, repository, exclusion):
+    """FREE, BUSY or UNKNOWN for the group of a destination, with the active runs that were read."""
+    active = []
+    for status in ACTIVE_STATUSES:
+        state, rows = _listing(reader, f'/repos/{repository}/actions/runs', {'status': status},
+                               'workflow_runs')
+        if state != 'OK':
+            return {'state': 'UNKNOWN', 'active': [], 'reason': rows}
+        active += [{'id': row['id'], 'path': row.get('path'), 'status': row.get('status')}
+                   for row in rows if row.get('path') in exclusion['workflows']]
+    active = sorted({row['id']: row for row in active}.values(), key=lambda row: row['id'])
+    return {'state': 'BUSY' if active else 'FREE', 'active': active, 'reason': None}
+
+
+# ---------------------------------------------------------------------------------------------
+# Controlled execution. Library only: the command line refuses it, and no real transport exists.
+# ---------------------------------------------------------------------------------------------
+
+def _authorized(authorize, dispatch):
+    """One fresh answer of the caller's authorizer for exactly this dispatch."""
+    try:
+        answer = authorize(dispatch)
+    except Exception:
+        return False
+    return isinstance(answer, dict) and answer.get('authorized') is True \
+        and answer.get('key') == dispatch['key']
+
+
+def _intact(dispatch):
+    """Whether the request of a dispatch is the one its key names: what is sent is what was prepared."""
+    try:
+        request = dispatch['request']
+        body = request['body']
+        identity = {name: dispatch[name] for name in
+                    ('repository', 'workflow', 'ref', 'source_sha', 'units', 'destination')}
+        identity['inputs'] = body['inputs']
+        path = f"/repos/{dispatch['repository']}/actions/workflows/{dispatch['workflow']}/dispatches"
+        return dispatch['key'] == digest(identity) and set(body) == {'ref', 'inputs'} \
+            and body['ref'] == dispatch['ref'] and set(request) == {'method', 'path', 'body'} \
+            and request['method'] == 'POST' and request['path'] == path \
+            and body['inputs'].get('sha') == dispatch['workflow_sha']
+    except (AttributeError, KeyError, TypeError):
+        return False
+
+
+def execute(dispatch, transport, reader, context, authorize):
+    """Dispatch one prepared step at most once, and say exactly what is known afterwards.
+
+    `context` is explicit: {"execute": True, "holding_groups": [...],
+    "acknowledged_prior_runs": [...]}. `authorize` is the caller's check of the operational
+    authorization; it is asked before anything is read and again immediately before the dispatch.
+    A file that says "authorized" is not that check, and this module builds none.
+
+    The key of the dispatch is what the authorizer answers for, so the request must be the one
+    the key names: a request that was changed after it was prepared is refused. Not covered: the
+    fields derived at preparation (the exclusion, the expected title) are taken as prepared.
+
+    The result has `outcome` and `repetition`. `repetition` is ALLOWED only when the adapter can
+    show that nothing was sent; after the dispatch call it is always BLOCKED.
+    """
+    result = {'key': _object(dispatch).get('key'), 'outcome': None, 'reason': None, 'repetition': 'ALLOWED',
+              'dispatch_calls': 0, 'run': None, 'correlation': None, 'candidates': []}
+
+    def stop(outcome, reason):
+        result['outcome'], result['reason'] = outcome, reason
+        return result
+
+    if not isinstance(context, dict) or context.get('execute') is not True:
+        return stop('DRY_RUN', 'execution was not asked explicitly')
+    if not _intact(dispatch):
+        return stop('REFUSED', 'the request is not the one that was prepared under this key')
+    if not _authorized(authorize, dispatch):
+        return stop('NOT_AUTHORIZED', 'the authorizer did not authorize this dispatch')
+    exclusion = dispatch['exclusion']
+    groups = {exclusion['group']} | {
+        block['group'] for block in concurrency_groups(dispatch['workflow_declares'])}
+    if groups & set(context.get('holding_groups') or ()):
+        return stop('REFUSED', 'the caller holds a concurrency group the dispatched run waits on')
+    repository = dispatch['repository']
+
+    state, body = _get(reader, f"/repos/{repository}/branches/{dispatch['ref']}")
+    head = _object(body.get('commit')).get('sha') if state == 'OK' else None
+    if head is None:
+        return stop('UNKNOWN', 'the head of the ref was not read')
+    if head != dispatch['workflow_sha']:
+        return stop('REFUSED', 'the ref does not point at the sha input')
+
+    origin = dispatch['origin_run']
+    if origin is not None:
+        attempt = origin['attempt']
+        if attempt is None:  # the step names only the run: its current attempt is the one read
+            state, body = _get(reader, f"/repos/{repository}/actions/runs/{origin['run_id']}")
+            attempt = body.get('run_attempt') if state == 'OK' else None
+            if not isinstance(attempt, int):
+                return stop('UNKNOWN', 'the origin run was not read')
+        problems = check_build_origin(
+            observe_run(reader, repository, origin['run_id'], attempt), dispatch['source_sha'])
+        if problems:
+            unread = problems[0]['code'] == 'origin_not_read'
+            return stop('UNKNOWN' if unread else 'REFUSED', problems[0]['detail'])
+
+    state, before = runs_like(reader, dispatch)
+    if state != 'OK':
+        return stop('UNKNOWN', f'earlier runs were not read: {before}')
+    known = sorted(run['id'] for run in before)
+    if known != sorted(context.get('acknowledged_prior_runs') or ()):
+        result['candidates'] = known
+        return stop('PRIOR_RUN_EXISTS', 'runs with this title exist that the action does not name')
+
+    busy = destination_state(reader, repository, exclusion)
+    if busy['state'] != 'FREE':
+        result['candidates'] = [row['id'] for row in busy['active']]
+        return stop('DESTINATION_' + busy['state'], 'the group of the destination is not free')
+
+    if not _authorized(authorize, dispatch):
+        return stop('NOT_AUTHORIZED', 'the authorization did not hold immediately before the dispatch')
+
+    result['dispatch_calls'] = 1
+    result['repetition'] = 'BLOCKED'
+    try:
+        answer = transport.dispatch(dispatch['request'])
+    except Exception as error:
+        answer = {'status': None, 'body': None, 'error': type(error).__name__}
+    status = answer.get('status') if isinstance(answer, dict) else None
+    body = answer.get('body') if isinstance(answer, dict) else None
+    run_id = body.get('workflow_run_id') if isinstance(body, dict) else None
+
+    expect = {'path': dispatch['workflow_path'], 'head_branch': dispatch['ref'],
+              'head_sha': dispatch['workflow_sha'], 'event': 'workflow_dispatch',
+              'display_title': dispatch['correlation']['expected_display_title']}
+    if status == 200 and isinstance(run_id, int) and not isinstance(run_id, bool):
+        result['correlation'] = 'workflow_run_id of the dispatch response'
+        if run_id in known:
+            return stop('AMBIGUOUS', 'the response names a run that existed before the dispatch')
+        observed = observe_run(reader, repository, run_id, 1, expect)
+        result['run'] = observed
+        if observed['state'] == 'REFUSED':
+            return stop('AMBIGUOUS', 'the run of the response is not the one that was asked for')
+        if observed['state'] in ('UNKNOWN', 'NOT_FOUND'):
+            return stop('DISPATCHED_UNREAD', 'the run id is known and its read-back did not complete')
+        return stop('DISPATCHED', None)
+    if isinstance(status, int) and 400 <= status < 500:
+        return stop('REJECTED', f'the API answered {status}; the request is not repeated by the adapter')
+
+    # No usable answer: a timeout does not prove that nothing started. Reconcile, never resend.
+    state, after = runs_like(reader, dispatch)
+    if state != 'OK':
+        return stop('AMBIGUOUS', 'no answer to the dispatch, and the runs were not read afterwards')
+    new = [run for run in after if run['id'] not in known and run['head_sha'] == dispatch['workflow_sha']]
+    result['candidates'] = [run['id'] for run in new]
+    if len(new) == 1:
+        result['correlation'] = 'the run title, by listing: not shown to be this dispatch'
+        result['run'] = observe_run(reader, repository, new[0]['id'], new[0]['run_attempt'], expect)
+        return stop('RECONCILED_BY_LISTING', 'one new run with the title appeared after the dispatch')
+    return stop('AMBIGUOUS', 'no new run was listed, which does not show that none started'
+                if not new else 'more than one new run has the title')
+
+
+def follow(reader, repository, run_id, attempt, expect, polls, wait):
+    """Observe an attempt up to `polls` times, calling `wait()` between reads; the last observation.
+
+    It holds nothing while it waits: no lock, no concurrency group and no open request.
+    """
+    observed = observe_run(reader, repository, run_id, attempt, expect)
+    for _ in range(max(0, polls - 1)):
+        if observed['state'] != 'IN_FLIGHT':
+            break
+        wait()
+        observed = observe_run(reader, repository, run_id, attempt, expect)
+    return observed
 
 
 # ---------------------------------------------------------------------------------------------

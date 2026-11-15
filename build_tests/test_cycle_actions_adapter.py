@@ -1,7 +1,8 @@
 """Offline controls of the GitHub Actions adapter of the cycle (#179, slice OP 3).
 
-Nothing here opens a network connection or dispatches a workflow: the transport is a fake
-written inline. The workflow files of this checkout are read, never written.
+Nothing here opens a network connection or dispatches a workflow: the reader and the transport
+are fakes written inline. The workflow files of this checkout are read, never written. The run
+bodies are the fields of real runs of the repository, reduced to what the adapter reads.
 """
 import ast
 import contextlib
@@ -120,6 +121,68 @@ class SpyTransport:
         return answer
 
 
+class FakeReader:
+    """Routes a GET by its path. An unknown path raises, which the adapter reads as UNREADABLE."""
+
+    def __init__(self, routes):
+        self.routes, self.calls = routes, []
+
+    def get(self, path, query):
+        self.calls.append((path, dict(query)))
+        route = self.routes[path]
+        if isinstance(route, Exception):
+            raise route
+        return route(query) if callable(route) else route
+
+
+def listing(key, rows, per_page=None, total=None):
+    """A paged listing answer; `rows` may be a callable so a test can change it between reads."""
+    def answer(query):
+        items = rows() if callable(rows) else rows
+        size = per_page or len(items) or 1
+        start = (query['page'] - 1) * size
+        return 200, {'total_count': len(items) if total is None else total,
+                     key: items[start:start + size]}
+    return answer
+
+
+def run(run_id, path=BUILD_PATH, branch='develop', sha=SOURCE, status='completed',
+        conclusion='success', title=BUILD_TITLE, attempt=1, event='workflow_dispatch', repo=R):
+    return {'id': run_id, 'run_attempt': attempt, 'path': path, 'event': event, 'status': status,
+            'conclusion': conclusion, 'head_branch': branch, 'head_sha': sha,
+            'display_title': title, 'created_at': '2026-11-14T19:17:57Z',
+            'run_started_at': '2026-11-14T19:17:57Z', 'repository': {'full_name': repo}}
+
+
+def job(job_id, name, conclusion='success', status='completed', attempt=1, sha=SOURCE, steps=3):
+    return {'id': job_id, 'name': name, 'status': status, 'conclusion': conclusion,
+            'run_attempt': attempt, 'head_sha': sha, 'steps': [{}] * steps}
+
+
+def artifact(artifact_id, name, run_id, sha=SOURCE, expired=False):
+    return {'id': artifact_id, 'name': name, 'expired': expired, 'size_in_bytes': 2577,
+            'digest': 'sha256:' + '5' * 64, 'workflow_run': {'id': run_id, 'head_sha': sha}}
+
+
+BUILD_JOBS = [job(132558364684, 'Build and scan the unit'), job(132558782934, PUBLISH_JOB)]
+BUILD_ARTIFACTS = [artifact(14128530846, 'publish-evidence-1', 43631324998),
+                   artifact(14128187212, 'sbom-and-build-inputs-1', 43631324998),
+                   artifact(14128062464, 'scan-evidence-1', 43631324998)]
+
+
+def run_routes(body, jobs=(), artifacts=(), attempt=None):
+    base = f"/repos/{R}/actions/runs/{body['id']}"
+    attempt = attempt or body['run_attempt']
+    return {f'{base}/attempts/{attempt}': (200, body), base: (200, body),
+            f'{base}/attempts/{attempt}/jobs': listing('jobs', list(jobs)),
+            f'{base}/artifacts': listing('artifacts', list(artifacts))}
+
+
+def observe(body, jobs=BUILD_JOBS, artifacts=BUILD_ARTIFACTS, expect=None, attempt=1, routes=None):
+    reader = FakeReader(dict(run_routes(body, jobs, artifacts, attempt), **(routes or {})))
+    return adapter.observe_run(reader, R, 43631324998, attempt, expect)
+
+
 # ---------------------------------------------------------------------------------------------
 # The ten counter-proofs of the request, one class per rule.
 # ---------------------------------------------------------------------------------------------
@@ -142,6 +205,16 @@ class DryRunByDefaultTests(unittest.TestCase):
             adapter.DryRunTransport().dispatch(request)
         self.assertEqual(adapter.DryRunTransport().prepare(request),
                          {'method': 'POST', 'path': request['path'], 'body': request['body']})
+
+    def test_execute_without_the_explicit_option_sends_nothing_and_reads_nothing(self):
+        prepared = dispatch_of(step())
+        for context in (None, {}, {'execute': False}, {'execute': 'true'}, {'execute': 1}):
+            spy, reader = SpyTransport(), FakeReader({})
+            result = adapter.execute(prepared, spy, reader, context,
+                                     lambda d: {'authorized': True, 'key': d['key']})
+            self.assertEqual((result['outcome'], result['dispatch_calls']), ('DRY_RUN', 0), context)
+            self.assertEqual((spy.dispatched, reader.calls), ([], []))
+
 
 class ExecutionOptionRefusedTests(unittest.TestCase):
     """Counter-proof 2: the real execution option of the command line is refused in this slice."""
@@ -773,6 +846,571 @@ class NoEffectsTests(unittest.TestCase):
         before = {path.name: path.read_bytes() for path in WORKFLOWS.iterdir()}
         prepare(step(), step('sign-dev.yml'), step('promote-dev.yml'))
         self.assertEqual(before, {path.name: path.read_bytes() for path in WORKFLOWS.iterdir()})
+
+
+# ---------------------------------------------------------------------------------------------
+# Queries, replayed from the fields of real runs.
+# ---------------------------------------------------------------------------------------------
+
+class ObserveRunTests(unittest.TestCase):
+    def test_a_completed_run_with_its_jobs_and_artifacts(self):
+        observed = observe(run(43631324998), expect={
+            'path': BUILD_PATH, 'head_branch': 'develop', 'head_sha': SOURCE,
+            'event': 'workflow_dispatch', 'display_title': BUILD_TITLE})
+        self.assertEqual((observed['state'], observed['conclusion']), ('COMPLETED', 'success'))
+        self.assertEqual(observed['read'], {'attempt': 'OK', 'jobs': 'OK', 'artifacts': 'OK'})
+        self.assertEqual([item['name'] for item in observed['jobs']],
+                         ['Build and scan the unit', PUBLISH_JOB])
+        self.assertEqual([(item['name'], item['attempt'], item['of_this_attempt'])
+                          for item in observed['artifacts']],
+                         [('scan-evidence-1', 1, True), ('sbom-and-build-inputs-1', 1, True),
+                          ('publish-evidence-1', 1, True)])
+        self.assertEqual(observed['refusals'], [])
+
+    def test_an_absent_attempt_is_not_found_and_an_unreadable_one_is_unknown(self):
+        base = f'/repos/{R}/actions/runs/43631324998/attempts/2'
+        self.assertEqual(observe(run(43631324998), attempt=2,
+                                 routes={base: (404, {'message': 'Not Found'})})['state'], 'NOT_FOUND')
+        for answer in ((500, {}), (403, {'message': 'rate limit'}), (200, []), (200, None),
+                       TimeoutError('slow'), (200, {'id': 43631324998})):
+            observed = observe(run(43631324998), attempt=2, routes={base: answer})
+            self.assertEqual((observed['state'], observed['conclusion']), ('UNKNOWN', None), answer)
+
+    def test_a_listing_that_is_not_read_to_its_end_is_unknown(self):
+        base = f'/repos/{R}/actions/runs/43631324998'
+        for routes in ({f'{base}/attempts/1/jobs': listing('jobs', BUILD_JOBS, total=3)},
+                       {f'{base}/attempts/1/jobs': (500, {})},
+                       {f'{base}/artifacts': ConnectionError('reset')},
+                       {f'{base}/artifacts': (200, {'total_count': 1, 'artifacts': [{'name': 'x'}]})},
+                       {f'{base}/artifacts': (200, {'total_count': '3', 'artifacts': []})}):
+            observed = observe(run(43631324998), routes=routes)
+            self.assertEqual(observed['state'], 'UNKNOWN', routes)
+            self.assertIn('UNREADABLE', observed['read'].values())
+
+    def test_values_of_the_wrong_type_are_unreadable_or_refused_and_never_an_error(self):
+        base = f'/repos/{R}/actions/runs/43631324998'
+        odd = observe(dict(run(43631324998), repository='text'))
+        self.assertEqual((odd['state'], odd['refusals'][0]['code']), ('REFUSED', 'mixed_origin'))
+        odd = observe(run(43631324998), jobs=[dict(job(1, 'x'), steps=7)],
+                      artifacts=[dict(artifact(1, 'publish-evidence-1', 43631324998),
+                                      workflow_run='text')])
+        self.assertEqual((odd['state'], odd['jobs'][0]['steps']), ('REFUSED', 0))
+        for body in (dict(run(43631324998), head_sha=None), dict(run(43631324998), id='43631324998'),
+                     dict(run(43631324998), run_attempt=True), dict(run(43631324998), conclusion=1)):
+            observed = observe(run(43631324998), routes={f'{base}/attempts/1': (200, body)})
+            self.assertEqual((observed['state'], observed['read']['attempt']),
+                             ('UNKNOWN', 'UNREADABLE'), body)
+
+    def test_a_listing_is_read_across_pages(self):
+        jobs = [job(number, f'job {number}') for number in range(1, 6)]
+        base = f'/repos/{R}/actions/runs/43631324998/attempts/1/jobs'
+        reader = FakeReader(dict(run_routes(run(43631324998), jobs, []),
+                                 **{base: listing('jobs', jobs, per_page=2)}))
+        observed = adapter.observe_run(reader, R, 43631324998, 1)
+        self.assertEqual([item['id'] for item in observed['jobs']], [1, 2, 3, 4, 5])
+        pages = [query['page'] for path, query in reader.calls if path == base]
+        self.assertEqual(pages, [1, 2, 3])
+
+    def test_a_mixture_of_origins_is_refused(self):
+        cases = {
+            'another repository': dict(body=run(43631324998, repo='alric-corp/another')),
+            'another run': dict(body=dict(run(43631324998), id=43631324999)),
+            'another attempt': dict(body=run(43631324998, attempt=2)),
+            'job of another attempt': dict(jobs=[job(1, 'x', attempt=2)]),
+            'job of another commit': dict(jobs=[job(1, 'x', sha=HEAD)]),
+            'job of another run': dict(jobs=[dict(job(1, 'x'), run_id=7)]),
+            'artifact of another run': dict(artifacts=[artifact(1, 'publish-evidence-1', 7)]),
+            'artifact of another commit': dict(artifacts=[artifact(1, 'publish-evidence-1',
+                                                                   43631324998, sha=HEAD)]),
+            'artifact named for another run': dict(artifacts=[artifact(
+                1, 'factory-v2-dev-promote-reports-r43632074978-a1', 43631324998)]),
+        }
+        for label, case in cases.items():
+            routes = run_routes(run(43631324998), case.get('jobs', BUILD_JOBS),
+                                case.get('artifacts', BUILD_ARTIFACTS))
+            routes[f'/repos/{R}/actions/runs/43631324998/attempts/1'] = (
+                200, case.get('body', run(43631324998)))
+            observed = adapter.observe_run(FakeReader(routes), R, 43631324998, 1)
+            self.assertEqual(observed['state'], 'REFUSED', label)
+            self.assertEqual({item['code'] for item in observed['refusals']}, {'mixed_origin'}, label)
+            self.assertIsNone(observed['conclusion'], label)
+
+    def test_an_expectation_that_does_not_hold_is_refused(self):
+        for name, wanted in (('head_sha', HEAD), ('head_branch', 'v2-287/kiro-candidato-177-lote'),
+                             ('path', '.github/workflows/sign-dev.yml'), ('event', 'schedule'),
+                             ('display_title', 'build-scan-publish DEV go1-26 window x')):
+            observed = observe(run(43631324998), expect={name: wanted})
+            self.assertEqual(observed['state'], 'REFUSED', name)
+            self.assertEqual(observed['refusals'][0]['code'], 'identity_mismatch')
+        spaced = run(43631324998, title=BUILD_TITLE.replace(' window', '  window') + ' ')
+        self.assertEqual(observe(spaced, expect={'display_title': BUILD_TITLE})['state'], 'COMPLETED')
+        self.assertEqual(observe(run(43631324998), expect={'display_title': None})['state'], 'COMPLETED')
+
+    def test_states_of_a_run_that_did_not_complete(self):
+        for status in adapter.ACTIVE_STATUSES:
+            observed = observe(run(43631324998, status=status, conclusion=None), jobs=[], artifacts=[])
+            self.assertEqual((observed['state'], observed['conclusion']), ('IN_FLIGHT', None), status)
+        observed = observe(run(43631324998, status='weird', conclusion=None))
+        self.assertEqual(observed['state'], 'UNKNOWN')
+
+    def test_the_attempt_of_an_artifact_comes_only_from_its_name(self):
+        artifacts = [artifact(1, 'oci-layouts-1', 43631324998), artifact(2, 'evidence', 43631324998),
+                     artifact(3, 'factory-v2-dev-promote-reports-r43631324998-a2', 43631324998)]
+        observed = observe(run(43631324998, attempt=2), artifacts=artifacts, attempt=2,
+                           jobs=[job(9, 'x', attempt=2)])
+        self.assertEqual([(item['attempt'], item['of_this_attempt']) for item in observed['artifacts']],
+                         [(1, False), (None, False), (2, True)])
+
+
+class ClassifyTests(unittest.TestCase):
+    """A red run is not proof that nothing was written, and no outcome says "repeat"."""
+
+    def classify(self, conclusion, jobs, status='completed'):
+        observed = observe(run(43631324998, conclusion=conclusion, status=status), jobs=jobs)
+        return adapter.classify(observed, [PUBLISH_JOB])
+
+    def test_success(self):
+        verdict = self.classify('success', BUILD_JOBS)
+        self.assertEqual(verdict, {'outcome': 'SUCCESS', 'writers': {PUBLISH_JOB: 'RAN_SUCCESS'},
+                                   'destination_effect': 'AS_THE_WRITERS_SAY'})
+        skipped = [BUILD_JOBS[0], job(2, PUBLISH_JOB, conclusion='skipped', steps=0)]
+        self.assertEqual(self.classify('success', skipped)['writers'], {PUBLISH_JOB: 'NOT_RUN'})
+
+    def test_a_failure_before_the_writer_left_the_destination_untouched(self):
+        real = [job(130744554966, 'Build and scan the unit', conclusion='failure'),
+                job(130745469165, PUBLISH_JOB, conclusion='skipped', steps=0)]
+        for jobs in (real, real[:1], [real[0], job(3, PUBLISH_JOB, conclusion='cancelled', steps=0)]):
+            verdict = self.classify('failure', jobs)
+            self.assertEqual((verdict['outcome'], verdict['destination_effect']),
+                             ('FAILURE_WITHOUT_WRITER', 'NONE_BY_THIS_ATTEMPT'))
+
+    def test_a_red_writer_job_leaves_the_effect_unknown(self):
+        for conclusion, steps in (('failure', 22), ('cancelled', 4), ('timed_out', 9), (None, 1)):
+            jobs = [BUILD_JOBS[0], job(2, PUBLISH_JOB, conclusion=conclusion, steps=steps)]
+            verdict = self.classify('failure', jobs)
+            self.assertEqual((verdict['outcome'], verdict['destination_effect']),
+                             ('FAILURE_EFFECT_UNKNOWN', 'UNKNOWN_READ_THE_DESTINATION'), conclusion)
+            self.assertEqual(verdict['writers'], {PUBLISH_JOB: 'RAN_EFFECT_UNKNOWN'})
+
+    def test_a_partial_promotion_ends_red_and_is_not_read_as_nothing_promoted(self):
+        promote = adapter.Workflows(WORKFLOWS).facts('promote-dev.yml')
+        self.assertEqual(adapter.writer_jobs(promote), ['Promote DEV'])
+        observed = observe(run(43631324998, path='.github/workflows/promote-dev.yml',
+                               conclusion='failure'), jobs=[job(1, 'Promote DEV', conclusion='failure')])
+        verdict = adapter.classify(observed, adapter.writer_jobs(promote))
+        self.assertEqual(verdict['outcome'], 'FAILURE_EFFECT_UNKNOWN')
+
+    def test_what_was_not_read_is_not_classified(self):
+        self.assertEqual(self.classify(None, [], status='in_progress'),
+                         {'outcome': 'IN_FLIGHT', 'writers': {}, 'destination_effect': 'UNKNOWN'})
+        unread = observe(run(43631324998), routes={
+            f'/repos/{R}/actions/runs/43631324998/attempts/1/jobs': (500, {})})
+        self.assertEqual(adapter.classify(unread, [PUBLISH_JOB])['outcome'], 'UNKNOWN')
+
+    def test_writer_jobs_of_the_build_workflow(self):
+        self.assertEqual(adapter.writer_jobs(adapter.Workflows(WORKFLOWS).facts(BUILD)), [PUBLISH_JOB])
+
+
+class BuildOriginTests(unittest.TestCase):
+    """A build is admissible only as a successful build run of develop at the source of the plan."""
+
+    def origin(self, **over):
+        sha = over.get('sha', SOURCE)
+        observed = observe(run(43631324998, **over),
+                           jobs=[job(item['id'], item['name'], sha=sha) for item in BUILD_JOBS],
+                           artifacts=[artifact(item['id'], item['name'], 43631324998, sha=sha)
+                                      for item in BUILD_ARTIFACTS])
+        self.assertNotEqual(observed['state'], 'REFUSED')
+        return adapter.check_build_origin(observed, SOURCE)
+
+    def test_the_real_build_of_develop_is_admissible(self):
+        self.assertEqual(self.origin(), [])
+
+    def test_a_run_of_another_branch_does_not_become_admissible(self):
+        problems = self.origin(branch='v2-287/kiro-candidato-177-lote')
+        self.assertEqual([item['code'] for item in problems], ['origin_not_admissible'])
+        self.assertIn('develop', problems[0]['detail'])
+
+    def test_other_reasons(self):
+        reasons = {'did not conclude success': dict(conclusion='failure'),
+                   'not of the plan source_sha': dict(sha=HEAD),
+                   'not a workflow_dispatch run': dict(event='push'),
+                   'not a build-scan-publish run': dict(path='.github/workflows/sign-dev.yml')}
+        for reason, over in reasons.items():
+            problems = self.origin(**over)
+            self.assertEqual([item['code'] for item in problems], ['origin_not_admissible'], over)
+            self.assertIn(reason, problems[0]['detail'])
+        self.assertEqual(self.origin(status='in_progress', conclusion=None)[0]['code'], 'origin_not_read')
+        mixed = observe(run(43631324998, repo='alric-corp/another'))
+        self.assertEqual(adapter.check_build_origin(mixed, SOURCE)[0]['code'], 'origin_not_admissible')
+
+
+class RunsLikeAndDestinationTests(unittest.TestCase):
+    def setUp(self):
+        self.dispatch = dispatch_of(step('release-register-dev.yml'))
+        self.path = f'/repos/{R}/actions/workflows/release-register-dev.yml/runs'
+        self.title = 'register DEV Release r43631324998-a1'
+        register = '.github/workflows/release-register-dev.yml'
+        self.rows = [run(43631805320, path=register, sha=HEAD, title=self.title),
+                     run(43631758217, path=register, sha=HEAD, title=self.title, conclusion='failure'),
+                     run(43083555964, path=register, sha=HEAD,
+                         title='register DEV Release r43082846665-a1')]
+
+    def test_runs_with_the_title_are_found_even_when_dispatched_twice(self):
+        reader = FakeReader({self.path: listing('workflow_runs', self.rows)})
+        state, runs = adapter.runs_like(reader, self.dispatch)
+        self.assertEqual((state, [item['id'] for item in runs]), ('OK', [43631758217, 43631805320]))
+        self.assertEqual(reader.calls[0][1], {'branch': 'develop', 'event': 'workflow_dispatch',
+                                              'per_page': 100, 'page': 1})
+
+    def test_what_is_not_read_is_unknown(self):
+        for route in ((500, {}), TimeoutError(), listing('workflow_runs', self.rows, total=1001),
+                      listing('workflow_runs', [dict(self.rows[0], head_sha='short')]),
+                      listing('workflow_runs', [run(1, repo='alric-corp/another', title=self.title)])):
+            state, _ = adapter.runs_like(FakeReader({self.path: route}), self.dispatch)
+            self.assertEqual(state, 'UNKNOWN')
+        untitled = dict(self.dispatch, correlation={'expected_display_title': None})
+        self.assertEqual(adapter.runs_like(FakeReader({}), untitled)[0], 'UNKNOWN')
+
+    def active(self, by_status):
+        return FakeReader({f'/repos/{R}/actions/runs':
+                           lambda query: listing('workflow_runs', by_status.get(query['status'], []))(query)})
+
+    def test_destination_free_busy_and_unknown(self):
+        exclusion = self.dispatch['exclusion']
+        reader = self.active({})
+        self.assertEqual(adapter.destination_state(reader, R, exclusion)['state'], 'FREE')
+        self.assertEqual(sorted(query['status'] for _, query in reader.calls),
+                         sorted(adapter.ACTIVE_STATUSES))
+        other = run(5, path='.github/workflows/ci.yml', status='in_progress')
+        self.assertEqual(adapter.destination_state(self.active({'in_progress': [other]}), R,
+                                                   exclusion)['state'], 'FREE')
+        for status in adapter.ACTIVE_STATUSES:
+            mine = run(6, path='.github/workflows/promote-dev.yml', status=status)
+            state = adapter.destination_state(self.active({status: [mine, other]}), R, exclusion)
+            self.assertEqual((state['state'], [item['id'] for item in state['active']]),
+                             ('BUSY', [6]), status)
+
+        def flaky(query):
+            if query['status'] == 'pending':
+                return 502, {}
+            return listing('workflow_runs', [])(query)
+        unknown = adapter.destination_state(FakeReader({f'/repos/{R}/actions/runs': flaky}), R, exclusion)
+        self.assertEqual((unknown['state'], unknown['active']), ('UNKNOWN', []))
+
+
+# ---------------------------------------------------------------------------------------------
+# Controlled execution, with a fake transport and a fake reader. Nothing is dispatched for real.
+# ---------------------------------------------------------------------------------------------
+
+class World:
+    """A fake repository: one branch head, the runs of one workflow and the active runs."""
+
+    def __init__(self, dispatch, prior=(), active=(), head=None):
+        self.dispatch = dispatch
+        self.runs = list(prior)
+        self.active = list(active)
+        self.routes = {
+            f'/repos/{R}/branches/develop': (200, {'commit': {'sha': head or dispatch['workflow_sha']}}),
+            f"/repos/{R}/actions/workflows/{dispatch['workflow']}/runs":
+                listing('workflow_runs', lambda: self.runs),
+            f'/repos/{R}/actions/runs': lambda query: listing(
+                'workflow_runs', [r for r in self.active if r['status'] == query['status']])(query),
+        }
+        self.reader = FakeReader(self.routes)
+        self.asked = []
+
+    def new_run(self, run_id, **over):
+        body = run(run_id, **dict(dict(path=self.dispatch['workflow_path'],
+                                       sha=self.dispatch['workflow_sha'], status='queued',
+                                       conclusion=None,
+                                       title=self.dispatch['correlation']['expected_display_title']),
+                                  **over))
+        self.runs.append(body)
+        self.routes.update(run_routes(body))
+        return body
+
+    def authorize(self, answers=None):
+        answers = iter(answers) if answers is not None else None
+
+        def check(dispatch):
+            self.asked.append(dispatch['key'])
+            verdict = True if answers is None else next(answers)
+            return {'authorized': verdict, 'key': dispatch['key']}
+        return check
+
+    def execute(self, transport, context=None, authorize=None):
+        return adapter.execute(self.dispatch, transport, self.reader,
+                               {'execute': True} if context is None else context,
+                               authorize or self.authorize())
+
+
+class ExecuteGuardTests(unittest.TestCase):
+    """Every guard stops before the dispatch call, and says that repetition is still allowed."""
+
+    def setUp(self):
+        self.dispatch = dispatch_of(step())
+
+    def stopped(self, result, outcome, spy):
+        self.assertEqual((result['outcome'], result['dispatch_calls'], result['repetition']),
+                         (outcome, 0, 'ALLOWED'), result['reason'])
+        self.assertEqual(spy.dispatched, [])
+
+    def test_the_authorizer_must_authorize_exactly_this_dispatch(self):
+        answers = [lambda d: {'authorized': False, 'key': d['key']}, lambda d: True,
+                   lambda d: {'authorized': 'true', 'key': d['key']}, lambda d: {'authorized': True},
+                   lambda d: {'authorized': True, 'key': 'f' * 64}, lambda d: None,
+                   lambda d: (_ for _ in ()).throw(RuntimeError('no decision'))]
+        for answer in answers:
+            world, spy = World(self.dispatch), SpyTransport()
+            self.stopped(world.execute(spy, authorize=answer), 'NOT_AUTHORIZED', spy)
+            self.assertEqual(world.reader.calls, [])
+
+    def test_a_request_changed_after_it_was_prepared_is_refused(self):
+        def changed(**over):
+            other = copy.deepcopy(self.dispatch)
+            for name, value in over.items():
+                target = other
+                *parents, last = name.split('.')
+                for parent in parents:
+                    target = target[parent]
+                target[last] = value
+            return other
+        tampered = [changed(**{'request.body.inputs.publish': 'false'}),
+                    changed(**{'request.body.inputs.window': 'another-window'}),
+                    changed(**{'request.body.ref': 'main'}),
+                    changed(**{'request.body.permissions': 'write-all'}),
+                    changed(**{'request.path': self.dispatch['request']['path'].replace(
+                        BUILD, 'approve-dev.yml')}),
+                    changed(**{'request.method': 'DELETE'}), changed(**{'request.headers': {}}),
+                    changed(workflow='sign-dev.yml'), changed(units=['go1-26']),
+                    changed(destination='stable'), changed(source_sha=HEAD),
+                    changed(workflow_sha=HEAD), changed(key='0' * 64), changed(request=None),
+                    {}, None]
+        for other in tampered:
+            world, spy = World(self.dispatch), SpyTransport()
+            result = adapter.execute(other, spy, world.reader, {'execute': True},
+                                     lambda d: {'authorized': True, 'key': d['key']})
+            self.stopped(result, 'REFUSED', spy)
+            self.assertEqual(world.reader.calls, [])
+            self.assertIn('not the one that was prepared', result['reason'])
+
+    def test_the_authorization_is_asked_again_immediately_before_the_dispatch(self):
+        world, spy = World(self.dispatch), SpyTransport()
+        self.stopped(world.execute(spy, authorize=world.authorize([True, False])),
+                     'NOT_AUTHORIZED', spy)
+        self.assertEqual(len(world.asked), 2)
+        self.assertTrue(world.reader.calls)
+
+    def test_the_caller_must_not_hold_the_group_of_the_run_it_would_wait_for(self):
+        world, spy = World(self.dispatch), SpyTransport()
+        context = {'execute': True, 'holding_groups': ['factory-v2-destination-DEV']}
+        self.stopped(world.execute(spy, context), 'REFUSED', spy)
+        self.assertEqual(world.reader.calls, [])
+        context['holding_groups'] = ['another-group']
+        self.assertEqual(World(self.dispatch).execute(
+            SpyTransport(answer={'status': 422, 'body': {}}), context)['outcome'], 'REJECTED')
+
+    def test_the_ref_must_point_at_the_sha_input(self):
+        world, spy = World(self.dispatch, head=HEAD), SpyTransport()
+        self.stopped(world.execute(spy), 'REFUSED', spy)
+        for answer in ((503, {}), (200, {'commit': 'text'}), (200, {}), (404, {}), TimeoutError()):
+            world = World(self.dispatch)
+            world.routes[f'/repos/{R}/branches/develop'] = answer
+            self.stopped(world.execute(spy), 'UNKNOWN', spy)
+
+    def test_the_origin_build_must_be_admissible(self):
+        sign = dispatch_of(step('sign-dev.yml'))
+        cases = [(dict(), None), (dict(branch='v2-287/kiro-candidato-177-lote'), 'REFUSED'),
+                 (dict(conclusion='failure'), 'REFUSED'), (dict(sha=HEAD), 'REFUSED'),
+                 (dict(status='in_progress', conclusion=None), 'UNKNOWN')]
+        for over, outcome in cases:
+            world, spy = World(sign), SpyTransport(answer={'status': 422, 'body': {}})
+            world.routes.update(run_routes(run(43631324998, **over), BUILD_JOBS, BUILD_ARTIFACTS))
+            result = world.execute(spy)
+            if outcome is None:
+                self.assertEqual((result['outcome'], len(spy.dispatched)), ('REJECTED', 1))
+            else:
+                self.stopped(result, outcome, spy)
+        world, spy = World(sign), SpyTransport()
+        self.stopped(world.execute(spy), 'UNKNOWN', spy)
+
+    def test_an_earlier_run_with_the_title_blocks_unless_the_action_names_it(self):
+        world, spy = World(self.dispatch, prior=[run(43631324998)]), SpyTransport()
+        result = world.execute(spy)
+        self.stopped(result, 'PRIOR_RUN_EXISTS', spy)
+        self.assertEqual(result['candidates'], [43631324998])
+        for named in ([43631324998, 7], [7], []):
+            context = {'execute': True, 'acknowledged_prior_runs': named}
+            self.stopped(world.execute(spy, context), 'PRIOR_RUN_EXISTS', spy)
+        context = {'execute': True, 'acknowledged_prior_runs': [43631324998]}
+        rejected = SpyTransport(answer={'status': 422, 'body': {}})
+        self.assertEqual(world.execute(rejected, context)['outcome'], 'REJECTED')
+        self.stopped(World(self.dispatch).execute(spy, {'execute': True,
+                                                        'acknowledged_prior_runs': [7]}),
+                     'PRIOR_RUN_EXISTS', spy)
+
+    def test_unreadable_earlier_runs_block(self):
+        world, spy = World(self.dispatch), SpyTransport()
+        world.routes[f'/repos/{R}/actions/workflows/{BUILD}/runs'] = TimeoutError()
+        self.stopped(world.execute(spy), 'UNKNOWN', spy)
+
+    def test_a_busy_or_unread_destination_blocks(self):
+        for status in adapter.ACTIVE_STATUSES:
+            busy = run(9, path='.github/workflows/promote-dev.yml', status=status, conclusion=None)
+            world, spy = World(self.dispatch, active=[busy]), SpyTransport()
+            result = world.execute(spy)
+            self.stopped(result, 'DESTINATION_BUSY', spy)
+            self.assertEqual(result['candidates'], [9])
+        world = World(self.dispatch)
+        world.routes[f'/repos/{R}/actions/runs'] = (500, {})
+        self.stopped(world.execute(spy), 'DESTINATION_UNKNOWN', spy)
+
+
+class ExecuteDispatchTests(unittest.TestCase):
+    """After the dispatch call: at most one call, a read-back, and repetition always blocked."""
+
+    def setUp(self):
+        self.dispatch = dispatch_of(step())
+
+    def sent(self, world, spy, context=None):
+        result = world.execute(spy, context)
+        self.assertEqual((result['dispatch_calls'], len(spy.dispatched), result['repetition']),
+                         (1, 1, 'BLOCKED'), result)
+        self.assertEqual(spy.dispatched[0], self.dispatch['request'])
+        return result
+
+    def test_dispatched_and_read_back(self):
+        world = World(self.dispatch)
+        spy = SpyTransport(answer={'status': 200, 'body': {'workflow_run_id': 43800000001}},
+                           effect=lambda: world.new_run(43800000001))
+        result = self.sent(world, spy)
+        self.assertEqual((result['outcome'], result['run']['state']), ('DISPATCHED', 'IN_FLIGHT'))
+        self.assertEqual(result['run']['identity'], {'repository': R, 'run_id': 43800000001, 'attempt': 1})
+        self.assertEqual(result['correlation'], 'workflow_run_id of the dispatch response')
+        self.assertEqual(len(world.asked), 2)
+
+    def test_the_run_of_the_response_must_be_the_one_that_was_asked_for(self):
+        for over in (dict(sha=HEAD), dict(branch='main'), dict(title='another title'),
+                     dict(path='.github/workflows/sign-dev.yml'), dict(event='push')):
+            world = World(self.dispatch)
+            spy = SpyTransport(answer={'status': 200, 'body': {'workflow_run_id': 43800000001}},
+                               effect=lambda world=world, over=over: world.new_run(43800000001, **over))
+            self.assertEqual(self.sent(world, spy)['outcome'], 'AMBIGUOUS', over)
+
+    def test_a_response_that_names_an_earlier_run_is_ambiguous(self):
+        world = World(self.dispatch, prior=[run(43631324998)])
+        spy = SpyTransport(answer={'status': 200, 'body': {'workflow_run_id': 43631324998}})
+        context = {'execute': True, 'acknowledged_prior_runs': [43631324998]}
+        self.assertEqual(self.sent(world, spy, context)['outcome'], 'AMBIGUOUS')
+
+    def test_a_run_id_that_cannot_be_read_back_yet(self):
+        world = World(self.dispatch)
+        spy = SpyTransport(answer={'status': 200, 'body': {'workflow_run_id': 43800000001}})
+        result = self.sent(world, spy)
+        self.assertEqual((result['outcome'], result['run']['state']), ('DISPATCHED_UNREAD', 'UNKNOWN'))
+
+    def test_a_rejected_request(self):
+        for status in (401, 403, 404, 422):
+            world = World(self.dispatch)
+            result = self.sent(world, SpyTransport(answer={'status': status, 'body': {'message': 'x'}}))
+            self.assertEqual((result['outcome'], result['run']), ('REJECTED', None), status)
+
+    def test_no_answer_is_reconciled_by_listing_and_never_sent_again(self):
+        silent = [TimeoutError('no answer'), ConnectionError('reset'), {'status': 500, 'body': None},
+                  {'status': 200, 'body': {}}, {'status': 200, 'body': {'workflow_run_id': True}},
+                  {'status': 204, 'body': None}, None, 'ok']
+        for answer in silent:
+            world = World(self.dispatch)
+            spy = SpyTransport(answer=answer, effect=lambda world=world: world.new_run(43800000002))
+            result = self.sent(world, spy)
+            self.assertEqual((result['outcome'], result['candidates']),
+                             ('RECONCILED_BY_LISTING', [43800000002]), answer)
+            self.assertIn('not shown to be this dispatch', result['correlation'])
+            self.assertEqual(result['run']['identity']['run_id'], 43800000002)
+
+    def test_no_answer_and_no_new_run_does_not_show_that_none_started(self):
+        world = World(self.dispatch)
+        result = self.sent(world, SpyTransport(answer=TimeoutError()))
+        self.assertEqual((result['outcome'], result['candidates'], result['run']),
+                         ('AMBIGUOUS', [], None))
+        self.assertIn('does not show that none started', result['reason'])
+
+    def test_no_answer_and_more_than_one_new_run(self):
+        world = World(self.dispatch)
+
+        def two():
+            world.new_run(43800000003)
+            world.new_run(43800000004)
+        result = self.sent(world, SpyTransport(answer=TimeoutError(), effect=two))
+        self.assertEqual((result['outcome'], result['candidates']),
+                         ('AMBIGUOUS', [43800000003, 43800000004]))
+
+    def test_no_answer_and_an_unreadable_listing_afterwards(self):
+        world = World(self.dispatch)
+
+        def break_listing():
+            world.routes[f'/repos/{R}/actions/workflows/{BUILD}/runs'] = (502, {})
+        result = self.sent(world, SpyTransport(answer=TimeoutError(), effect=break_listing))
+        self.assertEqual(result['outcome'], 'AMBIGUOUS')
+        self.assertIn('were not read afterwards', result['reason'])
+        self.assertEqual((result['candidates'], result['run']), ([], None))
+
+    def test_a_dispatch_without_an_answer_is_not_followed_by_a_second_one(self):
+        world = World(self.dispatch)
+        spy = SpyTransport(answer=[TimeoutError('no answer'),
+                                   {'status': 200, 'body': {'workflow_run_id': 43800000009}}])
+        result = world.execute(spy)
+        self.assertEqual(len(spy.dispatched), 1)
+        self.assertEqual((result['outcome'], result['dispatch_calls'], result['repetition']),
+                         ('AMBIGUOUS', 1, 'BLOCKED'))
+
+    def test_a_new_run_of_another_commit_is_not_taken_as_this_dispatch(self):
+        world = World(self.dispatch)
+        spy = SpyTransport(answer=TimeoutError(),
+                           effect=lambda: world.new_run(43800000005, sha=HEAD))
+        self.assertEqual(self.sent(world, spy)['candidates'], [])
+
+    def test_a_later_read_failure_never_sends_the_promotion_again(self):
+        promote = dispatch_of(step('promote-dev.yml'))
+        world = World(promote)
+        world.routes.update(run_routes(run(43631324998), BUILD_JOBS, BUILD_ARTIFACTS))
+        spy = SpyTransport(answer={'status': 200, 'body': {'workflow_run_id': 43800000006}},
+                           effect=lambda: world.new_run(43800000006))
+        self.assertEqual(world.execute(spy)['outcome'], 'DISPATCHED')
+        world.runs[-1].update(status='completed', conclusion='failure')
+        again = world.execute(spy)
+        self.assertEqual((again['outcome'], again['dispatch_calls'], len(spy.dispatched)),
+                         ('PRIOR_RUN_EXISTS', 0, 1))
+        world.routes[f'/repos/{R}/actions/workflows/promote-dev.yml/runs'] = TimeoutError()
+        unread = world.execute(spy)
+        self.assertEqual((unread['outcome'], len(spy.dispatched)), ('UNKNOWN', 1))
+
+
+class FollowTests(unittest.TestCase):
+    def test_follow_reads_until_the_run_completes_and_no_longer(self):
+        states = iter([('queued', None), ('in_progress', None), ('completed', 'success'),
+                       ('completed', 'failure')])
+        waits = []
+
+        def attempt(query):
+            status, conclusion = next(states)
+            return 200, run(43631324998, status=status, conclusion=conclusion)
+        routes = run_routes(run(43631324998), BUILD_JOBS, BUILD_ARTIFACTS)
+        routes[f'/repos/{R}/actions/runs/43631324998/attempts/1'] = attempt
+        observed = adapter.follow(FakeReader(routes), R, 43631324998, 1, None, 10,
+                                  lambda: waits.append(1))
+        self.assertEqual((observed['state'], observed['conclusion'], len(waits)),
+                         ('COMPLETED', 'success', 2))
+
+    def test_follow_stops_at_its_bound_and_says_in_flight(self):
+        waits = []
+        routes = run_routes(run(43631324998, status='in_progress', conclusion=None), [], [])
+        for polls, expected in ((3, 2), (1, 0), (0, 0)):
+            del waits[:]
+            reader = FakeReader(routes)
+            observed = adapter.follow(reader, R, 43631324998, 1, None, polls, lambda: waits.append(1))
+            self.assertEqual((observed['state'], len(waits)), ('IN_FLIGHT', expected), polls)
 
 
 if __name__ == '__main__':
