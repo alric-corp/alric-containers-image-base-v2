@@ -195,8 +195,46 @@ class PartialObservationTests(unittest.TestCase):
                 return old(prefix,*markers)
             f.s3.list_versions.side_effect=call;r=collect(f)
             self.assertFalse(r['collection']['complete'])
+            self.assertIsNone(r['collection']['coherent'])
             self.assertIn(reader.DENIED if isinstance(error,StorageError) else reader.INCOMPLETE,[v['result'] for v in r['reads']])
             self.assertEqual(r['exit_code'],1)
+
+    def test_known_contradiction_survives_another_unavailable_read(self):
+        for fact in ('state','stable','closing'):
+            for error in (StorageError(403,'AccessDenied'),ResponseLost('synthetic')):
+                with self.subTest(fact=fact,error=type(error).__name__):
+                    f=arrange('FAILED')
+                    if fact=='state':
+                        f.bucket.put_object('v2/DEV/state/go1-26.json',encode_state(ArtifactState(Environment.DEV,'go1-26')))
+                    elif fact=='stable':
+                        original=f.ecr.describe_tag._mock_wraps
+                        def stable(account,repo,tag):
+                            answer=original(account,repo,tag)
+                            return replace(answer,entries=(replace(answer.entries[0],digest='sha256:'+'d'*64),)) if repo=='image-base-go1-26' else answer
+                        f.ecr.describe_tag.side_effect=stable
+                    else:
+                        replace_document(f,'4-close.json',lambda c:c['reconciliation']['operations'][0]['release'].update(release_id='r101-a1'))
+                    previous=f.s3.list_versions._mock_wraps
+                    def unavailable(prefix,*markers):
+                        if 'receipts/python3-14/' in prefix:raise error
+                        return previous(prefix,*markers)
+                    f.s3.list_versions.side_effect=unavailable
+                    r=collect(f)
+                    self.assertFalse(r['collection']['complete'])
+                    self.assertIs(r['collection']['coherent'],False)
+                    self.assertEqual(r['exit_code'],1)
+                    self.assertFalse(r['promotion']['successful'])
+
+    def test_unavailable_origin_without_known_contradiction_stays_undetermined(self):
+        f=arrange('FAILED');previous=f.github.side_effect
+        def github(path):
+            if '/runs/200/' in path:raise reader.GitHubReadError(403)
+            return previous(path)
+        f.github.side_effect=github
+        r=collect(f)
+        self.assertFalse(r['collection']['complete'])
+        self.assertIsNone(r['collection']['coherent'])
+        self.assertEqual(r['exit_code'],1)
 
     def test_incompatible_state_is_complete_but_incoherent(self):
         f=arrange('FAILED')

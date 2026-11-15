@@ -259,19 +259,26 @@ def collect(request, configuration, producer, *, identity, s3, ecr, github_get, 
                       collection=dict(complete=False,coherent=None),
                       manifest_verification_performed=False)
 
-    def check(name, matches):
-        report['checks'].append(dict(check=name, matches=bool(matches)))
-        return bool(matches)
+    contradictions = []
+
+    def check(name, matches, *, evidence=False):
+        matches = bool(matches)
+        report['checks'].append(dict(check=name, matches=matches))
+        # A failed comparison needs sufficient observations to prove a conflict.
+        # Missing input can also make a check false; that alone proves nothing.
+        if observing and evidence and not matches:
+            contradictions.append(name)
+        return matches
 
     def finish():
         report['completed_at'] = clock()
-        check('collection_interval', _interval(report['started_at'], report['completed_at']))
+        check('collection_interval', _interval(report['started_at'], report['completed_at']), evidence=True)
         concluded = bool(trace.rows) and all(row['result'] == FOUND or
                      (row['result'] == ABSENT and row.get('expected_absence')) for row in trace.rows)
         coherent = bool(report['checks']) and all(row['matches'] for row in report['checks'])
         report['complete'] = concluded and coherent
         if observing:
-            contradicted=any(row.get('reason')=='RECORD_INTEGRITY' for row in trace.rows)
+            contradicted=bool(contradictions) or any(row.get('reason')=='RECORD_INTEGRITY' for row in trace.rows)
             report['collection'] = dict(complete=concluded,coherent=False if contradicted else coherent if concluded else None)
         report['exit_code'] = 0 if report['complete'] else 1
         return report
@@ -279,7 +286,8 @@ def collect(request, configuration, producer, *, identity, s3, ecr, github_get, 
     answer = trace.read('sts', 'GetCallerIdentity', 'DEV caller', identity, raw=True)
     judged = judge_identity(answer, configuration)
     report['account_matches_expected'] = judged.result is PreflightResult.MATCH
-    if not check('caller_matches_configured_account_and_role', report['account_matches_expected']):
+    if not check('caller_matches_configured_account_and_role', report['account_matches_expected'],
+                 evidence=judged.result is PreflightResult.MISMATCH):
         if trace.rows[-1]['result'] == FOUND:
             trace.rows[-1].update(result=UNKNOWN, reason='DESTINATION_MISMATCH')
         return finish()  # no S3/ECR after a mismatch, denial or unanswered identity read
@@ -298,10 +306,12 @@ def collect(request, configuration, producer, *, identity, s3, ecr, github_get, 
                                     observed_sha=observed_sha if isinstance(observed_sha, str)
                                     and SHA.fullmatch(observed_sha) else None)
         conclusions = ('success','failure') if observing and label == 'operation' else ('success',)
-        check(label + '_github_origin_sha_attempt_workflow', _run_matches(value, producer, target, sha, workflow, conclusions))
+        check(label + '_github_origin_sha_attempt_workflow', _run_matches(value, producer, target, sha, workflow, conclusions),
+              evidence=value is not None)
         if observing and label == 'operation':
             report['promotion']['run_conclusion'] = value.get('conclusion') if isinstance(value,dict) else None
-            check('operation_develop_origin',isinstance(value,dict) and value.get('head_branch')=='develop')
+            check('operation_develop_origin',isinstance(value,dict) and value.get('head_branch')=='develop',
+                  evidence=value is not None)
 
     observed_s3, observed_ecr = ReadTransport(s3, trace), ReadTransport(ecr, trace)
     releases = S3ReleaseRecords(observed_s3, Environment.DEV)
@@ -311,10 +321,10 @@ def collect(request, configuration, producer, *, identity, s3, ecr, github_get, 
     if record is None:
         return finish()  # no invented member digests without the release
     release = record.release
-    check('release_source_sha', release.source_sha == request.source_sha)
-    check('release_exact_catalog_units', release.units == request.units)
+    check('release_source_sha', release.source_sha == request.source_sha, evidence=True)
+    check('release_exact_catalog_units', release.units == request.units, evidence=True)
     check('release_source_run_attempt', record.provenance['source_run'] == str(request.release_id.build.run)
-          and record.provenance['source_attempt'] == str(request.release_id.build.attempt))
+          and record.provenance['source_attempt'] == str(request.release_id.build.attempt), evidence=True)
     source_units = {}
     if observing:
         blobs = trace.read('github','promotion_reports',request.operation,
@@ -327,9 +337,10 @@ def collect(request, configuration, producer, *, identity, s3, ecr, github_get, 
             report['promotion'].update(attestation_result=source['attestation_result'],
                                        report_sha256=source['report_sha256'],
                                        successful=source['successful'])
-            check('closing_evidence',source['closing_coherent'])
+            check('closing_evidence',source['closing_coherent'],evidence=True)
             conclusion = 'success' if source['attestation_result']=='PROMOTED' else 'failure'
-            check('job_conclusion_matches_attestation',report['promotion'].get('run_conclusion') == conclusion)
+            check('job_conclusion_matches_attestation',report['promotion'].get('run_conclusion') == conclusion,
+                  evidence=report['promotion'].get('run_conclusion') in ('success','failure'))
     # Only selected catalog members are queried, even if the persisted record is another selection.
     artifacts = tuple(member for unit in request.units for member in unit.unit.members)
     images = {image.artifact: image for image in release.images}
@@ -342,7 +353,7 @@ def collect(request, configuration, producer, *, identity, s3, ecr, github_get, 
         item = dict(member=artifact, repository=destination.repository_of(artifact), platforms={})
         report['members'].append(item)
         image = images.get(artifact)
-        if not check('member_present:' + artifact, image is not None):
+        if not check('member_present:' + artifact, image is not None, evidence=True):
             continue
         item['digest'] = image.digest
         if observing:
@@ -351,7 +362,8 @@ def collect(request, configuration, producer, *, identity, s3, ecr, github_get, 
                                lambda a=artifact, d=image.digest: index_reader.manifest_digests(Environment.DEV, a, d),
                                absent=lambda value: value == {})
         item['platforms'] = platforms or {}
-        check('platforms:' + artifact, isinstance(platforms, dict) and set(platforms) == PLATFORMS)
+        check('platforms:' + artifact, isinstance(platforms, dict) and set(platforms) == PLATFORMS,
+              evidence=platforms is not None)
         for platform, digest in (platforms or {}).items():
             trace.read('ecr', 'platform_manifest', artifact + ':' + platform,
                        lambda a=artifact, d=digest: _child(observed_ecr, destination, a, d))
@@ -359,7 +371,8 @@ def collect(request, configuration, producer, *, identity, s3, ecr, github_get, 
     if request.operation:
         approval = trace.read('s3', 'approval_record', str(request.release_id),
                               lambda: releases.approval_record(ref, Environment.DEV), absent=lambda value: value is None)
-        check('approval_binds_release', approval is not None and approval.approval.release == ref)
+        check('approval_binds_release', approval is not None and approval.approval.release == ref,
+              evidence=approval is not None)
         receipts, states = S3TerminalReceipts(observed_s3), S3UnitStates(observed_s3)
         operation = OperationId.parse(request.operation)
         for unit in request.units:
@@ -546,7 +559,7 @@ def _observe_unit(unit,request,release,source,receipts,states,registry,trace,rep
                  lambda v:v is None,outcome=='REFUSED')
     item['receipt_status']=receipt.status.value if receipt else None
     item['receipt_sha256']=_hash(encode_receipt(receipt)) if receipt else None
-    if source:check('receipt_links:'+str(unit),receipt==source['reported_receipt'])
+    if source:check('receipt_links:'+str(unit),receipt==source['reported_receipt'],evidence=receipt is not None)
     events=read('s3','events',str(unit),lambda:receipts.evidence(Environment.DEV,unit,op),
                 lambda v:v==(),outcome in ('FAILED','REFUSED'))
     if source and events is not None:
@@ -557,7 +570,7 @@ def _observe_unit(unit,request,release,source,receipts,states,registry,trace,rep
                 EvidenceKind.FAILED,unit,op,Environment.DEV,release.ref,receipt.completed_at),))
         else:valid=receipt is not None and tuple(e for e in events if e.kind is not EvidenceKind.STARTED)==(DerivedEvidence(
             EvidenceKind.COMPLETED,unit,op,Environment.DEV,release.ref,receipt.completed_at),) and all(e.agrees_with(receipt) for e in events)
-        check('event_links:'+str(unit),valid)
+        check('event_links:'+str(unit),valid,evidence=outcome=='REFUSED' or receipt is not None)
     for artifact in unit.unit.members:
         expected=source['expected_states'].get(artifact) if source else None
         empty=outcome=='REFUSED' and expected is not None and expected.current is None and expected.hold is None and expected.watermark is None
@@ -574,20 +587,21 @@ def _observe_unit(unit,request,release,source,receipts,states,registry,trace,rep
         item['members'].append(member)
         if not source:continue
         if outcome!='PROMOTED' or expected is not None:
-            check('state_links:'+artifact,state==expected or (state is None and empty))
+            check('state_links:'+artifact,state==expected or (state is None and empty),evidence=state is not None)
         if outcome=='PROMOTED':
-            check('stable_links:'+artifact,stable is not None and digest==release.image(artifact).digest)
+            check('stable_links:'+artifact,stable is not None and digest==release.image(artifact).digest,evidence=stable is not None)
             check('promoted_state:'+artifact,state is not None and state.current==release.ref
                   and state.digest==release.image(artifact).digest and state.hold is None
-                  and (state.watermark is None or state.watermark.release==release.ref))
-        elif outcome=='REFUSED':check('stable_links:'+artifact,stable is not None and digest==source['before_stable'][artifact])
+                  and (state.watermark is None or state.watermark.release==release.ref),evidence=state is not None)
+        elif outcome=='REFUSED':check('stable_links:'+artifact,stable is not None and digest==source['before_stable'][artifact],
+                                     evidence=stable is not None)
         else:
             check('failed_hold:'+artifact,state is not None and state.hold is not None
-                  and state.hold.operation==op and state.hold.pending==release.ref)
+                  and state.hold.operation==op and state.hold.pending==release.ref,evidence=state is not None)
             check('failed_stable_link:'+artifact,stable is not None
-                  and digest in (source['before_stable'][artifact],release.image(artifact).digest))
+                  and digest in (source['before_stable'][artifact],release.image(artifact).digest),evidence=stable is not None)
             if 'stable:'+artifact in source['confirmed']:
-                check('confirmed_effect:'+artifact,stable is not None and digest==release.image(artifact).digest)
+                check('confirmed_effect:'+artifact,stable is not None and digest==release.image(artifact).digest,evidence=stable is not None)
 
 
 def github_promotion_source(token,request,producer):
