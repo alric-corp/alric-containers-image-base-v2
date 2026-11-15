@@ -67,9 +67,11 @@ class TriggerTests(unittest.TestCase):
         # origin build run. The inputs are the dispatch commit (CLI revision), the unit (#123: its
         # members come from the catalog of the installed CLI), the release, the origin run
         # id/attempt and the three evidence references.
+        # F-1 (#117): ``units`` and ``signatures`` are the form of a release of two or more units,
+        # never combined with ``unit`` and ``signature``; the origin and the evidence are the same.
         inputs = DOC['on']['workflow_dispatch']['inputs']
-        self.assertEqual(set(inputs), {'sha', 'unit', 'release', 'source_run', 'source_attempt',
-                                       'build_evidence', 'scan_evidence', 'signature'})
+        self.assertEqual(set(inputs), {'sha', 'unit', 'units', 'release', 'source_run', 'source_attempt',
+                                       'build_evidence', 'scan_evidence', 'signature', 'signatures'})
         self.assertNotIn('go_digest', inputs)
         self.assertNotIn('go_dev_digest', inputs)
         self.assertNotIn('build_tag_stamp', inputs)
@@ -342,6 +344,209 @@ class RecordOfAnyUnitTests(unittest.TestCase):
         # One confirmed line per member, in the order asked, and nothing else.
         self.assertIn('[ "$(cut -d= -f1 "$base/unit/confirmed")" = "$(cat "$base/unit/members")" ]', check)
         self.assertIn("grep -q -v -E '^[a-z0-9][a-z0-9-]{0,62}=sha256:[0-9a-f]{64}$' \"$base/unit/confirmed\"", check)
+
+
+class SeveralUnitsTests(unittest.TestCase):
+    """F-1 (#117; CL-12 recorte DEV §4): the dispatch of a release of two or more units.
+
+    The steps run here with bash, as in ``tests/contracts/test_workflows_any_catalog_unit.py``, against
+    the real CLI of this interpreter; the record the workflow builds is then given to the real
+    ``register-release`` over the model bucket. No workflow runs, no token is requested and no build
+    produces such a release yet (the batch build is another item): what is shown is the wrapper's
+    own logic and that the CLI takes what it builds. Every digest and reference is a synthetic fixture.
+    """
+
+    CHECK = 'Check the dispatch inputs'
+    RESOLVE = 'Resolve the unit from the catalog and check the evidence files'
+    BUILD = 'Build the release record'
+
+    @classmethod
+    def setUpClass(cls):
+        from distroless_factory.catalog.units import canonical_units
+        from tests.contracts import test_workflows_any_catalog_unit as chain
+        cls.chain = chain
+        cls.catalog = [(unit.unit_id, unit.members) for unit in canonical_units()]
+        cls.two = cls.catalog[:2]
+        cls.units = ' '.join(unit for unit, _ in cls.two)
+        cls.members = [name for _, members in cls.two for name in members]
+        cls.signatures = f'{cls.two[0][0]}=sign-dev/run-9 {cls.two[1][0]}=null'
+
+    def check(self, **changed):
+        case = self.chain.DispatchInputChecksRunTests('check')
+        case.addCleanup = self.addCleanup
+        good = {'DISPATCH_UNIT': '', 'SIGNATURE': '', 'DISPATCH_UNITS': self.units, 'SIGNATURES': self.signatures}
+        return case.check('release-register-dev.yml', 'register-release', **{**good, **changed})
+
+    def test_a_well_formed_dispatch_of_two_or_more_units_passes_the_first_step(self):
+        self.assertEqual(self.check(), (0, 'inputs accepted\n'))
+        every = ' '.join(unit for unit, _ in self.catalog)
+        signatures = ' '.join(f'{unit}=null' for unit, _ in self.catalog[1:]) + f' {self.catalog[0][0]}=run-1'
+        self.assertEqual(self.check(DISPATCH_UNITS=every, SIGNATURES=signatures), (0, 'inputs accepted\n'))
+
+    def test_the_two_forms_of_dispatch_are_never_combined(self):
+        one = self.two[0][0]
+        combined = 'units and signatures are the form of two or more units: unit and signature must be empty'
+        for name, changed, reason in (
+                ('unit and units', {'DISPATCH_UNIT': one}, combined),
+                ('signature and signatures', {'SIGNATURE': 'sig-ref'}, combined),
+                ('unit with signatures', {'DISPATCH_UNIT': one, 'DISPATCH_UNITS': ''}, combined),
+                ('signature with units', {'SIGNATURE': 'sig-ref', 'SIGNATURES': ''}, combined),
+                ('units without signatures', {'SIGNATURES': ''}, 'signatures must be UNIT=reference or UNIT=null pairs'),
+                ('signatures without units', {'DISPATCH_UNITS': ''}, 'units must be two or more unit ids'),
+                ('one unit as units', {'DISPATCH_UNITS': one, 'SIGNATURES': f'{one}=run-1'},
+                 'units must be two or more unit ids'),
+                ('units with a comma', {'DISPATCH_UNITS': self.units.replace(' ', ',')},
+                 'units must be two or more unit ids'),
+                ('units with a command', {'DISPATCH_UNITS': f'{self.units};id'}, 'units must be two or more unit ids'),
+                ('a pair without a value', {'SIGNATURES': f'{self.two[0][0]}= {self.two[1][0]}=null'},
+                 'signatures must be UNIT=reference or UNIT=null pairs'),
+                ('one pair only', {'SIGNATURES': f'{self.two[0][0]}=run-1'},
+                 'signatures must be UNIT=reference or UNIT=null pairs'),
+                ('nothing at all', {'DISPATCH_UNITS': '', 'SIGNATURES': ''}, 'unit must be one unit id')):
+            with self.subTest(dispatch=name):
+                code, out = self.check(**changed)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f'::error::{reason}', out)
+                self.assertNotIn('inputs accepted', out)
+
+    def resolve(self, files, **changed):
+        runner = self.chain.Runner(self)
+        (runner.base / 'evidence').mkdir()
+        for name in files:
+            path = runner.base / 'evidence' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{}', encoding='utf-8')
+        env = {'DISPATCH_UNIT': '', 'DISPATCH_UNITS': self.units, 'SIGNATURES': self.signatures, **changed}
+        code, out, _ = runner.run(step(self.RESOLVE)['run'], **env)
+        return runner, code, out
+
+    def test_the_members_of_every_unit_are_resolved_and_the_evidence_has_one_file_per_member(self):
+        every = [f'{name}.json' for name in self.members]
+        for name, units in (('catalog order', self.units), ('reversed', ' '.join(reversed(self.units.split())))):
+            with self.subTest(units=name):
+                runner, code, out = self.resolve(every, DISPATCH_UNITS=units)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(runner.lines('members'), self.members)
+                self.assertEqual(runner.lines('signatures'),
+                                 [f'{self.two[0][0]}=sign-dev/run-9', f'{self.two[1][0]}=null'])
+        summary = runner.summary.read_text(encoding='utf-8')
+        self.assertIn(f'units {self.units} : {" ".join(self.members)}', summary)
+
+    def test_an_evidence_that_is_not_one_file_per_member_of_every_unit_stops_before_any_token(self):
+        every = [f'{name}.json' for name in self.members]
+        other = self.catalog[2][1][0]
+        for name, files in (('a member less', every[:-1]), ('the files of the first unit only', every[:2]),
+                            ('no file', []), ('a file of another unit more', every + [f'{other}.json']),
+                            ('a file in a folder', every + ['folder/x.json'])):
+            with self.subTest(evidence=name):
+                runner, code, out = self.resolve(files)
+                self.assertEqual(code, 1)
+                self.assertIn('::error::the publish evidence does not have exactly one file per member of the units', out)
+        # The step is before every step that requests a token or reaches AWS.
+        names = [item['name'] for item in STEPS]
+        sensitive = [index for index, item in enumerate(STEPS) if 'oidc_token.py" "$base' in item.get('run', '')]
+        self.assertTrue(sensitive)
+        self.assertLess(names.index(self.RESOLVE), min(sensitive))
+
+    def test_units_or_signatures_the_catalog_does_not_accept_stop_the_job(self):
+        every = [f'{name}.json' for name in self.members]
+        first, second = (unit for unit, _ in self.two)
+        units = '::error::the dispatched units are not two or more units of the catalog of the installed CLI'
+        signatures = '::error::the dispatched signatures are not one reference or null per unit, with at least one reference'
+        for name, changed, reason in (
+                ('a member as a unit', {'DISPATCH_UNITS': f'{first} {self.two[1][1][-1]}'}, units),
+                ('a name outside the catalog', {'DISPATCH_UNITS': f'{first} ruby3-4'}, units),
+                ('a unit twice', {'DISPATCH_UNITS': f'{first} {first}'}, units),
+                ('one unit', {'DISPATCH_UNITS': first}, units),
+                ('every signature null', {'SIGNATURES': f'{first}=null {second}=null'}, signatures),
+                ('a unit without a pair', {'SIGNATURES': f'{first}=run-1'}, signatures),
+                ('a pair of another unit', {'SIGNATURES': f'{self.signatures} {self.catalog[2][0]}=null'}, signatures),
+                ('a pair twice', {'SIGNATURES': f'{self.signatures} {first}=run-2'}, signatures),
+                ('no signature', {'SIGNATURES': ''}, signatures)):
+            with self.subTest(dispatch=name):
+                runner, code, out = self.resolve(every, **changed)
+                self.assertEqual(code, 1, out)
+                self.assertIn(reason, out)
+
+    ENV = {**RecordOfAnyUnitTests.ENV, 'SIGNATURE': ''}
+
+    def record(self, confirmed, signatures, units):
+        script = embedded(self.BUILD, "'members'")
+        with tempfile.TemporaryDirectory() as directory:
+            lines, out = os.path.join(directory, 'confirmed'), os.path.join(directory, 'record.json')
+            with open(lines, 'w', encoding='utf-8') as handle:
+                handle.write(''.join(f'{name}={digest}\n' for name, digest in confirmed))
+            with open(os.path.join(directory, 'signatures'), 'w', encoding='utf-8') as handle:
+                handle.write(''.join(f'{line}\n' for line in signatures))
+            done = subprocess.run([sys.executable, '-', out, lines], input=script, text=True, capture_output=True,
+                                  env={**self.ENV, 'DISPATCH_UNITS': units})
+            self.assertEqual((done.returncode, done.stderr), (0, ''))
+            with open(out, 'rb') as handle:
+                return json.loads(handle.read())
+
+    def test_the_record_of_two_or_more_units_has_signatures_and_no_signature(self):
+        confirmed = [(name, 'sha256:' + format(index + 1, '064x')) for index, name in enumerate(self.members)]
+        first, second = (unit for unit, _ in self.two)
+        record = self.record(confirmed, [f'{first}=sign-dev/run=9', f'{second}=null'], self.units)
+        self.assertEqual(sorted(record), ['build_tag_stamp', 'members', 'producer', 'provenance', 'release_id',
+                                          'source_sha'])
+        self.assertEqual(record['members'], [{'artifact': name, 'digest': digest} for name, digest in confirmed])
+        # The text null is the JSON null; a reference keeps every character after the first equals sign.
+        self.assertEqual(record['provenance'], {
+            'source_run': '42346308351', 'source_attempt': '1', 'build_evidence': 'build-ref',
+            'scan_evidence': 'scan-ref', 'signatures': {first: 'sign-dev/run=9', second: None}})
+        # No unit is written in the record: the CLI derives the units from the members.
+        self.assertNotIn('units', record)
+        self.assertNotIn('unit', record)
+
+    def test_the_real_cli_registers_the_record_the_workflow_builds_for_two_units(self):
+        from tests.contracts.test_catalog_units_matrix import Destination
+        confirmed = [(name, 'sha256:' + format(index + 1, '064x')) for index, name in enumerate(self.members)]
+        first, second = (unit for unit, _ in self.two)
+        record = self.record(confirmed, [f'{first}=sign-dev/run-9', f'{second}=null'], self.units)
+        destination = Destination()
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'record.json')
+            with open(path, 'w', encoding='utf-8') as handle:
+                json.dump(record, handle)
+            code, report = destination.writer(['register-release', '--config', 'tests/fixtures/config/dev.toml',
+                                               '--env', 'DEV', '--record', path])
+        self.assertEqual((code, report['write']['outcome']), (0, 'CREATED'), report['write']['detail'])
+        self.assertEqual(report['write']['read_back'], {'release_id': 'r42346308351-a1', 'units': [first, second],
+                                                         'digests': dict(confirmed)})
+        stored, = (destination.bucket.get_object(key).body for key in destination.bucket.versions)
+        value = json.loads(stored)
+        self.assertEqual((value['schema_version'], value['units']), (2, [first, second]))
+        self.assertEqual(value['provenance']['signatures'], {first: 'sign-dev/run-9', second: None})
+
+    def test_the_one_unit_dispatch_builds_the_record_it_always_did(self):
+        # With no ``units`` the step reads SIGNATURE and writes ``signature``, whatever is on disk.
+        confirmed = [(name, 'sha256:' + format(index + 1, '064x')) for index, name in enumerate(self.two[0][1])]
+        script = embedded(self.BUILD, "'members'")
+        self.assertIn("if os.environ.get('DISPATCH_UNITS'):", script)
+        self.assertIn("provenance['signature'] = os.environ['SIGNATURE']", script)
+        for units in (None, ''):
+            with self.subTest(units=units), tempfile.TemporaryDirectory() as directory:
+                lines, out = os.path.join(directory, 'confirmed'), os.path.join(directory, 'record.json')
+                with open(lines, 'w', encoding='utf-8') as handle:
+                    handle.write(''.join(f'{name}={digest}\n' for name, digest in confirmed))
+                with open(os.path.join(directory, 'signatures'), 'w', encoding='utf-8') as handle:
+                    handle.write('left=over\n')
+                env = dict(RecordOfAnyUnitTests.ENV) if units is None else {**RecordOfAnyUnitTests.ENV,
+                                                                            'DISPATCH_UNITS': units}
+                done = subprocess.run([sys.executable, '-', out, lines], input=script, text=True, capture_output=True,
+                                      env=env)
+                self.assertEqual((done.returncode, done.stderr), (0, ''))
+                with open(out, encoding='utf-8') as handle:
+                    record = json.load(handle)
+                self.assertEqual(record['provenance']['signature'], 'sig-ref')
+                self.assertNotIn('signatures', record['provenance'])
+
+    def test_the_permissions_and_the_destination_lock_did_not_change(self):
+        self.assertEqual(JOB['permissions'], {'contents': 'read', 'id-token': 'write', 'actions': 'read'})
+        self.assertEqual((JOB['concurrency']['group'], JOB['concurrency']['cancel-in-progress']), (GROUP, False))
+        self.assertEqual((JOB['env']['DISPATCH_UNITS'], JOB['env']['SIGNATURES']),
+                         ('${{ inputs.units }}', '${{ inputs.signatures }}'))
 
 
 class CommonTests(unittest.TestCase):

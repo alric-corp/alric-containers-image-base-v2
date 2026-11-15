@@ -55,8 +55,9 @@ RESOLVE = {
 INPUTS = {
     'build-scan-publish-dev.yml': {'sha', 'unit', 'window', 'publish'},
     'sign-dev.yml': {'sha', 'unit', 'digests', 'build_run'},
-    'release-register-dev.yml': {'sha', 'unit', 'release', 'source_run', 'source_attempt', 'build_evidence',
-                                 'scan_evidence', 'signature'},
+    # F-1 (#117): ``units`` and ``signatures`` are the form of a release of two or more units.
+    'release-register-dev.yml': {'sha', 'unit', 'units', 'release', 'source_run', 'source_attempt', 'build_evidence',
+                                 'scan_evidence', 'signature', 'signatures'},
     'approve-dev.yml': {'sha', 'release', 'digests'},
 }
 UNITS = [(unit.unit_id, unit.members) for unit in canonical_units()]
@@ -570,20 +571,37 @@ class ResolveStepsRunTests(unittest.TestCase):
                 self.assertEqual((code, err), (0, ''), out)
                 self.assertEqual(runner.lines('digests'), given)
 
-    def test_the_approve_job_refuses_digests_that_are_not_the_members_of_one_unit(self):
+    def test_the_approve_job_refuses_digests_that_are_not_the_members_of_whole_units(self):
+        # F-1 (#117, CL-12 recorte DEV §4.4): the members of two whole units are no longer refused
+        # here (the next test); a unit named in part still is, alone or next to a whole unit.
         script = self.script('approve-dev.yml', 'approve-dev')
         members = PAIR[1]
-        bad = {'a member less': text_of(members[:-1]), 'the members of two units': text_of(members + OTHER[1]),
+        bad = {'a member less': text_of(members[:-1]),
                'a name outside the catalog': text_of(members + (OUTSIDE,)),
                'a name twice': f'{text_of(members)} {members[0]}={digest(9)}',
                'a malformed digest': f'{text_of(members[1:])} {members[0]}=sha256:abc', 'nothing': ''}
+        if len(OTHER[1]) > 1:
+            bad['a whole unit and a part of another'] = text_of(members + OTHER[1][:-1])
         for name, text in bad.items():
             with self.subTest(digests=name):
                 runner = Runner(self)
                 code, out, _ = runner.run(script, DISPATCH_DIGESTS=text)
                 self.assertEqual(code, 1)
-                self.assertIn('::error::the dispatched digests are not exactly the member digests of one unit', out)
+                self.assertIn('::error::the dispatched digests are not exactly the member digests of whole units', out)
                 self.assertFalse(runner.lines('digests'))
+
+    def test_the_approve_job_takes_several_whole_units_from_the_names(self):
+        script = self.script('approve-dev.yml', 'approve-dev')
+        for name, chosen in (('two units', [PAIR, OTHER]), ('three units', UNITS[:3]), ('the whole catalog', UNITS)):
+            chosen = [item for item in UNITS if item in chosen]             # catalog order
+            members = [member for _, names in chosen for member in names]
+            given = [f'{member}={digest(index + 1)}' for index, member in enumerate(members)]
+            with self.subTest(units=name):
+                runner = Runner(self)
+                code, out, err = runner.run(script, DISPATCH_DIGESTS=' '.join(reversed(given)))
+                self.assertEqual((code, err), (0, ''), out)
+                self.assertEqual(runner.lines('digests'), given)
+                self.assertIn(f'member digests accepted for {len(given)} member(s)', out)
 
     def test_the_register_job_wants_exactly_one_evidence_file_per_member(self):
         script = self.script('release-register-dev.yml', 'register-release')
@@ -718,15 +736,26 @@ class AnyNumberOfMembersTests(unittest.TestCase):
                 self.assertEqual((code, err), (0, ''), out)
                 self.assertEqual(runner.lines('digests'), given)
             other = next(names for name, names in SYNTHETIC if name != unit)
-            bad = {'the members of two units': f'{" ".join(given)} {text_of(other, first=7)}'}
+            # F-1 (#117): the members of two whole units are taken, in catalog order.
+            with self.subTest(unit=unit, digests='the members of two units'):
+                both = dict(pair.split('=') for pair in given + text_of(other, first=7).split())
+                runner = Runner(self, SYNTHETIC)
+                code, out, err = runner.run(script, DISPATCH_DIGESTS=' '.join(f'{name}={value}'
+                                                                             for name, value in both.items()))
+                self.assertEqual((code, err), (0, ''), out)
+                self.assertEqual(runner.lines('digests'), [f'{name}={both[name]}' for _, names in SYNTHETIC
+                                                           for name in names if name in both])
+            bad = {}
             if len(members) > 1:
                 bad['a member less'] = ' '.join(given[:-1])
+            if len(other) > 1:
+                bad['a whole unit and a part of another'] = f'{" ".join(given)} {text_of(other[:-1], first=7)}'
             for name, text in bad.items():
                 with self.subTest(unit=unit, digests=name):
                     runner = Runner(self, SYNTHETIC)
                     code, out, _ = runner.run(script, DISPATCH_DIGESTS=text)
                     self.assertEqual(code, 1)
-                    self.assertIn('::error::the dispatched digests are not exactly the member digests of one unit', out)
+                    self.assertIn('::error::the dispatched digests are not exactly the member digests of whole units', out)
                     self.assertFalse(runner.lines('digests'))
 
     def test_the_register_job_wants_one_evidence_file_per_member_of_a_unit_of_any_size(self):

@@ -121,6 +121,95 @@ class WriteTests(unittest.TestCase):
             self.assertIsInstance(item.get('timeout-minutes'), int, item['name'])
 
 
+class SeveralUnitsTests(unittest.TestCase):
+    """F-1 (#117; CL-12 recorte DEV §4.4): the approval of a release of two or more units.
+
+    The two steps run with bash, as in ``tests/contracts/test_workflows_any_catalog_unit.py``: the
+    one that checks the dispatched names against the catalog of the real CLI, and the one that
+    calls ``approve``, whose call is then given to the real CLI over the model bucket. No workflow
+    runs and no token is requested. Every digest is a synthetic fixture.
+    """
+
+    CHECK = 'Check the dispatched digests against the catalog of the installed CLI'
+
+    @classmethod
+    def setUpClass(cls):
+        from tests.contracts import test_workflows_any_catalog_unit as chain
+        from tests.unit import test_cli_writers_multiunidade as writers
+        cls.chain, cls.writers = chain, writers
+
+    def checked(self, text):
+        runner = self.chain.Runner(self)
+        code, out, _ = runner.run(step(self.CHECK)['run'], DISPATCH_DIGESTS=text)
+        return runner, code, out
+
+    def call(self, pairs, release):
+        case = self.chain.ApproveCallTests('write')
+        case.addCleanup = self.addCleanup
+        _, code, out, argv = case.write(pairs, release=release)
+        self.assertEqual(code, 0, out)
+        return argv
+
+    def test_the_header_says_whole_units_and_that_the_approval_is_of_the_release(self):
+        self.assertIn('the members of one whole unit or of several', TEXT)
+        self.assertIn('the approval is of the release, never of a unit', TEXT)
+        self.assertIn('are refused there, before any write', TEXT)
+
+    def test_the_dispatch_of_a_two_unit_release_is_checked_and_approved_by_the_real_cli(self):
+        writers = self.writers
+        pairs = writers.TWO
+        text = ' '.join(f'{name}={value}' for name, value in reversed(pairs))
+        runner, code, out = self.checked(text)
+        self.assertEqual(code, 0, out)
+        checked = [tuple(line.split('=')) for line in runner.lines('digests')]
+        self.assertEqual(checked, pairs)                                    # every member, in catalog order
+        chain = writers.Chain()
+        self.assertEqual(chain.register_units()[0], 0)
+        argv = self.call(checked, release=str(chain.ref(writers.RUN)))
+        self.assertEqual(argv.count('--member-digest'), len(pairs))
+        code, report = chain.writer(argv)
+        self.assertEqual((code, report['write']['outcome']), (0, 'CREATED'), report['write']['detail'])
+        self.assertEqual(list(report['write']['read_back']['digests'].items()), pairs)
+        self.assertEqual(len(chain.approvals()), 1)
+
+    def test_a_unit_named_in_part_stops_the_job_before_the_approve(self):
+        pairs = self.writers.TWO
+        for absent, _ in pairs:
+            with self.subTest(absent=absent):
+                text = ' '.join(f'{name}={value}' for name, value in pairs if name != absent)
+                runner, code, out = self.checked(text)
+                self.assertEqual(code, 1)
+                self.assertIn('::error::the dispatched digests are not exactly the member digests of whole units', out)
+                self.assertFalse(runner.lines('digests'))
+
+    def test_whole_units_that_are_not_the_ones_of_the_release_are_refused_by_the_cli(self):
+        # The catalog check accepts any whole units; what the Release has is the approve's to check.
+        writers = self.writers
+        chain = writers.Chain()
+        self.assertEqual(chain.register_units()[0], 0)
+        release = str(chain.ref(writers.RUN))
+        more = writers.members_of('go1-26', 'python3-13', 'python3-14')
+        cases = {'one unit more': ([(name, dict(writers.TWO).get(name, value)) for name, value in more],
+                                   "not a member: ['python3-13', 'python3-13-dev']"),
+                 'one unit less': (writers.TWO[:2], "digest missing for ['python3-14', 'python3-14-dev']"),
+                 'another unit': (writers.TWO[:2] + writers.members_of('python3-13', first=3),
+                                  "digest missing for ['python3-14', 'python3-14-dev']")}
+        for name, (pairs, reason) in cases.items():
+            with self.subTest(units=name):
+                runner, code, out = self.checked(' '.join(f'{member}={value}' for member, value in pairs))
+                self.assertEqual(code, 0, out)                              # whole units of the catalog
+                argv = self.call([tuple(line.split('=')) for line in runner.lines('digests')], release=release)
+                code, report = chain.writer(argv)
+                self.assertEqual((code, report['write']['outcome']), (2, None))
+                self.assertIn(reason, report['write']['detail'])
+                self.assertEqual(chain.approvals(), [])
+
+    def test_the_inputs_the_permissions_and_the_destination_lock_did_not_change(self):
+        self.assertEqual(set(DOC['on']['workflow_dispatch']['inputs']), {'sha', 'release', 'digests'})
+        self.assertEqual(JOB['permissions'], {'contents': 'read', 'id-token': 'write', 'actions': 'read'})
+        self.assertEqual((JOB['concurrency']['group'], JOB['concurrency']['cancel-in-progress']), (GROUP, False))
+
+
 class AwsSdkDependencyTests(unittest.TestCase):
     """Regression (Owner 2026-11-07): the approve CLI venv must carry the AWS SDK. The wheel is
     installed --no-index --no-deps and the SDK lives only in the `aws` extra, so without a
