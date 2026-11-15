@@ -468,6 +468,26 @@ class SeveralUnitsTests(unittest.TestCase):
                 self.assertEqual(code, 1, out)
                 self.assertIn(reason, out)
 
+    def test_the_digest_of_every_member_of_every_unit_is_confirmed_or_the_job_stops(self):
+        # §4.5, a member absent from the registry: the confirmation step follows the members the
+        # resolve step wrote, so with several units it wants one confirmed line per member of all.
+        case = self.chain.RegisterConfirmationRunTests('confirm')
+        case.addCleanup = self.addCleanup
+        good = [f'{name}=sha256:' + format(index + 1, '064x') for index, name in enumerate(self.members)]
+        runner, code, out, calls = case.confirm(self.members, good)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(runner.lines('confirmed'), good)
+        self.assertEqual(calls[-len(self.members):], self.members)
+        for name, answered in (('the last member of the second unit absent', good[:-1]),
+                               ('the second unit absent', good[:2]), ('another order', list(reversed(good)))):
+            with self.subTest(answered=name):
+                _, code, out, _ = case.confirm(self.members, answered)
+                self.assertEqual(code, 1)
+                self.assertIn('::error::a member digest was not confirmed', out)
+        _, code, out, _ = case.confirm(self.members, good, code=1)
+        self.assertEqual(code, 1)
+        self.assertIn('::error::the digest cross-check failed with exit 1', out)
+
     ENV = {**RecordOfAnyUnitTests.ENV, 'SIGNATURE': ''}
 
     def record(self, confirmed, signatures, units):
