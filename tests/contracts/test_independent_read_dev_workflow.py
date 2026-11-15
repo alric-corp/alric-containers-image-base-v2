@@ -26,7 +26,7 @@ DOC = load(TEXT)
 JOB = DOC['jobs']['independent-read-dev']
 STEPS = JOB['steps']
 SHARED = load((ROOT / '.github/workflows/inspect-dev.yml').read_text())['jobs']['inspect-dev']['steps']
-INPUTS = ('sha', 'window', 'config_sha256', 'release', 'source_sha', 'units', 'operation', 'operation_sha')
+INPUTS = ('sha', 'window', 'config_sha256', 'release', 'source_sha', 'units', 'operation', 'operation_sha', 'observe_promotion')
 NAMES = (
     'Check the dispatch inputs', 'Check out the authorized commit', 'Confirm the checked-out commit',
     'Set up Python', 'Extract the shared steps of promote-dev.yml',
@@ -35,10 +35,10 @@ NAMES = (
     'Prepare the configuration, the profiles and the helpers (shared with promote-dev)',
     'Collect independent DEV reads', 'Sanitize the reports', 'Upload the sanitized reports (retention RD-09)')
 CUSTOM_BLOCKS = {
-    'Check the dispatch inputs': 'f88c7da3db6339d28ceb038b94bb258994b44f1c5935da799d84399324615b53',
+    'Check the dispatch inputs': '354e417f069e3b0fdda1c74134616baaae7b1fb86215993f04e90bc698188ff1',
     'Prepare the configuration, the profiles and the helpers (shared with promote-dev)':
         '30ff89eb672ac49883eff4d9540c061745b8aca9ca073e60bc9fc35fb290be6b',
-    'Collect independent DEV reads': '0e9c324f69040ddf71e6ae9b7d819ae8c6ef819527b5833851e614e8d72d49e4',
+    'Collect independent DEV reads': '17becff35fa6bc19c2066fa2aa2badcda57f9556b248e574b1b7071a3e270762',
 }
 
 
@@ -89,6 +89,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(JOB['runs-on'], 'ubuntu-24.04')
         self.assertGreaterEqual(JOB['timeout-minutes'], sum(s['timeout-minutes'] for s in STEPS))
         for name, spec in DOC['on']['workflow_dispatch']['inputs'].items():
+            if name == 'observe_promotion':
+                self.assertEqual(spec['type'], 'boolean')
+                self.assertIs(spec['default'], False)
+                self.assertIs(spec['required'], False)
+                continue
             self.assertEqual(spec['type'], 'string')
             self.assertEqual(spec['default'], '')
             self.assertEqual(spec['required'], name not in ('operation', 'operation_sha'))
@@ -142,7 +147,7 @@ class InputsTests(unittest.TestCase):
                 GITHUB_WORKFLOW_REF='alric-corp/alric-containers-image-base-v2/.github/workflows/independent-read-dev.yml@refs/heads/develop',
                 DISPATCH_SHA='c' * 40, DISPATCH_WINDOW='synthetic-window', DISPATCH_CONFIG_SHA256='d' * 64,
                 READ_RELEASE='r100-a2', READ_SOURCE_SHA='a' * 40, READ_UNITS='go1-26 python3-14',
-                READ_OPERATION='', READ_OPERATION_SHA='', PATH='/usr/bin:/bin')
+                READ_OPERATION='', READ_OPERATION_SHA='', READ_OBSERVE_PROMOTION='false', PATH='/usr/bin:/bin')
 
     def run_inputs(self, **changes):
         return subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step(NAMES[0])['run']],
@@ -151,6 +156,11 @@ class InputsTests(unittest.TestCase):
     def test_release_and_operation_modes_are_accepted_with_distinct_shas(self):
         self.assertEqual(self.run_inputs().returncode, 0)
         self.assertEqual(self.run_inputs(READ_OPERATION='op-promote-r200-a3', READ_OPERATION_SHA='b' * 40).returncode, 0)
+
+    def test_additional_promotion_mode_requires_explicit_choice_and_operation(self):
+        self.assertEqual(self.run_inputs(READ_OBSERVE_PROMOTION='true',READ_OPERATION='op-promote-r200-a3',READ_OPERATION_SHA='b'*40).returncode,0)
+        for value in ('true','TRUE','1','', 'true; exit 0'):
+            self.assertNotEqual(self.run_inputs(READ_OBSERVE_PROMOTION=value).returncode,0)
 
     def test_invalid_emitter_and_inputs_fail_before_checkout_or_token(self):
         for change in (dict(GITHUB_EVENT_NAME='push'), dict(GITHUB_REF='refs/heads/other'),
@@ -186,10 +196,11 @@ class ReadStepTests(unittest.TestCase):
         wrapper.chmod(0o755)
         (self.base / 'run/exit').write_text('0')
 
-    def run_read(self):
+    def run_read(self, **changes):
         environ = {**InputsTests.GOOD, 'RUNNER_TEMP': str(self.root), 'GITHUB_TOKEN': 'synthetic-github-read-token',
                    'GITHUB_RUN_ID': '300', 'GITHUB_RUN_ATTEMPT': '1',
                    'AWS_ACCESS_KEY_ID': 'must-not-reach-reader', 'PYTHONPATH': 'must-not-reach-reader'}
+        environ.update(changes)
         return subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step('Collect independent DEV reads')['run']],
                               env=environ, capture_output=True, text=True)
 
@@ -205,7 +216,16 @@ class ReadStepTests(unittest.TestCase):
         self.assertNotIn('AWS_ACCESS_KEY_ID', call['env'])
         self.assertNotIn('synthetic-github-read-token', call['argv'])
         self.assertEqual(call['env']['GITHUB_TOKEN'], 'synthetic-github-read-token')
+        self.assertNotIn('--observe-promotion',call['argv'])
         self.assertFalse((self.base / 'identity/1-inspect/oidc-token').exists())
+
+    def test_promotion_mode_passes_the_flag_and_the_same_exact_operation_identity(self):
+        done=self.run_read(READ_OBSERVE_PROMOTION='true',READ_OPERATION='op-promote-r200-a3',READ_OPERATION_SHA='b'*40)
+        self.assertEqual(done.returncode,0,done.stdout+done.stderr)
+        call=json.loads((self.base/'run/call.json').read_text())
+        self.assertEqual(call['argv'].count('--observe-promotion'),1)
+        self.assertEqual(call['argv'][call['argv'].index('--operation')+1],'op-promote-r200-a3')
+        self.assertEqual(call['argv'][call['argv'].index('--operation-sha')+1],'b'*40)
 
     def test_failed_collection_fails_job_and_still_removes_token(self):
         (self.base / 'run/exit').write_text('1')
