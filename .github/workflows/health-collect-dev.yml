@@ -24,7 +24,7 @@
 #
 # No identifier of an account, role or bucket is written here: they come from the repository
 # variables of promote-dev.yml, are masked, and are replaced in the reports before the upload.
-name: Health collection DEV (manual dispatch, guarded reads)
+name: Factory - Saúde DEV (manual)
 
 run-name: health collection DEV window ${{ inputs.window }}
 
