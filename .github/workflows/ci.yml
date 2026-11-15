@@ -10,7 +10,7 @@
 #
 # The job only reads the repository: no AWS, no OIDC token, no secrets. The job
 # and check names are a proposal for DEC-31; see docs/engineering/ci-v2.md.
-name: CI - Test suite
+name: Factory - CI (automático)
 
 on:
   push:

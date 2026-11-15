@@ -15,7 +15,7 @@
 # Known exposure (KI-11 F3): GitHub shows the env of the step "Check the configuration" in the header of
 # that step, before the masks registered in it exist, and repository variables are not masked by GitHub.
 # No other step receives the values: the later steps read them from files of the job, after the masks.
-name: KI-08 S3 conformance (manual dispatch)
+name: Factory - Conformidade S3 (manual)
 
 run-name: KI-08 S3 conformance window ${{ inputs.window }}
 

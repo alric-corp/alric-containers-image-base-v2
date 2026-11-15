@@ -9,7 +9,7 @@
 
 ## 1. O que o workflow faz
 
-O workflow `CI - Test suite` tem um job, em Python 3.15.
+O workflow `Factory - CI (automático)` tem um job, em Python 3.15.
 
 **Gatilhos.**
 
@@ -102,7 +102,7 @@ O GitHub cria um check por job da matriz, e a matriz tem uma versão só. O nome
 | --- | --- |
 | `Suite and architecture tests (Python 3.15)` | 3.15 |
 
-- **Na lista de checks de um pull request,** a forma usual é `CI - Test suite / Suite and architecture tests (Python 3.15) (pull_request)`.
+- **Na lista de checks de um pull request,** a forma usual é `Factory - CI (automático) / Suite and architecture tests (Python 3.15) (pull_request)`.
 - **Num push no `develop`,** o sufixo é `(push)`.
 - Essa forma ainda não foi conferida num run.
 
