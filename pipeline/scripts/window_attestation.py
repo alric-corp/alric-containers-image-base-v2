@@ -49,6 +49,19 @@ effective only when the plan is EXECUTABLE and ``execution.promoted`` names at l
 Otherwise the missing element is a problem written into the document and the result is BLOCKED.
 This does not decide the NOTHING_TO_DO policy, which stays with the owner.
 
+PARTIAL PROMOTION, A RESULT OF ITS OWN (CL-09 §10.6, owner decision Q-3 (b1); F-3 of the R2): an
+execution that promotes at least one unit of the release and leaves at least one without promoting
+is never PROMOTED. When conditions 1 to 5 of §10.6 hold it is PARTIAL, and only then the document is
+``schema_version`` 2 with ``units``: one ``{"unit", "outcome", "reasons"}`` per unit of
+``execution.units``, in the order of the report, copied from the promote report whose SHA-256 goes
+in ``steps``. Nothing is inferred, summarised or reordered, and the text of ``reasons`` is not read.
+Every other document stays schema 1, PROMOTED or BLOCKED. For such a mixed execution that does not
+reach PARTIAL the result is BLOCKED and each condition that failed is one problem in the document.
+An exit 1 of the closing read is not accepted because a unit FAILED: the closing read report must
+show that failure in the operation of this run, with the release of the plan and the promoted units
+COMPLETE (condition 5, ``closing_problems``). The builder reads the reports, exits and checks of the
+run; it reads neither the records bucket nor the registry, and it confirms nothing there.
+
 READ COMPATIBILITY (CL-09 §10.6): this is a NEW artifact (``record: operation-attestation``) and
 does not change the shape of the manual window records v1..v6. A reader of the old records keeps
 working; a reader of the new one keys off ``record`` and ``schema_version``.
@@ -67,7 +80,9 @@ inputs (see ``CONTEXT_FIELDS``). REPORTS is the directory with the per-step CLI 
 Exit 0 only when the attestation is written AND ``result == 'PROMOTED'``; 1 when any required field
 is missing/invalid, the environment is not DEV, the emitter is unauthorized, the concurrency base is
 not demonstrated, a gate did not conclude, or the promote report shows no effective promotion (the
-document is written with ``result: BLOCKED`` and the problems); 2 on a usage or input error.
+document is written with ``result: BLOCKED`` and the problems), and 1 also when the promotion is
+partial (the document is written with ``result: PARTIAL``; the job stays red, §10.6); 2 on a usage
+or input error.
 Standard library only; no network, no AWS, no git.
 """
 import argparse
@@ -78,6 +93,9 @@ import re
 import sys
 
 SCHEMA_VERSION = 1
+# Only the PARTIAL result is written in schema 2, the one with ``units`` (CL-09 §10.6). A reader of
+# schema 1 does not take a 2 by tolerance: it tells them apart by ``record`` and ``schema_version``.
+PARTIAL_SCHEMA_VERSION = 2
 RECORD = 'operation-attestation'
 # The author of the act is the pipeline, never a person. A reader tells this apart from a
 # human-signed window record by record == RECORD and issuer.actor_type == ACTOR_TYPE.
@@ -128,6 +146,18 @@ STEPS = ('1-inspect', '2-plan', '3-promote', '4-close')
 # (CL-09 §8.2). Only EXECUTABLE runs; with any other status the promote ends with no execution.
 PROMOTE_STEP = '3-promote'
 PLAN_STATUSES = ('EXECUTABLE', 'NOTHING_TO_DO', 'BLOCKED', 'DISABLED', 'AMBIGUOUS')
+
+# F-3 (CL-09 §10.6, conditions 2 to 5): the closing read, and the closed values of §8.3 and §8.4
+# that a problem may name. A value outside them is never copied into a problem.
+CLOSE_STEP = '4-close'
+ATTEMPTS = ('CONCLUDED', 'ENDED')
+END_CAUSES = ('INVALID_CONTEXT', 'OPERATION_INCOMPLETE', 'OPERATION_REUSED', 'STALE_PLAN', 'PORT_ERROR',
+              'INVALID_RECORD')
+UNIT_OUTCOMES = ('PROMOTED', 'FAILED', 'REFUSED', 'NOT_STARTED', 'UNRESOLVED')
+# Condition 4: the only outcomes of a partial promotion. NOT_STARTED and UNRESOLVED are not a
+# confirmed "not promoted": with them the promote ends with 3 (§8.3).
+PARTIAL_OUTCOMES = ('PROMOTED', 'REFUSED', 'FAILED')
+OUTSIDE = 'absent or outside CL-09 §8.3'
 
 
 def _read_text(path):
@@ -218,6 +248,188 @@ def promotion_problems(reports):
     return problems
 
 
+def _report(reports, label, steps):
+    """The report of one step as (state, object): 'MISSING' with no file, 'UNREADABLE' when it is
+    not one JSON object, 'CHANGED' when its bytes are not those whose SHA-256 is in ``steps``, and
+    'READ' with the object. So what the partial reading compares is the report that ``steps`` names."""
+    data = _read_text(os.path.join(reports, f'{label}.json'))
+    if data is None:
+        return 'MISSING', None
+    recorded = {entry['step']: entry['report_sha256'] for entry in steps}.get(label)
+    if _digest(data) != recorded:
+        return 'CHANGED', None
+    try:
+        report = json.loads(data.decode('utf-8'))
+    except ValueError:  # also UnicodeDecodeError
+        report = None
+    return ('READ', report) if isinstance(report, dict) else ('UNREADABLE', None)
+
+
+def _named(value, closed):
+    """``value`` when it is one of the closed values, else a fixed text: nothing else reaches a problem."""
+    return value if isinstance(value, str) and value in closed else OUTSIDE
+
+
+def _code(value):
+    return 'absent' if value is None else str(value)
+
+
+def mixed_units(promote):
+    """``execution.units`` of a MIXED execution, else None. An execution is mixed when the promote
+    report lists at least one unit with outcome PROMOTED and at least one entry that is not: the
+    only executions for which PARTIAL is a question. A release of one unit is never mixed, an
+    execution with every unit PROMOTED or with none PROMOTED is not, and a promote with no execution
+    (NOTHING_TO_DO and the other statuses of §8.2) has no units at all. For every run that is not
+    mixed the builder writes what it wrote before the F-3, byte for byte."""
+    execution = promote.get('execution') if isinstance(promote, dict) else None
+    units = execution.get('units') if isinstance(execution, dict) else None
+    if not isinstance(units, list):
+        return None
+    promoted = sum(1 for unit in units if isinstance(unit, dict) and unit.get('outcome') == 'PROMOTED')
+    return units if 0 < promoted < len(units) else None
+
+
+def execution_problems(promote, units, steps):
+    """Conditions 2 to 4 of CL-09 §10.6 that a mixed execution does not meet, one problem each.
+
+    2. the promote ended with 1 and its report check is 0;
+    3. the attempt is CONCLUDED with no end cause (the plan status is already read by
+       ``promotion_problems``, so it is not repeated here);
+    4. every unit is ``{"unit", "outcome", "reasons"}`` with a name of its own and an outcome among
+       PROMOTED, REFUSED and FAILED, and the PROMOTED ones are exactly those of ``execution.promoted``.
+
+    A mixed execution always has one unit PROMOTED and one that is not, so with condition 4 it has
+    at least one REFUSED or FAILED. Not covered: the coherence of the report with its exit code,
+    which is the report check of the step (GO/NO_GO 3)."""
+    problems = []
+    entry = {item['step']: item for item in steps}[PROMOTE_STEP]
+    if entry['exit_code'] != 1:
+        problems.append('the execution promoted one unit and not another, and the promote ended with '
+                        f"{_code(entry['exit_code'])}, not 1")
+    if entry['report_check'] != 0:
+        problems.append(f"the report check of the promote is {_code(entry['report_check'])}, not 0")
+    execution = promote['execution']
+    if execution.get('attempt') != 'CONCLUDED':
+        problems.append(f"the promote attempt is {_named(execution.get('attempt'), ATTEMPTS)}, not CONCLUDED")
+    if execution.get('cause') is not None:
+        problems.append(f"the promote attempt names the end cause {_named(execution.get('cause'), END_CAUSES)}")
+    formed = all(isinstance(unit, dict) and isinstance(unit.get('unit'), str) and unit['unit']
+                 and isinstance(unit.get('outcome'), str) and isinstance(unit.get('reasons'), list)
+                 and all(isinstance(reason, str) for reason in unit['reasons']) for unit in units)
+    if not formed:
+        problems.append('a unit of the execution is not {"unit", "outcome", "reasons"} as in CL-09 §9.5')
+        return problems
+    names = [unit['unit'] for unit in units]
+    if len(set(names)) != len(names):
+        problems.append('two units of the execution have the same name')
+    others = sorted({_named(unit['outcome'], UNIT_OUTCOMES) for unit in units} - set(PARTIAL_OUTCOMES))
+    if others:
+        problems.append('the execution has a unit that is not PROMOTED, REFUSED or FAILED: ' + ', '.join(others))
+    promoted = execution.get('promoted')
+    if (not isinstance(promoted, list) or not all(isinstance(name, str) for name in promoted)
+            or sorted(promoted) != sorted(unit['unit'] for unit in units if unit['outcome'] == 'PROMOTED')):
+        problems.append('the units with outcome PROMOTED are not exactly those of execution.promoted')
+    return problems
+
+
+def closing_problems(promote, units, close_state, close, steps):
+    """Condition 5 of CL-09 §10.6: what keeps the closing read from closing a mixed execution.
+
+    An exit 1 of the closing read is NOT accepted because the execution has a unit FAILED. It is the
+    expected local failure only when the closing read report itself shows it, compared with the
+    execution by the unit name:
+
+    - the operation of this run is the one whose ``op_id`` is the ``op_id`` of the promote report.
+      When the block lists it, its ``release`` is ``plan.release.ref`` of that report and every unit
+      with outcome PROMOTED is in it with class COMPLETE;
+    - every unit of class FAILED of the block is in that operation, and they are exactly the units
+      with outcome FAILED of the execution;
+    - the exit is 1 with that set not empty and 0 with it empty.
+
+    With no unit FAILED the concluded operation leaves no hold, the closing read does not list it
+    and ends with 0 (§8.6, D-02 and D-03): the promoted units are then NOT confirmed by the closing
+    read, and the condition does not ask for it, the same limit the PROMOTED result has. The REFUSED
+    units stay out of the comparison: nothing was written for them. Not covered: the coherence of
+    the closing report with its exit code (the report check of the step), any read of the records
+    bucket or of the registry, and a writer between the execution and the closing read (§10.4)."""
+    problems = []
+    entry = {item['step']: item for item in steps}[CLOSE_STEP]
+    if entry['report_check'] != 0:
+        problems.append(f"the report check of the closing read is {_code(entry['report_check'])}, not 0")
+    code = entry['exit_code']
+    if code not in (0, 1):
+        problems.append(f'the closing read ended with {_code(code)}, neither 0 nor 1')
+    if close_state != 'READ':
+        problems.append({'MISSING': 'the closing read report is missing, so the closing is not shown',
+                         'CHANGED': 'the closing read report is not the one named in steps, so the closing is not shown',
+                         }.get(close_state, 'the closing read report is not one JSON object, so the closing is not shown'))
+        return problems
+    reconciliation = close.get('reconciliation')
+    operations = reconciliation.get('operations') if isinstance(reconciliation, dict) else None
+    formed = isinstance(operations, list) and all(
+        isinstance(operation, dict) and (operation.get('op_id') is None or isinstance(operation['op_id'], str))
+        and isinstance(operation.get('units'), list) and all(
+            isinstance(unit, dict) and isinstance(unit.get('unit'), str) and isinstance(unit.get('classification'), str)
+            for unit in operation['units'])
+        and len({unit['unit'] for unit in operation['units']}) == len(operation['units'])
+        for operation in operations)
+    if not formed:
+        problems.append('the reconciliation block of the closing read is not as in CL-09 §9.5')
+        return problems
+    op_id = promote.get('op_id')
+    if not isinstance(op_id, str) or not op_id:
+        problems.append('the promote report names no op_id, so the operation of this run is not known')
+        return problems
+    own = [operation for operation in operations if operation['op_id'] == op_id]
+    if len(own) > 1:
+        problems.append('the closing read lists the operation of this run more than once')
+        return problems
+    classes = {unit['unit']: unit['classification'] for unit in own[0]['units']} if own else {}
+    if own:
+        plan = promote.get('plan')
+        release = plan.get('release') if isinstance(plan, dict) else None
+        ref = release.get('ref') if isinstance(release, dict) else None
+        if not isinstance(ref, dict) or own[0].get('release') != ref:
+            problems.append('the closing read lists the operation of this run with another release')
+        if any(classes.get(unit['unit']) != 'COMPLETE' for unit in units if unit.get('outcome') == 'PROMOTED'):
+            problems.append('a unit with outcome PROMOTED is not COMPLETE in the operation of this run')
+    if any(unit['classification'] == 'FAILED' for operation in operations if operation['op_id'] != op_id
+           for unit in operation['units']):
+        problems.append('the closing read has a unit of class FAILED in another operation')
+    failed_here = {name for name, classification in classes.items() if classification == 'FAILED'}
+    failed = {unit['unit'] for unit in units if unit.get('outcome') == 'FAILED'}
+    if failed_here - failed:
+        problems.append('the closing read has a unit of class FAILED that the execution did not report FAILED')
+    if failed - failed_here:
+        problems.append('a unit that the execution reported FAILED is not of class FAILED in the closing read')
+    any_failed = any(unit['classification'] == 'FAILED' for operation in operations for unit in operation['units'])
+    if code == 1 and not any_failed:
+        problems.append('the closing read ended with 1 with no unit of class FAILED')
+    if code == 0 and any_failed:
+        problems.append('the closing read ended with 0 with a unit of class FAILED')
+    return problems
+
+
+def partial_reading(reports, steps):
+    """(units, problems) of the partial reading, or None when the execution is not mixed.
+
+    ``units`` is ``execution.units`` of the promote report; ``problems`` are the conditions 2 to 5
+    of §10.6 that do not hold, empty when all do. None means the run is not a mixed execution, and
+    the builder then writes exactly what it wrote before the F-3. A promote report whose bytes are
+    not those named in ``steps`` is a problem by itself: what it shows is not known."""
+    state, promote = _report(reports, PROMOTE_STEP, steps)
+    if state == 'CHANGED':
+        return (), ['the promote report is not the one named in steps, so no result is shown']
+    units = mixed_units(promote) if state == 'READ' else None
+    if units is None:
+        return None
+    close_state, close = _report(reports, CLOSE_STEP, steps)
+    problems = execution_problems(promote, units, steps)
+    if any(not isinstance(unit, dict) or not isinstance(unit.get('unit'), str) for unit in units):
+        return units, problems       # no unit name to compare with the closing read
+    return units, problems + closing_problems(promote, units, close_state, close, steps)
+
+
 def emitter_result(context):
     """Fail-closed on the emitter identity (CL-09 §10.6). The attestation is trusted ONLY when the
     authenticated run comes from the authorized emitter: repository == AUTHORIZED_REPOSITORY, ref ==
@@ -231,6 +443,14 @@ def emitter_result(context):
             and context.get('workflow') == AUTHORIZED_WORKFLOW):
         return 'AUTHORIZED'
     return 'UNAUTHORIZED'
+
+
+def organizational_base(context):
+    """Elements (a) and (b) of the D-G1 base (CL-09 §10.6): the run belongs to the serializing
+    destination group, and the contract is pinned by a well formed SHA-256."""
+    contract_sha = context.get('concurrency_contract_sha256')
+    return (context.get('concurrency_group') == DESTINATION_GROUP
+            and isinstance(contract_sha, str) and _SHA256.fullmatch(contract_sha) is not None)
 
 
 def concurrency_result(context, steps):
@@ -247,11 +467,12 @@ def concurrency_result(context, steps):
 
     Anything missing yields 'BLOCKED'. This is an ORGANIZATIONAL guarantee among managed writers,
     not proof against an external writer (no lock, lease or fencing, §10.4); the document says so in
-    words. There is no boolean a dispatch can set to force a GO."""
-    if context.get('concurrency_group') != DESTINATION_GROUP:
-        return 'BLOCKED'
-    contract_sha = context.get('concurrency_contract_sha256')
-    if not isinstance(contract_sha, str) or _SHA256.fullmatch(contract_sha) is None:
+    words. There is no boolean a dispatch can set to force a GO.
+
+    For the PARTIAL result, and only for it, the third element is read with the exits of conditions
+    2 and 5 of §10.6 in the place of "exit 0" (``build``): a promote that ends with 1 with the
+    attempt CONCLUDED and no cause carries none of those detections, which end the attempt with 3."""
+    if not organizational_base(context):
         return 'BLOCKED'
     by_step = {entry['step']: entry for entry in steps}
     for label in ('3-promote', '4-close'):
@@ -300,8 +521,10 @@ def _validate_context(context):
 def build(context, reports):
     """Assemble the attestation document from the run context and the per-step reports. Returns
     (document, problems). The document always carries 'problems' and a 'result' that is 'PROMOTED'
-    only when there are no problems and every fail-closed gate holds; otherwise 'BLOCKED'. The
-    problems are written INTO the document, so a reader sees why a run was blocked (P2-3)."""
+    only when there are no problems and every fail-closed gate holds; 'PARTIAL', in schema 2 with
+    'units', only for a mixed execution that meets conditions 1 to 5 of §10.6 (``_partial``);
+    otherwise 'BLOCKED'. The problems are written INTO the document, so a reader sees why a run was
+    blocked (P2-3)."""
     if not isinstance(context, dict):
         context = {}
     problems = _validate_context(context)
@@ -352,7 +575,32 @@ def build(context, reports):
         problems.append('the attestation must be pipeline-issued and carry no human signature')
         document['problems'] = problems
         document['result'] = 'BLOCKED'
+    # F-3: a mixed execution is PARTIAL or BLOCKED, never PROMOTED; any other run is untouched.
+    reading = partial_reading(reports, steps)
+    if reading is not None:
+        _partial(document, context, emitter, problems, reading)
     return document, problems
+
+
+def _partial(document, context, emitter, problems, reading):
+    """Apply the partial reading to the document of a MIXED execution (CL-09 §10.6).
+
+    A mixed execution is never PROMOTED. It is PARTIAL when the conditions 2 to 5 hold (``reading``
+    has no problem) and condition 1 does: no problem, the emitter AUTHORIZED and the elements (a)
+    and (b) of the D-G1 base. Then, and only then, the document is schema 2 with ``units`` and the
+    D-G1 base is DEMONSTRATED, its third element read with the exits of conditions 2 and 5. In
+    every other case the result is BLOCKED in schema 1, with the failed conditions in ``problems``."""
+    units, reasons = reading
+    problems.extend(reasons)
+    document['problems'] = problems
+    document['result'] = 'BLOCKED'
+    if problems or emitter != 'AUTHORIZED' or not organizational_base(context):
+        return
+    document['schema_version'] = PARTIAL_SCHEMA_VERSION
+    document['units'] = [{'unit': unit['unit'], 'outcome': unit['outcome'], 'reasons': list(unit['reasons'])}
+                         for unit in units]
+    document['concurrency']['result'] = 'DEMONSTRATED'
+    document['result'] = 'PARTIAL'
 
 
 def write_create_once(path, document):
@@ -390,8 +638,9 @@ def main(argv):
         return 2
     print(json.dumps({'result': document['result'], 'concurrency': document['concurrency']['result'],
                       'emitter': document['emitter']['result'], 'problems': problems}, sort_keys=True))
-    # Exit 0 only on a trusted, demonstrated PROMOTED; any BLOCKED or problem is a non-zero exit so
-    # the workflow's Verdict refuses a green run (P1-3). The document is already written either way.
+    # Exit 0 only on a trusted, demonstrated PROMOTED; any BLOCKED, PARTIAL or problem is a non-zero
+    # exit so the workflow's Verdict refuses a green run (P1-3; §10.6, the job is red in a PARTIAL).
+    # The document is already written either way.
     if problems:
         for name in problems:
             sys.stderr.write(f'::error::attestation incomplete: {name}\n')

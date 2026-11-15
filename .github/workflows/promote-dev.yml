@@ -1269,6 +1269,11 @@ jobs:
           # signature was issued PROMOTED (CL-09 §10.6/P1-3): the attestation builder exited 0 and
           # reports/attestation.result is PROMOTED. A BLOCKED attestation, an error or an
           # incompatibility fails the run, so a green run cannot coexist with a BLOCKED attestation.
+          # A partial promotion (CL-09 §10.6: result PARTIAL, at least one unit promoted and at least
+          # one not) is red by this same rule, with no rule of its own: its promote ended with 1 and
+          # its result is not PROMOTED. Red alone does not tell PARTIAL from BLOCKED, and does not
+          # say that nothing was written: read result and units in reports/attestation.json, which
+          # the next step uploads whatever this one decides.
           base="$RUNNER_TEMP/factory-v2"
           status=0
           for label in 3-promote 4-close; do
