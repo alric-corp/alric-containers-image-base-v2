@@ -39,6 +39,7 @@ from distroless_factory import cli
 from distroless_factory.composition import CallerIdentity, PolicyDigest, Preflight, PreflightResult
 from distroless_factory.lifecycle.identity import OperationId
 from distroless_factory.lifecycle.model import Gate
+from distroless_factory.lifecycle.ports import Indeterminate
 from tests.contracts.test_promote_dev_workflow import CHECK_SOURCE, STEPS, TEXT, _step
 from tests.contracts.test_window_attestation import good_context
 from tests.unit.composition_fakes import (
@@ -764,6 +765,14 @@ def failed_read_back(member='python3-14'):
     return world
 
 
+def unresolved():
+    """go1-26 is promoted, and the read-back of python3-14 never concludes: the attempt ends."""
+    world = published()
+    world.fail('ImageRegistry.read_stable', Indeterminate('read-back did not conclude'),
+               when=lambda environment, artifact: artifact.startswith('python3-14') and world.written(artifact), times=3)
+    return world
+
+
 class Chain:
     """The steps "Promote to DEV", "Closing read - reconcile --mode inspect" and "Verdict" of
     promote-dev.yml, read from the YAML and run with bash as the runner runs them, over a temporary
@@ -924,6 +933,31 @@ class ChainTests(unittest.TestCase):
             document = self.assertRed(Chain(self, failed_read_back(), close_world=other_release), 1, 1, 'BLOCKED')
             self.assertEqual((document['schema_version'], document['problems'], 'units' in document),
                              (1, [OTHER_RELEASE], False))
+
+    def test_a_unit_not_resolved_is_blocked_and_red(self):
+        # One unit promoted and one whose read-back did not conclude: the promote and the closing read end with 3.
+        chain = Chain(self, unresolved())
+        self.assertEqual(chain.run(), 1, chain.log)
+        self.assertEqual(chain.receipts(), ((3, 0), (3, 0), 1, 'BLOCKED'))
+        execution = json.loads(chain.read('3-promote.json'))['execution']
+        self.assertEqual(([item['outcome'] for item in execution['units']], execution['attempt'], execution['cause']),
+                         (['PROMOTED', 'UNRESOLVED'], 'ENDED', 'PORT_ERROR'))
+        document = chain.attestation()
+        self.assertEqual((document['schema_version'], 'units' in document), (1, False))
+        self.assertEqual(document['problems'], [
+            EXIT.format(3), ATTEMPT.format('ENDED'), CAUSE.format('PORT_ERROR'), OUTCOME.format('UNRESOLVED'),
+            CLOSE_EXIT.format(3)])
+
+    def test_a_closing_read_that_wrote_no_report_is_blocked_and_red(self):
+        # The execution has a unit FAILED, and the CLI of the closing read ended with 70 and no report.
+        chain = Chain(self, failed_read_back())
+        (chain.base / 'answers' / 'reconcile.json').write_text('', encoding='utf-8')
+        (chain.base / 'answers' / 'reconcile.exit').write_text('70\n', encoding='utf-8')
+        self.assertEqual(chain.run(), 1, chain.log)
+        self.assertEqual(chain.receipts(), ((1, 0), (70, 1), 1, 'BLOCKED'))
+        document = chain.attestation()
+        self.assertEqual((document['schema_version'], 'units' in document), (1, False))
+        self.assertEqual(document['problems'], [CLOSE_CHECK.format(1), CLOSE_EXIT.format(70), CLOSE_OBJECT])
 
     def test_every_unit_current_is_blocked_and_red(self):
         # In a real run the job stops before these steps, at GO/NO_GO 2 (the plan is not EXECUTABLE), and
