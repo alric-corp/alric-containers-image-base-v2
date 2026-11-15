@@ -1,0 +1,306 @@
+# 8. Executar a cadeia DEV de uma unidade
+
+Este capítulo é o procedimento operacional da cadeia completa de uma unidade, do build ao
+`stable`, com os comandos `gh` que disparam e leem cada workflow, o resultado esperado e as
+falhas comuns. Ele **reaproveita por referência** os roteiros já revisados e não os copia:
+
+- [`docs/engineering/build-scan-publish-dev-roteiro.md`](../engineering/build-scan-publish-dev-roteiro.md):
+  o build, o scan e a publicação (seções 1 a 6; a seção 7 descreve o lote com várias unidades,
+  ainda **planejado**);
+- [`docs/engineering/consumo-python-dev-roteiro.md`](../engineering/consumo-python-dev-roteiro.md):
+  a cadeia de uma unidade com os runs reais e o consumo da imagem promovida;
+- [`docs/engineering/workflow-promocao-dev-ki-21.md`](../engineering/workflow-promocao-dev-ki-21.md):
+  o contrato do workflow de promoção;
+- [`docs/engineering/runbook-reconcile-ki-35.md`](../engineering/runbook-reconcile-ki-35.md) e
+  [`runbook-resume-ki-35.md`](../engineering/runbook-resume-ki-35.md): diagnóstico e retomada.
+  São textos escritos antes de a CLI operacional existir; confira cada comando contra
+  `distroless-factory <comando> --help` antes de usar.
+
+**Estado desta capacidade.**
+
+| Etapa | Estado | Evidência |
+| --- | --- | --- |
+| Build, scan e publicação por digest | Demonstrado no DEV | O roteiro de consumo cita o run de build da `python3-13`; `gates-trust-scan-go1-26.md` cita o candidato da `go1-26` |
+| Assinatura keyless | Demonstrado no DEV | run de `sign-dev.yml` da `python3-13` no mesmo roteiro |
+| Registro da Release (uma unidade) | Demonstrado no DEV | run de `release-register-dev.yml` da `python3-13` |
+| Aprovação | Demonstrado no DEV | run de `approve-dev.yml` da `python3-13` |
+| Promoção a `stable` | Demonstrado no DEV | run de `promote-dev.yml` da `python3-13` |
+| Consumo da imagem promovida | Demonstrado no DEV, **só `linux/arm64`** | roteiro de consumo, seção 4; amd64 não foi executada |
+| Cadeia de várias unidades num só run (lote) | Planejado | `build-scan-publish-dev-roteiro.md`, seção 7 |
+| Operação agendada | Planejado | nenhum workflow tem `schedule` |
+| HOM | Planejado | `policies/promotion/HOM.json` desabilitada |
+| `recover` | Planejado | `cli.py` recusa; CL-05A §8 |
+
+As unidades **demonstradas** são a `go1-26` (build e gates) e a `python3-13` (cadeia
+completa e consumo). As demais unidades têm definição de build, política e repositório
+declarados, mas este repositório não traz a evidência de uma cadeia completa para elas. O
+estado atual de cada uma está nos registros do projeto.
+
+## 8.1 Regras de operação
+
+- **Uma unidade por vez, uma etapa por vez.** Cada etapa só começa depois de ler o resultado
+  da anterior. A primeira falha para a cadeia.
+- **Falha não autoriza repetir.** Um novo run de build é **outra release** (`r<run>-a<n>`),
+  não uma retomada. Antes de repetir, entenda a causa e tenha autorização da janela.
+- **Só o executor autorizado dispara.** A janela, a autorização de escrita na AWS e a
+  configuração (`config_sha256`) vêm do owner; este guia não as define.
+- **O `sha` do dispatch tem de ser o head da ref no momento do disparo.** Se `develop`
+  avançar entre duas etapas, releia o head. Um register com o `sha` antigo é recusado em
+  `Check the dispatch inputs`, antes de qualquer escrita, com `sha is not the head of the
+  dispatched branch`.
+- **Os workflows de DEV são serializados** pelo grupo `factory-v2-destination-DEV`, que
+  não congela o head do Git.
+- **Nenhum comando abaixo recebe credencial.** Quando um passo precisa de leitura AWS, use o
+  perfil de leitura autorizado, nunca uma chave estática.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant E as Executor (gh)
+    participant B as build-scan-publish-dev
+    participant S as sign-dev
+    participant R as release-register-dev
+    participant A as approve-dev
+    participant P as promote-dev
+    participant X as ECR / S3
+    E->>B: unit, sha, window, publish=true
+    B->>X: publica por digest, sem tag
+    B-->>E: publish-evidence, scan-evidence, sbom
+    E->>S: unit, digests, build_run
+    S->>X: assinatura e attestations (referrers)
+    E->>R: release, source_run, evidências
+    R->>X: Release (criação única)
+    E->>A: release, digests (Owner)
+    A->>X: aprovação (criação única)
+    E->>P: release, window, config_sha256
+    P->>X: recibos, estados e tag stable
+    P-->>E: relatórios e atestado PROMOTED
+```
+
+*Legenda.* Cada seta do executor é um `gh workflow run`. Só o build e o `promote` escrevem
+imagem ou tag no ECR; `sign` escreve referrers; `register` e `approve` escrevem registros
+no S3.
+
+## 8.2 Procedimento
+
+**Pré-requisitos.**
+1. A janela e a autorização de escrita estão registradas pelo owner.
+2. As variáveis de repositório existem (os workflows falham sem token se faltar uma).
+3. Os repositórios ECR `image-base-<membro>` dos dois membros existem (fundação DEV, por
+   Terraform do owner).
+4. `gh auth status` mostra o acesso de escrita a Actions do repositório.
+5. Defina, no seu shell, **valores reais** nos nomes abaixo (nada disto é segredo):
+
+```sh
+REPO=alric-corp/alric-containers-image-base-v2
+UNIT=python3-14                # a unidade
+WINDOW=<janela-autorizada>      # ^[a-z0-9][a-z0-9-]{2,62}$
+```
+
+### Passo 1. Fixar o head de `develop`
+
+```sh
+SHA=$(gh api "repos/${REPO}/branches/develop" --jq .commit.sha)
+echo "$SHA"
+```
+
+Resultado esperado: 40 hexadecimais. Releia antes de cada dispatch.
+
+### Passo 2. Conferir a unidade no catálogo desse commit
+
+Com a CLI instalada do mesmo `SHA` (capítulo 5, seção 5.3):
+
+```sh
+distroless-factory units validate "$UNIT" "${UNIT}-dev" --format json
+```
+
+Resultado esperado: o JSON com a unidade e os dois membros. Recusa
+(`UNKNOWN_NAME`, `INCOMPLETE_UNIT`) significa que o commit não tem a unidade. Não prossiga.
+
+### Passo 3. Build, scan e publicação
+
+```sh
+gh workflow run build-scan-publish-dev.yml --repo "$REPO" --ref develop \
+  -f sha="$SHA" -f unit="$UNIT" -f window="$WINDOW" -f publish=true
+sleep 10
+gh run list --repo "$REPO" --workflow build-scan-publish-dev.yml --branch develop --limit 3 \
+  --json databaseId,headSha,status,conclusion,createdAt
+```
+
+Escolha o run cujo `headSha` é o `$SHA` e que acabou de ser criado; `RUN=<databaseId>`.
+`gh workflow run` não imprime o id do run.
+
+```sh
+gh run watch "$RUN" --repo "$REPO" --exit-status
+```
+
+Resultado esperado: os dois jobs `Build and scan the unit` e o de publicação em `success`.
+A saída `digests` e o resumo do job trazem `MEMBRO sha256:...` por membro.
+
+**Como verificar** (artifact de evidência de publicação):
+
+```sh
+gh run download "$RUN" --repo "$REPO" -n publish-evidence-1 -D ./evid-publish
+for f in ./evid-publish/*.json; do
+  jq -e '.read_back_matches == true and .image_tag_sent == false' "$f" >/dev/null && echo "ok $(basename "$f")"
+done
+DIGESTS=$(for f in ./evid-publish/*.json; do printf '%s=%s\n' "$(basename "$f" .json)" "$(jq -r .published_digest "$f")"; done | paste -sd' ' -)
+echo "$DIGESTS"
+```
+
+Resultado esperado: `ok` para cada um dos dois membros, e `DIGESTS` com
+`<unidade>=sha256:... <unidade>-dev=sha256:...`. O número no nome do artifact é a tentativa
+(`1` na primeira execução do run).
+
+**Se falhar.** Tabela da seção 3.2. Um achado de scan impede a publicação: capítulo 7. Nada
+foi escrito na AWS se o job de build falhou.
+
+### Passo 4. Assinar
+
+```sh
+gh workflow run sign-dev.yml --repo "$REPO" --ref develop \
+  -f sha="$SHA" -f unit="$UNIT" -f digests="$DIGESTS" -f build_run="$RUN"
+```
+
+`$DIGESTS` é a lista do passo 3, com um espaço entre os pares (o `sha` é o head de `develop`
+**agora**; releia se mudou). Localize o run e acompanhe como no passo 3
+(`--workflow sign-dev.yml`), `SIGN_RUN=<databaseId>`.
+
+Resultado esperado: o run termina em `success`, o passo `Probe the ECR referrers API ...`
+passa e `signing-evidence-1` existe:
+
+```sh
+gh run download "$SIGN_RUN" --repo "$REPO" -n signing-evidence-1 -D ./evid-sign
+```
+
+**Se falhar.** Tabela da seção 3.3. A sonda de referrers recusa **antes** de qualquer
+assinatura; as demais falhas depois de assinar deixam entradas públicas no Rekor.
+
+### Passo 5. Registrar a Release
+
+```sh
+gh workflow run release-register-dev.yml --repo "$REPO" --ref develop \
+  -f sha="$SHA" -f unit="$UNIT" -f release="r${RUN}-a1" -f source_run="$RUN" -f source_attempt=1 \
+  -f build_evidence="https://github.com/${REPO}/actions/runs/${RUN}" \
+  -f scan_evidence="https://github.com/${REPO}/actions/runs/${RUN}" \
+  -f signature="https://github.com/${REPO}/actions/runs/${SIGN_RUN}"
+```
+
+As três referências precisam ser **uma linha de ASCII imprimível, sem espaço**
+(`^[!-~]{1,512}$`). A `signature` é a referência do run de assinatura; o workflow não prova
+que ela é uma assinatura válida: quem decide é o gate `TRUST` da promoção, digest a digest.
+
+Resultado esperado: `success`; o relatório
+`factory-v2-dev-register-reports-r<run>-a<n>` traz a Release registrada e relida.
+
+**Se falhar.** Seção 3.4. As causas comuns: `release` diferente de `r<source_run>-a<source_attempt>`;
+run de origem fora de `develop` ou sem `success`; número de arquivos em `publish-evidence-<n>`
+diferente do número de membros.
+
+### Passo 6. Aprovar (Owner)
+
+```sh
+gh workflow run approve-dev.yml --repo "$REPO" --ref develop \
+  -f sha="$SHA" -f release="r${RUN}-a1" -f digests="$DIGESTS"
+```
+
+Só a conta do Owner passa na guarda do ator (seção 3.5). O instante da aprovação é o
+`run_started_at` do próprio run, não um input.
+
+Resultado esperado: `success`; o resumo do job lista a Release, o digest de cada membro e o
+SHA-256 dos bytes da Release relida. A aprovação é da **Release**, não de uma unidade.
+
+### Passo 7. Promover
+
+```sh
+gh workflow run promote-dev.yml --repo "$REPO" --ref develop \
+  -f sha="$SHA" -f release="r${RUN}-a1" -f window="$WINDOW" \
+  -f config_sha256="<sha256-da-configuracao-autorizada>" -f resume=false
+```
+
+O valor de `config_sha256` vem do executor autorizado; não copie configuração privada.
+
+Resultado esperado: `success`. O passo `Verdict` mostra, para `3-promote` e `4-close`,
+`exit status 0, report checks 0`, e `attestation: ... result PROMOTED`.
+
+```sh
+gh run download "$PROMOTE_RUN" --repo "$REPO" -D ./evid-promote
+find ./evid-promote -name 3-promote.json -exec jq '{outcome, exit_code, plan: .plan.status}' {} +
+find ./evid-promote -name attestation.json -exec jq '.result' {} +
+```
+
+Resultado esperado: `"outcome": "DONE"`, `"exit_code": 0`, e atestado `"PROMOTED"`.
+
+### Passo 8. Conferir `stable` e, se for o caso, consumir
+
+Conferir `stable` por leitura independente: o workflow `inspect-dev.yml` (seção 3.7) faz as
+leituras com os mesmos digests e o `record_sha256` do recibo, ou use o perfil de leitura
+autorizado:
+
+```sh
+aws --profile "$READ_PROFILE" --region "$READ_REGION" ecr describe-images \
+  --repository-name "image-base-${UNIT}" --image-ids imageTag=stable \
+  --query 'imageDetails[].imageDigest' --output text
+```
+
+Resultado esperado: o digest de índice do membro runtime registrado no passo 3. Para
+consumir a imagem: [roteiro de consumo](../engineering/consumo-python-dev-roteiro.md),
+seções 3 e 4. **Fixe sempre por digest; `stable` não é o pin de execução.**
+
+## 8.3 Estados e resultados que você vai ler
+
+Do código (`lifecycle/usecases.py`, `lifecycle/model.py`, `cli.py`):
+
+| Onde | Valores | O que significam |
+| --- | --- | --- |
+| `plan.status` | `EXECUTABLE`, `NOTHING_TO_DO`, `BLOCKED`, `DISABLED` | Há um vencedor; não há nada a fazer (nada bloqueado); o candidato mais novo está bloqueado ou não foi achado; a política está desligada |
+| `BlockReason` | `POLICY_DISABLED`, `PRODUCER_NOT_ACCEPTED`, `PRODUCER_ORDER_UNDEFINED`, `NOT_REQUESTED`, `OUTSIDE_POLICY_SCOPE`, `APPROVAL_MISSING`, `QUARANTINED`, `UNIT_HELD`, `WATERMARK_AHEAD`, `STABLE_DIVERGED` | Por que uma Release não pode ser escolhida |
+| `UnitOutcome` | `PROMOTED`, `FAILED`, `REFUSED`, `NOT_STARTED`, `UNRESOLVED` | O fim de cada unidade: recibo terminal, não admitida (nada escrito), nunca alcançada, ou admitida sem desfecho confirmado |
+| `Attempt` | `CONCLUDED`, `ENDED` | Todas as unidades admitidas chegaram ao fim, ou a execução parou por uma causa |
+| `ReconcileClass` | `COMPLETE`, `PROMOTED_UNVERIFIED`, `PROMOTED_INCOMPLETE`, `FAILED`, `INCOMPLETE`, `NOT_STARTED`, `INDETERMINATE`, `CONFLICT`, `V1_HOLD` | Como uma operação aparece à leitura |
+| Código de saída | `0` `DONE`, `1` `DECLINED`, `2` `INVALID_INVOCATION`, `3` `NOT_CONCLUDED`, `70` `DEFECT` | Capítulo 1, seção 1.5 |
+
+```mermaid
+stateDiagram-v2
+    [*] --> Planejada
+    Planejada --> NOTHING_TO_DO : nada bloqueado e sem vencedor
+    Planejada --> BLOCKED : candidato mais novo bloqueado
+    Planejada --> EXECUTABLE : um vencedor
+    EXECUTABLE --> PROMOTED : gates TRUST e SCAN passam e a escrita é confirmada
+    EXECUTABLE --> FAILED : recibo terminal de falha
+    EXECUTABLE --> REFUSED : nao admitida pelas regras, nada escrito
+    EXECUTABLE --> UNRESOLVED : admitida, sem desfecho confirmado
+    PROMOTED --> [*]
+    FAILED --> [*]
+```
+
+*Legenda.* Estados de uma unidade numa execução de `promote`. O que fazer com uma unidade
+`UNRESOLVED` ou uma operação `INCOMPLETE` (`--resume` do `promote`, `reconcile --mode repair`)
+está nos runbooks de `reconcile` e `resume`, e o contrato limita os reparos. Nenhum workflow
+roda `reconcile --mode repair`, e o `promote-dev` só passa `--resume` quando o dispatch traz
+`resume=true`. A recuperação (`recover`) **não existe**.
+
+## 8.4 Falhas comuns da cadeia
+
+| Sintoma | Onde | Causa provável | Ação |
+| --- | --- | --- | --- |
+| `sha is not the head of the dispatched branch` | qualquer etapa | `develop` avançou | Reler o head e disparar de novo com ele; não refaça etapas já concluídas |
+| `dispatch only on refs/heads/develop` | sign, approve, promote | Disparado de outra branch | Disparar de `develop` |
+| `the dispatched digests are not exactly the member digests of the unit` | sign, approve | Par faltando, sobrando ou repetido | Remontar `DIGESTS` do `publish-evidence-<n>` |
+| `the publish-evidence-<n> artifact of run <id> is absent` | register | `source_attempt` errado ou artifact expirado (90 dias) | Conferir tentativa e retenção |
+| `the origin run concluded X, not success` | register, sign | O build não terminou em `success` | Corrigir o build; nova release |
+| `an evidence reference is not single-line printable ASCII` | register | Espaço ou acento na referência | Usar a URL do run |
+| `the actor id is not the configured Owner id` | approve | Disparado por outra conta | Só o Owner aprova |
+| `NO_GO: the configuration is not the one of the window record` | promote | `config_sha256` não é o da configuração | Parar; conferir com o executor |
+| Plano `BLOCKED` com `APPROVAL_MISSING` | promote | A Release não está aprovada com os mesmos digests | Passo 6 |
+| Plano `NOTHING_TO_DO` | promote | Nada a promover (por exemplo, `stable` já tem esta Release) | Nenhuma ação; é saída `0` |
+| `Verdict` falha com atestado `BLOCKED` | promote | Um gate ou o emissor não passou | Relatório `3-promote.json`, seções `gates` e `verifier` (capítulo 7) |
+| `Indeterminate` no verificador | promote | Ferramenta fora do pino, base sem identificação, sem a opção B | Capítulo 6 (pinos) e a variável `FACTORY_V2_DEV_OPTION_B` |
+| Falha em `Publish each image ...` no meio da unidade | build | Permissão ECR, repositório ausente ou divergência no read-back | Os membros já publicados ficam no ECR por digest, sem tag; nada vira release |
+
+**Se uma etapa falhar no meio, o que ficou.** Build com falha no `build-scan`: nada foi
+publicado. Falha no `publish`: os membros publicados antes ficam por digest sem tag. Depois
+do `publish` sem assinatura, registro ou aprovação: as imagens ficam por digest, sem
+`stable`, sem estado e sem recibo. Nenhum passo desta cadeia apaga imagem; a lifecycle policy dos
+repositórios `image-base-*` não tem regra para imagem sem tag
+(`build-scan-publish-dev-roteiro.md`, seção 7, item 6).

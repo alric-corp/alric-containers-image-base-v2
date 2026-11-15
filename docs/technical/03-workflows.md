@@ -1,0 +1,412 @@
+# 3. Catálogo dos workflows
+
+Os onze workflows de `.github/workflows/` foram lidos arquivo por arquivo no commit de base
+deste guia. Para cada um: nome visível no GitHub, arquivo, propósito, gatilho, inputs,
+permissões, uso de OIDC, concorrência, artifacts, o que lê e o que escreve, e como
+diagnosticar uma falha.
+
+Antes de usar este capítulo: o YAML é a fonte. Se o YAML e este texto divergirem, vale o
+YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
+
+## 3.1 Visão geral
+
+| Arquivo | Nome visível (`name:`) | Gatilho | Grupo de concorrência | OIDC | Escreve em AWS? |
+| --- | --- | --- | --- | --- | --- |
+| `ci.yml` | `Factory - CI (automático)` | `push` e `pull_request` em `develop` | nenhum | não | não |
+| `build-scan-publish-dev.yml` | `Build, scan and publish DEV (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` (só o job `publish`) | só o job `publish` | ECR (publicação por digest) |
+| `sign-dev.yml` | `Sign DEV (keyless, manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim (AWS e Sigstore) | ECR (assinaturas e attestations como referrers) |
+| `release-register-dev.yml` | `Factory - Registro de release DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (registro da Release) |
+| `approve-dev.yml` | `Factory - Aprovação de release DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (aprovação) |
+| `promote-dev.yml` | `Promote DEV (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (recibos, estados) e ECR (tag `stable`) |
+| `inspect-dev.yml` | `Factory - Inspeção DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não (só leitura) |
+| `health-collect-dev.yml` | `Factory - Saúde DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código; ver 3.9 |
+| `ki08-s3-conformance.yml` | `Factory - Conformidade S3 (manual)` | `workflow_dispatch` | `factory-v2-ki08-s3-conformance` | sim | S3 de teste (prefixo da janela) |
+| `ki10-ecr-conformance.yml` | `Factory - Conformidade ECR (manual)` | `workflow_dispatch` | `factory-v2-ki10-ecr-conformance` | sim | ECR de conformidade |
+| `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
+
+**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para sete
+workflows de DEV e de conformidade e para o CI (`Factory - CI (automático)`), sem renomear
+arquivos, jobs ou checks obrigatórios. Os nomes da tabela vêm dos YAMLs do `develop` que
+contém a integração. **Quatro workflows mantêm o nome antigo**, porque a frente dona de cada
+um aplicará o novo nome: `build-scan-publish-dev.yml`, `promote-dev.yml`, `sign-dev.yml` e o
+workflow de leitura independente que ainda não existe neste commit. Ao renomear, atualize
+esta tabela e o mapa do README.
+
+**Nenhum workflow tem `schedule`.** `grep -n "schedule\|cron" .github/workflows/*.yml` não
+acha nada fora de comentários. A operação automática agendada é **planejada**
+(ver capítulo 9, seção 9.5).
+
+**Propriedades comuns aos workflows de DEV** (conferidas nos YAMLs e nos testes
+`tests/contracts/test_*_workflow.py`):
+
+- só `workflow_dispatch`; o primeiro passo confere `GITHUB_EVENT_NAME`;
+- `permissions: contents: read` no topo; `id-token: write` só no job que precisa;
+- ações fixadas por SHA de commit; imagens de ferramenta por digest;
+- `sha` de entrada precisa ser igual ao `GITHUB_SHA` da ref disparada, e o checkout é
+  desanexado, limpo e conferido por `git rev-parse HEAD`;
+- a CLI é construída em wheel a partir do checkout, com a revisão gravada, e instalada sem
+  índice de pacotes (`--no-index --no-deps`); as ferramentas de build vêm de
+  `pipeline/requirements/build-tooling.txt` com `--require-hashes`;
+- o grupo de concorrência `factory-v2-destination-DEV` serializa os escritores e leitores
+  do destino DEV; `cancel-in-progress: false`. Uma execução pendente nova substitui a
+  anterior que ainda não começou, então o operador confere por `gh` que a execução
+  disparada de fato rodou;
+- identificadores de conta, role e bucket vêm de variáveis do repositório
+  (`FACTORY_V2_DEV_ACCOUNT`, `FACTORY_V2_DEV_OPERATOR_ROLE_ARN`,
+  `FACTORY_V2_DEV_RECORDS_BUCKET`, entre outras). O GitHub não mascara variáveis; os
+  workflows registram `::add-mask::` para esses valores antes de usá-los, e os relatórios
+  publicados trocam os identificadores por marcadores;
+- nos workflows que rodam a CLI com a role de operador (`register`, `approve`, `promote`,
+  `inspect`, `health`), o token OIDC é escrito num arquivo privado do job e removido por
+  `trap` ao fim de cada passo; `build` e `sign` usam a ação `aws-actions/configure-aws-credentials`.
+  Em `inspect` e `health`, cada leitura usa um processo, um perfil e um token novos;
+- os artifacts seguem [`.github/artifact-retention.json`](../../.github/artifact-retention.json):
+  90 dias, e 1 dia para `oci-layouts-*`, que só passa de um job a outro.
+
+**Estado desta capacidade (todos os workflows):** implementados e integrados; os contratos
+de cada um são testados offline em `tests/contracts/`. A execução real no DEV está
+demonstrada para a cadeia de build, assinatura, registro, aprovação e promoção (3.2 a 3.6;
+ver capítulo 8). Para os demais a execução hospedada não é citada aqui por falta de
+evidência no repositório.
+
+**Como diagnosticar qualquer falha** (comandos de `gh`; troque `<id>` pelo número do run):
+
+```sh
+gh run list --repo alric-corp/alric-containers-image-base-v2 --workflow <arquivo>.yml --limit 5
+gh run view <id> --repo alric-corp/alric-containers-image-base-v2          # jobs e passos
+gh run view <id> --repo alric-corp/alric-containers-image-base-v2 --log-failed
+gh run download <id> --repo alric-corp/alric-containers-image-base-v2 -D <pasta-nova>
+```
+
+O passo que falhou diz a causa pelo nome (`Check the dispatch inputs`, `Install the pinned
+CLI`, `Resolve the unit...`). As mensagens `::error::` dos passos de guarda são fixas e não
+repetem valores de configuração.
+
+## 3.2 `build-scan-publish-dev.yml`: build, scan e publicação por digest
+
+**Propósito.** Constrói os membros de **uma** unidade do catálogo, varre cada imagem com o
+Trivy pinado e, se `publish=true`, publica cada uma por digest no ECR de DEV, relendo-a por
+digest. Para aí: não assina, não registra, não promove, não cria tag.
+
+**Gatilho.** `workflow_dispatch`.
+
+| Input | Obrigatório | Tipo | Regra |
+| --- | --- | --- | --- |
+| `sha` | sim | string | 40 hex minúsculos, igual ao head da ref disparada |
+| `unit` | sim | string | `^[a-z0-9][a-z0-9-]{0,62}$` e uma unidade do catálogo da CLI instalada |
+| `window` | sim | string | `^[a-z0-9][a-z0-9-]{2,62}$` |
+| `publish` | não (padrão `false`) | boolean | `true` roda o job `publish` |
+
+**Permissões.** Topo: `contents: read`. Job `build-scan`: `contents: read`, sem OIDC e
+sem AWS. Job `publish`: `contents: read` e `id-token: write`.
+
+**Jobs.**
+
+1. `build-scan` (30 min): confere entradas; checkout do `sha`; instala a CLI pinada;
+   `catalog_unit.py members` pergunta à CLI os membros da unidade e confere que cada um tem
+   `pipeline/frameworks/<membro>.yaml`; QEMU para arm64; constrói o pacote
+   `image-base-ca-certificates` com o melange (por arquitetura, em processos separados);
+   `apko build` de cada membro para um layout OCI multi-arquitetura (amd64 e arm64) com
+   SBOM; `oci_artifact.py prepare`; instala o Trivy `v0.76.2` pela ação
+   `aquasecurity/setup-trivy`; `scan_counts.py` varre cada arquitetura; registra o digest
+   de índice de cada membro na saída `digests` (`MEMBRO=sha256:...`, uma linha por membro).
+2. `publish` (30 min, só com `publish=true` e `build-scan` concluído): instala o SDK pelos
+   pinos de `pipeline/requirements/aws-sdk.txt`; baixa `oci-layouts-<tentativa>`; assume a
+   role de operador por OIDC (`aws-actions/configure-aws-credentials`); confere por STS que
+   a conta é `FACTORY_V2_DEV_ACCOUNT`; `publish_ecr.py` envia camadas, manifestos e índice
+   com `PutImage` **sem `imageTag`**, e relê por `BatchGetImage` e `DescribeImages`.
+
+**Lê.** O catálogo (pela CLI), `pipeline/`, o repositório público do Wolfi
+(`packages.wolfi.dev`), as imagens `apko` e `melange` por digest, a base de vulnerabilidades
+do Trivy.
+**Escreve.** No ECR de DEV, só no job `publish`: um digest por membro, sem tag, no
+repositório `image-base-<membro>`.
+
+**Artifacts** (tentativa do run no nome): `sbom-and-build-inputs-<n>` (SBOMs e
+`validated-index.json`, 90 dias), `scan-evidence-<n>` (JSON do Trivy por arquitetura,
+`evidence-<arq>.json`, versões; 90 dias), `oci-layouts-<n>` (1 dia), `publish-evidence-<n>`
+(um JSON por membro com `expected_index_digest`, `published_digest`, `read_back_digest`,
+`read_back_matches`, `image_tag_sent`; 90 dias).
+
+**Limites (do código).**
+- O workflow não tem guarda de ref. Para a cadeia seguir, o build precisa rodar em
+  `develop`: `sign-dev` e `release-register-dev` recusam um run de build de outra branch.
+- O scan do job **não é o gate `SCAN` da promoção**: qualquer achado do Trivy ou erro do
+  script (`scan_counts.py` sai com 1) falha o job `build-scan`, e então nada é publicado.
+  O veredito de política é do verificador na promoção (capítulo 7).
+- Uma falha em qualquer membro falha o job inteiro; não há isolamento de build por membro.
+- O workflow aceita **uma** unidade por run. O lote com várias unidades está **planejado**
+  (`docs/engineering/build-scan-publish-dev-roteiro.md`, seção 7).
+- A região do registro está escrita no passo de publicação.
+
+**Falhas comuns.**
+
+| Sintoma (mensagem ou passo) | Causa | O que fazer |
+| --- | --- | --- |
+| `sha is not the head of the dispatched branch` | `sha` difere do head da ref | Reler o head da ref e disparar de novo com ele |
+| `the dispatched unit is not one unit of the catalog of the installed CLI` | `unit` fora do catálogo do commit | `distroless-factory units list --format json` no mesmo SHA |
+| `the member X has no pipeline/frameworks/X.yaml` | Falta a definição de build | Capítulo 5 |
+| `Build each image ...` falha em `resolving apk packages` / `nothing provides` | Pacote ausente do repositório Wolfi | Capítulo 7 (CVE e disponibilidade); não é falha da Factory |
+| `Trivy reported findings or failed; see the evidence artifact` | Achado ou erro do scan | Baixar `scan-evidence-<n>`; ver `exit_code`, `counts` e `error` por arquitetura |
+| `the assumed account is not FACTORY_V2_DEV_ACCOUNT` | Role de outra conta ou variável errada | Parar. Não escrever. Chamar quem mantém a configuração |
+| `a digest line of the build job is not MEMBER=sha256:<64 hex>` | Saída `digests` malformada | Baixar a evidência de build e reportar |
+| Falha em `Publish each image ...` | Falta permissão ECR, repositório ausente ou divergência no read-back | Ler o erro da AWS no log; o `publish_ecr.py` falha fechado e não repete |
+
+## 3.3 `sign-dev.yml`: assinatura keyless e attestations
+
+**Propósito.** Assina, pelo digest de índice já publicado e sem reconstruir, cada imagem da
+unidade, e anexa o SBOM SPDX e uma provenance SLSA v0.2 como attestations. Cosign `v3.1.3`,
+modo keyless, Fulcio e Rekor públicos; assinaturas e attestations viram manifestos
+*referrers* do OCI 1.1, sem escrever tag mutável.
+
+| Input | Obrigatório | Regra |
+| --- | --- | --- |
+| `sha` | sim | head da ref (que precisa ser `refs/heads/develop`) |
+| `unit` | sim | unidade do catálogo |
+| `digests` | sim | pares `NOME=sha256:<64 hex>` separados por espaço; têm de ser exatamente os membros da unidade |
+| `build_run` | sim | id numérico do run de build |
+
+**Permissões.** `contents: read`, `id-token: write` (Fulcio e AWS), `actions: read` (baixar
+artifact de outro run). **Concorrência:** `factory-v2-destination-DEV`.
+
+**Passos principais.** Guarda de entradas (só `develop`); checkout; CLI pinada; resolve a
+unidade e confere os digests; **verifica o run de build** (`path` é `build-scan-publish-dev.yml`,
+evento `workflow_dispatch`, branch `develop`, conclusão `success`) e lê o `head_sha` dele,
+que é o commit de procedência; baixa `sbom-and-build-inputs-1` do run de build; instala o
+cosign com verificação de SHA-256; assume a role; confere a conta; **sonda a API de referrers
+do ECR** antes de qualquer entrada pública no Rekor; assina e atesta cada imagem; relê
+assinaturas e attestations por digest.
+
+**Lê.** O run e o artifact de build, o ECR (referrers). **Escreve.** Referrers no ECR e
+entradas **públicas** no Rekor (o certificado carrega os nomes do repositório e do workflow).
+**Artifact:** `signing-evidence-<n>` (90 dias).
+
+**Limites.** O nome do artifact do SBOM está escrito como `sbom-and-build-inputs-1`: o
+workflow só assina builds cuja tentativa de build foi a primeira. A assinatura é por unidade
+e por disparo.
+
+**Falhas comuns.**
+
+| Sintoma | Causa | O que fazer |
+| --- | --- | --- |
+| `dispatch only on refs/heads/develop` | Disparado de outra ref | Disparar de `develop`; uma assinatura de outra ref seria recusada pelo gate `TRUST` e deixaria entrada inútil no Rekor |
+| `the dispatched digests are not exactly the member digests of the unit` | Faltam, sobram ou repetem nomes | Montar os pares a partir de `publish-evidence-<n>` |
+| `build run branch is X, not develop` / `conclusion is X` | O run de build não serve | Usar um run de build de `develop` concluído com sucesso |
+| `the referrers endpoint returned HTTP N ... (expected 200)` | A sonda recusa antes de assinar | Nada foi assinado. Investigar o endpoint e o repositório |
+| `index/SBOM binding check failed` | O SBOM não é do índice | Parar e reportar |
+
+## 3.4 `release-register-dev.yml`: registro da Release
+
+**Propósito.** Grava a Release de uma unidade (ou de duas ou mais) com criação única e
+relê. O conteúdo vem do **build**, não do commit que disparou o registro: o commit de
+origem, os digests e o carimbo da tag de build saem do run de origem lido pela API do
+Actions e do ECR.
+
+| Input | Obrigatório | Regra |
+| --- | --- | --- |
+| `sha` | sim | revisão só da CLI pinada; vale qualquer branch |
+| `unit` | só no formato de uma unidade | unidade do catálogo |
+| `units` | só no formato de duas ou mais | ids separados por espaço; `unit` e `signature` ficam vazios |
+| `release` | sim | `r<source_run>-a<source_attempt>` |
+| `source_run`, `source_attempt` | sim | inteiros positivos do run de build |
+| `build_evidence`, `scan_evidence` | sim | referência verificável em ASCII imprimível, **sem espaço**, uma linha, 1 a 512 caracteres (`^[!-~]{1,512}$`) |
+| `signature` | formato de uma unidade | idem |
+| `signatures` | formato de várias | pares `UNIDADE=referência` ou `UNIDADE=null`, ao menos uma referência |
+
+**Permissões.** `contents: read`, `id-token: write`, `actions: read`. **Concorrência:**
+`factory-v2-destination-DEV`.
+
+**Etapas na ordem**, cada uma só depois do status da anterior: resolver o run de origem
+(precisa ser `build-scan-publish-dev.yml`, em `develop`, `success`, na tentativa informada);
+baixar `publish-evidence-<n>` e ler `published_digest` por membro (um arquivo por membro,
+nenhum a menos, nenhum a mais); reler cada digest no ECR (existe e os bytes do manifesto
+conferem); montar o registro; `distroless-factory register-release`, que grava com criação
+única e relê.
+
+**Escreve.** Só o registro da Release no bucket de registros. **Artifact:**
+`factory-v2-dev-register-reports-r<run>-a<tentativa>` (90 dias).
+
+**Estado.** O formato de uma unidade (registro schema 1) é o demonstrado no DEV. O formato
+de várias unidades (schema 2) é **validado offline**: o próprio cabeçalho do workflow diz
+que é exercitado por testes de contrato e que nenhum build real produz hoje uma Release
+assim.
+
+**Falhas comuns.** `release must equal r<source_run>-a<source_attempt>`; `the origin run
+path is X, not ...`; `the origin run concluded X, not success`; `an evidence reference is not
+single-line printable ASCII` (espaço na referência); evidência com número de arquivos
+diferente do número de membros; divergência entre `published_digest` e o ECR (para antes de
+escrever).
+
+## 3.5 `approve-dev.yml`: aprovação da Release
+
+**Propósito.** Registra a aprovação do Owner para uma Release, ligada à Release exata **e**
+ao digest de cada membro. A aprovação é da Release, nunca de uma unidade.
+
+| Input | Obrigatório | Regra |
+| --- | --- | --- |
+| `sha` | sim | head de `develop` |
+| `release` | sim | `r<run>-a<tentativa>` ou `<dono>/<nome>@r<run>-a<tentativa>` |
+| `digests` | sim | um `NOME=sha256:...` por membro de cada unidade da Release |
+
+**Permissões.** `contents: read`, `id-token: write`, `actions: read` (lê o
+`run_started_at` deste run, que é o instante da aprovação, não um input). **Concorrência:**
+`factory-v2-destination-DEV`. **Ref:** só `refs/heads/develop`.
+
+**Guarda do ator (mecanismo A).** `github.actor_id` e `github.triggering_actor` têm de ser
+iguais às variáveis `FACTORY_V2_OWNER_ACTOR_ID` e `FACTORY_V2_OWNER_LOGIN`. **O que isso não
+prova:** liga a conta, não a pessoa; um agente que use a conta do Owner passa na guarda.
+
+**Escreve.** Só a aprovação (criação única, relida). A CLI recusa antes de escrever se a
+Release não existe, se não é feita de unidades do catálogo ou se os digests dados diferem
+dos registrados. **Artifact:** `factory-v2-dev-approve-reports-r<run>-a<tentativa>` (90 dias).
+
+**Falhas comuns.** `the actor id is not the configured Owner id`; `the repository
+variables FACTORY_V2_OWNER_ACTOR_ID and FACTORY_V2_OWNER_LOGIN must be set`; `dispatch on
+refs/heads/develop, not on ...`; saída da CLI recusando digests que não são os da Release.
+
+## 3.6 `promote-dev.yml`: promoção em DEV
+
+**Propósito.** Executa, num só job, quatro invocações da CLI, cada uma só depois de ver o
+status da anterior: (1) `reconcile --mode inspect` (GO ou NO_GO), (2) `plan` com o `op_id`
+da promoção (GO ou NO_GO), (3) `promote` (a única escrita) e (4) `reconcile --mode
+inspect` de fechamento. Ao fim emite o **atestado operacional de DEV**
+(`pipeline/scripts/window_attestation.py`), que substitui a assinatura manual da janela
+(CL-09 §10.6).
+
+| Input | Obrigatório | Regra |
+| --- | --- | --- |
+| `sha` | sim | head de `develop` |
+| `release` | sim | como na aprovação |
+| `window` | sim | `^[a-z0-9][a-z0-9-]{2,62}$` |
+| `config_sha256` | sim | SHA-256 da configuração operacional; o passo de configuração falha com `NO_GO: the configuration is not the one of the window record` se divergir |
+| `resume` | não (padrão `false`) | repassa `--resume` ao `plan` e ao `promote` |
+
+**Permissões.** `contents: read`, `id-token: write`. **Timeout** do job: 360 min.
+**Concorrência:** `factory-v2-destination-DEV`. **Guarda de emissor (antes de qualquer
+token):** repositório, ref `refs/heads/develop` e caminho do workflow vêm do contexto do
+runner, não dos inputs.
+
+**Opção B (confinamento do verificador).** Quando a variável do repositório
+`FACTORY_V2_DEV_OPTION_B` vale `true`, três passos extras rodam: instalar o cosign e o
+Trivy pinados (os quatro pinos vêm de `drivers/verifier_tools.py`, na CLI instalada, e cada
+SHA-256 é conferido), buscar a base do Trivy, a base Java e a raiz de confiança do Sigstore
+fora do confinamento, provar que o namespace sem rede só tem loopback, e pré-buscar o
+layout OCI de cada candidato por digest. Sem a variável, o verificador falha fechado
+(`Indeterminate`) e nenhum gate conclui `PASSED`.
+
+**Lê.** Registros no S3, o registro ECR, as políticas de `policies/`, os layouts por digest.
+**Escreve.** Recibos e estados no bucket de registros e a tag `stable` no ECR, **só** pelo
+passo `Promote to DEV`. **Artifact:** `factory-v2-dev-promote-reports-r<run>-a<tentativa>`
+(90 dias; só `reports/`, nunca `identity/`).
+
+**Veredito.** O passo `Verdict` falha o job se o `promote` ou a leitura de fechamento
+terminarem com status diferente de 0, se algum relatório não for deste run, **ou** se o
+atestado não for `PROMOTED`. Um run verde não convive com um atestado `BLOCKED`.
+
+**Falhas comuns.**
+
+| Sintoma | Causa | O que fazer |
+| --- | --- | --- |
+| `promote-dev runs only from refs/heads/develop` | Ref errada | Disparar de `develop` |
+| `NO_GO` nos passos 1 ou 2 | Leitura ou plano não permitem escrever | Baixar o artifact; ler `reports/1-inspect.json` e `2-plan.json`; nada foi escrito |
+| `the Trivy Java database is truncated` / `incomplete or damaged` | Download da base Java corrompido | Falha de infraestrutura do passo; ver capítulo 7 |
+| `the pre-fetch of <artefato> failed` | Não foi possível reunir o candidato por digest | Conferir se o digest existe e se a assinatura e as attestations existem |
+| Atestado `BLOCKED` | Algum gate não passou ou a conferência de emissor falhou | Ler `attestation.json` e o relatório de `promote` (seção `gates`) |
+| `--resume needs a manual dispatch (LC-41)` | `--resume` fora de `workflow_dispatch` | Só por dispatch manual |
+
+## 3.7 `inspect-dev.yml`: leitura independente de uma operação
+
+**Propósito.** Só lê. Faz `reconcile --mode inspect --operation <op>` (leitura dirigida),
+`reconcile --mode inspect` (geral, por descoberta de holds) e leituras independentes de
+S3 (`GetObject`) e ECR (`DescribeImages`, `BatchGetImage`) do recibo, do evento
+`COMPLETED`, dos estados dos membros e das tags `stable`
+(`pipeline/scripts/inspect_dev_checks.py`, que recusa qualquer outra operação AWS).
+
+Inputs (todos obrigatórios, string): `sha`, `window`, `config_sha256`, `operation`
+(`op-promote-r<run>-a<tentativa>`), `release`, `unit`, `runtime_digest`, `dev_digest`,
+`receipt_sha256`. **Permissões:** `contents: read`, `id-token: write`. **Timeout:** 210 min.
+**Concorrência:** `factory-v2-destination-DEV`. **Ref:** `refs/heads/develop`.
+
+**Artifact:** `factory-v2-dev-inspect-reports-r<run>-a<tentativa>` (90 dias), com cópias
+**sanitizadas**: o passo `Sanitize the reports` troca identificadores por marcadores e falha
+se restar algum (nada é publicado nesse caso).
+
+**Veredito.** As duas leituras do `inspect` terminam com 0 e as três verificações
+(`directed`, `general`, `records`) valem, nessa ordem.
+
+## 3.8 `health-collect-dev.yml`: coleta de saúde, leituras sob guarda
+
+**Propósito.** Coleta manual de saúde de DEV em três leituras, cada uma num processo, com
+perfil e token próprios: (1) `plan` e (2) `reconcile --mode inspect`, ambos com a CLI no
+mesmo processo sob o guarda `pipeline/scripts/health_collect_guard.py`; (3) o catálogo
+lido pelas portas da composição (estados, `stable`, históricos de recibo e, só com o
+vencedor do plano, aprovação e política de promoção). Cada leitura é uma fonte tipada do
+coletor (`adapters/health_collection.py`; `pipeline/scripts/health_collect_sources.py`).
+
+Inputs (todos obrigatórios, string, padrão vazio que falha na guarda): `sha`, `window`,
+`config_sha256`. **Permissões:** `contents: read`, `id-token: write`. **Timeout:** 220 min.
+**Concorrência:** `factory-v2-destination-DEV`. **Ref:** `refs/heads/develop`.
+
+**O que o comentário do YAML afirma, e o que isso não é.** A role usada é a **mesma role
+única de pipeline** do `promote-dev.yml`, que **pode escrever**. Nada no IAM ou na trust a
+torna somente leitura. O comportamento de só leitura é propriedade do código e dos testes:
+o guarda, instalado em cada processo de leitura antes de a CLI ser importada, recusa antes
+da assinatura toda operação AWS fora da lista medida de leituras.
+
+O passo `Verdict` julga **só a coleta** (cada leitura completou e nenhum guarda recusou uma
+operação). Ele não classifica, não julga saúde e não declara coerência. O código de saída
+da CLI é um valor registrado da coleta, nunca o resultado de um passo.
+
+**Artifact:** `factory-v2-dev-health-collect-reports-r<run>-a<tentativa>` (90 dias),
+sanitizado como o do `inspect-dev`.
+
+## 3.9 Workflows de conformidade (`ki08`, `ki10`, `ki11`)
+
+Os três provam, contra S3 e ECR reais, o que o modelo de referência assume. Rodam só por
+`workflow_dispatch`, com a role única de pipeline por OIDC, e só sobre a **janela
+autorizada pelo Owner**. A ref precisa ser um branch (`refs/heads/*`; uma tag daria outro
+*subject* e a trust da role o recusa). Cada um confere todas as variáveis de configuração
+**antes** de pedir o token: valor ausente ou malformado para o job sem token e sem chamada
+AWS. O que sai do job é um relatório mascarado; um relatório com resíduo não é gravado.
+
+| Workflow | Runner | Inputs | Escreve em | Timeout | Artifact |
+| --- | --- | --- | --- | --- | --- |
+| `ki08-s3-conformance.yml` | `hosted/s3_conformance` | `sha`, `window` (`^[a-z0-9][a-z0-9-]{2,38}[a-z0-9]$`), `foundation_applied_at` (UTC `YYYY-MM-DDTHH:MM:SSZ`) | `runs/<janela>/` dos dois buckets de conformidade, limpa em `finally` | 120 min | `factory-v2-ki08-s3-conformance-r<run>-a<tentativa>` |
+| `ki10-ecr-conformance.yml` | `hosted/ecr_conformance/run_conformance.py` | `sha`, `window` | só o repositório de conformidade; para leituras, o nome ausente; apaga só as imagens que criou | 90 min | `factory-v2-ki10-ecr-conformance-r<run>-a<tentativa>` |
+| `ki11-ecr-model-conformance.yml` | `hosted/ecr_model_conformance/harness.py --backend real` | `sha`, `window` | cria e apaga só repositórios de teste sob o prefixo configurado | 160 min | `factory-v2-ki11-ecr-model-conformance-r<run>-a<tentativa>` |
+
+Variáveis de repositório lidas (nomes): `ki08`: conta, role, bucket de teste, região de
+teste e bucket de teste sem versionamento; `ki10`: conta, role, região, repositório de
+conformidade e repositório ausente; `ki11`: conta, role, prefixo e região de teste.
+
+**Aviso de exposição conhecido (comentado nos YAMLs).** O GitHub mostra o `env` de um passo
+no cabeçalho do passo, antes de as máscaras existirem. No passo `Check the configuration`,
+os identificadores de configuração (conta, região, nomes) aparecem no log. Credenciais
+nunca.
+
+**Diagnóstico.** `Verdict` é o último passo. Se falhar, baixar o relatório mascarado e ler
+os cenários reprovados. Antes de tudo, conferir se a janela está autorizada: um dispatch
+sem autorização do Owner não deve ocorrer.
+
+## 3.10 `ci.yml`: suíte e arquitetura
+
+Ver o capítulo 9. Resumo: `push` e `pull_request` em `develop`, um job em Python 3.15,
+`contents: read`, sem OIDC nem segredo, 10 minutos.
+
+## 3.11 Mapa de leitura e escrita
+
+| Recurso | Lido por | Escrito por |
+| --- | --- | --- |
+| Repositório Wolfi público, imagens `apko` e `melange` | `build-scan-publish-dev` | ninguém aqui |
+| ECR `image-base-<membro>`: imagem por digest | `build` (read-back), `sign`, `register`, `promote`, `inspect`, `health` | `build` (publish) |
+| ECR: referrers (assinatura e attestations) | `sign` (read-back), `promote` (verificador) | `sign` |
+| ECR: tag `stable` | `promote`, `inspect`, `health` | `promote` |
+| S3 de registros: Release | `approve`, `promote`, `inspect`, `health` | `register` |
+| S3 de registros: aprovação | `promote`, `inspect`, `health` | `approve` |
+| S3 de registros: recibos e estados | `promote`, `inspect`, `health` | `promote` |
+| Rekor público | `promote` (verificação) | `sign` |
+| Artifacts do GitHub Actions | `sign` e `register` (do run de build) | todos, ao fim |
+
+O teste `tests/contracts/test_workflow_inventory.py` confere que cada job com
+`id-token: write` está listado no inventário da CL-09 §10.6 e que os escritores de DEV estão
+no mesmo grupo de concorrência. Um workflow novo com OIDC precisa entrar nesse inventário.

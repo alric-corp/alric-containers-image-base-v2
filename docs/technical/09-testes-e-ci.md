@@ -1,0 +1,150 @@
+# 9. Testes, CI e ambiente de desenvolvimento
+
+**Estado desta capacidade:** implementado e integrado. Evidência: `.github/workflows/ci.yml`
+e o `develop`, onde o job é a verificação exigida de um PR. Resultados medidos para este
+guia, no commit de base, em Python 3.15 (seção 9.3).
+
+## 9.1 O que o CI faz
+
+`ci.yml` (nome visível `Factory - CI (automático)`), um job `Suite and architecture tests (Python 3.15)`:
+
+| Item | Valor |
+| --- | --- |
+| Gatilhos | `push` e `pull_request` em `develop`. Nenhum `workflow_dispatch`, `schedule`, `pull_request_target` ou `workflow_run` |
+| Permissões | `contents: read`. Sem OIDC, sem AWS, sem segredo |
+| Ambiente | `ubuntu-24.04`, Python `3.15`, 10 minutos de limite |
+| Instalação | `python -m pip install '.[aws]'`, instalação **normal** (não editável) |
+| Conferência | de um diretório fora do checkout, `distroless_factory` tem de vir do `site-packages` e não de `src/` |
+
+**Os passos de teste** rodam de `$RUNNER_TEMP`, fora da árvore de origem:
+
+1. suíte completa: `unittest discover -s <checkout>/tests -t <checkout>`;
+2. `tests/architecture` sozinho;
+3. `hosted/ecr_conformance/tests`;
+4. `hosted/ecr_model_conformance/tests`.
+
+Cada passo decide pelos **contadores** do `unittest.TestResult`, não pelo texto do log. Ele
+falha se `testsRun` for 0, ou se `failures`, `errors`, `skipped`, `expectedFailures` ou
+`unexpectedSuccesses` for maior que 0. O programa grava um recibo de aceite só depois de
+aceitar o resultado; sem o recibo (um `os._exit(0)` ou um `sys.exit(0)` num teste), o
+passo falha. O texto completo está em
+[`docs/engineering/ci-v2.md`](../engineering/ci-v2.md).
+
+**O que o CI não roda.** `hosted/s3_conformance` (não tem pasta de testes própria; os testes
+offline dele estão em `tests/unit/hosted/`), `build_tests/`, `tools/*/tests/`,
+`infra/*/tests/` (Terraform) e qualquer workflow de DEV. Os cheques de `terraform fmt`,
+`init`, `validate` e `test` são o gate offline do CL-10 §7.1, rodados por quem altera
+`infra/`.
+
+## 9.2 As suítes
+
+| Suíte | Onde | Como rodar | CI |
+| --- | --- | --- | --- |
+| Completa | `tests/` (arquitetura, contratos, unidade, modelos de referência) | `python -m unittest discover -s tests -t .` | sim |
+| Arquitetura | `tests/architecture/` | `python -m unittest discover -s tests/architecture -t .` | sim (e dentro da completa) |
+| Conformidade ECR (offline) | `hosted/ecr_conformance/tests/` | `python -m unittest discover -s hosted/ecr_conformance/tests -t .` | sim |
+| Conformidade do modelo ECR (offline) | `hosted/ecr_model_conformance/tests/` | idem | sim |
+| Scripts de build | `build_tests/` | `python -I -B -m unittest discover -s build_tests -t build_tests -v` | não |
+| Ferramentas | `tools/aws_dev_inventory/tests`, `tools/catalog_support/tests`, `tools/projects_sync/tests`, `tools/wolfi_monitor/tests` | `python -m unittest discover -s <pasta> -t .` | não |
+| Terraform | `infra/bootstrap/tests`, `infra/dev/tests` | `terraform test` (provider simulado, `command = plan`) | não |
+
+**Contratos por workflow.** Cada workflow tem um teste de contrato em `tests/contracts/`,
+que lê o YAML (subconjunto próprio, sem rede) e confere entradas, permissões, ordem dos
+passos, uso do token e artifacts. Os de propósito geral:
+
+| Teste | Garante |
+| --- | --- |
+| `test_workflow_inventory.py` | Cada job com `id-token: write` está no inventário da CL-09 §10.6; os escritores de DEV estão todos no grupo de concorrência |
+| `test_artifact_retention.py` | A retenção de cada artifact segue `.github/artifact-retention.json` (1 a 90 dias) |
+| `test_workflow_dependencies.py` | Todo `pip install` em job com OIDC é `--no-index` ou `--require-hashes --only-binary :all: --no-deps` com arquivo versionado; todo passo que grava token tem `trap` de remoção |
+| `test_workflows_any_catalog_unit.py` | Nenhum workflow fixa unidade ou membro; cada unidade do catálogo resolve |
+| `test_pipeline_frameworks.py` | As 18 definições de build e as regras de `include` e de pacotes |
+| `test_dev_promotion_policy.py`, `test_catalog_units_matrix.py` | A política de DEV cobre o catálogo; cada unidade vai de Release registrada a `PROMOTED` sobre dublês |
+
+**Modelos de referência.** `tests/reference_s3/` e `tests/reference_ecr/` são modelos
+offline do S3 e do ECR; os adapters são testados contra eles. O modelo é premissa
+documentada, não prova de serviço. Um adapter só é validado contra o serviço real pelos
+workflows de conformidade (capítulo 3, seção 3.9).
+
+## 9.3 Resultados medidos para este guia
+
+Python 3.15, commit de base, pacote instalado de forma não editável num venv novo:
+
+| Execução | Resultado |
+| --- | --- |
+| `tests/` completo (sem o pacote instalado, com `PYTHONPATH` para `src/`) | 3053 testes, 3 falhas, todas de workflow (ver abaixo) |
+| `tests/architecture` | 15 testes, OK |
+| `hosted/ecr_conformance/tests` | 215 testes, OK |
+| `hosted/ecr_model_conformance/tests` | 135 testes, OK |
+| `build_tests/` | 59 testes; o módulo `test_build_identity` exige as variáveis `BUILD_TESTS_REPOSITORY`, `BUILD_TESTS_COMMIT` e `BUILD_TESTS_WHEELS` (ver o docstring dele), então falha no `setUpModule` sem elas |
+
+As três falhas da suíte completa sem pacote instalado (`test_inspect_dev_workflow` duas vezes
+e `test_promote_dev_workflow...test_x4_...`) aparecem porque esses testes rodam o código dos
+passos num subprocesso com `python -I`, que não vê o `src/` do `PYTHONPATH`. **Instale o
+pacote antes de rodar a suíte** (seção 5.3), como o CI faz.
+
+## 9.4 Como ler um CI vermelho
+
+1. `gh pr checks <número>` ou `gh run view <id> --log-failed`.
+2. O passo que falhou diz a suíte. A linha `::error::unittest result rejected for <pasta>`
+   traz os contadores.
+3. Para um contador `skipped` ou `expectedFailures`: o repositório não aceita teste pulado.
+   Remova o `skip`, não o contador.
+4. Reproduza local como o CI: pacote instalado não editável, `cd` para fora do checkout, mesma
+   chamada do `unittest`.
+5. Teste de contrato de workflow vermelho depois de editar um YAML: o teste aponta qual regra
+   quebrou (ordem dos passos, permissão, retenção, inventário). Corrija o YAML ou, se a regra
+   mudou por decisão, o contrato e o teste **juntos** e com revisão.
+
+## 9.5 Operação agendada
+
+Nenhum workflow tem `schedule`. Uma execução automática periódica (por exemplo, do monitor
+de pacotes do Wolfi, da coleta de saúde ou da cadeia) é **planejada**: não está implementada,
+e nenhum trecho deste guia pode afirmar que roda sozinha. Quando for entregue, este capítulo
+e a seção 3.1 passam a documentar o gatilho real, os inputs, o responsável por acompanhar
+e como pará-lo.
+
+```mermaid
+flowchart LR
+    M["workflow_dispatch<br/>(hoje)"] --> W["workflow DEV"]
+    S["schedule<br/>(planejado)"] -.-> W
+    W --> R["relatórios e artifacts<br/>(90 dias)"]
+    R --> H["leitura humana ou coleta de saúde manual"]
+```
+
+*Legenda.* Linha cheia existe hoje; linha pontilhada é planejada. Nada dispara um workflow de
+DEV por conta própria.
+
+## 9.6 Ambiente de desenvolvimento e manutenção por vários autores
+
+Estas regras vêm de [`AGENTS.md`](../../AGENTS.md), de [`CONTRIBUTING.md`](../../CONTRIBUTING.md)
+e do [acordo de trabalho](../engineering/acordo-de-trabalho.md), que prevalecem sobre este
+resumo. Quem mantém a V2 não precisa conhecer a história de cada contribuição para segui-las.
+
+- **Uma branch e uma worktree por tarefa.** A branch sai do SHA-base indicado na tarefa, com
+  o nome que a tarefa indica (o padrão em uso é `v2-<número>/<autor>-<assunto>`). Antes de
+  escrever, confira o diretório, a raiz do Git, a branch, o `HEAD` e o `git status`.
+  Divergência: pare e caracterize, sem `checkout`, `reset`, `rebase`, `stash` ou `clean`
+  para compensar.
+- **Sem `rebase` e sem `force`.** Branches e commits anteriores se preservam.
+- **Um escritor por arquivo.** Cada autor escreve só na própria worktree e nos caminhos da
+  lista autorizada da tarefa.
+- **Stage explícito.** `git add <caminho>`, nunca `git add -A` ou `git add .`. Nunca vão ao
+  commit `_out/`, `.venv/`, `__pycache__/`, diretórios locais de ferramentas e logs (a lista está no `.gitignore`).
+- **Commits.** Conventional Commits em inglês, corpo que explica o porquê, trailer
+  `Co-Authored-By` próprio de cada autor.
+- **Revisão independente.** Ninguém revisa o que implementou. Operações sensíveis (S3, ECR,
+  identidade, estados, IAM, Terraform) pedem revisão dupla e independente.
+- **Integração.** O checkout principal fica em `develop` e avança por
+  `git merge --ff-only` até um SHA aceito. Só o integrador faz merge, de entrega liberada, e
+  a evidência de que um commit está integrado é o SHA completo com
+  `git merge-base --is-ancestor`, não o fato de aparecer num tip de branch.
+- **Limites AWS.** Sem autorização específica do owner: nenhuma chamada AWS, push, PR ou
+  merge remoto, e `~/.aws/` não se altera. O `terraform apply` é do owner.
+- **Evidência e limpeza.** `handoff/` guarda evidências por tarefa e **não** é fonte de
+  status. Uma worktree só sai pelo mecanismo do Git, sem `--force`, depois de conferir que
+  o conteúdo único e as evidências estão preservados. Acervos protegidos, V1, dados não
+  versionados e stashes não são descartados por inferência.
+- **Documentação.** Em português; código, docstrings e mensagens de erro em inglês.
+  `docs/engineering/` e `docs/adr/` seguem como fonte de contrato e de decisão; este guia
+  as referencia e não as copia.
