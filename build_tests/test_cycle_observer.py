@@ -1217,6 +1217,14 @@ class ProposalTests(unittest.TestCase):
             observer._unstage((str(folder / 'never-there'), (1, 1), None, None))
             observer._unstage((str(left[0].parent), None, None, None))
             self.assertEqual(left[0].read_bytes(), substitute)
+            # a directory that is not the one this call made is left, even empty and under such a name
+            another = folder / '.report.json.another.staging'
+            another.mkdir()
+            observer._unstage((str(another), (1, 1), None, None))
+            self.assertTrue(another.is_dir())
+            status = os.lstat(another)
+            observer._unstage((str(another), (status.st_dev, status.st_ino), None, None))   # the control
+            self.assertFalse(another.exists())
 
     def test_nothing_outside_the_reservations_of_the_call_is_ever_removed(self):
         real, real_unlink, real_rmdir, real_replace = os.fdopen, os.unlink, os.rmdir, os.replace
