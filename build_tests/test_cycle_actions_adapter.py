@@ -867,7 +867,7 @@ class WorkflowReaderTests(unittest.TestCase):
     def test_every_workflow_of_this_checkout_is_read(self):
         workflows = adapter.Workflows(WORKFLOWS)
         names = sorted(path.name for path in WORKFLOWS.iterdir())
-        self.assertEqual(len(names), 12)
+        self.assertEqual(len(names), 13)
         for name in names:
             facts = workflows.facts(name)
             self.assertNotIn('schedule', facts['triggers'], name)
