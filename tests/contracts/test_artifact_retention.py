@@ -190,7 +190,7 @@ class PolicyTests(unittest.TestCase):
                   for item in policy['artifacts'] if item['basis'] != 'RD-09']
         self.assertEqual(others, [('build-scan-publish-dev.yml', 'oci-layouts-', 1, 'handoff')])
         # #125: the independent DEV read adds one RD-09 evidence artifact; OCI handoff stays one day.
-        self.assertEqual(len(decided), 13)
+        self.assertEqual(len(decided), 14)
 
     def test_a_policy_out_of_form_is_refused(self):
         def changed(change):

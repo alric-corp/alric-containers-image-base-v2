@@ -481,6 +481,7 @@ class PythonVersionTests(unittest.TestCase):
 
     VERSION = '3.15'
     OPERATIONAL = ('approve-dev.yml', 'build-scan-publish-dev.yml', 'health-collect-dev.yml',
+                   'cycle-facts.yml',
                    'independent-read-dev.yml', 'inspect-dev.yml',
                    'ki08-s3-conformance.yml',
                    'ki10-ecr-conformance.yml', 'ki11-ecr-model-conformance.yml', 'promote-dev.yml',
