@@ -29,7 +29,7 @@ jobs:
   tests:
     name: Suite and architecture tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -41,6 +41,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -88,6 +89,89 @@ jobs:
           try:
               result = unittest.main(module=None, exit=False,
                                      argv=['python -m unittest', 'discover', '-s', start, '-t', top]).result
+          except BaseException as exc:  # SystemExit or KeyboardInterrupt out of a fixture
+              print(f'::error::the unittest run did not complete: {exc!r}', flush=True)
+              sys.exit(1)
+          counts = {
+              'testsRun': result.testsRun,
+              'failures': len(result.failures),
+              'errors': len(result.errors),
+              'skipped': len(result.skipped),
+              'expectedFailures': len(result.expectedFailures),
+              'unexpectedSuccesses': len(result.unexpectedSuccesses),
+          }
+          summary = ', '.join(f'{name}={value}' for name, value in counts.items())
+          if counts['testsRun'] == 0 or any(counts[name] for name in (
+                  'failures', 'errors', 'skipped', 'expectedFailures', 'unexpectedSuccesses')):
+              print(f'::error::unittest result rejected for {start}: {summary}', flush=True)
+              sys.exit(1)
+          print(f'unittest result accepted for {start}: {summary}', flush=True)
+          # Written only after an accepted result: an interpreter that ends with status 0
+          # before this point, as os._exit(0) in a test does, leaves no receipt.
+          with open(accepted, 'x', encoding='utf-8') as receipt:
+              json.dump(counts, receipt)
+          PY
+          if [ ! -f "$accepted" ]; then
+            echo "::error::the unittest run ended without an accepted result"
+            exit 1
+          fi
+
+      - name: Prepare locked build-test wheels
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -m pip download --require-hashes --only-binary=:all: --no-deps \
+            --dest "$RUNNER_TEMP/build-tests-wheels" \
+            -r pipeline/requirements/build-tooling.txt
+
+      - name: Install a pinned package for build_tests
+        env:
+          DISTROLESS_FACTORY_BUILD_MODE: pinned
+          DISTROLESS_FACTORY_REVISION: ${{ github.sha }}
+        run: |
+          python -m venv "$RUNNER_TEMP/build-tests-venv"
+          "$RUNNER_TEMP/build-tests-venv/bin/python" -m pip install \
+            --no-index --find-links "$RUNNER_TEMP/build-tests-wheels" \
+            --require-hashes --only-binary=:all: --no-deps \
+            -r pipeline/requirements/build-tooling.txt
+          "$RUNNER_TEMP/build-tests-venv/bin/python" -m pip install --no-build-isolation '.[aws]'
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/build-tests-venv/bin/python" -I -B - <<'PY'
+          import os
+          import pathlib
+          import sysconfig
+          import distroless_factory
+          from distroless_factory._build_info import REVISION
+
+          origin = pathlib.Path(distroless_factory.__file__).resolve()
+          site = pathlib.Path(sysconfig.get_paths()['purelib']).resolve()
+          workspace = pathlib.Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          if workspace in origin.parents or site not in origin.parents or REVISION != os.environ['GITHUB_SHA']:
+              raise SystemExit('expected a normally installed package pinned to the checkout SHA')
+          print(f'build_tests package: {origin}; revision: {REVISION}')
+          PY
+
+      - name: Run build_tests outside the source tree
+        env:
+          BUILD_TESTS_REPOSITORY: ${{ github.workspace }}
+          BUILD_TESTS_COMMIT: ${{ github.sha }}
+          BUILD_TESTS_WHEELS: ${{ runner.temp }}/build-tests-wheels
+        run: |
+          cd "$RUNNER_TEMP"
+          accepted="$(mktemp -d "$RUNNER_TEMP/unittest.XXXXXX")/accepted.json"
+          "$RUNNER_TEMP/build-tests-venv/bin/python" -I -B - "$GITHUB_WORKSPACE/build_tests" "$GITHUB_WORKSPACE/build_tests" "$accepted" <<'PY'
+          import json
+          import os
+          import sys
+          import unittest
+
+          # The same run as `python -m unittest discover -s <start> -t <top>`, decided from the
+          # TestResult counters instead of the text of the log.
+          start, top, accepted = sys.argv[1:]
+          # Test fixtures import tests.* from the checkout; production stays installed.
+          sys.path.insert(0, os.environ['GITHUB_WORKSPACE'])
+          try:
+              result = unittest.main(module=None, exit=False,
+                                     argv=['python -m unittest', 'discover', '-v', '-s', start, '-t', top]).result
           except BaseException as exc:  # SystemExit or KeyboardInterrupt out of a fixture
               print(f'::error::the unittest run did not complete: {exc!r}', flush=True)
               sys.exit(1)
