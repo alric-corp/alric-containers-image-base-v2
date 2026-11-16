@@ -5,7 +5,7 @@
 # prior clients, child processes, other SDKs, direct AWS HTTP or deliberate removal of hooks.
 # CL-09 requires the destination group to serialize managed jobs; this is NOT an AWS lock:
 # external writers can interleave and the report is sequential, never an atomic snapshot.
-# GitHub contents:read checks out code, actions:read reads exact run attempts, id-token:write
+# GitHub contents:read checks out code, actions:read reads exact run attempts and F-3 artifacts, id-token:write
 # obtains the AWS web identity. Artifact upload is evidence output, not a Factory record write.
 name: Independent DEV reads (manual dispatch)
 
@@ -54,6 +54,11 @@ on:
         required: false
         type: string
         default: ''
+      observe_promotion:
+        description: Observe reported promotion outcomes separately from read completeness and coherence; requires operation
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -84,6 +89,7 @@ jobs:
       READ_UNITS: ${{ inputs.units }}
       READ_OPERATION: ${{ inputs.operation }}
       READ_OPERATION_SHA: ${{ inputs.operation_sha }}
+      READ_OBSERVE_PROMOTION: ${{ inputs.observe_promotion }}
       FACTORY_PUBLIC_VERSION: 0.1.0.dev0
     steps:
       - name: Check the dispatch inputs
@@ -107,6 +113,10 @@ jobs:
             [[ "$READ_OPERATION" =~ ^op-promote-r[1-9][0-9]*-a[1-9][0-9]*$ && "$READ_OPERATION_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "operation and its sha required together"
           else
             [ -z "$READ_OPERATION_SHA" ] || fail "operation sha requires operation"
+          fi
+          [[ "$READ_OBSERVE_PROMOTION" = true || "$READ_OBSERVE_PROMOTION" = false ]] || fail "invalid promotion observation mode"
+          if [ "$READ_OBSERVE_PROMOTION" = true ]; then
+            [ -n "$READ_OPERATION" ] || fail "promotion observation requires operation"
           fi
           echo "inputs accepted; catalog membership checked by the installed distribution before AWS"
 
@@ -206,13 +216,15 @@ jobs:
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
           label=1-inspect
+          observation_args=(--operation "$READ_OPERATION" --operation-sha "$READ_OPERATION_SHA")
+          if [ "$READ_OBSERVE_PROMOTION" = true ]; then observation_args+=(--observe-promotion); fi
           umask 077
           trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
           python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
           cd "$base/run"
           # env -i removes alternate AWS credentials/endpoints, proxies and ambient Python paths.
           # Only GetCallerIdentity (+ web identity exchange), S3 GetObject/ListObjectVersions,
-          # ECR DescribeImages/BatchGetImage and GET of exact GitHub run attempts are executed.
+          # ECR DescribeImages/BatchGetImage and GET of exact GitHub run attempts/report artifacts are executed.
           env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
             AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
             AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
@@ -221,7 +233,7 @@ jobs:
             --config "$base/config/dev.toml" --config-sha256 "$DISPATCH_CONFIG_SHA256" --window "$DISPATCH_WINDOW" \
             --collector-run "r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" --collector-sha "$DISPATCH_SHA" \
             --release "$READ_RELEASE" --source-sha "$READ_SOURCE_SHA" --units "$READ_UNITS" \
-            --operation "$READ_OPERATION" --operation-sha "$READ_OPERATION_SHA" \
+            "${observation_args[@]}" \
             --out "$base/reports/independent-read.json" \
             > "$base/reports/collector.stdout.txt" 2> "$base/reports/collector.stderr.txt"
 
