@@ -49,6 +49,8 @@ def workflow_problems(doc):
     job = jobs['facts']
     if job.get('permissions') != {'contents': 'read'}:
         problems.append('job contents read only')
+    if job.get('continue-on-error'):
+        problems.append('job failure must not be suppressed')
     if 'concurrency' in doc or 'concurrency' in job:
         problems.append('no destination concurrency group')
     steps = job.get('steps', [])
@@ -67,6 +69,33 @@ def workflow_problems(doc):
                 problems.append('action outside pinned capability list')
         if re.search(r'\$\{\{\s*inputs\.', s.get('run', '')):
             problems.append('dispatch input interpolated into shell')
+        if s.get('name') == NAMES[5]:
+            code = s.get('run', '')
+            lines = [line.strip() for line in code.splitlines()
+                     if line.strip() and not line.lstrip().startswith('#')]
+            if 'set -euo pipefail' not in lines:
+                problems.append('collection requires strict shell failure handling')
+            # Require standalone calls without shell suppression; argv remains OP1's.
+            calls = {}
+            for command in ('collect', 'validate'):
+                matches = [i for i, line in enumerate(lines) if re.fullmatch(
+                    r'"\$python" -B "\$producer" ' + command + r'(?: [^;&|]+)?', line)]
+                if len(matches) != 1:
+                    problems.append(command + ' must run once without masking its exit')
+                else:
+                    calls[command] = matches[0]
+            output_loop = 'for name in facts.json SHA256SUMS; do'
+            checks = [i for i, line in enumerate(lines) if re.fullmatch(
+                r'\[ -f "\$output_dir/\$name" \] && '
+                r'\[ -s "\$output_dir/\$name" \] && '
+                r'\[ ! -L "\$output_dir/\$name" \] \|\| '
+                r'\{ echo "[^"\n]*"; exit 3; \}', line)]
+            if output_loop not in lines or len(checks) != 1 or 'done' not in lines:
+                problems.append('all declared output files must be regular, nonempty and nonsymlinks')
+            elif len(calls) == 2 and not (
+                    calls['collect'] < lines.index(output_loop) < checks[0]
+                    < lines.index('done') < calls['validate']):
+                problems.append('collect, file checks and validation must run in order')
     if tuple(observed_actions) != ALLOWED_ACTIONS:
         problems.append('checkout, Python and artifact actions only')
     return problems
@@ -155,6 +184,40 @@ class CycleFactsWorkflowTests(unittest.TestCase):
         mutants.append(value)
         for index, mutant in enumerate(mutants):
             with self.subTest(mutant=index):
+                self.assertTrue(workflow_problems(mutant))
+
+    def test_collection_failure_and_incomplete_output_guards_cannot_be_removed(self):
+        original = document()
+        code = step(original, NAMES[5])['run']
+        collect = next(line for line in code.splitlines() if '"$producer" collect ' in line)
+        validate = next(line for line in code.splitlines() if '"$producer" validate ' in line)
+        file_checks = next(line for line in code.splitlines() if '[ -f "$output_dir/$name" ]' in line)
+        mutations = {
+            'missing-output-checks': code.replace(file_checks, ''),
+            'missing-validation': code.replace(validate, ''),
+            'masked-collection': code.replace(collect, collect + ' || true'),
+            'masked-validation': code.replace(validate, validate + ' || true'),
+            'missing-pipefail': code.replace('set -euo pipefail', 'set -eu'),
+            'missing-output-loop': code.replace('for name in facts.json SHA256SUMS; do', ''),
+            'missing-regular-file-check': code.replace('[ -f "$output_dir/$name" ] && ', ''),
+            'missing-nonempty-check': code.replace('[ -s "$output_dir/$name" ] && ', ''),
+            'missing-nonsymlink-check': code.replace('[ ! -L "$output_dir/$name" ]', 'true'),
+            'missing-file-refusal': code.replace('exit 3; }', 'true; }'),
+            'validation-before-collection': code.replace(collect, '__COLLECT_CALL__').replace(
+                validate, collect).replace('__COLLECT_CALL__', validate),
+        }
+        for name, changed in mutations.items():
+            with self.subTest(mutation=name):
+                self.assertNotEqual(changed, code)
+                mutant = copy.deepcopy(original)
+                step(mutant, NAMES[5])['run'] = changed
+                self.assertTrue(workflow_problems(mutant))
+
+    def test_job_cannot_mask_a_failed_collection(self):
+        for masked in (True, '${{ always() }}', '${{ true }}'):
+            with self.subTest(continue_on_error=masked):
+                mutant = copy.deepcopy(document())
+                mutant['jobs']['facts']['continue-on-error'] = masked
                 self.assertTrue(workflow_problems(mutant))
 
 
