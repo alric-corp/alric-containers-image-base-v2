@@ -170,6 +170,12 @@ def states(a_report, name):
     return [record['state'] for record in of(a_report, name)['stages']]
 
 
+def counted(a_report):
+    """How the results given were counted: (given, accepted, repeated, refused, not expected)."""
+    found = a_report['summary']['execution']['results']
+    return tuple(found[key] for key in ('given', 'accepted', 'repeated', 'refused', 'not_expected'))
+
+
 def acting(a_report):
     """Every stage any unit is offered, and the kinds of what it would need."""
     return sorted((entry['unit'], entry['next_action']['stage'], entry['next_action']['requires'])
@@ -322,6 +328,23 @@ class PlanInterfaceTests(Case):
         self.assertEqual(len(texts), 1)
         self.assertEqual(json.loads(texts.pop())['refusal'],
                          {'document': 'plan', 'code': 'MEMBERS', 'where': 'unit alpha'})
+
+    def test_a_key_that_is_not_text_is_refused_whatever_it_is(self):
+        """For a caller that hands the core its own objects: no JSON text gives such a key."""
+        class Loud:
+            def __str__(self):
+                raise RuntimeError('a key that cannot be shown')
+            __repr__ = __str__
+        for key in (1, None, ('a',), Loud()):
+            for a_plan in ({key: 'x', **ONE}, {**ONE, key: 'x'}):
+                with self.subTest(key=type(key).__name__):
+                    self.assertEqual(report(a_plan)['refusal'], {'document': 'plan', 'code': 'NOT_AN_OBJECT', 'where': 'plan'})
+            inputs = put(ONE, ['units', 0, 'chain', 3, 'inputs', key], 'x')
+            self.assertEqual(report(inputs)['refusal']['code'], 'INPUTS')
+            outputs = put(document(proven(ALPHA, 'build')), ['results', 0, 'outputs', key], 'x')
+            self.assertEqual(core.orchestrate(ONE, outputs)['refusal']['code'], 'OUTPUTS')
+            digests = put(document(proven(ALPHA, 'build')), ['results', 0, 'digests', key], digest('alpha'))
+            self.assertEqual(core.orchestrate(ONE, digests)['refusal']['code'], 'DIGESTS')
 
     def test_no_text_of_the_input_reaches_the_refusal_unless_it_is_a_plain_name(self):
         where = report(put(ONE, ['<script>\n' * 40], 1))['refusal']['where']
@@ -578,8 +601,8 @@ class TenCounterproofsTests(Case):
     def test_06_the_same_operation_again_is_not_a_second_one(self):
         results = proven(ALPHA, 'sign')
         once, twice = report(ONE, results), report(ONE, results + results[3:] + results[:1])
-        self.assertEqual((at(twice, 'alpha', 'sign')['repeats'], at(twice, 'alpha', 'build')['repeats'],
-                          twice['summary']['execution']['results']), (1, 1, {'accepted': 4, 'repeated': 2, 'refused': 0}))
+        self.assertEqual((at(twice, 'alpha', 'sign')['repeats'], at(twice, 'alpha', 'build')['repeats'], counted(twice)),
+                         (1, 1, (6, 4, 2, 0, 0)))
         strip = lambda value: [dict(record, repeats=0) for record in value['units'][0]['stages']]
         self.assertEqual((strip(twice), twice['units'][0]['next_action']), (strip(once), once['units'][0]['next_action']))
         # The same run and attempt saying two things is a contradiction, not a newer result.
@@ -605,8 +628,7 @@ class TenCounterproofsTests(Case):
                 self.assertEqual(of(result, 'alpha')['pending'], [
                     {'code': 'RECONCILE_UNKNOWN_STATE', 'stage': name}] + (
                     [{'code': 'PROMOTION_STANDS_WITHOUT_INDEPENDENT_READ', 'stage': name}] if name == STAGES[-1] else []))
-                self.assertEqual(result['summary']['execution']['results'],
-                                 {'accepted': STAGES.index(name) + 1, 'repeated': 0, 'refused': 0})
+                self.assertEqual(counted(result), (STAGES.index(name) + 1, STAGES.index(name) + 1, 0, 0, 0))
         # With every proof a success would bring, an unknown result is still unknown.
         full = report(ONE, but(proven(ALPHA, 'sign'), 'alpha', 'sign', status='UNKNOWN'))
         self.assertEqual((at(full, 'alpha', 'sign')['state'], acting(full)), ('UNKNOWN', []))
@@ -698,6 +720,37 @@ class ChainEdgeTests(Case):
         with self.subTest('a unit the plan does not have'):
             self.refused(report(ONE, proven(beta, 'build')), 'UNIT_NOT_IN_THE_PLAN', 'results')
 
+    def test_a_run_is_claimed_by_every_result_that_names_it_taken_or_not(self):
+        beta = unit('beta')
+        both = plan(ALPHA, beta)
+        stray = but(proven(beta, 'build'), 'beta', 'build', identity__run_id='1001', outputs__release_id='r1001-a1')
+        with self.subTest('a second attempt of another unit, itself not taken'):
+            found = report(both, proven(ALPHA, 'build') + proven(beta, 'build') + stray)
+            self.not_taken(found, 'beta', 'build', 'MULTIPLE_ATTEMPTS', 'RUN_CLAIMED_TWICE')
+            self.not_taken(found, 'alpha', 'build', 'RUN_CLAIMED_TWICE')
+            self.assertEqual(acting(found), [])
+        with self.subTest('a unit the plan did not select'):
+            blocked = plan(ALPHA, unit('delta', selected=False, reason='BLOCKED'))
+            found = report(blocked, proven(ALPHA, 'build') + [dict(proven(ALPHA, 'build')[0], unit='delta')])
+            self.not_taken(found, 'alpha', 'build', 'RUN_CLAIMED_TWICE')
+            self.assertEqual((acting(found), of(found, 'delta')['results_not_expected'], counted(found)),
+                             ([], 1, (2, 0, 0, 1, 1)))
+        with self.subTest('control: two units, two runs'):
+            self.assertEqual(len(acting(report(both, proven(ALPHA, 'build') + proven(beta, 'build')))), 2)
+
+    def test_every_result_given_is_counted_once(self):
+        results = proven(ALPHA, 'sign')
+        three = results[:1] + [proven(ALPHA, 'build', attempt=number)[0] for number in ('2', '3')]
+        self.assertEqual(counted(report(ONE, three)), (3, 0, 0, 3, 0))
+        conflict = results + failed(results, 'alpha', 'sign')[3:] + results[3:] + results[:1]
+        self.assertEqual(counted(report(ONE, conflict)), (7, 3, 2, 2, 0))
+        mixed = plan(ALPHA, unit('delta', selected=False, reason='NOTHING_TO_DO'))
+        found = report(mixed, unknown(results, 'alpha', 'sign') + proven(unit('delta'), 'scan'))
+        self.assertEqual(counted(found), (6, 4, 0, 0, 2))
+        for found in (report(ONE, three), report(ONE, conflict), found):
+            given, *parts = counted(found)
+            self.assertEqual(given, sum(parts))
+
     def test_one_run_is_one_dispatch(self):
         results = proven(ALPHA, 'register')
         same = report(ONE, but(results, 'alpha', 'register', identity__run_id='3001'))
@@ -765,7 +818,7 @@ class ChainEdgeTests(Case):
                                  previous=None, identity__source_sha=LATER, identity__workflow='approve-dev.yml'))
         self.not_taken(result, 'alpha', 'sign', 'DIGESTS_INCOMPLETE', 'EVIDENCE_MISSING', 'OUTPUT_MISSING',
                        'PREVIOUS_STATE_MISMATCH', 'SOURCE_SHA_MISMATCH', 'WORKFLOW_MISMATCH')
-        self.assertEqual(result['summary']['execution']['results'], {'accepted': 3, 'repeated': 0, 'refused': 1})
+        self.assertEqual(counted(result), (4, 3, 0, 1, 0))
 
     def test_every_combination_of_what_the_eight_stages_may_say(self):
         """The oracle is written apart from the core: the chain is proven up to the first result that is not a success."""
@@ -845,6 +898,58 @@ class BatchTests(Case):
         self.assertEqual(states(result, 'beta')[:4], ['PROVEN'] * 3 + ['NOT_STARTED'])
         self.assertEqual(acting(result), [('gamma', 'build', 'OPERATOR_AUTHORIZATION')])
 
+    def test_a_unit_of_a_batch_stopped_anywhere_in_its_chain_holds_the_whole_batch(self):
+        """A result ahead of its chain leaves a stage unknown beyond where the other unit is; the batch still stops."""
+        cases = [
+            ('promotion with a read of beta ahead', self.both('approve') + proven(self.beta)[7:], 'independent_read'),
+            ('approval with a promotion of beta ahead', self.both('register') + proven(self.beta, 'promote')[6:], 'promote'),
+            ('record with an approval of beta ahead', self.both('sign') + proven(self.beta)[5:6], 'approve'),
+            ('build with a scan of beta and no build', proven(self.beta, 'scan')[1:], 'scan'),
+            ('beta behind alpha, with a record and an approval ahead',
+             proven(self.alpha, 'approve') + proven(self.beta, 'publish') + proven(self.beta, 'approve')[4:], 'register'),
+        ]
+        for label, results, where in cases:
+            with self.subTest(label):
+                found = report(self.plan, results)
+                self.stopped(found, 'beta', 'STATE_UNKNOWN', where)
+                self.stopped(found, 'alpha', 'SET_STATE_UNKNOWN', where)
+                self.assertEqual(of(found, 'alpha')['stop']['units'], ['beta'])
+                self.assertIn({'code': 'RECONCILE_THE_SET', 'stage': where}, of(found, 'alpha')['pending'])
+                self.assertEqual(acting(found), [('gamma', 'build', 'OPERATOR_AUTHORIZATION')])
+        # A record of the batch that failed for beta stops the signature of alpha too.
+        found = report(self.plan, proven(self.alpha, 'publish') + failed(proven(self.beta, 'register'), 'beta', 'register'))
+        self.stopped(found, 'alpha', 'SET_FAILED', 'register')
+        self.assertEqual(acting(found), [('gamma', 'build', 'OPERATOR_AUTHORIZATION')])
+
+    def test_the_stop_of_a_batch_names_every_unit_that_holds_it(self):
+        three = batch('lote', 'alpha', 'beta', 'delta')
+        results = proven(three[0], 'build') + failed(proven(three[1], 'build'), 'beta', 'build') \
+            + unknown(proven(three[2], 'build'), 'delta', 'build')
+        found = report(plan(*three), results)
+        self.stopped(found, 'alpha', 'SET_STATE_UNKNOWN', 'build')
+        self.assertEqual(of(found, 'alpha')['stop']['units'], ['beta', 'delta'])
+        only_failed = report(plan(*three), results[:2] + proven(three[2], 'build'))
+        self.stopped(only_failed, 'alpha', 'SET_FAILED', 'build')
+        self.assertEqual((of(only_failed, 'alpha')['stop']['units'], of(only_failed, 'delta')['stop']['units']),
+                         (['beta'], ['beta']))
+
+    def test_one_operation_of_a_batch_is_released_for_all_its_units_or_for_none(self):
+        """An input one unit cannot resolve holds the operation the batch shares, not only that unit."""
+        receipt = {'from_stage': 'promote', 'output': 'receipt_sha256'}
+        a_plan = put(put(self.plan, ['units', 0, 'chain', 7, 'bindings', 'receipt'], receipt),
+                     ['units', 1, 'chain', 7, 'bindings', 'receipt'], receipt)
+        only_alpha = report(a_plan, but(self.both('promote'), 'alpha', 'promote', outputs__receipt_sha256='ab' * 32))
+        for name in ('alpha', 'beta'):
+            self.stopped(only_alpha, name, 'INPUT_UNRESOLVED', 'independent_read')
+            self.assertEqual((of(only_alpha, name)['stop']['units'], of(only_alpha, name)['stop']['inputs']),
+                             (['beta'], ['receipt']))
+        self.assertEqual(acting(only_alpha), [('gamma', 'build', 'OPERATOR_AUTHORIZATION')])
+        both = self.both('promote')
+        for name in ('alpha', 'beta'):
+            both = but(both, name, 'promote', outputs__receipt_sha256='ab' * 32)
+        self.assertEqual([action['units'] for action in report(a_plan, both)['summary']['execution']['actions']],
+                         [['gamma'], ['alpha', 'beta']])
+
     def test_the_failure_of_a_batch_does_not_reach_a_unit_outside_it(self):
         alone = report(plan(self.gamma), proven(self.gamma, 'sign'))
         for change in (failed, unknown):
@@ -900,11 +1005,34 @@ class BatchTests(Case):
                 self.assertEqual(result['summary']['promotion'], {'PROMOTED': [], 'PARTIAL': ['alpha']})
                 self.assertIn({'code': 'DECIDE_PARTIAL_PROMOTION', 'stage': 'promote'}, of(result, 'alpha')['pending'])
                 self.assertEqual(acting(result), [('gamma', 'build', 'OPERATOR_AUTHORIZATION')])
-        # The operator may read the release; the unit is complete and the promotion is still PARTIAL.
+        # The operator may read the release afterwards. The read is kept; the unit is never complete.
         read = report(self.plan, self.partial() + proven(self.alpha)[7:])
-        self.assertEqual((of(read, 'alpha')['state'], of(read, 'alpha')['promotion'], read['summary']['promotion']),
-                         ('COMPLETE', 'PARTIAL', {'PROMOTED': [], 'PARTIAL': ['alpha']}))
+        self.stopped(read, 'alpha', 'PARTIAL_PROMOTION', 'promote')
+        self.assertEqual((at(read, 'alpha', 'independent_read')['state'], of(read, 'alpha')['promotion'],
+                          read['summary']['promotion'], read['summary']['execution']['states']['COMPLETE']),
+                         ('PROVEN', 'PARTIAL', {'PROMOTED': [], 'PARTIAL': ['alpha']}, 0))
         self.assertIn({'code': 'DECIDE_PARTIAL_PROMOTION', 'stage': 'promote'}, of(read, 'alpha')['pending'])
+
+    def test_a_red_job_with_a_partial_attestation_never_offers_the_promotion_again(self):
+        """However the two units of a partial promotion are handed in, the promotion is not offered a second time."""
+        ways = [dict(status='SUCCEEDED', failure=None), dict(status='FAILED', failure='ERROR'),
+                dict(status='FAILED', failure='GATE_REFUSED'), dict(status='UNKNOWN', failure=None)]
+        checked = 0
+        for one, other in itertools.product(itertools.product(ways, core.OUTCOMES), repeat=2):
+            results = self.both('promote')
+            for name, (way, outcome) in (('alpha', one), ('beta', other)):
+                results = but(results, name, 'promote', outputs__attestation='PARTIAL', outputs__unit_outcome=outcome, **way)
+            found = report(self.plan, results)
+            self.assertEqual(acting(found), [('gamma', 'build', 'OPERATOR_AUTHORIZATION')])
+            self.assertEqual((found['summary']['promotion']['PROMOTED'], found['summary']['execution']['states']['COMPLETE']),
+                             ([], 0))
+            self.assertEqual([of(found, name)['state'] for name in ('alpha', 'beta')], ['STOPPED'] * 2)
+            checked += 1
+        self.assertEqual(checked, 400)
+        # Nor when only one of the two units of the red job is handed in.
+        half = report(self.plan, self.both('approve') + self.partial()[6:7])
+        self.assertEqual(acting(half), [('gamma', 'build', 'OPERATOR_AUTHORIZATION')])
+        self.stopped(half, 'beta', 'SET_RESULT_INCOMPLETE', 'promote')
 
     def test_partial_stops_a_unit_that_is_alone_too(self):
         result = report(ONE, but(proven(ALPHA, 'promote'), 'alpha', 'promote', outputs__attestation='PARTIAL'))
@@ -1060,7 +1188,7 @@ class ReplayTests(Case):
                          [REAL_SOURCE] * 4 + [REAL_LATER] * 3 + [REAL_READ])
         self.assertEqual([record['workflow_sha_is_the_source'] for record in entry['stages']], [True] * 4 + [False] * 4)
         self.assertEqual({record['identity']['source_sha'] for record in entry['stages']}, {REAL_SOURCE})
-        self.assertEqual(done['summary']['execution']['results'], {'accepted': 8, 'repeated': 0, 'refused': 0})
+        self.assertEqual(counted(done), (8, 8, 0, 0, 0))
 
     def test_the_inputs_the_core_resolves_are_the_ones_the_real_dispatches_were_given(self):
         value = lambda index: {name: binding['value'] for name, binding in
@@ -1357,6 +1485,19 @@ class CliTests(Case):
             code, _, _ = run_cli(put(ONE, ['environment'], 'HOM'), document([]), '--out', str(refused))
             self.assertEqual((code, json.loads(refused.read_text())['refusal']['code']), (3, 'ENVIRONMENT'))
 
+    def test_a_path_that_is_not_one_is_a_refusal_or_a_wrong_call_never_an_exception(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good = Path(folder) / 'good.json'
+            good.write_text(json.dumps(ONE))
+            out, err = io.StringIO(), io.StringIO()
+            code = core.main(['--plan', 'a\0b', '--results', str(good)], stdout=out, stderr=err)
+            self.assertEqual((code, json.loads(out.getvalue())['refusal']),
+                             (3, {'document': 'plan', 'code': 'UNREADABLE', 'where': 'plan'}))
+            out = io.StringIO()
+            code = core.main(['--plan', str(good), '--results', folder, '--out', 'a\0b'], stdout=out, stderr=err)
+            self.assertEqual((code, out.getvalue()), (2, ''))
+            self.assertEqual(sorted(path.name for path in Path(folder).iterdir()), ['good.json'])
+
     def test_the_file_is_the_program_the_request_names(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
@@ -1418,6 +1559,22 @@ class SweepTests(Case):
             if records and records[6]['state'] == 'PROVEN' and records[6]['outputs']['attestation'] == 'PROMOTED':
                 promoted.append(entry['unit'])
         self.assertEqual(found['summary']['promotion']['PROMOTED'], promoted)
+        # One operation is offered to every unit it covers, and none of them has a stage that failed or is not known.
+        entries = {entry['unit']: entry for entry in found['units']}
+        for entry in found['units']:
+            for name in (entry['next_action'] or {}).get('units', []):
+                other = entries[name]
+                self.assertEqual(other['next_action'] and other['next_action']['operation_key'],
+                                 entry['next_action']['operation_key'], (entry['unit'], name))
+                self.assertFalse([record['stage'] for record in other['stages'] if record['state'] != 'PROVEN'
+                                  and STAGES.index(record['stage']) < STAGES.index(entry['next_action']['stage'])])
+            if entry['batch'] is not None and entry['next_action'] is not None:
+                for other in found['units']:
+                    if other['batch'] == entry['batch']:
+                        self.assertFalse([record['stage'] for record in other['stages']
+                                          if record['state'] in ('FAILED', 'UNKNOWN')], (entry['unit'], other['unit']))
+        given, *parts = counted(found)
+        self.assertEqual(given, sum(parts))
         return found
 
     def test_no_single_edit_of_the_plan_or_of_the_results_breaks_the_core_or_skips_a_proof(self):
@@ -1433,6 +1590,37 @@ class SweepTests(Case):
                     accepted += found['accepted']
         self.assertGreater(edits, 12000)
         self.assertGreater(accepted, 100)
+
+    def test_random_histories_of_a_batch_and_two_other_units_never_skip_a_proof(self):
+        """Each unit stops at a random stage, then up to three results are dropped, changed or doubled. Seeded."""
+        alpha, beta = batch('lote', 'alpha', 'beta')
+        gamma, delta = unit('gamma'), unit('delta', selected=False, reason='BLOCKED')
+        a_plan, chance, offered = plan(alpha, beta, gamma, delta), random.Random(179), 0
+        changes = (lambda r: None, lambda r: dict(r, status='FAILED', failure='ERROR'),
+                   lambda r: dict(r, status='FAILED', failure='GATE_REFUSED'),
+                   lambda r: dict(r, status='UNKNOWN', evidence=None, outputs={}), lambda r: dict(r, evidence=None),
+                   lambda r: dict(r, digests=None), lambda r: dict(r, previous=None), lambda r: dict(r, outputs={}),
+                   lambda r: dict(r, identity=dict(r['identity'], attempt='2')),
+                   lambda r: dict(r, identity=dict(r['identity'], run_id='1001')),
+                   lambda r: dict(r, identity=dict(r['identity'], workflow_sha=LATER)),
+                   lambda r: dict(r, identity=dict(r['identity'], source_sha=LATER)))
+        for _ in range(6000):
+            results = []
+            for entry in (alpha, beta, gamma, unit('delta')):
+                results += proven(entry)[:chance.randrange(0, 9)]
+            for _ in range(chance.randrange(0, 4)):
+                if results:
+                    index = chance.randrange(len(results))
+                    changed = chance.choice(changes)(results[index])
+                    if changed is None:
+                        del results[index]
+                    elif chance.random() < 0.2:
+                        results.append(changed)
+                    else:
+                        results[index] = changed
+            found = self.check(a_plan, document(results))
+            offered += bool(found['summary']['execution']['actions'])
+        self.assertGreater(offered, 2000)
 
     def test_a_value_copied_from_another_place_of_the_same_document_does_not_either(self):
         """Edits that keep every form valid: each value of a result is tried in the same key of every other result."""

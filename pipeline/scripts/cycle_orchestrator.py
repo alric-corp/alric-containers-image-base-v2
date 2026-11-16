@@ -20,8 +20,9 @@ The plan interface, version 1 (every field is required; an unknown field is refu
 * plan: {schema_version: 1, environment: "DEV", source_sha, cycle, stages, stop_on, units}.
   source_sha is the commit the images are built from; cycle is the 64-hex key of the plan;
   stages is exactly STAGES, in order; stop_on is exactly the set STOPS.
-* unit: {unit, members, selected, reason, origin, batch, chain}. reason is one of REASONS and
-  selected is true exactly for ELIGIBLE. origin is {sha, run, attempt, evidence_sha256}: where
+* unit: {unit, members, selected, reason, origin, batch, chain}. members keep the order the plan
+  gives them, which is the one of the catalog. reason is one of REASONS and selected is true
+  exactly for ELIGIBLE. origin is {sha, run, attempt, evidence_sha256}: where
   the decision about the unit came from. batch is null, or a name two or more selected units
   share. chain is [] for a unit that is not selected and the eight stages otherwise.
 * stage of a chain: {stage, workflow, inputs, bindings}. inputs are the literal values the plan
@@ -57,16 +58,21 @@ Rules, each with what holds it and what it does not cover:
   result names, in previous, the run, the attempt and the evidence it consumed. Two attempts
   of one stage are not chosen between; the stage is UNKNOWN until the operator reconciles.
 * A run is one dispatch: the same run id in two stages, or in two units that do not share the
-  operation, is refused in every place it appears.
+  operation, is refused in every place it appears. Every result given claims its run, taken or
+  not, and so does a result of a unit the plan did not select.
 * The same result twice counts once. Two different results under one run and attempt are a
   contradiction. A stage that has any result is never offered again.
 * A result that cannot be trusted leaves its stage UNKNOWN, never NOT_STARTED: something may
   have run. UNKNOWN stops the unit and is never read as success or as failure.
 * A failure or an unknown state stops that unit only. Units of a batch are the exception the
   product makes: one run builds, scans and publishes them, with no build isolation, and one
-  release holds them, so every stage but sign is one operation for the whole batch.
+  release holds them, so every stage but sign is one operation for the whole batch. A batch
+  stops as one: a stage of any of its units that failed or is not known, wherever it is in the
+  chain, holds every unit of the batch, and one operation is offered for all the units it
+  covers or for none.
 * PARTIAL is never PROMOTED: a promotion that the attestation calls PARTIAL stops the unit
-  for the operator, promoted or not. A failed or unknown independent read leaves the promotion
+  for the operator, promoted or not, and whatever is read after it; such a unit is never
+  COMPLETE. A failed or unknown independent read leaves the promotion
   as it is: the core has no action that undoes or repeats one.
 
 Limits: plan and results are declarations of the caller, with no freshness proof and no lock;
@@ -168,11 +174,18 @@ def _require(condition, document, code, where):
         raise Refused(document, code, where)
 
 
+def _names(document, value, code, where):
+    """The keys of an object, sorted; a key that is not text is no key of the interface."""
+    _require(type(value) is dict, document, code, where)
+    _require(all(type(name) is str for name in value), document, code, where)
+    return sorted(value)
+
+
 def _fields(document, value, required, where):
-    _require(type(value) is dict, document, 'NOT_AN_OBJECT', where)
+    names = _names(document, value, 'NOT_AN_OBJECT', where)
     for name in required:
         _require(name in value, document, 'FIELD_MISSING', f'{where}.{name}')
-    for name in sorted(value, key=str):
+    for name in names:
         _require(name in required, document, 'FIELD_UNKNOWN', f'{where}.{_label(name)}')
 
 
@@ -204,11 +217,10 @@ def _plan_stage(value, where):
     where = f'{where} stage {stage}'
     _require(_is(WORKFLOW, value['workflow']), 'plan', 'WORKFLOW', where)
     inputs, bindings = value['inputs'], value['bindings']
-    _require(type(inputs) is dict and type(bindings) is dict, 'plan', 'INPUTS', where)
-    for name in sorted(inputs, key=str):
+    for name in _names('plan', inputs, 'INPUTS', where):
         _require(_is(INPUT, name) and (type(inputs[name]) is bool or _is(TEXT, inputs[name])),
                  'plan', 'INPUTS', f'{where} input {_label(name)}')
-    for name in sorted(bindings, key=str):
+    for name in _names('plan', bindings, 'INPUTS', where):
         place = f'{where} binding {_label(name)}'
         _require(_is(INPUT, name), 'plan', 'INPUTS', place)
         _require(name not in inputs, 'plan', 'INPUT_DEFINED_TWICE', place)
@@ -316,10 +328,9 @@ def _result(value, plan):
         _fields('results', evidence, EVIDENCE_FIELDS, f'{where} evidence')
         _require(_is(HASH, evidence['sha256']) and _is(TEXT, evidence['origin']), 'results', 'EVIDENCE', where)
     outputs = value['outputs']
-    _require(type(outputs) is dict, 'results', 'OUTPUTS', where)
-    for name in sorted(outputs, key=str):
+    for name in _names('results', outputs, 'OUTPUTS', where):
         place = f'{where} output {_label(name)}'
-        _require(type(name) is str and name in OUTPUTS[stage][0] + OUTPUTS[stage][1],
+        _require(name in OUTPUTS[stage][0] + OUTPUTS[stage][1],
                  'results', 'OUTPUT_UNKNOWN', place)
         _require(_is(FORMS[name], outputs[name]), 'results', 'OUTPUT_FORM', place)
     return {'unit': value['unit'], 'stage': stage, 'status': value['status'], 'failure': failure,
@@ -365,20 +376,23 @@ def _candidate(found):
     return entry
 
 
-def _across(plan, candidates):
-    """Reasons that come from comparing results of different stages and units."""
+def _across(plan, found, candidates):
+    """Reasons that come from comparing results of different stages and units.
+
+    A run is claimed by every result that names it: the ones not taken and the ones of units the
+    plan did not select claim it too.
+    """
     owners = {}
+    for (name, stage), results in found.items():
+        group = BUILD_GROUP[0] if stage in BUILD_GROUP else stage
+        for result in results:
+            owners.setdefault(result['identity']['run_id'], set()).add((group, tuple(participants(plan, name, stage))))
     for (name, stage), entry in candidates.items():
-        if entry['result'] is not None:
-            group = BUILD_GROUP[0] if stage in BUILD_GROUP else stage
-            owners.setdefault(entry['result']['identity']['run_id'], set()).add(
-                (group, tuple(participants(plan, name, stage))))
-    for (name, stage), entry in candidates.items():
+        if any(len(owners[result['identity']['run_id']]) > 1 for result in found[name, stage]):
+            entry['reasons'].append('RUN_CLAIMED_TWICE')
         result = entry['result']
         if result is None:
             continue
-        if len(owners[result['identity']['run_id']]) > 1:
-            entry['reasons'].append('RUN_CLAIMED_TWICE')
         others = [candidates[other, stage]['result'] for other in participants(plan, name, stage)]
         others = [other for other in others if other is not None]
         if any(other['identity'] != result['identity'] for other in others):
@@ -477,8 +491,7 @@ def _own_stop(records):
         if record['state'] == 'UNKNOWN':
             return {'reason': 'STATE_UNKNOWN', 'stage': record['stage'], 'units': []}
     promote = records[STAGES.index('promote')]
-    if promote['state'] == 'PROVEN' and promote['outputs']['attestation'] == 'PARTIAL' \
-            and records[-1]['state'] == 'NOT_STARTED':
+    if promote['state'] == 'PROVEN' and promote['outputs']['attestation'] == 'PARTIAL':
         return {'reason': 'PARTIAL_PROMOTION', 'stage': 'promote', 'units': []}
     return None
 
@@ -493,32 +506,8 @@ def _value(unit, record, output):
     return record['outputs'].get(output)
 
 
-def _decide(plan, unit, states):
-    """State, stop, wait and next action of one selected unit; states holds every unit's records."""
-    records = states[unit['unit']]
-    stop = _own_stop(records)
-    if stop is not None:
-        return 'STOPPED', stop, [], None
-    if records[-1]['state'] == 'PROVEN':
-        return 'COMPLETE', None, [], None
-    index = next(i for i, record in enumerate(records) if record['state'] == 'NOT_STARTED')
-    stage = STAGES[index]
-    together = participants(plan, unit['unit'], stage)
-    # The units this stage runs with, and the ones the stage before ran with: where each of them
-    # is behind this unit. A unit with no batch has only itself here, and is never behind itself.
-    needed = sorted(set(together) | set(participants(plan, unit['unit'], STAGES[index - 1]))) if index else together
-    behind = {other: next(record for record in states[other][:index] if record['state'] != 'PROVEN')
-              for other in needed if any(record['state'] != 'PROVEN' for record in states[other][:index])}
-    for state, reason in (('FAILED', 'SET_FAILED'), ('UNKNOWN', 'SET_STATE_UNKNOWN')):
-        held = [other for other in needed if other in behind and behind[other]['state'] == state]
-        if held:
-            first = min(STAGES.index(behind[other]['stage']) for other in held)
-            return 'STOPPED', {'reason': reason, 'stage': STAGES[first], 'units': held}, [], None
-    held = [other for other in together if states[other][index]['state'] != 'NOT_STARTED']
-    if held:
-        return 'STOPPED', {'reason': 'SET_RESULT_INCOMPLETE', 'stage': stage, 'units': held}, [], None
-    if behind:
-        return 'WAITING_FOR_SET', None, sorted(behind), None
+def _bound(unit, records, stage):
+    """The inputs of a stage bound to earlier results of one unit, and the ones no result brought."""
     planned, bindings, missing = unit['chain'][stage], {}, []
     for name in sorted(planned['bindings']):
         binding = planned['bindings'][name]
@@ -529,8 +518,43 @@ def _decide(plan, unit, states):
         bindings[name] = {'from_stage': binding['from_stage'], 'output': binding['output'], 'value': value,
                           'run_id': source['identity']['run_id'], 'attempt': source['identity']['attempt'],
                           'evidence_sha256': source['evidence']['sha256']}
+    return bindings, missing
+
+
+def _decide(plan, unit, states):
+    """State, stop, wait and next action of one selected unit; states holds every unit's records."""
+    name = unit['unit']
+    records = states[name]
+    stop = _own_stop(records)
+    if stop is not None:
+        return 'STOPPED', stop, [], None
+    if records[-1]['state'] == 'PROVEN':
+        return 'COMPLETE', None, [], None
+    # A batch stops as one: a stage of any of its units that failed or is not known, wherever it
+    # is in the chain, holds the others. A unit with no batch has only itself here.
+    batch = participants(plan, name, STAGES[0])
+    bad = {other: next(record for record in states[other] if record['state'] in ('FAILED', 'UNKNOWN'))
+           for other in batch if any(record['state'] in ('FAILED', 'UNKNOWN') for record in states[other])}
+    if bad:
+        reason = 'SET_STATE_UNKNOWN' if any(record['state'] == 'UNKNOWN' for record in bad.values()) else 'SET_FAILED'
+        first = min(STAGES.index(record['stage']) for record in bad.values())
+        return 'STOPPED', {'reason': reason, 'stage': STAGES[first], 'units': sorted(bad)}, [], None
+    index = next(i for i, record in enumerate(records) if record['state'] == 'NOT_STARTED')
+    stage = STAGES[index]
+    together = participants(plan, name, stage)
+    held = [other for other in together if states[other][index]['state'] != 'NOT_STARTED']
+    if held:
+        return 'STOPPED', {'reason': 'SET_RESULT_INCOMPLETE', 'stage': stage, 'units': held}, [], None
+    behind = [other for other in batch if any(record['state'] != 'PROVEN' for record in states[other][:index])]
+    if behind:
+        return 'WAITING_FOR_SET', None, behind, None
+    # One operation is released for every unit it covers or for none of them.
+    bound = {other: _bound(plan['units'][other], states[other], stage) for other in together}
+    missing = sorted({entry for _, lacking in bound.values() for entry in lacking})
     if missing:
-        return 'STOPPED', {'reason': 'INPUT_UNRESOLVED', 'stage': stage, 'units': [], 'inputs': missing}, [], None
+        return 'STOPPED', {'reason': 'INPUT_UNRESOLVED', 'stage': stage, 'inputs': missing,
+                           'units': [other for other in together if bound[other][1]]}, [], None
+    planned, bindings = unit['chain'][stage], bound[name][0]
     collect = stage in BUILD_GROUP[1:]
     last = records[index - 1] if index else None
     action = {
@@ -585,7 +609,7 @@ def _digest_of_inputs(plan, results):
 
 def _empty_summary():
     return {'execution': {'units': 0, 'selected': 0, 'states': {}, 'actions': [],
-                          'results': {'accepted': 0, 'repeated': 0, 'refused': 0}},
+                          'results': {'given': 0, 'accepted': 0, 'repeated': 0, 'refused': 0, 'not_expected': 0}},
             'stops': [], 'pending': [], 'promotion': {'PROMOTED': [], 'PARTIAL': []}}
 
 
@@ -596,7 +620,7 @@ def _report(plan, results):
         found[result['unit'], result['stage']].append(result)
     selected = [name for name in names if plan['units'][name]['selected']]
     candidates = {(name, stage): _candidate(found[name, stage]) for name in selected for stage in STAGES}
-    _across(plan, candidates)
+    _across(plan, found, candidates)
     states = {name: _records(plan, plan['units'][name], candidates) for name in selected}
     summary = _empty_summary()
     execution = summary['execution']
@@ -628,11 +652,16 @@ def _report(plan, results):
         if action is not None:
             actions[action['operation_key']] = {key: action[key] for key in (
                 'operation_key', 'action', 'stage', 'workflow', 'units', 'requires')}
+        # Every result given is counted once: taken as the result of its stage, a repeat of one
+        # already given, refused, or of a unit the plan did not select.
+        counted = execution['results']
+        counted['not_expected'] += unexpected
         for record in records:
-            execution['results']['repeated'] += record['repeats']
-            if record['identity'] is not None or record['reasons']:
-                execution['results']['refused' if record['reasons'] and record['reasons'] != ['RESULT_UNKNOWN']
-                                     else 'accepted'] += 1
+            taken = int(record['identity'] is not None and record['reasons'] in ([], ['RESULT_UNKNOWN']))
+            counted['accepted'] += taken
+            counted['repeated'] += record['repeats']
+            counted['refused'] += len(found[name, record['stage']]) - record['repeats'] - taken
+    execution['results']['given'] = len(results)
     execution['units'], execution['selected'] = len(names), len(selected)
     execution['actions'] = [actions[key] for key in sorted(
         actions, key=lambda key: (STAGES.index(actions[key]['stage']), actions[key]['units']))]
@@ -677,7 +706,7 @@ def load(path, document):
     try:
         with open(path, 'rb') as stream:
             data = stream.read()
-    except OSError:
+    except (OSError, ValueError):
         raise Refused(document, 'UNREADABLE', document) from None
     try:
         return json.loads(data.decode('utf-8'), object_pairs_hook=_pairs, parse_constant=_constant)
@@ -708,7 +737,7 @@ def main(argv=None, *, stdout=None, stderr=None):
         try:
             with open(args.out, 'x', encoding='utf-8') as stream:
                 stream.write(text)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             stderr.write(f'cycle_orchestrator: the report was not written: {type(error).__name__}\n')
             return 2
     return 0 if report['accepted'] else 3
