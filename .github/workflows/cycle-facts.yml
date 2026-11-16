@@ -106,6 +106,7 @@ jobs:
               raise SystemExit('installed revision differs from the checked-out commit')
           print('core installation verified at ' + expected)
           PY
+          echo "$venv/bin" >> "$GITHUB_PATH"
 
       - name: Collect and validate cycle facts
         id: facts
