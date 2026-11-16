@@ -10,8 +10,9 @@ Dry-run is the default: the command line prepares and reports, offline, unless o
 for more. Importing the module has no effect. Every read and every dispatch goes through an
 object (`Reader`, `Transport`); the real ones (`HttpReader`, `HttpTransport`) use the standard
 library, as the other HTTP client of this repository does, and are built only by the options
-that name them: `--read` and `--run` read with GET only, `--reconcile` reads again an earlier
-attempt, and `--execute` sends one dispatch, guarded as described below. The credential is the
+that name them: `--read` and `--run` read with GET only, and `--reconcile` reads again an
+earlier attempt. The command line never dispatches: `--execute` is refused, because nothing
+the adapter can read is a verifiable authorization (see Authorization). The credential is the
 token of the environment (`GITHUB_TOKEN`, or `GH_TOKEN`), read when a request is about to
 leave; it is never taken from a step, an argument or a file, and never written anywhere.
 
@@ -43,11 +44,20 @@ What each part guarantees, by which mechanism, and what it does not cover:
   commit, the event, the title, the time of creation against the window of the call, the
   triggering actor when the credential can name itself, and the run ids that existed before.
   More than one candidate, or none, is ambiguity, never a licence to send again.
-- Authorization. The library asks the caller's authorizer twice, the second time immediately
-  before the dispatch. The command line's authorizer reads the record of the Owner's decision
-  from the item, both times: an unedited OWNER_DECISION comment of the repository that names
-  the exact key. Not covered: it shows that the record exists and names this request, not who
-  typed it; every actor of the project posts with one account.
+- Authorization. The adapter builds no authorization and takes none from what it reads. The
+  library asks the authorizer of its caller twice, the second time immediately before the
+  dispatch, and that caller answers for the real decision. The command line has no such
+  caller, so autonomous execution is closed: the operator who is trusted today dispatches the
+  prepared request under the real authorization. A record of an Owner decision can be read
+  (`--read --decision`) to say whether it binds a key: an unedited OWNER_DECISION comment of
+  the repository whose decision does not refuse and whose field `dispatch_autorizado` is the
+  exact key. That reading is never an authorization: the accounts of the project are shared
+  with agents, so a record shows that it exists, not that a person decided.
+- One operator per destination. The journal is the memory of one operator and never the
+  exclusion between two: two journals would let two operators through. What stands between
+  operators is read from the service, the runs that exist and the group of the destination,
+  before the dispatch and again after it, and a reading is not a lock. This is one more reason
+  the command line does not execute.
 - Exclusion by destination. Every workflow that writes to a destination shares one concurrency
   group with `queue: single` semantics: at most one pending run, and a newer one cancels it. The
   adapter dispatches only when no run of the group is active, and refuses to run while its own
@@ -156,6 +166,15 @@ DISPATCH_PATH = (r'/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+'
                  r'/actions/workflows/[a-z0-9][a-z0-9-]*\.yml/dispatches')
 DECISION_MARKER = r'<!-- factory-distroless:v1 msg=OWNER_DECISION task=[A-Za-z0-9._-]+ sha=[0-9a-f]{40} -->'
 DECISION_AUTHORS = ('MEMBER', 'OWNER')
+# The record of a decision, in the grammar the handoff parser of this repository reads: the
+# header on the second line, then the block of `- name: value` fields. The decision must be
+# one of the protocol that does not refuse, and one field must say, by its name, that the
+# dispatch is authorized, with the key as its whole value. Prose is never read as assent.
+DECISION_HEADER = '## HANDOFF — OWNER_DECISION'
+DECISION_FIELD = 'dispatch_autorizado'
+DECISIONS = ('aceite', 'rejeicao', 'mudanca_de_escopo', 'excecao_contratual', 'publicacao',
+             'operacao_aws', 'cutover', 'confirmacao_de_parecer')
+DECISIONS_THAT_REFUSE = ('rejeicao',)
 ACTIVE_STATUSES = ('in_progress', 'pending', 'queued', 'requested', 'waiting')
 
 NOT_VERIFIED = (
@@ -1219,16 +1238,46 @@ def _intact(dispatch):
         return False
 
 
-class OwnerDecision:
-    """The authorizer of the command line: the record of the Owner's decision, read from the item.
+_FIELD = re.compile(r'- ([a-z][a-z0-9_]*): (\S.*)')
 
-    It authorizes a dispatch only when the comment it was given is an OWNER_DECISION record of
-    the repository, written by a member, never edited, and names the exact key of the dispatch.
-    It is read each time it is asked, and the second read must find the bytes of the first.
-    The answer carries when the record was written, so `execute` can refuse a decision that is
-    not newer than a run it would repeat: a record is not a licence for a second dispatch.
-    Not covered: who typed the record (the project posts with one account), and an attempt
-    that left no run and is recorded in a journal the operator no longer names.
+
+def _decision_fields(text):
+    """The field block of the record of an Owner decision, or None when it is not one.
+
+    Read as the handoff parser of this repository reads it: the header on the second line,
+    blank lines, then `- name: value` lines up to the first line that is not a field. A field
+    given twice is not a record the adapter reads.
+    """
+    lines = text.split('\n')
+    if len(lines) < 2 or lines[1] != DECISION_HEADER:
+        return None
+    index, fields = 2, {}
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    while index < len(lines):
+        field = _FIELD.fullmatch(lines[index].rstrip())
+        if not field:
+            break
+        if field[1] in fields:
+            return None
+        value = field[2].strip()
+        fields[field[1]] = value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '`' else value
+        index += 1
+    return fields
+
+
+class DecisionRecord:
+    """A reading of the record of an Owner decision: whether it binds one dispatch. Not an authorizer.
+
+    A record binds a dispatch when the comment is an OWNER_DECISION record of the repository,
+    written by a member, never edited, whose decision does not refuse and whose field
+    `dispatch_autorizado` is the exact key, which names the workflow, the ref, the inputs, the
+    units and the destination. A mention of the key elsewhere in the record, a refusal or a
+    pending decision binds nothing. Read twice, it must be the same bytes both times.
+
+    It is deliberately not an authorizer: its answer has no `authorized` field, so `execute`
+    reads it as a refusal. The accounts of the project are shared with agents, and a record
+    shows that it exists and what it binds, never that a person decided.
     """
 
     def __init__(self, reader, repository, comment_id):
@@ -1249,15 +1298,20 @@ class OwnerDecision:
             return 'the decision record was not written by a member of the repository'
         if body['created_at'] != body.get('updated_at'):
             return 'the decision record was edited after it was written'
-        if not _full(SHA256, key) or not re.search(r'(?<![0-9a-f])' + key + r'(?![0-9a-f])', text):
-            return 'the decision record does not name the key of this dispatch'
+        fields = _decision_fields(text)
+        if fields is None:
+            return 'the comment is not an OWNER_DECISION record'
+        if fields.get('decisao') not in DECISIONS or fields['decisao'] in DECISIONS_THAT_REFUSE:
+            return 'the decision record carries no decision, or one that refuses'
+        if not _full(SHA256, key) or fields.get(DECISION_FIELD) != key:
+            return 'the decision record does not bind the key of this dispatch'
         seen = hashlib.sha256(text.encode('utf-8')).hexdigest()
         if self.seen not in (None, seen):
             return 'the decision record changed between two reads'
         self.seen = seen
         return None
 
-    def __call__(self, dispatch):
+    def binds(self, dispatch):
         key = _object(dispatch).get('key')
         state, body = _get(self.reader, f'/repos/{self.repository}/issues/comments/{self.comment_id}')
         if state != 'OK':
@@ -1266,7 +1320,8 @@ class OwnerDecision:
             reason = self._refusal(body, key)
             decided = _epoch(body['created_at']) if reason is None else None
         self.reasons.append(reason)
-        return {'authorized': reason is None, 'key': key, 'reason': reason, 'decided_at': decided}
+        return {'binds': reason is None, 'key': key, 'reason': reason, 'decided_at': decided,
+                'is_an_authorization': False}
 
 
 def _epoch(text):
@@ -1423,7 +1478,7 @@ def _result(dispatch):
     return {'key': _object(dispatch).get('key'), 'outcome': None, 'reason': None,
             'repetition': 'ALLOWED', 'dispatch_calls': 0, 'run': None, 'correlation': None,
             'candidates': [], 'identity': None, 'response': None, 'window': None, 'actor': None,
-            'journal': None}
+            'journal': None, 'destination_after': None}
 
 
 def _as_prepared(dispatch, directory):
@@ -1467,7 +1522,9 @@ def execute(dispatch, transport, reader, context, authorize, journal=None, clock
 
     The attempt is recorded in `journal` before the request leaves, and a key that already has a
     recorded attempt is not sent: an ambiguous result therefore blocks repetition for whoever
-    shares the journal. `clock` dates the window of the call; `wait` is called between reads.
+    shares the journal. The journal is not what keeps a second operator out: that is read from
+    the service before the dispatch and again after it (`destination_after`), and is not a
+    lock. `clock` dates the window of the call; `wait` is called between reads.
 
     The result has `outcome` and `repetition`. `repetition` is ALLOWED only when the adapter can
     show that this call sent nothing and no earlier attempt is recorded; after the dispatch call
@@ -1571,6 +1628,13 @@ def execute(dispatch, transport, reader, context, authorize, journal=None, clock
         dispatch, reader, record, response, _polls(context), wait)
     result['identity'] = result_identity(dispatch, result['run']) if outcome in (
         'DISPATCHED', 'RECONCILED_BY_LISTING') else None
+    # Another operator is not kept out by a journal: what the group of the destination shows
+    # after the dispatch is read and said, so a second run in it is seen, not presumed absent.
+    after = destination_state(reader, repository, exclusion)
+    own = result['identity']['run_id'] if result['identity'] else None
+    result['destination_after'] = {
+        'state': after['state'],
+        'other_active_runs': [row['id'] for row in after['active'] if row['id'] != own]}
     try:
         journal.finish(key, {'key': key, 'outcome': outcome, 'reason': reason,
                              'response': result['response'], 'window': result['window'],
@@ -1686,7 +1750,7 @@ def recurrence_facts(reader, repository, workflows):
 
 
 # ---------------------------------------------------------------------------------------------
-# Command line. Dry-run and offline unless an option asks for a read or for the dispatch.
+# Command line. Dry-run and offline unless an option asks for a read. It never dispatches.
 # ---------------------------------------------------------------------------------------------
 
 def _refused_report(code, detail):
@@ -1725,28 +1789,24 @@ def main(argv=None, opener=None, clock=None, wait=None):
     """The command line. `opener`, `clock` and `wait` exist so a test can replace the connection,
     the clock and the pause; a real invocation passes none of them."""
     parser = argparse.ArgumentParser(
-        description='Prepare, in dry-run, the workflow dispatches of resolved steps of the cycle; '
-                    'read runs; and, only when asked and authorized, send one dispatch.')
+        description='Prepare, in dry-run, the workflow dispatches of resolved steps of the cycle, '
+                    'and read runs. This command never dispatches.')
     parser.add_argument('--steps', help='JSON document of resolved steps')
     parser.add_argument('--out', help='file to write the output to; standard output when absent')
     parser.add_argument('--workflows', help='directory of the workflow files; this checkout by default')
     parser.add_argument('--read', action='store_true',
                         help='also read, with GET only, the state each prepared dispatch would meet')
+    parser.add_argument('--decision', type=int,
+                        help='with --read: id of an OWNER_DECISION comment, to say which keys it binds')
     parser.add_argument('--run', type=int, help='read one run by its id, with GET only')
     parser.add_argument('--attempt', type=int, help='the attempt of --run; its current one when absent')
     parser.add_argument('--source-sha', help='with --run: check the run as the build origin of this commit')
     parser.add_argument('--execute', action='store_true',
-                        help='send one dispatch: needs --key, --decision and --journal')
+                        help='refused: autonomous execution is closed; the operator dispatches')
     parser.add_argument('--reconcile', action='store_true',
                         help='read again a recorded attempt: needs --key and --journal; sends nothing')
-    parser.add_argument('--key', help='the step_sha256 of the one prepared step to act on')
-    parser.add_argument('--decision', type=int,
-                        help='id of the OWNER_DECISION comment that names the key')
-    parser.add_argument('--journal', help='existing directory where attempts are recorded')
-    parser.add_argument('--holding-group', action='append', default=[],
-                        help='a concurrency group the caller holds while it runs this command')
-    parser.add_argument('--acknowledge-run', action='append', default=[], type=int,
-                        help='an earlier run with the same title that the action knows about')
+    parser.add_argument('--key', help='with --reconcile: the step_sha256 of one prepared step')
+    parser.add_argument('--journal', help='with --reconcile: directory where the attempt was recorded')
     parser.add_argument('--polls', type=int, default=5, help='reads to wait for a new run to be listed')
     parser.add_argument('--timeout', type=int, default=CLIENT_TIMEOUT, help='seconds per call of the client')
     arguments = parser.parse_args(argv)
@@ -1758,6 +1818,8 @@ def main(argv=None, opener=None, clock=None, wait=None):
         parser.error('--read, --execute and --reconcile exclude each other')
     if arguments.reconcile and not (arguments.key and arguments.journal):
         parser.error('--reconcile needs --key and --journal')
+    if arguments.decision is not None and not arguments.read:
+        parser.error('--decision is read with --read and authorizes nothing')
     if not 1 <= arguments.timeout <= 600 or not 1 <= arguments.polls <= 60:
         parser.error('--timeout is 1 to 600 seconds and --polls is 1 to 60')
 
@@ -1766,9 +1828,11 @@ def main(argv=None, opener=None, clock=None, wait=None):
     status = None
     if arguments.run is not None:
         output, status = _observe_command(arguments, HttpReader(opener, None, arguments.timeout), directory)
-    elif arguments.execute and not (arguments.key and arguments.decision and arguments.journal):
-        output = _refused_report('execution_refused', 'a dispatch needs the explicit context: '
-                                 '--key, --decision and --journal')
+    elif arguments.execute:
+        # No transport and no authorizer are built here: nothing this command can read is a
+        # verifiable authorization. The operator dispatches the prepared request.
+        output = _refused_report('execution_closed', 'autonomous execution is closed: prepare with '
+                                 '--steps, and the operator dispatches under the real authorization')
     else:
         try:
             document = json.loads(Path(arguments.steps).read_text(encoding='utf-8'))
@@ -1776,38 +1840,31 @@ def main(argv=None, opener=None, clock=None, wait=None):
             output = _refused_report('steps_not_readable', type(error).__name__)
         else:
             output = prepare_document(document, directory)
-    live = arguments.read or arguments.execute or arguments.reconcile
-    if status is None and output['accepted'] and live:
+    if status is None and output['accepted'] and (arguments.read or arguments.reconcile):
         reader = HttpReader(opener, None, arguments.timeout)
         prepared = {step['step_sha256']: step['dispatch'] for step in output['steps']}
         if arguments.read:
             output['mode'] = 'dry-run with reads'
             output['live'] = [read_state(prepared[key], reader) for key in output['sequence']]
             output['recurrence'] = recurrence_facts(reader, REPOSITORY, Workflows(directory))
+            if arguments.decision is not None:
+                record = DecisionRecord(reader, REPOSITORY, arguments.decision)
+                output['decision_record'] = {
+                    'comment': arguments.decision, 'is_an_authorization': False,
+                    'keys': [record.binds(prepared[key]) for key in output['sequence']]}
             output['reads'] = len(reader.calls)
         elif arguments.key not in prepared:
             output = _refused_report('key_not_prepared', 'the key is not a prepared step of the document')
         else:
             dispatch = prepared[arguments.key]
-            context = {'execute': True, 'workflows': directory, 'holding_groups': arguments.holding_group,
-                       'acknowledged_prior_runs': arguments.acknowledge_run, 'polls': arguments.polls}
-            journal = FileJournal(arguments.journal)
-            if arguments.execute:
-                transport = HttpTransport(opener, None, arguments.timeout)
-                result = execute(dispatch, transport, reader, context,
-                                 OwnerDecision(reader, REPOSITORY, arguments.decision),
-                                 journal, clock, pause)
-                sent = transport.calls
-            else:
-                result, sent = reconcile(dispatch, reader, journal, context, clock, pause), 0
-            output = {'adapter': 'cycle_actions_adapter', 'schema': SCHEMA,
-                      'mode': 'execute' if arguments.execute else 'reconcile',
+            context = {'workflows': directory, 'polls': arguments.polls}
+            result = reconcile(dispatch, reader, FileJournal(arguments.journal), context, clock, pause)
+            output = {'adapter': 'cycle_actions_adapter', 'schema': SCHEMA, 'mode': 'reconcile',
                       'repository': REPOSITORY, 'api_version': API_VERSION, 'key': arguments.key,
-                      'decision': arguments.decision if arguments.execute else None,
                       'would_send': dispatch['would_send'], 'result': result,
-                      'reads': len(reader.calls), 'dispatches_sent': sent}
-            # 0: one run is identified; `correlation` says how. 3: this call sent nothing and no
-            # attempt is recorded. 4: an attempt exists and no single run is identified.
+                      'reads': len(reader.calls), 'dispatches_sent': 0}
+            # 0: one run is identified; `correlation` says how. 3: no attempt is recorded.
+            # 4: an attempt exists and no single run is identified.
             confirmed = result['outcome'] in ('DISPATCHED', 'RECONCILED_BY_LISTING')
             status = 0 if confirmed else 4 if result['repetition'] == 'BLOCKED' else 3
     if status is None:

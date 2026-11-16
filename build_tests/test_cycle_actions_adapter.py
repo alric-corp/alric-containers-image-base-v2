@@ -231,7 +231,7 @@ class DryRunByDefaultTests(unittest.TestCase):
 
 
 class ExecutionOptionRefusedTests(unittest.TestCase):
-    """Counter-proof 2: the execution option alone is refused; it needs its explicit context."""
+    """Counter-proof 2: the execution option of the command line is refused: execution is closed."""
 
     def run_cli(self, *arguments):
         out = io.StringIO()
@@ -246,7 +246,7 @@ class ExecutionOptionRefusedTests(unittest.TestCase):
             status, report = self.run_cli('--steps', str(steps), '--execute')
             self.assertEqual(status, 3)
             self.assertFalse(report['accepted'])
-            self.assertEqual(report['document_refusals'][0]['code'], 'execution_refused')
+            self.assertEqual(report['document_refusals'][0]['code'], 'execution_closed')
             self.assertEqual((report['steps'], report['summary']['dispatches_sent']), ([], 0))
             status, report = self.run_cli('--steps', str(steps))
             self.assertEqual((status, report['summary']['prepared']), (0, 1))
@@ -1662,10 +1662,18 @@ def credential():
     return TOKEN
 
 
+def decision_text(key, decisao='aceite', fields=None, prose='Registro:\n- janela e escopo como decididos.\n'):
+    """The body of an OWNER_DECISION record in the grammar of the project, authorizing `key`."""
+    lines = ['- decisao: ' + decisao, '- registrado_por: Kiro Worker',
+             '- referencia: decisão do Owner citada por referência', '- dispatch_autorizado: ' + key]
+    lines = lines if fields is None else fields
+    return ('<!-- factory-distroless:v1 msg=OWNER_DECISION task=KI-21 sha=' + SOURCE + ' -->\n'
+            '## HANDOFF — OWNER_DECISION\n\n' + '\n'.join(lines) + '\n\n' + prose)
+
+
 def decision(key, **over):
-    """The fields of a real OWNER_DECISION comment the authorizer reads, naming `key`."""
-    body = ('<!-- factory-distroless:v1 msg=OWNER_DECISION task=KI-21 sha=' + SOURCE + ' -->\n'
-            '## HANDOFF — OWNER_DECISION\n\n- dispatch authorized, key ' + key + '\n')
+    """The fields of a real OWNER_DECISION comment the authorizer reads, authorizing `key`."""
+    body = decision_text(key)
     return dict({'id': DECISION, 'body': body, 'author_association': 'MEMBER',
                  'issue_url': f'https://api.github.com/repos/{R}/issues/187',
                  'created_at': '2026-11-14T19:00:00Z', 'updated_at': '2026-11-14T19:00:00Z'}, **over)
@@ -1804,7 +1812,7 @@ class RealReaderTests(unittest.TestCase):
             again.FileJournal('/nonexistent')
         http = FakeHttp()
         adapter.HttpReader(http, credential), adapter.HttpTransport(http, credential)
-        adapter.OwnerDecision(adapter.HttpReader(http, credential), R, 1)
+        adapter.DecisionRecord(adapter.HttpReader(http, credential), R, 1)
         self.assertEqual(http.commands, [])
 
 
@@ -2311,8 +2319,8 @@ class ReconcileTests(unittest.TestCase):
         self.assertIn('not the one that was prepared', result['reason'])
 
 
-class OwnerDecisionTests(unittest.TestCase):
-    """The authorizer of the command line: the record of the Owner's decision, read twice."""
+class DecisionRecordTests(unittest.TestCase):
+    """The record of an Owner decision can be read for what it binds. It is never an authorization."""
 
     def setUp(self):
         self.dispatch = dispatch_of(step())
@@ -2321,20 +2329,35 @@ class OwnerDecisionTests(unittest.TestCase):
 
     def ask(self, comment, times=1):
         reader = FakeReader({self.path: comment})
-        authorize = adapter.OwnerDecision(reader, R, DECISION)
-        answers = [authorize(self.dispatch) for _ in range(times)]
+        record = adapter.DecisionRecord(reader, R, DECISION)
+        answers = [record.binds(self.dispatch) for _ in range(times)]
         self.assertEqual([path for path, _ in reader.calls], [self.path] * times)
         return answers[-1]
 
-    def test_a_record_that_names_the_key_authorizes_exactly_that_dispatch(self):
-        self.assertEqual(self.ask((200, decision(self.key))),
-                         {'authorized': True, 'key': self.key, 'reason': None, 'decided_at': NOW - 1070})
-        self.assertEqual(self.ask((200, decision(self.key)), times=2)['authorized'], True)
+    def test_a_record_binds_exactly_the_dispatch_whose_key_its_field_carries(self):
+        self.assertEqual(self.ask((200, decision(self.key))), {
+            'binds': True, 'key': self.key, 'reason': None, 'decided_at': NOW - 1070,
+            'is_an_authorization': False})
+        self.assertEqual(self.ask((200, decision(self.key)), times=2)['binds'], True)
         other = dispatch_of(step(window='dev-v2-another-window'))
         reader = FakeReader({self.path: (200, decision(self.key))})
-        answer = adapter.OwnerDecision(reader, R, DECISION)(other)
-        self.assertEqual((answer['authorized'], answer['key']), (False, other['key']))
-        self.assertIn('does not name the key', answer['reason'])
+        answer = adapter.DecisionRecord(reader, R, DECISION).binds(other)
+        self.assertEqual((answer['binds'], answer['key']), (False, other['key']))
+        self.assertIn('does not bind the key', answer['reason'])
+
+    def test_a_record_that_binds_is_still_not_an_authorization(self):
+        # The existence of a record, however well formed, never opens the dispatch: the accounts
+        # of the project are shared with agents. `execute` reads the answer as a refusal.
+        world, spy = World(self.dispatch), SpyTransport()
+        world.routes[self.path] = (200, decision(self.key))
+        record = adapter.DecisionRecord(world.reader, R, DECISION)
+        self.assertTrue(record.binds(self.dispatch)['binds'])
+        result = world.execute(spy, authorize=record.binds)
+        self.assertEqual((result['outcome'], result['dispatch_calls'], spy.dispatched),
+                         ('NOT_AUTHORIZED', 0, []))
+        self.assertEqual(world.journal.records, {})
+        self.assertFalse(callable(record))
+        self.assertNotIn('authorized', record.binds(self.dispatch))
 
     def test_what_is_not_the_record_of_a_decision_for_this_key(self):
         marker = decision(self.key)['body'].split('\n', 1)
@@ -2357,81 +2380,162 @@ class OwnerDecisionTests(unittest.TestCase):
             ((200, decision(self.key, updated_at='2026-11-14T19:05:00Z')), 'edited'),
             ((200, decision(self.key, created_at=None, updated_at=None)), 'malformed'),
             ((200, decision(self.key, created_at='yesterday', updated_at='yesterday')), 'malformed'),
-            ((200, decision('0' * 64)), 'does not name the key'),
-            ((200, decision(self.key[:-1])), 'does not name the key'),
-            ((200, decision('a' + self.key)), 'does not name the key'),
-            ((200, decision(self.key + '0')), 'does not name the key'),
-            ((200, decision(self.key.upper())), 'does not name the key'),
+            ((200, decision('0' * 64)), 'does not bind the key'),
+            ((200, decision(self.key[:-1])), 'does not bind the key'),
+            ((200, decision('a' + self.key)), 'does not bind the key'),
+            ((200, decision(self.key + '0')), 'does not bind the key'),
+            ((200, decision(self.key.upper())), 'does not bind the key'),
         ]
         for comment, why in cases:
             answer = self.ask(comment)
-            self.assertEqual((answer['authorized'], answer['key']), (False, self.key), why)
+            self.assertEqual((answer['binds'], answer['key']), (False, self.key), why)
             self.assertIn(why, answer['reason'])
+
+    def test_a_record_that_denies_is_pending_or_only_mentions_the_key_binds_nothing(self):
+        # R3 of the review: a mention of the key is not assent. Only the field that says so is.
+        key = self.key
+        base = ['- decisao: aceite', '- registrado_por: Kiro Worker', '- referencia: decisão do Owner']
+        allow = '- dispatch_autorizado: ' + key
+        no_decision, no_key = 'carries no decision, or one that refuses', 'does not bind the key'
+        header = '## HANDOFF — OWNER_DECISION'
+        cases = [
+            # The reviewer's control: the same record, with the sentence that denies.
+            (decision_text(key, fields=base, prose='- dispatch NOT AUTHORIZED — do not execute, key '
+                                                  + key + '\n'), no_key),
+            (decision_text(key, fields=base, prose='- dispatch authorized, key ' + key + '\n'), no_key),
+            (decision_text(key, fields=base + ['- dispatch_autorizado: pendente']), no_key),
+            (decision_text(key, fields=base + ['- dispatch_autorizado: nao ' + key]), no_key),
+            (decision_text(key, fields=base + [allow + ' (pendente)']), no_key),
+            (decision_text(key, fields=base + ['- dispatch_negado: ' + key]), no_key),
+            (decision_text(key, fields=base[:2] + ['- referencia: sobre a chave ' + key]), no_key),
+            (decision_text(key, fields=base + ['', 'Registro:', allow]), no_key),   # below the block
+            (decision_text(key, fields=base + ['  ' + allow]), no_key),             # not a field line
+            (decision_text(key, fields=base + ['- Dispatch_Autorizado: ' + key]), no_key),
+            (decision_text(key, fields=base + [allow, '- dispatch_autorizado: ' + '0' * 64]),
+             'not an OWNER_DECISION'),                                              # a field given twice
+            (decision_text(key, fields=base + [allow, allow]), 'not an OWNER_DECISION'),
+            (decision_text(key, decisao='rejeicao'), no_decision),
+            (decision_text(key, decisao='pendente'), no_decision),
+            (decision_text(key, decisao='ACEITE'), no_decision),
+            (decision_text(key, fields=base[1:] + [allow]), no_decision),           # no decision at all
+            (decision_text(key).replace(header, '## HANDOFF — REVIEW_RESULT'), 'not an OWNER_DECISION'),
+            (decision_text(key).replace('\n' + header, '\n\n' + header), 'not an OWNER_DECISION'),
+        ]
+        for text, why in cases:
+            answer = self.ask((200, decision(key, body=text)))
+            self.assertEqual((answer['binds'], answer['decided_at']), (False, None), text)
+            self.assertIn(why, answer['reason'], text)
+        for decisao in ('aceite', 'operacao_aws', 'publicacao', 'excecao_contratual'):
+            self.assertTrue(self.ask((200, decision(key, body=decision_text(key, decisao))))['binds'])
+        quoted = decision_text(key, fields=base + ['- dispatch_autorizado: `' + key + '`'])
+        self.assertTrue(self.ask((200, decision(key, body=quoted)))['binds'])
+
+    def test_the_decisions_are_the_ones_of_the_handoff_parser_of_the_project(self):
+        source = (ROOT / 'tools/projects_sync/markers.py').read_text(encoding='utf-8')
+        scope = {}
+        for node in ast.parse(source).body:
+            if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) in ('DECISIONS',
+                                                                                        'HEADER_PREFIX'):
+                exec(compile(ast.Module([node], []), 'markers', 'exec'), scope)
+        self.assertEqual(adapter.DECISIONS, scope['DECISIONS'])
+        self.assertEqual(adapter.DECISION_HEADER, scope['HEADER_PREFIX'] + 'OWNER_DECISION')
+        self.assertIn("FIELD_RE = re.compile(r'- (?P<name>[a-z][a-z0-9_]*): (?P<value>\\S.*)')", source)
+        self.assertEqual(adapter._FIELD.pattern, r'- ([a-z][a-z0-9_]*): (\S.*)')
+        self.assertEqual(adapter.DECISIONS_THAT_REFUSE, ('rejeicao',))
 
     def test_a_record_that_changes_between_the_two_reads_does_not_hold(self):
         first = decision(self.key)
         second = decision(self.key, body=first['body'] + '\n- and also another thing\n')
         answers = iter([(200, first), (200, second), (200, first)])
         reader = FakeReader({self.path: lambda query: next(answers)})
-        authorize = adapter.OwnerDecision(reader, R, DECISION)
-        self.assertTrue(authorize(self.dispatch)['authorized'])
-        changed = authorize(self.dispatch)
-        self.assertEqual((changed['authorized'], changed['reason']),
+        record = adapter.DecisionRecord(reader, R, DECISION)
+        self.assertTrue(record.binds(self.dispatch)['binds'])
+        changed = record.binds(self.dispatch)
+        self.assertEqual((changed['binds'], changed['reason']),
                          (False, 'the decision record changed between two reads'))
-        self.assertTrue(authorize(self.dispatch)['authorized'])
-        self.assertEqual(authorize.reasons, [None, 'the decision record changed between two reads', None])
+        self.assertTrue(record.binds(self.dispatch)['binds'])
+        self.assertEqual(record.reasons, [None, 'the decision record changed between two reads', None])
 
-    def test_execute_reads_the_record_before_anything_and_again_before_the_dispatch(self):
-        world = World(self.dispatch)
-        world.routes[self.path] = (200, decision(self.key))
-        spy = SpyTransport(answer={'status': 200, 'body': {'workflow_run_id': 43800000001}},
-                           effect=lambda: world.new_run(43800000001))
-        result = world.execute(spy, authorize=adapter.OwnerDecision(world.reader, R, DECISION))
-        self.assertEqual(result['outcome'], 'DISPATCHED')
-        paths = [path for path, _ in world.reader.calls]
-        self.assertEqual(paths[0], self.path)
-        self.assertEqual(paths.count(self.path), 2)
-        after = paths[len(paths) - paths[::-1].index(self.path):]
-        self.assertTrue(all('/actions/runs/43800000001' in path for path in after), after)
 
-    def test_a_decision_withdrawn_or_edited_before_the_dispatch_sends_nothing(self):
-        for second in ((404, {}), (200, decision(self.key, updated_at='2026-11-14T19:17:55Z')),
-                       (200, decision('0' * 64)), TimeoutError()):
-            answers = iter([(200, decision(self.key)), second])
+class AuthorizerOfTheCallerTests(unittest.TestCase):
+    """What `execute` asks of the authorizer its caller brings: asked twice, and never a second licence."""
+
+    def setUp(self):
+        self.dispatch = dispatch_of(step())
+
+    def test_an_authorization_withdrawn_before_the_dispatch_sends_nothing(self):
+        for second in (False, None, 'yes', RuntimeError('gone')):
+            answers = iter([True, second])
+
+            def authorize(dispatch, answers=answers):
+                answer = next(answers)
+                if isinstance(answer, Exception):
+                    raise answer
+                return {'authorized': answer, 'key': dispatch['key']}
             world, spy = World(self.dispatch), SpyTransport()
-            world.routes[self.path] = lambda query: next(answers)
-            result = world.execute(spy, authorize=adapter.OwnerDecision(world.reader, R, DECISION))
+            result = world.execute(spy, authorize=authorize)
             self.assertEqual((result['outcome'], result['dispatch_calls'], spy.dispatched),
                              ('NOT_AUTHORIZED', 0, []), second)
             self.assertIn('immediately before the dispatch', result['reason'])
             self.assertEqual(world.journal.records, {})
 
-
     def test_a_decision_is_not_a_licence_for_a_second_dispatch(self):
         # The first dispatch left a run. Sending the key again needs that run acknowledged, and a
-        # decision made after it: the record that authorized the first one is older than the run.
+        # decision made after it: the one that authorized the first is older than the run.
         context = {'execute': True, 'acknowledged_prior_runs': [43631324998]}
-        for written, outcome in (('2026-11-14T19:00:00Z', 'NOT_AUTHORIZED'), (CREATED, 'NOT_AUTHORIZED'),
-                                 ('2026-11-14T19:17:58Z', 'DISPATCHED')):
+        created = calendar.timegm(time.strptime(CREATED, '%Y-%m-%dT%H:%M:%SZ'))
+        for decided, outcome in ((created - 1000, 'NOT_AUTHORIZED'), (created, 'NOT_AUTHORIZED'),
+                                 (created + 1, 'DISPATCHED')):
             world = World(self.dispatch, prior=[run(43631324998)])
-            world.routes[self.path] = (200, decision(self.key, created_at=written, updated_at=written))
             spy = SpyTransport(answer={'status': 200, 'body': {'workflow_run_id': 43800000001}},
                                effect=lambda world=world: world.new_run(43800000001))
-            result = world.execute(spy, context, adapter.OwnerDecision(world.reader, R, DECISION))
+            result = world.execute(spy, context, lambda d, decided=decided: {
+                'authorized': True, 'key': d['key'], 'decided_at': decided})
             self.assertEqual((result['outcome'], len(spy.dispatched)),
-                             (outcome, 1 if outcome == 'DISPATCHED' else 0), written)
+                             (outcome, 1 if outcome == 'DISPATCHED' else 0), decided)
             if outcome != 'DISPATCHED':
                 self.assertIn('not newer than a run', result['reason'])
                 self.assertEqual(world.journal.records, {})
         undated = World(self.dispatch, prior=[run(43631324998, created='not a date')])
-        undated.routes[self.path] = (200, decision(self.key))
-        result = undated.execute(SpyTransport(), context, adapter.OwnerDecision(undated.reader, R, DECISION))
+        result = undated.execute(SpyTransport(), context, lambda d: {
+            'authorized': True, 'key': d['key'], 'decided_at': created + 1})
         self.assertEqual(result['outcome'], 'NOT_AUTHORIZED')
         for decided in ('2026-11-14', True, 1.5, [NOW]):
             world, spy = World(self.dispatch), SpyTransport()
             result = world.execute(spy, authorize=lambda d, decided=decided: {
                 'authorized': True, 'key': d['key'], 'decided_at': decided})
             self.assertEqual((result['outcome'], spy.dispatched), ('NOT_AUTHORIZED', []), decided)
+
+    def test_what_the_destination_shows_after_the_dispatch_is_read_and_said(self):
+        # Two journals do not keep two operators apart: the second run in the group is seen.
+        world = World(self.dispatch)
+        other = run(77, path='.github/workflows/promote-dev.yml', status='queued', conclusion=None)
+
+        def arrive():
+            world.new_run(43800000001)
+            world.active.append(dict(world.runs[-1], status='queued'))
+            world.active.append(other)
+        spy = SpyTransport(answer={'status': 200, 'body': {'workflow_run_id': 43800000001}}, effect=arrive)
+        result = world.execute(spy)
+        self.assertEqual(result['outcome'], 'DISPATCHED')
+        self.assertEqual(result['destination_after'], {'state': 'BUSY', 'other_active_runs': [77]})
+        alone = World(self.dispatch)
+        spy = SpyTransport(answer={'status': 200, 'body': {'workflow_run_id': 43800000001}},
+                           effect=lambda: alone.new_run(43800000001))
+        self.assertEqual(alone.execute(spy)['destination_after'],
+                         {'state': 'FREE', 'other_active_runs': []})
+        unread = World(self.dispatch)
+
+        def break_runs():
+            unread.new_run(43800000001)
+            unread.routes[f'/repos/{R}/actions/runs'] = (502, {})
+        spy = SpyTransport(answer={'status': 200, 'body': {'workflow_run_id': 43800000001}},
+                           effect=break_runs)
+        result = unread.execute(spy)
+        self.assertEqual((result['outcome'], result['destination_after']),
+                         ('DISPATCHED', {'state': 'UNKNOWN', 'other_active_runs': []}))
+        dry = World(self.dispatch).execute(SpyTransport(), {'execute': False})
+        self.assertIsNone(dry['destination_after'])
 
 
 class RealStateTests(unittest.TestCase):
@@ -2494,7 +2598,7 @@ class RealStateTests(unittest.TestCase):
 
 
 class RealCommandLineTests(unittest.TestCase):
-    """The options that reach GitHub, with the `gh` process replaced: reads, one dispatch, reconcile."""
+    """The options that reach GitHub, with the connection replaced: they read, and never dispatch."""
 
     def setUp(self):
         self.dispatch = dispatch_of(step())
@@ -2524,15 +2628,13 @@ class RealCommandLineTests(unittest.TestCase):
                             for command in gh.commands))
         return status, json.loads(out.getvalue())
 
-    def execute(self, gh, *more):
-        return self.cli(gh, '--steps', str(self.steps), '--execute', '--key', self.key,
-                        '--decision', str(DECISION), '--journal', str(self.journal), *more)
-
-    def post(self, run_id=43800000001, status=200):
-        def answer(body):
-            self.world.new_run(run_id)
-            return status, {'workflow_run_id': run_id} if status == 200 else None
-        return answer
+    def by_a_caller(self, post, journal=None):
+        """One dispatch as a caller of the library makes it: its own authorizer, the real classes."""
+        http = FakeHttp(self.world.routes, post=post)
+        return adapter.execute(
+            self.dispatch, adapter.HttpTransport(http, credential), adapter.HttpReader(http, credential),
+            {'execute': True, 'workflows': WORKFLOWS}, lambda d: {'authorized': True, 'key': d['key']},
+            adapter.FileJournal(journal or self.journal), lambda: NOW, lambda: None), http
 
     def test_the_default_builds_no_client(self):
         def forbidden(*arguments, **options):
@@ -2540,6 +2642,26 @@ class RealCommandLineTests(unittest.TestCase):
         status, report = self.cli(forbidden, '--steps', str(self.steps))
         self.assertEqual((status, report['mode'], report['summary']['dispatches_sent']), (0, 'dry-run', 0))
         self.assertEqual(report['steps'][0]['dispatch']['would_send']['body']['return_run_details'], True)
+
+    def test_execution_is_closed_in_the_command_line_whatever_comes_with_it(self):
+        def forbidden(*arguments, **options):
+            raise AssertionError('a closed execution opened a connection')
+        for more in ([], ['--key', self.key], ['--key', self.key, '--journal', str(self.journal)],
+                     ['--out', str(Path(self.tmp.name) / 'out.json')]):
+            status = None
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    mock.patch.dict(os.environ, {'GITHUB_TOKEN': TOKEN}):
+                status = adapter.main(['--steps', str(self.steps), '--execute'] + more, opener=forbidden)
+            text = out.getvalue() or (Path(self.tmp.name) / 'out.json').read_text()
+            report = json.loads(text)
+            self.assertEqual((status, report['accepted'], report['steps']), (3, False, []), more)
+            self.assertEqual(report['document_refusals'][0]['code'], 'execution_closed')
+            self.assertEqual(report['summary']['dispatches_sent'], 0)
+            self.assertEqual(list(self.journal.iterdir()), [])
+        # The command line names neither the real transport nor an authorizer.
+        source = inspect.getsource(adapter.main)
+        for word in ('HttpTransport', ' execute(', 'authorize(', 'authorize=', "'authorized'", '.dispatch('):
+            self.assertFalse(word in source, word)
 
     def test_one_run_is_read_by_its_id_with_get_only(self):
         self.world.routes.update(run_routes(run(43631324998), BUILD_JOBS, BUILD_ARTIFACTS))
@@ -2582,134 +2704,46 @@ class RealCommandLineTests(unittest.TestCase):
         self.assertEqual(report['live'][0]['destination']['state'], 'FREE')
         self.assertEqual(report['recurrence']['default_branch'], 'develop')
         self.assertIs(report['recurrence']['schedule_enabled_by_the_adapter'], False)
+        self.assertNotIn('decision_record', report)
         self.assertEqual((set(gh.methods()), report['reads']), ({'GET'}, len(gh.commands)))
         self.assertEqual(list(self.journal.iterdir()), [])
 
+    def test_read_says_what_a_decision_record_binds_and_that_it_authorizes_nothing(self):
+        gh = FakeHttp(self.world.routes)
+        status, report = self.cli(gh, '--steps', str(self.steps), '--read', '--decision', str(DECISION))
+        self.assertEqual(status, 0)
+        self.assertEqual(report['decision_record'], {
+            'comment': DECISION, 'is_an_authorization': False,
+            'keys': [{'binds': True, 'key': self.key, 'reason': None, 'decided_at': NOW - 1070,
+                      'is_an_authorization': False}]})
+        self.world.routes[f'/repos/{R}/issues/comments/{DECISION}'] = (200, decision('0' * 64))
+        status, report = self.cli(gh, '--steps', str(self.steps), '--read', '--decision', str(DECISION))
+        self.assertEqual((status, report['decision_record']['keys'][0]['binds']), (0, False))
+        self.assertEqual(set(gh.methods()), {'GET'})
+
     def test_a_refused_document_reads_nothing_whatever_the_mode(self):
         self.steps.write_text(json.dumps(document(step(nope='x'))))
-        for mode in (['--read'], ['--execute', '--key', self.key, '--decision', str(DECISION),
-                                  '--journal', str(self.journal)],
+        for mode in (['--read'], ['--read', '--decision', str(DECISION)],
                      ['--reconcile', '--key', self.key, '--journal', str(self.journal)]):
-            gh = FakeHttp(self.world.routes, post=self.post())
+            gh = FakeHttp(self.world.routes)
             status, report = self.cli(gh, '--steps', str(self.steps), *mode)
             self.assertEqual((status, report['accepted'], gh.commands), (3, False, []), mode)
 
-    def test_execute_sends_one_dispatch_and_reads_its_run_back(self):
-        gh = FakeHttp(self.world.routes, post=self.post())
-        status, out = self.execute(gh)
-        self.assertEqual((status, out['mode'], out['dispatches_sent'], out['decision']),
-                         (0, 'execute', 1, DECISION))
-        result = out['result']
-        self.assertEqual((result['outcome'], result['repetition'], result['dispatch_calls']),
-                         ('DISPATCHED', 'BLOCKED', 1))
-        self.assertEqual(result['identity'], {'workflow': BUILD, 'run_id': 43800000001, 'attempt': 1,
-                                              'workflow_sha': SOURCE, 'source_sha': SOURCE})
-        self.assertEqual(result['response'], {'status': 200, 'run_id': 43800000001, 'error': None,
-                                              'api_version': '2022-11-28'})
-        posts = [command for command in gh.commands if command['method'] != 'GET']
-        self.assertEqual(len(posts), 1)
-        self.assertEqual((posts[0]['method'], posts[0]['path']),
-                         ('POST', f'/repos/{R}/actions/workflows/{BUILD}/dispatches'))
-        self.assertEqual(json.loads(posts[0]['input']), out['would_send']['body'])
-        self.assertEqual(out['would_send'], self.dispatch['would_send'])
-        decisions = [index for index, command in enumerate(gh.commands)
-                     if command['path'].endswith(f'/issues/comments/{DECISION}')]
-        self.assertEqual((decisions[0], len(decisions)), (0, 2))
-        self.assertEqual(decisions[1], gh.commands.index(posts[0]) - 1)
-        self.assertEqual(sorted(path.name for path in self.journal.iterdir()),
-                         [f'{self.key}.attempt.json', f'{self.key}.result.json'])
-        # The same command again: the recorded attempt stops it before anything is read or sent.
-        again = FakeHttp(self.world.routes, post=self.post(43800000002))
-        status, out = self.execute(again)
-        self.assertEqual((status, out['result']['outcome'], out['dispatches_sent']),
-                         (4, 'PRIOR_ATTEMPT_EXISTS', 0))
-        self.assertEqual(set(again.methods()), {'GET'})
-        self.assertEqual(len(again.commands), 1)
-
-    def test_execute_alone_or_with_half_its_context_is_refused(self):
-        gh = FakeHttp(self.world.routes, post=self.post())
-        full = ['--key', self.key, '--decision', str(DECISION), '--journal', str(self.journal)]
-        for missing in range(3):
-            partial = full[:missing * 2] + full[missing * 2 + 2:]
-            status, report = self.cli(gh, '--steps', str(self.steps), '--execute', *partial)
-            self.assertEqual((status, report['document_refusals'][0]['code']), (3, 'execution_refused'))
-        status, report = self.execute(gh, '--key', '0' * 64)
-        self.assertEqual((status, report.get('mode')), (3, 'dry-run'))
-        self.assertEqual(report['document_refusals'][0]['code'], 'key_not_prepared')
-        self.assertEqual(gh.commands, [])
-        self.assertEqual(list(self.journal.iterdir()), [])
-
-    def test_execute_without_the_record_of_the_decision_sends_nothing(self):
-        path = f'/repos/{R}/issues/comments/{DECISION}'
-        for comment in ((404, {}), (200, decision('0' * 64)),
-                        (200, decision(self.key, body='authorized: true\nkey: ' + self.key))):
-            self.world.routes[path] = comment
-            gh = FakeHttp(self.world.routes, post=self.post())
-            status, out = self.execute(gh)
-            self.assertEqual((status, out['result']['outcome'], out['dispatches_sent']),
-                             (3, 'NOT_AUTHORIZED', 0), comment)
-            self.assertEqual((set(gh.methods()), len(gh.commands)), ({'GET'}, 1))
-            self.assertEqual(list(self.journal.iterdir()), [])
-
-    def test_a_guard_that_stops_execute_exits_3_and_sends_nothing(self):
-        self.world.routes[f'/repos/{R}/branches/develop'] = (200, {'commit': {'sha': HEAD}})
-        gh = FakeHttp(self.world.routes, post=self.post())
-        status, out = self.execute(gh)
-        self.assertEqual((status, out['result']['outcome'], out['result']['repetition']),
-                         (3, 'REFUSED', 'ALLOWED'))
-        self.assertIn('does not point at the sha input', out['result']['reason'])
-        status, out = self.execute(gh, '--holding-group', 'factory-v2-destination-DEV')
-        self.assertEqual((status, out['result']['outcome']), (3, 'REFUSED'))
-        self.assertIn('holds a concurrency group', out['result']['reason'])
-        self.assertEqual(set(gh.methods()), {'GET'})
-
-    def test_an_earlier_run_must_be_acknowledged_by_the_operator(self):
-        self.world.runs.append(run(43631324998))
-        gh = FakeHttp(self.world.routes, post=self.post())
-        status, out = self.execute(gh)
-        self.assertEqual((status, out['result']['outcome'], out['result']['candidates']),
-                         (3, 'PRIOR_RUN_EXISTS', [43631324998]))
-        # The record of the decision is older than that run: it does not authorize repeating it.
-        status, out = self.execute(gh, '--acknowledge-run', '43631324998')
-        self.assertEqual((status, out['result']['outcome'], set(gh.methods())),
-                         (3, 'NOT_AUTHORIZED', {'GET'}))
-        self.world.routes[f'/repos/{R}/issues/comments/{DECISION}'] = (200, decision(
-            self.key, created_at='2026-11-14T19:17:58Z', updated_at='2026-11-14T19:17:58Z'))
-        status, out = self.execute(gh, '--acknowledge-run', '43631324998')
-        self.assertEqual((status, out['result']['outcome']), (0, 'DISPATCHED'))
-
-    def test_the_same_record_does_not_send_the_key_twice_even_with_another_journal(self):
-        gh = FakeHttp(self.world.routes, post=self.post())
-        self.assertEqual(self.execute(gh)[0], 0)
-        other = Path(self.tmp.name) / 'other'
-        other.mkdir()
-        again = FakeHttp(self.world.routes, post=self.post(43800000002))
-        for more in ([], ['--acknowledge-run', '43800000001']):
-            status, out = self.cli(again, '--steps', str(self.steps), '--execute', '--key', self.key,
-                                   '--decision', str(DECISION), '--journal', str(other), *more)
-            self.assertEqual((status, out['dispatches_sent'], set(again.methods())), (3, 0, {'GET'}), more)
-            self.assertEqual(out['result']['outcome'], 'NOT_AUTHORIZED' if more else 'PRIOR_RUN_EXISTS')
-        self.assertEqual(list(other.iterdir()), [])
-
-    def test_a_timeout_of_the_dispatch_is_reconciled_and_never_sent_again(self):
-        gh = FakeHttp(self.world.routes, post=TimeoutError('timed out'))
-        status, out = self.execute(gh, '--polls', '2')
-        self.assertEqual((status, out['result']['outcome'], out['dispatches_sent']), (4, 'AMBIGUOUS', 1))
-        self.assertEqual(out['result']['response'], {'status': None, 'run_id': None, 'error': 'timeout',
-                                                     'api_version': None})
-        self.assertIn('does not show that none started', out['result']['reason'])
-        # Asking again does not send again.
-        again = FakeHttp(self.world.routes, post=self.post())
-        status, out = self.execute(again)
-        self.assertEqual((status, out['result']['outcome'], out['dispatches_sent']),
-                         (4, 'PRIOR_ATTEMPT_EXISTS', 0))
-        # Reconciling reads: nothing yet, then the run that had started after all.
+    def test_a_dispatch_by_a_caller_that_timed_out_is_reconciled_and_never_sent_again(self):
+        result, http = self.by_a_caller(TimeoutError('timed out'))
+        self.assertEqual((result['outcome'], result['repetition'], http.methods().count('POST')),
+                         ('AMBIGUOUS', 'BLOCKED', 1))
+        self.assertEqual(result['response'], {'status': None, 'run_id': None, 'error': 'timeout',
+                                              'api_version': None})
+        # The caller asking again does not send again.
+        again, http = self.by_a_caller((200, {'workflow_run_id': 43800000009}))
+        self.assertEqual((again['outcome'], http.methods().count('POST')), ('PRIOR_ATTEMPT_EXISTS', 0))
+        # Reconciling by the command line reads: nothing yet, then the run that had started after all.
         reconcile = ['--steps', str(self.steps), '--reconcile', '--key', self.key, '--journal',
                      str(self.journal)]
         gh = FakeHttp(self.world.routes, post=AssertionError('reconcile sent a request'))
         status, out = self.cli(gh, *reconcile)
-        self.assertEqual((status, out['mode'], out['result']['outcome'], out['decision']),
-                         (4, 'reconcile', 'AMBIGUOUS', None))
+        self.assertEqual((status, out['mode'], out['result']['outcome']), (4, 'reconcile', 'AMBIGUOUS'))
         self.world.new_run(43800000001)
         status, out = self.cli(gh, *reconcile)
         self.assertEqual((status, out['result']['outcome'], out['result']['candidates']),
@@ -2717,31 +2751,45 @@ class RealCommandLineTests(unittest.TestCase):
         self.assertEqual((out['dispatches_sent'], out['result']['repetition'], set(gh.methods())),
                          (0, 'BLOCKED', {'GET'}))
 
-    def test_204_and_a_rejection_through_the_command_line(self):
-        gh = FakeHttp(self.world.routes, post=self.post(status=204))
-        status, out = self.execute(gh)
-        self.assertEqual((status, out['result']['outcome'], out['result']['response']['status']),
-                         (0, 'RECONCILED_BY_LISTING', 204))
-        self.assertIn('by listing', out['result']['correlation'])
-        other = Path(self.tmp.name) / 'other'
-        other.mkdir()
-        self.world.runs.clear()
-        gh = FakeHttp(self.world.routes, post=(422, {'message': 'Unexpected inputs provided'}))
-        status, out = self.cli(gh, '--steps', str(self.steps), '--execute', '--key', self.key,
-                               '--decision', str(DECISION), '--journal', str(other))
-        self.assertEqual((status, out['result']['outcome'], out['dispatches_sent']), (4, 'REJECTED', 1))
+    def test_the_real_classes_under_a_caller_send_one_dispatch_and_read_its_run_back(self):
+        def post(body):
+            self.world.new_run(43800000001)
+            return 200, {'workflow_run_id': 43800000001}
+        result, http = self.by_a_caller(post)
+        self.assertEqual((result['outcome'], result['repetition'], result['dispatch_calls']),
+                         ('DISPATCHED', 'BLOCKED', 1))
+        self.assertEqual(result['identity'], {'workflow': BUILD, 'run_id': 43800000001, 'attempt': 1,
+                                              'workflow_sha': SOURCE, 'source_sha': SOURCE})
+        posts = [command for command in http.commands if command['method'] != 'GET']
+        self.assertEqual([(command['method'], command['path']) for command in posts],
+                         [('POST', f'/repos/{R}/actions/workflows/{BUILD}/dispatches')])
+        self.assertEqual(json.loads(posts[0]['input']), self.dispatch['would_send']['body'])
+        self.assertEqual(sorted(path.name for path in self.journal.iterdir()),
+                         [f'{self.key}.attempt.json', f'{self.key}.result.json'])
+        for path in self.journal.iterdir():
+            self.assertNotIn(TOKEN, path.read_text())
+        rejected, http = self.by_a_caller((422, {'message': 'Unexpected inputs provided'}),
+                                          journal=self.tmp.name)
+        self.assertEqual(rejected['outcome'], 'PRIOR_RUN_EXISTS')
 
     def test_reconcile_with_no_attempt_and_usage_errors(self):
         gh = FakeHttp(self.world.routes)
         status, out = self.cli(gh, '--steps', str(self.steps), '--reconcile', '--key', self.key,
                                '--journal', str(self.journal))
         self.assertEqual((status, out['result']['outcome'], gh.commands), (3, 'NO_ATTEMPT', []))
+        status, out = self.cli(gh, '--steps', str(self.steps), '--reconcile', '--key', '0' * 64,
+                               '--journal', str(self.journal))
+        self.assertEqual((status, out['document_refusals'][0]['code']), (3, 'key_not_prepared'))
         steps = str(self.steps)
         wrong = (['--run', '1', '--steps', steps], ['--run', '1', '--execute'], ['--run', '1', '--read'],
                  ['--steps', steps, '--read', '--execute'], ['--steps', steps, '--execute', '--reconcile'],
                  ['--steps', steps, '--reconcile'], ['--steps', steps, '--reconcile', '--key', self.key],
                  ['--steps', steps, '--polls', '0'], ['--steps', steps, '--timeout', '601'],
-                 ['--run', 'abc'], ['--steps', steps, '--decision', 'x'], [])
+                 ['--run', 'abc'], ['--steps', steps, '--read', '--decision', 'x'],
+                 ['--steps', steps, '--decision', str(DECISION)],
+                 ['--steps', steps, '--execute', '--decision', str(DECISION)],
+                 ['--steps', steps, '--execute', '--holding-group', 'g'],
+                 ['--steps', steps, '--execute', '--acknowledge-run', '1'], [])
         for arguments in wrong:
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
                 adapter.main(arguments, opener=gh)
