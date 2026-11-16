@@ -190,6 +190,7 @@ class Case(unittest.TestCase):
     maxDiff = None
 
     def refused(self, a_report, code, where_document):
+        self.assertFalse(a_report['accepted'], f'accepted, where {code} was expected')
         self.assertEqual((a_report['accepted'], a_report['refusal']['document'], a_report['refusal']['code']),
                          (False, where_document, code), a_report['refusal'])
         self.assertEqual((a_report['units'], a_report['summary']['execution']['actions']), ([], []))
@@ -932,6 +933,78 @@ class BatchTests(Case):
         self.stopped(only_failed, 'alpha', 'SET_FAILED', 'build')
         self.assertEqual((of(only_failed, 'alpha')['stop']['units'], of(only_failed, 'delta')['stop']['units']),
                          (['beta'], ['beta']))
+        # The reason is the one of the stage it names: the build that failed, not the promotion not known later.
+        apart = report(plan(*three), results[:2] + unknown(proven(three[2], 'promote'), 'delta', 'promote'))
+        self.stopped(apart, 'alpha', 'SET_FAILED', 'build')
+        self.assertEqual(of(apart, 'alpha')['stop']['units'], ['beta', 'delta'])
+        self.stopped(apart, 'beta', 'STAGE_FAILED', 'build')
+
+    def test_an_operation_that_ran_without_a_unit_of_its_batch_stops_them_all(self):
+        """A unit still to be signed while the record, the approval or the promotion of its batch already ran."""
+        with self.subTest('beta went to the end without alpha'):
+            found = report(self.plan, proven(self.beta) + proven(self.alpha, 'publish'))
+            for name in ('alpha', 'beta'):
+                self.stopped(found, name, 'SET_RESULT_INCOMPLETE', 'register')
+                self.assertEqual(of(found, name)['stop']['units'], ['alpha'])
+            self.assertEqual((acting(found), found['summary']['execution']['states']['COMPLETE']),
+                             ([('gamma', 'build', 'OPERATOR_AUTHORIZATION')], 0))
+        with self.subTest('and its promotion was partial'):
+            results = but(proven(self.beta, 'promote'), 'beta', 'promote', outputs__attestation='PARTIAL')
+            found = report(self.plan, results + proven(self.alpha, 'publish'))
+            self.stopped(found, 'beta', 'PARTIAL_PROMOTION', 'promote')
+            self.stopped(found, 'alpha', 'SET_RESULT_INCOMPLETE', 'register')
+            self.assertEqual(acting(found), [('gamma', 'build', 'OPERATOR_AUTHORIZATION')])
+        with self.subTest('two of three recorded, the third not signed'):
+            three = batch('lote', 'alpha', 'beta', 'delta')
+            results = proven(three[0], 'register') + proven(three[1], 'register') + proven(three[2], 'publish')
+            for given in (results, results + proven(three[2], 'sign')[3:]):
+                found = report(plan(*three), given)
+                self.assertEqual([(entry['state'], entry['stop']['reason'], entry['stop']['stage'], entry['stop']['units'])
+                                  for entry in found['units']], [('STOPPED', 'SET_RESULT_INCOMPLETE', 'register', ['delta'])] * 3)
+                self.assertEqual(acting(found), [])
+
+    def test_a_unit_of_a_batch_is_complete_only_when_nothing_holds_the_batch(self):
+        cases = [
+            ('two attempts of the promotion of beta', proven(self.beta, 'promote') + proven(self.beta, 'promote', attempt='2')[6:],
+             'SET_STATE_UNKNOWN', 'promote'),
+            ('the build of the batch failed for beta', failed(proven(self.beta, 'build'), 'beta', 'build'), 'SET_FAILED', 'build'),
+            ('a gate refused the approval for beta', failed(proven(self.beta, 'approve'), 'beta', 'approve', 'GATE_REFUSED'),
+             'SET_FAILED', 'approve'),
+        ]
+        for label, of_beta, reason, where in cases:
+            with self.subTest(label):
+                found = report(self.plan, proven(self.alpha) + of_beta)
+                self.stopped(found, 'alpha', reason, where)
+                self.assertEqual((states(found, 'alpha'), found['summary']['execution']['states']['COMPLETE']),
+                                 (['PROVEN'] * 8, 0))
+                self.assertIn({'code': 'RECONCILE_THE_SET', 'stage': where}, of(found, 'alpha')['pending'])
+        both = report(self.plan, self.both())
+        self.assertEqual(both['summary']['execution']['states']['COMPLETE'], 2)
+
+    def test_a_unit_never_waits_for_one_that_is_stopped(self):
+        """Every way three units of one batch can each be at a stage of a healthy chain: 729 histories."""
+        three = batch('lote', 'alpha', 'beta', 'delta')
+        a_plan, chains = plan(*three), [proven(entry) for entry in three]
+        kinds = {'ACTION_PENDING': 0, 'WAITING_FOR_SET': 0, 'STOPPED': 0, 'COMPLETE': 0}
+        for lengths in itertools.product(range(9), repeat=3):
+            found = report(a_plan, [result for chain_, length in zip(chains, lengths) for result in chain_[:length]])
+            entries = {entry['unit']: entry for entry in found['units']}
+            seen = {entry['state'] for entry in entries.values()}
+            for entry in entries.values():
+                kinds[entry['state']] += 1
+                for name in entry['waiting_for']:
+                    self.assertEqual((entries[name]['state'], entries[name]['next_action']['stage']),
+                                     ('ACTION_PENDING', 'sign'), lengths)
+            # Either the whole batch is stopped, or it is complete, or something is offered.
+            self.assertTrue(seen == {'STOPPED'} or seen == {'COMPLETE'} or 'ACTION_PENDING' in seen, lengths)
+            self.assertFalse('STOPPED' in seen and len(seen) > 1, lengths)
+            if len(set(lengths)) == 1:
+                self.assertNotIn('STOPPED', seen, lengths)
+        self.assertTrue(all(kinds.values()), kinds)
+        # The outputs a result may leave out are all of the promotion, after which every stage is of the whole batch:
+        # no unit can be stopped for an input of its own while another waits for it.
+        self.assertEqual({name for name, (_, optional) in core.OUTPUTS.items() if optional}, {'promote'})
+        self.assertEqual(core.PER_UNIT_IN_A_BATCH, ('sign',))
 
     def test_one_operation_of_a_batch_is_released_for_all_its_units_or_for_none(self):
         """An input one unit cannot resolve holds the operation the batch shares, not only that unit."""
@@ -964,11 +1037,11 @@ class BatchTests(Case):
             with self.subTest(stage=name):
                 before = self.both(STAGES[index - 1]) if index else []
                 result = report(self.plan, before + proven(self.alpha, name)[index:])
-                self.stopped(result, 'beta', 'SET_RESULT_INCOMPLETE', name)
-                self.assertEqual(of(result, 'beta')['stop']['units'], ['alpha'])
+                for each in ('alpha', 'beta'):      # the unit it has a result for is held too, never complete
+                    self.stopped(result, each, 'SET_RESULT_INCOMPLETE', name)
+                    self.assertEqual(of(result, each)['stop']['units'], ['beta'])
+                    self.assertIn({'code': 'RECONCILE_THE_SET', 'stage': name}, of(result, each)['pending'])
                 self.assertEqual(acting(result), [('gamma', 'build', 'OPERATOR_AUTHORIZATION')])
-                self.assertEqual((of(result, 'alpha')['state'], of(result, 'alpha')['waiting_for']),
-                                 ('WAITING_FOR_SET', ['beta']) if index < 7 else ('COMPLETE', []))
 
     def test_the_units_of_a_batch_share_the_run_of_each_common_operation(self):
         split = report(self.plan, proven(self.alpha, 'build') + but(proven(self.beta, 'build'), 'beta', 'build',
@@ -1230,8 +1303,10 @@ class ReplayTests(Case):
                                          ('python3-14', 'sign', 'OPERATOR_AUTHORIZATION')])
         # What one unit alone hands in is not the result of the batch.
         half = report(a_plan, results[:3])
-        self.assertEqual((of(half, 'go1-26')['state'], of(half, 'go1-26')['waiting_for']), ('WAITING_FOR_SET', ['python3-14']))
-        self.stopped(half, 'python3-14', 'SET_RESULT_INCOMPLETE', 'build')
+        for name in REAL_BATCH:
+            self.stopped(half, name, 'SET_RESULT_INCOMPLETE', 'build')
+            self.assertEqual(of(half, name)['stop']['units'], ['python3-14'])
+        self.assertEqual(acting(half), [])
 
     def test_the_core_is_not_told_the_branch_of_a_run(self):
         """A limit, on real data: that batch ran on a branch that is not develop, and the signature is still offered.
@@ -1568,11 +1643,21 @@ class SweepTests(Case):
                                  entry['next_action']['operation_key'], (entry['unit'], name))
                 self.assertFalse([record['stage'] for record in other['stages'] if record['state'] != 'PROVEN'
                                   and STAGES.index(record['stage']) < STAGES.index(entry['next_action']['stage'])])
-            if entry['batch'] is not None and entry['next_action'] is not None:
-                for other in found['units']:
-                    if other['batch'] == entry['batch']:
-                        self.assertFalse([record['stage'] for record in other['stages']
-                                          if record['state'] in ('FAILED', 'UNKNOWN')], (entry['unit'], other['unit']))
+            # A batch stops as one: with a stage failed or not known in any of its units, every unit of it is stopped.
+            if entry['batch'] is not None:
+                held = [other['unit'] for other in found['units'] if other['batch'] == entry['batch']
+                        and any(record['state'] in ('FAILED', 'UNKNOWN') for record in other['stages'])]
+                if held:
+                    self.assertEqual((entry['state'], entry['next_action']), ('STOPPED', None), (entry['unit'], held))
+                # And an operation of the batch has a result for all its units or for none, or all are stopped.
+                for index, name in enumerate(STAGES):
+                    started = {other['unit']: other['stages'][index]['state'] != 'NOT_STARTED'
+                               for other in found['units'] if other['batch'] == entry['batch']}
+                    if name not in core.PER_UNIT_IN_A_BATCH and len(set(started.values())) > 1:
+                        self.assertEqual(entry['state'], 'STOPPED', (entry['unit'], name))
+            if entry['state'] == 'COMPLETE':
+                self.assertEqual([record['state'] for record in entry['stages']], ['PROVEN'] * 8)
+                self.assertEqual(entry['stages'][6]['outputs']['attestation'], 'PROMOTED')
         given, *parts = counted(found)
         self.assertEqual(given, sum(parts))
         return found

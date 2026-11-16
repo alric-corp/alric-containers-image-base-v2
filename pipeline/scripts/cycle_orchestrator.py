@@ -68,8 +68,8 @@ Rules, each with what holds it and what it does not cover:
   product makes: one run builds, scans and publishes them, with no build isolation, and one
   release holds them, so every stage but sign is one operation for the whole batch. A batch
   stops as one: a stage of any of its units that failed or is not known, wherever it is in the
-  chain, holds every unit of the batch, and one operation is offered for all the units it
-  covers or for none.
+  chain, holds every unit of the batch, the ones that finished included. One operation has a
+  result for every unit it covers or for none, and is offered for all of them or for none.
 * PARTIAL is never PROMOTED: a promotion that the attestation calls PARTIAL stops the unit
   for the operator, promoted or not, and whatever is read after it; such a unit is never
   COMPLETE. A failed or unknown independent read leaves the promotion
@@ -528,23 +528,28 @@ def _decide(plan, unit, states):
     stop = _own_stop(records)
     if stop is not None:
         return 'STOPPED', stop, [], None
-    if records[-1]['state'] == 'PROVEN':
-        return 'COMPLETE', None, [], None
     # A batch stops as one: a stage of any of its units that failed or is not known, wherever it
     # is in the chain, holds the others. A unit with no batch has only itself here.
     batch = participants(plan, name, STAGES[0])
     bad = {other: next(record for record in states[other] if record['state'] in ('FAILED', 'UNKNOWN'))
            for other in batch if any(record['state'] in ('FAILED', 'UNKNOWN') for record in states[other])}
     if bad:
-        reason = 'SET_STATE_UNKNOWN' if any(record['state'] == 'UNKNOWN' for record in bad.values()) else 'SET_FAILED'
         first = min(STAGES.index(record['stage']) for record in bad.values())
-        return 'STOPPED', {'reason': reason, 'stage': STAGES[first], 'units': sorted(bad)}, [], None
+        unknown = any(record['state'] == 'UNKNOWN' and record['stage'] == STAGES[first] for record in bad.values())
+        return 'STOPPED', {'reason': 'SET_STATE_UNKNOWN' if unknown else 'SET_FAILED', 'stage': STAGES[first],
+                           'units': sorted(bad)}, [], None
+    # One operation of a batch has a result for every unit it covers or for none: one that ran
+    # without some of them stops them all, the ones it has a result for included.
+    for index, stage in enumerate(STAGES):
+        lacking = [other for other in batch if states[other][index]['state'] == 'NOT_STARTED']
+        if stage not in PER_UNIT_IN_A_BATCH and lacking and len(lacking) < len(batch):
+            return 'STOPPED', {'reason': 'SET_RESULT_INCOMPLETE', 'stage': stage, 'units': lacking}, [], None
+    if records[-1]['state'] == 'PROVEN':
+        return 'COMPLETE', None, [], None
     index = next(i for i, record in enumerate(records) if record['state'] == 'NOT_STARTED')
     stage = STAGES[index]
     together = participants(plan, name, stage)
-    held = [other for other in together if states[other][index]['state'] != 'NOT_STARTED']
-    if held:
-        return 'STOPPED', {'reason': 'SET_RESULT_INCOMPLETE', 'stage': stage, 'units': held}, [], None
+    # What is left is the one stage a batch runs unit by unit: a unit ahead waits for the others.
     behind = [other for other in batch if any(record['state'] != 'PROVEN' for record in states[other][:index])]
     if behind:
         return 'WAITING_FOR_SET', None, behind, None
