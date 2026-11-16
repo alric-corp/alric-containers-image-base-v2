@@ -78,7 +78,9 @@ written only to ``--proposal-file`` (a new private file), and only when there is
 Exit: 0 the observation completed and its links agree (whatever the state of the cycle); 1 a reading
 was denied, incomplete or indeterminate, or two sources contradict (``permissions``: a gap); 2
 invocation or configuration refused, or a report that would carry an identifier of the destination
-(an answer that repeats one is not written, by design): nothing written.
+(an answer that repeats one is not written, by design): nothing of this call is left written. A
+report is put in place by one rename; the proposal document and its report are two files and not one
+atomic step.
 """
 import argparse
 import copy
@@ -880,8 +882,15 @@ def _text(document, secrets):
 def _observed(path, digest):
     """What an observation report says to the comparison: (operations seen, operations denied, binding).
 
-    Only a report of ``observe`` for this same configuration is taken, and it speaks for the role only
-    when its caller was judged to be the role. A GitHub denial is not a denial of the role."""
+    Only a report of ``observe`` for this same configuration is taken. It speaks for the role only when
+    the four things ``observe`` says of its caller agree: the binding is the pipeline role, the judgement
+    is MATCH, the account is the expected one and the indicator is true. ``observe`` writes the indicator
+    as exactly that conjunction, so an identity block of another shape, or one whose indicator disagrees
+    with the other three, is not a report of ``observe`` and is refused. A coherent report of a local
+    principal, or of a caller that was not the role, is taken and does not speak for the role: nothing
+    declared in the file makes a local principal the role. A GitHub denial is not a denial of the role.
+
+    Not covered: the file is not authenticated; a file edited coherently in all four fields is taken."""
     observation = json.loads(Path(path).read_text(encoding='utf-8'))
     observation = observation if isinstance(observation, dict) else {}
     identity, guard, reads = (observation.get(name) for name in ('identity', 'guard', 'reads'))
@@ -894,15 +903,57 @@ def _observed(path, digest):
     denied = sorted({f"{row.get('service')} {row.get('operation')}" for row in reads
                      if row.get('raw') is True and row.get('result') == DENIED
                      and row.get('service') in READ_OPERATIONS and isinstance(row.get('operation'), str)})
-    role = identity.get('binding') == ROLE and identity.get('proves_pipeline_role_permission') is True
+    binding, judgement = identity.get('binding'), identity.get('judgement')
+    same_account, proves = identity.get('account_matches_expected'), identity.get('proves_pipeline_role_permission')
+    if not (binding in (ROLE, LOCAL) and isinstance(judgement, str) and type(same_account) is bool
+            and type(proves) is bool):
+        raise ValueError('the identity of the observation is not the one observe writes')
+    role = binding == ROLE and judgement == PreflightResult.MATCH.value and same_account
+    if proves != role:
+        raise ValueError('the identity of the observation contradicts itself')
     return seen, denied, ROLE if role else LOCAL
 
 
+def _create(path, text):
+    """A new private file with exactly ``text``, or an exception and no file of this call.
+
+    The file is created exclusively (a file that is already there is never opened, truncated or
+    removed), and its creation, writing, flush and closing are under one clean-up: if any of them fails,
+    the file this call created is removed. Nothing else is removed."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as file:
+            descriptor = None   # the file object owns it from here
+            file.write(text)
+            file.flush()
+    except BaseException:
+        if descriptor is not None:
+            os.close(descriptor)
+        _discard(path)
+        raise
+
+
+def _discard(path):
+    """Remove a file this operation created; a file that is no longer there is not an error."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
 def _write(path, document, secrets):
+    """The report at ``path``, whole or not at all: it is written to a new file beside it and put in
+    place by one rename, so a failure leaves the previous content of ``path``, if any, as it was."""
     text = _text(document, secrets)
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(text, encoding='utf-8')
+    staged = out.with_name(f'.{out.name}.{os.getpid()}.partial')
+    _create(staged, text)
+    try:
+        os.replace(staged, out)
+    except BaseException:
+        _discard(staged)
+        raise
 
 
 def main(argv):
@@ -927,16 +978,17 @@ def main(argv):
                 _write(args.out, result, secrets)
             else:
                 # The whole updated document, identifiers included: a new private file, never the report
-                # and never over a file. If the report cannot be written, the document does not stay.
+                # and never over a file. A failure while it is created, written or closed leaves no file of
+                # this call, and if the report cannot be written afterwards the document does not stay.
+                # The two files are not one atomic step: a process killed between them leaves the document
+                # without its report.
                 if Path(args.proposal_file).resolve() == Path(args.out).resolve():
                     raise ValueError('the proposal and the report are two files')
-                with os.fdopen(os.open(args.proposal_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w',
-                               encoding='utf-8') as file:
-                    file.write(json.dumps(composed[0], indent=2) + '\n')
+                _create(args.proposal_file, json.dumps(composed[0], indent=2) + '\n')
                 try:
                     _write(args.out, result, secrets)
                 except BaseException:
-                    Path(args.proposal_file).unlink()
+                    _discard(args.proposal_file)
                     raise
             print(json.dumps(dict(gap=result['gap'], requirements=len(result['requirements']),
                                   proposal=result['proposal'] is not None, exit_code=result['exit_code'])))

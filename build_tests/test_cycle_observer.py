@@ -186,6 +186,37 @@ class FakeAnswer:
         return self.body[:limit]
 
 
+class FailingFile:
+    """A real file that fails at one stage of its life, after really writing its first 20 characters."""
+
+    def __init__(self, file, stage):
+        self.file, self.stage = file, stage
+
+    def write(self, text):
+        if self.stage == 'write':
+            self.file.write(text[:20])
+            self.file.flush()
+            raise OSError('synthetic: the write failed')
+        return self.file.write(text)
+
+    def flush(self):
+        self.file.flush()
+        if self.stage == 'flush':
+            raise OSError('synthetic: the flush failed')
+
+    def fileno(self):
+        return self.file.fileno()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.file.close()
+        if self.stage == 'close':
+            raise OSError('synthetic: the close failed')
+        return False
+
+
 class FakeOpener:
     """An opener that never opens a socket: it records the request and answers or raises what it was given."""
 
@@ -882,9 +913,11 @@ class ProposalTests(unittest.TestCase):
             self.assertEqual((folder / 'proposal.json').stat().st_mode & 0o777, 0o600)
             self.assertEqual(command('missing', 'proposal.json'), 2)   # an existing file is never replaced
             self.assertEqual(json.loads((folder / 'proposal.json').read_text()), written)
-            unproven = dict(observation, identity=dict(observation['identity'], proves_pipeline_role_permission=False))
-            (folder / 'observation.json').write_text(json.dumps(unproven))
-            self.assertEqual(command('covered', 'none.json'), 0)   # a denial of an unproven caller is no gap
+            local = dict(observation, identity=dict(binding=observer.LOCAL, judgement='MISMATCH',
+                                                    account_matches_expected=True,
+                                                    proves_pipeline_role_permission=False))
+            (folder / 'observation.json').write_text(json.dumps(local))
+            self.assertEqual(command('covered', 'none.json'), 0)   # a denial of a local principal is no gap
             said = json.loads((folder / 'covered.out.json').read_text())['observation']
             self.assertEqual((said['speaks_for_the_role'], said['denied']), (False, ['ecr BatchGetImage']))
             (folder / 'covered.out.json').unlink()
@@ -937,12 +970,139 @@ class ProposalTests(unittest.TestCase):
                 with self.subTest(change=sorted(change)):
                     self.assertEqual(command(dict(good, **change)), (2, None))
             self.assertEqual(command([good]), (2, None))
-            for unproven in (1, 'true', None, False):   # only the judged role speaks for the role
-                with self.subTest(proves=unproven):
-                    identity = dict(good['identity'], proves_pipeline_role_permission=unproven)
-                    self.assertEqual(command(dict(good, identity=identity)),
-                                     (0, dict(binding=observer.LOCAL, denied=['s3 GetObject'],
-                                              speaks_for_the_role=False)))
+
+    def test_an_observation_speaks_for_the_role_only_when_its_identity_agrees_in_everything(self):
+        f = fixture(('go1-26',))
+        f.s3.get.side_effect = StorageError(403, 'AccessDenied')
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            folder = Path(folder)
+            config = configuration_file(folder)
+            good = dict(run(f), guard=dict(seen=['s3 GetObject']),
+                        config_sha256=hashlib.sha256(config.read_bytes()).hexdigest())
+            (folder / 'policy.json').write_text(json.dumps(policy()).replace(ACCOUNT, ACCOUNTS[Environment.DEV][0]))
+            role = good['identity']
+            self.assertEqual(role, dict(binding=observer.ROLE, judgement='MATCH', account_matches_expected=True,
+                                        proves_pipeline_role_permission=True))
+
+            def command(**identity):
+                (folder / 'observation.json').write_text(json.dumps(dict(good, identity=identity)))
+                out = folder / 'out.json'
+                out.unlink(missing_ok=True)
+                code = observer.main(['permissions', '--config', str(config), '--policy-file',
+                                      str(folder / 'policy.json'), '--units', 'go1-26', '--observation',
+                                      str(folder / 'observation.json'), '--out', str(out)])
+                said = json.loads(out.read_text()) if out.exists() else None
+                return code, said and said['observation']['speaks_for_the_role'], said and sorted(
+                    {row['operation'] for row in said['requirements'] if row['denied_to_the_role_in_observation']})
+            self.assertEqual(command(**role), (1, True, ['s3 GetObject']))   # the control: the judged role
+            # an indicator that the judgement, the account or the binding of the same identity contradicts
+            contradictions = dict(
+                judged_mismatch=dict(role, judgement='MISMATCH'),
+                judged_denied=dict(role, judgement='ACCESS_DENIED'),
+                other_account=dict(role, account_matches_expected=False),
+                mismatch_in_another_account=dict(role, judgement='MISMATCH', account_matches_expected=False),
+                local_declared_role=dict(role, binding=observer.LOCAL),
+                role_without_its_indicator=dict(role, proves_pipeline_role_permission=False),
+            )
+            # an identity block that is not the one observe writes
+            shapes = dict(
+                no_judgement={k: v for k, v in role.items() if k != 'judgement'},
+                no_account={k: v for k, v in role.items() if k != 'account_matches_expected'},
+                no_indicator={k: v for k, v in role.items() if k != 'proves_pipeline_role_permission'},
+                no_binding={k: v for k, v in role.items() if k != 'binding'},
+                indicator_one=dict(role, proves_pipeline_role_permission=1),
+                indicator_text=dict(role, proves_pipeline_role_permission='true'),
+                indicator_null=dict(role, proves_pipeline_role_permission=None),
+                account_one=dict(role, account_matches_expected=1),
+                account_null=dict(role, account_matches_expected=None),
+                judgement_null=dict(role, judgement=None),
+                judgement_true=dict(role, judgement=True),
+                another_binding=dict(role, binding='OPERATOR'),
+                empty={},
+            )
+            for label, identity in {**contradictions, **shapes}.items():
+                with self.subTest(refused=label):
+                    self.assertEqual(command(**identity), (2, None, None))
+            # a coherent report of a caller that is not the role is taken, and never speaks for the role
+            coherent = dict(
+                local_principal=dict(binding=observer.LOCAL, judgement='MISMATCH', account_matches_expected=True,
+                                     proves_pipeline_role_permission=False),
+                the_role_in_local_mode=dict(binding=observer.LOCAL, judgement='MATCH', account_matches_expected=True,
+                                            proves_pipeline_role_permission=False),
+                role_mode_refused=dict(binding=observer.ROLE, judgement='MISMATCH', account_matches_expected=False,
+                                       proves_pipeline_role_permission=False),
+            )
+            for label, identity in coherent.items():
+                with self.subTest(taken=label):
+                    self.assertEqual(command(**identity), (0, False, []))
+
+    def test_a_failure_while_the_proposal_is_created_written_or_closed_leaves_no_file_of_the_call(self):
+        missing = policy(ImageBaseRepositories=dict(Action=['ecr:DescribeImages']))
+        real = os.fdopen
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            folder = Path(folder)
+            config = configuration_file(folder)
+            (folder / 'missing.json').write_text(json.dumps(missing).replace(ACCOUNT, ACCOUNTS[Environment.DEV][0]))
+            proposal, out = folder / 'proposal.json', folder / 'report.json'
+
+            def command():
+                code = observer.main(['permissions', '--config', str(config), '--policy-file',
+                                      str(folder / 'missing.json'), '--units', 'go1-26', '--out', str(out),
+                                      '--proposal-file', str(proposal)])
+                return code, proposal.exists(), out.exists(), sorted(p.name for p in folder.glob('.*'))
+
+            def failing(stage):
+                def opened(descriptor, *args, **kwargs):
+                    if stage == 'open':   # the descriptor exists and no file object ever owns it
+                        self.assertTrue(os.fstat(descriptor))
+                        raise OSError('synthetic: the file object could not be made')
+                    file = real(descriptor, *args, **kwargs)
+                    ours = os.path.samestat(os.fstat(file.fileno()), os.stat(proposal)) if proposal.exists() else False
+                    return FailingFile(file, stage) if ours else file   # only the proposal fails
+                return opened
+            for stage in ('open', 'write', 'flush', 'close'):
+                with self.subTest(failure=stage), patch.object(observer.os, 'fdopen', failing(stage)):
+                    self.assertEqual(command(), (2, False, False, []))
+            self.assertEqual(command(), (1, True, True, []))   # the control: without a failure both are there
+            written = proposal.read_bytes()
+            self.assertEqual(json.loads(written)['Statement'][-1]['Sid'], 'CycleObserverImageRepository1')
+            # a file that was already there is neither truncated nor removed, whatever fails afterwards
+            out.unlink()
+            for stage in ('write', 'close'):
+                with self.subTest(existing=stage), patch.object(observer.os, 'fdopen', failing(stage)):
+                    self.assertEqual(command(), (2, True, False, []))
+                    self.assertEqual(proposal.read_bytes(), written)
+
+    def test_a_report_is_put_in_place_whole_or_the_previous_one_stays(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'deep' / 'report.json'
+            observer._write(out, dict(value='first'), (ACCOUNT,))
+            self.assertEqual((json.loads(out.read_text()), out.stat().st_mode & 0o777), (dict(value='first'), 0o600))
+            observer._write(out, dict(value='second'), (ACCOUNT,))
+            self.assertEqual(json.loads(out.read_text()), dict(value='second'))
+            real = os.fdopen
+            for stage in ('write', 'flush', 'close'):
+                def failing(descriptor, *args, stage=stage, **kwargs):
+                    return FailingFile(real(descriptor, *args, **kwargs), stage)
+                with self.subTest(failure=stage), self.assertRaises(OSError), \
+                        patch.object(observer.os, 'fdopen', failing):
+                    observer._write(out, dict(value='third'), (ACCOUNT,))
+                self.assertEqual(json.loads(out.read_text()), dict(value='second'))
+                self.assertEqual([p.name for p in out.parent.iterdir()], ['report.json'])
+            with self.assertRaises(OSError), \
+                    patch.object(observer.os, 'replace', Mock(side_effect=OSError('synthetic'))):
+                observer._write(out, dict(value='third'), (ACCOUNT,))
+            self.assertEqual(json.loads(out.read_text()), dict(value='second'))
+            self.assertEqual([p.name for p in out.parent.iterdir()], ['report.json'])
+            # the staging name of another call that is already there is not taken over nor removed
+            staged = out.with_name(f'.{out.name}.{os.getpid()}.partial')
+            staged.write_text('of another call')
+            with self.assertRaises(FileExistsError):
+                observer._write(out, dict(value='third'), (ACCOUNT,))
+            self.assertEqual(staged.read_text(), 'of another call')
+            self.assertEqual(json.loads(out.read_text()), dict(value='second'))
 
     def test_a_statement_is_judged_against_every_key_a_reading_may_touch(self):
         space = f'arn:aws:s3:::{BUCKET}/v2/DEV'
