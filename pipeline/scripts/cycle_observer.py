@@ -47,7 +47,11 @@ inputs, not a proof; the report says which. DEV only; HOM and recovery are out o
 ``permissions`` compares the text of ONE identity policy (the single inline of the role, read by the
 owner: the role cannot read itself) with the actions and resources this observer uses. It does not
 evaluate conditions, boundaries, SCP/RCP, session or resource policies, and it changes nothing: no
-IAM call exists here. Only a pair the text does not cover (MISSING) is a gap an addition can close,
+IAM call exists here. A statement is read against all a reading may touch: one bucket, one
+repository, or every key under ``v2/DEV/<space>/`` (the key names are not known here). COVERED and
+DENIED need a plain statement that takes all of it; a statement that takes part of it, or carries a
+condition or a negated element, or would only match by a wildcard spanning ARN segments, leaves the
+pair NOT_EVALUATED. Only a pair the text does not cover at all (MISSING) is a gap an addition can close,
 and only then a proposal comes out, as text: the whole updated document (what a PutRolePolicy takes:
 the fragment alone would erase the rest), with every existing statement kept as it is and in its
 place, conditions and Deny included, plus new Allow statements for exactly the missing pairs. An
@@ -73,7 +77,8 @@ written only to ``--proposal-file`` (a new private file), and only when there is
 
 Exit: 0 the observation completed and its links agree (whatever the state of the cycle); 1 a reading
 was denied, incomplete or indeterminate, or two sources contradict (``permissions``: a gap); 2
-invocation or configuration refused, nothing written.
+invocation or configuration refused, or a report that would carry an identifier of the destination
+(an answer that repeats one is not written, by design): nothing written.
 """
 import argparse
 import copy
@@ -233,22 +238,25 @@ def _run_fact(run, link):
     return fact
 
 
-def _labels(step, release_id, unit):
-    """The run name each workflow gives a run of this cycle: a label, not a proof. The sign label names
-    the build run without its attempt, so it does not tell two attempts of the same build apart."""
+def _labels(step, release_id, unit, repository):
+    """The run names each workflow can give a run of this cycle: labels, not proofs. The sign label names
+    the build run without its attempt, so it does not tell two attempts of the same build apart. The
+    approve and promote workflows take the release as ``r<run>-a<attempt>`` or qualified by its
+    repository, and their run name copies what was given: both forms are this release."""
     release, run = str(release_id), release_id.build.run
-    return {'sign': (f'sign DEV {unit} build {run}', False),
-            'register': (f'register DEV Release {release}', False),
-            'approve': (f'approve DEV Release {release}', False),
-            'promote': (f'promote DEV {release} window ', True),
-            'independent_read': (f'independent DEV release {release}', False)}[step]
+    forms = (release, f'{repository}@{release}')
+    return {'sign': ((f'sign DEV {unit} build {run}',), False),
+            'register': ((f'register DEV Release {release}',), False),
+            'approve': (tuple(f'approve DEV Release {form}' for form in forms), False),
+            'promote': (tuple(f'promote DEV {form} window ' for form in forms), True),
+            'independent_read': ((f'independent DEV release {release}',), False)}[step]
 
 
 def observe(request, configuration, producer, *, binding, identity, s3, ecr, github,
             clock=reader._now, budget=200):
     """The facts of one cycle over injected transports; the same code runs over the offline models."""
     trace = reader.Trace(request, configuration.region, clock)
-    release_id, units = request.release_id, request.units
+    release_id, units = request.release_id, tuple(sorted(request.units, key=lambda unit: unit.position))
     report = dict(record='cycle-observation', schema_version=1, environment='DEV',
                   cycle=dict(release=str(release_id), build_run=release_id.build.run,
                              build_attempt=release_id.build.attempt, units=[str(unit) for unit in units]),
@@ -278,7 +286,13 @@ def observe(request, configuration, producer, *, binding, identity, s3, ecr, git
                 if (row['raw'], row['service'], row['operation'], row['result']) == (
                         True, 'ecr', 'DescribeImages', UNKNOWN) and 'reason' not in row:
                     row.update(result=ABSENT, reason='ADAPTER_CONFIRMED_ABSENCE')
-        return value, result
+        # The journal may lower a request after its value came back (an invalid interval). A reading is
+        # as good as the worst request under it, and a fact is only derived from one that concluded.
+        worst = next((row for row in trace.rows[position + 1:] if row['result'] not in CONCLUDED), None)
+        if result in CONCLUDED and worst is not None:
+            result = UNKNOWN
+            trace.rows[position].update(result=UNKNOWN, reason=worst.get('reason', 'REQUEST_NOT_CONCLUDED'))
+        return (value if result in CONCLUDED else None), result
 
     def finish():
         report['completed_at'] = clock()
@@ -331,7 +345,7 @@ def observe(request, configuration, producer, *, binding, identity, s3, ecr, git
     check('build_run_head_is_source_sha', origin is None or origin.get('head_sha') == request.source_sha)
     job_facts = {step: dict(read=jobs_read if jobs is None else ABSENT) for step in ('build', 'scan', 'publish')}
     for job in jobs or ():
-        for step in BUILD_JOBS.get(job.get('name'), ()):
+        for step in BUILD_JOBS.get(job.get('name'), ()) if isinstance(job.get('name'), str) else ():
             job_facts[step] = dict(read=FOUND, name=job['name'], **{
                 name: job.get(name) if isinstance(job.get(name), str) else None
                 for name in ('status', 'conclusion', 'started_at', 'completed_at')})
@@ -349,9 +363,9 @@ def observe(request, configuration, producer, *, binding, identity, s3, ecr, git
         runs, result = listings[step]
         if runs is None:
             return dict(runs_read=result, runs=[])
-        text, prefix = _labels(step, release_id, unit)
+        texts, prefix = _labels(step, release_id, unit, producer.repository)
         chosen = [run for run in runs if isinstance(run.get('display_title'), str) and (
-            run['display_title'].startswith(text) if prefix else run['display_title'] == text)]
+            run['display_title'].startswith(texts) if prefix else run['display_title'] in texts)]
         chosen.sort(key=lambda run: run['id'])
         return dict(runs_read=FOUND if chosen else ABSENT,
                     runs=[_run_fact(run, 'RUN_NAME_LABEL') for run in chosen])
@@ -390,7 +404,8 @@ def observe(request, configuration, producer, *, binding, identity, s3, ecr, git
 
     def signature(unit):
         if record is None:
-            return dict(read=NOT_READ, reason='NO_RELEASE_RECORD')
+            return dict(read=NOT_READ, reason='NO_RELEASE_RECORD' if record_read == ABSENT else
+                        'RELEASE_RECORD_NOT_READ')
         value = record.provenance.get('signature') if len(release.units) == 1 else (
             record.provenance.get('signatures') or {}).get(str(unit))
         return dict(read=FOUND if isinstance(value, str) else ABSENT, origin='RELEASE_RECORD_PROVENANCE',
@@ -402,7 +417,8 @@ def observe(request, configuration, producer, *, binding, identity, s3, ecr, git
             # The digest of a publication is only known from the release record here (the publish
             # evidence artifact is listed, not opened): without it the index cannot be asked, which
             # says nothing about the publication itself.
-            fact.update(read=NOT_READ, reason='NO_DIGEST_SOURCE', platforms={}, manifests={})
+            fact.update(read=NOT_READ, platforms={}, manifests={}, reason='NO_DIGEST_SOURCE' if (
+                record is not None or record_read == ABSENT) else 'DIGEST_SOURCE_NOT_READ')
             return fact
         platforms, result = read('ecr', 'index_by_digest', artifact,
                                  lambda: index_reader.manifest_digests(Environment.DEV, artifact, images[artifact]),
@@ -507,13 +523,54 @@ def canonical_policy(document):
     document = normal(document)
     statements = document.get('Statement')
     document['Statement'] = sorted([statements] if isinstance(statements, dict) else statements,
-                                   key=lambda statement: statement.get('Sid', ''))
+                                   key=lambda statement: statement.get('Sid') if isinstance(
+                                       statement.get('Sid'), str) else '')
     return json.dumps(document, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
 
 
+def _reach(pattern, text):
+    """The positions of ``pattern`` (``*`` any run, ``?`` any one character) once it consumed ``text``."""
+    def closed(states):
+        while True:
+            more = {i + 1 for i in states if i < len(pattern) and pattern[i] == '*'} - states
+            if not more:
+                return states
+            states = states | more
+    states = closed({0})
+    for character in text:
+        states = closed({i if pattern[i] == '*' else i + 1 for i in states
+                         if i < len(pattern) and pattern[i] in ('*', '?', character)})
+    return states
+
+
 def _glob(pattern, text, *, fold=False):
-    expression = re.escape(pattern).replace(r'\*', '.*').replace(r'\?', '.')
-    return re.fullmatch(expression, text, re.IGNORECASE if fold else 0) is not None
+    """IAM wildcard match of a whole text; an action is compared without case (ASCII), a resource with it."""
+    if fold:
+        pattern, text = pattern.lower(), text.lower()
+    return len(pattern) in _reach(pattern, text)
+
+
+def _relation(pattern, resource, whole):
+    """How a resource pattern stands to what a reading touches: FULL, PARTIAL or NONE.
+
+    ``whole`` readings touch one exact resource (the bucket, a repository). The others touch every key
+    under a prefix, whatever its name: FULL is a pattern that takes every such key, PARTIAL one that
+    takes some. A wildcard is matched inside its ARN segment; a pattern that would only match by
+    spanning segments is PARTIAL here, never FULL: this reader does not decide it."""
+    def within(pattern, text):
+        states = _reach(pattern, text)
+        if whole:
+            return 'FULL' if len(pattern) in states else 'NONE'
+        if any(i < len(pattern) and set(pattern[i:]) == {'*'} for i in states):
+            return 'FULL'
+        return 'PARTIAL' if states else 'NONE'
+
+    if pattern == '*':
+        return 'FULL'
+    ours, theirs = pattern.split(':', 5), resource.split(':', 5)
+    if len(ours) == len(theirs) == 6 and all(_glob(mine, other) for mine, other in zip(ours[:5], theirs[:5])):
+        return within(ours[5], theirs[5])
+    return 'NONE' if within(pattern, resource) == 'NONE' else 'PARTIAL'
 
 
 def _statements(policy):
@@ -525,35 +582,49 @@ def _statements(policy):
 
 
 def _resources(configuration, artifacts):
-    """Resource class -> (the resource a reading touches, the resource an addition would name)."""
+    """Resource class -> (what a reading touches, whether that is one whole resource, what an addition names).
+
+    A record reading touches keys under ``v2/DEV/<space>/`` whose names this comparison does not know,
+    so a statement is judged against all of them."""
     bucket = 'arn:aws:s3:::' + configuration.records.bucket
     repository = f'arn:aws:ecr:{configuration.region}:{configuration.account}:repository/'
     return {
-        'records-bucket': [(bucket, bucket)],
-        'records-object': [(f'{bucket}/v2/DEV/{space}/x', f'{bucket}/v2/DEV/{space}/*') for space in RECORD_SPACES],
-        'image-repository': [(name, name) for name in (
+        'records-bucket': [(bucket, True, bucket)],
+        'records-object': [(f'{bucket}/v2/DEV/{space}/', False, f'{bucket}/v2/DEV/{space}/*')
+                           for space in RECORD_SPACES],
+        'image-repository': [(name, True, name) for name in dict.fromkeys(
             repository + configuration.registry.repository_prefix + artifact for artifact in artifacts)],
     }
 
 
-def _judge(statements, action, resource):
-    """One (action, resource) against the text: (COVERED | MISSING | DENIED | NOT_EVALUATED, Sids)."""
+def _judge(statements, action, resource, whole):
+    """One (action, resource) against the text: (COVERED | MISSING | DENIED | NOT_EVALUATED, Sids).
+
+    COVERED and DENIED need a plain statement that takes all a reading touches. A statement with a
+    condition or a negated element, a Deny that takes part of it, and an Allow that takes part of it
+    with no Allow taking all, are NOT_EVALUATED: neither covered nor a gap an addition could close."""
     def strings(statement, key):
         value = statement.get(key)
-        return [value] if isinstance(value, str) else value if isinstance(value, list) else []
+        return [item for item in ([value] if isinstance(value, str) else value if isinstance(value, list) else [])
+                if isinstance(item, str)]
 
-    allowed, unclear = [], False
+    allowed, denied, partial, unclear = [], [], set(), False
     for statement in statements:
         plain = not ({'Condition', 'NotAction', 'NotResource', 'Principal', 'NotPrincipal'} & set(statement))
-        matches = (any(_glob(pattern, action, fold=True) for pattern in strings(statement, 'Action'))
-                   and any(_glob(pattern, resource) for pattern in strings(statement, 'Resource')))
-        if statement.get('Effect') == 'Deny' and plain and matches:
-            return 'DENIED', [statement.get('Sid')]
-        if not plain and (matches or {'NotAction', 'NotResource'} & set(statement)):
-            unclear = True   # a condition or a negated element this reader does not evaluate
-        elif statement.get('Effect') == 'Allow' and matches:
-            allowed.append(statement.get('Sid'))
-    if unclear:
+        acts = any(_glob(pattern, action, fold=True) for pattern in strings(statement, 'Action'))
+        relations = {_relation(pattern, resource, whole) for pattern in strings(statement, 'Resource')}
+        reach = next((name for name in ('FULL', 'PARTIAL') if name in relations), 'NONE')
+        effect = statement.get('Effect')
+        if not plain:
+            if (acts and reach != 'NONE') or {'NotAction', 'NotResource'} & set(statement):
+                unclear = True   # a condition or a negated element this reader does not evaluate
+        elif acts and reach == 'FULL' and effect in ('Allow', 'Deny'):
+            (allowed if effect == 'Allow' else denied).append(statement.get('Sid'))
+        elif acts and reach == 'PARTIAL' and effect in ('Allow', 'Deny'):
+            partial.add(effect)
+    if denied:
+        return 'DENIED', denied
+    if unclear or 'Deny' in partial or (not allowed and 'Allow' in partial):
         return 'NOT_EVALUATED', []
     return ('COVERED', allowed) if allowed else ('MISSING', [])
 
@@ -566,35 +637,44 @@ def _symbol(resource):
     return '<records-bucket>' + slash + key
 
 
+def preserves(policy, document):
+    """Whether ``document`` is ``policy`` with plain Allow statements appended and nothing else changed:
+    every existing statement equal and in its place, every other key equal, the new names not taken."""
+    before, after = _statements(policy), _statements(document)
+    added, others = after[len(before):], lambda given: {key: value for key, value in given.items()
+                                                         if key != 'Statement'}
+    names = [statement.get('Sid') for statement in added]
+    return (after[:len(before)] == before and others(document) == others(policy) and bool(added)
+            and all(set(statement) == {'Sid', 'Effect', 'Action', 'Resource'} and statement['Effect'] == 'Allow'
+                    and isinstance(statement['Sid'], str) for statement in added)
+            and len(set(names)) == len(names)
+            and not set(names) & {statement.get('Sid') for statement in before if isinstance(
+                statement.get('Sid'), str)})
+
+
 def propose(policy, configuration, artifacts):
     """(updated document, added statements) for the pairs the text does not cover, or None.
 
     The document is the given one with new Allow statements after the existing ones: one per resource
     class and set of missing actions, naming only the resources that miss them. Nothing existing is
-    edited, reordered or dropped, and that is checked on the result before it is returned."""
+    edited, reordered or dropped: ``preserves`` compares the result with the given policy, and the
+    result is judged again, before it is returned."""
     statements = _statements(policy)
     missing = {}
-    for kind, pairs in _resources(configuration, artifacts).items():
-        for touched, named in pairs:
+    for kind, touched in _resources(configuration, artifacts).items():
+        for resource, whole, named in touched:
             actions = tuple(sorted({action for _, _, action, wanted in IAM_REQUIREMENTS if wanted == kind
-                                    and _judge(statements, action, touched)[0] == 'MISSING'}))
+                                    and _judge(statements, action, resource, whole)[0] == 'MISSING'}))
             if actions:
                 missing.setdefault((kind, actions), []).append(named)
     if not missing:
         return None
-    taken = {statement.get('Sid') for statement in statements}
-    added = []
-    for number, ((kind, actions), resources) in enumerate(sorted(missing.items()), 1):
-        sid = 'CycleObserver' + kind.title().replace('-', '') + str(number)
-        if sid in taken:
-            raise ValueError('a statement of that name is already in the policy')
-        added.append(dict(Sid=sid, Effect='Allow', Action=list(actions), Resource=sorted(resources)))
+    added = [dict(Sid='CycleObserver' + kind.title().replace('-', '') + str(number), Effect='Allow',
+                  Action=list(actions), Resource=sorted(resources))
+             for number, ((kind, actions), resources) in enumerate(sorted(missing.items()), 1)]
     document = copy.deepcopy(policy)
     document['Statement'] = copy.deepcopy(statements) + added
-    kept = document['Statement'][:len(statements)]
-    if kept != statements or {key: value for key, value in document.items() if key != 'Statement'} != {
-            key: value for key, value in policy.items() if key != 'Statement'} or propose(
-                document, configuration, artifacts) is not None:
+    if not preserves(policy, document) or propose(document, configuration, artifacts) is not None:
         raise ValueError('the proposal would not preserve the policy or would not close the gap')
     return document, added
 
@@ -610,13 +690,14 @@ def permissions(policy, configuration, artifacts, seen=None, *, denied=(), bindi
     of_the_role = sorted(set(denied)) if binding == ROLE else []
     rows = []
     for service, operation, action, kind in IAM_REQUIREMENTS:
-        results = [_judge(statements, action, touched) for touched, _ in resources[kind]]
+        results = [_judge(statements, action, resource, whole) for resource, whole, _ in resources[kind]]
         worst = next((name for name in ('DENIED', 'NOT_EVALUATED', 'MISSING')
                       if any(result == name for result, _ in results)), 'COVERED')
         rows.append(dict(operation=f'{service} {operation}', action=action, resource_class=kind,
                          resources=len(results), result=worst,
                          denied_to_the_role_in_observation=f'{service} {operation}' in of_the_role,
                          statements=sorted({sid for _, sids in results for sid in sids if isinstance(sid, str)})))
+    # a row says the worst of its resources; the statements named are of every resource of the row
     mapped = {f'{service} {operation}' for service, operation, _, _ in IAM_REQUIREMENTS} | {
         'sts GetCallerIdentity', 'sts AssumeRoleWithWebIdentity'}
     unmapped = sorted((set(seen or ()) | set(denied)) - mapped)
@@ -769,10 +850,37 @@ def arguments(argv):
     return args
 
 
-def _write(path, document, secrets):
+def _text(document, secrets):
+    """The bytes of a report, or ValueError when they would carry an identifier of the destination."""
     text = json.dumps(document, sort_keys=True, indent=2) + '\n'
     if 'arn:aws' in text or any(secret and secret in text for secret in secrets):
         raise ValueError('an identifier would be published')
+    return text
+
+
+def _observed(path, digest):
+    """What an observation report says to the comparison: (operations seen, operations denied, binding).
+
+    Only a report of ``observe`` for this same configuration is taken, and it speaks for the role only
+    when its caller was judged to be the role. A GitHub denial is not a denial of the role."""
+    observation = json.loads(Path(path).read_text(encoding='utf-8'))
+    observation = observation if isinstance(observation, dict) else {}
+    identity, guard, reads = (observation.get(name) for name in ('identity', 'guard', 'reads'))
+    seen = guard.get('seen') if isinstance(guard, dict) else None
+    if not ((observation.get('record'), observation.get('environment'), observation.get('config_sha256')) == (
+            'cycle-observation', 'DEV', digest) and isinstance(identity, dict)
+            and isinstance(seen, list) and all(isinstance(item, str) for item in seen)
+            and isinstance(reads, list) and all(isinstance(row, dict) for row in reads)):
+        raise ValueError('not an observation of this configuration')
+    denied = sorted({f"{row.get('service')} {row.get('operation')}" for row in reads
+                     if row.get('raw') is True and row.get('result') == DENIED
+                     and row.get('service') in READ_OPERATIONS and isinstance(row.get('operation'), str)})
+    role = identity.get('binding') == ROLE and identity.get('proves_pipeline_role_permission') is True
+    return seen, denied, ROLE if role else LOCAL
+
+
+def _write(path, document, secrets):
+    text = _text(document, secrets)
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding='utf-8')
@@ -789,26 +897,28 @@ def main(argv):
         if args.command == 'permissions':
             from distroless_factory.catalog.units import canonical_units
             units = _units(args.units) if args.units else tuple(UnitId.of(unit) for unit in canonical_units())
-            seen, denied, binding = None, (), None
-            if args.observation:
-                observation = json.loads(Path(args.observation).read_text(encoding='utf-8'))
-                seen, identity = observation['guard']['seen'], observation['identity']
-                # an observation speaks for the role only when its caller was judged to be the role
-                binding = ROLE if (identity['binding'], identity['proves_pipeline_role_permission']) == (
-                    ROLE, True) else LOCAL
-                denied = sorted({f"{row['service']} {row['operation']}" for row in observation['reads']
-                                 if row['raw'] and row['result'] == DENIED and row['service'] != 'github'})
+            seen, denied, binding = _observed(args.observation, digest) if args.observation else (None, (), None)
             policy = json.loads(Path(args.policy_file).read_text(encoding='utf-8'))
             members = tuple(member for unit in units for member in unit.unit.members)
             result = permissions(policy, dev, members, seen, denied=denied, binding=binding)
             result['config_sha256'] = digest
             composed = propose(policy, dev, members)
-            if composed is not None and args.proposal_file:
-                # The whole updated document, identifiers included: a new private file, never the report.
+            _text(result, secrets)   # judged before anything is written
+            if composed is None or not args.proposal_file:
+                _write(args.out, result, secrets)
+            else:
+                # The whole updated document, identifiers included: a new private file, never the report
+                # and never over a file. If the report cannot be written, the document does not stay.
+                if Path(args.proposal_file).resolve() == Path(args.out).resolve():
+                    raise ValueError('the proposal and the report are two files')
                 with os.fdopen(os.open(args.proposal_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w',
                                encoding='utf-8') as file:
                     file.write(json.dumps(composed[0], indent=2) + '\n')
-            _write(args.out, result, secrets)
+                try:
+                    _write(args.out, result, secrets)
+                except BaseException:
+                    Path(args.proposal_file).unlink()
+                    raise
             print(json.dumps(dict(gap=result['gap'], requirements=len(result['requirements']),
                                   proposal=result['proposal'] is not None, exit_code=result['exit_code'])))
             return result['exit_code']

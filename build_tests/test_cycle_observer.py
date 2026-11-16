@@ -20,6 +20,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 from distroless_factory.adapters.health_actions import Response
 from distroless_factory.adapters.release_codec import encode_approval, encode_release
@@ -113,12 +114,13 @@ class FakeActions:
         return Response(200, headers, json.dumps(body).encode())
 
 
-def fixture(names=('go1-26', 'python3-14'), *, registered=True, approved=True, promoted=True, page_size=100):
+def fixture(names=('go1-26', 'python3-14'), *, registered=True, approved=True, promoted=True, page_size=100,
+            account=ACCOUNT):
     units = tuple(UnitId.parse(name) for name in names)
     request = SimpleNamespace(release_id=RID, source_sha=SOURCE_SHA, units=units, observer_run='r900-a1',
                               observer_sha=READ_SHA)
     bucket, world = FakeBucket(page_size=1), FakeWorld(Hypotheses(accepted_media_types_include_indexes=True))
-    publisher, images = Publisher(world, ACCOUNT, REGION), []
+    publisher, images = Publisher(world, account, REGION), []
     for unit in units:
         for artifact in unit.unit.members:
             repository = 'image-base-' + artifact
@@ -162,10 +164,39 @@ def fixture(names=('go1-26', 'python3-14'), *, registered=True, approved=True, p
             for artifact, digest in digests:
                 bucket.put_object(f'v2/DEV/state/{artifact}.json',
                                   encode_state(ArtifactState(Environment.DEV, artifact, REF, digest)))
-    s3, ecr = Mock(wraps=ModelTransport(bucket)), Mock(wraps=EcrModelTransport(world.client(ACCOUNT, REGION)))
+    s3, ecr = Mock(wraps=ModelTransport(bucket)), Mock(wraps=EcrModelTransport(world.client(account, REGION)))
     s3.region = ecr.region = REGION   # Mock wraps does not forward non-callable attributes
     return SimpleNamespace(request=request, bucket=bucket, release=release, images=images, actions=actions,
                            s3=s3, ecr=ecr, identity=Mock(return_value=dict(ROLE_CALLER)))
+
+
+class FakeAnswer:
+    """What ``opener.open`` gives back: a status, headers and a body read with a bound."""
+
+    def __init__(self, status, body, headers):
+        self.status, self.body, self.headers = status, body, headers
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def read(self, limit):
+        return self.body[:limit]
+
+
+class FakeOpener:
+    """An opener that never opens a socket: it records the request and answers or raises what it was given."""
+
+    def __init__(self, answer):
+        self.answer, self.requests = answer, []
+
+    def open(self, request, timeout=None):
+        self.requests.append((request, timeout))
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
 
 
 def configuration_file(folder):
@@ -783,13 +814,16 @@ class ProposalTests(unittest.TestCase):
     def test_the_command_writes_the_document_only_with_a_proposal_and_never_over_a_file(self):
         f = fixture(('go1-26',))
         f.ecr.get_manifest.side_effect = StorageError(403, 'AccessDeniedException', 'synthetic')
+        f.actions.status[f'{BASE}/workflows/approve-dev.yml/runs'] = 403   # not a denial of the AWS role
         observation = dict(run(f), guard=dict(seen=['ecr BatchGetImage', 's3 GetObject']))
         self.assertIn(observer.DENIED, classes(observation, 'ecr', 'BatchGetImage'))
+        self.assertIn(observer.DENIED, classes(observation, 'github'))
         missing = policy(ImageBaseRepositories=dict(Action=['ecr:DescribeImages']))
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             folder = Path(folder)
             config = configuration_file(folder)
+            observation['config_sha256'] = hashlib.sha256(config.read_bytes()).hexdigest()
             for name, document in (('missing', missing), ('covered', policy()), ('observation', observation)):
                 # the policy files name the account of the configuration file, as a real inline does
                 (folder / f'{name}.json').write_text(
@@ -825,6 +859,158 @@ class ProposalTests(unittest.TestCase):
             self.assertIsNone(json.loads((folder / 'covered.out.json').read_text())['proposal'])
             self.assertFalse((folder / 'none.json').exists())
 
+            # exit 2 leaves nothing: the report is judged before the document is created, the two are
+            # never one file, and a document whose report could not be written does not stay
+            def refused(out, proposal, name='missing'):
+                code = observer.main(['permissions', '--config', str(config), '--policy-file',
+                                      str(folder / f'{name}.json'), '--units', 'go1-26', '--out', str(out),
+                                      '--proposal-file', str(proposal)])
+                return code, Path(proposal).exists()
+            self.assertEqual(refused(folder / 'same.json', folder / 'same.json'), (2, False))
+            (folder / 'taken').mkdir()
+            self.assertEqual(refused(folder / 'taken', folder / 'left.json'), (2, False))
+            named = json.loads((folder / 'missing.json').read_text())
+            named['Statement'][0]['Sid'] = ROLE   # a report that would carry the role name
+            (folder / 'named.json').write_text(json.dumps(named))
+            self.assertEqual(refused(folder / 'named.out.json', folder / 'named.proposal.json', 'named'), (2, False))
+            self.assertFalse((folder / 'named.out.json').exists())
+
+    def test_an_observation_file_is_only_taken_for_this_configuration_and_a_proven_role(self):
+        f = fixture(('go1-26',))
+        f.s3.get.side_effect = StorageError(403, 'AccessDenied')
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            folder = Path(folder)
+            config = configuration_file(folder)
+            digest = hashlib.sha256(config.read_bytes()).hexdigest()
+            good = dict(run(f), guard=dict(seen=['s3 GetObject']), config_sha256=digest)
+            (folder / 'policy.json').write_text(json.dumps(policy()).replace(ACCOUNT, ACCOUNTS[Environment.DEV][0]))
+
+            def command(observation):
+                (folder / 'observation.json').write_text(json.dumps(observation))
+                out = folder / 'out.json'
+                out.unlink(missing_ok=True)
+                code = observer.main(['permissions', '--config', str(config), '--policy-file',
+                                      str(folder / 'policy.json'), '--units', 'go1-26', '--observation',
+                                      str(folder / 'observation.json'), '--out', str(out)])
+                return code, json.loads(out.read_text())['observation'] if out.exists() else None
+            self.assertEqual(command(good), (1, dict(binding=observer.ROLE, denied=['s3 GetObject'],
+                                                     speaks_for_the_role=True)))
+            for change in (dict(record='anything'), dict(environment='HOM'), dict(config_sha256='0' * 64),
+                           dict(guard=dict(seen='s3 GetObject')), dict(guard=None), dict(reads={}),
+                           dict(identity=[]), dict(reads=[*good['reads'], 'row'])):
+                with self.subTest(change=sorted(change)):
+                    self.assertEqual(command(dict(good, **change)), (2, None))
+            self.assertEqual(command([good]), (2, None))
+            for unproven in (1, 'true', None, False):   # only the judged role speaks for the role
+                with self.subTest(proves=unproven):
+                    identity = dict(good['identity'], proves_pipeline_role_permission=unproven)
+                    self.assertEqual(command(dict(good, identity=identity)),
+                                     (0, dict(binding=observer.LOCAL, denied=['s3 GetObject'],
+                                              speaks_for_the_role=False)))
+
+    def test_a_statement_is_judged_against_every_key_a_reading_may_touch(self):
+        space = f'arn:aws:s3:::{BUCKET}/v2/DEV'
+
+        def objects(document):
+            report = report_of(document)
+            return ({row['action']: row['result'] for row in report['requirements']
+                     if row['resource_class'] == 'records-object'}, report)
+        both = {'s3:GetObject': 'NOT_EVALUATED', 's3:GetObjectVersion': 'NOT_EVALUATED'}
+        # a Deny narrower than the key space is never read as covered, and never proposed around
+        for resource in (f'arn:aws:s3:::{BUCKET}/*.json', f'{space}/releases/42-7/*', f'{space}/state/x'):
+            with self.subTest(deny=resource.rpartition(BUCKET)[2]):
+                results, report = objects(policy(DenyPart=dict(Effect='Deny', Action='s3:GetObject*',
+                                                               Resource=resource)))
+                self.assertEqual(results, both)
+                self.assertEqual((report['gap'], report['exit_code'], report['proposal']), (True, 1, None))
+        spaces = [f'{space}/{name}/*' for name in ('releases', 'approvals', 'receipts', 'state')]
+        results, report = objects(policy(RecordsRead=dict(Resource=spaces), DenyEvidence=dict(
+            Effect='Deny', Action='s3:GetObject*', Resource=f'{space}/evidence/*.json')))
+        self.assertEqual((results, report['proposal'], report['missing_actions']), (both, None, []))
+        self.assertEqual({item['reason'] for item in report['not_proposable']}, {'STATEMENT_NOT_EVALUATED'})
+        # an Allow narrower than the key space is neither covered nor a gap to close with a broader grant
+        for resource in (f'{space}/*/*.json', [f'{space}/{name}/x' for name in observer.RECORD_SPACES]):
+            with self.subTest(allow=str(resource)[-20:]):
+                results, report = objects(policy(RecordsRead=dict(Resource=resource)))
+                self.assertEqual((results, report['proposal']), (both, None))
+        # narrower in one space and nothing in the others: only the others are a gap to close
+        results, report = objects(policy(RecordsRead=dict(Resource=f'{space}/releases/42-7/*')))
+        self.assertEqual(results, both)
+        self.assertEqual([item['resources'] for item in report['proposal']['added']], [[
+            f'<records-bucket>/v2/DEV/{name}/*' for name in ('approvals', 'evidence', 'receipts', 'state')]])
+        # every form that takes all the keys under the prefix is covered
+        for resource in ('*', 'arn:aws:s3:::*', f'arn:aws:s3:::{BUCKET}/*', f'arn:aws:s3:::{BUCKET}/v2/*',
+                         f'{space}/*', f'arn:aws:s3:::{BUCKET}/v2/D?V/*', [f'{space}/{name}*' for name in
+                                                                            observer.RECORD_SPACES]):
+            with self.subTest(covered=str(resource)[-20:]):
+                self.assertEqual(set(objects(policy(RecordsRead=dict(Resource=resource)))[0].values()), {'COVERED'})
+        # the two Deny that take a whole space are both named, in whatever order they come
+        denies = dict(DenyB=dict(Effect='Deny', Action='s3:GetObject', Resource='*'),
+                      DenyA=dict(Effect='Deny', Action='s3:Get*', Resource=f'arn:aws:s3:::{BUCKET}/*'))
+        for document in (policy(**denies), policy(**dict(reversed(denies.items())))):
+            row = next(row for row in report_of(document)['requirements'] if row['action'] == 's3:GetObject')
+            self.assertEqual((row['result'], row['statements']), ('DENIED', ['DenyA', 'DenyB']))
+
+    def test_resources_keep_their_case_and_their_arn_segments_and_principals_are_not_read_as_plain(self):
+        def images(document):
+            return {row['result'] for row in report_of(document)['requirements']
+                    if row['resource_class'] == 'image-repository'}
+        exact = f'arn:aws:ecr:{REGION}:{ACCOUNT}:repository/image-base-*'
+        self.assertEqual(images(policy(ImageBaseRepositories=dict(Resource=exact))), {'COVERED'})
+        self.assertEqual(images(policy(ImageBaseRepositories=dict(Resource=exact.replace('image-base', 'Image-Base')))),
+                         {'MISSING'})
+        self.assertEqual(images(policy(ImageBaseRepositories=dict(Resource=f'arn:aws:ecr:{REGION}:*:repository/*'))),
+                         {'COVERED'})   # a wildcard inside its own segment
+        for spanning in ('arn:aws:ecr:*:repository/image-base-*', 'arn:aws:ecr:*', 'arn:*image-base-*'):
+            with self.subTest(pattern=spanning):   # a match only by spanning segments is not decided here
+                report = report_of(policy(ImageBaseRepositories=dict(Resource=spanning)))
+                self.assertEqual(images(policy(ImageBaseRepositories=dict(Resource=spanning))), {'NOT_EVALUATED'})
+                self.assertIsNone(report['proposal'])
+        self.assertEqual(images(policy(ImageBaseRepositories=dict(Principal='*'))), {'NOT_EVALUATED'})
+        folded = policy(ImageBaseRepositories=dict(Action=['ecr:DescribeImageſ', 'ecr:BatchGetImage']))
+        self.assertEqual(images(folded),
+                         {'MISSING', 'COVERED'})   # an action is compared without case, in ASCII only
+        bucket = {row['result'] for row in report_of(policy(RecordsBucket=dict(
+            Resource=f'arn:aws:s3:::{BUCKET.upper()}')))['requirements'] if row['resource_class'] == 'records-bucket'}
+        self.assertEqual(bucket, {'MISSING'})
+        odd = policy()
+        odd['Statement'][0]['Sid'], odd['Statement'][1]['Sid'] = None, 7   # no name to sort by: no error
+        self.assertEqual(len(hashlib.sha256(observer.canonical_policy(odd)).hexdigest()), 64)
+        self.assertFalse(report_of(odd)['gap'])
+        twice = observer.propose(policy(ImageBaseRepositories=None), CONFIG, ('go1-26', 'go1-26'))[1]
+        self.assertEqual(len(twice[0]['Resource']), 1)   # a repeated artifact is one resource
+
+    def test_the_result_is_compared_with_the_given_policy_before_it_is_returned(self):
+        document = policy(ImageBaseRepositories=dict(Action=['ecr:DescribeImages']), **self.EXTRA)
+        updated, added = observer.propose(document, CONFIG, self.ARTIFACTS)
+        self.assertTrue(observer.preserves(document, updated))
+        kept = len(document['Statement'])
+        tampered = {
+            'a Deny dropped': [s for s in updated['Statement'] if s.get('Effect') != 'Deny'],
+            'a statement dropped': updated['Statement'][1:],
+            'a statement edited': [dict(updated['Statement'][0], Resource='*'), *updated['Statement'][1:]],
+            'a condition dropped': [{k: v for k, v in s.items() if k != 'Condition'} for s in updated['Statement']],
+            'statements reordered': [*reversed(updated['Statement'][:kept]), *added],
+            'nothing added': updated['Statement'][:kept],
+            'a Deny added': [*updated['Statement'][:kept], dict(added[0], Effect='Deny')],
+            'a conditioned Allow added': [*updated['Statement'][:kept], dict(added[0], Condition={})],
+            'a name taken': [*updated['Statement'][:kept], dict(added[0], Sid='RecordsRead')],
+            'a name repeated': [*updated['Statement'], dict(added[0])],
+        }
+        for label, statements in tampered.items():
+            with self.subTest(tampered=label):
+                self.assertFalse(observer.preserves(document, dict(updated, Statement=statements)))
+        self.assertFalse(observer.preserves(document, dict(updated, Version='2008-10-17')))
+        # and the composition itself is checked: a copy that lost its Deny is refused, not returned
+        real = copy.deepcopy
+
+        def lossy(value):
+            value = real(value)
+            return [s for s in value if s.get('Effect') != 'Deny'] if isinstance(value, list) else value
+        with patch.object(observer.copy, 'deepcopy', lossy), self.assertRaises(ValueError):
+            observer.propose(document, CONFIG, self.ARTIFACTS)
+
 
 class BoundaryTests(unittest.TestCase):
     def test_reused_pieces_exist_with_the_contract_this_layer_relies_on(self):
@@ -840,12 +1026,65 @@ class BoundaryTests(unittest.TestCase):
                                   for operation in observer.READ_OPERATIONS[service]})
 
     def test_github_transport_refuses_every_endpoint_outside_the_read_list_before_any_request(self):
-        get = observer.github_transport('synthetic-token')
-        for path in (f'{BASE}/workflows/promote-dev.yml/dispatches', f'{BASE}/runs/1/rerun', f'{BASE}/runs/1/cancel',
-                     f'{BASE}/artifacts/1/zip', '/repos/other/repo/actions/runs/1', f'{BASE}/runs/1/approve',
-                     f'{BASE}/variables', f'{BASE}/runs/1?x=;'):
-            with self.subTest(path=path), self.assertRaises(ValueError):
-                get(path)
+        opener = FakeOpener(AssertionError('a request left'))
+        with patch.object(observer, 'build_opener', lambda *handlers: opener):
+            get = observer.github_transport('synthetic-token')
+            for path in (f'{BASE}/workflows/promote-dev.yml/dispatches', f'{BASE}/runs/1/rerun',
+                         f'{BASE}/runs/1/cancel', f'{BASE}/artifacts/1/zip', '/repos/other/repo/actions/runs/1',
+                         f'{BASE}/runs/1/approve', f'{BASE}/variables', f'{BASE}/runs/1?x=;', f'{BASE}/runs/1/',
+                         f'{BASE}/runs/1/logs', f'{BASE}/runs/1\n', f'{BASE}/runs/1?a=1?b=2', f'{BASE}/runs/../1'):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    get(path)
+        self.assertEqual(opener.requests, [])
+
+    def test_github_transport_only_sends_a_bounded_get_without_redirect_and_keeps_no_error_text(self):
+        path, handlers = f'{BASE}/runs/1/attempts/1/jobs?per_page=100&page=1', []
+
+        def transport(answer):
+            opener = FakeOpener(answer)
+            with patch.object(observer, 'build_opener', lambda *given: handlers.append(given) or opener):
+                return opener, observer.github_transport('synthetic-token')
+        opener, get = transport(FakeAnswer(200, b'{"jobs": []}', {'Content-Length': '12', 'Link': '<x>; rel="next"'}))
+        self.assertEqual(get(path), Response(200, {'link': '<x>; rel="next"'}, b'{"jobs": []}'))
+        (request, timeout), = opener.requests
+        self.assertEqual((request.get_method(), request.full_url, request.data, timeout),
+                         ('GET', 'https://api.github.com' + path, None, 30))
+        self.assertEqual(request.get_header('Authorization'), 'Bearer synthetic-token')
+        redirect, = handlers[0]
+        self.assertIsInstance(redirect, observer.HTTPRedirectHandler)
+        self.assertIsNone(redirect.redirect_request(request, None, 302, 'Found', {}, 'https://elsewhere.invalid/'))
+        self.assertEqual(transport(FakeAnswer(200, b'{}', {}))[1](path), Response(200, {}, b'{}'))
+        for answer in (FakeAnswer(200, b'{"jobs": []}', {'Content-Length': '13'}),      # a cut body
+                       FakeAnswer(200, b'{"jobs": []}', {'Content-Length': 'twelve'}),
+                       FakeAnswer(200, b' ' * 4_000_001, {}),                              # beyond the bound
+                       URLError('synthetic'), TimeoutError('synthetic'), ConnectionResetError('synthetic')):
+            with self.subTest(answer=getattr(answer, 'headers', answer)), self.assertRaises(reader.IncompleteRead):
+                transport(answer)[1](path)
+        with HTTPError('https://api.github.com' + path, 403, 'synthetic text of the service', {},
+                       io.BytesIO(b'synthetic body')) as denied:
+            self.assertEqual(transport(denied)[1](path), Response(403, {}, b''))
+
+    def test_the_local_session_is_the_named_profile_pinned_as_the_driver_pins_its_own(self):
+        from distroless_factory.drivers import sts
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / 'config'
+            config.write_text('[profile synthetic-local]\nregion = sa-east-1\nmax_attempts = 9\n')
+            ambient = dict(AWS_CONFIG_FILE=str(config), AWS_SHARED_CREDENTIALS_FILE=str(Path(folder) / 'none'),
+                           AWS_PROFILE='another', AWS_ACCESS_KEY_ID='synthetic', AWS_SECRET_ACCESS_KEY='synthetic',
+                           AWS_EC2_METADATA_DISABLED='true')
+            with patch.dict(os.environ, ambient):
+                session = observer.local_session('synthetic-local', REGION)
+                core = session._session
+                self.assertEqual((session.profile_name, session.region_name), ('synthetic-local', REGION))
+                for name, value in sts.session_variables(REGION).items():
+                    self.assertEqual(core.get_config_variable(name), value, name)
+                pinned = core.get_default_client_config()
+                self.assertEqual((pinned.connect_timeout, pinned.read_timeout, pinned.retries),
+                                 (sts.CONNECT_TIMEOUT_SECONDS, sts.READ_TIMEOUT_SECONDS, sts.RETRIES))
+                providers = {provider.METHOD for provider in core.get_component('credential_provider').providers}
+                self.assertFalse(providers & set(observer.NOT_THE_PROFILE))
+                # the profile has no credential: none is taken from the environment or from an instance
+                self.assertIsNone(session.get_credentials())
 
     def test_invalid_invocations_exit_2_without_a_report(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -861,7 +1100,8 @@ class BoundaryTests(unittest.TestCase):
     def test_a_report_that_would_carry_an_identifier_is_not_written(self):
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder) / 'report.json'
-            for document in (dict(value=f'arn:aws:iam::{ACCOUNT}:role/x'), dict(value=BUCKET), dict(value=ACCOUNT)):
+            for document in (dict(value=f'arn:aws:iam::{ACCOUNT}:role/x'), dict(value=BUCKET), dict(value=ACCOUNT),
+                             dict(value='arn:aws:s3:::another-bucket'), dict(nested=[dict(value='x' + BUCKET + 'y')])):
                 with self.assertRaises(ValueError):
                     observer._write(out, document, (ACCOUNT, BUCKET))
             self.assertFalse(out.exists())
@@ -975,9 +1215,94 @@ class LiveCollectionTests(unittest.TestCase):
                 self.assertTrue(json.loads(out.read_text())['gap'])
                 live.assert_not_called()
                 # the same invocation with its mode named is the one that reaches the collectors
-                observer.main(observe + ['--identity', 'role'])
+                self.assertEqual(observer.main(observe + ['--identity', 'role']), 2)   # the stand-in gives none
             self.assertEqual([call.args[:2] + call.args[3:] for call in live.call_args_list],
                              [('role', '', 'synthetic-token')])
+
+    def command(self, folder, f, *extra, identity='role', refused=(), token='synthetic-token', digest=None,
+                config=None):
+        """``main observe`` with the collectors of the offline models in place of the live ones."""
+        folder = Path(folder)
+        config = config or (folder / 'dev.toml' if (folder / 'dev.toml').exists() else configuration_file(folder))
+        out = folder / 'report.json'
+        out.unlink(missing_ok=True)
+        guard = SimpleNamespace(seen=[('s3', 'GetObject'), ('sts', 'GetCallerIdentity')], refused=list(refused))
+        live = Mock(return_value=(guard, observer.READ_OPERATIONS, f.identity, f.s3, f.ecr, f.actions))
+        argv = ['observe', '--config', str(config), '--config-sha256',
+                digest or hashlib.sha256(config.read_bytes()).hexdigest(), '--release', 'r100-a2', '--source-sha',
+                SOURCE_SHA, '--units', 'go1-26', '--identity', identity, '--out', str(out), *extra]
+        environment = dict(GITHUB_TOKEN=token) if token else {}
+        with patch.object(observer, 'live_sources', live), patch.dict(os.environ, environment), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            if not token:
+                os.environ.pop('GITHUB_TOKEN', None)
+            code = observer.main(argv)
+        return code, json.loads(out.read_text()) if out.exists() else None, live
+
+    def test_the_command_binds_the_named_mode_and_writes_a_report_without_identifiers(self):
+        reviewed = ACCOUNTS[Environment.DEV][0]
+        role = dict(Account=reviewed, Arn=f'arn:aws:sts::{reviewed}:assumed-role/{ROLE}/synthetic', UserId='s')
+        user = dict(Account=reviewed, Arn=f'arn:aws:iam::{reviewed}:user/synthetic-operator', UserId='s')
+        with tempfile.TemporaryDirectory() as folder:
+            f = fixture(('go1-26',), account=reviewed)
+            f.identity.return_value = role
+            code, report, live = self.command(folder, f)
+            self.assertEqual(code, 0)
+            self.assertEqual([call.args[:2] + call.args[3:] for call in live.call_args_list],
+                             [('role', '', 'synthetic-token')])
+            self.assertEqual((report['identity']['binding'], report['identity']['proves_pipeline_role_permission'],
+                              report['complete'], report['exit_code']), (observer.ROLE, True, True, 0))
+            self.assertEqual(report['guard'], dict(
+                allowed={service: sorted(names) for service, names in sorted(observer.READ_OPERATIONS.items())},
+                seen=['s3 GetObject', 'sts GetCallerIdentity'], refused=[]))
+            self.assertEqual(report['config_sha256'],
+                             hashlib.sha256((Path(folder) / 'dev.toml').read_bytes()).hexdigest())
+            said = (Path(folder) / 'report.json').read_text()
+            self.assertFalse([secret for secret in ('arn:aws', reviewed, BUCKET, ROLE) if secret in said])
+            # the local mode never speaks for the role, even when the caller is the role
+            f.identity.return_value = user
+            code, report, live = self.command(folder, f, '--profile', 'default', identity='local')
+            self.assertEqual((code, live.call_args.args[:2]), (0, ('local', 'default')))
+            self.assertEqual((report['identity']['binding'], report['identity']['proves_pipeline_role_permission']),
+                             (observer.LOCAL, False))
+            f.identity.return_value = role
+            code, report, _ = self.command(folder, f, '--profile', 'default', identity='local')
+            self.assertEqual((code, report['identity']['binding']), (0, observer.LOCAL))
+            self.assertIs(report['identity']['proves_pipeline_role_permission'], False)
+            # a user is not the role
+            f.identity.return_value = user
+            code, report, _ = self.command(folder, f)
+            self.assertEqual((code, len(report['reads']), report['units']), (1, 1, []))
+
+    def test_the_command_fails_closed_on_a_refused_operation_a_wrong_digest_a_missing_token_or_an_identifier(self):
+        reviewed = ACCOUNTS[Environment.DEV][0]
+        role = dict(Account=reviewed, Arn=f'arn:aws:sts::{reviewed}:assumed-role/{ROLE}/synthetic', UserId='s')
+        with tempfile.TemporaryDirectory() as folder:
+            f = fixture(('go1-26',), account=reviewed)
+            f.identity.return_value = role
+            code, report, _ = self.command(folder, f, refused=[('s3', 'PutObject')])
+            self.assertEqual((code, report['complete'], report['exit_code'], report['guard']['refused']),
+                             (1, False, 1, ['s3 PutObject']))
+            for label, changes in (('digest', dict(digest='a' * 64)), ('token', dict(token=''))):
+                with self.subTest(refused=label):
+                    code, report, live = self.command(folder, f, **changes)
+                    self.assertEqual((code, report), (2, None))
+                    live.assert_not_called()
+            # an answer that repeats an identifier of the destination is not written: exit 2, no report
+            for field, value in (('name', 'evidence-of-' + BUCKET), ('name', 'role-' + ROLE), ('name', reviewed)):
+                with self.subTest(identifier=value[:12]):
+                    leaking = fixture(('go1-26',), account=reviewed)
+                    leaking.identity.return_value = role
+                    leaking.actions.artifacts[0][field] = value
+                    self.assertEqual(self.command(folder, leaking)[:2], (2, None))
+            # the configuration of another destination shape is refused before any collector
+            other = Path(folder) / 'other'
+            other.mkdir()
+            shaped = configuration_file(other)
+            shaped.write_text(shaped.read_text().replace('base_prefix = ""', 'base_prefix = "synthetic/"'))
+            code, report, live = self.command(folder, f, config=shaped)
+            self.assertEqual((code, report), (2, None))
+            live.assert_not_called()
 
     def test_the_same_capture_gives_the_same_bytes_and_a_later_capture_is_another_report(self):
         def capture(clock, **arrangement):
@@ -990,6 +1315,9 @@ class LiveCollectionTests(unittest.TestCase):
         self.assertNotEqual(first, capture(ticking(), promoted=False))   # and so are the answers
         # the order the caller gives the units or the statements in is not part of the capture
         self.assertEqual(observer._units('python3-14 go1-26'), observer._units('go1-26 python3-14'))
+        reversed_units = fixture()
+        reversed_units.request.units = tuple(reversed(reversed_units.request.units))
+        self.assertEqual(first, json.dumps(run(reversed_units, clock=ticking()), sort_keys=True).encode())
         document = policy()
         swapped = dict(Statement=list(reversed(document['Statement'])), Version=document['Version'])
         self.assertEqual(*(json.dumps(observer.permissions(given, CONFIG, ('go1-26', 'go1-26-dev')), sort_keys=True)
@@ -1018,6 +1346,78 @@ class LiveCollectionTests(unittest.TestCase):
         self.assertFalse([status.value for status in TerminalStatus if status.value in json.dumps(promote)])
         self.assertEqual((report['complete'], report['consistent']), (True, True))
         self.assertIn('EVIDENCE_ARTIFACT_CONTENT', report['not_verified'])
+
+    def test_approve_and_promote_runs_named_by_the_qualified_release_are_runs_of_this_cycle(self):
+        qualified = f'{observer.REPOSITORY}@r100-a2'
+        f = fixture(('go1-26',))
+        for run_document_ in f.actions.runs:
+            title = run_document_['display_title']
+            if title.startswith(('approve DEV', 'promote DEV')):
+                run_document_['display_title'] = title.replace('r100-a2', qualified)
+        f.actions.runs.append(run_document(401, 1, 'approve', OPERATION_SHA, 'approve DEV Release other/repo@r100-a2'))
+        f.actions.runs.append(run_document(402, 1, 'approve', OPERATION_SHA, 'approve DEV Release r100-a20'))
+        report = run(f)
+        self.assertEqual([fact['run'] for fact in step(report, 'approve')['runs']], [400])
+        promote = step(report, 'promote')
+        self.assertEqual((promote['runs_read'], [fact['run'] for fact in promote['runs']]), (observer.FOUND, [500]))
+        self.assertEqual(promote['runs'][0]['linked_by'], ['RUN_NAME_LABEL', 'RECEIPT_OP_ID'])
+        self.assertEqual(report['exit_code'], 0)
+        # a promotion still running has no receipt: its run is found by the label, in either form
+        running = fixture(('go1-26',), promoted=False)
+        running.actions.runs.append(run_document(500, 1, 'promote', OPERATION_SHA,
+                                                 f'promote DEV {qualified} window synthetic', None,
+                                                 status='in_progress'))
+        promote = step(run(running), 'promote')
+        self.assertEqual((promote['runs_read'], promote['runs'][0]['status'], promote['receipts']),
+                         (observer.FOUND, 'in_progress', []))
+
+    def test_a_reading_the_journal_lowered_gives_no_fact_of_its_value(self):
+        for path, where in ((f'{BASE}/workflows/sign-dev.yml/runs', lambda r: step(r, 'sign')),
+                            (f'{BASE}/workflows/approve-dev.yml/runs', lambda r: step(r, 'approve')),
+                            (f'{BASE}/runs/100/attempts/2/jobs', None)):
+            with self.subTest(path=path.rpartition('/actions')[2]):
+                f, steps, back = fixture(('go1-26',)), iter(range(10_000)), []
+                if 'approve' in path:
+                    f.actions.runs = [run for run in f.actions.runs if 'approve' not in run['path']]
+                actions = f.actions
+
+                def answering(asked, actions=actions, path=path, back=back):
+                    if asked.startswith(path):
+                        back.append(True)   # the clock steps back while this answer is on its way
+                    return actions(asked)
+
+                def clock(steps=steps, back=back):
+                    second = next(steps)
+                    return datetime(2026, 11, 15, 15 if back and back.pop() else 16, second // 60, second % 60,
+                                    tzinfo=timezone.utc).isoformat()
+                f.actions = answering
+                report = run(f, clock=clock)
+                lowered = [row for row in report['reads'] if row.get('reason') == 'INVALID_READING_INTERVAL']
+                self.assertTrue(lowered)
+                self.assertEqual((report['complete'], report['exit_code']), (False, 1))
+                if where is None:
+                    self.assertEqual([step(report, name)['job'] for name in ('build', 'scan', 'publish')],
+                                     [dict(read=observer.UNKNOWN)] * 3)
+                else:
+                    self.assertEqual((where(report)['runs_read'], where(report)['runs']), (observer.UNKNOWN, []))
+
+    def test_an_answer_of_another_shape_or_a_failed_record_reading_says_what_was_not_read(self):
+        f = fixture(('go1-26',))
+        f.actions.jobs.append(dict(name=['not', 'text'], status='completed'))
+        report = run(f)
+        self.assertEqual((report['exit_code'], step(report, 'build')['job']['read']), (0, observer.FOUND))
+        f = fixture(('go1-26',))
+        f.s3.get.side_effect = StorageError(403, 'AccessDenied')
+        report = run(f)
+        self.assertEqual(step(report, 'register')['record'], dict(read=observer.DENIED))
+        self.assertEqual(step(report, 'sign')['signature'], dict(read=observer.NOT_READ,
+                                                                 reason='RELEASE_RECORD_NOT_READ'))
+        self.assertEqual({image['reason'] for image in step(report, 'publish')['images'].values()},
+                         {'DIGEST_SOURCE_NOT_READ'})
+        absent = run(fixture(('go1-26',), registered=False, approved=False, promoted=False))
+        self.assertEqual(step(absent, 'sign')['signature']['reason'], 'NO_RELEASE_RECORD')
+        self.assertEqual({image['reason'] for image in step(absent, 'publish')['images'].values()},
+                         {'NO_DIGEST_SOURCE'})
 
     def test_each_step_names_the_workflow_its_runs_are_bound_to(self):
         report = run(fixture())
