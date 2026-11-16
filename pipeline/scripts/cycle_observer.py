@@ -98,6 +98,7 @@ from distroless_factory.adapters.ecr_index import EcrIndexReader
 from distroless_factory.adapters.ecr_registry import EcrImageRegistry, RegistryDestination
 # The single D05 pagination rule and strict JSON of the Actions reader (#159) are reused as they are.
 from distroless_factory.adapters.health_actions import Response, _following, _json
+from distroless_factory.adapters.health_classification import FILTER_CAP, PAGE_MAXIMUM
 from distroless_factory.adapters.s3_receipts import S3TerminalReceipts
 from distroless_factory.adapters.s3_releases import S3ReleaseRecords
 from distroless_factory.adapters.s3_states import S3UnitStates
@@ -157,7 +158,7 @@ POLICY_NOT_VERIFIED = ('CONDITIONS', 'NEGATED_ELEMENTS', 'PERMISSIONS_BOUNDARY',
                        'RESOURCE_POLICY', 'TRUST_POLICY', 'EFFECTIVE_AUTHORIZATION_OF_THE_ROLE')
 # Providers after the profile's own in botocore's chain; the same tuple as drivers/sts.py.
 NOT_THE_PROFILE = ('ec2-credentials-file', 'boto-config', 'container-role', 'iam-role')
-LISTING_CAP = 1000   # GitHub: a filtered run listing returns at most 1,000 results
+LISTING_CAP = FILTER_CAP   # GitHub: a filtered run listing returns at most 1,000 results
 SHA = re.compile(r'[0-9a-f]{40}')
 HEX = re.compile(r'[0-9a-f]{64}')
 _RUN_FIELDS = ('status', 'conclusion', 'event', 'head_sha', 'head_branch', 'created_at',
@@ -192,12 +193,18 @@ class _GitHub:
         return self.trace.call('github', 'GET', path, invoke, raw=True)
 
     def listing(self, path, field, query=''):
-        """Every page of a listing, or an exception: never a shorter list."""
+        """Every page of a listing, or an exception: never a shorter list.
+
+        The completeness rule is the one of ``health_classification.listing_read`` (§7.3): read to
+        its last page, no page over the page maximum, the same count on every page, exactly that many
+        items and all of them distinct by their id, and a filtered listing below the cap: a listing
+        that reaches 1,000 does not say whether there was more."""
         items, number, total = [], 1, None
         while True:
             document, link = self.get(f'{path}?per_page=100&page={number}{query}')
             page, count = document.get(field), document.get('total_count')
-            if type(page) is not list or type(count) is not int or not all(isinstance(i, dict) for i in page):
+            if type(page) is not list or type(count) is not int or not all(isinstance(i, dict) for i in page) \
+                    or len(page) > PAGE_MAXIMUM:
                 raise reader.IncompleteRead('invalid page')
             if total is not None and count != total:
                 raise reader.IncompleteRead('the listing changed between pages')
@@ -210,8 +217,11 @@ class _GitHub:
             if not following:
                 break
             number += 1
-        if len(items) != total or (query and total > LISTING_CAP):
+        if len(items) != total or (query and max(total, len(items)) >= LISTING_CAP):
             raise reader.IncompleteRead('the listing is cut or capped')
+        identities = [item.get('id') for item in items]
+        if not all(type(identity) is int for identity in identities) or len(set(identities)) != len(identities):
+            raise reader.IncompleteRead('the listing repeats an item or gives one without an id')
         return tuple(items)
 
     def bound(self, run, workflow, run_id=None, attempt=None):
@@ -238,15 +248,23 @@ def _run_fact(run, link):
     return fact
 
 
+def _signs(title, unit, run):
+    """Whether a sign run name is of this unit and build run: ``sign DEV <units> build <run>``, with one
+    unit or, in a selective signing of several, the units separated by spaces."""
+    head, tail = 'sign DEV ', f' build {run}'
+    return (title.startswith(head) and title.endswith(tail) and len(title) > len(head) + len(tail)
+            and str(unit) in title[len(head):len(title) - len(tail)].split(' '))
+
+
 def _labels(step, release_id, unit, repository):
-    """The run names each workflow can give a run of this cycle: labels, not proofs. The sign label names
-    the build run without its attempt, so it does not tell two attempts of the same build apart. The
-    approve and promote workflows take the release as ``r<run>-a<attempt>`` or qualified by its
-    repository, and their run name copies what was given: both forms are this release."""
+    """The run names each workflow can give a run of this cycle: labels, not proofs. The sign label
+    (``_signs``) names the build run without its attempt, so it does not tell two attempts of the same
+    build apart, and one sign run can name several units. The approve and promote workflows take the
+    release as ``r<run>-a<attempt>`` or qualified by its repository, and their run name copies what was
+    given: both forms are this release."""
     release, run = str(release_id), release_id.build.run
     forms = (release, f'{repository}@{release}')
-    return {'sign': ((f'sign DEV {unit} build {run}',), False),
-            'register': ((f'register DEV Release {release}',), False),
+    return {'register': ((f'register DEV Release {release}',), False),
             'approve': (tuple(f'approve DEV Release {form}' for form in forms), False),
             'promote': (tuple(f'promote DEV {form} window ' for form in forms), True),
             'independent_read': ((f'independent DEV release {release}',), False)}[step]
@@ -363,8 +381,9 @@ def observe(request, configuration, producer, *, binding, identity, s3, ecr, git
         runs, result = listings[step]
         if runs is None:
             return dict(runs_read=result, runs=[])
-        texts, prefix = _labels(step, release_id, unit, producer.repository)
+        texts, prefix = _labels(step, release_id, unit, producer.repository) if step != 'sign' else ((), False)
         chosen = [run for run in runs if isinstance(run.get('display_title'), str) and (
+            _signs(run['display_title'], unit, release_id.build.run) if step == 'sign' else
             run['display_title'].startswith(texts) if prefix else run['display_title'] in texts)]
         chosen.sort(key=lambda run: run['id'])
         return dict(runs_read=FOUND if chosen else ABSENT,

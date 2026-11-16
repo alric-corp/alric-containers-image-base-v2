@@ -132,9 +132,9 @@ def fixture(names=('go1-26', 'python3-14'), *, registered=True, approved=True, p
     release = Release(REF, SOURCE_SHA, tuple(images))
     actions = FakeActions(page_size)
     actions.runs.append(run_document(100, 2, 'build', SOURCE_SHA, 'build-scan-publish DEV synthetic'))
-    actions.jobs += [dict(name=name, status='completed', conclusion='success', started_at=CREATED,
-                          completed_at=CREATED) for name in observer.BUILD_JOBS]
-    actions.artifacts.append(dict(name='publish-evidence-2', size_in_bytes=10, digest='sha256:' + 'd' * 64,
+    actions.jobs += [dict(id=700 + number, name=name, status='completed', conclusion='success', started_at=CREATED,
+                          completed_at=CREATED) for number, name in enumerate(observer.BUILD_JOBS)]
+    actions.artifacts.append(dict(id=800, name='publish-evidence-2', size_in_bytes=10, digest='sha256:' + 'd' * 64,
                                   expired=False, created_at=CREATED))
     for unit in units:
         actions.runs.append(run_document(200 + unit.position, 1, 'sign', SOURCE_SHA, f'sign DEV {unit} build 100'))
@@ -525,6 +525,41 @@ class PaginationTests(unittest.TestCase):
                 self.assertEqual(report['exit_code'], 1)
                 for name in ('sign', 'approve', 'promote'):   # the other listings are not touched by the case
                     self.assertEqual(step(report, name)['runs_read'], reader.FOUND)
+
+    def test_a_listing_with_a_repeated_item_an_oversized_page_or_a_saturated_filter_is_incomplete(self):
+        # the rule of health_classification.listing_read: distinct items, pages within the maximum, and a
+        # filtered listing that reaches the cap does not say whether there was more
+        self.assertEqual((observer.LISTING_CAP, observer.PAGE_MAXIMUM), (1000, 100))
+        f = fixture(('go1-26',), page_size=1)
+        original = f.actions.page
+
+        def repeated(path, field, items, number):   # the second page gives run 300 again and never 301
+            return original(path, field, [items[0]] * len(items), number) if 'release-register' in path \
+                else original(path, field, items, number)
+        f.actions.page = repeated
+        report = run(f)
+        register = step(report, 'register')
+        self.assertEqual((register['runs_read'], register['runs'], report['exit_code']), (reader.INCOMPLETE, [], 1))
+        self.assertEqual(step(report, 'approve')['runs_read'], reader.FOUND)
+        for count, expected in ((999, reader.ABSENT), (1000, reader.INCOMPLETE)):
+            with self.subTest(filtered=count):
+                f = fixture(('go1-26',), promoted=False)
+                f.actions.runs = [r for r in f.actions.runs if r['id'] != 400]   # no approve run of this release
+                f.actions.runs += [run_document(10_000 + n, 1, 'approve', OPERATION_SHA, 'approve DEV Release other')
+                                   for n in range(count)]
+                report = run(f, budget=400)
+                self.assertEqual(len([r for r in f.actions.runs if 'approve' in r['path']]), count)
+                approve = step(report, 'approve')
+                self.assertEqual((approve['runs_read'], approve['runs']), (expected, []))
+                self.assertEqual(report['complete'], expected == reader.ABSENT)
+        f = fixture(('go1-26',))
+        f.actions.jobs += [dict(id=900 + n, name=f'other {n}') for n in range(99)]   # 101 jobs on one page
+        f.actions.page_size = 200
+        report = run(f)
+        self.assertEqual((step(report, 'build')['job'], report['exit_code']), (dict(read=reader.INCOMPLETE), 1))
+        f = fixture(('go1-26',))
+        del f.actions.jobs[0]['id']   # an item that cannot be told from another
+        self.assertEqual(step(run(f), 'build')['job'], dict(read=reader.INCOMPLETE))
 
     def test_request_budget_ends_in_incomplete_and_is_never_exceeded(self):
         f = fixture(('go1-26',))
@@ -1371,6 +1406,18 @@ class LiveCollectionTests(unittest.TestCase):
         self.assertEqual((promote['runs_read'], promote['runs'][0]['status'], promote['receipts']),
                          (observer.FOUND, 'in_progress', []))
 
+    def test_a_sign_run_of_several_units_is_a_run_of_each_unit_it_names_and_of_no_other(self):
+        f = fixture(('go1-26', 'python3-14'))
+        f.actions.runs = [r for r in f.actions.runs if 'sign-dev' not in r['path']]
+        for run_id, title in ((250, 'sign DEV go1-26 python3-14 build 100'), (251, 'sign DEV go1-26  java21 build 100'),
+                              (252, 'sign DEV go1-26-dev python3-14x build 100'), (253, 'sign DEV go1-26 build 1000'),
+                              (254, 'sign DEV  build 100'), (255, 'resign DEV go1-26 build 100')):
+            f.actions.runs.append(run_document(run_id, 1, 'sign', SOURCE_SHA, title))
+        report = run(f)
+        self.assertEqual([fact['run'] for fact in step(report, 'sign', 0)['runs']], [250, 251])
+        self.assertEqual([fact['run'] for fact in step(report, 'sign', 1)['runs']], [250])
+        self.assertEqual(report['exit_code'], 0)
+
     def test_a_reading_the_journal_lowered_gives_no_fact_of_its_value(self):
         for path, where in ((f'{BASE}/workflows/sign-dev.yml/runs', lambda r: step(r, 'sign')),
                             (f'{BASE}/workflows/approve-dev.yml/runs', lambda r: step(r, 'approve')),
@@ -1403,7 +1450,7 @@ class LiveCollectionTests(unittest.TestCase):
 
     def test_an_answer_of_another_shape_or_a_failed_record_reading_says_what_was_not_read(self):
         f = fixture(('go1-26',))
-        f.actions.jobs.append(dict(name=['not', 'text'], status='completed'))
+        f.actions.jobs.append(dict(id=799, name=['not', 'text'], status='completed'))
         report = run(f)
         self.assertEqual((report['exit_code'], step(report, 'build')['job']['read']), (0, observer.FOUND))
         f = fixture(('go1-26',))
