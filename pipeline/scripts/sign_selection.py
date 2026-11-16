@@ -223,7 +223,12 @@ def validated_plan(selection, context, artifacts, layouts, sboms, published, evi
 def preflight(selection, context, artifacts, layouts, sboms, published, out):
     require(not Path(out).exists() and not Path(out).is_symlink(), "preflight report already exists")
     record = validated_plan(selection, context, artifacts, layouts, sboms, published)
-    write(out, {**record, "validation": "BUILD_EVIDENCE_VALIDATED"})
+    payload = json.dumps({**record, "validation": "BUILD_EVIDENCE_VALIDATED"}, indent=2) + "\n"
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # Another preflight may finish while validation is running. Never replace its report.
+    with out.open("x", encoding="utf-8") as stream:
+        stream.write(payload)
 
 
 def prepare(selection, context, artifacts, layouts, sboms, published, evidence, plan, sign_run, sign_attempt):

@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "pipeline/scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -411,6 +412,20 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(code, 1); self.assertEqual(same_out, out)
         self.assertEqual(out.read_bytes(), before)
         self.assertFalse(self.evidence.exists())
+
+    def test_preflight_preserves_report_created_during_validation(self):
+        validate = ss.validated_plan
+        sentinel = b'{"another_preflight":true}\n'
+        def interposed(*args, **kwargs):
+            result = validate(*args, **kwargs)
+            (self.root / "preflight.json").write_bytes(sentinel)
+            return result
+        with patch.object(ss, "validated_plan", side_effect=interposed):
+            code, out = self.preflight()
+        self.assertEqual(code, 1)
+        self.assertEqual(out.read_bytes(), sentinel)
+        self.assertFalse(self.evidence.exists())
+        self.assertFalse(self.plan.exists())
 
     def test_preflight_refuses_missing_layout_and_mismatched_digest_without_output(self):
         layout = self.root / "build-layouts/alpha.oci"
