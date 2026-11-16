@@ -920,6 +920,16 @@ class LiveCollectionTests(unittest.TestCase):
                               env=dict(PYTHONPATH=os.pathsep.join(entry for entry in sys.path if entry),
                                        PATH='/usr/bin:/bin'))
         self.assertEqual((done.returncode, done.stdout.strip()), (0, '[]'), done.stderr[-400:])
+        # by its text too: the SDK is only imported inside the functions of a collection, and the script
+        # starts no process and opens no socket of its own
+        tree = ast.parse(SCRIPT.read_text(encoding='utf-8'))
+        imported = lambda nodes: {name.split('.')[0] for node in nodes for name in (
+            [alias.name for alias in node.names] if isinstance(node, ast.Import) else
+            [node.module or ''] if isinstance(node, ast.ImportFrom) else [])}
+        self.assertFalse(imported(tree.body) & {'boto3', 'botocore', 'urllib3'})
+        self.assertFalse([node.module for node in tree.body if isinstance(node, ast.ImportFrom)
+                          and (node.module or '').startswith('distroless_factory.drivers')])
+        self.assertFalse(imported(ast.walk(tree)) & {'subprocess', 'socket', 'multiprocessing', 'ctypes'})
 
     def test_role_mode_opens_the_profile_of_the_configuration_and_never_a_local_one(self):
         order, guard, (given, allowed, _, storage, registry, github), session = self.sources('role', '')
@@ -999,9 +1009,13 @@ class LiveCollectionTests(unittest.TestCase):
     def test_a_missing_receipt_is_an_absence_and_never_a_refusal(self):
         report = run(fixture(promoted=False))
         promote = step(report, 'promote')
-        self.assertEqual((promote['history_read'], promote['receipts'], promote['runs']), (observer.ABSENT, [], []))
-        said = json.dumps(promote)
-        self.assertFalse([status.value for status in TerminalStatus if status.value in said])
+        members = report['units'][0]['members']
+        # the whole fact, so that nothing beside the absences is said: no status, no outcome, no verdict
+        self.assertEqual(promote, dict(
+            runs_read=observer.ABSENT, runs=[], history_read=observer.ABSENT, receipts=[],
+            states={member: dict(read=observer.ABSENT) for member in members},
+            stable={member: dict(read=observer.ABSENT, digest=None, is_release_digest=False) for member in members}))
+        self.assertFalse([status.value for status in TerminalStatus if status.value in json.dumps(promote)])
         self.assertEqual((report['complete'], report['consistent']), (True, True))
         self.assertIn('EVIDENCE_ARTIFACT_CONTENT', report['not_verified'])
 
