@@ -78,9 +78,18 @@ written only to ``--proposal-file`` (a new private file), and only when there is
 Exit: 0 the observation completed and its links agree (whatever the state of the cycle); 1 a reading
 was denied, incomplete or indeterminate, or two sources contradict (``permissions``: a gap); 2
 invocation or configuration refused, or a report that would carry an identifier of the destination
-(an answer that repeats one is not written, by design): nothing of this call is left written. A
-report is put in place by one rename; the proposal document and its report are two files and not one
-atomic step.
+(an answer that repeats one is not written, by design): no report of this call and nothing incomplete
+is left written.
+
+Files. Each file is prepared whole inside a directory this call reserves beside its destination
+(created exclusively, for this user only) and removes afterwards, and is put in place by one step: a
+report by a rename, the proposal document by a link, which never replaces a file. Nothing is removed
+outside those reservations: no name another operation can use is ever removed by this code. The
+proposal document and its report are two files and not one atomic step: when the report cannot be put
+in place after the document was, the document stays, whole, the exit is 2 and the error output says
+so. Not covered: a process of the same user that deliberately acts inside a reservation; a file system
+without hard links (``--proposal-file`` then fails, exit 2, nothing published); a process killed
+midway, which leaves its reservation and never an incomplete file under a final name.
 """
 import argparse
 import copy
@@ -91,6 +100,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from http.client import IncompleteRead as HTTPIncompleteRead
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -920,7 +930,8 @@ def _create(path, text):
     The file is created exclusively (a file that is already there is never opened, truncated or
     removed), and its creation, writing, flush and closing are under one clean-up: if any of them fails,
     the file this call created is removed, and only it (``_discard``). Returns the identity of the file
-    it created, which is what a later clean-up of this call needs."""
+    it created, which is what a later clean-up of this call needs. It is only called for a name inside
+    a directory this call reserved (``_stage``)."""
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     created = None
     try:
@@ -956,9 +967,11 @@ def _discard(path, created):
     whose identity was read from the descriptor at creation; otherwise it is left as it is, and so is
     a name that is no longer there.
 
-    Not covered: the interval between that check and the removal (there is no removal by identity),
-    and an inode number given again to a new file after the file of this call was removed by someone
-    else. Both need another writer acting on the same name at that moment."""
+    The identity does not make the removal atomic: between that check and the removal there is an
+    interval, and an inode number can be given again. That is why this is only called for a name inside
+    a directory this call reserved (``_stage``), where no other operation publishes: it never removes
+    a name of a destination directory. Not covered: a process of the same user that deliberately acts
+    inside the reservation in that interval."""
     if _same(path, created):
         try:
             os.unlink(path)
@@ -966,22 +979,94 @@ def _discard(path, created):
             pass
 
 
+class _DocumentLeft(Exception):
+    """The report could not be put in place after the proposal document was: the document stays, whole."""
+
+
+def _stage(target, text):
+    """``text``, whole, in a new file inside a directory this call reserves beside ``target``.
+
+    The directory is created exclusively, under a name of its own and for this user only (``mkdtemp``):
+    no other user can enter it, and no operation of this code enters a reservation it did not make, so
+    the file prepared there is this call's from its creation until it is put in place or removed. It is
+    beside the target, so that putting the file in place is one step inside one file system. Returns
+    what ``_put`` and ``_unstage`` need: (directory, its identity, staged file, its identity)."""
+    out = Path(target)
+    folder = tempfile.mkdtemp(prefix=f'.{out.name}.', suffix='.staging', dir=out.parent)
+    reserved = None
+    try:
+        status = os.lstat(folder)
+        reserved = (status.st_dev, status.st_ino)
+        staged = os.path.join(folder, out.name)
+        return folder, reserved, staged, _create(staged, text)
+    except BaseException:
+        _unstage((folder, reserved, None, None))
+        raise
+
+
+def _put(stage, place, target):
+    """Put the staged file at ``target`` by the one step ``place`` (a rename or a link), and only while
+    it still is the file this call created: a staged file that was replaced is never published."""
+    _, _, staged, created = stage
+    if not _same(staged, created):
+        raise OSError('the staged file is no longer the file of this call')
+    place(staged, target)
+
+
+def _unstage(stage):
+    """Remove what this call staged and nothing else: the staged file while it still is the one this
+    call created, then the reserved directory while it still is that directory and is empty. Both are
+    inside the reservation; a directory that holds anything else is left as it is."""
+    folder, reserved, staged, created = stage
+    if staged is not None:
+        _discard(staged, created)
+    if _same(folder, reserved):
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+
+
 def _write(path, document, secrets):
-    """The report at ``path``, whole or not at all: it is written to a new file beside it and put in
-    place by one rename, so a failure leaves the previous content of ``path``, if any, as it was. Only
-    the file this call staged is put in place or removed."""
+    """The report at ``path``, whole or not at all: it is prepared in a reservation of this call and
+    put in place by one rename, so a failure leaves the previous content of ``path``, if any, as it was."""
     text = _text(document, secrets)
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    staged = out.with_name(f'.{out.name}.{os.getpid()}.partial')
-    created = _create(staged, text)
+    stage = _stage(out, text)
     try:
-        if not _same(staged, created):
-            raise OSError('the staged report is no longer the file of this call')
-        os.replace(staged, out)
-    except BaseException:
-        _discard(staged, created)
-        raise
+        _put(stage, os.replace, out)
+    finally:
+        _unstage(stage)
+
+
+def _write_both(proposal, text, path, document, secrets):
+    """The proposal document at ``proposal`` and its report at ``path``.
+
+    Both are prepared whole before either is put in place. The document is put by a link: it appears
+    whole, and never over anything that is there (``FileExistsError``, and nothing of this call stays).
+    Then the report is put by a rename. No name of a destination directory is removed, so a file another
+    operation puts under either name, at any moment, is never removed by this call. The two files are
+    not one atomic step: if the report cannot be put in place after the document was, the document
+    stays, whole (``_DocumentLeft``); a report path that is a directory is refused before anything."""
+    report = _text(document, secrets)
+    out = Path(path)
+    if out.is_dir():
+        raise ValueError('the report path is a directory')
+    first = _stage(proposal, text)
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        second = _stage(out, report)
+        try:
+            _put(first, os.link, proposal)
+            try:
+                _put(second, os.replace, out)
+            except Exception as error:
+                raise _DocumentLeft('the document stays without its report') from error
+        finally:
+            _unstage(second)
+    finally:
+        _unstage(first)
 
 
 def main(argv):
@@ -1006,20 +1091,10 @@ def main(argv):
                 _write(args.out, result, secrets)
             else:
                 # The whole updated document, identifiers included: a new private file, never the report
-                # and never over a file. A failure while it is created, written or closed leaves no file of
-                # this call, and if the report cannot be written afterwards the document does not stay. What
-                # is removed is the file this call created, by its identity: a file another operation put
-                # under the same name in the meantime is left as it is.
-                # The two files are not one atomic step: a process killed between them leaves the document
-                # without its report.
+                # and never over a file (``_write_both``).
                 if Path(args.proposal_file).resolve() == Path(args.out).resolve():
                     raise ValueError('the proposal and the report are two files')
-                created = _create(args.proposal_file, json.dumps(composed[0], indent=2) + '\n')
-                try:
-                    _write(args.out, result, secrets)
-                except BaseException:
-                    _discard(args.proposal_file, created)
-                    raise
+                _write_both(args.proposal_file, json.dumps(composed[0], indent=2) + '\n', args.out, result, secrets)
             print(json.dumps(dict(gap=result['gap'], requirements=len(result['requirements']),
                                   proposal=result['proposal'] is not None, exit_code=result['exit_code'])))
             return result['exit_code']
@@ -1047,8 +1122,11 @@ def main(argv):
                               reads=len(report['reads']), classes=report.get('read_classes'),
                               exit_code=report['exit_code'])))
         return report['exit_code']
-    except (Exception, SystemExit):
+    except (Exception, SystemExit) as error:
         print('cycle observation refused: invalid invocation/configuration or unavailable observer', file=sys.stderr)
+        if isinstance(error, _DocumentLeft):
+            print('the proposal document of this call stays at --proposal-file: its report could not be put in place',
+                  file=sys.stderr)
         return 2
 
 

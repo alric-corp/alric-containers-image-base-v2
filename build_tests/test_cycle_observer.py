@@ -14,6 +14,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -216,6 +217,50 @@ class FailingFile:
         if self.stage == 'close':
             raise OSError('synthetic: the close failed')
         return False
+
+
+def staged(folder, name):
+    """The files a call is preparing for ``name``: inside its reservations beside the destination."""
+    return sorted(Path(folder).glob(f'.{name}.*.staging/{name}'))
+
+
+def hidden(folder):
+    """What a call left beside its destinations, apart from them: reservations and staging files."""
+    return sorted(path.name for path in Path(folder).glob('.*'))
+
+
+def of_the_call(file, folder, name):
+    """Whether an open file is the one a call is preparing for ``name``."""
+    return any(os.path.samestat(os.fstat(file.fileno()), os.stat(path)) for path in staged(folder, name))
+
+
+# A process that dies while it writes: no clean-up runs. argv: script, document, report, where it dies.
+KILLED = '''
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location('cycle_observer', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+real, opened, where = os.fdopen, [], sys.argv[4]
+class Dying:
+    def __init__(self, file):
+        self.file = file
+    def __enter__(self):
+        return self
+    def __exit__(self, *_):
+        return False
+    def write(self, text):
+        self.file.write(text[:len(text) // 2])
+        self.file.flush()
+        os._exit(9)
+def fdopen(descriptor, *args, **kwargs):
+    opened.append(1)
+    file = real(descriptor, *args, **kwargs)
+    return Dying(file) if str(len(opened)) == where else file
+os.fdopen = fdopen
+if where == 'between':
+    os.replace = lambda *_: os._exit(9)
+module._write_both(sys.argv[2], 'document ' * 40, sys.argv[3], dict(value='report ' * 40), ())
+'''
 
 
 class FakeOpener:
@@ -928,8 +973,8 @@ class ProposalTests(unittest.TestCase):
             self.assertIsNone(json.loads((folder / 'covered.out.json').read_text())['proposal'])
             self.assertFalse((folder / 'none.json').exists())
 
-            # exit 2 leaves nothing: the report is judged before the document is created, the two are
-            # never one file, and a document whose report could not be written does not stay
+            # refused before anything is prepared: the report is judged before the document is created,
+            # the two are never one file, and a report path that is a directory is not a report path
             def refused(out, proposal, name='missing'):
                 code = observer.main(['permissions', '--config', str(config), '--policy-file',
                                       str(folder / f'{name}.json'), '--units', 'go1-26', '--out', str(out),
@@ -943,6 +988,7 @@ class ProposalTests(unittest.TestCase):
             (folder / 'named.json').write_text(json.dumps(named))
             self.assertEqual(refused(folder / 'named.out.json', folder / 'named.proposal.json', 'named'), (2, False))
             self.assertFalse((folder / 'named.out.json').exists())
+            self.assertEqual(hidden(folder), [])
 
     def test_an_observation_file_is_only_taken_for_this_configuration_and_a_proven_role(self):
         f = fixture(('go1-26',))
@@ -1038,21 +1084,30 @@ class ProposalTests(unittest.TestCase):
                 with self.subTest(taken=label):
                     self.assertEqual(command(**identity), (0, False, []))
 
-    def test_a_failure_while_the_proposal_is_created_written_or_closed_leaves_no_file_of_the_call(self):
+    def gap(self, folder):
+        """A configuration and a policy with a gap, and the command over them: (exit, error output)."""
+        config = configuration_file(folder)
         missing = policy(ImageBaseRepositories=dict(Action=['ecr:DescribeImages']))
-        real = os.fdopen
-        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
-                contextlib.redirect_stderr(io.StringIO()):
-            folder = Path(folder)
-            config = configuration_file(folder)
-            (folder / 'missing.json').write_text(json.dumps(missing).replace(ACCOUNT, ACCOUNTS[Environment.DEV][0]))
-            proposal, out = folder / 'proposal.json', folder / 'report.json'
+        (folder / 'missing.json').write_text(json.dumps(missing).replace(ACCOUNT, ACCOUNTS[Environment.DEV][0]))
 
-            def command():
+        def command(proposal, out):
+            error = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(error):
                 code = observer.main(['permissions', '--config', str(config), '--policy-file',
                                       str(folder / 'missing.json'), '--units', 'go1-26', '--out', str(out),
                                       '--proposal-file', str(proposal)])
-                return code, proposal.exists(), out.exists(), sorted(p.name for p in folder.glob('.*'))
+            return code, error.getvalue()
+        return command
+
+    def test_a_failure_while_the_proposal_is_created_written_or_closed_leaves_no_file_of_the_call(self):
+        real = os.fdopen
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            run = self.gap(folder)
+            proposal, out = folder / 'proposal.json', folder / 'report.json'
+
+            def command():
+                return run(proposal, out)[0], proposal.exists(), out.exists(), hidden(folder)
 
             def failing(stage):
                 def opened(descriptor, *args, **kwargs):
@@ -1060,8 +1115,7 @@ class ProposalTests(unittest.TestCase):
                         self.assertTrue(os.fstat(descriptor))
                         raise OSError('synthetic: the file object could not be made')
                     file = real(descriptor, *args, **kwargs)
-                    ours = os.path.samestat(os.fstat(file.fileno()), os.stat(proposal)) if proposal.exists() else False
-                    return FailingFile(file, stage) if ours else file   # only the proposal fails
+                    return FailingFile(file, stage) if of_the_call(file, folder, proposal.name) else file
                 return opened
             for stage in ('open', 'write', 'flush', 'close'):
                 with self.subTest(failure=stage), patch.object(observer.os, 'fdopen', failing(stage)):
@@ -1069,80 +1123,82 @@ class ProposalTests(unittest.TestCase):
             self.assertEqual(command(), (1, True, True, []))   # the control: without a failure both are there
             written = proposal.read_bytes()
             self.assertEqual(json.loads(written)['Statement'][-1]['Sid'], 'CycleObserverImageRepository1')
-            # a file that was already there is neither truncated nor removed, whatever fails afterwards
-            out.unlink()
-            for stage in ('write', 'close'):
-                with self.subTest(existing=stage), patch.object(observer.os, 'fdopen', failing(stage)):
-                    self.assertEqual(command(), (2, True, False, []))
-                    self.assertEqual(proposal.read_bytes(), written)
+            # a file that was already there is neither truncated nor removed nor replaced, whatever fails
+            # afterwards and also when nothing fails; and the report that was there stays as it was
+            out.write_bytes(b'the report of an earlier call\n')
+            for stage in ('write', 'close', None):
+                with self.subTest(existing=stage), \
+                        patch.object(observer.os, 'fdopen', failing(stage) if stage else real):
+                    self.assertEqual(command(), (2, True, True, []))
+                    self.assertEqual((proposal.read_bytes(), out.read_bytes()),
+                                     (written, b'the report of an earlier call\n'))
+            # a name that is there without a file behind it is not a free name either
+            proposal.unlink()
+            os.symlink(folder / 'nowhere', proposal)
+            self.assertEqual((run(proposal, out)[0], proposal.is_symlink(), hidden(folder)), (2, True, []))
 
     def test_the_cleanup_never_removes_what_another_operation_put_under_the_same_name(self):
         substitute = json.dumps(dict(published_by='another operation', complete=True)).encode()
-        missing = policy(ImageBaseRepositories=dict(Action=['ecr:DescribeImages']))
-        real = os.fdopen
-        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
-                contextlib.redirect_stderr(io.StringIO()):
+        real, real_replace, real_same, write = os.fdopen, os.replace, observer._same, observer._write
+        with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
-            config = configuration_file(folder)
-            (folder / 'missing.json').write_text(json.dumps(missing).replace(ACCOUNT, ACCOUNTS[Environment.DEV][0]))
+            run = self.gap(folder)
             out = folder / 'report.json'
 
-            def command(proposal):
-                return observer.main(['permissions', '--config', str(config), '--policy-file',
-                                      str(folder / 'missing.json'), '--units', 'go1-26', '--out', str(out),
-                                      '--proposal-file', str(proposal)])
-
-            def renamed(target):   # a complete file of another operation, another inode, takes the name
+            def renamed(target):   # a complete file of another operation takes the name, as a report does
                 (folder / 'other').write_bytes(substitute)
-                os.replace(folder / 'other', target)
+                real_replace(folder / 'other', target)
 
             def linked(target):    # the name becomes a link to the file of another operation
                 (folder / 'theirs').write_bytes(substitute)
-                os.unlink(target)
                 os.symlink(folder / 'theirs', target)
 
-            def moved(target):     # our own partial file is moved away and the name becomes a link to it
-                os.replace(target, folder / 'moved')
-                os.symlink(folder / 'moved', target)
-
-            def interposing(target, act):
+            def interposing(name, act):
                 def opened(descriptor, *args, **kwargs):
                     file = real(descriptor, *args, **kwargs)
-                    ours = target.exists() and os.path.samestat(os.fstat(file.fileno()), os.stat(target))
-                    return FailingFile(file, 'write', lambda: act(target)) if ours else file
+                    return FailingFile(file, 'write', act) if of_the_call(file, folder, name) else file
                 return opened
-            # the write of the proposal fails after another operation acted on its name
-            for label, act in (('renamed', renamed), ('linked', linked), ('moved', moved)):
+            # the document is being prepared, another operation puts a file under its name, and the write fails
+            for label, act in (('renamed', renamed), ('linked', linked)):
                 with self.subTest(interposed=label):
                     proposal = folder / f'{label}.proposal.json'
-                    with patch.object(observer.os, 'fdopen', interposing(proposal, act)):
-                        self.assertEqual(command(proposal), 2)
-                    self.assertFalse(out.exists())
-                    self.assertEqual(proposal.is_symlink(), label != 'renamed')   # the name is left as it was put
-                    if label != 'moved':
-                        self.assertEqual(proposal.read_bytes(), substitute)
-            # the proposal was whole and closed, another operation replaced it, and then the report failed
+                    with patch.object(observer.os, 'fdopen', interposing(proposal.name, lambda: act(proposal))):
+                        self.assertEqual(run(proposal, out)[0], 2)
+                    self.assertEqual((proposal.read_bytes(), proposal.is_symlink(), out.exists(), hidden(folder)),
+                                     (substitute, label == 'linked', False, []))
+            # the interleaving of the review (6930437412): right after a check of this call answers "still
+            # the file of this call", another operation publishes a whole report under the name of the
+            # document, with this same code. The document is not put over it, and nothing removes it.
+            proposal, busy = folder / 'checked.proposal.json', []
+
+            def checked_then_published(path, created):
+                answer = real_same(path, created)
+                if answer and not busy:
+                    busy.append(path)
+                    write(proposal, dict(published_by='another operation'), ())
+                return answer
+            with patch.object(observer, '_same', checked_then_published):
+                self.assertEqual(run(proposal, out)[0], 2)
+            self.assertEqual((json.loads(proposal.read_text()), out.exists(), hidden(folder), len(busy)),
+                             (dict(published_by='another operation'), False, [], 1))
+            # the document was put in place, whole; another operation replaces it; then the report of
+            # this call cannot be put in place: what is under the name of the document stays
             proposal = folder / 'late.proposal.json'
 
-            def report_fails(path, document, secrets):
+            def published_then_fails(source, target):
+                if Path(target) != out:
+                    return real_replace(source, target)
+                self.assertEqual(json.loads(proposal.read_text())['Statement'][-1]['Sid'],
+                                 'CycleObserverImageRepository1')
                 renamed(proposal)
-                raise OSError('synthetic: the report could not be written')
-            with patch.object(observer, '_write', report_fails):
-                self.assertEqual(command(proposal), 2)
-            self.assertEqual(proposal.read_bytes(), substitute)
-            # the control: with nobody else on the name, the file of the call is the one removed
-            proposal = folder / 'own.proposal.json'
-            with patch.object(observer, '_write', Mock(side_effect=OSError('synthetic'))):
-                self.assertEqual(command(proposal), 2)
-            self.assertFalse(proposal.exists())
-            # the same for a report: a staged file that is no longer ours is neither published nor removed
+                raise OSError(28, 'synthetic: no space left on device')
+            with patch.object(observer.os, 'replace', published_then_fails):
+                self.assertEqual(run(proposal, out)[0], 2)
+            self.assertEqual((proposal.read_bytes(), out.exists(), hidden(folder)), (substitute, False, []))
+            # a staging file that is no longer the one this call created (a deliberate act inside the
+            # reservation) is neither put in place nor removed, and the report that was there stays
             previous = dict(value='previous')
-            observer._write(out, previous, (ACCOUNT,))
-            staged = out.with_name(f'.{out.name}.{os.getpid()}.partial')
-            with patch.object(observer.os, 'fdopen', interposing(staged, renamed)), self.assertRaises(OSError):
-                observer._write(out, dict(value='next'), (ACCOUNT,))
-            self.assertEqual((staged.read_bytes(), json.loads(out.read_text())), (substitute, previous))
-            staged.unlink()
+            write(out, previous, (ACCOUNT,))
             create = observer._create
 
             def replaced_after_closing(path, text):
@@ -1150,12 +1206,118 @@ class ProposalTests(unittest.TestCase):
                 renamed(Path(path))
                 return created
             with patch.object(observer, '_create', replaced_after_closing), self.assertRaises(OSError):
-                observer._write(out, dict(value='next'), (ACCOUNT,))
-            self.assertEqual((staged.read_bytes(), json.loads(out.read_text())), (substitute, previous))
+                write(out, dict(value='next'), (ACCOUNT,))
+            left = staged(folder, out.name)
+            self.assertEqual(([path.read_bytes() for path in left], json.loads(out.read_text())),
+                             ([substitute], previous))
             # without an identity nothing is removed, and a name that is gone is not an error
-            observer._discard(staged, None)
-            self.assertEqual(staged.read_bytes(), substitute)
+            observer._discard(left[0], None)
+            self.assertEqual(left[0].read_bytes(), substitute)
             observer._discard(folder / 'never-there', (1, 1))
+            observer._unstage((str(folder / 'never-there'), (1, 1), None, None))
+            observer._unstage((str(left[0].parent), None, None, None))
+            self.assertEqual(left[0].read_bytes(), substitute)
+
+    def test_nothing_outside_the_reservations_of_the_call_is_ever_removed(self):
+        real, real_unlink, real_rmdir, real_replace = os.fdopen, os.unlink, os.rmdir, os.replace
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            run = self.gap(folder)
+            removed = []
+
+            def unlink(path, *args, **kwargs):
+                removed.append(('file', Path(path)))
+                return real_unlink(path, *args, **kwargs)
+
+            def rmdir(path, *args, **kwargs):
+                removed.append(('directory', Path(path)))
+                return real_rmdir(path, *args, **kwargs)
+
+            def failing(name, stage):
+                def opened(descriptor, *args, **kwargs):
+                    file = real(descriptor, *args, **kwargs)
+                    return FailingFile(file, stage) if of_the_call(file, folder, name) else file
+                return opened
+
+            def no_report(source, target):
+                if Path(target).name.endswith('report.json'):
+                    raise OSError('synthetic: the report could not be put in place')
+                return real_replace(source, target)
+            cases = [('whole', {}, 1, 3)]
+            cases += [(f'document-{stage}', dict(fdopen=failing(f'document-{stage}.proposal.json', stage)), 2, 2)
+                      for stage in ('write', 'flush', 'close')]
+            cases += [(f'report-{stage}', dict(fdopen=failing(f'report-{stage}.report.json', stage)), 2, 4)
+                      for stage in ('write', 'flush', 'close')]
+            cases += [('no-report', dict(replace=no_report), 2, 4),
+                      ('no-link', dict(link=Mock(side_effect=OSError())), 2, 4)]
+            for label, patches, code, removals in cases:
+                with self.subTest(case=label):
+                    proposal, out = folder / f'{label}.proposal.json', folder / f'{label}.report.json'
+                    del removed[:]
+                    with contextlib.ExitStack() as stack:
+                        stack.enter_context(patch.object(observer.os, 'unlink', unlink))
+                        stack.enter_context(patch.object(observer.os, 'rmdir', rmdir))
+                        for name, value in patches.items():
+                            stack.enter_context(patch.object(observer.os, name, value))
+                        self.assertEqual(run(proposal, out)[0], code)
+                    for kind, path in removed:
+                        reservation = path if kind == 'directory' else path.parent
+                        self.assertRegex(reservation.name,
+                                         r'^\.' + re.escape(label) + r'\.(proposal|report)\.json\.\w+\.staging$')
+                        self.assertEqual(reservation.parent.resolve(), folder.resolve())
+                        if kind == 'file':   # a staging file has the name of its destination, inside the reservation
+                            self.assertIn(path.name, (proposal.name, out.name))
+                    self.assertEqual(len(removed), removals)   # the staged files and the two directories, no more
+                    self.assertEqual(hidden(folder), [])
+
+    def test_a_document_whose_report_cannot_be_put_in_place_stays_whole_and_the_error_says_so(self):
+        said = 'the proposal document of this call stays at --proposal-file'
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            run = self.gap(folder)
+            proposal, out = folder / 'proposal.json', folder / 'report.json'
+            code, error = run(proposal, out)
+            document, report = proposal.read_bytes(), out.read_bytes()
+            self.assertEqual((code, error), (1, ''))
+            proposal.unlink()
+            # the document is put in place whole, by a link; the rename of the report fails
+            with patch.object(observer.os, 'replace', Mock(side_effect=OSError('synthetic'))):
+                code, error = run(proposal, out)
+            self.assertEqual((code, proposal.read_bytes(), out.read_bytes(), hidden(folder)), (2, document, report, []))
+            self.assertEqual((proposal.stat().st_mode & 0o777, proposal.stat().st_nlink), (0o600, 1))
+            self.assertIn(said, error)
+            # every other refusal leaves no document and does not say that one stays
+            code, error = run(proposal, out)                       # the document that is there is not replaced
+            self.assertEqual((code, proposal.read_bytes(), said in error), (2, document, False))
+            proposal.unlink()
+            with patch.object(observer.os, 'link', Mock(side_effect=OSError('synthetic: no links here'))):
+                code, error = run(proposal, out)                   # a file system without links: nothing published
+            self.assertEqual((code, proposal.exists(), out.read_bytes(), said in error, hidden(folder)),
+                             (2, False, report, False, []))
+            (folder / 'taken').mkdir()
+            code, error = run(proposal, folder / 'taken')          # refused before anything is prepared
+            self.assertEqual((code, proposal.exists(), said in error, hidden(folder)), (2, False, False, []))
+
+    def test_a_process_killed_midway_leaves_no_incomplete_file_under_a_final_name(self):
+        whole = len('document ' * 40)
+        for where, final, reservations in (('1', (None, None), 1), ('2', (None, None), 2),
+                                           ('between', (whole, None), 2)):
+            with self.subTest(killed=where), tempfile.TemporaryDirectory() as folder:
+                folder = Path(folder)
+                proposal, out = folder / 'proposal.json', folder / 'report.json'
+                done = subprocess.run([sys.executable, '-B', '-c', KILLED, str(SCRIPT), str(proposal), str(out), where],
+                                      capture_output=True, text=True, timeout=600,
+                                      env=dict(PYTHONPATH=os.pathsep.join(entry for entry in sys.path if entry),
+                                               PATH='/usr/bin:/bin'))
+                self.assertEqual(done.returncode, 9, done.stderr[-400:])
+                # under a final name: nothing, or the whole document; never a part of a file
+                self.assertEqual(tuple(path.stat().st_size if path.exists() else None for path in (proposal, out)),
+                                 final)
+                left = [path for path in folder.iterdir() if path not in (proposal, out)]
+                self.assertEqual(len(left), reservations)
+                for path in left:   # what a dead process leaves is its reservations, for this user only
+                    self.assertRegex(path.name, r'^\.(proposal|report)\.json\.\w+\.staging$')
+                    self.assertEqual((path.is_dir(), path.stat().st_mode & 0o777), (True, 0o700))
 
     def test_a_report_is_put_in_place_whole_or_the_previous_one_stays(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1178,12 +1340,36 @@ class ProposalTests(unittest.TestCase):
                 observer._write(out, dict(value='third'), (ACCOUNT,))
             self.assertEqual(json.loads(out.read_text()), dict(value='second'))
             self.assertEqual([p.name for p in out.parent.iterdir()], ['report.json'])
-            # the staging name of another call that is already there is not taken over nor removed
-            staged = out.with_name(f'.{out.name}.{os.getpid()}.partial')
-            staged.write_text('of another call')
-            with self.assertRaises(FileExistsError):
+
+    def test_each_file_is_prepared_in_a_directory_only_this_call_holds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            out = folder / 'report.json'
+            # what looks like the reservation of another call, with its file, is neither used nor removed
+            theirs = folder / '.report.json.abcdefgh.staging'
+            theirs.mkdir()
+            (theirs / 'report.json').write_text('of another call')
+            real, seen = os.fdopen, []
+
+            def watching(descriptor, *args, **kwargs):
+                for path in staged(folder, out.name):
+                    if os.path.samestat(os.fstat(descriptor), os.stat(path)):
+                        seen.append((path.parent.name, path.parent.stat().st_mode & 0o777, path.stat().st_mode & 0o777,
+                                     sorted(item.name for item in path.parent.iterdir())))
+                return real(descriptor, *args, **kwargs)
+            with patch.object(observer.os, 'fdopen', watching):
+                observer._write(out, dict(value='first'), (ACCOUNT,))
+                observer._write(out, dict(value='second'), (ACCOUNT,))
+            # created for this user only, holding only the file being prepared, under a name of its own
+            self.assertEqual([entry[1:] for entry in seen], [(0o700, 0o600, ['report.json'])] * 2)
+            self.assertEqual(len({entry[0] for entry in seen} | {theirs.name}), 3)
+            self.assertEqual((theirs / 'report.json').read_text(), 'of another call')
+            self.assertEqual(sorted(path.name for path in folder.iterdir()), [theirs.name, 'report.json'])
+            self.assertEqual(json.loads(out.read_text()), dict(value='second'))
+            # a reservation that could not be made is a failure of the call, and nothing is touched
+            with patch.object(observer.tempfile, 'mkdtemp', Mock(side_effect=OSError('synthetic'))), \
+                    self.assertRaises(OSError):
                 observer._write(out, dict(value='third'), (ACCOUNT,))
-            self.assertEqual(staged.read_text(), 'of another call')
             self.assertEqual(json.loads(out.read_text()), dict(value='second'))
 
     def test_a_statement_is_judged_against_every_key_a_reading_may_touch(self):
