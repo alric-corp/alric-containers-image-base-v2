@@ -542,12 +542,16 @@ class DeterminismTests(unittest.TestCase):
 # admitted; network, other processes and file writes are refused. Controls prove
 # the guard itself without performing the forbidden effect.
 PROBE = r'''
-import importlib.util, json, os, sys
+import importlib.util, json, os, subprocess, sys
 script, cli, control, *arguments = sys.argv[1:]
+spawn_implementation = subprocess.Popen._posix_spawn.__code__
 def guard(event, args):
     if event.startswith('socket.') or event in ('os.system', 'os.fork', 'pty.spawn'):
         raise PermissionError('forbidden effect: ' + event)
     if event in ('subprocess.Popen', 'os.posix_spawn'):
+        # The spawn audit omits file_actions: only Popen's implementation may use it.
+        if event == 'os.posix_spawn' and sys._getframe(1).f_code is not spawn_implementation:
+            raise PermissionError('forbidden direct posix_spawn')
         executable, command = args[:2]
         if executable != cli or command[0] != cli or not (
                 command[1:] == ['--version'] or
@@ -573,6 +577,14 @@ if control:
             os.posix_spawn(sys.executable, [sys.executable, '-c', 'pass'], os.environ)
         elif control == 'spawn-arguments':
             os.posix_spawn(cli, [cli, '--version', '--forbidden'], os.environ)
+        elif control == 'spawn-catalog':
+            child = os.posix_spawn(cli, [cli, '--version'], os.environ)
+            os.waitpid(child, 0)
+        elif control == 'spawn-file-actions':
+            child = os.posix_spawn(cli, [cli, '--version'], os.environ, file_actions=[
+                (os.POSIX_SPAWN_OPEN, 1, arguments[0],
+                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)])
+            os.waitpid(child, 0)
         else:
             open('must-not-exist', 'w')
     except PermissionError:
@@ -624,12 +636,23 @@ class CommandTests(unittest.TestCase):
                          (0, expected.stdout, b''))
 
     def test_effect_guard_positive_controls(self):
-        for control in ('network', 'process', 'spawn', 'spawn-arguments', 'write'):
+        for control in ('network', 'process', 'spawn', 'spawn-arguments', 'spawn-catalog', 'write'):
             done = subprocess.run([sys.executable, '-I', '-B', '-c', PROBE, str(SCRIPT), self.cli, control],
                                   cwd=self.directory, capture_output=True, text=True, check=False)
             with self.subTest(control=control):
                 self.assertEqual((done.returncode, done.stdout, done.stderr), (0, 'CONTROL_BLOCKED\n', ''))
         self.assertFalse((self.directory / 'must-not-exist').exists())
+
+    def test_effect_guard_refuses_direct_spawn_file_actions_outside_cwd(self):
+        child_cwd = self.directory / 'child'
+        child_cwd.mkdir()
+        output = self.directory / 'must-not-exist'
+        done = subprocess.run([sys.executable, '-I', '-B', '-c', PROBE, str(SCRIPT),
+                               self.cli, 'spawn-file-actions', str(output)],
+                              cwd=child_cwd, capture_output=True, text=True, check=False)
+        self.assertEqual((done.returncode, done.stdout, done.stderr),
+                         (0, 'CONTROL_BLOCKED\n', ''))
+        self.assertFalse(output.exists())
 
     def test_version_mismatch_and_invalid_json_fail_with_no_plan(self):
         cases = [('duplicate', '{"schema_version":1,"schema_version":1,"units":[]}'),
