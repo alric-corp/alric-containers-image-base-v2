@@ -170,7 +170,7 @@ jobs:
           sys.path.insert(0, os.environ['GITHUB_WORKSPACE'])
           try:
               result = unittest.main(module=None, exit=False,
-                                     argv=['python -m unittest', 'discover', '-s', start, '-t', top]).result
+                                     argv=['python -m unittest', 'discover', '-v', '-s', start, '-t', top]).result
           except BaseException as exc:  # SystemExit or KeyboardInterrupt out of a fixture
               print(f'::error::the unittest run did not complete: {exc!r}', flush=True)
               sys.exit(1)
