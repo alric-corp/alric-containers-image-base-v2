@@ -189,13 +189,14 @@ class FakeAnswer:
 class FailingFile:
     """A real file that fails at one stage of its life, after really writing its first 20 characters."""
 
-    def __init__(self, file, stage):
-        self.file, self.stage = file, stage
+    def __init__(self, file, stage, before_failure=lambda: None):
+        self.file, self.stage, self.before_failure = file, stage, before_failure
 
     def write(self, text):
         if self.stage == 'write':
             self.file.write(text[:20])
             self.file.flush()
+            self.before_failure()   # what another operation does to the same name in the meantime
             raise OSError('synthetic: the write failed')
         return self.file.write(text)
 
@@ -1074,6 +1075,87 @@ class ProposalTests(unittest.TestCase):
                 with self.subTest(existing=stage), patch.object(observer.os, 'fdopen', failing(stage)):
                     self.assertEqual(command(), (2, True, False, []))
                     self.assertEqual(proposal.read_bytes(), written)
+
+    def test_the_cleanup_never_removes_what_another_operation_put_under_the_same_name(self):
+        substitute = json.dumps(dict(published_by='another operation', complete=True)).encode()
+        missing = policy(ImageBaseRepositories=dict(Action=['ecr:DescribeImages']))
+        real = os.fdopen
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            folder = Path(folder)
+            config = configuration_file(folder)
+            (folder / 'missing.json').write_text(json.dumps(missing).replace(ACCOUNT, ACCOUNTS[Environment.DEV][0]))
+            out = folder / 'report.json'
+
+            def command(proposal):
+                return observer.main(['permissions', '--config', str(config), '--policy-file',
+                                      str(folder / 'missing.json'), '--units', 'go1-26', '--out', str(out),
+                                      '--proposal-file', str(proposal)])
+
+            def renamed(target):   # a complete file of another operation, another inode, takes the name
+                (folder / 'other').write_bytes(substitute)
+                os.replace(folder / 'other', target)
+
+            def linked(target):    # the name becomes a link to the file of another operation
+                (folder / 'theirs').write_bytes(substitute)
+                os.unlink(target)
+                os.symlink(folder / 'theirs', target)
+
+            def moved(target):     # our own partial file is moved away and the name becomes a link to it
+                os.replace(target, folder / 'moved')
+                os.symlink(folder / 'moved', target)
+
+            def interposing(target, act):
+                def opened(descriptor, *args, **kwargs):
+                    file = real(descriptor, *args, **kwargs)
+                    ours = target.exists() and os.path.samestat(os.fstat(file.fileno()), os.stat(target))
+                    return FailingFile(file, 'write', lambda: act(target)) if ours else file
+                return opened
+            # the write of the proposal fails after another operation acted on its name
+            for label, act in (('renamed', renamed), ('linked', linked), ('moved', moved)):
+                with self.subTest(interposed=label):
+                    proposal = folder / f'{label}.proposal.json'
+                    with patch.object(observer.os, 'fdopen', interposing(proposal, act)):
+                        self.assertEqual(command(proposal), 2)
+                    self.assertFalse(out.exists())
+                    self.assertEqual(proposal.is_symlink(), label != 'renamed')   # the name is left as it was put
+                    if label != 'moved':
+                        self.assertEqual(proposal.read_bytes(), substitute)
+            # the proposal was whole and closed, another operation replaced it, and then the report failed
+            proposal = folder / 'late.proposal.json'
+
+            def report_fails(path, document, secrets):
+                renamed(proposal)
+                raise OSError('synthetic: the report could not be written')
+            with patch.object(observer, '_write', report_fails):
+                self.assertEqual(command(proposal), 2)
+            self.assertEqual(proposal.read_bytes(), substitute)
+            # the control: with nobody else on the name, the file of the call is the one removed
+            proposal = folder / 'own.proposal.json'
+            with patch.object(observer, '_write', Mock(side_effect=OSError('synthetic'))):
+                self.assertEqual(command(proposal), 2)
+            self.assertFalse(proposal.exists())
+            # the same for a report: a staged file that is no longer ours is neither published nor removed
+            previous = dict(value='previous')
+            observer._write(out, previous, (ACCOUNT,))
+            staged = out.with_name(f'.{out.name}.{os.getpid()}.partial')
+            with patch.object(observer.os, 'fdopen', interposing(staged, renamed)), self.assertRaises(OSError):
+                observer._write(out, dict(value='next'), (ACCOUNT,))
+            self.assertEqual((staged.read_bytes(), json.loads(out.read_text())), (substitute, previous))
+            staged.unlink()
+            create = observer._create
+
+            def replaced_after_closing(path, text):
+                created = create(path, text)
+                renamed(Path(path))
+                return created
+            with patch.object(observer, '_create', replaced_after_closing), self.assertRaises(OSError):
+                observer._write(out, dict(value='next'), (ACCOUNT,))
+            self.assertEqual((staged.read_bytes(), json.loads(out.read_text())), (substitute, previous))
+            # without an identity nothing is removed, and a name that is gone is not an error
+            observer._discard(staged, None)
+            self.assertEqual(staged.read_bytes(), substitute)
+            observer._discard(folder / 'never-there', (1, 1))
 
     def test_a_report_is_put_in_place_whole_or_the_previous_one_stays(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -919,9 +919,13 @@ def _create(path, text):
 
     The file is created exclusively (a file that is already there is never opened, truncated or
     removed), and its creation, writing, flush and closing are under one clean-up: if any of them fails,
-    the file this call created is removed. Nothing else is removed."""
+    the file this call created is removed, and only it (``_discard``). Returns the identity of the file
+    it created, which is what a later clean-up of this call needs."""
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    created = None
     try:
+        status = os.fstat(descriptor)
+        created = (status.st_dev, status.st_ino)
         with os.fdopen(descriptor, 'w', encoding='utf-8') as file:
             descriptor = None   # the file object owns it from here
             file.write(text)
@@ -929,30 +933,54 @@ def _create(path, text):
     except BaseException:
         if descriptor is not None:
             os.close(descriptor)
-        _discard(path)
+        _discard(path, created)
         raise
+    return created
 
 
-def _discard(path):
-    """Remove a file this operation created; a file that is no longer there is not an error."""
+def _same(path, created):
+    """Whether ``path`` still names the file this call created: the same device and inode, read from
+    the name itself (a link put under the name is another file)."""
     try:
-        os.unlink(path)
+        current = os.lstat(path)
     except FileNotFoundError:
-        pass
+        return False
+    return created is not None and (current.st_dev, current.st_ino) == created
+
+
+def _discard(path, created):
+    """Remove the file this call created, and nothing else.
+
+    A name is not ownership: after the exclusive creation another operation can put another file
+    under the same name (a rename, a link). The name is removed only while it still names the file
+    whose identity was read from the descriptor at creation; otherwise it is left as it is, and so is
+    a name that is no longer there.
+
+    Not covered: the interval between that check and the removal (there is no removal by identity),
+    and an inode number given again to a new file after the file of this call was removed by someone
+    else. Both need another writer acting on the same name at that moment."""
+    if _same(path, created):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
 
 
 def _write(path, document, secrets):
     """The report at ``path``, whole or not at all: it is written to a new file beside it and put in
-    place by one rename, so a failure leaves the previous content of ``path``, if any, as it was."""
+    place by one rename, so a failure leaves the previous content of ``path``, if any, as it was. Only
+    the file this call staged is put in place or removed."""
     text = _text(document, secrets)
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     staged = out.with_name(f'.{out.name}.{os.getpid()}.partial')
-    _create(staged, text)
+    created = _create(staged, text)
     try:
+        if not _same(staged, created):
+            raise OSError('the staged report is no longer the file of this call')
         os.replace(staged, out)
     except BaseException:
-        _discard(staged)
+        _discard(staged, created)
         raise
 
 
@@ -979,16 +1007,18 @@ def main(argv):
             else:
                 # The whole updated document, identifiers included: a new private file, never the report
                 # and never over a file. A failure while it is created, written or closed leaves no file of
-                # this call, and if the report cannot be written afterwards the document does not stay.
+                # this call, and if the report cannot be written afterwards the document does not stay. What
+                # is removed is the file this call created, by its identity: a file another operation put
+                # under the same name in the meantime is left as it is.
                 # The two files are not one atomic step: a process killed between them leaves the document
                 # without its report.
                 if Path(args.proposal_file).resolve() == Path(args.out).resolve():
                     raise ValueError('the proposal and the report are two files')
-                _create(args.proposal_file, json.dumps(composed[0], indent=2) + '\n')
+                created = _create(args.proposal_file, json.dumps(composed[0], indent=2) + '\n')
                 try:
                     _write(args.out, result, secrets)
                 except BaseException:
-                    _discard(args.proposal_file)
+                    _discard(args.proposal_file, created)
                     raise
             print(json.dumps(dict(gap=result['gap'], requirements=len(result['requirements']),
                                   proposal=result['proposal'] is not None, exit_code=result['exit_code'])))
