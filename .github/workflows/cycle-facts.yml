@@ -1,0 +1,141 @@
+# Checkout facts only. The versioned OP 1 producer owns their schema and meaning.
+# A successful collection is not eligibility, approval, a build or a release.
+name: Factory - Cycle facts (manual)
+run-name: cycle facts ${{ inputs.unit }} at ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA of the develop commit actually dispatched
+        required: true
+        type: string
+      unit:
+        description: Pilot unit adopted for the first cycle
+        required: true
+        type: string
+        default: python3-13
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  facts:
+    name: Collect checkout facts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      DISPATCH_SHA: ${{ inputs.sha }}
+      DISPATCH_UNIT: ${{ inputs.unit }}
+    outputs:
+      commit_sha: ${{ steps.facts.outputs.commit_sha }}
+      unit: ${{ steps.facts.outputs.unit }}
+      facts_sha256: ${{ steps.facts.outputs.facts_sha256 }}
+    steps:
+      - name: Check dispatch origin
+        id: guard
+        env:
+          FACTS_WORKFLOW_REF: ${{ github.workflow_ref }}
+          FACTS_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 2; }
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "manual dispatch required"
+          [ "$GITHUB_REPOSITORY" = alric-corp/alric-containers-image-base-v2 ] || fail "unexpected repository"
+          [ "$GITHUB_REF" = refs/heads/develop ] || fail "develop ref required"
+          [ "$FACTS_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/cycle-facts.yml@$GITHUB_REF" ] || fail "unexpected workflow ref"
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "invalid commit SHA"
+          [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "input SHA differs from executed ref"
+          [[ "$FACTS_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "invalid executed workflow SHA"
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]] || fail "invalid run ID"
+          [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || fail "invalid run attempt"
+          [ "$DISPATCH_UNIT" = python3-13 ] || fail "unit is outside the adopted pilot"
+
+      - name: Check out the requested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm checked-out commit
+        run: |
+          set -euo pipefail
+          [ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$DISPATCH_SHA" ] || { echo "::error::checkout SHA mismatch"; exit 3; }
+          if git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null; then
+            echo "::error::detached checkout required"; exit 3
+          fi
+          [ -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain)" ] || { echo "::error::clean checkout required"; exit 3; }
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Install the pinned core package
+        env:
+          DISTROLESS_FACTORY_BUILD_MODE: pinned
+          DISTROLESS_FACTORY_REVISION: ${{ github.sha }}
+          PIP_DISABLE_PIP_VERSION_CHECK: '1'
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME
+          venv="$RUNNER_TEMP/cycle-facts-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --no-deps "$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          "$venv/bin/python" -I -B - <<'PY'
+          import os
+          from pathlib import Path
+          import sysconfig
+          import distroless_factory
+          from distroless_factory import _build_info
+          origin = Path(distroless_factory.__file__).resolve()
+          site = Path(sysconfig.get_paths()['purelib']).resolve()
+          checkout = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          expected = os.environ['DISPATCH_SHA']
+          if site not in origin.parents or checkout in origin.parents:
+              raise SystemExit('expected a normal installation outside the checkout')
+          if _build_info.REVISION != expected or _build_info.VERSION != _build_info.PUBLIC_VERSION + '+g' + expected:
+              raise SystemExit('installed revision differs from the checked-out commit')
+          print('core installation verified at ' + expected)
+          PY
+
+      - name: Collect and validate cycle facts
+        id: facts
+        env:
+          FACTS_WORKFLOW_REF: ${{ github.workflow_ref }}
+          FACTS_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME
+          python="$RUNNER_TEMP/cycle-facts-venv/bin/python"
+          producer="$GITHUB_WORKSPACE/pipeline/scripts/cycle_facts.py"
+          output_dir="$RUNNER_TEMP/cycle-facts"
+          git -C "$GITHUB_WORKSPACE" ls-files --error-unmatch -- pipeline/scripts/cycle_facts.py > /dev/null
+          [ -f "$producer" ] && [ ! -L "$producer" ] || { echo "::error::versioned facts producer required"; exit 3; }
+          git -C "$GITHUB_WORKSPACE" diff --quiet HEAD -- || { echo "::error::source changed before collection"; exit 3; }
+          [ ! -e "$output_dir" ] && [ ! -L "$output_dir" ] || { echo "::error::facts output already exists"; exit 3; }
+          # Proposed CLI v1: reconcile argv and filenames with OP 1 before the final commit.
+          "$python" -B "$producer" collect --unit "$DISPATCH_UNIT" --output-dir "$output_dir"
+          for name in facts.json SHA256SUMS; do
+            [ -f "$output_dir/$name" ] && [ -s "$output_dir/$name" ] && [ ! -L "$output_dir/$name" ] || { echo "::error::incomplete facts output"; exit 3; }
+          done
+          "$python" -B "$producer" validate --unit "$DISPATCH_UNIT" --output-dir "$output_dir" --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload cycle facts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cycle-facts-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/cycle-facts/facts.json
+            ${{ runner.temp }}/cycle-facts/SHA256SUMS
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 90
