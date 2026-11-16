@@ -545,9 +545,9 @@ PROBE = r'''
 import importlib.util, json, os, sys
 script, cli, control, *arguments = sys.argv[1:]
 def guard(event, args):
-    if event.startswith('socket.') or event in ('os.system', 'os.posix_spawn', 'os.fork', 'pty.spawn'):
+    if event.startswith('socket.') or event in ('os.system', 'os.fork', 'pty.spawn'):
         raise PermissionError('forbidden effect: ' + event)
-    if event == 'subprocess.Popen':
+    if event in ('subprocess.Popen', 'os.posix_spawn'):
         executable, command = args[:2]
         if executable != cli or command[0] != cli or not (
                 command[1:] == ['--version'] or
@@ -558,6 +558,9 @@ def guard(event, args):
         if (mode and any(c in mode for c in 'wax+')) or flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
             raise PermissionError('forbidden file write')
 sys.addaudithook(guard)
+if control == 'catalog-spawn':
+    import subprocess
+    sys.exit(subprocess.run([cli, '--version'], close_fds=False).returncode)
 if control:
     try:
         if control == 'network':
@@ -566,6 +569,10 @@ if control:
         elif control == 'process':
             import subprocess
             subprocess.run([sys.executable, '-c', 'pass'])
+        elif control == 'spawn':
+            os.posix_spawn(sys.executable, [sys.executable, '-c', 'pass'], os.environ)
+        elif control == 'spawn-arguments':
+            os.posix_spawn(cli, [cli, '--version', '--forbidden'], os.environ)
         else:
             open('must-not-exist', 'w')
     except PermissionError:
@@ -606,8 +613,18 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.directory.iterdir()),
                          ['observations.json', 'policy.json', 'previous-state.json'])
 
+    def test_effect_guard_allows_catalogue_cli_with_posix_spawn(self):
+        expected = subprocess.run([self.cli, '--version'], cwd=self.directory,
+                                  capture_output=True, check=False)
+        self.assertEqual((expected.returncode, expected.stderr), (0, b''))
+        done = subprocess.run([sys.executable, '-I', '-B', '-c', PROBE, str(SCRIPT),
+                               self.cli, 'catalog-spawn'], cwd=self.directory,
+                              capture_output=True, check=False)
+        self.assertEqual((done.returncode, done.stdout, done.stderr),
+                         (0, expected.stdout, b''))
+
     def test_effect_guard_positive_controls(self):
-        for control in ('network', 'process', 'write'):
+        for control in ('network', 'process', 'spawn', 'spawn-arguments', 'write'):
             done = subprocess.run([sys.executable, '-I', '-B', '-c', PROBE, str(SCRIPT), self.cli, control],
                                   cwd=self.directory, capture_output=True, text=True, check=False)
             with self.subTest(control=control):
