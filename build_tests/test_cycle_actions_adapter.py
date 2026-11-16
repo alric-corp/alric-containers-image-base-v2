@@ -333,13 +333,13 @@ class DeclaredInputsTests(unittest.TestCase):
     def test_declared_inputs_of_the_chain_are_the_ones_this_adapter_was_written_for(self):
         expected = {
             BUILD: {'sha', 'unit', 'units', 'window', 'publish'},
-            'sign-dev.yml': {'sha', 'unit', 'digests', 'build_run'},
+            'sign-dev.yml': {'sha', 'unit', 'units', 'digests', 'build_run'},
             'release-register-dev.yml': {'sha', 'unit', 'units', 'release', 'source_run',
                                          'source_attempt', 'build_evidence', 'scan_evidence',
                                          'signature', 'signatures'},
             'promote-dev.yml': {'sha', 'release', 'window', 'config_sha256', 'resume'},
             'independent-read-dev.yml': {'sha', 'window', 'config_sha256', 'release', 'source_sha',
-                                         'units', 'operation', 'operation_sha'},
+                                         'units', 'operation', 'operation_sha', 'observe_promotion'},
         }
         workflows = adapter.Workflows(WORKFLOWS)
         self.assertEqual(set(expected), set(dict(adapter.CHAIN)))
@@ -377,7 +377,10 @@ class DeclaredInputsTests(unittest.TestCase):
                     "name='[a-z0-9][a-z0-9-]{0,62}'", '^${name}(\\ +${name})+$'],
             'sign-dev.yml': ["pair='[a-z0-9][a-z0-9-]{0,62}=sha256:[0-9a-f]{64}'",
                              '^${pair}(\\ +${pair})*$', '^[1-9][0-9]*$',
-                             '[ "$GITHUB_REF" = refs/heads/develop ]'],
+                             '[ "$GITHUB_REF" = refs/heads/develop ]',
+                             "unit_name='[a-z0-9][a-z0-9-]{0,62}'", '^${unit_name}(\\ +${unit_name})+$',
+                             'fail "unit and units are exclusive"', '^[a-z0-9][a-z0-9-]{0,62}$',
+                             'run-name: sign DEV ${{ inputs.unit || inputs.units }} build'],
             'release-register-dev.yml': ['^r[1-9][0-9]*-a[1-9][0-9]*$', "'^[!-~]{1,512}$'",
                                          '^${name}=[!-~]+(\\ +${name}=[!-~]+)+$',
                                          '"r${SOURCE_RUN}-a${SOURCE_ATTEMPT}"'],
@@ -386,13 +389,77 @@ class DeclaredInputsTests(unittest.TestCase):
                                 f'AUTHORIZED_REPOSITORY: {R}', 'AUTHORIZED_REF: refs/heads/develop'],
             'independent-read-dev.yml': ['^[a-z0-9][a-z0-9[:space:]-]*$',
                                          '^op-promote-r[1-9][0-9]*-a[1-9][0-9]*$',
-                                         f'[ "$GITHUB_REPOSITORY" = {R} ]'],
+                                         f'[ "$GITHUB_REPOSITORY" = {R} ]',
+                                         'fail "promotion observation requires operation"'],
         }
         for name, literals in pinned.items():
             text = (WORKFLOWS / name).read_text(encoding='utf-8')
             for literal in literals:
                 self.assertIn(literal, text, f'{name}: {literal}')
             self.assertIn('"$DISPATCH_SHA" = "$GITHUB_SHA"', text, name)
+
+
+class SignSelectionTests(unittest.TestCase):
+    """The signing step as the workflow takes it now: one unit, or two or more whole units."""
+
+    PAIRS = ('go1-26=sha256:' + '1' * 64 + ' go1-26-dev=sha256:' + '2' * 64
+             + ' python3-14=sha256:' + '3' * 64 + ' python3-14-dev=sha256:' + '4' * 64)
+
+    def batch(self, of=('go1-26', 'python3-14'), **inputs):
+        merged = dict(unit=None, units='go1-26 python3-14', digests=self.PAIRS)
+        return step('sign-dev.yml', of=of, **dict(merged, **inputs))
+
+    def test_one_unit_and_two_or_more_units_are_both_prepared(self):
+        single = dispatch_of(step('sign-dev.yml'))
+        self.assertEqual((single['units'], 'units' in single['request']['body']['inputs']),
+                         (['python3-13'], False))
+        batch = dispatch_of(self.batch())
+        self.assertEqual(batch['units'], ['go1-26', 'python3-14'])
+        self.assertEqual(batch['request']['body']['inputs'], {
+            'sha': HEAD, 'units': 'go1-26 python3-14', 'digests': self.PAIRS, 'build_run': '43631324998'})
+        self.assertEqual(batch['correlation']['expected_display_title'],
+                         'sign DEV go1-26 python3-14 build 43631324998')
+        self.assertEqual(batch['origin_run'], {'run_id': 43631324998, 'attempt': None})
+        self.assertNotEqual(batch['key'], single['key'])
+        # The order of units is the one the plan gives: the workflow checks it against the catalog.
+        other = dispatch_of(self.batch(units='python3-14 go1-26'))
+        self.assertEqual(other['request']['body']['inputs']['units'], 'python3-14 go1-26')
+        self.assertEqual(other['units'], ['go1-26', 'python3-14'])
+
+    def test_unit_and_units_exclude_each_other_and_one_is_needed(self):
+        both = self.batch(unit='go1-26')
+        neither = step('sign-dev.yml', unit=None)
+        empty = step('sign-dev.yml', unit='')
+        for case in (both, neither, empty):
+            self.assertEqual(codes(prepare(case)), {'unit_form_refused'}, case['inputs'])
+
+    def test_units_are_two_or_more_and_are_the_units_of_the_step(self):
+        self.assertIn('input_shape_refused', codes(prepare(self.batch(of=('go1-26',), units='go1-26'))))
+        for units in ('go1-26,python3-14', 'Go1-26 python3-14', 'go1-26  ', ' go1-26 python3-14'):
+            self.assertIn('input_shape_refused', codes(prepare(self.batch(units=units))), units)
+        self.assertEqual(codes(prepare(self.batch(of=('go1-26', 'python3-13')))),
+                         {'units_diverge_from_inputs'})
+        self.assertEqual(codes(prepare(self.batch(of=('go1-26',)))), {'units_diverge_from_inputs'})
+        self.assertEqual(codes(prepare(step('sign-dev.yml', of=('go1-26',)))), {'units_diverge_from_inputs'})
+        self.assertEqual(codes(prepare(self.batch(units='go1-26 go1-26'))), {'units_diverge_from_inputs'})
+
+    def test_a_member_named_twice_in_the_digests_is_refused(self):
+        twice = self.PAIRS + ' go1-26=sha256:' + '9' * 64
+        self.assertEqual(codes(prepare(self.batch(digests=twice))), {'unit_form_refused'})
+        single = step('sign-dev.yml', digests=DIGESTS + ' python3-13=sha256:' + '9' * 64)
+        self.assertEqual(codes(prepare(single)), {'unit_form_refused'})
+
+    def test_the_promotion_observation_of_the_independent_read_requires_the_operation(self):
+        read = 'independent-read-dev.yml'
+        self.assertEqual(codes(prepare(step(read, observe_promotion=True))), {'unit_form_refused'})
+        self.assertEqual(codes(prepare(step(read, observe_promotion='yes'))), {'input_not_resolved'})
+        with_operation = dict(operation='op-promote-r43631324998-a1', operation_sha=HEAD)
+        sent = dispatch_of(step(read, observe_promotion=True, **with_operation))['request']['body']['inputs']
+        self.assertEqual(sent['observe_promotion'], 'true')
+        for off in (False, 'false'):
+            sent = dispatch_of(step(read, observe_promotion=off))['request']['body']['inputs']
+            self.assertEqual(sent['observe_promotion'], 'false')
+        self.assertNotIn('observe_promotion', dispatch_of(step(read))['request']['body']['inputs'])
 
 
 class IdentityAndPermissionsTests(unittest.TestCase):
@@ -718,6 +785,26 @@ class CorrelationTests(unittest.TestCase):
         self.assertEqual(dispatch_of(step('sign-dev.yml'))['correlation']['inputs_not_in_title'],
                          ['digests', 'sha'])
         self.assertEqual(dispatch_of(step())['correlation']['inputs_not_in_title'], ['publish', 'sha'])
+
+    def test_a_title_with_alternatives_is_the_first_one_that_is_not_empty(self):
+        text = {'default': None, 'type': 'string'}
+        declared = {'unit': text, 'units': text, 'flag': {'default': 'false', 'type': 'boolean'},
+                    'named': {'default': 'd', 'type': 'string'}}
+        render = adapter.render_title
+        title = 'sign ${{ inputs.unit || inputs.units }} build'
+        self.assertEqual(adapter.render_title(title, {'unit': 'a'}, declared), 'sign a build')
+        self.assertEqual(adapter.render_title(title, {'units': 'b c'}, declared), 'sign b c build')
+        self.assertEqual(adapter.render_title(title, {'unit': 'a', 'units': 'b c'}, declared), 'sign a build')
+        self.assertEqual(adapter.render_title(title, {}, declared), 'sign build')
+        self.assertEqual(render('${{inputs.unit||inputs.named||inputs.units}}', {}, declared), 'd')
+        self.assertEqual(render('${{ inputs.flag || inputs.unit }}', {'unit': 'a'}, declared), 'a')
+        self.assertEqual(render('${{ inputs.flag || inputs.unit }}', {'flag': 'true'}, declared), 'true')
+        self.assertEqual(render('${{ inputs.unit || inputs.flag }}', {}, declared), 'false')
+        self.assertEqual(adapter._inputs_in_title(title), {'unit', 'units'})
+        for other in ('${{ inputs.unit && inputs.units }}', '${{ inputs.unit || github.sha }}',
+                      "${{ inputs.unit || 'all' }}", '${{ format(inputs.unit) }}', '${{ !inputs.unit }}',
+                      '${{ inputs.unit || }}', '${{ inputs.unit | inputs.units }}'):
+            self.assertIsNone(adapter.render_title(other, {'unit': 'a'}, declared), other)
 
     def test_a_title_that_cannot_be_predicted_is_none(self):
         self.assertIsNone(adapter.render_title('run ${{ github.run_id }}', {}, {}))

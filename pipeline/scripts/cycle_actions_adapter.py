@@ -131,8 +131,8 @@ RELEASE = SHORT + r'|[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+@' + SHORT
 # Shape guards mirrored from the "Check the dispatch inputs" step of each workflow.
 INPUT_SHAPES = {
     BUILD_WORKFLOW: {'sha': SHA, 'window': WINDOW, 'unit': NAME, 'units': NAME + r'( +' + NAME + r')+'},
-    'sign-dev.yml': {'sha': SHA, 'unit': NAME, 'digests': PAIR + r'( +' + PAIR + r')*',
-                     'build_run': NUMBER},
+    'sign-dev.yml': {'sha': SHA, 'unit': NAME, 'units': NAME + r'( +' + NAME + r')+',
+                     'digests': PAIR + r'( +' + PAIR + r')*', 'build_run': NUMBER},
     'release-register-dev.yml': {
         'sha': SHA, 'release': SHORT, 'unit': NAME, 'units': NAME + r'( +' + NAME + r')+',
         'source_run': NUMBER, 'source_attempt': NUMBER, 'build_evidence': REFERENCE,
@@ -621,23 +621,42 @@ def _full(pattern, value):
     return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 
 
+_INPUT = r'inputs\.([A-Za-z0-9_-]+)'
+# An expression the title may hold: one input, or inputs joined by `||`. Nothing else is predicted.
+_TITLE_EXPRESSION = r'\$\{\{\s*(' + _INPUT + r'(?:\s*\|\|\s*' + _INPUT + r')*)\s*\}\}'
+
+
 def render_title(run_name, inputs, declared):
-    """The run title GitHub renders from `run-name`, or None when it cannot be predicted."""
+    """The run title GitHub renders from `run-name`, or None when it cannot be predicted.
+
+    `a || b` is the first of its operands that is not empty, and the last one when all are: an
+    empty text and the boolean false are the values the expression takes as false.
+    """
     if run_name is None:
         return None
 
-    def substitute(match):
-        name = match.group(1)
+    def value(name):
         if name in inputs:
             return inputs[name]
         return (declared.get(name) or {}).get('default') or ''
 
-    title = re.sub(r'\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}', substitute, run_name)
+    def holds(name):
+        boolean = (declared.get(name) or {}).get('type') == 'boolean'
+        return value(name) not in ('', 'false') if boolean else value(name) != ''
+
+    def substitute(match):
+        names = re.findall(_INPUT, match.group(1))
+        chosen = [value(name) for name in names if holds(name)]
+        return chosen[0] if chosen else value(names[-1])
+
+    title = re.sub(_TITLE_EXPRESSION, substitute, run_name)
     return None if '${{' in title else ' '.join(title.split())
 
 
 def _inputs_in_title(run_name):
-    return set(re.findall(r'\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}', run_name or ''))
+    """The inputs a title names; of the operands of `||`, any of them may be the one rendered."""
+    return {name for match in re.finditer(_TITLE_EXPRESSION, run_name or '')
+            for name in re.findall(_INPUT, match.group(1))}
 
 
 def _check_inputs(workflow, facts, inputs):
@@ -703,7 +722,17 @@ def _check_roles(workflow, units, source_sha, sent):
             out.append(refusal('build_sha_is_not_the_source',
                                'the build builds its sha input, which must be the source_sha'))
     elif workflow == 'sign-dev.yml':
-        units_are([sent.get('unit')], 'unit')
+        # One unit, or two or more whole units: the two forms exclude each other. Whether the
+        # selection is complete and in the order of the catalog is checked by the workflow.
+        if ('unit' in sent) == ('units' in sent):
+            out.append(refusal('unit_form_refused', 'exactly one of unit and units is given'))
+        elif 'unit' in sent:
+            units_are([sent['unit']], 'unit')
+        else:
+            units_are(_split(sent['units']), 'units')
+        members = [pair.split('=', 1)[0] for pair in sent.get('digests', '').split()]
+        if len(set(members)) != len(members):
+            out.append(refusal('unit_form_refused', 'digests names a member twice'))
     elif workflow == 'release-register-dev.yml':
         if 'units' in sent or 'signatures' in sent:
             if 'unit' in sent or 'signature' in sent or 'units' not in sent or 'signatures' not in sent:
@@ -730,6 +759,8 @@ def _check_roles(workflow, units, source_sha, sent):
             out.append(refusal('source_sha_diverges_from_plan', 'the source_sha input is not the plan one'))
         if ('operation' in sent) != ('operation_sha' in sent):
             out.append(refusal('unit_form_refused', 'operation and operation_sha go together'))
+        if sent.get('observe_promotion') == 'true' and 'operation' not in sent:
+            out.append(refusal('unit_form_refused', 'observe_promotion requires operation'))
     return out
 
 
