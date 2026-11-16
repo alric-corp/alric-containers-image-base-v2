@@ -191,7 +191,7 @@ class CounterproofTests(Case):
         self.assertEqual((report['accepted'], report['observations']), (True, {'schema_version': 1, 'units': []}))
         for unit, name in (('python3-13', 'release'), ('go1-26', 'scan'), ('python3-14', 'scan')):
             entry = field(report, unit, name)
-            self.assertEqual((entry['state'], entry['gap'], entry['remains']),
+            self.assertEqual((entry['state'], entry.get('gap'), entry.get('remains')),
                              ('GAP', 'NO_RUN_PROVENANCE', epi.REMAINS['NO_RUN_PROVENANCE']))
             self.assertEqual([item['gap'] for item in entry['captures']], ['NO_RUN_PROVENANCE'])
         self.assertNotIn('"run"', json.dumps(report['observations']))
@@ -201,10 +201,10 @@ class CounterproofTests(Case):
                                                                   'started_at': '2026-11-04T04:41:20.968628Z',
                                                                   'finished_at': '2026-11-04T04:42:21.970777Z'})
         local = translate(wolfi)
-        self.assertEqual({field(local, unit, 'wolfi')['gap'] for unit in UNITS}, {'NO_RUN_PROVENANCE'})
+        self.assertEqual({field(local, unit, 'wolfi').get('gap') for unit in UNITS}, {'NO_RUN_PROVENANCE'})
         self.assertEqual(field(local, 'go1-26', 'wolfi')['captures'][0]['records'], 51)
         with_run = translate(capture('wolfi-coleta.json', 'WOLFI_COLLECTION', {'schema': 1, 'records': []}, READ_RUN))
-        self.assertEqual({field(with_run, unit, 'wolfi')['gap'] for unit in UNITS}, {'WOLFI_SOURCES_NOT_MAPPED_TO_UNITS'})
+        self.assertEqual({field(with_run, unit, 'wolfi').get('gap') for unit in UNITS}, {'WOLFI_SOURCES_NOT_MAPPED_TO_UNITS'})
 
     def test_02_a_native_format_with_no_translation_is_refused_as_the_resolver_refuses_it(self):
         native = {'schema': 1, 'tool': 'tools/wolfi_monitor', 'sources': [], 'lists': []}
@@ -238,7 +238,7 @@ class CounterproofTests(Case):
 
     def test_04_an_unknown_previous_state_is_insufficient_information_with_no_selection(self):
         report = translate(read(), summary())
-        self.assertEqual({field(report, unit, 'previous_state')['gap'] for unit in UNITS}, {'NO_PREVIOUS_STATE'})
+        self.assertEqual({field(report, unit, 'previous_state').get('gap') for unit in UNITS}, {'NO_PREVIOUS_STATE'})
         self.assertEqual(report['previous_state'], {'schema_version': 1, 'units': []})
         plan = planned(report)
         self.assertTrue(all('explicit previous state' in unit['missing'] and not unit['selected'] for unit in plan['units']))
@@ -248,7 +248,7 @@ class CounterproofTests(Case):
             'ref': {'release_id': 'r43631324998-a1'}})
         kept = translate(read(), record)
         entry = field(kept, 'python3-13', 'previous_state')
-        self.assertEqual((entry['gap'], entry['captures'], kept['previous_state']),
+        self.assertEqual((entry.get('gap'), entry.get('captures'), kept['previous_state']),
                          ('FACTORY_RECORD_IS_NOT_A_PLAN_BASIS',
                           [{'capture': 'release.json', 'gap': 'FACTORY_RECORD_IS_NOT_A_PLAN_BASIS',
                             'release_id': 'r43631324998-a1', 'release_source_sha': SOURCE}],
@@ -273,7 +273,7 @@ class EdgeTests(Case):
         for change, gap in cases:
             with self.subTest(change=sorted(change), gap=gap):
                 report = translate(read(**change))
-                self.assertEqual((field(report, 'python3-13', 'release')['gap'], report['observations']['units']), (gap, []))
+                self.assertEqual((field(report, 'python3-13', 'release').get('gap'), report['observations']['units']), (gap, []))
 
     def test_a_scan_with_findings_or_not_whole_is_a_gap_never_a_failure_decided_here(self):
         def members(**changes):
@@ -294,7 +294,7 @@ class EdgeTests(Case):
         for change, gap in cases:
             with self.subTest(gap=gap, change=sorted(change)):
                 report = translate(summary(**change))
-                self.assertEqual(field(report, 'go1-26', 'scan')['gap'], gap)
+                self.assertEqual(field(report, 'go1-26', 'scan').get('gap'), gap)
                 self.assertNotIn('go1-26', [unit['unit'] for unit in report['observations']['units']])
                 self.assertNotIn('FAILED', json.dumps(report['observations']))
         other = translate(summary(members=members(**{'go1-26-dev__linux/arm64': 'FINDINGS'})))
@@ -336,7 +336,7 @@ class EdgeTests(Case):
         report = translate(capture('support.json', 'CATALOG_SUPPORT_DOCUMENT', support),
                            capture('previous.json', 'PREVIOUS_STATE', state))
         self.assertEqual((report['support'], report['previous_state']), (support, state))
-        self.assertEqual((field(report, 'go1-26', 'previous_state')['state'], field(report, 'go1-25', 'previous_state')['gap']),
+        self.assertEqual((field(report, 'go1-26', 'previous_state')['state'], field(report, 'go1-25', 'previous_state').get('gap')),
                          ('TRANSLATED', 'NO_PREVIOUS_STATE'))
 
     def test_what_the_manifest_may_not_say_is_refused(self):
