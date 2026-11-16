@@ -979,8 +979,12 @@ def destination_state(reader, repository, exclusion):
                                'workflow_runs')
         if state != 'OK':
             return {'state': 'UNKNOWN', 'active': [], 'reason': rows}
-        active += [{'id': row['id'], 'path': row.get('path'), 'status': row.get('status')}
-                   for row in rows if row.get('path') in exclusion['workflows']]
+        for row in rows:
+            # A run that does not say its workflow cannot be shown to be outside the group.
+            if not isinstance(row.get('path'), str) or not row['path']:
+                return {'state': 'UNKNOWN', 'active': [], 'reason': 'an active run does not say its workflow'}
+            if row['path'].split('@', 1)[0] in exclusion['workflows']:
+                active.append({'id': row['id'], 'path': row['path'], 'status': row.get('status')})
     active = sorted({row['id']: row for row in active}.values(), key=lambda row: row['id'])
     return {'state': 'BUSY' if active else 'FREE', 'active': active, 'reason': None}
 
@@ -1016,17 +1020,44 @@ def _intact(dispatch):
         return False
 
 
+def _as_prepared(dispatch, directory):
+    """Whether every field of a dispatch is what the workflow files prepare for its request now.
+
+    The key names the request, not what was derived from it. So the derived fields the guards
+    read (the origin run, the exclusion, the expected title, what the workflow declares) are
+    prepared again from the request and the workflow files, and each must be equal. Only
+    `would_send` is left out: it is the view of the transport that prepared it.
+    """
+    if not isinstance(directory, (str, Path)) or not str(directory):
+        return False
+    step = {'units': dispatch['units'], 'workflow': dispatch['workflow'], 'ref': dispatch['ref'],
+            'source_sha': dispatch['source_sha'], 'destination': dispatch['destination'],
+            'inputs': dispatch['request']['body']['inputs']}
+    try:
+        report = prepare_document({'schema': SCHEMA, 'repository': dispatch['repository'],
+                                   'source_sha': dispatch['source_sha'], 'steps': [step]}, directory)
+    except Exception:  # a directory that cannot be read prepares nothing
+        return False
+    if not report['accepted'] or len(report['steps']) != 1:
+        return False
+    again = report['steps'][0]['dispatch']
+    return set(again) == set(dispatch) and all(
+        again[name] == dispatch[name] for name in again if name != 'would_send')
+
+
 def execute(dispatch, transport, reader, context, authorize):
     """Dispatch one prepared step at most once, and say exactly what is known afterwards.
 
-    `context` is explicit: {"execute": True, "holding_groups": [...],
+    `context` is explicit: {"execute": True, "workflows": <directory>, "holding_groups": [...],
     "acknowledged_prior_runs": [...]}. `authorize` is the caller's check of the operational
     authorization; it is asked before anything is read and again immediately before the dispatch.
     A file that says "authorized" is not that check, and this module builds none.
 
     The key of the dispatch is what the authorizer answers for, so the request must be the one
-    the key names: a request that was changed after it was prepared is refused. Not covered: the
-    fields derived at preparation (the exclusion, the expected title) are taken as prepared.
+    the key names: a request that was changed after it was prepared is refused. The fields
+    derived at preparation (the origin run, the exclusion, the expected title) are not named by
+    the key, so they are prepared again from the request and the workflow files of
+    `context["workflows"]` and must be equal; a workflow file that changed since is a refusal.
 
     The result has `outcome` and `repetition`. `repetition` is ALLOWED only when the adapter can
     show that nothing was sent; after the dispatch call it is always BLOCKED.
@@ -1042,6 +1073,8 @@ def execute(dispatch, transport, reader, context, authorize):
         return stop('DRY_RUN', 'execution was not asked explicitly')
     if not _intact(dispatch):
         return stop('REFUSED', 'the request is not the one that was prepared under this key')
+    if not _as_prepared(dispatch, context.get('workflows')):
+        return stop('REFUSED', 'the dispatch is not what the workflow files prepare for this request')
     if not _authorized(authorize, dispatch):
         return stop('NOT_AUTHORIZED', 'the authorizer did not authorize this dispatch')
     exclusion = dispatch['exclusion']

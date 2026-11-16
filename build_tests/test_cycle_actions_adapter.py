@@ -1140,8 +1140,10 @@ class World:
         return check
 
     def execute(self, transport, context=None, authorize=None):
-        return adapter.execute(self.dispatch, transport, self.reader,
-                               {'execute': True} if context is None else context,
+        context = {'execute': True} if context is None else context
+        if isinstance(context, dict) and 'workflows' not in context:
+            context = dict(context, workflows=WORKFLOWS)
+        return adapter.execute(self.dispatch, transport, self.reader, context,
                                authorize or self.authorize())
 
 
@@ -1194,6 +1196,64 @@ class ExecuteGuardTests(unittest.TestCase):
             self.stopped(result, 'REFUSED', spy)
             self.assertEqual(world.reader.calls, [])
             self.assertIn('not the one that was prepared', result['reason'])
+
+    def test_what_the_guards_read_is_prepared_again_from_the_request_and_the_files(self):
+        # R1 of the review: the key names the request, not what was derived from it.
+        sign = dispatch_of(step('sign-dev.yml'))
+
+        def candidate_origin(world):
+            world.routes.update(run_routes(run(43631324998, branch='v2-287/kiro-candidato-177-lote'),
+                                           BUILD_JOBS, BUILD_ARTIFACTS))
+        world, spy = World(sign), SpyTransport()
+        candidate_origin(world)
+        control = world.execute(spy)
+        self.stopped(control, 'REFUSED', spy)
+        self.assertIn('not a run of develop', control['reason'])
+        tampered = [dict(sign, origin_run=None), dict(sign, origin_run={'run_id': 7, 'attempt': None}),
+                    dict(sign, workflow_path='.github/workflows/build-scan-publish-dev.yml'),
+                    dict(sign, exclusion=dict(sign['exclusion'], workflows=[])),
+                    dict(sign, exclusion=dict(sign['exclusion'], workflows=[sign['workflow_path']])),
+                    dict(sign, exclusion=dict(sign['exclusion'], group='another-group')),
+                    dict(sign, exclusion=None),
+                    dict(sign, correlation=dict(sign['correlation'], expected_display_title='another')),
+                    dict(sign, workflow_declares=dict(sign['workflow_declares'], jobs={})),
+                    dict(sign, covers=[]), dict(sign, extra='field'),
+                    {name: value for name, value in sign.items() if name != 'covers'}]
+        for other in tampered:
+            self.assertEqual(other['key'], sign['key'])
+            self.assertEqual(other['request'], sign['request'])
+            world, spy = World(sign), SpyTransport()
+            candidate_origin(world)
+            world.dispatch = other
+            result = world.execute(spy)
+            self.stopped(result, 'REFUSED', spy)
+            self.assertIn('not what the workflow files prepare', result['reason'])
+            self.assertEqual((world.reader.calls, world.asked), ([], []))
+        # `would_send` is the view of the transport that prepared it, and is not compared.
+        world, spy = World(sign), SpyTransport(answer={'status': 422, 'body': {}})
+        world.routes.update(run_routes(run(43631324998), BUILD_JOBS, BUILD_ARTIFACTS))
+        world.dispatch = dict(sign, would_send={'spy': True})
+        self.assertEqual((world.execute(spy)['outcome'], len(spy.dispatched)), ('REJECTED', 1))
+
+    def test_the_workflow_files_the_dispatch_is_checked_against_are_named_by_the_context(self):
+        for workflows in (None, '', 7, [str(WORKFLOWS)], str(ROOT / 'absent')):
+            world, spy = World(self.dispatch), SpyTransport()
+            result = world.execute(spy, {'execute': True, 'workflows': workflows})
+            self.stopped(result, 'REFUSED', spy)
+            self.assertIn('not what the workflow files prepare', result['reason'])
+            self.assertEqual(world.reader.calls, [])
+        world, spy = World(self.dispatch), SpyTransport()
+        result = adapter.execute(self.dispatch, spy, world.reader, {'execute': True}, world.authorize())
+        self.stopped(result, 'REFUSED', spy)
+        # A workflow file that changed after the preparation: the run title is another one now.
+        with workflows_with(BUILD, lambda text: text.replace(
+                'run-name: build-scan-publish DEV', 'run-name: build-scan-publish in DEV')) as changed:
+            world, spy = World(self.dispatch), SpyTransport()
+            self.stopped(world.execute(spy, {'execute': True, 'workflows': changed}), 'REFUSED', spy)
+            self.assertEqual(world.reader.calls, [])
+        world, spy = World(self.dispatch), SpyTransport(answer={'status': 422, 'body': {}})
+        result = world.execute(spy, {'execute': True, 'workflows': str(WORKFLOWS)})
+        self.assertEqual(result['outcome'], 'REJECTED')
 
     def test_the_authorization_is_asked_again_immediately_before_the_dispatch(self):
         world, spy = World(self.dispatch), SpyTransport()
@@ -1265,6 +1325,30 @@ class ExecuteGuardTests(unittest.TestCase):
         world = World(self.dispatch)
         world.routes[f'/repos/{R}/actions/runs'] = (500, {})
         self.stopped(world.execute(spy), 'DESTINATION_UNKNOWN', spy)
+
+    def test_an_active_run_that_does_not_say_its_workflow_is_unknown_never_free(self):
+        # R2 of the review: a row whose membership of the group cannot be established.
+        promote = run(9, path='.github/workflows/promote-dev.yml', status='in_progress', conclusion=None)
+        for change in (lambda row: row.pop('path'), lambda row: row.update(path=None),
+                       lambda row: row.update(path=''), lambda row: row.update(path=7),
+                       lambda row: row.update(path=['.github/workflows/promote-dev.yml'])):
+            unsaid = dict(promote)
+            change(unsaid)
+            world, spy = World(self.dispatch, active=[unsaid]), SpyTransport()
+            result = world.execute(spy)
+            self.stopped(result, 'DESTINATION_UNKNOWN', spy)
+            self.assertEqual(result['candidates'], [])
+        # A run that says a workflow outside the group is shown to be outside it.
+        outside = dict(promote, path='.github/workflows/ci.yml')
+        world = World(self.dispatch, active=[outside])
+        self.assertEqual(world.execute(SpyTransport(answer={'status': 422, 'body': {}}))['outcome'],
+                         'REJECTED')
+        # A path that carries the ref it ran at is still the workflow of the group.
+        at_ref = dict(promote, path='.github/workflows/promote-dev.yml@refs/heads/develop')
+        world, spy = World(self.dispatch, active=[at_ref]), SpyTransport()
+        result = world.execute(spy)
+        self.stopped(result, 'DESTINATION_BUSY', spy)
+        self.assertEqual(result['candidates'], [9])
 
 
 class ExecuteDispatchTests(unittest.TestCase):
