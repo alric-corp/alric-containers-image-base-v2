@@ -25,7 +25,7 @@
 # path, no credential): build_provenance.py validates every field.
 name: Sign DEV (keyless, manual dispatch)
 
-run-name: sign DEV ${{ inputs.unit }} build ${{ inputs.build_run }}
+run-name: sign DEV ${{ inputs.unit || inputs.units }} build ${{ inputs.build_run }}
 
 on:
   workflow_dispatch:
@@ -36,7 +36,11 @@ on:
         type: string
       unit:
         description: Release unit to sign, a unit id of the catalog; its members come from the installed CLI
-        required: true
+        required: false
+        type: string
+      units:
+        description: Two or more whole units to sign, in catalog order; exclusive with unit
+        required: false
         type: string
       digests:
         description: Index digest of each member as published, NAME=sha256:<64 hex> pairs separated by spaces
@@ -73,6 +77,7 @@ jobs:
     env:
       DISPATCH_SHA: ${{ inputs.sha }}
       DISPATCH_UNIT: ${{ inputs.unit }}
+      DISPATCH_UNITS: ${{ inputs.units }}
       DISPATCH_DIGESTS: ${{ inputs.digests }}
       BUILD_RUN: ${{ inputs.build_run }}
     steps:
@@ -89,7 +94,13 @@ jobs:
           [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "sha is not the head of the dispatched branch"
           # The shapes only; the catalog of the installed CLI says whether the unit exists and
           # whether the digests name exactly its members, after the install and before any token.
-          [[ "$DISPATCH_UNIT" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail "unit must be one unit id, ^[a-z0-9][a-z0-9-]{0,62}$"
+          if [ -n "${DISPATCH_UNITS:-}" ]; then
+            [ -z "$DISPATCH_UNIT" ] || fail "unit and units are exclusive"
+            unit_name='[a-z0-9][a-z0-9-]{0,62}'
+            [[ "$DISPATCH_UNITS" =~ ^${unit_name}(\ +${unit_name})+$ ]] || fail "units must be two or more unit ids separated by spaces"
+          else
+            [[ "$DISPATCH_UNIT" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail "unit must be one unit id, ^[a-z0-9][a-z0-9-]{0,62}$"
+          fi
           pair='[a-z0-9][a-z0-9-]{0,62}=sha256:[0-9a-f]{64}'
           [[ "$DISPATCH_DIGESTS" =~ ^${pair}(\ +${pair})*$ ]] || fail "digests must be NAME=sha256:<64 hex> pairs separated by spaces"
           [[ "$BUILD_RUN" =~ ^[1-9][0-9]*$ ]] || fail "build_run is not a numeric run id"
@@ -158,14 +169,19 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/unit"
-          python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" members \
-            "$base/venv/bin/distroless-factory" "$DISPATCH_UNIT" > "$base/unit/members" \
-            || fail "the dispatched unit is not one unit of the catalog of the installed CLI"
-          python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" digests \
-            "$base/venv/bin/distroless-factory" "$DISPATCH_UNIT" "$DISPATCH_DIGESTS" > "$base/unit/digests" \
-            || fail "the dispatched digests are not exactly the member digests of the unit"
+          if [ -z "${DISPATCH_UNITS:-}" ]; then
+            python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" members \
+              "$base/venv/bin/distroless-factory" "$DISPATCH_UNIT" > "$base/unit/members" \
+              || fail "the dispatched unit is not one unit of the catalog of the installed CLI"
+            python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" digests \
+              "$base/venv/bin/distroless-factory" "$DISPATCH_UNIT" "$DISPATCH_DIGESTS" > "$base/unit/digests" \
+              || fail "the dispatched digests are not exactly the member digests of the unit"
+          fi
+          python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/sign_selection.py" select \
+            "$base/venv/bin/distroless-factory" "$DISPATCH_UNIT" "${DISPATCH_UNITS:-}" \
+            "$DISPATCH_DIGESTS" "$base/unit" || fail "the signing selection is not complete and in catalog order"
           [ -s "$base/unit/members" ] && [ -s "$base/unit/digests" ] || fail "the unit has no member"
-          echo "unit ${DISPATCH_UNIT}: $(tr '\n' ' ' < "$base/unit/members")" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "unit ${DISPATCH_UNIT:-${DISPATCH_UNITS:-}}: $(tr '\n' ' ' < "$base/unit/members")" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Verify the build run and read its head_sha
         timeout-minutes: 5
@@ -176,26 +192,66 @@ jobs:
           # actions: read lets us read the build run. Fail closed unless it is the build-scan-publish
           # workflow, a manual dispatch on develop that concluded success; the provenance commit is
           # its head_sha, never this signing run's GITHUB_SHA.
-          run_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN}")"
-          read -r path event branch conclusion head <<EOF
-          $(printf '%s' "$run_json" | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r.get("path"), r.get("event"), r.get("head_branch"), r.get("conclusion"), r.get("head_sha"))')
-          EOF
-          [ "$path" = ".github/workflows/build-scan-publish-dev.yml" ] || { echo "::error::build run is workflow ${path}, not build-scan-publish-dev.yml"; exit 1; }
-          [ "$event" = workflow_dispatch ] || { echo "::error::build run event is ${event}, not workflow_dispatch"; exit 1; }
-          [ "$branch" = develop ] || { echo "::error::build run branch is ${branch}, not develop"; exit 1; }
-          [ "$conclusion" = success ] || { echo "::error::build run conclusion is ${conclusion}, not success"; exit 1; }
-          [[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::build run head_sha is not a 40-hex SHA"; exit 1; }
-          echo "BUILD_COMMIT=$head" >> "$GITHUB_ENV"
-          echo "build run ${BUILD_RUN} verified: ${path} on develop at ${head}"
+          base="$RUNNER_TEMP/factory-v2"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN}" > "$base/build-run.json"
+          python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/sign_selection.py" build \
+            "$base/build-run.json" "$GITHUB_REPOSITORY" "$BUILD_RUN" "$base/build.json" >> "$GITHUB_ENV"
+
+      - name: Bind the origin attempt and artifact identities
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          # Freeze the observed attempt. A later rerun does not select different artifacts.
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN}/attempts/${BUILD_ATTEMPT}" > "$base/build-attempt.json"
+          python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/sign_selection.py" build \
+            "$base/build-attempt.json" "$GITHUB_REPOSITORY" "$BUILD_RUN" "$base/attempt.json" > "$base/attempt.env"
+          cmp "$base/build.json" "$base/attempt.json"
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN}/artifacts?per_page=100" > "$base/artifact-pages.json"
+          python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/sign_selection.py" artifacts \
+            "$base/artifact-pages.json" "$base/build.json" "$base/artifacts.json" >> "$GITHUB_ENV"
 
       - name: Download the SBOM from the build run
         timeout-minutes: 5
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sbom-and-build-inputs-1
+          artifact-ids: ${{ env.SBOM_ARTIFACT_ID }}
+          merge-multiple: true
           path: build-sbom
           run-id: ${{ inputs.build_run }}
           github-token: ${{ github.token }}
+
+      - name: Download the verified publication evidence
+        timeout-minutes: 5
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ env.PUBLISH_ARTIFACT_ID }}
+          merge-multiple: true
+          path: build-publish
+          run-id: ${{ inputs.build_run }}
+          github-token: ${{ github.token }}
+
+      - name: Download the verified OCI layouts
+        timeout-minutes: 10
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ env.LAYOUT_ARTIFACT_ID }}
+          merge-multiple: true
+          path: build-layouts
+          run-id: ${{ inputs.build_run }}
+          github-token: ${{ github.token }}
+
+      - name: Validate every selected build member before signing
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/sign_selection.py" prepare \
+            "$base/unit/selection.json" "$base/build.json" "$base/artifacts.json" \
+            "$GITHUB_WORKSPACE/build-layouts" "$GITHUB_WORKSPACE/build-sbom" "$GITHUB_WORKSPACE/build-publish" \
+            "$RUNNER_TEMP/evidence" "$base/unit/sign-plan.json" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
 
       - name: Install the pinned cosign and verify its checksum
         timeout-minutes: 5
@@ -362,6 +418,8 @@ jobs:
           # Rekor entry are in the bundle (--bundle). The bundle is the signing evidence.
           sign_one() {
             local repo_short="$1" digest="$2" oci_dir="$3" repo ref ev prov
+            python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/sign_selection.py" mark \
+              "$RUNNER_TEMP/factory-v2/unit/sign-plan.json" "$RUNNER_TEMP/evidence" "$repo_short" SIGNING
             repo="${reg}/image-base-${repo_short}"
             ref="${repo}@${digest}"
             ev="$RUNNER_TEMP/evidence/${repo_short}"
@@ -413,6 +471,8 @@ jobs:
               --bundle "$ev/attest-provenance.bundle.json" "$ref" | tee "$ev/attest-provenance.log"
             "$RUNNER_TEMP/cosign" version > "$ev/cosign-version.txt"
             "$RUNNER_TEMP/cosign" tree --k8s-keychain "$ref" > "$ev/referrers.txt" 2>&1 || true
+            python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/sign_selection.py" mark \
+              "$RUNNER_TEMP/factory-v2/unit/sign-plan.json" "$RUNNER_TEMP/evidence" "$repo_short" SIGNED
             echo "signed and attested ${ref} (index SBOM + amd64 + arm64 + provenance)" >> "$GITHUB_STEP_SUMMARY"
           }
           # Read the pairs into an array first: cosign must never take a line of the list from
@@ -427,6 +487,7 @@ jobs:
           done
 
       - name: Read back the signature and attestations by digest
+        if: ${{ !cancelled() }}
         timeout-minutes: 10
         env:
           # Same as the sign step: null credentials cache for the ecr-login helper (no token on disk).
@@ -446,17 +507,20 @@ jobs:
           cv() { "$RUNNER_TEMP/cosign" "$@" --k8s-keychain --certificate-identity "$identity" --certificate-oidc-issuer "$issuer"; }
           verify_one() {
             local repo_short="$1" digest="$2" oci_dir="$3" repo amd64 arm64
+            local ev="$RUNNER_TEMP/evidence/$1"
             repo="${reg}/image-base-${repo_short}"
             read -r amd64 arm64 <<EOF
           $(python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))["platforms"]; print(v["linux/amd64"], v["linux/arm64"])' "${oci_dir}/validated-index.json")
           EOF
             # On the index digest: the signature, the index SBOM and the provenance.
-            cv verify "${repo}@${digest}" > /dev/null
-            cv verify-attestation --type spdxjson "${repo}@${digest}" > /dev/null
-            cv verify-attestation --type slsaprovenance "${repo}@${digest}" > /dev/null
+            cv verify "${repo}@${digest}" > "$ev/read-back-signature.json"
+            cv verify-attestation --type spdxjson "${repo}@${digest}" > "$ev/read-back-spdx-index.json"
+            cv verify-attestation --type slsaprovenance "${repo}@${digest}" > "$ev/read-back-provenance.json"
             # On each manifest digest: that architecture's SBOM (the three SBOMs of point 4).
-            cv verify-attestation --type spdxjson "${repo}@${amd64}" > /dev/null
-            cv verify-attestation --type spdxjson "${repo}@${arm64}" > /dev/null
+            cv verify-attestation --type spdxjson "${repo}@${amd64}" > "$ev/read-back-spdx-amd64.json"
+            cv verify-attestation --type spdxjson "${repo}@${arm64}" > "$ev/read-back-spdx-arm64.json"
+            python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/sign_selection.py" mark \
+              "$RUNNER_TEMP/factory-v2/unit/sign-plan.json" "$RUNNER_TEMP/evidence" "$repo_short" VERIFIED
             echo "read back signature, index+amd64+arm64 SBOMs and provenance for ${repo}@${digest}" >> "$GITHUB_STEP_SUMMARY"
           }
           pairs=()
@@ -465,8 +529,21 @@ jobs:
           done < "$RUNNER_TEMP/factory-v2/unit/digests"
           [ "${#pairs[@]}" -gt 0 ] || { echo "::error::no member digest to read back"; exit 1; }
           for pair in "${pairs[@]}"; do
+            state="$(python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/sign_selection.py" state \
+              "$RUNNER_TEMP/factory-v2/unit/sign-plan.json" "$RUNNER_TEMP/evidence" "${pair%%=*}")"
+            [ "$state" = SIGNED ] || continue
             verify_one "${pair%%=*}" "${pair#*=}" "$GITHUB_WORKSPACE/build-sbom/${pair%%=*}.oci"
           done
+
+      - name: Record completion or partial signing for each unit
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        env:
+          SIGN_JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/sign_selection.py" finish \
+            "$RUNNER_TEMP/factory-v2/unit/sign-plan.json" "$RUNNER_TEMP/evidence" "$SIGN_JOB_STATUS"
 
       - name: Preserve the signing evidence
         if: ${{ !cancelled() }}
