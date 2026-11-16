@@ -20,8 +20,9 @@ The links, and where each one stops:
   constant, not a silent reuse. This module cannot read the commit of the code it imports; the
   declaration is the caller's.
 * plan of the resolver -> plan of the core (to_core_plan). Every difference between the two
-  formats is in DIFFERENCES with the decision taken for it. A field of the resolver this
-  module does not declare is refused. The core is never relaxed.
+  formats is in DIFFERENCES with the decision taken for it. A version of the plan that is not
+  the one read here, or a field this module does not declare, is refused. The core is never
+  relaxed.
 * core -> steps of the adapter (next_steps). The core is run here, on the translated plan and
   the results given, so the report is the core's and not a document handed in. Each action of
   the report becomes one of three things: a step of the adapter document (a dispatch of build,
@@ -84,7 +85,8 @@ NOT_COMPOSED = {'observer': 'no implementation report and no review request yet;
 # The stop conditions the resolver names, each with who enforces it. Only decided ones are here.
 STOP_DECISIONS = {name: 'ORCHESTRATOR' for name in core.STOPS}
 
-# The format of the resolver this module consumes, declared once. Another field is refused.
+# The format of the resolver this module consumes, declared once. Another version or field is refused.
+PLAN_SCHEMA_VERSION = 1
 PLAN_KEYS = ('schema_version', 'mode', 'environment', 'source_sha', 'window', 'config_sha256', 'catalog_sha256',
              'policy_sha256', 'support_sha256', 'catalog_origin', 'policy_origin', 'previous_state_sha256',
              'correlation_key', 'execution_model', 'authorization', 'units')
@@ -192,6 +194,9 @@ def to_core_plan(plan, decisions=None):
     """The plan of the resolver as the plan of the core, and the units that are not carried; or Refused."""
     decisions = STOP_DECISIONS if decisions is None else decisions
     _keys('plan', plan, PLAN_KEYS, 'plan')
+    # The translation writes the version of the core: the version it reads has to be the one it knows.
+    _require(type(plan['schema_version']) is int and plan['schema_version'] == PLAN_SCHEMA_VERSION,
+             'plan', 'SCHEMA_VERSION', 'plan.schema_version')
     _require(plan['mode'] == 'plan-only', 'plan', 'MODE', 'plan.mode')
     _require(type(plan['units']) is list, 'plan', 'UNITS', 'plan.units')
     units, left = [], []

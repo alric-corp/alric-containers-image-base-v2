@@ -245,6 +245,9 @@ class PlanOfTheResolverTests(Case):
             (['priority'], 1, 'FIELD_UNKNOWN'), (['units', 0, 'retry'], True, 'FIELD_UNKNOWN'),
             (stage + ['timeout'], 5, 'FIELD_UNKNOWN'), (stage + ['bindings', 'digests', 'transform'], 'x', 'FIELD_UNKNOWN'),
             (['mode'], 'execute', 'MODE'), (['units'], {}, 'UNITS'),
+            (['schema_version'], 2, 'SCHEMA_VERSION'), (['schema_version'], True, 'SCHEMA_VERSION'),
+            (['schema_version'], '1', 'SCHEMA_VERSION'), (['schema_version'], 1.0, 'SCHEMA_VERSION'),
+            (['schema_version'], None, 'SCHEMA_VERSION'), (['schema_version'], 0, 'SCHEMA_VERSION'),
             (stage + ['interface_gap'], 'sign-dev.yml takes one unit', 'INTERFACE_GAP'),
             (stage + ['execution'], 'AUTOMATIC', 'EXECUTION'),
             (['units', 0, 'stages', 5, 'execution'], 'MANUAL_AUTHORIZATION_REQUIRED', 'EXECUTION'),
@@ -280,6 +283,22 @@ class PlanOfTheResolverTests(Case):
                         place = place[step]
                     del place[key]
                     self.refused(lambda: cc.to_core_plan(without, IF_DECIDED), 'plan', 'FIELD_MISSING')
+
+    def test_a_plan_of_another_version_is_refused_before_anything_is_translated_or_prepared(self):
+        """The translation writes the version of the core, so the version it is given cannot be taken for granted."""
+        results = results_of(CORE_PLAN, [])
+        control = cc.compose(DECLARED, READY, results, IF_DECIDED)
+        self.assertEqual((control['accepted'], control['core_plan']['schema_version'], len(control['prepared'])), (True, 1, 2))
+        for version in (2, True, '1', 1.0, None, 0, [1]):
+            with self.subTest(version=version):
+                found = cc.compose(DECLARED, put(READY, ['schema_version'], version), results, IF_DECIDED)
+                self.assertEqual((found['accepted'], found['refusal'], found['core_plan'], found['adapter_document'],
+                                  found['prepared']),
+                                 (False, {'link': 'plan', 'code': 'SCHEMA_VERSION', 'where': 'plan.schema_version'},
+                                  None, None, []))
+        # The plan the resolver writes today is refused for its version before its stop conditions are read.
+        self.refused(lambda: cc.to_core_plan(put(PLAN, ['schema_version'], 2)), 'plan', 'SCHEMA_VERSION')
+        self.assertEqual((PLAN['schema_version'], cc.PLAN_SCHEMA_VERSION, core.SCHEMA_VERSION), (1, 1, 1))
 
     def test_the_plan_given_is_not_changed(self):
         before = copy.deepcopy(READY)
