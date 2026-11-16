@@ -263,13 +263,17 @@ def binding(stage, output, condition, **extra):
     return {'from_step': stage, 'output': output, 'resolve_when': condition, **extra}
 
 
-def chain(unit, members, sha, window, config_sha256):
+def chain(unit, members, sha, window, config_sha256, *, reader_workflow_sha=None):
     """Existing workflow inputs only. Future values are not dispatch input values."""
     build = 'build-scan-publish-dev.yml'
     digest = binding('publish', 'member_digests', 'all member digests match publish evidence and independent read-back',
                      format='NAME=sha256:<64 lowercase hex>, in catalog order', members=list(members))
     release = binding('build', 'release_id', 'run id and attempt read back from the successful source run',
                       format='r<run_id>-a<attempt>')
+    reader_inputs = {'window': window, 'config_sha256': config_sha256,
+                     'source_sha': sha, 'units': unit, 'observe_promotion': True}
+    if reader_workflow_sha is not None:
+        reader_inputs['sha'] = reader_workflow_sha
     specifications = [
         ('build', build, {'sha': sha, 'unit': unit, 'window': window, 'publish': True}, {}),
         ('scan', build, {}, {}),
@@ -287,17 +291,16 @@ def chain(unit, members, sha, window, config_sha256):
          {'release': binding('register', 'release_id', 'create-once record read back'), 'digests': digest}),
         ('promote', 'promote-dev.yml', {'sha': sha, 'window': window, 'config_sha256': config_sha256, 'resume': False},
          {'release': binding('register', 'release_id', 'record and explicit Owner approval name exactly these members/digests')}),
-        ('independent_read', 'inspect-dev.yml', {'sha': sha, 'window': window, 'config_sha256': config_sha256, 'unit': unit},
-         {'release': release,
+        ('independent_read', 'independent-read-dev.yml', reader_inputs,
+         {'release': binding('register', 'release_id', 'create-once record read back for every catalog member',
+                             members=list(members)),
           'operation': binding('promote', 'op_id', 'operation id read from the completed promotion report'),
-          'receipt_sha256': binding('promote', 'receipt_sha256', 'receipt record hash read from the completed report')})]
-    if len(members) == 2:
-        specifications[-1][3].update({
-            'runtime_digest': binding('publish', 'member_digests', digest['resolve_when'], member=members[0]),
-            'dev_digest': binding('publish', 'member_digests', digest['resolve_when'], member=members[1])})
+          'operation_sha': binding('promote', 'workflow_sha',
+                                   'workflow SHA read from the promotion run and corroborated by its report executor revision')})]
     result = []
     for index, (name, workflow, inputs, bindings) in enumerate(specifications):
-        result.append({'stage': name, 'workflow': workflow, 'workflow_sha': sha,
+        result.append({'stage': name, 'workflow': workflow,
+                       'workflow_sha': reader_workflow_sha if name == 'independent_read' else sha,
                        'dispatch_group': 'build_scan_publish' if index < 3 else name,
                        'starts_dispatch': index not in (1, 2),
                        'depends_on': [STAGES[index - 1]] if index else [],
@@ -305,14 +308,16 @@ def chain(unit, members, sha, window, config_sha256):
                        'inputs_resolved': not bindings and index not in (1, 2),
                        'execution': 'MANUAL_OWNER_ONLY' if name == 'approve' else 'MANUAL_AUTHORIZATION_REQUIRED',
                        'stop_on': list(STOPS),
-                       'interface_gap': ('inspect-dev.yml accepts exactly runtime/dev, not this member shape'
-                                         if name == 'independent_read' and len(members) != 2 else None)})
+                       'interface_gap': ('reader workflow SHA must be supplied independently of source_sha'
+                                         if name == 'independent_read' and reader_workflow_sha is None else None)})
     return result
 
 
 def plan(*, source_sha, window, config_sha256, policy, observations, previous, ask,
-         support=None, reference_date=None):
+         support=None, reference_date=None, reader_workflow_sha=None):
     require(matches(SHA, source_sha), 'source_sha must be a full lowercase SHA')
+    require(reader_workflow_sha is None or matches(SHA, reader_workflow_sha),
+            'reader_workflow_sha must be a full lowercase SHA when supplied')
     require(matches(WINDOW, window), 'window must match the existing workflow input format')
     require(matches(HASH, config_sha256), 'config_sha256 must be 64 lowercase hexadecimal digits')
     units = catalog_unit.catalog(ask)
@@ -397,7 +402,8 @@ def plan(*, source_sha, window, config_sha256, policy, observations, previous, a
                         'missing': sorted(missing), 'basis': basis,
                         'cycle_key': key, 'origin': {'facts': facts, 'wolfi': readings,
                                                    'previous': prior if unit in earlier else None},
-                        'stages': chain(unit, members, source_sha, window, config_sha256) if reason == 'ELIGIBLE' else [],
+                        'stages': chain(unit, members, source_sha, window, config_sha256,
+                                        reader_workflow_sha=reader_workflow_sha) if reason == 'ELIGIBLE' else [],
                         'stop_on': list(STOPS)})
     return {'schema_version': 1, 'mode': 'plan-only', 'environment': 'DEV',
             'source_sha': source_sha, 'window': window, 'config_sha256': config_sha256,
@@ -447,13 +453,16 @@ def main(argv=None, *, stdout=None, stderr=None):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--support')
     parser.add_argument('--reference-date')
+    parser.add_argument('--reader-workflow-sha',
+                        help='known reader dispatch commit; omission leaves an explicit interface gap, never a source SHA fallback')
     args = parser.parse_args(argv)
     try:
         require(matches(SHA, args.source_sha), 'source_sha must be a full lowercase SHA')
         result = plan(source_sha=args.source_sha, window=args.window, config_sha256=args.config_sha256,
                       policy=load_json(args.policy), observations=load_json(args.observations),
                       previous=load_json(args.previous_state), ask=installed_cli(args.cli, args.source_sha),
-                      support=load_json(args.support) if args.support else None, reference_date=args.reference_date)
+                      support=load_json(args.support) if args.support else None, reference_date=args.reference_date,
+                      reader_workflow_sha=args.reader_workflow_sha)
         stdout.write(canonical(result))
         return 0
     except (Refused, catalog_unit.Refused, OSError, ValueError, RecursionError) as error:

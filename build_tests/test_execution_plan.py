@@ -30,6 +30,7 @@ spec = importlib.util.spec_from_file_location('execution_plan', SCRIPT)
 ep = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ep)
 SHA = REVISION or '1' * 40
+READER_SHA = 'c' * 40  # Synthetic, explicitly supplied workflow consumer context.
 CONFIG = '2' * 64
 
 
@@ -67,7 +68,8 @@ def previous():
 
 def arguments(**changes):
     values = dict(source_sha=SHA, window='dev-plan-test', config_sha256=CONFIG, policy=policy(),
-                  observations=observations(), previous=previous(), ask=real)
+                  observations=observations(), previous=previous(), ask=real,
+                  reader_workflow_sha=READER_SHA)
     values.update(changes)
     return values
 
@@ -425,6 +427,64 @@ class MonitorReuseTests(unittest.TestCase):
 
 
 class WorkflowPlanTests(unittest.TestCase):
+    def test_independent_read_uses_integrated_workflow_without_requiring_a_receipt(self):
+        unit, members = next(row for row in UNITS if row[0] == 'go1-26')
+        read = ep.chain(unit, members, SHA, 'dev-plan-test', CONFIG)[-1]
+        self.assertEqual(read['workflow'], 'independent-read-dev.yml')
+        self.assertEqual(read['inputs']['source_sha'], SHA)
+        self.assertEqual(read['inputs']['units'], unit)
+        self.assertIs(read['inputs']['observe_promotion'], True)
+        self.assertEqual(set(read['bindings']), {'release', 'operation', 'operation_sha'})
+        self.assertNotIn('receipt_sha256', read['inputs'] | read['bindings'])
+
+    def test_reader_binds_real_inputs_and_every_member_with_three_separate_sha_roles(self):
+        operation_sha = 'd' * 40  # Synthetic completed promotion result, never a plan literal.
+        results = {'register': {'release_id': 'r101-a1'},
+                   'promote': {'op_id': 'op-promote-r202-a1', 'workflow_sha': operation_sha}}
+        for row in ep.plan(**arguments())['units']:
+            read = row['stages'][-1]
+            self.assertEqual(read['workflow_sha'], READER_SHA)
+            self.assertEqual(read['inputs'], {'sha': READER_SHA, 'source_sha': SHA, 'units': row['unit'],
+                                             'window': 'dev-plan-test', 'config_sha256': CONFIG,
+                                             'observe_promotion': True})
+            self.assertEqual(read['bindings']['release']['members'], row['members'])
+            self.assertEqual(read['bindings']['release']['from_step'], 'register')
+            self.assertEqual(read['bindings']['operation']['output'], 'op_id')
+            self.assertEqual(read['bindings']['operation_sha']['from_step'], 'promote')
+            self.assertEqual(read['bindings']['operation_sha']['output'], 'workflow_sha')
+            self.assertTrue(all('member' not in b for b in read['bindings'].values()))
+            self.assertFalse(read['inputs_resolved'])
+            self.assertIsNone(read['interface_gap'])
+            # Resolve only this fixture's already completed results; no future IDs in the plan.
+            resolved = read['inputs'] | {key: results[b['from_step']][b['output']]
+                                         for key, b in read['bindings'].items()}
+            self.assertEqual((resolved['source_sha'], resolved['operation_sha'], resolved['sha']),
+                             (SHA, operation_sha, READER_SHA))
+            self.assertEqual(resolved['operation'], results['promote']['op_id'])
+            self.assertTrue({'release', 'operation', 'operation_sha'}.isdisjoint(read['inputs']))
+
+    def test_unknown_reader_commit_is_explicit_and_does_not_change_material_selection(self):
+        known = ep.plan(**arguments())
+        unknown = ep.plan(**arguments(reader_workflow_sha=None))
+        for row in unknown['units']:
+            read = row['stages'][-1]
+            self.assertIsNone(read['workflow_sha'])
+            self.assertNotIn('sha', read['inputs'] | read['bindings'])
+            self.assertIn('reader workflow SHA', read['interface_gap'])
+            self.assertFalse(read['inputs_resolved'])
+        for document in (known, unknown):
+            for row in document['units']:
+                row.pop('stages')
+        self.assertEqual(known, unknown)
+
+    def test_reader_sha_is_validated_but_may_equal_source_sha(self):
+        for value in ('', 'develop', 'C' * 40, 'a' * 39, 'a' * 41, True, 123):
+            with self.subTest(value=value), self.assertRaisesRegex(ep.Refused, 'reader_workflow_sha'):
+                ep.plan(**arguments(reader_workflow_sha=value))
+        read = first(ep.plan(**arguments(reader_workflow_sha=SHA)))['stages'][-1]
+        self.assertEqual(read['inputs']['sha'], SHA)
+        self.assertIsNone(read['interface_gap'])
+
     def test_payload_names_and_types_match_the_workflows_at_the_reserved_base(self):
         for step in first(ep.plan(**arguments()))['stages']:
             if not step['starts_dispatch']:
@@ -445,7 +505,7 @@ class WorkflowPlanTests(unittest.TestCase):
     def test_stages_order_inputs_dependencies_and_required_stops(self):
         plan = ep.plan(**arguments())
         expected_workflows = ('build-scan-publish-dev.yml',) * 3 + (
-            'sign-dev.yml', 'release-register-dev.yml', 'approve-dev.yml', 'promote-dev.yml', 'inspect-dev.yml')
+            'sign-dev.yml', 'release-register-dev.yml', 'approve-dev.yml', 'promote-dev.yml', 'independent-read-dev.yml')
         for row in plan['units']:
             steps = row['stages']
             self.assertEqual([s['stage'] for s in steps], list(ep.STAGES))
@@ -457,7 +517,7 @@ class WorkflowPlanTests(unittest.TestCase):
             self.assertNotIn('units', steps[0]['inputs'])
             for index, step in enumerate(steps):
                 self.assertTrue((ROOT / '.github/workflows' / step['workflow']).is_file())
-                self.assertEqual(step['workflow_sha'], SHA)
+                self.assertEqual(step['workflow_sha'], READER_SHA if step['stage'] == 'independent_read' else SHA)
                 self.assertEqual(step['depends_on'], [ep.STAGES[index - 1]] if index else [])
                 self.assertEqual(step['stop_on'], list(ep.STOPS))
             self.assertEqual(steps[5]['execution'], 'MANUAL_OWNER_ONLY')
@@ -466,7 +526,7 @@ class WorkflowPlanTests(unittest.TestCase):
 
     def test_future_digests_and_build_run_are_bindings_never_fabricated_inputs(self):
         steps = first(ep.plan(**arguments()))['stages']
-        sign, register, approve, promote, inspect = steps[3:]
+        sign, register, approve, promote, read = steps[3:]
         self.assertNotIn('build_run', sign['inputs'])
         self.assertNotIn('digests', sign['inputs'])
         self.assertEqual(sign['bindings']['digests']['members'], list(FIRST[1]))
@@ -475,12 +535,13 @@ class WorkflowPlanTests(unittest.TestCase):
         self.assertEqual(register['bindings']['signature']['from_step'], 'sign')
         self.assertEqual(approve['bindings']['digests'], sign['bindings']['digests'])
         self.assertIn('explicit Owner approval', promote['bindings']['release']['resolve_when'])
-        self.assertEqual(inspect['bindings']['receipt_sha256']['from_step'], 'promote')
+        self.assertEqual(read['bindings']['operation_sha']['from_step'], 'promote')
         self.assertTrue(all(not step['inputs_resolved'] for step in steps[3:]))
-        self.assertEqual(inspect['bindings']['runtime_digest']['member'], FIRST[1][0])
-        self.assertEqual(inspect['bindings']['dev_digest']['member'], FIRST[1][1])
+        self.assertEqual(read['bindings']['release']['members'], list(FIRST[1]))
+        self.assertNotIn('runtime_digest', read['inputs'] | read['bindings'])
+        self.assertNotIn('dev_digest', read['inputs'] | read['bindings'])
 
-    def test_future_catalog_shapes_use_the_cli_and_surface_inspection_gap(self):
+    def test_future_catalog_shapes_read_the_complete_unit_without_runtime_dev_inputs(self):
         unit, members = 'example-unit', ('example-a', 'example-b', 'example-c')
         def ask(arguments):
             entries = [{'unit_id': unit, 'members': list(members)}]
@@ -491,7 +552,10 @@ class WorkflowPlanTests(unittest.TestCase):
         args['previous']['units'] = [{'unit': unit, 'last_successful': None, 'cycles': []}]
         row = first(ep.plan(**args))
         self.assertEqual(row['members'], list(members))
-        self.assertIn('member shape', row['stages'][-1]['interface_gap'])
+        read = row['stages'][-1]
+        self.assertIsNone(read['interface_gap'])
+        self.assertEqual(read['inputs']['units'], unit)
+        self.assertEqual(read['bindings']['release']['members'], list(members))
 
     def test_every_stop_rule_has_a_specific_contract(self):
         self.assertEqual(set(ep.STOPS), {
@@ -604,7 +668,8 @@ class CommandTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
         self.cli = str(Path(sys.executable).parent / 'distroless-factory')
-        self.argv = ['--source-sha', SHA, '--window', 'dev-plan-test', '--config-sha256', CONFIG]
+        self.argv = ['--source-sha', SHA, '--window', 'dev-plan-test', '--config-sha256', CONFIG,
+                     '--reader-workflow-sha', READER_SHA]
         for name, value in (('policy', policy()), ('observations', observations()), ('previous-state', previous())):
             path = self.directory / (name + '.json')
             path.write_text(ep.canonical(value))
@@ -622,6 +687,9 @@ class CommandTests(unittest.TestCase):
         plan = json.loads(first_run.stdout)
         self.assertEqual([r['unit'] for r in plan['units']], [unit for unit, _ in UNITS])
         self.assertTrue(all(r['selected'] for r in plan['units']))
+        for row in plan['units']:
+            self.assertEqual(row['stages'][-1]['inputs']['sha'], READER_SHA)
+            self.assertEqual(row['stages'][-1]['inputs']['source_sha'], SHA)
         self.assertEqual(sorted(p.name for p in self.directory.iterdir()),
                          ['observations.json', 'policy.json', 'previous-state.json'])
 
