@@ -563,14 +563,17 @@ def _observe_unit(unit,request,release,source,receipts,states,registry,trace,rep
     events=read('s3','events',str(unit),lambda:receipts.evidence(Environment.DEV,unit,op),
                 lambda v:v==(),outcome in ('FAILED','REFUSED'))
     if source and events is not None:
+        # The bound execution already supplies a positive receipt to compare.
+        # It does not replace the mandatory fresh S3 read or its completeness.
+        reference=source['reported_receipt']
         if outcome=='REFUSED':valid=not events
         elif outcome=='FAILED':
             terminal=tuple(e for e in events if e.kind is not EvidenceKind.STARTED)
-            valid=receipt is not None and all(e.agrees_with(receipt) for e in events) and terminal in ((),(DerivedEvidence(
-                EvidenceKind.FAILED,unit,op,Environment.DEV,release.ref,receipt.completed_at),))
-        else:valid=receipt is not None and tuple(e for e in events if e.kind is not EvidenceKind.STARTED)==(DerivedEvidence(
-            EvidenceKind.COMPLETED,unit,op,Environment.DEV,release.ref,receipt.completed_at),) and all(e.agrees_with(receipt) for e in events)
-        check('event_links:'+str(unit),valid,evidence=outcome=='REFUSED' or receipt is not None)
+            valid=all(e.agrees_with(reference) for e in events) and terminal in ((),(DerivedEvidence(
+                EvidenceKind.FAILED,unit,op,Environment.DEV,release.ref,reference.completed_at),))
+        else:valid=tuple(e for e in events if e.kind is not EvidenceKind.STARTED)==(DerivedEvidence(
+            EvidenceKind.COMPLETED,unit,op,Environment.DEV,release.ref,reference.completed_at),) and all(e.agrees_with(reference) for e in events)
+        check('event_links:'+str(unit),valid,evidence=True)
     for artifact in unit.unit.members:
         expected=source['expected_states'].get(artifact) if source else None
         empty=outcome=='REFUSED' and expected is not None and expected.current is None and expected.hold is None and expected.watermark is None

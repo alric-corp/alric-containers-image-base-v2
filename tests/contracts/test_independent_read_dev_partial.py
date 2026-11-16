@@ -331,6 +331,24 @@ class PartialObservationTests(unittest.TestCase):
         self.assertFalse(r['complete'])
         self.assertEqual(r['promotion']['units'][1]['receipt_status'],'FAILED')
 
+    def test_event_contradiction_uses_positive_report_even_when_current_receipt_is_unavailable(self):
+        for error in (StorageError(403,'AccessDenied'),ResponseLost('synthetic')):
+            with self.subTest(error=type(error).__name__):
+                f=arrange('FAILED')
+                event=DerivedEvidence(EvidenceKind.COMPLETED,f.request.units[1],OP,Environment.DEV,REF,NOW)
+                f.bucket.put_object(f'v2/DEV/evidence/python3-14/{OP}/COMPLETED.json',encode_evidence(event),if_none_match=True)
+                previous=f.s3.list_versions._mock_wraps
+                def unavailable(prefix,*markers):
+                    if 'receipts/python3-14/' in prefix:raise error
+                    return previous(prefix,*markers)
+                f.s3.list_versions.side_effect=unavailable
+                r=collect(f)
+                self.assertEqual(next(v for v in r['reads'] if v['operation']=='events' and v['subject']=='python3-14')['result'],reader.FOUND)
+                self.assertEqual(r['promotion']['units'][1]['outcome'],'FAILED')
+                self.assertFalse(r['collection']['complete'])
+                self.assertIs(r['collection']['coherent'],False)
+                self.assertEqual(r['exit_code'],1)
+
     def test_closing_wrong_operation_release_or_unit_class_is_incoherent(self):
         changes=(lambda c:c['reconciliation']['operations'][0].update(op_id='op-promote-r201-a1'),
                  lambda c:c['reconciliation']['operations'][0]['release'].update(release_id='r101-a1'),
