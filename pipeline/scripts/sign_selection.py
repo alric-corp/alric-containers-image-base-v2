@@ -4,6 +4,7 @@
 select CLI UNIT UNITS DIGESTS OUT_DIR
 build RUN_JSON REPOSITORY RUN_ID OUT_JSON
 artifacts PAGES_JSON CONTEXT_JSON OUT_JSON
+preflight SELECTION CONTEXT ARTIFACTS LAYOUTS SBOMS PUBLISHED OUT_JSON
 prepare SELECTION CONTEXT ARTIFACTS LAYOUTS SBOMS PUBLISHED EVIDENCE PLAN SIGN_RUN SIGN_ATTEMPT
 mark PLAN EVIDENCE MEMBER SIGNING|SIGNED|VERIFIED
 state PLAN EVIDENCE MEMBER
@@ -12,6 +13,8 @@ finish PLAN EVIDENCE JOB_STATUS
 Exit 0 on success, 1 on refusal, 2 on usage. Existing catalog, OCI verifier and
 provenance builder are reused. Files in signing evidence describe observed stages;
 a run reference is not TRUST or proof that an unselected unit is unsigned.
+Preflight consumes select/build/artifacts outputs from fresh API observations;
+it validates local build evidence, not remote freshness or signing permissions.
 """
 import argparse
 import hashlib
@@ -189,8 +192,8 @@ def unit_path(evidence, unit):
     return Path(evidence) / "units" / (unit + ".json")
 
 
-def prepare(selection, context, artifacts, layouts, sboms, published, evidence, plan, sign_run, sign_attempt):
-    require(NUMBER.fullmatch(sign_run) and NUMBER.fullmatch(sign_attempt), "invalid signing run/attempt")
+def validated_plan(selection, context, artifacts, layouts, sboms, published, evidence=None):
+    """Validate build inputs without claiming that signing has started or is authorized."""
     selected, source, artifact = read(selection), read(context), read(artifacts)
     require(all(artifact.get(k) == source[k] for k in ("build_run", "build_attempt", "head_sha")),
             "artifact context mismatch")
@@ -203,17 +206,36 @@ def prepare(selection, context, artifacts, layouts, sboms, published, evidence, 
     require(bool(units) and len({u["unit"] for u in units}) == len(units), "invalid selected units")
     # Validate ALL selected members before creating a plan or requesting any OIDC token.
     for unit in units:
-        require(not unit_path(evidence, unit["unit"]).exists(), "old unit evidence must be preserved")
+        path = unit_path(evidence if evidence is not None else Path(), unit["unit"])
+        if evidence is not None:
+            require(not path.exists(), "old unit evidence must be preserved")
         for member, digest in unit["members"].items():
             require(member not in bindings, "member selected twice")
             bindings[member] = member_binding(layouts / (member + ".oci"),
                                                published / (member + ".json"), member, digest,
                                                sboms / (member + ".oci"))
-    record = {"schema_version": 1, "source": source, "artifact_context": artifact,
+    return {"schema_version": 1, "source": source, "artifact_context": artifact,
               "selection_sha256": sha256(selection), "units": units, "members": bindings,
               "layouts": str(layouts.resolve()), "sboms": str(sboms.resolve()),
-              "published": str(published.resolve()),
-              "sign_run": sign_run, "sign_attempt": sign_attempt}
+              "published": str(published.resolve())}
+
+
+def preflight(selection, context, artifacts, layouts, sboms, published, out):
+    require(not Path(out).exists() and not Path(out).is_symlink(), "preflight report already exists")
+    record = validated_plan(selection, context, artifacts, layouts, sboms, published)
+    payload = json.dumps({**record, "validation": "BUILD_EVIDENCE_VALIDATED"}, indent=2) + "\n"
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # Another preflight may finish while validation is running. Never replace its report.
+    with out.open("x", encoding="utf-8") as stream:
+        stream.write(payload)
+
+
+def prepare(selection, context, artifacts, layouts, sboms, published, evidence, plan, sign_run, sign_attempt):
+    require(NUMBER.fullmatch(sign_run) and NUMBER.fullmatch(sign_attempt), "invalid signing run/attempt")
+    record = validated_plan(selection, context, artifacts, layouts, sboms, published, evidence)
+    record.update(sign_run=sign_run, sign_attempt=sign_attempt)
+    source, artifact, units, bindings = (record[k] for k in ("source", "artifact_context", "units", "members"))
     write(plan, record)
     for unit in units:
         write(unit_path(evidence, unit["unit"]), {
@@ -306,10 +328,10 @@ def finish(plan, evidence, job_status):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("select", "build", "artifacts", "prepare", "mark", "state", "finish"))
+    parser.add_argument("command", choices=("select", "build", "artifacts", "preflight", "prepare", "mark", "state", "finish"))
     parser.add_argument("arguments", nargs="*")
     args = parser.parse_args(argv)
-    numbers = {"select": 5, "build": 4, "artifacts": 3, "prepare": 10, "mark": 4, "state": 3, "finish": 3}
+    numbers = {"select": 5, "build": 4, "artifacts": 3, "preflight": 7, "prepare": 10, "mark": 4, "state": 3, "finish": 3}
     if len(args.arguments) != numbers[args.command]:
         parser.error("incorrect argument count")
     a = args.arguments
@@ -327,6 +349,8 @@ def main(argv=None):
             print("SBOM_ARTIFACT_ID=" + str(context["artifacts"][0]["id"]))
             print("PUBLISH_ARTIFACT_ID=" + str(context["artifacts"][1]["id"]))
             print("LAYOUT_ARTIFACT_ID=" + str(context["artifacts"][2]["id"]))
+        elif args.command == "preflight":
+            preflight(*a)
         elif args.command == "prepare":
             prepare(*a)
         elif args.command == "mark":
