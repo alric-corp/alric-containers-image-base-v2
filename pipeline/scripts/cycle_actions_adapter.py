@@ -6,10 +6,14 @@ of each one for the workflows that exist in `.github/workflows/`. It does not ch
 not resolve inputs, does not read the catalog or a policy, and does not import the cycle core or
 the plan resolver: the only format it consumes is declared below, in one place.
 
-Dry-run is the default and the only mode of the command line. Nothing in this module opens a
-network connection, starts a process or calls AWS: every read and every dispatch goes through an
-object the caller injects (`Reader`, `Transport`). The module ships no real implementation of
-either, and `--execute` is refused with exit 3.
+Dry-run is the default: the command line prepares and reports, offline, unless one option asks
+for more. Importing the module has no effect. Every read and every dispatch goes through an
+object (`Reader`, `Transport`); the real ones (`HttpReader`, `HttpTransport`) use the standard
+library, as the other HTTP client of this repository does, and are built only by the options
+that name them: `--read` and `--run` read with GET only, `--reconcile` reads again an earlier
+attempt, and `--execute` sends one dispatch, guarded as described below. The credential is the
+token of the environment (`GITHUB_TOKEN`, or `GH_TOKEN`), read when a request is about to
+leave; it is never taken from a step, an argument or a file, and never written anywhere.
 
 What each part guarantees, by which mechanism, and what it does not cover:
 
@@ -26,8 +30,24 @@ What each part guarantees, by which mechanism, and what it does not cover:
 - Correlation. No workflow of the chain has a correlation input, and none is invented. A dispatch
   is correlated by the run id of the dispatch response, read back, and otherwise by the run title
   the workflow's `run-name` renders from the inputs. Inputs that are not in the title are named.
+- Dispatch answers. The request is sent with REST version 2022-11-28 and `return_run_details`,
+  the form in which that version answers 200 with the run id; without it the answer is 204 and
+  names no run. A 200 with a run id is read back before it is trusted; a 204, a 5xx, a timeout
+  or no answer are reconciled by listing; a 4xx is a rejection. Exactly-once is not promised.
 - Dispatch without an answer. A timeout does not prove that nothing started. The adapter
-  reconciles by listing and never dispatches twice; an ambiguous result blocks repetition.
+  reconciles by listing and never dispatches twice; an ambiguous result blocks repetition. The
+  attempt is recorded in a journal before it is sent, and a key with a recorded attempt is
+  never sent again by the adapter. Not covered: the journal is a local directory, so it does
+  not see an attempt made from another machine; one operator per destination is the rule.
+- Which run is the run of a dispatch. Never the title alone: the workflow path, the branch, the
+  commit, the event, the title, the time of creation against the window of the call, the
+  triggering actor when the credential can name itself, and the run ids that existed before.
+  More than one candidate, or none, is ambiguity, never a licence to send again.
+- Authorization. The library asks the caller's authorizer twice, the second time immediately
+  before the dispatch. The command line's authorizer reads the record of the Owner's decision
+  from the item, both times: an unedited OWNER_DECISION comment of the repository that names
+  the exact key. Not covered: it shows that the record exists and names this request, not who
+  typed it; every actor of the project posts with one account.
 - Exclusion by destination. Every workflow that writes to a destination shares one concurrency
   group with `queue: single` semantics: at most one pending run, and a newer one cancels it. The
   adapter dispatches only when no run of the group is active, and refuses to run while its own
@@ -37,15 +57,22 @@ What each part guarantees, by which mechanism, and what it does not cover:
   the attempt, the repository, the workflow path and the commit are compared, and a mixture of
   origins is refused. An unreadable answer is UNKNOWN, never failure and never success.
 
-The adapter never approves, never runs a repair or a resume, and never enables a schedule.
+The adapter never approves, never runs a repair or a resume, never cancels a run and never
+enables a schedule. It has one write to GitHub: the dispatch of a prepared step.
 """
 import argparse
+import calendar
 import hashlib
 import json
+import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Protocol
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 SCHEMA = 1
 REPOSITORY = 'alric-corp/alric-containers-image-base-v2'
@@ -111,6 +138,24 @@ MAX_INPUTS = 25            # documented limit of top-level inputs of a dispatch
 MAX_INPUT_PAYLOAD = 65535  # documented limit of the inputs payload, in characters
 MAX_PAGES = 50
 PAGE_SIZE = 100
+
+# The real client: the standard library, in the form of the other HTTP client of this
+# repository (one request, no redirect, no retry). REST version 2022-11-28 is the one that
+# client sends; `return_run_details` belongs to it (version 2026-03-10 has no such parameter
+# and always answers 200). The token comes from the environment, as in the workflows.
+API_HOST = 'github.com'
+API = f'https://api.{API_HOST}'
+API_VERSION = '2022-11-28'
+ACCEPT = 'application/vnd.github+json'
+USER_AGENT = 'factory-cycle-actions-adapter'
+CREDENTIAL_VARIABLES = ('GITHUB_TOKEN', 'GH_TOKEN')
+MAX_BODY = 4_000_000       # bytes of one answer; a larger one is not read
+CLIENT_TIMEOUT = 60        # seconds one call of the client may take
+CLOCK_SKEW = 300           # seconds the local clock may differ from the one that dates a run
+DISPATCH_PATH = (r'/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+'
+                 r'/actions/workflows/[a-z0-9][a-z0-9-]*\.yml/dispatches')
+DECISION_MARKER = r'<!-- factory-distroless:v1 msg=OWNER_DECISION task=[A-Za-z0-9._-]+ sha=[0-9a-f]{40} -->'
+DECISION_AUTHORS = ('MEMBER', 'OWNER')
 ACTIVE_STATUSES = ('in_progress', 'pending', 'queued', 'requested', 'waiting')
 
 NOT_VERIFIED = (
@@ -119,6 +164,7 @@ NOT_VERIFIED = (
     'that ref still points at the sha input when a dispatch is sent',
     'that the workflow files read are the ones of the dispatched commit',
     'the state of the destination and of earlier runs: no network read is made in dry-run',
+    'would_send is the request of REST version 2022-11-28; no answer to it is presumed',
     'boolean inputs are sent as the strings true and false, the form of the manual dispatches',
 )
 
@@ -129,6 +175,10 @@ class ShapeError(Exception):
 
 class DispatchRefused(Exception):
     """The transport was asked to dispatch and does not dispatch."""
+
+
+class ClientError(Exception):
+    """There is no credential, or no answer of the REST version that was asked for was read."""
 
 
 class Reader(Protocol):
@@ -145,15 +195,162 @@ class Transport(Protocol):
     def dispatch(self, request: dict) -> dict: ...
 
 
+class Journal(Protocol):
+    """Where an attempt is recorded before it is sent. `begin` is exclusive: False when one exists."""
+
+    def begin(self, key: str, record: dict) -> bool: ...
+
+    def finish(self, key: str, result: dict) -> None: ...
+
+    def read(self, key: str) -> tuple: ...
+
+
+def wire(request):
+    """A prepared request as the real transport sends it: the same bytes for the same request.
+
+    The headers shown are the ones that say what is asked; the credential, the agent and the
+    content type go in headers of their own and are never part of a report.
+    """
+    return {'method': request['method'], 'path': request['path'],
+            'headers': {'Accept': ACCEPT, 'X-GitHub-Api-Version': API_VERSION},
+            'body': dict(json.loads(json.dumps(request['body'])), return_run_details=True)}
+
+
 class DryRunTransport:
     """The default transport: it says what it would send and never sends it."""
 
     def prepare(self, request):
-        return {'method': request['method'], 'path': request['path'],
-                'body': json.loads(json.dumps(request['body']))}
+        return wire(request)
 
     def dispatch(self, request):
         raise DispatchRefused('the dry-run transport never dispatches')
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_arguments, **_options):
+        return None
+
+
+def _credential():
+    """The token of the environment, read when a request is about to leave and never kept."""
+    for name in CREDENTIAL_VARIABLES:
+        value = os.environ.get(name)
+        if value:
+            return value
+    raise ClientError('no credential in the environment')
+
+
+def _http(opener, credential, timeout, method, path, query=None, body=None):
+    """One HTTPS request to the API: the status, the headers in lower case and the decoded body.
+
+    No redirect is followed and nothing is retried. The credential is asked for here, goes in
+    one header of this request and is kept nowhere. An answer with an error status is an answer;
+    a connection that fails or times out raises, and so does an answer that is too large.
+    """
+    url = API + path + ('?' + urlencode(sorted(query.items())) if query else '')
+    headers = {'Authorization': 'Bearer ' + credential(), 'Accept': ACCEPT,
+               'X-GitHub-Api-Version': API_VERSION, 'User-Agent': USER_AGENT}
+    data = None
+    if body is not None:
+        data = json.dumps(body, sort_keys=True, ensure_ascii=True).encode('ascii')
+        headers['Content-Type'] = 'application/json'
+    request = Request(url, data=data, method=method, headers=headers)
+    try:
+        with opener(request, timeout=timeout) as response:
+            status, received, raw = response.status, response.headers, response.read(MAX_BODY + 1)
+    except HTTPError as error:
+        with error:
+            status, received, raw = error.code, error.headers, error.read(MAX_BODY + 1)
+    if len(raw) > MAX_BODY:
+        raise ClientError('the answer is larger than the adapter reads')
+    try:
+        decoded = json.loads(raw.decode('utf-8')) if raw.strip() else None
+    except ValueError:
+        decoded = None
+    return status, {name.lower(): value for name, value in received.items()}, decoded
+
+
+class HttpReader:
+    """The real reader: GET, and only GET, with the standard library. Every call is recorded."""
+
+    def __init__(self, opener=None, credential=None, timeout=CLIENT_TIMEOUT):
+        self._opener = build_opener(_NoRedirect()).open if opener is None else opener
+        self._credential = _credential if credential is None else credential
+        self._timeout = timeout
+        self.calls = []
+
+    def get(self, path, query):
+        status, headers, body = _http(self._opener, self._credential, self._timeout, 'GET', path, query)
+        selected = headers.get('x-github-api-version-selected')
+        self.calls.append({'path': path, 'query': dict(query), 'status': status, 'api_version': selected})
+        if selected != API_VERSION:
+            raise ClientError('the answer is not of the REST version that was asked for')
+        return status, body
+
+
+class HttpTransport(DryRunTransport):
+    """The real transport: one POST of one workflow dispatch, with the standard library.
+
+    It sends exactly what `prepare` shows and nothing else: a request that is not the dispatch
+    of a workflow file is refused before any connection is opened, so it cannot cancel, re-run
+    or approve. A timeout or a broken answer is returned as no answer, never as "not sent".
+    """
+
+    def __init__(self, opener=None, credential=None, timeout=CLIENT_TIMEOUT):
+        self._opener = build_opener(_NoRedirect()).open if opener is None else opener
+        self._credential = _credential if credential is None else credential
+        self._timeout = timeout
+        self.calls = 0
+
+    def dispatch(self, request):
+        sent = wire(request)
+        if sent['method'] != 'POST' or not _full(DISPATCH_PATH, sent['path']) \
+                or set(sent['body']) != {'inputs', 'ref', 'return_run_details'}:
+            raise DispatchRefused('this transport sends the dispatch of a workflow and nothing else')
+        self.calls += 1
+        try:
+            status, headers, body = _http(self._opener, self._credential, self._timeout, 'POST',
+                                          sent['path'], body=sent['body'])
+        except (ClientError, OSError) as error:  # a failed connection and a timeout are OSError
+            late = isinstance(error, TimeoutError) or isinstance(getattr(error, 'reason', None), TimeoutError)
+            return {'status': None, 'body': None, 'api_version': None,
+                    'error': 'timeout' if late else 'no HTTP answer'}
+        return {'status': status, 'body': body, 'error': None,
+                'api_version': headers.get('x-github-api-version-selected')}
+
+
+class FileJournal:
+    """A journal in one directory: one attempt per key, never overwritten, never removed here."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+
+    def _create(self, name, value):
+        try:
+            handle = os.open(self.directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return False
+        with os.fdopen(handle, 'w', encoding='utf-8') as stream:
+            stream.write(canonical(value))
+        return True
+
+    def _load(self, name):
+        path = self.directory / name
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}  # there is a record and it is not readable: never the same as no record
+
+    def begin(self, key, record):
+        return self._create(f'{key}.attempt.json', record)
+
+    def finish(self, key, result):
+        self._create(f'{key}.result.json', result)
+
+    def read(self, key):
+        return self._load(f'{key}.attempt.json'), self._load(f'{key}.result.json')
 
 
 def canonical(value):
@@ -804,6 +1001,7 @@ def _run_facts(body, repository):
         return None, 'the run is of another repository'
     facts = {name: body[name] for name in _RUN_TEXT + ('id', 'run_attempt', 'conclusion')}
     facts['run_started_at'] = body.get('run_started_at')
+    facts['triggering_actor'] = _object(body.get('triggering_actor')).get('login')
     return facts, None
 
 
@@ -990,17 +1188,18 @@ def destination_state(reader, repository, exclusion):
 
 
 # ---------------------------------------------------------------------------------------------
-# Controlled execution. Library only: the command line refuses it, and no real transport exists.
+# Controlled execution: one dispatch of one prepared step, at most once, and what is known after.
 # ---------------------------------------------------------------------------------------------
 
 def _authorized(authorize, dispatch):
-    """One fresh answer of the caller's authorizer for exactly this dispatch."""
+    """One fresh answer of the caller's authorizer for exactly this dispatch, or None."""
     try:
         answer = authorize(dispatch)
     except Exception:
-        return False
-    return isinstance(answer, dict) and answer.get('authorized') is True \
-        and answer.get('key') == dispatch['key']
+        return None
+    if isinstance(answer, dict) and answer.get('authorized') is True and answer.get('key') == dispatch['key']:
+        return answer
+    return None
 
 
 def _intact(dispatch):
@@ -1018,6 +1217,213 @@ def _intact(dispatch):
             and body['inputs'].get('sha') == dispatch['workflow_sha']
     except (AttributeError, KeyError, TypeError):
         return False
+
+
+class OwnerDecision:
+    """The authorizer of the command line: the record of the Owner's decision, read from the item.
+
+    It authorizes a dispatch only when the comment it was given is an OWNER_DECISION record of
+    the repository, written by a member, never edited, and names the exact key of the dispatch.
+    It is read each time it is asked, and the second read must find the bytes of the first.
+    The answer carries when the record was written, so `execute` can refuse a decision that is
+    not newer than a run it would repeat: a record is not a licence for a second dispatch.
+    Not covered: who typed the record (the project posts with one account), and an attempt
+    that left no run and is recorded in a journal the operator no longer names.
+    """
+
+    def __init__(self, reader, repository, comment_id):
+        self.reader, self.repository, self.comment_id = reader, repository, comment_id
+        self.seen = None
+        self.reasons = []
+
+    def _refusal(self, body, key):
+        text = body.get('body')
+        if not isinstance(text, str) or not isinstance(body.get('issue_url'), str) \
+                or _epoch(body.get('created_at')) is None:
+            return 'the decision record is malformed'
+        if not body['issue_url'].startswith(f'https://api.{API_HOST}/repos/{self.repository}/issues/'):
+            return 'the decision record is of another repository'
+        if not _full(DECISION_MARKER, text.split('\n', 1)[0]):
+            return 'the comment is not an OWNER_DECISION record'
+        if body.get('author_association') not in DECISION_AUTHORS:
+            return 'the decision record was not written by a member of the repository'
+        if body['created_at'] != body.get('updated_at'):
+            return 'the decision record was edited after it was written'
+        if not _full(SHA256, key) or not re.search(r'(?<![0-9a-f])' + key + r'(?![0-9a-f])', text):
+            return 'the decision record does not name the key of this dispatch'
+        seen = hashlib.sha256(text.encode('utf-8')).hexdigest()
+        if self.seen not in (None, seen):
+            return 'the decision record changed between two reads'
+        self.seen = seen
+        return None
+
+    def __call__(self, dispatch):
+        key = _object(dispatch).get('key')
+        state, body = _get(self.reader, f'/repos/{self.repository}/issues/comments/{self.comment_id}')
+        if state != 'OK':
+            reason, decided = 'the decision record was not read', None
+        else:
+            reason = self._refusal(body, key)
+            decided = _epoch(body['created_at']) if reason is None else None
+        self.reasons.append(reason)
+        return {'authorized': reason is None, 'key': key, 'reason': reason, 'decided_at': decided}
+
+
+def _epoch(text):
+    """Seconds since the epoch of a GitHub timestamp, or None."""
+    try:
+        return calendar.timegm(time.strptime(text, '%Y-%m-%dT%H:%M:%SZ'))
+    except (TypeError, ValueError):
+        return None
+
+
+def _ref_head(reader, repository, ref):
+    state, body = _get(reader, f'/repos/{repository}/branches/{ref}')
+    head = _object(body.get('commit')).get('sha') if state == 'OK' else None
+    return head if _full(SHA, head) else None
+
+
+def _origin_problem(reader, dispatch):
+    """None when the build origin of a dispatch is admissible; else ('UNKNOWN' or 'REFUSED', why)."""
+    origin = dispatch['origin_run']
+    if origin is None:
+        return None
+    repository, attempt = dispatch['repository'], origin['attempt']
+    if attempt is None:  # the step names only the run: its current attempt is the one read
+        state, body = _get(reader, f"/repos/{repository}/actions/runs/{origin['run_id']}")
+        attempt = body.get('run_attempt') if state == 'OK' else None
+        if not isinstance(attempt, int) or isinstance(attempt, bool):
+            return 'UNKNOWN', 'the origin run was not read'
+    problems = check_build_origin(
+        observe_run(reader, repository, origin['run_id'], attempt), dispatch['source_sha'])
+    if problems:
+        return ('UNKNOWN' if problems[0]['code'] == 'origin_not_read' else 'REFUSED'), problems[0]['detail']
+    return None
+
+
+def _expect(dispatch):
+    return {'path': dispatch['workflow_path'], 'head_branch': dispatch['ref'],
+            'head_sha': dispatch['workflow_sha'], 'event': 'workflow_dispatch',
+            'display_title': dispatch['correlation']['expected_display_title']}
+
+
+def _not_this_dispatch(run, dispatch, record):
+    """Why a run cannot be the run of the recorded attempt; nothing when every identifier agrees.
+
+    The title is one identifier among the ones the API gives: the workflow path, the branch, the
+    commit, the event, the time of creation, the actor and the ids that existed before.
+    """
+    reasons = []
+    expect = _expect(dispatch)
+    for name in sorted(expect):
+        got = ' '.join(run[name].split()) if name == 'display_title' else run[name]
+        if got != expect[name]:
+            reasons.append(f'{name} is not the expected one')
+    if run['id'] in record['known']:
+        reasons.append('the run existed before the dispatch')
+    created = _epoch(run['created_at'])
+    if created is None or created < record['not_before'] - CLOCK_SKEW \
+            or created > record['not_after'] + CLOCK_SKEW:
+        reasons.append('the run was not created in the window of the dispatch')
+    if record['actor'] is not None and run['triggering_actor'] != record['actor']:
+        reasons.append('the run was triggered by another actor')
+    return reasons
+
+
+def result_identity(dispatch, observation):
+    """The identity of an observed run in the names the cycle core reads in a result, or None."""
+    run = observation.get('run') if isinstance(observation, dict) else None
+    if run is None or observation['state'] not in ('COMPLETED', 'IN_FLIGHT'):
+        return None
+    return {'workflow': dispatch['workflow'], 'run_id': run['id'], 'attempt': run['run_attempt'],
+            'workflow_sha': run['head_sha'], 'source_sha': dispatch['source_sha']}
+
+
+def _settle(dispatch, reader, record, response, polls, wait):
+    """What is known after the dispatch call. It reads and never sends: it has no transport.
+
+    `response` is {"status", "run_id", "urls_agree"} as the answer gave them. Returns the
+    outcome, the reason, how the run was correlated, the observation and the candidate ids.
+    """
+    repository, status, run_id = dispatch['repository'], response['status'], response['run_id']
+    if status == 200 and run_id is not None:
+        how = 'workflow_run_id of the dispatch response, read back'
+        if run_id in record['known']:
+            return 'AMBIGUOUS', 'the response names a run that existed before the dispatch', how, None, []
+        if not response['urls_agree']:
+            return 'AMBIGUOUS', 'the response names a run id and the address of another run', how, None, []
+        observed = observe_run(reader, repository, run_id, 1, _expect(dispatch))
+        for _ in range(polls - 1):
+            if observed['state'] not in ('UNKNOWN', 'NOT_FOUND'):
+                break
+            wait()
+            observed = observe_run(reader, repository, run_id, 1, _expect(dispatch))
+        if observed['state'] == 'REFUSED':  # for one, a branch that moved before the dispatch arrived
+            why = observed['refusals'][0]['detail']
+            return 'AMBIGUOUS', f'the run of the response is not the one that was asked for: {why}', \
+                how, observed, []
+        if observed['state'] in ('UNKNOWN', 'NOT_FOUND'):
+            return 'DISPATCHED_UNREAD', 'the run id is known and its read-back did not complete', \
+                how, observed, []
+        wrong = _not_this_dispatch(observed['run'], dispatch, record)
+        if wrong:
+            return 'AMBIGUOUS', f'the run of the response is not of this dispatch: {wrong[0]}', \
+                how, observed, []
+        return 'DISPATCHED', None, how, observed, []
+    if isinstance(status, int) and 400 <= status < 500:
+        return 'REJECTED', f'the API answered {status}; the adapter does not repeat the request', \
+            None, None, []
+
+    # 204, a 200 that names no run, a 5xx, a timeout or no answer: a run may exist and its id
+    # is not known. Reconcile by listing, never by sending again.
+    said = 'the dispatch was accepted without run details' if status in (200, 204) \
+        else 'the dispatch had no usable answer'
+    how = 'by listing: every identifier agrees, which does not show that the run is of this dispatch'
+    candidates, state = [], None
+    for round_ in range(polls):
+        if round_:
+            wait()
+        state, after = runs_like(reader, dispatch)
+        if state == 'OK':
+            candidates = [run for run in after if not _not_this_dispatch(run, dispatch, record)]
+            if candidates:
+                break
+    ids = [run['id'] for run in candidates]
+    if state != 'OK':
+        return 'AMBIGUOUS', f'{said}, and the runs were not read afterwards', None, None, []
+    if len(candidates) == 1:
+        observed = observe_run(reader, repository, ids[0], 1, _expect(dispatch))
+        return 'RECONCILED_BY_LISTING', f'{said}; one new run agrees with it', how, observed, ids
+    if candidates:
+        return 'AMBIGUOUS', f'{said}, and more than one new run agrees with it', None, None, ids
+    return 'AMBIGUOUS', f'{said}; no new run was listed, which does not show that none started', \
+        None, None, []
+
+
+def _response(answer, repository):
+    """The status and the run id of a transport answer, and whether its addresses name that run."""
+    answer = _object(answer)
+    status, body = answer.get('status'), _object(answer.get('body'))
+    status = status if isinstance(status, int) and not isinstance(status, bool) else None
+    run_id = body.get('workflow_run_id')
+    run_id = run_id if isinstance(run_id, int) and not isinstance(run_id, bool) and run_id > 0 else None
+    addresses = {'run_url': f'https://api.{API_HOST}/repos/{repository}/actions/runs/{run_id}',
+                 'html_url': f'https://{API_HOST}/{repository}/actions/runs/{run_id}'}
+    agree = all(body[name] == address for name, address in addresses.items() if name in body)
+    return {'status': status, 'run_id': run_id, 'urls_agree': agree, 'error': answer.get('error'),
+            'api_version': answer.get('api_version')}
+
+
+def _polls(context):
+    polls = context.get('polls', 1)
+    return polls if isinstance(polls, int) and not isinstance(polls, bool) and 1 <= polls <= 60 else 1
+
+
+def _result(dispatch):
+    return {'key': _object(dispatch).get('key'), 'outcome': None, 'reason': None,
+            'repetition': 'ALLOWED', 'dispatch_calls': 0, 'run': None, 'correlation': None,
+            'candidates': [], 'identity': None, 'response': None, 'window': None, 'actor': None,
+            'journal': None}
 
 
 def _as_prepared(dispatch, directory):
@@ -1045,13 +1451,13 @@ def _as_prepared(dispatch, directory):
         again[name] == dispatch[name] for name in again if name != 'would_send')
 
 
-def execute(dispatch, transport, reader, context, authorize):
+def execute(dispatch, transport, reader, context, authorize, journal=None, clock=None, wait=None):
     """Dispatch one prepared step at most once, and say exactly what is known afterwards.
 
     `context` is explicit: {"execute": True, "workflows": <directory>, "holding_groups": [...],
-    "acknowledged_prior_runs": [...]}. `authorize` is the caller's check of the operational
-    authorization; it is asked before anything is read and again immediately before the dispatch.
-    A file that says "authorized" is not that check, and this module builds none.
+    "acknowledged_prior_runs": [...], "polls": n}. `authorize` is the caller's check of the
+    operational authorization; it is asked before anything is read and again immediately before
+    the dispatch. A file that says "authorized" is not that check, and this function builds none.
 
     The key of the dispatch is what the authorizer answers for, so the request must be the one
     the key names: a request that was changed after it was prepared is refused. The fields
@@ -1059,11 +1465,17 @@ def execute(dispatch, transport, reader, context, authorize):
     the key, so they are prepared again from the request and the workflow files of
     `context["workflows"]` and must be equal; a workflow file that changed since is a refusal.
 
+    The attempt is recorded in `journal` before the request leaves, and a key that already has a
+    recorded attempt is not sent: an ambiguous result therefore blocks repetition for whoever
+    shares the journal. `clock` dates the window of the call; `wait` is called between reads.
+
     The result has `outcome` and `repetition`. `repetition` is ALLOWED only when the adapter can
-    show that nothing was sent; after the dispatch call it is always BLOCKED.
+    show that this call sent nothing and no earlier attempt is recorded; after the dispatch call
+    it is always BLOCKED. Exactly-once is not promised: the API is called once, and that is all.
     """
-    result = {'key': _object(dispatch).get('key'), 'outcome': None, 'reason': None, 'repetition': 'ALLOWED',
-              'dispatch_calls': 0, 'run': None, 'correlation': None, 'candidates': []}
+    result = _result(dispatch)
+    clock = time.time if clock is None else clock
+    wait = (lambda: None) if wait is None else wait
 
     def stop(outcome, reason):
         result['outcome'], result['reason'] = outcome, reason
@@ -1075,6 +1487,8 @@ def execute(dispatch, transport, reader, context, authorize):
         return stop('REFUSED', 'the request is not the one that was prepared under this key')
     if not _as_prepared(dispatch, context.get('workflows')):
         return stop('REFUSED', 'the dispatch is not what the workflow files prepare for this request')
+    if journal is None:
+        return stop('REFUSED', 'there is no journal to record the attempt before it is sent')
     if not _authorized(authorize, dispatch):
         return stop('NOT_AUTHORIZED', 'the authorizer did not authorize this dispatch')
     exclusion = dispatch['exclusion']
@@ -1082,28 +1496,33 @@ def execute(dispatch, transport, reader, context, authorize):
         block['group'] for block in concurrency_groups(dispatch['workflow_declares'])}
     if groups & set(context.get('holding_groups') or ()):
         return stop('REFUSED', 'the caller holds a concurrency group the dispatched run waits on')
-    repository = dispatch['repository']
+    key, repository = dispatch['key'], dispatch['repository']
 
-    state, body = _get(reader, f"/repos/{repository}/branches/{dispatch['ref']}")
-    head = _object(body.get('commit')).get('sha') if state == 'OK' else None
+    def earlier_attempt():
+        try:
+            return journal.read(key) != (None, None)
+        except Exception:
+            return True  # a journal that cannot be read is never read as an empty one
+
+    if earlier_attempt():
+        result['repetition'] = 'BLOCKED'
+        return stop('PRIOR_ATTEMPT_EXISTS',
+                    'an attempt of this key is recorded: reconcile it, do not resend')
+
+    head = _ref_head(reader, repository, dispatch['ref'])
     if head is None:
         return stop('UNKNOWN', 'the head of the ref was not read')
     if head != dispatch['workflow_sha']:
         return stop('REFUSED', 'the ref does not point at the sha input')
+    problem = _origin_problem(reader, dispatch)
+    if problem:
+        return stop(*problem)
 
-    origin = dispatch['origin_run']
-    if origin is not None:
-        attempt = origin['attempt']
-        if attempt is None:  # the step names only the run: its current attempt is the one read
-            state, body = _get(reader, f"/repos/{repository}/actions/runs/{origin['run_id']}")
-            attempt = body.get('run_attempt') if state == 'OK' else None
-            if not isinstance(attempt, int):
-                return stop('UNKNOWN', 'the origin run was not read')
-        problems = check_build_origin(
-            observe_run(reader, repository, origin['run_id'], attempt), dispatch['source_sha'])
-        if problems:
-            unread = problems[0]['code'] == 'origin_not_read'
-            return stop('UNKNOWN' if unread else 'REFUSED', problems[0]['detail'])
+    # Who the credential is, when it can say so: the token of a workflow cannot, and then the
+    # actor of a run is not compared.
+    state, body = _get(reader, '/user')
+    actor = body.get('login') if state == 'OK' and isinstance(body.get('login'), str) else None
+    result['actor'] = actor if actor is not None else 'NOT_COMPARED'
 
     state, before = runs_like(reader, dispatch)
     if state != 'OK':
@@ -1118,8 +1537,25 @@ def execute(dispatch, transport, reader, context, authorize):
         result['candidates'] = [row['id'] for row in busy['active']]
         return stop('DESTINATION_' + busy['state'], 'the group of the destination is not free')
 
-    if not _authorized(authorize, dispatch):
+    answer = _authorized(authorize, dispatch)
+    if not answer:
         return stop('NOT_AUTHORIZED', 'the authorization did not hold immediately before the dispatch')
+    # A decision that says when it was made must be newer than every run it would repeat; the
+    # two times are of the same clock, the one of the service.
+    decided = answer.get('decided_at')
+    if decided is not None and not (isinstance(decided, int) and not isinstance(decided, bool) and all(
+            _epoch(run['created_at']) is not None and _epoch(run['created_at']) < decided for run in before)):
+        return stop('NOT_AUTHORIZED',
+                    'the decision is not newer than a run with this title that it would repeat')
+
+    record = {'key': key, 'known': known, 'actor': actor, 'not_before': int(clock()), 'not_after': None}
+    try:
+        begun = journal.begin(key, record)
+    except Exception:
+        return stop('REFUSED', 'the attempt could not be recorded, so it was not sent')
+    if begun is not True:
+        result['repetition'] = 'BLOCKED'
+        return stop('PRIOR_ATTEMPT_EXISTS', 'an attempt of this key was recorded meanwhile')
 
     result['dispatch_calls'] = 1
     result['repetition'] = 'BLOCKED'
@@ -1127,39 +1563,72 @@ def execute(dispatch, transport, reader, context, authorize):
         answer = transport.dispatch(dispatch['request'])
     except Exception as error:
         answer = {'status': None, 'body': None, 'error': type(error).__name__}
-    status = answer.get('status') if isinstance(answer, dict) else None
-    body = answer.get('body') if isinstance(answer, dict) else None
-    run_id = body.get('workflow_run_id') if isinstance(body, dict) else None
+    record['not_after'] = int(clock())
+    response = _response(answer, repository)
+    result['response'] = {name: response[name] for name in ('status', 'run_id', 'error', 'api_version')}
+    result['window'] = {'not_before': record['not_before'], 'not_after': record['not_after']}
+    outcome, reason, result['correlation'], result['run'], result['candidates'] = _settle(
+        dispatch, reader, record, response, _polls(context), wait)
+    result['identity'] = result_identity(dispatch, result['run']) if outcome in (
+        'DISPATCHED', 'RECONCILED_BY_LISTING') else None
+    try:
+        journal.finish(key, {'key': key, 'outcome': outcome, 'reason': reason,
+                             'response': result['response'], 'window': result['window'],
+                             'candidates': result['candidates']})
+        result['journal'] = 'RECORDED'
+    except Exception:
+        result['journal'] = 'RESULT_NOT_RECORDED'
+    return stop(outcome, reason)
 
-    expect = {'path': dispatch['workflow_path'], 'head_branch': dispatch['ref'],
-              'head_sha': dispatch['workflow_sha'], 'event': 'workflow_dispatch',
-              'display_title': dispatch['correlation']['expected_display_title']}
-    if status == 200 and isinstance(run_id, int) and not isinstance(run_id, bool):
-        result['correlation'] = 'workflow_run_id of the dispatch response'
-        if run_id in known:
-            return stop('AMBIGUOUS', 'the response names a run that existed before the dispatch')
-        observed = observe_run(reader, repository, run_id, 1, expect)
-        result['run'] = observed
-        if observed['state'] == 'REFUSED':
-            return stop('AMBIGUOUS', 'the run of the response is not the one that was asked for')
-        if observed['state'] in ('UNKNOWN', 'NOT_FOUND'):
-            return stop('DISPATCHED_UNREAD', 'the run id is known and its read-back did not complete')
-        return stop('DISPATCHED', None)
-    if isinstance(status, int) and 400 <= status < 500:
-        return stop('REJECTED', f'the API answered {status}; the request is not repeated by the adapter')
 
-    # No usable answer: a timeout does not prove that nothing started. Reconcile, never resend.
-    state, after = runs_like(reader, dispatch)
-    if state != 'OK':
-        return stop('AMBIGUOUS', 'no answer to the dispatch, and the runs were not read afterwards')
-    new = [run for run in after if run['id'] not in known and run['head_sha'] == dispatch['workflow_sha']]
-    result['candidates'] = [run['id'] for run in new]
-    if len(new) == 1:
-        result['correlation'] = 'the run title, by listing: not shown to be this dispatch'
-        result['run'] = observe_run(reader, repository, new[0]['id'], new[0]['run_attempt'], expect)
-        return stop('RECONCILED_BY_LISTING', 'one new run with the title appeared after the dispatch')
-    return stop('AMBIGUOUS', 'no new run was listed, which does not show that none started'
-                if not new else 'more than one new run has the title')
+def reconcile(dispatch, reader, journal, context=None, clock=None, wait=None):
+    """Read again what a recorded attempt of a dispatch left. It sends nothing: it takes no transport.
+
+    The run id of the earlier answer, when there was one, is read back; otherwise the runs are
+    listed and compared with every identifier of the attempt. `repetition` stays BLOCKED: when
+    and whether the step is sent again is a decision outside the adapter. `context` names the
+    workflow files the dispatch is checked against, as in `execute`, and may bound the reads.
+    """
+    result = _result(dispatch)
+    result['repetition'] = 'BLOCKED'
+    clock = time.time if clock is None else clock
+    wait = (lambda: None) if wait is None else wait
+
+    def stop(outcome, reason):
+        result['outcome'], result['reason'] = outcome, reason
+        return result
+
+    if not _intact(dispatch):
+        return stop('REFUSED', 'the request is not the one that was prepared under this key')
+    if not _as_prepared(dispatch, _object(context).get('workflows')):
+        return stop('REFUSED', 'the dispatch is not what the workflow files prepare for this request')
+    try:
+        attempt, earlier = journal.read(dispatch['key'])
+    except Exception:
+        return stop('UNKNOWN', 'the journal was not read')
+    if attempt is None:
+        if earlier is None:
+            result['repetition'] = 'ALLOWED'
+            return stop('NO_ATTEMPT', 'no attempt of this key is recorded')
+        return stop('UNKNOWN', 'the journal has a result without its attempt')
+    earlier = _object(earlier)
+    window, response = _object(earlier.get('window')), _object(earlier.get('response'))
+    known, start, actor = attempt.get('known'), attempt.get('not_before'), attempt.get('actor')
+    end = window.get('not_after', int(clock()))  # an attempt that never closed is open until now
+    if attempt.get('key') != dispatch['key'] or not isinstance(known, list) \
+            or not all(isinstance(item, int) and not isinstance(item, bool)
+                       for item in known + [start, end]) \
+            or not (actor is None or isinstance(actor, str)):
+        return stop('UNKNOWN', 'the recorded attempt is not readable')
+    record = {'key': dispatch['key'], 'known': known, 'actor': actor, 'not_before': start, 'not_after': end}
+    answer = {'status': response.get('status'), 'body': {'workflow_run_id': response.get('run_id')}}
+    result['window'] = {'not_before': start, 'not_after': end}
+    result['actor'] = actor if actor is not None else 'NOT_COMPARED'
+    outcome, reason, result['correlation'], result['run'], result['candidates'] = _settle(
+        dispatch, reader, record, _response(answer, dispatch['repository']), _polls(_object(context)), wait)
+    result['identity'] = result_identity(dispatch, result['run']) if outcome in (
+        'DISPATCHED', 'RECONCILED_BY_LISTING') else None
+    return stop(outcome, reason)
 
 
 def follow(reader, repository, run_id, attempt, expect, polls, wait):
@@ -1176,8 +1645,48 @@ def follow(reader, repository, run_id, attempt, expect, polls, wait):
     return observed
 
 
+def read_state(dispatch, reader):
+    """What a prepared dispatch would meet now, read with GET only. It decides nothing."""
+    head = _ref_head(reader, dispatch['repository'], dispatch['ref'])
+    problem = _origin_problem(reader, dispatch)
+    state, runs = runs_like(reader, dispatch)
+    return {
+        'key': dispatch['key'],
+        'ref_head': {'sha': head,
+                     'is_the_sha_input': None if head is None else head == dispatch['workflow_sha']},
+        'origin': {'named': dispatch['origin_run'] is not None,
+                   'state': 'ADMISSIBLE' if problem is None else problem[0],
+                   'reason': None if problem is None else problem[1]},
+        'runs_with_the_title': {'read': state, 'runs': [
+            {'id': run['id'], 'status': run['status'], 'conclusion': run['conclusion'],
+             'head_sha': run['head_sha'], 'created_at': run['created_at']} for run in runs]
+            if state == 'OK' else [], 'reason': None if state == 'OK' else runs},
+        'destination': destination_state(reader, dispatch['repository'], dispatch['exclusion']),
+    }
+
+
+def recurrence_facts(reader, repository, workflows):
+    """What a schedule would depend on, read and not changed: nothing here enables one.
+
+    A scheduled workflow runs on the latest commit of the default branch, and a dispatch needs
+    the workflow file on that branch. No frequency, time zone or activation is proposed.
+    """
+    state, body = _get(reader, f'/repos/{repository}')
+    branch = body.get('default_branch') if state == 'OK' else None
+    try:
+        names = sorted(path.name for path in workflows.directory.iterdir()
+                       if path.suffix in ('.yml', '.yaml') and path.is_file())
+        scheduled = [name for name in names if 'schedule' in workflows.facts(name)['triggers']]
+    except (ShapeError, UnicodeDecodeError, OSError):
+        scheduled = None
+    branch = branch if isinstance(branch, str) else None
+    return {'default_branch': branch,
+            'admitted_ref_is_the_default_branch': None if branch is None else branch == ADMITTED_REF,
+            'workflows_with_a_schedule_trigger': scheduled, 'schedule_enabled_by_the_adapter': False}
+
+
 # ---------------------------------------------------------------------------------------------
-# Command line: dry-run only.
+# Command line. Dry-run and offline unless an option asks for a read or for the dispatch.
 # ---------------------------------------------------------------------------------------------
 
 def _refused_report(code, detail):
@@ -1186,32 +1695,129 @@ def _refused_report(code, detail):
     return report
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(
-        description='Prepare, in dry-run, the workflow dispatches of resolved steps of the cycle.')
-    parser.add_argument('--steps', required=True, help='JSON document of resolved steps')
-    parser.add_argument('--out', help='file to write the report to; standard output when absent')
-    parser.add_argument('--workflows', help='directory of the workflow files; this checkout by default')
-    parser.add_argument('--execute', action='store_true',
-                        help='refused: this slice has no real transport and no authorization')
-    arguments = parser.parse_args(argv)
+def _observe_command(arguments, reader, directory):
+    """`--run`: one attempt of one run, read by exact identity. Returns the output and the exit."""
+    out = {'adapter': 'cycle_actions_adapter', 'schema': SCHEMA, 'mode': 'observe',
+           'repository': REPOSITORY, 'api_version': API_VERSION, 'dispatches_sent': 0}
+    attempt = arguments.attempt
+    if attempt is None:  # the current attempt of the run, said by the run itself
+        state, body = _get(reader, f'/repos/{REPOSITORY}/actions/runs/{arguments.run}')
+        attempt = body.get('run_attempt') if state == 'OK' else None
+        if not isinstance(attempt, int) or isinstance(attempt, bool):
+            out.update(observation=None, reason='the run was not read', reads=len(reader.calls))
+            return out, 3 if state == 'NOT_FOUND' else 4
+    observed = observe_run(reader, REPOSITORY, arguments.run, attempt)
+    out['observation'] = observed
+    name = (observed['run'] or {}).get('path', '').rpartition('/')[2]
+    try:
+        facts = Workflows(directory).facts(name) if _full(r'[a-z0-9][a-z0-9-]*\.yml', name) else None
+    except (OSError, ShapeError, UnicodeDecodeError):
+        facts = None
+    # The writer jobs are the ones of the workflow file of this checkout, not of the run's commit.
+    out['classification'] = classify(observed, writer_jobs(facts)) if facts else None
+    if arguments.source_sha:
+        out['build_origin_refusals'] = check_build_origin(observed, arguments.source_sha)
+    out['reads'] = len(reader.calls)
+    return out, {'COMPLETED': 0, 'IN_FLIGHT': 0, 'UNKNOWN': 4}.get(observed['state'], 3)
 
-    if arguments.execute:
-        report = _refused_report('execution_refused', 'real execution is not available in this slice')
+
+def main(argv=None, opener=None, clock=None, wait=None):
+    """The command line. `opener`, `clock` and `wait` exist so a test can replace the connection,
+    the clock and the pause; a real invocation passes none of them."""
+    parser = argparse.ArgumentParser(
+        description='Prepare, in dry-run, the workflow dispatches of resolved steps of the cycle; '
+                    'read runs; and, only when asked and authorized, send one dispatch.')
+    parser.add_argument('--steps', help='JSON document of resolved steps')
+    parser.add_argument('--out', help='file to write the output to; standard output when absent')
+    parser.add_argument('--workflows', help='directory of the workflow files; this checkout by default')
+    parser.add_argument('--read', action='store_true',
+                        help='also read, with GET only, the state each prepared dispatch would meet')
+    parser.add_argument('--run', type=int, help='read one run by its id, with GET only')
+    parser.add_argument('--attempt', type=int, help='the attempt of --run; its current one when absent')
+    parser.add_argument('--source-sha', help='with --run: check the run as the build origin of this commit')
+    parser.add_argument('--execute', action='store_true',
+                        help='send one dispatch: needs --key, --decision and --journal')
+    parser.add_argument('--reconcile', action='store_true',
+                        help='read again a recorded attempt: needs --key and --journal; sends nothing')
+    parser.add_argument('--key', help='the step_sha256 of the one prepared step to act on')
+    parser.add_argument('--decision', type=int,
+                        help='id of the OWNER_DECISION comment that names the key')
+    parser.add_argument('--journal', help='existing directory where attempts are recorded')
+    parser.add_argument('--holding-group', action='append', default=[],
+                        help='a concurrency group the caller holds while it runs this command')
+    parser.add_argument('--acknowledge-run', action='append', default=[], type=int,
+                        help='an earlier run with the same title that the action knows about')
+    parser.add_argument('--polls', type=int, default=5, help='reads to wait for a new run to be listed')
+    parser.add_argument('--timeout', type=int, default=CLIENT_TIMEOUT, help='seconds per call of the client')
+    arguments = parser.parse_args(argv)
+    if (arguments.steps is None) == (arguments.run is None):
+        parser.error('exactly one of --steps and --run is needed')
+    if arguments.run is not None and (arguments.read or arguments.execute or arguments.reconcile):
+        parser.error('--run reads one run and takes no other mode')
+    if arguments.read + arguments.execute + arguments.reconcile > 1:
+        parser.error('--read, --execute and --reconcile exclude each other')
+    if arguments.reconcile and not (arguments.key and arguments.journal):
+        parser.error('--reconcile needs --key and --journal')
+    if not 1 <= arguments.timeout <= 600 or not 1 <= arguments.polls <= 60:
+        parser.error('--timeout is 1 to 600 seconds and --polls is 1 to 60')
+
+    directory = arguments.workflows or Path(__file__).resolve().parents[2] / WORKFLOWS_DIRECTORY
+    pause = (lambda: time.sleep(3)) if wait is None else wait
+    status = None
+    if arguments.run is not None:
+        output, status = _observe_command(arguments, HttpReader(opener, None, arguments.timeout), directory)
+    elif arguments.execute and not (arguments.key and arguments.decision and arguments.journal):
+        output = _refused_report('execution_refused', 'a dispatch needs the explicit context: '
+                                 '--key, --decision and --journal')
     else:
         try:
             document = json.loads(Path(arguments.steps).read_text(encoding='utf-8'))
         except (OSError, ValueError) as error:
-            report = _refused_report('steps_not_readable', type(error).__name__)
+            output = _refused_report('steps_not_readable', type(error).__name__)
         else:
-            directory = arguments.workflows or Path(__file__).resolve().parents[2] / WORKFLOWS_DIRECTORY
-            report = prepare_document(document, directory)
-    text = canonical(report)
+            output = prepare_document(document, directory)
+    live = arguments.read or arguments.execute or arguments.reconcile
+    if status is None and output['accepted'] and live:
+        reader = HttpReader(opener, None, arguments.timeout)
+        prepared = {step['step_sha256']: step['dispatch'] for step in output['steps']}
+        if arguments.read:
+            output['mode'] = 'dry-run with reads'
+            output['live'] = [read_state(prepared[key], reader) for key in output['sequence']]
+            output['recurrence'] = recurrence_facts(reader, REPOSITORY, Workflows(directory))
+            output['reads'] = len(reader.calls)
+        elif arguments.key not in prepared:
+            output = _refused_report('key_not_prepared', 'the key is not a prepared step of the document')
+        else:
+            dispatch = prepared[arguments.key]
+            context = {'execute': True, 'workflows': directory, 'holding_groups': arguments.holding_group,
+                       'acknowledged_prior_runs': arguments.acknowledge_run, 'polls': arguments.polls}
+            journal = FileJournal(arguments.journal)
+            if arguments.execute:
+                transport = HttpTransport(opener, None, arguments.timeout)
+                result = execute(dispatch, transport, reader, context,
+                                 OwnerDecision(reader, REPOSITORY, arguments.decision),
+                                 journal, clock, pause)
+                sent = transport.calls
+            else:
+                result, sent = reconcile(dispatch, reader, journal, context, clock, pause), 0
+            output = {'adapter': 'cycle_actions_adapter', 'schema': SCHEMA,
+                      'mode': 'execute' if arguments.execute else 'reconcile',
+                      'repository': REPOSITORY, 'api_version': API_VERSION, 'key': arguments.key,
+                      'decision': arguments.decision if arguments.execute else None,
+                      'would_send': dispatch['would_send'], 'result': result,
+                      'reads': len(reader.calls), 'dispatches_sent': sent}
+            # 0: one run is identified; `correlation` says how. 3: this call sent nothing and no
+            # attempt is recorded. 4: an attempt exists and no single run is identified.
+            confirmed = result['outcome'] in ('DISPATCHED', 'RECONCILED_BY_LISTING')
+            status = 0 if confirmed else 4 if result['repetition'] == 'BLOCKED' else 3
+    if status is None:
+        status = 0 if output['accepted'] else 3
+    text = canonical(output)
     if arguments.out:
         Path(arguments.out).write_text(text, encoding='utf-8')
     else:
         sys.stdout.write(text)
-    return 0 if report['accepted'] else 3
+    return status
 
 
 if __name__ == '__main__':
