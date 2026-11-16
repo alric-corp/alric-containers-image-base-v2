@@ -377,6 +377,68 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn("unsigned", text)
         self.assertNotIn("null", text)
 
+    def preflight(self):
+        out = self.root / "preflight.json"
+        args = [str(self.root / (name + ".json")) for name in ("selected", "context", "artifacts")]
+        args += [str(self.root / name) for name in ("build-layouts", "build-sbom", "build-publish")]
+        return ss.main(["preflight", *args, str(out)]), out
+
+    def test_preflight_cli_creates_only_report_without_signing_ids_or_receipts(self):
+        before = set(self.root.rglob("*"))
+        code, out = self.preflight()
+        self.assertEqual(code, 0)
+        self.assertEqual(set(self.root.rglob("*")) - before, {out})
+        report = ss.read(out)
+        self.assertEqual(report["validation"], "BUILD_EVIDENCE_VALIDATED")
+        self.assertEqual(report["source"], self.context)
+        self.assertEqual(report["artifact_context"], self.artifacts)
+        for key in ("sign_run", "sign_attempt", "state", "signing_run_reference"):
+            self.assertNotIn(key, json.dumps(report))
+        self.assertFalse(self.evidence.exists())
+        self.assertFalse(self.plan.exists())
+
+    def test_preflight_and_prepare_share_identical_build_bindings(self):
+        code, out = self.preflight(); self.assertEqual(code, 0)
+        report = ss.read(out); report.pop("validation")
+        self.prepare()
+        plan = ss.read(self.plan); plan.pop("sign_run"); plan.pop("sign_attempt")
+        self.assertEqual(report, plan)
+
+    def test_preflight_preserves_existing_report_and_refuses_reuse(self):
+        code, out = self.preflight(); self.assertEqual(code, 0)
+        before = out.read_bytes()
+        code, same_out = self.preflight()
+        self.assertEqual(code, 1); self.assertEqual(same_out, out)
+        self.assertEqual(out.read_bytes(), before)
+        self.assertFalse(self.evidence.exists())
+
+    def test_preflight_refuses_missing_layout_and_mismatched_digest_without_output(self):
+        layout = self.root / "build-layouts/alpha.oci"
+        (layout / "index.json").unlink()
+        code, out = self.preflight()
+        self.assertEqual(code, 1); self.assertFalse(out.exists())
+        shutil.rmtree(layout)
+        layout_fixture(self.root / "build-layouts", "alpha")
+        self.selected["units"][0]["members"]["alpha"] = "sha256:" + "f" * 64
+        ss.write(self.root / "selected.json", self.selected)
+        code, out = self.preflight()
+        self.assertEqual(code, 1); self.assertFalse(out.exists())
+        self.assertFalse(self.evidence.exists())
+
+    def test_preflight_refuses_foreign_attempt_or_sbom_without_signing_side_effects(self):
+        self.artifacts["build_attempt"] = "4"
+        ss.write(self.root / "artifacts.json", self.artifacts)
+        code, out = self.preflight()
+        self.assertEqual(code, 1); self.assertFalse(out.exists())
+        self.artifacts["build_attempt"] = self.context["build_attempt"]
+        ss.write(self.root / "artifacts.json", self.artifacts)
+        path = self.root / "build-sbom/alpha.oci/validated-index.json"
+        value = ss.read(path); value["digest"] = "sha256:" + "f" * 64; ss.write(path, value)
+        code, out = self.preflight()
+        self.assertEqual(code, 1); self.assertFalse(out.exists())
+        self.assertFalse(self.evidence.exists())
+        self.assertFalse(self.plan.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
