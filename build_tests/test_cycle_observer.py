@@ -5,14 +5,21 @@ in-memory models before the observer reads them. No AWS, GitHub, hosted run, sig
 permission is proven here; the real readings are evidence of their own, outside this suite.
 """
 import ast
+import contextlib
+import copy
 from datetime import datetime, timezone
+import hashlib
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from distroless_factory.adapters.health_actions import Response
 from distroless_factory.adapters.release_codec import encode_approval, encode_release
@@ -20,7 +27,7 @@ from distroless_factory.adapters.receipt_codec import encode_evidence, encode_re
 from distroless_factory.adapters.s3_receipts import ResponseLost, StorageError
 from distroless_factory.adapters.state_codec import encode_state
 from distroless_factory.composition import (
-    EnvironmentConfiguration, RecordsConfiguration, RegistryConfiguration,
+    ACCOUNTS, EnvironmentConfiguration, RecordsConfiguration, RegistryConfiguration,
 )
 from distroless_factory.lifecycle.identity import BuildTag, OperationId, ProducerIdentity, ReleaseId, ReleaseRef, UnitId
 from distroless_factory.lifecycle.model import (
@@ -161,6 +168,48 @@ def fixture(names=('go1-26', 'python3-14'), *, registered=True, approved=True, p
                            s3=s3, ecr=ecr, identity=Mock(return_value=dict(ROLE_CALLER)))
 
 
+def configuration_file(folder):
+    """A DEV configuration file and its accepted producer, written where the test says. The loader only
+    takes the reviewed account of DEV, which is read from the composition; everything else is synthetic."""
+    folder, reviewed = Path(folder), ACCOUNTS[Environment.DEV][0]
+    (folder / 'policies/promotion').mkdir(parents=True)
+    (folder / 'policies/producers.json').write_text(json.dumps(dict(
+        policy='producers', schema_version=1,
+        producers=[dict(repository=observer.REPOSITORY, repository_id=42, owner_id=7)])))
+    (folder / 'policies/quarantine.json').write_text(json.dumps(dict(
+        policy='quarantine', schema_version=1, entries=[])))
+    for environment in ('DEV', 'HOM'):   # the policy directory is only read whole; nothing is promoted here
+        (folder / f'policies/promotion/{environment}.json').write_text(json.dumps(dict(
+            policy='promotion', schema_version=1, environment=environment, enabled=False, units=[],
+            soak_hours=6 if environment == 'HOM' else 0)))
+    (folder / 'dev.toml').write_text(f'''schema_version = 1
+
+[environments.DEV]
+account = "{reviewed}"
+region = "{REGION}"
+profile = "synthetic"
+role_arn = "arn:aws:iam::{reviewed}:role/{ROLE}"
+policies_dir = "policies"
+clock = "system"
+authorized_window = "synthetic-cycle-window"
+
+[environments.DEV.records]
+bucket = "{BUCKET}"
+base_prefix = ""
+policy_deny_sids = ["DenyInsecureTransport", "DenyUnconditionalRecordWrite",
+                    "DenyRecordWriteWithOtherCondition", "DenyRecordDeletion",
+                    "DenyVersioningChange", "DenyLifecycleConfiguration"]
+
+[environments.DEV.registry]
+repository_prefix = "image-base-"
+''')
+    return folder / 'dev.toml'
+
+
+def report_of(document):
+    return observer.permissions(document, CONFIG, ('go1-26', 'go1-26-dev'))
+
+
 def run(f, binding=None, **kwargs):
     return observer.observe(f.request, CONFIG, PRODUCER, binding=binding or observer.ROLE, identity=f.identity,
                             s3=f.s3, ecr=f.ecr, github=f.actions, **kwargs)
@@ -231,7 +280,8 @@ class CompleteCycleTests(unittest.TestCase):
         names = {node.attr for node in ast.walk(ast.parse(SCRIPT.read_text(encoding='utf-8')))
                  if isinstance(node, ast.Attribute)}
         self.assertFalse(names & {'put', 'put_if_absent', 'put_image', 'write_stable', 'promote', 'approve',
-                                  'register', 'delete_object', 'put_role_policy'})
+                                  'register', 'delete_object', 'put_role_policy', 'client', 'create_client',
+                                  'attach_role_policy', 'create_policy', 'create_role', 'update_assume_role_policy'})
 
     def test_every_catalog_unit_is_observed_by_its_own_members(self):
         from distroless_factory.catalog.units import canonical_units
@@ -615,6 +665,167 @@ class PermissionTests(unittest.TestCase):
             observer.permissions(dict(Statement='x'), CONFIG, self.ARTIFACTS)
 
 
+class ProposalTests(unittest.TestCase):
+    """The textual proposal: only for a pair the text misses, and the existing policy stays as it is."""
+    ARTIFACTS = ('go1-26', 'go1-26-dev')
+    EXTRA = dict(DenyRecordDeletion=dict(Effect='Deny', Action='s3:DeleteObject', Resource='*'),
+                 ConditionedWrite=dict(Effect='Allow', Action='s3:PutObject', Resource='*',
+                                       Condition={'Bool': {'aws:SecureTransport': 'true'}}))
+
+    def test_an_addition_keeps_every_statement_condition_and_deny_and_adds_only_the_missing_pair(self):
+        document = policy(ImageBaseRepositories=dict(Action=['ecr:DescribeImages', 'ecr:PutImage']), **self.EXTRA)
+        before = copy.deepcopy(document)
+        updated, added = observer.propose(document, CONFIG, self.ARTIFACTS)
+        report = observer.permissions(document, CONFIG, self.ARTIFACTS)
+        self.assertEqual(document, before)   # the given policy is not edited
+        self.assertEqual(updated['Statement'][:len(before['Statement'])], before['Statement'])
+        self.assertEqual(updated['Version'], before['Version'])
+        repositories = sorted(f'arn:aws:ecr:{REGION}:{ACCOUNT}:repository/image-base-{name}' for name in self.ARTIFACTS)
+        self.assertEqual(added, [dict(Sid='CycleObserverImageRepository1', Effect='Allow',
+                                      Action=['ecr:BatchGetImage'], Resource=repositories)])
+        self.assertEqual(updated['Statement'][len(before['Statement']):], added)
+        self.assertFalse(observer.permissions(updated, CONFIG, self.ARTIFACTS)['gap'])   # the addition closes it
+        proposal = report['proposal']
+        self.assertEqual((report['gap'], report['exit_code'], report['missing_actions']),
+                         (True, 1, ['ecr:BatchGetImage']))
+        self.assertEqual((proposal['applied'], proposal['apply_as']), (False, 'WHOLE_UPDATED_DOCUMENT_BY_THE_OWNER'))
+        self.assertEqual(proposal['preserved']['statements'], len(before['Statement']))
+        self.assertEqual((proposal['preserved']['deny'], proposal['preserved']['with_condition']), (1, 1))
+        self.assertEqual(proposal['preserved']['statement_sha256'], [
+            hashlib.sha256(json.dumps(statement, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            for statement in before['Statement']])
+        self.assertEqual(proposal['current_policy_sha256'],
+                         hashlib.sha256(observer.canonical_policy(before)).hexdigest())
+        self.assertEqual(proposal['proposed_policy_sha256'],
+                         hashlib.sha256(observer.canonical_policy(updated)).hexdigest())
+        self.assertEqual(proposal['added'], [dict(sid='CycleObserverImageRepository1', effect='Allow',
+                                                  actions=['ecr:BatchGetImage'],
+                                                  resources=['<image-repository>/image-base-go1-26',
+                                                             '<image-repository>/image-base-go1-26-dev'])])
+        said = json.dumps(report)
+        self.assertFalse([secret for secret in ('arn:aws', ACCOUNT, BUCKET, ROLE) if secret in said])
+
+    def test_only_the_resources_and_actions_that_miss_are_named_grouped_by_what_they_miss(self):
+        covered = f'arn:aws:ecr:{REGION}:{ACCOUNT}:repository/image-base-go1-26'
+        document = policy(ImageBaseRepositories=dict(Resource=covered), RecordsBucket=None,
+                          RecordsRead=dict(Resource=[f'arn:aws:s3:::{BUCKET}/v2/DEV/{space}/*'
+                                                     for space in ('releases', 'approvals', 'receipts', 'state')]))
+        _, added = observer.propose(document, CONFIG, self.ARTIFACTS)
+        self.assertEqual(added, [
+            dict(Sid='CycleObserverImageRepository1', Effect='Allow',
+                 Action=['ecr:BatchGetImage', 'ecr:DescribeImages'], Resource=[covered + '-dev']),
+            dict(Sid='CycleObserverRecordsBucket2', Effect='Allow',
+                 Action=['s3:ListBucket', 's3:ListBucketVersions'], Resource=[f'arn:aws:s3:::{BUCKET}']),
+            dict(Sid='CycleObserverRecordsObject3', Effect='Allow',
+                 Action=['s3:GetObject', 's3:GetObjectVersion'], Resource=[f'arn:aws:s3:::{BUCKET}/v2/DEV/evidence/*']),
+        ])
+        report = observer.permissions(document, CONFIG, self.ARTIFACTS)
+        self.assertEqual([item['resources'] for item in report['proposal']['added']], [
+            ['<image-repository>/image-base-go1-26-dev'], ['<records-bucket>'], ['<records-bucket>/v2/DEV/evidence/*']])
+
+    def test_without_a_gap_there_is_no_proposal_and_no_error(self):
+        report = observer.permissions(policy(**self.EXTRA), CONFIG, self.ARTIFACTS)
+        self.assertIsNone(observer.propose(policy(**self.EXTRA), CONFIG, self.ARTIFACTS))
+        self.assertEqual((report['gap'], report['exit_code'], report['proposal'], report['missing_actions'],
+                          report['not_proposable']), (False, 0, None, [], []))
+        self.assertIn('EFFECTIVE_AUTHORIZATION_OF_THE_ROLE', report['not_verified'])
+
+    def test_a_deny_or_an_unevaluated_statement_is_reported_and_never_proposed_around(self):
+        denied = policy(DenyRead=dict(Effect='Deny', Action='s3:GetObject', Resource='*'))
+        report = observer.permissions(denied, CONFIG, self.ARTIFACTS)
+        self.assertEqual((report['gap'], report['proposal'], report['missing_actions']), (True, None, []))
+        self.assertEqual(report['not_proposable'], [dict(action='s3:GetObject', resource_class='records-object',
+                                                         reason='EXPLICIT_DENY')])
+        unclear = policy(RecordsRead=dict(Condition={'Bool': {'aws:SecureTransport': 'true'}}))
+        report = observer.permissions(unclear, CONFIG, self.ARTIFACTS)
+        self.assertEqual((report['gap'], report['proposal']), (True, None))
+        self.assertEqual({item['reason'] for item in report['not_proposable']}, {'STATEMENT_NOT_EVALUATED'})
+        mixed = policy(RecordsRead=dict(Resource=f'arn:aws:s3:::{BUCKET}/v2/DEV/state/*'),
+                       DenyReceipts=dict(Effect='Deny', Action='s3:GetObject*',
+                                         Resource=f'arn:aws:s3:::{BUCKET}/v2/DEV/receipts/*'))
+        report = report_of(mixed)   # denied on one space, missing on three: the row says the worst, both are said
+        self.assertEqual({row['result'] for row in report['requirements'] if row['resource_class'] == 'records-object'},
+                         {'DENIED'})
+        self.assertEqual(report['missing_actions'], ['s3:GetObject', 's3:GetObjectVersion'])
+        self.assertEqual([item['resources'] for item in report['proposal']['added']], [[
+            f'<records-bucket>/v2/DEV/{space}/*' for space in ('approvals', 'evidence', 'releases')]])
+        both = policy(DenyRead=dict(Effect='Deny', Action='s3:GetObject', Resource='*'),
+                      ImageBaseRepositories=dict(Action=['ecr:DescribeImages']))
+        updated, added = observer.propose(both, CONFIG, self.ARTIFACTS)
+        self.assertEqual([statement['Action'] for statement in added], [['ecr:BatchGetImage']])
+        self.assertIn(dict(Sid='DenyRead', Effect='Deny', Action='s3:GetObject', Resource='*'), updated['Statement'])
+        self.assertEqual(observer.permissions(updated, CONFIG, self.ARTIFACTS)['not_proposable'],
+                         report_of(both)['not_proposable'])   # the Deny is still there, and still said
+
+    def test_a_statement_name_already_taken_is_refused_instead_of_replaced(self):
+        taken = policy(ImageBaseRepositories=dict(Action=['ecr:DescribeImages']),
+                       CycleObserverImageRepository1=dict(Effect='Allow', Action='s3:PutObject', Resource='*'))
+        with self.assertRaises(ValueError):
+            observer.propose(taken, CONFIG, self.ARTIFACTS)
+
+    def test_a_denial_the_role_met_is_listed_and_a_local_denial_says_nothing_about_the_role(self):
+        missing = policy(ImageBaseRepositories=dict(Action=['ecr:DescribeImages']))
+        report = observer.permissions(missing, CONFIG, self.ARTIFACTS, denied=['ecr BatchGetImage'],
+                                      binding=observer.ROLE)
+        row = next(row for row in report['requirements'] if row['action'] == 'ecr:BatchGetImage')
+        self.assertEqual((row['result'], row['denied_to_the_role_in_observation']), ('MISSING', True))
+        self.assertEqual((report['missing_actions'], report['proposal']['applied']), (['ecr:BatchGetImage'], False))
+        covered = observer.permissions(policy(), CONFIG, self.ARTIFACTS, denied=['s3 GetObject'],
+                                       binding=observer.ROLE)
+        self.assertEqual((covered['gap'], covered['exit_code'], covered['proposal']), (True, 1, None))
+        self.assertEqual({item['reason'] for item in covered['not_proposable']}, {'DENIED_OUTSIDE_THIS_TEXT'})
+        local = observer.permissions(policy(), CONFIG, self.ARTIFACTS, denied=['s3 GetObject'],
+                                     binding=observer.LOCAL)
+        self.assertEqual((local['gap'], local['exit_code'], local['not_proposable']), (False, 0, []))
+        self.assertEqual(local['observation'], dict(binding=observer.LOCAL, denied=['s3 GetObject'],
+                                                    speaks_for_the_role=False))
+
+    def test_the_command_writes_the_document_only_with_a_proposal_and_never_over_a_file(self):
+        f = fixture(('go1-26',))
+        f.ecr.get_manifest.side_effect = StorageError(403, 'AccessDeniedException', 'synthetic')
+        observation = dict(run(f), guard=dict(seen=['ecr BatchGetImage', 's3 GetObject']))
+        self.assertIn(observer.DENIED, classes(observation, 'ecr', 'BatchGetImage'))
+        missing = policy(ImageBaseRepositories=dict(Action=['ecr:DescribeImages']))
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            folder = Path(folder)
+            config = configuration_file(folder)
+            for name, document in (('missing', missing), ('covered', policy()), ('observation', observation)):
+                # the policy files name the account of the configuration file, as a real inline does
+                (folder / f'{name}.json').write_text(
+                    json.dumps(document).replace(ACCOUNT, ACCOUNTS[Environment.DEV][0]))
+            missing = json.loads((folder / 'missing.json').read_text())
+
+            def command(name, proposal):
+                return observer.main(['permissions', '--config', str(config), '--policy-file',
+                                      str(folder / f'{name}.json'), '--units', 'go1-26', '--observation',
+                                      str(folder / 'observation.json'), '--out', str(folder / f'{name}.out.json'),
+                                      '--proposal-file', str(folder / proposal)])
+            self.assertEqual(command('missing', 'proposal.json'), 1)
+            report = json.loads((folder / 'missing.out.json').read_text())
+            self.assertEqual(report['observation'], dict(binding=observer.ROLE, denied=['ecr BatchGetImage'],
+                                                         speaks_for_the_role=True))
+            self.assertEqual(report['missing_actions'], ['ecr:BatchGetImage'])
+            written = json.loads((folder / 'proposal.json').read_text())
+            self.assertEqual(written['Statement'][:-1], missing['Statement'])
+            self.assertEqual(hashlib.sha256(observer.canonical_policy(written)).hexdigest(),
+                             report['proposal']['proposed_policy_sha256'])
+            self.assertEqual((folder / 'proposal.json').stat().st_mode & 0o777, 0o600)
+            self.assertEqual(command('missing', 'proposal.json'), 2)   # an existing file is never replaced
+            self.assertEqual(json.loads((folder / 'proposal.json').read_text()), written)
+            unproven = dict(observation, identity=dict(observation['identity'], proves_pipeline_role_permission=False))
+            (folder / 'observation.json').write_text(json.dumps(unproven))
+            self.assertEqual(command('covered', 'none.json'), 0)   # a denial of an unproven caller is no gap
+            said = json.loads((folder / 'covered.out.json').read_text())['observation']
+            self.assertEqual((said['speaks_for_the_role'], said['denied']), (False, ['ecr BatchGetImage']))
+            (folder / 'covered.out.json').unlink()
+            (folder / 'observation.json').write_text(json.dumps(observation))
+            # covered by the text and denied to the role: a gap, said, with nothing to add and nothing written
+            self.assertEqual(command('covered', 'none.json'), 1)
+            self.assertIsNone(json.loads((folder / 'covered.out.json').read_text())['proposal'])
+            self.assertFalse((folder / 'none.json').exists())
+
+
 class BoundaryTests(unittest.TestCase):
     def test_reused_pieces_exist_with_the_contract_this_layer_relies_on(self):
         for name in ('Trace', 'ReadTransport', '_child', '_now', '_interval', 'PLATFORMS', 'IncompleteRead',
@@ -656,6 +867,151 @@ class BoundaryTests(unittest.TestCase):
             self.assertFalse(out.exists())
             observer._write(out, dict(value='closed'), (ACCOUNT, BUCKET))
             self.assertEqual(json.loads(out.read_text()), dict(value='closed'))
+
+
+# What an import may do: load code. A connection or an AWS SDK at import is refused in a child process.
+IMPORT_PROBE = '''
+import importlib.util, json, socket, sys
+class Refused(socket.socket):
+    def __init__(self, *args, **kwargs):
+        raise AssertionError('a socket was opened')
+socket.socket = Refused
+socket.create_connection = socket.getaddrinfo = lambda *args, **kwargs: Refused()
+spec = importlib.util.spec_from_file_location('cycle_observer', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+print(json.dumps(sorted(name for name in ('boto3', 'botocore', 'urllib3') if name in sys.modules)))
+'''
+
+
+def ticking():
+    """A clock that is part of the capture: the n-th reading is always the same instant."""
+    readings = iter(range(10_000))
+    return lambda: datetime(2026, 11, 15, 16, 0, next(readings) % 60, tzinfo=timezone.utc).isoformat()
+
+
+class LiveCollectionTests(unittest.TestCase):
+    def sources(self, identity, profile):
+        """``live_sources`` over stand-ins of the guard, the sessions and the clients: what it opens, in order."""
+        from distroless_factory.drivers import ecr, s3, sts
+        order, guard = [], SimpleNamespace(seen=[], refused=[])
+
+        def install(allowed):
+            order.append(('guard', {service: set(names) for service, names in allowed.items()}))
+            return guard
+
+        def opened(name):
+            return lambda *args, **kwargs: order.append((name, args)) or name
+
+        with patch.object(observer, '_sibling', lambda name: SimpleNamespace(install=install)), \
+                patch.object(observer, 'local_session', opened('local_session')), \
+                patch.object(sts, 'open_session', opened('open_session')), \
+                patch.object(sts, 'caller_identity', lambda session, region: session), \
+                patch.object(s3, 'new_s3_client', opened('s3_client')), \
+                patch.object(ecr, 'new_ecr_client', opened('ecr_client')), \
+                patch.object(s3, 'S3Transport', lambda client, **bound: ('s3', client, bound)), \
+                patch.object(ecr, 'Boto3EcrTransport', lambda client, **bound: ('ecr', client, bound)):
+            result = observer.live_sources(identity, profile, CONFIG, 'synthetic-token')
+            return order, guard, result, result[2]()
+
+    def test_importing_the_module_opens_no_socket_and_loads_no_aws_sdk(self):
+        done = subprocess.run([sys.executable, '-B', '-c', IMPORT_PROBE, str(SCRIPT)], capture_output=True,
+                              text=True, timeout=600,
+                              env=dict(PYTHONPATH=os.pathsep.join(entry for entry in sys.path if entry),
+                                       PATH='/usr/bin:/bin'))
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, '[]'), done.stderr[-400:])
+
+    def test_role_mode_opens_the_profile_of_the_configuration_and_never_a_local_one(self):
+        order, guard, (given, allowed, _, storage, registry, github), session = self.sources('role', '')
+        self.assertEqual([name for name, _ in order], ['guard', 'open_session', 's3_client', 'ecr_client'])
+        self.assertEqual(order[1][1], (CONFIG.profile, REGION))
+        self.assertEqual(order[0][1]['sts'], {'GetCallerIdentity', 'AssumeRoleWithWebIdentity'})
+        self.assertEqual((given, session), (guard, 'open_session'))
+        self.assertEqual(allowed, observer.READ_OPERATIONS)
+        self.assertEqual(storage, ('s3', 's3_client', dict(bucket=BUCKET, expected_owner=ACCOUNT, region=REGION)))
+        self.assertEqual(registry, ('ecr', 'ecr_client', dict(region=REGION)))
+        with self.assertRaises(ValueError):   # the GitHub side is the read-only transport, closed by path
+            github(f'{BASE}/workflows/promote-dev.yml/dispatches')
+
+    def test_local_mode_opens_only_the_named_profile_and_may_not_exchange_a_web_identity(self):
+        order, _, (_, allowed, *_), session = self.sources('local', 'default')
+        self.assertEqual([name for name, _ in order], ['guard', 'local_session', 's3_client', 'ecr_client'])
+        self.assertEqual(order[1][1], ('default', REGION))
+        self.assertEqual(order[0][1]['sts'], {'GetCallerIdentity'})
+        self.assertEqual(allowed['sts'], {'GetCallerIdentity'})
+        self.assertEqual({service: allowed[service] for service in ('s3', 'ecr')},
+                         {service: observer.READ_OPERATIONS[service] for service in ('s3', 'ecr')})
+        self.assertEqual(session, 'local_session')
+
+    def test_nothing_is_opened_without_one_explicit_mode(self):
+        for identity, profile in (('', ''), ('pipeline', ''), ('role', 'default'), ('local', ''), (None, 'default')):
+            with self.subTest(identity=identity, profile=profile):
+                with patch.object(observer, '_sibling', Mock(side_effect=AssertionError('guard asked'))), \
+                        self.assertRaises(ValueError):
+                    observer.live_sources(identity, profile, CONFIG, 'synthetic-token')
+        with tempfile.TemporaryDirectory() as folder, patch.object(observer, 'live_sources') as live, \
+                patch.dict(os.environ, dict(GITHUB_TOKEN='synthetic-token')):
+            config, out, policy = configuration_file(folder), Path(folder) / 'report.json', Path(folder) / 'p.json'
+            policy.write_text(json.dumps(dict(Version='2012-10-17', Statement=[])))
+            observe = ['observe', '--config', str(config), '--config-sha256',
+                       hashlib.sha256(config.read_bytes()).hexdigest(), '--release', 'r1-a1',
+                       '--source-sha', SOURCE_SHA, '--units', 'go1-26', '--out', str(out)]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(observer.main(observe), 2)   # no --identity: there is no default mode
+                self.assertFalse(out.exists())
+                # permissions reads two local files: a gap is its answer (exit 1), and no collector is asked
+                self.assertEqual(observer.main(['permissions', '--config', str(config), '--policy-file',
+                                                str(policy), '--units', 'go1-26', '--out', str(out)]), 1)
+                self.assertTrue(json.loads(out.read_text())['gap'])
+                live.assert_not_called()
+                # the same invocation with its mode named is the one that reaches the collectors
+                observer.main(observe + ['--identity', 'role'])
+            self.assertEqual([call.args[:2] + call.args[3:] for call in live.call_args_list],
+                             [('role', '', 'synthetic-token')])
+
+    def test_the_same_capture_gives_the_same_bytes_and_a_later_capture_is_another_report(self):
+        def capture(clock, **arrangement):
+            return json.dumps(run(fixture(**arrangement), clock=clock), sort_keys=True).encode()
+        first, again = capture(ticking()), capture(ticking())
+        self.assertEqual(first, again)
+        later = iter(range(10_000))
+        other = capture(lambda: datetime(2026, 11, 16, 9, 0, next(later) % 60, tzinfo=timezone.utc).isoformat())
+        self.assertNotEqual(first, other)   # the clock readings are part of the capture
+        self.assertNotEqual(first, capture(ticking(), promoted=False))   # and so are the answers
+        # the order the caller gives the units or the statements in is not part of the capture
+        self.assertEqual(observer._units('python3-14 go1-26'), observer._units('go1-26 python3-14'))
+        document = policy()
+        swapped = dict(Statement=list(reversed(document['Statement'])), Version=document['Version'])
+        self.assertEqual(*(json.dumps(observer.permissions(given, CONFIG, ('go1-26', 'go1-26-dev')), sort_keys=True)
+                           for given in (document, swapped)))
+
+    def test_a_complete_collection_is_never_a_concluded_cycle(self):
+        stopped = run(fixture(registered=False, approved=False, promoted=False))
+        finished = run(fixture())
+        for report in (stopped, finished):
+            self.assertEqual((report['complete'], report['exit_code'], report['grants_promotion_authorization']),
+                             (True, 0, False))
+            self.assertEqual(report['complete_means'], 'EVERY_READING_CONCLUDED_NOT_CYCLE_CONCLUDED')
+            self.assertFalse({'concluded', 'finished', 'cycle_complete', 'next_action'} & set(report))
+        self.assertEqual(step(stopped, 'promote')['runs_read'], observer.ABSENT)
+        self.assertEqual(step(finished, 'promote')['runs_read'], observer.FOUND)
+
+    def test_a_missing_receipt_is_an_absence_and_never_a_refusal(self):
+        report = run(fixture(promoted=False))
+        promote = step(report, 'promote')
+        self.assertEqual((promote['history_read'], promote['receipts'], promote['runs']), (observer.ABSENT, [], []))
+        said = json.dumps(promote)
+        self.assertFalse([status.value for status in TerminalStatus if status.value in said])
+        self.assertEqual((report['complete'], report['consistent']), (True, True))
+        self.assertIn('EVIDENCE_ARTIFACT_CONTENT', report['not_verified'])
+
+    def test_each_step_names_the_workflow_its_runs_are_bound_to(self):
+        report = run(fixture())
+        self.assertEqual(list(report['workflows']), list(observer.STEPS))
+        self.assertEqual({report['workflows'][name] for name in ('build', 'scan', 'publish')},
+                         {observer.WORKFLOWS['build']})
+        for name in ('sign', 'register', 'approve', 'promote', 'independent_read'):
+            self.assertEqual(report['workflows'][name], observer.WORKFLOWS[name])
 
 
 if __name__ == '__main__':

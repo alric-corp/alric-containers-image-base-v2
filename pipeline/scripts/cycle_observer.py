@@ -37,19 +37,46 @@ exposes reads only. Not covered: clients created before the guard, child process
 
 What an observation is not: an atomic snapshot (readings are sequential, each with its own interval,
 and external writers can interleave); a signature or source verification; a promotion authorization.
-``grants_promotion_authorization`` is always false. A run is linked to the cycle by its id (build),
+``grants_promotion_authorization`` is always false. ``complete`` speaks of the collection, never of
+the cycle: every reading concluded (FOUND or ABSENT_CONFIRMED). A cycle that stopped at its build is
+a complete observation, and a complete observation of a finished cycle concludes nothing either: the
+state of each step is in the facts, for whoever plans. A run is linked to the cycle by its id (build),
 by a receipt ``op_id`` (promote) or by its run name, which is a label the workflow derives from its
 inputs, not a proof; the report says which. DEV only; HOM and recovery are out of scope.
 
 ``permissions`` compares the text of ONE identity policy (the single inline of the role, read by the
 owner: the role cannot read itself) with the actions and resources this observer uses. It does not
-evaluate conditions, boundaries, SCP/RCP, session or resource policies, and it changes nothing.
+evaluate conditions, boundaries, SCP/RCP, session or resource policies, and it changes nothing: no
+IAM call exists here. Only a pair the text does not cover (MISSING) is a gap an addition can close,
+and only then a proposal comes out, as text: the whole updated document (what a PutRolePolicy takes:
+the fragment alone would erase the rest), with every existing statement kept as it is and in its
+place, conditions and Deny included, plus new Allow statements for exactly the missing pairs. An
+explicit Deny or an unevaluated statement is reported and never proposed around. Without a gap there
+is no proposal. A denial the pipeline role met in an observation is listed beside the text; a denial
+of a local principal says nothing about the role.
+
+Collection and determinism. Importing this module opens no connection and creates no client. A
+collection happens only in ``observe`` and only in the mode the caller names: ``--identity role``
+(the profile of the configuration, which in the workflows is the web-identity profile of the single
+pipeline role: no local profile and no copied credential) or ``--identity local --profile NAME``.
+``permissions`` reads two local files and no service. A live collection changes with time: two
+observations at different moments may differ. What is deterministic is the report of one capture:
+the same request, configuration, answers and clock readings give the same bytes (``observe`` over
+injected transports and clock).
+
+Interface. ``observe --config FILE --config-sha256 HEX --release r<run>-a<attempt> --source-sha SHA
+--units "U1 U2" --identity {role,local} [--profile NAME] --out FILE [--observer-run r<run>-a<attempt>]
+[--observer-sha SHA] [--budget 1..1000]`` with ``GITHUB_TOKEN`` in the environment (Actions read).
+``permissions --config FILE --policy-file FILE --out FILE [--units "U1 U2"] [--observation FILE]
+[--proposal-file FILE]``: the report carries no identifier; the updated document, which does, is
+written only to ``--proposal-file`` (a new private file), and only when there is a proposal.
 
 Exit: 0 the observation completed and its links agree (whatever the state of the cycle); 1 a reading
-was denied, incomplete or indeterminate, or two sources contradict; 2 invocation or configuration
-refused.
+was denied, incomplete or indeterminate, or two sources contradict (``permissions``: a gap); 2
+invocation or configuration refused, nothing written.
 """
 import argparse
+import copy
 import hashlib
 import importlib.util
 import json
@@ -118,6 +145,11 @@ IAM_REQUIREMENTS = (
     ('ecr', 'BatchGetImage', 'ecr:BatchGetImage', 'image-repository'),
 )
 RECORD_SPACES = ('releases', 'approvals', 'receipts', 'evidence', 'state')
+# What neither command verifies, said in each report.
+OBSERVATION_NOT_VERIFIED = ('ATOMIC_SNAPSHOT', 'SIGNATURE', 'SOURCE_ARTIFACT', 'EVIDENCE_ARTIFACT_CONTENT',
+                            'RUN_NAME_LABEL_AS_PROOF', 'HOM_AND_RECOVERY')
+POLICY_NOT_VERIFIED = ('CONDITIONS', 'NEGATED_ELEMENTS', 'PERMISSIONS_BOUNDARY', 'SCP_AND_RCP', 'SESSION_POLICY',
+                       'RESOURCE_POLICY', 'TRUST_POLICY', 'EFFECTIVE_AUTHORIZATION_OF_THE_ROLE')
 # Providers after the profile's own in botocore's chain; the same tuple as drivers/sts.py.
 NOT_THE_PROFILE = ('ec2-credentials-file', 'boto-config', 'container-role', 'iam-role')
 LISTING_CAP = 1000   # GitHub: a filtered run listing returns at most 1,000 results
@@ -224,6 +256,9 @@ def observe(request, configuration, producer, *, binding, identity, s3, ecr, git
                   identity=dict(binding=binding, judgement=None, account_matches_expected=False,
                                 proves_pipeline_role_permission=False),
                   started_at=clock(), reads=trace.rows, checks=[], units=[], complete=False, consistent=False,
+                  complete_means='EVERY_READING_CONCLUDED_NOT_CYCLE_CONCLUDED',
+                  not_verified=list(OBSERVATION_NOT_VERIFIED),
+                  workflows={step: WORKFLOWS['build' if step in ('scan', 'publish') else step] for step in STEPS},
                   temporal_consistency='SEQUENTIAL_NON_ATOMIC', grants_promotion_authorization=False,
                   signature_verification_performed=False, iam_read_only=False,
                   region=configuration.region, account='[REDACTED]')
@@ -481,56 +516,143 @@ def _glob(pattern, text, *, fold=False):
     return re.fullmatch(expression, text, re.IGNORECASE if fold else 0) is not None
 
 
-def permissions(policy, configuration, artifacts, seen=None):
-    """Each (action, resource) this observer needs: COVERED, MISSING, DENIED or NOT_EVALUATED."""
+def _statements(policy):
     statements = policy.get('Statement') if isinstance(policy, dict) else None
     statements = [statements] if isinstance(statements, dict) else statements
     if not (isinstance(statements, list) and all(isinstance(item, dict) for item in statements)):
         raise ValueError('not a policy document')
+    return statements
+
+
+def _resources(configuration, artifacts):
+    """Resource class -> (the resource a reading touches, the resource an addition would name)."""
     bucket = 'arn:aws:s3:::' + configuration.records.bucket
-    resources = {
-        'records-bucket': [bucket],
-        'records-object': [f'{bucket}/v2/DEV/{space}/x' for space in RECORD_SPACES],
-        'image-repository': [f'arn:aws:ecr:{configuration.region}:{configuration.account}:repository/'
-                             f'{configuration.registry.repository_prefix}{artifact}' for artifact in artifacts],
+    repository = f'arn:aws:ecr:{configuration.region}:{configuration.account}:repository/'
+    return {
+        'records-bucket': [(bucket, bucket)],
+        'records-object': [(f'{bucket}/v2/DEV/{space}/x', f'{bucket}/v2/DEV/{space}/*') for space in RECORD_SPACES],
+        'image-repository': [(name, name) for name in (
+            repository + configuration.registry.repository_prefix + artifact for artifact in artifacts)],
     }
 
+
+def _judge(statements, action, resource):
+    """One (action, resource) against the text: (COVERED | MISSING | DENIED | NOT_EVALUATED, Sids)."""
     def strings(statement, key):
         value = statement.get(key)
         return [value] if isinstance(value, str) else value if isinstance(value, list) else []
 
-    def judge(action, resource):
-        allowed, unclear = [], False
-        for statement in statements:
-            plain = not ({'Condition', 'NotAction', 'NotResource', 'Principal', 'NotPrincipal'} & set(statement))
-            matches = (any(_glob(pattern, action, fold=True) for pattern in strings(statement, 'Action'))
-                       and any(_glob(pattern, resource) for pattern in strings(statement, 'Resource')))
-            if statement.get('Effect') == 'Deny' and plain and matches:
-                return 'DENIED', [statement.get('Sid')]
-            if not plain and (matches or {'NotAction', 'NotResource'} & set(statement)):
-                unclear = True   # a condition or a negated element this reader does not evaluate
-            elif statement.get('Effect') == 'Allow' and matches:
-                allowed.append(statement.get('Sid'))
-        if unclear:
-            return 'NOT_EVALUATED', []
-        return ('COVERED', allowed) if allowed else ('MISSING', [])
+    allowed, unclear = [], False
+    for statement in statements:
+        plain = not ({'Condition', 'NotAction', 'NotResource', 'Principal', 'NotPrincipal'} & set(statement))
+        matches = (any(_glob(pattern, action, fold=True) for pattern in strings(statement, 'Action'))
+                   and any(_glob(pattern, resource) for pattern in strings(statement, 'Resource')))
+        if statement.get('Effect') == 'Deny' and plain and matches:
+            return 'DENIED', [statement.get('Sid')]
+        if not plain and (matches or {'NotAction', 'NotResource'} & set(statement)):
+            unclear = True   # a condition or a negated element this reader does not evaluate
+        elif statement.get('Effect') == 'Allow' and matches:
+            allowed.append(statement.get('Sid'))
+    if unclear:
+        return 'NOT_EVALUATED', []
+    return ('COVERED', allowed) if allowed else ('MISSING', [])
 
+
+def _symbol(resource):
+    """A resource without its identifiers, for a report that carries none."""
+    if resource.startswith('arn:aws:ecr:'):
+        return '<image-repository>/' + resource.rpartition('repository/')[2]
+    _, slash, key = resource.partition('/')
+    return '<records-bucket>' + slash + key
+
+
+def propose(policy, configuration, artifacts):
+    """(updated document, added statements) for the pairs the text does not cover, or None.
+
+    The document is the given one with new Allow statements after the existing ones: one per resource
+    class and set of missing actions, naming only the resources that miss them. Nothing existing is
+    edited, reordered or dropped, and that is checked on the result before it is returned."""
+    statements = _statements(policy)
+    missing = {}
+    for kind, pairs in _resources(configuration, artifacts).items():
+        for touched, named in pairs:
+            actions = tuple(sorted({action for _, _, action, wanted in IAM_REQUIREMENTS if wanted == kind
+                                    and _judge(statements, action, touched)[0] == 'MISSING'}))
+            if actions:
+                missing.setdefault((kind, actions), []).append(named)
+    if not missing:
+        return None
+    taken = {statement.get('Sid') for statement in statements}
+    added = []
+    for number, ((kind, actions), resources) in enumerate(sorted(missing.items()), 1):
+        sid = 'CycleObserver' + kind.title().replace('-', '') + str(number)
+        if sid in taken:
+            raise ValueError('a statement of that name is already in the policy')
+        added.append(dict(Sid=sid, Effect='Allow', Action=list(actions), Resource=sorted(resources)))
+    document = copy.deepcopy(policy)
+    document['Statement'] = copy.deepcopy(statements) + added
+    kept = document['Statement'][:len(statements)]
+    if kept != statements or {key: value for key, value in document.items() if key != 'Statement'} != {
+            key: value for key, value in policy.items() if key != 'Statement'} or propose(
+                document, configuration, artifacts) is not None:
+        raise ValueError('the proposal would not preserve the policy or would not close the gap')
+    return document, added
+
+
+def permissions(policy, configuration, artifacts, seen=None, *, denied=(), binding=None):
+    """Each (action, resource) this observer needs: COVERED, MISSING, DENIED or NOT_EVALUATED.
+
+    ``seen`` are the operations a guard let through and ``denied`` the ones an observation was denied,
+    both as ``service Operation``; ``binding`` says whose observation it was. Only a denial of the
+    pipeline role is a fact about the role."""
+    statements = _statements(policy)
+    resources = _resources(configuration, artifacts)
+    of_the_role = sorted(set(denied)) if binding == ROLE else []
     rows = []
     for service, operation, action, kind in IAM_REQUIREMENTS:
-        results = [judge(action, resource) for resource in resources[kind]]
+        results = [_judge(statements, action, touched) for touched, _ in resources[kind]]
         worst = next((name for name in ('DENIED', 'NOT_EVALUATED', 'MISSING')
                       if any(result == name for result, _ in results)), 'COVERED')
         rows.append(dict(operation=f'{service} {operation}', action=action, resource_class=kind,
                          resources=len(results), result=worst,
+                         denied_to_the_role_in_observation=f'{service} {operation}' in of_the_role,
                          statements=sorted({sid for _, sids in results for sid in sids if isinstance(sid, str)})))
     mapped = {f'{service} {operation}' for service, operation, _, _ in IAM_REQUIREMENTS} | {
         'sts GetCallerIdentity', 'sts AssumeRoleWithWebIdentity'}
-    unmapped = sorted(set(seen or ()) - mapped)
-    gaps = [row for row in rows if row['result'] != 'COVERED']
+    unmapped = sorted((set(seen or ()) | set(denied)) - mapped)
+    gaps = [row for row in rows if row['result'] != 'COVERED' or row['denied_to_the_role_in_observation']]
+    current = hashlib.sha256(canonical_policy(policy)).hexdigest()
+    composed = propose(policy, configuration, artifacts)
+    proposal, added = None, []
+    if composed is not None:
+        document, added = composed
+        proposal = dict(
+            applied=False, apply_as='WHOLE_UPDATED_DOCUMENT_BY_THE_OWNER',
+            current_policy_sha256=current,
+            proposed_policy_sha256=hashlib.sha256(canonical_policy(document)).hexdigest(),
+            proposed_compact_characters=len(json.dumps(document, separators=(',', ':'))),
+            preserved=dict(statements=len(statements),
+                           deny=sum(statement.get('Effect') == 'Deny' for statement in statements),
+                           with_condition=sum('Condition' in statement for statement in statements),
+                           statement_sha256=[hashlib.sha256(json.dumps(
+                               statement, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+                               for statement in statements]),
+            added=[dict(sid=statement['Sid'], effect='Allow', actions=statement['Action'],
+                        resources=[_symbol(resource) for resource in statement['Resource']])
+                   for statement in added])
     return dict(record='cycle-observer-permissions', schema_version=1, environment='DEV',
-                policy_sha256=hashlib.sha256(canonical_policy(policy)).hexdigest(), statements=len(statements),
+                policy_sha256=current, statements=len(statements),
                 requirements=rows, unmapped_operations=unmapped, gap=bool(gaps or unmapped),
-                evaluated='IDENTITY_POLICY_TEXT_ONLY', exit_code=1 if gaps or unmapped else 0)
+                missing_actions=sorted({action for statement in added for action in statement['Action']}),
+                not_proposable=[dict(action=row['action'], resource_class=row['resource_class'], reason={
+                    'DENIED': 'EXPLICIT_DENY', 'NOT_EVALUATED': 'STATEMENT_NOT_EVALUATED'}.get(
+                        row['result'], 'DENIED_OUTSIDE_THIS_TEXT'))
+                    for row in rows if row['result'] in ('DENIED', 'NOT_EVALUATED')
+                    or (row['result'] == 'COVERED' and row['denied_to_the_role_in_observation'])],
+                observation=dict(binding=binding, denied=sorted(set(denied)),
+                                 speaks_for_the_role=binding == ROLE),
+                proposal=proposal, evaluated='IDENTITY_POLICY_TEXT_ONLY', not_verified=list(POLICY_NOT_VERIFIED),
+                exit_code=1 if gaps or unmapped else 0)
 
 
 # --- the real transports and the command line --------------------------------------------------------
@@ -589,6 +711,27 @@ def local_session(profile, region):
     return boto3.session.Session(botocore_session=core)
 
 
+def live_sources(identity, profile, dev, token):
+    """The real collectors of the one mode the caller selected: (guard, allowed, identity, S3, ECR, GitHub).
+
+    The guard is installed first: the drivers are imported, and the session and every client created,
+    after it. ``role`` opens the profile of the configuration through ``drivers.sts.open_session``, as
+    the workflows do (there it is the web-identity profile of the single pipeline role, rendered by
+    the workflow itself); ``local`` opens the named local profile and may not exchange a web identity."""
+    if identity not in ('role', 'local') or (identity == 'local') != bool(profile):
+        raise ValueError('one explicit collection mode required')
+    local = identity == 'local'
+    allowed = dict(READ_OPERATIONS, sts=frozenset({'GetCallerIdentity'})) if local else dict(READ_OPERATIONS)
+    guard = _sibling('health_collect_guard').install(allowed)
+    from distroless_factory.drivers import ecr, s3, sts
+    session = local_session(profile, dev.region) if local else sts.open_session(dev.profile, dev.region)
+    storage = s3.S3Transport(s3.new_s3_client(session, dev.region), bucket=dev.records.bucket,
+                             expected_owner=dev.account, region=dev.region)
+    registry = ecr.Boto3EcrTransport(ecr.new_ecr_client(session, dev.region), region=dev.region)
+    return (guard, allowed, lambda: sts.caller_identity(session, dev.region), storage, registry,
+            github_transport(token))
+
+
 def _units(text):
     units = [UnitId.parse(name) for name in text.split()]
     if not units or len(set(units)) != len(units):
@@ -612,6 +755,7 @@ def arguments(argv):
         compare.add_argument('--' + name, required=True)
     compare.add_argument('--units', default='')
     compare.add_argument('--observation', default='')
+    compare.add_argument('--proposal-file', default='')
     args = parser.parse_args(argv)
     if args.command == 'observe':
         args.release_id = ReleaseId.parse(args.release)
@@ -645,14 +789,28 @@ def main(argv):
         if args.command == 'permissions':
             from distroless_factory.catalog.units import canonical_units
             units = _units(args.units) if args.units else tuple(UnitId.of(unit) for unit in canonical_units())
-            seen = json.loads(Path(args.observation).read_text(encoding='utf-8'))['guard']['seen'] \
-                if args.observation else None
+            seen, denied, binding = None, (), None
+            if args.observation:
+                observation = json.loads(Path(args.observation).read_text(encoding='utf-8'))
+                seen, identity = observation['guard']['seen'], observation['identity']
+                # an observation speaks for the role only when its caller was judged to be the role
+                binding = ROLE if (identity['binding'], identity['proves_pipeline_role_permission']) == (
+                    ROLE, True) else LOCAL
+                denied = sorted({f"{row['service']} {row['operation']}" for row in observation['reads']
+                                 if row['raw'] and row['result'] == DENIED and row['service'] != 'github'})
             policy = json.loads(Path(args.policy_file).read_text(encoding='utf-8'))
-            result = permissions(policy, dev, tuple(m for unit in units for m in unit.unit.members), seen)
+            members = tuple(member for unit in units for member in unit.unit.members)
+            result = permissions(policy, dev, members, seen, denied=denied, binding=binding)
             result['config_sha256'] = digest
+            composed = propose(policy, dev, members)
+            if composed is not None and args.proposal_file:
+                # The whole updated document, identifiers included: a new private file, never the report.
+                with os.fdopen(os.open(args.proposal_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w',
+                               encoding='utf-8') as file:
+                    file.write(json.dumps(composed[0], indent=2) + '\n')
             _write(args.out, result, secrets)
             print(json.dumps(dict(gap=result['gap'], requirements=len(result['requirements']),
-                                  exit_code=result['exit_code'])))
+                                  proposal=result['proposal'] is not None, exit_code=result['exit_code'])))
             return result['exit_code']
         if digest != args.config_sha256:
             raise ValueError('configuration is not the declared one')
@@ -662,17 +820,10 @@ def main(argv):
         producers = [p for p in policies.accepted_producers() if p.repository == REPOSITORY]
         if len(producers) != 1 or not os.environ.get('GITHUB_TOKEN'):
             raise ValueError('one accepted producer and GitHub read credential required')
-        local = args.identity == 'local'
-        allowed = dict(READ_OPERATIONS, sts=frozenset({'GetCallerIdentity'})) if local else READ_OPERATIONS
-        guard = _sibling('health_collect_guard').install(allowed)   # before drivers, sessions and clients
-        from distroless_factory.drivers import ecr, s3, sts
-        session = local_session(args.profile, dev.region) if local else sts.open_session(dev.profile, dev.region)
-        storage = s3.S3Transport(s3.new_s3_client(session, dev.region), bucket=dev.records.bucket,
-                                 expected_owner=dev.account, region=dev.region)
-        registry = ecr.Boto3EcrTransport(ecr.new_ecr_client(session, dev.region), region=dev.region)
-        report = observe(args, dev, producers[0], binding=LOCAL if local else ROLE,
-                         identity=lambda: sts.caller_identity(session, dev.region), s3=storage, ecr=registry,
-                         github=github_transport(os.environ['GITHUB_TOKEN']), budget=args.budget)
+        guard, allowed, identity, storage, registry, github = live_sources(
+            args.identity, args.profile, dev, os.environ['GITHUB_TOKEN'])
+        report = observe(args, dev, producers[0], binding=LOCAL if args.identity == 'local' else ROLE,
+                         identity=identity, s3=storage, ecr=registry, github=github, budget=args.budget)
         report['guard'] = dict(allowed={service: sorted(names) for service, names in sorted(allowed.items())},
                                seen=sorted({f'{service} {operation}' for service, operation in guard.seen}),
                                refused=[f'{service} {operation}' for service, operation in guard.refused])
@@ -680,7 +831,8 @@ def main(argv):
         if guard.refused:
             report.update(complete=False, exit_code=1)
         _write(args.out, report, secrets)
-        print(json.dumps(dict(complete=report['complete'], consistent=report['consistent'],
+        print(json.dumps(dict(complete=report['complete'], complete_means=report['complete_means'],
+                              consistent=report['consistent'],
                               reads=len(report['reads']), classes=report.get('read_classes'),
                               exit_code=report['exit_code'])))
         return report['exit_code']
