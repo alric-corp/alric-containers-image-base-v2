@@ -280,10 +280,10 @@ class SyntheticShellTests(unittest.TestCase):
         executable.write_text('''#!/bin/sh
 if [ "$1" = -C ]; then shift 2; fi
 case "$*" in
-  "rev-parse HEAD"|"rev-parse --verify HEAD") printf '%s\\n' "$FAKE_GIT_HEAD" ;;
+  "rev-parse HEAD"|"rev-parse --verify HEAD") printf '%s\\n' "$FAKE_GIT_HEAD"; exit "${FAKE_GIT_HEAD_EXIT:-0}" ;;
   "symbolic-ref -q HEAD")
-    if [ "$FAKE_GIT_ATTACHED" = true ]; then printf 'refs/heads/develop\\n'; else exit 1; fi ;;
-  "status --porcelain") printf '%s' "$FAKE_GIT_DIRTY" ;;
+    if [ "$FAKE_GIT_ATTACHED" = true ]; then printf 'refs/heads/develop\\n'; else exit "${FAKE_GIT_REF_EXIT:-1}"; fi ;;
+  "status --porcelain") printf '%s' "$FAKE_GIT_DIRTY"; exit "${FAKE_GIT_STATUS_EXIT:-0}" ;;
   *) exit 97 ;;
 esac
 ''', encoding='utf-8')
@@ -300,6 +300,49 @@ esac
             with self.subTest(changes=changes):
                 done = self.run_block(NAMES[2], changes)
                 self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_checkout_read_errors_are_not_detached_or_clean(self):
+        self.install_git_stand_in()
+        for changes in ({'FAKE_GIT_HEAD_EXIT': '128'},
+                        {'FAKE_GIT_STATUS_EXIT': '128'}, {'FAKE_GIT_STATUS_EXIT': '1'},
+                        {'FAKE_GIT_REF_EXIT': '128'}, {'FAKE_GIT_REF_EXIT': '2'}):
+            with self.subTest(changes=changes):
+                done = self.run_block(NAMES[2], changes)
+                self.assertEqual(done.returncode, 3, done.stdout + done.stderr)
+
+    def test_real_git_index_error_stops_before_the_next_step(self):
+        # A local Git fixture, never a GitHub run or facts artifact.
+        repo = self.root / 'repository'
+        self.env.update(HOME=str(self.root), GIT_CONFIG_GLOBAL='/dev/null',
+                        GIT_CONFIG_NOSYSTEM='1', GITHUB_WORKSPACE=str(repo))
+
+        def git(*args):
+            return subprocess.run(['/usr/bin/git', '-C', str(repo), *args],
+                                  env=self.env, capture_output=True, text=True, timeout=10)
+
+        repo.mkdir()
+        self.assertEqual(git('init', '-q').returncode, 0)
+        material = repo / 'material.txt'
+        material.write_text('committed material\n')
+        self.assertEqual(git('add', 'material.txt').returncode, 0)
+        commit = git('-c', 'user.name=Local fixture', '-c', 'user.email=fixture@example.invalid',
+                     'commit', '-q', '--no-gpg-sign', '-m', 'local checkout control')
+        self.assertEqual(commit.returncode, 0, commit.stderr)
+        self.assertEqual(git('checkout', '--detach', '-q').returncode, 0)
+        self.env['DISPATCH_SHA'] = git('rev-parse', 'HEAD').stdout.strip()
+        accepted = self.run_block(NAMES[2])
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        material.write_text('changed material\n')
+        (repo / '.git/index').write_bytes(b'corrupt index')
+        broken = git('status', '--porcelain')
+        self.assertNotEqual(broken.returncode, 0)
+        self.assertEqual(broken.stdout, '')
+        guard = step(document(), NAMES[2])['run'] + '\nprintf reached-next-step\n'
+        refused = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-e', '-c', guard],
+                                 cwd=repo, env=self.env, capture_output=True,
+                                 text=True, timeout=10)
+        self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+        self.assertNotIn('reached-next-step', refused.stdout)
 
 
 if __name__ == '__main__':
