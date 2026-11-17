@@ -121,6 +121,8 @@ ENV = re.compile(r'env:[ \t]*(?:[ \t]#.*)?')
 ESCAPED = re.compile(r'\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8}))')
 CONTINUED = re.compile(r'\\\n[ \t]*')
 SPELLED = re.compile(ESCAPED.pattern + '|' + CONTINUED.pattern)
+# A line of the top `env`: one plain key and its value, whole in its line. A deeper line would continue a value.
+ENV_ENTRY = re.compile(r'  [A-Za-z_][A-Za-z0-9_]*:[ \t]+[^ \t].*')
 # An `env` key, at any depth and however it is quoted, with a value in its own line: what it defines is not read.
 ENV_IN_ITS_LINE = re.compile(r'[ \t]*(?:-[ \t]+)?["\']?env["\']?[ \t]*:[ \t]*[^# \t].*')
 FILE = re.compile(r'[A-Za-z0-9._][A-Za-z0-9._-]{0,99}')
@@ -282,7 +284,9 @@ def tools_of(read):
     A name YAML reads and the text does not show is refused too: the workflow is read a second time as YAML
     spells it (the escapes `\\x`, `\\u` and `\\U`, and a line break that is escaped), and every name of a tool
     in that reading has to be a name the text shows in the same place. Each one is checked on its own, so no
-    other line makes up for it. An `env` that has its value in its own line (an expression, an
+    other line makes up for it. Every line of the top `env` is one plain key with its value whole in its line:
+    a deeper line, which would continue the value of the line before, is refused. An `env` that has its value
+    in its own line (an expression, an
     alias, a mapping in one line) is refused wherever it is: what it defines is not read here.
     What this does not see: a name that is put together when the workflow runs (by a script, or by an
     expression). The steps of the workflow are outside these facts, as `not_covered` says.
@@ -305,6 +309,8 @@ def tools_of(read):
             pin = PIN.fullmatch(line)
             _require(pin is not None and top == 'env' and named.group(1) not in pins, 'TOOL_PIN', named.group(1))
             pins[pin.group(1)] = pin.group(2)
+        _require(top != 'env' or not line.startswith((' ', '\t')) or ENV_ENTRY.fullmatch(line) is not None,
+                 'TOOL_PIN', BUILD_WORKFLOW)
         _require(ENV_IN_ITS_LINE.fullmatch(line) is None, 'TOOL_PIN', BUILD_WORKFLOW)
     for name in TOOLS:
         _require(name in pins, 'TOOL_PIN', name)
