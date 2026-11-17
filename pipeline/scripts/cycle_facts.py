@@ -120,6 +120,7 @@ ENV = re.compile(r'env:[ \t]*(?:[ \t]#.*)?')
 # that is escaped, which joins two lines.
 ESCAPED = re.compile(r'\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8}))')
 CONTINUED = re.compile(r'\\\n[ \t]*')
+SPELLED = re.compile(ESCAPED.pattern + '|' + CONTINUED.pattern)
 # An `env` key, at any depth and however it is quoted, with a value in its own line: what it defines is not read.
 ENV_IN_ITS_LINE = re.compile(r'[ \t]*(?:-[ \t]+)?["\']?env["\']?[ \t]*:[ \t]*[^# \t].*')
 FILE = re.compile(r'[A-Za-z0-9._][A-Za-z0-9._-]{0,99}')
@@ -241,11 +242,36 @@ def chain_of(member, read):
 
 
 def _as_yaml_spells(text):
-    """The text with the escapes YAML reads in a quoted text taken for what they name."""
-    def named(found):
-        code = int(next(digits for digits in found.groups() if digits is not None), 16)
-        return chr(code) if code < 0x110000 and not 0xD800 <= code < 0xE000 else found.group(0)
-    return ESCAPED.sub(named, CONTINUED.sub('', text))
+    """The text with the escapes YAML reads in a quoted text taken for what they name, and where each
+    character of that reading is in the text: its place, or None for a character an escape names."""
+    spelled, places, at = [], [], 0
+    for found in SPELLED.finditer(text):
+        spelled.append(text[at:found.start()])
+        places.extend(range(at, found.start()))
+        digits = [group for group in found.groups() if group is not None]
+        code = int(digits[0], 16) if digits else None        # None: a line break that is escaped, which is taken out
+        if code is not None and code < 0x110000 and not 0xD800 <= code < 0xE000:
+            spelled.append(chr(code))
+            places.append(None)
+        elif code is not None:                               # an escape that names no character stays as it is
+            spelled.append(found.group(0))
+            places.extend(range(found.start(), found.end()))
+        at = found.end()
+    spelled.append(text[at:])
+    places.extend(range(at, len(text)))
+    return ''.join(spelled), places
+
+
+def _hidden_name(text):
+    """Whether YAML reads the name of a tool in a place where the text does not show that name.
+
+    Each name in the reading with the escapes resolved is checked on its own: it has to start where the text
+    shows that name. A name the text shows has no escape and no joined line inside it, so nothing else needs
+    to be asked, and one name is never weighed against another.
+    """
+    shown = {found.start(1) for found in NAMED.finditer(text)}
+    spelled, places = _as_yaml_spells(text)
+    return any(places[found.start(1)] not in shown for found in NAMED.finditer(spelled))
 
 
 def tools_of(read):
@@ -254,14 +280,15 @@ def tools_of(read):
     Outside its one pin, the name of a tool may only be used (`$NAME`, `${NAME}`, `env.NAME`). Any other line
     that has the name as text is refused, wherever it is: it may be a second definition that replaces the pin.
     A name YAML reads and the text does not show is refused too: the workflow is read a second time as YAML
-    spells it (the escapes `\\x`, `\\u` and `\\U`, and a line break that is escaped), and that reading may not
-    name a tool more times than the text does. An `env` that has its value in its own line (an expression, an
+    spells it (the escapes `\\x`, `\\u` and `\\U`, and a line break that is escaped), and every name of a tool
+    in that reading has to be a name the text shows in the same place. Each one is checked on its own, so no
+    other line makes up for it. An `env` that has its value in its own line (an expression, an
     alias, a mapping in one line) is refused wherever it is: what it defines is not read here.
     What this does not see: a name that is put together when the workflow runs (by a script, or by an
     expression). The steps of the workflow are outside these facts, as `not_covered` says.
     """
     text = _text(_material(read, BUILD_WORKFLOW, 'WORKFLOW')[1], BUILD_WORKFLOW, 'TOOL_PIN')
-    _require(len(NAMED.findall(_as_yaml_spells(text))) <= len(NAMED.findall(text)), 'TOOL_PIN', BUILD_WORKFLOW)
+    _require(not _hidden_name(text), 'TOOL_PIN', BUILD_WORKFLOW)
     pins, top, blocks = {}, None, 0
     for line in text.split('\n'):
         if not line.strip(' \t') or line.lstrip(' ').startswith('#'):
