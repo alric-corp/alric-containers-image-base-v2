@@ -840,6 +840,13 @@ class ScanEvidenceTests(Case):
                 self.assertEqual((field(report, PILOT, 'release')['value'], field(report, PILOT, 'block')['value']),
                                  ('CURRENT', 'CLEAR'))
                 self.assertNotIn('PASSED', json.dumps(report['observations']))
+        # The same text on both sides is not an agreement when it is not a digest: of a platform, or of the index read.
+        loose = 'cd' * 32
+        same = translate(observed(images={dev: {'platforms': dict(both, **{'linux/arm64': loose})}}),
+                         *scanned(change={(dev, 'arm64'): {'manifest_digest': loose}}))
+        every = translate(observed(states={dev: {'digest': loose}}, stable={dev: {'digest': loose}}, images={dev: {'digest': loose}}),
+                          *scanned(change={(dev, arch): {'index_digest': loose} for arch in ('amd64', 'arm64')}))
+        self.assertEqual((self.gap(same), self.gap(every)), ('SCAN_OF_ANOTHER_IMAGE', 'SCAN_OF_ANOTHER_IMAGE'))
         # A manifest the observation did not read is written as none, never as the one the evidence names.
         unread = field(translate(observed(images={dev: {'read': 'INDETERMINATE'}}), *scanned()), PILOT, 'release')
         self.assertEqual(unread['platform_digests'][dev], {'linux/amd64': None, 'linux/arm64': None})
