@@ -196,22 +196,38 @@ def analysis(syft, grype, expected, version, now=None):
 
 
 def catalog_node_identity(root, dest, expected_version):
-    """Syft classifica todos os ELF, inclusive um Node renomeado fora do PATH."""
-    folder = dest / 'identity-elf'
+    """Classifica bytes ELF sob nome node, vinculando aliases aos caminhos originais.
+
+    O catalogador do Syft usa basename como pré-filtro. A cópia recebe esse nome
+    só para identificação; bytes e resultados brutos não mudam, e o mapa por hash
+    conserva todos os caminhos originais, inclusive cópias idênticas renomeadas.
+    """
+    folder, mapping = dest / 'identity-elf', {}
     for name, row in root.items():
         if row['kind'] == 'file' and row['data'].startswith(b'\x7fELF'):
-            file = folder / name
+            digest = sha(row['data'])
+            mapping.setdefault(digest, []).append(name)
+            file = folder / digest / 'node'
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(row['data'])
+    write(dest / 'identity-paths.json', mapping)
     run(['docker', 'run', '--rm', '--network', 'none', '-e', 'SYFT_CHECK_FOR_APP_UPDATE=false',
          '-v', str(dest.resolve()) + ':' + str(dest.resolve()), SYFT, 'scan', 'dir:' + str(folder.resolve()),
          '-o', 'syft-json=' + str((dest / 'identity-syft.json').resolve())], dest, 'identity-syft')
     document = json.loads((dest / 'identity-syft.json').read_bytes())
     nodes = [a for a in document['artifacts'] if a.get('name') == 'node' and a.get('type') == 'binary']
-    if (len(nodes) != 1 or nodes[0].get('version') != expected_version
-            or {loc['path'] for loc in nodes[0].get('locations', [])} != {'/usr/bin/node'}):
+    paths = []
+    for node in nodes:
+        if node.get('version') != expected_version:
+            raise ValueError('outro Node ELF presente na imagem')
+        for loc in node.get('locations', []):
+            match = re.fullmatch(r'/([0-9a-f]{64})/node', loc.get('path', ''))
+            if not match or match[1] not in mapping:
+                raise ValueError('localização Syft sem vínculo ao ELF original')
+            paths.extend(mapping[match[1]])
+    if paths != ['usr/bin/node']:
         raise ValueError('inventário ELF não demonstra exatamente um Node, inclusive arquivos renomeados')
-    shutil.rmtree(folder)  # Somente arquivos transitórios criados pelo gate.
+    shutil.rmtree(folder)
 
 
 def load_process(layout, entry, manifest, config, out, arch):
