@@ -27,7 +27,7 @@ NAMES = (
     'Check dispatch origin', 'Check out the requested commit',
     'Confirm checked-out commit', 'Set up Python',
     'Install the pinned core package', 'Collect and validate cycle facts',
-    'Upload cycle facts',
+    'Read back facts step outputs', 'Upload cycle facts',
 )
 ALLOWED_ACTIONS = ('actions/checkout', 'actions/setup-python', 'actions/upload-artifact')
 ARTIFACT = 'cycle-facts-r${{ github.run_id }}-a${{ github.run_attempt }}'
@@ -38,6 +38,11 @@ PRODUCE_ARGUMENTS = {
     '--run-id': '$GITHUB_RUN_ID', '--run-attempt': '$GITHUB_RUN_ATTEMPT',
     '--sha': '$GITHUB_SHA', '--ref': '$GITHUB_REF',
     '--workflow-ref': '$FACTS_WORKFLOW_REF', '--workflow-sha': '$FACTS_WORKFLOW_SHA',
+}
+READBACK_BINDINGS = {
+    'EMITTED_COMMIT_SHA': '${{ steps.facts.outputs.commit_sha }}',
+    'EMITTED_UNIT': '${{ steps.facts.outputs.unit }}',
+    'EMITTED_FACTS_SHA256': '${{ steps.facts.outputs.facts_sha256 }}',
 }
 
 
@@ -146,6 +151,8 @@ def workflow_problems(doc):
             problems.append('dispatch input interpolated into shell')
         if s.get('name') == NAMES[5]:
             problems.extend(collection_problems(s.get('run', '')))
+        if s.get('name') == NAMES[6] and s.get('env') != READBACK_BINDINGS:
+            problems.append('readback must consume the three facts step outputs')
     if tuple(observed_actions) != ALLOWED_ACTIONS:
         problems.append('checkout, Python and artifact actions only')
     return problems
@@ -178,6 +185,7 @@ class CycleFactsWorkflowTests(unittest.TestCase):
             name: '${{ steps.facts.outputs.' + name + ' }}'
             for name in ('commit_sha', 'unit', 'facts_sha256')
         })
+        self.assertEqual(step(doc, NAMES[6])['env'], READBACK_BINDINGS)
 
     def test_checkout_and_python_are_bound_to_the_requested_commit(self):
         doc = document()
@@ -254,6 +262,13 @@ class CycleFactsWorkflowTests(unittest.TestCase):
         value = copy.deepcopy(original)
         value['jobs']['facts']['concurrency'] = {'group': 'factory-v2-destination-DEV'}
         mutants.append(value)
+        value = copy.deepcopy(original)
+        value['jobs']['facts']['steps'].remove(step(value, NAMES[6])); mutants.append(value)
+        for binding in READBACK_BINDINGS:
+            value = copy.deepcopy(original)
+            step(value, NAMES[6])['env'][binding] = 'unbound literal'; mutants.append(value)
+        value = copy.deepcopy(original)
+        step(value, NAMES[6])['continue-on-error'] = True; mutants.append(value)
         for index, mutant in enumerate(mutants):
             with self.subTest(mutant=index):
                 self.assertTrue(workflow_problems(mutant))
@@ -546,6 +561,64 @@ class SyntheticOutputBridgeTests(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertTrue(self.outputs.is_dir())
         self.assertEqual(list(self.outputs.iterdir()), [])
+
+
+class SyntheticReadbackShellTests(unittest.TestCase):
+    """Literal readback consumer only; local bytes are not an OP1 facts document.
+
+    An interpreter symlink supplies the fixed workflow path without an install.
+    These fixtures prove output consumption, never a GitHub run, producer result
+    or uploaded evidence. The whole real step/producer proof is kept separately.
+    """
+    def setUp(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        interpreter = self.root / 'cycle-facts-venv/bin/python'
+        interpreter.parent.mkdir(parents=True)
+        interpreter.symlink_to(sys.executable)
+        self.facts = self.root / 'cycle-facts/cycle-facts.json'
+        self.facts.parent.mkdir()
+        self.facts.write_bytes(b'Synthetic readback byte fixture; not OP1 material facts.\n')
+        self.env = {
+            'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'RUNNER_TEMP': str(self.root),
+            'GITHUB_SHA': 'a' * 40, 'DISPATCH_UNIT': 'python3-13',
+            'EMITTED_COMMIT_SHA': 'a' * 40, 'EMITTED_UNIT': 'python3-13',
+            'EMITTED_FACTS_SHA256': hashlib.sha256(self.facts.read_bytes()).hexdigest(),
+        }
+
+    def run_readback(self, changes=None):
+        return subprocess.run(
+            ['/bin/bash', '--noprofile', '--norc', '-e', '-o', 'pipefail',
+             '-c', step(document(), NAMES[6])['run']], cwd=self.root,
+            env={**self.env, **(changes or {})}, capture_output=True, text=True, timeout=10)
+
+    def test_matching_synthetic_outputs_emit_only_the_readback_receipt(self):
+        done = self.run_readback()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(json.loads(done.stdout), {
+            'record': 'cycle-facts-output-readback', 'schema_version': 1,
+            'outputs': {
+                'commit_sha': self.env['GITHUB_SHA'], 'unit': self.env['DISPATCH_UNIT'],
+                'facts_sha256': hashlib.sha256(self.facts.read_bytes()).hexdigest(),
+            },
+        })
+
+    def test_each_wrong_output_binding_refuses_without_a_receipt(self):
+        for key, value in {
+            'EMITTED_COMMIT_SHA': 'b' * 40, 'EMITTED_UNIT': 'go1-26',
+            'EMITTED_FACTS_SHA256': '0' * 64,
+        }.items():
+            with self.subTest(binding=key):
+                done = self.run_readback({key: value})
+                self.assertEqual(done.returncode, 3, done.stdout + done.stderr)
+                self.assertEqual(done.stdout, '')
+
+    def test_missing_facts_bytes_remain_an_io_failure_without_a_receipt(self):
+        self.facts.unlink()
+        done = self.run_readback()
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual(done.stdout, '')
 
 
 if __name__ == '__main__':

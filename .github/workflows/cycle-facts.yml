@@ -190,6 +190,36 @@ jobs:
               raise SystemExit(1)
           PY
 
+      - name: Read back facts step outputs
+        env:
+          EMITTED_COMMIT_SHA: ${{ steps.facts.outputs.commit_sha }}
+          EMITTED_UNIT: ${{ steps.facts.outputs.unit }}
+          EMITTED_FACTS_SHA256: ${{ steps.facts.outputs.facts_sha256 }}
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME
+          "$RUNNER_TEMP/cycle-facts-venv/bin/python" -I -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          expected = {
+              'commit_sha': os.environ['GITHUB_SHA'],
+              'unit': os.environ['DISPATCH_UNIT'],
+              'facts_sha256': hashlib.sha256((Path(os.environ['RUNNER_TEMP']) / 'cycle-facts/cycle-facts.json').read_bytes()).hexdigest(),
+          }
+          observed = {
+              'commit_sha': os.environ['EMITTED_COMMIT_SHA'],
+              'unit': os.environ['EMITTED_UNIT'],
+              'facts_sha256': os.environ['EMITTED_FACTS_SHA256'],
+          }
+          if observed != expected:
+              print('::error::Actions step outputs differ from the validated facts', file=sys.stderr)
+              raise SystemExit(3)
+          print(json.dumps({'record': 'cycle-facts-output-readback', 'schema_version': 1, 'outputs': observed}, sort_keys=True))
+          PY
+
       - name: Upload cycle facts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
