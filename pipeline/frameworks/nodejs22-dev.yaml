@@ -4,8 +4,12 @@
 include: distroless/runtime.yaml
 contents:
   packages:
-    - nodejs-22
+    - image-base-nodejs-22
     - npm
     # npm's scripts start with `#!/usr/bin/env node`; busybox provides
     # /usr/bin/env, otherwise npm fails with "bad interpreter".
     - busybox
+
+environment:
+  # O consumidor pode alterar a seleção de CAs ao sobrescrever NODE_OPTIONS.
+  NODE_OPTIONS: --use-openssl-ca

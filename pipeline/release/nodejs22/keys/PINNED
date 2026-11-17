@@ -1,0 +1,11 @@
+# Node.js release keys trusted by this lab: primary fingerprint, SHA-256 of the armored
+# file, file name. Nothing else is imported and no key server is asked.
+#
+# Fingerprints: README.md of nodejs/node at tag v22.23.5, section "Release keys"
+#   (both are listed there as primary keys of active releasers).
+# Key files: nodejs/release-keys, directory keys/, commit
+#   481637f813e912c4aa3622d7964ab426c97b8e8d, read on 2026-11-16.
+#
+# 5BE8... signed v22.23.5 (Antoine du Hamel). CC68... signed v22.23.2 (Marco Ippolito).
+5BE8A3F6C8A5C01D106C0AD820B1A390B168D356 5115095e2f8010c75da052ecb1cfb3af630e084f0f8daa93a863557b01b0f90a 5BE8A3F6C8A5C01D106C0AD820B1A390B168D356.asc
+CC68F5A3106FF448322E48ED27F5E38D5B0A215F e31e1aa40a8331f01d753cef475f7b9eab934fc25f5f0b36995bfd80bd66ad27 CC68F5A3106FF448322E48ED27F5E38D5B0A215F.asc

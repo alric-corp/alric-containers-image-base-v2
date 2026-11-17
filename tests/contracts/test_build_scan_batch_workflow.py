@@ -493,12 +493,17 @@ class SelectionTests(unittest.TestCase):
                          ['batch=false', 'batch=true', 'echo "batch=${batch}" >> "$GITHUB_OUTPUT"'])
 
 
+UPSTREAM_BUILD = 'Build the upstream runtime package when selected'
+UPSTREAM_SCAN = 'Check the upstream runtime identity and vulnerabilities'
+UPSTREAM_STEPS = (UPSTREAM_BUILD, UPSTREAM_SCAN)
+
+
 class OneUnitIsUnchangedTests(unittest.TestCase):
     """The regression: with one unit the workflow has the steps, the scan and the gate of the base."""
 
     def test_every_step_the_batch_did_not_need_has_the_bytes_of_the_base(self):
         names = [item['name'] for item in chain.steps(WORKFLOW, BUILD)]
-        self.assertEqual(sorted(names), sorted([name for _, name in OF_THE_BASE] + list(STEPS_THE_BATCH_CHANGED)))
+        self.assertEqual(sorted(names), sorted([name for _, name in OF_THE_BASE] + list(STEPS_THE_BATCH_CHANGED) + list(UPSTREAM_STEPS)))
         for (job, name), expected in OF_THE_BASE.items():
             with self.subTest(job=job, step=name):
                 self.assertEqual(sha256(step(job, name)), expected)
@@ -506,7 +511,7 @@ class OneUnitIsUnchangedTests(unittest.TestCase):
     def test_the_steps_are_the_ones_of_the_base_in_the_same_order_with_one_more(self):
         names = [item['name'] for item in chain.steps(WORKFLOW, BUILD)]
         self.assertEqual(names.index(SCAN_BATCH), names.index(SCAN_ONE) + 1)
-        self.assertEqual([name for name in names if name != SCAN_BATCH],
+        self.assertEqual([name for name in names if name not in (SCAN_BATCH, *UPSTREAM_STEPS)],
                          [CHECK, 'Check out the authorized commit', 'Confirm the checked-out commit', 'Set up Python',
                           'Install the pinned CLI (CL-17 §5)', RESOLVE, 'Set up QEMU for arm64',
                           'Record the melange version', 'Generate an ephemeral melange signing key',
@@ -555,6 +560,88 @@ class OneUnitIsUnchangedTests(unittest.TestCase):
                 self.assertEqual(runner.summary.read_text(encoding='utf-8'), '')
                 if code:
                     self.assertIn('::error::Trivy reported findings or failed; see the evidence artifact', found[1])
+
+
+UPSTREAM_GATE = r'''
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument('command', choices=('build', 'scan'))
+parser.add_argument('--members', required=True)
+parser.add_argument('--reports', required=True)
+args = parser.parse_args()
+members = Path(args.members).read_text(encoding='utf-8').splitlines()
+if not members:
+    sys.exit(2)
+with open(os.environ['CALLS'], 'a', encoding='utf-8') as calls:
+    calls.write('upstream ' + args.command + '\n')
+reports = Path(args.reports)
+reports.mkdir(parents=True)
+(reports / 'decision.json').write_text(json.dumps({'fixture': True, 'members': members}), encoding='utf-8')
+sys.exit(int(os.environ.get('UPSTREAM_EXIT', '0')))
+'''
+
+
+class UpstreamGateSequenceTests(unittest.TestCase):
+    """Run the actual shell steps: a complementary gate error cannot reach the digest output.
+
+    The helper here is a stand-in for its command interface; executable analysis belongs to
+    the helper's own tests. These cases verify the workflow's ordering and shell error handling.
+    """
+
+    def runner(self):
+        runner = Hosted(self)
+        runner.members(('nodejs22', 'nodejs22-dev'))
+        runner.workspace = Path(runner.directory.name)
+        (runner.pipeline / 'scripts' / 'node_gate.py').write_text(UPSTREAM_GATE, encoding='utf-8')
+        return runner
+
+    def test_the_source_check_precedes_image_build_and_the_gate_precedes_digest_recording(self):
+        names = [item['name'] for item in chain.steps(WORKFLOW, BUILD)]
+        self.assertLess(names.index('Build the reviewed CA anchors package (amd64 + arm64)'), names.index(UPSTREAM_BUILD))
+        self.assertLess(names.index(UPSTREAM_BUILD), names.index(BUILD_STEP))
+        self.assertLess(names.index(SCAN_ONE), names.index(UPSTREAM_SCAN))
+        self.assertLess(names.index(SCAN_BATCH), names.index(UPSTREAM_SCAN))
+        self.assertLess(names.index(UPSTREAM_SCAN), names.index(DIGESTS))
+        for name, command, reports in ((UPSTREAM_BUILD, 'build', 'node-source'),
+                                       (UPSTREAM_SCAN, 'scan', 'node-complement')):
+            with self.subTest(step=name):
+                item = step(BUILD, name)
+                self.assertNotIn('if', item)
+                self.assertNotIn('continue-on-error', item)
+                self.assertIn('node_gate.py" ' + command, item['run'])
+                self.assertIn('--members "$RUNNER_TEMP/factory-v2/unit/members"', item['run'])
+                self.assertIn('--reports "$GITHUB_WORKSPACE/pipeline/reports/' + reports + '"', item['run'])
+
+    def test_a_failed_source_check_stops_before_any_image_build(self):
+        script = step(BUILD, UPSTREAM_BUILD)['run'] + '\n' + step(BUILD, BUILD_STEP)['run']
+        for code in (0, 1, 2):
+            with self.subTest(helper_exit=code):
+                runner = self.runner()
+                result = runner.hosted(script, UPSTREAM_EXIT=str(code))
+                self.assertEqual(result[0], code, result)
+                self.assertEqual(runner.called()[0], 'upstream build')
+                self.assertEqual(any(call.startswith('apko ') for call in runner.called()), code == 0)
+                if code:
+                    self.assertEqual(runner.called(), ['upstream build'])
+
+    def test_a_failed_gate_keeps_its_evidence_and_never_records_a_digest(self):
+        script = step(BUILD, UPSTREAM_SCAN)['run'] + '\n' + step(BUILD, DIGESTS)['run']
+        for code in (0, 1, 2):
+            with self.subTest(helper_exit=code):
+                runner = self.runner()
+                result = runner.hosted(script, UPSTREAM_EXIT=str(code))
+                self.assertEqual(result[0], code, result)
+                self.assertEqual(runner.called()[0], 'upstream scan')
+                self.assertIn('node-complement/decision.json', runner.written())
+                self.assertEqual(bool(runner.outputs().get('digests')), code == 0)
+                if code:
+                    self.assertEqual(runner.called(), ['upstream scan'])
+                    self.assertEqual(runner.summary.read_text(encoding='utf-8'), '')
 
 
 class BatchScanTests(unittest.TestCase):

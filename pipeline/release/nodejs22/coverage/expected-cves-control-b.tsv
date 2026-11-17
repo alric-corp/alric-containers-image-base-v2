@@ -1,0 +1,42 @@
+# CVEs expected in control B: the official Node.js v22.23.2 binary for Linux (x64 and arm64).
+# Written and committed BEFORE any scanner ran on the controls.
+#
+# Source: doc/changelogs/CHANGELOG_V22.md of nodejs/node at tag v22.23.5, sections
+# "Version 22.23.5" (2026-11-11) and "Version 22.23.4" (2026-10-21). These are the CVEs
+# upstream fixed after v22.23.2 and up to v22.23.5. Version 22.23.3 lists no CVE.
+# Severity is the one the changelog prints; v22.23.4 prints none.
+#
+# Applicability. None of the 21 is tied by its changelog title to Windows or macOS: all
+# are in cross-platform core code or in a bundled dependency, so the platform of the
+# control does not exclude any. Three limits of this list, stated before the measurement:
+#   1. The changelog says where a CVE was fixed, not where it was introduced. A CVE fixed
+#      in v22.23.5 could in principle have entered after v22.23.2; only the advisory range
+#      settles that, and a scanner that omits such a CVE on v22.23.2 would be right.
+#   2. Reachability is not platform applicability. The "permission" entries need the
+#      permission model enabled; CVE-2026-106074 needs a startup snapshot.
+#   3. CVE-2026-111497 is in the bundled brotli. It applies to the official binary, which
+#      links brotli statically, and not to a build that uses a shared brotli.
+# The corrected candidate (control C, v22.23.5) must show none of them.
+#
+# cve	fixed_in	severity	area	note
+CVE-2026-123863	22.23.5	High	http2	cross-platform core
+CVE-2026-123864	22.23.5	High	tls,http	cross-platform core
+CVE-2026-123865	22.23.5	High	http2	cross-platform core
+CVE-2026-123866	22.23.5	High	http2	cross-platform core
+CVE-2026-123872	22.23.5	High	tls	cross-platform core
+CVE-2026-123874	22.23.5	High	http2	cross-platform core
+CVE-2026-123828	22.23.5	Medium	http2	cross-platform core
+CVE-2026-123867	22.23.5	Medium	tls	cross-platform core
+CVE-2026-123868	22.23.5	Medium	http2	cross-platform core
+CVE-2026-123871	22.23.5	Medium	http	cross-platform core
+CVE-2026-123875	22.23.5	Medium	http2	cross-platform core
+CVE-2026-123877	22.23.5	Medium	https	cross-platform core
+CVE-2026-123829	22.23.5	Low	permission	needs the permission model enabled
+CVE-2026-123862	22.23.5	Low	zlib	cross-platform core
+CVE-2026-123873	22.23.5	Low	permission	needs the permission model enabled
+CVE-2026-105481	22.23.4	-	http	cross-platform core
+CVE-2026-105482	22.23.4	-	dns	cross-platform core
+CVE-2026-106069	22.23.4	-	tls	cross-platform core
+CVE-2026-106073	22.23.4	-	permission	needs the permission model enabled
+CVE-2026-106074	22.23.4	-	crypto	needs a startup snapshot
+CVE-2026-111497	22.23.4	-	deps/brotli	bundled brotli of the official binary

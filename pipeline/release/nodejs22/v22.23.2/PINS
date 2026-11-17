@@ -1,0 +1,10 @@
+# Node.js v22.23.2: the vulnerable upstream release, control B. Never published.
+# Source: https://nodejs.org/dist/v22.23.2/
+#
+# Same fields as release/v22.23.5/PINS.
+version 22.23.2
+signer CC68F5A3106FF448322E48ED27F5E38D5B0A215F
+tarball node-v22.23.2-linux-x64.tar.xz d60acfe00a2932254bb0ad20e01b0d74397a0875595de719654b214f4b03f307
+tarball node-v22.23.2-linux-arm64.tar.xz fff4078c5def658577f92c88db7db3bc0072924bfb93fe52c1e744a54e94abb8
+binary x86_64 3517c2df0b2f8cd7f422b4b8450ef81c6889f08eb03e281d6de9079b15e6a327
+binary aarch64 1a638b0fe2b68da0489276aca95526c5122fc61ba54d6a2d0d00c1c92ab7b876

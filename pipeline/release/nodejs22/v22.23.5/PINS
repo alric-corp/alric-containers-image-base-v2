@@ -1,0 +1,13 @@
+# Node.js v22.23.5 (2026-11-11, security release): the corrected candidate, control C.
+# Source: https://nodejs.org/dist/v22.23.5/
+#
+# "signer" is the primary fingerprint that must have signed SHASUMS256.txt.
+# "tarball" lines must equal the signed manifest. "binary" lines are the SHA-256 of
+# bin/node inside each verified tarball; scripts/derive-binary-hash.sh recomputes them.
+version 22.23.5
+signer 5BE8A3F6C8A5C01D106C0AD820B1A390B168D356
+tarball node-v22.23.5-linux-x64.tar.xz cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8
+tarball node-v22.23.5-linux-arm64.tar.xz 2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09
+tarball node-v22.23.5-headers.tar.xz ca152fdc8599c56eb2d1c44c58f5abf6dc97a69cddf94edcface9f727f608e1d
+binary x86_64 2f822d544601dfff107f57d945b649d15c5bf6302595735a6bd9cdc7ee9669bd
+binary aarch64 bb71f797d1b3d156d012c59b152c413cf7d4940156cafcde28f1731201ceaf1c

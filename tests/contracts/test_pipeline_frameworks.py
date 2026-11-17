@@ -17,7 +17,7 @@ FRAMEWORKS = PIPELINE / 'frameworks'
 UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs22', 'nodejs24', 'python3-13', 'python3-14')
 IMAGES = tuple(name for unit in UNITS for name in (unit, f'{unit}-dev'))
 JAVA = frozenset({'java21', 'java25'})
-LANGUAGE = frozenset({'nodejs-22', 'nodejs-24', 'python-3.13', 'python-3.14'})
+LANGUAGE = frozenset({'image-base-nodejs-22', 'nodejs-24', 'python-3.13', 'python-3.14'})
 _INCLUDE = re.compile(r'include: (\S+)')
 _ITEM = re.compile(r'- (\S+)')
 
@@ -91,7 +91,7 @@ class LanguagePackageTests(unittest.TestCase):
 
     def test_the_language_package_of_each_run_variant(self):
         # The rule above holds only if the reader finds the packages; these are the run variants that have one.
-        expected = {'nodejs22': ['nodejs-22'], 'nodejs24': ['nodejs-24'], 'python3-13': ['python-3.13'],
+        expected = {'nodejs22': ['image-base-nodejs-22'], 'nodejs24': ['nodejs-24'], 'python3-13': ['python-3.13'],
                     'python3-14': ['python-3.14']}
         for unit in UNITS:
             with self.subTest(unit=unit):
@@ -102,9 +102,19 @@ class LineReaderTests(unittest.TestCase):
     def test_the_reader_skips_comments_and_stops_at_the_block_end(self):
         self.assertEqual(packages('go1-26'), [])
         self.assertEqual(packages('go1-26-dev'), ['go-1.26', 'busybox'])
-        self.assertEqual(packages('nodejs22-dev'), ['nodejs-22', 'npm', 'busybox'])  # a comment between the items
+        self.assertEqual(packages('nodejs22-dev'), ['image-base-nodejs-22', 'npm', 'busybox'])  # a comment between the items
         self.assertEqual(packages('java21'), ['openjdk-21-jre'])  # an environment block after the list
         self.assertEqual(includes('java21-dev'), ['distroless/java.yaml'])
+
+
+class NodeCertificateTests(unittest.TestCase):
+    def test_both_node22_members_use_the_openssl_ca_store(self):
+        for name in ('nodejs22', 'nodejs22-dev'):
+            with self.subTest(image=name):
+                text = '\n'.join(lines(name))
+                self.assertEqual(text.count('\nenvironment:\n'), 1)
+                self.assertIn('\n  NODE_OPTIONS: --use-openssl-ca\n', text + '\n')
+                self.assertNotIn('nodejs-22', packages(name))
 
 
 if __name__ == '__main__':

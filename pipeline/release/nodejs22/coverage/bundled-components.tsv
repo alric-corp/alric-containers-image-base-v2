@@ -1,0 +1,34 @@
+# Components bundled inside the official Node.js binary, by the key process.versions uses,
+# and the identifier under which a vulnerability database would know each one.
+#
+# This mapping is the lab's own judgment, written to MEASURE what a scanner would say; it is
+# not an SBOM of record and proves no coverage. Limits, per line or in general:
+#   - the version comes from the running binary (process.versions), not from a scanner;
+#   - upstream Node may carry a fix without changing the version string of a dependency
+#     (v22.23.4 patched brotli 1.1.0 in place), so a version match can be a false positive;
+#   - a dependency CVE reaches Node only where Node exposes the affected code, so a match is
+#     a candidate to assess, never a finding of the image by itself;
+#   - "-" means no usable identifier is known to the lab: the component stays uncovered.
+#
+# key	identifier (the version is appended)	note
+openssl	cpe:2.3:a:openssl:openssl:{version}:*:*:*:*:*:*:*	statically linked
+ares	cpe:2.3:a:c-ares:c-ares:{version}:*:*:*:*:*:*:*	statically linked
+brotli	cpe:2.3:a:google:brotli:{version}:*:*:*:*:*:*:*	statically linked; patched in place by upstream
+nghttp2	cpe:2.3:a:nghttp2:nghttp2:{version}:*:*:*:*:*:*:*	statically linked
+uv	cpe:2.3:a:libuv:libuv:{version}:*:*:*:*:*:*:*	statically linked
+zlib	cpe:2.3:a:zlib:zlib:{version}:*:*:*:*:*:*:*	Chromium fork; the suffix after "-" is dropped
+icu	cpe:2.3:a:unicode:international_components_for_unicode:{version}:*:*:*:*:*:*:*	full data, statically linked
+sqlite	cpe:2.3:a:sqlite:sqlite:{version}:*:*:*:*:*:*:*	statically linked
+zstd	cpe:2.3:a:facebook:zstandard:{version}:*:*:*:*:*:*:*	statically linked
+llhttp	cpe:2.3:a:llhttp:llhttp:{version}:*:*:*:*:*:*:*	statically linked
+simdjson	cpe:2.3:a:simdjson:simdjson:{version}:*:*:*:*:*:*:*	statically linked
+ada	cpe:2.3:a:ada-url:ada:{version}:*:*:*:*:*:*:*	statically linked
+undici	pkg:npm/undici@{version}	JavaScript, compiled into the binary
+acorn	pkg:npm/acorn@{version}	JavaScript, compiled into the binary
+cjs_module_lexer	pkg:npm/cjs-module-lexer@{version}	JavaScript, compiled into the binary
+amaro	pkg:npm/amaro@{version}	JavaScript, compiled into the binary
+v8	-	V8 CVEs are filed against Chrome; a Node V8 version with backports maps to no range
+simdutf	-	no identifier known to the lab
+nbytes	-	no identifier known to the lab
+ncrypto	-	no identifier known to the lab
+uvwasi	-	no identifier known to the lab
