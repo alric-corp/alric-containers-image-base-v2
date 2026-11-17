@@ -4,13 +4,14 @@
 Usage (reads three files, writes one JSON report, runs nothing)::
 
     python pipeline/scripts/cycle_composition.py --candidates CANDIDATES.json --plan PLAN.json \
-        --results RESULTS.json [--out REPORT.json]
+        --current-plan CURRENT.json --results RESULTS.json [--out REPORT.json]
 
 Each part of the cycle was written alone and consumes its own format. This module is the
 translation between them, and only that: every link is explicit and can be refused, and what
 has no translation is a refusal with a code, never a guess. It is pure: no network, no AWS, no
 subprocess, no clock, and no file but the ones named above. It dispatches nothing and reads no
 service; the adapter document it writes is input for the dry-run preparation of the adapter.
+Nothing it writes is an authorization, and nothing it writes says that a gate passed.
 
 The links, and where each one stops:
 
@@ -30,19 +31,39 @@ The links, and where each one stops:
   proven results); an action pending for the operator (the approval and the promotion, which
   are never prepared as if they were authorized); or a result to observe (scan and publish,
   which come from the run of the build and are not dispatches).
-* observer -> results of the core. NOT COMPOSED here: the observer has no implementation
-  report and no review request yet. The results this module takes are in the interface of the
-  core, whoever wrote them.
+* observer -> results of the core. NOT COMPOSED here: the observer of the cycle has no approved
+  successor yet. The results this module takes are in the interface of the core, whoever wrote
+  them. What an observation says of release and block enters the inputs of the resolver through
+  execution_plan_inputs.py, not here.
 
-What stops a plan of the resolver today, by decision and not by accident:
+The seven stop conditions of the resolver, and who enforces each (STOP_DECISIONS):
 
-* a stop condition with no decided translation. The core enforces five; the resolver names
-  seven. The other two are refused until the Owner decides who enforces each (STOP_DECISIONS);
-* a stage with a binding that selects one member of the digests. The core binds the digests of
-  all the members of a unit; the independent read the resolver plans runs on inspect-dev.yml
-  with one digest per input, which the core cannot express and the adapter does not admit;
-* a stage the resolver marks with an interface gap, or one whose way of running is not the one
-  the core assumes (one run for build, scan and publish; every dispatch pending for someone).
+* the five the core knows are enforced by the core, on the results it is given;
+* SOURCE_OR_POLICY_DRIFT_REPLAN is enforced here (current_basis). The caller hands in a second
+  plan, resolved by the same resolver on the reads of now: the commit to build now, its facts,
+  the policy, the monitor and the support of now. For each unit the plan selected, the basis
+  of the two plans is compared, name by name. A unit whose basis is the same goes on; one whose
+  basis differs, whose members differ, that the current plan cannot give a basis to, or that
+  the current plan blocks, is stopped: nothing is prepared, pending or observed for it, and it
+  is listed with what changed. The commit of the two plans may differ: a new commit that leaves
+  the materials of a unit as they were is not a drift of that unit. What holds this: a
+  comparison of two documents of the caller. Not covered: that the second plan is of now (no
+  clock is read; the report names the run of the source fact of each side, and says when the
+  two are the same read), and a change after this comparison: it is repeated, by running this
+  again with a newer plan, before any effect;
+* CURRENT_TRUST_AND_SCAN_EVIDENCE_REQUIRED is enforced by the gates of the workflows, when they
+  run. Here it is written as a requirement of every unit carried, always REQUIRED and never
+  verified: a scan the resolver read as PASSED does not change it.
+
+What still stops a plan of the resolver, by decision and not by accident:
+
+* a stop condition with no decision, or a plan that does not name one of the seven;
+* a stage with a binding that selects one member of the digests, which has no form in the core;
+* a stage the resolver marks with an interface gap. The independent read has one when the
+  caller did not give the resolver the commit of the reader workflow; that commit is a role of
+  its own (the sha input and the workflow_sha of that stage) and is never taken from the source;
+* a stage whose way of running is not the one the core assumes (one run for build, scan and
+  publish; every dispatch pending for someone).
 
 Exit 0: composition produced. Exit 3: a link refused; the report says which link, the code and
 where. Exit 2: wrong usage, or the --out file cannot be created (it is never overwritten).
@@ -75,15 +96,19 @@ adapter = _sibling('cycle_actions_adapter')
 # ---- what this composition is written against, and what it decided ----------------------------
 SCHEMA_VERSION = 1
 CANDIDATES = {
-    'plan_resolver': '2fec1bba1aba357f79d5a510e5d6306b0ce56c82',
+    'plan_resolver': '189f6572ea626dbb6b7a1252ade0d265fe5d9a2c',
     'orchestrator': '45573a4b1aa6d4fec320345422bec4f82fbc5361',
-    'actions_adapter': '3857b83721309d53f5f7f5a98ac4b276b0f44f72',
+    'actions_adapter': 'c1466a831fbe300a304a3ea6802b451640281110',
 }
-NOT_COMPOSED = {'observer': 'no implementation report and no review request yet; the results are taken in the '
-                            'interface of the core'}
+NOT_COMPOSED = {'observer': 'no approved successor yet; the results are taken in the interface of the core'}
 
 # The stop conditions the resolver names, each with who enforces it. Only decided ones are here.
-STOP_DECISIONS = {name: 'ORCHESTRATOR' for name in core.STOPS}
+DRIFT, EVIDENCE = 'SOURCE_OR_POLICY_DRIFT_REPLAN', 'CURRENT_TRUST_AND_SCAN_EVIDENCE_REQUIRED'
+STOP_DECISIONS = {**{name: 'ORCHESTRATOR' for name in core.STOPS}, DRIFT: 'COMPOSITION', EVIDENCE: 'WORKFLOW_GATES'}
+ENFORCERS = ('ORCHESTRATOR', 'COMPOSITION', 'WORKFLOW_GATES')
+# What the resolver calls the basis of a unit: what it was selected on. A drift is a difference in one of these.
+BASIS = ('source', 'components', 'reevaluation', 'policy', 'monitor', 'support')
+READER_STAGE = 'independent_read'
 
 # The format of the resolver this module consumes, declared once. Another version or field is refused.
 PLAN_SCHEMA_VERSION = 1
@@ -115,8 +140,11 @@ DIFFERENCES = (
                        'build, scan and publish are one run, each stage follows the one before, every dispatch is '
                        'pending for someone and the approval is of the Owner; anything else refuses'),
     ('commit of a stage', 'workflow_sha of a stage is not carried: the core records the commit each workflow ran '
-                          'at from the results and does not require it to be the source'),
-    ('interface gap', 'a stage the resolver marks with a gap refuses the plan'),
+                          'at from the results and does not require it to be the source; for the independent read '
+                          'it has to be a commit and the sha input of that stage, the commit of the reader workflow, '
+                          'which is a role of its own and is never taken from the source'),
+    ('interface gap', 'a stage the resolver marks with a gap refuses the plan; the independent read has one when '
+                      'the commit of the reader workflow was not given to the resolver'),
     ('empty input', 'an input the resolver writes as the empty text is an input that is not given: it is not '
                     'carried, as the adapter does not send it; the core takes no empty text'),
     ('not consumed', 'mode, window, config_sha256, the hashes and origins of catalog, policy, support and previous '
@@ -159,9 +187,11 @@ def check_candidates(declared):
 def _stops(listed, decisions, where):
     _require(type(listed) is list and all(type(name) is str for name in listed), 'plan', 'STOP_ON', where)
     for name in sorted(listed):
-        _require(name in decisions, 'plan', 'STOP_CONDITION_NOT_DECIDED', f'{where} {core._label(name)}')
+        _require(decisions.get(name) in ENFORCERS, 'plan', 'STOP_CONDITION_NOT_DECIDED', f'{where} {core._label(name)}')
     carried = sorted(name for name in set(listed) if decisions[name] == 'ORCHESTRATOR')
     _require(carried == sorted(core.STOPS), 'plan', 'STOP_CONDITION_OF_THE_CORE_MISSING', where)
+    for name in sorted(decisions):
+        _require(name in listed, 'plan', 'STOP_CONDITION_OF_THE_PLAN_MISSING', f'{where} {core._label(name)}')
 
 
 def _stage(value, index, unit, decisions):
@@ -178,6 +208,9 @@ def _stage(value, index, unit, decisions):
     _require(type(value['bindings']) is dict and all(type(name) is str for name in value['bindings']),
              'plan', 'BINDINGS', where)
     _require(type(value['inputs']) is dict, 'plan', 'INPUTS', where)
+    if stage == READER_STAGE:
+        _require(type(value['workflow_sha']) is str and core.SHA.fullmatch(value['workflow_sha']) is not None
+                 and value['inputs'].get('sha') == value['workflow_sha'], 'plan', 'READER_WORKFLOW_SHA', where)
     bindings = {}
     for name in sorted(value['bindings']):
         place = f'{where} binding {core._label(name)}'
@@ -226,6 +259,87 @@ def to_core_plan(plan, decisions=None):
     return translated, sorted(left, key=lambda item: item['unit'])
 
 
+def _basis(link, unit):
+    """The basis the resolver gave a unit: the six hashes, or None when it could not form one."""
+    basis, where = unit['basis'], f"unit {core._label(unit['unit'])}"
+    if basis is None:
+        return None
+    _keys(link, basis, BASIS, f'{where} basis')
+    _require(all(type(basis[name]) is str and core.HASH.fullmatch(basis[name]) is not None for name in BASIS),
+             link, 'BASIS', where)
+    return basis
+
+
+def _material_reads(unit):
+    """The run that read each material fact of a unit, as its plan names it; None for one it does not name."""
+    facts = unit['origin'].get('facts') if type(unit['origin']) is dict else None
+    reads = {}
+    for name in BASIS[:3]:
+        fact = facts.get(name) if type(facts) is dict else None
+        origin = fact.get('origin') if type(fact) is dict else None
+        reads[name] = origin if type(origin) is dict else None
+    return reads
+
+
+def _units_of_now(current, plan):
+    """The second plan as far as it is read here: its format, and its units by name."""
+    _keys('current', current, PLAN_KEYS, 'current')
+    _require(type(current['schema_version']) is int and current['schema_version'] == PLAN_SCHEMA_VERSION,
+             'current', 'SCHEMA_VERSION', 'current.schema_version')
+    _require(current['mode'] == 'plan-only', 'current', 'MODE', 'current.mode')
+    _require(current['environment'] == plan['environment'], 'current', 'ENVIRONMENT', 'current.environment')
+    _require(type(current['source_sha']) is str and core.SHA.fullmatch(current['source_sha']) is not None,
+             'current', 'SOURCE_SHA', 'current.source_sha')
+    _require(type(current['units']) is list, 'current', 'UNITS', 'current.units')
+    found = {}
+    for unit in current['units']:
+        _keys('current', unit, UNIT_KEYS, 'unit ?')
+        _require(type(unit['unit']) is str and unit['unit'] not in found, 'current', 'UNIT', 'unit ?')
+        _require(type(unit['blockers']) is list and all(type(code) is str for code in unit['blockers'])
+                 and type(unit['missing']) is list and all(type(text) is str for text in unit['missing']),
+                 'current', 'UNIT', f"unit {core._label(unit['unit'])}")
+        found[unit['unit']] = unit
+    return found
+
+
+def current_basis(plan, current):
+    """For each unit the plan selected: whether the plan resolved on the reads of now still has its basis.
+
+    A verdict with a stop holds the unit; SAME_BASIS, with no stop, is the only one that lets it go on.
+    """
+    now = _units_of_now(current, plan)
+    verdicts = []
+    for unit in plan['units']:
+        if unit['selected'] is not True:
+            continue
+        planned = _basis('plan', unit)
+        _require(planned is not None, 'plan', 'BASIS', f"unit {core._label(unit['unit'])}")
+        verdict = {'unit': unit['unit'], 'verdict': 'UNIT_NOT_IN_THE_CURRENT_PLAN', 'stop': DRIFT, 'changed': [],
+                   'planned_at': plan['source_sha'], 'current_at': current['source_sha'],
+                   'planned_reads': _material_reads(unit), 'current_reads': None, 'same_read': False,
+                   'current_missing': []}
+        other = now.get(unit['unit'])
+        if other is not None:
+            basis, reads = _basis('current', other), _material_reads(other)
+            verdict.update(current_reads=reads, current_missing=sorted(other['missing']),
+                           same_read=None not in reads.values() and reads == verdict['planned_reads'])
+            if other['members'] != unit['members']:
+                verdict.update(verdict='MEMBERS_CHANGED', changed=['members'])
+            elif basis is None:
+                verdict.update(verdict='CURRENT_BASIS_ABSENT')
+            elif any(read is None or read.get('sha') != current['source_sha'] for read in reads.values()):
+                verdict.update(verdict='CURRENT_FACTS_NOT_OF_THE_CURRENT_COMMIT')
+            elif basis != planned:
+                verdict.update(verdict='BASIS_CHANGED', changed=[name for name in BASIS if basis[name] != planned[name]])
+            elif other['blockers']:
+                verdict.update(verdict='BLOCKED_IN_THE_CURRENT_PLAN', stop='BLOCKED_UNIT_NO_CHAIN',
+                               changed=sorted(other['blockers']))
+            else:
+                verdict.update(verdict='SAME_BASIS', stop=None)
+        verdicts.append(verdict)
+    return verdicts
+
+
 def _input(name, bound):
     """The value of one bound input for an operation: one text for all the units it covers."""
     values = [binding['value'] for binding in bound]
@@ -235,8 +349,11 @@ def _input(name, bound):
     return values[0]
 
 
-def next_steps(plan, results):
-    """The core run on its plan and the results, and its actions as what each one is for the adapter."""
+def next_steps(plan, results, stopped=()):
+    """The core run on its plan and the results, and its actions as what each one is for the adapter.
+
+    stopped names the units this composition holds: an operation that covers one of them is not offered.
+    """
     report = core.orchestrate(plan, results)
     _require(report['accepted'], 'core', f"CORE_REFUSES_{(report['refusal'] or {}).get('code')}",
              (report['refusal'] or {}).get('where'))
@@ -244,12 +361,14 @@ def next_steps(plan, results):
     for unit in report['units']:
         if unit['next_action'] is not None:
             actions.setdefault(unit['next_action']['operation_key'], []).append(unit['next_action'])
-    steps, pending, observe = [], [], []
+    steps, pending, observe, held = [], [], [], []
     order = sorted(actions, key=lambda key: (core.STAGES.index(actions[key][0]['stage']), actions[key][0]['units']))
     for key in order:
         first = actions[key][0]
         entry = {'operation_key': key, 'stage': first['stage'], 'workflow': first['workflow'], 'units': first['units']}
-        if first['action'] == 'COLLECT_RESULT':
+        if any(unit in stopped for unit in first['units']):
+            held.append(entry)
+        elif first['action'] == 'COLLECT_RESULT':
             observe.append({**entry, 'run_id': first['previous']['run_id'], 'attempt': first['previous']['attempt']})
         elif first['stage'] in ('approve', 'promote'):
             pending.append({**entry, 'requires': first['requires']})
@@ -268,7 +387,7 @@ def next_steps(plan, results):
     return {'report': report, 'adapter_document': document,
             'prepared': [{'operation_key': item['operation_key'], 'stage': item['stage'],
                           'units': item['step']['units'], 'workflow': item['step']['workflow']} for item in steps],
-            'pending_for_the_operator': pending, 'to_observe': observe}
+            'pending_for_the_operator': pending, 'to_observe': observe, 'not_offered': held}
 
 
 def _digest(value):
@@ -282,27 +401,36 @@ def _digest_of_results(results):
     return _digest(results)
 
 
-def compose(declared, plan, results, decisions=None):
+def compose(declared, plan, current, results, decisions=None):
     """The whole composition as plain data; a link that cannot be made is a refusal, never an exception."""
     document = {'record': 'cycle-composition', 'schema_version': SCHEMA_VERSION, 'accepted': False, 'refusal': None,
                 'candidates': dict(CANDIDATES), 'not_composed': dict(NOT_COMPOSED),
                 'differences': [{'difference': name, 'decision': decision} for name, decision in DIFFERENCES],
                 'stop_conditions': {name: STOP_DECISIONS[name] for name in sorted(STOP_DECISIONS)},
-                'inputs': None, 'units_not_carried': [], 'core_plan': None, 'core_report': None,
-                'adapter_document': None, 'prepared': [], 'pending_for_the_operator': [], 'to_observe': []}
+                'inputs': None, 'units_not_carried': [], 'current_basis': [], 'stopped_by_the_composition': [],
+                'requirements': [], 'core_plan': None, 'core_report': None, 'adapter_document': None, 'prepared': [],
+                'pending_for_the_operator': [], 'to_observe': [], 'not_offered': []}
     try:
         check_candidates(declared)
         translated, left = to_core_plan(plan, decisions)
-        document['inputs'] = {'plan_sha256': _digest(plan), 'results_sha256': _digest_of_results(results),
-                              'core_plan_sha256': _digest(translated)}
+        verdicts = current_basis(plan, current)
+        document['inputs'] = {'plan_sha256': _digest(plan), 'current_plan_sha256': _digest(current),
+                              'results_sha256': _digest_of_results(results), 'core_plan_sha256': _digest(translated)}
         document['units_not_carried'], document['core_plan'] = left, translated
-        found = next_steps(translated, results)
+        document['current_basis'] = verdicts
+        document['stopped_by_the_composition'] = [
+            {'unit': verdict['unit'], 'stop': verdict['stop'], 'verdict': verdict['verdict'], 'changed': verdict['changed']}
+            for verdict in verdicts if verdict['stop'] is not None]
+        # A requirement of the gates, written for every unit carried with a chain; nothing here verifies it.
+        document['requirements'] = [{'unit': verdict['unit'], 'requirement': EVIDENCE, 'enforced_by': STOP_DECISIONS[EVIDENCE],
+                                     'state': 'REQUIRED', 'verified_here': False} for verdict in verdicts]
+        found = next_steps(translated, results, [item['unit'] for item in document['stopped_by_the_composition']])
     except Refused as refusal:
         document['refusal'] = {'link': refusal.link, 'code': refusal.code, 'where': refusal.where}
         return document
     document.update(accepted=True, core_report=found['report'], adapter_document=found['adapter_document'],
                     prepared=found['prepared'], pending_for_the_operator=found['pending_for_the_operator'],
-                    to_observe=found['to_observe'])
+                    to_observe=found['to_observe'], not_offered=found['not_offered'])
     return document
 
 
@@ -317,9 +445,12 @@ def main(argv=None, *, stdout=None, stderr=None):
     stdout, stderr = stdout or sys.stdout, stderr or sys.stderr
     parser = argparse.ArgumentParser(
         prog='cycle_composition.py',
-        description='Composes the plan of the resolver, the orchestrator core and the Actions adapter. Runs nothing.')
+        description='Composes the plan of the resolver, the orchestrator core and the Actions adapter. Runs nothing.',
+        allow_abbrev=False)
     parser.add_argument('--candidates', required=True, help='the commit of each component the caller runs, JSON')
     parser.add_argument('--plan', required=True, help='plan of the resolver, JSON')
+    parser.add_argument('--current-plan', required=True,
+                        help='plan of the resolver on the reads of now, JSON: what the basis of each unit is compared with')
     parser.add_argument('--results', required=True, help='results in the interface of the core, JSON')
     parser.add_argument('--out', help='file to create with the report; default is the standard output')
     try:
@@ -327,9 +458,10 @@ def main(argv=None, *, stdout=None, stderr=None):
     except SystemExit as stop:
         return stop.code if type(stop.code) is int else 2
     try:
-        report = compose(_load(args.candidates, 'candidates'), _load(args.plan, 'plan'), _load(args.results, 'results'))
+        report = compose(_load(args.candidates, 'candidates'), _load(args.plan, 'plan'),
+                         _load(args.current_plan, 'current'), _load(args.results, 'results'))
     except Refused as refusal:
-        report = compose({}, {}, {})
+        report = compose({}, {}, {}, {})
         report['refusal'] = {'link': refusal.link, 'code': refusal.code, 'where': refusal.where}
     text = core.canonical(report)
     if args.out is None:
