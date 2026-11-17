@@ -1,6 +1,7 @@
 """Freshness rejects missing, stale, truncated, invalid or unauthenticated upstream data."""
 from datetime import datetime, timezone
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -85,6 +86,75 @@ class NodeFreshnessTests(unittest.TestCase):
         self.assertEqual(receipt["result"], "INDETERMINATE")
         self.assertNotIn("latest_version", receipt)
         self.assertEqual(receipt["verification_exit"], 1)
+
+
+    def capture_fixture(self, name, returncode=0, stdout=None):
+        """Valid candidate bodies isolate subprocess status and signer proof decisions."""
+        signer = 'A' * 40
+        if stdout is None:
+            stdout = 'verified-signer ' + signer + '\nRESULT PASS\n'
+        manifest = ('\n'.join('a' * 64 + f'  node-v22.23.5-linux-{arch}.tar.xz'
+                              for arch in ('x64', 'arm64')) + '\n').encode()
+        bodies = {freshness.BASE + 'index.json': json.dumps(INDEX).encode(),
+                  freshness.BASE + 'latest-v22.x/SHASUMS256.txt': manifest,
+                  freshness.BASE + 'latest-v22.x/SHASUMS256.txt.sig': b'fixture detached signature'}
+        with patch.object(freshness, '_fetch', side_effect=lambda url, limit: bodies[url]), \
+                patch.object(freshness.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                    [], returncode, stdout, 'fixture verifier stderr')):
+            return freshness.capture(self.root / name, self.root)
+
+    def test_nonzero_verification_rejects_even_plausible_success_output(self):
+        valid = self.capture_fixture('valid-status')
+        self.assertEqual(valid['result'], 'CAPTURED', valid)
+        self.assertEqual(freshness.evaluate_capture(valid, '22.23.5')['result'], 'CURRENT')
+        receipt = self.capture_fixture('failed-status', returncode=1)
+        self.assertEqual(receipt['result'], 'INDETERMINATE', receipt)
+        self.assertEqual(receipt['verification_exit'], 1)
+        self.assertIn('signature rejected', receipt['reason'])
+        self.assertNotIn('latest_version', receipt)
+        self.assertFalse((self.root / 'failed-status/latest/PINS').exists())
+        self.assertEqual(freshness.evaluate_capture(receipt, '22.23.5')['result'], 'INDETERMINATE')
+
+    def test_zero_verification_requires_one_signer_and_pass_proof(self):
+        valid = self.capture_fixture('valid-proof')
+        self.assertEqual(valid['result'], 'CAPTURED', valid)
+        self.assertEqual(freshness.evaluate_capture(valid, '22.23.5')['result'], 'CURRENT')
+        signer = 'verified-signer ' + 'A' * 40 + '\n'
+        for name, stdout in (('missing-signer', 'RESULT PASS\n'),
+                             ('missing-pass', signer),
+                             ('duplicate-signer', signer + signer + 'RESULT PASS\n')):
+            with self.subTest(proof=name):
+                receipt = self.capture_fixture(name, stdout=stdout)
+                self.assertEqual(receipt['result'], 'INDETERMINATE', receipt)
+                self.assertEqual(receipt['verification_exit'], 0)
+                self.assertIn('one pinned signer', receipt['reason'])
+                self.assertNotIn('latest_version', receipt)
+                self.assertFalse((self.root / name / 'latest/PINS').exists())
+                self.assertEqual(freshness.evaluate_capture(receipt, '22.23.5')['result'], 'INDETERMINATE')
+
+    def test_http_status_is_checked_even_with_valid_origin_and_candidate_body(self):
+        class Response(io.BytesIO):
+            def __init__(self, status):
+                super().__init__(json.dumps(INDEX).encode())
+                self.status = status
+
+            def geturl(self):
+                return freshness.BASE + 'index.json'
+
+        with patch.object(freshness.urllib.request, 'urlopen', return_value=Response(200)):
+            self.assertEqual(json.loads(freshness._fetch(freshness.BASE + 'index.json', 65536)), INDEX)
+        for status in (204, 206, 301, 503):
+            with self.subTest(http_status=status):
+                with patch.object(freshness.urllib.request, 'urlopen', return_value=Response(status)):
+                    with self.assertRaisesRegex(ValueError, 'origin or status'):
+                        freshness._fetch(freshness.BASE + 'index.json', 65536)
+                with patch.object(freshness.urllib.request, 'urlopen', return_value=Response(status)), \
+                        patch.object(freshness.subprocess, 'run') as verification:
+                    receipt = freshness.capture(self.root / ('http-' + str(status)), self.root)
+                self.assertEqual(receipt['result'], 'INDETERMINATE', receipt)
+                self.assertIn('origin or status', receipt['reason'])
+                self.assertNotIn('latest_version', receipt)
+                verification.assert_not_called()
 
     def test_manifest_requires_unique_version_and_supported_tarballs(self):
         good = "\n".join("a" * 64 + f"  node-v22.23.5-linux-{arch}.tar.xz" for arch in ("x64", "arm64"))
