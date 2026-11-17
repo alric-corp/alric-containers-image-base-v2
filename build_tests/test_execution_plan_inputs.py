@@ -4,6 +4,11 @@ The captures are written here, reduced to the fields the translation reads and s
 two real artifacts; the hash of each artifact is in the comment above its fixture. The real
 plan resolver is then run on what the translation writes, over a catalog given by function.
 Nothing is collected: no network, no service, no run.
+
+The facts of a checkout are written by the facts producer itself, from the files of this tree, with
+an origin that is a fixture: no run produced them. The observation of a cycle is written by hand
+from the contract of the observer candidate the module names; it is not a capture of a real
+observation, and that candidate has no approved successor yet.
 """
 import ast
 import contextlib
@@ -29,6 +34,7 @@ def load(name):
 
 epi = load('execution_plan_inputs')
 ep = load('execution_plan')
+cf = epi.producer
 
 # The catalog of the tree: nine units, each with its runtime image and its -dev image.
 UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs22', 'nodejs24', 'python3-13', 'python3-14')
@@ -61,6 +67,57 @@ SUMMARY = {
                 for name in ('go1-26', 'go1-26-dev', 'python3-14', 'python3-14-dev')},
     'complete': True, 'errors': []}
 SUMMARY_RUN = {'sha': BATCH, 'run': 43737597701, 'attempt': 1}      # as numbers, the way a run reports them
+
+
+# A fixture of a run of the facts workflow at SOURCE: none of this happened.
+FACTS_RUN = {'sha': SOURCE, 'run': '900000001', 'attempt': '2'}
+FACTS_ORIGIN = {'repository': 'fixture-owner/fixture-name', 'run_id': '900000001', 'run_attempt': '2', 'sha': SOURCE,
+                'ref': 'refs/heads/develop', 'workflow_sha': SOURCE,
+                'workflow_ref': 'fixture-owner/fixture-name/.github/workflows/cycle-facts.yml@refs/heads/develop'}
+OBSERVER = '0b' * 20                                     # a fixture of the commit the observer ran at
+OBSERVER_RUN = {'sha': OBSERVER, 'run': '900000002', 'attempt': '1'}
+PILOT = 'python3-13'
+STATE_DIGESTS = {member['member']: member['digest'] for member in READ['members']}
+
+
+def facts_of(unit=PILOT, origin=FACTS_ORIGIN, without_policy=False, prefix=''):
+    """The two documents the producer writes for one unit of this tree, as two captures with their run."""
+    reader = cf._reader(ROOT)
+    read = (lambda path: None if path == cf.POLICY else reader(path)) if without_policy else reader
+    files, _ = cf.produce(unit, origin, CATALOG, read, cf._lister(ROOT))
+    run = {'sha': origin['sha'], 'run': origin['run_id'], 'attempt': origin['run_attempt']}
+    return (capture(f'{prefix}{unit}.cycle-facts.json', 'CYCLE_FACTS', files[cf.OUTPUT[0]], run),
+            capture(f'{prefix}{unit}.cycle-facts-origin.json', 'CYCLE_FACTS_ORIGIN', files[cf.OUTPUT[1]], run))
+
+
+def observed(provenance=OBSERVER_RUN, unit=PILOT, states=None, stable=None, job=None, **changes):
+    """The report of the observer for one cycle of one unit, reduced to what the translation reads."""
+    members = [unit, unit + '-dev']
+    digests = {member: STATE_DIGESTS.get(member, 'sha256:' + 'ab' * 32) for member in members}
+    body = {
+        'record': 'cycle-observation', 'schema_version': 1, 'environment': 'DEV', 'complete': True, 'consistent': True,
+        'cycle': {'release': 'r43631324998-a1', 'build_run': '43631324998', 'build_attempt': '1', 'units': [unit]},
+        'observer': {'run': 'r900000002-a1', 'sha': OBSERVER}, 'identity': {'binding': 'PIPELINE_ROLE'},
+        'started_at': '2026-11-17T01:00:00+00:00', 'completed_at': '2026-11-17T01:00:09+00:00',
+        'units': [{'unit': unit, 'members': members, 'steps': {
+            'scan': {'granularity': 'JOB_BUILD_AND_SCAN',
+                     'job': {'read': 'FOUND', 'name': 'Build and scan the unit', 'status': 'completed', 'conclusion': 'success',
+                             **(job or {})},
+                     'evidence_artifacts': {'read': 'FOUND', 'artifacts': [{'name': 'scan-evidence-1'},
+                                                                           {'name': 'sbom-and-build-inputs-1'}]}},
+            'promote': {
+                'states': {member: {'read': 'FOUND', 'digest': digests[member], 'hold': False, 'current': 'r43631324998-a1',
+                                    'current_is_release': True, 'watermark': 'r43631324998-a1', **(states or {}).get(member, {})}
+                           for member in members},
+                'stable': {member: {'read': 'FOUND', 'digest': digests[member], 'is_release_digest': True,
+                                    **(stable or {}).get(member, {})} for member in members}}}}],
+        **changes}
+    return capture('cycle-observation.json', 'CYCLE_OBSERVATION', body, provenance)
+
+
+def first_cycle(*units):
+    return capture('previous-state.json', 'PREVIOUS_STATE', {'schema_version': 1, 'units': [
+        {'unit': unit, 'last_successful': None, 'cycles': []} for unit in units]})
 
 
 def capture(name, kind, body, provenance=None, **declared):
@@ -141,13 +198,14 @@ class RealCapturesTests(Case):
 
     def test_every_field_that_is_a_gap_says_what_the_plan_requires_the_real_source_and_what_remains(self):
         expected = {
-            'python3-13': {'source': 'NO_CAPTURE_KIND', 'components': 'NO_CAPTURE_KIND', 'reevaluation': 'NO_CAPTURE_KIND',
-                           'scan': 'NO_CAPTURE', 'block': 'NO_CAPTURE_KIND', 'previous_state': 'NO_PREVIOUS_STATE',
+            'python3-13': {'source': 'NO_CAPTURE', 'components': 'NO_CAPTURE', 'reevaluation': 'NO_CAPTURE',
+                           'scan': 'NO_CAPTURE', 'block': 'NO_CAPTURE', 'previous_state': 'NO_PREVIOUS_STATE',
                            'wolfi': 'NO_CAPTURE'},
-            'go1-26': {'source': 'NO_CAPTURE_KIND', 'components': 'NO_CAPTURE_KIND', 'reevaluation': 'NO_CAPTURE_KIND',
-                       'release': 'NO_CAPTURE', 'block': 'NO_CAPTURE_KIND', 'previous_state': 'NO_PREVIOUS_STATE',
+            'go1-26': {'source': 'NO_CAPTURE', 'components': 'NO_CAPTURE', 'reevaluation': 'NO_CAPTURE',
+                       'release': 'NO_CAPTURE', 'block': 'NO_CAPTURE', 'previous_state': 'NO_PREVIOUS_STATE',
                        'wolfi': 'NO_CAPTURE'},
             'dotnet10': dict(epi.NO_CAPTURE)}
+        self.assertEqual(sorted(set(epi.NO_CAPTURE.values())), ['NO_CAPTURE', 'NO_PREVIOUS_STATE'])
         for unit, gaps in expected.items():
             found = next(entry for entry in self.report['diagnosis'] if entry['unit'] == unit)['fields']
             self.assertEqual({name: entry['gap'] for name, entry in found.items() if entry['state'] == 'GAP'}, gaps)
@@ -332,7 +390,10 @@ class EdgeTests(Case):
 
     def test_a_support_document_and_a_previous_state_are_passed_as_they_are(self):
         support = {'schema_version': 1, 'units': [{'unit': 'go1-26', 'channels': {}}]}
-        state = {'schema_version': 1, 'units': [{'unit': 'go1-26', 'last_successful': None, 'cycles': []}]}
+        last = {'basis': dict.fromkeys(ep.BASIS, 'c' * 64),
+                'origin': {'sha': SOURCE, 'run': '5', 'attempt': '1', 'evidence_sha256': 'e' * 64}}
+        state = {'schema_version': 1, 'units': [{'unit': 'go1-26', 'last_successful': last, 'cycles': []},
+                                                {'unit': PILOT, 'last_successful': None, 'cycles': []}]}
         report = translate(capture('support.json', 'CATALOG_SUPPORT_DOCUMENT', support),
                            capture('previous.json', 'PREVIOUS_STATE', state))
         self.assertEqual((report['support'], report['previous_state']), (support, state))
@@ -375,10 +436,366 @@ class EdgeTests(Case):
         self.refused(epi.translate(None, {}), 'NOT_AN_OBJECT')
 
 
+class FactsOfACheckoutTests(Case):
+    """CYCLE_FACTS with CYCLE_FACTS_ORIGIN: what the producer wrote, validated by the producer, with its run."""
+
+    def setUp(self):
+        self.facts, self.origin = facts_of()
+        self.report = translate(self.facts, self.origin)
+
+    def test_the_three_material_facts_of_the_unit_come_with_the_run_the_origin_names(self):
+        document = json.loads(self.facts[1])['units'][0]
+        expected = {'sha': SOURCE, 'run': '900000001', 'attempt': '2', 'evidence_sha256': self.facts[0]['sha256']}
+        self.assertEqual(self.report['observations'], {'schema_version': 1, 'units': [{'unit': PILOT, 'facts': {
+            name: {'value': document[name]['sha256'], 'origin': expected} for name in ('source', 'components', 'reevaluation')}}]})
+        self.assertEqual(json.loads(self.origin[1])['facts_sha256'], self.facts[0]['sha256'])
+        entry = field(self.report, PILOT, 'source')
+        self.assertEqual((entry['state'], entry['capture'], entry['origin_capture'], entry['facts_commit'],
+                          entry['workflow_sha'], entry['repository']),
+                         ('TRANSLATED', 'python3-13.cycle-facts.json', 'python3-13.cycle-facts-origin.json', SOURCE, SOURCE,
+                          'fixture-owner/fixture-name'))
+        self.assertEqual(len({document[name]['sha256'] for name in ('source', 'components', 'reevaluation')}), 3)
+        # The other eight units have no facts: theirs stay gaps, and nothing of this unit is lent to them.
+        self.assertEqual({field(self.report, unit, 'source').get('gap') for unit in UNITS if unit != PILOT}, {'NO_CAPTURE'})
+
+    def test_the_resolver_takes_the_facts_as_they_are_written(self):
+        unit = next(entry for entry in planned(translate(self.facts, self.origin, first_cycle(PILOT)))['units']
+                    if entry['unit'] == PILOT)
+        self.assertEqual((unit['reason'], unit['missing'], sorted(unit['basis'])),
+                         ('INSUFFICIENT_INFORMATION', ['block', 'release', 'scan'], sorted(ep.BASIS)))
+
+    def test_facts_of_another_commit_than_the_one_of_the_manifest_are_a_gap(self):
+        other = '9c' * 20
+        report = translate(*facts_of(origin={**FACTS_ORIGIN, 'sha': other, 'workflow_sha': other}))
+        for name in ('source', 'components', 'reevaluation'):
+            entry = field(report, PILOT, name)
+            self.assertEqual((entry['state'], entry['gap'], entry['captures'][0]['facts_commit']),
+                             ('GAP', 'FACTS_OF_ANOTHER_COMMIT', other))
+        self.assertEqual(report['observations']['units'], [])
+
+    def test_a_reevaluation_that_was_not_read_is_a_gap_and_the_other_two_facts_stay(self):
+        report = translate(*facts_of(without_policy=True))
+        self.assertEqual([field(report, PILOT, name)['state'] for name in ('source', 'components', 'reevaluation')],
+                         ['TRANSLATED', 'TRANSLATED', 'GAP'])
+        entry = field(report, PILOT, 'reevaluation')
+        self.assertEqual((entry['gap'], entry['captures'][0]['reason'], entry['remains']),
+                         ('REEVALUATION_NOT_READ', 'POLICY_ABSENT', epi.REMAINS['REEVALUATION_NOT_READ']))
+        self.assertNotIn('reevaluation', report['observations']['units'][0]['facts'])
+        unit = next(entry for entry in planned(report)['units'] if entry['unit'] == PILOT)
+        self.assertEqual((unit['reason'], 'reevaluation' in unit['missing'], unit['basis']),
+                         ('INSUFFICIENT_INFORMATION', True, None))
+
+    def test_a_refusal_written_in_the_place_of_the_facts_is_a_gap_of_the_three(self):
+        files = cf.output_of(cf.refused_facts(SOURCE, PILOT, cf.Refused('MATERIAL_ABSENT', 'pipeline/frameworks/x.yaml')),
+                             FACTS_ORIGIN, PILOT)
+        report = translate(capture('f.json', 'CYCLE_FACTS', files[cf.OUTPUT[0]], FACTS_RUN),
+                           capture('o.json', 'CYCLE_FACTS_ORIGIN', files[cf.OUTPUT[1]], FACTS_RUN))
+        self.assertEqual({(field(report, PILOT, name)['gap'], field(report, PILOT, name)['captures'][0]['refusal'])
+                          for name in ('source', 'components', 'reevaluation')}, {('FACTS_REFUSED', 'MATERIAL_ABSENT')})
+        self.assertEqual(report['observations']['units'], [])
+
+    def test_facts_with_no_run_or_with_no_origin_document_are_gaps_with_no_run_written(self):
+        for label, captures, gap in (
+                ('no run declared for the facts', [(dict(self.facts[0], provenance=None), self.facts[1]), self.origin],
+                 'NO_RUN_PROVENANCE'),
+                ('no run declared for the origin', [self.facts, (dict(self.origin[0], provenance=None), self.origin[1])],
+                 'NO_RUN_PROVENANCE'),
+                ('no origin document', [self.facts], 'FACTS_WITHOUT_THEIR_ORIGIN')):
+            with self.subTest(label):
+                report = translate(*captures)
+                self.assertEqual({field(report, PILOT, name).get('gap') for name in ('source', 'components', 'reevaluation')},
+                                 {gap})
+                self.assertEqual((report['accepted'], report['observations']['units']), (True, []))
+        refusal = cf.output_of(cf.refused_facts(SOURCE, 'go1-26', cf.Refused('UNIT', 'unit')), FACTS_ORIGIN, 'go1-26')
+        alone = translate(capture('f.json', 'CYCLE_FACTS', refusal[cf.OUTPUT[0]], FACTS_RUN))
+        self.assertEqual(field(alone, 'go1-26', 'source').get('gap'), 'FACTS_WITHOUT_THEIR_ORIGIN')
+
+    def test_what_the_producer_does_not_validate_or_the_manifest_contradicts_is_refused(self):
+        facts, origin = self.facts, self.origin
+        document, declared = json.loads(facts[1]), json.loads(origin[1])
+
+        def again(body, kind, name, run=FACTS_RUN):
+            return capture(name, kind, cf.canonical(body).encode(), run)
+
+        def paired(changed):
+            """The facts changed and sealed again with an origin that names the new bytes."""
+            new = again(changed, 'CYCLE_FACTS', 'f.json')
+            return [new, again({**declared, 'facts_sha256': new[0]['sha256']}, 'CYCLE_FACTS_ORIGIN', 'o.json')]
+
+        edited = copy.deepcopy(document)
+        edited['units'][0]['source']['sha256'] = 'a' * 64
+        longer = copy.deepcopy(document)
+        longer['units'][0]['members'].append('python3-13-extra')
+        cases = [
+            ('a fact edited and sealed again', paired(edited), 'FACTS_NOT_COHERENT',
+             'capture f.json: OUTPUT_FACT_DIVERGES'),
+            ('an origin of another unit', [facts, again({**declared, 'unit': 'go1-26'}, 'CYCLE_FACTS_ORIGIN', 'o.json')],
+             'FACTS_NOT_COHERENT', 'capture python3-13.cycle-facts.json: OUTPUT_ORIGIN_DIVERGES'),
+            ('an origin of another commit', [facts, again({**declared, 'sha': '9c' * 20}, 'CYCLE_FACTS_ORIGIN', 'o.json')],
+             'FACTS_NOT_COHERENT', 'capture python3-13.cycle-facts.json: OUTPUT_ORIGIN_DIVERGES'),
+            ('facts that are not canonical', [capture('f.json', 'CYCLE_FACTS', facts[1] + b' ', FACTS_RUN), origin],
+             'ORIGIN_WITHOUT_ITS_FACTS', 'capture python3-13.cycle-facts-origin.json'),
+            ('an origin with a field more', [facts, again({**declared, 'actor': 'someone'}, 'CYCLE_FACTS_ORIGIN', 'o.json')],
+             'FACTS_NOT_COHERENT', 'capture python3-13.cycle-facts.json: OUTPUT_FORM'),
+            ('an origin that names no facts', [facts, again({**declared, 'facts_sha256': None}, 'CYCLE_FACTS_ORIGIN', 'o.json')],
+             'CAPTURE_FORM', 'capture o.json'),
+            ('an origin whose facts were not given', [origin], 'ORIGIN_WITHOUT_ITS_FACTS',
+             'capture python3-13.cycle-facts-origin.json'),
+            ('two origins for the same facts', [facts, origin, capture('second.json', 'CYCLE_FACTS_ORIGIN', origin[1], FACTS_RUN)],
+             'FACT_GIVEN_TWICE', 'capture second.json'),
+            ('the same facts twice', [facts, origin, capture('second.json', 'CYCLE_FACTS', facts[1], FACTS_RUN)],
+             'FACT_GIVEN_TWICE', None),
+            ('a run the origin contradicts', [(dict(facts[0], provenance=dict(FACTS_RUN, run='900000009')), facts[1]), origin],
+             'PROVENANCE_DIVERGES', 'capture python3-13.cycle-facts.json'),
+            ('an attempt the origin contradicts',
+             [facts, (dict(origin[0], provenance=dict(FACTS_RUN, attempt='1')), origin[1])],
+             'PROVENANCE_DIVERGES', 'capture python3-13.cycle-facts-origin.json'),
+            ('a commit the origin contradicts', [(dict(facts[0], provenance=dict(FACTS_RUN, sha=READER)), facts[1]), origin],
+             'PROVENANCE_DIVERGES', 'capture python3-13.cycle-facts.json'),
+            ('members the catalog does not have for the unit', paired(longer), 'FACTS_NOT_COHERENT', None),
+            ('another version', [again({**document, 'schema_version': 2}, 'CYCLE_FACTS', 'f.json'), origin],
+             'CAPTURE_VERSION', 'capture f.json'),
+            ('a document that is not of facts, with no origin', [again({'schema_version': 1, 'units': []}, 'CYCLE_FACTS', 'f.json')],
+             'CAPTURE_FORM', 'capture f.json'),
+        ]
+        for label, captures, code, where in cases:
+            with self.subTest(label):
+                self.refused(translate(*captures), code, where)
+        # A unit the catalog of the manifest does not have, or has with other members.
+        fewer = [entry for entry in CATALOG if entry['unit'] != PILOT]
+        self.refused(translate(facts, origin, units=fewer), 'CAPTURE_OF_ANOTHER_UNIT', 'capture python3-13.cycle-facts.json')
+        other = [dict(entry, members=[PILOT]) if entry['unit'] == PILOT else entry for entry in CATALOG]
+        self.refused(translate(facts, origin, units=other), 'CAPTURE_OF_ANOTHER_UNIT')
+        self.refused(translate(facts, units=fewer), 'CAPTURE_OF_ANOTHER_UNIT')
+
+    def test_the_facts_of_two_units_are_two_pairs_and_each_keeps_its_own(self):
+        both = translate(*facts_of(), *facts_of('go1-26'))
+        found = {unit['unit']: unit['facts'] for unit in both['observations']['units']}
+        self.assertEqual(sorted(found), ['go1-26', PILOT])
+        self.assertNotEqual(found['go1-26']['source']['value'], found[PILOT]['source']['value'])
+        self.assertNotEqual(found['go1-26']['source']['origin']['evidence_sha256'],
+                            found[PILOT]['source']['origin']['evidence_sha256'])
+        # The facts of a commit are the same bytes in any run: two runs are two origins of one document of facts,
+        # and one is not chosen over the other.
+        first, second = facts_of(), facts_of(origin={**FACTS_ORIGIN, 'run_id': '900000003'}, prefix='again-')
+        self.assertEqual((first[0][1], first[0][0]['sha256']), (second[0][1], second[0][0]['sha256']))
+        self.assertNotEqual(first[1][1], second[1][1])
+        self.refused(translate(*first, *second), 'FACT_GIVEN_TWICE', 'capture python3-13.cycle-facts-origin.json')
+
+
+class ObservationTests(Case):
+    """CYCLE_OBSERVATION: release and block of each unit observed; never the scan. Written against a contract."""
+
+    def run_of(self):
+        return {'sha': OBSERVER, 'run': '900000002', 'attempt': '1'}
+
+    def test_a_complete_observation_gives_release_and_block_with_the_run_of_the_observer(self):
+        entry, data = observed()
+        report = translate((entry, data))
+        expected = {**self.run_of(), 'evidence_sha256': entry['sha256']}
+        self.assertEqual(report['observations'], {'schema_version': 1, 'units': [{'unit': PILOT, 'facts': {
+            'release': {'value': 'CURRENT', 'origin': expected}, 'block': {'value': 'CLEAR', 'origin': expected}}}]})
+        release = field(report, PILOT, 'release')
+        self.assertEqual((release['observed_release'], release['read_started_at'], release['read_completed_at'],
+                          release['identity_binding']),
+                         ('r43631324998-a1', '2026-11-17T01:00:00+00:00', '2026-11-17T01:00:09+00:00', 'PIPELINE_ROLE'))
+        self.assertEqual(len(epi.OBSERVER_CONTRACT), 40)
+
+    def test_the_job_of_a_run_is_never_the_scan_whatever_its_conclusion(self):
+        for job in ({}, {'conclusion': 'failure'}, {'conclusion': None, 'status': 'in_progress'}, {'read': 'ABSENT_CONFIRMED'},
+                    {'read': 'INDETERMINATE'}):
+            with self.subTest(job=job):
+                report = translate(observed(job=job))
+                scan = field(report, PILOT, 'scan')
+                self.assertEqual((scan['state'], scan['gap'], scan['remains']),
+                                 ('GAP', 'SCAN_JOB_IS_NOT_A_VERDICT', epi.REMAINS['SCAN_JOB_IS_NOT_A_VERDICT']))
+                self.assertEqual(scan['captures'][0]['evidence_artifacts'], ['sbom-and-build-inputs-1', 'scan-evidence-1'])
+                self.assertNotIn('scan', report['observations']['units'][0]['facts'])
+                text = json.dumps(report['observations'])
+                self.assertFalse([word for word in ('PASSED', 'FAILED') if word in text])
+        green = field(translate(observed()), PILOT, 'scan')['captures'][0]
+        self.assertEqual((green['job_read'], green['job_conclusion']), ('FOUND', 'success'))
+
+    def test_the_release_is_current_absent_or_a_gap_and_nothing_is_presumed(self):
+        dev = PILOT + '-dev'
+        absent = {member: {'read': 'ABSENT_CONFIRMED'} for member in (PILOT, dev)}
+        cases = [
+            ({}, {}, 'CURRENT'), (absent, absent, 'ABSENT'),
+            ({dev: {'current_is_release': False}}, {}, None), ({}, {dev: {'is_release_digest': False}}, None),
+            ({PILOT: {'current_is_release': 'true'}}, {}, None), ({}, {PILOT: {'read': 'ABSENT_CONFIRMED'}}, None),
+            (absent, {}, None), ({PILOT: {'read': 'ABSENT_CONFIRMED'}}, absent, None),
+            ({PILOT: {'read': 'INDETERMINATE'}}, {}, None), ({}, {dev: {'read': 'ACCESS_DENIED'}}, None)]
+        for states, stable, value in cases:
+            with self.subTest(states=states, stable=stable):
+                clean = {member: {'read': 'ABSENT_CONFIRMED', 'hold': None} for member in states} if states is absent else states
+                report = translate(observed(states=clean, stable=stable))
+                entry = field(report, PILOT, 'release')
+                self.assertEqual((entry.get('value'), entry.get('gap')),
+                                 (value, None if value else 'RELEASE_NOT_SHOWN_CURRENT'))
+
+    def test_the_block_is_the_hold_of_the_state_of_each_member_and_an_unread_state_is_not_clear(self):
+        dev = PILOT + '-dev'
+        cases = [({}, 'CLEAR'), ({dev: {'hold': True}}, 'BLOCKED'), ({PILOT: {'hold': True}, dev: {'hold': True}}, 'BLOCKED'),
+                 ({PILOT: {'read': 'ABSENT_CONFIRMED', 'hold': None}}, 'CLEAR'),
+                 ({PILOT: {'hold': True}, dev: {'read': 'INDETERMINATE'}}, 'BLOCKED'),
+                 ({dev: {'read': 'INDETERMINATE'}}, None), ({dev: {'read': 'ACCESS_DENIED', 'hold': False}}, None),
+                 ({dev: {'hold': None}}, None), ({dev: {'hold': 'false'}}, None), ({dev: {'hold': 0}}, None)]
+        for states, value in cases:
+            with self.subTest(states=states):
+                entry = field(translate(observed(states=states)), PILOT, 'block')
+                self.assertEqual((entry.get('value'), entry.get('gap')), (value, None if value else 'STATE_READ_NOT_CONCLUDED'))
+
+    def test_an_observation_that_is_not_complete_or_has_no_run_gives_nothing(self):
+        for label, given, gap in (('not complete', observed(complete=False), 'OBSERVATION_NOT_COMPLETE'),
+                                  ('complete said as text', observed(complete='true'), 'OBSERVATION_NOT_COMPLETE'),
+                                  ('not consistent', observed(consistent=False), 'OBSERVATION_NOT_COMPLETE'),
+                                  ('no run', observed(provenance=None), 'NO_RUN_PROVENANCE'),
+                                  ('no run, and the observer says none',
+                                   observed(provenance=None, observer={'run': None, 'sha': None}), 'NO_RUN_PROVENANCE')):
+            with self.subTest(label):
+                report = translate(given)
+                self.assertEqual({field(report, PILOT, name).get('gap') for name in ('release', 'block', 'scan')}, {gap})
+                self.assertEqual(report['observations']['units'], [])
+        # A hold in an observation that is not complete is still not read as a block, nor as clear.
+        held = translate(observed(complete=False, states={PILOT: {'hold': True}}))
+        self.assertEqual(field(held, PILOT, 'block').get('gap'), 'OBSERVATION_NOT_COMPLETE')
+
+    def test_an_observation_of_another_place_or_outside_the_contract_is_refused(self):
+        body = json.loads(observed()[1])
+
+        def changed(path, value):
+            other = copy.deepcopy(body)
+            place = other
+            for key in path[:-1]:
+                place = place[key]
+            if value is KeyError:
+                del place[path[-1]]
+            else:
+                place[path[-1]] = value
+            return capture('cycle-observation.json', 'CYCLE_OBSERVATION', other, OBSERVER_RUN)
+        unit = ['units', 0]
+        cases = [(['environment'], 'HOM', 'CAPTURE_OF_ANOTHER_ENVIRONMENT'), (['record'], 'cycle-report', 'CAPTURE_FORM'),
+                 (['schema_version'], 2, 'CAPTURE_VERSION'), (['cycle'], None, 'CAPTURE_FORM'),
+                 (['observer'], 'r1-a1', 'CAPTURE_FORM'), (['units'], [], 'CAPTURE_FORM'), (['units'], {}, 'CAPTURE_FORM'),
+                 (unit + ['unit'], 'ruby3-4', 'CAPTURE_OF_ANOTHER_UNIT'),
+                 (unit + ['members'], [PILOT], 'CAPTURE_OF_ANOTHER_UNIT'),
+                 (unit + ['members'], [PILOT + '-dev', PILOT], 'CAPTURE_OF_ANOTHER_UNIT'),
+                 (['units', 1], body['units'][0], 'CAPTURE_OF_ANOTHER_UNIT'),
+                 (unit + ['steps'], [], 'CAPTURE_FORM'), (unit + ['steps', 'promote'], KeyError, 'CAPTURE_FORM'),
+                 (unit + ['steps', 'promote', 'states'], KeyError, 'CAPTURE_FORM'),
+                 (unit + ['steps', 'promote', 'stable', PILOT], KeyError, 'CAPTURE_FORM'),
+                 (unit + ['steps', 'promote', 'states', 'go1-26'], {'read': 'FOUND', 'hold': False}, 'CAPTURE_FORM'),
+                 (unit + ['steps', 'promote', 'states', PILOT], 'FOUND', 'CAPTURE_FORM'),
+                 (unit + ['steps', 'scan'], KeyError, 'CAPTURE_FORM'), (unit + ['steps', 'scan', 'job'], None, 'CAPTURE_FORM'),
+                 (['observer', 'run'], 'r900000002-a2', 'PROVENANCE_DIVERGES'), (['observer', 'sha'], SOURCE, 'PROVENANCE_DIVERGES'),
+                 (['observer'], {'run': 'r900000002-a1', 'sha': OBSERVER, 'actor': 'x'}, 'PROVENANCE_DIVERGES')]
+        for path, value, code in cases:
+            with self.subTest(path=path, code=code):
+                given = changed(path, value) if path != ['units', 1] else capture(
+                    'cycle-observation.json', 'CYCLE_OBSERVATION', {**body, 'units': body['units'] * 2}, OBSERVER_RUN)
+                self.refused(translate(given), code)
+        self.refused(translate(observed(), capture('second.json', 'CYCLE_OBSERVATION', json.loads(observed()[1]), OBSERVER_RUN)),
+                     'FACT_GIVEN_TWICE')
+        # An independent read and an observation that both show the release: two reads of one fact are not chosen between.
+        self.refused(translate(observed(), read()), 'FACT_GIVEN_TWICE', f'unit {PILOT} field release')
+
+
+class FirstCycleTests(Case):
+    """The explicit first cycle is taken for the pilot only, and no history is written for any unit."""
+
+    def test_the_first_cycle_is_taken_for_the_pilot_and_is_a_gap_for_any_other_unit(self):
+        self.assertEqual(epi.FIRST_CYCLE_PILOT, (PILOT,))
+        report = translate(first_cycle(*UNITS))
+        self.assertEqual(report['previous_state'], {'schema_version': 1, 'units': [
+            {'unit': PILOT, 'last_successful': None, 'cycles': []}]})
+        for unit in UNITS:
+            entry = field(report, unit, 'previous_state')
+            if unit == PILOT:
+                self.assertEqual((entry['state'], entry['explicit_first_cycle']), ('TRANSLATED', True))
+            else:
+                self.assertEqual((entry['state'], entry['gap'], entry['remains']),
+                                 ('GAP', 'FIRST_CYCLE_OUTSIDE_THE_PILOT', epi.REMAINS['FIRST_CYCLE_OUTSIDE_THE_PILOT']))
+        plan = planned(report)
+        self.assertEqual([unit['unit'] for unit in plan['units'] if 'explicit previous state' not in unit['missing']], [PILOT])
+
+    def test_a_state_with_history_is_passed_as_it_is_and_none_is_written_here(self):
+        stage = {'stage': 'build', 'status': 'FAILED',
+                 'origin': {'sha': SOURCE, 'run': '7', 'attempt': '1', 'evidence_sha256': 'e' * 64}}
+        history = {'unit': 'go1-26', 'last_successful': None, 'cycles': [{'key': 'a' * 64, 'stages': [stage]}]}
+        report = translate(capture('previous-state.json', 'PREVIOUS_STATE', {'schema_version': 1, 'units': [
+            history, {'unit': PILOT, 'last_successful': None, 'cycles': []}]}))
+        self.assertEqual(report['previous_state']['units'], [history, {'unit': PILOT, 'last_successful': None, 'cycles': []}])
+        self.assertNotIn('explicit_first_cycle', field(report, 'go1-26', 'previous_state'))
+        # With no previous state given, none is derived for the pilot either: not from facts, not from an observation.
+        bare = translate(*facts_of(), observed())
+        self.assertEqual((bare['previous_state'], field(bare, PILOT, 'previous_state')['gap']),
+                         ({'schema_version': 1, 'units': []}, 'NO_PREVIOUS_STATE'))
+        # A state that only looks like the first cycle is not it: the two fields are read as they are.
+        for looks in ({'last_successful': None, 'cycles': None}, {'last_successful': 0, 'cycles': []}, {'cycles': []},
+                      {'last_successful': None}):
+            with self.subTest(looks=looks):
+                entry = capture('previous-state.json', 'PREVIOUS_STATE', {'schema_version': 1, 'units': [{'unit': 'go1-26', **looks}]})
+                self.assertEqual(field(translate(entry), 'go1-26', 'previous_state')['state'], 'TRANSLATED')
+
+
+class PilotTests(Case):
+    """Facts, an observation and the first cycle of the pilot, through the real resolver. Every origin is a fixture."""
+
+    def setUp(self):
+        self.report = translate(*facts_of(), observed(), first_cycle(PILOT))
+
+    def test_the_pilot_lacks_only_the_scan_and_the_other_eight_units_stay_with_what_they_lack(self):
+        fields = next(entry for entry in self.report['diagnosis'] if entry['unit'] == PILOT)['fields']
+        self.assertEqual({name: entry['state'] for name, entry in fields.items()},
+                         {'source': 'TRANSLATED', 'components': 'TRANSLATED', 'reevaluation': 'TRANSLATED',
+                          'release': 'TRANSLATED', 'block': 'TRANSLATED', 'previous_state': 'TRANSLATED',
+                          'scan': 'GAP', 'wolfi': 'GAP'})
+        self.assertEqual(self.report['summary']['units_with_every_required_field'], [])
+        plan = planned(self.report)
+        pilot = next(unit for unit in plan['units'] if unit['unit'] == PILOT)
+        self.assertEqual((pilot['reason'], pilot['selected'], pilot['missing'], pilot['changes']),
+                         ('INSUFFICIENT_INFORMATION', False, ['scan'], ['FIRST_EXPLICIT_CYCLE']))
+        self.assertEqual({unit['reason'] for unit in plan['units']}, {'INSUFFICIENT_INFORMATION'})
+        self.assertEqual([unit['unit'] for unit in plan['units'] if unit['stages']], [])
+
+    def test_with_a_recorded_scan_the_pilot_alone_is_selected_and_its_build_is_the_one_step_prepared(self):
+        cc = load('cycle_composition')
+        observations = copy.deepcopy(self.report['observations'])
+        release = observations['units'][0]['facts']['release']
+        # The scan is put here by the test, with the origin of the observation: no capture kind reads it for the
+        # build of one unit yet. This shows what follows once it is read, and is not a fact of any run.
+        observations['units'][0]['facts']['scan'] = {'value': 'PASSED', 'origin': release['origin']}
+        reader = '7d' * 20
+        policy = json.loads((ROOT / 'policies/promotion/DEV.json').read_text())
+        plan = ep.plan(source_sha=SOURCE, window='synthetic-window', config_sha256='d4' * 32, policy=policy,
+                       observations=observations, previous=self.report['previous_state'], ask=ask,
+                       reader_workflow_sha=reader)
+        self.assertEqual([(unit['unit'], unit['changes']) for unit in plan['units'] if unit['selected']],
+                         [(PILOT, ['FIRST_EXPLICIT_CYCLE'])])
+        self.assertEqual({unit['reason'] for unit in plan['units'] if unit['unit'] != PILOT}, {'INSUFFICIENT_INFORMATION'})
+        translated, left = cc.to_core_plan(plan)
+        found = cc.compose(dict(cc.CANDIDATES), plan, plan,
+                           {'schema_version': 1, 'cycle': plan['correlation_key'], 'results': []})
+        self.assertEqual((found['accepted'], [unit['unit'] for unit in translated['units']], len(left)), (True, [PILOT], 8))
+        self.assertEqual(found['adapter_document']['steps'], [{
+            'units': [PILOT], 'workflow': 'build-scan-publish-dev.yml', 'ref': 'develop', 'source_sha': SOURCE,
+            'destination': 'DEV', 'inputs': {'sha': SOURCE, 'unit': PILOT, 'window': 'synthetic-window', 'publish': True}}])
+        self.assertEqual((found['current_basis'][0]['verdict'], found['current_basis'][0]['same_read'],
+                          found['requirements'][0]['state'], found['pending_for_the_operator'], found['to_observe']),
+                         ('SAME_BASIS', True, 'REQUIRED', [], []))
+        self.assertEqual(found['current_basis'][0]['planned_reads']['source'],
+                         self.report['observations']['units'][0]['facts']['source']['origin'])
+        prepared = cc.adapter.prepare_document(found['adapter_document'], ROOT / cc.adapter.WORKFLOWS_DIRECTORY)
+        self.assertEqual((prepared['accepted'], [step['outcome'] for step in prepared['steps']]), (True, ['PREPARED']))
+        # The origin of the unit the core is handed is the run of its source fact, as the facts named it.
+        self.assertEqual(translated['units'][0]['origin'], {'sha': SOURCE, 'run': '900000001', 'attempt': '2',
+                                                             'evidence_sha256': facts_of()[0][0]['sha256']})
+
+
 class PurityTests(Case):
     def test_the_same_captures_give_the_same_bytes_in_any_order(self):
-        captures = [read(), summary(), capture('previous.json', 'PREVIOUS_STATE', {'schema_version': 1, 'units': [
-            {'unit': 'go1-26', 'last_successful': None, 'cycles': []}]})]
+        captures = [read(), summary(), first_cycle(PILOT), *facts_of(), *facts_of('go1-26'),
+                    observed(states={PILOT: {'current_is_release': False}})]
         first = epi.canonical(translate(*captures))
         chance = random.Random(179)
         for _ in range(20):
@@ -409,7 +826,11 @@ class PurityTests(Case):
                 imported.update(alias.name.split('.')[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
                 imported.add(node.module.split('.')[0])
-        self.assertEqual(imported, {'argparse', 'hashlib', 'json', 're', 'sys'})
+        self.assertEqual(imported, {'argparse', 'hashlib', 'importlib', 'json', 'pathlib', 're', 'sys'})
+        # The one module it loads is the facts producer, by its path; and that one imports nothing that reaches out.
+        self.assertEqual((Path(cf.__file__).name, [node.args[0].value for node in ast.walk(tree)
+                                                   if isinstance(node, ast.Call) and getattr(node.func, 'id', '') == '_sibling']),
+                         ('cycle_facts.py', ['cycle_facts']))
         opened = [[ast.literal_eval(argument) for argument in node.args[1:]] for node in ast.walk(tree)
                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'open']
         self.assertEqual(sorted(opened), [['rb'], ['rb'], ['x']])
