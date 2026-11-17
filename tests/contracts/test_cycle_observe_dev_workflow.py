@@ -37,6 +37,7 @@ NAMES = (
     'Upload the sanitized reports (retention RD-09)')
 FILES = ('cycle-observation.json', 'observer.stdout.txt', 'observer.stderr.txt', 'observer.exit', 'observer.check')
 CUSTOM_BLOCKS = {
+    NAMES[2]: 'ef130f3f2593dab7583e40575ea287ca4ce775b1f0f2e63071a7e06cfdf50fcc',
     NAMES[0]: '5f744663357f963b2639984ab3398b0744a07e6ee1dcfe50f0831d03d6176af1',
     NAMES[8]: '42025d29b927e4a597f4aa96542a71756a71588638302182145d6587cfac2482',
     NAMES[9]: '366991c999a283b769ade70d78977696bb3d37b2d2a59f92c3c330f61106aba5',
@@ -82,10 +83,12 @@ def workflow_problems(text):
         if name in CUSTOM_BLOCKS:
             if hashlib.sha256(s.get('run', '').encode()).hexdigest() != CUSTOM_BLOCKS[name]:
                 problems.append('shell program outside closed list: ' + name)
-            env = ({'GITHUB_WORKFLOW_REF': '${{ github.workflow_ref }}',
+            env = (None if name == NAMES[2] else
+                   {'GITHUB_WORKFLOW_REF': '${{ github.workflow_ref }}',
                     'GITHUB_WORKFLOW_SHA': '${{ github.workflow_sha }}'} if name == NAMES[0] else
                    {'GITHUB_TOKEN': '${{ github.token }}'} if name == NAMES[9] else VARIABLES)
-            keys = {'name', 'timeout-minutes', 'env', 'run'} | ({'if'} if name == NAMES[10] else set())
+            keys = {'name', 'timeout-minutes', 'run'} | ({'env'} if env is not None else set())
+            keys |= {'if'} if name == NAMES[10] else set()
             if set(s) != keys or s.get('env') != env or s.get('if') != ('always()' if name == NAMES[10] else None):
                 problems.append('custom step environment/control changed: ' + name)
         elif name in SHARED and name != NAMES[-1]:
@@ -123,7 +126,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotRegex(TEXT, r'\b(?:python3-13|nodejs22|go1-26)\b')
 
     def test_shared_install_is_from_the_same_checkout_and_hashlocked(self):
-        for name in NAMES[1:8]:
+        for name in (NAMES[1], *NAMES[3:8]):
             with self.subTest(name=name):
                 self.assertEqual(step(name), SHARED[name])
         promote = load((ROOT / '.github/workflows/promote-dev.yml').read_text())['jobs']['promote-dev']['steps']
@@ -184,6 +187,97 @@ class InputsTests(unittest.TestCase):
             with self.subTest(change=change):
                 done = self.run_inputs(**change)
                 self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+
+
+class CheckoutTests(unittest.TestCase):
+    """Real, isolated Git state; query failures never admit the following step."""
+
+    def setUp(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        self.checkout = self.root / 'checkout'
+        self.checkout.mkdir()
+        self.git_bin = shutil.which('git')
+        self.assertIsNotNone(self.git_bin)
+        self.env = dict(PATH=os.environ['PATH'], HOME=str(self.root), LC_ALL='C',
+                        GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_CONFIG_COUNT='2', GIT_CONFIG_KEY_0='core.fsmonitor', GIT_CONFIG_VALUE_0='false',
+                        GIT_CONFIG_KEY_1='commit.gpgsign', GIT_CONFIG_VALUE_1='false',
+                        GIT_AUTHOR_NAME='Synthetic checkout fixture', GIT_AUTHOR_EMAIL='fixture@invalid.local',
+                        GIT_COMMITTER_NAME='Synthetic checkout fixture', GIT_COMMITTER_EMAIL='fixture@invalid.local')
+        self.git('init', '-q')
+        self.helper = self.checkout / 'tracked-helper.py'
+        self.helper.write_text('# synthetic original\n')
+        self.git('add', 'tracked-helper.py')
+        self.git('-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Synthetic checkout fixture')
+        self.head = self.git('rev-parse', 'HEAD').stdout.strip()
+        self.git('checkout', '--detach', '-q', self.head)
+        self.env.update(GITHUB_WORKSPACE=str(self.checkout), DISPATCH_SHA=self.head)
+
+    def git(self, *args, check=True):
+        return subprocess.run([self.git_bin, '-C', str(self.checkout), *args], env=self.env,
+                              capture_output=True, text=True, check=check, timeout=30)
+
+    def confirm(self, **changes):
+        return subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c',
+            step(NAMES[2])['run'] + '\nprintf "NEXT_STEP_REACHED\\n"\n'],
+            env={**self.env, **changes}, capture_output=True, text=True, timeout=30)
+
+    def refused(self, done):
+        self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn('NEXT_STEP_REACHED', done.stdout)
+
+    def test_clean_detached_control_reaches_the_next_step(self):
+        self.assertEqual(self.git('symbolic-ref', '-q', 'HEAD', check=False).returncode, 1)
+        done = self.confirm()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn('NEXT_STEP_REACHED', done.stdout)
+
+    def test_attached_and_dirty_controls_are_refused(self):
+        self.git('checkout', '-qb', 'attached-fixture')
+        self.assertEqual(self.git('symbolic-ref', '-q', 'HEAD', check=False).returncode, 0)
+        self.refused(self.confirm())
+        self.git('checkout', '--detach', '-q', self.head)
+        self.helper.write_text('# synthetic changed helper\n')
+        status = self.git('status', '--porcelain')
+        self.assertTrue(status.stdout)
+        self.refused(self.confirm())
+
+    def test_a_corrupt_index_and_changed_tracked_helper_are_not_a_clean_checkout(self):
+        self.helper.write_text('# synthetic changed helper\n')
+        (self.checkout / '.git/index').write_bytes(b'invalid index for the regression\n')
+        status = self.git('status', '--porcelain', check=False)
+        self.assertEqual((status.returncode, status.stdout), (128, ''))
+        self.assertNotEqual(self.helper.read_text(), '# synthetic original\n')
+        done = self.confirm()
+        self.refused(done)
+        self.assertEqual(done.returncode, 128)
+
+    def test_symbolic_ref_query_errors_are_not_the_legitimate_detached_result(self):
+        shim = self.root / 'query-shim'
+        shim.mkdir()
+        git = shim / 'git'
+        # Only the selected query fails; all other operations still use the real clean Git repo.
+        for code in (2, 128, 255):
+            git.write_text('#!/bin/sh\nif [ "$3" = symbolic-ref ]; then exit ' + str(code) + '; fi\n'
+                           'exec "$REAL_GIT" "$@"\n')
+            git.chmod(0o755)
+            with self.subTest(code=code):
+                done = self.confirm(PATH=str(shim) + os.pathsep + self.env['PATH'], REAL_GIT=self.git_bin)
+                self.refused(done)
+                self.assertEqual(done.returncode, code)
+
+    def test_a_head_query_error_is_refused_even_if_its_stdout_names_the_expected_head(self):
+        shim = self.root / 'query-shim'
+        shim.mkdir()
+        git = shim / 'git'
+        git.write_text('#!/bin/sh\nif [ "$3" = rev-parse ]; then printf "%s\\n" "$DISPATCH_SHA"; exit 128; fi\n'
+                       'exec "$REAL_GIT" "$@"\n')
+        git.chmod(0o755)
+        done = self.confirm(PATH=str(shim) + os.pathsep + self.env['PATH'], REAL_GIT=self.git_bin)
+        self.refused(done)
+        self.assertEqual(done.returncode, 128)
 
 
 STAND_IN = '''import json, os, pathlib, sys

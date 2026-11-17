@@ -106,9 +106,19 @@ jobs:
       - name: Confirm the checked-out commit
         timeout-minutes: 2
         run: |
-          [ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$DISPATCH_SHA" ] || { echo "::error::HEAD is not the authorized commit"; exit 1; }
-          if git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null; then echo "::error::the checkout is not detached"; exit 1; fi
-          [ -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain)" ] || { echo "::error::the checkout is not clean"; exit 1; }
+          set -euo pipefail
+          query_failed() { echo "::error::git $1 failed (exit $2)"; exit "$2"; }
+          head="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" || query_failed rev-parse "$?"
+          [ "$head" = "$DISPATCH_SHA" ] || { echo "::error::HEAD is not the authorized commit"; exit 1; }
+          symbolic_status=0
+          git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null || symbolic_status=$?
+          case "$symbolic_status" in
+            1) ;; # Detached HEAD is the only accepted nonzero result.
+            0) echo "::error::the checkout is not detached"; exit 1 ;;
+            *) query_failed symbolic-ref "$symbolic_status" ;;
+          esac
+          checkout_status="$(git -C "$GITHUB_WORKSPACE" status --porcelain)" || query_failed status "$?"
+          [ -z "$checkout_status" ] || { echo "::error::the checkout is not clean"; exit 1; }
           echo "checkout at ${DISPATCH_SHA}, detached and clean"
 
       - name: Set up Python
