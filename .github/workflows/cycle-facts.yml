@@ -122,25 +122,111 @@ jobs:
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME
           python="$RUNNER_TEMP/cycle-facts-venv/bin/python"
+          cli="$RUNNER_TEMP/cycle-facts-venv/bin/distroless-factory"
           producer="$GITHUB_WORKSPACE/pipeline/scripts/cycle_facts.py"
           output_dir="$RUNNER_TEMP/cycle-facts"
           git -C "$GITHUB_WORKSPACE" ls-files --error-unmatch -- pipeline/scripts/cycle_facts.py > /dev/null
           [ -f "$producer" ] && [ ! -L "$producer" ] || { echo "::error::versioned facts producer required"; exit 3; }
           git -C "$GITHUB_WORKSPACE" diff --quiet HEAD -- || { echo "::error::source changed before collection"; exit 3; }
           [ ! -e "$output_dir" ] && [ ! -L "$output_dir" ] || { echo "::error::facts output already exists"; exit 3; }
-          # Proposed CLI v1: reconcile argv and filenames with OP 1 before the final commit.
-          "$python" -B "$producer" collect --unit "$DISPATCH_UNIT" --output-dir "$output_dir"
-          for name in facts.json SHA256SUMS; do
+          [ -x "$cli" ] || { echo "::error::installed catalog CLI required"; exit 3; }
+          "$python" -I -B -c 'from pathlib import Path; import sys; root, out = (Path(p).resolve() for p in sys.argv[1:]); sys.exit(3 if out == root or root in out.parents else 0)' "$GITHUB_WORKSPACE" "$output_dir"
+          mkdir "$output_dir"
+          "$python" -B "$producer" produce \
+            --cli "$cli" --root "$GITHUB_WORKSPACE" --unit "$DISPATCH_UNIT" --out-dir "$output_dir" \
+            --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --sha "$GITHUB_SHA" --ref "$GITHUB_REF" \
+            --workflow-ref "$FACTS_WORKFLOW_REF" --workflow-sha "$FACTS_WORKFLOW_SHA"
+          for name in cycle-facts.json cycle-facts-origin.json SHA256SUMS; do
             [ -f "$output_dir/$name" ] && [ -s "$output_dir/$name" ] && [ ! -L "$output_dir/$name" ] || { echo "::error::incomplete facts output"; exit 3; }
           done
-          "$python" -B "$producer" validate --unit "$DISPATCH_UNIT" --output-dir "$output_dir" --github-output "$GITHUB_OUTPUT"
+          "$python" -B "$producer" validate --dir "$output_dir"
+          "$python" -I -B - "$output_dir" "$GITHUB_OUTPUT" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          def refuse(message):
+              print('::error::' + message, file=sys.stderr)
+              raise SystemExit(3)
+
+          folder = Path(sys.argv[1])
+          try:
+              facts_bytes = (folder / 'cycle-facts.json').read_bytes()
+              facts = json.loads(facts_bytes)
+              origin = json.loads((folder / 'cycle-facts-origin.json').read_bytes())
+          except OSError:
+              print('::error::cannot read validated facts outputs', file=sys.stderr)
+              raise SystemExit(1)
+          except (ValueError, UnicodeError):
+              refuse('validated facts outputs are no longer readable JSON')
+          bindings = (
+              ('repository', 'GITHUB_REPOSITORY'), ('run_id', 'GITHUB_RUN_ID'),
+              ('run_attempt', 'GITHUB_RUN_ATTEMPT'), ('sha', 'GITHUB_SHA'),
+              ('ref', 'GITHUB_REF'), ('workflow_ref', 'FACTS_WORKFLOW_REF'),
+              ('workflow_sha', 'FACTS_WORKFLOW_SHA'),
+          )
+          if not isinstance(origin, dict) or any(origin.get(key) != os.environ[env] for key, env in bindings):
+              refuse('facts origin differs from the executed run context')
+          unit = origin.get('unit')
+          if unit != os.environ['DISPATCH_UNIT']:
+              refuse('facts unit differs from the selected unit')
+          units = facts.get('units') if isinstance(facts, dict) else None
+          if not isinstance(facts, dict) or facts.get('commit') != origin['sha'] or not isinstance(units, list) \
+                  or len(units) != 1 or not isinstance(units[0], dict) or units[0].get('unit') != unit:
+              refuse('facts and origin no longer identify the same commit and unit')
+          digest = hashlib.sha256(facts_bytes).hexdigest()
+          if origin.get('facts_sha256') != digest:
+              refuse('facts bytes differ from the validated origin hash')
+          payload = 'commit_sha=' + origin['sha'] + '\nunit=' + unit + '\nfacts_sha256=' + digest + '\n'
+          # This append is not a filesystem transaction; any write error fails the step.
+          try:
+              with open(sys.argv[2], 'a', encoding='utf-8') as stream:
+                  stream.write(payload)
+          except OSError:
+              print('::error::cannot append facts job outputs', file=sys.stderr)
+              raise SystemExit(1)
+          PY
+
+      - name: Read back facts step outputs
+        env:
+          EMITTED_COMMIT_SHA: ${{ steps.facts.outputs.commit_sha }}
+          EMITTED_UNIT: ${{ steps.facts.outputs.unit }}
+          EMITTED_FACTS_SHA256: ${{ steps.facts.outputs.facts_sha256 }}
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME
+          "$RUNNER_TEMP/cycle-facts-venv/bin/python" -I -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          expected = {
+              'commit_sha': os.environ['GITHUB_SHA'],
+              'unit': os.environ['DISPATCH_UNIT'],
+              'facts_sha256': hashlib.sha256((Path(os.environ['RUNNER_TEMP']) / 'cycle-facts/cycle-facts.json').read_bytes()).hexdigest(),
+          }
+          observed = {
+              'commit_sha': os.environ['EMITTED_COMMIT_SHA'],
+              'unit': os.environ['EMITTED_UNIT'],
+              'facts_sha256': os.environ['EMITTED_FACTS_SHA256'],
+          }
+          if observed != expected:
+              print('::error::Actions step outputs differ from the validated facts', file=sys.stderr)
+              raise SystemExit(3)
+          print(json.dumps({'record': 'cycle-facts-output-readback', 'schema_version': 1, 'outputs': observed}, sort_keys=True))
+          PY
 
       - name: Upload cycle facts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cycle-facts-r${{ github.run_id }}-a${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/cycle-facts/facts.json
+            ${{ runner.temp }}/cycle-facts/cycle-facts.json
+            ${{ runner.temp }}/cycle-facts/cycle-facts-origin.json
             ${{ runner.temp }}/cycle-facts/SHA256SUMS
           if-no-files-found: error
           include-hidden-files: false
