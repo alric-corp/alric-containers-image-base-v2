@@ -769,6 +769,15 @@ class ScanEvidenceTests(Case):
                 self.assertNotIn('scan', [name for unit in report['observations']['units'] for name in unit['facts']])
         one = translate(observed(), *scanned(change={(dev, 'arm64'): {'index_digest': 'sha256:' + 'ef' * 32}}))
         self.assertEqual(self.gap(one), 'SCAN_OF_ANOTHER_IMAGE')
+        # A release the observation shows absent has no image: evidence handed in with it is linked to nothing.
+        nothing = {member: {'read': 'ABSENT_CONFIRMED', 'hold': None, 'digest': None} for member in (PILOT, dev)}
+        absent = translate(observed(states=nothing, stable=nothing), *scanned())
+        self.assertEqual((field(absent, PILOT, 'release')['value'], self.gap(absent)),
+                         ('ABSENT', 'SCAN_NOT_LINKED_TO_THE_CURRENT_RELEASE'))
+        # Only the release that is current names an image, and only in the field of the release.
+        current = translate(observed())
+        self.assertEqual(('image_digests' in field(current, PILOT, 'release'), 'image_digests' in field(current, PILOT, 'block'),
+                          'image_digests' in field(absent, PILOT, 'release')), (True, False, False))
 
     def test_evidence_that_is_not_whole_or_has_a_finding_is_a_gap_and_never_a_failure_decided_here(self):
         dev = PILOT + '-dev'

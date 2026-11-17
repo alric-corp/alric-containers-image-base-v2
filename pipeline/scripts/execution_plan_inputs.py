@@ -604,8 +604,9 @@ def _translate(manifest, captures):
         for unit, field, value, gap, note in read:
             given[unit, field].append({'capture': capture, 'value': value, 'gap': gap, 'note': note})
     # The image each release has now, as an observation showed it: what the scan evidence of a unit has to be of.
-    images = {unit: item['note']['image_digests'] for (unit, field), items in given.items() for item in items
-              if field == 'release' and item['gap'] is None and 'image_digests' in item['note']}
+    # Only a release an observation showed current has this note (see _observation).
+    images = {unit: item['note']['image_digests'] for (unit, _), items in given.items() for item in items
+              if 'image_digests' in item['note']}
     for unit, whole, value, gap, note in _scan_evidence(scans, catalog, images):
         given[unit, 'scan'].append({'capture': whole, 'value': value, 'gap': gap, 'note': note})
     observations, previous, diagnosis = [], [], []

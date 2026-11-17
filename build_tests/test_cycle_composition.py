@@ -148,6 +148,11 @@ class CandidateTests(Case):
         self.assertEqual(sorted(cc.CANDIDATES), ['actions_adapter', 'orchestrator', 'plan_resolver'])
         self.assertTrue(all(len(sha) == 40 and set(sha) <= set('0123456789abcdef') for sha in cc.CANDIDATES.values()))
         self.assertEqual(sorted(cc.NOT_COMPOSED), ['observer'])
+        # The commits of the base this composition was written against: the resolver with the reader binding,
+        # the core as it was reviewed, and the adapter as develop has it. Another commit is another composition.
+        self.assertEqual(cc.CANDIDATES, {'plan_resolver': '189f6572ea626dbb6b7a1252ade0d265fe5d9a2c',
+                                         'orchestrator': '45573a4b1aa6d4fec320345422bec4f82fbc5361',
+                                         'actions_adapter': 'c1466a831fbe300a304a3ea6802b451640281110'})
 
     def test_a_commit_of_a_component_that_is_not_the_declared_one_refuses_the_report(self):
         for name in cc.CANDIDATES:
