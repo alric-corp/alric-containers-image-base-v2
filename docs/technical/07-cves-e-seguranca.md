@@ -200,6 +200,61 @@ releases antigas sem afirmar matching dessas CVEs. Não há PURL inventado, tran
 do resultado de scanner nem allowlist para obter zero. Dependências embutidas seguem o
 ciclo de atualização do Node; seu inventário histórico permanece em `coverage/`.
 
+O fechamento da cobertura embutida exige também
+`pipeline/release/nodejs22/coverage/assessment.json`. Esse arquivo contém fatos e
+provas, sem campo de aprovação: dois hashes ELF, arquiteturas, o inventário observado
+de `process.versions`, 21 componentes e referências das avaliações existentes. O gate
+confronta esse inventário com o processo medido e vincula a decisão aos digests de
+índice, manifest e config da imagem. `process.versions` não é um SBOM exaustivo de todas
+as cópias internas; a cópia separada de zlib no V8 recebe prova explícita.
+
+O workflow passa `--source-revision "$DISPATCH_SHA"`. O CLI exige que o assessment seja
+o arquivo regular versionado nessa revisão, com conteúdo idêntico ao blob Git, e que
+`HEAD` corresponda à revisão. Assim, o input acompanha o código revisado sem registrar
+o SHA do futuro commit dentro de si próprio. Hashes preservam integridade; não
+autenticam sozinhos a origem nem substituem a revisão do commit. Para as três fontes C
+materiais de zlib, o gate obtém por HTTPS os blobs primários em URLs de commit completo
+permitidas e confronta bytes, SHA-256 e Git blob SHA. Falha de obtenção, redirecionamento
+ou divergência torna a análise inconclusiva. Referências com `content_b64: null`
+preservam fontes e hashes históricos, mas não dão fechamento automático.
+
+A matriz finita dos 21 componentes e os pacotes anteriores continuam identificados em
+`review_basis`, com seus hashes e limites. A prova `unresolved_v1` indica que o gate
+ainda não deriva fechamento automático daquele material; ela não revoga a avaliação
+finita já feita nem exige refazer 21 auditorias. Um tipo de prova desconhecido, um
+componente ausente ou evidência insuficiente resulta em `INCONCLUSIVE`, nunca em
+ausência de vulnerabilidades. Não se aceita uma conclusão `approved` ou uma ausência
+de exploração como prova de que o componente não é afetado.
+
+No candidato 22.23.5, a CVE-2026-27171 permanece materialmente identificada nas duas
+cópias zlib dos dois ELF oficiais: as quatro funções exportadas de combinação de CRC
+contêm o laço com deslocamento aritmético e saída somente em zero, sem a guarda de
+comprimento negativo da correção upstream. O detector confronta os corpos completos
+com os símbolos dinâmicos e com oito fingerprints de operações afetadas fixados no
+código. Esses fingerprints só detectam a operação conhecida; uma função diferente não
+recebe aprovação por não coincidir. O achado tem escopo de componente e condição de
+chamada nativa `len2 < 0`; alcance por API JavaScript normal não foi demonstrado. Essa
+limitação não apaga o achado. A fonte CNA registra Low 2.9; a classificação Medium da
+consulta histórica permanece preservada separadamente.
+
+Os oito avisos Low OpenSSL preservam a revisão de fontes vendorizadas, correções
+upstream e condições restritas de API/configuração. Correção não observada nos trechos
+examinados não equivale a oito exposições Node.js confirmadas; o contrato automático
+mantém essas condições inconclusivas. Os JSONs brutos de Trivy, Syft e Grype permanecem
+intactos. Achados derivados das provas aparecem em `manual_findings`, separados dos
+matches dos scanners. A política complementar de build rejeita qualquer vulnerabilidade
+de componente assim confirmada e retém cobertura inconclusiva; ela não altera os
+limiares globais da Factory nem declara uma decisão corporativa ou exceção concedida.
+O candidato atual permanece retido: cobertura `INCONCLUSIVE` e política `REJECT` pela
+operação zlib afetada, mesmo quando os scans do candidato não enumeram CVEs.
+
+A cadeia assinada de SHASUMS vincula tarballs e executáveis oficiais. A resolução da
+tag Node para commit e os hashes dos blobs documentam separadamente as fontes GitHub;
+não há assinatura individual dessas fontes nem atestado de build fontes→ELF inferido.
+Os bytes medidos nas funções dos executáveis fornecem evidência independente da
+presença da operação. Os pacotes anteriores e os resultados históricos são
+preservados, sem reclassificar consultas de identificadores como scans das imagens.
+
 Ambos os membros preparam `NODE_OPTIONS=--use-openssl-ca`, com o bundle da imagem.
 Uma sobrescrita de `NODE_OPTIONS` pelo consumidor sem repetir essa opção pode alterar o
 conjunto de CAs utilizado. A validação dirigida deve cobrir HTTPS, `npm ci`, rejeição de

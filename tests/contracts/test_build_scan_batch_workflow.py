@@ -573,7 +573,10 @@ parser = argparse.ArgumentParser()
 parser.add_argument('command', choices=('build', 'scan'))
 parser.add_argument('--members', required=True)
 parser.add_argument('--reports', required=True)
+parser.add_argument('--source-revision')
 args = parser.parse_args()
+if args.command == 'scan' and not args.source_revision:
+    sys.exit(2)
 members = Path(args.members).read_text(encoding='utf-8').splitlines()
 if not members:
     sys.exit(2)
@@ -616,13 +619,15 @@ class UpstreamGateSequenceTests(unittest.TestCase):
                 self.assertIn('node_gate.py" ' + command, item['run'])
                 self.assertIn('--members "$RUNNER_TEMP/factory-v2/unit/members"', item['run'])
                 self.assertIn('--reports "$GITHUB_WORKSPACE/pipeline/reports/' + reports + '"', item['run'])
+                if command == 'scan':
+                    self.assertIn('--source-revision "$DISPATCH_SHA"', item['run'])
 
     def test_a_failed_source_check_stops_before_any_image_build(self):
         script = step(BUILD, UPSTREAM_BUILD)['run'] + '\n' + step(BUILD, BUILD_STEP)['run']
         for code in (0, 1, 2):
             with self.subTest(helper_exit=code):
                 runner = self.runner()
-                result = runner.hosted(script, UPSTREAM_EXIT=str(code))
+                result = runner.hosted(script, UPSTREAM_EXIT=str(code), DISPATCH_SHA=SHA)
                 self.assertEqual(result[0], code, result)
                 self.assertEqual(runner.called()[0], 'upstream build')
                 self.assertEqual(any(call.startswith('apko ') for call in runner.called()), code == 0)
@@ -634,7 +639,7 @@ class UpstreamGateSequenceTests(unittest.TestCase):
         for code in (0, 1, 2):
             with self.subTest(helper_exit=code):
                 runner = self.runner()
-                result = runner.hosted(script, UPSTREAM_EXIT=str(code))
+                result = runner.hosted(script, UPSTREAM_EXIT=str(code), DISPATCH_SHA=SHA)
                 self.assertEqual(result[0], code, result)
                 self.assertEqual(runner.called()[0], 'upstream scan')
                 self.assertIn('node-complement/decision.json', runner.written())
@@ -642,6 +647,65 @@ class UpstreamGateSequenceTests(unittest.TestCase):
                 if code:
                     self.assertEqual(runner.called(), ['upstream scan'])
                     self.assertEqual(runner.summary.read_text(encoding='utf-8'), '')
+
+    def test_real_main_retains_absent_or_invalid_assessment_before_digest_and_publication(self):
+        """Actual gate/main and Bash; only origin and publisher transports are doubles.
+
+        This does not run GitHub Actions, Docker, a scanner, GPG or AWS. Source revision
+        is an actual temporary Git commit, never an assessment self-approval string.
+        """
+        gate_source = (chain.ROOT / 'pipeline/scripts/node_gate.py').read_bytes()
+        publish_name = 'Publish each image by digest and read it back (signed ECR API)'
+        script = (step(BUILD, UPSTREAM_SCAN)['run'] + '\n' + step(BUILD, DIGESTS)['run'] + '\n'
+                  + step(BUILD, 'Stage the artifacts of the members')['run'] + '\n'
+                  + step(PUBLISH, publish_name)['run'])
+        for case in ('missing', 'invalid-claim'):
+            with self.subTest(input=case):
+                runner = Hosted(self)
+                runner.workspace = Path(runner.directory.name)
+                runner.members(('nodejs22', 'nodejs22-dev'))
+                (runner.pipeline / 'scripts/node_gate.py').write_bytes(gate_source)
+                source = runner.pipeline / 'release/nodejs22/coverage/assessment.json'
+                source.parent.mkdir(parents=True)
+                if case == 'invalid-claim':
+                    source.write_text(json.dumps({'schema_version': 1, 'approved': True, 'result': 'SATISFIED'}))
+                def git(*args):
+                    process = subprocess.run(['git', '-C', str(runner.workspace), '-c', 'user.name=coverage-fixture',
+                                              '-c', 'user.email=fixture@invalid', '-c', 'commit.gpgsign=false',
+                                              '-c', 'core.hooksPath=/dev/null', *args],
+                                             capture_output=True, text=True, check=False)
+                    self.assertEqual(process.returncode, 0, process.stderr)
+                    return process.stdout.strip()
+                git('init', '-q')
+                git('add', 'pipeline/scripts/node_gate.py')
+                if case == 'invalid-claim': git('add', 'pipeline/release/nodejs22/coverage/assessment.json')
+                git('commit', '-q', '-m', 'test: explicit coverage input fixture')
+                revision = git('rev-parse', 'HEAD')
+                origin = runner.tools / 'bash'
+                origin.write_text('#!/bin/sh\ncase "$1" in */verify-release.sh) '
+                                  'printf "fixture origin transport\\n"; exit 0;; esac\nexec /bin/bash "$@"\n')
+                origin.chmod(0o755)
+                for command in ('cp', 'mv'):
+                    transport = runner.tools / command
+                    transport.write_text('#!/bin/sh\nprintf "stage ' + command + ' %s\\n" "$*" >> "$CALLS"\nexit 0\n')
+                    transport.chmod(0o755)
+                python = runner.tools / 'python3'
+                python.write_text('#!/bin/sh\ncase "$*" in *scripts/publish_ecr.py*) '
+                                  'printf "publication transport\\n" >> "$CALLS"; exit 0;; esac\n'
+                                  + f'exec "{sys.executable}" "$@"\n')
+                python.chmod(0o755)
+                code, out, err = runner.hosted(script, DISPATCH_SHA=revision,
+                                               REGISTRY_ID='000000000000', UNIT_DIGESTS='nodejs22=sha256:' + 'a' * 64)
+                self.assertEqual(code, 1, (out, err))
+                decision = json.loads((runner.pipeline / 'reports/node-complement/decision.json').read_text())
+                self.assertEqual(decision['result'], 'INDETERMINATE', decision)
+                self.assertIn('reason', decision)
+                self.assertEqual(runner.called(), [])  # no digest reader, cp/mv staging or publication transport
+                self.assertFalse(runner.output.read_text().strip())
+                self.assertFalse((runner.pipeline / 'reports/publish').exists())
+                self.assertFalse((runner.pipeline / 'upload-sbom').exists())
+                self.assertFalse((runner.pipeline / 'upload-layouts').exists())
+                self.assertEqual((runner.pipeline / 'scripts/node_gate.py').read_bytes(), gate_source)
 
 
 class BatchScanTests(unittest.TestCase):
