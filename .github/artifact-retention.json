@@ -10,6 +10,7 @@
     {"workflow": "build-scan-publish-dev.yml", "name_prefix": "oci-layouts-", "retention_days": 1, "basis": "handoff", "reason": "the OCI layouts the build-scan job hands to the publish job of the same run, not evidence (the answer to Q2 on #87, comment 6758682341)"},
     {"workflow": "build-scan-publish-dev.yml", "name_prefix": "publish-evidence-", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-facts.yml", "name_prefix": "cycle-facts-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "cycle-observe-dev.yml", "name_prefix": "factory-v2-dev-cycle-observe-reports-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "health-collect-dev.yml", "name_prefix": "factory-v2-dev-health-collect-reports-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "independent-read-dev.yml", "name_prefix": "factory-v2-dev-independent-read-reports-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "inspect-dev.yml", "name_prefix": "factory-v2-dev-inspect-reports-r", "retention_days": 90, "basis": "RD-09"},
