@@ -649,6 +649,7 @@ def _folder(directory):
 
 
 def _run_produce(args, ask, stdout, stderr):
+    from contextlib import ExitStack
     import os
     declared_origin = {name: getattr(args, name) for name in ORIGIN_FIELDS}
     try:
@@ -669,22 +670,26 @@ def _run_produce(args, ask, stdout, stderr):
         validate(files)
     else:
         files, facts = produce(args.unit, declared_origin, catalog, _reader(args.root), _lister(args.root))
-    created = []
-    try:
-        for name in OUTPUT:
-            with open(os.path.join(args.out_dir, name), 'xb') as stream:
-                made = os.fstat(stream.fileno())
-                created.append((stream.name, made.st_dev, made.st_ino))
+    with ExitStack() as held:                     # the three files stay open until the cleanup is done
+        created = []
+        try:
+            for name in OUTPUT:
+                stream = held.enter_context(open(os.path.join(args.out_dir, name), 'xb'))
+                created.append(stream)
                 stream.write(files[name])
-    except BaseException:
-        for path, device, node in created:        # all three files or none: take out what this call created
-            try:
-                found = os.lstat(path)
-                if (found.st_dev, found.st_ino) == (device, node):
-                    os.unlink(path)
-            except OSError:
-                stderr.write(f'cycle_facts: {os.path.basename(path)} was left in the folder\n')
-        raise
+        except BaseException:
+            for stream in created:                # all three files or none: take out what this call created
+                try:
+                    # An open descriptor keeps its inode allocated, so an equal (st_dev, st_ino) on the path is
+                    # this call's file, never another writer's file that was given a freed, reused number.
+                    # shortcut: the window between lstat and unlink stays, as does a path replaced by a hard
+                    # link to the same inode; both need a directory fd with unlinkat, upgrade if that is wanted.
+                    made, found = os.fstat(stream.fileno()), os.lstat(stream.name)
+                    if (found.st_dev, found.st_ino) == (made.st_dev, made.st_ino):
+                        os.unlink(stream.name)
+                except OSError:
+                    stderr.write(f'cycle_facts: {os.path.basename(stream.name)} was left in the folder\n')
+            raise
     gap = gap_of(facts)
     report = {'written': list(OUTPUT), 'complete': gap is None,
               'facts_sha256': hashlib.sha256(files[OUTPUT[0]]).hexdigest()}

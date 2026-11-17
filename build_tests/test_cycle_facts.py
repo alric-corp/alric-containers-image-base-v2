@@ -1244,6 +1244,34 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual((code, out), (1, ''))
         self.assertEqual(self.folder(), {cf.OUTPUT[0]: other})
 
+    def test_the_cleanup_runs_while_the_created_files_are_still_open(self):
+        # Linux reuses the inode number of a file that was unlinked, so (st_dev, st_ino) alone cannot tell
+        # this call's file from another writer's. An open descriptor keeps the inode taken, so the cleanup
+        # must look at the path while the files of this call are open. This holds on every filesystem.
+        self.checkout()
+        real, real_lstat = builtins.open, os.lstat
+        opened, seen = [], []
+
+        def opening(path, mode='r', *more, **named):
+            if mode == 'xb' and str(path).endswith('/' + cf.OUTPUT[2]):
+                raise OSError(errno.ENOSPC, 'no space left on device')
+            stream = real(path, mode, *more, **named)
+            if mode == 'xb':
+                opened.append(stream)
+            return stream
+
+        def looking(path, *more, **named):
+            if str(path).startswith(str(self.out) + os.sep):
+                seen.append((os.path.basename(str(path)), [stream.closed for stream in opened]))
+            return real_lstat(path, *more, **named)
+        with mock.patch('builtins.open', opening), mock.patch('os.lstat', looking):
+            code, out, err = run(self.argv(), self.ask)
+        self.assertEqual((code, out), (1, ''))
+        self.assertEqual([name for name, _ in seen], list(cf.OUTPUT[:2]))
+        self.assertEqual([closed for _, closed in seen], [[False, False]] * 2)
+        self.assertEqual(self.folder(), {})
+        self.assertTrue(all(stream.closed for stream in opened))
+
     def test_a_cli_that_cannot_be_started_is_a_refusal_on_record(self):
         self.checkout()
         code, out, _ = run(self.argv(cli=str(self.base / 'no-such-cli')))
