@@ -1247,7 +1247,7 @@ class CommandLineTests(unittest.TestCase):
     def test_the_cleanup_runs_while_the_created_files_are_still_open(self):
         # Linux reuses the inode number of a file that was unlinked, so (st_dev, st_ino) alone cannot tell
         # this call's file from another writer's. An open descriptor keeps the inode taken, so the cleanup
-        # must look at the path while the files of this call are open. This holds on every filesystem.
+        # must look at each path while the file of this call is still open. This holds on every filesystem.
         self.checkout()
         real, real_lstat = builtins.open, os.lstat
         opened, seen = [], []
@@ -1262,13 +1262,13 @@ class CommandLineTests(unittest.TestCase):
 
         def looking(path, *more, **named):
             if str(path).startswith(str(self.out) + os.sep):
-                seen.append((os.path.basename(str(path)), [stream.closed for stream in opened]))
+                seen.append((os.path.basename(str(path)), [stream.closed for stream in opened if stream.name == str(path)]))
             return real_lstat(path, *more, **named)
         with mock.patch('builtins.open', opening), mock.patch('os.lstat', looking):
             code, out, err = run(self.argv(), self.ask)
         self.assertEqual((code, out), (1, ''))
-        self.assertEqual([name for name, _ in seen], list(cf.OUTPUT[:2]))
-        self.assertEqual([closed for _, closed in seen], [[False, False]] * 2)
+        self.assertEqual(sorted(name for name, _ in seen), sorted(cf.OUTPUT[:2]))
+        self.assertEqual([closed for _, closed in seen], [[False]] * 2)        # each file is open when its path is looked at
         self.assertEqual(self.folder(), {})
         self.assertTrue(all(stream.closed for stream in opened))
 

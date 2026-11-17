@@ -649,7 +649,6 @@ def _folder(directory):
 
 
 def _run_produce(args, ask, stdout, stderr):
-    from contextlib import ExitStack
     import os
     declared_origin = {name: getattr(args, name) for name in ORIGIN_FIELDS}
     try:
@@ -670,15 +669,15 @@ def _run_produce(args, ask, stdout, stderr):
         validate(files)
     else:
         files, facts = produce(args.unit, declared_origin, catalog, _reader(args.root), _lister(args.root))
-    with ExitStack() as held:                     # the three files stay open until the cleanup is done
-        created = []
-        try:
-            for name in OUTPUT:
-                stream = held.enter_context(open(os.path.join(args.out_dir, name), 'xb'))
-                created.append(stream)
-                stream.write(files[name])
-        except BaseException:
-            for stream in created:                # all three files or none: take out what this call created
+    def write(names):
+        # Each file stays open while the files after it are made, and its own cleanup runs before it is closed.
+        if not names:
+            return
+        with open(os.path.join(args.out_dir, names[0]), 'xb') as stream:
+            try:
+                stream.write(files[names[0]])
+                write(names[1:])
+            except BaseException:                 # all three files or none: take out what this call created
                 try:
                     # An open descriptor keeps its inode allocated, so an equal (st_dev, st_ino) on the path is
                     # this call's file, never another writer's file that was given a freed, reused number.
@@ -689,7 +688,8 @@ def _run_produce(args, ask, stdout, stderr):
                         os.unlink(stream.name)
                 except OSError:
                     stderr.write(f'cycle_facts: {os.path.basename(stream.name)} was left in the folder\n')
-            raise
+                raise
+    write(OUTPUT)
     gap = gap_of(facts)
     report = {'written': list(OUTPUT), 'complete': gap is None,
               'facts_sha256': hashlib.sha256(files[OUTPUT[0]]).hexdigest()}
