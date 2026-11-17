@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import posixpath
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -109,11 +110,34 @@ def root_files(layout, manifest, config, oci):
                         raise ValueError('tipo/link OCI sobrescrito: identidade inconclusiva: ' + name)
                 data = archive.extractfile(entry).read() if entry.isfile() else None
                 root[name] = {'kind': 'file' if entry.isfile() else 'dir' if entry.isdir() else 'link',
-                              'data': data, 'mode': entry.mode, 'target': entry.linkname}
+                              'data': data, 'mode': entry.mode, 'target': entry.linkname, 'hardlink': entry.islnk()}
     return root
 
 
 def identity(root, version, expected, member):
+    # Não aceitar aliases explícitos do executável, mesmo com outro basename.
+    for name, row in root.items():
+        if row['kind'] != 'link':
+            continue
+        current, visited = name, set()
+        for _ in range(64):
+            if current == 'usr/bin/node':
+                raise ValueError('outro caminho aponta ao executável Node')
+            if current in visited:
+                raise ValueError('ciclo de links OCI: identidade inconclusiva')
+            visited.add(current)
+            parts = current.split('/')
+            prefix = next(('/'.join(parts[:n]) for n in range(1, len(parts) + 1)
+                           if root.get('/'.join(parts[:n]), {}).get('kind') == 'link'), None)
+            if prefix is None:
+                break
+            link = root[prefix]
+            target = link['target']
+            base = '' if target.startswith('/') or link.get('hardlink') else posixpath.dirname(prefix)
+            current = posixpath.normpath(posixpath.join(base, target.lstrip('/'),
+                                                       current[len(prefix):].lstrip('/'))).lstrip('/')
+        else:
+            raise ValueError('cadeia de links OCI excessiva')
     nodes = [p for p, row in root.items() if p.rsplit('/', 1)[-1] in ('node', 'nodejs') and row['kind'] != 'dir']
     if nodes != ['usr/bin/node'] or root[nodes[0]]['kind'] != 'file':
         raise ValueError('a imagem não contém exatamente um Node regular em /usr/bin/node')

@@ -24,7 +24,7 @@ class GateTests(unittest.TestCase):
         self.binary = b'fixture bytes, never a real scanner report'
         self.digest = gate.sha(self.binary)
         self.root = {'usr/bin/node': {'kind': 'file', 'data': self.binary},
-                     'usr/lib/apk/db/installed': {'data': b'P:image-base-nodejs-22\nV:22.23.5-r0\no:image-base-nodejs-22\np:nodejs=22.23.5-r0\nF:usr/bin\nR:node\n\n'}}
+                     'usr/lib/apk/db/installed': {'kind': 'file', 'data': b'P:image-base-nodejs-22\nV:22.23.5-r0\no:image-base-nodejs-22\np:nodejs=22.23.5-r0\nF:usr/bin\nR:node\n\n'}}
         self.syft = {'source': {'type': 'directory', 'metadata': {'path': '/fixture/binary'}}, 'descriptor': {'version': '1.57.2'}, 'artifacts': [
             {'name': 'node', 'type': 'binary', 'version': '22.23.5'}], 'files': [
             {'location': {'path': '/usr/bin/node'}, 'digests': [{'algorithm': 'sha256', 'value': self.digest}]}]}
@@ -38,6 +38,13 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.identity(self.root, '22.23.5', self.digest, 'nodejs22')
 
+    def test_renamed_link_alias_is_not_a_second_executable_path(self):
+        for target, hardlink in (('/usr/bin/node', False), ('usr/bin/node', True), ('../../usr/bin/node', False)):
+            with self.subTest(target=target):
+                root = copy.deepcopy(self.root)
+                root['opt/hidden/runtime22'] = {'kind': 'link', 'target': target, 'hardlink': hardlink}
+                with self.assertRaises(ValueError): gate.identity(root, '22.23.5', self.digest, 'nodejs22')
+
     def test_hash_origin_provider_and_runtime_tooling_are_required(self):
         for change in ('hash', 'owner', 'version', 'provider', 'tool'):
             with self.subTest(change=change):
@@ -47,7 +54,7 @@ class GateTests(unittest.TestCase):
                 if change == 'owner': root['usr/lib/apk/db/installed']['data'] = b'P:unknown\nF:usr/bin\nR:node\n'
                 if change == 'version': root['usr/lib/apk/db/installed']['data'] = root['usr/lib/apk/db/installed']['data'].replace(b'22.23.5', b'22.23.2')
                 if change == 'provider': root['usr/lib/apk/db/installed']['data'] += b'P:nodejs-24\np:nodejs=24.1.0\n\n'
-                if change == 'tool': root['usr/bin/npm'] = {'kind': 'link'}
+                if change == 'tool': root['usr/bin/npm'] = {'kind': 'link', 'target': '../lib/node_modules/npm/bin/npm-cli.js'}
                 with self.assertRaises(ValueError): gate.identity(root, '22.23.5', expected, 'nodejs22')
 
     def test_no_matches_is_not_proof_and_any_match_blocks(self):
