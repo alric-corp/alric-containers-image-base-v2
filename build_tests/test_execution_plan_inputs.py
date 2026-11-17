@@ -844,7 +844,12 @@ class ScanEvidenceTests(Case):
                  ('the cycle of another run', {'cycle': dict(cycle, build_run=43631324999)}),
                  ('the cycle of another attempt', {'cycle': dict(cycle, build_attempt=2)}),
                  ('the cycle with no run', {'cycle': {key: value for key, value in cycle.items() if key != 'build_run'}}),
-                 ('the cycle with no attempt', {'cycle': dict(cycle, build_attempt=None)})]
+                 ('the cycle with no attempt', {'cycle': dict(cycle, build_attempt=None)}),
+                 # What is absent on both sides is not an agreement: no run, or no attempt, is no build.
+                 ('no run id in the run nor in the cycle', {'build': {'run': None}, 'cycle': dict(cycle, build_run=None)}),
+                 ('no attempt in the run nor in the cycle', {'build': {'attempt': KeyError},
+                                                            'cycle': {key: value for key, value in cycle.items()
+                                                                      if key != 'build_attempt'}})]
         for label, change in cases:
             with self.subTest(label):
                 report = translate(observed(**change), *scanned())
