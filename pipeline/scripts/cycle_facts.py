@@ -669,27 +669,34 @@ def _run_produce(args, ask, stdout, stderr):
         validate(files)
     else:
         files, facts = produce(args.unit, declared_origin, catalog, _reader(args.root), _lister(args.root))
-    def write(names):
-        # Each file stays open while the files after it are made, and its own cleanup runs before it is closed.
-        if not names:
-            return
-        with open(os.path.join(args.out_dir, names[0]), 'xb') as stream:
+    pins = {}
+    try:
+        for name in OUTPUT:
+            path = os.path.join(args.out_dir, name)
+            with open(path, 'xb') as stream:
+                pins[path] = -1
+                pins[path] = os.dup(stream.fileno())
+                stream.write(files[name])
+                stream.flush()                    # a late write error surfaces here, with the file still ours
+    except BaseException:                         # all three files or none: take out what this call created
+        for path, pin in pins.items():
             try:
-                stream.write(files[names[0]])
-                write(names[1:])
-            except BaseException:                 # all three files or none: take out what this call created
-                try:
-                    # An open descriptor keeps its inode allocated, so an equal (st_dev, st_ino) on the path is
-                    # this call's file, never another writer's file that was given a freed, reused number.
-                    # shortcut: the window between lstat and unlink stays, as does a path replaced by a hard
-                    # link to the same inode; both need a directory fd with unlinkat, upgrade if that is wanted.
-                    made, found = os.fstat(stream.fileno()), os.lstat(stream.name)
-                    if (found.st_dev, found.st_ino) == (made.st_dev, made.st_ino):
-                        os.unlink(stream.name)
-                except OSError:
-                    stderr.write(f'cycle_facts: {os.path.basename(stream.name)} was left in the folder\n')
-                raise
-    write(OUTPUT)
+                # The duplicate descriptor keeps the inode allocated even after the stream is closed (or its
+                # close failed), so an equal (st_dev, st_ino) on the path is this call's file, never another
+                # writer's file that was given a freed, reused number. A pin of -1 (the dup failed) cannot
+                # prove it, so that file is reported and left.
+                # shortcut: the window between lstat and unlink stays, as does a path replaced by a hard
+                # link to the same inode; both need a directory fd with unlinkat, upgrade if that is wanted.
+                made, found = os.fstat(pin), os.lstat(path)
+                if (found.st_dev, found.st_ino) == (made.st_dev, made.st_ino):
+                    os.unlink(path)
+            except OSError:
+                stderr.write(f'cycle_facts: {os.path.basename(path)} was left in the folder\n')
+        raise
+    finally:
+        for pin in pins.values():
+            if pin >= 0:
+                os.close(pin)
     gap = gap_of(facts)
     report = {'written': list(OUTPUT), 'complete': gap is None,
               'facts_sha256': hashlib.sha256(files[OUTPUT[0]]).hexdigest()}

@@ -1244,33 +1244,85 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual((code, out), (1, ''))
         self.assertEqual(self.folder(), {cf.OUTPUT[0]: other})
 
-    def test_the_cleanup_runs_while_the_created_files_are_still_open(self):
+    def test_the_cleanup_looks_at_each_path_while_a_descriptor_still_holds_its_inode(self):
         # Linux reuses the inode number of a file that was unlinked, so (st_dev, st_ino) alone cannot tell
-        # this call's file from another writer's. An open descriptor keeps the inode taken, so the cleanup
-        # must look at each path while the file of this call is still open. This holds on every filesystem.
+        # this call's file from another writer's. A descriptor kept open on the inode keeps its number taken,
+        # so the cleanup must compare each path while such a descriptor is open, closed stream or not.
         self.checkout()
         real, real_lstat = builtins.open, os.lstat
-        opened, seen = [], []
+        looked = []
+
+        def holding(path):
+            found = real_lstat(path)
+            for number in os.listdir('/dev/fd'):
+                try:
+                    held = os.fstat(int(number))
+                except OSError:
+                    continue
+                if (held.st_dev, held.st_ino) == (found.st_dev, found.st_ino):
+                    return True
+            return False
 
         def opening(path, mode='r', *more, **named):
             if mode == 'xb' and str(path).endswith('/' + cf.OUTPUT[2]):
                 raise OSError(errno.ENOSPC, 'no space left on device')
-            stream = real(path, mode, *more, **named)
-            if mode == 'xb':
-                opened.append(stream)
-            return stream
+            return real(path, mode, *more, **named)
 
         def looking(path, *more, **named):
             if str(path).startswith(str(self.out) + os.sep):
-                seen.append((os.path.basename(str(path)), [stream.closed for stream in opened if stream.name == str(path)]))
+                looked.append((os.path.basename(str(path)), holding(path)))
             return real_lstat(path, *more, **named)
         with mock.patch('builtins.open', opening), mock.patch('os.lstat', looking):
             code, out, err = run(self.argv(), self.ask)
         self.assertEqual((code, out), (1, ''))
-        self.assertEqual(sorted(name for name, _ in seen), sorted(cf.OUTPUT[:2]))
-        self.assertEqual([closed for _, closed in seen], [[False]] * 2)        # each file is open when its path is looked at
+        self.assertEqual(sorted(looked), sorted((name, True) for name in cf.OUTPUT[:2]))
         self.assertEqual(self.folder(), {})
-        self.assertTrue(all(stream.closed for stream in opened))
+
+    def test_a_flush_or_close_that_fails_at_any_of_the_three_files_leaves_none_behind(self):
+        self.checkout()
+        real = builtins.open
+
+        class Raw(io.FileIO):
+            fails = ''
+
+            def write(self, data):
+                if self.fails == 'flush':
+                    raise OSError(errno.ENOSPC, 'no space left on device')
+                return super().write(data)
+
+            def close(self):
+                super().close()
+                if self.fails == 'close' and not getattr(self, 'done', False):
+                    self.done = True
+                    raise OSError(errno.EIO, 'input/output error')
+
+        def descriptors():
+            return sorted(os.listdir('/dev/fd'))
+        for name in cf.OUTPUT:
+            for fails in ('flush', 'close'):
+                with self.subTest(name=name, fails=fails):
+                    def opening(path, mode='r', *more, name=name, fails=fails, **named):
+                        if mode != 'xb' or not str(path).endswith('/' + name):
+                            return real(path, mode, *more, **named)
+                        raw = Raw(path, 'xb')
+                        raw.fails = fails
+                        return io.BufferedWriter(raw)
+                    before = len(descriptors())
+                    with mock.patch('builtins.open', opening):
+                        code, out, err = run(self.argv(), self.ask)
+                    self.assertEqual((code, out), (1, ''))
+                    self.assertIn('OSError', err)
+                    self.assertNotIn('was left in the folder', err)
+                    self.assertEqual(self.folder(), {})
+                    self.assertEqual(len(descriptors()), before)          # no pinned descriptor outlives the call
+
+    def test_a_file_that_cannot_be_proven_to_be_this_calls_is_reported_and_left(self):
+        self.checkout()
+        with mock.patch('os.dup', side_effect=OSError(errno.EMFILE, 'too many open files')):
+            code, out, err = run(self.argv(), self.ask)
+        self.assertEqual((code, out), (1, ''))
+        self.assertIn(f'cycle_facts: {cf.OUTPUT[0]} was left in the folder', err)
+        self.assertEqual(sorted(self.folder()), [cf.OUTPUT[0]])
 
     def test_a_cli_that_cannot_be_started_is_a_refusal_on_record(self):
         self.checkout()
