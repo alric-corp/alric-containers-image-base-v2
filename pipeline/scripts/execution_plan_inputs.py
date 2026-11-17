@@ -43,6 +43,15 @@ What each kind gives:
 * INDEPENDENT_READ, the report of the independent DEV read: release CURRENT for a unit when the
   read is complete, ended with exit 0 and shows every member present, its state and stable
   linked to the release. A read that is not complete gives nothing: neither CURRENT nor ABSENT.
+* SCAN_EVIDENCE, the evidence the build of one unit keeps of its scan, one file for each member
+  and architecture (evidence-<arch>.json): scan PASSED for a unit when every member has both
+  files, each scanned the architecture it names, ended with exit 0 and counted no finding, and
+  each is of the image the release has now. Which image that is comes from a CYCLE_OBSERVATION
+  that shows the release CURRENT: the digest of stable of each member. Without it, or with
+  evidence of another digest, the scan is a gap. A finding, or an exit that is not 0, is a gap
+  too: no policy judged it. The body names no run: what ties the evidence to the release is
+  the digest of the image; the run written is the one the manifest declares for the files, and
+  the evidence hash written is of the list of their hashes, by member and architecture.
 * SCAN_BATCH_SUMMARY, the summary of a build run: scan PASSED for a unit when the summary is
   complete, has no error and every member has both platforms CLEAN. Findings are not a
   failure here: no policy judged them, and this module is not a second classifier.
@@ -105,7 +114,8 @@ ENVIRONMENT = 'DEV'
 FACTS = ('source', 'components', 'reevaluation', 'release', 'scan', 'block')
 FIELDS = FACTS + ('previous_state', 'wolfi')
 KINDS = ('INDEPENDENT_READ', 'SCAN_BATCH_SUMMARY', 'PREVIOUS_STATE', 'CATALOG_SUPPORT_DOCUMENT',
-         'FACTORY_RELEASE_RECORD', 'WOLFI_COLLECTION', 'CYCLE_FACTS', 'CYCLE_FACTS_ORIGIN', 'CYCLE_OBSERVATION')
+         'FACTORY_RELEASE_RECORD', 'WOLFI_COLLECTION', 'CYCLE_FACTS', 'CYCLE_FACTS_ORIGIN', 'CYCLE_OBSERVATION',
+         'SCAN_EVIDENCE')
 # The version each kind declares in its body, and the one this module reads.
 VERSIONS = {'INDEPENDENT_READ': ('schema_version', 1), 'SCAN_BATCH_SUMMARY': ('schema_version', 1),
             'PREVIOUS_STATE': ('schema_version', 1), 'FACTORY_RELEASE_RECORD': ('schema_version', 1),
@@ -116,6 +126,8 @@ FIRST_CYCLE_PILOT = ('python3-13',)
 # The candidate of the observer (#186) the kind CYCLE_OBSERVATION was written against; not an approved successor.
 OBSERVER_CONTRACT = '559ba86e3369dda541165891247658303dc99acf'
 READ_FOUND, READ_ABSENT = 'FOUND', 'ABSENT_CONFIRMED'       # the two classes of a reading that concluded
+SEVERITIES = ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN')       # the counts the scan of one unit writes
+LAYOUT = re.compile(r'([a-z0-9][a-z0-9-]{0,62})\.oci')              # the layout the scan of one unit names: its member
 PLATFORMS = ('linux/amd64', 'linux/arm64')
 MANIFEST_FIELDS = ('schema_version', 'environment', 'source_sha', 'units', 'captures')
 CAPTURE_FIELDS = ('name', 'kind', 'sha256', 'bytes', 'provenance')
@@ -139,8 +151,8 @@ REQUIRED = {
     'release': ('CURRENT, ABSENT or UNKNOWN from an explicit read, with the run that read it',
                 'INDEPENDENT_READ, for a unit that has a release to read, or CYCLE_OBSERVATION'),
     'scan': ('PASSED, FAILED, ABSENT or UNKNOWN from a recorded scan, with the run that made it',
-             'SCAN_BATCH_SUMMARY of a build run of a batch; the build of one unit keeps its scan evidence by '
-             'architecture, and no capture kind here reads it yet'),
+             'SCAN_EVIDENCE of the build of one unit, with a CYCLE_OBSERVATION that shows which image the release '
+             'has; or SCAN_BATCH_SUMMARY of the build of a batch'),
     'block': ('CLEAR, BLOCKED or UNKNOWN from a recorded block, with the run that read it',
               'CYCLE_OBSERVATION: the hold of the state of each member'),
     'previous_state': ('the explicit previous state of the unit: no successful cycle yet, or the basis of the last one',
@@ -162,6 +174,9 @@ REMAINS = {
     'OBSERVATION_NOT_COMPLETE': 'an observation in which every reading concluded and the links agree',
     'STATE_READ_NOT_CONCLUDED': 'the state of every member, read or confirmed absent, with its hold said',
     'SCAN_JOB_IS_NOT_A_VERDICT': 'the recorded scan of the unit; the job of a run says that it ran, not what it found',
+    'SCAN_NOT_LINKED_TO_THE_CURRENT_RELEASE': 'an observation that shows the release current, to say which image the '
+                                              'scan has to be of',
+    'SCAN_OF_ANOTHER_IMAGE': 'scan evidence of the image the release has now: this evidence is of another digest',
     'FIRST_CYCLE_OUTSIDE_THE_PILOT': 'a previous state with the basis of a successful cycle; an explicit first cycle '
                                      'is taken only for the units of the pilot',
     'SCAN_NOT_COMPLETE': 'a complete summary with both platforms of every member of the unit',
@@ -492,7 +507,57 @@ def _observation(capture, body, catalog):
                 yield unit['unit'], field, None, 'OBSERVATION_NOT_COMPLETE', note
             else:
                 value, gap, more = seen_of[field]()
+                if value == 'CURRENT':      # the image the release has now: what a scan of the unit has to be of
+                    more = {'image_digests': {member: stable[member].get('digest') for member in members}}
                 yield unit['unit'], field, value, gap, {**note, **more}
+
+
+def _scan_evidence(scans, catalog, images):
+    """The scan evidence of the build of one unit, by member and architecture, as the scan of each unit it is of."""
+    owner = {member: unit for unit, members in catalog for member in members}
+    found = {}
+    for capture, body in scans:
+        where = f"capture {capture['name']}"
+        layout = LAYOUT.fullmatch(body['layout']) if type(body.get('layout')) is str else None
+        _require(layout is not None and body.get('platform') in PLATFORMS, 'CAPTURE_FORM', where)
+        _require(layout.group(1) in owner, 'CAPTURE_OF_ANOTHER_UNIT', where)
+        place = found.setdefault(owner[layout.group(1)], {})
+        _require((layout.group(1), body['platform']) not in place, 'FACT_GIVEN_TWICE', where)
+        place[layout.group(1), body['platform']] = (capture, body)
+    for unit, members in catalog:
+        if unit not in found:
+            continue
+        given = [found[unit][key] for key in sorted(found[unit])]
+        runs = [capture['provenance'] for capture, _ in given]
+        _require(all(run is None or run == other for run in runs for other in runs if other is not None),
+                 'PROVENANCE_DIVERGES', f'unit {unit} field scan')
+        listed = [{'member': member, 'platform': platform, 'capture': capture['name'], 'sha256': capture['sha256'],
+                   'index_digest': body.get('index_digest'), 'exit_code': body.get('exit_code'),
+                   'counts': body.get('counts')}
+                  for (member, platform), (capture, body) in sorted(found[unit].items())]
+        note = {'evidence': listed}
+        # One name and one hash for the whole evidence of the unit: the hash is of the list of the hashes of its files.
+        whole = {'name': given[0][0]['name'], 'provenance': runs[0], 'sha256': hashlib.sha256(canonical(
+            [{name: item[name] for name in ('member', 'platform', 'sha256')} for item in listed]).encode('utf-8')).hexdigest()}
+        complete = sorted(found[unit]) == sorted((member, platform) for member in members for platform in PLATFORMS) and all(
+            'error' not in body and type(body.get('exit_code')) is int
+            and body.get('scanned_architecture') == platform.rpartition('/')[2]
+            and type(body.get('index_digest')) is str and type(body.get('counts')) is dict
+            and sorted(body['counts']) == sorted(SEVERITIES)
+            and all(type(count) is int and count >= 0 for count in body['counts'].values())
+            for (_, platform), (_, body) in found[unit].items())
+        if None in runs:
+            yield unit, whole, None, 'NO_RUN_PROVENANCE', note
+        elif not complete:
+            yield unit, whole, None, 'SCAN_NOT_COMPLETE', note
+        elif unit not in images:
+            yield unit, whole, None, 'SCAN_NOT_LINKED_TO_THE_CURRENT_RELEASE', note
+        elif any(item['index_digest'] != images[unit].get(item['member']) for item in listed):
+            yield unit, whole, None, 'SCAN_OF_ANOTHER_IMAGE', {**note, 'image_digests': images[unit]}
+        elif any(item['exit_code'] != 0 or any(item['counts'].values()) for item in listed):
+            yield unit, whole, None, 'SCAN_FINDINGS_HAVE_NO_VERDICT', note
+        else:
+            yield unit, whole, 'PASSED', None, {**note, 'image_digests': images[unit]}
 
 
 READERS = {'INDEPENDENT_READ': _independent_read, 'SCAN_BATCH_SUMMARY': _scan_summary, 'PREVIOUS_STATE': _previous,
@@ -509,7 +574,7 @@ def _translate(manifest, captures):
         _require(name in names, 'CAPTURE_NOT_IN_THE_MANIFEST', f'capture {_label(name)}')
     catalog = listed['catalog']
     given = {(unit, field): [] for unit, _ in catalog for field in FIELDS}
-    support = None
+    support, scans = None, []
     bodies = {capture['name']: read_body(capture, captures.get(capture['name'])) for capture in listed['captures']}
     # An origin document belongs to the facts whose hash it names: one origin for one document of facts.
     origins = {}
@@ -529,12 +594,20 @@ def _translate(manifest, captures):
             continue
         if capture['kind'] == 'CYCLE_FACTS_ORIGIN':
             continue
+        if capture['kind'] == 'SCAN_EVIDENCE':
+            scans.append((capture, body))
+            continue
         if capture['kind'] == 'CYCLE_FACTS':
             read = _cycle_facts(capture, body, catalog, listed['source_sha'], captures, origins)
         else:
             read = READERS[capture['kind']](capture, body, catalog)
         for unit, field, value, gap, note in read:
             given[unit, field].append({'capture': capture, 'value': value, 'gap': gap, 'note': note})
+    # The image each release has now, as an observation showed it: what the scan evidence of a unit has to be of.
+    images = {unit: item['note']['image_digests'] for (unit, field), items in given.items() for item in items
+              if field == 'release' and item['gap'] is None and 'image_digests' in item['note']}
+    for unit, whole, value, gap, note in _scan_evidence(scans, catalog, images):
+        given[unit, 'scan'].append({'capture': whole, 'value': value, 'gap': gap, 'note': note})
     observations, previous, diagnosis = [], [], []
     for unit, members in catalog:
         facts, fields = {}, {}

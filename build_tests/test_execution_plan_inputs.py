@@ -115,6 +115,26 @@ def observed(provenance=OBSERVER_RUN, unit=PILOT, states=None, stable=None, job=
     return capture('cycle-observation.json', 'CYCLE_OBSERVATION', body, provenance)
 
 
+BUILD_RUN = {'sha': SOURCE, 'run': '43631324998', 'attempt': '1'}     # the run release r43631324998-a1 was built in
+
+
+def evidence(member=PILOT, arch='amd64', provenance=BUILD_RUN, name=None, **changes):
+    """One file of the scan evidence of the build of one unit, in the fields scan_counts.py writes; written by hand."""
+    body = {'platform': f'linux/{arch}', 'layout': f'{member}.oci',
+            'index_digest': STATE_DIGESTS.get(member, 'sha256:' + 'ab' * 32),
+            'manifest_digest': 'sha256:' + hashlib.sha256(f'{member} {arch}'.encode()).hexdigest(), 'exit_code': 0,
+            'scanned_architecture': arch, 'counts': dict.fromkeys(epi.SEVERITIES, 0), **changes}
+    body = {key: value for key, value in body.items() if value is not KeyError}
+    return capture(name or f'{member}.evidence-{arch}.json', 'SCAN_EVIDENCE', body, provenance)
+
+
+def scanned(unit=PILOT, change=None, **every):
+    """The four files of a unit: both members, both architectures. change gives other fields to (member, arch)."""
+    change = change or {}
+    return [evidence(member, arch, **{**every, **change.get((member, arch), {})})
+            for member in (unit, unit + '-dev') for arch in ('amd64', 'arm64')]
+
+
 def first_cycle(*units):
     return capture('previous-state.json', 'PREVIOUS_STATE', {'schema_version': 1, 'units': [
         {'unit': unit, 'last_successful': None, 'cycles': []} for unit in units]})
@@ -700,6 +720,111 @@ class ObservationTests(Case):
         self.refused(translate(observed(), read()), 'FACT_GIVEN_TWICE', f'unit {PILOT} field release')
 
 
+class ScanEvidenceTests(Case):
+    """SCAN_EVIDENCE: the scan the build of one unit kept, tied to the image the release has now by its digest."""
+
+    def gap(self, report, unit=PILOT):
+        """The gap the evidence is, among the gaps of the scan: an observation is one too, for the job of its run."""
+        scan = field(report, unit, 'scan')
+        self.assertEqual(scan['state'], 'GAP')
+        found = [item['gap'] for item in scan['captures'] if 'evidence' in item]
+        self.assertEqual(len(found), 1, scan)
+        self.assertEqual(scan['remains'], epi.REMAINS[scan['gap']])
+        return found[0]
+
+    def test_clean_evidence_of_the_image_the_release_has_is_the_scan_of_the_unit_with_its_run(self):
+        files = scanned()
+        report = translate(observed(), *files)
+        listed = [{'member': member, 'platform': f'linux/{arch}', 'sha256': entry['sha256']}
+                  for (member, arch), (entry, _) in zip(((m, a) for m in (PILOT, PILOT + '-dev') for a in ('amd64', 'arm64')), files)]
+        whole = hashlib.sha256(epi.canonical(listed).encode()).hexdigest()
+        self.assertEqual(report['observations']['units'][0]['facts']['scan'], {
+            'value': 'PASSED', 'origin': {**BUILD_RUN, 'evidence_sha256': whole}})
+        scan = field(report, PILOT, 'scan')
+        self.assertEqual((scan['state'], [item['capture'] for item in scan['evidence']], scan['image_digests']),
+                         ('TRANSLATED', ['python3-13.evidence-amd64.json', 'python3-13.evidence-arm64.json',
+                                         'python3-13-dev.evidence-amd64.json', 'python3-13-dev.evidence-arm64.json'],
+                          STATE_DIGESTS))
+        self.assertNotIn(whole, [entry['sha256'] for entry, _ in files])
+        # Another file is another evidence: the hash written changes with any of the four.
+        other = translate(observed(), *scanned(change={(PILOT, 'arm64'): {'manifest_digest': 'sha256:' + 'cd' * 32}}))
+        self.assertNotEqual(other['observations']['units'][0]['facts']['scan']['origin']['evidence_sha256'], whole)
+
+    def test_without_the_image_of_the_release_or_with_another_image_the_scan_is_a_gap(self):
+        dev = PILOT + '-dev'
+        cases = [
+            ('no observation', [], 'SCAN_NOT_LINKED_TO_THE_CURRENT_RELEASE'),
+            ('an observation that does not show the release current', [observed(states={dev: {'current_is_release': False}})],
+             'SCAN_NOT_LINKED_TO_THE_CURRENT_RELEASE'),
+            ('an observation that is not complete', [observed(complete=False)], 'SCAN_NOT_LINKED_TO_THE_CURRENT_RELEASE'),
+            ('an observation with no run', [observed(provenance=None)], 'SCAN_NOT_LINKED_TO_THE_CURRENT_RELEASE'),
+            ('an independent read in the place of the observation', [read()], 'SCAN_NOT_LINKED_TO_THE_CURRENT_RELEASE'),
+            ('stable at another digest than the evidence', [observed(stable={dev: {'digest': 'sha256:' + 'ef' * 32}})],
+             'SCAN_OF_ANOTHER_IMAGE'),
+            ('stable with no digest said', [observed(stable={PILOT: {'digest': None}})], 'SCAN_OF_ANOTHER_IMAGE')]
+        for label, others, gap in cases:
+            with self.subTest(label):
+                report = translate(*others, *scanned())
+                self.assertEqual(self.gap(report), gap)
+                self.assertNotIn('scan', [name for unit in report['observations']['units'] for name in unit['facts']])
+        one = translate(observed(), *scanned(change={(dev, 'arm64'): {'index_digest': 'sha256:' + 'ef' * 32}}))
+        self.assertEqual(self.gap(one), 'SCAN_OF_ANOTHER_IMAGE')
+
+    def test_evidence_that_is_not_whole_or_has_a_finding_is_a_gap_and_never_a_failure_decided_here(self):
+        dev = PILOT + '-dev'
+        cases = [({(dev, 'arm64'): {'error': 'scanner read amd64, expected arm64'}}, 'SCAN_NOT_COMPLETE'),
+                 ({(PILOT, 'amd64'): {'scanned_architecture': 'arm64'}}, 'SCAN_NOT_COMPLETE'),
+                 ({(PILOT, 'amd64'): {'exit_code': KeyError}}, 'SCAN_NOT_COMPLETE'),
+                 ({(PILOT, 'amd64'): {'exit_code': '0'}}, 'SCAN_NOT_COMPLETE'),
+                 ({(PILOT, 'amd64'): {'counts': KeyError}}, 'SCAN_NOT_COMPLETE'),
+                 ({(PILOT, 'amd64'): {'counts': {'CRITICAL': 0}}}, 'SCAN_NOT_COMPLETE'),
+                 ({(PILOT, 'amd64'): {'counts': {**dict.fromkeys(epi.SEVERITIES, 0), 'LOW': '0'}}}, 'SCAN_NOT_COMPLETE'),
+                 ({(PILOT, 'amd64'): {'index_digest': KeyError}}, 'SCAN_NOT_COMPLETE'),
+                 ({(dev, 'amd64'): {'exit_code': 1}}, 'SCAN_FINDINGS_HAVE_NO_VERDICT'),
+                 ({(dev, 'amd64'): {'exit_code': 2}}, 'SCAN_FINDINGS_HAVE_NO_VERDICT'),
+                 ({(PILOT, 'arm64'): {'counts': {**dict.fromkeys(epi.SEVERITIES, 0), 'LOW': 1}}}, 'SCAN_FINDINGS_HAVE_NO_VERDICT'),
+                 ({(PILOT, 'arm64'): {'exit_code': 1, 'counts': {**dict.fromkeys(epi.SEVERITIES, 0), 'CRITICAL': 3}}},
+                  'SCAN_FINDINGS_HAVE_NO_VERDICT')]
+        for change, gap in cases:
+            with self.subTest(change=change):
+                report = translate(observed(), *scanned(change=change))
+                self.assertEqual(self.gap(report), gap)
+                text = json.dumps(report['observations'])
+                self.assertFalse([word for word in ('PASSED', 'FAILED') if word in text])
+        for missing in range(4):
+            with self.subTest(missing=missing):
+                files = scanned()
+                del files[missing]
+                self.assertEqual(self.gap(translate(observed(), *files)), 'SCAN_NOT_COMPLETE')
+        self.assertEqual(self.gap(translate(observed(), *scanned(provenance=None))), 'NO_RUN_PROVENANCE')
+        partly = scanned()
+        partly[2] = evidence(PILOT + '-dev', 'amd64', provenance=None)
+        self.assertEqual(self.gap(translate(observed(), *partly)), 'NO_RUN_PROVENANCE')
+
+    def test_evidence_of_no_unit_given_twice_or_of_two_runs_is_refused(self):
+        cases = [('a layout that is not a member', [evidence(layout='reports/python3-13.oci', name='x.json')], 'CAPTURE_FORM'),
+                 ('a layout that is not text', [evidence(layout=None, name='x.json')], 'CAPTURE_FORM'),
+                 ('a platform the images do not have', [evidence(platform='linux/riscv64', name='x.json')], 'CAPTURE_FORM'),
+                 ('a member the catalog does not have', [evidence('ruby3-4')], 'CAPTURE_OF_ANOTHER_UNIT'),
+                 ('the same member and architecture twice', scanned() + [evidence(name='again.json')], 'FACT_GIVEN_TWICE'),
+                 ('two runs in the evidence of one unit',
+                  scanned()[:3] + [evidence(PILOT + '-dev', 'arm64', provenance=dict(BUILD_RUN, attempt='2'))],
+                  'PROVENANCE_DIVERGES')]
+        for label, files, code in cases:
+            with self.subTest(label):
+                self.refused(translate(observed(), *files), code)
+        # The scan of a unit from its evidence and from the summary of a batch: two reads of one fact.
+        go = [entry for entry in scanned('go1-26')]
+        both = translate(observed(unit='go1-26'), *go, summary())
+        self.refused(both, 'FACT_GIVEN_TWICE', 'unit go1-26 field scan')
+
+    def test_the_evidence_of_each_unit_is_its_own(self):
+        report = translate(observed(), *scanned(), *scanned('go1-26'))
+        self.assertEqual((field(report, PILOT, 'scan')['state'], self.gap(report, 'go1-26')),
+                         ('TRANSLATED', 'SCAN_NOT_LINKED_TO_THE_CURRENT_RELEASE'))
+        self.assertEqual(len(field(report, 'go1-26', 'scan')['captures'][0]['evidence']), 4)
+
+
 class FirstCycleTests(Case):
     """The explicit first cycle is taken for the pilot only, and no history is written for any unit."""
 
@@ -758,17 +883,14 @@ class PilotTests(Case):
         self.assertEqual({unit['reason'] for unit in plan['units']}, {'INSUFFICIENT_INFORMATION'})
         self.assertEqual([unit['unit'] for unit in plan['units'] if unit['stages']], [])
 
-    def test_with_a_recorded_scan_the_pilot_alone_is_selected_and_its_build_is_the_one_step_prepared(self):
+    def test_with_the_scan_evidence_the_pilot_alone_is_selected_and_its_build_is_the_one_step_prepared(self):
         cc = load('cycle_composition')
-        observations = copy.deepcopy(self.report['observations'])
-        release = observations['units'][0]['facts']['release']
-        # The scan is put here by the test, with the origin of the observation: no capture kind reads it for the
-        # build of one unit yet. This shows what follows once it is read, and is not a fact of any run.
-        observations['units'][0]['facts']['scan'] = {'value': 'PASSED', 'origin': release['origin']}
-        reader = '7d' * 20
+        report = translate(*facts_of(), observed(), *scanned(), first_cycle(PILOT))
+        self.assertEqual(report['summary']['units_with_every_required_field'], [PILOT])
+        reader = '7d' * 20                    # the commit of the reader workflow: a role apart from the source
         policy = json.loads((ROOT / 'policies/promotion/DEV.json').read_text())
         plan = ep.plan(source_sha=SOURCE, window='synthetic-window', config_sha256='d4' * 32, policy=policy,
-                       observations=observations, previous=self.report['previous_state'], ask=ask,
+                       observations=report['observations'], previous=report['previous_state'], ask=ask,
                        reader_workflow_sha=reader)
         self.assertEqual([(unit['unit'], unit['changes']) for unit in plan['units'] if unit['selected']],
                          [(PILOT, ['FIRST_EXPLICIT_CYCLE'])])
@@ -781,15 +903,22 @@ class PilotTests(Case):
             'units': [PILOT], 'workflow': 'build-scan-publish-dev.yml', 'ref': 'develop', 'source_sha': SOURCE,
             'destination': 'DEV', 'inputs': {'sha': SOURCE, 'unit': PILOT, 'window': 'synthetic-window', 'publish': True}}])
         self.assertEqual((found['current_basis'][0]['verdict'], found['current_basis'][0]['same_read'],
-                          found['requirements'][0]['state'], found['pending_for_the_operator'], found['to_observe']),
-                         ('SAME_BASIS', True, 'REQUIRED', [], []))
+                          found['requirements'][0]['state'], found['requirements'][0]['verified_here'],
+                          found['pending_for_the_operator'], found['to_observe']),
+                         ('SAME_BASIS', True, 'REQUIRED', False, [], []))
         self.assertEqual(found['current_basis'][0]['planned_reads']['source'],
-                         self.report['observations']['units'][0]['facts']['source']['origin'])
+                         report['observations']['units'][0]['facts']['source']['origin'])
         prepared = cc.adapter.prepare_document(found['adapter_document'], ROOT / cc.adapter.WORKFLOWS_DIRECTORY)
         self.assertEqual((prepared['accepted'], [step['outcome'] for step in prepared['steps']]), (True, ['PREPARED']))
         # The origin of the unit the core is handed is the run of its source fact, as the facts named it.
         self.assertEqual(translated['units'][0]['origin'], {'sha': SOURCE, 'run': '900000001', 'attempt': '2',
                                                              'evidence_sha256': facts_of()[0][0]['sha256']})
+        # The scan the resolver read as PASSED is not written as a gate that passed: the requirement stays required.
+        self.assertEqual(plan['units'][UNITS.index(PILOT)]['origin']['facts']['scan']['value'], 'PASSED')
+        self.assertNotIn('PASSED', cc.core.canonical({key: value for key, value in found.items() if key != 'core_report'}))
+        # The reader of the last stage runs at its own commit, and the source is still the commit that is built.
+        last = plan['units'][UNITS.index(PILOT)]['stages'][7]
+        self.assertEqual((last['workflow_sha'], last['inputs']['sha'], last['inputs']['source_sha']), (reader, reader, SOURCE))
 
 
 class PurityTests(Case):
