@@ -1,14 +1,19 @@
 """Closed capability contract for the checkout-only cycle-facts wrapper.
 
 The shell controls use an explicitly synthetic GitHub context and a local git
-stand-in. They neither call the OP1 producer nor generate facts. The producer's
-argv, filenames, schema and exit-code ABI require its confirmed interface;
-these tests deliberately do not invent or duplicate that Python semantics.
+stand-in. The wrapper consumes OP1's confirmed produce/validate interface; it
+does not implement the meaning of source, components or reevaluation. Synthetic
+control executions are not evidence of a GitHub run or of operational facts.
 """
 import copy
+import hashlib
+import json
+import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -26,6 +31,67 @@ NAMES = (
 )
 ALLOWED_ACTIONS = ('actions/checkout', 'actions/setup-python', 'actions/upload-artifact')
 ARTIFACT = 'cycle-facts-r${{ github.run_id }}-a${{ github.run_attempt }}'
+OUTPUT_FILES = ('cycle-facts.json', 'cycle-facts-origin.json', 'SHA256SUMS')
+PRODUCE_ARGUMENTS = {
+    '--cli': '$cli', '--root': '$GITHUB_WORKSPACE', '--unit': '$DISPATCH_UNIT',
+    '--out-dir': '$output_dir', '--repository': '$GITHUB_REPOSITORY',
+    '--run-id': '$GITHUB_RUN_ID', '--run-attempt': '$GITHUB_RUN_ATTEMPT',
+    '--sha': '$GITHUB_SHA', '--ref': '$GITHUB_REF',
+    '--workflow-ref': '$FACTS_WORKFLOW_REF', '--workflow-sha': '$FACTS_WORKFLOW_SHA',
+}
+
+
+def shell_lines(code):
+    """Join shell continuations without rewriting the body executed by controls."""
+    return [line.strip() for line in code.replace('\\\n', ' ').splitlines()
+            if line.strip() and not line.lstrip().startswith('#')]
+
+
+def collection_problems(code):
+    """Check only the producer ABI, failure propagation and wrapper sequencing."""
+    problems, calls = [], {}
+    lines = shell_lines(code)
+    if 'set -euo pipefail' not in lines:
+        problems.append('collection requires strict shell failure handling')
+    for command in ('produce', 'validate'):
+        matches = [i for i, line in enumerate(lines) if line.startswith(
+            '"$python" -B "$producer" ' + command + ' ')]
+        if len(matches) != 1:
+            problems.append(command + ' must run once without masking its exit')
+            continue
+        index = matches[0]
+        try:
+            argv = shlex.split(lines[index])
+        except ValueError:
+            argv = []
+        if command == 'produce':
+            arguments = argv[4:]
+            valid = (argv[:4] == ['$python', '-B', '$producer', 'produce']
+                     and len(arguments) == 2 * len(PRODUCE_ARGUMENTS)
+                     and len(set(arguments[::2])) == len(PRODUCE_ARGUMENTS)
+                     and dict(zip(arguments[::2], arguments[1::2])) == PRODUCE_ARGUMENTS)
+        else:
+            valid = argv == ['$python', '-B', '$producer', 'validate', '--dir', '$output_dir']
+        if not valid:
+            problems.append(command + ' must use the confirmed ABI and preserve its exit')
+        calls[command] = index
+    output_loop = 'for name in ' + ' '.join(OUTPUT_FILES) + '; do'
+    checks = [i for i, line in enumerate(lines) if re.fullmatch(
+        r'\[ -f "\$output_dir/\$name" \] && '
+        r'\[ -s "\$output_dir/\$name" \] && '
+        r'\[ ! -L "\$output_dir/\$name" \] \|\| '
+        r'\{ echo "[^"\n]*"; exit 3; \}', line)]
+    if output_loop not in lines or len(checks) != 1 or 'done' not in lines:
+        problems.append('all three output files must be regular, nonempty and nonsymlinks')
+    elif len(calls) == 2 and not (
+            calls['produce'] < lines.index(output_loop) < checks[0]
+            < lines.index('done') < calls['validate']):
+        problems.append('produce, file checks and validation must run in order')
+    bridges = [i for i, line in enumerate(lines) if re.fullmatch(
+        r'"\$python" -I -B - "\$output_dir"(?: "\$GITHUB_OUTPUT")? <<\x27PY\x27', line)]
+    if len(bridges) != 1 or 'validate' not in calls or bridges[0] <= calls['validate']:
+        problems.append('the output bridge must run only after successful validation')
+    return problems
 
 
 def document():
@@ -34,6 +100,15 @@ def document():
 
 def step(doc, name):
     return next(s for s in doc['jobs']['facts']['steps'] if s.get('name') == name)
+
+
+def output_bridge():
+    """Return the literal output-only heredoc; never execute the producer here."""
+    lines = step(document(), NAMES[5])['run'].splitlines(keepends=True)
+    marker = '"$python" -I -B - "$output_dir" "$GITHUB_OUTPUT" <<\x27PY\x27'
+    start = next(index for index, line in enumerate(lines) if line.strip() == marker)
+    end = next(index for index in range(start + 1, len(lines)) if lines[index].strip() == 'PY')
+    return ''.join(lines[start:end + 1]) + '\n'
 
 
 def workflow_problems(doc):
@@ -70,32 +145,7 @@ def workflow_problems(doc):
         if re.search(r'\$\{\{\s*inputs\.', s.get('run', '')):
             problems.append('dispatch input interpolated into shell')
         if s.get('name') == NAMES[5]:
-            code = s.get('run', '')
-            lines = [line.strip() for line in code.splitlines()
-                     if line.strip() and not line.lstrip().startswith('#')]
-            if 'set -euo pipefail' not in lines:
-                problems.append('collection requires strict shell failure handling')
-            # Require standalone calls without shell suppression; argv remains OP1's.
-            calls = {}
-            for command in ('collect', 'validate'):
-                matches = [i for i, line in enumerate(lines) if re.fullmatch(
-                    r'"\$python" -B "\$producer" ' + command + r'(?: [^;&|]+)?', line)]
-                if len(matches) != 1:
-                    problems.append(command + ' must run once without masking its exit')
-                else:
-                    calls[command] = matches[0]
-            output_loop = 'for name in facts.json SHA256SUMS; do'
-            checks = [i for i, line in enumerate(lines) if re.fullmatch(
-                r'\[ -f "\$output_dir/\$name" \] && '
-                r'\[ -s "\$output_dir/\$name" \] && '
-                r'\[ ! -L "\$output_dir/\$name" \] \|\| '
-                r'\{ echo "[^"\n]*"; exit 3; \}', line)]
-            if output_loop not in lines or len(checks) != 1 or 'done' not in lines:
-                problems.append('all declared output files must be regular, nonempty and nonsymlinks')
-            elif len(calls) == 2 and not (
-                    calls['collect'] < lines.index(output_loop) < checks[0]
-                    < lines.index('done') < calls['validate']):
-                problems.append('collect, file checks and validation must run in order')
+            problems.extend(collection_problems(s.get('run', '')))
     if tuple(observed_actions) != ALLOWED_ACTIONS:
         problems.append('checkout, Python and artifact actions only')
     return problems
@@ -120,7 +170,14 @@ class CycleFactsWorkflowTests(unittest.TestCase):
         self.assertEqual(guard['id'], 'guard')
         self.assertEqual(guard['env']['FACTS_WORKFLOW_REF'], '${{ github.workflow_ref }}')
         self.assertEqual(guard['env']['FACTS_WORKFLOW_SHA'], '${{ github.workflow_sha }}')
-        self.assertEqual(step(doc, NAMES[5])['id'], 'facts')
+        facts = step(doc, NAMES[5])
+        self.assertEqual(facts['id'], 'facts')
+        self.assertEqual(facts['env']['FACTS_WORKFLOW_REF'], '${{ github.workflow_ref }}')
+        self.assertEqual(facts['env']['FACTS_WORKFLOW_SHA'], '${{ github.workflow_sha }}')
+        self.assertEqual(job['outputs'], {
+            name: '${{ steps.facts.outputs.' + name + ' }}'
+            for name in ('commit_sha', 'unit', 'facts_sha256')
+        })
 
     def test_checkout_and_python_are_bound_to_the_requested_commit(self):
         doc = document()
@@ -133,6 +190,20 @@ class CycleFactsWorkflowTests(unittest.TestCase):
             self.assertNotIn('cycle_facts.py', code)
             self.assertNotIn('pip install', code)
 
+    def test_collection_uses_the_installed_cli_and_unchanged_versioned_producer(self):
+        code = step(document(), NAMES[5])['run']
+        for required in (
+            'cli="$RUNNER_TEMP/cycle-facts-venv/bin/distroless-factory"',
+            'producer="$GITHUB_WORKSPACE/pipeline/scripts/cycle_facts.py"',
+            'git -C "$GITHUB_WORKSPACE" ls-files --error-unmatch -- pipeline/scripts/cycle_facts.py',
+            '[ -f "$producer" ] && [ ! -L "$producer" ]',
+            'git -C "$GITHUB_WORKSPACE" diff --quiet HEAD --',
+            '[ ! -e "$output_dir" ] && [ ! -L "$output_dir" ]',
+            '[ -x "$cli" ]', 'mkdir "$output_dir"',
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, code)
+
     def test_evidence_upload_is_named_retained_and_never_overwrites(self):
         upload = step(document(), NAMES[-1])
         args = upload['with']
@@ -141,7 +212,8 @@ class CycleFactsWorkflowTests(unittest.TestCase):
         self.assertEqual(args['if-no-files-found'], 'error')
         self.assertIs(args['include-hidden-files'], False)
         self.assertNotIn('overwrite', args)
-        self.assertTrue(args['path'])
+        self.assertEqual(args['path'].splitlines(), [
+            '${{ runner.temp }}/cycle-facts/' + name for name in OUTPUT_FILES])
         self.assertNotIn('always()', upload.get('if', ''))
 
     def test_no_operational_credentials_or_commands_are_present(self):
@@ -189,23 +261,38 @@ class CycleFactsWorkflowTests(unittest.TestCase):
     def test_collection_failure_and_incomplete_output_guards_cannot_be_removed(self):
         original = document()
         code = step(original, NAMES[5])['run']
-        collect = next(line for line in code.splitlines() if '"$producer" collect ' in line)
+        code = code.replace('\\\n', ' ')
+        produce = next(line for line in code.splitlines() if '"$producer" produce ' in line)
         validate = next(line for line in code.splitlines() if '"$producer" validate ' in line)
         file_checks = next(line for line in code.splitlines() if '[ -f "$output_dir/$name" ]' in line)
+        bridge = next(line for line in code.splitlines() if re.search(
+            r'"\$python" -I -B - "\$output_dir"', line))
+        output_loop = 'for name in ' + ' '.join(OUTPUT_FILES) + '; do'
         mutations = {
             'missing-output-checks': code.replace(file_checks, ''),
             'missing-validation': code.replace(validate, ''),
-            'masked-collection': code.replace(collect, collect + ' || true'),
+            'masked-production': code.replace(produce, produce + ' || true'),
             'masked-validation': code.replace(validate, validate + ' || true'),
             'missing-pipefail': code.replace('set -euo pipefail', 'set -eu'),
-            'missing-output-loop': code.replace('for name in facts.json SHA256SUMS; do', ''),
+            'missing-output-loop': code.replace(output_loop, ''),
+            'missing-origin-file': code.replace('for name in cycle-facts.json cycle-facts-origin.json SHA256SUMS; do',
+                                                'for name in cycle-facts.json SHA256SUMS; do'),
             'missing-regular-file-check': code.replace('[ -f "$output_dir/$name" ] && ', ''),
             'missing-nonempty-check': code.replace('[ -s "$output_dir/$name" ] && ', ''),
             'missing-nonsymlink-check': code.replace('[ ! -L "$output_dir/$name" ]', 'true'),
             'missing-file-refusal': code.replace('exit 3; }', 'true; }'),
-            'validation-before-collection': code.replace(collect, '__COLLECT_CALL__').replace(
-                validate, collect).replace('__COLLECT_CALL__', validate),
+            'validation-before-production': code.replace(produce, '__PRODUCE_CALL__').replace(
+                validate, produce).replace('__PRODUCE_CALL__', validate),
+            'missing-output-bridge': code.replace(bridge, ''),
+            'outputs-before-validation': code.replace(validate, '__VALIDATE_CALL__').replace(
+                bridge, validate).replace('__VALIDATE_CALL__', bridge),
         }
+        for flag, value in PRODUCE_ARGUMENTS.items():
+            mutations['missing-' + flag[2:]] = code.replace(flag + ' "' + value + '"', '')
+        mutations['wrong-attempt-binding'] = code.replace(
+            '--run-attempt "$GITHUB_RUN_ATTEMPT"', '--run-attempt "$GITHUB_RUN_ID"')
+        mutations['obsolete-collection-command'] = code.replace('"$producer" produce ', '"$producer" collect ')
+        mutations['obsolete-validation-argv'] = code.replace('--dir "$output_dir"', '--output-dir "$output_dir"')
         for name, changed in mutations.items():
             with self.subTest(mutation=name):
                 self.assertNotEqual(changed, code)
@@ -343,6 +430,122 @@ esac
                                  text=True, timeout=10)
         self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
         self.assertNotIn('reached-next-step', refused.stdout)
+
+
+class SyntheticOutputBridgeTests(unittest.TestCase):
+    """Literal bridge only, over synthetic JSON fragments that are not OP1 facts.
+
+    These controls deliberately do not run produce or validate and do not claim
+    complete material facts. Their scope is the context/bytes-to-Actions bridge
+    after the real validator's success, enforced separately by the workflow
+    contract. The real producer plus pinned CLI is exercised outside this suite
+    against the recoverable composed commit, without installation or skips here.
+    """
+    def setUp(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        self.folder = self.root / 'synthetic-bridge-inputs'
+        self.folder.mkdir()
+        self.outputs = self.root / 'github-output'
+        self.env = {
+            'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+            'python': sys.executable, 'output_dir': str(self.folder),
+            'GITHUB_OUTPUT': str(self.outputs),
+            'GITHUB_REPOSITORY': REPOSITORY, 'GITHUB_RUN_ID': '17',
+            'GITHUB_RUN_ATTEMPT': '3', 'GITHUB_SHA': 'a' * 40,
+            'GITHUB_REF': 'refs/heads/develop', 'FACTS_WORKFLOW_REF': WORKFLOW_REF,
+            'FACTS_WORKFLOW_SHA': 'b' * 40, 'DISPATCH_UNIT': 'python3-13',
+        }
+        self.facts = {'record': 'cycle-material-facts', 'schema_version': 1,
+                      'commit': self.env['GITHUB_SHA'], 'units': [{'unit': 'python3-13'}]}
+        self.origin = {
+            'record': 'cycle-facts-origin', 'schema_version': 1,
+            'repository': self.env['GITHUB_REPOSITORY'], 'run_id': self.env['GITHUB_RUN_ID'],
+            'run_attempt': self.env['GITHUB_RUN_ATTEMPT'], 'sha': self.env['GITHUB_SHA'],
+            'ref': self.env['GITHUB_REF'], 'workflow_ref': self.env['FACTS_WORKFLOW_REF'],
+            'workflow_sha': self.env['FACTS_WORKFLOW_SHA'], 'unit': self.env['DISPATCH_UNIT'],
+        }
+        self.write_inputs()
+
+    def write_inputs(self):
+        body = (json.dumps(self.facts, sort_keys=True, indent=2) + '\n').encode('utf-8')
+        (self.folder / 'cycle-facts.json').write_bytes(body)
+        self.origin['facts_sha256'] = hashlib.sha256(body).hexdigest()
+        (self.folder / 'cycle-facts-origin.json').write_text(
+            json.dumps(self.origin, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+        return body
+
+    def run_bridge(self):
+        return subprocess.run(
+            ['/bin/bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', output_bridge()],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10)
+
+    def assert_refused_without_outputs(self, expected):
+        done = self.run_bridge()
+        self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
+        self.assertFalse(self.outputs.exists(), 'a refused binding must not emit partial job outputs')
+
+    def test_matching_synthetic_context_emits_exact_fields_and_byte_hash(self):
+        body = (self.folder / 'cycle-facts.json').read_bytes()
+        done = self.run_bridge()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.outputs.read_text(encoding='utf-8'),
+                         'commit_sha=' + self.env['GITHUB_SHA'] + '\nunit=python3-13\nfacts_sha256='
+                         + hashlib.sha256(body).hexdigest() + '\n')
+        self.assertEqual(self.origin['workflow_sha'], 'b' * 40)
+
+    def test_each_origin_binding_is_checked_before_any_output(self):
+        original = copy.deepcopy(self.origin)
+        changes = {
+            'repository': 'other/repository', 'run_id': '18', 'run_attempt': '4',
+            'sha': 'c' * 40, 'ref': 'refs/heads/candidate',
+            'workflow_ref': WORKFLOW_REF.replace('cycle-facts.yml', 'other.yml'),
+            'workflow_sha': 'c' * 40, 'unit': 'go1-26',
+        }
+        for key, value in changes.items():
+            with self.subTest(binding=key):
+                self.origin = {**original, key: value}
+                self.write_inputs()
+                self.assert_refused_without_outputs(3)
+
+    def test_commit_single_unit_and_unit_identity_must_agree(self):
+        original = copy.deepcopy(self.facts)
+        cases = (
+            None, [], {**original, 'commit': 'c' * 40},
+            {**original, 'units': []}, {**original, 'units': [{}, {}]},
+            {**original, 'units': [None]},
+            {**original, 'units': [{'unit': 'go1-26'}]},
+        )
+        for facts in cases:
+            with self.subTest(facts=facts):
+                self.facts = facts
+                self.write_inputs()
+                self.assert_refused_without_outputs(3)
+
+    def test_changed_bytes_cannot_reuse_the_origin_hash(self):
+        path = self.folder / 'cycle-facts.json'
+        path.write_bytes(path.read_bytes() + b' ')
+        self.assert_refused_without_outputs(3)
+
+    def test_missing_or_unreadable_json_fails_without_outputs(self):
+        for name in ('cycle-facts.json', 'cycle-facts-origin.json'):
+            path = self.folder / name
+            for data, expected in ((None, 1), (b'{', 3), (b'\xff', 3)):
+                with self.subTest(file=name, data=data):
+                    self.write_inputs()
+                    if data is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(data)
+                    self.assert_refused_without_outputs(expected)
+
+    def test_output_append_error_remains_an_io_failure(self):
+        self.outputs.mkdir()
+        done = self.run_bridge()
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertTrue(self.outputs.is_dir())
+        self.assertEqual(list(self.outputs.iterdir()), [])
 
 
 if __name__ == '__main__':
