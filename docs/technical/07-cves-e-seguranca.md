@@ -175,7 +175,10 @@ O build existente acrescenta o gate `pipeline/scripts/node_gate.py`, só quando 
 resolvida contém Node22. Ele verifica a origem, os digests OCI, config e diffIDs, ownership
 APK e exatamente um Node em `/usr/bin/node`. Importa o manifest verificado e executa o
 digest imutável retornado pelo Docker (manifest ou config), confrontando versão, arquitetura e hash de `/proc/self/exe` com o arquivo
-pinado extraído. O inventário Syft de todos os ELF também procura Node renomeado. Whiteouts, mudanças de tipo
+pinado extraído. O inventário Syft de todos os ELF também procura Node renomeado. Como o catalogador usa
+basename como pré-filtro, cópias byte a byte recebem o nome `HASH/node` apenas para
+identificação; `identity-paths.json` vincula o hash a todos os caminhos originais, e o
+JSON bruto permanece intacto. O scan de vulnerabilidades usa só o executável original. Whiteouts, mudanças de tipo
 e links no caminho avaliado falham fechados; a base APK regular usa a última camada.
 Syft 1.57.2 e Grype 0.122.0, fixados por digest, analisam somente esse executável isolado;
 os JSONs brutos, saídas, exits, versões e hashes do banco acompanham a decisão.
