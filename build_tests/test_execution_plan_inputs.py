@@ -90,13 +90,26 @@ def facts_of(unit=PILOT, origin=FACTS_ORIGIN, without_policy=False, prefix=''):
             capture(f'{prefix}{unit}.cycle-facts-origin.json', 'CYCLE_FACTS_ORIGIN', files[cf.OUTPUT[1]], run))
 
 
-def observed(provenance=OBSERVER_RUN, unit=PILOT, states=None, stable=None, job=None, scan=None, build=None, **changes):
+def platform_digest(member, arch):
+    """A fixture of the digest of the manifest of one platform of the image of a member."""
+    return 'sha256:' + hashlib.sha256(f'{member} {arch}'.encode()).hexdigest()
+
+
+def observed(provenance=OBSERVER_RUN, unit=PILOT, states=None, stable=None, job=None, scan=None, build=None, images=None,
+             **changes):
     """The report of the observer for one cycle of one unit, reduced to what the translation reads.
 
-    scan gives other fields to the step of the scan, build to the run the observer read for it by its id; a field
-    given as KeyError is left out. The run and the attempt are numbers, as the observer writes them."""
+    scan gives other fields to the step of the scan, build to the run the observer read for it by its id, images
+    to what it read of the published image of a member; a field given as KeyError is left out. The run and the
+    attempt are numbers, as the observer writes them."""
     members = [unit, unit + '-dev']
     digests = {member: STATE_DIGESTS.get(member, 'sha256:' + 'ab' * 32) for member in members}
+    published = {member: {'read': 'FOUND', 'repository': f'image-base-{member}', 'digest': digests[member],
+                          'digest_origin': 'RELEASE_RECORD',
+                          'platforms': {f'linux/{arch}': platform_digest(member, arch) for arch in ('amd64', 'arm64')},
+                          'manifests': {'linux/amd64': 'FOUND', 'linux/arm64': 'FOUND'},
+                          **({} if (images or {}).get(member, {}) is KeyError else (images or {}).get(member, {}))}
+                 for member in members}
     run = {'run': 43631324998, 'attempt': 1, 'linked_by': ['RUN_ID'], 'head_sha': SOURCE, 'head_branch': 'develop',
            'event': 'workflow_dispatch', 'status': 'completed', 'conclusion': 'success', **(build or {})}
     step = {'granularity': 'JOB_BUILD_AND_SCAN', 'runs_read': 'FOUND',
@@ -114,6 +127,8 @@ def observed(provenance=OBSERVER_RUN, unit=PILOT, states=None, stable=None, job=
         'started_at': '2026-11-17T01:00:00+00:00', 'completed_at': '2026-11-17T01:00:09+00:00',
         'units': [{'unit': unit, 'members': members, 'steps': {
             'scan': {key: value for key, value in step.items() if value is not KeyError},
+            'publish': {'images': {member: {key: value for key, value in image.items() if value is not KeyError}
+                                   for member, image in published.items() if (images or {}).get(member) is not KeyError}},
             'promote': {
                 'states': {member: {'read': 'FOUND', 'digest': digests[member], 'hold': False, 'current': 'r43631324998-a1',
                                     'current_is_release': True, 'watermark': 'r43631324998-a1', **(states or {}).get(member, {})}
@@ -131,7 +146,7 @@ def evidence(member=PILOT, arch='amd64', provenance=BUILD_RUN, name=None, **chan
     """One file of the scan evidence of the build of one unit, in the fields scan_counts.py writes; written by hand."""
     body = {'platform': f'linux/{arch}', 'layout': f'{member}.oci',
             'index_digest': STATE_DIGESTS.get(member, 'sha256:' + 'ab' * 32),
-            'manifest_digest': 'sha256:' + hashlib.sha256(f'{member} {arch}'.encode()).hexdigest(), 'exit_code': 0,
+            'manifest_digest': platform_digest(member, arch), 'exit_code': 0,
             'scanned_architecture': arch, 'counts': dict.fromkeys(epi.SEVERITIES, 0), **changes}
     body = {key: value for key, value in body.items() if value is not KeyError}
     return capture(name or f'{member}.evidence-{arch}.json', 'SCAN_EVIDENCE', body, provenance)
@@ -758,9 +773,11 @@ class ScanEvidenceTests(Case):
                          ('TRANSLATED', ['python3-13.evidence-amd64.json', 'python3-13.evidence-arm64.json',
                                          'python3-13-dev.evidence-amd64.json', 'python3-13-dev.evidence-arm64.json'],
                           STATE_DIGESTS, BUILD_RUN))
+        self.assertEqual(scan['platform_digests'], {member: {f'linux/{arch}': platform_digest(member, arch)
+                                                             for arch in ('amd64', 'arm64')} for member in (PILOT, PILOT + '-dev')})
         self.assertNotIn(whole, [entry['sha256'] for entry, _ in files])
         # Another file is another evidence: the hash written changes with any of the four.
-        other = translate(observed(), *scanned(change={(PILOT, 'arm64'): {'manifest_digest': 'sha256:' + 'cd' * 32}}))
+        other = translate(observed(), *scanned(change={(PILOT, 'arm64'): {'scanner': 'another byte in the file'}}))
         self.assertNotEqual(other['observations']['units'][0]['facts']['scan']['origin']['evidence_sha256'], whole)
 
     def test_without_the_image_of_the_release_or_with_another_image_the_scan_is_a_gap(self):
@@ -791,6 +808,52 @@ class ScanEvidenceTests(Case):
         current = translate(observed())
         self.assertEqual(('image_digests' in field(current, PILOT, 'release'), 'image_digests' in field(current, PILOT, 'block'),
                           'image_digests' in field(absent, PILOT, 'release')), (True, False, False))
+
+    def test_evidence_of_a_platform_manifest_the_observation_did_not_read_in_the_index_is_a_gap(self):
+        dev = PILOT + '-dev'
+        other = 'sha256:' + 'cd' * 32
+        both = {'linux/amd64': platform_digest(dev, 'amd64'), 'linux/arm64': platform_digest(dev, 'arm64')}
+        cases = [
+            ('the evidence of one platform is of another manifest', {}, {(dev, 'arm64'): {'manifest_digest': other}}),
+            ('the evidence of one platform has the manifest of the other', {},
+             {(PILOT, 'amd64'): {'manifest_digest': platform_digest(PILOT, 'arm64')}}),
+            ('the evidence has the manifest of the same platform of the other member', {},
+             {(PILOT, 'amd64'): {'manifest_digest': platform_digest(dev, 'amd64')}}),
+            ('the index has another manifest for one platform', {dev: {'platforms': dict(both, **{'linux/arm64': other})}}, {}),
+            ('the index does not have one platform', {dev: {'platforms': {'linux/amd64': both['linux/amd64']}}}, {}),
+            ('the manifest of one platform was not found', {dev: {'manifests': {'linux/amd64': 'FOUND',
+                                                                               'linux/arm64': 'ABSENT_CONFIRMED'}}}, {}),
+            ('the read of one manifest did not conclude', {dev: {'manifests': {'linux/amd64': 'FOUND',
+                                                                              'linux/arm64': 'INDETERMINATE'}}}, {}),
+            ('no read of the manifests said', {dev: {'manifests': KeyError}}, {}),
+            ('the index was not read', {dev: {'read': 'NOT_READ', 'platforms': {}, 'manifests': {}}}, {}),
+            ('the read of the index did not conclude', {dev: {'read': 'INDETERMINATE'}}, {}),
+            ('the index read is of another digest than stable', {dev: {'digest': other}}, {}),
+            ('the index read has no digest said', {dev: {'digest': None}}, {}),
+            ('the platforms are not an object', {dev: {'platforms': [both['linux/amd64'], both['linux/arm64']]}}, {}),
+            ('a platform digest that is not a digest', {dev: {'platforms': dict(both, **{'linux/arm64': 'cd' * 32})}}, {}),
+            ('the image of one member is not in the report', {dev: KeyError}, {})]
+        for label, images, change in cases:
+            with self.subTest(label):
+                report = translate(observed(images=images), *scanned(change=change))
+                self.assertEqual(self.gap(report), 'SCAN_OF_ANOTHER_IMAGE')
+                self.assertEqual((field(report, PILOT, 'release')['value'], field(report, PILOT, 'block')['value']),
+                                 ('CURRENT', 'CLEAR'))
+                self.assertNotIn('PASSED', json.dumps(report['observations']))
+        # A manifest the observation did not read is written as none, never as the one the evidence names.
+        unread = field(translate(observed(images={dev: {'read': 'INDETERMINATE'}}), *scanned()), PILOT, 'release')
+        self.assertEqual(unread['platform_digests'][dev], {'linux/amd64': None, 'linux/arm64': None})
+        # With no publish step at all the release and the block stay, and no evidence is of that image.
+        body = json.loads(observed()[1])
+        del body['units'][0]['steps']['publish']
+        bare = translate(capture('cycle-observation.json', 'CYCLE_OBSERVATION', body, OBSERVER_RUN), *scanned())
+        self.assertEqual((field(bare, PILOT, 'release')['value'], self.gap(bare)), ('CURRENT', 'SCAN_OF_ANOTHER_IMAGE'))
+        # Evidence that names no manifest is not whole: a manifest absent on both sides is not an agreement.
+        for missing in (KeyError, None, 7):
+            with self.subTest(missing=missing):
+                nameless = translate(observed(images={dev: {'read': 'INDETERMINATE'}}),
+                                     *scanned(change={(dev, 'arm64'): {'manifest_digest': missing}}))
+                self.assertEqual(self.gap(nameless), 'SCAN_NOT_COMPLETE')
 
     def test_evidence_declared_of_another_run_attempt_or_commit_is_a_gap_and_never_passed(self):
         cases = [('another run', dict(BUILD_RUN, run='43631324999')), ('another attempt', dict(BUILD_RUN, attempt='2')),
