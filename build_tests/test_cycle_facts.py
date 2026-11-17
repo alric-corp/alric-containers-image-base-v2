@@ -316,8 +316,42 @@ class SourceTests(RefusedMixin, unittest.TestCase):
             with self.subTest(read_past=extra):
                 data = workflow(extra=extra) if extra.startswith('  ') else workflow().replace(b'jobs: {}\n', extra.encode())
                 self.assertEqual(of(tree(**{cf.BUILD_WORKFLOW: data}), 'alpha', 'source')['tools'], PINS)
-        self.assertEqual(cf._as_yaml_spells('"APKO_\\u0049MAGE" \\\n   x \\xZZ \\uD800 \\U00110000'),
-                         '"APKO_IMAGE" x \\xZZ \\uD800 \\U00110000')
+        spelled, places = cf._as_yaml_spells('"APKO_\\u0049MAGE" \\\n   x \\xZZ \\uD800 \\U00110000')
+        self.assertEqual(spelled, '"APKO_IMAGE" x \\xZZ \\uD800 \\U00110000')
+        self.assertEqual((places[:6], places[6], places[7:12], len(places)), ([0, 1, 2, 3, 4, 5], None, [12, 13, 14, 15, 16], len(spelled)))
+
+    def test_a_hidden_definition_is_not_made_up_for_by_another_line(self):
+        """The counter-proof of the second review: each name YAML reads is checked on its own, never by a total."""
+        other = PINS['APKO_IMAGE'][:-1] + 'd'
+        hidden = f'jobs:\n  build-scan:\n    env:\n      "APKO_\\u0049MAGE": {other}\n'
+        for label, before, after in (
+                ('a comment whose escape takes one name out', '# APKO_IMAGE\\u0058\n', ''),
+                ('the same comment after the definition', '', '# APKO_IMAGE\\u0058\n'),
+                ('a comment with another escape', '# APKO_IMAGE\\x41 was the old name\n', ''),
+                ('a use the reading turns into another variable', '', '    note: "$APKO_IMAGE\\x41"\n'),
+                ('a name a joined line takes out', '# APKO_IMAGE\\\nX: 1\n', ''),
+                ('two that make up for one', '# APKO_IMAGE\\u0058\n# MELANGE_IMAGE\\u0058\n', ''),
+                ('a comment of the other tool', '# MELANGE_IMAGE\\u0058\n', '')):
+            with self.subTest(label):
+                data = before.encode() + workflow().replace(b'jobs: {}\n', (hidden + after).encode())
+                self.refused('TOOL_PIN', lambda: facts(tree(**{cf.BUILD_WORKFLOW: data})), cf.BUILD_WORKFLOW)
+        both = (f'jobs:\n  build-scan:\n    env:\n      "APKO_\\u0049MAGE": {other}\n      "MELANGE_\\u0049MAGE": {other}\n'
+                '# APKO_IMAGE\\u0058\n# MELANGE_IMAGE\\u0058\n# APKO_IMAGE\\u0058\n')
+        self.refused('TOOL_PIN', lambda: facts(tree(**{cf.BUILD_WORKFLOW: workflow().replace(b'jobs: {}\n', both.encode())})),
+                     cf.BUILD_WORKFLOW)
+        # What made up for it is harmless alone: a line whose reading loses a name hides nothing.
+        for alone in ('# APKO_IMAGE\\u0058\n', '  NOTE: "$APKO_IMAGE\\x41"\n', '# APKO_IMAGE\\\nX: 1\n'):
+            with self.subTest(alone=alone):
+                data = workflow(extra=alone) if alone.startswith('  ') else alone.encode() + workflow()
+                self.assertEqual(of(tree(**{cf.BUILD_WORKFLOW: data}), 'alpha', 'source')['tools'], PINS)
+        for text, hides in (('APKO_IMAGE', False), ('$APKO_IMAGE and ${MELANGE_IMAGE}', False), ('x \\x41 \\u00e9 y', False),
+                            ('APKO_\\x49MAGE', True), ('APKO_\\\n  IMAGE', True), ('A\\\nPKO_IMAGE', True),
+                            ('\\x2dAPKO_IMAGE', True), ('MY_APKO_IMAGE\\x41', False), ('APKO_IMAGE\\x58', False),
+                            ('APKO_IMAGE\\x58 APKO_\\x49MAGE', True), ('APKO_\\x49MAGE APKO_IMAGE\\x58', True),
+                            ('APKO_IMAGE \\\n   APKO_IMAGE', False), ('APKO_IMAGE\\\nAPKO_IMAGE', False),
+                            ('MELANGE\\U0000005fIMAGE', True), ('APKO_IMAG\\x45S', False), ('', False)):
+            with self.subTest(text=text):
+                self.assertIs(cf._hidden_name(text), hides)
 
     def test_an_env_with_its_value_in_its_own_line_is_refused_wherever_it_is(self):
         """What such an env defines is not read here: an expression, an alias, a mapping in one line."""
