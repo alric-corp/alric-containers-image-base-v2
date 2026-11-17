@@ -89,7 +89,8 @@ proposal document and its report are two files and not one atomic step: when the
 in place after the document was, the document stays, whole, the exit is 2 and the error output says
 so. Not covered: a process of the same user that deliberately acts inside a reservation; a file system
 without hard links (``--proposal-file`` then fails, exit 2, nothing published); a process killed
-midway, which leaves its reservation and never an incomplete file under a final name.
+midway, or a reservation that cannot be removed, which leave the reservation and never an incomplete
+file under a final name. A reservation that stays never changes the exit nor what the error output says.
 """
 import argparse
 import copy
@@ -1016,15 +1017,19 @@ def _put(stage, place, target):
 def _unstage(stage):
     """Remove what this call staged and nothing else: the staged file while it still is the one this
     call created, then the reserved directory while it still is that directory and is empty. Both are
-    inside the reservation; a directory that holds anything else is left as it is."""
+    inside the reservation; a directory that holds anything else is left as it is.
+
+    What cannot be removed stays (a volume that became read-only, say), as a killed process would leave
+    it, and that is not an error of the call: what the call put in place, or could not, was decided
+    before this, and a failure here never replaces that outcome nor the exception that tells it."""
     folder, reserved, staged, created = stage
-    if staged is not None:
-        _discard(staged, created)
-    if _same(folder, reserved):
-        try:
+    try:
+        if staged is not None:
+            _discard(staged, created)
+        if _same(folder, reserved):
             os.rmdir(folder)
-        except OSError:
-            pass
+    except OSError:
+        pass
 
 
 def _write(path, document, secrets):

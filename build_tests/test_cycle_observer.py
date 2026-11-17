@@ -8,6 +8,7 @@ import ast
 import contextlib
 import copy
 from datetime import datetime, timezone
+import errno
 import hashlib
 import importlib.util
 import io
@@ -227,6 +228,19 @@ def staged(folder, name):
 def hidden(folder):
     """What a call left beside its destinations, apart from them: reservations and staging files."""
     return sorted(path.name for path in Path(folder).glob('.*'))
+
+
+def unremovable(*names, calls=('unlink', 'rmdir')):
+    """``os.unlink`` and ``os.rmdir`` as on a volume that became read-only, for what is inside the
+    reservations of the destinations named; anything else is removed as it is."""
+    def refusing(real):
+        def remove(path, *args, **kwargs):
+            if any(part.startswith(f'.{name}.') and part.endswith('.staging')
+                   for name in names for part in Path(path).parts):
+                raise OSError(errno.EROFS, 'synthetic: the reservation cannot be removed')
+            return real(path, *args, **kwargs)
+        return remove
+    return {call: refusing(getattr(os, call)) for call in calls}
 
 
 def of_the_call(file, folder, name):
@@ -1305,6 +1319,96 @@ class ProposalTests(unittest.TestCase):
             (folder / 'taken').mkdir()
             code, error = run(proposal, folder / 'taken')          # refused before anything is prepared
             self.assertEqual((code, proposal.exists(), said in error, hidden(folder)), (2, False, False, []))
+
+    def test_a_reservation_that_cannot_be_removed_does_not_take_the_notice_of_the_document_that_stays(self):
+        fixed = 'cycle observation refused: invalid invocation/configuration or unavailable observer\n'
+        said = 'the proposal document of this call stays at --proposal-file: its report could not be put in place\n'
+        real_replace = os.replace
+
+        def no_report(source, target):
+            if Path(target).name.endswith('.report.json'):
+                raise OSError(errno.EROFS, 'synthetic: the report could not be put in place')
+            return real_replace(source, target)
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            run = self.gap(folder)
+            code, error = run(folder / 'whole.proposal.json', folder / 'whole.report.json')
+            document = (folder / 'whole.proposal.json').read_bytes()
+            self.assertEqual((code, error, hidden(folder)), (1, '', []))
+            # the document is in place and the report cannot be: whichever reservation cannot be removed,
+            # and whether it is its file or only its directory, the exit is 2 and the error output still
+            # says that the document stays
+            cases = [('report', ('report',), {}), ('document', ('proposal',), {}), ('both', ('report', 'proposal'), {}),
+                     ('directories', ('report', 'proposal'), dict(calls=('rmdir',)))]
+            for label, stuck, only in cases:
+                with self.subTest(unremovable=label):
+                    proposal, out = folder / f'{label}.proposal.json', folder / f'{label}.report.json'
+                    names = [f'{label}.{kind}.json' for kind in stuck]
+                    with contextlib.ExitStack() as stack:
+                        stack.enter_context(patch.object(observer.os, 'replace', no_report))
+                        for call, refusing in unremovable(*names, **only).items():
+                            stack.enter_context(patch.object(observer.os, call, refusing))
+                        code, error = run(proposal, out)
+                    self.assertEqual((code, error), (2, fixed + said))
+                    self.assertEqual((proposal.read_bytes(), out.exists()), (document, False))
+                    # what could not be removed stays inside its reservation, and nowhere else
+                    self.assertEqual([len(staged(folder, name)) for name in names], [0 if only else 1] * len(names))
+                    self.assertEqual(len([name for name in hidden(folder) if name.startswith(f'.{label}.')]),
+                                     len(names))
+            # nothing was put in place: a reservation that cannot be removed does not make a document stay
+            proposal, out = folder / 'unlinked.proposal.json', folder / 'unlinked.report.json'
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(observer.os, 'link', Mock(side_effect=OSError('synthetic: no links'))))
+                for call, refusing in unremovable(proposal.name, out.name).items():
+                    stack.enter_context(patch.object(observer.os, call, refusing))
+                code, error = run(proposal, out)
+            self.assertEqual((code, error, proposal.exists(), out.exists()), (2, fixed, False, False))
+
+    def test_a_reservation_that_cannot_be_removed_does_not_turn_two_files_put_in_place_into_a_refusal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            run = self.gap(folder)
+            proposal, out = folder / 'proposal.json', folder / 'report.json'
+            code, error = run(proposal, out)
+            document, report = proposal.read_bytes(), out.read_bytes()
+            self.assertEqual((code, error, hidden(folder)), (1, '', []))
+            proposal.unlink()
+            out.unlink()
+            with contextlib.ExitStack() as stack:
+                for call, refusing in unremovable(proposal.name, out.name).items():
+                    stack.enter_context(patch.object(observer.os, call, refusing))
+                code, error = run(proposal, out)
+            # both files are whole and in place: the call says what it found, as when nothing fails
+            self.assertEqual((code, error, proposal.read_bytes(), out.read_bytes()), (1, '', document, report))
+            # the reservation of the document stays with the other name of that same private file; the one
+            # of the report stays empty
+            [left] = staged(folder, proposal.name)
+            self.assertTrue(left.samefile(proposal))
+            self.assertEqual((left.parent.stat().st_mode & 0o777, left.stat().st_mode & 0o777), (0o700, 0o600))
+            self.assertEqual((staged(folder, out.name), len(hidden(folder))), ([], 2))
+
+    def test_a_report_that_cannot_be_put_fails_by_that_reason_when_its_reservation_cannot_be_removed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'report.json'
+            observer._write(out, dict(value='first'), (ACCOUNT,))
+            with contextlib.ExitStack() as stack:
+                refused = Mock(side_effect=OSError('synthetic: the rename'))
+                stack.enter_context(patch.object(observer.os, 'replace', refused))
+                for call, refusing in unremovable(out.name).items():
+                    stack.enter_context(patch.object(observer.os, call, refusing))
+                with self.assertRaisesRegex(OSError, 'synthetic: the rename'):
+                    observer._write(out, dict(value='second'), (ACCOUNT,))
+            # the previous report stays; the new one is whole inside the reservation and is not a report
+            self.assertEqual(json.loads(out.read_text()), dict(value='first'))
+            [left] = staged(folder, out.name)
+            self.assertEqual(json.loads(left.read_text()), dict(value='second'))
+            # a report that was put in place is the report, whether or not its reservation could be removed
+            with contextlib.ExitStack() as stack:
+                for call, refusing in unremovable(out.name).items():
+                    stack.enter_context(patch.object(observer.os, call, refusing))
+                observer._write(out, dict(value='third'), (ACCOUNT,))
+            self.assertEqual(json.loads(out.read_text()), dict(value='third'))
+            self.assertEqual(len(hidden(folder)), 2)
 
     def test_a_process_killed_midway_leaves_no_incomplete_file_under_a_final_name(self):
         whole = len('document ' * 40)
