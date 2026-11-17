@@ -37,9 +37,11 @@ What each kind gives:
   ABSENT when every member has neither a state nor a stable; anything else is a gap. block is
   the hold of the state of each member: BLOCKED when one has it, CLEAR when every state was
   read and none has it. It never gives the scan: the job of a run is not a verdict, whatever
-  its conclusion; the gap names the job and the evidence artifacts of the run. This kind was
-  written against the candidate of the observer named in OBSERVER_CONTRACT, which has no
-  approved successor yet: until it has, what this kind reads is its contract and not a proof.
+  its conclusion; the gap names the job and the evidence artifacts of the run. For a release it
+  shows CURRENT it also names the build: the run it read by its id for the scan of the unit,
+  with its attempt and its commit. This kind reads the report of the observer integrated at
+  OBSERVER_CONTRACT. A report is what one run read, in sequence: it is not a proof that the
+  cycle concluded, and it authorizes nothing.
 * INDEPENDENT_READ, the report of the independent DEV read: release CURRENT for a unit when the
   read is complete, ended with exit 0 and shows every member present, its state and stable
   linked to the release. A read that is not complete gives nothing: neither CURRENT nor ABSENT.
@@ -50,8 +52,14 @@ What each kind gives:
   that shows the release CURRENT: the digest of stable of each member. Without it, or with
   evidence of another digest, the scan is a gap. A finding, or an exit that is not 0, is a gap
   too: no policy judged it. The body names no run: what ties the evidence to the release is
-  the digest of the image; the run written is the one the manifest declares for the files, and
-  the evidence hash written is of the list of their hashes, by member and architecture.
+  the digest of the image, and what ties it to the build is the run the manifest declares for
+  the files, which has to be the build the same observation names: the same commit, run and
+  attempt. Evidence declared of another run, or an observation that does not name its build, is
+  a gap: the run written is never the expected one put in the place of the declared one. The
+  commit of the build is not compared with the one of the observer, of an operation or of the
+  reader workflow: each is its own role. The evidence hash written is of the list of the hashes
+  of the files, by member and architecture. PASSED is what the scan of that build recorded when
+  it ran: not an assessment of the image now, nor of what the scanner covers.
 * SCAN_BATCH_SUMMARY, the summary of a build run: scan PASSED for a unit when the summary is
   complete, has no error and every member has both platforms CLEAN. Findings are not a
   failure here: no policy judged them, and this module is not a second classifier.
@@ -123,8 +131,9 @@ VERSIONS = {'INDEPENDENT_READ': ('schema_version', 1), 'SCAN_BATCH_SUMMARY': ('s
             'CYCLE_FACTS_ORIGIN': ('schema_version', 1), 'CYCLE_OBSERVATION': ('schema_version', 1)}
 # The only units an explicit first cycle is taken for. Another unit is another decision, and a change here.
 FIRST_CYCLE_PILOT = ('python3-13',)
-# The candidate of the observer (#186) the kind CYCLE_OBSERVATION was written against; not an approved successor.
-OBSERVER_CONTRACT = '559ba86e3369dda541165891247658303dc99acf'
+# The commit of the observer (#186), as it was integrated, whose report the kind CYCLE_OBSERVATION reads.
+OBSERVER_CONTRACT = '0e477ed036e5998c265ad3a76f8a037ea6537344'
+BUILD_LINK = ['RUN_ID']                 # how the observer says it read the build run: by its id, not by a label
 READ_FOUND, READ_ABSENT = 'FOUND', 'ABSENT_CONFIRMED'       # the two classes of a reading that concluded
 SEVERITIES = ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN')       # the counts the scan of one unit writes
 LAYOUT = re.compile(r'([a-z0-9][a-z0-9-]{0,62})\.oci')              # the layout the scan of one unit names: its member
@@ -177,6 +186,10 @@ REMAINS = {
     'SCAN_NOT_LINKED_TO_THE_CURRENT_RELEASE': 'an observation that shows the release current, to say which image the '
                                               'scan has to be of',
     'SCAN_OF_ANOTHER_IMAGE': 'scan evidence of the image the release has now: this evidence is of another digest',
+    'SCAN_BUILD_NOT_IDENTIFIED': 'an observation that names the build of the release: the run it read by its id, '
+                                 'with its attempt and its commit',
+    'SCAN_OF_ANOTHER_BUILD': 'scan evidence declared of the build the observation names: the commit, the run or the '
+                             'attempt declared for this evidence is another',
     'FIRST_CYCLE_OUTSIDE_THE_PILOT': 'a previous state with the basis of a successful cycle; an explicit first cycle '
                                      'is taken only for the units of the pilot',
     'SCAN_NOT_COMPLETE': 'a complete summary with both platforms of every member of the unit',
@@ -460,6 +473,18 @@ def _block_seen(states, members):
     return None, 'STATE_READ_NOT_CONCLUDED'
 
 
+def _build_seen(cycle, scan):
+    """The build the observation names for the scan of a unit: the commit, the run and the attempt it read; or None."""
+    runs = scan.get('runs')
+    if scan.get('runs_read') != READ_FOUND or type(runs) is not list or len(runs) != 1 or type(runs[0]) is not dict:
+        return None
+    build = {'sha': runs[0].get('head_sha'), 'run': _text(runs[0].get('run')), 'attempt': _text(runs[0].get('attempt'))}
+    # The run read has to be the one the cycle of the report is of: a report that says two builds names none.
+    named = _is(SHA, build['sha']) and build['run'] and build['attempt'] and runs[0].get('linked_by') == BUILD_LINK \
+        and (build['run'], build['attempt']) == (_text(cycle.get('build_run')), _text(cycle.get('build_attempt')))
+    return build if named else None
+
+
 def _observation(capture, body, catalog):
     """What the observer of one cycle read of the release and of the hold of each unit; never the scan."""
     where, known = f"capture {capture['name']}", dict(catalog)
@@ -507,12 +532,13 @@ def _observation(capture, body, catalog):
                 yield unit['unit'], field, None, 'OBSERVATION_NOT_COMPLETE', note
             else:
                 value, gap, more = seen_of[field]()
-                if value == 'CURRENT':      # the image the release has now: what a scan of the unit has to be of
-                    more = {'image_digests': {member: stable[member].get('digest') for member in members}}
+                if value == 'CURRENT':      # the image the release has now and its build: what a scan of the unit has to be of
+                    more = {'image_digests': {member: stable[member].get('digest') for member in members},
+                            'observed_build': _build_seen(cycle, scan)}
                 yield unit['unit'], field, value, gap, {**note, **more}
 
 
-def _scan_evidence(scans, catalog, images):
+def _scan_evidence(scans, catalog, current):
     """The scan evidence of the build of one unit, by member and architecture, as the scan of each unit it is of."""
     owner = {member: unit for unit, members in catalog for member in members}
     found = {}
@@ -550,14 +576,19 @@ def _scan_evidence(scans, catalog, images):
             yield unit, whole, None, 'NO_RUN_PROVENANCE', note
         elif not complete:
             yield unit, whole, None, 'SCAN_NOT_COMPLETE', note
-        elif unit not in images:
+        elif unit not in current:
             yield unit, whole, None, 'SCAN_NOT_LINKED_TO_THE_CURRENT_RELEASE', note
-        elif any(item['index_digest'] != images[unit].get(item['member']) for item in listed):
-            yield unit, whole, None, 'SCAN_OF_ANOTHER_IMAGE', {**note, 'image_digests': images[unit]}
+        elif any(item['index_digest'] != current[unit]['image_digests'].get(item['member']) for item in listed):
+            yield unit, whole, None, 'SCAN_OF_ANOTHER_IMAGE', {**note, 'image_digests': current[unit]['image_digests']}
+        elif current[unit]['observed_build'] is None:
+            yield unit, whole, None, 'SCAN_BUILD_NOT_IDENTIFIED', note
+        elif runs[0] != current[unit]['observed_build']:
+            # The same image may come out of another run: the evidence of that run is not the one of this build.
+            yield unit, whole, None, 'SCAN_OF_ANOTHER_BUILD', {**note, 'declared_build': runs[0], **current[unit]}
         elif any(item['exit_code'] != 0 or any(item['counts'].values()) for item in listed):
             yield unit, whole, None, 'SCAN_FINDINGS_HAVE_NO_VERDICT', note
         else:
-            yield unit, whole, 'PASSED', None, {**note, 'image_digests': images[unit]}
+            yield unit, whole, 'PASSED', None, {**note, **current[unit]}
 
 
 READERS = {'INDEPENDENT_READ': _independent_read, 'SCAN_BATCH_SUMMARY': _scan_summary, 'PREVIOUS_STATE': _previous,
@@ -603,11 +634,11 @@ def _translate(manifest, captures):
             read = READERS[capture['kind']](capture, body, catalog)
         for unit, field, value, gap, note in read:
             given[unit, field].append({'capture': capture, 'value': value, 'gap': gap, 'note': note})
-    # The image each release has now, as an observation showed it: what the scan evidence of a unit has to be of.
-    # Only a release an observation showed current has this note (see _observation).
-    images = {unit: item['note']['image_digests'] for (unit, _), items in given.items() for item in items
-              if 'image_digests' in item['note']}
-    for unit, whole, value, gap, note in _scan_evidence(scans, catalog, images):
+    # The image each release has now and the build it came from, as an observation showed them: what the scan
+    # evidence of a unit has to be of. Only a release an observation showed current has this note (see _observation).
+    current = {unit: {name: item['note'][name] for name in ('image_digests', 'observed_build')}
+               for (unit, _), items in given.items() for item in items if 'image_digests' in item['note']}
+    for unit, whole, value, gap, note in _scan_evidence(scans, catalog, current):
         given[unit, 'scan'].append({'capture': whole, 'value': value, 'gap': gap, 'note': note})
     observations, previous, diagnosis = [], [], []
     for unit, members in catalog:

@@ -90,21 +90,30 @@ def facts_of(unit=PILOT, origin=FACTS_ORIGIN, without_policy=False, prefix=''):
             capture(f'{prefix}{unit}.cycle-facts-origin.json', 'CYCLE_FACTS_ORIGIN', files[cf.OUTPUT[1]], run))
 
 
-def observed(provenance=OBSERVER_RUN, unit=PILOT, states=None, stable=None, job=None, **changes):
-    """The report of the observer for one cycle of one unit, reduced to what the translation reads."""
+def observed(provenance=OBSERVER_RUN, unit=PILOT, states=None, stable=None, job=None, scan=None, build=None, **changes):
+    """The report of the observer for one cycle of one unit, reduced to what the translation reads.
+
+    scan gives other fields to the step of the scan, build to the run the observer read for it by its id; a field
+    given as KeyError is left out. The run and the attempt are numbers, as the observer writes them."""
     members = [unit, unit + '-dev']
     digests = {member: STATE_DIGESTS.get(member, 'sha256:' + 'ab' * 32) for member in members}
+    run = {'run': 43631324998, 'attempt': 1, 'linked_by': ['RUN_ID'], 'head_sha': SOURCE, 'head_branch': 'develop',
+           'event': 'workflow_dispatch', 'status': 'completed', 'conclusion': 'success', **(build or {})}
+    step = {'granularity': 'JOB_BUILD_AND_SCAN', 'runs_read': 'FOUND',
+            'runs': [{key: value for key, value in run.items() if value is not KeyError}],
+            'latest_attempt': {'read': 'FOUND', 'attempt': 1},
+            'job': {'read': 'FOUND', 'name': 'Build and scan the unit', 'status': 'completed', 'conclusion': 'success',
+                    **(job or {})},
+            'evidence_artifacts': {'read': 'FOUND', 'artifacts': [{'name': 'scan-evidence-1'},
+                                                                  {'name': 'sbom-and-build-inputs-1'}]},
+            **(scan or {})}
     body = {
         'record': 'cycle-observation', 'schema_version': 1, 'environment': 'DEV', 'complete': True, 'consistent': True,
-        'cycle': {'release': 'r43631324998-a1', 'build_run': '43631324998', 'build_attempt': '1', 'units': [unit]},
+        'cycle': {'release': 'r43631324998-a1', 'build_run': 43631324998, 'build_attempt': 1, 'units': [unit]},
         'observer': {'run': 'r900000002-a1', 'sha': OBSERVER}, 'identity': {'binding': 'PIPELINE_ROLE'},
         'started_at': '2026-11-17T01:00:00+00:00', 'completed_at': '2026-11-17T01:00:09+00:00',
         'units': [{'unit': unit, 'members': members, 'steps': {
-            'scan': {'granularity': 'JOB_BUILD_AND_SCAN',
-                     'job': {'read': 'FOUND', 'name': 'Build and scan the unit', 'status': 'completed', 'conclusion': 'success',
-                             **(job or {})},
-                     'evidence_artifacts': {'read': 'FOUND', 'artifacts': [{'name': 'scan-evidence-1'},
-                                                                           {'name': 'sbom-and-build-inputs-1'}]}},
+            'scan': {key: value for key, value in step.items() if value is not KeyError},
             'promote': {
                 'states': {member: {'read': 'FOUND', 'digest': digests[member], 'hold': False, 'current': 'r43631324998-a1',
                                     'current_is_release': True, 'watermark': 'r43631324998-a1', **(states or {}).get(member, {})}
@@ -604,7 +613,7 @@ class FactsOfACheckoutTests(Case):
 
 
 class ObservationTests(Case):
-    """CYCLE_OBSERVATION: release and block of each unit observed; never the scan. Written against a contract."""
+    """CYCLE_OBSERVATION: release and block of each unit observed; never the scan. The report of the integrated observer."""
 
     def run_of(self):
         return {'sha': OBSERVER, 'run': '900000002', 'attempt': '1'}
@@ -619,7 +628,10 @@ class ObservationTests(Case):
         self.assertEqual((release['observed_release'], release['read_started_at'], release['read_completed_at'],
                           release['identity_binding']),
                          ('r43631324998-a1', '2026-11-17T01:00:00+00:00', '2026-11-17T01:00:09+00:00', 'PIPELINE_ROLE'))
-        self.assertEqual(len(epi.OBSERVER_CONTRACT), 40)
+        # The build the report names goes with the release it shows current, apart from the run of the observer.
+        self.assertEqual((release['observed_build'], 'observed_build' in field(report, PILOT, 'block')), (BUILD_RUN, False))
+        self.assertNotEqual(release['observed_build']['sha'], release['origin']['sha'])
+        self.assertEqual(epi.OBSERVER_CONTRACT, '0e477ed036e5998c265ad3a76f8a037ea6537344')
 
     def test_the_job_of_a_run_is_never_the_scan_whatever_its_conclusion(self):
         for job in ({}, {'conclusion': 'failure'}, {'conclusion': None, 'status': 'in_progress'}, {'read': 'ABSENT_CONFIRMED'},
@@ -741,10 +753,11 @@ class ScanEvidenceTests(Case):
         self.assertEqual(report['observations']['units'][0]['facts']['scan'], {
             'value': 'PASSED', 'origin': {**BUILD_RUN, 'evidence_sha256': whole}})
         scan = field(report, PILOT, 'scan')
-        self.assertEqual((scan['state'], [item['capture'] for item in scan['evidence']], scan['image_digests']),
+        self.assertEqual((scan['state'], [item['capture'] for item in scan['evidence']], scan['image_digests'],
+                          scan['observed_build']),
                          ('TRANSLATED', ['python3-13.evidence-amd64.json', 'python3-13.evidence-arm64.json',
                                          'python3-13-dev.evidence-amd64.json', 'python3-13-dev.evidence-arm64.json'],
-                          STATE_DIGESTS))
+                          STATE_DIGESTS, BUILD_RUN))
         self.assertNotIn(whole, [entry['sha256'] for entry, _ in files])
         # Another file is another evidence: the hash written changes with any of the four.
         other = translate(observed(), *scanned(change={(PILOT, 'arm64'): {'manifest_digest': 'sha256:' + 'cd' * 32}}))
@@ -778,6 +791,77 @@ class ScanEvidenceTests(Case):
         current = translate(observed())
         self.assertEqual(('image_digests' in field(current, PILOT, 'release'), 'image_digests' in field(current, PILOT, 'block'),
                           'image_digests' in field(absent, PILOT, 'release')), (True, False, False))
+
+    def test_evidence_declared_of_another_run_attempt_or_commit_is_a_gap_and_never_passed(self):
+        cases = [('another run', dict(BUILD_RUN, run='43631324999')), ('another attempt', dict(BUILD_RUN, attempt='2')),
+                 ('another commit', dict(BUILD_RUN, sha=BATCH)),
+                 ('the commit of the observer in the place of the one of the build', dict(BUILD_RUN, sha=OBSERVER)),
+                 ('the run of the observer', OBSERVER_RUN), ('the run of the independent read', READ_RUN),
+                 ('the run as a number, of another build', {'sha': SOURCE, 'run': 43631324999, 'attempt': 1})]
+        for label, declared in cases:
+            with self.subTest(label):
+                report = translate(observed(), *scanned(provenance=declared))
+                self.assertEqual(self.gap(report), 'SCAN_OF_ANOTHER_BUILD')
+                found = next(item for item in field(report, PILOT, 'scan')['captures'] if 'evidence' in item)
+                # Both are said as they are: the run declared is not replaced by the one the observation names.
+                self.assertEqual((found['declared_build'], found['observed_build']),
+                                 ({key: str(value) for key, value in declared.items()}, BUILD_RUN))
+                self.assertEqual(sorted(report['observations']['units'][0]['facts']), ['block', 'release'])
+                self.assertFalse([word for word in ('PASSED', 'FAILED') if word in json.dumps(report['observations'])])
+        # The build is its own role: the same run said as numbers is the same run, and no other commit has to be equal to it.
+        numbers = translate(observed(), *scanned(provenance={'sha': SOURCE, 'run': 43631324998, 'attempt': 1}))
+        self.assertEqual(numbers['observations']['units'][0]['facts']['scan']['origin']['run'], '43631324998')
+        self.assertEqual(len({SOURCE, OBSERVER, READER, BATCH}), 4)
+        # Which gap comes first: another image is said before another build, and another build before a finding.
+        dev = PILOT + '-dev'
+        other = dict(BUILD_RUN, attempt='2')
+        image = translate(observed(stable={dev: {'digest': 'sha256:' + 'ef' * 32}}), *scanned(provenance=other))
+        finding = translate(observed(), *scanned(provenance=other, change={(dev, 'amd64'): {'exit_code': 1}}))
+        self.assertEqual((self.gap(image), self.gap(finding)), ('SCAN_OF_ANOTHER_IMAGE', 'SCAN_OF_ANOTHER_BUILD'))
+        # Evidence with no run declared stays what it was: nothing to compare, and no run is written for it.
+        absent = translate(observed(), *scanned(provenance=None))
+        self.assertEqual(self.gap(absent), 'NO_RUN_PROVENANCE')
+        self.assertNotIn('declared_build', next(item for item in field(absent, PILOT, 'scan')['captures'] if 'evidence' in item))
+        self.assertNotIn(BUILD_RUN['run'], json.dumps(absent['observations']))
+
+    def test_an_observation_that_does_not_name_its_build_gives_no_scan_and_nothing_is_filled(self):
+        cycle = {'release': 'r43631324998-a1', 'build_run': 43631324998, 'build_attempt': 1, 'units': [PILOT]}
+        run = json.loads(observed()[1])['units'][0]['steps']['scan']['runs'][0]
+        cases = [('no run read', {'scan': {'runs': KeyError}}), ('an empty list of runs', {'scan': {'runs': []}}),
+                 ('two runs', {'scan': {'runs': [run, dict(run, attempt=2)]}}), ('runs that are not a list', {'scan': {'runs': run}}),
+                 ('a run that is not an object', {'scan': {'runs': ['43631324998']}}),
+                 ('the read of the run not said', {'scan': {'runs_read': KeyError}}),
+                 ('the run confirmed absent', {'scan': {'runs_read': 'ABSENT_CONFIRMED'}}),
+                 ('the read of the run not concluded', {'scan': {'runs_read': 'INDETERMINATE'}}),
+                 ('no commit', {'build': {'head_sha': None}}), ('the commit left out', {'build': {'head_sha': KeyError}}),
+                 ('a commit that is not one', {'build': {'head_sha': SOURCE[:12]}}),
+                 ('no run id', {'build': {'run': None}}), ('a run id that is not a number', {'build': {'run': 'r43631324998-a1'}}),
+                 ('no attempt', {'build': {'attempt': KeyError}}), ('attempt zero', {'build': {'attempt': 0}}),
+                 ('an attempt said as true', {'build': {'attempt': True}}),
+                 ('a run found by a label', {'build': {'linked_by': ['RUN_NAME_LABEL']}}),
+                 ('a run found by its id and by a label', {'build': {'linked_by': ['RUN_ID', 'RUN_NAME_LABEL']}}),
+                 ('no link said', {'build': {'linked_by': KeyError}}),
+                 ('the cycle of another run', {'cycle': dict(cycle, build_run=43631324999)}),
+                 ('the cycle of another attempt', {'cycle': dict(cycle, build_attempt=2)}),
+                 ('the cycle with no run', {'cycle': {key: value for key, value in cycle.items() if key != 'build_run'}}),
+                 ('the cycle with no attempt', {'cycle': dict(cycle, build_attempt=None)})]
+        for label, change in cases:
+            with self.subTest(label):
+                report = translate(observed(**change), *scanned())
+                self.assertEqual(self.gap(report), 'SCAN_BUILD_NOT_IDENTIFIED')
+                # The release and the block the observation shows stay; the build it does not name is written as none.
+                release = field(report, PILOT, 'release')
+                self.assertEqual((release['value'], release['observed_build'], field(report, PILOT, 'block')['value']),
+                                 ('CURRENT', None, 'CLEAR'))
+                self.assertEqual(sorted(report['observations']['units'][0]['facts']), ['block', 'release'])
+                self.assertNotIn('PASSED', json.dumps(report['observations']))
+        self.assertTrue(all(code in epi.REMAINS for code in ('SCAN_BUILD_NOT_IDENTIFIED', 'SCAN_OF_ANOTHER_BUILD')))
+        # The evidence declared of the very run the cycle says does not make up for a run the observer did not read.
+        unread = translate(observed(scan={'runs': KeyError, 'runs_read': 'INDETERMINATE'}), *scanned(provenance=BUILD_RUN))
+        self.assertEqual(self.gap(unread), 'SCAN_BUILD_NOT_IDENTIFIED')
+        # The run and the attempt of the cycle said as text are the same build.
+        text = translate(observed(cycle=dict(cycle, build_run='43631324998', build_attempt='1')), *scanned())
+        self.assertEqual(text['observations']['units'][0]['facts']['scan']['value'], 'PASSED')
 
     def test_evidence_that_is_not_whole_or_has_a_finding_is_a_gap_and_never_a_failure_decided_here(self):
         dev = PILOT + '-dev'
