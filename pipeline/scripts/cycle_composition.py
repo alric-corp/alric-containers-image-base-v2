@@ -306,6 +306,7 @@ def current_basis(plan, current):
     """For each unit the plan selected: whether the plan resolved on the reads of now still has its basis.
 
     A verdict with a stop holds the unit; SAME_BASIS, with no stop, is the only one that lets it go on.
+    The current block must be known even when the material basis is unchanged.
     """
     now = _units_of_now(current, plan)
     verdicts = []
@@ -334,6 +335,9 @@ def current_basis(plan, current):
             elif other['blockers']:
                 verdict.update(verdict='BLOCKED_IN_THE_CURRENT_PLAN', stop='BLOCKED_UNIT_NO_CHAIN',
                                changed=sorted(other['blockers']))
+            elif 'block' in other['missing']:
+                verdict.update(verdict='CURRENT_BLOCK_NOT_KNOWN', stop='UNKNOWN_RESULT_RECONCILE_BEFORE_RETRY',
+                               changed=['block'])
             else:
                 verdict.update(verdict='SAME_BASIS', stop=None)
         verdicts.append(verdict)

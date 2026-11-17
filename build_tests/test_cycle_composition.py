@@ -550,6 +550,74 @@ class CurrentBasisTests(Case):
         both = self.verdicts(resolver_plan(change={('beta', 'block'): 'BLOCKED', ('beta', 'components'): '9' * 64}))
         self.assertEqual((both['beta']['verdict'], both['beta']['changed']), ('BASIS_CHANGED', ['components']))
 
+    def test_current_block_unknown_holds_only_its_unit_at_every_stage(self):
+        current = resolver_plan(change={('alpha', 'block'): 'UNKNOWN'}, run='78')
+        alpha, beta = current['units']
+        self.assertEqual((alpha['unit'], alpha['reason'], alpha['selected'], alpha['missing']),
+                         ('alpha', 'INSUFFICIENT_INFORMATION', False, ['block']))
+        self.assertEqual(alpha['basis'], PLAN['units'][0]['basis'])
+        self.assertEqual((beta['unit'], beta['reason'], beta['selected'], beta['missing']),
+                         ('beta', 'ELIGIBLE', True, []))
+        complete = resolver_plan(run='78')
+        for upto, kind in ((None, 'prepared'), ('build', 'to_observe'), ('publish', 'prepared'),
+                           ('register', 'pending_for_the_operator'), ('approve', 'pending_for_the_operator'),
+                           ('promote', 'prepared')):
+            with self.subTest(after=upto):
+                results = results_of(CORE_PLAN, proven(CORE_PLAN, 'alpha', upto) if upto else [])
+                control = cc.compose(DECLARED, PLAN, complete, results)
+                self.assertTrue(control['accepted'], control['refusal'])
+                self.assertIn(['alpha'], [item['units'] for item in control[kind]])
+                found = cc.compose(DECLARED, PLAN, current, results)
+                self.assertTrue(found['accepted'], found['refusal'])
+                for place in ('prepared', 'pending_for_the_operator', 'to_observe'):
+                    self.assertEqual([item for item in found[place] if 'beta' in item['units']],
+                                     [item for item in control[place] if 'beta' in item['units']], place)
+                self.assertEqual([step for step in found['adapter_document']['steps'] if 'beta' in step['units']],
+                                 [step for step in control['adapter_document']['steps'] if 'beta' in step['units']])
+                offers = {place: [item for item in found[place] if 'alpha' in item['units']]
+                          for place in ('prepared', 'pending_for_the_operator', 'to_observe')}
+                offers['adapter_steps'] = [step for step in found['adapter_document']['steps']
+                                          if 'alpha' in step['units']]
+                self.assertEqual(offers, dict.fromkeys(offers, []),
+                                 'an unknown current block must retain every offer for alpha')
+                verdict = next(item for item in found['current_basis'] if item['unit'] == 'alpha')
+                self.assertEqual((verdict['verdict'], verdict['stop'], verdict['changed'],
+                                  verdict['current_missing'], verdict['same_read']),
+                                 ('CURRENT_BLOCK_NOT_KNOWN', 'UNKNOWN_RESULT_RECONCILE_BEFORE_RETRY',
+                                  ['block'], ['block'], False))
+                self.assertEqual(found['stopped_by_the_composition'], [{
+                    'unit': 'alpha', 'stop': 'UNKNOWN_RESULT_RECONCILE_BEFORE_RETRY',
+                    'verdict': 'CURRENT_BLOCK_NOT_KNOWN', 'changed': ['block']}])
+                self.assertEqual([item['units'] for item in found['not_offered']], [['alpha']])
+                self.assertEqual([item['units'] for item in found['prepared']], [['beta']])
+                prepared = adapter.prepare_document(found['adapter_document'], ROOT / adapter.WORKFLOWS_DIRECTORY)
+                self.assertEqual((prepared['accepted'], [step['outcome'] for step in prepared['steps']]),
+                                 (True, ['PREPARED']))
+
+    def test_current_scan_unknown_does_not_gate_a_new_build(self):
+        current = resolver_plan(change={('alpha', 'scan'): 'UNKNOWN'}, run='78')
+        alpha = current['units'][0]
+        self.assertEqual((alpha['reason'], alpha['selected'], alpha['missing'],
+                          alpha['origin']['facts']['block']['value']),
+                         ('INSUFFICIENT_INFORMATION', False, ['scan'], 'CLEAR'))
+        self.assertEqual(alpha['basis'], PLAN['units'][0]['basis'])
+        found = cc.compose(DECLARED, PLAN, current, self.none)
+        self.assertTrue(found['accepted'], found['refusal'])
+        self.assertEqual(found['stopped_by_the_composition'], [])
+        verdict = next(item for item in found['current_basis'] if item['unit'] == 'alpha')
+        self.assertEqual((verdict['verdict'], verdict['stop'], verdict['current_missing']),
+                         ('SAME_BASIS', None, ['scan']))
+        self.assertEqual([(item['stage'], item['units']) for item in found['prepared']],
+                         [('build', ['alpha']), ('build', ['beta'])])
+        self.assertEqual((found['pending_for_the_operator'], found['to_observe']), ([], []))
+        self.assertEqual([step['units'] for step in found['adapter_document']['steps']], [['alpha'], ['beta']])
+        self.assertEqual(found['requirements'], [
+            {'unit': unit, 'requirement': EVIDENCE, 'enforced_by': 'WORKFLOW_GATES',
+             'state': 'REQUIRED', 'verified_here': False} for unit in ('alpha', 'beta')])
+        prepared = adapter.prepare_document(found['adapter_document'], ROOT / adapter.WORKFLOWS_DIRECTORY)
+        self.assertEqual((prepared['accepted'], [step['outcome'] for step in prepared['steps']]),
+                         (True, ['PREPARED', 'PREPARED']))
+
     def test_a_stopped_unit_has_nothing_prepared_pending_or_to_observe_wherever_its_chain_is(self):
         drifted = resolver_plan(source=LATER, change={('alpha', 'source'): '9' * 64})
         for upto, kind in ((None, 'prepared'), ('build', 'to_observe'), ('publish', 'prepared'),
