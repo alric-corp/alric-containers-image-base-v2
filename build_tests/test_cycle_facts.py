@@ -377,6 +377,31 @@ class SourceTests(RefusedMixin, unittest.TestCase):
                 data = workflow().replace(b'jobs: {}\n', extra.encode())
                 self.assertEqual(of(tree(**{cf.BUILD_WORKFLOW: data}), 'alpha', 'source')['tools'], PINS)
 
+    def test_a_line_of_the_top_env_is_one_key_with_its_value_whole_in_its_line(self):
+        """A deeper line continues the value of the line before: the pin read would not be the value the workflow has."""
+        pins = ''.join(f'  {name}: {pin}\n' for name, pin in PINS.items())
+        for label, block in (
+                ('a pin that continues in the next line', pins.replace('\n', '\n    registry.example/other:latest\n', 1)),
+                ('a pin that continues after a blank line', pins.replace('\n', '\n\n    more\n', 1)),
+                ('a continuation after the last pin', pins + '      more\n'),
+                ('a continuation of another variable', '  OTHER: value\n    more\n' + pins),
+                ('a value that is a block of text', '  NOTE: |\n    text\n' + pins),
+                ('a value that is a mapping', '  NESTED:\n    KEY: value\n' + pins),
+                ('a key with no value', '  EMPTY:\n' + pins),
+                ('a quoted key', '  "OTHER": value\n' + pins),
+                ('a line indented with a tab', '\tOTHER: value\n' + pins),
+                ('a line with one blank more', '   OTHER: value\n' + pins),
+                ('an item of a list', '  - OTHER\n' + pins)):
+            with self.subTest(label):
+                data = ('name: build\nenv:\n' + block + 'jobs: {}\n').encode()
+                self.refused('TOOL_PIN', lambda: facts(tree(**{cf.BUILD_WORKFLOW: data})), cf.BUILD_WORKFLOW)
+        # Comments and blank lines between the keys are the form of the repository; a block elsewhere is not the top env.
+        for block, rest in (('  # the pins\n\n' + pins + '  OTHER: "a value" # with a comment\n', 'jobs: {}\n'),
+                            (pins, 'jobs:\n  build:\n    env:\n      NOTE: |\n        text\n      NESTED:\n        more\n')):
+            with self.subTest(read=block + rest):
+                data = ('name: build\nenv:\n' + block + rest).encode()
+                self.assertEqual(of(tree(**{cf.BUILD_WORKFLOW: data}), 'alpha', 'source')['tools'], PINS)
+
     def test_a_name_put_together_when_the_workflow_runs_is_not_seen(self):
         # A limit, written down: a script or an expression that builds the name. `not_covered` says the steps are outside.
         built = 'jobs:\n  build:\n    steps:\n      - run: echo "APKO_$(echo IMAGE)=x:latest" >> "$GITHUB_ENV"\n'
