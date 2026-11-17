@@ -116,6 +116,12 @@ PIN = re.compile(r'  (APKO_IMAGE|MELANGE_IMAGE):[ \t]+(' + PINNED.pattern + r')[
 NAMED = re.compile(r'(?<![A-Za-z0-9_])(APKO_IMAGE|MELANGE_IMAGE)(?![A-Za-z0-9_])')
 USED = re.compile(r'(?:\$\{?|env\.)(APKO_IMAGE|MELANGE_IMAGE)(?![A-Za-z0-9_])')
 ENV = re.compile(r'env:[ \t]*(?:[ \t]#.*)?')
+# What YAML reads in a quoted text and the eye does not: an escape that names a character, and a line break
+# that is escaped, which joins two lines.
+ESCAPED = re.compile(r'\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8}))')
+CONTINUED = re.compile(r'\\\n[ \t]*')
+# An `env` key, at any depth and however it is quoted, with a value in its own line: what it defines is not read.
+ENV_IN_ITS_LINE = re.compile(r'[ \t]*(?:-[ \t]+)?["\']?env["\']?[ \t]*:[ \t]*[^# \t].*')
 FILE = re.compile(r'[A-Za-z0-9._][A-Za-z0-9._-]{0,99}')
 # A value at the left margin that ends on its own line; after it, an indented line would continue it.
 CLOSED = re.compile(r'(?:"[^"\\]*"|\'[^\']*\'|\[[^\[\]{}#]*\]|\{[^\[\]{}#]*\}|[^"\'|>\[{&*!#%@`][^#]*?)[ \t]*(?:[ \t]#.*)?')
@@ -234,15 +240,28 @@ def chain_of(member, read):
         path = f'{PIPELINE}/{include}'
 
 
+def _as_yaml_spells(text):
+    """The text with the escapes YAML reads in a quoted text taken for what they name."""
+    def named(found):
+        code = int(next(digits for digits in found.groups() if digits is not None), 16)
+        return chr(code) if code < 0x110000 and not 0xD800 <= code < 0xE000 else found.group(0)
+    return ESCAPED.sub(named, CONTINUED.sub('', text))
+
+
 def tools_of(read):
     """The apko and melange images the build workflow pins by digest in its top `env`, each named exactly once.
 
     Outside its one pin, the name of a tool may only be used (`$NAME`, `${NAME}`, `env.NAME`). Any other line
     that has the name as text is refused, wherever it is: it may be a second definition that replaces the pin.
-    What this does not see: a definition in which the name is not written as text (a key with an escape, a
-    name a script puts together). The steps of the workflow are outside these facts, as `not_covered` says.
+    A name YAML reads and the text does not show is refused too: the workflow is read a second time as YAML
+    spells it (the escapes `\\x`, `\\u` and `\\U`, and a line break that is escaped), and that reading may not
+    name a tool more times than the text does. An `env` that has its value in its own line (an expression, an
+    alias, a mapping in one line) is refused wherever it is: what it defines is not read here.
+    What this does not see: a name that is put together when the workflow runs (by a script, or by an
+    expression). The steps of the workflow are outside these facts, as `not_covered` says.
     """
     text = _text(_material(read, BUILD_WORKFLOW, 'WORKFLOW')[1], BUILD_WORKFLOW, 'TOOL_PIN')
+    _require(len(NAMED.findall(_as_yaml_spells(text))) <= len(NAMED.findall(text)), 'TOOL_PIN', BUILD_WORKFLOW)
     pins, top, blocks = {}, None, 0
     for line in text.split('\n'):
         if not line.strip(' \t') or line.lstrip(' ').startswith('#'):
@@ -259,6 +278,7 @@ def tools_of(read):
             pin = PIN.fullmatch(line)
             _require(pin is not None and top == 'env' and named.group(1) not in pins, 'TOOL_PIN', named.group(1))
             pins[pin.group(1)] = pin.group(2)
+        _require(ENV_IN_ITS_LINE.fullmatch(line) is None, 'TOOL_PIN', BUILD_WORKFLOW)
     for name in TOOLS:
         _require(name in pins, 'TOOL_PIN', name)
     return pins

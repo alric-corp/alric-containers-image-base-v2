@@ -278,11 +278,75 @@ class SourceTests(RefusedMixin, unittest.TestCase):
             with self.subTest(extra=extra):
                 self.assertEqual(of(tree(**{cf.BUILD_WORKFLOW: workflow(extra=extra)}), 'alpha', 'source')['tools'], PINS)
 
-    def test_a_definition_whose_name_is_not_written_as_text_is_not_seen(self):
-        # A limit, written down: the name is matched as text. `not_covered` says the steps are outside the facts.
-        escaped = 'jobs:\n  build:\n    env:\n      "APKO_\\x49MAGE": registry.example/tools/apko:latest\n'
-        data = workflow().replace(b'jobs: {}\n', escaped.encode())
-        self.assertIn(b'APKO_\\x49MAGE', data)
+    def test_a_definition_whose_name_yaml_reads_through_an_escape_is_refused(self):
+        """The counter-proof of the review: a key YAML reads as the name of a tool, which the text does not show."""
+        other = PINS['APKO_IMAGE'][:-1] + 'd'
+        job = 'jobs:\n  build-scan:\n    env:\n'
+        every = ''.join(f'\\x{ord(letter):02x}' for letter in 'APKO_IMAGE')
+        cases = (
+            ('a unicode escape in a quoted key', job + f'      "APKO_\\u0049MAGE": {other}\n'),
+            ('a hexadecimal escape', job + f'      "APKO_\\x49MAGE": {other}\n'),
+            ('a long unicode escape', job + f'      "APKO_\\U00000049MAGE": {other}\n'),
+            ('the underscore escaped', job + f'      "APKO\\x5fIMAGE": {other}\n'),
+            ('the first letter escaped', job + f'      "\\u0041PKO_IMAGE": {other}\n'),
+            ('the last letter escaped', job + f'      "MELANGE_IMAG\\u0045": {other}\n'),
+            ('escapes written with small digits', job + f'      "\\u004dELANGE_I\\U0000004dAGE": {other}\n'),
+            ('every letter escaped', job + f'      "{every}": {other}\n'),
+            ('a name split by an escaped line break', job + f'      ? "APKO_\\\n        IMAGE"\n      : {other}\n'),
+            ('split and escaped', job + f'      ? "APKO\\\n        \\x5fIMAGE"\n      : {other}\n'),
+            ('in the env of a step', 'jobs:\n  build:\n    steps:\n      - run: build\n        env:\n'
+                                     f'          "APKO_\\u0049MAGE": {other}\n'),
+            ('in a text a step writes to the environment',
+             'jobs:\n  build:\n    steps:\n      - run: printf "APKO_\\x49MAGE=x:latest" >> "$GITHUB_ENV"\n'),
+            ('in the top env itself', None))
+        for label, extra in cases:
+            with self.subTest(label):
+                data = (workflow().replace(b'jobs: {}\n', extra.encode()) if extra is not None
+                        else workflow(extra=f'  "APKO_\\u0049MAGE": {other}\n'))
+                self.assertEqual(data.count(b'APKO_IMAGE') + data.count(b'MELANGE_IMAGE'), 2)      # the text shows the two pins only
+                self.refused('TOOL_PIN', lambda: facts(tree(**{cf.BUILD_WORKFLOW: data})), cf.BUILD_WORKFLOW)
+        # The same definition with the name written as it is was already refused, and names the tool.
+        literal = workflow().replace(b'jobs: {}\n', (job + f'      "APKO_IMAGE": {other}\n').encode())
+        self.refused('TOOL_PIN', lambda: facts(tree(**{cf.BUILD_WORKFLOW: literal})), 'APKO_IMAGE')
+        # An escape that names nothing of a tool, and a line a script continues, are read past.
+        for extra in ('  NOTE: "a\\tb \\x41 \\u00e9 \\U0001F600 \\\\x49"\n', '  PATTERN: "\\\\d+ \\x4f\\x4b"\n',
+                      '  NOTE: "APKO_\\x49MAGES and MY_\\x41PKO_IMAGE"\n',
+                      'jobs:\n  build:\n    steps:\n      - run: |\n          docker run \\\n            "$APKO_IMAGE" \\\n'
+                      '            build --arch amd64\n'):
+            with self.subTest(read_past=extra):
+                data = workflow(extra=extra) if extra.startswith('  ') else workflow().replace(b'jobs: {}\n', extra.encode())
+                self.assertEqual(of(tree(**{cf.BUILD_WORKFLOW: data}), 'alpha', 'source')['tools'], PINS)
+        self.assertEqual(cf._as_yaml_spells('"APKO_\\u0049MAGE" \\\n   x \\xZZ \\uD800 \\U00110000'),
+                         '"APKO_IMAGE" x \\xZZ \\uD800 \\U00110000')
+
+    def test_an_env_with_its_value_in_its_own_line_is_refused_wherever_it_is(self):
+        """What such an env defines is not read here: an expression, an alias, a mapping in one line."""
+        for label, extra in (
+                ('an expression in a job', 'jobs:\n  build:\n    env: ${{ fromJSON(needs.plan.outputs.env) }}\n'),
+                ('an alias', 'jobs:\n  build:\n    env: *shared\n'),
+                ('an anchor', 'jobs:\n  build:\n    env: &shared\n      OTHER: x\n'),
+                ('a mapping in one line', 'jobs:\n  build:\n    env: {OTHER: x}\n'),
+                ('in a step', 'jobs:\n  build:\n    steps:\n      - run: build\n        env: ${{ matrix.env }}\n'),
+                ('as the first key of a step', 'jobs:\n  build:\n    steps:\n      - env: ${{ matrix.env }}\n        run: build\n'),
+                ('quoted', 'jobs:\n  build:\n    "env": ${{ matrix.env }}\n'),
+                ('quoted with one quote', "jobs:\n  build:\n    'env': {OTHER: x}\n"),
+                ('with a blank before the colon', 'jobs:\n  build:\n    env : {OTHER: x}\n'),
+                ('indented with a tab', 'jobs:\n\tenv: {OTHER: x}\n')):
+            with self.subTest(label):
+                data = workflow().replace(b'jobs: {}\n', extra.encode())
+                self.refused('TOOL_PIN', lambda: facts(tree(**{cf.BUILD_WORKFLOW: data})), cf.BUILD_WORKFLOW)
+        # An env that opens a block of plain keys is the form of the repository, with or without a comment.
+        for extra in ('jobs:\n  build:\n    env:\n      OTHER: x\n', 'jobs:\n  build:\n    env:   # of the job\n      OTHER: x\n',
+                      'jobs:\n  build:\n    steps:\n      - run: build\n        env:\n          OTHER: ${{ env.APKO_IMAGE }}\n',
+                      'jobs:\n  build:\n    environment: DEV\n    steps:\n      - name: show the env: values\n        run: env\n'):
+            with self.subTest(read=extra):
+                data = workflow().replace(b'jobs: {}\n', extra.encode())
+                self.assertEqual(of(tree(**{cf.BUILD_WORKFLOW: data}), 'alpha', 'source')['tools'], PINS)
+
+    def test_a_name_put_together_when_the_workflow_runs_is_not_seen(self):
+        # A limit, written down: a script or an expression that builds the name. `not_covered` says the steps are outside.
+        built = 'jobs:\n  build:\n    steps:\n      - run: echo "APKO_$(echo IMAGE)=x:latest" >> "$GITHUB_ENV"\n'
+        data = workflow().replace(b'jobs: {}\n', built.encode())
         self.assertEqual(of(tree(**{cf.BUILD_WORKFLOW: data}), 'alpha', 'source')['tools'], PINS)
         self.assertIn('steps and flags of the build workflow', ' '.join(facts()['not_covered']))
 
