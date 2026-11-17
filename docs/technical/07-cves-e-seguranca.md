@@ -163,6 +163,53 @@ Este capítulo não afirma o estado operacional atual da unidade (qual run falho
 decisão vigora). Esse estado está nos registros do projeto e muda; confira lá antes de agir.
 O documento citado é de 2026-11-03 e descreve fatos anteriores à V2 operacional.
 
+### Candidato rota A: Node oficial em APK próprio (#124)
+
+`pipeline/melange/image-base-nodejs-22.yaml` instala sem alteração o executável oficial
+22.23.5. Chaves, fingerprints, manifests assinados, hashes dos tarballs e executáveis
+ficam em `pipeline/release/nodejs22/`, com proveniência da Claude OP 4
+(`eb9b90d13e597d00adb2716bf9047c7c6e235b89`). O nome próprio não recebe advisories Wolfi
+por inferência. Trivy permanece; zero achados nele não basta para esse pacote.
+
+O build existente acrescenta o gate `pipeline/scripts/node_gate.py`, só quando a seleção
+resolvida contém Node22. Ele verifica a origem, os digests OCI, config e diffIDs, ownership
+APK e exatamente um Node em `/usr/bin/node`. Importa o manifest verificado e executa o
+digest imutável retornado pelo Docker (manifest ou config), confrontando versão, arquitetura e hash de `/proc/self/exe` com o arquivo
+pinado extraído. O inventário Syft de todos os ELF também procura Node renomeado. Whiteouts, mudanças de tipo
+e links no caminho avaliado falham fechados; a base APK regular usa a última camada.
+Syft 1.57.2 e Grype 0.122.0, fixados por digest, analisam somente esse executável isolado;
+os JSONs brutos, saídas, exits, versões e hashes do banco acompanham a decisão.
+Banco Grype inválido, futuro ou com mais de 72h, identidade inconclusiva, ferramenta com
+erro, achados ignorados ou qualquer vulnerabilidade enumerada impedem o avanço.
+
+A atualidade é um controle complementar: o mesmo processo busca e carimba o índice de
+releases e o manifest assinado de `latest-v22.x`, valida a origem com as chaves fixadas e
+exige concordância entre o latest assinado e o índice. Índice vazio, truncado divergente,
+duplicado, futuro, captura com mais de 24h, falha de rede ou assinatura reprovada são
+inconclusivos. Qualquer release estável mais nova, mesmo sem marcador de segurança,
+bloqueia o candidato. `CURRENT` não significa ausência de vulnerabilidades. O controle
+22.23.2 e o candidato 22.23.5 usam o mesmo mecanismo, sem PASS especial por versão.
+
+O laboratório enumerou 7 das 22 CVEs conhecidas no controle vulnerável. As 15 restantes,
+sem faixas de versão utilizáveis na coleta, continuam no inventário histórico
+`pipeline/release/nodejs22/coverage/expected-cves-control-b.tsv`. A atualidade bloqueia
+releases antigas sem afirmar matching dessas CVEs. Não há PURL inventado, transformação
+do resultado de scanner nem allowlist para obter zero. Dependências embutidas seguem o
+ciclo de atualização do Node; seu inventário histórico permanece em `coverage/`.
+
+Ambos os membros preparam `NODE_OPTIONS=--use-openssl-ca`, com o bundle da imagem.
+Uma sobrescrita de `NODE_OPTIONS` pelo consumidor sem repetir essa opção pode alterar o
+conjunto de CAs utilizado. A validação dirigida deve cobrir HTTPS, `npm ci`, rejeição de
+certificados inválidos e build no dev com execução no runtime. O dev padrão não promete
+compilar addons nativos: não contém Python, compilador nem headers Node.
+
+O executável oficial é não PIE e não tem chamadas fortificadas; RELRO completo, NX e
+canário foram medidos no laboratório. Essa diferença é explícita e não constitui
+homologação ou exceção de hardening. Se PIE for requisito obrigatório sem exceção, a
+rota A fica bloqueada; a rota B, compilada, é alternativa ainda não medida. A R107
+permanece. A implementação e os testes locais não autorizam publicação, assinatura,
+registro ou promoção AWS. O PASS técnico do gate não concede essa autorização.
+
 ## 7.7 Segredos
 
 - **No repositório e nos logs.** Não há segredo estático: AWS entra por OIDC (token de curta
