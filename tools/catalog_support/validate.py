@@ -26,6 +26,7 @@ _PACKAGE = re.compile(r'[a-z0-9][a-z0-9+._-]*\Z')
 _REPOSITORY = re.compile(r'[a-z0-9]+(?:[.-][a-z0-9]+)*\Z')
 _VERSION = re.compile(r'[0-9A-Za-z][0-9A-Za-z+._~-]*\Z')
 _SCHEME = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://')
+_DNS_AUTHORITY = re.compile(r'\A(https://)([a-z0-9._-]+)(?=[:/]|\Z)', re.ASCII | re.IGNORECASE)
 _EMBEDDED_URL = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://\S*')
 _SURROGATE = re.compile('[\ud800-\udfff]')
 
@@ -66,6 +67,11 @@ class Evidence(NamedTuple):
     package: str
     version: str
     source: str = None
+
+
+def _fold_dns_host(url):
+    """Comparison key for repository URLs. Keep the original spelling of every other component."""
+    return _DNS_AUTHORITY.sub(lambda match: match[1] + match[2].lower(), url)
 
 
 def source_identity(evidence):
@@ -348,7 +354,7 @@ class _Validator:
             self.known_repositories.add(rid)
             if self.fields(entry, entry_path, s.REPOSITORY_FIELDS) and 'url' in entry:
                 if self.https_url(entry['url'], f'{entry_path}.url'):
-                    self.repository_urls[rid] = entry['url'].rstrip('/')
+                    self.repository_urls[rid] = _fold_dns_host(entry['url']).rstrip('/')
 
     # Unit -------------------------------------------------------------------------------
 
@@ -527,7 +533,8 @@ class _Validator:
                 self.fail(f'{path}.repository', f'repositório não declarado em $.repositories: {repository!r}')
             elif spec.under_repository and is_url:
                 base = self.repository_urls.get(repository)
-                if base is not None and not (source == base or source.startswith(base + '/')):
+                location = _fold_dns_host(source)
+                if base is not None and not (location == base or location.startswith(base + '/')):
                     self.fail(f'{path}.source', f'a URL não está sob o repositório {repository!r}')
         package = value.get('package')
         if spec.package and 'package' in value and package not in packages:
