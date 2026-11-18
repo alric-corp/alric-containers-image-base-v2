@@ -1,0 +1,601 @@
+"""Contraprovas do gate, sem Docker/rede e sem resultados alterados de scanner real."""
+from datetime import datetime, timezone
+import copy
+import base64
+import struct
+import gzip
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('node_gate', ROOT / 'pipeline/scripts/node_gate.py')
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        self.binary = b'fixture bytes, never a real scanner report'
+        self.digest = gate.sha(self.binary)
+        self.root = {'usr/bin/node': {'kind': 'file', 'data': self.binary},
+                     'usr/lib/apk/db/installed': {'kind': 'file', 'data': b'P:image-base-nodejs-22\nV:22.23.5-r0\no:image-base-nodejs-22\np:nodejs=22.23.5-r0\nF:usr/bin\nR:node\n\n'}}
+        self.syft = {'source': {'type': 'directory', 'metadata': {'path': '/fixture/binary'}}, 'descriptor': {'version': '1.57.2'}, 'artifacts': [
+            {'name': 'node', 'type': 'binary', 'version': '22.23.5'}], 'files': [
+            {'location': {'path': '/usr/bin/node'}, 'digests': [{'algorithm': 'sha256', 'value': self.digest}]}]}
+        self.grype = {'source': {'type': 'directory', 'target': '/fixture/binary'}, 'descriptor': {'version': '0.122.0', 'db': {'status': {
+            'valid': True, 'built': '2026-11-17T06:00:00Z', 'from': 'https://toolbox-data.anchore.io/grype/databases/'}}}, 'matches': []}
+        self.now = datetime(2026, 11, 17, 9, tzinfo=timezone.utc)
+
+    def test_single_identity_and_duplicate_node(self):
+        self.assertEqual(gate.identity(self.root, '22.23.5', self.digest, 'nodejs22'), self.binary)
+        self.root['usr/local/bin/node'] = {'kind': 'file', 'data': self.binary}
+        with self.assertRaises(ValueError):
+            gate.identity(self.root, '22.23.5', self.digest, 'nodejs22')
+
+    def test_renamed_link_alias_is_not_a_second_executable_path(self):
+        for target, hardlink in (('/usr/bin/node', False), ('usr/bin/node', True), ('../../usr/bin/node', False)):
+            with self.subTest(target=target):
+                root = copy.deepcopy(self.root)
+                root['opt/hidden/runtime22'] = {'kind': 'link', 'target': target, 'hardlink': hardlink}
+                with self.assertRaises(ValueError): gate.identity(root, '22.23.5', self.digest, 'nodejs22')
+
+    def test_hash_origin_provider_and_runtime_tooling_are_required(self):
+        for change in ('hash', 'owner', 'version', 'provider', 'tool'):
+            with self.subTest(change=change):
+                root = copy.deepcopy(self.root)
+                expected = self.digest
+                if change == 'hash': expected = '0' * 64
+                if change == 'owner': root['usr/lib/apk/db/installed']['data'] = b'P:unknown\nF:usr/bin\nR:node\n'
+                if change == 'version': root['usr/lib/apk/db/installed']['data'] = root['usr/lib/apk/db/installed']['data'].replace(b'22.23.5', b'22.23.2')
+                if change == 'provider': root['usr/lib/apk/db/installed']['data'] += b'P:nodejs-24\np:nodejs=24.1.0\n\n'
+                if change == 'tool': root['usr/bin/npm'] = {'kind': 'link', 'target': '../lib/node_modules/npm/bin/npm-cli.js'}
+                with self.assertRaises(ValueError): gate.identity(root, '22.23.5', expected, 'nodejs22')
+
+    def test_no_matches_is_not_proof_and_any_match_blocks(self):
+        result = gate.analysis(self.syft, self.grype, self.digest, '22.23.5', self.now)
+        self.assertEqual(result['result'], 'NO_MATCHES')
+        self.grype['matches'] = [{'vulnerability': {'id': 'CVE-FIXTURE', 'severity': 'Low'}}]
+        result = gate.analysis(self.syft, self.grype, self.digest, '22.23.5', self.now)
+        self.assertEqual(result['result'], 'REJECT')
+        self.assertEqual(result['cves'][0]['id'], 'CVE-FIXTURE')
+
+    def test_inconclusive_scanner_or_database_is_never_clean(self):
+        for change in ('missing', 'invalid', 'stale', 'future', 'origin', 'syft', 'hash', 'version', 'ignored', 'source'):
+            with self.subTest(change=change):
+                syft, grype = copy.deepcopy(self.syft), copy.deepcopy(self.grype)
+                status = grype['descriptor']['db']['status']
+                if change == 'source': grype['source']['target'] = '/other-binary'
+                if change == 'ignored': grype['ignoredMatches'] = [{'vulnerability': {'id': 'CVE-FIXTURE'}}]
+                if change == 'missing': del grype['matches']
+                if change == 'invalid': status['valid'] = False
+                if change == 'stale': status['built'] = '2026-01-01T00:00:00Z'
+                if change == 'future': status['built'] = '2027-01-01T00:00:00Z'
+                if change == 'origin': status['from'] = ''
+                if change == 'syft': syft['artifacts'] = []
+                if change == 'hash': syft['files'] = []
+                if change == 'version': grype['descriptor']['version'] = 'unknown'
+                with self.assertRaises(ValueError): gate.analysis(syft, grype, self.digest, '22.23.5', self.now)
+
+    def test_ambiguous_layers_fail_closed(self):
+        oci = gate.module('oci_artifact')
+        for names in (['usr/bin/node', 'usr/bin/node'], ['usr/bin/.wh.node'], ['../node'], ['/usr/bin/node']):
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as tmp:
+                layout = Path(tmp)
+                data = io.BytesIO()
+                with tarfile.open(fileobj=data, mode='w') as archive:
+                    for name in names:
+                        info = tarfile.TarInfo(name)
+                        info.size = 1
+                        archive.addfile(info, io.BytesIO(b'x'))
+                plain = data.getvalue()
+                compressed = gzip.compress(plain)
+                h = hashlib.sha256(compressed).hexdigest()
+                folder = layout / 'blobs/sha256'
+                folder.mkdir(parents=True)
+                (folder / h).write_bytes(compressed)
+                manifest = {'layers': [{'digest': 'sha256:' + h, 'size': len(compressed)}]}
+                config = {'rootfs': {'diff_ids': ['sha256:' + hashlib.sha256(plain).hexdigest()]}}
+                with self.assertRaises(ValueError): gate.root_files(layout, manifest, config, oci)
+
+    def test_final_gate_requires_both_analysis_and_freshness(self):
+        self.assertEqual(gate.verdict({'m': [{'result': 'PASS_ANALYSIS'}]}, {'result': 'CURRENT'},
+                                      {'result': 'COMPLETE', 'policy': {'result': 'PASS'}}), 'PASS')
+        for state in ('NEWER_SECURITY_RELEASE', 'NEWER_RELEASE', 'INDETERMINATE'):
+            self.assertEqual(gate.verdict({'m': [{'result': 'PASS_ANALYSIS'}]}, {'result': state}), 'REJECT')
+        for rows in ([], [{'result': 'REJECT'}], [{'result': 'INDETERMINATE'}]):
+            self.assertEqual(gate.verdict({'m': rows}, {'result': 'CURRENT'}), 'REJECT')
+
+
+    def scan_fixture(self, root, environment):
+        """Drive the scan orchestration with explicit OCI, process and scanner fixtures.
+
+        Real identity, ELF path mapping, analysis and verdict code run; Docker and OCI
+        transport are replaced. These documents are fixtures, never scanner evidence.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            binary_hash = gate.sha(root['usr/bin/node']['data'])
+            manifest_path, config_path = folder / 'manifest.json', folder / 'config.json'
+            manifest_path.write_text(json.dumps({'config': {'digest': 'sha256:' + '2' * 64}}))
+            config_path.write_text(json.dumps({'config': {'Env': environment}}))
+            entry = {'digest': 'sha256:' + '1' * 64, 'platform': {'architecture': 'arm64'}}
+            oci = SimpleNamespace(
+                verify=lambda layout: {'digest': 'sha256:' + '0' * 64},
+                load_index=lambda layout: (None, {'manifests': [entry]}),
+                blob=lambda layout, descriptor: manifest_path if descriptor is entry else config_path)
+            calls = []
+
+            def scanner_fixture(arguments, destination, name, **kwargs):
+                calls.append(name)
+                if name == 'identity-syft':
+                    # Syft identifies one content hash; the real map must expand it to all
+                    # original image paths, including identical renamed executable copies.
+                    gate.write(destination / 'identity-syft.json', {'artifacts': [
+                        {'name': 'node', 'type': 'binary', 'version': '22.23.5',
+                         'locations': [{'path': '/' + binary_hash + '/node'}]}]})
+                elif name == 'syft':
+                    document = copy.deepcopy(self.syft)
+                    document['files'][0]['digests'][0]['value'] = binary_hash
+                    gate.write(destination / 'syft.json', document)
+                elif name == 'grype':
+                    gate.write(destination / 'grype.json', self.grype)
+                else:
+                    self.fail('unexpected tool invocation: ' + name)
+                return b''
+
+            database = folder / 'database'
+            database.mkdir()
+            (database / 'vulnerability.db').write_bytes(b'fixture database; not a real vulnerability DB')
+            original_analysis = gate.analysis
+            with patch.object(gate, 'module', return_value=oci), \
+                    patch.object(gate, 'pins', return_value=('22.23.5', {'aarch64': binary_hash})), \
+                    patch.object(gate, 'root_files', return_value=root) as read_root, \
+                    patch.object(gate, 'load_process', return_value={
+                        'version': '22.23.5', 'arch': 'arm64', 'path': '/usr/bin/node',
+                        'sha256': binary_hash}) as process, \
+                    patch.object(gate, 'run', side_effect=scanner_fixture), \
+                    patch.object(gate, 'analysis', side_effect=lambda *args: original_analysis(*args, now=self.now)):
+                rows = gate.scan_image(folder, 'nodejs22', folder, folder / 'reports', database=database)
+            paths = folder / 'reports/arm64/identity-paths.json'
+            mapping = json.loads(paths.read_text()) if paths.exists() else None
+            return rows, calls, mapping, read_root.call_count, process.call_count
+
+    def test_renamed_identical_node_elf_is_rejected_by_the_scan(self):
+        root = copy.deepcopy(self.root)
+        root['usr/bin/node']['data'] = b'\x7fELFfixture Node executable bytes'
+        root['usr/lib/other-library.so'] = {'kind': 'file', 'data': b'\x7fELFfixture unrelated library'}
+        rows, calls, mapping, _, _ = self.scan_fixture(root, ['NODE_OPTIONS=--use-openssl-ca'])
+        self.assertEqual(rows[0]['result'], 'PASS_ANALYSIS', rows)
+        self.assertEqual(gate.verdict({'nodejs22': rows}, {'result': 'CURRENT'},
+                                      {'result': 'COMPLETE', 'policy': {'result': 'PASS'}}), 'PASS')
+        renamed = copy.deepcopy(root)
+        renamed['opt/hidden/runtime22'] = copy.deepcopy(root['usr/bin/node'])
+        rows, calls, mapping, _, _ = self.scan_fixture(renamed, ['NODE_OPTIONS=--use-openssl-ca'])
+        self.assertEqual(rows[0]['result'], 'INDETERMINATE', rows)
+        self.assertIn('arquivos renomeados', rows[0]['reason'])
+        self.assertEqual(gate.verdict({'nodejs22': rows}, {'result': 'CURRENT'}), 'REJECT')
+        self.assertEqual(mapping[gate.sha(root['usr/bin/node']['data'])],
+                         ['usr/bin/node', 'opt/hidden/runtime22'])
+        self.assertEqual(calls, ['identity-syft'])
+
+    def test_missing_node_options_is_indeterminate_before_tools_or_process(self):
+        root = copy.deepcopy(self.root)
+        root['usr/bin/node']['data'] = b'\x7fELFfixture Node executable bytes'
+        rows, _, _, _, _ = self.scan_fixture(root, ['NODE_OPTIONS=--use-openssl-ca'])
+        self.assertEqual(rows[0]['result'], 'PASS_ANALYSIS', rows)
+        self.assertEqual(gate.verdict({'nodejs22': rows}, {'result': 'CURRENT'},
+                                      {'result': 'COMPLETE', 'policy': {'result': 'PASS'}}), 'PASS')
+        for environment in ([], ['NODE_OPTIONS='], ['NODE_OPTIONS=--trace-warnings'],
+                            ['NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt']):
+            with self.subTest(environment=environment):
+                rows, calls, _, root_reads, process_calls = self.scan_fixture(root, environment)
+                self.assertEqual(rows[0]['result'], 'INDETERMINATE', rows)
+                self.assertIn('NODE_OPTIONS', rows[0]['reason'])
+                self.assertEqual(gate.verdict({'nodejs22': rows}, {'result': 'CURRENT'}), 'REJECT')
+                self.assertEqual((calls, root_reads, process_calls), ([], 0, 0))
+
+    def test_other_languages_skip_without_tools_or_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            members, out = Path(tmp) / 'members', Path(tmp) / 'reports'
+            members.write_text('python3-14\npython3-14-dev\n')
+            p = subprocess.run([sys.executable, '-B', str(ROOT / 'pipeline/scripts/node_gate.py'), 'scan',
+                                '--members', str(members), '--reports', str(out)], capture_output=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse(out.exists())
+
+
+def coverage_elf(architecture, functions=None):
+    """Tiny non-executable test ELF with real ELF64 sections/dynamic symbol records."""
+    machine = {'amd64': 62, 'arm64': 183}[architecture]
+    functions = functions or {'fixture_safe': b'\xc3' if architecture == 'amd64' else b'\xc0\x03\x5f\xd6'}
+    binary = bytearray(256)
+    text_offset = len(binary)
+    offsets = {}
+    for name, body in functions.items():
+        offsets[name] = len(binary) - text_offset
+        binary.extend(body)
+    text_size = len(binary) - text_offset
+    strings = bytearray(b'\0')
+    string_offsets = {}
+    for name in functions:
+        string_offsets[name] = len(strings)
+        strings.extend(name.encode() + b'\0')
+    strings_offset = len(binary)
+    binary.extend(strings)
+    while len(binary) % 8: binary.append(0)
+    symbols_offset = len(binary)
+    binary.extend(b'\0' * 24)
+    for name, body in functions.items():
+        binary.extend(struct.pack('<IBBHQQ', string_offsets[name], 0x12, 0, 3,
+                                  0x400000 + text_offset + offsets[name], len(body)))
+    symbols_size = len(binary) - symbols_offset
+    sections_offset = len(binary)
+    sections = [(0,) * 10,
+                (0, 3, 0, 0, strings_offset, len(strings), 0, 0, 1, 0),
+                (0, 11, 0, 0, symbols_offset, symbols_size, 1, 1, 8, 24),
+                (0, 1, 6, 0x400000 + text_offset, text_offset, text_size, 0, 0, 16, 0)]
+    for section in sections: binary.extend(struct.pack('<IIQQQQIIQQ', *section))
+    identity = b'\x7fELF\x02\x01\x01' + b'\0' * 9
+    binary[:64] = struct.pack('<16sHHIQQQIHHHHHH', identity, 2, machine, 1, 0, 0,
+                              sections_offset, 0, 64, 0, 0, 64, len(sections), 0)
+    return bytes(binary)
+
+
+def coverage_fixture():
+    """Synthetic ada/CNA data, authenticated only by the HTTP transport double in tests."""
+    advisory_id = 'CVE-2099-10001'
+    record = {'dataType': 'CVE_RECORD', 'dataVersion': '5.1',
+              'cveMetadata': {'cveId': advisory_id, 'state': 'PUBLISHED'},
+              'containers': {'cna': {'affected': [
+                  {'vendor': 'ada', 'product': 'ada', 'defaultStatus': 'unaffected',
+                   'versions': [{'version': '0.0.0', 'lessThan': '2.9.0',
+                                 'versionType': 'semver', 'status': 'affected'}]}]}}}
+    raw = json.dumps(record, sort_keys=True).encode()
+    url = 'https://raw.githubusercontent.com/CVEProject/cvelistV5/' + 'a' * 40 + '/cves/2099/10xxx/' + advisory_id + '.json'
+    source = {'id': 'src', 'url': url, 'bytes': len(raw), 'sha256': gate.sha(raw),
+              'git_blob_sha': hashlib.sha1(b'blob %d\0' % len(raw) + raw).hexdigest(),
+              'content_b64': base64.b64encode(raw).decode()}
+    proof = {'kind': 'primary_json_version_ranges_v1', 'source_id': 'src', 'advisory_id': advisory_id}
+    binaries = {arch: coverage_elf(arch) for arch in ('amd64', 'arm64')}
+    document = {'schema_version': 1, 'scope': 'official-node-embedded',
+                'review_basis': [{'id': 'fixture-only', 'url': url, 'sha256': gate.sha(raw),
+                                  'bytes': len(raw), 'scope_note': 'Synthetic test input, not a production assessment or approval'}],
+                'sources': [source], 'subjects': []}
+    for arch in binaries:
+        document['subjects'].append({'architecture': arch, 'elf_machine': {'amd64': 62, 'arm64': 183}[arch],
+                                     'node_sha256': gate.sha(binaries[arch]), 'inventory': {'ada': '2.9.2'},
+                                     'components': [{'name': 'ada', 'version': '2.9.2', 'proof': copy.deepcopy(proof),
+                                                     'advisories': [{'id': advisory_id, 'proof': copy.deepcopy(proof)}],
+                                                     'unresolved_source_ids': []}]})
+    return document, binaries, record
+
+
+def coverage_reencode(document, record):
+    raw = json.dumps(record, sort_keys=True).encode()
+    source = document['sources'][0]
+    source.update(bytes=len(raw), sha256=gate.sha(raw),
+                  git_blob_sha=hashlib.sha1(b'blob %d\0' % len(raw) + raw).hexdigest(),
+                  content_b64=base64.b64encode(raw).decode())
+    return raw
+
+
+class CoverageRetentionTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.folder = Path(self.temporary.name)
+        self.document, self.binaries, self.record = coverage_fixture()
+        self.path = self.folder / 'assessment.json'
+
+    def load(self, document=None, fetched=None):
+        document = self.document if document is None else document
+        self.path.write_text(json.dumps(document))
+        bodies = {source['url']: base64.b64decode(source['content_b64'])
+                  for source in document['sources'] if source['content_b64'] is not None}
+        with patch.object(gate, 'fetch_coverage_source', side_effect=fetched or (lambda url: bodies[url])):
+            return gate.load_coverage(self.path)
+
+    def binding(self, arch, marker='a'):
+        return {'platform': 'linux/' + arch, 'index_digest': 'sha256:' + marker * 64,
+                'manifest_digest': 'sha256:' + 'b' * 64, 'config_digest': 'sha256:' + 'c' * 64}
+
+    def subject(self, context, arch='arm64', binary=None, inventory=None, binding=None):
+        return gate.coverage_subject(context, self.binaries[arch] if binary is None else binary, arch,
+                                     {'ada': '2.9.2'} if inventory is None else inventory,
+                                     self.binding(arch) if binding is None else binding)
+
+    def test_primary_source_facts_close_small_fixture_and_bind_four_new_images(self):
+        context = self.load()
+        images = {}
+        for member in ('nodejs22', 'nodejs22-dev'):
+            images[member] = []
+            for arch in ('amd64', 'arm64'):
+                assessment = self.subject(context, arch)
+                self.assertEqual(assessment['result'], 'COMPLETE', assessment)
+                self.assertEqual(assessment['policy']['result'], 'PASS')
+                self.assertEqual(assessment['manual_findings'], [])
+                self.assertEqual(assessment['binding'], self.binding(arch))
+                images[member].append({'result': 'PASS_ANALYSIS', 'coverage': assessment})
+        decision = gate.coverage_decision(images)
+        self.assertEqual(gate.verdict(images, {'result': 'CURRENT'}, decision), 'PASS')
+        changed_binding = self.binding('arm64', marker='d')
+        self.assertEqual(self.subject(context, binding=changed_binding)['binding'], changed_binding)
+        self.assertEqual(context['subjects']['arm64']['node_sha256'], gate.sha(self.binaries['arm64']))
+
+    def test_absent_or_unresolved_coverage_cannot_pass_even_with_zero_matches_current(self):
+        images = {'nodejs22': [{'result': 'PASS_ANALYSIS'}]}
+        self.assertNotEqual(gate.verdict(images, {'result': 'CURRENT'}), 'PASS')
+        for subject in self.document['subjects']:
+            subject['components'][0]['proof'] = {'kind': 'unresolved_v1', 'reason': 'Material coverage not established', 'source_ids': ['src']}
+            subject['components'][0]['advisories'] = []
+        assessment = self.subject(self.load())
+        self.assertEqual(assessment['result'], 'INCONCLUSIVE')
+        self.assertEqual(assessment['policy']['result'], 'INDETERMINATE')
+        images['nodejs22'][0]['coverage'] = assessment
+        self.assertNotEqual(gate.verdict(images, {'result': 'CURRENT'}, gate.coverage_decision(images)), 'PASS')
+
+    def test_claimed_approval_unknown_schema_and_ambiguous_json_are_rejected(self):
+        for field in ('approved', 'result', 'policy_result', 'allowlist'):
+            with self.subTest(field=field):
+                document = copy.deepcopy(self.document)
+                document[field] = 'SATISFIED'
+                with self.assertRaises(ValueError): self.load(document)
+        for raw in ('{"schema_version":1,"schema_version":1}', '{"schema_version":NaN}'):
+            with self.subTest(raw=raw):
+                self.path.write_text(raw)
+                with self.assertRaises(ValueError): gate.load_coverage(self.path)
+        document = copy.deepcopy(self.document)
+        document['schema_version'] = True
+        with self.assertRaises(ValueError): self.load(document)
+
+    def test_missing_symlink_and_oversized_assessment_fail_closed(self):
+        with self.assertRaises(ValueError): gate.load_coverage(self.path)
+        original = self.folder / 'original.json'
+        original.write_text(json.dumps(self.document))
+        self.path.symlink_to(original)
+        with self.assertRaises(ValueError): gate.load_coverage(self.path)
+        self.path.unlink()
+        self.path.write_bytes(b' ' * (gate.COVERAGE_LIMIT + 1))
+        with self.assertRaises(ValueError): gate.load_coverage(self.path)
+
+    def test_source_self_hashes_do_not_replace_primary_authentication(self):
+        for field, value in (('bytes', 0), ('sha256', '0' * 64), ('git_blob_sha', '0' * 40), ('content_b64', '!not-base64!')):
+            with self.subTest(field=field):
+                document = copy.deepcopy(self.document)
+                document['sources'][0][field] = value
+                with self.assertRaises((ValueError, TypeError)): self.load(document)
+        # Attacker changes source bytes AND every self-hash; the primary transport
+        # still serves the original source, so the forged body must not authenticate.
+        document = copy.deepcopy(self.document)
+        record = copy.deepcopy(self.record)
+        record['containers']['cna']['affected'][0]['defaultStatus'] = 'affected'
+        coverage_reencode(document, record)
+        original = base64.b64decode(self.document['sources'][0]['content_b64'])
+        with self.assertRaises(ValueError): self.load(document, fetched=lambda _: original)
+        with self.assertRaises(OSError): self.load(fetched=lambda _: (_ for _ in ()).throw(OSError('transport offline')))
+
+    def test_reference_only_source_and_unsupported_proof_never_close(self):
+        document = copy.deepcopy(self.document)
+        document['sources'][0]['content_b64'] = None
+        assessment = self.subject(self.load(document))
+        self.assertEqual(assessment['result'], 'INCONCLUSIVE')
+        for subject in self.document['subjects']:
+            subject['components'][0]['proof'] = {'kind': 'unimplemented-proof'}
+            subject['components'][0]['advisories'] = []
+        assessment = self.subject(self.load())
+        self.assertEqual(assessment['policy']['result'], 'INDETERMINATE')
+
+    def test_subject_architecture_hash_inventory_and_dynamic_bindings_are_required(self):
+        context = self.load()
+        invalid = [('different bytes', {'binary': self.binaries['arm64'] + b'changed'}),
+                   ('another architecture', {'binary': self.binaries['amd64']}),
+                   ('missing inventory', {'inventory': {}}),
+                   ('changed version', {'inventory': {'ada': '2.9.1'}}),
+                   ('extra component', {'inventory': {'ada': '2.9.2', 'zlib': '1.3.1'}}),
+                   ('wrong platform', {'binding': self.binding('amd64')}),
+                   ('missing OCI digest', {'binding': {'platform': 'linux/arm64'}})]
+        for name, kwargs in invalid:
+            with self.subTest(change=name):
+                with self.assertRaises(ValueError): self.subject(context, **kwargs)
+
+    def test_inventory_and_proofs_cannot_be_deleted_or_duplicated(self):
+        for change in ('subject', 'component', 'source', 'proof', 'inventory'):
+            with self.subTest(change=change):
+                document = copy.deepcopy(self.document)
+                if change == 'subject': document['subjects'][1] = copy.deepcopy(document['subjects'][0])
+                if change == 'component': document['subjects'][0]['components'] *= 2
+                if change == 'source': document['sources'] *= 2
+                if change == 'proof': del document['subjects'][0]['components'][0]['proof']
+                if change == 'inventory': document['subjects'][0]['inventory']['new-component'] = '1.0.0'
+                with self.assertRaises(ValueError): self.load(document)
+
+    def test_primary_ranges_derive_affected_finding_without_modifying_scanner_data(self):
+        record = copy.deepcopy(self.record)
+        record['containers']['cna']['affected'][0]['versions'][0]['lessThan'] = '2.9.3'
+        coverage_reencode(self.document, record)
+        assessment = self.subject(self.load())
+        self.assertEqual(assessment['policy']['result'], 'REJECT')
+        self.assertEqual(assessment['manual_findings'][0]['id'], 'CVE-2099-10001')
+        scanner = {'result': 'PASS_ANALYSIS', 'analysis': {'cves': []}, 'coverage': assessment}
+        before = copy.deepcopy(scanner['analysis'])
+        images = {'nodejs22': [scanner]}
+        self.assertEqual(gate.verdict(images, {'result': 'CURRENT'}, gate.coverage_decision(images)), 'REJECT')
+        self.assertEqual(scanner['analysis'], before)
+
+    def test_primary_range_gaps_conditions_and_unrecognized_grammar_retain(self):
+        for change in ('no-default', 'conditional', 'wildcard', 'changes', 'conflicting', 'prerelease', 'empty-interval', 'leading-zero', 'unknown-schema'):
+            with self.subTest(change=change):
+                document, _, record = coverage_fixture()
+                affected = record['containers']['cna']['affected'][0]
+                rule = affected['versions'][0]
+                if change == 'no-default': del affected['defaultStatus']
+                if change == 'conditional': affected['platforms'] = ['specific build not proved']
+                if change == 'wildcard': rule['lessThan'] = '*'
+                if change == 'changes': rule['changes'] = [{'at': '2.9.2', 'status': 'unaffected'}]
+                if change == 'conflicting':
+                    rule['lessThan'] = '2.9.3'
+                    affected['versions'].append({'version': '2.9.2', 'versionType': 'semver', 'status': 'unaffected'})
+                if change == 'prerelease': rule['lessThan'] = '2.9.3-rc.1'
+                if change == 'empty-interval': rule.update(version='2.9.0', lessThan='2.9.0')
+                if change == 'leading-zero': rule['lessThan'] = '02.9.0'
+                if change == 'unknown-schema': record['dataVersion'] = '5.unsupported'
+                coverage_reencode(document, record)
+                try: assessment = self.subject(self.load(document))
+                except ValueError: continue
+                self.assertEqual(assessment['result'], 'INCONCLUSIVE', assessment)
+                self.assertEqual(assessment['policy']['result'], 'INDETERMINATE')
+
+    def test_source_record_identity_cannot_be_replaced_by_an_unrelated_cve_or_package(self):
+        for change in ('id', 'product', 'state'):
+            with self.subTest(change=change):
+                document, _, record = coverage_fixture()
+                if change == 'id': record['cveMetadata']['cveId'] = 'CVE-2099-10002'
+                if change == 'product': record['containers']['cna']['affected'][0]['product'] = 'different-package'
+                if change == 'state': record['cveMetadata']['state'] = 'REJECTED'
+                coverage_reencode(document, record)
+                try: assessment = self.subject(self.load(document))
+                except ValueError: continue
+                self.assertEqual(assessment['result'], 'INCONCLUSIVE', assessment)
+
+    def test_fetch_restricts_origin_ref_redirect_status_and_response_size(self):
+        valid = self.document['sources'][0]['url']
+        for url in (valid.replace('/' + 'a' * 40 + '/', '/main/'), valid.replace('CVEProject/cvelistV5', 'attacker/fork'),
+                    valid.replace('https://', 'http://'), valid + '?query=1', valid.replace('/cves/', '/../')):
+            with self.subTest(url=url), patch.object(gate.urllib.request, 'build_opener') as opener:
+                with self.assertRaises(ValueError): gate.fetch_coverage_source(url)
+                opener.assert_not_called()
+        for status, final, body in ((503, valid, b'x'), (200, valid.replace('CVEProject', 'attacker'), b'x'),
+                                    (200, valid, b'x' * (gate.SOURCE_LIMIT + 1))):
+            response = SimpleNamespace(status=status, geturl=lambda: final, read=lambda limit: body[:limit])
+            manager = unittest.mock.MagicMock()
+            manager.__enter__.return_value = response
+            opener = SimpleNamespace(open=lambda *args, **kwargs: manager)
+            with self.subTest(status=status, final=final), patch.object(gate.urllib.request, 'build_opener', return_value=opener):
+                with self.assertRaises(ValueError): gate.fetch_coverage_source(valid)
+
+    def test_revision_binds_real_head_tracked_blob_and_preserved_bytes(self):
+        repository = self.folder / 'git'
+        repository.mkdir()
+        def git(*args):
+            return subprocess.check_output(['git', '-C', str(repository), '-c', 'user.name=coverage-fixture',
+                                            '-c', 'user.email=fixture@invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', *args], text=True).strip()
+        git('init', '-q')
+        path = repository / 'pipeline/release/nodejs22/coverage/assessment.json'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(self.document))
+        git('add', 'pipeline/release/nodejs22/coverage/assessment.json')
+        git('commit', '-q', '-m', 'test: explicit fixture assessment')
+        earlier = git('rev-parse', 'HEAD')
+        (repository / 'README.fixture').write_text('Different commit with the same assessment blob.\n')
+        git('add', 'README.fixture')
+        git('commit', '-q', '-m', 'test: preserve assessment in another commit')
+        revision = git('rev-parse', 'HEAD')
+        with patch.object(gate, 'HERE', repository / 'pipeline/scripts'):
+            gate.verify_coverage_revision(path, revision)
+            for bad in (None, '', earlier):
+                with self.subTest(revision=bad):
+                    with self.assertRaises(ValueError): gate.verify_coverage_revision(path, bad)
+            path.write_text(json.dumps({**self.document, 'approved': True}))
+            with self.assertRaises(ValueError): gate.verify_coverage_revision(path, revision)
+            path.write_text(json.dumps(self.document))
+            other = repository / 'untracked.json'
+            other.write_bytes(path.read_bytes())
+            with self.assertRaises(ValueError): gate.verify_coverage_revision(other, revision)
+
+    def material_zlib_fixture(self):
+        """Known function bytes from the versioned input, placed in a tiny test ELF.
+
+        This is not a rebuilt Node or a scanner report. It exercises the production
+        symbol lookup and narrow affected-function predicate without Docker.
+        """
+        original = json.loads((ROOT / 'pipeline/release/nodejs22/coverage/assessment.json').read_text())
+        document = copy.deepcopy(original)
+        binaries = {}
+        for subject in document['subjects']:
+            component = next(c for c in subject['components'] if c['name'] == 'zlib')
+            proof = next(a['proof'] for a in component['advisories'] if a['id'] == 'CVE-2026-27171')
+            bodies = {f['symbol']: base64.b64decode(f['body_b64']) for f in proof['functions']}
+            binaries[subject['architecture']] = coverage_elf(subject['architecture'], bodies)
+            subject['node_sha256'] = gate.sha(binaries[subject['architecture']])
+        return document, binaries
+
+    def test_verified_material_finding_rejects_despite_inconclusive_other_components(self):
+        document, binaries = self.material_zlib_fixture()
+        context = self.load(document)
+        for arch in ('amd64', 'arm64'):
+            with self.subTest(architecture=arch):
+                assessment = gate.coverage_subject(context, binaries[arch], arch,
+                                                    context['subjects'][arch]['inventory'], self.binding(arch))
+                self.assertEqual(assessment['result'], 'INCONCLUSIVE', assessment)
+                self.assertEqual(assessment['policy']['result'], 'REJECT')
+                findings = assessment['manual_findings']
+                self.assertEqual([f['id'] for f in findings], ['CVE-2026-27171'])
+                self.assertEqual(findings[0]['node_api_exposure'], 'NOT_DEMONSTRATED')
+                self.assertIsNone(findings[0]['fixed_node_release'])
+                images = {'nodejs22': [{'result': 'PASS_ANALYSIS', 'analysis': {'cves': []}, 'coverage': assessment}]}
+                self.assertEqual(gate.verdict(images, {'result': 'CURRENT'}, gate.coverage_decision(images)), 'REJECT')
+                self.assertEqual(images['nodejs22'][0]['analysis']['cves'], [])
+
+    def test_omitting_advisory_or_replacing_zlib_proof_cannot_hide_known_affected_functions(self):
+        for change in ('omit-advisory', 'replace-proof', 'alter-function-body'):
+            with self.subTest(fraud=change):
+                document, binaries = self.material_zlib_fixture()
+                for subject in document['subjects']:
+                    component = next(c for c in subject['components'] if c['name'] == 'zlib')
+                    if change == 'omit-advisory': component['advisories'] = []
+                    elif change == 'replace-proof':
+                        component['advisories'] = []
+                        component['proof'] = {'kind': 'unimplemented-clearance-claim', 'approved': True}
+                    else:
+                        fact = next(a['proof'] for a in component['advisories'] if a['id'] == 'CVE-2026-27171')['functions'][0]
+                        forged = b'forged function body'
+                        fact.update(body_b64=base64.b64encode(forged).decode(), body_sha256=gate.sha(forged), size=len(forged))
+                context = self.load(document)
+                for arch in ('amd64', 'arm64'):
+                    with self.assertRaises(ValueError):
+                        gate.coverage_subject(context, binaries[arch], arch, context['subjects'][arch]['inventory'], self.binding(arch))
+
+    def test_revision_verification_and_parser_use_the_same_captured_bytes(self):
+        repository = self.folder / 'snapshot-git'
+        repository.mkdir()
+        def git(*args):
+            return subprocess.check_output(['git', '-C', str(repository), '-c', 'user.name=coverage-fixture',
+                                            '-c', 'user.email=fixture@invalid', '-c', 'commit.gpgsign=false',
+                                            '-c', 'core.hooksPath=/dev/null', *args], text=True).strip()
+        git('init', '-q')
+        path = repository / 'pipeline/release/nodejs22/coverage/assessment.json'
+        path.parent.mkdir(parents=True)
+        original = json.dumps(self.document).encode()
+        path.write_bytes(original)
+        git('add', 'pipeline/release/nodejs22/coverage/assessment.json')
+        git('commit', '-q', '-m', 'test: capture immutable fixture bytes')
+        revision = git('rev-parse', 'HEAD')
+        verifier = gate.verify_coverage_revision
+        forged = json.dumps({**self.document, 'approved': True, 'result': 'SATISFIED'}).encode()
+        def verified_then_replaced(input_path, input_revision, content=None):
+            self.assertEqual(content, original)
+            verifier(input_path, input_revision, content)
+            input_path.write_bytes(forged)
+        bodies = {s['url']: base64.b64decode(s['content_b64']) for s in self.document['sources']}
+        with patch.object(gate, 'HERE', repository / 'pipeline/scripts'), \
+                patch.object(gate, 'verify_coverage_revision', side_effect=verified_then_replaced), \
+                patch.object(gate, 'fetch_coverage_source', side_effect=lambda url: bodies[url]):
+            context = gate.load_coverage(path, revision)
+        self.assertEqual(path.read_bytes(), forged)
+        self.assertEqual(context['raw'], original)
+        self.assertEqual(context['sha256'], gate.sha(original))
+        self.assertEqual(context['document'], self.document)
+        self.assertNotIn('approved', context['document'])
+
+
+if __name__ == '__main__': unittest.main()

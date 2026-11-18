@@ -297,7 +297,7 @@ class DispatchInputChecksRunTests(unittest.TestCase):
 class ResolvedBeforeAnythingElseTests(unittest.TestCase):
     SENSITIVE = (r'aws-actions/configure-aws-credentials', r'oidc_token\.py" "\$base', r'(?<![-\w])aws (sts|ecr) ',
                  r'docker (run|create)', r'apko build', r'/cosign" ', r'(?<![-\w/.])trivy ', r'publish_ecr\.py',
-                 r'verify_digests\.py" \\?\s', r'distroless-factory" (approve|register-release)')
+                 r'node_gate\.py" (build|scan)', r'verify_digests\.py" \\?\s', r'distroless-factory" (approve|register-release)')
 
     def sensitive(self, item):
         text = f"{item.get('uses', '')}\n{item.get('run', '')}"
@@ -311,6 +311,10 @@ class ResolvedBeforeAnythingElseTests(unittest.TestCase):
                 self.assertTrue(items)
         self.assertIn('Configure AWS credentials by OIDC (external operator role)', found['sign-dev.yml', 'sign'])
         self.assertIn('Build each image to a multi-arch OCI layout',
+                      found['build-scan-publish-dev.yml', 'build-scan'])
+        self.assertIn('Build the upstream runtime package when selected',
+                      found['build-scan-publish-dev.yml', 'build-scan'])
+        self.assertIn('Check the upstream runtime identity and vulnerabilities',
                       found['build-scan-publish-dev.yml', 'build-scan'])
         self.assertIn('Register the approval create-once and read it back', found['approve-dev.yml', 'approve-dev'])
         self.assertIn('Confirm the member digests against the evidence and the DEV ECR',

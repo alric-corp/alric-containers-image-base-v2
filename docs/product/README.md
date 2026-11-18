@@ -59,8 +59,10 @@ paridade mantém iguais. A decisão está no [ADR-0003](../adr/0003-catalogo-de-
 Situação no ambiente DEV (detalhes e evidências na seção 7): **oito unidades chegaram a `stable`
 e uma, a `nodejs22`, está bloqueada.** O build da `nodejs22` falhou porque a versão corrigida do
 pacote `nodejs-22` que o scan exige não está publicada no repositório de pacotes (o diagnóstico
-concluiu que a receita saiu do repositório upstream). A política de scan não foi relaxada e a
-unidade não conta como promovida. Por isso o placar é **8/9**, nunca 8/8.
+concluiu que a receita saiu do repositório upstream). A integração candidata da rota A usa o binário oficial 22.23.5 em APK próprio
+`image-base-nodejs-22`, sobre Wolfi, com gate complementar fail-closed. Ela ainda requer
+revisão e CI; a parada R107 e a pendência de hardening permanecem. A política de scan
+não foi relaxada e a unidade não conta como promovida. Por isso o placar é **8/9**, nunca 8/8.
 
 Uma seleção só vale com unidades completas: pedir `python3-13` sem `python3-13-dev` é recusado
 como unidade incompleta, e nenhuma seleção parcial é devolvida.
@@ -262,8 +264,9 @@ Executado de verdade no ambiente DEV, com evidência publicada:
   `python3-14` (6804457636) e `python3-13` (6804855875). Os recibos citados nesses registros vêm
   do relatório do executor; o consumo funcional foi demonstrado apenas para `python3-13`.
 - **`nodejs22` bloqueada**, com diagnóstico em [#124, comentário 6806301165](https://github.com/alric-corp/alric-containers-image-base-v2/issues/124#issuecomment-6806301165).
-  As alternativas (esperar a versão corrigida, trocar a fonte, trocar o major, exceção formal)
-  aguardam decisão do Owner.
+  A rota A candidata empacota o Node oficial 22.23.5. Não há homologação corporativa nem
+  exceção concedida para o executável não PIE e sem fortificação. Se PIE for obrigatório
+  sem exceção, a rota A fica bloqueada e a alternativa é a rota B, compilada e ainda não medida.
 - **Lote de duas unidades (`go1-26` e `python3-14`)**, build, scan e publicação por digest no DEV:
   run [43737597701](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/43737597701)
   (#177), sucesso nos jobs de build e de publicação, oito resultados limpos do Trivy, e consumo da
@@ -313,7 +316,7 @@ parte do runtime.
 shell no estágio `-dev` e copie o resultado.
 
 **Uma unidade que preciso está bloqueada.** Hoje é o caso da `nodejs22`. Use `nodejs24` ou aguarde
-a decisão do Owner registrada no #124.
+a revisão, a CI e a decisão do Owner registrada no #124; o candidato local não altera a R107.
 
 ## 10. Glossário
 

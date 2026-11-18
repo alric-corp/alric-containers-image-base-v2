@@ -163,6 +163,111 @@ Este capítulo não afirma o estado operacional atual da unidade (qual run falho
 decisão vigora). Esse estado está nos registros do projeto e muda; confira lá antes de agir.
 O documento citado é de 2026-11-03 e descreve fatos anteriores à V2 operacional.
 
+### Candidato rota A: Node oficial em APK próprio (#124)
+
+`pipeline/melange/image-base-nodejs-22.yaml` instala sem alteração o executável oficial
+22.23.5. Chaves, fingerprints, manifests assinados, hashes dos tarballs e executáveis
+ficam em `pipeline/release/nodejs22/`, com proveniência da Claude OP 4
+(`eb9b90d13e597d00adb2716bf9047c7c6e235b89`). O nome próprio não recebe advisories Wolfi
+por inferência. Trivy permanece; zero achados nele não basta para esse pacote.
+
+O build existente acrescenta o gate `pipeline/scripts/node_gate.py`, só quando a seleção
+resolvida contém Node22. Ele verifica a origem, os digests OCI, config e diffIDs, ownership
+APK e exatamente um Node em `/usr/bin/node`. Importa o manifest verificado e executa o
+digest imutável retornado pelo Docker (manifest ou config), confrontando versão, arquitetura e hash de `/proc/self/exe` com o arquivo
+pinado extraído. O inventário Syft de todos os ELF também procura Node renomeado. Como o catalogador usa
+basename como pré-filtro, cópias byte a byte recebem o nome `HASH/node` apenas para
+identificação; `identity-paths.json` vincula o hash a todos os caminhos originais, e o
+JSON bruto permanece intacto. O scan de vulnerabilidades usa só o executável original. Whiteouts, mudanças de tipo
+e links no caminho avaliado falham fechados; a base APK regular usa a última camada.
+Syft 1.57.2 e Grype 0.122.0, fixados por digest, analisam somente esse executável isolado;
+os JSONs brutos, saídas, exits, versões e hashes do banco acompanham a decisão.
+Banco Grype inválido, futuro ou com mais de 72h, identidade inconclusiva, ferramenta com
+erro, achados ignorados ou qualquer vulnerabilidade enumerada impedem o avanço.
+
+A atualidade é um controle complementar: o mesmo processo busca e carimba o índice de
+releases e o manifest assinado de `latest-v22.x`, valida a origem com as chaves fixadas e
+exige concordância entre o latest assinado e o índice. Índice vazio, truncado divergente,
+duplicado, futuro, captura com mais de 24h, falha de rede ou assinatura reprovada são
+inconclusivos. Qualquer release estável mais nova, mesmo sem marcador de segurança,
+bloqueia o candidato. `CURRENT` não significa ausência de vulnerabilidades. O controle
+22.23.2 e o candidato 22.23.5 usam o mesmo mecanismo, sem PASS especial por versão.
+
+O laboratório enumerou 7 das 22 CVEs conhecidas no controle vulnerável. As 15 restantes,
+sem faixas de versão utilizáveis na coleta, continuam no inventário histórico
+`pipeline/release/nodejs22/coverage/expected-cves-control-b.tsv`. A atualidade bloqueia
+releases antigas sem afirmar matching dessas CVEs. Não há PURL inventado, transformação
+do resultado de scanner nem allowlist para obter zero. Dependências embutidas seguem o
+ciclo de atualização do Node; seu inventário histórico permanece em `coverage/`.
+
+O fechamento da cobertura embutida exige também
+`pipeline/release/nodejs22/coverage/assessment.json`. Esse arquivo contém fatos e
+provas, sem campo de aprovação: dois hashes ELF, arquiteturas, o inventário observado
+de `process.versions`, 21 componentes e referências das avaliações existentes. O gate
+confronta esse inventário com o processo medido e vincula a decisão aos digests de
+índice, manifest e config da imagem. `process.versions` não é um SBOM exaustivo de todas
+as cópias internas; a cópia separada de zlib no V8 recebe prova explícita.
+
+O workflow passa `--source-revision "$DISPATCH_SHA"`. O CLI exige que o assessment seja
+o arquivo regular versionado nessa revisão, com conteúdo idêntico ao blob Git, e que
+`HEAD` corresponda à revisão. Assim, o input acompanha o código revisado sem registrar
+o SHA do futuro commit dentro de si próprio. Hashes preservam integridade; não
+autenticam sozinhos a origem nem substituem a revisão do commit. Para as três fontes C
+materiais de zlib, o gate obtém por HTTPS os blobs primários em URLs de commit completo
+permitidas e confronta bytes, SHA-256 e Git blob SHA. Falha de obtenção, redirecionamento
+ou divergência torna a análise inconclusiva. Referências com `content_b64: null`
+preservam fontes e hashes históricos, mas não dão fechamento automático.
+
+A matriz finita dos 21 componentes e os pacotes anteriores continuam identificados em
+`review_basis`, com seus hashes e limites. A prova `unresolved_v1` indica que o gate
+ainda não deriva fechamento automático daquele material; ela não revoga a avaliação
+finita já feita nem exige refazer 21 auditorias. Um tipo de prova desconhecido, um
+componente ausente ou evidência insuficiente resulta em `INCONCLUSIVE`, nunca em
+ausência de vulnerabilidades. Não se aceita uma conclusão `approved` ou uma ausência
+de exploração como prova de que o componente não é afetado.
+
+No candidato 22.23.5, a CVE-2026-27171 permanece materialmente identificada nas duas
+cópias zlib dos dois ELF oficiais: as quatro funções exportadas de combinação de CRC
+contêm o laço com deslocamento aritmético e saída somente em zero, sem a guarda de
+comprimento negativo da correção upstream. O detector confronta os corpos completos
+com os símbolos dinâmicos e com oito fingerprints de operações afetadas fixados no
+código. Esses fingerprints só detectam a operação conhecida; uma função diferente não
+recebe aprovação por não coincidir. O achado tem escopo de componente e condição de
+chamada nativa `len2 < 0`; alcance por API JavaScript normal não foi demonstrado. Essa
+limitação não apaga o achado. A fonte CNA registra Low 2.9; a classificação Medium da
+consulta histórica permanece preservada separadamente.
+
+Os oito avisos Low OpenSSL preservam a revisão de fontes vendorizadas, correções
+upstream e condições restritas de API/configuração. Correção não observada nos trechos
+examinados não equivale a oito exposições Node.js confirmadas; o contrato automático
+mantém essas condições inconclusivas. Os JSONs brutos de Trivy, Syft e Grype permanecem
+intactos. Achados derivados das provas aparecem em `manual_findings`, separados dos
+matches dos scanners. A política complementar de build rejeita qualquer vulnerabilidade
+de componente assim confirmada e retém cobertura inconclusiva; ela não altera os
+limiares globais da Factory nem declara uma decisão corporativa ou exceção concedida.
+O candidato atual permanece retido: cobertura `INCONCLUSIVE` e política `REJECT` pela
+operação zlib afetada, mesmo quando os scans do candidato não enumeram CVEs.
+
+A cadeia assinada de SHASUMS vincula tarballs e executáveis oficiais. A resolução da
+tag Node para commit e os hashes dos blobs documentam separadamente as fontes GitHub;
+não há assinatura individual dessas fontes nem atestado de build fontes→ELF inferido.
+Os bytes medidos nas funções dos executáveis fornecem evidência independente da
+presença da operação. Os pacotes anteriores e os resultados históricos são
+preservados, sem reclassificar consultas de identificadores como scans das imagens.
+
+Ambos os membros preparam `NODE_OPTIONS=--use-openssl-ca`, com o bundle da imagem.
+Uma sobrescrita de `NODE_OPTIONS` pelo consumidor sem repetir essa opção pode alterar o
+conjunto de CAs utilizado. A validação dirigida deve cobrir HTTPS, `npm ci`, rejeição de
+certificados inválidos e build no dev com execução no runtime. O dev padrão não promete
+compilar addons nativos: não contém Python, compilador nem headers Node.
+
+O executável oficial é não PIE e não tem chamadas fortificadas; RELRO completo, NX e
+canário foram medidos no laboratório. Essa diferença é explícita e não constitui
+homologação ou exceção de hardening. Se PIE for requisito obrigatório sem exceção, a
+rota A fica bloqueada; a rota B, compilada, é alternativa ainda não medida. A R107
+permanece. A implementação e os testes locais não autorizam publicação, assinatura,
+registro ou promoção AWS. O PASS técnico do gate não concede essa autorização.
+
 ## 7.7 Segredos
 
 - **No repositório e nos logs.** Não há segredo estático: AWS entra por OIDC (token de curta

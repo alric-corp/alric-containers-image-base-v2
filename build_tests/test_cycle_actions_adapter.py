@@ -41,6 +41,11 @@ SOURCE = '6d2be1e26c32cbff0017134e082bc6c0b8e5c350'
 HEAD = '2a8772ba8a46df69776d736a76fd2fb820240a14'
 BUILD = 'build-scan-publish-dev.yml'
 BUILD_PATH = f'.github/workflows/{BUILD}'
+# The workflows the adapter names: the ones of the chain, in its order, and the one of the Owner.
+# Every other file of the directory is read only to know who shares the destination group.
+CHAIN_WORKFLOWS = (BUILD, 'sign-dev.yml', 'release-register-dev.yml', 'promote-dev.yml',
+                   'independent-read-dev.yml')
+OWNER_WORKFLOW = 'approve-dev.yml'
 WINDOW = 'dev-v2-mvp-python3-13-20261114'
 DIGESTS = ('python3-13=sha256:' + '8' * 64 + ' python3-13-dev=sha256:' + '0' * 64)
 PUBLISH_JOB = 'Publish the unit by digest to DEV ECR'
@@ -758,8 +763,30 @@ class DocumentEdgeTests(unittest.TestCase):
         self.assertEqual(exclusion['workflows'], sorted(
             f'.github/workflows/{path.name}' for path in WORKFLOWS.iterdir()
             if 'group: factory-v2-destination-DEV' in path.read_text(encoding='utf-8')))
-        self.assertEqual(len(exclusion['workflows']), 8)
+        # No total is pinned: the workflows the adapter names are in the group, and another one
+        # may join it or leave it without a change here.
+        self.assertLessEqual({f'.github/workflows/{name}' for name in (*CHAIN_WORKFLOWS, OWNER_WORKFLOW)},
+                             set(exclusion['workflows']))
         self.assertIn('never a FIFO queue', exclusion['pending'])
+
+    def test_a_further_workflow_changes_only_who_shares_the_group(self):
+        """A workflow that enters the directory later, as a reader of the group or outside it."""
+        def without_members(dispatch):
+            return dict(dispatch, exclusion=dict(dispatch['exclusion'], workflows=None))
+        before = dispatch_of(step())
+        reader = (WORKFLOWS / 'independent-read-dev.yml').read_text(encoding='utf-8')
+        plain = 'on: workflow_dispatch\npermissions:\n  contents: read\njobs:\n  one:\n    runs-on: x\n'
+        for text, added in ((reader, ['.github/workflows/further-dev.yml']), (plain, [])):
+            with workflows_with('further-dev.yml', lambda _: text) as directory:
+                report = prepare(step(), workflows=directory)
+                refused = prepare(step('further-dev.yml'), workflows=directory)
+            self.assertTrue(report['accepted'], added)
+            after = report['steps'][0]['dispatch']
+            self.assertEqual(after['exclusion']['workflows'],
+                             sorted(before['exclusion']['workflows'] + added))
+            self.assertEqual(without_members(after), without_members(before))
+            self.assertIn('workflow_not_in_chain', codes(refused))
+            self.assertEqual(refused['summary']['prepared'], 0)
 
 
 class CorrelationTests(unittest.TestCase):
@@ -865,13 +892,29 @@ class WorkflowReaderTests(unittest.TestCase):
                 self.read(text)
 
     def test_every_workflow_of_this_checkout_is_read(self):
+        # The adapter reads every file of the directory to know who shares the destination group,
+        # so each one must be readable. How many there are is not a fact of the adapter.
         workflows = adapter.Workflows(WORKFLOWS)
         names = sorted(path.name for path in WORKFLOWS.iterdir())
-        self.assertEqual(len(names), 13)
+        self.assertLessEqual({*CHAIN_WORKFLOWS, OWNER_WORKFLOW}, set(names))
         for name in names:
             facts = workflows.facts(name)
             self.assertNotIn('schedule', facts['triggers'], name)
             self.assertEqual(facts['path'], f'.github/workflows/{name}')
+
+    def test_the_workflows_the_adapter_names_are_these_six(self):
+        self.assertEqual(adapter.CHAIN, (
+            (BUILD, ('build', 'scan', 'publish')), ('sign-dev.yml', ('sign',)),
+            ('release-register-dev.yml', ('register',)), ('promote-dev.yml', ('promote',)),
+            ('independent-read-dev.yml', ('independent_read',))))
+        self.assertEqual(tuple(name for name, _ in adapter.CHAIN), CHAIN_WORKFLOWS)
+        self.assertEqual(adapter.OWNER_ONLY, (OWNER_WORKFLOW,))
+        self.assertEqual(set(adapter.INPUT_SHAPES), set(CHAIN_WORKFLOWS))
+        workflows = adapter.Workflows(WORKFLOWS)
+        for name in (*CHAIN_WORKFLOWS, OWNER_WORKFLOW):
+            facts = workflows.facts(name)
+            self.assertEqual((facts['file'], facts['path']), (name, f'.github/workflows/{name}'))
+            self.assertEqual(facts['triggers'], ['workflow_dispatch'], name)
 
 
 class NoEffectsTests(unittest.TestCase):

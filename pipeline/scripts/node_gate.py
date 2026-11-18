@@ -1,0 +1,813 @@
+#!/usr/bin/env python3
+"""Gate complementar Node22: origem, identidade OCI/processo, Syft/Grype e atualidade.
+
+Não substitui Trivy nem concede exceção de hardening. Nenhum resultado é reescrito.
+"""
+import argparse
+import base64
+from datetime import datetime, timezone
+import gzip
+import hashlib
+import importlib.util
+import json
+import os
+import posixpath
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import struct
+import sys
+import tarfile
+import tempfile
+import urllib.request
+
+HERE = Path(__file__).resolve().parent
+RELEASE = HERE.parent / 'release/nodejs22'
+SYFT = 'ghcr.io/anchore/syft@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a'
+GRYPE = 'ghcr.io/anchore/grype@sha256:013e16ae96bd64108973e3e9fecec63f7ff276358d34c46c25d33e2aac96539f'
+ARCHES = {'amd64': 'x86_64', 'arm64': 'aarch64'}
+ELF_MACHINES = {'amd64': 62, 'arm64': 183}
+COVERAGE_LIMIT = 2 * 1024 * 1024
+SOURCE_LIMIT = 512 * 1024
+INVENTORY_METADATA = {'node', 'modules', 'napi', 'cldr', 'unicode', 'tz'}
+PRIMARY_REPOS = {'nodejs/node', 'madler/zlib', 'openssl/openssl', 'CVEProject/cvelistV5'}
+# Fingerprints of complete functions whose control flow was established in the
+# sealed residual proof. These detect an uncorrected operation; they NEVER grant
+# clearance to a different function, version or executable.
+ZLIB_UNCORRECTED = {
+    'amd64': {
+        'crc32_combine64': '68cd61b3c6463558feed65e77387a8dc24de5bf2004c531e7106cfb7ce68f42d',
+        'crc32_combine_gen64': 'a5840f4271865f8a233567ffba1b1f8938f4113afcc4c7a32af695127ac5fbc1',
+        'Cr_z_crc32_combine64': '6c33badf46067ca26fa56cf9c8c02ed2c226f2cbbb6eb7481d8817b5697a3dea',
+        'Cr_z_crc32_combine_gen64': 'f8aa687209b17ff7fe81cd81ed9a913a09126a0b638389e4893088b73ad67ef9',
+    },
+    'arm64': {
+        'crc32_combine64': '2d32860e1e89041313f9cb1e230d45c3370b322abd8e6189cd3ae7700d930097',
+        'crc32_combine_gen64': '6a86cd58c02fc80e834aea4cdf6f74d3ea3ca37a5278e2202f772b710b8d3d16',
+        'Cr_z_crc32_combine64': '3781cc778b15bbed1da8b354b4bcdaf95b28ff3ebf1e3c71862a14ab58fd968e',
+        'Cr_z_crc32_combine_gen64': 'e85887a25769e0fefb1b92de843479b0877e17e6f77ca80839e4c0f780e35c76',
+    },
+}
+
+
+def closed(value, required, optional=()):
+    if not isinstance(value, dict) or not set(required) <= value.keys() or value.keys() - set(required) - set(optional):
+        raise ValueError('schema de cobertura inválido ou campos não reconhecidos')
+
+
+def coverage_json(data):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('chave JSON duplicada na cobertura: ' + key)
+            result[key] = value
+        return result
+    def constant(value):
+        raise ValueError('constante JSON não finita: ' + value)
+    return json.loads(data.decode('utf-8'), object_pairs_hook=unique, parse_constant=constant)
+
+
+def fetch_coverage_source(url):
+    """Only immutable primary GitHub blobs, with no redirect or fallback cache."""
+    match = re.fullmatch(r'https://raw\.githubusercontent\.com/([^/]+/[^/]+)/([0-9a-f]{40})/([A-Za-z0-9_./-]+)', url)
+    if not match or match[1] not in PRIMARY_REPOS or '..' in match[3].split('/'):
+        raise ValueError('origem de evidência não é um blob primário imutável permitido')
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise ValueError('redirecionamento de fonte de cobertura recusado')
+    with urllib.request.build_opener(NoRedirect).open(url, timeout=15) as response:
+        if response.status != 200 or response.geturl() != url:
+            raise ValueError('status/origem da fonte de cobertura inválido')
+        data = response.read(SOURCE_LIMIT + 1)
+    if len(data) > SOURCE_LIMIT:
+        raise ValueError('fonte de cobertura excede o limite')
+    return data
+
+
+def verify_coverage_revision(path, revision, content=None):
+    root = HERE.parent.parent
+    if not isinstance(revision, str) or not re.fullmatch('[0-9a-f]{40}', revision):
+        raise ValueError('revisão autorizada da cobertura ausente/inválida')
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    def git(*args):
+        try:
+            done = subprocess.run(['git', '-C', str(root), *args], env=env, capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError('leitura do blob da revisão autorizada indisponível') from exc
+        if done.returncode:
+            raise ValueError('não foi possível conferir o blob da cobertura na revisão autorizada')
+        return done.stdout
+    if git('rev-parse', 'HEAD').decode().strip() != revision:
+        raise ValueError('HEAD difere da revisão autorizada da cobertura')
+    relative = path.resolve().relative_to(root.resolve()).as_posix()
+    record = git('ls-tree', '-z', revision, '--', relative).rstrip(b'\0')
+    if not re.fullmatch(rb'100(?:644|755) blob [0-9a-f]{40}\t' + re.escape(relative.encode()), record):
+        raise ValueError('assessment não é um arquivo regular versionado na revisão autorizada')
+    if git('show', revision + ':' + relative) != (path.read_bytes() if content is None else content):
+        raise ValueError('assessment difere do blob da revisão autorizada')
+
+
+def load_coverage(path, source_revision=None):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > COVERAGE_LIMIT:
+        raise ValueError('assessment ausente, não regular ou excessivo')
+    with path.open('rb') as stream:
+        raw = stream.read(COVERAGE_LIMIT + 1)
+    if len(raw) > COVERAGE_LIMIT:
+        raise ValueError('assessment excede o limite durante a leitura')
+    if source_revision is not None:
+        verify_coverage_revision(path, source_revision, raw)
+    document = coverage_json(raw)
+    closed(document, {'schema_version', 'scope', 'review_basis', 'sources', 'subjects'})
+    if type(document['schema_version']) is not int or document['schema_version'] != 1:
+        raise ValueError('versão de schema de cobertura não suportada')
+    if document['scope'] != 'official-node-embedded' or not isinstance(document['review_basis'], list):
+        raise ValueError('escopo/base histórica de cobertura ausente')
+    for reference in document['review_basis']:
+        closed(reference, {'id', 'url', 'sha256', 'bytes', 'scope_note'})
+        if (not isinstance(reference['id'], str) or not isinstance(reference['url'], str)
+                or not reference['url'].startswith('https://')
+                or not re.fullmatch('[0-9a-f]{64}', reference['sha256'])
+                or type(reference['bytes']) is not int or reference['bytes'] < 0
+                or not isinstance(reference['scope_note'], str)):
+            raise ValueError('referência histórica de cobertura inválida')
+    if not isinstance(document['sources'], list) or not 1 <= len(document['sources']) <= 128:
+        raise ValueError('fontes de cobertura ausentes/excessivas')
+    sources = {}
+    for source in document['sources']:
+        closed(source, {'id', 'url', 'bytes', 'sha256', 'git_blob_sha', 'content_b64'})
+        key = source['id']
+        if not isinstance(key, str) or not re.fullmatch('[a-zA-Z0-9_.-]{1,100}', key) or key in sources:
+            raise ValueError('identificador de fonte ausente/duplicado/inválido')
+        if not isinstance(source['url'], str) or not source['url'].startswith('https://'):
+            raise ValueError('fonte de cobertura sem origem HTTPS')
+        if type(source['bytes']) is not int or source['bytes'] < 0 or not re.fullmatch('[0-9a-f]{64}', source['sha256']):
+            raise ValueError('tamanho/hash de fonte inválido')
+        body = None
+        if source['content_b64'] is not None:
+            if not isinstance(source['content_b64'], str) or source['bytes'] > SOURCE_LIMIT:
+                raise ValueError('conteúdo de fonte inválido/excessivo')
+            body = base64.b64decode(source['content_b64'], validate=True)
+            if (len(body) != source['bytes'] or sha(body) != source['sha256']
+                    or not re.fullmatch('[0-9a-f]{40}', source['git_blob_sha'] or '')
+                    or hashlib.sha1(b'blob %d\0' % len(body) + body).hexdigest() != source['git_blob_sha']):
+                raise ValueError('integridade de fonte de cobertura inválida')
+            if fetch_coverage_source(source['url']) != body:
+                raise ValueError('fonte primária diverge dos bytes preservados')
+        sources[key] = {**source, 'body': body, 'authenticated': body is not None}
+    if not isinstance(document['subjects'], list) or len(document['subjects']) != len(ARCHES):
+        raise ValueError('assessment exige um sujeito por arquitetura')
+    subjects = {}
+    for subject in document['subjects']:
+        closed(subject, {'architecture', 'elf_machine', 'node_sha256', 'inventory', 'components'})
+        arch = subject['architecture']
+        if arch not in ARCHES or arch in subjects or subject['elf_machine'] != ELF_MACHINES[arch]:
+            raise ValueError('arquitetura ELF da cobertura ausente/duplicada/divergente')
+        if not re.fullmatch('[0-9a-f]{64}', subject['node_sha256']):
+            raise ValueError('hash do sujeito de cobertura inválido')
+        inventory = subject['inventory']
+        if (not isinstance(inventory, dict) or not 1 <= len(inventory) <= 64
+                or any(not isinstance(k, str) or not re.fullmatch('[a-z][a-z0-9_]{0,63}', k)
+                       or not isinstance(v, str) or not 1 <= len(v) <= 128 or k in INVENTORY_METADATA
+                       for k, v in inventory.items())):
+            raise ValueError('inventário do sujeito inválido')
+        if not isinstance(subject['components'], list) or len(subject['components']) != len(inventory):
+            raise ValueError('avaliação parcial/ausente do inventário')
+        names = set()
+        for component in subject['components']:
+            closed(component, {'name', 'version', 'proof', 'advisories', 'unresolved_source_ids'})
+            name = component['name']
+            if name in names or inventory.get(name) != component['version']:
+                raise ValueError('componente duplicado ou versão divergente do inventário')
+            names.add(name)
+            if not isinstance(component['proof'], dict) or not isinstance(component['advisories'], list):
+                raise ValueError('prova de componente/advisories ausentes')
+            ids = []
+            for advisory in component['advisories']:
+                closed(advisory, {'id', 'proof'})
+                if not re.fullmatch(r'CVE-[0-9]{4}-[0-9]{4,}', advisory['id']) or advisory['id'] in ids:
+                    raise ValueError('advisory de componente inválido/duplicado')
+                ids.append(advisory['id'])
+            unresolved = component['unresolved_source_ids']
+            if not isinstance(unresolved, list) or len(set(unresolved)) != len(unresolved) or any(s not in sources for s in unresolved):
+                raise ValueError('referência de lacuna de cobertura inválida')
+        if names != inventory.keys():
+            raise ValueError('conjunto avaliado difere do inventário')
+        subjects[arch] = subject
+    return {'document': document, 'sources': sources, 'subjects': subjects, 'raw': raw,
+            'sha256': sha(raw), 'source_revision': source_revision}
+
+
+def elf_functions(binary, machine, names):
+    """Read defined dynamic ELF64 little-endian function bytes, without execution."""
+    if len(binary) < 64 or binary[:6] != b'\x7fELF\x02\x01':
+        raise ValueError('executável não é ELF64 little-endian')
+    header = struct.unpack_from('<16sHHIQQQIHHHHHH', binary)
+    if header[1] not in (2, 3) or header[2] != machine or header[11] != 64 or not 0 < header[12] <= 65535:
+        raise ValueError('cabeçalho/arquitetura ELF inconclusivo')
+    def span(offset, size):
+        if offset < 0 or size < 0 or offset + size > len(binary):
+            raise ValueError('seção/símbolo ELF fora do executável')
+        return binary[offset:offset + size]
+    sections = [struct.unpack('<IIQQQQIIQQ', span(header[6] + i * 64, 64)) for i in range(header[12])]
+    result = {}
+    for section in sections:
+        if section[1] != 11:
+            continue
+        if section[9] != 24 or section[5] % 24 or section[6] >= len(sections):
+            raise ValueError('tabela dinâmica ELF inconclusiva')
+        strings = sections[section[6]]
+        table = span(strings[4], strings[5])
+        for at in range(section[4], section[4] + section[5], 24):
+            sym = struct.unpack('<IBBHQQ', span(at, 24))
+            if sym[0] >= len(table):
+                raise ValueError('nome ELF fora da tabela de strings')
+            end = table.find(b'\0', sym[0])
+            if end < 0:
+                raise ValueError('nome ELF sem terminador')
+            name = table[sym[0]:end].decode('utf-8', errors='replace')
+            if name not in names:
+                continue
+            if (name in result or sym[1] & 15 != 2 or sym[1] >> 4 != 1 or sym[2] & 3
+                    or not 0 < sym[3] < len(sections) or not 0 < sym[5] <= 16384):
+                raise ValueError('símbolo dinâmico ELF ambíguo/inválido')
+            owner = sections[sym[3]]
+            offset = owner[4] + sym[4] - owner[3]
+            if not owner[2] & 4 or sym[4] < owner[3] or sym[4] + sym[5] > owner[3] + owner[5]:
+                raise ValueError('função fora da seção executável')
+            body = span(offset, sym[5])
+            result[name] = {'offset': offset, 'size': sym[5], 'sha256': sha(body), 'body': body}
+    return result
+
+
+def primary_version_proof(proof, component, sources):
+    closed(proof, {'kind', 'source_id', 'advisory_id'})
+    source = sources.get(proof['source_id'])
+    if not source or not source['authenticated']:
+        return 'INCONCLUSIVE', None
+    if not re.fullmatch(r'https://raw\.githubusercontent\.com/CVEProject/cvelistV5/[0-9a-f]{40}/cves/.*/'
+                        + re.escape(proof['advisory_id']) + r'\.json', source['url']):
+        raise ValueError('prova CNA sem origem primária/ID correspondente')
+    record = coverage_json(source['body'])
+    advisory_id = proof['advisory_id']
+    if (record.get('dataType') != 'CVE_RECORD' or record.get('dataVersion') not in ('5.0', '5.1')
+            or record.get('cveMetadata', {}).get('state') != 'PUBLISHED'
+            or record.get('cveMetadata', {}).get('cveId') != advisory_id):
+        raise ValueError('fonte primária não contém o advisory publicado esperado')
+    def version(text):
+        if not isinstance(text, str) or not re.fullmatch(r'(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})', text):
+            raise ValueError('gramática de versão não suportada pela prova')
+        return tuple(int(x) for x in text.split('.'))
+    observed = version(component['version'])
+    aliases = {'ares': 'c-ares', 'uv': 'libuv', 'sqlite': 'SQLite', 'openssl': 'OpenSSL'}
+    identities = {component['name'], aliases.get(component['name'], component['name'])}
+    entries = record.get('containers', {}).get('cna', {}).get('affected')
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 256:
+        raise ValueError('advisory sem faixas CNA')
+    states = []
+    for entry in entries:
+        if not identities & {entry.get('product'), entry.get('packageName')}:
+            continue
+        if entry.keys() - {'vendor', 'product', 'packageName', 'collectionURL', 'defaultStatus', 'versions'}:
+            return 'INCONCLUSIVE', None  # Unassessed platform/feature/routine conditions.
+        rules = entry.get('versions')
+        if not isinstance(rules, list) or not 1 <= len(rules) <= 256:
+            return 'INCONCLUSIVE', None
+        matched = []
+        for rule in rules:
+            closed(rule, {'version', 'status', 'versionType'}, {'lessThan', 'lessThanOrEqual'})
+            if rule['versionType'] != 'semver' or rule['status'] not in ('affected', 'unaffected', 'unknown'):
+                return 'INCONCLUSIVE', None
+            start = version(rule['version'])
+            if 'lessThan' in rule and 'lessThanOrEqual' in rule:
+                return 'INCONCLUSIVE', None
+            end = version(rule.get('lessThan', rule.get('lessThanOrEqual', rule['version'])))
+            if end < start or ('lessThan' in rule and end == start):
+                raise ValueError('faixa de versão invertida na fonte')
+            applies = (start <= observed < end if 'lessThan' in rule else
+                       start <= observed <= end if 'lessThanOrEqual' in rule else observed == start)
+            if applies:
+                matched.append(rule['status'])
+        states.extend(matched or [entry.get('defaultStatus', 'unknown')])
+    if not states or 'unknown' in states or len(set(states)) != 1:
+        return 'INCONCLUSIVE', None
+    if states[0] == 'unaffected':
+        return 'NOT_AFFECTED_IN_SOURCE_RANGE', None
+    if states[0] != 'affected':
+        raise ValueError('estado CNA inválido')
+    return 'AFFECTED', {'id': advisory_id, 'component': component['name'],
+                        'version': component['version'], 'scope': 'authenticated CNA version range',
+                        'severity': 'UNKNOWN', 'source_ids': [proof['source_id']]}
+
+
+def coverage_subject(context, binary, arch, inventory, binding):
+    subject = context['subjects'][arch]
+    if sha(binary) != subject['node_sha256'] or inventory != subject['inventory']:
+        raise ValueError('sujeito/hash/inventário de cobertura diverge do executável medido')
+    if binding.get('platform') != 'linux/' + arch or any(
+            not re.fullmatch('sha256:[0-9a-f]{64}', binding.get(k, ''))
+            for k in ('index_digest', 'manifest_digest', 'config_digest')):
+        raise ValueError('cobertura sem vínculo OCI completo/arquitetura real')
+    functions = elf_functions(binary, ELF_MACHINES[arch], set(ZLIB_UNCORRECTED[arch]))
+    sources = context['sources']
+    results, findings = [], []
+    def evaluate(proof, component):
+        if not isinstance(proof, dict) or not isinstance(proof.get('kind'), str):
+            raise ValueError('prova de cobertura malformada')
+        kind = proof['kind']
+        if kind == 'unresolved_v1':
+            closed(proof, {'kind', 'reason', 'source_ids'})
+            if not isinstance(proof['reason'], str) or not proof['reason'] or any(s not in sources for s in proof['source_ids']):
+                raise ValueError('lacuna sem motivo/fonte válida')
+            return 'INCONCLUSIVE', None
+        if kind == 'primary_json_version_ranges_v1':
+            if component['name'] == 'zlib':
+                return 'INCONCLUSIVE', None  # One version label cannot cover the separate V8 copy.
+            return primary_version_proof(proof, component, sources)
+        if kind != 'zlib_negative_length_signed_shift_v1':
+            return 'INCONCLUSIVE', None
+        closed(proof, {'kind', 'source_ids', 'functions'})
+        if component['name'] != 'zlib' or len(proof['source_ids']) != 3:
+            raise ValueError('prova zlib sem as duas fontes e a correção upstream')
+        known_sources = {
+            '95d5b6dcb855ef71d84688c16c3238ae7d2a37f01c1c5a842907d707da9a846f',
+            '962c691f905bda5cf91a2d04e400fa211dac6835fdd169d190f01a987efd6cd3',
+            'c22779085fe88efe499c67a95bd6d5e752ffb62149b4d24e715178285a9247ab',
+        }
+        selected = [sources.get(s) for s in proof['source_ids']]
+        if any(not s or not s['authenticated'] for s in selected) or {s['sha256'] for s in selected} != known_sources:
+            raise ValueError('fontes materiais zlib não autenticadas/divergentes')
+        if len(proof['functions']) != 4 or {f['symbol'] for f in proof['functions']} != set(ZLIB_UNCORRECTED[arch]):
+            raise ValueError('prova não cobre as quatro funções das duas cópias zlib')
+        for fact in proof['functions']:
+            closed(fact, {'symbol', 'size', 'body_sha256', 'body_b64', 'loop_spans'})
+            actual = functions.get(fact['symbol'])
+            body = base64.b64decode(fact['body_b64'], validate=True)
+            if (not actual or actual['body'] != body or actual['size'] != fact['size']
+                    or actual['sha256'] != fact['body_sha256']
+                    or actual['sha256'] != ZLIB_UNCORRECTED[arch][fact['symbol']]):
+                return 'INCONCLUSIVE', None
+            for loop in fact['loop_spans']:
+                closed(loop, {'offset', 'bytes_b64'})
+                expected = base64.b64decode(loop['bytes_b64'], validate=True)
+                at = loop['offset']
+                if type(at) is not int or at < 0 or not expected or body[at:at + len(expected)] != expected:
+                    raise ValueError('span de fluxo zlib não corresponde aos bytes da função')
+        return 'AFFECTED_COMPONENT', {
+            'id': 'CVE-2026-27171', 'component': 'zlib', 'version': component['version'],
+            'scope': 'both embedded copies, native len2<0 operation', 'severity': 'LOW',
+            'node_api_exposure': 'NOT_DEMONSTRATED', 'fixed_component_version': '1.3.2',
+            'fixed_node_release': None, 'source_ids': proof['source_ids'],
+        }
+    for component in subject['components']:
+        state, finding = evaluate(component['proof'], component)
+        states = [state]
+        if finding:
+            findings.append(finding)
+        for advisory in component['advisories']:
+            state, finding = evaluate(advisory['proof'], component)
+            states.append(state)
+            if finding:
+                if finding['id'] != advisory['id']:
+                    raise ValueError('ID manual diverge da prova/fonte')
+                findings.append(finding)
+        if component['unresolved_source_ids']:
+            states.append('INCONCLUSIVE')
+        results.append({'component': component['name'], 'version': component['version'],
+                        'states': states, 'unresolved_source_ids': component['unresolved_source_ids']})
+    # A changed JSON cannot erase the mechanically recognized uncorrected functions.
+    if 'zlib' in inventory and functions and all(
+            functions.get(name, {}).get('sha256') == h for name, h in ZLIB_UNCORRECTED[arch].items()):
+        if not any(f['id'] == 'CVE-2026-27171' for f in findings):
+            raise ValueError('assessment omitiu a operação zlib afetada reconhecida no executável')
+    findings = list({(f['id'], f['component']): f for f in findings}.values())
+    incomplete = any('INCONCLUSIVE' in r['states'] for r in results)
+    return {'result': 'INCONCLUSIVE' if incomplete else 'COMPLETE', 'components': results,
+            'manual_findings': findings,
+            'policy': {'rule': 'NODE_BUILD_ANY_VULNERABILITY',
+                       'result': 'REJECT' if findings else 'INDETERMINATE' if incomplete else 'PASS'},
+            'binding': {k: binding[k] for k in ('index_digest', 'manifest_digest', 'config_digest', 'platform')},
+            'architecture': arch, 'node_sha256': sha(binary), 'assessment_sha256': context['sha256']}
+
+
+def coverage_decision(images):
+    rows = [row for group in images.values() for row in group]
+    evaluations = [row.get('coverage', {}) for row in rows]
+    complete = bool(rows) and all(c.get('result') == 'COMPLETE' for c in evaluations)
+    permitted = bool(rows) and all(c.get('policy', {}).get('result') == 'PASS' for c in evaluations)
+    rejected = any(c.get('policy', {}).get('result') == 'REJECT' for c in evaluations)
+    return {'result': 'COMPLETE' if complete else 'INCONCLUSIVE',
+            'policy': {'rule': 'NODE_BUILD_ANY_VULNERABILITY',
+                       'result': 'REJECT' if rejected else 'PASS' if complete and permitted else 'INDETERMINATE'},
+            'subjects': evaluations}
+
+
+def module(name):
+    spec = importlib.util.spec_from_file_location(name, HERE / (name + '.py'))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
+
+
+def run(args, out, name, env=None, timeout=600):
+    """Preserva stdout, stderr e exit, inclusive erros de execução."""
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        p = subprocess.run([str(x) for x in args], capture_output=True, timeout=timeout, env=env)
+        code, stdout, stderr = p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        code, stdout, stderr = 125, b'', str(exc).encode()
+    (out / (name + '.stdout')).write_bytes(stdout)
+    (out / (name + '.stderr')).write_bytes(stderr)
+    write(out / (name + '.command.json'), {'argv': [str(x) for x in args], 'exit': code})
+    if code:
+        raise ValueError(f'{name}: exit {code}; veja stdout/stderr')
+    return stdout
+
+
+def pins(root):
+    rows = [line.split() for line in (root / 'PINS').read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith('#')]
+    versions = [r[1] for r in rows if len(r) == 2 and r[0] == 'version']
+    if len(versions) != 1 or not re.fullmatch(r'22\.\d+\.\d+', versions[0]):
+        raise ValueError('versão Node22 pinada ausente/duplicada/inválida')
+    binaries = [r for r in rows if r[0] == 'binary']
+    if (len(binaries) != 2 or {r[1] for r in binaries} != set(ARCHES.values())
+            or any(len(r) != 3 or not re.fullmatch('[0-9a-f]{64}', r[2]) for r in binaries)):
+        raise ValueError('pins de executável ausentes/duplicados/inválidos')
+    return versions[0], {r[1]: r[2] for r in binaries}
+
+
+def origin(root, out):
+    run(['bash', RELEASE / 'verify-release.sh', root, RELEASE / 'keys'], out, 'upstream-origin')
+
+
+def root_files(layout, manifest, config, oci):
+    """Lê sem extrair no host. Layouts apko; overlays ambíguos falham fechados."""
+    root = {}
+    layers = manifest['layers']
+    if len(layers) != len(config['rootfs']['diff_ids']):
+        raise ValueError('camadas/config inconsistentes')
+    for idx, layer in enumerate(layers):
+        path = oci.blob(layout, layer)
+        with gzip.open(path, 'rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if config['rootfs']['diff_ids'][idx] != 'sha256:' + digest:
+            raise ValueError('diff_id da camada difere do config')
+        with tarfile.open(path, 'r:gz') as archive:
+            for entry in archive:
+                name = entry.name.removeprefix('./').rstrip('/')
+                if not name or name == '.':
+                    continue
+                pathparts = PurePosixPath(name).parts
+                if name.startswith('/') or '..' in pathparts or any(p.startswith('.wh.') for p in pathparts):
+                    raise ValueError('caminho OCI inseguro ou whiteout: identidade inconclusiva')
+                for parent in PurePosixPath(name).parents:
+                    if str(parent) in root and root[str(parent)]['kind'] != 'dir':
+                        raise ValueError('entrada sob link/arquivo: identidade inconclusiva')
+                if name in root:
+                    previous = root[name]
+                    if name.rsplit('/', 1)[-1] in ('node', 'nodejs') and not (entry.isdir() and previous['kind'] == 'dir'):
+                        raise ValueError('executável Node sobrescrito: identidade inconclusiva')
+                    # apko atualiza a base APK por camada. Último arquivo regular vence;
+                    # mudanças de tipo/links continuam inconclusivas, sem extrair no host.
+                    if not ((entry.isdir() and previous['kind'] == 'dir') or
+                            (entry.isfile() and previous['kind'] == 'file') or
+                            (entry.issym() and previous['kind'] == 'link' and previous['target'] == entry.linkname)):
+                        raise ValueError('tipo/link OCI sobrescrito: identidade inconclusiva: ' + name)
+                data = archive.extractfile(entry).read() if entry.isfile() else None
+                root[name] = {'kind': 'file' if entry.isfile() else 'dir' if entry.isdir() else 'link',
+                              'data': data, 'mode': entry.mode, 'target': entry.linkname, 'hardlink': entry.islnk()}
+    return root
+
+
+def identity(root, version, expected, member):
+    # Não aceitar aliases explícitos do executável, mesmo com outro basename.
+    for name, row in root.items():
+        if row['kind'] != 'link':
+            continue
+        current, visited = name, set()
+        for _ in range(64):
+            if current == 'usr/bin/node':
+                raise ValueError('outro caminho aponta ao executável Node')
+            if current in visited:
+                raise ValueError('ciclo de links OCI: identidade inconclusiva')
+            visited.add(current)
+            parts = current.split('/')
+            prefix = next(('/'.join(parts[:n]) for n in range(1, len(parts) + 1)
+                           if root.get('/'.join(parts[:n]), {}).get('kind') == 'link'), None)
+            if prefix is None:
+                break
+            link = root[prefix]
+            target = link['target']
+            base = '' if target.startswith('/') or link.get('hardlink') else posixpath.dirname(prefix)
+            current = posixpath.normpath(posixpath.join(base, target.lstrip('/'),
+                                                       current[len(prefix):].lstrip('/'))).lstrip('/')
+        else:
+            raise ValueError('cadeia de links OCI excessiva')
+    nodes = [p for p, row in root.items() if p.rsplit('/', 1)[-1] in ('node', 'nodejs') and row['kind'] != 'dir']
+    if nodes != ['usr/bin/node'] or root[nodes[0]]['kind'] != 'file':
+        raise ValueError('a imagem não contém exatamente um Node regular em /usr/bin/node')
+    binary = root['usr/bin/node']['data']
+    if sha(binary) != expected:
+        raise ValueError('hash Node difere do pin upstream')
+    db = root.get('usr/lib/apk/db/installed', root.get('lib/apk/db/installed', {})).get('data')
+    if not db:
+        raise ValueError('APK database ausente')
+    packages, owners = [], []
+    for record in db.decode().split('\n\n'):
+        fields, folder, owned = {}, '', []
+        for line in record.splitlines():
+            if len(line) < 2 or line[1] != ':':
+                continue
+            key, val = line[0], line[2:]
+            fields[key] = val
+            if key == 'F':
+                folder = val
+            if key == 'R':
+                owned.append(folder + '/' + val)
+        if not fields:
+            continue
+        packages.append(fields)
+        if 'usr/bin/node' in owned:
+            owners.append(fields)
+    if (len(owners) != 1 or owners[0].get('P') != 'image-base-nodejs-22'
+            or owners[0].get('V') != version + '-r0' or owners[0].get('o') != 'image-base-nodejs-22'):
+        raise ValueError('origem/versão/ownership APK do Node diverge')
+    if any(p.get('P') != 'image-base-nodejs-22' and
+           (p.get('P', '').startswith('nodejs') or 'nodejs=' in p.get('p', '')) for p in packages):
+        raise ValueError('outro pacote Node/provider instalado')
+    if any(p.startswith('usr/include/node/') for p in root):
+        raise ValueError('headers Node presentes')
+    if member == 'nodejs22':
+        forbidden = {'bin/sh', 'usr/bin/sh', 'bin/busybox', 'usr/bin/busybox', 'usr/bin/npm',
+                     'usr/bin/npx', 'usr/bin/corepack', 'sbin/apk', 'usr/sbin/apk', 'usr/bin/apk'}
+        if forbidden & set(root):
+            raise ValueError('tooling presente no runtime')
+    elif 'usr/bin/npm' not in root:
+        raise ValueError('npm ausente no dev')
+    return binary
+
+
+def analysis(syft, grype, expected, version, now=None):
+    artifacts = syft.get('artifacts')
+    if not isinstance(artifacts, list):
+        raise ValueError('SBOM Syft inválido')
+    nodes = [a for a in artifacts if a.get('name') == 'node' and a.get('type') == 'binary']
+    if len(nodes) != 1 or nodes[0].get('version') != version:
+        raise ValueError('Syft não identificou univocamente o Node esperado')
+    if not any(f.get('location', {}).get('path') == '/usr/bin/node'
+               and any(d.get('algorithm') == 'sha256' and d.get('value') == expected for d in f.get('digests', []))
+               for f in syft.get('files', [])):
+        raise ValueError('hash no SBOM difere do executável')
+    if (syft.get('source', {}).get('type') != 'directory'
+            or grype.get('source', {}).get('type') != 'directory'
+            or not syft.get('source', {}).get('metadata', {}).get('path')
+            or grype['source'].get('target') != syft['source']['metadata']['path']):
+        raise ValueError('origem Grype diverge do SBOM isolado')
+    descriptor = grype.get('descriptor', {})
+    status = descriptor.get('db', {}).get('status', {})
+    if status.get('valid') is not True or not status.get('built') or not status.get('from', '').startswith('https://'):
+        raise ValueError('banco Grype sem origem/validade/data')
+    built = datetime.fromisoformat(status['built'].replace('Z', '+00:00'))
+    age = ((now or datetime.now(timezone.utc)) - built).total_seconds()
+    if not 0 <= age <= 72 * 3600:
+        raise ValueError('banco Grype fora da janela de 72h')
+    if syft.get('descriptor', {}).get('version') != '1.57.2' or descriptor.get('version') != '0.122.0':
+        raise ValueError('versão scanner diverge do pin')
+    if grype.get('ignoredMatches'):
+        raise ValueError('Grype omitiu achados: resultado inconclusivo')
+    matches = grype.get('matches')
+    if not isinstance(matches, list):
+        raise ValueError('resultado Grype incompleto')
+    # Toda CVE encontrada bloqueia, sem ignore/allowlist e sem apagar severidades baixas.
+    return {'database': descriptor['db'], 'cves': [m['vulnerability'] for m in matches],
+            'result': 'REJECT' if matches else 'NO_MATCHES',
+            'note': 'NO_MATCHES não prova ausência de vulnerabilidades; atualidade e cobertura são obrigatórias'}
+
+
+def catalog_node_identity(root, dest, expected_version):
+    """Classifica bytes ELF sob nome node, vinculando aliases aos caminhos originais.
+
+    O catalogador do Syft usa basename como pré-filtro. A cópia recebe esse nome
+    só para identificação; bytes e resultados brutos não mudam, e o mapa por hash
+    conserva todos os caminhos originais, inclusive cópias idênticas renomeadas.
+    """
+    folder, mapping = dest / 'identity-elf', {}
+    for name, row in root.items():
+        if row['kind'] == 'file' and row['data'].startswith(b'\x7fELF'):
+            digest = sha(row['data'])
+            mapping.setdefault(digest, []).append(name)
+            file = folder / digest / 'node'
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(row['data'])
+    write(dest / 'identity-paths.json', mapping)
+    run(['docker', 'run', '--rm', '--network', 'none', '-e', 'SYFT_CHECK_FOR_APP_UPDATE=false',
+         '-v', str(dest.resolve()) + ':' + str(dest.resolve()), SYFT, 'scan', 'dir:' + str(folder.resolve()),
+         '-o', 'syft-json=' + str((dest / 'identity-syft.json').resolve())], dest, 'identity-syft')
+    document = json.loads((dest / 'identity-syft.json').read_bytes())
+    nodes = [a for a in document['artifacts'] if a.get('name') == 'node' and a.get('type') == 'binary']
+    paths = []
+    for node in nodes:
+        if node.get('version') != expected_version:
+            raise ValueError('outro Node ELF presente na imagem')
+        for loc in node.get('locations', []):
+            match = re.fullmatch(r'/([0-9a-f]{64})/node', loc.get('path', ''))
+            if not match or match[1] not in mapping:
+                raise ValueError('localização Syft sem vínculo ao ELF original')
+            paths.extend(mapping[match[1]])
+    if paths != ['usr/bin/node']:
+        raise ValueError('inventário ELF não demonstra exatamente um Node, inclusive arquivos renomeados')
+    shutil.rmtree(folder)
+
+
+def load_process(layout, entry, manifest, config, out, arch):
+    """Importa o manifest verificado; executa digest imutável retornado pelo Docker (sem tag)."""
+    oci = module('oci_artifact')
+    view = out / 'load'
+    view.mkdir()
+    write(view / 'index.json', {'schemaVersion': 2, 'mediaType': oci.INDEX, 'manifests': [entry]})
+    write(view / 'oci-layout', {'imageLayoutVersion': '1.0.0'})
+    descriptors = [entry, manifest['config'], *manifest['layers']]
+    archive_path = out / 'image.tar'
+    with tarfile.open(archive_path, 'w') as archive:
+        archive.add(view / 'index.json', arcname='index.json')
+        archive.add(view / 'oci-layout', arcname='oci-layout')
+        for desc in descriptors:
+            archive.add(oci.blob(layout, desc), arcname='blobs/sha256/' + desc['digest'][7:])
+    loaded = run(['docker', 'load', '--input', archive_path], out, 'docker-load').decode()
+    image_ids = re.findall(r'^Loaded image ID: (sha256:[0-9a-f]{64})$', loaded, re.MULTILINE)
+    if len(image_ids) != 1 or image_ids[0] not in (entry['digest'], manifest['config']['digest']):
+        raise ValueError('Docker load não retornou o digest imutável esperado')
+    image_id = image_ids[0]
+    archive_path.unlink()  # Os layouts OCI são preservados pelo artifact existente.
+    inspected = json.loads(run(['docker', 'image', 'inspect', image_id], out, 'docker-inspect'))[0]
+    if (inspected['Id'] != image_id or inspected['RootFS']['Layers'] != config['rootfs']['diff_ids']
+            or inspected['Architecture'] != arch or inspected['Os'] != 'linux'
+            or any(inspected['Config'].get(k) != v for k, v in config['config'].items()
+                   if k in ('Env', 'User', 'WorkingDir', 'Entrypoint', 'Cmd'))
+            or (inspected.get('Descriptor') and inspected['Descriptor']['digest'] != entry['digest'])):
+        raise ValueError('imagem importada diverge do config/camadas verificados')
+    probe = "const f=require('fs'),c=require('crypto'); console.log(JSON.stringify({version:process.versions.node,arch:process.arch,path:process.execPath,sha256:c.createHash('sha256').update(f.readFileSync('/proc/self/exe')).digest('hex'),versions:process.versions}))"
+    return json.loads(run(['docker', 'run', '--rm', '--pull=never', '--platform', 'linux/' + arch,
+                          '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt',
+                          'no-new-privileges', '--entrypoint', '/usr/bin/node', image_id, '-e', probe], out, 'process'))
+
+
+def scan_image(layout, member, release_root, out, database=None, require_ca=True, coverage=None):
+    oci = module('oci_artifact')
+    version, hashes = pins(release_root)
+    binding = oci.verify(layout)
+    _, index = oci.load_index(layout)
+    results = []
+    for entry in index['manifests']:
+        arch = entry['platform']['architecture']
+        dest = out / arch
+        dest.mkdir(parents=True)
+        row = {'index_digest': binding['digest'], 'manifest_digest': entry['digest'], 'platform': 'linux/' + arch}
+        try:
+            manifest = json.loads(oci.blob(layout, entry).read_bytes())
+            config = json.loads(oci.blob(layout, manifest['config']).read_bytes())
+            if require_ca and 'NODE_OPTIONS=--use-openssl-ca' not in config['config'].get('Env', []):
+                raise ValueError('NODE_OPTIONS não prepara o store OpenSSL')
+            root = root_files(layout, manifest, config, oci)
+            binary = identity(root, version, hashes[ARCHES[arch]], member)
+            catalog_node_identity(root, dest, version)
+            isolated = dest / 'binary/usr/bin/node'
+            isolated.parent.mkdir(parents=True)
+            isolated.write_bytes(binary)
+            row.update({'sha256': sha(binary), 'version': version, 'config_digest': manifest['config']['digest']})
+            process = load_process(layout, entry, manifest, config, dest, arch)
+            row['process'] = process
+            expected_process = {'version': version, 'arch': {'amd64': 'x64', 'arm64': 'arm64'}[arch],
+                                'path': '/usr/bin/node', 'sha256': sha(binary)}
+            if (set(process) - set(expected_process) - {'versions'}
+                    or any(process.get(k) != v for k, v in expected_process.items())):
+                raise ValueError('processo diverge do arquivo OCI/pin')
+            if coverage is not None:
+                measured = process.get('versions')
+                if (not isinstance(measured, dict) or measured.get('node') != version
+                        or any(not isinstance(k, str) or not isinstance(v, str) or not v for k, v in measured.items())):
+                    raise ValueError('inventário do processo vinculado ausente/inválido')
+                inventory = {k: v for k, v in measured.items() if k not in INVENTORY_METADATA}
+                row['inventory'] = inventory
+                row['coverage'] = coverage_subject(coverage, binary, arch, inventory, row)
+            mount = ['-v', str(out.resolve()) + ':' + str(out.resolve())]
+            run(['docker', 'run', '--rm', '--network', 'none', '-e', 'SYFT_CHECK_FOR_APP_UPDATE=false',
+                 *mount, SYFT, 'scan', 'dir:' + str((dest / 'binary').resolve()),
+                 '-o', 'syft-json=' + str((dest / 'syft.json').resolve())], dest, 'syft')
+            db = (database or out / 'database').resolve()
+            db.mkdir(parents=True, exist_ok=True)
+            grype_env = ['-e', 'GRYPE_DB_CACHE_DIR=' + str(db), '-e', 'GRYPE_CHECK_FOR_APP_UPDATE=false']
+            if database is None:
+                run(['docker', 'run', '--rm', '-v', str(db) + ':' + str(db), *grype_env, GRYPE,
+                     'db', 'update'], out, 'grype-db-update-' + arch)
+            run(['docker', 'run', '--rm', '--network', 'none', *mount, '-v', str(db) + ':' + str(db),
+                 *grype_env, '-e', 'GRYPE_DB_AUTO_UPDATE=false', GRYPE, 'sbom:' + str((dest / 'syft.json').resolve()),
+                 '-o', 'json', '--file', str((dest / 'grype.json').resolve())], dest, 'grype')
+            db_records = []
+            for db_file in sorted(db.rglob('*')):
+                if db_file.is_file() and db_file.suffix in ('.db', '.json'):
+                    with db_file.open('rb') as stream:
+                        db_records.append({'file': str(db_file.relative_to(db)), 'bytes': db_file.stat().st_size,
+                                           'sha256': hashlib.file_digest(stream, 'sha256').hexdigest()})
+            if not any(r['file'].endswith('vulnerability.db') for r in db_records):
+                raise ValueError('banco Grype não preservado')
+            write(dest / 'database-files.json', db_records)
+            row['database_files'] = db_records
+            row['analysis'] = analysis(json.loads((dest / 'syft.json').read_bytes()),
+                                       json.loads((dest / 'grype.json').read_bytes()), sha(binary), version)
+            row['result'] = 'REJECT' if row['analysis']['cves'] else 'PASS_ANALYSIS'
+            isolated.unlink()  # A identidade e o hash permanecem no SBOM e no OCI original.
+        except Exception as exc:
+            row.update(result='INDETERMINATE', reason=str(exc))
+        write(dest / 'identity-analysis.json', row)
+        results.append(row)
+    return results
+
+
+def verdict(images, freshness, coverage=None):
+    """Uma decisão única, inclusive para controles; nenhuma versão recebe exceção."""
+    rows = [row for group in images.values() for row in group]
+    if not rows or freshness.get('result') != 'CURRENT' or any(row.get('result') != 'PASS_ANALYSIS' for row in rows):
+        return 'REJECT'
+    if coverage and coverage.get('policy', {}).get('result') == 'REJECT':
+        return 'REJECT'
+    if not coverage or coverage.get('result') != 'COMPLETE' or coverage.get('policy', {}).get('result') != 'PASS':
+        return 'INDETERMINATE'
+    return 'PASS'
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('operation', choices=['build', 'scan'])
+    p.add_argument('--members', type=Path, required=True)
+    p.add_argument('--reports', type=Path, required=True)
+    p.add_argument('--coverage-assessment', type=Path, default=RELEASE / 'coverage/assessment.json')
+    p.add_argument('--source-revision')
+    args = p.parse_args()
+    members = args.members.read_text().splitlines()
+    if not {'nodejs22', 'nodejs22-dev'} & set(members):
+        return 0
+    out = args.reports.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    decision = {'result': 'INDETERMINATE', 'hardening': 'non-PIE; no fortify; corporate approval absent; R107 active'}
+    try:
+        selected = RELEASE / 'v22.23.5'
+        origin(selected, out)
+        if args.operation == 'build':
+            recipe = HERE.parent / 'melange/image-base-nodejs-22.yaml'
+            run(['bash', RELEASE / 'check-recipe-pins.sh', recipe, selected], out, 'recipe-pins')
+            for arch in ARCHES.values():
+                run(['docker', 'run', '--privileged', '--rm', '-v', str(recipe.parent) + ':/work', '-w', '/work',
+                     os.environ['MELANGE_IMAGE'], 'build', recipe.name, '--arch', arch, '--signing-key', 'melange.rsa'],
+                    out, 'melange-' + arch, timeout=900)
+            decision['result'] = 'PASS_BUILD'
+        else:
+            if args.source_revision is None:
+                raise ValueError('scan Node exige a revisão autorizada do assessment')
+            coverage = load_coverage(args.coverage_assessment, args.source_revision)
+            (out / 'coverage-assessment.json').write_bytes(coverage['raw'])
+            decision['coverage_input'] = {
+                'sha256': coverage['sha256'], 'source_revision': coverage['source_revision'],
+                'sources': [{'id': s['id'], 'url': s['url'], 'sha256': s['sha256'],
+                             'authenticated': s['authenticated']} for s in coverage['sources'].values()],
+            }
+            freshness = module('node_freshness')
+            capture = freshness.capture(out / 'upstream', RELEASE)
+            results = {}
+            # Um único snapshot de banco para os dois membros e arquiteturas.
+            database = Path(tempfile.mkdtemp(prefix='factory-node-grype-'))
+            run(['docker', 'run', '--rm', '-v', str(database) + ':' + str(database),
+                 '-e', 'GRYPE_DB_CACHE_DIR=' + str(database), '-e', 'GRYPE_CHECK_FOR_APP_UPDATE=false',
+                 GRYPE, 'db', 'update'], out, 'grype-db-update')
+            for member in members:
+                if member in {'nodejs22', 'nodejs22-dev'}:
+                    rows = scan_image(HERE.parent / (member + '.oci'), member, selected, out / member,
+                                      database, coverage=coverage)
+                    results[member] = rows
+            version, _ = pins(selected)
+            current = freshness.evaluate_capture(capture, version)
+            assessed = coverage_decision(results)
+            decision.update(images=results, freshness=current, coverage=assessed)
+            decision['result'] = verdict(results, current, assessed)
+        write(out / 'decision.json', decision)
+    except Exception as exc:
+        decision['reason'] = str(exc)
+        write(out / 'decision.json', decision)
+    print(json.dumps(decision))
+    return 0 if decision['result'] in ('PASS_BUILD', 'PASS') else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

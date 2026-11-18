@@ -247,6 +247,14 @@ jobs:
               build image-base-ca-certificates.yaml --arch "$arch" --signing-key melange.rsa
           done
 
+      - name: Build the upstream runtime package when selected
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/node_gate.py" build \
+            --members "$RUNNER_TEMP/factory-v2/unit/members" \
+            --reports "$GITHUB_WORKSPACE/pipeline/reports/node-source"
+
       - name: Install the pinned apko
         timeout-minutes: 5
         run: |
@@ -413,6 +421,15 @@ jobs:
           [ "$summary" = 0 ] || fail "the batch summary ended with exit ${summary}: the scan evidence is not complete"
           [ "$table" = 0 ] || fail "the table of the job summary could not be written"
           echo "batch ${release}: the scan evidence of ${#members[@]} members is complete; findings, if any, are evidence"
+
+      - name: Check the upstream runtime identity and vulnerabilities
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/node_gate.py" scan \
+            --members "$RUNNER_TEMP/factory-v2/unit/members" \
+            --reports "$GITHUB_WORKSPACE/pipeline/reports/node-complement" \
+            --source-revision "$DISPATCH_SHA"
 
       - name: Record each index digest
         id: digests

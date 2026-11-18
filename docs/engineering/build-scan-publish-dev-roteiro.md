@@ -244,3 +244,28 @@ promoção parcial no atestado (Q-3 (b1)) é da emenda do §10.6 da CL-09.
    - O resultado da promoção parcial.
    - HOM.
    - A demonstração do R2: a janela é autorizada à parte, pelo Owner.
+
+
+## Candidato Node22 rota A (#124; R107 preservada)
+
+No mesmo workflow, dois passos invocam `node_gate.py` sobre os membros resolvidos pelo
+catálogo; ambos encerram sem rede, ferramenta ou artefato adicional quando Node22 não
+está selecionado. O primeiro verifica manifests upstream assinados, pins e receita, e
+constrói `image-base-nodejs-22` nas duas arquiteturas com a chave melange efêmera já usada
+para CA. O segundo, após Trivy e antes de registrar digests ou preparar publicação,
+verifica identidade OCI/processo, executável isolado Syft/Grype e atualidade upstream.
+A falha complementar bloqueia inclusive lotes; não herda a tolerância de achados Trivy
+do modo batch. Nenhum passo histórico de publicação foi alterado.
+
+A evidência fica em `pipeline/reports/node-source` e `pipeline/reports/node-complement`,
+no upload `scan-evidence` existente, inclusive quando o gate falha. `decision.json`,
+JSONs brutos, hashes de banco, manifests, fontes, versões, comandos e exits permitem
+revisão. Uma falha de coleta nunca vira resultado limpo. O limite global de 30 minutos
+do job permanece e precisa ser aferido em CI para o custo adicional.
+
+O candidato prepara `NODE_OPTIONS=--use-openssl-ca` em runtime/dev. O consumidor que
+sobrescrever a variável pode mudar esse comportamento. Hardening: binário oficial não
+PIE, sem fortificação; nenhuma exceção corporativa foi concedida. Se PIE for obrigatório
+sem exceção, bloquear rota A e avaliar rota B. A integração só pode ser publicada pelo
+Kiro designado após revisão independente e CI. R107 permanece; este código não autoriza
+AWS, dispatch, push, PR, merge, assinatura, registro ou promoção.
