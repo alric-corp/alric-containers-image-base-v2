@@ -1321,21 +1321,30 @@ class CommandLineTests(unittest.TestCase):
         real_dup, real_close, real_open = os.dup, os.close, builtins.open
         pins, state = [], {'dups': 0}
 
+        class TooManyFiles(OSError):                      # the report names the class, not the message
+            pass
+
+        class InputOutput(OSError):
+            pass
+
+        class NoSpace(OSError):
+            pass
+
         def dup(fd):
             state['dups'] += 1
             if fail_dup == state['dups']:
-                raise OSError(errno.EMFILE, 'too many open files')
+                raise TooManyFiles(errno.EMFILE, 'too many open files')
             pins.append(real_dup(fd))
             return pins[-1]
 
         def close(fd):
             real_close(fd)                                # the descriptor is gone, as in a real EIO on close
             if fail_close is not None and len(pins) >= fail_close and fd == pins[fail_close - 1]:
-                raise OSError(errno.EIO, 'input/output error')
+                raise InputOutput(errno.EIO, 'input/output error')
 
         def opening(path, mode='r', *more, **named):
             if fail_write and mode == 'xb' and str(path).endswith('/' + cf.OUTPUT[fail_write - 1]):
-                raise OSError(errno.ENOSPC, 'no space left on device')
+                raise NoSpace(errno.ENOSPC, 'no space left on device')
             return real_open(path, mode, *more, **named)
         before = len(os.listdir('/dev/fd'))
         with mock.patch('os.dup', dup), mock.patch('os.close', close), mock.patch('builtins.open', opening):
@@ -1348,7 +1357,7 @@ class CommandLineTests(unittest.TestCase):
             with self.subTest(position=position):
                 code, out, err, leaked = self._failing_cycle(fail_dup=position)
                 self.assertEqual((code, out, leaked), (1, '', 0))
-                self.assertIn('too many open files', err)
+                self.assertIn('TooManyFiles', err)
                 self.assertNotIn('was left in the folder', err)
                 self.assertEqual(self.folder(), {})
 
@@ -1358,15 +1367,15 @@ class CommandLineTests(unittest.TestCase):
             with self.subTest(position=position):
                 code, out, err, leaked = self._failing_cycle(fail_close=position)
                 self.assertEqual((code, out, leaked), (1, '', 0))
-                self.assertIn('input/output error', err)
+                self.assertIn('InputOutput', err)
                 self.assertEqual(self.folder(), {})
 
     def test_a_failure_on_the_last_file_keeps_its_cause_when_a_close_fails_too(self):
         self.checkout()
         code, out, err, leaked = self._failing_cycle(fail_close=1, fail_write=3)
         self.assertEqual((code, out, leaked), (1, '', 0))
-        self.assertIn('no space left on device', err)
-        self.assertNotIn('input/output error', err)
+        self.assertIn('NoSpace', err)
+        self.assertNotIn('InputOutput', err)
         self.assertEqual(self.folder(), {})
 
     def test_a_cli_that_cannot_be_started_is_a_refusal_on_record(self):
