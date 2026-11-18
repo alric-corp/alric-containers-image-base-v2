@@ -649,6 +649,7 @@ def _folder(directory):
 
 
 def _run_produce(args, ask, stdout, stderr):
+    import mmap
     import os
     declared_origin = {name: getattr(args, name) for name in ORIGIN_FIELDS}
     try:
@@ -669,22 +670,92 @@ def _run_produce(args, ask, stdout, stderr):
         validate(files)
     else:
         files, facts = produce(args.unit, declared_origin, catalog, _reader(args.root), _lister(args.root))
-    created = []
+    owned = []                         # (path, stat) backed by a live descriptor or mapping until rollback ends
+    descriptors = []
+    guards = []
+
+    def take_out(path, identity):
+        # The reference prevents inode reuse. lstat/unlink still has a namespace race, and a hard link
+        # to the original inode has the same identity.
+        try:
+            if os.path.samestat(os.lstat(path), identity):
+                os.unlink(path)
+        except OSError:
+            stderr.write(f'cycle_facts: {os.path.basename(path)} was left in the folder\n')
+
+    def rollback():
+        for path, identity in owned:
+            take_out(path, identity)
+
+    def release(resources, close):
+        first = None
+        for resource in resources:
+            try:
+                close(resource)
+            except (OSError, BufferError) as error:
+                if first is None:
+                    first = error
+        resources.clear()              # never retry a close: even EIO can follow release of the fd
+        return first
+
+    def write(stream, data):
+        fd = stream.fileno()
+        identity = None
+        try:
+            identity = os.fstat(fd)
+            descriptors.append(os.dup(fd))
+        except BaseException:
+            # The creator is still live. A failed first stat/dup has not enrolled this path in rollback.
+            try:
+                take_out(stream.name, identity if identity is not None else os.stat(fd))
+            except OSError:
+                stderr.write(f'cycle_facts: {os.path.basename(stream.name)} was left in the folder\n')
+            raise
+        owned.append((stream.name, identity))
+        stream.write(data)
+        stream.flush()
+
+        # 'xb' is write-only. Never follow a substitution or block on a replacement FIFO.
+        reader = os.open(stream.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        descriptors.append(reader)
+        readable = os.fstat(reader)
+        if not os.path.samestat(readable, identity) or not readable.st_size:
+            raise OSError('cannot map the nonempty output created by this call')
+        try:
+            guard = mmap.mmap(reader, 1, access=mmap.ACCESS_READ, trackfd=False)
+        except ValueError as error:    # the file can become empty between fstat and mmap
+            raise OSError('output cannot be mapped') from error
+        guards.append(guard)
+        os.close(descriptors.pop())     # from here the mapping survives every descriptor close
+
+    failure = None
     try:
         for name in OUTPUT:
             with open(os.path.join(args.out_dir, name), 'xb') as stream:
-                made = os.fstat(stream.fileno())
-                created.append((stream.name, made.st_dev, made.st_ino))
-                stream.write(files[name])
-    except BaseException:
-        for path, device, node in created:        # all three files or none: take out what this call created
-            try:
-                found = os.lstat(path)
-                if (found.st_dev, found.st_ino) == (device, node):
-                    os.unlink(path)
-            except OSError:
-                stderr.write(f'cycle_facts: {os.path.basename(path)} was left in the folder\n')
-        raise
+                try:
+                    write(stream, files[name])
+                except BaseException as error:
+                    failure = error    # keep the first cause even if the stream's close also raises
+                    raise
+    except BaseException as error:
+        if failure is None:
+            failure = error
+        rollback()                     # any file without a mapping still has its pin
+
+    close_error = release(descriptors, os.close)
+    if failure is None and close_error is not None:
+        failure = close_error
+        rollback()                     # every file has a mapping, including those whose pins closed
+
+    # All FD outcomes and rollback are settled. Private read-only maps export no buffers; CPython
+    # does not report munmap's return value. A final guard error cannot authorize another unlink.
+    guard_error = release(guards, lambda guard: guard.close())
+    if guard_error is not None:
+        stderr.write(f'cycle_facts: final mapping release: {type(guard_error).__name__}\n')
+    if failure is not None:
+        raise failure
+    if guard_error is not None:
+        raise guard_error
     gap = gap_of(facts)
     report = {'written': list(OUTPUT), 'complete': gap is None,
               'facts_sha256': hashlib.sha256(files[OUTPUT[0]]).hexdigest()}
