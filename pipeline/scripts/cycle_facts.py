@@ -669,34 +669,57 @@ def _run_produce(args, ask, stdout, stderr):
         validate(files)
     else:
         files, facts = produce(args.unit, declared_origin, catalog, _reader(args.root), _lister(args.root))
-    pins = {}
+    held = []                                     # [path, pin descriptor, (st_dev, st_ino) of this call's file or None]
+
+    def take_out(entry):
+        # While a descriptor is open on the inode its number stays taken, so an equal (st_dev, st_ino) on the
+        # path is this call's file, never another writer's file that was given a reused number.
+        # shortcut: the window between lstat and unlink stays, as does a path replaced by a hard link to the
+        # same inode; both need a directory fd with unlinkat, upgrade if that is wanted.
+        # shortcut: a pin whose own close failed no longer holds its inode; the files of such a call are
+        # compared by the identity read at creation, upgrade if a failing close of an unwritten dup matters.
+        try:
+            found = os.lstat(entry[0])
+            if (found.st_dev, found.st_ino) == entry[2]:
+                os.unlink(entry[0])
+        except OSError:
+            stderr.write(f'cycle_facts: {os.path.basename(entry[0])} was left in the folder\n')
+        entry[2] = False
+
+    def release():
+        # every pin is closed even if one close fails; the first failure is returned
+        first = None
+        for entry in held:
+            pin, entry[1] = entry[1], -1
+            if pin >= 0:
+                try:
+                    os.close(pin)
+                except OSError as error:
+                    first = first or error
+        return first
     try:
         for name in OUTPUT:
-            path = os.path.join(args.out_dir, name)
-            with open(path, 'xb') as stream:
-                pins[path] = -1
-                pins[path] = os.dup(stream.fileno())
+            with open(os.path.join(args.out_dir, name), 'xb') as stream:
+                entry = [stream.name, -1, None]
+                held.append(entry)
+                made = os.fstat(stream.fileno())
+                entry[2] = (made.st_dev, made.st_ino)
+                try:
+                    entry[1] = os.dup(stream.fileno())
+                except BaseException:             # no pin: the stream still holds the inode, so decide here
+                    take_out(entry)
+                    raise
                 stream.write(files[name])
                 stream.flush()                    # a late write error surfaces here, with the file still ours
+        error = release()
+        if error is not None:
+            raise error
     except BaseException:                         # all three files or none: take out what this call created
-        for path, pin in pins.items():
-            try:
-                # The duplicate descriptor keeps the inode allocated even after the stream is closed (or its
-                # close failed), so an equal (st_dev, st_ino) on the path is this call's file, never another
-                # writer's file that was given a freed, reused number. A pin of -1 (the dup failed) cannot
-                # prove it, so that file is reported and left.
-                # shortcut: the window between lstat and unlink stays, as does a path replaced by a hard
-                # link to the same inode; both need a directory fd with unlinkat, upgrade if that is wanted.
-                made, found = os.fstat(pin), os.lstat(path)
-                if (found.st_dev, found.st_ino) == (made.st_dev, made.st_ino):
-                    os.unlink(path)
-            except OSError:
-                stderr.write(f'cycle_facts: {os.path.basename(path)} was left in the folder\n')
+        for entry in held:
+            if entry[2] is not False:
+                take_out(entry)
+        release()                                 # the first error stays the one that is raised
         raise
-    finally:
-        for pin in pins.values():
-            if pin >= 0:
-                os.close(pin)
     gap = gap_of(facts)
     report = {'written': list(OUTPUT), 'complete': gap is None,
               'facts_sha256': hashlib.sha256(files[OUTPUT[0]]).hexdigest()}

@@ -1316,13 +1316,58 @@ class CommandLineTests(unittest.TestCase):
                     self.assertEqual(self.folder(), {})
                     self.assertEqual(len(descriptors()), before)          # no pinned descriptor outlives the call
 
-    def test_a_file_that_cannot_be_proven_to_be_this_calls_is_reported_and_left(self):
-        self.checkout()
-        with mock.patch('os.dup', side_effect=OSError(errno.EMFILE, 'too many open files')):
+    def _failing_cycle(self, fail_dup=None, fail_close=None, fail_write=None):
+        """One call with injected failures; returns (code, out, err, descriptors left open by the call)."""
+        real_dup, real_close, real_open = os.dup, os.close, builtins.open
+        pins, state = [], {'dups': 0}
+
+        def dup(fd):
+            state['dups'] += 1
+            if fail_dup == state['dups']:
+                raise OSError(errno.EMFILE, 'too many open files')
+            pins.append(real_dup(fd))
+            return pins[-1]
+
+        def close(fd):
+            real_close(fd)                                # the descriptor is gone, as in a real EIO on close
+            if fail_close is not None and len(pins) >= fail_close and fd == pins[fail_close - 1]:
+                raise OSError(errno.EIO, 'input/output error')
+
+        def opening(path, mode='r', *more, **named):
+            if fail_write and mode == 'xb' and str(path).endswith('/' + cf.OUTPUT[fail_write - 1]):
+                raise OSError(errno.ENOSPC, 'no space left on device')
+            return real_open(path, mode, *more, **named)
+        before = len(os.listdir('/dev/fd'))
+        with mock.patch('os.dup', dup), mock.patch('os.close', close), mock.patch('builtins.open', opening):
             code, out, err = run(self.argv(), self.ask)
-        self.assertEqual((code, out), (1, ''))
-        self.assertIn(f'cycle_facts: {cf.OUTPUT[0]} was left in the folder', err)
-        self.assertEqual(sorted(self.folder()), [cf.OUTPUT[0]])
+        return code, out, err, len(os.listdir('/dev/fd')) - before
+
+    def test_a_dup_that_fails_at_any_of_the_three_files_leaves_none_behind(self):
+        self.checkout()
+        for position in (1, 2, 3):
+            with self.subTest(position=position):
+                code, out, err, leaked = self._failing_cycle(fail_dup=position)
+                self.assertEqual((code, out, leaked), (1, '', 0))
+                self.assertIn('too many open files', err)
+                self.assertNotIn('was left in the folder', err)
+                self.assertEqual(self.folder(), {})
+
+    def test_a_close_that_fails_at_any_of_the_three_pins_leaves_none_behind_and_closes_the_rest(self):
+        self.checkout()
+        for position in (1, 2, 3):
+            with self.subTest(position=position):
+                code, out, err, leaked = self._failing_cycle(fail_close=position)
+                self.assertEqual((code, out, leaked), (1, '', 0))
+                self.assertIn('input/output error', err)
+                self.assertEqual(self.folder(), {})
+
+    def test_a_failure_on_the_last_file_keeps_its_cause_when_a_close_fails_too(self):
+        self.checkout()
+        code, out, err, leaked = self._failing_cycle(fail_close=1, fail_write=3)
+        self.assertEqual((code, out, leaked), (1, '', 0))
+        self.assertIn('no space left on device', err)
+        self.assertNotIn('input/output error', err)
+        self.assertEqual(self.folder(), {})
 
     def test_a_cli_that_cannot_be_started_is_a_refusal_on_record(self):
         self.checkout()
