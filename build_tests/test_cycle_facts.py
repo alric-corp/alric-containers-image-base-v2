@@ -22,6 +22,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import mmap
 import os
 from pathlib import Path
 import stat
@@ -1378,6 +1379,135 @@ class CommandLineTests(unittest.TestCase):
         self.assertNotIn('InputOutput', err)
         self.assertEqual(self.folder(), {})
 
+    def test_replacement_survives_a_later_pin_close_error(self):
+        self.checkout()
+        path = self.out / cf.OUTPUT[0]
+        foreign = b'FOREIGN: written by another writer, must survive'
+        pins, closed_pins, identities = [], [], []
+        real_dup, real_close = os.dup, os.close
+
+        def dup(fd):
+            pins.append(real_dup(fd))
+            return pins[-1]
+
+        def close(fd):
+            real_close(fd)
+            if fd not in pins:
+                return
+            closed_pins.append(fd)
+            if len(closed_pins) == 1:
+                identities.append(path.stat())
+                path.unlink()
+                path.write_bytes(foreign)
+                identities.append(path.stat())
+            elif len(closed_pins) == 2:
+                raise OSError(errno.EIO, 'pin already closed')
+
+        before = len(os.listdir('/dev/fd'))
+        with mock.patch('os.dup', dup), mock.patch('os.close', close):
+            code, out, err = run(self.argv(), self.ask)
+        self.assertEqual((code, out, err), (1, '', 'cycle_facts: OSError\n'))
+        self.assertEqual(self.folder(), {cf.OUTPUT[0]: foreign})
+        self.assertFalse(os.path.samestat(*identities))
+        self.assertEqual(closed_pins, pins)
+        self.assertEqual(len(pins), 3)
+        self.assertEqual(len(os.listdir('/dev/fd')), before)
+
+    def test_failure_to_acquire_or_close_a_guard_reader_rolls_back(self):
+        self.checkout()
+        real_open, real_map, real_close = os.open, mmap.mmap, os.close
+
+        class GuardFault(OSError):
+            pass
+
+        for name in cf.OUTPUT:
+            for fault in ('open', 'map', 'close', 'empty', 'truncated'):
+                with self.subTest(name=name, fault=fault):
+                    reader = None
+                    maps = []
+
+                    def opening(path, flags):
+                        nonlocal reader
+                        target = Path(path).name == name
+                        if target and fault == 'open':
+                            raise GuardFault(errno.EMFILE, 'guard reader')
+                        if target and fault == 'empty':
+                            Path(path).write_bytes(b'')       # empty output fixture, same inode
+                        fd = real_open(path, flags)
+                        if target:
+                            reader = fd
+                        return fd
+
+                    def mapping(fd, length, *, access, trackfd):
+                        self.assertEqual((length, access, trackfd), (1, mmap.ACCESS_READ, False))
+                        if fd == reader and fault == 'map':
+                            raise GuardFault(errno.ENOMEM, 'guard mapping')
+                        if fd == reader and fault == 'truncated':
+                            (self.out / name).write_bytes(b'')
+                        guard = real_map(fd, length, access=access, trackfd=trackfd)
+                        maps.append(guard)
+                        return guard
+
+                    def closing(fd):
+                        nonlocal reader
+                        real_close(fd)
+                        if fd == reader:
+                            reader = None
+                            if fault == 'close':
+                                raise GuardFault(errno.EIO, 'guard reader already closed')
+
+                    before = len(os.listdir('/dev/fd'))
+                    with mock.patch('os.open', opening), mock.patch('mmap.mmap', mapping), mock.patch('os.close', closing):
+                        code, out, err = run(self.argv(), self.ask)
+                    reason = 'OSError' if fault in ('empty', 'truncated') else 'GuardFault'
+                    self.assertEqual((code, out, err), (1, '', f'cycle_facts: {reason}\n'))
+                    self.assertEqual(self.folder(), {})
+                    self.assertTrue(all(guard.closed for guard in maps))
+                    self.assertEqual(len(os.listdir('/dev/fd')), before)
+
+    def test_guard_reader_of_another_object_is_refused(self):
+        self.checkout()
+        real_open = os.open
+        path = self.out / cf.OUTPUT[-1]
+        foreign = b'foreign guard-reader fixture'
+
+        def opening(name, flags):
+            if Path(name) == path:
+                path.unlink()
+                path.write_bytes(foreign)
+            return real_open(name, flags)
+
+        with mock.patch('os.open', opening):
+            code, out, err = run(self.argv(), self.ask)
+        self.assertEqual((code, out, err), (1, '', 'cycle_facts: OSError\n'))
+        self.assertEqual(self.folder(), {path.name: foreign})
+
+    def test_stream_close_keeps_the_earlier_write_failure(self):
+        self.checkout()
+        real_open = builtins.open
+
+        class NoSpace(OSError):
+            pass
+
+        class Raw(io.FileIO):
+            def write(self, data):
+                super().write(data[:10])
+                raise NoSpace(errno.ENOSPC, 'partial write')
+
+            def close(self):
+                super().close()
+                raise OSError(errno.EIO, 'stream already closed')
+
+        def opening(path, mode='r', *args, **kwargs):
+            if mode == 'xb' and Path(path).name == cf.OUTPUT[-1]:
+                return Raw(path, mode)
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch('builtins.open', opening):
+            code, out, err = run(self.argv(), self.ask)
+        self.assertEqual((code, out, err), (1, '', 'cycle_facts: NoSpace\n'))
+        self.assertEqual(self.folder(), {})
+
     def test_a_cli_that_cannot_be_started_is_a_refusal_on_record(self):
         self.checkout()
         code, out, _ = run(self.argv(cli=str(self.base / 'no-such-cli')))
@@ -1544,7 +1674,7 @@ class PurityTests(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom):
                     inner.setdefault(function.name, set()).add(node.module)
         self.assertEqual(inner, {'_sibling': {'importlib', 'os'}, '_lister': {'os'}, '_folder': {'os'},
-                                 '_run_produce': {'os'}})
+                                 '_run_produce': {'mmap', 'os'}})
 
     def test_files_are_opened_only_by_the_three_functions_of_the_command_line(self):
         opened = set()
