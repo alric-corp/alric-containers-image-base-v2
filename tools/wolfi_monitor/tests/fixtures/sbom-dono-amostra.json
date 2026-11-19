@@ -1,0 +1,358 @@
+{
+ "_procedencia": {
+  "nota": "Recorte de dados reais de 2026-11-19 (#215). Caminhos locais trocados pelo nome do arquivo. Procedência: SHA-256 de cada arquivo de origem.",
+  "origens": {
+   "sbom/dotnet10/sbom-x86_64.spdx.json": "0d6036fcca584b4075608de77e2a2cd0dc88c53cad445c3c9daa76b99030a0c3",
+   "sbom/go1-25-dev/sbom-x86_64.spdx.json": "c5ce87452305144d492c3a5e27aada4087116593bfe7bbff49bb2cfe36771e94"
+  }
+ },
+ "dotnet10-x86_64": {
+  "name": "sbom-sha256:9757f129cbf9878d0f03a139a159789f4868ef5a0c2e40c40187c7331eff6c7b",
+  "packages": [
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-10.0.114-r1",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=x86_64&distro=wolfi",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-7fd080accfc8b4bc",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=x86_64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-runtime-10.0.114-r1",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10-runtime@10.0.114-r1?arch=x86_64&distro=wolfi",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10-runtime",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-runtime-be1f387e57faa90e",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10-runtime@10.0.114-r1?arch=x86_64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10-runtime",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-aspnet-10-runtime-10.0.114-r1",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/aspnet-10-runtime@10.0.114-r1?arch=x86_64&distro=wolfi",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "aspnet-10-runtime",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-aspnet-10-runtime-9a5802282e57c7ff",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/aspnet-10-runtime@10.0.114-r1?arch=x86_64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "aspnet-10-runtime",
+    "versionInfo": "10.0.114-r1"
+   }
+  ],
+  "relationships": [],
+  "spdxVersion": "SPDX-2.3"
+ },
+ "go1-25-dev-x86_64": {
+  "name": "sbom-sha256:d2547c15b54e873ec650bfbfd3cb5f2ce6612ccfe870a63598105fbfd47bdf7e",
+  "packages": [
+   {
+    "SPDXID": "SPDXRef-Package-apk-go-1.25-1.25.12-r1",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/go-1.25@1.25.12-r1?arch=x86_64&distro=wolfi",
+      "referenceType": "purl"
+     },
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:golang:go:1.25.12:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     }
+    ],
+    "name": "go-1.25",
+    "versionInfo": "1.25.12-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:golang:go:1.25.12-r1:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/go-1.25@1.25.12-r1?arch=x86_64&origin=go-1.25",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "go-1.25",
+    "versionInfo": "1.25.12-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-3fc8ae8dcb38e36e",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-80c73bc7b3acdb3d",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-ea3bdcb69f0487ba",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-ccb092166d1bbbb1",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-3ebcc5b10afaf18d",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-bde2146f08ad0e6d",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-2a9ed153a17e2932",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-f8f0d3834048100b",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-b2327cfc9892309a",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-DocumentRoot-Directory-go-1.25",
+    "name": "go-1.25",
+    "versionInfo": "1.25.12-r1"
+   }
+  ],
+  "relationships": [
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-2a9ed153a17e2932",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-3ebcc5b10afaf18d",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-3fc8ae8dcb38e36e",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-80c73bc7b3acdb3d",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-b2327cfc9892309a",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-bde2146f08ad0e6d",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-ccb092166d1bbbb1",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-ea3bdcb69f0487ba",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-f8f0d3834048100b",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-DocumentRoot-Directory-go-1.25"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-3fc8ae8dcb38e36e",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-DocumentRoot-Directory-go-1.25"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-80c73bc7b3acdb3d",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-DocumentRoot-Directory-go-1.25"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-ea3bdcb69f0487ba",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-DocumentRoot-Directory-go-1.25"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-ccb092166d1bbbb1",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-DocumentRoot-Directory-go-1.25"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-3ebcc5b10afaf18d",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-DocumentRoot-Directory-go-1.25"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-bde2146f08ad0e6d",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-DocumentRoot-Directory-go-1.25"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-2a9ed153a17e2932",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-DocumentRoot-Directory-go-1.25"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-f8f0d3834048100b",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-DocumentRoot-Directory-go-1.25"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-b2327cfc9892309a",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-DocumentRoot-Directory-go-1.25"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-DocumentRoot-Directory-go-1.25",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-1.25.12-r1"
+   }
+  ],
+  "spdxVersion": "SPDX-2.3"
+ }
+}
