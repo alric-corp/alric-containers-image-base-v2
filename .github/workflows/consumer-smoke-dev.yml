@@ -9,8 +9,10 @@
 # child processes, other SDKs, direct AWS HTTP or deliberate removal of hooks. The Docker daemon pulls
 # with the registry password, outside the guard: no step pushes, tags or deletes an image, and the
 # contract test reads every command.
-# Account, role and bucket come only from repository secrets (owner decision D15), which the runner
-# masks in the whole log; this workflow reads no repository variable.
+# Account, role and bucket come from the repository variables (owner decision D33, which revoked the
+# secrets of D15), only in the two steps that need them: the configuration and the sanitizer. GitHub does
+# not mask variables, so their values appear in the env header of those two steps in the log; prepare.sh
+# masks them for what follows. It is the exposure recorded in #124 (6998264587) for the DEV workflows.
 # Concurrency: a group of its own, outside factory-v2-destination-DEV (CL-09 §10.6, reader outside the
 # group): it reads only the create-once record and immutable digests. cancel-in-progress is false, and
 # queue: max keeps up to 100 pending runs instead of the default single pending run that a newer one
@@ -58,7 +60,7 @@ defaults:
     shell: bash
 
 # A group of its own, never cancelled in progress, every pending run kept (CL-09 §10.6, reader outside
-# the group, D15).
+# the group, D15; D33 kept this part of D15).
 concurrency:
   group: factory-v2-consumer-smoke-DEV
   cancel-in-progress: false
@@ -189,9 +191,9 @@ jobs:
       - name: Prepare the configuration, the profiles and the helpers (shared with promote-dev)
         timeout-minutes: 5
         env:
-          FACTORY_V2_DEV_ACCOUNT: ${{ secrets.FACTORY_V2_DEV_ACCOUNT }}
-          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
-          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ secrets.FACTORY_V2_DEV_RECORDS_BUCKET }}
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
         run: |
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
@@ -351,9 +353,9 @@ jobs:
         if: always()
         timeout-minutes: 5
         env:
-          FACTORY_V2_DEV_ACCOUNT: ${{ secrets.FACTORY_V2_DEV_ACCOUNT }}
-          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
-          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ secrets.FACTORY_V2_DEV_RECORDS_BUCKET }}
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
         run: |
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"

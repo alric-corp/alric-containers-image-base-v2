@@ -8,7 +8,8 @@ subset reader of the contract tests and hold:
   platforms that never cancels itself;
 - a closed list of steps per job; the steps shared with independent-read-dev are byte-identical to it,
   and every other shell block is admitted by its SHA-256, so a new command fails closed until reviewed;
-- the account, the role and the bucket come only from ``secrets.*`` (D15), and no ``vars.*`` exists;
+- the account, the role and the bucket come only from ``vars.*`` (D33, which revoked the secrets of D15), only in
+  the configuration and sanitizer steps, and no ``secrets.*`` is read;
 - the actions are pinned by full SHA; no unit or image of the catalog is written;
 - the Docker commands are only pull, image inspect, build, run, login and logout: no push, tag, delete or
   manifest command, and the registry password reaches ``docker login`` by a pipe, never by argv;
@@ -17,7 +18,7 @@ subset reader of the contract tests and hold:
   two bases, and keep the token and the registry login off the disk whatever happens.
 
 What it does not cover: the hosted runners and their Docker, GitHub's handling of concurrency, of the
-matrix and of the artifacts, the masking of secrets by the runner, IAM and AWS. No network, no AWS, no
+matrix and of the artifacts, what the runner prints of the variables, IAM and AWS. No network, no AWS, no
 real token, no dispatch. Standard library, bash and git only.
 """
 import hashlib
@@ -46,7 +47,10 @@ MODEL_STEPS = {step['name']: step for step in MODEL['jobs']['independent-read-de
 ALL_PINS = {**PINS, 'actions/download-artifact': 'd3f86a106a0bac45b974a628896c90dbdf5c8093'}
 INPUTS = ('sha', 'window', 'config_sha256', 'release', 'unit')
 GROUP = 'factory-v2-consumer-smoke-DEV'
-SECRETS = ('FACTORY_V2_DEV_ACCOUNT', 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN', 'FACTORY_V2_DEV_RECORDS_BUCKET')
+IDENTIFIERS = ('FACTORY_V2_DEV_ACCOUNT', 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN', 'FACTORY_V2_DEV_RECORDS_BUCKET')
+# The two steps that receive them (D33): GitHub prints their env header unmasked, so no other step may.
+IDENTIFIER_STEPS = ('Prepare the configuration, the profiles and the helpers (shared with promote-dev)',
+                    'Sanitize the reports')
 SHARED = ('Check out the authorized commit', 'Confirm the checked-out commit', 'Set up Python',
           'Extract the shared steps of promote-dev.yml', 'Install the pinned CLI (shared with promote-dev)',
           'Read back the CLI identity (shared with promote-dev)', 'Install the pinned AWS SDK (shared with promote-dev)')
@@ -156,11 +160,21 @@ def workflow_problems(text):
                 action, _, revision = s['uses'].partition('@')
                 if ALL_PINS.get(action) != revision:
                     problems.append(f'{job}: {name}: action outside the pinned list')
-    if re.search(r'\bvars\.', code):
-        problems.append('a repository variable is read; account, role and bucket come from secrets (D15)')
-    secrets = re.findall(r'secrets\.([A-Za-z0-9_]+)', code)
-    if set(secrets) - set(SECRETS) or re.search(r'github\.token|GITHUB_TOKEN', code):
-        problems.append('a secret or token other than the three identifiers of D15')
+    if re.search(r'\bsecrets\.', code):
+        problems.append('a secret is read; account, role and bucket come from the repository variables (D33)')
+    variables = re.findall(r'\bvars\.([A-Za-z0-9_]+)', code)
+    if set(variables) - set(IDENTIFIERS) or re.search(r'github\.token|GITHUB_TOKEN', code):
+        problems.append('a variable or token other than the three identifiers of D33')
+    for job_name, job in jobs.items():
+        if set(job.get('env', {})) & set(IDENTIFIERS) or 'vars.' in json.dumps(job.get('env', {})):
+            problems.append(f'{job_name}: the identifiers reach every step of the job (job env)')
+        for s in job.get('steps', []):
+            env = s.get('env', {})
+            if s.get('name') in IDENTIFIER_STEPS:
+                if {k: v for k, v in env.items() if k in IDENTIFIERS} != {n: '${{ vars.%s }}' % n for n in IDENTIFIERS}:
+                    problems.append(f'{job_name}: {s.get("name")}: the three identifiers come from vars')
+            elif set(env) & set(IDENTIFIERS) or 'vars.' in json.dumps(s):
+                problems.append(f'{job_name}: {s.get("name")}: an identifier reaches a step that does not need it')
     for command in re.findall(r'\bdocker\s+([a-z-]+)', code):
         if command not in DOCKER_COMMANDS:
             problems.append(f'docker {command} is not a command of the smoke')
@@ -204,26 +218,36 @@ class WorkflowContractTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertNotRegex(TEXT, rf'(?<![a-z0-9-]){re.escape(name)}(?![a-z0-9-])')
 
-    def test_the_identifiers_come_only_from_secrets_and_only_where_needed(self):
-        # Counter-proof 1 of #210: no vars.*; account, role and bucket only from secrets.*.
-        self.assertNotRegex(TEXT, r'\bvars\.')
+    def test_the_identifiers_come_only_from_variables_and_only_where_needed(self):
+        # Counter-proof 1 of #210 as D33 left it (D15 revoked): account, role and bucket only from vars.*, only in
+        # the two steps that need them, and no secrets.*. The values appear unmasked in the env header of those
+        # two steps; that exposure is declared, not prevented.
+        self.assertNotRegex(TEXT, r'\bsecrets\.')
         for job in ('smoke', 'summary'):
             for s in DOC['jobs'][job]['steps']:
                 env = s.get('env', {})
                 with self.subTest(job=job, step=s['name']):
-                    if s['name'] in ('Prepare the configuration, the profiles and the helpers (shared with promote-dev)',
-                                     'Sanitize the reports'):
-                        self.assertEqual({k: v for k, v in env.items() if k in SECRETS},
-                                         {name: '${{ secrets.%s }}' % name for name in SECRETS})
+                    if s['name'] in IDENTIFIER_STEPS:
+                        self.assertEqual({k: v for k, v in env.items() if k in IDENTIFIERS},
+                                         {name: '${{ vars.%s }}' % name for name in IDENTIFIERS})
                     else:
-                        self.assertFalse(set(env) & set(SECRETS))
-                        self.assertNotIn('secrets.', json.dumps(s))
-            self.assertFalse(set(DOC['jobs'][job].get('env', {})) & set(SECRETS))
+                        self.assertFalse(set(env) & set(IDENTIFIERS))
+                        self.assertNotIn('vars.', json.dumps(s))
+            self.assertFalse(set(DOC['jobs'][job].get('env', {})) & set(IDENTIFIERS))
 
     def test_each_mutant_of_a_guard_is_refused(self):
         smoke_concurrency = 'concurrency:\n  group: factory-v2-consumer-smoke-DEV\n  cancel-in-progress: false\n  queue: max\n'
         mutants = {
-            'reads vars': TEXT.replace('${{ secrets.FACTORY_V2_DEV_ACCOUNT }}', '${{ vars.FACTORY_V2_DEV_ACCOUNT }}', 1),
+            'reads a secret': TEXT.replace('${{ vars.FACTORY_V2_DEV_ACCOUNT }}', '${{ secrets.FACTORY_V2_DEV_ACCOUNT }}', 1),
+            'an identifier in another step': TEXT.replace(
+                '        env:\n          DOCKER_CONFIG: ${{ runner.temp }}/factory-v2/docker-config\n        run: |\n'
+                '          set -euo pipefail\n          base="$RUNNER_TEMP/factory-v2"\n          label=1-inspect\n',
+                '        env:\n          DOCKER_CONFIG: ${{ runner.temp }}/factory-v2/docker-config\n'
+                '          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}\n        run: |\n'
+                '          set -euo pipefail\n          base="$RUNNER_TEMP/factory-v2"\n          label=1-inspect\n'),
+            'identifiers in the job env': TEXT.replace('      FACTORY_PUBLIC_VERSION: 0.1.0.dev0\n',
+                                                       '      FACTORY_PUBLIC_VERSION: 0.1.0.dev0\n'
+                                                       '      FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}\n'),
             'contents write': TEXT.replace('    permissions:\n      contents: read\n      id-token: write\n',
                                            '    permissions:\n      contents: write\n      id-token: write\n'),
             'cancellation on': TEXT.replace('cancel-in-progress: false', 'cancel-in-progress: true'),
