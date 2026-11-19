@@ -402,7 +402,12 @@ def _mapping(collected, loaded_locks, key_path, key_sha, previous, generated_at,
         branches[base] = {'commit': (branch.get('commit') or {}).get('sha'),
                           'commit_date': (((branch.get('commit') or {}).get('commit') or {})
                                           .get('committer') or {}).get('date')}
-    trees = [item for item in collected if item[2]['kind'] == 'recipe_tree']
+    # The tree is read in two steps: branches/main gives the commit, and only then the tree is asked for. A
+    # failed GET of the branch is a failed read of the tree in that window, because no tree could be asked
+    # for; it takes part in the order like a failed tree GET (RUNBOOK §§4.2/6). A successful branch read is
+    # not a read of the tree and stays out.
+    trees = [item for item in collected if item[2]['kind'] == 'recipe_tree'
+             or (item[2]['kind'] == 'recipe_branch' and item[2]['outcome'] not in READ)]
     if not trees:
         tree_info = {'state': 'ausente', 'outcome': 'ausente'}
         reasons.append('árvore de receitas não lida (nenhuma leitura)')
@@ -425,7 +430,8 @@ def _mapping(collected, loaded_locks, key_path, key_sha, previous, generated_at,
             tree_info = {'state': result['state'], 'order_reason': result['reason'],
                          'outcome': current[2]['outcome'] if current is not None else None,
                          'label': current[2]['label'] if current is not None else None}
-            reasons.append(f'árvore de receitas não lida ({_state_text(result)})')
+            step = ', no GET do ramo main' if current is not None and current[2]['kind'] == 'recipe_branch' else ''
+            reasons.append(f'árvore de receitas não lida ({_state_text(result)}{step})')
     if tree is not None and tree['truncated']:
         reasons.append('árvore de receitas truncada')
     cache, rows = {}, []

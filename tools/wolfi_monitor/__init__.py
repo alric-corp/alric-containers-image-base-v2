@@ -8,4 +8,4 @@ estimated removal date, marked as an inference (``policy.py``). Standard
 library only. The network is used only by ``coletar``, with GET to the hosts
 in ``fetch.ALLOWED_HOSTS``; everything else reads local files. See RUNBOOK.md.
 """
-__version__ = '1.2.0'
+__version__ = '1.2.1'

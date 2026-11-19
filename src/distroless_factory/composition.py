@@ -528,35 +528,35 @@ class _Drivers:
                                      region=configuration.region)
 
 
-def _registry_destination(aws, session, configuration):
-    """One ``RegistryDestination`` for the environment, from the configured prefix and the ECR transport.
-
-    The repositories are ``prefix + artifact`` for every catalog artifact (never fixing a single
-    unit in code); the prefix is the validated ``registry.repository_prefix`` of the environment.
-    """
+def _registry_destination(aws, session, configuration, repositories):
+    """One ``RegistryDestination`` for the environment, from the given repositories and the ECR transport."""
     from distroless_factory.adapters.ecr_registry import RegistryDestination
-    # prefix + artifact for every catalog artifact. In DEV the prefix is exactly 'image-base-'
-    # (checked at parse, agreeing with the decided names of CL-13); built from the prefix for any env.
-    repositories = tuple((artifact, configuration.registry.repository_prefix + artifact)
-                         for artifact in catalog_artifacts())
     transport = aws.ecr_transport(session, configuration)
     return RegistryDestination(configuration.environment, configuration.account, configuration.region,
                                repositories, transport)
 
 
 def _default_registry(aws, session, configuration):
-    """The CL-13 registry backend over the ECR transport, contributing the registry-repositories check."""
-    from distroless_factory.adapters.ecr_registry import EcrImageRegistry
-    destination = _registry_destination(aws, session, configuration)
-    registry = EcrImageRegistry((destination,))
+    """The CL-13 registry backend over the ECR transport, contributing the registry-repositories check.
+
+    The default serves DEV only (CL-13 §1.3, §4.1): ``compose`` never selects it for another
+    environment. Its repositories are the decided names of the whole catalog (CL-13 §13.1).
+    """
+    from distroless_factory.adapters.ecr_registry import EcrImageRegistry, image_base_repositories
     artifacts = tuple(catalog_artifacts())
+    repositories = image_base_repositories(artifacts)
+    registry = EcrImageRegistry((_registry_destination(aws, session, configuration, repositories),))
+    # CL-13 §13.1: the detail summarises the catalog checked and includes the findings, in order.
+    scope = f'checked {len(artifacts)} of {len(artifacts)} catalog repositories: ' + ', '.join(
+        name for _, name in repositories)
 
     def check():
         from distroless_factory.adapters.destination import CheckResult, DestinationCheck
         found = registry.check_destination(configuration.environment, artifacts)
         result = (CheckResult.PASSED if found.passed is True else
                   CheckResult.FAILED if found.passed is False else CheckResult.NOT_CONCLUDED)
-        detail = ' | '.join(found.findings) if found.findings else 'every image-base repository is as expected'
+        detail = scope + '; ' + (' | '.join(found.findings) if found.findings
+                                 else 'every image-base repository is as expected')
         return DestinationCheck(REGISTRY_CHECK, result, 'ecr:DescribeRepositories', detail)
 
     return BackendParts(registry, (check,))
@@ -590,11 +590,11 @@ def _default_verifier(aws, session, configuration):
     from distroless_factory.drivers.verifier_tools import COSIGN_PIN, TRIVY_PIN, SubprocessVerifierTools
     from distroless_factory.adapters.verifier import Tool
     from distroless_factory.adapters.verifier_evidence import project
-    destination = _registry_destination(aws, session, configuration)
-    index = EcrIndexReader((destination,))
-    registry_host = f'{configuration.account}.dkr.ecr.{configuration.region}.amazonaws.com'
     repositories = tuple((artifact, configuration.registry.repository_prefix + artifact)
                          for artifact in catalog_artifacts())
+    destination = _registry_destination(aws, session, configuration, repositories)
+    index = EcrIndexReader((destination,))
+    registry_host = f'{configuration.account}.dkr.ecr.{configuration.region}.amazonaws.com'
     verifier_destination = VerifierDestination(configuration.environment, registry_host, repositories)
     # Option B is on only when the pre-fetched layouts exist on the runner and the preflight proved
     # the confinement; otherwise no confinement and no local layout, so TRUST and SCAN stay
@@ -940,8 +940,12 @@ def compose(invocation: Invocation, *, aws: AwsDrivers | None = None,
         table.update(backends)
     # Each backend has a default now; a caller may still override one, and the None of an
     # explicit ``{'releases': None}`` is honoured as "no such backend".
+    # The default registry serves DEV only (CL-13 §1.3): another environment keeps None here and
+    # refuses below, before any session or ECR transport, unless a registry is injected.
     for name, sentinel in (('releases', DEFAULT_RELEASES), ('registry', DEFAULT_REGISTRY),
                            ('verifier', DEFAULT_VERIFIER)):
+        if name == 'registry' and configuration.environment is not Environment.DEV:
+            continue
         if backends is None or name not in backends:
             table[name] = sentinel
     missing = [f'{name} ({contract})' for name, contract in BACKENDS if table[name] is None]
