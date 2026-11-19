@@ -397,7 +397,7 @@ Os quatro arquivos iniciais usam indentação de dois espaços, LF, nenhum espa�
 
 **Ampliação do `DEV.json` (2026-11-10).** Por decisão do owner de 2026-11-10 (rodada 88, ponto 4), registrada no #122, o `policies/promotion/DEV.json` passou a ter as nove unidades do catálogo, cada uma com os dois membros e soak 0 (721 bytes; SHA-256 `03c51040aaf82a92437e2cedda04726670bd9ae2edfc269088cc1fa95381a0ad`). O bloco acima continua sendo o conteúdo inicial e a fixture `DEV_DOCUMENT` dos testes; `tests/contracts/test_dev_promotion_policy.py` confere o arquivo real contra o catálogo.
 
-**Ampliação do `DEV.json` (D11, 2026-11-19).** Pela D11 do owner (OWNER_DECISION 6998956195, #211), o `policies/promotion/DEV.json` passou a ter as doze unidades do catálogo: `go1-27`, `nodejs26` e `python3-15` entram, cada uma com os dois membros, na ordem canônica, e o soak continua 0. O teste do arquivo real é o mesmo.
+**Ampliação do `DEV.json` (D11, 2026-11-19).** Pela D11 do owner (OWNER_DECISION 6998956195, #211), o `policies/promotion/DEV.json` passou a ter as doze unidades do catálogo: `go1-27`, `nodejs26` e `python3-15` entram, cada uma com os dois membros, na ordem canônica, e o soak continua 0 (922 bytes; SHA-256 `ba98bc00ee81ef7715df4bd3f063210b3eeac324aabd99c0e57bbbfd9bb67eab`). O teste do arquivo real é o mesmo.
 
 ## 6. Produtores aceitos: `policies/producers.json` (D5)
 
