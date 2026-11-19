@@ -286,8 +286,10 @@ jobs:
             build_args+=(--build-arg "${role}=${reference}")
           done < "$base/smoke/private/images.tsv"
           [ -n "$runtime" ] && [ -n "$dev" ] || fail "the smoke is built from a runtime and a dev image"
+          # SMOKE_UNIT tells a smoke that serves several units which one it builds (the Go smoke takes the Go
+          # family from it); a smoke that does not declare the argument ignores it.
           docker build --no-cache --platform "$SMOKE_PLATFORM" --network none --iidfile "$facts/consumer.iid" \
-            "${build_args[@]}" "$GITHUB_WORKSPACE/tools/smoke/${directory}"
+            "${build_args[@]}" --build-arg "SMOKE_UNIT=${SMOKE_UNIT}" "$GITHUB_WORKSPACE/tools/smoke/${directory}"
 
       - name: Run the smoke without network
         id: run

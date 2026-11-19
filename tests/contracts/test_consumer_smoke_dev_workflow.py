@@ -72,7 +72,7 @@ BLOCKS = {
     'Resolve the unit from the catalog of the installed CLI': '090dd319466fb227df62bad61f36452d7c3ad59065d1001d2cf07d0343a407f0',
     'Find the smoke the unit declares': 'b99f3e1e25402212c3f27fb457a5acfc81be9fc6c04b2682516291bfb8e2d68f',
     'Resolve the members by digest and log in to the registry': '3906821a2d4591e35f7a4c2ac605b48579f4c0fdad4338c8fdaa8661be971baf',
-    'Pull the bases by index digest and build the smoke': '340036fc76bde669e107dac0cbee487794cb498393612cefe1c892b8e946ca08',
+    'Pull the bases by index digest and build the smoke': '319763fcc6da89969bd473455772895b9c63220573f66b575364e49eb508aed4',
     'Run the smoke without network': '7765a1fde9074c193239fd16ef03b49b91c95f094347c0618807e0918ae7ed85',
     'Log out of the registry and remove its configuration': '35d96b7cd4045d2cdc0f7851551db0835ec016280e89b9a4045bc865f0aa1858',
     'Write the report of this platform': 'f89e79897d111bb2715a3cd74f0460c084565afd148ace473d464a0ab6f93f48',
@@ -492,7 +492,8 @@ class ShellBlockTests(unittest.TestCase):
                                      ['pull', '--platform', 'linux/amd64', dev], ['image', 'inspect', dev]])
         self.assertEqual(calls[4], ['build', '--no-cache', '--platform', 'linux/amd64', '--network', 'none', '--iidfile',
                                     str(self.base / 'smoke/facts/consumer.iid'), '--build-arg', f'RUNTIME_IMAGE={runtime}',
-                                    '--build-arg', f'DEV_IMAGE={dev}', f'{ROOT}/tools/smoke/synthetic'])
+                                    '--build-arg', f'DEV_IMAGE={dev}', '--build-arg', 'SMOKE_UNIT=synthetic1-0',
+                                    f'{ROOT}/tools/smoke/synthetic'])
         self.assertEqual(len(calls), 5)
         self.assertTrue((self.base / 'smoke/facts/inspect-synthetic1-0.json').exists())
 
@@ -594,6 +595,41 @@ class ShellBlockTests(unittest.TestCase):
         missing = self.run_step('Sanitize the reports', **{**secrets, 'FACTORY_V2_DEV_RECORDS_BUCKET': ''})
         self.assertNotEqual(missing.returncode, 0)
         self.assertEqual(list((self.base / 'public').iterdir()), [])
+
+
+class GoSmokeTests(unittest.TestCase):
+    """tools/smoke/go1-26 serves every Go unit on both platforms: the unit and the architecture come from the build.
+
+    These are static checks of the text; the behaviour was reproduced with Docker and the Go images of the
+    Factory (package of #210): go1-26 and go1-25 on native arm64, and the architecture check on emulated
+    amd64. No Go toolchain runs here.
+    """
+
+    FOLDER = ROOT / 'tools/smoke/go1-26'
+
+    def setUp(self):
+        self.dockerfile = (self.FOLDER / 'Dockerfile').read_text(encoding='utf-8')
+        self.main = (self.FOLDER / 'main.go').read_text(encoding='utf-8')
+
+    def test_the_architecture_and_the_unit_come_from_the_build(self):
+        code = _code(self.dockerfile)
+        self.assertEqual(re.findall(r'(?m)^ARG (\S+)$', code), ['DEV_IMAGE', 'RUNTIME_IMAGE', 'SMOKE_UNIT', 'TARGETARCH'])
+        self.assertIn('GOARCH=${TARGETARCH}', code)
+        self.assertIn('GOFLAGS=-ldflags=-X=main.build=${SMOKE_UNIT}/${TARGETARCH}', code)
+        self.assertNotRegex(code, r'\b(amd64|arm64|go1\.[0-9]+|go1-[0-9]+)\b')
+
+    def test_the_program_checks_what_the_build_asked_for_and_names_no_version(self):
+        self.assertIn('var build string', self.main)
+        self.assertIn('runtime.GOARCH != arch', self.main)
+        self.assertIn('version == family || strings.HasPrefix(version, family+".")', self.main)
+        self.assertIn('strings.CutPrefix(unit, "go1-")', self.main)
+        self.assertNotRegex(self.main, r'"go1\.[0-9]+|GOARCH != "(amd64|arm64)"')
+        # Only the two platforms of the smoke are accepted as the architecture of the build.
+        self.assertIn('(arch != "amd64" && arch != "arm64")', self.main)
+
+    def test_the_workflow_passes_the_unit_to_the_build(self):
+        build = step('smoke', 'Pull the bases by index digest and build the smoke')['run']
+        self.assertIn('--build-arg "SMOKE_UNIT=${SMOKE_UNIT}"', build)
 
 
 class SummaryStepTests(unittest.TestCase):
