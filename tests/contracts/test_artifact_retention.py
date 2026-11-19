@@ -190,7 +190,8 @@ class PolicyTests(unittest.TestCase):
                   for item in policy['artifacts'] if item['basis'] != 'RD-09']
         self.assertEqual(others, [('build-scan-publish-dev.yml', 'oci-layouts-', 1, 'handoff')])
         # #186: cycle observation adds one RD-09 evidence artifact; OCI handoff stays one day.
-        self.assertEqual(len(decided), 15)
+        # #210 (D8): the consumer smoke adds two, the report of each platform and the summary of the run.
+        self.assertEqual(len(decided), 17)
 
     def test_a_policy_out_of_form_is_refused(self):
         def changed(change):

@@ -368,8 +368,10 @@ class TokenContractTests(unittest.TestCase):
         # Not vacuous: the count of steps that write a token, per workflow, at this commit.
         # inspect-dev.yml (#124): one token per read (directed, discovery, independent reads).
         # health-collect-dev.yml (#158): one fresh token per reading (plan, inspect, catalog).
+        # consumer-smoke-dev.yml (#210): one token, for the resolution and the registry password.
         expected = {'promote-dev.yml': 5, 'approve-dev.yml': 1, 'release-register-dev.yml': 2, 'inspect-dev.yml': 3,
                     'health-collect-dev.yml': 3, 'independent-read-dev.yml': 1, 'cycle-observe-dev.yml': 1,
+                    'consumer-smoke-dev.yml': 1,
                     'ki08-s3-conformance.yml': 1, 'ki10-ecr-conformance.yml': 1, 'ki11-ecr-model-conformance.yml': 1}
         for name, text in _all_workflows():
             try:
@@ -481,14 +483,15 @@ class PythonVersionTests(unittest.TestCase):
 
     VERSION = '3.15'
     OPERATIONAL = ('approve-dev.yml', 'build-scan-publish-dev.yml', 'health-collect-dev.yml',
-                   'cycle-facts.yml', 'cycle-observe-dev.yml',
+                   'consumer-smoke-dev.yml', 'cycle-facts.yml', 'cycle-observe-dev.yml',
                    'independent-read-dev.yml', 'inspect-dev.yml',
                    'ki08-s3-conformance.yml',
                    'ki10-ecr-conformance.yml', 'ki11-ecr-model-conformance.yml', 'promote-dev.yml',
                    'release-register-dev.yml', 'sign-dev.yml')
     # One setup-python per job that needs Python. The build workflow has two since #123: its build
     # job installs the pinned CLI to read the catalog, and its publish job already had one.
-    SETUPS = {'build-scan-publish-dev.yml': 2}
+    # consumer-smoke-dev (#210) has two too: the job of each platform and the job of the summary.
+    SETUPS = {'build-scan-publish-dev.yml': 2, 'consumer-smoke-dev.yml': 2}
 
     def test_each_operational_workflow_sets_up_python_3_15(self):
         texts = dict(_all_workflows())
@@ -518,6 +521,41 @@ class PythonVersionTests(unittest.TestCase):
         self.assertEqual(re.findall(r'^  ([A-Za-z0-9_-]+):$', text.split('\njobs:\n', 1)[1], re.M), ['tests'])
         self.assertEqual(re.findall(r'^    name: (.+)$', text, re.M),
                          ['Suite and architecture tests (Python ${{ matrix.python-version }})'])
+
+
+class ActionPinTests(unittest.TestCase):
+    """#210 (D8): every action of every workflow is pinned by the full SHA of a commit, never a tag or branch.
+
+    A tag or a branch can move; a full commit SHA cannot. The comment after the SHA names the version for a
+    reader and is not checked. What it does not cover: that the commit is the one of that version upstream,
+    and the actions those actions call.
+    """
+
+    USES = re.compile(r'^\s*(?:-\s+)?uses:\s*(\S+)', re.M)
+    PINNED = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}')
+
+    def test_every_action_is_pinned_by_a_full_commit_sha(self):
+        for name, text in _all_workflows():
+            for reference in self.USES.findall(text):
+                with self.subTest(workflow=name, uses=reference):
+                    self.assertRegex(reference, rf'^{self.PINNED.pattern}$')
+
+    def test_the_consumer_smoke_uses_only_actions_the_other_workflows_already_pin(self):
+        texts = dict(_all_workflows())
+        mine = set(self.USES.findall(texts['consumer-smoke-dev.yml']))
+        others = {reference for name, text in texts.items() if name != 'consumer-smoke-dev.yml'
+                  for reference in self.USES.findall(text)}
+        self.assertEqual(sorted(mine), ['actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
+                                        'actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093',
+                                        'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0',
+                                        'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'])
+        self.assertLessEqual(mine, others)
+
+    def test_a_tag_a_branch_or_a_short_sha_is_refused(self):
+        for reference in ('actions/checkout@v7', 'actions/checkout@main', 'actions/checkout@3d3c42e',
+                          'actions/checkout@3D3C42E5AAC5BA805825DA76410C181273BA90B1', 'actions/checkout'):
+            with self.subTest(uses=reference):
+                self.assertIsNone(re.fullmatch(self.PINNED.pattern, reference))
 
 
 class CiHostedStepsTests(unittest.TestCase):
