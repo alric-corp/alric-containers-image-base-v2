@@ -494,7 +494,9 @@ class NoWriteTest(unittest.TestCase):
              'fornecedores': forn, 'monitor': self._grava('monitor.json', js(FEED['monitor'])),
              'historico_receitas': {'dotnet-10': '2026-11-12T17:49:30Z'}}
         m.update(trocas)
-        caminho = os.path.join(self.tmp.name, 'manifesto.json')
+        # a new file per manifest: a case never starts from the manifest another case changed
+        self._manifestos = getattr(self, '_manifestos', 0) + 1
+        caminho = os.path.join(self.tmp.name, f'manifesto-{self._manifestos}.json')
         with open(caminho, 'w', encoding='utf-8') as handle:
             json.dump(m, handle)
         return caminho
@@ -522,14 +524,17 @@ class NoWriteTest(unittest.TestCase):
             self.assertEqual(json.load(handle)['resumo']['go1-25'], dd.SAIDA)
 
     def test_cli_refuses_existing_output_and_bad_inputs_without_writing(self):
-        casos = {'saída existente': (['--saida', self.tmp.name], {}),
-                 'instante sem UTC': (['--agora', '2026-11-19T16:00:00'], {}),
-                 'SHA-256 divergente': ([], {'secdb': {'arquivo': 'secdb.json', 'sha256': '0' * 64}}),
-                 'chave errada': ([], {'chave': self._grava('outra.pub', read_fixture('chave-teste.rsa.pub'))}),
-                 'feed fora da janela': (['--agora', '2026-11-21T16:00:00Z'], {}),
-                 'sem SBOM do aarch64': ([], 'aarch64'),
-                 'manifesto sem campo': ([], {'unidades': [{'unidade': 'go1-25'}]})}
-        for nome, (args, trocas) in casos.items():
+        # each case starts from the pristine manifest and must fail for its own reason (the message is pinned)
+        casos = {'saída existente': (['--saida', self.tmp.name], {}, 'já existe'),
+                 'instante sem UTC': (['--agora', '2026-11-19T16:00:00'], {}, 'instante sem UTC'),
+                 'SHA-256 divergente': ([], {'secdb': {'arquivo': 'secdb.json', 'sha256': '0' * 64}},
+                                        'secdb: SHA-256 diverge'),
+                 'chave errada': ([], {'chave': self._grava('outra.pub', read_fixture('chave-teste.rsa.pub'))},
+                                  'assinatura não confere'),
+                 'feed fora da janela': (['--agora', '2026-11-21T16:00:00Z'], {}, 'fora da janela'),
+                 'sem SBOM do aarch64': ([], 'aarch64', 'aarch64: SBOM e relatório ausentes'),
+                 'manifesto sem campo': ([], {'unidades': [{'unidade': 'go1-25'}]}, 'sem campo obrigatório')}
+        for nome, (args, trocas, mensagem) in casos.items():
             with self.subTest(nome):
                 if trocas == 'aarch64':
                     with open(self.manifesto, encoding='utf-8') as handle:
@@ -541,9 +546,11 @@ class NoWriteTest(unittest.TestCase):
                         '--saida', os.path.join(self.tmp.name, 'nova')]
                 for i in range(0, len(args), 2):
                     argv[argv.index(args[i]) + 1] = args[i + 1]
-                with escritas() as feitas, contextlib.redirect_stderr(io.StringIO()):
+                erro = io.StringIO()
+                with escritas() as feitas, contextlib.redirect_stderr(erro):
                     self.assertEqual(dd.main(argv, classificador=Tabela(REAIS), catalogo=CATALOGO), 3)
                 self.assertEqual(feitas, [])
+                self.assertIn(mensagem, erro.getvalue())
 
     def test_undetermined_unit_gives_exit_11(self):
         with contextlib.redirect_stdout(io.StringIO()):
