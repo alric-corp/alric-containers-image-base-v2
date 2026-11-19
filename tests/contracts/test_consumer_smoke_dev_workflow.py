@@ -4,7 +4,8 @@ The workflow never runs here. These tests read ``.github/workflows/consumer-smok
 subset reader of the contract tests and hold:
 
 - the trigger (manual only), the five inputs, the permissions of each job, the group of the workflow (its
-  own, never cancelled in progress) and the matrix of two native platforms that never cancels itself;
+  own, never cancelled in progress, every pending run kept by ``queue: max``) and the matrix of two native
+  platforms that never cancels itself;
 - a closed list of steps per job; the steps shared with independent-read-dev are byte-identical to it,
   and every other shell block is admitted by its SHA-256, so a new command fails closed until reviewed;
 - the account, the role and the bucket come only from ``secrets.*`` (D15), and no ``vars.*`` exists;
@@ -108,8 +109,10 @@ def workflow_problems(text):
         problems.append('the inputs are sha, window, config_sha256, release and unit, required strings')
     if doc.get('permissions') != {'contents': 'read'}:
         problems.append('the workflow permissions are contents: read')
-    if doc.get('concurrency') != {'group': GROUP, 'cancel-in-progress': False}:
-        problems.append('the workflow has its own group, never cancelled in progress')
+    # queue: max (GitHub docs): up to 100 pending runs wait instead of the default single pending run that a
+    # newer run replaces; with cancel-in-progress: false no run of the group is cancelled by another.
+    if doc.get('concurrency') != {'group': GROUP, 'cancel-in-progress': False, 'queue': 'max'}:
+        problems.append('the workflow has its own group, never cancelled in progress, every pending run kept')
     jobs = doc.get('jobs', {})
     if list(jobs) != ['smoke', 'summary']:
         return problems + ['the jobs are smoke and summary']
@@ -218,12 +221,14 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertFalse(set(DOC['jobs'][job].get('env', {})) & set(SECRETS))
 
     def test_each_mutant_of_a_guard_is_refused(self):
-        smoke_concurrency = 'concurrency:\n  group: factory-v2-consumer-smoke-DEV\n  cancel-in-progress: false\n'
+        smoke_concurrency = 'concurrency:\n  group: factory-v2-consumer-smoke-DEV\n  cancel-in-progress: false\n  queue: max\n'
         mutants = {
             'reads vars': TEXT.replace('${{ secrets.FACTORY_V2_DEV_ACCOUNT }}', '${{ vars.FACTORY_V2_DEV_ACCOUNT }}', 1),
             'contents write': TEXT.replace('    permissions:\n      contents: read\n      id-token: write\n',
                                            '    permissions:\n      contents: write\n      id-token: write\n'),
             'cancellation on': TEXT.replace('cancel-in-progress: false', 'cancel-in-progress: true'),
+            'one pending run': TEXT.replace('  queue: max\n', ''),
+            'a single queue': TEXT.replace('  queue: max\n', '  queue: single\n'),
             'destination group': TEXT.replace('group: ' + GROUP, 'group: factory-v2-destination-DEV'),
             'no group': TEXT.replace(smoke_concurrency, ''),
             'fail fast': TEXT.replace('fail-fast: false', 'fail-fast: true'),

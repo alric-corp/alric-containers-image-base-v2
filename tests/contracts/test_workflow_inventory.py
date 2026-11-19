@@ -325,13 +325,13 @@ class WorkflowInventoryTests(unittest.TestCase):
 
     def test_a_reader_outside_the_group_without_a_group_of_its_own_fails(self):
         self.edit('consumer-smoke-dev.yml', 'concurrency:\n  group: factory-v2-consumer-smoke-DEV\n'
-                  '  cancel-in-progress: false\n', '')
+                  '  cancel-in-progress: false\n  queue: max\n', '')
         self.assertEqual(self.problems(), ['consumer-smoke-dev: job smoke is a reader outside the group without a '
                                            'group of its own'])
 
     def test_a_job_level_group_of_its_own_also_counts_for_a_reader_outside(self):
         self.edit('consumer-smoke-dev.yml', 'concurrency:\n  group: factory-v2-consumer-smoke-DEV\n'
-                  '  cancel-in-progress: false\n', '')
+                  '  cancel-in-progress: false\n  queue: max\n', '')
         self.edit('consumer-smoke-dev.yml', '    runs-on: ${{ matrix.runner }}\n',
                   '    runs-on: ${{ matrix.runner }}\n    concurrency:\n      group: factory-v2-consumer-smoke-DEV\n')
         self.assertEqual(self.problems(), [])

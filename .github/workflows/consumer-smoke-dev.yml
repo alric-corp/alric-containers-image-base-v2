@@ -12,8 +12,9 @@
 # Account, role and bucket come only from repository secrets (owner decision D15), which the runner
 # masks in the whole log; this workflow reads no repository variable.
 # Concurrency: a group of its own, outside factory-v2-destination-DEV (CL-09 §10.6, reader outside the
-# group): it reads only the create-once record and immutable digests. A run in progress is never
-# cancelled; GitHub still replaces a pending run of the same group by a newer one.
+# group): it reads only the create-once record and immutable digests. cancel-in-progress is false, and
+# queue: max keeps up to 100 pending runs instead of the default single pending run that a newer one
+# replaces (GitHub docs, "Control the concurrency of workflows and jobs"). Beyond 100, GitHub cancels.
 # GitHub contents:read checks out code and id-token:write obtains the AWS web identity. Artifact upload
 # is evidence output, not a Factory record write.
 name: Consumer smoke by digest (manual dispatch, DEV)
@@ -56,10 +57,12 @@ defaults:
   run:
     shell: bash
 
-# A group of its own, never cancelled in progress (CL-09 §10.6, reader outside the group, D15).
+# A group of its own, never cancelled in progress, every pending run kept (CL-09 §10.6, reader outside
+# the group, D15).
 concurrency:
   group: factory-v2-consumer-smoke-DEV
   cancel-in-progress: false
+  queue: max
 
 jobs:
   smoke:
