@@ -5,6 +5,8 @@
   "go1-25-dev",
   "go1-26",
   "go1-26-dev",
+  "go1-27",
+  "go1-27-dev",
   "java21",
   "java21-dev",
   "java25",
@@ -13,8 +15,12 @@
   "nodejs22-dev",
   "nodejs24",
   "nodejs24-dev",
+  "nodejs26",
+  "nodejs26-dev",
   "python3-13",
   "python3-13-dev",
   "python3-14",
-  "python3-14-dev"
+  "python3-14-dev",
+  "python3-15",
+  "python3-15-dev"
 ]
