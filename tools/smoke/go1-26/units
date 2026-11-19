@@ -1,0 +1,3 @@
+# The units whose dev and runtime images this smoke consumes (consumer-smoke-dev.yml, D8, #210).
+go1-25
+go1-26

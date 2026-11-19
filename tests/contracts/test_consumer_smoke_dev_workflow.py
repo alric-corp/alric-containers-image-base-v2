@@ -632,6 +632,77 @@ class GoSmokeTests(unittest.TestCase):
         self.assertIn('--build-arg "SMOKE_UNIT=${SMOKE_UNIT}"', build)
 
 
+class SmokeDeclarationTests(unittest.TestCase):
+    """D24 (#210, Q5 (a)): every directory of tools/smoke declares the units it serves, in a file of its own.
+
+    The workflow finds the smoke of a unit only through these declarations (pipeline/scripts/consumer_smoke_dev.py,
+    smoke-dir), so a unit no file declares fails closed. The behaviour of the Python and Go smokes was reproduced
+    with Docker and the images of the Factory (package of #210); here only the text is read.
+    """
+
+    SMOKES = ROOT / 'tools/smoke'
+    # The brief of D8 (item 6) asks for the eight stable units. nodejs22 is the ninth unit of the catalog and has
+    # no smoke here: its consumption is the route of #124 outside this item, and the smoke-dir step refuses it.
+    WITHOUT_SMOKE = {'nodejs22'}
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('consumer_smoke_dev_contract', ROOT / 'pipeline/scripts/consumer_smoke_dev.py')
+        cls.reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.reader)
+        cls.units = tuple(unit.unit_id for unit in canonical_units())
+        cls.found = cls.reader.declarations(cls.SMOKES, cls.units)
+
+    def test_every_smoke_directory_declares_its_units(self):
+        folders = sorted(path.name for path in self.SMOKES.iterdir() if path.is_dir())
+        self.assertEqual(sorted(self.found), folders)
+
+    def test_the_declarations_cover_the_stable_units_and_each_unit_once(self):
+        declared = [unit for units in self.found.values() for unit in units]
+        self.assertEqual(len(declared), len(set(declared)))
+        self.assertEqual(set(self.units) - set(declared), self.WITHOUT_SMOKE)
+        for unit in set(self.units) - self.WITHOUT_SMOKE:
+            with self.subTest(unit=unit):
+                self.assertIn(unit, self.found[self.reader.smoke_directory(self.SMOKES, unit, self.units)])
+        for unit in self.WITHOUT_SMOKE:
+            with self.assertRaisesRegex(self.reader.Refused, f'{unit} has no smoke; the smokes cover: '):
+                self.reader.smoke_directory(self.SMOKES, unit, self.units)
+
+    def test_every_smoke_is_built_from_the_dev_and_the_runtime_image(self):
+        for folder in self.found:
+            with self.subTest(folder=folder):
+                code = _code((self.SMOKES / folder / 'Dockerfile').read_text(encoding='utf-8'))
+                self.assertEqual(re.findall(r'(?m)^ARG (DEV_IMAGE|RUNTIME_IMAGE)$', code)[:2], ['DEV_IMAGE', 'RUNTIME_IMAGE'])
+                self.assertRegex(code, r'(?m)^FROM \$\{DEV_IMAGE\} AS \w+$')
+                self.assertRegex(code, r'(?m)^FROM \$\{RUNTIME_IMAGE\}$')
+                self.assertRegex(code, r'(?m)^USER 10000:10000$')
+
+    def test_the_go_smoke_serves_only_go_units(self):
+        self.assertTrue(self.found['go1-26'])
+        for unit in self.found['go1-26']:
+            self.assertRegex(unit, r'^go1-[0-9]+$')
+
+    def test_each_python_smoke_runs_the_interpreter_and_the_version_of_its_own_unit(self):
+        pythons = {folder: units for folder, units in self.found.items() if folder.startswith('python3-')}
+        self.assertEqual(sorted(pythons), ['python3-13', 'python3-14'])
+        for folder, units in pythons.items():
+            minor = folder.split('-')[1]
+            with self.subTest(folder=folder):
+                self.assertEqual(units, (folder,))
+                dockerfile = (self.SMOKES / folder / 'Dockerfile').read_text(encoding='utf-8')
+                self.assertEqual(set(re.findall(r'/usr/bin/python3\.[0-9]+', dockerfile)), {f'/usr/bin/python3.{minor}'})
+                app = (self.SMOKES / folder / 'app.py').read_text(encoding='utf-8')
+                self.assertIn(f'assert sys.version_info[:2] == (3, {minor}), sys.version', app)
+                self.assertIn('ENTRYPOINT ["/usr/bin/python3.%s", "/app/app.pyc"]' % minor, dockerfile)
+
+    def test_the_python3_13_consumer_is_the_one_of_the_guide_byte_for_byte(self):
+        app = (self.SMOKES / 'python3-13/app.py').read_bytes()
+        self.assertEqual(hashlib.sha256(app).hexdigest(), '7d1e820e874804f56bf49b541fad0eaf0ce43124a9a80d1044a72233c92b445f')
+        guide = (ROOT / 'docs/engineering/consumo-python-dev-roteiro.md').read_text(encoding='utf-8')
+        self.assertIn('7d1e820e874804f56bf49b541fad0eaf0ce43124a9a80d1044a72233c92b445f', guide)
+
+
 class SummaryStepTests(unittest.TestCase):
     def test_the_summary_step_fails_when_a_platform_has_no_report(self):
         holder = tempfile.TemporaryDirectory()
