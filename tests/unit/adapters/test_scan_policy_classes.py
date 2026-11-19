@@ -102,6 +102,13 @@ class ClassesTests(unittest.TestCase):
         self.assertIn('fixable CRITICAL/HIGH', conclusion.detail)
         self.assertIn('[ANUNCIADA_INSTALAVEL]', conclusion.detail)
 
+    def test_k2_the_order_is_the_apk_order_not_the_text_order(self):
+        # Synthetic: as text '1.10-r0' < '1.9-r0'; as APK versions 1.10 > 1.9.
+        item = only(judge(B, (observation(packages={'libx': ('1.10-r0',)}),)), scan(vuln(fixed='1.9-r0')))
+        self.assertIs(item.finding_class, FindingClass.ANUNCIADA_INSTALAVEL)
+        item = only(judge(B, (observation(packages={'libx': ('1.9-r0',)}),)), scan(vuln(fixed='1.10-r0')))
+        self.assertIs(item.finding_class, FindingClass.ANUNCIADA_NAO_INSTALAVEL)
+
     def test_k3_a_fix_not_offered_is_anunciada_nao_instalavel_with_the_effect_of_each_alternative(self):
         source = (observation(packages={'libx': ('1.0-r0',)}),)
         expected = {A: (True, False), B: (False, True), C: (True, False)}
@@ -194,6 +201,8 @@ class InstallabilityAbsenceTests(unittest.TestCase):
         cases = {'language package': vuln(result_class='lang-pkgs', result_type='gobinary'),
                  'no class in the report': vuln(result_class='', result_type=''),
                  'another distribution': vuln(result_type='alpine'),
+                 'language class with the distribution type': vuln(result_class='lang-pkgs'),
+                 'OS class with a language type': vuln(result_type='gobinary'),
                  'a package the index does not name': vuln(pkg='liby')}
         for name, finding in cases.items():
             with self.subTest(case=name):

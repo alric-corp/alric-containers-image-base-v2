@@ -83,6 +83,12 @@ class LibraryVectorsTests(unittest.TestCase):
         self.assertEqual(compare_versions('3.15.2_git20261113-r0', '3.15.2-r0'), 1)   # _git is a post suffix
         self.assertEqual(compare_versions('1.2.3_rc1', '1.2.3'), -1)                  # _rc is a pre suffix
 
+    def test_leading_zeros_count_down_as_in_version_go(self):
+        # Not in version.data; read from version.go (getToken, tokenDigitOrZero: value -= 1 per zero).
+        self.assertEqual(compare_versions('1.0', '1.00'), 1)
+        self.assertEqual(compare_versions('1.01', '1.001'), 1)
+        self.assertEqual(compare_versions('1.01', '1.1'), -1)
+
     def test_versions_are_text(self):
         with self.assertRaises(TypeError):
             compare_versions(b'1.0', '1.0')
