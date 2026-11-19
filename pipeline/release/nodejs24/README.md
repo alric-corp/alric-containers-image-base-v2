@@ -46,7 +46,24 @@ bash check-recipe-pins.sh ../../melange/image-base-nodejs-24.yaml "v$v"
   - a receita contra o `PINS`;
   - o `SHASUMS256.txt` contra o `PINS`;
   - a assinatura do manifest contra a chave fixada, com a biblioteca padrão do Python;
-  - o hash e a impressão digital de cada chave do `PINNED`.
+  - o hash e a impressão digital de cada chave do `PINNED`;
+  - a forma da cobertura e o vínculo dela com os executáveis do `PINS`.
+
+## Cobertura (`coverage/assessment.json`)
+
+A avaliação dos componentes embutidos na v24.22.3, no esquema da nodejs22 (D41). É o insumo de cobertura do
+gate: hoje nenhum gate a lê, porque a unidade não trocou.
+- Os sujeitos são os dois `bin/node` do `PINS`. O inventário é o `process.versions` medido executando cada
+  binário, sem os seis metadados que o gate descarta.
+- `nghttp3` e `ngtcp2` vêm vazios no `process.versions` (sem QUIC) e ficam fora do inventário. O
+  `node_gate.py` atual recusa inventário com valor vazio, então ele não avalia a v24.22.3 sem mudança.
+- Os 21 componentes ficam `unresolved_v1`, como na nodejs22. O resultado do gate seria INCONCLUSIVE, que não
+  publica.
+- Advisories registrados:
+  - as oito baixas do OpenSSL 3.5.9, com os arquivos vendorizados idênticos aos da v22.23.5;
+  - a CVE-2026-27171 do zlib: a cópia principal tem a correção, e a do V8 não.
+- As fontes guardam tamanho e SHA-256 da cópia lida. Só os três arquivos do zlib vão com o conteúdo, de commits
+  imutáveis. As três evidências do `review_basis` estão no pacote da entrega do #217.
 
 ## O que a âncora não cobre
 

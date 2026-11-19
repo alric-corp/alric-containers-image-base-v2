@@ -433,7 +433,7 @@ class SignedManifestTests(unittest.TestCase):
         for unit in UNITS:
             with self.subTest(unit=unit):
                 found = sorted(p.name for p in (RELEASE / unit).iterdir())
-                self.assertEqual(found, sorted(['README.md', 'keys', *SCRIPTS] + [p.name for p in releases(unit)]))
+                self.assertEqual(found, sorted(['README.md', 'coverage', 'keys', *SCRIPTS] + [p.name for p in releases(unit)]))
 
     def test_each_release_holds_its_pins_and_the_signed_manifest_only(self):
         for unit in UNITS:
@@ -551,6 +551,87 @@ class KeyTests(unittest.TestCase):
                 self.assertIn(f'tag v{pins(release(unit))["version"][0]}', text)
 
 
+class CoverageTests(unittest.TestCase):
+    """coverage/assessment.json of the pinned version (D41), in the schema of the nodejs22 assessment."""
+    PRIMARY = ('nodejs/node', 'madler/zlib', 'openssl/openssl', 'CVEProject/cvelistV5')
+    PROOFS = ('unresolved_v1', 'primary_json_version_ranges_v1', 'zlib_negative_length_signed_shift_v1')
+
+    def document(self, unit):
+        import json
+        return json.loads((RELEASE / unit / 'coverage' / 'assessment.json').read_text(encoding='utf-8'))
+
+    def test_the_document_has_the_schema_of_the_nodejs22_assessment(self):
+        for unit in UNITS:
+            with self.subTest(unit=unit):
+                document = self.document(unit)
+                self.assertEqual(sorted(document), ['review_basis', 'schema_version', 'scope', 'sources', 'subjects'])
+                self.assertEqual((document['schema_version'], document['scope']), (1, 'official-node-embedded'))
+                self.assertEqual(sorted(p.name for p in (RELEASE / unit / 'coverage').iterdir()), ['assessment.json'])
+                for reference in document['review_basis']:
+                    self.assertEqual(sorted(reference), ['bytes', 'id', 'scope_note', 'sha256', 'url'])
+                    self.assertTrue(reference['url'].startswith('https://'))
+                    self.assertRegex(reference['sha256'], r'\A[0-9a-f]{64}\Z')
+                    self.assertIs(type(reference['bytes']), int)
+
+    def test_each_subject_is_the_pinned_executable_of_its_architecture(self):
+        for unit in UNITS:
+            with self.subTest(unit=unit):
+                subjects = self.document(unit)['subjects']
+                pinned = pins(release(unit))['binary']
+                self.assertEqual([(s['architecture'], s['elf_machine']) for s in subjects], [('amd64', 62), ('arm64', 183)])
+                self.assertEqual([s['node_sha256'] for s in subjects], [pinned['x86_64'], pinned['aarch64']])
+
+    def test_every_measured_component_is_assessed_once_and_nothing_else(self):
+        for unit in UNITS:
+            for subject in self.document(unit)['subjects']:
+                with self.subTest(unit=unit, architecture=subject['architecture']):
+                    inventory = subject['inventory']
+                    self.assertTrue(inventory)
+                    for name, version in inventory.items():
+                        self.assertRegex(name, r'\A[a-z][a-z0-9_]{0,63}\Z')
+                        self.assertNotIn(name, ('node', 'modules', 'napi', 'cldr', 'unicode', 'tz'))
+                        self.assertTrue(1 <= len(version) <= 128, name)
+                    self.assertEqual([(c['name'], c['version']) for c in subject['components']], sorted(inventory.items()))
+
+    def test_every_proof_is_known_and_names_existing_sources(self):
+        for unit in UNITS:
+            document = self.document(unit)
+            ids = [source['id'] for source in document['sources']]
+            self.assertEqual(len(ids), len(set(ids)))
+            for subject in document['subjects']:
+                for component in subject['components']:
+                    with self.subTest(unit=unit, architecture=subject['architecture'], component=component['name']):
+                        self.assertEqual(sorted(component), ['advisories', 'name', 'proof', 'unresolved_source_ids', 'version'])
+                        proofs = [component['proof']] + [advisory['proof'] for advisory in component['advisories']]
+                        for proof in proofs:
+                            self.assertIn(proof['kind'], self.PROOFS)
+                            if proof['kind'] == 'unresolved_v1':
+                                self.assertTrue(proof['reason'])
+                                self.assertTrue(set(proof['source_ids']) <= set(ids))
+                        self.assertTrue(set(component['unresolved_source_ids']) <= set(ids))
+                        advisories = [advisory['id'] for advisory in component['advisories']]
+                        self.assertEqual(len(advisories), len(set(advisories)))
+                        for advisory in advisories:
+                            self.assertRegex(advisory, r'\ACVE-[0-9]{4}-[0-9]{4,}\Z')
+
+    def test_embedded_sources_are_the_bytes_of_an_immutable_primary_blob(self):
+        for unit in UNITS:
+            for source in self.document(unit)['sources']:
+                with self.subTest(unit=unit, source=source['id']):
+                    self.assertEqual(sorted(source), ['bytes', 'content_b64', 'git_blob_sha', 'id', 'sha256', 'url'])
+                    self.assertTrue(source['url'].startswith('https://'))
+                    self.assertRegex(source['sha256'], r'\A[0-9a-f]{64}\Z')
+                    if source['content_b64'] is None:
+                        continue
+                    body = base64.b64decode(source['content_b64'], validate=True)
+                    self.assertEqual((len(body), hashlib.sha256(body).hexdigest()), (source['bytes'], source['sha256']))
+                    self.assertEqual(hashlib.sha1(b'blob %d\0' % len(body) + body).hexdigest(), source['git_blob_sha'])
+                    match = re.fullmatch(r'https://raw\.githubusercontent\.com/([^/]+/[^/]+)/([0-9a-f]{40})/[A-Za-z0-9_./-]+',
+                                         source['url'])
+                    self.assertIsNotNone(match)
+                    self.assertIn(match[1], self.PRIMARY)
+
+
 class RecipeTests(unittest.TestCase):
     def test_the_name_is_the_file_and_the_version_is_of_the_unit(self):
         for unit in UNITS:
@@ -632,7 +713,7 @@ class AnchorTests(unittest.TestCase):
         for unit, (wolfi, _) in UNITS.items():
             with self.subTest(unit=unit):
                 text = (RELEASE / unit / 'README.md').read_text(encoding='utf-8')
-                for heading in ('## O que a âncora não cobre',
+                for heading in ('## Cobertura (`coverage/assessment.json`)', '## O que a âncora não cobre',
                                 f'## Diferenças em relação ao `{wolfi}` do Wolfi',
                                 '## O que muda na imagem, se a unidade trocar'):
                     self.assertEqual(text.count(heading + '\n'), 1, heading)
