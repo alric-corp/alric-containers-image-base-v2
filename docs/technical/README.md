@@ -44,7 +44,7 @@ alto** que a evidência alcança.
 
 | Capacidade | Estado | Evidência |
 | --- | --- | --- |
-| Catálogo de nove unidades, 18 artefatos, seleção atômica | Implementado e integrado | `src/distroless_factory/catalog/units.py`; `tests/unit/catalog/`; [ADR-0003](../adr/0003-catalogo-de-nove-unidades-de-dois-membros.md) |
+| Catálogo de doze unidades, 24 artefatos, seleção atômica | Implementado e integrado | `src/distroless_factory/catalog/units.py`; `tests/unit/catalog/`; [ADR-0003](../adr/0003-catalogo-de-nove-unidades-de-dois-membros.md); [ADR-0004](../adr/0004-catalogo-de-doze-unidades-de-dois-membros.md) |
 | Fronteiras de arquitetura testadas | Implementado e integrado | `tests/architecture/`, passo próprio no `ci.yml` |
 | CLI: `units`, `plan`, `promote`, `reconcile`, `register-release`, `approve` | Implementado e integrado | `src/distroless_factory/cli.py`; `tests/unit/test_cli*.py` |
 | Casos de uso e regras do ciclo de vida | Validado offline | `tests/unit/lifecycle/`; `tests/contracts/test_catalog_units_matrix.py` (cada unidade até `PROMOTED` sobre dublês) |
@@ -84,7 +84,7 @@ python3.15 -m venv .venv
 .venv/bin/distroless-factory units list --format json
 ```
 
-Resultado esperado: a suíte termina em `OK`, e `units list` mostra as nove unidades. Reinstale
+Resultado esperado: a suíte termina em `OK`, e `units list` mostra as doze unidades. Reinstale
 depois de editar `src/`. Mais regras (branch, worktree, stage, commit e revisão) estão na
 seção 9.6.
 

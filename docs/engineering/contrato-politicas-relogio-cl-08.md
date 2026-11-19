@@ -3,7 +3,7 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-10-23 |
-| Estado | CONSOLIDADO OFFLINE para publicação pelo integrador; revisão adversarial e decisões A–G pertinentes incorporadas. CO-05 não iniciada. D5, a unidade Python e o soak DEV foram confirmados pelo owner em 2026-10-26 (opção A, #12 §10): só a V2 como produtor aceito, `python3-14` e soak 0; em 2026-11-10 (rodada 88, ponto 4), o owner ampliou a política DEV para as nove unidades do catálogo, com os dois membros e soak 0 (#122); as demais confirmações do §14 continuam pendentes |
+| Estado | CONSOLIDADO OFFLINE para publicação pelo integrador; revisão adversarial e decisões A–G pertinentes incorporadas. CO-05 não iniciada. D5, a unidade Python e o soak DEV foram confirmados pelo owner em 2026-10-26 (opção A, #12 §10): só a V2 como produtor aceito, `python3-14` e soak 0; em 2026-11-10 (rodada 88, ponto 4), o owner ampliou a política DEV para as nove unidades do catálogo (doze desde a D11, de 2026-11-19, #211), com os dois membros e soak 0 (#122); as demais confirmações do §14 continuam pendentes |
 | Base | v2-00/claude-foundation no commit que publica este contrato (filho de 30235dd). Esse commit acrescenta a `30235dd` a regra de fronteira por módulo (§2.2), o extra `aws` com `urllib3`, as docstrings da CL-13 em `ports.py`, os quatro arquivos `policies/**` (§5.4, §6.4, §7.5) e a correção do acordo; a árvore técnica revisada de `885841d` tem 636 testes, 0 skips, em 3.12 e 3.15 (F22); isso não antecipa o resultado de uma futura integração. Código e testes foram lidos em `bd0a24d` (632 testes, F09) e são iguais nessa base, salvo `ports.py`, `tests/architecture/test_boundaries.py` e `pyproject.toml`, citados nela, e os dois `__init__.py` de `drivers`, novos; documentos lidos em `0f433f3`, iguais em `30235dd` |
 | Regras herdadas | D-A1, D-A2, D-A3, D-A4, D-A9, D-A10, D-A11, D-A12 e D-A13 (propostas do integrador de 2026-10-23, sujeitas a veto do owner); acordo §2 (escritor único), §8 (regras técnicas) e §11 (limites vigentes); a regra de fronteira por módulo que o integrador publicou em `tests/architecture/test_boundaries.py` (decisão A; §2.2), nunca redefinida; o rigor da leitura estrita do G2 §8.1 item 2, **sem** a forma canônica dos registros (§1.2) |
 | Tarefa | CO-05 (Kiro, com revisão do Codex; decisão C1 do owner de 2026-10-26), roadmap M1-04, M1-05 e M3-08; é o item 1 do AWS-2 (roadmap §5); na fila única, depois da CO-06 e antes da CO-07 (decisão E; §2.2) |
@@ -59,7 +59,7 @@ As marcas `F01` a `F22` remetem à §16, que dá a fonte e o estado de verifica�
 | --- | --- |
 | Formato próprio da V2, esquemas fechados, formatação humana, carregados uma vez num snapshot; arquivo malformado é erro de configuração antes de qualquer porta | D-A11 |
 | Os detalhes do formato: nomes de campos, unidades com membros explícitos, horas inteiras, limites, ordem das conferências, códigos de erro e a classe do erro | especificação desta CL dentro de D-A11, com veto possível do owner |
-| Arquivos em `policies/`, no repositório da V2, publicados pelo integrador com o conteúdo de §5.4, §6.4 e §7.5 | D-A11; roadmap M1-04; decisão D do alinhamento, DECIDIDO em 2026-10-23 (o owner confirmou D5, a unidade Python `python3-14` e o soak DEV 0 em 2026-10-26, opção A, #12 §10); o `DEV.json` foi ampliado para as nove unidades do catálogo em 2026-11-10 (#122), fora do §5.4, pela exceção do owner do §14, decisão 5 |
+| Arquivos em `policies/`, no repositório da V2, publicados pelo integrador com o conteúdo de §5.4, §6.4 e §7.5 | D-A11; roadmap M1-04; decisão D do alinhamento, DECIDIDO em 2026-10-23 (o owner confirmou D5, a unidade Python `python3-14` e o soak DEV 0 em 2026-10-26, opção A, #12 §10); o `DEV.json` foi ampliado para as nove unidades do catálogo em 2026-11-10 e para as doze em 2026-11-19 (D11, #211) (#122), fora do §5.4, pela exceção do owner do §14, decisão 5 |
 | Parsing puro em `adapters/`; arquivos e relógios em `drivers/`, com as concessões por módulo da regra de fronteira publicada pelo integrador (§2.2); só `composition` e os módulos de `drivers` importam `drivers` | D-A10; decisão A do alinhamento, DECIDIDO em 2026-10-23 |
 | Produtores aceitos: só a V2 (`repository_id` 1424800881, `owner_id` 178685987) | D-A3, consequência da destruição da V1; D5 confirmada pelo owner em 2026-10-26 (opção A, #12 §10) |
 | HOM fora deste lote: a política HOM nasce desabilitada | D-A2 |
@@ -397,6 +397,8 @@ Os quatro arquivos iniciais usam indentação de dois espaços, LF, nenhum espa�
 
 **Ampliação do `DEV.json` (2026-11-10).** Por decisão do owner de 2026-11-10 (rodada 88, ponto 4), registrada no #122, o `policies/promotion/DEV.json` passou a ter as nove unidades do catálogo, cada uma com os dois membros e soak 0 (721 bytes; SHA-256 `03c51040aaf82a92437e2cedda04726670bd9ae2edfc269088cc1fa95381a0ad`). O bloco acima continua sendo o conteúdo inicial e a fixture `DEV_DOCUMENT` dos testes; `tests/contracts/test_dev_promotion_policy.py` confere o arquivo real contra o catálogo.
 
+**Ampliação do `DEV.json` (D11, 2026-11-19).** Pela D11 do owner (OWNER_DECISION 6998956195, #211), o `policies/promotion/DEV.json` passou a ter as doze unidades do catálogo: `go1-27`, `nodejs26` e `python3-15` entram, cada uma com os dois membros, na ordem canônica, e o soak continua 0. O teste do arquivo real é o mesmo.
+
 ## 6. Produtores aceitos: `policies/producers.json` (D5)
 
 ### 6.1 Esquema
@@ -647,7 +649,7 @@ Cada linha das matrizes vira um teste ou um `subTest` que confere a classe da ex
 | P02 | HOM habilitada, `[go1-26]`, soak 6 | aceita, soak de 6 h |
 | P03 | HOM inicial | `PromotionPolicy(HOM, False, (), timedelta(hours=6))` |
 | P04 | DEV com `enabled: false` e as duas unidades | aceita: desligar preserva o escopo |
-| P05 | as nove unidades, em ordem canônica, soak 8760 | aceita: teto exato |
+| P05 | todas as unidades do catálogo (nove até a D11, doze desde ela), em ordem canônica, soak 8760 | aceita: teto exato |
 | P06 | `go1-26` com `members: ["go1-26"]` (incompleta) | `UNIT_MEMBERS`, `/units/0/members` |
 | P07 | `["go1-26-dev", "go1-26"]`; `["go1-26", "go1-26", "go1-26-dev"]`; `python3-14` com `["python3-14"]`; `[]` | `UNIT_MEMBERS`, `/units/<i>/members` |
 | P08 | membro que não é texto | `WRONG_TYPE`, `/units/0/members/<j>` |
