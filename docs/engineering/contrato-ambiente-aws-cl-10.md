@@ -902,7 +902,7 @@ As saídas `settings` existem para os testes: as asserções de um `run` só alc
 ]
 ```
 
-É a única fonte dos 18 nomes na IaC (D-A8). O teste Python compara a lista, na ordem, com `distroless_factory.catalog.units.catalog_artifacts()` ([F49], VERIFICADO em `bd0a24d`); acrescentar uma unidade ao catálogo sem atualizar o arquivo quebra a suíte.
+É a única fonte dos 24 nomes na IaC (D-A8). O teste Python compara a lista, na ordem, com `distroless_factory.catalog.units.catalog_artifacts()` ([F49], VERIFICADO em `bd0a24d`); acrescentar uma unidade ao catálogo sem atualizar o arquivo quebra a suíte. Entre o #132 e a D17 (#211), um auxiliar do mesmo nome no fim do módulo de teste fazia PY-01 e PY-02 compararem o arquivo com ele mesmo; a D17 corrigiu.
 
 ### 6.7 Lock file
 
@@ -1316,7 +1316,7 @@ run I-10-athena athena get-work-group --work-group sbom_analytics
 | I-00 | identidade | `Account` `712107929769`; `Arn` igual ao do **owner** declarado na AUT-1, nunca a role única | qualquer divergência |
 | I-01 | os 4 nomes de bucket da V2 | `rc=254` e `(404)` em cada um ([F42]: erro sem corpo vira código `404`) | `403` (nome de outra conta ou sem acesso) ou `rc=0` (já existe): nunca adotado ([F16], [F54]) |
 | I-02 | buckets da V1 e lista da conta | `list-buckets` sem nenhum nome da V2 nem da V1; `rc=254` com `(404)` nos quatro nomes da V1 | bucket da V1 vivo na conta (D-A1 o presume destruído); um `403` num nome da V1 é registrado como nome tomado por terceiro, sem bloquear |
-| I-03 | repositórios ECR em `us-east-1` | nenhum dos 19 nomes da V2; os demais, registrados | qualquer `image-base-*` ou `distroless-v2-conformance`: os nomes da V1 eram os mesmos e nunca são adotados |
+| I-03 | repositórios ECR em `us-east-1` | nenhum dos 25 nomes da V2 (19 até a D11, #211); os demais, registrados | qualquer `image-base-*` ou `distroless-v2-conformance`: os nomes da V1 eram os mesmos e nunca são adotados |
 | I-04 | roles por nome e política da V1 | a role de conformidade extinta: `rc=254` e `NoSuchEntity` (não deve existir; `I-04-conformance-absent`); também nas 6 roles da V1 e na política `alric-github-repo-1360616627-ecr`. **Role única**: presente, ARN nominal exato, path `/`, duração 3600, sem boundary, uma inline de nome igual ao da role, zero managed policies; conferida **por requisito, pelo §4.10** (trust T-R1 a T-R6, classes P, TS, TE e PR). Lista completa registrada | conformance ou V1 presente; role única ausente ou com qualquer requisito do §4.10 em falha ou inconclusivo |
 | I-03-absent | nome reservado não criado | `rc=254`, `RepositoryNotFoundException` (HTTP 400); nenhum recurso com esse nome | existe, acesso negado ou ausência não comprovada |
 | I-05 | configuração de registry do ECR | registrada: tipo de scanning e regras; política de registry ausente (`RegistryPolicyNotFoundException`, PROVÁVEL); nenhuma regra de replicação, pull-through cache ou template que cubra `image-base` ou `distroless-v2` | template, replicação ou pull-through que cubra esses prefixos (P-4) |
