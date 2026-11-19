@@ -134,10 +134,13 @@ class CheckerNegativeControlTests(unittest.TestCase):
             (Path(work) / 'recipe.yaml').write_text(text, encoding='utf-8')
             return check(Path(work) / 'recipe.yaml', Path(work) / 'release')
 
-    def assertFails(self, result, code):
+    def assertFails(self, result, code, reason):
+        """The checker stops at the rule expected: its code and the reason that rule prints."""
         returned, out = result
         self.assertEqual(returned, 1, out)
-        self.assertTrue(out.splitlines()[-1].startswith(f'RESULT FAIL {code}: '), out)
+        last = out.splitlines()[-1]
+        self.assertTrue(last.startswith(f'RESULT FAIL {code}: '), out)
+        self.assertIn(reason, last)
 
     def tarball(self, unit, platform):
         version = pins(unit)['version'][0]
@@ -152,29 +155,52 @@ class CheckerNegativeControlTests(unittest.TestCase):
                            "      uri: https://dl.google.com/go/go${{package.version}}.linux-arm64.tar.gz\n"
                            f"      expected-sha256: {arm64}\n      purl-name: go\n"
                            "      purl-version: ${{package.version}}\n\n")
+            arm64_line = f'tarball go{version}.linux-arm64.tar.gz {arm64}\n'
+            given_twice = 'a line out of form or a pin given twice'
+            per_arch = 'expected one fetch per architecture and no other'
             cases = {
-                'tarball hash of the recipe': ('tarball', (f'expected-sha256: {amd64}', f'expected-sha256: {flip(amd64)}'), None),
-                'tarball hash of PINS': ('tarball', None, (f'linux-arm64.tar.gz {arm64}', f'linux-arm64.tar.gz {flip(arm64)}')),
-                'bin/go of the recipe': ('binary', (f'go_sha={go} ', f'go_sha={flip(go)} '), None),
-                'bin/gofmt of PINS': ('binary', None, (f'aarch64 bin/gofmt {gofmt}', f'aarch64 bin/gofmt {flip(gofmt)}')),
-                'second case line': ('binary', ('        *) echo', f'        x86_64) go_sha={go} gofmt_sha=x ;;\n        *) echo'), None),
-                'arm64 fetch removed': ('fetch', (arm64_block, ''), None),
-                'arm64 fetch given twice': ('fetch', (arm64_block, arm64_block + arm64_block), None),
-                'uri through the redirect': ('uri', ('uri: https://dl.google.com/go/go${{package.version}}.linux-amd64',
-                                                    'uri: https://go.dev/dl/go${{package.version}}.linux-amd64'), None),
-                'uri over http': ('uri', ('uri: https://dl.google.com/go/go${{package.version}}.linux-arm64',
-                                         'uri: http://dl.google.com/go/go${{package.version}}.linux-arm64'), None),
-                'version of the recipe': ('version', (f'version: "{version}"', 'version: "1.0.0"'), None),
-                'page of the package': ('url', ('  url: https://go.dev/dl/', '  url: https://example.invalid/'), None),
-                'tarball given twice': ('pins', None, (f'linux-arm64.tar.gz {arm64}\n',
-                                                       f'linux-arm64.tar.gz {arm64}\ntarball go{version}.linux-arm64.tar.gz {arm64}\n')),
-                'arm64 tarball absent': ('pins', None, (f'tarball go{version}.linux-arm64.tar.gz {arm64}\n', '')),
-                'hash out of form': ('pins', None, (f'x86_64 bin/go {go}', f'x86_64 bin/go {go[:-1]}')),
-                'unknown line': ('pins', None, (f'version {version}\n', f'version {version}\nsigner ABCDEF\n')),
+                'tarball hash of the recipe': ('tarball', 'x86_64: recipe ',
+                                               (f'expected-sha256: {amd64}', f'expected-sha256: {flip(amd64)}'), None),
+                'tarball hash of PINS': ('tarball', 'aarch64: recipe ', None,
+                                         (f'linux-arm64.tar.gz {arm64}', f'linux-arm64.tar.gz {flip(arm64)}')),
+                'bin/go of the recipe': ('binary', 'x86_64: the recipe does not pin', (f'go_sha={go} ', f'go_sha={flip(go)} '), None),
+                'bin/gofmt of PINS': ('binary', 'aarch64: the recipe does not pin', None,
+                                      (f'aarch64 bin/gofmt {gofmt}', f'aarch64 bin/gofmt {flip(gofmt)}')),
+                'second case line': ('binary', 'x86_64: expected one case line',
+                                     ('        *) echo', f'        x86_64) go_sha={go} gofmt_sha=x ;;\n        *) echo'), None),
+                'arm64 fetch removed': ('fetch', per_arch, (arm64_block, ''), None),
+                'arm64 fetch given twice': ('fetch', per_arch, (arm64_block, arm64_block + arm64_block), None),
+                'fetch of a third architecture': ('fetch', per_arch,
+                                                  (arm64_block, arm64_block + arm64_block.replace("'aarch64'", "'riscv64'")), None),
+                'two blocks of one architecture': ('fetch', 'x86_64: 2 blocks for this architecture',
+                                                   (arm64_block, arm64_block.replace("'aarch64'", "'x86_64'")), None),
+                'arm64 block that is not a fetch': ('fetch', 'aarch64: the block is not a fetch',
+                                                    (arm64_block, arm64_block.replace('    uses: fetch\n', '    uses: patch\n')
+                                                     + '  - name: a fetch outside the blocks\n    uses: fetch\n\n'), None),
+                'uri through the redirect': ('uri', 'x86_64: https://go.dev/dl/',
+                                             ('uri: https://dl.google.com/go/go${{package.version}}.linux-amd64',
+                                              'uri: https://go.dev/dl/go${{package.version}}.linux-amd64'), None),
+                'uri over http': ('uri', 'aarch64: http://dl.google.com/',
+                                  ('uri: https://dl.google.com/go/go${{package.version}}.linux-arm64',
+                                   'uri: http://dl.google.com/go/go${{package.version}}.linux-arm64'), None),
+                'version of the recipe': ('version', f'recipe 1.0.0, PINS {version}', (f'version: "{version}"', 'version: "1.0.0"'), None),
+                'page of the package': ('url', 'the url of the recipe is not https://go.dev/dl/',
+                                        ('  url: https://go.dev/dl/', '  url: https://example.invalid/'), None),
+                'tarball given twice': ('pins', given_twice, None, (arm64_line, arm64_line + arm64_line)),
+                'version given twice': ('pins', given_twice, None, (f'version {version}\n', f'version {version}\nversion {version}\n')),
+                'unknown line': ('pins', given_twice, None, (f'version {version}\n', f'version {version}\nsigner ABCDEF\n')),
+                'version out of form': ('pins', 'is not a Go release', None, (f'version {version}\n', 'version 1.25\n')),
+                'hash out of form': ('pins', 'is not a SHA-256', None, (f'x86_64 bin/go {go}', f'x86_64 bin/go {go[:-1]}')),
+                'arm64 tarball absent': ('pins', 'expected two tarballs', None, (arm64_line, '')),
+                'executable absent': ('pins', 'expected four binaries', None, (f'binary aarch64 bin/gofmt {gofmt}\n', '')),
+                'tarball of another platform': ('pins', f'PINS has no go{version}.linux-arm64.tar.gz', None,
+                                                (arm64_line, arm64_line.replace('linux-arm64', 'linux-riscv64'))),
+                'executable of another name': ('pins', 'PINS has no bin/go or bin/gofmt for aarch64', None,
+                                               (f'aarch64 bin/gofmt {gofmt}', f'aarch64 bin/vet {gofmt}')),
             }
-            for name, (code, recipe_edit, pins_edit) in cases.items():
+            for name, (code, reason, recipe_edit, pins_edit) in cases.items():
                 with self.subTest(unit=unit, change=name):
-                    self.assertFails(self.mutated(unit, recipe_edit, pins_edit), code)
+                    self.assertFails(self.mutated(unit, recipe_edit, pins_edit), code, reason)
 
 
 class RecipeTests(unittest.TestCase):
@@ -230,6 +256,16 @@ class RecipeTests(unittest.TestCase):
                 lines = recipe(unit).splitlines()
                 for line in expected:
                     self.assertEqual(lines.count(line), 1, line)
+
+    def test_the_license_and_the_patent_grant_are_installed(self):
+        for unit in UNITS:
+            with self.subTest(unit=unit):
+                lines = recipe(unit).splitlines()
+                for name in ('LICENSE', 'PATENTS'):
+                    line = (f'      install -D -m 0644 {name} '
+                            f'"${{{{targets.destdir}}}}/usr/share/licenses/${{{{package.name}}}}/{name}"')
+                    self.assertEqual(lines.count(line), 1, line)
+                self.assertEqual(block(recipe(unit), '  copyright:'), ['license: BSD-3-Clause'])
 
     def test_the_files_the_wolfi_package_removes_from_src(self):
         for unit in UNITS:
