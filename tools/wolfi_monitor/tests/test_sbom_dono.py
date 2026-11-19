@@ -39,7 +39,7 @@ class RealOwnerTest(unittest.TestCase):
 
     def test_every_stdlib_finding_of_the_real_report_has_the_same_owner(self):
         indice = sbom_dono.IndiceSbom(SBOMS['go1-25-dev-x86_64'])
-        vulns = [v for r in FEED['trivy']['go1-25-dev-x86_64']['Results'] for v in r['Vulnerabilities']]
+        vulns = [v for r in FEED['trivy']['go1-25-dev-x86_64']['Results'] for v in r.get('Vulnerabilities', [])]
         self.assertEqual(len([v for v in vulns if v['Severity'] == 'HIGH']), 12)
         for v in vulns:
             with self.subTest(v['VulnerabilityID']):

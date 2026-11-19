@@ -2,8 +2,14 @@
  "_procedencia": {
   "nota": "Recorte de dados reais de 2026-11-19 (#215). Caminhos locais trocados pelo nome do arquivo. Procedência: SHA-256 de cada arquivo de origem.",
   "origens": {
+   "fontes-reais/trivy/dotnet10-aarch64.json": "1db3e90359f0437f8bf43743bcc7f26ef6cded46c6a9541bb8ce11532d8fa975",
+   "fontes-reais/trivy/dotnet10-dev-aarch64.json": "de78b9c412e1f25d5f26ca4697bdebf13547fbb0fe3c91807793fbdb43a19d81",
+   "fontes-reais/trivy/dotnet10-dev-x86_64.json": "d75530d17f47749f05885abed19c97947fec541417ef9cc2b057965d354f9caa",
    "fontes-reais/trivy/dotnet10-x86_64.json": "b342f6685bc90afc7dc02911b0fb54caafa9095d9d80e9d301cf8fa7987c66c0",
+   "fontes-reais/trivy/go1-25-aarch64.json": "c8c9f813b5d596ab0053670f739777f1de355f0a801f45476bfa8a46e231fa94",
+   "fontes-reais/trivy/go1-25-dev-aarch64.json": "b8e2984df1977f137f2623598cd4c7816f25caf88f4dbff8e892a87731f00055",
    "fontes-reais/trivy/go1-25-dev-x86_64.json": "23a8cfd0cbcfb397b5420ffcadf30ad60fedc2050d706b371cdee3cf4ec8894a",
+   "fontes-reais/trivy/go1-25-x86_64.json": "f0da88f8580dcef5a5d3fe42e154debc9249797ed55f022eef6a31f9e597bd5e",
    "fontes-reais/wolfi/secdb-origens.json": "6e51bbd27fc263debb13cf54cd4a3354bda0585b19ca1fa502408d277ca00aa6",
    "relatorio-monitor-develop/relatorio.json": "c48e0efc478086b2d41d5de5dfff40befdc3d266b208cdd9ea9b8080734d63de",
    "upstream-20261119-r2/files/go-dl.json": "dff81fa9170d1a7c6a1f38b6cec38c0e3a9e67fd0354419c123ab7c8b8f3c3eb",
@@ -487,10 +493,164 @@
   }
  },
  "trivy": {
-  "dotnet10-x86_64": {
+  "dotnet10-aarch64": {
+   "ArtifactName": "sbom-aarch64.spdx.json",
+   "ArtifactType": "spdx",
+   "CreatedAt": "2026-11-19T00:55:51.055149-03:00",
+   "Metadata": {
+    "OS": {
+     "Family": "wolfi",
+     "Name": "20230201"
+    }
+   },
+   "Results": [
+    {
+     "Class": "os-pkgs",
+     "Target": "sbom-aarch64.spdx.json",
+     "Type": "wolfi",
+     "Vulnerabilities": [
+      {
+       "FixedVersion": "10.0.115-r0",
+       "InstalledVersion": "10.0.114-r1",
+       "PkgIdentifier": {
+        "PURL": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=aarch64&distro=wolfi"
+       },
+       "PkgName": "dotnet-10",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-114149"
+      },
+      {
+       "FixedVersion": "10.0.115-r0",
+       "InstalledVersion": "10.0.114-r1",
+       "PkgIdentifier": {
+        "PURL": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=aarch64&distro=wolfi"
+       },
+       "PkgName": "dotnet-10",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-118747"
+      }
+     ]
+    },
+    {
+     "Class": "lang-pkgs",
+     "Target": "",
+     "Type": "nuget"
+    }
+   ],
+   "SchemaVersion": 2,
+   "Trivy": {
+    "Version": "0.76.2"
+   }
+  },
+  "dotnet10-dev-aarch64": {
+   "ArtifactName": "sbom-aarch64.spdx.json",
+   "ArtifactType": "spdx",
+   "CreatedAt": "2026-11-19T00:55:50.94772-03:00",
+   "Metadata": {
+    "OS": {
+     "Family": "wolfi",
+     "Name": "20230201"
+    }
+   },
+   "Results": [
+    {
+     "Class": "os-pkgs",
+     "Target": "sbom-aarch64.spdx.json",
+     "Type": "wolfi",
+     "Vulnerabilities": [
+      {
+       "FixedVersion": "10.0.115-r0",
+       "InstalledVersion": "10.0.114-r1",
+       "PkgIdentifier": {
+        "PURL": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=aarch64&origin=dotnet-10"
+       },
+       "PkgName": "dotnet-10",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-114149"
+      },
+      {
+       "FixedVersion": "10.0.115-r0",
+       "InstalledVersion": "10.0.114-r1",
+       "PkgIdentifier": {
+        "PURL": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=aarch64&origin=dotnet-10"
+       },
+       "PkgName": "dotnet-10",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-118747"
+      }
+     ]
+    },
+    {
+     "Class": "lang-pkgs",
+     "Target": "",
+     "Type": "nuget",
+     "Vulnerabilities": [
+      {
+       "FixedVersion": "8.0.34, 9.0.23, 10.0.15, 11.0.0",
+       "InstalledVersion": "10.0.14",
+       "PkgIdentifier": {
+        "PURL": "pkg:nuget/Microsoft.AspNetCore.WebUtilities@10.0.14"
+       },
+       "PkgName": "Microsoft.AspNetCore.WebUtilities",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-114149"
+      },
+      {
+       "FixedVersion": "4.9.7, 5.11.7, 6.8.2, 6.11.2, 6.12.5, 6.14.3, 7.0.3, 7.3.1",
+       "InstalledVersion": "7.0.3-rc.2326",
+       "PkgIdentifier": {
+        "PURL": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326"
+       },
+       "PkgName": "NuGet.Packaging",
+       "Severity": "LOW",
+       "Status": "fixed",
+       "VulnerabilityID": "GHSA-g4vj-cjjj-v7hg"
+      },
+      {
+       "FixedVersion": "4.9.7, 5.11.7, 6.8.2, 6.11.2, 6.12.5, 6.14.3, 7.0.3, 7.3.1",
+       "InstalledVersion": "7.0.3-rc.2326",
+       "PkgIdentifier": {
+        "PURL": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326"
+       },
+       "PkgName": "NuGet.Protocol",
+       "Severity": "LOW",
+       "Status": "fixed",
+       "VulnerabilityID": "GHSA-g4vj-cjjj-v7hg"
+      },
+      {
+       "FixedVersion": "8.0.2, 9.0.24, 10.0.15, 11.0.0",
+       "InstalledVersion": "10.0.14",
+       "PkgIdentifier": {
+        "PURL": "pkg:nuget/System.Formats.Cbor@10.0.14"
+       },
+       "PkgName": "System.Formats.Cbor",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-118747"
+      }
+     ]
+    }
+   ],
+   "SchemaVersion": 2,
+   "Trivy": {
+    "Version": "0.76.2"
+   }
+  },
+  "dotnet10-dev-x86_64": {
    "ArtifactName": "sbom-x86_64.spdx.json",
    "ArtifactType": "spdx",
-   "CreatedAt": "2026-11-19T00:55:51.006018-03:00",
+   "CreatedAt": "2026-11-19T00:55:50.829579-03:00",
+   "Metadata": {
+    "OS": {
+     "Family": "wolfi",
+     "Name": "20230201"
+    }
+   },
    "Results": [
     {
      "Class": "os-pkgs",
@@ -520,6 +680,57 @@
        "VulnerabilityID": "CVE-2026-118747"
       }
      ]
+    },
+    {
+     "Class": "lang-pkgs",
+     "Target": "",
+     "Type": "nuget",
+     "Vulnerabilities": [
+      {
+       "FixedVersion": "8.0.34, 9.0.23, 10.0.15, 11.0.0",
+       "InstalledVersion": "10.0.14",
+       "PkgIdentifier": {
+        "PURL": "pkg:nuget/Microsoft.AspNetCore.WebUtilities@10.0.14"
+       },
+       "PkgName": "Microsoft.AspNetCore.WebUtilities",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-114149"
+      },
+      {
+       "FixedVersion": "4.9.7, 5.11.7, 6.8.2, 6.11.2, 6.12.5, 6.14.3, 7.0.3, 7.3.1",
+       "InstalledVersion": "7.0.3-rc.2326",
+       "PkgIdentifier": {
+        "PURL": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326"
+       },
+       "PkgName": "NuGet.Packaging",
+       "Severity": "LOW",
+       "Status": "fixed",
+       "VulnerabilityID": "GHSA-g4vj-cjjj-v7hg"
+      },
+      {
+       "FixedVersion": "4.9.7, 5.11.7, 6.8.2, 6.11.2, 6.12.5, 6.14.3, 7.0.3, 7.3.1",
+       "InstalledVersion": "7.0.3-rc.2326",
+       "PkgIdentifier": {
+        "PURL": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326"
+       },
+       "PkgName": "NuGet.Protocol",
+       "Severity": "LOW",
+       "Status": "fixed",
+       "VulnerabilityID": "GHSA-g4vj-cjjj-v7hg"
+      },
+      {
+       "FixedVersion": "8.0.2, 9.0.24, 10.0.15, 11.0.0",
+       "InstalledVersion": "10.0.14",
+       "PkgIdentifier": {
+        "PURL": "pkg:nuget/System.Formats.Cbor@10.0.14"
+       },
+       "PkgName": "System.Formats.Cbor",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-118747"
+      }
+     ]
     }
    ],
    "SchemaVersion": 2,
@@ -527,11 +738,95 @@
     "Version": "0.76.2"
    }
   },
-  "go1-25-dev-x86_64": {
+  "dotnet10-x86_64": {
    "ArtifactName": "sbom-x86_64.spdx.json",
    "ArtifactType": "spdx",
-   "CreatedAt": "2026-11-19T00:55:51.126881-03:00",
+   "CreatedAt": "2026-11-19T00:55:51.006018-03:00",
+   "Metadata": {
+    "OS": {
+     "Family": "wolfi",
+     "Name": "20230201"
+    }
+   },
    "Results": [
+    {
+     "Class": "os-pkgs",
+     "Target": "sbom-x86_64.spdx.json",
+     "Type": "wolfi",
+     "Vulnerabilities": [
+      {
+       "FixedVersion": "10.0.115-r0",
+       "InstalledVersion": "10.0.114-r1",
+       "PkgIdentifier": {
+        "PURL": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=x86_64&distro=wolfi"
+       },
+       "PkgName": "dotnet-10",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-114149"
+      },
+      {
+       "FixedVersion": "10.0.115-r0",
+       "InstalledVersion": "10.0.114-r1",
+       "PkgIdentifier": {
+        "PURL": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=x86_64&distro=wolfi"
+       },
+       "PkgName": "dotnet-10",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-118747"
+      }
+     ]
+    },
+    {
+     "Class": "lang-pkgs",
+     "Target": "",
+     "Type": "nuget"
+    }
+   ],
+   "SchemaVersion": 2,
+   "Trivy": {
+    "Version": "0.76.2"
+   }
+  },
+  "go1-25-aarch64": {
+   "ArtifactName": "sbom-aarch64.spdx.json",
+   "ArtifactType": "spdx",
+   "CreatedAt": "2026-11-19T00:55:51.284053-03:00",
+   "Metadata": {
+    "OS": {
+     "Family": "wolfi",
+     "Name": "20230201"
+    }
+   },
+   "Results": [
+    {
+     "Class": "os-pkgs",
+     "Target": "sbom-aarch64.spdx.json",
+     "Type": "wolfi"
+    }
+   ],
+   "SchemaVersion": 2,
+   "Trivy": {
+    "Version": "0.76.2"
+   }
+  },
+  "go1-25-dev-aarch64": {
+   "ArtifactName": "sbom-aarch64.spdx.json",
+   "ArtifactType": "spdx",
+   "CreatedAt": "2026-11-19T00:55:51.195314-03:00",
+   "Metadata": {
+    "OS": {
+     "Family": "wolfi",
+     "Name": "20230201"
+    }
+   },
+   "Results": [
+    {
+     "Class": "os-pkgs",
+     "Target": "sbom-aarch64.spdx.json",
+     "Type": "wolfi"
+    },
     {
      "Class": "lang-pkgs",
      "Target": "",
@@ -780,6 +1075,309 @@
        "VulnerabilityID": "CVE-2026-56857"
       }
      ]
+    },
+    {
+     "Class": "lang-pkgs",
+     "Target": "Node.js",
+     "Type": "node-pkg"
+    }
+   ],
+   "SchemaVersion": 2,
+   "Trivy": {
+    "Version": "0.76.2"
+   }
+  },
+  "go1-25-dev-x86_64": {
+   "ArtifactName": "sbom-x86_64.spdx.json",
+   "ArtifactType": "spdx",
+   "CreatedAt": "2026-11-19T00:55:51.126881-03:00",
+   "Metadata": {
+    "OS": {
+     "Family": "wolfi",
+     "Name": "20230201"
+    }
+   },
+   "Results": [
+    {
+     "Class": "os-pkgs",
+     "Target": "sbom-x86_64.spdx.json",
+     "Type": "wolfi"
+    },
+    {
+     "Class": "lang-pkgs",
+     "Target": "",
+     "Type": "gobinary",
+     "Vulnerabilities": [
+      {
+       "FixedVersion": "1.26.10, 1.27.3",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-111943"
+      },
+      {
+       "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-33818"
+      },
+      {
+       "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-39821"
+      },
+      {
+       "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-56853"
+      },
+      {
+       "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-56858"
+      },
+      {
+       "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-56859"
+      },
+      {
+       "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-56860"
+      },
+      {
+       "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-56862"
+      },
+      {
+       "FixedVersion": "1.26.9, 1.27.2",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-78667"
+      },
+      {
+       "FixedVersion": "1.26.9, 1.27.2",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-78669"
+      },
+      {
+       "FixedVersion": "1.26.9, 1.27.2",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-97031"
+      },
+      {
+       "FixedVersion": "1.26.11, 1.27.4",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "HIGH",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-97054"
+      },
+      {
+       "FixedVersion": "1.26.9, 1.27.2",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-56866"
+      },
+      {
+       "FixedVersion": "1.26.9, 1.27.2",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-78659"
+      },
+      {
+       "FixedVersion": "1.26.9, 1.27.2",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-78660"
+      },
+      {
+       "FixedVersion": "1.26.9, 1.27.2",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-78663"
+      },
+      {
+       "FixedVersion": "1.26.9, 1.27.2",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-94439"
+      },
+      {
+       "FixedVersion": "1.26.9, 1.27.2",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-94440"
+      },
+      {
+       "FixedVersion": "1.26.9, 1.27.2",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-94448"
+      },
+      {
+       "FixedVersion": "1.26.9, 1.27.2",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-97030"
+      },
+      {
+       "FixedVersion": "1.26.9, 1.27.2",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "MEDIUM",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-97032"
+      },
+      {
+       "FixedVersion": "1.26.9, 1.27.2",
+       "InstalledVersion": "1.25.12",
+       "PkgIdentifier": {
+        "PURL": "pkg:golang/stdlib@1.25.12"
+       },
+       "PkgName": "stdlib",
+       "Severity": "LOW",
+       "Status": "fixed",
+       "VulnerabilityID": "CVE-2026-56857"
+      }
+     ]
+    },
+    {
+     "Class": "lang-pkgs",
+     "Target": "Node.js",
+     "Type": "node-pkg"
+    }
+   ],
+   "SchemaVersion": 2,
+   "Trivy": {
+    "Version": "0.76.2"
+   }
+  },
+  "go1-25-x86_64": {
+   "ArtifactName": "sbom-x86_64.spdx.json",
+   "ArtifactType": "spdx",
+   "CreatedAt": "2026-11-19T00:55:51.241692-03:00",
+   "Metadata": {
+    "OS": {
+     "Family": "wolfi",
+     "Name": "20230201"
+    }
+   },
+   "Results": [
+    {
+     "Class": "os-pkgs",
+     "Target": "sbom-x86_64.spdx.json",
+     "Type": "wolfi"
     }
    ],
    "SchemaVersion": 2,

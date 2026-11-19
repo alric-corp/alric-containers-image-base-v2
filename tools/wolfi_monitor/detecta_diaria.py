@@ -9,11 +9,15 @@ D21 action:
 - ``RELEASE_NOVA``: a CRITICAL/HIGH finding whose fix is installable from Wolfi (D7 chain);
 - ``ROTA_ALTERNATIVA``: a CRITICAL/HIGH fix exists at the vendor and not in Wolfi, or Wolfi removed
   the recipe of the unit's runtime (the 72-hour count is ``dado_seletor``'s, for #216);
-- ``REGISTRAR``: no fix anywhere (keep stable, record; D21 asks for a notice after 30 days);
+- ``REGISTRAR``: no fix announced: the feed has no fixed version, or the vendor's line has no release
+  that carries it (keep stable, record; D21 asks for a notice after 30 days);
 - ``SAIDA``: the vendor no longer supports the unit's line (exit by date);
 - ``NENHUMA``: no CRITICAL/HIGH finding and a supported line;
 - ``INDETERMINADO``: an input is missing, stale or does not prove what the action needs;
 - ``SEM_RELEASE_STABLE``: the catalog unit has no release in stable in the input.
+
+A unit of the input must bring exactly its catalog members on both architectures (``cobertura``): a
+member or architecture missing, repeated or of another unit is refused, never read as "no finding".
 
 The unit's action is the first of ``PRECEDENCIA`` among its findings and triggers; every finding keeps
 its own action. The tool recommends only: no dispatch, no AWS, no write other than its two output
@@ -39,10 +43,14 @@ at the informed instant -> SAIDA; an unread vendor line, unknown support or an o
 not map -> INDETERMINADO.
 
 Not covered: the capture of the vendor documents (signature checks of node_freshness stay with the
-capture); the Python fix inside a ``_git`` snapshot after the release; the Temurin end of support
-(the Adoptium API has no date); findings below HIGH (counted, not acted on); exceptions of CL-14 §9.4.
+capture); a fix the vendor shipped while the feed announces no fixed version (the vendor is consulted
+only with the version the feed or the owner's secdb gives); the Python fix inside a ``_git`` snapshot
+after the release; the Temurin end of support (the Adoptium API has no date); findings below HIGH
+(counted, not acted on); exceptions of CL-14 §9.4.
 """
 import argparse
+import collections
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import hashlib
@@ -284,9 +292,17 @@ def achados(relatorio, trivy_esperado):
         raise EntradaInvalida(f'relatório do Trivy {versao!r}, esperado {trivy_esperado!r}')
     if relatorio.get('ArtifactType') != 'spdx':
         raise EntradaInvalida('o relatório não é de um SBOM SPDX')
+    resultados = relatorio.get('Results')
+    sistema_os = (relatorio.get('Metadata') or {}).get('OS') if isinstance(relatorio.get('Metadata'), dict) else None
+    if not isinstance(resultados, list) or not isinstance(sistema_os, dict) or sistema_os.get('Family') != 'wolfi' \
+            or not any(isinstance(r, dict) and r.get('Class') == 'os-pkgs' and r.get('Type') == 'wolfi'
+                       for r in resultados):
+        # every real report of a Wolfi SBOM, clean or not, has both; without them nothing proves the scan
+        raise EntradaInvalida('o relatório não mostra a varredura dos pacotes do Wolfi (Metadata.OS e resultado '
+                              'os-pkgs): um relatório vazio não vale como limpo')
     saida = []
     try:
-        for resultado in relatorio.get('Results') or []:
+        for resultado in resultados:
             for v in resultado.get('Vulnerabilities') or []:
                 saida.append({'id': v['VulnerabilityID'], 'pacote': v['PkgName'], 'instalada': v['InstalledVersion'],
                               'corrigida': v.get('FixedVersion') or '', 'status': v.get('Status') or '',
@@ -298,17 +314,22 @@ def achados(relatorio, trivy_esperado):
     return saida
 
 
+def sistema(relatorio):
+    """``(family, name)`` of the OS Trivy detected in the SBOM, as the report gives them (``achados`` checked it)."""
+    return relatorio['Metadata']['OS']['Family'], relatorio['Metadata']['OS'].get('Name') or ''
+
+
 # --- the classifier port ---------------------------------------------------------------------------
 class Classificador:
     """Port: the class of each finding of one member and platform, as CL-14 §9 defines (#111).
 
-    ``classificar(membro, arquitetura, itens)`` receives the member (``membro``, ``digest``, ``tag``),
-    the architecture and a tuple of findings (``id``, ``pacote``, ``instalada``, ``corrigida``, ``status``,
-    ``severidade``, ``classe_trivy``, ``tipo_trivy``) and returns, in the same order, ``(class, gap)`` with
-    the names of ``FindingClass`` and ``InstallabilityGap``.
+    ``classificar(membro, arquitetura, itens, sistema)`` receives the member (``membro``, ``digest``, ``tag``),
+    the architecture, a tuple of findings (``id``, ``pacote``, ``instalada``, ``corrigida``, ``status``,
+    ``severidade``, ``classe_trivy``, ``tipo_trivy``) and the ``(family, name)`` of the OS of the report, and
+    returns, in the same order, ``(class, gap)`` with the names of ``FindingClass`` and ``InstallabilityGap``.
     """
 
-    def classificar(self, membro, arquitetura, itens):
+    def classificar(self, membro, arquitetura, itens, sistema=('wolfi', '')):
         raise NotImplementedError
 
 
@@ -328,10 +349,10 @@ class ClassificadorCl14(Classificador):
                             for arq, (texto, sha, obtido) in sorted(indices.items()))
         self._juiz = nomes.DecScanJudge(installability=observacoes, clock=lambda: agora)
 
-    def classificar(self, membro, arquitetura, itens):
+    def classificar(self, membro, arquitetura, itens, sistema=('wolfi', '')):
         n = self._n
         imagem = n.ImageCandidate(membro['membro'], membro['digest'], n.BuildTag.parse(membro['tag']))
-        varredura = n.PlatformScan(PLATAFORMA[arquitetura], 'wolfi', '20230201', tuple(
+        varredura = n.PlatformScan(PLATAFORMA[arquitetura], sistema[0], sistema[1], tuple(
             n.ScanFinding(f'sbom-{arquitetura}.spdx.json', i['id'], i['pacote'], i['instalada'], i['corrigida'],
                           i['status'], i['severidade'], i['classe_trivy'], i['tipo_trivy']) for i in itens))
         classes = self._juiz.classify(n.Environment.DEV, imagem, (varredura,))
@@ -369,6 +390,7 @@ class Plataforma:
     arquitetura: str
     sbom: sbom_dono.IndiceSbom
     achados: tuple
+    sistema: tuple = ('wolfi', '')       # (family, name) of the OS of the Trivy report
 
 
 def _acao(wolfi, do_runtime, rota_alternativa, fornecedor):
@@ -394,7 +416,8 @@ def _acao(wolfi, do_runtime, rota_alternativa, fornecedor):
 def _no_fornecedor(linha_lida, achado, wolfi, necessaria, correcao_sem_versao):
     """The vendor side of one runtime finding."""
     if wolfi == SEM_CORRECAO:
-        return {'estado': SEM_CORRECAO, 'motivo': 'o feed não anuncia versão corrigida'}
+        return {'estado': SEM_CORRECAO,
+                'motivo': 'o feed não anuncia versão corrigida; sem versão, o fornecedor não é consultado'}
     if correcao_sem_versao is not None:
         texto = correcao_sem_versao.motivo
         if texto.startswith(sbom_dono.SO_EM_OUTRA_LINHA) or texto.startswith(sbom_dono.NAO_AFETADO):
@@ -410,7 +433,10 @@ def _no_fornecedor(linha_lida, achado, wolfi, necessaria, correcao_sem_versao):
 
 
 def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_lida, monitor, historico, agora):
-    """The findings, triggers and action of one unit; ``plataformas`` is a tuple of ``Plataforma``."""
+    """The findings, triggers and action of one unit; ``plataformas`` is a tuple of ``Plataforma``.
+
+    The coverage of the platforms (``cobertura``) is checked by ``detectar`` and by the loader before.
+    """
     fam = familia(unidade)
     if fam is None:
         return {'unidade': unidade, 'release': release, 'acao': INDETERMINADO,
@@ -431,7 +457,7 @@ def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_l
         graves = tuple(a for a in p.achados if a['severidade'] in SEVERIDADES)
         if not graves:
             continue
-        diretas = classificador.classificar(p.membro, p.arquitetura, graves)
+        diretas = classificador.classificar(p.membro, p.arquitetura, graves, sistema=p.sistema)
         if len(diretas) != len(graves):
             raise EntradaInvalida('o classificador não devolveu uma classe por achado')
         for achado, (classe, lacuna) in zip(graves, diretas):
@@ -476,7 +502,7 @@ def _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida,
         if aplicaveis:                       # the derived OS findings go to the same classifier (#111)
             pedidos = tuple({**achado, 'pacote': c.pacote, 'instalada': c.instalada, 'corrigida': c.corrigida,
                              'classe_trivy': sbom_dono.OS_PKGS, 'tipo_trivy': 'wolfi'} for c in aplicaveis)
-            classes = classificador.classificar(p.membro, p.arquitetura, pedidos)
+            classes = classificador.classificar(p.membro, p.arquitetura, pedidos, sistema=p.sistema)
             item['classes_do_dono'] = [list(c) for c in classes]
             vistas = [_DO_CL14.get(c, SEM_PROVA) for c, _ in classes]
             wolfi = next((w for w in (INSTALAVEL, NAO_INSTALAVEL) if w in vistas), SEM_PROVA)
@@ -538,13 +564,39 @@ def _receitas(runtime, monitor, historico, agora, gatilhos):
             'removidas': removidas}
 
 
+def cobertura(membros, pares):
+    """The problems of the ``(member, architecture)`` pairs of one unit against its catalog members on both
+    architectures: a pair missing, repeated, or not of this unit. Empty when the coverage is exact."""
+    esperado = {(m, a) for m in membros for a in ARQUITETURAS}
+    vistos = collections.Counter(pares)
+    problemas = []
+    for rotulo, itens in (('ausentes', sorted(esperado - set(vistos))),
+                          ('fora dos membros do catálogo', sorted(set(vistos) - esperado, key=str)),
+                          ('repetidos', sorted((p for p, n in vistos.items() if n > 1), key=str))):
+        if itens:
+            problemas.append(f'{rotulo}: ' + ', '.join(f'{m} {a}' for m, a in itens))
+    return problemas
+
+
+def _membros_do_catalogo(catalogo):
+    if not isinstance(catalogo, Mapping) or not catalogo:
+        raise EntradaInvalida('o catálogo é um mapa não vazio de unidade para os seus membros')
+    return {unidade: tuple(membros) for unidade, membros in catalogo.items()}
+
+
 def detectar(catalogo, unidades, classificador, secdb, fornecedores, monitor, historico, agora):
-    """Every catalog unit, one at a time; a unit of the input outside the catalog is refused."""
+    """Every catalog unit, one at a time; a unit outside the catalog, or one whose platforms do not cover
+    exactly its members on both architectures, is refused (``catalogo`` maps each unit to its members)."""
     if not isinstance(agora, datetime) or agora.utcoffset() != timedelta(0):
         raise EntradaInvalida('agora deve ser um instante UTC informado')
+    catalogo = _membros_do_catalogo(catalogo)
     fora = sorted(set(unidades) - set(catalogo))
     if fora:
         raise EntradaInvalida(f'unidade fora do catálogo: {", ".join(fora)}')
+    for unidade, (_, plataformas) in unidades.items():
+        problemas = cobertura(catalogo[unidade], [(p.membro['membro'], p.arquitetura) for p in plataformas])
+        if problemas:
+            raise EntradaInvalida(f'{unidade}: cobertura incompleta, {"; ".join(problemas)}')
     saida = []
     for unidade in catalogo:
         if unidade not in unidades:
@@ -607,15 +659,16 @@ def _json(dados, rotulo):
         raise EntradaInvalida(f'{rotulo}: JSON ilegível: {exc}') from None
 
 
-def carregar(caminho_manifesto, agora):
-    """The inputs of one run, each checked against the SHA-256 the manifest declares."""
+def carregar(caminho_manifesto, agora, catalogo):
+    """The inputs of one run, each checked against the SHA-256 the manifest declares, and the members of each
+    unit against the catalog (``catalogo`` maps each unit to its members)."""
     try:
-        return _carregar(caminho_manifesto, agora)
+        return _carregar(caminho_manifesto, agora, _membros_do_catalogo(catalogo))
     except (KeyError, TypeError, AttributeError) as exc:
         raise EntradaInvalida(f'manifesto ou entrada sem campo obrigatório: {type(exc).__name__}: {exc}') from None
 
 
-def _carregar(caminho_manifesto, agora):
+def _carregar(caminho_manifesto, agora, catalogo):
     base = os.path.dirname(os.path.abspath(caminho_manifesto))
     with open(caminho_manifesto, encoding='utf-8') as handle:
         m = json.load(handle)
@@ -624,8 +677,19 @@ def _carregar(caminho_manifesto, agora):
     trivy = m.get('trivy_versao')
     unidades = {}
     for u in m.get('unidades') or []:
+        unidade = u['unidade']
+        if unidade in unidades:
+            raise EntradaInvalida(f'unidade repetida no manifesto: {unidade}')
+        if unidade not in catalogo:
+            raise EntradaInvalida(f'unidade fora do catálogo: {unidade}')
+        nomes = [membro.get('membro') for membro in u['membros']]
+        if sorted(map(str, nomes)) != sorted(catalogo[unidade]):
+            raise EntradaInvalida(f'{unidade}: membros {nomes} diferem dos do catálogo {list(catalogo[unidade])}')
         plataformas = []
         for membro in u['membros']:
+            sobra = sorted(set(membro.get('plataformas') or {}) - set(ARQUITETURAS))
+            if sobra:
+                raise EntradaInvalida(f'{membro["membro"]}: arquitetura fora das do catálogo: {", ".join(sobra)}')
             for arq in ARQUITETURAS:
                 entrada = (membro.get('plataformas') or {}).get(arq)
                 if entrada is None:
@@ -641,8 +705,8 @@ def _carregar(caminho_manifesto, agora):
                 if not timedelta(0) <= idade <= IDADE_MAXIMA:
                     raise EntradaInvalida(f'Trivy {membro["membro"]} {arq}: feed de {criado} fora da janela')
                 plataformas.append(Plataforma({k: membro.get(k) for k in ('membro', 'digest', 'tag')}, arq, sbom,
-                                              tuple(achados(relatorio, trivy))))
-        unidades[u['unidade']] = (u.get('release'), tuple(plataformas))
+                                              tuple(achados(relatorio, trivy)), sistema(relatorio)))
+        unidades[unidade] = (u.get('release'), tuple(plataformas))
     secdb_doc = _json(_ler(base, m.get('secdb'), 'secdb'), 'secdb')
     secdb = {p['pkg']['name']: p['pkg'].get('secfixes') or {} for p in secdb_doc['packages']}
     chave = _ler(base, m.get('chave'), 'chave').decode('ascii')
@@ -681,10 +745,10 @@ def main(argv=None, classificador=None, catalogo=None):
         agora = _instante(args.agora)
         if os.path.exists(args.saida):
             raise EntradaInvalida(f'{args.saida} já existe')
-        entradas = carregar(args.entrada, agora)
         if catalogo is None:
             from distroless_factory.catalog.units import canonical_units
-            catalogo = tuple(u.unit_id for u in canonical_units())
+            catalogo = {u.unit_id: tuple(u.members) for u in canonical_units()}
+        entradas = carregar(args.entrada, agora, catalogo)
         if classificador is None:
             classificador = ClassificadorCl14(entradas['indices'], agora, entradas['fonte_indice'])
         resultado = detectar(catalogo, entradas['unidades'], classificador, entradas['secdb'],

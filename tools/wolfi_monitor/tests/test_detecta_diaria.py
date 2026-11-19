@@ -24,13 +24,21 @@ from tools.wolfi_monitor.tests import read_fixture
 SBOMS = json.loads(read_fixture('sbom-dono-amostra.json'))
 FEED = json.loads(read_fixture('feed-vigente-amostra.json'))
 AGORA = dd.dado_seletor.instante('2026-11-19T16:00:00Z')
-CATALOGO = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs22', 'nodejs24', 'python3-13', 'python3-14')
+CATALOGO = {u: (u, f'{u}-dev') for u in ('dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs22', 'nodejs24',
+                                         'python3-13', 'python3-14')}
+# the stable index digests of #209 (vinculo-sbom-stable.txt)
 DIGEST = {'dotnet10': 'sha256:14737df684ead1e224ead6da8a1ff2abff142360a7f12a4658d96b22423dbd73',
+          'dotnet10-dev': 'sha256:48e72a78744cf68be1bb932d707e5e12d8b781f28541217d400d87a68a35ce9e',
+          'go1-25': 'sha256:85d4b4de4b2b7e1ff4de419c9d0154392939c67e8702c8fcf6f160f169342a44',
           'go1-25-dev': 'sha256:f717f99ea8a47bd72a09b1aa6fea45080854d6bd55482b7f6875e1f375a21d41'}
 # the classes #111 (d1368cbc) gives these findings over the Wolfi index of 2026-11-19 (IR 7007479900)
+# (and the real run of the package with d1368cbc gives the same for the nuget finding and its owner)
 REAIS = {('dotnet-10', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None),
          ('stdlib', '*'): ('ANUNCIADA_SEM_PROVA', 'FORA_DA_FONTE'),
-         ('go-1.25', '1.25.13-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None)}
+         ('go-1.25', '1.25.13-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None),
+         ('Microsoft.AspNetCore.WebUtilities', '*'): ('ANUNCIADA_SEM_PROVA', 'FORA_DA_FONTE'),
+         ('aspnet-10-targeting-pack', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None)}
+PLATAFORMAS = ('x86_64', 'aarch64')
 EM_LINHA = ('CVE-2026-33818', 'CVE-2026-39821', 'CVE-2026-56853', 'CVE-2026-56858', 'CVE-2026-56859',
             'CVE-2026-56860', 'CVE-2026-56862')
 NAO_AFETADOS = ('CVE-2026-111943', 'CVE-2026-78667', 'CVE-2026-78669', 'CVE-2026-97031', 'CVE-2026-97054')
@@ -78,8 +86,9 @@ class Tabela(dd.Classificador):
     def __init__(self, tabela, padrao=None):
         self.tabela, self.padrao, self.chamadas = tabela, padrao, []
 
-    def classificar(self, membro, arquitetura, itens):
-        self.chamadas.append((membro['membro'], arquitetura, tuple((i['pacote'], i['corrigida']) for i in itens)))
+    def classificar(self, membro, arquitetura, itens, sistema=None):
+        self.chamadas.append((membro['membro'], arquitetura, tuple((i['pacote'], i['corrigida']) for i in itens),
+                              sistema))
         saida = []
         for i in itens:
             chave = (i['pacote'], i['corrigida'] if i['classe_trivy'] == 'os-pkgs' else '*')
@@ -88,10 +97,16 @@ class Tabela(dd.Classificador):
 
 
 def plataforma(chave, membro, sbom=None, trivy=None, arquitetura='x86_64'):
+    relatorio = trivy or FEED['trivy'][chave]
     return dd.Plataforma({'membro': membro, 'digest': DIGEST.get(membro, 'sha256:' + '0' * 64),
                           'tag': '191126-1600-r1-a1'}, arquitetura,
                          sbom_dono.IndiceSbom(sbom or SBOMS[chave]),
-                         tuple(dd.achados(trivy or FEED['trivy'][chave], '0.76.2')))
+                         tuple(dd.achados(relatorio, '0.76.2')), dd.sistema(relatorio))
+
+
+def completa(unidade_):
+    """Both members on both architectures, from the real fixtures of 2026-11-19."""
+    return tuple(plataforma(f'{m}-{a}', m, arquitetura=a) for m in CATALOGO[unidade_] for a in PLATAFORMAS)
 
 
 def fornecedores(**trocas):
@@ -107,8 +122,8 @@ def linha(nome, versao):
 
 
 def reais(historico=None, classificador=None):
-    unidades = {'dotnet10': ('r43075819645-a1', (plataforma('dotnet10-x86_64', 'dotnet10'),)),
-                'go1-25': ('r43077803316-a1', (plataforma('go1-25-dev-x86_64', 'go1-25-dev'),))}
+    unidades = {'dotnet10': ('r43075819645-a1', completa('dotnet10')),
+                'go1-25': ('r43077803316-a1', completa('go1-25'))}
     return dd.detectar(CATALOGO, unidades, classificador or Tabela(REAIS), FEED['secdb'], FEED['fornecedores'],
                        FEED['monitor'], historico, AGORA)
 
@@ -127,9 +142,12 @@ def sbom(*pacotes, relacoes=()):
 
 
 def trivy(*vulns, classe='os-pkgs', tipo='wolfi'):
+    resultados = [{'Target': 'x', 'Class': classe, 'Type': tipo, 'Vulnerabilities': list(vulns)}]
+    if classe != 'os-pkgs':
+        resultados.insert(0, {'Target': 'x', 'Class': 'os-pkgs', 'Type': 'wolfi'})
     return {'SchemaVersion': 2, 'Trivy': {'Version': '0.76.2'}, 'ArtifactType': 'spdx', 'ArtifactName': 'x',
-            'CreatedAt': '2026-11-19T12:00:00Z',
-            'Results': [{'Target': 'x', 'Class': classe, 'Type': tipo, 'Vulnerabilities': list(vulns)}]}
+            'CreatedAt': '2026-11-19T12:00:00Z', 'Metadata': {'OS': {'Family': 'wolfi', 'Name': '20230201'}},
+            'Results': resultados}
 
 
 def vuln(cve, pacote, instalada, corrigida, purl, severidade='HIGH'):
@@ -285,31 +303,58 @@ class FeedTest(unittest.TestCase):
         with self.assertRaises(dd.EntradaInvalida):
             dd.achados([], '0.76.2')
 
+    def test_a_report_without_the_wolfi_scan_is_not_a_clean_report(self):
+        # P3-2 of 7018227046: every real report of 19/11, clean or not, has Metadata.OS wolfi and an os-pkgs result
+        base = FEED['trivy']['go1-25-x86_64']
+        self.assertEqual((dd.achados(base, '0.76.2'), dd.sistema(base)), ([], ('wolfi', '20230201')))
+        sem_os = {k: v for k, v in base.items() if k != 'Metadata'}
+        so_linguagem = {**base, 'Results': [r for r in FEED['trivy']['go1-25-dev-x86_64']['Results']
+                                            if r['Class'] != 'os-pkgs']}
+        for nome, relatorio in {'sem Results': {k: v for k, v in base.items() if k != 'Results'},
+                                'Results vazio': {**base, 'Results': []},
+                                'Results não é lista': {**base, 'Results': {}}, 'sem Metadata.OS': sem_os,
+                                'outro sistema': {**base, 'Metadata': {'OS': {'Family': 'alpine'}}},
+                                'sem resultado os-pkgs': so_linguagem}.items():
+            with self.subTest(nome):
+                with self.assertRaises(dd.EntradaInvalida) as erro:
+                    dd.achados(relatorio, '0.76.2')
+                self.assertIn('um relatório vazio não vale como limpo', str(erro.exception))
+
 
 class RealCasesTest(unittest.TestCase):
-    """dotnet10 and go1-25 in stable on 2026-11-19, the cases #209 evaluated."""
+    """dotnet10 and go1-25 in stable on 2026-11-19, the cases #209 evaluated: both members, both architectures."""
 
     def test_every_catalog_unit_is_reported(self):
         resultado = reais()
         self.assertEqual([u['unidade'] for u in resultado['unidades']], list(CATALOGO))
         self.assertEqual(resultado['resumo'], {'dotnet10': dd.ROTA_ALTERNATIVA, 'go1-25': dd.SAIDA,
-                                               **{u: dd.SEM_RELEASE_STABLE for u in CATALOGO[2:]}})
+                                               **{u: dd.SEM_RELEASE_STABLE for u in list(CATALOGO)[2:]}})
 
     def test_dotnet10_fix_only_at_the_vendor_and_recipe_removed(self):
         u = unidade(reais({'dotnet-10': '2026-11-12T17:49:30Z'}), 'dotnet10')
-        (achado,) = u['achados']
-        self.assertEqual((achado['id'], achado['wolfi'], achado['dono'], achado['fornecedor']['estado'],
-                          achado['fornecedor']['publicada'], achado['acao']),
-                         ('CVE-2026-114149', dd.NAO_INSTALAVEL, sbom_dono.PROPRIO, dd.CORRIGIDO, '2026-11-10',
-                          dd.ROTA_ALTERNATIVA))
-        gatilhos = {g['tipo']: g for g in u['gatilhos_seletor']}
-        self.assertEqual(gatilhos['CORRECAO_SO_NO_FORNECEDOR']['prazo_72h'], 'VENCIDO')
-        self.assertEqual((gatilhos['RECEITA_REMOVIDA']['prazo_72h'], gatilhos['RECEITA_REMOVIDA']['horas_min']),
-                         ('VENCIDO', 166.175))
+        self.assertEqual(len(u['achados']), 6)               # dotnet-10 in the four platforms, the nuget in the dev
+        for achado in u['achados']:
+            self.assertEqual((achado['id'], achado['wolfi'], achado['fornecedor']['estado'],
+                              achado['fornecedor']['publicada'], achado['acao']),
+                             ('CVE-2026-114149', dd.NAO_INSTALAVEL, dd.CORRIGIDO, '2026-11-10', dd.ROTA_ALTERNATIVA))
+        nuget = [a for a in u['achados'] if a['classe_trivy'] == 'lang-pkgs']
+        self.assertEqual({(a['membro'], a['arquitetura']) for a in nuget}, {('dotnet10-dev', 'x86_64'),
+                                                                           ('dotnet10-dev', 'aarch64')})
+        for a in nuget:                                       # D23 item 6 on the real nuget finding of the dev image
+            self.assertEqual((a['pacote'], a['dono'], a['origens_dono']),
+                             ('Microsoft.AspNetCore.WebUtilities', sbom_dono.PELO_SBOM, ['dotnet-10']))
+            self.assertEqual([(c['pacote'], c['corrigida'], c['base']) for c in a['correcoes_do_dono']],
+                             [('aspnet-10-targeting-pack', '10.0.115-r0', sbom_dono.SECDB)])
+        gatilhos = [(g['tipo'], g['prazo_72h']) for g in u['gatilhos_seletor']]
+        self.assertEqual(sorted(gatilhos),
+                         [('CORRECAO_SO_NO_FORNECEDOR', 'VENCIDO')] * 6 + [('RECEITA_REMOVIDA', 'VENCIDO')])
+        remocao = next(g for g in u['gatilhos_seletor'] if g['tipo'] == 'RECEITA_REMOVIDA')
+        self.assertEqual(remocao['horas_min'], 166.175)
         self.assertEqual(u['receitas']['removidas'], [{'origem': 'dotnet-10', 'estados_receita': ['not_found'],
                                                        'remocao_estimada': ['2027-05-12']}])
-        self.assertEqual((u['acao'], u['frescor']['resultado'], u['contagem_por_severidade']),
-                         (dd.ROTA_ALTERNATIVA, 'NEWER_SECURITY_RELEASE', {'HIGH': 1, 'MEDIUM': 1}))
+        self.assertEqual((u['acao'], u['acoes'], u['frescor']['resultado'], u['contagem_por_severidade']),
+                         (dd.ROTA_ALTERNATIVA, {dd.ROTA_ALTERNATIVA: 7}, 'NEWER_SECURITY_RELEASE',
+                          {'HIGH': 6, 'LOW': 4, 'MEDIUM': 6}))
 
     def test_without_the_removal_commit_the_monitor_only_bounds_the_start(self):
         gatilho = next(g for g in unidade(reais(), 'dotnet10')['gatilhos_seletor'] if g['tipo'] == 'RECEITA_REMOVIDA')
@@ -321,32 +366,59 @@ class RealCasesTest(unittest.TestCase):
         u = unidade(reais(classificador=classificador), 'go1-25')
         self.assertEqual((u['acao'], u['fornecedor']['suportada'], u['fornecedor']['fim_suporte']),
                          (dd.SAIDA, False, '2026-08-19'))
-        self.assertEqual(u['acoes'], {dd.SAIDA: 1, dd.ROTA_ALTERNATIVA: 8, dd.REGISTRAR: 5})
-        por_id = {a['id']: a for a in u['achados']}
-        for cve in EM_LINHA:
-            a = por_id[cve]
-            self.assertEqual((a['classe_cl14'], a['lacuna_cl14'], a['dono'], a['origens_dono']),
-                             ('ANUNCIADA_SEM_PROVA', 'FORA_DA_FONTE', sbom_dono.PELO_SBOM, ['go-1.25']))
-            self.assertEqual(a['correcoes_do_dono'][0]['corrigida'], '1.25.13-r0')
-            self.assertEqual((a['wolfi'], a['fornecedor']['versao'], a['acao']),
-                             (dd.NAO_INSTALAVEL, '1.25.13', dd.ROTA_ALTERNATIVA))
-        for cve in NAO_AFETADOS:
-            a = por_id[cve]
-            self.assertEqual((a['wolfi'], a['fornecedor']['estado'], a['acao']),
-                             (dd.NAO_AFETADO, dd.SO_EM_OUTRA_LINHA, dd.REGISTRAR))
-        self.assertEqual(sum(1 for g in u['gatilhos_seletor'] if g['tipo'] == 'CORRECAO_SO_NO_FORNECEDOR'), 7)
+        self.assertEqual(u['acoes'], {dd.SAIDA: 1, dd.ROTA_ALTERNATIVA: 15, dd.REGISTRAR: 10})
+        self.assertEqual({(a['membro'], a['arquitetura']) for a in u['achados']},
+                         {('go1-25-dev', 'x86_64'), ('go1-25-dev', 'aarch64')})   # the runtime image has no Go
+        for a in u['achados']:
+            if a['id'] in EM_LINHA:
+                self.assertEqual((a['classe_cl14'], a['lacuna_cl14'], a['dono'], a['origens_dono']),
+                                 ('ANUNCIADA_SEM_PROVA', 'FORA_DA_FONTE', sbom_dono.PELO_SBOM, ['go-1.25']))
+                self.assertEqual(a['correcoes_do_dono'][0]['corrigida'], '1.25.13-r0')
+                self.assertEqual((a['wolfi'], a['fornecedor']['versao'], a['acao']),
+                                 (dd.NAO_INSTALAVEL, '1.25.13', dd.ROTA_ALTERNATIVA))
+            else:
+                self.assertIn(a['id'], NAO_AFETADOS)
+                self.assertEqual((a['wolfi'], a['fornecedor']['estado'], a['acao']),
+                                 (dd.NAO_AFETADO, dd.SO_EM_OUTRA_LINHA, dd.REGISTRAR))
+        self.assertEqual(sum(1 for g in u['gatilhos_seletor'] if g['tipo'] == 'CORRECAO_SO_NO_FORNECEDOR'), 14)
         derivadas = [c for c in classificador.chamadas if c[2] and c[2][0][0] == 'go-1.25']
-        self.assertEqual(len(derivadas), 7)                     # one derived finding per in-line CVE
+        self.assertEqual(len(derivadas), 14)                    # one derived finding per in-line CVE and platform
+        self.assertEqual({c[3] for c in classificador.chamadas}, {('wolfi', '20230201')})   # the OS of the reports
+
+    def test_incomplete_or_foreign_coverage_is_refused_never_read_as_no_finding(self):
+        # P2-1 of 7018227046: a unit without its members came out NENHUMA
+        plena = completa('go1-25')
+        self.assertEqual([(p.membro['membro'], p.arquitetura) for p in plena],
+                         [('go1-25', 'x86_64'), ('go1-25', 'aarch64'), ('go1-25-dev', 'x86_64'),
+                          ('go1-25-dev', 'aarch64')])
+        casos = {'sem membros': ((), 'ausentes: go1-25 aarch64, go1-25 x86_64, go1-25-dev aarch64, go1-25-dev x86_64'),
+                 'só o runtime': (plena[:2], 'ausentes: go1-25-dev aarch64, go1-25-dev x86_64'),
+                 'só x86_64': (plena[0::2], 'ausentes: go1-25 aarch64, go1-25-dev aarch64'),
+                 'membro repetido': (plena + plena[:1], 'repetidos: go1-25 x86_64'),
+                 'membro de outra unidade': (plena[:3] + completa('dotnet10')[:1],
+                                             'ausentes: go1-25-dev aarch64; '
+                                             'fora dos membros do catálogo: dotnet10 x86_64')}
+        for nome, (plataformas, mensagem) in casos.items():
+            with self.subTest(nome):
+                with self.assertRaises(dd.EntradaInvalida) as erro:
+                    dd.detectar(CATALOGO, {'go1-25': ('r', plataformas)}, Tabela(REAIS), FEED['secdb'],
+                                FEED['fornecedores'], FEED['monitor'], None, AGORA)
+                self.assertIn(f'go1-25: cobertura incompleta, {mensagem}', str(erro.exception))
+        self.assertEqual(dd.cobertura(CATALOGO['go1-25'], [(p.membro['membro'], p.arquitetura) for p in plena]), [])
 
     def test_unit_outside_the_catalog_and_uninformed_instant_are_refused(self):
         with self.assertRaises(dd.EntradaInvalida):
             dd.detectar(CATALOGO, {'ruby3-3': ('r', ())}, Tabela({}), {}, {}, None, None, AGORA)
         with self.assertRaises(dd.EntradaInvalida):
             dd.detectar(CATALOGO, {}, Tabela({}), {}, {}, None, None, datetime.datetime(2026, 11, 19, 16))
+        for catalogo in ((), {}, ('go1-25',)):
+            with self.subTest(catalogo):
+                with self.assertRaises(dd.EntradaInvalida):
+                    dd.detectar(catalogo, {}, Tabela({}), {}, {}, None, None, AGORA)
 
     def test_classifier_must_answer_one_class_per_finding(self):
         class Curto(dd.Classificador):
-            def classificar(self, membro, arquitetura, itens):
+            def classificar(self, membro, arquitetura, itens, sistema=None):
                 return ()
         with self.assertRaises(dd.EntradaInvalida):
             reais(classificador=Curto())
@@ -398,6 +470,23 @@ class SyntheticActionTest(unittest.TestCase):
         self.assertEqual((u['acao'], u['acoes']), (dd.RELEASE_NOVA, {dd.RELEASE_NOVA: 1, dd.REGISTRAR: 1}))
         self.assertEqual(dd.PRECEDENCIA, (dd.SAIDA, dd.ROTA_ALTERNATIVA, dd.RELEASE_NOVA, dd.INDETERMINADO,
                                           dd.REGISTRAR, dd.NENHUMA))
+
+    def test_successor_unproven_is_a_removed_recipe_too(self):
+        # P3-1 of 7018227046: the monitor escalates successor_unproven like not_found
+        for estado, acao in (('successor_unproven', dd.ROTA_ALTERNATIVA), ('not_found', dd.ROTA_ALTERNATIVA),
+                             ('successor_by_provides', dd.NENHUMA), ('subpackage', dd.NENHUMA), ('direct', dd.NENHUMA)):
+            with self.subTest(estado):
+                linha_monitor = {**JAVA_MONITOR['mapping']['rows'][0], 'recipe_state': estado,
+                                 'first_seen': '2026-11-15T00:00:00Z'}
+                u = java(monitor={'generated_at': '2026-11-19T10:39:10Z', 'mapping': {'rows': [linha_monitor]}})
+                self.assertEqual(u['acao'], acao)
+                if acao == dd.ROTA_ALTERNATIVA:
+                    self.assertEqual(u['receitas']['removidas'][0]['estados_receita'], [estado])
+                    (gatilho,) = u['gatilhos_seletor']
+                    self.assertEqual((gatilho['tipo'], gatilho['prazo_72h'], gatilho['horas_min']),
+                                     ('RECEITA_REMOVIDA', 'VENCIDO', 112.0))
+                else:
+                    self.assertEqual((u['receitas']['removidas'], u['gatilhos_seletor']), ([], []))
 
     def test_monitor_absent_or_without_the_runtime_origin_is_undetermined(self):
         self.assertEqual(java(monitor=None)['acao'], dd.INDETERMINADO)
@@ -469,14 +558,17 @@ class NoWriteTest(unittest.TestCase):
         def js(valor):
             return json.dumps(valor).encode()
         membros = []
-        for unidade_, chave, membro in (('dotnet10', 'dotnet10-x86_64', 'dotnet10'),
-                                        ('go1-25', 'go1-25-dev-x86_64', 'go1-25-dev')):
-            entrada = {'sbom': self._grava(f'{chave}-sbom.json', js(SBOMS[chave])),
-                       'trivy': self._grava(f'{chave}-trivy.json', js(FEED['trivy'][chave]))}
-            # the fixture keeps x86_64 only: the same files stand for aarch64 in this loader test
-            membros.append({'unidade': unidade_, 'release': 'r1-a1', 'membros': [
-                {'membro': membro, 'digest': DIGEST[membro], 'tag': '191126-1600-r1-a1',
-                 'plataformas': {'x86_64': entrada, 'aarch64': entrada}}]})
+        for unidade_ in ('dotnet10', 'go1-25'):               # both members on both architectures, real data
+            lista = []
+            for membro in CATALOGO[unidade_]:
+                plataformas = {}
+                for arq in PLATAFORMAS:
+                    chave = f'{membro}-{arq}'
+                    plataformas[arq] = {'sbom': self._grava(f'{chave}-sbom.json', js(SBOMS[chave])),
+                                        'trivy': self._grava(f'{chave}-trivy.json', js(FEED['trivy'][chave]))}
+                lista.append({'membro': membro, 'digest': DIGEST[membro], 'tag': '191126-1600-r1-a1',
+                              'plataformas': plataformas})
+            membros.append({'unidade': unidade_, 'release': 'r1-a1', 'membros': lista})
         indice = {arq: {**self._grava(f'apkindex-{arq}', read_fixture(f'APKINDEX-receita-ausente-{arq}.tar.gz')),
                         'obtido_em': '2026-11-19T15:00:00Z'} for arq in dd.ARQUITETURAS}
         forn = {}
@@ -503,7 +595,7 @@ class NoWriteTest(unittest.TestCase):
 
     def test_detection_and_loading_write_nothing(self):
         with escritas() as feitas:
-            entradas = dd.carregar(self.manifesto, AGORA)
+            entradas = dd.carregar(self.manifesto, AGORA, CATALOGO)
             resultado = dd.detectar(CATALOGO, entradas['unidades'], Tabela(REAIS), entradas['secdb'],
                                     entradas['fornecedores'], entradas['monitor'], entradas['historico'], AGORA)
             dd.resumo(resultado)
@@ -525,6 +617,25 @@ class NoWriteTest(unittest.TestCase):
 
     def test_cli_refuses_existing_output_and_bad_inputs_without_writing(self):
         # each case starts from the pristine manifest and must fail for its own reason (the message is pinned)
+        def membros(*nomes):
+            def troca(m):
+                pristino = {x['membro']: x for x in m['unidades'][0]['membros']}
+                m['unidades'][0]['membros'] = [{**pristino.get(n, pristino['dotnet10']), 'membro': n} for n in nomes]
+            return troca
+
+        def sem_aarch64(m):
+            del m['unidades'][0]['membros'][0]['plataformas']['aarch64']
+
+        def arquitetura_a_mais(m):
+            plataformas = m['unidades'][0]['membros'][0]['plataformas']
+            plataformas['arm'] = plataformas['aarch64']
+
+        def unidade_repetida(m):
+            m['unidades'].append(copy.deepcopy(m['unidades'][0]))
+
+        def unidade_fora(m):
+            m['unidades'][0]['unidade'] = 'ruby3-3'
+
         casos = {'saída existente': (['--saida', self.tmp.name], {}, 'já existe'),
                  'instante sem UTC': (['--agora', '2026-11-19T16:00:00'], {}, 'instante sem UTC'),
                  'SHA-256 divergente': ([], {'secdb': {'arquivo': 'secdb.json', 'sha256': '0' * 64}},
@@ -532,14 +643,25 @@ class NoWriteTest(unittest.TestCase):
                  'chave errada': ([], {'chave': self._grava('outra.pub', read_fixture('chave-teste.rsa.pub'))},
                                   'assinatura não confere'),
                  'feed fora da janela': (['--agora', '2026-11-21T16:00:00Z'], {}, 'fora da janela'),
-                 'sem SBOM do aarch64': ([], 'aarch64', 'aarch64: SBOM e relatório ausentes'),
-                 'manifesto sem campo': ([], {'unidades': [{'unidade': 'go1-25'}]}, 'sem campo obrigatório')}
+                 'sem SBOM do aarch64': ([], sem_aarch64, 'aarch64: SBOM e relatório ausentes'),
+                 'manifesto sem campo': ([], {'unidades': [{'unidade': 'go1-25'}]}, 'sem campo obrigatório'),
+                 # P2-1 of 7018227046 (membros: [] is the reviewer's reproduction)
+                 'membros vazios': ([], membros(),
+                                    "dotnet10: membros [] diferem dos do catálogo ['dotnet10', 'dotnet10-dev']"),
+                 'só o runtime': ([], membros('dotnet10'), "dotnet10: membros ['dotnet10'] diferem"),
+                 'membro de outra unidade': ([], membros('dotnet10', 'go1-25-dev'),
+                                             "dotnet10: membros ['dotnet10', 'go1-25-dev'] diferem"),
+                 'membro repetido': ([], membros('dotnet10', 'dotnet10'),
+                                     "dotnet10: membros ['dotnet10', 'dotnet10'] diferem"),
+                 'arquitetura a mais': ([], arquitetura_a_mais, 'dotnet10: arquitetura fora das do catálogo: arm'),
+                 'unidade repetida': ([], unidade_repetida, 'unidade repetida no manifesto: dotnet10'),
+                 'unidade fora do catálogo': ([], unidade_fora, 'unidade fora do catálogo: ruby3-3')}
         for nome, (args, trocas, mensagem) in casos.items():
             with self.subTest(nome):
-                if trocas == 'aarch64':
+                if callable(trocas):
                     with open(self.manifesto, encoding='utf-8') as handle:
                         m = json.load(handle)
-                    del m['unidades'][0]['membros'][0]['plataformas']['aarch64']
+                    trocas(m)
                     trocas = m
                 manifesto = self._manifesto(**trocas) if trocas else self.manifesto
                 argv = ['--entrada', manifesto, '--agora', '2026-11-19T16:00:00Z',
@@ -556,7 +678,7 @@ class NoWriteTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             codigo = dd.main(['--entrada', self.manifesto, '--agora', '2026-11-19T16:00:00Z',
                               '--saida', os.path.join(self.tmp.name, 's')],
-                             classificador=Tabela(REAIS), catalogo=CATALOGO + ('ruby3-3',))
+                             classificador=Tabela(REAIS), catalogo={**CATALOGO, 'ruby3-3': ('ruby3-3', 'ruby3-3-dev')})
         self.assertEqual(codigo, 0)                               # an absent unit is SEM_RELEASE_STABLE, not 11
         with open(self.manifesto, encoding='utf-8') as handle:
             m = json.load(handle)
@@ -614,11 +736,11 @@ class Cl14AdapterTest(unittest.TestCase):
         self.assertEqual(registro['juiz'][1](), AGORA)            # the judge's clock is the informed instant
         itens = tuple(a for a in dd.achados(FEED['trivy']['dotnet10-x86_64'], '0.76.2') if a['severidade'] == 'HIGH')
         membro = {'membro': 'dotnet10', 'digest': DIGEST['dotnet10'], 'tag': '191126-1600-r1-a1'}
-        classes = adaptador.classificar(membro, 'aarch64', itens)
+        classes = adaptador.classificar(membro, 'aarch64', itens, sistema=('wolfi', '20991231'))
         ambiente, imagem, (varredura,) = registro['classify']
         self.assertEqual((ambiente, imagem),
                          ('DEV', ('imagem', 'dotnet10', DIGEST['dotnet10'], ('tag', '191126-1600-r1-a1'))))
-        self.assertEqual(varredura[:3], ('linux/arm64', 'wolfi', '20230201'))
+        self.assertEqual(varredura[:3], ('linux/arm64', 'wolfi', '20991231'))   # the OS of the report (P3-3)
         self.assertEqual(varredura[3][0][1:], ('CVE-2026-114149', 'dotnet-10', '10.0.114-r1', '10.0.115-r0', 'fixed',
                                                'HIGH', 'os-pkgs', 'wolfi'))
         self.assertEqual(classes[0], ('ANUNCIADA_NAO_INSTALAVEL', None))
