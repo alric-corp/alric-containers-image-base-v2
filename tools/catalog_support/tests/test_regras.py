@@ -181,6 +181,23 @@ class AuthorizedChannelTest(Assertions):
         unit(document)['authorized_repositories'] = ['desconhecido']
         self.assertRefused(check(document), '.authorized_repositories[0]', 'não declarado')
 
+    def test_repository_dns_host_ignores_case_for_index_and_download(self):
+        document = load()
+        document['repositories']['publico']['url'] = 'https://Exemplo.Invalid/os'
+        for entry in arch(document, 'aarch64')['evidence']:
+            if entry['kind'] in ('index', 'download'):
+                entry['source'] = entry['source'].replace('exemplo.invalid', 'EXEMPLO.INVALID')
+        self.assertValid(check(document))
+
+    def test_dns_case_folding_preserves_other_repository_url_boundaries(self):
+        for source in ('https://outro.invalid/os/index', 'https://EXEMPLO.INVALID:443/os/index',
+                       'https://EXEMPLO.INVALID/OS/index', 'https://EXEMPLO.INVALID/osx/index',
+                       'HTTPS://EXEMPLO.INVALID/os/index'):
+            with self.subTest(source=source):
+                document = load()
+                arch(document, 'aarch64')['evidence'][0]['source'] = source
+                self.assertRefused(check(document), '.source', 'não está sob o repositório')
+
     def test_a_url_outside_the_declared_repository_is_refused(self):
         document = load()
         arch(document, 'x86_64')['evidence'][1]['source'] = 'https://exemplo.invalid/outra-distribuicao/main/x'
