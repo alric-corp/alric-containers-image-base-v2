@@ -1,0 +1,498 @@
+{
+ "schema_version": 1,
+ "scope": "official-temurin-bundled-native",
+ "decision": "D41: coverage of the libraries the Temurin JDK bundles, by version and architecture.",
+ "release": {
+  "version": "25.0.5+8",
+  "source": "https://github.com/adoptium/jdk25u/commit/7ec19fb1eda7e42498b7ee4ebde29f77aa961a1c",
+  "pins": "pipeline/release/java25/PINS"
+ },
+ "components": [
+  {
+   "name": "freetype",
+   "version": "2.14.3",
+   "version_evidence": "usr/lib/jvm/java-25-openjdk/legal/java.desktop/freetype.md",
+   "cpe": [
+    "cpe:2.3:a:freetype:freetype",
+    "cpe:2.3:a:freetype:freetype2"
+   ]
+  },
+  {
+   "name": "zlib",
+   "version": "1.3.2",
+   "version_evidence": "usr/lib/jvm/java-25-openjdk/legal/java.base/zlib.md",
+   "cpe": [
+    "cpe:2.3:a:zlib:zlib",
+    "cpe:2.3:a:gnu:zlib"
+   ]
+  },
+  {
+   "name": "libjpeg",
+   "version": "6b",
+   "version_evidence": "usr/lib/jvm/java-25-openjdk/legal/java.desktop/jpeg.md",
+   "cpe": [
+    "cpe:2.3:a:ijg:libjpeg",
+    "cpe:2.3:a:jpeg:libjpeg",
+    "cpe:2.3:a:libjpeg_project:libjpeg"
+   ]
+  },
+  {
+   "name": "giflib",
+   "version": "6.1.3",
+   "version_evidence": "usr/lib/jvm/java-25-openjdk/legal/java.desktop/giflib.md",
+   "cpe": [
+    "cpe:2.3:a:giflib_project:giflib"
+   ]
+  },
+  {
+   "name": "libpng",
+   "version": "1.6.58",
+   "version_evidence": "usr/lib/jvm/java-25-openjdk/legal/java.desktop/libpng.md",
+   "cpe": [
+    "cpe:2.3:a:libpng:libpng"
+   ]
+  },
+  {
+   "name": "lcms",
+   "version": "2.19.1",
+   "version_evidence": "usr/lib/jvm/java-25-openjdk/legal/java.desktop/lcms.md",
+   "cpe": [
+    "cpe:2.3:a:littlecms:little_cms",
+    "cpe:2.3:a:littlecms:little_cms_color_engine"
+   ]
+  }
+ ],
+ "scanner": "The image scan reads the APK database: it sees the route package, not the libraries inside the JDK, so no advisory of these components reaches it. This file is the coverage of those libraries.",
+ "queries": [
+  {
+   "component": "freetype",
+   "match": "cpe:2.3:a:freetype:freetype:2.14.3:*:*:*:*:*:*:*",
+   "total": 0,
+   "cves": [],
+   "nvd_timestamp": "2026-11-19T20:07:56.853",
+   "response_sha256": "7af34d13ed7cad2b9b74bb117bd371c540c63d500bfe3d0fa52b4162dab80897",
+   "response_bytes": 146
+  },
+  {
+   "component": "zlib",
+   "match": "cpe:2.3:a:zlib:zlib:1.3.2:*:*:*:*:*:*:*",
+   "total": 0,
+   "cves": [],
+   "nvd_timestamp": "2026-11-19T20:08:12.088",
+   "response_sha256": "4066794fbd407c348bb22444ee146aa94d5e05bc44dacc5871fa0048d75ea0f6",
+   "response_bytes": 146
+  },
+  {
+   "component": "zlib",
+   "match": "cpe:2.3:a:gnu:zlib:1.3.2:*:*:*:*:*:*:*",
+   "total": 0,
+   "cves": [],
+   "nvd_timestamp": "2026-11-19T20:08:19.557",
+   "response_sha256": "bd56c6c6aadd6e1b929fccecd581e1002a1f302da34de77d85b8c2ca86d7f936",
+   "response_bytes": 146
+  },
+  {
+   "component": "libjpeg",
+   "match": "cpe:2.3:a:ijg:libjpeg:6b:*:*:*:*:*:*:*",
+   "total": 1,
+   "cves": [
+    "CVE-2020-14152"
+   ],
+   "nvd_timestamp": "2026-11-19T20:08:34.626",
+   "response_sha256": "ef1f323b5a5d8648be98ea7d9062007228515449211395f8104294128e318d40",
+   "response_bytes": 3268
+  },
+  {
+   "component": "giflib",
+   "match": "cpe:2.3:a:giflib_project:giflib:6.1.3:*:*:*:*:*:*:*",
+   "total": 0,
+   "cves": [],
+   "nvd_timestamp": "2026-11-19T20:08:49.682",
+   "response_sha256": "5cfd182c5a5d2c50245f0fdae30104869fdaecc6711cfc0fcd0229a4b5665e37",
+   "response_bytes": 146
+  },
+  {
+   "component": "libpng",
+   "match": "cpe:2.3:a:libpng:libpng:1.6.58:*:*:*:*:*:*:*",
+   "total": 0,
+   "cves": [],
+   "nvd_timestamp": "2026-11-19T20:09:04.850",
+   "response_sha256": "7088b220d6e9201c15a56409df1602c5e38d67667949728c37fa61dcdde3b496",
+   "response_bytes": 146
+  },
+  {
+   "component": "lcms",
+   "match": "cpe:2.3:a:littlecms:little_cms_color_engine:2.19.1:*:*:*:*:*:*:*",
+   "total": 0,
+   "cves": [],
+   "nvd_timestamp": "2026-11-19T20:09:19.928",
+   "response_sha256": "0c89535a2d4e7fde64879816e215b6e43ae24afd2d23faa3a796fadacf8a2b22",
+   "response_bytes": 146
+  },
+  {
+   "component": "lcms",
+   "match": "cpe:2.3:a:littlecms:little_cms:2.19.1:*:*:*:*:*:*:*",
+   "total": 0,
+   "cves": [],
+   "nvd_timestamp": "2026-11-19T20:09:27.417",
+   "response_sha256": "15b055ebac7102971d7dadf536a12531d3dfdd94f980ab106b438416870db51c",
+   "response_bytes": 146
+  },
+  {
+   "component": "freetype",
+   "match": "cpe:2.3:a:freetype:freetype2:2.14.3:*:*:*:*:*:*:*",
+   "total": 0,
+   "cves": [],
+   "nvd_timestamp": "2026-11-19T20:10:44.036",
+   "response_sha256": "56e3f6c324bab3c739cdcf4161ce3f2c1921069f813342848f14f481d457e129",
+   "response_bytes": 146
+  },
+  {
+   "component": "libjpeg",
+   "match": "cpe:2.3:a:jpeg:libjpeg:6b:*:*:*:*:*:*:*",
+   "total": 7,
+   "cves": [
+    "CVE-2021-39514",
+    "CVE-2021-39515",
+    "CVE-2021-39516",
+    "CVE-2021-39517",
+    "CVE-2021-39518",
+    "CVE-2021-39519",
+    "CVE-2021-39520"
+   ],
+   "nvd_timestamp": "2026-11-19T20:10:51.587",
+   "response_sha256": "c4de5766e553e60578de0af8964c8bcbb19c7bdc879093436d9d49d4c161fcb4",
+   "response_bytes": 17604
+  },
+  {
+   "component": "libjpeg",
+   "match": "cpe:2.3:a:libjpeg_project:libjpeg:6b:*:*:*:*:*:*:*",
+   "total": 0,
+   "cves": [],
+   "nvd_timestamp": "2026-11-19T20:10:59.099",
+   "response_sha256": "a0dc7deee0736bb68afc68c77c1862a578c485e498f417bd3422acca53481fef",
+   "response_bytes": 146
+  }
+ ],
+ "conditions": [
+  {
+   "id": "CVE-2020-14152",
+   "component": "libjpeg",
+   "match": "cpe:2.3:a:ijg:libjpeg, versionEndExcluding 9d",
+   "component_status": "affected_by_version",
+   "product_status": "not_affected",
+   "justification": "vulnerable_code_not_present",
+   "mechanism": "The CVE is jpeg_mem_available() of jmemnobs.c ignoring max_memory_to_use, fixed in libjpeg 9d. jmemnobs.c of jdk25u 7ec19fb1eda7e42498b7ee4ebde29f77aa961a1c, the commit of the release, returns max_memory_to_use - already_allocated when max_memory_to_use is set: the behavior of 9d.",
+   "source_ids": [
+    "openjdk-jmemnobs.c",
+    "nvd-libjpeg-ijg-libjpeg"
+   ]
+  },
+  {
+   "id": "CVE-2021-39514",
+   "component": "libjpeg",
+   "match": "cpe:2.3:a:jpeg:libjpeg, versionEndIncluding 2020021",
+   "component_status": "other_product",
+   "product_status": "not_affected",
+   "justification": "component_not_present",
+   "mechanism": "The CVE is about the C++ libjpeg of thorfdbg (JPEG XT), a different project whose CPE is jpeg:libjpeg; \"6b\" matches only by version comparison. The JDK bundles the C library of IJG, and none of ACLosslessScan, SampleInterleavedLSScan, HuffmanDecoder, BlockBitmapRequester, LineBuffer is in libjavajpeg.so or libsplashscreen.so of either architecture.",
+   "source_ids": [
+    "nvd-libjpeg-jpeg-libjpeg"
+   ]
+  },
+  {
+   "id": "CVE-2021-39515",
+   "component": "libjpeg",
+   "match": "cpe:2.3:a:jpeg:libjpeg, versionEndIncluding 2020021",
+   "component_status": "other_product",
+   "product_status": "not_affected",
+   "justification": "component_not_present",
+   "mechanism": "The CVE is about the C++ libjpeg of thorfdbg (JPEG XT), a different project whose CPE is jpeg:libjpeg; \"6b\" matches only by version comparison. The JDK bundles the C library of IJG, and none of ACLosslessScan, SampleInterleavedLSScan, HuffmanDecoder, BlockBitmapRequester, LineBuffer is in libjavajpeg.so or libsplashscreen.so of either architecture.",
+   "source_ids": [
+    "nvd-libjpeg-jpeg-libjpeg"
+   ]
+  },
+  {
+   "id": "CVE-2021-39516",
+   "component": "libjpeg",
+   "match": "cpe:2.3:a:jpeg:libjpeg, versionEndIncluding 2020021",
+   "component_status": "other_product",
+   "product_status": "not_affected",
+   "justification": "component_not_present",
+   "mechanism": "The CVE is about the C++ libjpeg of thorfdbg (JPEG XT), a different project whose CPE is jpeg:libjpeg; \"6b\" matches only by version comparison. The JDK bundles the C library of IJG, and none of ACLosslessScan, SampleInterleavedLSScan, HuffmanDecoder, BlockBitmapRequester, LineBuffer is in libjavajpeg.so or libsplashscreen.so of either architecture.",
+   "source_ids": [
+    "nvd-libjpeg-jpeg-libjpeg"
+   ]
+  },
+  {
+   "id": "CVE-2021-39517",
+   "component": "libjpeg",
+   "match": "cpe:2.3:a:jpeg:libjpeg, versionEndIncluding 2020021",
+   "component_status": "other_product",
+   "product_status": "not_affected",
+   "justification": "component_not_present",
+   "mechanism": "The CVE is about the C++ libjpeg of thorfdbg (JPEG XT), a different project whose CPE is jpeg:libjpeg; \"6b\" matches only by version comparison. The JDK bundles the C library of IJG, and none of ACLosslessScan, SampleInterleavedLSScan, HuffmanDecoder, BlockBitmapRequester, LineBuffer is in libjavajpeg.so or libsplashscreen.so of either architecture.",
+   "source_ids": [
+    "nvd-libjpeg-jpeg-libjpeg"
+   ]
+  },
+  {
+   "id": "CVE-2021-39518",
+   "component": "libjpeg",
+   "match": "cpe:2.3:a:jpeg:libjpeg, versionEndIncluding 2020021",
+   "component_status": "other_product",
+   "product_status": "not_affected",
+   "justification": "component_not_present",
+   "mechanism": "The CVE is about the C++ libjpeg of thorfdbg (JPEG XT), a different project whose CPE is jpeg:libjpeg; \"6b\" matches only by version comparison. The JDK bundles the C library of IJG, and none of ACLosslessScan, SampleInterleavedLSScan, HuffmanDecoder, BlockBitmapRequester, LineBuffer is in libjavajpeg.so or libsplashscreen.so of either architecture.",
+   "source_ids": [
+    "nvd-libjpeg-jpeg-libjpeg"
+   ]
+  },
+  {
+   "id": "CVE-2021-39519",
+   "component": "libjpeg",
+   "match": "cpe:2.3:a:jpeg:libjpeg, versionEndIncluding 2020021",
+   "component_status": "other_product",
+   "product_status": "not_affected",
+   "justification": "component_not_present",
+   "mechanism": "The CVE is about the C++ libjpeg of thorfdbg (JPEG XT), a different project whose CPE is jpeg:libjpeg; \"6b\" matches only by version comparison. The JDK bundles the C library of IJG, and none of ACLosslessScan, SampleInterleavedLSScan, HuffmanDecoder, BlockBitmapRequester, LineBuffer is in libjavajpeg.so or libsplashscreen.so of either architecture.",
+   "source_ids": [
+    "nvd-libjpeg-jpeg-libjpeg"
+   ]
+  },
+  {
+   "id": "CVE-2021-39520",
+   "component": "libjpeg",
+   "match": "cpe:2.3:a:jpeg:libjpeg, versionEndIncluding 2020021",
+   "component_status": "other_product",
+   "product_status": "not_affected",
+   "justification": "component_not_present",
+   "mechanism": "The CVE is about the C++ libjpeg of thorfdbg (JPEG XT), a different project whose CPE is jpeg:libjpeg; \"6b\" matches only by version comparison. The JDK bundles the C library of IJG, and none of ACLosslessScan, SampleInterleavedLSScan, HuffmanDecoder, BlockBitmapRequester, LineBuffer is in libjavajpeg.so or libsplashscreen.so of either architecture.",
+   "source_ids": [
+    "nvd-libjpeg-jpeg-libjpeg"
+   ]
+  }
+ ],
+ "caveats": [
+  {
+   "id": "version-match",
+   "text": "The NVD queries match by version (virtualMatchString). A CVE with no CPE configuration yet, or filed under another product name, is not listed."
+  },
+  {
+   "id": "harfbuzz",
+   "text": "HarfBuzz 14.2.0 is bundled too (libfontmanager.so), as in the openjdk of Wolfi; D41 does not ask for it and it is not assessed here."
+  },
+  {
+   "id": "sbom-checksum",
+   "text": "The signed Adoptium SBOMs have a valid signature by the pinned key, but their SHA-256 differs from the checksum the API gives for them; they are kept as evidence of FreeType only, through the signature."
+  }
+ ],
+ "validity": "Exact bytes only. Any other Temurin release brings other native libraries and needs a new assessment, reviewed, before the gate lets the unit through.",
+ "sources": [
+  {
+   "id": "adoptium-sbom-aarch64",
+   "url": "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5%2B8/OpenJDK25U-sbom_aarch64_linux_hotspot_25.0.5_8.json",
+   "bytes": 179886,
+   "sha256": "965962f1987f9cb2f1d69f199992f14bcef57e1d517d33be83dfbc5b2be104b1"
+  },
+  {
+   "id": "adoptium-sbom-x64",
+   "url": "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5%2B8/OpenJDK25U-sbom_x64_linux_hotspot_25.0.5_8.json",
+   "bytes": 177494,
+   "sha256": "881f8e5cd7b9640d68b1d688933fc5ef32c49633c891406e8c4a5344208e3975"
+  },
+  {
+   "id": "nvd-freetype-freetype-freetype",
+   "url": "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe%3A2.3%3Aa%3Afreetype%3Afreetype%3A2.14.3%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A",
+   "bytes": 146,
+   "sha256": "7af34d13ed7cad2b9b74bb117bd371c540c63d500bfe3d0fa52b4162dab80897"
+  },
+  {
+   "id": "nvd-freetype-freetype-freetype2",
+   "url": "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe%3A2.3%3Aa%3Afreetype%3Afreetype2%3A2.14.3%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A",
+   "bytes": 146,
+   "sha256": "56e3f6c324bab3c739cdcf4161ce3f2c1921069f813342848f14f481d457e129"
+  },
+  {
+   "id": "nvd-giflib-giflib_project-giflib",
+   "url": "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe%3A2.3%3Aa%3Agiflib_project%3Agiflib%3A6.1.3%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A",
+   "bytes": 146,
+   "sha256": "5cfd182c5a5d2c50245f0fdae30104869fdaecc6711cfc0fcd0229a4b5665e37"
+  },
+  {
+   "id": "nvd-lcms-littlecms-little_cms",
+   "url": "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe%3A2.3%3Aa%3Alittlecms%3Alittle_cms%3A2.19.1%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A",
+   "bytes": 146,
+   "sha256": "15b055ebac7102971d7dadf536a12531d3dfdd94f980ab106b438416870db51c"
+  },
+  {
+   "id": "nvd-lcms-littlecms-little_cms_color_engine",
+   "url": "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe%3A2.3%3Aa%3Alittlecms%3Alittle_cms_color_engine%3A2.19.1%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A",
+   "bytes": 146,
+   "sha256": "0c89535a2d4e7fde64879816e215b6e43ae24afd2d23faa3a796fadacf8a2b22"
+  },
+  {
+   "id": "nvd-libjpeg-ijg-libjpeg",
+   "url": "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe%3A2.3%3Aa%3Aijg%3Alibjpeg%3A6b%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A",
+   "bytes": 3268,
+   "sha256": "ef1f323b5a5d8648be98ea7d9062007228515449211395f8104294128e318d40"
+  },
+  {
+   "id": "nvd-libjpeg-jpeg-libjpeg",
+   "url": "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe%3A2.3%3Aa%3Ajpeg%3Alibjpeg%3A6b%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A",
+   "bytes": 17604,
+   "sha256": "c4de5766e553e60578de0af8964c8bcbb19c7bdc879093436d9d49d4c161fcb4"
+  },
+  {
+   "id": "nvd-libjpeg-libjpeg_project-libjpeg",
+   "url": "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe%3A2.3%3Aa%3Alibjpeg_project%3Alibjpeg%3A6b%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A",
+   "bytes": 146,
+   "sha256": "a0dc7deee0736bb68afc68c77c1862a578c485e498f417bd3422acca53481fef"
+  },
+  {
+   "id": "nvd-libpng-libpng-libpng",
+   "url": "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe%3A2.3%3Aa%3Alibpng%3Alibpng%3A1.6.58%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A",
+   "bytes": 146,
+   "sha256": "7088b220d6e9201c15a56409df1602c5e38d67667949728c37fa61dcdde3b496"
+  },
+  {
+   "id": "nvd-zlib-gnu-zlib",
+   "url": "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe%3A2.3%3Aa%3Agnu%3Azlib%3A1.3.2%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A",
+   "bytes": 146,
+   "sha256": "bd56c6c6aadd6e1b929fccecd581e1002a1f302da34de77d85b8c2ca86d7f936"
+  },
+  {
+   "id": "nvd-zlib-zlib-zlib",
+   "url": "https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe%3A2.3%3Aa%3Azlib%3Azlib%3A1.3.2%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A%3A%2A",
+   "bytes": 146,
+   "sha256": "4066794fbd407c348bb22444ee146aa94d5e05bc44dacc5871fa0048d75ea0f6"
+  },
+  {
+   "id": "openjdk-jmemnobs.c",
+   "url": "https://raw.githubusercontent.com/adoptium/jdk25u/7ec19fb1eda7e42498b7ee4ebde29f77aa961a1c/src/java.desktop/share/native/libjavajpeg/jmemnobs.c",
+   "bytes": 3012,
+   "sha256": "cb16512ed2df808bbef1015d9a95928defe5d332e8516b8f13b796ec849a2e53",
+   "content_b64": "LyoKICogcmVzZXJ2ZWQgY29tbWVudCBibG9jawogKiBETyBOT1QgUkVNT1ZFIE9SIEFMVEVSIQogKi8KLyoKICogam1lbW5vYnMuYwogKgogKiBDb3B5cmlnaHQgKEMpIDE5OTItMTk5NiwgVGhvbWFzIEcuIExhbmUuCiAqIFRoaXMgZmlsZSBpcyBwYXJ0IG9mIHRoZSBJbmRlcGVuZGVudCBKUEVHIEdyb3VwJ3Mgc29mdHdhcmUuCiAqIEZvciBjb25kaXRpb25zIG9mIGRpc3RyaWJ1dGlvbiBhbmQgdXNlLCBzZWUgdGhlIGFjY29tcGFueWluZyBSRUFETUUgZmlsZS4KICoKICogVGhpcyBmaWxlIHByb3ZpZGVzIGEgcmVhbGx5IHNpbXBsZSBpbXBsZW1lbnRhdGlvbiBvZiB0aGUgc3lzdGVtLQogKiBkZXBlbmRlbnQgcG9ydGlvbiBvZiB0aGUgSlBFRyBtZW1vcnkgbWFuYWdlci4gIFRoaXMgaW1wbGVtZW50YXRpb24KICogYXNzdW1lcyB0aGF0IG5vIGJhY2tpbmctc3RvcmUgZmlsZXMgYXJlIG5lZWRlZDogYWxsIHJlcXVpcmVkIHNwYWNlCiAqIGNhbiBiZSBvYnRhaW5lZCBmcm9tIG1hbGxvYygpLgogKiBUaGlzIGlzIHZlcnkgcG9ydGFibGUgaW4gdGhlIHNlbnNlIHRoYXQgaXQnbGwgY29tcGlsZSBvbiBhbG1vc3QgYW55dGhpbmcsCiAqIGJ1dCB5b3UnZCBiZXR0ZXIgaGF2ZSBsb3RzIG9mIG1haW4gbWVtb3J5IChvciB2aXJ0dWFsIG1lbW9yeSkgaWYgeW91IHdhbnQKICogdG8gcHJvY2VzcyBiaWcgaW1hZ2VzLgogKiBOb3RlIHRoYXQgdGhlIG1heF9tZW1vcnlfdG9fdXNlIG9wdGlvbiBpcyBpZ25vcmVkIGJ5IHRoaXMgaW1wbGVtZW50YXRpb24uCiAqLwoKI2RlZmluZSBKUEVHX0lOVEVSTkFMUwojaW5jbHVkZSAiamluY2x1ZGUuaCIKI2luY2x1ZGUgImpwZWdsaWIuaCIKI2luY2x1ZGUgImptZW1zeXMuaCIgICAgICAgICAgICAvKiBpbXBvcnQgdGhlIHN5c3RlbS1kZXBlbmRlbnQgZGVjbGFyYXRpb25zICovCgojaWZuZGVmIEhBVkVfU1RETElCX0ggICAgICAgICAgIC8qIDxzdGRsaWIuaD4gc2hvdWxkIGRlY2xhcmUgbWFsbG9jKCksZnJlZSgpICovCmV4dGVybiB2b2lkICogbWFsbG9jIEpQUCgoc2l6ZV90IHNpemUpKTsKZXh0ZXJuIHZvaWQgZnJlZSBKUFAoKHZvaWQgKnB0cikpOwojZW5kaWYKCgovKgogKiBNZW1vcnkgYWxsb2NhdGlvbiBhbmQgZnJlZWluZyBhcmUgY29udHJvbGxlZCBieSB0aGUgcmVndWxhciBsaWJyYXJ5CiAqIHJvdXRpbmVzIG1hbGxvYygpIGFuZCBmcmVlKCkuCiAqLwoKR0xPQkFMKHZvaWQgKikKanBlZ19nZXRfc21hbGwgKGpfY29tbW9uX3B0ciBjaW5mbywgc2l6ZV90IHNpemVvZm9iamVjdCkKewogIHJldHVybiAodm9pZCAqKSBtYWxsb2Moc2l6ZW9mb2JqZWN0KTsKfQoKR0xPQkFMKHZvaWQpCmpwZWdfZnJlZV9zbWFsbCAoal9jb21tb25fcHRyIGNpbmZvLCB2b2lkICogb2JqZWN0LCBzaXplX3Qgc2l6ZW9mb2JqZWN0KQp7CiAgZnJlZShvYmplY3QpOwp9CgoKLyoKICogIkxhcmdlIiBvYmplY3RzIGFyZSB0cmVhdGVkIHRoZSBzYW1lIGFzICJzbWFsbCIgb25lcy4KICogTkI6IGFsdGhvdWdoIHdlIGluY2x1ZGUgRkFSIGtleXdvcmRzIGluIHRoZSByb3V0aW5lIGRlY2xhcmF0aW9ucywKICogdGhpcyBmaWxlIHdvbid0IGFjdHVhbGx5IHdvcmsgaW4gODB4ODYgc21hbGwvbWVkaXVtIG1vZGVsOyBhdCBsZWFzdCwKICogeW91IHByb2JhYmx5IHdvbid0IGJlIGFibGUgdG8gcHJvY2VzcyB1c2VmdWwtc2l6ZSBpbWFnZXMgaW4gb25seSA2NEtCLgogKi8KCkdMT0JBTCh2b2lkIEZBUiAqKQpqcGVnX2dldF9sYXJnZSAoal9jb21tb25fcHRyIGNpbmZvLCBzaXplX3Qgc2l6ZW9mb2JqZWN0KQp7CiAgcmV0dXJuICh2b2lkIEZBUiAqKSBtYWxsb2Moc2l6ZW9mb2JqZWN0KTsKfQoKR0xPQkFMKHZvaWQpCmpwZWdfZnJlZV9sYXJnZSAoal9jb21tb25fcHRyIGNpbmZvLCB2b2lkIEZBUiAqIG9iamVjdCwgc2l6ZV90IHNpemVvZm9iamVjdCkKewogIGZyZWUob2JqZWN0KTsKfQoKCi8qCiAqIFRoaXMgcm91dGluZSBjb21wdXRlcyB0aGUgdG90YWwgbWVtb3J5IHNwYWNlIGF2YWlsYWJsZSBmb3IgYWxsb2NhdGlvbi4KICovCgpHTE9CQUwoc2l6ZV90KQpqcGVnX21lbV9hdmFpbGFibGUgKGpfY29tbW9uX3B0ciBjaW5mbywgc2l6ZV90IG1pbl9ieXRlc19uZWVkZWQsCiAgICAgICAgICAgICAgICAgICAgc2l6ZV90IG1heF9ieXRlc19uZWVkZWQsIHNpemVfdCBhbHJlYWR5X2FsbG9jYXRlZCkKewogIGlmIChjaW5mby0+bWVtLT5tYXhfbWVtb3J5X3RvX3VzZSkKICAgIHJldHVybiBjaW5mby0+bWVtLT5tYXhfbWVtb3J5X3RvX3VzZSAtIGFscmVhZHlfYWxsb2NhdGVkOwoKICAvKiBIZXJlIHdlIHNheSwgIndlIGdvdCBhbGwgeW91IHdhbnQgYnVkISIgKi8KICByZXR1cm4gbWF4X2J5dGVzX25lZWRlZDsKfQoKCi8qCiAqIEJhY2tpbmcgc3RvcmUgKHRlbXBvcmFyeSBmaWxlKSBtYW5hZ2VtZW50LgogKiBTaW5jZSBqcGVnX21lbV9hdmFpbGFibGUgYWx3YXlzIHByb21pc2VkIHRoZSBtb29uLAogKiB0aGlzIHNob3VsZCBuZXZlciBiZSBjYWxsZWQgYW5kIHdlIGNhbiBqdXN0IGVycm9yIG91dC4KICovCgpHTE9CQUwodm9pZCkKanBlZ19vcGVuX2JhY2tpbmdfc3RvcmUgKGpfY29tbW9uX3B0ciBjaW5mbywgYmFja2luZ19zdG9yZV9wdHIgaW5mbywKICAgICAgICAgICAgICAgICAgICAgICAgIGxvbmcgdG90YWxfYnl0ZXNfbmVlZGVkKQp7CiAgRVJSRVhJVChjaW5mbywgSkVSUl9OT19CQUNLSU5HX1NUT1JFKTsKfQoKCi8qCiAqIFRoZXNlIHJvdXRpbmVzIHRha2UgY2FyZSBvZiBhbnkgc3lzdGVtLWRlcGVuZGVudCBpbml0aWFsaXphdGlvbiBhbmQKICogY2xlYW51cCByZXF1aXJlZC4gIEhlcmUsIHRoZXJlIGlzbid0IGFueS4KICovCgpHTE9CQUwoc2l6ZV90KQpqcGVnX21lbV9pbml0IChqX2NvbW1vbl9wdHIgY2luZm8pCnsKICByZXR1cm4gMDsgICAgICAgICAgICAgICAgICAgICAvKiBqdXN0IHNldCBtYXhfbWVtb3J5X3RvX3VzZSB0byAwICovCn0KCkdMT0JBTCh2b2lkKQpqcGVnX21lbV90ZXJtIChqX2NvbW1vbl9wdHIgY2luZm8pCnsKICAvKiBubyB3b3JrICovCn0K"
+  }
+ ],
+ "subjects": {
+  "x86_64": {
+   "temurin_version": "25.0.5+8",
+   "jdk_tarball": "OpenJDK25U-jdk_x64_linux_hotspot_25.0.5_8.tar.gz",
+   "jdk_tarball_sha256": "68982529869257d0ee6b824ec5aa270ff8b118bb438670da0b97ebdab178d7fb",
+   "files": [
+    {
+     "path": "usr/lib/jvm/java-25-openjdk/lib/libfreetype.so",
+     "sha256": "65d7116d7751e43c1152f791c63b3e61ad0800398ed3b00e8bf028203b1b25b5",
+     "gnu_build_id": "196f047cd7f652fa1dcaef57d7f03d2bc981cefb",
+     "components": [
+      "freetype"
+     ]
+    },
+    {
+     "path": "usr/lib/jvm/java-25-openjdk/lib/libjavajpeg.so",
+     "sha256": "72bdbaa90caf10ece6cc299f5f0f1bf9e6f2a0a8d7ba3d2c8b86e9d03c79fa7d",
+     "gnu_build_id": "9d838f587f8d62ccb2853faf22602be56b0d920e",
+     "components": [
+      "libjpeg"
+     ]
+    },
+    {
+     "path": "usr/lib/jvm/java-25-openjdk/lib/libjli.so",
+     "sha256": "c8e3d4f8d6c577db436ca390fd3dcb5487f1d43f81f60aabdbda80b13f2d4d8e",
+     "gnu_build_id": "28c449608fefafe78d4498601124faea9bcd0076",
+     "components": [
+      "zlib"
+     ]
+    },
+    {
+     "path": "usr/lib/jvm/java-25-openjdk/lib/liblcms.so",
+     "sha256": "9d9b1cb669d34e2d6f361d280685cbe8f7f51d178d1fe6f093123125d4b3d4c6",
+     "gnu_build_id": "fde8f01aa6e56657db38c7a352a41fd4111f19df",
+     "components": [
+      "lcms"
+     ]
+    },
+    {
+     "path": "usr/lib/jvm/java-25-openjdk/lib/libsplashscreen.so",
+     "sha256": "a27c075c3580c8107ade6ef2e236a74755764ad92e1790fdbbc83c01d0f67c65",
+     "gnu_build_id": "14d84429a481eed2652daeb39d99682a5cb5d3a5",
+     "components": [
+      "zlib",
+      "libjpeg",
+      "giflib",
+      "libpng"
+     ]
+    },
+    {
+     "path": "usr/lib/jvm/java-25-openjdk/lib/libzip.so",
+     "sha256": "2d2dca90819a74081e9374879f462961cd87ec30093bbc38e6e4285d7ed5cd35",
+     "gnu_build_id": "208e85bd64d46af6806a5db648bcc383dafeeb67",
+     "components": [
+      "zlib"
+     ]
+    }
+   ],
+   "note": "The JRE package carries the same bytes: jlink copies them from the JDK (D38)."
+  },
+  "aarch64": {
+   "temurin_version": "25.0.5+8",
+   "jdk_tarball": "OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5_8.tar.gz",
+   "jdk_tarball_sha256": "bb5b2ded252f21c6090cf780b0a408ad0d83bbb557e702955643557f13231880",
+   "files": [
+    {
+     "path": "usr/lib/jvm/java-25-openjdk/lib/libfreetype.so",
+     "sha256": "1013ee875408a025c669fcb65760385c9af70dbeeeae56d569ee069e8555d0a7",
+     "gnu_build_id": "b475ddb8c710f721b92662fbcf955f9daacf2608",
+     "components": [
+      "freetype"
+     ]
+    },
+    {
+     "path": "usr/lib/jvm/java-25-openjdk/lib/libjavajpeg.so",
+     "sha256": "78c30730126e99dcf386d615527abe677dca0e463bf9b2fd41943ea35a828a47",
+     "gnu_build_id": "597497f535edc208917bd738b48cf18943cf705a",
+     "components": [
+      "libjpeg"
+     ]
+    },
+    {
+     "path": "usr/lib/jvm/java-25-openjdk/lib/libjli.so",
+     "sha256": "26ef851ccd06b8f117e659089b9da31251f1451117702840e6adc7c4bb3c3104",
+     "gnu_build_id": "ca516d33d4701e1587a4f94fdccba43c1c32e739",
+     "components": [
+      "zlib"
+     ]
+    },
+    {
+     "path": "usr/lib/jvm/java-25-openjdk/lib/liblcms.so",
+     "sha256": "62f574cdf6b604d7a9dcfe36a8c8eda23bd5759cd2b5c9b7ddd071840d60c569",
+     "gnu_build_id": "b6c7777c120ae38568798f2731588325e5ea9be8",
+     "components": [
+      "lcms"
+     ]
+    },
+    {
+     "path": "usr/lib/jvm/java-25-openjdk/lib/libsplashscreen.so",
+     "sha256": "0a66559d28d4797ae1c30fdb62053ffa5d3d011abec80e414f6146a6f5ec8549",
+     "gnu_build_id": "e0464b46eb7dfc893b4f7f1e32038ad03efd7686",
+     "components": [
+      "zlib",
+      "libjpeg",
+      "giflib",
+      "libpng"
+     ]
+    },
+    {
+     "path": "usr/lib/jvm/java-25-openjdk/lib/libzip.so",
+     "sha256": "a8e3c4577224641b614a01ed3fea9dc8dc7a33f71de8a260e7f0d33347499211",
+     "gnu_build_id": "60d5e180faa2fb09f82fb0d53fbaec6e7ef15f2b",
+     "components": [
+      "zlib"
+     ]
+    }
+   ],
+   "note": "The JRE package carries the same bytes: jlink copies them from the JDK (D38)."
+  }
+ }
+}
