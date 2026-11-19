@@ -33,12 +33,21 @@ from distroless_factory.composition import (
 )
 from distroless_factory.lifecycle.identity import BuildTag, ProducerIdentity, ReleaseId, ReleaseRef, UnitId
 from distroless_factory.lifecycle.model import Environment, ImageCandidate, Release
-from tests.reference_ecr.model import FakeWorld, Hypotheses
-from tests.reference_s3.model import FakeBucket
-from tests.unit.adapters.ecr_model_transport import EcrModelTransport, Publisher, image_document, index_document, sha256
-from tests.unit.adapters.model_transport import ModelTransport
 
 ROOT = Path(__file__).resolve().parents[1]
+# The fixtures of tests/ come from this checkout, as the build_tests step of the CI does; appended, so the
+# installed package keeps first place. Without it, the module imports only when another one put the root
+# on the path before it, which depends on the order of discovery.
+if str(ROOT) not in sys.path:
+    sys.path.append(str(ROOT))
+
+from tests.reference_ecr.model import FakeWorld, Hypotheses
+from tests.reference_s3.model import FakeBucket
+from tests.unit.adapters.ecr_model_transport import (
+    EcrModelTransport, Publisher, image_document, index_document, sha256,
+)
+from tests.unit.adapters.model_transport import ModelTransport
+
 SCRIPT = ROOT / 'pipeline/scripts/consumer_smoke_dev.py'
 SPEC = importlib.util.spec_from_file_location('consumer_smoke_dev', SCRIPT)
 reader = importlib.util.module_from_spec(SPEC)
