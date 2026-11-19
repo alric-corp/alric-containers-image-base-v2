@@ -1753,5 +1753,132 @@ class VerifierPinsTests(unittest.TestCase):
                 self.assertFalse(hasattr(composition, name))
 
 
+class ScriptedEcr(FakeEcrTransport):
+    """An ECR transport of the test: every repository conforms unless ``outcomes`` says otherwise.
+
+    ``outcomes`` maps a repository name to a StorageError (raised) or to the tag mutability the
+    answer reports. Each call is recorded; nothing here reaches ECR (CL-13 §10.2 is not claimed).
+    """
+
+    def __init__(self, region, account, outcomes=None):
+        super().__init__(region)
+        self.account, self.outcomes, self.described = account, outcomes or {}, []
+
+    def describe_repository(self, registry_id, repository):
+        from distroless_factory.adapters.ecr_registry import DescribedRepository, RepositoryDescription
+        self.described.append(repository)
+        outcome = self.outcomes.get(repository, 'IMMUTABLE_WITH_EXCLUSION')
+        if isinstance(outcome, Exception):
+            raise outcome
+        arn = f'arn:aws:ecr:{self.region}:{registry_id}:repository/{repository}'
+        return RepositoryDescription((DescribedRepository(registry_id, repository, arn, outcome,
+                                                          (('WILDCARD', 'stable'),)),), None)
+
+
+class EcrAws(FakeAws):
+    """FakeAws whose ECR transport is scripted and kept, to count what the default backend asks."""
+
+    def __init__(self, *args, outcomes=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.outcomes, self.transports = outcomes or {}, []
+
+    def ecr_transport(self, session, configuration):
+        self.calls.append(('ecr_transport', session))
+        self.transports.append(ScriptedEcr(configuration.region, configuration.account, self.outcomes))
+        return self.transports[-1]
+
+
+class DefaultRegistryBackendTests(unittest.TestCase):
+    """CO-08 slice 2 through the real compose -> destination() path (CL-13 §1.3, §4.1, §13.1).
+
+    The default registry backend is the DEV one: HOM is the future extension of CL-13 §1.3, so a
+    HOM plan needs the registry injected. What the default reads is the 18 repositories of the
+    catalog, one DescribeRepositories each, only when destination() runs. The ECR transport is
+    scripted; this proves the composition, not ECR (the hosted conformance is KI-10).
+    """
+
+    def names(self):
+        from distroless_factory.adapters.ecr_registry import image_base_repositories
+        from distroless_factory.catalog.units import catalog_artifacts
+        return tuple(name for _, name in image_base_repositories(catalog_artifacts()))
+
+    def registry_check(self, outcomes=None):
+        workspace = Workspace(self)
+        aws = EcrAws(outcomes=outcomes)
+        found = compose(invocation(workspace.config), aws=aws).destination()
+        checks = [item for item in found if item.check == 'registry-repositories']
+        self.assertEqual(len(checks), 1)
+        return checks[0], aws.transports[0]
+
+    def assert_summary(self, detail):
+        names = self.names()
+        self.assertEqual(len(names), 18)
+        self.assertIn(f'checked {len(names)} of {len(names)} catalog repositories: ' + ', '.join(names), detail)
+
+    # R1: the default registry backend serves DEV only.
+    def test_hom_refuses_the_default_registry_before_any_transport(self):
+        for table in (None, {'releases': lambda s, c: BackendParts(World().ports.releases),
+                             'verifier': lambda s, c: BackendParts(World().ports.verifier)}):
+            with self.subTest(injected=sorted(table or ())):
+                workspace = Workspace(self, HOM_TEXT)
+                aws = EcrAws(HOM_ANSWER, policy=HOM_POLICY)
+                with self.assertRaisesRegex(ConfigurationError, r'no backend for registry \(CL-13\)'):
+                    compose(invocation(workspace.config, environment=HOM), aws=aws, backends=table)
+                self.assertEqual((aws.calls, aws.transports), ([], []))
+
+    def test_hom_with_an_injected_registry_still_composes_without_any_ecr_call(self):
+        workspace = Workspace(self, HOM_TEXT)
+        aws = EcrAws(HOM_ANSWER, policy=HOM_POLICY)
+        result = compose(invocation(workspace.config, environment=HOM), aws=aws, backends=backends(World()))
+        self.assertEqual([item.check for item in result.destination()],
+                         ['records-bucket-versioning', 'records-bucket-policy', 'registry-repositories'])
+        self.assertEqual(aws.transports, [])
+
+    def test_dev_assembly_reads_nothing_and_reads_the_catalog_names_at_destination(self):
+        workspace = Workspace(self)
+        aws = EcrAws()
+        result = compose(invocation(workspace.config), aws=aws)
+        transport = aws.transports[0]
+        self.assertEqual(transport.described, [])
+        result.destination()
+        self.assertEqual(transport.described, list(self.names()))
+
+    # R2: the detail carries the whole checked scope, then the findings in order, then the result.
+    def test_passed_detail_summarises_the_catalog(self):
+        found, transport = self.registry_check()
+        self.assertEqual(found.result, CheckResult.PASSED)
+        self.assertEqual(found.permission, 'ecr:DescribeRepositories')
+        self.assert_summary(found.detail)
+        self.assertEqual(transport.described, list(self.names()))
+
+    def test_access_denied_detail_has_the_scope_then_the_finding(self):
+        names = self.names()
+        denied = StorageError(400, 'AccessDeniedException', 'not authorized')
+        found, transport = self.registry_check({names[7]: denied})
+        self.assertEqual(found.result, CheckResult.NOT_CONCLUDED)
+        self.assert_summary(found.detail)
+        self.assertIn(f'{names[7][len("image-base-"):]}: DescribeRepositories', found.detail)
+        self.assertIn('AccessDeniedException', found.detail)
+        self.assertEqual(len(transport.described), 18)
+
+    def test_divergence_detail_has_the_scope_and_the_findings_in_order(self):
+        names = self.names()
+        outcomes = {names[12]: 'MUTABLE', names[3]: 'MUTABLE', names[9]: StorageError(500, 'ServerException', 'x')}
+        found, _ = self.registry_check(outcomes)
+        self.assertEqual(found.result, CheckResult.FAILED)
+        self.assert_summary(found.detail)
+        positions = [found.detail.index(f'{names[index][len("image-base-"):]}: DescribeRepositories')
+                     for index in (3, 9, 12)]
+        self.assertEqual(positions, sorted(positions))
+        self.assertGreater(positions[0], found.detail.index(names[-1]))   # the summary comes first
+        self.assertIn('imageTagMutability is MUTABLE', found.detail)
+
+    def test_every_finding_is_reported_once_with_the_summary_once(self):
+        names = self.names()
+        found, _ = self.registry_check({names[0]: 'MUTABLE'})
+        self.assertEqual(found.detail.count('catalog repositories'), 1)
+        self.assertEqual(found.detail.count('DescribeRepositories'), 1)
+
+
 if __name__ == '__main__':
     unittest.main()
