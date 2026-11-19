@@ -235,6 +235,16 @@ class WorkflowContractTests(unittest.TestCase):
                         self.assertNotIn('vars.', json.dumps(s))
             self.assertFalse(set(DOC['jobs'][job].get('env', {})) & set(IDENTIFIERS))
 
+    def test_the_identifiers_come_only_from_secrets_and_only_where_needed(self):
+        """The id of 02236ee1 is kept, so no test id is removed. D33 revoked the secrets of D15, so this test now holds
+        the revocation itself: no step, job or expression reads a secret. Where the variables go is the test above."""
+        self.assertEqual(re.findall(r'secrets\.[A-Za-z0-9_]+', _code(TEXT)), [])
+        for job in ('smoke', 'summary'):
+            self.assertNotIn('secrets.', json.dumps(DOC['jobs'][job].get('env', {})))
+            for s in DOC['jobs'][job]['steps']:
+                with self.subTest(job=job, step=s['name']):
+                    self.assertNotIn('secrets.', json.dumps(s))
+
     def test_each_mutant_of_a_guard_is_refused(self):
         smoke_concurrency = 'concurrency:\n  group: factory-v2-consumer-smoke-DEV\n  cancel-in-progress: false\n  queue: max\n'
         mutants = {
