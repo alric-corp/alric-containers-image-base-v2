@@ -396,7 +396,7 @@ class MatrixPTests(PolicyCase):
 
     def test_p05_all_nine_units_and_the_exact_ceiling(self):
         items = [unit_item(unit) for unit in ALL_UNITS]
-        self.assertEqual(len(items), 9)
+        self.assertEqual(len(items), 12)   # twelve since D11 (#211); the name keeps the ID of the base
         for environment, make in ((DEV, dev), (HOM, hom)):
             with self.subTest(environment=environment):
                 policy = decode_promotion(f'promotion/{environment}.json', environment,
@@ -438,7 +438,7 @@ class MatrixPTests(PolicyCase):
                          C.DUPLICATE_UNIT, '/units/2/unit')
 
     def test_p11_unknown_unit(self):
-        for unit in ('go1-27', 'go1-26-dev', 'Go1-26', '', 'go1-26 ', 'python3-14-dev'):
+        for unit in ('go1-24', 'go1-26-dev', 'Go1-26', '', 'go1-26 ', 'python3-14-dev'):
             with self.subTest(unit=unit):
                 self.dev_refused(dev(units=[{'unit': unit, 'members': ['go1-26', 'go1-26-dev']}]), C.UNKNOWN_UNIT,
                                  '/units/0/unit')
@@ -516,8 +516,8 @@ class MatrixPTests(PolicyCase):
 
     def test_edge_order_inside_a_unit(self):
         # unknown field, then the type and value of unit, then members, then repetition and order
-        self.dev_refused(dev(units=[{'unit': 'go1-27', 'members': 1, 'x': 0}]), C.UNKNOWN_FIELD, '/units/0')
-        self.dev_refused(dev(units=[{'unit': 'go1-27', 'members': 1}]), C.UNKNOWN_UNIT, '/units/0/unit')
+        self.dev_refused(dev(units=[{'unit': 'go1-24', 'members': 1, 'x': 0}]), C.UNKNOWN_FIELD, '/units/0')
+        self.dev_refused(dev(units=[{'unit': 'go1-24', 'members': 1}]), C.UNKNOWN_UNIT, '/units/0/unit')
         self.dev_refused(dev(units=[{'unit': 'go1-26', 'members': [1]}]), C.WRONG_TYPE, '/units/0/members/0')
         self.dev_refused(dev(units=[unit_item('python3-14'), unit_item('go1-26', ['go1-26'])]),
                          C.UNIT_MEMBERS, '/units/1/members')

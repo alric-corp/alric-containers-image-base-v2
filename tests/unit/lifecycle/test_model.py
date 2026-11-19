@@ -62,7 +62,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_full_catalog_release_has_nine_units(self):
         release = Release(REF, 'b' * 40, tuple(image(name, n) for n, name in enumerate(catalog_artifacts(), 1)))
-        self.assertEqual(len(release.units), 9)
+        self.assertEqual(len(release.units), 12)   # twelve since D11 (#211); the name keeps the ID
 
     def test_partial_pair_duplicates_and_emptiness_are_refused(self):
         for images in ((image('go1-26', 1),), (image('go1-26', 1), image('go1-26', 1)), ()):

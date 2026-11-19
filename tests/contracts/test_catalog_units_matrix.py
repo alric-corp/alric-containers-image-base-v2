@@ -157,7 +157,8 @@ class CatalogUnitsMatrixTests(unittest.TestCase):
 
     def test_the_catalog_has_nine_units_of_two_members(self):
         # The owner's criterion names the catalog the matrix must cover: nine units, two members each.
-        self.assertEqual([len(unit.members) for unit in canonical_units()], [2] * 9)
+        # Twelve units since D11 (#211); the name keeps the ID of the base.
+        self.assertEqual([len(unit.members) for unit in canonical_units()], [2] * 12)
 
     def test_a_unit_outside_the_promotion_policy_is_not_promoted(self):
         # A copy of policies/ with one unit taken out of promotion/DEV.json: that unit is registered
