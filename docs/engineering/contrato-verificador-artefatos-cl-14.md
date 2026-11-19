@@ -6,7 +6,7 @@
 | Base | `011df7c0ba902780f02eb7bd29963443c00ccaf0` (develop de 2026-11-08), para o código citado. A versão anterior deste arquivo é o blob `e98b52fe77da76643e0823ee4c64d3f530fbf4f1`; a parte da CL-09 aplica-se sobre o blob `0681b126ea9d2b920a3ca41f9cc60a8b72c8c1c6` (`a12e256`). **Incremento 3:** base `79872ae23d6c01f443ab26e2073d68c8067769cf`, citada no §9 |
 | Autoria | **Incremento 1:** GitHub Copilot (decisão D-R1 de 2026-10-31). **§8, §9 e §9bis anteriores:** Kiro, na J2 (`9f26889`, `ec0666a`, `0f52397`, `19dd794` e `ec86798`), sem revisão de incremento. **Esta republicação:** Claude Code, sessão D, pelo pedido 6729796064 do #25. **Parte da CL-09:** Claude Code, sessão D, pelo pedido 6732221148 do #25. **Incremento 3:** Claude sessão 6, pela designação 6999672511 do #111 |
 | Revisão | Kiro Worker que não implementou: o Codex está indisponível, e o owner designou o substituto (decisão D-2). O critério 5 do #25 vale por incremento, no SHA exato |
-| Decisões que regem | **#25:** D-R1; P-1 = A (6610353493); P-2 = forma 1 (6613019891); L-20 em leitura estrita (6614952482 e 6620568022); D-1, D-4, D-5, D-8 e D-9 (6729727988); D-3 (6732207165); aceite de `a12e256` (6732200966); decisões da parte da CL-09 (6732206859). **#10:** DEC-35 e DEC-23 (6703600644); opção B do E5/E1 (6706700756). **#17 (CL-09):** aceite em `879b339` (6731578194, sobre o PASS 6731488885); decisões 6729723431; D-P1, D-P2 e D-P3 (6731215783), com a D-P3 também no digest divergente (6732206239). **#64:** escopo da parte 2 da KI-20 (6731217731 e 6732205940). **Mensagem do owner à sessão D, de 2026-11-08:** D-2. **#111:** D12 (6999671185) e a designação 6999672511 |
+| Decisões que regem | **#25:** D-R1; P-1 = A (6610353493); P-2 = forma 1 (6613019891); L-20 em leitura estrita (6614952482 e 6620568022); D-1, D-4, D-5, D-8 e D-9 (6729727988); D-3 (6732207165); aceite de `a12e256` (6732200966); decisões da parte da CL-09 (6732206859). **#10:** DEC-35 e DEC-23 (6703600644); opção B do E5/E1 (6706700756). **#17 (CL-09):** aceite em `879b339` (6731578194, sobre o PASS 6731488885); decisões 6729723431; D-P1, D-P2 e D-P3 (6731215783), com a D-P3 também no digest divergente (6732206239). **#64:** escopo da parte 2 da KI-20 (6731217731 e 6732205940). **Mensagem do owner à sessão D, de 2026-11-08:** D-2. **#111:** D12 (6999671185), a designação 6999672511 e a D23 (7011386740), que responde à Pergunta 7007474157 |
 | Cobertura | **Critério 2:** conteúdo (incremento 1 e §4) e forma no relatório, a seção `verifier` da CL-09 (§4.3 a §4.6). **Critério 1 e restante do critério 4:** este incremento, em DEV. **Critério 3:** incremento 3, proposto no §9 |
 | Referências a código | `arquivo:linha` no commit `011df7c0`, com `src/distroless_factory/` omitido. Os workflows e `pipeline/` aparecem pelo caminho completo. Onde o código diverge deste texto, o §12 diz qual vence e por qual decisão |
 | Fora do Git | Nenhuma decisão do owner foi inventada. Onde a decisão falta, o texto diz **PENDENTE** |
@@ -24,7 +24,7 @@
 9. **Em DEV, o confinamento é a opção B** (decisão D-1): pré-busca por digest e ferramentas sem rede e sem credencial. Uma execução que receba segredo é recusada. HOM e recovery decidem quando chegarem (§9bis).
 10. Os modos de token não implementados ficam no contrato, marcados como tal (decisão D-9, §8.5).
 11. Nenhuma situação de ferramenta, de registry ou de entrada termina na saída 70 da barreira da CL-09: cada uma produz uma evidência que a barreira aceita. A saída 70 fica para defeito de código (§4.6).
-12. **Classes do scan em DEV (incremento 3, proposto):** toda vulnerabilidade é `SEM_CORRECAO`, `ANUNCIADA_INSTALAVEL`, `ANUNCIADA_NAO_INSTALAVEL`, `ANUNCIADA_SEM_PROVA` ou `EXCECAO_VIGENTE`, detectada por fonte, data e arquitetura. CRITICAL e HIGH reprovam em `ANUNCIADA_INSTALAVEL` e `ANUNCIADA_SEM_PROVA`; o efeito de `ANUNCIADA_NAO_INSTALAVEL` é escolha do Owner, e o vigente é reprovar. Evidência ausente nunca relaxa (§9).
+12. **Classes do scan em DEV (incremento 3, proposto):** toda vulnerabilidade é `SEM_CORRECAO`, `ANUNCIADA_INSTALAVEL`, `ANUNCIADA_NAO_INSTALAVEL`, `ANUNCIADA_SEM_PROVA` ou `EXCECAO_VIGENTE`, detectada por fonte, data e arquitetura. CRITICAL e HIGH reprovam em `ANUNCIADA_INSTALAVEL` e `ANUNCIADA_SEM_PROVA`; `ANUNCIADA_NAO_INSTALAVEL` reprova salvo exceção vigente do Owner (D23). Evidência ausente nunca relaxa (§9).
 
 ## 1. Escopo e limites
 
@@ -55,7 +55,7 @@
 ### 1.2 Fora (não decidido nem antecipado aqui)
 
 - **Depende da emenda da CL-09,** no pedido de acompanhamento dela, junto com o "verificador ausente" (#25, 6732206859), sem texto provisório aqui: a conferência do `UpdatedAt` pela barreira (§4.6).
-- **Do incremento 3, com o Owner:** o efeito de `ANUNCIADA_NAO_INSTALAVEL`, a fonte e a cobertura das exceções, a produção da observação de instalabilidade (NOVO-11, MAP-01) e os parâmetros de tempo (§9.1).
+- **Do incremento 3, decidido pela D23 e entregue em outro item:** a produção da observação de instalabilidade (NOVO-11, MAP-01, numa fatia da KI-20 depois do #18 e do #211), a leitura do arquivo de exceções na composição, a seção de scan no relatório (X-16) e o mapeamento de componentes de linguagem pelo SBOM (#215) (§9.1).
 - **Mecanismo de confinamento, identidade aceita e tokens em HOM e recovery:** decidem quando chegarem (decisão D-1). Aqui só ficam os requisitos que qualquer alternativa terá de cumprir (§9bis.4).
 - **O workflow que assina.** O `sign-dev.yml` em develop é a fonte factual da identidade e das attestations deste incremento, e a CL-15 continua sendo o contrato do build por unidade (decisão D-3, #25 6732207165). A L-20 não se aplica a ele (decisão D-8). O que dependeria da CL-15 (#23) está marcado no §8.1.
 - Política de exceções e VEX; `--ignore-unfixed`; regras de liberação; adoção da política da V1 como política provisória da V2. Nenhuma foi decidida e nenhuma é pressuposta.
@@ -460,6 +460,7 @@ A implementação (KI-20) deve provar, offline e com ferramentas e transporte si
 | K-13 | Exceção de outro ambiente, artefato, vulnerabilidade ou pacote: reprova, com `SEM_EXCECAO` | Exceção casada só pela vulnerabilidade |
 | K-14 | Composição de DEV (`DecScanJudge()`, sem fonte): veredito igual ao da J2 em 144 combinações | Veredito que muda sem fonte |
 | K-15 | Ordem de versões igual à do `go-apk-version` nos 728 vetores da biblioteca | Comparação por texto ou por números soltos |
+| K-16 | Arquivo de exceções (D23): lido só com o mesmo ambiente, o esquema 1, as chaves exatas e instantes `Z`; qualquer outra forma é recusada por inteiro | Exceção de outro ambiente lida; documento parcial aceito |
 
 Cada contraprova é um teste que falha se a regra for violada. Mutantes mínimos que a revisão pode exigir:
 - trocar digest por tag;
@@ -477,7 +478,7 @@ Cada contraprova é um teste que falha se a regra for violada. Mutantes mínimos
 - dar `TOOL_ABSENT` com uma versão divergente lida;
 - preencher o `digest` da base com o registro do workflow;
 - omitir a tag de build da identidade;
-- no incremento 3: ler a ausência de fonte como não instalável; usar a observação de outra arquitetura; aceitar observação vencida; procurar componente de linguagem no índice; aceitar lista de versões; aplicar exceção de outra plataforma, vencida ou fora da (c); mudar o efeito vigente.
+- no incremento 3: ler a ausência de fonte como não instalável; usar a observação de outra arquitetura; aceitar observação vencida; procurar componente de linguagem no índice; aceitar lista de versões; aplicar exceção de outra plataforma, vencida ou fora da (c); mudar o efeito vigente; ler exceção de outro ambiente.
 
 ## 7. Mapa dos critérios de aceite (aceite parcial)
 
@@ -485,7 +486,7 @@ Cada contraprova é um teste que falha se a regra for violada. Mutantes mínimos
 | --- | --- | --- |
 | 1. Identidade de assinatura (lista aceita só V2, emissor e workflow) | **Proposto neste incremento**, em DEV. Em HOM e recovery não é coberto (decisão D-1). O que dependeria da CL-15 está no §8.1 | §8.1 a §8.3, §6 (I-1 a I-3, A-1 a A-4) |
 | 2. Versões de cosign, Trivy e da base no relatório do verificador | **Coberto** no conteúdo e na leitura (incremento 1, com o `UpdatedAt` obrigatório pela decisão D-5). **Proposto nesta parte** na forma: a seção `verifier` da CL-09, pelo canal de evidência (§4.3 a §4.6). Só um relatório real com `channel` `PROVIDED` comprova; `NOT_PROVIDED` não comprova | §4, §6 (V-1 a V-6, R-1 a R-8) |
-| 3. Status fechado de "sem correção", "anunciada não instalável" e "exceção vigente" | **Proposto no incremento 3**, em DEV: uma classe fechada por achado e o efeito no veredito. O registro num relatório depende da X-16 (§9.5), e o efeito de `ANUNCIADA_NAO_INSTALAVEL` é escolha do Owner (§9.4) | §9, §6 (K-1 a K-15) |
+| 3. Status fechado de "sem correção", "anunciada não instalável" e "exceção vigente" | **Proposto no incremento 3**, em DEV: uma classe fechada por achado e o efeito no veredito. O registro num relatório é a X-16, que a D23 mandou para a CL-09 e a KI-20 (§9.5). O efeito de `ANUNCIADA_NAO_INSTALAVEL` é o da D23 (§9.4) | §9, §6 (K-1 a K-16) |
 | 4. Nenhum segredo em argumento, log ou arquivo (M3-11) | **Incremento 1** para o acesso ao registry e o scan; **proposto neste incremento** para assinatura, attestations e tokens por modo, em DEV. Em HOM e recovery fica PENDENTE. A prova real é a M3-11 (§5.4) | §5, §8.4, §8.5, §9bis, §6 (S, E, T, C, M) |
 | 5. Revisão independente com PASS | **Por incremento**, no SHA exato. O revisor deste incremento é um Kiro Worker (decisão D-2). Não é dado por este documento | cabeçalho |
 
@@ -601,7 +602,7 @@ Pelos fatos do §13:
 
 ## 9. Incremento 3 — classes dos achados e tratamento do `SCAN` (DEC-23, só DEV)
 
-> **Proposto neste incremento** (#111, designação 6999672511, sob a D12 6999671185). Substitui o §9 escrito na J2, que a decisão D-4 deixou não revisado até aqui. PASS não é aceite: a integração depende da revisão independente e do aceite do Owner da parte de política (D12). As referências a código deste §9 são do commit `79872ae23d6c01f443ab26e2073d68c8067769cf` (base); o código novo é citado pelo nome.
+> **Proposto neste incremento** (#111, designação 6999672511, sob a D12 6999671185). Substitui o §9 escrito na J2, que a decisão D-4 deixou não revisado até aqui. PASS não é aceite. A parte de política foi decidida pela D23, e a integração vem depois do PASS do Kiro Worker e do fim da janela do piloto python3-13 (D12 e D23). As referências a código deste §9 são do commit `79872ae23d6c01f443ab26e2073d68c8067769cf` (base); o código novo é citado pelo nome.
 
 ### 9.1 Decisão, alcance e o que este incremento não decide
 
@@ -616,12 +617,17 @@ Pelos fatos do §13:
 
 **Segredo confirmado** (premissa da J2, mantida): é todo achado de `Results[].Secrets` do Trivy pinado, depois das regras embutidas dele. A Fábrica não rejulga o achado e nunca lê `Match` nem `Code`. O scan usa `--scanners vuln,secret`.
 
-**Não decidido aqui, com o Owner** (lição 1; cada regra abaixo vale para todas as alternativas, ou diz qual pressupõe):
-- o efeito de `ANUNCIADA_NAO_INSTALAVEL` (§9.4, alternativas (a), (b) e (c));
-- a fonte, o formato e a cobertura das exceções (§9.3 e §9.4);
-- quem produz a observação de instalabilidade na promoção, e quando: é a fatia NOVO-11, e a MAP-01 decide se ela entra na KI-20 (#35) ou sai em entrega separada (§9.6);
-- os dois parâmetros propostos: a idade máxima da observação (6 horas) e a vigência máxima de uma exceção (30 dias).
-- Continuam fora: VEX, `--ignore-unfixed`, HOM, produção e recovery, e a adoção da política da V1.
+**Decidido pelo Owner na [D23](https://github.com/alric-corp/alric-containers-image-base-v2/issues/111#issuecomment-7011386740)**, sobre a Pergunta 7007474157, com as recomendações da sessão 6:
+1. **MAP-01:** opção (a). A observação de instalabilidade é produzida numa fatia da KI-20 (#35), depois do #18 e do #211. Até lá, a composição de DEV não injeta observação.
+2. **Efeito de `ANUNCIADA_NAO_INSTALAVEL`:** opção (c), `REPROVA_SALVO_EXCECAO` (§9.4).
+3. **Exceções:** em `policies/scan-exceptions/<ambiente>.json`, registradas pelo Conductor a partir de OWNER_DECISION, só para `ANUNCIADA_NAO_INSTALAVEL` (§9.3).
+4. **Tempo:** a observação vale por 6 horas, e uma exceção dura no máximo 30 dias.
+5. **X-16:** opção (a), uma seção de scan no relatório, com contagem por classe (§9.5).
+6. **Componentes de linguagem:** ficam como no §9.6. O mapeamento do achado de linguagem para o APK dono pelo SBOM entra no escopo do #215.
+
+A integração do #111 vem depois do PASS do Kiro Worker e do fim da janela do piloto (D23).
+
+**Continuam fora:** VEX, `--ignore-unfixed`, HOM, produção e recovery, e a adoção da política da V1.
 
 ### 9.2 As classes fechadas
 
@@ -642,8 +648,8 @@ Toda vulnerabilidade de todo relatório recebe exatamente uma classe (`FindingCl
 | Classe | Fonte | Data | Arquitetura |
 | --- | --- | --- | --- |
 | `SEM_CORRECAO` | O relatório do Trivy pinado sobre a base identificada, com versão e `UpdatedAt` (§4.2, decisão D-5) | O `UpdatedAt` da base, registrado (§4) | A plataforma do relatório, que o verificador confere contra o `ImageConfig` antes do juízo |
-| `ANUNCIADA_*` | Uma `InstallabilityObservation` por arquitetura: o índice de pacotes, com origem, distribuição, arquitetura APK, instante, SHA-256 do arquivo e as versões de cada pacote. Ela é injetada; o juízo não lê rede nem arquivo | O instante da observação vale se `0 ≤ agora − observado ≤ 6 horas` (proposta) | A arquitetura APK da plataforma: `linux/amd64` dá `x86_64`, e `linux/arm64` ou `linux/arm64/v8` dá `aarch64` |
-| `EXCECAO_VIGENTE` | Um `ScanException` do Owner: ambiente, artefato, plataforma, vulnerabilidade, pacote, início, fim e o id do OWNER_DECISION. Só é lido na alternativa (c) | `início ≤ agora < fim`, com no máximo 30 dias entre os dois (proposta) | A plataforma da exceção é igual à do relatório |
+| `ANUNCIADA_*` | Uma `InstallabilityObservation` por arquitetura: o índice de pacotes, com origem, distribuição, arquitetura APK, instante, SHA-256 do arquivo e as versões de cada pacote. Ela é injetada; o juízo não lê rede nem arquivo | O instante da observação vale se `0 ≤ agora − observado ≤ 6 horas` (D23) | A arquitetura APK da plataforma: `linux/amd64` dá `x86_64`, e `linux/arm64` ou `linux/arm64/v8` dá `aarch64` |
+| `EXCECAO_VIGENTE` | Um `ScanException` do Owner, lido de `policies/scan-exceptions/<ambiente>.json` (D23): ambiente, artefato, plataforma, vulnerabilidade, pacote, início, fim e o id do OWNER_DECISION. Só é lido na alternativa (c) | `início ≤ agora < fim`, com no máximo 30 dias entre os dois (D23) | A plataforma da exceção é igual à do relatório |
 
 **Ausências na fonte do `SEM_CORRECAO`.** Já estavam cobertas e não mudam: base não identificada dá `Indeterminate` (V-3), e relatório de outra plataforma dá `Indeterminate` (§2.3). Com o Trivy 0.76.2, um pacote do sistema do Wolfi nunca dá `SEM_CORRECAO`, porque o detector só lê advisories corrigidas (§13, T7). A classe aparece em componentes de linguagem.
 
@@ -664,6 +670,11 @@ Sem lacuna, a classe sai da comparação de versões: `ANUNCIADA_INSTALAVEL` se 
 
 Com mais de uma em vigor, vale a de menor id de decisão.
 
+**O arquivo de exceções** (D23, item 3) é `policies/scan-exceptions/<ambiente>.json`. O Conductor o escreve a partir de um OWNER_DECISION. A forma é `{"schema": 1, "environment": "<ambiente>", "exceptions": [...]}`, e cada exceção tem exatamente `artifact`, `platform`, `vulnerability_id`, `package`, `valid_from`, `valid_until` e `decision`. Os instantes são escritos `AAAA-MM-DDThh:mm:ssZ`, e `decision` é o id do comentário. O leitor é `scan_exceptions_from_document`, que é puro.
+- Um documento de outro ambiente (lição 8), de outro esquema, com chave a mais ou a menos, ou com exceção inválida é recusado por inteiro.
+- Quem liga o arquivo trata a recusa como `FONTE_INDISPONIVEL`: nenhuma exceção é lida, e nada relaxa.
+- A ligação do arquivo na composição de DEV ainda não existe. Ela vem com a fatia da KI-20 da MAP-01, e até lá vale `FONTE_INDISPONIVEL`.
+
 **O instante** é um por chamada, lido do relógio injetado (CL-08). Só é lido quando há uma fonte. O juízo continua puro: sem I/O, e sem ler o relógio do sistema.
 
 ### 9.4 Efeito no veredito de `SCAN` da promoção (DEV)
@@ -673,17 +684,17 @@ Com mais de uma em vigor, vale a de menor id de decisão.
 | `ANUNCIADA_INSTALAVEL` | Reprova (DEC-23) | Registra |
 | `ANUNCIADA_SEM_PROVA` | Reprova (DEC-23, como julgado desde a J2) | Registra |
 | `SEM_CORRECAO` | Registra (DEC-23) | Registra |
-| `ANUNCIADA_NAO_INSTALAVEL` | **Alternativa do Owner:** (a) `REPROVA`; (b) `REGISTRA`; (c) `REPROVA_SALVO_EXCECAO` | Registra |
+| `ANUNCIADA_NAO_INSTALAVEL` | Reprova, salvo exceção vigente (D23: (c) `REPROVA_SALVO_EXCECAO`). As outras alternativas eram (a) `REPROVA`; (b) `REGISTRA`; (c) `REPROVA_SALVO_EXCECAO` | Registra |
 | `EXCECAO_VIGENTE` | Registra (só existe na (c)) | — |
 
 Segredo confirmado reprova. Uma tupla de scans vazia ou de outro tipo não satisfaz.
 
-**Em vigor em DEV: (a) `REPROVA`** (`NOT_INSTALLABLE_EFFECT_IN_FORCE`). É o veredito de hoje. Mudar exige mudança de código revista, e a composição de DEV nunca passa outro valor.
+**Em vigor em DEV: (c) `REPROVA_SALVO_EXCECAO`** (`NOT_INSTALLABLE_EFFECT_IN_FORCE`), pela D23. Mudar exige mudança de código revista, e a composição de DEV nunca passa outro valor.
 
-**Como cada alternativa funciona** (lição 1):
+**Como cada alternativa funciona** (lição 1; o código conserva as três):
 - **(a)** A classe muda só o texto. O veredito é o da J2.
 - **(b)** A `ANUNCIADA_NAO_INSTALAVEL` passa a ser registrada como a `SEM_CORRECAO`.
-- **(c)** Ela reprova, salvo exceção em vigor. Uma exceção passada com (a) ou (b) é recusada na montagem, e nunca ignorada em silêncio.
+- **(c)**, a vigente: ela reprova, salvo exceção em vigor. Uma exceção passada com (a) ou (b) é recusada na montagem, e nunca ignorada em silêncio. Sem fonte de exceções, a (c) reprova como a (a).
 
 **Princípio.** Evidência ausente, vencida, de outra arquitetura ou ilegível só remove um relaxamento. Ela nunca reprova um scan que passaria sem ela e nunca encerra a chamada. Nada é `PASSED` por ausência.
 
@@ -696,11 +707,11 @@ O detalhe do juízo traz:
 - o efeito em vigor;
 - cada achado que reprova, com a classe e a lacuna.
 
-**Divergência X-16 (§12).** O verificador não reproduz o detalhe do juízo. O `GateResult` de um `SCAN` `FAILED` leva o texto fixo `NOT_ACCEPTED` (`adapters/verifier.py:1027-1030`), e o `VerifierRecord` não guarda achados. Por isso, o "registrar explicitamente" da DEC-23 não chega a nenhum relatório desde a J2, e as classes deste incremento também não. O destino está **PENDENTE** com o Owner (§10). Ele toca a CL-09 (forma do relatório) e a KI-20.
+**Divergência X-16 (§12).** O verificador não reproduz o detalhe do juízo. O `GateResult` de um `SCAN` `FAILED` leva o texto fixo `NOT_ACCEPTED` (`adapters/verifier.py:1027-1030`), e o `VerifierRecord` não guarda achados. Por isso, o "registrar explicitamente" da DEC-23 não chega a nenhum relatório desde a J2, e as classes deste incremento também não. A D23 escolheu a opção (a): uma seção de scan no relatório, com contagem por classe, pela CL-09 (forma do relatório) e pela KI-20. Fica para esse item, não para este incremento.
 
 ### 9.6 O que não cobre
 
-- **Componentes de linguagem** (`stdlib` do Go, nuget e npm embutido): o pacote APK dono não está no relatório. Eles ficam `ANUNCIADA_SEM_PROVA` com `FORA_DA_FONTE` e reprovam em qualquer alternativa. É o caso da go1-25-dev (§9.7). O mapeamento pelo SBOM não é feito.
+- **Componentes de linguagem** (`stdlib` do Go, nuget e npm embutido): o pacote APK dono não está no relatório. Eles ficam `ANUNCIADA_SEM_PROVA` com `FORA_DA_FONTE` e reprovam em qualquer alternativa. É o caso da go1-25-dev (§9.7). O mapeamento pelo SBOM não é feito aqui: pela D23, ele entra no escopo do #215.
 - **A observação em si:** autenticidade (assinatura do índice), completude e retenção. Isso é dever de quem a produz (NOVO-11).
 - **Tempo** (lição 6): uma correção publicada depois da observação e antes do juízo não é vista. A janela de 6 horas limita esse intervalo.
 - **Nome:** um pacote renomeado na versão corrigida aparece como `ANUNCIADA_NAO_INSTALAVEL`. Isso só relaxa na (b) e na (c).
@@ -800,10 +811,10 @@ A P-3 e a P-4 (§5.2, regra 7) reaparecem em qualquer alternativa em que a ferra
 | P-4 | Canal do segredo por ferramenta e por modo (§5.2, regra 2) | Em DEV, **não se aplica** (nenhum segredo; execução com segredo recusada). Em HOM e recovery, **PENDENTE** |
 | P-5 | DEC-35 (identidade, attestations, tokens) | **DECIDIDA** (#10, 6703600644). O incremento 2 é esta republicação, em revisão. O que dependeria da CL-15 (#23), aberta, está no §8.1 |
 | P-6 | DEC-23 (classificação e política de scan) | **DECIDIDA só para DEV** (#10, 6703600644). O incremento 3 é o §9, proposto neste commit (#111) |
-| P-7 | MAP-01 | **PENDENTE:** a fatia NOVO-11, que produz a observação de instalabilidade na promoção, entra na KI-20 (#35) ou sai em entrega separada (§9.1 e §9.6) |
-| P-8 | Efeito de `ANUNCIADA_NAO_INSTALAVEL` CRITICAL ou HIGH (§9.4) | **PENDENTE:** (a) reprova, (b) registra, (c) reprova salvo exceção. Em vigor: (a) |
-| P-9 | Exceções: fonte, formato, cobertura e quem registra (§9.3) | **PENDENTE.** Nada em `policies/**` sem decisão do Owner |
-| P-10 | Idade máxima da observação (6 horas) e vigência máxima de uma exceção (30 dias) | **PENDENTE:** propostos |
+| P-7 | MAP-01 | **DECIDIDA: (a)** pela D23 (#111, 7011386740): a fatia NOVO-11 entra na KI-20 (#35), depois do #18 e do #211 |
+| P-8 | Efeito de `ANUNCIADA_NAO_INSTALAVEL` CRITICAL ou HIGH (§9.4) | **DECIDIDO: (c)**, reprova salvo exceção vigente (D23) |
+| P-9 | Exceções: fonte, formato, cobertura e quem registra (§9.3) | **DECIDIDO** (D23): `policies/scan-exceptions/<ambiente>.json`, registradas pelo Conductor a partir de OWNER_DECISION, só para `ANUNCIADA_NAO_INSTALAVEL`. A ligação na composição vem com a fatia da KI-20 |
+| P-10 | Idade máxima da observação (6 horas) e vigência máxima de uma exceção (30 dias) | **DECIDIDO** (D23) |
 | L-20 | Leitura da regra 3 do §5 | **DECIDIDA: leitura estrita** (#25, 6614952482 e 6620568022). É regra do `ArtifactVerifier`, não da assinatura (decisão D-8) |
 | E5/E1 | Mecanismo de confinamento | **DECIDIDO para DEV: opção B** (#10, 6706700756; decisão D-1). HOM e recovery **PENDENTES** |
 | D-5 | `UpdatedAt` da base | **DECIDIDO: obrigatório** para `SCAN` `PASSED` (#25, 6729727988) |
@@ -816,7 +827,7 @@ A P-3 e a P-4 (§5.2, regra 7) reaparecem em qualquer alternativa em que a ferra
 | C-6 (d) | Precedência entre as duas ferramentas (§4.4, item 5) | **DECIDIDO:** a C-6 (d) da CL-09 vale para as duas (#25, 6732206859) |
 | X-11 e X-14 | Destino da convergência do código (§12) | **DECIDIDO:** #64, com a sessão A (#25, 6732206859; #64, 6732205940) |
 | X-15 | Destino da convergência das views (§12) | **PENDENTE** |
-| X-16 | Destino do registro das classes e do detalhe do juízo num relatório (§9.5) | **PENDENTE** |
+| X-16 | Destino do registro das classes e do detalhe do juízo num relatório (§9.5) | **DECIDIDO: (a)** (D23), uma seção de scan no relatório com contagem por classe, pela CL-09 e pela KI-20 |
 
 ## 11. Referências
 
@@ -865,7 +876,7 @@ Pela instrução do owner, onde o código e o texto divergem, este quadro diz qu
 | X-15 | Views locais na área temporária do próprio verificador, sem segredo e apagadas no fim (§9bis.2, item 4) | Gravadas sob o diretório de layouts da pré-busca (`composition.py:630-631` e `:647-648`) e nunca removidas (`composition.py:757-769`) | Texto | Decisão do owner (#25, 6732206859) |
 | X-16 | O "registrar explicitamente" da DEC-23 e as classes do §9 chegam a um relatório (§9.5) | Em `79872ae2`, o `GateResult` de um `SCAN` `FAILED` leva o texto fixo `NOT_ACCEPTED`, e o `VerifierRecord` não guarda achados (`adapters/verifier.py:1027-1030`). O detalhe do juízo não chega a lugar nenhum | Texto | DEC-23 |
 
-X-9 a X-14 vão para a parte 2 da KI-20 (#64), com a sessão A: X-9, X-10, X-12 e X-13 pelo registro de escopo (6731217731); X-11 e X-14 pela decisão do owner (#25, 6732206859; #64, 6732205940). A #64 entra no mesmo corte da fatia 2 da CO-07, e nenhuma das duas entra sozinha (#17, 6729723431). O destino de X-15 fica **PENDENTE** (§10). A X-16 vem do incremento 3, foi lida em `79872ae2`, e o destino dela também fica **PENDENTE** (§10).
+X-9 a X-14 vão para a parte 2 da KI-20 (#64), com a sessão A: X-9, X-10, X-12 e X-13 pelo registro de escopo (6731217731); X-11 e X-14 pela decisão do owner (#25, 6732206859; #64, 6732205940). A #64 entra no mesmo corte da fatia 2 da CO-07, e nenhuma das duas entra sozinha (#17, 6729723431). O destino de X-15 fica **PENDENTE** (§10). A X-16 vem do incremento 3 e foi lida em `79872ae2`. O destino dela foi decidido pela D23: uma seção de scan no relatório, pela CL-09 e pela KI-20 (§10).
 
 ## 13. Fatos de serviço citados e fontes
 

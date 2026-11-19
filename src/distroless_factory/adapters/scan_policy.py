@@ -36,9 +36,9 @@ Increment 3 (CL-14 §9): every vulnerability gets exactly one class of ``Finding
 The effect on the verdict, for CRITICAL and HIGH: ``ANUNCIADA_INSTALAVEL`` and
 ``ANUNCIADA_SEM_PROVA`` fail (the DEC-23 "fixable", as judged since the J2: an announced fix);
 ``SEM_CORRECAO`` and ``EXCECAO_VIGENTE`` are recorded; ``ANUNCIADA_NAO_INSTALAVEL`` follows
-``NotInstallableEffect``, which is a pending owner choice. The effect in force is
-``NOT_INSTALLABLE_EFFECT_IN_FORCE`` (REPROVA, the verdict of today) until the owner decides, and the
-DEV composition builds this judge with no installability source and no exception, so its verdict
+``NotInstallableEffect``. The Owner chose (c), REPROVA_SALVO_EXCECAO (D23, #111 7011386740): it is
+``NOT_INSTALLABLE_EFFECT_IN_FORCE``. The DEV composition builds this judge with no installability
+source and no exception, so no finding is ``ANUNCIADA_NAO_INSTALAVEL`` there yet and its verdict
 is the one of the J2 for every report. Evidence that is missing, stale, of another architecture
 or unreadable only removes a relaxation: it never fails a scan that passes without it and never
 ends the call.
@@ -68,8 +68,8 @@ from distroless_factory.lifecycle.model import Environment, ImageCandidate
 FAILABLE_SEVERITIES = ('CRITICAL', 'HIGH')
 # Only an OS package of the indexed distribution has its fix in the index (Trivy ``Class``).
 OS_PACKAGES = 'os-pkgs'
-# Proposals of this increment, pending the owner (CL-14 §9.6): the oldest observation that still
-# counts, and the longest validity of one exception.
+# Decided by the Owner (D23, item 4): the oldest observation that still counts, and the longest
+# validity of one exception.
 MAX_OBSERVATION_AGE = timedelta(hours=6)
 MAX_EXCEPTION_VALIDITY = timedelta(days=30)
 _DECISION = re.compile(r'[1-9][0-9]{0,19}')
@@ -105,16 +105,20 @@ class ExceptionGap(StrEnum):
 
 
 class NotInstallableEffect(StrEnum):
-    """The effect of a CRITICAL/HIGH ``ANUNCIADA_NAO_INSTALAVEL``: the owner's pending choice."""
+    """The effect of a CRITICAL/HIGH ``ANUNCIADA_NAO_INSTALAVEL``; the Owner chose (c) in D23."""
 
     REPROVA = 'REPROVA'                                  # (a) FAILED, as today
     REGISTRA = 'REGISTRA'                                # (b) recorded, like SEM_CORRECAO
     REPROVA_SALVO_EXCECAO = 'REPROVA_SALVO_EXCECAO'      # (c) FAILED unless an exception is in force
 
 
-# In force in DEV until the owner decides (CL-14 §9.4): the verdict of the J2. Changing it is a
-# reviewed code change; the DEV composition never passes another value.
-NOT_INSTALLABLE_EFFECT_IN_FORCE = NotInstallableEffect.REPROVA
+# In force in DEV by the Owner's D23, item 2 (CL-14 §9.4). Changing it is a reviewed code change;
+# the DEV composition never passes another value.
+NOT_INSTALLABLE_EFFECT_IN_FORCE = NotInstallableEffect.REPROVA_SALVO_EXCECAO
+# The exceptions file of one environment (D23, item 3): ``policies/scan-exceptions/<environment>.json``.
+EXCEPTIONS_SCHEMA = 1
+_EXCEPTION_KEYS = ('artifact', 'platform', 'vulnerability_id', 'package', 'valid_from', 'valid_until', 'decision')
+_INSTANT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
 
 
 def _utc(moment, name):
@@ -155,6 +159,43 @@ class ScanException:
             raise ValueError(f'an exception lasts at most {MAX_EXCEPTION_VALIDITY.days} days')
         if type(self.decision) is not str or _DECISION.fullmatch(self.decision) is None:
             raise ValueError('decision must be the id of the OWNER_DECISION comment')
+
+
+def _instant(text, name):
+    """A UTC instant written ``YYYY-MM-DDThh:mm:ssZ``; any other form is refused."""
+    if type(text) is not str or _INSTANT.fullmatch(text) is None:
+        raise ValueError(f'{name} must be written YYYY-MM-DDThh:mm:ssZ')
+    return datetime.fromisoformat(text)
+
+
+def scan_exceptions_from_document(document, environment: Environment) -> tuple[ScanException, ...]:
+    """The exceptions of one environment, from the parsed ``policies/scan-exceptions/<environment>.json``.
+
+    D23, item 3: the Conductor records each exception from an OWNER_DECISION. The document is
+    ``{"schema": 1, "environment": "<DEV|HOM|...>", "exceptions": [{...}]}``, each exception with
+    exactly the keys of ``_EXCEPTION_KEYS``. A document of another environment, of another schema,
+    with a missing or an extra key, or with an exception that ``ScanException`` refuses raises
+    ValueError or TypeError: the caller then reads no exception at all, which never relaxes (CL-14 §9.3).
+    """
+    if type(environment) is not Environment:
+        raise TypeError('environment must be an Environment')
+    if type(document) is not dict or set(document) != {'schema', 'environment', 'exceptions'}:
+        raise ValueError('an exceptions document has exactly schema, environment and exceptions')
+    if type(document['schema']) is not int or document['schema'] != EXCEPTIONS_SCHEMA:
+        raise ValueError(f'the exceptions schema must be {EXCEPTIONS_SCHEMA}')
+    if document['environment'] != environment.value:
+        raise ValueError(f'an exceptions document of {document["environment"]!r} read for {environment.value}')
+    items = document['exceptions']
+    if type(items) is not list:
+        raise ValueError('exceptions must be a list')
+    exceptions = []
+    for number, item in enumerate(items, 1):
+        if type(item) is not dict or set(item) != set(_EXCEPTION_KEYS):
+            raise ValueError(f'exception {number} must have exactly the keys {", ".join(_EXCEPTION_KEYS)}')
+        exceptions.append(ScanException(environment, item['artifact'], item['platform'], item['vulnerability_id'],
+                                        item['package'], _instant(item['valid_from'], 'valid_from'),
+                                        _instant(item['valid_until'], 'valid_until'), item['decision']))
+    return tuple(exceptions)
 
 
 @dataclass(frozen=True)

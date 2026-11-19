@@ -47,8 +47,16 @@ class ContractMatchesCodeTests(unittest.TestCase):
         part = section(self.nine, '### 9.4', '### 9.5')
         self.assertIn('(a) `REPROVA`; (b) `REGISTRA`; (c) `REPROVA_SALVO_EXCECAO`', part)
         self.assertEqual([item.value for item in NotInstallableEffect], ['REPROVA', 'REGISTRA', 'REPROVA_SALVO_EXCECAO'])
-        self.assertIn('**Em vigor em DEV: (a) `REPROVA`** (`NOT_INSTALLABLE_EFFECT_IN_FORCE`)', part)
-        self.assertIs(scan_policy.NOT_INSTALLABLE_EFFECT_IN_FORCE, NotInstallableEffect.REPROVA)
+        self.assertIn('**Em vigor em DEV: (c) `REPROVA_SALVO_EXCECAO`** (`NOT_INSTALLABLE_EFFECT_IN_FORCE`), pela D23', part)
+        self.assertIs(scan_policy.NOT_INSTALLABLE_EFFECT_IN_FORCE, NotInstallableEffect.REPROVA_SALVO_EXCECAO)
+
+    def test_the_exceptions_file_of_the_text_is_the_code(self):
+        part = section(self.nine, '### 9.3', '### 9.4')
+        self.assertIn('`policies/scan-exceptions/<ambiente>.json`', part)
+        keys = re.search(r'cada exceção tem exatamente (.+?)\. Os instantes', part).group(1)
+        self.assertEqual(re.findall(r'`([a-z_]+)`', keys), list(scan_policy._EXCEPTION_KEYS))
+        self.assertIn('{"schema": 1,', part)
+        self.assertEqual(scan_policy.EXCEPTIONS_SCHEMA, 1)
 
     def test_the_two_time_parameters(self):
         self.assertIn('0 ≤ agora − observado ≤ 6 horas', self.nine)
@@ -65,7 +73,7 @@ class ContractMatchesCodeTests(unittest.TestCase):
     def test_every_k_row_of_section_6_has_its_test(self):
         six = section(self.text, '## 6. Verificações', '## 7. Mapa')
         rows = re.findall(r'^\| (K-\d+) \|', six, flags=re.M)
-        self.assertEqual(rows, [f'K-{number}' for number in range(1, 16)])
+        self.assertEqual(rows, [f'K-{number}' for number in range(1, 17)])
         sources = '\n'.join(path.read_text(encoding='utf-8') for path in
                             (TESTS / 'unit' / 'adapters' / 'test_scan_policy_classes.py',
                              TESTS / 'unit' / 'adapters' / 'test_apk_index.py'))
@@ -76,7 +84,10 @@ class ContractMatchesCodeTests(unittest.TestCase):
 
     def test_criterion_3_and_the_pending_items_are_marked(self):
         self.assertIn('**Proposto no incremento 3**', self.text)
-        for item in ('| P-7 | MAP-01 | **PENDENTE:**', '| P-8 |', '| P-9 |', '| P-10 |', '| X-16 | Destino'):
+        for item in ('| P-7 | MAP-01 | **DECIDIDA: (a)** pela D23', '| P-8 | Efeito de `ANUNCIADA_NAO_INSTALAVEL` CRITICAL ou HIGH (§9.4) | **DECIDIDO: (c)**',
+                     '| P-9 | Exceções: fonte, formato, cobertura e quem registra (§9.3) | **DECIDIDO** (D23)',
+                     '| P-10 | Idade máxima da observação (6 horas) e vigência máxima de uma exceção (30 dias) | **DECIDIDO** (D23)',
+                     '| X-16 | Destino do registro das classes e do detalhe do juízo num relatório (§9.5) | **DECIDIDO: (a)** (D23)'):
             with self.subTest(item=item):
                 self.assertIn(item, self.text)
         self.assertNotIn('Incremento 3 — DECIDIDO (DEC-23, J2)', self.text)

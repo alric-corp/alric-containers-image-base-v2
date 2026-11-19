@@ -285,9 +285,17 @@ class ExceptionAbsenceTests(unittest.TestCase):
 
 
 class ConstructionTests(unittest.TestCase):
-    def test_the_dev_effect_in_force_is_reprova(self):
-        self.assertIs(scan_policy.NOT_INSTALLABLE_EFFECT_IN_FORCE, NotInstallableEffect.REPROVA)
-        self.assertIs(DecScanJudge()._not_installable, NotInstallableEffect.REPROVA)
+    def test_the_dev_effect_in_force_is_reprova_salvo_excecao_by_d23(self):
+        self.assertIs(scan_policy.NOT_INSTALLABLE_EFFECT_IN_FORCE, NotInstallableEffect.REPROVA_SALVO_EXCECAO)
+        self.assertIs(DecScanJudge()._not_installable, NotInstallableEffect.REPROVA_SALVO_EXCECAO)
+
+    def test_in_force_with_no_exception_source_a_not_installable_fix_still_fails(self):
+        # D23 (c) as the DEV composition builds it: no exception is read, so nothing relaxes.
+        judge_ = DecScanJudge(installability=(observation(),), clock=lambda: NOW)
+        item = only(judge_, scan(vuln()))
+        self.assertIs(item.finding_class, FindingClass.ANUNCIADA_NAO_INSTALAVEL)
+        self.assertIs(item.exception_gap, ExceptionGap.FONTE_INDISPONIVEL)
+        self.assertFalse(verdict(judge_, scan(vuln())).satisfied)
 
     def test_exceptions_are_read_only_under_c(self):
         for effect in (A, B):
@@ -317,6 +325,66 @@ class ConstructionTests(unittest.TestCase):
                 exception(**changes)
         self.assertEqual(scan_policy.MAX_EXCEPTION_VALIDITY, timedelta(days=30))
         exception(valid_from=NOW - timedelta(days=30), valid_until=NOW)   # exactly 30 days is accepted
+
+
+def document(*items, environment='DEV', schema=1):
+    # Synthetic exceptions file of D23, item 3.
+    return {'schema': schema, 'environment': environment, 'exceptions': list(items)}
+
+
+def entry(**changes):
+    values = {'artifact': 'dotnet10', 'platform': AMD64, 'vulnerability_id': 'CVE-2026-114149',
+              'package': 'dotnet-10', 'valid_from': '2026-11-19T00:00:00Z', 'valid_until': '2026-12-19T00:00:00Z',
+              'decision': '7011386740'}
+    values.update(changes)
+    return values
+
+
+class ExceptionsDocumentTests(unittest.TestCase):
+    """K-16: the exceptions file of one environment (D23, item 3), read strictly."""
+
+    def test_k16_a_valid_document_gives_the_exceptions_of_its_environment(self):
+        (item,) = scan_policy.scan_exceptions_from_document(document(entry()), Environment.DEV)
+        self.assertEqual(item, ScanException(Environment.DEV, 'dotnet10', AMD64, 'CVE-2026-114149', 'dotnet-10',
+                                             datetime(2026, 11, 19, tzinfo=timezone.utc),
+                                             datetime(2026, 12, 19, tzinfo=timezone.utc), '7011386740'))
+        self.assertEqual(scan_policy.scan_exceptions_from_document(document(), Environment.DEV), ())
+
+    def test_k16_a_document_of_another_environment_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "of 'HOM' read for DEV"):
+            scan_policy.scan_exceptions_from_document(document(entry(), environment='HOM'), Environment.DEV)
+
+    def test_k16_any_other_shape_is_refused(self):
+        extra = entry(); extra['note'] = 'x'
+        missing = entry(); del missing['decision']
+        bad = {'another schema': document(entry(), schema=2), 'schema as text': document(entry(), schema='1'),
+               'an extra key': document(extra), 'a missing key': document(missing),
+               'an offset instead of Z': document(entry(valid_from='2026-11-19T00:00:00+00:00')),
+               'a fraction of second': document(entry(valid_from='2026-11-19T00:00:00.5Z')),
+               'no zone': document(entry(valid_from='2026-11-19T00:00:00')),
+               'more than 30 days': document(entry(valid_until='2026-12-19T00:00:01Z')),
+               'a decision that is not a comment id': document(entry(decision='D23')),
+               'exceptions not a list': {'schema': 1, 'environment': 'DEV', 'exceptions': {}},
+               'a top-level key more': {**document(entry()), 'extra': 1}, 'not an object': [entry()]}
+        for name, value in bad.items():
+            with self.subTest(case=name), self.assertRaises((ValueError, TypeError)):
+                scan_policy.scan_exceptions_from_document(value, Environment.DEV)
+        with self.assertRaises(TypeError):
+            scan_policy.scan_exceptions_from_document(document(), 'DEV')
+
+    def test_k16_the_exceptions_read_cover_the_real_dotnet10_case(self):
+        items = scan_policy.scan_exceptions_from_document(
+            document(entry(), entry(platform=ARM64)), Environment.DEV)
+        judge_ = DecScanJudge(installability=(real_observation('x86_64'), real_observation('aarch64')),
+                              exceptions=items, clock=lambda: NOW)
+        findings = json.loads((FIXTURES / 'achados-reais-20261119.json').read_text())['achados']
+        scans_ = tuple(scan(ScanFinding(item['Target'], item['VulnerabilityID'], item['PkgName'], item['InstalledVersion'],
+                                        item['FixedVersion'], item['Status'], item['Severity'], item['Class'],
+                                        item['Type']), platform=item['platform'])
+                       for item in findings if item['PkgName'] == 'dotnet-10')
+        self.assertTrue(verdict(judge_, *scans_, artifact='dotnet10').satisfied)
+        self.assertEqual({item.finding_class for item in judge_.classify(Environment.DEV, image('dotnet10'), scans_)},
+                         {FindingClass.EXCECAO_VIGENTE})
 
 
 class SameVerdictAsTheJ2Tests(unittest.TestCase):
