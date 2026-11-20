@@ -369,7 +369,10 @@ class TokenContractTests(unittest.TestCase):
         # inspect-dev.yml (#124): one token per read (directed, discovery, independent reads).
         # health-collect-dev.yml (#158): one fresh token per reading (plan, inspect, catalog).
         # consumer-smoke-dev.yml (#210): one token, for the resolution and the registry password.
+        # approve-policy-dev.yml (#219): one token per invocation of approve-by-policy (ready, approve); the
+        # token of the pre-fetch is written by the step shared with promote-dev, counted there.
         expected = {'promote-dev.yml': 5, 'approve-dev.yml': 1, 'release-register-dev.yml': 2, 'inspect-dev.yml': 3,
+                    'approve-policy-dev.yml': 2,
                     'health-collect-dev.yml': 3, 'independent-read-dev.yml': 1, 'cycle-observe-dev.yml': 1,
                     'consumer-smoke-dev.yml': 1,
                     'ki08-s3-conformance.yml': 1, 'ki10-ecr-conformance.yml': 1, 'ki11-ecr-model-conformance.yml': 1}
@@ -482,7 +485,7 @@ class PythonVersionTests(unittest.TestCase):
     """
 
     VERSION = '3.15'
-    OPERATIONAL = ('approve-dev.yml', 'build-scan-publish-dev.yml', 'health-collect-dev.yml',
+    OPERATIONAL = ('approve-dev.yml', 'approve-policy-dev.yml', 'build-scan-publish-dev.yml', 'health-collect-dev.yml',
                    'consumer-smoke-dev.yml', 'cycle-facts.yml', 'cycle-observe-dev.yml',
                    'independent-read-dev.yml', 'inspect-dev.yml',
                    'ki08-s3-conformance.yml',
