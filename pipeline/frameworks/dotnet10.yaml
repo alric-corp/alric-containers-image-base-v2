@@ -1,8 +1,13 @@
-# Variante "run": runtime ASP.NET Core (aspnet-10-runtime), sem o SDK —
-# sem `dotnet build`/`dotnet publish`/compilador. Publique em
-# dotnet10-dev.yaml (estágio de build) e copie a saída de
+# Variante "run": runtime ASP.NET Core 10 oficial da Microsoft (rota A, pacote da
+# Factory factory-aspnet-10), sem o SDK — sem `dotnet build`/`dotnet publish`/
+# compilador. Publique em dotnet10-dev.yaml (estágio de build) e copie a saída de
 # `dotnet publish` para esta imagem no estágio final.
+#
+# Mesmos caminhos e variáveis da imagem com o pacote Wolfi: raiz /usr/share/dotnet
+# (o padrão do host .NET no Linux, sem DOTNET_ROOT) e /usr/bin/dotnet.
+# A versão vem de release/dotnet10/upstream.json; o teste de contrato da rota A
+# falha se as duas divergirem.
 include: distroless/runtime.yaml
 contents:
   packages:
-    - aspnet-10-runtime
+    - factory-aspnet-10=10.0.15-r0
