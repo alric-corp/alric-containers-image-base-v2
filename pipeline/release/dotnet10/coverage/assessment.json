@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "scope": "official-dotnet-native-compression",
+  "component": {
+    "name": "zlib-ng",
+    "version": "2.2.5",
+    "upstream_commit": "425439062b114a0f6cf625022c41d929c7e879f9",
+    "vendored_in": "dotnet/runtime a3788b71495457354b64ca8040b6ded5ff6ca4f9, VMR dotnet/dotnet 8e0f8ed2312954727f8919d7d1c2f78b483b4ee7"
+  },
+  "review_basis": [
+    {
+      "id": "analysis",
+      "url": "https://github.com/alric-corp/alric-containers-image-base-v2/issues/205#issuecomment-7006913754",
+      "sha256": "5ddecebfb360653e266c371aa0d049626adc055637e7b9fa878342a703d65abe",
+      "bytes": 5059,
+      "scope_note": "Claude session 4 analysis of the four conditions on the frozen subjects of 7e575b3a: source, vendored code, reachability, static analysis of both ELF files and an offline container probe."
+    },
+    {
+      "id": "review",
+      "url": "https://github.com/alric-corp/alric-containers-image-base-v2/issues/205#issuecomment-7007564624",
+      "sha256": "269013a217a025b3967d0309ba3300a7c480a9098340c27adc80a68dbf0fc40b",
+      "bytes": 6047,
+      "scope_note": "Independent Kiro Worker REVIEW_RESULT PASS, P1 0, P2 0, P3 2, including the executed windowBits test (12 of 12 combinations per architecture)."
+    },
+    {
+      "id": "decision",
+      "url": "https://github.com/alric-corp/alric-containers-image-base-v2/issues/205#issuecomment-7007493332",
+      "sha256": "70a1e3be29d069fadf49bf180c55b4bcbbaa5e4a538f74898c52e188de97b54a",
+      "bytes": 1483,
+      "scope_note": "OWNER_DECISION D14 (1): a PASS without P1 or P2 records not affected for the four conditions and lifts the coverage hold."
+    },
+    {
+      "id": "route",
+      "url": "https://github.com/alric-corp/alric-containers-image-base-v2/issues/221#issuecomment-7011434905",
+      "sha256": "6dad592348dda3f1ad4fbbe894eedc2081054b6fca9a5c0f1bc2e8cdf67ea6c1",
+      "bytes": 1058,
+      "scope_note": "OWNER_DECISION D14 revised: the not affected result is the coverage assessment of the unit."
+    }
+  ],
+  "conditions": [
+    {
+      "id": "THM-ZLIB-001",
+      "fix": "madler/zlib 2fd31f00740ea183b640f3f5c12659420e189c76",
+      "zlib_ng_port": "zlib-ng develop 1bfa59ae103efa858ccfb16c75d4767603ea954e, in no release",
+      "component_status": "affected",
+      "product_status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "precondition": "windowBits 0, a zlib header with an invalid window size, then inflateReset, inflateSync or inflateGetDictionary.",
+      "mechanism": "The runtime passes only windowBits -15, 15 or 31, which become wbits 15; the wrapper never calls inflateReset, inflateSync or inflateGetDictionary and does not export them."
+    },
+    {
+      "id": "TOB-ZLIB-004",
+      "fix": "madler/zlib 8179479c6274c0041189882b8746a33e2376eaf0",
+      "zlib_ng_port": "zlib-ng develop b8f360933367023d2711001ae67cc966902bf500, in no release",
+      "component_status": "affected",
+      "product_status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "precondition": "windowBits 0 and inflateSync before any header.",
+      "mechanism": "Neither windowBits 0 nor inflateSync is reachable from the runtime; inflateSync has no caller and is not exported."
+    },
+    {
+      "id": "TOB-ZLIB-014",
+      "fix": "madler/zlib e7bb9788e0f0e9252de04fc52c3ada4ddede2f7d",
+      "zlib_ng_port": "none on zlib-ng develop up to 5f1f489934a5b298a835acf22db84d480ac14c22",
+      "component_status": "affected",
+      "product_status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "precondition": "inflatePrime with eight or more bits before the fast path of inflate.",
+      "mechanism": "inflatePrime has no caller in the linked code and is not exported."
+    },
+    {
+      "id": "TOB-ZLIB-013",
+      "fix": "madler/zlib 12d7b90980910fcd7713e58cedcca046acb5a55f",
+      "zlib_ng_port": "zlib-ng develop 6e69f91651b0f4f5e87e71a663a1ed03a2c849e6, in no release",
+      "component_status": "affected",
+      "product_status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "precondition": "repeated deflatePrime with no deflate in between.",
+      "mechanism": "deflatePrime has no caller in the linked code and is not exported."
+    }
+  ],
+  "caveats": [
+    {
+      "id": "P3-1",
+      "text": "windowBits on the compression side (deflateInit2) rests on reading dotnet/runtime a3788b71, not on execution; it does not bear on the four conditions, which are about inflate or functions with no path."
+    },
+    {
+      "id": "P3-2",
+      "text": "Neither the trigger-shaped inputs nor the windowBits test prove the absence of an out-of-bounds read without a sanitizer; not affected comes from the absence of a path, not from runtime behaviour."
+    }
+  ],
+  "validity": "Exact bytes only. Any other runtime version, native library or System.IO.Compression.dll needs a new assessment, reviewed, before the gate lets the unit through.",
+  "subjects": {
+    "x86_64": {
+      "runtime_version": "10.0.15",
+      "native": {
+        "path": "usr/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/libSystem.IO.Compression.Native.so",
+        "sha256": "d8d58fa325ab2338728d90b2607afe2e6222388f908ec64f067b1370b4fc78f4",
+        "gnu_build_id": "71368243e20a1584df4fc9fb5c67fa18055fc5d2",
+        "exports": [
+          "BrotliDecoderCreateInstance",
+          "BrotliDecoderDecompress",
+          "BrotliDecoderDecompressStream",
+          "BrotliDecoderDestroyInstance",
+          "BrotliDecoderIsFinished",
+          "BrotliEncoderCompress",
+          "BrotliEncoderCompressStream",
+          "BrotliEncoderCreateInstance",
+          "BrotliEncoderDestroyInstance",
+          "BrotliEncoderHasMoreOutput",
+          "BrotliEncoderMaxCompressedSize",
+          "BrotliEncoderSetParameter",
+          "CompressionNative_Crc32",
+          "CompressionNative_Deflate",
+          "CompressionNative_DeflateEnd",
+          "CompressionNative_DeflateInit2_",
+          "CompressionNative_Inflate",
+          "CompressionNative_InflateEnd",
+          "CompressionNative_InflateInit2_",
+          "CompressionNative_InflateReset2_"
+        ]
+      },
+      "managed": {
+        "path": "usr/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/System.IO.Compression.dll",
+        "sha256": "843538b668f1abd44fd7d08f204cba507027099789a55926970029418a9ad9b7"
+      }
+    },
+    "aarch64": {
+      "runtime_version": "10.0.15",
+      "native": {
+        "path": "usr/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/libSystem.IO.Compression.Native.so",
+        "sha256": "d9b41004bf7e589a83cf1fba6caff81b1f82e3d62c75b50ecedabd34bd53734c",
+        "gnu_build_id": "561d854c344d1054bc215bef553ae7a63ea3a9af",
+        "exports": [
+          "BrotliDecoderCreateInstance",
+          "BrotliDecoderDecompress",
+          "BrotliDecoderDecompressStream",
+          "BrotliDecoderDestroyInstance",
+          "BrotliDecoderIsFinished",
+          "BrotliEncoderCompress",
+          "BrotliEncoderCompressStream",
+          "BrotliEncoderCreateInstance",
+          "BrotliEncoderDestroyInstance",
+          "BrotliEncoderHasMoreOutput",
+          "BrotliEncoderMaxCompressedSize",
+          "BrotliEncoderSetParameter",
+          "CompressionNative_Crc32",
+          "CompressionNative_Deflate",
+          "CompressionNative_DeflateEnd",
+          "CompressionNative_DeflateInit2_",
+          "CompressionNative_Inflate",
+          "CompressionNative_InflateEnd",
+          "CompressionNative_InflateInit2_",
+          "CompressionNative_InflateReset2_"
+        ]
+      },
+      "managed": {
+        "path": "usr/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/System.IO.Compression.dll",
+        "sha256": "58d297fe802e138be25ff0e290866f86cdb01ae1b53f641712cf85b181ea6456"
+      }
+    }
+  }
+}

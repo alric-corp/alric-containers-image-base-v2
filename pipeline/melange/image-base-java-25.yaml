@@ -1,0 +1,176 @@
+# Alternative route of java25 (D21, #217): the official Eclipse Temurin 25 JDK from Adoptium, unmodified, and a JRE
+# that jlink of that JDK generates from the official jmods (D38), in two Factory APKs: image-base-java-25 (the JDK, for
+# java25-dev) and image-base-java-25-jre (the JRE, for java25).
+#
+# These are not Wolfi packages, and no image uses them: pipeline/frameworks/java25.yaml and java25-dev.yaml still list
+# Wolfi's openjdk-25-jre and openjdk-25. The recipe stays built and tested so the unit can switch when D21 calls for it.
+#
+# Where the hashes come from: release/java25/PINS, read from api.adoptium.net. release/java25/verify-release.sh checks
+# each tarball against its detached OpenPGP signature (release/java25/sig) with the Adoptium key pinned in
+# release/java25/keys, and release/java25/check-recipe-pins.sh fails when this recipe and PINS disagree. The first step
+# checks pinned files of the JDK again.
+#
+# The JRE (D38): jlink of the official JDK, from the official jmods of the same release, with the modules of Wolfi's
+# openjdk-25-jre; the contract test compares the two lists. The build checks that every file and link jlink took from
+# the JDK is, byte for byte, the one of the official JDK at the same path. Only the module image (lib/modules) is
+# assembled; jlink also writes its release file (JAVA_VERSION and MODULES).
+#
+# Paths: the JAVA_HOME of Wolfi's openjdk-25 and openjdk-25-jre, /usr/lib/jvm/java-25-openjdk, with the two links
+# Wolfi adds there (jre -> . and lib/security/cacerts -> /etc/ssl/certs/java/cacerts, D39) and, in the JDK, without
+# what Wolfi leaves out (lib/src.zip and man). No patch, no strip, no rebuild of any executable or library.
+# release/java25/README.md lists the differences with Wolfi.
+package:
+  name: image-base-java-25
+  version: "25.0.5.0.8"
+  epoch: 0
+  description: Official Eclipse Temurin 25 JDK from Adoptium, repackaged unmodified by the Factory. Not a Wolfi package.
+  url: https://adoptium.net/temurin/releases/
+  copyright:
+    - license: GPL-2.0 WITH Classpath-exception-2.0
+  # The CPE of Wolfi's openjdk-25; melange adds the version.
+  cpe:
+    vendor: oracle
+    product: jdk
+  dependencies:
+    # The runtime list of Wolfi's openjdk-25 25.0.5.0.3-r0. Its lcms2, giflib and libjpeg-turbo came only from
+    # the libraries its JVM loads; they leave the images (D39), and the JDK bundles its own copies, assessed in
+    # release/java25/coverage.
+    runtime:
+      - java-cacerts
+      - libfontconfig1
+      - ttf-dejavu
+
+environment:
+  contents:
+    repositories:
+      - https://packages.wolfi.dev/os
+    keyring:
+      - keys/wolfi-signing.rsa.pub
+    packages:
+      - busybox
+
+pipeline:
+  - name: Create the directories of the JDK and of the jmods
+    runs: mkdir -p jdk jmods
+
+  # Four tarballs: the official JDK of each architecture, the linux x64 and aarch64 HotSpot builds, and the official
+  # jmods of each architecture, which the Temurin 25 JDK publishes apart.
+  - if: ${{build.arch}} == 'x86_64'
+    uses: fetch
+    with:
+      uri: https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5%2B8/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5_8.tar.gz
+      expected-sha256: 68982529869257d0ee6b824ec5aa270ff8b118bb438670da0b97ebdab178d7fb
+      directory: jdk
+      purl-name: temurin
+      purl-version: 25.0.5+8
+
+  - if: ${{build.arch}} == 'aarch64'
+    uses: fetch
+    with:
+      uri: https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5%2B8/OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5_8.tar.gz
+      expected-sha256: bb5b2ded252f21c6090cf780b0a408ad0d83bbb557e702955643557f13231880
+      directory: jdk
+      purl-name: temurin
+      purl-version: 25.0.5+8
+
+  - if: ${{build.arch}} == 'x86_64'
+    uses: fetch
+    with:
+      uri: https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5%2B8/OpenJDK25U-jmods_x64_linux_hotspot_25.0.5_8.tar.gz
+      expected-sha256: 7f29246c5da4e4b0b0737f22001c6369dfb6913630bea2c3f49127ce53c98a0c
+      directory: jmods
+      purl-name: temurin
+      purl-version: 25.0.5+8
+
+  - if: ${{build.arch}} == 'aarch64'
+    uses: fetch
+    with:
+      uri: https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5%2B8/OpenJDK25U-jmods_aarch64_linux_hotspot_25.0.5_8.tar.gz
+      expected-sha256: 882c60e7a9d6c0a81a4deaef47280e7c455fafb6ab2c26734021967ced37d7ca
+      directory: jmods
+      purl-name: temurin
+      purl-version: 25.0.5+8
+
+  - name: Check the official JDK
+    runs: |
+      set -eu
+      # The files must be, byte for byte, the files of the checked tarball.
+      case "${{build.arch}}" in
+        x86_64) java=1bf1aaef01e4f8d7c85d913c60fb2ee4624cbe54d4053254c59657b7ea913b25 javac=269e2dff1d0b1c34e2ea0a801b5456aaf19024ed3542f947b995fc3ec36a5ca9 jvm=30b96b2f2b69f313f4c85d9b437511a1d97e64c29a3d13b0abd6b07c7f50335b modules=f5463cffa81c51b3c13f57e2c23eacceab2b12e842069acf2facd5485f63bc85 ;;
+        aarch64) java=9773d145ea1adce8da70e0f9e87ecddad5446f7e5ac05b44a95cecf902b42cb9 javac=3d13eeeb2e8ce380f22dfced6816f821d3b805e833ac49d42596a3647a7de2e7 jvm=5ef294d60d81e6f210a39048bc22345c4c7dabfc830b4cf9f861c2d598f85bd2 modules=fdbf1d201a93f5438aed3e4d101788da4ca05f82320d8a11336ced86edebb1ef ;;
+        *) echo "unsupported architecture ${{build.arch}}" >&2; exit 1 ;;
+      esac
+      for pair in "bin/java ${java}" "bin/javac ${javac}" "lib/server/libjvm.so ${jvm}" "lib/modules ${modules}"; do
+        file="jdk/${pair% *}"
+        found="$(sha256sum "${file}" | awk '{print $1}')"
+        [ "${found}" = "${pair#* }" ] || { echo "${file} is not the pinned upstream file: ${found}" >&2; exit 1; }
+      done
+      grep -qx 'IMPLEMENTOR="Eclipse Adoptium"' jdk/release || { echo "jdk/release is not of Eclipse Adoptium" >&2; exit 1; }
+      grep -qx 'JAVA_RUNTIME_VERSION="25.0.5+8-LTS"' jdk/release || { echo "jdk/release is not 25.0.5+8" >&2; exit 1; }
+
+  - name: Generate the JRE with jlink of the official JDK (D38)
+    runs: |
+      set -eu
+      # The modules of Wolfi's openjdk-25-jre 25.0.5.0.3-r0 (its release file); the contract test compares the lists.
+      modules=java.base,java.compiler,java.datatransfer,java.desktop,java.instrument,java.logging,java.management,java.management.rmi,java.naming,java.net.http,java.prefs,java.rmi,java.scripting,java.se,java.security.jgss,java.security.sasl,java.smartcardio,java.sql,java.sql.rowset,java.transaction.xa,java.xml,java.xml.crypto,jdk.accessibility,jdk.charsets,jdk.crypto.cryptoki,jdk.crypto.ec,jdk.dynalink,jdk.graal.compiler,jdk.graal.compiler.management,jdk.httpserver,jdk.incubator.vector,jdk.internal.vm.ci,jdk.jdwp.agent,jdk.jfr,jdk.jsobject,jdk.localedata,jdk.management,jdk.management.agent,jdk.management.jfr,jdk.naming.dns,jdk.naming.rmi,jdk.net,jdk.nio.mapmode,jdk.sctp,jdk.security.auth,jdk.security.jgss,jdk.unsupported,jdk.xml.dom,jdk.zipfs
+      jdk/bin/jlink --module-path jmods --add-modules "${modules}" --no-header-files --no-man-pages --output jre
+      # The JRE holds exactly those modules.
+      expected="$(printf '%s\n' "${modules}" | tr ',' '\n' | sort)"
+      found="$(sed -n 's/^MODULES="\(.*\)"$/\1/p' jre/release | tr ' ' '\n' | sort)"
+      [ "${found}" = "${expected}" ] || { echo "the JRE does not hold the modules of Wolfi's openjdk-25-jre" >&2; exit 1; }
+      grep -qx 'JAVA_VERSION="25.0.5"' jre/release || { echo "jre/release is not 25.0.5" >&2; exit 1; }
+      # Every file and link jlink took from the JDK is the one of the official JDK, byte for byte (D38). Only the
+      # module image and the release file, which jlink writes itself, differ.
+      (cd jre && find . -type f) | sort > jre-files
+      (cd jre && find . -type l) | sort > jre-links
+      generated=0
+      while read -r file; do
+        case "${file}" in
+          ./lib/modules | ./release)
+            generated=$((generated + 1)); continue ;;
+        esac
+        cmp -s "jre/${file}" "jdk/${file}" || { echo "jre/${file} is not the file of the official JDK" >&2; exit 1; }
+      done < jre-files
+      [ "${generated}" -eq 2 ] || { echo "jlink generated ${generated} of the two expected files" >&2; exit 1; }
+      while read -r link; do
+        [ "$(readlink "jre/${link}")" = "$(readlink "jdk/${link}")" ] \
+          || { echo "jre/${link} is not the link of the official JDK" >&2; exit 1; }
+      done < jre-links
+      rm jre-files jre-links
+
+  - name: Install the JDK in the paths of Wolfi's openjdk-25
+    runs: |
+      set -eu
+      root="${{targets.destdir}}/usr/lib/jvm/java-25-openjdk"
+      mkdir -p "${root}"
+      cp -a jdk/. "${root}/"
+      # Left out on purpose, as in Wolfi's openjdk-25: the sources (lib/src.zip, removed by Wolfi) and the man pages
+      # (openjdk-25-doc). The Temurin 25 JDK has no jmods directory; the official jmods only feed jlink above.
+      rm -r "${root}/lib/src.zip" "${root}/man"
+      # The two links of Wolfi's openjdk-25 (D39): the trust store of the system (java-cacerts, where apko adds the CA
+      # anchors of the Factory) and the old jre directory.
+      rm "${root}/lib/security/cacerts"
+      ln -s /etc/ssl/certs/java/cacerts "${root}/lib/security/cacerts"
+      ln -s . "${root}/jre"
+      # No strip step: the executables and libraries stay identical to the files Adoptium signed.
+
+subpackages:
+  - name: image-base-java-25-jre
+    description: Eclipse Temurin 25 JRE generated by jlink of the official JDK from Adoptium (D38). Not a Wolfi package.
+    dependencies:
+      # The runtime list of Wolfi's openjdk-25-jre 25.0.5.0.3-r0.
+      runtime:
+        - java-cacerts
+        - libfontconfig1
+        - ttf-dejavu
+    pipeline:
+      - name: Install the JRE in the paths of Wolfi's openjdk-25-jre
+        runs: |
+          set -eu
+          root="${{targets.subpkgdir}}/usr/lib/jvm/java-25-openjdk"
+          mkdir -p "${root}"
+          cp -a jre/. "${root}/"
+          rm "${root}/lib/security/cacerts"
+          ln -s /etc/ssl/certs/java/cacerts "${root}/lib/security/cacerts"
+          ln -s . "${root}/jre"
+          # No strip step: jlink copied the executables and libraries of the JDK as they are.

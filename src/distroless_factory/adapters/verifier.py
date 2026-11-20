@@ -375,7 +375,13 @@ class TrustCheck(Protocol):
 
 @dataclass(frozen=True)
 class ScanFinding:
-    """One vulnerability of a Trivy report, as reported."""
+    """One vulnerability of a Trivy report, as reported.
+
+    ``result_class`` and ``result_type`` are the ``Class`` and ``Type`` of the result that holds
+    it (``os-pkgs`` and ``wolfi`` for a Wolfi OS package). Both are ``omitempty`` in Trivy, so ''
+    when absent; a value that is not text is read as '' too. They only feed the installability
+    of CL-14 §9.3: an empty one removes that proof, never relaxes a verdict and never ends a call.
+    """
 
     target: str
     vulnerability_id: str
@@ -384,6 +390,8 @@ class ScanFinding:
     fixed_version: str
     status: str
     severity: str
+    result_class: str = ''
+    result_type: str = ''
 
 
 @dataclass(frozen=True)
@@ -1185,6 +1193,7 @@ def _platform_scan(call, completion, reference, platform):
     for result in results:
         if type(result) is not dict or type(result.get('Target')) is not str:
             raise call.indeterminate(f'unreadable Trivy report for {platform}', Cause.OUTPUT_UNREADABLE)
+        origin = tuple(result[key] if type(result.get(key)) is str else '' for key in ('Class', 'Type'))
         vulnerabilities = result['Vulnerabilities'] if 'Vulnerabilities' in result else []
         if type(vulnerabilities) is not list:
             raise call.indeterminate(f'unreadable vulnerability list in the Trivy report for {platform}',
@@ -1194,7 +1203,7 @@ def _platform_scan(call, completion, reference, platform):
             if fields is None:
                 raise call.indeterminate(f'unreadable vulnerability in the Trivy report for {platform}',
                                          Cause.OUTPUT_UNREADABLE)
-            findings.append(ScanFinding(result['Target'], *fields))
+            findings.append(ScanFinding(result['Target'], *fields, *origin))
         # Secrets is omitempty: absent is valid; a present value must be a list of secret objects.
         exposed = result['Secrets'] if 'Secrets' in result else []
         if type(exposed) is not list:
