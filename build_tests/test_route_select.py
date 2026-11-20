@@ -203,6 +203,39 @@ class RefusalTests(unittest.TestCase):
             path.write_text(path.read_text().replace('    - go-1.26', '    - image-base-go-1-26=1.26.11-r0'))
         self.refused(tree, ['go1-26', 'go1-26-dev'], "pacote de rota sem gate ['image-base-go-1-26']")
 
+    def test_recipe_packages_outside_the_one_form_are_refused_whatever_the_declaration(self):
+        """P2-1 of 7032870584: no form of contents.packages may hide a route package and skip its gate."""
+        item = '    - image-base-nodejs-22\n'
+        cases = (
+            (item, '    - "image-base-nodejs-22"\n', 'item de packages fora do formato'),
+            (item, "    - 'image-base-nodejs-22=22.23.5-r0'\n", 'item de packages fora do formato'),
+            (item, '  - image-base-nodejs-22\n', 'item de packages fora do formato'),
+            ('  packages:\n' + item, '  packages: [image-base-nodejs-22]\n', 'chave packages fora do formato'),
+            ('contents:\n  packages:\n' + item, 'contents: {packages: [image-base-nodejs-22]}\n', 'chave contents fora do formato'),
+            (item, '    - image-base-nodejs-22 # rota\n', 'item de packages fora do formato'),
+            (item, item + '  packages:\n    - busybox\n', 'chave packages fora do formato'),
+            (item, '\t- image-base-nodejs-22\n', 'tabulação'),
+            ('  packages:\n', '  "packages":\n', 'chave packages fora do formato'),
+            (item, '    - &rota image-base-nodejs-22\n', 'item de packages fora do formato'),
+            (item, '      - image-base-nodejs-22\n', 'item de packages fora do formato'),
+        )
+        for old, new, reason in cases:
+            for declaration in ({'schema_version': 1, 'units': {}}, MIRROR):
+                with self.subTest(form=new, declaration=sorted(declaration['units'])):
+                    tree = Tree(self, declaration)
+                    recipe = tree.root / 'pipeline/frameworks/nodejs22.yaml'
+                    text = recipe.read_text(encoding='utf-8')
+                    self.assertEqual(text.count(old), 1)
+                    recipe.write_text(text.replace(old, new), encoding='utf-8')
+                    for operation in ('plan', 'build'):
+                        reports = operation != 'plan'
+                        done, calls = tree.run(operation, ['nodejs22', 'nodejs22-dev'],
+                                               revision=SHA if reports else None, reports=reports)
+                        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                        self.assertEqual(calls, [])
+                        self.assertIn('receita nodejs22.yaml, linha', last_json(done.stdout)['reason'])
+                        self.assertIn(reason, last_json(done.stdout)['reason'])
+
     def test_unknown_origin_and_entries_outside_the_contract_are_refused(self):
         cases = ((lambda d: d['units'].update(nodejs22={'origin': 'mista', 'packages': ['image-base-nodejs-22']}), 'origem desconhecida'),
                  (lambda d: d['units'].update({'go1-26': {'origin': 'wolfi', 'packages': ['go-1.26']}}), 'unidade wolfi não declara pacotes'),

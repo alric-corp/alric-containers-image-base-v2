@@ -104,23 +104,50 @@ def load_declaration(path):
     return units
 
 
+ITEM = re.compile(r'    - ([A-Za-z0-9][A-Za-z0-9.+_-]*)(?:[=<>~][^\s#"\'&*]+)?')
+
+
 def recipe_packages(member):
-    """The package names an apko recipe lists under contents.packages, without version pins."""
+    """The package names of contents.packages, read in the one form the recipes use; anything else is refused.
+
+    Accepted: one top-level ``contents:`` line, one ``  packages:`` line under it, and items
+    ``    - <name>`` or ``    - <name><op><version>`` with an unquoted name, with blank lines and full-line
+    comments between them. Refused, so that a route package can never hide from the check: quoted items,
+    inline or flow lists, items at another indentation, a second ``contents`` or ``packages`` key, a
+    ``packages`` key anywhere else, tabs, trailing comments, anchors and aliases.
+    """
     path = PIPELINE / 'frameworks' / (member + '.yaml')
     if path.is_symlink() or not path.is_file():
         raise Refused(f'membro {member} sem receita em pipeline/frameworks')
-    found, inside, previous = [], False, None
-    for line in path.read_text(encoding='utf-8').splitlines():
+
+    def bad(number, why):
+        raise Refused(f'receita {member}.yaml, linha {number}: {why}; só se aceita "  packages:" sob "contents:" '
+                      'com itens "    - nome[=versão]"')
+    found, state, seen_contents, seen_packages = [], None, False, False
+    for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+        if '\t' in line:
+            bad(number, 'tabulação')
         stripped = line.strip()
-        if line == '  packages:' and previous == 'contents:':
-            inside = True
-        elif inside and stripped and not stripped.startswith('#'):
-            if not line.startswith('    '):
-                inside = False
-            elif match := re.fullmatch(r'- (\S+)', stripped):
-                found.append(re.split(r'[=<>~]', match.group(1), maxsplit=1)[0])
-        if stripped and not stripped.startswith('#'):
-            previous = line
+        if not stripped or stripped.startswith('#'):
+            continue
+        indent = len(line) - len(line.lstrip(' '))
+        if re.match(r'\s*["\']?contents["\']?\s*:', line):
+            if line != 'contents:' or seen_contents:
+                bad(number, 'chave contents fora do formato')
+            seen_contents, state = True, 'contents'
+        elif re.match(r'\s*["\']?packages["\']?\s*:', line):
+            if state != 'contents' or line != '  packages:' or seen_packages:
+                bad(number, 'chave packages fora do formato')
+            seen_packages, state = True, 'packages'
+        elif indent == 0:
+            state = None
+        elif state == 'packages':
+            if indent == 2 and not stripped.startswith('-'):
+                state = 'contents'
+            elif match := ITEM.fullmatch(line):
+                found.append(match.group(1))
+            else:
+                bad(number, 'item de packages fora do formato')
     return found
 
 
