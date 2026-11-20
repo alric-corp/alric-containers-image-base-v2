@@ -40,9 +40,11 @@ Nomes e tipos, fixos. A #238 só os consome.
 | `max_duration_seconds` | int ≥ 1 | 1800 | 3000 | A sessão da role dura 3600 s e a execução precisa acabar antes dos últimos 10 minutos (CL-09 §10.4) |
 | `backoff_base_seconds` | int ≥ 1 | 30 | | Atraso após a 1ª falha; dobra a cada tentativa |
 | `backoff_max_seconds` | int ≥ `backoff_base_seconds` | 300 | | Teto do atraso |
-| `max_concurrency` | int ≥ 1 | 1 | 8 | Unidades simultâneas. O padrão 1 acompanha a D-G1 (escritor único por destino) |
+| `max_active_units` | int ≥ 1 | 1 | 8 | Unidades em processamento ao mesmo tempo. O padrão 1 acompanha a D-G1 (escritor único por destino) |
 
 Valores padrão e tetos são **proposta da W1**; o Owner os fixa. Booleano, float e texto são recusados. Os tetos são do código; subir um teto é mudança de código revisada.
+
+**Nomes canônicos (D54 §7), definidos em `pipeline/scripts/cycle_limits_contract.py`.** `max_duration_seconds` é sempre em segundos. `max_active_units` conta unidades em processamento (esta seção). `max_concurrent_jobs` conta jobs simultâneos e é o limite que a #238 consome (`finops-autonomia.md`). O nome `max_concurrency` não existe mais: tinha dois sentidos (unidades aqui, jobs na #238) e é recusado, não aceito como alias. `max_job_duration_minutes` (minutos, antigo nome da #238) só entra por `from_finops_minutes`, o adaptador de entrada declarado, que converte com `minutes_to_seconds`. A conversão inversa, `seconds_to_minutes`, recusa segundos que não sejam minutos inteiros em vez de arredondar. Valor ausente, zero, negativo, não inteiro, booleano ou texto levanta `LimitsError`, e quem chama decide HOLD. O teto de 3000 s vale também para o limite que a #238 recebe. Não coberto: a ligação ao orquestrador (#179) e um teto para `max_concurrent_jobs` e `max_attempts` na #238 (nenhum foi decidido).
 
 `backoff_seconds(limits, n) = min(backoff_max, backoff_base × 2^(n-1))`, sem jitter: as execuções são serializadas por destino, então não há manada a espalhar. Antes de um RETRY, se o atraso faz a operação passar de `max_duration_seconds`, a decisão é `HOLD` (`MAX_DURATION_BEFORE_NEXT`), não uma espera inútil.
 
@@ -80,7 +82,7 @@ Opção do Owner, **não escrita aqui**: onde a lease mora. A única role existe
 
 ## 6. Isolamento por unidade
 
-`plan_units(decisions, limits, now)` separa as unidades em `done`, `held`, `runnable`, `waiting` (RETRY cujo `not_before` não chegou) e `deferred` (excedem `max_concurrency`, ordem por id). Um HOLD não bloqueia as outras unidades. O que ele **não** faz: isolar efeito em recurso compartilhado entre unidades; se duas unidades compartilham um destino, a lease do destino é que as serializa.
+`plan_units(decisions, limits, now)` separa as unidades em `done`, `held`, `runnable`, `waiting` (RETRY cujo `not_before` não chegou) e `deferred` (excedem `max_active_units`, ordem por id). Um HOLD não bloqueia as outras unidades. O que ele **não** faz: isolar efeito em recurso compartilhado entre unidades; se duas unidades compartilham um destino, a lease do destino é que as serializa.
 
 ## 7. Pontos existentes que vão consumir estes módulos (item posterior, com reserva própria)
 
