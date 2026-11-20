@@ -18,7 +18,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `sign-dev.yml` | `Sign DEV (keyless, manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim (AWS e Sigstore) | ECR (assinaturas e attestations como referrers) |
 | `release-register-dev.yml` | `Factory - Registro de release DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (registro da Release) |
 | `approve-dev.yml` | `Factory - Aprovação de release DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (aprovação) |
-| `approve-policy-dev.yml` | `Factory - Aprovação de release DEV por política` | `workflow_call` e `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (aprovação) |
+| `approve-policy-dev.yml` | `Factory - Aprovação de release DEV por política` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (aprovação) |
 | `promote-dev.yml` | `Promote DEV (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (recibos, estados) e ECR (tag `stable`) |
 | `inspect-dev.yml` | `Factory - Inspeção DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não (só leitura) |
 | `health-collect-dev.yml` | `Factory - Saúde DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código; ver 3.9 |
@@ -288,8 +288,8 @@ continua no repositório até a retirada prevista na D51 (P4 b), que é outra en
 | `smoke_runs` | sim | um `UNIDADE=r<run>-a<tentativa>` por unidade: o run do `consumer-smoke-dev` |
 | `window`, `config_sha256` | sim | os da configuração operacional, como no `promote-dev` |
 
-**Gatilhos.** `workflow_call`, por onde a cadeia o chama, e `workflow_dispatch`, para recuperação e
-diagnóstico. Sem agendamento. **Permissões.** `contents: read`, `id-token: write` e `actions: read`
+**Gatilho.** Só `workflow_dispatch`, como em todo workflow que assume a role: a cadeia o inicia por
+dispatch, e uma recuperação também. Sem `workflow_call` e sem agendamento. **Permissões.** `contents: read`, `id-token: write` e `actions: read`
 (os runs e os artifacts das evidências, e o `run_started_at` deste run, que é o instante da
 aprovação). **Concorrência:** `factory-v2-destination-DEV`, sem cancelar run em andamento.
 
@@ -301,7 +301,10 @@ aprovação). **Concorrência:** `factory-v2-destination-DEV`, sem cancelar run 
    evidências, ou para o job se um run não for o que tem de ser.
 2. `approve-by-policy --before-verifier`: relê a Release; se a aprovação já existe, o job termina
    sem escrever; o `plan` tem de bloquear a Release só pela aprovação ausente; os gates do destino
-   têm de passar; cobertura e consumer smoke têm de valer para os digests do registro.
+   têm de passar; cobertura e consumer smoke têm de valer para os digests do registro. O relatório
+   desta invocação é então conferido contra o run (commit, versão, configuração, arquivos de
+   `policies/`, operação e release). Se não confere, o job para aqui, antes da pré-busca, do
+   verificador e da escrita.
 3. Pré-busca dos layouts desses digests para o verificador (opção B), com o passo do `promote-dev`.
 4. `approve-by-policy`: as mesmas conferências de novo, TRUST e SCAN do verificador da CL-14 em
    cada digest de cada membro e, só então, a aprovação, criação única e relida.
@@ -320,7 +323,8 @@ contrato. Sem a opção B (`FACTORY_V2_DEV_OPTION_B`), o verificador não conclu
 O `promote-dev` não muda e confere TRUST e SCAN de novo.
 
 **Falhas comuns.** `approval evidence refused: ...` (um run não é o do workflow, da branch, da
-tentativa ou da conclusão esperados); `approve-by-policy --before-verifier ended with exit 1
+tentativa ou da conclusão esperados); `p1-ready: the report is not of this run: policies` (a pasta
+`policies/` do commit tem um arquivo que a CLI não lista, e nada foi escrito); `approve-by-policy --before-verifier ended with exit 1
 (REFUSED)` (o relatório lista o gate e o motivo); `no approval by this run` no veredito.
 
 ## 3.6 `promote-dev.yml`: promoção em DEV

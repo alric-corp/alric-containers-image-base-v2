@@ -10,6 +10,8 @@
 #      identifier; an approval that already exists ends the job with no write; the plan must block
 #      the release for the missing approval alone (no hold, quarantine or divergence); the gates of
 #      the destination must pass; coverage and consumer smoke must hold for the digests of the record;
+#      the report of this invocation is then checked against this run (commit, version,
+#      configuration, policy files, operation, release), before anything below runs;
 #   3. the layouts of those digests are pre-fetched for the verifier (option B), as promote-dev does;
 #   4. distroless-factory approve-by-policy: the same checks again, then TRUST and SCAN of the CL-14
 #      verifier on every member digest, and only then the approval, create-once and read back.
@@ -20,11 +22,12 @@
 # recorded names it and the revision of the package. It exists for DEV alone: the command accepts no
 # other environment, and nothing here writes for HOM.
 #
-# workflow_call is how the chain starts this workflow; workflow_dispatch stays for recovery and
-# diagnosis. No recurring schedule. Nothing is copied from promote-dev.yml: the step "Extract the
-# shared steps" takes, from the promote-dev.yml of the same commit, the pinned CLI, its read-back,
-# the pinned AWS SDK, the configuration and profiles, the verifier tools, the proof of the
-# no-network namespace and the pre-fetch, records the SHA-256 of each and runs them as they are.
+# workflow_dispatch is the only trigger, as in every other workflow that assumes the role: the
+# chain starts it by a dispatch, and so does a recovery. No workflow_call and no recurring schedule.
+# Nothing is copied from promote-dev.yml: the step "Extract the shared steps" takes, from the
+# promote-dev.yml of the same commit, the pinned CLI, its read-back, the pinned AWS SDK, the
+# configuration and profiles, the verifier tools, the proof of the no-network namespace and the
+# pre-fetch, records the SHA-256 of each and runs them as they are.
 #
 # What this does not cover: the files are the content of the artifacts GitHub served for those run
 # ids, and the token that reads them is the one of this run; whether a unit has a route gate comes
@@ -38,32 +41,6 @@ name: Factory - Aprovação de release DEV por política
 run-name: approve DEV Release ${{ inputs.release }} by policy
 
 on:
-  workflow_call:
-    inputs:
-      sha:
-        description: Full commit SHA to run; the head of develop
-        required: true
-        type: string
-      release:
-        description: Release to approve, r<run>-a<attempt>
-        required: true
-        type: string
-      units:
-        description: The units of that release, as in the catalog, separated by spaces
-        required: true
-        type: string
-      smoke_runs:
-        description: The consumer smoke run of each unit, UNIT=r<run>-a<attempt> pairs separated by spaces
-        required: true
-        type: string
-      window:
-        description: Window identifier, equal to authorized_window of the configuration
-        required: true
-        type: string
-      config_sha256:
-        description: SHA-256 of the operational configuration of the window
-        required: true
-        type: string
   workflow_dispatch:
     inputs:
       sha:
@@ -109,7 +86,7 @@ jobs:
     name: Approve DEV Release by policy
     runs-on: ubuntu-24.04
     # Not less than the sum of the step limits below.
-    timeout-minutes: 250
+    timeout-minutes: 252
     permissions:
       contents: read
       id-token: write
@@ -377,6 +354,85 @@ jobs:
           [ "$rc" = 0 ] || { echo "::error::approve-by-policy --before-verifier ended with exit ${rc} (${decision})"; exit 1; }
           case "$decision" in READY_FOR_VERIFIER|ALREADY_APPROVED) ;; *) echo "::error::unexpected decision ${decision}"; exit 1 ;; esac
 
+      - name: Check the first report against this run (before the verifier and the write)
+        timeout-minutes: 2
+        run: |
+          # No network. Writes the judge of the reports, once, and runs it on the report of the first
+          # invocation. A report that is not of this run (commit, version, configuration, policy
+          # files, operation, release) stops the job here: before the pre-fetch, the verifier and the
+          # only write. The step "Verdict" runs the same file on both reports.
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          umask 077
+          set -C
+          cat > "$base/bin/approval_judge.py" <<'PY'
+          import hashlib, json, pathlib, sys
+          mode, reports, sha, config_sha256, release, op_id, version, policies_dir = sys.argv[1:9]
+          if mode not in ('first', 'verdict'):
+              sys.exit(f'unknown mode {mode!r}')
+          reports = pathlib.Path(reports)
+          root = pathlib.Path(policies_dir)
+          policies = [{'path': path.relative_to(root).as_posix(), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+                      for path in sorted(root.rglob('*')) if path.is_file()]
+
+          def checked(label):
+              report = json.loads((reports / f'{label}.json').read_text(encoding='utf-8'))
+              code = int((reports / f'{label}.exit').read_text().strip())
+              provenance = report.get('provenance') or {}
+              executor = provenance.get('executor') or {}
+              facts = {
+                  'record': report.get('record') == 'approval-policy-report' and report.get('schema_version') == 1,
+                  'command': (report.get('command'), report.get('environment')) == ('approve-by-policy', 'DEV'),
+                  'operation': report.get('op_id') == op_id,
+                  'exit code': report.get('exit_code') == code,
+                  'release': (report.get('release') or {}).get('release_id') == release,
+                  'revision': (executor.get('revision'), executor.get('version')) == (sha, version),
+                  'configuration': provenance.get('config_sha256') == config_sha256,
+                  'policies': provenance.get('policies') == policies,
+                  'policy': (report.get('policy') or {}).get('id') == 'approval-DEV-1',
+              }
+              failed = [name for name, holds in facts.items() if not holds]
+              if failed:
+                  sys.exit(f'{label}: the report is not of this run: ' + ', '.join(failed))
+              return report, code
+
+          ready, ready_code = checked('p1-ready')
+          existed = (ready_code, ready.get('decision')) == (0, 'ALREADY_APPROVED')
+          if not existed and ((ready_code, ready.get('decision')) != (0, 'READY_FOR_VERIFIER') or ready.get('write') is not None):
+              sys.exit('the first invocation did not end ready for the verifier')
+          if mode == 'first':
+              print(f'first invocation for {release}: {ready["decision"]}, and the report is of this run')
+              sys.exit(0)
+          if existed:
+              print(f'approval by policy of {release}: ALREADY_APPROVED by {ready["write"]["read_back"]["approver"]}; nothing written')
+              sys.exit(0)
+          if not (reports / 'p2-approve.json').is_file():
+              sys.exit('the second invocation left no report')
+          report, code = checked('p2-approve')
+          for item in report.get('refusals') or []:
+              print(f'- refused, {item["gate"]}: {item["detail"]}')
+          write = report.get('write') or {}
+          back = write.get('read_back') or {}
+          approver = f'policy:approval-DEV-1@{sha}'
+          if (code, report.get('decision')) == (0, 'ALREADY_APPROVED'):
+              print(f'approval by policy of {release}: ALREADY_APPROVED by {back.get("approver")}; nothing written')
+              sys.exit(0)
+          if (code, report.get('decision'), back.get('approver'), report.get('refusals')) != (0, 'APPROVED', approver, []):
+              sys.exit(f'approval by policy of {release}: {report.get("decision")} (exit {code}); no approval by this run')
+          passed = sorted((item['artifact'], item['gate']) for item in report.get('verifier') or [] if item['status'] == 'PASSED')
+          digests = report['release']['digests']
+          if passed != sorted((artifact, gate) for artifact in digests for gate in ('SCAN', 'TRUST')):
+              sys.exit('the report does not show TRUST and SCAN PASSED for every member')
+          print(f'approval by policy of {release}: APPROVED, {write.get("outcome")}, by {approver}')
+          for artifact, digest in digests.items():
+              print(f'{artifact} digest {digest}')
+          print(f'release bytes sha256 {report["release"]["release_sha256"]}')
+          PY
+          set +C
+          python3 -I "$base/bin/approval_judge.py" first "$base/reports" "$DISPATCH_SHA" "$DISPATCH_CONFIG_SHA256" \
+            "$DISPATCH_RELEASE" "op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" \
+            "${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}" "$GITHUB_WORKSPACE/policies" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Give the digests of the release to the shared pre-fetch step
         if: ${{ steps.ready.outputs.decision == 'READY_FOR_VERIFIER' && vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
         timeout-minutes: 2
@@ -432,68 +488,13 @@ jobs:
         timeout-minutes: 5
         run: |
           # No network. Green only for an approval written and read back by this run, or for an
-          # approval that already existed. Every report is checked against this run before it counts.
+          # approval that already existed. Both reports are checked against this run before they
+          # count, by the judge the step "Check the first report against this run" wrote.
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
-          python3 -I - "$base/reports" "$DISPATCH_SHA" "$DISPATCH_CONFIG_SHA256" "$DISPATCH_RELEASE" \
-            "op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" "${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}" \
-            "$GITHUB_WORKSPACE/policies" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
-          import hashlib, json, pathlib, sys
-          reports, sha, config_sha256, release, op_id, version, policies_dir = sys.argv[1:8]
-          reports = pathlib.Path(reports)
-          root = pathlib.Path(policies_dir)
-          policies = [{'path': path.relative_to(root).as_posix(), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
-                      for path in sorted(root.rglob('*')) if path.is_file()]
-
-          def checked(label):
-              report = json.loads((reports / f'{label}.json').read_text(encoding='utf-8'))
-              code = int((reports / f'{label}.exit').read_text().strip())
-              provenance = report.get('provenance') or {}
-              executor = provenance.get('executor') or {}
-              facts = {
-                  'record': report.get('record') == 'approval-policy-report' and report.get('schema_version') == 1,
-                  'command': (report.get('command'), report.get('environment')) == ('approve-by-policy', 'DEV'),
-                  'operation': report.get('op_id') == op_id,
-                  'exit code': report.get('exit_code') == code,
-                  'release': (report.get('release') or {}).get('release_id') == release,
-                  'revision': (executor.get('revision'), executor.get('version')) == (sha, version),
-                  'configuration': provenance.get('config_sha256') == config_sha256,
-                  'policies': provenance.get('policies') == policies,
-                  'policy': (report.get('policy') or {}).get('id') == 'approval-DEV-1',
-              }
-              failed = [name for name, holds in facts.items() if not holds]
-              if failed:
-                  sys.exit(f'{label}: the report is not of this run: ' + ', '.join(failed))
-              return report, code
-
-          ready, ready_code = checked('p1-ready')
-          if (ready_code, ready.get('decision')) == (0, 'ALREADY_APPROVED'):
-              print(f'approval by policy of {release}: ALREADY_APPROVED by {ready["write"]["read_back"]["approver"]}; nothing written')
-              sys.exit(0)
-          if (ready_code, ready.get('decision')) != (0, 'READY_FOR_VERIFIER') or ready.get('write') is not None:
-              sys.exit('the first invocation did not end ready for the verifier')
-          if not (reports / 'p2-approve.json').is_file():
-              sys.exit('the second invocation left no report')
-          report, code = checked('p2-approve')
-          for item in report.get('refusals') or []:
-              print(f'- refused, {item["gate"]}: {item["detail"]}')
-          write = report.get('write') or {}
-          back = write.get('read_back') or {}
-          approver = f'policy:approval-DEV-1@{sha}'
-          if (code, report.get('decision')) == (0, 'ALREADY_APPROVED'):
-              print(f'approval by policy of {release}: ALREADY_APPROVED by {back.get("approver")}; nothing written')
-              sys.exit(0)
-          if (code, report.get('decision'), back.get('approver'), report.get('refusals')) != (0, 'APPROVED', approver, []):
-              sys.exit(f'approval by policy of {release}: {report.get("decision")} (exit {code}); no approval by this run')
-          passed = sorted((item['artifact'], item['gate']) for item in report.get('verifier') or [] if item['status'] == 'PASSED')
-          digests = report['release']['digests']
-          if passed != sorted((artifact, gate) for artifact in digests for gate in ('SCAN', 'TRUST')):
-              sys.exit('the report does not show TRUST and SCAN PASSED for every member')
-          print(f'approval by policy of {release}: APPROVED, {write.get("outcome")}, by {approver}')
-          for artifact, digest in digests.items():
-              print(f'{artifact} digest {digest}')
-          print(f'release bytes sha256 {report["release"]["release_sha256"]}')
-          PY
+          python3 -I "$base/bin/approval_judge.py" verdict "$base/reports" "$DISPATCH_SHA" "$DISPATCH_CONFIG_SHA256" \
+            "$DISPATCH_RELEASE" "op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" \
+            "${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}" "$GITHUB_WORKSPACE/policies" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Sanitize the reports
         # always(): a refused or failed run keeps its evidence; only the sanitized copy is uploaded.

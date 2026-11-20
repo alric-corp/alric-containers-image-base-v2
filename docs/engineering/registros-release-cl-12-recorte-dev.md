@@ -227,11 +227,13 @@ verificador, o plano, as evidências com o SHA-256 do documento, e a proveniênc
 do workflow, do repositório, da branch `develop`, do id, da tentativa e da conclusão esperados. O
 leitor da CLI é total: chave a mais, chave repetida ou tipo errado recusam o documento inteiro.
 
-**O invólucro.** `.github/workflows/approve-policy-dev.yml`, por `workflow_call` e
-`workflow_dispatch`, no grupo `factory-v2-destination-DEV`, sem cancelar run em andamento. Não
-confere ator. Faz duas invocações: a primeira com `--before-verifier`, a pré-busca dos layouts
-(opção B), e a segunda, que é a única escrita. O veredito só fica verde para uma aprovação gravada
-e relida por este run, ou para uma que já existia.
+**O invólucro.** `.github/workflows/approve-policy-dev.yml`, só por `workflow_dispatch`, no grupo
+`factory-v2-destination-DEV`, sem cancelar run em andamento. Não confere ator. Faz duas
+invocações: a primeira com `--before-verifier`, a pré-busca dos layouts (opção B), e a segunda,
+que é a única escrita. O relatório da primeira invocação é conferido contra o run (commit, versão,
+configuração, arquivos de `policies/`, operação e release) antes da pré-busca e da escrita: se não
+confere, o job para sem escrever. O veredito roda o mesmo conferidor sobre os dois relatórios e só
+fica verde para uma aprovação gravada e relida por este run, ou para uma que já existia.
 
 **Ambiente (lição 8).** O comando só aceita `--env DEV`, a tabela de políticas só tem DEV, e o
 adapter de registros é o do ambiente da invocação. O HOM não ganha escritor de aprovação por esta

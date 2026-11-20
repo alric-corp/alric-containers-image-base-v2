@@ -2,10 +2,12 @@
 
 The workflow never runs here. These checks read approve-policy-dev.yml as text and as a document,
 and run the programs it embeds (the extractor of the shared steps, the adapter of the pre-fetch and
-the verdict) on synthetic inputs. What they hold: no person and no actor is part of the path; the
-only environment is DEV; the one command that can write runs once, after the evidence, the first
-invocation and the pre-fetch, and only when the first invocation ended ready; a report that is not of
-this run, or that is not an approval written by this run, ends the job red. No network, no AWS.
+the judge of the reports) on synthetic inputs. What they hold: no person and no actor is part of the
+path; a dispatch is the only trigger; the only environment is DEV; the one command that can write
+runs once, after the evidence, the first invocation, the judge of its report and the pre-fetch, and
+only when the first invocation ended ready; a first report that is not of this run stops the job
+before the write; a report that is not an approval written by this run ends the job red. No network,
+no AWS.
 """
 import hashlib
 import json
@@ -39,6 +41,7 @@ ORDER = [
     'Option B - prove the no-network namespace (shared with promote-dev)',
     "Read this run's start time (the approval instant)", 'Collect the evidence of the release from GitHub',
     'Invocation 1 of 2 - approve-by-policy --before-verifier',
+    'Check the first report against this run (before the verifier and the write)',
     'Give the digests of the release to the shared pre-fetch step',
     'Option B - pre-fetch the layouts of the release (shared with promote-dev)',
     'Invocation 2 of 2 - approve-by-policy (the only write)', 'Verdict', 'Sanitize the reports',
@@ -59,6 +62,10 @@ RELEASE = 'r100-a1'
 OP = 'op-promote-r900-a1'
 VERSION = f'0.1.0.dev0+g{SHA}'
 READY, WRITE = 'Invocation 1 of 2 - approve-by-policy --before-verifier', 'Invocation 2 of 2 - approve-by-policy (the only write)'
+JUDGE = 'Check the first report against this run (before the verifier and the write)'
+ADAPTER, PREFETCH = ('Give the digests of the release to the shared pre-fetch step',
+                     'Option B - pre-fetch the layouts of the release (shared with promote-dev)')
+EVIDENCE_KEPT = ('Sanitize the reports', 'Upload the sanitized reports (retention RD-09)')
 
 
 def step(name, steps=STEPS):
@@ -96,18 +103,16 @@ def run_program(program, *args):
 
 
 class TriggerTests(unittest.TestCase):
-    def test_the_chain_calls_it_and_a_dispatch_stays_for_recovery_with_no_schedule(self):
-        self.assertEqual(list(DOC['on']), ['workflow_call', 'workflow_dispatch'])
-        self.assertNotRegex(TEXT, r'(?m)^\s*(schedule|push|pull_request|pull_request_target|workflow_run):')
+    def test_a_dispatch_is_the_only_trigger_with_no_call_and_no_schedule(self):
+        # As every other workflow that assumes the role: the chain starts it by a dispatch.
+        self.assertEqual(list(DOC['on']), ['workflow_dispatch'])
+        self.assertNotRegex(TEXT, r'(?m)^\s*(schedule|push|pull_request|pull_request_target|workflow_run|workflow_call):')
 
-    def test_both_triggers_take_the_same_required_inputs_and_none_is_an_approver_or_an_instant(self):
-        for trigger in ('workflow_call', 'workflow_dispatch'):
-            inputs = DOC['on'][trigger]['inputs']
-            with self.subTest(trigger=trigger):
-                self.assertEqual(set(inputs), INPUTS)
-                self.assertTrue(all(item['required'] in (True, 'true') and item['type'] == 'string'
-                                    for item in inputs.values()))
-        self.assertTrue(all(item.get('default') == '' for item in DOC['on']['workflow_dispatch']['inputs'].values()))
+    def test_the_dispatch_takes_these_required_inputs_and_none_is_an_approver_or_an_instant(self):
+        inputs = DOC['on']['workflow_dispatch']['inputs']
+        self.assertEqual(set(inputs), INPUTS)
+        self.assertTrue(all(item['required'] in (True, 'true') and item['type'] == 'string' and item.get('default') == ''
+                            for item in inputs.values()))
 
     def test_one_job_in_the_write_group_of_dev_that_is_never_cancelled(self):
         self.assertEqual(list(DOC['jobs']), ['approve-policy-dev'])
@@ -123,7 +128,7 @@ class TriggerTests(unittest.TestCase):
         self.assertTrue(all('timeout-minutes' in item for item in STEPS))
         total = sum(int(item['timeout-minutes']) for item in STEPS)
         self.assertGreaterEqual(int(JOB['timeout-minutes']), total)
-        self.assertEqual(int(JOB['timeout-minutes']), 250)
+        self.assertEqual(int(JOB['timeout-minutes']), 252)
 
 
 class NoPersonTests(unittest.TestCase):
@@ -201,9 +206,46 @@ class WriteTests(unittest.TestCase):
 
     def test_the_pre_fetch_runs_only_between_a_ready_first_invocation_and_the_write(self):
         condition = "${{ steps.ready.outputs.decision == 'READY_FOR_VERIFIER' && vars.FACTORY_V2_DEV_OPTION_B == 'true' }}"
-        for name in ('Give the digests of the release to the shared pre-fetch step',
-                     'Option B - pre-fetch the layouts of the release (shared with promote-dev)'):
+        for name in (ADAPTER, PREFETCH):
             self.assertEqual(step(name)['if'], condition)
+
+    def test_the_first_report_is_judged_right_after_the_first_invocation_and_before_the_write(self):
+        names = [item['name'] for item in STEPS]
+        self.assertEqual(names.index(JUDGE), names.index(READY) + 1)
+        for later in (ADAPTER, PREFETCH, WRITE, 'Verdict'):
+            with self.subTest(later=later):
+                self.assertLess(names.index(JUDGE), names.index(later))
+        # It always runs after a first invocation that ended well, and its failure stops the job.
+        self.assertNotIn('if', step(JUDGE))
+
+    def test_a_failed_step_stops_everything_but_the_keeping_of_the_evidence(self):
+        # A condition without a status function only holds after success: no step but the two that
+        # keep the evidence names one, and no step goes on after an error.
+        for item in STEPS:
+            with self.subTest(step=item['name']):
+                self.assertNotIn('continue-on-error', item)
+                if item['name'] not in EVIDENCE_KEPT:
+                    self.assertNotRegex(str(item.get('if', '')), r'always\(|failure\(|cancelled\(|success\(')
+        self.assertNotIn('continue-on-error', JOB)
+
+    def test_the_verdict_runs_the_judge_the_first_check_wrote_with_the_same_arguments(self):
+        call = r'python3 -I "\$base/bin/approval_judge\.py" ([a-z]+) (.*?) \| tee -a "\$GITHUB_STEP_SUMMARY"'
+        first, verdict = re.findall(call, step(JUDGE)['run'], re.S), re.findall(call, step('Verdict')['run'], re.S)
+        self.assertEqual(([mode for mode, _ in first], [mode for mode, _ in verdict]), (['first'], ['verdict']))
+        self.assertEqual(first[0][1], verdict[0][1])
+        self.assertEqual(' '.join(first[0][1].replace('\\\n', ' ').split()),
+                         '"$base/reports" "$DISPATCH_SHA" "$DISPATCH_CONFIG_SHA256" "$DISPATCH_RELEASE" '
+                         '"op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" "${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}" '
+                         '"$GITHUB_WORKSPACE/policies"')
+        # Written once, never over an existing file, and run by these two steps alone.
+        script = step(JUDGE)['run']
+        self.assertLess(script.index('set -C\n'), script.index('cat > "$base/bin/approval_judge.py" <<\'PY\'\n'))
+        self.assertEqual(TEXT.count('approval_judge.py'), 3)
+        self.assertNotIn("<<'PY'", step('Verdict')['run'])
+        # The status of the judge is the status of the step: the pipe to the summary does not hide it.
+        for name in (JUDGE, 'Verdict'):
+            with self.subTest(step=name):
+                self.assertIn('set -euo pipefail\n', code(step(name)['run']))
 
     def test_the_verdict_runs_only_when_nothing_failed_and_the_evidence_is_always_uploaded(self):
         self.assertNotIn('if', step('Verdict'))
@@ -372,10 +414,10 @@ class PrefetchAdapterTests(unittest.TestCase):
         self.assertNotEqual(again.returncode, 0)
 
 
-class VerdictTests(unittest.TestCase):
-    """The verdict program on synthetic reports: green only for an approval of this run, or one that existed."""
+class JudgeCase(unittest.TestCase):
+    """Synthetic reports for the judge of the reports, the one program of the steps JUDGE and Verdict."""
 
-    PROGRAM = embedded('Verdict')
+    PROGRAM = embedded(JUDGE)
     DIGESTS = {'go1-26': 'sha256:' + '1' * 64, 'go1-26-dev': 'sha256:' + '2' * 64}
 
     def setUp(self):
@@ -413,13 +455,111 @@ class VerdictTests(unittest.TestCase):
         (self.reports / f'{label}.json').write_text(json.dumps(report), encoding='utf-8')
         (self.reports / f'{label}.exit').write_text(f'{report["exit_code"] if code is None else code}\n')
 
-    def verdict(self):
-        return run_program(self.PROGRAM, self.reports, SHA, CONFIG, RELEASE, OP, VERSION, self.root / 'policies')
+    def judge(self, mode):
+        return run_program(self.PROGRAM, mode, self.reports, SHA, CONFIG, RELEASE, OP, VERSION, self.root / 'policies')
 
     def ready(self, **changes):
         report = self.report('READY_FOR_VERIFIER', **changes)
         report['refusals'] = [{'gate': 'TRUST', 'detail': 'not evaluated'}, {'gate': 'SCAN', 'detail': 'not evaluated'}]
         self.place('p1-ready', report)
+
+    def not_of_this_run(self):
+        """One change of a report per fact the judge checks, by the name the judge gives the fact."""
+        def provenance(**changes):
+            return {'provenance': {'config_sha256': CONFIG, 'policies': self.policies,
+                                   'executor': {'revision': SHA, 'version': VERSION}, **changes}}
+
+        return {
+            'record': dict(record='operation-report'),
+            'command': dict(command='approve'),
+            'operation': dict(op_id='op-promote-r1-a1'),
+            'release': dict(release={'release_id': 'r99-a1', 'digests': dict(self.DIGESTS), 'release_sha256': 'e' * 64}),
+            'revision': provenance(executor={'revision': 'd' * 40, 'version': VERSION}),
+            'configuration': provenance(config_sha256='0' * 64),
+            'policies': provenance(policies=self.policies[:1]),
+            'policy': dict(policy={'id': 'approval-DEV-2'}),
+        }
+
+
+class FirstReportTests(JudgeCase):
+    """The judge on the report of the first invocation alone: what stops the job before the only write."""
+
+    def first(self):
+        return self.judge('first')
+
+    def test_a_ready_report_of_this_run_passes_and_the_second_report_is_not_read(self):
+        self.ready()
+        (self.reports / 'p2-approve.json').write_text('not a report')
+        done = self.first()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, f'first invocation for {RELEASE}: READY_FOR_VERIFIER, and the report is of this run\n')
+
+    def test_an_approval_that_already_existed_passes(self):
+        self.place('p1-ready', self.report('ALREADY_APPROVED'))
+        done = self.first()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, f'first invocation for {RELEASE}: ALREADY_APPROVED, and the report is of this run\n')
+
+    def test_a_report_that_is_not_of_this_run_stops_and_says_what_differs(self):
+        for name, changes in self.not_of_this_run().items():
+            for decision in ('READY_FOR_VERIFIER', 'ALREADY_APPROVED'):
+                with self.subTest(case=name, decision=decision):
+                    self.place('p1-ready', self.report(decision, **changes))
+                    done = self.first()
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn(f'p1-ready: the report is not of this run: {name}', done.stderr)
+                    self.assertEqual(done.stdout, '')
+
+    def test_a_file_of_the_policies_directory_that_the_report_does_not_list_stops(self):
+        # 2026-11-20: a fifth file under policies/, which the CLI does not read, made every report differ
+        # from the directory. The job has to stop on the first report, with nothing written.
+        self.ready()
+        self.assertEqual(self.first().returncode, 0)
+        (self.root / 'policies/identity').mkdir()
+        (self.root / 'policies/identity/matrix.json').write_text('{}\n')
+        done = self.first()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('p1-ready: the report is not of this run: policies', done.stderr)
+
+    def test_an_exit_code_that_is_not_the_one_of_the_process_stops(self):
+        self.place('p1-ready', self.report('READY_FOR_VERIFIER'), code=3)
+        done = self.first()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('p1-ready: the report is not of this run: exit code', done.stderr)
+
+    def test_a_first_invocation_that_is_not_ready_stops(self):
+        written = {'outcome': 'CREATED', 'read_back': {'approver': f'policy:approval-DEV-1@{SHA}'}}
+        cases = (self.report('REFUSED', 1), self.report('APPROVED'), self.report(None, 3), self.report(None, 70),
+                 self.report('READY_FOR_VERIFIER', 1), self.report('READY_FOR_VERIFIER', write=written),
+                 self.report('ALREADY_APPROVED', 3))
+        for report in cases:
+            with self.subTest(decision=report['decision'], code=report['exit_code']):
+                self.place('p1-ready', report)
+                done = self.first()
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn('the first invocation did not end ready for the verifier', done.stderr)
+
+    def test_a_missing_report_or_exit_status_stops(self):
+        self.assertNotEqual(self.first().returncode, 0)
+        self.ready()
+        (self.reports / 'p1-ready.exit').unlink()
+        self.assertNotEqual(self.first().returncode, 0)
+
+    def test_a_mode_that_is_not_one_of_the_two_stops_whatever_the_reports_say(self):
+        self.ready()
+        self.place('p2-approve', self.report('APPROVED'))
+        for mode in ('', 'FIRST', 'final'):
+            with self.subTest(mode=mode):
+                done = self.judge(mode)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn('unknown mode', done.stderr)
+
+
+class VerdictTests(JudgeCase):
+    """The judge on both reports: green only for an approval of this run, or one that existed."""
+
+    def verdict(self):
+        return self.judge('verdict')
 
     def test_an_approval_written_and_read_back_by_this_run_is_green(self):
         self.ready()
@@ -466,21 +606,7 @@ class VerdictTests(unittest.TestCase):
                 self.assertNotEqual(self.verdict().returncode, 0)
 
     def test_a_report_that_is_not_of_this_run_is_red_and_says_what_differs(self):
-        def provenance(**changes):
-            return {'provenance': {'config_sha256': CONFIG, 'policies': self.policies,
-                                   'executor': {'revision': SHA, 'version': VERSION}, **changes}}
-
-        cases = {
-            'record': dict(record='operation-report'),
-            'command': dict(command='approve'),
-            'operation': dict(op_id='op-promote-r1-a1'),
-            'release': dict(release={'release_id': 'r99-a1', 'digests': dict(self.DIGESTS), 'release_sha256': 'e' * 64}),
-            'revision': provenance(executor={'revision': 'd' * 40, 'version': VERSION}),
-            'configuration': provenance(config_sha256='0' * 64),
-            'policies': provenance(policies=self.policies[:1]),
-            'policy': dict(policy={'id': 'approval-DEV-2'}),
-        }
-        for name, changes in cases.items():
+        for name, changes in self.not_of_this_run().items():
             for label in ('p1-ready', 'p2-approve'):
                 with self.subTest(case=name, report=label):
                     self.ready(**(changes if label == 'p1-ready' else {}))
@@ -529,6 +655,70 @@ class VerdictTests(unittest.TestCase):
                 change(report)
                 self.place('p2-approve', report)
                 self.assertNotEqual(self.verdict().returncode, 0)
+
+
+class JudgeStepsTests(JudgeCase):
+    """The two steps of the judge as bash runs them: the status of the judge is the status of the step."""
+
+    def setUp(self):
+        super().setUp()
+        base = self.root / 'runner/factory-v2'
+        (base / 'bin').mkdir(parents=True)
+        (base / 'reports').symlink_to(self.reports)
+        self.file = base / 'bin/approval_judge.py'
+        stubs = self.root / 'stubs'
+        stubs.mkdir()
+        (stubs / 'python3').write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        (stubs / 'python3').chmod(0o755)
+        self.environ = {
+            'PATH': f'{stubs}:/usr/bin:/bin', 'RUNNER_TEMP': str(self.root / 'runner'), 'GITHUB_WORKSPACE': str(self.root),
+            'GITHUB_STEP_SUMMARY': str(self.root / 'summary'), 'GITHUB_RUN_ID': '900', 'GITHUB_RUN_ATTEMPT': '1',
+            'DISPATCH_SHA': SHA, 'DISPATCH_CONFIG_SHA256': CONFIG, 'DISPATCH_RELEASE': RELEASE,
+            'FACTORY_PUBLIC_VERSION': '0.1.0.dev0',
+        }
+
+    def run_step(self, name):
+        # The command line GitHub uses for `shell: bash`.
+        return subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step(name)['run']],
+                              env=self.environ, capture_output=True, text=True, timeout=60)
+
+    def test_the_first_check_writes_the_judge_for_its_owner_alone_and_passes_a_report_of_this_run(self):
+        self.ready()
+        done = self.run_step(JUDGE)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.file.read_text(encoding='utf-8'), self.PROGRAM)
+        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+        line = f'first invocation for {RELEASE}: READY_FOR_VERIFIER, and the report is of this run\n'
+        self.assertEqual((done.stdout, (self.root / 'summary').read_text(encoding='utf-8')), (line, line))
+
+    def test_a_first_report_that_is_not_of_this_run_fails_the_step(self):
+        self.ready()
+        (self.root / 'policies/identity').mkdir()
+        (self.root / 'policies/identity/matrix.json').write_text('{}\n')
+        done = self.run_step(JUDGE)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('p1-ready: the report is not of this run: policies', done.stderr)
+
+    def test_the_judge_is_never_written_over_an_existing_file(self):
+        self.ready()
+        self.file.write_text('print("planted")\n')
+        done = self.run_step(JUDGE)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual((self.file.read_text(), done.stdout), ('print("planted")\n', ''))
+
+    def test_the_verdict_step_runs_that_file_and_fails_when_it_fails(self):
+        self.ready()
+        missing = self.run_step('Verdict')
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(self.run_step(JUDGE).returncode, 0)
+        self.place('p2-approve', self.report('APPROVED'))
+        done = self.run_step('Verdict')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f'approval by policy of {RELEASE}: APPROVED, CREATED, by policy:approval-DEV-1@{SHA}', done.stdout)
+        self.place('p2-approve', self.report('REFUSED', 1))
+        refused = self.run_step('Verdict')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('no approval by this run', refused.stderr)
 
 
 class SanitizeTests(unittest.TestCase):
