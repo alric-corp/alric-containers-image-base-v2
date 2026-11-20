@@ -298,6 +298,60 @@ class WorkflowMutants(unittest.TestCase):
         found = ipc.verify(MATRIX, MATRIX, texts)
         self.assertTrue(any(item.startswith('V-5') and 'ci.yml' in item and 'reuses' in item for item in found))
 
+    def test_id_token_equivalent_yaml_forms_are_privileged(self):
+        forms = ('  id-token: "write"\n', "  id-token: 'write'\n", '  "id-token": write\n',
+                 '  id-token : write\n', '  id-token:\n    write\n', '  id-token:  # c\n    "write"\n',
+                 '  ID-TOKEN: write\n')
+        for form in forms:
+            with self.subTest(form=form):
+                self.assertTrue(ipc.scan_workflow(f'permissions:\n{form}')['id_token'])
+
+    def test_permissions_value_on_the_next_line_is_privileged(self):
+        for form in ('  { id-token: write }\n', '  write-all\n', '  *perms\n'):
+            with self.subTest(form=form):
+                self.assertTrue(ipc.scan_workflow(f'permissions:\n{form}')['id_token'])
+        self.assertTrue(ipc.scan_workflow('"permissions": write-all\n')['id_token'])
+        self.assertTrue(ipc.scan_workflow('permissions:\njobs:\n  a:\n')['id_token'])
+        self.assertTrue(ipc.scan_workflow("'permissions': { id-token: write }\n")['id_token'])
+
+    def test_block_permissions_without_write_are_not_privileged(self):
+        self.assertFalse(ipc.scan_workflow('permissions:\n  contents: read\n  id-token: none\n')['id_token'])
+        self.assertFalse(ipc.scan_workflow('permissions:\n  contents: read\n')['id_token'])
+
+    def test_role_assumption_forms_in_any_case(self):
+        for line in ('      - uses: AWS-Actions/Configure-AWS-Credentials@v4\n',
+                     '      - run: aws sts assume-role-with-web-identity --role-arn x\n',
+                     '  aws_role_arn: x\n'):
+            with self.subTest(line=line):
+                self.assertTrue(ipc.scan_workflow(line)['assumes_role'])
+
+    def test_reuse_with_quotes_or_another_repository(self):
+        for line in ("    uses: './.github/workflows/x.yml'\n", '    uses: org/repo/.github/workflows/x.yml@main\n'):
+            with self.subTest(line=line):
+                self.assertTrue(ipc.scan_workflow(line)['reuses_workflow'])
+
+    def test_triggers_as_list_or_quoted_key(self):
+        self.assertEqual(ipc.scan_workflow('on:\n  - push\n  - workflow_dispatch\n')['triggers'],
+                         ['push', 'workflow_dispatch'])
+        self.assertEqual(ipc.scan_workflow('"on":\n  pull_request:\n')['triggers'], ['pull_request'])
+
+    def test_yaml_extension_is_read_and_checked(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'a.yml').write_text('on: push\n', encoding='utf-8')
+            (Path(directory) / 'evil.yaml').write_text('on: push\npermissions:\n  id-token: write\n', encoding='utf-8')
+            texts = ipc._read_workflows(directory)
+        self.assertEqual(sorted(texts), ['a.yml', 'evil.yaml'])
+        found = ipc.verify(MATRIX, MATRIX, dict(WORKFLOWS, **{'evil.yaml': texts['evil.yaml']}))
+        self.assertTrue(any('evil.yaml' in item and item.startswith('V-5') for item in found))
+        self.assertTrue(any('evil.yaml' in item and item.startswith('V-6') for item in found))
+
+    def test_quoted_id_token_in_ci_is_a_violation(self):
+        texts = dict(WORKFLOWS)
+        texts['ci.yml'] = 'on:\n  pull_request:\n  push:\npermissions:\n  id-token: "write"\n'
+        found = ipc.verify(MATRIX, MATRIX, texts)
+        self.assertTrue(any(item.startswith('V-6') and 'ci.yml' in item and 'untrusted' in item for item in found))
+
 
 class TrustAndRuleMutants(unittest.TestCase):
     def test_second_assume_action(self):

@@ -29,7 +29,8 @@ candidate removes a forbidden item or widens an exclusive-write owner list.
 
 Guarantee limits: the check reads text. It does not read the live IAM inline policy, does not
 exercise an assumption and does not parse YAML (a line scan finds triggers, ``id-token`` and the
-role variable); a workflow that hides these in an anchor, an include or a reusable workflow is
+role variable; ``*.yml`` and ``*.yaml`` are read; quotes, a space before the colon and a value on
+the next line are tolerated); a workflow that hides these in an anchor, an include or a reusable workflow is
 not seen. ``permissions`` outside the block form (``write-all``, a flow map) counts as privileged;
 ``AWS_ROLE_ARN``, ``AWS_WEB_IDENTITY_TOKEN_FILE`` and ``configure-aws-credentials`` count as role
 assumption; ``uses: ./.github/workflows/...`` in a workflow declared without the role is a violation,
@@ -118,11 +119,24 @@ def scan_workflow(text):
     triggers, in_on = [], False
     id_token = assumes = False
     environment = reuses = False
+    pending = None  # (kind, indent) of a key whose value is on a following line
     for line in text.splitlines():
-        if re.match(r'^on:\s*$', line):
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if pending is not None:
+            kind, key_indent = pending
+            pending = None
+            if kind == 'id-token' and re.match(r"""^\s*['"]?write['"]?\s*(#.*)?$""", line):
+                id_token = True
+            # permissions with no mapping block on the next line (flow map, alias, write-all) is privileged
+            if kind == 'permissions' and not (
+                    indent > key_indent and re.match(r"""^\s*['"]?[\w-]+['"]?\s*:""", line)):
+                id_token = True
+        if re.match(r"""^['"]?on['"]?:\s*$""", line):
             in_on = True
             continue
-        inline = re.match(r'^on:\s*(.+)$', line)
+        inline = re.match(r"""^['"]?on['"]?:\s*(.+)$""", line)
         if inline:
             triggers += re.findall(r'[a-z_]+', inline.group(1))
             in_on = False
@@ -131,21 +145,24 @@ def scan_workflow(text):
             if re.match(r'^\S', line):
                 in_on = False
             else:
-                key = re.match(r'^  ([a-z_]+):', line)
+                key = re.match(r"""^ {2}(?:-\s+)?['"]?([a-z_]+)['"]?\s*(:|$)""", line)
                 if key:
                     triggers.append(key.group(1))
-        if re.match(r'^\s+id-token:\s*write\b', line):
+        # id-token: write, tolerant to quotes, a space before the colon and the flow form
+        if re.search(r"""['"]?id-token['"]?\s*:\s*['"]?write['"]?(\s|,|}|$)""", line, re.I):
             id_token = True
-        if line.lstrip().startswith('#'):
-            continue
+        elif re.search(r"""['"]?id-token['"]?\s*:\s*(#.*)?$""", line, re.I):
+            pending = ('id-token', indent)
         # permissions outside the block form understood (write-all, flow map) count as privileged
-        inline_permissions = re.match(r'^\s*permissions:\s*(\S.*?)\s*(#.*)?$', line)
+        inline_permissions = re.match(r"""^\s*['"]?permissions['"]?\s*:\s*(\S.*?)\s*(#.*)?$""", line)
         if inline_permissions and inline_permissions.group(1) not in ('read-all', '{}'):
             id_token = True
+        elif re.match(r"""^\s*['"]?permissions['"]?\s*:\s*(#.*)?$""", line):
+            pending = ('permissions', indent)
         if re.search(r'role-to-assume|OPERATOR_ROLE_ARN|AWS_ROLE_ARN|AWS_WEB_IDENTITY_TOKEN_FILE'
-                     r'|configure-aws-credentials', line):
+                     r'|configure-aws-credentials|assume-role-with-web-identity', line, re.I):
             assumes = True
-        if re.match(r'^\s*(-\s+)?uses:\s*\./\.github/workflows/', line):
+        if re.match(r"""^\s*(-\s+)?uses:\s*['"]?(\./|[\w.-]+/[\w.-]+/)\.github/workflows/""", line):
             reuses = True
         if re.match(r'^\s+environment:', line):
             environment = True
@@ -315,7 +332,7 @@ def _read_workflows(directory):
     path = Path(directory)
     if not path.is_dir():
         raise InputError(f'workflows directory not found: {directory}')
-    return {item.name: item.read_text(encoding='utf-8') for item in sorted(path.glob('*.yml'))}
+    return {item.name: item.read_text(encoding='utf-8') for item in sorted([*path.glob('*.yml'), *path.glob('*.yaml')])}
 
 
 def main(argv=None):
