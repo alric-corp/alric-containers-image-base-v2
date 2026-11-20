@@ -1042,6 +1042,7 @@ def approve_by_policy(args, *, compose=None, wall_clock=None):
     """
     from distroless_factory import composition
     from distroless_factory.adapters.release_codec import encode_release
+    from distroless_factory.adapters.verifier_report import VerifierEvidenceError
     compose = composition.compose if compose is None else compose
     wall_clock = _wall_clock if wall_clock is None else wall_clock
     started_at = wall_clock()
@@ -1082,6 +1083,12 @@ def approve_by_policy(args, *, compose=None, wall_clock=None):
         state['config_sha256'] = composed.config_sha256
         state['policies'] = [{'path': item.path, 'sha256': item.sha256} for item in composed.policies]
         state['caller'] = composed.preflight.observed.arn if composed.preflight.observed is not None else None
+        # The composition is the one of a plan, which reads only. This command writes, so it asks of
+        # the configuration what CL-09 §3.3 asks of a command that writes: the real clock and the
+        # canonical keys. Checked before any read of a record.
+        if composed.configuration.clock != 'system' or composed.configuration.records.base_prefix != '':
+            raise _Stop(INVALID_INVOCATION, 'CONFIGURATION',
+                        "an approval by policy needs clock 'system' and base_prefix ''")
         ref = _release_ref(args.release, tuple(ports.policies.accepted_producers()))
         registered = ports.releases.release_record(ref)
         if registered is None:
@@ -1122,7 +1129,9 @@ def approve_by_policy(args, *, compose=None, wall_clock=None):
         waiting = [item for item in before.refusals if item.detail != approval_policy.NOT_EVALUATED]
         if waiting or passed is not True:
             # A fact that needs no verifier already refuses: the verifier does not run.
-            state['refusals'] = before.refusals
+            state['refusals'] = before.refusals if passed is True else before.refusals + (approval_policy.Refusal(
+                approval_policy.ApprovalGate.DESTINATION, 'the gates of the destination did not pass'
+                if passed is False else 'the gates of the destination did not conclude'),)
             state['decision'] = POLICY_REFUSED
             if passed is None and not waiting:
                 state['decision'] = None
@@ -1142,7 +1151,12 @@ def approve_by_policy(args, *, compose=None, wall_clock=None):
         composed.verifier_log.deliver_plan(SimpleNamespace(op_id=args.op_id, release=release))
         results = []
         for image in release.images:
-            found = ports.verifier.verify(environment, ref.producer, image)
+            try:
+                found = ports.verifier.verify(environment, ref.producer, image)
+            except VerifierEvidenceError as refused:
+                # The barrier of CL-09 §9.9 refused the call: nothing was verified, nothing is approved.
+                raise _Stop(NOT_CONCLUDED, 'VERIFIER', f'the barrier of the verifier refused the call: {refused}',
+                            refused) from refused
             if not isinstance(found, tuple):
                 raise _Stop(NOT_CONCLUDED, 'VERIFIER', 'the verifier did not answer a tuple of results')
             results.extend(found)

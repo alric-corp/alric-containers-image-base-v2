@@ -259,6 +259,15 @@ class SmokeTests(unittest.TestCase):
                          [(ApprovalGate.CONSUMER_SMOKE, 'python3-14: 0 summary(ies), exactly one is needed')])
 
 
+class GateNamesTests(unittest.TestCase):
+    def test_the_gates_are_these_and_decide_never_refuses_for_the_destination(self):
+        self.assertEqual([gate.value for gate in ApprovalGate],
+                         ['POLICY', 'PLAN', 'DESTINATION', 'IDENTITY', 'TRUST', 'SCAN', 'COVERAGE', 'CONSUMER_SMOKE'])
+        candidate = release(units=(GO,))
+        worst = decide(DEV, candidate, '9', '9', (BlockReason.UNIT_HELD,), (), evidence(candidate, coverage=(), smokes=()))
+        self.assertNotIn(ApprovalGate.DESTINATION, [item.gate for item in worst.refusals])
+
+
 class EveryRefusalIsListedTests(unittest.TestCase):
     def test_the_refusals_of_different_gates_come_together_in_gate_order(self):
         candidate = release(units=(GO,))

@@ -17,11 +17,12 @@ from unittest import mock
 from distroless_factory import cli
 from distroless_factory.adapters.release_codec import ApprovalRecord, ReleaseRecord
 from distroless_factory.lifecycle.model import (
-    Approval, Environment, Gate, Hold, HoldCause, PromotionPolicy,
+    Approval, Environment, Gate, GateResult, GateStatus, Hold, HoldCause, PromotionPolicy,
 )
 from distroless_factory.lifecycle.ports import CreateOutcome, Indeterminate, PortError
 from tests.unit.composition_fakes import (
-    FAILED_CHECKS, NOT_CONCLUDED_CHECKS, configuration_error, preflight_refused, refusing, stand_in, wall_clock,
+    DEV_CONFIGURATION, FAILED_CHECKS, NOT_CONCLUDED_CHECKS, configuration_error, preflight_refused, refusing, stand_in,
+    wall_clock,
 )
 from tests.unit.lifecycle.usecase_fakes import DEV, GO, HOM, NOW, OP, PY, Releases, World, digest, release
 
@@ -185,6 +186,18 @@ class GateRefusalTests(Case):
                     self.assertEqual(self.refusals(report), [(gate.value, f'{image.artifact}: FAILED')])
                     self.assert_nothing_written(world)
 
+    def test_a_result_the_barrier_of_the_verifier_refuses_is_not_concluded_and_writes_nothing(self):
+        # C-4 of CL-09 §9.9: a result that is not bound to the image asked. The log refuses the call.
+        class Unbound:
+            def verify(self, environment, producer, image):
+                return tuple(GateResult(gate, image.artifact, digest(31337), GateStatus.PASSED) for gate in Gate)
+
+        ports = replace(self.world.ports, verifier=Unbound())
+        code, report, _ = self.run_cli(compose=stand_in(ports))
+        self.assertEqual((code, report['decision'], report['error']['kind']), (3, None, 'VERIFIER'))
+        self.assertIn('the barrier of the verifier refused the call: C-4', report['error']['detail'])
+        self.assert_nothing_written()
+
     def test_a_verifier_that_does_not_conclude_is_not_concluded_and_writes_nothing(self):
         self.world.fail('ArtifactVerifier.verify', Indeterminate('cosign timed out'))
         code, report, _ = self.run_cli()
@@ -298,12 +311,16 @@ class PlanAndDestinationTests(Case):
         self.assert_nothing_written()
 
     def test_destination_gates_failed_decline_and_not_concluded_do_not_conclude(self):
-        for checks, code, decision, kind in ((FAILED_CHECKS, 1, 'REFUSED', 'REFUSED'),
-                                             (NOT_CONCLUDED_CHECKS, 3, None, 'GATES')):
+        for checks, code, decision, kind, text in (
+                (FAILED_CHECKS, 1, 'REFUSED', 'REFUSED', 'the gates of the destination did not pass'),
+                (NOT_CONCLUDED_CHECKS, 3, None, 'GATES', 'the gates of the destination did not conclude')):
             with self.subTest(code=code):
                 world = world_with(self.candidate)
                 found, report, _ = self.run_cli(world=world, compose=stand_in(world.ports, checks=checks))
                 self.assertEqual((found, report['decision'], report['error']['kind']), (code, decision, kind))
+                self.assertEqual(self.refusals(report), [('TRUST', 'not evaluated'), ('SCAN', 'not evaluated'),
+                                                         ('DESTINATION', text)])
+                self.assertIs(report['destination_gates']['passed'], False if code == 1 else None)
                 self.assertNotIn('ArtifactVerifier.verify', world.names())
                 self.assert_nothing_written(world)
 
@@ -478,6 +495,18 @@ class InvocationTests(Case):
                 code, report, _ = self.run_cli(compose=compose)
                 self.assertEqual((code, report['error']['kind'], report['decision']), (2, kind, None))
                 self.assert_nothing_written()
+
+    def test_a_configuration_that_is_not_the_one_of_a_write_is_refused_before_any_record_is_read(self):
+        fixed = replace(DEV_CONFIGURATION, clock='fixed', fixed_now=NOW)
+        prefixed = replace(DEV_CONFIGURATION, records=replace(DEV_CONFIGURATION.records, base_prefix='runs/x/'))
+        for name, configuration in (('fixed clock', fixed), ('base prefix', prefixed)):
+            with self.subTest(case=name):
+                world = world_with(self.candidate)
+                code, report, _ = self.run_cli(world=world, compose=stand_in(world.ports, configuration=configuration))
+                self.assertEqual((code, report['error']['kind'], report['decision']), (2, 'CONFIGURATION', None))
+                self.assertIn("clock 'system' and base_prefix ''", report['error']['detail'])
+                self.assertEqual([name for name in world.names() if name.startswith('ReleaseRecords.')], [])
+                self.assert_nothing_written(world)
 
     def test_a_reconcile_or_recovery_operation_id_is_refused_by_the_parser(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:

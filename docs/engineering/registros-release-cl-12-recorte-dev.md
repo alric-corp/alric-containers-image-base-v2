@@ -180,7 +180,9 @@ op-promote-r<run>-a<tentativa> --release <ref> --approved-at <instante> --eviden
 
 1. lê o documento de evidências; outro formato é recusado antes de qualquer composição;
 2. exige um build pinado do pacote: a revisão nomeia a política aplicada;
-3. compõe as portas como o `plan` e exige o preflight de identidade `MATCH`;
+3. compõe as portas como o `plan` e exige o preflight de identidade `MATCH`. Como o comando escreve,
+   exige também da configuração o que a CL-09 §3.3 exige de um comando que escreve: relógio `system`
+   e `base_prefix` vazio;
 4. relê o Release pelo identificador exato; sem registro, recusa;
 5. se a aprovação já existe, termina com `ALREADY_APPROVED`, sem julgar e sem escrever;
 6. lê o `plan` dessa release e os gates do destino;
@@ -195,14 +197,16 @@ op-promote-r<run>-a<tentativa> --release <ref> --approved-at <instante> --eviden
 | --- | --- | --- |
 | `POLICY` | a tabela de políticas do pacote | o ambiente não tem política |
 | `PLAN` | `plan_promotion` para a release exata | o motivo de bloqueio não é só `APPROVAL_MISSING`: hold, quarentena, unidade fora da política de promoção, produtor não aceito, watermark à frente, stable divergente, política de promoção desligada |
+| `DESTINATION` | os checks do destino da composição (versionamento e política do bucket, repositórios), os mesmos do `promote` | os checks não passaram ou não concluíram |
 | `IDENTITY` | o documento de evidências contra o registro | a release, o commit de origem, o run ou a tentativa do build diferem do registro |
 | `TRUST`, `SCAN` | `ArtifactVerifier.verify`, por membro | falta resultado, há mais de um, o digest é outro, o status não é `PASSED`, ou há resultado de artefato fora da release |
 | `COVERAGE` | a decisão do gate de rota no artifact `scan-evidence-<tentativa>` do run de build | falta a declaração de uma unidade, há mais de uma, a unidade tem gate de rota e a decisão não passou ou não é dos membros exatos da unidade |
 | `CONSUMER_SMOKE` | o resumo e os relatórios por plataforma do run do `consumer-smoke-dev` de cada unidade | falta o resumo de uma unidade, é de outra release, não é `PASSED`, as plataformas não são exatamente as da política, alguma não passou, ou os digests consumidos não são os do registro |
 
 Uma unidade que nenhum gate de rota reclama não tem declaração de cobertura própria (P3 a). SCAN
-nunca vale no lugar de uma cobertura exigida. Um verificador que não conclui (`Indeterminate`)
-termina o comando com saída 3, sem aprovação.
+nunca vale no lugar de uma cobertura exigida. Um verificador que não conclui (`Indeterminate`),
+ou uma chamada que a barreira de evidência do verificador recusa, termina o comando com saída 3,
+sem aprovação.
 
 **O registro.** O mesmo esquema 1 do §1, sem campo novo. `approver` é
 `policy:approval-DEV-1@<revisão de 40 hex do pacote>`, no lugar de `login:actor_id`. `approved_at` é

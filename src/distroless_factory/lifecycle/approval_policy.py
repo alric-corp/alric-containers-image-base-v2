@@ -6,6 +6,8 @@ below holds for that exact release and for the digest of each of its members:
 - PLAN: the promotion plan blocks the release for one reason alone, the missing approval. Any
   other reason (a hold, a quarantined digest, a diverged stable, a unit outside the promotion
   policy, a producer that is not accepted, a watermark ahead) refuses the approval;
+- DESTINATION: the checks of the destination passed. The caller runs them (they are not a port)
+  and adds this refusal itself; ``decide`` never sees them;
 - IDENTITY: the evidence names this release, its source commit and the build run of its record;
 - TRUST and SCAN: exactly one result of each gate per member, bound to the member and its digest,
   both PASSED (the results come from the same ``ArtifactVerifier`` the promotion uses);
@@ -40,6 +42,7 @@ class ApprovalGate(StrEnum):
 
     POLICY = 'POLICY'
     PLAN = 'PLAN'
+    DESTINATION = 'DESTINATION'
     IDENTITY = 'IDENTITY'
     TRUST = 'TRUST'
     SCAN = 'SCAN'
