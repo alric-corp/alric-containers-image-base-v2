@@ -1,20 +1,25 @@
 """Static checks of the Go alternative route (#217, D21 and D25): the Factory recipes that package the official
 go.dev toolchain for go1-25 and go1-26, their pins, their trust anchor, and that no image uses them yet.
 
-Nothing is built or downloaded here. The only process started is release/<unit>/check-recipe-pins.sh, which reads
-text files. The recipes are read line by line, as in test_pipeline_frameworks.py. No network, no AWS.
+Nothing is built or downloaded here. The processes started are release/<unit>/check-recipe-pins.sh, which reads
+text files, and release/go1-26/coverage/vulndb-advisories.py on a small database written by the test. The recipes
+are read line by line, as in test_pipeline_frameworks.py. No network, no AWS. The coverage assessment of go1-26
+(D41 (1), D47) is checked against the PINS it was measured on, not measured again.
 
 Versions and hashes are not written here: each recipe is compared with its PINS, so a mechanical update (D19)
 changes only the recipe and the PINS. What this does not prove: that PINS holds what go.dev publishes (README.md
 says how to check it, and the fetch of the build checks the tarball again), that melange builds the recipe (CI),
 and that an image keeps its paths and variables after a unit switches route (the consumer smoke, #210).
 """
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -342,6 +347,116 @@ class UnitNotSwitchedTests(unittest.TestCase):
                 if 'image-base-go-' in text:
                     found.append(str(path.relative_to(ROOT)))
         self.assertEqual(found, [])
+
+
+COVERAGE = RELEASE / 'go1-26' / 'coverage'
+COVERAGE_FILES = ('README.md', 'assessment.json', 'bundled-components.tsv', 'expected-control-go1.26.0.tsv',
+                  'vulndb-advisories.py')
+
+
+def assessment():
+    return json.loads((COVERAGE / 'assessment.json').read_text(encoding='utf-8'))
+
+
+def table(name):
+    return [line.split('\t') for line in (COVERAGE / name).read_text(encoding='utf-8').splitlines()
+            if line and not line.startswith('#')]
+
+
+class CoverageTests(unittest.TestCase):
+    """D41 (1) and D47: the coverage assessment of go1-26, tied to the version and the hashes of its PINS."""
+
+    def test_the_assessment_is_for_go1_26_only(self):
+        self.assertEqual(sorted(path.name for path in COVERAGE.iterdir()), sorted(COVERAGE_FILES))
+        self.assertFalse((RELEASE / 'go1-25' / 'coverage').exists())
+
+    def test_the_assessment_is_tied_to_the_pinned_tarballs_and_executables(self):
+        # D41 (2): a new version inherits the assessment only if nothing embedded changes; until someone says so
+        # in this file, a PINS update without it fails here.
+        document, pinned = assessment(), pins('go1-26')
+        self.assertEqual((document['schema_version'], document['scope'], document['unit']), (1, 'official-go-embedded', 'go1-26'))
+        self.assertEqual(document['version'], pinned['version'][0])
+        self.assertEqual(document['pins']['tarballs'], pinned['tarball'])
+        self.assertEqual(document['pins']['binaries'], {f'{arch} {path}': value for (arch, path), value in pinned['binary'].items()})
+        arch_of = {'amd64': 'x86_64', 'arm64': 'aarch64'}
+        self.assertEqual(sorted(s['architecture'] for s in document['subjects']), ['amd64', 'arm64'])
+        for subject in document['subjects']:
+            with self.subTest(architecture=subject['architecture']):
+                self.assertEqual(subject['tarball_sha256'], pinned['tarball'][subject['tarball']])
+                executables = {e['path']: e for e in subject['executables']}
+                for tool in ('go', 'gofmt'):
+                    self.assertEqual(executables[f'bin/{tool}']['sha256'],
+                                     pinned['binary'][(arch_of[subject['architecture']], f'bin/{tool}')])
+                self.assertEqual({e['go'] for e in executables.values()}, {f"go{document['version']}"})
+
+    def test_the_components_table_is_the_assessment(self):
+        document = assessment()
+        rows = table('bundled-components.tsv')
+        self.assertEqual([row[:2] for row in rows], [[c['name'], c['version']] for c in document['components']])
+        vendored = {m['path'] for tree in document['subjects'][0]['vendored'].values() for m in tree['modules']}
+        self.assertEqual({row[0] for row in rows if row[2] != '-'}, vendored)
+        self.assertEqual({row[4] for row in rows}, {'NOT_SEEN'})  # the image scan sees none of them
+
+    def test_the_control_list_and_its_measurement(self):
+        document, rows = assessment(), table('expected-control-go1.26.0.tsv')
+        self.assertIn('before any scanner ran on the control',
+                      (COVERAGE / 'expected-control-go1.26.0.tsv').read_text(encoding='utf-8').replace('\n# ', ' '))
+        self.assertEqual(len({row[0] for row in rows}), len(rows))
+        control = document['scanner']['control_go1.26.0_amd64']
+        expected = {module: sum(row[1] == module for row in rows) for module in ('stdlib', 'toolchain')}
+        self.assertEqual(control['expected'], expected)
+        self.assertEqual((control['route_image']['vulnerabilities'], control['route_image']['language_results']), (0, 0))
+        self.assertEqual(control['isolated_binaries']['stdlib'], expected['stdlib'])
+        self.assertTrue(document['conclusion']['image_scan_of_the_route'].startswith('BLIND.'))
+        self.assertEqual(document['vulndb']['entries_for_the_pinned_version'], {'stdlib': 0, 'toolchain': 0})
+
+
+class VulndbEvaluatorTests(unittest.TestCase):
+    """coverage/vulndb-advisories.py on a small database written here, offline."""
+
+    ENTRIES = (
+        ('GO-T-1', [('stdlib', [('introduced', '0'), ('fixed', '1.26.5')])], None),
+        ('GO-T-2', [('toolchain', [('introduced', '1.26.0-0'), ('fixed', '1.26.2')])], None),
+        ('GO-T-3', [('golang.org/x/net', [('introduced', '0'), ('fixed', '0.99.0')])], None),
+        ('GO-T-4', [('stdlib', [('introduced', '0'), ('fixed', '1.25.9'), ('introduced', '1.26.0-0'), ('fixed', '1.26.1')])], None),
+        ('GO-T-5', [('stdlib', [('introduced', '0')])], '2026-01-01T00:00:00Z'),
+        ('GO-T-6', [('golang.org/x/net', [('introduced', '0')]), ('stdlib', [('introduced', '1.26.3'), ('fixed', '1.26.4')])], None),
+    )
+
+    def run_on(self, version):
+        with tempfile.TemporaryDirectory() as work:
+            archive = Path(work) / 'vulndb.zip'
+            with zipfile.ZipFile(archive, 'w') as z:
+                z.writestr('index/db.json', json.dumps({'modified': '2026-11-11T00:00:00Z'}))
+                for ident, affected, withdrawn in self.ENTRIES:
+                    entry = {'id': ident, 'aliases': [ident.replace('GO-T-', 'CVE-2026-9')],
+                             'affected': [{'package': {'name': module, 'ecosystem': 'Go'},
+                                           'ranges': [{'type': 'SEMVER', 'events': [{k: v} for k, v in events]}]}
+                                          for module, events in affected]}
+                    if withdrawn:
+                        entry['withdrawn'] = withdrawn
+                    z.writestr(f'ID/{ident}.json', json.dumps(entry))
+            done = subprocess.run([sys.executable, '-I', str(COVERAGE / 'vulndb-advisories.py'), str(archive), version],
+                                  capture_output=True, text=True, timeout=60, check=False)
+        return done
+
+    def test_the_entries_that_apply_to_each_version(self):
+        cases = {'1.26.0': ['GO-T-1', 'GO-T-2', 'GO-T-4'], '1.26.0-rc.1': ['GO-T-1', 'GO-T-2', 'GO-T-4'],
+                 '1.26.1': ['GO-T-1', 'GO-T-2'], '1.26.3': ['GO-T-1', 'GO-T-6'], '1.25.8': ['GO-T-1', 'GO-T-4'],
+                 '1.25.9': ['GO-T-1'], '1.26.11': []}
+        for version, expected in cases.items():
+            with self.subTest(version=version):
+                done = self.run_on(version)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                result = json.loads(done.stdout)
+                self.assertEqual([entry['id'] for entry in result['applicable']], expected)
+                self.assertEqual(result['entries_read'], len(self.ENTRIES))
+                self.assertEqual(result['database_modified'], '2026-11-11T00:00:00Z')
+
+    def test_a_version_out_of_form_is_a_usage_error(self):
+        done = self.run_on('go1.26.0')
+        self.assertEqual(done.returncode, 2)
+        self.assertEqual(done.stdout, '')
 
 
 if __name__ == '__main__':
