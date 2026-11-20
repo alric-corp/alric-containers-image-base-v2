@@ -44,7 +44,7 @@ Cada função tem as ações exatas que exige e a classe que as concede (campo `
 | Planejamento | DEV | `cycle-facts` | nenhuma AWS | sim |
 | Criação de PR | DEV | nenhum (credencial do GitHub, fora desta matriz) | nenhuma AWS | sim |
 | Verificação independente (PR) | DEV | `ci` | nenhuma AWS | sim |
-| Smoke do consumidor por digest | DEV | `consumer-smoke-dev` | P-4a (leitura), P-4c, X-1 | sim |
+| Smoke do consumidor por digest | DEV | `consumer-smoke-dev` | P-1 (`ListBucket`), P-2 (`GetObject`, leitura do registro do release), P-4a (leitura), P-4c, X-1 | sim |
 | Merge automático | DEV | nenhum | nenhuma AWS; ver §6 | sim |
 | Build e publicação | DEV | `build-scan-publish-dev` | P-4a (inclui `PutImage`), P-4b | não |
 | Assinatura | DEV | `sign-dev` | P-4a, P-4b, P-4c, X-1 | não |
@@ -54,16 +54,18 @@ Cada função tem as ações exatas que exige e a classe que as concede (campo `
 | Aprovação HOM | HOM | nenhum | **PENDENTE (#41)**: sem classe | não |
 | Promoção HOM | HOM | nenhum | **PENDENTE (#41)**: sem classe | não |
 | Leitura independente | DEV | `independent-read-dev` | P-1, P-2, P-4a (leitura) | sim |
-| Leitura de preflight do S3 de registros (linha da #237) | DEV | consumida pela #237 | P-1 e P-2, só leitura | sim |
-| RETRY e REMEDIATE | DEV | nenhum próprio; a CLI `repair` e `--resume` rodam no `promote-dev` | P-1, P-2, P-3, P-4a | não |
+| Leitura de preflight do S3 de registros (linha da #237) | DEV | consumida pela #237 | P-1 e P-2, só leitura, **mais `s3:GetBucketLifecycleConfiguration`, necessária e não concedida (G-6)**; sem ela o preflight dá `HOLD` | sim |
+| RETRY e REMEDIATE | DEV | nenhum próprio; só o `--resume` roda no `promote-dev`; `reconcile --mode repair` é CLI sem workflow e roda os gates de destino (`GetBucketPolicy`) | P-1 (inclui `GetBucketPolicy`), P-2, P-3, P-4a | não |
 | Testes de conformidade (KI-08, KI-10, KI-11) | DEV | `ki08-…`, `ki10-…`, `ki11-…` | TS, TE | não |
 | `terraform plan` e `terraform apply` | DEV | nenhum | **fora da role** (ver §4, G-2) | plan sim, apply não |
 
-A linha de leitura do S3 de registros (`s3_records_preflight_read`) tem um dono, a #234. A #237 a consome por esse nome. Ela exige só ações de leitura de P-1 e P-2; o verificador reprova qualquer ação de escrita nela (V-9).
+A linha de leitura do S3 de registros (`s3_records_preflight_read`) tem um dono, a #234. A #237 a consome por esse nome. Ela exige só ações de leitura; o verificador reprova qualquer ação de escrita nela (V-9). A ação `s3:GetBucketLifecycleConfiguration`, que a leitura de retenção da #237 chama, está no campo `not_granted` da linha (e não em `needs`, que só lista o que a inline concede): é necessária e não concedida, e o V-9 exige que uma lacuna a nomeie.
+
+Os `needs` de `consumer_smoke` e `retry_remediate` foram conferidos contra o código e os workflows da develop (`consumer_smoke_dev.py` lê o registro do release só por `GetObject`; o `promote-dev` tem as entradas `plan`, `promote`, `reconcile --mode inspect` e o booleano `resume`, e nenhum passo `--mode repair`).
 
 ## 4. Atual × necessário e lacunas reais (item 3)
 
-Para DEV, toda ação que uma função exige está concedida por uma classe da inline documentada (V-3 do verificador). **Não há lacuna de permissão faltante em DEV.** O que existe:
+Para DEV, toda ação listada em `needs` está concedida por uma classe da inline documentada (V-3 do verificador). **Há uma lacuna de permissão faltante em DEV, G-6**, que o V-3 não apanha porque a ação fica fora de `needs` (campo `not_granted`). O que existe:
 
 | ID | Ambiente | Lacuna | Natureza |
 | --- | --- | --- | --- |
@@ -72,12 +74,14 @@ Para DEV, toda ação que uma função exige está concedida por uma classe da i
 | G-3 | DEV | A CL-10 §4.7 atribui o X-1 só à assinatura. O smoke do consumidor também obtém o token | defeito de documentação; a role já concede |
 | G-4 | DEV | Qualquer job que assuma a role recebe P-3 e P-4 (escrita) mesmo sendo uma função de leitura | risco, não lacuna: ver §6 |
 | G-5 | DEV | A inline viva não foi lida | verificação pendente do owner |
+| G-6 | DEV | A leitura de retenção do preflight do S3 de registros (#237) chama `s3:GetBucketLifecycleConfiguration`, que a role não concede (a #237 declara isso para esta matriz). Efeito: `HOLD`, nunca `PASS` | falta real; proposta no §5; pendente de decisão do Owner; **não verificada contra a role viva** (G-5) |
+| G-7 | HOM | O mesmo preflight de retenção em HOM precisaria da mesma leitura no bucket de registros de HOM, que não tem classe na role | segue G-1: decisão do Owner depois de #41; nenhuma permissão de HOM é proposta aqui |
 
 ## 5. Proposta mínima de ajuste na role existente (item 4)
 
 Apenas proposta. Nada foi alterado.
 
-1. **DEV: nenhum ajuste de permissão é indispensável.** Não se propõe ação nova, recurso novo, segunda inline, managed policy ou role.
+1. **DEV (G-6): um ajuste mínimo, pendente de decisão do Owner.** Acrescentar a ação de leitura `s3:GetBucketLifecycleConfiguration` ao mesmo `Sid` e ao mesmo bucket da classe P-1 da inline existente. Não se propõe recurso novo, segunda inline, managed policy ou role (D53). A proposta está sujeita à decisão (a) ou (b) registrada pela #237 e **não foi verificada contra a role viva** (G-5, sem leitura AWS): se a inline real já tiver a ação, a lacuna some. Nenhuma outra ação é proposta para DEV.
 2. **HOM (G-1):** o ajuste só se define depois de #41. A decisão que o Owner precisa tomar é como a role existente passa a cobrir HOM, mantendo uma só role, uma só inline, e sem relaxar a RG-4 para DEV. Esta tarefa não define esse desenho.
 3. **Texto, não IAM:** emendas à CL-10, em §9 deste documento.
 
@@ -117,11 +121,11 @@ Ordem recomendada pelo custo e pelo ganho: C-2 e C-5 reduzem quem alcança a rol
 | V-2 | função de leitura não exige ação de escrita | que o código da função só use o que declara |
 | V-3 | tudo que cada função exige está concedido por uma classe | uso real em execução |
 | V-4 | nenhuma função agrega a escrita de outra (lista de donos por ação) e toda escrita nova tem dono declarado | que a role não conceda a escrita a outros jobs (R-ISOL) |
-| V-5 | cada workflow mapeia para uma só função; os workflows em disco são os da matriz; `id-token`, assunção da role e gatilhos coincidem; nenhum declara environment | YAML com âncora ou `include`; o que um workflow reutilizável faz dentro de um workflow declarado com a role (`uses: ./.github/workflows/...` em workflow declarado sem a role é reprovado). `permissions` fora do bloco entendido (`write-all`, mapa em fluxo, na mesma linha ou na seguinte) conta como privilegiado; `id-token: write` com aspas, espaço antes dos dois pontos, maiúsculas ou o valor na linha seguinte conta como token; `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `configure-aws-credentials` e `assume-role-with-web-identity` (qualquer caixa) contam como assunção; são lidos os arquivos `*.yml` e `*.yaml` de `.github/workflows` (a leitura é por linha, não é um parser de YAML) |
+| V-5 | cada workflow mapeia para uma só função; os workflows em disco são os da matriz; `id-token`, assunção da role e gatilhos coincidem; nenhum declara environment | YAML com âncora ou `include`; o que um workflow reutilizável faz dentro de um workflow declarado com a role (`uses: ./.github/workflows/...` em workflow declarado sem a role é reprovado). `permissions` fora do bloco entendido (`write-all`, mapa em fluxo, na mesma linha ou na seguinte) conta como privilegiado; `id-token` com qualquer valor diferente de `read` e `none` (`write` com aspas, tag `!!str`, âncora, alias ou expressão), espaço antes dos dois pontos, maiúsculas ou o valor na linha seguinte conta como token; `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `configure-aws-credentials` e `assume-role-with-web-identity` (qualquer caixa) contam como assunção; são lidos os arquivos `.yml` e `.yaml` de `.github/workflows` em qualquer caixa (a leitura é por linha, não é um parser de YAML); os gatilhos aceitam recuo qualquer (o do primeiro filho) e lista sem recuo; `uses:` de workflow reutilizável é visto também em mapa em fluxo |
 | V-6 | nenhum gatilho não confiável tem `id-token` ou assume a role; privilegiado só por `workflow_dispatch`; nenhum `pull_request_target` | código de uma branch disparado por `workflow_dispatch` nem workflow novo em `push` de branch (§6) |
 | V-7 | a trust declarada atende T-R1 a T-R5 e o R-ISOL tem controles existentes | a trust real (G-5) |
 | V-8 | funções HOM sem classe e marcadas pendentes | desenho de HOM |
-| V-9 | a linha de leitura do S3 existe, é só leitura e é consumida pela #237 | — |
+| V-9 | a linha de leitura do S3 existe, é só leitura e é consumida pela #237; cada ação de `not_granted` não é de escrita, não é concedida pela classe e é nomeada por uma lacuna, e cada `missing_actions` de lacuna consta na linha | que a ação realmente falte na role viva (G-5) |
 | V-10 | a mudança não enfraquece as regras da base | que a base seja a certa |
 
 As regras vêm do **ref da base** (`--base-ref`), nunca da mudança que as altera. Sem `--base-ref` o verificador usa as regras da própria matriz e só serve para desenvolvimento; um teste mostra por que a base é necessária.
@@ -139,3 +143,4 @@ As regras vêm do **ref da base** (`--base-ref`), nunca da mudança que as alter
 - A coluna de ações por função vem da CL-10 e do código da base; não foi observada em execução. Uma função que use uma ação não declarada é reprovada por V-3 só se a matriz for corrigida a partir do código.
 - O consumo da CL-10 sobre `promote-dev` e `PutImage` é inferido da família de adapters da CL-13; o `promote-dev` grava no S3 e o adaptador também grava a tag `stable` com `PutImage` (a matriz registra as duas). Os dois pontos precisam de confirmação dos revisores.
 - C-3 (CODEOWNERS) e qualquer mudança em Settings, trust e workflows ficam fora da allowlist e da autorização desta tarefa.
+- Limitações declaradas do verificador (P3 das revisões C e D, não corrigidas): (a) `detection` une `cycle-observe-dev`, `health-collect-dev` e `inspect-dev` e não declara `s3:GetBucketPolicy`, que o guard de `health-collect` permite; não há granularidade por workflow; (b) a isenção de V-4 para `conformance_tests` existe e agora tem teste, mas continua sendo uma lista fixa no código; (c) a viabilidade de C-1 (a IAM aceitar `job_workflow_ref` como condição de trust deste provedor) **não foi verificada**; (d) a lease do #36 exigirá um espaço de escrita ainda fora da matriz; (e) não foi verificado se o GitHub executa `.YML` em maiúsculas nem aceita tag YAML em `permissions`: o verificador falha fechado nos dois casos; (f) `uses:` de reutilizável dentro de mapa em fluxo multilinha e a assunção por `aws sts assume-role` sem `id-token` não são vistos (esta exige `id-token`, que é detectado); (g) `permissions` em mapa de fluxo conta como privilegiado mesmo com só `read` (falha fechada, sem ocorrência na base).

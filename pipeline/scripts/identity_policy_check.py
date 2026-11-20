@@ -17,7 +17,8 @@ The Factory has ONE OIDC role. This check proves, from the matrix and the workfl
   V-7  the trust declaration meets CL-10 4.6 (T-R1 to T-R6) and, because it does not tell
        workflows apart, the risk R-ISOL is declared with compensating controls;
   V-8  the HOM functions carry no class and are marked pending (RG-4: no HOM ARN in the DEV role);
-  V-9  the S3 records read line exists, is read-only and uses only read actions (consumed by #237).
+  V-9  the S3 records read line exists, is read-only and uses only read actions (consumed by #237);
+       the actions it needs and the role does not grant (``not_granted``) are each named by a gap.
 
 Isolation by code verification alone is NOT a guarantee while the same role allows the
 operation: the report lists, per function, the actions the role grants beyond what it needs
@@ -31,7 +32,7 @@ Guarantee limits: the check reads text. It does not read the live IAM inline pol
 exercise an assumption and does not parse YAML (a line scan finds triggers, ``id-token`` and the
 role variable; ``*.yml`` and ``*.yaml`` are read; quotes, a space before the colon and a value on
 the next line are tolerated); a workflow that hides these in an anchor, an include or a reusable workflow is
-not seen. ``permissions`` outside the block form (``write-all``, a flow map) counts as privileged;
+not seen. any ``id-token`` value other than ``read`` or ``none`` (tag, anchor, alias) is privileged; ``permissions`` outside the block form (``write-all``, a flow map) counts as privileged;
 ``AWS_ROLE_ARN``, ``AWS_WEB_IDENTITY_TOKEN_FILE`` and ``configure-aws-credentials`` count as role
 assumption; ``uses: ./.github/workflows/...`` in a workflow declared without the role is a violation,
 but what a reused workflow does in a workflow declared WITH the role is not followed.
@@ -116,7 +117,7 @@ def check_functions(matrix, rules):
 
 def scan_workflow(text):
     """Line scan of one workflow: triggers, id-token write, role assumption, environment."""
-    triggers, in_on = [], False
+    triggers, in_on, on_indent = [], False, None
     id_token = assumes = False
     environment = reuses = False
     pending = None  # (kind, indent) of a key whose value is on a following line
@@ -133,8 +134,8 @@ def scan_workflow(text):
             if kind == 'permissions' and not (
                     indent > key_indent and re.match(r"""^\s*['"]?[\w-]+['"]?\s*:""", line)):
                 id_token = True
-        if re.match(r"""^['"]?on['"]?:\s*$""", line):
-            in_on = True
+        if re.match(r"""^['"]?on['"]?:\s*(#.*)?$""", line):
+            in_on, on_indent = True, None
             continue
         inline = re.match(r"""^['"]?on['"]?:\s*(.+)$""", line)
         if inline:
@@ -142,19 +143,27 @@ def scan_workflow(text):
             in_on = False
             continue
         if in_on:
-            if re.match(r'^\S', line):
+            if re.match(r'^-\s+', line):
+                triggers += re.findall(r'[a-z_]+', line)
+            elif re.match(r'^\S', line):
                 in_on = False
             else:
-                key = re.match(r"""^ {2}(?:-\s+)?['"]?([a-z_]+)['"]?\s*(:|$)""", line)
-                if key:
+                if on_indent is None:
+                    on_indent = indent
+                key = re.match(r"""^\s*(?:-\s+)?['"]?([a-z_]+)['"]?\s*(:|$)""", line)
+                if key and indent == on_indent:
                     triggers.append(key.group(1))
-        # id-token: write, tolerant to quotes, a space before the colon and the flow form
-        if re.search(r"""['"]?id-token['"]?\s*:\s*['"]?write['"]?(\s|,|}|$)""", line, re.I):
-            id_token = True
-        elif re.search(r"""['"]?id-token['"]?\s*:\s*(#.*)?$""", line, re.I):
-            pending = ('id-token', indent)
+        # id-token: any value other than read or none is privileged (write, tag, anchor, alias);
+        # tolerant to quotes, a space before the colon and the flow form
+        token = re.search(r"""['"]?id-token['"]?\s*:\s*([^,}#]*)""", line, re.I)
+        if token:
+            value = token.group(1).strip().strip('\'"').lower()
+            if not value:
+                pending = ('id-token', indent)
+            elif value not in ('read', 'none'):
+                id_token = True
         # permissions outside the block form understood (write-all, flow map) count as privileged
-        inline_permissions = re.match(r"""^\s*['"]?permissions['"]?\s*:\s*(\S.*?)\s*(#.*)?$""", line)
+        inline_permissions = re.match(r"""^\s*['"]?permissions['"]?\s*:\s*(?!#)(\S.*?)\s*(#.*)?$""", line)
         if inline_permissions and inline_permissions.group(1) not in ('read-all', '{}'):
             id_token = True
         elif re.match(r"""^\s*['"]?permissions['"]?\s*:\s*(#.*)?$""", line):
@@ -162,7 +171,7 @@ def scan_workflow(text):
         if re.search(r'role-to-assume|OPERATOR_ROLE_ARN|AWS_ROLE_ARN|AWS_WEB_IDENTITY_TOKEN_FILE'
                      r'|configure-aws-credentials|assume-role-with-web-identity', line, re.I):
             assumes = True
-        if re.match(r"""^\s*(-\s+)?uses:\s*['"]?(\./|[\w.-]+/[\w.-]+/)\.github/workflows/""", line):
+        if re.search(r"""(?:^|[\s{,])['"]?uses['"]?\s*:\s*['"]?(\./|[\w.-]+/[\w.-]+/)\.github/workflows/""", line):
             reuses = True
         if re.match(r'^\s+environment:', line):
             environment = True
@@ -267,6 +276,19 @@ def check_hom_and_s3(matrix, rules):
         item = line[0]
         if item['read_only'] is not True or item.get('consumed_by') != '#237':
             findings.append('V-9 the S3 records read line must be read-only and consumed by #237')
+        classes = _classes(matrix)
+        missing = {f'{action}' for gap in matrix.get('gaps', []) for action in gap.get('missing_actions', [])}
+        for key in item.get('not_granted', []):
+            action, _, class_id = key.partition('@')
+            if is_write(action, rules['write_action_prefixes']):
+                findings.append(f'V-9 the S3 records read line declares write {action} as not granted')
+            if action in classes.get(class_id, {}).get('actions', []):
+                findings.append(f'V-9 {key} is declared not granted but the class grants it')
+            if key not in missing:
+                findings.append(f'V-9 {key} is declared not granted and no gap names it')
+        for key in missing:
+            if key not in item.get('not_granted', []):
+                findings.append(f'V-9 gap names {key} but the S3 records read line does not declare it as not granted')
         for class_id, actions in item['needs'].items():
             if class_id not in ('P-1', 'P-2'):
                 findings.append(f'V-9 the S3 records read line uses class {class_id}')
@@ -332,7 +354,8 @@ def _read_workflows(directory):
     path = Path(directory)
     if not path.is_dir():
         raise InputError(f'workflows directory not found: {directory}')
-    return {item.name: item.read_text(encoding='utf-8') for item in sorted([*path.glob('*.yml'), *path.glob('*.yaml')])}
+    return {item.name: item.read_text(encoding='utf-8') for item in sorted(path.iterdir())
+            if item.is_file() and item.suffix.lower() in ('.yml', '.yaml')}
 
 
 def main(argv=None):

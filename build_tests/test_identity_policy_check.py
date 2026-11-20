@@ -352,6 +352,107 @@ class WorkflowMutants(unittest.TestCase):
         found = ipc.verify(MATRIX, MATRIX, texts)
         self.assertTrue(any(item.startswith('V-6') and 'ci.yml' in item and 'untrusted' in item for item in found))
 
+    def test_id_token_with_tag_anchor_or_expression_is_privileged(self):
+        for value in ('!!str write', '&a write', '*a', '${{ x }}', '!!str "write"'):
+            with self.subTest(value=value):
+                self.assertTrue(ipc.scan_workflow(f'permissions:\n  id-token: {value}\n')['id_token'])
+        self.assertTrue(ipc.scan_workflow('permissions: { id-token: !!str write, contents: read }\n')['id_token'])
+        for value in ('read', '"none"', 'none  # c'):
+            with self.subTest(value=value):
+                self.assertFalse(ipc.scan_workflow(f'permissions:\n  id-token: {value}\n')['id_token'])
+
+    def test_uppercase_yaml_extension_is_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'EVIL.YML').write_text('on: push\n', encoding='utf-8')
+            (Path(directory) / 'notes.txt').write_text('x', encoding='utf-8')
+            self.assertEqual(sorted(ipc._read_workflows(directory)), ['EVIL.YML'])
+
+    def test_reuse_in_a_flow_map_is_seen(self):
+        for line in ('    { uses: ./.github/workflows/x.yml }\n', '  a: {uses: "./.github/workflows/x.yml", with: {}}\n'):
+            with self.subTest(line=line):
+                self.assertTrue(ipc.scan_workflow(line)['reuses_workflow'])
+        self.assertFalse(ipc.scan_workflow('      - uses: actions/checkout@v4\n')['reuses_workflow'])
+
+    def test_triggers_with_four_space_indent_tab_and_unindented_list(self):
+        self.assertEqual(ipc.scan_workflow('on:\n    pull_request_target:\n        branches: [x]\n    push:\n')['triggers'],
+                         ['pull_request_target', 'push'])
+        self.assertEqual(ipc.scan_workflow('on:\n\tpush:\n')['triggers'], ['push'])
+        self.assertEqual(ipc.scan_workflow('on:\n- push\n- workflow_dispatch\njobs: {}\n')['triggers'],
+                         ['push', 'workflow_dispatch'])
+        self.assertEqual(ipc.scan_workflow('on: # c\n  workflow_dispatch:\n    inputs:\n      push:\n')['triggers'],
+                         ['workflow_dispatch'])
+
+    def test_quoted_on_in_one_line(self):
+        self.assertEqual(ipc.scan_workflow("'on': push\n")['triggers'], ['push'])
+        self.assertEqual(ipc.scan_workflow('"on": [pull_request, workflow_dispatch]\n')['triggers'],
+                         ['pull_request', 'workflow_dispatch'])
+        texts = dict(WORKFLOWS, **{'ci.yml': "'on': push\npermissions:\n  id-token: write\n"})
+        self.assertTrue(any(item.startswith('V-6') and 'untrusted' in item for item in ipc.verify(MATRIX, MATRIX, texts)))
+
+    def test_permissions_with_a_comment_before_a_block_is_not_privileged(self):
+        self.assertFalse(ipc.scan_workflow('permissions: # least privilege\n  contents: read\n')['id_token'])
+        self.assertTrue(ipc.scan_workflow('permissions: # c\n  id-token: write\n')['id_token'])
+        self.assertTrue(ipc.scan_workflow('permissions: write-all # c\n')['id_token'])
+
+    def test_exemption_of_v4_is_only_for_conformance_tests(self):
+        matrix = mutant()
+        function(matrix, 'sign')['needs']['TE-1w'] = ['ecr:BatchDeleteImage']
+        self.assertTrue(any(item.startswith('V-4') and 'sign' in item and 'no declared owner' in item
+                            for item in ipc.verify(matrix, MATRIX)))
+        self.assertFalse(any('conformance_tests' in item for item in ipc.verify(MATRIX, MATRIX)))
+
+
+class S3RecordsNotGranted(unittest.TestCase):
+    """P2-1 of the review D: the lifecycle read the #237 preflight needs is a declared gap."""
+
+    def test_the_lifecycle_read_is_declared_as_a_gap_and_not_granted(self):
+        line = function(MATRIX, 's3_records_preflight_read')
+        self.assertEqual(line['not_granted'], ['s3:GetBucketLifecycleConfiguration@P-1'])
+        self.assertNotIn('s3:GetBucketLifecycleConfiguration', klass(MATRIX, 'P-1')['actions'])
+        gaps = {item['id']: item for item in MATRIX['gaps']}
+        self.assertEqual(gaps['G-6']['env'], 'DEV')
+        self.assertEqual(gaps['G-6']['missing_actions'], ['s3:GetBucketLifecycleConfiguration@P-1'])
+        self.assertIn('PENDENTE', gaps['G-6']['adjustment'])
+        self.assertEqual(gaps['G-7']['env'], 'HOM')
+
+    def test_gap_removed_while_the_line_declares_it(self):
+        matrix = mutant()
+        matrix['gaps'] = [item for item in matrix['gaps'] if item['id'] != 'G-6']
+        self.assertTrue(any(item.startswith('V-9') and 'no gap names it' in item for item in ipc.verify(matrix, MATRIX)))
+
+    def test_gap_without_the_declaration_in_the_line(self):
+        matrix = mutant()
+        del function(matrix, 's3_records_preflight_read')['not_granted']
+        self.assertTrue(any(item.startswith('V-9') and 'does not declare' in item for item in ipc.verify(matrix, MATRIX)))
+
+    def test_declared_as_not_granted_but_the_class_grants_it(self):
+        matrix = mutant()
+        klass(matrix, 'P-1')['actions'].append('s3:GetBucketLifecycleConfiguration')
+        self.assertTrue(any(item.startswith('V-9') and 'class grants it' in item for item in ipc.verify(matrix, MATRIX)))
+
+    def test_a_write_cannot_be_declared_as_not_granted(self):
+        matrix = mutant()
+        function(matrix, 's3_records_preflight_read')['not_granted'].append('s3:PutLifecycleConfiguration@P-1')
+        self.assertTrue(any(item.startswith('V-9') and 'declares write' in item for item in ipc.verify(matrix, MATRIX)))
+
+
+class NeedsMatchTheCode(unittest.TestCase):
+    """P2-2 of the review D: needs read from the code and the workflows of develop."""
+
+    def test_consumer_smoke_reads_the_release_record_from_s3(self):
+        needs = function(MATRIX, 'consumer_smoke')['needs']
+        self.assertIn('s3:GetObject', needs['P-2'])
+        self.assertIn('s3:ListBucket', needs['P-1'])
+        self.assertTrue(function(MATRIX, 'consumer_smoke')['read_only'])
+        self.assertFalse(any(ipc.is_write(a, MATRIX['rules']['write_action_prefixes'])
+                             for actions in needs.values() for a in actions))
+
+    def test_retry_remediate_runs_the_destination_gates(self):
+        item = function(MATRIX, 'retry_remediate')
+        self.assertIn('s3:GetBucketPolicy', item['needs']['P-1'])
+        self.assertIn('--resume', item['status'])
+        self.assertNotIn('repair/resume roda', item['status'])
+
 
 class TrustAndRuleMutants(unittest.TestCase):
     def test_second_assume_action(self):
