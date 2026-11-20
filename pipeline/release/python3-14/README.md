@@ -120,7 +120,9 @@ que o SBOM oficial do tarball declara, mais o mimalloc:
 - **O próprio CPython:** o Trivy do workflow lista o `image-base-python-3-14`, mas o procura pelo nome de origem no secdb do
   Wolfi, onde ele não existe. Na imagem atual, o `python-3.14` tem 89 CVEs registrados nesse secdb. Ou seja, com a rota o
   scanner deixa de cobrir o CPython. A cobertura passa a ser o frescor do fornecedor no gate (abaixo) e os avisos de
-  python.org. O CVE-2025-15367 é um caso conhecido: está na 3.14.10 oficial e não na imagem atual.
+  python.org. O CVE-2025-15367 (`poplib`, gh-143923) é um caso conhecido: a correção está na imagem atual (cherry-pick do
+  Wolfi) e não está na 3.14.10 oficial, que tem a falha. Pela D46 (7030960347), enquanto a release oficial da 3.14 não
+  trouxer essa correção, a rota não substitui o pacote do Wolfi.
 
 A avaliação diz o que está no pacote e quem o enxerga. Não diz se um CVE de um componente é alcançável, nem prova ausência
 de falhas. Pela D41 (2) e pela D31, uma versão nova herda a avaliação só se o inventário e as opções decisivas não mudarem.
