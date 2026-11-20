@@ -1,0 +1,239 @@
+{
+ "schema_version": 1,
+ "scope": "cpython-source-embedded",
+ "unit": "python3-14",
+ "package": "image-base-python-3-14",
+ "version": "3.14.10",
+ "tarball": {
+  "name": "Python-3.14.10.tar.xz",
+  "sha256": "de414a57119abef52784d8993e341d53aed635fc2b05c2607d9f98a2c5b72032"
+ },
+ "configure_decisive": [
+  "--with-builtin-hashlib-hashes=blake2",
+  "--with-system-expat",
+  "--with-system-libmpdec",
+  "--with-wheel-pkg-dir=/usr/share/python-wheels",
+  "--without-ensurepip"
+ ],
+ "inventory": {
+  "cpython": "3.14.10",
+  "expat": "2.9.0",
+  "hacl-star": "8ba599b2f6c9701b3dc961db895b0856a2210f76",
+  "macholib": "1.0",
+  "mimalloc": "2.5.2",
+  "mpdecimal": "2.5.1",
+  "pip": "26.2.2"
+ },
+ "inheritance": "D41 (2) and D31: a new version inherits this evaluation only when the inventory (the packages of the official SBOM, the mimalloc version and the hacl-star revision) and configure_decisive are unchanged; any difference goes back to analysis. Until #218 automates that comparison, every new version takes a reviewed evaluation.",
+ "sources": [
+  {
+   "id": "official-sbom",
+   "url": "https://www.python.org/ftp/python/3.14.10/Python-3.14.10.tar.xz.spdx.json",
+   "sha256": "3ef277ad3da0ef57942143c3b5624a6f4d26322f77603dd96c077b4219a07719",
+   "read_at": "2026-11-20T03:26:17Z"
+  },
+  {
+   "id": "source-tarball",
+   "url": "https://www.python.org/ftp/python/3.14.10/Python-3.14.10.tar.xz",
+   "sha256": "de414a57119abef52784d8993e341d53aed635fc2b05c2607d9f98a2c5b72032",
+   "read_at": "2026-11-20T03:26:16Z"
+  },
+  {
+   "id": "wolfi-secdb",
+   "url": "https://packages.wolfi.dev/os/security.json",
+   "sha256": "4f6d5bfa9c91cc53f701b3425c34d75f883301474a7bdb11220336e31af60af3",
+   "read_at": "2026-11-20T03:55:19Z"
+  },
+  {
+   "id": "trivy",
+   "url": "https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-ARM64.tar.gz",
+   "sha256": "ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c367c3",
+   "read_at": "2026-11-20T03:54:09Z",
+   "note": "vulnerability DB schema 2, UpdatedAt 2026-11-19T13:02:29.533007734Z, trivy.db SHA-256 923c9ac4d894e62da8020926c64e7bbff80f2562944708ac6804388eb1debec9"
+  },
+  {
+   "id": "cpython-docs-memory",
+   "url": "https://docs.python.org/3.14/c-api/memory.html",
+   "sha256": "7397e4795883be7a3b1482e62a6818bc152eeb8450fbb550621c3adaba95a220",
+   "read_at": "2026-11-20T04:01:52Z",
+   "note": "table \"Default memory allocators\": pymalloc in a release build, mimalloc in a free-threaded build"
+  }
+ ],
+ "limits": "Measured on local builds of the pinned recipe (melange of the workflow) and on images made with the apko of the workflow, at the instants of the sources. It assesses which components are in the package and who can see them; it does not assess whether a given CVE of a component is reachable, and it proves no absence of vulnerabilities.",
+ "subjects": [
+  {
+   "architecture": "aarch64",
+   "soabi": "cpython-314-aarch64-linux-gnu",
+   "components": [
+    {
+     "name": "cpython",
+     "state": "ROUTE_PACKAGE",
+     "where": [
+      "usr/bin/python3.14",
+      "usr/lib/libpython3.14.so.1.0",
+      "usr/lib/python3.14/"
+     ],
+     "scanner": "ENUMERATED_WITHOUT_ADVISORIES",
+     "evidence": "Trivy 0.76.2, with the flags of scan_counts.py, lists image-base-python-3-14 as a Wolfi OS package of the route image and looks its source name up in the Wolfi secdb, which has no entry for it; in the current image it lists python-3.14 and python-3.14-base under the source python-3.14, which has 89 CVE entries in that secdb.",
+     "coverage": "The workflow scanner does not report CPython CVEs for the route. A CPython fix reaches the image through a new 3.14 release, which the gate sees by the vendor freshness of D41 (3) (README, \"De onde o gate lê\"), and through the python.org advisories; the Wolfi secdb covers python-3.14 only.",
+     "version": "3.14.10",
+     "identifier": "cpe:2.3:a:python:python:3.14.10:*:*:*:*:*:*:*"
+    },
+    {
+     "name": "expat",
+     "state": "REPLACED_BY_WOLFI",
+     "where": [],
+     "scanner": "WOLFI_PACKAGE",
+     "evidence": "--with-system-expat and the recipe removes Modules/expat before configure; no Modules/expat source in the build log; pyexpat links so:libexpat.so.1 (.PKGINFO depend), EXPAT_VERSION in the image expat_2.10.0.",
+     "coverage": "Wolfi package libexpat1, listed by Trivy and covered by the Wolfi secdb.",
+     "version": "2.9.0",
+     "identifier": "cpe:2.3:a:libexpat_project:libexpat:2.9.0:*:*:*:*:*:*:*"
+    },
+    {
+     "name": "hacl-star",
+     "state": "EMBEDDED",
+     "where": [
+      "usr/lib/python3.14/lib-dynload/_blake2.cpython-314-aarch64-linux-gnu.so",
+      "usr/lib/python3.14/lib-dynload/_hmac.cpython-314-aarch64-linux-gnu.so"
+     ],
+     "scanner": "NOT_ENUMERATED",
+     "evidence": "Compiled from Modules/_hacl (Hacl_HMAC, Hacl_Hash_Blake2b, Hacl_Hash_Blake2s, Hacl_Hash_MD5, Hacl_Hash_SHA1, Hacl_Hash_SHA2, Hacl_Hash_SHA3, Hacl_Streaming_HMAC, Lib_Memzero0) and linked into _blake2, _hmac (build log). --with-builtin-hashlib-hashes=blake2 leaves out the _md5, _sha1, _sha2 and _sha3 modules; _hmac carries HACL* MD5, SHA-1, SHA-2 and SHA-3 for HMAC.",
+     "coverage": "No package of its own in the image and not listed by Trivy; a fix arrives only with a new CPython release (hacl-star revision in the official SBOM).",
+     "version": "8ba599b2f6c9701b3dc961db895b0856a2210f76",
+     "identifier": "cpe:2.3:a:hacl-star:hacl-star:8ba599b2f6c9701b3dc961db895b0856a2210f76:*:*:*:*:*:*:*"
+    },
+    {
+     "name": "macholib",
+     "state": "EMBEDDED",
+     "where": [
+      "usr/lib/python3.14/ctypes/macholib/"
+     ],
+     "scanner": "NOT_ENUMERATED",
+     "evidence": "Pure Python, installed with the standard library (4 .py files in the package).",
+     "coverage": "Not listed by Trivy (no dist-info); ctypes.util calls it only on macOS. A fix arrives only with a new CPython release.",
+     "version": "1.0",
+     "identifier": "pkg:pypi/macholib@1.0"
+    },
+    {
+     "name": "mimalloc",
+     "state": "EMBEDDED",
+     "where": [
+      "usr/lib/libpython3.14.so.1.0"
+     ],
+     "scanner": "NOT_ENUMERATED",
+     "evidence": "WITH_MIMALLOC=1 in the sysconfig of the route image; Objects/obmalloc.c compiles the vendored Objects/mimalloc (MI_MALLOC_VERSION 20502 in the tarball). The official SBOM lists these files under CPython, with no identifier of their own.",
+     "coverage": "Not listed by Trivy; a fix arrives only with a new CPython release. The default allocator of this (GIL) build is pymalloc; mimalloc is the allocator only with PYTHONMALLOC=mimalloc (source cpython-docs-memory).",
+     "version": "2.5.2",
+     "identifier": null
+    },
+    {
+     "name": "mpdecimal",
+     "state": "REPLACED_BY_WOLFI",
+     "where": [],
+     "scanner": "WOLFI_PACKAGE",
+     "evidence": "--with-system-libmpdec; no Modules/_decimal/libmpdec source in the build log; _decimal links so:libmpdec.so.4 (.PKGINFO depend), __libmpdec_version__ in the image 4.0.1.",
+     "coverage": "Wolfi package mpdecimal, listed by Trivy and covered by the Wolfi secdb.",
+     "version": "2.5.1",
+     "identifier": "cpe:2.3:a:bytereef:mpdecimal:2.5.1:*:*:*:*:*:*:*"
+    },
+    {
+     "name": "pip",
+     "state": "REPLACED_BY_WOLFI",
+     "where": [],
+     "scanner": "WOLFI_PACKAGE",
+     "evidence": "The recipe removes Lib/ensurepip/_bundled (the pip wheel and what it vendors: cachecontrol 0.14.4, certifi 2026.10.19, distlib 0.4.2, distro 1.9.0, idna 3.18, msgpack 1.1.2, packaging 26.2, platformdirs 4.10.0, pygments 2.20.0, pyproject-hooks 1.2.0, requests 2.34.2, resolvelib 1.2.1, rich 14.2.0, setuptools 70.3.0, tomli 2.4.1, tomli-w 1.2.0, truststore 0.10.4, urllib3 2.7.0); with --without-ensurepip and --with-wheel-pkg-dir the image takes the wheel from the Wolfi package py3-pip-wheel (.PKGINFO depend), ['pip-26.2.2-py3-none-any.whl'] in the image.",
+     "coverage": "Wolfi package py3-pip-wheel (origin py3-pip), listed by Trivy and covered by the Wolfi secdb.",
+     "version": "26.2.2",
+     "identifier": "cpe:2.3:a:pypa:pip:26.2.2:*:*:*:*:*:*:* pkg:pypi/pip@26.2.2"
+    }
+   ]
+  },
+  {
+   "architecture": "x86_64",
+   "soabi": "cpython-314-x86_64-linux-gnu",
+   "components": [
+    {
+     "name": "cpython",
+     "state": "ROUTE_PACKAGE",
+     "where": [
+      "usr/bin/python3.14",
+      "usr/lib/libpython3.14.so.1.0",
+      "usr/lib/python3.14/"
+     ],
+     "scanner": "ENUMERATED_WITHOUT_ADVISORIES",
+     "evidence": "Trivy 0.76.2, with the flags of scan_counts.py, lists image-base-python-3-14 as a Wolfi OS package of the route image and looks its source name up in the Wolfi secdb, which has no entry for it; in the current image it lists python-3.14 and python-3.14-base under the source python-3.14, which has 89 CVE entries in that secdb.",
+     "coverage": "The workflow scanner does not report CPython CVEs for the route. A CPython fix reaches the image through a new 3.14 release, which the gate sees by the vendor freshness of D41 (3) (README, \"De onde o gate lê\"), and through the python.org advisories; the Wolfi secdb covers python-3.14 only.",
+     "version": "3.14.10",
+     "identifier": "cpe:2.3:a:python:python:3.14.10:*:*:*:*:*:*:*"
+    },
+    {
+     "name": "expat",
+     "state": "REPLACED_BY_WOLFI",
+     "where": [],
+     "scanner": "WOLFI_PACKAGE",
+     "evidence": "--with-system-expat and the recipe removes Modules/expat before configure; no Modules/expat source in the build log; pyexpat links so:libexpat.so.1 (.PKGINFO depend), EXPAT_VERSION in the image expat_2.10.0.",
+     "coverage": "Wolfi package libexpat1, listed by Trivy and covered by the Wolfi secdb.",
+     "version": "2.9.0",
+     "identifier": "cpe:2.3:a:libexpat_project:libexpat:2.9.0:*:*:*:*:*:*:*"
+    },
+    {
+     "name": "hacl-star",
+     "state": "EMBEDDED",
+     "where": [
+      "usr/lib/python3.14/lib-dynload/_blake2.cpython-314-x86_64-linux-gnu.so",
+      "usr/lib/python3.14/lib-dynload/_hmac.cpython-314-x86_64-linux-gnu.so"
+     ],
+     "scanner": "NOT_ENUMERATED",
+     "evidence": "Compiled from Modules/_hacl (Hacl_HMAC, Hacl_Hash_Blake2b, Hacl_Hash_Blake2b_Simd256, Hacl_Hash_Blake2s, Hacl_Hash_Blake2s_Simd128, Hacl_Hash_MD5, Hacl_Hash_SHA1, Hacl_Hash_SHA2, Hacl_Hash_SHA3, Hacl_Streaming_HMAC, Lib_Memzero0) and linked into _blake2, _hmac (build log). --with-builtin-hashlib-hashes=blake2 leaves out the _md5, _sha1, _sha2 and _sha3 modules; _hmac carries HACL* MD5, SHA-1, SHA-2 and SHA-3 for HMAC.",
+     "coverage": "No package of its own in the image and not listed by Trivy; a fix arrives only with a new CPython release (hacl-star revision in the official SBOM).",
+     "version": "8ba599b2f6c9701b3dc961db895b0856a2210f76",
+     "identifier": "cpe:2.3:a:hacl-star:hacl-star:8ba599b2f6c9701b3dc961db895b0856a2210f76:*:*:*:*:*:*:*"
+    },
+    {
+     "name": "macholib",
+     "state": "EMBEDDED",
+     "where": [
+      "usr/lib/python3.14/ctypes/macholib/"
+     ],
+     "scanner": "NOT_ENUMERATED",
+     "evidence": "Pure Python, installed with the standard library (4 .py files in the package).",
+     "coverage": "Not listed by Trivy (no dist-info); ctypes.util calls it only on macOS. A fix arrives only with a new CPython release.",
+     "version": "1.0",
+     "identifier": "pkg:pypi/macholib@1.0"
+    },
+    {
+     "name": "mimalloc",
+     "state": "EMBEDDED",
+     "where": [
+      "usr/lib/libpython3.14.so.1.0"
+     ],
+     "scanner": "NOT_ENUMERATED",
+     "evidence": "WITH_MIMALLOC=1 in the sysconfig of the route image; Objects/obmalloc.c compiles the vendored Objects/mimalloc (MI_MALLOC_VERSION 20502 in the tarball). The official SBOM lists these files under CPython, with no identifier of their own.",
+     "coverage": "Not listed by Trivy; a fix arrives only with a new CPython release. The default allocator of this (GIL) build is pymalloc; mimalloc is the allocator only with PYTHONMALLOC=mimalloc (source cpython-docs-memory).",
+     "version": "2.5.2",
+     "identifier": null
+    },
+    {
+     "name": "mpdecimal",
+     "state": "REPLACED_BY_WOLFI",
+     "where": [],
+     "scanner": "WOLFI_PACKAGE",
+     "evidence": "--with-system-libmpdec; no Modules/_decimal/libmpdec source in the build log; _decimal links so:libmpdec.so.4 (.PKGINFO depend), __libmpdec_version__ in the image 4.0.1.",
+     "coverage": "Wolfi package mpdecimal, listed by Trivy and covered by the Wolfi secdb.",
+     "version": "2.5.1",
+     "identifier": "cpe:2.3:a:bytereef:mpdecimal:2.5.1:*:*:*:*:*:*:*"
+    },
+    {
+     "name": "pip",
+     "state": "REPLACED_BY_WOLFI",
+     "where": [],
+     "scanner": "WOLFI_PACKAGE",
+     "evidence": "The recipe removes Lib/ensurepip/_bundled (the pip wheel and what it vendors: cachecontrol 0.14.4, certifi 2026.10.19, distlib 0.4.2, distro 1.9.0, idna 3.18, msgpack 1.1.2, packaging 26.2, platformdirs 4.10.0, pygments 2.20.0, pyproject-hooks 1.2.0, requests 2.34.2, resolvelib 1.2.1, rich 14.2.0, setuptools 70.3.0, tomli 2.4.1, tomli-w 1.2.0, truststore 0.10.4, urllib3 2.7.0); with --without-ensurepip and --with-wheel-pkg-dir the image takes the wheel from the Wolfi package py3-pip-wheel (.PKGINFO depend), ['pip-26.2.2-py3-none-any.whl'] in the image.",
+     "coverage": "Wolfi package py3-pip-wheel (origin py3-pip), listed by Trivy and covered by the Wolfi secdb.",
+     "version": "26.2.2",
+     "identifier": "cpe:2.3:a:pypa:pip:26.2.2:*:*:*:*:*:*:* pkg:pypi/pip@26.2.2"
+    }
+   ]
+  }
+ ]
+}

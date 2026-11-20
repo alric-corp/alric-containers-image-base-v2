@@ -1,0 +1,206 @@
+# Python route (#217, D35): CPython 3.13 compiled from the official python.org source release.
+#
+# This is not a Wolfi package. The source is the release tarball of python.org, pinned by
+# SHA-256 in release/python3-13/v3.13.18/PINS. release/python3-13/verify-release.sh checks that
+# hash against the official Sigstore bundle, with the identity and issuer of the 3.13 release
+# manager pinned in release/python3-13/SIGNER, and release/python3-13/check-recipe-pins.sh fails
+# when this recipe and PINS disagree.
+#
+# Configure options, build packages and install layout follow Wolfi's python-3.13 recipe at
+# wolfi-dev/os 3c6d2d762066a5534149f1b726054cecf6ca71cf, the recipe version of the current image.
+# Only CPython is compiled here: OpenSSL, libffi, SQLite, zlib, expat, mpdecimal and the other
+# libraries come from Wolfi packages. Of Wolfi's patches, only the five the official source needs
+# for Wolfi's OpenSSL 4 are applied; release/python3-13/README.md lists the others.
+package:
+  name: image-base-python-3-13
+  version: "3.13.18"
+  epoch: 0
+  description: CPython 3.13 compiled by the Factory from the official python.org source release, with the configure options of Wolfi's python-3.13. Not a Wolfi package.
+  url: https://www.python.org/ftp/python/3.13.18/
+  copyright:
+    - license: PSF-2.0
+  # The CPE of CPython in the NVD dictionary; melange adds the version of this package.
+  cpe:
+    vendor: python
+    product: python
+  dependencies:
+    provides:
+      # Wolfi's py3.13-pip-base and py3.13-setuptools depend on python-3.13-base by name. The
+      # versioned provides also make this package exclusive with Wolfi's python-3.13 and
+      # python-3.13-base, which carry the same names and the same commands.
+      - python-3.13-base=${{package.full-version}}
+      - python3=${{package.full-version}}
+      - python-3=${{package.full-version}}
+    runtime:
+      # As in Wolfi's python-3.13-base: venv and ensurepip take the pip wheel from
+      # /usr/share/python-wheels (--with-wheel-pkg-dir below).
+      - py3-pip-wheel
+
+environment:
+  contents:
+    repositories:
+      - https://packages.wolfi.dev/os
+    keyring:
+      - keys/wolfi-signing.rsa.pub
+    # The build packages of Wolfi's recipe, unchanged.
+    packages:
+      - build-base
+      - busybox
+      - bzip2-dev
+      - ca-certificates-bundle
+      - expat-dev
+      - gdbm-dev
+      - glibc-2.44-dev
+      - libcap-utils
+      - libffi-dev
+      - libx11-dev
+      - linux-headers
+      - mpdecimal-dev
+      - ncurses-dev
+      - openssl-hardened-4.0-dev
+      - readline-dev
+      - sqlite-dev
+      - tcl-dev
+      - tk-dev
+      - xz-dev
+      - zlib-dev
+
+pipeline:
+  - uses: fetch
+    with:
+      uri: https://www.python.org/ftp/python/${{package.version}}/Python-${{package.version}}.tar.xz
+      expected-sha256: abb0102e6d4ae027509bcb82327d9dd85515b44a3ba8ad538cfc5e9847029f68
+      purl-name: python
+      purl-version: ${{package.version}}
+
+  # Wolfi's OpenSSL 4 patches, byte for byte as wolfi-dev/os publishes them at the commit above.
+  # 0001, 0002, 0003 and 0005 are upstream CPython commits; 0007 is Wolfi's. Without them _ssl
+  # does not import against openssl-hardened-4.0 (undefined symbol TLSv1_2_method); without
+  # 0007, ssl.HAS_TLSv1_2 is False and ssl.PROTOCOL_TLSv1* disappear.
+  - uses: fetch
+    with:
+      uri: https://raw.githubusercontent.com/wolfi-dev/os/3c6d2d762066a5534149f1b726054cecf6ca71cf/python-3.13/0001-gh-146207-Add-support-for-OpenSSL-4.0.0-alpha1-14621.patch
+      expected-sha256: 0358cef2bc606a40f938aacb3353e7a1f4fb4bb55f19223865aebac451f3dbb2
+      extract: false
+      purl-name: wolfi-os-python-3.13-patch
+      purl-version: 3c6d2d762066a5534149f1b726054cecf6ca71cf
+
+  - uses: fetch
+    with:
+      uri: https://raw.githubusercontent.com/wolfi-dev/os/3c6d2d762066a5534149f1b726054cecf6ca71cf/python-3.13/0002-gh-148600-Add-Modules-_ssl_data_40.h-data-148601.patch
+      expected-sha256: 2ebbfbc5c471ed5f2f67f0e8effa4395917a35f073a5d584a319f452085f889c
+      extract: false
+      purl-name: wolfi-os-python-3.13-patch
+      purl-version: 3c6d2d762066a5534149f1b726054cecf6ca71cf
+
+  - uses: fetch
+    with:
+      uri: https://raw.githubusercontent.com/wolfi-dev/os/3c6d2d762066a5534149f1b726054cecf6ca71cf/python-3.13/0003-gh-148292-Update-_ssl._SSLSocket-for-OpenSSL-4-14910.patch
+      expected-sha256: 7ea72631d79bb904249101e25c419a0ef84bfecd1217c89251365d3eee58205f
+      extract: false
+      purl-name: wolfi-os-python-3.13-patch
+      purl-version: 3c6d2d762066a5534149f1b726054cecf6ca71cf
+
+  - uses: fetch
+    with:
+      uri: https://raw.githubusercontent.com/wolfi-dev/os/3c6d2d762066a5534149f1b726054cecf6ca71cf/python-3.13/0005-3.13-gh-156369-Update-OpenSSL-error-ID-data-GH-15638.patch
+      expected-sha256: cc426fb4ddae14cbce8e352c5023b6e02a5f81d19bb1e5a7aa2831aeccddb01d
+      extract: false
+      purl-name: wolfi-os-python-3.13-patch
+      purl-version: 3c6d2d762066a5534149f1b726054cecf6ca71cf
+
+  - uses: fetch
+    with:
+      uri: https://raw.githubusercontent.com/wolfi-dev/os/3c6d2d762066a5534149f1b726054cecf6ca71cf/python-3.13/0007-Always-provide-PROTOCOL_TLSv1-and-fix-HAS_TLSv1_2-wi.patch
+      expected-sha256: caf3cdb5dbc81914cea09a358a0e12a148093621dc9e80a3e72f3f657ab7ea8f
+      extract: false
+      purl-name: wolfi-os-python-3.13-patch
+      purl-version: 3c6d2d762066a5534149f1b726054cecf6ca71cf
+
+  - name: Support OpenSSL 4 ABI
+    uses: patch
+    with:
+      patches: |
+        0001-gh-146207-Add-support-for-OpenSSL-4.0.0-alpha1-14621.patch
+        0002-gh-148600-Add-Modules-_ssl_data_40.h-data-148601.patch
+        0003-gh-148292-Update-_ssl._SSLSocket-for-OpenSSL-4-14910.patch
+        0005-3.13-gh-156369-Update-OpenSSL-error-ID-data-GH-15638.patch
+        0007-Always-provide-PROTOCOL_TLSv1-and-fix-HAS_TLSv1_2-wi.patch
+
+  - name: Force use of system libraries
+    runs: |
+      rm -rf Modules/expat \
+        Modules/_ctypes/darwin* \
+        Modules/_ctypes/libffi*
+
+  # The configure options of Wolfi's recipe, unchanged.
+  - uses: autoconf/configure
+    with:
+      opts: |
+        --host=${{host.triplet.gnu}} \
+        --build=${{host.triplet.gnu}} \
+        --target=${{host.triplet.gnu}} \
+        --prefix=/usr \
+        --enable-ipv6 \
+        --enable-loadable-sqlite-extensions \
+        $([ -d /usr/lib/oldglibc ] || echo --enable-optimizations) \
+        --enable-shared \
+        --with-lto \
+        --with-computed-gotos \
+        --with-dbmliborder=gdbm:ndbm \
+        --with-system-expat \
+        --with-system-libmpdec \
+        --without-ensurepip \
+        --with-builtin-hashlib-hashes=blake2 \
+        --with-wheel-pkg-dir=/usr/share/python-wheels
+
+  - uses: autoconf/make
+
+  - uses: autoconf/make-install
+
+  - name: Clean up the install as Wolfi's recipe does
+    runs: |
+      find ${{targets.destdir}}/usr/lib -type f -name 'libpython*.a' -exec rm -rf '{}' +
+      find ${{targets.destdir}}/usr/lib -type d -name 'test' -exec rm -rf '{}' +
+      find ${{targets.destdir}}/usr/lib -type d -name 'tests' -exec rm -rf '{}' +
+      find ${{targets.destdir}}/usr/lib -type d -name 'idle_test' -exec rm -rf '{}' +
+
+      cd ${{targets.destdir}}/usr/bin
+      rm -f idle3* 2to3*
+      rm ${{targets.destdir}}/usr/lib/libpython3.so
+
+      # add dubious python -> python3 link
+      ln -s python3 ${{targets.destdir}}/usr/bin/python
+
+      # Drop site-packages README.txt to avoid SCA dep on python3~3.M
+      cd ${{targets.destdir}}/usr/lib/python3.13
+      rm site-packages/README.txt
+      rmdir site-packages
+
+      rm -R "${{targets.destdir}}/usr/lib/python3.13/idlelib"
+      rm -R ${{targets.destdir}}/usr/lib/python3.13/ensurepip/_bundled/
+
+  - name: Keep only what the image installs, python-3.13 and python-3.13-base
+    runs: |
+      # Wolfi moves these to python-3.13-tk, -doc, -dev and -base-dev, which the image does not install.
+      d="${{targets.destdir}}"
+      rm -f "$d"/usr/lib/python3.13/lib-dynload/_tkinter.*.so
+      rm -R "$d"/usr/lib/python3.13/tkinter
+      rm -R "$d"/usr/share/man
+      rmdir "$d"/usr/share
+      rm -f "$d"/usr/bin/python3-config "$d"/usr/bin/python3.13-config
+      rm -R "$d"/usr/lib/pkgconfig
+      rm -R "$d"/usr/lib/python3.13/config-3.13-*
+      rm -f "$d"/usr/lib/libpython3.13.so
+      find "$d"/usr/include/python3.13 -mindepth 1 -maxdepth 1 ! -name pyconfig.h -exec rm -rf '{}' +
+
+  - name: Compile the bytecode as Wolfi's recipe does
+    runs: |
+      find ${{targets.destdir}}/usr/lib -type f -name '*.pyc' -exec rm -rf '{}' +
+      find ${{targets.destdir}}/usr/lib -type f -name '*.pyo' -exec rm -rf '{}' +
+
+      export LD_LIBRARY_PATH="${{targets.destdir}}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+      ${{targets.destdir}}/usr/bin/python3.13 -B -m compileall -f --invalidation-mode=unchecked-hash \
+          -r100 ${{targets.destdir}}/usr/lib/
+
+  - uses: strip
