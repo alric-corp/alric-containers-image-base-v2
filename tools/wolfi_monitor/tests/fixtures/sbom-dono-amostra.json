@@ -1,0 +1,1243 @@
+{
+ "_procedencia": {
+  "nota": "Recorte de dados reais de 2026-11-19 (#215). Caminhos locais trocados pelo nome do arquivo. Procedência: SHA-256 de cada arquivo de origem.",
+  "origens": {
+   "sbom/dotnet10-dev/sbom-aarch64.spdx.json": "7bd90cb8cd761a0a5aea65a093e0cb756cd5373d8d61a88f3eba9fa584ac8c6b",
+   "sbom/dotnet10-dev/sbom-x86_64.spdx.json": "bc4e88dd419beb91f338d3acfe82b4f05976d6288bd7a46e7d3faab62bf5190b",
+   "sbom/dotnet10/sbom-aarch64.spdx.json": "b076164a2d6d637fbbf225884bc25e6e8a0f64ed61e000e455db62950c66c130",
+   "sbom/dotnet10/sbom-x86_64.spdx.json": "0d6036fcca584b4075608de77e2a2cd0dc88c53cad445c3c9daa76b99030a0c3",
+   "sbom/go1-25-dev/sbom-aarch64.spdx.json": "7ed70d56af858c48425fbb61f828d6a3f6becb3702444276a73caf3f0c2efe03",
+   "sbom/go1-25-dev/sbom-x86_64.spdx.json": "c5ce87452305144d492c3a5e27aada4087116593bfe7bbff49bb2cfe36771e94",
+   "sbom/go1-25/sbom-aarch64.spdx.json": "c24386e5b34df08e3f4bc3d1c6f3d049d29faac01f7ff548017f0d3348ef00cb",
+   "sbom/go1-25/sbom-x86_64.spdx.json": "36c7b39d1d11c4de30c1781debc5b6f0f107fc4d2e9dd84cf972770f1a8c94c0"
+  }
+ },
+ "dotnet10-aarch64": {
+  "name": "sbom-sha256:46b3b3d680c98e1edc69d31a1af73eeb956429babfed79f88a85cd3d7a6a80bd",
+  "packages": [
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-10.0.114-r1",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=aarch64&distro=wolfi",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-f21796f0568ee9b8",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=aarch64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-runtime-5677136bb69ab8d5",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10-runtime@10.0.114-r1?arch=aarch64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10-runtime",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-aspnet-10-runtime-419097ea0cd1dad5",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/aspnet-10-runtime@10.0.114-r1?arch=aarch64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "aspnet-10-runtime",
+    "versionInfo": "10.0.114-r1"
+   }
+  ],
+  "relationships": [],
+  "spdxVersion": "SPDX-2.3"
+ },
+ "dotnet10-dev-aarch64": {
+  "name": "sbom-sha256:e45090c08e6c0d52627e04afd01e5fea92574a4b08ad8dc03f6639dc666ee553",
+  "packages": [
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-10.0.114-r1",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=aarch64&distro=wolfi",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-f21796f0568ee9b8",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=aarch64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-runtime-5677136bb69ab8d5",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10-runtime@10.0.114-r1?arch=aarch64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10-runtime",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-aspnet-10-runtime-419097ea0cd1dad5",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/aspnet-10-runtime@10.0.114-r1?arch=aarch64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "aspnet-10-runtime",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-targeting-pack-66d31005d0397788",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10-targeting-pack@10.0.114-r1?arch=aarch64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10-targeting-pack",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-Microsoft.AspNetCore.WebUtilities-fd4c12f9c0ffa906",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/Microsoft.AspNetCore.WebUtilities@10.0.14",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "Microsoft.AspNetCore.WebUtilities",
+    "versionInfo": "10.0.14"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-System.Formats.Cbor-6a8012d462d9dfa6",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/System.Formats.Cbor@10.0.14",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "System.Formats.Cbor",
+    "versionInfo": "10.0.14"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-aspnet-10-targeting-pack-52925321ab18b7d0",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/aspnet-10-targeting-pack@10.0.114-r1?arch=aarch64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "aspnet-10-targeting-pack",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Packaging-e7d59c180baeb2e4",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Packaging",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Packaging-c0c5a968bba9341d",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Packaging",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Packaging-1afd237f4c3f6c81",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Packaging",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Packaging-acac8c348db11f84",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Packaging",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Packaging-1bad25ff2b4b2cd2",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Packaging",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Packaging-d04aeb705c0dc6d0",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Packaging",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Protocol-35ee546d26f5ff95",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Protocol",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Protocol-cf03b840cb71d555",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Protocol",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Protocol-0259681750e020e6",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Protocol",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Protocol-5556f5dbdddcce00",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Protocol",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Protocol-7f36153722e255fd",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Protocol",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Protocol-e86797ff75185dbb",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Protocol",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-sdk-57bddbd1053df4ca",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10-sdk@10.0.114-r1?arch=aarch64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10-sdk",
+    "versionInfo": "10.0.114-r1"
+   }
+  ],
+  "relationships": [
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-System.Formats.Cbor-6a8012d462d9dfa6",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-aspnet-10-targeting-pack-52925321ab18b7d0"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-Microsoft.AspNetCore.WebUtilities-fd4c12f9c0ffa906",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-aspnet-10-targeting-pack-52925321ab18b7d0"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Protocol-0259681750e020e6",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-57bddbd1053df4ca"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Packaging-1afd237f4c3f6c81",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-57bddbd1053df4ca"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Packaging-1bad25ff2b4b2cd2",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-57bddbd1053df4ca"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Protocol-35ee546d26f5ff95",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-57bddbd1053df4ca"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Protocol-5556f5dbdddcce00",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-57bddbd1053df4ca"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Protocol-7f36153722e255fd",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-57bddbd1053df4ca"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Packaging-acac8c348db11f84",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-57bddbd1053df4ca"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Packaging-c0c5a968bba9341d",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-57bddbd1053df4ca"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Protocol-cf03b840cb71d555",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-57bddbd1053df4ca"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Packaging-d04aeb705c0dc6d0",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-57bddbd1053df4ca"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Packaging-e7d59c180baeb2e4",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-57bddbd1053df4ca"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Protocol-e86797ff75185dbb",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-57bddbd1053df4ca"
+   }
+  ],
+  "spdxVersion": "SPDX-2.3"
+ },
+ "dotnet10-dev-x86_64": {
+  "name": "sbom-sha256:6e7c18e09eb05cda97890cf56aac1ab20a25dd57eacff39ad9cf91817873f3a4",
+  "packages": [
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-10.0.114-r1",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=x86_64&distro=wolfi",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-7fd080accfc8b4bc",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=x86_64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-runtime-be1f387e57faa90e",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10-runtime@10.0.114-r1?arch=x86_64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10-runtime",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-aspnet-10-runtime-9a5802282e57c7ff",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/aspnet-10-runtime@10.0.114-r1?arch=x86_64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "aspnet-10-runtime",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-targeting-pack-6e3a75ee17e63188",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10-targeting-pack@10.0.114-r1?arch=x86_64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10-targeting-pack",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-Microsoft.AspNetCore.WebUtilities-a554e87194c5d91c",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/Microsoft.AspNetCore.WebUtilities@10.0.14",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "Microsoft.AspNetCore.WebUtilities",
+    "versionInfo": "10.0.14"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-System.Formats.Cbor-535a691acbe38234",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/System.Formats.Cbor@10.0.14",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "System.Formats.Cbor",
+    "versionInfo": "10.0.14"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-aspnet-10-targeting-pack-8f6f9e54a77a71d3",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/aspnet-10-targeting-pack@10.0.114-r1?arch=x86_64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "aspnet-10-targeting-pack",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Packaging-da2c814097df4e76",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Packaging",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Packaging-7f4b137db4e22093",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Packaging",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Packaging-5cdc48db4680b377",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Packaging",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Packaging-b9454d5a32374f56",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Packaging",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Packaging-17880f6d37892ea4",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Packaging",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Packaging-9673838873a26d12",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Packaging@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Packaging",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Protocol-73f2fd9463dda8de",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Protocol",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Protocol-b8b53ca09d79f7f6",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Protocol",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Protocol-af33a45697fc59e9",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Protocol",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Protocol-42eae26bea52d96f",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Protocol",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Protocol-295ac6fa2b191bae",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Protocol",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-dotnet-NuGet.Protocol-106354dd95db5c08",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:nuget/NuGet.Protocol@7.0.3-rc.2326",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "NuGet.Protocol",
+    "versionInfo": "7.0.3-rc.2326"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-sdk-6e9a19f8e4b3598c",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10-sdk@10.0.114-r1?arch=x86_64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10-sdk",
+    "versionInfo": "10.0.114-r1"
+   }
+  ],
+  "relationships": [
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-System.Formats.Cbor-535a691acbe38234",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-aspnet-10-targeting-pack-8f6f9e54a77a71d3"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-Microsoft.AspNetCore.WebUtilities-a554e87194c5d91c",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-aspnet-10-targeting-pack-8f6f9e54a77a71d3"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Protocol-106354dd95db5c08",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-6e9a19f8e4b3598c"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Packaging-17880f6d37892ea4",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-6e9a19f8e4b3598c"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Protocol-295ac6fa2b191bae",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-6e9a19f8e4b3598c"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Protocol-42eae26bea52d96f",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-6e9a19f8e4b3598c"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Packaging-5cdc48db4680b377",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-6e9a19f8e4b3598c"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Protocol-73f2fd9463dda8de",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-6e9a19f8e4b3598c"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Packaging-7f4b137db4e22093",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-6e9a19f8e4b3598c"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Packaging-9673838873a26d12",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-6e9a19f8e4b3598c"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Protocol-af33a45697fc59e9",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-6e9a19f8e4b3598c"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Protocol-b8b53ca09d79f7f6",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-6e9a19f8e4b3598c"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Packaging-b9454d5a32374f56",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-6e9a19f8e4b3598c"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-dotnet-NuGet.Packaging-da2c814097df4e76",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-dotnet-10-sdk-6e9a19f8e4b3598c"
+   }
+  ],
+  "spdxVersion": "SPDX-2.3"
+ },
+ "dotnet10-x86_64": {
+  "name": "sbom-sha256:9757f129cbf9878d0f03a139a159789f4868ef5a0c2e40c40187c7331eff6c7b",
+  "packages": [
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-10.0.114-r1",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=x86_64&distro=wolfi",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-7fd080accfc8b4bc",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10@10.0.114-r1?arch=x86_64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-dotnet-10-runtime-be1f387e57faa90e",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/dotnet-10-runtime@10.0.114-r1?arch=x86_64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "dotnet-10-runtime",
+    "versionInfo": "10.0.114-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-apk-aspnet-10-runtime-9a5802282e57c7ff",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:microsoft:.net:10.0.114:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/aspnet-10-runtime@10.0.114-r1?arch=x86_64&origin=dotnet-10",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "aspnet-10-runtime",
+    "versionInfo": "10.0.114-r1"
+   }
+  ],
+  "relationships": [],
+  "spdxVersion": "SPDX-2.3"
+ },
+ "go1-25-aarch64": {
+  "name": "sbom-sha256:14e32eaff9fdcb4343b72105957d3325dae9222660d2fd30c388fcf3fd7b455f",
+  "packages": [],
+  "relationships": [],
+  "spdxVersion": "SPDX-2.3"
+ },
+ "go1-25-dev-aarch64": {
+  "name": "sbom-sha256:73e7292b39472045ce4b3619882b72dc4b81e8fb86639d7a0525765b841e2b0a",
+  "packages": [
+   {
+    "SPDXID": "SPDXRef-Package-apk-go-1.25-95cf6ab1f8a3fd0f",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:golang:go:1.25.12-r1:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/go-1.25@1.25.12-r1?arch=aarch64&origin=go-1.25",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "go-1.25",
+    "versionInfo": "1.25.12-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-3fc8ae8dcb38e36e",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-80c73bc7b3acdb3d",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-660bc880135c9d32",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-4dfc995101b0394d",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-5a23871f4e443340",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-43486a2a232a50a8",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-c259d8fbf636f54d",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-0e67aab04c53bd14",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-dc81b038343a3867",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   }
+  ],
+  "relationships": [
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-0e67aab04c53bd14",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-95cf6ab1f8a3fd0f"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-3fc8ae8dcb38e36e",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-95cf6ab1f8a3fd0f"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-43486a2a232a50a8",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-95cf6ab1f8a3fd0f"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-4dfc995101b0394d",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-95cf6ab1f8a3fd0f"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-5a23871f4e443340",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-95cf6ab1f8a3fd0f"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-660bc880135c9d32",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-95cf6ab1f8a3fd0f"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-80c73bc7b3acdb3d",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-95cf6ab1f8a3fd0f"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-c259d8fbf636f54d",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-95cf6ab1f8a3fd0f"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-dc81b038343a3867",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-95cf6ab1f8a3fd0f"
+   }
+  ],
+  "spdxVersion": "SPDX-2.3"
+ },
+ "go1-25-dev-x86_64": {
+  "name": "sbom-sha256:d2547c15b54e873ec650bfbfd3cb5f2ce6612ccfe870a63598105fbfd47bdf7e",
+  "packages": [
+   {
+    "SPDXID": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584",
+    "externalRefs": [
+     {
+      "referenceCategory": "SECURITY",
+      "referenceLocator": "cpe:2.3:a:golang:go:1.25.12-r1:*:*:*:*:*:*:*",
+      "referenceType": "cpe23Type"
+     },
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:apk/wolfi/go-1.25@1.25.12-r1?arch=x86_64&origin=go-1.25",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "go-1.25",
+    "versionInfo": "1.25.12-r1"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-3fc8ae8dcb38e36e",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-80c73bc7b3acdb3d",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-ea3bdcb69f0487ba",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-ccb092166d1bbbb1",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-3ebcc5b10afaf18d",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-bde2146f08ad0e6d",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-2a9ed153a17e2932",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-f8f0d3834048100b",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   },
+   {
+    "SPDXID": "SPDXRef-Package-go-module-stdlib-b2327cfc9892309a",
+    "externalRefs": [
+     {
+      "referenceCategory": "PACKAGE-MANAGER",
+      "referenceLocator": "pkg:golang/stdlib@1.25.12",
+      "referenceType": "purl"
+     }
+    ],
+    "name": "stdlib",
+    "versionInfo": "go1.25.12"
+   }
+  ],
+  "relationships": [
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-2a9ed153a17e2932",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-3ebcc5b10afaf18d",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-3fc8ae8dcb38e36e",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-80c73bc7b3acdb3d",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-b2327cfc9892309a",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-bde2146f08ad0e6d",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-ccb092166d1bbbb1",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-ea3bdcb69f0487ba",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   },
+   {
+    "relatedSpdxElement": "SPDXRef-Package-go-module-stdlib-f8f0d3834048100b",
+    "relationshipType": "CONTAINS",
+    "spdxElementId": "SPDXRef-Package-apk-go-1.25-e33482159b6f4584"
+   }
+  ],
+  "spdxVersion": "SPDX-2.3"
+ },
+ "go1-25-x86_64": {
+  "name": "sbom-sha256:6561f63496a571e53298f4f1d744d670a37b9634dadf9b8d299be0fc341b68db",
+  "packages": [],
+  "relationships": [],
+  "spdxVersion": "SPDX-2.3"
+ }
+}
