@@ -1,0 +1,339 @@
+# Hosted read-only proof of the single pipeline role against DEV (Prova A of #228; reads of #207 and #242).
+#
+# One job assumes the single pipeline role of DEV through GitHub OIDC, with the identity mechanism of
+# the KI-08 workflow (the role ARN from a repository variable, a fresh OIDC token in a private file of
+# the job, a web identity profile), and runs pipeline/scripts/aws_readonly_proof.py. The script reads
+# and records, one probe each, as ALLOWED or DENIED (with the effective AWS error):
+#   the identity (sts GetCallerIdentity), the records bucket (HeadBucket, GetBucketVersioning,
+#   GetBucketLifecycleConfiguration, GetBucketPolicy), ListObjectVersions under v2/DEV/ only, the
+#   CloudTrail LookupEvents of CreateBucket, PutBucketVersioning, PutBucketPolicy and
+#   DeleteBucketPolicy, the AWS Config recorder (and the bucket history if one records), and the ECR
+#   repositories and their stable tags.
+#
+# Read only because of its code and its tests, not because of IAM (owner decision D-KI33-5 (a): the
+# single role can write). A botocore before-call guard, installed before any client exists, refuses
+# every operation outside the list of reads before it is signed. No write is attempted to learn that
+# it is denied. No step builds, signs, registers, approves, promotes or changes anything. No schedule.
+#
+# Nothing is written to AWS or to the repository. The only evidence is the sanitized report, uploaded
+# as an artifact of this run; the script refuses to write it if an account, role, bucket or ARN remains.
+# No identifier of an account, role or bucket is written here: they come from the repository variables
+# of promote-dev.yml, are masked, and are read by later steps from files of the job.
+#
+# Known exposure (KI-11 F3): GitHub shows the env of the step "Check the configuration" in the header
+# of that step, before the masks registered in it exist, and repository variables are not masked.
+name: Factory - Prova AWS somente leitura (manual)
+
+run-name: AWS read-only proof ${{ inputs.window_start }} to ${{ inputs.window_end }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA to run; must be the head of develop
+        required: true
+        type: string
+      proof_start:
+        description: UTC instant YYYY-MM-DDTHH:MM:SSZ where the CloudTrail and Config history reads begin
+        required: true
+        type: string
+      window_start:
+        description: UTC instant YYYY-MM-DDTHH:MM:SSZ where the window of the object versions begins
+        required: true
+        type: string
+      window_end:
+        description: UTC instant YYYY-MM-DDTHH:MM:SSZ where the window of the object versions ends
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  readonly-proof:
+    name: AWS read-only proof
+    runs-on: ubuntu-24.04
+    # Not less than the sum of the step limits below.
+    timeout-minutes: 100
+    # No environment: an environment changes the subject of the OIDC token, and the trust of the role
+    # admits only the branch subject.
+    permissions:
+      contents: read
+      id-token: write
+    # A reader outside the group of the DEV destination (CL-09 §10.6, as consumer-smoke-dev.yml): it
+    # writes nothing, so it does not serialize with the writers. Its own group, never cancelled.
+    concurrency:
+      group: factory-v2-aws-readonly-proof
+      cancel-in-progress: false
+    env:
+      DISPATCH_SHA: ${{ inputs.sha }}
+      DISPATCH_PROOF_START: ${{ inputs.proof_start }}
+      DISPATCH_WINDOW_START: ${{ inputs.window_start }}
+      DISPATCH_WINDOW_END: ${{ inputs.window_end }}
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - name: Record the start of the run
+        timeout-minutes: 2
+        run: |
+          {
+            echo "run ${GITHUB_RUN_ID} attempt ${GITHUB_RUN_ATTEMPT}, event ${GITHUB_EVENT_NAME}"
+            echo "ref ${GITHUB_REF} at ${GITHUB_SHA}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the dispatch inputs
+        timeout-minutes: 2
+        env:
+          # From the GitHub runner context, never from the dispatch inputs.
+          GITHUB_WORKFLOW_REF: ${{ github.workflow_ref }}
+          AUTHORIZED_REPOSITORY: alric-corp/alric-containers-image-base-v2
+          AUTHORIZED_REF: refs/heads/develop
+          AUTHORIZED_WORKFLOW: .github/workflows/aws-readonly-proof.yml
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "only a manual dispatch runs this job"
+          [ "$GITHUB_REPOSITORY" = "$AUTHORIZED_REPOSITORY" ] || fail "repository is not the authorized emitter"
+          [ "$GITHUB_REF" = "$AUTHORIZED_REF" ] || fail "this job runs only from ${AUTHORIZED_REF}"
+          workflow_path="${GITHUB_WORKFLOW_REF#"${GITHUB_REPOSITORY}"/}"; workflow_path="${workflow_path%@*}"
+          [ "$workflow_path" = "$AUTHORIZED_WORKFLOW" ] || fail "the emitting workflow is not ${AUTHORIZED_WORKFLOW}"
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "sha must be 40 lowercase hexadecimal digits"
+          [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "sha is not the head of the dispatched branch"
+          instant='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          for value in "$DISPATCH_PROOF_START" "$DISPATCH_WINDOW_START" "$DISPATCH_WINDOW_END"; do
+            [[ "$value" =~ $instant ]] || fail "an instant is not UTC YYYY-MM-DDTHH:MM:SSZ"
+          done
+          # The same shape compares as text: proof_start <= window_start <= window_end.
+          [[ ! "$DISPATCH_PROOF_START" > "$DISPATCH_WINDOW_START" && ! "$DISPATCH_WINDOW_START" > "$DISPATCH_WINDOW_END" ]] \
+            || fail "the instants must satisfy proof_start <= window_start <= window_end"
+          echo "inputs accepted"
+
+      - name: Check the configuration
+        timeout-minutes: 2
+        # The only step that sees the repository variables. Every later step reads the values from files
+        # of the job, after the masks.
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          account="$FACTORY_V2_DEV_ACCOUNT"
+          role_arn="$FACTORY_V2_DEV_OPERATOR_ROLE_ARN"
+          bucket="$FACTORY_V2_DEV_RECORDS_BUCKET"
+          [ -n "$account" ] && [ -n "$role_arn" ] && [ -n "$bucket" ] \
+            || fail "the repository variables FACTORY_V2_DEV_ACCOUNT, FACTORY_V2_DEV_OPERATOR_ROLE_ARN and FACTORY_V2_DEV_RECORDS_BUCKET must be set"
+          # The formats, checked before any value reaches the log or a file. The messages never repeat a value.
+          [[ "$account" =~ ^[0-9]{12}$ ]] || fail "FACTORY_V2_DEV_ACCOUNT is not 12 digits"
+          [[ "$role_arn" =~ ^arn:aws:iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_-]{1,64})$ ]] \
+            || fail "FACTORY_V2_DEV_OPERATOR_ROLE_ARN is not an IAM role ARN without a path"
+          [ "${BASH_REMATCH[1]}" = "$account" ] || fail "the role ARN is not in FACTORY_V2_DEV_ACCOUNT"
+          role_name="${BASH_REMATCH[2]}"
+          [[ "$bucket" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ && "$bucket" != *--* ]] \
+            || fail "FACTORY_V2_DEV_RECORDS_BUCKET is not a bucket name of CL-09 §3.2"
+          for value in "$account" "$role_arn" "$role_name" "$bucket"; do echo "::add-mask::${value}"; done
+          umask 077
+          base="$RUNNER_TEMP/aws-readonly-proof"
+          mkdir -p "$base/config" "$base/identity" "$base/run" "$base/report"
+          printf '%s' "$account" > "$base/config/account"
+          printf '%s' "$role_arn" > "$base/config/role_arn"
+          printf '%s' "$bucket" > "$base/config/bucket"
+          echo "configuration accepted"
+
+      - name: Check out the requested commit
+        timeout-minutes: 10
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Confirm the checked-out commit
+        timeout-minutes: 2
+        run: |
+          [ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$DISPATCH_SHA" ] || { echo "::error::HEAD is not the requested commit"; exit 1; }
+          if git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null; then echo "::error::the checkout is not detached"; exit 1; fi
+          [ -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain)" ] || { echo "::error::the checkout is not clean"; exit 1; }
+          echo "checkout at ${DISPATCH_SHA}, detached and clean"
+
+      - name: Set up Python
+        timeout-minutes: 10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Install the pinned AWS SDK
+        timeout-minutes: 10
+        run: |
+          # Only the hash-locked closure of the SDK (every distribution, exact version and sha256, wheels
+          # only, no resolution), as ki08-s3-conformance.yml; this job installs no package of the repository.
+          # Not covered: the install still needs PyPI reachable; pip comes from setup-python.
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          python -m pip install --disable-pip-version-check --no-input \
+            --require-hashes --only-binary :all: --no-deps -r pipeline/requirements/aws-sdk.txt
+          python -m pip check
+
+      - name: Prepare the web identity profile
+        timeout-minutes: 2
+        run: |
+          base="$RUNNER_TEMP/aws-readonly-proof"
+          session="kiro-proof-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          echo "::add-mask::${session}"
+          umask 077
+          # The only identity of the run: the role ARN, the token file and the session name; no
+          # source_profile, no static key, no other principal. The credentials file does not exist.
+          printf '%s\n' \
+            "[profile aws-readonly-proof]" \
+            "role_arn = $(cat "$base/config/role_arn")" \
+            "web_identity_token_file = $base/identity/oidc-token" \
+            "role_session_name = ${session}" \
+            "region = us-east-1" > "$base/identity/aws-config"
+          # BEGIN oidc_token.py
+          cat > "$base/identity/oidc_token.py" <<'PY'
+          """Write a fresh GitHub OIDC token for one CLI invocation (KI-21; CL-09 §3.4).
+
+          Usage: oidc_token.py <token file>
+
+          The token is requested with the audience sts.amazonaws.com, registered as a log mask and
+          written, without a trailing newline (botocore sends the whole file), to a new file of mode
+          0600. A transient failure of the request (HTTP 408, 425, 429, 500, 502, 503 or 504, a
+          network error or a timeout) is retried with a new request, up to 3 requests in all, with
+          a pause of 2 s and then 6 s (a Retry-After of whole seconds is honoured up to 10 s). Any
+          other failure, and the last transient one, is returned at once: the step fails closed.
+          stdout carries only the mask. stderr carries one line per retried attempt, and an error
+          names only the exception type and the HTTP status, never a token, a URL or a header.
+          """
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          AUDIENCE = 'sts.amazonaws.com'
+          ATTEMPTS = 3
+          PAUSES = (2, 6)
+          MAX_RETRY_AFTER = 10
+          RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+          _JWT = re.compile(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+')
+          _SECONDS = re.compile(r'[0-9]{1,6}')
+
+
+          def _name(error):
+              if isinstance(error, urllib.error.HTTPError):
+                  return f'HTTPError {error.code}'
+              return type(error).__name__
+
+
+          def _transient(error):
+              if isinstance(error, urllib.error.HTTPError):
+                  return error.code in RETRYABLE_STATUS
+              return isinstance(error, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+
+          def _pause(error, attempt):
+              headers = getattr(error, 'headers', None)
+              value = headers.get('Retry-After') if headers is not None else None
+              if isinstance(value, str) and _SECONDS.fullmatch(value.strip()):
+                  return min(int(value.strip()), MAX_RETRY_AFTER)
+              return PAUSES[attempt - 1]
+
+
+          def main(argv, environ, urlopen, stdout, stderr=None, sleep=time.sleep):
+              if len(argv) != 1:
+                  return 'usage: oidc_token.py <token file>'
+              stderr = sys.stderr if stderr is None else stderr
+              for attempt in range(1, ATTEMPTS + 1):
+                  try:
+                      url = environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(AUDIENCE, safe='')
+                      request = urllib.request.Request(
+                          url, headers={'Authorization': 'bearer ' + environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+                      with urlopen(request, timeout=30) as response:
+                          value = json.load(response).get('value')
+                      break
+                  except Exception as error:  # the message could carry the URL or a header
+                      if not _transient(error) or attempt == ATTEMPTS:
+                          after = f' after {attempt} attempts' if attempt > 1 else ''
+                          return f'the OIDC token request failed: {_name(error)}{after}'
+                      stderr.write(f'OIDC token request attempt {attempt} of {ATTEMPTS} failed: {_name(error)}; retrying\n')
+                      stderr.flush()
+                      sleep(_pause(error, attempt))
+              if not isinstance(value, str) or _JWT.fullmatch(value) is None:
+                  return 'the OIDC token response has no usable token'
+              stdout.write(f'::add-mask::{value}\n')
+              stdout.flush()
+              try:
+                  descriptor = os.open(argv[0], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+              except OSError as error:  # an existing file is refused, never overwritten
+                  return f'cannot create the token file: {type(error).__name__}'
+              with os.fdopen(descriptor, 'w', encoding='ascii') as handle:
+                  handle.write(value)
+              return None
+
+
+          if __name__ == '__main__':
+              sys.exit(main(sys.argv[1:], os.environ, urllib.request.urlopen, sys.stdout, sys.stderr, time.sleep))
+          PY
+          # END oidc_token.py
+          echo "profile ready"
+
+      - name: Run the read-only proof
+        # 45 minutes: the session of the role (3600 s) never reaches the refresh window of botocore
+        # 1.43.114, so no second AssumeRoleWithWebIdentity is sent.
+        timeout-minutes: 45
+        run: |
+          base="$RUNNER_TEMP/aws-readonly-proof"
+          python_bin="$(command -v python)"
+          umask 077
+          # The token leaves the disk on any exit of this shell (a SIGKILL cannot run a trap).
+          trap 'rm -f -- "$base/identity/oidc-token"' EXIT
+          python3 -I "$base/identity/oidc_token.py" "$base/identity/oidc-token"
+          cd "$base/run" || exit 1
+          rc=0
+          env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 AWS_EC2_METADATA_DISABLED=true \
+            AWS_CONFIG_FILE="$base/identity/aws-config" AWS_SHARED_CREDENTIALS_FILE="$base/identity/no-credentials" \
+            FACTORY_V2_DEV_ACCOUNT="$(cat "$base/config/account")" \
+            FACTORY_V2_DEV_OPERATOR_ROLE_ARN="$(cat "$base/config/role_arn")" \
+            FACTORY_V2_DEV_RECORDS_BUCKET="$(cat "$base/config/bucket")" \
+            "$python_bin" -P -s "$GITHUB_WORKSPACE/pipeline/scripts/aws_readonly_proof.py" \
+            --out "$base/report" --profile aws-readonly-proof \
+            --proof-start "$DISPATCH_PROOF_START" --window-start "$DISPATCH_WINDOW_START" \
+            --window-end "$DISPATCH_WINDOW_END" > "$base/run/stdout.txt" || rc=$?
+          rm -f -- "$base/identity/oidc-token"
+          echo "$rc" > "$base/run/exit"
+          [ ! -f "$base/report/summary.md" ] || cat "$base/report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "proof exit status ${rc}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the sanitized report (retention RD-09)
+        # The only evidence of the run. always(): it goes to the artifact store of GitHub, never to AWS.
+        # Only report/ goes, which the script fills with the sanitized files and nothing else: never
+        # identity/, config/ or run/.
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-aws-readonly-proof-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/aws-readonly-proof/report/
+          if-no-files-found: warn
+          include-hidden-files: false
+          # RD-09: 90 days, declared in .github/artifact-retention.json.
+          retention-days: 90
+
+      - name: Verdict
+        timeout-minutes: 2
+        run: |
+          # The exit status of the script, never hidden: 0 when every probe has an outcome (ALLOWED,
+          # DENIED or NOT_RUN) and the identity matched; 1 for an ERROR, a refusal or an identity that
+          # does not match; 2 for a usage error. A DENIED read is a result, not a failure.
+          rc="$(cat "$RUNNER_TEMP/aws-readonly-proof/run/exit")"
+          case "$rc" in
+            0) echo "proof: every read has an outcome; the identity matched" ;;
+            1) echo "::error::proof: an ERROR, a refusal of the guard, or an identity that does not match" ;;
+            2) echo "::error::proof: the script refused its arguments or the configuration" ;;
+            *) echo "::error::proof: unexpected exit status" ;;
+          esac
+          exit "$rc"
