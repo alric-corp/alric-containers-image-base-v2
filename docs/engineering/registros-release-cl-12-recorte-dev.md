@@ -155,6 +155,98 @@ A escolha entre A, B e C muda a fronteira de confiança da conferência, não o 
 os membros e os digests. O Owner escolheu A em 2026-11-07; B e C ficam registradas como as
 alternativas e o que exigiriam.
 
+### 3.1 Aprovação por política no DEV (emenda D20 e D51, #219, 2026-11-20)
+
+**Decisões do Owner.** D20 (#214, 7010667840): no DEV, quando todos os gates da cadeia passam, a
+própria cadeia grava a aprovação, por política. D51 (#36, 7035187448), respostas à #219: P1 (a) o
+verificador de TRUST e SCAN roda antes da aprovação; P2 (a) um workflow próprio, chamado pela
+cadeia; P3 (a) a cobertura é a das evidências vigentes; P4 (b) no DEV só existe a via por política.
+
+**O que esta emenda entrega e o que fica para a próxima.** Ela acrescenta a via por política. O
+mecanismo A do §3 continua no repositório até a primeira aprovação por política provada em run
+real; a retirada dele (P4 b) é outra entrega da #219, e até lá as duas vias gravam o mesmo registro
+create-once e vale a primeira. Nada desta emenda vale para o HOM (ver "Ambiente", abaixo).
+
+**A política.** É dado versionado dentro do pacote, em
+`src/distroless_factory/lifecycle/approval_policy.py`: o identificador `approval-DEV-1`, o ambiente
+DEV e as plataformas do consumer smoke (`linux/amd64` e `linux/arm64`). Mudar a política é mudar
+esse arquivo, com revisão. Ela não fica em `policies/` porque esse diretório é um instantâneo
+fechado (CL-08, `POLICY_FILES`), e o `promote-dev.yml` confere que as políticas do relatório são
+exatamente os arquivos do diretório: um arquivo a mais reprovaria toda promoção.
+
+**O comando.** `distroless-factory approve-by-policy --config <arquivo> --env DEV --op-id
+op-promote-r<run>-a<tentativa> --release <ref> --approved-at <instante> --evidence <arquivo>
+[--before-verifier]`. Não recebe aprovador. Em ordem, e nada é escrito antes do último passo:
+
+1. lê o documento de evidências; outro formato é recusado antes de qualquer composição;
+2. exige um build pinado do pacote: a revisão nomeia a política aplicada;
+3. compõe as portas como o `plan` e exige o preflight de identidade `MATCH`;
+4. relê o Release pelo identificador exato; sem registro, recusa;
+5. se a aprovação já existe, termina com `ALREADY_APPROVED`, sem julgar e sem escrever;
+6. lê o `plan` dessa release e os gates do destino;
+7. julga tudo o que não precisa do verificador; se algo já recusa, o verificador não roda. Com
+   `--before-verifier`, termina aqui com `READY_FOR_VERIFIER` e informa os digests do registro;
+8. roda o verificador da CL-14 em cada membro, pela mesma barreira de evidência do `promote`;
+9. julga de novo, com os resultados; só uma decisão aprovada grava a aprovação, create-once, e a relê.
+
+**Matriz de gates.** A regra é `approval_policy.decide`, pura, e lista toda recusa, sem parar na primeira.
+
+| Gate | De onde vem o fato | Recusa quando |
+| --- | --- | --- |
+| `POLICY` | a tabela de políticas do pacote | o ambiente não tem política |
+| `PLAN` | `plan_promotion` para a release exata | o motivo de bloqueio não é só `APPROVAL_MISSING`: hold, quarentena, unidade fora da política de promoção, produtor não aceito, watermark à frente, stable divergente, política de promoção desligada |
+| `IDENTITY` | o documento de evidências contra o registro | a release, o commit de origem, o run ou a tentativa do build diferem do registro |
+| `TRUST`, `SCAN` | `ArtifactVerifier.verify`, por membro | falta resultado, há mais de um, o digest é outro, o status não é `PASSED`, ou há resultado de artefato fora da release |
+| `COVERAGE` | a decisão do gate de rota no artifact `scan-evidence-<tentativa>` do run de build | falta a declaração de uma unidade, há mais de uma, a unidade tem gate de rota e a decisão não passou ou não é dos membros exatos da unidade |
+| `CONSUMER_SMOKE` | o resumo e os relatórios por plataforma do run do `consumer-smoke-dev` de cada unidade | falta o resumo de uma unidade, é de outra release, não é `PASSED`, as plataformas não são exatamente as da política, alguma não passou, ou os digests consumidos não são os do registro |
+
+Uma unidade que nenhum gate de rota reclama não tem declaração de cobertura própria (P3 a). SCAN
+nunca vale no lugar de uma cobertura exigida. Um verificador que não conclui (`Indeterminate`)
+termina o comando com saída 3, sem aprovação.
+
+**O registro.** O mesmo esquema 1 do §1, sem campo novo. `approver` é
+`policy:approval-DEV-1@<revisão de 40 hex do pacote>`, no lugar de `login:actor_id`. `approved_at` é
+o `run_started_at` do run que aprova, como no §3. O vínculo com os digests continua sendo o do
+§4.4: a aprovação nomeia a release, e a release, imutável, nomeia os digests.
+
+**Saídas.** 0: `APPROVED`, `ALREADY_APPROVED` ou, com `--before-verifier`, `READY_FOR_VERIFIER`.
+1: recusado por um gate. 2: invocação, configuração, preflight ou documento de evidências.
+3: uma leitura ou o verificador não concluiu, ou o read-back não confere. 70: defeito. O relatório
+é o registro `approval-policy-report`, esquema 1, com a decisão, toda recusa, os resultados do
+verificador, o plano, as evidências com o SHA-256 do documento, e a proveniência.
+
+**O documento de evidências.** Registro `approval-evidence`, esquema 1, escrito por
+`pipeline/scripts/approval_evidence_dev.py` a partir de arquivos: `release`, `source_sha`,
+`source_run`, `source_attempt`, `coverage` (por unidade: `required`, `gate`, `result`, `members`),
+`smoke` (por unidade: `release`, `result`, `platforms`, `digests`, `run`, `attempt`) e `sources`
+(o SHA-256 de cada arquivo lido). O script recusa, sem escrever documento, um run que não seja o
+do workflow, do repositório, da branch `develop`, do id, da tentativa e da conclusão esperados. O
+leitor da CLI é total: chave a mais, chave repetida ou tipo errado recusam o documento inteiro.
+
+**O invólucro.** `.github/workflows/approve-policy-dev.yml`, por `workflow_call` e
+`workflow_dispatch`, no grupo `factory-v2-destination-DEV`, sem cancelar run em andamento. Não
+confere ator. Faz duas invocações: a primeira com `--before-verifier`, a pré-busca dos layouts
+(opção B), e a segunda, que é a única escrita. O veredito só fica verde para uma aprovação gravada
+e relida por este run, ou para uma que já existia.
+
+**Ambiente (lição 8).** O comando só aceita `--env DEV`, a tabela de políticas só tem DEV, e o
+adapter de registros é o do ambiente da invocação. O HOM não ganha escritor de aprovação por esta
+emenda: a aprovação por política do HOM (D51) é a fatia 2 da #219 e a #233.
+
+**Tempo e concorrência (lição 6).** O grupo do destino dá um escritor gerenciado por vez. Entre a
+leitura da aprovação (passo 5) e a escrita (passo 9), outro escritor pode gravar: o create-once do
+S3 recusa a segunda gravação de conteúdo diferente, o comando termina com saída 3 e não há
+aprovação parcial. Uma repetição encontra a aprovação e não escreve.
+
+**O que esta camada não cobre (lição 4).**
+
+- Os arquivos de evidência são o que o GitHub serviu para aqueles runs, lidos com o token do
+  próprio run; o script confere a identidade dos runs, não o download.
+- Quem diz que uma unidade tem gate de rota é a tabela do script de evidências, amarrada por teste
+  de contrato aos gates que o workflow de build roda. Ela será trocada pelo gate único da D41.
+- A promoção não muda: o `promote` confere TRUST e SCAN de novo, e é ele que decide a escrita do `stable`.
+- Sem a opção B, o verificador não conclui e nenhuma aprovação é gravada.
+
 ## 4. Releases com várias unidades (emenda F-0, #116, 2026-11-13)
 
 Contrato para a F-1 (#117: registro e aprovação) e para a F-2 (lote de build e assinatura). Nada deste
