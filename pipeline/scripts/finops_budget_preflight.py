@@ -14,7 +14,8 @@ gate fails closed instead of raising and being skipped.
   trusted as complete; that is UNKNOWN, not a measured value.
 
 Retry, duration and concurrency limits belong to the contract of #235 and arrive by
-parameter (``limits``), with no default here. Rates, the hold percent and the maximum age of
+parameter (``limits``), with no default here, under the canonical names of ``cycle_limits_contract``
+(``max_duration_seconds`` in seconds, ``max_concurrent_jobs``). Rates, the hold percent and the maximum age of
 the reading also have no default. Each number returned keeps its origin label, as in
 ``finops_usage_report``.
 """
@@ -24,6 +25,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cycle_limits_contract as contract  # noqa: E402
 import finops_usage_report as usage  # noqa: E402
 
 PASS = 'PASS'
@@ -85,9 +87,9 @@ def evaluate(*, budget_usd, consumed, planned, rates, limits, hold_percent,
         hold('ARQUITETURA_SEM_TARIFA', unknown=True)
     if attempts > limits['max_attempts']:
         hold('TENTATIVAS_ACIMA_DO_LIMITE')
-    if longest > limits['max_job_duration_minutes']:
+    if contract.minutes_to_seconds(longest) > limits['max_duration_seconds']:
         hold('DURACAO_ACIMA_DO_LIMITE')
-    if concurrency > limits['max_concurrency']:
+    if concurrency > limits['max_concurrent_jobs']:
         hold('CONCORRENCIA_ACIMA_DO_LIMITE')
     used = None
     try:

@@ -22,7 +22,12 @@ token (see cycle_destination_lease.py), and the choice of the shared limits' fin
 defaults below are a proposal; the Owner fixes them).
 """
 from dataclasses import dataclass
+from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cycle_limits_contract as contract  # noqa: E402
 
 PASS, RETRY, REMEDIATE, HOLD = 'PASS', 'RETRY', 'REMEDIATE', 'HOLD'
 OUTCOMES = (PASS, RETRY, REMEDIATE, HOLD)
@@ -48,11 +53,10 @@ PERMANENT_CODES = frozenset({'ACCESS_DENIED', 'INTEGRITY_VIOLATION', 'POLICY_REF
                              'TRUST_FAILED', 'SIGNATURE_INVALID', 'CONTRACT_VIOLATION', 'LEASE_FENCED',
                              'OPERATION_REUSED', 'HOLD_PRESENT'})
 
-# Ceiling of one operation: the role session lasts 3600 s and a run must end before its last 10
-# minutes (CL-09 section 10.4).
-MAX_DURATION_CEILING = 3000
+# Ceiling of one operation (CL-09 section 10.4); the single definition lives in the shared contract.
+MAX_DURATION_CEILING = contract.MAX_DURATION_CEILING
 MAX_ATTEMPTS_CEILING = 10
-MAX_CONCURRENCY_CEILING = 8
+MAX_ACTIVE_UNITS_CEILING = 8
 
 
 def _int(value):
@@ -61,24 +65,24 @@ def _int(value):
 
 @dataclass(frozen=True)
 class RetryLimits:
-    """The limits shared with #238 (names and types fixed by the contract document)."""
+    """The limits of #235 (names fixed by the contract document and by cycle_limits_contract)."""
     max_attempts: int = 3
     max_duration_seconds: int = 1800
     backoff_base_seconds: int = 30
     backoff_max_seconds: int = 300
-    max_concurrency: int = 1
+    max_active_units: int = 1
 
     def __post_init__(self):
         for name in ('max_attempts', 'max_duration_seconds', 'backoff_base_seconds',
-                     'backoff_max_seconds', 'max_concurrency'):
+                     'backoff_max_seconds', 'max_active_units'):
             if not _int(getattr(self, name)) or getattr(self, name) < 1:
                 raise ValueError(f'{name} must be an integer >= 1')
         if self.max_attempts > MAX_ATTEMPTS_CEILING:
             raise ValueError(f'max_attempts above {MAX_ATTEMPTS_CEILING}')
         if self.max_duration_seconds > MAX_DURATION_CEILING:
             raise ValueError(f'max_duration_seconds above {MAX_DURATION_CEILING}')
-        if self.max_concurrency > MAX_CONCURRENCY_CEILING:
-            raise ValueError(f'max_concurrency above {MAX_CONCURRENCY_CEILING}')
+        if self.max_active_units > MAX_ACTIVE_UNITS_CEILING:
+            raise ValueError(f'max_active_units above {MAX_ACTIVE_UNITS_CEILING}')
         if self.backoff_max_seconds < self.backoff_base_seconds:
             raise ValueError('backoff_max_seconds below backoff_base_seconds')
 
@@ -269,7 +273,7 @@ class UnitPlan:
 
 
 def plan_units(decisions, limits, now):
-    """Split units by decision. A unit in HOLD never blocks another. At most ``max_concurrency``
+    """Split units by decision. A unit in HOLD never blocks another. At most ``max_active_units``
     units run at once; the rest are deferred (sorted by unit id, so the choice is deterministic).
     ``waiting`` holds RETRY units whose ``not_before`` has not come."""
     done, held, ready, waiting = [], [], [], []
@@ -286,5 +290,5 @@ def plan_units(decisions, limits, now):
                 ready.append(unit)
         else:
             held.append(unit)
-    return UnitPlan(tuple(done), tuple(held), tuple(ready[:limits.max_concurrency]), tuple(waiting),
-                    tuple(ready[limits.max_concurrency:]))
+    return UnitPlan(tuple(done), tuple(held), tuple(ready[:limits.max_active_units]), tuple(waiting),
+                    tuple(ready[limits.max_active_units:]))

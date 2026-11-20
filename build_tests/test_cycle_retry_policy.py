@@ -14,7 +14,7 @@ rp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rp)
 
 LIMITS = rp.RetryLimits(max_attempts=3, max_duration_seconds=600, backoff_base_seconds=10,
-                        backoff_max_seconds=60, max_concurrency=2)
+                        backoff_max_seconds=60, max_active_units=2)
 T0 = 1000.0
 
 
@@ -28,22 +28,22 @@ def state(attempts=1, held=False):
 
 class LimitsTest(unittest.TestCase):
     def test_defaults_are_valid(self):
-        self.assertEqual(rp.DEFAULT_LIMITS.max_concurrency, 1)
+        self.assertEqual(rp.DEFAULT_LIMITS.max_active_units, 1)
 
     def test_each_bad_value_is_refused(self):
         bad = [dict(max_attempts=0), dict(max_attempts=True), dict(max_attempts=1.5),
                dict(max_attempts=rp.MAX_ATTEMPTS_CEILING + 1),
                dict(max_duration_seconds=rp.MAX_DURATION_CEILING + 1), dict(max_duration_seconds=0),
                dict(backoff_base_seconds=0), dict(backoff_base_seconds=100, backoff_max_seconds=99),
-               dict(max_concurrency=0), dict(max_concurrency=rp.MAX_CONCURRENCY_CEILING + 1),
-               dict(max_concurrency='2')]
+               dict(max_active_units=0), dict(max_active_units=rp.MAX_ACTIVE_UNITS_CEILING + 1),
+               dict(max_active_units='2')]
         for kwargs in bad:
             with self.subTest(kwargs), self.assertRaises(ValueError):
                 rp.RetryLimits(**kwargs)
 
     def test_ceilings_themselves_are_accepted(self):
         rp.RetryLimits(max_attempts=rp.MAX_ATTEMPTS_CEILING, max_duration_seconds=rp.MAX_DURATION_CEILING,
-                       max_concurrency=rp.MAX_CONCURRENCY_CEILING)
+                       max_active_units=rp.MAX_ACTIVE_UNITS_CEILING)
 
     def test_backoff_doubles_and_caps(self):
         self.assertEqual([rp.backoff_seconds(LIMITS, n) for n in (1, 2, 3, 4, 5, 1000)],
@@ -259,7 +259,7 @@ class IsolationTest(unittest.TestCase):
         self.assertEqual(rp.plan_units(self.decisions(), LIMITS, T0 + 9).waiting, ('c',))
 
     def test_concurrency_limit_is_respected(self):
-        one = rp.RetryLimits(max_concurrency=1)
+        one = rp.RetryLimits(max_active_units=1)
         plan = rp.plan_units(self.decisions(), one, T0)
         self.assertEqual(len(plan.runnable), 1)
         self.assertEqual(set(plan.runnable) | set(plan.deferred), {'d', 'e', 'f'})

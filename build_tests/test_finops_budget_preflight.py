@@ -25,7 +25,7 @@ def _load():
 
 P = _load()
 NOW = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
-LIMITS = {'max_attempts': 3, 'max_job_duration_minutes': 30, 'max_concurrency': 2}
+LIMITS = {'max_attempts': 3, 'max_duration_seconds': 1800, 'max_concurrent_jobs': 2}
 
 
 def call(**over):
@@ -106,7 +106,7 @@ class DecisionTests(unittest.TestCase):
         self.assertTrue(all(p.default is inspect.Parameter.empty
                             for p in inspect.signature(P.evaluate).parameters.values()))
         for bad in (None, {}, {'max_attempts': 3}, dict(LIMITS, max_attempts=0),
-                    dict(LIMITS, max_concurrency=True)):
+                    dict(LIMITS, max_concurrent_jobs=True)):
             out = call(limits=bad)
             self.assertEqual((out['decision'], out['reasons']), ('HOLD', ['ENTRADA_INVALIDA']))
         looser = call(limits=dict(LIMITS, max_attempts=1),
