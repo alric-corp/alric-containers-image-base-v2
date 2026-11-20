@@ -91,7 +91,7 @@ class CleanBase(unittest.TestCase):
     def test_scan_workflow_ignores_comments_and_inline_on(self):
         got = ipc.scan_workflow('on: [workflow_dispatch]\n  # id-token: write\n  # role-to-assume: x\n')
         self.assertEqual(got, {'triggers': ['workflow_dispatch'], 'id_token': False,
-                               'assumes_role': False, 'environment': False})
+                               'assumes_role': False, 'environment': False, 'reuses_workflow': False})
 
 
 class RoleMutants(unittest.TestCase):
@@ -256,6 +256,47 @@ class WorkflowMutants(unittest.TestCase):
         texts = dict(WORKFLOWS)
         texts['sign-dev.yml'] += '\n    environment: x\n'
         self.assertIn('V-5', ids(ipc.verify(MATRIX, MATRIX, texts)))
+
+    def test_write_all_permissions_with_role_variable_in_ci(self):
+        texts = dict(WORKFLOWS)
+        texts['ci.yml'] = ('on:\n  pull_request:\npermissions: write-all\njobs:\n  t:\n    env:\n'
+                           '      AWS_ROLE_ARN: x\n      AWS_WEB_IDENTITY_TOKEN_FILE: y\n')
+        found = ipc.verify(MATRIX, MATRIX, texts)
+        self.assertTrue(any(item.startswith('V-6') and 'ci.yml' in item and 'untrusted' in item for item in found))
+
+    def test_flow_map_permissions_with_role_variable_in_ci(self):
+        texts = dict(WORKFLOWS)
+        texts['ci.yml'] = ('on:\n  pull_request:\npermissions: { id-token: write }\njobs:\n  t:\n    env:\n'
+                           '      AWS_ROLE_ARN: x\n')
+        found = ipc.verify(MATRIX, MATRIX, texts)
+        self.assertTrue(any(item.startswith('V-6') and 'ci.yml' in item and 'untrusted' in item for item in found))
+
+    def test_write_all_alone_is_privileged(self):
+        texts = dict(WORKFLOWS, **{'cycle-facts.yml': DISPATCH.replace('permissions:\n  contents: read',
+                                                                       'permissions: write-all')})
+        self.assertIn('V-5', ids(ipc.verify(MATRIX, MATRIX, texts)))
+
+    def test_flow_map_permissions_alone_is_privileged(self):
+        self.assertTrue(ipc.scan_workflow('permissions: { id-token: write }\n')['id_token'])
+
+    def test_aws_role_arn_alone_marks_role_assumption(self):
+        self.assertTrue(ipc.scan_workflow('env:\n  AWS_ROLE_ARN: x\n')['assumes_role'])
+
+    def test_configure_aws_credentials_marks_role_assumption(self):
+        self.assertTrue(ipc.scan_workflow('jobs:\n  a:\n    steps:\n      - uses: aws-actions/configure-aws-credentials@v4\n')['assumes_role'])
+
+    def test_web_identity_token_file_marks_role_assumption(self):
+        self.assertTrue(ipc.scan_workflow('env:\n  AWS_WEB_IDENTITY_TOKEN_FILE: x\n')['assumes_role'])
+
+    def test_read_permissions_forms_are_not_privileged(self):
+        for form in ('read-all', '{}'):
+            self.assertFalse(ipc.scan_workflow(f'permissions: {form}\n')['id_token'])
+
+    def test_ci_reuses_the_promote_workflow(self):
+        texts = dict(WORKFLOWS)
+        texts['ci.yml'] += '  reuse:\n    uses: ./.github/workflows/promote-dev.yml\n'
+        found = ipc.verify(MATRIX, MATRIX, texts)
+        self.assertTrue(any(item.startswith('V-5') and 'ci.yml' in item and 'reuses' in item for item in found))
 
 
 class TrustAndRuleMutants(unittest.TestCase):

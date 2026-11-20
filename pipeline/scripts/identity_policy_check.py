@@ -30,7 +30,11 @@ candidate removes a forbidden item or widens an exclusive-write owner list.
 Guarantee limits: the check reads text. It does not read the live IAM inline policy, does not
 exercise an assumption and does not parse YAML (a line scan finds triggers, ``id-token`` and the
 role variable); a workflow that hides these in an anchor, an include or a reusable workflow is
-not seen. Run it from the BASE checkout against the candidate tree for the stronger reading.
+not seen. ``permissions`` outside the block form (``write-all``, a flow map) counts as privileged;
+``AWS_ROLE_ARN``, ``AWS_WEB_IDENTITY_TOKEN_FILE`` and ``configure-aws-credentials`` count as role
+assumption; ``uses: ./.github/workflows/...`` in a workflow declared without the role is a violation,
+but what a reused workflow does in a workflow declared WITH the role is not followed.
+Run it from the BASE checkout against the candidate tree for the stronger reading.
 
 Use:
     python identity_policy_check.py --repo-root . [--base-ref develop] [--workflows-dir DIR]
@@ -113,7 +117,7 @@ def scan_workflow(text):
     """Line scan of one workflow: triggers, id-token write, role assumption, environment."""
     triggers, in_on = [], False
     id_token = assumes = False
-    environment = False
+    environment = reuses = False
     for line in text.splitlines():
         if re.match(r'^on:\s*$', line):
             in_on = True
@@ -132,12 +136,21 @@ def scan_workflow(text):
                     triggers.append(key.group(1))
         if re.match(r'^\s+id-token:\s*write\b', line):
             id_token = True
-        if not line.lstrip().startswith('#') and re.search(r'role-to-assume|OPERATOR_ROLE_ARN', line):
+        if line.lstrip().startswith('#'):
+            continue
+        # permissions outside the block form understood (write-all, flow map) count as privileged
+        inline_permissions = re.match(r'^\s*permissions:\s*(\S.*?)\s*(#.*)?$', line)
+        if inline_permissions and inline_permissions.group(1) not in ('read-all', '{}'):
+            id_token = True
+        if re.search(r'role-to-assume|OPERATOR_ROLE_ARN|AWS_ROLE_ARN|AWS_WEB_IDENTITY_TOKEN_FILE'
+                     r'|configure-aws-credentials', line):
             assumes = True
+        if re.match(r'^\s*(-\s+)?uses:\s*\./\.github/workflows/', line):
+            reuses = True
         if re.match(r'^\s+environment:', line):
             environment = True
     return {'triggers': sorted(set(triggers)), 'id_token': id_token, 'assumes_role': assumes,
-            'environment': environment}
+            'environment': environment, 'reuses_workflow': reuses}
 
 
 def check_workflows(matrix, rules, workflow_texts):
@@ -186,6 +199,8 @@ def check_workflows(matrix, rules, workflow_texts):
             findings.append(f'V-5 {name}: id-token/role on disk differ from the matrix')
         if sorted(entry['triggers']) != scanned['triggers']:
             findings.append(f'V-5 {name}: triggers on disk {scanned["triggers"]} differ from the matrix')
+        if scanned['reuses_workflow'] and not entry['assumes_role']:
+            findings.append(f'V-5 {name}: reuses a local workflow, which may assume the role, and the matrix says it does not')
         if scanned['environment']:
             findings.append(f'V-5 {name}: declares an environment, which changes the OIDC subject (CL-10 4.6)')
     return findings

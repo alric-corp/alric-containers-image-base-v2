@@ -108,15 +108,15 @@
   ],
   "risks": [
     {"id": "R-ISOL", "title": "Isolamento so por verificacao de codigo nao vale quando a mesma role permite a operacao",
-     "mechanism": "A trust nao distingue workflow, environment nem ref alem do prefixo de branch; qualquer job do repositorio, em qualquer branch, com id-token: write assume a role com todas as classes.",
+     "mechanism": "A trust nao distingue workflow, environment nem ref alem do prefixo de branch; qualquer job do repositorio, em qualquer branch (refs/heads/*), com id-token: write assume a role com todas as classes. Vetores: workflow_dispatch de workflow existente a partir de uma branch e push em branch com workflow novo ou alterado.",
      "not_covered_by": "a matriz e o verificador provam o que cada funcao declara precisar, nao o que um job pode fazer com a role",
      "controls": ["C-1", "C-2", "C-3", "C-4", "C-5"]}
   ],
   "controls": [
-    {"id": "C-1", "title": "Condicao de trust por workflow (job_workflow_ref) ou por environment", "status": "proposto", "owner_action": "mudanca do template do subject nas Settings ou claim adicional; decisao do owner (P-14 da CL-10); nao aplicada aqui"},
+    {"id": "C-1", "title": "Condicao de trust que fixa job_workflow_ref com o ref da branch padrao (ou environment); com uma role so NAO separa funcoes entre workflows autorizados (R-ISOL permanece)", "status": "proposto", "owner_action": "mudanca do template do subject nas Settings ou claim adicional; decisao do owner (P-14 da CL-10); nao aplicada aqui"},
     {"id": "C-2", "title": "Protecao da branch padrao e das branches que podem assumir a role (sem push direto, CI obrigatoria)", "status": "proposto", "owner_action": "Settings do repositorio; fora da allowlist"},
     {"id": "C-3", "title": "CODEOWNERS para .github/workflows, pipeline/scripts e policies", "status": "ausente", "owner_action": "arquivo novo fora da allowlist desta reserva; pedir reserva propria"},
-    {"id": "C-4", "title": "Escopo por job: id-token: write so no job que assume a role; workflows privilegiados so por workflow_dispatch", "status": "presente (verificado por V-5 e V-6)", "owner_action": "manter"},
+    {"id": "C-4", "title": "Escopo por job: id-token: write so no job que assume a role; workflows privilegiados so por workflow_dispatch", "status": "parcial: consistencia da arvore examinada; nao e barreira; sem --base-ref na CI", "owner_action": "manter como deteccao; nao fecha o risco"},
     {"id": "C-5", "title": "Restricao de quem cria branch e de qual branch assume a role (ruleset de criacao de ref)", "status": "proposto", "owner_action": "Settings do repositorio; decisao do owner"}
   ],
   "gaps": [
@@ -124,6 +124,6 @@
     {"id": "G-2", "env": "DEV", "title": "Terraform plan e apply nao sao executaveis pela role (sem estado, sem IAM)", "adjustment": "nenhum; permanecem do owner (privilegio minimo)"},
     {"id": "G-3", "env": "DEV", "title": "A CL-10 4.7 atribui o X-1 so a assinatura, mas o consumer smoke tambem obtem o token", "adjustment": "nenhum na role; corrigir o texto da CL-10 por emenda (proposta no documento)"},
     {"id": "G-4", "env": "DEV", "title": "Escrita em P-3 e P-4 e acessivel a qualquer job que assuma a role, nao so as funcoes de escrita", "adjustment": "nenhum na role; controles C-1 a C-5"},
-    {"id": "G-5", "env": "DEV", "title": "A inline viva nao foi lida nesta tarefa (sem AWS)", "adjustment": "read-back do owner, conforme CL-10 4.10"}
+    {"id": "G-5", "env": "DEV", "title": "A inline viva nao foi lida nesta tarefa (sem AWS); a inline unica e requisito da CL-10 e exige leitura AWS", "adjustment": "read-back do owner, conforme CL-10 4.10"}
   ]
 }

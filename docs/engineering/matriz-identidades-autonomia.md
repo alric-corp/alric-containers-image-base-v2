@@ -17,7 +17,7 @@ A Factory tem **uma** role de IAM, assumida pelas pipelines por GitHub OIDC. D53
 
 ## 2. Inventário das permissões atuais (item 1)
 
-Fonte: a tabela de classes da CL-10 §4.7 e §4.8, reconciliada com o read-back do #20 de 2026-11-09. A role tem uma só inline, sem managed policy, sem `Condition`, sem curinga em `Action`.
+Fonte: a tabela de classes da CL-10 §4.7 e §4.8, reconciliada com o read-back do #20 de 2026-11-09. Segundo a CL-10, a role tem uma só inline, sem managed policy, sem `Condition`, sem curinga em `Action`. Isso é requisito da CL-10 e **exige leitura AWS (G-5)** para ser confirmado como fato do recurso vivo.
 
 | Classe | Recurso (genérico) | Ações | Escrita |
 | --- | --- | --- | --- |
@@ -91,23 +91,23 @@ Apenas proposta. Nada foi alterado.
 - O único workflow com gatilho de `pull_request` ou `push` é o `ci`, e ele não tem `id-token` nem assume a role. Nenhum usa `pull_request_target`.
 - Por isso, um PR comum não obtém credencial AWS: o código do merge automático (testes da CI) roda sem credencial privilegiada. O verificador reprova o contrário (V-6) e reprova a ampliação das regras pela própria mudança (V-10).
 
-**O que isso não prova (o limite que importa).** A trust aceita o subject de **qualquer branch** do repositório. Quem pode criar uma branch e disparar por `workflow_dispatch` um workflow existente a partir dela executa o código **dessa branch**, com a role e **todas** as classes. A verificação do verificador é sobre o texto dos workflows no tree examinado; ela não impede que uma branch altere um workflow e o dispare. A trust também não prova proteção de branch, revisão nem janela operacional (CL-10 §4.6, limite 3).
+**O que isso não prova (o limite que importa).** A trust aceita o subject de **qualquer branch** (`refs/heads/*`) do repositório. Dois vetores, ambos com a role e **todas** as classes: (a) quem pode criar uma branch e disparar por `workflow_dispatch` um workflow existente a partir dela executa o código **dessa branch**; (b) um `push` em uma branch que traga um workflow **novo ou alterado** (`on: push`, `id-token: write`) assume a role sem passar pela base nem pelo merge, porque a trust não distingue workflow nem gatilho. O verificador lê o texto dos workflows no tree examinado e só reprova o que a mudança declara; não impede que uma branch crie ou altere um workflow e o execute. A trust também não prova proteção de branch, revisão nem janela operacional (CL-10 §4.6, limite 3).
 
 ## 7. Risco explícito R-ISOL e controles compensatórios (item 6)
 
 **R-ISOL: isolamento só por verificação de código não vale quando a mesma role permite a operação.** Um verificador, uma revisão ou uma matriz provam o que cada função declara precisar. Não impedem que um job use as ações que a role concede além disso. O verificador mede esse tamanho: por função, quantas ações a role concede além das necessárias (linhas `INFO R-ISOL`). Exemplo da base: a função de detecção, que é só leitura, convive com uma role que concede `ecr:PutImage`, `s3:PutObject` e envio de camadas.
 
-Controles compensatórios propostos. Nenhum é aplicado aqui.
+Controles compensatórios. C-2, C-3 e C-5 e a condição de trust de C-1 são propostas e nenhuma é aplicada aqui; C-4 existe só como verificação parcial, descrita na tabela, e não é barreira.
 
 | ID | Controle | Estado na base | Quem decide ou aplica |
 | --- | --- | --- | --- |
-| C-1 | Condição de trust por workflow (`job_workflow_ref`) ou por environment. É o único que fecha o risco na IAM, em vez de só reduzi-lo | proposto | Owner: Settings (template do `sub`) ou claim adicional; é a P-14 da CL-10. Environment muda o subject e exige trust nova |
+| C-1 | Condição de trust que fixa `job_workflow_ref` com o ref da branch padrão (ou environment). Com isso um workflow de branch alterada deixa de assumir a role. Com **uma role só** a condição NÃO separa funções entre workflows autorizados: todos os workflows da base continuam com todas as classes (R-ISOL permanece entre eles) | proposto | Owner: Settings (template do `sub`) ou claim adicional; é a P-14 da CL-10. Environment muda o subject e exige trust nova |
 | C-2 | Proteção da branch padrão e das branches que assumem a role: sem push direto, CI obrigatória | proposto | Owner, nas Settings |
 | C-3 | CODEOWNERS sobre `.github/workflows/`, `pipeline/scripts/` e `policies/`. Não existe no repositório | ausente | arquivo novo, fora da allowlist desta reserva: precisa de reserva própria |
-| C-4 | Escopo por job: `id-token: write` só no job que assume a role; workflows privilegiados só por `workflow_dispatch`; nenhum workflow privilegiado em gatilho de PR | **presente**, verificado por V-5 e V-6 | manter; o verificador na CI mantém |
+| C-4 | Escopo por job: `id-token: write` só no job que assume a role; workflows privilegiados só por `workflow_dispatch`; nenhum workflow privilegiado em gatilho de PR | **parcial: consistência da árvore examinada; não é barreira; sem `--base-ref` na CI** (V-5 e V-6 valem para o texto do tree; a CI roda o verificador sem `--base-ref`, então um mesmo PR que altera matriz e workflow passa e V-10 não roda) | manter como detecção; não conta como fechamento do risco |
 | C-5 | Ruleset de criação de ref: quem pode criar branch com permissão de assumir a role | proposto | Owner, nas Settings |
 
-Ordem recomendada pelo custo e pelo ganho: C-2 e C-5 reduzem quem alcança a role; C-3 faz o workflow alterado passar por revisão obrigatória; C-1 muda a garantia de "por convenção" para "por IAM". C-1 e C-3 são os que atacam o mecanismo descrito em §6.
+Ordem recomendada pelo custo e pelo ganho: C-2 e C-5 reduzem quem alcança a role; C-3 faz o workflow alterado passar por revisão obrigatória; C-1 muda a garantia de "por convenção" para "por IAM" para workflows de branch não padrão, mas não isola funções entre workflows autorizados. C-1 e C-3 atacam os vetores descritos em §6; nenhum controle aqui elimina o R-ISOL com uma role só.
 
 ## 8. O que o verificador prova e o que não prova
 
@@ -117,8 +117,8 @@ Ordem recomendada pelo custo e pelo ganho: C-2 e C-5 reduzem quem alcança a rol
 | V-2 | função de leitura não exige ação de escrita | que o código da função só use o que declara |
 | V-3 | tudo que cada função exige está concedido por uma classe | uso real em execução |
 | V-4 | nenhuma função agrega a escrita de outra (lista de donos por ação) e toda escrita nova tem dono declarado | que a role não conceda a escrita a outros jobs (R-ISOL) |
-| V-5 | cada workflow mapeia para uma só função; os workflows em disco são os da matriz; `id-token`, assunção da role e gatilhos coincidem; nenhum declara environment | YAML com âncora, `include` ou workflow reutilizável (a leitura é por linha) |
-| V-6 | nenhum gatilho não confiável tem `id-token` ou assume a role; privilegiado só por `workflow_dispatch`; nenhum `pull_request_target` | código de uma branch disparado por `workflow_dispatch` (§6) |
+| V-5 | cada workflow mapeia para uma só função; os workflows em disco são os da matriz; `id-token`, assunção da role e gatilhos coincidem; nenhum declara environment | YAML com âncora ou `include`; o que um workflow reutilizável faz dentro de um workflow declarado com a role (`uses: ./.github/workflows/...` em workflow declarado sem a role é reprovado). `permissions` fora do bloco entendido (`write-all`, mapa em fluxo) conta como privilegiado; `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE` e `configure-aws-credentials` contam como assunção (a leitura é por linha) |
+| V-6 | nenhum gatilho não confiável tem `id-token` ou assume a role; privilegiado só por `workflow_dispatch`; nenhum `pull_request_target` | código de uma branch disparado por `workflow_dispatch` nem workflow novo em `push` de branch (§6) |
 | V-7 | a trust declarada atende T-R1 a T-R5 e o R-ISOL tem controles existentes | a trust real (G-5) |
 | V-8 | funções HOM sem classe e marcadas pendentes | desenho de HOM |
 | V-9 | a linha de leitura do S3 existe, é só leitura e é consumida pela #237 | — |
@@ -137,5 +137,5 @@ As regras vêm do **ref da base** (`--base-ref`), nunca da mudança que as alter
 
 - Sem AWS: nenhuma leitura da inline, da trust ou do provedor OIDC. A matriz é a documentação, não o recurso. O read-back do owner (CL-10 §4.10) fecha G-5.
 - A coluna de ações por função vem da CL-10 e do código da base; não foi observada em execução. Uma função que use uma ação não declarada é reprovada por V-3 só se a matriz for corrigida a partir do código.
-- O consumo da CL-10 sobre `promote-dev` e `PutImage` é inferido da família de adapters da CL-13; a leitura do `promote-dev` mostra a escrita no S3 como "a única escrita" do workflow. Os dois pontos precisam de confirmação dos revisores.
+- O consumo da CL-10 sobre `promote-dev` e `PutImage` é inferido da família de adapters da CL-13; o `promote-dev` grava no S3 e o adaptador também grava a tag `stable` com `PutImage` (a matriz registra as duas). Os dois pontos precisam de confirmação dos revisores.
 - C-3 (CODEOWNERS) e qualquer mudança em Settings, trust e workflows ficam fora da allowlist e da autorização desta tarefa.
