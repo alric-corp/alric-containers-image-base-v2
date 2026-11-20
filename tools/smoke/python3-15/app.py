@@ -1,14 +1,15 @@
-"""Minimal stdlib-only consumer of the Factory Python 3.15 runtime: the dev member compiles it, the runtime runs it."""
+"""Minimal stdlib-only consumer of the promoted Factory Python runtime."""
 import json
 import os
 import platform
 import sys
 
+assert sys.version_info[:2] == (3, 15), sys.version
+assert os.getuid() == 10000 and os.getgid() == 10000
+assert platform.system() == 'Linux' and platform.machine() in ('aarch64', 'x86_64'), platform.platform()
 numbers = [1, 2, 3, 4, 5]
 result = sum(number * number for number in numbers)
-if (sys.version_info[:2] != (3, 15) or os.getuid() != 10000 or os.getgid() != 10000 or result != 55
-        or platform.system() != 'Linux' or platform.machine() not in ('aarch64', 'x86_64')):
-    sys.exit('consumer result, identity, platform or Python minor differs')
+assert result == 55
 print(json.dumps({
     'status': 'ok',
     'python_version': platform.python_version(),
