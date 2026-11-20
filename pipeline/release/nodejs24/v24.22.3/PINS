@@ -1,0 +1,12 @@
+# Node.js v24.22.3 (2026-11-10 in https://nodejs.org/dist/index.json, security release): the official
+# Linux binaries of the alternative route of nodejs24. Source: https://nodejs.org/dist/v24.22.3/
+#
+# "signer" is the primary fingerprint that must have signed SHASUMS256.txt.
+# "tarball" lines must equal the signed manifest. "binary" lines are the SHA-256 of bin/node
+# inside each verified tarball; ../derive-binary-hash.sh recomputes them.
+version 24.22.3
+signer 5BE8A3F6C8A5C01D106C0AD820B1A390B168D356
+tarball node-v24.22.3-linux-x64.tar.xz 4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
+tarball node-v24.22.3-linux-arm64.tar.xz 6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c
+binary x86_64 a7ec1b37e6ff9d187e4198c5b6df9a4eb1c74dd31804fb3bac55cc4ceca1ac01
+binary aarch64 8f9c2a55879e9705cb285b6cdd649d95df642c6720f052cb30f300d2677da99f
