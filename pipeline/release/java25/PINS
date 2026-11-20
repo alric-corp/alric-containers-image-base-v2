@@ -1,0 +1,27 @@
+# Eclipse Temurin jdk-25.0.5+8 (GA, 2026-10-22T08:18:33Z), the official Linux HotSpot builds of the alternative route of java25.
+# The same OpenJDK update (25.0.5) as Wolfi's openjdk-25 and openjdk-25-jre 25.0.5.0.3-r0 in the stable java25 images.
+# Read on 2026-11-19 from https://api.adoptium.net/v3/assets/feature_releases/25/ga (binaries[].package.checksum);
+# each JDK value is also the content of <tarball>.sha256.txt. verify-release.sh checked each tarball against
+# sig/<tarball>.sig with the key of keys/PINNED. See README.md. The official jmods, which the Temurin 25 JDK publishes apart, only feed jlink (D38).
+#
+# "signer" is the primary fingerprint that signed each tarball. "tarball" lines must equal the official checksum of
+# the file. "signature" lines are the SHA-256 of sig/<tarball>.sig, the signature that verify-release.sh checked.
+# "file" lines are the SHA-256 of files inside each checked JDK tarball; the recipe checks them again when it builds.
+version 25.0.5+8
+signer 3B04D753C9050D9A5D343F39843C48A565F8F04B
+tarball OpenJDK25U-jdk_x64_linux_hotspot_25.0.5_8.tar.gz 68982529869257d0ee6b824ec5aa270ff8b118bb438670da0b97ebdab178d7fb
+tarball OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5_8.tar.gz bb5b2ded252f21c6090cf780b0a408ad0d83bbb557e702955643557f13231880
+tarball OpenJDK25U-jmods_x64_linux_hotspot_25.0.5_8.tar.gz 7f29246c5da4e4b0b0737f22001c6369dfb6913630bea2c3f49127ce53c98a0c
+tarball OpenJDK25U-jmods_aarch64_linux_hotspot_25.0.5_8.tar.gz 882c60e7a9d6c0a81a4deaef47280e7c455fafb6ab2c26734021967ced37d7ca
+signature OpenJDK25U-jdk_x64_linux_hotspot_25.0.5_8.tar.gz 858b1b75763bf99fa11011553482b6e46819dd9020d9aefd076c1079f2f1eb69
+signature OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5_8.tar.gz 80f10e068014b5bcf1012400a57fc975d504b2e9d8d847c242346b44d7ad0b4c
+signature OpenJDK25U-jmods_x64_linux_hotspot_25.0.5_8.tar.gz 7434cb0567e6bb3ca531f1de3b84769ffd76e7f016cb9b27c1c3f68ffded7dba
+signature OpenJDK25U-jmods_aarch64_linux_hotspot_25.0.5_8.tar.gz 037ded3ff87a65dc1c73a44e4d316a38a0550043ef8974032aef60974f19e294
+file x86_64 jdk bin/java 1bf1aaef01e4f8d7c85d913c60fb2ee4624cbe54d4053254c59657b7ea913b25
+file x86_64 jdk bin/javac 269e2dff1d0b1c34e2ea0a801b5456aaf19024ed3542f947b995fc3ec36a5ca9
+file x86_64 jdk lib/server/libjvm.so 30b96b2f2b69f313f4c85d9b437511a1d97e64c29a3d13b0abd6b07c7f50335b
+file x86_64 jdk lib/modules f5463cffa81c51b3c13f57e2c23eacceab2b12e842069acf2facd5485f63bc85
+file aarch64 jdk bin/java 9773d145ea1adce8da70e0f9e87ecddad5446f7e5ac05b44a95cecf902b42cb9
+file aarch64 jdk bin/javac 3d13eeeb2e8ce380f22dfced6816f821d3b805e833ac49d42596a3647a7de2e7
+file aarch64 jdk lib/server/libjvm.so 5ef294d60d81e6f210a39048bc22345c4c7dabfc830b4cf9f861c2d598f85bd2
+file aarch64 jdk lib/modules fdbf1d201a93f5438aed3e4d101788da4ca05f82320d8a11336ced86edebb1ef
