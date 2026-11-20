@@ -28,9 +28,10 @@ HEREDOCS = {
     'approve-dev.yml': 'cat > "$base/identity/approve/oidc_token.py" <<\'PY\'\n',
     'release-register-dev.yml': 'cat > "$base/identity/register/oidc_token.py" <<\'PY\'\n',
     'ki08-s3-conformance.yml': 'cat > "$base/identity/oidc_token.py" <<\'PY\'\n',
+    'aws-readonly-proof.yml': 'cat > "$base/identity/oidc_token.py" <<\'PY\'\n',
 }
 MODULES = ('hosted/ecr_conformance/oidc_token.py', 'hosted/ecr_model_conformance/oidc_token.py')
-CALLERS = ('approve-dev.yml', 'release-register-dev.yml', 'ki08-s3-conformance.yml', 'ki10-ecr-conformance.yml',
+CALLERS = ('approve-dev.yml', 'release-register-dev.yml', 'ki08-s3-conformance.yml', 'aws-readonly-proof.yml', 'ki10-ecr-conformance.yml',
            'ki11-ecr-model-conformance.yml')
 
 
@@ -103,7 +104,7 @@ class CopiesAreTheClientOf139Tests(unittest.TestCase):
                     calls += 1
                     self.assertNotIn('||', line, name)
                     self.assertNotIn(';', line, name)
-        self.assertEqual(calls, 6)  # approve 1, register 2, ki08 1, ki10 1, ki11 1
+        self.assertEqual(calls, 7)  # approve 1, register 2, ki08 1, proof 1, ki10 1, ki11 1
 
 
 class EveryCopyRetriesTests(unittest.TestCase):
