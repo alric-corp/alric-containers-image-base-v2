@@ -214,6 +214,9 @@ class RefusalTests(unittest.TestCase):
             ('contents:\n  packages:\n' + item, 'contents: {packages: [image-base-nodejs-22]}\n', 'chave contents fora do formato'),
             (item, '    - image-base-nodejs-22 # rota\n', 'item de packages fora do formato'),
             (item, item + '  packages:\n    - busybox\n', 'chave packages fora do formato'),
+            # A second packages key after another key of contents: only the repeated-key rule decides (mutant S30).
+            (item, item + '  repositories:\n    - https://packages.wolfi.dev/os\n  packages:\n    - busybox\n',
+             'chave packages fora do formato'),
             (item, '\t- image-base-nodejs-22\n', 'tabulação'),
             ('  packages:\n', '  "packages":\n', 'chave packages fora do formato'),
             (item, '    - &rota image-base-nodejs-22\n', 'item de packages fora do formato'),
