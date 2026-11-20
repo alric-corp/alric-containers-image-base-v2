@@ -107,8 +107,8 @@ class ReadingTests(unittest.TestCase):
         read = self.read(Reading('y', 'I-09', 'cloudtrail', 'ListEventDataStores', {}, paginate='token'))
         self.assertEqual((read.pages, len(read.data['EventDataStores'])), (2, 3))
         read = self.read(Reading('z', 'R-02', 'ecr', 'DescribeRepositories', {'registryId': ACCOUNT}, paginate='paginator'))
-        self.assertEqual(len(read.data['repositories']), 20)
-        self.assertEqual(read.pages, 10)
+        self.assertEqual(len(read.data['repositories']), 26)
+        self.assertEqual(read.pages, 13)
 
     def test_the_projection_keeps_only_keys_and_versions(self):
         read = self.read(Reading('x', 'R-04', 's3', 'ListObjectVersions', {'Bucket': self.world_state_bucket(),
