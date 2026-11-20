@@ -81,6 +81,15 @@ def embedded(name):
     return found[0] + '\n'
 
 
+def invocation(name):
+    """The command line of the CLI in a step, from the program to the redirection of its report."""
+    found = re.findall(r'"\$base/venv/bin/distroless-factory" (approve-by-policy [^>]*)> "\$base/reports/\$label\.json"',
+                       step(name)['run'])
+    if len(found) != 1:
+        raise AssertionError(f'{name!r} has {len(found)} invocations of approve-by-policy')
+    return ' '.join(found[0].replace('\\\n', ' ').split())
+
+
 def run_program(program, *args):
     return subprocess.run([sys.executable, '-I', '-', *map(str, args)], input=program, capture_output=True,
                           text=True, timeout=60)
@@ -155,8 +164,10 @@ class WriteTests(unittest.TestCase):
     def test_the_command_that_can_write_runs_once_and_only_after_a_ready_first_invocation(self):
         users = [item['name'] for item in STEPS if 'distroless-factory" approve-by-policy' in item.get('run', '')]
         self.assertEqual(users, [READY, WRITE])
-        self.assertIn('--before-verifier', step(READY)['run'])
-        self.assertNotIn('--before-verifier', step(WRITE)['run'])
+        common = ('approve-by-policy --config "$base/config/dev.toml" --env DEV --op-id "$op_id" '
+                  '--release "$DISPATCH_RELEASE" --approved-at "$APPROVED_AT" --evidence "$base/reports/evidence.json"')
+        self.assertEqual(invocation(READY), common + ' --before-verifier')
+        self.assertEqual(invocation(WRITE), common)
         self.assertEqual(step(WRITE)['if'], "${{ steps.ready.outputs.decision == 'READY_FOR_VERIFIER' }}")
         self.assertEqual(step(READY)['id'], 'ready')
         self.assertNotIn('if', step(READY))

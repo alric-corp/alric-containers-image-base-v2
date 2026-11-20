@@ -389,6 +389,27 @@ class RepetitionAndConcurrencyTests(Case):
         self.assertIn('Conflict: another approval of this release exists', report['error']['detail'])
         self.assertEqual(self.world.records, {})
 
+    def test_a_read_back_that_finds_no_record_or_another_record_is_not_concluded(self):
+        # The create answered CREATED, and the record read back is absent, of another approver or of
+        # another instant: the command does not say APPROVED on the word of the write alone.
+        written = Approval(self.candidate.ref, DEV, NOW.replace(hour=11, minute=59))
+        cases = {'absent': None, 'another approver': ApprovalRecord(written, 'owner-login:1'),
+                 'another instant': ApprovalRecord(Approval(self.candidate.ref, DEV, NOW), APPROVER)}
+        for name, answer in cases.items():
+            with self.subTest(case=name):
+                world = world_with(self.candidate)
+
+                class ReadBack(Records):
+                    def approval_record(self, ref, environment):
+                        found = super().approval_record(ref, environment)
+                        return found if found is None else answer
+
+                world.ports = replace(world.ports, releases=ReadBack(world))
+                code, report, _ = self.run_cli(world=world)
+                self.assertEqual((code, report['decision'], report['error']['kind']), (3, None, 'READ_BACK'))
+                self.assertEqual(report['write'], {'outcome': 'CREATED', 'detail': None, 'read_back': None})
+                self.assertEqual(len(self.creations(world)), 1)
+
     def test_a_read_back_that_does_not_match_is_not_concluded_never_approved(self):
         def other(ref, environment):
             return len([call for call in self.world.calls if call[0] == 'ReleaseRecords.approval_record']) == 2
