@@ -587,6 +587,8 @@ reports.mkdir(parents=True)
 (reports / 'decision.json').write_text(json.dumps({'fixture': True, 'members': members}), encoding='utf-8')
 sys.exit(int(os.environ.get('UPSTREAM_EXIT', '0')))
 '''
+# The .NET route A helper has the same command interface; its stand-in records "dotnet <command>".
+DOTNET_GATE = UPSTREAM_GATE.replace("'upstream '", "'dotnet '").replace('UPSTREAM_EXIT', 'DOTNET_EXIT')
 
 
 class UpstreamGateSequenceTests(unittest.TestCase):
@@ -601,6 +603,7 @@ class UpstreamGateSequenceTests(unittest.TestCase):
         runner.members(('nodejs22', 'nodejs22-dev'))
         runner.workspace = Path(runner.directory.name)
         (runner.pipeline / 'scripts' / 'node_gate.py').write_text(UPSTREAM_GATE, encoding='utf-8')
+        (runner.pipeline / 'scripts' / 'dotnet_gate.py').write_text(DOTNET_GATE, encoding='utf-8')
         return runner
 
     def test_the_source_check_precedes_image_build_and_the_gate_precedes_digest_recording(self):
@@ -621,6 +624,26 @@ class UpstreamGateSequenceTests(unittest.TestCase):
                 self.assertIn('--reports "$GITHUB_WORKSPACE/pipeline/reports/' + reports + '"', item['run'])
                 if command == 'scan':
                     self.assertIn('--source-revision "$DISPATCH_SHA"', item['run'])
+        # The .NET route A check runs in the same step, after the Node one and before any image.
+        run = step(BUILD, UPSTREAM_BUILD)['run']
+        dotnet = run.index('dotnet_gate.py" build')
+        self.assertLess(run.index('node_gate.py" build'), dotnet)
+        self.assertEqual(run[dotnet:].split('\n')[1:4], [
+            '  --members "$RUNNER_TEMP/factory-v2/unit/members" \\',
+            '  --reports "$GITHUB_WORKSPACE/pipeline/reports/dotnet-source" \\',
+            '  --source-revision "$DISPATCH_SHA"'])
+
+    def test_a_failed_dotnet_check_stops_before_any_image_build(self):
+        script = step(BUILD, UPSTREAM_BUILD)['run'] + '\n' + step(BUILD, BUILD_STEP)['run']
+        for code in (0, 1, 2):
+            with self.subTest(dotnet_exit=code):
+                runner = self.runner()
+                result = runner.hosted(script, UPSTREAM_EXIT='0', DOTNET_EXIT=str(code), DISPATCH_SHA=SHA)
+                self.assertEqual(result[0], code, result)
+                self.assertEqual(runner.called()[:2], ['upstream build', 'dotnet build'])
+                self.assertEqual(any(call.startswith('apko ') for call in runner.called()), code == 0)
+                if code:
+                    self.assertEqual(runner.called(), ['upstream build', 'dotnet build'])
 
     def test_a_failed_source_check_stops_before_any_image_build(self):
         script = step(BUILD, UPSTREAM_BUILD)['run'] + '\n' + step(BUILD, BUILD_STEP)['run']

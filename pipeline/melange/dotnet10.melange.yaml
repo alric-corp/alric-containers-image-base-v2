@@ -1,0 +1,81 @@
+# Route A: the official Microsoft ASP.NET Core 10 runtime for Linux (glibc), unmodified, in a
+# Factory APK.
+#
+# This is not a Wolfi package. Name, origin and signature are the Factory's; the content is the
+# Microsoft tarball, extracted as published, under the same root the Wolfi package used
+# (/usr/share/dotnet, with /usr/bin/dotnet pointing at the muxer).
+#
+# Where the hashes come from: release/dotnet10/upstream.json, copied from the two official
+# Microsoft sources named there (release.json of dotnet/core and the checksum file of
+# builds.dotnet.microsoft.com). release/dotnet10/check-recipe-pins.sh fails when this recipe and
+# upstream.json disagree. The fetch step rejects any other bytes before extraction.
+package:
+  name: factory-aspnet-10
+  version: "10.0.15"
+  epoch: 0
+  description: Official Microsoft ASP.NET Core 10 runtime for Linux (glibc), repackaged unmodified by the Factory. Not a Wolfi package.
+  url: https://dotnet.microsoft.com/download/dotnet/10.0
+  copyright:
+    # LICENSE.txt and ThirdPartyNotices.txt of the tarball are installed with it.
+    - license: MIT
+  dependencies:
+    # The shared libraries the Microsoft build loads from the system; the ones it carries
+    # (Brotli, zlib-ng in libSystem.IO.Compression.Native) stay inside the tarball.
+    runtime:
+      - glibc
+      - libgcc
+      - libstdc++
+      - libssl3
+      - libcrypto3
+      - icu-libs
+      - zlib
+      - krb5-libs
+  options:
+    # No generated so:/cmd: provides or depends: the libraries of the tarball are private to
+    # the runtime and must not resolve anything else in an image.
+    no-depends: true
+    no-provides: true
+    no-commands: true
+
+environment:
+  contents:
+    repositories:
+      - https://packages.wolfi.dev/os
+    keyring:
+      - keys/wolfi-signing.rsa.pub
+    packages:
+      - busybox
+
+pipeline:
+  # One tarball per architecture: the official glibc builds (linux-x64 and linux-arm64).
+  - if: ${{build.arch}} == 'x86_64'
+    uses: fetch
+    with:
+      uri: https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/${{package.version}}/aspnetcore-runtime-${{package.version}}-linux-x64.tar.gz
+      expected-sha512: 704751c6d671b720935a18849e8f10cdb6938549e9cf25493050ebc838a95eb5cb1caa9936d2edae3b85c5975778ed926e9b736e3a2582d861411babba3229c3
+      extract: false
+      purl-name: aspnetcore-runtime
+      purl-version: ${{package.version}}
+
+  - if: ${{build.arch}} == 'aarch64'
+    uses: fetch
+    with:
+      uri: https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/${{package.version}}/aspnetcore-runtime-${{package.version}}-linux-arm64.tar.gz
+      expected-sha512: 1d82a6822871c0e750d2d3d3b9b27657d24a2083eb999c2f78b39b0cd10862178cb2c6d21f941579cd521baf5738a78d3378e5754c5895a93d7546135eb40ec6
+      extract: false
+      purl-name: aspnetcore-runtime
+      purl-version: ${{package.version}}
+
+  - name: Install the unchanged Microsoft distribution under /usr/share/dotnet
+    runs: |
+      set -eu
+      case "${{build.arch}}" in
+        x86_64) rid=linux-x64 ;;
+        aarch64) rid=linux-arm64 ;;
+        *) echo "unsupported architecture ${{build.arch}}" >&2; exit 1 ;;
+      esac
+      root="${{targets.destdir}}/usr/share/dotnet"
+      mkdir -p "$root" "${{targets.destdir}}/usr/bin"
+      tar -xzf "aspnetcore-runtime-${{package.version}}-${rid}.tar.gz" -C "$root"
+      ln -s ../share/dotnet/dotnet "${{targets.destdir}}/usr/bin/dotnet"
+      # No strip step and no file removed: the tree stays identical to the published tarball.
