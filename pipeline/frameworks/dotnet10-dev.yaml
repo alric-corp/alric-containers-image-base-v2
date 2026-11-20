@@ -2,11 +2,15 @@
 # para `dotnet publish`. Nunca deve ser a imagem final publicada em
 # produção — para isso use dotnet10.yaml (runtime ASP.NET, sem o SDK).
 #
+# SDK oficial da Microsoft (rota A, pacote da Factory factory-dotnet-10-sdk),
+# que traz o mesmo runtime da variante "run". Mesmos caminhos e variáveis da
+# imagem com o pacote Wolfi: raiz /usr/share/dotnet e /usr/bin/dotnet.
+#
 # busybox entra pelo mesmo motivo do nodejs-dev: sem shell, um `RUN
 # dotnet publish ...` normal (shell-form) num Dockerfile falha com
 # "/bin/sh: no such file or directory".
 include: distroless/runtime.yaml
 contents:
   packages:
-    - dotnet-10-sdk
+    - factory-dotnet-10-sdk=10.0.404-r0
     - busybox

@@ -248,12 +248,17 @@ jobs:
           done
 
       - name: Build the upstream runtime package when selected
-        timeout-minutes: 20
+        timeout-minutes: 25
         run: |
           set -euo pipefail
           python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/node_gate.py" build \
             --members "$RUNNER_TEMP/factory-v2/unit/members" \
             --reports "$GITHUB_WORKSPACE/pipeline/reports/node-source"
+          # .NET route A: pins, the two Factory APKs and the coverage hold, before any image.
+          python3 -B "$GITHUB_WORKSPACE/pipeline/scripts/dotnet_gate.py" build \
+            --members "$RUNNER_TEMP/factory-v2/unit/members" \
+            --reports "$GITHUB_WORKSPACE/pipeline/reports/dotnet-source" \
+            --source-revision "$DISPATCH_SHA"
 
       - name: Install the pinned apko
         timeout-minutes: 5
