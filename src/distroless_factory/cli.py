@@ -219,6 +219,9 @@ def parser():
     policy.add_argument('--approved-at', required=True, type=_instant_arg, metavar='RFC3339')
     policy.add_argument('--evidence', required=True, type=_config, metavar='PATH',
                         help='the approval evidence document (coverage and consumer smoke)')
+    policy.add_argument('--before-verifier', action='store_true',
+                        help='stop before the verifier: judge the plan, the gates of the destination and the '
+                             'evidence, report the digests of the release and write nothing')
     root.writers = {'register-release': register, 'approve': approve, 'approve-by-policy': policy}
     return root
 
@@ -935,7 +938,7 @@ def _run_writer(args, make_records, wall_clock):
 POLICY_REPORT_RECORD, POLICY_REPORT_SCHEMA_VERSION = 'approval-policy-report', 1
 EVIDENCE_RECORD, EVIDENCE_SCHEMA_VERSION = 'approval-evidence', 1
 MAX_EVIDENCE_BYTES = 262_144
-APPROVED, ALREADY_APPROVED, POLICY_REFUSED = 'APPROVED', 'ALREADY_APPROVED', 'REFUSED'
+APPROVED, ALREADY_APPROVED, POLICY_REFUSED, READY = 'APPROVED', 'ALREADY_APPROVED', 'REFUSED', 'READY_FOR_VERIFIER'
 _PINNED_REVISION = re.compile(r'[0-9a-f]{40}')
 _EVIDENCE_KEYS = {'record', 'schema_version', 'release', 'source_sha', 'source_run', 'source_attempt',
                   'coverage', 'smoke', 'sources'}
@@ -1032,7 +1035,8 @@ def approve_by_policy(args, *, compose=None, wall_clock=None):
     alone, and the destination gates must pass; the verifier gives TRUST and SCAN for every
     member; ``approval_policy.decide`` judges all of it with the evidence; only an approved
     decision writes the approval create-once, which is read back. Exit 0 APPROVED or
-    ALREADY_APPROVED; 1 refused by a gate; 2 invocation, configuration or evidence document;
+    ALREADY_APPROVED (and READY_FOR_VERIFIER with ``--before-verifier``, which stops before the
+    verifier and never writes); 1 refused by a gate; 2 invocation, configuration or evidence document;
     3 a read or the verifier did not conclude; 70 defect. No exit but 0 follows a write, except a
     read-back that does not match (3).
     """
@@ -1126,6 +1130,12 @@ def approve_by_policy(args, *, compose=None, wall_clock=None):
             raise _Stop(DECLINED, 'REFUSED', 'refused before the verifier: '
                         + ('; '.join(f'{item.gate.value}: {item.detail}' for item in waiting)
                            or 'the destination gates did not pass'))
+        if args.before_verifier:
+            # The first of the two invocations of the workflow: nothing but TRUST and SCAN is left to
+            # judge. It tells the caller which digests to pre-fetch for the verifier, and writes nothing.
+            state['refusals'] = before.refusals
+            state['decision'] = READY
+            raise _Stop(DONE, 'READY', 'ready for the verifier')
         # §9.9 of CL-09: the verifier log accepts only the images of the plan it was given. The
         # approval has no executable plan (the release is blocked for the missing approval), so the
         # log receives this operation and the images of the registered release.

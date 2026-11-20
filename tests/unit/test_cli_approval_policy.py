@@ -92,14 +92,15 @@ class Case(unittest.TestCase):
         self.candidate = release(units=(GO,))
         self.world = world_with(self.candidate)
 
-    def run_cli(self, document=None, *, compose=None, raw=None, env='DEV', release_text='r100-a1', world=None):
+    def run_cli(self, document=None, *, compose=None, raw=None, env='DEV', release_text='r100-a1', world=None,
+                extra=()):
         world = self.world if world is None else world
         path = self.directory / 'evidence.json'
         path.write_bytes(raw if raw is not None else json.dumps(
             evidence_document(self.candidate) if document is None else document).encode())
         self.compose = stand_in(world.ports) if compose is None else compose
         argv = ['approve-by-policy', '--config', CONFIG, '--env', env, '--op-id', str(OP), '--release', release_text,
-                '--approved-at', APPROVED_AT, '--evidence', str(path)]
+                '--approved-at', APPROVED_AT, '--evidence', str(path), *extra]
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             code = cli.main(argv, compose=self.compose, wall_clock=wall_clock())
@@ -305,6 +306,39 @@ class PlanAndDestinationTests(Case):
                 self.assertEqual((found, report['decision'], report['error']['kind']), (code, decision, kind))
                 self.assertNotIn('ArtifactVerifier.verify', world.names())
                 self.assert_nothing_written(world)
+
+
+class BeforeVerifierTests(Case):
+    """``--before-verifier``: the first invocation of the workflow, which never verifies and never writes."""
+
+    def test_it_reports_the_digests_and_stops_ready_without_verifier_or_write(self):
+        code, report, err = self.run_cli(extra=('--before-verifier',))
+        self.assertEqual((code, report['decision'], report['error'], report['verifier'], report['write']),
+                         (0, 'READY_FOR_VERIFIER', None, None, None))
+        self.assertEqual(report['release']['digests'], {image.artifact: image.digest for image in self.candidate.images})
+        self.assertEqual(self.refusals(report), [('TRUST', 'not evaluated'), ('SCAN', 'not evaluated')])
+        self.assertNotIn('ArtifactVerifier.verify', self.world.names())
+        self.assert_nothing_written()
+        self.assertIn('READY_FOR_VERIFIER DONE (exit 0)', err)
+
+    def test_what_refuses_without_the_verifier_refuses_here_too(self):
+        self.world.quarantine = frozenset({self.candidate.images[0].digest})
+        code, report, _ = self.run_cli(extra=('--before-verifier',))
+        self.assertEqual((code, report['decision']), (1, 'REFUSED'))
+        self.assertIn(('PLAN', 'the plan blocks the release for QUARANTINED'), self.refusals(report))
+        self.assert_nothing_written()
+
+    def test_an_existing_approval_is_reported_as_already_approved(self):
+        self.assertEqual(self.run_cli()[0], 0)
+        code, report, _ = self.run_cli(extra=('--before-verifier',))
+        self.assertEqual((code, report['decision']), (0, 'ALREADY_APPROVED'))
+        self.assertEqual(len(self.creations()), 1)
+
+    def test_ready_is_never_an_approval_whatever_the_gates_would_say(self):
+        for _ in range(2):
+            self.run_cli(extra=('--before-verifier',))
+        self.assertEqual(self.world.records, {})
+        self.assertNotIn((self.candidate.ref, DEV), self.world.approvals)
 
 
 class RepetitionAndConcurrencyTests(Case):
