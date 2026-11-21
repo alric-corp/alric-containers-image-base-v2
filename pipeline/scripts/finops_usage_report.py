@@ -31,6 +31,9 @@ import re
 import statistics
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cycle_limits_contract as contract  # noqa: E402
+
 ORIGIN_MEASURED = 'MEDIDO_API_RUNS'
 ORIGIN_ESTIMATED = 'ESTIMADO'
 ORIGIN_BILLING = 'COBRANCA_REAL'
@@ -41,9 +44,6 @@ ORIGIN_NOT_MEASURED = 'NAO_MEDIDO'
 DEFAULT_ALERT_PERCENTS = (50, 75, 90)
 UNATTRIBUTED = 'NAO_ATRIBUIDO'
 ARCHS = ('x64', 'arm64')
-# shortcut: the names below are placeholders until the W1 INICIO of #235 fixes the list;
-# adopt the contract's names there. Values are always required, there is no default.
-REQUIRED_LIMIT_KEYS = ('max_attempts', 'max_job_duration_minutes', 'max_concurrency')
 
 
 class FinopsError(ValueError):
@@ -74,13 +74,10 @@ def positive_int(value, name):
 
 def validate_limits(limits):
     """Limits come from the #235 contract by parameter; no key has a default here."""
-    if not isinstance(limits, dict):
-        raise FinopsError('limits: missing')
-    for key in REQUIRED_LIMIT_KEYS:
-        if key not in limits:
-            raise FinopsError(f'limits: missing {key}')
-        positive_int(limits[key], f'limits.{key}')
-    return {key: limits[key] for key in REQUIRED_LIMIT_KEYS}
+    try:
+        return contract.finops_limits(limits)
+    except contract.LimitsError as exc:
+        raise FinopsError(str(exc)) from None
 
 
 def validate_rates(rates):
@@ -319,12 +316,12 @@ def anomalies(runs, records, *, factor, min_baseline_runs, limits=None):
                 found.append({'kind': 'TENTATIVAS_ACIMA_DO_LIMITE', 'run_id': run['id'],
                               'attempts': num(run['run_attempt'], ORIGIN_MEASURED)})
         for rec in records:
-            if rec['seconds'] > limits['max_job_duration_minutes'] * 60:
+            if rec['seconds'] > limits['max_duration_seconds']:
                 found.append({'kind': 'DURACAO_ACIMA_DO_LIMITE', 'run_id': rec['run_id'],
                               'job_id': rec['job_id'],
                               'seconds': num(rec['seconds'], ORIGIN_MEASURED)})
         peak = peak_concurrency(records)
-        if peak > limits['max_concurrency']:
+        if peak > limits['max_concurrent_jobs']:
             found.append({'kind': 'CONCORRENCIA_ACIMA_DO_LIMITE',
                           'peak': num(peak, ORIGIN_MEASURED)})
     return found

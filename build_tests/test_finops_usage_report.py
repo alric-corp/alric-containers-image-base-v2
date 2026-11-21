@@ -29,7 +29,7 @@ def _load():
 U = _load()
 REPO = 'org/repo'
 RATES = {'x64': '0.006', 'arm64': '0.005'}
-LIMITS = {'max_attempts': 3, 'max_job_duration_minutes': 30, 'max_concurrency': 2}
+LIMITS = {'max_attempts': 3, 'max_duration_seconds': 1800, 'max_concurrent_jobs': 2}
 
 
 def run(rid, name='wf', sha='a', event='push', conclusion='success', created='2026-11-20T10:00:00Z',
@@ -294,7 +294,7 @@ class AnomalyTests(unittest.TestCase):
 
     def test_invalid_limits_are_refused_without_defaults(self):
         runs, jobs = self._runs([1])
-        for bad in ({}, {'max_attempts': 3}, dict(LIMITS, max_concurrency=0),
+        for bad in ({}, {'max_attempts': 3}, dict(LIMITS, max_concurrent_jobs=0),
                     dict(LIMITS, max_attempts=True), dict(LIMITS, max_attempts='3'), []):
             with self.assertRaises(U.FinopsError):
                 report(runs, jobs, limits=bad)

@@ -4,7 +4,11 @@ Documento curto da #238. Descreve o núcleo offline de `pipeline/scripts/finops_
 `pipeline/scripts/finops_budget_preflight.py`. Não altera workflow, Billing, Settings nem AWS, e
 **não redefine limites de retry, duração ou concorrência**: esses limites pertencem à #235
 (`docs/engineering/contrato-retry-remediate-lease-autonomia.md`) e chegam por parâmetro, sem valor
-padrão neste código.
+padrão neste código. Os nomes são os canônicos de `pipeline/scripts/cycle_limits_contract.py`:
+`max_attempts`, `max_duration_seconds` (**segundos**) e `max_concurrent_jobs` (jobs simultâneos).
+`max_concurrency` é recusado por ambíguo, e `max_job_duration_minutes` só entra por
+`from_finops_minutes`, que converte minutos em segundos. Limite ausente, zero, negativo, não inteiro,
+booleano, texto ou acima de 3000 s é `ENTRADA_INVALIDA` (HOLD) no preflight e erro no relatório.
 
 ## 1. O que a medição é, e o que não é
 
@@ -66,7 +70,8 @@ restrição de arquitetura: nenhum teste, scan ou gate é reduzido por ele.
 `evaluate` devolve `decision` (`PASS` ou `HOLD`), `state` (`KNOWN` ou `UNKNOWN`) e os códigos de motivo.
 
 * HOLD conhecido: projeção (minutos planejados × tentativas × tarifa) estritamente acima do percentual
-  de retenção do orçamento; tentativas, duração ou concorrência planejadas acima dos limites recebidos.
+  de retenção do orçamento; tentativas, duração (minutos planejados × 60 contra `max_duration_seconds`) ou concorrência planejadas
+  acima dos limites recebidos.
 * HOLD `UNKNOWN`: consumo ausente ou ilegível, leitura mais velha que o máximo, leitura no futuro ou sem
   fuso, arquitetura sem tarifa e **teto atingido**. No teto a plataforma deixa de iniciar jobs; uma
   leitura nesse momento não prova o que ocorreu, então o estado é desconhecido.
@@ -75,8 +80,8 @@ restrição de arquitetura: nenhum teste, scan ou gate é reduzido por ele.
 ## 6. Anomalia e redundância
 
 * Consumo anormal: run acima de `fator × mediana` dos outros runs do mesmo workflow, com mínimo de runs
-  de base. Fator e mínimo são parâmetros. Também é anomalia a tentativa, a duração de job ou a
-  concorrência acima dos limites recebidos da #235 (a concorrência é o pico de jobs sobrepostos).
+  de base. Fator e mínimo são parâmetros. Também é anomalia a tentativa, a duração de job (segundos contra `max_duration_seconds`) ou a
+  concorrência (`max_concurrent_jobs`) acima dos limites recebidos da #235 (a concorrência é o pico de jobs sobrepostos).
 * Redundância: **candidatas**, não veredito. Mesmo workflow, commit e evento repetido depois de um sucesso
   (`SUCESSO_DUPLICADO`) e run cancelado que consumiu minutos (`CANCELADA_COM_CONSUMO`) contam como
   redundantes; falha antes do primeiro sucesso é `RETRY_ANTES_DO_SUCESSO` e não conta. Uma execução
