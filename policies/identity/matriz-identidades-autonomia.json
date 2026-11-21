@@ -78,7 +78,7 @@
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-3": ["s3:PutObject"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:PutImage"], "P-4c": ["ecr:GetDownloadUrlForLayer"]}},
     {"id": "approve_hom", "env": "HOM", "read_only": false, "status": "PENDENTE (#41): sem workflow, sem classe na role; a RG-4 da CL-10 proibe ARN HOM na inline DEV", "workflows": [], "needs": {}},
     {"id": "promote_hom", "env": "HOM", "read_only": false, "status": "PENDENTE (#41): idem", "workflows": [], "needs": {}},
-    {"id": "independent_read", "env": "DEV", "read_only": true, "status": "DEV completo", "workflows": ["independent-read-dev.yml"],
+    {"id": "independent_read", "env": "DEV", "read_only": true, "status": "DEV completo", "workflows": ["aws-readonly-proof.yml", "independent-read-dev.yml"],
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"]}},
     {"id": "s3_records_preflight_read", "env": "DEV", "read_only": true, "consumed_by": "#237", "status": "DEV INCOMPLETO: a leitura de retencao exige s3:GetBucketLifecycleConfiguration, que a role nao concede (lacuna G-6); sem ela o preflight da #237 devolve HOLD; linha unica (dono #234)", "workflows": [],
      "not_granted": ["s3:GetBucketLifecycleConfiguration@P-1"],
@@ -92,6 +92,7 @@
   ],
   "workflows": [
     {"file": "approve-dev.yml", "function": "approve_dev", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
+    {"file": "aws-readonly-proof.yml", "function": "independent_read", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "build-scan-publish-dev.yml", "function": "build_publish", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "ci.yml", "function": "independent_verification", "triggers": ["pull_request", "push"], "id_token": false, "assumes_role": false},
     {"file": "consumer-smoke-dev.yml", "function": "consumer_smoke", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
