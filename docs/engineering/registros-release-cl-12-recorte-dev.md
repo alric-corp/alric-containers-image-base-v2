@@ -497,6 +497,11 @@ uma leitura não concluir. O grupo de concorrência do destino HOM é do workflo
 - A prova da promoção é o que a leitura achou quando rodou. Um hold posterior no DEV, ou outra
   release promovida por cima, não aparece. Um hold que já existia na leitura a deixa incoerente, e
   ela recusa.
+- Uma release cuja promoção no DEV se completou em duas operações (uma parcial e depois o resto) não
+  tem uma leitura única com todas as unidades `PROMOTED`: a segunda operação relata a unidade já
+  corrente como `REFUSED`. Para essa unidade a leitura confere o estado contra o que a operação tinha
+  observado, não contra a release, e o relatório traz só o hash do motivo. A regra recusa essa
+  release. Aceitar mais de uma leitura é decisão que esta emenda não toma.
 - O comando lê o objeto corrente do registro, não uma versão por id. A listagem exige uma versão por
   chave; listagem e leitura são duas observações.
 - A revisão no `approver` da aprovação do DEV não é comparada com nada: basta a forma e a política.

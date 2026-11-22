@@ -659,6 +659,20 @@ class DevPromotionProofTests(unittest.TestCase):
             (ApprovalGate.DEV_PROMOTION,
              'python3-14: the effects of the DEV promotion are UNCONFIRMED, not CONFIRMED')])
 
+    def test_a_release_whose_promotion_took_two_operations_is_not_proven_by_the_reading_of_the_second(self):
+        # The first operation of DEV promoted go1-26 and failed python3-14; the second promoted python3-14
+        # and found go1-26 already current, which it reports REFUSED with no effect of its own. The reading
+        # of the second shows the right digests in stable for both, and still does not prove the promotion
+        # of go1-26: for a unit the operation did not promote, the reading checks the state against what the
+        # operation had observed, not against the release, and gives only the hash of the reason.
+        # The rule refuses; accepting more than one reading is a decision that was not taken here.
+        both = release(units=(GO, PY))
+        second = tuple(replace(entry, outcome='REFUSED', effects='NONE') if entry.unit == GO else entry
+                       for entry in proof(both).units)
+        self.assertEqual(refusals(judge_hom(both, units=second)), [
+            (ApprovalGate.DEV_PROMOTION, 'go1-26: the DEV operation ended REFUSED, not PROMOTED'),
+            (ApprovalGate.DEV_PROMOTION, 'go1-26: the effects of the DEV promotion are NONE, not CONFIRMED')])
+
     def test_a_unit_that_was_not_promoted_or_whose_effects_were_not_confirmed_is_refused(self):
         entry = proof(self.candidate).units[0]
         for outcome in ('REFUSED', 'FAILED', 'promoted', None):
