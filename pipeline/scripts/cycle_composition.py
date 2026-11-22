@@ -27,10 +27,22 @@ The links, and where each one stops:
 * core -> steps of the adapter (next_steps). The core is run here, on the translated plan and
   the results given, so the report is the core's and not a document handed in. Each action of
   the report becomes one of three things: a step of the adapter document (a dispatch of build,
-  sign, register or the independent read, with the literals of the plan and the bound values of
-  proven results); an action pending for the operator (the approval and the promotion, which
-  are never prepared as if they were authorized); or a result to observe (scan and publish,
-  which come from the run of the build and are not dispatches).
+  sign, register, the consumer smoke, the approval by policy or the independent read, with the
+  literals of the plan and the bound values of proven results); an action pending for the
+  operator (the promotion, which is never prepared as if it were authorized); or a result to
+  observe (scan and publish, which come from the run of the build and are not dispatches).
+  The approval is a step like the others (owner decisions D20 and D51): the policy workflow,
+  with the release of the record and the consumer smoke run of each unit it covers. Its input
+  smoke_runs is formed here and only from proven results: one pair UNIT=r<run>-a<attempt> for
+  each unit, the unit and the run of each pair taken together from one result of the core
+  (unit_run), in the order the units input of the same step names them. A units input that
+  does not name exactly the units the operation covers has no form here and is refused. A
+  plan that writes smoke_runs as a literal, or binds it to anything but the consumer smoke of
+  the unit, is refused (BOUND_ONLY): a run that has not happened is never a value of the plan.
+  A prepared approval is a request the adapter may be asked to send; it is not an approval:
+  what approves is the gates of the workflow, when it runs. Not covered: which of two consumer
+  smoke runs of a unit is the right one (the core stops the unit until one is handed in), and
+  that the run passed on every platform, which the result declares and the approval verifies.
 * observer -> results of the core. NOT COMPOSED here: the observer of the cycle has no approved
   successor yet. The results this module takes are in the interface of the core, whoever wrote
   them. What an observation says of release and block enters the inputs of the resolver through
@@ -63,7 +75,8 @@ What still stops a plan of the resolver, by decision and not by accident:
   caller did not give the resolver the commit of the reader workflow; that commit is a role of
   its own (the sha input and the workflow_sha of that stage) and is never taken from the source;
 * a stage whose way of running is not the one the core assumes (one run for build, scan and
-  publish; every dispatch pending for someone).
+  publish; every dispatch pending for someone, with the one execution label of the chain: a
+  stage marked as exclusive to a person, as the approval once was, is refused).
 
 Exit 0: composition produced. Exit 3: a link refused; the report says which link, the code and
 where. Exit 2: wrong usage, or the --out file cannot be created (it is never overwritten).
@@ -95,10 +108,12 @@ adapter = _sibling('cycle_actions_adapter')
 
 # ---- what this composition is written against, and what it decided ----------------------------
 SCHEMA_VERSION = 1
+# The three components changed together in one commit (#219, slice 1b-1: the consumer smoke stage and the approval
+# by policy), and this composition was written against that commit.
 CANDIDATES = {
-    'plan_resolver': '189f6572ea626dbb6b7a1252ade0d265fe5d9a2c',
-    'orchestrator': '45573a4b1aa6d4fec320345422bec4f82fbc5361',
-    'actions_adapter': 'c1466a831fbe300a304a3ea6802b451640281110',
+    'plan_resolver': '08cf7e6b2dc35a2ff107d945595627f27f638e48',
+    'orchestrator': '08cf7e6b2dc35a2ff107d945595627f27f638e48',
+    'actions_adapter': '08cf7e6b2dc35a2ff107d945595627f27f638e48',
 }
 NOT_COMPOSED = {'observer': 'no approved successor yet; the results are taken in the interface of the core'}
 
@@ -121,8 +136,13 @@ STAGE_KEYS = ('stage', 'workflow', 'workflow_sha', 'dispatch_group', 'starts_dis
               'bindings', 'inputs_resolved', 'execution', 'stop_on', 'interface_gap')
 BINDING_KEYS = ('from_step', 'output', 'resolve_when')
 BINDING_OPTIONAL = ('format', 'members', 'member')
-EXECUTION = {'approve': 'MANUAL_OWNER_ONLY'}
+EXECUTION = 'MANUAL_AUTHORIZATION_REQUIRED'     # the one way of running of every stage: none is exclusive to a person
 BUILD_DISPATCH = 'build_scan_publish'
+# The stages whose dispatch is never prepared here: they stay an action pending for the operator.
+PENDING_FOR_THE_OPERATOR = ('promote',)
+# An input only a run that has not happened yet can give: (stage, input) -> the stage and the output it is bound to.
+# The plan never writes it as a literal, and never binds it to another result.
+BOUND_ONLY = {('approve', 'smoke_runs'): ('consumer_smoke', 'unit_run')}
 
 # Each difference between the plan of the resolver and the plan of the core, and what is done.
 DIFFERENCES = (
@@ -137,8 +157,9 @@ DIFFERENCES = (
                        'result, and the text of an input is formed for the adapter here; members must be the '
                        'members of the unit; member, which selects one digest, has no form in the core and refuses'),
     ('way of running', 'dispatch_group, starts_dispatch, depends_on and execution must say what the core assumes: '
-                       'build, scan and publish are one run, each stage follows the one before, every dispatch is '
-                       'pending for someone and the approval is of the Owner; anything else refuses'),
+                       'build, scan and publish are one run, each stage follows the one before, and every dispatch '
+                       'is pending for someone under the one execution label of the chain: the approval is the policy '
+                       'workflow and has no label of its own; anything else refuses'),
     ('commit of a stage', 'workflow_sha of a stage is not carried: the core records the commit each workflow ran '
                           'at from the results and does not require it to be the source; for the independent read '
                           'it has to be a commit and the sha input of that stage, the commit of the reader workflow, '
@@ -151,6 +172,9 @@ DIFFERENCES = (
                      'state, execution_model, authorization, blockers, changes, missing, basis, cycle_key of a unit '
                      'and inputs_resolved are checked for presence, kept in the hash of the plan and not carried'),
     ('batch', 'the resolver plans one chain per unit and no batch: every unit is carried with no batch'),
+    ('unit runs', 'an input bound to unit_run, as smoke_runs of the approval is, is written UNIT=r<run>-a<attempt>, one '
+                  'pair for each unit the operation covers, in the order of the units input of the same step; the '
+                  'format the resolver names for it is not read'),
 )
 # ------------------------------------------------------------------------------------------------
 
@@ -201,7 +225,7 @@ def _stage(value, index, unit, decisions):
     _require(value['stage'] == stage, 'plan', 'STAGE_ORDER', where)
     _stops(value['stop_on'], decisions, where)
     _require(value['interface_gap'] is None, 'plan', 'INTERFACE_GAP', where)
-    _require(value['execution'] == EXECUTION.get(stage, 'MANUAL_AUTHORIZATION_REQUIRED'), 'plan', 'EXECUTION', where)
+    _require(value['execution'] == EXECUTION, 'plan', 'EXECUTION', where)
     _require(value['dispatch_group'] == (BUILD_DISPATCH if stage in core.BUILD_GROUP else stage)
              and value['starts_dispatch'] is (stage not in core.BUILD_GROUP[1:])
              and value['depends_on'] == ([core.STAGES[index - 1]] if index else []), 'plan', 'WAY_OF_RUNNING', where)
@@ -219,6 +243,11 @@ def _stage(value, index, unit, decisions):
         _require('member' not in binding, 'plan', 'BINDING_SELECTS_ONE_MEMBER', place)
         _require(binding.get('members', unit['members']) == unit['members'], 'plan', 'BINDING_MEMBERS', place)
         bindings[name] = {'from_stage': binding['from_step'], 'output': binding['output']}
+    for (owner, name), (source, output) in sorted(BOUND_ONLY.items()):
+        if owner == stage:
+            _require(name not in value['inputs'], 'plan', 'RUN_WRITTEN_AS_A_LITERAL', f'{where} input {name}')
+            _require(bindings.get(name) == {'from_stage': source, 'output': output}, 'plan',
+                     'RUN_NOT_BOUND_TO_ITS_STAGE', f'{where} binding {name}')
     given = {name: text for name, text in value['inputs'].items() if text != ''}
     return {'stage': stage, 'workflow': value['workflow'], 'inputs': given, 'bindings': bindings}
 
@@ -344,11 +373,24 @@ def current_basis(plan, current):
     return verdicts
 
 
-def _input(name, bound):
-    """The value of one bound input for an operation: one text for all the units it covers."""
+def _input(name, bound, units, literals):
+    """The value of one bound input for an operation: one text for all the units it covers.
+
+    units are the units the operation covers; literals are the inputs the plan already resolved for it.
+    """
     values = [binding['value'] for binding in bound]
     if bound[0]['output'] == 'member_digests':
         return ' '.join(f"{pair['member']}={pair['digest']}" for value in values for pair in value)
+    if bound[0]['output'] == 'unit_run':
+        # One run for each unit, and each pair is the unit and the run of one result of the core. The order is
+        # the one of the units input of this step, which has to name exactly the units the operation covers.
+        runs = {value['unit']: value['run'] for value in values}
+        order = literals.get('units').split(' ') if type(literals.get('units')) is str else []
+        _require(len(runs) == len(values) and sorted(runs) == sorted(units), 'steps', 'UNIT_RUNS_NOT_OF_THE_UNITS',
+                 f'input {name}')
+        _require(sorted(order) == sorted(units), 'steps', 'UNITS_INPUT_IS_NOT_THE_UNITS_OF_THE_OPERATION',
+                 f'input {name}')
+        return ' '.join(f'{unit}={runs[unit]}' for unit in order)
     _require(all(value == values[0] for value in values), 'steps', 'BINDING_DIFFERS_ACROSS_UNITS', f'input {name}')
     return values[0]
 
@@ -374,14 +416,15 @@ def next_steps(plan, results, stopped=()):
             held.append(entry)
         elif first['action'] == 'COLLECT_RESULT':
             observe.append({**entry, 'run_id': first['previous']['run_id'], 'attempt': first['previous']['attempt']})
-        elif first['stage'] in ('approve', 'promote'):
+        elif first['stage'] in PENDING_FOR_THE_OPERATOR:
             pending.append({**entry, 'requires': first['requires']})
         else:
             _require(all(action['inputs'] == first['inputs'] for action in actions[key]), 'steps',
                      'INPUTS_DIFFER_ACROSS_UNITS', f"stage {first['stage']}")
             inputs = dict(first['inputs'])
             for name in sorted(first['bindings']):
-                inputs[name] = _input(name, [action['bindings'][name] for action in actions[key]])
+                inputs[name] = _input(name, [action['bindings'][name] for action in actions[key]], first['units'],
+                                      first['inputs'])
             steps.append({'operation_key': key, 'stage': first['stage'],
                           'step': {'units': first['units'], 'workflow': first['workflow'], 'ref': adapter.ADMITTED_REF,
                                    'source_sha': plan['source_sha'], 'destination': adapter.ADMITTED_DESTINATION,
