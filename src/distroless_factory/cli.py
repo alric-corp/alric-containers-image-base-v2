@@ -208,17 +208,19 @@ def parser():
                          help='alias, go1-26 unit only: the digest of its runtime member')
     approve.add_argument('--go-dev-digest', type=_digest_arg, metavar='SHA256',
                          help='alias, go1-26 unit only: the digest of its -dev member')
-    # Approval by policy (D20, D51; CL-12 recorte DEV §3.1): no approver is given. The command reads
-    # the plan, runs the verifier on every member and checks the evidence document before it writes.
-    policy = commands.add_parser('approve-by-policy', help='approve a DEV release by policy, create-once')
+    # Approval by policy (D20, D51; CL-12 recorte DEV §3.1 for DEV and §3.2 for HOM): no approver is
+    # given. The command reads the plan, runs the verifier on every member and checks the evidence
+    # document before it writes. The environment chooses the policy; the rule is the same.
+    policy = commands.add_parser('approve-by-policy', help='approve a release by policy, create-once')
     policy.add_argument('--config', required=True, type=_config, metavar='PATH')
-    policy.add_argument('--env', required=True, choices=('DEV',))
+    policy.add_argument('--env', required=True, choices=('DEV', 'HOM'))
     policy.add_argument('--op-id', required=True, type=_operation_id, metavar='ID',
                         help='op-promote-r<run>-a<attempt> of this run, for the plan and the verifier log')
     policy.add_argument('--release', required=True, type=_release, metavar='REF')
     policy.add_argument('--approved-at', required=True, type=_instant_arg, metavar='RFC3339')
     policy.add_argument('--evidence', required=True, type=_config, metavar='PATH',
-                        help='the approval evidence document (coverage and consumer smoke)')
+                        help='the approval evidence document (coverage and consumer smoke; in HOM, also the '
+                             'proof of the DEV promotion)')
     policy.add_argument('--before-verifier', action='store_true',
                         help='stop before the verifier: judge the plan, the gates of the destination and the '
                              'evidence, report the digests of the release and write nothing')
@@ -933,10 +935,17 @@ def _run_writer(args, make_records, wall_clock):
     return code
 
 
-# --- approval by policy (D20, D51; CL-12 recorte DEV §3.1) ---------------------------------------
+# --- approval by policy (D20, D51; CL-12 recorte DEV §3.1 and §3.2) ------------------------------
 
 POLICY_REPORT_RECORD, POLICY_REPORT_SCHEMA_VERSION = 'approval-policy-report', 1
 EVIDENCE_RECORD, EVIDENCE_SCHEMA_VERSION = 'approval-evidence', 1
+# A policy that asks for the DEV promotion (HOM; CL-12 recorte DEV §3.2) reads schema 2 of the
+# evidence, which is schema 1 plus the section ``dev_promotion``, and writes schema 2 of the report,
+# which is schema 1 plus ``origin`` (what was read in DEV, and as whom), that section under
+# ``evidence`` and ``dev_policies`` under ``policy``. A new key asks for a new version (CL-09 §9.10),
+# and each policy takes exactly one: the document and the report of DEV stay the schema 1 ones,
+# byte for byte.
+EVIDENCE_PROMOTION_SCHEMA_VERSION, POLICY_REPORT_PROMOTION_SCHEMA_VERSION = 2, 2
 MAX_EVIDENCE_BYTES = 262_144
 APPROVED, ALREADY_APPROVED, POLICY_REFUSED, READY = 'APPROVED', 'ALREADY_APPROVED', 'REFUSED', 'READY_FOR_VERIFIER'
 _PINNED_REVISION = re.compile(r'[0-9a-f]{40}')
@@ -944,6 +953,12 @@ _EVIDENCE_KEYS = {'record', 'schema_version', 'release', 'source_sha', 'source_r
                   'coverage', 'smoke', 'sources'}
 _COVERAGE_KEYS = {'unit', 'required', 'gate', 'result', 'members'}
 _SMOKE_KEYS = {'unit', 'release', 'result', 'platforms', 'digests', 'run', 'attempt'}
+_PROMOTION_SECTION = 'dev_promotion'
+_PROMOTION_KEYS = {'environment', 'release', 'source_sha', 'operation', 'approval_binds_release', 'reading', 'units'}
+_READING_KEYS = {'run', 'attempt', 'conclusion', 'exit_code', 'complete', 'coherent'}
+_PROMOTION_UNIT_KEYS = {'unit', 'outcome', 'effects', 'members'}
+_PROMOTION_MEMBER_KEYS = {'candidate', 'stable', 'hold'}
+_RUN_NUMBER = re.compile(r'[1-9][0-9]*')
 
 
 def _no_duplicates(pairs):
@@ -953,11 +968,14 @@ def _no_duplicates(pairs):
     return dict(pairs)
 
 
-def _approval_evidence(content):
+def _approval_evidence(content, dev_promotion=False):
     """The approval evidence document, strictly: any other shape is a ValueError, never a default.
 
     Returns (ApprovalEvidence, the document as parsed). The reader is total: unknown keys, a
     repeated key, a wrong type or an identifier that does not parse refuse the whole document.
+    Without ``dev_promotion`` the document is the schema 1 one, read as it always was. With it, the
+    document is the schema 2 one: the same keys plus the section ``dev_promotion``, and no number
+    JSON cannot write back (the report copies sections of the document).
     """
     from distroless_factory.lifecycle.identity import UnitId
 
@@ -970,11 +988,17 @@ def _approval_evidence(content):
                                                and 0 < len(value) <= 512), f'{what} is not a short ASCII text')
         return value
 
+    version = EVIDENCE_PROMOTION_SCHEMA_VERSION if dev_promotion else EVIDENCE_SCHEMA_VERSION
+    keys = _EVIDENCE_KEYS | {_PROMOTION_SECTION} if dev_promotion else _EVIDENCE_KEYS
     need(len(content) <= MAX_EVIDENCE_BYTES, f'more than {MAX_EVIDENCE_BYTES} bytes')
     document = json.loads(content.decode('utf-8'), object_pairs_hook=_no_duplicates)
-    need(isinstance(document, dict) and set(document) == _EVIDENCE_KEYS, 'the keys are not the ones of the evidence')
-    need(document['record'] == EVIDENCE_RECORD and document['schema_version'] == EVIDENCE_SCHEMA_VERSION
-         and type(document['schema_version']) is int, 'not an approval evidence of schema 1')
+    if dev_promotion and isinstance(document, dict):
+        need(_PROMOTION_SECTION in document,
+             f'the evidence has no {_PROMOTION_SECTION} section: the policy asks for the proof of the DEV promotion')
+        json.dumps(document, allow_nan=False)    # ValueError for NaN, Infinity or a float out of range
+    need(isinstance(document, dict) and set(document) == keys, 'the keys are not the ones of the evidence')
+    need(document['record'] == EVIDENCE_RECORD and document['schema_version'] == version
+         and type(document['schema_version']) is int, f'not an approval evidence of schema {version}')
     need(isinstance(document['sources'], dict), 'sources is not an object')
     need(isinstance(document['coverage'], list) and isinstance(document['smoke'], list),
          'coverage and smoke are lists')
@@ -999,21 +1023,66 @@ def _approval_evidence(content):
         smoke.append(approval_policy.SmokeEvidence(
             UnitId.parse(text(item['unit'], 'smoke unit')), ReleaseId.parse(text(item['release'], 'smoke release')),
             text(item['result'], 'smoke result'), tuple(item['platforms'].items()), tuple(item['digests'].items())))
+    proof = None
+    if dev_promotion:
+        section = document[_PROMOTION_SECTION]
+        need(isinstance(section, dict) and set(section) == _PROMOTION_KEYS,
+             'the proof of the DEV promotion has other keys')
+        reading = section['reading']
+        need(isinstance(reading, dict) and set(reading) == _READING_KEYS, 'the DEV reading has other keys')
+        for key in ('run', 'attempt'):
+            need(isinstance(reading[key], str) and _RUN_NUMBER.fullmatch(reading[key]) is not None,
+                 f'the {key} of the DEV reading is not a number')
+        need(type(reading['exit_code']) is int, 'the exit code of the DEV reading is not an integer')
+        need(type(reading['complete']) is bool, 'complete of the DEV reading is not a boolean')
+        need(reading['coherent'] is None or type(reading['coherent']) is bool,
+             'coherent of the DEV reading is not a boolean or null')
+        need(type(section['approval_binds_release']) is bool, 'approval_binds_release is not a boolean')
+        need(isinstance(section['units'], list), 'the units of the DEV promotion are not a list')
+        units = []
+        for item in section['units']:
+            need(isinstance(item, dict) and set(item) == _PROMOTION_UNIT_KEYS,
+                 'a unit of the DEV promotion has other keys')
+            need(isinstance(item['members'], dict), 'the members of a unit of the DEV promotion are not an object')
+            members = []
+            for name, found in item['members'].items():
+                need(isinstance(found, dict) and set(found) == _PROMOTION_MEMBER_KEYS,
+                     'a member of the DEV promotion has other keys')
+                members.append(approval_policy.DevMemberEvidence(
+                    text(name, 'DEV promotion member'), text(found['candidate'], 'DEV candidate digest'),
+                    text(found['stable'], 'DEV stable digest', optional=True),
+                    text(found['hold'], 'DEV hold', optional=True)))
+            units.append(approval_policy.DevUnitEvidence(
+                UnitId.parse(text(item['unit'], 'DEV promotion unit')), text(item['outcome'], 'DEV promotion outcome'),
+                text(item['effects'], 'DEV promotion effects'), tuple(members)))
+        proof = approval_policy.DevPromotionEvidence(
+            Environment(text(section['environment'], 'DEV promotion environment')),
+            ReleaseId.parse(text(section['release'], 'DEV promotion release')),
+            text(section['source_sha'], 'DEV promotion source_sha'),
+            OperationId.parse(text(section['operation'], 'DEV promotion operation')),
+            reading['run'], reading['attempt'], text(reading['conclusion'], 'DEV reading conclusion'),
+            reading['exit_code'], reading['complete'], reading['coherent'], section['approval_binds_release'],
+            tuple(units))
     evidence = approval_policy.ApprovalEvidence(
         ReleaseId.parse(text(document['release'], 'release')), text(document['source_sha'], 'source_sha'),
         text(document['source_run'], 'source_run'), text(document['source_attempt'], 'source_attempt'),
-        tuple(coverage), tuple(smoke))
+        tuple(coverage), tuple(smoke), proof)
     return evidence, document
 
 
 def _policy_report(args, state, started_at, finished_at):
     environment = Environment(args.env)
     policy = approval_policy.policy_for(environment)
+    # The version follows the policy of the environment alone, whatever the outcome of the invocation.
+    promotion = policy is not None and policy.dev_promotion
     return {
-        'record': POLICY_REPORT_RECORD, 'schema_version': POLICY_REPORT_SCHEMA_VERSION,
+        'record': POLICY_REPORT_RECORD,
+        'schema_version': POLICY_REPORT_PROMOTION_SCHEMA_VERSION if promotion else POLICY_REPORT_SCHEMA_VERSION,
         'command': args.command, 'environment': environment.value, 'op_id': str(args.op_id),
         'exit_code': state['code'], 'outcome': OUTCOMES[state['code']], 'decision': state['decision'],
-        'policy': None if policy is None else {'id': policy.policy_id, 'smoke_platforms': list(policy.smoke_platforms)},
+        'policy': None if policy is None else {'id': policy.policy_id, 'smoke_platforms': list(policy.smoke_platforms),
+                                               **({'dev_policies': list(policy.dev_policies)} if promotion else {})},
+        **({'origin': state['origin']} if promotion else {}),
         'release': state['release'], 'plan': state['plan'], 'destination_gates': state['destination'],
         'verifier': state['verifier'], 'evidence': state['evidence'],
         'refusals': [{'gate': item.gate.value, 'detail': item.detail} for item in state['refusals']],
@@ -1039,6 +1108,23 @@ def approve_by_policy(args, *, compose=None, wall_clock=None):
     verifier and never writes); 1 refused by a gate; 2 invocation, configuration or evidence document;
     3 a read or the verifier did not conclude; 70 defect. No exit but 0 follows a write, except a
     read-back that does not match (3).
+
+    The environment chooses the policy, and with it the schema of the evidence document and of the
+    report. A policy that asks for the DEV promotion (HOM; CL-12 recorte DEV §3.2) approves before
+    the copy, when the destination has neither the record nor the images of the release. So the
+    command composes two environments, one after the other, each with its own identity preflight,
+    and every port it calls is of exactly one of them:
+
+    - the origin (DEV): the Release is the original record of DEV, listed with one version and read
+      by the exact identifier; the approval of DEV is read there; the verifier gives TRUST and SCAN
+      by digest in the registry of DEV. What blocks the release comes from the promotion policy of
+      the destination (``precopy_block_reasons``), since no plan of the destination can see the
+      release yet. Everything that needs no verifier is judged here, and a refusal ends the command
+      before the destination is composed;
+    - the destination (HOM): the approval that may already exist, the gates of the destination
+      and, at the end, the only write and its read-back.
+
+    Nothing is read in the destination for the release, and nothing is written in the origin.
     """
     from distroless_factory import composition
     from distroless_factory.adapters.release_codec import encode_release
@@ -1049,18 +1135,22 @@ def approve_by_policy(args, *, compose=None, wall_clock=None):
     environment = Environment(args.env)
     state = {'code': DONE, 'decision': None, 'release': None, 'plan': None, 'destination': None, 'verifier': None,
              'evidence': None, 'refusals': (), 'write': None, 'error': None, 'caller': None,
-             'config_sha256': None, 'policies': []}
+             'config_sha256': None, 'policies': [],
+             'origin': {'environment': Environment.DEV.value, 'caller_arn': None, 'approval': None}}
     try:
+        policy = approval_policy.policy_for(environment)
+        promotion = policy is not None and policy.dev_promotion
         try:
             with open(args.evidence, 'rb') as handle:
                 content = handle.read(MAX_EVIDENCE_BYTES + 1)
-            evidence, document = _approval_evidence(content)
+            evidence, document = _approval_evidence(content, promotion)
         except (OSError, ValueError, IdentityError) as error:
             raise _Stop(INVALID_INVOCATION, 'EVIDENCE', f'--evidence is not an approval evidence: '
                         f'{type(error).__name__}: {error}', error) from error
         state['evidence'] = {'sha256': hashlib.sha256(content).hexdigest(), 'coverage': document['coverage'],
                              'smoke': document['smoke'], 'sources': document['sources']}
-        policy = approval_policy.policy_for(environment)
+        if promotion:
+            state['evidence'][_PROMOTION_SECTION] = document[_PROMOTION_SECTION]
         if policy is None:
             state['refusals'] = (approval_policy.Refusal(approval_policy.ApprovalGate.POLICY,
                                                          f'{environment.value} has no approval policy'),)
@@ -1069,27 +1159,45 @@ def approve_by_policy(args, *, compose=None, wall_clock=None):
         if not isinstance(REVISION, str) or _PINNED_REVISION.fullmatch(REVISION) is None:
             raise _Stop(INVALID_INVOCATION, 'EXECUTOR', 'an approval by policy is written only by a pinned build '
                         'of the package: the revision names the policy that was applied')
-        invocation = composition.Invocation(composition.Command.PLAN, args.config, environment, args.op_id,
-                                            release=args.release)
-        try:
-            composed = compose(invocation)
-        except composition.PreflightRefused as error:
-            state['config_sha256'] = error.config_sha256
-            raise _Stop(INVALID_INVOCATION, 'PREFLIGHT', str(error), error) from error
-        except composition.ConfigurationError as error:
-            state['config_sha256'] = error.config_sha256
-            raise _Stop(INVALID_INVOCATION, 'CONFIGURATION', error.detail, error) from error
+
+        def composition_of(target):
+            """The composition of ``target`` and the ARN of its caller; a refusal is an invalid invocation."""
+            invocation = composition.Invocation(composition.Command.PLAN, args.config, target, args.op_id,
+                                                release=args.release)
+            try:
+                found = compose(invocation)
+            except composition.PreflightRefused as error:
+                state['config_sha256'] = error.config_sha256
+                raise _Stop(INVALID_INVOCATION, 'PREFLIGHT', str(error), error) from error
+            except composition.ConfigurationError as error:
+                state['config_sha256'] = error.config_sha256
+                raise _Stop(INVALID_INVOCATION, 'CONFIGURATION', error.detail, error) from error
+            return found, found.preflight.observed.arn if found.preflight.observed is not None else None
+
+        # The origin is where the Release and its images are: the environment itself, or DEV for a
+        # policy that asks for the DEV promotion. ``composed`` and ``ports`` are always of the origin.
+        origin = Environment.DEV if promotion else environment
+        composed, caller = composition_of(origin)
         ports = composed.ports
         state['config_sha256'] = composed.config_sha256
         state['policies'] = [{'path': item.path, 'sha256': item.sha256} for item in composed.policies]
-        state['caller'] = composed.preflight.observed.arn if composed.preflight.observed is not None else None
+        if promotion:
+            state['origin']['caller_arn'] = caller
+        else:
+            state['caller'] = caller
         # The composition is the one of a plan, which reads only. This command writes, so it asks of
         # the configuration what CL-09 §3.3 asks of a command that writes: the real clock and the
         # canonical keys. Checked before any read of a record.
         if composed.configuration.clock != 'system' or composed.configuration.records.base_prefix != '':
             raise _Stop(INVALID_INVOCATION, 'CONFIGURATION',
                         "an approval by policy needs clock 'system' and base_prefix ''")
-        ref = _release_ref(args.release, tuple(ports.policies.accepted_producers()))
+        producers = tuple(ports.policies.accepted_producers())
+        ref = _release_ref(args.release, producers)
+        if promotion and ref.release_id not in ports.releases.release_ids(ref.producer):
+            # The listing is the one of the plan: every record of the producer has exactly one
+            # version, or the read does not conclude. The Release read next is that original one.
+            raise _Stop(INVALID_INVOCATION, 'RELEASE',
+                        f'--release {args.release}: no Release is registered for this identifier')
         registered = ports.releases.release_record(ref)
         if registered is None:
             raise _Stop(INVALID_INVOCATION, 'RELEASE',
@@ -1107,25 +1215,64 @@ def approve_by_policy(args, *, compose=None, wall_clock=None):
             'digests': {image.artifact: image.digest for image in release.images},
             'source_run': source_run, 'source_attempt': source_attempt,
             'release_sha256': hashlib.sha256(encode_release(release, registered.provenance)).hexdigest()}
-        existing = ports.releases.approval_record(ref, environment)
-        if existing is not None:
-            # Create-once: the release is approved already, by whoever wrote that record. Nothing is
-            # judged and nothing is written again.
-            state['decision'] = ALREADY_APPROVED
-            state['write'] = {'outcome': None, 'detail': 'an approval of this release already exists',
-                              'read_back': {'approver': existing.approver,
-                                            'approved_at': _instant(existing.approval.approved_at)}}
-            raise _Stop(DONE, 'ALREADY_APPROVED', 'an approval of this release already exists')
-        plan = plan_promotion(ports, environment, args.op_id, requested=ref)
-        mine = [item for item in plan.decisions if item.release == ref]
-        reasons = tuple(mine[0].reasons) if len(mine) == 1 else ()
-        state['plan'] = {'status': plan.status.value,
-                         'release_status': mine[0].status.value if len(mine) == 1 else None,
-                         'reasons': [reason.value for reason in reasons]}
-        checks = composed.destination()
+
+        def already_approved(records):
+            """End the command, with no write, when ``records`` already has the approval of this release."""
+            existing = records.approval_record(ref, environment)
+            if existing is not None:
+                # Create-once: the release is approved already, by whoever wrote that record. Nothing is
+                # judged and nothing is written again.
+                state['decision'] = ALREADY_APPROVED
+                state['write'] = {'outcome': None, 'detail': 'an approval of this release already exists',
+                                  'read_back': {'approver': existing.approver,
+                                                'approved_at': _instant(existing.approval.approved_at)}}
+                raise _Stop(DONE, 'ALREADY_APPROVED', 'an approval of this release already exists')
+
+        origin_approver = None
+        if not promotion:
+            records, destination = ports.releases, composed.destination
+            already_approved(records)
+            plan = plan_promotion(ports, environment, args.op_id, requested=ref)
+            mine = [item for item in plan.decisions if item.release == ref]
+            reasons = tuple(mine[0].reasons) if len(mine) == 1 else ()
+            state['plan'] = {'status': plan.status.value,
+                             'release_status': mine[0].status.value if len(mine) == 1 else None,
+                             'reasons': [reason.value for reason in reasons]}
+        else:
+            # The approval of the origin, read there. Its absence and its approver are judged by the
+            # rule, with everything else that needs no verifier, before the destination is composed.
+            approved = ports.releases.approval_record(ref, origin)
+            if approved is not None:
+                origin_approver = approved.approver
+                state['origin']['approval'] = {'approver': approved.approver,
+                                               'approved_at': _instant(approved.approval.approved_at)}
+            # No plan of the destination can see the release before the copy: the reasons are the
+            # ones its promotion policy already gives. The plan section has no status of a plan.
+            reasons = approval_policy.precopy_block_reasons(ports.policies.promotion(environment), release,
+                                                            producers, ports.policies.quarantined())
+            state['plan'] = {'status': None, 'release_status': None, 'reasons': [reason.value for reason in reasons]}
+            early = approval_policy.decide(environment, release, source_run, source_attempt, reasons, None, evidence,
+                                           origin_approver=origin_approver)
+            refused = [item for item in early.refusals if item.detail != approval_policy.NOT_EVALUATED]
+            if refused:
+                state['refusals'], state['decision'] = early.refusals, POLICY_REFUSED
+                raise _Stop(DECLINED, 'REFUSED', 'refused before the verifier: '
+                            + '; '.join(f'{item.gate.value}: {item.detail}' for item in refused))
+            # Only now the destination: its identity, the approval it may already have, its gates.
+            target, state['caller'] = composition_of(environment)
+            if target.configuration.clock != 'system' or target.configuration.records.base_prefix != '':
+                raise _Stop(INVALID_INVOCATION, 'CONFIGURATION',
+                            "an approval by policy needs clock 'system' and base_prefix ''")
+            if target.config_sha256 != composed.config_sha256 or tuple(target.policies) != tuple(composed.policies):
+                raise _Stop(INVALID_INVOCATION, 'CONFIGURATION',
+                            'the origin and the destination do not read the same configuration and policies')
+            records, destination = target.ports.releases, target.destination
+            already_approved(records)
+        checks = destination()
         passed = gates_passed(checks)
         state['destination'] = _gates(checks, passed)
-        before = approval_policy.decide(environment, release, source_run, source_attempt, reasons, None, evidence)
+        before = approval_policy.decide(environment, release, source_run, source_attempt, reasons, None, evidence,
+                                        origin_approver=origin_approver)
         waiting = [item for item in before.refusals if item.detail != approval_policy.NOT_EVALUATED]
         if waiting or passed is not True:
             # A fact that needs no verifier already refuses: the verifier does not run.
@@ -1152,7 +1299,7 @@ def approve_by_policy(args, *, compose=None, wall_clock=None):
         results = []
         for image in release.images:
             try:
-                found = ports.verifier.verify(environment, ref.producer, image)
+                found = ports.verifier.verify(origin, ref.producer, image)
             except VerifierEvidenceError as refused:
                 # The barrier of CL-09 §9.9 refused the call: nothing was verified, nothing is approved.
                 raise _Stop(NOT_CONCLUDED, 'VERIFIER', f'the barrier of the verifier refused the call: {refused}',
@@ -1163,17 +1310,17 @@ def approve_by_policy(args, *, compose=None, wall_clock=None):
         state['verifier'] = [{'gate': item.gate.value, 'artifact': item.artifact, 'digest': item.digest,
                               'status': item.status.value} for item in results]
         decision = approval_policy.decide(environment, release, source_run, source_attempt, reasons,
-                                          tuple(results), evidence)
+                                          tuple(results), evidence, origin_approver=origin_approver)
         state['refusals'] = decision.refusals
         if not decision.approved:
             state['decision'] = POLICY_REFUSED
             raise _Stop(DECLINED, 'REFUSED', '; '.join(f'{item.gate.value}: {item.detail}'
                                                        for item in decision.refusals))
-        approver = f'policy:{decision.policy_id}@{REVISION}'
+        approver = approval_policy.policy_approver(decision.policy_id, REVISION)
         approval = Approval(ref, environment, args.approved_at)
-        outcome = ports.releases.create_approval(approval, approver)
+        outcome = records.create_approval(approval, approver)
         state['write'] = {'outcome': outcome.value, 'detail': None, 'read_back': None}
-        record = ports.releases.approval_record(ref, environment)
+        record = records.approval_record(ref, environment)
         if record is None or record.approval != approval or record.approver != approver:
             raise _Stop(NOT_CONCLUDED, 'READ_BACK', 'the read-back does not match the approval written')
         state['decision'] = APPROVED
