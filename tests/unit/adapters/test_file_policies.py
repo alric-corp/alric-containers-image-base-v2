@@ -170,12 +170,23 @@ class MatrixSTests(unittest.TestCase):
             self.assertEqual(source.reads, [DEV_FILE])
 
     def test_s03_an_invalid_hom_file_also_stops_a_dev_invocation(self):
-        source = MemoryPolicySource({**INITIAL_DOCUMENTS, HOM_FILE: INITIAL_DOCUMENTS[HOM_FILE].replace(
-            b'"soak_hours": 6', b'"soak_hours": 0')})
-        with self.assertRaises(PolicyConfigurationError) as caught:
-            FilePolicies(source)
-        self.assertEqual((caught.exception.code, caught.exception.name, caught.exception.field),
-                         (C.SOAK_OUT_OF_RANGE, HOM_FILE, '/soak_hours'))
+        # Zero is valid in HOM since D51 (#233): the invalid values are the two outside the range.
+        for value in (b'-1', b'8761'):
+            with self.subTest(soak_hours=value):
+                invalid = INITIAL_DOCUMENTS[HOM_FILE].replace(b'"soak_hours": 0', b'"soak_hours": ' + value)
+                self.assertNotEqual(invalid, INITIAL_DOCUMENTS[HOM_FILE])
+                with self.assertRaises(PolicyConfigurationError) as caught:
+                    FilePolicies(MemoryPolicySource({**INITIAL_DOCUMENTS, HOM_FILE: invalid}))
+                self.assertEqual((caught.exception.code, caught.exception.name, caught.exception.field),
+                                 (C.SOAK_OUT_OF_RANGE, HOM_FILE, '/soak_hours'))
+
+    def test_s03_the_published_hom_file_is_the_document_of_the_contract_disabled_and_with_no_soak(self):
+        # The file every invocation reads, DEV included, against the bytes CL-08 §5.4 gives for it.
+        published = (Path(__file__).resolve().parents[3] / 'policies' / HOM_FILE).read_bytes()
+        self.assertEqual(published, INITIAL_DOCUMENTS[HOM_FILE])
+        self.assertEqual(hashlib.sha256(published).hexdigest(), INITIAL_SHA256[HOM_FILE])
+        policy = decode_promotion(HOM_FILE, HOM, published)
+        self.assertEqual(policy, PromotionPolicy(HOM, False, (), timedelta(0)))
 
     def test_s04_the_snapshot_survives_an_emptied_source(self):
         policies, source = self.build(with_quarantine(DIGEST_A))
@@ -222,7 +233,7 @@ class MatrixSTests(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(TypeError):
                     policies.promotion(value)
-        self.assertEqual(policies.promotion(HOM), PromotionPolicy(HOM, False, (), timedelta(hours=6)))
+        self.assertEqual(policies.promotion(HOM), PromotionPolicy(HOM, False, (), timedelta(0)))   # 6 h until D51
         self.assertEqual('DEV', DEV)    # why the explicit isinstance is needed (F16)
 
     def test_s07_defects_of_the_source(self):

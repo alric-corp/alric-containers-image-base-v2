@@ -6,7 +6,8 @@ absent name. It models the source contract only and proves nothing about the dis
 reader, which ``tests/unit/drivers/test_policy_files.py`` covers.
 
 The four initial documents are the exact bytes of CL-08 §5.4, §6.4 and §7.5;
-``INITIAL_SHA256`` holds the digests the contract gives for them. ``documents_for(world)``
+``INITIAL_SHA256`` holds the digests the contract gives for them. The HOM document is the
+one of the amendment of 2026-11-21 (D51, #233): no soak. ``documents_for(world)``
 writes the policies, producers and quarantine of a ``usecase_fakes.World`` as V2 policy
 files, with the soak in whole hours.
 """
@@ -43,7 +44,7 @@ HOM_DOCUMENT = (
     b'  "environment": "HOM",\n'
     b'  "enabled": false,\n'
     b'  "units": [],\n'
-    b'  "soak_hours": 6\n'
+    b'  "soak_hours": 0\n'
     b'}\n'
 )
 PRODUCERS_DOCUMENT = (
@@ -76,7 +77,7 @@ INITIAL_DOCUMENTS = {
 INITIAL_SIZES = {DEV_FILE: 264, HOM_FILE: 129, PRODUCERS_FILE: 213, QUARANTINE_FILE: 69}
 INITIAL_SHA256 = {
     DEV_FILE: '12ec6e5d8412087e53cd4b4d34eb94c764fe79c512169b63e7e2395b147ed7e4',
-    HOM_FILE: 'f10f02fe653f469a443c4da26864e8a65fa83d167370af59940cfae8e160fa14',
+    HOM_FILE: 'e13de55704209eebdbe28398331fff575951366169db931eca9e4c658dd06494',
     PRODUCERS_FILE: 'b8c78a184efd990752d522799e2ae444efb85a8aede40936af351dc4ea92794d',
     QUARANTINE_FILE: '00266fda6755350f4e0c3660478a16489fa9db2f9af143c260aadf4319198506',
 }
