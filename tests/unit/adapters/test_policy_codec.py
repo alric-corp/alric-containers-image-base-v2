@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import unittest
+from unittest import mock
 
 from distroless_factory.adapters.file_policies import (
     PRODUCERS_FILE, QUARANTINE_FILE, FilePolicies,
@@ -480,6 +481,15 @@ class MatrixPTests(PolicyCase):
             with self.subTest(environment=environment, hours=hours):
                 policy = decode_promotion(f'promotion/{environment}.json', environment, make(soak_hours=hours))
                 self.assertEqual(policy.soak, timedelta(hours=hours))
+
+    def test_p15_below_a_floor_of_the_model_the_codec_refuses_by_itself(self):
+        # No environment has a floor since D51, so the 0-to-ceiling guard and the comparison with the model's
+        # floor accept the same hours today. This holds the second one: were a floor to return, the codec
+        # answers SOAK_OUT_OF_RANGE at /soak_hours and does not leave the refusal to the model's constructor.
+        with mock.patch.object(Environment, 'minimum_soak', new=property(lambda self: timedelta(hours=6))):
+            self.hom_refused(hom(soak_hours=5), C.SOAK_OUT_OF_RANGE, '/soak_hours')
+            self.assertEqual(decode_promotion(HOM_FILE, HOM, hom(soak_hours=6)).soak, timedelta(hours=6))
+        self.assertEqual(Environment.HOM.minimum_soak, timedelta(0))
 
     def test_p16_soak_is_not_an_integer(self):
         for value in (True, False, '6', None, [6]):
