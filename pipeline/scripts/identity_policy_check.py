@@ -49,7 +49,10 @@ import re
 import subprocess
 import sys
 
-MATRIX = 'policies/identity/matriz-identidades-autonomia.json'
+# Outside policies/ on purpose: that folder is the closed set of CL-08 policy files, and the promotion
+# provenance compares the whole folder (tests/contracts/test_policies_directory_closed.py). A --base-ref
+# older than this location has no matrix at this path: the check exits 2 and reads no other path.
+MATRIX = 'pipeline/identity/matriz-identidades-autonomia.json'
 WORKFLOWS = '.github/workflows'
 HOM = 'HOM'
 
