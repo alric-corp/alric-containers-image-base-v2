@@ -1001,35 +1001,85 @@ class ChainEdgeTests(Case):
                        'PREVIOUS_STATE_MISMATCH', 'SOURCE_SHA_MISMATCH', 'WORKFLOW_MISMATCH')
         self.assertEqual(counted(result), (4, 3, 0, 1, 0))
 
-    def test_every_combination_of_what_the_nine_stages_may_say(self):
-        """The oracle is written apart from the core: the chain is proven up to the first result that is not a success."""
+    def combinations(self):
+        """Each stage in its three kinds, and the report of the core for the results one combination gives.
+
+        A combination is one letter for each stage: - no result, S a success, F a failure, U a result that was
+        not read back. The plan is the same in every combination, so it is read once, as orchestrate reads it;
+        the tests that use this compare the two on what they enumerate.
+        """
         results = proven(ALPHA)
         kinds = {'S': lambda found, name, at: found, 'F': failed, 'U': unknown}
-        count = len(STAGES)
-        self.assertEqual(count, 9)
         variants = {(index, kind): change(results, 'alpha', STAGES[index])[index]
-                    for index in range(count) for kind, change in kinds.items()}
+                    for index in range(len(STAGES)) for kind, change in kinds.items()}
+        read = core.read_plan(ONE)
+        given = lambda combination: [variants[index, kind] for index, kind in enumerate(combination) if kind != '-']
+        return given, lambda combination: core._report(read, core.read_results(document(given(combination)), read))
+
+    def as_the_oracle_says(self, combination, found):
+        """The oracle is written apart from the core: the chain is proven up to the first result that is not a success."""
+        count = len(STAGES)
+        first = next((index for index, kind in enumerate(combination) if kind != 'S'), count)
+        expected = ['PROVEN'] * first + [
+            {'-': 'NOT_STARTED', 'F': 'FAILED', 'U': 'UNKNOWN'}[kind] if index == first
+            else ('NOT_STARTED' if kind == '-' else 'UNKNOWN')
+            for index, kind in enumerate(combination) if index >= first]
+        entry = found['units'][0]
+        stopped = next((index for index, state in enumerate(expected) if state in ('FAILED', 'UNKNOWN')), None)
+        if first == count:
+            outcome = ('COMPLETE', None, None)
+        elif stopped is None:
+            outcome = ('ACTION_PENDING', None, STAGES[first])
+        else:
+            outcome = ('STOPPED', STAGES[stopped], None)
+        self.assertEqual(([record['state'] for record in entry['stages']], entry['state'],
+                          entry['stop'] and entry['stop']['stage'], entry['next_action'] and entry['next_action']['stage']),
+                         (expected, *outcome), combination)
+        return expected
+
+    def test_every_combination_of_what_the_eight_stages_after_a_proven_build_may_say(self):
+        """With the build proven, the eight stages after it in every combination: 4^8, none left out."""
+        self.assertEqual((len(STAGES), STAGES[0]), (9, 'build'))
+        given, answer = self.combinations()
         checked = 0
-        for combination in itertools.product('-SFU', repeat=count):
-            given = [variants[index, kind] for index, kind in enumerate(combination) if kind != '-']
-            first = next((index for index, kind in enumerate(combination) if kind != 'S'), count)
-            expected = ['PROVEN'] * first + [
-                {'-': 'NOT_STARTED', 'F': 'FAILED', 'U': 'UNKNOWN'}[kind] if index == first
-                else ('NOT_STARTED' if kind == '-' else 'UNKNOWN')
-                for index, kind in enumerate(combination) if index >= first]
-            entry = core.orchestrate(ONE, document(given))['units'][0]
-            found = [record['state'] for record in entry['stages']]
-            stopped = next((index for index, state in enumerate(expected) if state in ('FAILED', 'UNKNOWN')), None)
-            if first == count:
-                outcome = ('COMPLETE', None, None)
-            elif stopped is None:
-                outcome = ('ACTION_PENDING', None, STAGES[first])
-            else:
-                outcome = ('STOPPED', STAGES[stopped], None)
-            self.assertEqual((found, entry['state'], entry['stop'] and entry['stop']['stage'],
-                              entry['next_action'] and entry['next_action']['stage']), (expected, *outcome), combination)
+        for tail in itertools.product('-SFU', repeat=8):
+            combination = ('S',) + tail
+            found = answer(combination)
+            self.as_the_oracle_says(combination, found)
+            if checked % 4099 == 0:     # the plan read once gives the report the public entry gives
+                self.assertEqual(found, core.orchestrate(ONE, document(given(combination))), combination)
             checked += 1
-        self.assertEqual(checked, 4 ** 9)
+        self.assertEqual(checked, 4 ** 8)
+
+    def test_after_a_build_that_is_not_proven_no_later_stage_is_proven_whatever_it_says(self):
+        """The build absent, failed or not read back, and the eight stages after it.
+
+        Not every combination: that is 3 * 4^8 chains that all say the same thing, and it is what took the
+        enumeration of the nine stages beyond the time the hosted run has. Here: every pattern of which later
+        stages have a result (2^8), each with its results all successes, all failures and all not read back;
+        and 4000 seeded combinations of mixed kinds. With the test above, every combination of a proven build.
+        """
+        given, answer = self.combinations()
+        seen = set()
+        for build in '-FU':
+            for present in itertools.product((False, True), repeat=8):
+                for kind in 'SFU':
+                    seen.add((build,) + tuple(kind if there else '-' for there in present))
+        self.assertEqual(len(seen), 3 * (1 + 3 * (2 ** 8 - 1)))
+        chance = random.Random(219)
+        mixed = {(chance.choice('-FU'),) + tuple(chance.choice('-SFU') for _ in range(8)) for _ in range(4000)}
+        self.assertGreater(len(mixed - seen), 3500)
+        for number, combination in enumerate(sorted(seen | mixed)):
+            found = answer(combination)
+            expected = self.as_the_oracle_says(combination, found)
+            self.assertNotIn('PROVEN', expected)
+            entry = found['units'][0]
+            # Nothing is offered but the build itself, and only when it has no result at all and nothing came after it.
+            offered = entry['next_action'] and entry['next_action']['stage']
+            self.assertEqual(offered, 'build' if set(combination) == {'-'} else None, combination)
+            self.assertIsNone(entry['promotion'])
+            if number % 499 == 0:
+                self.assertEqual(found, core.orchestrate(ONE, document(given(combination))), combination)
 
 
 class BatchTests(Case):
