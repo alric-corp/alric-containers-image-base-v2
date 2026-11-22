@@ -80,6 +80,39 @@ class CleanBase(unittest.TestCase):
     def test_cli_exits_two_when_the_base_ref_is_unreadable(self):
         self.assertEqual(run(['--repo-root', str(ROOT), '--base-ref', 'no-such-ref-xyz']), 2)
 
+    def test_the_matrix_is_outside_the_policies_folder(self):
+        # policies/ is the closed set of the CL-08: promote-dev and inspect-dev compare the whole folder with
+        # provenance.policies, so the matrix there stopped every real promotion (#246; reported on #124).
+        self.assertEqual(ipc.MATRIX, 'pipeline/identity/matriz-identidades-autonomia.json')
+        self.assertTrue((ROOT / ipc.MATRIX).is_file())
+        self.assertFalse((ROOT / 'policies' / 'identity').exists())
+
+    def test_cli_exits_two_when_the_base_keeps_the_matrix_only_at_the_old_path(self):
+        # Fail closed: the rules of the base are read at the one path of the matrix, never at a second one.
+        text = (ROOT / ipc.MATRIX).read_text(encoding='utf-8')
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            git = ['git', '-C', scratch, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
+                   '-c', 'commit.gpgsign=false']
+            old = root / 'policies' / 'identity' / 'matriz-identidades-autonomia.json'
+            old.parent.mkdir(parents=True)
+            old.write_text(text, encoding='utf-8')
+            subprocess.run(['git', 'init', '-q', scratch], check=True, capture_output=True)
+            subprocess.run(git + ['add', '.'], check=True, capture_output=True)
+            subprocess.run(git + ['commit', '-q', '-m', 'base'], check=True, capture_output=True)
+            new = root / ipc.MATRIX
+            new.parent.mkdir(parents=True)
+            new.write_text(text, encoding='utf-8')
+            workflows = root / ipc.WORKFLOWS
+            workflows.mkdir(parents=True)
+            for name, body in WORKFLOWS.items():
+                (workflows / name).write_text(body, encoding='utf-8')
+            self.assertEqual(run(['--repo-root', scratch]), 0)
+            self.assertEqual(run(['--repo-root', scratch, '--base-ref', 'HEAD']), 2)
+            subprocess.run(git + ['add', '.'], check=True, capture_output=True)
+            subprocess.run(git + ['commit', '-q', '-m', 'moved'], check=True, capture_output=True)
+            self.assertEqual(run(['--repo-root', scratch, '--base-ref', 'HEAD']), 0)
+
     def test_scan_workflow_reads_triggers_token_and_role(self):
         text = ('on:\n  pull_request:\n    branches: [x]\n  push:\njobs:\n  a:\n    permissions:\n'
                 '      id-token: write\n    steps:\n      - with:\n          role-to-assume: ${{ vars.X }}\n')

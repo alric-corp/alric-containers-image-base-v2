@@ -5,9 +5,11 @@
 | Item | #234 (auditoria e adequação da role existente, por D53 do Owner) |
 | Autora | Kiro Worker W3 |
 | Estado | PROPOSTA para revisão dupla independente; não é aceite, não altera IAM, trust, Terraform, GitHub App nem Environments |
-| Forma legível por máquina | `policies/identity/matriz-identidades-autonomia.json` |
+| Forma legível por máquina | `pipeline/identity/matriz-identidades-autonomia.json` (até 2026-11-22 ficava em `policies/identity/`; ver a nota abaixo) |
 | Verificador | `pipeline/scripts/identity_policy_check.py` (offline) e `build_tests/test_identity_policy_check.py` |
 | Evidência | Derivada da CL-10 §4.6 a §4.10, do código e dos workflows da base `ffafa781`. Não houve leitura do IAM vivo nem de AWS: a inline gravada é conferida só pelo read-back do owner (CL-10 §4.10) |
+
+**Nota de 2026-11-22 (corretivo, #234).** A matriz saiu de `policies/identity/` para `pipeline/identity/`, sem mudar um byte. A pasta `policies/` é o conjunto fechado dos quatro arquivos do CL-08: o `promote-dev.yml` e o `inspect-dev.yml` tiram o SHA-256 de todo arquivo dela e exigem que o `provenance.policies` do relatório seja exatamente essa lista, e a CLI só lista os quatro. Com a matriz ali, toda promoção e toda inspeção real paravam no GO/NO_GO 1, sem escrever (relato no #124). O teste `tests/contracts/test_policies_directory_closed.py` passa a prender o conjunto. Com `--base-ref` num commit anterior à mudança, o verificador sai com 2: ele lê a matriz da base só no caminho atual.
 
 Este documento não cita conta, ARN, nome de role ou de bucket. As classes de recurso usam nomes genéricos. Os `Sid` e os IDs de classe (P-1, X-1, TE-3 e outros) são os da CL-10, já públicos no repositório.
 
