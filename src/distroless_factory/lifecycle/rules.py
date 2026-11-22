@@ -179,7 +179,8 @@ def evaluate(release: Release, approval: Approval | None, observations: tuple[Un
              superseded: tuple[tuple[UnitId, OperationId, ReleaseRef], ...] | None = None) -> EligibilityDecision:
     """Decide release selection, preserving global authorization and local DEV isolation.
 
-    Approval is admission to DEV validation soak or HOM's DEV-stable soak.
+    Approval is admission to DEV validation soak or HOM's DEV-stable soak. No
+    environment has a soak floor (D51): with a soak of zero nothing waits.
     ``resume`` is an already verified manual authorization, not a request to
     bypass time, identity, quarantine or watermark checks.
     DEV remains selectable if at least one complete unit is eligible and there
