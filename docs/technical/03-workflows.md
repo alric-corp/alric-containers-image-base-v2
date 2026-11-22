@@ -18,6 +18,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `sign-dev.yml` | `Sign DEV (keyless, manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim (AWS e Sigstore) | ECR (assinaturas e attestations como referrers) |
 | `release-register-dev.yml` | `Factory - Registro de release DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (registro da Release) |
 | `approve-dev.yml` | `Factory - Aprovação de release DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (aprovação) |
+| `approve-policy-dev.yml` | `Factory - Aprovação de release DEV por política` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (aprovação) |
 | `promote-dev.yml` | `Promote DEV (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (recibos, estados) e ECR (tag `stable`) |
 | `inspect-dev.yml` | `Factory - Inspeção DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não (só leitura) |
 | `health-collect-dev.yml` | `Factory - Saúde DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código; ver 3.9 |
@@ -273,6 +274,59 @@ dos registrados. **Artifact:** `factory-v2-dev-approve-reports-r<run>-a<tentativ
 variables FACTORY_V2_OWNER_ACTOR_ID and FACTORY_V2_OWNER_LOGIN must be set`; `dispatch on
 refs/heads/develop, not on ...`; saída da CLI recusando digests que não são os da Release.
 
+### 3.5.1 `approve-policy-dev.yml`: aprovação por política (D20, D51; #219)
+
+**Propósito.** Grava a aprovação de uma Release do DEV sem pessoa e sem conferência de ator: a
+autorização são os gates. O contrato é a CL-12 recorte DEV §3.1. O `approve-dev.yml` (mecanismo A)
+continua no repositório até a retirada prevista na D51 (P4 b), que é outra entrega.
+
+| Input | Obrigatório | Regra |
+| --- | --- | --- |
+| `sha` | sim | head de `develop` |
+| `release` | sim | `r<run>-a<tentativa>` |
+| `units` | sim | as unidades da Release, separadas por um espaço |
+| `smoke_runs` | sim | um `UNIDADE=r<run>-a<tentativa>` por unidade: o run do `consumer-smoke-dev` |
+| `window`, `config_sha256` | sim | os da configuração operacional, como no `promote-dev` |
+
+**Gatilho.** Só `workflow_dispatch`, como em todo workflow que assume a role: a cadeia o inicia por
+dispatch, e uma recuperação também. Sem `workflow_call` e sem agendamento. **Permissões.** `contents: read`, `id-token: write` e `actions: read`
+(os runs e os artifacts das evidências, e o `run_started_at` deste run, que é o instante da
+aprovação). **Concorrência:** `factory-v2-destination-DEV`, sem cancelar run em andamento.
+
+**Ordem, e nada é escrito antes do último passo.**
+
+1. Lê do GitHub, pelo run e pela tentativa exatos, o run de build da Release com o artifact
+   `scan-evidence-<tentativa>`, e o run do consumer smoke de cada unidade com o resumo e os
+   relatórios por plataforma. O `pipeline/scripts/approval_evidence_dev.py` monta o documento de
+   evidências, ou para o job se um run não for o que tem de ser.
+2. `approve-by-policy --before-verifier`: relê a Release; se a aprovação já existe, o job termina
+   sem escrever; o `plan` tem de bloquear a Release só pela aprovação ausente; os gates do destino
+   têm de passar; cobertura e consumer smoke têm de valer para os digests do registro. O relatório
+   desta invocação é então conferido contra o run (commit, versão, configuração, arquivos de
+   `policies/`, operação e release). Se não confere, o job para aqui, antes da pré-busca, do
+   verificador e da escrita.
+3. Pré-busca dos layouts desses digests para o verificador (opção B), com o passo do `promote-dev`.
+4. `approve-by-policy`: as mesmas conferências de novo, TRUST e SCAN do verificador da CL-14 em
+   cada digest de cada membro e, só então, a aprovação, criação única e relida.
+
+**Passos compartilhados.** A CLI pinada, o read-back, o SDK, a configuração e os perfis, as
+ferramentas do verificador, a prova do namespace sem rede e a pré-busca são extraídos do
+`promote-dev.yml` do mesmo commit, pelo nome exato do passo, e rodam como estão.
+
+**Escreve.** Só a aprovação. O aprovador gravado é `policy:approval-DEV-1@<revisão do pacote>`.
+**Artifact:** `factory-v2-dev-approve-policy-reports-r<run>-a<tentativa>` (90 dias), só a cópia
+sem conta, role e bucket.
+
+**O que não cobre.** Os arquivos lidos são o que o GitHub serviu para aqueles runs. A tabela de
+gates de rota está no script de evidências e é amarrada ao workflow de build por um teste de
+contrato. Sem a opção B (`FACTORY_V2_DEV_OPTION_B`), o verificador não conclui e nada é aprovado.
+O `promote-dev` não muda e confere TRUST e SCAN de novo.
+
+**Falhas comuns.** `approval evidence refused: ...` (um run não é o do workflow, da branch, da
+tentativa ou da conclusão esperados); `p1-ready: the report is not of this run: policies` (a pasta
+`policies/` do commit tem um arquivo que a CLI não lista, e nada foi escrito); `approve-by-policy --before-verifier ended with exit 1
+(REFUSED)` (o relatório lista o gate e o motivo); `no approval by this run` no veredito.
+
 ## 3.6 `promote-dev.yml`: promoção em DEV
 
 **Propósito.** Executa, num só job, quatro invocações da CLI, cada uma só depois de ver o
@@ -407,14 +461,14 @@ Ver o capítulo 9. Resumo: `push` e `pull_request` em `develop`, um job em Pytho
 | Recurso | Lido por | Escrito por |
 | --- | --- | --- |
 | Repositório Wolfi público, imagens `apko` e `melange` | `build-scan-publish-dev` | ninguém aqui |
-| ECR `image-base-<membro>`: imagem por digest | `build` (read-back), `sign`, `register`, `promote`, `inspect`, `health` | `build` (publish) |
-| ECR: referrers (assinatura e attestations) | `sign` (read-back), `promote` (verificador) | `sign` |
+| ECR `image-base-<membro>`: imagem por digest | `build` (read-back), `sign`, `register`, `approve-policy` (verificador), `promote`, `inspect`, `health` | `build` (publish) |
+| ECR: referrers (assinatura e attestations) | `sign` (read-back), `approve-policy` e `promote` (verificador) | `sign` |
 | ECR: tag `stable` | `promote`, `inspect`, `health` | `promote` |
-| S3 de registros: Release | `approve`, `promote`, `inspect`, `health` | `register` |
-| S3 de registros: aprovação | `promote`, `inspect`, `health` | `approve` |
-| S3 de registros: recibos e estados | `promote`, `inspect`, `health` | `promote` |
-| Rekor público | `promote` (verificação) | `sign` |
-| Artifacts do GitHub Actions | `sign` e `register` (do run de build) | todos, ao fim |
+| S3 de registros: Release | `approve`, `approve-policy`, `promote`, `inspect`, `health` | `register` |
+| S3 de registros: aprovação | `approve-policy`, `promote`, `inspect`, `health` | `approve`, `approve-policy` |
+| S3 de registros: recibos e estados | `approve-policy` (plano), `promote`, `inspect`, `health` | `promote` |
+| Rekor público | `approve-policy` e `promote` (verificação) | `sign` |
+| Artifacts do GitHub Actions | `sign` e `register` (do run de build), `approve-policy` (do run de build e dos runs do consumer smoke) | todos, ao fim |
 
 O teste `tests/contracts/test_workflow_inventory.py` confere que cada job com
 `id-token: write` está listado no inventário da CL-09 §10.6 e que os escritores de DEV estão

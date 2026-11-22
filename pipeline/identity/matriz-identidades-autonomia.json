@@ -72,8 +72,8 @@
      "needs": {"P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:PutImage"], "P-4b": ["ecr:BatchCheckLayerAvailability", "ecr:CompleteLayerUpload", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart"], "P-4c": ["ecr:GetDownloadUrlForLayer"], "X-1": ["ecr:GetAuthorizationToken"]}},
     {"id": "release_register", "env": "DEV", "read_only": false, "status": "DEV completo", "workflows": ["release-register-dev.yml"],
      "needs": {"P-1": ["s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-3": ["s3:PutObject"]}},
-    {"id": "approve_dev", "env": "DEV", "read_only": false, "status": "DEV completo", "workflows": ["approve-dev.yml"],
-     "needs": {"P-1": ["s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-3": ["s3:PutObject"]}},
+    {"id": "approve_dev", "env": "DEV", "read_only": false, "status": "DEV completo; dois mecanismos ate a fatia 1b da #219: aprovador humano (approve-dev.yml) e politica (approve-policy-dev.yml, que tambem le o destino e as imagens para TRUST e SCAN)", "workflows": ["approve-dev.yml", "approve-policy-dev.yml"],
+     "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-3": ["s3:PutObject"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"], "P-4c": ["ecr:GetDownloadUrlForLayer"]}},
     {"id": "promote_dev", "env": "DEV", "read_only": false, "status": "DEV completo", "workflows": ["promote-dev.yml"],
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-3": ["s3:PutObject"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:PutImage"], "P-4c": ["ecr:GetDownloadUrlForLayer"]}},
     {"id": "approve_hom", "env": "HOM", "read_only": false, "status": "PENDENTE (#41): sem workflow, sem classe na role; a RG-4 da CL-10 proibe ARN HOM na inline DEV", "workflows": [], "needs": {}},
@@ -92,6 +92,7 @@
   ],
   "workflows": [
     {"file": "approve-dev.yml", "function": "approve_dev", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
+    {"file": "approve-policy-dev.yml", "function": "approve_dev", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "build-scan-publish-dev.yml", "function": "build_publish", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "ci.yml", "function": "independent_verification", "triggers": ["pull_request", "push"], "id_token": false, "assumes_role": false},
     {"file": "consumer-smoke-dev.yml", "function": "consumer_smoke", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},

@@ -68,8 +68,10 @@ NAMES = re.compile(r'`[a-z0-9][a-z0-9-]*`(?:(?:, | e )`[a-z0-9][a-z0-9-]*`)*')
 # The amendment of 2026-11-13 (#158) adds health-collect-dev, whose identity can write: it reads
 # only by its code and its tests (the guard of AWS operations), not by IAM.
 # The amendment of 2026-11-19 (#210, D15) adds the readers outside the group: consumer-smoke-dev.
+# The amendment of 2026-11-20 (#219, D20 and D51) adds a writer: approve-policy-dev.
 STATED = ('factory-v2-destination-DEV',
-          ('promote-dev', 'release-register-dev', 'sign-dev', 'build-scan-publish-dev', 'approve-dev'),
+          ('promote-dev', 'release-register-dev', 'sign-dev', 'build-scan-publish-dev', 'approve-dev',
+           'approve-policy-dev'),
           ('ki08-s3-conformance', 'ki10-ecr-conformance', 'ki11-ecr-model-conformance'),
           ('inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev'),
           ('consumer-smoke-dev',))
@@ -223,7 +225,8 @@ class WorkflowInventoryTests(unittest.TestCase):
         _, inside, outside, readers, outside_readers = contract_inventory(self.contract)
         self.assertEqual(sorted(writers), sorted(inside + outside + readers + outside_readers))
         self.assertEqual({job for jobs in writers.values() for job in jobs},
-                         {'promote-dev', 'register-release', 'sign', 'publish', 'approve-dev', 'conformance',
+                         {'promote-dev', 'register-release', 'sign', 'publish', 'approve-dev', 'approve-policy-dev',
+                          'conformance',
                           'inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev', 'smoke'})
 
     def test_a_listed_writer_that_disappears_fails(self):
