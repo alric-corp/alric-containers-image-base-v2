@@ -13,6 +13,7 @@ environment fails there, instead of passing on a shared fake.
 """
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -1181,6 +1182,82 @@ class HomDestinationTests(HomCase):
         self.assert_nothing_written()
 
 
+class HomOverTheRecordsAdapterTests(HomCase):
+    """The same command over ``S3ReleaseRecords`` and the S3 model, one bucket per environment.
+
+    What is real here: the adapter, its keys and its create-once over the model of S3. The classes above
+    use records bound by hand; this one shows the binding they imitate. Still no AWS and no HOM.
+    """
+
+    RELEASE_KEY, DEV_APPROVAL_KEY = 'v2/DEV/releases/100-10/r100-a1.json', 'v2/DEV/approvals/100-10/r100-a1.json'
+    HOM_APPROVAL_KEY = 'v2/HOM/approvals/100-10/r100-a1.json'
+
+    def setUp(self):
+        super().setUp()
+        from distroless_factory.adapters.s3_releases import S3ReleaseRecords
+        from tests.reference_s3.model import FakeBucket
+        from tests.unit.adapters.model_transport import ModelTransport
+        self.buckets = {environment: FakeBucket(page_size=1) for environment in (DEV, HOM)}
+        adapters = {environment: S3ReleaseRecords(ModelTransport(bucket), environment)
+                    for environment, bucket in self.buckets.items()}
+        self.dev, self.hom = World(), World()
+        self.dev.ports = replace(self.dev.ports, releases=adapters[DEV])
+        self.hom.ports = replace(self.hom.ports, releases=adapters[HOM])
+        self.assertEqual(adapters[DEV].create_release(self.candidate, dict(PROVENANCE)), CreateOutcome.CREATED)
+        self.assertEqual(adapters[DEV].create_approval(Approval(self.candidate.ref, DEV, DEV_APPROVED_AT), APPROVER),
+                         CreateOutcome.CREATED)
+        self.before = self.stored(DEV)
+        self.assertEqual(sorted(self.before), [self.DEV_APPROVAL_KEY, self.RELEASE_KEY])
+
+    def stored(self, environment):
+        """{key: the bytes of every version} of the bucket of ``environment``: what was preserved."""
+        return {key: [version.body for version in versions]
+                for key, versions in self.buckets[environment].versions.items()}
+
+    def test_the_approval_lands_once_in_the_key_of_hom_and_the_bucket_of_dev_gains_nothing(self):
+        from distroless_factory.adapters.release_codec import encode_approval
+        code, report, _ = self.run_hom()
+        self.assertEqual((code, report['decision'], report['write']['outcome']), (0, 'APPROVED', 'CREATED'))
+        expected = encode_approval(Approval(self.candidate.ref, HOM, NOW.replace(hour=11, minute=59)), HOM_APPROVER)
+        self.assertEqual(self.stored(HOM), {self.HOM_APPROVAL_KEY: [expected]})
+        self.assertEqual(self.buckets[HOM].get_object(self.HOM_APPROVAL_KEY).body, expected)
+        self.assertEqual(self.stored(DEV), self.before)
+        # The report names the bytes of the original record: the SHA-256 is of what DEV stores.
+        self.assertEqual(report['release']['release_sha256'],
+                         hashlib.sha256(self.buckets[DEV].get_object(self.RELEASE_KEY).body).hexdigest())
+        self.assertEqual(report['origin']['approval']['approver'], APPROVER)
+        # A second run finds the approval of HOM: no second version, in either bucket.
+        code, report, _ = self.run_hom()
+        self.assertEqual((code, report['decision']), (0, 'ALREADY_APPROVED'))
+        self.assertEqual((self.stored(HOM), self.stored(DEV)), ({self.HOM_APPROVAL_KEY: [expected]}, self.before))
+
+    def test_a_refusal_leaves_both_buckets_as_they_were(self):
+        self.dev.policy[HOM] = PromotionPolicy(HOM, False, (GO, PY), HOM.minimum_soak)
+        code, report, _ = self.run_hom()
+        self.assertEqual((code, report['decision'], self.composed()), (1, 'REFUSED', [DEV]))
+        self.assertEqual((self.stored(HOM), self.stored(DEV)), ({}, self.before))
+
+    def test_a_record_of_dev_with_a_second_version_is_not_the_original_and_nothing_is_approved(self):
+        # Something wrote over the record of DEV without the create-once condition. The listing, the same
+        # one of the plan, asks for exactly one version under each key: the read does not conclude.
+        self.buckets[DEV].put_object(self.RELEASE_KEY, self.before[self.RELEASE_KEY][0])
+        code, report, _ = self.run_hom()
+        self.assertEqual((code, report['outcome'], report['decision'], report['release']),
+                         (3, 'NOT_CONCLUDED', None, None))
+        self.assertIn('RecordIntegrityError', report['error']['detail'])
+        self.assertIn('one non-null object version', report['error']['detail'])
+        self.assertEqual((self.composed(), self.stored(HOM)), ([DEV], {}))
+
+    def test_an_approval_of_hom_with_other_bytes_already_there_is_never_overwritten(self):
+        from distroless_factory.adapters.release_codec import encode_approval
+        other = encode_approval(Approval(self.candidate.ref, HOM, NOW), 'owner-login:1')
+        self.buckets[HOM].put_object(self.HOM_APPROVAL_KEY, other, if_none_match=True)
+        code, report, _ = self.run_hom()
+        self.assertEqual((code, report['decision'], report['write']['read_back']['approver']),
+                         (0, 'ALREADY_APPROVED', 'owner-login:1'))
+        self.assertEqual(self.stored(HOM), {self.HOM_APPROVAL_KEY: [other]})
+
+
 class HomInvocationTests(HomCase):
     def test_a_release_that_is_not_in_the_listing_of_dev_or_has_no_record_is_an_invalid_invocation(self):
         code, report, _ = self.run_hom(release_text='r777-a1')
@@ -1348,6 +1425,7 @@ class HomEvidenceDocumentTests(HomCase):
         }
         for name, content in cases.items():
             with self.subTest(case=name):
+                self.dev, self.hom = side(DEV, self.candidate, APPROVER), side(HOM)
                 self.assertNotEqual(content, raw)
                 self.assert_not_an_evidence(content)
 
