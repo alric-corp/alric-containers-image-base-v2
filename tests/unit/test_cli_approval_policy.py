@@ -738,6 +738,19 @@ class HomApprovedTests(HomCase):
         self.assertEqual(self.dev.records[self.candidate.ref, DEV].approver, APPROVER)
         self.assertEqual((self.dev.writes(), self.hom.writes()), ([], []))
 
+    def test_the_record_written_is_the_one_the_contract_shows_to_the_promotion(self):
+        # CL-12 recorte DEV §3.2 shows the bytes of the approval of HOM to whoever reads it before the copy.
+        from distroless_factory.adapters.release_codec import encode_approval
+        self.run_hom()
+        (_, approval, approver), = calls_of(self.hom, 'ReleaseRecords.create_approval')
+        written = encode_approval(approval, approver).decode('ascii')
+        contract = (ROOT / 'docs/engineering/registros-release-cl-12-recorte-dev.md').read_text(encoding='utf-8')
+        section = contract[contract.index('### 3.2 '):contract.index('## 4. ')]
+        self.assertEqual([line for line in section.splitlines() if line.startswith('{"approved_at"')], [written])
+        self.assertEqual(cli.approval_policy.parse_policy_approver(approver), ('approval-HOM-1', REVISION))
+        self.assertEqual(cli.approval_policy.parse_policy_approver(approver)[0],
+                         cli.approval_policy.policy_for(HOM).policy_id)
+
     def test_each_read_and_the_write_are_of_the_environment_they_belong_to(self):
         self.run_hom()
         self.assertEqual(self.composed(), [DEV, HOM])
