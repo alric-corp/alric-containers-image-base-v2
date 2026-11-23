@@ -130,7 +130,8 @@ def recipe_packages(member):
     top-level lines ``<key>:``, one ``contents:`` line, under it ``  <key>:`` lines, among them one
     ``  packages:`` line, and the items ``    - <name>`` or ``    - <name><op><version>`` with an unquoted
     name, plus blank lines and full-line comments. Refused, so that a route package can never hide from the
-    check: a byte-order mark, invalid UTF-8, tabs, any line that begins (after the indentation) with a YAML
+    check: a byte-order mark, invalid UTF-8, tabs, an indented line before the first top-level key, a
+    ``contents`` key outside column 0, any line that begins (after the indentation) with a YAML
     indicator (explicit key, flow, tag, anchor, alias, quote, merge key), quoted or repeated ``contents`` and
     ``packages`` keys, a ``packages`` key anywhere else, inline lists and trailing comments.
     """
@@ -141,7 +142,7 @@ def recipe_packages(member):
     def bad(number, why):
         raise Refused(f'receita {member}.yaml, linha {number}: {why}; só se aceita "  packages:" sob "contents:" '
                       'com itens "    - nome[=versão]"')
-    found, state, seen_contents, seen_packages = [], None, False, False
+    found, state, seen_top, seen_contents, seen_packages = [], None, False, False, False
     for number, line in enumerate(read_lines(path, f'receita {member}.yaml'), 1):
         if '\t' in line:
             bad(number, 'tabulação')
@@ -152,7 +153,12 @@ def recipe_packages(member):
         indent = len(line) - len(body)
         if body.startswith(INDICATORS):
             bad(number, 'indicador YAML no início da linha')
+        if indent and not seen_top:
+            bad(number, 'linha indentada antes da primeira chave de topo')
+        if indent and re.match(r'contents\s*:', body):
+            bad(number, 'chave contents fora da coluna 0')
         if indent == 0:
+            seen_top = True
             if not SIMPLE_KEY.fullmatch(line):
                 bad(number, 'linha de topo fora do formato')
             if line.startswith('contents:'):

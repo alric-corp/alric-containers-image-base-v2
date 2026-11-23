@@ -351,6 +351,49 @@ class RefusalTests(unittest.TestCase):
         recipe.write_text(text.replace('  name: factory-aspnet-10\n', '  name: "factory-aspnet-10"\n'), encoding='utf-8')
         self.refused(tree, ['dotnet10', 'dotnet10-dev'], 'receita melange dotnet10.melange.yaml')
 
+    def test_an_indented_root_mapping_or_an_indented_contents_key_is_refused(self):
+        """P2-1 of 7104975119: apko accepts a root mapping indented as a whole, so no line may be skipped there."""
+        units = (('nodejs22', 'nodejs22', '  packages:\n    - image-base-nodejs-22\n', '[image-base-nodejs-22]'),
+                 ('dotnet10', 'dotnet10', '  packages:\n    - factory-aspnet-10=10.0.15-r0\n', '[factory-aspnet-10]'))
+        before = 'linha indentada antes da primeira chave de topo'
+        for unit, name, block, flow in units:
+            def indent(text, width):
+                return ''.join(' ' * width + line if line.strip() and not line.lstrip().startswith('#') else line
+                               for line in text.splitlines(keepends=True))
+            forms = (
+                ('root at two spaces', lambda t: indent(t.replace('contents:\n' + block, 'contents: {packages: ' + flow + '}\n'), 2), before),
+                ('root at one space', lambda t: indent(t.replace('contents:\n' + block, 'contents: {packages: ' + flow + '}\n'), 1), before),
+                ('indented block form', lambda t: indent(t, 2), before),
+                ('tagged root, indented body', lambda t: '!!map\n' + indent(t, 2), 'indicador YAML no início da linha'),
+                ('contents under another key', lambda t: t.replace('environment:\n', 'environment:\n  contents: {packages: ' + flow + '}\n'),
+                 'chave contents fora da coluna 0'),
+                ('contents with a space before the colon', lambda t: t.replace('environment:\n', 'environment:\n  contents : {packages: ' + flow + '}\n'),
+                 'chave contents fora da coluna 0'),
+                ('contents key indented under contents', lambda t: t.replace('contents:\n', 'contents:\n  contents: {packages: ' + flow + '}\n'),
+                 'chave contents fora da coluna 0'),
+            )
+            for label, change, reason in forms:
+                for declaration in ({'schema_version': 1, 'units': {}}, MIRROR):
+                    with self.subTest(unit=unit, form=label, declaration=sorted(declaration['units'])):
+                        tree = Tree(self, declaration)
+                        recipe = tree.root / 'pipeline/frameworks' / (name + '.yaml')
+                        text = recipe.read_text(encoding='utf-8')
+                        if 'environment:\n' not in text and 'contents' in label and 'under contents' not in label:
+                            text += 'environment:\n  X: y\n'
+                        self.assertIn('contents:\n' + block, text)
+                        recipe.write_text(change(text), encoding='utf-8')
+                        members = [unit, unit + '-dev']
+                        for operation in ('plan', 'build'):
+                            reports = operation != 'plan'
+                            done, calls = tree.run(operation, members, revision=SHA if reports else None, reports=reports)
+                            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                            self.assertEqual(calls, [])
+                            self.assertIn('receita ' + name + '.yaml, linha', last_json(done.stdout)['reason'])
+                            self.assertIn(reason, last_json(done.stdout)['reason'])
+                            if reports:
+                                decision = json.loads((tree.reports / 'route-select/decision.json').read_text())
+                                self.assertEqual((decision['result'], decision.get('calls')), ('REFUSED', None))
+
     def test_a_byte_order_mark_hides_the_first_line_and_is_refused(self):
         for target, reason in (('frameworks/nodejs22.yaml', 'receita nodejs22.yaml: marca de ordem de bytes'),
                                ('melange/image-base-nodejs-22.yaml', 'receita melange image-base-nodejs-22.yaml: marca de ordem')):
