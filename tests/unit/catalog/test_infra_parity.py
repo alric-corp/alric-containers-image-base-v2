@@ -554,7 +554,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
                 self.assertIsNone(blocks.search(code))
 
     def test_py08_versions_and_locks_pin_terraform_and_the_provider(self):
-        for root in ('bootstrap', 'dev'):
+        for root in ('bootstrap', 'dev', 'hom'):
             with self.subTest(root=root):
                 self.assertEqual((INFRA / root / 'versions.tf').read_text(encoding='ascii'), ROOT_VERSIONS_TF)
                 lock = (INFRA / root / '.terraform.lock.hcl').read_text(encoding='ascii')
@@ -595,7 +595,9 @@ class OfflineTestHygieneTests(unittest.TestCase):
 
     def test_py11_no_v1_identifier_anywhere_in_infra(self):
         paths = list(infra_files())
-        self.assertEqual(len(paths), 48)
+        # HOM's pinned provider lockfile is the 49th deliverable file; keep it in
+        # the same full-inventory scan for V1 identifiers as every other IaC file.
+        self.assertEqual(len(paths), 49)
         for path in paths:
             content = path.read_bytes()
             for identifier in V1_IDENTIFIERS:
