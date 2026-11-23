@@ -493,7 +493,7 @@ class CatalogParityTests(unittest.TestCase):
 
     def test_py03_every_json_file_is_canonical_without_repeated_keys(self):
         paths = list(infra_files('.json'))
-        self.assertEqual(len(paths), 7)  # 9 before session F removed the two operator-role fixtures
+        self.assertEqual(len(paths), 9)
         for path in paths:
             with self.subTest(path=str(path.relative_to(INFRA))):
                 text = path.read_text(encoding='utf-8')
@@ -528,7 +528,7 @@ class CatalogParityTests(unittest.TestCase):
 class OfflineTestHygieneTests(unittest.TestCase):
     def test_py06_every_terraform_test_is_a_mocked_plan(self):
         paths = list(infra_files('.tftest.hcl'))
-        self.assertEqual(len(paths), 4)  # 5 before amendment 632c82b removed infra/dev/tests/iam.tftest.hcl
+        self.assertEqual(len(paths), 6)
         for path in paths:
             with self.subTest(path=str(path.relative_to(INFRA))):
                 code = hcl_code(path.read_text(encoding='ascii'))
@@ -546,7 +546,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
                            r'|skip_credentials_validation|skip_requesting_account_id)\b')
         blocks = re.compile(r'\b(assume_role|assume_role_with_web_identity)\s*\{')
         paths = list(infra_files('.tf')) + list(infra_files('.tftest.hcl'))
-        self.assertEqual(len(paths), 23)  # 28 before session F removed modules/iam-role (4) and dev/variables.tf
+        self.assertEqual(len(paths), 32)
         for path in paths:
             with self.subTest(path=str(path.relative_to(INFRA))):
                 code = hcl_code(path.read_text(encoding='ascii'))
@@ -571,6 +571,10 @@ class OfflineTestHygieneTests(unittest.TestCase):
         self.assertEqual((INFRA / 'bootstrap' / 'backend.tf').read_text(encoding='ascii'),
                          backend_tf('bootstrap/terraform.tfstate', BOOTSTRAP_BACKEND_COMMENT))
         self.assertEqual((INFRA / 'dev' / 'backend.tf').read_text(encoding='ascii'), backend_tf('dev/terraform.tfstate'))
+        hom_provider = (INFRA / 'hom' / 'providers.tf').read_text(encoding='ascii')
+        self.assertIn('sa-east-1', hom_provider)
+        self.assertIn('248908662184', hom_provider)
+        self.assertIn('hom/terraform.tfstate', (INFRA / 'hom' / 'backend.tf').read_text(encoding='ascii'))
         for module in ('s3-bucket', 'ecr-repository'):
             self.assertEqual((INFRA / 'modules' / module / 'versions.tf').read_text(encoding='ascii'),
                              MODULE_VERSIONS_TF)
@@ -591,7 +595,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
 
     def test_py11_no_v1_identifier_anywhere_in_infra(self):
         paths = list(infra_files())
-        self.assertEqual(len(paths), 37)  # the 37 infra/ paths of CL-10 section 13.1 (44 before session F)
+        self.assertEqual(len(paths), 48)
         for path in paths:
             content = path.read_bytes()
             for identifier in V1_IDENTIFIERS:

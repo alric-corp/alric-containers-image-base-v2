@@ -7,8 +7,8 @@ mock_provider "aws" {
 }
 
 variables {
-  object_lock_decision     = "PENDING"
-  ecr_encryption_decision = "PENDING"
+  object_lock_decision     = "DISABLED"
+  ecr_encryption_decision = "AES256"
 }
 
 run "accepts_the_hom_account" {
@@ -35,9 +35,9 @@ run "refuses_the_dev_account" {
 
 run "pending_rds_are_explicit" {
   command = plan
-
-  assert {
-    condition     = var.object_lock_decision == "PENDING" && var.ecr_encryption_decision == "PENDING"
-    error_message = "RD-07 and RD-08 remain PENDING until owner decisions."
+  variables {
+    object_lock_decision     = "PENDING"
+    ecr_encryption_decision = "PENDING"
   }
+  expect_failures = [data.aws_caller_identity.current]
 }

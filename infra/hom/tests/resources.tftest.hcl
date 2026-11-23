@@ -7,8 +7,8 @@ mock_provider "aws" {
 }
 
 variables {
-  object_lock_decision     = "PENDING"
-  ecr_encryption_decision = "PENDING"
+  object_lock_decision     = "DISABLED"
+  ecr_encryption_decision = "AES256"
 }
 
 run "hom_resources_match_the_catalog" {

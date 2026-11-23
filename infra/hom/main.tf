@@ -6,6 +6,14 @@ data "aws_caller_identity" "current" {
       condition     = self.account_id == local.account_id
       error_message = "The credentials do not belong to the HOM account 248908662184."
     }
+    postcondition {
+      condition     = var.object_lock_decision != "PENDING" && var.ecr_encryption_decision != "PENDING"
+      error_message = "RD-07 and RD-08 must be decided by the owner before a HOM apply or plan is used."
+    }
+    postcondition {
+      condition     = var.ecr_encryption_decision != "KMS" || var.ecr_kms_key_id != null
+      error_message = "RD-08 KMS requires an owner-approved ecr_kms_key_id."
+    }
   }
 }
 
