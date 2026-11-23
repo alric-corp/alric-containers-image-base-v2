@@ -25,6 +25,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `ki10-ecr-conformance.yml` | `Factory - Conformidade ECR (manual)` | `workflow_dispatch` | `factory-v2-ki10-ecr-conformance` | sim | ECR de conformidade |
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
 | `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
+| `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates) |
 
 **Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para seis
 workflows de DEV e de conformidade da tabela (eram sete até a retirada do `approve-dev.yml`, #219)
@@ -451,3 +452,46 @@ Ver o capítulo 9. Resumo: `push` e `pull_request` em `develop`, um job em Pytho
 O teste `tests/contracts/test_workflow_inventory.py` confere que cada job com
 `id-token: write` está listado no inventário da CL-09 §10.6 e que os escritores de DEV estão
 no mesmo grupo de concorrência. Um workflow novo com OIDC precisa entrar nesse inventário.
+
+## 3.12 `cycle-dev.yml`: o ciclo DEV em um run (#179, corte 1; #239)
+
+**Propósito.** Despacha, uma vez cada e em ordem, os workflows que já existem e espera o fim de cada um: build, scan e
+publicação; assinatura (um run por unidade); registro da Release; consumer smoke (um run por unidade); aprovação por
+política; promoção; leitura independente com a operação. Gera sozinho a janela, o `config_sha256` e o id do ciclo e
+encadeia `build_run`, `release`, `digests`, `smoke_runs` e `operation` das saídas reais de cada run. Não aprova e não
+promove: quem aprova e promove são os workflows que ele dispara, com os gates deles.
+
+**Gatilho.** Só `workflow_dispatch`, em `develop`. Sem `schedule` neste corte.
+
+| Input | Obrigatório | Regra |
+| --- | --- | --- |
+| `sha` | sim | 40 hex minúsculos, igual à cabeça de `develop` e ao `GITHUB_SHA` do run |
+| `units` | sim | uma unidade do catálogo, ou de duas a quatro unidades inteiras separadas por espaço (um lote, uma Release) |
+
+**Permissões e identidade.** Topo: `contents: read`. Job: `actions: write` (despachar e ler runs e artifacts) e
+`contents: read`. Sem `id-token`, sem role, sem AWS. Os workflows despachados não ganham `workflow_call` e continuam só
+`workflow_dispatch` (regra V-6 da matriz de identidades). A função `cycle_orchestration` da matriz não precisa de classe
+alguma da role.
+
+**Concorrência.** Grupo próprio `factory-v2-cycle-DEV`, `cancel-in-progress: false`, fora do grupo do destino: o
+orquestrador espera os runs que despacha sem segurar o grupo deles.
+
+**O que gera.** `window` = `dev-v2-cycle-r<run>` (um ciclo, um id); `config_sha256` = SHA-256 do `dev.toml` que o passo
+compartilhado do `promote-dev.yml` do commit escreve para essa janela, com as três variáveis do repositório (mascaradas,
+nunca gravadas); id do ciclo `op-cycle-r<run>-a<tentativa>`, novo a cada tentativa. Com os dois lados gerados no mesmo
+ciclo, a igualdade do hash é verificação de integridade e não autorização: a autorização é a política.
+
+**Regras.** O `sha` é o mesmo em todos os passos; se a `develop` avançar antes do fim, o ciclo para com `HOLD`
+(`DEVELOP_MOVED`). Cada passo só sai com as entradas obrigatórias do workflow real e passa pelo adaptador
+(`cycle_actions_adapter.py`). A primeira falha, de qualquer run, é `HOLD`: nada depois é despachado, nada é pulado, nada é
+repetido. Uma nova tentativa do mesmo run acha o build da primeira pelo título e para com `PRIOR_RUN_EXISTS` antes de
+despachar.
+
+**Artifact.** `cycle-dev-record-r<run>-a<tentativa>` (90 dias): `cycle-record.json`, só identificadores (ids e endereços
+dos runs, unidades, janela, hash da configuração, resultado e, se houve, o `HOLD`).
+
+**O que não faz.** Não escolhe unidades (isso é o seletor da #216), não libera a `develop` entre passos, não retoma um
+ciclo, não liga `schedule`, não lê o destino. O adaptador real foi exercitado só contra respostas simuladas até a primeira
+execução real.
+
+**Diagnóstico.** `gh run view <id> --log-failed` mostra o `HOLD`; o registro do ciclo diz o estágio, o código e o run.
