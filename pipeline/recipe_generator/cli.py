@@ -11,6 +11,12 @@ from pathlib import Path
 import sys
 from typing import Any
 
+if not __package__:
+    _REPO_ROOT = Path(__file__).resolve().parents[2]
+    if str(_REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT))
+    __package__ = "pipeline.recipe_generator"
+
 from .models import (
     GENERATOR_VERSION,
     CanonicalReleaseDefinition,

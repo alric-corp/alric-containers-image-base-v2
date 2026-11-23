@@ -702,9 +702,9 @@ class MechanicalPrContractAndCliTests(unittest.TestCase):
                 proc = subprocess.run(
                     [
                         sys.executable,
+                        "-I",
                         "-B",
-                        "-m",
-                        "pipeline.recipe_generator.cli",
+                        str(ROOT / "pipeline" / "recipe_generator" / "cli.py"),
                         "--repo-root",
                         str(ROOT),
                         "--unit",
