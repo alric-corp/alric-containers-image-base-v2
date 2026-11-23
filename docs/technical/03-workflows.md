@@ -453,7 +453,7 @@ O teste `tests/contracts/test_workflow_inventory.py` confere que cada job com
 `id-token: write` está listado no inventário da CL-09 §10.6 e que os escritores de DEV estão
 no mesmo grupo de concorrência. Um workflow novo com OIDC precisa entrar nesse inventário.
 
-## 3.12 `cycle-dev.yml`: o ciclo DEV em um run (#179, corte 1; #239)
+## 3.12 `cycle-dev.yml`: o ciclo DEV em um run (#179, cortes 1 e 2; #239)
 
 **Propósito.** Despacha, uma vez cada e em ordem, os workflows que já existem e espera o fim de cada um: build, scan e
 publicação; assinatura (um run por unidade); registro da Release; consumer smoke (um run por unidade); aprovação por
@@ -477,8 +477,10 @@ alguma da role.
 orquestrador espera os runs que despacha sem segurar o grupo deles.
 
 **O que gera.** `window` = `dev-v2-cycle-r<run>` (um ciclo, um id); `config_sha256` = SHA-256 do `dev.toml` que o passo
-compartilhado do `promote-dev.yml` do commit escreve para essa janela, com as três variáveis do repositório (mascaradas,
-nunca gravadas); id do ciclo `op-cycle-r<run>-a<tentativa>`, novo a cada tentativa. Com os dois lados gerados no mesmo
+compartilhado do `promote-dev.yml` do commit escreve para essa janela, com as três variáveis do repositório (o runner as
+mascara antes de imprimir qualquer coisa e nunca as grava; o cabeçalho do passo, porém, lista o `env:` antes de qualquer
+código e uma variável de repositório não é segredo, então o log mostra as variáveis do repositório: ponto aberto, ver
+abaixo); id do ciclo `op-cycle-r<run>-a<tentativa>`, novo a cada tentativa. Com os dois lados gerados no mesmo
 ciclo, a igualdade do hash é verificação de integridade e não autorização: a autorização é a política.
 
 **Regras.** O `sha` é o mesmo em todos os passos; se a `develop` avançar antes do fim, o ciclo para com `HOLD`
@@ -487,11 +489,24 @@ ciclo, a igualdade do hash é verificação de integridade e não autorização:
 repetido. Uma nova tentativa do mesmo run acha o build da primeira pelo título e para com `PRIOR_RUN_EXISTS` antes de
 despachar.
 
+**Correlação e prazo (corte 2).** O run da resposta do despacho é lido de volta e conferido por caminho, ramo, commit,
+evento e título. Um título que ainda não é o renderizado do `run-name` é lido de novo dentro das tentativas do passo
+(6 leituras, 10 s entre elas) e nunca é aceito: só diferença de título espera; qualquer outra diferença é recusa na
+hora, e um título que não vem é `HOLD` `AMBIGUOUS` com os dois títulos no registro (`expected_title`, `observed_title`).
+O prazo do ciclo é conferido antes de cada despacho e ao esperar um run. A falha de transporte ao baixar a evidência é
+`HOLD` `ARTIFACT_TRANSPORT`; a listagem do artifact precisa dar o `digest` e o endereço assinado precisa ser do
+armazenamento de artifacts, senão é `HOLD`. O runner roda com `python -I -B`.
+
 **Artifact.** `cycle-dev-record-r<run>-a<tentativa>` (90 dias): `cycle-record.json`, só identificadores (ids e endereços
 dos runs, unidades, janela, hash da configuração, resultado e, se houve, o `HOLD`).
 
 **O que não faz.** Não escolhe unidades (isso é o seletor da #216), não libera a `develop` entre passos, não retoma um
 ciclo, não liga `schedule`, não lê o destino. O adaptador real foi exercitado só contra respostas simuladas até a primeira
-execução real.
+execução real (a primeira deu `HOLD` na correlação do build, corrigida no corte 2).
+
+**Ponto aberto: variáveis no log.** `${{ toJSON(vars) }}` no `env:` do passo `Run the cycle` faz o cabeçalho do log listar
+todas as variáveis do repositório (conta, role, buckets e outras), porque o valor chega ao job só por expressão e o log
+imprime o `env:` antes de qualquer máscara. Nenhum texto deste workflow fecha isso sem alterar a regra V-5 do verificador
+de identidade; é item próprio (o repositório é privado e nada disso vai ao registro).
 
 **Diagnóstico.** `gh run view <id> --log-failed` mostra o `HOLD`; o registro do ciclo diz o estágio, o código e o run.

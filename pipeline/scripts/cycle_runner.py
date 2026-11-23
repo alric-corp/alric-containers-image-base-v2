@@ -46,7 +46,12 @@ Rules, each with the mechanism that holds it and what it does not cover:
   the adapter refuses is a HOLD, never a dispatch with something left out.
 * A failure stops the cycle. Any run that is not completed with ``success``, a dispatch the adapter could not
   settle (rejected, ambiguous, a run with that title that already exists, a destination in use) and a value that
-  cannot be read back are HOLD: no later stage is dispatched, nothing is skipped, nothing is retried.
+  cannot be read back are HOLD: no later stage is dispatched, nothing is skipped, nothing is retried. The one
+  read that is repeated is the read-back of a run whose only difference is its title (not rendered yet): the
+  adapter reads it again within the polls of the step and never accepts a title that is not the expected one.
+  The budget is checked before every dispatch and while a run is awaited. A download of the evidence that fails
+  in transport is HOLD ``ARTIFACT_TRANSPORT``; the listing must give the digest and the signed address must be
+  of the artifact storage.
   Not covered: what a failed run left in the destination; the record says the run, and the independent read
   and the policy are what judge the destination.
 * TRUST, SCAN, coverage, the consumer smoke result and the approval are judged by the workflows and by the
@@ -63,8 +68,10 @@ Rules, each with the mechanism that holds it and what it does not cover:
   build run of the first attempt by its title and stops with HOLD ``PRIOR_RUN_EXISTS`` before dispatching:
   nothing is written twice. Resuming a cycle from its last proven stage is not done here.
 * The record. ``cycle-record.json`` is written after each stage and holds only identifiers: run ids, urls of
-  runs, units, the window and the hash of the configuration. The three repository variables are masked in the
-  log and never written to the record.
+  runs, units, the window, the hash of the configuration and, in a HOLD, its code and the expected and observed
+  run titles (unit ids and the window). The three repository variables are masked by the runner before it prints
+  anything and never written to the record; the header of the workflow step lists its environment before the
+  runner starts, so the log of the step still shows the repository variables (open, see the workflow).
 
 What it does not do: it does not choose units (the units are the input; the selector is #216), it does not
 read the cycle resolver, the cycle core, the composition or the observer, it does not enable a schedule, it does
@@ -79,6 +86,7 @@ sys.dont_write_bytecode = True
 
 import argparse
 import hashlib
+from http.client import HTTPException
 import io
 from importlib import util
 import json
@@ -117,6 +125,10 @@ MAX_UNITS = 4              # a budget of one run (the job limit is 360 minutes),
 REGISTRY_PREFIX = 'image-base-'
 EVIDENCE_PREFIX = 'publish-evidence-'
 MAX_EVIDENCE_BYTES = 1_000_000
+# The signed address the API redirects an artifact download to (read from the real service, #239): the blob
+# storage of the artifacts. Any other host is a HOLD, not a download.
+ARTIFACT_HOST = re.compile(r'https://productionresultssa[0-9]{1,3}\.blob\.core\.windows\.net/[^\s]*')
+DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 POLL_SECONDS = 30
 SETTLE_POLLS = 6
 SETTLE_SECONDS = 10
@@ -151,9 +163,10 @@ class Refused(Exception):
 class Hold(Exception):
     """The cycle stops here. Nothing later is dispatched and nothing is repeated."""
 
-    def __init__(self, code, detail, stage=None, units=None):
+    def __init__(self, code, detail, stage=None, units=None, expected_title=None, observed_title=None):
         super().__init__(f'{code}: {detail}')
         self.code, self.detail, self.stage, self.units = code, detail, stage, units
+        self.expected_title, self.observed_title = expected_title, observed_title
 
 
 # ---- what the cycle generates -----------------------------------------------------------------
@@ -290,12 +303,17 @@ class HttpFetcher:
             with error:
                 location = error.headers.get('Location')
                 status = error.code
+        except (OSError, HTTPException) as error:  # no answer at all: a defect of the transport, not of the artifact
+            raise Hold('ARTIFACT_TRANSPORT', f'the artifact address was not read: {type(error).__name__}') from error
         if status not in (301, 302, 303, 307, 308) or not isinstance(location, str) \
-                or not location.startswith('https://'):
-            raise Hold('ARTIFACT_NOT_READ', f'the API answered {status} without an https address')
-        with self._plain(Request(location, method='GET', headers={'User-Agent': adapter.USER_AGENT}),
-                         timeout=self._timeout) as response:
-            data = response.read(MAX_EVIDENCE_BYTES + 1)
+                or ARTIFACT_HOST.fullmatch(location) is None:
+            raise Hold('ARTIFACT_NOT_READ', f'the API answered {status} without an address of the artifact storage')
+        try:
+            with self._plain(Request(location, method='GET', headers={'User-Agent': adapter.USER_AGENT}),
+                             timeout=self._timeout) as response:
+                data = response.read(MAX_EVIDENCE_BYTES + 1)
+        except (OSError, HTTPException) as error:  # HTTPError (a 403 of the signed address) is an OSError
+            raise Hold('ARTIFACT_TRANSPORT', f'the artifact was not downloaded: {type(error).__name__}') from error
         if len(data) > MAX_EVIDENCE_BYTES:
             raise Hold('ARTIFACT_NOT_READ', 'the artifact is larger than the runner reads')
         return data
@@ -304,11 +322,13 @@ class HttpFetcher:
 def read_evidence(data, expected_digest, members):
     """{member: digest} from the zip of ``publish-evidence``: exactly the members, each one read back.
 
-    The zip must hash to the digest the listing gave (when it gave one), have exactly one ``<member>.json``
+    The zip must hash to the digest the listing gave (the listing must give one), have exactly one ``<member>.json``
     per member of the units and nothing else, and every file must name its own repository and say that the
     digest read back from the registry is the published one.
     """
-    if expected_digest is not None and 'sha256:' + hashlib.sha256(data).hexdigest() != expected_digest:
+    if not isinstance(expected_digest, str) or DIGEST.fullmatch(expected_digest) is None:
+        raise Hold('EVIDENCE_DIGEST_MISSING', 'the listing of the artifact gave no sha256 digest to compare with')
+    if 'sha256:' + hashlib.sha256(data).hexdigest() != expected_digest:
         raise Hold('EVIDENCE_NOT_THE_LISTED_ONE', 'the downloaded artifact does not hash to its listed digest')
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -370,6 +390,13 @@ def run_url(repository, run_id):
     return f'https://{adapter.API_HOST}/{repository}/actions/runs/{run_id}'
 
 
+def _observed_title(observation):
+    """The title of the run an observation read, or None: an identifier (unit ids and the window), no secret."""
+    run = observation.get('run') if isinstance(observation, dict) else None
+    title = run.get('display_title') if isinstance(run, dict) else None
+    return ' '.join(title.split()) if isinstance(title, str) else None
+
+
 class Cycle:
     """One cycle: seven stages in order, each dispatched once through the adapter, the first failure a HOLD."""
 
@@ -427,6 +454,8 @@ class Cycle:
 
     def _dispatch(self, stage, units, inputs):
         workflow = STAGE_WORKFLOW[stage]
+        if self.monotonic() >= self.deadline:  # the budget is checked before a dispatch too, not only while waiting
+            raise Hold('CYCLE_DEADLINE', 'the time budget of the cycle ended before the dispatch', stage, units)
         head = self.develop_head()
         if head != self.sha:
             raise Hold('DEVELOP_MOVED', 'develop is not at the sha the cycle started at', stage, units)
@@ -453,7 +482,8 @@ class Cycle:
         identity = result['identity']
         if result['outcome'] not in ('DISPATCHED', 'RECONCILED_BY_LISTING') or identity is None:
             raise Hold(result['outcome'] or 'NOT_DISPATCHED', result['reason'] or 'the dispatch was not settled',
-                       stage, units)
+                       stage, units, dispatch['correlation']['expected_display_title'],
+                       _observed_title(result.get('run')))
         entry.update(run_id=identity['run_id'], attempt=identity['attempt'],
                      url=run_url(self.repository, identity['run_id']))
         self.flush()
@@ -479,7 +509,8 @@ class Cycle:
             if state == 'COMPLETED':
                 return observation
             if state == 'REFUSED':
-                raise Hold('RUN_IDENTITY_REFUSED', observation['refusals'][0]['detail'], stage, units)
+                raise Hold('RUN_IDENTITY_REFUSED', observation['refusals'][0]['detail'], stage, units,
+                           expect['display_title'], _observed_title(observation))
             unread = unread + 1 if state in ('UNKNOWN', 'NOT_FOUND') else 0
             if unread >= UNREAD_LIMIT:
                 raise Hold('RUN_NOT_READ', 'the run could not be read repeatedly', stage, units)
@@ -503,7 +534,8 @@ class Cycle:
         except Hold as hold:
             self.record['outcome'] = 'HOLD'
             self.record['hold'] = {'code': hold.code, 'detail': hold.detail, 'stage': hold.stage,
-                                   'units': list(hold.units) if hold.units else None}
+                                   'units': list(hold.units) if hold.units else None,
+                                   'expected_title': hold.expected_title, 'observed_title': hold.observed_title}
         self.flush()
         return self.record
 
@@ -554,10 +586,12 @@ class Cycle:
         found = [item for item in build['artifacts'] if item['name'] == name and item['of_this_attempt']]
         if len(found) != 1 or found[0]['expired']:
             raise Hold('EVIDENCE_NOT_FOUND', f'the run has not exactly one live artifact {name}', 'build', self.names)
-        digest = found[0].get('digest')
-        data = self.fetcher.artifact_zip(self.repository, found[0]['id'])
         try:
-            return read_evidence(data, digest if isinstance(digest, str) else None, self._members(self.names))
+            data = self.fetcher.artifact_zip(self.repository, found[0]['id'])
+            return read_evidence(data, found[0].get('digest'), self._members(self.names))
+        except (OSError, HTTPException) as error:  # a fetcher that did not turn its transport failure into a HOLD
+            raise Hold('ARTIFACT_TRANSPORT', f'the artifact was not downloaded: {type(error).__name__}',
+                       'build', self.names) from error
         except Hold as hold:
             hold.stage, hold.units = 'build', self.names
             raise

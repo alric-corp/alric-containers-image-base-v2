@@ -16,7 +16,9 @@ Standard library only; no network, no AWS, no git.
 """
 from importlib import util
 from pathlib import Path
+import json
 import re
+import subprocess
 import unittest
 
 from tests.contracts.test_promote_dev_workflow import PINS, load
@@ -83,6 +85,12 @@ def problems(text):
                 out.append('action outside the pinned list')
         if re.search(r'\$\{\{\s*inputs\.', step.get('run', '')):
             out.append('dispatch input interpolated into a shell')
+    for name in ('GITHUB_TOKEN', 'GH_TOKEN', 'github.token'):
+        holders = [step.get('name') for step in steps if name in json.dumps(step)]
+        if holders not in ([], ['Run the cycle']) or name in json.dumps(job.get('env', {})) or name in json.dumps(doc.get('env', {})):
+            out.append('the token is handed to the run step only')
+    if not any(re.search(r'"\$python" -I -B ', step.get('run', '')) for step in steps if step.get('name') == 'Run the cycle'):
+        out.append('the runner runs isolated (-I)')
     if tuple(actions) != ALLOWED_ACTIONS:
         out.append('checkout, Python and artifact actions only, in that order')
     for token in FORBIDDEN_TEXT:
@@ -106,6 +114,34 @@ class CycleWorkflowContractTests(unittest.TestCase):
         self.assertNotIn('gh ', code)
         for argument in ('--sha "$DISPATCH_SHA"', '--units "$DISPATCH_UNITS"', '--workflows "$GITHUB_WORKSPACE/.github/workflows"'):
             self.assertIn(argument, code)
+
+    def test_the_token_is_in_the_run_step_only_and_the_runner_runs_isolated(self):
+        doc = load(TEXT)
+        self.assertNotIn('env', doc)
+        job = doc['jobs']['cycle']
+        for name, step in ((s['name'], s) for s in job['steps']):
+            carries = 'GITHUB_TOKEN' in str(step.get('env', {})) or 'GH_TOKEN' in str(step.get('env', {})) \
+                or 'github.token' in str(step) or 'GITHUB_TOKEN' in step.get('run', '') or 'GH_TOKEN' in step.get('run', '')
+            self.assertEqual(carries, name == 'Run the cycle', name)
+        self.assertEqual(set(job['env']), {'DISPATCH_SHA', 'DISPATCH_UNITS'})
+        install = next(s for s in job['steps'] if s['name'] == 'Install the pinned core package')
+        self.assertNotIn('token', json.dumps(install).lower())
+        run = next(s for s in job['steps'] if s['name'] == 'Run the cycle')['run']
+        self.assertRegex(run, r'"\$python" -I -B "\$GITHUB_WORKSPACE/pipeline/scripts/cycle_runner\.py" run')
+
+    def test_the_units_guard_takes_one_to_four_unit_ids_and_nothing_else(self):
+        guard = next(s for s in load(TEXT)['jobs']['cycle']['steps'] if s['name'] == NAMES[0])['run']
+        lines = [line.strip() for line in guard.splitlines() if line.strip().startswith(("unit=", '[[ "$DISPATCH_UNITS"'))]
+        self.assertEqual(len(lines), 2)
+        script = 'fail() { exit 2; }\n' + '\n'.join(lines) + '\nexit 0\n'
+        unit = 'a' + '0' * 62
+        accepted = ['python3-13', 'a', 'a b', 'a b c d', 'go1-26 python3-14', unit, '9a']
+        refused = ['', 'a b c d e', 'a  b', ' a', 'a ', 'A', 'a_b', '-a', 'a\tb', 'a\nb', 'a' + '0' * 63, 'a;b', 'a$(x)', 'a b c d\n e']
+        for value in accepted + refused:
+            status = subprocess.run(['bash', '-c', script], env={'DISPATCH_UNITS': value, 'PATH': '/usr/bin:/bin'},
+                                    capture_output=True).returncode
+            self.assertEqual(status, 0 if value in accepted else 2, repr(value))
+        self.assertEqual(_runner().MAX_UNITS, 4)
 
     def test_the_record_is_uploaded_always_with_the_declared_retention(self):
         step = next(s for s in load(TEXT)['jobs']['cycle']['steps'] if s['name'] == 'Upload the cycle record')
@@ -175,6 +211,11 @@ class CycleWorkflowMutantTests(unittest.TestCase):
             'failure suppressed': self.broken('      - name: Run the cycle\n', '      - name: Run the cycle\n        continue-on-error: true\n'),
             'environment': self.broken('    runs-on: ubuntu-24.04\n', '    runs-on: ubuntu-24.04\n    environment: dev\n'),
             'extra input': self.broken('      units:\n', '      resume:\n        description: x\n        required: false\n        type: string\n      units:\n'),
+            'token in the install step': self.broken(
+                '          DISTROLESS_FACTORY_BUILD_MODE: pinned\n', '          DISTROLESS_FACTORY_BUILD_MODE: pinned\n          GITHUB_TOKEN: ${{ github.token }}\n'),
+            'token at the job': self.broken('      DISPATCH_UNITS: ${{ inputs.units }}\n',
+                                            '      DISPATCH_UNITS: ${{ inputs.units }}\n      GH_TOKEN: ${{ github.token }}\n'),
+            'runner not isolated': self.broken('"$python" -I -B ', '"$python" -B '),
             'step removed': self.broken('      - name: Confirm checked-out commit', '      - name: Another'),
         }
         for case, text in cases.items():
