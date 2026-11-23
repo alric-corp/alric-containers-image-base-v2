@@ -1428,6 +1428,8 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(advance['inert_paths'], ['AGENTS.md', 'docs/technical/03-workflows.md'])
         self.assertIn('every path inert', advance['reason'])
         self.assertEqual(compares_read(github), [f'/repos/{R}/compare/{SHA}...{head}'])
+        # one page of 100 commits (the default of 30 would cut a list of up to 50): the limit is read whole
+        self.assertEqual([query for path, query in github.reads if '/compare/' in path], [{'per_page': 100}])
         inputs = {path: item['body']['inputs'] for path, item in zip(CHAIN_ORDER, github.dispatches)}
         self.assertEqual(inputs['independent-read-dev.yml']['source_sha'], SHA)
         self.assertEqual(inputs['independent-read-dev.yml']['sha'], head)
