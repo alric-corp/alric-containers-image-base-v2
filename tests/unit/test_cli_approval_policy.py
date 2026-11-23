@@ -462,12 +462,26 @@ class EnvironmentIsolationTests(Case):
         self.assertNotIn((self.candidate.ref, HOM), self.world.approvals)
         self.assertEqual([invocation.environment for invocation in self.compose.invocations], [Environment.DEV])
 
-    def test_the_owner_form_of_approve_is_unchanged_and_still_dev_only(self):
+    def test_the_owner_form_of_approve_no_longer_exists(self):
+        # #219, slice 1b-2: the writer of an approval given by a person (approve, with --approver) is
+        # retired. No command takes an approver: an approval of DEV is written by policy alone.
         parser = cli.parser()
-        approve = parser.writers['approve']
-        self.assertEqual(next(a for a in approve._actions if a.dest == 'env').choices, ('DEV',))
-        self.assertIn('--approver', approve.format_help())
+        self.assertEqual(set(parser.writers), {'register-release', 'approve-by-policy'})
         self.assertNotIn('--approver', parser.writers['approve-by-policy'].format_help())
+        compose = stand_in(self.world.ports)
+        owner = ['approve', '--config', CONFIG, '--env', 'DEV', '--release', 'r100-a1', '--approver', 'owner:1',
+                 '--approved-at', APPROVED_AT, '--member-digest', f'go1-26={digest(1)}']
+        given = ['approve-by-policy', '--config', CONFIG, '--env', 'DEV', '--op-id', str(OP), '--release', 'r100-a1',
+                 '--approved-at', APPROVED_AT, '--evidence', 'unused.json', '--approver', APPROVER]
+        for argv, reason in ((owner, "invalid choice: 'approve'"), (given, 'unrecognized arguments: --approver')):
+            err = io.StringIO()
+            with self.subTest(command=argv[0]), redirect_stderr(err), redirect_stdout(io.StringIO()), \
+                    self.assertRaises(SystemExit) as stopped:
+                cli.main(argv, compose=compose, wall_clock=wall_clock())
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertIn(reason, err.getvalue())
+        self.assertEqual(compose.invocations, [])
+        self.assert_nothing_written()
 
 
 class InvocationTests(Case):

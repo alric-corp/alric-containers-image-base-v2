@@ -7,6 +7,7 @@
 | Decisão do Owner | 2026-11-07: implementar o menor caminho DEV para `ReleaseRecords` usando as portas e modelos V2 existentes; registro create-once, relido depois da escrita; aprovação ligada à identidade do Owner e ao identificador exato da release; sem segundo mecanismo de registro; sem mudar a V1. |
 | Emenda F-0 (#116), 2026-11-13 | §4: releases com várias unidades, contrato para a F-1 (#117) e a F-2. Base `c0a0bf0a1cd058e235c83775ce5423c9a38f9976`. Decisões: Q-1 B1, Q-3 (b1) e Q-5 (b) (OWNER_DECISION 6771537297, #112); exceção para o desenvolvimento offline da F-0 e da F-1 (OWNER_DECISION 6844154595, #116); escolhas (a-i) e (b1) do Owner em 2026-11-13, em resposta à pergunta 6855989258 (#116). |
 | Emenda D51 (#233, Parte B), 2026-11-22 | §3.2: aprovação por política no HOM. Regra, comando e contrato, offline; nenhuma execução HOM existe. Base `15539d753b203f154f1813d333348c9b33ff032e`. Decisões: D51 §4, D55, D56 e D57 (#36); interface pedida pela promoção DEV → HOM (#233, 7082399927). |
+| Retirada do mecanismo A (#219, fatia 1b-2), 2026-11-23 | §3: o invólucro e o subcomando da aprovação dada por pessoa foram retirados; o §3 fica como registro do mecanismo retirado. Os registros gravados por ele continuam válidos e legíveis. A aprovação DEV é só por política (§3.1). Base `af0d27f61c5c7af574e8508da9e9bdf86cc895af`. Decisões: D51 P4 (b) e D56 (#36). |
 
 Precedência: contratos > acordo > AGENTS.md > brief. Os §1 a §3 descrevem o que já está
 implementado e verificado; cada garantia nomeia o mecanismo e o que ele não cobre. O §3.2 (emenda de
@@ -15,6 +16,11 @@ execução HOM. O §4 (emenda F-0)
 é contrato ainda **não implementado**: cada regra dele separa o que vale na base do que fica
 contratado. As duas escolhas que eram do Owner, a convivência dos registros (§4.2) e a assinatura por
 unidade (§4.3), foram decididas em 2026-11-13.
+
+**Nota de 2026-11-23 (#219, fatia 1b-2).** O §3 descreve o mecanismo A, que foi retirado: o `approve-dev.yml` e o
+subcomando `approve` não existem mais. O texto dele fica como registro e não descreve o que está implementado.
+As frases do §4 que falam do `approve` ficam como registro da F-0 e da F-1; as notas datadas dos §4.4, §4.5 e
+§4.7 dizem o que vale hoje.
 
 ## 1. Os dois registros e o layout
 
@@ -108,6 +114,19 @@ de Release depois de reler os digests. A assinatura e o scan vêm dos runs do ou
 
 ## 3. Invólucro da aprovação DEV (mecanismo A, decidido pelo Owner em 2026-11-07)
 
+**Mecanismo retirado (2026-11-23, D51 P4 b e D56; #219, fatia 1b-2).** O workflow `approve-dev.yml` e o
+subcomando `approve` da CLI foram retirados depois da primeira aprovação por política provada em run real. Este §3
+fica como registro do mecanismo retirado: o texto abaixo não foi apagado e descreve o que valia até essa data.
+O que continua valendo:
+
+- **Os registros gravados por ele.** Uma aprovação gravada pelo mecanismo A, com `approver` na forma
+  `login:actor_id`, continua válida e legível: o esquema do registro (§1) não mudou, e o plano, a promoção e a
+  leitura independente leem que a aprovação da release existe, não quem a gravou. A aprovação HOM por política
+  recusa uma aprovação do DEV dessa forma (§3.2).
+- **A via de escrita.** A aprovação DEV é gravada só por política (§3.1). Nenhum comando da CLI recebe um
+  aprovador digitado, e nenhum workflow lê as variáveis `FACTORY_V2_OWNER_ACTOR_ID` e
+  `FACTORY_V2_OWNER_LOGIN`; apagá-las do repositório é do Owner.
+
 Workflow `.github/workflows/approve-dev.yml`, `workflow_dispatch`, sem agendamento recorrente. O
 Owner escolheu o **mecanismo A, "com manifestação explícita do Owner vinculada à release e aos
 digests"** (2026-11-07). Só o Owner dispara, só em `refs/heads/develop`. Em ordem, antes de qualquer
@@ -175,6 +194,10 @@ mecanismo A do §3 continua no repositório até a primeira aprovação por pol�
 real; a retirada dele (P4 b) é outra entrega da #219, e até lá as duas vias gravam o mesmo registro
 create-once e vale a primeira. Nada desta emenda vale para o HOM (ver "Ambiente", abaixo). Desde a
 emenda de 2026-11-22 o HOM tem a própria via, no §3.2; este §3.1 continua descrevendo o DEV, sem mudança.
+
+**Emenda de 2026-11-23 (#219, fatia 1b-2).** A retirada aconteceu: o mecanismo A do §3 não está mais no
+repositório, e a via por política é a única que grava a aprovação DEV. O parágrafo acima fica como registro do
+que valia até aqui. O comando, a regra e o registro deste §3.1 não mudaram.
 
 **A política.** É dado versionado dentro do pacote, em
 `src/distroless_factory/lifecycle/approval_policy.py`: o identificador `approval-DEV-1`, o ambiente
@@ -691,6 +714,15 @@ declarado, como é hoje.
 
 ### 4.4 Aprovação ligada aos digests de todos os membros (L-02)
 
+**Nota de 2026-11-23 (#219, fatia 1b-2).** O mecanismo A foi retirado (§3). Os parágrafos abaixo sobre a regra
+do `approve`, o workflow `approve-dev.yml` e o vínculo da conta ficam como registro da F-1. O que vale hoje: o
+registro de aprovação é o mesmo (esquema 1, mesmos campos) e a aprovação é da release, sem aprovação parcial. A
+via por política (§3.1) liga a aprovação aos digests de todos os membros de outro jeito: TRUST e SCAN são
+verificados por membro, no digest do registro, e o consumer smoke de cada unidade tem de ter consumido os digests
+do registro. Do "Vínculo" abaixo continua valendo a primeira frase: a aprovação nomeia a release, e a release
+nomeia os digests. A evidência do run que ele descreve em seguida é a do mecanismo A; a da via por política é o
+relatório `approval-policy-report` (§3.1, "Saídas").
+
 O mecanismo A continua (§3). O registro de aprovação não muda: mesmo esquema 1 e mesmos campos
 (`release_codec.py:44`, `:144-154`), para release de uma ou de várias unidades. A aprovação é da
 release, não da unidade (`model.py:144-158`). Não existe aprovação parcial.
@@ -735,6 +767,10 @@ evidência do run grava o digest de cada membro e o SHA-256 dos bytes do Release
 | Aprovação ausente | `plan`: `APPROVAL_MISSING`, motivo global (`rules.py:27-30`, `:124-125`) que bloqueia a release inteira | nenhuma unidade é promovida | — |
 | Unidade da release fora da política | `OUTSIDE_POLICY_SCOPE`, motivo global (`rules.py:122-123`): a política nunca autoriza uma visão aparada da release | a release inteira fica bloqueada | a política de DEV é a de `policies/promotion/DEV.json`, que este contrato não muda |
 
+**Nota de 2026-11-23 (#219, fatia 1b-2).** Na linha "Registro ausente", o `approve` foi retirado (§3). Quem
+grava a aprovação hoje, o `approve-by-policy`, também recusa com saída 2 uma release sem registro, sem escrever
+(§3.1, passo 4).
+
 ### 4.6 HOM, recovery e vínculo de ambiente
 
 - **Só DEV.** HOM não tem escritor de registros (CL-10 §4.9, PR-2). Em HOM a decisão é global: uma
@@ -760,6 +796,10 @@ evidência do run grava o digest de cada membro e o SHA-256 dos bytes do Release
 | `approve` de uma release de uma unidade | aceita, com os digests da unidade | sem mudança |
 | `approve` de uma release de duas ou mais unidades | recusada com saída 2 | aceita, com os digests de todos os membros |
 | Registro de aprovação | esquema 1 | esquema 1, sem mudança |
+
+**Nota de 2026-11-23 (#219, fatia 1b-2).** As duas linhas do `approve` ficam como registro da F-1: o subcomando
+foi retirado (§3). A aprovação por política (§3.1) aprova uma release de uma ou de várias unidades, inteira. As
+outras linhas não mudam, e um registro de aprovação gravado pelo `approve` continua sendo lido como está.
 
 ### 4.8 Critérios verificáveis para a F-1 (#117)
 

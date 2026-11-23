@@ -51,7 +51,7 @@ Cada função tem as ações exatas que exige e a classe que as concede (campo `
 | Build e publicação | DEV | `build-scan-publish-dev` | P-4a (inclui `PutImage`), P-4b | não |
 | Assinatura | DEV | `sign-dev` | P-4a, P-4b, P-4c, X-1 | não |
 | Registro de release | DEV | `release-register-dev` | P-1, P-2, P-3 | não |
-| Aprovação DEV | DEV | `approve-dev` (aprovador humano) e `approve-policy-dev` (por política, #219; os dois convivem até a fatia 1b) | P-1, P-2, P-3. A aprovação por política lê também o destino (`GetBucketPolicy`, em P-1) e as imagens, para o plano e para TRUST e SCAN (P-4a só leitura, P-4c) | não |
+| Aprovação DEV | DEV | `approve-policy-dev` (por política, #219; o `approve-dev`, aprovador humano, foi retirado na fatia 1b-2 da #219, em 2026-11-23) | P-1, P-2, P-3. A aprovação por política lê também o destino (`GetBucketPolicy`, em P-1) e as imagens, para o plano e para TRUST e SCAN (P-4a só leitura, P-4c) | não |
 | Promoção DEV | DEV | `promote-dev` | P-1, P-2, P-3, P-4a, P-4c | não |
 | Aprovação HOM | HOM | nenhum | **PENDENTE (#41)**: sem classe | não |
 | Promoção HOM | HOM | nenhum | **PENDENTE (#41)**: sem classe | não |
@@ -91,9 +91,9 @@ Apenas proposta. Nada foi alterado.
 
 **O que a trust exige hoje** (CL-10 §4.6, T-R1 a T-R6): só `sts:AssumeRoleWithWebIdentity`; um provedor federado; audience exata; `sub` com os IDs imutáveis do owner e do repositório e um único `*`, depois de `refs/heads/`; nenhuma condição de nome de sessão, `job_workflow_ref`, environment ou outra claim.
 
-**O que o verificador lê dos workflows da base** (V-5 e V-6, sobre os 16 arquivos presentes; eram 15 até o `approve-policy-dev.yml` da #219):
+**O que o verificador lê dos workflows da base** (V-5 e V-6, sobre os 15 arquivos presentes; eram 15 até o `approve-policy-dev.yml` da #219, 16 com ele, e voltaram a 15 com a retirada do `approve-dev.yml` na fatia 1b-2 da #219):
 
-- Os 14 workflows que assumem a role têm só o gatilho `workflow_dispatch`. Nenhum declara `environment`, o que manteria o subject do token como a trust espera.
+- Os 13 workflows que assumem a role têm só o gatilho `workflow_dispatch`. Nenhum declara `environment`, o que manteria o subject do token como a trust espera.
 - O único workflow com gatilho de `pull_request` ou `push` é o `ci`, e ele não tem `id-token` nem assume a role. Nenhum usa `pull_request_target`.
 - Por isso, um PR comum não obtém credencial AWS: o código do merge automático (testes da CI) roda sem credencial privilegiada. Isso vale para o que a leitura por linha enxerga nos workflows; a razão de fundo é que o `sub` de um PR (`pull_request`) não casa `refs/heads/*`, o que depende da trust viva (G-5), não lida pelo verificador. O verificador reprova o contrário (V-6) e reprova a ampliação das regras pela própria mudança (V-10).
 

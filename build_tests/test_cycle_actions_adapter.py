@@ -49,7 +49,8 @@ CHAIN_WORKFLOWS = (BUILD, 'sign-dev.yml', 'release-register-dev.yml', SMOKE, APP
 # Every workflow of the chain but the consumer smoke writes to the destination, in its group.
 WRITERS = tuple(name for name in CHAIN_WORKFLOWS if name != SMOKE)
 SMOKE_GROUP = 'factory-v2-consumer-smoke-DEV'
-# The workflow of the human approver: a file of the directory the adapter does not name any more.
+# The workflow of the human approver, retired by #219 slice 1b-2: no longer a file of the directory, and
+# never named by the adapter.
 HUMAN_APPROVER = 'approve-dev.yml'
 # No consumer smoke ran for release r43631324998-a1: the run named for it in these steps is synthetic.
 SMOKE_RUNS = 'python3-13=r43631850001-a1'
@@ -321,9 +322,10 @@ class WorkflowExistsAndDispatchesTests(unittest.TestCase):
         self.assertIn('workflow_not_in_chain', codes(prepare(step('health-collect-dev.yml'))))
 
     def test_the_approval_is_prepared_only_as_the_policy_workflow_of_the_chain(self):
-        # The workflow of the human approver is a file outside the chain, refused as any other one.
+        # The workflow of the human approver was retired: its name is outside the chain and names no file.
+        self.assertFalse((WORKFLOWS / HUMAN_APPROVER).exists())
         report = prepare(step(HUMAN_APPROVER, release='r43631324998-a1', digests=DIGESTS))
-        self.assertEqual(codes(report), {'workflow_not_in_chain'})
+        self.assertEqual(codes(report), {'workflow_not_in_chain', 'workflow_not_found'})
         self.assertEqual(report['summary']['prepared'], 0)
         self.assertNotIn(HUMAN_APPROVER, dict(adapter.CHAIN))
         self.assertNotIn(HUMAN_APPROVER, SCRIPT.read_text(encoding='utf-8'))

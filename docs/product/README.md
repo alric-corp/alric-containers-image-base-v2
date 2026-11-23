@@ -147,7 +147,7 @@ conferência dos resultados, está em
 | **Assinatura** | A imagem, no digest exato, foi assinada sem chave de longa duração (*keyless*) pelo workflow de assinatura da Factory, com o token OIDC do GitHub e o Sigstore público (Fulcio e Rekor). A verificação confere a identidade exata do workflow e o emissor do token, sem coringa. | Não prova que o código da aplicação é seguro. A assinatura de um lote com várias unidades ainda não existe (seção 7.4). |
 | **SBOM** | O build gera um inventário SPDX por arquitetura e um do índice. Eles são anexados ao digest como *attestations* assinadas, junto com a proveniência de build (SLSA). | Não é análise de vulnerabilidade. Lista os componentes. |
 | **Scan** | O Trivy, em versão fixa, roda sobre cada imagem. A política DEV reprova vulnerabilidade CRITICAL ou HIGH **com correção disponível** e segredo confirmado. Vulnerabilidade sem correção é registrada com o seu achado, sem afirmar que a imagem não tem CVEs. MEDIUM e LOW ficam no detalhe. | Um scan limpo vale para a base de dados daquele instante. Não é garantia permanente. O scan do build é evidência e visibilidade; o veredito que libera `stable` é o da promoção. |
-| **Promoção** | Uma release registrada, aprovada pelo Owner por digest e validada de novo pelos verificadores de assinatura e scan antes da escrita. A operação termina em um recibo `PROMOTED`. | Publicar uma imagem por digest não é promover. Publicar não autoriza `stable`. |
+| **Promoção** | Uma release registrada, aprovada por política (assinatura e scan de cada digest; cobertura e consumer smoke de cada unidade) e validada de novo pelos verificadores de assinatura e scan antes da escrita. A operação termina em um recibo `PROMOTED`. | Publicar uma imagem por digest não é promover. Publicar não autoriza `stable`. |
 | **`stable`** | Tag mutável do repositório da imagem, movida só ao fim de uma promoção concluída, apontando para o digest aprovado. Os demais digests do repositório são imutáveis. | Não é o pin de execução. Consumidores devem fixar o digest. |
 
 Os verificadores não aceitam "ausência de evidência" como aprovação: relatório ilegível, de outro
@@ -164,7 +164,7 @@ flowchart TD
     C --> D["4. Publicar por digest no ECR DEV<br/>(sem tag stable)"]
     D --> E["5. Assinar por digest<br/>Cosign keyless + SBOM + proveniência"]
     E --> F["6. Registrar a release<br/>com as evidências e os digests"]
-    F --> G["7. Aprovar<br/>Owner aprova os digests"]
+    F --> G["7. Aprovar por política<br/>consumer smoke e gates de cada digest"]
     G --> H["8. Promover<br/>GO/NO_GO, verificadores de assinatura e scan"]
     H -->|recusa ou falha| X2["Para: stable não se move<br/>estado observável por leitura"]
     H --> I["Recibo PROMOTED e tag stable"]
@@ -186,13 +186,17 @@ um workflow disparado manualmente (`workflow_dispatch`) e cada uma exige a anter
 5. **Assinar.** Assinatura e attestations por digest.
 6. **Registrar a release.** Uma release guarda os digests de todos os membros, a origem do build e
    as referências das evidências.
-7. **Aprovar.** A aprovação do Owner vale para os digests registrados.
+7. **Aprovar por política.** Um consumer smoke roda cada unidade pelos digests registrados, nas duas
+   arquiteturas. Depois a aprovação por política confere a assinatura e o scan de cada digest, a
+   cobertura e o smoke de cada unidade, e só então grava a aprovação da release. Ninguém aprova à mão: a aprovação dada pelo Owner
+   foi retirada (Issue #219).
 8. **Promover.** Um preflight GO/NO_GO confere identidade, configuração e plano; a promoção só
    escreve depois disso, e termina com recibo.
 9. **Consumir e verificar.** O time de aplicação fixa o digest promovido.
 
 Os arquivos dos workflows ficam em `.github/workflows/`: `build-scan-publish-dev.yml`,
-`sign-dev.yml`, `release-register-dev.yml`, `approve-dev.yml` e `promote-dev.yml` fazem a cadeia;
+`sign-dev.yml`, `release-register-dev.yml`, `consumer-smoke-dev.yml`, `approve-policy-dev.yml` e
+`promote-dev.yml` fazem a cadeia;
 `inspect-dev.yml` e `health-collect-dev.yml` só leem. Os demais (`ci.yml` e os de conformidade
 S3 e ECR) validam a plataforma.
 
@@ -221,7 +225,7 @@ Está no ramo `develop` (testado por CI):
 
 - O pacote Python `distroless_factory` com domínio puro, casos de uso, adapters e a CLI
   `distroless-factory`, incluindo `units list`, `units validate`, `plan`, `promote`, `reconcile`,
-  `register-release` e `approve`.
+  `register-release` e `approve-by-policy`.
 - O catálogo de nove unidades e 18 artefatos e as receitas de build dos 18 membros em
   `pipeline/frameworks/`.
 - Os workflows manuais da cadeia DEV, aceitando **qualquer unidade do catálogo**, uma por release

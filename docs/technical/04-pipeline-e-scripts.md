@@ -62,7 +62,7 @@ workflow constrói esse pacote, por arquitetura, com uma chave efêmera, antes d
 
 | Script | Quem chama | Papel | Lê | Escreve |
 | --- | --- | --- | --- | --- |
-| `catalog_unit.py` | `build`, `sign`, `register`, `approve` | Pergunta à CLI instalada (`units list` e `units validate`, em JSON) quais são os membros de uma unidade, confere pares `NOME=sha256:...` contra eles e, no registro, confere as assinaturas por unidade. Nunca importa o catálogo | a CLI instalada | stdout |
+| `catalog_unit.py` | `build`, `sign`, `register`, `consumer-smoke` | Pergunta à CLI instalada (`units list` e `units validate`, em JSON) quais são os membros de uma unidade, confere pares `NOME=sha256:...` contra eles e, no registro, confere as assinaturas por unidade. Nunca importa o catálogo | a CLI instalada | stdout |
 | `oci_artifact.py` | `build`, `publish` | `prepare` embrulha o layout OCI multi-arquitetura; `verify` confere o layout e imprime o digest de índice; também gera a vista de uma plataforma para o scan. Cópia da V1 (procedência em `PROCEDENCIA.md`) | o layout `<membro>.oci` | `validated-index.json` no layout |
 | `scan_counts.py` | `build` | Roda o Trivy por arquitetura (`amd64`, `arm64`) sobre uma vista de plataforma; guarda o JSON bruto e um `evidence-<arq>.json` com digests de índice e de manifesto, `exit_code`, contagem por severidade e erro. Sai com 1 em qualquer achado ou erro de scan; com `--batch` (lote, #177) um achado sai com 0 e só o erro sai diferente de 0, e `scan_batch_summary.py` confere a evidência de todos os membros. Flags: `--severity CRITICAL,HIGH,MEDIUM,LOW --ignore-unfixed --exit-code 1 --scanners vuln,secret`. Não julga política | o layout | `reports/<membro>/trivy-<arq>.json`, `evidence-<arq>.json` |
 | `publish_ecr.py` | `build` (job `publish`) | Publica um layout no ECR por digest pela API assinada (`boto3`): camadas por partes de 8 MiB, manifestos filhos e índice com `PutImage` sem `imageTag`; relê por `BatchGetImage` e `DescribeImages`. Falha fechado. Não faz `docker login` nem pede token de registro | o layout, a conta e o repositório | o ECR; `reports/publish/<membro>.json` |
@@ -84,7 +84,7 @@ flowchart LR
     S["sign-dev"] --> CU
     S --> BP["build_provenance.py"]
     R["release-register-dev"] --> CU
-    A["approve-dev"] --> CU
+    C["consumer-smoke-dev"] --> CU
     P["promote-dev"] --> PF["prefetch_candidate.py"]
     P --> WA["window_attestation.py"]
     I["inspect-dev"] --> IC["inspect_dev_checks.py"]
