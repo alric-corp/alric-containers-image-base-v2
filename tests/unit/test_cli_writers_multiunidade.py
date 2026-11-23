@@ -8,9 +8,9 @@ registry, the verifier and the clock are the use-case fakes. Nothing here proves
 cosign, and no workflow runs. No build produces a release of several units yet (F-2): the
 ``--record`` below is written by the test, in the form the release-register wrapper will build.
 
-The approval of the chain is written as that destination writes it: through the record adapter,
-with the approver of the policy (#219, slice 1b-2 retired ``approve``, the writer of an approval
-given by a person, and the tests of its digest guards with it).
+The approval of the chain is the one of that destination: ``approve-by-policy`` through ``main``, with
+the evidence document built from the record of two units as read (#219, slice 1b-2 retired ``approve``,
+the writer of an approval given by a person, and the tests of its own digest guards with it).
 
 Every digest, run number and signature reference here is a synthetic fixture (``digest(n)`` is the
 number ``n`` in 64 hex digits): none names a real image, a real signature or a real run.
@@ -24,8 +24,7 @@ from distroless_factory.adapters.release_codec import encode_release
 from distroless_factory.catalog.units import canonical_units
 from distroless_factory.lifecycle.identity import BuildTag
 from distroless_factory.lifecycle.model import ImageCandidate, Release
-from distroless_factory.lifecycle.ports import CreateOutcome
-from tests.contracts.test_catalog_units_matrix import CONFIG, STAMP, Destination, digest
+from tests.contracts.test_catalog_units_matrix import APPROVER, CONFIG, STAMP, Destination, digest
 
 RUN = 8001
 UNITS = {unit.unit_id: unit for unit in canonical_units()}
@@ -221,17 +220,25 @@ class RegisterSeveralUnitsTests(unittest.TestCase):
 
 
 class TwoUnitChainThroughTheCommandLineTests(unittest.TestCase):
-    """The R2 example through ``main``: one release, one approval, one operation, per-unit outcomes.
+    """The R2 example through ``main``: ``register-release``, ``approve-by-policy``, ``plan`` and
+    ``promote`` of one release of two units; one approval of the whole release, one operation, and the
+    outcome of each unit.
 
     The registry, the verifier, the states and the receipts are the fakes: what is shown is that the
-    command line reads the record of two units it wrote and plans and executes over it. It is not
-    a promotion in AWS, and the partial result of the attestation (F-3) is not exercised.
+    command line approves, plans and executes over the record of two units it wrote. It is not a
+    promotion in AWS, and the partial result of the attestation (F-3) is not exercised.
     """
 
     def approved(self):
         chain = Chain()
         self.assertEqual(chain.register_units()[0], 0)
-        self.assertEqual(chain.approve(RUN), CreateOutcome.CREATED)
+        code, report = chain.approve(RUN)
+        self.assertEqual((code, report['decision'], report['refusals']), (0, 'APPROVED', []), report['refusals'])
+        # One approval of the release, for both units and every member, by the approver of the policy.
+        self.assertEqual((report['release']['units'], list(report['release']['digests'].items())),
+                         (['go1-26', 'python3-14'], TWO))
+        self.assertEqual((report['write']['outcome'], report['write']['read_back']['approver']), ('CREATED', APPROVER))
+        self.assertEqual(chain.approvals(), [chain.key(RUN, 'approvals')])
         return chain
 
     def outcomes(self, report):
@@ -267,8 +274,13 @@ class TwoUnitChainThroughTheCommandLineTests(unittest.TestCase):
     def test_without_the_approval_of_the_release_no_unit_is_promoted(self):
         chain = Chain()
         self.assertEqual(chain.register_units()[0], 0)
-        # No approval of the release is written: the whole release is without approval. (Until #219
-        # slice 1b-2 the approval was refused here by the digest guard of the retired approve.)
+        # An approval refused for one wrong digest leaves the whole release without approval. Since #219
+        # slice 1b-2 the refusal is the one of approve-by-policy: the consumer smoke of python3-14
+        # consumed another digest of one member.
+        code, report = chain.approve(RUN, consumed={'python3-14-dev': digest(99)})
+        self.assertEqual((code, report['decision'], report['write']), (1, 'REFUSED', None))
+        self.assertIn(('CONSUMER_SMOKE', 'python3-14: the digests consumed are not the ones of the record'),
+                      [(item['gate'], item['detail']) for item in report['refusals']])
         self.assertEqual(chain.approvals(), [])
         code, report = chain.promote(RUN)
         self.assertEqual((code, report['plan']['status']), (1, 'BLOCKED'))
@@ -280,7 +292,7 @@ class TwoUnitChainThroughTheCommandLineTests(unittest.TestCase):
         chain = self.approved()
         old = members_of('go1-25', first=21)
         self.assertEqual(chain.register(RUN - 1, old)[0], 0)
-        self.assertEqual(chain.approve(RUN - 1), CreateOutcome.CREATED)
+        self.assertEqual(chain.approve(RUN - 1)[1]['decision'], 'APPROVED')
         self.assertEqual(json.loads(chain.stored(RUN - 1))['schema_version'], 1)
         self.assertEqual(json.loads(chain.stored(RUN))['schema_version'], 2)
         code, report = chain.plan(RUN - 1)
