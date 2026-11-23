@@ -53,9 +53,13 @@ def problems(text):
     if list(doc.get('on', {})) != ['workflow_dispatch']:
         out.append('manual trigger only')
     inputs = doc.get('on', {}).get('workflow_dispatch', {}).get('inputs', {})
-    if set(inputs) != {'sha', 'units'} or any(item.get('type') != 'string' or item.get('required') is not True
-                                               for item in inputs.values()):
-        out.append('inputs are sha and units, both required strings')
+    if set(inputs) != {'sha', 'units', 'resume_run'} \
+            or any(inputs.get(name, {}).get('type') != 'string' or inputs.get(name, {}).get('required') is not True
+                   for name in ('sha', 'units')) \
+            or inputs.get('resume_run', {}).get('type') != 'string' \
+            or inputs.get('resume_run', {}).get('required') is not False \
+            or inputs.get('resume_run', {}).get('default') != '':
+        out.append('inputs are sha and units (required strings) and resume_run (an optional string, empty by default)')
     if doc.get('permissions') != {'contents': 'read'}:
         out.append('top-level contents read only')
     if doc.get('concurrency') != {'group': 'factory-v2-cycle-DEV', 'cancel-in-progress': False}:
@@ -85,6 +89,9 @@ def problems(text):
                 out.append('action outside the pinned list')
         if re.search(r'\$\{\{\s*inputs\.', step.get('run', '')):
             out.append('dispatch input interpolated into a shell')
+    guard = next((step.get('run', '') for step in steps if step.get('name') == NAMES[0]), '')
+    if '[[ "$DISPATCH_RESUME_RUN" =~ ^([1-9][0-9]{0,18}(-a[1-9][0-9]{0,18})?)?$ ]]' not in guard:
+        out.append('resume_run is checked before it is used')
     for name in ('GITHUB_TOKEN', 'GH_TOKEN', 'github.token'):
         holders = [step.get('name') for step in steps if name in json.dumps(step)]
         if holders not in ([], ['Run the cycle']) or name in json.dumps(job.get('env', {})) or name in json.dumps(doc.get('env', {})):
@@ -110,7 +117,10 @@ class CycleWorkflowContractTests(unittest.TestCase):
         code = step['run']
         self.assertIn('set -euo pipefail', code)
         self.assertEqual(len(re.findall(r'cycle_runner\.py"? run', code)), 1)
-        self.assertNotIn('--resume', code)
+        # the one optional argument: --from-run, from the environment, only when the input is not empty
+        self.assertEqual(code.count('--from-run'), 1)
+        self.assertIn('if [ -n "$DISPATCH_RESUME_RUN" ]; then resume=(--from-run "$DISPATCH_RESUME_RUN"); fi', code)
+        self.assertEqual(code.count('"${resume[@]}"'), 1)
         self.assertNotIn('gh ', code)
         for argument in ('--sha "$DISPATCH_SHA"', '--units "$DISPATCH_UNITS"', '--workflows "$GITHUB_WORKSPACE/.github/workflows"'):
             self.assertIn(argument, code)
@@ -123,7 +133,8 @@ class CycleWorkflowContractTests(unittest.TestCase):
             carries = 'GITHUB_TOKEN' in str(step.get('env', {})) or 'GH_TOKEN' in str(step.get('env', {})) \
                 or 'github.token' in str(step) or 'GITHUB_TOKEN' in step.get('run', '') or 'GH_TOKEN' in step.get('run', '')
             self.assertEqual(carries, name == 'Run the cycle', name)
-        self.assertEqual(set(job['env']), {'DISPATCH_SHA', 'DISPATCH_UNITS'})
+        self.assertEqual(set(job['env']), {'DISPATCH_SHA', 'DISPATCH_UNITS', 'DISPATCH_RESUME_RUN'})
+        self.assertEqual(job['env']['DISPATCH_RESUME_RUN'], '${{ inputs.resume_run }}')
         install = next(s for s in job['steps'] if s['name'] == 'Install the pinned core package')
         self.assertNotIn('token', json.dumps(install).lower())
         run = next(s for s in job['steps'] if s['name'] == 'Run the cycle')['run']
@@ -142,6 +153,31 @@ class CycleWorkflowContractTests(unittest.TestCase):
                                     capture_output=True).returncode
             self.assertEqual(status, 0 if value in accepted else 2, repr(value))
         self.assertEqual(_runner().MAX_UNITS, 4)
+
+    def test_the_resume_guard_takes_empty_or_a_run_id_with_an_optional_attempt_and_nothing_else(self):
+        guard = next(s for s in load(TEXT)['jobs']['cycle']['steps'] if s['name'] == NAMES[0])['run']
+        lines = [line.strip() for line in guard.splitlines() if line.strip().startswith('[[ "$DISPATCH_RESUME_RUN"')]
+        self.assertEqual(len(lines), 1)
+        script = 'fail() { exit 2; }\n' + lines[0] + '\nexit 0\n'
+        accepted = ['', '1', '45206840659', '45206840659-a1', '9' * 19, '1-a' + '9' * 19]
+        refused = ['0', '01', '-a1', '1-a', '1-a0', '1-a01', 'a1', '1 ', ' 1', '1-a1 ', '1\n', '1;x', '$(x)', '1-A1', '9' * 20,
+                   '1-a' + '9' * 20, '1-b1', '1-a1-a1', '1\n2']
+        for value in accepted + refused:
+            status = subprocess.run(['bash', '-c', script], env={'DISPATCH_RESUME_RUN': value, 'PATH': '/usr/bin:/bin'},
+                                    capture_output=True).returncode
+            self.assertEqual(status, 0 if value in accepted else 2, repr(value))
+
+    def test_the_title_names_the_cycle_a_run_resumes_and_the_runner_reads_it_back(self):
+        name = next(line for line in TEXT.splitlines() if line.startswith('run-name:'))
+        self.assertEqual(name, "run-name: cycle DEV ${{ inputs.units }} at ${{ inputs.sha }}"
+                               "${{ inputs.resume_run && format(' resume {0}', inputs.resume_run) || '' }}")
+        runner = _runner()
+        for text, resumes in (('cycle DEV python3-13 at ' + '1' * 40, None),
+                              ('cycle DEV a b at ' + '2' * 40 + ' resume 45206840659', '45206840659'),
+                              ('cycle DEV a at ' + '3' * 40 + ' resume 45206840659-a2', '45206840659-a2')):
+            match = runner.CYCLE_TITLE.fullmatch(text)
+            self.assertIsNotNone(match, text)
+            self.assertEqual(match[3], resumes)
 
     def test_the_record_is_uploaded_always_with_the_declared_retention(self):
         step = next(s for s in load(TEXT)['jobs']['cycle']['steps'] if s['name'] == 'Upload the cycle record')
@@ -210,6 +246,10 @@ class CycleWorkflowMutantTests(unittest.TestCase):
             'input in a shell': self.broken('--units "$DISPATCH_UNITS"', '--units "${{ inputs.units }}"'),
             'failure suppressed': self.broken('      - name: Run the cycle\n', '      - name: Run the cycle\n        continue-on-error: true\n'),
             'environment': self.broken('    runs-on: ubuntu-24.04\n', '    runs-on: ubuntu-24.04\n    environment: dev\n'),
+            'resume_run required': self.broken('        required: false\n        default', '        required: true\n        default'),
+            'resume_run not empty by default': self.broken("        default: ''", '        default: x'),
+            'resume guard removed': self.broken('          [[ "$DISPATCH_RESUME_RUN" =~ ^([1-9][0-9]{0,18}(-a[1-9][0-9]{0,18})?)?$ ]] || fail "resume_run is a run id, or a run id and -a and an attempt"\n', ''),
+            'resume input in a shell': self.broken('resume=(--from-run "$DISPATCH_RESUME_RUN")', 'resume=(--from-run "${{ inputs.resume_run }}")'),
             'extra input': self.broken('      units:\n', '      resume:\n        description: x\n        required: false\n        type: string\n      units:\n'),
             'token in the install step': self.broken(
                 '          DISTROLESS_FACTORY_BUILD_MODE: pinned\n', '          DISTROLESS_FACTORY_BUILD_MODE: pinned\n          GITHUB_TOKEN: ${{ github.token }}\n'),

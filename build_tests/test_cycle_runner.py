@@ -56,7 +56,8 @@ BUCKET = 'cycle-test-records-bucket'
 VARIABLES = {'FACTORY_V2_DEV_ACCOUNT': ACCOUNT, 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': ROLE,
              'FACTORY_V2_DEV_RECORDS_BUCKET': BUCKET}
 PROMOTE_TEXT = (WORKFLOWS / 'promote-dev.yml').read_text(encoding='utf-8')
-CATALOG = (('alpha', ('alpha', 'alpha-dev')), ('beta', ('beta', 'beta-dev')), ('gamma', ('gamma', 'gamma-dev')))
+CATALOG = (('alpha', ('alpha', 'alpha-dev')), ('beta', ('beta', 'beta-dev')), ('gamma', ('gamma', 'gamma-dev')),
+           ('python3-13', ('python3-13', 'python3-13-dev')))
 WORKFLOW_PATH = '.github/workflows/{}'
 CHAIN_ORDER = ('build-scan-publish-dev.yml', 'sign-dev.yml', 'release-register-dev.yml', 'consumer-smoke-dev.yml',
                'approve-policy-dev.yml', 'promote-dev.yml', 'independent-read-dev.yml')
@@ -167,8 +168,8 @@ class FakeGitHub:
         match = re.fullmatch(re.escape(base) + r'/actions/workflows/([a-z0-9-]+\.yml)/runs', path)
         if match:
             rows = [self.body(run) for run in self.runs.values()
-                    if run['path'] == WORKFLOW_PATH.format(match[1]) and run['head_branch'] == query['branch']
-                    and run['event'] == query['event']]
+                    if run['path'] == WORKFLOW_PATH.format(match[1]) and run['head_branch'] == query.get('branch', run['head_branch'])
+                    and run['event'] == query.get('event', run['event'])]
             return self.page('workflow_runs', rows, query)
         if path == f'{base}/actions/runs':
             self.settle_all()
@@ -187,7 +188,7 @@ class FakeGitHub:
                 if seen < self.title_lag:  # the run is there, its title is not the rendered one yet
                     return 200, dict(self.body(run), display_title=self.title_shown)
             if path.endswith('/jobs'):
-                return self.page('jobs', [self.job(run)], query)
+                return self.page('jobs', self.jobs(run), query)
             if path.endswith('/artifacts'):
                 return self.page('artifacts', [a for a in self.artifacts.values() if a['workflow_run']['id'] == run['id']],
                                  query)
@@ -215,11 +216,18 @@ class FakeGitHub:
     def body(self, run):
         return {key: run[key] for key in ('id', 'run_attempt', 'path', 'event', 'status', 'conclusion', 'head_branch',
                                           'head_sha', 'display_title', 'created_at', 'run_started_at')} | {
-            'repository': {'full_name': R}, 'triggering_actor': {'login': 'github-actions[bot]'}}
+            'repository': {'full_name': R}, 'triggering_actor': {'login': 'github-actions[bot]'}} | (
+            {'updated_at': run['updated_at']} if 'updated_at' in run else {})
 
     def job(self, run):
         return {'id': run['id'] * 10, 'name': 'job', 'status': run['status'], 'conclusion': run['conclusion'],
                 'run_attempt': 1, 'head_sha': run['head_sha'], 'steps': [{}, {}]}
+
+    def jobs(self, run):
+        """The job of a run, and one job for each job of its workflow that writes to the destination."""
+        writers = adapter.writer_jobs(self.facts[run['workflow']]) if run.get('workflow') in self.facts else []
+        return [self.job(run)] + [dict(self.job(run), id=run['id'] * 10 + number + 1, name=name)
+                                  for number, name in enumerate(writers)]
 
     # ---- Transport
     def prepare(self, request):
@@ -1658,6 +1666,1217 @@ class ContinuityTests(unittest.TestCase):
                 else:
                     self.assertEqual(record['continuity']['advances'][0]['head'], head)
                     self.assertIn('develop advanced', out)
+
+
+# ---- resume (cut 3b) ---------------------------------------------------------------------------------
+# The records of the two real cycles of the first proofs (compact: only the fields of the record the resume reads;
+# ``not_verified`` is left out). Both are of cut 1 and 2: no ``continuity``, no ``sha`` in the stages.
+REAL_HOLD = json.loads(r'''{"cycle":{"attempt":"1","config_sha256":"1e647118d9e7779ce123390324ff37812f0c657b491280922430f35ab851e2b6","op_id":"op-cycle-r45206840659-a1","run_id":"45206840659","source_sha":"f2b1fba91526f17b2aede6863bb7a6c29f1d7d03","units":["python3-13"],"window":"dev-v2-cycle-r45206840659"},"hold":{"code":"AMBIGUOUS","detail":"the run of the response is not the one that was asked for: display_title is not the expected one","stage":"build","units":["python3-13"]},"outcome":"HOLD","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","schema_version":1,"stages":[{"attempt":null,"conclusion":null,"dispatch_outcome":"AMBIGUOUS","run_id":null,"stage":"build","step_sha256":"82287c04e31010c2b30662b949ac0b59dad0e0681c7e406c29e0c4d11af5a43d","units":["python3-13"],"url":null,"workflow":"build-scan-publish-dev.yml"}]}''')
+REAL_DONE = json.loads(r'''{"cycle":{"attempt":"1","config_sha256":"21b78b23183cbf9dc4a934fd7865080bd2c9ec8650d6b18293c0b3c82e98983f","op_id":"op-cycle-r45218662124-a1","run_id":"45218662124","source_sha":"5a5a75e67564acc274eb12622452f82e916aad3d","units":["python3-13"],"window":"dev-v2-cycle-r45218662124"},"hold":null,"outcome":"COMPLETE","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","schema_version":1,"stages":[{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45218732526,"stage":"build","step_sha256":"4f439abbd0a1e6ad155b442ee765d2194ce7ef8b15a9435e909eb1f07672f438","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45218732526","workflow":"build-scan-publish-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45219187420,"stage":"sign","step_sha256":"653c49644baf8109f197c637de313257d61fb3ee1dc6b25449c03e96e9c0b6cd","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45219187420","workflow":"sign-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45219536906,"stage":"register","step_sha256":"51a1eb2d723c3286c89291fd5e61c60f12a1e16d21d15c560625c7740dc31813","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45219536906","workflow":"release-register-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45219696716,"stage":"consumer_smoke","step_sha256":"ac990e0101d2548d3e87a85cc544a8df2e4f83e8aa352583879a3fdda830c5ff","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45219696716","workflow":"consumer-smoke-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45219950520,"stage":"approve","step_sha256":"5533de6e5ba4aa45c8620bbba5c2effbcffd30cd22800ca70e49d149c6a752e9","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45219950520","workflow":"approve-policy-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45220417813,"stage":"promote","step_sha256":"b50d8c01471f8471a6bf0bad1c42f0c13cd22b92f7ffdc08cc22e1431b53065f","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45220417813","workflow":"promote-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45220862278,"stage":"independent_read","step_sha256":"4a3c06edd6aba7815eb4c2c0f5b9e2c0f26b861ad84689b67356e8aa5eea950a","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45220862278","workflow":"independent-read-dev.yml"}]}''')
+# The runs the real service lists for them: (id, workflow, title, created_at). The cycle runs are (id, created, updated).
+REAL_HOLD_RUN = (45206840659, '2026-11-23T15:35:01Z', '2026-11-23T15:35:28Z')
+REAL_DONE_RUN = (45218662124, '2026-11-23T16:37:49Z', '2026-11-23T16:50:31Z')
+REAL_BUILD_OF_THE_HOLD = (45206906317, 'build-scan-publish-dev.yml',
+                          'build-scan-publish DEV python3-13 window dev-v2-cycle-r45206840659', '2026-11-23T15:35:21Z')
+REAL_DONE_RUNS = (
+    (45218732526, 'build-scan-publish-dev.yml', 'build-scan-publish DEV python3-13 window dev-v2-cycle-r45218662124', '2026-11-23T16:38:11Z'),
+    (45219187420, 'sign-dev.yml', 'sign DEV python3-13 build 45218732526', '2026-11-23T16:40:39Z'),
+    (45219536906, 'release-register-dev.yml', 'register DEV Release r45218732526-a1', '2026-11-23T16:42:34Z'),
+    (45219696716, 'consumer-smoke-dev.yml', 'consumer smoke DEV python3-13 r45218732526-a1', '2026-11-23T16:43:26Z'),
+    (45219950520, 'approve-policy-dev.yml', 'approve DEV Release r45218732526-a1 by policy', '2026-11-23T16:44:49Z'),
+    (45220417813, 'promote-dev.yml', 'promote DEV r45218732526-a1 window dev-v2-cycle-r45218662124', '2026-11-23T16:47:15Z'),
+    (45220862278, 'independent-read-dev.yml', 'independent DEV release r45218732526-a1', '2026-11-23T16:49:40Z'))
+# The digests of the publish evidence of the two builds (read from the real artifacts).
+REAL_DIGESTS = {
+    45218732526: {'python3-13': 'sha256:5ecd45f7cf3722c36914e4cd82885aebbfa1cc94c475414b1e79770ee0760537',
+                 'python3-13-dev': 'sha256:f22cf17efea57f287281631164da82810581a0bf6b75bbc54d0d6711ece18853'},
+    45206906317: {'python3-13': 'sha256:c52585677ee82f3e33cd4aa47d13cdccc5bab7d9c044158d343c625cc26e39e9',
+                 'python3-13-dev': 'sha256:d56714e223bdd0f4722ed919bbb0394d084f759dd1aac20f3328544692f1d605'}}
+
+
+REAL_UNIT = 'python3-13'
+EVIDENCE_PREFIX = 'publish-evidence-1'
+
+
+def time_text(offset=0):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + offset))
+
+
+def record_zip(record, member='cycle-record.json'):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        archive.writestr(member, adapter.canonical(record) + '\n')
+    return buffer.getvalue()
+
+
+def add_artifact(github, run_id, sha, name, data, expired=False, digest=None):
+    identifier = 14_800_000_000 + len(github.artifacts) + 1
+    github.zips[identifier] = data
+    github.artifacts[identifier] = {
+        'id': identifier, 'name': name, 'expired': expired, 'size_in_bytes': len(data),
+        'digest': digest or 'sha256:' + hashlib.sha256(data).hexdigest(), 'workflow_run': {'id': run_id, 'head_sha': sha}}
+    return identifier
+
+
+def add_run(github, run_id, workflow, title, sha, created, conclusion='success', status='completed', updated=None,
+            inputs=None, attempt=1, branch='develop', event='workflow_dispatch'):
+    github.runs[run_id] = {
+        'id': run_id, 'run_attempt': attempt, 'path': WORKFLOW_PATH.format(workflow), 'event': event, 'status': status,
+        'conclusion': conclusion if status == 'completed' else None, 'head_branch': branch, 'head_sha': sha,
+        'created_at': created, 'run_started_at': created, 'display_title': title, 'workflow': workflow,
+        'inputs': inputs or {}, 'left': 0 if status == 'completed' else 10 ** 6}
+    if updated:
+        github.runs[run_id]['updated_at'] = updated
+    return github.runs[run_id]
+
+
+def add_cycle_run(github, record, run_id=RUN_ID, attempt='1', conclusion=None, created=None, updated=None,
+                  resume=None, data=None, with_record=True, **over):
+    """The run of the earlier cycle and its record artifact, as the service lists them."""
+    sha = record['cycle'].get('runner_sha') or record['cycle']['source_sha']
+    title = f"cycle DEV {' '.join(record['cycle']['units'])} at {sha}" + (f' resume {resume}' if resume else '')
+    conclusion = conclusion or ('success' if record['outcome'] == 'COMPLETE' else 'failure')
+    add_run(github, int(run_id), 'cycle-dev.yml', title, sha, created or time_text(-600), conclusion,
+            updated=updated or time_text(), **over)
+    if with_record:
+        add_artifact(github, int(run_id), sha, f'cycle-dev-record-r{run_id}-a{attempt}',
+                     data if data is not None else record_zip(record))
+
+
+def evidence_zip(digests):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        for member, digest in digests.items():
+            archive.writestr(member + '.json', json.dumps({
+                'repository': 'image-base-' + member, 'expected_index_digest': digest, 'published_digest': digest,
+                'read_back_digest': digest, 'read_back_matches': True}))
+    return buffer.getvalue()
+
+
+def reject_at(github, nth, status=422, body=None):
+    """The nth dispatch of the simulated service answers ``status`` and starts nothing; returns the undo."""
+    real = github.dispatch
+
+    def dispatch(request):
+        if len(github.dispatches) + 1 != nth:
+            return real(request)
+        github.dispatches.append(copy.deepcopy(request))
+        return {'status': status, 'body': body, 'error': None, 'api_version': adapter.API_VERSION}
+    github.dispatch = dispatch
+    return lambda: setattr(github, 'dispatch', real)
+
+
+def make_resume(github, names, tmp, target, run_id, sha=SHA, attempt='1', ticker=None, cls=None, **over):
+    """The cycle of a resume: window and configuration come from the record, never from the run."""
+    clock = ticker or Clock()
+    values, _ = runner.read_variables(VARIABLES)
+    holder = []
+    settings = dict(
+        sha=sha, window=None, config=None, op_id=runner.cycle_op_id(run_id, attempt), units=runner.resolve_units(ask, ' '.join(names)),
+        workflows=WORKFLOWS, reader=github, transport=github, fetcher=github,
+        journal=adapter.FileJournal(Path(tmp) / 'journal'), run_id=run_id, attempt=attempt,
+        sleep=clock.sleep, monotonic=clock.monotonic, poll_seconds=30, out=Path(tmp) / 'record', resume=target,
+        config_of=lambda window: runner.config_sha256(PROMOTE_TEXT, window, values))
+    settings.update(over)
+    if 'authorize' not in settings:
+        settings['authorize'] = runner.make_authorizer(context(attempt, run_id, sha), lambda: holder[0].shas())
+    (Path(tmp) / 'journal').mkdir(exist_ok=True)
+    (Path(tmp) / 'record').mkdir(exist_ok=True)
+    cycle = (cls or runner.Cycle)(**settings)
+    holder.append(cycle)
+    return cycle
+
+
+class ResumeCase(unittest.TestCase):
+    """Helpers: a first cycle that stops, the run and the record it left, and the resume."""
+    RESUME_RUN = '45200009999'
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._count = 0
+
+    def dir(self):
+        self._count += 1
+        path = Path(self._tmp.name) / str(self._count)
+        path.mkdir()
+        return path
+
+    def first(self, names=('alpha',), github=None, prepare=None, register=True, **over):
+        """A cycle that stops where ``prepare`` makes it stop; its run is listed unless ``register`` is False."""
+        github = github or FakeGitHub()
+        undo = prepare(github) if prepare else None
+        with contextlib.redirect_stdout(io.StringIO()):
+            record = make_cycle(github, names, self.dir(), **over).run()
+        if undo:
+            undo()
+        if register:
+            add_cycle_run(github, record)
+        return github, record
+
+    def resume(self, github, names=('alpha',), target=RUN_ID, run_id=None, sha=SHA, prepare=None, **over):
+        """(record, workflows dispatched by the resume, cycle)."""
+        before = len(github.dispatches)
+        undo = prepare(github) if prepare else None
+        cycle = make_resume(github, names, self.dir(), target, run_id or self.RESUME_RUN, sha, **over)
+        with contextlib.redirect_stdout(io.StringIO()):
+            record = cycle.run()
+        if undo:
+            undo()
+        return record, workflows_dispatched(github)[before:], cycle
+
+    def stages(self, record):
+        return [(entry['stage'], entry.get('origin')) for entry in record['stages']]
+
+    def code(self, record):
+        return record['hold']['code'] if record['hold'] else None
+
+    def truncate(self, github, record, keep, last_conclusion='success'):
+        """The record of a cycle that stopped after ``keep`` stages; the runs of the other stages stay where they are."""
+        shortened = copy.deepcopy(record)
+        shortened['stages'] = shortened['stages'][:keep]
+        shortened['outcome'], shortened['hold'] = 'HOLD', {'code': 'CYCLE_DEADLINE', 'stage': None}
+        if keep and last_conclusion is None:
+            shortened['stages'][-1]['conclusion'] = None
+        return shortened
+
+    def relist(self, github, record, **over):
+        for item in list(github.artifacts.values()):
+            if item['name'].startswith('cycle-dev-record-r' + RUN_ID):
+                del github.artifacts[item['id']]
+        add_cycle_run(github, record, **over)
+
+
+class ResumeRecordTests(unittest.TestCase):
+    """The record of an earlier cycle is read as it is written: whole, of a known shape, or a HOLD."""
+
+    def test_the_two_real_records_are_read(self):
+        for real, entries in ((REAL_HOLD, 1), (REAL_DONE, 7)):
+            facts = runner.check_record(copy.deepcopy(real))
+            self.assertEqual((len(facts['entries']), facts['advances'], facts['build_sha'], facts['links']), (entries, [], None, []))
+            self.assertEqual(facts['cycle']['units'], [REAL_UNIT])
+
+    def test_the_record_must_have_every_field_of_its_shape(self):
+        def broken(change):
+            record = copy.deepcopy(REAL_DONE)
+            change(record)
+            with self.assertRaises(runner.Hold) as raised:
+                runner.check_record(record)
+            return raised.exception.code
+        cases = {
+            'record': lambda r: r.update(record='other'), 'schema': lambda r: r.update(schema_version=2),
+            'repository': lambda r: r.update(repository='someone/else'), 'outcome': lambda r: r.update(outcome='DONE'),
+            'cycle missing': lambda r: r.pop('cycle'), 'window': lambda r: r['cycle'].update(window='X'),
+            'source sha': lambda r: r['cycle'].update(source_sha='abc'), 'config': lambda r: r['cycle'].update(config_sha256='1' * 63),
+            'run id': lambda r: r['cycle'].update(run_id=45218662124), 'op id': lambda r: r['cycle'].update(op_id='op'),
+            'units': lambda r: r['cycle'].update(units=[]), 'unit shape': lambda r: r['cycle'].update(units=['A b']),
+            'stages': lambda r: r.update(stages={}), 'stage name': lambda r: r['stages'][0].update(stage='other'),
+            'stage workflow': lambda r: r['stages'][1].update(workflow='build-scan-publish-dev.yml'),
+            'stage key': lambda r: r['stages'][1].update(step_sha256='1'),
+            'run id as bool': lambda r: r['stages'][1].update(run_id=True),
+            'run id as text': lambda r: r['stages'][1].update(run_id='45219187420'),
+            'attempt as bool': lambda r: r['stages'][1].update(attempt=True),
+            'chain attempt as bool': lambda r: r.update(resumed_from={'input': '1', 'chain': [{'run_id': 1, 'attempt': True}]}),
+            'url of another run': lambda r: r['stages'][1].update(url=r['stages'][2]['url']),
+            'attempt without a run': lambda r: r['stages'][0].update(run_id=None),
+            'conclusion type': lambda r: r['stages'][1].update(conclusion=1),
+            'sha': lambda r: r['stages'][1].update(sha='abc'), 'origin': lambda r: r['stages'][1].update(origin='MINE'),
+            'continuity initial': lambda r: r.update(continuity={'initial_sha': OTHER_SHA, 'build_sha': None, 'advances': []}),
+            'continuity advances': lambda r: r.update(continuity={'initial_sha': r['cycle']['source_sha'], 'build_sha': None, 'advances': {}}),
+            'advance chain': lambda r: r.update(continuity={'initial_sha': r['cycle']['source_sha'], 'build_sha': None,
+                                                           'advances': [{'previous': OTHER_SHA, 'head': HEADS[0]}]}),
+            'hold shape': lambda r: r.update(hold='x'),
+            'resumed_from shape': lambda r: r.update(resumed_from={'input': 'x', 'chain': []}),
+            'resumed_from chain': lambda r: r.update(resumed_from={'input': '1', 'chain': [{'run_id': 0, 'attempt': 1}]}),
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                self.assertEqual(broken(change), 'RESUME_RECORD_INVALID')
+
+    def test_the_chain_of_cycle_runs_keeps_only_the_fields_of_a_link(self):
+        record = copy.deepcopy(REAL_DONE)
+        record['resumed_from'] = {'input': '1', 'chain': [
+            {'run_id': 1, 'attempt': 1, 'op_id': 'op', 'token': 'x', 'hold': {'a': 1}, 'conclusion': True, 'outcome': 'HOLD'}]}
+        self.assertEqual(runner.check_record(record)['links'], [{'run_id': 1, 'attempt': 1, 'op_id': 'op', 'outcome': 'HOLD'}])
+
+    def test_the_artifact_is_hashed_to_its_listing_and_is_exactly_one_json_file(self):
+        data = record_zip(REAL_DONE)
+        listed = 'sha256:' + hashlib.sha256(data).hexdigest()
+        self.assertEqual(runner.read_record(data, listed), REAL_DONE)
+
+        def refused(blob, digest):
+            with self.assertRaises(runner.Hold) as raised:
+                runner.read_record(blob, digest)
+            return raised.exception.code
+        self.assertEqual(refused(data, None), 'RESUME_RECORD_UNREADABLE')
+        self.assertEqual(refused(data, 'sha256:' + '1' * 64), 'RESUME_RECORD_UNREADABLE')
+        self.assertEqual(refused(data, 'sha1:abc'), 'RESUME_RECORD_UNREADABLE')
+        for blob in (b'not a zip', record_zip(REAL_DONE, 'other.json'), record_zip([1]), b''):
+            self.assertEqual(refused(blob, 'sha256:' + hashlib.sha256(blob).hexdigest()), 'RESUME_RECORD_UNREADABLE')
+        two = io.BytesIO()
+        with zipfile.ZipFile(two, 'w') as archive:
+            archive.writestr('cycle-record.json', '{}')
+            archive.writestr('extra.json', '{}')
+        self.assertEqual(refused(two.getvalue(), 'sha256:' + hashlib.sha256(two.getvalue()).hexdigest()), 'RESUME_RECORD_UNREADABLE')
+        text = io.BytesIO()
+        with zipfile.ZipFile(text, 'w') as archive:
+            archive.writestr('cycle-record.json', b'\xff\xfe')
+        self.assertEqual(refused(text.getvalue(), 'sha256:' + hashlib.sha256(text.getvalue()).hexdigest()), 'RESUME_RECORD_UNREADABLE')
+
+    def test_the_planned_order_is_the_order_the_chain_dispatches_in(self):
+        github = FakeGitHub()
+        for names in (('alpha',), ('alpha', 'beta'), ('alpha', 'beta', 'gamma')):
+            with tempfile.TemporaryDirectory() as tmp:
+                cycle = make_cycle(FakeGitHub(), names, tmp)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    record = cycle.run()
+            self.assertEqual([(entry['stage'], entry['units']) for entry in record['stages']], runner.planned(names), names)
+        self.assertEqual(runner.planned(['a', 'b']), [
+            ('build', ['a', 'b']), ('sign', ['a']), ('sign', ['b']), ('register', ['a', 'b']), ('consumer_smoke', ['a']),
+            ('consumer_smoke', ['b']), ('approve', ['a', 'b']), ('promote', ['a', 'b']), ('independent_read', ['a', 'b'])])
+
+
+class ResumeFromTheLastProvenStageTests(ResumeCase):
+    """A cycle that stopped goes on from the last stage the API proves, and dispatches nothing twice."""
+
+    def test_a_hold_before_any_run_is_resumed_from_the_start_in_the_same_cycle(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 1))
+        self.assertEqual((self.code(one), one['stages'][0]['dispatch_outcome'], len(github.dispatches)), ('REJECTED', 'REJECTED', 1))
+        record, sent, cycle = self.resume(github)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual(sent, list(CHAIN_ORDER))
+        self.assertEqual(record['cycle']['window'], one['cycle']['window'])
+        self.assertEqual(record['cycle']['config_sha256'], one['cycle']['config_sha256'])
+        self.assertEqual(record['cycle']['source_sha'], SHA)
+        self.assertNotEqual(record['cycle']['op_id'], one['cycle']['op_id'])
+        self.assertEqual(record['cycle']['op_id'], runner.cycle_op_id(self.RESUME_RUN, '1'))
+        self.assertEqual(record['cycle']['run_id'], self.RESUME_RUN)
+        origin = record['resumed_from']
+        self.assertEqual((origin['run_id'], origin['attempt'], origin['input'], origin['outcome'], origin['hold']),
+                         (int(RUN_ID), 1, RUN_ID, 'HOLD', 'REJECTED'))
+        self.assertEqual(origin['summary'], {'inherited': 0, 'dispatched': 7})
+        self.assertEqual([link['run_id'] for link in origin['chain']], [int(RUN_ID)])
+
+    def test_after_the_build_and_the_signature_only_the_stages_with_no_run_are_dispatched(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 3))
+        self.assertEqual((self.code(one), [e['stage'] for e in one['stages']]), ('REJECTED', ['build', 'sign', 'register']))
+        record, sent, cycle = self.resume(github)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual(sent, list(CHAIN_ORDER[2:]))
+        self.assertEqual(self.stages(record), [('build', 'INHERITED'), ('sign', 'INHERITED')] + [
+            (stage, 'DISPATCHED') for stage in runner.STAGES[2:]])
+        build, sign = record['stages'][:2]
+        self.assertEqual((build['run_id'], sign['run_id']), (one['stages'][0]['run_id'], one['stages'][1]['run_id']))
+        self.assertEqual(build['proof']['by'], 'RECORD')
+        self.assertEqual((build['proof']['recorded_in'], build['proof']['step']), (int(RUN_ID), 'EQUAL'))
+        self.assertEqual((build['step_sha256'], sign['step_sha256']), (one['stages'][0]['step_sha256'], one['stages'][1]['step_sha256']))
+        self.assertEqual(record['resumed_from']['summary'], {'inherited': 2, 'dispatched': 5})
+        # nothing was written twice: one run of each workflow of the chain (the third request of the first cycle was refused)
+        runs = [run['workflow'] for run in github.runs.values() if run['workflow'] in CHAIN_ORDER]
+        self.assertEqual(sorted(runs), sorted(CHAIN_ORDER))
+        self.assertEqual(record['continuity']['build_sha'], SHA)
+
+    def test_a_failed_stage_is_not_re_run_when_the_policy_names_no_cause_and_the_record_keeps_it(self):
+        def prepare(github):
+            github.fail[('release-register-dev.yml', None)] = 'failure'
+        github, one = self.first(prepare=prepare)
+        self.assertEqual((self.code(one), one['hold']['stage']), ('RUN_NOT_SUCCESS', 'register'))
+        record, sent, _ = self.resume(github)
+        self.assertEqual((record['outcome'], self.code(record), record['hold']['stage'], sent), ('HOLD', 'RETRY_NOT_AUTHORIZED', 'register', []))
+        evidence = record['hold']['evidence']
+        self.assertEqual((evidence['policy'], evidence['reason'], evidence['failure_class'], evidence['conclusion']),
+                         ('HOLD', 'UNKNOWN_CAUSE', 'UNKNOWN', 'failure'))
+        self.assertEqual(self.stages(record), [('build', 'INHERITED'), ('sign', 'INHERITED'), ('register', 'CARRIED')])
+        self.assertEqual((record['stages'][-1]['run_id'], record['stages'][-1]['conclusion']),
+                         (one['stages'][-1]['run_id'], 'failure'))
+
+    def test_the_effect_of_a_failed_run_comes_from_its_jobs_and_a_cause_the_policy_knows_is_still_not_a_re_run(self):
+        class Named(runner.Cycle):
+            cause = None
+
+            def failure_code(self, stage, observation):
+                return self.cause
+        cases = (
+            # (workflow, conclusion, cause, effect, what the policy says)
+            ('consumer-smoke-dev.yml', 'timed_out', None, 'NONE', 'HOLD', 'RETRY_NOT_AUTHORIZED'),
+            ('consumer-smoke-dev.yml', 'timed_out', 'TIMEOUT', 'NONE', 'RETRY', 'RETRY_NOT_IMPLEMENTED'),
+            ('promote-dev.yml', 'failure', None, 'UNKNOWN', 'HOLD', 'RETRY_NOT_AUTHORIZED'),
+            ('promote-dev.yml', 'failure', 'TIMEOUT', 'UNKNOWN', 'REMEDIATE', 'RETRY_NOT_IMPLEMENTED'),
+            ('promote-dev.yml', 'failure', 'ACCESS_DENIED', 'UNKNOWN', 'HOLD', 'RETRY_NOT_AUTHORIZED'),
+            ('promote-dev.yml', 'failure', 'NOT_A_CODE', 'UNKNOWN', 'HOLD', 'RETRY_NOT_AUTHORIZED'),
+            ('release-register-dev.yml', 'cancelled', None, 'UNKNOWN', 'HOLD', 'RETRY_NOT_AUTHORIZED'),
+        )
+        for workflow, conclusion, cause, effect, says, code in cases:
+            with self.subTest(workflow=workflow, cause=cause):
+                github, one = self.first(prepare=lambda g: g.fail.update({(workflow, None): conclusion}))
+                Named.cause = cause
+                record, sent, _ = self.resume(github, cls=Named)
+                self.assertEqual((self.code(record), sent), (code, []))
+                evidence = record['hold']['evidence']
+                self.assertEqual((evidence['effect'], evidence['policy'], evidence['conclusion']), (effect, says, conclusion))
+
+    def test_a_promotion_that_was_done_leaves_only_the_independent_read(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 7))
+        self.assertEqual((self.code(one), one['stages'][-1]['stage']), ('REJECTED', 'independent_read'))
+        promotions = [run['id'] for run in github.runs.values() if run['workflow'] == 'promote-dev.yml']
+        record, sent, _ = self.resume(github)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual(sent, ['independent-read-dev.yml'])
+        self.assertEqual(self.stages(record)[:6], [(stage, 'INHERITED') for stage in runner.STAGES[:6]])
+        self.assertEqual(self.stages(record)[6], ('independent_read', 'DISPATCHED'))
+        self.assertEqual([run['id'] for run in github.runs.values() if run['workflow'] == 'promote-dev.yml'], promotions)
+        # the operation the read names is the one of the promotion run that was proven again
+        read = github.dispatches[-1]['body']['inputs']
+        self.assertEqual(read['operation'], f'op-promote-r{promotions[0]}-a1')
+
+    def test_a_batch_of_two_units_goes_on_with_the_unit_that_has_no_run(self):
+        github, one = self.first(('alpha', 'beta'), prepare=lambda g: reject_at(g, 3))
+        self.assertEqual([(e['stage'], e['units'], e['dispatch_outcome']) for e in one['stages']], [
+            ('build', ['alpha', 'beta'], 'DISPATCHED'), ('sign', ['alpha'], 'DISPATCHED'), ('sign', ['beta'], 'REJECTED')])
+        record, sent, _ = self.resume(github, ('alpha', 'beta'))
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual(sent, ['sign-dev.yml', 'release-register-dev.yml', 'consumer-smoke-dev.yml', 'consumer-smoke-dev.yml',
+                                'approve-policy-dev.yml', 'promote-dev.yml', 'independent-read-dev.yml'])
+        self.assertEqual(self.stages(record)[:2], [('build', 'INHERITED'), ('sign', 'INHERITED')])
+        self.assertEqual(self.stages(record)[2], ('sign', 'DISPATCHED'))
+        self.assertEqual(sum(run['workflow'] == 'sign-dev.yml' for run in github.runs.values()), 2)
+        self.assertEqual(record['resumed_from']['summary'], {'inherited': 2, 'dispatched': 7})
+
+    def test_a_complete_cycle_is_resumed_with_nothing_to_do_and_is_itself_resumable(self):
+        github, one = self.first(('alpha', 'beta'))
+        self.assertEqual(one['outcome'], 'COMPLETE')
+        count = len(github.dispatches)
+        record, sent, _ = self.resume(github, ('alpha', 'beta'))
+        self.assertEqual((record['outcome'], sent, len(github.dispatches)), ('COMPLETE', [], count))
+        self.assertEqual({origin for _, origin in self.stages(record)}, {'INHERITED'})
+        self.assertEqual(record['resumed_from']['summary'], {'inherited': 9, 'dispatched': 0})
+        # the resume is a cycle run with a record: a third run resumes that one, and the chain grows
+        add_cycle_run(github, record, self.RESUME_RUN, resume=RUN_ID)
+        third, sent, _ = self.resume(github, ('alpha', 'beta'), target=self.RESUME_RUN, run_id='45200019999')
+        self.assertEqual((third['outcome'], sent), ('COMPLETE', []), third['hold'])
+        self.assertEqual([link['run_id'] for link in third['resumed_from']['chain']], [int(RUN_ID), int(self.RESUME_RUN)])
+        self.assertEqual(third['cycle']['source_sha'], SHA)
+
+    def test_a_cycle_that_was_resumed_twice_in_a_row_each_time_from_the_last_run(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 1))
+        record, sent, _ = self.resume(github, prepare=lambda g: reject_at(g, len(g.dispatches) + 3))
+        self.assertEqual((self.code(record), record['hold']['stage'], sent), ('REJECTED', 'register', list(CHAIN_ORDER[:3])))
+        add_cycle_run(github, record, self.RESUME_RUN, resume=RUN_ID)
+        again, sent, _ = self.resume(github, target=self.RESUME_RUN, run_id='45200019999')
+        self.assertEqual(again['outcome'], 'COMPLETE', again['hold'])
+        self.assertEqual(sent, list(CHAIN_ORDER[2:]))
+        self.assertEqual([link['run_id'] for link in again['resumed_from']['chain']], [int(RUN_ID), int(self.RESUME_RUN)])
+        self.assertEqual(again['resumed_from']['input'], self.RESUME_RUN)
+        self.assertEqual(again['cycle']['window'], one['cycle']['window'])
+
+    def test_a_second_resume_of_the_same_cycle_finds_the_first_and_dispatches_nothing(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 3))
+        first, sent, _ = self.resume(github)
+        self.assertEqual(first['outcome'], 'COMPLETE')
+        count = len(github.dispatches)
+        for how in ('completed with a record', 'in flight'):
+            with self.subTest(how=how):
+                if how == 'in flight':
+                    del github.runs[int(self.RESUME_RUN)]
+                    for identifier in [i for i, a in github.artifacts.items() if a['workflow_run']['id'] == int(self.RESUME_RUN)]:
+                        del github.artifacts[identifier]
+                    add_cycle_run(github, first, self.RESUME_RUN, resume=RUN_ID, with_record=False, status='in_progress')
+                else:
+                    add_cycle_run(github, first, self.RESUME_RUN, resume=RUN_ID)
+                second, sent, _ = self.resume(github, run_id='45200019999')
+                self.assertEqual((second['outcome'], self.code(second), second['hold']['stage'], sent),
+                                 ('HOLD', 'RESUME_EXISTS', 'resume', []))
+                self.assertEqual(second['hold']['evidence'], {'resume_run': int(self.RESUME_RUN), 'resumes': int(RUN_ID)})
+        self.assertEqual(len(github.dispatches), count)
+
+    def test_an_earlier_resume_whose_record_expired_is_not_in_the_way(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 3))
+        add_cycle_run(github, one, '45200009990', resume=RUN_ID)
+        for item in github.artifacts.values():
+            if item['name'].startswith('cycle-dev-record-r45200009990'):
+                item['expired'] = True
+        record, sent, _ = self.resume(github)
+        self.assertEqual((record['outcome'], sent), ('COMPLETE', list(CHAIN_ORDER[2:])), record['hold'])
+
+    def test_an_earlier_resume_that_never_started_is_not_in_the_way_and_a_later_one_is_not_either(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 3))
+        dead = copy.deepcopy(one)
+        add_cycle_run(github, dead, '45200009990', resume=RUN_ID, with_record=False, conclusion='cancelled')
+        add_cycle_run(github, dead, '45200029999', resume=RUN_ID, with_record=False, status='in_progress')
+        record, sent, _ = self.resume(github)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual(sent, list(CHAIN_ORDER[2:]))
+
+    def test_a_chain_of_resumes_is_limited_by_the_max_attempts_of_the_policy(self):
+        self.assertEqual(runner.retry.DEFAULT_LIMITS.max_attempts, 3)
+        github, one = self.first(prepare=lambda g: reject_at(g, 1))
+        previous, target = one, RUN_ID
+        for number in (1, 2):
+            run_id = f'4520000{number}999'
+            record, _, _ = self.resume(github, target=target, run_id=run_id,
+                                       prepare=lambda g: reject_at(g, len(g.dispatches) + 1))
+            self.assertEqual(self.code(record), 'REJECTED', number)
+            add_cycle_run(github, record, run_id, resume=target)
+            previous, target = record, run_id
+        self.assertEqual(len(previous['resumed_from']['chain']), 2)
+        count = len(github.dispatches)
+        third, sent, _ = self.resume(github, target=target, run_id='45200039999')
+        self.assertEqual((self.code(third), sent, len(github.dispatches)), ('RESUME_LIMIT', [], count))
+        self.assertEqual(third['hold']['evidence'], {'attempts': 4, 'max_attempts': 3})
+
+    def test_the_record_of_a_resume_carries_identifiers_only(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 3))
+        record, _, _ = self.resume(github)
+        text = json.dumps(record)
+        for secret in (ACCOUNT, ROLE, ROLE_NAME, BUCKET):
+            self.assertNotIn(secret, text)
+        self.assertEqual(set(record['cycle']), {'window', 'op_id', 'source_sha', 'units', 'config_sha256', 'run_id', 'attempt',
+                                                 'runner_sha'})
+
+    def test_promotion_waits_for_everything_it_depends_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cycle = make_cycle(FakeGitHub(), ('alpha', 'beta'), tmp)
+        with self.assertRaises(runner.Hold) as raised:
+            cycle._before_promote()
+        self.assertEqual((raised.exception.code, raised.exception.stage), ('PROMOTE_DEPENDENCY_MISSING', 'promote'))
+        cycle.proven.update((stage, tuple(units)) for stage, units in cycle.plan if stage not in ('promote', 'independent_read'))
+        cycle._before_promote()
+        for missing in list(cycle.proven):
+            smaller = set(cycle.proven) - {missing}
+            cycle.proven.clear()
+            cycle.proven.update(smaller)
+            with self.assertRaises(runner.Hold, msg=str(missing)):
+                cycle._before_promote()
+            cycle.proven.add(missing)
+
+
+class ResumeProvesEachStageAgainTests(ResumeCase):
+    """The record is never the proof: a stage recorded as success that reads otherwise is a HOLD, and nothing is dispatched."""
+
+    def complete(self, names=('alpha',)):
+        github, one = self.first(names)
+        self.assertEqual(one['outcome'], 'COMPLETE')
+        return github, one
+
+    def runs_of(self, github, workflow):
+        return [run for run in github.runs.values() if run['workflow'] == workflow]
+
+    def held(self, github, names=('alpha',), **over):
+        count = len(github.dispatches)
+        record, sent, _ = self.resume(github, names, **over)
+        self.assertEqual((record['outcome'], sent, len(github.dispatches)), ('HOLD', [], count), record['hold'])
+        return record
+
+    def test_a_run_that_reads_back_with_another_identity_is_a_hold_for_each_identifier(self):
+        cases = {
+            'title': ('sign-dev.yml', lambda run: run.update(display_title='sign DEV alpha build 1'), 'RESUME_STAGE_DIVERGED', 'sign'),
+            'workflow path': ('sign-dev.yml', lambda run: run.update(path=WORKFLOW_PATH.format('promote-dev.yml')),
+                              'RESUME_STAGE_DIVERGED', 'sign'),
+            'branch': ('release-register-dev.yml', lambda run: run.update(head_branch='other'), 'RESUME_STAGE_DIVERGED', 'register'),
+            'event': ('consumer-smoke-dev.yml', lambda run: run.update(event='push'), 'RESUME_STAGE_DIVERGED', 'consumer_smoke'),
+            'head sha': ('approve-policy-dev.yml', lambda run: run.update(head_sha=OTHER_SHA), 'RESUME_STAGE_DIVERGED', 'approve'),
+            'conclusion': ('promote-dev.yml', lambda run: run.update(conclusion='failure'), 'RESUME_STAGE_DIVERGED', 'promote'),
+            'created long after the cycle': ('sign-dev.yml', lambda run: run.update(created_at=time_text(86400)),
+                                              'RESUME_STAGE_DIVERGED', 'sign'),
+            'created before the earlier stage': ('release-register-dev.yml', lambda run: run.update(created_at=time_text(-4000)),
+                                                  'RESUME_STAGE_DIVERGED', 'register'),
+            'attempt 2': ('independent-read-dev.yml', lambda run: run.update(run_attempt=2), 'RUN_NOT_FIRST_ATTEMPT', 'independent_read'),
+        }
+        for case, (workflow, change, code, stage) in cases.items():
+            with self.subTest(case=case):
+                github, one = self.complete()
+                change(self.runs_of(github, workflow)[0])
+                record = self.held(github)
+                self.assertEqual((self.code(record), record['hold']['stage']), (code, stage), case)
+
+    def test_a_run_id_out_of_the_order_of_the_chain_is_a_hold(self):
+        github, one = self.complete()
+        sign = self.runs_of(github, 'sign-dev.yml')[0]
+        build = self.runs_of(github, CHAIN_ORDER[0])[0]
+        sign['id'], build['id'] = build['id'], sign['id']
+        github.runs = {run['id']: run for run in github.runs.values()}
+        record = self.held(github)
+        self.assertEqual((self.code(record), record['hold']['stage']), ('RESUME_STAGE_DIVERGED', 'build'))
+
+    def test_the_step_recorded_must_be_the_dispatch_of_the_values_read_again(self):
+        github, one = self.complete()
+        record = copy.deepcopy(one)
+        record['stages'][3]['step_sha256'] = '1' * 64
+        self.relist(github, record)
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('RESUME_KEY_MISMATCH', 'consumer_smoke'))
+        self.assertEqual([origin for _, origin in self.stages(held)], ['INHERITED'] * 3 + ['CARRIED'])
+
+    def test_digests_that_are_not_the_ones_the_stages_were_dispatched_with_are_a_hold_at_the_signature(self):
+        github, one = self.complete()
+        build = self.runs_of(github, CHAIN_ORDER[0])[0]
+        identifier = next(i for i, a in github.artifacts.items() if a['workflow_run']['id'] == build['id'])
+        other = {'alpha': 'sha256:' + '1' * 64, 'alpha-dev': 'sha256:' + '2' * 64}
+        github.zips[identifier] = evidence_zip(other)
+        github.artifacts[identifier]['digest'] = 'sha256:' + hashlib.sha256(github.zips[identifier]).hexdigest()
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('RESUME_KEY_MISMATCH', 'sign'))
+        # the evidence is read again whole, not trusted from the record: a bad one stops at the build
+        github, one = self.complete()
+        build = self.runs_of(github, CHAIN_ORDER[0])[0]
+        identifier = next(i for i, a in github.artifacts.items() if a['workflow_run']['id'] == build['id'])
+        github.artifacts[identifier]['digest'] = 'sha256:' + '3' * 64
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('EVIDENCE_NOT_THE_LISTED_ONE', 'build'))
+
+    def test_the_stages_of_the_record_are_the_stages_of_the_chain_at_their_places_and_no_more(self):
+        github, one = self.first(('alpha', 'beta'), prepare=lambda g: reject_at(g, 3))
+        swapped = copy.deepcopy(one)
+        swapped['stages'][1]['units'], swapped['stages'][2]['units'] = ['beta'], ['alpha']
+        self.relist(github, one, data=record_zip(swapped))
+        held = self.held(github, ('alpha', 'beta'))
+        self.assertEqual((self.code(held), held['hold']['stage']), ('RESUME_RECORD_INVALID', 'resume'))
+        github, one = self.complete()
+        longer = copy.deepcopy(one)
+        last = longer['stages'][-1]
+        longer['stages'].append(dict(last, run_id=last['run_id'] + 1, url=runner.run_url(R, last['run_id'] + 1)))
+        self.relist(github, one, data=record_zip(longer))
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('RESUME_RECORD_INVALID', 'resume'))
+
+    def test_the_build_sha_of_the_record_is_the_one_of_the_build_run(self):
+        github, one = self.complete()
+        record = copy.deepcopy(one)
+        record['continuity']['build_sha'] = OTHER_SHA
+        self.relist(github, record)
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('RESUME_STAGE_DIVERGED', 'build'))
+
+    def test_a_run_that_is_alive_or_unknown_is_never_dispatched_over(self):
+        # the record says success, the run is alive again or cannot be read
+        github, one = self.complete()
+        self.runs_of(github, 'sign-dev.yml')[0].update(status='in_progress', conclusion=None, left=10 ** 6)
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('STAGE_IN_FLIGHT', 'sign'))
+        # a run of the chain with no record, alive
+        github, one = self.complete()
+        shortened = self.truncate(github, one, 2)
+        self.relist(github, shortened)
+        register = self.runs_of(github, 'release-register-dev.yml')[0]
+        register.update(status='in_progress', conclusion=None, left=10 ** 6)
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('STAGE_IN_FLIGHT', 'register'))
+        self.assertEqual(self.stages(held)[-1], ('register', 'OBSERVED'))
+        # a run that cannot be read
+        github, one = self.complete()
+        original = github.get
+        target = self.runs_of(github, 'consumer-smoke-dev.yml')[0]['id']
+        github.get = lambda path, query: (500, {}) if path.endswith(f'/runs/{target}/attempts/1') else original(path, query)
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('STAGE_NOT_READ', 'consumer_smoke'))
+        # the listing of the runs of a stage that cannot be read
+        github, one = self.complete()
+        original = github.get
+        github.get = lambda path, query: (500, {}) if path.endswith('/workflows/approve-policy-dev.yml/runs') else original(path, query)
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('STAGE_RUNS_NOT_READ', 'approve'))
+
+    def test_a_run_whose_jobs_say_another_commit_is_refused_by_the_read_back(self):
+        github, one = self.complete()
+        original = github.jobs
+        target = self.runs_of(github, 'sign-dev.yml')[0]['id']
+        github.jobs = lambda run: [dict(job, head_sha=OTHER_SHA) for job in original(run)] if run['id'] == target else original(run)
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('RUN_IDENTITY_REFUSED', 'sign'))
+        self.assertIn('another origin', held['hold']['detail'])
+        self.assertEqual(self.stages(held)[-1], ('sign', 'CARRIED'))
+
+    def test_a_stage_that_is_not_the_one_the_chain_expects_at_its_place_is_refused(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 3))
+        cycle = make_resume(github, ('alpha',), self.dir(), RUN_ID, self.RESUME_RUN)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cycle._prepare_resume()
+        for position, stage, units in ((0, 'sign', ['alpha']), (1, 'build', ['alpha']), (0, 'build', ['beta']), (7, 'build', ['alpha'])):
+            with self.assertRaises(runner.Hold) as raised:
+                cycle._resumed(position, stage, units, {})
+            self.assertEqual(raised.exception.code, 'RESUME_PLAN_MISMATCH', (position, stage, units))
+
+    def test_two_runs_with_the_title_of_a_stage_are_a_hold_even_when_the_record_names_one(self):
+        github, one = self.complete()
+        sign = self.runs_of(github, 'sign-dev.yml')[0]
+        add_run(github, sign['id'] + 1, 'sign-dev.yml', sign['display_title'], sign['head_sha'], sign['created_at'])
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('STAGE_RUN_AMBIGUOUS', 'sign'))
+
+    def test_a_promotion_by_another_title_is_a_hold_whatever_the_record_says(self):
+        github, one = self.complete()
+        release = self.runs_of(github, 'promote-dev.yml')[0]['display_title'].split()[2]
+        add_run(github, 45200000090, 'promote-dev.yml', f'promote DEV {release} window dev-v2-cycle-r1', SHA, time_text(-300))
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('PROMOTE_BY_OTHER_PATH', 'promote'))
+        self.assertEqual(held['hold']['evidence'], {'runs': [45200000090]})
+        # and a promotion of the release that is of another branch or event is seen too
+        github, one = self.complete()
+        add_run(github, 45200000091, 'promote-dev.yml', f'promote DEV {release} window x', SHA, time_text(-300), event='push')
+        self.assertEqual(self.code(self.held(github)), 'PROMOTE_BY_OTHER_PATH')
+        # another release is not in the way
+        github, one = self.complete()
+        add_run(github, 45200000092, 'promote-dev.yml', 'promote DEV r1-a1 window dev-v2-cycle-r1', SHA, time_text(-300))
+        record, sent, _ = self.resume(github)
+        self.assertEqual((record['outcome'], sent), ('COMPLETE', []))
+
+    def unknown_promotion(self, change):
+        """A cycle that died while its promotion ran: the record has no conclusion for it and no independent read."""
+        github, one = self.complete()
+        record = self.truncate(github, one, 6, last_conclusion=None)
+        self.relist(github, record)
+        promotion = self.runs_of(github, 'promote-dev.yml')[0]
+        read = self.runs_of(github, 'independent-read-dev.yml')[0]
+        del github.runs[read['id']]
+        change(github, promotion)
+        return github, record
+
+    def test_a_promotion_with_an_unknown_result_is_decided_only_by_what_the_service_reads(self):
+        # (a) it is still running: HOLD, nothing is dispatched
+        github, _ = self.unknown_promotion(lambda g, run: run.update(status='in_progress', conclusion=None, left=10 ** 6))
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('STAGE_IN_FLIGHT', 'promote'))
+        self.assertEqual(self.stages(held)[-1], ('promote', 'CARRIED'))
+        # (b) it finished with success while the cycle was away: read, then only the independent read is dispatched
+        github, _ = self.unknown_promotion(lambda g, run: None)
+        record, sent, _ = self.resume(github)
+        self.assertEqual((record['outcome'], sent), ('COMPLETE', ['independent-read-dev.yml']), record['hold'])
+        self.assertEqual(self.stages(record)[5], ('promote', 'INHERITED'))
+        # (c) it finished with a failure: not re-run (its effect is unknown, and the policy does not authorize it)
+        github, _ = self.unknown_promotion(lambda g, run: run.update(conclusion='failure'))
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['evidence']['effect']), ('RETRY_NOT_AUTHORIZED', 'UNKNOWN'))
+        self.assertEqual(held['stages'][-1]['conclusion'], 'failure')
+        # (d) the dispatch was never settled and no run is listed: HOLD however long ago, never a second promotion
+        github, record = self.unknown_promotion(lambda g, run: g.runs.pop(run['id']))
+        record = copy.deepcopy(record)
+        record['stages'][5].update(dispatch_outcome='AMBIGUOUS', run_id=None, attempt=None, url=None, conclusion=None)
+        self.relist(github, record)
+        held = self.held(github, clock=lambda: time.time() + 10 ** 6)  # however long after the earlier run ended
+        self.assertEqual((self.code(held), held['hold']['stage']), ('PROMOTE_UNSETTLED', 'promote'))
+        # (e) the same, but one run with the title is listed: adopted, because everything agrees, and read back
+        github, record = self.unknown_promotion(lambda g, run: None)
+        record = copy.deepcopy(record)
+        record['stages'][5].update(dispatch_outcome='AMBIGUOUS', run_id=None, attempt=None, url=None, conclusion=None)
+        self.relist(github, record)
+        result, sent, _ = self.resume(github)
+        self.assertEqual((result['outcome'], sent), ('COMPLETE', ['independent-read-dev.yml']), result['hold'])
+        promote = result['stages'][5]
+        self.assertEqual((promote['origin'], promote['proof']['by'], promote['proof']['step'], promote['dispatch_outcome']),
+                         ('INHERITED', 'LISTING', 'EQUAL', 'AMBIGUOUS'))
+
+
+class ResumeSameCycleTests(ResumeCase):
+    """The record must be of the same cycle: repository, workflow, window, units, configuration and sha."""
+
+    def setUp(self):
+        super().setUp()
+        self.github, self.one = self.first(prepare=lambda g: reject_at(g, 3))
+        self.count = len(self.github.dispatches)
+
+    def altered(self, change, **over):
+        """A record that was changed after the run wrote it: the run, its title and its conclusion stay the original's."""
+        record = copy.deepcopy(self.one)
+        change(record)
+        self.relist(self.github, self.one, data=record_zip(record), **over)
+        return self.resume(self.github)
+
+    def assert_held(self, result, code):
+        record, sent, _ = result
+        self.assertEqual((record['outcome'], self.code(record), sent, len(self.github.dispatches)),
+                         ('HOLD', code, [], self.count), record['hold'])
+        return record
+
+    def test_a_record_of_another_window_sha_run_configuration_or_units_is_not_resumed(self):
+        cases = {
+            'window': lambda r: r['cycle'].update(window='dev-v2-cycle-r45200000002'),
+            'window of no cycle': lambda r: r['cycle'].update(window='some-window'),
+            'start sha': lambda r: (r['cycle'].update(source_sha=OTHER_SHA), r['continuity'].update(initial_sha=OTHER_SHA)),
+            'run id': lambda r: r['cycle'].update(run_id='45200000777'),
+            'run id with its own op id': lambda r: r['cycle'].update(run_id='45200000777', op_id='op-cycle-r45200000777-a1'),
+            'attempt': lambda r: r['cycle'].update(attempt='2'),
+            'attempt with its own op id': lambda r: r['cycle'].update(attempt='2', op_id=f'op-cycle-r{RUN_ID}-a2'),
+            'op id': lambda r: r['cycle'].update(op_id='op-cycle-r45200000002-a1'),
+            'configuration': lambda r: r['cycle'].update(config_sha256='1' * 64),
+            'units': lambda r: r['cycle'].update(units=['beta']),
+            'outcome claims a complete cycle': lambda r: r.update(outcome='COMPLETE'),
+            'resumed_from in a record that was not resumed': lambda r: r.update(resumed_from={'input': '1', 'chain': []}),
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                # the window of another cycle names a run that began it, and that run is not here to be read
+                self.assert_held(self.altered(change), 'RESUME_PRIOR_NOT_READ' if case == 'window' else 'RESUME_NOT_THE_SAME_CYCLE')
+        # a start sha that the continuity of the record does not repeat is a record that contradicts itself
+        self.assert_held(self.altered(lambda r: r['cycle'].update(source_sha=OTHER_SHA)), 'RESUME_RECORD_INVALID')
+
+    def test_the_configuration_of_the_variables_must_be_the_one_of_the_record(self):
+        other = dict(VARIABLES, FACTORY_V2_DEV_RECORDS_BUCKET='another-records-bucket')
+        values, _ = runner.read_variables(other)
+        record, sent, _ = self.resume(self.github, config_of=lambda window: runner.config_sha256(PROMOTE_TEXT, window, values))
+        self.assertEqual((self.code(record), sent), ('RESUME_NOT_THE_SAME_CYCLE', []))
+
+    def test_a_record_of_another_repository_or_shape_is_invalid(self):
+        self.assert_held(self.altered(lambda r: r.update(repository='someone/else')), 'RESUME_RECORD_INVALID')
+        self.assert_held(self.altered(lambda r: r['stages'].append(copy.deepcopy(r['stages'][0]))), 'RESUME_RECORD_INVALID')
+        self.assert_held(self.altered(lambda r: r['stages'].reverse()), 'RESUME_RECORD_INVALID')
+        self.assert_held(self.altered(lambda r: r['stages'][1].update(conclusion='failure')), 'RESUME_RECORD_INVALID')
+        self.assert_held(self.altered(lambda r: r['stages'].__setitem__(1, dict(r['stages'][1], run_id=r['stages'][0]['run_id'] - 1,
+                                                                             url=runner.run_url(R, r['stages'][0]['run_id'] - 1)))),
+                         'RESUME_RECORD_INVALID')
+        self.assert_held(self.altered(lambda r: r['stages'].extend(r['stages'][:1] * 9)), 'RESUME_RECORD_INVALID')
+
+    def test_the_units_of_the_command_must_be_the_units_of_the_run_that_is_resumed(self):
+        record, sent, _ = self.resume(self.github, ('beta',))
+        self.assertEqual((self.code(record), sent), ('RESUME_PRIOR_IDENTITY', []))
+        record, sent, _ = self.resume(self.github, ('alpha', 'beta'))
+        self.assertEqual((self.code(record), sent), ('RESUME_PRIOR_IDENTITY', []))
+
+    def test_the_run_that_is_resumed_is_a_finished_cycle_run_of_this_workflow_on_develop(self):
+        run = self.github.runs[int(RUN_ID)]
+        cases = {
+            'branch': (lambda: run.update(head_branch='other'), 'RESUME_PRIOR_IDENTITY'),
+            'event': (lambda: run.update(event='push'), 'RESUME_PRIOR_IDENTITY'),
+            'workflow': (lambda: run.update(path=WORKFLOW_PATH.format('promote-dev.yml')), 'RESUME_PRIOR_IDENTITY'),
+            'sha in the title': (lambda: run.update(display_title=run['display_title'].replace(SHA, OTHER_SHA)), 'RESUME_PRIOR_IDENTITY'),
+            'title of another kind': (lambda: run.update(display_title='something else'), 'RESUME_PRIOR_IDENTITY'),
+            'a resume mark the record does not have': (lambda: run.update(display_title=run['display_title'] + ' resume 1'),
+                                                        'RESUME_NOT_THE_SAME_CYCLE'),
+            'alive': (lambda: run.update(status='in_progress', conclusion=None, left=10 ** 6), 'RESUME_PRIOR_IN_FLIGHT'),
+            'skipped': (lambda: run.update(conclusion='skipped'), 'RESUME_PRIOR_NOT_RESUMABLE'),
+            'success without a complete record': (lambda: run.update(conclusion='success'), 'RESUME_NOT_THE_SAME_CYCLE'),
+        }
+        for case, (change, code) in cases.items():
+            with self.subTest(case=case):
+                saved = dict(run)
+                try:
+                    change()
+                    self.assert_held(self.resume(self.github), code)
+                finally:
+                    run.clear()
+                    run.update(saved)
+        self.assert_held(self.resume(self.github, target='45200000555'), 'RESUME_PRIOR_NOT_READ')
+        original = self.github.get
+        self.github.get = lambda path, query: (500, {}) if path.endswith(f'/runs/{RUN_ID}/attempts/1') else original(path, query)
+        self.assert_held(self.resume(self.github), 'RESUME_PRIOR_NOT_READ')
+        self.github.get = original
+        run.pop('updated_at')
+        self.assert_held(self.resume(self.github), 'RESUME_PRIOR_NOT_READ')
+
+    def test_the_record_artifact_must_exist_be_live_and_be_the_one_the_listing_hashes(self):
+        artifacts = self.github.artifacts
+        identifier = next(i for i, a in artifacts.items() if a['name'].startswith('cycle-dev-record'))
+        saved = dict(artifacts[identifier])
+        cases = {
+            'expired': (lambda: artifacts[identifier].update(expired=True), 'RESUME_RECORD_MISSING'),
+            'another name': (lambda: artifacts[identifier].update(name='cycle-dev-record-r1-a1'), 'RESUME_PRIOR_IDENTITY'),
+            'another attempt': (lambda: artifacts[identifier].update(name=f'cycle-dev-record-r{RUN_ID}-a2'), 'RESUME_RECORD_MISSING'),
+            'no digest': (lambda: artifacts[identifier].update(digest=None), 'RESUME_RECORD_UNREADABLE'),
+            'another digest': (lambda: artifacts[identifier].update(digest='sha256:' + '1' * 64), 'RESUME_RECORD_UNREADABLE'),
+            'of another run': (lambda: artifacts[identifier].update(workflow_run={'id': 1, 'head_sha': SHA}), 'RESUME_RECORD_MISSING'),
+        }
+        for case, (change, code) in cases.items():
+            with self.subTest(case=case):
+                try:
+                    change()
+                    self.assert_held(self.resume(self.github), code)
+                finally:
+                    artifacts[identifier].clear()
+                    artifacts[identifier].update(saved)
+        del artifacts[identifier]
+        self.assert_held(self.resume(self.github), 'RESUME_RECORD_MISSING')
+        for data in (b'garbage', record_zip(self.one, 'elsewhere.json'), record_zip([1, 2])):
+            self.github.artifacts.clear()
+            add_artifact(self.github, int(RUN_ID), SHA, f'cycle-dev-record-r{RUN_ID}-a1', data)
+            self.assert_held(self.resume(self.github), 'RESUME_RECORD_UNREADABLE')
+        self.github.artifacts.clear()
+        add_artifact(self.github, int(RUN_ID), SHA, f'cycle-dev-record-r{RUN_ID}-a1', record_zip(self.one))
+        original = self.github.artifact_zip
+        self.github.artifact_zip = lambda repository, identifier: (_ for _ in ()).throw(OSError('network'))
+        self.assert_held(self.resume(self.github), 'ARTIFACT_TRANSPORT')
+        self.github.artifact_zip = original
+
+    def test_the_run_is_named_by_id_with_an_optional_attempt_and_is_resumed_from_the_first_attempt_only(self):
+        for text in ('abc', '', '0', '12-a', '12-b3', '-a1', '1 2', '1' * 20):
+            record, sent, _ = self.resume(self.github, target=text)
+            self.assertEqual((self.code(record), sent), ('RESUME_INPUT', []), text)
+        record, sent, _ = self.resume(self.github, target=RUN_ID + '-a1')
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual(record['resumed_from']['input'], RUN_ID + '-a1')
+        again, sent, cycle = self.resume(self.github, attempt='2', run_id='45200019999')
+        self.assertEqual((self.code(again), again['hold']['stage'], sent), ('RESUME_RERUN', 'resume', []))
+        self.assertEqual(again['cycle']['op_id'], runner.cycle_op_id('45200019999', '2'))
+
+
+class ResumeFindsTheRunOfAStageTests(ResumeCase):
+    """A run the record does not name is taken for the stage only when everything agrees; otherwise HOLD."""
+
+    def lost(self, keep=2, nth=None):
+        """A cycle whose record stops after ``keep`` stages though the runs of the next ones exist."""
+        github, one = self.first(register=False)
+        record = self.truncate(github, one, keep)
+        add_cycle_run(github, record)
+        return github, record
+
+    def test_a_run_dispatched_just_before_the_cycle_ended_is_adopted_by_the_listing_and_proven_again(self):
+        github, record = self.lost(2)
+        before = len(github.dispatches)
+        result, sent, _ = self.resume(github)
+        self.assertEqual(result['outcome'], 'COMPLETE', result['hold'])
+        self.assertEqual(sent, [])  # the runs of every later stage exist: all adopted, nothing is sent again
+        kinds = [(entry['proof']['by'], entry['proof']['step']) for entry in result['stages'][2:]]
+        self.assertEqual(kinds, [('LISTING', 'NOT_RECORDED')] * 5)
+        self.assertEqual([entry['dispatch_outcome'] for entry in result['stages'][2:]], ['FOUND_BY_LISTING'] * 5)
+        self.assertEqual(len(github.dispatches), before)
+
+    def test_a_run_of_the_title_that_cannot_be_the_one_of_this_cycle_is_a_hold_with_what_was_found(self):
+        cases = {
+            'created after the earlier run ended': (lambda run: run.update(created_at=time_text(86400)), 'STAGE_RUN_NOT_ADOPTABLE'),
+            'created before the earlier run began': (lambda run: run.update(created_at=time_text(-86400)), 'STAGE_RUN_NOT_ADOPTABLE'),
+            'of a commit the cycle did not accept': (lambda run: run.update(head_sha=OTHER_SHA), 'STAGE_RUN_NOT_ADOPTABLE'),
+            'attempt 2': (lambda run: run.update(run_attempt=2), 'STAGE_RUN_NOT_ADOPTABLE'),
+            'older than the earlier run': (lambda run: run.update(id=45200000000), 'STAGE_RUN_NOT_ADOPTABLE'),
+        }
+        for case, (change, code) in cases.items():
+            with self.subTest(case=case):
+                github, record = self.lost(2)
+                register = next(run for run in github.runs.values() if run['workflow'] == 'release-register-dev.yml')
+                change(register)
+                github.runs = {run['id']: run for run in github.runs.values()}
+                count = len(github.dispatches)
+                result, sent, _ = self.resume(github)
+                self.assertEqual((self.code(result), result['hold']['stage'], sent, len(github.dispatches)),
+                                 (code, 'register', [], count), case)
+                self.assertEqual(self.stages(result)[-1], ('register', 'OBSERVED'))
+
+    def test_an_adopted_run_must_come_after_the_stage_before_it_in_the_order_of_the_ids_and_of_the_creation(self):
+        github, record = self.lost(2)
+        sign = next(run for run in github.runs.values() if run['workflow'] == 'sign-dev.yml')
+        register = next(run for run in github.runs.values() if run['workflow'] == 'release-register-dev.yml')
+        register['id'] = 45200000050  # after the earlier cycle run (45200000001), but before the signature
+        github.runs = {run['id']: run for run in github.runs.values()}
+        result, sent, _ = self.resume(github)
+        self.assertEqual((self.code(result), result['hold']['stage'], sent), ('RESUME_STAGE_DIVERGED', 'register', []))
+        github, record = self.lost(2)
+        register = next(run for run in github.runs.values() if run['workflow'] == 'release-register-dev.yml')
+        register['created_at'] = time_text(-300)  # inside the window of the earlier run, but before the signature
+        result, sent, _ = self.resume(github)
+        self.assertEqual((self.code(result), result['hold']['stage'], sent), ('RESUME_STAGE_DIVERGED', 'register', []))
+
+    def test_a_run_that_stopped_the_resume_is_kept_with_the_key_of_its_own_commit_and_a_later_resume_proves_it(self):
+        first, second = HEADS[0], HEADS[1]
+        github = FakeGitHub()
+        github.history = [(SHA, []), (first, ['docs/a.md']), (second, ['docs/b.md'])]
+        advance_after(github, 'sign-dev.yml', first)
+        github, one = self.first(github=github, register=False)
+        self.assertEqual(one['outcome'], 'COMPLETE', one['hold'])
+        record = self.truncate(github, one, 2)
+        add_cycle_run(github, record)
+        register = next(run for run in github.runs.values() if run['workflow'] == 'release-register-dev.yml')
+        self.assertEqual(register['head_sha'], first)
+        register.update(status='in_progress', conclusion=None, left=10 ** 6)
+        github.head = second
+        github.history = [(SHA, []), (first, ['docs/a.md']), (second, ['docs/b.md'])]
+        held, sent, _ = self.resume(github, sha=second)
+        self.assertEqual((self.code(held), held['hold']['stage'], sent), ('STAGE_IN_FLIGHT', 'register', []))
+        kept = held['stages'][-1]
+        self.assertEqual((kept['origin'], kept['sha'], kept['run_id']), ('OBSERVED', first, register['id']))
+        # the run ends with success; a resume of the resume reads it again with the key it was kept with
+        register.update(status='completed', conclusion='success', left=0)
+        add_cycle_run(github, held, self.RESUME_RUN, resume=RUN_ID)
+        done, sent, _ = self.resume(github, sha=second, target=self.RESUME_RUN, run_id='45200019999')
+        self.assertEqual(done['outcome'], 'COMPLETE', done['hold'])
+        self.assertEqual(sent, [])  # the runs of the stages after it exist and are adopted, by the window of the whole chain
+        self.assertEqual(self.stages(done)[2], ('register', 'INHERITED'))
+        self.assertEqual(done['stages'][2]['step_sha256'], kept['step_sha256'])
+
+    def test_a_run_of_an_older_head_than_the_stage_before_it_is_not_the_next_stage(self):
+        first = HEADS[0]
+        github = FakeGitHub()
+        github.history = [(SHA, []), (first, ['docs/a.md'])]
+        advance_after(github, 'sign-dev.yml', first)
+        github, one = self.first(github=github, register=False)
+        self.assertEqual(one['outcome'], 'COMPLETE', one['hold'])
+        record = self.truncate(github, one, 3)  # the record stops after the registration, made at the new head
+        add_cycle_run(github, record)
+        smoke = next(run for run in github.runs.values() if run['workflow'] == 'consumer-smoke-dev.yml')
+        smoke['head_sha'] = SHA  # a run of the start sha after one of the new head: out of the order of the chain
+        github.head = first
+        result, sent, _ = self.resume(github, sha=first)
+        self.assertEqual((self.code(result), result['hold']['stage'], sent), ('RESUME_STAGE_DIVERGED', 'consumer_smoke', []))
+
+    def test_two_candidates_or_a_run_the_record_says_was_never_sent_are_a_hold(self):
+        github, record = self.lost(2)
+        register = next(run for run in github.runs.values() if run['workflow'] == 'release-register-dev.yml')
+        add_run(github, register['id'] + 1, 'release-register-dev.yml', register['display_title'], SHA, register['created_at'])
+        result, sent, _ = self.resume(github)
+        self.assertEqual((self.code(result), sent), ('STAGE_RUN_AMBIGUOUS', []))
+        github, one = self.first(register=False)
+        record = self.truncate(github, one, 2)
+        record['stages'].append(dict(one['stages'][2], dispatch_outcome='REJECTED', run_id=None, attempt=None, url=None, conclusion=None))
+        add_cycle_run(github, record)
+        result, sent, _ = self.resume(github)
+        self.assertEqual((self.code(result), result['hold']['stage'], sent), ('STAGE_RUN_NOT_OF_THE_CYCLE', 'register', []))
+        self.assertEqual(self.stages(result)[-1], ('register', 'CARRIED'))
+
+    def test_a_dispatch_that_was_not_settled_and_left_no_run_waits_until_the_earlier_run_ended_long_ago(self):
+        def build(github):
+            github.answer = {'status': 204, 'body': None, 'error': None, 'api_version': adapter.API_VERSION}
+            return lambda: setattr(github, 'answer', None)
+        github, one = self.first(prepare=build, register=False)
+        self.assertEqual((self.code(one), one['stages'][0]['dispatch_outcome'], len(github.dispatches)), ('AMBIGUOUS', 'AMBIGUOUS', 1))
+        add_cycle_run(github, one, updated=time_text(-30))
+        count = len(github.dispatches)
+        result, sent, _ = self.resume(github)
+        self.assertEqual((self.code(result), result['hold']['stage'], sent, len(github.dispatches)),
+                         ('RESUME_DISPATCH_UNSETTLED', 'build', [], count))
+        del github.runs[int(RUN_ID)]
+        github.artifacts.clear()
+        add_cycle_run(github, one, updated=time_text(-1200))
+        result, sent, _ = self.resume(github)
+        self.assertEqual(result['outcome'], 'COMPLETE', result['hold'])
+        self.assertEqual(sent, list(CHAIN_ORDER))
+        self.assertEqual(self.stages(result)[0], ('build', 'DISPATCHED'))
+
+    def test_a_dispatch_that_the_service_refused_is_dispatched_again_at_once(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 2, 403), register=False)
+        self.assertEqual(self.code(one), 'REJECTED')
+        add_cycle_run(github, one, updated=time_text(-1))
+        result, sent, _ = self.resume(github)
+        self.assertEqual((result['outcome'], sent), ('COMPLETE', list(CHAIN_ORDER[1:])), result['hold'])
+
+
+class ResumeOnRealRecordsTests(ResumeCase):
+    """The records of the two real cycles of the first proofs, against the runs the real service lists for them."""
+
+    def setUp(self):
+        super().setUp()
+        self.values, _ = runner.read_variables(VARIABLES)
+
+    def service(self, record, cycle_run, runs, head, digests_by_build=None):
+        github = FakeGitHub(head=head)
+        github.next_id = 45300000000
+        github.expected = (record['cycle']['window'], record['cycle']['config_sha256'])
+        add_cycle_run(github, record, cycle_run[0], created=cycle_run[1], updated=cycle_run[2])
+        for run_id, workflow, title, created in runs:
+            add_run(github, run_id, workflow, title, head, created, inputs={
+                'unit': REAL_UNIT, 'window': record['cycle']['window'], 'publish': 'true', 'sha': head}
+                if workflow == CHAIN_ORDER[0] else {})
+            if run_id in REAL_DIGESTS:
+                add_artifact(github, run_id, head, EVIDENCE_PREFIX, evidence_zip(REAL_DIGESTS[run_id]))
+        return github
+
+    def resume_real(self, github, record, cycle_run, sha, **over):
+        cycle = make_resume(github, (REAL_UNIT,), self.dir(), str(cycle_run[0]), '45300009999', sha,
+                            config_of=lambda window: record['cycle']['config_sha256'], **over)
+        before = len(github.dispatches)
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = cycle.run()
+        return result, workflows_dispatched(github)[before:]
+
+    def test_the_real_complete_cycle_is_proven_again_stage_by_stage_with_the_keys_of_the_real_dispatches(self):
+        sha = REAL_DONE['cycle']['source_sha']
+        github = self.service(REAL_DONE, REAL_DONE_RUN, REAL_DONE_RUNS, sha)
+        result, sent = self.resume_real(github, REAL_DONE, REAL_DONE_RUN, sha)
+        self.assertEqual((result['outcome'], sent), ('COMPLETE', []), result['hold'])
+        self.assertEqual(self.stages(result), [(stage, 'INHERITED') for stage in runner.STAGES])
+        # every key is computed again from the evidence, the release, the runs and the operation, and is the real one
+        self.assertEqual([entry['step_sha256'] for entry in result['stages']],
+                         [entry['step_sha256'] for entry in REAL_DONE['stages']])
+        self.assertEqual([entry['run_id'] for entry in result['stages']], [run[0] for run in REAL_DONE_RUNS])
+        self.assertEqual(result['cycle']['window'], 'dev-v2-cycle-r45218662124')
+        self.assertEqual(result['continuity']['build_sha'], sha)
+        self.assertEqual(result['resumed_from']['summary'], {'inherited': 7, 'dispatched': 0})
+
+    def test_a_digest_that_is_not_the_one_the_real_signature_was_dispatched_with_is_a_hold(self):
+        sha = REAL_DONE['cycle']['source_sha']
+        github = self.service(REAL_DONE, REAL_DONE_RUN, REAL_DONE_RUNS, sha)
+        digests = dict(REAL_DIGESTS[45218732526], **{'python3-13': 'sha256:' + '1' * 64})
+        identifier = next(i for i, a in github.artifacts.items() if a['name'] == EVIDENCE_PREFIX)
+        github.zips[identifier] = evidence_zip(digests)
+        github.artifacts[identifier]['digest'] = 'sha256:' + hashlib.sha256(github.zips[identifier]).hexdigest()
+        result, sent = self.resume_real(github, REAL_DONE, REAL_DONE_RUN, sha)
+        self.assertEqual((self.code(result), result['hold']['stage'], sent), ('RESUME_KEY_MISMATCH', 'sign', []))
+
+    def test_the_real_hold_at_the_build_finds_the_build_that_ran_and_goes_on_from_it(self):
+        sha = REAL_HOLD['cycle']['source_sha']
+        github = self.service(REAL_HOLD, REAL_HOLD_RUN, [REAL_BUILD_OF_THE_HOLD], sha)
+        count = len(github.runs)
+        result, sent = self.resume_real(github, REAL_HOLD, REAL_HOLD_RUN, sha)
+        self.assertEqual(result['outcome'], 'COMPLETE', result['hold'])
+        self.assertEqual(sent, list(CHAIN_ORDER[1:]))  # the build is not dispatched again: it was found and read back
+        build = result['stages'][0]
+        self.assertEqual((build['origin'], build['run_id'], build['dispatch_outcome'], build['proof']['by']),
+                         ('INHERITED', 45206906317, 'AMBIGUOUS', 'LISTING'))
+        self.assertEqual(build['proof']['step'], 'EQUAL')  # the real key of the real AMBIGUOUS dispatch is the one read again
+        self.assertEqual(build['step_sha256'], REAL_HOLD['stages'][0]['step_sha256'])
+        self.assertEqual(sum(run['workflow'] == CHAIN_ORDER[0] for run in github.runs.values()), 1)
+        self.assertEqual(result['cycle']['window'], 'dev-v2-cycle-r45206840659')
+
+    def test_the_real_hold_at_the_build_with_no_build_alive_dispatches_it_once_after_the_quiet_period(self):
+        sha = REAL_HOLD['cycle']['source_sha']
+        github = self.service(REAL_HOLD, REAL_HOLD_RUN, [], sha)
+        result, sent = self.resume_real(github, REAL_HOLD, REAL_HOLD_RUN, sha)
+        self.assertEqual((result['outcome'], sent), ('COMPLETE', list(CHAIN_ORDER)), result['hold'])
+        # just after the earlier run ended it holds instead
+        github = self.service(REAL_HOLD, REAL_HOLD_RUN, [], sha)
+        ended = adapter._epoch(REAL_HOLD_RUN[2])
+        result, sent = self.resume_real(github, REAL_HOLD, REAL_HOLD_RUN, sha, clock=lambda: ended + 60)
+        self.assertEqual((self.code(result), sent), ('RESUME_DISPATCH_UNSETTLED', []))
+        # the limit is the QUIET_SECONDS of the module: one second short holds, the limit itself goes on to the dispatch
+        self.assertEqual(runner.QUIET_SECONDS, 300)
+        result, sent = self.resume_real(github, REAL_HOLD, REAL_HOLD_RUN, sha, clock=lambda: ended + 299)
+        self.assertEqual((self.code(result), sent), ('RESUME_DISPATCH_UNSETTLED', []))
+        result, sent = self.resume_real(github, REAL_HOLD, REAL_HOLD_RUN, sha, clock=lambda: ended + 300)
+        self.assertNotEqual(self.code(result), 'RESUME_DISPATCH_UNSETTLED')
+        self.assertEqual(sent, ['build-scan-publish-dev.yml'])
+
+
+class ResumeFollowsDevelopTests(ResumeCase):
+    """The rule of the cut 3a holds for the sha of the resume, and the sha the cycle started at stays the reference."""
+
+    def stopped(self):
+        return self.first(prepare=lambda g: reject_at(g, 3))
+
+    def test_a_resume_at_a_head_that_only_changed_inert_paths_is_proven_and_recorded(self):
+        head = HEADS[0]
+        github, one = self.stopped()
+        github.head = head
+        github.history = [(SHA, []), (head, ['docs/technical/03-workflows.md'])]
+        record, sent, cycle = self.resume(github, sha=head)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual(sent, list(CHAIN_ORDER[2:]))
+        advance = record['continuity']['advances'][0]
+        self.assertEqual((advance['base'], advance['head'], advance['previous'], advance['before_stage']), (SHA, head, SHA, 'resume'))
+        self.assertEqual((record['cycle']['source_sha'], record['cycle']['runner_sha'], record['continuity']['initial_sha']), (SHA, head, SHA))
+        self.assertEqual([entry['sha'] for entry in record['stages']], [SHA, SHA] + [head] * 5)
+        # the release keeps the sha of its build, and the stages after it name that sha as the source
+        build = github.runs[int(record['stages'][0]['run_id'])]
+        release = f"r{build['id']}-a1"
+        self.assertEqual((github.sources[release], record['continuity']['build_sha'], cycle.build_sha), (SHA, SHA, SHA))
+        self.assertEqual(github.dispatches[-1]['body']['inputs']['source_sha'], SHA)
+        self.assertEqual(github.dispatches[-1]['body']['inputs']['sha'], head)
+
+    def test_a_resume_at_a_head_that_changed_what_the_chain_consumes_holds_before_anything(self):
+        head = HEADS[0]
+        for paths, code in ((['pipeline/scripts/cycle_runner.py'], 'DEVELOP_MOVED_CONSUMED'),
+                            (['docs/engineering/contrato-composicao-cli-cl-09.md'], 'DEVELOP_MOVED_CONSUMED')):
+            with self.subTest(paths=paths):
+                github, one = self.stopped()
+                github.head = head
+                github.history = [(SHA, []), (head, paths)]
+                count = len(github.dispatches)
+                record, sent, _ = self.resume(github, sha=head)
+                self.assertEqual((self.code(record), record['hold']['stage'], sent, len(github.dispatches)), (code, 'resume', [], count))
+                self.assertEqual(record['hold']['evidence']['consumed_paths'], paths)
+        github, one = self.stopped()
+        github.head = head
+        record, sent, _ = self.resume(github, sha=head)
+        self.assertEqual((self.code(record), sent), ('DEVELOP_MOVED_NOT_READ', []))
+
+    def test_a_resume_after_an_advance_the_earlier_cycle_accepted_keeps_the_chain_of_shas(self):
+        first, second = HEADS[0], HEADS[1]
+        github = FakeGitHub()
+        github.history = [(SHA, []), (first, ['docs/a.md']), (second, ['docs/b.md'])]
+        advance_after(github, 'sign-dev.yml', first)
+        github, one = self.first(github=github, prepare=lambda g: reject_at(g, 4))
+        self.assertEqual((self.code(one), [a['head'] for a in one['continuity']['advances']]), ('REJECTED', [first]))
+        # a resume at the head the cycle was at adds no advance
+        github.head = first
+        record, sent, _ = self.resume(github, sha=first, prepare=lambda g: reject_at(g, len(g.dispatches) + 1))
+        self.assertEqual((self.code(record), [a['head'] for a in record['continuity']['advances']]), ('REJECTED', [first]))
+        self.assertEqual(compares_read(github), [f'/repos/{R}/compare/{SHA}...{first}'])
+        # a resume at a later head adds one, proven against the start sha and against the last head of the record
+        add_cycle_run(github, record, self.RESUME_RUN, resume=RUN_ID)
+        github.head = second
+        reads = len(compares_read(github))
+        done, sent, _ = self.resume(github, sha=second, target=self.RESUME_RUN, run_id='45200019999')
+        self.assertEqual(done['outcome'], 'COMPLETE', done['hold'])
+        self.assertEqual([a['head'] for a in done['continuity']['advances']], [first, second])
+        self.assertEqual(done['continuity']['advances'][1]['before_stage'], 'resume')
+        self.assertEqual(compares_read(github)[reads:], [f'/repos/{R}/compare/{SHA}...{second}', f'/repos/{R}/compare/{first}...{second}'])
+        self.assertEqual((done['cycle']['source_sha'], done['continuity']['build_sha']), (SHA, SHA))
+
+    def test_a_head_back_at_the_start_sha_or_a_rewrite_of_the_last_head_is_not_followed(self):
+        first = HEADS[0]
+        github = FakeGitHub()
+        github.history = [(SHA, []), (first, ['docs/a.md'])]
+        advance_after(github, 'sign-dev.yml', first)
+        github, one = self.first(github=github, prepare=lambda g: reject_at(g, 4))
+        github.head = SHA
+        record, sent, _ = self.resume(github, sha=SHA)
+        self.assertEqual((self.code(record), record['hold']['stage'], sent), ('DEVELOP_MOVED_NOT_AHEAD', 'resume', []))
+        self.assertEqual(record['hold']['detail'], 'develop is back at the sha the cycle started at')
+        self.assertEqual(compares_read(github), [f'/repos/{R}/compare/{SHA}...{first}'])  # only the one of the first cycle
+        # the head of the resume is an advance of the start sha that does not contain the last head of the record
+        github.head = HEADS[2]
+        github.history = [(SHA, []), (HEADS[2], ['docs/c.md'])]
+        record, sent, _ = self.resume(github, sha=HEADS[2])
+        self.assertEqual((self.code(record), sent), ('DEVELOP_MOVED_NOT_READ', []))
+
+    def test_develop_that_moves_during_a_resume_is_followed_or_held_like_in_a_cycle(self):
+        for paths, code in ((['docs/a.md'], 'COMPLETE'), (['src/x.py'], 'DEVELOP_MOVED_CONSUMED')):
+            with self.subTest(paths=paths):
+                github, one = self.stopped()
+                github.history = [(SHA, []), (HEADS[0], paths)]
+                advance_after(github, 'release-register-dev.yml', HEADS[0])
+                record, sent, _ = self.resume(github)
+                self.assertEqual(record['outcome'] if code == 'COMPLETE' else self.code(record), code, record['hold'])
+                if code == 'COMPLETE':
+                    self.assertEqual(record['continuity']['advances'][0]['before_stage'], 'consumer_smoke')
+                    self.assertEqual(record['continuity']['build_sha'], SHA)
+                else:
+                    self.assertEqual(sent, ['release-register-dev.yml'])
+
+    def test_the_cycle_follows_at_most_six_advances_counting_the_ones_of_the_earlier_runs(self):
+        github, one = self.stopped()
+        record = copy.deepcopy(one)
+        previous = SHA
+        for number in range(6):
+            head = str(number + 1) * 40
+            record['continuity']['advances'].append({'base': SHA, 'head': head, 'previous': previous, 'commits': 1, 'files': 1,
+                                                      'inert_paths': ['docs/a.md'], 'before_stage': 'sign'})
+            previous = head
+        self.relist(github, record)
+        github.head = HEADS[6]
+        github.history = [(SHA, []), (HEADS[6], ['docs/z.md'])]
+        result, sent, _ = self.resume(github, sha=HEADS[6])
+        self.assertEqual((self.code(result), sent), ('DEVELOP_MOVED_LIMIT', []))
+
+
+class ResumeCommandTests(ResumeCase):
+    """The command line of the workflow: ``--from-run``."""
+
+    def invoke(self, github, extra, run_id='45200009999', sha=SHA, attempt='1', env=None):
+        out, err = io.StringIO(), io.StringIO()
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ['run', '--sha', sha, '--units', 'alpha', '--cli', 'unused', '--workflows', str(WORKFLOWS),
+                    '--out-dir', str(Path(tmp) / 'record'), '--journal-dir', str(Path(tmp) / 'journal'), *extra]
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                status = runner.main(argv, env or environment(attempt, run_id, sha), reader=github, transport=github,
+                                     fetcher=github, ask=ask, sleep=clock.sleep, monotonic=clock.monotonic)
+            record = Path(tmp) / 'record/cycle-record.json'
+            return status, out.getvalue(), err.getvalue(), json.loads(record.read_text(encoding='utf-8')) if record.exists() else None
+
+    def test_the_command_resumes_a_cycle_with_the_window_of_the_record_and_exits_0(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 3))
+        status, out, err, record = self.invoke(github, ['--from-run', RUN_ID])
+        self.assertEqual((status, record['outcome']), (0, 'COMPLETE'), err)
+        self.assertEqual(record['cycle']['window'], one['cycle']['window'])
+        self.assertEqual(record['cycle']['run_id'], '45200009999')
+        for secret in (ACCOUNT, ROLE, ROLE_NAME, BUCKET):
+            self.assertEqual([line for line in out.splitlines() if secret in line and not line.startswith('::add-mask::')], [])
+
+    def test_the_command_exits_3_on_a_hold_of_the_resume_and_2_on_a_context_that_is_not_the_cycle_workflow(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 3))
+        github.fail[('release-register-dev.yml', None)] = 'failure'
+        status, out, err, record = self.invoke(github, ['--from-run', RUN_ID])
+        self.assertEqual((status, record['hold']['stage'], record['hold']['code']), (3, 'register', 'RUN_NOT_SUCCESS'))
+        self.assertIn('cycle HOLD', err)
+        for env in (environment(GITHUB_EVENT_NAME='push'), environment(GITHUB_REF='refs/heads/other'),
+                    environment(GITHUB_WORKFLOW_REF=f'{R}/.github/workflows/promote-dev.yml@refs/heads/develop')):
+            status, out, err, record = self.invoke(github, ['--from-run', RUN_ID], env=env)
+            self.assertEqual((status, record), (2, None))
 
 
 if __name__ == '__main__':
