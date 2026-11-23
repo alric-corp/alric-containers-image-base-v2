@@ -218,7 +218,7 @@ class RefusalTests(unittest.TestCase):
             (item, item + '  repositories:\n    - https://packages.wolfi.dev/os\n  packages:\n    - busybox\n',
              'chave packages fora do formato'),
             (item, '\t- image-base-nodejs-22\n', 'tabulação'),
-            ('  packages:\n', '  "packages":\n', 'chave packages fora do formato'),
+            ('  packages:\n', '  "packages":\n', 'indicador YAML no início da linha'),
             (item, '    - &rota image-base-nodejs-22\n', 'item de packages fora do formato'),
             (item, '      - image-base-nodejs-22\n', 'item de packages fora do formato'),
         )
@@ -238,6 +238,156 @@ class RefusalTests(unittest.TestCase):
                         self.assertEqual(calls, [])
                         self.assertIn('receita nodejs22.yaml, linha', last_json(done.stdout)['reason'])
                         self.assertIn(reason, last_json(done.stdout)['reason'])
+
+    def test_yaml_spellings_that_hide_contents_packages_are_refused(self):
+        """P2-1 of 7073766107 (the eleven measured forms) and the quoted contents key (mutant R07).
+
+        Each spelling pins the rule that refuses it, so that no refusal is carried only by another rule.
+        """
+        item = '    - image-base-nodejs-22\n'
+        block = 'contents:\n  packages:\n' + item
+        flow = '[image-base-nodejs-22]'
+        indicator = 'indicador YAML no início da linha'
+        spellings = (
+            ('  packages:\n' + item, '  ? packages\n  : ' + flow + '\n', indicator),
+            ('  packages:\n' + item, '  ? packages\n  :\n' + item, indicator),
+            ('  packages:\n', '  "pack\\x61ges":\n', indicator),
+            ('  packages:\n' + item, '  "\\u0070ackages": ' + flow + '\n', indicator),
+            ('  packages:\n', '  !!str packages:\n', indicator),
+            ('  packages:\n', '  &k packages:\n', indicator),
+            (block, 'contents:\n  {packages: ' + flow + '}\n', indicator),
+            (block, 'contents:\n  <<: {packages: ' + flow + '}\n', indicator),
+            (block, '"cont\\x65nts": {packages: ' + flow + '}\n', indicator),
+            (block, '? contents\n: {packages: ' + flow + '}\n', indicator),
+            (block, '"contents": {packages: ' + flow + '}\n', indicator),
+            (block, '--- {contents: {packages: ' + flow + '}}\n', 'linha de topo fora do formato'),
+            ('  packages:\n' + item, '  packages:\n' + item + "  : x\n", indicator),
+            ('  packages:\n' + item, '  packages:\n' + item + "  [a]: x\n", indicator),
+            ('  packages:\n' + item, '  packages:\n' + item + "  *k : x\n", indicator),
+            ('  packages:\n' + item, '  packages:\n' + item + "  'packages': [x]\n", indicator),
+            ('  packages:\n', '  packages :\n', 'chave de contents fora do formato'),
+            ('  packages:\n', ' packages:\n', 'linha de contents fora do formato'),
+            ('  packages:\n', '   packages:\n', 'linha de contents fora do formato'),
+            (block, block + 'contents:\n  packages:\n    - busybox\n', 'chave contents fora do formato'),
+            (block, block + 'packages:\n  - image-base-nodejs-22\n', 'chave packages fora do formato'),
+            ('environment:\n', 'environment:\n  packages: [x]\n', 'chave packages fora do formato'),
+        )
+        for old, new, reason in spellings:
+            for declaration in ({'schema_version': 1, 'units': {}}, MIRROR):
+                with self.subTest(spelling=new, declaration=sorted(declaration['units'])):
+                    tree = Tree(self, declaration)
+                    recipe = tree.root / 'pipeline/frameworks/nodejs22.yaml'
+                    text = recipe.read_text(encoding='utf-8')
+                    self.assertEqual(text.count(old), 1)
+                    recipe.write_bytes(text.replace(old, new).encode('utf-8'))
+                    for operation in ('plan', 'build'):
+                        reports = operation != 'plan'
+                        done, calls = tree.run(operation, ['nodejs22', 'nodejs22-dev'],
+                                               revision=SHA if reports else None, reports=reports)
+                        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                        self.assertEqual(calls, [])
+                        self.assertIn('receita nodejs22.yaml', last_json(done.stdout)['reason'])
+                        self.assertIn(reason, last_json(done.stdout)['reason'])
+
+    def test_the_same_spellings_cannot_hide_the_dotnet_route_packages(self):
+        pinned = '    - factory-aspnet-10=10.0.15-r0\n'
+        for new in ('  ? packages\n  : [factory-aspnet-10]\n', '  "pack\\x61ges":\n' + pinned,
+                    '  !!str packages:\n' + pinned, '  &k packages:\n' + pinned,
+                    '  <<: {packages: [factory-aspnet-10]}\n'):
+            with self.subTest(spelling=new):
+                tree = Tree(self, {'schema_version': 1, 'units': {}})
+                recipe = tree.root / 'pipeline/frameworks/dotnet10.yaml'
+                text = recipe.read_text(encoding='utf-8')
+                self.assertEqual(text.count('  packages:\n' + pinned), 1, text)
+                recipe.write_text(text.replace('  packages:\n' + pinned, new), encoding='utf-8')
+                self.refused(tree, ['dotnet10', 'dotnet10-dev'], 'receita dotnet10.yaml')
+                self.refused(tree, ['dotnet10', 'dotnet10-dev'], 'receita dotnet10.yaml', operation='plan', revision=None, reports=False)
+
+    def test_a_melange_recipe_the_reader_cannot_read_exactly_is_refused(self):
+        """P2-2 of 7073766107: a package of the route that stops counting as a Factory package skips its gate."""
+        name, head = '  name: image-base-nodejs-22\n', '\npackage:\n'
+        no_name = 'o bloco package não tem exatamente um "  name:" válido'
+        no_head = 'não tem exatamente uma linha "package:"'
+        spellings = (
+            (name, '  name: "image-base-nodejs-22"\n', no_name),
+            (name, "  name: 'image-base-nodejs-22'\n", no_name),
+            (name, '  name: image-base-nodejs-22 # rota\n', no_name),
+            (name, '  "name": image-base-nodejs-22\n', 'do bloco package começa com indicador YAML'),
+            (name, '  ? name\n  : image-base-nodejs-22\n', 'do bloco package começa com indicador YAML'),
+            (name, '  {name: image-base-nodejs-22}\n', 'do bloco package começa com indicador YAML'),
+            (name, '  name : image-base-nodejs-22\n', 'do bloco package fora do formato'),
+            (name, name + '  name: other\n', no_name),
+            (name, '  version: "1"\n', no_name),
+            (head, '\npackage: # a Factory package\n', no_head),
+            (head, '\npackage: {name: image-base-nodejs-22}\n', no_head),
+            (head, '\n"package":\n', 'de topo, começa com indicador YAML'),
+            (head, '\n? package\n:\n', 'de topo, começa com indicador YAML'),
+            (head, '\npackage :\n', 'de topo, fora do formato'),
+            (head, '\npackage:\npackage:\n', no_head),
+            (head, '\npackages:\n', no_head),
+        )
+        for old, new, reason in spellings:
+            for declaration in ({'schema_version': 1, 'units': {}}, MIRROR):
+                with self.subTest(spelling=new, declaration=sorted(declaration['units'])):
+                    tree = Tree(self, declaration)
+                    recipe = tree.root / 'pipeline/melange/image-base-nodejs-22.yaml'
+                    text = recipe.read_text(encoding='utf-8')
+                    self.assertEqual(text.count(old), 1)
+                    recipe.write_text(text.replace(old, new), encoding='utf-8')
+                    for operation in ('plan', 'build'):
+                        reports = operation != 'plan'
+                        done, calls = tree.run(operation, ['nodejs22', 'nodejs22-dev'],
+                                               revision=SHA if reports else None, reports=reports)
+                        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                        self.assertEqual(calls, [])
+                        self.assertIn('receita melange image-base-nodejs-22.yaml', last_json(done.stdout)['reason'])
+                        self.assertIn(reason, last_json(done.stdout)['reason'])
+
+    def test_a_dotnet_melange_recipe_is_read_the_same_way(self):
+        tree = Tree(self, {'schema_version': 1, 'units': {}})
+        recipe = tree.root / 'pipeline/melange/dotnet10.melange.yaml'
+        text = recipe.read_text(encoding='utf-8')
+        self.assertEqual(text.count('  name: factory-aspnet-10\n'), 1)
+        recipe.write_text(text.replace('  name: factory-aspnet-10\n', '  name: "factory-aspnet-10"\n'), encoding='utf-8')
+        self.refused(tree, ['dotnet10', 'dotnet10-dev'], 'receita melange dotnet10.melange.yaml')
+
+    def test_a_byte_order_mark_hides_the_first_line_and_is_refused(self):
+        for target, reason in (('frameworks/nodejs22.yaml', 'receita nodejs22.yaml: marca de ordem de bytes'),
+                               ('melange/image-base-nodejs-22.yaml', 'receita melange image-base-nodejs-22.yaml: marca de ordem')):
+            for declaration in ({'schema_version': 1, 'units': {}}, MIRROR):
+                with self.subTest(target=target, declaration=sorted(declaration['units'])):
+                    tree = Tree(self, declaration)
+                    path = tree.root / 'pipeline' / target
+                    path.write_bytes(b'\xef\xbb\xbf' + path.read_bytes())
+                    done, calls = tree.run('build', ['nodejs22', 'nodejs22-dev'])
+                    self.assertEqual((done.returncode, calls), (2, []), done.stdout + done.stderr)
+                    self.assertIn(reason, last_json(done.stdout)['reason'])
+
+    def test_bytes_that_are_not_utf8_are_refused_with_exit_2_and_a_decision(self):
+        """P3-3 of 7073766107: no traceback, no exit 1, and the decision file is written."""
+        for target in ('frameworks/nodejs22.yaml', 'melange/image-base-nodejs-22.yaml', 'members'):
+            for operation in ('plan', 'build'):
+                with self.subTest(target=target, operation=operation):
+                    tree = Tree(self)
+                    members = ['nodejs22', 'nodejs22-dev']
+                    reports = operation != 'plan'
+                    if target == 'members':
+                        tree.members_file.write_bytes(b'nodejs22\n\xff\n')
+                        argv = [sys.executable, '-I', '-B', str(tree.root / 'pipeline/scripts/route_select.py'), operation,
+                                '--members', str(tree.members_file), '--origins', str(tree.origins)]
+                        if reports:
+                            argv += ['--reports-root', str(tree.reports), '--source-revision', SHA]
+                        done = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+                    else:
+                        path = tree.root / 'pipeline' / target
+                        path.write_bytes(path.read_bytes() + b'\n# \xff\n')
+                        done, _ = tree.run(operation, members, revision=SHA if reports else None, reports=reports)
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertNotIn('Traceback', done.stderr)
+                    self.assertIn('UTF-8 inválido', last_json(done.stdout)['reason'])
+                    if reports:
+                        decision = json.loads((tree.reports / 'route-select/decision.json').read_text())
+                        self.assertEqual(decision['result'], 'REFUSED')
 
     def test_unknown_origin_and_entries_outside_the_contract_are_refused(self):
         cases = ((lambda d: d['units'].update(nodejs22={'origin': 'mista', 'packages': ['image-base-nodejs-22']}), 'origem desconhecida'),

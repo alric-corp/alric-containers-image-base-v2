@@ -105,16 +105,34 @@ def load_declaration(path):
 
 
 ITEM = re.compile(r'    - ([A-Za-z0-9][A-Za-z0-9.+_-]*)(?:[=<>~][^\s#"\'&*]+)?')
+NAME = re.compile(r'  name: ([A-Za-z0-9][A-Za-z0-9.+_-]*)')
+SIMPLE_KEY = re.compile(r'[A-Za-z_][A-Za-z0-9_-]*:(?: .*)?')
+# YAML syntax that can spell a key or a value in a form this reader does not follow: explicit keys,
+# flow collections, tags, anchors, aliases, quoted (escaped) keys and merge keys.
+INDICATORS = ('?', ':', '{', '[', '!', '&', '*', '"', "'", '<<')
+
+
+def read_lines(path, what):
+    """The lines of a file read as strict UTF-8 without a byte-order mark; Refused otherwise."""
+    try:
+        text = path.read_bytes().decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise Refused(f'{what}: UTF-8 inválido ({exc.reason})') from exc
+    if text.startswith('\ufeff'):
+        raise Refused(f'{what}: marca de ordem de bytes (BOM) no início')
+    return text.splitlines()
 
 
 def recipe_packages(member):
     """The package names of contents.packages, read in the one form the recipes use; anything else is refused.
 
-    Accepted: one top-level ``contents:`` line, one ``  packages:`` line under it, and items
-    ``    - <name>`` or ``    - <name><op><version>`` with an unquoted name, with blank lines and full-line
-    comments between them. Refused, so that a route package can never hide from the check: quoted items,
-    inline or flow lists, items at another indentation, a second ``contents`` or ``packages`` key, a
-    ``packages`` key anywhere else, tabs, trailing comments, anchors and aliases.
+    An accept list, not a list of refusals: a line the reader does not recognise is never skipped. Accepted:
+    top-level lines ``<key>:``, one ``contents:`` line, under it ``  <key>:`` lines, among them one
+    ``  packages:`` line, and the items ``    - <name>`` or ``    - <name><op><version>`` with an unquoted
+    name, plus blank lines and full-line comments. Refused, so that a route package can never hide from the
+    check: a byte-order mark, invalid UTF-8, tabs, any line that begins (after the indentation) with a YAML
+    indicator (explicit key, flow, tag, anchor, alias, quote, merge key), quoted or repeated ``contents`` and
+    ``packages`` keys, a ``packages`` key anywhere else, inline lists and trailing comments.
     """
     path = PIPELINE / 'frameworks' / (member + '.yaml')
     if path.is_symlink() or not path.is_file():
@@ -124,46 +142,94 @@ def recipe_packages(member):
         raise Refused(f'receita {member}.yaml, linha {number}: {why}; só se aceita "  packages:" sob "contents:" '
                       'com itens "    - nome[=versão]"')
     found, state, seen_contents, seen_packages = [], None, False, False
-    for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+    for number, line in enumerate(read_lines(path, f'receita {member}.yaml'), 1):
         if '\t' in line:
             bad(number, 'tabulação')
         stripped = line.strip()
         if not stripped or stripped.startswith('#'):
             continue
-        indent = len(line) - len(line.lstrip(' '))
-        if re.match(r'\s*["\']?contents["\']?\s*:', line):
-            if line != 'contents:' or seen_contents:
-                bad(number, 'chave contents fora do formato')
-            seen_contents, state = True, 'contents'
-        elif re.match(r'\s*["\']?packages["\']?\s*:', line):
-            if state != 'contents' or line != '  packages:' or seen_packages:
+        body = line.lstrip(' ')
+        indent = len(line) - len(body)
+        if body.startswith(INDICATORS):
+            bad(number, 'indicador YAML no início da linha')
+        if indent == 0:
+            if not SIMPLE_KEY.fullmatch(line):
+                bad(number, 'linha de topo fora do formato')
+            if line.startswith('contents:'):
+                if line != 'contents:' or seen_contents:
+                    bad(number, 'chave contents fora do formato')
+                seen_contents, state = True, 'contents'
+            elif line.startswith('packages:'):
                 bad(number, 'chave packages fora do formato')
-            seen_packages, state = True, 'packages'
-        elif indent == 0:
-            state = None
-        elif state == 'packages':
-            if indent == 2 and not stripped.startswith('-'):
-                state = 'contents'
-            elif match := ITEM.fullmatch(line):
-                found.append(match.group(1))
             else:
-                bad(number, 'item de packages fora do formato')
+                state = None
+        elif state is None:
+            if re.match(r'\s*packages\s*:', line):
+                bad(number, 'chave packages fora do formato')
+        elif indent == 2:
+            if not SIMPLE_KEY.fullmatch(body):
+                bad(number, 'item de packages fora do formato' if state == 'packages' and body.startswith('-')
+                    else 'chave de contents fora do formato')
+            if body.startswith('packages:'):
+                if line != '  packages:' or seen_packages:
+                    bad(number, 'chave packages fora do formato')
+                seen_packages, state = True, 'packages'
+            else:
+                state = 'contents'
+        elif indent == 4 and body.startswith('- '):
+            if state == 'packages':
+                if not (match := ITEM.fullmatch(line)):
+                    bad(number, 'item de packages fora do formato')
+                found.append(match.group(1))
+        else:
+            bad(number, 'item de packages fora do formato' if state == 'packages' else 'linha de contents fora do formato')
     return found
 
 
 def factory_packages():
-    """Names of the packages the Factory's melange recipes build."""
+    """Names of the packages the Factory's melange recipes build; a recipe it cannot read exactly is refused.
+
+    Each recipe needs exactly one top-level ``package:`` line and, in its block, exactly one
+    ``  name: <unquoted token>`` line without a comment. A recipe that spells either differently would
+    otherwise be skipped and its package would stop counting as a Factory package.
+    """
     names = set()
     for recipe in sorted((PIPELINE / 'melange').glob('*.yaml')):
-        lines = recipe.read_text(encoding='utf-8').splitlines()
-        if 'package:' in lines:
-            start = lines.index('package:') + 1
-            for line in lines[start:]:
-                if line and not line.startswith(' '):
-                    break
-                if match := re.fullmatch(r'  name: (\S+)', line):
-                    names.add(match.group(1))
-                    break
+        what = f'receita melange {recipe.name}'
+
+        def bad(why):
+            raise Refused(f'{what}: {why}; só se aceita uma linha "package:" com "  name: nome" sem aspas nem comentário')
+        lines = read_lines(recipe, what)
+        top = []
+        for number, line in enumerate(lines):
+            body = line.lstrip(' ')
+            if not body.strip() or body.startswith('#'):
+                continue
+            if line == body:
+                if body.startswith(INDICATORS):
+                    bad(f'linha {number + 1}, de topo, começa com indicador YAML')
+                if not SIMPLE_KEY.fullmatch(line):
+                    bad(f'linha {number + 1}, de topo, fora do formato')
+                top.append(number)
+        heads = [n for n in top if lines[n].startswith('package:')]
+        if len(heads) != 1 or lines[heads[0]] != 'package:':
+            bad('não tem exatamente uma linha "package:"')
+        later = [n for n in top if n > heads[0]]
+        block = lines[heads[0] + 1:(later[0] if later else len(lines))]
+        keys = []
+        for number, line in enumerate(block, heads[0] + 2):
+            body = line.lstrip(' ')
+            if not body.strip() or body.startswith('#') or len(line) - len(body) != 2:
+                continue
+            if body.startswith(INDICATORS):
+                bad(f'linha {number} do bloco package começa com indicador YAML')
+            if '\t' in line or not SIMPLE_KEY.fullmatch(body):
+                bad(f'linha {number} do bloco package fora do formato')
+            if body.startswith('name:'):
+                keys.append(line)
+        if len(keys) != 1 or not NAME.fullmatch(keys[0]):
+            bad('o bloco package não tem exatamente um "  name:" válido')
+        names.add(NAME.fullmatch(keys[0]).group(1))
     return names
 
 
@@ -232,7 +298,7 @@ def main(argv=None):
                 raise Refused('--reports-root é obrigatório para build e scan')
             if not isinstance(args.source_revision, str) or not re.fullmatch(r'[0-9a-f]{40}', args.source_revision):
                 raise Refused('--source-revision ausente ou inválida')
-        members = args.members.read_text(encoding='utf-8').splitlines()
+        members = read_lines(args.members, 'lista de membros')
         plan = classify(members, load_declaration(args.origins))
         decision['plan'] = plan
         if args.operation == 'plan':
