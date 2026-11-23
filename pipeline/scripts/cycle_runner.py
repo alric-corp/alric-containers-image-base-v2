@@ -5,7 +5,8 @@ Usage (inside the run of ``.github/workflows/cycle-dev.yml``; the files and the 
 workflow gives it)::
 
     python pipeline/scripts/cycle_runner.py run --sha <40 hex> --units "<unit> [<unit>...]" \
-        --cli <distroless-factory> --workflows .github/workflows --out-dir DIR --journal-dir DIR
+        --cli <distroless-factory> --workflows .github/workflows --out-dir DIR --journal-dir DIR \
+        [--resume-run <run id>[-a<attempt>]]
 
 The runner dispatches, one after the other and each one at most once, the workflows that already exist:
 build-scan-publish, sign (one run per unit), release-register, consumer smoke (one run per unit),
@@ -87,7 +88,37 @@ Rules, each with the mechanism that holds it and what it does not cover:
   anything a dispatch can write.
 * A re-run of the same run (another attempt) is the same cycle with a new cycle op id. The adapter finds the
   build run of the first attempt by its title and stops with HOLD ``PRIOR_RUN_EXISTS`` before dispatching:
-  nothing is written twice. Resuming a cycle from its last proven stage is not done here.
+  nothing is written twice. A cycle that stopped is not re-run: it is resumed (next rule).
+* Resume (cut 3b). ``--resume-run <run id>[-a<attempt>]`` starts a new cycle run that goes on from the last stage
+  PROVEN of an interrupted one (HOLD, failure, cancelled, timed out). It is the same cycle (the same window, units,
+  configuration hash and start sha) under a new op id, a new run and a new attempt number, linked to the original
+  in ``resumed_from``. What it reads, by GET, and what it proves:
+  (1) the record of the earlier cycle: the run (workflow, branch, event, a title with the units and the sha, a
+  conclusion that a resume may start from) and its artifact ``cycle-dev-record-r<run>-a<attempt>`` hashed to the
+  digest of the listing; the repository, workflow, window, units, configuration hash and sha of the record must
+  be the ones of this resume (the hash is recomputed from the variables), and the stages of the record must be a
+  prefix of the chain in its order; (2) the sha of this resume: it is the start sha or a proven, inert advance of
+  it (the rule of the cut 3a, the original sha stays the reference), and the last head of the record is its
+  ancestor; (3) for EVERY stage of the chain, the runs with its title (a listing), not only the run of the record:
+  the run must be the one recorded, alone, of the sha the cycle accepted, and is read again (workflow, branch, sha,
+  event, title, ids and creation time in the window of the cycle); the key of the step (``step_sha256``) is
+  computed again from the values this resume reads (digests of the ``publish-evidence`` of the build, release,
+  runs of the signatures and of the smokes, operation of the promotion) and must be equal to the recorded one.
+  Only a run concluded ``success`` that passed all of it is inherited (with its proof in the new record); a stage
+  recorded as success that reads otherwise is a HOLD. The record is never the proof: the API is.
+  A stage with no run is dispatched, once, by the same path as in a fresh cycle (same guards, same adapter, which
+  refuses a title that already has a run). A run in flight or not read is a HOLD, never a dispatch on top of it. A
+  failed run is re-executed only when the policy of #243 (``cycle_retry_policy``) authorizes it: the failure is
+  classified from the effect the adapter reads (``classify``) and the cause the runner can name; no cause is named
+  today, so the decision is HOLD (``RETRY_NOT_AUTHORIZED``, with the class and the effect) and nothing is re-run.
+  Never twice: ``promote`` is not dispatched when any run with the title of its release exists (or a promotion of
+  that release by another title), or when an earlier attempt to dispatch it was not settled; a dispatch whose answer
+  was lost is adopted only when the listing shows exactly one run that agrees with every identifier, otherwise
+  HOLD. A second resume of the same run finds the first (a title ``... resume <run>``) and stops with
+  ``RESUME_EXISTS``; at most ``max_attempts`` of #243 cycle runs (the original included) per window.
+  Not covered: the destination (the runner reads runs and their evidence, never the destination: the independent
+  read is the stage that does), a cause of failure (the runner reads conclusions and jobs, not logs), and a
+  lost run that the listing no longer shows.
 * The record. ``cycle-record.json`` is written after each stage and holds only identifiers: run ids, urls of
   runs, units, the window, the hash of the configuration, the chain of shas (``continuity``: the sha the cycle
   started at, the build sha, and each accepted advance with its base, head, number of commits and files, the
@@ -98,8 +129,8 @@ Rules, each with the mechanism that holds it and what it does not cover:
 
 What it does not do: it does not choose units (the units are the input; the selector is #216), it does not
 read the cycle resolver, the cycle core, the composition or the observer, it does not enable a schedule, it does
-not follow ``develop`` past an advance it cannot prove, it does not cancel, re-run or resume anything, and it
-does not read the destination. The adapter's real reader and transport have been exercised only against simulated answers.
+not follow ``develop`` past an advance it cannot prove, it does not cancel or re-run anything (a resume dispatches
+only a stage that has no run), and it does not read the destination. The adapter's real reader and transport have been exercised only against simulated answers.
 
 Exit 0: every stage of the chain ended with success. Exit 3: HOLD (the record says where and why). Exit 2: wrong
 usage, or the context of the run is not the one the cycle is authorized in.
@@ -134,8 +165,19 @@ def _sibling(name):
     return module
 
 
+def _policy():
+    """The retry policy of #235 (``cycle_retry_policy``), loaded by file like the others. It puts its own folder
+    on ``sys.path`` to import the limits contract; the path is restored, so the runner stays isolated."""
+    saved = list(sys.path)
+    try:
+        return _sibling('cycle_retry_policy')
+    finally:
+        sys.path[:] = saved
+
+
 adapter = _sibling('cycle_actions_adapter')
 catalog_unit = _sibling('catalog_unit')
+retry = _policy()
 
 SCHEMA = 1
 RECORD = 'cycle-record'
@@ -175,6 +217,21 @@ TEMPLATE_OPEN = '          cat > "$base/config/dev.toml" <<EOF'
 TEMPLATE_CLOSE = '          EOF'
 INDENT = ' ' * 10
 PROMOTE = 'promote-dev.yml'
+# Resume (cut 3b).
+RECORD_FILE = 'cycle-record.json'
+RECORD_ARTIFACT = 'cycle-dev-record-r{run}-a{attempt}'
+CYCLE_WORKFLOW_PATH = f'.github/workflows/{WORKFLOW_FILE}'
+RESUME_INPUT = re.compile(r'([1-9][0-9]{0,18})(?:-a([1-9][0-9]{0,18}))?')
+CYCLE_TITLE = re.compile(r'cycle DEV ([a-z0-9][a-z0-9 -]*) at ([0-9a-f]{40})(?: resume ([1-9][0-9]*(?:-a[1-9][0-9]*)?))?')
+RESUMABLE_CONCLUSIONS = ('success', 'failure', 'cancelled', 'timed_out')
+# The outcomes of the adapter after which nothing was sent (the adapter returns them before the request leaves).
+# Any other outcome (DISPATCHED, DISPATCHED_UNREAD, RECONCILED_BY_LISTING, AMBIGUOUS, an unknown one) may have
+# started a run.
+NOT_SENT = ('DRY_RUN', 'REFUSED', 'NOT_AUTHORIZED', 'PRIOR_ATTEMPT_EXISTS', 'PRIOR_RUN_EXISTS', 'DESTINATION_BUSY',
+            'DESTINATION_UNKNOWN', 'UNKNOWN', 'REJECTED')
+QUIET_SECONDS = 300        # a dispatch that was not settled and left no run is read again only this long after the earlier run ended
+ORIGINS = ('DISPATCHED', 'INHERITED', 'CARRIED', 'OBSERVED')
+LINK_FIELDS = ('run_id', 'attempt', 'op_id', 'outcome', 'conclusion', 'hold', 'hold_stage')   # one cycle run of the chain
 
 STAGES = ('build', 'sign', 'register', 'consumer_smoke', 'approve', 'promote', 'independent_read')
 STAGE_WORKFLOW = {'build': adapter.BUILD_WORKFLOW, 'sign': 'sign-dev.yml', 'register': 'release-register-dev.yml',
@@ -187,6 +244,7 @@ NOT_VERIFIED = (
     'that no stage consumes a path the continuity rule lists as inert but this reading of the repository did not find',
     'TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy',
     'that the adapter real reader and transport work against the real service: only simulated answers were used',
+    'what the destination holds: a resume reads runs and their evidence, the independent read is the stage that reads the destination',
 )
 
 
@@ -455,6 +513,126 @@ def read_evidence(data, expected_digest, members):
     return found
 
 
+# ---- resume: the record of an earlier cycle (cut 3b) ------------------------------------------------
+
+def planned(names):
+    """The stages of a cycle in the order the chain dispatches them: [(stage, [units])]."""
+    names = list(names)
+    return ([('build', names)] + [('sign', [unit]) for unit in names] + [('register', names)]
+            + [('consumer_smoke', [unit]) for unit in names]
+            + [('approve', names), ('promote', names), ('independent_read', names)])
+
+
+def read_record(data, listed_digest):
+    """The cycle record in the zip of its artifact: hashed to the digest of the listing, one file, a JSON object."""
+    def unreadable(detail):
+        return Hold('RESUME_RECORD_UNREADABLE', detail)
+
+    if 'sha256:' + hashlib.sha256(data).hexdigest() != listed_digest:  # a listing without a digest never equals one
+        raise unreadable('the downloaded record does not hash to the digest of its listing (or the listing gave none)')
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            infos = archive.infolist()
+            if [info.filename for info in infos] != [RECORD_FILE] or infos[0].is_dir() \
+                    or infos[0].file_size > MAX_EVIDENCE_BYTES:
+                raise unreadable(f'the record artifact is not exactly one {RECORD_FILE}')
+            document = json.loads(archive.read(RECORD_FILE).decode('utf-8'))
+    except (zipfile.BadZipFile, ValueError, UnicodeError, KeyError, RuntimeError) as error:
+        raise unreadable(f'the record cannot be read: {type(error).__name__}') from error
+    if not isinstance(document, dict):
+        raise unreadable('the record is not a JSON object')
+    return document
+
+
+def _invalid(where):
+    raise Hold('RESUME_RECORD_INVALID', f'the record of the earlier cycle is not of the shape a resume reads: {where}')
+
+
+def _full(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def _whole(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _entry_of(item):
+    """One stage entry of a record, checked field by field (an entry of cut 2 has no ``sha``)."""
+    if not isinstance(item, dict):
+        _invalid('a stage is not an object')
+    stage, units, run_id = item.get('stage'), item.get('units'), item.get('run_id')
+    if stage not in STAGES or item.get('workflow') != STAGE_WORKFLOW[stage]:
+        _invalid('a stage is not one of the chain or names another workflow')
+    if not (isinstance(units, list) and units and all(_full(adapter.NAME, unit) for unit in units)):
+        _invalid(f'the units of {stage}')
+    if not _full(adapter.SHA256, item.get('step_sha256')):
+        _invalid(f'the key of {stage}')
+    if run_id is None:
+        if item.get('attempt') is not None or item.get('url') is not None:
+            _invalid(f'{stage} names an attempt or an address without a run')
+    elif not (_whole(run_id) and _whole(item.get('attempt')) and item.get('url') == run_url(REPOSITORY, run_id)):
+        _invalid(f'the run of {stage}')
+    if not (item.get('conclusion') is None or isinstance(item.get('conclusion'), str)) \
+            or not isinstance(item.get('dispatch_outcome'), str) \
+            or not (item.get('sha') is None or _full(adapter.SHA, item.get('sha'))) \
+            or not (item.get('origin') is None or item.get('origin') in ORIGINS):
+        _invalid(f'the conclusion, outcome, sha or origin of {stage}')
+    return item
+
+
+def check_record(document):
+    """The parts of a cycle record a resume reads, after checking their shape; a HOLD names what is wrong.
+
+    Nothing is inferred from a missing field, except that a record of cut 1 or 2 has no ``continuity`` and no ``sha``
+    in its stages (there the only head is the start sha). The values are claims: the resume proves each by a read.
+    """
+    if document.get('record') != RECORD or document.get('schema_version') != SCHEMA \
+            or document.get('repository') != REPOSITORY or document.get('outcome') not in ('RUNNING', 'HOLD', 'COMPLETE'):
+        _invalid('record, schema, repository or outcome')
+    cycle = document.get('cycle')
+    if not isinstance(cycle, dict) or not (
+            _full(WINDOW, cycle.get('window')) and _full(adapter.SHA, cycle.get('source_sha'))
+            and _full(adapter.SHA256, cycle.get('config_sha256')) and _full(adapter.NUMBER, cycle.get('run_id'))
+            and _full(adapter.NUMBER, cycle.get('attempt')) and _full(r'op-cycle-r[1-9][0-9]*-a[1-9][0-9]*', cycle.get('op_id'))
+            and isinstance(cycle.get('units'), list) and cycle['units'] and all(_full(adapter.NAME, u) for u in cycle['units'])
+            and (cycle.get('runner_sha') is None or _full(adapter.SHA, cycle.get('runner_sha')))):
+        _invalid('the cycle')
+    continuity = document.get('continuity')
+    advances, build_sha = [], None
+    if continuity is not None:
+        if not isinstance(continuity, dict) or continuity.get('initial_sha') != cycle['source_sha'] \
+                or not (continuity.get('build_sha') is None or _full(adapter.SHA, continuity.get('build_sha'))) \
+                or not isinstance(continuity.get('advances'), list):
+            _invalid('the continuity')
+        build_sha, advances = continuity.get('build_sha'), continuity['advances']
+        previous = cycle['source_sha']
+        for advance in advances:  # the chain of heads: each advance starts at the head before it
+            if not isinstance(advance, dict) or advance.get('previous') != previous \
+                    or not _full(adapter.SHA, advance.get('head')):
+                _invalid('an advance of the chain of shas')
+            previous = advance['head']
+    stages = document.get('stages')
+    if not isinstance(stages, list):
+        _invalid('the stages')
+    entries = [_entry_of(item) for item in stages]
+    hold = document.get('hold')
+    if hold is not None and not (isinstance(hold, dict) and isinstance(hold.get('code'), str)):
+        _invalid('the hold')
+    origin = document.get('resumed_from')
+    links = []
+    if origin is not None:
+        chain = origin.get('chain') if isinstance(origin, dict) else None
+        if not (isinstance(chain, list) and _full(r'[0-9]+(-a[0-9]+)?', origin.get('input'))
+                and all(isinstance(link, dict) and _whole(link.get('run_id')) and _whole(link.get('attempt'))
+                        for link in chain)):
+            _invalid('resumed_from')
+        links = [{name: link.get(name) for name in LINK_FIELDS
+                  if isinstance(link.get(name), (int, str)) and not isinstance(link.get(name), bool)} for link in chain]
+    return {'cycle': cycle, 'advances': advances, 'build_sha': build_sha, 'entries': entries,
+            'outcome': document['outcome'], 'hold': hold, 'links': links,
+            'input': origin.get('input') if origin else None}
+
+
 # ---- the cycle ---------------------------------------------------------------------------------
 
 def make_authorizer(context, shas=None):
@@ -514,8 +692,11 @@ class Cycle:
 
     def __init__(self, *, sha, window, config, op_id, units, workflows, reader, transport, fetcher, journal,
                  authorize, run_id, attempt, clock=time.time, sleep=time.sleep, monotonic=time.monotonic,
-                 poll_seconds=POLL_SECONDS, deadline_minutes=DEADLINE_MINUTES, repository=REPOSITORY, out=None):
+                 poll_seconds=POLL_SECONDS, deadline_minutes=DEADLINE_MINUTES, repository=REPOSITORY, out=None,
+                 resume=None, config_of=None):
         self.sha, self.window, self.config, self.op_id = sha, window, config, op_id
+        self.run_id, self.attempt = run_id, attempt
+        self.resume, self.config_of = resume, config_of  # resume: the text of --resume-run; config_of(window): its hash
         self.units = [(unit, list(members)) for unit, members in units]
         self.names = [unit for unit, _ in self.units]
         self.members = {unit: members for unit, members in self.units}
@@ -525,6 +706,11 @@ class Cycle:
         self.poll_seconds, self.repository, self.out = poll_seconds, repository, out
         self.deadline = monotonic() + deadline_minutes * 60
         self.current, self.build_sha, self.advances = sha, None, []
+        self.plan = planned(self.names)
+        self.proven = set()       # (stage, units) of every stage that ended with success, dispatched or inherited
+        self.dispatched = 0       # dispatches this run sent
+        self.prior = None         # what a resume read of the earlier cycle
+        self.prior_entries, self._position, self._last, self._key = [], 0, None, None
         self.record = {
             'record': RECORD, 'schema_version': SCHEMA, 'repository': repository, 'outcome': 'RUNNING',
             'cycle': {'window': window, 'op_id': op_id, 'source_sha': sha, 'units': self.names,
@@ -534,6 +720,8 @@ class Cycle:
                 'consumed_document': CONSUMED_DOCUMENT, 'max_commits': MAX_ADVANCE_COMMITS,
                 'files_cut_at': COMPARE_FILES_SHOWN, 'max_advances': MAX_ADVANCES}},
             'stages': [], 'hold': None, 'not_verified': list(NOT_VERIFIED)}
+        if resume is not None:  # the link to the earlier cycle; its fields are filled as the earlier record is read
+            self.record['resumed_from'] = {'input': resume, 'run_id': None, 'attempt': None, 'chain': [], 'summary': None}
 
     # -- record
     def flush(self):
@@ -597,19 +785,23 @@ class Cycle:
 
     # -- one dispatch
     def dispatch(self, stage, units, inputs):
-        """Dispatch one step through the adapter, wait for its run and return the observed run."""
+        """Dispatch one step through the adapter, wait for its run and return the observed run.
+
+        In a resume every stage first looks for its run (``_resumed``): a stage that is proven is not dispatched.
+        """
         try:
-            return self._dispatch(stage, units, inputs)
+            if self.resume is None:
+                return self._dispatch(stage, units, inputs)
+            position, self._position = self._position, self._position + 1
+            return self._resumed(position, stage, list(units), inputs)
         except Hold as hold:
             hold.stage = hold.stage or stage
             hold.units = hold.units or list(units)
             raise
 
-    def _dispatch(self, stage, units, inputs):
+    def _prepared(self, stage, units, inputs, head):
+        """The dispatch the adapter prepares for a stage at ``head``; a step it refuses is a HOLD."""
         workflow = STAGE_WORKFLOW[stage]
-        if self.monotonic() >= self.deadline:  # the budget is checked before a dispatch too, not only while waiting
-            raise Hold('CYCLE_DEADLINE', 'the time budget of the cycle ended before the dispatch', stage, units)
-        head = self._proven_head(stage, units)
         source = self.build_sha or head  # the build origin: the head the build was dispatched at, never another
         document = {'schema': adapter.SCHEMA, 'repository': self.repository, 'source_sha': source,
                     'steps': [{'units': list(units), 'workflow': workflow, 'ref': adapter.ADMITTED_REF,
@@ -621,7 +813,14 @@ class Cycle:
                            | {item['code'] for entry in report['steps'] for item in entry['refusals']})
             raise Hold('STEP_REFUSED', f"the adapter refused the step: {', '.join(codes) or 'not prepared'}",
                        stage, units)
-        dispatch = report['steps'][0]['dispatch']
+        return report['steps'][0]['dispatch']
+
+    def _dispatch(self, stage, units, inputs):
+        workflow = STAGE_WORKFLOW[stage]
+        if self.monotonic() >= self.deadline:  # the budget is checked before a dispatch too, not only while waiting
+            raise Hold('CYCLE_DEADLINE', 'the time budget of the cycle ended before the dispatch', stage, units)
+        head = self._proven_head(stage, units)
+        dispatch = self._prepared(stage, units, inputs, head)
         context = {'execute': True, 'workflows': str(self.workflows), 'holding_groups': [OWN_GROUP],
                    'acknowledged_prior_runs': [], 'polls': SETTLE_POLLS}
         result = adapter.execute(dispatch, self.transport, self.reader, context, self.authorize, self.journal,
@@ -629,6 +828,9 @@ class Cycle:
         entry = {'stage': stage, 'units': list(units), 'workflow': workflow, 'sha': head, 'step_sha256': dispatch['key'],
                  'dispatch_outcome': result['outcome'], 'run_id': None, 'attempt': None, 'url': None,
                  'conclusion': None}
+        if self.resume is not None:
+            entry['origin'] = 'DISPATCHED'
+        self.dispatched += 1
         self.record['stages'].append(entry)
         self.flush()
         identity = result['identity']
@@ -646,6 +848,7 @@ class Cycle:
         self.flush()
         if observation['conclusion'] != 'success':
             raise Hold('RUN_NOT_SUCCESS', f"the run ended {observation['conclusion']}", stage, units)
+        self.proven.add((stage, tuple(units)))
         self._log(f"{stage} {' '.join(units)}: run {identity['run_id']} success")
         return observation
 
@@ -671,6 +874,366 @@ class Cycle:
                            stage, units)
             self.sleep(self.poll_seconds)
 
+    # -- resume (cut 3b): read what the earlier cycle left, prove each stage again, go on from the last proven one
+    def _get(self, path, query=None):
+        """('OK', body), ('NOT_FOUND', None) or ('UNREADABLE', reason): the adapter read, never a guess."""
+        return adapter._get(self.reader, path, query)
+
+    def _listing(self, path, query, key):
+        state, rows = adapter._listing(self.reader, path, query, key)
+        return state, rows
+
+    def _cycle_runs_of(self, target):
+        """The runs of this workflow that name ``target`` in their title as the cycle they resume."""
+        state, rows = self._listing(f'/repos/{self.repository}/actions/workflows/{WORKFLOW_FILE}/runs',
+                                    {'branch': adapter.ADMITTED_REF, 'event': 'workflow_dispatch'}, 'workflow_runs')
+        if state != 'OK':
+            raise Hold('RESUME_RUNS_NOT_READ', f'the runs of {WORKFLOW_FILE} were not read: {rows}', 'resume')
+        found = []
+        for row in rows:
+            match = CYCLE_TITLE.fullmatch(' '.join(str(row.get('display_title')).split()))
+            if match and match[3] is not None and match[3].split('-a')[0] == str(target) \
+                    and row['id'] != int(self.run_id):
+                found.append(row)
+        return found
+
+    def _no_other_resume(self, target):
+        """A cycle is resumed once: an earlier resume of it that is live, or that ran far enough to leave a record, wins."""
+        for row in self._cycle_runs_of(target):
+            if row['id'] > int(self.run_id):
+                continue  # a later one is the one that stops, not this
+            live = row.get('status') in adapter.ACTIVE_STATUSES
+            if not live:
+                state, artifacts = self._listing(f"/repos/{self.repository}/actions/runs/{row['id']}/artifacts", {},
+                                                 'artifacts')
+                if state != 'OK':
+                    raise Hold('RESUME_RUNS_NOT_READ', f"the artifacts of run {row['id']} were not read: {artifacts}",
+                               'resume')
+                live = any(str(item.get('name')).startswith(f"cycle-dev-record-r{row['id']}-") and not item.get('expired')
+                           for item in artifacts)
+            if live:
+                raise Hold('RESUME_EXISTS', f"run {row['id']} already resumes run {target}: resume the latest cycle "
+                           'run, not the first', 'resume', evidence={'resume_run': row['id'], 'resumes': target})
+
+    def _read_prior(self, run_id, attempt):
+        """The earlier cycle run and its record: read back, hashed to the listing, of this repository and workflow."""
+        if attempt is None:  # the run named without an attempt is read at its latest one
+            state, body = self._get(f'/repos/{self.repository}/actions/runs/{run_id}')
+            attempt = body.get('run_attempt') if state == 'OK' else None
+            if not _whole(attempt):
+                raise Hold('RESUME_PRIOR_NOT_READ', 'the run to resume was not read', 'resume')
+        observation = adapter.observe_run(self.reader, self.repository, run_id, attempt, {
+            'path': CYCLE_WORKFLOW_PATH, 'head_branch': adapter.ADMITTED_REF, 'event': 'workflow_dispatch'})
+        state = observation['state']
+        if state == 'REFUSED':
+            raise Hold('RESUME_PRIOR_IDENTITY', observation['refusals'][0]['detail'], 'resume')
+        if state in ('UNKNOWN', 'NOT_FOUND'):
+            raise Hold('RESUME_PRIOR_NOT_READ', f'the run to resume was not read ({state})', 'resume')
+        if state != 'COMPLETED':
+            raise Hold('RESUME_PRIOR_IN_FLIGHT', 'the run to resume has not ended: nothing is resumed over a live run',
+                       'resume')
+        run = observation['run']
+        title = CYCLE_TITLE.fullmatch(' '.join(run['display_title'].split()))
+        if title is None or title[2] != run['head_sha'] or sorted(title[1].split()) != sorted(self.names):
+            raise Hold('RESUME_PRIOR_IDENTITY', 'the title of the run to resume is not a cycle of these units at its own sha',
+                       'resume')
+        if observation['conclusion'] not in RESUMABLE_CONCLUSIONS:
+            raise Hold('RESUME_PRIOR_NOT_RESUMABLE', f"the run to resume ended {observation['conclusion']}", 'resume')
+        name = RECORD_ARTIFACT.format(run=run_id, attempt=attempt)
+        found = [item for item in observation['artifacts'] if item['name'] == name]
+        if len(found) != 1 or found[0]['expired']:
+            raise Hold('RESUME_RECORD_MISSING', f'the run has not exactly one live artifact {name}', 'resume')
+        try:
+            data = self.fetcher.artifact_zip(self.repository, found[0]['id'])
+        except (OSError, HTTPException) as error:
+            raise Hold('ARTIFACT_TRANSPORT', f'the record was not downloaded: {type(error).__name__}', 'resume') from error
+        document = read_record(data, found[0].get('digest'))
+        state, body = self._get(f'/repos/{self.repository}/actions/runs/{run_id}/attempts/{attempt}')
+        ended = adapter._epoch(body.get('updated_at')) if state == 'OK' else None
+        created = adapter._epoch(run['created_at'])
+        if ended is None or created is None:
+            raise Hold('RESUME_PRIOR_NOT_READ', 'the time the run to resume ended was not read', 'resume')
+        facts = check_record(document)
+        facts.update(run_id=run_id, attempt=attempt, run=run, created=created, ended=ended, conclusion=observation['conclusion'],
+                     record_sha256=found[0]['digest'], suffix=title[3])
+        return facts
+
+    def _prepare_resume(self):
+        """Read the earlier cycle and make this run its continuation, or HOLD. Nothing is dispatched here."""
+        def hold(code, detail, **evidence):
+            raise Hold(code, detail, 'resume', evidence=evidence or None)
+
+        match = RESUME_INPUT.fullmatch(self.resume or '')
+        if match is None:
+            hold('RESUME_INPUT', 'the run to resume is a run id, or a run id and -a and an attempt')
+        if str(self.attempt) != '1':
+            hold('RESUME_RERUN', 'a resume is dispatched, not re-run: dispatch the resume of the run again')
+        run_id, attempt = int(match[1]), int(match[2]) if match[2] else None
+        self.record['resumed_from'].update(run_id=run_id, attempt=attempt)
+        self._no_other_resume(run_id)
+        prior = self._read_prior(run_id, attempt)
+        self.prior = prior
+        cycle, run = prior['cycle'], prior['run']
+        self.record['resumed_from'].update(attempt=prior['attempt'])
+        # the same cycle: the record is of this repository, workflow and units, and of the run that was read
+        if cycle['run_id'] != str(run_id) or cycle['attempt'] != str(prior['attempt']) \
+                or cycle['op_id'] != cycle_op_id(cycle['run_id'], cycle['attempt']) \
+                or run['head_sha'] != (cycle.get('runner_sha') or cycle['source_sha']) \
+                or prior['suffix'] != prior['input']:
+            hold('RESUME_NOT_THE_SAME_CYCLE', 'the record is not the one of the run it was read from')
+        if cycle['units'] != self.names:
+            hold('RESUME_NOT_THE_SAME_CYCLE', 'the units of the record are not the units of this resume')
+        root = re.fullmatch(re.escape(WINDOW_PREFIX) + r'([1-9][0-9]*)', cycle['window'])
+        if root is None:
+            hold('RESUME_NOT_THE_SAME_CYCLE', 'the window of the record is not the window of a cycle')
+        config = self.config_of(cycle['window'])
+        if config != cycle['config_sha256']:
+            hold('RESUME_NOT_THE_SAME_CYCLE', 'the configuration hash of the record is not the one of this window and '
+                 'these repository variables')
+        if (prior['outcome'] == 'COMPLETE') != (prior['conclusion'] == 'success'):
+            hold('RESUME_NOT_THE_SAME_CYCLE', 'the outcome of the record and the conclusion of its run disagree')
+        links = list(prior['links']) + [{'run_id': run_id, 'attempt': prior['attempt'], 'op_id': cycle['op_id'],
+                                         'outcome': prior['outcome'], 'conclusion': prior['conclusion'],
+                                         'hold': (prior['hold'] or {}).get('code'),
+                                         'hold_stage': (prior['hold'] or {}).get('stage')}]
+        limit = retry.DEFAULT_LIMITS.max_attempts
+        if len(links) + 1 > limit:
+            hold('RESUME_LIMIT', f'{len(links)} cycle runs of this window already ran: at most {limit} (max_attempts of #243)',
+                 attempts=len(links) + 1, max_attempts=limit)
+        self.record['resumed_from'].update(
+            chain=links, op_id=cycle['op_id'], outcome=prior['outcome'], conclusion=prior['conclusion'],
+            hold=(prior['hold'] or {}).get('code'), record_sha256=prior['record_sha256'])
+        # the stages of the record are a prefix of the chain, in its order; only the last may be anything but success
+        entries = prior['entries']
+        if len(entries) > len(self.plan):
+            hold('RESUME_RECORD_INVALID', 'the record has more stages than the chain')
+        last = 0
+        for index, item in enumerate(entries):
+            if (item['stage'], item['units']) != self.plan[index]:
+                hold('RESUME_RECORD_INVALID', f"the stage {index + 1} of the record is not the stage {index + 1} of the chain")
+            if index + 1 < len(entries) and (item['conclusion'] != 'success' or item['run_id'] is None):
+                hold('RESUME_RECORD_INVALID', 'a stage that is not the last one of the record did not end with success')
+            if item['run_id'] is not None:
+                if item['run_id'] <= max(last, int(root[1])):
+                    hold('RESUME_RECORD_INVALID', 'the runs of the record are not in the order of the chain')
+                last = item['run_id']
+        self.prior_entries = entries
+        # the sha of this resume against the start sha of the cycle: the rule of the cut 3a, the original is the reference
+        start, runner = cycle['source_sha'], self.sha
+        self.sha, self.window, self.config = start, cycle['window'], config
+        self.record['cycle'].update(window=cycle['window'], source_sha=start, config_sha256=config, runner_sha=runner)
+        self.record['continuity']['initial_sha'] = start
+        self.advances[:] = [dict(item) for item in prior['advances']]
+        newest = self.advances[-1]['head'] if self.advances else start
+        self.current = newest
+        if runner != newest:
+            if runner == start or len(self.advances) >= MAX_ADVANCES:
+                hold('DEVELOP_MOVED_NOT_AHEAD' if runner == start else 'DEVELOP_MOVED_LIMIT',
+                     'develop is back at the sha the cycle started at' if runner == start
+                     else f'the cycle follows at most {MAX_ADVANCES} advances of develop',
+                     base=start, head=runner, accepted=len(self.advances))
+            try:
+                proof = self._compare(start, runner)
+                if newest != start:
+                    self._compare(newest, runner)
+            except Hold as error:
+                error.stage = 'resume'
+                raise
+            self.advances.append(dict(proof, previous=newest, before_stage='resume', reason=(
+                f'the resume runs at {runner[:12]}, after {newest[:12]}: the start sha is its ancestor, '
+                f'{proof["commits"]} commit(s), {proof["files"]} file(s), every path inert')))
+            self.current = runner
+        self.flush()
+        self._log(f'resuming run {run_id} (attempt {prior["attempt"]}): {len(entries)} stage(s) in its record, '
+                  f'cycle {cycle["window"]}')
+
+    def _heads(self):
+        """The heads of develop this cycle accepted, oldest first: the start sha and each advance."""
+        return [self.sha] + [item['head'] for item in self.advances]
+
+    def _before_promote(self):
+        """The promotion is dispatched only when everything it depends on is proven: the build, a signature and a
+        smoke for every unit, the registration and the approval."""
+        missing = [f"{stage} {' '.join(units)}" for stage, units in self.plan
+                   if stage not in ('promote', 'independent_read') and (stage, tuple(units)) not in self.proven]
+        if missing:
+            raise Hold('PROMOTE_DEPENDENCY_MISSING', f'the promotion needs {missing[0]} proven first', 'promote', self.names)
+
+    def failure_code(self, stage, observation):
+        """The cause of a failed run, in the vocabulary of ``cycle_retry_policy``, or None.
+
+        The runner reads the conclusion and the jobs of a run, not its log, so it can name no cause today: every
+        failure is a code the policy does not know, and the policy says HOLD. A cause is added here when a run can
+        prove it, and then it is the policy that decides RETRY or REMEDIATE.
+        """
+        return None
+
+    def _stop_at(self, stage, units, entry, run, observation, code, detail, **evidence):
+        """Keep what was found in the record, so the next resume sees it, and stop."""
+        if entry is not None:
+            kept = dict(entry, origin='CARRIED')
+            if observation is not None and observation.get('state') == 'COMPLETED':
+                kept['conclusion'] = observation['conclusion']
+        elif run is not None:
+            kept = {'stage': stage, 'units': list(units), 'workflow': STAGE_WORKFLOW[stage], 'sha': run['head_sha'],
+                    'step_sha256': self._key, 'dispatch_outcome': 'FOUND_BY_LISTING',
+                    'run_id': run['id'], 'attempt': run['run_attempt'], 'url': run_url(self.repository, run['id']),
+                    'conclusion': observation['conclusion'] if observation and observation.get('state') == 'COMPLETED'
+                    else None, 'origin': 'OBSERVED'}
+        else:
+            kept = None
+        if kept is not None:
+            self.record['stages'].append(kept)
+            self.flush()
+        raise Hold(code, detail, stage, units, evidence=evidence or None)
+
+    def _single_promotion(self, release, titled):
+        """No promotion of this release exists but the ones with the title of this cycle: not by another title."""
+        state, rows = self._listing(f'/repos/{self.repository}/actions/workflows/{PROMOTE}/runs', {}, 'workflow_runs')
+        if state != 'OK':
+            raise Hold('PROMOTE_RUNS_NOT_READ', f'the runs of {PROMOTE} were not read: {rows}', 'promote', self.names)
+        prefix = f'promote DEV {release} window '
+        others = sorted(row['id'] for row in rows
+                        if ' '.join(str(row.get('display_title')).split()).startswith(prefix)
+                        and row['id'] not in {run['id'] for run in titled})
+        if others:
+            raise Hold('PROMOTE_BY_OTHER_PATH', f'a promotion of {release} exists under another title or window',
+                       'promote', self.names, evidence={'runs': others[:10]})
+
+    def _adoptable(self, run):
+        """Why a run that the record does not name cannot be taken for a stage of the cycle; None when it can."""
+        if run['head_sha'] not in self._heads():
+            return 'the run is of a commit this cycle did not accept'
+        if run['run_attempt'] != 1:
+            return 'the run is not at attempt 1'
+        created = adapter._epoch(run['created_at'])
+        prior = self.prior
+        if run['id'] <= prior['run_id'] or created is None \
+                or created < prior['created'] - adapter.CLOCK_SKEW or created > prior['ended'] + adapter.CLOCK_SKEW:
+            return 'the run was not created while the earlier cycle run was running'
+        return None
+
+    def _resumed(self, position, stage, units, inputs):
+        """One stage of a resume: its proven run is inherited, a stage with no run is dispatched, anything else is a HOLD."""
+        if position >= len(self.plan) or self.plan[position] != (stage, units):
+            raise Hold('RESUME_PLAN_MISMATCH', 'the stage is not the one the chain expects at this place', stage, units)
+        entry = self.prior_entries[position] if position < len(self.prior_entries) else None
+        if entry is not None and entry.get('sha') is None:
+            entry = dict(entry, sha=self.sha)  # a record of cut 1 or 2: the only head the cycle had
+        probe = self._prepared(stage, units, inputs, entry['sha'] if entry else self.current)
+        self._key = probe['key']  # the step as this resume prepares it, kept with a run that the record did not name
+        state, titled = adapter.runs_like(self.reader, probe)
+        if state != 'OK':
+            raise Hold('STAGE_RUNS_NOT_READ', f'the runs of {stage} were not read: {titled}', stage, units)
+        if stage == 'promote':
+            self._single_promotion(inputs['release'], titled)
+        recorded = entry is not None and entry['run_id'] is not None
+        ids = [run['id'] for run in titled]
+        if recorded:
+            if len(ids) > 1:
+                self._stop_at(stage, units, entry, None, None, 'STAGE_RUN_AMBIGUOUS',
+                              f'{len(ids)} runs have the title of {stage}', runs=ids[:10])
+            if ids != [entry['run_id']]:
+                self._stop_at(stage, units, entry, None, None, 'RESUME_STAGE_DIVERGED',
+                              f'the run of the record for {stage} is not the run with its title', runs=ids[:10])
+            run = titled[0]
+        elif titled:
+            if len(titled) > 1:
+                self._stop_at(stage, units, None, None, None, 'STAGE_RUN_AMBIGUOUS',
+                              f'{len(titled)} runs have the title of {stage} and none is recorded', runs=ids[:10])
+            run = titled[0]
+            if entry is not None and entry['dispatch_outcome'] in NOT_SENT:
+                self._stop_at(stage, units, entry, run, None, 'STAGE_RUN_NOT_OF_THE_CYCLE',
+                              f'a run has the title of {stage} though the record says no request was sent')
+            problem = self._adoptable(run)
+            if problem:
+                self._stop_at(stage, units, entry, run, None, 'STAGE_RUN_NOT_ADOPTABLE',
+                              f'the only run with the title of {stage} cannot be taken for the one of this cycle: {problem}')
+        else:
+            if entry is not None and entry['dispatch_outcome'] not in NOT_SENT and entry['run_id'] is None:
+                # a dispatch whose answer was lost and that left no run: it is read again only when the earlier
+                # cycle ended long ago, and a promotion is never dispatched over such a doubt
+                if stage == 'promote':
+                    self._stop_at(stage, units, entry, None, None, 'PROMOTE_UNSETTLED',
+                                  'an earlier dispatch of the promotion was not settled and no run is listed: '
+                                  'only the independent read of the destination decides it')
+                if self.clock() < self.prior['ended'] + QUIET_SECONDS:
+                    self._stop_at(stage, units, entry, None, None, 'RESUME_DISPATCH_UNSETTLED',
+                                  f'an earlier dispatch of {stage} was not settled and the earlier run ended less than '
+                                  f'{QUIET_SECONDS} s ago')
+            return self._dispatch(stage, units, inputs)
+        return self._confirm(stage, units, inputs, entry, run, probe)
+
+    def _confirm(self, stage, units, inputs, entry, run, probe):
+        """Read a run again, whole, and inherit it when it is the proven stage; a HOLD when it is not."""
+        sha = entry['sha'] if entry else run['head_sha']
+        if run['run_attempt'] != 1:
+            self._stop_at(stage, units, entry, run, None, 'RUN_NOT_FIRST_ATTEMPT', 'the run of a stage is read at attempt 1')
+        heads = self._heads()
+        if sha not in heads or run['head_sha'] != sha:
+            self._stop_at(stage, units, entry, run, None, 'RESUME_STAGE_DIVERGED',
+                          'the run is not of a commit this cycle accepted, or not of the one the record names')
+        title = probe['correlation']['expected_display_title']
+        expect = {'path': probe['workflow_path'], 'head_branch': probe['ref'], 'head_sha': sha,
+                  'event': 'workflow_dispatch', 'display_title': title}
+        observation = adapter.observe_run(self.reader, self.repository, run['id'], 1, expect)
+        state = observation['state']
+        if state == 'REFUSED':
+            self._stop_at(stage, units, entry, run, None, 'RUN_IDENTITY_REFUSED', observation['refusals'][0]['detail'])
+        if state in ('UNKNOWN', 'NOT_FOUND'):
+            self._stop_at(stage, units, entry, run, None, 'STAGE_NOT_READ', f'the run of {stage} was not read ({state})')
+        if state != 'COMPLETED':
+            self._stop_at(stage, units, entry, run, observation, 'STAGE_IN_FLIGHT',
+                          f'the run of {stage} has not ended: nothing is dispatched over a live run')
+        conclusion = observation['conclusion']
+        again = self._prepared(stage, units, inputs, sha)
+        if entry is not None and again['key'] != entry['step_sha256']:
+            self._stop_at(stage, units, entry, run, observation, 'RESUME_KEY_MISMATCH',
+                          f'the step recorded for {stage} is not the dispatch of the values this resume reads')
+        if entry is not None and entry['conclusion'] not in (None, conclusion):
+            self._stop_at(stage, units, entry, run, observation, 'RESUME_STAGE_DIVERGED',
+                          f"the record says {entry['conclusion']} for {stage} and the run ended {conclusion}")
+        created = adapter._epoch(run['created_at'])
+        last = self._last or {'id': int(self.window[len(WINDOW_PREFIX):]), 'created': 0, 'head': 0}
+        position = heads.index(sha)
+        if run['id'] <= last['id'] or created is None or created < last['created'] or position < last['head'] \
+                or created > self.prior['ended'] + adapter.CLOCK_SKEW:
+            self._stop_at(stage, units, entry, run, observation, 'RESUME_STAGE_DIVERGED',
+                          f'the run of {stage} is not in the order and the window of the cycle')
+        if conclusion != 'success':
+            self._failed(stage, units, entry, run, observation, probe)
+        self._last = {'id': run['id'], 'created': created, 'head': position}
+        proof = {'by': 'RECORD' if entry is not None and entry['run_id'] is not None else 'LISTING',
+                 'recorded_in': self.prior['run_id'] if entry is not None and entry['run_id'] is not None else None,
+                 'read_back': ['workflow', 'branch', 'sha', 'event', 'title', 'conclusion', 'window'],
+                 'step': 'EQUAL' if entry is not None else 'NOT_RECORDED', 'created_at': run['created_at']}
+        inherited = {'stage': stage, 'units': list(units), 'workflow': STAGE_WORKFLOW[stage], 'sha': sha,
+                     'step_sha256': again['key'], 'dispatch_outcome': entry['dispatch_outcome'] if entry else 'FOUND_BY_LISTING',
+                     'run_id': run['id'], 'attempt': 1, 'url': run_url(self.repository, run['id']),
+                     'conclusion': 'success', 'origin': 'INHERITED', 'proof': proof}
+        self.record['stages'].append(inherited)
+        self.flush()
+        self.proven.add((stage, tuple(units)))
+        self._log(f"{stage} {' '.join(units)}: run {run['id']} proven again, not dispatched")
+        return observation
+
+    def _failed(self, stage, units, entry, run, observation, probe):
+        """A run that ended without success: the policy of #243 decides, with the effect the adapter reads."""
+        writers = adapter.writer_jobs({'jobs': probe['workflow_declares']['jobs']})
+        effect = retry.EFFECT_NONE if adapter.classify(observation, writers)['destination_effect'] == \
+            'NONE_BY_THIS_ATTEMPT' else retry.EFFECT_UNKNOWN
+        now = self.clock()
+        failure = retry.Failure(self.failure_code(stage, observation) or 'UNSPECIFIED', effect)
+        decision = retry.decide(retry.Outcome(False, False, failure), retry.AttemptState(1, now), retry.DEFAULT_LIMITS, now)
+        facts = {'run_id': run['id'], 'conclusion': observation['conclusion'], 'effect': effect, 'policy': decision.outcome,
+                 'reason': decision.reason, 'failure_class': decision.failure_class, 'action': decision.action}
+        if decision.outcome in (retry.RETRY, retry.REMEDIATE):
+            self._stop_at(stage, units, entry, run, observation, 'RETRY_NOT_IMPLEMENTED',
+                          f'the policy says {decision.outcome} for {stage}; the runner does not re-run a stage', **facts)
+        self._stop_at(stage, units, entry, run, observation, 'RETRY_NOT_AUTHORIZED',
+                      f"the run of {stage} ended {observation['conclusion']} and the policy says {decision.outcome} "
+                      f'({decision.reason})', **facts)
+
     # -- the seven stages
     def _members(self, units):
         return [member for unit in units for member in self.members[unit]]
@@ -681,6 +1244,8 @@ class Cycle:
     def run(self):
         """Run the chain. The record is the result; a HOLD is a result, not an exception."""
         try:
+            if self.resume is not None:
+                self._prepare_resume()
             self._chain()
             self.record['outcome'] = 'COMPLETE'
         except Hold as hold:
@@ -689,6 +1254,10 @@ class Cycle:
                                    'units': list(hold.units) if hold.units else None,
                                    'expected_title': hold.expected_title, 'observed_title': hold.observed_title,
                                    'evidence': hold.evidence}
+        if self.resume is not None:
+            kinds = [entry.get('origin') for entry in self.record['stages']]
+            self.record['resumed_from']['summary'] = {
+                'inherited': kinds.count('INHERITED'), 'dispatched': self.dispatched}
         self.flush()
         return self.record
 
@@ -697,6 +1266,9 @@ class Cycle:
         build = self.dispatch('build', self.names, dict(self._selection(), window=window, publish=True))
         run, attempt = build['run']['id'], build['run']['run_attempt']
         # the build origin: the adapter read this run back at the sha it was dispatched at, and the release records it
+        if self.prior is not None and self.prior['build_sha'] not in (None, build['run']['head_sha']):
+            raise Hold('RESUME_STAGE_DIVERGED', 'the build run is not of the build sha the earlier record names',
+                       'build', self.names)
         self.build_sha = self.record['continuity']['build_sha'] = build['run']['head_sha']
         release, evidence = f'r{run}-a{attempt}', run_url(self.repository, run)
         digests = self._build_digests(build, run, attempt)
@@ -727,6 +1299,7 @@ class Cycle:
             'smoke_runs': ' '.join(f'{unit}={smoke[unit]}' for unit in self.names),
             'window': window, 'config_sha256': config})
 
+        self._before_promote()
         promotion = self.dispatch('promote', self.names, {
             'release': release, 'window': window, 'config_sha256': config})
         operation = f"op-promote-r{promotion['run']['id']}-a{promotion['run']['run_attempt']}"
@@ -787,6 +1360,7 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
     run.add_argument('--journal-dir', required=True)
     run.add_argument('--poll-seconds', type=int, default=POLL_SECONDS)
     run.add_argument('--deadline-minutes', type=int, default=DEADLINE_MINUTES)
+    run.add_argument('--resume-run', default=None, help='the cycle run to resume, <run id> or <run id>-a<attempt>')
     arguments = parser.parse_args(argv)
     try:
         context = read_context(environ, arguments.sha)
@@ -796,8 +1370,11 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
         promote = (workflows / PROMOTE)
         if promote.is_symlink() or not promote.is_file():
             raise Refused(f'{PROMOTE} is not a file of the checkout')
-        window = cycle_window(context['run_id'])
-        config = config_sha256(promote.read_text(encoding='utf-8'), window, values)
+        promote_text = promote.read_text(encoding='utf-8')
+        window = config = None  # a resume takes both from the record of the cycle it continues
+        if arguments.resume_run is None:
+            window = cycle_window(context['run_id'])
+            config = config_sha256(promote_text, window, values)
         units = resolve_units(ask if ask is not None else catalog_unit.ask_cli(arguments.cli), arguments.units)
         out_dir, journal_dir = Path(arguments.out_dir), Path(arguments.journal_dir)
         for folder in (out_dir, journal_dir):
@@ -813,7 +1390,8 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
         fetcher=fetcher if fetcher is not None else HttpFetcher(), journal=adapter.FileJournal(journal_dir),
         authorize=authorizer, run_id=context['run_id'], attempt=context['attempt'], clock=clock,
         sleep=sleep, monotonic=monotonic, poll_seconds=arguments.poll_seconds,
-        deadline_minutes=arguments.deadline_minutes, out=out_dir)
+        deadline_minutes=arguments.deadline_minutes, out=out_dir, resume=arguments.resume_run,
+        config_of=lambda cycle_window_: config_sha256(promote_text, cycle_window_, values))
     record = cycle.run()
     _summary(record, environ)
     if record['outcome'] == 'HOLD':
