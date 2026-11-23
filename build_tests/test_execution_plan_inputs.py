@@ -1085,7 +1085,7 @@ class PilotTests(Case):
         self.assertEqual(plan['units'][UNITS.index(PILOT)]['origin']['facts']['scan']['value'], 'PASSED')
         self.assertNotIn('PASSED', cc.core.canonical({key: value for key, value in found.items() if key != 'core_report'}))
         # The reader of the last stage runs at its own commit, and the source is still the commit that is built.
-        last = plan['units'][UNITS.index(PILOT)]['stages'][7]
+        last = plan['units'][UNITS.index(PILOT)]['stages'][-1]
         self.assertEqual((last['workflow_sha'], last['inputs']['sha'], last['inputs']['source_sha']), (reader, reader, SOURCE))
 
 
