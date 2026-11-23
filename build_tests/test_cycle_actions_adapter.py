@@ -2510,6 +2510,40 @@ class DispatchAnswerTests(unittest.TestCase):
         result = world.execute(SpyTransport(answer=self.ok), {'execute': True, 'polls': 3})
         self.assertEqual((result['outcome'], len(world.waits)), ('DISPATCHED_UNREAD', 2))
 
+    def test_a_title_that_is_not_rendered_yet_is_read_again_up_to_the_polls_and_never_accepted(self):
+        """#239, first real proof: the run of the response was read with a title that was not the rendered one."""
+        shown = 'Build, scan and publish DEV (manual dispatch)'
+        expected = self.dispatch['correlation']['expected_display_title']
+        world = World(self.dispatch)
+        body = world.new_run(43800000001, status='in_progress', conclusion=None, title=shown)
+
+        def render():
+            world.waits.append(1)
+            body['display_title'] = expected
+        result = world.execute(SpyTransport(answer=self.ok), {'execute': True, 'polls': 3}, wait=render)
+        self.assertEqual((result['outcome'], len(world.waits)), ('DISPATCHED', 1))
+        # a title that stays another one is AMBIGUOUS when the polls are used, and says both titles
+        world = World(self.dispatch)
+        world.new_run(43800000001, status='in_progress', conclusion=None, title=shown)
+        result = world.execute(SpyTransport(answer=self.ok), {'execute': True, 'polls': 3})
+        self.assertEqual((result['outcome'], len(world.waits), result['identity']), ('AMBIGUOUS', 2, None))
+        self.assertIn(repr(shown), result['reason'])
+        self.assertIn(repr(expected), result['reason'])
+        # one poll: no second read, as before
+        world = World(self.dispatch)
+        world.new_run(43800000001, status='in_progress', conclusion=None, title=shown)
+        result = world.execute(SpyTransport(answer=self.ok), {'execute': True})
+        self.assertEqual((result['outcome'], len(world.waits)), ('AMBIGUOUS', 0))
+
+    def test_only_a_title_is_waited_for_any_other_identifier_that_differs_is_refused_at_once(self):
+        shown = 'Build, scan and publish DEV (manual dispatch)'
+        for over in (dict(sha=HEAD), dict(branch='main'), dict(event='push'),
+                     dict(path='.github/workflows/sign-dev.yml')):
+            world = World(self.dispatch)
+            world.new_run(43800000001, status='in_progress', conclusion=None, title=shown, **over)
+            result = world.execute(SpyTransport(answer=self.ok), {'execute': True, 'polls': 5})
+            self.assertEqual((result['outcome'], len(world.waits)), ('AMBIGUOUS', 0), over)
+
 
 class JournalTests(unittest.TestCase):
     """The attempt is recorded before it is sent, and a recorded attempt is never sent again."""
