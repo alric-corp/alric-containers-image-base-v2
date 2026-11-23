@@ -17,7 +17,6 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `build-scan-publish-dev.yml` | `Build, scan and publish DEV (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` (só o job `publish`) | só o job `publish` | ECR (publicação por digest) |
 | `sign-dev.yml` | `Sign DEV (keyless, manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim (AWS e Sigstore) | ECR (assinaturas e attestations como referrers) |
 | `release-register-dev.yml` | `Factory - Registro de release DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (registro da Release) |
-| `approve-dev.yml` | `Factory - Aprovação de release DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (aprovação) |
 | `approve-policy-dev.yml` | `Factory - Aprovação de release DEV por política` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (aprovação) |
 | `promote-dev.yml` | `Promote DEV (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (recibos, estados) e ECR (tag `stable`) |
 | `inspect-dev.yml` | `Factory - Inspeção DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não (só leitura) |
@@ -27,9 +26,9 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
 | `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
 
-**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para sete
-workflows de DEV e de conformidade e para o CI (`Factory - CI (automático)`), sem renomear
-arquivos, jobs ou checks obrigatórios. Os nomes da tabela vêm dos YAMLs do `develop` que
+**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para seis
+workflows de DEV e de conformidade da tabela (eram sete até a retirada do `approve-dev.yml`, #219)
+e para o CI (`Factory - CI (automático)`), sem renomear arquivos, jobs ou checks obrigatórios. Os nomes da tabela vêm dos YAMLs do `develop` que
 contém a integração. **Quatro workflows mantêm o nome antigo**, porque a frente dona de cada
 um aplicará o novo nome: `build-scan-publish-dev.yml`, `promote-dev.yml`, `sign-dev.yml` e
 `independent-read-dev.yml`. Ao renomear, atualize
@@ -59,7 +58,7 @@ acha nada fora de comentários. A operação automática agendada é **planejada
   `FACTORY_V2_DEV_RECORDS_BUCKET`, entre outras). O GitHub não mascara variáveis; os
   workflows registram `::add-mask::` para esses valores antes de usá-los, e os relatórios
   publicados trocam os identificadores por marcadores;
-- nos workflows que rodam a CLI com a role de operador (`register`, `approve`, `promote`,
+- nos workflows que rodam a CLI com a role de operador (`register`, `approve-policy`, `promote`,
   `inspect`, `health`), o token OIDC é escrito num arquivo privado do job e removido por
   `trap` ao fim de cada passo; `build` e `sign` usam a ação `aws-actions/configure-aws-credentials`.
   Em `inspect` e `health`, cada leitura usa um processo, um perfil e um token novos;
@@ -247,38 +246,17 @@ single-line printable ASCII` (espaço na referência); evidência com número de
 diferente do número de membros; divergência entre `published_digest` e o ECR (para antes de
 escrever).
 
-## 3.5 `approve-dev.yml`: aprovação da Release
-
-**Propósito.** Registra a aprovação do Owner para uma Release, ligada à Release exata **e**
-ao digest de cada membro. A aprovação é da Release, nunca de uma unidade.
-
-| Input | Obrigatório | Regra |
-| --- | --- | --- |
-| `sha` | sim | head de `develop` |
-| `release` | sim | `r<run>-a<tentativa>` ou `<dono>/<nome>@r<run>-a<tentativa>` |
-| `digests` | sim | um `NOME=sha256:...` por membro de cada unidade da Release |
-
-**Permissões.** `contents: read`, `id-token: write`, `actions: read` (lê o
-`run_started_at` deste run, que é o instante da aprovação, não um input). **Concorrência:**
-`factory-v2-destination-DEV`. **Ref:** só `refs/heads/develop`.
-
-**Guarda do ator (mecanismo A).** `github.actor_id` e `github.triggering_actor` têm de ser
-iguais às variáveis `FACTORY_V2_OWNER_ACTOR_ID` e `FACTORY_V2_OWNER_LOGIN`. **O que isso não
-prova:** liga a conta, não a pessoa; um agente que use a conta do Owner passa na guarda.
-
-**Escreve.** Só a aprovação (criação única, relida). A CLI recusa antes de escrever se a
-Release não existe, se não é feita de unidades do catálogo ou se os digests dados diferem
-dos registrados. **Artifact:** `factory-v2-dev-approve-reports-r<run>-a<tentativa>` (90 dias).
-
-**Falhas comuns.** `the actor id is not the configured Owner id`; `the repository
-variables FACTORY_V2_OWNER_ACTOR_ID and FACTORY_V2_OWNER_LOGIN must be set`; `dispatch on
-refs/heads/develop, not on ...`; saída da CLI recusando digests que não são os da Release.
-
-### 3.5.1 `approve-policy-dev.yml`: aprovação por política (D20, D51; #219)
+## 3.5 `approve-policy-dev.yml`: aprovação por política (D20, D51; #219)
 
 **Propósito.** Grava a aprovação de uma Release do DEV sem pessoa e sem conferência de ator: a
-autorização são os gates. O contrato é a CL-12 recorte DEV §3.1. O `approve-dev.yml` (mecanismo A)
-continua no repositório até a retirada prevista na D51 (P4 b), que é outra entrega.
+autorização são os gates. O contrato é a CL-12 recorte DEV §3.1. É a única via de aprovação no DEV.
+A aprovação é da Release, nunca de uma unidade.
+
+**O aprovador humano foi retirado.** O `approve-dev.yml` (aprovação dada pelo Owner, mecanismo A) e o
+subcomando `approve` da CLI saíram na fatia 1b-2 da #219, em 2026-11-23. As aprovações que eles
+gravaram (aprovador `login:actor_id`) continuam válidas e são lidas como estão (CL-12 recorte DEV §3).
+As variáveis `FACTORY_V2_OWNER_ACTOR_ID` e `FACTORY_V2_OWNER_LOGIN` não são mais lidas por nenhum
+workflow; apagá-las do repositório é do Owner.
 
 | Input | Obrigatório | Regra |
 | --- | --- | --- |
@@ -339,7 +317,7 @@ inspect` de fechamento. Ao fim emite o **atestado operacional de DEV**
 | Input | Obrigatório | Regra |
 | --- | --- | --- |
 | `sha` | sim | head de `develop` |
-| `release` | sim | como na aprovação |
+| `release` | sim | `r<run>-a<tentativa>` ou `<dono>/<nome>@r<run>-a<tentativa>` (a aprovação por política aceita só a primeira forma) |
 | `window` | sim | `^[a-z0-9][a-z0-9-]{2,62}$` |
 | `config_sha256` | sim | SHA-256 da configuração operacional; o passo de configuração falha com `NO_GO: the configuration is not the one of the window record` se divergir |
 | `resume` | não (padrão `false`) | repassa `--resume` ao `plan` e ao `promote` |
@@ -464,8 +442,8 @@ Ver o capítulo 9. Resumo: `push` e `pull_request` em `develop`, um job em Pytho
 | ECR `image-base-<membro>`: imagem por digest | `build` (read-back), `sign`, `register`, `approve-policy` (verificador), `promote`, `inspect`, `health` | `build` (publish) |
 | ECR: referrers (assinatura e attestations) | `sign` (read-back), `approve-policy` e `promote` (verificador) | `sign` |
 | ECR: tag `stable` | `promote`, `inspect`, `health` | `promote` |
-| S3 de registros: Release | `approve`, `approve-policy`, `promote`, `inspect`, `health` | `register` |
-| S3 de registros: aprovação | `approve-policy`, `promote`, `inspect`, `health` | `approve`, `approve-policy` |
+| S3 de registros: Release | `approve-policy`, `promote`, `inspect`, `health` | `register` |
+| S3 de registros: aprovação | `approve-policy`, `promote`, `inspect`, `health` | `approve-policy` |
 | S3 de registros: recibos e estados | `approve-policy` (plano), `promote`, `inspect`, `health` | `promote` |
 | Rekor público | `approve-policy` e `promote` (verificação) | `sign` |
 | Artifacts do GitHub Actions | `sign` e `register` (do run de build), `approve-policy` (do run de build e dos runs do consumer smoke) | todos, ao fim |
