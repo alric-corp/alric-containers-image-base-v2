@@ -976,6 +976,8 @@ A janela é o registro escrito pelo owner que autoriza uma sessão AWS (acordo �
 | início e fim | horário |
 | em NO_GO ou interrupção | parar; `inspect`; qualquer reparo fora da sequência pede janela nova |
 
+**Emenda de 2026-11-22 (D51, D54 e D57; #233, Parte B).** A tabela nomeia só o DEV porque só o DEV tem execução real. Para o HOM, esta emenda acrescenta só a aprovação por política (§10.7; CL-12 recorte DEV §3.2). Ela é ato da pipeline e não depende de registro de janela escrito pelo owner: a D51 tirou a aprovação humana do ciclo normal dos dois ambientes. O registro de janela, o atestado e o GO/NO_GO da promoção HOM são do contrato dela (#42); nada deles é definido aqui.
+
 ### 10.2 Invocação única
 
 - Em cada instante, no máximo **uma** invocação da CLI contra o destino. Nenhuma outra invocação, de nenhum comando, roda em paralelo com uma escrita.
@@ -991,6 +993,8 @@ A janela é o registro escrito pelo owner que autoriza uma sessão AWS (acordo �
 5. GO só com todos; qualquer divergência é NO_GO, sem escrita, anotado no registro.
 
 Depois do `promote`: `inspect` e a leitura independente do Kiro (M3-12), que confere `record_sha256` contra os objetos gravados.
+
+**Emenda de 2026-11-22 (#233, Parte B).** Os itens acima são os da janela DEV. No HOM, a autorização que tem de existir antes da primeira escrita da promoção é a aprovação HOM por política (§10.7): um registro create-once em `v2/HOM/approvals/…`, gravado antes da cópia. O GO/NO_GO da promoção HOM é do contrato dela (#42); esta emenda define só o registro que ele vai encontrar.
 
 ### 10.4 Limites declarados
 
@@ -1008,6 +1012,8 @@ Nada, por este contrato. A CL-09 define o registro e o GO/NO_GO de uma execuçã
 ### 10.6 Atestado operacional automático em DEV (emenda 2026-11-08)
 
 **Escopo: só DEV.** Esta emenda substitui, **somente em DEV**, a assinatura manual do registro da janela (§10.1) por um **atestado operacional** gerado pela própria automação ao fechar o run. HOM e produção ficam **fora**: continuam exigindo a assinatura humana do §10.1. O escopo DEV é a condição explícita `environment == "DEV"` no gerador (`pipeline/scripts/window_attestation.py`) e neste parágrafo; qualquer outro ambiente é recusado pelo gerador.
+
+**Emenda de 2026-11-22 (D51; #233, Parte B): a frase sobre o HOM no parágrafo acima.** "Continuam exigindo a assinatura humana do §10.1" era a regra até a D51. A D51 §4 troca a aprovação humana do HOM por aprovação automática por política, e essa aprovação está especificada no §10.7. O que esta emenda **não** muda: o atestado deste parágrafo continua só do DEV, e o gerador continua recusando outro ambiente. O texto do gerador e os testes que o prendem ainda dizem que o HOM mantém a assinatura humana. É texto vivo fora desta entrega, registrado no #233 para quem tiver a promoção HOM (#42), que é também quem define o atestado dela.
 
 **Autor do ato (regra dura).** O atestado é um **ato automatizado da pipeline**, nunca uma assinatura pessoal do owner. O documento traz um bloco `issuer` com `actor_type = "pipeline"` e `automated = true`, e **não** carrega campo de assinatura humana (`signature`). Um leitor distingue o atestado automático de DEV de um registro de janela assinado à mão (v1..v6) por `record == "operation-attestation"` e pelo `issuer.actor_type`, sem adivinhação. O gerador recusa (saída 1) qualquer documento que não seja emitido pela pipeline ou que traga uma assinatura humana.
 
@@ -1095,6 +1101,16 @@ As unidades `REFUSED` **ficam fora** da comparação: nada foi escrito para elas
 - só o DEV. O HOM não ganha aprovação por política por esta emenda (D51: fatia própria da #219 e a #233);
 - o mecanismo A do DEV continua disponível até a retirada decidida na D51 (P4 b), que é uma entrega própria, depois da primeira aprovação por política provada em run real;
 - o item 1 do §10.3 e o atestado do §10.6 não mudam: o emissor do atestado continua o `promote-dev.yml`, e a aprovação que ele encontra pode ter sido gravada por qualquer das duas vias.
+
+**Emenda de 2026-11-22 (D51 e D57, #233 Parte B): a aprovação por política no HOM está especificada; nenhuma execução HOM existe.** A alteração explícita do contrato é a CL-12 recorte DEV §3.2. O item "só o DEV" da emenda de 2026-11-20 fica como registro do que valia até aqui. O que vale a partir desta:
+- **emissor.** O ato é da pipeline, por política, e nunca se passa por aprovação pessoal: o comando não recebe aprovador e não confere ator. A política é `approval-HOM-1`, dado versionado no pacote (`src/distroless_factory/lifecycle/approval_policy.py`). Ela pede todos os gates do DEV, julgados de novo, mais a aprovação do DEV por uma política que ela aceita (`approval-DEV-1`) e a prova de que a release foi promovida no DEV com os mesmos digests. A aprovação do DEV sozinha nunca basta;
+- **forma do aprovador.** `policy:approval-HOM-1@<revisão>`: o texto `policy:`, o identificador da política, `@` e a revisão do pacote, com 40 hexadecimais minúsculos. A forma tem uma definição só no código, `approval_policy.policy_approver` (monta) e `approval_policy.parse_policy_approver` (lê); as duas vias, DEV e HOM, usam a mesma. Qualquer outro texto não é aprovador de política. A revisão é a do build pinado que aplicou a política, e o comando não grava com build não pinado;
+- **registro.** O mesmo `ApprovalRecord` de esquema 1, sem campo novo, na chave `v2/HOM/approvals/<repository_id>-<owner_id>/<release_id>.json` do bucket de registros do HOM, create-once e relido. `environment` é `HOM`. `release` é a referência da release de origem: os mesmos ids de produtor e o mesmo `release_id` do registro original do DEV;
+- **quando.** Antes da cópia para o HOM. Nesse instante o HOM não tem registro nem imagem da release. Por isso o Release julgado é o registro original do DEV, e TRUST e SCAN são conferidos por digest no registry do DEV;
+- **identidades (D57).** Uma role por conta. As leituras do DEV usam a role do DEV. A leitura da aprovação que já exista no HOM, os checks do destino e a escrita usam a role do HOM. O comando compõe os dois ambientes, um depois do outro, cada um com o próprio preflight (§5), e nenhuma composição serve o outro ambiente;
+- **o que a promoção HOM confere no registro antes de copiar.** CL-12 recorte DEV §3.2, "O registro e o que a promoção confere";
+- **o que não existe.** Workflow de aprovação HOM, coletor do documento de evidências do HOM, role e recursos do HOM, e a composição do HOM: o `compose` não tem backend de registry para o HOM (CL-13 §1.3) e recusa a invocação antes de qualquer sessão. A política de promoção do HOM (`policies/promotion/HOM.json`) segue desligada. Com ela desligada, o comando recusa sem compor o destino e sem escrever;
+- o item 1 do §10.3 e o atestado do §10.6 seguem como estão; ver as emendas de 2026-11-22 nesses dois parágrafos.
 
 ## 11. Testes
 
