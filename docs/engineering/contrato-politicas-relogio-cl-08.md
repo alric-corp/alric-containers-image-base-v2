@@ -36,7 +36,7 @@ As marcas `F01` a `F22` remetem à §16, que dá a fonte e o estado de verifica�
 
 **Dependências.** Fila CO-06 → CO-05 → CO-07 → CO-08 (decisão E; implementação pelo Kiro e revisão pelo Codex desde a decisão C1 do owner de 2026-10-26, sem alterar a ordem): a CO-05 parte do SHA do integrador que integra a CO-06 e contém esta publicação, com a confirmação do D5 registrada (roadmap §7). O owner confirmou D5, a unidade Python `python3-14` e o soak DEV 0 em 2026-10-26 (opção A, #12 §10).
 
-**Fora.** Composição, raiz das políticas e relatório (CL-09); verificador e digests de plataforma ou de referrers (CL-14); conteúdo e habilitação da política HOM (M2-06, M3-13); renomeação de produtor; AWS, credencial e Terraform (§12.4, §15).
+**Fora.** Composição, raiz das políticas e relatório (CL-09); verificador e digests de plataforma ou de referrers (CL-14); conteúdo e habilitação da política HOM (M2-06, M3-13); renomeação de produtor; AWS, credencial e Terraform (§12.4, §15). **Emendado em 2026-11-22 (#233):** desde a emenda de 2026-11-21, os bytes do `HOM.json` estão neste contrato (§5.5). Continuam fora a habilitação da política HOM e as unidades dela.
 
 ## 1. Escopo
 
@@ -59,7 +59,7 @@ As marcas `F01` a `F22` remetem à §16, que dá a fonte e o estado de verifica�
 | --- | --- |
 | Formato próprio da V2, esquemas fechados, formatação humana, carregados uma vez num snapshot; arquivo malformado é erro de configuração antes de qualquer porta | D-A11 |
 | Os detalhes do formato: nomes de campos, unidades com membros explícitos, horas inteiras, limites, ordem das conferências, códigos de erro e a classe do erro | especificação desta CL dentro de D-A11, com veto possível do owner |
-| Arquivos em `policies/`, no repositório da V2, publicados pelo integrador com o conteúdo de §5.4, §6.4 e §7.5 | D-A11; roadmap M1-04; decisão D do alinhamento, DECIDIDO em 2026-10-23 (o owner confirmou D5, a unidade Python `python3-14` e o soak DEV 0 em 2026-10-26, opção A, #12 §10); o `DEV.json` foi ampliado para as nove unidades do catálogo em 2026-11-10 (#122), fora do §5.4, pela exceção do owner do §14, decisão 5 |
+| Arquivos em `policies/`, no repositório da V2, publicados pelo integrador com o conteúdo de §5.4, §6.4 e §7.5 | D-A11; roadmap M1-04; decisão D do alinhamento, DECIDIDO em 2026-10-23 (o owner confirmou D5, a unidade Python `python3-14` e o soak DEV 0 em 2026-10-26, opção A, #12 §10); o `DEV.json` foi ampliado para as nove unidades do catálogo em 2026-11-10 (#122), fora do §5.4, pela exceção do owner do §14, decisão 5; o `HOM.json` teve o `soak_hours` trocado de 6 para 0 em 2026-11-21 (#233, §5.5), pela segunda exceção registrada na mesma decisão 5 |
 | Parsing puro em `adapters/`; arquivos e relógios em `drivers/`, com as concessões por módulo da regra de fronteira publicada pelo integrador (§2.2); só `composition` e os módulos de `drivers` importam `drivers` | D-A10; decisão A do alinhamento, DECIDIDO em 2026-10-23 |
 | Produtores aceitos: só a V2 (`repository_id` 1424800881, `owner_id` 178685987) | D-A3, consequência da destruição da V1; D5 confirmada pelo owner em 2026-10-26 (opção A, #12 §10) |
 | HOM fora deste lote: a política HOM nasce desabilitada | D-A2 |
@@ -682,11 +682,11 @@ Cada linha das matrizes vira um teste ou um `subTest` que confere a classe da ex
 | P12 | `units: []` com `enabled: true` | `EMPTY_SCOPE`, `/units` |
 | P13 | `units` como objeto; item `"go1-26"` (forma abreviada); item sem `members`; item com campo a mais | `WRONG_TYPE` `/units`; `WRONG_TYPE` `/units/0`; `MISSING_FIELD` `/units/0/members`; `UNKNOWN_FIELD` `/units/0` |
 | P14 | `enabled` igual a `1`, `0`, `"true"` | `WRONG_TYPE`, `/enabled` |
-| P15 | `soak_hours` −1 em DEV e em HOM; 8761; 9999999999999999. Até a D51, também 5 em HOM, que hoje é aceito | `SOAK_OUT_OF_RANGE`, `/soak_hours`, sem `OverflowError` |
+| P15 | `soak_hours` −1 em DEV e em HOM; 8761; 9999999999999999. Até a D51, também 5 em HOM, que hoje é aceito. Desde 2026-11-22 (#233), também a política HOM **ligada**, com uma unidade: −1 e 8761 | `SOAK_OUT_OF_RANGE`, `/soak_hours`, sem `OverflowError`. Na HOM ligada com uma unidade, 0 e 8760 são aceitos |
 | P16 | `soak_hours` `true`, `false`, `"6"` | `WRONG_TYPE`, `/soak_hours` |
 | P17 | `soak_hours` `6.0`, `6.5`, `NaN` | `INVALID_NUMBER`, `''` |
 | P18 | `environment` `"HOM"` em `DEV.json`; `"dev"`; `"PROD"` | `ENVIRONMENT_MISMATCH`, `/environment` |
-| P19 | política desligada com `soak_hours` −1 ou 8761, em HOM e em DEV | `SOAK_OUT_OF_RANGE`: a faixa vale mesmo desligada. Até a D51 a linha era HOM desligada com 0, que hoje é aceito |
+| P19 | política desligada com `soak_hours` −1 ou 8761, em HOM e em DEV | `SOAK_OUT_OF_RANGE`: a faixa vale mesmo desligada. Até a D51 a linha era HOM desligada com 0, que hoje é aceito. Desde 2026-11-22 (#233), a linha confere também que a faixa é a mesma com a HOM ligada e desligada: com uma unidade no escopo, −1 e 8761 recusam e 0 e 8760 são aceitos nos dois casos |
 | P20 | o `promote-dev.json` da V1 (`87e59b4`), byte a byte | `MISSING_FIELD`, `/policy` |
 | P21 | `soak_hours` `-0` em DEV | aceita, soak 0 |
 | P22 | `members` de `go1-26` com 8 níveis no total (`[[[[["go1-26"]]]]]`) | `WRONG_TYPE`, `/units/0/members/0`: o limite de 8 inclui o próprio 8; com 9 níveis, `INVALID_JSON` (L07) |
@@ -890,7 +890,7 @@ continuam pendentes ou dependem da CL-09.
 | 2 | Unidade Python da primeira política DEV | CONFIRMADA pelo owner em 2026-10-26 (#12 §10): `python3-14`, como no lote de exemplo da D4. Com só `python3-14`, última na ordem canônica (`units.py:17-22`), nenhuma unidade roda depois da que falha: a diferença entre falha local e erro de porta aparece só no relatório (`CONCLUDED` ou `ENDED`, `usecases.py:287-294`), não no resultado de outra unidade (`aceite-demonstracao-dev.md:27`) | o conteúdo de `policies/promotion/DEV.json`, já publicado com essa escolha (decisão D) |
 | 3 | Soak DEV da demonstração | CONFIRMADO pelo owner em 2026-10-26 (#12 §10): 0 h, valor da V1 e piso do modelo; a demonstração não precisa de `WAITING` | idem |
 | 4 | `FixedClock` fora dos testes, em execuções controladas | só em DEV, nunca posterior ao `SystemClock` no momento da composição, sempre registrado no relatório; decidido na CL-09 | a CL-09; nada da CO-05 |
-| 5 | Quem muda `policies/**` | o integrador como escritor único; cada mudança de conteúdo (habilitar, escopo, soak, produtor, quarentena) por decisão do owner registrada; um caminho de quarentena de emergência fica para os runbooks (M4-04); nesta rodada, nenhuma tarefa de implementação altera `policies/**` (alinhamento do integrador). Exceção do owner (2026-11-10, rodada 88, ponto 4): a sessão F escreve o `policies/promotion/DEV.json` no #122, só esse arquivo e só nesse item | nada da CO-05 |
+| 5 | Quem muda `policies/**` | o integrador como escritor único; cada mudança de conteúdo (habilitar, escopo, soak, produtor, quarentena) por decisão do owner registrada; um caminho de quarentena de emergência fica para os runbooks (M4-04); nesta rodada, nenhuma tarefa de implementação altera `policies/**` (alinhamento do integrador). Exceção do owner (2026-11-10, rodada 88, ponto 4): a sessão F escreve o `policies/promotion/DEV.json` no #122, só esse arquivo e só nesse item. Segunda exceção do owner (D51 §4, que tira o soak obrigatório do HOM, e D55 §4, que manda aplicar a mudança; as duas no #36): a sessão implementadora da Parte A do #233 escreveu o `policies/promotion/HOM.json` em 2026-11-21, só esse arquivo e só o campo `soak_hours`, de 6 para 0 (§5.5). A política HOM continua desabilitada e sem unidades. Remissão registrada em 2026-11-22, na Parte B do #233 | nada da CO-05 |
 
 ## 15. Fora deste contrato
 
@@ -901,7 +901,7 @@ continuam pendentes ou dependem da CL-09.
 | Identidade de assinatura aceita, verificação de trust e scan, e se o verificador também consulta a quarentena | CL-14 (M1-07) |
 | Digests de manifesto de plataforma e de referrers na quarentena | CL-14 e KI-07 |
 | Como os registros de release gravam o produtor; igualdade exata com o de `producers.json` | CL-12 (M1-03) |
-| Conteúdo e habilitação da política HOM | extensão HOM (M2-06, M3-13) |
+| Conteúdo e habilitação da política HOM. **Emendado em 2026-11-22 (#233):** os bytes atuais do arquivo estão na §5.5, pela D51. Ficam fora a habilitação e as unidades | extensão HOM (M2-06, M3-13) e o item de ativação do HOM |
 | Renomeação de produtor e identidade só pelos IDs | backlog do roadmap; exige mudança do modelo |
 | Quarentena de emergência, retirada depois de um recovery, recovery que recusa alvo em quarentena | M2-07 e M4-04 |
 | Recarga de políticas em processo longo | nenhum previsto |
