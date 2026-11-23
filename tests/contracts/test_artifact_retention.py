@@ -193,7 +193,8 @@ class PolicyTests(unittest.TestCase):
         # #210 (D8): the consumer smoke adds two, the report of each platform and the summary of the run.
         # #219 (D20, D51): the approval by policy adds one, its sanitized reports.
         # #219 (slice 1b-2): the approval given by a person is retired, and its reports with it.
-        self.assertEqual(len(decided), 17)
+        # #179 (cut 1, #239): the cycle workflow adds one, its record of identifiers.
+        self.assertEqual(len(decided), 18)
 
     def test_a_policy_out_of_form_is_refused(self):
         def changed(change):

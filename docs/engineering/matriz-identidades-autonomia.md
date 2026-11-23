@@ -44,6 +44,7 @@ Cada função tem as ações exatas que exige e a classe que as concede (campo `
 | --- | --- | --- | --- | --- |
 | Detecção | DEV | `cycle-observe-dev`, `health-collect-dev`, `inspect-dev` | P-1, P-2 (leitura), P-4a (leitura) | sim |
 | Planejamento | DEV | `cycle-facts` | nenhuma AWS | sim |
+| Orquestração do ciclo | DEV | `cycle-dev` | nenhuma AWS; só o `GITHUB_TOKEN` do run (`actions: write`, `contents: read`) para despachar e ler os workflows da cadeia, que mantêm a role e os gates (#179, corte 1) | sim |
 | Criação de PR | DEV | nenhum (credencial do GitHub, fora desta matriz) | nenhuma AWS | sim |
 | Verificação independente (PR) | DEV | `ci` | nenhuma AWS | sim |
 | Smoke do consumidor por digest | DEV | `consumer-smoke-dev` | P-1 (`ListBucket`), P-2 (`GetObject`, leitura do registro do release), P-4a (leitura), P-4c, X-1 | sim |

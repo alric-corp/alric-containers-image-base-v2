@@ -1,0 +1,148 @@
+# The DEV cycle as one run (#179 cut 1, #239): it dispatches the workflows that already exist, in order, and
+# waits for each one. It has no AWS access, no OIDC token and no role: its only credential is the GITHUB_TOKEN of
+# this run, with `actions: write` (to dispatch and to read runs and artifacts) and `contents: read`.
+# Every workflow it dispatches keeps its own role, its own gates and its own `workflow_dispatch` trigger; none of
+# them has `workflow_call`. Trigger: manual dispatch only; no schedule in this cut.
+# A green run means that every stage ended with success. It is not an approval and it is not a promotion:
+# the approval is the policy workflow it dispatches, and the promotion is the promotion workflow.
+# The three repository variables the configuration hash needs are handed to the runner as the variables of the
+# repository; the workflow does not name the role variable because it assumes no role (naming it would make the
+# identity verifier read an assumption that does not exist).
+name: Factory - Ciclo DEV (manual)
+run-name: cycle DEV ${{ inputs.units }} at ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA of the develop head; the one commit of the whole cycle
+        required: true
+        type: string
+      units:
+        description: One unit of the catalog, or two to four whole units separated by spaces (one batch, one release)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: factory-v2-cycle-DEV
+  cancel-in-progress: false
+
+jobs:
+  cycle:
+    name: Run the DEV cycle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    permissions:
+      actions: write
+      contents: read
+    env:
+      DISPATCH_SHA: ${{ inputs.sha }}
+      DISPATCH_UNITS: ${{ inputs.units }}
+    steps:
+      - name: Check dispatch origin
+        timeout-minutes: 2
+        env:
+          CYCLE_WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 2; }
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "manual dispatch required"
+          [ "$GITHUB_REPOSITORY" = alric-corp/alric-containers-image-base-v2 ] || fail "unexpected repository"
+          [ "$GITHUB_REF" = refs/heads/develop ] || fail "develop ref required"
+          [ "$CYCLE_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/cycle-dev.yml@$GITHUB_REF" ] || fail "unexpected workflow ref"
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "invalid commit SHA"
+          [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "input SHA differs from executed ref"
+          unit='[a-z0-9][a-z0-9-]{0,62}'
+          [[ "$DISPATCH_UNITS" =~ ^${unit}(\ ${unit}){0,3}$ ]] || fail "units must be one to four unit ids separated by single spaces"
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]] || fail "invalid run ID"
+          [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || fail "invalid run attempt"
+
+      - name: Check out the requested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm checked-out commit
+        run: |
+          set -euo pipefail
+          checkout_sha="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" || { echo "::error::cannot inspect checkout SHA"; exit 3; }
+          [ "$checkout_sha" = "$DISPATCH_SHA" ] || { echo "::error::checkout SHA mismatch"; exit 3; }
+          if git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null; then
+            echo "::error::detached checkout required"; exit 3
+          else
+            ref_status=$?
+            [ "$ref_status" -eq 1 ] || { echo "::error::cannot inspect checkout attachment"; exit 3; }
+          fi
+          checkout_status="$(git -C "$GITHUB_WORKSPACE" status --porcelain)" || { echo "::error::cannot inspect checkout status"; exit 3; }
+          [ -z "$checkout_status" ] || { echo "::error::clean checkout required"; exit 3; }
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Install the pinned core package
+        env:
+          DISTROLESS_FACTORY_BUILD_MODE: pinned
+          DISTROLESS_FACTORY_REVISION: ${{ github.sha }}
+          PIP_DISABLE_PIP_VERSION_CHECK: '1'
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME
+          venv="$RUNNER_TEMP/cycle-dev-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --no-deps "$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          "$venv/bin/python" -I -B - <<'PY'
+          import os
+          from pathlib import Path
+          import sysconfig
+          import distroless_factory
+          from distroless_factory import _build_info
+          origin = Path(distroless_factory.__file__).resolve()
+          site = Path(sysconfig.get_paths()['purelib']).resolve()
+          checkout = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          expected = os.environ['DISPATCH_SHA']
+          if site not in origin.parents or checkout in origin.parents:
+              raise SystemExit('expected a normal installation outside the checkout')
+          if _build_info.REVISION != expected or _build_info.VERSION != _build_info.PUBLIC_VERSION + '+g' + expected:
+              raise SystemExit('installed revision differs from the checked-out commit')
+          print('core installation verified at ' + expected)
+          PY
+
+      - name: Run the cycle
+        timeout-minutes: 345
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CYCLE_REPOSITORY_VARIABLES: ${{ toJSON(vars) }}
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME
+          python="$RUNNER_TEMP/cycle-dev-venv/bin/python"
+          mkdir "$RUNNER_TEMP/cycle-dev-record" "$RUNNER_TEMP/cycle-dev-journal"
+          # The runner reads three names out of the repository variables and prints none of their values.
+          "$python" -B "$GITHUB_WORKSPACE/pipeline/scripts/cycle_runner.py" run \
+            --sha "$DISPATCH_SHA" --units "$DISPATCH_UNITS" \
+            --cli "$RUNNER_TEMP/cycle-dev-venv/bin/distroless-factory" \
+            --workflows "$GITHUB_WORKSPACE/.github/workflows" \
+            --out-dir "$RUNNER_TEMP/cycle-dev-record" --journal-dir "$RUNNER_TEMP/cycle-dev-journal"
+
+      - name: Upload the cycle record
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cycle-dev-record-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cycle-dev-record/cycle-record.json
+          if-no-files-found: warn
+          include-hidden-files: false
+          retention-days: 90
