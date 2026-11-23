@@ -7,7 +7,7 @@ mock_provider "aws" {
 }
 
 variables {
-  object_lock_decision     = "DISABLED"
+  object_lock_decision    = "DISABLED"
   ecr_encryption_decision = "AES256"
 }
 
@@ -36,7 +36,31 @@ run "refuses_the_dev_account" {
 run "pending_rds_are_explicit" {
   command = plan
   variables {
-    object_lock_decision     = "PENDING"
+    object_lock_decision    = "PENDING"
+    ecr_encryption_decision = "PENDING"
+  }
+  expect_failures = [data.aws_caller_identity.current]
+}
+
+run "targeted_bucket_plan_cannot_bypass_pending_rds" {
+  command = plan
+  plan_options {
+    target = [module.records_bucket.aws_s3_bucket.this]
+  }
+  variables {
+    object_lock_decision    = "PENDING"
+    ecr_encryption_decision = "PENDING"
+  }
+  expect_failures = [data.aws_caller_identity.current]
+}
+
+run "targeted_repository_plan_cannot_bypass_pending_rds" {
+  command = plan
+  plan_options {
+    target = [module.conformance_repository.aws_ecr_repository.this]
+  }
+  variables {
+    object_lock_decision    = "PENDING"
     ecr_encryption_decision = "PENDING"
   }
   expect_failures = [data.aws_caller_identity.current]

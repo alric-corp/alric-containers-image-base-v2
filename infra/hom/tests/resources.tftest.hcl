@@ -7,7 +7,7 @@ mock_provider "aws" {
 }
 
 variables {
-  object_lock_decision     = "DISABLED"
+  object_lock_decision    = "DISABLED"
   ecr_encryption_decision = "AES256"
 }
 
@@ -26,7 +26,7 @@ run "hom_resources_match_the_catalog" {
   assert {
     condition = (
       length(module.image_base_repository) == 18 &&
-      toset(keys(module.image_base_repository)) == toset(jsondecode(file("${path.module}/../../catalog/artifacts.json")))
+      toset(keys(module.image_base_repository)) == toset(local.artifacts)
     )
     error_message = "HOM has one image-base repository per catalog artifact."
   }

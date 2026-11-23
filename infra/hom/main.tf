@@ -20,39 +20,47 @@ data "aws_caller_identity" "current" {
 module "records_bucket" {
   source = "../modules/s3-bucket"
 
-  name               = local.records_bucket_name
-  versioning         = "Enabled"
-  lifecycle_profile  = "NONE"
-  policy             = jsonencode(local.records_bucket_policy)
+  depends_on = [data.aws_caller_identity.current]
+
+  name                = local.records_bucket_name
+  versioning          = "Enabled"
+  lifecycle_profile   = "NONE"
+  policy              = jsonencode(local.records_bucket_policy)
   object_lock_enabled = local.object_lock_enabled
-  tags               = merge(local.tags, { Purpose = "records" })
+  tags                = merge(local.tags, { Purpose = "records" })
 }
 
 module "conformance_bucket" {
   source = "../modules/s3-bucket"
 
-  name               = local.conformance_bucket_name
-  versioning         = "Enabled"
-  lifecycle_profile  = "DISPOSABLE_1_DAY"
-  policy             = jsonencode(local.conformance_bucket_policy)
+  depends_on = [data.aws_caller_identity.current]
+
+  name                = local.conformance_bucket_name
+  versioning          = "Enabled"
+  lifecycle_profile   = "DISPOSABLE_1_DAY"
+  policy              = jsonencode(local.conformance_bucket_policy)
   object_lock_enabled = false
-  tags               = merge(local.tags, { Purpose = "conformance" })
+  tags                = merge(local.tags, { Purpose = "conformance" })
 }
 
 module "conformance_unversioned_bucket" {
   source = "../modules/s3-bucket"
 
-  name               = local.conformance_unversioned_bucket_name
-  versioning         = "NeverEnabled"
-  lifecycle_profile  = "DISPOSABLE_1_DAY"
-  policy             = jsonencode(local.conformance_unversioned_bucket_policy)
+  depends_on = [data.aws_caller_identity.current]
+
+  name                = local.conformance_unversioned_bucket_name
+  versioning          = "NeverEnabled"
+  lifecycle_profile   = "DISPOSABLE_1_DAY"
+  policy              = jsonencode(local.conformance_unversioned_bucket_policy)
   object_lock_enabled = false
-  tags               = merge(local.tags, { Purpose = "conformance-unversioned" })
+  tags                = merge(local.tags, { Purpose = "conformance-unversioned" })
 }
 
 module "image_base_repository" {
   source   = "../modules/ecr-repository"
   for_each = toset(local.artifacts)
+
+  depends_on = [data.aws_caller_identity.current]
 
   name             = "image-base-${each.key}"
   lifecycle_policy = file("${path.module}/policies/ecr-lifecycle-image-base.json")
@@ -63,6 +71,8 @@ module "image_base_repository" {
 
 module "conformance_repository" {
   source = "../modules/ecr-repository"
+
+  depends_on = [data.aws_caller_identity.current]
 
   name             = local.conformance_repository_name
   lifecycle_policy = file("${path.module}/policies/ecr-lifecycle-conformance.json")
