@@ -1,4 +1,5 @@
-"""register-release and approve for a release of two or more units (CL-12 recorte DEV §4; F-1, #117).
+"""register-release for a release of two or more units, and its chain to plan and promote (CL-12
+recorte DEV §4; F-1, #117).
 
 Everything goes through the real command line (``main``), over the destination of
 ``tests/contracts/test_catalog_units_matrix.py``: the record adapter and its codec over the KI-04
@@ -7,29 +8,25 @@ registry, the verifier and the clock are the use-case fakes. Nothing here proves
 cosign, and no workflow runs. No build produces a release of several units yet (F-2): the
 ``--record`` below is written by the test, in the form the release-register wrapper will build.
 
+The approval of the chain is written as that destination writes it: through the record adapter,
+with the approver of the policy (#219, slice 1b-2 retired ``approve``, the writer of an approval
+given by a person, and the tests of its digest guards with it).
+
 Every digest, run number and signature reference here is a synthetic fixture (``digest(n)`` is the
 number ``n`` in 64 hex digits): none names a real image, a real signature or a real run.
 """
-from contextlib import redirect_stderr
-from datetime import datetime
-import hashlib
-import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
-from distroless_factory.adapters.release_codec import encode_approval, encode_release
+from distroless_factory.adapters.release_codec import encode_release
 from distroless_factory.catalog.units import canonical_units
-from distroless_factory.cli import main
 from distroless_factory.lifecycle.identity import BuildTag
-from distroless_factory.lifecycle.model import Approval, Environment, ImageCandidate, Release
-from tests.contracts.test_catalog_units_matrix import (
-    APPROVED_AT, APPROVER, CONFIG, STAMP, Destination, digest,
-)
-from tests.unit.composition_fakes import wall_clock
+from distroless_factory.lifecycle.model import ImageCandidate, Release
+from distroless_factory.lifecycle.ports import CreateOutcome
+from tests.contracts.test_catalog_units_matrix import CONFIG, STAMP, Destination, digest
 
-DEV = Environment.DEV
 RUN = 8001
 UNITS = {unit.unit_id: unit for unit in canonical_units()}
 SIGN_RUN = 'sign-dev/run-8002'
@@ -223,163 +220,6 @@ class RegisterSeveralUnitsTests(unittest.TestCase):
                              '--record is not a valid release')
 
 
-def approve_argv(chain, run, pairs):
-    argv = ['approve', '--config', CONFIG, '--env', 'DEV', '--release', str(chain.ref(run)),
-            '--approver', APPROVER, '--approved-at', APPROVED_AT]
-    for name, value in pairs:
-        argv += ['--member-digest', f'{name}={value}']
-    return argv
-
-
-class ApproveSeveralUnitsTests(unittest.TestCase):
-    """§4.4 and §4.8-4: one digest per member of every unit, checked before the approval is written."""
-
-    def registered(self, members=TWO, signatures=A1):
-        chain = Chain()
-        code, report = chain.register_units(members=members, signatures=signatures)
-        self.assertEqual(code, 0, report['write']['detail'])
-        return chain
-
-    def refused(self, chain, pairs, text, run=RUN):
-        code, report = chain.approve(run, pairs)
-        self.assertEqual((code, report['outcome']), (2, 'INVALID_INVOCATION'), report['write']['detail'])
-        self.assertEqual((report['write']['outcome'], report['write']['read_back']), (None, None))
-        self.assertIn(text, report['write']['detail'])
-        self.assertEqual(chain.approvals(), [])
-        return report
-
-    def test_a_release_of_two_units_is_approved_with_the_digests_of_its_four_members(self):
-        chain = self.registered()
-        code, report = chain.approve(RUN, TWO)
-        self.assertEqual((code, report['write']['outcome']), (0, 'CREATED'), report['write']['detail'])
-        read_back = report['write']['read_back']
-        self.assertEqual(sorted(read_back), ['approved_at', 'approver', 'digests', 'release_id', 'release_sha256'])
-        # The evidence: the digest of every member of the two units, in catalog order, and the
-        # SHA-256 of the release re-read, which is the one of the bytes stored.
-        self.assertEqual(list(read_back['digests'].items()), TWO)
-        self.assertEqual(read_back['release_sha256'], hashlib.sha256(chain.stored(RUN)).hexdigest())
-        self.assertEqual((read_back['release_id'], read_back['approver']), (f'r{RUN}-a1', APPROVER))
-        # The approval record did not change: schema 1, the same fields, one approval for the release.
-        stored = chain.stored(RUN, 'approvals')
-        self.assertEqual(stored, encode_approval(
-            Approval(chain.ref(RUN), DEV, datetime.fromisoformat(APPROVED_AT)), APPROVER))
-        value = json.loads(stored)
-        self.assertEqual(sorted(value), ['approved_at', 'approver', 'environment', 'record', 'release',
-                                         'schema_version'])
-        self.assertEqual((value['record'], value['schema_version'], value['environment']), ('approval', 1, 'DEV'))
-        self.assertEqual(chain.approvals(), [chain.key(RUN, 'approvals')])
-        # The identical second approval is idempotent.
-        code, report = chain.approve(RUN, TWO)
-        self.assertEqual((code, report['write']['outcome']), (0, 'ALREADY_PRESENT'))
-
-    def test_the_order_of_the_member_digests_does_not_matter(self):
-        chain = self.registered()
-        code, report = chain.approve(RUN, list(reversed(TWO)))
-        self.assertEqual((code, report['write']['outcome']), (0, 'CREATED'), report['write']['detail'])
-        self.assertEqual(list(report['write']['read_back']['digests'].items()), TWO)
-
-    def test_three_units_are_approved_with_the_digests_of_every_member(self):
-        unit_ids = ['go1-26', 'python3-13', 'python3-14']
-        members = members_of(*unit_ids)
-        chain = self.registered(members, {'go1-26': SIGN_RUN, 'python3-13': None, 'python3-14': None})
-        self.refused(chain, members[:4], "digest missing for ['python3-14', 'python3-14-dev']")
-        code, report = chain.approve(RUN, members)
-        self.assertEqual((code, report['write']['outcome']), (0, 'CREATED'), report['write']['detail'])
-        self.assertEqual(list(report['write']['read_back']['digests'].items()), members)
-
-    def test_a_missing_digest_is_refused_before_any_write(self):
-        expected = ' and '.join(name for name, _ in TWO)
-        for absent, _ in TWO:
-            with self.subTest(absent=absent):
-                chain = self.registered()
-                report = self.refused(chain, [pair for pair in TWO if pair[0] != absent],
-                                      f"digest missing for ['{absent}'], not a member: []")
-                self.assertIn(f'the units go1-26, python3-14 have the members {expected}', report['write']['detail'])
-        for name, pairs, missing in (('the first unit only', TWO[:2], ['python3-14', 'python3-14-dev']),
-                                     ('the second unit only', TWO[2:], ['go1-26', 'go1-26-dev'])):
-            with self.subTest(digests=name):
-                self.refused(self.registered(), pairs, f'digest missing for {missing}, not a member: []')
-
-    def test_an_extra_digest_is_refused_before_any_write(self):
-        for extra in ('python3-13', 'go1-25-dev', OUTSIDE):
-            with self.subTest(extra=extra):
-                self.refused(self.registered(), TWO + [(extra, digest(50))],
-                             f"digest missing for [], not a member: ['{extra}']")
-            with self.subTest(extra=extra, digests='in place of a member'):
-                self.refused(self.registered(), TWO[:3] + [(extra, TWO[3][1])],
-                             f"digest missing for ['python3-14-dev'], not a member: ['{extra}']")
-
-    def test_a_member_named_twice_is_a_usage_error(self):
-        chain = self.registered()
-        for repeated in (TWO + TWO[:1], TWO + [(TWO[2][0], digest(99))], [(TWO[3][0], digest(99))] + TWO):
-            with self.subTest(repeated=[name for name, _ in repeated]):
-                name = next(name for index, (name, _) in enumerate(repeated)
-                            if name in [other for other, _ in repeated[:index]])
-                err = io.StringIO()
-                with self.assertRaises(SystemExit) as caught:
-                    with redirect_stderr(err):
-                        main(approve_argv(chain, RUN, repeated), wall_clock=wall_clock(),
-                             make_records=lambda config, environment: self.fail('composed'))
-                self.assertEqual(caught.exception.code, 2)
-                self.assertIn(f'--member-digest names {name} more than once', err.getvalue())
-                self.assertEqual(chain.approvals(), [])
-
-    def test_digests_swapped_between_members_are_refused_before_any_write(self):
-        (go, one), (go_dev, two), (python, three), (python_dev, four) = TWO
-        for name, pairs, diverged in (
-                ('inside one unit', [(go, two), (go_dev, one), (python, three), (python_dev, four)],
-                 f'{go}, {go_dev}'),
-                ('between the two units', [(go, three), (go_dev, two), (python, one), (python_dev, four)],
-                 f'{go}, {python}'),
-                ('the two units exchanged', [(go, three), (go_dev, four), (python, one), (python_dev, two)],
-                 f'{go}, {go_dev}, {python}, {python_dev}')):
-            with self.subTest(swapped=name):
-                self.refused(self.registered(), pairs,
-                             f'the registered digest of {diverged} differs from the one given')
-
-    def test_one_divergent_digest_is_refused_before_any_write(self):
-        for wrong, _ in TWO:
-            with self.subTest(member=wrong):
-                pairs = [(name, digest(99) if name == wrong else value) for name, value in TWO]
-                self.refused(self.registered(), pairs, f'the registered digest of {wrong} differs from the one given')
-
-    def test_the_digests_of_another_release_are_refused_before_any_write(self):
-        chain = self.registered()
-        other = members_of('go1-26', 'python3-14', first=11)
-        code, report = chain.register_units(run=RUN + 1, members=other)
-        self.assertEqual(code, 0, report['write']['detail'])
-        named = ', '.join(name for name, _ in TWO)
-        self.refused(chain, other, f'the registered digest of {named} differs from the one given')
-        self.refused(chain, TWO, f'the registered digest of {named} differs from the one given', run=RUN + 1)
-
-    def test_a_release_that_is_not_registered_is_refused(self):
-        chain = self.registered()
-        self.refused(chain, TWO, 'no Release is registered for this identifier', run=RUN + 1)
-
-    def test_the_go_aliases_refuse_a_release_of_two_units(self):
-        chain = self.registered()
-        go = dict(TWO)
-        argv = ['approve', '--config', CONFIG, '--env', 'DEV', '--release', str(chain.ref(RUN)),
-                '--approver', APPROVER, '--approved-at', APPROVED_AT,
-                '--go-digest', go['go1-26'], '--go-dev-digest', go['go1-26-dev']]
-        code, report = chain.writer(argv)
-        self.assertEqual((code, report['write']['outcome']), (2, None))
-        self.assertIn("the registered unit is ['go1-26', 'python3-14'], not the go1-26 unit",
-                      report['write']['detail'])
-        self.assertEqual(chain.approvals(), [])
-
-    def test_the_approval_of_one_unit_reports_what_it_always_did(self):
-        chain = Chain()
-        members = members_of('python3-14')
-        self.assertEqual(chain.register(RUN, members)[0], 0)
-        report = self.refused(chain, members[:1], "digest missing for ['python3-14-dev'], not a member: []")
-        self.assertIn('the unit python3-14 has the members python3-14 and python3-14-dev', report['write']['detail'])
-        code, report = chain.approve(RUN, members)
-        self.assertEqual((code, report['write']['outcome']), (0, 'CREATED'))
-        self.assertEqual(report['write']['read_back']['release_sha256'],
-                         hashlib.sha256(chain.stored(RUN)).hexdigest())
-
-
 class TwoUnitChainThroughTheCommandLineTests(unittest.TestCase):
     """The R2 example through ``main``: one release, one approval, one operation, per-unit outcomes.
 
@@ -391,7 +231,7 @@ class TwoUnitChainThroughTheCommandLineTests(unittest.TestCase):
     def approved(self):
         chain = Chain()
         self.assertEqual(chain.register_units()[0], 0)
-        self.assertEqual(chain.approve(RUN, TWO)[0], 0)
+        self.assertEqual(chain.approve(RUN), CreateOutcome.CREATED)
         return chain
 
     def outcomes(self, report):
@@ -427,9 +267,9 @@ class TwoUnitChainThroughTheCommandLineTests(unittest.TestCase):
     def test_without_the_approval_of_the_release_no_unit_is_promoted(self):
         chain = Chain()
         self.assertEqual(chain.register_units()[0], 0)
-        # An approval refused for one wrong digest leaves the whole release without approval.
-        wrong = [(name, digest(99) if name == 'python3-14-dev' else value) for name, value in TWO]
-        self.assertEqual(chain.approve(RUN, wrong)[0], 2)
+        # No approval of the release is written: the whole release is without approval. (Until #219
+        # slice 1b-2 the approval was refused here by the digest guard of the retired approve.)
+        self.assertEqual(chain.approvals(), [])
         code, report = chain.promote(RUN)
         self.assertEqual((code, report['plan']['status']), (1, 'BLOCKED'))
         self.assertIn('APPROVAL_MISSING', json.dumps(report['plan']['decisions']))
@@ -440,7 +280,7 @@ class TwoUnitChainThroughTheCommandLineTests(unittest.TestCase):
         chain = self.approved()
         old = members_of('go1-25', first=21)
         self.assertEqual(chain.register(RUN - 1, old)[0], 0)
-        self.assertEqual(chain.approve(RUN - 1, old)[0], 0)
+        self.assertEqual(chain.approve(RUN - 1), CreateOutcome.CREATED)
         self.assertEqual(json.loads(chain.stored(RUN - 1))['schema_version'], 1)
         self.assertEqual(json.loads(chain.stored(RUN))['schema_version'], 2)
         code, report = chain.plan(RUN - 1)

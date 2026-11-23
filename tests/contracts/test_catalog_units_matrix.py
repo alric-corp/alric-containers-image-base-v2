@@ -1,11 +1,19 @@
 """The owner's criterion of #123 (KI-21, 123b): each unit of the catalog, offline, up to PROMOTED.
 
 For every unit of ``canonical_units()``, with no number written, a Release is registered by the CLI
-writer over the model bucket, approved with one ``--member-digest`` per member, and planned and
-promoted through the real command line (``main``). What is real: the command line, the catalog, the
-record adapter and its codec, and the files of ``policies/`` (the promotion policy of DEV, the
-accepted producer, the quarantine). ``plan`` and ``promote`` read the records through the very
-adapter the writers wrote through, over the same bucket, so they read what was written.
+writer over the model bucket, approved, and planned and promoted through the real command line
+(``main``). What is real: the command line, the catalog, the record adapter and its codec, and the
+files of ``policies/`` (the promotion policy of DEV, the accepted producer, the quarantine). ``plan``
+and ``promote`` read the records through the very adapter the writers wrote through, over the same
+bucket, so they read what was written.
+
+The approval. Since #219, slice 1b-2, an approval of DEV is written only by policy: the writer of an
+approval given by a person (``approve``) was retired. Here the approval is written through the same
+record adapter, ``create_approval``, with an approver in the form the policy writes
+(``policy:<id>@<revision>``, the revision a synthetic one), and read back. It is not written by
+``approve-by-policy``: the command, its gates and its evidence are held by
+``tests/unit/test_cli_approval_policy.py``, and the plan and the promotion read only that an approval
+of the release exists, never who wrote it.
 
 What is a double: the bucket is the KI-04 reference model, and the states, the receipts, the
 registry, the verifier and the clock are the use-case fakes of ``tests/unit``. Nothing here proves
@@ -13,6 +21,7 @@ S3, ECR, STS, cosign or Trivy, and no workflow runs: the real chain of each unit
 """
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import datetime
 import io
 import json
 from pathlib import Path
@@ -25,8 +34,10 @@ from distroless_factory.adapters.s3_releases import S3ReleaseRecords
 from distroless_factory.catalog.units import canonical_units, catalog_artifacts
 from distroless_factory.cli import main
 from distroless_factory.drivers.policy_files import PolicyDirectory
+from distroless_factory.lifecycle import approval_policy
 from distroless_factory.lifecycle.identity import ReleaseId, ReleaseRef
-from distroless_factory.lifecycle.model import Environment
+from distroless_factory.lifecycle.model import Approval, Environment
+from distroless_factory.lifecycle.ports import CreateOutcome
 from tests.reference_s3.model import FakeBucket
 from tests.unit.adapters.model_transport import ModelTransport
 from tests.unit.composition_fakes import stand_in, wall_clock
@@ -38,7 +49,9 @@ CONFIG = 'tests/fixtures/config/dev.toml'
 WINDOW = 'dev-catalog-matrix'
 STAMP = '191026-1100'
 APPROVED_AT = '2026-10-19T11:00:00+00:00'      # before the clock of the fakes; the DEV soak is 0
-APPROVER = 'owner:1'
+# The approver an approval by policy of DEV records, with a synthetic revision of the package.
+REVISION = 'c' * 40
+APPROVER = approval_policy.policy_approver(approval_policy.policy_for(Environment.DEV).policy_id, REVISION)
 FIRST_RUN = 7001
 
 
@@ -93,12 +106,14 @@ class Destination:
             path.write_text(json.dumps(self.record(run, members)), encoding='utf-8')
             return self.writer(['register-release', '--config', CONFIG, '--env', 'DEV', '--record', str(path)])
 
-    def approve(self, run, members):
-        argv = ['approve', '--config', CONFIG, '--env', 'DEV', '--release', str(self.ref(run)),
-                '--approver', APPROVER, '--approved-at', APPROVED_AT]
-        for name, value in members:
-            argv += ['--member-digest', f'{name}={value}']
-        return self.writer(argv)
+    def approve(self, run):
+        """The approval of the release, written as approve-by-policy writes it: create-once through the
+        record adapter, with the approver of the policy. Returns the outcome of the write."""
+        approval = Approval(self.ref(run), Environment.DEV, datetime.fromisoformat(APPROVED_AT))
+        return self.records.create_approval(approval, APPROVER)
+
+    def approval(self, run):
+        return self.records.approval_record(self.ref(run), Environment.DEV)
 
     def plan(self, run):
         return self.operation(['plan', '--config', CONFIG, '--env', 'DEV', '--op-id', f'op-promote-r{run}-a1',
@@ -136,9 +151,12 @@ class CatalogUnitsMatrixTests(unittest.TestCase):
                 code, report = destination.register(run, members)
                 self.assertEqual((code, report['write']['outcome']), (0, 'CREATED'))
                 self.assertEqual(report['write']['read_back']['unit'], unit.unit_id)
-                code, report = destination.approve(run, members)
-                self.assertEqual((code, report['write']['outcome']), (0, 'CREATED'), report['write']['detail'])
-                self.assertEqual(list(report['write']['read_back']['digests'].items()), members)
+                self.assertEqual(destination.approve(run), CreateOutcome.CREATED)
+                # The approval read back is of this release and of the policy, never of a person.
+                record = destination.approval(run)
+                self.assertEqual((record.approval.release, record.approval.environment, record.approver),
+                                 (destination.ref(run), Environment.DEV, APPROVER))
+                self.assertEqual(approval_policy.parse_policy_approver(record.approver), ('approval-DEV-1', REVISION))
                 code, report = destination.plan(run)
                 self.assertEqual((code, report['plan']['status']), (0, 'EXECUTABLE'), report['plan'])
                 self.assertEqual([item['unit'] for item in report['plan']['units']], [unit.unit_id])
@@ -175,28 +193,28 @@ class CatalogUnitsMatrixTests(unittest.TestCase):
                 path.write_text(json.dumps({**document, 'units': kept}), encoding='utf-8')
                 destination = Destination(policies(copy))
                 self.assertEqual(destination.register(run, members)[0], 0)
-                self.assertEqual(destination.approve(run, members)[0], 0)
+                self.assertEqual(destination.approve(run), CreateOutcome.CREATED)
                 code, report = destination.promote(run)
                 self.assertEqual((code, report['outcome'], report['plan']['status']), (1, 'DECLINED', 'BLOCKED'))
                 self.assertIn('OUTSIDE_POLICY_SCOPE', json.dumps(report['plan']['decisions']))
                 self.assertIsNone(report['execution'])
                 self.assertEqual((destination.stable(), destination.world.writes()), ({}, []))
 
-    def test_a_wrong_member_digest_is_not_approved_and_nothing_is_promoted(self):
+    def test_a_unit_without_an_approval_is_not_promoted(self):
+        # Until #219 slice 1b-2 this was "a wrong member digest is not approved and nothing is promoted":
+        # the refusal of a wrong digest was a guard of the retired approve, and left with it. What the
+        # promotion of each unit holds stays: without the approval of its release the plan is blocked
+        # for APPROVAL_MISSING, and promote writes nothing.
         for unit, run, members in cells():
-            for wrong, _ in members:
-                with self.subTest(unit=unit.unit_id, member=wrong):
-                    destination = Destination()
-                    self.assertEqual(destination.register(run, members)[0], 0)
-                    given = [(name, digest(10_000) if name == wrong else value) for name, value in members]
-                    code, report = destination.approve(run, given)
-                    self.assertEqual((code, report['write']['outcome']), (2, None))
-                    self.assertIn(f'the registered digest of {wrong} differs', report['write']['detail'])
-                    self.assertEqual(destination.approvals(), [])
-                    # Without the approval the plan is blocked, and promote writes nothing.
-                    code, report = destination.promote(run)
-                    self.assertEqual((code, report['plan']['status']), (1, 'BLOCKED'))
-                    self.assertEqual((destination.stable(), destination.world.writes()), ({}, []))
+            with self.subTest(unit=unit.unit_id):
+                destination = Destination()
+                self.assertEqual(destination.register(run, members)[0], 0)
+                self.assertEqual(destination.approvals(), [])
+                code, report = destination.promote(run)
+                self.assertEqual((code, report['plan']['status']), (1, 'BLOCKED'))
+                self.assertIn('APPROVAL_MISSING', json.dumps(report['plan']['decisions']))
+                self.assertIsNone(report['execution'])
+                self.assertEqual((destination.stable(), destination.world.writes()), ({}, []))
 
     def test_a_release_of_two_units_is_not_registered(self):
         # F-1 (#117): what is refused is the --record of two units in the form of one unit, with the

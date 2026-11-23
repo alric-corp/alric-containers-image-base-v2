@@ -4,7 +4,6 @@
   "decision": "RD-09: 90 days for the artifacts of the V2 workflows (owner decision D3 of KI-21, issue #36 comment 6729725289); KI-41 RT-11, option (a): this declared policy and an offline lint, with no change to the repository setting. The answer to Q2 on #87 (comment 6758682341): 90 days for the four evidence artifacts of the build and of the signature, and 1 day for the OCI layouts that one job hands to the next, which are not evidence",
   "rd09_days": 90,
   "artifacts": [
-    {"workflow": "approve-dev.yml", "name_prefix": "factory-v2-dev-approve-reports-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "approve-policy-dev.yml", "name_prefix": "factory-v2-dev-approve-policy-reports-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "build-scan-publish-dev.yml", "name_prefix": "sbom-and-build-inputs-", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "build-scan-publish-dev.yml", "name_prefix": "scan-evidence-", "retention_days": 90, "basis": "RD-09"},
