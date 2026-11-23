@@ -89,8 +89,8 @@ class Environment(StrEnum):
 
     @property
     def minimum_soak(self) -> timedelta:
-        """Policy floor: HOM never soaks less than six hours (V1, preserved)."""
-        return timedelta(hours=6) if self is Environment.HOM else timedelta(0)
+        """Policy floor: zero in every environment. The six hours of HOM (V1) ended with D51 (#233)."""
+        return timedelta(0)
 
 
 @dataclass(frozen=True)

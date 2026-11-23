@@ -63,12 +63,30 @@ What each part guarantees, by which mechanism, and what it does not cover:
   adapter dispatches only when no run of the group is active, and refuses to run while its own
   caller holds that group. Not covered: the check is not a lock; a dispatch from elsewhere can
   arrive between the check and the dispatch, and the read-back is what detects it.
+- A reader of the chain outside that group. The consumer smoke writes nothing to the
+  destination: it declares one group of its own, at the top of the file, with `queue: max`
+  (pending runs are kept, not replaced), and no job of it is in the group of the destination
+  (READER_GROUPS). The adapter takes it only in that exact form, and applies the same rule to
+  it inside its own group: one dispatch at a time, and only when no run of that group is
+  active, so nothing depends on how many pending runs the service keeps. A writer of the
+  destination that is running does not hold a consumer smoke, and the reverse.
+- The consumer smoke and the approval. One consumer smoke run is of one unit and one release;
+  the approval by policy names the release, its units and one consumer smoke run for each unit
+  (`smoke_runs`). The adapter checks the form of those inputs and the rules across them: the
+  units are the ones of the step, there is exactly one run for each unit, no run is named for
+  two units, and no run is the build run of the release. Not covered: that a named run is a
+  consumer smoke of that unit and release, that it passed, and which of two runs of one unit
+  is the right one. The approval workflow reads each run by itself and decides.
 - Queries. Run, attempt, jobs, conclusion and artifacts are read with exact identity: the run id,
   the attempt, the repository, the workflow path and the commit are compared, and a mixture of
   origins is refused. An unreadable answer is UNKNOWN, never failure and never success.
 
-The adapter never approves, never runs a repair or a resume, never cancels a run and never
-enables a schedule. It has one write to GitHub: the dispatch of a prepared step.
+The adapter approves nothing by itself: the approval is a workflow of the chain like the
+others (`approve-policy-dev.yml`, owner decisions D20 and D51), whose gates decide inside its
+own run, and the adapter only prepares its dispatch. The workflow of the human approver is not
+a workflow of the chain and is refused as any other file outside it. The adapter never runs a
+repair or a resume, never cancels a run and never enables a recurring trigger. It has one write
+to GitHub: the dispatch of a prepared step.
 """
 import argparse
 import calendar
@@ -112,11 +130,15 @@ CHAIN = (
     (BUILD_WORKFLOW, ('build', 'scan', 'publish')),
     ('sign-dev.yml', ('sign',)),
     ('release-register-dev.yml', ('register',)),
+    ('consumer-smoke-dev.yml', ('consumer_smoke',)),
+    ('approve-policy-dev.yml', ('approve',)),
     ('promote-dev.yml', ('promote',)),
     ('independent-read-dev.yml', ('independent_read',)),
 )
-# The approval is an action of the Owner. It is never prepared and never dispatched here.
-OWNER_ONLY = ('approve-dev.yml',)
+# A workflow of the chain that writes nothing to the destination: the one group it declares, at
+# the top of the file, and its `queue`. Every other workflow of the chain is a writer, with one
+# job in the group of the destination.
+READER_GROUPS = {'consumer-smoke-dev.yml': ('factory-v2-consumer-smoke-{destination}', 'max')}
 
 NAME = r'[a-z0-9][a-z0-9-]{0,62}'
 SHA = r'[0-9a-f]{40}'
@@ -125,6 +147,7 @@ WINDOW = r'[a-z0-9][a-z0-9-]{2,62}'
 SHORT = r'r[1-9][0-9]*-a[1-9][0-9]*'
 NUMBER = r'[1-9][0-9]*'
 PAIR = NAME + r'=sha256:[0-9a-f]{64}'
+SMOKE_RUN = NAME + r'=' + SHORT
 REFERENCE = r'[!-~]{1,512}'
 RELEASE = SHORT + r'|[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+@' + SHORT
 
@@ -138,6 +161,11 @@ INPUT_SHAPES = {
         'source_run': NUMBER, 'source_attempt': NUMBER, 'build_evidence': REFERENCE,
         'scan_evidence': REFERENCE, 'signature': REFERENCE,
         'signatures': NAME + r'=[!-~]+( +' + NAME + r'=[!-~]+)+'},
+    'consumer-smoke-dev.yml': {'sha': SHA, 'window': WINDOW, 'config_sha256': SHA256, 'release': SHORT,
+                               'unit': NAME},
+    'approve-policy-dev.yml': {'sha': SHA, 'release': SHORT, 'units': NAME + r'( ' + NAME + r')*',
+                               'smoke_runs': SMOKE_RUN + r'( ' + SMOKE_RUN + r')*', 'window': WINDOW,
+                               'config_sha256': SHA256},
     'promote-dev.yml': {'sha': SHA, 'release': RELEASE, 'window': WINDOW, 'config_sha256': SHA256},
     'independent-read-dev.yml': {
         'sha': SHA, 'window': WINDOW, 'config_sha256': SHA256, 'release': SHORT, 'source_sha': SHA,
@@ -185,6 +213,7 @@ NOT_VERIFIED = (
     'the state of the destination and of earlier runs: no network read is made in dry-run',
     'would_send is the request of REST version 2022-11-28; no answer to it is presumed',
     'boolean inputs are sent as the strings true and false, the form of the manual dispatches',
+    'that a consumer smoke run an approval names is of that unit and release and passed: the approval workflow reads each run',
 )
 
 
@@ -750,6 +779,19 @@ def _check_roles(workflow, units, source_sha, sent):
                 out.append(refusal('required_input_missing', 'one unit is registered with signature'))
         if sent.get('release') != f"r{sent.get('source_run')}-a{sent.get('source_attempt')}":
             out.append(refusal('release_diverges_from_origin', 'release is r<source_run>-a<source_attempt>'))
+    elif workflow == 'consumer-smoke-dev.yml':
+        # One run is of one unit: the step is of that unit and of no other.
+        units_are([sent.get('unit')], 'unit')
+    elif workflow == 'approve-policy-dev.yml':
+        units_are(_split(sent.get('units', '')), 'units')
+        pairs = [pair.partition('=') for pair in sent.get('smoke_runs', '').split()]
+        if sorted(name for name, _, _ in pairs) != units:
+            out.append(refusal('units_diverge_from_inputs', 'smoke_runs is not one run for each unit'))
+        runs = [run.partition('-a')[0] for _, _, run in pairs]
+        if len(set(runs)) != len(runs):
+            out.append(refusal('smoke_run_named_twice', 'one consumer smoke run is of one unit'))
+        if sent.get('release') and sent['release'].partition('-a')[0] in runs:
+            out.append(refusal('smoke_run_is_the_build_run', 'the build run of the release is not a consumer smoke'))
     elif workflow == 'promote-dev.yml':
         if sent.get('resume', 'false') != 'false':
             out.append(refusal('resume_is_manual_only', 'a resume is never prepared by the adapter'))
@@ -771,11 +813,18 @@ def origin_run(workflow, sent):
     if workflow == 'release-register-dev.yml' and _full(NUMBER, sent.get('source_run')) \
             and _full(NUMBER, sent.get('source_attempt')):
         return {'run_id': int(sent['source_run']), 'attempt': int(sent['source_attempt'])}
-    if workflow in ('promote-dev.yml', 'independent-read-dev.yml'):
+    if workflow in ('consumer-smoke-dev.yml', 'approve-policy-dev.yml', 'promote-dev.yml',
+                    'independent-read-dev.yml'):
         match = re.search(r'(?:^|@)r([1-9][0-9]*)-a([1-9][0-9]*)$', sent.get('release') or '')
         if match:
             return {'run_id': int(match.group(1)), 'attempt': int(match.group(2))}
     return None
+
+
+def group_of(workflow, destination):
+    """The concurrency group a run of a workflow waits in: its own for a reader, else the destination's."""
+    own = READER_GROUPS.get(workflow)
+    return (own[0] if own else DESTINATION_GROUP).format(destination=destination)
 
 
 def _check_workflow(workflow, workflows, destination):
@@ -783,9 +832,7 @@ def _check_workflow(workflow, workflows, destination):
     if not _full(r'[a-z0-9][a-z0-9-]*\.yml', workflow):
         return None, [refusal('workflow_name_refused', 'a workflow is one file name of the directory')]
     refusals = []
-    if workflow in OWNER_ONLY:
-        refusals.append(refusal('owner_only_workflow', f'{workflow} is an action of the Owner'))
-    elif workflow not in dict(CHAIN):
+    if workflow not in dict(CHAIN):
         refusals.append(refusal('workflow_not_in_chain', f'{workflow} is not a workflow of the chain'))
     try:
         facts = workflows.facts(workflow)
@@ -798,14 +845,23 @@ def _check_workflow(workflow, workflows, destination):
     if 'schedule' in facts['triggers']:
         refusals.append(refusal('workflow_has_schedule', f'{workflow} has a schedule trigger'))
     blocks = concurrency_groups(facts)
-    group = DESTINATION_GROUP.format(destination=destination)
+    group = group_of(workflow, destination)
+    reader = workflow in READER_GROUPS
     if any('${{' in block['group'] for block in blocks):
         refusals.append(refusal('workflow_concurrency_not_literal', f'{workflow} computes a group'))
+    elif reader:
+        # A reader has its one group at the top of the file, and no job of it waits anywhere else.
+        if facts['concurrency'] is None or [block['group'] for block in blocks] != [group]:
+            refusals.append(refusal('reader_group_not_the_declared_one', f'{workflow} is not in {group} alone'))
     elif group not in [block['group'] for block in blocks]:
         refusals.append(refusal('workflow_without_destination_group', f'{workflow} has no job in {group}'))
     if any(block['cancel-in-progress'] != 'false' for block in blocks):
         refusals.append(refusal('workflow_cancels_in_progress', f'{workflow} may cancel a run in progress'))
-    if any(block['queue'] not in (None, 'single') for block in blocks):
+    if reader:
+        if any(block['queue'] != READER_GROUPS[workflow][1] for block in blocks):
+            refusals.append(refusal('reader_pending_not_the_declared_one',
+                                    f'{workflow} does not use queue: {READER_GROUPS[workflow][1]}'))
+    elif any(block['queue'] not in (None, 'single') for block in blocks):
         refusals.append(refusal('workflow_pending_not_single', f'{workflow} does not use queue: single'))
     if any(job['uses'] for job in facts['jobs'].values()):
         refusals.append(refusal('workflow_calls_another', f'{workflow} has a job that calls a workflow'))
@@ -858,6 +914,18 @@ def _check_step(step, document, workflows):
     identity = {'repository': document['repository'], 'workflow': workflow, 'ref': ADMITTED_REF,
                 'source_sha': source_sha, 'units': units, 'destination': destination, 'inputs': sent}
     return {'identity': identity, 'facts': facts, 'covers': covers}, []
+
+
+def _exclusion(group, workflows, destination):
+    """The group a dispatch waits in, who shares it and how its pending runs are kept. Raises ShapeError."""
+    writers = group == DESTINATION_GROUP.format(destination=destination)
+    return {
+        'group': group, 'workflows': workflows.sharing(group),
+        'pending': 'queue: single, the documented default: at most one pending run in the group, and a newer '
+                   'one cancels it; never a FIFO queue' if writers else
+                   'queue: max, as the workflow of this group declares: a pending run is kept, not replaced by a '
+                   'newer one; the adapter does not rely on it',
+        'rule': 'one dispatch at a time, and only when no run of these workflows is active'}
 
 
 def _dispatch(candidate, exclusion, transport):
@@ -963,15 +1031,14 @@ def prepare_document(document, workflows_directory, transport=None):
                                 'another step names the same unit for this workflow and destination')]
         del candidates[key]
 
-    exclusion, membership = None, []
+    # Each dispatch is excluded inside the group its run waits in: the destination's for a writer,
+    # its own for a reader. Who shares a group is read from every workflow file of the directory.
+    groups = {key: group_of(candidates[key]['identity']['workflow'], ADMITTED_DESTINATION) for key in candidates}
+    exclusions, membership = {}, []
     if candidates and not refused:
-        group = DESTINATION_GROUP.format(destination=ADMITTED_DESTINATION)
         try:
-            exclusion = {
-                'group': group, 'workflows': workflows.sharing(group),
-                'pending': 'queue: single, the documented default: at most one pending run in the '
-                           'group, and a newer one cancels it; never a FIFO queue',
-                'rule': 'one dispatch at a time, and only when no run of these workflows is active'}
+            for group in sorted(set(groups.values())):
+                exclusions[group] = _exclusion(group, workflows, ADMITTED_DESTINATION)
         except (ShapeError, UnicodeDecodeError, OSError) as error:
             membership = [refusal('destination_group_membership_unknown', str(error))]
 
@@ -985,7 +1052,7 @@ def prepare_document(document, workflows_directory, transport=None):
             entry['outcome'] = 'WITHHELD'  # a document with a refused step emits no request
         else:
             entry['outcome'] = 'PREPARED'
-            entry['dispatch'] = _dispatch(candidates[key], exclusion, transport)
+            entry['dispatch'] = _dispatch(candidates[key], exclusions[groups[key]], transport)
             report['sequence'].append(key)
         report['steps'].append(entry)
     for key in sorted(refused):

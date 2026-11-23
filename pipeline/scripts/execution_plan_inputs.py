@@ -135,7 +135,9 @@ VERSIONS = {'INDEPENDENT_READ': ('schema_version', 1), 'SCAN_BATCH_SUMMARY': ('s
 # The only units an explicit first cycle is taken for. Another unit is another decision, and a change here.
 FIRST_CYCLE_PILOT = ('python3-13',)
 # The commit of the observer (#186), as it was integrated, whose report the kind CYCLE_OBSERVATION reads.
-OBSERVER_CONTRACT = '0e477ed036e5998c265ad3a76f8a037ea6537344'
+# 08cf7e6b is the commit of #219 slice 1b-1 that last changed the observer (nine steps, the approval by
+# policy), integrated by the merge af0d27f6; before it, 0e477ed0 (#186).
+OBSERVER_CONTRACT = '08cf7e6b2dc35a2ff107d945595627f27f638e48'
 BUILD_LINK = ['RUN_ID']                 # how the observer says it read the build run: by its id, not by a label
 IMAGE_NOTES = ('image_digests', 'platform_digests')     # what an observation says of the image a release has now
 READ_FOUND, READ_ABSENT = 'FOUND', 'ABSENT_CONFIRMED'       # the two classes of a reading that concluded

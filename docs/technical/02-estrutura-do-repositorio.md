@@ -56,6 +56,7 @@ ficam fora estados, planos, `*.tfvars` e `*_override.tf` (`infra/.gitignore`).
 | `melange/` | Receita do pacote `image-base-ca-certificates` e as âncoras de CA revisadas (`certificates/`), a chave pública do Wolfi (`keys/`) | edita |
 | `requirements/` | `build-tooling.txt` e `aws-sdk.txt`, com versão exata e hash de cada wheel | edita |
 | `scripts/` | Scripts chamados pelos workflows; ver capítulo 4 | edita |
+| `identity/` | Matriz de identidades da role única (`matriz-identidades-autonomia.json`), lida pelo `scripts/identity_policy_check.py`; fica fora de `policies/` de propósito (§2.4) | edita |
 | `PROCEDENCIA.md` | De onde cada insumo copiado da V1 veio, com SHA-256 | evidência |
 
 Os subdiretórios `<membro>.oci/`, `reports/` e `upload-*` que o build cria dentro de
@@ -67,11 +68,15 @@ Os subdiretórios `<membro>.oci/`, `reports/` e `upload-*` que o build cria dent
 | --- | --- |
 | `producers.json` | Produtores aceitos (repositório e identificadores numéricos) |
 | `promotion/DEV.json` | Política de promoção de DEV: habilitada, as nove unidades com seus membros, `soak_hours` 0 |
-| `promotion/HOM.json` | Política de HOM: **desabilitada**, sem unidades, `soak_hours` 6 |
+| `promotion/HOM.json` | Política de HOM: **desabilitada**, sem unidades, `soak_hours` 0 (o HOM não tem piso de soak desde a D51; antes era 6) |
 | `quarantine.json` | Digests de índice em quarentena; a lista está vazia |
 
 A CLI lê esses arquivos pelo `drivers/policy_files.py` e registra o SHA-256 de cada um
 (`PolicyDigest`, em `composition.py`), que depois aparece nos relatórios.
+
+A pasta contém **só** esses quatro arquivos. Os workflows de promoção e de inspeção comparam a
+pasta inteira com o `provenance.policies` do relatório, então um quinto arquivo para toda
+promoção real; o teste `tests/contracts/test_policies_directory_closed.py` prende o conjunto.
 
 ## 2.5 `infra/`
 

@@ -676,7 +676,7 @@ class ReceiptsTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 0)
             return out.getvalue()
         for command in ((), ('units',), ('units', 'list'), ('units', 'validate'), ('plan',), ('promote',),
-                        ('register-release',), ('approve',)):
+                        ('register-release',), ('approve-by-policy',)):
             with self.subTest(command=command):
                 self.assertNotIn('--receipts', usage(*command))
         self.assertIn('[--receipts]', usage('reconcile'))

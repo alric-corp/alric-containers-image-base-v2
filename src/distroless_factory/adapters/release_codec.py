@@ -12,8 +12,10 @@ Two create-once records live under the records bucket and are read back after th
   entry per unit (§4.3). Each ``Release`` has exactly one representation, and a stored
   record is never converted;
 - an approval record: a release admitted to one environment's soak, bound to the exact
-  release and to the identity of the approver (the Owner) that the workflow verified before
-  the OIDC role wrote it.
+  release and to the identity of the approver. Since #219 slice 1b-2 the approver is the
+  policy that approved the release, ``policy:<id>@<revision>`` (CL-12 recorte DEV §3.1 and
+  §3.2); a record written before, by the retired approval given by a person, names the
+  ``login:actor_id`` its workflow verified, and is read as it is.
 
 Encoding validates caller input before storage is touched. Decoding treats every invalid
 persisted representation as an integrity error; it never repairs bytes. The representation
