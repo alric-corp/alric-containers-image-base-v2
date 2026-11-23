@@ -1162,7 +1162,10 @@ def observe_run(reader, repository, run_id, attempt, expect=None):
             continue
         got = ' '.join(run[name].split()) if name == 'display_title' else run[name]
         if got != wanted:
-            out['refusals'].append(refusal('identity_mismatch', f'{name} is not the expected one'))
+            # Only the title says both sides: it holds unit ids and a window, never a secret, and it is what an
+            # operator needs to tell a title that is not rendered yet from a run of another dispatch.
+            said = f' (expected {wanted!r}, observed {got!r})' if name == 'display_title' else ''
+            out['refusals'].append(refusal('identity_mismatch', f'{name} is not the expected one{said}'))
 
     state, jobs = _listing(reader, f'{base}/attempts/{attempt}/jobs', {}, 'jobs')
     out['read']['jobs'] = state
@@ -1492,6 +1495,21 @@ def result_identity(dispatch, observation):
             'workflow_sha': run['head_sha'], 'source_sha': dispatch['source_sha']}
 
 
+def _title_pending(observed):
+    """True when the only thing that is off in a read-back run is its title.
+
+    Right after the dispatch the run of the response can be read before the title of its `run-name` is the
+    one rendered (#239, first real proof: the title read then differed, the same run read afterwards had the
+    expected one). The title is the weakest identifier of a run, so this never accepts anything: it only
+    allows another read, within the polls of the call. Any other mismatch (workflow path, branch, commit,
+    event, origin of a job or artifact) is refused at once, and a title that never becomes the expected one
+    ends as AMBIGUOUS when the polls are used.
+    """
+    return observed['state'] == 'REFUSED' and bool(observed['refusals']) and all(
+        item['code'] == 'identity_mismatch' and item['detail'].startswith('display_title is not the expected one')
+        for item in observed['refusals'])
+
+
 def _settle(dispatch, reader, record, response, polls, wait):
     """What is known after the dispatch call. It reads and never sends: it has no transport.
 
@@ -1507,7 +1525,7 @@ def _settle(dispatch, reader, record, response, polls, wait):
             return 'AMBIGUOUS', 'the response names a run id and the address of another run', how, None, []
         observed = observe_run(reader, repository, run_id, 1, _expect(dispatch))
         for _ in range(polls - 1):
-            if observed['state'] not in ('UNKNOWN', 'NOT_FOUND'):
+            if observed['state'] not in ('UNKNOWN', 'NOT_FOUND') and not _title_pending(observed):
                 break
             wait()
             observed = observe_run(reader, repository, run_id, 1, _expect(dispatch))

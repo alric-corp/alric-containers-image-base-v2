@@ -56,6 +56,12 @@ WORKFLOW_PATH = '.github/workflows/{}'
 CHAIN_ORDER = ('build-scan-publish-dev.yml', 'sign-dev.yml', 'release-register-dev.yml', 'consumer-smoke-dev.yml',
                'approve-policy-dev.yml', 'promote-dev.yml', 'independent-read-dev.yml')
 STAGE_OF = dict(zip(CHAIN_ORDER, runner.STAGES))
+# The case of the first real proof (run 45206840659, python3-13): what the workflow renders and what the API gave
+# for the run it dispatched. The title read first is not known: the record kept no title (what is simulated is
+# a title that is not the rendered one yet, here the name of the workflow file).
+REAL_RUN_NAME = ('build-scan-publish DEV ${{ inputs.unit }}${{ inputs.units }} window ${{ inputs.window }}')
+REAL_TITLE = 'build-scan-publish DEV python3-13 window dev-v2-cycle-r45206840659'
+REAL_TITLE_BEFORE = 'Build, scan and publish DEV (manual dispatch)'
 
 
 def ask(arguments):
@@ -110,6 +116,8 @@ class FakeGitHub:
         self.on_dispatch = None
         self.evidence_edit = None
         self.max_in_flight = 0
+        self.title_lag, self.title_shown, self.lagged = 0, REAL_TITLE_BEFORE, {}
+        self.fail_reads = {}
         texts = {name: (WORKFLOWS / name).read_text(encoding='utf-8') for name in CHAIN_ORDER}
         self.facts = {name: adapter.read_workflow(text, name) for name, text in texts.items()}
 
@@ -134,7 +142,15 @@ class FakeGitHub:
         match = re.fullmatch(re.escape(base) + r'/actions/runs/(\d+)(?:/attempts/1(/jobs)?|/artifacts)?', path)
         if match and int(match[1]) in self.runs:
             run = self.runs[int(match[1])]
+            if path.endswith('/attempts/1') and self.fail_reads.get(run['id']):
+                self.fail_reads[run['id']] -= 1
+                return 500, {}
             self.tick(run)
+            if path.endswith('/attempts/1') and self.title_lag:
+                seen = self.lagged.get(run['id'], 0)
+                self.lagged[run['id']] = seen + 1
+                if seen < self.title_lag:  # the run is there, its title is not the rendered one yet
+                    return 200, dict(self.body(run), display_title=self.title_shown)
             if path.endswith('/jobs'):
                 return self.page('jobs', [self.job(run)], query)
             if path.endswith('/artifacts'):
@@ -455,6 +471,7 @@ class EvidenceTests(unittest.TestCase):
         return buffer.getvalue()
 
     def refused(self, data, digest=None, code=None):
+        digest = digest or 'sha256:' + hashlib.sha256(data).hexdigest()  # the listing always gives its digest
         with self.assertRaises(runner.Hold) as raised:
             runner.read_evidence(data, digest, self.MEMBERS)
         if code:
@@ -497,7 +514,7 @@ class EvidenceTests(unittest.TestCase):
         def api(request, timeout):
             seen.append(('api', request.full_url, request.get_header('Authorization')))
             from urllib.error import HTTPError
-            raise HTTPError(request.full_url, 302, 'Found', {'Location': 'https://blob.example.invalid/zip?sig=x'}, None)
+            raise HTTPError(request.full_url, 302, 'Found', {'Location': 'https://productionresultssa12.blob.core.windows.net/zip?sig=x'}, None)
 
         def plain(request, timeout):
             seen.append(('plain', request.full_url, request.get_header('Authorization')))
@@ -506,7 +523,7 @@ class EvidenceTests(unittest.TestCase):
         fetcher = runner.HttpFetcher(opener=api, plain=plain, credential=lambda: 'token')
         self.assertEqual(fetcher.artifact_zip(R, 77), b'zipbytes')
         self.assertEqual(seen[0], ('api', f'https://api.github.com/repos/{R}/actions/artifacts/77/zip', 'Bearer token'))
-        self.assertEqual(seen[1], ('plain', 'https://blob.example.invalid/zip?sig=x', None))
+        self.assertEqual(seen[1], ('plain', 'https://productionresultssa12.blob.core.windows.net/zip?sig=x', None))
 
     def test_the_fetcher_refuses_an_answer_that_is_not_an_https_redirect(self):
         from urllib.error import HTTPError
@@ -933,6 +950,216 @@ class RealWorkflowFilesTests(unittest.TestCase):
         self.assertEqual(tuple(runner.STAGE_WORKFLOW[stage] for stage in runner.STAGES), CHAIN_ORDER)
         self.assertEqual([name for name, _ in adapter.CHAIN], list(CHAIN_ORDER))
         self.assertNotIn('cycle-dev.yml', dict(adapter.CHAIN))
+
+
+class CutTwoTests(unittest.TestCase):
+    """#239 cut 2: the title of a run read too early, a download that fails, the budget before a dispatch, and
+    the limits the cut 1 review found untested."""
+
+    def run_cycle(self, names=('alpha',), github=None, **over):
+        return ChainTests.run_cycle(self, names, github, **over)
+
+    # -- the first real proof
+    def test_the_title_of_the_real_case_is_what_the_adapter_expects(self):
+        """The data of run 45206840659: the expected title is the one the API gave for the run (read afterwards)."""
+        declared = adapter.read_workflow((WORKFLOWS / 'build-scan-publish-dev.yml').read_text(encoding='utf-8'),
+                                         'build-scan-publish-dev.yml')
+        self.assertEqual(declared['run_name'], REAL_RUN_NAME)
+        inputs = {'sha': '5' * 40, 'unit': 'python3-13', 'window': 'dev-v2-cycle-r45206840659', 'publish': 'true'}
+        self.assertEqual(adapter.render_title(REAL_RUN_NAME, inputs, declared['inputs']), REAL_TITLE)
+
+    def test_a_title_that_is_not_rendered_yet_is_read_again_and_the_cycle_goes_on(self):
+        github = FakeGitHub(window=None)
+        github.title_lag = 3
+        github, _, record, _ = self.run_cycle(('alpha',), github)
+        self.assertEqual((record['outcome'], record['hold']), ('COMPLETE', None), record['hold'])
+        self.assertEqual(len(github.dispatches), 7)
+
+    def test_a_title_that_never_comes_is_a_hold_that_says_both_titles_and_nothing_goes_on(self):
+        github = FakeGitHub()
+        github.title_lag = 10 ** 6
+        github, _, record, written = self.run_cycle(('alpha',), github)
+        hold = record['hold']
+        self.assertEqual((hold['code'], hold['stage']), ('AMBIGUOUS', 'build'))
+        self.assertEqual(hold['observed_title'], REAL_TITLE_BEFORE)
+        self.assertEqual(hold['expected_title'], github.runs[min(github.runs)]['display_title'])
+        self.assertIn('expected', hold['detail'])
+        self.assertEqual(written['hold'], hold)
+        self.assertEqual(workflows_dispatched(github), [CHAIN_ORDER[0]])
+        self.assertNotIn(ACCOUNT, json.dumps(record))
+
+    def test_the_wait_for_a_title_is_bounded_by_the_polls_of_the_settle(self):
+        github, clock = FakeGitHub(), Clock()
+        github.title_lag = 10 ** 6
+        github, _, _, _ = self.run_cycle(('alpha',), github, **{'sleep': clock.sleep, 'monotonic': clock.monotonic})
+        self.assertEqual(clock.slept, runner.SETTLE_POLLS - 1)
+        self.assertEqual(sum(1 for path, _ in github.reads if path.endswith('/attempts/1')), runner.SETTLE_POLLS)
+
+    def test_another_mismatch_is_refused_at_once_even_when_the_title_also_differs(self):
+        github, clock = FakeGitHub(), Clock()
+        github.title_lag = 10 ** 6
+        github.on_dispatch = lambda world: None
+        real = github.dispatch
+
+        def moved(request):
+            answer = real(request)
+            run = github.runs[answer['body']['workflow_run_id']]
+            run['head_sha'] = OTHER_SHA  # a run of another commit: nothing to wait for
+            return answer
+        github.dispatch = moved
+        github, _, record, _ = self.run_cycle(('alpha',), github, **{'sleep': clock.sleep, 'monotonic': clock.monotonic})
+        self.assertEqual((record['hold']['code'], clock.slept), ('AMBIGUOUS', 0))
+
+    def test_a_run_of_another_unit_is_never_taken_for_the_dispatch(self):
+        github = FakeGitHub()
+        real = github.dispatch
+
+        def other_unit(request):
+            answer = real(request)
+            run = github.runs[answer['body']['workflow_run_id']]
+            run['display_title'] = run['display_title'].replace('alpha', 'beta')  # rendered, and not this dispatch's
+            return answer
+        github.dispatch = other_unit
+        github, _, record, _ = self.run_cycle(('alpha',), github)
+        self.assertEqual((record['hold']['code'], workflows_dispatched(github)), ('AMBIGUOUS', [CHAIN_ORDER[0]]))
+        self.assertIn('beta', record['hold']['observed_title'])
+        self.assertIn('alpha', record['hold']['expected_title'])
+
+    # -- the download of the evidence
+    def test_a_failure_of_the_transport_of_the_download_is_a_hold_with_its_own_code(self):
+        from urllib.error import HTTPError, URLError
+        for case, error in {'no route': URLError('unreachable'), 'timeout': TimeoutError(),
+                            'reset': ConnectionResetError()}.items():
+            with self.subTest(case=case):
+                github = FakeGitHub()
+
+                def fail(repository, identifier, error=error):
+                    raise error
+                github.artifact_zip = fail
+                github, _, record, written = self.run_cycle(('alpha',), github)
+                self.assertEqual((record['outcome'], record['hold']['code'], record['hold']['stage']),
+                                 ('HOLD', 'ARTIFACT_TRANSPORT', 'build'))
+                self.assertEqual(written['outcome'], 'HOLD')
+                self.assertEqual(workflows_dispatched(github), [CHAIN_ORDER[0]])
+        def api(request, timeout):
+            raise HTTPError(request.full_url, 302, 'Found',
+                            {'Location': 'https://productionresultssa4.blob.core.windows.net/zip?sig=x'}, io.BytesIO(b''))
+
+        def forbidden(request, timeout):
+            raise HTTPError(request.full_url, 403, 'Forbidden', {}, io.BytesIO(b''))
+
+        def timed_out(request, timeout):
+            raise TimeoutError()
+        for case, plain in {'403 of the signed address': forbidden, 'timeout of the download': timed_out}.items():
+            with self.subTest(case=case):
+                with self.assertRaises(runner.Hold) as raised:
+                    runner.HttpFetcher(opener=api, plain=plain, credential=lambda: 't').artifact_zip(R, 1)
+                self.assertEqual(raised.exception.code, 'ARTIFACT_TRANSPORT')
+        with self.assertRaises(runner.Hold) as raised:
+            runner.HttpFetcher(opener=timed_out, plain=None, credential=lambda: 't').artifact_zip(R, 1)
+        self.assertEqual(raised.exception.code, 'ARTIFACT_TRANSPORT')
+
+    def test_the_listing_must_give_a_digest_and_the_redirect_must_go_to_the_artifact_storage(self):
+        data = EvidenceTests().archive()
+        for digest in (None, '', 'sha256:abc', 'md5:' + '0' * 32, 'sha256:' + 'G' * 64, 7):
+            with self.subTest(digest=digest):
+                with self.assertRaises(runner.Hold) as raised:
+                    runner.read_evidence(data, digest, EvidenceTests.MEMBERS)
+                self.assertEqual(raised.exception.code, 'EVIDENCE_DIGEST_MISSING')
+        github = FakeGitHub()
+        real = github.after
+
+        def without_digest(run, inputs, workflow, units):
+            real(run, inputs, workflow, units)
+            for artifact in github.artifacts.values():
+                artifact['digest'] = None
+        github.after = without_digest
+        github, _, record, _ = self.run_cycle(('alpha',), github)
+        self.assertEqual((record['hold']['code'], workflows_dispatched(github)), ('EVIDENCE_DIGEST_MISSING', [CHAIN_ORDER[0]]))
+        from urllib.error import HTTPError
+
+        def api(location):
+            def call(request, timeout):
+                raise HTTPError(request.full_url, 302, 'Found', {'Location': location}, None)
+            return call
+        for location in ('https://evil.example.invalid/zip?sig=x', 'https://productionresultssa4.blob.core.windows.net.evil.invalid/z',
+                         'https://user@productionresultssa4.blob.core.windows.net/z', 'https://blob.core.windows.net/z',
+                         'https://productionresultssa4.blob.core.windows.net:8443/z', 'http://productionresultssa4.blob.core.windows.net/z',
+                         'https://productionresultssa.blob.core.windows.net/z',
+                         'https://productionresultssa4.blob.core.windows.net/z https://evil.example.invalid/'):
+            with self.subTest(location=location):
+                with self.assertRaises(runner.Hold) as raised:
+                    runner.HttpFetcher(opener=api(location), plain=lambda *a, **k: self.fail('fetched'),
+                                       credential=lambda: 't').artifact_zip(R, 1)
+                self.assertEqual(raised.exception.code, 'ARTIFACT_NOT_READ')
+
+    # -- the budget
+    def test_the_budget_is_checked_before_each_dispatch_not_only_while_waiting(self):
+        github, clock = FakeGitHub(), Clock()
+        real = github.after
+
+        def late(run, inputs, workflow, units):
+            real(run, inputs, workflow, units)
+            if workflow == CHAIN_ORDER[0]:
+                clock.moment += 24 * 3600  # the build ended and the budget with it
+        github.after = late
+        github, _, record, _ = self.run_cycle(('alpha',), github, **{'sleep': clock.sleep, 'monotonic': clock.monotonic})
+        self.assertEqual((record['hold']['code'], record['hold']['stage']), ('CYCLE_DEADLINE', 'sign'))
+        self.assertIn('before the dispatch', record['hold']['detail'])
+        self.assertEqual(workflows_dispatched(github), [CHAIN_ORDER[0]])
+
+    # -- what a run that does not answer allows
+    def test_a_run_that_does_not_answer_holds_at_the_limit_and_not_before(self):
+        for failures, code in ((runner.UNREAD_LIMIT - 1, None), (runner.UNREAD_LIMIT, 'RUN_NOT_READ')):
+            with self.subTest(failures=failures):
+                github = FakeGitHub(polls=3)
+                real = github.dispatch
+
+                def count(request, github=github, real=real, failures=failures):
+                    answer = real(request)
+                    if len(github.dispatches) == 1:  # the settle reads the build once; then it does not answer
+                        github.fail_after = (answer['body']['workflow_run_id'], failures)
+                    return answer
+                github.dispatch = count
+                original = github.get
+
+                def get(path, query, github=github, original=original):
+                    target = getattr(github, 'fail_after', None)
+                    if target and path.endswith(f'/runs/{target[0]}/attempts/1'):
+                        if github.lagged.setdefault('first', False) is False:
+                            github.lagged['first'] = True  # the first read is the settle's
+                        elif target[1] > 0:
+                            github.fail_after = (target[0], target[1] - 1)
+                            return 500, {}
+                    return original(path, query)
+                github.get = get
+                github, _, record, _ = self.run_cycle(('alpha',), github)
+                if code:
+                    self.assertEqual((record['hold']['code'], record['hold']['stage']), (code, 'build'))
+                    self.assertEqual(len(github.dispatches), 1)
+                else:
+                    self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+
+    # -- the limit of the units
+    def test_a_cycle_takes_one_to_four_units(self):
+        def many(arguments):
+            units = [(f'u{index}', (f'u{index}', f'u{index}-dev')) for index in range(6)]
+            if arguments[0] == 'list':
+                return 0, {'schema_version': 1, 'units': [
+                    {'unit_id': unit, 'runtime': unit, 'dev': unit + '-dev', 'members': list(members)} for unit, members in units]}
+            names = set(arguments[1:])
+            chosen = [(unit, members) for unit, members in units if set(members) <= names]
+            flat = [member for _, members in chosen for member in members]
+            return (0 if sorted(flat) == sorted(names) else 1), {
+                'schema_version': 1, 'valid': sorted(flat) == sorted(names), 'artifacts': flat,
+                'units': [{'unit_id': unit, 'runtime': unit, 'dev': unit + '-dev', 'members': list(members)}
+                          for unit, members in chosen]}
+        self.assertEqual(runner.MAX_UNITS, 4)
+        self.assertEqual([unit for unit, _ in runner.resolve_units(many, 'u0 u1 u2 u3')], ['u0', 'u1', 'u2', 'u3'])
+        for text in ('u0 u1 u2 u3 u4', '', '   '):
+            with self.subTest(text=text):
+                with self.assertRaises(runner.Refused):
+                    runner.resolve_units(many, text)
 
 
 if __name__ == '__main__':

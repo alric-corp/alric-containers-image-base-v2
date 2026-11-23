@@ -8,6 +8,11 @@
 # The three repository variables the configuration hash needs are handed to the runner as the variables of the
 # repository; the workflow does not name the role variable because it assumes no role (naming it would make the
 # identity verifier read an assumption that does not exist).
+# OPEN (#239, found in the first real run): the runner masks the three values before it prints anything, but the
+# log of the step lists its `env:` block as the step starts, before any code runs, and a repository variable is
+# not a secret: `toJSON(vars)` therefore shows every variable of the repository in that header. No text of this
+# workflow closes it (a masking command has to run before the value is printed, and the value reaches the job
+# only through an expression). It is a separate item; the repository is private and nothing of it is in the record.
 name: Factory - Ciclo DEV (manual)
 run-name: cycle DEV ${{ inputs.units }} at ${{ inputs.sha }}
 
@@ -129,8 +134,10 @@ jobs:
           unset PYTHONPATH PYTHONHOME
           python="$RUNNER_TEMP/cycle-dev-venv/bin/python"
           mkdir "$RUNNER_TEMP/cycle-dev-record" "$RUNNER_TEMP/cycle-dev-journal"
-          # The runner reads three names out of the repository variables and prints none of their values.
-          "$python" -B "$GITHUB_WORKSPACE/pipeline/scripts/cycle_runner.py" run \
+          # The runner reads three names out of the repository variables and prints none of their values (the
+          # step header above does, see the OPEN note at the top). It runs isolated: no PYTHONPATH, no user site,
+          # no script folder on the path; its components are loaded by file from the checkout.
+          "$python" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/cycle_runner.py" run \
             --sha "$DISPATCH_SHA" --units "$DISPATCH_UNITS" \
             --cli "$RUNNER_TEMP/cycle-dev-venv/bin/distroless-factory" \
             --workflows "$GITHUB_WORKSPACE/.github/workflows" \
