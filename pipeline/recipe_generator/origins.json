@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "generator_version": "1.0.0",
+  "required_architectures": [
+    "amd64",
+    "arm64"
+  ],
+  "architecture_mapping": {
+    "amd64": {
+      "melange_arch": "x86_64",
+      "elf_machine": 62
+    },
+    "arm64": {
+      "melange_arch": "aarch64",
+      "elf_machine": 183
+    }
+  },
+  "families": {
+    "nodejs": {
+      "vendor": "nodejs",
+      "product": "node.js",
+      "cpe_vendor": "nodejs",
+      "cpe_product": "node.js",
+      "license": "MIT",
+      "allowed_hosts": [
+        "nodejs.org"
+      ],
+      "package_url_template": "https://nodejs.org/dist/v{version}/",
+      "tarball_filename_template": "node-v{version}-linux-{platform}.tar.xz",
+      "tarball_url_template": "https://nodejs.org/dist/v{version}/node-v{version}-linux-{platform}.tar.xz",
+      "melange_fetch_uri_template": "https://nodejs.org/dist/v${{package.version}}/node-v${{package.version}}-linux-{platform}.tar.xz",
+      "manifest_url_template": "https://nodejs.org/dist/v{version}/SHASUMS256.txt",
+      "signature_url_template": "https://nodejs.org/dist/v{version}/SHASUMS256.txt.sig",
+      "platform_by_arch": {
+        "amd64": "x64",
+        "arm64": "arm64"
+      },
+      "signature_required": true,
+      "signature_scheme": "openpgp-detached-shasums256",
+      "coverage_required": true,
+      "coverage_scope": "official-node-embedded",
+      "wolfi_repository": "https://packages.wolfi.dev/os",
+      "wolfi_keyring": "keys/wolfi-signing.rsa.pub",
+      "units": {
+        "nodejs24": {
+          "major": "24",
+          "package_prefix": "image-base-nodejs",
+          "wolfi_package_prefix": "nodejs",
+          "source_commit": "481637f813e912c4aa3622d7964ab426c97b8e8d",
+          "authorized_provides": [
+            "nodejs=${{package.full-version}}"
+          ],
+          "authorized_runtime_dependencies": [
+            "ca-certificates-bundle"
+          ],
+          "authorized_build_packages": [
+            "busybox"
+          ],
+          "authorized_apko_dev_extra_packages": [
+            "npm",
+            "busybox"
+          ],
+          "apko_include": "distroless/runtime.yaml",
+          "route_environment": {
+            "NODE_OPTIONS": "--use-openssl-ca"
+          },
+          "release_dir": "pipeline/release/nodejs24",
+          "melange_template": "nodejs.melange.yaml.tmpl",
+          "apko_run_template": "nodejs.apko.yaml.tmpl",
+          "apko_dev_template": "nodejs-dev.apko.yaml.tmpl"
+        }
+      }
+    }
+  }
+}
