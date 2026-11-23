@@ -6,7 +6,7 @@ workflow gives it)::
 
     python pipeline/scripts/cycle_runner.py run --sha <40 hex> --units "<unit> [<unit>...]" \
         --cli <distroless-factory> --workflows .github/workflows --out-dir DIR --journal-dir DIR \
-        [--resume-run <run id>[-a<attempt>]]
+        [--from-run <run id>[-a<attempt>]]
 
 The runner dispatches, one after the other and each one at most once, the workflows that already exist:
 build-scan-publish, sign (one run per unit), release-register, consumer smoke (one run per unit),
@@ -89,7 +89,7 @@ Rules, each with the mechanism that holds it and what it does not cover:
 * A re-run of the same run (another attempt) is the same cycle with a new cycle op id. The adapter finds the
   build run of the first attempt by its title and stops with HOLD ``PRIOR_RUN_EXISTS`` before dispatching:
   nothing is written twice. A cycle that stopped is not re-run: it is resumed (next rule).
-* Resume (cut 3b). ``--resume-run <run id>[-a<attempt>]`` starts a new cycle run that goes on from the last stage
+* Resume (cut 3b). ``--from-run <run id>[-a<attempt>]`` starts a new cycle run that goes on from the last stage
   PROVEN of an interrupted one (HOLD, failure, cancelled, timed out). It is the same cycle (the same window, units,
   configuration hash and start sha) under a new op id, a new run and a new attempt number, linked to the original
   in ``resumed_from``. What it reads, by GET, and what it proves:
@@ -696,7 +696,7 @@ class Cycle:
                  resume=None, config_of=None):
         self.sha, self.window, self.config, self.op_id = sha, window, config, op_id
         self.run_id, self.attempt = run_id, attempt
-        self.resume, self.config_of = resume, config_of  # resume: the text of --resume-run; config_of(window): its hash
+        self.resume, self.config_of = resume, config_of  # resume: the text of --from-run; config_of(window): its hash
         self.units = [(unit, list(members)) for unit, members in units]
         self.names = [unit for unit, _ in self.units]
         self.members = {unit: members for unit, members in self.units}
@@ -1371,7 +1371,7 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
     run.add_argument('--journal-dir', required=True)
     run.add_argument('--poll-seconds', type=int, default=POLL_SECONDS)
     run.add_argument('--deadline-minutes', type=int, default=DEADLINE_MINUTES)
-    run.add_argument('--resume-run', default=None, help='the cycle run to resume, <run id> or <run id>-a<attempt>')
+    run.add_argument('--from-run', dest='resume_run', default=None, help='the cycle run to resume, <run id> or <run id>-a<attempt>')
     arguments = parser.parse_args(argv)
     try:
         context = read_context(environ, arguments.sha)

@@ -2276,6 +2276,26 @@ class ResumeProvesEachStageAgainTests(ResumeCase):
         held = self.held(github)
         self.assertEqual((self.code(held), held['hold']['stage']), ('STAGE_RUNS_NOT_READ', 'approve'))
 
+    def test_a_run_whose_jobs_say_another_commit_is_refused_by_the_read_back(self):
+        github, one = self.complete()
+        original = github.jobs
+        target = self.runs_of(github, 'sign-dev.yml')[0]['id']
+        github.jobs = lambda run: [dict(job, head_sha=OTHER_SHA) for job in original(run)] if run['id'] == target else original(run)
+        held = self.held(github)
+        self.assertEqual((self.code(held), held['hold']['stage']), ('RUN_IDENTITY_REFUSED', 'sign'))
+        self.assertIn('another origin', held['hold']['detail'])
+        self.assertEqual(self.stages(held)[-1], ('sign', 'CARRIED'))
+
+    def test_a_stage_that_is_not_the_one_the_chain_expects_at_its_place_is_refused(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 3))
+        cycle = make_resume(github, ('alpha',), self.dir(), RUN_ID, self.RESUME_RUN)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cycle._prepare_resume()
+        for position, stage, units in ((0, 'sign', ['alpha']), (1, 'build', ['alpha']), (0, 'build', ['beta']), (7, 'build', ['alpha'])):
+            with self.assertRaises(runner.Hold) as raised:
+                cycle._resumed(position, stage, units, {})
+            self.assertEqual(raised.exception.code, 'RESUME_PLAN_MISMATCH', (position, stage, units))
+
     def test_two_runs_with_the_title_of_a_stage_are_a_hold_even_when_the_record_names_one(self):
         github, one = self.complete()
         sign = self.runs_of(github, 'sign-dev.yml')[0]
@@ -2824,7 +2844,7 @@ class ResumeFollowsDevelopTests(ResumeCase):
 
 
 class ResumeCommandTests(ResumeCase):
-    """The command line of the workflow: ``--resume-run``."""
+    """The command line of the workflow: ``--from-run``."""
 
     def invoke(self, github, extra, run_id='45200009999', sha=SHA, attempt='1', env=None):
         out, err = io.StringIO(), io.StringIO()
@@ -2840,7 +2860,7 @@ class ResumeCommandTests(ResumeCase):
 
     def test_the_command_resumes_a_cycle_with_the_window_of_the_record_and_exits_0(self):
         github, one = self.first(prepare=lambda g: reject_at(g, 3))
-        status, out, err, record = self.invoke(github, ['--resume-run', RUN_ID])
+        status, out, err, record = self.invoke(github, ['--from-run', RUN_ID])
         self.assertEqual((status, record['outcome']), (0, 'COMPLETE'), err)
         self.assertEqual(record['cycle']['window'], one['cycle']['window'])
         self.assertEqual(record['cycle']['run_id'], '45200009999')
@@ -2850,12 +2870,12 @@ class ResumeCommandTests(ResumeCase):
     def test_the_command_exits_3_on_a_hold_of_the_resume_and_2_on_a_context_that_is_not_the_cycle_workflow(self):
         github, one = self.first(prepare=lambda g: reject_at(g, 3))
         github.fail[('release-register-dev.yml', None)] = 'failure'
-        status, out, err, record = self.invoke(github, ['--resume-run', RUN_ID])
+        status, out, err, record = self.invoke(github, ['--from-run', RUN_ID])
         self.assertEqual((status, record['hold']['stage'], record['hold']['code']), (3, 'register', 'RUN_NOT_SUCCESS'))
         self.assertIn('cycle HOLD', err)
         for env in (environment(GITHUB_EVENT_NAME='push'), environment(GITHUB_REF='refs/heads/other'),
                     environment(GITHUB_WORKFLOW_REF=f'{R}/.github/workflows/promote-dev.yml@refs/heads/develop')):
-            status, out, err, record = self.invoke(github, ['--resume-run', RUN_ID], env=env)
+            status, out, err, record = self.invoke(github, ['--from-run', RUN_ID], env=env)
             self.assertEqual((status, record), (2, None))
 
 

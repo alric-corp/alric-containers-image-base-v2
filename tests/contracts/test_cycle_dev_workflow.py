@@ -117,9 +117,9 @@ class CycleWorkflowContractTests(unittest.TestCase):
         code = step['run']
         self.assertIn('set -euo pipefail', code)
         self.assertEqual(len(re.findall(r'cycle_runner\.py"? run', code)), 1)
-        # the one optional argument: --resume-run, from the environment, only when the input is not empty
-        self.assertEqual(code.count('--resume-run'), 1)
-        self.assertIn('if [ -n "$DISPATCH_RESUME_RUN" ]; then resume=(--resume-run "$DISPATCH_RESUME_RUN"); fi', code)
+        # the one optional argument: --from-run, from the environment, only when the input is not empty
+        self.assertEqual(code.count('--from-run'), 1)
+        self.assertIn('if [ -n "$DISPATCH_RESUME_RUN" ]; then resume=(--from-run "$DISPATCH_RESUME_RUN"); fi', code)
         self.assertEqual(code.count('"${resume[@]}"'), 1)
         self.assertNotIn('gh ', code)
         for argument in ('--sha "$DISPATCH_SHA"', '--units "$DISPATCH_UNITS"', '--workflows "$GITHUB_WORKSPACE/.github/workflows"'):
@@ -249,7 +249,7 @@ class CycleWorkflowMutantTests(unittest.TestCase):
             'resume_run required': self.broken('        required: false\n        default', '        required: true\n        default'),
             'resume_run not empty by default': self.broken("        default: ''", '        default: x'),
             'resume guard removed': self.broken('          [[ "$DISPATCH_RESUME_RUN" =~ ^([1-9][0-9]{0,18}(-a[1-9][0-9]{0,18})?)?$ ]] || fail "resume_run is a run id, or a run id and -a and an attempt"\n', ''),
-            'resume input in a shell': self.broken('resume=(--resume-run "$DISPATCH_RESUME_RUN")', 'resume=(--resume-run "${{ inputs.resume_run }}")'),
+            'resume input in a shell': self.broken('resume=(--from-run "$DISPATCH_RESUME_RUN")', 'resume=(--from-run "${{ inputs.resume_run }}")'),
             'extra input': self.broken('      units:\n', '      resume:\n        description: x\n        required: false\n        type: string\n      units:\n'),
             'token in the install step': self.broken(
                 '          DISTROLESS_FACTORY_BUILD_MODE: pinned\n', '          DISTROLESS_FACTORY_BUILD_MODE: pinned\n          GITHUB_TOKEN: ${{ github.token }}\n'),

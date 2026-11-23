@@ -146,7 +146,7 @@ jobs:
           python="$RUNNER_TEMP/cycle-dev-venv/bin/python"
           mkdir "$RUNNER_TEMP/cycle-dev-record" "$RUNNER_TEMP/cycle-dev-journal"
           resume=()
-          if [ -n "$DISPATCH_RESUME_RUN" ]; then resume=(--resume-run "$DISPATCH_RESUME_RUN"); fi
+          if [ -n "$DISPATCH_RESUME_RUN" ]; then resume=(--from-run "$DISPATCH_RESUME_RUN"); fi
           # The runner reads three names out of the repository variables and prints none of their values (the
           # step header above does, see the OPEN note at the top). It runs isolated: no PYTHONPATH, no user site,
           # no script folder on the path; its components are loaded by file from the checkout.
