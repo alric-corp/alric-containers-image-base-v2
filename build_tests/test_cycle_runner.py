@@ -2078,6 +2078,8 @@ class ResumeFromTheLastProvenStageTests(ResumeCase):
             with self.subTest(how=how):
                 if how == 'in flight':
                     del github.runs[int(self.RESUME_RUN)]
+                    for identifier in [i for i, a in github.artifacts.items() if a['workflow_run']['id'] == int(self.RESUME_RUN)]:
+                        del github.artifacts[identifier]
                     add_cycle_run(github, first, self.RESUME_RUN, resume=RUN_ID, with_record=False, status='in_progress')
                 else:
                     add_cycle_run(github, first, self.RESUME_RUN, resume=RUN_ID)
@@ -2086,6 +2088,15 @@ class ResumeFromTheLastProvenStageTests(ResumeCase):
                                  ('HOLD', 'RESUME_EXISTS', 'resume', []))
                 self.assertEqual(second['hold']['evidence'], {'resume_run': int(self.RESUME_RUN), 'resumes': int(RUN_ID)})
         self.assertEqual(len(github.dispatches), count)
+
+    def test_an_earlier_resume_whose_record_expired_is_not_in_the_way(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 3))
+        add_cycle_run(github, one, '45200009990', resume=RUN_ID)
+        for item in github.artifacts.values():
+            if item['name'].startswith('cycle-dev-record-r45200009990'):
+                item['expired'] = True
+        record, sent, _ = self.resume(github)
+        self.assertEqual((record['outcome'], sent), ('COMPLETE', list(CHAIN_ORDER[2:])), record['hold'])
 
     def test_an_earlier_resume_that_never_started_is_not_in_the_way_and_a_later_one_is_not_either(self):
         github, one = self.first(prepare=lambda g: reject_at(g, 3))
@@ -2362,7 +2373,9 @@ class ResumeSameCycleTests(ResumeCase):
             'window of no cycle': lambda r: r['cycle'].update(window='some-window'),
             'start sha': lambda r: (r['cycle'].update(source_sha=OTHER_SHA), r['continuity'].update(initial_sha=OTHER_SHA)),
             'run id': lambda r: r['cycle'].update(run_id='45200000777'),
+            'run id with its own op id': lambda r: r['cycle'].update(run_id='45200000777', op_id='op-cycle-r45200000777-a1'),
             'attempt': lambda r: r['cycle'].update(attempt='2'),
+            'attempt with its own op id': lambda r: r['cycle'].update(attempt='2', op_id=f'op-cycle-r{RUN_ID}-a2'),
             'op id': lambda r: r['cycle'].update(op_id='op-cycle-r45200000002-a1'),
             'configuration': lambda r: r['cycle'].update(config_sha256='1' * 64),
             'units': lambda r: r['cycle'].update(units=['beta']),
@@ -2371,7 +2384,8 @@ class ResumeSameCycleTests(ResumeCase):
         }
         for case, change in cases.items():
             with self.subTest(case=case):
-                self.assert_held(self.altered(change), 'RESUME_NOT_THE_SAME_CYCLE')
+                # the window of another cycle names a run that began it, and that run is not here to be read
+                self.assert_held(self.altered(change), 'RESUME_PRIOR_NOT_READ' if case == 'window' else 'RESUME_NOT_THE_SAME_CYCLE')
         # a start sha that the continuity of the record does not repeat is a record that contradicts itself
         self.assert_held(self.altered(lambda r: r['cycle'].update(source_sha=OTHER_SHA)), 'RESUME_RECORD_INVALID')
 
@@ -2527,6 +2541,33 @@ class ResumeFindsTheRunOfAStageTests(ResumeCase):
         register['created_at'] = time_text(-300)  # inside the window of the earlier run, but before the signature
         result, sent, _ = self.resume(github)
         self.assertEqual((self.code(result), result['hold']['stage'], sent), ('RESUME_STAGE_DIVERGED', 'register', []))
+
+    def test_a_run_that_stopped_the_resume_is_kept_with_the_key_of_its_own_commit_and_a_later_resume_proves_it(self):
+        first, second = HEADS[0], HEADS[1]
+        github = FakeGitHub()
+        github.history = [(SHA, []), (first, ['docs/a.md']), (second, ['docs/b.md'])]
+        advance_after(github, 'sign-dev.yml', first)
+        github, one = self.first(github=github, register=False)
+        self.assertEqual(one['outcome'], 'COMPLETE', one['hold'])
+        record = self.truncate(github, one, 2)
+        add_cycle_run(github, record)
+        register = next(run for run in github.runs.values() if run['workflow'] == 'release-register-dev.yml')
+        self.assertEqual(register['head_sha'], first)
+        register.update(status='in_progress', conclusion=None, left=10 ** 6)
+        github.head = second
+        github.history = [(SHA, []), (first, ['docs/a.md']), (second, ['docs/b.md'])]
+        held, sent, _ = self.resume(github, sha=second)
+        self.assertEqual((self.code(held), held['hold']['stage'], sent), ('STAGE_IN_FLIGHT', 'register', []))
+        kept = held['stages'][-1]
+        self.assertEqual((kept['origin'], kept['sha'], kept['run_id']), ('OBSERVED', first, register['id']))
+        # the run ends with success; a resume of the resume reads it again with the key it was kept with
+        register.update(status='completed', conclusion='success', left=0)
+        add_cycle_run(github, held, self.RESUME_RUN, resume=RUN_ID)
+        done, sent, _ = self.resume(github, sha=second, target=self.RESUME_RUN, run_id='45200019999')
+        self.assertEqual(done['outcome'], 'COMPLETE', done['hold'])
+        self.assertEqual(sent, [])  # the runs of the stages after it exist and are adopted, by the window of the whole chain
+        self.assertEqual(self.stages(done)[2], ('register', 'INHERITED'))
+        self.assertEqual(done['stages'][2]['step_sha256'], kept['step_sha256'])
 
     def test_a_run_of_an_older_head_than_the_stage_before_it_is_not_the_next_stage(self):
         first = HEADS[0]
@@ -2744,6 +2785,8 @@ class ResumeFollowsDevelopTests(ResumeCase):
         github.head = SHA
         record, sent, _ = self.resume(github, sha=SHA)
         self.assertEqual((self.code(record), record['hold']['stage'], sent), ('DEVELOP_MOVED_NOT_AHEAD', 'resume', []))
+        self.assertEqual(record['hold']['detail'], 'develop is back at the sha the cycle started at')
+        self.assertEqual(compares_read(github), [f'/repos/{R}/compare/{SHA}...{first}'])  # only the one of the first cycle
         # the head of the resume is an advance of the start sha that does not contain the last head of the record
         github.head = HEADS[2]
         github.history = [(SHA, []), (HEADS[2], ['docs/c.md'])]

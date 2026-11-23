@@ -710,7 +710,7 @@ class Cycle:
         self.proven = set()       # (stage, units) of every stage that ended with success, dispatched or inherited
         self.dispatched = 0       # dispatches this run sent
         self.prior = None         # what a resume read of the earlier cycle
-        self.prior_entries, self._position, self._last, self._key = [], 0, None, None
+        self.prior_entries, self._position, self._last, self._step = [], 0, None, None
         self.record = {
             'record': RECORD, 'schema_version': SCHEMA, 'repository': repository, 'outcome': 'RUNNING',
             'cycle': {'window': window, 'op_id': op_id, 'source_sha': sha, 'units': self.names,
@@ -986,6 +986,14 @@ class Cycle:
         root = re.fullmatch(re.escape(WINDOW_PREFIX) + r'([1-9][0-9]*)', cycle['window'])
         if root is None:
             hold('RESUME_NOT_THE_SAME_CYCLE', 'the window of the record is not the window of a cycle')
+        # the run that began the cycle (its id is in the window): a run of a stage that no record names is adopted
+        # only when it was created while the cycle was running, from the first run of the chain to the end of this one
+        prior['root_id'], prior['root_created'] = int(root[1]), prior['created']
+        if prior['root_id'] != run_id:
+            state, body = self._get(f"/repos/{self.repository}/actions/runs/{prior['root_id']}")
+            prior['root_created'] = adapter._epoch(body.get('created_at')) if state == 'OK' else None
+            if prior['root_created'] is None:
+                hold('RESUME_PRIOR_NOT_READ', 'the run that began the cycle was not read')
         config = self.config_of(cycle['window'])
         if config != cycle['config_sha256']:
             hold('RESUME_NOT_THE_SAME_CYCLE', 'the configuration hash of the record is not the one of this window and '
@@ -1075,8 +1083,11 @@ class Cycle:
             if observation is not None and observation.get('state') == 'COMPLETED':
                 kept['conclusion'] = observation['conclusion']
         elif run is not None:
+            # the key of the step at the commit of that run, so that the next resume recomputes the same one
+            step_stage, step_units, step_inputs = self._step
+            key = self._prepared(step_stage, step_units, step_inputs, run['head_sha'])['key']
             kept = {'stage': stage, 'units': list(units), 'workflow': STAGE_WORKFLOW[stage], 'sha': run['head_sha'],
-                    'step_sha256': self._key, 'dispatch_outcome': 'FOUND_BY_LISTING',
+                    'step_sha256': key, 'dispatch_outcome': 'FOUND_BY_LISTING',
                     'run_id': run['id'], 'attempt': run['run_attempt'], 'url': run_url(self.repository, run['id']),
                     'conclusion': observation['conclusion'] if observation and observation.get('state') == 'COMPLETED'
                     else None, 'origin': 'OBSERVED'}
@@ -1108,9 +1119,9 @@ class Cycle:
             return 'the run is not at attempt 1'
         created = adapter._epoch(run['created_at'])
         prior = self.prior
-        if run['id'] <= prior['run_id'] or created is None \
-                or created < prior['created'] - adapter.CLOCK_SKEW or created > prior['ended'] + adapter.CLOCK_SKEW:
-            return 'the run was not created while the earlier cycle run was running'
+        if run['id'] <= prior['root_id'] or created is None \
+                or created < prior['root_created'] - adapter.CLOCK_SKEW or created > prior['ended'] + adapter.CLOCK_SKEW:
+            return 'the run was not created while the cycle was running'
         return None
 
     def _resumed(self, position, stage, units, inputs):
@@ -1121,7 +1132,7 @@ class Cycle:
         if entry is not None and entry.get('sha') is None:
             entry = dict(entry, sha=self.sha)  # a record of cut 1 or 2: the only head the cycle had
         probe = self._prepared(stage, units, inputs, entry['sha'] if entry else self.current)
-        self._key = probe['key']  # the step as this resume prepares it, kept with a run that the record did not name
+        self._step = (stage, units, inputs)  # what a run that the record does not name is kept with (see _stop_at)
         state, titled = adapter.runs_like(self.reader, probe)
         if state != 'OK':
             raise Hold('STAGE_RUNS_NOT_READ', f'the runs of {stage} were not read: {titled}', stage, units)
