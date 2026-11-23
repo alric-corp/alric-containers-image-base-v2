@@ -46,7 +46,7 @@ alto** que a evidência alcança.
 | --- | --- | --- |
 | Catálogo de nove unidades, 18 artefatos, seleção atômica | Implementado e integrado | `src/distroless_factory/catalog/units.py`; `tests/unit/catalog/`; [ADR-0003](../adr/0003-catalogo-de-nove-unidades-de-dois-membros.md) |
 | Fronteiras de arquitetura testadas | Implementado e integrado | `tests/architecture/`, passo próprio no `ci.yml` |
-| CLI: `units`, `plan`, `promote`, `reconcile`, `register-release`, `approve` | Implementado e integrado | `src/distroless_factory/cli.py`; `tests/unit/test_cli*.py` |
+| CLI: `units`, `plan`, `promote`, `reconcile`, `register-release`, `approve-by-policy` | Implementado e integrado | `src/distroless_factory/cli.py`; `tests/unit/test_cli*.py` |
 | Casos de uso e regras do ciclo de vida | Validado offline | `tests/unit/lifecycle/`; `tests/contracts/test_catalog_units_matrix.py` (cada unidade até `PROMOTED` sobre dublês) |
 | Adapters S3 (Release, aprovação, recibos, estados) e ECR | Validado offline; conformidade hospedada por workflow dedicado | `tests/reference_s3/`, `tests/reference_ecr/`; `ki08`, `ki10`, `ki11` (capítulo 3.9). As execuções hospedadas não estão registradas neste repositório |
 | Build, scan e publicação por digest | Demonstrado no DEV | [`build-scan-publish-dev-roteiro.md`](../engineering/build-scan-publish-dev-roteiro.md); [`consumo-python-dev-roteiro.md`](../engineering/consumo-python-dev-roteiro.md) (run da `python3-13`) |
@@ -54,7 +54,8 @@ alto** que a evidência alcança.
 | Gates `TRUST` e `SCAN` na promoção | Demonstrado no DEV | `adapters/trust_policy.py`, `adapters/scan_policy.py`; promoção da `python3-13` |
 | Registro da Release de **uma** unidade | Demonstrado no DEV | roteiro de consumo (run de `release-register-dev.yml`) |
 | Registro da Release de **várias** unidades | Validado offline | cabeçalho de `release-register-dev.yml`; `tests/contracts/test_release_register_workflow.py` |
-| Aprovação e promoção a `stable` de uma unidade | Demonstrado no DEV | roteiro de consumo (runs de `approve-dev.yml` e `promote-dev.yml`) |
+| Aprovação e promoção a `stable` de uma unidade | Demonstrado no DEV | roteiro de consumo (runs de `approve-dev.yml`, aprovação dada pelo Owner, retirada em 2026-11-23, e de `promote-dev.yml`) |
+| Consumer smoke e aprovação por política de uma unidade | Demonstrado no DEV | prova da #219 (relatório 7081030965): runs de `consumer-smoke-dev.yml` e de `approve-policy-dev.yml` da `go1-26`; capítulo 8, passos 6 e 7 |
 | Consumo da imagem promovida | Demonstrado no DEV, só `linux/arm64` | roteiro de consumo, seção 4 |
 | Leitura independente (`inspect-dev`) e coleta de saúde (`health-collect-dev`) | Implementado e integrado | `tests/contracts/test_inspect_dev_workflow.py`, `test_health_collect_dev_workflow.py`, `test_health_collect_guard.py` |
 | Retenção declarada dos artifacts | Implementado e integrado | `.github/artifact-retention.json`; `tests/contracts/test_artifact_retention.py` |
@@ -66,7 +67,7 @@ alto** que a evidência alcança.
 | `recover` | Planejado | `cli.py`; CL-05A §8 |
 | Exceção, allowlist e VEX de CVE | Planejado | não existe no código; capítulo 7 |
 | Atualização automática de dependências | Planejado | não há `dependabot.yml`, Renovate nem `schedule`; capítulo 6 |
-| Nome visível padronizado dos workflows (`Factory - ... (manual)`) | Implementado e integrado para 8 dos 12 workflows; planejado para `build-scan-publish-dev`, `promote-dev`, `sign-dev` e `independent-read-dev` | `name:` dos YAMLs no `develop`; capítulo 3.1 |
+| Nome visível padronizado dos workflows (`Factory - ...`) | Implementado e integrado para 9 dos 15 workflows (contagem de 2026-11-23, depois da retirada do `approve-dev.yml`); planejado para `build-scan-publish-dev`, `promote-dev`, `sign-dev` e `independent-read-dev`; `consumer-smoke-dev` e `cycle-observe-dev` também têm o nome antigo | `name:` dos YAMLs no `develop`; capítulo 3.1 |
 | Lock de versões de pacote das imagens | Planejado | não há `apko.lock.json` em `pipeline/`; capítulo 4.1 |
 
 Os workflows de conformidade, de inspeção e de saúde têm contrato testado no repositório;

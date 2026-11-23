@@ -289,81 +289,25 @@ class DigestsTests(unittest.TestCase):
                     catalog_unit.digests_of(members, bad)
 
 
-class UnitOfTheDigestsTests(unittest.TestCase):
-    def test_a_dispatch_without_a_unit_takes_the_unit_whose_members_are_the_names(self):
-        for unit, members in UNITS:
-            expected = [f'{name}={digest(index + 1)}' for index, name in enumerate(members)]
-            for name, text in (('catalog order', ' '.join(expected)), ('reversed', ' '.join(reversed(expected)))):
-                with self.subTest(unit=unit, text=name):
-                    self.assertEqual(catalog_unit.units_of(real, text), [(unit, members)])
-                    code, out, err = run_main(['digests', 'cli', '-', text], real)
-                    self.assertEqual((code, out, err), (0, ''.join(f'{item}\n' for item in expected), ''))
+class SeveralUnitsOfTheDigestsTests(unittest.TestCase):
+    """F-1 (#117): the digests of the members of two or more units.
 
-    def test_names_that_are_not_the_members_of_one_unit_are_refused(self):
-        # The id of this test is kept; the rule is now "of whole units", one or several.
-        # F-1 (#117, CL-12 recorte DEV §4.4): the names of a dispatch without a unit may be the
-        # members of several whole units, so "the members of two units" is no longer refused (see
-        # SeveralUnitsOfTheDigestsTests). A unit named in part still is.
+    Until #219, slice 1b-2, a dispatch that named no unit (``digests <cli> - <pairs>``) took the
+    members of several whole units: approve-dev.yml was its only caller, and the mode left with it.
+    What stays: the mode of one unit takes only its own members, and the units of a dispatch of
+    several are the whole units ``units validate`` returns.
+    """
+
+    def test_the_dispatch_without_a_unit_is_refused_as_a_name_that_is_not_a_unit(self):
         unit, members = PAIR
-        cases = {
-            'a member less': (text_of(members[:-1]), 'INCOMPLETE_UNIT'),
-            'a unit and a part of another': (text_of(members + OTHER[1][:-1]), 'INCOMPLETE_UNIT')
-            if len(OTHER[1]) > 1 else (text_of(members[:-1]), 'INCOMPLETE_UNIT'),
-            'a name outside the catalog': (text_of(members + (OUTSIDE,)), 'UNKNOWN_NAME'),
-            'only a name outside the catalog': (text_of((OUTSIDE,)), 'UNKNOWN_NAME'),
-            'no name': ('', 'the digests name no member'),
-            'a name twice': (f'{text_of(members)} {members[0]}={digest(9)}', 'more than once'),
-            'a pair without a digest': (f'{text_of(members[1:])} {members[0]}', 'a digest pair is not'),
-        }
-        for name, (text, reason) in cases.items():
-            with self.subTest(case=name):
-                with self.assertRaisesRegex(Refused, reason):
-                    catalog_unit.units_of(real, text)
+        both = members + OTHER[1]
+        for text in (text_of(members), text_of(both)):
+            with self.subTest(names=len(text.split())):
                 code, out, err = run_main(['digests', 'cli', '-', text], real)
                 self.assertEqual((code, out), (1, ''))
-                self.assertRegex(err, reason)
-
-    def test_a_malformed_dispatch_is_refused_before_the_cli_is_asked_anything(self):
-        for text in (f'{PAIR[1][0]}=x', f'$(id)={digest(1)}', f'{PAIR[1][0]}={digest(1)} {PAIR[1][0]}={digest(1)}', ''):
-            with self.subTest(text=text):
-                with self.assertRaises(Refused):
-                    catalog_unit.units_of(never, text)
-
-    def test_a_units_list_that_disagrees_with_units_validate_is_refused(self):
-        unit, members = PAIR
-
-        def without(code, document):
-            document['units'] = [item for item in document['units'] if item['unit_id'] != unit]
-            return code, document
-        with self.assertRaisesRegex(Refused, f'units list does not have the unit {unit}'):
-            catalog_unit.units_of(doctored(listing=without), text_of(members))
-
-
-class SeveralUnitsOfTheDigestsTests(unittest.TestCase):
-    """F-1 (#117): a dispatch without a unit may name the members of several whole units (§4.4)."""
-
-    def test_the_members_of_several_whole_units_are_taken_in_catalog_order(self):
-        every = [(unit, members) for unit, members in UNITS]
-        for name, chosen in (('two units', [PAIR, OTHER]), ('three units', every[:3]), ('the whole catalog', every)):
-            chosen = [item for item in every if item in chosen]             # catalog order
-            members = [member for _, names in chosen for member in names]
-            expected = [f'{member}={digest(index + 1)}' for index, member in enumerate(members)]
-            for order, text in (('catalog order', ' '.join(expected)), ('reversed', ' '.join(reversed(expected)))):
-                with self.subTest(units=name, text=order):
-                    self.assertEqual(catalog_unit.units_of(real, text), chosen)
-                    code, out, err = run_main(['digests', 'cli', '-', text], real)
-                    self.assertEqual((code, out, err), (0, ''.join(f'{item}\n' for item in expected), ''))
-
-    def test_a_unit_named_in_part_next_to_whole_units_is_refused(self):
-        unit, members = PAIR
-        for absent in OTHER[1]:
-            names = members + tuple(name for name in OTHER[1] if name != absent)
-            if len(names) == len(members):
-                continue                                                    # a unit of one member has no part
-            with self.subTest(absent=absent):
-                code, out, err = run_main(['digests', 'cli', '-', text_of(names)], real)
-                self.assertEqual((code, out), (1, ''))
-                self.assertIn('INCOMPLETE_UNIT', err)
+                self.assertEqual(err, f'catalog_unit: the unit must be one name matching {catalog_unit.NAME.pattern}, '
+                                      'one unit per release\n')
+        self.assertFalse(hasattr(catalog_unit, 'units_of'))
 
     def test_a_named_unit_still_takes_only_its_own_members(self):
         # ``digests <unit>`` is the mode of one unit, unchanged: the members of two units are refused.
@@ -373,8 +317,9 @@ class SeveralUnitsOfTheDigestsTests(unittest.TestCase):
         self.assertIn('not a member', err)
 
     def test_an_answer_of_units_validate_that_is_not_the_whole_units_asked_is_refused(self):
-        unit, members = PAIR
-        text = text_of(members + OTHER[1])
+        # The id of this test is kept; until #219 slice 1b-2 it asked units_of, the reader of the retired
+        # mode. The same answers of units validate are refused where whole units are read today.
+        text = f'{PAIR[0]} {OTHER[0]}'
 
         def one_unit_less(code, document):
             document['units'] = document['units'][:1]
@@ -390,7 +335,7 @@ class SeveralUnitsOfTheDigestsTests(unittest.TestCase):
         for name, change in (('a unit less', one_unit_less), ('other artifacts', other_artifacts), ('no unit', no_unit)):
             with self.subTest(answer=name):
                 with self.assertRaisesRegex(Refused, 'units validate did not return whole units for exactly'):
-                    catalog_unit.units_of(doctored(validation=change), text)
+                    catalog_unit.named_units(doctored(validation=change), text)
 
 
 class MembersOfUnitsTests(unittest.TestCase):
@@ -532,10 +477,8 @@ class AnyNumberOfMembersTests(unittest.TestCase):
                 self.assertEqual(catalog_unit.members_of(ask, unit), members)
                 self.assertEqual(run_main(['members', 'cli', unit], ask),
                                  (0, ''.join(f'{name}\n' for name in members), ''))
-                self.assertEqual(catalog_unit.units_of(ask, text), [(unit, members)])
-                for named in (unit, '-'):
-                    self.assertEqual(run_main(['digests', 'cli', named, text], ask),
-                                     (0, ''.join(f'{item}\n' for item in given), ''))
+                self.assertEqual(run_main(['digests', 'cli', unit, text], ask),
+                                 (0, ''.join(f'{item}\n' for item in given), ''))
 
     def test_a_unit_of_any_number_of_members_wants_exactly_its_members(self):
         ask = model(self.SIZES)
@@ -544,20 +487,10 @@ class AnyNumberOfMembersTests(unittest.TestCase):
             more = text_of(members + other[:1])
             with self.subTest(unit=unit, members=len(members), digests='a member of another unit more'):
                 self.assertEqual(run_main(['digests', 'cli', unit, more], ask)[:2], (1, ''))
-                # Without a unit named, the extra name is refused unless it is a whole unit by
-                # itself: then the names are two whole units (F-1, #117), in catalog order.
-                code, out, _ = run_main(['digests', 'cli', '-', more], ask)
-                if len(other) == 1:
-                    given = dict(pair.split('=') for pair in more.split())
-                    order = [name for _, names in self.SIZES for name in names if name in given]
-                    self.assertEqual((code, out), (0, ''.join(f'{name}={given[name]}\n' for name in order)))
-                else:
-                    self.assertEqual((code, out), (1, ''))
             for absent in members:
                 less = text_of([name for name in members if name != absent])
                 with self.subTest(unit=unit, members=len(members), without=absent):
                     self.assertEqual(run_main(['digests', 'cli', unit, less], ask)[:2], (1, ''))
-                    self.assertEqual(run_main(['digests', 'cli', '-', less], ask)[:2], (1, ''))
             for name in members[1:]:
                 with self.subTest(unit=unit, member_given_as_the_unit=name):
                     with self.assertRaisesRegex(Refused, f'{name} is a member of the unit {unit}, not a unit'):
@@ -590,7 +523,8 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(self.script('members', cli, unit), (0, ''.join(f'{name}\n' for name in members), ''))
                 expected = ''.join(f'{name}={digest(index + 1)}\n' for index, name in enumerate(members))
                 self.assertEqual(self.script('digests', cli, unit, text_of(members)), (0, expected, ''))
-                self.assertEqual(self.script('digests', cli, '-', text_of(members)), (0, expected, ''))
+                # The mode without a unit is gone (#219, slice 1b-2): '-' is not a unit.
+                self.assertEqual(self.script('digests', cli, '-', text_of(members))[:2], (1, ''))
         code, out, err = self.script('members', cli, OUTSIDE)
         self.assertEqual((code, out, err), (1, '', f'catalog_unit: {OUTSIDE} is not a unit of the catalog\n'))
 

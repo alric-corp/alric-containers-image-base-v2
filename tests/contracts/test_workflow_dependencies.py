@@ -286,7 +286,7 @@ class DependencyContractTests(unittest.TestCase):
     def test_the_hash_locked_installs_are_present_where_expected(self):
         # The contract above passes vacuously on a workflow with no install at all, so the jobs
         # that build the CLI or need the SDK are named here (lesson 3: the example is not the limit).
-        expected = {'promote-dev.yml': {BUILD_FILE, SDK_FILE}, 'approve-dev.yml': {BUILD_FILE, SDK_FILE},
+        expected = {'promote-dev.yml': {BUILD_FILE, SDK_FILE},
                     'release-register-dev.yml': {BUILD_FILE, SDK_FILE},
                     # #123: the build job and sign-dev install the pinned CLI to read the catalog.
                     'build-scan-publish-dev.yml': {BUILD_FILE, SDK_FILE}, 'sign-dev.yml': {BUILD_FILE},
@@ -371,11 +371,13 @@ class TokenContractTests(unittest.TestCase):
         # consumer-smoke-dev.yml (#210): one token, for the resolution and the registry password.
         # approve-policy-dev.yml (#219): one token per invocation of approve-by-policy (ready, approve); the
         # token of the pre-fetch is written by the step shared with promote-dev, counted there.
-        expected = {'promote-dev.yml': 5, 'approve-dev.yml': 1, 'release-register-dev.yml': 2, 'inspect-dev.yml': 3,
+        # approve-dev.yml (one token) was retired by #219, slice 1b-2: a name of the map must be a file.
+        expected = {'promote-dev.yml': 5, 'release-register-dev.yml': 2, 'inspect-dev.yml': 3,
                     'approve-policy-dev.yml': 2,
                     'health-collect-dev.yml': 3, 'independent-read-dev.yml': 1, 'cycle-observe-dev.yml': 1,
                     'consumer-smoke-dev.yml': 1,
                     'ki08-s3-conformance.yml': 1, 'ki10-ecr-conformance.yml': 1, 'ki11-ecr-model-conformance.yml': 1}
+        self.assertLessEqual(set(expected), {name for name, _ in _all_workflows()})
         for name, text in _all_workflows():
             try:
                 document = load(text)
@@ -479,14 +481,14 @@ class RuleTests(unittest.TestCase):
 class PythonVersionTests(unittest.TestCase):
     """#93 (Owner 2026-11-09, #28 6746714783, items 1 and 2): one Python, 3.15, in every workflow.
 
-    The eight operational workflows set up '3.15', and the matrix of ci.yml is ['3.15'] only, so its
-    single check is the job name with 3.15. ci.yml is outside the YAML subset of load(): it is read
-    as text, as the hosted/ tests read it.
+    The operational workflows (fourteen since #219, slice 1b-2) set up '3.15', and the matrix of
+    ci.yml is ['3.15'] only, so its single check is the job name with 3.15. ci.yml is outside the
+    YAML subset of load(): it is read as text, as the hosted/ tests read it.
     """
 
     VERSION = '3.15'
-    OPERATIONAL = ('approve-dev.yml', 'approve-policy-dev.yml', 'build-scan-publish-dev.yml', 'health-collect-dev.yml',
-                   'consumer-smoke-dev.yml', 'cycle-facts.yml', 'cycle-observe-dev.yml',
+    OPERATIONAL = ('approve-policy-dev.yml', 'build-scan-publish-dev.yml', 'health-collect-dev.yml',
+                   'consumer-smoke-dev.yml', 'cycle-dev.yml', 'cycle-facts.yml', 'cycle-observe-dev.yml',
                    'independent-read-dev.yml', 'inspect-dev.yml',
                    'ki08-s3-conformance.yml',
                    'ki10-ecr-conformance.yml', 'ki11-ecr-model-conformance.yml', 'promote-dev.yml',
