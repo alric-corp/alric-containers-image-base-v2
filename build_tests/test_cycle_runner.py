@@ -9,7 +9,11 @@ What is proven here, and how:
   whole chain for one unit and for a batch of two, and every stage that can fail makes the cycle HOLD with no
   later dispatch;
 * the guards: develop that moves, a destination in use, a rejected dispatch, a re-run of the same run, a
-  tampered evidence, a tampered input, a time budget that ends.
+  tampered evidence, a tampered input, a time budget that ends;
+* the continuity (cut 3a): a head of develop that advanced in the middle of the cycle is followed only when the
+  comparison proves a simple advance that changed inert paths only; every other case is a HOLD with its own code.
+  The fixtures of ``REAL_COMPARES`` are answers of the real API (compact: only the fields the runner reads) for
+  commits of this repository; the 824-commit answer is kept by its numbers, with the 300 files of the API cut.
 
 What is not proven: that the real HTTP reader and transport work against the real service, and what the
 real workflows do with these inputs. No network, no AWS, no real dispatch.
@@ -29,6 +33,7 @@ import re
 import subprocess
 import tempfile
 import time
+import types
 import unittest
 import zipfile
 
@@ -62,6 +67,13 @@ STAGE_OF = dict(zip(CHAIN_ORDER, runner.STAGES))
 REAL_RUN_NAME = ('build-scan-publish DEV ${{ inputs.unit }}${{ inputs.units }} window ${{ inputs.window }}')
 REAL_TITLE = 'build-scan-publish DEV python3-13 window dev-v2-cycle-r45206840659'
 REAL_TITLE_BEFORE = 'Build, scan and publish DEV (manual dispatch)'
+# Real answers of GET /compare/<base>...<head> (compact). code: the two commits of the cut-2 PR (7 files, 6 of them
+# consumed); docs: one commit of docs/technical only; behind: the same pair as code, read the other way round;
+# diverged: a PR branch against develop; big: the first commit against develop (the API cut the files at 300 and
+# the commits of the first page at 100: only the numbers are kept).
+REAL_COMPARES = json.loads(r'''{"behind": {"ahead_by": 0, "base": "5a5a75e67564acc274eb12622452f82e916aad3d", "behind_by": 2, "commits": [], "files": [], "merge_base": "f2b1fba91526f17b2aede6863bb7a6c29f1d7d03", "status": "behind", "total_commits": 0}, "big": {"ahead_by": 824, "base": "7d1a37979a6ec4fd1321f019d926b3c42caa79cb", "behind_by": 0, "commits": 100, "files": 300, "merge_base": "7d1a37979a6ec4fd1321f019d926b3c42caa79cb", "status": "ahead", "total_commits": 824}, "code": {"ahead_by": 2, "base": "f2b1fba91526f17b2aede6863bb7a6c29f1d7d03", "behind_by": 0, "commits": ["ceb764716c608a0b5f3f131ab8b97018ea7c990f", "5a5a75e67564acc274eb12622452f82e916aad3d"], "files": [{"filename": ".github/workflows/cycle-dev.yml", "status": "modified"}, {"filename": "build_tests/test_cycle_actions_adapter.py", "status": "modified"}, {"filename": "build_tests/test_cycle_runner.py", "status": "modified"}, {"filename": "docs/technical/03-workflows.md", "status": "modified"}, {"filename": "pipeline/scripts/cycle_actions_adapter.py", "status": "modified"}, {"filename": "pipeline/scripts/cycle_runner.py", "status": "modified"}, {"filename": "tests/contracts/test_cycle_dev_workflow.py", "status": "modified"}], "merge_base": "f2b1fba91526f17b2aede6863bb7a6c29f1d7d03", "status": "ahead", "total_commits": 2}, "div": {"ahead_by": 7, "base": "5a5a75e67564acc274eb12622452f82e916aad3d", "behind_by": 4, "commits": ["401a124586c5ebdc1fb5b50bd5e1a80d5b7fd10b", "e2e028ced52a81c03e97164333d67a8d0f7f64db", "5038b882d308102c6ed1b8ef64bcd48e2aa9080a", "dece17f26187b9e2787b22b95be99cf94a83ed16", "1863455ebe99cdf01be03eb144936269e4c9bc8c", "09dd269746241017f9ce6d9d078c2a0410b58ce6", "cf86becdb035caeeaf79c5ab409064e46a468920"], "files": [{"filename": "build_tests/test_route_select.py", "status": "added"}, {"filename": "pipeline/scripts/route_select.py", "status": "added"}], "merge_base": "3418a56a3673b1968289add96c621f95daf19cc6", "status": "diverged", "total_commits": 7}, "docs": {"ahead_by": 1, "base": "04414747c50a90a9bfe626b92418e341e219509b", "behind_by": 0, "commits": ["347e9f9f04e572027719a1efaecc24e2d624bf7c"], "files": [{"filename": "docs/technical/02-estrutura-do-repositorio.md", "status": "modified"}, {"filename": "docs/technical/03-workflows.md", "status": "modified"}, {"filename": "docs/technical/04-pipeline-e-scripts.md", "status": "modified"}, {"filename": "docs/technical/08-cadeia-dev.md", "status": "modified"}, {"filename": "docs/technical/README.md", "status": "modified"}], "merge_base": "04414747c50a90a9bfe626b92418e341e219509b", "status": "ahead", "total_commits": 1}}''')
+HEADS = [str(number) * 40 for number in range(1, 8)]
+HEAD_OF_BEHIND = 'f2b1fba91526f17b2aede6863bb7a6c29f1d7d03'  # the head asked for in the 'behind' answer
 
 
 def ask(arguments):
@@ -96,6 +108,25 @@ def now_text():
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
 
+def compare_body(base, head, commits, files, status='ahead', ahead=None, behind=0, total=None, merge_base=None):
+    """The answer of the compare endpoint in the shape of the real one (only what the runner reads)."""
+    ahead = len(commits) if ahead is None else ahead
+    return {'status': status, 'ahead_by': ahead, 'behind_by': behind,
+            'total_commits': ahead if total is None else total,
+            'base_commit': {'sha': base}, 'merge_base_commit': {'sha': merge_base or base},
+            'commits': [{'sha': sha} for sha in commits],
+            'files': [item if isinstance(item, dict) else {'filename': item, 'status': 'modified'} for item in files]}
+
+
+def real_body(name):
+    """One of REAL_COMPARES as the API answer the runner reads, with its base and head."""
+    item = REAL_COMPARES[name]
+    head = item['commits'][-1] if item['commits'] else HEAD_OF_BEHIND  # a read "the other way round" lists no commit
+    return item['base'], head, compare_body(
+        item['base'], head, item['commits'], item['files'], item['status'], item['ahead_by'],
+        item['behind_by'], item['total_commits'], item['merge_base'])
+
+
 class FakeGitHub:
     """Reads, dispatches and workflows of a simulated GitHub. It is both Reader and Transport.
 
@@ -118,6 +149,7 @@ class FakeGitHub:
         self.max_in_flight = 0
         self.title_lag, self.title_shown, self.lagged = 0, REAL_TITLE_BEFORE, {}
         self.fail_reads = {}
+        self.history, self.compares, self.sources = None, {}, {}
         texts = {name: (WORKFLOWS / name).read_text(encoding='utf-8') for name in CHAIN_ORDER}
         self.facts = {name: adapter.read_workflow(text, name) for name, text in texts.items()}
 
@@ -127,6 +159,9 @@ class FakeGitHub:
         base = f'/repos/{R}'
         if path == f'{base}/branches/develop':
             return 200, {'commit': {'sha': self.head}}
+        match = re.fullmatch(re.escape(base) + r'/compare/([0-9a-f]{40})\.\.\.([0-9a-f]{40})', path)
+        if match:
+            return self.compare(match[1], match[2])
         if path == '/user':
             return 403, {'message': 'Resource not accessible by integration'}
         match = re.fullmatch(re.escape(base) + r'/actions/workflows/([a-z0-9-]+\.yml)/runs', path)
@@ -158,6 +193,20 @@ class FakeGitHub:
                                  query)
             return 200, self.body(run)
         return 404, {'message': 'Not Found'}
+
+    def compare(self, old, new):
+        """The answer of the compare endpoint: an override, or the history ``[(sha, [paths of that commit])]``."""
+        if (old, new) in self.compares:
+            return self.compares[(old, new)]
+        shas = [sha for sha, _ in self.history or []]
+        if old not in shas or new not in shas:
+            return 404, {'message': 'Not Found'}
+        first, last = shas.index(old), shas.index(new)
+        if first >= last:
+            return 200, compare_body(old, new, [], [], 'identical' if first == last else 'behind', 0, first - last)
+        steps = self.history[first + 1:last + 1]
+        files = list(dict.fromkeys(path for _, paths in steps for path in paths))
+        return 200, compare_body(old, new, [sha for sha, _ in steps], files)
 
     def page(self, key, rows, query):
         size, start = query['per_page'], (query['page'] - 1) * query['per_page']
@@ -280,7 +329,8 @@ class FakeGitHub:
             promotion = self.runs.get(int(match[1])) if match else None
             return bool(promotion and promotion['workflow'] == 'promote-dev.yml'
                         and promotion['conclusion'] == 'success' and inputs['operation_sha'] == promotion['head_sha']
-                        and promotion['inputs']['release'] == inputs['release'] and inputs['source_sha'] == run['head_sha']
+                        and promotion['inputs']['release'] == inputs['release']
+                        and inputs['source_sha'] == self.sources.get(inputs['release']) == self.build_of(inputs['release'])['head_sha']
                         and sorted(inputs['units'].split()) == sorted(self.registered[inputs['release']])
                         and inputs['observe_promotion'] == 'true' and inputs['window'] == window
                         and inputs['config_sha256'] == config)
@@ -309,6 +359,7 @@ class FakeGitHub:
                 'digest': 'sha256:' + hashlib.sha256(data).hexdigest(), 'workflow_run': {'id': run['id'], 'head_sha': run['head_sha']}}
         elif workflow == 'release-register-dev.yml':
             self.registered[inputs['release']] = units
+            self.sources[inputs['release']] = self.build_of(inputs['release'])['head_sha']  # the release records it
         elif workflow == 'approve-policy-dev.yml':
             self.approved.add(inputs['release'])
         elif workflow == 'promote-dev.yml':
@@ -358,17 +409,22 @@ def make_cycle(github, names, tmp, clock=None, attempt=ATTEMPT, run_id=RUN_ID, j
     units = runner.resolve_units(ask, ' '.join(names))
     values, _ = runner.read_variables(VARIABLES)
     config = runner.config_sha256(PROMOTE_TEXT, window, values)
+    holder = []
     settings = dict(
         sha=SHA, window=window, config=config, op_id=runner.cycle_op_id(run_id, attempt), units=units,
         workflows=WORKFLOWS, reader=github, transport=github, fetcher=github,
-        journal=journal or adapter.FileJournal(Path(tmp) / 'journal'), authorize=runner.make_authorizer(context(attempt, run_id)),
-        run_id=run_id, attempt=attempt, sleep=clock.sleep, monotonic=clock.monotonic, poll_seconds=30,
-        out=Path(tmp) / 'record')
+        journal=journal or adapter.FileJournal(Path(tmp) / 'journal'), run_id=run_id, attempt=attempt,
+        sleep=clock.sleep, monotonic=clock.monotonic, poll_seconds=30, out=Path(tmp) / 'record')
     settings.update(over)
+    if 'authorize' not in settings:  # the one main() wires: it asks the cycle for the shas it proved
+        settings['authorize'] = runner.make_authorizer(context(attempt, run_id, settings['sha']),
+                                                       lambda: holder[0].shas())
     (Path(tmp) / 'journal').mkdir(exist_ok=True)
     (Path(tmp) / 'record').mkdir(exist_ok=True)
     github.expected = (window, config)
-    return runner.Cycle(**settings)
+    cycle = runner.Cycle(**settings)
+    holder.append(cycle)
+    return cycle
 
 
 def workflows_dispatched(github):
@@ -676,8 +732,9 @@ class ChainTests(unittest.TestCase):
                 github.head = OTHER_SHA
         github.after = move_after_the_registration
         github, _, record, _ = self.run_cycle(('alpha',), github)
+        # no comparison can be read in this simulation: an advance that is not proven is a HOLD (cut 3a)
         self.assertEqual((record['outcome'], record['hold']['code'], record['hold']['stage']),
-                         ('HOLD', 'DEVELOP_MOVED', 'consumer_smoke'))
+                         ('HOLD', 'DEVELOP_MOVED_NOT_READ', 'consumer_smoke'))
         self.assertEqual(workflows_dispatched(github), list(CHAIN_ORDER[:3]))
 
     def test_develop_that_moves_while_a_dispatch_leaves_is_a_hold_and_nothing_later_is_sent(self):
@@ -689,7 +746,8 @@ class ChainTests(unittest.TestCase):
 
     def test_develop_that_moved_before_the_first_dispatch_dispatches_nothing(self):
         github, _, record, _ = self.run_cycle(('alpha',), FakeGitHub(head=OTHER_SHA))
-        self.assertEqual((record['outcome'], record['hold']['code'], github.dispatches), ('HOLD', 'DEVELOP_MOVED', []))
+        self.assertEqual((record['outcome'], record['hold']['code'], github.dispatches),
+                         ('HOLD', 'DEVELOP_MOVED_NOT_READ', []))
 
     def test_an_unreadable_develop_head_is_a_hold(self):
         github = FakeGitHub()
@@ -1160,6 +1218,446 @@ class CutTwoTests(unittest.TestCase):
             with self.subTest(text=text):
                 with self.assertRaises(runner.Refused):
                     runner.resolve_units(many, text)
+
+
+def run_cycle(github, names=('alpha',), **over):
+    """One cycle against the simulated GitHub: (github, cycle, record, record as written)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cycle = make_cycle(github, names, tmp, **over)
+        with contextlib.redirect_stdout(io.StringIO()):
+            record = cycle.run()
+        written = json.loads((Path(tmp) / 'record/cycle-record.json').read_text(encoding='utf-8'))
+    return github, cycle, record, written
+
+
+def advance_after(github, workflow, head, nth=1):
+    """develop moves to ``head`` when the nth run of ``workflow`` finishes (before the next dispatch)."""
+    real, seen = github.after, {'runs': 0}
+
+    def after(run, inputs, name, units):
+        real(run, inputs, name, units)
+        if name == workflow:
+            seen['runs'] += 1
+            if seen['runs'] == nth:
+                github.head = head
+    github.after = after
+
+
+def advance_after_every_run(github, heads):
+    """develop moves to the next of ``heads`` each time a run finishes."""
+    real, left = github.after, list(heads)
+
+    def after(run, inputs, name, units):
+        real(run, inputs, name, units)
+        if left:
+            github.head = left.pop(0)
+    github.after = after
+
+
+def compares_read(github):
+    return [path for path, _ in github.reads if '/compare/' in path]
+
+
+class ContinuityTests(unittest.TestCase):
+    """#239 cut 3a: develop that advances in the middle of a cycle is followed only on proof, never on a guess."""
+
+    BASE, HEAD = SHA, HEADS[0]
+
+    def good(self, **over):
+        return compare_body(self.BASE, self.HEAD, [self.HEAD], ['docs/a.md'], **over)
+
+    def judge(self, body):
+        return runner.judge_compare(body, self.BASE, self.HEAD)
+
+    def code_of(self, body):
+        with self.assertRaises(runner.Hold) as held:
+            self.judge(body)
+        return held.exception.code
+
+    # -- the closed list
+    def test_the_inert_paths_are_a_closed_list_and_everything_else_is_consumed(self):
+        for path in ('docs/technical/03-workflows.md', 'docs/engineering/x.md', 'docs/a/b/c.png', 'AGENTS.md',
+                     'CONTRIBUTING.md', 'CONTRIBUTORS.md'):
+            with self.subTest(inert=path):
+                self.assertTrue(runner.is_inert(path))
+        for path in ('README.md', '.github/workflows/sign-dev.yml', '.github/workflows/cycle-dev.yml',
+                     'pipeline/scripts/cycle_runner.py', 'pipeline/distroless/python.yaml', 'policies/promotion/DEV.json',
+                     'src/distroless_factory/cli.py', 'tools/smoke/python3-13/Dockerfile', 'tools/smoke/java/README.md',
+                     'tests/contracts/test_x.py', 'build_tests/test_x.py', 'hosted/x.py', 'infra/x.tf', 'handoff/README.md',
+                     'pyproject.toml', 'setup.py', runner.CONSUMED_DOCUMENT, 'docs', 'docs/', 'docsx/a.md', 'Docs/a.md',
+                     'docs/../pipeline/x.py', '/docs/a.md', 'docs//a.md', 'docs\\a.md', 'sub/AGENTS.md', 'AGENTS.md.py',
+                     '', None, 7):
+            with self.subTest(consumed=path):
+                self.assertFalse(runner.is_inert(path))
+
+    def test_what_the_chain_reads_is_not_in_the_inert_list(self):
+        """The contract file that promote-dev.yml hashes, and the readme that pyproject.toml reads, are named by the
+        real files: if either stops being read, this test says the list can be reviewed."""
+        promote = PROMOTE_TEXT
+        self.assertIn(runner.CONSUMED_DOCUMENT, promote)
+        self.assertIn('readme = "README.md"', (ROOT / 'pyproject.toml').read_text(encoding='utf-8'))
+        self.assertFalse(runner.is_inert('README.md'))
+        for workflow in CHAIN_ORDER + ('cycle-dev.yml',):
+            self.assertFalse(runner.is_inert(f'.github/workflows/{workflow}'))
+
+    # -- the comparison, on real answers of the API
+    def test_a_real_docs_only_advance_is_proven(self):
+        base, head, body = real_body('docs')
+        proof = runner.judge_compare(body, base, head)
+        self.assertEqual((proof['commits'], proof['files'], proof['base'], proof['head']), (1, 5, base, head))
+        self.assertEqual(proof['inert_paths'], sorted(item['filename'] for item in REAL_COMPARES['docs']['files']))
+        self.assertTrue(all(runner.is_inert(path) for path in proof['inert_paths']))
+
+    def test_a_real_advance_that_touches_code_is_a_hold_that_names_the_consumed_paths(self):
+        base, head, body = real_body('code')
+        with self.assertRaises(runner.Hold) as held:
+            runner.judge_compare(body, base, head)
+        hold = held.exception
+        self.assertEqual(hold.code, 'DEVELOP_MOVED_CONSUMED')
+        self.assertEqual((hold.evidence['consumed_count'], hold.evidence['files']), (6, 7))
+        self.assertIn('.github/workflows/cycle-dev.yml', hold.evidence['consumed_paths'])
+        self.assertIn('pipeline/scripts/cycle_runner.py', hold.evidence['consumed_paths'])
+        self.assertNotIn('docs/technical/03-workflows.md', hold.evidence['consumed_paths'])
+
+    def test_a_real_rewrite_or_a_real_move_back_is_not_a_simple_advance(self):
+        for name, status, behind in (('div', 'diverged', 4), ('behind', 'behind', 2)):
+            with self.subTest(case=name):
+                base, head, body = real_body(name)
+                with self.assertRaises(runner.Hold) as held:
+                    runner.judge_compare(body, base, head)
+                self.assertEqual(held.exception.code, 'DEVELOP_MOVED_NOT_AHEAD')
+                self.assertEqual((held.exception.evidence['status'], held.exception.evidence['behind_by']),
+                                 (status, behind))
+
+    def test_the_real_answer_the_api_cut_is_a_hold_by_size_and_a_cut_list_is_a_hold_even_when_all_inert(self):
+        big = REAL_COMPARES['big']
+        self.assertEqual((big['total_commits'], big['commits'], big['files']), (824, 100, 300))
+        shas = [f'{number:040x}' for number in range(1, big['commits'] + 1)]
+        body = compare_body(big['base'], shas[-1], shas, [f'docs/{n}.md' for n in range(big['files'])],
+                            ahead=big['ahead_by'], total=big['total_commits'])
+        with self.assertRaises(runner.Hold) as held:
+            runner.judge_compare(body, big['base'], shas[-1])
+        self.assertEqual(held.exception.code, 'DEVELOP_MOVED_TOO_LARGE')
+        for count, code in ((299, None), (300, 'DEVELOP_MOVED_INCOMPLETE'), (301, 'DEVELOP_MOVED_INCOMPLETE')):
+            with self.subTest(files=count):
+                body = compare_body(self.BASE, self.HEAD, [self.HEAD], [f'docs/{n}.md' for n in range(count)])
+                if code is None:
+                    self.assertEqual(self.judge(body)['files'], 299)
+                else:
+                    self.assertEqual(self.code_of(body), code)
+
+    # -- every shape that is not a proof
+    def test_an_answer_that_is_not_of_the_shape_is_not_read(self):
+        good = self.good()
+        for name, body in {'none': None, 'list': [], 'empty': {}, 'text status': dict(good, status=1),
+                           'no files': {k: v for k, v in good.items() if k != 'files'},
+                           'files not a list': dict(good, files='docs/a.md'), 'no commits': dict(good, commits=None),
+                           'bool count': dict(good, ahead_by=True), 'text count': dict(good, total_commits='1'),
+                           'negative count': dict(good, behind_by=-1), 'no base': dict(good, base_commit=None),
+                           'no merge base': dict(good, merge_base_commit=[])}.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.code_of(body), 'DEVELOP_MOVED_NOT_READ')
+        self.assertEqual(self.judge(good)['inert_paths'], ['docs/a.md'])
+
+    def test_anything_but_a_simple_advance_of_the_start_sha_is_not_ahead(self):
+        for name, body in {
+            'identical': self.good(status='identical'), 'behind': self.good(status='behind'),
+            'diverged': self.good(status='diverged'), 'behind by one': self.good(behind=1),
+            'ahead differs from the total': self.good(ahead=2, total=1),
+            'no commit ahead': compare_body(self.BASE, self.HEAD, [], [], ahead=0),
+            'other merge base': self.good(merge_base=OTHER_SHA),
+            'other base': dict(self.good(), base_commit={'sha': OTHER_SHA})}.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.code_of(body), 'DEVELOP_MOVED_NOT_AHEAD')
+
+    def test_more_than_the_limit_of_commits_is_too_large_and_the_limit_itself_is_not(self):
+        def many(count):
+            shas = [f'{number:040x}' for number in range(1, count)] + [self.HEAD]
+            return compare_body(self.BASE, self.HEAD, shas, ['docs/a.md'])
+        self.assertEqual(runner.MAX_ADVANCE_COMMITS, 50)
+        self.assertEqual(self.judge(many(50))['commits'], 50)
+        self.assertEqual(self.code_of(many(51)), 'DEVELOP_MOVED_TOO_LARGE')
+
+    def test_a_list_that_is_not_whole_is_incomplete(self):
+        good = self.good()
+        for name, body in {
+            'fewer commits listed than the total': compare_body(self.BASE, self.HEAD, [self.HEAD], ['docs/a.md'],
+                                                                ahead=2, total=2),
+            'the last commit is not the head': compare_body(self.BASE, self.HEAD, [OTHER_SHA], ['docs/a.md']),
+            'a sha that is not a sha': compare_body(self.BASE, self.HEAD, ['not-a-sha', self.HEAD], ['docs/a.md']),
+            'a commit that is not an object': dict(good, commits=['x']),
+            'a file without a name': dict(good, files=[{'status': 'modified'}]),
+            'a file that is not an object': dict(good, files=['docs/a.md']),
+            'a rename without its old name': dict(good, files=[{'filename': 'docs/a.md', 'status': 'renamed'}]),
+            'an old name that is not text': dict(good, files=[{'filename': 'docs/a.md', 'previous_filename': 7}])}.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.code_of(body), 'DEVELOP_MOVED_INCOMPLETE')
+
+    def test_a_rename_counts_by_both_names(self):
+        move_in = compare_body(self.BASE, self.HEAD, [self.HEAD], [
+            {'filename': 'docs/moved.md', 'previous_filename': 'pipeline/scripts/cycle_runner.py', 'status': 'renamed'}])
+        with self.assertRaises(runner.Hold) as held:
+            self.judge(move_in)
+        self.assertEqual((held.exception.code, held.exception.evidence['consumed_paths']),
+                         ('DEVELOP_MOVED_CONSUMED', ['pipeline/scripts/cycle_runner.py']))
+        move_out = compare_body(self.BASE, self.HEAD, [self.HEAD], [
+            {'filename': 'src/new.py', 'previous_filename': 'docs/old.md', 'status': 'renamed'}])
+        self.assertEqual(self.code_of(move_out), 'DEVELOP_MOVED_CONSUMED')
+        inside = compare_body(self.BASE, self.HEAD, [self.HEAD], [
+            {'filename': 'docs/b.md', 'previous_filename': 'docs/a.md', 'status': 'renamed'}])
+        self.assertEqual(self.judge(inside)['inert_paths'], ['docs/a.md', 'docs/b.md'])
+
+    # -- the cycle that follows develop
+    def test_a_docs_only_advance_in_the_middle_is_followed_and_the_chain_of_shas_is_recorded(self):
+        head = HEADS[0]
+        github = FakeGitHub()
+        github.history = [(SHA, []), (head, ['docs/technical/03-workflows.md', 'AGENTS.md'])]
+        advance_after(github, 'release-register-dev.yml', head)
+        github, cycle, record, written = run_cycle(github)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual(written, record)
+        self.assertEqual([entry['sha'] for entry in record['stages']], [SHA] * 3 + [head] * 4)
+        self.assertEqual([run['head_sha'] for run in github.runs.values()], [SHA] * 3 + [head] * 4)
+        proof = record['continuity']
+        self.assertEqual((proof['initial_sha'], proof['build_sha'], record['cycle']['source_sha']), (SHA, SHA, SHA))
+        self.assertEqual(len(proof['advances']), 1)
+        advance = proof['advances'][0]
+        self.assertEqual({key: advance[key] for key in ('base', 'head', 'commits', 'files', 'previous', 'before_stage')},
+                         {'base': SHA, 'head': head, 'commits': 1, 'files': 2, 'previous': SHA,
+                          'before_stage': 'consumer_smoke'})
+        self.assertEqual(advance['inert_paths'], ['AGENTS.md', 'docs/technical/03-workflows.md'])
+        self.assertIn('every path inert', advance['reason'])
+        self.assertEqual(compares_read(github), [f'/repos/{R}/compare/{SHA}...{head}'])
+        # one page of 100 commits (the default of 30 would cut a list of up to 50): the limit is read whole
+        self.assertEqual([query for path, query in github.reads if '/compare/' in path], [{'per_page': 100}])
+        inputs = {path: item['body']['inputs'] for path, item in zip(CHAIN_ORDER, github.dispatches)}
+        self.assertEqual(inputs['independent-read-dev.yml']['source_sha'], SHA)
+        self.assertEqual(inputs['independent-read-dev.yml']['sha'], head)
+        self.assertEqual(inputs['independent-read-dev.yml']['operation_sha'], head)
+
+    def test_the_source_sha_of_a_registered_release_never_changes(self):
+        head = HEADS[0]
+        github = FakeGitHub()
+        github.history = [(SHA, []), (head, ['docs/a.md'])]
+        advance_after(github, CHAIN_ORDER[0], head)
+        github, cycle, record, _ = run_cycle(github)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        build = github.runs[int(record['stages'][0]['run_id'])]
+        release = f"r{build['id']}-a1"
+        self.assertEqual((build['head_sha'], github.sources[release], cycle.build_sha), (SHA, SHA, SHA))
+        self.assertEqual(len(github.dispatches), 7)
+        self.assertEqual([entry['sha'] for entry in record['stages']], [SHA] + [head] * 6)
+        # the release was registered once, at the sha of the build, and every later stage names that sha as source
+        self.assertEqual(list(github.sources), [release])
+
+    def test_an_advance_before_the_build_is_followed_and_the_build_is_of_the_new_head(self):
+        head = HEADS[0]
+        github = FakeGitHub(head=head)
+        github.history = [(SHA, []), (head, ['docs/a.md'])]
+        github, cycle, record, _ = run_cycle(github)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual(record['continuity']['advances'][0]['before_stage'], 'build')
+        self.assertEqual((record['continuity']['initial_sha'], record['continuity']['build_sha']), (SHA, head))
+        self.assertEqual(github.dispatches[0]['body']['inputs']['sha'], head)
+        build = github.runs[int(record['stages'][0]['run_id'])]
+        self.assertEqual((build['head_sha'], github.sources[f"r{build['id']}-a1"]), (head, head))
+        self.assertEqual({entry['sha'] for entry in record['stages']}, {head})
+        self.assertEqual(github.dispatches[-1]['body']['inputs']['source_sha'], head)
+
+    def test_several_advances_in_one_cycle_are_each_proven_against_the_start_and_the_last_head(self):
+        github = FakeGitHub()
+        github.history = [(SHA, []), (HEADS[0], ['docs/a.md']), (HEADS[1], ['AGENTS.md']), (HEADS[2], ['docs/b/c.md'])]
+        for workflow, head in (('build-scan-publish-dev.yml', HEADS[0]), ('sign-dev.yml', HEADS[1]),
+                               ('release-register-dev.yml', HEADS[2])):
+            advance_after(github, workflow, head)
+        github, cycle, record, _ = run_cycle(github)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        advances = record['continuity']['advances']
+        self.assertEqual([(a['previous'], a['head'], a['base'], a['commits']) for a in advances],
+                         [(SHA, HEADS[0], SHA, 1), (HEADS[0], HEADS[1], SHA, 2), (HEADS[1], HEADS[2], SHA, 3)])
+        self.assertEqual([a['before_stage'] for a in advances], ['sign', 'register', 'consumer_smoke'])
+        self.assertEqual([entry['sha'] for entry in record['stages']], [SHA, HEADS[0], HEADS[1], HEADS[2], HEADS[2],
+                                                                       HEADS[2], HEADS[2]])
+        self.assertEqual(compares_read(github), [
+            f'/repos/{R}/compare/{SHA}...{HEADS[0]}',
+            f'/repos/{R}/compare/{SHA}...{HEADS[1]}', f'/repos/{R}/compare/{HEADS[0]}...{HEADS[1]}',
+            f'/repos/{R}/compare/{SHA}...{HEADS[2]}', f'/repos/{R}/compare/{HEADS[1]}...{HEADS[2]}'])
+
+    def test_a_cycle_whose_develop_does_not_move_reads_no_comparison(self):
+        github, _, record, _ = run_cycle(FakeGitHub())
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual((compares_read(github), record['continuity']['advances']), ([], []))
+        self.assertEqual({entry['sha'] for entry in record['stages']}, {SHA})
+
+    def test_an_advance_that_touches_what_the_chain_consumes_holds_the_cycle_before_the_next_dispatch(self):
+        head = HEADS[0]
+        for path in ('.github/workflows/sign-dev.yml', '.github/workflows/cycle-dev.yml', 'pipeline/scripts/x.py',
+                     'pipeline/distroless/python.yaml', 'policies/promotion/DEV.json', 'src/distroless_factory/cli.py',
+                     'tools/smoke/python3-13/Dockerfile', 'tests/contracts/test_x.py', 'build_tests/test_x.py',
+                     'hosted/x.py', 'infra/x.tf', 'README.md', 'pyproject.toml', 'setup.py', 'handoff/README.md',
+                     runner.CONSUMED_DOCUMENT):
+            with self.subTest(path=path):
+                github = FakeGitHub()
+                github.history = [(SHA, []), (head, ['docs/a.md', path])]
+                advance_after(github, 'release-register-dev.yml', head)
+                github, cycle, record, written = run_cycle(github)
+                self.assertEqual((record['outcome'], record['hold']['code'], record['hold']['stage']),
+                                 ('HOLD', 'DEVELOP_MOVED_CONSUMED', 'consumer_smoke'))
+                self.assertEqual(workflows_dispatched(github), list(CHAIN_ORDER[:3]))
+                evidence = record['hold']['evidence']
+                self.assertEqual((evidence['base'], evidence['head'], evidence['consumed_paths']), (SHA, head, [path]))
+                self.assertEqual(record['continuity']['advances'], [])
+                self.assertEqual(written['hold'], record['hold'])
+                self.assertEqual(github.sources, {f"r{record['stages'][0]['run_id']}-a1": SHA})
+
+    def test_a_consumed_change_in_a_later_advance_holds_even_when_the_first_was_inert(self):
+        github = FakeGitHub()
+        github.history = [(SHA, []), (HEADS[0], ['docs/a.md']), (HEADS[1], ['policies/promotion/DEV.json'])]
+        advance_after(github, 'build-scan-publish-dev.yml', HEADS[0])
+        advance_after(github, 'sign-dev.yml', HEADS[1])
+        github, _, record, _ = run_cycle(github)
+        self.assertEqual((record['hold']['code'], record['hold']['stage']), ('DEVELOP_MOVED_CONSUMED', 'register'))
+        self.assertEqual(len(record['continuity']['advances']), 1)
+        self.assertEqual(workflows_dispatched(github), list(CHAIN_ORDER[:2]))
+
+    def test_the_real_pairs_of_commits_through_the_cycle(self):
+        cases = {'docs': ('COMPLETE', None), 'code': ('HOLD', 'DEVELOP_MOVED_CONSUMED'),
+                 'behind': ('HOLD', 'DEVELOP_MOVED_NOT_AHEAD'), 'div': ('HOLD', 'DEVELOP_MOVED_NOT_AHEAD')}
+        for name, (outcome, code) in cases.items():
+            with self.subTest(pair=name):
+                base, head, body = real_body(name)
+                github = FakeGitHub(head=head)
+                github.compares[(base, head)] = (200, body)
+                github, cycle, record, _ = run_cycle(github, sha=base)
+                self.assertEqual(record['outcome'], outcome, record['hold'])
+                if code:
+                    self.assertEqual((record['hold']['code'], record['hold']['stage'], github.dispatches),
+                                     (code, 'build', []))
+                else:
+                    self.assertEqual((record['continuity']['initial_sha'], record['continuity']['build_sha']), (base, head))
+                    self.assertEqual(record['cycle']['source_sha'], base)
+
+    def test_a_head_that_cannot_be_compared_is_a_hold_not_a_guess(self):
+        head = HEADS[0]
+        for name, answer in {'not found': (404, {'message': 'Not Found'}), 'server error': (500, {}),
+                             'no body': (200, None), 'not an object': (200, []), 'empty object': (200, {}),
+                             'forbidden': (403, {'message': 'Resource not accessible by integration'})}.items():
+            with self.subTest(answer=name):
+                github = FakeGitHub(head=head)
+                github.compares[(SHA, head)] = answer
+                github, _, record, _ = run_cycle(github)
+                self.assertEqual((record['hold']['code'], github.dispatches), ('DEVELOP_MOVED_NOT_READ', []))
+        github = FakeGitHub(head=head)
+        original = github.get
+
+        def broken(path, query):
+            if '/compare/' in path:
+                raise OSError('no route')
+            return original(path, query)
+        github.get = broken
+        github, _, record, _ = run_cycle(github)
+        self.assertEqual((record['hold']['code'], github.dispatches), ('DEVELOP_MOVED_NOT_READ', []))
+        self.assertIn('OSError', record['hold']['detail'])
+
+    def test_a_rewrite_of_the_head_the_cycle_was_at_is_not_followed_even_when_the_start_is_still_its_ancestor(self):
+        github = FakeGitHub()
+        github.history = [(SHA, []), (HEADS[0], ['docs/a.md']), (HEADS[1], ['docs/b.md'])]
+        github.compares[(HEADS[0], HEADS[1])] = (200, compare_body(
+            HEADS[0], HEADS[1], [HEADS[1]], ['docs/b.md'], 'diverged', ahead=1, behind=1, merge_base=SHA))
+        advance_after(github, 'build-scan-publish-dev.yml', HEADS[0])
+        advance_after(github, 'sign-dev.yml', HEADS[1])
+        github, _, record, _ = run_cycle(github)
+        self.assertEqual((record['hold']['code'], record['hold']['stage']), ('DEVELOP_MOVED_NOT_AHEAD', 'register'))
+        self.assertEqual(record['hold']['evidence']['base'], HEADS[0])
+        self.assertEqual(len(record['continuity']['advances']), 1)
+
+    def test_a_head_back_at_the_start_sha_after_an_advance_is_not_followed(self):
+        github = FakeGitHub()
+        github.history = [(SHA, []), (HEADS[0], ['docs/a.md'])]
+        advance_after(github, 'build-scan-publish-dev.yml', HEADS[0])
+        advance_after(github, 'sign-dev.yml', SHA)
+        github, _, record, _ = run_cycle(github)
+        self.assertEqual((record['hold']['code'], record['hold']['stage']), ('DEVELOP_MOVED_NOT_AHEAD', 'register'))
+        self.assertEqual(workflows_dispatched(github), list(CHAIN_ORDER[:2]))
+
+    def test_the_cycle_follows_at_most_six_advances(self):
+        self.assertEqual(runner.MAX_ADVANCES, 6)
+        github = FakeGitHub()
+        github.history = [(SHA, [])] + [(head, [f'docs/{index}.md']) for index, head in enumerate(HEADS)]
+        advance_after_every_run(github, HEADS[:6])
+        github, _, record, _ = run_cycle(github)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual(len(record['continuity']['advances']), 6)
+        github = FakeGitHub()
+        github.history = [(SHA, [])] + [(head, [f'docs/{index}.md']) for index, head in enumerate(HEADS)]
+        advance_after_every_run(github, HEADS)
+        github, _, record, _ = run_cycle(github, ('alpha', 'beta'))
+        self.assertEqual((record['hold']['code'], record['hold']['stage']), ('DEVELOP_MOVED_LIMIT', 'promote'))
+        self.assertEqual(len(record['continuity']['advances']), 6)
+        self.assertEqual(len(github.dispatches), 7)
+
+    def test_evidence_of_another_sha_is_refused_after_an_advance(self):
+        head = HEADS[0]
+        github = FakeGitHub(head=head)
+        github.history = [(SHA, []), (head, ['docs/a.md'])]
+        real = github.after
+
+        def stale(run, inputs, workflow, units):
+            real(run, inputs, workflow, units)
+            if workflow == CHAIN_ORDER[0]:
+                for artifact in github.artifacts.values():
+                    artifact['workflow_run']['head_sha'] = SHA  # the evidence of a build of the start sha
+        github.after = stale
+        github, _, record, _ = run_cycle(github)
+        self.assertEqual((record['hold']['code'], record['hold']['stage']), ('AMBIGUOUS', 'build'))
+        self.assertIn('of another origin', record['hold']['detail'])
+        self.assertEqual(workflows_dispatched(github), [CHAIN_ORDER[0]])
+
+    def test_a_release_or_a_digest_of_another_cycle_is_still_refused_after_an_advance(self):
+        head = HEADS[0]
+        github = FakeGitHub()
+        github.history = [(SHA, []), (head, ['docs/a.md'])]
+        advance_after(github, CHAIN_ORDER[0], head)
+        github.evidence_edit = lambda files: files['alpha.json'].update(read_back_digest='sha256:' + '0' * 64,
+                                                                         read_back_matches=False)
+        github, _, record, _ = run_cycle(github)
+        self.assertEqual((record['hold']['code'], record['hold']['stage']), ('EVIDENCE_NOT_READ_BACK', 'build'))
+        self.assertEqual(workflows_dispatched(github), [CHAIN_ORDER[0]])
+
+    def test_the_authorizer_answers_yes_only_for_the_proven_head_and_the_build_origin(self):
+        state = {'shas': (HEADS[0], SHA)}
+        authorize = runner.make_authorizer(context(), lambda: state['shas'])
+
+        def dispatch(**over):
+            return dict({'key': 'k' * 64, 'repository': R, 'workflow': 'sign-dev.yml', 'destination': 'DEV',
+                         'source_sha': SHA, 'workflow_sha': HEADS[0]}, **over)
+        self.assertEqual(authorize(dispatch()), {'authorized': True, 'key': 'k' * 64})
+        for field, value in (('workflow_sha', SHA), ('workflow_sha', OTHER_SHA), ('source_sha', HEADS[0]),
+                             ('source_sha', OTHER_SHA)):
+            with self.subTest(field=field, value=value[:4]):
+                self.assertIsNone(authorize(dispatch(**{field: value})))
+        state['shas'] = (HEADS[1], SHA)  # the cycle accepted the next head: the old one is no longer authorized
+        self.assertIsNone(authorize(dispatch()))
+        self.assertEqual(authorize(dispatch(workflow_sha=HEADS[1]))['authorized'], True)
+        self.assertEqual(runner.Cycle.shas(types.SimpleNamespace(current=HEADS[1], build_sha=None)), (HEADS[1], HEADS[1]))
+        self.assertEqual(runner.Cycle.shas(types.SimpleNamespace(current=HEADS[1], build_sha=SHA)), (HEADS[1], SHA))
+
+    def test_the_command_follows_a_proven_advance_and_stops_on_a_consumed_one(self):
+        head = HEADS[0]
+        for paths, status, outcome in ((['docs/a.md'], 0, 'COMPLETE'), (['pipeline/scripts/cycle_runner.py'], 3, 'HOLD')):
+            with self.subTest(paths=paths):
+                github = FakeGitHub(head=head)
+                github.history = [(SHA, []), (head, paths)]
+                window = runner.cycle_window(RUN_ID)
+                github.expected = (window, bash_config_sha256(window))
+                code, out, err, record, summary = CommandTests.invoke(None, github)
+                self.assertEqual((code, record['outcome']), (status, outcome), err)
+                if status:
+                    self.assertIn('DEVELOP_MOVED_CONSUMED', err + json.dumps(record))
+                    self.assertEqual(github.dispatches, [])
+                else:
+                    self.assertEqual(record['continuity']['advances'][0]['head'], head)
+                    self.assertIn('develop advanced', out)
 
 
 if __name__ == '__main__':

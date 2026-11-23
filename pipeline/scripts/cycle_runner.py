@@ -37,11 +37,32 @@ What it generates, so that nobody types it (#239):
 
 Rules, each with the mechanism that holds it and what it does not cover:
 
-* One commit per cycle. The ``sha`` of every dispatch is the sha the cycle started at. Before each dispatch the
-  runner reads the head of ``develop``; if it moved the cycle stops with HOLD ``DEVELOP_MOVED`` (the adapter
-  reads it again and refuses a dispatch whose ``sha`` is not the head). Releasing the head between steps is the
-  next cut. Not covered: a push between that read and the dispatch; the workflows compare ``sha`` with their own
-  ``GITHUB_SHA`` and refuse.
+* The commit of a dispatch is the head of ``develop`` at that moment, and only a proven head. Every workflow of the
+  chain runs the file of the ref it was dispatched on and refuses a ``sha`` that is not the head of that ref
+  (``sha == GITHUB_SHA``); a dispatch cannot pin an older commit. So when ``develop`` moves in the middle of the
+  cycle the next stages run on the new head, and the cycle goes on only when it is proven, by the API, that nothing
+  the cycle consumes changed: (1) the sha the cycle started at is the base of the new head (``compare`` says
+  ``ahead``, ``behind_by`` 0, same base and merge base, no rewrite; and, after a first advance, the last accepted
+  head is an ancestor too); (2) the list of changed files is whole (the API shows at most 300, so 300 or more is
+  a HOLD, and the commits listed are exactly ``total_commits``, the last one the new head, at most 50); (3) every
+  changed file, and the old name of every renamed one, is in the closed list of inert paths: ``docs/`` except
+  ``docs/engineering/contrato-composicao-cli-cl-09.md`` (the promotion hashes it into the attestation), and the
+  files ``AGENTS.md``, ``CONTRIBUTING.md`` and ``CONTRIBUTORS.md`` of the root. Everything else is consumed
+  (workflows, ``pipeline/``, ``src/`` and ``setup.py``/``pyproject.toml``, ``policies/``, ``tools/``, ``infra/``,
+  ``hosted/``, the tests and ``README.md``, which ``pyproject.toml`` reads) and holds the cycle. The comparison is
+  always against the sha the cycle started at, so every stage ran on consumed files equal to the ones the runner
+  itself read (its installed CLI, catalog, workflow files and the ``promote-dev.yml`` of the hash). Anything not
+  proven is a HOLD with its own code (``DEVELOP_MOVED_NOT_READ``, ``_NOT_AHEAD``, ``_TOO_LARGE``,
+  ``_INCOMPLETE``, ``_CONSUMED``, ``_LIMIT``) and the data of the comparison. At most six heads are accepted per
+  cycle. The adapter reads the head again before the dispatch and refuses one whose ``sha`` is not the head. Not
+  covered: a push between that read and the dispatch (the workflows refuse it with ``sha == GITHUB_SHA``) and a
+  consumer of an inert path that this reading of the repository did not find.
+* The two commits of the chain. ``source_sha`` is the build origin: the ``head_sha`` of the build run, which is
+  the head the build was dispatched at. It is what the release records, what ``sign``, ``release-register`` and
+  ``approve-policy`` read from the build run, and what the independent read compares (``source_sha`` input equal
+  to the ``head_sha`` of the build, not to the ``sha`` of its own stage). Once the build ran it never changes: the
+  later stages name it as ``source_sha`` and the adapter checks it against the build run. The ``sha`` input of
+  each stage is the proven head at its dispatch.
 * No step without the real inputs. A step is prepared by the adapter from the inputs the workflow declares; one
   the adapter refuses is a HOLD, never a dispatch with something left out.
 * A failure stops the cycle. Any run that is not completed with ``success``, a dispatch the adapter could not
@@ -68,15 +89,17 @@ Rules, each with the mechanism that holds it and what it does not cover:
   build run of the first attempt by its title and stops with HOLD ``PRIOR_RUN_EXISTS`` before dispatching:
   nothing is written twice. Resuming a cycle from its last proven stage is not done here.
 * The record. ``cycle-record.json`` is written after each stage and holds only identifiers: run ids, urls of
-  runs, units, the window, the hash of the configuration and, in a HOLD, its code and the expected and observed
-  run titles (unit ids and the window). The three repository variables are masked by the runner before it prints
+  runs, units, the window, the hash of the configuration, the chain of shas (``continuity``: the sha the cycle
+  started at, the build sha, and each accepted advance with its base, head, number of commits and files, the
+  inert paths and the stage it came before) and, in a HOLD, its code, the data of the comparison and the
+  expected and observed run titles (unit ids and the window). The three repository variables are masked by the runner before it prints
   anything and never written to the record; the header of the workflow step lists its environment before the
   runner starts, so the log of the step still shows the repository variables (open, see the workflow).
 
 What it does not do: it does not choose units (the units are the input; the selector is #216), it does not
 read the cycle resolver, the cycle core, the composition or the observer, it does not enable a schedule, it does
-not release ``develop`` between steps, it does not cancel, re-run or resume anything, and it does not read the
-destination. The adapter's real reader and transport have been exercised only against simulated answers.
+not follow ``develop`` past an advance it cannot prove, it does not cancel, re-run or resume anything, and it
+does not read the destination. The adapter's real reader and transport have been exercised only against simulated answers.
 
 Exit 0: every stage of the chain ended with success. Exit 3: HOLD (the record says where and why). Exit 2: wrong
 usage, or the context of the run is not the one the cycle is authorized in.
@@ -122,6 +145,16 @@ OWN_GROUP = 'factory-v2-cycle-DEV'
 WINDOW = re.compile(r'[a-z0-9][a-z0-9-]{2,62}')
 WINDOW_PREFIX = 'dev-v2-cycle-r'
 MAX_UNITS = 4              # a budget of one run (the job limit is 360 minutes), not a rule of the chain
+# Continuity when develop advances in the middle of a cycle (#239 cut 3a). The list is closed: a path that is not
+# in it is consumed by the chain and holds the cycle. The one file of docs/ the promotion reads (it hashes it
+# into the attestation) is not inert; README.md is read by pyproject.toml, so it is not either.
+INERT_DIRECTORY = 'docs/'
+CONSUMED_DOCUMENT = 'docs/engineering/contrato-composicao-cli-cl-09.md'
+INERT_FILES = ('AGENTS.md', 'CONTRIBUTING.md', 'CONTRIBUTORS.md')
+MAX_ADVANCE_COMMITS = 50   # commits between the start of the cycle and a new head (the API lists up to 250)
+COMPARE_FILES_SHOWN = 300  # the API shows up to 300 files for the whole comparison: a list this long may be cut
+MAX_ADVANCES = 6           # distinct heads a cycle accepts after the one it started at
+COMPARE_PAGE = 100
 REGISTRY_PREFIX = 'image-base-'
 EVIDENCE_PREFIX = 'publish-evidence-'
 MAX_EVIDENCE_BYTES = 1_000_000
@@ -151,6 +184,7 @@ STAGE_WORKFLOW = {'build': adapter.BUILD_WORKFLOW, 'sign': 'sign-dev.yml', 'regi
 NOT_VERIFIED = (
     'what a failed run left in the destination: the independent read and the policy judge the destination',
     'that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own',
+    'that no stage consumes a path the continuity rule lists as inert but this reading of the repository did not find',
     'TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy',
     'that the adapter real reader and transport work against the real service: only simulated answers were used',
 )
@@ -163,10 +197,12 @@ class Refused(Exception):
 class Hold(Exception):
     """The cycle stops here. Nothing later is dispatched and nothing is repeated."""
 
-    def __init__(self, code, detail, stage=None, units=None, expected_title=None, observed_title=None):
+    def __init__(self, code, detail, stage=None, units=None, expected_title=None, observed_title=None,
+                 evidence=None):
         super().__init__(f'{code}: {detail}')
         self.code, self.detail, self.stage, self.units = code, detail, stage, units
         self.expected_title, self.observed_title = expected_title, observed_title
+        self.evidence = evidence    # identifiers and counts of the comparison of a head that was not proven
 
 
 # ---- what the cycle generates -----------------------------------------------------------------
@@ -272,6 +308,73 @@ def resolve_units(ask, text):
         raise Refused(f'the units are not whole units of the catalog: {error}') from error
 
 
+# ---- continuity: a head of develop that is not the one the cycle started at -----------------------
+
+def is_inert(path):
+    """Whether a changed path is in the closed list of paths no stage of the chain consumes."""
+    if not isinstance(path, str) or not path or path.startswith('/') or '\\' in path \
+            or any(part in ('', '.', '..') for part in path.split('/')):
+        return False
+    if path == CONSUMED_DOCUMENT:
+        return False
+    return path.startswith(INERT_DIRECTORY) or path in INERT_FILES
+
+
+def _count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def judge_compare(body, base, head):
+    """The proof that ``head`` simply advances ``base`` and changed only inert paths, or the HOLD that says why.
+
+    ``body`` is the answer of the API for ``base...head``. Nothing is inferred: a field that is missing or of
+    another shape, a status that is not ``ahead``, a base or merge base that is not ``base``, more commits than
+    the limit, a list of commits that is not exactly ``total_commits`` ending at ``head``, 300 files or more (the
+    API cuts the list there), a rename without its old name and any path outside the inert list are each a HOLD
+    with its own code. The first path of a rename counts too: moving a consumed file to ``docs/`` removes it.
+    """
+    def hold(code, detail, **data):
+        raise Hold(code, detail, evidence=dict({'base': base, 'head': head}, **data))
+
+    if not isinstance(body, dict):
+        hold('DEVELOP_MOVED_NOT_READ', 'the comparison was not read')
+    base_commit, merge_base = body.get('base_commit'), body.get('merge_base_commit')
+    status, ahead, behind, total = (body.get(name) for name in ('status', 'ahead_by', 'behind_by', 'total_commits'))
+    commits, files = body.get('commits'), body.get('files')
+    if not (isinstance(status, str) and _count(ahead) and _count(behind) and _count(total)
+            and isinstance(base_commit, dict) and isinstance(merge_base, dict)
+            and isinstance(commits, list) and isinstance(files, list)):
+        hold('DEVELOP_MOVED_NOT_READ', 'the comparison is not of the shape this reading needs')
+    seen = {'status': status, 'ahead_by': ahead, 'behind_by': behind, 'total_commits': total}
+    if status != 'ahead' or behind != 0 or ahead != total or total < 1 \
+            or base_commit.get('sha') != base or merge_base.get('sha') != base:
+        hold('DEVELOP_MOVED_NOT_AHEAD', f'develop is not a simple advance of {base[:12]}: status {status}, '
+             f'ahead {ahead}, behind {behind}', **seen)
+    if total > MAX_ADVANCE_COMMITS:
+        hold('DEVELOP_MOVED_TOO_LARGE', f'{total} commits are more than the {MAX_ADVANCE_COMMITS} this cycle follows',
+             **seen)
+    listed = [item.get('sha') if isinstance(item, dict) else None for item in commits]
+    if len(listed) != total or listed[-1] != head or any(re.fullmatch(adapter.SHA, str(sha)) is None for sha in listed):
+        hold('DEVELOP_MOVED_INCOMPLETE', 'the commits listed are not exactly the commits of the comparison', **seen)
+    if len(files) >= COMPARE_FILES_SHOWN:
+        hold('DEVELOP_MOVED_INCOMPLETE', f'{len(files)} files: the API shows at most {COMPARE_FILES_SHOWN} and the '
+             'list may be cut', files=len(files), **seen)
+    paths = set()
+    for item in files:
+        name = item.get('filename') if isinstance(item, dict) else None
+        previous = item.get('previous_filename') if isinstance(item, dict) else None
+        if not isinstance(name, str) or (previous is not None and not isinstance(previous, str)) \
+                or (item.get('status') == 'renamed' and previous is None):
+            hold('DEVELOP_MOVED_INCOMPLETE', 'a changed file is not described by its name (and its old name)',
+                 files=len(files), **seen)
+        paths.update(path for path in (name, previous) if path is not None)
+    consumed = sorted(path for path in paths if not is_inert(path))
+    if consumed:
+        hold('DEVELOP_MOVED_CONSUMED', f'{len(consumed)} changed path(s) are consumed by the chain, for example '
+             f'{consumed[0]}', files=len(files), consumed_paths=consumed[:10], consumed_count=len(consumed), **seen)
+    return {'base': base, 'head': head, 'commits': total, 'files': len(files), 'inert_paths': sorted(paths)}
+
+
 # ---- the real parts that are not in the adapter -----------------------------------------------
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -354,8 +457,12 @@ def read_evidence(data, expected_digest, members):
 
 # ---- the cycle ---------------------------------------------------------------------------------
 
-def make_authorizer(context):
-    """The authorizer of the adapter: yes only in the run of cycle-dev.yml on develop, for the cycle's own sha."""
+def make_authorizer(context, shas=None):
+    """The authorizer of the adapter: yes only in the run of cycle-dev.yml on develop, for a sha the cycle proved.
+
+    ``shas()`` answers ``(sha of the dispatch, source_sha)``: the head the cycle accepted for the stage and the
+    commit of the build origin. Without it the only commit is the one this run executes.
+    """
     expected_ref = f'{REPOSITORY}/.github/workflows/{WORKFLOW_FILE}@refs/heads/develop'
 
     def authorize(dispatch):
@@ -363,8 +470,8 @@ def make_authorizer(context):
                   and context.get('ref') == 'refs/heads/develop' and context.get('workflow_ref') == expected_ref)
         concerns = (isinstance(dispatch, dict) and dispatch.get('repository') == REPOSITORY
                     and dispatch.get('workflow') in dict(adapter.CHAIN) and dispatch.get('destination') == 'DEV'
-                    and dispatch.get('source_sha') == context.get('sha')
-                    and dispatch.get('workflow_sha') == context.get('sha'))
+                    and dispatch.get('source_sha') == (shas()[1] if shas else context.get('sha'))
+                    and dispatch.get('workflow_sha') == (shas()[0] if shas else context.get('sha')))
         return {'authorized': True, 'key': dispatch['key']} if inside and concerns else None
     return authorize
 
@@ -398,7 +505,12 @@ def _observed_title(observation):
 
 
 class Cycle:
-    """One cycle: seven stages in order, each dispatched once through the adapter, the first failure a HOLD."""
+    """One cycle: seven stages in order, each dispatched once through the adapter, the first failure a HOLD.
+
+    ``sha`` is the commit the cycle started at (the one this run executes). ``current`` is the head the last
+    dispatch used; it moves only by a proven advance (``continuity``). ``build_sha`` is the build origin once the
+    build ran.
+    """
 
     def __init__(self, *, sha, window, config, op_id, units, workflows, reader, transport, fetcher, journal,
                  authorize, run_id, attempt, clock=time.time, sleep=time.sleep, monotonic=time.monotonic,
@@ -412,10 +524,15 @@ class Cycle:
         self.clock, self.sleep, self.monotonic = clock, sleep, monotonic
         self.poll_seconds, self.repository, self.out = poll_seconds, repository, out
         self.deadline = monotonic() + deadline_minutes * 60
+        self.current, self.build_sha, self.advances = sha, None, []
         self.record = {
             'record': RECORD, 'schema_version': SCHEMA, 'repository': repository, 'outcome': 'RUNNING',
             'cycle': {'window': window, 'op_id': op_id, 'source_sha': sha, 'units': self.names,
                       'config_sha256': config, 'run_id': run_id, 'attempt': attempt},
+            'continuity': {'initial_sha': sha, 'build_sha': None, 'advances': self.advances, 'rule': {
+                'inert_directory': INERT_DIRECTORY, 'inert_files': list(INERT_FILES),
+                'consumed_document': CONSUMED_DOCUMENT, 'max_commits': MAX_ADVANCE_COMMITS,
+                'files_cut_at': COMPARE_FILES_SHOWN, 'max_advances': MAX_ADVANCES}},
             'stages': [], 'hold': None, 'not_verified': list(NOT_VERIFIED)}
 
     # -- record
@@ -442,6 +559,42 @@ class Cycle:
             raise Hold('DEVELOP_NOT_READ', 'the head of develop was not read')
         return head
 
+    def shas(self):
+        """(the sha of the next dispatch, the source_sha of the chain): the authorizer asks for the two."""
+        return self.current, self.build_sha or self.current
+
+    def _compare(self, base, head):
+        try:
+            status, body = self.reader.get(f'/repos/{self.repository}/compare/{base}...{head}',
+                                           {'per_page': COMPARE_PAGE})
+        except Exception as error:  # a transport defect is an unread comparison, never a proof
+            raise Hold('DEVELOP_MOVED_NOT_READ', f'the comparison was not read: {type(error).__name__}',
+                       evidence={'base': base, 'head': head}) from error
+        return judge_compare(body if status == 200 else None, base, head)
+
+    def _proven_head(self, stage, units):
+        """The head of develop for the next dispatch: the one the cycle is at, or a proven advance of it, or a HOLD."""
+        head = self.develop_head()
+        if head == self.current:
+            return head
+        if head == self.sha or len(self.advances) >= MAX_ADVANCES:
+            raise Hold('DEVELOP_MOVED_NOT_AHEAD' if head == self.sha else 'DEVELOP_MOVED_LIMIT',
+                       'develop is back at the sha the cycle started at' if head == self.sha
+                       else f'the cycle follows at most {MAX_ADVANCES} advances of develop',
+                       evidence={'base': self.sha, 'head': head, 'accepted': len(self.advances)})
+        # the consumed files are compared with the sha the cycle started at, which is what the runner itself read
+        proof = self._compare(self.sha, head)
+        if self.current != self.sha:  # the head of the last dispatch is still an ancestor: no rewrite of the chain
+            self._compare(self.current, head)
+        self.advances.append(dict(proof, previous=self.current, before_stage=stage, reason=(
+            f'develop advanced from {self.current[:12]} to {head[:12]} before {stage}: the start sha is its ancestor, '
+            f'{proof["commits"]} commit(s), {proof["files"]} file(s), every path inert')))
+        self.current = head
+        self.flush()
+        self._log(f'develop advanced to {head[:12]} before {stage}: {proof["commits"]} commit(s), '
+                  f'{proof["files"]} inert file(s)')
+        return head
+
     # -- one dispatch
     def dispatch(self, stage, units, inputs):
         """Dispatch one step through the adapter, wait for its run and return the observed run."""
@@ -456,13 +609,12 @@ class Cycle:
         workflow = STAGE_WORKFLOW[stage]
         if self.monotonic() >= self.deadline:  # the budget is checked before a dispatch too, not only while waiting
             raise Hold('CYCLE_DEADLINE', 'the time budget of the cycle ended before the dispatch', stage, units)
-        head = self.develop_head()
-        if head != self.sha:
-            raise Hold('DEVELOP_MOVED', 'develop is not at the sha the cycle started at', stage, units)
-        document = {'schema': adapter.SCHEMA, 'repository': self.repository, 'source_sha': self.sha,
+        head = self._proven_head(stage, units)
+        source = self.build_sha or head  # the build origin: the head the build was dispatched at, never another
+        document = {'schema': adapter.SCHEMA, 'repository': self.repository, 'source_sha': source,
                     'steps': [{'units': list(units), 'workflow': workflow, 'ref': adapter.ADMITTED_REF,
-                               'source_sha': self.sha, 'destination': adapter.ADMITTED_DESTINATION,
-                               'inputs': inputs}]}
+                               'source_sha': source, 'destination': adapter.ADMITTED_DESTINATION,
+                               'inputs': dict(inputs, sha=head)}]}
         report = adapter.prepare_document(document, self.workflows, self.transport)
         if not report['accepted'] or len(report['steps']) != 1 or report['steps'][0]['outcome'] != 'PREPARED':
             codes = sorted({item['code'] for item in report['document_refusals']}
@@ -474,7 +626,7 @@ class Cycle:
                    'acknowledged_prior_runs': [], 'polls': SETTLE_POLLS}
         result = adapter.execute(dispatch, self.transport, self.reader, context, self.authorize, self.journal,
                                  self.clock, lambda: self.sleep(SETTLE_SECONDS))
-        entry = {'stage': stage, 'units': list(units), 'workflow': workflow, 'step_sha256': dispatch['key'],
+        entry = {'stage': stage, 'units': list(units), 'workflow': workflow, 'sha': head, 'step_sha256': dispatch['key'],
                  'dispatch_outcome': result['outcome'], 'run_id': None, 'attempt': None, 'url': None,
                  'conclusion': None}
         self.record['stages'].append(entry)
@@ -535,24 +687,27 @@ class Cycle:
             self.record['outcome'] = 'HOLD'
             self.record['hold'] = {'code': hold.code, 'detail': hold.detail, 'stage': hold.stage,
                                    'units': list(hold.units) if hold.units else None,
-                                   'expected_title': hold.expected_title, 'observed_title': hold.observed_title}
+                                   'expected_title': hold.expected_title, 'observed_title': hold.observed_title,
+                                   'evidence': hold.evidence}
         self.flush()
         return self.record
 
     def _chain(self):
-        sha, window, config = self.sha, self.window, self.config
-        build = self.dispatch('build', self.names, dict(self._selection(), sha=sha, window=window, publish=True))
+        window, config = self.window, self.config
+        build = self.dispatch('build', self.names, dict(self._selection(), window=window, publish=True))
         run, attempt = build['run']['id'], build['run']['run_attempt']
+        # the build origin: the adapter read this run back at the sha it was dispatched at, and the release records it
+        self.build_sha = self.record['continuity']['build_sha'] = build['run']['head_sha']
         release, evidence = f'r{run}-a{attempt}', run_url(self.repository, run)
         digests = self._build_digests(build, run, attempt)
 
         signed = {}
         for unit in self.names:
             pairs = ' '.join(f'{member}={digests[member]}' for member in self.members[unit])
-            sign = self.dispatch('sign', [unit], {'sha': sha, 'unit': unit, 'digests': pairs, 'build_run': str(run)})
+            sign = self.dispatch('sign', [unit], {'unit': unit, 'digests': pairs, 'build_run': str(run)})
             signed[unit] = run_url(self.repository, sign['run']['id'])
 
-        registration = {'sha': sha, 'release': release, 'source_run': str(run), 'source_attempt': str(attempt),
+        registration = {'release': release, 'source_run': str(run), 'source_attempt': str(attempt),
                         'build_evidence': evidence, 'scan_evidence': evidence}
         if len(self.names) == 1:
             registration.update(unit=self.names[0], signature=signed[self.names[0]])
@@ -564,20 +719,20 @@ class Cycle:
         smoke = {}
         for unit in self.names:
             observed = self.dispatch('consumer_smoke', [unit], {
-                'sha': sha, 'window': window, 'config_sha256': config, 'release': release, 'unit': unit})
+                'window': window, 'config_sha256': config, 'release': release, 'unit': unit})
             smoke[unit] = f"r{observed['run']['id']}-a{observed['run']['run_attempt']}"
 
         self.dispatch('approve', self.names, {
-            'sha': sha, 'release': release, 'units': ' '.join(self.names),
+            'release': release, 'units': ' '.join(self.names),
             'smoke_runs': ' '.join(f'{unit}={smoke[unit]}' for unit in self.names),
             'window': window, 'config_sha256': config})
 
         promotion = self.dispatch('promote', self.names, {
-            'sha': sha, 'release': release, 'window': window, 'config_sha256': config})
+            'release': release, 'window': window, 'config_sha256': config})
         operation = f"op-promote-r{promotion['run']['id']}-a{promotion['run']['run_attempt']}"
 
         self.dispatch('independent_read', self.names, {
-            'sha': sha, 'window': window, 'config_sha256': config, 'release': release, 'source_sha': sha,
+            'window': window, 'config_sha256': config, 'release': release, 'source_sha': self.build_sha,
             'units': ' '.join(self.names), 'operation': operation, 'operation_sha': promotion['run']['head_sha'],
             'observe_promotion': True})
 
@@ -650,12 +805,13 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
     except Refused as error:
         print(f'::error::the cycle is refused: {error}', file=sys.stderr)
         return 2
+    authorizer = make_authorizer(context, lambda: cycle.shas())
     cycle = Cycle(
         sha=arguments.sha, window=window, config=config, op_id=cycle_op_id(context['run_id'], context['attempt']),
         units=units, workflows=workflows, reader=reader if reader is not None else adapter.HttpReader(),
         transport=transport if transport is not None else adapter.HttpTransport(),
         fetcher=fetcher if fetcher is not None else HttpFetcher(), journal=adapter.FileJournal(journal_dir),
-        authorize=make_authorizer(context), run_id=context['run_id'], attempt=context['attempt'], clock=clock,
+        authorize=authorizer, run_id=context['run_id'], attempt=context['attempt'], clock=clock,
         sleep=sleep, monotonic=monotonic, poll_seconds=arguments.poll_seconds,
         deadline_minutes=arguments.deadline_minutes, out=out_dir)
     record = cycle.run()
