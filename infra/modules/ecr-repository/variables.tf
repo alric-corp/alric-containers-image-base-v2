@@ -26,3 +26,20 @@ variable "tags" {
   description = "Tags of the repository: the base tags of the root plus Purpose and, for image-base, Artifact."
   type        = map(string)
 }
+
+variable "encryption_type" {
+  description = "ECR encryption choice: AES256 or KMS. HOM KMS requires an owner-approved key ARN."
+  type        = string
+  default     = "AES256"
+
+  validation {
+    condition     = contains(["AES256", "KMS"], var.encryption_type)
+    error_message = "ECR encryption is AES256 or KMS."
+  }
+}
+
+variable "kms_key_id" {
+  description = "Owner-approved KMS key ARN or ID; used only when encryption_type is KMS."
+  type        = string
+  default     = null
+}

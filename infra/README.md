@@ -19,3 +19,9 @@ O gate do §7.1 da CL-10 roda sem credencial e sem AWS: `terraform fmt -check -r
 
 - Nenhum estado, plano, `*.tfvars` ou `*_override.tf` entra no Git; o `.gitignore` desta pasta os recusa.
 - Nenhum `terraform plan` com credenciais e nenhum `apply` acontecem fora do procedimento do owner (§8 da CL-10).
+
+# Infraestrutura da V2 em HOM
+
+O diretório `hom/` estende a fundação HOM em conta `248908662184`, região `sa-east-1`, com backend separado em `hom/terraform.tfstate`. Ele cria somente os recursos S3/ECR da V2; a role operacional, trust e provedor OIDC permanecem externos à IaC.
+
+RD-07 (Object Lock) e RD-08 (criptografia) continuam pendentes. As variáveis `object_lock_decision` e `ecr_encryption_decision` registram a decisão e não autorizam apply por si. Nenhum apply ou read-back AWS é presumido nesta entrega.

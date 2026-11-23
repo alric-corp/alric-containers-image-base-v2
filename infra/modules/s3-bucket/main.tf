@@ -4,7 +4,7 @@
 resource "aws_s3_bucket" "this" {
   bucket              = var.name
   force_destroy       = false
-  object_lock_enabled = false
+  object_lock_enabled = var.object_lock_enabled
   tags                = var.tags
 
   lifecycle {

@@ -51,3 +51,9 @@ variable "tags" {
   description = "Tags of the bucket: the base tags of the root plus Purpose."
   type        = map(string)
 }
+
+variable "object_lock_enabled" {
+  description = "Explicit Object Lock choice. HOM must keep this disabled until RD-07 is approved."
+  type        = bool
+  default     = false
+}
