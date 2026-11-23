@@ -1,22 +1,25 @@
 """AWS composition of the controlled DEV to HOM promotion. Configuration is validated by CL-09."""
 from dataclasses import asdict, replace
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import tempfile
+from types import SimpleNamespace
 
 from distroless_factory import composition
 from distroless_factory.adapters.ecr_registry import EcrImageRegistry, RegistryDestination
+from distroless_factory.adapters.destination import CheckResult, DestinationCheck
+from distroless_factory.adapters.verifier_report import VerifierCallLog
 from distroless_factory.adapters.hom_records import PromotionRecords
 from distroless_factory.adapters.receipt_codec import encode_receipt
 from distroless_factory.adapters.release_codec import decode_approval, decode_release
 from distroless_factory.adapters.s3_receipts import S3TerminalReceipts
 from distroless_factory.adapters.s3_states import S3UnitStates
 from distroless_factory.adapters.state_codec import encode_state
-from distroless_factory.catalog.units import canonical_units
-from distroless_factory.lifecycle.approval_policy import policy_for
+from distroless_factory.catalog.units import canonical_units, catalog_artifacts
+from distroless_factory.lifecycle.approval_policy import parse_policy_approver, policy_for
 from distroless_factory.lifecycle.hom_promotion import RecordsView, execute_hom, require, verify_gates
 from distroless_factory.lifecycle.identity import OperationId, UnitId
 from distroless_factory.lifecycle.model import Environment, Operation
@@ -32,25 +35,64 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+class PipelineDrivers(composition._Drivers):
+    def __init__(self, *modules, endpoints):
+        super().__init__(*modules)
+        self.sessions = {(e.config.profile, e.config.region): e.session for e in endpoints}
+
+    def open_session(self, profile, region):
+        if self.sessions:
+            require((profile, region) in self.sessions, 'approval selected another role or region')
+            session = self.sessions[profile, region]
+        else:
+            session = super().open_session(profile, region)
+        require(session.get_credentials().method == 'assume-role-with-web-identity',
+                'pipeline session must use web identity')
+        return session
+
+
+def pipeline_drivers(endpoints=()):
+    from distroless_factory.drivers import s3, s3_configuration, sts
+    return PipelineDrivers(sts, s3, s3_configuration, endpoints=endpoints)
+
+
+def registry_backend(drivers, session, config, artifacts):
+    mapping = tuple((a, config.registry.repository_prefix + a) for a in artifacts)
+    dest = RegistryDestination(config.environment, config.account, config.region, mapping,
+                               drivers.ecr_transport(session, config))
+    registry = EcrImageRegistry((dest,))
+    def check():
+        found = registry.check_destination(config.environment, artifacts)
+        verdict = {True: CheckResult.PASSED, False: CheckResult.FAILED, None: CheckResult.NOT_CONCLUDED}
+        return DestinationCheck(composition.REGISTRY_CHECK, verdict[found.passed], 'ecr:DescribeRepositories',
+                                'checked repositories against the contracted regional destination')
+    return composition.BackendParts(registry, (check,))
+
+
+def approval_composition(invocation, *, endpoints):
+    # Re-run each CL-09 preflight on its own web-identity session. The short-lived GitHub
+    # JWT need not be exchanged again after a large layout download in the second pass.
+    drivers = pipeline_drivers(endpoints)
+    def registry(session, config):
+        return registry_backend(drivers, session, config, tuple(catalog_artifacts()))
+    overrides = {'registry': registry} if invocation.environment is HOM else None
+    return composition.compose(invocation, aws=drivers, backends=overrides)
+
+
 class Endpoint:
     def __init__(self, config, release_artifacts):
-        from distroless_factory.drivers import ecr, s3, s3_configuration, sts
+        from distroless_factory.drivers import ecr, s3
         self.config = config
-        self.session = sts.open_session(config.profile, config.region)
-        # Validate the provider method without retrieving or exporting credential values.
-        require(self.session.get_credentials().method == 'assume-role-with-web-identity',
-                'pipeline session must use web identity')
-        ident = composition.judge_identity(sts.caller_identity(self.session, config.region), config)
+        self.drivers = pipeline_drivers()
+        self.session = self.drivers.open_session(config.profile, config.region)
+        ident = composition.judge_identity(self.drivers.caller_identity(self.session, config.region), config)
         require(ident.result is composition.PreflightResult.MATCH, 'STS account or assumed role differs')
-        self.drivers = composition._Drivers(sts, s3, s3_configuration)
         self.s3 = s3.new_s3_client(self.session, config.region)
         self.ecr = ecr.new_ecr_client(self.session, config.region)
         self.transport = self.drivers.records_transport(self.session, config)
         self.records = PromotionRecords(self.transport, config.environment)
         self.artifacts = tuple(release_artifacts)
-        mapping = tuple((a, config.registry.repository_prefix + a) for a in self.artifacts)
-        registry = EcrImageRegistry((RegistryDestination(config.environment, config.account, config.region,
-                                      mapping, self.drivers.ecr_transport(self.session, config)),))
+        registry = registry_backend(self.drivers, self.session, config, self.artifacts).port
         self.view = RecordsView(S3UnitStates(self.transport), S3TerminalReceipts(self.transport), registry)
 
     def check_repositories(self, artifacts):
@@ -65,7 +107,8 @@ class Endpoint:
             graphs[image.artifact] = ClosureReader(self.ecr, self.config.account, repo, layout).collect(image.digest)
         return graphs
 
-    def gates(self, release, layout):
+    @contextmanager
+    def layouts(self, release, layout):
         # CL-14 option B uses a single fixed layout root. Give it only freshly downloaded
         # bytes of this endpoint. The source and read-back never share a cache or a subject.
         fixed = Path(composition.VERIFIER_LAYOUT_DIRECTORY)
@@ -76,11 +119,19 @@ class Endpoint:
                 require(not os.path.lexists(dest), 'verifier layout already contains this artifact')
                 (layout / image.artifact).rename(dest)
                 activated.append(dest)
-            verifier = composition._default_verifier(self.drivers, self.session, self.config).port
-            verify_gates(verifier, self.config.environment, release)
+            yield
         finally:
             for dest in reversed(activated):
                 dest.rename(layout / dest.name)
+
+    def gates(self, release, layout, op):
+        with self.layouts(release, layout):
+            parts = composition._default_verifier(self.drivers, self.session, self.config)
+            require(callable(parts.verification_evidence), 'missing CL-09 verifier evidence channel')
+            log = VerifierCallLog(parts.port, environment=self.config.environment, op_id=op,
+                                  evidence=parts.verification_evidence)
+            log.deliver_plan(SimpleNamespace(op_id=op, release=release))
+            verify_gates(log, self.config.environment, release)
 
 
 def approved(endpoint, ref, revisions, now):
@@ -92,9 +143,9 @@ def approved(endpoint, ref, revisions, now):
     record = decode_approval(original.body)
     require(record.approval.environment is env and record.approval.release == ref
             and record.approval.approved_at <= now, f'{env.value} approval binding differs')
-    issuer, sep, revision = record.approver.partition('@')
-    require(issuer == 'policy:' + policy.policy_id and sep and re.fullmatch('[0-9a-f]{40}', revision)
-            and revision in revisions[env.value], f'{env.value} approval issuer is outside the reviewed policy')
+    issuer = parse_policy_approver(record.approver)
+    require(issuer is not None and issuer[0] == policy.policy_id and issuer[1] in revisions[env.value],
+            f'{env.value} approval issuer is outside the reviewed policy')
     return record.approval, original
 
 
@@ -105,11 +156,12 @@ def authority(dev, hom, ref, dev_ops, proofs, clock):
     revisions = {env.value: [proof.revision] for env, proof in proofs.items()}
     _, dev_approval = approved(dev, ref, revisions, clock.now())
     approval, hom_approval = approved(hom, ref, revisions, clock.now())
-    for env, doc in ((DEV, dev_approval), (HOM, hom_approval)):
-        corroborate(proofs[env], env, release, original.sha256, decode_approval(doc.body))
-    if len(dev_ops) == 1:
-        dev_ops = dev_ops * len(release.units)
-    receipts = dev.view.proven(release, DEV, dev_ops)
+    require(len(dev_ops) == 1, 'Part B requires a single DEV operation for the whole release')
+    dev_record = decode_approval(dev_approval.body)
+    corroborate(proofs[DEV], DEV, release, original.sha256, dev_record)
+    corroborate(proofs[HOM], HOM, release, original.sha256, decode_approval(hom_approval.body),
+                dev_record=dev_record, operation=dev_ops[0])
+    receipts = dev.view.proven(release, DEV, dev_ops * len(release.units))
     facts = {'release_version': original.version, 'release_sha256': original.sha256,
              'approvals': [(a.version, a.sha256, proofs[env].run, proofs[env].digest)
                            for env, a in ((DEV, dev_approval), (HOM, hom_approval))],
@@ -170,7 +222,7 @@ def run(mode, *, dev, writer, reader, ref, op, dev_ops, proofs, policies, clock,
     with tempfile.TemporaryDirectory(prefix='.hom-copy-', dir=fixed) as folder:
         staged = Path(folder) / 'dev'
         graphs = dev.collect(release, staged)
-        dev.gates(release, staged)
+        dev.gates(release, staged, op)
         journal = Journal(writer.s3, writer.transport, bucket=cfg.records.bucket, account=cfg.account)
         independent = Journal(reader.s3, reader.transport, bucket=cfg.records.bucket, account=cfg.account)
         previous = independent.plan(op)
@@ -193,7 +245,7 @@ def run(mode, *, dev, writer, reader, ref, op, dev_ops, proofs, policies, clock,
                     publish(writer.ecr, cfg.account, repo(writer, a), staged / a / image.digest, graphs[a])
             fresh = Path(folder) / 'hom'
             require(reader.collect(release, fresh) == graphs, 'HOM manifest/blob/referrer inventory differs')
-            reader.gates(release, fresh)
+            reader.gates(release, fresh, op)
             require(authority(*args)[3] == facts, 'DEV promotion or approval changed during copy')
             if not read_only:
                 writer.records.copy_original(ref, original)
@@ -221,7 +273,7 @@ def run(mode, *, dev, writer, reader, ref, op, dev_ops, proofs, policies, clock,
                 require(authority(*args)[3] == facts, 'authority changed before admission')
                 snapshot = Path(folder) / 'dev-locked'
                 require(dev.collect(release, snapshot) == graphs, 'source referrers changed after planning')
-                dev.gates(release, snapshot)
+                dev.gates(release, snapshot, op)
                 foundation_preflight(cfg, foundation, reader.s3, reader.ecr, names, clock.now())
                 bound = independent.plan(op)
                 require(bound in (None, plan), 'operation already binds different bytes')
@@ -233,5 +285,6 @@ def run(mode, *, dev, writer, reader, ref, op, dev_ops, proofs, policies, clock,
                                        bind_plan=lambda: journal.bind(op, plan), copy_and_verify=transfer)
                 require(independent.plan(op) == plan, 'independent plan read-back differs')
         return {'result': 'PROMOTED' if mode == 'verify' else 'RECORDED', 'plan_sha256': plan_sha,
-                'release': str(ref.release_id), 'operation': str(op),
+                'release': str(ref.release_id), 'operation': str(op), 'release_sha256': original.sha256,
+                'foundation_sha256': digest(canonical(foundation)),
                 'receipts': {str(r.unit): digest(encode_receipt(r)) for r in receipts}}

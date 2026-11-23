@@ -39,9 +39,11 @@ def step(text, name):
 
 def main(mode):
     env = os.environ
-    require(mode in ('copy', 'verify') and env.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+    workflow = 'approve-policy-hom' if mode == 'approve' else 'promote-hom'
+    require(mode in ('approve', 'copy', 'verify') and env.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
             and env.get('GITHUB_REF') == 'refs/heads/develop' and env.get('GITHUB_REF_PROTECTED') == 'true'
-            and env.get('GITHUB_WORKFLOW_REF') == 'alric-corp/alric-containers-image-base-v2/.github/workflows/promote-hom.yml@refs/heads/develop',
+            and env.get('GITHUB_WORKFLOW_REF') ==
+                f'alric-corp/alric-containers-image-base-v2/.github/workflows/{workflow}.yml@refs/heads/develop',
             'protected promotion workflow required')
     actual = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     require(actual == env['DISPATCH_SHA'] == env['GITHUB_SHA']
@@ -52,16 +54,15 @@ def main(mode):
             'HOLD: HOM policy disabled')
     require(pin.is_file() and hashlib.sha256(raw).hexdigest() == pin.read_text().strip(), 'HOLD: #41 inventory')
     foundation = json.loads(raw)
-    window = env['DISPATCH_WINDOW']
+    window = foundation['window'] if mode == 'approve' else env['DISPATCH_WINDOW']
     require(re.fullmatch('[a-z0-9][a-z0-9-]{2,62}', window) and window == foundation['window'], 'invalid window')
     # No token or installation until the protected gate and inputs have been checked.
-    for key in ('RELEASE', 'DEV_APPROVAL_RUN', 'HOM_APPROVAL_RUN'):
+    for key in ('RELEASE', 'DEV_APPROVAL_RUN', 'DEV_READ_RUN' if mode == 'approve' else 'HOM_APPROVAL_RUN'):
         require(re.fullmatch('r[1-9][0-9]*-a[1-9][0-9]*', env[key]), 'invalid run or release')
     ops = env['DEV_OPERATIONS'].split()
-    require(ops and all(re.fullmatch('op-promote-r[1-9][0-9]*-a[1-9][0-9]*', op) for op in ops),
+    require(len(ops) == 1 and re.fullmatch('op-promote-r[1-9][0-9]*-a[1-9][0-9]*', ops[0]),
             'invalid DEV operation')
     text = (ROOT / '.github/workflows/promote-dev.yml').read_text()
-    os.umask(0o077)
     with tempfile.TemporaryDirectory(dir=env['RUNNER_TEMP']) as folder:
         area = Path(folder)
         foundation_file = area / 'foundation.json'
@@ -78,10 +79,21 @@ def main(mode):
         token_helper.write_text(prepare.split(start, 1)[1].split('\nPY\n', 1)[0] + '\n')
         python = Path(env['RUNNER_TEMP']) / 'factory-v2/venv/bin/python'
         # Retry attempts of the same hosted run keep one operation binding across fresh sessions.
-        op = 'op-promote-r' + env['GITHUB_RUN_ID'] + '-a1' if mode == 'copy' else env['OPERATION']
+        run = 'r' + env['GITHUB_RUN_ID'] + '-a' + env['GITHUB_RUN_ATTEMPT']
+        if mode == 'copy':
+            op = 'op-promote-r' + env['GITHUB_RUN_ID'] + '-a1'
+        elif mode == 'approve':
+            op = 'op-promote-' + run
+        else:
+            op = env['OPERATION']
+        public = Path(env['RUNNER_TEMP']) / 'factory-v2/hom-reports'
         common = ['--release', env['RELEASE'], '--operation', op, '--window', window,
-                  '--dev-approval-run', env['DEV_APPROVAL_RUN'], '--hom-approval-run', env['HOM_APPROVAL_RUN'],
+                  '--dev-approval-run', env['DEV_APPROVAL_RUN'],
                   '--foundation', str(foundation_file)]
+        if mode == 'approve':
+            common += ['--dev-read-run', env['DEV_READ_RUN'], '--output-dir', str(public)]
+        else:
+            common += ['--hom-approval-run', env['HOM_APPROVAL_RUN']]
         for d in ops:
             common.extend(['--dev-operation', d])
 
@@ -104,7 +116,8 @@ def main(mode):
                     section = 'environments.' + label
                     lines += ['[' + section + ']', 'account = ' + json.dumps(account), 'region = ' + json.dumps(region),
                               'profile = ' + json.dumps(profile), 'role_arn = ' + json.dumps(role),
-                              'clock = "system"', 'policies_dir = "policies"', 'authorized_window = ' + json.dumps(window),
+                              'clock = "system"', 'policies_dir = ' + json.dumps(str(ROOT / 'policies')),
+                              'authorized_window = ' + json.dumps(window),
                               '[' + section + '.records]', 'bucket = ' + json.dumps(bucket), 'base_prefix = ""',
                               'policy_deny_sids = ' + json.dumps(foundation['policy_deny_sids'][label]),
                               '[' + section + '.registry]', 'repository_prefix = ' +
@@ -128,8 +141,18 @@ def main(mode):
             invoke('execute', '--plan-sha256', plan)
             with open(env['GITHUB_OUTPUT'], 'a') as output:
                 output.write(f'plan={plan}\noperation={op}\n')
+        elif mode == 'approve':
+            report = invoke('approve')
+            with open(env['GITHUB_OUTPUT'], 'a') as output:
+                output.write('decision=' + report['result'] + '\n')
         else:
-            invoke('verify', '--plan-sha256', env['PLAN_SHA256'])
+            report = invoke('verify', '--plan-sha256', env['PLAN_SHA256'])
+            require(report['result'] == 'PROMOTED', 'HOLD: independent verification incomplete')
+            report.update(record='hom-promotion-attestation', schema_version=1,
+                          issuer={'actor_type': 'pipeline', 'automated': True, 'repository': env['GITHUB_REPOSITORY'],
+                                  'workflow_ref': env['GITHUB_WORKFLOW_REF'], 'revision': actual, 'run': run})
+            public.mkdir()
+            (public / 'promotion.json').write_text(json.dumps(report, sort_keys=True) + '\n')
 
 
 if __name__ == '__main__':

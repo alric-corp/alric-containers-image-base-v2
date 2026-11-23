@@ -4,7 +4,9 @@ from datetime import datetime, timedelta
 import json
 import re
 import uuid
+from types import SimpleNamespace
 
+from distroless_factory.adapters.destination import check_records_bucket, gates_passed
 from distroless_factory.adapters.s3_receipts import _Call, StorageError
 from distroless_factory.lifecycle.hom_promotion import PromotionHold, require
 from identity import canonical_hash
@@ -102,19 +104,26 @@ def _document(response, name):
 def foundation_preflight(config, foundation, s3, ecr, artifacts, now):
     """Compare observations with the separately reviewed #41 receipt (never dispatch input)."""
     require(foundation['account'] == config.account and foundation['region'] == config.region
-            and foundation['bucket'] == config.records.bucket and foundation['role_arn'] == config.role_arn,
+            and foundation['bucket'] == config.records.bucket and foundation['role_arn'] == config.role_arn
+            and foundation['repository_prefix'] == config.registry.repository_prefix
+            and tuple(foundation['policy_deny_sids']['HOM']) == config.records.policy_deny_sids,
             'HOM foundation differs from CL-09 configuration')
     require(foundation['lock_key'] == LOCK and foundation['plans_prefix'] == PLANS,
             'HOM coordination keys have not been ratified')
     scope = {'Bucket': config.records.bucket, 'ExpectedBucketOwner': config.account}
     require(s3.head_bucket(**scope).get('BucketRegion') == config.region, 'wrong bucket region')
-    require(s3.get_bucket_versioning(**scope).get('Status') == 'Enabled', 'bucket versioning is not active')
+    versioning = s3.get_bucket_versioning(**scope).get('Status')
+    require(versioning == 'Enabled', 'bucket versioning is not active')
     enabled = datetime.fromisoformat(foundation['versioning_enabled_at'])
     require(enabled.utcoffset() is not None and now - enabled >= timedelta(minutes=15),
             'versioning activation interval is unproven')
     lifecycle = optional(s3.get_bucket_lifecycle_configuration, 'NoSuchLifecycleConfiguration', **scope)
     lock = optional(s3.get_object_lock_configuration, 'ObjectLockConfigurationNotFoundError', **scope)
-    policy = _document(s3.get_bucket_policy(**scope), 'Policy')
+    policy_bytes = s3.get_bucket_policy(**scope)['Policy']
+    observation = SimpleNamespace(versioning_status=lambda: versioning, policy_document=lambda: policy_bytes)
+    require(gates_passed(check_records_bucket(observation, config.records.policy_deny_sids)) is True,
+            'bucket create-once protection did not pass CL-09')
+    policy = json.loads(policy_bytes)
     encryption = s3.get_bucket_encryption(**scope)['ServerSideEncryptionConfiguration']
     observed = {'policy': policy, 'lifecycle': lifecycle['Rules'] if lifecycle else None,
                 'object_lock': lock['ObjectLockConfiguration'] if lock else None,

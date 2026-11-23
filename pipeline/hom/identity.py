@@ -61,16 +61,34 @@ SPACES = ('approvals', 'evidence', 'receipts', 'releases', 'state')
 def permission_pairs(account, region, repositories, bucket):
     """Exact required action/resource pairs given a ratified and independently observed inventory."""
     prefix = f'arn:aws:ecr:{region}:{account}:repository/'
-    if (region != 'sa-east-1' or not repositories
-            or any(not r.startswith(prefix) or not re.fullmatch(r'[a-z0-9][a-z0-9._/-]+', r[len(prefix):])
-                   for r in repositories)
+    if (region != 'sa-east-1' or not re.fullmatch('[0-9]{12}', account)
+            or not isinstance(repositories, dict) or not repositories
+            or any(not re.fullmatch('[a-z0-9][a-z0-9-]*', name) or not arn.startswith(prefix)
+                   or not re.fullmatch(r'[a-z0-9][a-z0-9._/-]+', arn[len(prefix):])
+                   for name, arn in repositories.items())
+            or len(set(repositories.values())) != len(repositories)
             or not re.fullmatch(r'[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]', bucket)):
         raise IdentityHold('HOM_RESOURCES')
     resources = [f'arn:aws:s3:::{bucket}/v2/HOM/{space}/*' for space in SPACES]
-    pairs = {('ecr:' + a, r) for a in ECR_ACTIONS for r in repositories}
+    pairs = {('ecr:' + a, r) for a in ECR_ACTIONS for r in repositories.values()}
     pairs.update(('s3:' + a, 'arn:aws:s3:::' + bucket) for a in BUCKET_ACTIONS)
-    pairs.update(('s3:' + a, r) for a in ('GetObject', 'GetObjectVersion', 'PutObject') for r in resources)
+    pairs.update(('s3:GetObject', r) for r in resources)
+    pairs.update(('s3:' + a, r) for a in ('GetObjectVersion', 'PutObject')
+                 for r in resources if not r.endswith('/state/*'))
+    state = f'arn:aws:s3:::{bucket}/v2/HOM/state/'
+    pairs.update(('s3:PutObject', state + name + '.json') for name in (*repositories, 'promotion-lock'))
     return pairs
+
+
+def required_conditions(action, resource):
+    if action == 's3:ListBucketVersions':
+        return ({'StringLike': {'s3:prefix': [f'v2/HOM/{s}/*' for s in SPACES if s != 'state']}},)
+    if action != 's3:PutObject':
+        return ({},)
+    absent = {'StringEquals': {'s3:if-none-match': '*'}}
+    if resource.endswith('/state/promotion-lock.json'):
+        return (absent, {'Null': {'s3:if-match': 'false'}})
+    return ({},) if '/v2/HOM/state/' in resource else (absent,)
 
 
 def verify_inline(doc, allowed):
@@ -78,7 +96,7 @@ def verify_inline(doc, allowed):
         raise IdentityHold('INLINE_DOCUMENT')
     seen, sids = set(), set()
     for row in doc['Statement']:
-        if (set(row) != {'Sid', 'Effect', 'Action', 'Resource'} or not row['Sid']
+        if (set(row) - {'Condition'} != {'Sid', 'Effect', 'Action', 'Resource'} or not row['Sid']
                 or row['Sid'] in sids or row['Effect'] != 'Allow'):
             raise IdentityHold('INLINE_STATEMENT')
         sids.add(row['Sid'])
@@ -86,11 +104,11 @@ def verify_inline(doc, allowed):
         resources = row['Resource'] if isinstance(row['Resource'], list) else [row['Resource']]
         if not actions or not resources:
             raise IdentityHold('INLINE_EMPTY')
-        pairs = {(a, r) for a in actions for r in resources}
+        pairs = {(a, r, canonical_hash(row.get('Condition', {}))) for a in actions for r in resources}
         if pairs & seen:
             raise IdentityHold('INLINE_DUPLICATE')
         seen.update(pairs)
-    if seen != allowed:
+    if seen != {(a, r, canonical_hash(c)) for a, r in allowed for c in required_conditions(a, r)}:
         raise IdentityHold('INLINE_SCOPE')
 
 

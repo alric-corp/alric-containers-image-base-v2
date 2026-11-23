@@ -25,12 +25,20 @@ def _digest(value):
 class Closure:
     index: str
     children: tuple
-    referrers: tuple  # (subject, tuple of referrer digests) for the index and both platforms
+    referrers: tuple  # (subject, active referrers), including signatures of other referrers
     blobs: tuple
 
     def manifests(self):
-        refs = (ref for _, items in self.referrers for ref in items)
-        return (*self.children, self.index, *refs)
+        edges = dict(self.referrers)
+        ordered = [*self.children, self.index]
+        visited = set(ordered)
+        for subject in ordered:
+            for ref in edges.get(subject, ()):
+                require(ref not in visited, 'OCI manifest has duplicate or cyclic parentage')
+                ordered.append(ref)
+                visited.add(ref)
+        require(visited == set(edges), 'OCI graph contains an unreachable manifest')
+        return tuple(ordered)
 
 
 class ClosureReader(Prefetcher):
@@ -70,7 +78,6 @@ class ClosureReader(Prefetcher):
             require(isinstance(token, str) and token and token not in tokens, 'invalid referrer pagination')
             tokens.add(token)
             params['nextToken'] = token
-        require(bool(digests), 'required signature or attestation referrer is absent')
         self.refs[subject_digest] = tuple(sorted(digests))
         return self.refs[subject_digest]
 
@@ -78,6 +85,14 @@ class ClosureReader(Prefetcher):
         self.layout.mkdir(parents=True, exist_ok=False)
         self.refs = {}
         self.fetch(_digest(index))
+        roots = set(self.refs)
+        require(all(self.refs.values()), 'required signature or attestation referrer is absent')
+        queue = list(roots)
+        for subject in queue:
+            for ref in self.refs[subject]:
+                if ref not in self.refs:
+                    self._fetch_referrers(ref)
+                    queue.append(ref)
         index_doc = json.loads(content(self.layout, index))
         children, blobs, platforms = [], set(), set()
 
@@ -111,9 +126,12 @@ class ClosureReader(Prefetcher):
         for subject, referrers in self.refs.items():
             for ref in referrers:
                 doc = read_manifest(ref)
-                require(descriptor(doc['subject']) == subject, 'referrer binds another subject')
-        require(set(self.refs) == {index, *children}, 'incomplete subject inventory')
-        return Closure(index, tuple(children), tuple(sorted(self.refs.items())), tuple(sorted(blobs)))
+                require(descriptor(doc['subject']) == subject and doc['subject']['mediaType'] ==
+                        json.loads(content(self.layout, subject))['mediaType'], 'referrer binds another subject')
+        require(roots == {index, *children}, 'incomplete subject inventory')
+        result = Closure(index, tuple(children), tuple(sorted(self.refs.items())), tuple(sorted(blobs)))
+        result.manifests()  # validate the traversal before it can enter a frozen plan
+        return result
 
 
 def content(layout, digest):
