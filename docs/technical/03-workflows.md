@@ -453,7 +453,7 @@ O teste `tests/contracts/test_workflow_inventory.py` confere que cada job com
 `id-token: write` está listado no inventário da CL-09 §10.6 e que os escritores de DEV estão
 no mesmo grupo de concorrência. Um workflow novo com OIDC precisa entrar nesse inventário.
 
-## 3.12 `cycle-dev.yml`: o ciclo DEV em um run (#179, cortes 1 e 2; #239)
+## 3.12 `cycle-dev.yml`: o ciclo DEV em um run (#179, cortes 1, 2 e 3a; #239)
 
 **Propósito.** Despacha, uma vez cada e em ordem, os workflows que já existem e espera o fim de cada um: build, scan e
 publicação; assinatura (um run por unidade); registro da Release; consumer smoke (um run por unidade); aprovação por
@@ -483,8 +483,8 @@ código e uma variável de repositório não é segredo, então o log mostra as 
 abaixo); id do ciclo `op-cycle-r<run>-a<tentativa>`, novo a cada tentativa. Com os dois lados gerados no mesmo
 ciclo, a igualdade do hash é verificação de integridade e não autorização: a autorização é a política.
 
-**Regras.** O `sha` é o mesmo em todos os passos; se a `develop` avançar antes do fim, o ciclo para com `HOLD`
-(`DEVELOP_MOVED`). Cada passo só sai com as entradas obrigatórias do workflow real e passa pelo adaptador
+**Regras.** O `sha` de cada passo é a cabeça da `develop` naquele instante, e só uma cabeça provada (ver "Continuidade
+(corte 3a)"): se a `develop` avançar e o avanço não for provado, o ciclo para com `HOLD` (`DEVELOP_MOVED_*`). Cada passo só sai com as entradas obrigatórias do workflow real e passa pelo adaptador
 (`cycle_actions_adapter.py`). A primeira falha, de qualquer run, é `HOLD`: nada depois é despachado, nada é pulado, nada é
 repetido. Uma nova tentativa do mesmo run acha o build da primeira pelo título e para com `PRIOR_RUN_EXISTS` antes de
 despachar.
@@ -497,11 +497,44 @@ O prazo do ciclo é conferido antes de cada despacho e ao esperar um run. A falh
 `HOLD` `ARTIFACT_TRANSPORT`; a listagem do artifact precisa dar o `digest` e o endereço assinado precisa ser do
 armazenamento de artifacts, senão é `HOLD`. O runner roda com `python -I -B`.
 
-**Artifact.** `cycle-dev-record-r<run>-a<tentativa>` (90 dias): `cycle-record.json`, só identificadores (ids e endereços
-dos runs, unidades, janela, hash da configuração, resultado e, se houve, o `HOLD`).
+**Continuidade (corte 3a).** O que as guardas amarram (lido nos workflows e na documentação do GitHub): o
+`workflow_dispatch` roda o arquivo do ref informado (ramo ou tag, nunca um SHA solto), e os sete workflows filhos exigem
+`sha == GITHUB_SHA`, a cabeça do ref no instante do despacho, e fazem o checkout desse `sha`. Logo não há como fixar o código
+do ciclo no SHA antigo: os passos seguintes rodam no código da cabeça atual. `sign-dev`, `consumer-smoke-dev`,
+`approve-policy-dev`, `promote-dev` e `independent-read-dev` exigem `refs/heads/develop`; o emissor do atestado fixa o
+mesmo ref. `sign`, `release-register` e `approve-policy` leem o `head_sha` do run de build como `source_sha` do release, e a
+leitura independente exige o `source_sha` igual ao `head_sha` do build, não ao `sha` do próprio passo. O `promote-dev` põe
+no atestado o hash de `docs/engineering/contrato-composicao-cli-cl-09.md`, o `pyproject.toml` lê o `README.md`, e o runner
+lê, do seu próprio checkout, o catálogo, os workflows e o `promote-dev.yml` do hash.
 
-**O que não faz.** Não escolhe unidades (isso é o seletor da #216), não libera a `develop` entre passos, não retoma um
-ciclo, não liga `schedule`, não lê o destino. O adaptador real foi exercitado só contra respostas simuladas até a primeira
+A regra: com a cabeça diferente da do passo anterior, o runner só continua se provar por API (`GET compare`, a partir do SHA
+em que o ciclo começou) que (1) é avanço simples (`status` `ahead`, `behind_by` 0, base e merge base iguais ao SHA do ciclo;
+depois de um primeiro avanço, a última cabeça aceita também é ancestral: sem reescrita); (2) a lista é inteira (a API mostra
+no máximo 300 arquivos, então 300 ou mais é `HOLD`; os commits listados são exatamente `total_commits`, o último é a cabeça
+nova, no máximo 50); e (3) todo caminho alterado, e o nome antigo de cada renomeação, está na lista fechada de caminhos
+inertes: `docs/` (exceto o arquivo do contrato acima) e `AGENTS.md`, `CONTRIBUTING.md` e `CONTRIBUTORS.md` da raiz. Todo o
+resto é consumido pela cadeia (workflows, `pipeline/`, `src/`, `policies/`, `tools/`, `infra/`, `hosted/`, os testes,
+`README.md`, `pyproject.toml`, `setup.py`) e dá `HOLD`. Como a comparação é sempre com o SHA em que o ciclo começou, todo
+passo rodou com os arquivos consumidos iguais aos que o runner leu. No máximo seis cabeças são aceitas por ciclo.
+
+Códigos de `HOLD`: `DEVELOP_MOVED_NOT_READ` (comparação não lida ou de forma inesperada), `_NOT_AHEAD` (não é avanço
+simples: reescrita, divergência, volta ao SHA inicial), `_TOO_LARGE` (mais de 50 commits), `_INCOMPLETE` (lista cortada ou que
+não bate com o total), `_CONSUMED` (caminho fora da lista inerte; o registro traz até dez) e `_LIMIT` (sétimo avanço). O
+registro traz `continuity`: o SHA inicial, o SHA do build e cada avanço aceito (base, cabeça, commits, arquivos, caminhos
+inertes, cabeça anterior, estágio e motivo); em `HOLD`, `hold.evidence` traz os dados da comparação. O `source_sha` de um
+release já registrado nunca muda: os passos depois do build o nomeiam como `source_sha`, e o adaptador o confere com o run
+de build. Um avanço antes do build vale a mesma regra, e o build então é da cabeça nova.
+
+O que não cobre: um push entre a leitura da cabeça e o despacho (o adaptador lê de novo, e os workflows recusam
+`sha != GITHUB_SHA`), um consumidor de caminho inerte que a leitura do repositório não achou, e uma resposta maior que o
+limite do leitor (4 MB), que é `HOLD` `DEVELOP_MOVED_NOT_READ`. O tempo: a comparação são no máximo duas leituras por avanço
+aceito (até seis avanços), dentro do orçamento de 340 minutos, conferido antes de cada despacho.
+
+**Artifact.** `cycle-dev-record-r<run>-a<tentativa>` (90 dias): `cycle-record.json`, só identificadores (ids e endereços
+dos runs, unidades, janela, hash da configuração, a cadeia de SHAs, resultado e, se houve, o `HOLD` com os dados dele).
+
+**O que não faz.** Não escolhe unidades (isso é o seletor da #216), não segue a `develop` além de um avanço que não prova, não
+retoma um ciclo (3b), não liga `schedule` (3c), não lê o destino. O adaptador real foi exercitado só contra respostas simuladas até a primeira
 execução real (a primeira deu `HOLD` na correlação do build, corrigida no corte 2).
 
 **Ponto aberto: variáveis no log.** `${{ toJSON(vars) }}` no `env:` do passo `Run the cycle` faz o cabeçalho do log listar
