@@ -26,7 +26,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
 | `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
 | `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates) |
-| `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` | `factory-v2-cycle-schedule` (próprio) | não | não (só lê o GitHub e grava o registro de decisão; não dispara nada) |
+| `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` e `schedule` (11:17 e 23:17 UTC) | `factory-v2-cycle-schedule` (próprio) | não | não (só lê o GitHub e grava o registro de decisão; não dispara nada) |
 
 **Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para seis
 workflows de DEV e de conformidade da tabela (eram sete até a retirada do `approve-dev.yml`, #219)
@@ -36,10 +36,10 @@ um aplicará o novo nome: `build-scan-publish-dev.yml`, `promote-dev.yml`, `sign
 `independent-read-dev.yml`. Ao renomear, atualize
 esta tabela e o mapa do README.
 
-**Nenhum workflow tem o gatilho `schedule`** (nenhum `on:` o traz; o teste
-`tests/contracts/test_cycle_schedule_workflow.py` confere todos). O texto "schedule" aparece só no nome e no grupo
-do avaliador `cycle-schedule.yml` (seção 3.13), que é `workflow_dispatch` e só avalia. A operação automática agendada
-é **planejada** (ver capítulo 9, seção 9.5): o gatilho vem no incremento 3c-2, depois da prova do avaliador.
+**Só um workflow tem o gatilho `schedule`: o avaliador `cycle-schedule.yml`** (seção 3.13, corte 3c-2; D58). Ele roda
+duas vezes por dia, **só avalia** e não dispara nada; nenhum outro `on:` traz `schedule` (o teste
+`tests/contracts/test_cycle_schedule_workflow.py` confere todos). A operação automática que **dispara** ciclos continua
+**planejada** e não autorizada (ver capítulo 9, seção 9.5): é o corte 3c-3.
 
 **Propriedades comuns aos workflows de DEV** (conferidas nos YAMLs e nos testes
 `tests/contracts/test_*_workflow.py`):
@@ -598,10 +598,11 @@ de identidade; é item próprio (o repositório é privado e nada disso vai ao r
 **Propósito.** Decide, para cada unidade do catálogo (ou a lista pedida), se um ciclo é necessário, **antes** de qualquer
 coisa o iniciar. É a autoridade de disparo, não uma segunda implementação do ciclo: `cycle-dev.yml` continua dono dos sete
 estágios. Neste corte ele **só avalia**: lê (GET) e grava um registro de decisão; o que ele iniciaria (`ELIGIBLE`) fica
-apenas registrado. Não existe caminho mutável e não existe `schedule`: o gatilho agendado é o incremento 3c-2, depois da
-prova do avaliador no GitHub real. O cron não substitui a detecção de mudança: o cron só chamará esta avaliação.
+apenas registrado. Não existe caminho mutável. Desde o corte 3c-2 ele também roda no gatilho `schedule` (dois horários por
+dia, seção "O gatilho agendado" abaixo), sempre só em `evaluate`. O cron não substitui a detecção de mudança: o cron só chama
+esta avaliação.
 
-**Gatilho.** Só `workflow_dispatch`, em `develop`.
+**Gatilho.** `workflow_dispatch` e `schedule`, os dois só em `develop` (ver "O gatilho agendado"). Os inputs abaixo são do despacho manual; o evento `schedule` não tem inputs.
 
 | Input | Obrigatório | Regra |
 | --- | --- | --- |
@@ -689,7 +690,7 @@ de segurança do topo, um erro que nada tratou é impresso com o traceback (não
 
 **Atraso.** O registro traz, em `schedule`, quando a última avaliação concluída terminou, `since_last_seconds`,
 `late_by_seconds` e `late` contra o intervalo esperado, e `failed_since_last_success`. A primeira avaliação não tem anterior
-(`FIRST_EVALUATION`). O 3c-2 observa esses campos.
+(`FIRST_EVALUATION`). Com o gatilho agendado o registro também traz `trigger` e `missed_slots` (seção "O gatilho agendado").
 
 **Artifact.** `cycle-schedule-decision-r<run>-a<tentativa>` (90 dias): `cycle-schedule-decision.json`, só identificadores
 (unidades, hashes, ids de runs, janela, códigos); `writes` diz `performed: false` e `dispatches: 0`.
@@ -700,8 +701,7 @@ hasheia, o catálogo no commit da base (os membros de uma unidade são a unidade
 suporte e de ciclo de vida, e um push entre as leituras e a decisão. O leitor real foi exercitado só por leitura contra o serviço
 real; a prova no GitHub Actions é o passo seguinte.
 
-**Para o 3c-2 e o 3c-3.** 3c-2: ligar o gatilho `schedule` mantendo `evaluate` (o registro é o que o agendamento produz e
-observa; o cron só chama a avaliação). 3c-3, o caminho mutável: só depois da prova do 3c-2, com decisão do Owner: despachar
+**Para o 3c-3.** O 3c-2 ligou o gatilho `schedule` mantendo `evaluate`. 3c-3, o caminho mutável: só depois da prova do 3c-2, com decisão do Owner: despachar
 `cycle-dev.yml` (precisa de `actions: write` num job separado, com a mesma avaliação como pré-condição lida de novo antes do
 despacho, e a chave de deduplicação no título ou no registro do ciclo para que a segunda avaliação a ache). O ajuste do
 `DESTINATION_UNKNOWN` logo depois do `promote` entrou no corte 3c-1b (próximo parágrafo).
@@ -719,5 +719,52 @@ despacho por cima. Ainda não livre depois das esperas, o `HOLD` é o mesmo, sem
 (esperas e, por leitura, o que cada listagem respondeu: status HTTP, `total_count`, linhas e runs sem workflow); livre depois de uma espera,
 o registro traz `destination_waits`. Se a ocorrência seguinte mostrar um run vivo legítimo, ele aparece nessa evidência e o
 `HOLD` continua.
+
+**O gatilho agendado (corte 3c-2; D58).**
+
+| | |
+| --- | --- |
+| Entradas do cron | `17 11 * * *` e `17 23 * * *` (as duas em UTC; o texto do YAML e `SCHEDULE_CRONS` do avaliador são iguais, um teste lê os dois) |
+| Horário em UTC | 11:17 e 23:17 |
+| Horário em São Paulo | 08:17 e 20:17 (UTC-3, sem horário de verão desde 2019). O 20:17 é a janela segura posterior do mesmo dia |
+| Quantas por dia | 2, dentro das 12 avaliações por dia autorizadas. O minuto 17 foge do início da hora, o horário de maior carga que a documentação do GitHub cita |
+
+O que a documentação oficial do GitHub diz sobre o evento `schedule` (fato, lido em 24/11/2026 em "Events that trigger
+workflows"): "Scheduled workflows run on the latest commit on the default branch" e "will only run on the default branch"
+(`GITHUB_SHA` é o último commit da branch padrão e `GITHUB_REF` é a branch padrão; aqui a padrão é `develop`, conferido por
+GET); "The `schedule` event can be delayed during periods of high loads of GitHub Actions workflow runs. High load times
+include the start of every hour" e, sob carga alta, "some queued jobs may be dropped"; "In a public repository, scheduled
+workflows are automatically disabled when no repository activity has occurred in 60 days" (**este repositório é privado**: a
+regra dos 60 dias é dita para repositório público e a página não a estende a privado; ainda assim **não é garantia**, por isso o
+registro diz o buraco, `missed_slots`); "Notifications for scheduled workflows are sent to the user who last modified the cron
+syntax in the workflow file" (a página não diz de forma direta quem é o `github.actor` de um run agendado: não se usa o ator
+como prova; a prova de que não houve humano é o `event` do run); "By default, scheduled workflows run in UTC"; o intervalo mínimo é
+de 5 minutos; a expressão que disparou está em `github.event.schedule`. O contexto `github` não tem `run_started_at`: o
+avaliador usa o relógio dele como início (alguns minutos depois da criação do run).
+
+**O guarda de origem por evento.** Aceitos: o despacho manual e o `schedule` de uma das duas expressões declaradas, os dois com
+`GITHUB_REF` igual a `refs/heads/develop`, repositório e `workflow_ref` do próprio `cycle-schedule.yml`. Qualquer outro evento
+(`push`, `pull_request`, `workflow_run`, `repository_dispatch`, `workflow_call`...) é recusado (saída 2). Num run agendado não há
+inputs: o `sha` é o `GITHUB_SHA` do próprio run, o modo é fixo `evaluate` (o input `mode` não é lido), o catálogo inteiro,
+`expected_interval_minutes` = 720 (as duas execuções são 12 h uma da outra; um slot que não rodou aparece como atraso). O script
+repete a trava: no evento `schedule` recusa unidades, declaração de origem, outro intervalo e qualquer limite diferente de 9
+unidades, 400 requisições, 12 ciclos por dia e janela de 24 h. Se `develop` andou entre o commit do gatilho e a leitura, o
+registro é `HOLD`, como já era.
+
+**O registro do gatilho.** `trigger`: `event` (`schedule` ou `workflow_dispatch`), `cron` (só o texto da expressão que
+disparou), `started_at` (relógio do avaliador) e `started_at_source`, `scheduled_slot` (o instante UTC mais recente da
+expressão não posterior ao início), `start_delay_seconds`, `late_start` (atraso maior que `late_start_limit_seconds`, 30 min:
+bem acima dos minutos de atraso comuns fora do início da hora e bem abaixo das 12 h até o próximo slot) e `declared_crons`. No
+despacho manual não há slot (campos `null`). Em `schedule`, `missed_slots` conta os slots declarados depois do fim da última
+avaliação concluída e antes do slot deste run (no despacho, até agora): um avaliador que acorda depois de um buraco o diz.
+`late_start` e `missed_slots` maior que zero saem como `::warning::`; **não falham o run** nem mudam o significado de nenhum
+veredito. **Prova de execução sem humano:** o registro diz `schedule`; a evidência independente é o próprio run na API
+(`event` igual a `schedule`).
+
+**Limites autorizados (D58) e o que não está autorizado.** Autorizado: avaliação agendada e automática, consultas só de leitura,
+registro de decisões por unidade, detecção de atrasos e de ausência de execução, até 12 avaliações por dia (são 2), 9 unidades,
+400 requisições por avaliação e janela de 24 horas. **Não autorizado e inexistente neste workflow:** disparar ciclos AWS
+mutáveis, integrar PRs, promover releases, alterar IAM, permissões ou infraestrutura. O workflow não ganhou `actions: write`,
+`id-token`, role nem secret, e não despacha nada; um teste de contrato confere cada um. O custo estimado não é bloqueio.
 
 **Diagnóstico.** O resumo do run lista cada unidade com a decisão e o código; `cycle-schedule-decision.json` traz os dados.
