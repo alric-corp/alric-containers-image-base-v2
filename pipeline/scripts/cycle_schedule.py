@@ -44,6 +44,19 @@ Different: ``ELIGIBLE``, with the names that changed (``SOURCE_CHANGED``, ``COMP
 ``REEVALUATION_CHANGED``, ``POLICY_CHANGED``). No cycle in the records, or any value that cannot be read:
 ``HOLD``, never ``NO_CHANGE``.
 
+The second source (cut 3c, #239, D59 section 7; ``cycle_necessity``). A basis that did not change says nothing of what the world
+changed under the same commit, so a unit with a baseline and an unchanged basis is also compared with the officials (official
+sources only, no third party): its Wolfi packages (the versions of the SPDX SBOMs of the baseline build, from the artifact
+``sbom-and-build-inputs`` of that build run) against the signed ``APKINDEX`` of packages.wolfi.dev, and the Factory packages of a
+route against the release data of their vendor (Node: signed ``SHASUMS256.txt``; .NET: two official channels that must agree). A
+newer version is ``ELIGIBLE`` with the reason ``WOLFI_CHANGED`` or ``UPSTREAM_CHANGED`` and the evidence (every read with its
+source, instant and SHA-256, in ``necessity``); an unreadable, unverified, ambiguous or disagreeing source is a HOLD of the
+unit (``WOLFI_INDEX_NOT_READ``, ``WOLFI_SOURCE_AMBIGUOUS``, ``NECESSITY_BASELINE_NOT_READ``, ``UPSTREAM_NOT_READ``,
+``UPSTREAM_SOURCES_DISAGREE``, ``UPSTREAM_UNSUPPORTED``, ``SECOND_SOURCE_NOT_CONFIGURED``), never ``NO_CHANGE`` and never
+``ELIGIBLE``. Each read counts in the budget of requests and is bounded by the deadline. A unit whose basis changed is already
+ELIGIBLE and does not read the officials. For a route, ``UPSTREAM_CHANGED`` says the pin of the recipe is behind the vendor: the
+cycle builds the pin, so the pin moves first (the mechanical update), and the record says which version is pinned and which is available.
+
 Per-unit checks, in this order, each with its own HOLD code: the unit is in the catalog and its name is well formed
 (``UNIT_NOT_IN_CATALOG``, ``INPUT_INVALID``); it is eligible by the promotion policy (``POLICY_DISABLED``,
 ``UNIT_NOT_IN_POLICY``, ``POLICY_NOT_READ``); the route gate of #216 accepts it (``route_select.classify``, called
@@ -185,6 +198,7 @@ catalog_unit = runner.catalog_unit
 retry = runner.retry
 facts = _sibling('cycle_facts')
 route = _sibling('route_select')
+necessity = _sibling('cycle_necessity')
 plan = _guarded('execution_plan')
 
 SCHEMA = 1
@@ -290,8 +304,14 @@ VERDICT_DOES_NOT_PROVE = (
     'evaluation decides it, and a run in flight older than the declared limit is a red HOLD (CYCLE_STUCK, ACTIVE_RUN_STUCK)',
     'that the table of structural pairs is complete for the future: a pair (unit, code) that is not in it is the red HOLD '
     'STRUCTURAL_PAIR_UNKNOWN, and a code outside the closed list is an undetermined HOLD')
+# What the second source (``cycle_necessity``) adds to a NO_CHANGE: the official sources were read and say nothing is newer.
+PROVES_SECOND_SOURCE = (
+    'every Wolfi package of the SBOMs of the last COMPLETE build has no newer version in the signed index of packages.wolfi.dev '
+    '(x86_64 and aarch64), read now',
+    'the Factory packages of a route have no newer version of their pinned line in the official release data of their vendor, read now')
 DOES_NOT_PROVE = (
-    'that upstream (Wolfi) published nothing new: no file here pins the versions the build resolves',
+    'a Wolfi package that is not in the SBOMs of the last COMPLETE build (a new dependency of a package) and an upstream line other than '
+    'the pinned one: only what the baseline resolved is compared with the officials',
     'the state of stable and of the destination: S3 and ECR are read by the observer, never by this evaluator',
     'that the scripts, the CLI or the build workflow did not change: no fact hashes them',
     'the support and lifecycle sources')
@@ -531,6 +551,15 @@ class CountingReader:
         self._reader, self.limit, self.made, self.exceeded = reader, limit, 0, False
         self.deadline, self.read_seconds = deadline, read_seconds
 
+    def charge(self, count=1):
+        """Count requests that are not ``get`` (the second source, an artifact download): refused past the limit and the deadline."""
+        if self.deadline is not None and self.deadline.reached():
+            raise DeadlineExceeded('the clock deadline of the evaluation was reached')
+        if self.made + count > self.limit:
+            self.exceeded = True
+            raise BudgetExceeded('the requests of the evaluation reached the limit')
+        self.made += count
+
     def get(self, path, query):
         if self.deadline is not None and self.deadline.reached():
             raise DeadlineExceeded('the clock deadline of the evaluation was reached')
@@ -553,6 +582,22 @@ class DeadlineFetcher:
             raise DeadlineExceeded('the clock deadline of the evaluation was reached')
         return bounded_by(self._deadline, DOWNLOAD_SECONDS if self._download_seconds is None else self._download_seconds,
                           lambda: self._fetcher.artifact_zip(repository, artifact_id))
+
+
+EXTERNAL_SECONDS = 120   # the total time of one read of an official source (the Wolfi index is 11 MB); never more than the deadline leaves
+
+
+class ExternalReader:
+    """The reads of the second source: ``get(url, limit)`` of an official site, each one counted in the same budget of requests
+    as the reads of the service, bounded in time and never past the deadline. It has no other method."""
+
+    def __init__(self, source, counting, deadline, seconds=None):
+        self._source, self._counting, self._deadline = source, counting, deadline
+        self._seconds = EXTERNAL_SECONDS if seconds is None else seconds
+
+    def get(self, url, limit):
+        self._counting.charge(1)
+        return bounded_by(self._deadline, self._seconds, lambda: self._source.get(url, limit))
 
 
 def deadline_ask(ask, deadline):
@@ -803,7 +848,7 @@ class Evaluation:
     """One evaluation of the units at the head of develop. Every outside effect is an object given here."""
 
     def __init__(self, *, sha, context, params, units, reader, fetcher, ask, workflows, root, now, origins=None,
-                 origins_sha256=None, input_error=None, local=None, deadline=None):
+                 origins_sha256=None, input_error=None, local=None, deadline=None, external=None, clock=None, verifiers=None):
         self.sha, self.context, self.params, self.requested = sha, context, params, units
         self.deadline = deadline         # the clock deadline (Deadline), or None
         self.input_error = input_error   # why the units asked for are not well formed, or None
@@ -813,6 +858,10 @@ class Evaluation:
         self.origins = origins or {}
         self.origins_sha256 = origins_sha256   # the sha256 of the declaration file the origins were read from, or None
         self.evidence = None        # {route unit: evidence}, or None while the evidence is not read (a route unit is then refused)
+        self.external = external    # the reads of the second source (``ExternalReader``), or None: then it is not configured
+        self.verifiers = verifiers or {}   # the OpenPGP check of the Node manifest, replaceable by a test
+        self.journal = necessity.Journal(external.get, clock or (lambda: self.now)) if external is not None else None
+        self._indexes = {}          # arch -> (the versions of the verified Wolfi index, the facts of it) or the Stop
         self.window, self.window_start = window_of(now, params['window_seconds'])
         self.repository = REPOSITORY
         self._rows = None           # the cycle runs, newest first, or the Stop that stopped the reading
@@ -1150,6 +1199,74 @@ class Evaluation:
             raise Stop('POLICY_NOT_READ', commit=sha, reason=str(error)[:200]) from error
         return plan.fingerprint(policy), policy, allowed
 
+    # -- the second source of the need (official Wolfi index and vendors), cut 3c second source
+    def wolfi_index(self, arch):
+        """The versions of the signed Wolfi index of ``arch`` and the facts of the read; Stop when it is not proven. Read once."""
+        if arch not in self._indexes:
+            try:
+                key = self.local[0](necessity.WOLFI_KEY_PATH)
+                if key is None:
+                    raise necessity.Unread('WOLFI_INDEX_NOT_READ', arch=arch, reason='the pinned Wolfi key is absent from the checkout')
+                raw, read = self.journal.get(necessity.WOLFI_INDEX_URL.format(arch=arch), necessity.INDEX_LIMIT, 'WOLFI_INDEX_NOT_READ')
+                versions, facts_of = necessity.read_index(raw, key.decode('utf-8'), arch, self.now)
+                self._indexes[arch] = (versions, {**facts_of, **read})
+            except necessity.Unread as unread:
+                self._indexes[arch] = Stop(unread.code, **{'arch': arch, **unread.data})
+            except Exception as error:   # a defect is not a source
+                self._indexes[arch] = Stop('WOLFI_INDEX_NOT_READ', arch=arch, reason=type(error).__name__)
+        if isinstance(self._indexes[arch], Stop):
+            raise self._indexes[arch]
+        return self._indexes[arch]
+
+    def baseline_sbom(self, unit, members, read):
+        """The packages the last COMPLETE build of the unit resolved, from the SPDX SBOMs that build preserved: (them, the read)."""
+        def unread(reason, **data):
+            return Stop('NECESSITY_BASELINE_NOT_READ', reason=reason, **data)
+        built = [entry for entry in read['entries'] if entry['stage'] == 'build' and entry.get('run_id') is not None]
+        if len(built) != 1:
+            raise unread('the baseline record does not name exactly one build run')
+        run, attempt = built[0]['run_id'], built[0]['attempt']
+        state, found = adapter._listing(self.reader, f'/repos/{self.repository}/actions/runs/{run}/artifacts', {}, 'artifacts')
+        if state != 'OK':
+            raise unread('the artifacts of the build run were not listed', run=run, detail=str(found)[:120])
+        name = necessity.SBOM_ARTIFACT.format(attempt=attempt)
+        listed = [item for item in found if item.get('name') == name]
+        if len(listed) != 1 or listed[0].get('expired') is not False or not isinstance(listed[0].get('id'), int) \
+                or not isinstance(listed[0].get('digest'), str):
+            raise unread(f'the build run has not exactly one live artifact {name} with a digest', run=run)
+        try:
+            self.reader.charge(2)       # the download is two calls (the address, then the storage)
+            data = self.fetcher.artifact_zip(self.repository, listed[0]['id'])
+        except Exception as error:
+            raise unread('the SBOM artifact was not downloaded', run=run, detail=type(error).__name__) from error
+        try:
+            packages = necessity.baseline_packages(data, listed[0]['digest'], members, route.factory_packages())
+        except necessity.Unread as unread_error:
+            raise Stop(unread_error.code, run=run, **unread_error.data) from unread_error
+        return packages, {'run': run, 'artifact': name, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data),
+                          'packages': len(packages)}
+
+    def second_source(self, unit, row, read):
+        """What the officials say is new for a unit whose basis did not change: the evidence and the reasons (``WOLFI_CHANGED``,
+        ``UPSTREAM_CHANGED``). Stop when anything is not proven: never a presumed "nothing new"."""
+        if self.external is None:
+            raise Stop('SECOND_SOURCE_NOT_CONFIGURED', reason='the evaluation was given no official source to read')
+        members = dict(self.catalog)[unit]
+        indexes, index_reads = {}, []
+        for arch in necessity.ARCHES:
+            indexes[arch], facts_of = self.wolfi_index(arch)
+            index_reads.append(facts_of)
+        baseline, sbom = self.baseline_sbom(unit, members, read)
+        try:
+            wolfi = necessity.wolfi_check(baseline, indexes, index_reads)
+            upstream = [necessity.upstream_check(self.journal, self.local[0], self.local[1], self.root, package,
+                                                 verifiers=self.verifiers)
+                        for package in row['route']['packages']]
+        except necessity.Unread as unread:
+            raise Stop(unread.code, **unread.data) from unread
+        reasons = wolfi['reasons'] + (['UPSTREAM_CHANGED'] if any(item['newer'] for item in upstream) else [])
+        return {'baseline_sbom': sbom, 'wolfi': wolfi, 'upstream': upstream, 'reasons': reasons}
+
     # -- the decision of one unit
     def decide(self, unit):
         """The decision of one unit: a dict with ``decision`` (NO_CHANGE, ELIGIBLE or HOLD) and what backs it."""
@@ -1208,12 +1325,28 @@ class Evaluation:
         row['baseline'] = {'run_id': baseline['id'], 'window': read['cycle']['window'], 'build_sha': read['build_sha'],
                            'basis': before}
         changed = [f'{name.upper()}_CHANGED' for name in BASIS if current[name] != before[name]]
+        second, key_basis = None, current
         if not changed:
-            row.update(decision='NO_CHANGE', code='NO_CHANGE', proves=list(PROVES), does_not_prove=list(DOES_NOT_PROVE))
-            return row
-        version = facts.fingerprint(current)
-        duplicates = self.started_in_window(unit, current)
-        key = dedup_key(unit, current, self.window)
+            # the basis is the same: the second source decides (what the officials say is new under an unchanged commit)
+            second = self.second_source(unit, row, read)
+            row['necessity'] = second
+            if not second['reasons']:
+                row.update(decision='NO_CHANGE', code='NO_CHANGE', proves=list(PROVES) + list(PROVES_SECOND_SOURCE),
+                           does_not_prove=list(DOES_NOT_PROVE))
+                return row
+            changed = second['reasons']
+            key_basis = {**current, 'second_source': facts.fingerprint({
+                'wolfi': [(item['package'], item['arch'], item['available']) for item in second['wolfi']['changed']],
+                'wolfi_count': second['wolfi']['changed_count'],
+                'upstream': [(item['package'], item['available']) for item in second['upstream'] if item['newer']]})}
+        else:
+            row['necessity'] = {'state': 'NOT_CONSULTED', 'reason': 'the basis of the unit already changed'}
+        version = facts.fingerprint(key_basis)
+        # A cycle of the unit started in this window with the same basis is a duplicate of a change of the basis. A change the second
+        # source found is under the baseline: any later cycle of the unit is its newest run (in flight, open or COMPLETE, and then it
+        # is the new baseline), so a cycle of the window that is not the baseline is older than the evidence and no duplicate of it.
+        duplicates = self.started_in_window(unit, current) if second is None else []
+        key = dedup_key(unit, key_basis, self.window)
         if duplicates:
             raise Stop('KEY_ALREADY_STARTED', dedup_key=key, window=self.window, runs=duplicates)
         row.update(decision='ELIGIBLE', code='ELIGIBLE', reasons=changed, dedup_key=key,
@@ -1450,7 +1583,7 @@ def _summary(record, environ):
         stream.write('\n'.join(lines) + '\n')
 
 
-def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=time.time):
+def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=time.time, source=None, verifiers=None):
     environ = os.environ if environ is None else environ
     parser = argparse.ArgumentParser(prog='cycle_schedule.py', description=__doc__.split('\n')[0])
     commands = parser.add_subparsers(dest='command', required=True)
@@ -1505,6 +1638,8 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
         counted = CountingReader(reader if reader is not None else adapter.HttpReader(), params['max_requests'], deadline)
         evaluation = Evaluation(
             sha=arguments.sha, context=context, params=params, units=names, reader=counted,
+            external=ExternalReader(source if source is not None else necessity.HttpSource(), counted, deadline), clock=clock,
+            verifiers=verifiers,
             fetcher=DeadlineFetcher(fetcher if fetcher is not None else runner.HttpFetcher(), deadline),
             ask=deadline_ask(ask if ask is not None else catalog_unit.ask_cli(arguments.cli), deadline),
             workflows=arguments.workflows, root=arguments.root, now=now, origins=origins,
