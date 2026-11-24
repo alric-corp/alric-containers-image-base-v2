@@ -664,6 +664,26 @@ Um par da tabela cuja unidade passou do bloqueio é informado (`structural_clear
 sem erro; os pares de unidades que o run não avaliou ficam à parte (`structural_not_evaluated`). A tabela e o sha256 dela entram no
 registro (`structural_table`); um teste fixa o conteúdo e o hash, de modo que qualquer edição da tabela é uma edição revisada.
 
+**A segunda fonte de necessidade (#239, D59 §7; `pipeline/scripts/cycle_necessity.py`).** A base material de uma unidade não vê o
+que o mundo mudou sob o mesmo commit (o Wolfi construiu um pacote novo, o fornecedor lançou um runtime novo). Uma unidade com linha de base e
+base inalterada é, por isso, comparada também com as **fontes oficiais** (nenhum dado de terceiro, nenhum agregador de ciclo de vida):
+(1) **Wolfi**: as versões do SBOM SPDX do build da linha de base (artifact `sbom-and-build-inputs-<tentativa>` do run de build do último
+ciclo `COMPLETE`, conferido pelo digest da listagem e com o SBOM de cada membro e arquitetura) contra o `APKINDEX.tar.gz` oficial de
+`packages.wolfi.dev` (`x86_64` e `aarch64`), cuja **assinatura é verificada** com a chave pública que o repositório já fixa
+(`pipeline/melange/keys/wolfi-signing.rsa.pub`, a mesma de que o melange depende); um índice cujo pacote mais novo tem mais de 7 dias é
+recusado (uma assinatura não carrega tempo; um índice antigo reenviado não pode ler como "nada novo"); a ordem das versões é a do apk-tools;
+(2) **fornecedor**, para os pacotes da Factory de uma rota: Node, o `SHASUMS256.txt` assinado de `latest-vNN.x` verificado com as chaves fixadas
+pelo `verify-release.sh` do repositório; .NET, o `releases.json` oficial do canal lido de **dois canais oficiais que precisam concordar**
+(builds.dotnet.microsoft.com e o repositório dotnet/core; o arquivo da Microsoft nomeia uma assinatura PKCS#7 que este módulo **não**
+verifica, e o registro diz isso). O pino é a versão da receita melange. Versão disponível maior que a da linha de base é `ELIGIBLE`
+com `WOLFI_CHANGED` ou `UPSTREAM_CHANGED` e a evidência (cada leitura com origem, instante UTC e SHA-256); fonte ilegível, sem verificação,
+ambígua, que discorda da gêmea, ou pacote que o índice não conhece é `HOLD` indeterminado (`WOLFI_INDEX_NOT_READ`, `WOLFI_SOURCE_AMBIGUOUS`,
+`NECESSITY_BASELINE_NOT_READ`, `UPSTREAM_NOT_READ`, `UPSTREAM_SOURCES_DISAGREE`, `UPSTREAM_UNSUPPORTED`), nunca `NO_CHANGE` nem `ELIGIBLE`. Cada
+leitura conta no orçamento de 400 requisições e respeita o prazo de 600 s. Uma unidade cuja base mudou já é `ELIGIBLE` e não lê as
+oficiais. **Para uma rota**, `UPSTREAM_CHANGED` diz que o pino está atrás do fornecedor: o ciclo constrói o pino, então o pino anda primeiro (a
+atualização mecânica); o registro traz o pinado e o disponível. O que não cobre: dependência nova que não está no SBOM da linha de base,
+linha do fornecedor diferente da pinada, vulnerabilidades (é o scan) e a assinatura do arquivo .NET.
+
 **As origens aprovadas do gate de rota (#239, D59 §7).** O gate de rota do #216 (`route_select.classify`) lê uma declaração da origem
 do runtime de cada unidade e a confere contra as receitas; sem ela, uma unidade cujas receitas usam pacotes da Factory (uma rota) é
 recusada como "declarada wolfi" (`ROUTE_GATE_REFUSED`). A declaração é `pipeline/route-origins.json` (o formato do `route_select`,
