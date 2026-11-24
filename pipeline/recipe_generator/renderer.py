@@ -1,17 +1,23 @@
 """Deterministic Melange and Apko recipe generator and security gate evaluator.
 
-Enforces:
-- Purely deterministic rendering: identical inputs and generator version produce identical output bytes.
-- Fail-closed rejection of unknown fields, AI-generated or unverified inputs, and arbitrary YAML/shell injection.
-- Strict HTTPS origin and redirect-chain validation against pinned origins.json policy.
-- Mandatory dual-architecture verification (amd64 / x86_64 and arm64 / aarch64), applying HOLD if either is absent.
-- Offline OpenPGP signature verification against pinned keys, applying HOLD if mandatory signature evidence is missing
-  and REFUSED if signature or key verification fails.
-- Checksum cross-verification against the signed manifest (SHASUMS256.txt) and binary SHA-256 format checks.
-- Strict allowlist check on package dependencies, repositories, keyrings, and provides.
-- Coverage evaluation gate (D41) and non-regression gate (D46), applying HOLD when required coverage is absent,
-  binary subjects diverge, embedded component inventory changes without assessment, or CVE fixes regress.
-- Prohibition of bypassing TRUST, SCAN, D41, or D46 gates.
+Inputs: a candidate ``CanonicalReleaseDefinition`` (release data and evidence, never trust) and a
+``TrustPolicy`` loaded from a trust commit (``resolver.load_trust_policy``). Enforces:
+- trust only from the trust policy, checked again here against its own registry: pinned key set, key
+  files, signature verifier and templates; a definition that brings trust material is refused;
+- candidate-tree comparison: a candidate that changes keys or verifier is refused, one that changes
+  templates, policy or generator code needs its own review (HOLD), never a mechanical update;
+- deterministic rendering: identical inputs and generator version produce identical output bytes;
+- fail-closed rejection of unknown fields, AI-generated or unverified inputs and YAML/shell injection;
+- HTTPS origin validation of the declared URLs against the trusted policy, separate from the acquisition
+  path, which is only reported as recorded by a collector or not observed;
+- mandatory dual-architecture evidence (amd64/x86_64 and arm64/aarch64), HOLD if either is absent;
+- the detached OpenPGP signature verified by the unit's GnuPG verifier taken from the trust commit;
+- tarball checksums against the verified signed manifest;
+- D41 evidence: the coverage assessment must be the approved one (bytes of the trust commit) and bound to
+  the bin/node hashes of the release; D46: approved non-regression evidence bound to the same release;
+  absent, unapproved or divergent evidence is HOLD;
+- TRUST, SCAN, the D41 verdict, the bin/node hashes and the build fetch are reported as required
+  downstream, never as verified here.
 """
 from __future__ import annotations
 
@@ -21,8 +27,15 @@ import re
 from typing import Any
 from urllib.parse import urlsplit
 
-from .crypto import validate_pinned_keyring_and_signature
+from .crypto import SignatureVerification, verify_manifest_signature
 from .models import (
+    DOWNSTREAM_GATES,
+    ELIGIBILITY_GATES,
+    GATE_DOWNSTREAM,
+    GATE_HOLD,
+    GATE_NOT_OBSERVED,
+    GATE_PASS,
+    GATE_RECORDED,
     GENERATOR_VERSION,
     CanonicalReleaseDefinition,
     EligibilityResult,
@@ -30,14 +43,12 @@ from .models import (
     ProvenanceReport,
     RecipeGenerationError,
     ReleaseLock,
+    TrustPolicy,
     canonical_json_bytes,
     sha256_hex,
 )
 from .pins_checker import format_pins_text, verify_recipe_pins
-
-PACKAGE_DIR = Path(__file__).resolve().parent
-ORIGINS_PATH = PACKAGE_DIR / "origins.json"
-TEMPLATES_DIR = PACKAGE_DIR / "templates"
+from .resolver import compare_candidate_tree, parse_pinned_file
 
 _SEMVER_RE = re.compile(r"\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -45,11 +56,6 @@ _COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _CVE_RE = re.compile(r"\ACVE-[0-9]{4}-[0-9]{4,}\Z")
 _PLACEHOLDER_RE = re.compile(r"\{\{([a-z0-9_]+)\}\}")
 _FORBIDDEN_SHELL_CHARS_RE = re.compile(r"[;&|`$\n\r\x00]")
-
-
-def load_origins_policy(path: Path | None = None) -> dict[str, Any]:
-    target = ORIGINS_PATH if path is None else path
-    return json.loads(target.read_text(encoding="utf-8"))
 
 
 def _validate_https_url(
@@ -64,31 +70,39 @@ def _validate_https_url(
             "UNAUTHORIZED_URL",
             f"{context}: malformed or unsafe URL '{url}'",
         )
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+        hostname = parsed.hostname
+    except ValueError as exc:
+        raise RecipeGenerationError(
+            "UNAUTHORIZED_URL",
+            f"{context}: URL '{url}' cannot be parsed ({exc})",
+        ) from exc
     if parsed.scheme != "https":
         raise RecipeGenerationError(
             "UNAUTHORIZED_URL",
             f"{context}: URL '{url}' must use https scheme",
         )
-    if parsed.username or parsed.password or parsed.port is not None:
+    if parsed.username or parsed.password or port is not None or "@" in parsed.netloc:
         raise RecipeGenerationError(
             "UNAUTHORIZED_URL",
             f"{context}: URL '{url}' must not contain credentials or explicit port",
         )
-    if parsed.query or parsed.fragment:
+    if parsed.query or parsed.fragment or "?" in url or "#" in url:
         raise RecipeGenerationError(
             "UNAUTHORIZED_URL",
             f"{context}: URL '{url}' must not contain query string or fragment",
         )
-    if not parsed.hostname:
+    if not hostname:
         raise RecipeGenerationError(
             "UNAUTHORIZED_URL",
             f"{context}: URL '{url}' has invalid host authority",
         )
-    if parsed.hostname not in allowed_hosts:
+    if hostname not in allowed_hosts or parsed.netloc != hostname:
         raise RecipeGenerationError(
             "UNAUTHORIZED_URL",
-            f"{context}: host '{parsed.hostname}' is not in authorized hosts {list(allowed_hosts)}",
+            f"{context}: host '{parsed.netloc}' is not in authorized hosts {list(allowed_hosts)}",
         )
     lower_path = parsed.path.lower()
     if ".." in lower_path or "%2e" in lower_path or "//" in parsed.path:
@@ -103,36 +117,18 @@ def _validate_https_url(
         )
 
 
-def _validate_redirect_chain(
-    chain: tuple[str, ...],
-    *,
-    allowed_hosts: tuple[str, ...],
-    expected_final_url: str,
-    context: str,
-) -> None:
-    for idx, hop in enumerate(chain):
-        try:
-            _validate_https_url(
-                hop,
-                allowed_hosts=allowed_hosts,
-                expected_exact=None,
-                context=f"{context}.redirect_chain[{idx}]",
-            )
-        except RecipeGenerationError as exc:
-            raise RecipeGenerationError(
-                "UNAUTHORIZED_REDIRECT",
-                f"{context}: redirect hop '{hop}' points to unauthorized destination ({exc.message})",
-            ) from exc
-        parsed = urlsplit(hop)
-        if not parsed.path.startswith("/dist/v"):
-            raise RecipeGenerationError(
-                "UNAUTHORIZED_REDIRECT",
-                f"{context}: redirect hop '{hop}' leaves authorized /dist/v prefix",
-            )
-    if chain and chain[-1] != expected_final_url:
+def _validate_hop(hop: str, *, allowed_hosts: tuple[str, ...], path_prefix: str, context: str) -> None:
+    try:
+        _validate_https_url(hop, allowed_hosts=allowed_hosts, expected_exact=None, context=context)
+    except RecipeGenerationError as exc:
         raise RecipeGenerationError(
             "UNAUTHORIZED_REDIRECT",
-            f"{context}: final redirect hop '{chain[-1]}' differs from canonical URL '{expected_final_url}'",
+            f"{context}: hop '{hop}' points to an unauthorized destination ({exc.message})",
+        ) from exc
+    if not urlsplit(hop).path.startswith(path_prefix):
+        raise RecipeGenerationError(
+            "UNAUTHORIZED_REDIRECT",
+            f"{context}: hop '{hop}' leaves the authorized {path_prefix} prefix",
         )
 
 
@@ -195,7 +191,7 @@ def _render_strict_template(template_text: str, variables: dict[str, str]) -> st
 
 def _validate_apko_strict_subset(apko_yaml: str, filename: str) -> None:
     """Validate that rendered Apko YAML conforms to the strict route_select.py subset (#216 P2-1)."""
-    if apko_yaml.startswith("\ufeff"):
+    if apko_yaml.startswith("﻿"):
         raise RecipeGenerationError("APKO_SCHEMA_ERROR", f"{filename}: BOM is forbidden")
     if "\t" in apko_yaml or "\r" in apko_yaml:
         raise RecipeGenerationError("APKO_SCHEMA_ERROR", f"{filename}: tabs or CR are forbidden")
@@ -253,15 +249,236 @@ def _validate_apko_strict_subset(apko_yaml: str, filename: str) -> None:
             )
 
 
+def _check_trust_policy(trust: TrustPolicy) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Check again, before any use, that every trusted blob agrees with the registry of the trust commit."""
+    if not isinstance(trust, TrustPolicy):
+        raise RecipeGenerationError(
+            "TRUST_ROOT_REQUIRED",
+            "a TrustPolicy loaded from the trust commit is required",
+            status="HOLD",
+        )
+    if not _COMMIT_RE.fullmatch(trust.trust_commit):
+        raise RecipeGenerationError("TRUST_ROOT_INCONSISTENT", "trust_commit is not a full commit SHA")
+
+    def blob_ok(blob: Any) -> bool:
+        return sha256_hex(blob.content) == blob.sha256
+
+    if not blob_ok(trust.origins_blob):
+        raise RecipeGenerationError("TRUST_ROOT_INCONSISTENT", "origins policy bytes differ from their SHA-256")
+    try:
+        reparsed = json.loads(trust.origins_blob.content.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RecipeGenerationError("TRUST_ROOT_INCONSISTENT", "origins policy is not JSON") from exc
+    if reparsed != trust.origins:
+        raise RecipeGenerationError(
+            "TRUST_ROOT_INCONSISTENT",
+            "the origins policy in use differs from the one of the trust commit",
+        )
+    try:
+        family_policy = trust.origins["families"][trust.family]
+        unit_policy = family_policy["units"][trust.unit]
+        anchors = unit_policy["trust_anchors"]
+        verifier_entry = unit_policy["signature_verifier"]
+        templates_entry = unit_policy["approved_templates"]
+    except (KeyError, TypeError) as exc:
+        raise RecipeGenerationError(
+            "TRUST_ROOT_INCOMPLETE",
+            f"the trust commit has no complete registry for '{trust.unit}'",
+            status="HOLD",
+        ) from exc
+
+    # Keys: PINNED approved by the registry, exactly the registered fingerprints, every key file approved.
+    if not blob_ok(trust.pinned_file) or trust.pinned_file.sha256 != anchors.get("pinned_file_sha256"):
+        raise RecipeGenerationError("TRUST_ANCHOR_NOT_APPROVED", "keys/PINNED is not the approved one")
+    entries = {fpr: (sha, name) for fpr, sha, name in parse_pinned_file(trust.pinned_file.content)}
+    registry = anchors.get("fingerprints")
+    if not isinstance(registry, list) or sorted(entries) != sorted(registry):
+        raise RecipeGenerationError(
+            "TRUST_ANCHOR_NOT_APPROVED",
+            "keys/PINNED does not list exactly the approved fingerprints",
+        )
+    in_use = sorted(anchor.fingerprint for anchor in trust.pinned_keys)
+    if in_use != sorted(entries):
+        raise RecipeGenerationError(
+            "TRUST_ANCHOR_NOT_APPROVED",
+            f"the key set in use {in_use} is not the pinned set {sorted(entries)}",
+        )
+    for anchor in trust.pinned_keys:
+        sha, name = entries[anchor.fingerprint]
+        if (
+            anchor.file_sha256 != sha
+            or anchor.filename != name
+            or sha256_hex(anchor.armored_public_key) != sha
+        ):
+            raise RecipeGenerationError(
+                "TRUST_ANCHOR_NOT_APPROVED",
+                f"key file of {anchor.fingerprint} is not the one approved by keys/PINNED",
+            )
+
+    if (
+        not blob_ok(trust.verifier)
+        or trust.verifier.path != verifier_entry.get("path")
+        or trust.verifier.sha256 != verifier_entry.get("sha256")
+    ):
+        raise RecipeGenerationError("TRUST_ANCHOR_NOT_APPROVED", "signature verifier is not the approved one")
+
+    # Templates: identity and hash of each role as registered; contents equal to the trusted blobs.
+    tmpl = trust.templates
+    roles = (
+        ("melange", tmpl.melange_template_content, tmpl.melange_template_sha256),
+        ("apko_run", tmpl.apko_run_template_content, tmpl.apko_run_template_sha256),
+        ("apko_dev", tmpl.apko_dev_template_content, tmpl.apko_dev_template_sha256),
+    )
+    if (
+        tmpl.template_id != templates_entry.get("template_id")
+        or tmpl.template_version != templates_entry.get("template_version")
+        or len(trust.template_blobs) != len(roles)
+    ):
+        raise RecipeGenerationError("TEMPLATE_NOT_APPROVED", "template identity differs from the registry")
+    for (role, content, declared_sha), blob in zip(roles, trust.template_blobs):
+        entry = templates_entry.get(role) or {}
+        if (
+            content is None
+            or not blob_ok(blob)
+            or blob.path != entry.get("path")
+            or blob.sha256 != entry.get("sha256")
+            or declared_sha != blob.sha256
+            or sha256_hex(content) != blob.sha256
+        ):
+            raise RecipeGenerationError(
+                "TEMPLATE_NOT_APPROVED",
+                f"{role} template is not the one approved by the trust commit",
+            )
+    for evidence in (trust.approved_assessment, trust.approved_non_regression):
+        if evidence is not None and not blob_ok(evidence):
+            raise RecipeGenerationError("TRUST_ROOT_INCONSISTENT", f"{evidence.path} differs from its SHA-256")
+    return family_policy, unit_policy
+
+
+def _closed_json(content: bytes, what: str, code: str) -> Any:
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        keys = [k for k, _ in pairs]
+        if len(set(keys)) != len(keys):
+            raise ValueError("duplicate key")
+        return dict(pairs)
+
+    try:
+        return json.loads(content.decode("utf-8"), object_pairs_hook=unique)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise _Hold(code, f"{what} is not valid JSON: {exc}") from exc
+
+
+class _Hold(Exception):
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+
+def _d41_evidence(
+    definition: CanonicalReleaseDefinition,
+    trust: TrustPolicy,
+    family_policy: dict[str, Any],
+    required_archs: tuple[str, ...],
+) -> str:
+    """D41 evidence: the approved assessment, bound to the bin/node of both architectures. Returns its SHA."""
+    cov = definition.coverage_metadata
+    if bool(family_policy["coverage_required"]) and not cov.required:
+        raise _Hold("COVERAGE_REQUIRED_HOLD", "D41 coverage is required by the trusted policy; it cannot be disabled")
+    approved = trust.approved_assessment
+    if approved is None:
+        raise _Hold("D41_BASELINE_ABSENT", "the trust commit has no approved D41 coverage assessment")
+    if cov.assessment_sha256 is None:
+        raise _Hold("D41_ASSESSMENT_ABSENT", "the candidate brings no D41 coverage assessment")
+    if cov.assessment_sha256 != approved.sha256:
+        raise _Hold(
+            "D41_ASSESSMENT_NOT_APPROVED",
+            f"candidate assessment {cov.assessment_sha256} is not the approved one {approved.sha256}; "
+            "a new or changed assessment needs its own review",
+        )
+    doc = _closed_json(approved.content, "approved assessment", "D41_ASSESSMENT_MALFORMED")
+    if not isinstance(doc, dict) or not isinstance(doc.get("subjects"), list):
+        raise _Hold("D41_ASSESSMENT_MALFORMED", "approved assessment has no subjects list")
+    if doc.get("scope") != family_policy["coverage_scope"]:
+        raise _Hold(
+            "D41_SCOPE_MISMATCH",
+            f"approved assessment scope '{doc.get('scope')}' is not '{family_policy['coverage_scope']}'",
+        )
+    by_arch: dict[str, list[dict[str, Any]]] = {}
+    for subject in doc["subjects"]:
+        if isinstance(subject, dict) and isinstance(subject.get("architecture"), str):
+            by_arch.setdefault(subject["architecture"], []).append(subject)
+    for arch in required_archs:
+        subjects = by_arch.get(arch, [])
+        expected = definition.architectures[arch].binary_sha256
+        if len(subjects) != 1 or subjects[0].get("node_sha256") != expected:
+            raise _Hold(
+                "D41_SUBJECT_MISMATCH",
+                f"approved assessment does not have exactly one {arch} subject for bin/node {expected}",
+            )
+        inventory = subjects[0].get("inventory")
+        if not isinstance(inventory, dict) or not inventory:
+            raise _Hold("D41_INVENTORY_ABSENT", f"approved assessment has no inventory for {arch}")
+    return approved.sha256
+
+
+def _d46_evidence(
+    definition: CanonicalReleaseDefinition,
+    trust: TrustPolicy,
+    required_archs: tuple[str, ...],
+) -> str:
+    """D46: approved non-regression evidence bound to this release; a lost CVE fix is HOLD."""
+    approved = trust.approved_non_regression
+    if approved is None:
+        raise _Hold(
+            "D46_EVIDENCE_ABSENT",
+            "the trust commit has no approved D46 non-regression evidence for this unit",
+        )
+    if definition.coverage_metadata.non_regression_sha256 != approved.sha256:
+        raise _Hold(
+            "D46_EVIDENCE_NOT_APPROVED",
+            "the candidate's D46 evidence is absent or not the approved one",
+        )
+    doc = _closed_json(approved.content, "approved D46 evidence", "D46_EVIDENCE_MALFORMED")
+    expected_keys = {"schema_version", "unit", "upstream_version", "subjects", "baseline",
+                     "candidate_fixed_cves", "unfixed_known_cves"}
+    if not isinstance(doc, dict) or set(doc) != expected_keys or doc.get("schema_version") != 1:
+        raise _Hold("D46_EVIDENCE_MALFORMED", f"D46 evidence must have exactly {sorted(expected_keys)}")
+    baseline = doc["baseline"]
+    if not isinstance(baseline, dict) or set(baseline) != {"package", "version", "fixed_cves"}:
+        raise _Hold("D46_EVIDENCE_MALFORMED", "D46 baseline must have exactly package, version, fixed_cves")
+    expected_subjects = {arch: definition.architectures[arch].binary_sha256 for arch in required_archs}
+    if (
+        doc["unit"] != definition.unit
+        or doc["upstream_version"] != definition.upstream_version
+        or doc["subjects"] != expected_subjects
+    ):
+        raise _Hold("D46_EVIDENCE_NOT_BOUND", "D46 evidence is not bound to this unit, version and bin/node hashes")
+    lists = (baseline["fixed_cves"], doc["candidate_fixed_cves"], doc["unfixed_known_cves"])
+    for cves in lists:
+        if not isinstance(cves, list) or any(not isinstance(c, str) or not _CVE_RE.fullmatch(c) for c in cves):
+            raise _Hold("D46_EVIDENCE_MALFORMED", "D46 CVE lists must hold CVE identifiers only")
+    baseline_cves, candidate_cves, unfixed_cves = (set(cves) for cves in lists)
+    regressed = (baseline_cves - candidate_cves) | (baseline_cves & unfixed_cves)
+    if regressed:
+        raise _Hold(
+            "CVE_REGRESSION_D46_HOLD",
+            f"D46 non-regression failure: candidate version loses CVE fix(es) {sorted(regressed)}",
+        )
+    return approved.sha256
+
+
 def generate_recipe(
     definition: CanonicalReleaseDefinition | dict[str, Any],
     *,
-    policy: dict[str, Any] | None = None,
+    trust: TrustPolicy,
+    candidate_root: Path | None = None,
 ) -> GenerationResult:
-    """Validate a CanonicalReleaseDefinition and deterministically generate Melange & Apko recipes.
+    """Validate a definition against the trust policy and deterministically render Melange and Apko.
 
-    Raises RecipeGenerationError on any policy, security, signature, checksum, architecture,
-    dependency, template, or coverage failure.
+    Raises RecipeGenerationError when the release cannot be rendered or is refused. Evidence gates that
+    stop eligibility without stopping rendering (candidate tree, D41 evidence, D46) yield a result with
+    status HOLD, whose recipe is for inspection only.
     """
     if isinstance(definition, dict):
         definition = CanonicalReleaseDefinition.from_dict(definition)
@@ -271,36 +488,58 @@ def generate_recipe(
             f"expected CanonicalReleaseDefinition or dict, got {type(definition).__name__}",
         )
 
-    origins = load_origins_policy() if policy is None else policy
-    families = origins.get("families", {})
-    if definition.family not in families:
+    family_policy, unit_policy = _check_trust_policy(trust)
+    if definition.family != trust.family or definition.unit != trust.unit:
         raise RecipeGenerationError(
-            "UNKNOWN_FAMILY",
-            f"family '{definition.family}' is not registered in origins policy",
+            "TRUST_SCOPE_MISMATCH",
+            f"definition {definition.family}/{definition.unit} is not covered by the trust policy of "
+            f"{trust.family}/{trust.unit}",
         )
-    family_policy = families[definition.family]
-    units = family_policy.get("units", {})
-    if definition.unit not in units:
-        raise RecipeGenerationError(
-            "UNKNOWN_UNIT",
-            f"unit '{definition.unit}' is not registered under family '{definition.family}'",
-        )
-    unit_policy = units[definition.unit]
+    origins = trust.origins
+    gates: dict[str, str] = {name: GATE_DOWNSTREAM for name in DOWNSTREAM_GATES}
+    gates["TRUST_ROOT"] = GATE_PASS
+    holds: list[tuple[str, str, str]] = []  # (gate, code, detail)
 
     # 1. Gate enforcement check: never allow bypassing TRUST, SCAN, D41, or D46.
-    gates = definition.gate_policy
+    gate_policy = definition.gate_policy
     if not (
-        gates.trust_gate_required
-        and gates.scan_gate_required
-        and gates.d41_coverage_required
-        and gates.d46_non_regression_required
+        gate_policy.trust_gate_required
+        and gate_policy.scan_gate_required
+        and gate_policy.d41_coverage_required
+        and gate_policy.d46_non_regression_required
     ):
         raise RecipeGenerationError(
             "GATE_BYPASS_REFUSED",
             "recipe generation cannot disable or bypass TRUST, SCAN, D41 coverage, or D46 non-regression gates",
         )
 
-    # 2. Version and epoch validation.
+    # 2. Candidate tree: trust paths must be byte-equal to the trust commit.
+    if candidate_root is None:
+        gates["CANDIDATE_TREE"] = GATE_HOLD
+        holds.append((
+            "CANDIDATE_TREE",
+            "CANDIDATE_TREE_UNCHECKED",
+            "no candidate tree was compared with the trust commit",
+        ))
+    else:
+        findings = compare_candidate_tree(Path(candidate_root), trust)
+        refused = [f for f in findings if f.status == "REFUSED"]
+        if refused:
+            raise RecipeGenerationError(
+                refused[0].code,
+                "; ".join(f"{f.path}: {f.detail}" for f in refused),
+            )
+        if findings:
+            gates["CANDIDATE_TREE"] = GATE_HOLD
+            holds.append((
+                "CANDIDATE_TREE",
+                findings[0].code,
+                "; ".join(f"{f.path}: {f.detail}" for f in findings),
+            ))
+        else:
+            gates["CANDIDATE_TREE"] = GATE_PASS
+
+    # 3. Version and epoch validation.
     version = definition.upstream_version
     if not _SEMVER_RE.fullmatch(version):
         raise RecipeGenerationError(
@@ -319,7 +558,7 @@ def generate_recipe(
             f"epoch must be non-negative, got {definition.epoch}",
         )
 
-    # 3. Origin identity validation against pinned policy.
+    # 4. Origin identity validation against the trusted policy.
     allowed_hosts = tuple(family_policy["allowed_hosts"])
     origin = definition.origin_identity
     if (
@@ -335,11 +574,6 @@ def generate_recipe(
             "ORIGIN_IDENTITY_MISMATCH",
             "origin_identity diverges from pinned family/unit trust anchor metadata",
         )
-    if not _COMMIT_RE.fullmatch(origin.source_commit):
-        raise RecipeGenerationError(
-            "ORIGIN_IDENTITY_MISMATCH",
-            f"source_commit '{origin.source_commit}' is not a 40-hex Git commit SHA",
-        )
     expected_pkg_url = family_policy["package_url_template"].format(version=version)
     _validate_https_url(
         origin.package_url,
@@ -348,7 +582,7 @@ def generate_recipe(
         context="origin_identity.package_url",
     )
 
-    # 4. Architecture completeness and mapping validation.
+    # 5. Architecture completeness and mapping validation.
     required_archs = tuple(origins["required_architectures"])
     arch_mapping = origins["architecture_mapping"]
     platform_by_arch = family_policy["platform_by_arch"]
@@ -369,11 +603,9 @@ def generate_recipe(
             f"unsupported architecture(s) in release definition: {sorted(extra_archs)}",
         )
 
-    expected_allowed_urls: list[str] = [
-        expected_pkg_url,
-        family_policy["manifest_url_template"].format(version=version),
-        family_policy["signature_url_template"].format(version=version),
-    ]
+    expected_manifest_url = family_policy["manifest_url_template"].format(version=version)
+    expected_sig_url = family_policy["signature_url_template"].format(version=version)
+    expected_allowed_urls: list[str] = [expected_pkg_url, expected_manifest_url, expected_sig_url]
 
     for arch_key in required_archs:
         art = definition.architectures[arch_key]
@@ -403,12 +635,6 @@ def generate_recipe(
             expected_exact=expected_download_url,
             context=f"architectures[{arch_key}].download_url",
         )
-        _validate_redirect_chain(
-            art.redirect_chain,
-            allowed_hosts=allowed_hosts,
-            expected_final_url=expected_download_url,
-            context=f"architectures[{arch_key}]",
-        )
         if not _SHA256_RE.fullmatch(art.tarball_sha256):
             raise RecipeGenerationError(
                 "INVALID_CHECKSUM",
@@ -420,7 +646,7 @@ def generate_recipe(
                 f"architectures[{arch_key}].binary_sha256 '{art.binary_sha256}' is not a valid SHA-256",
             )
 
-    # 5. Validate allowed_official_urls list in definition.
+    # 6. Declared official URLs: each must be one the trusted policy authorizes for this release.
     if not definition.allowed_official_urls:
         raise RecipeGenerationError(
             "UNAUTHORIZED_URL",
@@ -439,51 +665,38 @@ def generate_recipe(
                 "UNAUTHORIZED_URL",
                 f"allowed_official_urls[{idx}] '{url}' is not an authorized URL for {definition.unit} v{version}",
             )
+    gates["ORIGIN_URLS"] = GATE_PASS
+    gates["ARCHITECTURES"] = GATE_PASS
 
-    # 6. Authorized dependencies validation.
+    # 7. Authorized dependencies validation.
     deps = definition.authorized_dependencies
-    expected_provides = tuple(unit_policy["authorized_provides"])
-    expected_runtime = tuple(unit_policy["authorized_runtime_dependencies"])
-    expected_build_pkgs = tuple(unit_policy["authorized_build_packages"])
-    expected_repos = (family_policy["wolfi_repository"],)
-    expected_keyring = (family_policy["wolfi_keyring"],)
-    expected_apko_dev_extra = tuple(unit_policy["authorized_apko_dev_extra_packages"])
+    expected_deps = {
+        "provides": tuple(unit_policy["authorized_provides"]),
+        "runtime dependencies": tuple(unit_policy["authorized_runtime_dependencies"]),
+        "build packages": tuple(unit_policy["authorized_build_packages"]),
+        "repositories": (family_policy["wolfi_repository"],),
+        "keyring": (family_policy["wolfi_keyring"],),
+        "apko dev extra packages": tuple(unit_policy["authorized_apko_dev_extra_packages"]),
+    }
+    actual_deps = {
+        "provides": deps.provides,
+        "runtime dependencies": deps.runtime,
+        "build packages": deps.build_packages,
+        "repositories": deps.repositories,
+        "keyring": deps.keyring,
+        "apko dev extra packages": deps.apko_dev_extra_packages,
+    }
+    for name, expected in expected_deps.items():
+        if actual_deps[name] != expected:
+            raise RecipeGenerationError(
+                "UNAUTHORIZED_DEPENDENCY",
+                f"unauthorized {name} {list(actual_deps[name])}; expected {list(expected)}",
+            )
+    gates["DEPENDENCIES"] = GATE_PASS
 
-    if deps.provides != expected_provides:
-        raise RecipeGenerationError(
-            "UNAUTHORIZED_DEPENDENCY",
-            f"unauthorized provides {list(deps.provides)}; expected {list(expected_provides)}",
-        )
-    if deps.runtime != expected_runtime:
-        raise RecipeGenerationError(
-            "UNAUTHORIZED_DEPENDENCY",
-            f"unauthorized runtime dependencies {list(deps.runtime)}; expected {list(expected_runtime)}",
-        )
-    if deps.build_packages != expected_build_pkgs:
-        raise RecipeGenerationError(
-            "UNAUTHORIZED_DEPENDENCY",
-            f"unauthorized build packages {list(deps.build_packages)}; expected {list(expected_build_pkgs)}",
-        )
-    if deps.repositories != expected_repos:
-        raise RecipeGenerationError(
-            "UNAUTHORIZED_DEPENDENCY",
-            f"unauthorized repositories {list(deps.repositories)}; expected {list(expected_repos)}",
-        )
-    if deps.keyring != expected_keyring:
-        raise RecipeGenerationError(
-            "UNAUTHORIZED_DEPENDENCY",
-            f"unauthorized keyring {list(deps.keyring)}; expected {list(expected_keyring)}",
-        )
-    if deps.apko_dev_extra_packages != expected_apko_dev_extra:
-        raise RecipeGenerationError(
-            "UNAUTHORIZED_DEPENDENCY",
-            f"unauthorized apko dev extra packages {list(deps.apko_dev_extra_packages)}; expected {list(expected_apko_dev_extra)}",
-        )
-
-    # 7. Signature evidence & pinned keyring validation.
+    # 8. Signature evidence presence and declared URLs.
     sig_ev = definition.signature_evidence
-    policy_sig_required = bool(family_policy["signature_required"])
-    if policy_sig_required and not sig_ev.required:
+    if bool(family_policy["signature_required"]) and not sig_ev.required:
         raise RecipeGenerationError(
             "SIGNATURE_UNPROVABLE_HOLD",
             f"family '{definition.family}' requires signature verification; disabling it is forbidden",
@@ -495,44 +708,20 @@ def generate_recipe(
             "INVALID_SIGNATURE",
             f"unexpected signature scheme '{sig_ev.scheme}', expected '{family_policy['signature_scheme']}'",
         )
-
-    expected_manifest_url = family_policy["manifest_url_template"].format(version=version)
-    expected_sig_url = family_policy["signature_url_template"].format(version=version)
-    if sig_ev.manifest_url is not None:
-        _validate_https_url(
-            sig_ev.manifest_url,
-            allowed_hosts=allowed_hosts,
-            expected_exact=expected_manifest_url,
-            context="signature_evidence.manifest_url",
-        )
-    if sig_ev.signature_url is not None:
-        _validate_https_url(
-            sig_ev.signature_url,
-            allowed_hosts=allowed_hosts,
-            expected_exact=expected_sig_url,
-            context="signature_evidence.signature_url",
-        )
-    if sig_ev.redirect_chain:
-        _validate_redirect_chain(
-            sig_ev.redirect_chain,
-            allowed_hosts=allowed_hosts,
-            expected_final_url=expected_manifest_url,
-            context="signature_evidence",
-        )
-
-    if (
-        not sig_ev.manifest_content
-        or not sig_ev.signature_content
-        or not sig_ev.signer_fingerprint
-        or not sig_ev.pinned_keys
+    for declared, expected, context in (
+        (sig_ev.manifest_url, expected_manifest_url, "signature_evidence.manifest_url"),
+        (sig_ev.signature_url, expected_sig_url, "signature_evidence.signature_url"),
     ):
+        if declared is not None:
+            _validate_https_url(declared, allowed_hosts=allowed_hosts, expected_exact=expected, context=context)
+
+    if not sig_ev.manifest_content or not sig_ev.signature_content or not sig_ev.signer_fingerprint:
         raise RecipeGenerationError(
             "SIGNATURE_UNPROVABLE_HOLD",
-            "mandatory signature evidence (manifest, detached signature, signer, or pinned keys) is absent",
+            "mandatory signature evidence (manifest, detached signature or signer) is absent",
             status="HOLD",
             hold_required=True,
         )
-
     actual_manifest_sha = sha256_hex(sig_ev.manifest_content)
     if sig_ev.manifest_sha256 is not None and sig_ev.manifest_sha256 != actual_manifest_sha:
         raise RecipeGenerationError(
@@ -546,15 +735,24 @@ def generate_recipe(
             f"signature_sha256 mismatch: declared {sig_ev.signature_sha256}, actual {actual_sig_sha}",
         )
 
-    verified_signer = validate_pinned_keyring_and_signature(
-        pinned_keys=sig_ev.pinned_keys,
-        signer_fingerprint=sig_ev.signer_fingerprint,
-        manifest_bytes=sig_ev.manifest_content,
-        signature_bytes=sig_ev.signature_content,
+    amd64_art = definition.architectures["amd64"]
+    arm64_art = definition.architectures["arm64"]
+    pins_text = format_pins_text(
+        version=version,
+        signer=sig_ev.signer_fingerprint,
+        x64_tarball_sha256=amd64_art.tarball_sha256,
+        arm64_tarball_sha256=arm64_art.tarball_sha256,
+        x86_64_binary_sha256=amd64_art.binary_sha256,
+        aarch64_binary_sha256=arm64_art.binary_sha256,
+        unit=definition.unit,
     )
 
-    # 8. Checksum verification against the cryptographically verified manifest.
+    # 9. Checksums against the manifest; the manifest itself is accepted only after step 11 verifies it.
     manifest_entries = _parse_manifest_checksums(sig_ev.manifest_content)
+    verified_digests: dict[str, str] = {
+        expected_manifest_url: actual_manifest_sha,
+        expected_sig_url: actual_sig_sha,
+    }
     for arch_key in required_archs:
         art = definition.architectures[arch_key]
         if art.tarball_name not in manifest_entries:
@@ -568,107 +766,99 @@ def generate_recipe(
         if art.tarball_sha256 != manifest_tar_sha:
             raise RecipeGenerationError(
                 "CHECKSUM_MISMATCH",
-                f"tarball checksum mismatch for {art.tarball_name}: definition {art.tarball_sha256}, signed manifest {manifest_tar_sha}",
+                f"tarball checksum mismatch for {art.tarball_name}: definition {art.tarball_sha256}, "
+                f"signed manifest {manifest_tar_sha}",
             )
+        verified_digests[art.download_url] = manifest_tar_sha
 
-    # 9. Coverage D41 & Non-regression D46 validation.
-    cov = definition.coverage_metadata
-    if bool(family_policy["coverage_required"]):
-        if not cov.required or not cov.assessment_present or not cov.assessment_sha256:
+    # 10. Acquisition path: what a collector observed, bound to the verified bytes. Never a proof.
+    path_prefix = family_policy.get("redirect_path_prefix", "/dist/v")
+    acquisition: dict[str, Any] = {url: {"status": GATE_NOT_OBSERVED} for url in sorted(verified_digests)}
+    seen_requests: set[str] = set()
+    for idx, record in enumerate(definition.acquisitions):
+        context = f"acquisitions[{idx}]"
+        _validate_https_url(record.requested_url, allowed_hosts=allowed_hosts, context=f"{context}.requested_url")
+        if record.requested_url not in verified_digests:
             raise RecipeGenerationError(
-                "COVERAGE_REQUIRED_HOLD",
-                "D41 coverage assessment is required for embedded components but is absent",
-                status="HOLD",
-                hold_required=True,
+                "UNAUTHORIZED_URL",
+                f"{context}: '{record.requested_url}' is not an artifact URL of this release",
             )
-        if not _SHA256_RE.fullmatch(cov.assessment_sha256):
-            raise RecipeGenerationError(
-                "COVERAGE_REQUIRED_HOLD",
-                f"coverage assessment_sha256 '{cov.assessment_sha256}' is not a valid SHA-256",
-                status="HOLD",
-                hold_required=True,
-            )
-        if cov.scope != family_policy["coverage_scope"]:
-            raise RecipeGenerationError(
-                "COVERAGE_REQUIRED_HOLD",
-                f"coverage scope '{cov.scope}' does not match '{family_policy['coverage_scope']}'",
-                status="HOLD",
-                hold_required=True,
-            )
-        for arch_key in required_archs:
-            expected_bin_sha = definition.architectures[arch_key].binary_sha256
-            assessed_bin_sha = cov.subject_hashes.get(arch_key)
-            if assessed_bin_sha != expected_bin_sha:
-                raise RecipeGenerationError(
-                    "COVERAGE_REQUIRED_HOLD",
-                    f"D41 coverage subject hash for {arch_key} ({assessed_bin_sha}) does not match pinned binary ({expected_bin_sha})",
-                    status="HOLD",
-                    hold_required=True,
-                )
-            comp_inv = cov.embedded_components.get(arch_key)
-            if not comp_inv:
-                raise RecipeGenerationError(
-                    "COVERAGE_REQUIRED_HOLD",
-                    f"D41 embedded component inventory is missing for architecture {arch_key}",
-                    status="HOLD",
-                    hold_required=True,
-                )
-        if cov.baseline_components is not None and cov.baseline_components != cov.embedded_components:
-            raise RecipeGenerationError(
-                "COVERAGE_REQUIRED_HOLD",
-                "D41.2 embedded component inventory or versions changed relative to baseline without re-assessment",
-                status="HOLD",
-                hold_required=True,
-            )
-
-    # D46 non-regression check
-    for cve_id in tuple(cov.baseline_fixed_cves) + tuple(cov.candidate_fixed_cves) + tuple(cov.unfixed_known_cves):
-        if not _CVE_RE.fullmatch(cve_id):
+        if record.requested_url in seen_requests:
+            raise RecipeGenerationError("MALFORMED_INPUT", f"{context}: duplicate record for {record.requested_url}")
+        seen_requests.add(record.requested_url)
+        if not record.observed_urls or record.observed_urls[0] != record.requested_url:
             raise RecipeGenerationError(
                 "MALFORMED_INPUT",
-                f"invalid CVE identifier '{cve_id}' in coverage_metadata",
+                f"{context}: observed_urls must start with the requested URL",
             )
-    baseline_cves = set(cov.baseline_fixed_cves)
-    candidate_cves = set(cov.candidate_fixed_cves)
-    unfixed_cves = set(cov.unfixed_known_cves)
-    regressed_cves = (baseline_cves - candidate_cves) | (baseline_cves & unfixed_cves)
-    if regressed_cves:
-        raise RecipeGenerationError(
-            "CVE_REGRESSION_D46_HOLD",
-            f"D46 non-regression failure: candidate version loses CVE fix(es) {sorted(regressed_cves)}",
-            status="HOLD",
-            hold_required=True,
-        )
+        for hop_idx, hop in enumerate(record.observed_urls):
+            _validate_hop(hop, allowed_hosts=allowed_hosts, path_prefix=path_prefix,
+                          context=f"{context}.observed_urls[{hop_idx}]")
+        if record.observed_urls[-1] != record.requested_url:
+            raise RecipeGenerationError(
+                "UNAUTHORIZED_REDIRECT",
+                f"{context}: final hop '{record.observed_urls[-1]}' differs from canonical URL "
+                f"'{record.requested_url}'",
+            )
+        if not _SHA256_RE.fullmatch(record.received_sha256):
+            raise RecipeGenerationError("MALFORMED_INPUT", f"{context}: received_sha256 is not a SHA-256")
+        if record.received_sha256 != verified_digests[record.requested_url]:
+            raise RecipeGenerationError(
+                "CHECKSUM_MISMATCH",
+                f"{context}: bytes received from {record.requested_url} ({record.received_sha256}) are not the "
+                f"verified ones ({verified_digests[record.requested_url]})",
+            )
+        acquisition[record.requested_url] = {
+            "collector": record.collector,
+            "observed_urls": list(record.observed_urls),
+            "received_sha256": record.received_sha256,
+            "status": GATE_RECORDED,
+        }
+    gates["ACQUISITION_PATH"] = (
+        GATE_RECORDED
+        if all(entry["status"] == GATE_RECORDED for entry in acquisition.values())
+        else GATE_NOT_OBSERVED
+    )
 
-    # 10. Approved template hash verification & identity computation.
-    tmpl = definition.approved_template
-    actual_melange_tmpl_sha = sha256_hex(tmpl.melange_template_content)
-    if tmpl.melange_template_sha256 != actual_melange_tmpl_sha:
+    # 11. Detached signature by the trusted GnuPG verifier, over the PINS this run will emit. Only now do
+    # the manifest checksums of step 9 and the digests of step 10 count as verified.
+    verification: SignatureVerification = verify_manifest_signature(
+        trust=trust,
+        pins_text=pins_text,
+        manifest_bytes=sig_ev.manifest_content,
+        signature_bytes=sig_ev.signature_content,
+    )
+    if verification.signer != sig_ev.signer_fingerprint:
         raise RecipeGenerationError(
-            "TEMPLATE_HASH_MISMATCH",
-            f"melange_template_sha256 mismatch: declared {tmpl.melange_template_sha256}, actual {actual_melange_tmpl_sha}",
+            "INVALID_SIGNATURE",
+            f"verified signer {verification.signer} is not the declared {sig_ev.signer_fingerprint}",
         )
-    if tmpl.apko_run_template_content is not None:
-        actual_run_sha = sha256_hex(tmpl.apko_run_template_content)
-        if tmpl.apko_run_template_sha256 != actual_run_sha:
-            raise RecipeGenerationError(
-                "TEMPLATE_HASH_MISMATCH",
-                f"apko_run_template_sha256 mismatch: declared {tmpl.apko_run_template_sha256}, actual {actual_run_sha}",
-            )
-    if tmpl.apko_dev_template_content is not None:
-        actual_dev_sha = sha256_hex(tmpl.apko_dev_template_content)
-        if tmpl.apko_dev_template_sha256 != actual_dev_sha:
-            raise RecipeGenerationError(
-                "TEMPLATE_HASH_MISMATCH",
-                f"apko_dev_template_sha256 mismatch: declared {tmpl.apko_dev_template_sha256}, actual {actual_dev_sha}",
-            )
+    verified_signer = verification.signer
+    gates["SIGNATURE"] = GATE_PASS
+    gates["CHECKSUMS"] = GATE_PASS
+
+    # 12. D41 evidence and D46 non-regression: approved evidence bound to this release, else HOLD.
+    coverage_sha = definition.coverage_metadata.assessment_sha256 or ""
+    for gate_name, check in (
+        ("D41_EVIDENCE", lambda: _d41_evidence(definition, trust, family_policy, required_archs)),
+        ("D46_NON_REGRESSION", lambda: _d46_evidence(definition, trust, required_archs)),
+    ):
+        try:
+            approved_sha = check()
+        except _Hold as hold:
+            gates[gate_name] = GATE_HOLD
+            holds.append((gate_name, hold.code, hold.detail))
+        else:
+            gates[gate_name] = GATE_PASS
+            if gate_name == "D41_EVIDENCE":
+                coverage_sha = approved_sha
+
+    # 13. Deterministic Melange rendering from the approved template.
+    tmpl = trust.templates
     template_identity = tmpl.template_identity
-
-    # 11. Deterministic Melange YAML rendering.
+    gates["TEMPLATES"] = GATE_PASS
     package_name = f"{unit_policy['package_prefix']}-{major}"
     wolfi_package = f"{unit_policy['wolfi_package_prefix']}-{major}"
-    amd64_art = definition.architectures["amd64"]
-    arm64_art = definition.architectures["arm64"]
 
     melange_vars = {
         "unit": definition.unit,
@@ -702,24 +892,16 @@ def generate_recipe(
     melange_bytes = melange_yaml.encode("utf-8")
     melange_sha256 = sha256_hex(melange_bytes)
 
-    # Verify rendered Melange YAML against canonical PINS before accepting!
-    pins_text = format_pins_text(
-        version=version,
-        signer=verified_signer,
-        x64_tarball_sha256=amd64_art.tarball_sha256,
-        arm64_tarball_sha256=arm64_art.tarball_sha256,
-        x86_64_binary_sha256=amd64_art.binary_sha256,
-        aarch64_binary_sha256=arm64_art.binary_sha256,
-        unit=definition.unit,
-    )
+    # Verify rendered Melange YAML against canonical PINS before accepting.
     pins_check = verify_recipe_pins(melange_yaml, pins_text)
     if not pins_check.passed:
         raise RecipeGenerationError(
             "PINS_VERIFICATION_FAILED",
             f"rendered recipe failed PINS verification ({pins_check.code}): {pins_check.reason}",
         )
+    gates["PINS_CHECK"] = GATE_PASS
 
-    # 12. Deterministic Apko YAML rendering (when templates are provided).
+    # 14. Deterministic Apko rendering from the approved templates.
     apko_configs: dict[str, str] = {}
     apko_sha256: dict[str, str] = {}
     selected_pkg = package_name if definition.route_active else wolfi_package
@@ -732,39 +914,74 @@ def generate_recipe(
     else:
         env_block = ""
 
-    if tmpl.apko_run_template_content is not None:
-        run_name = f"{definition.unit}.yaml"
-        run_yaml = _render_strict_template(
-            tmpl.apko_run_template_content,
-            {
-                "unit": definition.unit,
-                "apko_include": unit_policy["apko_include"],
-                "selected_package": selected_pkg,
-                "environment_block": env_block,
-            },
-        )
-        _validate_apko_strict_subset(run_yaml, run_name)
-        apko_configs[run_name] = run_yaml
-        apko_sha256[run_name] = sha256_hex(run_yaml)
+    run_name = f"{definition.unit}.yaml"
+    run_yaml = _render_strict_template(
+        tmpl.apko_run_template_content or "",
+        {
+            "unit": definition.unit,
+            "apko_include": unit_policy["apko_include"],
+            "selected_package": selected_pkg,
+            "environment_block": env_block,
+        },
+    )
+    _validate_apko_strict_subset(run_yaml, run_name)
+    apko_configs[run_name] = run_yaml
+    apko_sha256[run_name] = sha256_hex(run_yaml)
 
-    if tmpl.apko_dev_template_content is not None:
-        dev_name = f"{definition.unit}-dev.yaml"
-        dev_yaml = _render_strict_template(
-            tmpl.apko_dev_template_content,
-            {
-                "unit": definition.unit,
-                "apko_include": unit_policy["apko_include"],
-                "selected_package": selected_pkg,
-                "dev_package_npm": deps.apko_dev_extra_packages[0],
-                "dev_package_busybox": deps.apko_dev_extra_packages[1],
-                "environment_block": env_block,
-            },
-        )
-        _validate_apko_strict_subset(dev_yaml, dev_name)
-        apko_configs[dev_name] = dev_yaml
-        apko_sha256[dev_name] = sha256_hex(dev_yaml)
+    dev_name = f"{definition.unit}-dev.yaml"
+    dev_yaml = _render_strict_template(
+        tmpl.apko_dev_template_content or "",
+        {
+            "unit": definition.unit,
+            "apko_include": unit_policy["apko_include"],
+            "selected_package": selected_pkg,
+            "dev_package_npm": deps.apko_dev_extra_packages[0],
+            "dev_package_busybox": deps.apko_dev_extra_packages[1],
+            "environment_block": env_block,
+        },
+    )
+    _validate_apko_strict_subset(dev_yaml, dev_name)
+    apko_configs[dev_name] = dev_yaml
+    apko_sha256[dev_name] = sha256_hex(dev_yaml)
 
-    # 13. Build immutable ReleaseLock and ProvenanceReport.
+    # 15. Eligibility from the gates: every eligibility gate must be PASS.
+    missing_gates = [name for name in ELIGIBILITY_GATES if name not in gates]
+    if missing_gates:
+        raise RecipeGenerationError("INTERNAL_GATE_ERROR", f"gates not evaluated: {missing_gates}")
+    hold_order = {name: idx for idx, name in enumerate(ELIGIBILITY_GATES)}
+    holds.sort(key=lambda item: hold_order[item[0]])
+    eligible = all(gates[name] == GATE_PASS for name in ELIGIBILITY_GATES) and not holds
+    downstream = tuple(sorted(name for name, state in gates.items() if state == GATE_DOWNSTREAM))
+    if eligible:
+        eligibility = EligibilityResult(
+            eligible=True,
+            status="ELIGIBLE",
+            refused=False,
+            hold_required=False,
+            reason_code="ELIGIBLE",
+            detail=(
+                f"Release {definition.unit} v{version} is eligible for a mechanical PR: trust commit "
+                f"{trust.trust_commit}, signature verified by GnuPG, approved D41/D46 evidence bound to the "
+                f"release. Still required downstream: {', '.join(downstream)}."
+            ),
+            gates_verified={name: state == GATE_PASS for name, state in gates.items()},
+            gates=dict(gates),
+            downstream_gates_required=downstream,
+        )
+    else:
+        eligibility = EligibilityResult(
+            eligible=False,
+            status="HOLD",
+            refused=True,
+            hold_required=True,
+            reason_code=holds[0][1],
+            detail="; ".join(f"{gate} {code}: {detail}" for gate, code, detail in holds),
+            gates_verified={name: state == GATE_PASS for name, state in gates.items()},
+            gates=dict(gates),
+            downstream_gates_required=downstream,
+        )
+
+    # 16. Immutable ReleaseLock and ProvenanceReport.
     arch_lock = {
         arch_key: {
             "melange_arch": definition.architectures[arch_key].melange_arch,
@@ -777,10 +994,8 @@ def generate_recipe(
         for arch_key in required_archs
     }
     pins_sha256 = sha256_hex(pins_text)
-    cov_sha = cov.assessment_sha256 or ""
-
-    lock_payload = {
-        "schema_version": 1,
+    lock_fields: dict[str, Any] = {
+        "schema_version": 2,
         "generator_version": GENERATOR_VERSION,
         "family": definition.family,
         "unit": definition.unit,
@@ -788,36 +1003,21 @@ def generate_recipe(
         "upstream_version": version,
         "epoch": definition.epoch,
         "template_identity": template_identity,
+        "trust_commit": trust.trust_commit,
         "signer_fingerprint": verified_signer,
         "manifest_sha256": actual_manifest_sha,
         "signature_sha256": actual_sig_sha,
-        "coverage_assessment_sha256": cov_sha,
+        "coverage_assessment_sha256": coverage_sha,
         "architectures": arch_lock,
         "melange_yaml_sha256": melange_sha256,
         "apko_yaml_sha256": apko_sha256,
         "pins_sha256": pins_sha256,
     }
-    lock_sha256 = sha256_hex(canonical_json_bytes(lock_payload))
-
+    unsigned_lock = ReleaseLock(**lock_fields, pins_text=pins_text, lock_sha256="")
     release_lock = ReleaseLock(
-        schema_version=1,
-        generator_version=GENERATOR_VERSION,
-        family=definition.family,
-        unit=definition.unit,
-        package_name=package_name,
-        upstream_version=version,
-        epoch=definition.epoch,
-        template_identity=template_identity,
-        signer_fingerprint=verified_signer,
-        manifest_sha256=actual_manifest_sha,
-        signature_sha256=actual_sig_sha,
-        coverage_assessment_sha256=cov_sha,
-        architectures=arch_lock,
-        melange_yaml_sha256=melange_sha256,
-        apko_yaml_sha256=apko_sha256,
+        **lock_fields,
         pins_text=pins_text,
-        pins_sha256=pins_sha256,
-        lock_sha256=lock_sha256,
+        lock_sha256=sha256_hex(canonical_json_bytes(unsigned_lock.payload())),
     )
 
     output_hashes = {
@@ -826,19 +1026,6 @@ def generate_recipe(
     }
     for name, digest in sorted(apko_sha256.items()):
         output_hashes[f"pipeline/frameworks/{name}"] = digest
-
-    gates_status = {
-        "ARCHITECTURES": "PASS",
-        "CHECKSUMS": "PASS",
-        "D41_COVERAGE": "PASS",
-        "D46_NON_REGRESSION": "PASS",
-        "DEPENDENCIES": "PASS",
-        "ORIGIN_URLS": "PASS",
-        "PINS_CHECK": "PASS",
-        "SCAN": "REQUIRED_DOWNSTREAM",
-        "SIGNATURE": "PASS",
-        "TRUST": "REQUIRED_DOWNSTREAM",
-    }
 
     origin_dict = {
         "allowed_hosts": list(origin.allowed_hosts),
@@ -850,66 +1037,37 @@ def generate_recipe(
         "source_commit": origin.source_commit,
         "vendor": origin.vendor,
     }
-
-    prov_payload = {
-        "schema_version": 1,
+    hash_sources = {
+        "binary_sha256": "PINS of the candidate (derive-binary-hash.sh); not rederived here; the recipe "
+                         "checks bin/node at build",
+        "manifest_sha256": "computed here over the manifest bytes whose signature was verified",
+        "tarball_sha256": f"signed manifest SHASUMS256.txt, signer {verified_signer}, verified by GnuPG",
+    }
+    prov_fields: dict[str, Any] = {
+        "schema_version": 2,
         "generator_version": GENERATOR_VERSION,
         "family": definition.family,
         "unit": definition.unit,
         "upstream_version": version,
         "origin_identity": origin_dict,
+        "trust_root": trust.identity(),
         "template_identity": template_identity,
         "verified_signer": verified_signer,
-        "pinned_keys_count": len(sig_ev.pinned_keys),
+        "signature_verifier": verification.to_dict(),
         "manifest_sha256": actual_manifest_sha,
         "signature_sha256": actual_sig_sha,
-        "coverage_assessment_sha256": cov_sha,
-        "architectures_verified": list(required_archs),
+        "coverage_assessment_sha256": coverage_sha,
+        "architectures_verified": required_archs,
+        "hash_sources": hash_sources,
+        "acquisition": acquisition,
         "d21_window_independent": True,
-        "gates": gates_status,
+        "gates": dict(gates),
         "output_hashes": output_hashes,
     }
-    provenance_sha256 = sha256_hex(canonical_json_bytes(prov_payload))
-
+    unsigned_prov = ProvenanceReport(**prov_fields, provenance_sha256="")
     provenance_report = ProvenanceReport(
-        schema_version=1,
-        generator_version=GENERATOR_VERSION,
-        family=definition.family,
-        unit=definition.unit,
-        upstream_version=version,
-        origin_identity=origin_dict,
-        template_identity=template_identity,
-        verified_signer=verified_signer,
-        pinned_keys_count=len(sig_ev.pinned_keys),
-        manifest_sha256=actual_manifest_sha,
-        signature_sha256=actual_sig_sha,
-        coverage_assessment_sha256=cov_sha,
-        architectures_verified=required_archs,
-        d21_window_independent=True,
-        gates=gates_status,
-        output_hashes=output_hashes,
-        provenance_sha256=provenance_sha256,
-    )
-
-    eligibility = EligibilityResult(
-        eligible=True,
-        status="ELIGIBLE",
-        refused=False,
-        hold_required=False,
-        reason_code="ELIGIBLE",
-        detail=f"Release {definition.unit} v{version} verified against pinned trust anchors and D41/D46 gates.",
-        gates_verified={
-            "ARCHITECTURES": True,
-            "CHECKSUMS": True,
-            "D41_COVERAGE": True,
-            "D46_NON_REGRESSION": True,
-            "DEPENDENCIES": True,
-            "ORIGIN_URLS": True,
-            "PINS_CHECK": True,
-            "SCAN": True,
-            "SIGNATURE": True,
-            "TRUST": True,
-        },
+        **prov_fields,
+        provenance_sha256=sha256_hex(canonical_json_bytes(unsigned_prov.payload())),
     )
 
     return GenerationResult(
@@ -924,31 +1082,38 @@ def generate_recipe(
     )
 
 
+def _refusal(status: str, code: str, detail: str, hold_required: bool) -> GenerationResult:
+    eligibility = EligibilityResult(
+        eligible=False,
+        status=status,
+        refused=True,
+        hold_required=hold_required,
+        reason_code=code,
+        detail=detail,
+        gates_verified={},
+    )
+    return GenerationResult(
+        eligibility=eligibility,
+        melange_recipe_yaml=None,
+        melange_recipe_bytes=None,
+        yaml_sha256=None,
+        apko_configs={},
+        apko_sha256={},
+        release_lock=None,
+        provenance_report=None,
+    )
+
+
 def evaluate_release(
     definition: CanonicalReleaseDefinition | dict[str, Any],
     *,
-    policy: dict[str, Any] | None = None,
+    trust: TrustPolicy,
+    candidate_root: Path | None = None,
 ) -> GenerationResult:
-    """Non-throwing wrapper around generate_recipe returning a structured GenerationResult on HOLD/REFUSED."""
+    """Non-throwing wrapper around generate_recipe: every failure comes back as a structured result."""
     try:
-        return generate_recipe(definition, policy=policy)
+        return generate_recipe(definition, trust=trust, candidate_root=candidate_root)
     except RecipeGenerationError as exc:
-        eligibility = EligibilityResult(
-            eligible=False,
-            status=exc.status,
-            refused=True,
-            hold_required=exc.hold_required,
-            reason_code=exc.code,
-            detail=exc.message,
-            gates_verified={},
-        )
-        return GenerationResult(
-            eligibility=eligibility,
-            melange_recipe_yaml=None,
-            melange_recipe_bytes=None,
-            yaml_sha256=None,
-            apko_configs={},
-            apko_sha256={},
-            release_lock=None,
-            provenance_report=None,
-        )
+        return _refusal(exc.status, exc.code, exc.message, exc.hold_required)
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError) as exc:
+        return _refusal("REFUSED", "MALFORMED_INPUT", f"input could not be evaluated: {exc!r}", False)

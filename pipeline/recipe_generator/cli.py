@@ -1,12 +1,13 @@
 """Programmatic and CLI contract for #218 (mechanical PR automation) and #179 (recurring schedule).
 
-Produces a deterministic, fail-closed mechanical update contract payload from verified
-release evidence without modifying existing workflows or implementing a duplicate PR integrator.
+Produces a deterministic, fail-closed mechanical update contract payload from verified release evidence,
+without modifying workflows and without a second PR integrator. Trust comes only from ``--trust-commit``:
+the caller (#218) passes the base commit of the protected branch and checks that it is that commit; the
+generator reads keys, verifier, templates and approved evidence from it and records it in the contract.
 """
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 import sys
 from typing import Any
@@ -22,50 +23,64 @@ from .models import (
     CanonicalReleaseDefinition,
     GenerationResult,
     RecipeGenerationError,
+    TrustPolicy,
     canonical_json_bytes,
-    sha256_hex,
 )
 from .pins_checker import verify_recipe_pins
-from .renderer import evaluate_release, generate_recipe
-from .resolver import resolve_node_release_from_evidence
+from .renderer import evaluate_release
+from .resolver import load_trust_policy, resolve_node_release_from_evidence
+
+CONTRACT_NAME = "factory-recipe-generator-d19-v2"
+
+
+def _identity(definition: CanonicalReleaseDefinition | dict[str, Any]) -> tuple[str, str, str, bool]:
+    if isinstance(definition, CanonicalReleaseDefinition):
+        return definition.family, definition.unit, definition.upstream_version, definition.route_active
+    if isinstance(definition, dict):
+        return (
+            str(definition.get("family", "unknown")),
+            str(definition.get("unit", "unknown")),
+            str(definition.get("upstream_version", "unknown")),
+            definition.get("route_active") is True,
+        )
+    return "unknown", "unknown", "unknown", False
 
 
 def prepare_mechanical_pr_contract(
     definition: CanonicalReleaseDefinition | dict[str, Any],
     *,
-    policy: dict[str, Any] | None = None,
+    trust: TrustPolicy,
+    candidate_root: Path | None,
 ) -> dict[str, Any]:
     """Build the deterministic contract payload consumable by #218 and #179.
 
     Supports the pipeline:
-      detect fix (#215) -> resolve release -> generate recipe (#255) ->
-      open mechanical PR (#218) -> run CI -> integrate (#218) -> start build (#179)
+      detect fix (#215) -> select origin (#216) -> generate recipe (#255) ->
+      open mechanical PR (#218) -> run CI -> authorized merge -> start build (#179)
 
-    Independent of the 72-hour window of D21: route activation remains with the
-    selector (#216) and Factory policy.
+    Artifacts are emitted only when ELIGIBLE. ELIGIBLE means eligible for a mechanical PR; the gates in
+    ``eligibility.downstream_gates_required`` still have to pass later. Independent of the 72-hour window
+    of D21: route activation and its timing stay with the selector (#216) and D21-R1.
     """
-    result: GenerationResult = evaluate_release(definition, policy=policy)
-    if isinstance(definition, dict):
-        unit = str(definition.get("unit", "unknown"))
-        family = str(definition.get("family", "unknown"))
-        version = str(definition.get("upstream_version", "unknown"))
-        route_active = bool(definition.get("route_active", False))
-    else:
-        unit = definition.unit
-        family = definition.family
-        version = definition.upstream_version
-        route_active = definition.route_active
+    result: GenerationResult = evaluate_release(definition, trust=trust, candidate_root=candidate_root)
+    family, unit, version, route_active = _identity(definition)
+    base: dict[str, Any] = {
+        "schema_version": 2,
+        "contract": CONTRACT_NAME,
+        "generator_version": GENERATOR_VERSION,
+        "family": family,
+        "unit": unit,
+        "upstream_version": version,
+        "d21_window_independent": True,
+        "trust_commit": trust.trust_commit if isinstance(trust, TrustPolicy) else None,
+        "candidate_tree_checked": candidate_root is not None,
+        "eligibility": result.eligibility.to_dict(),
+    }
 
     if not result.eligibility.eligible or result.release_lock is None or result.provenance_report is None:
         return {
-            "schema_version": 1,
-            "contract": "factory-recipe-generator-d19-v1",
-            "generator_version": GENERATOR_VERSION,
-            "family": family,
-            "unit": unit,
-            "upstream_version": version,
-            "d21_window_independent": True,
-            "eligibility": result.eligibility.to_dict(),
+            **base,
+            "template_identity": None,
             "artifacts": [],
             "release_lock": None,
             "provenance_report": None,
@@ -79,7 +94,6 @@ def prepare_mechanical_pr_contract(
     lock = result.release_lock
     assert result.melange_recipe_yaml is not None
     assert result.yaml_sha256 is not None
-
     pins_check = verify_recipe_pins(result.melange_recipe_yaml, lock.pins_text)
 
     artifacts: list[dict[str, Any]] = [
@@ -98,7 +112,6 @@ def prepare_mechanical_pr_contract(
             "content": lock.pins_text,
         },
     ]
-
     if route_active:
         for fname, content in sorted(result.apko_configs.items()):
             artifacts.append(
@@ -112,14 +125,7 @@ def prepare_mechanical_pr_contract(
             )
 
     return {
-        "schema_version": 1,
-        "contract": "factory-recipe-generator-d19-v1",
-        "generator_version": GENERATOR_VERSION,
-        "family": family,
-        "unit": unit,
-        "upstream_version": version,
-        "d21_window_independent": True,
-        "eligibility": result.eligibility.to_dict(),
+        **base,
         "template_identity": lock.template_identity,
         "artifacts": artifacts,
         "release_lock": lock.to_dict(),
@@ -132,12 +138,32 @@ def prepare_mechanical_pr_contract(
     }
 
 
+def _error_payload(exc: RecipeGenerationError) -> str:
+    return canonical_json_bytes({
+        "eligible": False,
+        "status": exc.status,
+        "hold_required": exc.hold_required,
+        "reason_code": exc.code,
+        "detail": exc.message,
+    }).decode("utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="recipe_generator",
         description="Deterministic Melange and Apko recipe generator for Factory Distroless V2.",
     )
-    parser.add_argument("--repo-root", default=".", help="Repository root directory")
+    parser.add_argument("--repo-root", default=".", help="Candidate tree: release evidence is read here")
+    parser.add_argument(
+        "--trust-commit",
+        default=None,
+        help="Full SHA of the trust commit (the protected base); keys, verifier and templates come from it",
+    )
+    parser.add_argument(
+        "--trust-git-dir",
+        default=None,
+        help="Repository whose object store holds the trust commit (default: --repo-root)",
+    )
     parser.add_argument("--unit", default="nodejs24", help="Catalog unit name (default: nodejs24)")
     parser.add_argument("--version", default=None, help="Upstream version (e.g. 24.22.3)")
     parser.add_argument(
@@ -149,46 +175,41 @@ def main(argv: list[str] | None = None) -> int:
         "--format",
         choices=("yaml", "contract-json", "lock-json", "provenance-json"),
         default="contract-json",
-        help="Output format",
+        help="Output format; the exit code is 0 only when the release is ELIGIBLE",
     )
     args = parser.parse_args(argv)
 
     repo_root = Path(args.repo_root).resolve()
+    git_dir = Path(args.trust_git_dir).resolve() if args.trust_git_dir else repo_root
     try:
+        trust = load_trust_policy(git_dir=git_dir, trust_commit=args.trust_commit, unit=args.unit)
         definition = resolve_node_release_from_evidence(
             repo_root=repo_root,
+            trust=trust,
             unit=args.unit,
             version=args.version,
             route_active=args.route_active,
         )
-        if args.format == "yaml":
-            res = generate_recipe(definition)
-            sys.stdout.write(res.melange_recipe_yaml or "")
-            return 0
-        if args.format == "lock-json":
-            res = generate_recipe(definition)
-            assert res.release_lock is not None
-            sys.stdout.write(res.release_lock.to_canonical_bytes().decode("utf-8"))
-            return 0
-        if args.format == "provenance-json":
-            res = generate_recipe(definition)
-            assert res.provenance_report is not None
-            sys.stdout.write(res.provenance_report.to_canonical_bytes().decode("utf-8"))
-            return 0
+    except RecipeGenerationError as exc:
+        sys.stdout.write(_error_payload(exc))
+        return 1
 
-        contract = prepare_mechanical_pr_contract(definition)
+    if args.format == "contract-json":
+        contract = prepare_mechanical_pr_contract(definition, trust=trust, candidate_root=repo_root)
         sys.stdout.write(canonical_json_bytes(contract).decode("utf-8"))
         return 0 if contract["eligibility"]["eligible"] else 1
-    except RecipeGenerationError as exc:
-        err_payload = {
-            "eligible": False,
-            "status": exc.status,
-            "hold_required": exc.hold_required,
-            "reason_code": exc.code,
-            "detail": exc.message,
-        }
-        sys.stdout.write(canonical_json_bytes(err_payload).decode("utf-8"))
+
+    result = evaluate_release(definition, trust=trust, candidate_root=repo_root)
+    if result.release_lock is None or result.provenance_report is None:
+        sys.stdout.write(canonical_json_bytes(result.eligibility.to_dict()).decode("utf-8"))
         return 1
+    if args.format == "yaml":
+        sys.stdout.write(result.melange_recipe_yaml or "")
+    elif args.format == "lock-json":
+        sys.stdout.write(result.release_lock.to_canonical_bytes().decode("utf-8"))
+    else:
+        sys.stdout.write(result.provenance_report.to_canonical_bytes().decode("utf-8"))
+    return 0 if result.eligibility.eligible else 1
 
 
 if __name__ == "__main__":

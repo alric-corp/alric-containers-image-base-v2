@@ -33,131 +33,176 @@ Nenhuma linha de shell arbitrário ou estrutura YAML livre precisa ser gerada di
 
 ## 2. Arquitetura do Gerador Determinístico (`pipeline/recipe_generator/`)
 
-O módulo `pipeline/recipe_generator/` é independente, escrito em Python `>= 3.12` usando apenas a biblioteca padrão (sem I/O de rede, sem chamadas AWS, sem execução de código remoto), estruturado em seis componentes:
+O módulo é escrito em Python `>= 3.12` com a biblioteca padrão. Ele não usa rede nem AWS. Executa dois programas locais: `git`, para ler o commit de confiança, e o verificador GnuPG da unidade (`bash`, `gpg`, `gpgv`, `sha256sum`).
 
-- `origins.json`: política fixada de origens autorizadas, mapeamento de arquiteturas (`amd64` → `x86_64` / `x64`; `arm64` → `aarch64` / `arm64`), templates de URLs HTTPS, exigência de assinatura e cobertura, e dependências autorizadas por unidade.
-- `models.py`: modelos imutáveis (`CanonicalReleaseDefinition`, `ArchitectureArtifact`, `SignatureEvidence`, `PinnedKeyAnchor`, `AuthorizedDependencies`, `ApprovedTemplate`, `OriginIdentity`, `CoverageMetadata`, `GateEnforcementPolicy`, `ReleaseLock`, `ProvenanceReport`, `EligibilityResult`, `GenerationResult`) com validação estrita de esquema.
-- `crypto.py`: verificador criptográfico OpenPGP v4 offline (RFC 4880 / RFC 9580, RSA PKCS#1 v1.5 e Ed25519 RFC 8032) que valida o hash SHA-256 de cada arquivo `.asc` em `keys/PINNED`, a impressão digital v4 da chave primária, as autocertificações de identidade, a ausência de assinatura de revogação (`0x20`) e a assinatura destacada sobre `SHASUMS256.txt`, recusando assinaturas maleáveis (`s >= L` ou `m >= n`).
-- `pins_checker.py`: verificador determinístico (`verify_recipe_pins`) equivalente a `check-recipe-pins.sh`, executado automaticamente sobre o YAML renderizado antes de qualquer emissão.
-- `renderer.py`: motor de validação de gates e renderização determinística (`generate_recipe` e `evaluate_release`).
-- `resolver.py` e `cli.py`: resolvedor de evidências capturadas (`resolve_node_release_from_evidence`) e contrato de integração (`prepare_mechanical_pr_contract`).
+Duas entradas ficam separadas:
+
+- **Política de confiança (`TrustPolicy`)**: lida por `resolver.load_trust_policy` de um commit de confiança, pelo SHA completo, no object store do git (`git --no-replace-objects cat-file`). Ela nunca vem da árvore de trabalho do candidato. Contém a política de origens, `keys/PINNED`, os arquivos de chave, o verificador de assinatura, os templates aprovados e as evidências D41/D46 aprovadas. Cada arquivo é conferido contra o registro do mesmo commit (`origins.json`, bloco da unidade).
+- **Definição candidata (`CanonicalReleaseDefinition`)**: dados e evidências da release que o candidato traz (`PINS`, `SHASUMS256.txt`, a assinatura e o SHA-256 dos arquivos de cobertura). Se ela trouxer material de confiança (`pinned_keys`, `approved_template`, `trust_policy`, `origins_policy` e afins), o resultado é `TRUST_INPUT_REFUSED`.
+
+Os componentes:
+
+- `origins.json`: política de origens e, por unidade, o **registro de confiança**:
+  - `trust_anchors`: diretório das chaves, SHA-256 do `keys/PINNED` e conjunto exato de fingerprints;
+  - `signature_verifier`: caminho e SHA-256 do `verify-release.sh`;
+  - `approved_templates`: identidade, versão, caminho e SHA-256 de cada template Melange e Apko;
+  - `approved_evidence`: caminhos da avaliação D41 e da evidência D46.
+
+  Vale o `origins.json` do commit de confiança, não o da árvore candidata.
+- `models.py`: modelos imutáveis com esquema fechado. `TrustPolicy` registra sua identidade (`identity()`) no relatório de proveniência.
+- `resolver.py`: `load_trust_policy`, `compare_candidate_tree` (compara a árvore candidata com o commit de confiança) e `resolve_node_release_from_evidence`, que lê só evidências.
+- `crypto.py`: executa o `verify-release.sh` da unidade, com bytes, `PINNED` e chaves tirados do commit de confiança. Não há parser OpenPGP próprio.
+- `pins_checker.py`: verificador determinístico equivalente a `check-recipe-pins.sh`.
+- `renderer.py`: confere de novo a política de confiança contra o registro, avalia os gates e renderiza (`generate_recipe`, `evaluate_release`).
+- `cli.py`: contrato para a #218 e a #179 (`prepare_mechanical_pr_contract`) e a CLI, com `--trust-commit` obrigatório.
 
 ### 2.1 Fluxo de Validação e Geração
 
 ```mermaid
 flowchart TD
-    A["CanonicalReleaseDefinition + Evidências Capturadas"] --> B["Validação Estrita de Esquema e Bloqueio de Payload IA / Shell"]
-    B --> C["Verificação de Política de Gates (TRUST, SCAN, D41, D46)"]
-    C --> D["Validação de Arquiteturas Obrigatórias (amd64 + arm64)"]
-    D --> E["Validação de URLs HTTPS e Cadeia de Redirecionamentos"]
-    E --> F["Validação de Dependências Autorizadas"]
-    F --> G["Verificação Criptográfica OpenPGP contra keys/PINNED"]
-    G --> H["Conferência de Checksums contra Manifesto Assinado"]
-    H --> I["Validação de Cobertura D41 e Não Regressão D46"]
-    I --> J["Cálculo da Identidade Criptográfica do Template"]
-    J --> K["Renderização Determinística Melange + Apko + Verificação PINS"]
-    K --> L["Emissão: YAML + ReleaseLock + ProvenanceReport + EligibilityResult"]
+    T["Commit de confiança (SHA completo, object store do git)"] --> P["TrustPolicy: chaves, verificador, templates e evidências aprovadas, conferidos contra o registro"]
+    C["Árvore candidata"] --> R["Definição candidata: PINS, manifesto, assinatura e SHA-256 da cobertura"]
+    C --> X["Comparação da árvore candidata com o commit de confiança"]
+    P --> G["generate_recipe"]
+    R --> G
+    X --> G
+    G --> V["Esquema fechado, bloqueio de IA/shell e de material de confiança na entrada"]
+    V --> U["URLs declaradas contra a política (sem confundir com o percurso observado)"]
+    U --> K["Checksums do manifesto e registros de aquisição"]
+    K --> S["Assinatura: verify-release.sh (GnuPG e gpgv) do commit de confiança"]
+    S --> D["Evidência D41 aprovada e vinculada aos bin/node; D46 aprovada e vinculada à release"]
+    D --> M["Renderização Melange e Apko com os templates aprovados e conferência de PINS"]
+    M --> E["Gates: PASS, HOLD ou REQUIRED_DOWNSTREAM; ELIGIBLE só com todos os gates do gerador em PASS"]
 ```
 
 ---
 
 ## 3. Controles de Segurança e Comportamento Fail-Closed
 
-| Regra de Segurança | Mecanismo Implementado | Código e Estado em Violação |
+| Regra | Mecanismo | Código e estado em violação |
 |---|---|---|
-| Proibição de YAML/shell arbitrário ou payload de IA | `_check_fields` e `FORBIDDEN_UNTRUSTED_KEYS` / `FORBIDDEN_EVIDENCE_ORIGINS` recusam campos desconhecidos, marcadores de IA (`ai_generated`, `llm_output`, `raw_yaml`, `raw_shell`) e `evidence_origin` não oficial. | `UNKNOWN_FIELD` / `UNTRUSTED_AI_INPUT` (`REFUSED`) |
-| Proibição de bypass de TRUST, SCAN, D41 ou D46 | `GateEnforcementPolicy` exige que todos os quatro flags estejam ativos. | `GATE_BYPASS_REFUSED` (`REFUSED`) |
-| URLs fora das origens autorizadas | `_validate_https_url` exige esquema `https`, host exato em `allowed_hosts` (`nodejs.org`), ausência de credenciais, porta, query, fragmento ou path traversal, e igualdade com o padrão oficial glibc `.tar.xz`. | `UNAUTHORIZED_URL` (`REFUSED`) |
-| Redirecionamento para destino não autorizado | `_validate_redirect_chain` valida cada salto de `redirect_chain` contra os hosts HTTPS autorizados, o prefixo `/dist/v` e a URL canônica final. | `UNAUTHORIZED_REDIRECT` (`REFUSED`) |
-| Arquitetura obrigatória ausente (`amd64` ou `arm64`) | Conferência de `required_architectures` na definição e no `SHASUMS256.txt` assinado. | `MISSING_ARCHITECTURE_HOLD` (`HOLD`, `refused=True`) |
-| Assinatura obrigatória ausente ou não comprovável | Conferência da presença de `manifest_content`, `signature_content`, `signer_fingerprint` e `pinned_keys`. | `SIGNATURE_UNPROVABLE_HOLD` (`HOLD`, `refused=True`) |
-| Assinatura criptográfica inválida ou chave adulterada | `validate_pinned_keyring_and_signature` valida SHA-256 dos `.asc`, fingerprint v4, autocertificação e assinatura RSA/Ed25519 sobre o manifesto. | `INVALID_SIGNATURE` / `INVALID_KEY_ANCHOR` (`REFUSED`) |
-| Divergência de checksum | Comparação exata entre `tarball_sha256` da definição e a linha correspondente do `SHASUMS256.txt` assinado, mais validação SHA-256 de `binary_sha256`. | `CHECKSUM_MISMATCH` / `INVALID_CHECKSUM` (`REFUSED`) |
-| Dependências não previstas | Comparação exata de `provides`, `runtime`, `build_packages`, `repositories`, `keyring` e `apko_dev_extra_packages` contra `origins.json`. | `UNAUTHORIZED_DEPENDENCY` (`REFUSED`) |
-| Mudança de template | `ApprovedTemplate.template_identity` calcula o SHA-256 sobre o JSON canônico de `(template_id, template_version, melange_template_sha256, apko_run_template_sha256, apko_dev_template_sha256)`. Divergência entre conteúdo e hash declarado é recusada. | Nova `template_identity` / `TEMPLATE_HASH_MISMATCH` (`REFUSED`) |
-| Ausência ou divergência de avaliação de cobertura (D41) | Exige `assessment_present=True`, `assessment_sha256` válido, `scope == "official-node-embedded"`, `subject_hashes` idênticos aos `binary_sha256` de `amd64` e `arm64`, e inventário de componentes embutidos inalterado em relação ao baseline (D41.2). | `COVERAGE_REQUIRED_HOLD` (`HOLD`, `refused=True`) |
-| Regressão de CVE em relação ao pacote em uso (D46) | Recusa com `HOLD` se qualquer CVE presente em `baseline_fixed_cves` estiver ausente de `candidate_fixed_cves` ou listado em `unfixed_known_cves`. | `CVE_REGRESSION_D46_HOLD` (`HOLD`, `refused=True`) |
+| A entrada não escolhe as próprias âncoras (P1-1) | `TRUST_INPUT_KEYS` recusa chaves, templates e política na definição. A `TrustPolicy` vem só de `load_trust_policy`, e o renderer a confere de novo contra o registro antes do uso: `PINNED` aprovado, conjunto exato de fingerprints, cada `.asc` aprovado pelo `PINNED`, verificador aprovado. | `TRUST_INPUT_REFUSED`, `TRUST_ANCHOR_NOT_APPROVED`, `TRUST_ROOT_INCONSISTENT` (`REFUSED`) |
+| Commit de confiança obrigatório | SHA completo e minúsculo de um commit existente. Um commit sem o registro da unidade (por exemplo, a `develop` antes desta integração) não tem confiança. *Replace refs* do git são ignoradas. | `TRUST_ROOT_REQUIRED`, `TRUST_ROOT_UNAVAILABLE`, `TRUST_ROOT_INCOMPLETE` (`HOLD`) |
+| Candidato que troca, reduz ou acrescenta chaves ou verificador | `compare_candidate_tree` compara `keys/` e `verify-release.sh` byte a byte com o commit de confiança. | `TRUST_ANCHOR_CHANGED_BY_CANDIDATE` (`REFUSED`) |
+| Template sem aprovação (P1-2) | O template é lido do commit de confiança, por caminho e SHA-256 registrados. Conteúdo com hash recalculado não aprova nada. | `TEMPLATE_NOT_APPROVED` (`REFUSED`) |
+| Mudança estrutural no candidato (P1-2) | Template, `origins.json` ou código do gerador diferente do commit de confiança não é atualização mecânica. A receita continua sendo renderizada com o template aprovado, só para inspeção. | `STRUCTURAL_CHANGE_REVIEW_REQUIRED` (`HOLD`); sem árvore comparada, `CANDIDATE_TREE_UNCHECKED` (`HOLD`) |
+| Proibição de YAML/shell arbitrário ou payload de IA | `_check_fields`, `FORBIDDEN_UNTRUSTED_KEYS` e `FORBIDDEN_EVIDENCE_ORIGINS`. | `UNKNOWN_FIELD`, `UNTRUSTED_AI_INPUT` (`REFUSED`) |
+| Proibição de bypass de TRUST, SCAN, D41 ou D46 | `GateEnforcementPolicy` exige os quatro. | `GATE_BYPASS_REFUSED` (`REFUSED`) |
+| URL declarada fora da política | `_validate_https_url`: `https`, host exato, sem credenciais, porta, query, fragmento ou travessia, igual ao padrão oficial. Erro de parsing (porta não numérica ou fora de faixa, IPv6 malformado) também é recusa estruturada (P3). | `UNAUTHORIZED_URL` (`REFUSED`) |
+| Percurso de aquisição (P2-3) | A URL autorizada não prova o percurso. Sem registro, cada artefato fica `NOT_OBSERVED`. Um `AcquisitionRecord` de coletor tem cada salto conferido contra a política e o prefixo `/dist/v`, o último salto igual à URL pedida e o SHA-256 recebido igual ao verificado. Mesmo assim fica `RECORDED_BY_COLLECTOR`, nunca `PASS`. | `UNAUTHORIZED_REDIRECT`, `CHECKSUM_MISMATCH` (`REFUSED`) |
+| Arquitetura obrigatória ausente | `required_architectures` na definição e no manifesto. | `MISSING_ARCHITECTURE_HOLD` (`HOLD`) |
+| Assinatura obrigatória ausente ou não verificável | Manifesto, assinatura e signatário ausentes, ou ferramentas GnuPG ausentes, ou verificador sem resposta. | `SIGNATURE_UNPROVABLE_HOLD`, `SIGNATURE_VERIFIER_UNAVAILABLE` (`HOLD`) |
+| Assinatura inválida, chave expirada ou revogada, subpacote crítico desconhecido (P2-1) | `verify-release.sh` (GnuPG e gpgv) recusa `BADSIG`, `NO_PUBKEY`, `EXPKEYSIG`, `REVKEYSIG`, `EXPSIG` e `ERRSIG`, signatário expirado ou revogado, signatário diferente do `PINS` e rejeição do gpgv. O GnuPG transforma subpacote ou notação crítica desconhecida em `BADSIG`. O detalhe começa com o código do verificador, por exemplo `[signature-not-acceptable]`. | `INVALID_SIGNATURE` (`REFUSED`) |
+| Divergência de checksum | Tarballs da definição contra o manifesto, que só conta depois de verificado. | `CHECKSUM_MISMATCH`, `INVALID_CHECKSUM` (`REFUSED`) |
+| Dependências não previstas | Comparação exata com a política do commit de confiança. | `UNAUTHORIZED_DEPENDENCY` (`REFUSED`) |
+| Evidência D41 (P2-2) | A avaliação do candidato precisa ter os mesmos bytes da aprovada no commit de confiança. A aprovada precisa ter o escopo da família e exatamente um sujeito por arquitetura, igual ao `bin/node` do `PINS`, com inventário. O veredito D41 em si não é do gerador. | `D41_BASELINE_ABSENT`, `D41_ASSESSMENT_ABSENT`, `D41_ASSESSMENT_NOT_APPROVED`, `D41_SCOPE_MISMATCH`, `D41_SUBJECT_MISMATCH`, `D41_INVENTORY_ABSENT`, `COVERAGE_REQUIRED_HOLD` (`HOLD`) |
+| Não regressão D46 (P2-2) | Evidência aprovada no commit de confiança, com os mesmos bytes no candidato, esquema fechado, vinculada a unidade, versão e `bin/node`. Uma correção de CVE da baseline ausente no candidato, ou listada como não corrigida, é regressão. | `D46_EVIDENCE_ABSENT`, `D46_EVIDENCE_NOT_APPROVED`, `D46_EVIDENCE_NOT_BOUND`, `D46_EVIDENCE_MALFORMED`, `CVE_REGRESSION_D46_HOLD` (`HOLD`) |
 
----
+### 3.1 Estados dos gates
 
-## 4. Independência em Relação à Regra das 72 Horas (D21)
+- `PASS`: verificado pelo gerador. São os gates de elegibilidade: `TRUST_ROOT`, `CANDIDATE_TREE`, `ORIGIN_URLS`, `ARCHITECTURES`, `DEPENDENCIES`, `SIGNATURE`, `CHECKSUMS`, `TEMPLATES`, `PINS_CHECK`, `D41_EVIDENCE` e `D46_NON_REGRESSION`.
+- `HOLD`: evidência obrigatória ausente, não aprovada ou divergente.
+- `REQUIRED_DOWNSTREAM`: o gerador não verifica; uma etapa posterior nomeada tem de verificar.
+  - `TRUST` e `SCAN`: pipeline de build e publicação.
+  - `D41_VERDICT`: gate D41 sobre a imagem construída. Na nodejs24, os 21 componentes ainda são `unresolved_v1`, e o resultado seria INCONCLUSIVE.
+  - `BINARY_HASHES`: o `bin/node` vem do `PINS` (`derive-binary-hash.sh`) e a receita o confere no build.
+  - `BUILD_FETCH`: o `expected-sha256` do `fetch` do Melange.
+- `NOT_OBSERVED` e `RECORDED_BY_COLLECTOR`: informativos, nunca contam como verificação.
 
-A D21 registra uma janela de 72 horas antes da troca de origem quando o fornecedor corrige uma CVE CRITICAL ou HIGH e o Wolfi ainda não publicou a correção. Conforme diretriz do Owner:
+`gates_verified` só tem `true` para `PASS`. `ELIGIBLE` quer dizer "elegível para PR mecânico", com `downstream_gates_required` pendente.
 
-1. **A D21 não foi alterada.**
-2. **O gerador funciona de forma totalmente independente dessa janela temporal** (`d21_window_independent: true` no `ProvenanceReport` e no contrato da #218): ele não lê relógio nem decide se as 72 horas transcorreram.
-3. A decisão de manter a unidade em prontidão (`route_active=False`, atualizando apenas a receita Melange e o `PINS` da rota) ou de ativar a rota nas configurações Apko (`route_active=True`) permanece com o seletor (#216) e com a política da Factory. Quando a política futura autorizar remediação imediata baseada em evidências e todos os gates passarem, o mesmo gerador atende à transição sem nenhuma mudança de código.
+### 3.2 Estado atual da nodejs24
 
----
+Com o commit de confiança igual a esta árvore, a receita e o `PINS` são reproduzidos byte a byte (`48644910…`). O resultado é **HOLD `D46_EVIDENCE_ABSENT`**, porque não existe evidência D46 aprovada para a nodejs24 (`pipeline/release/nodejs24/coverage/non-regression.json`).
 
-## 5. Contrato de Interface Proposto para a #218 e a #179
-
-Para viabilizar o fluxo contínuo:
-
-`detectar correção (#215) → resolver release (#255) → gerar receita (#255) → abrir PR mecânico (#218) → executar CI → integrar (#218) → iniciar build (#179)`
-
-o módulo expõe a função `prepare_mechanical_pr_contract(definition)` e a CLI `python -m pipeline.recipe_generator.cli --unit <unidade> --format contract-json`.
-
-### 5.1 Estrutura do Payload `factory-recipe-generator-d19-v1`
+Para chegar a `ELIGIBLE`, a evidência entra por PR revisado, no esquema abaixo, e só depois passa a valer como commit de confiança:
 
 ```json
 {
   "schema_version": 1,
-  "contract": "factory-recipe-generator-d19-v1",
-  "generator_version": "1.0.0",
+  "unit": "nodejs24",
+  "upstream_version": "<x.y.z>",
+  "subjects": {"amd64": "<bin/node x86_64>", "arm64": "<bin/node aarch64>"},
+  "baseline": {"package": "nodejs-24", "version": "<versão do Wolfi em uso>", "fixed_cves": ["CVE-..."]},
+  "candidate_fixed_cves": ["CVE-..."],
+  "unfixed_known_cves": []
+}
+```
+
+O mesmo vale para a avaliação D41 de uma versão nova: os sujeitos mudam, então a avaliação é outra e precisa de revisão. O fluxo de uma versão nova fica assim:
+1. Evidência revisada (avaliação e não regressão) integrada.
+2. PR mecânico com receita e `PINS`.
+
+### 3.3 O que não é coberto
+
+- A verificação de expiração e revogação usa o instante em que o verificador roda e o que os `.asc` fixados contêm. Uma revogação publicada depois não chega sozinha.
+- O GnuPG 2.4 aceita a variante S+L de uma assinatura Ed25519 (maleabilidade). Ela assina os mesmos bytes do manifesto com a mesma chave. O lock registra o SHA-256 dos bytes da assinatura apresentada.
+- O gerador comprova de qual commit veio a confiança, mas não sabe se esse commit é protegido. Esse vínculo é de quem chama (seção 5.2).
+- O cabeçalho de comentário do `PINS` gerado fixa a data e o tipo da v24.22.3 (`format_pins_text`). As linhas normativas (`version`, `signer`, `tarball`, `binary`) não dependem disso.
+
+---
+
+## 4. Independência em Relação à Regra das 72 Horas (D21 e D21-R1)
+
+1. O gerador não altera a D21 nem a D21-R1 e não lê relógio para decidir janela (`d21_window_independent: true`).
+2. A troca de origem e o momento dela ficam com o seletor (#216) e com a D21-R1. O gerador não ativa rota: `route_active` só escolhe quais configurações Apko entram nos artefatos.
+
+---
+
+## 5. Contrato de Interface para a #218 e a #179
+
+Fluxo: `detector (#215) → seletor (#216) → gerador (#255) → PR mecânico (#218) → CI → merge autorizado → orquestrador (#179)`.
+
+Interface:
+- `prepare_mechanical_pr_contract(definition, *, trust, candidate_root)`;
+- CLI: `python -m pipeline.recipe_generator.cli --repo-root <árvore candidata> --trust-git-dir <repositório> --trust-commit <SHA protegido> --unit nodejs24 --format contract-json`. O código de saída é 0 só quando o resultado é `ELIGIBLE`.
+
+### 5.1 Estrutura do Payload `factory-recipe-generator-d19-v2`
+
+```json
+{
+  "schema_version": 2,
+  "contract": "factory-recipe-generator-d19-v2",
+  "generator_version": "1.1.0",
   "family": "nodejs",
   "unit": "nodejs24",
   "upstream_version": "24.22.3",
   "d21_window_independent": true,
+  "trust_commit": "<SHA do commit de confiança>",
+  "candidate_tree_checked": true,
   "eligibility": {
-    "detail": "Release nodejs24 v24.22.3 verified against pinned trust anchors and D41/D46 gates.",
+    "status": "ELIGIBLE | HOLD | REFUSED",
     "eligible": true,
-    "gates_verified": {
-      "ARCHITECTURES": true,
-      "CHECKSUMS": true,
-      "D41_COVERAGE": true,
-      "D46_NON_REGRESSION": true,
-      "DEPENDENCIES": true,
-      "ORIGIN_URLS": true,
-      "PINS_CHECK": true,
-      "SCAN": true,
-      "SIGNATURE": true,
-      "TRUST": true
-    },
-    "hold_required": false,
     "reason_code": "ELIGIBLE",
-    "refused": false,
-    "status": "ELIGIBLE"
+    "gates": {"SIGNATURE": "PASS", "D46_NON_REGRESSION": "PASS", "TRUST": "REQUIRED_DOWNSTREAM", "...": "..."},
+    "gates_verified": {"SIGNATURE": true, "TRUST": false, "SCAN": false, "...": "..."},
+    "downstream_gates_required": ["BINARY_HASHES", "BUILD_FETCH", "D41_VERDICT", "SCAN", "TRUST"]
   },
-  "template_identity": "4297eb16667c8475a6953096128031650b96510a209412789079025f6eb92684",
+  "template_identity": "<identidade do conjunto de templates aprovado>",
   "artifacts": [
-    {
-      "path": "pipeline/melange/<pacote>.yaml",
-      "kind": "melange_recipe",
-      "sha256": "48644910ef0c7b59a2e7a55bbffa5270b64b1644a64226f46bcb405eb80988f0",
-      "bytes": 3511,
-      "content": "..."
-    },
-    {
-      "path": "pipeline/release/nodejs24/v24.22.3/PINS",
-      "kind": "release_pins",
-      "sha256": "...",
-      "bytes": 713,
-      "content": "..."
-    }
+    {"path": "pipeline/melange/<pacote>.yaml", "kind": "melange_recipe", "sha256": "...", "bytes": 0, "content": "..."},
+    {"path": "pipeline/release/nodejs24/v24.22.3/PINS", "kind": "release_pins", "sha256": "...", "bytes": 0, "content": "..."}
   ],
-  "release_lock": { "...": "lock imutável com lock_sha256" },
-  "provenance_report": { "...": "relatório auditável com provenance_sha256" },
-  "pins_verification": {
-    "passed": true,
-    "code": "PASS",
-    "output": "...\nRESULT PASS"
-  }
+  "release_lock": {"trust_commit": "...", "lock_sha256": "...", "...": "..."},
+  "provenance_report": {
+    "trust_root": {"trust_commit": "...", "origins_sha256": "...", "keys_pinned_sha256": "...", "key_fingerprints": ["..."], "verifier": {"path": "...", "sha256": "..."}, "templates": {"...": "..."}},
+    "signature_verifier": {"path": "...", "sha256": "...", "gnupg_versions": "...", "signer": "..."},
+    "hash_sources": {"tarball_sha256": "...", "binary_sha256": "...", "manifest_sha256": "..."},
+    "acquisition": {"<url>": {"status": "NOT_OBSERVED"}},
+    "gates": {"...": "..."},
+    "provenance_sha256": "..."
+  },
+  "pins_verification": {"passed": true, "code": "PASS", "output": "...\nRESULT PASS"}
 }
 ```
 
-### 5.2 Garantias para o Verificador de Elegibilidade da #218
+### 5.2 Garantias e obrigações na interface com a #218
 
-1. **Quando `eligibility.status != "ELIGIBLE"`:** a lista `artifacts` é vazia (`[]`), `release_lock` é `null` e nenhum PR mecânico deve ser aberto; se `hold_required` for `true`, o fluxo registra `HOLD` e emite alerta.
-2. **Allowlist mecânica estrita (D19-R1):** os caminhos retornados em `artifacts[].path` restringem-se exclusivamente à receita Melange da unidade, ao arquivo `PINS` da versão (e às receitas Apko da unidade apenas quando `route_active=True`). Nenhum arquivo de workflow, IAM, Terraform, política, contrato ou âncora de confiança (`keys/PINNED`, `keys/*.asc`, `origins.json`) é incluído.
-3. **Verificação independente no PR (#218):** o classificador de elegibilidade da #218, rodando a partir do código da `develop`, pode reexecutar `generate_recipe` sobre as evidências do PR e comparar o `yaml_sha256` e o `lock_sha256` com os blobs do PR, garantindo que o YAML do PR foi produzido deterministicamente pelo template aprovado da `develop`.
+1. **Sem `ELIGIBLE`, sem PR.** `artifacts` vem vazio, `release_lock` e `provenance_report` vêm `null`, e `eligibility.reason_code` diz o motivo. `HOLD` exige evidência ou revisão; `REFUSED` é recusa.
+2. **Allowlist mecânica (D19-R1).** Os caminhos de `artifacts[].path` são só a receita Melange da unidade e o `PINS` da versão, mais as configurações Apko da unidade quando `route_active`. Nunca há workflow, IAM, Terraform, política, template, chave ou `origins.json`.
+3. **Obrigações de quem chama (OP 2, #218):**
+   - `--trust-commit` é o commit base protegido do PR, e o chamador confere que é esse commit;
+   - a árvore candidata é a do PR (`candidate_root`);
+   - o código do gerador executado é o do commit de confiança, não o do candidato. Um candidato que altera o gerador já cai em `STRUCTURAL_CHANGE_REVIEW_REQUIRED`, mas só o código confiável garante essa recusa;
+   - o verificador da #218 compara `artifacts[].sha256` e `release_lock.lock_sha256` com os blobs do PR.
+4. **ELIGIBLE não é PASS de TRUST, SCAN ou veredito D41.** Esses gates continuam em `downstream_gates_required` até o build e a publicação os executarem.

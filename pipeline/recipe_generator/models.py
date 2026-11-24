@@ -1,8 +1,16 @@
 """Canonical domain models for the deterministic Melange and Apko recipe generator.
 
-All data structures are immutable and validated fail-closed: unknown fields, malformed
-types, AI-sourced payloads, arbitrary YAML/shell fragments, or missing mandatory fields
-raise a controlled RecipeGenerationError.
+Two inputs are kept apart on purpose:
+
+- the candidate ``CanonicalReleaseDefinition``: release data and evidence that a candidate (a mechanical PR,
+  a resolver run over a checkout) brings. It never carries trust: keys, the key set, templates or policy are
+  refused as input (``TRUST_INPUT_REFUSED``);
+- the ``TrustPolicy``: origins policy, pinned release keys, the signature verifier, the approved templates and
+  the approved D41/D46 evidence, read from a trust commit in the git object store by
+  ``resolver.load_trust_policy`` and checked against the registry that the same commit carries.
+
+All data structures are immutable and validated fail-closed: unknown fields, malformed types, AI-sourced
+payloads, arbitrary YAML/shell fragments, or missing mandatory fields raise a controlled RecipeGenerationError.
 """
 from __future__ import annotations
 
@@ -11,7 +19,7 @@ import hashlib
 import json
 from typing import Any
 
-GENERATOR_VERSION = "1.0.0"
+GENERATOR_VERSION = "1.1.0"
 
 FORBIDDEN_UNTRUSTED_KEYS = frozenset({
     "ai_generated",
@@ -26,6 +34,21 @@ FORBIDDEN_UNTRUSTED_KEYS = frozenset({
     "execute_remote",
 })
 
+# Trust material that a candidate input may never bring: the trust policy decides these, not the candidate.
+TRUST_INPUT_KEYS = frozenset({
+    "pinned_keys",
+    "trusted_keys",
+    "keyring_files",
+    "approved_template",
+    "approved_templates",
+    "templates",
+    "template_content",
+    "trust_policy",
+    "trust_anchors",
+    "origins_policy",
+    "verifier",
+})
+
 FORBIDDEN_EVIDENCE_ORIGINS = frozenset({
     "ai",
     "llm",
@@ -37,6 +60,38 @@ FORBIDDEN_EVIDENCE_ORIGINS = frozenset({
     "unverified",
     "prompt",
 })
+
+# Gate states. PASS: verified by the generator. HOLD: required evidence is absent, unapproved or divergent.
+# REQUIRED_DOWNSTREAM: the generator does not verify it; a named later step must. NOT_OBSERVED/RECORDED:
+# informational, never counted as verification.
+GATE_PASS = "PASS"
+GATE_HOLD = "HOLD"
+GATE_DOWNSTREAM = "REQUIRED_DOWNSTREAM"
+GATE_NOT_OBSERVED = "NOT_OBSERVED"
+GATE_RECORDED = "RECORDED_BY_COLLECTOR"
+
+# Gates that must be PASS for ELIGIBLE, in the order used to pick the reason code of a HOLD.
+ELIGIBILITY_GATES = (
+    "TRUST_ROOT",
+    "CANDIDATE_TREE",
+    "ORIGIN_URLS",
+    "ARCHITECTURES",
+    "DEPENDENCIES",
+    "SIGNATURE",
+    "CHECKSUMS",
+    "TEMPLATES",
+    "PINS_CHECK",
+    "D41_EVIDENCE",
+    "D46_NON_REGRESSION",
+)
+# Gates the generator never verifies; each names the step that must.
+DOWNSTREAM_GATES = {
+    "BINARY_HASHES": "bin/node hashes come from PINS (derive-binary-hash.sh); the recipe checks them at build",
+    "BUILD_FETCH": "melange fetch checks expected-sha256 of each tarball at build",
+    "D41_VERDICT": "coverage verdict of the D41 gate over the built image (node_gate)",
+    "SCAN": "vulnerability scan of the built image",
+    "TRUST": "trust gate of the build and publish pipeline",
+}
 
 
 def sha256_hex(data: bytes | str) -> str:
@@ -99,6 +154,13 @@ def _check_fields(
             "UNTRUSTED_AI_INPUT",
             f"{context} contains forbidden AI or arbitrary code field(s): {sorted(forbidden)}",
         )
+    trust_fields = keys & TRUST_INPUT_KEYS
+    if trust_fields:
+        raise RecipeGenerationError(
+            "TRUST_INPUT_REFUSED",
+            f"{context} carries trust material {sorted(trust_fields)}; keys, templates and policy come only "
+            "from the trust commit",
+        )
     allowed = required | optional
     unknown = keys - allowed
     if unknown:
@@ -126,6 +188,10 @@ def _require_str(value: Any, name: str, *, allow_empty: bool = False) -> str:
             f"{name} must not be empty",
         )
     return value
+
+
+def _optional_str(value: Any, name: str) -> str | None:
+    return None if value is None else _require_str(value, name)
 
 
 def _require_bool(value: Any, name: str) -> bool:
@@ -158,6 +224,14 @@ def _require_str_tuple(value: Any, name: str) -> tuple[str, ...]:
     return tuple(items)
 
 
+def _require_bytes(value: Any, name: str) -> bytes | None:
+    if value is None or isinstance(value, bytes):
+        return value
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    raise RecipeGenerationError("MALFORMED_INPUT", f"{name} must be bytes, str or None")
+
+
 @dataclass(frozen=True)
 class ArchitectureArtifact:
     arch: str
@@ -167,7 +241,6 @@ class ArchitectureArtifact:
     download_url: str
     tarball_sha256: str
     binary_sha256: str
-    redirect_chain: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, data: Any, context: str = "architecture") -> ArchitectureArtifact:
@@ -183,7 +256,7 @@ class ArchitectureArtifact:
                 "tarball_sha256",
                 "binary_sha256",
             }),
-            optional=frozenset({"redirect_chain"}),
+            optional=frozenset(),
             context=context,
         )
         return cls(
@@ -194,10 +267,37 @@ class ArchitectureArtifact:
             download_url=_require_str(mapping["download_url"], f"{context}.download_url"),
             tarball_sha256=_require_str(mapping["tarball_sha256"], f"{context}.tarball_sha256"),
             binary_sha256=_require_str(mapping["binary_sha256"], f"{context}.binary_sha256"),
-            redirect_chain=_require_str_tuple(
-                mapping.get("redirect_chain", ()),
-                f"{context}.redirect_chain",
-            ),
+        )
+
+
+@dataclass(frozen=True)
+class AcquisitionRecord:
+    """What a collector observed when it fetched one authorized URL, bound to the bytes it received.
+
+    ``observed_urls`` starts with the requested URL and lists every hop, the last one being the URL that
+    served the bytes. The generator checks each hop against the policy and the digest against the verified
+    one; it cannot check that the collector told the truth, so the record stays "recorded by collector".
+    """
+
+    requested_url: str
+    observed_urls: tuple[str, ...]
+    received_sha256: str
+    collector: str
+
+    @classmethod
+    def from_dict(cls, data: Any, context: str = "acquisition") -> AcquisitionRecord:
+        mapping = _require_dict(data, context)
+        _check_fields(
+            mapping,
+            required=frozenset({"requested_url", "observed_urls", "received_sha256", "collector"}),
+            optional=frozenset(),
+            context=context,
+        )
+        return cls(
+            requested_url=_require_str(mapping["requested_url"], f"{context}.requested_url"),
+            observed_urls=_require_str_tuple(mapping["observed_urls"], f"{context}.observed_urls"),
+            received_sha256=_require_str(mapping["received_sha256"], f"{context}.received_sha256"),
+            collector=_require_str(mapping["collector"], f"{context}.collector"),
         )
 
 
@@ -206,25 +306,7 @@ class PinnedKeyAnchor:
     fingerprint: str
     file_sha256: str
     filename: str
-    armored_public_key: str
-
-    @classmethod
-    def from_dict(cls, data: Any, context: str = "pinned_key") -> PinnedKeyAnchor:
-        mapping = _require_dict(data, context)
-        _check_fields(
-            mapping,
-            required=frozenset({"fingerprint", "file_sha256", "filename", "armored_public_key"}),
-            optional=frozenset(),
-            context=context,
-        )
-        return cls(
-            fingerprint=_require_str(mapping["fingerprint"], f"{context}.fingerprint"),
-            file_sha256=_require_str(mapping["file_sha256"], f"{context}.file_sha256"),
-            filename=_require_str(mapping["filename"], f"{context}.filename"),
-            armored_public_key=_require_str(
-                mapping["armored_public_key"], f"{context}.armored_public_key"
-            ),
-        )
+    armored_public_key: bytes
 
 
 @dataclass(frozen=True)
@@ -238,8 +320,6 @@ class SignatureEvidence:
     signature_sha256: str | None
     manifest_url: str | None
     signature_url: str | None
-    pinned_keys: tuple[PinnedKeyAnchor, ...] = ()
-    redirect_chain: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, data: Any, context: str = "signature_evidence") -> SignatureEvidence:
@@ -255,65 +335,19 @@ class SignatureEvidence:
                 "signature_sha256",
                 "manifest_url",
                 "signature_url",
-                "pinned_keys",
-                "redirect_chain",
             }),
             context=context,
         )
-        manifest_raw = mapping.get("manifest_content")
-        if isinstance(manifest_raw, str):
-            manifest_bytes: bytes | None = manifest_raw.encode("utf-8")
-        elif isinstance(manifest_raw, bytes) or manifest_raw is None:
-            manifest_bytes = manifest_raw
-        else:
-            raise RecipeGenerationError(
-                "MALFORMED_INPUT",
-                f"{context}.manifest_content must be bytes, str or None",
-            )
-
-        sig_raw = mapping.get("signature_content")
-        if isinstance(sig_raw, str):
-            sig_bytes: bytes | None = sig_raw.encode("utf-8")
-        elif isinstance(sig_raw, bytes) or sig_raw is None:
-            sig_bytes = sig_raw
-        else:
-            raise RecipeGenerationError(
-                "MALFORMED_INPUT",
-                f"{context}.signature_content must be bytes, str or None",
-            )
-
-        raw_keys = mapping.get("pinned_keys", ())
-        if not isinstance(raw_keys, (list, tuple)):
-            raise RecipeGenerationError(
-                "MALFORMED_INPUT",
-                f"{context}.pinned_keys must be a sequence",
-            )
-        keys = tuple(
-            k if isinstance(k, PinnedKeyAnchor) else PinnedKeyAnchor.from_dict(k, f"{context}.pinned_keys[{i}]")
-            for i, k in enumerate(raw_keys)
-        )
-
-        signer = mapping.get("signer_fingerprint")
-        manifest_sha = mapping.get("manifest_sha256")
-        signature_sha = mapping.get("signature_sha256")
-        manifest_url = mapping.get("manifest_url")
-        signature_url = mapping.get("signature_url")
-
         return cls(
             required=_require_bool(mapping["required"], f"{context}.required"),
             scheme=_require_str(mapping["scheme"], f"{context}.scheme"),
-            signer_fingerprint=None if signer is None else _require_str(signer, f"{context}.signer_fingerprint"),
-            manifest_content=manifest_bytes,
-            manifest_sha256=None if manifest_sha is None else _require_str(manifest_sha, f"{context}.manifest_sha256"),
-            signature_content=sig_bytes,
-            signature_sha256=None if signature_sha is None else _require_str(signature_sha, f"{context}.signature_sha256"),
-            manifest_url=None if manifest_url is None else _require_str(manifest_url, f"{context}.manifest_url"),
-            signature_url=None if signature_url is None else _require_str(signature_url, f"{context}.signature_url"),
-            pinned_keys=keys,
-            redirect_chain=_require_str_tuple(
-                mapping.get("redirect_chain", ()),
-                f"{context}.redirect_chain",
-            ),
+            signer_fingerprint=_optional_str(mapping.get("signer_fingerprint"), f"{context}.signer_fingerprint"),
+            manifest_content=_require_bytes(mapping.get("manifest_content"), f"{context}.manifest_content"),
+            manifest_sha256=_optional_str(mapping.get("manifest_sha256"), f"{context}.manifest_sha256"),
+            signature_content=_require_bytes(mapping.get("signature_content"), f"{context}.signature_content"),
+            signature_sha256=_optional_str(mapping.get("signature_sha256"), f"{context}.signature_sha256"),
+            manifest_url=_optional_str(mapping.get("manifest_url"), f"{context}.manifest_url"),
+            signature_url=_optional_str(mapping.get("signature_url"), f"{context}.signature_url"),
         )
 
 
@@ -356,6 +390,8 @@ class AuthorizedDependencies:
 
 @dataclass(frozen=True)
 class ApprovedTemplate:
+    """Template set of a unit as read from the trust commit; never built from candidate input."""
+
     template_id: str
     template_version: str
     melange_template_content: str
@@ -367,67 +403,74 @@ class ApprovedTemplate:
 
     @property
     def template_identity(self) -> str:
-        """Deterministic cryptographic identity of the template set.
-
-        Any modification to template ID, version, or template bytes yields a new identity.
-        """
-        actual_melange_sha = sha256_hex(self.melange_template_content)
-        actual_apko_run_sha = (
-            sha256_hex(self.apko_run_template_content)
-            if self.apko_run_template_content is not None
-            else None
-        )
-        actual_apko_dev_sha = (
-            sha256_hex(self.apko_dev_template_content)
-            if self.apko_dev_template_content is not None
-            else None
-        )
+        """Deterministic identity of the template set: any change to ID, version or bytes yields a new one."""
         payload = {
             "template_id": self.template_id,
             "template_version": self.template_version,
-            "melange_template_sha256": actual_melange_sha,
-            "apko_run_template_sha256": actual_apko_run_sha,
-            "apko_dev_template_sha256": actual_apko_dev_sha,
+            "melange_template_sha256": sha256_hex(self.melange_template_content),
+            "apko_run_template_sha256": (
+                sha256_hex(self.apko_run_template_content)
+                if self.apko_run_template_content is not None
+                else None
+            ),
+            "apko_dev_template_sha256": (
+                sha256_hex(self.apko_dev_template_content)
+                if self.apko_dev_template_content is not None
+                else None
+            ),
         }
         return sha256_hex(canonical_json_bytes(payload))
 
-    @classmethod
-    def from_dict(cls, data: Any, context: str = "approved_template") -> ApprovedTemplate:
-        mapping = _require_dict(data, context)
-        _check_fields(
-            mapping,
-            required=frozenset({
-                "template_id",
-                "template_version",
-                "melange_template_content",
-                "melange_template_sha256",
-            }),
-            optional=frozenset({
-                "apko_run_template_content",
-                "apko_run_template_sha256",
-                "apko_dev_template_content",
-                "apko_dev_template_sha256",
-            }),
-            context=context,
-        )
-        apko_run = mapping.get("apko_run_template_content")
-        apko_run_sha = mapping.get("apko_run_template_sha256")
-        apko_dev = mapping.get("apko_dev_template_content")
-        apko_dev_sha = mapping.get("apko_dev_template_sha256")
-        return cls(
-            template_id=_require_str(mapping["template_id"], f"{context}.template_id"),
-            template_version=_require_str(mapping["template_version"], f"{context}.template_version"),
-            melange_template_content=_require_str(
-                mapping["melange_template_content"], f"{context}.melange_template_content"
+
+@dataclass(frozen=True)
+class TrustedBlob:
+    """One file of the trust commit: path, SHA-256 of its bytes and the bytes, as git returned them."""
+
+    path: str
+    sha256: str
+    content: bytes
+
+
+@dataclass(frozen=True)
+class TrustPolicy:
+    """Trust of one unit, loaded from ``trust_commit`` by ``resolver.load_trust_policy``.
+
+    Every blob comes from the git object store at that commit (replace refs ignored), never from the
+    candidate's working tree. The renderer checks again that the blobs agree with the registry in
+    ``origins`` before it uses them, and records ``identity()`` in the provenance report.
+    """
+
+    trust_commit: str
+    family: str
+    unit: str
+    origins_blob: TrustedBlob
+    origins: dict[str, Any]
+    pinned_file: TrustedBlob
+    pinned_keys: tuple[PinnedKeyAnchor, ...]
+    verifier: TrustedBlob
+    templates: ApprovedTemplate
+    template_blobs: tuple[TrustedBlob, ...]
+    approved_assessment: TrustedBlob | None
+    approved_non_regression: TrustedBlob | None
+    package_files: tuple[tuple[str, str], ...]  # (path, sha256) of every generator file at the trust commit
+
+    def identity(self) -> dict[str, Any]:
+        return {
+            "approved_assessment_sha256": (
+                None if self.approved_assessment is None else self.approved_assessment.sha256
             ),
-            melange_template_sha256=_require_str(
-                mapping["melange_template_sha256"], f"{context}.melange_template_sha256"
+            "approved_non_regression_sha256": (
+                None if self.approved_non_regression is None else self.approved_non_regression.sha256
             ),
-            apko_run_template_content=None if apko_run is None else _require_str(apko_run, f"{context}.apko_run_template_content"),
-            apko_run_template_sha256=None if apko_run_sha is None else _require_str(apko_run_sha, f"{context}.apko_run_template_sha256"),
-            apko_dev_template_content=None if apko_dev is None else _require_str(apko_dev, f"{context}.apko_dev_template_content"),
-            apko_dev_template_sha256=None if apko_dev_sha is None else _require_str(apko_dev_sha, f"{context}.apko_dev_template_sha256"),
-        )
+            "key_fingerprints": sorted(k.fingerprint for k in self.pinned_keys),
+            "keys_pinned_sha256": self.pinned_file.sha256,
+            "origins_sha256": self.origins_blob.sha256,
+            "source": "git-commit",
+            "template_identity": self.templates.template_identity,
+            "templates": {blob.path: blob.sha256 for blob in self.template_blobs},
+            "trust_commit": self.trust_commit,
+            "verifier": {"path": self.verifier.path, "sha256": self.verifier.sha256},
+        }
 
 
 @dataclass(frozen=True)
@@ -473,88 +516,30 @@ class OriginIdentity:
 
 @dataclass(frozen=True)
 class CoverageMetadata:
+    """Which D41/D46 evidence the candidate brings: the SHA-256 of its files, nothing parsed from them.
+
+    The generator reads the content only from the approved copy in the trust commit and requires the
+    candidate copy to have the same bytes.
+    """
+
     required: bool
-    assessment_present: bool
     assessment_sha256: str | None
-    scope: str | None
-    subject_hashes: dict[str, str]
-    embedded_components: dict[str, dict[str, str]]
-    baseline_components: dict[str, dict[str, str]] | None = None
-    baseline_fixed_cves: tuple[str, ...] = ()
-    candidate_fixed_cves: tuple[str, ...] = ()
-    unfixed_known_cves: tuple[str, ...] = ()
+    non_regression_sha256: str | None = None
 
     @classmethod
     def from_dict(cls, data: Any, context: str = "coverage_metadata") -> CoverageMetadata:
         mapping = _require_dict(data, context)
         _check_fields(
             mapping,
-            required=frozenset({
-                "required",
-                "assessment_present",
-            }),
-            optional=frozenset({
-                "assessment_sha256",
-                "scope",
-                "subject_hashes",
-                "embedded_components",
-                "baseline_components",
-                "baseline_fixed_cves",
-                "candidate_fixed_cves",
-                "unfixed_known_cves",
-            }),
+            required=frozenset({"required"}),
+            optional=frozenset({"assessment_sha256", "non_regression_sha256"}),
             context=context,
         )
-        raw_subjects = _require_dict(mapping.get("subject_hashes", {}), f"{context}.subject_hashes")
-        subject_hashes = {
-            _require_str(k, f"{context}.subject_hashes.key"): _require_str(v, f"{context}.subject_hashes[{k}]")
-            for k, v in raw_subjects.items()
-        }
-        raw_components = _require_dict(mapping.get("embedded_components", {}), f"{context}.embedded_components")
-        embedded_components: dict[str, dict[str, str]] = {}
-        for arch, comp_map in raw_components.items():
-            arch_key = _require_str(arch, f"{context}.embedded_components.arch")
-            comp_dict = _require_dict(comp_map, f"{context}.embedded_components[{arch_key}]")
-            embedded_components[arch_key] = {
-                _require_str(ck, f"{context}.embedded_components[{arch_key}].key"): _require_str(
-                    cv, f"{context}.embedded_components[{arch_key}][{ck}]"
-                )
-                for ck, cv in comp_dict.items()
-            }
-
-        raw_baseline = mapping.get("baseline_components")
-        baseline_components: dict[str, dict[str, str]] | None = None
-        if raw_baseline is not None:
-            base_dict = _require_dict(raw_baseline, f"{context}.baseline_components")
-            baseline_components = {}
-            for arch, comp_map in base_dict.items():
-                arch_key = _require_str(arch, f"{context}.baseline_components.arch")
-                comp_dict = _require_dict(comp_map, f"{context}.baseline_components[{arch_key}]")
-                baseline_components[arch_key] = {
-                    _require_str(ck, f"{context}.baseline_components[{arch_key}].key"): _require_str(
-                        cv, f"{context}.baseline_components[{arch_key}][{ck}]"
-                    )
-                    for ck, cv in comp_dict.items()
-                }
-
-        sha = mapping.get("assessment_sha256")
-        scope = mapping.get("scope")
         return cls(
             required=_require_bool(mapping["required"], f"{context}.required"),
-            assessment_present=_require_bool(mapping["assessment_present"], f"{context}.assessment_present"),
-            assessment_sha256=None if sha is None else _require_str(sha, f"{context}.assessment_sha256"),
-            scope=None if scope is None else _require_str(scope, f"{context}.scope"),
-            subject_hashes=subject_hashes,
-            embedded_components=embedded_components,
-            baseline_components=baseline_components,
-            baseline_fixed_cves=_require_str_tuple(
-                mapping.get("baseline_fixed_cves", ()), f"{context}.baseline_fixed_cves"
-            ),
-            candidate_fixed_cves=_require_str_tuple(
-                mapping.get("candidate_fixed_cves", ()), f"{context}.candidate_fixed_cves"
-            ),
-            unfixed_known_cves=_require_str_tuple(
-                mapping.get("unfixed_known_cves", ()), f"{context}.unfixed_known_cves"
+            assessment_sha256=_optional_str(mapping.get("assessment_sha256"), f"{context}.assessment_sha256"),
+            non_regression_sha256=_optional_str(
+                mapping.get("non_regression_sha256"), f"{context}.non_regression_sha256"
             ),
         )
 
@@ -606,12 +591,12 @@ class CanonicalReleaseDefinition:
     architectures: dict[str, ArchitectureArtifact]
     signature_evidence: SignatureEvidence
     authorized_dependencies: AuthorizedDependencies
-    approved_template: ApprovedTemplate
     origin_identity: OriginIdentity
     coverage_metadata: CoverageMetadata
     gate_policy: GateEnforcementPolicy = field(default_factory=GateEnforcementPolicy)
     route_active: bool = False
     evidence_origin: str = "official_pinned_artifacts"
+    acquisitions: tuple[AcquisitionRecord, ...] = ()
 
     @classmethod
     def from_dict(cls, data: Any) -> CanonicalReleaseDefinition:
@@ -626,7 +611,6 @@ class CanonicalReleaseDefinition:
                 "architectures",
                 "signature_evidence",
                 "authorized_dependencies",
-                "approved_template",
                 "origin_identity",
                 "coverage_metadata",
             }),
@@ -635,6 +619,7 @@ class CanonicalReleaseDefinition:
                 "gate_policy",
                 "route_active",
                 "evidence_origin",
+                "acquisitions",
             }),
             context="release_definition",
         )
@@ -643,21 +628,17 @@ class CanonicalReleaseDefinition:
         architectures: dict[str, ArchitectureArtifact] = {}
         for arch_name, arch_val in raw_archs.items():
             key = _require_str(arch_name, "release_definition.architectures.key")
-            item = (
+            architectures[key] = (
                 arch_val
                 if isinstance(arch_val, ArchitectureArtifact)
                 else ArchitectureArtifact.from_dict(arch_val, f"release_definition.architectures[{key}]")
             )
-            architectures[key] = item
 
         sig = mapping["signature_evidence"]
         sig_obj = sig if isinstance(sig, SignatureEvidence) else SignatureEvidence.from_dict(sig)
 
         deps = mapping["authorized_dependencies"]
         deps_obj = deps if isinstance(deps, AuthorizedDependencies) else AuthorizedDependencies.from_dict(deps)
-
-        tmpl = mapping["approved_template"]
-        tmpl_obj = tmpl if isinstance(tmpl, ApprovedTemplate) else ApprovedTemplate.from_dict(tmpl)
 
         origin = mapping["origin_identity"]
         origin_obj = origin if isinstance(origin, OriginIdentity) else OriginIdentity.from_dict(origin)
@@ -670,6 +651,15 @@ class CanonicalReleaseDefinition:
             GateEnforcementPolicy()
             if gates is None
             else (gates if isinstance(gates, GateEnforcementPolicy) else GateEnforcementPolicy.from_dict(gates))
+        )
+
+        raw_acq = mapping.get("acquisitions", ())
+        if not isinstance(raw_acq, (list, tuple)):
+            raise RecipeGenerationError("MALFORMED_INPUT", "release_definition.acquisitions must be a sequence")
+        acquisitions = tuple(
+            item if isinstance(item, AcquisitionRecord)
+            else AcquisitionRecord.from_dict(item, f"release_definition.acquisitions[{idx}]")
+            for idx, item in enumerate(raw_acq)
         )
 
         evidence_origin = _require_str(
@@ -693,12 +683,12 @@ class CanonicalReleaseDefinition:
             architectures=architectures,
             signature_evidence=sig_obj,
             authorized_dependencies=deps_obj,
-            approved_template=tmpl_obj,
             origin_identity=origin_obj,
             coverage_metadata=cov_obj,
             gate_policy=gates_obj,
             route_active=_require_bool(mapping.get("route_active", False), "release_definition.route_active"),
             evidence_origin=evidence_origin,
+            acquisitions=acquisitions,
         )
 
 
@@ -711,11 +701,15 @@ class EligibilityResult:
     reason_code: str
     detail: str
     gates_verified: dict[str, bool]
+    gates: dict[str, str] = field(default_factory=dict)
+    downstream_gates_required: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "detail": self.detail,
+            "downstream_gates_required": list(self.downstream_gates_required),
             "eligible": self.eligible,
+            "gates": dict(sorted(self.gates.items())),
             "gates_verified": dict(sorted(self.gates_verified.items())),
             "hold_required": self.hold_required,
             "reason_code": self.reason_code,
@@ -734,6 +728,7 @@ class ReleaseLock:
     upstream_version: str
     epoch: int
     template_identity: str
+    trust_commit: str
     signer_fingerprint: str
     manifest_sha256: str
     signature_sha256: str
@@ -745,7 +740,8 @@ class ReleaseLock:
     pins_sha256: str
     lock_sha256: str
 
-    def to_dict(self) -> dict[str, Any]:
+    def payload(self) -> dict[str, Any]:
+        """Every field except ``pins_text`` and ``lock_sha256``: the bytes that ``lock_sha256`` covers."""
         return {
             "apko_yaml_sha256": dict(sorted(self.apko_yaml_sha256.items())),
             "architectures": {k: dict(sorted(v.items())) for k, v in sorted(self.architectures.items())},
@@ -753,19 +749,21 @@ class ReleaseLock:
             "epoch": self.epoch,
             "family": self.family,
             "generator_version": self.generator_version,
-            "lock_sha256": self.lock_sha256,
             "manifest_sha256": self.manifest_sha256,
             "melange_yaml_sha256": self.melange_yaml_sha256,
             "package_name": self.package_name,
             "pins_sha256": self.pins_sha256,
-            "pins_text": self.pins_text,
             "schema_version": self.schema_version,
             "signature_sha256": self.signature_sha256,
             "signer_fingerprint": self.signer_fingerprint,
             "template_identity": self.template_identity,
+            "trust_commit": self.trust_commit,
             "unit": self.unit,
             "upstream_version": self.upstream_version,
         }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**self.payload(), "lock_sha256": self.lock_sha256, "pins_text": self.pins_text}
 
     def to_canonical_bytes(self) -> bytes:
         return canonical_json_bytes(self.to_dict())
@@ -779,38 +777,46 @@ class ProvenanceReport:
     unit: str
     upstream_version: str
     origin_identity: dict[str, Any]
+    trust_root: dict[str, Any]
     template_identity: str
     verified_signer: str
-    pinned_keys_count: int
+    signature_verifier: dict[str, Any]
     manifest_sha256: str
     signature_sha256: str
     coverage_assessment_sha256: str
     architectures_verified: tuple[str, ...]
+    hash_sources: dict[str, str]
+    acquisition: dict[str, Any]
     d21_window_independent: bool
     gates: dict[str, str]
     output_hashes: dict[str, str]
     provenance_sha256: str
 
-    def to_dict(self) -> dict[str, Any]:
+    def payload(self) -> dict[str, Any]:
         return {
+            "acquisition": self.acquisition,
             "architectures_verified": list(self.architectures_verified),
             "coverage_assessment_sha256": self.coverage_assessment_sha256,
             "d21_window_independent": self.d21_window_independent,
             "family": self.family,
             "gates": dict(sorted(self.gates.items())),
             "generator_version": self.generator_version,
+            "hash_sources": dict(sorted(self.hash_sources.items())),
             "manifest_sha256": self.manifest_sha256,
             "origin_identity": dict(sorted(self.origin_identity.items())),
             "output_hashes": dict(sorted(self.output_hashes.items())),
-            "pinned_keys_count": self.pinned_keys_count,
-            "provenance_sha256": self.provenance_sha256,
             "schema_version": self.schema_version,
             "signature_sha256": self.signature_sha256,
+            "signature_verifier": self.signature_verifier,
             "template_identity": self.template_identity,
+            "trust_root": self.trust_root,
             "unit": self.unit,
             "upstream_version": self.upstream_version,
             "verified_signer": self.verified_signer,
         }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**self.payload(), "provenance_sha256": self.provenance_sha256}
 
     def to_canonical_bytes(self) -> bytes:
         return canonical_json_bytes(self.to_dict())
