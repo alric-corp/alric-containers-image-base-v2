@@ -151,6 +151,7 @@ class FakeGitHub:
         self.title_lag, self.title_shown, self.lagged = 0, REAL_TITLE_BEFORE, {}
         self.fail_reads = {}
         self.history, self.compares, self.sources = None, {}, {}
+        self.shape_jobs = None    # (run, jobs) -> jobs: gives a run the jobs and steps a test needs (#235)
         texts = {name: (WORKFLOWS / name).read_text(encoding='utf-8') for name in CHAIN_ORDER}
         self.facts = {name: adapter.read_workflow(text, name) for name, text in texts.items()}
 
@@ -175,7 +176,7 @@ class FakeGitHub:
             self.settle_all()
             rows = [self.body(run) for run in self.runs.values() if run['status'] == query['status']]
             return self.page('workflow_runs', rows, query)
-        match = re.fullmatch(re.escape(base) + r'/actions/runs/(\d+)(?:/attempts/1(/jobs)?|/artifacts)?', path)
+        match = re.fullmatch(re.escape(base) + r'/actions/runs/(\d+)(?:/attempts/1(/jobs)?|/artifacts|/jobs)?', path)
         if match and int(match[1]) in self.runs:
             run = self.runs[int(match[1])]
             if path.endswith('/attempts/1') and self.fail_reads.get(run['id']):
@@ -220,14 +221,17 @@ class FakeGitHub:
             {'updated_at': run['updated_at']} if 'updated_at' in run else {})
 
     def job(self, run):
+        started = run.get('started') or run['created_at']
         return {'id': run['id'] * 10, 'name': 'job', 'status': run['status'], 'conclusion': run['conclusion'],
-                'run_attempt': 1, 'head_sha': run['head_sha'], 'steps': [{}, {}]}
+                'run_attempt': 1, 'head_sha': run['head_sha'], 'steps': [{}, {}], 'labels': ['ubuntu-24.04'],
+                'started_at': started, 'completed_at': run.get('completed') or started}
 
     def jobs(self, run):
         """The job of a run, and one job for each job of its workflow that writes to the destination."""
         writers = adapter.writer_jobs(self.facts[run['workflow']]) if run.get('workflow') in self.facts else []
-        return [self.job(run)] + [dict(self.job(run), id=run['id'] * 10 + number + 1, name=name)
+        jobs = [self.job(run)] + [dict(self.job(run), id=run['id'] * 10 + number + 1, name=name)
                                   for number, name in enumerate(writers)]
+        return self.shape_jobs(run, jobs) if self.shape_jobs else jobs
 
     # ---- Transport
     def prepare(self, request):
@@ -2373,9 +2377,9 @@ class ResumeFromTheLastProvenStageTests(ResumeCase):
         cases = (
             # (workflow, conclusion, cause, effect, what the policy says)
             ('consumer-smoke-dev.yml', 'timed_out', None, 'NONE', 'HOLD', 'RETRY_NOT_AUTHORIZED'),
-            ('consumer-smoke-dev.yml', 'timed_out', 'TIMEOUT', 'NONE', 'RETRY', 'RETRY_NOT_IMPLEMENTED'),
             ('promote-dev.yml', 'failure', None, 'UNKNOWN', 'HOLD', 'RETRY_NOT_AUTHORIZED'),
-            ('promote-dev.yml', 'failure', 'TIMEOUT', 'UNKNOWN', 'REMEDIATE', 'RETRY_NOT_IMPLEMENTED'),
+            # #235: a promotion is never dispatched again, whatever the policy says (the stages that are, below)
+            ('promote-dev.yml', 'failure', 'TIMEOUT', 'UNKNOWN', 'REMEDIATE', 'PROMOTE_NOT_REDISPATCHED'),
             ('promote-dev.yml', 'failure', 'ACCESS_DENIED', 'UNKNOWN', 'HOLD', 'RETRY_NOT_AUTHORIZED'),
             ('promote-dev.yml', 'failure', 'NOT_A_CODE', 'UNKNOWN', 'HOLD', 'RETRY_NOT_AUTHORIZED'),
             ('release-register-dev.yml', 'cancelled', None, 'UNKNOWN', 'HOLD', 'RETRY_NOT_AUTHORIZED'),
@@ -3251,6 +3255,543 @@ class ResumeCommandTests(ResumeCase):
                     environment(GITHUB_WORKFLOW_REF=f'{R}/.github/workflows/promote-dev.yml@refs/heads/develop')):
             status, out, err, record = self.invoke(github, ['--from-run', RUN_ID], env=env)
             self.assertEqual((status, record), (2, None))
+
+
+
+# ---- #235 and #238: RETRY, REMEDIATE, reconciliation and FinOps in the runner ----------------------------
+
+def smoke_timeout(github):
+    github.fail[('consumer-smoke-dev.yml', None)] = 'timed_out'
+
+
+def finops_params(**over):
+    """The FinOps parameters of #238 as the runner reads them: a reading of the consumption taken a minute ago."""
+    document = {'budget_usd': 500, 'hold_percent': 80, 'rates': {'x64': '0.008', 'arm64': '0.005'}, 'max_age_seconds': 3600,
+                'limits': {'max_attempts': 3, 'max_duration_seconds': 1800, 'max_concurrent_jobs': 4},
+                'planned_jobs': [{'arch': 'x64', 'minutes': 11}], 'alert_destination': 'record',
+                'consumed': {'usd': '100', 'origin': 'COBRANCA_REAL'}, 'observed_at': time_text(-60)}
+    document.update(over)
+    return runner.cycle_finops.load_params(json.dumps(document))
+
+
+def writer_cancelled_mid_step(github, workflow):
+    """The writer job of ``workflow`` is cancelled while its second step runs: a runner lost during the write."""
+    def shape(run, jobs):
+        if run['workflow'] != workflow:
+            return jobs
+        steps = [{'number': 1, 'name': 'Check the dispatch inputs', 'status': 'completed', 'conclusion': 'success'},
+                 {'number': 2, 'name': 'Write', 'status': 'completed', 'conclusion': 'cancelled'},
+                 {'number': 3, 'name': 'Read back', 'status': 'completed', 'conclusion': 'skipped'}]
+        return [dict(item, conclusion='cancelled', steps=steps) if item['name'] != 'job' else item for item in jobs]
+    github.shape_jobs = shape
+
+
+def writer_never_started(github, workflow):
+    """The writer job of ``workflow`` was skipped: nothing of the stage reached the destination."""
+    def shape(run, jobs):
+        if run['workflow'] != workflow:
+            return jobs
+        return [dict(item, conclusion='skipped', steps=[]) if item['name'] != 'job' else item for item in jobs]
+    github.shape_jobs = shape
+
+
+class RetryTests(ResumeCase):
+    """RETRY and REMEDIATE (#235): the policy decides, the table of stages says what the runner may dispatch again."""
+
+    def failed_once(self, workflow, conclusion='timed_out', names=('alpha',), shape=None):
+        def prepare(github):
+            github.fail[(workflow, None)] = conclusion
+            if shape:
+                shape(github, workflow)
+        github, one = self.first(names, prepare=prepare)
+        self.assertEqual(self.code(one), 'RUN_NOT_SUCCESS')
+        return github, one
+
+    def decision(self, record, index=-1):
+        return record['decisions'][index]
+
+    def test_a_transient_stage_that_wrote_nothing_is_dispatched_again_and_the_cycle_goes_on(self):
+        github, one = self.failed_once('consumer-smoke-dev.yml')
+        failed = one['stages'][-1]['run_id']
+        ticker = Clock()
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear(), ticker=ticker)
+        self.assertEqual((record['outcome'], sent), ('COMPLETE', list(CHAIN_ORDER[3:])), record['hold'])
+        smoke = next(entry for entry in record['stages'] if entry['stage'] == 'consumer_smoke')
+        self.assertEqual((smoke['origin'], smoke['conclusion'], smoke['run_id'] > failed), ('DISPATCHED', 'success', True))
+        self.assertEqual(smoke['retried_runs'], [{'run_id': failed, 'attempt': 1, 'conclusion': 'timed_out', 'code': 'TIMEOUT',
+                                                  'effect': 'NONE', 'policy': 'RETRY', 'action': 'RERUN_SAME_OP_ID'}])
+        row = self.decision(record)
+        self.assertEqual((row['stage'], row['run_id'], row['attempt'], row['code'], row['basis'], row['effect'], row['policy'],
+                          row['action'], row['delay_seconds'], row['executed'], row['hold']),
+                         ('consumer_smoke', failed, 1, 'TIMEOUT', 'RUN_CONCLUSION_TIMED_OUT', 'NONE', 'RETRY',
+                          'RERUN_SAME_OP_ID', 30, 'REDISPATCH_REQUESTED', None))
+        self.assertGreaterEqual(ticker.moment - 1000, 30)   # the backoff of the policy was waited, not skipped
+        runs = [run for run in github.runs.values() if run['workflow'] == 'consumer-smoke-dev.yml']
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[0]['inputs'], runs[1]['inputs'])   # the same step, the same values
+        self.assertEqual(runs[0]['display_title'], runs[1]['display_title'])
+
+    def test_a_create_once_stage_that_may_have_written_is_reconciled_by_its_own_run_and_not_blindly_repeated(self):
+        for workflow, stage in (('release-register-dev.yml', 'register'), ('approve-policy-dev.yml', 'approve')):
+            with self.subTest(stage=stage):
+                github, one = self.failed_once(workflow)
+                record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
+                self.assertEqual((record['outcome'], sent), ('COMPLETE', list(CHAIN_ORDER[CHAIN_ORDER.index(workflow):])),
+                                 record['hold'])
+                row = self.decision(record)
+                self.assertEqual((row['stage'], row['code'], row['effect'], row['failure_class'], row['policy'], row['action'],
+                                  row['delay_seconds'], row['executed']),
+                                 (stage, 'TIMEOUT', 'UNKNOWN', 'REMEDIABLE', 'REMEDIATE', 'RECONCILE', 0, 'REDISPATCH_REQUESTED'))
+                runs = [run for run in github.runs.values() if run['workflow'] == workflow]
+                self.assertEqual((len(runs), runs[0]['inputs'] == runs[1]['inputs']), (2, True))
+
+    def test_a_writer_lost_during_the_write_is_reconciled_before_anything_is_repeated(self):
+        # the run was cancelled while a step of the writer ran: the effect is unknown, the cause is an interrupted operation
+        github, one = self.failed_once('release-register-dev.yml', 'cancelled', shape=writer_cancelled_mid_step)
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
+        self.assertEqual((record['outcome'], sent), ('COMPLETE', list(CHAIN_ORDER[2:])), record['hold'])
+        row = self.decision(record)
+        self.assertEqual((row['code'], row['basis'], row['effect'], row['policy'], row['action'], row['executed']),
+                         ('INTERRUPTED_OPERATION', 'WRITER_JOB_CANCELLED_WHILE_A_STEP_RAN', 'UNKNOWN', 'REMEDIATE', 'RECONCILE',
+                          'REDISPATCH_REQUESTED'))
+        # nothing later ran before the stage that may have written was read again by its own run
+        order = [run['workflow'] for run in sorted(github.runs.values(), key=lambda run: run['id'])
+                 if run['workflow'] in CHAIN_ORDER]
+        self.assertEqual(order[:5], list(CHAIN_ORDER[:3]) + ['release-register-dev.yml', 'consumer-smoke-dev.yml'])
+
+    def test_the_stages_with_no_read_that_reconciles_them_are_held_and_nothing_is_dispatched(self):
+        cases = (
+            # (workflow, conclusion, shape, hold code, class of the cause)
+            ('sign-dev.yml', 'timed_out', None, 'RECONCILE_NOT_AVAILABLE', 'REMEDIABLE'),
+            ('sign-dev.yml', 'cancelled', writer_cancelled_mid_step, 'RECONCILE_NOT_AVAILABLE', 'REMEDIABLE'),
+            ('promote-dev.yml', 'timed_out', None, 'PROMOTE_NOT_REDISPATCHED', 'REMEDIABLE'),
+            ('promote-dev.yml', 'cancelled', writer_cancelled_mid_step, 'PROMOTE_NOT_REDISPATCHED', 'REMEDIABLE'),
+            # a promotion that provably wrote nothing is still not dispatched again
+            ('promote-dev.yml', 'timed_out', writer_never_started, 'PROMOTE_NOT_REDISPATCHED', 'TRANSIENT'),
+        )
+        for workflow, conclusion, shape, hold, klass in cases:
+            with self.subTest(workflow=workflow, conclusion=conclusion, shape=getattr(shape, '__name__', None)):
+                github, one = self.failed_once(workflow, conclusion, shape=shape)
+                record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
+                self.assertEqual((record['outcome'], self.code(record), sent), ('HOLD', hold, []))
+                row = self.decision(record)
+                self.assertEqual((row['failure_class'], row['executed'], row['hold']), (klass, None, hold))
+                self.assertEqual(self.stages(record)[-1], (STAGE_OF[workflow], 'CARRIED'))
+                self.assertEqual(record['stages'][-1]['run_id'], one['stages'][-1]['run_id'])
+
+    def test_a_refusal_of_a_gate_or_a_cause_nobody_proved_is_never_dispatched_again_at_any_stage(self):
+        for workflow in CHAIN_ORDER:
+            for conclusion in ('failure', 'cancelled'):
+                with self.subTest(workflow=workflow, conclusion=conclusion):
+                    github, one = self.failed_once(workflow, conclusion)
+                    record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
+                    self.assertEqual((record['outcome'], self.code(record), sent), ('HOLD', 'RETRY_NOT_AUTHORIZED', []))
+                    row = self.decision(record)
+                    self.assertEqual((row['code'], row['policy'], row['reason'], row['hold'], row['executed']),
+                                     (None, 'HOLD', 'UNKNOWN_CAUSE', 'RETRY_NOT_AUTHORIZED', None))
+
+    def test_the_causes_that_the_policy_calls_permanent_are_held_even_when_the_api_proves_them(self):
+        class Named(runner.Cycle):
+            cause = None
+
+            def failure_code(self, stage, observation):
+                return self.cause
+        for cause in ('SCAN_FAILED', 'TRUST_FAILED', 'POLICY_REFUSED', 'ACCESS_DENIED', 'INTEGRITY_VIOLATION'):
+            with self.subTest(cause=cause):
+                github, one = self.failed_once('consumer-smoke-dev.yml')
+                Named.cause = cause
+                record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear(), cls=Named)
+                self.assertEqual((self.code(record), sent, self.decision(record)['reason']), ('RETRY_NOT_AUTHORIZED', [], cause))
+
+    def test_the_cause_is_read_from_the_jobs_by_get_and_never_from_a_log(self):
+        github, one = self.failed_once('consumer-smoke-dev.yml')
+        failed = one['stages'][-1]['run_id']
+        before = len(github.reads)
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
+        reads = [path for path, _ in github.reads[before:]]
+        jobs = [path for path in reads if path == f'/repos/{R}/actions/runs/{failed}/attempts/1/jobs']
+        self.assertGreaterEqual(len(jobs), 2)    # the read-back of the run and the read of the evidence
+        self.assertEqual([path for path in reads if '/logs' in path or 'annotations' in path or 'check-runs' in path], [])
+
+    def test_the_decision_names_the_steps_that_did_not_succeed_and_nothing_else_of_the_jobs(self):
+        github, one = self.failed_once('sign-dev.yml', 'cancelled', shape=writer_cancelled_mid_step)
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
+        self.assertEqual((self.code(record), sent), ('RECONCILE_NOT_AVAILABLE', []))
+        evidence = record['hold']['evidence']
+        self.assertEqual((evidence['cause'], evidence['cause_basis'], evidence['attempt']),
+                         ('INTERRUPTED_OPERATION', 'WRITER_JOB_CANCELLED_WHILE_A_STEP_RAN', 1))
+        writer = next(job for job in evidence['jobs'] if job['name'] != 'job')
+        self.assertEqual((writer['conclusion'], writer['steps'], writer['steps_ran'], writer['steps_not_success']),
+                         ('cancelled', 3, 2, [{'number': 2, 'name': 'Write', 'conclusion': 'cancelled'}]))
+        text = json.dumps(record)
+        for secret in (ACCOUNT, ROLE, ROLE_NAME, BUCKET):
+            self.assertNotIn(secret, text)
+
+    def test_the_policy_limit_of_attempts_counts_the_failed_runs_of_the_stage_and_holds_at_the_limit(self):
+        for earlier, outcome in ((1, 'COMPLETE'), (2, 'HOLD')):   # 2 failed attempts so far still retry, 3 do not
+            with self.subTest(earlier=earlier):
+                github, one = self.failed_once('consumer-smoke-dev.yml')
+                failed = one['stages'][-1]
+                title, inputs = github.runs[failed['run_id']]['display_title'], github.runs[failed['run_id']]['inputs']
+                lineage = []
+                for number in range(1, earlier + 1):   # earlier attempts of the stage, failed, that the record names
+                    add_run(github, 45200000040 + number, 'consumer-smoke-dev.yml', title, SHA, time_text(-700 + number),
+                            'timed_out', inputs=inputs)
+                    lineage.append({'run_id': 45200000040 + number, 'attempt': 1, 'conclusion': 'timed_out'})
+                shortened = copy.deepcopy(one)
+                shortened['stages'][-1]['retried_runs'] = copy.deepcopy(lineage)
+                self.relist(github, shortened)
+                count = len(github.dispatches)
+                record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
+                self.assertEqual(record['outcome'], outcome, record['hold'])
+                row = self.decision(record)
+                self.assertEqual(row['attempt'], earlier + 1)
+                if outcome == 'HOLD':
+                    self.assertEqual((self.code(record), row['reason'], row['policy'], len(github.dispatches)),
+                                     ('RETRY_NOT_AUTHORIZED', 'MAX_ATTEMPTS', 'HOLD', count))
+                else:
+                    smoke = next(entry for entry in record['stages'] if entry['stage'] == 'consumer_smoke')
+                    self.assertEqual([item['run_id'] for item in smoke['retried_runs']],
+                                     [item['run_id'] for item in lineage] + [failed['run_id']])
+
+    def test_a_stage_that_keeps_failing_is_dispatched_again_once_per_resume_and_the_resumes_are_limited(self):
+        github, one = self.failed_once('consumer-smoke-dev.yml')
+        previous, target, runs = one, RUN_ID, [one['stages'][-1]['run_id']]
+        for number in (1, 2):
+            run_id = f'4520000{number}999'
+            record, sent, _ = self.resume(github, target=target, run_id=run_id)   # the failure persists
+            self.assertEqual((self.code(record), sent), ('RUN_NOT_SUCCESS', ['consumer-smoke-dev.yml']), number)
+            smoke = record['stages'][-1]
+            self.assertEqual([item['run_id'] for item in smoke['retried_runs']], runs)   # the lineage grows by the failed run
+            runs.append(smoke['run_id'])
+            add_cycle_run(github, record, run_id, resume=target)
+            previous, target = record, run_id
+        self.assertEqual(len(runs), 3)
+        count = len(github.dispatches)
+        third, sent, _ = self.resume(github, target=target, run_id='45200039999')
+        self.assertEqual((self.code(third), sent, len(github.dispatches)), ('RESUME_LIMIT', [], count))
+
+    def test_the_stage_of_a_retried_run_is_proven_again_by_a_later_resume_without_taking_the_failed_run_for_it(self):
+        github, one = self.failed_once('consumer-smoke-dev.yml')
+        def prepare(g):   # the smoke is dispatched again and succeeds, the dispatch of the approval is rejected
+            g.fail.clear()
+            return reject_at(g, len(g.dispatches) + 2)
+        record, sent, _ = self.resume(github, prepare=prepare)
+        self.assertEqual((self.code(record), record['hold']['stage'], sent), ('REJECTED', 'approve',
+                                                                           ['consumer-smoke-dev.yml', 'approve-policy-dev.yml']))
+        add_cycle_run(github, record, self.RESUME_RUN, resume=RUN_ID)
+        again, sent, _ = self.resume(github, target=self.RESUME_RUN, run_id='45200019999')
+        self.assertEqual((again['outcome'], sent), ('COMPLETE', list(CHAIN_ORDER[4:])), again['hold'])
+        smoke = next(entry for entry in again['stages'] if entry['stage'] == 'consumer_smoke')
+        self.assertEqual((smoke['origin'], smoke['proof']['by']), ('INHERITED', 'RECORD'))
+
+    def test_the_lineage_of_a_stage_is_checked_against_the_listing(self):
+        github, one = self.failed_once('consumer-smoke-dev.yml')
+        failed = one['stages'][-1]
+        title = github.runs[failed['run_id']]['display_title']
+        shortened = copy.deepcopy(one)
+        shortened['stages'][-1]['retried_runs'] = [{'run_id': 45200000041, 'attempt': 1, 'conclusion': 'timed_out'}]
+        self.relist(github, shortened)
+        count = len(github.dispatches)
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())    # the run it names is not listed
+        self.assertEqual((self.code(record), sent, len(github.dispatches)), ('RESUME_STAGE_DIVERGED', [], count))
+        add_run(github, 45200000041, 'consumer-smoke-dev.yml', title, SHA, time_text(-700), 'timed_out', inputs={})
+        add_run(github, 45200000042, 'consumer-smoke-dev.yml', title, SHA, time_text(-690), 'timed_out', inputs={})
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear(), run_id='45200001999')   # one the record does not name
+        self.assertEqual((self.code(record), sent, len(github.dispatches)), ('STAGE_RUN_AMBIGUOUS', [], count))
+
+    def test_a_lineage_that_is_not_of_the_shape_is_an_invalid_record(self):
+        github, one = self.failed_once('consumer-smoke-dev.yml')
+        run_id = one['stages'][-1]['run_id']
+        good = {'run_id': 45200000041, 'attempt': 1, 'conclusion': 'timed_out'}
+        for name, lineage in (('not a list', 'x'), ('not objects', [1]), ('no run', [{'attempt': 1, 'conclusion': 'x'}]),
+                              ('no attempt', [{'run_id': 4, 'conclusion': 'x'}]), ('no conclusion', [{'run_id': 4, 'attempt': 1}]),
+                              ('boolean run', [dict(good, run_id=True)]), ('duplicate', [good, good]),
+                              ('the run itself', [dict(good, run_id=run_id)])):
+            with self.subTest(case=name):
+                bad = copy.deepcopy(one)
+                bad['stages'][-1]['retried_runs'] = lineage
+                self.relist(github, bad)
+                record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
+                self.assertEqual((self.code(record), sent), ('RESUME_RECORD_INVALID', []))
+
+    def test_a_second_writer_is_refused_the_destination_in_use_holds_the_retry_and_it_is_dispatched_later_once(self):
+        github, one = self.failed_once('release-register-dev.yml')
+        failed = one['stages'][-1]['run_id']
+        busy = add_run(github, 45200000050, 'promote-dev.yml', 'promote DEV r1-a1 window x', SHA, time_text(-30),
+                       status='in_progress')
+        count = len(github.dispatches)
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
+        self.assertEqual((record['outcome'], self.code(record), sent, len(github.dispatches)), ('HOLD', 'DESTINATION_BUSY', [], count))
+        entry = record['stages'][-1]
+        self.assertEqual((entry['stage'], entry['run_id'], entry['dispatch_outcome']), ('register', None, 'DESTINATION_BUSY'))
+        self.assertEqual([item['run_id'] for item in entry['retried_runs']], [failed])   # the failed run is not lost
+        self.assertEqual(self.decision(record)['executed'], 'REDISPATCH_REQUESTED')
+        busy.update(status='completed', conclusion='success')    # the writer that held the group ended
+        add_cycle_run(github, record, self.RESUME_RUN, resume=RUN_ID)
+        again, sent, _ = self.resume(github, target=self.RESUME_RUN, run_id='45200019999')
+        self.assertEqual((again['outcome'], sent), ('COMPLETE', list(CHAIN_ORDER[2:])), again['hold'])
+        register = next(item for item in again['stages'] if item['stage'] == 'register')
+        self.assertEqual([item['run_id'] for item in register['retried_runs']], [failed])   # counted once, not twice
+        self.assertEqual(len([run for run in github.runs.values() if run['workflow'] == 'release-register-dev.yml']), 2)
+
+    def test_the_budget_check_that_holds_a_retry_keeps_the_failed_run_and_the_next_resume_retries_once(self):
+        github, one = self.failed_once('consumer-smoke-dev.yml')
+        failed = one['stages'][-1]['run_id']
+        at_cap = finops_params(consumed={'usd': '500', 'origin': 'COBRANCA_REAL'})
+        count = len(github.dispatches)
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear(), finops_params=at_cap)
+        self.assertEqual((record['outcome'], self.code(record), sent, len(github.dispatches)), ('HOLD', 'BUDGET_HOLD', [], count))
+        kept = record['stages'][-1]
+        self.assertEqual((kept['stage'], kept['run_id'], kept['origin'], kept['conclusion']), ('consumer_smoke', failed, 'CARRIED', 'timed_out'))
+        self.assertNotIn('retried_runs', kept)   # the failed run is the entry itself: it is counted once
+        add_cycle_run(github, record, self.RESUME_RUN, resume=RUN_ID)
+        again, sent, _ = self.resume(github, target=self.RESUME_RUN, run_id='45200019999', finops_params=finops_params())
+        self.assertEqual((again['outcome'], sent), ('COMPLETE', list(CHAIN_ORDER[3:])), again['hold'])
+        smoke = next(item for item in again['stages'] if item['stage'] == 'consumer_smoke')
+        self.assertEqual([item['run_id'] for item in smoke['retried_runs']], [failed])
+
+    def test_the_limits_of_attempts_and_duration_are_configurable_and_hold_the_retry(self):
+        github, one = self.failed_once('consumer-smoke-dev.yml')
+        failed = one['stages'][-1]
+        github.runs[45200000041] = dict(github.runs[failed['run_id']], id=45200000041, created_at=time_text(-700),
+                                        run_started_at=time_text(-700))
+        seeded = copy.deepcopy(one)   # one earlier attempt that the record names: the failed run in hand is the second
+        seeded['stages'][-1]['retried_runs'] = [{'run_id': 45200000041, 'attempt': 1, 'conclusion': 'timed_out'}]
+        self.relist(github, seeded)
+        count = len(github.dispatches)
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear(), limits=runner.retry.RetryLimits(max_attempts=2),
+                                      run_id='45200001999')
+        self.assertEqual((self.code(record), sent, len(github.dispatches), self.decision(record)['reason']),
+                         ('RETRY_NOT_AUTHORIZED', [], count, 'MAX_ATTEMPTS'))
+        # the same record with the limit of the policy by default (3) is retried: the limit is the parameter
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear(), run_id='45200002999')
+        self.assertEqual((record['outcome'], sent[0]), ('COMPLETE', 'consumer-smoke-dev.yml'), record['hold'])
+        # the duration: a backoff that does not fit in max_duration_seconds is a HOLD, not a wait that goes nowhere
+        github, one = self.failed_once('consumer-smoke-dev.yml')
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear(),
+                                      limits=runner.retry.RetryLimits(max_duration_seconds=10))
+        self.assertEqual((self.code(record), sent, self.decision(record)['reason']),
+                         ('RETRY_NOT_AUTHORIZED', [], 'MAX_DURATION_BEFORE_NEXT'))
+
+    def test_a_hold_of_the_cycle_of_one_unit_does_not_stop_the_cycle_of_another_unit(self):
+        github, one = self.failed_once('consumer-smoke-dev.yml', 'failure', names=('alpha',))
+        self.assertEqual(one['hold']['stage'], 'consumer_smoke')
+        github.fail.clear()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            other = make_cycle(github, ('beta',), tmp, run_id='45200000777').run()
+        self.assertEqual(other['outcome'], 'COMPLETE', other['hold'])
+        self.assertEqual(other['cycle']['units'], ['beta'])
+
+
+
+class FinopsInTheCycleTests(ResumeCase):
+    """FinOps (#238): the consumption of the cycle is measured, the budget is checked before each dispatch, the alert is emitted."""
+
+    def fresh(self, names=('alpha',), github=None, **over):
+        github = github or FakeGitHub()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            record = make_cycle(github, names, self.dir(), **over).run()
+        return github, record, out.getvalue()
+
+    def test_without_parameters_the_consumption_is_measured_and_nothing_is_checked(self):
+        github, record, out = self.fresh()
+        self.assertEqual(record['outcome'], 'COMPLETE')
+        finops = record['finops']
+        self.assertEqual((finops['configured'], finops['preflights'], finops['alert']), (False, [], None))
+        measurement = finops['measurement']
+        self.assertEqual((measurement['complete'], measurement['runs_read'], sorted(measurement['by_workflow'])),
+                         (True, 7, sorted(CHAIN_ORDER)))
+        self.assertEqual(list(measurement['by_unit']), ['alpha'])
+        self.assertEqual(finops['limits'], {'max_attempts': 3, 'max_duration_seconds': 1800})
+        self.assertNotIn('FinOps', out)
+
+    def test_a_resume_measures_the_whole_cycle_the_earlier_runs_and_the_failed_attempt_included(self):
+        github, one = self.failed_cycle()
+        failed = one['stages'][-1]['run_id']
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        measurement = record['finops']['measurement']
+        runs = set(measurement['by_run'])
+        self.assertIn(str(failed), runs)                  # the failed attempt consumed minutes too
+        self.assertIn(RUN_ID, runs)                       # the cycle run of the earlier attempt of the cycle
+        self.assertNotIn(self.RESUME_RUN, runs)           # the run in progress has no ended job to count
+        self.assertEqual(measurement['runs_read'], 9)     # seven stages, the failed smoke, the earlier cycle run
+        self.assertEqual(list(measurement['by_unit']), ['alpha'])
+
+    def failed_cycle(self):
+        return self.first(prepare=smoke_timeout)
+
+    def test_a_run_whose_jobs_cannot_be_read_makes_the_measurement_incomplete_and_the_cycle_still_ends_as_it_did(self):
+        github = FakeGitHub()
+        real = github.get
+
+        def get(path, query):
+            return (500, {}) if path.endswith('/jobs') and 'filter' in query else real(path, query)
+        github.get = get
+        _, record, _ = self.fresh(github=github)
+        self.assertEqual(record['outcome'], 'COMPLETE')
+        measurement = record['finops']['measurement']
+        self.assertEqual((measurement['complete'], len(measurement['problems'])), (False, 7))
+
+    def test_a_measurement_that_breaks_never_changes_the_outcome(self):
+        original = runner.cycle_finops.measure
+        runner.cycle_finops.measure = lambda *arguments: (_ for _ in ()).throw(RuntimeError('boom'))
+        try:
+            _, record, _ = self.fresh()
+        finally:
+            runner.cycle_finops.measure = original
+        self.assertEqual(record['outcome'], 'COMPLETE')
+        self.assertEqual(record['finops']['measurement'], {'complete': False, 'problems': ['NOT_MEASURED RuntimeError']})
+
+    def test_every_dispatch_is_checked_first_with_the_attempt_it_is_for(self):
+        github, record, out = self.fresh(finops_params=finops_params())
+        self.assertEqual(record['outcome'], 'COMPLETE')
+        checks = record['finops']['preflights']
+        self.assertEqual([(item['stage'], item['attempt'], item['decision']) for item in checks],
+                         [(stage, 1, 'PASS') for stage, _ in runner.planned(['alpha'])])
+        self.assertEqual(len(checks), len(github.dispatches))
+        self.assertTrue(record['finops']['configured'])
+
+    def test_a_retry_is_checked_as_the_attempt_it_is_and_the_limits_of_the_parameters_are_the_limits_of_the_cycle(self):
+        github, one = self.failed_cycle()
+        params = finops_params()
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear(), finops_params=params,
+                                      limits=runner.retry.RetryLimits(max_attempts=3, max_duration_seconds=1800))
+        smoke = [item for item in record['finops']['preflights'] if item['stage'] == 'consumer_smoke']
+        self.assertEqual([(item['attempt'], item['decision']) for item in smoke], [(2, 'PASS')])
+
+    def test_the_estimate_of_the_threshold_is_reported_and_stops_nothing_by_default(self):
+        crossing = finops_params(consumed={'usd': '420', 'origin': 'COBRANCA_REAL'})
+        github, record, out = self.fresh(finops_params=crossing)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertTrue(all(item['reported'] == ['ACIMA_DO_LIMIAR'] and item['blocking'] == []
+                            for item in record['finops']['preflights']))
+        self.assertIn('the budget check reports ACIMA_DO_LIMIAR and does not stop the dispatch', out)
+
+    def test_the_threshold_holds_the_cycle_before_the_first_dispatch_when_the_owner_asks_and_it_is_a_hold_not_a_bypass(self):
+        crossing = finops_params(consumed={'usd': '420', 'origin': 'COBRANCA_REAL'}, on_threshold='hold')
+        github, record, _ = self.fresh(finops_params=crossing)
+        self.assertEqual((record['outcome'], record['hold']['code'], record['hold']['stage']), ('HOLD', 'BUDGET_HOLD', 'build'))
+        self.assertEqual((github.dispatches, record['stages']), ([], []))
+        self.assertEqual(record['hold']['evidence']['finops']['blocking'], ['ACIMA_DO_LIMIAR'])
+
+    def test_the_cap_and_a_limit_hold_in_every_mode_and_nothing_is_dispatched(self):
+        for name, over, reason in (
+                ('cap', {'consumed': {'usd': '500', 'origin': 'COBRANCA_REAL'}}, 'TETO_ATINGIDO'),
+                ('duration', {'planned_jobs': [{'arch': 'x64', 'minutes': 31}]}, 'DURACAO_ACIMA_DO_LIMITE')):
+            for mode in ('report', 'hold'):
+                with self.subTest(case=name, mode=mode):
+                    github, record, _ = self.fresh(finops_params=finops_params(on_threshold=mode, **over))
+                    self.assertEqual((record['outcome'], record['hold']['code'], github.dispatches), ('HOLD', 'BUDGET_HOLD', []))
+                    self.assertIn(reason, record['hold']['evidence']['finops']['blocking'])
+
+    def test_a_budget_hold_in_the_middle_of_the_cycle_stops_the_next_dispatch_and_the_ones_before_stay_proven(self):
+        github = FakeGitHub()
+        params = finops_params()
+        original = runner.cycle_finops.check
+        calls = []
+
+        def check(parameters, **keywords):   # the cap is reached after the registration
+            calls.append(keywords['attempts'])
+            result = original(parameters, **keywords)
+            if len(calls) == 4:
+                result = dict(result, decision='HOLD', blocking=['TETO_ATINGIDO'], reasons=['TETO_ATINGIDO'])
+            return result
+        runner.cycle_finops.check = check
+        try:
+            _, record, _ = self.fresh(github=github, finops_params=params)
+        finally:
+            runner.cycle_finops.check = original
+        self.assertEqual((record['hold']['code'], record['hold']['stage']), ('BUDGET_HOLD', 'consumer_smoke'))
+        self.assertEqual(workflows_dispatched(github), list(CHAIN_ORDER[:3]))
+        self.assertEqual([entry['conclusion'] for entry in record['stages']], ['success'] * 3)
+
+    def test_the_alert_is_emitted_once_to_the_declared_destination_with_no_amount(self):
+        params = finops_params(consumed={'usd': '480', 'origin': 'COBRANCA_REAL'}, alert_destination='log')
+        github, record, out = self.fresh(finops_params=params)
+        lines = [line for line in out.splitlines() if 'FinOps' in line and line.startswith('::')]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith('::error::FinOps: the consumption read is at the 90% level of the budget'))
+        self.assertEqual((record['finops']['alert']['level'], record['finops']['alert']['destination']), (90, 'log'))
+        for amount in ('480', '500'):
+            self.assertNotIn(amount, json.dumps(record['finops']) + out)
+        quiet, record, out = self.fresh(finops_params=finops_params(consumed={'usd': '300', 'origin': 'COBRANCA_REAL'}))
+        self.assertEqual((record['finops']['alert']['level'], 'FinOps' in out), (50, False))   # the record destination: no annotation
+
+    def test_the_alert_is_emitted_even_when_the_cycle_is_held_before_it_dispatches(self):
+        params = finops_params(consumed={'usd': '500', 'origin': 'COBRANCA_REAL'}, alert_destination='log')
+        github, record, out = self.fresh(finops_params=params)
+        self.assertEqual((record['hold']['code'], github.dispatches), ('BUDGET_HOLD', []))
+        self.assertEqual(len([line for line in out.splitlines() if line.startswith('::error::FinOps')]), 1)
+
+    def test_no_reading_of_the_consumption_means_no_alert_and_a_report_that_it_is_missing(self):
+        bare = finops_params()
+        bare = bare.__class__(**dict(bare.__dict__, consumed=None, observed_at=None))
+        github, record, out = self.fresh(finops_params=bare)
+        self.assertEqual((record['outcome'], record['finops']['alert']), ('COMPLETE', None))
+        self.assertEqual(record['finops']['preflights'][0]['reported'], ['CONSUMO_AUSENTE_OU_ILEGIVEL', 'LEITURA_SEM_HORARIO'])
+
+    def test_the_limit_of_resumes_per_window_is_the_max_attempts_of_the_limits_given(self):
+        github, one = self.first(prepare=lambda g: reject_at(g, 1))
+        limits = runner.retry.RetryLimits(max_attempts=2)
+        record, _, _ = self.resume(github, run_id='45200001999', prepare=lambda g: reject_at(g, len(g.dispatches) + 1), limits=limits)
+        self.assertEqual(self.code(record), 'REJECTED')
+        add_cycle_run(github, record, '45200001999', resume=RUN_ID)
+        third, sent, _ = self.resume(github, target='45200001999', run_id='45200002999', limits=limits)
+        self.assertEqual((self.code(third), sent, third['hold']['evidence']), ('RESUME_LIMIT', [], {'attempts': 3, 'max_attempts': 2}))
+
+
+class FinopsCommandTests(unittest.TestCase):
+    """``--finops-params``: the file is read before anything is dispatched, and what it says reaches the cycle."""
+
+    def invoke(self, github, document, text=None):
+        out, err = io.StringIO(), io.StringIO()
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'finops.json'
+            if document is not None:
+                path.write_text(text if text is not None else json.dumps(document), encoding='utf-8')
+            argv = ['run', '--sha', SHA, '--units', 'alpha', '--cli', 'unused', '--workflows', str(WORKFLOWS),
+                    '--out-dir', str(Path(tmp) / 'record'), '--journal-dir', str(Path(tmp) / 'journal'),
+                    '--finops-params', str(path)]
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                status = runner.main(argv, environment(), reader=github, transport=github, fetcher=github, ask=ask,
+                                     sleep=clock.sleep, monotonic=clock.monotonic)
+            record = Path(tmp) / 'record/cycle-record.json'
+            return status, out.getvalue(), err.getvalue(), json.loads(record.read_text(encoding='utf-8')) if record.exists() else None
+
+    def document(self, **over):
+        document = {'budget_usd': 500, 'hold_percent': 80, 'rates': {'x64': '0.008', 'arm64': '0.005'}, 'max_age_seconds': 3600,
+                    'limits': {'max_attempts': 2, 'max_duration_seconds': 900, 'max_concurrent_jobs': 4},
+                    'planned_jobs': [{'arch': 'x64', 'minutes': 11}], 'alert_destination': 'log',
+                    'consumed': {'usd': '300', 'origin': 'COBRANCA_REAL'}, 'observed_at': time_text(-60)}
+        document.update(over)
+        return document
+
+    def test_the_parameters_reach_the_cycle_the_limits_the_checks_and_the_alert(self):
+        github = FakeGitHub()
+        github.expected = (runner.cycle_window(RUN_ID), bash_config_sha256(runner.cycle_window(RUN_ID)))
+        status, out, err, record = self.invoke(github, self.document())
+        self.assertEqual((status, record['outcome']), (0, 'COMPLETE'), err)
+        self.assertEqual(record['finops']['limits'], {'max_attempts': 2, 'max_duration_seconds': 900})
+        self.assertEqual(len(record['finops']['preflights']), 7)
+        self.assertIn('::warning::FinOps:', out)
+
+    def test_parameters_that_are_not_usable_exit_2_and_dispatch_nothing(self):
+        github = FakeGitHub()
+        cases = {'not json': (self.document(), 'not json'), 'no file': (None, None),
+                 'a limit above the ceiling': (self.document(limits={'max_attempts': 2, 'max_duration_seconds': 3001, 'max_concurrent_jobs': 4}), None),
+                 'attempts above the policy ceiling': (self.document(limits={'max_attempts': 11, 'max_duration_seconds': 900, 'max_concurrent_jobs': 4}), None),
+                 'an unknown destination': (self.document(alert_destination='email'), None),
+                 'the ambiguous name': (self.document(limits={'max_attempts': 2, 'max_concurrency': 1, 'max_concurrent_jobs': 4}), None)}
+        for name, (document, text) in cases.items():
+            with self.subTest(case=name):
+                status, out, err, record = self.invoke(github, document, text)
+                self.assertEqual((status, record), (2, None))
+                self.assertIn('the FinOps parameters are not usable', err)
+        self.assertEqual(github.dispatches, [])
 
 
 if __name__ == '__main__':
