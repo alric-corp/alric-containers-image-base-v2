@@ -57,11 +57,12 @@ instantes, sem nada derivado. Comentários de issue não expiram; artifacts do G
 - **Leitura de volta.** O run lê os comentários da #214 (paginados, do mais novo ao mais antigo) e toma o primeiro
   comentário do bot das Actions (login e tipo conferidos) cujo marcador verifica: SHA-256 igual, JSON estrito e na forma
   canônica exata (uma chave repetida ou outra grafia é recusada mesmo com o hash recalculado) e comentário não editado
-  depois de postado. Marcador inválido mais novo é pulado e vira aviso `ESTADO / MARCADOR_INVALIDO`.
+  depois de postado (a última atualização até 60 s depois da criação não conta como edição; mais tarde, conta). Marcador inválido mais novo é pulado e vira aviso `ESTADO / MARCADOR_INVALIDO`.
 - **Estado perdido nunca é "sem contagens".** Sem nenhum estado válido, o run recusa (saída 4), salvo o despacho com
   `first_run=true`, que só vale quando não existe nenhum marcador na #214, nem quebrado.
 - **Concorrência.** Antes de postar, o passo de publicação lê os comentários de novo: se apareceu marcador mais novo desde a
   montagem, não posta (saída 5). Depois de postar, lê o comentário pelo id e compara os bytes (saída 6 se diferirem).
+- **Tamanho.** Um corpo com mais de 60.000 bytes (o comentário aceita 65.536 caracteres) é recusado na montagem, antes de qualquer POST.
 - **A mesma detecção não é publicada duas vezes** (`DETECCAO_JA_PUBLICADA`, nada é postado).
 
 O que isto não cobre: quem tem permissão de administrar o repositório pode editar um comentário do bot e recalcular o hash;
