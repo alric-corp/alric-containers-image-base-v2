@@ -20,6 +20,8 @@ o check obrigatório passou no head; head e base são os vigentes. O que não co
 corte 2 a produz com ``verify-release.sh``), a ausência de CVE (D46 e D41 entram como campos obrigatórios da
 evidência, não são calculados aqui) e o que acontece depois do merge.
 """
+import base64
+import binascii
 import hashlib
 import json
 import re
@@ -43,6 +45,9 @@ CHANGE_CLASS = 'version_update'
 # CR, VT, FF, FS, GS, RS, NEL, LS and PS also end a line for str.splitlines and for some YAML readers.
 FOREIGN_TERMINATORS = re.compile('[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]')
 SHA1 = re.compile(r'[0-9a-f]{40}')
+RECIPE_ENTRY = {'path', 'status', 'mode_before', 'mode_after', 'binary', 'truncated', 'before', 'after', 'before_blob', 'after_blob'}
+RELEASE_ENTRY = {'path', 'status', 'mode_before', 'mode_after', 'after_b64', 'after_blob'}
+RELEASE_NAMES = ('PINS', 'SHASUMS256.txt', 'SHASUMS256.txt.sig')
 
 
 class Hold(Exception):
@@ -196,6 +201,33 @@ def check_file(policy, entry, proposal):
     return pins(after)
 
 
+def release_paths(policy, proposal):
+    """The exact files of the release folder of the new version a mechanical update may add."""
+    spec = policy['contract']
+    major = spec['units'].get(proposal['unit'])
+    if major is None:
+        raise Hold('UNIT_MISMATCH', f'{proposal["unit"]} não é uma unidade do contrato do gerador')
+    folder = spec['release_dir'].replace('{major}', major).replace('{version}', proposal['new_version'])
+    return {folder + name for name in RELEASE_NAMES}
+
+
+def check_release_file(policy, entry, expected):
+    """A file the PR adds to the release folder: its bytes must be the ones the contract pins (a signature has no pin)."""
+    path = entry['path']
+    if entry['status'] != 'added' or entry['mode_before'] is not None or entry['mode_after'] != '100644':
+        raise Hold('FILE_NOT_ADDED_AS_REGULAR', path)
+    try:
+        data = base64.b64decode(entry['after_b64'], validate=True) if isinstance(entry['after_b64'], str) else None
+    except (binascii.Error, ValueError):
+        data = None
+    if data is None or not data or len(data) > policy['max_file_bytes']:
+        raise Hold('FILE_TOO_LARGE', path)
+    if hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest() != entry['after_blob']:
+        raise Hold('BLOB_MISMATCH', f'{path}: o conteúdo não é o objeto do repositório')
+    if expected is not None and sha256(data) != expected:
+        raise Hold('RELEASE_FILE_NOT_THE_CONTRACT', path)
+
+
 def check_evidence(evidence, proposal):
     ok = (isinstance(evidence, dict) and set(evidence) == {'version', 'tarball_sha256', 'binary_sha256', 'signature',
                                                           'embedded_components', 'cve'}
@@ -272,7 +304,7 @@ def decide(policy_raw, facts_raw):
     try:
         policy = load_policy(policy_raw)
         facts = strict_json(facts_raw, 'fatos')
-        if not isinstance(facts, dict) or set(facts) != {'pr', 'files', 'checks', 'proposal', 'evidence'}:
+        if not isinstance(facts, dict) or set(facts) != {'pr', 'files', 'checks', 'proposal', 'evidence', 'contract_files'}:
             raise Hold('FACTS_INVALID', 'fatos fora do contrato')
         pr = facts['pr']
         check_pr(policy, pr)
@@ -284,11 +316,15 @@ def decide(policy_raw, facts_raw):
             raise Hold('CHANGE_CLASS_NOT_SUPPORTED', str(proposal['change_class']))
         if not version_tuple(proposal['new_version']) > version_tuple(proposal['old_version']):
             raise Hold('VERSION_NOT_NEWER', f'{proposal["old_version"]} -> {proposal["new_version"]}')
+        contract_files = facts['contract_files']
+        if (not isinstance(contract_files, dict) or not contract_files
+                or not all(isinstance(k, str) and (v is None or (isinstance(v, str) and HEX64.fullmatch(v)))
+                           for k, v in contract_files.items())):
+            raise Hold('FACTS_INVALID', 'contract_files fora do contrato')
+        allowed_release = release_paths(policy, proposal)
         files = facts['files']
-        if not isinstance(files, list) or not files or len(files) > policy['max_files'] \
-                or not all(isinstance(f, dict) and set(f) == {'path', 'status', 'mode_before', 'mode_after', 'binary',
-                                                              'truncated', 'before', 'after', 'before_blob', 'after_blob'}
-                        for f in files):
+        if (not isinstance(files, list) or not files or len(files) > policy['max_files']
+                or not all(isinstance(f, dict) and set(f) in (RECIPE_ENTRY, RELEASE_ENTRY) for f in files)):
             raise Hold('FILES_INVALID', 'lista de arquivos vazia, grande ou fora do contrato')
         if pr['changed_files'] != len(files):
             raise Hold('FILES_INCOMPLETE', f'o PR altera {pr["changed_files"]} arquivos e os fatos trazem {len(files)}')
@@ -296,17 +332,30 @@ def decide(policy_raw, facts_raw):
         if len(set(paths)) != len(paths):
             raise Hold('FILES_INVALID', 'caminho repetido')
         for path in paths:
-            if not isinstance(path, str) or any(path.startswith(p) for p in policy['forbidden_prefixes']):
+            if not isinstance(path, str):
                 raise Hold('FORBIDDEN_PATH', str(path))
+            if path in allowed_release:
+                continue
+            if any(path.startswith(p) for p in policy['forbidden_prefixes']):
+                raise Hold('FORBIDDEN_PATH', path)
             if path not in policy['paths']:
                 raise Hold('OUTSIDE_ALLOWLIST', path)
             if policy['paths'][path]['unit'] != proposal['unit']:
                 raise Hold('UNIT_MISMATCH', path)
+        if set(paths) != set(contract_files):
+            raise Hold('FILES_NOT_THE_CONTRACT', 'o PR e o contrato do gerador não têm os mesmos arquivos')
         check_evidence(facts['evidence'], proposal)
         for entry in files:
+            if entry['path'] in allowed_release:
+                check_release_file(policy, entry, contract_files[entry['path']])
+                continue
+            if set(entry) != RECIPE_ENTRY:
+                raise Hold('FILES_INVALID', f'{entry["path"]}: a receita não traz texto antes e depois')
             new_pins = check_file(policy, entry, proposal)
             if new_pins['version'] != [proposal['new_version']] or pins(entry['before'])['version'] != [proposal['old_version']]:
                 raise Hold('VERSION_MISMATCH', entry['path'])
+            if contract_files[entry['path']] is None or sha256(entry['after'].encode('utf-8')) != contract_files[entry['path']]:
+                raise Hold('RECIPE_NOT_THE_CONTRACT', entry['path'])
             if new_pins['tarball'] != facts['evidence']['tarball_sha256'] \
                     or new_pins['binary'] != facts['evidence']['binary_sha256']:
                 raise Hold('HASH_MISMATCH', entry['path'])

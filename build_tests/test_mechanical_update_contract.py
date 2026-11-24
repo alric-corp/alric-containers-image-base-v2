@@ -35,11 +35,10 @@ def contract(unit='nodejs24', version=VERSION):
     lock = {'apko_yaml_sha256': {}, 'architectures': {'amd64': arch('amd64', 'x86_64'), 'arm64': arch('arm64', 'aarch64')},
             'coverage_assessment_sha256': h('cov'), 'epoch': 0, 'family': 'nodejs', 'generator_version': '1.1.0',
             'manifest_sha256': h('manifest'), 'melange_yaml_sha256': h(recipe), 'package_name': 'a-package',
-            'pins_sha256': h(pins), 'schema_version': 2, 'signature_sha256': h('signature'), 'signer_fingerprint': 'A' * 40,
+            'pins_sha256': h(pins), 'schema_version': 2, 'signer_fingerprint': 'A' * 40,
             'template_identity': 'templates-1', 'trust_commit': TRUST, 'unit': unit, 'upstream_version': version,
             'lock_sha256': h('lock'), 'pins_text': pins}
-    gates = {'SIGNATURE': 'PASS', 'D46_NON_REGRESSION': 'PASS', 'TRUST': 'REQUIRED_DOWNSTREAM', 'SCAN': 'REQUIRED_DOWNSTREAM',
-             'D41_VERDICT': 'REQUIRED_DOWNSTREAM', 'BINARY_HASHES': 'REQUIRED_DOWNSTREAM', 'BUILD_FETCH': 'REQUIRED_DOWNSTREAM'}
+    gates = {**{g: 'PASS' for g in contract_mod.PASS_GATES}, **{g: 'REQUIRED_DOWNSTREAM' for g in contract_mod.DOWNSTREAM}}
     return {'schema_version': 2, 'contract': 'factory-recipe-generator-d19-v2', 'generator_version': '1.1.0', 'family': 'nodejs',
             'unit': unit, 'upstream_version': version, 'd21_window_independent': True, 'trust_commit': TRUST,
             'candidate_tree_checked': True,
@@ -77,14 +76,46 @@ class ContractTests(unittest.TestCase):
                 self.assertEqual(sorted(checked['files']), sorted([f'pipeline/melange/image-base-nodejs-{major}.yaml', d + 'PINS',
                                                                   d + 'SHASUMS256.txt', d + 'SHASUMS256.txt.sig']))
                 self.assertEqual(checked['files'][d + 'SHASUMS256.txt'], h('manifest'))
-                self.assertEqual(checked['files'][d + 'SHASUMS256.txt.sig'], h('signature'))
+                self.assertIsNone(checked['files'][d + 'SHASUMS256.txt.sig'])  # candidate data, no hash in the contract
                 self.assertEqual((checked['unit'], checked['version'], checked['lock_sha256']), (unit, VERSION, h('lock')))
 
-    def test_the_evidence_comes_from_the_lock_by_architecture(self):
+    def test_the_evidence_comes_from_the_lock_and_the_generator_gates(self):
         c = contract()
         evidence = contract_mod.evidence_from(c, check(c))
         self.assertEqual(evidence['tarball_sha256'], {'x86_64': h('tamd64'), 'aarch64': h('tarm64')})
         self.assertEqual(evidence['binary_sha256'], {'x86_64': h('bamd64'), 'aarch64': h('barm64')})
+        self.assertEqual(evidence['version'], VERSION)
+        self.assertEqual(evidence['signature'], {'verified': True, 'checksums_sha256': h('manifest')})
+        self.assertEqual(evidence['embedded_components'], {'changed': True, 'coverage': {'result': 'COVERED', 'assessment_sha256': h('cov')}})
+        self.assertEqual(evidence['cve'], {'regression_check': 'DONE', 'regressions': []})
+        self.assertEqual(set(evidence), {'version', 'tarball_sha256', 'binary_sha256', 'signature', 'embedded_components', 'cve'})
+
+    def test_the_evidence_never_claims_what_a_gate_did_not_verify(self):
+        for gate, path in (('SIGNATURE', ('signature', 'verified')), ('D41_EVIDENCE', ('embedded_components', 'coverage', 'result')),
+                           ('D46_NON_REGRESSION', ('cve', 'regression_check'))):
+            with self.subTest(gate=gate):
+                c = contract()
+                checked = check(c)
+                c['eligibility']['gates'][gate] = 'REQUIRED_DOWNSTREAM'  # not reachable through check(), but the builder must not trust it
+                value = contract_mod.evidence_from(c, checked)
+                for key in path:
+                    value = value[key]
+                self.assertIn(value, (False, 'ABSENT'))
+        c = contract()
+        checked = check(c)
+        for bad in (None, 'x', 7, 'F' * 64):
+            checked['coverage_assessment_sha256'] = bad
+            with self.assertRaises(elig.Hold):
+                contract_mod.evidence_from(c, checked)
+
+    def test_the_consumer_does_not_depend_on_the_signature_fields_the_generator_changed(self):
+        with_old = contract()
+        with_old['release_lock']['signature_sha256'] = h('old signature field')
+        with_old['provenance_report'] = {'signature_sha256': h('old'), 'provenance_sha256': h('p')}
+        with_new = contract()
+        with_new['provenance_report'] = {'signature_receipt_sha256': h('new'), 'provenance_sha256': h('q')}
+        self.assertEqual(check(with_old), check(with_new))
+        self.assertEqual(check(contract()), check(with_new))
 
     def test_the_comparison_never_uses_the_environment_dependent_provenance_hash(self):
         a, b = contract(), contract()
@@ -137,10 +168,20 @@ class ContractTests(unittest.TestCase):
 
     def test_the_gates_must_close_and_the_downstream_ones_stay_pending(self):
         self.case(lambda c: c['eligibility']['gates'].update(SIGNATURE='HOLD'), 'GATES_INCOHERENT')
+        self.case(lambda c: (c['eligibility']['gates'].update(SIGNATURE='HOLD'), c['eligibility']['gates_verified'].update(SIGNATURE=False)),
+                  'GATES_INCOHERENT')
+        self.case(lambda c: c['eligibility']['gates_verified'].pop('SIGNATURE'), 'GATES_INCOHERENT')
+        self.case(lambda c: c['eligibility']['gates_verified'].update(EXTRA=False), 'GATES_INCOHERENT')
         self.case(lambda c: c['eligibility']['gates_verified'].update(TRUST=True), 'GATES_INCOHERENT')
         self.case(lambda c: c['eligibility']['gates_verified'].update(SIGNATURE=False), 'GATES_INCOHERENT')
         self.case(lambda c: c['eligibility']['gates'].update(SCAN='PASS'), 'GATES_INCOHERENT')
         self.case(lambda c: c['eligibility']['gates'].update(EXTRA='PASS'), 'GATES_INCOHERENT')
+        for gate in sorted(contract_mod.PASS_GATES | contract_mod.DOWNSTREAM):
+            with self.subTest(missing=gate):
+                def drop(c, gate=gate):
+                    del c['eligibility']['gates'][gate]
+                    del c['eligibility']['gates_verified'][gate]
+                self.case(drop, 'GATES_INCOHERENT')
         for gates, verified in (([], {}), (None, None), ('x', 'x')):
             self.case(lambda c, g=gates, v=verified: c['eligibility'].update(gates=g, gates_verified=v), 'GATES_INCOHERENT')
         self.case(lambda c: c['eligibility'].update(gates_verified=None), 'GATES_INCOHERENT')
@@ -173,10 +214,12 @@ class ContractTests(unittest.TestCase):
                            ('generator_version', '1.0.0'), ('template_identity', 'other')):
             with self.subTest(key=key):
                 self.case(lambda c, k=key, v=value: c['release_lock'].update({k: v}), 'LOCK_MISMATCH')
-        for key in ('lock_sha256', 'manifest_sha256', 'signature_sha256', 'pins_sha256', 'melange_yaml_sha256'):
+        for key in ('lock_sha256', 'manifest_sha256', 'pins_sha256', 'melange_yaml_sha256'):
             with self.subTest(key=key):
                 self.case(lambda c, k=key: c['release_lock'].update({k: 'zz'}), 'CONTRACT_INVALID')
-        self.case(lambda c: c['release_lock'].update(extra=1), 'CONTRACT_INVALID')
+        for key in sorted(contract_mod.LOCK_REQUIRED):
+            with self.subTest(missing=key):
+                self.case(lambda c, k=key: c['release_lock'].pop(k), 'CONTRACT_INVALID')
         self.case(lambda c: c['release_lock'].update(architectures=['amd64', 'arm64']), 'CONTRACT_INVALID')
         self.case(lambda c: c['release_lock']['architectures'].update(riscv64=dict(c['release_lock']['architectures']['arm64'])), 'CONTRACT_INVALID')
         self.case(lambda c: c['release_lock']['architectures'].pop('arm64'), 'CONTRACT_INVALID')

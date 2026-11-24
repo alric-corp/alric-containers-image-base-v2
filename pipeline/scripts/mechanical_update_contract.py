@@ -8,8 +8,8 @@ ele imprime, confere o formato fechado e devolve o que o verificador precisa, se
 O que este módulo garante: o contrato é do esquema 2, de uma versão do gerador que a política aceita, diz
 ``ELIGIBLE`` com todos os gates do gerador em ``PASS``, foi produzido para o commit de confiança que o chamador
 observou na API (a base protegida), e cada ``artifacts[].sha256`` é o SHA-256 do próprio ``content``. Devolve o
-conjunto exato de caminhos e SHA-256 que o PR deve ter: os artefatos, mais o manifesto e a assinatura, que o
-``release_lock`` fixa por SHA-256. A comparação usa só ``artifacts[].sha256`` e ``release_lock``, nunca o
+conjunto exato de caminhos e SHA-256 que o PR deve ter: os artefatos e o manifesto (``release_lock``). A assinatura
+entra por caminho exato e sem hash (``None``): o gerador a verificou na própria árvore que o job lhe deu. A comparação usa só ``artifacts[].sha256`` e ``release_lock``, nunca o
 ``provenance_sha256`` (ele inclui as versões do GnuPG do ambiente).
 
 O que não garante: que o gerador rodou a partir do código confiável (é do workflow), que a assinatura é válida (é
@@ -29,12 +29,16 @@ TOP_KEYS = {'schema_version', 'contract', 'generator_version', 'family', 'unit',
             'artifacts', 'release_lock', 'provenance_report', 'pins_verification'}
 ELIGIBILITY_KEYS = {'status', 'eligible', 'reason_code', 'gates', 'gates_verified', 'downstream_gates_required'}
 ARTIFACT_KEYS = {'path', 'kind', 'sha256', 'bytes', 'content'}
-LOCK_KEYS = {'apko_yaml_sha256', 'architectures', 'coverage_assessment_sha256', 'epoch', 'family',
-             'generator_version', 'manifest_sha256', 'melange_yaml_sha256', 'package_name', 'pins_sha256',
-             'schema_version', 'signature_sha256', 'signer_fingerprint', 'template_identity', 'trust_commit', 'unit',
-             'upstream_version', 'lock_sha256', 'pins_text'}
+# The fields of the lock this consumer reads. The lock may carry others (the generator changed its signature
+# fields without changing the contract name or schema), so the lock is a required subset, not a closed set, and
+# nothing here depends on a signature field of the lock or of the provenance report.
+LOCK_REQUIRED = {'architectures', 'family', 'generator_version', 'manifest_sha256', 'melange_yaml_sha256', 'pins_sha256',
+                 'template_identity', 'trust_commit', 'unit', 'upstream_version', 'lock_sha256'}
 ARCH_KEYS = {'melange_arch', 'platform', 'tarball_name', 'download_url', 'tarball_sha256', 'binary_sha256'}
 DOWNSTREAM = {'BINARY_HASHES', 'BUILD_FETCH', 'D41_VERDICT', 'SCAN', 'TRUST'}
+# The gates the generator itself verifies (docs of #255, section 3.1). All must be PASS for ELIGIBLE.
+PASS_GATES = {'TRUST_ROOT', 'CANDIDATE_TREE', 'ORIGIN_URLS', 'ARCHITECTURES', 'DEPENDENCIES', 'SIGNATURE', 'CHECKSUMS',
+              'TEMPLATES', 'PINS_CHECK', 'D41_EVIDENCE', 'D46_NON_REGRESSION'}
 VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
 KINDS_ALLOWED = {'melange_recipe', 'release_pins'}
 
@@ -72,6 +76,7 @@ def check(contract, *, spec, trust_commit):
         raise Hold('GENERATOR_NOT_ELIGIBLE', f'{el.get("status")} {el.get("reason_code")}')
     gates, verified = el['gates'], el['gates_verified']
     if (not isinstance(gates, dict) or not isinstance(verified, dict) or set(gates) != set(verified)
+            or set(gates) != PASS_GATES | DOWNSTREAM
             or not all(g in ('PASS', 'REQUIRED_DOWNSTREAM') for g in gates.values())
             or any((gates[g] == 'PASS') is not (verified[g] is True) for g in gates)):
         raise Hold('GATES_INCOHERENT', 'os gates do gerador não fecham com gates_verified')
@@ -80,9 +85,9 @@ def check(contract, *, spec, trust_commit):
             or {g for g, v in gates.items() if v == 'REQUIRED_DOWNSTREAM'} != DOWNSTREAM):
         raise Hold('DOWNSTREAM_GATES_CHANGED', 'os gates a jusante exigidos não são os esperados')
     lock = contract['release_lock']
-    if not isinstance(lock, dict) or set(lock) != LOCK_KEYS:
+    if not isinstance(lock, dict) or not LOCK_REQUIRED <= set(lock):
         raise Hold('CONTRACT_INVALID', 'release_lock fora do esquema')
-    for key in ('lock_sha256', 'manifest_sha256', 'signature_sha256', 'pins_sha256', 'melange_yaml_sha256'):
+    for key in ('lock_sha256', 'manifest_sha256', 'pins_sha256', 'melange_yaml_sha256'):
         if not isinstance(lock[key], str) or not SHA256.fullmatch(lock[key]):
             raise Hold('CONTRACT_INVALID', f'release_lock.{key}')
     if (lock['trust_commit'] != trust_commit or lock['unit'] != unit or lock['upstream_version'] != version
@@ -122,13 +127,31 @@ def check(contract, *, spec, trust_commit):
         raise Hold('LOCK_MISMATCH', 'o release_lock não fixa os mesmos bytes dos artefatos')
     expected = {path: sha for path, (_, sha) in files.items()}
     expected[release_dir + 'SHASUMS256.txt'] = lock['manifest_sha256']
-    expected[release_dir + 'SHASUMS256.txt.sig'] = lock['signature_sha256']
+    # The signature file is candidate data. Its bytes are not pinned by the contract: the generator verified the
+    # signature over the manifest in the very tree the verify job gives it, so the file must be exactly there, added.
+    expected[release_dir + 'SHASUMS256.txt.sig'] = None
     return {'unit': unit, 'version': version, 'files': expected, 'lock_sha256': lock['lock_sha256'],
-            'recipe': recipe_paths[0], 'release_dir': release_dir, 'architectures': archs}
+            'recipe': recipe_paths[0], 'release_dir': release_dir, 'architectures': archs,
+            'coverage_assessment_sha256': lock.get('coverage_assessment_sha256'), 'manifest_sha256': lock['manifest_sha256']}
 
 
 def evidence_from(contract, checked):
-    """The origin evidence the verifier compares the PR with, taken from the lock and nothing else."""
+    """The origin evidence the verifier compares the PR with, taken from the lock and the gates of the generator.
+
+    ``signature.verified`` is the generator's SIGNATURE gate, and the checksums are the manifest the lock pins.
+    ``embedded_components.coverage.result`` is ``COVERED`` only when the generator's D41_EVIDENCE gate passed: it
+    means "the approved assessment is bound to these binaries", not the D41 verdict, which stays downstream
+    (D41_VERDICT). ``cve.regression_check`` is ``DONE`` only when D46_NON_REGRESSION passed.
+    """
+    gates = contract['eligibility']['gates']
     archs = {a['melange_arch']: a for a in checked['architectures'].values()}
-    return {'tarball_sha256': {k: archs[k]['tarball_sha256'] for k in ('x86_64', 'aarch64')},
-            'binary_sha256': {k: archs[k]['binary_sha256'] for k in ('x86_64', 'aarch64')}}
+    assessment = checked['coverage_assessment_sha256']
+    if not isinstance(assessment, str) or not SHA256.fullmatch(assessment):
+        raise Hold('CONTRACT_INVALID', 'release_lock.coverage_assessment_sha256')
+    return {'version': checked['version'],
+            'tarball_sha256': {k: archs[k]['tarball_sha256'] for k in ('x86_64', 'aarch64')},
+            'binary_sha256': {k: archs[k]['binary_sha256'] for k in ('x86_64', 'aarch64')},
+            'signature': {'verified': gates['SIGNATURE'] == 'PASS', 'checksums_sha256': checked['manifest_sha256']},
+            'embedded_components': {'changed': True, 'coverage': {
+                'result': 'COVERED' if gates['D41_EVIDENCE'] == 'PASS' else 'ABSENT', 'assessment_sha256': assessment}},
+            'cve': {'regression_check': 'DONE' if gates['D46_NON_REGRESSION'] == 'PASS' else 'ABSENT', 'regressions': []}}

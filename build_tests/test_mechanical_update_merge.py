@@ -161,7 +161,7 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(api.merges(), [])
 
     def test_a_decision_made_under_another_policy_is_held(self):
-        self.held(FakeApi(), 'POLICY_CHANGED', policy=POLICY.replace(b'"max_files": 4', b'"max_files": 5'))
+        self.held(FakeApi(), 'POLICY_CHANGED', policy=POLICY.replace(b'"max_files": 8', b'"max_files": 9'))
         self.held(FakeApi(), 'POLICY_INVALID', policy=b'{}')
 
     def test_a_pr_that_is_not_open_is_held(self):

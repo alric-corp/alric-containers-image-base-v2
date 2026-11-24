@@ -5,6 +5,7 @@ versão e hashes próprios. Nenhum caso lê a versão viva de uma receita do rep
 da receita não pode reprovar estes testes. Só um teste lê as receitas vivas, e só para provar que o leitor de
 pins ainda as entende, sem fixar versão. Cada HOLD fixa o código do motivo, não só a decisão.
 """
+import base64
 import copy
 import hashlib
 import json
@@ -20,6 +21,7 @@ import mechanical_update_eligibility as elig  # noqa: E402
 AUTHOR = 4242
 _policy = json.loads((ROOT / 'pipeline/mechanical-update/D19.json').read_bytes())
 _policy['authors'] = [AUTHOR]
+_policy['max_files'] = 8  # production needs 4; the tests add files to see which rule refuses them
 POLICY = json.dumps(_policy).encode()
 HEAD, BASE = 'a' * 40, 'b' * 40
 CHECK = 'Suite and architecture tests (Python 3.15)'
@@ -91,14 +93,34 @@ def entry(path, before, after):
             'before_blob': elig.blob_oid(before), 'after_blob': elig.blob_oid(after)}
 
 
+def release_entry(path, data):
+    raw = data if isinstance(data, bytes) else data.encode()
+    return {'path': path, 'status': 'added', 'mode_before': None, 'mode_after': '100644',
+            'after_b64': base64.b64encode(raw).decode(), 'after_blob': hashlib.sha1(b'blob %d\0' % len(raw) + raw).hexdigest()}
+
+
+def release_files(unit, version):
+    major = unit[-2:]
+    folder = f'pipeline/release/nodejs{major}/v{version}/'
+    return {folder + 'PINS': f'pins {unit} {version}\n'.encode(), folder + 'SHASUMS256.txt': f'manifest {version}\n'.encode(),
+            folder + 'SHASUMS256.txt.sig': b'\x89signature\x00' + version.encode()}
+
+
 def update(unit='nodejs24', old=OLD, new=NEW):
     major = unit[-2:]
     tar, binary = hashes(new)
+    recipe_after = recipe(new, major)
+    release = release_files(unit, new)
+    contract_files = {f'pipeline/melange/image-base-nodejs-{major}.yaml': hashlib.sha256(recipe_after.encode()).hexdigest()}
+    for path, data in release.items():
+        contract_files[path] = None if path.endswith('.sig') else hashlib.sha256(data).hexdigest()
     return {
         'pr': {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop',
                'head_sha': HEAD, 'base_sha': BASE, 'develop_sha': BASE, 'head_repo_id': 7, 'base_repo_id': 7,
-               'author_id': AUTHOR, 'changed_files': 1, 'commits': 1},
-        'files': [entry(f'pipeline/melange/image-base-nodejs-{major}.yaml', recipe(old, major), recipe(new, major))],
+               'author_id': AUTHOR, 'changed_files': 4, 'commits': 1},
+        'files': [entry(f'pipeline/melange/image-base-nodejs-{major}.yaml', recipe(old, major), recipe_after)]
+                 + [release_entry(path, data) for path, data in release.items()],
+        'contract_files': contract_files,
         'checks': [{'name': CHECK, 'head_sha': HEAD, 'status': 'completed', 'conclusion': 'success', 'app_slug': APP}],
         'proposal': {'unit': unit, 'old_version': old, 'new_version': new, 'change_class': 'version_update'},
         'evidence': {'version': new, 'tarball_sha256': tar, 'binary_sha256': binary,
@@ -123,6 +145,8 @@ def sync(facts):
         for key in ('before', 'after'):
             if isinstance(e, dict) and isinstance(e.get(key), str):
                 e[key + '_blob'] = elig.blob_oid(e[key])
+        if isinstance(e, dict) and isinstance(e.get('after'), str) and e.get('path') in facts.get('contract_files', {}):
+            facts['contract_files'][e['path']] = hashlib.sha256(e['after'].encode()).hexdigest()
 
 
 def decide(facts, policy=POLICY):
@@ -130,8 +154,8 @@ def decide(facts, policy=POLICY):
 
 
 class EligibleTests(unittest.TestCase):
-    def test_the_recipe_part_of_an_update_is_eligible_in_isolation(self):
-        """Only the recipe file: the release folder of a real update is the corte 2, so scenario 1 of D19-R1 is not reachable yet."""
+    def test_a_complete_update_of_each_node_unit_is_eligible(self):
+        """The recipe and the release folder of the new version (PINS, manifest, signature): the files of a real update."""
         for unit, old, new in (('nodejs24', '1.2.3', '1.2.4'), ('nodejs22', '2.3.4', '2.3.5')):
             with self.subTest(unit=unit):
                 result = decide(update(unit, old, new))
@@ -274,6 +298,108 @@ class HoldTests(unittest.TestCase):
             with self.subTest(slug=slug):
                 self.case(lambda f, slug=slug: f['checks'][0].update(app_slug=slug), 'CI_INCONCLUSIVE')
 
+    def release_path(self, facts, name):
+        return next(e['path'] for e in facts['files'] if e['path'].endswith('/' + name))
+
+    def release_entry_of(self, facts, name):
+        return next(e for e in facts['files'] if e['path'].endswith('/' + name))
+
+    def test_the_release_folder_files_are_exactly_the_three_of_the_new_version(self):
+        """Corte 2: nothing else of pipeline/release/ is a mechanical change (coverage, keys, verifier, old versions)."""
+        for rel in ('coverage/assessment.json', 'keys/PINNED', 'verify-release.sh', 'derive-binary-hash.sh', 'check-recipe-pins.sh',
+                    'README.md', 'v1.2.3/PINS', 'v1.2.4/SHASUMS256.txt.asc', 'v1.2.4/PINS.bak', 'v1.2.4/sub/PINS', 'v1.2.5/PINS'):
+            with self.subTest(rel=rel):
+                def extra(f, rel=rel):
+                    f['files'].append(release_entry(f'pipeline/release/nodejs24/{rel}', b'x'))
+                self.case(extra, 'FORBIDDEN_PATH')
+        self.case(lambda f: f['files'].append(release_entry('pipeline/release/nodejs22/v1.2.4/PINS', b'x')), 'FORBIDDEN_PATH')
+
+    def test_a_pr_that_lacks_a_file_of_the_contract_or_adds_one_it_lacks_is_held(self):
+        for name in ('PINS', 'SHASUMS256.txt', 'SHASUMS256.txt.sig'):
+            with self.subTest(missing=name):
+                self.case(lambda f, n=name: f['files'].remove(self.release_entry_of(f, n)), 'FILES_NOT_THE_CONTRACT')
+        self.case(lambda f: f['contract_files'].update({'pipeline/release/nodejs24/v1.2.4/extra': None}), 'FILES_NOT_THE_CONTRACT')
+        self.case(lambda f: f['contract_files'].pop(self.release_path(f, 'PINS')), 'FILES_NOT_THE_CONTRACT')
+
+    def test_the_release_files_must_be_the_bytes_the_contract_pins(self):
+        for name in ('PINS', 'SHASUMS256.txt'):
+            with self.subTest(name=name):
+                def tamper(f, n=name):
+                    e = self.release_entry_of(f, n)
+                    raw = base64.b64decode(e['after_b64']) + b'extra'
+                    e['after_b64'] = base64.b64encode(raw).decode()
+                    e['after_blob'] = hashlib.sha1(b'blob %d\0' % len(raw) + raw).hexdigest()
+                self.case(tamper, 'RELEASE_FILE_NOT_THE_CONTRACT')
+        def other_pin(f):
+            f['contract_files'][self.release_path(f, 'PINS')] = fake('another pins')
+        self.case(other_pin, 'RELEASE_FILE_NOT_THE_CONTRACT')
+
+    def test_the_signature_is_candidate_data_with_no_pin_but_it_must_be_a_real_added_file(self):
+        def other_signature(f):
+            e = self.release_entry_of(f, 'SHASUMS256.txt.sig')
+            raw = b'another signature file'
+            e['after_b64'] = base64.b64encode(raw).decode()
+            e['after_blob'] = hashlib.sha1(b'blob %d\0' % len(raw) + raw).hexdigest()
+        facts = update()
+        other_signature(facts)
+        self.assertEqual(decide(facts)['decision'], 'ELIGIBLE')
+        def empty(f):
+            e = self.release_entry_of(f, 'SHASUMS256.txt.sig')
+            e['after_b64'] = ''
+            e['after_blob'] = hashlib.sha1(b'blob 0\0').hexdigest()
+        self.case(empty, 'FILE_TOO_LARGE')
+
+    def test_a_release_file_must_be_added_as_a_regular_file_with_its_own_blob(self):
+        for change, code in ((lambda e: e.update(status='modified'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(status='removed'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(status='renamed'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(mode_before='100644'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(mode_after='100755'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(mode_after='120000'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(after_b64='not base64!'), 'FILE_TOO_LARGE'),
+                             (lambda e: e.update(after_b64=None), 'FILE_TOO_LARGE'),
+                             (lambda e: e.update(after_b64=base64.b64encode(b'x' * 200000).decode()), 'FILE_TOO_LARGE'),
+                             (lambda e: e.update(after_blob='0' * 40), 'BLOB_MISMATCH'),
+                             (lambda e: e.update(after_blob=None), 'BLOB_MISMATCH')):
+            for name in ('PINS', 'SHASUMS256.txt.sig'):
+                with self.subTest(code=code, name=name):
+                    facts = update()
+                    change(self.release_entry_of(facts, name))
+                    result = decide(facts)
+                    self.assertEqual((result['decision'], result['reasons'][0]['code']), ('HOLD', code), result)
+
+    def test_a_release_entry_with_the_shape_of_a_recipe_or_the_reverse_is_held(self):
+        facts = update()
+        e = self.release_entry_of(facts, 'PINS')
+        e.update(before=None, after='x', binary=False, truncated=False, before_blob='0' * 40)
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'FILES_INVALID')
+        facts = update()
+        facts['files'][0]['after_b64'] = 'eA=='
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'FILES_INVALID')
+        facts = update()
+        facts['files'][0] = release_entry(facts['files'][0]['path'], b'x')
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'FILES_INVALID')
+
+    def test_the_recipe_must_be_the_bytes_the_contract_pins(self):
+        facts = update()
+        facts['contract_files'][facts['files'][0]['path']] = fake('another recipe')
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'RECIPE_NOT_THE_CONTRACT')
+        facts = update()
+        facts['contract_files'][facts['files'][0]['path']] = None
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'RECIPE_NOT_THE_CONTRACT')
+
+    def test_the_contract_files_must_be_a_map_of_paths_to_hashes_or_nothing(self):
+        for value in (None, [], 'x', {}, {'a': 'short'}, {'a': 1}, {'a': 'F' * 64}):
+            with self.subTest(value=value):
+                facts = update()
+                facts['contract_files'] = value
+                self.assertEqual(decide(facts)['reasons'][0]['code'], 'FACTS_INVALID')
+
+    def test_a_proposal_for_a_unit_the_generator_contract_does_not_cover_is_held(self):
+        facts = update()
+        facts['proposal']['unit'] = 'go1-26'
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'UNIT_MISMATCH')
+
     def test_a_proposal_for_another_unit_is_held(self):
         self.case(lambda f: f['proposal'].update(unit='nodejs22'), 'UNIT_MISMATCH')
 
@@ -340,7 +466,7 @@ class HoldTests(unittest.TestCase):
 
     def test_versions_that_do_not_match_are_held(self):
         for change, code in (
-                (lambda f: f['proposal'].update(new_version='1.2.9'), 'EVIDENCE_INVALID'),
+                (lambda f: f['proposal'].update(new_version='1.2.9'), 'FORBIDDEN_PATH'),
                 (lambda f: f['proposal'].update(new_version=f['proposal']['old_version']), 'VERSION_NOT_NEWER'),
                 (lambda f: f['proposal'].update(new_version='1.2.2'), 'VERSION_NOT_NEWER'),
                 (lambda f: f['proposal'].update(new_version='1.0'), 'VERSION_INVALID'),
@@ -449,8 +575,8 @@ class HoldTests(unittest.TestCase):
             with self.subTest(code=code):
                 self.case(change, code)
         facts = update()
-        facts['files'] = [{**facts['files'][0], 'path': f'pipeline/melange/x{i}.yaml'} for i in range(5)]
-        facts['pr']['changed_files'] = 5
+        facts['files'] = [{**facts['files'][0], 'path': f'pipeline/melange/x{i}.yaml'} for i in range(9)]
+        facts['pr']['changed_files'] = 9
         self.hold(facts, 'FILES_INVALID')
 
     def test_facts_that_cannot_be_read_strictly_are_held(self):
