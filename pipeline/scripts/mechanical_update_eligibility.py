@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Verificador independente da elegibilidade de um PR mecânico (#218, D19-R1).
+
+Decide, só com dados, se um PR é uma atualização estritamente mecânica da rota A: ELIGIBLE ou HOLD.
+Não faz rede, não executa conteúdo do PR e não lê label, título, corpo nem autor. Falha fechada: qualquer
+dado ausente, de tipo inesperado ou ambíguo, e qualquer exceção, resulta em HOLD com o motivo.
+
+Quem chama (o workflow verificador do corte 2) entrega:
+
+- a política, lida da ``develop`` (nunca do head do PR), e o SHA-256 dos bytes lidos;
+- ``facts``: o PR (head, base, repositórios, estado), os arquivos alterados com o conteúdo antes e depois,
+  os check runs do head, o SHA vigente da ``develop`` e a ``evidence`` de origem, que o verificador montou
+  lendo o arquivo oficial de checksums e a assinatura do fornecedor. O gerador do PR não fornece nenhum
+  desses dados: o PR é conferido contra a evidência, não contra o que ele mesmo declara.
+
+O que a garantia cobre: o PR só troca, em arquivos da allowlist, linhas das espécies permitidas; cada linha
+alterada mantém a estrutura (só versão e hashes mudam); a versão nova é maior e vem da evidência; os hashes
+do tarball e do binário, por arquitetura, são exatamente os da evidência; as origens são os hosts da política;
+o check obrigatório passou no head; head e base são os vigentes. O que não cobre: a verdade da evidência (o
+corte 2 a produz com ``verify-release.sh``), a ausência de CVE (D46 e D41 entram como campos obrigatórios da
+evidência, não são calculados aqui) e o que acontece depois do merge.
+"""
+import hashlib
+import json
+import re
+from urllib.parse import urlsplit
+
+HEX64 = re.compile(r'[0-9a-f]{64}')
+VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
+KINDS = {
+    'version': re.compile(r'  version: "(?P<v>[0-9]+\.[0-9]+\.[0-9]+)"'),
+    'epoch': re.compile(r'  epoch: [0-9]+'),
+    'url': re.compile(r'  url: (?P<u>https://[^\s"\'#]+)'),
+    'uri': re.compile(r'      uri: (?P<u>https://[^\s"\'#]+)'),
+    'sha256': re.compile(r'      expected-sha256: (?P<h>[0-9a-f]{64})'),
+    'binary': re.compile(r'        (?P<a>x86_64|aarch64)\) expected=(?P<h>[0-9a-f]{64}) ;;'),
+    'comment': re.compile(r'\s*#.*'),
+}
+ARCH_OF_URI = (('-linux-x64.tar.xz', 'x86_64'), ('-linux-arm64.tar.xz', 'aarch64'))
+POLICY_KEYS = {'marker', 'schema_version', 'base_ref', 'required_checks', 'max_files', 'max_file_bytes',
+               'forbidden_prefixes', 'paths'}
+
+
+class Hold(Exception):
+    def __init__(self, code, detail=''):
+        super().__init__(code)
+        self.code, self.detail = code, detail
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def strict_json(raw, what):
+    def unique(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise Hold('POLICY_INVALID' if what == 'política' else 'FACTS_INVALID', f'chave duplicada {key}')
+            out[key] = value
+        return out
+    try:
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=unique,
+                          parse_constant=lambda v: (_ for _ in ()).throw(Hold('FACTS_INVALID', v)))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise Hold('POLICY_INVALID' if what == 'política' else 'FACTS_INVALID', f'{what} ilegível: {exc}') from exc
+
+
+def load_policy(raw):
+    policy = strict_json(raw, 'política')
+    ok = (isinstance(policy, dict) and set(policy) == POLICY_KEYS and policy['marker'] == 'mechanical-update-d19'
+          and policy['schema_version'] == 1 and type(policy['schema_version']) is int
+          and policy['base_ref'] == 'develop' and isinstance(policy['required_checks'], list)
+          and policy['required_checks'] and all(isinstance(c, str) and c for c in policy['required_checks'])
+          and all(type(policy[k]) is int and policy[k] > 0 for k in ('max_files', 'max_file_bytes'))
+          and isinstance(policy['forbidden_prefixes'], list) and isinstance(policy['paths'], dict)
+          and policy['paths'])
+    if not ok:
+        raise Hold('POLICY_INVALID', 'política fora do contrato')
+    for path, rule in policy['paths'].items():
+        if (not isinstance(rule, dict) or set(rule) != {'unit', 'parser', 'hosts', 'kinds'}
+                or rule['parser'] != 'node-melange' or not set(rule['kinds']) <= set(KINDS)
+                or not rule['hosts'] or any(path.startswith(p) for p in policy['forbidden_prefixes'])
+                or '..' in path or path.startswith('/') or '\\' in path):
+            raise Hold('POLICY_INVALID', f'caminho {path!r} fora do contrato')
+    return policy
+
+
+def version_tuple(text):
+    if not isinstance(text, str) or not VERSION.fullmatch(text):
+        raise Hold('VERSION_INVALID', repr(text))
+    return tuple(int(part) for part in text.split('.'))
+
+
+def host_ok(url, hosts):
+    parts = urlsplit(url)
+    if (parts.scheme != 'https' or parts.hostname not in hosts or parts.username or parts.password
+            or parts.port or parts.query or parts.fragment):
+        raise Hold('ORIGIN_NOT_ALLOWED', url)
+
+
+def pins(text):
+    """The version and the hashes of a node melange recipe, read in the one form the recipes use."""
+    found = {'version': [], 'tarball': {}, 'binary': {}}
+    arch = None
+    for line in text.splitlines():
+        if (m := KINDS['version'].fullmatch(line)):
+            found['version'].append(m['v'])
+        elif (m := KINDS['uri'].fullmatch(line)):
+            arch = next((a for suffix, a in ARCH_OF_URI if m['u'].endswith(suffix)), None)
+        elif (m := KINDS['sha256'].fullmatch(line)):
+            if arch in found['tarball']:
+                raise Hold('PINS_UNREADABLE', 'expected-sha256 repetido para a mesma arquitetura')
+            found['tarball'][arch], arch = m['h'], None
+        elif (m := KINDS['binary'].fullmatch(line)):
+            if m['a'] in found['binary']:
+                raise Hold('PINS_UNREADABLE', 'hash do binário repetido')
+            found['binary'][m['a']] = m['h']
+    if len(found['version']) != 1 or set(found['tarball']) != {'x86_64', 'aarch64'} or set(found['binary']) != {'x86_64', 'aarch64'}:
+        raise Hold('PINS_UNREADABLE', 'a receita não tem exatamente uma versão e os hashes das duas arquiteturas')
+    return found
+
+
+def normalize(line, version):
+    return HEX64.sub('{H}', line.replace(version, '{V}'))
+
+
+def check_file(policy, entry, proposal):
+    path = entry['path']
+    rule = policy['paths'][path]
+    if entry['status'] != 'modified' or entry['mode_before'] != '100644' or entry['mode_after'] != '100644':
+        raise Hold('FILE_NOT_MODIFIED_IN_PLACE', f'{path}: {entry["status"]}')
+    if entry['binary'] or entry['truncated']:
+        raise Hold('FILE_NOT_TEXT_OR_TRUNCATED', path)
+    before, after = entry['before'], entry['after']
+    if (not isinstance(before, str) or not isinstance(after, str)
+            or max(len(before), len(after)) > policy['max_file_bytes']):
+        raise Hold('FILE_TOO_LARGE', path)
+    old, new = proposal['old_version'], proposal['new_version']
+    old_lines, new_lines = before.splitlines(), after.splitlines()
+    if len(old_lines) != len(new_lines):
+        raise Hold('LINE_COUNT_CHANGED', path)
+    changed = 0
+    for number, (a, b) in enumerate(zip(old_lines, new_lines), 1):
+        if a == b:
+            continue
+        changed += 1
+        kind = next((k for k in rule['kinds'] if KINDS[k].fullmatch(a)), None)
+        if kind is None or not KINDS[kind].fullmatch(b):
+            raise Hold('LINE_KIND_NOT_ALLOWED', f'{path}:{number}')
+        if normalize(a, old) != normalize(b, new):
+            raise Hold('LINE_STRUCTURE_CHANGED', f'{path}:{number}')
+        if kind in ('url', 'uri'):
+            host_ok(KINDS[kind].fullmatch(b)['u'], rule['hosts'])
+    if not changed:
+        raise Hold('FILE_UNCHANGED', path)
+    return pins(after)
+
+
+def check_evidence(evidence, proposal):
+    ok = (isinstance(evidence, dict) and set(evidence) == {'version', 'tarball_sha256', 'binary_sha256', 'signature',
+                                                          'embedded_components', 'cve'}
+          and evidence['version'] == proposal['new_version'])
+    if not ok:
+        raise Hold('EVIDENCE_INVALID', 'evidência de origem fora do contrato ou de outra versão')
+    for key in ('tarball_sha256', 'binary_sha256'):
+        value = evidence[key]
+        if (not isinstance(value, dict) or set(value) != {'x86_64', 'aarch64'}
+                or not all(isinstance(h, str) and HEX64.fullmatch(h) for h in value.values())):
+            raise Hold('EVIDENCE_INVALID', key)
+    sig = evidence['signature']
+    if not isinstance(sig, dict) or set(sig) != {'verified', 'checksums_sha256'} or sig['verified'] is not True \
+            or not (isinstance(sig['checksums_sha256'], str) and HEX64.fullmatch(sig['checksums_sha256'])):
+        raise Hold('SIGNATURE_NOT_VERIFIED', 'assinatura ou arquivo de checksums oficial não comprovado')
+    emb = evidence['embedded_components']
+    if not isinstance(emb, dict) or set(emb) != {'changed', 'coverage'} or type(emb['changed']) is not bool:
+        raise Hold('COVERAGE_UNKNOWN', 'D41: componentes embutidos sem estado conhecido')
+    if emb['changed'] and not (isinstance(emb['coverage'], dict) and emb['coverage'].get('result') == 'COVERED'
+                               and isinstance(emb['coverage'].get('assessment_sha256'), str)
+                               and HEX64.fullmatch(emb['coverage']['assessment_sha256'])):
+        raise Hold('COVERAGE_MISSING', 'D41: componentes embutidos mudaram sem avaliação de cobertura')
+    cve = evidence['cve']
+    if not isinstance(cve, dict) or set(cve) != {'regression_check', 'regressions'} \
+            or cve['regression_check'] != 'DONE' or cve['regressions'] != []:
+        raise Hold('CVE_REGRESSION', 'D46: verificação de regressão ausente ou com regressões')
+
+
+def check_checks(policy, checks, head_sha):
+    if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
+        raise Hold('CI_INCONCLUSIVE', 'check runs ilegíveis')
+    on_head = [c for c in checks if c.get('head_sha') == head_sha]
+    if len(on_head) != len(checks):
+        raise Hold('CI_INCONCLUSIVE', 'check run de outro SHA')
+    for name in policy['required_checks']:
+        runs = [c for c in on_head if c.get('name') == name]
+        if len(runs) != 1:
+            raise Hold('CI_INCONCLUSIVE', f'{name}: {len(runs)} execuções no head')
+    for c in on_head:
+        if c.get('status') != 'completed':
+            raise Hold('CI_INCONCLUSIVE', f'{c.get("name")}: {c.get("status")}')
+        if c.get('conclusion') != 'success':
+            raise Hold('CI_FAILED', f'{c.get("name")}: {c.get("conclusion")}')
+
+
+def check_pr(policy, pr):
+    keys = {'number', 'state', 'draft', 'merged', 'base_ref', 'head_sha', 'base_sha', 'develop_sha',
+            'head_repo_id', 'base_repo_id'}
+    if not isinstance(pr, dict) or set(pr) != keys:
+        raise Hold('FACTS_INVALID', 'PR fora do contrato')
+    sha = re.compile(r'[0-9a-f]{40}')
+    if not all(isinstance(pr[k], str) and sha.fullmatch(pr[k]) for k in ('head_sha', 'base_sha', 'develop_sha')) \
+            or type(pr['number']) is not int or pr['number'] < 1:
+        raise Hold('FACTS_INVALID', 'SHAs ou número do PR')
+    if pr['state'] != 'open' or pr['merged'] is not False or pr['draft'] is not False:
+        raise Hold('PR_NOT_OPEN', f'state={pr["state"]} draft={pr["draft"]} merged={pr["merged"]}')
+    if pr['base_ref'] != policy['base_ref']:
+        raise Hold('BASE_REF_DIFFERENT', pr['base_ref'])
+    if pr['head_repo_id'] != pr['base_repo_id'] or type(pr['head_repo_id']) is not int:
+        raise Hold('HEAD_FROM_ANOTHER_REPOSITORY', 'fork ou repositório desconhecido')
+    if pr['base_sha'] != pr['develop_sha']:
+        raise Hold('BASE_NOT_CURRENT', 'a base do PR não é a develop vigente')
+
+
+def decide(policy_raw, facts_raw):
+    """The decision for one PR. Never raises: every failure is a HOLD with its code."""
+    result = {'decision': 'HOLD', 'reasons': [], 'policy_sha256': sha256(policy_raw), 'facts_sha256': sha256(facts_raw)}
+    try:
+        policy = load_policy(policy_raw)
+        facts = strict_json(facts_raw, 'fatos')
+        if not isinstance(facts, dict) or set(facts) != {'pr', 'files', 'checks', 'proposal', 'evidence'}:
+            raise Hold('FACTS_INVALID', 'fatos fora do contrato')
+        pr = facts['pr']
+        check_pr(policy, pr)
+        result.update(pr=pr['number'], head_sha=pr['head_sha'], base_sha=pr['base_sha'])
+        proposal = facts['proposal']
+        if not isinstance(proposal, dict) or set(proposal) != {'unit', 'old_version', 'new_version'}:
+            raise Hold('FACTS_INVALID', 'proposta fora do contrato')
+        if not version_tuple(proposal['new_version']) > version_tuple(proposal['old_version']):
+            raise Hold('VERSION_NOT_NEWER', f'{proposal["old_version"]} -> {proposal["new_version"]}')
+        files = facts['files']
+        if not isinstance(files, list) or not files or len(files) > policy['max_files'] \
+                or not all(isinstance(f, dict) and set(f) == {'path', 'status', 'mode_before', 'mode_after', 'binary',
+                                                              'truncated', 'before', 'after'} for f in files):
+            raise Hold('FILES_INVALID', 'lista de arquivos vazia, grande ou fora do contrato')
+        paths = [f['path'] for f in files]
+        if len(set(paths)) != len(paths):
+            raise Hold('FILES_INVALID', 'caminho repetido')
+        for path in paths:
+            if not isinstance(path, str) or any(path.startswith(p) for p in policy['forbidden_prefixes']):
+                raise Hold('FORBIDDEN_PATH', str(path))
+            if path not in policy['paths']:
+                raise Hold('OUTSIDE_ALLOWLIST', path)
+            if policy['paths'][path]['unit'] != proposal['unit']:
+                raise Hold('UNIT_MISMATCH', path)
+        check_evidence(facts['evidence'], proposal)
+        for entry in files:
+            new_pins = check_file(policy, entry, proposal)
+            if new_pins['version'] != [proposal['new_version']]:
+                raise Hold('VERSION_MISMATCH', entry['path'])
+            if new_pins['tarball'] != facts['evidence']['tarball_sha256'] \
+                    or new_pins['binary'] != facts['evidence']['binary_sha256']:
+                raise Hold('HASH_MISMATCH', entry['path'])
+        check_checks(policy, facts['checks'], pr['head_sha'])
+        result.update(decision='ELIGIBLE', unit=proposal['unit'], old_version=proposal['old_version'],
+                      new_version=proposal['new_version'], files=sorted(paths),
+                      checks=sorted((c['name'], c['conclusion']) for c in facts['checks']))
+    except Hold as hold:
+        result['reasons'].append({'code': hold.code, 'detail': hold.detail})
+    except Exception as exc:  # fail closed on any state the code did not foresee
+        result['reasons'].append({'code': 'UNEXPECTED_STATE', 'detail': type(exc).__name__})
+    return result
