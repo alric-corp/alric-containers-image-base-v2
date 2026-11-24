@@ -137,6 +137,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 import traceback
 
@@ -214,6 +215,14 @@ DEFAULT_MAX_BASELINE_AGE_DAYS = 80
 # them (the catalog CLI, or the two calls of an artifact download), and the deadline plus it stays inside the step.
 DEFAULT_DEADLINE_SECONDS = 600
 OVERSHOOT_SECONDS = max(catalog_unit.CLI_TIMEOUT, adapter.CLIENT_TIMEOUT * 2)
+# The TOTAL time of one read (#239 cut 3c-1c). The timeout of the HTTP client (``CLIENT_TIMEOUT``) is per operation of the socket
+# (connect, each receive), so a server that sends a byte now and then keeps one read alive for ever. One read of the service
+# (a GET of the reader) is given ``READ_SECONDS`` in all, and one artifact download (two calls) ``DOWNLOAD_SECONDS``; neither
+# is given more than what is left of the deadline of the evaluation, so no HTTP read outlives the deadline. The read that
+# runs out of time is abandoned (its thread is a daemon and its late answer is dropped): it is an unread answer, which the
+# layers above turn into a HOLD, and, when the deadline was what limited it, the record says ``EVALUATION_DEADLINE``.
+READ_SECONDS = adapter.CLIENT_TIMEOUT
+DOWNLOAD_SECONDS = adapter.CLIENT_TIMEOUT * 2
 BOUNDS = {'expected_interval_minutes': (5, 10080), 'window_hours': (1, 168), 'max_units': (1, 16),
           'max_cycle_runs_per_day': (1, 48), 'max_requests': (20, 1000), 'deadline_seconds': (60, 600),
           'max_baseline_age_days': (1, RETENTION_DAYS - 1),
@@ -239,6 +248,8 @@ PROVES = ('the files of the build of the unit (recipes, included files, melange 
 VERDICT_DOES_NOT_PROVE = (
     'STRUCTURAL_ONLY is not NO_CHANGE: a unit listed as structural has no decision, and a green run does not say it is unchanged',
     'a green run is not "nothing to do": only ELIGIBLE says a cycle is needed, and only for the units it lists',
+    'a unit listed in eligible under a HOLD verdict is information, not an order: the mutable path of 3c-3 acts only on a verdict '
+    'whose decision is ELIGIBLE (eligible_not_actionable lists the units that were ELIGIBLE and are not actionable)',
     'DEFERRED is not NO_CHANGE and not ELIGIBLE: a deferred unit was not decided and nothing was started for it; the next '
     'evaluation decides it, and a run in flight older than the declared limit is a red HOLD (CYCLE_STUCK, ACTIVE_RUN_STUCK)',
     'that the table of structural pairs is complete for the future: a pair (unit, code) that is not in it is the red HOLD '
@@ -275,6 +286,10 @@ class DeadlineExceeded(Exception):
     """The clock deadline of the evaluation was reached: no read is made past it."""
 
 
+class ReadTimeout(TimeoutError):
+    """One read took longer, in all, than the time it was given (the client's own timeout is per socket operation)."""
+
+
 # ---- the clock deadline ----------------------------------------------------------------------------
 
 class Deadline:
@@ -299,6 +314,47 @@ class Deadline:
 
     def elapsed(self):
         return max(0, int(self._clock() - self.started))
+
+    def allowance(self, cap):
+        """The seconds a read may take: ``cap``, or what is left of the deadline when that is less. Past the deadline: refused."""
+        left = self.end - self._clock()
+        if left <= 0:
+            self.hit = True
+            raise DeadlineExceeded('the clock deadline of the evaluation was reached')
+        return min(cap, left)
+
+
+def bounded(call, seconds):
+    """``call()`` with a TOTAL time limit: its result or its own exception, or ``ReadTimeout`` when it is still running after
+    ``seconds``. The call runs in a daemon thread that is abandoned on a timeout (a GET has no side effect here)."""
+    outcome = {}
+
+    def work():
+        try:
+            outcome['value'] = call()
+        except BaseException as error:  # handed to the caller, never lost
+            outcome['error'] = error
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        raise ReadTimeout(f'the read took longer than {seconds:g} s in all')
+    if 'error' in outcome:
+        raise outcome['error']
+    return outcome['value']
+
+
+def bounded_by(deadline, cap, call):
+    """``call()`` for at most ``cap`` seconds in all and never past the deadline (``None``: no deadline). When the deadline is
+    what ran out, the deadline is marked ``hit`` and ``DeadlineExceeded`` is raised, so the record says it."""
+    seconds = cap if deadline is None else deadline.allowance(cap)
+    try:
+        return bounded(call, seconds)
+    except ReadTimeout:
+        if deadline is not None and seconds < cap:
+            deadline.hit = True
+            raise DeadlineExceeded('the clock deadline of the evaluation was reached while a read was in flight') from None
+        raise
 
 
 # ---- the table of the known structural pairs ----------------------------------------------------------
@@ -343,9 +399,9 @@ class CountingReader:
     """The reader of the evaluation: one GET at a time, counted, refused past the limit and past the deadline. It has
     no other method."""
 
-    def __init__(self, reader, limit, deadline=None):
+    def __init__(self, reader, limit, deadline=None, read_seconds=None):
         self._reader, self.limit, self.made, self.exceeded = reader, limit, 0, False
-        self.deadline = deadline
+        self.deadline, self.read_seconds = deadline, read_seconds
 
     def get(self, path, query):
         if self.deadline is not None and self.deadline.reached():
@@ -354,19 +410,21 @@ class CountingReader:
             self.exceeded = True
             raise BudgetExceeded('the requests of the evaluation reached the limit')
         self.made += 1
-        return self._reader.get(path, query)
+        return bounded_by(self.deadline, READ_SECONDS if self.read_seconds is None else self.read_seconds,
+                          lambda: self._reader.get(path, query))
 
 
 class DeadlineFetcher:
     """The artifact download of the runner (GET only), refused past the deadline."""
 
-    def __init__(self, fetcher, deadline):
-        self._fetcher, self._deadline = fetcher, deadline
+    def __init__(self, fetcher, deadline, download_seconds=None):
+        self._fetcher, self._deadline, self._download_seconds = fetcher, deadline, download_seconds
 
     def artifact_zip(self, repository, artifact_id):
         if self._deadline.reached():
             raise DeadlineExceeded('the clock deadline of the evaluation was reached')
-        return self._fetcher.artifact_zip(repository, artifact_id)
+        return bounded_by(self._deadline, DOWNLOAD_SECONDS if self._download_seconds is None else self._download_seconds,
+                          lambda: self._fetcher.artifact_zip(repository, artifact_id))
 
 
 def deadline_ask(ask, deadline):
@@ -526,7 +584,7 @@ def unexpected_record(context, sha, now, params, error, deadline=None):
     record['budget']['requests'] = {'made': None, 'limit': params['max_requests']}
     hold = {'unit': None, 'code': 'UNEXPECTED_ERROR'}   # written by hand: nothing of the evaluation that failed is used
     record['verdict'] = {'decision': 'HOLD', 'counts': {name: 0 for name in DECISIONS}, 'holds': [dict(hold)], 'eligible': [],
-                         'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
+                         'eligible_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
                          'structural_cleared': [], 'structural_not_evaluated': [], 'baselines_aging': [],
                          'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
     return record
@@ -1054,7 +1112,8 @@ class Evaluation:
     def _verdict(units, holds, table=None, decided=True):
         """The verdict of the evaluation. Three kinds of outcome are kept apart and written down:
 
-        * ``eligible``: the units a cycle is needed for;
+        * ``eligible``: the units a cycle is needed for. Under a HOLD verdict they are named but are not actionable
+          (``eligible_not_actionable``): the mutable path of 3c-3 acts only when the verdict's decision is ELIGIBLE;
         * ``deferred``: the units that wait for a run in flight (nothing is started for them now, the run is green);
         * ``structural``: the HOLDs whose code is in ``STRUCTURAL_CODES`` (known, closed, informative only);
         * ``indeterminate``: every other HOLD, of a unit or of the evaluation (an unread answer, an ambiguous history, a
@@ -1101,7 +1160,8 @@ class Evaluation:
             decision = 'NO_CHANGE'
         aging = [{'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days']} for unit in units
                  if unit.get('baseline_aging')]
-        return {'decision': decision, 'counts': counts, 'holds': failed, 'eligible': eligible, 'deferred': deferred,
+        return {'decision': decision, 'counts': counts, 'holds': failed, 'eligible': eligible,
+                'eligible_not_actionable': list(eligible) if decision == 'HOLD' else [], 'deferred': deferred,
                 'structural': structural,
                 'indeterminate': indeterminate, 'structural_codes': list(STRUCTURAL_CODES), 'structural_cleared': cleared,
                 'structural_not_evaluated': not_evaluated, 'baselines_aging': aging,

@@ -33,6 +33,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -337,7 +338,7 @@ class RealRunsTests(unittest.TestCase):
         self.assertEqual(record['gates']['ci'], {'state': 'OK', 'code': None, 'run': 45290582452})
         self.assertEqual(record['verdict'], {
             'decision': 'NO_CHANGE', 'counts': {'NO_CHANGE': 1, 'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': 0}, 'holds': [],
-            'eligible': [], 'deferred': [], 'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'],
+            'eligible': [], 'eligible_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'],
             'structural_cleared': [], 'structural_not_evaluated': [{'unit': unit, 'code': code} for unit, code in REAL_PAIRS],
             'baselines_aging': [], 'does_not_prove': list(schedule.VERDICT_DOES_NOT_PROVE)})
 
@@ -2081,6 +2082,141 @@ class StructuralTableTests(unittest.TestCase):
         evaluate(sim, UNITS)
         self.assertFalse([call for call in sim.calls if 'cycle-schedule-structural' in call[1]])    # no GET of it: the checkout only
 
+
+
+class EvidenceTests(unittest.TestCase):
+    """What the record says it does not prove, and the total time of a read (#239 cut 3c-1c, item 4a and 4b)."""
+
+    @staticmethod
+    def unit(name, decision, code=None):
+        return {'unit': name, 'decision': decision, 'code': code or decision}
+
+    def test_an_eligible_unit_under_a_hold_verdict_is_named_and_the_record_says_it_is_not_actionable(self):
+        verdict = schedule.Evaluation._verdict([self.unit('a', 'ELIGIBLE'), self.unit('b', 'HOLD', 'FACTS_NOT_READ')], [], TABLE_AB)
+        self.assertEqual((verdict['decision'], verdict['eligible'], verdict['eligible_not_actionable']), ('HOLD', ['a'], ['a']))
+        text = ' '.join(verdict['does_not_prove'])
+        self.assertIn('acts only on a verdict whose decision is ELIGIBLE', text)
+        ready = schedule.Evaluation._verdict([self.unit('a', 'ELIGIBLE'), self.unit('b', 'HOLD', 'NO_BASELINE')], [], TABLE_AB)
+        self.assertEqual((ready['decision'], ready['eligible'], ready['eligible_not_actionable']), ('ELIGIBLE', ['a'], []))
+        for units, holds in (([self.unit('a', 'NO_CHANGE')], []), ([self.unit('a', 'DEFERRED', 'CYCLE_IN_FLIGHT')], []),
+                             ([self.unit('a', 'HOLD', 'NO_BASELINE')], [])):
+            self.assertEqual(schedule.Evaluation._verdict(units, holds, TABLE_AB)['eligible_not_actionable'], [])
+        gate = schedule.Evaluation._verdict([self.unit('a', 'ELIGIBLE')], [{'unit': None, 'code': 'DEVELOP_CI_NOT_GREEN'}], TABLE_AB)
+        self.assertEqual((gate['decision'], gate['eligible_not_actionable']), ('HOLD', ['a']))
+        # the same, end to end: the real eligible unit beside one that is not in the catalog
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        record = evaluate(sim, ('python3-13', 'no-such-unit'), sha=NEW)
+        self.assertEqual((record['verdict']['decision'], record['verdict']['eligible_not_actionable']), ('HOLD', ['python3-13']))
+        self.assertEqual(record['verdict']['eligible'], ['python3-13'])
+
+    # -- the total time of a read
+    def test_a_read_that_never_answers_is_abandoned_after_its_total_time_with_a_read_timeout(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class Hangs:
+            def get(self, path, query):
+                release.wait(30)
+                return 200, {}
+        reader = schedule.CountingReader(Hangs(), 10, None, read_seconds=0.05)
+        started = time.monotonic()
+        with self.assertRaises(schedule.ReadTimeout):
+            reader.get('/x', {})
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertTrue(issubclass(schedule.ReadTimeout, TimeoutError))
+        self.assertEqual(reader.made, 1)
+
+    def test_a_server_that_drips_bytes_is_cut_by_the_total_time_not_by_the_time_of_each_operation(self):
+        class Drips:
+            def get(self, path, query):
+                for _ in range(10):          # every operation is quick (0.01 s), the whole read is not (0.1 s)
+                    time.sleep(0.01)
+                return 200, {'late': True}
+        with self.assertRaises(schedule.ReadTimeout):
+            schedule.CountingReader(Drips(), 10, None, read_seconds=0.05).get('/x', {})
+        self.assertEqual(schedule.CountingReader(Drips(), 10, None, read_seconds=5).get('/x', {}), (200, {'late': True}))
+
+    def test_a_read_that_answers_or_fails_by_itself_passes_through_unchanged(self):
+        class Answers:
+            def get(self, path, query):
+                return 404, {'message': 'Not Found'}
+
+        class Fails:
+            def get(self, path, query):
+                raise OSError('lost')
+        self.assertEqual(schedule.CountingReader(Answers(), 10, None, read_seconds=5).get('/x', {}), (404, {'message': 'Not Found'}))
+        with self.assertRaises(OSError):
+            schedule.CountingReader(Fails(), 10, None, read_seconds=5).get('/x', {})
+        self.assertEqual(schedule.bounded(lambda: 7, 1), 7)
+
+    def test_a_read_is_never_given_more_than_what_is_left_of_the_deadline_and_the_deadline_is_marked_hit(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class Hangs:
+            def get(self, path, query):
+                release.wait(30)
+        deadline = schedule.Deadline(time.time, 0.1)       # a real clock: the read is cut when the DEADLINE ends, long before 30 s
+        reader = schedule.CountingReader(Hangs(), 10, deadline, read_seconds=30)
+        started = time.monotonic()
+        with self.assertRaises(schedule.DeadlineExceeded):
+            reader.get('/x', {})
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertTrue(deadline.hit)
+        clock = Clock()
+        simulated = schedule.Deadline(clock, 100)
+        self.assertEqual(simulated.allowance(60), 60)       # the cap when the deadline leaves more ...
+        clock.now += 70
+        self.assertEqual(simulated.allowance(60), 30)       # ... what is left when it leaves less
+        clock.now += 30
+        with self.assertRaises(schedule.DeadlineExceeded):
+            simulated.allowance(60)
+        self.assertTrue(simulated.hit)
+
+    def test_a_download_has_its_own_total_time_inside_the_deadline(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class Hangs:
+            def artifact_zip(self, repository, identifier):
+                release.wait(30)
+                return b'zip'
+        with self.assertRaises(schedule.ReadTimeout):
+            schedule.DeadlineFetcher(Hangs(), schedule.Deadline(time.time, 600), download_seconds=0.05).artifact_zip(R, 1)
+        deadline = schedule.Deadline(time.time, 0.1)
+        with self.assertRaises(schedule.DeadlineExceeded):
+            schedule.DeadlineFetcher(Hangs(), deadline, download_seconds=30).artifact_zip(R, 1)
+        self.assertTrue(deadline.hit)
+        sim = Sim()
+        sim.zips[7] = b'zip'
+        self.assertEqual(schedule.DeadlineFetcher(sim, schedule.Deadline(time.time, 600), download_seconds=5).artifact_zip(R, 7), b'zip')
+
+    def test_the_declared_times_are_the_client_timeout_for_a_read_and_twice_it_for_a_download(self):
+        self.assertEqual((schedule.READ_SECONDS, schedule.DOWNLOAD_SECONDS), (schedule.adapter.CLIENT_TIMEOUT,
+                                                                             schedule.adapter.CLIENT_TIMEOUT * 2))
+
+    def test_a_hanging_service_ends_the_whole_evaluation_with_a_record_inside_the_deadline(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        sim = Sim()
+        original = sim.get
+
+        def get(path, query):
+            if path == f'/repos/{R}/branches/develop':
+                release.wait(30)
+            return original(path, query)
+        sim.get = get
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(schedule, 'READ_SECONDS', 0.05):
+            out, err = io.StringIO(), io.StringIO()
+            arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units='python3-13')
+            started = time.monotonic()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = schedule.main(arguments, environ=ENVIRON, reader=sim, fetcher=sim, ask=ask)
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(code, 3)
+        self.assertEqual((record['gates']['stop']['code'], record['verdict']['decision']), ('DEVELOP_NOT_READ', 'HOLD'))
 
 
 if __name__ == '__main__':

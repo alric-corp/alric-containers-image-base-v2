@@ -1737,6 +1737,11 @@ class MisreadListings:
         return self._real(path, query)
 
 
+def untimed(listings):
+    """The notes of the listings without the hour of each reading (the runner of these tests has the real clock)."""
+    return [{key: value for key, value in note.items() if key != 'at'} for note in listings]
+
+
 def inconsistent(query):
     """What the listing of active runs may answer in the middle of a change: a total with no row (read: not to its end)."""
     return 200, {'total_count': 1, 'workflow_runs': []}
@@ -1788,8 +1793,10 @@ class DestinationSettlesTests(unittest.TestCase):
         waited = record['destination_waits']
         self.assertEqual(len(waited), 1)
         self.assertEqual((waited[0]['stage'], waited[0]['waits'], waited[0]['wait_seconds']), ('independent_read', 1, 10))
-        self.assertEqual(waited[0]['readings'], [{'outcome': 'DESTINATION_UNKNOWN', 'active_runs': [], 'listings': [
-            {'status': 'in_progress', 'page': 1, 'http': 200, 'total_count': 1, 'rows': 0, 'without_path': 0}]}])
+        self.assertEqual(untimed(waited[0]['readings'][0]['listings']), [
+            {'status': 'in_progress', 'page': 1, 'http': 200, 'total_count': 1, 'rows': 0, 'without_path': 0}])
+        self.assertEqual({key: value for key, value in waited[0]['readings'][0].items() if key != 'listings'},
+                         {'outcome': 'DESTINATION_UNKNOWN', 'active_runs': []})
         self.assertIn('reading it again in 10 s (1 of 3)', out)
         self.assertEqual(written, record)
 
@@ -1806,7 +1813,7 @@ class DestinationSettlesTests(unittest.TestCase):
                 misses = MisreadListings(github, answer, 1)
                 _, _, record, _, _, _ = self.cycle(github, arm=misses.arm)
                 self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
-                self.assertEqual(record['destination_waits'][0]['readings'][0]['listings'], [listing])
+                self.assertEqual(untimed(record['destination_waits'][0]['readings'][0]['listings']), [listing])
                 self.assertEqual(len(github.dispatches), 7)
 
     def test_a_group_that_stays_unreadable_holds_after_three_waits_without_a_dispatch_and_says_what_each_listing_answered(self):
@@ -1820,8 +1827,8 @@ class DestinationSettlesTests(unittest.TestCase):
         self.assertEqual((destination['waits'], destination['wait_seconds'], len(destination['readings'])), (3, 10, 4))
         for reading in destination['readings']:
             self.assertEqual(reading['outcome'], 'DESTINATION_UNKNOWN')
-            self.assertEqual(reading['listings'], [{'status': 'in_progress', 'page': 1, 'http': 200, 'total_count': 1,
-                                                    'rows': 0, 'without_path': 0}])
+            self.assertEqual(untimed(reading['listings']), [{'status': 'in_progress', 'page': 1, 'http': 200, 'total_count': 1,
+                                                             'rows': 0, 'without_path': 0}])
         self.assertEqual(record['stages'][-1]['dispatch_outcome'], 'DESTINATION_UNKNOWN')
         self.assertNotIn('destination_waits', record)
         self.assertEqual(written, record)
@@ -1953,6 +1960,87 @@ class DestinationSettlesTests(unittest.TestCase):
         self.assertEqual(record['hold']['code'], 'REJECTED')
         destination = record['hold']['evidence']['destination']
         self.assertEqual((destination['waits'], destination['readings'][0]['outcome']), (1, 'DESTINATION_UNKNOWN'))
+
+    # -- cut 3c-1c, item 4c: when each listing was read, and the rate limit of its answer
+    def test_every_listing_of_the_evidence_says_when_it_was_read_in_utc(self):
+        github = FakeGitHub()
+        misses = MisreadListings(github, inconsistent, 10 ** 6)
+        _, _, record, _, _, _ = self.cycle(github, arm=misses.arm)
+        listings = [note for reading in record['hold']['evidence']['destination']['readings'] for note in reading['listings']]
+        self.assertEqual(len(listings), 4)
+        for note in listings:
+            self.assertRegex(note['at'], r'^20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z$')
+        self.assertEqual([note['at'] for note in listings], sorted(note['at'] for note in listings))     # in the order they were read
+
+    def test_the_notes_carry_the_hour_from_the_clock_given_and_the_rate_numbers_only_when_the_reader_has_them(self):
+        github = FakeGitHub()
+        notes = runner.ListingNotes(github, R, clock=lambda: 1_700_000_000)
+        notes.get(f'/repos/{R}/actions/runs', {'status': 'queued', 'per_page': 100, 'page': 1})
+        self.assertEqual(notes.take(), [{'status': 'queued', 'page': 1, 'http': 200, 'total_count': 0, 'rows': 0, 'without_path': 0,
+                                         'at': '2023-11-14T22:13:20Z'}])
+        github.last_rate = {'remaining': 4999, 'reset': 1_700_003_600}
+        notes.get(f'/repos/{R}/actions/runs', {'status': 'queued', 'per_page': 100, 'page': 1})
+        self.assertEqual(notes.take()[0]['rate'], {'remaining': 4999, 'reset': 1_700_003_600})
+        github.get = lambda path, query: (_ for _ in ()).throw(TimeoutError('slow'))
+        github.last_rate = None
+        with self.assertRaises(TimeoutError):
+            notes.get(f'/repos/{R}/actions/runs', {'status': 'queued', 'page': 2})
+        self.assertEqual(notes.take(), [{'status': 'queued', 'page': 2, 'error': 'TimeoutError', 'at': '2023-11-14T22:13:20Z'}])
+
+    def test_the_real_reader_keeps_the_two_rate_limit_numbers_of_each_answer_and_nothing_else_of_the_headers(self):
+        class Response:
+            def __init__(self, headers):
+                self.status, self.headers = 200, headers
+
+            def read(self, limit=None):
+                return b'{"total_count": 0, "workflow_runs": []}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *arguments):
+                return False
+        answers = [Response({'X-GitHub-Api-Version-Selected': adapter.API_VERSION, 'X-RateLimit-Remaining': '4321',
+                             'X-RateLimit-Reset': '1700003600', 'X-RateLimit-Limit': '5000', 'Set-Cookie': 'secret=1'}),
+                   Response({'X-GitHub-Api-Version-Selected': adapter.API_VERSION}),
+                   Response({'X-GitHub-Api-Version-Selected': adapter.API_VERSION, 'X-RateLimit-Remaining': 'many',
+                             'X-RateLimit-Reset': '-1'})]
+        sent = []
+
+        def opener(request, timeout=None):
+            sent.append((request.get_method(), request.full_url, timeout))
+            return answers[len(sent) - 1]
+        reader = runner.RateReader(opener=opener, credential=lambda: 'token')
+        self.assertIsNone(reader.last_rate)
+        self.assertEqual(reader.get(f'/repos/{R}/actions/runs', {'status': 'queued'}), (200, {'total_count': 0, 'workflow_runs': []}))
+        self.assertEqual(reader.last_rate, {'remaining': 4321, 'reset': 1700003600})        # numbers only: no cookie, no limit text
+        reader.get(f'/repos/{R}/actions/runs', {})
+        self.assertIsNone(reader.last_rate)                                                  # an answer without the headers
+        reader.get(f'/repos/{R}/actions/runs', {})
+        self.assertIsNone(reader.last_rate)                                                  # headers that are not numbers
+        self.assertEqual({method for method, _, _ in sent}, {'GET'})                         # it reads, and only reads
+        self.assertEqual({timeout for _, _, timeout in sent}, {adapter.CLIENT_TIMEOUT})
+
+    def test_the_real_reader_keeps_the_rate_numbers_of_an_http_error_too_and_raises_as_before(self):
+        from email.message import Message
+        from urllib.error import HTTPError
+        headers = Message()
+        headers['X-RateLimit-Remaining'] = '0'
+        headers['X-RateLimit-Reset'] = '1700003600'
+
+        def opener(request, timeout=None):
+            raise HTTPError(request.full_url, 403, 'rate limited', headers, io.BytesIO(b'{"message": "rate limit"}'))
+        reader = runner.RateReader(opener=opener, credential=lambda: 'token')
+        with self.assertRaises(adapter.ClientError):   # an answer without the REST version asked for is refused, as before
+            reader.get(f'/repos/{R}/actions/runs', {})
+        self.assertEqual(reader.last_rate, {'remaining': 0, 'reset': 1700003600})
+
+    def test_the_real_reader_is_the_adapter_reader_and_the_cycle_uses_it_by_default(self):
+        self.assertTrue(issubclass(runner.RateReader, adapter.HttpReader))
+        self.assertEqual({name for name in vars(runner.RateReader) if not name.startswith('__')}, {'last_rate'})   # only the numbers are new
+        source = (ROOT / 'pipeline/scripts/cycle_runner.py').read_text(encoding='utf-8')
+        self.assertIn('reader=reader if reader is not None else RateReader()', source)
+        self.assertNotIn('adapter.HttpReader()', source)
 
     def test_the_notes_of_the_listings_read_only_and_change_no_answer(self):
         github = FakeGitHub()
