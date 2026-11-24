@@ -58,6 +58,17 @@ CONTEXT = {'event': 'workflow_dispatch', 'repository': R, 'ref': 'refs/heads/dev
 ENVIRON = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REPOSITORY': R, 'GITHUB_REF': 'refs/heads/develop',
            'GITHUB_WORKFLOW_REF': CONTEXT['workflow_ref'], 'GITHUB_SHA': HEAD, 'GITHUB_RUN_ID': RUN,
            'GITHUB_RUN_ATTEMPT': '1'}
+# The decision record of the first real run of the evaluator (cycle-schedule.yml, run 45306985734, develop dc0f751d): the
+# decision of each unit and the HOLDs of its verdict, as the artifact of that run has them. The verdict was HOLD (exit 3).
+REAL_DECISION = {
+    'units': (('dotnet10', 'HOLD', 'ROUTE_GATE_REFUSED'), ('go1-25', 'HOLD', 'NO_BASELINE'), ('go1-26', 'HOLD', 'NO_BASELINE'),
+              ('java21', 'HOLD', 'NO_BASELINE'), ('java25', 'HOLD', 'NO_BASELINE'), ('nodejs22', 'HOLD', 'ROUTE_GATE_REFUSED'),
+              ('nodejs24', 'HOLD', 'NO_BASELINE'), ('python3-13', 'NO_CHANGE', 'NO_CHANGE'), ('python3-14', 'HOLD', 'NO_BASELINE')),
+    'holds': ({'code': 'ROUTE_GATE_REFUSED', 'unit': 'dotnet10'}, {'code': 'NO_BASELINE', 'unit': 'go1-25'},
+              {'code': 'NO_BASELINE', 'unit': 'go1-26'}, {'code': 'NO_BASELINE', 'unit': 'java21'},
+              {'code': 'NO_BASELINE', 'unit': 'java25'}, {'code': 'ROUTE_GATE_REFUSED', 'unit': 'nodejs22'},
+              {'code': 'NO_BASELINE', 'unit': 'nodejs24'}, {'code': 'NO_BASELINE', 'unit': 'python3-14'}),
+    'counts': {'ELIGIBLE': 0, 'HOLD': 8, 'NO_CHANGE': 1}}
 PARAMS = {'expected_interval_seconds': 86400, 'window_seconds': 86400, 'max_units': 9, 'max_cycle_runs_per_day': 12,
           'max_requests': 1000, 'max_active_units': 8}
 FRAMEWORK = 'pipeline/frameworks/python3-13.yaml'
@@ -292,8 +303,10 @@ class RealRunsTests(unittest.TestCase):
         self.assertEqual(unit['baseline']['build_sha'], HEAD)
         self.assertEqual(unit['baseline']['basis'], unit['basis'])
         self.assertEqual(record['gates']['ci'], {'state': 'OK', 'code': None, 'run': 45290582452})
-        self.assertEqual(record['verdict'], {'decision': 'NO_CHANGE', 'counts': {'NO_CHANGE': 1, 'ELIGIBLE': 0, 'HOLD': 0},
-                                             'holds': []})
+        self.assertEqual(record['verdict'], {
+            'decision': 'NO_CHANGE', 'counts': {'NO_CHANGE': 1, 'ELIGIBLE': 0, 'HOLD': 0}, 'holds': [], 'eligible': [],
+            'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'ROUTE_GATE_REFUSED'],
+            'does_not_prove': list(schedule.VERDICT_DOES_NOT_PROVE)})
 
     def test_the_two_refused_resumes_are_skipped_the_complete_resume_is_the_baseline(self):
         sim = Sim().only(45296244455, 45296153695, 45295882505)
@@ -1152,12 +1165,150 @@ class CommandLineTests(unittest.TestCase):
             path = Path(folder) / 'origins.json'
             path.write_text(json.dumps(MIRROR), encoding='utf-8')
             code, _, _, _ = self.run_main(self.arguments(folder, '--origins', str(path), units='nodejs22'))
-            self.assertEqual(code, 3)
+            self.assertEqual(code, 0)   # NO_BASELINE is a known structural block: the verdict is STRUCTURAL_ONLY
             record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
             self.assertEqual(unit_of(record, 'nodejs22')['code'], 'NO_BASELINE')
+            self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
             path.write_text('{"schema_version": 2, "units": {}}', encoding='utf-8')
             self.assertEqual(self.run_main(self.arguments(folder, '--origins', str(path)))[0], 2)
             self.assertEqual(self.run_main(self.arguments(folder, '--origins', str(Path(folder) / 'absent.json')))[0], 2)
+
+
+class VerdictTests(unittest.TestCase):
+    """The verdict of the evaluation (#239 cut 3c-1b, item 1): ELIGIBLE, STRUCTURAL_ONLY, NO_CHANGE or HOLD."""
+
+    @staticmethod
+    def unit(name, decision, code=None):
+        return {'unit': name, 'decision': decision, 'code': code or decision}
+
+    def run_main(self, folder, sim, units, sha=HEAD):
+        out, err = io.StringIO(), io.StringIO()
+        arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=sha, units=units)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = schedule.main(arguments, environ=dict(ENVIRON, GITHUB_SHA=sha), reader=sim, fetcher=sim, ask=ask,
+                                 clock=lambda: NOW)
+        return code, out.getvalue(), err.getvalue(), json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
+
+    def test_the_real_decision_of_run_45306985734_is_structural_only_and_a_green_run(self):
+        record = evaluate(Sim(), UNITS)
+        self.assertEqual(tuple((item['unit'], item['decision'], item['code']) for item in record['units']),
+                         REAL_DECISION['units'])
+        self.assertEqual(record['verdict']['counts'], REAL_DECISION['counts'])
+        self.assertEqual(tuple(record['verdict']['holds']), REAL_DECISION['holds'])     # the real record's list, unchanged
+        self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
+        self.assertEqual(record['verdict']['indeterminate'], [])
+        self.assertEqual(record['verdict']['eligible'], [])
+        self.assertEqual(record['verdict']['structural'], list(REAL_DECISION['holds']))
+        with tempfile.TemporaryDirectory() as folder:
+            code, out, err, written = self.run_main(folder, Sim(), '')
+            self.assertEqual((code, err, written['verdict']['decision']), (0, '', 'STRUCTURAL_ONLY'))
+            self.assertIn('::notice::structural blocks, no effect: ', out)
+            self.assertIn('go1-25 NO_BASELINE', out)
+            self.assertIn('dotnet10 ROUTE_GATE_REFUSED', out)
+
+    def test_structural_only_is_not_no_change_and_the_record_says_so(self):
+        verdict = evaluate(Sim(), UNITS)['verdict']
+        joined = ' '.join(verdict['does_not_prove'])
+        self.assertIn('STRUCTURAL_ONLY is not NO_CHANGE', joined)
+        self.assertIn('a green run is not "nothing to do"', joined)
+        self.assertEqual(verdict['structural_codes'], list(schedule.STRUCTURAL_CODES))
+        one = schedule.Evaluation._verdict([self.unit('a', 'HOLD', 'NO_BASELINE')], [])
+        self.assertEqual(one['decision'], 'STRUCTURAL_ONLY')       # not one unit was decided: never NO_CHANGE
+        self.assertNotEqual(one['decision'], 'NO_CHANGE')
+
+    def test_the_structural_codes_are_a_closed_declared_list(self):
+        self.assertEqual(schedule.STRUCTURAL_CODES, ('NO_BASELINE', 'ROUTE_GATE_REFUSED'))
+        self.assertEqual(schedule.VERDICTS, ('ELIGIBLE', 'NO_CHANGE', 'STRUCTURAL_ONLY', 'HOLD'))
+
+    def test_every_other_code_of_the_evaluator_is_an_undetermined_failure_and_a_red_run(self):
+        source = SCRIPT.read_text(encoding='utf-8')
+        emitted = set(re.findall(r"(?:Stop|unread)\('([A-Z_]+)'", source)) | set(re.findall(r"'code': '([A-Z_]+)'", source)) \
+            | {'EVALUATION_ERROR', 'BUDGET_REQUESTS', 'BUDGET_CYCLE_RUNS', 'NO_UNITS'}
+        self.assertGreater(len(emitted), 25)
+        for code in sorted(emitted - set(schedule.STRUCTURAL_CODES)):
+            with self.subTest(code=code):
+                verdict = schedule.Evaluation._verdict([self.unit('a', 'HOLD', code), self.unit('b', 'NO_CHANGE')], [])
+                self.assertEqual(verdict['decision'], 'HOLD')
+                self.assertEqual(verdict['indeterminate'], [{'unit': 'a', 'code': code}])
+        for code in ('DEVELOP_MOVED', 'DEVELOP_CI_NOT_GREEN', 'BUDGET_REQUESTS', 'CYCLE_HISTORY_AMBIGUOUS', 'FACTS_NOT_READ',
+                     'CYCLE_RECORD_NOT_READ', 'CYCLE_IN_FLIGHT', 'UNIT_OPEN_HOLD', 'EVALUATION_ERROR', 'ACTIVE_RUN'):
+            self.assertIn(code, emitted)
+
+    def test_a_structural_code_in_a_check_of_the_evaluation_is_not_structural(self):
+        verdict = schedule.Evaluation._verdict([self.unit('a', 'NO_CHANGE')], [{'unit': None, 'code': 'NO_BASELINE'}])
+        self.assertEqual((verdict['decision'], verdict['structural']), ('HOLD', []))
+
+    def test_an_undetermined_failure_beside_structural_blocks_keeps_the_run_red(self):
+        for sim in (self.no_ci(), self.moved_head()):
+            with self.subTest(), tempfile.TemporaryDirectory() as folder:
+                code, _, err, written = self.run_main(folder, sim, '')
+                self.assertEqual((code, written['verdict']['decision']), (3, 'HOLD'))
+                self.assertTrue(written['verdict']['indeterminate'])
+                self.assertIn('::error::evaluation HOLD: ', err)
+                self.assertNotIn('NO_BASELINE', err)         # the red run names what makes it red, not the known blocks
+                self.assertTrue({item['code'] for item in written['verdict']['structural']} <= {'NO_BASELINE', 'ROUTE_GATE_REFUSED'})
+
+    @staticmethod
+    def no_ci():
+        sim = Sim()
+        sim.ci = []
+        return sim
+
+    @staticmethod
+    def moved_head():
+        sim = Sim()
+        sim.head = NEW
+        return sim
+
+    def test_an_eligible_unit_beside_structural_blocks_is_eligible_and_green(self):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        with tempfile.TemporaryDirectory() as folder:
+            code, out, err, written = self.run_main(folder, sim, 'python3-13 go1-26 nodejs24', sha=NEW)
+            self.assertEqual((code, err), (0, ''))
+            self.assertEqual(written['verdict']['decision'], 'ELIGIBLE')
+            self.assertEqual(written['verdict']['eligible'], ['python3-13'])
+            self.assertEqual({item['unit'] for item in written['verdict']['structural']}, {'go1-26', 'nodejs24'})
+            self.assertEqual(written['verdict']['indeterminate'], [])
+
+    def test_an_eligible_unit_is_not_hidden_by_an_undetermined_failure_of_another_unit(self):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        record = evaluate(sim, ('python3-13', 'no-such-unit'), sha=NEW)
+        self.assertEqual(record['verdict']['decision'], 'HOLD')          # red ...
+        self.assertEqual(record['verdict']['eligible'], ['python3-13'])  # ... and the eligible unit is still named
+        self.assertEqual(record['verdict']['indeterminate'], [{'unit': 'no-such-unit', 'code': 'UNIT_NOT_IN_CATALOG'}])
+
+    def test_a_cycle_in_flight_and_an_open_hold_stay_red(self):
+        sim = Sim()
+        sim.add_run(45299999999, 'python3-13', HEAD, status='in_progress', conclusion=None)
+        verdict = evaluate(sim)['verdict']
+        self.assertEqual((verdict['decision'], verdict['indeterminate']), ('HOLD', [{'unit': 'python3-13', 'code': 'CYCLE_IN_FLIGHT'}]))
+        self.assertEqual(evaluate(Sim().only(45293993948))['verdict']['decision'], 'HOLD')
+
+    def test_the_summary_of_a_structural_only_run_says_it_is_green_on_purpose(self):
+        record = evaluate(Sim(), UNITS)
+        with tempfile.TemporaryDirectory() as folder:
+            summary = Path(folder) / 'summary.md'
+            schedule._summary(record, {'GITHUB_STEP_SUMMARY': str(summary)})
+            text = summary.read_text(encoding='utf-8')
+        self.assertIn('Cycle schedule evaluation: STRUCTURAL_ONLY', text)
+        self.assertIn('Green on purpose', text)
+        self.assertIn('not NO_CHANGE', text)
+
+    def test_the_verdict_has_a_value_of_the_declared_four(self):
+        for units, holds, expected in (
+                ([self.unit('a', 'ELIGIBLE')], [], 'ELIGIBLE'),
+                ([self.unit('a', 'NO_CHANGE')], [], 'NO_CHANGE'),
+                ([self.unit('a', 'HOLD', 'NO_BASELINE')], [], 'STRUCTURAL_ONLY'),
+                ([self.unit('a', 'HOLD', 'ROUTE_GATE_REFUSED'), self.unit('b', 'NO_CHANGE')], [], 'STRUCTURAL_ONLY'),
+                ([self.unit('a', 'ELIGIBLE'), self.unit('b', 'HOLD', 'NO_BASELINE')], [], 'ELIGIBLE'),
+                ([self.unit('a', 'ELIGIBLE')], [{'unit': None, 'code': 'DEVELOP_CI_NOT_GREEN'}], 'HOLD'),
+                ([], [], 'HOLD')):
+            with self.subTest(expected=expected, units=[item['code'] for item in units], holds=holds):
+                verdict = schedule.Evaluation._verdict(units, holds)
+                self.assertEqual(verdict['decision'], expected)
+                self.assertIn(verdict['decision'], schedule.VERDICTS)
 
 
 class RecordTests(unittest.TestCase):
@@ -1193,8 +1344,10 @@ class RecordTests(unittest.TestCase):
         sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
         mixed = evaluate(sim, ('python3-13', 'go1-26'), sha=NEW)
         self.assertEqual({item['unit']: item['decision'] for item in mixed['units']}, {'python3-13': 'ELIGIBLE', 'go1-26': 'HOLD'})
-        self.assertEqual(mixed['verdict']['decision'], 'HOLD')
+        self.assertEqual(mixed['verdict']['decision'], 'ELIGIBLE')   # go1-26 is a known structural block (3c-1b)
         self.assertEqual(mixed['verdict']['counts'], {'NO_CHANGE': 0, 'ELIGIBLE': 1, 'HOLD': 1})
+        unknown = evaluate(sim, ('python3-13', 'no-such-unit'), sha=NEW)   # a HOLD that is not structural is the worst
+        self.assertEqual(unknown['verdict']['decision'], 'HOLD')
         self.assertEqual(evaluate(sim, ('python3-13',), sha=NEW)['verdict']['decision'], 'ELIGIBLE')
         self.assertEqual(evaluate(Sim(), ('python3-13',))['verdict']['decision'], 'NO_CHANGE')
 

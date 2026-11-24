@@ -629,8 +629,21 @@ Sem ciclo `COMPLETE` nos registros que se guardam (90 dias), ou qualquer leitura
 **Uma decisão por unidade, três valores.** `NO_CHANGE` (nada que a unidade usa mudou desde o último ciclo completo: sem build,
 sem promoção; o registro diz o que isso prova e o que não prova); `ELIGIBLE` (com a razão e a chave de deduplicação
 `unidade + versão + janela`: a versão é o hash da base na cabeça, a janela é a fatia de `--window-hours` (24) horas UTC);
-`HOLD` (com código e dados). Veredito geral: `HOLD` se qualquer unidade ou verificação der `HOLD`; senão `ELIGIBLE` se alguma
-for; senão `NO_CHANGE`. Saída 0 para `NO_CHANGE` e `ELIGIBLE`, 3 para `HOLD`, 2 para uso errado.
+`HOLD` (com código e dados). Saída 0 para o veredito `ELIGIBLE`, `STRUCTURAL_ONLY` e `NO_CHANGE`, 3 para `HOLD`, 2 para uso errado.
+
+**O veredito do run, quatro valores (corte 3c-1b).** Um run que fica vermelho todo dia por razões que todos conhecem esconde o
+dia em que algo real acontece; por isso o registro e a saída do processo separam três coisas. `ELIGIBLE`: há unidade
+`ELIGIBLE` e nada indeterminado; o registro as lista em `eligible` e é nelas que o 3c-3 agirá. `STRUCTURAL_ONLY`: nenhuma
+unidade `ELIGIBLE` e todo `HOLD` é um **bloqueio estrutural conhecido**, de uma lista fechada, declarada no script e testada
+(`STRUCTURAL_CODES`: `NO_BASELINE`, `ROUTE_GATE_REFUSED`); eles são listados em `structural`, só informam e não têm efeito
+algum; o run fica **verde** e o registro diz que isso **não** é `NO_CHANGE` (as unidades listadas não foram decididas).
+`NO_CHANGE`: toda unidade provada sem mudança; nunca presumido. `HOLD`: qualquer **falha indeterminada** (`indeterminate`):
+leitura não provada, resposta ambígua ou truncada, API fora, histórico ambíguo, `develop` movida, CI que não está verde,
+orçamento estourado, e o `HOLD` de unidade cujo código não está na lista (ciclo em andamento ou `HOLD` aberto, por exemplo).
+Ele vence todos os outros, o `ELIGIBLE` inclusive (que continua nomeado em `eligible`); saída 3, run vermelho, e o
+`::error::` nomeia só o que o deixou vermelho. Um código estrutural dentro de uma verificação da avaliação (não de uma
+unidade) não é estrutural. O `does_not_prove` do veredito diz que `STRUCTURAL_ONLY` não é `NO_CHANGE` e que um run verde não
+é "nada a fazer".
 
 **Verificações da unidade, nesta ordem, cada uma com código próprio.** `UNIT_NOT_IN_CATALOG`; elegibilidade pela política
 (`POLICY_DISABLED`, `UNIT_NOT_IN_POLICY`, `POLICY_NOT_READ`); o gate de rota da #216 (`route_select.classify`, chamado como

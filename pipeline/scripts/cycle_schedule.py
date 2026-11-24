@@ -18,7 +18,7 @@ with ``actions: read`` and ``contents: read``; no AWS, no OIDC token, no role. I
 writes: every request goes through ``adapter.HttpReader`` (GET only) and the artifact download of the cycle
 runner (GET only).
 
-One decision per unit, three values only:
+One decision per unit, three values only (the verdict of the whole evaluation is one of four, below):
 
 * ``NO_CHANGE``: the readable sources prove that nothing the unit is built from changed since its last COMPLETE
   cycle. No build, no promotion. What the record says it proves, and what it does not, is in the record itself.
@@ -69,9 +69,25 @@ read by the observer, never here), changes of the scripts, the CLI and the build
 the catalog at the baseline commit (the members of a unit are the unit and its ``-dev`` by construction, so the
 catalog of the head is used), the support and lifecycle sources, and a push between the reads and the decision.
 
-Exit 0: the verdict is NO_CHANGE or ELIGIBLE (the record is written). Exit 3: the verdict is HOLD. Exit 2: wrong
-usage, a mode that is not ``evaluate``, or a context that is not the manual dispatch of ``cycle-schedule.yml`` on
-``develop``.
+The verdict of the evaluation, in the record and in the exit of the process (#239 cut 3c-1b). Three outcomes are
+kept apart, because a daily run that is red for a reason everybody knows hides the day something real happens. The
+verdict has four values:
+
+* ``ELIGIBLE``: at least one unit is ELIGIBLE and nothing is undetermined. The record lists them (``eligible``); this
+  is what the mutable path of 3c-3 will act on. Exit 0.
+* ``STRUCTURAL_ONLY``: no unit is ELIGIBLE and every HOLD is a known structural block, a code of the closed list
+  ``STRUCTURAL_CODES`` (``NO_BASELINE``, ``ROUTE_GATE_REFUSED``): the unit cannot be decided until
+  a person acts. They are listed (``structural``) and have no effect. Exit 0, a green run. It is not ``NO_CHANGE``: the
+  units it lists were not decided at all.
+* ``NO_CHANGE``: every unit was proved unchanged. Never presumed. Exit 0.
+* ``HOLD``: anything undetermined (``indeterminate``): a read that is not proven, an ambiguous or truncated answer, the
+  API down, an ambiguous history, a moved ``develop``, a CI that is not green, a budget that ran out, the clock deadline,
+  an unexpected error, and every HOLD of a unit whose code is not in the closed list (a cycle in flight or open in HOLD
+  among them). It wins over every other outcome, an ELIGIBLE one included. Exit 3, a red run.
+
+Exit 0: the verdict is ELIGIBLE, STRUCTURAL_ONLY or NO_CHANGE (the record is written). Exit 3: the verdict is HOLD. Exit
+2: wrong usage, a mode that is not ``evaluate``, or a context that is not the manual dispatch of ``cycle-schedule.yml``
+on ``develop``.
 """
 import sys
 sys.dont_write_bytecode = True
@@ -138,10 +154,22 @@ BOUNDS = {'expected_interval_minutes': (5, 10080), 'window_hours': (1, 168), 'ma
           'max_cycle_runs_per_day': (1, 48), 'max_requests': (20, 1000)}
 BASIS = ('source', 'components', 'reevaluation', 'policy')
 DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'HOLD')
+# The verdict of the whole evaluation (what the run says; the decision of a unit is one of ``DECISIONS``):
+# ELIGIBLE (a cycle is needed for the units it lists), NO_CHANGE (every unit proved unchanged), STRUCTURAL_ONLY (no unit is
+# ELIGIBLE and the only HOLDs are known structural blocks: a green run that names them) and HOLD (anything not proven: a red run).
+VERDICTS = ('ELIGIBLE', 'NO_CHANGE', 'STRUCTURAL_ONLY', 'HOLD')
+# The closed list of the codes that are a known structural block, not an undetermined failure: the unit cannot be decided
+# until a person acts (a first cycle, an origin declaration). They inform and have no effect: no run is red because of them
+# and none of them becomes ELIGIBLE. Every other HOLD code, the codes of the checks of the evaluation included, is undetermined.
+STRUCTURAL_CODES = ('NO_BASELINE', 'ROUTE_GATE_REFUSED')
 PROVES = ('the files of the build of the unit (recipes, included files, melange recipe, certificates, signing key, '
           'pinned build images) are the ones of its last COMPLETE cycle',
           'the declared components of its members are the same', 'no new request of reassessment was recorded',
           'the promotion policy is the same')
+VERDICT_DOES_NOT_PROVE = (
+    'STRUCTURAL_ONLY is not NO_CHANGE: a unit listed as structural has no decision, and a green run does not say it is unchanged',
+    'a green run is not "nothing to do": only ELIGIBLE says a cycle is needed, and only for the units it lists',
+    'that the list of structural codes is complete for the future: a code that is not in it is an undetermined HOLD, a red run')
 DOES_NOT_PROVE = (
     'that upstream (Wolfi) published nothing new: no file here pins the versions the build resolves',
     'the state of stable and of the destination: S3 and ECR are read by the observer, never by this evaluator',
@@ -724,14 +752,36 @@ class Evaluation:
 
     @staticmethod
     def _verdict(units, holds):
+        """The verdict of the evaluation. Three kinds of outcome are kept apart and written down:
+
+        * ``eligible``: the units a cycle is needed for;
+        * ``structural``: the HOLDs whose code is in ``STRUCTURAL_CODES`` (known, closed, informative only);
+        * ``indeterminate``: every other HOLD, of a unit or of the evaluation (an unread answer, an ambiguous history, a
+          moved ``develop``, a CI that is not green, a budget that ran out, ...).
+
+        Any indeterminate HOLD makes the verdict HOLD (exit 3, a red run), whatever else was decided: a failure that is
+        not known is never hidden by a green run. Without one, an ELIGIBLE unit makes it ELIGIBLE; structural blocks alone
+        make it STRUCTURAL_ONLY; and NO_CHANGE is only ever the proven case of every unit unchanged.
+        """
         counts = {name: len([unit for unit in units if unit['decision'] == name]) for name in DECISIONS}
         failed = [{'unit': unit['unit'], 'code': unit['code']} for unit in units if unit['decision'] == 'HOLD']
         failed += [{'unit': None, 'code': hold['code']} for hold in holds if hold['unit'] is None]
-        if not units or counts['HOLD'] or failed:
+        eligible = [unit['unit'] for unit in units if unit['decision'] == 'ELIGIBLE']
+        structural = [hold for hold in failed if hold['unit'] is not None and hold['code'] in STRUCTURAL_CODES]
+        indeterminate = [hold for hold in failed if hold not in structural]
+        if not units:
+            indeterminate.append({'unit': None, 'code': 'NO_UNITS'})
+        if indeterminate:
             decision = 'HOLD'
+        elif eligible:
+            decision = 'ELIGIBLE'
+        elif structural:
+            decision = 'STRUCTURAL_ONLY'
         else:
-            decision = 'ELIGIBLE' if counts['ELIGIBLE'] else 'NO_CHANGE'
-        return {'decision': decision, 'counts': counts, 'holds': failed}
+            decision = 'NO_CHANGE'
+        return {'decision': decision, 'counts': counts, 'holds': failed, 'eligible': eligible, 'structural': structural,
+                'indeterminate': indeterminate, 'structural_codes': list(STRUCTURAL_CODES),
+                'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
 
 
 # ---- command line ------------------------------------------------------------------------------------
@@ -759,6 +809,9 @@ def _summary(record, environ):
     lines = [f"## Cycle schedule evaluation: {record['verdict']['decision']}", '']
     lines += [f"- {unit['unit']}: {unit['decision']} {unit['code']}" for unit in record['units']]
     lines += [f"- evaluation: HOLD {hold['code']}" for hold in record['verdict']['holds'] if hold['unit'] is None]
+    if record['verdict']['decision'] == 'STRUCTURAL_ONLY':
+        lines += ['', 'Green on purpose: no unit is ELIGIBLE and the only HOLDs are the known structural blocks above '
+                      f"({', '.join(STRUCTURAL_CODES)}). This is not NO_CHANGE for those units."]
     with open(path, 'a', encoding='utf-8') as stream:
         stream.write('\n'.join(lines) + '\n')
 
@@ -811,11 +864,15 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
     record = evaluation.run()
     write_record(record, out_dir)
     _summary(record, environ)
-    print(f"cycle schedule evaluation: {record['verdict']['decision']} {record['verdict']['counts']}", flush=True)
-    if record['verdict']['decision'] == 'HOLD':
-        print('::error::evaluation HOLD: ' + ', '.join(sorted({hold['code'] for hold in record['verdict']['holds']})),
+    verdict = record['verdict']
+    print(f"cycle schedule evaluation: {verdict['decision']} {verdict['counts']}", flush=True)
+    if verdict['decision'] == 'HOLD':
+        print('::error::evaluation HOLD: ' + ', '.join(sorted({hold['code'] for hold in verdict['indeterminate']})),
               file=sys.stderr)
         return 3
+    if verdict['structural']:
+        print('::notice::structural blocks, no effect: ' + ', '.join(
+            sorted(f"{hold['unit']} {hold['code']}" for hold in verdict['structural'])), flush=True)
     return 0
 
 
