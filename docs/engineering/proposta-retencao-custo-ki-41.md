@@ -394,7 +394,7 @@ Cada ficha tem os mesmos campos. Os campos de efeito seguem o critério 1 do Iss
 - **Efeito em custo:** CF-06 em HOM.
 - **Decisão:** RD-06 e RD-11.
 - **Teste e read-back:** os do RT-16.
-- **Emenda 2026-11-24 (superado por §14).** "Os referrers seguem o sujeito, com o RT-16 sem lifecycle, nada expira" fica superado: com lifecycle em HOM, a marca de retenção tem de cobrir todos os referrers da closure da release mantida (CL-13 §15.4, C-2); a proibição de regra `untagged` ou `any` só cede à demonstração do C-4.
+- **Emenda 2026-11-24 (superado por §14).** "Os referrers seguem o sujeito, com o RT-16 sem lifecycle, nada expira" fica superado: com lifecycle em HOM, a marca de retenção tem de cobrir todos os referrers da closure da release mantida (CL-13 §15.4, C-2); a proibição de regra `untagged` ou `any` **continua** (§6.1, item 1): cede só ao caso hospedado do RT-09 (EM-06) **e** à demonstração do C-4; o preview não substitui o caso hospedado.
 
 #### RT-18 — HOM, C5, artifacts dos workflows HOM
 
@@ -479,7 +479,7 @@ São proibidas sem decisão expressa do owner e emenda do contrato citado (crit�
 6. qualquer expiração da versão corrente de `v2/<ENV>/state/` (RQ-04);
 7. uma lifecycle em HOM que possa expirar um índice com recibo `PROMOTED` (RT-16).
 
-**Emenda 2026-11-24 (superado por §14).** O item 5 e o item 7 acima valem para HOM com a regra da RD-02(b) e da RD-06(b): uma lifecycle de HOM só alcança `v2/HOM/receipts/`, `v2/HOM/evidence/` e `v2/HOM/approvals/` depois do sinal de elegibilidade, e nenhuma lifecycle pode expirar um índice de release mantida nem um membro da closure dela (CL-10 §14; CL-13 §15). Os itens 1 a 4 e 6 continuam sem mudança.
+**Emenda 2026-11-24 (superado por §14).** O item 5 e o item 7 acima valem para HOM com a regra da RD-02(b) e da RD-06(b): uma lifecycle de HOM só alcança `v2/HOM/receipts/`, `v2/HOM/evidence/` e `v2/HOM/approvals/` depois do sinal de elegibilidade, e nenhuma lifecycle pode expirar um índice de release mantida nem um membro da closure dela (CL-10 §14; CL-13 §15). Os itens 1 a 4 e 6 continuam sem mudança; o item 1 mantém o caso hospedado do RT-09 além do preview da CL-13 §15 (C-4).
 
 ### 6.2 O que este documento não afirma
 
