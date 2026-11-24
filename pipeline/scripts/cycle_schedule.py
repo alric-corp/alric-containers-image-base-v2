@@ -529,6 +529,13 @@ def scheduled_arguments(context, arguments, params):
               'max_requests': params['max_requests'], 'window_hours': params['window_seconds'] // 3600}
     if limits != SCHEDULE_AUTHORIZED:
         raise Refused('a scheduled evaluation runs inside the limits D58 authorizes, no more and no less')
+    # The other parameters (cut 3c-1c) keep their declared defaults too: a cycle in flight is deferred only up to
+    # ``max_in_flight_minutes``, which must stay under the 720 minutes between two evaluations.
+    defaults = {'max_baseline_age_days': DEFAULT_MAX_BASELINE_AGE_DAYS, 'max_in_flight_minutes': DEFAULT_MAX_IN_FLIGHT_MINUTES,
+                'deadline_seconds': DEFAULT_DEADLINE_SECONDS, 'max_active_units': retry.DEFAULT_LIMITS.max_active_units}
+    if {name: params[name] for name in defaults} != defaults:
+        raise Refused('a scheduled evaluation takes the declared defaults of the deadline, the baseline age, the cycle in flight '
+                      'and the active units')
 
 
 def _daily(expression):

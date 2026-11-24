@@ -1263,6 +1263,69 @@ class ScheduleTriggerTests(unittest.TestCase):
                 argv[argv.index('--mode') + 1] = mode
                 self.assertEqual(runs(self, argv, environ=environ, now=self.at(11, 19))[0], 2)
 
+    # -- the two cuts together (3c-1c parameters on a scheduled run)
+    def scheduled_environ(self):
+        return dict(ENVIRON, GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON='17 11 * * *')
+
+    def scheduled_argv(self, folder, *extra):
+        return ['evaluate', '--mode', 'evaluate', '--sha', HEAD, '--units', '', '--cli', 'unused', '--workflows', str(WORKFLOWS),
+                '--root', str(ROOT), '--out-dir', str(folder), '--expected-interval-minutes', '720', '--deadline-seconds', '600', *extra]
+
+    def test_a_scheduled_run_gets_the_declared_defaults_of_the_3c_1c_parameters_and_refuses_any_other_value(self):
+        default_age, default_flight = schedule.DEFAULT_MAX_BASELINE_AGE_DAYS, schedule.DEFAULT_MAX_IN_FLIGHT_MINUTES
+        active = schedule.retry.DEFAULT_LIMITS.max_active_units
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, err, _ = CommandLineTests.run_main(self, self.scheduled_argv(folder), environ=self.scheduled_environ(), now=self.at(11, 19))
+            self.assertIn(code, (0, 3), err)
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text(encoding='utf-8'))
+        self.assertEqual({name: record['parameters'][name] for name in ('max_baseline_age_days', 'max_in_flight_minutes', 'deadline_seconds',
+                                                                         'max_active_units', 'expected_interval_seconds')},
+                         {'max_baseline_age_days': 80, 'max_in_flight_minutes': 680, 'deadline_seconds': 600,
+                          'max_active_units': active, 'expected_interval_seconds': 43200})
+        self.assertEqual((default_age, default_flight), (80, 680))
+        self.assertEqual(record['structural_table']['state'], 'OK')            # the table of 3c-1c is read on a scheduled run too
+        self.assertEqual(record['trigger']['event'], 'schedule')
+        for item in (('--max-in-flight-minutes', '681'), ('--max-in-flight-minutes', '679'), ('--max-in-flight-minutes', '1380'),
+                     ('--max-baseline-age-days', '79'), ('--max-baseline-age-days', '89'), ('--max-baseline-age-days', '1'),
+                     ('--deadline-seconds', '599'), ('--deadline-seconds', '60'), ('--max-active-units', str(active - 1))):
+            with self.subTest(item=item), tempfile.TemporaryDirectory() as folder:
+                code, _, err, sim = CommandLineTests.run_main(self, self.scheduled_argv(folder, *item), environ=self.scheduled_environ(), now=self.at(11, 19))
+                self.assertEqual((code, sim.calls, os.listdir(folder)), (2, [], []), err)
+        for item in (('--max-in-flight-minutes', '681'), ('--max-baseline-age-days', '79'), ('--deadline-seconds', '599')):   # a dispatch may
+            with self.subTest(dispatch=item), tempfile.TemporaryDirectory() as folder:
+                code, _, err, _ = CommandLineTests.run_main(self, NoWriteTests.arguments(self, folder, *item))
+                self.assertIn(code, (0, 3), err)
+
+    def test_the_cycle_in_flight_limit_stays_under_the_interval_between_two_scheduled_evaluations(self):
+        self.assertLess(schedule.DEFAULT_MAX_IN_FLIGHT_MINUTES, schedule.SCHEDULE_INTERVAL_MINUTES)
+        self.assertLessEqual(schedule.DEFAULT_MAX_IN_FLIGHT_MINUTES + schedule.LATE_START_SECONDS // 60, schedule.SCHEDULE_INTERVAL_MINUTES)
+        self.assertEqual(schedule.runner.DEADLINE_MINUTES * 2, schedule.DEFAULT_MAX_IN_FLIGHT_MINUTES)
+
+    def test_a_scheduled_evaluation_defers_a_cycle_in_flight_and_flags_a_stuck_one(self):
+        now = self.at(11, 19)
+        sim = Sim()
+        sim.add_run(45299999999, 'python3-13', HEAD, status='in_progress', conclusion=None, created=now - 600)
+        record = self.run_schedule(sim, now)
+        unit = unit_of(record)
+        self.assertEqual((unit['decision'], unit['code']), ('DEFERRED', 'CYCLE_IN_FLIGHT'))
+        self.assertEqual((record['trigger']['event'], record['trigger']['late_start'], record['verdict']['decision'] != 'ELIGIBLE'),
+                         ('schedule', False, True))
+        sim = Sim()
+        sim.add_run(45299999999, 'python3-13', HEAD, status='in_progress', conclusion=None, created=now - 681 * 60)
+        stuck = unit_of(self.run_schedule(sim, now))
+        self.assertEqual((stuck['decision'], stuck['code']), ('HOLD', 'CYCLE_STUCK'))
+
+    def test_a_cycle_in_flight_does_not_change_the_slot_count_or_the_trigger(self):
+        now = self.at(23, 18)
+        plain = Sim()
+        plain.schedule = [self.row(5, self.at(11, 21))]
+        busy = Sim()
+        busy.schedule = [self.row(5, self.at(11, 21))]
+        busy.add_run(45299999999, 'python3-13', HEAD, status='in_progress', conclusion=None, created=now - 600)
+        first, second = self.run_schedule(plain, now, '17 23 * * *'), self.run_schedule(busy, now, '17 23 * * *')
+        self.assertEqual((first['trigger'], first['schedule']), (second['trigger'], second['schedule']))
+        self.assertEqual(second['schedule']['missed_slots'], 0)
+
     def test_a_dispatch_keeps_its_inputs_and_the_schedule_values_do_not_leak_into_it(self):
         with tempfile.TemporaryDirectory() as folder:
             code, _, err, _ = CommandLineTests.run_main(self, NoWriteTests.arguments(self, folder, '--max-units', '16', '--expected-interval-minutes', '1440'))

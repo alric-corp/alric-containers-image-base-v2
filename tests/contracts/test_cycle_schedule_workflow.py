@@ -155,6 +155,15 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
             self.assertIn(argument, code)
         self.assertNotRegex(code, r'\bgh\b|curl|dispatch(es)?\b.*api')
 
+    def test_the_evaluate_step_passes_no_limit_so_a_scheduled_run_takes_the_declared_defaults(self):
+        run = next(s for s in load(TEXT)['jobs']['evaluate']['steps'] if s['name'] == 'Evaluate the schedule')['run']
+        options = sorted(re.findall(r'(--[a-z-]+)', run))
+        self.assertEqual(options, ['--cli', '--deadline-seconds', '--expected-interval-minutes', '--mode', '--out-dir', '--root',
+                                   '--sha', '--units', '--workflows'])
+        for limit in ('--max-units', '--max-requests', '--max-cycle-runs-per-day', '--window-hours', '--max-in-flight-minutes',
+                      '--max-baseline-age-days', '--max-active-units', '--origins'):
+            self.assertNotIn(limit, run)
+
     def test_the_token_is_in_the_evaluate_step_only_and_the_evaluator_runs_isolated(self):
         doc = load(TEXT)
         self.assertNotIn('env', doc)
