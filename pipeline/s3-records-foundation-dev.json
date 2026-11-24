@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "environment": "DEV",
+  "versioning_enabled_at": null,
+  "source": "Instant (UTC, YYYY-MM-DDTHH:MM:SSZ) at which versioning of the DEV records bucket was enabled (CL-09 section 10.3, item 2). Null until the evidence exists: the CloudTrail PutBucketVersioning event read by the hosted read-only proof, or the answer of the Owner on issue 207. While null the S3 records preflight is HOLD; a value is never inferred."
+}
