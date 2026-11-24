@@ -1779,6 +1779,16 @@ class BaselineTests(unittest.TestCase):
         young.cycle[0]['conclusion'] = 'failure'
         self.assertEqual(decide(young)['code'], 'NO_BASELINE')
 
+    def test_a_lost_record_with_only_a_young_success_run_behind_it_is_not_proof_of_an_expired_baseline(self):
+        sim = Sim().only(45218662124, 45295882505)
+        self.assertEqual([row['id'] for row in sim.cycle], [45295882505, 45218662124])
+        sim.cycle[0].update(conclusion='failure', created_at=stamp(NOW - 5 * self.DAY))       # newest: failed, record flagged expired
+        sim.cycle[1]['created_at'] = stamp(NOW - 20 * self.DAY)                                # behind it: a success, but young
+        sim.artifacts[45295882505] = [{'id': 5, 'name': 'cycle-dev-record-r45295882505-a1', 'expired': True}]
+        decided = decide(sim)
+        self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'NO_BASELINE'))      # nothing proves a COMPLETE one was lost
+        self.assertEqual(decided['data']['record_lost_run'], 45295882505)
+
     def test_a_listed_live_artifact_of_an_old_run_is_read_as_usual_and_flagged_aging(self):
         sim = Sim().only(45295882505)
         sim.cycle[0]['created_at'] = stamp(NOW - 91 * self.DAY)
