@@ -477,6 +477,12 @@ def _no_fornecedor(linha_lida, achado, wolfi, necessaria, correcao_sem_versao):
     return correcao_no_fornecedor(linha_lida, necessaria, achado['id'])
 
 
+def achado_relevante(achado):
+    """Whether a finding can matter to the policy: the feed rates it CRITICAL/HIGH, a subpackage got it from the secdb
+    of its origin, or a fix was announced (the capture reads the CVE Record of exactly these)."""
+    return achado['severidade'] in SEVERIDADES or bool(achado.get('via')) or bool(achado['corrigida'])
+
+
 def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_lida, monitor, historico, agora,
                     severidades=None, wolfi=None):
     """The findings, triggers and action of one unit; ``plataformas`` is a tuple of ``Plataforma``.
@@ -507,8 +513,7 @@ def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_l
                 contagem_sev[a['severidade']] = contagem_sev.get(a['severidade'], 0) + 1
         # what can matter to the policy: a finding the feed rates CRITICAL/HIGH, one a subpackage got from the secdb
         # of its origin, or any with an announced fix (the official severity, not the feed's, decides its class)
-        relevantes = tuple(a for a in p.achados
-                           if a['severidade'] in SEVERIDADES or a.get('via') or a['corrigida'])
+        relevantes = tuple(a for a in p.achados if achado_relevante(a))
         if not relevantes:
             continue
         diretas = classificador.classificar(p.membro, p.arquitetura, relevantes, sistema=p.sistema)
