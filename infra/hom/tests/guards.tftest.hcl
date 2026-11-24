@@ -7,8 +7,9 @@ mock_provider "aws" {
 }
 
 variables {
-  object_lock_decision    = "DISABLED"
-  ecr_encryption_decision = "AES256"
+  records_retention_decision    = "NO_EXPIRATION"
+  image_base_lifecycle_decision = "NONE"
+  object_lock_decision          = "DISABLED"
 }
 
 run "accepts_the_hom_account" {
@@ -36,32 +37,42 @@ run "refuses_the_dev_account" {
 run "pending_rds_are_explicit" {
   command = plan
   variables {
-    object_lock_decision    = "PENDING"
-    ecr_encryption_decision = "PENDING"
+    records_retention_decision    = "PENDING"
+    image_base_lifecycle_decision = "PENDING"
+    object_lock_decision          = "PENDING"
   }
   expect_failures = [data.aws_caller_identity.current]
 }
 
-run "targeted_bucket_plan_cannot_bypass_pending_rds" {
+run "targeted_bucket_plan_cannot_bypass_pending_rd02" {
   command = plan
   plan_options {
     target = [module.records_bucket.aws_s3_bucket.this]
   }
   variables {
-    object_lock_decision    = "PENDING"
-    ecr_encryption_decision = "PENDING"
+    records_retention_decision = "PENDING"
   }
   expect_failures = [data.aws_caller_identity.current]
 }
 
-run "targeted_repository_plan_cannot_bypass_pending_rds" {
+run "targeted_repository_plan_cannot_bypass_pending_rd06" {
   command = plan
   plan_options {
     target = [module.conformance_repository.aws_ecr_repository.this]
   }
   variables {
-    object_lock_decision    = "PENDING"
-    ecr_encryption_decision = "PENDING"
+    image_base_lifecycle_decision = "PENDING"
+  }
+  expect_failures = [data.aws_caller_identity.current]
+}
+
+run "targeted_bucket_plan_cannot_bypass_pending_rd07" {
+  command = plan
+  plan_options {
+    target = [module.records_bucket.aws_s3_bucket.this]
+  }
+  variables {
+    object_lock_decision = "PENDING"
   }
   expect_failures = [data.aws_caller_identity.current]
 }

@@ -13,7 +13,7 @@ A lista de artefatos vem só de `catalog/artifacts.json`, que o teste de paridad
 
 O gate do §7.1 da CL-10 roda sem credencial e sem AWS: `terraform fmt -check -recursive` e, em cada root, `init -backend=false -input=false -lockfile=readonly`, `validate` e `test`, mais a suíte Python, que inclui `tests/unit/catalog/test_infra_parity.py`. Os testes do Terraform usam `mock_provider` e `command = plan`. A rede só é usada pelo `init`, para baixar o `hashicorp/aws` 6.70.0 conferido contra o lock.
 
-`tools/verify_plan.py` confere o JSON de um plano salvo contra o §6.9 do contrato.
+`tools/verify_plan.py` confere o JSON de um plano salvo contra o §6.9 do contrato, incluindo policies S3, lifecycle e configuração de segurança ECR. No módulo ECR compartilhado, a transição da policy opcional preserva o endereço anterior por `moved`, sem alterar as chamadas DEV.
 
 ## O que não acontece aqui
 
@@ -22,6 +22,6 @@ O gate do §7.1 da CL-10 roda sem credencial e sem AWS: `terraform fmt -check -r
 
 # Infraestrutura da V2 em HOM
 
-O diretório `hom/` estende a fundação HOM em conta `248908662184`, região `sa-east-1`, com backend separado em `hom/terraform.tfstate`. Ele cria somente os recursos S3/ECR da V2; a role operacional, trust e provedor OIDC permanecem externos à IaC.
+O diretório `hom/` estende a fundação HOM em conta `248908662184`, região `sa-east-1`, com backend separado em `hom/terraform.tfstate`. O root `bootstrap-hom/` cria o bucket de state isolado `248908662184-distroless-v2-tfstate`; bootstrap/migração requer backend local temporário em override ignorado pelo Git e aprovação operacional do owner. Os roots criam somente recursos S3/ECR da V2; role operacional, trust e provedor OIDC permanecem externos à IaC.
 
-RD-07 (Object Lock) e RD-08 (criptografia) continuam pendentes. As variáveis `object_lock_decision` e `ecr_encryption_decision` registram a decisão e não autorizam apply por si. Nenhum apply ou read-back AWS é presumido nesta entrega.
+RD-08(a) está aprovada: S3 usa SSE-S3/AES256 por padrão com SSE-C bloqueado, sem exigir cabeçalho AES256 em cada escrita; os 19 ECR usam `AES256` e `kms_key = null`. O root HOM não contém caminho de recursos, grants, policies ou permissões KMS. RD-02 (retenção), RD-06 (lifecycle image-base) e RD-07 (Object Lock) continuam pendentes e bloqueiam o plan. Nenhum `apply`, recurso IAM ou ativação de workflow HOM é autorizado nesta entrega.

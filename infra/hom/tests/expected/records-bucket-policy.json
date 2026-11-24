@@ -1,0 +1,135 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:*"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom",
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/*"
+      ],
+      "Condition": {
+        "Bool": {
+          "aws:SecureTransport": "false"
+        }
+      }
+    },
+    {
+      "Sid": "DenyUnconditionalRecordWrite",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/v2/HOM/receipts/*",
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/v2/HOM/evidence/*",
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/v2/HOM/releases/*",
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/v2/HOM/approvals/*",
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/v2/HOM/evidence/copy-plans/*"
+      ],
+      "Condition": {
+        "Null": {
+          "s3:if-none-match": "true"
+        }
+      }
+    },
+    {
+      "Sid": "DenyRecordWriteWithOtherCondition",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/v2/HOM/receipts/*",
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/v2/HOM/evidence/*",
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/v2/HOM/releases/*",
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/v2/HOM/approvals/*",
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/v2/HOM/evidence/copy-plans/*"
+      ],
+      "Condition": {
+        "Null": {
+          "s3:if-none-match": "false"
+        },
+        "StringNotEquals": {
+          "s3:if-none-match": "*"
+        }
+      }
+    },
+    {
+      "Sid": "DenyUnconditionalPromotionLockWrite",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/v2/HOM/state/promotion-lock.json"
+      ],
+      "Condition": {
+        "Null": {
+          "s3:if-none-match": "true",
+          "s3:if-match": "true"
+        }
+      }
+    },
+    {
+      "Sid": "DenyPromotionLockWriteWithOtherCondition",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/v2/HOM/state/promotion-lock.json"
+      ],
+      "Condition": {
+        "Null": {
+          "s3:if-none-match": "false"
+        },
+        "StringNotEquals": {
+          "s3:if-none-match": "*"
+        }
+      }
+    },
+    {
+      "Sid": "DenyRecordDeletion",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom/v2/*"
+      ]
+    },
+    {
+      "Sid": "DenyVersioningChange",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutBucketVersioning"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom"
+      ]
+    },
+    {
+      "Sid": "DenyLifecycleConfiguration",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutLifecycleConfiguration"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-records-hom"
+      ]
+    }
+  ]
+}

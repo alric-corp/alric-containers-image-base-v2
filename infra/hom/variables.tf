@@ -1,27 +1,32 @@
+variable "records_retention_decision" {
+  description = "RD-02: PENDING or NO_EXPIRATION."
+  type        = string
+  default     = "PENDING"
+
+  validation {
+    condition     = contains(["PENDING", "NO_EXPIRATION"], var.records_retention_decision)
+    error_message = "RD-02 must be PENDING or NO_EXPIRATION."
+  }
+}
+
+variable "image_base_lifecycle_decision" {
+  description = "RD-06: PENDING or NONE."
+  type        = string
+  default     = "PENDING"
+
+  validation {
+    condition     = contains(["PENDING", "NONE"], var.image_base_lifecycle_decision)
+    error_message = "RD-06 must be PENDING or NONE."
+  }
+}
+
 variable "object_lock_decision" {
-  description = "RD-07: PENDING, DISABLED, or ENABLED. PENDING must not be used for apply."
+  description = "RD-07: PENDING or DISABLED; HOM Object Lock cannot be enabled by this root."
   type        = string
   default     = "PENDING"
 
   validation {
-    condition     = contains(["PENDING", "DISABLED", "ENABLED"], var.object_lock_decision)
-    error_message = "RD-07 must be PENDING, DISABLED, or ENABLED."
+    condition     = contains(["PENDING", "DISABLED"], var.object_lock_decision)
+    error_message = "RD-07 must remain PENDING or be explicitly DISABLED."
   }
-}
-
-variable "ecr_encryption_decision" {
-  description = "RD-08: PENDING, AES256, or KMS."
-  type        = string
-  default     = "PENDING"
-
-  validation {
-    condition     = contains(["PENDING", "AES256", "KMS"], var.ecr_encryption_decision)
-    error_message = "RD-08 must be PENDING, AES256, or KMS."
-  }
-}
-
-variable "ecr_kms_key_id" {
-  description = "Owner-approved KMS key ID or ARN for ECR repositories."
-  type        = string
-  default     = null
 }

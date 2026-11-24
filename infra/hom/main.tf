@@ -7,12 +7,12 @@ data "aws_caller_identity" "current" {
       error_message = "The credentials do not belong to the HOM account 248908662184."
     }
     postcondition {
-      condition     = var.object_lock_decision != "PENDING" && var.ecr_encryption_decision != "PENDING"
-      error_message = "RD-07 and RD-08 must be decided by the owner before a HOM apply or plan is used."
-    }
-    postcondition {
-      condition     = var.ecr_encryption_decision != "KMS" || var.ecr_kms_key_id != null
-      error_message = "RD-08 KMS requires an owner-approved ecr_kms_key_id."
+      condition = (
+        var.records_retention_decision != "PENDING" &&
+        var.image_base_lifecycle_decision != "PENDING" &&
+        var.object_lock_decision != "PENDING"
+      )
+      error_message = "RD-02, RD-06, and RD-07 must be decided before planning or applying HOM."
     }
   }
 }
@@ -26,7 +26,7 @@ module "records_bucket" {
   versioning          = "Enabled"
   lifecycle_profile   = "NONE"
   policy              = jsonencode(local.records_bucket_policy)
-  object_lock_enabled = local.object_lock_enabled
+  object_lock_enabled = false
   tags                = merge(local.tags, { Purpose = "records" })
 }
 
@@ -63,9 +63,9 @@ module "image_base_repository" {
   depends_on = [data.aws_caller_identity.current]
 
   name             = "image-base-${each.key}"
-  lifecycle_policy = file("${path.module}/policies/ecr-lifecycle-image-base.json")
-  encryption_type  = local.approved_ecr_encryption
-  kms_key_id       = var.ecr_kms_key_id
+  lifecycle_policy = null
+  encryption_type  = "AES256"
+  kms_key_id       = null
   tags             = merge(local.tags, { Purpose = "image-base", Artifact = each.key })
 }
 
@@ -76,7 +76,7 @@ module "conformance_repository" {
 
   name             = local.conformance_repository_name
   lifecycle_policy = file("${path.module}/policies/ecr-lifecycle-conformance.json")
-  encryption_type  = local.approved_ecr_encryption
-  kms_key_id       = var.ecr_kms_key_id
+  encryption_type  = "AES256"
+  kms_key_id       = null
   tags             = merge(local.tags, { Purpose = "conformance" })
 }

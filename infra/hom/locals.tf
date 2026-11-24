@@ -79,6 +79,34 @@ locals {
     }
   }
 
+  promotion_lock_arn = "${local.records_bucket_arn}/v2/HOM/state/promotion-lock.json"
+
+  deny_unconditional_promotion_lock_write = {
+    Sid       = "DenyUnconditionalPromotionLockWrite"
+    Effect    = "Deny"
+    Principal = "*"
+    Action    = ["s3:PutObject"]
+    Resource  = [local.promotion_lock_arn]
+    Condition = {
+      Null = {
+        "s3:if-none-match" = "true"
+        "s3:if-match"      = "true"
+      }
+    }
+  }
+
+  deny_promotion_lock_write_with_other_condition = {
+    Sid       = "DenyPromotionLockWriteWithOtherCondition"
+    Effect    = "Deny"
+    Principal = "*"
+    Action    = ["s3:PutObject"]
+    Resource  = [local.promotion_lock_arn]
+    Condition = {
+      Null            = { "s3:if-none-match" = "false" }
+      StringNotEquals = { "s3:if-none-match" = "*" }
+    }
+  }
+
   deny_versioning_change = {
     for bucket, arn in local.bucket_arns : bucket => {
       Sid       = "DenyVersioningChange"
@@ -95,12 +123,14 @@ locals {
       local.deny_insecure_transport.records,
       local.deny_unconditional_record_write.records,
       local.deny_record_write_with_other_condition.records,
+      local.deny_unconditional_promotion_lock_write,
+      local.deny_promotion_lock_write_with_other_condition,
       {
         Sid       = "DenyRecordDeletion"
         Effect    = "Deny"
         Principal = "*"
         Action    = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
-        Resource  = ["${local.records_bucket_arn}/v2/HOM/*"]
+        Resource  = ["${local.records_bucket_arn}/v2/*"]
       },
       local.deny_versioning_change.records,
       {
@@ -133,6 +163,4 @@ locals {
     ]
   }
 
-  approved_ecr_encryption = var.ecr_encryption_decision == "PENDING" ? "AES256" : var.ecr_encryption_decision
-  object_lock_enabled     = var.object_lock_decision == "ENABLED"
 }

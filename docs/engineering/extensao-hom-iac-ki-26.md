@@ -6,7 +6,8 @@ Esta entrega prepara a fundação HOM da V2 sem aplicar recursos AWS e sem criar
 
 - Conta: `248908662184`
 - Região: `sa-east-1`
-- Backend: bucket `248908662184-distroless-v2-tfstate`, chave `hom/terraform.tfstate`
+- Bootstrap do backend: `infra/bootstrap-hom/` cria o bucket isolado `248908662184-distroless-v2-tfstate`.
+- Backend HOM: chave `hom/terraform.tfstate` no bucket acima.
 - Catálogo de artefatos: `infra/catalog/artifacts.json`
 - A role operacional HOM é externa à IaC, conforme D57 da identidade de pipeline.
 
@@ -20,19 +21,33 @@ Esta entrega prepara a fundação HOM da V2 sem aplicar recursos AWS e sem criar
 
 Os recursos usam `prevent_destroy`, `force_destroy=false`, `force_delete=false`, bloqueios de acesso público, BucketOwnerEnforced e políticas TLS/create-once sem exclusão de registros.
 
+## Criptografia aprovada
+
+- **RD-08(a): SSE-S3/AES256, sem KMS.** Os buckets S3 usam criptografia SSE-S3 padrão e bloqueiam SSE-C sem exigir cabeçalho de criptografia explícito nas escritas. Os 18 repositórios image-base e o repositório de conformidade usam `AES256`, sem chave KMS. O root HOM não declara recursos, grants, policies ou permissões KMS.
+
 ## Decisões pendentes
 
-- **RD-07 — Object Lock:** não habilitado nesta entrega. A variável `object_lock_decision` aceita `PENDING`, `DISABLED` ou `ENABLED`; somente uma decisão explícita do owner pode mudar o plano.
-- **RD-08 — criptografia:** o modo do repositório ECR permanece explícito como `PENDING`; a variável `ecr_encryption_decision` aceita `PENDING`, `AES256` ou `KMS`. KMS exige a chave aprovada em `ecr_kms_key_id`.
-- **RD-02 e RD-06:** layout e lifecycle seguem as propostas documentadas, mas não são aplicados nem presumidos como decisões do owner.
+- **RD-02 — retenção de registros:** permanece `PENDING`; nenhum prazo de retenção é presumido.
+- **RD-06 — lifecycle image-base ECR:** permanece `PENDING`; lifecycle ausente nos 18 repositórios até a decisão. O provider compartilhado continua suportando os callers DEV que fornecem suas policies.
+- **RD-07 — Object Lock:** permanece `PENDING`; o root HOM não habilita Object Lock.
 
-Nenhum bucket de registros ou repositório ECR deve ser criado até RD-07 e RD-08 serem decididas conforme o processo do owner.
+O root HOM bloqueia planos enquanto RD-02, RD-06 ou RD-07 estiverem `PENDING`. Não executar `terraform apply`, criar IAM ou ativar workflows HOM antes das decisões e aprovações requeridas.
+
+O módulo ECR compartilhado mantém as policies DEV existentes; a mudança de endereço do recurso de lifecycle para instância `[0]` é coberta por um bloco `moved` para preservar o estado DEV.
+
+## Bootstrap do state
+
+O bucket de backend precisa existir antes de inicializar `infra/hom/`. Para bootstrap, use um `backend_override.tf` local e ignorado pelo Git para selecionar backend local em `infra/bootstrap-hom/`; planeje e crie o bucket somente sob o processo de aprovação do owner. Após a criação, aguarde a propagação do versionamento S3 (15 minutos), remova o override local e inicialize novamente com migração para `bootstrap-hom/terraform.tfstate`. O root `infra/hom/` usa então `hom/terraform.tfstate`. Não versionar o override nem estados.
 
 ## Verificação
 
 Execute sem credenciais AWS:
 
 ```sh
+terraform -chdir=infra/bootstrap-hom fmt -check
+terraform -chdir=infra/bootstrap-hom init -backend=false -input=false -lockfile=readonly
+terraform -chdir=infra/bootstrap-hom validate
+terraform -chdir=infra/bootstrap-hom test
 terraform -chdir=infra/hom fmt -check
 terraform -chdir=infra/hom init -backend=false -input=false -lockfile=readonly
 terraform -chdir=infra/hom validate

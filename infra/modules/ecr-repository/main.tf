@@ -27,6 +27,12 @@ resource "aws_ecr_repository" "this" {
 }
 
 resource "aws_ecr_lifecycle_policy" "this" {
+  count      = var.lifecycle_policy == null ? 0 : 1
   repository = aws_ecr_repository.this.name
   policy     = var.lifecycle_policy
+}
+
+moved {
+  from = aws_ecr_lifecycle_policy.this
+  to   = aws_ecr_lifecycle_policy.this[0]
 }

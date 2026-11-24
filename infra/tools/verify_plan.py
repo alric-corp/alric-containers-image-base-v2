@@ -1,7 +1,7 @@
-"""Check a saved Terraform plan of infra/bootstrap or infra/dev against CL-10 section 6.9.
+"""Check saved Terraform plans of the V2 infrastructure roots against CL-10 section 6.9.
 
 Usage:
-    python3 -I -B infra/tools/verify_plan.py --root {bootstrap,dev} --plan-json <file>
+    python3 -I -B infra/tools/verify_plan.py --root {bootstrap,bootstrap-hom,dev,hom} --plan-json <file>
 
 The file is the output of ``terraform show -json <plan>``. The expected addresses,
 bucket policy fixtures and ECR lifecycle policies are read relative to this file; the
@@ -17,20 +17,27 @@ import sys
 from pathlib import Path
 
 INFRA = Path(__file__).resolve().parent.parent
-ROOTS = ('bootstrap', 'dev')
+ROOTS = ('bootstrap', 'bootstrap-hom', 'dev', 'hom')
 PROVIDER = 'registry.terraform.io/hashicorp/aws'
 CALLER_IDENTITY = 'data.aws_caller_identity.current'
-IMAGE_BASE_LIFECYCLE = re.compile(r'module\.image_base_repository\["[^"]+"\]\.aws_ecr_lifecycle_policy\.this')
+IMAGE_BASE_LIFECYCLE = re.compile(
+    r'module\.image_base_repository\["[^"]+"\]\.aws_ecr_lifecycle_policy\.this\[0\]')
+LIFECYCLE_POLICY_INSTANCE = re.compile(
+    r'module\.(?:image_base_repository\["[^"]+"\]|conformance_repository)\.aws_ecr_lifecycle_policy\.this\[0\]')
 IMAGE_BASE_REPOSITORY = re.compile(r'module\.image_base_repository\["([^"]+)"\]\.aws_ecr_repository\.this')
-# The single pipeline role is external (CL-10 sections 4.6 to 4.10): the DEV root
-# creates, imports, reads and outputs no IAM, so any aws_iam_* in the plan is a defect.
+ECR_REPOSITORY = re.compile(
+    r'module\.(?:image_base_repository\["[^"]+"\]|conformance_repository)\.aws_ecr_repository\.this')
+# Pipeline roles are external (CL-10 sections 4.6 to 4.10 and D57): infrastructure roots
+# create, import, read and output no IAM, so any aws_iam_* in their plans is a defect.
 IAM_RESOURCE = re.compile(r'(^|\.)aws_iam_[A-Za-z0-9_]+\.')
+KMS_RESOURCE = re.compile(r'(^|\.)aws_kms_[A-Za-z0-9_]+\.')
+KMS_PERMISSION = re.compile(r'\bkms:[A-Za-z0-9*?]+', re.IGNORECASE)
 # A stable release is MAJOR.MINOR.PATCH, optionally followed by SemVer build
 # metadata (``+`` then dot-separated ``[0-9A-Za-z-]`` identifiers, e.g.
 # ``1.11.0+ent``). Build metadata does not change precedence (HashiCorp go-version
 # ignores it when ordering), so a stable release with metadata still satisfies the
 # ``>=1.11.0,<2.0.0`` floor. A prerelease (``1.11.0-alpha1``) is NOT a stable
-# release — range operators do not select prereleases — so it is rejected, with or
+# release -- range operators do not select prereleases -- so it is rejected, with or
 # without metadata. ``fullmatch`` anchors both ends; only the numeric groups are
 # read for the range comparison, metadata being neutral.
 VERSION = re.compile(r'([0-9]+)\.([0-9]+)\.([0-9]+)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
@@ -39,7 +46,13 @@ LIST_FIELDS = ('Action', 'NotAction', 'Resource', 'NotResource')
 # change as a change of the plan (v1.15.8, internal/plans/changes_src.go Empty), so the
 # plan that removes an output the state still holds, such as the former ``roles`` of
 # the DEV root, is applyable although every resource is ``no-op``.
-CONTRACT_OUTPUTS = {'bootstrap': ('state_bucket',), 'dev': ('buckets', 'repositories')}
+CONTRACT_OUTPUTS = {
+    'bootstrap': ('state_bucket',),
+    'bootstrap-hom': ('state_bucket',),
+    'dev': ('buckets', 'repositories'),
+    'hom': ('account', 'buckets', 'lock_key', 'plans_prefix', 'policy_deny_sids', 'records_bucket_arn',
+            'region', 'repositories', 'repository_arns', 'repository_prefix'),
+}
 PRINCIPAL_FIELDS = ('Principal', 'NotPrincipal')
 
 
@@ -132,9 +145,21 @@ def expected_addresses(root):
 
 def expected_policies(root, addresses):
     """Map each policy address of the root to (comparison kind, file)."""
-    if root == 'bootstrap':
+    if root in ('bootstrap', 'bootstrap-hom'):
+        expected = 'bootstrap' if root == 'bootstrap' else 'bootstrap-hom'
         return {'module.state_bucket.aws_s3_bucket_policy.this':
-                ('bucket_policy', INFRA / 'bootstrap' / 'tests' / 'expected' / 'state-bucket-policy.json')}
+                ('bucket_policy', INFRA / expected / 'tests' / 'expected' / 'state-bucket-policy.json')}
+    if root == 'hom':
+        fixtures = INFRA / 'hom' / 'tests' / 'expected'
+        return {
+            'module.records_bucket.aws_s3_bucket_policy.this': ('bucket_policy', fixtures / 'records-bucket-policy.json'),
+            'module.conformance_bucket.aws_s3_bucket_policy.this':
+                ('bucket_policy', fixtures / 'conformance-bucket-policy.json'),
+            'module.conformance_unversioned_bucket.aws_s3_bucket_policy.this':
+                ('bucket_policy', fixtures / 'conformance-unversioned-bucket-policy.json'),
+            'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]':
+                ('json', INFRA / 'hom' / 'policies' / 'ecr-lifecycle-conformance.json'),
+        }
     fixtures = INFRA / 'dev' / 'tests' / 'expected'
     lifecycles = INFRA / 'dev' / 'policies'
     policies = {
@@ -143,7 +168,7 @@ def expected_policies(root, addresses):
             ('bucket_policy', fixtures / 'conformance-bucket-policy.json'),
         'module.conformance_unversioned_bucket.aws_s3_bucket_policy.this':
             ('bucket_policy', fixtures / 'conformance-unversioned-bucket-policy.json'),
-        'module.conformance_repository.aws_ecr_lifecycle_policy.this':
+        'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]':
             ('json', lifecycles / 'ecr-lifecycle-conformance.json'),
     }
     for address in addresses:
@@ -254,7 +279,8 @@ def _version_check(plan):
 def _action_check(change, prior):
     address = change.get('address')
     actions = _actions(change)
-    expected = ['no-op'] if address in prior else ['create']
+    previous_address = change.get('previous_address')
+    expected = ['no-op'] if address in prior or previous_address in prior else ['create']
     problems = []
     if change.get('mode') != 'managed':
         problems.append(f'mode {change.get("mode")!r}')
@@ -262,8 +288,10 @@ def _action_check(change, prior):
         problems.append(f'actions {actions}, expected {expected}')
     if change.get('provider_name') != PROVIDER:
         problems.append(f'provider {change.get("provider_name")!r}')
-    if change.get('previous_address') is not None:
-        problems.append(f'previous_address {change["previous_address"]!r}')
+    if previous_address is not None and not (
+            isinstance(address, str) and LIFECYCLE_POLICY_INSTANCE.fullmatch(address) and
+            previous_address == address.removesuffix('[0]')):
+        problems.append(f'previous_address {previous_address!r}')
     if change['change'].get('importing') is not None or change.get('importing') is not None:
         problems.append('importing')
     return not problems, '; '.join(problems) or f'{actions[0]}'
@@ -305,6 +333,32 @@ def _json_equal(left, right):
     if isinstance(left, (int, float)) and isinstance(right, (int, float)):
         return left == right
     return type(left) is type(right) and left == right
+
+
+def _ecr_repository_check(changes, address):
+    """Require the ECR security settings approved for the foundation."""
+    matches = [change for change in changes if change.get('address') == address]
+    if len(matches) != 1:
+        raise VerificationError(f'{address} is planned {len(matches)} time(s)')
+    change = matches[0].get('change')
+    after = change.get('after') if isinstance(change, dict) else None
+    unknown = change.get('after_unknown') if isinstance(change, dict) else None
+    if not isinstance(after, dict):
+        raise VerificationError(f'after of {address} is not an object')
+    expected = {
+        'image_tag_mutability': 'IMMUTABLE_WITH_EXCLUSION',
+        'image_tag_mutability_exclusion_filter': [{'filter': 'stable', 'filter_type': 'WILDCARD'}],
+        'encryption_configuration': [{'encryption_type': 'AES256', 'kms_key': None}],
+        'image_scanning_configuration': [{'scan_on_push': True}],
+        'force_delete': False,
+    }
+    problems = []
+    for attribute, value in expected.items():
+        if _marked(unknown.get(attribute) if isinstance(unknown, dict) else None):
+            problems.append(f'{attribute} is unknown')
+        elif not _json_equal(after.get(attribute), value):
+            problems.append(f'{attribute} is {after.get(attribute)!r}, expected {value!r}')
+    return not problems, '; '.join(problems) or 'AES256 without KMS, immutable stable tag, scan on push, no force delete'
 
 
 def _policy_check(changes, address, kind, path):
@@ -400,12 +454,24 @@ def _output_check(root, name, change, prior, held_value=None, created=frozenset(
 
 
 def _no_iam_check(changes):
-    """The DEV root manages no IAM: the operator role is external and single (CL-10
-    with amendment 632c82b). Any aws_iam_* resource or data source in the plan is a
-    defect, whatever its action (create, no-op, read)."""
+    """Any aws_iam_* resource or data source in the plan is a defect."""
     iam = sorted(change.get('address') for change in changes
                  if isinstance(change.get('address'), str) and IAM_RESOURCE.search(change['address']))
     return not iam, f'no aws_iam_* in the plan' if not iam else f'aws_iam_* present: {iam}'
+
+
+def _no_kms_check(changes):
+    """HOM has no KMS resources, grants or KMS IAM actions under RD-08(a)."""
+    addresses = sorted(change.get('address') for change in changes
+                       if isinstance(change.get('address'), str) and KMS_RESOURCE.search(change['address']))
+    permissions = sorted(change.get('address') for change in changes
+                         if KMS_PERMISSION.search(json.dumps(change.get('change', {}), sort_keys=True)))
+    problems = []
+    if addresses:
+        problems.append(f'KMS resources present: {addresses}')
+    if permissions:
+        problems.append(f'KMS permissions present in planned changes: {permissions}')
+    return not problems, '; '.join(problems) or 'no KMS resources, grants, or permissions'
 
 
 def verify(root, plan, plan_json='<memory>'):
@@ -438,7 +504,11 @@ def verify(root, plan, plan_json='<memory>'):
     except (VerificationError, KeyError, TypeError, AttributeError) as error:
         report.add('plan_structure', False, f'{type(error).__name__}: {error}')
         return report.document()
-    outside = sorted(set(prior) - set(addresses))
+    migration_sources = {
+        address.removesuffix('[0]') for address in addresses
+        if LIFECYCLE_POLICY_INSTANCE.fullmatch(address)
+    }
+    outside = sorted(set(prior) - set(addresses) - migration_sources)
     report.add('prior_state_within_contract', not outside,
                f'{len(prior)} managed address(es) in prior state' + (f'; outside the contract: {outside}' if outside else ''))
     for change in changes:
@@ -468,8 +538,14 @@ def verify(root, plan, plan_json='<memory>'):
     for address, (kind, path) in sorted(expected_policies(root, addresses).items()):
         report.run(f'policy {address}', lambda address=address, kind=kind, path=path:
                    _policy_check(changes, address, kind, path))
-    if root == 'dev':
+    for address in addresses:
+        if ECR_REPOSITORY.fullmatch(address):
+            report.run(f'ecr_repository {address}', lambda address=address:
+                       _ecr_repository_check(changes, address))
+    if root in ('bootstrap', 'bootstrap-hom', 'dev', 'hom'):
         report.run('no_iam_resources', lambda: _no_iam_check(changes))
+    if root == 'hom':
+        report.run('no_kms_resources_or_permissions', lambda: _no_kms_check(changes))
     return report.document()
 
 

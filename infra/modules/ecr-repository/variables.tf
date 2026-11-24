@@ -13,12 +13,13 @@ variable "name" {
 }
 
 variable "lifecycle_policy" {
-  description = "ECR lifecycle policy as JSON text (CL-10 section 10)."
+  description = "Optional ECR lifecycle policy as JSON text (CL-10 section 10)."
   type        = string
+  nullable    = true
 
   validation {
-    condition     = can(jsondecode(var.lifecycle_policy).rules)
-    error_message = "The lifecycle policy is a JSON document with the key rules."
+    condition     = var.lifecycle_policy == null || can(jsondecode(var.lifecycle_policy).rules)
+    error_message = "A non-null lifecycle policy is a JSON document with the key rules."
   }
 }
 

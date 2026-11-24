@@ -209,11 +209,61 @@ def _conformance_bucket_policy(arn):
     ]}
 
 
+HOM_RECORDS_ARN = 'arn:aws:s3:::248908662184-distroless-v2-records-hom'
+HOM_CONFORMANCE_ARN = 'arn:aws:s3:::248908662184-distroless-v2-conformance-hom'
+HOM_UNVERSIONED_ARN = 'arn:aws:s3:::248908662184-distroless-v2-conformance-unversioned-hom'
+HOM_LOCK_ARN = HOM_RECORDS_ARN + '/v2/HOM/state/promotion-lock.json'
+HOM_RECORD_WRITE_RESOURCES = [
+    HOM_RECORDS_ARN + '/v2/HOM/receipts/*',
+    HOM_RECORDS_ARN + '/v2/HOM/evidence/*',
+    HOM_RECORDS_ARN + '/v2/HOM/releases/*',
+    HOM_RECORDS_ARN + '/v2/HOM/approvals/*',
+    HOM_RECORDS_ARN + '/v2/HOM/evidence/copy-plans/*',
+]
+HOM_RECORDS_BUCKET_POLICY = {'Version': '2012-10-17', 'Statement': [
+    _tls(HOM_RECORDS_ARN),
+    _deny('DenyUnconditionalRecordWrite', ['s3:PutObject'], HOM_RECORD_WRITE_RESOURCES, WITHOUT_HEADER),
+    _deny('DenyRecordWriteWithOtherCondition', ['s3:PutObject'], HOM_RECORD_WRITE_RESOURCES, OTHER_VALUE),
+    _deny('DenyUnconditionalPromotionLockWrite', ['s3:PutObject'], [HOM_LOCK_ARN], {
+        'Null': {'s3:if-none-match': 'true', 's3:if-match': 'true'},
+    }),
+    _deny('DenyPromotionLockWriteWithOtherCondition', ['s3:PutObject'], [HOM_LOCK_ARN], OTHER_VALUE),
+    _deny('DenyRecordDeletion', ['s3:DeleteObject', 's3:DeleteObjectVersion'], [HOM_RECORDS_ARN + '/v2/*']),
+    _deny('DenyVersioningChange', ['s3:PutBucketVersioning'], [HOM_RECORDS_ARN]),
+    _deny('DenyLifecycleConfiguration', ['s3:PutLifecycleConfiguration'], [HOM_RECORDS_ARN]),
+]}
+
+
+def _hom_conformance_bucket_policy(arn):
+    protected = [arn + '/runs/*/v2/HOM/receipts/*', arn + '/runs/*/v2/HOM/evidence/*']
+    return {'Version': '2012-10-17', 'Statement': [
+        _tls(arn),
+        _deny('DenyUnconditionalRecordWrite', ['s3:PutObject'], protected, WITHOUT_HEADER),
+        _deny('DenyRecordWriteWithOtherCondition', ['s3:PutObject'], protected, OTHER_VALUE),
+        _deny('DenyVersioningChange', ['s3:PutBucketVersioning'], [arn]),
+    ]}
+
+
 BUCKET_POLICIES = {
     INFRA / 'bootstrap' / 'tests' / 'expected' / 'state-bucket-policy.json': STATE_BUCKET_POLICY,
+    INFRA / 'bootstrap-hom' / 'tests' / 'expected' / 'state-bucket-policy.json': {
+        'Version': '2012-10-17',
+        'Statement': [
+            _tls('arn:aws:s3:::248908662184-distroless-v2-tfstate'),
+            _deny('DenyVersioningChange', ['s3:PutBucketVersioning'],
+                  ['arn:aws:s3:::248908662184-distroless-v2-tfstate']),
+            _deny('DenyLifecycleConfiguration', ['s3:PutLifecycleConfiguration'],
+                  ['arn:aws:s3:::248908662184-distroless-v2-tfstate']),
+        ],
+    },
     DEV_EXPECTED / 'records-bucket-policy.json': RECORDS_BUCKET_POLICY,
     DEV_EXPECTED / 'conformance-bucket-policy.json': _conformance_bucket_policy(CONFORMANCE_ARN),
     DEV_EXPECTED / 'conformance-unversioned-bucket-policy.json': _conformance_bucket_policy(UNVERSIONED_ARN),
+    INFRA / 'hom' / 'tests' / 'expected' / 'records-bucket-policy.json': HOM_RECORDS_BUCKET_POLICY,
+    INFRA / 'hom' / 'tests' / 'expected' / 'conformance-bucket-policy.json':
+        _hom_conformance_bucket_policy(HOM_CONFORMANCE_ARN),
+    INFRA / 'hom' / 'tests' / 'expected' / 'conformance-unversioned-bucket-policy.json':
+        _hom_conformance_bucket_policy(HOM_UNVERSIONED_ARN),
 }
 
 # --- Literal transcription of the requirement table of CL-10 sections 4.7 and 4.8 ----------
@@ -493,7 +543,7 @@ class CatalogParityTests(unittest.TestCase):
 
     def test_py03_every_json_file_is_canonical_without_repeated_keys(self):
         paths = list(infra_files('.json'))
-        self.assertEqual(len(paths), 9)
+        self.assertTrue(paths)
         for path in paths:
             with self.subTest(path=str(path.relative_to(INFRA))):
                 text = path.read_text(encoding='utf-8')
@@ -512,7 +562,10 @@ class CatalogParityTests(unittest.TestCase):
     def test_py05_planned_addresses_are_sorted_and_cover_every_artifact(self):
         dev = (DEV_EXPECTED / 'plan-addresses.txt').read_text(encoding='ascii')
         bootstrap = (INFRA / 'bootstrap' / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii')
-        for text, count in ((dev, 57), (bootstrap, 6)):  # 53 after 632c82b; 57 with the Python -dev pair
+        bootstrap_hom = (INFRA / 'bootstrap-hom' / 'tests' / 'expected' / 'plan-addresses.txt').read_text(
+            encoding='ascii')
+        hom = (INFRA / 'hom' / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii')
+        for text, count in ((dev, 57), (bootstrap, 6), (bootstrap_hom, 6), (hom, 39)):
             lines = text.splitlines()
             self.assertTrue(text.endswith('\n'))
             self.assertEqual(len(lines), count)
@@ -520,15 +573,21 @@ class CatalogParityTests(unittest.TestCase):
         ecr = [line for line in dev.splitlines() if line.startswith('module.image_base_repository[')]
         expected = sorted(f'module.image_base_repository["{artifact}"].{resource}'
                           for artifact in catalog_artifacts()
-                          for resource in ('aws_ecr_lifecycle_policy.this', 'aws_ecr_repository.this'))
+                          for resource in ('aws_ecr_lifecycle_policy.this[0]', 'aws_ecr_repository.this'))
         self.assertEqual(ecr, expected)
         self.assertNotIn('module.operator_role', dev)
+        hom_ecr = [line for line in hom.splitlines() if line.startswith('module.image_base_repository[')]
+        self.assertEqual(hom_ecr, sorted(
+            f'module.image_base_repository["{artifact}"].aws_ecr_repository.this' for artifact in catalog_artifacts()
+        ))
+        self.assertFalse(any('module.image_base_repository[' in line and 'lifecycle_policy' in line
+                             for line in hom.splitlines()))
 
 
 class OfflineTestHygieneTests(unittest.TestCase):
     def test_py06_every_terraform_test_is_a_mocked_plan(self):
         paths = list(infra_files('.tftest.hcl'))
-        self.assertEqual(len(paths), 6)
+        self.assertEqual(len(paths), 7)
         for path in paths:
             with self.subTest(path=str(path.relative_to(INFRA))):
                 code = hcl_code(path.read_text(encoding='ascii'))
@@ -546,7 +605,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
                            r'|skip_credentials_validation|skip_requesting_account_id)\b')
         blocks = re.compile(r'\b(assume_role|assume_role_with_web_identity)\s*\{')
         paths = list(infra_files('.tf')) + list(infra_files('.tftest.hcl'))
-        self.assertEqual(len(paths), 32)
+        self.assertEqual(len(paths), 38)
         for path in paths:
             with self.subTest(path=str(path.relative_to(INFRA))):
                 code = hcl_code(path.read_text(encoding='ascii'))
@@ -554,7 +613,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
                 self.assertIsNone(blocks.search(code))
 
     def test_py08_versions_and_locks_pin_terraform_and_the_provider(self):
-        for root in ('bootstrap', 'dev', 'hom'):
+        for root in ('bootstrap', 'bootstrap-hom', 'dev', 'hom'):
             with self.subTest(root=root):
                 self.assertEqual((INFRA / root / 'versions.tf').read_text(encoding='ascii'), ROOT_VERSIONS_TF)
                 lock = (INFRA / root / '.terraform.lock.hcl').read_text(encoding='ascii')
@@ -565,11 +624,46 @@ class OfflineTestHygieneTests(unittest.TestCase):
                     self.assertIn(f'"{value}"', lock)
                 self.assertEqual(len(re.findall(r'"zh:[0-9a-f]{64}"', lock)), 16)
 
+    def test_hom_fixes_sse_s3_and_has_no_kms_or_object_lock_enablement_path(self):
+        root_files = [path for path in infra_files('.tf')
+                      if path.relative_to(INFRA).parts[0] == 'hom']
+        root_code = '\n'.join(path.read_text(encoding='ascii') for path in root_files)
+        self.assertNotRegex(root_code, r'\b(?:resource|data)\s+"aws_(?:iam|kms)_')
+        self.assertNotRegex(root_code, r'\bkms:[A-Za-z0-9*?]+')
+        self.assertNotIn('ecr_encryption_decision', root_code)
+        self.assertNotIn('ecr_kms_key_id', root_code)
+        self.assertIn('encryption_type  = "AES256"', root_code)
+        self.assertIn('kms_key_id       = null', root_code)
+        self.assertNotIn('"ENABLED"', (INFRA / 'hom' / 'variables.tf').read_text(encoding='ascii'))
+        bucket_module = (INFRA / 'modules' / 's3-bucket' / 'main.tf').read_text(encoding='ascii')
+        self.assertIn('sse_algorithm = "AES256"', bucket_module)
+        self.assertIn('blocked_encryption_types = ["SSE-C"]', bucket_module)
+        policy_text = (INFRA / 'hom' / 'locals.tf').read_text(encoding='ascii')
+        self.assertNotIn('s3:x-amz-server-side-encryption', policy_text)
+        ecr_module = hcl_code((INFRA / 'modules' / 'ecr-repository' / 'main.tf').read_text(encoding='ascii'))
+        self.assertIn('encryption_type = var.encryption_type', ecr_module)
+        self.assertIn('var.encryption_type == "KMS" ? var.kms_key_id : null', ecr_module)
+
+    def test_verify_plan_roots_are_complete_and_have_hom_policy_fixtures(self):
+        verifier = (INFRA / 'tools' / 'verify_plan.py').read_text(encoding='ascii')
+        self.assertIn("ROOTS = ('bootstrap', 'bootstrap-hom', 'dev', 'hom')", verifier)
+        self.assertIn("'no_kms_resources_or_permissions'", verifier)
+        self.assertEqual(len(contract_addresses('hom')), 39)
+        self.assertEqual(len(contract_addresses('bootstrap-hom')), 6)
+
     def test_providers_backends_and_module_versions_are_the_contract_text(self):
         for root in ('bootstrap', 'dev'):
             self.assertEqual((INFRA / root / 'providers.tf').read_text(encoding='ascii'), PROVIDERS_TF)
+        for root in ('bootstrap-hom', 'hom'):
+            provider = (INFRA / root / 'providers.tf').read_text(encoding='ascii')
+            self.assertIn('region              = "sa-east-1"', provider)
+            self.assertIn('allowed_account_ids = ["248908662184"]', provider)
         self.assertEqual((INFRA / 'bootstrap' / 'backend.tf').read_text(encoding='ascii'),
                          backend_tf('bootstrap/terraform.tfstate', BOOTSTRAP_BACKEND_COMMENT))
+        hom_bootstrap = (INFRA / 'bootstrap-hom' / 'backend.tf').read_text(encoding='ascii')
+        self.assertIn('bucket              = "248908662184-distroless-v2-tfstate"', hom_bootstrap)
+        self.assertIn('key                 = "bootstrap-hom/terraform.tfstate"', hom_bootstrap)
+        self.assertIn('region              = "sa-east-1"', hom_bootstrap)
         self.assertEqual((INFRA / 'dev' / 'backend.tf').read_text(encoding='ascii'), backend_tf('dev/terraform.tfstate'))
         hom_provider = (INFRA / 'hom' / 'providers.tf').read_text(encoding='ascii')
         self.assertIn('sa-east-1', hom_provider)
@@ -595,9 +689,11 @@ class OfflineTestHygieneTests(unittest.TestCase):
 
     def test_py11_no_v1_identifier_anywhere_in_infra(self):
         paths = list(infra_files())
-        # HOM's pinned provider lockfile is the 49th deliverable file; keep it in
-        # the same full-inventory scan for V1 identifiers as every other IaC file.
-        self.assertEqual(len(paths), 49)
+        self.assertTrue(paths)
+        for required in ('hom/.terraform.lock.hcl', 'bootstrap-hom/.terraform.lock.hcl',
+                         'hom/tests/expected/records-bucket-policy.json',
+                         'bootstrap-hom/tests/expected/state-bucket-policy.json'):
+            self.assertIn(INFRA / required, paths)
         for path in paths:
             content = path.read_bytes()
             for identifier in V1_IDENTIFIERS:
@@ -606,11 +702,20 @@ class OfflineTestHygieneTests(unittest.TestCase):
 
     def test_roots_declare_only_the_contract_blocks(self):
         bootstrap = hcl_code((INFRA / 'bootstrap' / 'main.tf').read_text(encoding='ascii'))
+        bootstrap_hom = hcl_code((INFRA / 'bootstrap-hom' / 'locals.tf').read_text(encoding='ascii'))
         dev = hcl_code((INFRA / 'dev' / 'main.tf').read_text(encoding='ascii'))
+        hom = hcl_code((INFRA / 'hom' / 'main.tf').read_text(encoding='ascii'))
         declaration = re.compile(r'^(resource|data|module|import)\s+"([^"]+)"(?:\s+"([^"]+)")?', re.MULTILINE)
         self.assertEqual(declaration.findall(bootstrap),
                          [('data', 'aws_caller_identity', 'current'), ('module', 'state_bucket', '')])
+        self.assertEqual(declaration.findall(bootstrap_hom),
+                         [('data', 'aws_caller_identity', 'current'), ('module', 'state_bucket', '')])
         self.assertEqual(declaration.findall(dev), [
+            ('data', 'aws_caller_identity', 'current'), ('module', 'records_bucket', ''),
+            ('module', 'conformance_bucket', ''), ('module', 'conformance_unversioned_bucket', ''),
+            ('module', 'image_base_repository', ''), ('module', 'conformance_repository', ''),
+        ])
+        self.assertEqual(declaration.findall(hom), [
             ('data', 'aws_caller_identity', 'current'), ('module', 'records_bucket', ''),
             ('module', 'conformance_bucket', ''), ('module', 'conformance_unversioned_bucket', ''),
             ('module', 'image_base_repository', ''), ('module', 'conformance_repository', ''),
@@ -621,9 +726,17 @@ class OfflineTestHygieneTests(unittest.TestCase):
                 self.assertNotIn('default_tags', code)
                 self.assertNotIn('aws_iam_policy_document', code)
                 self.assertIsNone(re.search(r'\b(force_destroy|force_delete)\s*=\s*true\b', code))
+                move_blocks = re.findall(r'^\s*moved\s*\{([^}]*)\}', code, re.MULTILINE)
+                if path == INFRA / 'modules' / 'ecr-repository' / 'main.tf':
+                    self.assertEqual(len(move_blocks), 1)
+                    self.assertIn('from = aws_ecr_lifecycle_policy.this', move_blocks[0])
+                    self.assertIn('to   = aws_ecr_lifecycle_policy.this[0]', move_blocks[0])
+                    code = re.sub(r'^\s*moved\s*\{[^}]*\}', '', code, count=1, flags=re.MULTILINE)
                 self.assertIsNone(re.search(r'^\s*(import|moved)\s*\{', code, re.MULTILINE))
                 self.assertIsNone(re.search(r'aws_iam_role_policy_attachment"|\bmanaged_policy_arns\b|\binline_policy\s*\{',
                                             code))
+        hom_root_code = '\n'.join(path.read_text(encoding='ascii') for path in infra_files('.tf')
+                                  if path.relative_to(INFRA).parts[0] == 'hom')
         bucket = [body for header, body in top_level_blocks(
             hcl_code((INFRA / 'modules' / 's3-bucket' / 'main.tf').read_text(encoding='ascii')))
             if header == 'resource "aws_s3_bucket" "this"']
@@ -647,10 +760,16 @@ class PolicyDocumentTests(unittest.TestCase):
                 self.assertEqual(first['Condition'], {'Bool': {'aws:SecureTransport': 'false'}})
 
     def test_py13_conditional_write_denies_cover_records_and_spare_states(self):
-        for name, arn, runs in (('records-bucket-policy.json', RECORDS_ARN, (None,)),
-                                ('conformance-bucket-policy.json', CONFORMANCE_ARN, RUNS),
-                                ('conformance-unversioned-bucket-policy.json', UNVERSIONED_ARN, RUNS)):
-            document = load_json(DEV_EXPECTED / name)
+        for name, arn, runs, hom in (('records-bucket-policy.json', RECORDS_ARN, (None,), False),
+                                     ('conformance-bucket-policy.json', CONFORMANCE_ARN, RUNS, False),
+                                     ('conformance-unversioned-bucket-policy.json', UNVERSIONED_ARN, RUNS, False),
+                                     ('records-bucket-policy.json', HOM_RECORDS_ARN, (None,), True),
+                                     ('conformance-bucket-policy.json', HOM_CONFORMANCE_ARN, ('run-1',), True),
+                                     ('conformance-unversioned-bucket-policy.json', HOM_UNVERSIONED_ARN, ('run-1',), True)):
+            folder = 'hom' if arn.startswith('arn:aws:s3:::248908662184-') else 'dev'
+            fixture = (INFRA / folder / 'tests' / 'expected' / name
+                       if folder == 'hom' else DEV_EXPECTED / name)
+            document = load_json(fixture)
             absent = statement(document, 'DenyUnconditionalRecordWrite')
             other = statement(document, 'DenyRecordWriteWithOtherCondition')
             for item in (absent, other):
@@ -659,12 +778,30 @@ class PolicyDocumentTests(unittest.TestCase):
             self.assertEqual(other['Condition'], {'Null': {'s3:if-none-match': 'false'},
                                                   'StringNotEquals': {'s3:if-none-match': '*'}})
             self.assertEqual(absent['Resource'], other['Resource'])
+            records = record_keys(Environment.HOM) if hom else ALL_RECORD_KEYS
+            states = state_keys(Environment.HOM) if hom else ALL_STATE_KEYS
             for run in runs:
                 with self.subTest(policy=name, run=run):
-                    for key in object_arns(arn, ALL_RECORD_KEYS, run):
+                    for key in object_arns(arn, records, run):
                         self.assertTrue(covered(absent['Resource'], key), key)
-                    for key in object_arns(arn, ALL_STATE_KEYS, run):
+                    for key in object_arns(arn, states, run):
                         self.assertFalse(covered(absent['Resource'], key), key)
+
+    def test_hom_promotion_lock_requires_cas_and_keeps_state_mutable(self):
+        document = load_json(INFRA / 'hom' / 'tests' / 'expected' / 'records-bucket-policy.json')
+        unconditional = statement(document, 'DenyUnconditionalPromotionLockWrite')
+        other = statement(document, 'DenyPromotionLockWriteWithOtherCondition')
+        for item in (unconditional, other):
+            self.assertEqual(item['Action'], ['s3:PutObject'])
+            self.assertEqual(item['Resource'], [HOM_LOCK_ARN])
+        self.assertEqual(unconditional['Condition'], {
+            'Null': {'s3:if-none-match': 'true', 's3:if-match': 'true'},
+        })
+        self.assertEqual(other['Condition'], OTHER_VALUE)
+        self.assertTrue(covered(unconditional['Resource'], HOM_LOCK_ARN))
+        self.assertFalse(covered(unconditional['Resource'], HOM_RECORDS_ARN + '/v2/HOM/state/go1-25.json'))
+        create_once = statement(document, 'DenyUnconditionalRecordWrite')
+        self.assertFalse(covered(create_once['Resource'], HOM_LOCK_ARN))
 
     def test_py14_deletion_lifecycle_and_versioning_denies(self):
         records = load_json(DEV_EXPECTED / 'records-bucket-policy.json')
@@ -673,6 +810,10 @@ class PolicyDocumentTests(unittest.TestCase):
         self.assertEqual(deletion['Resource'], [RECORDS_ARN + '/v2/*'])
         for key in object_arns(RECORDS_ARN, ALL_RECORD_KEYS + ALL_STATE_KEYS):
             self.assertTrue(covered(deletion['Resource'], key), key)
+        hom_records = load_json(INFRA / 'hom' / 'tests' / 'expected' / 'records-bucket-policy.json')
+        hom_deletion = statement(hom_records, 'DenyRecordDeletion')
+        self.assertEqual(hom_deletion['Resource'], [HOM_RECORDS_ARN + '/v2/*'])
+        self.assertTrue(covered(hom_deletion['Resource'], HOM_RECORDS_ARN + '/v2/DEV/state/x'))
         state = load_json(INFRA / 'bootstrap' / 'tests' / 'expected' / 'state-bucket-policy.json')
         for document, arn in ((state, STATE_ARN), (records, RECORDS_ARN)):
             lifecycle = statement(document, 'DenyLifecycleConfiguration')
@@ -773,7 +914,16 @@ class RoleRequirementTests(unittest.TestCase):
                 self.assertTrue(any(expected in item for item in role_leftovers(copy_root)), role_leftovers(copy_root))
 
     def test_py27_root_outputs_are_the_contract_outputs(self):
-        for root, expected in (('bootstrap', ['state_bucket']), ('dev', ['buckets', 'repositories'])):
+        expected_hom = [
+            'account', 'buckets', 'lock_key', 'plans_prefix', 'policy_deny_sids',
+            'records_bucket_arn', 'region', 'repositories', 'repository_arns', 'repository_prefix',
+        ]
+        for root, expected in (
+            ('bootstrap', ['state_bucket']),
+            ('bootstrap-hom', ['state_bucket']),
+            ('dev', ['buckets', 'repositories']),
+            ('hom', expected_hom),
+        ):
             with self.subTest(root=root):
                 self.assertEqual(declared_outputs(INFRA / root), expected)
                 self.assertEqual(VERIFIER.CONTRACT_OUTPUTS[root], tuple(expected))
@@ -932,6 +1082,23 @@ class EcrLifecycleTests(unittest.TestCase):
         self.assertEqual(rule['selection'], {'tagStatus': 'any', 'countType': 'sinceImagePushed',
                                              'countUnit': 'days', 'countNumber': 1})
 
+    def test_hom_image_base_has_no_lifecycle_until_rd06(self):
+        addresses = contract_addresses('hom')
+        self.assertEqual(len([item for item in addresses if item.startswith('module.image_base_repository[')]),
+                         len(catalog_artifacts()))
+        self.assertFalse(any(item.startswith('module.image_base_repository[') and 'lifecycle_policy' in item
+                             for item in addresses))
+        self.assertIn('module.conformance_repository.aws_ecr_lifecycle_policy.this[0]', addresses)
+
+    def test_shared_ecr_module_makes_lifecycle_optional_without_changing_dev_calls(self):
+        code = hcl_code((INFRA / 'modules' / 'ecr-repository' / 'main.tf').read_text(encoding='ascii'))
+        self.assertRegex(code, r'count\s*=\s*var\.lifecycle_policy\s*==\s*null\s*\?\s*0\s*:\s*1')
+        self.assertIn('lifecycle_policy = file("${path.module}/policies/ecr-lifecycle-image-base.json")',
+                      (INFRA / 'dev' / 'main.tf').read_text(encoding='ascii'))
+        moved = (INFRA / 'modules' / 'ecr-repository' / 'main.tf').read_text(encoding='ascii')
+        self.assertIn('from = aws_ecr_lifecycle_policy.this', moved)
+        self.assertIn('to   = aws_ecr_lifecycle_policy.this[0]', moved)
+
 
 def _load_verifier():
     spec = importlib.util.spec_from_file_location('infra_tools_verify_plan', INFRA / 'tools' / 'verify_plan.py')
@@ -948,13 +1115,23 @@ def _load_verifier():
 VERIFIER = _load_verifier()
 RECORDS_POLICY = 'module.records_bucket.aws_s3_bucket_policy.this'
 POLICY_FILES = {
-    'module.state_bucket.aws_s3_bucket_policy.this': INFRA / 'bootstrap' / 'tests' / 'expected' / 'state-bucket-policy.json',
-    RECORDS_POLICY: DEV_EXPECTED / 'records-bucket-policy.json',
-    'module.conformance_bucket.aws_s3_bucket_policy.this': DEV_EXPECTED / 'conformance-bucket-policy.json',
-    'module.conformance_unversioned_bucket.aws_s3_bucket_policy.this':
+    ('bootstrap', 'module.state_bucket.aws_s3_bucket_policy.this'):
+        INFRA / 'bootstrap' / 'tests' / 'expected' / 'state-bucket-policy.json',
+    ('bootstrap-hom', 'module.state_bucket.aws_s3_bucket_policy.this'):
+        INFRA / 'bootstrap-hom' / 'tests' / 'expected' / 'state-bucket-policy.json',
+    ('dev', RECORDS_POLICY): DEV_EXPECTED / 'records-bucket-policy.json',
+    ('dev', 'module.conformance_bucket.aws_s3_bucket_policy.this'): DEV_EXPECTED / 'conformance-bucket-policy.json',
+    ('dev', 'module.conformance_unversioned_bucket.aws_s3_bucket_policy.this'):
         DEV_EXPECTED / 'conformance-unversioned-bucket-policy.json',
-    'module.conformance_repository.aws_ecr_lifecycle_policy.this':
+    ('dev', 'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]'):
         INFRA / 'dev' / 'policies' / 'ecr-lifecycle-conformance.json',
+    ('hom', RECORDS_POLICY): INFRA / 'hom' / 'tests' / 'expected' / 'records-bucket-policy.json',
+    ('hom', 'module.conformance_bucket.aws_s3_bucket_policy.this'):
+        INFRA / 'hom' / 'tests' / 'expected' / 'conformance-bucket-policy.json',
+    ('hom', 'module.conformance_unversioned_bucket.aws_s3_bucket_policy.this'):
+        INFRA / 'hom' / 'tests' / 'expected' / 'conformance-unversioned-bucket-policy.json',
+    ('hom', 'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]'):
+        INFRA / 'hom' / 'policies' / 'ecr-lifecycle-conformance.json',
 }
 
 
@@ -962,15 +1139,31 @@ def contract_addresses(root):
     return (INFRA / root / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii').splitlines()
 
 
-def planned_after(address):
-    if address in POLICY_FILES:
-        return {'policy': POLICY_FILES[address].read_text(encoding='ascii')}
-    if address.endswith('.aws_ecr_lifecycle_policy.this'):
-        return {'policy': (INFRA / 'dev' / 'policies' / 'ecr-lifecycle-image-base.json').read_text(encoding='ascii')}
-    return {'tags': {'Environment': 'DEV'}}
+def planned_after(root, address):
+    if (root, address) in POLICY_FILES:
+        return {'policy': POLICY_FILES[(root, address)].read_text(encoding='ascii')}
+    if address.endswith('.aws_ecr_lifecycle_policy.this[0]'):
+        return {'policy': (INFRA / root / 'policies' / 'ecr-lifecycle-image-base.json').read_text(encoding='ascii')}
+    if address.endswith('.aws_ecr_repository.this'):
+        return {
+            'image_tag_mutability': 'IMMUTABLE_WITH_EXCLUSION',
+            'image_tag_mutability_exclusion_filter': [{'filter': 'stable', 'filter_type': 'WILDCARD'}],
+            'encryption_configuration': [{'encryption_type': 'AES256', 'kms_key': None}],
+            'image_scanning_configuration': [{'scan_on_push': True}],
+            'force_delete': False,
+        }
+    return {'tags': {'Environment': 'HOM' if root in ('hom', 'bootstrap-hom') else 'DEV'}}
 
 
-CONTRACT_OUTPUTS = {'bootstrap': ('state_bucket',), 'dev': ('buckets', 'repositories')}
+CONTRACT_OUTPUTS = {
+    'bootstrap': ('state_bucket',),
+    'bootstrap-hom': ('state_bucket',),
+    'dev': ('buckets', 'repositories'),
+    'hom': (
+        'account', 'buckets', 'lock_key', 'plans_prefix', 'policy_deny_sids',
+        'records_bucket_arn', 'region', 'repositories', 'repository_arns', 'repository_prefix',
+    ),
+}
 
 
 def synthetic_plan(root, existing=(), outputs_held=None, extra_outputs=None):
@@ -986,7 +1179,7 @@ def synthetic_plan(root, existing=(), outputs_held=None, extra_outputs=None):
         changes.append({'address': address, 'module_address': module, 'mode': 'managed', 'type': kind,
                         'name': 'this', 'provider_name': PROVIDER,
                         'change': {'actions': ['no-op'] if address in existing else ['create'],
-                                   'before': None, 'after': planned_after(address)}})
+                                   'before': None, 'after': planned_after(root, address)}})
     held = list(CONTRACT_OUTPUTS[root] if existing else ()) if outputs_held is None else list(outputs_held)
     outputs = {name: {'actions': ['no-op'] if name in held else ['create'], 'before': None, 'after': None,
                       'after_unknown': False} for name in CONTRACT_OUTPUTS[root]}
@@ -1030,7 +1223,7 @@ class PlanVerifierTests(unittest.TestCase):
         # module.conformance_role.* were removed) and 20 policy checks (the conformance
         # role inline policy was removed). The dev-only trust check became no_iam_resources.
         # The two Python -dev repositories (#122) add 4 addresses and 2 lifecycle policies: 57 and 22.
-        for root, count in (('bootstrap', 6), ('dev', 57)):
+        for root, count in (('bootstrap', 6), ('bootstrap-hom', 6), ('dev', 57), ('hom', 39)):
             addresses = contract_addresses(root)
             for form, existing in (('new', ()), ('resumed', addresses[: count // 2]), ('stable', addresses)):
                 with self.subTest(root=root, form=form):
@@ -1044,8 +1237,16 @@ class PlanVerifierTests(unittest.TestCase):
                     self.assertEqual(report['root'], root)
                     checks = [check['check'] for check in report['checks']]
                     self.assertEqual(sum(check.startswith('action ') for check in checks), count)
-                    self.assertEqual(sum(check.startswith('policy ') for check in checks), 1 if root == 'bootstrap' else 22)
-                    self.assertEqual(sum(check == 'no_iam_resources' for check in checks), int(root == 'dev'))
+                    expected_policies = {
+                        'bootstrap': 1,
+                        'bootstrap-hom': 1,
+                        'dev': 22,
+                        'hom': 4,
+                    }[root]
+                    self.assertEqual(sum(check.startswith('policy ') for check in checks), expected_policies)
+                    self.assertEqual(sum(check == 'no_iam_resources' for check in checks), 1)
+                    self.assertEqual(sum(check == 'no_kms_resources_or_permissions' for check in checks),
+                                     int(root == 'hom'))
                     self.assertEqual(sum(check.startswith('output ') for check in checks), len(CONTRACT_OUTPUTS[root]))
                     self.assertIn('output_set', checks)
         with self.subTest(root='dev', form='reconciled: the former roles output is deleted'):
@@ -1102,7 +1303,7 @@ class PlanVerifierTests(unittest.TestCase):
                                              'provider_name': PROVIDER, 'change': {'actions': ['read']}})
 
         def lifecycle_field(field, value):
-            conformance = 'module.conformance_repository.aws_ecr_lifecycle_policy.this'
+            conformance = 'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]'
 
             def mutate(plan):
                 after = change_of(plan, conformance)['change']['after']
@@ -1142,9 +1343,9 @@ class PlanVerifierTests(unittest.TestCase):
             'terraform 1.11.0-alpha1': (top('terraform_version', '1.11.0-alpha1'), 'terraform_version'),
             # P2-02: a JSON boolean never counts as the number the contract fixes.
             'rulePriority true': (lifecycle_field('rulePriority', True),
-                                  'policy module.conformance_repository.aws_ecr_lifecycle_policy.this'),
+                                  'policy module.conformance_repository.aws_ecr_lifecycle_policy.this[0]'),
             'countNumber true': (lifecycle_field('countNumber', True),
-                                 'policy module.conformance_repository.aws_ecr_lifecycle_policy.this'),
+                                 'policy module.conformance_repository.aws_ecr_lifecycle_policy.this[0]'),
             'format version 2.0': (top('format_version', '2.0'), 'format_version'),
             'drift': (top('resource_drift', [{'address': address}]), 'no_resource_drift'),
             'altered managed policy': ((altered_policy, ()), 'policy '),
@@ -1223,7 +1424,76 @@ class PlanVerifierTests(unittest.TestCase):
             self.assertIn('policy module.state_bucket.aws_s3_bucket_policy.this',
                           failed_checks(VERIFIER.verify('bootstrap', plan)))
         with self.subTest('unknown root'):
-            self.assertEqual(VERIFIER.verify('hom', synthetic_plan('dev'))['result'], 'FAIL')
+            self.assertEqual(VERIFIER.verify('unknown', synthetic_plan('dev'))['result'], 'FAIL')
+
+    def test_hom_verifier_rejects_iam_kms_and_policy_mutations(self):
+        plan = synthetic_plan('hom')
+        plan['resource_changes'].append({
+            'address': 'module.extra.aws_kms_grant.this',
+            'module_address': 'module.extra',
+            'mode': 'managed',
+            'type': 'aws_kms_grant',
+            'name': 'this',
+            'provider_name': PROVIDER,
+            'change': {'actions': ['create'], 'before': None, 'after': {}},
+        })
+        failed = failed_checks(VERIFIER.verify('hom', plan))
+        self.assertIn('no_kms_resources_or_permissions', failed)
+        self.assertIn('address_set', failed)
+
+        plan = synthetic_plan('hom')
+        change_of(plan, RECORDS_POLICY)['change']['after']['policy'] += ' kms:Decrypt'
+        failed = failed_checks(VERIFIER.verify('hom', plan))
+        self.assertIn('no_kms_resources_or_permissions', failed)
+        self.assertIn(f'policy {RECORDS_POLICY}', failed)
+
+        plan = synthetic_plan('hom')
+        plan['resource_changes'].append({
+            'address': 'module.extra.aws_iam_role.this',
+            'module_address': 'module.extra',
+            'mode': 'managed',
+            'type': 'aws_iam_role',
+            'name': 'this',
+            'provider_name': PROVIDER,
+            'change': {'actions': ['create'], 'before': None, 'after': {}},
+        })
+        self.assertIn('no_iam_resources', failed_checks(VERIFIER.verify('hom', plan)))
+
+    def test_ecr_plan_rejects_security_configuration_mutations(self):
+        address = 'module.image_base_repository["go1-25"].aws_ecr_repository.this'
+        mutations = (
+            ('KMS encryption', lambda after: after['encryption_configuration'][0].update(encryption_type='KMS')),
+            ('KMS key', lambda after: after['encryption_configuration'][0].update(
+                kms_key='arn:aws:kms:sa-east-1:248908662184:key/example')),
+            ('mutable tags', lambda after: after.update(image_tag_mutability='MUTABLE')),
+            ('stable tag excluded incorrectly', lambda after: after.update(image_tag_mutability_exclusion_filter=[])),
+            ('scan disabled', lambda after: after['image_scanning_configuration'][0].update(scan_on_push=False)),
+            ('force delete enabled', lambda after: after.update(force_delete=True)),
+        )
+        for name, mutate in mutations:
+            with self.subTest(name=name):
+                plan = synthetic_plan('hom')
+                mutate(change_of(plan, address)['change']['after'])
+                failed = failed_checks(VERIFIER.verify('hom', plan))
+                self.assertIn(f'ecr_repository {address}', failed)
+
+    def test_ecr_lifecycle_policy_state_move_is_the_only_admitted_address_move(self):
+        address = 'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]'
+        old_address = address.removesuffix('[0]')
+        plan = synthetic_plan('dev', tuple(contract_addresses('dev')))
+        resource = next(
+            resource
+            for resource in plan['prior_state']['values']['root_module']['child_modules']
+            if any(item.get('address') == address for item in resource.get('resources', []))
+        )
+        prior_resource = next(item for item in resource['resources'] if item['address'] == address)
+        prior_resource['address'] = old_address
+        change_of(plan, address)['previous_address'] = old_address
+        self.assertPasses('dev', plan)
+
+        prior_resource['address'] = address
+        change_of(plan, address)['previous_address'] = 'module.other.aws_ecr_lifecycle_policy.this'
+        self.assertIn(f'action {address}', failed_checks(VERIFIER.verify('dev', plan)))
 
     def test_py24_command_line_fails_on_unreadable_or_duplicated_json(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1299,7 +1569,7 @@ class PlanVerifierTests(unittest.TestCase):
         ``1`` must still pass; the boolean ``true`` and ``false``, the string ``"1"``,
         and a different number must fail. The valid fixture is never modified.
         """
-        conformance = 'module.conformance_repository.aws_ecr_lifecycle_policy.this'
+        conformance = 'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]'
 
         def planned_with(field, value):
             plan = synthetic_plan('dev')

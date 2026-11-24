@@ -7,8 +7,9 @@ mock_provider "aws" {
 }
 
 variables {
-  object_lock_decision    = "DISABLED"
-  ecr_encryption_decision = "AES256"
+  records_retention_decision    = "NO_EXPIRATION"
+  image_base_lifecycle_decision = "NONE"
+  object_lock_decision          = "DISABLED"
 }
 
 run "hom_resources_match_the_catalog" {
@@ -36,11 +37,23 @@ run "hom_resources_match_the_catalog" {
       for repository in concat(values(module.image_base_repository), [module.conformance_repository]) : (
         repository.settings.image_tag_mutability == "IMMUTABLE_WITH_EXCLUSION" &&
         jsonencode(repository.settings.encryption_types) == jsonencode(["AES256"]) &&
+        jsonencode(repository.settings.encryption_kms_keys) == jsonencode([null]) &&
         repository.settings.scan_on_push == true &&
         repository.settings.force_delete == false
       )
     ])
-    error_message = "HOM repositories are private, AES256 when PENDING, scanned, and never force deleted."
+    error_message = "All HOM repositories use AES256 with no KMS key, scan on push, and cannot be force deleted."
+  }
+
+  assert {
+    condition = (
+      alltrue([for repository in values(module.image_base_repository) :
+        repository.settings.lifecycle_policy == null
+      ]) &&
+      module.conformance_repository.settings.lifecycle_policy ==
+      file("${path.module}/policies/ecr-lifecycle-conformance.json")
+    )
+    error_message = "Image-base lifecycle is absent for RD-06; conformance keeps its disposable one-day lifecycle."
   }
 
   assert {
@@ -50,7 +63,7 @@ run "hom_resources_match_the_catalog" {
       module.conformance_bucket.settings.force_destroy == false &&
       module.conformance_unversioned_bucket.settings.force_destroy == false
     )
-    error_message = "PENDING RD-07 does not enable Object Lock and all buckets disable force destroy."
+    error_message = "Object Lock remains disabled and all buckets disable force destroy."
   }
 
   assert {
@@ -62,11 +75,91 @@ run "hom_resources_match_the_catalog" {
   }
 
   assert {
+    condition = alltrue([
+      for bucket in [module.records_bucket, module.conformance_bucket, module.conformance_unversioned_bucket] : (
+        jsonencode(bucket.settings.public_access_block) == jsonencode({
+          block_public_acls       = true
+          block_public_policy     = true
+          ignore_public_acls      = true
+          restrict_public_buckets = true
+        }) &&
+        bucket.settings.encryption.sse_algorithm == "AES256" &&
+        jsonencode(bucket.settings.encryption.blocked_encryption_types) == jsonencode(["SSE-C"]) &&
+        bucket.settings.force_destroy == false
+      )
+    ])
+    error_message = "All HOM S3 buckets have public access blocked, SSE-S3 defaults, and SSE-C blocked."
+  }
+
+  assert {
+    condition = (
+      module.records_bucket.settings.versioning_status == "Enabled" &&
+      module.conformance_bucket.settings.versioning_status == "Enabled" &&
+      module.conformance_unversioned_bucket.settings.versioning_status == null &&
+      module.records_bucket.settings.lifecycle_rules == [] &&
+      length(module.conformance_bucket.settings.lifecycle_rules) == 2 &&
+      length(module.conformance_unversioned_bucket.settings.lifecycle_rules) == 1
+    )
+    error_message = "Records do not expire; conformance retention follows the disposable bucket contract."
+  }
+
+  assert {
+    condition = (
+      jsondecode(module.records_bucket.settings.policy) ==
+      jsondecode(file("${path.module}/tests/expected/records-bucket-policy.json")) &&
+      jsondecode(module.conformance_bucket.settings.policy) ==
+      jsondecode(file("${path.module}/tests/expected/conformance-bucket-policy.json")) &&
+      jsondecode(module.conformance_unversioned_bucket.settings.policy) ==
+      jsondecode(file("${path.module}/tests/expected/conformance-unversioned-bucket-policy.json"))
+    )
+    error_message = "All HOM S3 policies match their independent reviewed fixtures."
+  }
+
+  assert {
+    condition = (
+      module.records_bucket.settings.control_buckets == toset([
+        module.records_bucket.name
+      ]) &&
+      module.conformance_bucket.settings.control_buckets == toset([
+        module.conformance_bucket.name
+      ]) &&
+      module.conformance_unversioned_bucket.settings.control_buckets == toset([
+        module.conformance_unversioned_bucket.name
+      ])
+    )
+    error_message = "Every HOM bucket control applies to the intended bucket."
+  }
+
+  assert {
     condition = jsonencode(output.buckets) == jsonencode({
       records                 = "248908662184-distroless-v2-records-hom"
       conformance             = "248908662184-distroless-v2-conformance-hom"
       conformance_unversioned = "248908662184-distroless-v2-conformance-unversioned-hom"
     })
     error_message = "HOM outputs name exactly the three buckets."
+  }
+
+  assert {
+    condition = (
+      output.account == "248908662184" &&
+      output.region == "sa-east-1" &&
+      output.records_bucket_arn == "arn:aws:s3:::248908662184-distroless-v2-records-hom" &&
+      output.repository_prefix == "image-base-" &&
+      output.lock_key == "v2/HOM/state/promotion-lock.json" &&
+      output.plans_prefix == "v2/HOM/evidence/copy-plans/" &&
+      length(output.repository_arns) == 18 &&
+      output.repository_arns["go1-25"] == "arn:aws:ecr:sa-east-1:248908662184:repository/image-base-go1-25" &&
+      output.policy_deny_sids == [
+        "DenyInsecureTransport",
+        "DenyUnconditionalRecordWrite",
+        "DenyRecordWriteWithOtherCondition",
+        "DenyUnconditionalPromotionLockWrite",
+        "DenyPromotionLockWriteWithOtherCondition",
+        "DenyRecordDeletion",
+        "DenyVersioningChange",
+        "DenyLifecycleConfiguration"
+      ]
+    )
+    error_message = "The HOM outputs expose the complete deterministic #42 foundation interface."
   }
 }
