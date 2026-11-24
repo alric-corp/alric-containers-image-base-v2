@@ -1,8 +1,9 @@
 """Contraprovas do verificador de elegibilidade do PR mecânico (#218, D19-R1): sem rede e sem Git.
 
-Os casos partem de uma atualização real simulada: a receita real do repositório (nodejs24 e nodejs22) com a
-versão e os hashes trocados. Cada HOLD fixa o código do motivo, não só a decisão, para que cada regra seja
-morta por um caso próprio.
+Os casos partem de uma receita de fixture, escrita neste arquivo no formato das receitas da rota A do Node, com
+versão e hashes próprios. Nenhum caso lê a versão viva de uma receita do repositório: uma atualização legítima
+da receita não pode reprovar estes testes. Só um teste lê as receitas vivas, e só para provar que o leitor de
+pins ainda as entende, sem fixar versão. Cada HOLD fixa o código do motivo, não só a decisão.
 """
 import copy
 import hashlib
@@ -16,37 +17,112 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pipeline' / 'scripts'))
 import mechanical_update_eligibility as elig  # noqa: E402
 
-POLICY = (ROOT / 'pipeline/mechanical-update/D19.json').read_bytes()
+AUTHOR = 4242
+_policy = json.loads((ROOT / 'pipeline/mechanical-update/D19.json').read_bytes())
+_policy['authors'] = [AUTHOR]
+POLICY = json.dumps(_policy).encode()
 HEAD, BASE = 'a' * 40, 'b' * 40
 CHECK = 'Suite and architecture tests (Python 3.15)'
+APP = 'github-actions'
+OLD, NEW = '1.2.3', '1.2.4'
+RECIPE = """# Fixture of a route A recipe: the official release binary, unmodified, in a Factory APK.
+# This is not a Wolfi package, and no image uses it.
+#
+# Where the hashes come from: release/v{version}/SHASUMS256.txt, signed by the release key.
+package:
+  name: image-base-nodejs-{major}
+  version: "{version}"
+  epoch: 0
+  description: Official release binary, repackaged unmodified by the Factory.
+  url: https://nodejs.org/dist/v{version}/
+
+environment:
+  contents:
+    repositories:
+      - https://packages.wolfi.dev/os
+    packages:
+      - busybox
+
+pipeline:
+  - if: ${{{{build.arch}}}} == 'x86_64'
+    uses: fetch
+    with:
+      uri: https://nodejs.org/dist/v${{{{package.version}}}}/node-v${{{{package.version}}}}-linux-x64.tar.xz
+      expected-sha256: {tar_x86_64}
+      purl-name: node
+
+  - if: ${{{{build.arch}}}} == 'aarch64'
+    uses: fetch
+    with:
+      uri: https://nodejs.org/dist/v${{{{package.version}}}}/node-v${{{{package.version}}}}-linux-arm64.tar.xz
+      expected-sha256: {tar_aarch64}
+      purl-name: node
+
+  - name: Install only the runtime binary and its license
+    runs: |
+      set -eu
+      case "${{{{build.arch}}}}" in
+        x86_64) expected={bin_x86_64} ;;
+        aarch64) expected={bin_aarch64} ;;
+        *) echo "unsupported architecture" >&2; exit 1 ;;
+      esac
+      install -D -m 0755 bin/node "${{{{targets.destdir}}}}/usr/bin/node"
+"""
 
 
 def fake(label):
     return hashlib.sha256(label.encode()).hexdigest()
 
 
-def update(unit='nodejs24', new='24.22.4'):
-    path = f'pipeline/melange/image-base-nodejs-{unit[-2:]}.yaml'
-    before = (ROOT / path).read_text(encoding='utf-8')
-    old_pins = elig.pins(before)
-    old = old_pins['version'][0]
-    after = before.replace(old, new)
-    tarball = {a: fake(f'tar-{a}-{new}') for a in ('x86_64', 'aarch64')}
-    binary = {a: fake(f'bin-{a}-{new}') for a in ('x86_64', 'aarch64')}
-    for arch in tarball:
-        after = after.replace(old_pins['tarball'][arch], tarball[arch]).replace(old_pins['binary'][arch], binary[arch])
+def hashes(version):
+    return ({a: fake(f'tar-{a}-{version}') for a in ('x86_64', 'aarch64')},
+            {a: fake(f'bin-{a}-{version}') for a in ('x86_64', 'aarch64')})
+
+
+def recipe(version, major='24'):
+    tar, binary = hashes(version)
+    return RECIPE.format(version=version, major=major, tar_x86_64=tar['x86_64'], tar_aarch64=tar['aarch64'],
+                         bin_x86_64=binary['x86_64'], bin_aarch64=binary['aarch64'])
+
+
+def entry(path, before, after):
+    return {'path': path, 'status': 'modified', 'mode_before': '100644', 'mode_after': '100644', 'binary': False,
+            'truncated': False, 'before': before, 'after': after,
+            'before_blob': elig.blob_oid(before), 'after_blob': elig.blob_oid(after)}
+
+
+def update(unit='nodejs24', old=OLD, new=NEW):
+    major = unit[-2:]
+    tar, binary = hashes(new)
     return {
         'pr': {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop',
-               'head_sha': HEAD, 'base_sha': BASE, 'develop_sha': BASE, 'head_repo_id': 7, 'base_repo_id': 7},
-        'files': [{'path': path, 'status': 'modified', 'mode_before': '100644', 'mode_after': '100644',
-                   'binary': False, 'truncated': False, 'before': before, 'after': after}],
-        'checks': [{'name': CHECK, 'head_sha': HEAD, 'status': 'completed', 'conclusion': 'success'}],
-        'proposal': {'unit': unit, 'old_version': old, 'new_version': new},
-        'evidence': {'version': new, 'tarball_sha256': tarball, 'binary_sha256': binary,
+               'head_sha': HEAD, 'base_sha': BASE, 'develop_sha': BASE, 'head_repo_id': 7, 'base_repo_id': 7,
+               'author_id': AUTHOR, 'changed_files': 1, 'commits': 1},
+        'files': [entry(f'pipeline/melange/image-base-nodejs-{major}.yaml', recipe(old, major), recipe(new, major))],
+        'checks': [{'name': CHECK, 'head_sha': HEAD, 'status': 'completed', 'conclusion': 'success', 'app_slug': APP}],
+        'proposal': {'unit': unit, 'old_version': old, 'new_version': new, 'change_class': 'version_update'},
+        'evidence': {'version': new, 'tarball_sha256': tar, 'binary_sha256': binary,
                      'signature': {'verified': True, 'checksums_sha256': fake('SHASUMS256.txt')},
                      'embedded_components': {'changed': True, 'coverage': {'result': 'COVERED', 'assessment_sha256': fake('cov')}},
                      'cve': {'regression_check': 'DONE', 'regressions': []}},
     }
+
+
+def retarget(facts, **changes):
+    """Edit the after text of the first file and keep its blob id coherent, so only the rule under test fires."""
+    e = facts['files'][0]
+    for key in ('before', 'after'):
+        if key in changes:
+            e[key] = changes[key]
+            e[key + '_blob'] = elig.blob_oid(e[key])
+
+
+def sync(facts):
+    """Make every blob id match its text again, so a test that edits a text fires only the rule it targets."""
+    for e in facts['files'] if isinstance(facts['files'], list) else ():
+        for key in ('before', 'after'):
+            if isinstance(e, dict) and isinstance(e.get(key), str):
+                e[key + '_blob'] = elig.blob_oid(e[key])
 
 
 def decide(facts, policy=POLICY):
@@ -54,10 +130,11 @@ def decide(facts, policy=POLICY):
 
 
 class EligibleTests(unittest.TestCase):
-    def test_a_real_update_of_each_node_recipe_is_eligible(self):
-        for unit, new in (('nodejs24', '24.22.4'), ('nodejs22', '22.23.6')):
+    def test_the_recipe_part_of_an_update_is_eligible_in_isolation(self):
+        """Only the recipe file: the release folder of a real update is the corte 2, so scenario 1 of D19-R1 is not reachable yet."""
+        for unit, old, new in (('nodejs24', '1.2.3', '1.2.4'), ('nodejs22', '2.3.4', '2.3.5')):
             with self.subTest(unit=unit):
-                result = decide(update(unit, new))
+                result = decide(update(unit, old, new))
                 self.assertEqual((result['decision'], result['reasons']), ('ELIGIBLE', []), result)
                 self.assertEqual((result['head_sha'], result['base_sha'], result['pr']), (HEAD, BASE, 301))
                 self.assertEqual(result['policy_sha256'], hashlib.sha256(POLICY).hexdigest())
@@ -65,10 +142,11 @@ class EligibleTests(unittest.TestCase):
     def test_the_decision_is_deterministic(self):
         self.assertEqual(decide(update()), decide(update()))
 
-    def test_the_real_recipes_are_readable_by_the_pins_reader(self):
+    def test_the_live_recipes_are_still_readable_by_the_pins_reader_whatever_their_version(self):
         for name in ('22', '24'):
             found = elig.pins((ROOT / f'pipeline/melange/image-base-nodejs-{name}.yaml').read_text(encoding='utf-8'))
             self.assertEqual(len(found['version']), 1)
+            self.assertTrue(elig.VERSION.fullmatch(found['version'][0]))
 
 
 class HoldTests(unittest.TestCase):
@@ -79,7 +157,11 @@ class HoldTests(unittest.TestCase):
 
     def case(self, change, code, **kwargs):
         facts = update(**kwargs)
+        declared = facts['pr']['changed_files']
         change(facts)
+        sync(facts)
+        if facts['pr']['changed_files'] == declared:  # a case that does not target the count keeps it coherent
+            facts['pr']['changed_files'] = len(facts['files']) if isinstance(facts['files'], list) else declared
         self.hold(facts, code)
 
     def entry(self, facts):
@@ -98,13 +180,99 @@ class HoldTests(unittest.TestCase):
                 self.case(extra(path), code)
 
     def test_other_unit_recipe_with_one_proposal_is_held(self):
-        other = update('nodejs22', '22.23.6')['files'][0]
+        other = update('nodejs22', '2.3.4', '2.3.5')['files'][0]
         self.case(lambda f: f['files'].append(other), 'UNIT_MISMATCH')
 
     def test_a_proposal_with_another_shape_is_held(self):
         self.case(lambda f: f['proposal'].update(extra=1), 'FACTS_INVALID')
         self.case(lambda f: f['proposal'].pop('unit'), 'FACTS_INVALID')
         self.case(lambda f: f.update(proposal=[]), 'FACTS_INVALID')
+
+    def test_any_line_terminator_but_lf_is_refused_so_no_byte_hides(self):
+        """P2-2 of 7123279018: str.splitlines also breaks on these; swapping an LF for one changes the file, not the lines."""
+        for char in ('\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029'):
+            for where in ('after', 'before'):
+                with self.subTest(char=repr(char), where=where):
+                    def change(f, char=char, where=where):
+                        text = self.entry(f)[where]
+                        i = text.index('\n', text.index('install -D'))
+                        self.entry(f)[where] = text[:i] + char + text[i + 1:]
+                    self.case(change, 'LINE_TERMINATOR_NOT_ALLOWED')
+        def crlf(f):
+            e = self.entry(f)
+            e['after'] = e['after'].replace('\n', '\r\n')
+        self.case(crlf, 'LINE_TERMINATOR_NOT_ALLOWED')
+
+    def test_a_text_that_is_not_the_object_the_pr_names_is_held(self):
+        """The facts carry the git blob id of each side; a forged before or after, or a cut file, does not match it."""
+        for key in ('before_blob', 'after_blob'):
+            with self.subTest(key=key):
+                facts = update()
+                facts['files'][0][key] = '0' * 40
+                self.hold(facts, 'BLOB_MISMATCH')
+        facts = update()
+        facts['files'][0]['before'] = facts['files'][0]['before'].replace('busybox', 'busybo')
+        self.hold(facts, 'BLOB_MISMATCH')
+        facts = update()
+        facts['files'][0]['after_blob'] = 'x'
+        self.hold(facts, 'BLOB_MISMATCH')
+
+    def test_a_list_of_files_cut_short_is_held(self):
+        for count in (2, 5, 0):
+            with self.subTest(count=count):
+                self.case(lambda f, count=count: f['pr'].update(changed_files=count), 'FILES_INCOMPLETE')
+        self.case(lambda f: f['pr'].update(changed_files='1'), 'FACTS_INVALID')
+        facts = update()
+        facts['pr']['changed_files'] = True
+        self.hold(facts, 'FACTS_INVALID')
+
+    def test_a_pr_from_another_author_or_with_too_many_commits_is_held(self):
+        for change, code in ((lambda f: f['pr'].update(author_id=1), 'AUTHOR_NOT_ALLOWED'),
+                             (lambda f: f['pr'].update(author_id=True), 'AUTHOR_NOT_ALLOWED'),
+                             (lambda f: f['pr'].update(author_id='4242'), 'AUTHOR_NOT_ALLOWED'),
+                             (lambda f: f['pr'].update(author_id=None), 'AUTHOR_NOT_ALLOWED'),
+                             (lambda f: f['pr'].update(commits=0), 'FACTS_INVALID'),
+                             (lambda f: f['pr'].update(commits=4), 'FACTS_INVALID'),
+                             (lambda f: f['pr'].update(commits='1'), 'FACTS_INVALID')):
+            with self.subTest(code=code):
+                self.case(change, code)
+
+    def test_a_boolean_is_not_the_author_id_even_when_the_policy_lists_one(self):
+        lenient = json.loads(POLICY)
+        lenient['authors'] = [1]
+        facts = update()
+        facts['pr']['author_id'] = True
+        result = decide(facts, json.dumps(lenient).encode())
+        self.assertEqual((result['decision'], result['reasons'][0]['code']), ('HOLD', 'AUTHOR_NOT_ALLOWED'))
+        facts['pr']['author_id'] = 1
+        self.assertEqual(decide(facts, json.dumps(lenient).encode())['decision'], 'ELIGIBLE')
+
+    def test_with_no_automation_identity_in_the_policy_nothing_is_eligible(self):
+        empty = json.loads(POLICY)
+        empty['authors'] = []
+        result = decide(update(), json.dumps(empty).encode())
+        self.assertEqual((result['decision'], result['reasons'][0]['code']), ('HOLD', 'AUTHOR_NOT_ALLOWED'))
+
+    def test_only_a_version_update_is_in_this_class(self):
+        for change_class in ('origin_transition', 'coverage_evidence', 'other', None, ''):
+            with self.subTest(change_class=change_class):
+                self.case(lambda f, c=change_class: f['proposal'].update(change_class=c), 'CHANGE_CLASS_NOT_SUPPORTED')
+
+    def test_the_old_version_is_tied_to_the_base_file(self):
+        """P3 of 7123289017: only the hashes change, the version line is intact, and the proposal lies about old."""
+        facts = update(old='1.2.3', new='1.2.3')
+        facts['proposal']['old_version'] = '1.2.2'
+        facts['files'][0]['after'] = recipe('1.2.3').replace(hashes('1.2.3')[0]['x86_64'], hashes('1.2.4')[0]['x86_64'])
+        tar, binary = hashes('1.2.3')
+        tar = dict(tar, x86_64=hashes('1.2.4')[0]['x86_64'])
+        facts['evidence'].update(version='1.2.3', tarball_sha256=tar, binary_sha256=binary)
+        sync(facts)
+        self.hold(facts, 'VERSION_MISMATCH')
+
+    def test_a_check_of_another_identity_does_not_count(self):
+        for slug in ('some-other-app', None, ''):
+            with self.subTest(slug=slug):
+                self.case(lambda f, slug=slug: f['checks'][0].update(app_slug=slug), 'CI_INCONCLUSIVE')
 
     def test_a_proposal_for_another_unit_is_held(self):
         self.case(lambda f: f['proposal'].update(unit='nodejs22'), 'UNIT_MISMATCH')
@@ -172,20 +340,20 @@ class HoldTests(unittest.TestCase):
 
     def test_versions_that_do_not_match_are_held(self):
         for change, code in (
-                (lambda f: f['proposal'].update(new_version='24.22.9'), 'EVIDENCE_INVALID'),
+                (lambda f: f['proposal'].update(new_version='1.2.9'), 'EVIDENCE_INVALID'),
                 (lambda f: f['proposal'].update(new_version=f['proposal']['old_version']), 'VERSION_NOT_NEWER'),
-                (lambda f: f['proposal'].update(new_version='24.22.2'), 'VERSION_NOT_NEWER'),
-                (lambda f: f['proposal'].update(new_version='25.0'), 'VERSION_INVALID'),
-                (lambda f: f['proposal'].update(old_version='24.9.9'), 'LINE_STRUCTURE_CHANGED'),
-                (lambda f: f['evidence'].update(version='24.22.9'), 'EVIDENCE_INVALID'),
-                (lambda f: self.entry(f).update(after=self.entry(f)['after'].replace('version: "24.22.4"', 'version: "24.22.5"')), 'LINE_STRUCTURE_CHANGED')):
+                (lambda f: f['proposal'].update(new_version='1.2.2'), 'VERSION_NOT_NEWER'),
+                (lambda f: f['proposal'].update(new_version='1.0'), 'VERSION_INVALID'),
+                (lambda f: f['proposal'].update(old_version='1.0.9'), 'LINE_STRUCTURE_CHANGED'),
+                (lambda f: f['evidence'].update(version='1.2.9'), 'EVIDENCE_INVALID'),
+                (lambda f: self.entry(f).update(after=self.entry(f)['after'].replace('version: "1.2.4"', 'version: "1.2.5"')), 'LINE_STRUCTURE_CHANGED')):
             with self.subTest(code=code):
                 self.case(change, code)
 
     def test_a_version_line_left_behind_is_held(self):
         def stale(f):
             e = self.entry(f)
-            e['after'] = e['after'].replace('version: "24.22.4"', 'version: "24.22.3"')
+            e['after'] = e['after'].replace('version: "1.2.4"', 'version: "1.2.3"')
         self.case(stale, 'VERSION_MISMATCH')
 
     def test_an_unverified_signature_or_missing_evidence_is_held(self):
@@ -224,7 +392,7 @@ class HoldTests(unittest.TestCase):
                 self.case(lambda f, cve=cve: f['evidence'].update(cve=cve), 'CVE_REGRESSION')
 
     def test_ci_that_is_not_green_on_the_head_is_held(self):
-        ok = {'name': CHECK, 'head_sha': HEAD, 'status': 'completed', 'conclusion': 'success'}
+        ok = {'name': CHECK, 'head_sha': HEAD, 'status': 'completed', 'conclusion': 'success', 'app_slug': APP}
         for checks, code in (([{**ok, 'conclusion': 'failure'}], 'CI_FAILED'), ([{**ok, 'conclusion': 'cancelled'}], 'CI_FAILED'),
                              ([{**ok, 'conclusion': 'skipped'}], 'CI_FAILED'), ([{**ok, 'conclusion': None}], 'CI_FAILED'),
                              ([{**ok, 'status': 'in_progress', 'conclusion': None}], 'CI_INCONCLUSIVE'),
@@ -263,11 +431,12 @@ class HoldTests(unittest.TestCase):
                              (lambda e: e.update(binary=True), 'FILE_NOT_TEXT_OR_TRUNCATED'),
                              (lambda e: e.update(truncated=True), 'FILE_NOT_TEXT_OR_TRUNCATED'),
                              (lambda e: e.update(after=e['after'] + 'x' * 200000), 'FILE_TOO_LARGE'),
-                             (lambda e: e.update(after=None), 'FILE_TOO_LARGE'),
+                             (lambda e: e.update(after=None), 'BLOB_MISMATCH'),
                              (lambda e: e.update(after=e['before']), 'FILE_UNCHANGED')):
             with self.subTest(code=code):
                 facts = update()
                 change(facts['files'][0])
+                sync(facts)
                 result = decide(facts)
                 self.assertEqual(result['decision'], 'HOLD')
                 self.assertEqual(result['reasons'][0]['code'], code)
@@ -281,6 +450,7 @@ class HoldTests(unittest.TestCase):
                 self.case(change, code)
         facts = update()
         facts['files'] = [{**facts['files'][0], 'path': f'pipeline/melange/x{i}.yaml'} for i in range(5)]
+        facts['pr']['changed_files'] = 5
         self.hold(facts, 'FILES_INVALID')
 
     def test_facts_that_cannot_be_read_strictly_are_held(self):
@@ -315,6 +485,16 @@ class HoldTests(unittest.TestCase):
             changed = copy.deepcopy(policy)
             mutate(changed)
             cases.append(json.dumps(changed).encode())
+        for key, value in (('required_checks_app', ''), ('required_checks_app', None), ('required_checks_app', 7),
+                           ('authors', 'x'), ('authors', None), ('authors', [True]), ('authors', ['4242']), ('authors', [0]),
+                           ('authors', [-5]), ('authors', [1.5])):
+            changed = copy.deepcopy(policy)
+            changed[key] = value
+            cases.append(json.dumps(changed).encode())
+        for key in ('required_checks_app', 'authors', 'max_commits'):
+            changed = copy.deepcopy(policy)
+            del changed[key]
+            cases.append(json.dumps(changed).encode())
         cases += [b'\xff', b'[]', POLICY.replace(b'"schema_version": 1', b'"schema_version": 1, "schema_version": 1')]
         for raw in cases:
             with self.subTest(raw=raw[:40]):
@@ -337,20 +517,20 @@ class ReaderTests(unittest.TestCase):
     """The helpers the decision relies on, held directly where the diff rule hides their failure."""
 
     def recipe(self):
-        return (ROOT / 'pipeline/melange/image-base-nodejs-24.yaml').read_text(encoding='utf-8')
+        return recipe(OLD)
 
     def test_the_pins_reader_refuses_a_recipe_it_cannot_read_exactly(self):
         text = self.recipe()
         h = elig.pins(text)['tarball']['x86_64']
         b = elig.pins(text)['binary']['aarch64']
-        cases = (text.replace('  version: "24.22.3"', '  version: "24.22.3"\n  version: "24.22.3"'),
+        cases = (text.replace('  version: "1.2.3"', '  version: "1.2.3"\n  version: "1.2.3"'),
                  text.replace('expected-sha256: ' + h, 'expected-sha256: ' + h + '\n      expected-sha256: ' + h),
                  text.replace('      uri: https://nodejs.org/dist/v${{package.version}}/node-v${{package.version}}-linux-x64.tar.xz',
                               '      uri: https://nodejs.org/dist/v${{package.version}}/node.tar.xz'),
                  text.replace('        aarch64) expected=' + b + ' ;;', '        x86_64) expected=' + b + ' ;;'),
                  text.replace('        aarch64) expected=' + b + ' ;;', ''),
                  text.replace('        aarch64) expected=' + b + ' ;;', '        aarch64) expected=' + b + ' ;;\n        aarch64) expected=' + b + ' ;;'),
-                 text.replace('  version: "24.22.3"', ''),
+                 text.replace('  version: "1.2.3"', ''),
                  text.replace('expected-sha256: ' + h, 'expected-sha256: ' + h.upper()))
         for case in cases:
             with self.subTest(case=hash(case)):
@@ -369,8 +549,8 @@ class ReaderTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 'ORIGIN_NOT_ALLOWED')
 
     def test_versions_are_three_numeric_parts(self):
-        self.assertEqual(elig.version_tuple('24.22.10'), (24, 22, 10))
-        for bad in ('24.22', '24.22.3.1', 'v24.22.3', '24.22.x', '', None, 24, '24.22.3-rc1'):
+        self.assertEqual(elig.version_tuple('1.22.10'), (1, 22, 10))
+        for bad in ('1.22', '1.22.3.1', 'v1.22.3', '1.22.x', '', None, 24, '1.22.3-rc1'):
             with self.subTest(bad=bad):
                 with self.assertRaises(elig.Hold):
                     elig.version_tuple(bad)

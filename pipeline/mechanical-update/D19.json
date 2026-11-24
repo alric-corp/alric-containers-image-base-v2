@@ -5,7 +5,10 @@
   "required_checks": [
     "Suite and architecture tests (Python 3.15)"
   ],
+  "required_checks_app": "github-actions",
+  "authors": [],
   "max_files": 4,
+  "max_commits": 3,
   "max_file_bytes": 131072,
   "forbidden_prefixes": [
     ".github/",
