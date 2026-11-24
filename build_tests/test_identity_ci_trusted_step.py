@@ -194,6 +194,34 @@ class TrustedBaseJudges(unittest.TestCase):
         self.assertIn('V-10', done.stdout)
         self.assertIn('V-1', done.stdout)
 
+    def test_poc_of_the_second_review_of_249_one_commit_weakens_a_rule_adds_a_privileged_pull_request_workflow_and_edits_the_verifier(self):
+        scenario = Scenario(self)
+        matrix = scenario.matrix()
+        matrix['rules']['untrusted_triggers'] = []                      # weaken a rule
+        function = next(item for item in matrix['functions'] if item['workflows'])
+        (scenario.workspace / '.github' / 'workflows' / 'zz-evil.yml').write_text(
+            'name: x\non:\n  pull_request:\njobs:\n  a:\n    permissions:\n      id-token: write\n'
+            '    steps:\n      - uses: aws-actions/configure-aws-credentials@v4\n', encoding='utf-8')
+        matrix['workflows'].append({'file': 'zz-evil.yml', 'function': function['id'], 'triggers': ['pull_request'],
+                                    'id_token': True, 'assumes_role': True})
+        function['workflows'].append('zz-evil.yml')
+        scenario.write_matrix(matrix)
+        verifier = scenario.workspace / VERIFIER
+        text = verifier.read_text(encoding='utf-8')
+        marker = "    findings = []\n    rules = matrix['rules']\n"
+        self.assertEqual(text.count(marker), 1)
+        verifier.write_text(text.replace(marker, '    return []\n' + marker), encoding='utf-8')
+        git('fetch', '-q', '--no-tags', 'origin', scenario.base, cwd=scenario.workspace)  # objects for the candidate's own --base-ref
+        for extra in ([], ['--base-ref', scenario.base]):
+            own = subprocess.run([sys.executable, '-I', '-B', str(verifier), '--repo-root', str(scenario.workspace), *extra],
+                                 capture_output=True, text=True, check=False)
+            self.assertEqual(own.returncode, 0, own.stdout + own.stderr)  # the candidate verifier accepts it, with or without a base
+        done = scenario.run()
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn('V-10 rules.untrusted_triggers', done.stdout)
+        self.assertIn('V-6 zz-evil.yml', done.stdout)
+        self.assertRegex(done.stdout, r'[4-9] violation\(s\)')
+
     def test_candidate_with_a_privileged_workflow_on_push_is_refused_by_v6(self):
         scenario = Scenario(self)
         (scenario.workspace / '.github' / 'workflows' / 'extra.yml').write_text(

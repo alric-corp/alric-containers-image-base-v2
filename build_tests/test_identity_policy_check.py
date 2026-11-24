@@ -907,5 +907,76 @@ class EffectiveReconciliation(unittest.TestCase):
             self.assertEqual(run(['--repo-root', str(ROOT), '--observations', str(Path(scratch) / 'missing.json')]), 2)
 
 
+class RulesV10EveryKey(unittest.TestCase):
+    """P3-3 of the second review of #249: every key V-10 compares has a test that removing it breaks."""
+
+    def test_removing_one_item_of_each_compared_key_is_refused(self):
+        keys = ('write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'forbidden_in_production',
+                'untrusted_triggers', 'production_classes')
+        for key in keys:
+            for item in MATRIX['rules'][key]:
+                matrix = mutant()
+                matrix['rules'][key].remove(item)
+                found = ipc.compare_rules(matrix['rules'], MATRIX['rules'])
+                self.assertEqual(found, [f'V-10 rules.{key}: candidate removes [{item!r}]'], (key, item))
+                self.assertIn('V-10', ids(ipc.verify(matrix, MATRIX)), (key, item))
+
+    def test_emptying_each_compared_key_or_dropping_it_is_refused(self):
+        for key in ('write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'forbidden_in_production',
+                    'untrusted_triggers', 'production_classes'):
+            for how in ('empty', 'drop'):
+                matrix = mutant()
+                if how == 'empty':
+                    matrix['rules'][key] = []
+                else:
+                    del matrix['rules'][key]
+                self.assertTrue(messages(ipc.compare_rules(matrix['rules'], MATRIX['rules']), f'V-10 rules.{key}'), (key, how))
+
+    def test_a_weaker_write_prefix_list_lets_a_write_pass_as_a_read_so_the_base_is_applied(self):
+        matrix = mutant()
+        matrix['rules']['write_action_prefixes'].remove('Put')
+        function(matrix, 'detection')['needs']['P-3'] = ['s3:PutObject']
+        matrix['role']['classes'][2]['actions']  # P-3 grants PutObject
+        found = ipc.verify(matrix, MATRIX)
+        self.assertIn('V-10', ids(found))
+        self.assertTrue(messages(found, 'V-2 detection: read-only function requires write s3:PutObject'))
+
+    def test_adding_to_the_compared_keys_is_not_a_weakening(self):
+        matrix = mutant()
+        for key in ('write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'untrusted_triggers'):
+            matrix['rules'][key].append('Zz' if key == 'write_action_prefixes' else 'zz')
+        self.assertEqual(ipc.compare_rules(matrix['rules'], MATRIX['rules']), [])
+
+
+class CandidateMatrixPath(unittest.TestCase):
+    """P3-2 of the second review of #249: the candidate matrix is read at one path, with no fallback."""
+
+    def test_a_tree_with_the_matrix_only_at_the_old_path_is_an_input_error_not_a_pass(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            old = root / 'policies' / 'identity' / 'matriz-identidades-autonomia.json'
+            old.parent.mkdir(parents=True)
+            old.write_text(json.dumps(MATRIX), encoding='utf-8')
+            (root / ipc.WORKFLOWS).mkdir(parents=True)
+            for name, body in WORKFLOWS.items():
+                (root / ipc.WORKFLOWS / name).write_text(body, encoding='utf-8')
+            self.assertEqual(run(['--repo-root', scratch]), 2)
+
+    def test_a_matrix_at_the_old_path_never_overrides_the_one_at_the_current_path(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for relative, document in (('policies/identity/matriz-identidades-autonomia.json', MATRIX), (ipc.MATRIX, {**MATRIX, 'role_hom': None})):
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_text(json.dumps(document), encoding='utf-8')
+            (root / ipc.WORKFLOWS).mkdir(parents=True)
+            for name, body in WORKFLOWS.items():
+                (root / ipc.WORKFLOWS / name).write_text(body, encoding='utf-8')
+            self.assertEqual(run(['--repo-root', scratch]), 1)  # the current path is the one judged
+
+    def test_the_verifier_names_no_other_matrix_path(self):
+        self.assertEqual(ipc.MATRIX.count('identity/'), 1)
+        self.assertNotIn('policies/identity', _SCRIPT.read_text(encoding='utf-8').replace('# Outside policies/', ''))
+
+
 if __name__ == '__main__':
     unittest.main()
