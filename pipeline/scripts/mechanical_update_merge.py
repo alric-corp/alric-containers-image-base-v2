@@ -5,65 +5,149 @@ Roda num job próprio, sem checkout e sem executar nada do PR: lê dados pela AP
 decisão do verificador (``mechanical_update_eligibility.decide``) e a refaz contra o estado vivo antes de
 mesclar. Pedido e read-back são coisas diferentes: o merge só vale depois de lido de volta.
 
-Falha fechada, sempre com HOLD e o motivo, sem merge:
-- decisão que não é ELIGIBLE, ou cujo SHA da política não é o da política lida agora da ``develop``;
-- PR que mudou de head ou de base desde a decisão (a decisão antiga nunca vale), ou que não está aberto;
-- check obrigatório que não está verde no head vivo;
-- resposta da API que não confirma o merge, ou merge cujos pais não são a base e o head decididos.
+Fronteira de autoridade. A decisão é um dado: o executor valida o formato exato dela, confere o SHA-256 que o
+job de verificação publicou e só depois olha o PR. Uma decisão forjada, de outro PR, de outra política ou
+adulterada vira HOLD antes de qualquer chamada de escrita.
 
-Idempotente: um PR já mesclado no head decidido devolve ALREADY_MERGED e não chama o merge de novo.
-O merge usa ``sha=<head decidido>``: o GitHub recusa se o head mudou entre a conferência e o merge. A API
-(``Api``) é injetada; ``GitHubApi`` chama ``gh api`` com o token do job, e esse token nunca chega a código do PR.
-Não cobre: o que a proteção da ``develop`` faz com o merge (ela é a barreira final) e a CI de push depois dele.
+Duas famílias de falha, nunca misturadas:
+- **antes de escrever** (nenhum merge foi feito): ``HOLD`` com o motivo; pode ser repetido depois de corrigido;
+- **depois de escrever** (a API confirmou o merge, ou não se sabe): ``MERGED_UNVERIFIED`` ou
+  ``MERGE_OUTCOME_UNKNOWN``. Nunca se repete o merge; o resultado pede reconciliação, não nova tentativa.
+
+Idempotente: um PR já mesclado no head decidido, com merge commit de pais iguais à base e ao head decididos,
+devolve ``ALREADY_MERGED`` e não chama o merge de novo. O merge usa ``sha=<head decidido>``: o GitHub recusa
+se o head mudou entre a conferência e o merge. A base não tem parâmetro no PUT: quem a mantém é a proteção da
+``develop`` (branch atualizada exigida), que só vale para quem não a contorna; por isso a credencial não pode ser
+de administrador e o read-back confere que os pais do merge são exatamente a base e o head decididos. Se a
+``develop`` andou na janela, o merge existe e o resultado é ``MERGED_UNVERIFIED``. A API (``Api``) é injetada;
+``GitHubApi`` chama ``gh api`` com a credencial dada, e essa credencial nunca chega a código do PR.
 """
 import json
+import os
+import re
 import subprocess
 
 from mechanical_update_eligibility import Hold, check_checks, load_policy, sha256
 
+TIMEOUT = 60
+PAGE = 100
+MAX_PAGES = 20
+SHA1 = re.compile(r'[0-9a-f]{40}')
+SHA256 = re.compile(r'[0-9a-f]{64}')
+DECISION_KEYS = {'decision', 'reasons', 'policy_sha256', 'facts_sha256', 'pr', 'head_sha', 'base_sha', 'unit',
+                 'old_version', 'new_version', 'files', 'author_id', 'checks'}
+
 
 class GitHubApi:
-    def __init__(self, repository):
-        self.repository = repository
+    """``gh api`` with an explicit credential. Every call has the same timeout and the verb the endpoint needs."""
+
+    def __init__(self, repository, token, runner=subprocess.run):
+        if not isinstance(repository, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
+            raise Hold('API_CONFIGURATION', 'repositório fora do formato dono/nome')
+        if not isinstance(token, str) or not token.strip():
+            raise Hold('CREDENTIAL_ABSENT', 'a credencial de escrita não foi entregue ao job')
+        self.repository, self.token, self.runner = repository, token, runner
 
     def _call(self, path, *fields, method='GET'):
         argv = ['gh', 'api', '--hostname', 'github.com', '-X', method, f'repos/{self.repository}/{path}']
         for field in fields:
             argv += ['-f', field]
-        proc = subprocess.run(argv, capture_output=True, timeout=60)
+        env = {**os.environ, 'GH_TOKEN': self.token}
+        env.pop('GITHUB_TOKEN', None)
+        try:
+            proc = self.runner(argv, capture_output=True, timeout=TIMEOUT, check=False, env=env)
+        except subprocess.TimeoutExpired as exc:
+            raise Hold('API_TIMEOUT', f'{method} {path}') from exc
         if proc.returncode != 0:
-            raise Hold('API_REFUSED', f'{method} {path}: {proc.stderr.decode("utf-8", "replace")[:200]}')
-        return json.loads(proc.stdout or b'{}')
+            stderr = proc.stderr.decode('utf-8', 'replace')
+            code = 'CREDENTIAL_REJECTED' if re.search(r'HTTP (401|403)', stderr) else 'API_REFUSED'
+            raise Hold(code, f'{method} {path}: {stderr[:200]}')
+        try:
+            return json.loads(proc.stdout or b'{}')
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise Hold('API_INVALID_RESPONSE', f'{method} {path}') from exc
 
     def pull(self, number):
-        data = self._call(f'pulls/{number}')
+        data = self._call(f'pulls/{self._number(number)}')
         return {'state': data['state'], 'merged': data['merged'], 'draft': data['draft'],
                 'head_sha': data['head']['sha'], 'base_sha': data['base']['sha'], 'base_ref': data['base']['ref'],
                 'merge_commit_sha': data.get('merge_commit_sha')}
 
     def develop_sha(self):
-        return self._call('git/ref/heads/develop')['object']['sha']
+        ref = self._call('git/ref/heads/develop')['object']
+        if ref.get('type') != 'commit':
+            raise Hold('API_INVALID_RESPONSE', 'a ref da develop não aponta para um commit')
+        return ref['sha']
 
     def check_runs(self, sha):
-        runs = self._call(f'commits/{sha}/check-runs?per_page=100')['check_runs']
-        return [{'name': r['name'], 'head_sha': r['head_sha'], 'status': r['status'], 'conclusion': r['conclusion']}
-                for r in runs]
+        runs, total = [], None
+        for page in range(1, MAX_PAGES + 1):
+            data = self._call(f'commits/{self._sha(sha)}/check-runs?per_page={PAGE}&page={page}')
+            got = data['check_runs']
+            total = data['total_count'] if total is None else total
+            runs += [{'name': r['name'], 'head_sha': r['head_sha'], 'status': r['status'],
+                      'conclusion': r['conclusion'], 'app_slug': (r.get('app') or {}).get('slug')} for r in got]
+            if len(runs) >= total or not got:
+                break
+        if len(runs) != total:
+            raise Hold('CHECKS_INCOMPLETE', f'{len(runs)} de {total} check runs lidos')
+        return runs
 
     def merge(self, number, sha):
-        return self._call(f'pulls/{number}/merge', f'sha={sha}', 'merge_method=merge', method='PUT')
+        return self._call(f'pulls/{self._number(number)}/merge', f'sha={self._sha(sha)}', 'merge_method=merge',
+                          method='PUT')
 
     def parents(self, sha):
-        return [p['sha'] for p in self._call(f'commits/{sha}')['parents']]
+        return [p['sha'] for p in self._call(f'commits/{self._sha(sha)}')['parents']]
+
+    @staticmethod
+    def _number(number):
+        if type(number) is not int or number < 1:
+            raise Hold('API_CONFIGURATION', 'número de PR inválido')
+        return number
+
+    @staticmethod
+    def _sha(sha):
+        if not isinstance(sha, str) or not SHA1.fullmatch(sha):
+            raise Hold('API_CONFIGURATION', 'SHA fora do formato')
+        return sha
 
 
-def execute(decision, policy_raw, api):
-    """MERGED, ALREADY_MERGED or HOLD for one decision; never raises."""
-    out = {'result': 'HOLD', 'reasons': [], 'decision_sha256': sha256(json.dumps(decision, sort_keys=True).encode())}
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('utf-8')
+
+
+def decision_sha256(decision):
+    return sha256(canonical(decision))
+
+
+def validate_decision(decision):
+    """The exact shape of an ELIGIBLE decision; anything else is not a decision of the verifier."""
+    ok = (isinstance(decision, dict) and set(decision) == DECISION_KEYS and decision['decision'] == 'ELIGIBLE'
+          and decision['reasons'] == []
+          and all(isinstance(decision[k], str) and SHA256.fullmatch(decision[k]) for k in ('policy_sha256', 'facts_sha256'))
+          and all(isinstance(decision[k], str) and SHA1.fullmatch(decision[k]) for k in ('head_sha', 'base_sha'))
+          and type(decision['pr']) is int and decision['pr'] >= 1 and type(decision['author_id']) is int
+          and all(isinstance(decision[k], str) and decision[k] for k in ('unit', 'old_version', 'new_version'))
+          and isinstance(decision['files'], list) and decision['files'] and all(isinstance(f, str) for f in decision['files'])
+          and isinstance(decision['checks'], list))
+    if not ok:
+        raise Hold('DECISION_INVALID', 'a decisão não tem o formato exato do verificador')
+
+
+def execute(decision, policy_raw, api, *, expected_decision_sha256):
+    """MERGED, ALREADY_MERGED, HOLD (nothing written), MERGED_UNVERIFIED or MERGE_OUTCOME_UNKNOWN; never raises."""
+    out = {'result': 'HOLD', 'reasons': []}
+    written = False
     try:
+        if not isinstance(expected_decision_sha256, str) or not SHA256.fullmatch(expected_decision_sha256):
+            raise Hold('DECISION_INVALID', 'SHA-256 da decisão ausente')
+        out['decision_sha256'] = decision_sha256(decision) if isinstance(decision, (dict, list)) else None
+        if out['decision_sha256'] != expected_decision_sha256:
+            raise Hold('DECISION_TAMPERED', 'a decisão não é a que o job de verificação publicou')
+        validate_decision(decision)
         policy = load_policy(policy_raw)
-        if not isinstance(decision, dict) or decision.get('decision') != 'ELIGIBLE':
-            raise Hold('DECISION_NOT_ELIGIBLE', 'só uma decisão ELIGIBLE chega ao merge')
-        if decision.get('policy_sha256') != sha256(policy_raw):
+        if decision['policy_sha256'] != sha256(policy_raw):
             raise Hold('POLICY_CHANGED', 'a política vigente não é a da decisão')
         number, head, base = decision['pr'], decision['head_sha'], decision['base_sha']
         out.update(pr=number, head_sha=head, base_sha=base)
@@ -71,8 +155,9 @@ def execute(decision, policy_raw, api):
         if live['merged']:
             if live['head_sha'] != head:
                 raise Hold('HEAD_CHANGED', 'PR mesclado em outro head')
-            out['result'] = 'ALREADY_MERGED'
-            out['merge_commit_sha'] = live['merge_commit_sha']
+            if sorted(api.parents(live['merge_commit_sha'])) != sorted([base, head]):
+                raise Hold('ALREADY_MERGED_DIFFERENTLY', 'o PR foi mesclado sobre outra base')
+            out.update(result='ALREADY_MERGED', merge_commit_sha=live['merge_commit_sha'])
             return out
         if live['state'] != 'open' or live['draft'] is not False or live['base_ref'] != policy['base_ref']:
             raise Hold('PR_NOT_OPEN', f'state={live["state"]} draft={live["draft"]} base={live["base_ref"]}')
@@ -81,8 +166,20 @@ def execute(decision, policy_raw, api):
         if live['base_sha'] != base or api.develop_sha() != base:
             raise Hold('BASE_CHANGED', 'a base ou a develop mudou desde a decisão')
         check_checks(policy, api.check_runs(head), head)
-        answer = api.merge(number, head)
-        if answer.get('merged') is not True or not isinstance(answer.get('sha'), str):
+        try:
+            answer = api.merge(number, head)
+        except Hold as hold:
+            # the write may have happened before the answer was lost: read the PR before saying HOLD
+            try:
+                after_error = api.pull(number)
+            except Exception:
+                raise Hold('MERGE_OUTCOME_UNKNOWN', f'{hold.code}; o estado não pôde ser relido') from hold
+            if not after_error['merged']:
+                raise
+            written = True
+            raise Hold('MERGED_UNVERIFIED', f'a resposta se perdeu ({hold.code}) mas o PR consta mesclado') from hold
+        written = answer.get('merged') is True
+        if not written or not isinstance(answer.get('sha'), str):
             raise Hold('MERGE_NOT_CONFIRMED', 'a API não confirmou o merge')
         after = api.pull(number)
         parents = api.parents(answer['sha'])
@@ -91,6 +188,12 @@ def execute(decision, policy_raw, api):
         out.update(result='MERGED', merge_commit_sha=answer['sha'])
     except Hold as hold:
         out['reasons'].append({'code': hold.code, 'detail': hold.detail})
+        if hold.code == 'MERGE_OUTCOME_UNKNOWN':
+            out['result'] = 'MERGE_OUTCOME_UNKNOWN'
+        elif written:
+            out['result'] = 'MERGED_UNVERIFIED'
     except Exception as exc:  # fail closed
         out['reasons'].append({'code': 'UNEXPECTED_STATE', 'detail': type(exc).__name__})
+        if written:
+            out['result'] = 'MERGED_UNVERIFIED'
     return out

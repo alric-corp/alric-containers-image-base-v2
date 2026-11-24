@@ -37,8 +37,12 @@ KINDS = {
     'comment': re.compile(r'\s*#.*'),
 }
 ARCH_OF_URI = (('-linux-x64.tar.xz', 'x86_64'), ('-linux-arm64.tar.xz', 'aarch64'))
-POLICY_KEYS = {'marker', 'schema_version', 'base_ref', 'required_checks', 'max_files', 'max_file_bytes',
-               'forbidden_prefixes', 'paths'}
+POLICY_KEYS = {'marker', 'schema_version', 'base_ref', 'required_checks', 'required_checks_app', 'authors',
+               'max_files', 'max_commits', 'max_file_bytes', 'forbidden_prefixes', 'paths'}
+CHANGE_CLASS = 'version_update'
+# CR, VT, FF, FS, GS, RS, NEL, LS and PS also end a line for str.splitlines and for some YAML readers.
+FOREIGN_TERMINATORS = re.compile('[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]')
+SHA1 = re.compile(r'[0-9a-f]{40}')
 
 
 class Hold(Exception):
@@ -49,6 +53,19 @@ class Hold(Exception):
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def blob_oid(text):
+    """The git object id of a file with these exact bytes (what the tree of the PR names)."""
+    data = text.encode('utf-8')
+    return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
+
+
+def lines_of(text, what):
+    """The lines of a file, split on LF only; any other line terminator is refused, so no byte hides."""
+    if FOREIGN_TERMINATORS.search(text):
+        raise Hold('LINE_TERMINATOR_NOT_ALLOWED', what)
+    return text.split('\n')
 
 
 def strict_json(raw, what):
@@ -72,7 +89,9 @@ def load_policy(raw):
           and policy['schema_version'] == 1 and type(policy['schema_version']) is int
           and policy['base_ref'] == 'develop' and isinstance(policy['required_checks'], list)
           and policy['required_checks'] and all(isinstance(c, str) and c for c in policy['required_checks'])
-          and all(type(policy[k]) is int and policy[k] > 0 for k in ('max_files', 'max_file_bytes'))
+          and all(type(policy[k]) is int and policy[k] > 0 for k in ('max_files', 'max_commits', 'max_file_bytes'))
+          and isinstance(policy['required_checks_app'], str) and policy['required_checks_app']
+          and isinstance(policy['authors'], list) and all(type(a) is int and a > 0 for a in policy['authors'])
           and isinstance(policy['forbidden_prefixes'], list) and isinstance(policy['paths'], dict)
           and policy['paths'])
     if not ok:
@@ -111,7 +130,7 @@ def pins(text):
     """The version and the hashes of a node melange recipe, read in the one form the recipes use."""
     found = {'version': [], 'tarball': {}, 'binary': {}}
     arch = None
-    for line in text.splitlines():
+    for line in lines_of(text, 'recipe'):
         if (m := KINDS['version'].fullmatch(line)):
             found['version'].append(m['v'])
         elif (m := KINDS['uri'].fullmatch(line)):
@@ -141,11 +160,13 @@ def check_file(policy, entry, proposal):
     if entry['binary'] or entry['truncated']:
         raise Hold('FILE_NOT_TEXT_OR_TRUNCATED', path)
     before, after = entry['before'], entry['after']
-    if (not isinstance(before, str) or not isinstance(after, str)
-            or max(len(before), len(after)) > policy['max_file_bytes']):
+    for text, oid in ((before, entry['before_blob']), (after, entry['after_blob'])):
+        if not (isinstance(text, str) and blob_oid(text) == oid):
+            raise Hold('BLOB_MISMATCH', f'{path}: o conteúdo não é o objeto do repositório')
+    if max(len(before), len(after)) > policy['max_file_bytes']:
         raise Hold('FILE_TOO_LARGE', path)
     old, new = proposal['old_version'], proposal['new_version']
-    old_lines, new_lines = before.splitlines(), after.splitlines()
+    old_lines, new_lines = lines_of(before, path), lines_of(after, path)
     if len(old_lines) != len(new_lines):
         raise Hold('LINE_COUNT_CHANGED', path)
     changed = 0
@@ -203,6 +224,8 @@ def check_checks(policy, checks, head_sha):
         runs = [c for c in on_head if c.get('name') == name]
         if len(runs) != 1:
             raise Hold('CI_INCONCLUSIVE', f'{name}: {len(runs)} execuções no head')
+        if runs[0].get('app_slug') != policy['required_checks_app']:
+            raise Hold('CI_INCONCLUSIVE', f'{name}: check de outra identidade ({runs[0].get("app_slug")!r})')
     for c in on_head:
         if c.get('status') != 'completed':
             raise Hold('CI_INCONCLUSIVE', f'{c.get("name")}: {c.get("status")}')
@@ -212,7 +235,7 @@ def check_checks(policy, checks, head_sha):
 
 def check_pr(policy, pr):
     keys = {'number', 'state', 'draft', 'merged', 'base_ref', 'head_sha', 'base_sha', 'develop_sha',
-            'head_repo_id', 'base_repo_id'}
+            'head_repo_id', 'base_repo_id', 'author_id', 'changed_files', 'commits'}
     if not isinstance(pr, dict) or set(pr) != keys:
         raise Hold('FACTS_INVALID', 'PR fora do contrato')
     sha = re.compile(r'[0-9a-f]{40}')
@@ -227,6 +250,10 @@ def check_pr(policy, pr):
         raise Hold('HEAD_FROM_ANOTHER_REPOSITORY', 'fork ou repositório desconhecido')
     if pr['base_sha'] != pr['develop_sha']:
         raise Hold('BASE_NOT_CURRENT', 'a base do PR não é a develop vigente')
+    if type(pr['author_id']) is not int or pr['author_id'] not in policy['authors']:
+        raise Hold('AUTHOR_NOT_ALLOWED', 'o autor do PR não é a identidade de automação da política')
+    if type(pr['changed_files']) is not int or type(pr['commits']) is not int or not 1 <= pr['commits'] <= policy['max_commits']:
+        raise Hold('FACTS_INVALID', 'contagem de arquivos ou de commits fora do contrato')
 
 
 def decide(policy_raw, facts_raw):
@@ -241,15 +268,20 @@ def decide(policy_raw, facts_raw):
         check_pr(policy, pr)
         result.update(pr=pr['number'], head_sha=pr['head_sha'], base_sha=pr['base_sha'])
         proposal = facts['proposal']
-        if not isinstance(proposal, dict) or set(proposal) != {'unit', 'old_version', 'new_version'}:
+        if not isinstance(proposal, dict) or set(proposal) != {'unit', 'old_version', 'new_version', 'change_class'}:
             raise Hold('FACTS_INVALID', 'proposta fora do contrato')
+        if proposal['change_class'] != CHANGE_CLASS:
+            raise Hold('CHANGE_CLASS_NOT_SUPPORTED', str(proposal['change_class']))
         if not version_tuple(proposal['new_version']) > version_tuple(proposal['old_version']):
             raise Hold('VERSION_NOT_NEWER', f'{proposal["old_version"]} -> {proposal["new_version"]}')
         files = facts['files']
         if not isinstance(files, list) or not files or len(files) > policy['max_files'] \
                 or not all(isinstance(f, dict) and set(f) == {'path', 'status', 'mode_before', 'mode_after', 'binary',
-                                                              'truncated', 'before', 'after'} for f in files):
+                                                              'truncated', 'before', 'after', 'before_blob', 'after_blob'}
+                        for f in files):
             raise Hold('FILES_INVALID', 'lista de arquivos vazia, grande ou fora do contrato')
+        if pr['changed_files'] != len(files):
+            raise Hold('FILES_INCOMPLETE', f'o PR altera {pr["changed_files"]} arquivos e os fatos trazem {len(files)}')
         paths = [f['path'] for f in files]
         if len(set(paths)) != len(paths):
             raise Hold('FILES_INVALID', 'caminho repetido')
@@ -263,7 +295,7 @@ def decide(policy_raw, facts_raw):
         check_evidence(facts['evidence'], proposal)
         for entry in files:
             new_pins = check_file(policy, entry, proposal)
-            if new_pins['version'] != [proposal['new_version']]:
+            if new_pins['version'] != [proposal['new_version']] or pins(entry['before'])['version'] != [proposal['old_version']]:
                 raise Hold('VERSION_MISMATCH', entry['path'])
             if new_pins['tarball'] != facts['evidence']['tarball_sha256'] \
                     or new_pins['binary'] != facts['evidence']['binary_sha256']:
@@ -271,7 +303,7 @@ def decide(policy_raw, facts_raw):
         check_checks(policy, facts['checks'], pr['head_sha'])
         result.update(decision='ELIGIBLE', unit=proposal['unit'], old_version=proposal['old_version'],
                       new_version=proposal['new_version'], files=sorted(paths),
-                      checks=sorted((c['name'], c['conclusion']) for c in facts['checks']))
+                      author_id=pr['author_id'], checks=sorted((c['name'], c['conclusion']) for c in facts['checks']))
     except Hold as hold:
         result['reasons'].append({'code': hold.code, 'detail': hold.detail})
     except Exception as exc:  # fail closed on any state the code did not foresee
