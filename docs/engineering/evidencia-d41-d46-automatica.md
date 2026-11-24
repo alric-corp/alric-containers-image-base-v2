@@ -3,58 +3,84 @@
 Reserva: #255, coordenação 7123193620, §4 (alínea 6), §5 e §6.
 
 Duas partes:
-- a investigação, só de leitura, dos 21 componentes `unresolved_v1` da D41 na nodejs24;
+- a investigação, só de leitura, dos 21 componentes `unresolved_v1` da D41 na nodejs22 e na nodejs24, nas duas arquiteturas;
 - como a D41 e a D46 passam a ser produzidas e verificadas por código confiável.
 
 Nada aqui altera o `assessment.json`, o `node_gate.py` ou entregas integradas. A implementação fica para reservas próprias.
 
-## 1. D41 na nodejs24: por que os 21 componentes estão `unresolved_v1`
+## 1. D41 na nodejs22 e na nodejs24: plano por componente
 
-A avaliação aprovada (`pipeline/release/nodejs24/coverage/assessment.json`, 24.22.3) tem dois sujeitos, os `bin/node` x86_64 e aarch64 do `PINS`, com os mesmos 21 componentes. Os 42 itens têm prova `unresolved_v1`.
+As duas avaliações aprovadas são estas:
+- `pipeline/release/nodejs22/coverage/assessment.json`, da 22.23.5, rota ativa;
+- `pipeline/release/nodejs24/coverage/assessment.json`, da 24.22.3, em prontidão.
 
-O `node_gate.py` conhece três tipos de prova:
+Cada uma tem dois sujeitos: os `bin/node` x86_64 (ELF 62) e aarch64 (ELF 183) do `PINS`. Nas duas unidades, o inventário é **igual nas duas arquiteturas**. São 21 componentes por unidade; a 22 tem `cjs_module_lexer` e a 24 tem `merve`. **Os 84 itens (2 unidades × 2 arquiteturas × 21) têm prova `unresolved_v1`.**
 
-| Tipo | O que decide | Limite |
+### 1.1 O que o gate já faz
+
+**Identidade e extração (todas as linhas da tabela).** `node_gate.load_process` executa o `/usr/bin/node` da imagem verificada (`docker run --network none --read-only --cap-drop ALL --platform linux/<arch>`) e lê `process.versions`, além do SHA-256 de `/proc/self/exe`. Depois, `coverage_subject` recusa um executável ou inventário diferente do sujeito (`INVENTORY_METADATA` fica fora). A extração é determinística para um binário dado, e cada arquitetura é medida no próprio binário.
+
+**Tipos de prova:**
+
+| Tipo | Decide | Limite |
 |---|---|---|
-| `unresolved_v1` | nada: sempre `INCONCLUSIVE` | registra só a lacuna e as fontes lidas |
-| `primary_json_version_ranges_v1` | um advisory: pelas faixas semver da CNA no registro CVE 5 autenticado no `CVEProject/cvelistV5` em commit fixo dá `AFFECTED` ou `NOT_AFFECTED_IN_SOURCE_RANGE` | não prova que **não existe outro** advisory. Recusado para o zlib, porque um rótulo de versão não cobre a cópia do V8 |
-| `zlib_negative_length_signed_shift_v1` | a CVE-2026-27171 por corpo de função no executável | os digests das funções são os da nodejs22 (`ZLIB_UNCORRECTED`) |
+| `unresolved_v1` | nada: `INCONCLUSIVE` | só registra a lacuna |
+| `primary_json_version_ranges_v1` | um advisory, pela faixa semver do registro CVE 5 autenticado em `CVEProject/cvelistV5` num commit fixo | não prova que não exista outro; recusado para o zlib |
+| `zlib_negative_length_signed_shift_v1` | a CVE-2026-27171, pelo corpo das 4 funções das duas cópias | digests por arquitetura só da nodejs22 (`ZLIB_UNCORRECTED`) |
 
-A política `NODE_BUILD_ANY_VULNERABILITY` dá `PASS` só sem achado e sem `INCONCLUSIVE`. Daí a ordem dos estados:
-- **hoje:** `INCONCLUSIVE`, porque nenhum componente tem prova de fechamento;
-- **com fechamento provado:** **`REJECT`**, por dois motivos: os 8 CVEs de OpenSSL que afetam a 3.5.9 (corrigidos só na 3.5.10) e a CVE-2026-27171 na cópia do zlib do V8.
+**Política** `NODE_BUILD_ANY_VULNERABILITY`: `PASS` só sem achado e sem `INCONCLUSIVE`; qualquer achado dá `REJECT`.
 
-Tabela por componente. A versão de todos vem de `process.versions.<chave>`, medida executando cada `bin/node` (avaliação, `review_basis` "origem-e-inventario-24.22.3"). O gate mede de novo na imagem e recusa um inventário diferente (`coverage_subject`).
+### 1.2 Tabela por componente
 
-| Componente | 24.22.3 | Fonte primária de avisos (lida pela avaliação) | Prova que o gate já tem | Lacuna |
-|---|---|---|---|---|
-| `acorn` | 8.18.0 | GitHub advisories `acornjs/acorn` | faixas CNA por advisory | fechamento: lista finita autenticada dos advisories do projeto |
-| `ada` | 4.0.0 | GitHub advisories `ada-url/ada` | faixas CNA por advisory | fechamento |
-| `amaro` | 1.1.11 | GitHub advisories `nodejs/amaro` | faixas CNA por advisory | fechamento |
-| `ares` (c-ares) | 1.34.9 | GitHub advisories `c-ares/c-ares` | faixas CNA por advisory (alias `c-ares`) | fechamento |
-| `brotli` | 1.2.1 | GitHub advisories `google/brotli`, changelog do Node | faixas CNA por advisory | fechamento |
-| `icu` | 78.3 | GitHub advisories `unicode-org/icu` | faixas CNA por advisory | fechamento |
-| `llhttp` | 9.4.4 | GitHub advisories `nodejs/llhttp`, changelog do Node | faixas CNA por advisory | fechamento |
-| `merve` | 1.2.2 | GitHub advisories `nodejs/merve` | faixas CNA por advisory | fechamento |
-| `nbytes` | 0.1.4 | GitHub advisories `nodejs/nbytes` | faixas CNA por advisory | fechamento |
-| `ncrypto` | 0.0.1 | GitHub advisories `nodejs/ncrypto` | faixas CNA por advisory | fechamento |
-| `nghttp2` | 1.70.0 | GitHub advisories `nghttp2/nghttp2`, blog de vulnerabilidades do Node | faixas CNA por advisory | fechamento |
-| `openssl` | 3.5.9 | `openssl-library.org/news/vulnerabilities-3.5`, commits de correção, `deps/openssl` da tag | faixas CNA por advisory; 8 advisories registrados | 8 CVEs afetam a 3.5.9 (correção na 3.5.10): achado, não lacuna |
-| `simdjson` | 4.6.11 | GitHub advisories `simdjson/simdjson` | faixas CNA por advisory | fechamento |
-| `simdutf` | 6.4.0 | GitHub advisories `simdutf/simdutf` | faixas CNA por advisory | fechamento |
-| `sqlite` | 3.54.1 | `www.sqlite.org/cves.html`, changelog do Node | faixas CNA por advisory | fechamento; a página do SQLite não é JSON assinado |
-| `undici` | 7.30.2 | GitHub advisories `nodejs/undici`, changelog do Node | faixas CNA por advisory | fechamento |
-| `uv` (libuv) | 1.52.1 | GitHub advisories `libuv/libuv` | faixas CNA por advisory (alias `libuv`) | fechamento |
-| `uvwasi` | 0.0.23 | GitHub advisories `nodejs/uvwasi` | faixas CNA por advisory | fechamento |
-| `v8` | 13.6.233.17-node.63 | `deps/v8/include` da tag, `SECURITY.md`, blog de vulnerabilidades do Node | nenhuma por versão: o V8 não publica faixas semver por CVE | prova de fonte (patches do Node sobre o V8) e fechamento |
-| `zlib` | 1.3.2.1-motley-285e94b | registro CNA da CVE-2026-27171, `crc32.c` das duas cópias, correção upstream | `zlib_negative_length_signed_shift_v1`, digests da nodejs22 | digests da nodejs24; a CVE-2026-85091 (gzwrite) tem o mesmo problema de cópia |
-| `zstd` | 1.5.7 | GitHub advisories `facebook/zstd` | faixas CNA por advisory | fechamento |
+O critério conclusivo é a classe de cada componente.
+- **A:** feed de advisories do repositório upstream, com versão semver.
+- **B:** página de vulnerabilidades do fornecedor e registros CNA.
+- **C:** fork ou cópia sem versão comparável com as faixas.
 
-**O que falta para uma avaliação conclusiva:**
-1. **Prova de fechamento por componente.** Um conjunto finito e autenticado de advisories do componente, por exemplo uma consulta sobre um snapshot do `cvelistV5` fixado por commit, com a regra de correspondência de produto declarada. Cada advisory encontrado é decidido por faixa CNA, e o conjunto vazio fica explícito. Esse tipo de prova não existe no gate.
-2. **Provas de fonte** para o que não tem versão comparável: as duas cópias do zlib (o modelo é o do `d46_non_regression.py`: trecho anterior ou posterior à correção, no arquivo compilado) e os patches do Node sobre o V8.
-3. **Gate da nodejs24.** O `node_gate.py` é da nodejs22 (`RELEASE = release/nodejs22`, digests de função da 22). O gate único da D41 (3) é da Claude sessão 6, por reserva própria (#217), depois do #216.
-4. **Resultado previsível para a 24.22.3:** `REJECT`, pelos achados acima, até haver uma release com OpenSSL ≥ 3.5.10 e o zlib corrigido nas duas cópias, ou uma decisão de política sobre advisory baixo sem correção nos dois lados.
+Quando a fonte primária aparece como "advisories `<org>/<repo>`", é a API `api.github.com/repos/<org>/<repo>/security-advisories`, que as duas avaliações já leram.
+
+| Componente | 22.23.5 | 24.22.3 | Fonte primária | Classe | Lacuna |
+|---|---|---|---|---|---|
+| `acorn` | 8.16.0 | 8.18.0 | advisories `acornjs/acorn` | A | fechamento |
+| `ada` | 2.9.2 | 4.0.0 | advisories `ada-url/ada` | A | fechamento |
+| `amaro` | 1.1.8 | 1.1.11 | advisories `nodejs/amaro` | A | fechamento |
+| `ares` (c-ares) | 1.34.9 | 1.34.9 | advisories `c-ares/c-ares` | A | fechamento |
+| `brotli` | 1.1.0 | 1.2.1 | advisories `google/brotli`, blog de vulnerabilidades do Node | A, com patch do Node | fechamento. Na 22, a faixa da CNA da CVE-2026-111497 (`Google`: 1.1.0 ≤ v < 1.1.1) inclui o rótulo 1.1.0, mas o Node a corrigiu na release de segurança de outubro de 2026 sem mudar o rótulo (a avaliação aprovada leu o commit `0ed4268a` e o blog). Pelo rótulo seria um falso achado: falta a prova de fonte |
+| `cjs_module_lexer` | 2.2.0 | — | advisories `nodejs/cjs-module-lexer` | A | fechamento |
+| `merve` | — | 1.2.2 | advisories `nodejs/merve` | A | fechamento |
+| `icu` | 78.3 | 78.3 | advisories `unicode-org/icu` | A | fechamento |
+| `llhttp` | 9.4.4 | 9.4.4 | advisories `nodejs/llhttp` | A | fechamento |
+| `nbytes` | 0.1.3 | 0.1.4 | advisories `nodejs/nbytes` | A | fechamento |
+| `ncrypto` | 0.0.1 | 0.0.1 | advisories `nodejs/ncrypto` | A | fechamento |
+| `nghttp2` | 1.69.0 | 1.70.0 | advisories `nghttp2/nghttp2`, blog do Node | A | fechamento |
+| `simdjson` | 4.5.0 | 4.6.11 | advisories `simdjson/simdjson` | A | fechamento |
+| `simdutf` | 6.4.2 | 6.4.0 | advisories `simdutf/simdutf` | A | fechamento |
+| `undici` | 6.29.1 | 7.30.2 | advisories `nodejs/undici` | A | fechamento |
+| `uv` (libuv) | 1.51.0 | 1.52.1 | advisories `libuv/libuv` | A | fechamento |
+| `uvwasi` | 0.0.23 | 0.0.23 | advisories `nodejs/uvwasi` | A | fechamento |
+| `zstd` | 1.5.7 | 1.5.7 | advisories `facebook/zstd` | A | fechamento |
+| `openssl` | 3.5.9 | 3.5.9 | `openssl-library.org/news/vulnerabilities-3.5` e CNA `openssl` por CVE | B | fechamento pela página; 8 CVEs afetam a 3.5.9 (correção na 3.5.10): **achado** nas duas unidades |
+| `sqlite` | 3.54.1 | 3.54.1 | `www.sqlite.org/cves.html` | B | fechamento pela página (HTML, sem JSON assinado) |
+| `v8` | 12.4.254.21-node.57 | 13.6.233.17-node.63 | blog de vulnerabilidades do Node, `SECURITY.md`, `deps/v8/include` da tag | C | prova de fonte dos backports do Node; não há faixas semver por CVE |
+| `zlib` | 1.3.1-e00f703 | 1.3.2.1-motley-285e94b | CNA (produto `zlib`), `crc32.c` e `gzwrite.c` das duas cópias, correções upstream | C | prova de fonte por correção, por cópia e por arquitetura (o Chromium compila arquivos SIMD por arquitetura). A CVE-2026-27171 é **achado** (cópia do V8) nas duas unidades, e a CVE-2026-85091 na 24 (D46, `evidencia-d46-nodejs24.md`) |
+
+### 1.3 Critério conclusivo, por classe
+
+- **A:** fechamento quando o feed do repositório, capturado com o SHA-256 e sem truncamento (paginação esgotada), mais uma consulta ao `cvelistV5` em commit fixo pelo produto, dão um **conjunto finito**. Cada advisory do conjunto é decidido pela faixa da CNA ou da GHSA. `COMPLETE` sem achado vale `PASS`; um advisory que afeta a versão vale `REJECT`. Conjunto vazio só com as duas fontes lidas.
+- **B:** o mesmo, com a página do fornecedor capturada com o SHA-256 e cada CVE decidido pelo registro CNA.
+- **Patch do Node sobre a dependência:** quando o Node aplica uma correção sem mudar o rótulo (por exemplo, o brotli da 22 na CVE-2026-111497), a faixa da CNA pelo rótulo não decide. O advisory passa à prova de fonte da classe C. A regra é: um advisory listado numa release de segurança do Node para o componente nunca é decidido só pelo rótulo.
+- **C:** para cada advisory do produto upstream, uma prova de fonte no arquivo **compilado** da tag, por cópia e por arquitetura: o trecho anterior ou o posterior à correção do commit referenciado pela CNA. Nenhum dos dois presentes dá `INCONCLUSIVE`. O V8 continua `INCONCLUSIVE` até existir um catálogo de correções por versão do Chromium. Fica proposto como exceção humana explícita, nunca como `PASS`.
+
+**Resultado previsível:** com o fechamento implementado, as duas unidades saem de `INCONCLUSIVE` para **`REJECT`**, pelos 8 CVEs de OpenSSL da 3.5.9 e pela cópia do zlib do V8. Isso é avaliação conclusiva, não `PASS`. A política para advisory baixo sem correção em nenhum dos lados fica com o Owner.
+
+### 1.4 Implementação necessária (reserva própria; não faz parte desta entrega)
+
+1. **`finite_advisory_set_v1` no `node_gate.py`** (classes A e B): feed e página capturados com SHA-256, `cvelistV5` em commit fixo, a decisão por advisory reaproveitando o `primary_version_proof`, e o resultado `COMPLETE`, `AFFECTED` ou `INCONCLUSIVE`.
+2. **`source_fix_presence_v1` no `node_gate.py`** (classe C): generaliza o `d46_non_regression.py` (trecho anterior ou posterior à correção no arquivo compilado, com a lista de build por cópia e por arquitetura) e o `zlib_negative_length_signed_shift_v1`.
+3. **A nodejs24 no gate:** os digests de função por unidade e arquitetura, ou a troca pela prova de fonte.
+4. **Assessments novas** (`pipeline/release/nodejs2{2,4}/coverage/assessment.json`) com os tipos novos. Elas são geradas pelo produtor (§2), nunca escritas à mão.
+
+O `node_gate.py` e as avaliações são entregas integradas, e o gate único da D41 (3) é da Claude sessão 6. Por isso a implementação depende de reserva da coordenação.
 
 ## 2. Produção e verificação automáticas
 
