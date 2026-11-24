@@ -432,7 +432,8 @@ class MainTest(unittest.TestCase):
     def test_a_report_that_cannot_be_sanitized_is_not_written(self):
         sanitizer = PROOF.Sanitizer(ACCOUNT, ROLE_ARN, BUCKET)
         out = tempfile.mkdtemp()
-        report = {'identity_matched': True, 'probes': [], 'summary': {'ALLOWED': 0, 'DENIED': 0, 'ERROR': 0, 'NOT_RUN': 0}, 'leak': BUCKET}
+        report = {'identity_matched': True, 'probes': [], 'summary': {'ALLOWED': 0, 'DENIED': 0, 'ERROR': 0, 'NOT_RUN': 0},
+                  'lifecycle_read': PROOF.lifecycle_read([]), 'leak': BUCKET}
         self.assertFalse(PROOF.write_outputs(report, sanitizer, out))
         self.assertEqual(list(Path(out).iterdir()), [])
 
@@ -461,6 +462,114 @@ class _Model:
     def __init__(self, service, name):
         self.service_model = type('ServiceModel', (), {'service_name': service})()
         self.name = name
+
+
+LIFECYCLE_IAM_MESSAGE = (f'User: arn:aws:sts::{ACCOUNT}:assumed-role/{ROLE}/kiro-proof is not authorized to perform: '
+                         f's3:GetLifecycleConfiguration on resource: "arn:aws:s3:::{BUCKET}" because no identity-based policy '
+                         f'allows the s3:GetLifecycleConfiguration action')
+
+
+class LifecycleReadTest(unittest.TestCase):
+    """G-6 of #234 (D59 section 2): the lifecycle read of the records bucket is stated unambiguously."""
+
+    @staticmethod
+    def lifecycle(report):
+        return report['lifecycle_read']
+
+    def test_allowed_and_it_returned_a_configuration(self):
+        report, _, _ = run()
+        self.assertEqual(self.lifecycle(report), {
+            'api_operation': 's3:GetBucketLifecycleConfiguration', 'iam_action': 's3:GetLifecycleConfiguration',
+            'verdict': 'ALLOWED_WITH_CONFIGURATION', 'error_code': None, 'denied_action': None})
+
+    def test_an_empty_configuration_is_still_a_configuration(self):
+        report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': {'Rules': []}})
+        self.assertEqual(self.lifecycle(report)['verdict'], 'ALLOWED_WITH_CONFIGURATION')
+
+    def test_allowed_and_the_bucket_has_no_configuration(self):
+        report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied('NoSuchLifecycleConfiguration', 404)})
+        self.assertEqual(self.lifecycle(report), {
+            'api_operation': 's3:GetBucketLifecycleConfiguration', 'iam_action': 's3:GetLifecycleConfiguration',
+            'verdict': 'ALLOWED_NO_CONFIGURATION', 'error_code': 'NoSuchLifecycleConfiguration', 'denied_action': None})
+
+    def test_denied_names_the_effective_error_and_the_iam_action(self):
+        report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=LIFECYCLE_IAM_MESSAGE)})
+        found = self.lifecycle(report)
+        self.assertEqual((found['verdict'], found['error_code'], found['denied_action']),
+                         ('DENIED', 'AccessDenied', 's3:GetLifecycleConfiguration'))
+        # the message is sanitized, and the named action is the one the matrix has to grant
+        message = probe(report, 'bucket-lifecycle')['error']['message']
+        self.assertIn('no identity-based policy allows the s3:GetLifecycleConfiguration action', message)
+
+    def test_denied_without_a_named_action_is_still_denied(self):
+        for error in (Denied('AccessDenied', 403, message='Access Denied'), Denied('SomethingElse', 403), Denied('AccessDeniedException', 400)):
+            report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': error})
+            found = self.lifecycle(report)
+            self.assertEqual((found['verdict'], found['denied_action']), ('DENIED', None))
+
+    def test_the_named_action_is_read_only_in_the_closed_form(self):
+        for message in ('is not authorized to perform: s3:' + 'A' * 70 + ' on x',
+                        'not authorized to perform: ' + 'x' * 40 + ':y', 'is not authorized to perform: <script>'):
+            report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=message)})
+            self.assertIsNone(self.lifecycle(report)['denied_action'], message)
+
+    def test_any_other_error_is_an_error_not_an_absence_nor_a_denial(self):
+        for code, status in (('SlowDown', 503), ('InternalError', 500), ('NoSuchBucket', 404)):
+            report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(code, status)})
+            self.assertEqual(self.lifecycle(report)['verdict'], 'ERROR', code)
+
+    def test_another_absence_code_is_not_an_absence_of_the_lifecycle(self):
+        # NoSuchBucketPolicy and ImageNotFoundException make a probe ALLOWED and absent, but only
+        # NoSuchLifecycleConfiguration is evidence that the lifecycle read was allowed.
+        report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied('NoSuchBucketPolicy', 404)})
+        self.assertEqual((probe(report, 'bucket-lifecycle')['outcome'], self.lifecycle(report)['verdict']), ('ALLOWED', 'ERROR'))
+
+    def test_without_a_matching_identity_the_read_was_not_run(self):
+        report, _, stand_ins = run(**{'sts.get_caller_identity': {'Account': ACCOUNT, 'Arn': f'arn:aws:sts::{ACCOUNT}:assumed-role/other-role/s'}})
+        self.assertFalse(report['identity_matched'])
+        self.assertEqual(self.lifecycle(report), {
+            'api_operation': 's3:GetBucketLifecycleConfiguration', 'iam_action': 's3:GetLifecycleConfiguration',
+            'verdict': 'NOT_RUN', 'error_code': None, 'denied_action': None})
+        self.assertEqual(stand_ins['s3'].calls, [])
+
+    def test_the_three_answers_never_share_a_verdict(self):
+        verdicts = {self.lifecycle(run(**{'s3.get_bucket_lifecycle_configuration': answer})[0])['verdict']
+                    for answer in ({'Rules': [{'Status': 'Enabled'}]}, Denied('NoSuchLifecycleConfiguration', 404), Denied())}
+        self.assertEqual(verdicts, {'ALLOWED_WITH_CONFIGURATION', 'ALLOWED_NO_CONFIGURATION', 'DENIED'})
+
+    def test_the_summary_states_the_verdict_on_its_own_line(self):
+        for answer, verdict in (({'Rules': []}, 'ALLOWED_WITH_CONFIGURATION'), (Denied('NoSuchLifecycleConfiguration', 404), 'ALLOWED_NO_CONFIGURATION'),
+                                (Denied(message=LIFECYCLE_IAM_MESSAGE), 'DENIED')):
+            report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': answer})
+            lines = PROOF.summary_text(report).splitlines()
+            self.assertIn(f'bucket lifecycle read (s3:GetLifecycleConfiguration): {verdict}', lines)
+
+    def test_the_public_report_carries_no_account_role_bucket_or_arn(self):
+        for answer in ({'Rules': []}, Denied('NoSuchLifecycleConfiguration', 404), Denied(message=LIFECYCLE_IAM_MESSAGE)):
+            report, sanitizer, _ = run(**{'s3.get_bucket_lifecycle_configuration': answer})
+            text = json.dumps(report) + PROOF.summary_text(report)
+            for literal in (ACCOUNT, ROLE, BUCKET, 'arn:aws', 'kiro-proof'):
+                self.assertNotIn(literal, text)
+            self.assertFalse(sanitizer.remains(text))
+
+    def test_a_denied_lifecycle_read_is_a_result_the_exit_status_stays_zero(self):
+        stand_ins = clients(**{'s3.get_bucket_lifecycle_configuration': Denied(message=LIFECYCLE_IAM_MESSAGE)})
+        out = tempfile.mkdtemp()
+        printed = io.StringIO()
+        with redirect_stdout(printed):
+            rc = PROOF.main(['--out', out, '--profile', 'p', '--proof-start', PROOF_START, '--window-start', WINDOW_START,
+                             '--window-end', WINDOW_END], environ=ENVIRON, clients=stand_ins, now=NOW)
+        self.assertEqual(rc, 0)
+        written = json.loads((Path(out) / 'report.json').read_text(encoding='utf-8'))
+        self.assertEqual(written['lifecycle_read']['verdict'], 'DENIED')
+        self.assertIn('bucket lifecycle read (s3:GetLifecycleConfiguration): DENIED', (Path(out) / 'summary.md').read_text(encoding='utf-8'))
+        self.assertEqual(written['writes_attempted'], 0)
+        self.assertEqual(written['guard']['refused'], [])
+        self.assertIn('s3:GetBucketLifecycleConfiguration', written['denied'])
+
+    def test_the_lifecycle_read_is_still_one_of_the_reads_of_the_closed_list(self):
+        self.assertIn('GetBucketLifecycleConfiguration', PROOF.READ_OPERATIONS['s3'])
+        self.assertEqual(PROOF.LIFECYCLE_IAM_ACTION, 's3:GetLifecycleConfiguration')
 
 
 class GuardTest(unittest.TestCase):
