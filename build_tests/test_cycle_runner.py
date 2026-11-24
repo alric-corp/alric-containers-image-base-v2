@@ -1934,6 +1934,26 @@ class DestinationSettlesTests(unittest.TestCase):
         self.assertNotIn('destination_waits', record)
         self.assertTrue(set(runner.DESTINATION_NOT_FREE) <= set(runner.NOT_SENT))   # the waited outcomes are ones that sent nothing
 
+    def test_what_was_read_while_the_group_was_not_free_stays_in_the_record_of_a_later_hold(self):
+        github = FakeGitHub()
+        github.answer = {'status': 422, 'body': {'message': 'Unexpected inputs'}, 'error': None, 'api_version': adapter.API_VERSION}
+        _, _, record, _, _, _ = self.cycle(github)
+        self.assertEqual(record['hold']['evidence'], None)          # nothing was waited for before the first stage
+        github = FakeGitHub()
+        misses = MisreadListings(github, inconsistent, 1)
+        real = github.dispatch
+
+        def reject_the_independent_read(request):
+            if request['path'].split('/')[-2] == 'independent-read-dev.yml':
+                github.dispatches.append(request)
+                return {'status': 422, 'body': {'message': 'Unexpected inputs'}, 'error': None, 'api_version': adapter.API_VERSION}
+            return real(request)
+        github.dispatch = reject_the_independent_read
+        _, _, record, _, _, _ = self.cycle(github, arm=misses.arm)
+        self.assertEqual(record['hold']['code'], 'REJECTED')
+        destination = record['hold']['evidence']['destination']
+        self.assertEqual((destination['waits'], destination['readings'][0]['outcome']), (1, 'DESTINATION_UNKNOWN'))
+
     def test_the_notes_of_the_listings_read_only_and_change_no_answer(self):
         github = FakeGitHub()
         notes = runner.ListingNotes(github, R)

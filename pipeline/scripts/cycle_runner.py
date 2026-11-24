@@ -907,7 +907,7 @@ class Cycle:
             raise Hold(result['outcome'] or 'NOT_DISPATCHED', result['reason'] or 'the dispatch was not settled',
                        stage, units, dispatch['correlation']['expected_display_title'],
                        _observed_title(result.get('run')),
-                       evidence={'destination': destination} if destination and result['outcome'] in DESTINATION_NOT_FREE else None)
+                       evidence={'destination': destination} if destination else None)   # what was read before this HOLD, whatever it is
         if destination:   # the destination was not free at first and was after the wait: the record says it happened
             self.record.setdefault('destination_waits', []).append(dict(destination, stage=stage, units=list(units)))
         entry.update(run_id=identity['run_id'], attempt=identity['attempt'],
