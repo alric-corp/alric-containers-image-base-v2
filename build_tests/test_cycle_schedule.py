@@ -1671,7 +1671,8 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'BASELINE_EXPIRED'))
         self.assertEqual(decided['data'], {
             'run': 45295882505, 'baseline_age_days': 91, 'retention_days': 90, 'run_conclusion': 'success',
-            'reason': 'the record of the newest cycle of the unit expired; no readable baseline is left'})
+            'evidence': 'ARTIFACT_EXPIRED_FLAG', 'record_lost_run': 45295882505,
+            'reason': 'a COMPLETE-candidate run of the unit has lost its record; no readable baseline is left'})
         self.assertEqual(decided['baseline_age_days'], 91)
         self.assertIsNone(decided['dedup_key'])
         self.assertEqual(decided['reasons'], [])
@@ -1694,6 +1695,117 @@ class BaselineTests(unittest.TestCase):
                 self.assertEqual(record['verdict']['indeterminate'], [])
         self.assertEqual(evaluate(self.expired_sim(100), local=local)['verdict']['structural'],
                          [{'unit': 'python3-13', 'code': 'BASELINE_EXPIRED'}])
+
+    # -- cut 3c-1c, item 3: the age of the run decides, what the data prove is all it says
+    def old_sim(self, age_days, listed=(), conclusion='success'):
+        """The real cycle run 45295882505 of python3-13 as the listing shows it ``age_days`` after its creation, with the artifact
+        rows of its listing replaced by ``listed`` (an empty listing: the artifact is not listed any more)."""
+        sim = Sim().only(45295882505)
+        sim.cycle[0]['created_at'] = stamp(NOW - age_days * self.DAY - 3600)
+        sim.cycle[0]['conclusion'] = conclusion
+        sim.artifacts[45295882505] = list(listed)
+        return sim
+
+    def test_the_real_artifacts_are_kept_ninety_days_and_the_real_runs_are_a_day_old_so_nothing_real_is_expired(self):
+        # Read by GET on 2026-11-24 (run 45316504262 and the 206 artifacts of the repository): created_at + 90 days = expires_at,
+        # and no artifact is listed expired. The real cycle runs (cycle-dev.yml, 7 of python3-13) were created 2026-11-23/24.
+        created, expires = calendar.timegm(time.strptime('2026-11-24T03:01:26', '%Y-%m-%dT%H:%M:%S')), \
+            calendar.timegm(time.strptime('2027-02-22T03:01:05', '%Y-%m-%dT%H:%M:%S'))
+        self.assertAlmostEqual((expires - created) / self.DAY, schedule.RETENTION_DAYS, delta=0.01)
+        sim = Sim()
+        for row in sim.cycle:
+            self.assertLess((NOW - schedule.adapter._epoch(row['created_at'])) / self.DAY, 2)      # real runs: about a day old
+        decided = decide(sim)
+        self.assertEqual((decided['decision'], decided['baseline_age_days'], decided['baseline_aging']), ('NO_CHANGE', 0, False))
+        self.assertEqual(sim.artifact_rows(45295882505)[0]['expired'], False)
+
+    def test_a_run_as_old_as_the_retention_with_its_artifact_no_longer_listed_is_BASELINE_EXPIRED_by_the_age_of_the_run(self):
+        for age in (90, 91, 95, 200):
+            with self.subTest(age_days=age):
+                sim = self.old_sim(age)
+                decided = decide(sim)
+                self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'BASELINE_EXPIRED'))
+                self.assertEqual((decided['data']['baseline_age_days'], decided['data']['evidence'], decided['data']['run']),
+                                 (age, 'RUN_OLDER_THAN_RETENTION', 45295882505))
+                self.assertEqual(decided['data']['retention_days'], 90)
+                self.assertFalse([call for call in sim.calls if call[1].endswith('/zip')])     # nothing is downloaded
+
+    def test_a_run_younger_than_the_retention_with_its_artifact_missing_is_not_explained_and_stays_red(self):
+        for age in (0, 17, 89):
+            with self.subTest(age_days=age):
+                decided = decide(self.old_sim(age))
+                self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'CYCLE_RECORD_NOT_READ'))
+
+    def test_a_unit_whose_runs_are_not_listed_any_more_is_NO_BASELINE_the_honest_state(self):
+        sim = Sim().only()           # the retention of the run passed too: the listing of cycle-dev.yml does not show it
+        decided = decide(sim)
+        self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'NO_BASELINE'))
+        self.assertNotIn('baseline_age_days', decided)
+
+    def test_an_old_run_that_did_not_conclude_success_is_not_a_COMPLETE_candidate_and_the_unit_is_NO_BASELINE(self):
+        for conclusion in ('failure', 'cancelled', 'timed_out'):
+            with self.subTest(conclusion=conclusion):
+                decided = decide(self.old_sim(120, conclusion=conclusion))
+                self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'NO_BASELINE'))
+                self.assertEqual(decided['data']['record_lost_run'], 45295882505)
+                self.assertIn('no COMPLETE-candidate run', decided['data']['reason'])
+                self.assertNotIn('baseline_age_days', decided)
+
+    def test_a_failed_newest_run_with_an_old_success_behind_it_is_BASELINE_EXPIRED_by_the_age_of_the_success(self):
+        sim = Sim().only(45218662124, 45295882505)
+        self.assertEqual([row['id'] for row in sim.cycle], [45295882505, 45218662124])         # newest first
+        sim.cycle[1]['created_at'] = stamp(NOW - 100 * self.DAY)      # 45218662124, success
+        sim.cycle[0]['created_at'] = stamp(NOW - 95 * self.DAY)       # 45295882505, made a failure below
+        sim.cycle[0]['conclusion'] = 'failure'
+        sim.artifacts[45218662124] = []
+        sim.artifacts[45295882505] = []
+        decided = decide(sim)
+        self.assertEqual((decided['code'], decided['data']['run'], decided['data']['baseline_age_days']),
+                         ('BASELINE_EXPIRED', 45218662124, 100))
+        self.assertEqual(decided['data']['record_lost_run'], 45295882505)
+
+    def test_the_flag_expired_true_is_the_exact_boolean_and_a_young_success_run_with_it_is_BASELINE_EXPIRED(self):
+        decided = decide(self.expired_sim(5))
+        self.assertEqual((decided['code'], decided['data']['evidence'], decided['data']['baseline_age_days']),
+                         ('BASELINE_EXPIRED', 'ARTIFACT_EXPIRED_FLAG', 5))
+        name = 'cycle-dev-record-r45295882505-a1'
+        for value in ('true', 'yes', 1, 'expired'):             # anything but the boolean true is not the API saying so
+            with self.subTest(expired=value):
+                sim = self.old_sim(5, listed=[{'id': 2, 'name': name, 'expired': value}])
+                self.assertEqual(decide(sim)['code'], 'CYCLE_RECORD_NOT_READ')
+        # a young failed run whose record expired by the flag is no proof that a COMPLETE cycle existed
+        young = self.expired_sim(5)
+        young.cycle[0]['conclusion'] = 'failure'
+        self.assertEqual(decide(young)['code'], 'NO_BASELINE')
+
+    def test_a_listed_live_artifact_of_an_old_run_is_read_as_usual_and_flagged_aging(self):
+        sim = Sim().only(45295882505)
+        sim.cycle[0]['created_at'] = stamp(NOW - 91 * self.DAY)
+        decided = decide(sim)         # the artifact is listed and not expired: the age of the run alone decides nothing
+        self.assertEqual((decided['decision'], decided['baseline_age_days'], decided['baseline_aging']), ('NO_CHANGE', 91, True))
+
+    def test_the_listing_of_the_artifacts_of_an_old_run_that_cannot_be_read_stays_red(self):
+        for answer in ((404, {'message': 'Not Found'}), (500, None), OSError('lost')):
+            with self.subTest(answer=repr(answer)):
+                sim = self.old_sim(120)
+                sim.answers.append(('/actions/runs/45295882505/artifacts', answer))
+                decided = decide(sim)
+                self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'CYCLE_RECORD_NOT_READ'))
+
+    def test_a_baseline_expired_unit_that_is_not_in_the_table_is_a_pair_the_table_does_not_know_and_red(self):
+        record = evaluate(self.old_sim(120))        # the table of the repository has no (python3-13, BASELINE_EXPIRED)
+        self.assertEqual((unit_of(record)['code'], record['verdict']['decision']), ('BASELINE_EXPIRED', 'HOLD'))
+        self.assertEqual(record['verdict']['indeterminate'],
+                         [{'unit': 'python3-13', 'code': 'STRUCTURAL_PAIR_UNKNOWN', 'pair_code': 'BASELINE_EXPIRED'}])
+        known = evaluate(self.old_sim(120), local=with_table(REAL_PAIRS + (('python3-13', 'BASELINE_EXPIRED'),)))
+        self.assertEqual((known['verdict']['decision'], known['verdict']['indeterminate']), ('STRUCTURAL_ONLY', []))
+
+    def test_the_documented_facts_about_retention_are_the_constants_the_evaluator_uses(self):
+        # GitHub docs (Actions, retention): "By default, GitHub stores build logs and artifacts for 90 days"; the REST schema has
+        # `expired` (boolean) and `expires_at`; the docs do not say whether an expired artifact stays in the listing.
+        self.assertEqual(schedule.RETENTION_DAYS, 90)
+        workflow = (ROOT / '.github/workflows/cycle-dev.yml').read_text(encoding='utf-8')
+        self.assertRegex(workflow, r'retention-days: 90')              # the record artifact asks for the same 90 days
 
     def test_an_expired_record_is_never_read_and_never_decides_a_change(self):
         sim = self.expired_sim(95)

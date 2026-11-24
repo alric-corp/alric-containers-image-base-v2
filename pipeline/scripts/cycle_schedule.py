@@ -98,10 +98,17 @@ verdict has five values:
   an unexpected error, and every HOLD of a unit whose code is not in the closed list (a cycle open in HOLD or stuck in
   flight among them). It wins over every other outcome, an ELIGIBLE one included. Exit 3, a red run.
 
-The baseline and its age (#239 cut 3c-1b). The records of the cycles are kept 90 days (``RETENTION_DAYS``). ``NO_BASELINE``
-is a unit for which no cycle was ever listed. ``BASELINE_EXPIRED`` is a unit whose newest cycle is listed with its record
-artifact ``expired``: there was a baseline and nothing readable is left of it; the record gives its age
-(``baseline_age_days``). Both stay a HOLD, structural and with no effect: they are never ELIGIBLE and never NO_CHANGE, and
+The baseline and its age (#239 cut 3c-1b, 3c-1c). The records of the cycles are kept 90 days (``RETENTION_DAYS``: GitHub's
+documented default for artifacts, logs and runs; the real artifacts of this repository carry ``expires_at`` 90 days after
+``created_at``). The documentation defines ``expired`` and ``expires_at`` only as schema fields and does not say whether an
+expired artifact stays in the listing, and the real listing (206 artifacts, none expired) cannot tell; so the evaluator decides
+from what the listings prove. A unit with no COMPLETE record it can read is ``NO_BASELINE``, unless the listing of
+``cycle-dev.yml`` has a COMPLETE-candidate run of the unit (one that concluded ``success``) that lost its record: its artifact is
+listed with ``expired`` exactly ``true``, or the run is as old as the retention (90 days) and its artifact is not listed.
+Then it is ``BASELINE_EXPIRED``, with the age of that run (``baseline_age_days``) and the evidence
+(``ARTIFACT_EXPIRED_FLAG`` or ``RUN_OLDER_THAN_RETENTION``). A run that is not listed any more (its own retention passed) is not
+seen, and the unit is ``NO_BASELINE``; a young run whose artifact is missing is unexplained and stays ``CYCLE_RECORD_NOT_READ``
+(red). Both stay a HOLD, structural and with no effect: they are never ELIGIBLE and never NO_CHANGE, and
 whether a unit with no baseline may ever be made ELIGIBLE is a decision of the Owner, not of this script. A baseline that
 can still be read and is older than ``--max-baseline-age-days`` (80, at most 89) is flagged (``baseline_aging``,
 ``baselines_aging`` of the verdict, a ``::warning::`` in the log) and decided as usual: the unit is about to lose it.
@@ -197,8 +204,8 @@ DEFAULT_MAX_IN_FLIGHT_MINUTES = 2 * runner.DEADLINE_MINUTES
 ACTIVE_RUNS_READ_LIMIT = 20       # the active runs of the destination whose age is read; more is not a normal state
 # The records of the cycles (``cycle-dev-record-*``) are kept 90 days, and the baseline of a unit is the record of its last
 # COMPLETE cycle: a unit that does not change loses its baseline. A baseline older than ``max_baseline_age_days`` is flagged
-# in the record while it can still be read (``baseline_age_days``, ``baseline_aging``); one whose artifact already expired is
-# ``BASELINE_EXPIRED``. The flag decides nothing: what a unit with no baseline may do is a decision of the Owner.
+# in the record while it can still be read (``baseline_age_days``, ``baseline_aging``); a COMPLETE-candidate run whose record
+# is gone (artifact listed ``expired: true``, or run as old as the retention with no artifact listed) is ``BASELINE_EXPIRED``. The flag decides nothing: what a unit with no baseline may do is a decision of the Owner.
 RETENTION_DAYS = 90
 DEFAULT_MAX_BASELINE_AGE_DAYS = 80
 # The clock deadline of the whole evaluation. The step of the workflow has its own ``timeout-minutes`` and the script must
@@ -708,7 +715,12 @@ class Evaluation:
         name = runner.RECORD_ARTIFACT.format(run=run, attempt=attempt)
         listed = [item for item in found if item.get('name') == name]
         if len(listed) == 1 and listed[0].get('expired') is True:   # listed and expired: it existed, it cannot be read now
-            raise unread('RECORD_EXPIRED', f'the artifact {name} expired')
+            raise Stop('RECORD_EXPIRED', run=run, evidence='ARTIFACT_EXPIRED_FLAG', reason=f'the artifact {name} is listed expired')
+        if not listed and self._age_days(row['created']) >= RETENTION_DAYS:
+            # Not listed, and the run is as old as the retention: the artifact was removed with its retention. This is the age of the
+            # run speaking, not the listing: the documentation does not say that an expired artifact stays listed.
+            raise Stop('RECORD_EXPIRED', run=run, evidence='RUN_OLDER_THAN_RETENTION',
+                       reason=f'the artifact {name} is not listed and the run is {self._age_days(row["created"])} days old')
         if len(listed) != 1 or listed[0].get('expired'):
             raise unread('CYCLE_RECORD_NOT_READ', f'the run has not exactly one live artifact {name}')
         try:
@@ -755,15 +767,39 @@ class Evaluation:
             except Stop as stop:
                 if stop.code != 'RECORD_EXPIRED':
                     raise
-                # The newest cycle of the unit is listed and its record expired (the older ones are kept as long, so they
-                # expired too): there was a baseline, nothing readable is left of it. Not the same as no cycle ever listed.
-                raise Stop('BASELINE_EXPIRED', run=row['id'], baseline_age_days=self._age_days(row['created']),
-                           retention_days=RETENTION_DAYS, run_conclusion=row.get('conclusion'),
-                           reason='the record of the newest cycle of the unit expired; no readable baseline is left') from stop
+                raise self._expired_baseline(unit, row, stop) from stop
             if kind == 'REFUSAL':
                 continue
             return (('OPEN_HOLD' if kind == 'HOLD' else 'COMPLETE'), read, row)
         return ('NONE',)
+
+    def _expired_baseline(self, unit, row, stop):
+        """The Stop of a unit whose newest readable-or-not cycle record is gone (expired). Only what the listing proves:
+
+        * ``BASELINE_EXPIRED``: the listing has a COMPLETE-candidate of the unit (a run that concluded ``success``: a cycle that
+          did not complete never concludes so) that is the run whose artifact is listed ``expired: true``, or a run that is as
+          old as the retention (``RETENTION_DAYS``, 90, the declared default of GitHub for artifacts and runs); it carries the age
+          of that run and the evidence. The run is the proof, the artifact is not read.
+        * ``NO_BASELINE`` otherwise: a record is gone, but nothing the listing shows proves a COMPLETE cycle ever existed for
+          the unit (a failed run, a run younger than the retention). A run that is not listed any more (its retention passed too)
+          is not seen at all, and the unit is NO_BASELINE.
+        """
+        rows = [item for item in self.cycle_rows() if unit in item['units']]
+        for item in rows[rows.index(row):]:
+            if item.get('status') != 'completed' or item.get('conclusion') != 'success':
+                continue
+            flagged = item is row and stop.data.get('evidence') == 'ARTIFACT_EXPIRED_FLAG'
+            age = self._age_days(item['created'])
+            if flagged or age >= RETENTION_DAYS:
+                return Stop('BASELINE_EXPIRED', run=item['id'], baseline_age_days=age, retention_days=RETENTION_DAYS,
+                            run_conclusion='success',
+                            evidence='ARTIFACT_EXPIRED_FLAG' if flagged else 'RUN_OLDER_THAN_RETENTION',
+                            record_lost_run=row['id'],
+                            reason='a COMPLETE-candidate run of the unit has lost its record; no readable baseline is left')
+        return Stop('NO_BASELINE', record_lost_run=row['id'], record_lost_conclusion=row.get('conclusion'),
+                    record_lost_reason=stop.data.get('reason'),
+                    reason='a cycle record of the unit expired, but no COMPLETE-candidate run (success) of the unit is proven '
+                           f'older than the retention ({RETENTION_DAYS} days) or listed with its artifact expired')
 
     def _in_flight(self, row, run):
         """A cycle of the unit is alive: the unit is DEFERRED (nothing is decided, nothing starts, the run is green). A cycle
