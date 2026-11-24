@@ -82,9 +82,15 @@ verdict has five values:
   is what the mutable path of 3c-3 will act on. Exit 0.
 * ``DEFERRED``: no unit is ELIGIBLE, nothing is undetermined and at least one unit waits for a run in flight
   (``deferred``). Exit 0, a green run. It is not ``NO_CHANGE`` and not ``ELIGIBLE``.
-* ``STRUCTURAL_ONLY``: no unit is ELIGIBLE or deferred and every HOLD is a known structural block, a code of the closed list
-  ``STRUCTURAL_CODES`` (``NO_BASELINE``, ``BASELINE_EXPIRED``, ``ROUTE_GATE_REFUSED``): the unit cannot be decided until
-  a person acts. They are listed (``structural``) and have no effect. Exit 0, a green run. It is not ``NO_CHANGE``: the
+* ``STRUCTURAL_ONLY``: no unit is ELIGIBLE or deferred and every HOLD is a known structural block: a pair (unit, code) of the
+  table ``pipeline/cycle-schedule-structural.json`` (closed, versioned, reviewed in a PR; its codes are of the closed list
+  ``STRUCTURAL_CODES``: ``NO_BASELINE``, ``BASELINE_EXPIRED``, ``ROUTE_GATE_REFUSED``): the unit cannot be decided until
+  a person acts. They are listed (``structural``) and have no effect. The table and its sha256 are in the record
+  (``structural_table``). A structural code for a pair that is not in the table (a new unit in ``ROUTE_GATE_REFUSED``, a baseline
+  that expired) is the red HOLD ``STRUCTURAL_PAIR_UNKNOWN`` with the pair; a table that is absent, unreadable or not the closed
+  shape is the red HOLD ``STRUCTURAL_TABLE_NOT_READ`` and nothing is structural. A pair of the table whose unit went past the
+  block is informed (``structural_cleared``, a ``::notice::``), never an error; the pairs of units this run did not evaluate
+  are listed apart (``structural_not_evaluated``). Exit 0, a green run. It is not ``NO_CHANGE``: the
   units it lists were not decided at all.
 * ``NO_CHANGE``: every unit was proved unchanged. Never presumed. Exit 0.
 * ``HOLD``: anything undetermined (``indeterminate``): a read that is not proven, an ambiguous or truncated answer, the
@@ -165,6 +171,11 @@ WORKFLOW_FILE = 'cycle-schedule.yml'
 WORKFLOW_PATH = f'.github/workflows/{WORKFLOW_FILE}'
 CI_PATH = '.github/workflows/ci.yml'
 POLICY_PATH = 'policies/promotion/DEV.json'
+# The known structural blocks, by pair (unit, code): a closed, versioned and reviewable table in the repository. It is not under
+# ``policies/`` (a closed snapshot, see tests/contracts/test_policies_directory_closed.py).
+STRUCTURAL_PATH = 'pipeline/cycle-schedule-structural.json'
+STRUCTURAL_KIND = 'cycle-schedule-structural-pairs'
+STRUCTURAL_LIMIT = 16384
 UNIT = re.compile(adapter.NAME)
 SHA = re.compile(adapter.SHA)
 DAY_SECONDS = 86400
@@ -208,9 +219,11 @@ DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')
 # or deferred and the only HOLDs are known structural blocks: a green run that names them) and HOLD (anything not proven:
 # a red run).
 VERDICTS = ('ELIGIBLE', 'NO_CHANGE', 'STRUCTURAL_ONLY', 'DEFERRED', 'HOLD')
-# The closed list of the codes that are a known structural block, not an undetermined failure: the unit cannot be decided
+# The closed list of the codes that CAN be a known structural block, not an undetermined failure: the unit cannot be decided
 # until a person acts (a first cycle, an origin declaration). They inform and have no effect: no run is red because of them
-# and none of them becomes ELIGIBLE. Every other HOLD code, the codes of the checks of the evaluation included, is undetermined.
+# and none of them becomes ELIGIBLE. Since cut 3c-1c a code is structural only for the pairs (unit, code) of the table at
+# ``STRUCTURAL_PATH``; a pair that is not in it is the red HOLD ``STRUCTURAL_PAIR_UNKNOWN``. Every other HOLD code, the codes of
+# the checks of the evaluation included, is undetermined.
 STRUCTURAL_CODES = ('NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED')
 PROVES = ('the files of the build of the unit (recipes, included files, melange recipe, certificates, signing key, '
           'pinned build images) are the ones of its last COMPLETE cycle',
@@ -221,7 +234,8 @@ VERDICT_DOES_NOT_PROVE = (
     'a green run is not "nothing to do": only ELIGIBLE says a cycle is needed, and only for the units it lists',
     'DEFERRED is not NO_CHANGE and not ELIGIBLE: a deferred unit was not decided and nothing was started for it; the next '
     'evaluation decides it, and a run in flight older than the declared limit is a red HOLD (CYCLE_STUCK, ACTIVE_RUN_STUCK)',
-    'that the list of structural codes is complete for the future: a code that is not in it is an undetermined HOLD, a red run')
+    'that the table of structural pairs is complete for the future: a pair (unit, code) that is not in it is the red HOLD '
+    'STRUCTURAL_PAIR_UNKNOWN, and a code outside the closed list is an undetermined HOLD')
 DOES_NOT_PROVE = (
     'that upstream (Wolfi) published nothing new: no file here pins the versions the build resolves',
     'the state of stable and of the destination: S3 and ECR are read by the observer, never by this evaluator',
@@ -278,6 +292,42 @@ class Deadline:
 
     def elapsed(self):
         return max(0, int(self._clock() - self.started))
+
+
+# ---- the table of the known structural pairs ----------------------------------------------------------
+
+def load_structural(read):
+    """The table of the known structural pairs at the head: (the record of it, the set of (unit, code)); Stop when it is not
+    readable or not exactly the closed shape. Read from the checkout of the head, never from a source that is not reviewed."""
+    def unread(reason):
+        return Stop('STRUCTURAL_TABLE_NOT_READ', path=STRUCTURAL_PATH, reason=reason)
+    data = read(STRUCTURAL_PATH)
+    if data is None:
+        raise unread('the table is absent')
+    if len(data) > STRUCTURAL_LIMIT:
+        raise unread('the table is larger than the evaluator reads')
+    try:
+        document = route.strict_json(data)
+    except route.Refused as refusal:
+        raise unread(str(refusal)[:120]) from refusal
+    if not isinstance(document, dict) or set(document) != {'schema_version', 'kind', 'pairs'} \
+            or document['schema_version'] != SCHEMA or isinstance(document['schema_version'], bool) \
+            or document['kind'] != STRUCTURAL_KIND or not isinstance(document['pairs'], list):
+        raise unread('the table is not of the declared shape')
+    found = []
+    for entry in document['pairs']:
+        if not isinstance(entry, dict) or set(entry) != {'unit', 'code', 'reason'} \
+                or not all(isinstance(entry[name], str) for name in entry) \
+                or UNIT.fullmatch(entry['unit']) is None or entry['code'] not in STRUCTURAL_CODES \
+                or not 1 <= len(entry['reason']) <= 300:
+            raise unread('a pair is not a unit, a structural code and a reason')
+        found.append(entry)
+    keys = [(entry['unit'], entry['code']) for entry in found]
+    if keys != sorted(set(keys)):
+        raise unread('the pairs are not unique and in order')
+    record = {'state': 'OK', 'path': STRUCTURAL_PATH, 'sha256': hashlib.sha256(data).hexdigest(),
+              'schema_version': SCHEMA, 'pairs': [dict(entry) for entry in found]}
+    return record, frozenset(keys)
 
 
 # ---- the transports: GET only -------------------------------------------------------------------
@@ -455,7 +505,7 @@ def new_record(context, sha, now, params):
         'record': RECORD, 'schema_version': SCHEMA, 'repository': REPOSITORY, 'mode': MODE,
         'evaluation': {'run_id': context['run_id'], 'attempt': context['attempt'], 'sha': sha,
                        'evaluated_at': _stamp(now), 'window': {'id': window, 'seconds': params['window_seconds']}},
-        'parameters': dict(params), 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
+        'parameters': dict(params), 'structural_table': None, 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
         'verdict': None, 'writes': {'performed': False, 'dispatches': 0}, 'not_verified': list(NOT_VERIFIED)}
 
 
@@ -470,7 +520,8 @@ def unexpected_record(context, sha, now, params, error, deadline=None):
     hold = {'unit': None, 'code': 'UNEXPECTED_ERROR'}   # written by hand: nothing of the evaluation that failed is used
     record['verdict'] = {'decision': 'HOLD', 'counts': {name: 0 for name in DECISIONS}, 'holds': [dict(hold)], 'eligible': [],
                          'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
-                         'baselines_aging': [], 'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
+                         'structural_cleared': [], 'structural_not_evaluated': [], 'baselines_aging': [],
+                         'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
     return record
 
 
@@ -855,6 +906,12 @@ class Evaluation:
     def run(self):
         record = new_record(self.context, self.sha, self.now, self.params)
         holds = []                                   # the checks of the evaluation that hold every ELIGIBLE unit
+        table = None                                 # the known structural pairs, or None when the table is not readable
+        try:
+            record['structural_table'], table = load_structural(self.local[0])
+        except Stop as stop:
+            record['structural_table'] = {'state': 'HOLD', 'code': stop.code, **stop.data}
+            holds.append({'unit': None, 'code': stop.code})
         try:
             self._evaluate(record, holds)
         except (Stop, Exception) as error:           # the evaluation stops: every unit is HOLD with this code
@@ -866,7 +923,9 @@ class Evaluation:
         if self.deadline is not None and self.deadline.hit:
             self._expired(record, holds)
         record['budget']['requests'] = {'made': getattr(self.reader, 'made', None), 'limit': self.params['max_requests']}
-        record['verdict'] = self._verdict(record['units'], holds)
+        decided = 'stop' not in record['gates'] and not (self.deadline is not None and self.deadline.hit) \
+            and not getattr(self.reader, 'exceeded', False)
+        record['verdict'] = self._verdict(record['units'], holds, table, decided)
         return record
 
     def _expired(self, record, holds):
@@ -956,7 +1015,7 @@ class Evaluation:
         record['units'] = units
 
     @staticmethod
-    def _verdict(units, holds):
+    def _verdict(units, holds, table=None, decided=True):
         """The verdict of the evaluation. Three kinds of outcome are kept apart and written down:
 
         * ``eligible``: the units a cycle is needed for;
@@ -977,8 +1036,21 @@ class Evaluation:
         deferred = [{'unit': unit['unit'], 'code': unit['code'], **{name: unit['data'][name] for name in ('run', 'age_minutes')
                                                                   if name in unit.get('data', {})}}
                     for unit in units if unit['decision'] == 'DEFERRED']
-        structural = [hold for hold in failed if hold['unit'] is not None and hold['code'] in STRUCTURAL_CODES]
-        indeterminate = [hold for hold in failed if hold not in structural]
+        structural, indeterminate = [], []
+        for hold in failed:
+            if hold['unit'] is None or hold['code'] not in STRUCTURAL_CODES:
+                indeterminate.append(hold)
+            elif table is not None and (hold['unit'], hold['code']) in table:
+                structural.append(hold)
+            else:   # a structural code for a unit the table does not know: nobody has seen this pair yet
+                indeterminate.append({'unit': hold['unit'], 'code': 'STRUCTURAL_PAIR_UNKNOWN', 'pair_code': hold['code']})
+        names = {unit['unit']: unit for unit in units}
+        cleared, not_evaluated = [], []
+        for unit, code in sorted(table or ()):
+            if unit not in names:
+                not_evaluated.append({'unit': unit, 'code': code})
+            elif decided and names[unit]['decision'] != 'HOLD':   # the unit went past the block: informed, not an error
+                cleared.append({'unit': unit, 'code': code, 'now': names[unit]['decision'], 'now_code': names[unit]['code']})
         if not units and not indeterminate:
             indeterminate.append({'unit': None, 'code': 'NO_UNITS'})
         if indeterminate:
@@ -995,7 +1067,8 @@ class Evaluation:
                  if unit.get('baseline_aging')]
         return {'decision': decision, 'counts': counts, 'holds': failed, 'eligible': eligible, 'deferred': deferred,
                 'structural': structural,
-                'indeterminate': indeterminate, 'structural_codes': list(STRUCTURAL_CODES), 'baselines_aging': aging,
+                'indeterminate': indeterminate, 'structural_codes': list(STRUCTURAL_CODES), 'structural_cleared': cleared,
+                'structural_not_evaluated': not_evaluated, 'baselines_aging': aging,
                 'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
 
 
@@ -1099,8 +1172,9 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
     verdict = record['verdict']
     print(f"cycle schedule evaluation: {verdict['decision']} {verdict['counts']}", flush=True)
     if verdict['decision'] == 'HOLD':
-        print('::error::evaluation HOLD: ' + ', '.join(sorted({hold['code'] for hold in verdict['indeterminate']})),
-              file=sys.stderr)
+        print('::error::evaluation HOLD: ' + ', '.join(sorted({
+            hold['code'] if 'pair_code' not in hold else f"{hold['code']} ({hold['unit']} {hold['pair_code']})"
+            for hold in verdict['indeterminate']})), file=sys.stderr)
         return 3
     if verdict['deferred']:
         print('::notice::deferred, a run is in flight: ' + ', '.join(
@@ -1108,6 +1182,10 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
     if verdict['structural']:
         print('::notice::structural blocks, no effect: ' + ', '.join(
             sorted(f"{hold['unit']} {hold['code']}" for hold in verdict['structural'])), flush=True)
+    if verdict['structural_cleared']:
+        print('::notice::structural block cleared, remove the pair from ' + STRUCTURAL_PATH + ': ' + ', '.join(
+            sorted(f"{item['unit']} {item['code']} -> {item['now']} {item['now_code']}" for item in verdict['structural_cleared'])),
+              flush=True)
     if verdict['baselines_aging']:
         print(f"::warning::baseline older than {params['max_baseline_age_days']} days (the record expires at "
               f"{RETENTION_DAYS}): " + ', '.join(f"{item['unit']} {item['baseline_age_days']}d" for item in verdict['baselines_aging']),

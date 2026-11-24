@@ -71,6 +71,10 @@ REAL_DECISION = {
               {'code': 'NO_BASELINE', 'unit': 'java25'}, {'code': 'ROUTE_GATE_REFUSED', 'unit': 'nodejs22'},
               {'code': 'NO_BASELINE', 'unit': 'nodejs24'}, {'code': 'NO_BASELINE', 'unit': 'python3-14'}),
     'counts': {'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': 8, 'NO_CHANGE': 1}}
+# The table of the known structural pairs as the repository has it (pipeline/cycle-schedule-structural.json), derived from the real
+# decision of run 45316504262 (develop cee2eee4) and checked by GET (the seven cycle runs of cycle-dev.yml are all of python3-13).
+REAL_PAIRS = (('dotnet10', 'ROUTE_GATE_REFUSED'), ('go1-25', 'NO_BASELINE'), ('go1-26', 'NO_BASELINE'), ('java21', 'NO_BASELINE'),
+              ('java25', 'NO_BASELINE'), ('nodejs22', 'ROUTE_GATE_REFUSED'), ('nodejs24', 'NO_BASELINE'), ('python3-14', 'NO_BASELINE'))
 PARAMS = {'expected_interval_seconds': 86400, 'window_seconds': 86400, 'max_units': 9, 'max_cycle_runs_per_day': 12,
           'max_requests': 1000, 'max_active_units': 8, 'deadline_seconds': 600,
           'max_baseline_age_days': 80, 'max_in_flight_minutes': 680}
@@ -283,6 +287,26 @@ def codes(record):
     return sorted({item['code'] for item in record['verdict']['holds']})
 
 
+def table_bytes(pairs, **changes):
+    """The bytes of a table of structural pairs in the declared shape; ``changes`` replace top-level fields."""
+    document = {'schema_version': 1, 'kind': 'cycle-schedule-structural-pairs',
+                'pairs': [{'unit': unit, 'code': code, 'reason': 'a reason'} for unit, code in sorted(pairs)]}
+    document.update(changes)
+    return json.dumps(document, indent=2).encode('utf-8')
+
+
+def with_table(pairs=None, raw=None):
+    """``local`` of an evaluation: this checkout with the structural table replaced by ``pairs`` (or by the bytes ``raw``;
+    ``raw=False`` is an absent table)."""
+    base = schedule.facts._reader(ROOT)
+
+    def read(path):
+        if path == schedule.STRUCTURAL_PATH and (pairs is not None or raw is not None):
+            return None if raw is False else raw if raw is not None else table_bytes(pairs)
+        return base(path)
+    return read, schedule.facts._lister(ROOT)
+
+
 def old_recipe_with(change):
     return change(( ROOT / FRAMEWORK).read_text(encoding='utf-8')).encode('utf-8')
 
@@ -314,6 +338,7 @@ class RealRunsTests(unittest.TestCase):
         self.assertEqual(record['verdict'], {
             'decision': 'NO_CHANGE', 'counts': {'NO_CHANGE': 1, 'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': 0}, 'holds': [],
             'eligible': [], 'deferred': [], 'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'],
+            'structural_cleared': [], 'structural_not_evaluated': [{'unit': unit, 'code': code} for unit, code in REAL_PAIRS],
             'baselines_aging': [], 'does_not_prove': list(schedule.VERDICT_DOES_NOT_PROVE)})
 
     def test_the_two_refused_resumes_are_skipped_the_complete_resume_is_the_baseline(self):
@@ -1253,13 +1278,20 @@ class CommandLineTests(unittest.TestCase):
             path = Path(folder) / 'origins.json'
             path.write_text(json.dumps(MIRROR), encoding='utf-8')
             code, _, _, _ = self.run_main(self.arguments(folder, '--origins', str(path), units='nodejs22'))
-            self.assertEqual(code, 0)   # NO_BASELINE is a known structural block: the verdict is STRUCTURAL_ONLY
+            # With the origin declared the unit passes the route gate and meets NO_BASELINE: the pair (nodejs22, NO_BASELINE) is
+            # not in the table of known pairs (the table has nodejs22 as ROUTE_GATE_REFUSED), so a person reviews it: red.
+            self.assertEqual(code, 3)
             record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
             self.assertEqual(unit_of(record, 'nodejs22')['code'], 'NO_BASELINE')
-            self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
+            self.assertEqual(record['verdict']['decision'], 'HOLD')
+            self.assertEqual(record['verdict']['indeterminate'],
+                             [{'unit': 'nodejs22', 'code': 'STRUCTURAL_PAIR_UNKNOWN', 'pair_code': 'NO_BASELINE'}])
             path.write_text('{"schema_version": 2, "units": {}}', encoding='utf-8')
             self.assertEqual(self.run_main(self.arguments(folder, '--origins', str(path)))[0], 2)
             self.assertEqual(self.run_main(self.arguments(folder, '--origins', str(Path(folder) / 'absent.json')))[0], 2)
+
+
+TABLE_AB = frozenset({('a', 'NO_BASELINE'), ('a', 'ROUTE_GATE_REFUSED'), ('b', 'NO_BASELINE')})   # for the static verdict tests
 
 
 class VerdictTests(unittest.TestCase):
@@ -1300,7 +1332,7 @@ class VerdictTests(unittest.TestCase):
         self.assertIn('STRUCTURAL_ONLY is not NO_CHANGE', joined)
         self.assertIn('a green run is not "nothing to do"', joined)
         self.assertEqual(verdict['structural_codes'], list(schedule.STRUCTURAL_CODES))
-        one = schedule.Evaluation._verdict([self.unit('a', 'HOLD', 'NO_BASELINE')], [])
+        one = schedule.Evaluation._verdict([self.unit('a', 'HOLD', 'NO_BASELINE')], [], TABLE_AB)
         self.assertEqual(one['decision'], 'STRUCTURAL_ONLY')       # not one unit was decided: never NO_CHANGE
         self.assertNotEqual(one['decision'], 'NO_CHANGE')
 
@@ -1428,7 +1460,7 @@ class VerdictTests(unittest.TestCase):
                 ([self.unit('a', 'ELIGIBLE')], [{'unit': None, 'code': 'DEVELOP_CI_NOT_GREEN'}], 'HOLD'),
                 ([], [], 'HOLD')):
             with self.subTest(expected=expected, units=[item['code'] for item in units], holds=holds):
-                verdict = schedule.Evaluation._verdict(units, holds)
+                verdict = schedule.Evaluation._verdict(units, holds, TABLE_AB)
                 self.assertEqual(verdict['decision'], expected)
                 self.assertIn(verdict['decision'], schedule.VERDICTS)
 
@@ -1652,14 +1684,15 @@ class BaselineTests(unittest.TestCase):
         self.assertNotEqual(decided['code'], decide(self.expired_sim(91))['code'])
 
     def test_both_are_structural_never_eligible_never_no_change_and_the_run_is_green(self):
+        local = with_table(REAL_PAIRS + (('python3-13', 'BASELINE_EXPIRED'),))   # the pair is known: see the tests of the table
         for unit, sim in (('python3-13', self.expired_sim(100)), ('go1-26', Sim())):
             with self.subTest(unit=unit):
-                record = evaluate(sim, (unit,))
+                record = evaluate(sim, (unit,), local=local)
                 self.assertEqual(unit_of(record, unit)['decision'], 'HOLD')
                 self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
                 self.assertEqual(record['verdict']['eligible'], [])
                 self.assertEqual(record['verdict']['indeterminate'], [])
-        self.assertEqual(evaluate(self.expired_sim(100))['verdict']['structural'],
+        self.assertEqual(evaluate(self.expired_sim(100), local=local)['verdict']['structural'],
                          [{'unit': 'python3-13', 'code': 'BASELINE_EXPIRED'}])
 
     def test_an_expired_record_is_never_read_and_never_decides_a_change(self):
@@ -1682,7 +1715,7 @@ class BaselineTests(unittest.TestCase):
                 sim.artifacts[45295882505] = rows
                 decided = decide(sim)
                 self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'CYCLE_RECORD_NOT_READ'), label)
-                verdict = evaluate(sim)['verdict']
+                verdict = evaluate(sim, local=with_table(REAL_PAIRS + (('python3-13', 'BASELINE_EXPIRED'),)))['verdict']
                 self.assertEqual((verdict['decision'], verdict['structural']), ('HOLD', []))
 
     def test_an_older_expired_record_behind_a_live_complete_one_is_not_the_baseline(self):
@@ -1752,8 +1785,8 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(re.findall(r'\b[0-9]{12}\b', text), [])
         self.assertEqual(record['record'], 'cycle-schedule-decision')
         self.assertEqual(record['schema_version'], 1)
-        self.assertEqual(set(record), {'record', 'schema_version', 'repository', 'mode', 'evaluation', 'parameters', 'gates',
-                                       'schedule', 'budget', 'units', 'verdict', 'writes', 'not_verified'})
+        self.assertEqual(set(record), {'record', 'schema_version', 'repository', 'mode', 'evaluation', 'parameters',
+                                       'structural_table', 'gates', 'schedule', 'budget', 'units', 'verdict', 'writes', 'not_verified'})
         self.assertEqual(record['evaluation'], {'run_id': RUN, 'attempt': '1', 'sha': NEW, 'evaluated_at': '2026-11-24T00:40:00Z',
                                                 'window': {'id': '2026-11-24T00:00:00Z', 'seconds': 86400}})
 
@@ -1790,6 +1823,152 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(schedule.window_of(NOW, 86400), ('2026-11-24T00:00:00Z', int(NOW // 86400) * 86400))
         self.assertEqual(schedule.window_of(NOW + 4 * 3600, 6 * 3600)[0], '2026-11-24T00:00:00Z')
         self.assertEqual(schedule.window_of(NOW + 6 * 3600, 6 * 3600)[0], '2026-11-24T06:00:00Z')
+
+
+class StructuralTableTests(unittest.TestCase):
+    """The structural list is a table of pairs (unit, code): closed, versioned, reviewable (#239 cut 3c-1c, item 2)."""
+
+    FILE = ROOT / 'pipeline/cycle-schedule-structural.json'
+    HASH = '0a5e7af14d8e060a5f5f795af37b71271d7eb747f45cb98012766e29e92d4a69'
+
+    def run_main(self, folder, sim, units, local_table=None):
+        return VerdictTests.run_main(self, folder, sim, units)
+
+    def test_the_table_of_the_repository_is_the_one_read_from_the_real_decision_and_is_pinned(self):
+        data = self.FILE.read_bytes()
+        record, pairs = schedule.load_structural(schedule.facts._reader(ROOT))
+        self.assertEqual(pairs, frozenset(REAL_PAIRS))          # the pairs of run 45316504262, nothing else
+        self.assertEqual(record['sha256'], hashlib.sha256(data).hexdigest())
+        self.assertEqual(record['sha256'], self.HASH)           # any edit of the file (reason included) is a reviewed edit of this line
+        self.assertEqual((record['path'], record['schema_version'], record['state']),
+                         ('pipeline/cycle-schedule-structural.json', 1, 'OK'))
+        self.assertFalse(schedule.STRUCTURAL_PATH.startswith('policies/'))        # policies/ is a closed snapshot
+        real = {(unit, code) for unit, state, code in REAL_DECISION['units'] if state == 'HOLD'}
+        self.assertEqual(real, set(REAL_PAIRS))                 # the real decision of 45316504262 has these HOLDs, no others
+        self.assertTrue(set(pair[1] for pair in pairs) <= set(schedule.STRUCTURAL_CODES))
+
+    def test_the_real_decision_is_structural_only_with_every_pair_known_and_the_table_hash_in_the_record(self):
+        record = evaluate(Sim(), UNITS)
+        self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
+        self.assertEqual((record['verdict']['indeterminate'], record['verdict']['structural_cleared'],
+                          record['verdict']['structural_not_evaluated']), ([], [], []))
+        self.assertEqual(record['structural_table']['sha256'], self.HASH)
+        self.assertEqual([(pair['unit'], pair['code']) for pair in record['structural_table']['pairs']], sorted(REAL_PAIRS))
+
+    def test_a_structural_code_for_a_unit_that_is_not_in_the_table_is_a_red_hold_with_the_pair(self):
+        sim = Sim().only()             # python3-13 with no cycle at all: NO_BASELINE, a pair the table does not have
+        record = evaluate(sim, ('python3-13',))
+        self.assertEqual((unit_of(record)['decision'], unit_of(record)['code']), ('HOLD', 'NO_BASELINE'))   # the unit keeps its fact
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertEqual(record['verdict']['indeterminate'],
+                         [{'unit': 'python3-13', 'code': 'STRUCTURAL_PAIR_UNKNOWN', 'pair_code': 'NO_BASELINE'}])
+        self.assertEqual(record['verdict']['structural'], [])
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, err, written = self.run_main(folder, Sim().only(), 'python3-13')
+            self.assertEqual((code, written['verdict']['decision']), (3, 'HOLD'))
+            self.assertIn('::error::evaluation HOLD: STRUCTURAL_PAIR_UNKNOWN (python3-13 NO_BASELINE)', err)
+
+    def test_the_code_is_known_for_another_unit_or_the_unit_for_another_code_and_it_is_still_unknown(self):
+        table = frozenset({('a', 'NO_BASELINE'), ('b', 'ROUTE_GATE_REFUSED')})
+        for unit, code in (('a', 'BASELINE_EXPIRED'), ('a', 'ROUTE_GATE_REFUSED'), ('b', 'NO_BASELINE'), ('c', 'NO_BASELINE')):
+            with self.subTest(unit=unit, code=code):
+                verdict = schedule.Evaluation._verdict([{'unit': unit, 'decision': 'HOLD', 'code': code}], [], table)
+                self.assertEqual(verdict['decision'], 'HOLD')
+                self.assertEqual(verdict['indeterminate'], [{'unit': unit, 'code': 'STRUCTURAL_PAIR_UNKNOWN', 'pair_code': code}])
+        for unit, code in table:
+            verdict = schedule.Evaluation._verdict([{'unit': unit, 'decision': 'HOLD', 'code': code}], [], table)
+            self.assertEqual((verdict['decision'], verdict['indeterminate']), ('STRUCTURAL_ONLY', []))
+        # a code outside the closed list is never rescued by a table: the table itself refuses it
+        self.assertEqual(schedule.Evaluation._verdict([{'unit': 'a', 'decision': 'HOLD', 'code': 'FACTS_NOT_READ'}], [],
+                                                      frozenset({('a', 'FACTS_NOT_READ')}))['decision'], 'HOLD')
+
+    def test_a_pair_that_cleared_is_informed_in_the_record_and_is_not_an_error(self):
+        pairs = REAL_PAIRS + (('python3-13', 'NO_BASELINE'),)       # python3-13 has a baseline now: its pair is stale
+        local = with_table(pairs)
+        record = evaluate(Sim(), ('python3-13', 'go1-26'), local=local)
+        self.assertEqual(record['verdict']['structural_cleared'],
+                         [{'unit': 'python3-13', 'code': 'NO_BASELINE', 'now': 'NO_CHANGE', 'now_code': 'NO_CHANGE'}])
+        self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')      # go1-26 is still a known block
+        self.assertEqual(record['verdict']['indeterminate'], [])
+        self.assertEqual(len(record['verdict']['structural_not_evaluated']), len(REAL_PAIRS) - 1)   # the pairs of units not asked for
+        with tempfile.TemporaryDirectory() as folder:
+            out, err = io.StringIO(), io.StringIO()
+            arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units='python3-13')
+            original = schedule.load_structural
+            with unittest.mock.patch.object(schedule, 'load_structural', lambda read: original(local[0])), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                sim = Sim()
+                code = schedule.main(arguments, environ=ENVIRON, reader=sim, fetcher=sim, ask=ask, clock=lambda: NOW)
+            self.assertEqual((code, err.getvalue()), (0, ''))
+            self.assertIn('::notice::structural block cleared, remove the pair from pipeline/cycle-schedule-structural.json: '
+                          'python3-13 NO_BASELINE -> NO_CHANGE NO_CHANGE', out.getvalue())
+
+    def test_the_cleared_pairs_are_not_claimed_when_the_evaluation_did_not_decide_the_units(self):
+        units = [{'unit': 'a', 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE'}]
+        self.assertEqual(schedule.Evaluation._verdict(units, [], frozenset({('a', 'NO_BASELINE')}), True)['structural_cleared'],
+                         [{'unit': 'a', 'code': 'NO_BASELINE', 'now': 'NO_CHANGE', 'now_code': 'NO_CHANGE'}])
+        self.assertEqual(schedule.Evaluation._verdict(units, [], frozenset({('a', 'NO_BASELINE')}), False)['structural_cleared'], [])
+        moved = evaluate(Sim(head=NEW), ('python3-13',), local=with_table(REAL_PAIRS + (('python3-13', 'NO_BASELINE'),)))
+        self.assertEqual(moved['verdict']['structural_cleared'], [])
+        ev = evaluation(Sim(), ('python3-13',), local=with_table(REAL_PAIRS + (('python3-13', 'NO_BASELINE'),)))
+        ev.reader.exceeded = True          # the limit of requests was reached: the units are not trusted, so nothing is "cleared"
+        cut = ev.run()
+        self.assertEqual(unit_of(cut)['code'], 'BUDGET_REQUESTS')
+        self.assertEqual(cut['verdict']['structural_cleared'], [])
+
+    def test_a_table_that_is_absent_unreadable_or_not_the_closed_shape_is_a_red_hold_and_nothing_is_structural(self):
+        good = json.loads(table_bytes(REAL_PAIRS))
+        pair = good['pairs'][0]
+
+        def raw(document):
+            return json.dumps(document).encode('utf-8')
+        cases = {
+            'absent': False, 'not json': b'{', 'not an object': b'[]', 'duplicate key': b'{"schema_version": 1, "schema_version": 1}',
+            'nan constant': raw(good).replace(b'"pairs"', b'"pairs": NaN, "x"'),
+            'oversize': b' ' * (schedule.STRUCTURAL_LIMIT + 1),
+            'extra top key': raw(dict(good, extra=1)), 'missing top key': raw({k: v for k, v in good.items() if k != 'kind'}),
+            'schema 2': raw(dict(good, schema_version=2)), 'schema true': raw(dict(good, schema_version=True)),
+            'other kind': raw(dict(good, kind='other')), 'pairs not a list': raw(dict(good, pairs={})),
+            'pair extra key': raw(dict(good, pairs=[dict(pair, more=1)] + good['pairs'][1:])),
+            'pair missing reason': raw(dict(good, pairs=[{'unit': pair['unit'], 'code': pair['code']}] + good['pairs'][1:])),
+            'code outside the closed list': raw(dict(good, pairs=[dict(pair, code='FACTS_NOT_READ')] + good['pairs'][1:])),
+            'code lower case': raw(dict(good, pairs=[dict(pair, code='no_baseline')] + good['pairs'][1:])),
+            'unit not well formed': raw(dict(good, pairs=[dict(pair, unit='Bad Unit')] + good['pairs'][1:])),
+            'empty reason': raw(dict(good, pairs=[dict(pair, reason='')] + good['pairs'][1:])),
+            'long reason': raw(dict(good, pairs=[dict(pair, reason='x' * 301)] + good['pairs'][1:])),
+            'reason not a string': raw(dict(good, pairs=[dict(pair, reason=1)] + good['pairs'][1:])),
+            'duplicate pair': raw(dict(good, pairs=good['pairs'][:1] * 2 + good['pairs'][1:])),
+            'not in order': raw(dict(good, pairs=list(reversed(good['pairs'])))), 'pair not an object': raw(dict(good, pairs=['x']))}
+        for label, data in cases.items():
+            with self.subTest(label=label):
+                with self.assertRaises(schedule.Stop) as caught:
+                    schedule.load_structural(lambda path, data=data: None if data is False else data)
+                self.assertEqual(caught.exception.code, 'STRUCTURAL_TABLE_NOT_READ')
+                record = evaluate(Sim(), UNITS, local=with_table(raw=data))
+                self.assertEqual(record['structural_table']['state'], 'HOLD')
+                self.assertEqual(record['structural_table']['code'], 'STRUCTURAL_TABLE_NOT_READ')
+                self.assertEqual(record['verdict']['decision'], 'HOLD')
+                self.assertEqual(record['verdict']['structural'], [])      # nothing is structural without a reviewed table
+                self.assertIn({'unit': None, 'code': 'STRUCTURAL_TABLE_NOT_READ'}, record['verdict']['indeterminate'])
+                self.assertIn('STRUCTURAL_PAIR_UNKNOWN', {item['code'] for item in record['verdict']['indeterminate']})
+        self.assertEqual(schedule.load_structural(lambda path: raw(good))[1], frozenset(REAL_PAIRS))      # the control: it reads
+
+    def test_a_table_with_no_pairs_is_readable_and_every_structural_code_is_then_unknown(self):
+        record = evaluate(Sim(), UNITS, local=with_table(()))
+        self.assertEqual(record['structural_table']['state'], 'OK')
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertEqual({item['code'] for item in record['verdict']['indeterminate']}, {'STRUCTURAL_PAIR_UNKNOWN'})
+        self.assertEqual(len(record['verdict']['indeterminate']), 8)
+
+    def test_a_table_that_cannot_be_read_does_not_stop_the_decisions_of_the_units(self):
+        record = evaluate(Sim(), ('python3-13',), local=with_table(raw=False))
+        self.assertEqual(unit_of(record)['decision'], 'NO_CHANGE')           # the unit is decided as ever; only the verdict is red
+
+    def test_the_table_is_read_from_the_checkout_of_the_head_and_nowhere_else(self):
+        sim = Sim()
+        evaluate(sim, UNITS)
+        self.assertFalse([call for call in sim.calls if 'cycle-schedule-structural' in call[1]])    # no GET of it: the checkout only
+
 
 
 if __name__ == '__main__':
