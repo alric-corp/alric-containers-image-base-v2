@@ -26,6 +26,9 @@ STATUS_OPTIONS = ('Backlog', 'Em andamento', 'Em revisão', 'Precisa de você', 
 FRENTE_OPTIONS = ('IN', 'CL', 'CO', 'KI')
 PRIORIDADE_OPTIONS = ('P0 Crítica', 'P1 Alta', 'P2 Normal', 'P3 Baixa')
 AGENTS = ('Kiro Conductor', 'Kiro Worker', 'Codex', 'Claude Code', 'GitHub Copilot', 'Owner')
+# Agents accepted in the agent fields of the CL-16 messages only. The Project option list and the Work Ledger
+# keep AGENTS: this identity has no option in the Project field and the synchronizer never writes it there.
+MESSAGE_AGENTS = AGENTS + ('Gemini 4 Argon',)
 
 # Project field name and the key that holds its value in a manifest entry.
 FIELDS = (('Status', 'status'), ('Frente', 'frente'), ('Prioridade', 'prioridade'),

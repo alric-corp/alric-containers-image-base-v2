@@ -1,0 +1,76 @@
+# Route A: the official Microsoft .NET 10 SDK for Linux (glibc), unmodified, in a Factory APK,
+# for the -dev image only (build stage of the application).
+#
+# This is not a Wolfi package. The SDK tarball carries its own muxer, host and the shared
+# runtimes (Microsoft.NETCore.App and Microsoft.AspNetCore.App); the runtime it bundles is the
+# one of release/dotnet10/upstream.json ("runtime_version"), the same as factory-aspnet-10.
+#
+# Where the hashes come from: release/dotnet10/upstream.json, copied from the two official
+# Microsoft sources named there. release/dotnet10/check-recipe-pins.sh fails when this recipe and
+# upstream.json disagree. The fetch step rejects any other bytes before extraction.
+package:
+  name: factory-dotnet-10-sdk
+  version: "10.0.404"
+  epoch: 0
+  description: Official Microsoft .NET 10 SDK for Linux (glibc), repackaged unmodified by the Factory. Not a Wolfi package.
+  url: https://dotnet.microsoft.com/download/dotnet/10.0
+  copyright:
+    # LICENSE.txt and ThirdPartyNotices.txt of the tarball are installed with it.
+    - license: MIT
+  dependencies:
+    # The same system libraries as factory-aspnet-10: the SDK runs on the runtime it bundles.
+    runtime:
+      - glibc
+      - libgcc
+      - libstdc++
+      - libssl3
+      - libcrypto3
+      - icu-libs
+      - zlib
+      - krb5-libs
+  options:
+    no-depends: true
+    no-provides: true
+    no-commands: true
+
+environment:
+  contents:
+    repositories:
+      - https://packages.wolfi.dev/os
+    keyring:
+      - keys/wolfi-signing.rsa.pub
+    packages:
+      - busybox
+
+pipeline:
+  - if: ${{build.arch}} == 'x86_64'
+    uses: fetch
+    with:
+      uri: https://builds.dotnet.microsoft.com/dotnet/Sdk/${{package.version}}/dotnet-sdk-${{package.version}}-linux-x64.tar.gz
+      expected-sha512: 577d0eb17fec33d029104c5c63a1ab0accc3e28776274abef2218dbac5af18d2109b5406d26b31d76f5c245215e3ba0926a94c20246c672c41847c9e1eb1dc50
+      extract: false
+      purl-name: dotnet-sdk
+      purl-version: ${{package.version}}
+
+  - if: ${{build.arch}} == 'aarch64'
+    uses: fetch
+    with:
+      uri: https://builds.dotnet.microsoft.com/dotnet/Sdk/${{package.version}}/dotnet-sdk-${{package.version}}-linux-arm64.tar.gz
+      expected-sha512: 3533a3869da219cac45c567aadac3d8e96cdf1c6a04fe1c1d5fdeefea5d45af8424488f0144730d11b4a751f7ad546fb11e4c2b2725cd8401efee726711f8f11
+      extract: false
+      purl-name: dotnet-sdk
+      purl-version: ${{package.version}}
+
+  - name: Install the unchanged Microsoft distribution under /usr/share/dotnet
+    runs: |
+      set -eu
+      case "${{build.arch}}" in
+        x86_64) rid=linux-x64 ;;
+        aarch64) rid=linux-arm64 ;;
+        *) echo "unsupported architecture ${{build.arch}}" >&2; exit 1 ;;
+      esac
+      root="${{targets.destdir}}/usr/share/dotnet"
+      mkdir -p "$root" "${{targets.destdir}}/usr/bin"
+      tar -xzf "dotnet-sdk-${{package.version}}-${rid}.tar.gz" -C "$root"
+      ln -s ../share/dotnet/dotnet "${{targets.destdir}}/usr/bin/dotnet"
+      # No strip step and no file removed: the tree stays identical to the published tarball.

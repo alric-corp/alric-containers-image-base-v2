@@ -118,9 +118,12 @@ class RuleCase(unittest.TestCase):
 
 class EligibilityRulesTests(RuleCase):
     def test_lc_01_newer_waiting_candidate_does_not_hide_eligible_candidate(self):
+        # The soak of six hours is set by the policy of the case: no environment has a floor (D51, #233).
         older, newer = release(100), release(101)
-        old = self.evaluate(older, environment=Environment.HOM)
+        old = self.evaluate(older, environment=Environment.HOM,
+                            rules=policy(older, Environment.HOM, soak=timedelta(hours=6)))
         new = self.evaluate(newer, environment=Environment.HOM,
+                            rules=policy(newer, Environment.HOM, soak=timedelta(hours=6)),
                             approval=approval(newer, Environment.HOM, age=timedelta(hours=5)))
         for order in permutations((old, new)):
             chosen = select(order)
@@ -129,16 +132,32 @@ class EligibilityRulesTests(RuleCase):
             self.assertEqual(chosen[1].status, Eligibility.WAITING)
 
     def test_lc_02_hom_soak_uses_approval_and_exact_six_hour_boundary(self):
+        # A policy may still set a soak. Six hours here are of the policy, no longer a floor (D51, #233).
         candidate = release()
+        six = policy(candidate, Environment.HOM, soak=timedelta(hours=6))
         admitted = approval(candidate, Environment.HOM, age=timedelta(hours=6))
-        before = self.evaluate(candidate, environment=Environment.HOM, approval=admitted,
+        before = self.evaluate(candidate, environment=Environment.HOM, approval=admitted, rules=six,
                                now=NOW - timedelta(microseconds=1))
         self.assertEqual(before.status, Eligibility.WAITING)
         self.assertEqual(before.ready_at, NOW)
-        self.assertEqual(self.evaluate(candidate, environment=Environment.HOM,
-                                       approval=admitted).status, Eligibility.ELIGIBLE)
-        with self.assertRaises(ValueError):
-            policy(candidate, Environment.HOM, soak=timedelta(hours=5))
+        self.assertEqual(self.evaluate(candidate, environment=Environment.HOM, approval=admitted,
+                                       rules=six).status, Eligibility.ELIGIBLE)
+        self.assertEqual(policy(candidate, Environment.HOM, soak=timedelta(hours=5)).soak, timedelta(hours=5))
+
+    def test_lc_02_a_soak_of_zero_is_no_wait_in_either_environment(self):
+        # D51 (#233): with no soak a release is eligible at the very instant of its approval, and an
+        # approval after ``now`` is refused as an input, so no instant is left in which it would wait.
+        candidate = release()
+        for environment in Environment:
+            self.assertEqual(policy(candidate, environment).soak, timedelta(0))
+            for age in (timedelta(0), timedelta(microseconds=1), timedelta(hours=5), timedelta(days=400)):
+                with self.subTest(environment=environment, age=age):
+                    decision = self.evaluate(candidate, environment=environment,
+                                             approval=approval(candidate, environment, age=age))
+                    self.assertEqual((decision.status, decision.ready_at), (Eligibility.ELIGIBLE, None))
+            with self.subTest(environment=environment, age='future'), self.assertRaises(ValueError):
+                self.evaluate(candidate, environment=environment,
+                              approval=approval(candidate, environment, age=timedelta(microseconds=-1)))
 
     def test_lc_04_partial_pair_wrong_producer_and_approval_identity_are_rejected(self):
         candidate = release()

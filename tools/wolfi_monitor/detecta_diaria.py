@@ -1,0 +1,770 @@
+"""Daily read-only detection for the self-healing of D21 (#215): one recommended action per stable unit.
+
+For each unit of the catalog, one at a time, it reads the SBOMs of the release in stable and the
+Trivy reports over them (the current feed), classifies each finding with the classifier of #111
+(injected, never copied), maps language findings to their owner APK by the SBOM (``sbom_dono``,
+D23 item 6), checks the vendor's official release data and the Wolfi monitor (#30), and gives the
+D21 action:
+
+- ``RELEASE_NOVA``: a CRITICAL/HIGH finding whose fix is installable from Wolfi (D7 chain);
+- ``ROTA_ALTERNATIVA``: a CRITICAL/HIGH fix exists at the vendor and not in Wolfi, or Wolfi removed
+  the recipe of the unit's runtime (the 72-hour count is ``dado_seletor``'s, for #216);
+- ``REGISTRAR``: no fix announced: the feed has no fixed version, or the vendor's line has no release
+  that carries it (keep stable, record; D21 asks for a notice after 30 days);
+- ``SAIDA``: the vendor no longer supports the unit's line (exit by date);
+- ``NENHUMA``: no CRITICAL/HIGH finding and a supported line;
+- ``INDETERMINADO``: an input is missing, stale or does not prove what the action needs;
+- ``SEM_RELEASE_STABLE``: the catalog unit has no release in stable in the input.
+
+A unit of the input must bring exactly its catalog members on both architectures (``cobertura``): a
+member or architecture missing, repeated or of another unit is refused, never read as "no finding".
+
+The unit's action is the first of ``PRECEDENCIA`` among its findings and triggers; every finding keeps
+its own action. The tool recommends only: no dispatch, no AWS, no write other than its two output
+files. The vendor rules generalize ``pipeline/scripts/node_freshness.py`` (which stays untouched) to
+Node, .NET, Go, Java (Temurin) and Python, over documents captured elsewhere: this module never
+reaches the network.
+
+Rules for one CRITICAL/HIGH finding (``_acao``), with the Wolfi side from the class of #111 (for a
+language finding, from the class of the owner APK version ``sbom_dono`` derives) and the vendor side
+from the official release data of the unit's line:
+
+- runtime already on an alternative route (a Factory ``image-base-*`` package other than the CA
+  anchors): vendor fixed -> ROTA_ALTERNATIVA (a version bump, D19); vendor without fix -> REGISTRAR;
+- Wolfi installable -> RELEASE_NOVA; Wolfi without proof (no owner, stale or absent index...) -> INDETERMINADO;
+- Wolfi declares the origin not affected, no fix announced, or a base package (only Wolfi fixes it)
+  -> REGISTRAR;
+- runtime finding not installable in Wolfi: vendor fixed in the line -> ROTA_ALTERNATIVA with the
+  72-hour trigger; vendor without fix, or fix only on another line -> REGISTRAR; vendor unread -> INDETERMINADO.
+
+Per unit, on top of the findings: a runtime origin whose recipe the monitor reports removed
+(``not_found``/``successor_unproven``) -> ROTA_ALTERNATIVA with its trigger; a vendor line unsupported
+at the informed instant -> SAIDA; an unread vendor line, unknown support or an origin the monitor did
+not map -> INDETERMINADO.
+
+Not covered: the capture of the vendor documents (signature checks of node_freshness stay with the
+capture); a fix the vendor shipped while the feed announces no fixed version (the vendor is consulted
+only with the version the feed or the owner's secdb gives); the Python fix inside a ``_git`` snapshot
+after the release; the Temurin end of support (the Adoptium API has no date); findings below HIGH
+(counted, not acted on); exceptions of CL-14 §9.4.
+"""
+import argparse
+import collections
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+import hashlib
+import html
+import importlib
+import json
+import os
+import re
+import sys
+
+from . import apkindex, dado_seletor, fetch, sbom_dono
+
+RELEASE_NOVA, ROTA_ALTERNATIVA, REGISTRAR, SAIDA = 'RELEASE_NOVA', 'ROTA_ALTERNATIVA', 'REGISTRAR', 'SAIDA'
+NENHUMA, INDETERMINADO, SEM_RELEASE_STABLE = 'NENHUMA', 'INDETERMINADO', 'SEM_RELEASE_STABLE'
+PRECEDENCIA = (SAIDA, ROTA_ALTERNATIVA, RELEASE_NOVA, INDETERMINADO, REGISTRAR, NENHUMA)
+SEVERIDADES = ('CRITICAL', 'HIGH')
+ARQUITETURAS = ('x86_64', 'aarch64')
+PLATAFORMA = {'x86_64': 'linux/amd64', 'aarch64': 'linux/arm64'}
+IDADE_MAXIMA = timedelta(hours=24)          # the age node_freshness accepts for a vendor capture
+CORRIGIDO, SEM_CORRECAO, SO_EM_OUTRA_LINHA = 'CORRIGIDO', 'SEM_CORRECAO', 'SO_EM_OUTRA_LINHA'
+# Wolfi side of one finding, from the class of the #111 classifier (CL-14 §9.2)
+INSTALAVEL, NAO_INSTALAVEL, SEM_PROVA, NAO_AFETADO = 'INSTALAVEL', 'NAO_INSTALAVEL', 'SEM_PROVA', 'NAO_AFETADO'
+_DO_CL14 = {'ANUNCIADA_INSTALAVEL': INSTALAVEL, 'ANUNCIADA_NAO_INSTALAVEL': NAO_INSTALAVEL,
+            'EXCECAO_VIGENTE': NAO_INSTALAVEL, 'ANUNCIADA_SEM_PROVA': SEM_PROVA, 'SEM_CORRECAO': SEM_CORRECAO}
+_FAMILIAS = (
+    (re.compile(r'dotnet(\d+)'), 'dotnet', lambda m: (f'{m[1]}.0', (f'dotnet-{m[1]}',))),
+    (re.compile(r'go(\d+)-(\d+)'), 'go', lambda m: (f'{m[1]}.{m[2]}', (f'go-{m[1]}.{m[2]}',))),
+    (re.compile(r'java(\d+)'), 'java', lambda m: (m[1], (f'openjdk-{m[1]}',))),
+    (re.compile(r'nodejs(\d+)'), 'node', lambda m: (m[1], (f'nodejs-{m[1]}',))),
+    (re.compile(r'python(\d+)-(\d+)'), 'python', lambda m: (f'{m[1]}.{m[2]}', (f'python-{m[1]}.{m[2]}',))),
+)
+
+
+# A Factory package (pipeline/melange, ``image-base-*``) other than the CA anchors is the runtime of an
+# alternative route (route A of Node 22 today; the .NET of #205 and the routes of #217 tomorrow, whatever
+# their names). Assumption named here: a new Factory package that is not a runtime must join this set.
+FABRICA, FABRICA_NAO_RUNTIME = 'image-base-', frozenset({'image-base-ca-certificates'})
+
+
+def _da_fabrica(origem):
+    return isinstance(origem, str) and origem.startswith(FABRICA) and origem not in FABRICA_NAO_RUNTIME
+
+
+class EntradaInvalida(ValueError):
+    """An input is missing, altered or not in the expected form; nothing is invented in its place."""
+
+
+class ClassificadorIndisponivel(RuntimeError):
+    """The classifier of #111 is not importable from this tree."""
+
+
+def familia(unidade):
+    """``(family, vendor line, runtime origins)`` of a catalog unit, or None when no rule knows it."""
+    for padrao, nome, partes in _FAMILIAS:
+        m = padrao.fullmatch(unidade)
+        if m:
+            linha, origens = partes(m)
+            return nome, linha, origens
+    return None
+
+
+def _numeros(texto):
+    return sbom_dono.upstream(texto)
+
+
+def _instante(texto):
+    return dado_seletor.instante(texto)
+
+
+def _fresco(documento, agora):
+    """None when the capture is fresh at ``agora``; else the reason."""
+    try:
+        obtido = _instante(documento.get('obtido_em'))
+    except (ValueError, AttributeError):
+        return 'captura sem instante UTC'
+    if not timedelta(0) <= agora - obtido <= IDADE_MAXIMA:
+        return (f'captura de {documento.get("obtido_em")} fora da janela de {IDADE_MAXIMA} '
+                f'até {agora:%Y-%m-%dT%H:%M:%SZ}')
+    return None
+
+
+# --- vendor lines (generalization of node_freshness.evaluate) ---------------------------------------
+def linha_do_fornecedor(nome, linha, docs, agora):
+    """The releases of one vendor line, its support at ``agora`` and the sources, or INDETERMINADO.
+
+    A document given for one line (``<key>:<line>``, e.g. ``latest:25`` of Temurin or ``releases:10.0`` of
+    .NET, whose sources are per line) takes the place of the generic ``<key>`` for that line.
+    """
+    exigidos = {'node': ('index', 'schedule'), 'go': ('dl', 'historico'), 'dotnet': ('releases', 'indice'),
+                'python': ('releases', 'ciclo'), 'java': ('latest', 'disponiveis')}[nome]
+    docs = {k: (docs or {}).get(f'{k}:{linha}') or (docs or {}).get(k) for k in exigidos}
+    faltam = [k for k in exigidos if docs[k] is None]
+    if faltam:
+        return {'estado': INDETERMINADO, 'motivo': f'fonte do fornecedor ausente: {", ".join(faltam)}'}
+    for chave in exigidos:
+        motivo = _fresco(docs[chave], agora)
+        if motivo:
+            return {'estado': INDETERMINADO, 'motivo': f'{chave}: {motivo}'}
+    try:
+        releases, suporte = {'node': _node, 'go': _go, 'dotnet': _dotnet, 'python': _python, 'java': _java}[nome](
+            linha, {k: docs[k]['documento'] for k in exigidos}, agora)
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError, StopIteration) as exc:
+        return {'estado': INDETERMINADO, 'motivo': f'fonte do fornecedor ilegível: {type(exc).__name__}: {exc}'}
+    if not releases:
+        return {'estado': INDETERMINADO, 'motivo': f'a fonte não lista nenhuma release da linha {linha}'}
+    return {'estado': 'LIDA', 'familia': nome, 'linha': linha, 'releases': releases, **suporte,
+            'fontes': {k: {c: docs[k].get(c) for c in ('url', 'sha256', 'obtido_em')} for k in exigidos}}
+
+
+def _node(linha, d, agora):
+    releases = []
+    for entry in d['index']:
+        versao = entry['version']
+        if re.fullmatch(rf'v{linha}\.\d+\.\d+', versao):
+            if type(entry.get('security')) is not bool:
+                raise ValueError(f'{versao} sem campo security booleano')
+            releases.append({'versao': versao[1:], 'data': entry['date'], 'seguranca': entry['security']})
+    fim = (d['schedule'].get(f'v{linha}') or {}).get('end')
+    if fim is None:
+        return releases, {'suportada': None, 'fim_suporte': None, 'base_suporte': f'v{linha} fora do calendário'}
+    return releases, {'suportada': agora.date() <= date.fromisoformat(fim), 'fim_suporte': fim,
+                      'base_suporte': 'schedule.json do Node.js (end)'}
+
+
+def _go(linha, d, agora):
+    texto = re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', ' ', d['historico'])))
+    notas = {m.group(1): (m.group(2), m.group(3)) for m in
+             re.finditer(r'(go\d+\.\d+(?:\.\d+)?) \(released (\d{4}-\d{2}-\d{2})\)\s*(includes [^.]*|[^.]*)', texto)}
+    releases = []
+    for entry in d['dl']:
+        versao = entry['version']
+        if entry.get('stable') is True and re.fullmatch(rf'go{re.escape(linha)}\.\d+', versao):
+            data, nota = notas.get(versao, (None, ''))
+            releases.append({'versao': versao[2:], 'data': data,
+                             'seguranca': ('security' in nota) if data else None})
+    maiores = sorted({tuple(map(int, m.group(1, 2))) for m in
+                      (re.fullmatch(r'go(\d+)\.(\d+)(?:\.0)?', e['version']) for e in d['dl'] if e.get('stable'))
+                      if m})
+    atual = tuple(map(int, linha.split('.')))
+    novas = [(v, notas.get(f'go{v[0]}.{v[1]}.0', notas.get(f'go{v[0]}.{v[1]}', (None,)))[0])
+             for v in maiores if v > atual]
+    datadas = sorted(d2 for _, d2 in novas if d2)
+    if len(novas) >= 2 and len(datadas) >= 2:
+        fim = datadas[1]
+        return releases, {'suportada': agora.date() < date.fromisoformat(fim), 'fim_suporte': fim,
+                          'base_suporte': 'política do Go: suporte até haver duas versões maiores mais novas'}
+    return releases, {'suportada': True if len(novas) < 2 else None, 'fim_suporte': None,
+                      'base_suporte': 'política do Go: menos de duas versões maiores mais novas'}
+
+
+def _dotnet(linha, d, agora):
+    releases = [{'versao': r['release-version'], 'data': r['release-date'], 'seguranca': bool(r['security']),
+                 'sdks': [s['version'] for s in r.get('sdks') or []],
+                 'cves': [c['cve-id'] for c in r.get('cve-list') or []]} for r in d['releases']['releases']]
+    canal = next(c for c in d['indice']['releases-index'] if c['channel-version'] == linha)
+    fim = canal.get('eol-date')
+    suportada = canal.get('support-phase') != 'eol' and (fim is None or agora.date() < date.fromisoformat(fim))
+    return releases, {'suportada': suportada, 'fim_suporte': fim,
+                      'base_suporte': f'releases-index do .NET: {canal.get("support-phase")}'}
+
+
+def _python(linha, d, agora):
+    releases = [{'versao': r['name'].split()[1], 'data': r['release_date'][:10], 'seguranca': None}
+                for r in d['releases'] if re.fullmatch(rf'Python {re.escape(linha)}\.\d+', r['name'])]
+    ciclo = d['ciclo'][linha]
+    return releases, {'suportada': ciclo['status'] != 'end-of-life', 'fim_suporte': ciclo.get('end_of_life'),
+                      'base_suporte': f'release-cycle do Python: {ciclo["status"]}'}
+
+
+def _java(linha, d, agora):
+    ultimo = d['latest'][0]
+    versao = ultimo['release_name'].removeprefix('jdk-').split('+')[0]
+    if _numeros(versao)[:1] != (int(linha),):
+        raise ValueError(f'a GA mais nova ({versao}) não é da linha {linha}')
+    disponiveis = d['disponiveis']
+    suportada = (int(linha) in disponiveis['available_lts_releases']
+                 or int(linha) == disponiveis['most_recent_feature_release'])
+    return [{'versao': versao, 'data': ultimo['binary']['updated_at'], 'seguranca': None}], {
+        'suportada': suportada, 'fim_suporte': None,
+        'base_suporte': 'Adoptium: LTS disponível ou a feature release mais recente (sem data de fim na API)'}
+
+
+def correcao_no_fornecedor(linha_lida, necessaria, vulnerabilidade):
+    """The first vendor release of the line at or above ``necessaria`` (dotted numbers), with its date.
+
+    For .NET the Wolfi version is the SDK of one feature band (10.0.1xx), so the comparison is over the
+    SDKs of the same band; the release's own CVE list confirms the id when it lists it.
+    """
+    if linha_lida.get('estado') != 'LIDA':
+        return {'estado': INDETERMINADO, 'motivo': linha_lida.get('motivo')}
+    if not necessaria:
+        return {'estado': INDETERMINADO, 'motivo': 'versão corrigida ilegível'}
+    candidatas = []
+    for r in linha_lida['releases']:
+        if linha_lida['familia'] == 'dotnet':
+            sdks = [_numeros(s) for s in r['sdks'] if _numeros(s)[:3] and _numeros(s)[2] // 100 == necessaria[2] // 100]
+            if any(s >= necessaria for s in sdks):
+                candidatas.append(r)
+        elif _numeros(r['versao']) >= necessaria:
+            candidatas.append(r)
+    if not candidatas:
+        return {'estado': SEM_CORRECAO, 'motivo': f'nenhuma release da linha {linha_lida["linha"]} chega a '
+                                                  f'{".".join(map(str, necessaria))}'}
+    primeira = min(candidatas, key=lambda r: (r['data'] or '9999', _numeros(r['versao'])))
+    if primeira['data'] is None:
+        return {'estado': INDETERMINADO, 'motivo': f'release {primeira["versao"]} sem data na fonte'}
+    saida = {'estado': CORRIGIDO, 'versao': primeira['versao'], 'publicada': primeira['data'],
+             'seguranca': primeira['seguranca']}
+    if 'cves' in primeira:
+        saida['cve_listada_pelo_fornecedor'] = vulnerabilidade in primeira['cves']
+    return saida
+
+
+def frescor(linha_lida, instalada):
+    """CURRENT, NEWER_RELEASE or NEWER_SECURITY_RELEASE of the installed runtime (node_freshness), informative."""
+    if linha_lida.get('estado') != 'LIDA' or not instalada:
+        return {'resultado': 'INDETERMINATE', 'motivo': linha_lida.get('motivo') or 'versão instalada desconhecida'}
+    alvo = _numeros(instalada)
+    if linha_lida['familia'] == 'dotnet':
+        novas = [r for r in linha_lida['releases']
+                 if any(_numeros(s) > alvo and _numeros(s)[2] // 100 == alvo[2] // 100 for s in r['sdks'])]
+    else:
+        novas = [r for r in linha_lida['releases'] if _numeros(r['versao']) > alvo]
+    lista = [{'versao': r['versao'], 'data': r['data'], 'seguranca': r['seguranca']} for r in novas]
+    if not novas:
+        return {'resultado': 'CURRENT', 'mais_novas': []}
+    if any(r['seguranca'] for r in novas):
+        return {'resultado': 'NEWER_SECURITY_RELEASE', 'mais_novas': lista}
+    return {'resultado': 'NEWER_RELEASE', 'mais_novas': lista}
+
+
+# --- the feed: Trivy reports over the SBOM -----------------------------------------------------------
+def achados(relatorio, trivy_esperado):
+    """The vulnerabilities of one Trivy JSON report (schema 2) of the pinned version, as reported."""
+    if not isinstance(relatorio, dict) or relatorio.get('SchemaVersion') != 2:
+        raise EntradaInvalida('relatório do Trivy fora do esquema 2')
+    versao = (relatorio.get('Trivy') or {}).get('Version')
+    if versao != trivy_esperado:
+        raise EntradaInvalida(f'relatório do Trivy {versao!r}, esperado {trivy_esperado!r}')
+    if relatorio.get('ArtifactType') != 'spdx':
+        raise EntradaInvalida('o relatório não é de um SBOM SPDX')
+    resultados = relatorio.get('Results')
+    sistema_os = (relatorio.get('Metadata') or {}).get('OS') if isinstance(relatorio.get('Metadata'), dict) else None
+    if not isinstance(resultados, list) or not isinstance(sistema_os, dict) or sistema_os.get('Family') != 'wolfi' \
+            or not any(isinstance(r, dict) and r.get('Class') == 'os-pkgs' and r.get('Type') == 'wolfi'
+                       for r in resultados):
+        # every real report of a Wolfi SBOM, clean or not, has both; without them nothing proves the scan
+        raise EntradaInvalida('o relatório não mostra a varredura dos pacotes do Wolfi (Metadata.OS e resultado '
+                              'os-pkgs): um relatório vazio não vale como limpo')
+    saida = []
+    try:
+        for resultado in resultados:
+            for v in resultado.get('Vulnerabilities') or []:
+                saida.append({'id': v['VulnerabilityID'], 'pacote': v['PkgName'], 'instalada': v['InstalledVersion'],
+                              'corrigida': v.get('FixedVersion') or '', 'status': v.get('Status') or '',
+                              'severidade': v['Severity'], 'classe_trivy': resultado.get('Class') or '',
+                              'tipo_trivy': resultado.get('Type') or '',
+                              'purl': (v.get('PkgIdentifier') or {}).get('PURL') or ''})
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise EntradaInvalida(f'vulnerabilidade sem campo obrigatório no relatório do Trivy: {exc}') from None
+    return saida
+
+
+def sistema(relatorio):
+    """``(family, name)`` of the OS Trivy detected in the SBOM, as the report gives them (``achados`` checked it)."""
+    return relatorio['Metadata']['OS']['Family'], relatorio['Metadata']['OS'].get('Name') or ''
+
+
+# --- the classifier port ---------------------------------------------------------------------------
+class Classificador:
+    """Port: the class of each finding of one member and platform, as CL-14 §9 defines (#111).
+
+    ``classificar(membro, arquitetura, itens, sistema)`` receives the member (``membro``, ``digest``, ``tag``),
+    the architecture, a tuple of findings (``id``, ``pacote``, ``instalada``, ``corrigida``, ``status``,
+    ``severidade``, ``classe_trivy``, ``tipo_trivy``) and the ``(family, name)`` of the OS of the report, and
+    returns, in the same order, ``(class, gap)`` with the names of ``FindingClass`` and ``InstallabilityGap``.
+    """
+
+    def classificar(self, membro, arquitetura, itens, sistema=('wolfi', '')):
+        raise NotImplementedError
+
+
+class ClassificadorCl14(Classificador):
+    """Adapter to ``DecScanJudge`` of #111, built from its public names; nothing of it is copied here.
+
+    ``indices`` maps each architecture to ``(APKINDEX text, sha256, observed_at)``; ``agora`` is the
+    informed instant, used as the judge's clock. ``modulo`` lets a test give a double of the contract;
+    by default the names come from ``distroless_factory`` once #111 is integrated.
+    """
+
+    def __init__(self, indices, agora, fonte, modulo=None):
+        nomes = modulo or _modulo_cl14()
+        self._n = nomes
+        observacoes = tuple(nomes.observation_from_apkindex(texto, source=fonte, distribution='wolfi',
+                                                            architecture=arq, observed_at=obtido, index_sha256=sha)
+                            for arq, (texto, sha, obtido) in sorted(indices.items()))
+        self._juiz = nomes.DecScanJudge(installability=observacoes, clock=lambda: agora)
+
+    def classificar(self, membro, arquitetura, itens, sistema=('wolfi', '')):
+        n = self._n
+        imagem = n.ImageCandidate(membro['membro'], membro['digest'], n.BuildTag.parse(membro['tag']))
+        varredura = n.PlatformScan(PLATAFORMA[arquitetura], sistema[0], sistema[1], tuple(
+            n.ScanFinding(f'sbom-{arquitetura}.spdx.json', i['id'], i['pacote'], i['instalada'], i['corrigida'],
+                          i['status'], i['severidade'], i['classe_trivy'], i['tipo_trivy']) for i in itens))
+        classes = self._juiz.classify(n.Environment.DEV, imagem, (varredura,))
+        return tuple((str(c.finding_class), None if c.installability_gap is None else str(c.installability_gap))
+                     for c in classes)
+
+
+def _modulo_cl14(importar=importlib.import_module):
+    """The public names of #111, or ClassificadorIndisponivel when this tree does not have them yet."""
+    try:
+        apk_index = importar('distroless_factory.adapters.apk_index')
+        scan_policy = importar('distroless_factory.adapters.scan_policy')
+        verifier = importar('distroless_factory.adapters.verifier')
+        identity = importar('distroless_factory.lifecycle.identity')
+        model = importar('distroless_factory.lifecycle.model')
+    except ImportError as exc:
+        raise ClassificadorIndisponivel(f'classificador do #111 indisponível nesta árvore: {exc}') from None
+    if not hasattr(scan_policy, 'FindingClass') or not hasattr(apk_index, 'observation_from_apkindex'):
+        raise ClassificadorIndisponivel('o scan_policy desta árvore não tem as classes da CL-14 §9 (#111)')
+
+    class Nomes:
+        observation_from_apkindex = staticmethod(apk_index.observation_from_apkindex)
+        DecScanJudge = scan_policy.DecScanJudge
+        ScanFinding, PlatformScan = verifier.ScanFinding, verifier.PlatformScan
+        Environment, ImageCandidate, BuildTag = model.Environment, model.ImageCandidate, identity.BuildTag
+    return Nomes
+
+
+# --- one unit ---------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Plataforma:
+    """One member and architecture of a release: the SBOM index and the findings of the feed."""
+
+    membro: dict
+    arquitetura: str
+    sbom: sbom_dono.IndiceSbom
+    achados: tuple
+    sistema: tuple = ('wolfi', '')       # (family, name) of the OS of the Trivy report
+
+
+def _acao(wolfi, do_runtime, rota_alternativa, fornecedor):
+    """The D21 action of one CRITICAL/HIGH finding (rules in the module docstring)."""
+    estado = fornecedor.get('estado')
+    if rota_alternativa:                     # the runtime already comes from the vendor: only the vendor fixes it
+        return ROTA_ALTERNATIVA if estado == CORRIGIDO else REGISTRAR if estado in (SEM_CORRECAO, SO_EM_OUTRA_LINHA) \
+            else INDETERMINADO
+    if wolfi == INSTALAVEL:
+        return RELEASE_NOVA
+    if wolfi == SEM_PROVA:
+        return INDETERMINADO
+    if wolfi in (NAO_AFETADO, SEM_CORRECAO) or not do_runtime:
+        # declared not affected, no fix announced, or a base package that only Wolfi fixes
+        return REGISTRAR
+    if estado == CORRIGIDO:
+        return ROTA_ALTERNATIVA
+    if estado in (SEM_CORRECAO, SO_EM_OUTRA_LINHA):
+        return REGISTRAR
+    return INDETERMINADO
+
+
+def _no_fornecedor(linha_lida, achado, wolfi, necessaria, correcao_sem_versao):
+    """The vendor side of one runtime finding."""
+    if wolfi == SEM_CORRECAO:
+        return {'estado': SEM_CORRECAO,
+                'motivo': 'o feed não anuncia versão corrigida; sem versão, o fornecedor não é consultado'}
+    if correcao_sem_versao is not None:
+        texto = correcao_sem_versao.motivo
+        if texto.startswith(sbom_dono.SO_EM_OUTRA_LINHA) or texto.startswith(sbom_dono.NAO_AFETADO):
+            linhas = [v.strip() for v in achado['corrigida'].split(',') if v.strip()]
+            mesma = [v for v in linhas if _numeros(v)[:2] == _numeros(achado['instalada'])[:2]]
+            if not mesma:
+                return {'estado': SO_EM_OUTRA_LINHA,
+                        'motivo': f'correções anunciadas: {", ".join(linhas) or "nenhuma"}'}
+            necessaria = min(_numeros(v) for v in mesma)
+        else:
+            return {'estado': INDETERMINADO, 'motivo': texto}
+    return correcao_no_fornecedor(linha_lida, necessaria, achado['id'])
+
+
+def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_lida, monitor, historico, agora):
+    """The findings, triggers and action of one unit; ``plataformas`` is a tuple of ``Plataforma``.
+
+    The coverage of the platforms (``cobertura``) is checked by ``detectar`` and by the loader before.
+    """
+    fam = familia(unidade)
+    if fam is None:
+        return {'unidade': unidade, 'release': release, 'acao': INDETERMINADO,
+                'motivo': 'família da unidade desconhecida'}
+    nome, linha, estaticas = fam
+    origens_runtime = set(estaticas) | {a.origem or a.nome for p in plataformas for a in p.sbom.apks()
+                                        if _da_fabrica(a.origem or a.nome)}
+    resultado = {'unidade': unidade, 'release': release, 'familia': nome, 'linha': linha,
+                 'fornecedor': {k: linha_lida.get(k) for k in ('estado', 'motivo', 'suportada', 'fim_suporte',
+                                                               'base_suporte', 'fontes') if k in linha_lida}}
+    itens, gatilhos, contagem_sev, runtime = [], [], {}, {}
+    for p in plataformas:
+        for apk in p.sbom.apks():
+            if (apk.origem or apk.nome) in origens_runtime:
+                runtime.setdefault(apk.origem or apk.nome, set()).add(apk.versao)
+        for a in p.achados:
+            contagem_sev[a['severidade']] = contagem_sev.get(a['severidade'], 0) + 1
+        graves = tuple(a for a in p.achados if a['severidade'] in SEVERIDADES)
+        if not graves:
+            continue
+        diretas = classificador.classificar(p.membro, p.arquitetura, graves, sistema=p.sistema)
+        if len(diretas) != len(graves):
+            raise EntradaInvalida('o classificador não devolveu uma classe por achado')
+        for achado, (classe, lacuna) in zip(graves, diretas):
+            item = _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida, origens_runtime)
+            if item['acao'] == ROTA_ALTERNATIVA and item['fornecedor'].get('estado') == CORRIGIDO \
+                    and item['rota_atual'] == 'wolfi':
+                f = item['fornecedor']
+                inicio = dado_seletor.inicio_do_fornecedor(f['publicada'], f'release {f["versao"]} do fornecedor')
+                gatilhos.append({'achado': achado['id'], 'membro': p.membro['membro'], 'arquitetura': p.arquitetura,
+                                 **dado_seletor.contagem(dado_seletor.CORRECAO_SO_NO_FORNECEDOR, inicio, agora)})
+            itens.append(item)
+    receitas = _receitas(runtime, monitor, historico, agora, gatilhos)
+    versoes = sorted({_numeros(v) for vs in runtime.values() for v in vs})
+    unica = next(iter(runtime.values())).copy().pop() if len(versoes) == 1 and len(runtime) == 1 else None
+    resultado.update(contagem_por_severidade=dict(sorted(contagem_sev.items())), achados=itens,
+                     achados_sem_dono=sum(1 for i in itens if i['dono'] == sbom_dono.SEM_DONO), receitas=receitas,
+                     gatilhos_seletor=gatilhos, runtime={o: sorted(v) for o, v in sorted(runtime.items())},
+                     frescor=frescor(linha_lida, unica))
+    acoes = [i['acao'] for i in itens] + [ROTA_ALTERNATIVA] * len(receitas['removidas'])
+    if receitas['estado'] == INDETERMINADO:
+        acoes.append(INDETERMINADO)
+    if linha_lida.get('estado') != 'LIDA' or linha_lida.get('suportada') is None:
+        acoes.append(INDETERMINADO)
+    elif linha_lida.get('suportada') is False:
+        acoes.append(SAIDA)
+    resultado['acoes'] = {a: acoes.count(a) for a in PRECEDENCIA if a in acoes}
+    resultado['acao'] = next((a for a in PRECEDENCIA if a in acoes), NENHUMA)
+    return resultado
+
+
+def _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida, origens_runtime):
+    dono = p.sbom.dono(achado['classe_trivy'], achado['purl'])
+    item = {'membro': p.membro['membro'], 'arquitetura': p.arquitetura,
+            **{k: achado[k] for k in ('id', 'severidade', 'pacote', 'instalada', 'corrigida', 'classe_trivy')},
+            'classe_cl14': classe, 'lacuna_cl14': lacuna, 'dono': dono.classe, 'origens_dono': list(dono.origens),
+            'motivo_dono': dono.motivo}
+    sem_versao, necessaria = None, None
+    if achado['classe_trivy'] != sbom_dono.OS_PKGS and dono.classe == sbom_dono.PELO_SBOM:
+        derivadas = sbom_dono.correcoes_do_dono(dono, achado['id'], achado['instalada'], achado['corrigida'], secdb)
+        item['correcoes_do_dono'] = [vars(c) for c in derivadas]
+        aplicaveis = [c for c in derivadas if c.corrigida is not None]
+        if aplicaveis:                       # the derived OS findings go to the same classifier (#111)
+            pedidos = tuple({**achado, 'pacote': c.pacote, 'instalada': c.instalada, 'corrigida': c.corrigida,
+                             'classe_trivy': sbom_dono.OS_PKGS, 'tipo_trivy': 'wolfi'} for c in aplicaveis)
+            classes = classificador.classificar(p.membro, p.arquitetura, pedidos, sistema=p.sistema)
+            item['classes_do_dono'] = [list(c) for c in classes]
+            vistas = [_DO_CL14.get(c, SEM_PROVA) for c, _ in classes]
+            wolfi = next((w for w in (INSTALAVEL, NAO_INSTALAVEL) if w in vistas), SEM_PROVA)
+            necessaria = min(_numeros(c.corrigida) for c in aplicaveis)
+        else:
+            sem_versao = derivadas[0] if derivadas else None
+            motivo = sem_versao.motivo if sem_versao else ''
+            wolfi = NAO_AFETADO if motivo.startswith(sbom_dono.NAO_AFETADO) else \
+                SO_EM_OUTRA_LINHA if motivo.startswith(sbom_dono.SO_EM_OUTRA_LINHA) else SEM_PROVA
+    else:
+        wolfi = _DO_CL14.get(classe, SEM_PROVA)
+        necessaria = _numeros(achado['corrigida']) if achado['corrigida'] else None
+    origem = dono.origens[0] if len(dono.origens) == 1 else None
+    do_runtime = origem in origens_runtime
+    rota_alt = do_runtime and _da_fabrica(origem)
+    fornecedor = _no_fornecedor(linha_lida, achado, wolfi, necessaria, sem_versao) if do_runtime else \
+        {'estado': 'NAO_SE_APLICA', 'motivo': 'pacote fora do runtime da unidade: só o Wolfi o corrige'}
+    item.update(wolfi=wolfi, fornecedor=fornecedor, rota_atual='alternativa' if rota_alt else 'wolfi',
+                acao=_acao(wolfi, do_runtime, rota_alt, fornecedor))
+    return item
+
+
+def _receitas(runtime, monitor, historico, agora, gatilhos):
+    """The recipe of each runtime origin of the unit in the monitor report (#30).
+
+    A recipe belongs to an origin, so the monitor rows are joined by origin (any version and
+    architecture the monitor mapped). ``not_found`` and ``successor_unproven`` are a removed recipe,
+    the two states the monitor escalates; an origin the monitor did not map leaves the unit undetermined.
+    Factory packages (``image-base-*``) have no Wolfi recipe and are not looked up.
+    """
+    if monitor is None:
+        return {'estado': INDETERMINADO, 'motivo': 'relatório do monitor ausente', 'removidas': []}
+    por_origem = {}
+    for linha in monitor['mapping']['rows']:
+        por_origem.setdefault(linha.get('origin'), []).append(linha)
+    removidas, sem_linha = [], []
+    for origem in sorted(o for o in runtime if not _da_fabrica(o)):
+        linhas = por_origem.get(origem)
+        if not linhas:
+            sem_linha.append(origem)
+            continue
+        estados = sorted({l['recipe_state'] for l in linhas})
+        if not set(estados) & {'not_found', 'successor_unproven'}:
+            continue
+        estimativas = sorted({((l.get('missing_recipe') or {}).get('estimate') or {}).get('removal') or ''
+                              for l in linhas} - {''})
+        primeiras = sorted(l['first_seen'] for l in linhas if l.get('first_seen'))
+        commit = (historico or {}).get(origem)
+        registro = {'origem': origem, 'estados_receita': estados, 'remocao_estimada': estimativas}
+        if commit is None and not primeiras:
+            gatilhos.append({'origem': origem, 'tipo': dado_seletor.RECEITA_REMOVIDA, 'regra': 'imediata',
+                             'prazo_72h': dado_seletor.INDETERMINADO, 'base': 'sem commit de remoção nem first_seen'})
+        else:
+            inicio = dado_seletor.inicio_da_remocao(commit, primeiras[0] if primeiras else None)
+            gatilhos.append({'origem': origem, **dado_seletor.contagem(dado_seletor.RECEITA_REMOVIDA, inicio, agora)})
+        removidas.append(registro)
+    return {'estado': INDETERMINADO if sem_linha else 'LIDO',
+            'motivo': f'origem sem linha no monitor: {", ".join(sem_linha)}' if sem_linha else None,
+            'removidas': removidas}
+
+
+def cobertura(membros, pares):
+    """The problems of the ``(member, architecture)`` pairs of one unit against its catalog members on both
+    architectures: a pair missing, repeated, or not of this unit. Empty when the coverage is exact."""
+    esperado = {(m, a) for m in membros for a in ARQUITETURAS}
+    vistos = collections.Counter(pares)
+    problemas = []
+    for rotulo, itens in (('ausentes', sorted(esperado - set(vistos))),
+                          ('fora dos membros do catálogo', sorted(set(vistos) - esperado, key=str)),
+                          ('repetidos', sorted((p for p, n in vistos.items() if n > 1), key=str))):
+        if itens:
+            problemas.append(f'{rotulo}: ' + ', '.join(f'{m} {a}' for m, a in itens))
+    return problemas
+
+
+def _membros_do_catalogo(catalogo):
+    if not isinstance(catalogo, Mapping) or not catalogo:
+        raise EntradaInvalida('o catálogo é um mapa não vazio de unidade para os seus membros')
+    return {unidade: tuple(membros) for unidade, membros in catalogo.items()}
+
+
+def detectar(catalogo, unidades, classificador, secdb, fornecedores, monitor, historico, agora):
+    """Every catalog unit, one at a time; a unit outside the catalog, or one whose platforms do not cover
+    exactly its members on both architectures, is refused (``catalogo`` maps each unit to its members)."""
+    if not isinstance(agora, datetime) or agora.utcoffset() != timedelta(0):
+        raise EntradaInvalida('agora deve ser um instante UTC informado')
+    catalogo = _membros_do_catalogo(catalogo)
+    fora = sorted(set(unidades) - set(catalogo))
+    if fora:
+        raise EntradaInvalida(f'unidade fora do catálogo: {", ".join(fora)}')
+    for unidade, (_, plataformas) in unidades.items():
+        problemas = cobertura(catalogo[unidade], [(p.membro['membro'], p.arquitetura) for p in plataformas])
+        if problemas:
+            raise EntradaInvalida(f'{unidade}: cobertura incompleta, {"; ".join(problemas)}')
+    saida = []
+    for unidade in catalogo:
+        if unidade not in unidades:
+            saida.append({'unidade': unidade, 'acao': SEM_RELEASE_STABLE,
+                          'motivo': 'nenhuma release stable informada para a unidade'})
+            continue
+        release, plataformas = unidades[unidade]
+        fam = familia(unidade)
+        linha = linha_do_fornecedor(fam[0], fam[1], (fornecedores or {}).get(fam[0]), agora) if fam else {}
+        saida.append(avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha, monitor, historico,
+                                     agora))
+    return {'esquema': 1, 'ferramenta': 'tools/wolfi_monitor/detecta_diaria', 'agora': _iso(agora),
+            'nota': 'só recomenda: sem dispatch, sem AWS e sem escrita fora dos arquivos de saída',
+            'unidades': saida, 'resumo': {u['unidade']: u['acao'] for u in saida}}
+
+
+def _iso(valor):
+    return valor.isoformat().replace('+00:00', 'Z')
+
+
+def resumo(resultado):
+    """Readable summary of one run."""
+    linhas = [f'# Detecção diária do self-healing (D21) — {resultado["agora"]}', '',
+              '| unidade | release | ação | CRITICAL/HIGH | gatilhos do seletor | fornecedor |',
+              '| --- | --- | --- | ---: | --- | --- |']
+    for u in resultado['unidades']:
+        graves = sum(v for k, v in (u.get('contagem_por_severidade') or {}).items() if k in SEVERIDADES)
+        contagem = {}
+        for g in u.get('gatilhos_seletor') or []:
+            contagem[(g['tipo'], g['prazo_72h'])] = contagem.get((g['tipo'], g['prazo_72h']), 0) + 1
+        gat = '; '.join(f'{tipo} {estado} ×{n}' for (tipo, estado), n in sorted(contagem.items())) or '—'
+        forn = u.get('fornecedor') or {}
+        texto = ('—' if not forn else f'suportada={forn.get("suportada")} fim={forn.get("fim_suporte")}'
+                 if forn.get('estado') == 'LIDA' else f'INDETERMINADO: {forn.get("motivo")}')
+        linhas.append(f'| {u["unidade"]} | {u.get("release") or "—"} | **{u["acao"]}** | {graves} | {gat} | {texto} |')
+    linhas += ['', 'A ferramenta só recomenda. Datas de remoção são inferência do monitor; a contagem de 72 horas é '
+               'do instante informado.']
+    return '\n'.join(linhas) + '\n'
+
+
+# --- inputs from files -----------------------------------------------------------------------------
+def _ler(base, entrada, rotulo):
+    if not isinstance(entrada, dict) or not isinstance(entrada.get('arquivo'), str):
+        raise EntradaInvalida(f'{rotulo}: arquivo ausente no manifesto')
+    caminho = entrada['arquivo'] if os.path.isabs(entrada['arquivo']) else os.path.join(base, entrada['arquivo'])
+    try:
+        with open(caminho, 'rb') as handle:
+            dados = handle.read()
+    except OSError as exc:
+        raise EntradaInvalida(f'{rotulo}: {exc}') from None
+    if hashlib.sha256(dados).hexdigest() != entrada.get('sha256'):
+        raise EntradaInvalida(f'{rotulo}: SHA-256 diverge do manifesto')
+    return dados
+
+
+def _json(dados, rotulo):
+    try:
+        return json.loads(dados)
+    except ValueError as exc:
+        raise EntradaInvalida(f'{rotulo}: JSON ilegível: {exc}') from None
+
+
+def carregar(caminho_manifesto, agora, catalogo):
+    """The inputs of one run, each checked against the SHA-256 the manifest declares, and the members of each
+    unit against the catalog (``catalogo`` maps each unit to its members)."""
+    try:
+        return _carregar(caminho_manifesto, agora, _membros_do_catalogo(catalogo))
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise EntradaInvalida(f'manifesto ou entrada sem campo obrigatório: {type(exc).__name__}: {exc}') from None
+
+
+def _carregar(caminho_manifesto, agora, catalogo):
+    base = os.path.dirname(os.path.abspath(caminho_manifesto))
+    with open(caminho_manifesto, encoding='utf-8') as handle:
+        m = json.load(handle)
+    if not isinstance(m, dict) or m.get('esquema') != 1:
+        raise EntradaInvalida('manifesto fora do esquema 1')
+    trivy = m.get('trivy_versao')
+    unidades = {}
+    for u in m.get('unidades') or []:
+        unidade = u['unidade']
+        if unidade in unidades:
+            raise EntradaInvalida(f'unidade repetida no manifesto: {unidade}')
+        if unidade not in catalogo:
+            raise EntradaInvalida(f'unidade fora do catálogo: {unidade}')
+        nomes = [membro.get('membro') for membro in u['membros']]
+        if sorted(map(str, nomes)) != sorted(catalogo[unidade]):
+            raise EntradaInvalida(f'{unidade}: membros {nomes} diferem dos do catálogo {list(catalogo[unidade])}')
+        plataformas = []
+        for membro in u['membros']:
+            sobra = sorted(set(membro.get('plataformas') or {}) - set(ARQUITETURAS))
+            if sobra:
+                raise EntradaInvalida(f'{membro["membro"]}: arquitetura fora das do catálogo: {", ".join(sobra)}')
+            for arq in ARQUITETURAS:
+                entrada = (membro.get('plataformas') or {}).get(arq)
+                if entrada is None:
+                    raise EntradaInvalida(f'{membro["membro"]} {arq}: SBOM e relatório ausentes')
+                sbom = sbom_dono.IndiceSbom(_json(_ler(base, entrada.get('sbom'), f'SBOM {membro["membro"]} {arq}'),
+                                                  'SBOM'))
+                relatorio = _json(_ler(base, entrada.get('trivy'), f'Trivy {membro["membro"]} {arq}'), 'Trivy')
+                criado = relatorio.get('CreatedAt', '')
+                try:
+                    idade = agora - datetime.fromisoformat(criado)
+                except (TypeError, ValueError):
+                    raise EntradaInvalida(f'Trivy {membro["membro"]} {arq}: CreatedAt ilegível') from None
+                if not timedelta(0) <= idade <= IDADE_MAXIMA:
+                    raise EntradaInvalida(f'Trivy {membro["membro"]} {arq}: feed de {criado} fora da janela')
+                plataformas.append(Plataforma({k: membro.get(k) for k in ('membro', 'digest', 'tag')}, arq, sbom,
+                                              tuple(achados(relatorio, trivy)), sistema(relatorio)))
+        unidades[unidade] = (u.get('release'), tuple(plataformas))
+    secdb_doc = _json(_ler(base, m.get('secdb'), 'secdb'), 'secdb')
+    secdb = {p['pkg']['name']: p['pkg'].get('secfixes') or {} for p in secdb_doc['packages']}
+    chave = _ler(base, m.get('chave'), 'chave').decode('ascii')
+    indices = {}
+    for arq in ARQUITETURAS:
+        entrada = (m.get('indice') or {}).get(arq)
+        bruto = _ler(base, entrada, f'APKINDEX {arq}')
+        lido = apkindex.read(bruto)
+        if not apkindex.verify(bruto, lido, chave)['verified']:
+            raise EntradaInvalida(f'APKINDEX {arq}: assinatura não confere com a chave fixada')
+        indices[arq] = (lido['apkindex'], entrada['sha256'], _instante(entrada['obtido_em']))
+    fornecedores = {}
+    for nome, docs in (m.get('fornecedores') or {}).items():
+        fornecedores[nome] = {}
+        for chave_doc, entrada in docs.items():
+            dados = _ler(base, entrada, f'{nome}/{chave_doc}')
+            documento = dados.decode('utf-8') if entrada.get('formato') == 'texto' else _json(dados, chave_doc)
+            fornecedores[nome][chave_doc] = {'documento': documento, **{k: entrada.get(k) for k in
+                                                                        ('url', 'sha256', 'obtido_em')}}
+    monitor = _json(_ler(base, m['monitor'], 'monitor'), 'monitor') if m.get('monitor') else None
+    if monitor is not None and not timedelta(0) <= agora - _instante(monitor['generated_at']) <= IDADE_MAXIMA:
+        raise EntradaInvalida('relatório do monitor fora da janela de 24 horas')
+    return {'unidades': unidades, 'secdb': secdb, 'indices': indices, 'fornecedores': fornecedores,
+            'monitor': monitor, 'historico': m.get('historico_receitas') or {},
+            'fonte_indice': m.get('fonte_indice', 'https://packages.wolfi.dev/os')}
+
+
+def main(argv=None, classificador=None, catalogo=None):
+    parser = argparse.ArgumentParser(prog='python -m tools.wolfi_monitor.detecta_diaria',
+                                     description='Detecção diária só de leitura do self-healing (D21, #215).')
+    parser.add_argument('--entrada', required=True, help='manifesto JSON das entradas, com o SHA-256 de cada arquivo')
+    parser.add_argument('--agora', required=True, help='instante UTC da avaliação (ex.: 2026-11-19T16:00:00Z)')
+    parser.add_argument('--saida', required=True, help='diretório novo para deteccao.json e deteccao.md')
+    args = parser.parse_args(argv)
+    try:
+        agora = _instante(args.agora)
+        if os.path.exists(args.saida):
+            raise EntradaInvalida(f'{args.saida} já existe')
+        if catalogo is None:
+            from distroless_factory.catalog.units import canonical_units
+            catalogo = {u.unit_id: tuple(u.members) for u in canonical_units()}
+        entradas = carregar(args.entrada, agora, catalogo)
+        if classificador is None:
+            classificador = ClassificadorCl14(entradas['indices'], agora, entradas['fonte_indice'])
+        resultado = detectar(catalogo, entradas['unidades'], classificador, entradas['secdb'],
+                             entradas['fornecedores'], entradas['monitor'], entradas['historico'], agora)
+    except (EntradaInvalida, ClassificadorIndisponivel, sbom_dono.SbomInvalido, apkindex.IndexFormatError,
+            ValueError, OSError) as exc:
+        print(f'erro de entrada: {exc}', file=sys.stderr)
+        return 3
+    os.makedirs(args.saida)
+    fetch.write_file(os.path.join(args.saida, 'deteccao.json'),
+                     (json.dumps(resultado, ensure_ascii=False, indent=1, default=list) + '\n').encode('utf-8'))
+    fetch.write_file(os.path.join(args.saida, 'deteccao.md'), resumo(resultado).encode('utf-8'))
+    print(json.dumps(resultado['resumo'], ensure_ascii=False))
+    # 11 when any part of any unit is undetermined, even under a stronger action (the monitor's convention)
+    return 11 if any(INDETERMINADO in (u.get('acoes') or {u['acao']: 1}) for u in resultado['unidades']) else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

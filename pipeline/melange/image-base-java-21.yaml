@@ -1,0 +1,172 @@
+# Alternative route of java21 (D21, #217): the official Eclipse Temurin 21 JDK from Adoptium, unmodified, and a JRE
+# that jlink of that JDK generates from its official jmods (D38), in two Factory APKs: image-base-java-21 (the JDK, for
+# java21-dev) and image-base-java-21-jre (the JRE, for java21).
+#
+# These are not Wolfi packages, and no image uses them: pipeline/frameworks/java21.yaml and java21-dev.yaml still list
+# Wolfi's openjdk-21-jre and openjdk-21. The recipe stays built and tested so the unit can switch when D21 calls for it.
+#
+# Where the hashes come from: release/java21/PINS, read from api.adoptium.net. release/java21/verify-release.sh checks
+# each tarball against its detached OpenPGP signature (release/java21/sig) with the Adoptium key pinned in
+# release/java21/keys, and release/java21/check-recipe-pins.sh fails when this recipe and PINS disagree. The first step
+# checks pinned files of the JDK again.
+#
+# The JRE (D38): jlink of the official JDK, from the jmods of the official JDK, with the modules of Wolfi's
+# openjdk-21-jre; the contract test compares the two lists. The build checks that every file and link jlink took from
+# the JDK is, byte for byte, the one of the official JDK at the same path. Only the module image (lib/modules) is
+# assembled; jlink also writes its release file (JAVA_VERSION and MODULES).
+#
+# Paths: the JAVA_HOME of Wolfi's openjdk-21 and openjdk-21-jre, /usr/lib/jvm/java-21-openjdk, with the two links
+# Wolfi adds there (jre -> . and lib/security/cacerts -> /etc/ssl/certs/java/cacerts, D39) and, in the JDK, without
+# what Wolfi leaves out (lib/src.zip, man and jmods). No patch, no strip, no rebuild of any executable or library.
+# release/java21/README.md lists the differences with Wolfi.
+package:
+  name: image-base-java-21
+  version: "21.0.13.0.9"
+  epoch: 0
+  description: Official Eclipse Temurin 21 JDK from Adoptium, repackaged unmodified by the Factory. Not a Wolfi package.
+  url: https://adoptium.net/temurin/releases/
+  copyright:
+    - license: GPL-2.0 WITH Classpath-exception-2.0
+  # The CPE of Wolfi's openjdk-21; melange adds the version.
+  cpe:
+    vendor: oracle
+    product: jdk
+  dependencies:
+    # The runtime list of Wolfi's openjdk-21 21.0.13.0.3-r0 without lcms2, giflib and libjpeg-turbo, which leave
+    # the images (D39): the JDK bundles its own copies, assessed in release/java21/coverage. README.md says which
+    # libraries the Temurin binaries load.
+    runtime:
+      - alsa-lib
+      - freetype
+      - java-cacerts
+      - libfontconfig1
+      - libx11
+      - libxext
+      - libxi
+      - libxrender
+      - libxtst
+      - ttf-dejavu
+      - zlib
+
+environment:
+  contents:
+    repositories:
+      - https://packages.wolfi.dev/os
+    keyring:
+      - keys/wolfi-signing.rsa.pub
+    packages:
+      - busybox
+
+pipeline:
+  - name: Create the directory of the JDK
+    runs: mkdir -p jdk
+
+  # Two tarballs: the official JDK of each architecture, the linux x64 and aarch64 HotSpot builds.
+  - if: ${{build.arch}} == 'x86_64'
+    uses: fetch
+    with:
+      uri: https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13_9.tar.gz
+      expected-sha256: d7f5d5cf865a2902b70ff549b97586a7d3f234e016f041ab447ea740c7d66d1c
+      directory: jdk
+      purl-name: temurin
+      purl-version: 21.0.13+9
+
+  - if: ${{build.arch}} == 'aarch64'
+    uses: fetch
+    with:
+      uri: https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_aarch64_linux_hotspot_21.0.13_9.tar.gz
+      expected-sha256: e3522e707fc7dbe2a72c30746b1e7068301a0213ecd213d4491f35a14eb55578
+      directory: jdk
+      purl-name: temurin
+      purl-version: 21.0.13+9
+
+  - name: Check the official JDK
+    runs: |
+      set -eu
+      # The files must be, byte for byte, the files of the checked tarball.
+      case "${{build.arch}}" in
+        x86_64) java=9cad3f2620d3ef2ed10b26f922af7e773d54fdaa05f615d6d6df014f3fec4155 javac=2cc288a26beebc50ca7cd924847dffbfb38ef3314e105bba6d4ebce03a0bcb6b jvm=b1a6a98962406718a491922ea6a3f8d898ea7c4a9ebe814a7963defc61ce62b2 modules=a5fd7c311fbd96adcbd43757dbb94461e14df353b6ae9f5c029c45805a39782c ;;
+        aarch64) java=2e4c2fdce6f45af4e637564128a66a03ceeb539971df3ffec791a9588552de67 javac=7ccf5005d7a2ffd7231fa166f52edf5fb89775ab544e3344c8b5c7da872cefb4 jvm=2cddf2440aed186ba6e9094b0899a2777c27afe805889949a4ed6068bc96c161 modules=8ab9bc9ad7b29168c91144c17c3402f8d798f12fca11664fde296da541ff6fe0 ;;
+        *) echo "unsupported architecture ${{build.arch}}" >&2; exit 1 ;;
+      esac
+      for pair in "bin/java ${java}" "bin/javac ${javac}" "lib/server/libjvm.so ${jvm}" "lib/modules ${modules}"; do
+        file="jdk/${pair% *}"
+        found="$(sha256sum "${file}" | awk '{print $1}')"
+        [ "${found}" = "${pair#* }" ] || { echo "${file} is not the pinned upstream file: ${found}" >&2; exit 1; }
+      done
+      grep -qx 'IMPLEMENTOR="Eclipse Adoptium"' jdk/release || { echo "jdk/release is not of Eclipse Adoptium" >&2; exit 1; }
+      grep -qx 'JAVA_RUNTIME_VERSION="21.0.13+9-LTS"' jdk/release || { echo "jdk/release is not 21.0.13+9" >&2; exit 1; }
+
+  - name: Generate the JRE with jlink of the official JDK (D38)
+    runs: |
+      set -eu
+      # The modules of Wolfi's openjdk-21-jre 21.0.13.0.3-r0 (its release file); the contract test compares the lists.
+      modules=java.base,java.compiler,java.datatransfer,java.desktop,java.instrument,java.logging,java.management,java.management.rmi,java.naming,java.net.http,java.prefs,java.rmi,java.scripting,java.se,java.security.jgss,java.security.sasl,java.smartcardio,java.sql,java.sql.rowset,java.transaction.xa,java.xml,java.xml.crypto,jdk.accessibility,jdk.charsets,jdk.crypto.cryptoki,jdk.crypto.ec,jdk.dynalink,jdk.httpserver,jdk.incubator.vector,jdk.internal.vm.ci,jdk.internal.vm.compiler,jdk.internal.vm.compiler.management,jdk.jdwp.agent,jdk.jfr,jdk.jsobject,jdk.localedata,jdk.management,jdk.management.agent,jdk.management.jfr,jdk.naming.dns,jdk.naming.rmi,jdk.net,jdk.nio.mapmode,jdk.random,jdk.sctp,jdk.security.auth,jdk.security.jgss,jdk.unsupported,jdk.xml.dom,jdk.zipfs
+      jdk/bin/jlink --module-path jdk/jmods --add-modules "${modules}" --no-header-files --no-man-pages --output jre
+      # The JRE holds exactly those modules.
+      expected="$(printf '%s\n' "${modules}" | tr ',' '\n' | sort)"
+      found="$(sed -n 's/^MODULES="\(.*\)"$/\1/p' jre/release | tr ' ' '\n' | sort)"
+      [ "${found}" = "${expected}" ] || { echo "the JRE does not hold the modules of Wolfi's openjdk-21-jre" >&2; exit 1; }
+      grep -qx 'JAVA_VERSION="21.0.13"' jre/release || { echo "jre/release is not 21.0.13" >&2; exit 1; }
+      # Every file and link jlink took from the JDK is the one of the official JDK, byte for byte (D38). Only the
+      # module image and the release file, which jlink writes itself, differ.
+      (cd jre && find . -type f) | sort > jre-files
+      (cd jre && find . -type l) | sort > jre-links
+      generated=0
+      while read -r file; do
+        case "${file}" in
+          ./lib/modules | ./release)
+            generated=$((generated + 1)); continue ;;
+        esac
+        cmp -s "jre/${file}" "jdk/${file}" || { echo "jre/${file} is not the file of the official JDK" >&2; exit 1; }
+      done < jre-files
+      [ "${generated}" -eq 2 ] || { echo "jlink generated ${generated} of the two expected files" >&2; exit 1; }
+      while read -r link; do
+        [ "$(readlink "jre/${link}")" = "$(readlink "jdk/${link}")" ] \
+          || { echo "jre/${link} is not the link of the official JDK" >&2; exit 1; }
+      done < jre-links
+      rm jre-files jre-links
+
+  - name: Install the JDK in the paths of Wolfi's openjdk-21
+    runs: |
+      set -eu
+      root="${{targets.destdir}}/usr/lib/jvm/java-21-openjdk"
+      mkdir -p "${root}"
+      cp -a jdk/. "${root}/"
+      # Left out on purpose, as in Wolfi's openjdk-21: the sources (lib/src.zip, removed by Wolfi), the man pages
+      # (openjdk-21-doc) and the jmods (openjdk-21-jmods). No image of the unit has them today.
+      rm -r "${root}/lib/src.zip" "${root}/man" "${root}/jmods"
+      # The two links of Wolfi's openjdk-21 (D39): the trust store of the system (java-cacerts, where apko adds the CA
+      # anchors of the Factory) and the old jre directory.
+      rm "${root}/lib/security/cacerts"
+      ln -s /etc/ssl/certs/java/cacerts "${root}/lib/security/cacerts"
+      ln -s . "${root}/jre"
+      # No strip step: the executables and libraries stay identical to the files Adoptium signed.
+
+subpackages:
+  - name: image-base-java-21-jre
+    description: Eclipse Temurin 21 JRE generated by jlink of the official JDK from Adoptium (D38). Not a Wolfi package.
+    dependencies:
+      # The runtime list of Wolfi's openjdk-21-jre 21.0.13.0.3-r0 without giflib and libjpeg-turbo (D39).
+      runtime:
+        - alsa-lib
+        - freetype
+        - java-cacerts
+        - libfontconfig1
+        - libx11
+        - libxext
+        - libxi
+        - libxrender
+        - libxtst
+        - ttf-dejavu
+    pipeline:
+      - name: Install the JRE in the paths of Wolfi's openjdk-21-jre
+        runs: |
+          set -eu
+          root="${{targets.subpkgdir}}/usr/lib/jvm/java-21-openjdk"
+          mkdir -p "${root}"
+          cp -a jre/. "${root}/"
+          rm "${root}/lib/security/cacerts"
+          ln -s /etc/ssl/certs/java/cacerts "${root}/lib/security/cacerts"
+          ln -s . "${root}/jre"
+          # No strip step: jlink copied the executables and libraries of the JDK as they are.

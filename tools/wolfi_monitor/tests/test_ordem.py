@@ -1,6 +1,8 @@
 """F1: the temporal order of the observations decides, never the order of the --coleta arguments."""
+import contextlib
 import datetime
 import hashlib
+import io
 import itertools
 import json
 import os
@@ -8,6 +10,7 @@ import random
 import tempfile
 import unittest
 
+from tools.wolfi_monitor import __main__ as cli
 from tools.wolfi_monitor import observations, report
 from tools.wolfi_monitor.tests import fixture, read_fixture
 
@@ -339,6 +342,16 @@ class IndexAndTreeOrderTest(OrderCase):
                     handle.write(original)
         self.assertEqual(self.verify([old, new])['verdict']['overall'], 'SEM_ACHADO')
 
+    def test_tree_source_roles_follow_the_branch_failure(self):
+        # the failed GET of branches/main stands for the tree in its window (RUNBOOK §§4.2/6)
+        old = self.collection('antiga', instant(1))
+        late = self.collection('falha-ramo', instant(2), only={'ramo'}, failed={'ramo': 'http_5xx'})
+        result = self.verify([late, old])
+        source = next(o for o in result['observations'] if o['kind'] == 'recipe_tree')
+        self.assertEqual((source['state'], source['current']), ('failed', 'ramo'))
+        self.assertEqual([(o['label'], o['role']) for o in source['observations']],
+                         [('ramo', 'current'), ('arvore', 'earlier')])
+
     def test_invalid_instants_are_refused(self):
         directory = self.collection('c', instant(1))
         with open(os.path.join(directory, 'coleta.json'), encoding='utf-8') as handle:
@@ -353,6 +366,114 @@ class IndexAndTreeOrderTest(OrderCase):
                     json.dump(edited, handle)
                 with self.assertRaises(report.InputError):
                     self.verify([directory])
+
+
+class BranchFailureOrderTest(OrderCase):
+    """#30/6972522706: a failed GET of branches/main after a valid tree must not leave the old tree current.
+
+    The collector asks for the tree only after the branch read gives its commit, so a failed branch GET
+    leaves no tree record in that collection. It is the failed read of the tree in that window.
+    """
+    BRANCH_FAILED = 'árvore de receitas não lida (leitura mais recente: {}, no GET do ramo main)'
+
+    def branch_failure(self, name, start, end=None, outcome='http_5xx'):
+        return self.collection(name, start, end, only={'ramo'}, failed={'ramo': outcome})
+
+    def test_valid_tree_then_branch_failure_is_inconclusive_in_any_order(self):
+        old = self.collection('antiga', instant(1))
+        late = self.branch_failure('falha-ramo', instant(2))
+        result = self.verdicts_in_every_order([old, late])
+        self.assertEqual(result['verdict'], {'overall': 'INCONCLUSIVO', 'withdrawal': 'SEM_ACHADO',
+                                             'mapping': 'INCONCLUSIVO'})
+        self.assertEqual(result['mapping']['reasons'], [self.BRANCH_FAILED.format('http_5xx')])
+        tree = result['mapping']['tree']
+        self.assertEqual((tree['state'], tree['label'], tree['outcome']), ('failed', 'ramo', 'http_5xx'))
+        self.assertEqual(result['mapping']['recipe_states'], {'tree_unavailable': 4})
+
+    def test_every_failure_outcome_of_the_branch_counts(self):
+        old = self.collection('antiga', instant(1))
+        # every name fetch.classify gives, plus a non-200 status that raised nothing
+        for outcome in ('http_404', 'http_429', 'http_5xx', 'http_403', 'http_204', 'dns', 'tls', 'timeout',
+                        'connection', 'protocol', 'too_large', 'host_not_allowed', 'error'):
+            with self.subTest(outcome):
+                late = self.branch_failure(f'falha-{outcome}', instant(2), outcome=outcome)
+                result = self.verdicts_in_every_order([old, late])
+                self.assertEqual(result['mapping']['reasons'], [self.BRANCH_FAILED.format(outcome)])
+
+    def test_branch_failure_then_complete_collection_recovers_in_any_order(self):
+        early = self.branch_failure('falha-ramo', instant(1))
+        later = self.collection('depois', instant(2))
+        result = self.verdicts_in_every_order([early, later])
+        self.assertEqual(result['verdict']['overall'], 'SEM_ACHADO')
+        source = next(o for o in result['observations'] if o['kind'] == 'recipe_tree')
+        self.assertEqual({o['label']: o['role'] for o in source['observations']},
+                         {'arvore': 'current', 'ramo': 'superseded'})
+
+    def test_failure_and_recovery_among_three_and_four_collections(self):
+        old = self.collection('c1', instant(1))
+        failure = self.branch_failure('c2', instant(2))
+        recovery = self.collection('c3', instant(3))
+        self.assertEqual(self.verdicts_in_every_order([old, failure, recovery])['verdict']['overall'], 'SEM_ACHADO')
+        again = self.branch_failure('c4', instant(4), outcome='timeout')
+        result = self.verdicts_in_every_order([old, failure, recovery, again])
+        self.assertEqual(result['mapping']['reasons'], [self.BRANCH_FAILED.format('timeout')])
+
+    def test_cli_exit_status_in_both_argument_orders(self):
+        # the reproduction ran the real CLI: exit 0 in both orders on the base, 11 by the contract
+        old = self.collection('antiga', instant(1))
+        late = self.branch_failure('falha-ramo', instant(2))
+        recovery = self.collection('recuperada', instant(3))
+        for collections, expected in (([old], 0), ([old, late], 11), ([late, old], 11),
+                                      ([old, late, recovery], 0), ([recovery, late, old], 0)):
+            with self.subTest([os.path.basename(c) for c in collections]):
+                argv = ['verificar', '--locks', self.manifest, '--saida', tempfile.mkdtemp(dir=self.root),
+                        '--chave', fixture('chave-teste.rsa.pub'), '--chave-sha256', TEST_KEY_SHA]
+                for directory in collections:
+                    argv += ['--coleta', directory]
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(cli.main(argv), expected)
+
+    def test_a_later_collection_that_did_not_ask_for_the_tree_changes_nothing(self):
+        # without --arvore there is no branch record: no attempt, so no failure and no recovery
+        lists_only = {'lista', 'aviso', 'pagina'}
+        old = self.collection('antiga', instant(1))
+        later = self.collection('so-listas', instant(3), only=lists_only)
+        self.assertEqual(self.verdicts_in_every_order([old, later])['verdict']['overall'], 'SEM_ACHADO')
+        failure = self.branch_failure('falha-ramo', instant(2))
+        result = self.verdicts_in_every_order([old, failure, later])
+        self.assertEqual(result['mapping']['reasons'], [self.BRANCH_FAILED.format('http_5xx')])
+
+    def test_a_successful_branch_read_is_not_a_read_of_the_tree(self):
+        old = self.collection('antiga', instant(1))
+        branch_only = self.collection('so-ramo', instant(2), only={'ramo'})
+        result = self.verdicts_in_every_order([old, branch_only])
+        self.assertEqual(result['verdict']['overall'], 'SEM_ACHADO')
+        source = next(o for o in result['observations'] if o['kind'] == 'recipe_tree')
+        self.assertEqual([o['label'] for o in source['observations']], ['arvore'])
+
+    def test_branch_failure_without_any_tree(self):
+        result = self.verdicts_in_every_order([self.branch_failure('falha-ramo', instant(1))])
+        self.assertIn(self.BRANCH_FAILED.format('http_5xx'), result['mapping']['reasons'])
+
+    def test_branch_failure_overlapping_or_touching_the_tree_read_is_unordered(self):
+        unordered = ('árvore de receitas não lida (ordem das leituras não demonstrada: janelas de leitura '
+                     'sobrepostas)')
+        for name, (start, end) in {'sobreposta': (instant(1, 30), instant(1, 40)),
+                                   'encostada': (instant(2), instant(2, 10))}.items():
+            with self.subTest(name):
+                read = self.collection(f'lida-{name}', instant(1), instant(2))
+                failure = self.branch_failure(f'falha-{name}', start, end)
+                result = self.verdicts_in_every_order([read, failure])
+                self.assertEqual(result['mapping']['reasons'], [unordered])
+
+    def test_declared_tree_and_a_branch_failure(self):
+        sealed = self.collection('selada', instant(1), declared=set(SOURCES))
+        self.assertEqual(self.verify([sealed])['verdict']['overall'], 'SEM_ACHADO')
+        failure = self.branch_failure('falha-ramo', instant(2))
+        result = self.verdicts_in_every_order([sealed, failure])
+        self.assertEqual(result['mapping']['reasons'], [
+            'árvore de receitas não lida (ordem das leituras não demonstrada: cópia declarada entre leituras que '
+            'divergem: o instante declarado não é observado)'])
 
 
 class ResolveTest(unittest.TestCase):

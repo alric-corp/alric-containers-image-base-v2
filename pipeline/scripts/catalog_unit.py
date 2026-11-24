@@ -15,12 +15,9 @@ Usage:
     catalog_unit.py digests <cli> <unit> <pairs>
         <pairs> is the text of a dispatch: NAME=sha256:<64 lowercase hex>, separated by blanks.
         Prints NAME=DIGEST, one per line, in catalog order, when the names are exactly the members
-        of the unit.
-
-    catalog_unit.py digests <cli> - <pairs>
-        The same for a dispatch that names no unit: the names given must be exactly the members
-        of one whole unit of the catalog, or of several (a release of two or more units, CL-12
-        recorte DEV §4.4). The lines come in catalog order.
+        of the unit. The unit is always named: the mode of a dispatch that named none
+        (``digests <cli> - <pairs>``) was used only by approve-dev.yml and left with it (#219,
+        slice 1b-2); ``-`` is now refused as any name that is not a unit.
 
     catalog_unit.py members-of-units <cli> <units>
         <units> is the text of a dispatch: two or more unit ids, separated by blanks. Prints the
@@ -44,8 +41,8 @@ a name that is not a member, a name given twice, a digest that is not ``sha256:`
 hexadecimal digits, and a pair without ``=``.
 
 For two or more units it also covers: fewer than two units in ``members-of-units`` (one unit is
-dispatched with ``members``), a unit given twice, a unit selected in part (``digests -``), units
-that ``units validate`` does not return whole with the same members, a signature pair of a name
+dispatched with ``members``), a unit given twice, units that ``units validate`` does not return
+whole with the same members, a signature pair of a name
 that is not one of the units, a unit without a pair, a pair given twice, a reference that is not
 printable ASCII, and signatures that are all ``null``.
 
@@ -193,23 +190,6 @@ def digests_of(members, text):
     return [(name, given[name]) for name in members]
 
 
-def units_of(ask, text):
-    """The whole units whose members are exactly the names of a dispatch text that names no unit.
-
-    One unit or several, in catalog order: a release of two or more units is approved with the
-    digest of every member of every unit (CL-12 recorte DEV §4.4). A unit named in part is refused.
-    """
-    names = [name for name, _ in pairs_of(text)]
-    if not names:
-        raise Refused('the digests name no member')
-    units = validated_units(ask, names)
-    known = dict(catalog(ask))
-    for unit, members in units:
-        if known.get(unit) != members:
-            raise Refused(f'units list does not have the unit {unit} with the members units validate returned')
-    return units
-
-
 def named_units(ask, text):
     """The two or more units a dispatch text names, in catalog order, as (unit_id, members) pairs."""
     if not isinstance(text, str):
@@ -260,7 +240,7 @@ def signatures_of(units, text):
 
 
 def main(argv, ask=None, stdout=sys.stdout, stderr=sys.stderr):
-    usage = ('usage: catalog_unit.py members <cli> <unit> | digests <cli> <unit or -> <pairs> | '
+    usage = ('usage: catalog_unit.py members <cli> <unit> | digests <cli> <unit> <pairs> | '
              'members-of-units <cli> <units> | signatures <cli> <units> <pairs>')
     if len(argv) < 2 or (argv[0], len(argv)) not in (('members', 3), ('digests', 4), ('members-of-units', 3),
                                                      ('signatures', 4)):
@@ -276,9 +256,7 @@ def main(argv, ask=None, stdout=sys.stdout, stderr=sys.stderr):
             units = [unit for unit, _ in named_units(ask, argv[2])]
             lines = [f'{unit}={reference}' for unit, reference in signatures_of(units, argv[3])]
         else:
-            members = ([name for _, unit_members in units_of(ask, argv[3]) for name in unit_members]
-                       if argv[2] == '-' else members_of(ask, argv[2]))
-            lines = [f'{name}={digest}' for name, digest in digests_of(members, argv[3])]
+            lines = [f'{name}={digest}' for name, digest in digests_of(members_of(ask, argv[2]), argv[3])]
     except Refused as refused:
         print(f'catalog_unit: {refused}', file=stderr)
         return 1

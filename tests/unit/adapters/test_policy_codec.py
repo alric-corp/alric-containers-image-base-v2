@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import unittest
+from unittest import mock
 
 from distroless_factory.adapters.file_policies import (
     PRODUCERS_FILE, QUARANTINE_FILE, FilePolicies,
@@ -76,7 +77,7 @@ DECODERS = {
 }
 EXPECTED = {
     DEV_FILE: PromotionPolicy(DEV, True, (GO, PY), timedelta(0)),
-    HOM_FILE: PromotionPolicy(HOM, False, (), timedelta(hours=6)),
+    HOM_FILE: PromotionPolicy(HOM, False, (), timedelta(0)),   # six hours until D51 (#233)
     PRODUCERS_FILE: (V2,),
     QUARANTINE_FILE: (),
 }
@@ -383,12 +384,13 @@ class MatrixPTests(PolicyCase):
                          PromotionPolicy(DEV, True, (GO, PY), timedelta(0)))
 
     def test_p02_hom_enabled_with_go_and_soak_6(self):
-        policy = decode_promotion(HOM_FILE, HOM, hom(enabled=True, units=[unit_item('go1-26')]))
+        policy = decode_promotion(HOM_FILE, HOM, hom(enabled=True, units=[unit_item('go1-26')], soak_hours=6))
         self.assertEqual(policy, PromotionPolicy(HOM, True, (GO,), timedelta(hours=6)))
 
     def test_p03_hom_initial(self):
+        # The HOM document of the contract has no soak since D51 (#233): disabled, no unit, soak 0.
         self.assertEqual(decode_promotion(HOM_FILE, HOM, HOM_DOCUMENT),
-                         PromotionPolicy(HOM, False, (), timedelta(hours=6)))
+                         PromotionPolicy(HOM, False, (), timedelta(0)))
 
     def test_p04_disabling_keeps_the_scope(self):
         self.assertEqual(decode_promotion(DEV_FILE, DEV, dev(enabled=False)),
@@ -463,7 +465,7 @@ class MatrixPTests(PolicyCase):
                 self.dev_refused(dev(enabled=value), C.WRONG_TYPE, '/enabled')
 
     def test_p15_soak_out_of_range_without_overflow(self):
-        for make, decode_refused, value in ((dev, self.dev_refused, -1), (hom, self.hom_refused, 5),
+        for make, decode_refused, value in ((dev, self.dev_refused, -1), (hom, self.hom_refused, -1),
                                             (dev, self.dev_refused, 8761), (hom, self.hom_refused, 8761),
                                             (dev, self.dev_refused, 9999999999999999),
                                             (hom, self.hom_refused, -9999999999999999),
@@ -472,11 +474,39 @@ class MatrixPTests(PolicyCase):
                 decode_refused(make(soak_hours=value), C.SOAK_OUT_OF_RANGE, '/soak_hours')
 
     def test_p15_edge_floors_and_ceiling_are_accepted(self):
-        for environment, make, hours in ((DEV, dev, 0), (DEV, dev, 1), (DEV, dev, 8760), (HOM, hom, 6),
-                                         (HOM, hom, 7), (HOM, hom, 8760)):
+        # The floor is zero in both environments since D51 (#233); 5 and 6 were the two sides of the old HOM floor.
+        for environment, make, hours in ((DEV, dev, 0), (DEV, dev, 1), (DEV, dev, 8760), (HOM, hom, 0),
+                                         (HOM, hom, 1), (HOM, hom, 5), (HOM, hom, 6), (HOM, hom, 7),
+                                         (HOM, hom, 8760)):
             with self.subTest(environment=environment, hours=hours):
                 policy = decode_promotion(f'promotion/{environment}.json', environment, make(soak_hours=hours))
                 self.assertEqual(policy.soak, timedelta(hours=hours))
+
+    def test_p15_hom_enabled_with_one_unit_refuses_minus_one_and_one_above_the_ceiling(self):
+        # P3-1 of the review of #233, part A: with the HOM policy ENABLED the range was only seen at 6 (P02)
+        # and at 8760 (P05). A codec that skipped the check for an enabled HOM left the refusal to the model's
+        # constructor, a ValueError with no code, and no test noticed.
+        for value in (-1, 8761):
+            with self.subTest(value=value):
+                error = self.hom_refused(hom(enabled=True, units=[unit_item('go1-26')], soak_hours=value),
+                                         C.SOAK_OUT_OF_RANGE, '/soak_hours')
+                self.assertEqual(error.detail, f'soak_hours {value} is outside 0 to 8760 for HOM')
+
+    def test_p15_hom_enabled_with_one_unit_accepts_zero_and_the_exact_ceiling(self):
+        for hours in (0, 8760):
+            with self.subTest(hours=hours):
+                policy = decode_promotion(HOM_FILE, HOM, hom(enabled=True, units=[unit_item('go1-26')],
+                                                             soak_hours=hours))
+                self.assertEqual(policy, PromotionPolicy(HOM, True, (GO,), timedelta(hours=hours)))
+
+    def test_p15_below_a_floor_of_the_model_the_codec_refuses_by_itself(self):
+        # No environment has a floor since D51, so the 0-to-ceiling guard and the comparison with the model's
+        # floor accept the same hours today. This holds the second one: were a floor to return, the codec
+        # answers SOAK_OUT_OF_RANGE at /soak_hours and does not leave the refusal to the model's constructor.
+        with mock.patch.object(Environment, 'minimum_soak', new=property(lambda self: timedelta(hours=6))):
+            self.hom_refused(hom(soak_hours=5), C.SOAK_OUT_OF_RANGE, '/soak_hours')
+            self.assertEqual(decode_promotion(HOM_FILE, HOM, hom(soak_hours=6)).soak, timedelta(hours=6))
+        self.assertEqual(Environment.HOM.minimum_soak, timedelta(0))
 
     def test_p16_soak_is_not_an_integer(self):
         for value in (True, False, '6', None, [6]):
@@ -486,7 +516,7 @@ class MatrixPTests(PolicyCase):
     def test_p17_soak_with_a_fraction_or_non_finite(self):
         for literal in (b'6.0', b'6.5', b'NaN', b'6e0', b'Infinity'):
             with self.subTest(literal=literal):
-                self.hom_refused(first(HOM_DOCUMENT, b'"soak_hours": 6', b'"soak_hours": ' + literal),
+                self.hom_refused(first(HOM_DOCUMENT, b'"soak_hours": 0', b'"soak_hours": ' + literal),
                                  C.INVALID_NUMBER, '')
 
     def test_p18_environment_other_than_the_file_name(self):
@@ -499,8 +529,27 @@ class MatrixPTests(PolicyCase):
         self.dev_refused(dev(environment=1), C.WRONG_TYPE, '/environment')
 
     def test_p19_the_floor_holds_even_when_disabled(self):
-        self.hom_refused(hom(soak_hours=0), C.SOAK_OUT_OF_RANGE, '/soak_hours')
-        self.dev_refused(dev(enabled=False, soak_hours=8761), C.SOAK_OUT_OF_RANGE, '/soak_hours')
+        # The floor is zero since D51 (#233). What holds with the policy disabled is the whole range.
+        self.assertFalse(decode_promotion(HOM_FILE, HOM, HOM_DOCUMENT).enabled)
+        for value in (-1, 8761):
+            with self.subTest(value=value):
+                self.hom_refused(hom(soak_hours=value), C.SOAK_OUT_OF_RANGE, '/soak_hours')
+                self.dev_refused(dev(enabled=False, soak_hours=value), C.SOAK_OUT_OF_RANGE, '/soak_hours')
+        self.assertEqual(decode_promotion(HOM_FILE, HOM, hom(soak_hours=0)).soak, timedelta(0))
+
+    def test_p19_the_range_is_the_same_with_hom_enabled_and_disabled(self):
+        # The other half of P19 (P3-1 of the review of #233, part A): enabling HOM neither opens nor narrows
+        # the range. The four edges, with one unit in the scope, give the same answer either way.
+        scope = [unit_item('go1-26')]
+        for enabled in (True, False):
+            for value in (-1, 8761):
+                with self.subTest(enabled=enabled, value=value):
+                    self.hom_refused(hom(enabled=enabled, units=scope, soak_hours=value), C.SOAK_OUT_OF_RANGE,
+                                     '/soak_hours')
+            for value in (0, 8760):
+                with self.subTest(enabled=enabled, value=value):
+                    policy = decode_promotion(HOM_FILE, HOM, hom(enabled=enabled, units=scope, soak_hours=value))
+                    self.assertEqual(policy, PromotionPolicy(HOM, enabled, (GO,), timedelta(hours=value)))
 
     def test_p20_the_v1_promote_dev_file_byte_for_byte(self):
         self.dev_refused(V1_PROMOTE_DEV, C.MISSING_FIELD, '/policy')

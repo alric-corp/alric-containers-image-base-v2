@@ -1,11 +1,12 @@
-"""The four DEV workflows of the chain accept any unit of the catalog and write none (KI-21, #123).
+"""The three DEV workflows of the chain that take a unit accept any unit of the catalog and write none
+(KI-21, #123).
 
-build-scan-publish-dev, sign-dev, release-register-dev and approve-dev take the unit, or the member
-digests, from the dispatch and ask the installed CLI for the members through
-pipeline/scripts/catalog_unit.py. These checks derive every name from ``canonical_units()`` and
-``catalog_artifacts()``, with no number of units or members written, and confirm that:
+build-scan-publish-dev, sign-dev and release-register-dev take the unit, or the member digests, from
+the dispatch and ask the installed CLI for the members through pipeline/scripts/catalog_unit.py.
+These checks derive every name from ``canonical_units()`` and ``catalog_artifacts()``, with no number
+of units or members written, and confirm that:
 
-- no workflow of the four has a unit or an image of the catalog in any line, and promote-dev has
+- no workflow of the three has a unit or an image of the catalog in any line, and promote-dev has
   none in a line of code;
 - the dispatch inputs are the ones of the design, and reach a shell only through ``env:``;
 - the CLI is installed and the unit resolved before the first step that builds, requests a token
@@ -14,9 +15,12 @@ pipeline/scripts/catalog_unit.py. These checks derive every name from ``canonica
   every unit of the catalog and stop on a dispatch that is not exactly one unit;
 - the same steps, over a stand-in CLI held to the real one, take a unit of one member and a unit
   of three: the catalog decides the number of members, and no step assumes it;
-- the steps that check the dispatch inputs, the step that keeps the digests the register job
-  confirmed and the step that calls ``approve``, run with bash, pass a well-formed dispatch of any
-  unit and stop on the rest; the call of ``approve`` is then given to the real CLI.
+- the steps that check the dispatch inputs and the step that keeps the digests the register job
+  confirmed, run with bash, pass a well-formed dispatch of any unit and stop on the rest.
+
+The fourth workflow these checks had, approve-dev (the approval given by a person), was retired by
+#219, slice 1b-2, with its checks. The approval by policy takes no unit to resolve: its own contract
+test is tests/contracts/test_approve_policy_dev_workflow.py.
 
 No workflow runs here: setup-python, the install of the CLI on the runner, the effective
 permissions and AWS stay unproven. No network, no AWS. Standard library only.
@@ -36,21 +40,19 @@ import unittest
 
 from distroless_factory.catalog.units import canonical_units, catalog_artifacts
 from distroless_factory.cli import main as cli_main
-from tests.contracts.test_catalog_units_matrix import Destination, cells
 from tests.contracts.test_promote_dev_workflow import load
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / '.github' / 'workflows'
-FOUR = ('build-scan-publish-dev.yml', 'sign-dev.yml', 'release-register-dev.yml', 'approve-dev.yml')
-TEXTS = {name: (WORKFLOWS / name).read_text(encoding='utf-8') for name in FOUR + ('promote-dev.yml',)}
-DOCS = {name: load(TEXTS[name]) for name in FOUR}
+THREE = ('build-scan-publish-dev.yml', 'sign-dev.yml', 'release-register-dev.yml')
+TEXTS = {name: (WORKFLOWS / name).read_text(encoding='utf-8') for name in THREE + ('promote-dev.yml',)}
+DOCS = {name: load(TEXTS[name]) for name in THREE}
 INSTALL = 'Install the pinned CLI (CL-17 §5)'
 # job -> the step that resolves the unit, or the digests, from the catalog of the installed CLI
 RESOLVE = {
     ('build-scan-publish-dev.yml', 'build-scan'): 'Resolve the unit from the catalog and check its build definitions',
     ('sign-dev.yml', 'sign'): 'Resolve the unit from the catalog and check the dispatched digests',
     ('release-register-dev.yml', 'register-release'): 'Resolve the unit from the catalog and check the evidence files',
-    ('approve-dev.yml', 'approve-dev'): 'Check the dispatched digests against the catalog of the installed CLI',
 }
 INPUTS = {
     # F-2A (#177): ``units`` is the form of a batch of two or more units.
@@ -59,7 +61,6 @@ INPUTS = {
     # F-1 (#117): ``units`` and ``signatures`` are the form of a release of two or more units.
     'release-register-dev.yml': {'sha', 'unit', 'units', 'release', 'source_run', 'source_attempt', 'build_evidence',
                                  'scan_evidence', 'signature', 'signatures'},
-    'approve-dev.yml': {'sha', 'release', 'digests'},
 }
 UNITS = [(unit.unit_id, unit.members) for unit in canonical_units()]
 OUTSIDE = 'ruby3-4'                                        # a well-formed name the catalog does not have
@@ -164,8 +165,8 @@ class NoUnitWrittenTests(unittest.TestCase):
                         self.assertIn(name, names_of(text), text)
         self.assertEqual(names_of(f'{OUTSIDE} units members digests image-base- .oci python3 -I -B setup-python'), [])
 
-    def test_no_unit_and_no_image_of_the_catalog_is_written_in_the_four_workflows(self):
-        for name in FOUR:
+    def test_no_unit_and_no_image_of_the_catalog_is_written_in_the_three_workflows(self):
+        for name in THREE:
             with self.subTest(workflow=name):
                 self.assertEqual(names_of(TEXTS[name]), [])
 
@@ -173,7 +174,7 @@ class NoUnitWrittenTests(unittest.TestCase):
         self.assertEqual(names_of(code_lines(TEXTS['promote-dev.yml'])), [])
 
     def test_no_list_of_members_survives_under_another_name(self):
-        for name in FOUR:
+        for name in THREE:
             with self.subTest(workflow=name):
                 self.assertNotIn('UNIT_FRAMEWORKS', TEXTS[name])
                 # The names the two aliases of the first unit had, which no catalog name gives.
@@ -187,14 +188,14 @@ class DispatchInputsTests(unittest.TestCase):
                 self.assertEqual(set(DOCS[name]['on']['workflow_dispatch']['inputs']), expected)
 
     def test_no_input_reaches_a_shell_except_through_env(self):
-        for name in FOUR:
+        for name in THREE:
             for job, body in DOCS[name]['jobs'].items():
                 for item in body['steps']:
                     with self.subTest(workflow=name, job=job, step=item['name']):
                         self.assertNotIn('${{', item.get('run', ''))
 
     def test_every_input_is_an_env_value_or_an_action_input_and_nothing_else(self):
-        for name in FOUR:
+        for name in THREE:
             used = re.findall(r'^(.*)\$\{\{ inputs\.([a-z_]+) \}\}', TEXTS[name], re.M)
             self.assertEqual({item for _, item in used}, INPUTS[name], name)
             for before, item in used:
@@ -247,7 +248,7 @@ class DispatchInputChecksRunTests(unittest.TestCase):
                 self.assertRegex(out, '::error::(a verifiable evidence reference is empty|an evidence reference is not)')
 
     def test_a_well_formed_dispatch_of_any_unit_passes_the_first_step_of_every_job(self):
-        self.assertEqual((len(self.WITH_UNIT), len(self.WITH_DIGESTS)), (3, 2))
+        self.assertEqual((len(self.WITH_UNIT), len(self.WITH_DIGESTS)), (3, 1))
         for unit, members in UNITS + SYNTHETIC:
             for workflow, job in RESOLVE:
                 for blank in (' ', '   '):
@@ -316,7 +317,6 @@ class ResolvedBeforeAnythingElseTests(unittest.TestCase):
                       found['build-scan-publish-dev.yml', 'build-scan'])
         self.assertIn('Check the upstream runtime identity and vulnerabilities',
                       found['build-scan-publish-dev.yml', 'build-scan'])
-        self.assertIn('Register the approval create-once and read it back', found['approve-dev.yml', 'approve-dev'])
         self.assertIn('Confirm the member digests against the evidence and the DEV ECR',
                       found['release-register-dev.yml', 'register-release'])
 
@@ -566,49 +566,6 @@ class ResolveStepsRunTests(unittest.TestCase):
                 self.assertIn('::error::the dispatched digests are not exactly the member digests of the unit', out)
                 self.assertFalse(runner.lines('digests'))
 
-    def test_the_approve_job_takes_the_unit_from_the_names_of_the_digests(self):
-        script = self.script('approve-dev.yml', 'approve-dev')
-        for unit, members in UNITS:
-            given = [f'{name}={digest(index + 1)}' for index, name in enumerate(members)]
-            with self.subTest(unit=unit):
-                runner = Runner(self)
-                code, out, err = runner.run(script, DISPATCH_DIGESTS=' '.join(reversed(given)))
-                self.assertEqual((code, err), (0, ''), out)
-                self.assertEqual(runner.lines('digests'), given)
-
-    def test_the_approve_job_refuses_digests_that_are_not_the_members_of_one_unit(self):
-        # The id of this test is kept; the rule is now "of whole units", one or several.
-        # F-1 (#117, CL-12 recorte DEV §4.4): the members of two whole units are no longer refused
-        # here (the next test); a unit named in part still is, alone or next to a whole unit.
-        script = self.script('approve-dev.yml', 'approve-dev')
-        members = PAIR[1]
-        bad = {'a member less': text_of(members[:-1]),
-               'a name outside the catalog': text_of(members + (OUTSIDE,)),
-               'a name twice': f'{text_of(members)} {members[0]}={digest(9)}',
-               'a malformed digest': f'{text_of(members[1:])} {members[0]}=sha256:abc', 'nothing': ''}
-        if len(OTHER[1]) > 1:
-            bad['a whole unit and a part of another'] = text_of(members + OTHER[1][:-1])
-        for name, text in bad.items():
-            with self.subTest(digests=name):
-                runner = Runner(self)
-                code, out, _ = runner.run(script, DISPATCH_DIGESTS=text)
-                self.assertEqual(code, 1)
-                self.assertIn('::error::the dispatched digests are not exactly the member digests of whole units', out)
-                self.assertFalse(runner.lines('digests'))
-
-    def test_the_approve_job_takes_several_whole_units_from_the_names(self):
-        script = self.script('approve-dev.yml', 'approve-dev')
-        for name, chosen in (('two units', [PAIR, OTHER]), ('three units', UNITS[:3]), ('the whole catalog', UNITS)):
-            chosen = [item for item in UNITS if item in chosen]             # catalog order
-            members = [member for _, names in chosen for member in names]
-            given = [f'{member}={digest(index + 1)}' for index, member in enumerate(members)]
-            with self.subTest(units=name):
-                runner = Runner(self)
-                code, out, err = runner.run(script, DISPATCH_DIGESTS=' '.join(reversed(given)))
-                self.assertEqual((code, err), (0, ''), out)
-                self.assertEqual(runner.lines('digests'), given)
-                self.assertIn(f'member digests accepted for {len(given)} member(s)', out)
-
     def test_the_register_job_wants_exactly_one_evidence_file_per_member(self):
         script = self.script('release-register-dev.yml', 'register-release')
         for unit, members in UNITS:
@@ -730,38 +687,6 @@ class AnyNumberOfMembersTests(unittest.TestCase):
                     code, out, _ = runner.run(script, DISPATCH_UNIT=unit, DISPATCH_DIGESTS=text)
                     self.assertEqual(code, 1)
                     self.assertIn('::error::the dispatched digests are not exactly the member digests of the unit', out)
-                    self.assertFalse(runner.lines('digests'))
-
-    def test_the_approve_job_takes_a_unit_of_any_size_from_the_names(self):
-        script = self.script('approve-dev.yml', 'approve-dev')
-        for unit, members in SYNTHETIC:
-            given = [f'{name}={digest(index + 1)}' for index, name in enumerate(members)]
-            with self.subTest(unit=unit, members=len(members)):
-                runner = Runner(self, SYNTHETIC)
-                code, out, err = runner.run(script, DISPATCH_DIGESTS=' '.join(reversed(given)))
-                self.assertEqual((code, err), (0, ''), out)
-                self.assertEqual(runner.lines('digests'), given)
-            other = next(names for name, names in SYNTHETIC if name != unit)
-            # F-1 (#117): the members of two whole units are taken, in catalog order.
-            with self.subTest(unit=unit, digests='the members of two units'):
-                both = dict(pair.split('=') for pair in given + text_of(other, first=7).split())
-                runner = Runner(self, SYNTHETIC)
-                code, out, err = runner.run(script, DISPATCH_DIGESTS=' '.join(f'{name}={value}'
-                                                                             for name, value in both.items()))
-                self.assertEqual((code, err), (0, ''), out)
-                self.assertEqual(runner.lines('digests'), [f'{name}={both[name]}' for _, names in SYNTHETIC
-                                                           for name in names if name in both])
-            bad = {}
-            if len(members) > 1:
-                bad['a member less'] = ' '.join(given[:-1])
-            if len(other) > 1:
-                bad['a whole unit and a part of another'] = f'{" ".join(given)} {text_of(other[:-1], first=7)}'
-            for name, text in bad.items():
-                with self.subTest(unit=unit, digests=name):
-                    runner = Runner(self, SYNTHETIC)
-                    code, out, _ = runner.run(script, DISPATCH_DIGESTS=text)
-                    self.assertEqual(code, 1)
-                    self.assertIn('::error::the dispatched digests are not exactly the member digests of whole units', out)
                     self.assertFalse(runner.lines('digests'))
 
     def test_the_register_job_wants_one_evidence_file_per_member_of_a_unit_of_any_size(self):
@@ -948,79 +873,6 @@ class RegisterConfirmationRunTests(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn('::error::the digest cross-check failed with exit 3', out)
         self.assertIsNone(runner.lines('confirmed'))
-
-
-class ApproveCallTests(unittest.TestCase):
-    """The step that calls ``approve``, run with bash; its call is then given to the real CLI."""
-
-    STEP = 'Register the approval create-once and read it back'
-    RELEASE_SHA256 = 'c' * 64
-
-    def write(self, pairs, release='r42346308351-a1', code=0):
-        runner = Runner(self)
-        token_stub(runner.base / 'identity' / 'approve')
-        for folder in ('run', 'unit', 'config'):
-            (runner.base / folder).mkdir()
-        (runner.base / 'unit' / 'digests').write_text(''.join(f'{name}={value}\n' for name, value in pairs),
-                                                      encoding='utf-8')
-        calls = Path(runner.directory.name) / 'calls'
-        answer = json.dumps({'write': {'read_back': {'release_sha256': self.RELEASE_SHA256}}}) + '\n'
-        recorder(runner.base / 'venv' / 'bin' / 'distroless-factory', calls, answer, code)
-        code, out, _ = runner.run(step('approve-dev.yml', 'approve-dev', self.STEP)['run'], DISPATCH_RELEASE=release,
-                                  TRIGGERING_ACTOR='owner', ACTOR_ID='1', APPROVED_AT='2026-10-19T11:00:00Z')
-        self.assertFalse((runner.base / 'identity' / 'approve' / 'oidc-token').exists())
-        argv = calls.read_text(encoding='utf-8').splitlines() if calls.exists() else None
-        return runner, code, out, argv
-
-    def test_the_approval_gives_one_member_digest_per_pair_and_never_an_alias(self):
-        script = step('approve-dev.yml', 'approve-dev', self.STEP)['run']
-        self.assertIn('member_digests+=(--member-digest "$pair")', script)
-        self.assertIn('"${member_digests[@]}"', script)
-        self.assertNotRegex(TEXTS['approve-dev.yml'], r'--go-(dev-)?digest')
-
-    def test_the_call_has_one_member_digest_per_member_whatever_their_number(self):
-        for unit, members in UNITS + SYNTHETIC:
-            pairs = [(name, digest(index + 1)) for index, name in enumerate(members)]
-            with self.subTest(unit=unit, members=len(members)):
-                runner, code, out, argv = self.write(pairs)
-                self.assertEqual(code, 0, out)
-                self.assertEqual(argv, ['approve', '--config', str(runner.base / 'config' / 'dev.toml'), '--env', 'DEV',
-                                        '--release', 'r42346308351-a1', '--approver', 'owner:1',
-                                        '--approved-at', '2026-10-19T11:00:00Z']
-                                 + [item for name, value in pairs for item in ('--member-digest', f'{name}={value}')])
-                summary = runner.summary.read_text(encoding='utf-8').splitlines()
-                self.assertEqual(summary[1:], ['approval of r42346308351-a1 by owner (actor id 1)']
-                                 + [f'{name} digest {value}' for name, value in pairs]
-                                 + [f'release bytes sha256 {self.RELEASE_SHA256}'])
-
-    def test_the_real_cli_takes_the_call_and_approves_the_registered_release_of_every_unit(self):
-        # The doubles are the ones of the matrix: the writer of the CLI over the model bucket.
-        approved = 0
-        for unit, run, members in cells():
-            with self.subTest(unit=unit.unit_id):
-                _, code, out, argv = self.write(members, release=f'r{run}-a1')
-                self.assertEqual(code, 0, out)
-                destination = Destination()
-                self.assertEqual(destination.register(run, members)[0], 0)
-                code, report = destination.writer(argv)
-                self.assertEqual((code, report['write']['outcome']), (0, 'CREATED'), report['write']['detail'])
-                self.assertEqual(list(report['write']['read_back']['digests'].items()), members)
-                self.assertEqual(len(destination.approvals()), 1)
-                approved += 1
-        self.assertEqual(approved, len(UNITS))
-
-    def test_a_refused_approval_stops_the_job_with_the_exit_code_of_the_cli(self):
-        pairs = [(name, digest(index + 1)) for index, name in enumerate(PAIR[1])]
-        runner, code, out, argv = self.write(pairs, code=2)
-        self.assertEqual(code, 2)
-        self.assertIn('::error::approve ended with exit 2', out)
-        self.assertNotIn('approval registered and read back', out)
-        self.assertEqual((runner.base / 'run' / 'approve.exit').read_text(encoding='utf-8'), '2\n')
-
-    def test_no_pair_means_no_call(self):
-        _, code, out, argv = self.write([])
-        self.assertEqual((code, argv), (1, None))
-        self.assertIn('::error::no member digest to approve', out)
 
 
 if __name__ == '__main__':

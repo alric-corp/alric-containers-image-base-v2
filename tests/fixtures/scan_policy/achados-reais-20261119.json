@@ -1,0 +1,197 @@
+{
+ "achados": [
+  {
+   "Class": "os-pkgs",
+   "FixedVersion": "10.0.115-r0",
+   "InstalledVersion": "10.0.114-r1",
+   "PkgName": "dotnet-10",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "sbom-x86_64.spdx.json (wolfi 20230201)",
+   "Type": "wolfi",
+   "VulnerabilityID": "CVE-2026-114149",
+   "platform": "linux/amd64"
+  },
+  {
+   "Class": "os-pkgs",
+   "FixedVersion": "10.0.115-r0",
+   "InstalledVersion": "10.0.114-r1",
+   "PkgName": "dotnet-10",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "sbom-aarch64.spdx.json (wolfi 20230201)",
+   "Type": "wolfi",
+   "VulnerabilityID": "CVE-2026-114149",
+   "platform": "linux/arm64"
+  },
+  {
+   "Class": "lang-pkgs",
+   "FixedVersion": "1.26.10, 1.27.3",
+   "InstalledVersion": "1.25.12",
+   "PkgName": "stdlib",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "",
+   "Type": "gobinary",
+   "VulnerabilityID": "CVE-2026-111943",
+   "platform": "linux/amd64"
+  },
+  {
+   "Class": "lang-pkgs",
+   "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+   "InstalledVersion": "1.25.12",
+   "PkgName": "stdlib",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "",
+   "Type": "gobinary",
+   "VulnerabilityID": "CVE-2026-33818",
+   "platform": "linux/amd64"
+  },
+  {
+   "Class": "lang-pkgs",
+   "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+   "InstalledVersion": "1.25.12",
+   "PkgName": "stdlib",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "",
+   "Type": "gobinary",
+   "VulnerabilityID": "CVE-2026-39821",
+   "platform": "linux/amd64"
+  },
+  {
+   "Class": "lang-pkgs",
+   "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+   "InstalledVersion": "1.25.12",
+   "PkgName": "stdlib",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "",
+   "Type": "gobinary",
+   "VulnerabilityID": "CVE-2026-56853",
+   "platform": "linux/amd64"
+  },
+  {
+   "Class": "lang-pkgs",
+   "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+   "InstalledVersion": "1.25.12",
+   "PkgName": "stdlib",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "",
+   "Type": "gobinary",
+   "VulnerabilityID": "CVE-2026-56858",
+   "platform": "linux/amd64"
+  },
+  {
+   "Class": "lang-pkgs",
+   "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+   "InstalledVersion": "1.25.12",
+   "PkgName": "stdlib",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "",
+   "Type": "gobinary",
+   "VulnerabilityID": "CVE-2026-56859",
+   "platform": "linux/amd64"
+  },
+  {
+   "Class": "lang-pkgs",
+   "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+   "InstalledVersion": "1.25.12",
+   "PkgName": "stdlib",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "",
+   "Type": "gobinary",
+   "VulnerabilityID": "CVE-2026-56860",
+   "platform": "linux/amd64"
+  },
+  {
+   "Class": "lang-pkgs",
+   "FixedVersion": "1.25.13, 1.26.6, 1.27.0-rc.3",
+   "InstalledVersion": "1.25.12",
+   "PkgName": "stdlib",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "",
+   "Type": "gobinary",
+   "VulnerabilityID": "CVE-2026-56862",
+   "platform": "linux/amd64"
+  },
+  {
+   "Class": "lang-pkgs",
+   "FixedVersion": "1.26.9, 1.27.2",
+   "InstalledVersion": "1.25.12",
+   "PkgName": "stdlib",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "",
+   "Type": "gobinary",
+   "VulnerabilityID": "CVE-2026-78667",
+   "platform": "linux/amd64"
+  },
+  {
+   "Class": "lang-pkgs",
+   "FixedVersion": "1.26.9, 1.27.2",
+   "InstalledVersion": "1.25.12",
+   "PkgName": "stdlib",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "",
+   "Type": "gobinary",
+   "VulnerabilityID": "CVE-2026-78669",
+   "platform": "linux/amd64"
+  },
+  {
+   "Class": "lang-pkgs",
+   "FixedVersion": "1.26.9, 1.27.2",
+   "InstalledVersion": "1.25.12",
+   "PkgName": "stdlib",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "",
+   "Type": "gobinary",
+   "VulnerabilityID": "CVE-2026-97031",
+   "platform": "linux/amd64"
+  },
+  {
+   "Class": "lang-pkgs",
+   "FixedVersion": "1.26.11, 1.27.4",
+   "InstalledVersion": "1.25.12",
+   "PkgName": "stdlib",
+   "Severity": "HIGH",
+   "Status": "fixed",
+   "Target": "",
+   "Type": "gobinary",
+   "VulnerabilityID": "CVE-2026-97054",
+   "platform": "linux/amd64"
+  }
+ ],
+ "origem": [
+  {
+   "CreatedAt": "2026-11-19T00:55:51.006018-03:00",
+   "arquivo": "saidas/trivy/dotnet10-x86_64.json",
+   "plataforma": "linux/amd64",
+   "sha256": "b342f6685bc90afc7dc02911b0fb54caafa9095d9d80e9d301cf8fa7987c66c0",
+   "trivy": "0.76.2"
+  },
+  {
+   "CreatedAt": "2026-11-19T00:55:51.055149-03:00",
+   "arquivo": "saidas/trivy/dotnet10-aarch64.json",
+   "plataforma": "linux/arm64",
+   "sha256": "1db3e90359f0437f8bf43743bcc7f26ef6cded46c6a9541bb8ce11532d8fa975",
+   "trivy": "0.76.2"
+  },
+  {
+   "CreatedAt": "2026-11-19T00:55:51.126881-03:00",
+   "arquivo": "saidas/trivy/go1-25-dev-x86_64.json",
+   "plataforma": "linux/amd64",
+   "sha256": "23a8cfd0cbcfb397b5420ffcadf30ad60fedc2050d706b371cdee3cf4ec8894a",
+   "trivy": "0.76.2"
+  }
+ ],
+ "pacote": "d7-reavaliacao-cve-stable-s3",
+ "sanitizacao": "Target reduzido ao nome do arquivo: o caminho local da sessão de origem foi removido"
+}

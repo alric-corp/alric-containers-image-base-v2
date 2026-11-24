@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "vendor": "Microsoft",
+  "release": {
+    "channel": "10.0",
+    "version": "10.0.15",
+    "release_date": "2026-11-10",
+    "security": true
+  },
+  "anchors": [
+    {
+      "id": "release-json",
+      "url": "https://raw.githubusercontent.com/dotnet/core/ff6107d71eb826353b4e577cfd0c88fe703aa5b5/release-notes/10.0/10.0.15/release.json",
+      "sha256": "e382a73b7e5302c9991bdb20396681a0498a80b223252e827618b97deb58772b"
+    },
+    {
+      "id": "checksums",
+      "url": "https://builds.dotnet.microsoft.com/dotnet/checksums/10.0.15-sha.txt",
+      "sha256": "10a69bba04fa813db459bbfad60af642f6a9f7fd6904810a727bb0c174001147"
+    }
+  ],
+  "packages": [
+    {
+      "package": "factory-aspnet-10",
+      "recipe": "dotnet10.melange.yaml",
+      "framework": "dotnet10",
+      "version": "10.0.15",
+      "runtime_version": "10.0.15",
+      "files": [
+        {
+          "arch": "x86_64",
+          "rid": "linux-x64",
+          "url": "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/10.0.15/aspnetcore-runtime-10.0.15-linux-x64.tar.gz",
+          "sha512": "704751c6d671b720935a18849e8f10cdb6938549e9cf25493050ebc838a95eb5cb1caa9936d2edae3b85c5975778ed926e9b736e3a2582d861411babba3229c3"
+        },
+        {
+          "arch": "aarch64",
+          "rid": "linux-arm64",
+          "url": "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/10.0.15/aspnetcore-runtime-10.0.15-linux-arm64.tar.gz",
+          "sha512": "1d82a6822871c0e750d2d3d3b9b27657d24a2083eb999c2f78b39b0cd10862178cb2c6d21f941579cd521baf5738a78d3378e5754c5895a93d7546135eb40ec6"
+        }
+      ]
+    },
+    {
+      "package": "factory-dotnet-10-sdk",
+      "recipe": "dotnet10-dev.melange.yaml",
+      "framework": "dotnet10-dev",
+      "version": "10.0.404",
+      "runtime_version": "10.0.15",
+      "files": [
+        {
+          "arch": "x86_64",
+          "rid": "linux-x64",
+          "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.404/dotnet-sdk-10.0.404-linux-x64.tar.gz",
+          "sha512": "577d0eb17fec33d029104c5c63a1ab0accc3e28776274abef2218dbac5af18d2109b5406d26b31d76f5c245215e3ba0926a94c20246c672c41847c9e1eb1dc50"
+        },
+        {
+          "arch": "aarch64",
+          "rid": "linux-arm64",
+          "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.404/dotnet-sdk-10.0.404-linux-arm64.tar.gz",
+          "sha512": "3533a3869da219cac45c567aadac3d8e96cdf1c6a04fe1c1d5fdeefea5d45af8424488f0144730d11b4a751f7ad546fb11e4c2b2725cd8401efee726711f8f11"
+        }
+      ]
+    }
+  ]
+}
