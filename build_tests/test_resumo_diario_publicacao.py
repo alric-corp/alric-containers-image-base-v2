@@ -252,11 +252,20 @@ class StateTests(unittest.TestCase):
             'no body': ([dict(comment(5, good), body=None)], (None, None, [])),
             'an id that is not a number': ([dict(comment(5, good), id='5')], (None, None, [])),
             'edited after it was posted': ([comment(5, good, updated='2026-11-23T12:00:00Z')], (None, 5, [5])),
+            'edited a minute and a second later': ([comment(5, good, updated='2026-11-23T11:01:01Z')], (None, 5, [5])),
+            'no creation instant': ([dict(comment(5, good), created_at=None)], (None, 5, [5])),
+            'no update instant': ([dict(comment(5, good), updated_at='soon')], (None, 5, [5])),
             'forged state': ([comment(5, forged)], (None, 5, [5])),
         }
         for name, (comments, expected) in cases.items():
             with self.subTest(case=name):
                 self.assertEqual(pub.read_state(comments), expected)
+
+    def test_a_stamp_a_moment_after_the_creation_is_not_an_edit(self):
+        good = self.body(unit('a'))
+        for updated in ('2026-11-23T11:00:00Z', '2026-11-23T11:00:01Z', '2026-11-23T11:01:00Z'):
+            with self.subTest(updated=updated):
+                self.assertEqual(pub.read_state([comment(5, good, updated=updated)])[2], [])
 
     def test_a_newer_invalid_marker_falls_back_to_the_older_valid_one_and_is_reported(self):
         good = comment(10, self.body(unit('a')))
@@ -486,6 +495,16 @@ class BuildTests(unittest.TestCase):
         plan, out = self.build(github)
         self.assertTrue(plan['avisar'])
         self.assertIn('go1-25: CADEIA_PARADA em `ciclo DEV`. `run r77 terminou em failure`', (out / 'body.md').read_text())
+
+    def test_a_body_over_what_one_comment_holds_is_refused_before_any_post(self):
+        many = [finding(f'CVE-2026-{n}') for n in range(400)]
+        github = world(previous_units=[unit('go1-25')], today_units=[unit('go1-25', 'REGISTRAR', many)])
+        with self.assertRaises(pub.Refused) as raised:
+            self.build(github)
+        self.assertIn('over what one comment holds', str(raised.exception))
+        self.assertFalse([call for call in github.calls if call[0] == 'POST'])
+        few = world(previous_units=[unit('go1-25')], today_units=[unit('go1-25', 'REGISTRAR', many[:50])])
+        self.assertLess(self.build(few)[0]['bytes'], pub.COMMENT_LIMIT)
 
     def test_without_a_valid_state_nothing_is_built_unless_it_is_the_first_run(self):
         for comments in ([], [comment(5, 'a person wrote this')]):

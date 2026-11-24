@@ -74,6 +74,10 @@ CHAIN_FAILURES = ('failure', 'timed_out')
 CHAIN_TITLE = re.compile(r'cycle DEV ([a-z0-9][a-z0-9 -]{0,200}) at [0-9a-f]{40}(?: resume [A-Za-z0-9-]{1,40})?')
 BOT_LOGIN, BOT_TYPE = 'github-actions[bot]', 'Bot'
 WINDOW = timedelta(hours=24)
+# A comment of the bot is untouched when its last update is within this of its creation (the API may stamp the
+# two a moment apart); a later update is an edit, and an edited comment is not state.
+EDIT_TOLERANCE = timedelta(seconds=60)
+COMMENT_LIMIT = 60000                         # a comment holds 65536 characters; the post is never sent over this
 PAGE = 100
 PAGE_LIMIT = 50
 REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}')
@@ -184,7 +188,7 @@ def read_state(comments):
     """``(previous state or None, id of the newest marked comment of the bot or None, invalid ids)``.
 
     Candidates are the comments of the Actions bot whose first line starts a marker; newest first by id.
-    One that is edited after it was posted, or whose marker does not verify, is invalid; the first valid one
+    One that is edited after it was posted (updated more than ``EDIT_TOLERANCE`` after its creation), or whose marker does not verify, is invalid; the first valid one
     is the state. The id returned is the newest candidate whether valid or not: it is what ``publish``
     compares, so a newer comment of any kind with a marker stops a second run from extending an old state.
     """
@@ -196,7 +200,8 @@ def read_state(comments):
     invalid = []
     for item in candidates:
         try:
-            if item.get('updated_at') != item.get('created_at'):
+            if rd._instant(item.get('updated_at'), 'comment.updated_at') - rd._instant(
+                    item.get('created_at'), 'comment.created_at') > EDIT_TOLERANCE:
                 raise rd.InvalidInput('comment: edited after it was posted')
             return rd.read_marker(item['body']), (candidates[0]['id'] if candidates else None), invalid
         except rd.InvalidInput:
@@ -401,6 +406,8 @@ def build(github, now, *, first_run=False, detection_run=None, declaration=None,
             body = rd.compose(summary)
         except rd.InvalidInput as error:
             raise Refused(f'the body is not publishable: {error}') from None
+        if len(body.encode('utf-8')) > COMMENT_LIMIT:
+            raise Refused(f'the body is {len(body.encode("utf-8"))} bytes, over what one comment holds ({COMMENT_LIMIT})')
         plan.update(body_sha256=_digest(body), bytes=len(body.encode('utf-8')), dia=summary['dia'],
                     avisar=summary['avisar'], avisos=len(summary['avisos']))
         (out / 'body.md').write_text(body, encoding='utf-8')
