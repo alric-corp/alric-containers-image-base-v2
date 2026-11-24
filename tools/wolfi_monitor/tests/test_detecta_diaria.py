@@ -690,9 +690,17 @@ class OfficialSeverityTest(unittest.TestCase):
             for g in u['gatilhos_seletor']:
                 self.assertIn(g['regra'], ('72h', 'imediata'))
                 self.assertIn(g['prazo_72h'], ('VENCIDO', 'NAO_VENCIDO', 'INDETERMINADO'))
-        for g in unidade(reais({'dotnet-10': '2026-11-12T17:49:30Z'}), 'dotnet10')['gatilhos_seletor']:
-            self.assertIn(g['regra'], ('72h', 'imediata'))
-            self.assertIn(g['prazo_72h'], ('VENCIDO', 'NAO_VENCIDO', 'INDETERMINADO'))
+        import re
+        formato = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
+        resultado = reais({'dotnet-10': '2026-11-12T17:49:30Z'})
+        for u in resultado['unidades']:             # go1-25 brings the monitor's first_seen, with microseconds
+            for g in u.get('gatilhos_seletor', []):
+                self.assertIn(g['regra'], ('72h', 'imediata'))
+                self.assertIn(g['prazo_72h'], ('VENCIDO', 'NAO_VENCIDO', 'INDETERMINADO'))
+                for chave in ('inicio_mais_cedo', 'inicio_mais_tarde'):
+                    self.assertTrue(g[chave] is None or formato.fullmatch(g[chave]), g[chave])
+        remocao = [g for g in unidade(reais(), 'go1-25')['gatilhos_seletor'] if g['tipo'] == 'RECEITA_REMOVIDA']
+        self.assertEqual([g['inicio_mais_tarde'] for g in remocao], ['2026-11-19T10:39:11Z'])
 
     def test_the_go_stdlib_cases_with_the_real_records(self):
         u = unidade(reais(), 'go1-25')

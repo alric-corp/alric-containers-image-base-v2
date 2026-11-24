@@ -136,12 +136,19 @@ def contagem(tipo, inicio, agora, regra=None):
     else:
         estado = INDETERMINADO
     return {'tipo': tipo, 'regra': regra,
-            'inicio_mais_cedo': _iso(inicio.mais_cedo), 'inicio_mais_tarde': _iso(inicio.mais_tarde),
+            'inicio_mais_cedo': _iso(inicio.mais_cedo, 'baixo'), 'inicio_mais_tarde': _iso(inicio.mais_tarde, 'cima'),
             'base': inicio.base, 'agora': _iso(agora),
             'horas_min': None if horas_min is None else round(horas_min, 3),
             'horas_max': None if horas_max is None else round(horas_max, 3),
             'prazo_72h': estado, 'janela': _janela(regra, inicio)}
 
 
-def _iso(valor):
-    return None if valor is None else valor.isoformat().replace('+00:00', 'Z')
+def _iso(valor, sentido=None):
+    """``YYYY-MM-DDThh:mm:ssZ``, the form the consumers validate. A bound with a fraction of a second (the monitor's
+    ``first_seen`` has microseconds) is moved to the whole second **away from the interval it bounds**: the lower bound
+    down (``baixo``) and the upper bound up (``cima``), so the printed interval always contains the real one."""
+    if valor is None:
+        return None
+    if valor.microsecond:
+        valor = valor.replace(microsecond=0) + (timedelta(seconds=1) if sentido == 'cima' else timedelta(0))
+    return valor.isoformat().replace('+00:00', 'Z')

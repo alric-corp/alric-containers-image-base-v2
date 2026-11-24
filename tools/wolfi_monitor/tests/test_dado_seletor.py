@@ -139,6 +139,18 @@ class RuleAndWindowTest(unittest.TestCase):
                          ds.LIMITE_SUPERIOR)
         self.assertEqual(ds.contagem(ds.RECEITA_REMOVIDA, so_limite, at(self.AGORA))['janela'], ds.NAO_SE_APLICA)
 
+    def test_a_bound_with_microseconds_is_printed_in_whole_seconds_outside_the_interval(self):
+        inicio = ds.Inicio(at('2026-11-19T10:39:10.618398Z'), at('2026-11-19T11:00:00.000001Z'), 'x')
+        c = ds.contagem(ds.RECEITA_REMOVIDA, inicio, at(self.AGORA))
+        self.assertEqual((c['inicio_mais_cedo'], c['inicio_mais_tarde']), ('2026-11-19T10:39:10Z',
+                                                                          '2026-11-19T11:00:01Z'))
+        cima = ds.contagem(ds.RECEITA_REMOVIDA, ds.inicio_da_remocao(primeira_observacao='2026-11-19T10:39:10.618398Z'),
+                           at(self.AGORA))
+        self.assertEqual((cima['inicio_mais_cedo'], cima['inicio_mais_tarde']), (None, '2026-11-19T10:39:11Z'))
+        exato = ds.contagem(ds.RECEITA_REMOVIDA, ds.inicio_da_remocao('2026-11-12T17:49:30Z'), at(self.AGORA))
+        self.assertEqual((exato['inicio_mais_cedo'], exato['inicio_mais_tarde']),
+                         ('2026-11-12T17:49:30Z', '2026-11-12T17:49:30Z'))
+
     def test_without_a_start_nothing_is_invented(self):
         g = ds.sem_inicio(ds.CORRECAO_SO_NO_FORNECEDOR, 'release sem data', at(self.AGORA), '72h')
         self.assertEqual(g, {'tipo': ds.CORRECAO_SO_NO_FORNECEDOR, 'regra': '72h', 'inicio_mais_cedo': None,
