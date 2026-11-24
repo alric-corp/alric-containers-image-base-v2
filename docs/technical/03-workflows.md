@@ -27,6 +27,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
 | `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates) |
 | `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` e `schedule` (11:17 e 23:17 UTC) | `factory-v2-cycle-schedule` (próprio) | não | não (só lê o GitHub e grava o registro de decisão; não dispara nada) |
+| `resumo-diario.yml` | `Factory - Resumo diario do self-healing (manual)` | `workflow_dispatch` | `factory-v2-resumo-diario` (próprio) | não | não (só lê o GitHub e escreve um comentário na #214; seção 3.14) |
 
 **Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para seis
 workflows de DEV e de conformidade da tabela (eram sete até a retirada do `approve-dev.yml`, #219)
@@ -815,3 +816,32 @@ mutáveis, integrar PRs, promover releases, alterar IAM, permissões ou infraest
 `id-token`, role nem secret, e não despacha nada; um teste de contrato confere cada um. O custo estimado não é bloqueio.
 
 **Diagnóstico.** O resumo do run lista cada unidade com a decisão e o código; `cycle-schedule-decision.json` traz os dados.
+
+## 3.14 `resumo-diario.yml`: o resumo diário do self-healing na #214 (#220; D49)
+
+**Propósito.** Publica um comentário por dia na #214 com a tabela das unidades, a contagem dos 30 dias de cada achado sem
+correção em lugar nenhum e os avisos ao Owner (falha, leitura que falhou, achado com mais de 30 dias). Sem falha e sem os 30
+dias, o texto diz que não há aviso. A regra, o estado durável e as entradas estão em
+`docs/engineering/resumo-diario-self-healing.md`; aqui só o workflow.
+
+**Gatilho.** Só `workflow_dispatch` (D49, P3 a), na `develop`; o agendamento é do #179 e o cron não está ligado (o documento diz o
+que mudar para ligá-lo). O primeiro passo recusa qualquer outro evento.
+
+| Input | Obrigatório | Regra |
+| --- | --- | --- |
+| `sha` | sim | 40 hex minúsculos, igual ao `GITHUB_SHA` do run |
+| `first_run` | não (`false`) | `true` só para o primeiro resumo, quando não existe marcador de resumo anterior na #214; qualquer outro run recusa começar sem estado válido |
+| `detection_run` | não (vazio) | o id de um run do workflow produtor da detecção, no lugar do mais novo com sucesso |
+
+**Permissões e identidade.** Topo `contents: read`. Job: `actions: read`, `contents: read` e `issues: write`. Sem `id-token`,
+sem role, sem AWS, sem segredo e sem variável do repositório. O token vai só aos passos `build` (só GET) e `publish` (relê os
+comentários, posta e lê o comentário de volta); ambos rodam o script do commit conferido, isolado. A função `daily_summary` da
+matriz de identidades não precisa de classe alguma da role. Grupo de concorrência próprio, sem cancelar em andamento.
+
+**Artifact.** `resumo-diario-record-r<run>-a<tentativa>` (90 dias): o corpo, `plan.json` e `record.json` do run, só diagnóstico.
+O estado da contagem **não** está no artifact: está no marcador do comentário publicado.
+
+**Saídas do script e diagnóstico.** 0 feito (inclui "nada novo"), 2 entrada ou guarda recusados, 3 leitura dos comentários
+falhou, 4 nenhum estado válido e não é a primeira execução, 5 existe estado mais novo, 6 a leitura de volta difere. Hoje o produtor
+da detecção não existe no repositório: o resumo do dia sai como `DETECCAO_INDISPONIVEL`, com a contagem retida e um aviso de
+leitura.
