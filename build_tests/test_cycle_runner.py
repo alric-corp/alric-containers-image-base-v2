@@ -3413,6 +3413,19 @@ class RetryTests(ResumeCase):
         self.assertGreaterEqual(len(jobs), 2)    # the read-back of the run and the read of the evidence
         self.assertEqual([path for path in reads if '/logs' in path or 'annotations' in path or 'check-runs' in path], [])
 
+    def test_the_evidence_is_read_once_per_run_and_never_reused_for_another_run(self):
+        github = FakeGitHub()
+        with tempfile.TemporaryDirectory() as tmp:
+            cycle = make_cycle(github, ('alpha',), tmp)
+        cycle._writers = []
+        for number, conclusion, code in ((1, 'timed_out', 'TIMEOUT'), (2, 'failure', None), (3, 'timed_out', 'TIMEOUT')):
+            run = add_run(github, 45200000300 + number, 'consumer-smoke-dev.yml', 'x', SHA, time_text(-5), conclusion)
+            observation = {'run': {'id': run['id'], 'run_attempt': 1}, 'conclusion': conclusion}
+            before = len(github.reads)
+            self.assertEqual(cycle.failure_code('consumer_smoke', observation), code)
+            self.assertEqual(cycle.failure_code('consumer_smoke', observation), code)
+            self.assertEqual(len(github.reads) - before, 1)   # the second question is answered from what was read
+
     def test_the_decision_names_the_steps_that_did_not_succeed_and_nothing_else_of_the_jobs(self):
         github, one = self.failed_once('sign-dev.yml', 'cancelled', shape=writer_cancelled_mid_step)
         record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())

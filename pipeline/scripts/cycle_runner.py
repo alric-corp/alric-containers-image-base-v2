@@ -1546,10 +1546,10 @@ class Cycle:
                 if item.get('run_id') is not None:
                     runs.append({'run_id': item['run_id'], 'workflow': entry['workflow'], 'cycle': self.window,
                                  'unit': '+'.join(entry['units'])})
+        # the earlier cycle runs of the window; this run is not among them (it is in progress: its job has not ended)
         for link in (self.record.get('resumed_from') or {}).get('chain') or ():
-            if str(link.get('run_id')) != str(self.run_id):   # this run is in progress: its job has not ended
-                runs.append({'run_id': link['run_id'], 'workflow': WORKFLOW_FILE, 'cycle': self.window,
-                             'unit': '+'.join(self.names)})
+            runs.append({'run_id': link['run_id'], 'workflow': WORKFLOW_FILE, 'cycle': self.window,
+                         'unit': '+'.join(self.names)})
         try:
             measurement = cycle_finops.measure(self._listing, self.repository, runs)
         except Exception as error:   # a report of consumption must never stop or change a cycle
