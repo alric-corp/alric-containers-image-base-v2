@@ -772,7 +772,7 @@ Esta seção **acrescenta**. O documento continua sendo a proposta de 2026-11-01
 | Ponto | Requisito | Onde |
 | --- | --- | --- |
 | 1. `op_id` e veto `FAILED` sobrevivem à expiração dos recibos | identidade não reutilizável e veto duráveis fora da janela, ou contrato alterado antes de expirar; estado intermediário da expiração não torna a unidade ilegível (ponto adicional achado na leitura do código) | CL-10 §14.4; KI-28 §9.2 |
-| 2. Elegibilidade de recibos, evidências, aprovações e planos | sinal escrito e lido de volta pela promoção e pelo recovery, só depois de a release sair da janela das três; ausente ou inconsistente é fail-closed; `v2/HOM/state/` e o Terraform State fora | CL-10 §14.3 e §14.5; KI-28 §9.3 |
+| 2. Elegibilidade de recibos, evidências, aprovações e planos | sinal gravado e lido de volta, consumido pela promoção e pelo recovery, só depois de a release sair da janela de retenção das três; ausente ou inconsistente é fail-closed; `v2/HOM/state/` e o Terraform State fora | CL-10 §14.3 e §14.5; KI-28 §9.3 |
 | 3. Autoridade da lifecycle S3 | reconciliar a autoridade externa existente, sem criar role nem recurso e sem remover o controle de forma ampla | CL-10 §14.6 |
 | 4. ECR e recovery | identidade de promoção bem-sucedida e marca que acompanha a closure inteira; contagem e data não bastam; preview e contraprovas com closures de tamanhos diferentes | CL-13 §15; KI-28 §9.4 |
 | 5. RD-07(a) e RD-08(a) | Object Lock desabilitado e sem KMS; preservar versionamento, CAS, create-once, Deny e testes; não chamar de WORM | CL-10 §14.7 |

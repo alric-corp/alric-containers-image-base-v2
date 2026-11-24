@@ -149,7 +149,7 @@ políticas de `FAILED` (recovery)"), que **continua pendente com o owner**.
 
 - **Emenda de 2026-11-24.** O veto e a não reutilização do `op_id` acima dependem de o
   recibo existir no histórico. Com expiração dos recibos de HOM, isso passa a exigir
-  durabilidade fora da janela (requisito R-1, CL-10 §14.4; §9.2 deste documento): **superado
+  durabilidade fora da janela de retenção (requisito R-1, CL-10 §14.4; §9.2 deste documento): **superado
   por §9.2** onde se supõe que o recibo nunca some. A decisão P1 segue pendente.
 
 ### 2.2 P2 — `FAILED(HOLDS)` no A2-05
@@ -242,7 +242,7 @@ v2 de >1 operação, a ausência de `source_op` recusa o plano; com uma só oper
 `source_op` é dispensável. **Fonte:** CL-05A §3.
 
 **Emenda de 2026-11-24.** A distinção entre operações por `source_op` lê o histórico da
-unidade; com expiração, o histórico deixa de conter as operações fora da janela e o
+unidade; com expiração, o histórico deixa de conter as operações fora da janela de retenção e o
 estado intermediário da expiração não pode tornar a unidade ilegível (§9.2).
 
 ### 3.4 Re-scan e trust `[C]`
@@ -493,7 +493,7 @@ campos do Project (Issue #43 §5; pedido, "Fora do escopo").
 
 Esta seção **acrescenta**. Nenhum texto anterior foi apagado. As marcas são as do início do documento: `[OWNER]` decisão nominal do Owner; `[P]` proposta; `[A]` adiado. Continua sendo análise e contrato de requisito: **não implementa, não executa, não autoriza AWS** e não escolhe o mecanismo, que é da implementação (a infraestrutura na #41, a promoção e o recovery na #42).
 
-**Fonte.** Decisões do Owner de 2026-11-24 (RD-02(b), RD-06(b), RD-07(a), RD-08(a)), transcritas pela coordenação na #41, comentário 7122082119; pontos de emenda do Codex, 7123062986 e 7123063019. O detalhe de S3 está na CL-10 §14 e o de ECR na CL-13 §15; este §9 diz o que o **recovery** exige deles.
+**Fonte.** Decisões do Owner de 2026-11-24 (RD-02(b), RD-06(b), RD-07(a)), transcritas pela coordenação na #41, comentário 7122082119, que mantém a RD-08(a) de 2026-11-23 (7113629036); pontos de emenda do Codex, 7123062986 e 7123063019. O detalhe de S3 está na CL-10 §14 e o de ECR na CL-13 §15; este §9 diz o que o **recovery** exige deles.
 
 ### 9.1 A janela de retenção de HOM `[OWNER]`
 
@@ -513,7 +513,7 @@ O §2.1 e o §3.3 descrevem o veto `FAILED` e o `op_id` como efeito de o recibo 
 
 ### 9.3 Registros que o recovery lê antes de expirar `[OWNER]` (requisito)
 
-Para cada release da janela de retenção, o recovery precisa, no mínimo, do recibo `PROMOTED` de cada unidade (A2-16), da aprovação, do plano de cópia e das evidências obrigatórias. Idade isolada não os preserva. Vale o **sinal de elegibilidade** da CL-10 §14.5: escrito e lido de volta pela promoção, só depois de a release sair da janela de retenção das três; **sinal ausente, ilegível ou inconsistente é fail-closed e nada expira**. O recovery lê o mesmo sinal e **recusa** o alvo cujos registros obrigatórios faltem, com causa nomeada.
+Para cada release da janela de retenção, o recovery de HOM passa a exigir (requisito desta emenda, não descrição do que `recovery_target` lê hoje), no mínimo, o recibo `PROMOTED` de cada unidade (A2-16), o registro da release, a aprovação, o plano de cópia e as evidências obrigatórias. O registro da release (`v2/HOM/releases/`) fica fora da lifecycle (CL-10 §14.3). Idade isolada não os preserva. Vale o **sinal de elegibilidade** da CL-10 §14.5: gravado e lido de volta, só depois de a release sair da janela de retenção das três; **sinal ausente, ilegível ou inconsistente é fail-closed e nada expira**. O recovery lê o mesmo sinal e **recusa** o alvo cujos registros obrigatórios faltem, com causa nomeada.
 
 Ficam fora da lifecycle, e portanto sempre disponíveis ao recovery: `v2/HOM/state/` (estado corrente e `promotion-lock.json`) e o bucket do Terraform State.
 
