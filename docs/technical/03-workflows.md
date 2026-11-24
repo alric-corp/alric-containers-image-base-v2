@@ -652,15 +652,31 @@ não do script.
 
 **A tabela dos bloqueios estruturais, por par (corte 3c-1c).** `NO_BASELINE`, `BASELINE_EXPIRED` e `ROUTE_GATE_REFUSED` só são
 estruturais (verde, sem efeito) para os **pares (unidade, código) conhecidos**, numa tabela fechada, versionada e revisável em PR:
-`pipeline/cycle-schedule-structural.json` (fora de `policies/`, que é um conjunto fechado). Hoje: `NO_BASELINE` para go1-25,
-go1-26, java21, java25, nodejs24 e python3-14; `ROUTE_GATE_REFUSED` para dotnet10 e nodejs22 (o estado lido no run 45316504262 e
-conferido por GET: os sete runs de `cycle-dev.yml` são todos da python3-13). Um par fora da tabela (uma unidade nova, ou uma
+`pipeline/cycle-schedule-structural.json` (fora de `policies/`, que é um conjunto fechado). Hoje: `NO_BASELINE` para dotnet10,
+go1-25, go1-26, java21, java25, nodejs22, nodejs24 e python3-14 (conferido por GET: os sete runs de `cycle-dev.yml` são todos da
+python3-13). `ROUTE_GATE_REFUSED` de dotnet10 e nodejs22, que a tabela tinha até o run 45338603924, saiu porque a causa foi resolvida
+(a declaração de origens abaixo); as duas unidades passam para o bloqueio seguinte, `NO_BASELINE`, e um par da tabela que passou para
+outro bloqueio estrutural é informado em `structural_cleared`. Um par fora da tabela (uma unidade nova, ou uma
 linha de base que venceu) é `HOLD` indeterminado `STRUCTURAL_PAIR_UNKNOWN`, com o par (`pair_code`): run **vermelho**, para uma
 pessoa olhar e, se for o caso, acrescentar o par por PR. Uma tabela ausente, ilegível, com chave duplicada ou fora da forma
 fechada (chaves exatas, código da lista fechada, pares únicos e em ordem) é `HOLD` `STRUCTURAL_TABLE_NOT_READ`, e nada é estrutural.
 Um par da tabela cuja unidade passou do bloqueio é informado (`structural_cleared`, e um `::notice::` pedindo para tirar o par),
 sem erro; os pares de unidades que o run não avaliou ficam à parte (`structural_not_evaluated`). A tabela e o sha256 dela entram no
 registro (`structural_table`); um teste fixa o conteúdo e o hash, de modo que qualquer edição da tabela é uma edição revisada.
+
+**As origens aprovadas do gate de rota (#239, D59 §7).** O gate de rota do #216 (`route_select.classify`) lê uma declaração da origem
+do runtime de cada unidade e a confere contra as receitas; sem ela, uma unidade cujas receitas usam pacotes da Factory (uma rota) é
+recusada como "declarada wolfi" (`ROUTE_GATE_REFUSED`). A declaração é `pipeline/route-origins.json` (o formato do `route_select`,
+fora de `policies/`): hoje `dotnet10` (`factory-aspnet-10`, `factory-dotnet-10-sdk`) e `nodejs22` (`image-base-nodejs-22`), o que a
+D42 manda espelhar. O workflow a passa com `--origins "$GITHUB_WORKSPACE/pipeline/route-origins.json"` e o evento `schedule` lê
+**exatamente esse arquivo, do próprio commit, e nenhum outro** (o script recusa, com saída 2, outro arquivo, uma cópia dos mesmos
+bytes em outro caminho, um link ou a ausência da opção). A declaração sozinha não é aprovação: `pipeline/route-origins-evidence.json`,
+ligado a ela pelo SHA-256, traz, por unidade em rota, as decisões do Owner que a aprovam (id, comentário e, quando publicado, o
+SHA-256 do texto literal), a entrega integrada (item, PR, SHA integrado, revisão e aceite) e a release real que a rota construiu ou,
+em palavras, por que não há (a nodejs22 não tem release real: a rota está integrada e com gate, e os quatro artefatos do candidato
+ficaram `REJECT`). Evidência ilegível, de outra declaração ou fora da forma fechada é `HOLD` `ORIGINS_EVIDENCE_NOT_READ`, e cada
+unidade em rota fica `ROUTE_ORIGIN_NO_EVIDENCE` (indeterminado, vermelho): a origem foi declarada, não aprovada. O registro traz a
+declaração, o hash e a evidência de cada rota (`origins` e `route.evidence`).
 
 **Uma decisão por unidade, quatro valores.** `NO_CHANGE` (nada que a unidade usa mudou desde o último ciclo completo: sem build,
 sem promoção; o registro diz o que isso prova e o que não prova); `ELIGIBLE` (com a razão e a chave de deduplicação
