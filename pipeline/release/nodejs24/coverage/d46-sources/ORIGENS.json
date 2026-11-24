@@ -1,0 +1,562 @@
+{
+  "aliases.json": {
+    "captured_at": null,
+    "cut": "identifier -> CVE, with the URL and SHA-256 of each record read",
+    "original_sha256": null,
+    "url": "https://api.github.com/advisories and https://api.osv.dev/v1/vulns"
+  },
+  "cna/CVE-2018-25032.json": {
+    "captured_at": "2026-11-24T05:35:01Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "be29c42b5241afa21d4084ca4c4daaa820a218f9a2a465269bf558c0e9361496",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2018-25032"
+  },
+  "cna/CVE-2020-8927.json": {
+    "captured_at": "2026-11-24T05:35:02Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "a07f66c7e1eecad1aec5a6dee0824c0bcb362ad47829e6513aeedf543fffc3bc",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2020-8927"
+  },
+  "cna/CVE-2022-37434.json": {
+    "captured_at": "2026-11-24T05:35:02Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "7217df6b154537b22c3b5ec73944d246a32e3872cb6d1c8dc2fc70b0aa5a6133",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2022-37434"
+  },
+  "cna/CVE-2023-31124.json": {
+    "captured_at": "2026-11-24T05:35:03Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "0b89ba02069d18521f5f10e8bb1bb8dae3944589c0c5bca4940ae89ecb462d08",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2023-31124"
+  },
+  "cna/CVE-2023-31130.json": {
+    "captured_at": "2026-11-24T05:35:03Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "3d2d78698ea7895b88ae0b3f640dad14aa417a0b716631364262dcd1f2a40c43",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2023-31130"
+  },
+  "cna/CVE-2023-31147.json": {
+    "captured_at": "2026-11-24T05:35:04Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "cc3ff501d494d6b227ce777d195c86a9b8af983f69e99a28a4278514dd8e2481",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2023-31147"
+  },
+  "cna/CVE-2023-32067.json": {
+    "captured_at": "2026-11-24T05:35:04Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "00598987e4a3460dac0d81d366b59bb21ee07f07daea70481c18327c16f6597f",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2023-32067"
+  },
+  "cna/CVE-2023-44487.json": {
+    "captured_at": "2026-11-24T05:35:05Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "36252377939960feaf18cdd80e797c07fa07af15d6d7d1691c80c053bc0a3e51",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2023-44487"
+  },
+  "cna/CVE-2023-45853.json": {
+    "captured_at": "2026-11-24T05:35:06Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "5b53891b380d12321c0e7575c4c44f07daee4d472ce8121caed8a9a76712edfc",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2023-45853"
+  },
+  "cna/CVE-2024-24806.json": {
+    "captured_at": "2026-11-24T05:35:06Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "e115343a3bddedad6e04c12f66edd9d2f1f1807ff4ffe5f74a95768a715ee01f",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2024-24806"
+  },
+  "cna/CVE-2024-25629.json": {
+    "captured_at": "2026-11-24T05:35:07Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "a02fd6e2f13029a5ee6c58ebd9079f407b086597267d9c70188a514fb219ab7c",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2024-25629"
+  },
+  "cna/CVE-2024-28182.json": {
+    "captured_at": "2026-11-24T05:35:07Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "d66b8f49becbde4df543d87f014d9720cb8030f74aafaea17163888b03e5c938",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2024-28182"
+  },
+  "cna/CVE-2025-55130.json": {
+    "captured_at": "2026-11-24T05:35:08Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "dec45f0552dbd2312a7b4f5fff828e7a964b7b69c6bb03c108ff0fa53371cf9f",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2025-55130"
+  },
+  "cna/CVE-2025-55131.json": {
+    "captured_at": "2026-11-24T05:35:08Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "0dbf0e915afd8520412871e0991ce6ab8a2aa9dcca8e2d321bacd41c8292deee",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2025-55131"
+  },
+  "cna/CVE-2025-55132.json": {
+    "captured_at": "2026-11-24T05:35:09Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "14a11b9b7ffeca02a85cb5e3b4cd0d77191909679ce3d144f20d0a3a46294ec2",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2025-55132"
+  },
+  "cna/CVE-2025-59464.json": {
+    "captured_at": "2026-11-24T05:35:09Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "a085ef0a1800be52f630961e1ef6db4c7af5b9548f20bf2350175864cc7e828c",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2025-59464"
+  },
+  "cna/CVE-2025-59465.json": {
+    "captured_at": "2026-11-24T05:35:10Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "f9002d9c32618053b7cc88cc8d03059cb8abbdc1b2d61bfd5b21c596fd28480a",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2025-59465"
+  },
+  "cna/CVE-2025-59466.json": {
+    "captured_at": "2026-11-24T05:35:10Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "18c136d32ac40030251dca847993cc78f1193a069a71a9e938066e2d85259f95",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2025-59466"
+  },
+  "cna/CVE-2026-105481.json": {
+    "captured_at": "2026-11-24T05:35:11Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "6408cae79204c62f2a340b4b48250610303f3bb448b1da332220e036dccc7ec3",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-105481"
+  },
+  "cna/CVE-2026-105482.json": {
+    "captured_at": "2026-11-24T05:35:12Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "71922aa75f07f97731e36a039108dfeb8e1b7f5d43fc5655ecb6237f030dfdcb",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-105482"
+  },
+  "cna/CVE-2026-105483.json": {
+    "captured_at": "2026-11-24T05:35:12Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "fb72c2834dd42a7c1ddca0ebb4b3a0d16be4135777248d63a4ff5794f6dcfec7",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-105483"
+  },
+  "cna/CVE-2026-106069.json": {
+    "captured_at": "2026-11-24T05:35:13Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "a4cede9976e32783fa012b801551e0e60f24056edd7122dcf79896b1153e4261",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-106069"
+  },
+  "cna/CVE-2026-106072.json": {
+    "captured_at": "2026-11-24T05:35:13Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "ecc7f9b6e1ece05c0908601fe885957b915bace84a55d14dae2edb8709aaaf82",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-106072"
+  },
+  "cna/CVE-2026-106073.json": {
+    "captured_at": "2026-11-24T05:35:14Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "c82404295e7f4e95e86dc55384ece2b1fab6c6b8911c035f6e67dbfa1549e690",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-106073"
+  },
+  "cna/CVE-2026-106074.json": {
+    "captured_at": "2026-11-24T05:35:14Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "a827dfe329ef9c4023aa2e1301f8e86f32c63150f6738af95e19dc78cd57d707",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-106074"
+  },
+  "cna/CVE-2026-111497.json": {
+    "captured_at": "2026-11-24T05:35:16Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "4ba8c74b64f0f5727c40152b7c1761209f4d129aab8e54b18c10ef100baa0fa5",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-111497"
+  },
+  "cna/CVE-2026-123863.json": {
+    "captured_at": "2026-11-24T05:35:16Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "dc6075abc1f588511f8c626639bf38c420ec33a5f856e2a898c11d183e1663e9",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-123863"
+  },
+  "cna/CVE-2026-14456.json": {
+    "captured_at": "2026-11-24T05:35:18Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "acda09c2f9b5a86543a38b4022473089cf67f20f1b5e3652dc158752d3bfa5ca",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-14456"
+  },
+  "cna/CVE-2026-14457.json": {
+    "captured_at": "2026-11-24T05:35:18Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "a119581283d693260d3f9d3c556f6fd58a03bae4db6d89cdbb2d42b86aa97aa1",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-14457"
+  },
+  "cna/CVE-2026-18798.json": {
+    "captured_at": "2026-11-24T05:35:19Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "2323c4db2a0e3f36bd080763344ef6f69bd863cbcec2bb03c7b74e72f9328615",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-18798"
+  },
+  "cna/CVE-2026-21636.json": {
+    "captured_at": "2026-11-24T05:35:19Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "aab729cedc9b3c90bbfbe7d0cc614561791312fa8eca0af7a166cd9399e1c151",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-21636"
+  },
+  "cna/CVE-2026-21637.json": {
+    "captured_at": "2026-11-24T05:35:20Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "bb43776059945a331a04347ea898f54bc0f384d7db63a795349eaac54324c769",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-21637"
+  },
+  "cna/CVE-2026-22184.json": {
+    "captured_at": "2026-11-24T05:35:20Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "5aa9c88df16d888afcc60c700a63b5d036bb1b1520171c18e2e3b8275bd5ab38",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-22184"
+  },
+  "cna/CVE-2026-27171.json": {
+    "captured_at": "2026-11-24T05:35:21Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "1984bf5a89911c54d2a022af3324b85c61d60c1882a90fdaf0f7bf72cc1ae952",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-27171"
+  },
+  "cna/CVE-2026-34180.json": {
+    "captured_at": "2026-11-24T05:35:21Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "a017074cea3f343d94ddb912350d408799f8ac7b1ca3615cb8916e4c609070bf",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-34180"
+  },
+  "cna/CVE-2026-34181.json": {
+    "captured_at": "2026-11-24T05:35:22Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "a8a48e1a4683bc14dd6c53925a0d2c1be6b0568e8bc2d061922cf532182879fe",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-34181"
+  },
+  "cna/CVE-2026-34182.json": {
+    "captured_at": "2026-11-24T05:35:22Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "c5cfcec115a252da8b275d0c4e44f5da25778987c50cbce679298277c19cdaa8",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-34182"
+  },
+  "cna/CVE-2026-34183.json": {
+    "captured_at": "2026-11-24T05:35:23Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "8a0147de4cc1c63860a056fb4b0ee2bea3362d8d300b503b4c538efd1147961e",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-34183"
+  },
+  "cna/CVE-2026-35188.json": {
+    "captured_at": "2026-11-24T05:35:24Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "eb366aaccfa930783a3da769eda09401dd896158504c217a9762df9aac3a781b",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-35188"
+  },
+  "cna/CVE-2026-35189.json": {
+    "captured_at": "2026-11-24T05:35:24Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "110bcd21a537a59b0e5eec89f316821bb46db9f2c655b1c9551136482832d7cd",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-35189"
+  },
+  "cna/CVE-2026-35191.json": {
+    "captured_at": "2026-11-24T05:35:25Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "1d529bde9f5a4bd2d3d89faaacdff4b3b46d51d7f2256a70e8b1eb4beb6d2e6e",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-35191"
+  },
+  "cna/CVE-2026-42764.json": {
+    "captured_at": "2026-11-24T05:35:26Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "fbbc197dea136a25cdcc060273b2dd1b21e05a0dd7d7cc782dffce57b580ca62",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42764"
+  },
+  "cna/CVE-2026-42765.json": {
+    "captured_at": "2026-11-24T05:35:26Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "5d13dd492477e159917577de7b6eab3fe348cc54a32ab1cfdec1d9b0bc9fa9b6",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42765"
+  },
+  "cna/CVE-2026-42766.json": {
+    "captured_at": "2026-11-24T05:35:27Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "c5a5f979210b6dee2ea2001628284d42af973de4a9eed19e39a22a35d50563ac",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42766"
+  },
+  "cna/CVE-2026-42767.json": {
+    "captured_at": "2026-11-24T05:35:27Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "6f616c60b539b3e18baf8c2b499e5a6171ecf76cb8ff472aae2783fcc2978703",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42767"
+  },
+  "cna/CVE-2026-42768.json": {
+    "captured_at": "2026-11-24T05:35:28Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "a93bcbefe88ea3b8b09abfe0a94014980c6aaa83fc676f38899bf0fef52fa04b",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42768"
+  },
+  "cna/CVE-2026-42769.json": {
+    "captured_at": "2026-11-24T05:35:28Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "2ffa9bd1566eb36b1896b4fc1e3ea1b78f358183774c52d9e98e32c887c49ae1",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42769"
+  },
+  "cna/CVE-2026-42770.json": {
+    "captured_at": "2026-11-24T05:35:29Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "407ac50432112040d3d9d5cddd40a159ece16952cb28e63a03cd8ebe64f98070",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42770"
+  },
+  "cna/CVE-2026-42771.json": {
+    "captured_at": "2026-11-24T05:35:29Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "25246fe00823d97af6ac8064aba1347e424a775760e21812601e3c3996d5f7d9",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42771"
+  },
+  "cna/CVE-2026-42772.json": {
+    "captured_at": "2026-11-24T05:35:30Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "3f47e3d4622dbd13be81d662b268ab5a6d6f3f7863c14b0e5e8a47c8ce46c347",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42772"
+  },
+  "cna/CVE-2026-45445.json": {
+    "captured_at": "2026-11-24T05:35:30Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "be1faddd08abd49643e737d77146c46af87c267eb61ebf304ebab8c33978f3fd",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-45445"
+  },
+  "cna/CVE-2026-45446.json": {
+    "captured_at": "2026-11-24T05:35:31Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "1cda374bb65fd41a62320bc013aeb874ae8a7243e45133d69c19945b66725366",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-45446"
+  },
+  "cna/CVE-2026-45447.json": {
+    "captured_at": "2026-11-24T05:35:32Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "5256089181392431234457dc2b6563554d3422bd36cf6c16c497e6baae668c66",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-45447"
+  },
+  "cna/CVE-2026-54872.json": {
+    "captured_at": "2026-11-24T05:35:32Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "51848b3721f4ae6d664ed7b40761c8fa5532dd0b250f4c2d67261585002a939d",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-54872"
+  },
+  "cna/CVE-2026-54873.json": {
+    "captured_at": "2026-11-24T05:35:33Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "7110785dc3b27a2800b0ab978af29eecd430a57a19ed6ec4dbb98b09a9d4249b",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-54873"
+  },
+  "cna/CVE-2026-54874.json": {
+    "captured_at": "2026-11-24T05:35:33Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "020560091026a2ec920be9caec817420ff4be9edb210167c657683c95684d6ef",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-54874"
+  },
+  "cna/CVE-2026-54875.json": {
+    "captured_at": "2026-11-24T05:35:34Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "9d0aa6a2ca95f5be69f732ee28c92ac9ed6d8406a6a1a15848e1285cfb98cc9e",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-54875"
+  },
+  "cna/CVE-2026-54876.json": {
+    "captured_at": "2026-11-24T05:35:34Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "9973fab3cc366381da594cb949e88569ab9cc9e01240a38af2095b78dee1148b",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-54876"
+  },
+  "cna/CVE-2026-56850.json": {
+    "captured_at": "2026-11-24T05:35:35Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "694f893289b4f500313e04a67b05f293e2f7e4389e4a426b9caff62a8d30d603",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-56850"
+  },
+  "cna/CVE-2026-58055.json": {
+    "captured_at": "2026-11-24T05:35:35Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "65f18ee89ead7105495536f536d06a547fed2755b31bf66b572c8fa262412d8d",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-58055"
+  },
+  "cna/CVE-2026-63072.json": {
+    "captured_at": "2026-11-24T05:35:36Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "ce14d52b1d9a41567e97f9f115260f55db59653357a313b3f6a265d07c5ac291",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-63072"
+  },
+  "cna/CVE-2026-63073.json": {
+    "captured_at": "2026-11-24T05:35:36Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "0d9e6a0a232c77d464ab8405c5b0021316182ff2f0510227914a127c10217e59",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-63073"
+  },
+  "cna/CVE-2026-63074.json": {
+    "captured_at": "2026-11-24T05:35:37Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "53b5aa496b1bcae4a10d5d6a5b2f8d9d15cbe19373353d1ea7563e7c9d16fed9",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-63074"
+  },
+  "cna/CVE-2026-63075.json": {
+    "captured_at": "2026-11-24T05:35:38Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "a0a0385d09c04b2274399e3238e2cd9d24c8a0dccef7293cd0718b6de4f395fd",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-63075"
+  },
+  "cna/CVE-2026-63076.json": {
+    "captured_at": "2026-11-24T05:35:38Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "4992c59ff08694e008339a5dfbfa82879160520b26b5ffe88443109b3800f359",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-63076"
+  },
+  "cna/CVE-2026-72897.json": {
+    "captured_at": "2026-11-24T05:35:39Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "71fea16a5020d4202fda595579a2856dee6bdb600b550a31b9953a70bb801e45",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-72897"
+  },
+  "cna/CVE-2026-7383.json": {
+    "captured_at": "2026-11-24T05:35:39Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "a8050719862534f55907efa5a02db841d67d07d149bf8fc9dc759f74812e23f6",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-7383"
+  },
+  "cna/CVE-2026-75803.json": {
+    "captured_at": "2026-11-24T05:35:40Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "a578298c26afe41be6d723855bf543d0f3219f1b62ac66e59e193e91160d6359",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-75803"
+  },
+  "cna/CVE-2026-75804.json": {
+    "captured_at": "2026-11-24T05:35:40Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "baf6eb1afc504676a15c0fd52bc51586832ac135333bc4d951f70879d90bca23",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-75804"
+  },
+  "cna/CVE-2026-75805.json": {
+    "captured_at": "2026-11-24T05:35:41Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "a2fb351b99ad3791ab051b03bc89a21d0d872ef3c0a2d7d61ce6cf75527d80c9",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-75805"
+  },
+  "cna/CVE-2026-75806.json": {
+    "captured_at": "2026-11-24T05:35:41Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "93f98c45cba78ce8f8bdd8dc43ae45b9e08b54b08d3c19e05434a8a177fd0601",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-75806"
+  },
+  "cna/CVE-2026-77696.json": {
+    "captured_at": "2026-11-24T05:35:42Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "faa4e5eebf3edc42cb22128f5c14d29dd0b6f9438657d619b9fd6d8e81462029",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-77696"
+  },
+  "cna/CVE-2026-84782.json": {
+    "captured_at": "2026-11-24T05:35:42Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "2ae060bacd620c0b8ed1c2e47cac884c1c51f0207fd1e7fdf0aaf4f309c0d84f",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-84782"
+  },
+  "cna/CVE-2026-84783.json": {
+    "captured_at": "2026-11-24T05:35:43Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "0c149e4fedde4912f0d28938f49727d318fff73f6e27334363b4821ad5c14da5",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-84783"
+  },
+  "cna/CVE-2026-84784.json": {
+    "captured_at": "2026-11-24T05:35:44Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "57d238db7f8e053e216b891a6b96382a24c8f80cb6339dfb97832e7ec1208044",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-84784"
+  },
+  "cna/CVE-2026-85091.json": {
+    "captured_at": "2026-11-24T05:35:44Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "775f89392e2264591bdacae71f99ab9c8b43c54ebcb9e01f9f2371cfb61af9c6",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-85091"
+  },
+  "cna/CVE-2026-9076.json": {
+    "captured_at": "2026-11-24T05:35:46Z",
+    "cut": "cveMetadata (id, state, assigner, published) and containers.cna.affected",
+    "original_sha256": "f81bf5589f798b5601982e36c88f93da764351e539f65dcf6e06e64dd2b662a5",
+    "url": "https://cveawg.mitre.org/api/cve/CVE-2026-9076"
+  },
+  "node-v24.22.3/deps/v8/third_party/zlib/README.chromium": {
+    "captured_at": "2026-11-24T05:37:57Z",
+    "cut": "full file",
+    "original_sha256": "b17ee60e7fb8a48e8d877109b81bfecb63e497b15f43c40d180148a75795b697",
+    "url": "https://raw.githubusercontent.com/nodejs/node/v24.22.3/deps/v8/third_party/zlib/README.chromium"
+  },
+  "node-v24.22.3/deps/v8/third_party/zlib/crc32.c": {
+    "captured_at": "2026-11-24T05:37:57Z",
+    "cut": "full file",
+    "original_sha256": "95d5b6dcb855ef71d84688c16c3238ae7d2a37f01c1c5a842907d707da9a846f",
+    "url": "https://raw.githubusercontent.com/nodejs/node/v24.22.3/deps/v8/third_party/zlib/crc32.c"
+  },
+  "node-v24.22.3/deps/v8/third_party/zlib/gzwrite.c": {
+    "captured_at": "2026-11-24T05:37:56Z",
+    "cut": "full file",
+    "original_sha256": "469b1e58932ea11bdda2a153f6655f7b3c13254240fae157181b49ed1bc93b47",
+    "url": "https://raw.githubusercontent.com/nodejs/node/v24.22.3/deps/v8/third_party/zlib/gzwrite.c"
+  },
+  "node-v24.22.3/deps/zlib/BUILD.gn": {
+    "captured_at": "2026-11-24T05:38:22Z",
+    "cut": "full file",
+    "original_sha256": "d76982254eab7f1d0412a50859c1c516e40d2a54149c2b16289beb21f8059649",
+    "url": "https://raw.githubusercontent.com/nodejs/node/v24.22.3/deps/zlib/BUILD.gn"
+  },
+  "node-v24.22.3/deps/zlib/README.chromium": {
+    "captured_at": "2026-11-24T05:37:57Z",
+    "cut": "full file",
+    "original_sha256": "18f3b809738eb94ac818546ca8a67563691697aecaa77f052610264dee8ba5b7",
+    "url": "https://raw.githubusercontent.com/nodejs/node/v24.22.3/deps/zlib/README.chromium"
+  },
+  "node-v24.22.3/deps/zlib/crc32.c": {
+    "captured_at": "2026-11-24T05:37:56Z",
+    "cut": "full file",
+    "original_sha256": "ca8594f9f859dcc1264ef0e26b052d09f8db2b5b9e16b3a58c687d2878ded901",
+    "url": "https://raw.githubusercontent.com/nodejs/node/v24.22.3/deps/zlib/crc32.c"
+  },
+  "node-v24.22.3/deps/zlib/gzwrite.c": {
+    "captured_at": "2026-11-24T05:37:55Z",
+    "cut": "full file",
+    "original_sha256": "2ce783294c688330c716bfe106f43167d3dae5be84994176bc304d205d4f5b04",
+    "url": "https://raw.githubusercontent.com/nodejs/node/v24.22.3/deps/zlib/gzwrite.c"
+  },
+  "node-v24.22.3/tools/v8_gypfiles/v8.gyp": {
+    "captured_at": "2026-11-24T05:37:56Z",
+    "cut": "full file",
+    "original_sha256": "7874211f71530098ad8220db00a111f33183732d7500335c7cc362937e1c3209",
+    "url": "https://raw.githubusercontent.com/nodejs/node/v24.22.3/tools/v8_gypfiles/v8.gyp"
+  },
+  "nodejs/security-wg-core.json": {
+    "captured_at": "2026-11-24T05:33:46Z",
+    "cut": "the entries that name a CVE of the closure",
+    "original_sha256": "f828e1488a638b970e88cc3e9993d34a8fb1fc02bd5e160b8ced2df99016d217",
+    "url": "https://raw.githubusercontent.com/nodejs/security-wg/main/vuln/core/index.json"
+  },
+  "wolfi/apkindex-aarch64.txt": {
+    "captured_at": "2026-11-24T05:33:45Z",
+    "cut": "the newest block of each closure package",
+    "original_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8",
+    "signature": {
+      "algorithm": "RSA PKCS#1 v1.5 + SHA256",
+      "entry": ".SIGN.RSA256.wolfi-signing.rsa.pub",
+      "key": "pipeline/melange/keys/wolfi-signing.rsa.pub",
+      "key_sha256": "f0031424cf46f7db780ce63a45f0fd6aa6f85f601e6bb3b7a91fe3d4d5b7d2cc",
+      "verified": true
+    },
+    "url": "https://packages.wolfi.dev/os/aarch64/APKINDEX.tar.gz"
+  },
+  "wolfi/apkindex-x86_64.txt": {
+    "captured_at": "2026-11-24T05:33:44Z",
+    "cut": "the newest block of each closure package",
+    "original_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9",
+    "signature": {
+      "algorithm": "RSA PKCS#1 v1.5 + SHA256",
+      "entry": ".SIGN.RSA256.wolfi-signing.rsa.pub",
+      "key": "pipeline/melange/keys/wolfi-signing.rsa.pub",
+      "key_sha256": "f0031424cf46f7db780ce63a45f0fd6aa6f85f601e6bb3b7a91fe3d4d5b7d2cc",
+      "verified": true
+    },
+    "url": "https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz"
+  },
+  "wolfi/secdb-closure.json": {
+    "captured_at": "2026-11-24T05:33:42Z",
+    "cut": "the secfixes of the closure origins",
+    "original_sha256": "41a1a8ed113d0b63d721267c9125e01cc9c1e3f7c480acb2392b987f5f1ac731",
+    "url": "https://packages.wolfi.dev/os/security.json"
+  },
+  "zlib/df84af25dc1942490e1d1c899a07619152a46148.patch": {
+    "captured_at": "2026-11-24T05:37:58Z",
+    "cut": "full file",
+    "original_sha256": "110ff14375733173d8aa54574473424fbd7dfe4b81f1ca34a759c6fe14b15b14",
+    "url": "https://github.com/madler/zlib/commit/df84af25dc1942490e1d1c899a07619152a46148.patch"
+  }
+}
