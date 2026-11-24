@@ -646,7 +646,7 @@ class ObservationTests(Case):
         # The build the report names goes with the release it shows current, apart from the run of the observer.
         self.assertEqual((release['observed_build'], 'observed_build' in field(report, PILOT, 'block')), (BUILD_RUN, False))
         self.assertNotEqual(release['observed_build']['sha'], release['origin']['sha'])
-        self.assertEqual(epi.OBSERVER_CONTRACT, '0e477ed036e5998c265ad3a76f8a037ea6537344')
+        self.assertEqual(epi.OBSERVER_CONTRACT, '08cf7e6b2dc35a2ff107d945595627f27f638e48')
 
     def test_the_job_of_a_run_is_never_the_scan_whatever_its_conclusion(self):
         for job in ({}, {'conclusion': 'failure'}, {'conclusion': None, 'status': 'in_progress'}, {'read': 'ABSENT_CONFIRMED'},

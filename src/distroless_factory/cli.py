@@ -102,21 +102,6 @@ def _window(text):
     return text
 
 
-def _digest_arg(text):
-    """A sha256 index digest, ``sha256:<64 lowercase hex>``."""
-    if re.fullmatch(r'sha256:[0-9a-f]{64}', text) is None:
-        raise argparse.ArgumentTypeError(f'{text!r} must be sha256:<64 lowercase hex>')
-    return text
-
-
-def _member_digest_arg(text):
-    """``NAME=sha256:<64 lowercase hex>``: the index digest expected of one member, as (name, digest)."""
-    name, separator, digest = text.partition('=')
-    if not separator or not name:
-        raise argparse.ArgumentTypeError(f'{text!r} must be NAME=sha256:<64 lowercase hex>')
-    return name, _digest_arg(digest)
-
-
 def _instant_arg(text):
     """An RFC 3339 instant with an offset (the approval time); a naive value is refused."""
     try:
@@ -184,30 +169,16 @@ def parser():
     operational['reconcile'].add_argument('--operation', type=_operation_id, metavar='OP')
     operational['reconcile'].add_argument('--receipts', action='store_true')
     root.operational = operational
-    # The record writers of the DEV release wrappers (CL-12 recorte DEV): create-once of the
-    # Release and of the DEV approval, each read back. They touch only the records bucket, so
-    # they compose a records-only path and never need the registry or verifier backends.
+    # The record writer of the DEV release wrapper (CL-12 recorte DEV §2): create-once of the
+    # Release, read back. It touches only the records bucket, so it composes a records-only path
+    # and never needs the registry or verifier backends. The writer of an approval given by a
+    # person (``approve``, mechanism A of CL-12 recorte DEV §3) was retired by #219, slice 1b-2:
+    # an approval is written only by policy, below.
     register = commands.add_parser('register-release', help='record a Release create-once in DEV')
     register.add_argument('--config', required=True, type=_config, metavar='PATH')
     register.add_argument('--env', required=True, choices=('DEV',))
     register.add_argument('--record', required=True, type=_config, metavar='PATH',
                           help='JSON with the release fields and the provenance references')
-    approve = commands.add_parser('approve', help='record a DEV approval create-once')
-    approve.add_argument('--config', required=True, type=_config, metavar='PATH')
-    approve.add_argument('--env', required=True, choices=('DEV',))
-    approve.add_argument('--release', required=True, type=_release, metavar='REF')
-    approve.add_argument('--approver', required=True, metavar='IDENTITY')
-    approve.add_argument('--approved-at', required=True, type=_instant_arg, metavar='RFC3339')
-    # The Owner's explicit assent binds the exact release AND its member digests: one expected
-    # index digest per member of every unit of the release, checked against the registered Release
-    # before the approval is written. --go-digest/--go-dev-digest are the aliases of the go1-26
-    # unit, valid only for the release whose units are exactly that one.
-    approve.add_argument('--member-digest', action='append', type=_member_digest_arg, dest='member_digests',
-                         metavar='NAME=SHA256', help='once per member of every unit of the release')
-    approve.add_argument('--go-digest', type=_digest_arg, metavar='SHA256',
-                         help='alias, go1-26 unit only: the digest of its runtime member')
-    approve.add_argument('--go-dev-digest', type=_digest_arg, metavar='SHA256',
-                         help='alias, go1-26 unit only: the digest of its -dev member')
     # Approval by policy (D20, D51; CL-12 recorte DEV §3.1 for DEV and §3.2 for HOM): no approver is
     # given. The command reads the plan, runs the verifier on every member and checks the evidence
     # document before it writes. The environment chooses the policy; the rule is the same.
@@ -224,7 +195,7 @@ def parser():
     policy.add_argument('--before-verifier', action='store_true',
                         help='stop before the verifier: judge the plan, the gates of the destination and the '
                              'evidence, report the digests of the release and write nothing')
-    root.writers = {'register-release': register, 'approve': approve, 'approve-by-policy': policy}
+    root.writers = {'register-release': register, 'approve-by-policy': policy}
     return root
 
 
@@ -238,34 +209,6 @@ def _combinations(args, operational):
             command.error('--window is required with --mode repair')
         if args.operation is not None and args.operation == args.op_id:
             command.error('--operation must differ from --op-id')
-
-
-# The unit of the two aliases of approve, kept for the go1-26 chain: --go-digest stands for the
-# --member-digest of its runtime member and --go-dev-digest for the one of its -dev member, and
-# they are valid only when the registered unit is this one.
-_GO_UNIT = 'go1-26'
-
-
-def _approval_forms(args, command):
-    """The two forms of ``approve``, exactly one per invocation: ``--member-digest`` once per
-    member, with no name repeated, or the two go1-26 aliases together. parser.error, exit 2,
-    before any composition. Leaves in ``args.go_aliases`` which form was given.
-    """
-    aliases = [value for value in (args.go_digest, args.go_dev_digest) if value is not None]
-    if args.member_digests is None:
-        if not aliases:
-            command.error('one --member-digest NAME=SHA256 per member of the unit is required')
-        if len(aliases) != 2:
-            command.error('--go-digest and --go-dev-digest are given together or not at all')
-        args.go_aliases = True
-        return
-    if aliases:
-        command.error('--member-digest is not combined with --go-digest or --go-dev-digest')
-    names = [name for name, _ in args.member_digests]
-    repeated = sorted({name for name in names if names.count(name) > 1})
-    if repeated:
-        command.error(f'--member-digest names {", ".join(repeated)} more than once')
-    args.go_aliases = False
 
 
 # --- units (unchanged) --------------------------------------------------------------------------
@@ -722,8 +665,10 @@ WRITER_RECORD = 'release-record-report'
 def _records_only(config_path, environment):
     """Build the records adapter for the writers through the composition root (CL-09): the CLI
     reaches AWS only through ``compose``, never the drivers (architecture boundary D-A10). The
-    record writers use only the ``releases`` port and the accepted producers; the full
-    composition is reused so the preflight MATCH binds the write to the environment (lesson 8).
+    record writer uses only the ``releases`` port; the full composition is reused so the
+    preflight MATCH binds the write to the environment (lesson 8). The accepted producers are
+    still read and returned, as before: only the retired ``approve`` used them (#219, slice 1b-2),
+    and the shape of this function is kept, so the writer does exactly the calls it always did.
 
     Returns (S3ReleaseRecords, config_sha256, caller_arn, accepted_producers). A refusal of the
     composition (configuration, preflight) propagates as its own ConfigurationError /
@@ -819,8 +764,8 @@ def _writer_report(command, environment, outcome, caller, config_sha256,
 
 
 def _run_writer(args, make_records, wall_clock):
-    """ExecutePromotion-style skeleton for the two writers: compose records-only, write
-    create-once, read back, and emit one JSON report. Returns the exit code."""
+    """ExecutePromotion-style skeleton for the record writer of ``register-release``: compose
+    records-only, write create-once, read back, and emit one JSON report. Returns the exit code."""
     started_at = wall_clock()
     environment = Environment(args.env)
     code, detail, readback, outcome = DONE, '', None, None
@@ -828,94 +773,24 @@ def _run_writer(args, make_records, wall_clock):
     from distroless_factory import composition
     try:
         try:
-            adapter, config_sha256, caller, producers = make_records(args.config, environment)
+            adapter, config_sha256, caller, _ = make_records(args.config, environment)
         except composition.PreflightRefused as error:
             raise _Stop(INVALID_INVOCATION, 'PREFLIGHT', str(error), error) from error
         except composition.ConfigurationError as error:
             raise _Stop(INVALID_INVOCATION, 'CONFIGURATION', error.detail, error) from error
-        if args.command == 'register-release':
-            with open(args.record, encoding='utf-8') as handle:
-                release, provenance = _release_from_record(handle.read(), environment)
-            outcome = adapter.create_release(release, provenance)
-            record = adapter.release_record(release.ref)
-            if record is None or record.release != release or record.provenance != provenance:
-                raise _Stop(NOT_CONCLUDED, 'READ_BACK', 'the read-back does not match the registered release')
-            # Every unit of the release is reported. A release of one unit keeps the ``unit`` key
-            # its report always had; a release of two or more has ``units``, in catalog order.
-            units = [str(unit) for unit in release.units]
-            readback = {'release_id': str(release.ref.release_id),
-                        'digests': {image.artifact: image.digest for image in release.images},
-                        **({'unit': units[0]} if len(units) == 1 else {'units': units})}
-            detail = f'release {release.ref.release_id} registered ({outcome.value}) and read back'
-        else:  # approve
-            ref = _release_ref(args.release, producers)
-            # Re-read the Release by this identifier and refuse, before any write, unless it is made
-            # of units of the catalog and the digests given are the ones of every member of every
-            # unit (CL-12 recorte DEV §4.4): the approval binds the exact release, whose id comes
-            # from the registered record, never invented. The approval is of the release, not of a
-            # unit: there is no partial approval.
-            registered = adapter.release_record(ref)
-            if registered is None:
-                raise _Stop(INVALID_INVOCATION, 'RELEASE',
-                            f'--release {args.release}: no Release is registered for this identifier')
-            try:
-                units = [str(unit) for unit in registered.release.units]
-            except SelectionError as refused:
-                raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--release {args.release}: the registered '
-                            f'release is not made of catalog units: {refused}', refused) from refused
-            if args.go_aliases and units != [_GO_UNIT]:
-                raise _Stop(INVALID_INVOCATION, 'RELEASE',
-                            f'--release {args.release}: the registered unit is {units}, not the {_GO_UNIT} unit')
-            if not units:
-                raise _Stop(INVALID_INVOCATION, 'RELEASE',
-                            f'--release {args.release}: the registered release has no unit')
-            # The members expected are the ones the catalog of this binary gives each unit, never a
-            # list written here; the registered Release must have exactly them, in that order.
-            from distroless_factory.catalog import units as catalog
-            catalog_units = {unit.unit_id: unit for unit in catalog.canonical_units()}
-            absent = [name for name in units if name not in catalog_units]
-            if absent:
-                raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--release {args.release}: the registered '
-                            f'unit {", ".join(absent)} is not in the catalog')
-            known = [catalog_units[name] for name in units]
-            expected = tuple(member for unit in known for member in unit.members)
-            members = {image.artifact: image.digest for image in registered.release.images}
-            if tuple(members) != expected:
-                raise _Stop(INVALID_INVOCATION, 'RELEASE', f'--release {args.release}: the members are '
-                            f'{list(members)}, not {" and ".join(expected)}')
-            # The Owner's explicit assent binds the exact members and their digests: one digest
-            # given per member of every unit, none missing and no other name, each equal to the
-            # registered one. The aliases name no member: they are the runtime and the -dev of the
-            # go1-26 unit, and are refused above for any release that is not exactly that unit.
-            given = ({known[0].runtime: args.go_digest, known[0].dev: args.go_dev_digest} if args.go_aliases
-                     else dict(args.member_digests))
-            missing = [name for name in expected if name not in given]
-            unknown = [name for name in given if name not in expected]
-            if missing or unknown:
-                subject = (f'the unit {units[0]} has' if len(units) == 1
-                           else f'the units {", ".join(units)} have')
-                raise _Stop(INVALID_INVOCATION, 'RELEASE',
-                            f'--release {args.release}: {subject} the members '
-                            f'{" and ".join(expected)}; digest missing for {missing}, not a member: {unknown}')
-            diverged = [name for name in expected if members[name] != given[name]]
-            if diverged:
-                raise _Stop(INVALID_INVOCATION, 'RELEASE',
-                            f'--release {args.release}: the registered digest of {", ".join(diverged)} '
-                            'differs from the one given')
-            from distroless_factory.adapters.release_codec import encode_release
-            release_sha256 = hashlib.sha256(
-                encode_release(registered.release, registered.provenance)).hexdigest()
-            approval = Approval(ref, environment, args.approved_at)
-            outcome = adapter.create_approval(approval, args.approver)
-            record = adapter.approval_record(ref, environment)
-            if record is None or record.approval != approval or record.approver != args.approver:
-                raise _Stop(NOT_CONCLUDED, 'READ_BACK', 'the read-back does not match the registered approval')
-            # Binding evidence in the report (CL-12 schema unchanged): the release, the digest of
-            # every member, the SHA-256 of the re-read Release bytes, and the approver (login:actor_id).
-            readback = {'release_id': str(ref.release_id), 'approver': record.approver,
-                        'approved_at': _instant(approval.approved_at), 'digests': members,
-                        'release_sha256': release_sha256}
-            detail = f'approval of {ref.release_id} by {args.approver} registered ({outcome.value}) and read back'
+        with open(args.record, encoding='utf-8') as handle:
+            release, provenance = _release_from_record(handle.read(), environment)
+        outcome = adapter.create_release(release, provenance)
+        record = adapter.release_record(release.ref)
+        if record is None or record.release != release or record.provenance != provenance:
+            raise _Stop(NOT_CONCLUDED, 'READ_BACK', 'the read-back does not match the registered release')
+        # Every unit of the release is reported. A release of one unit keeps the ``unit`` key
+        # its report always had; a release of two or more has ``units``, in catalog order.
+        units = [str(unit) for unit in release.units]
+        readback = {'release_id': str(release.ref.release_id),
+                    'digests': {image.artifact: image.digest for image in release.images},
+                    **({'unit': units[0]} if len(units) == 1 else {'units': units})}
+        detail = f'release {release.ref.release_id} registered ({outcome.value}) and read back'
     except _Stop as stop:
         code, detail = stop.code, f'{stop.kind}: {stop.detail}'
     except (PortError, OSError, ValueError) as error:
@@ -1371,7 +1246,7 @@ def main(argv=None, *, catalog=None, compose=None, wall_clock=None, make_records
 
     ``catalog`` defaults to the catalog domain module, ``compose`` to the composition root,
     ``wall_clock`` to the system time of the report and ``make_records`` to the records-only
-    composition of the writers; tests pass stand-ins.
+    composition of ``register-release``; tests pass stand-ins.
     """
     root = parser()
     args = root.parse_args(argv)
@@ -1381,9 +1256,7 @@ def main(argv=None, *, catalog=None, compose=None, wall_clock=None, make_records
         if args.action == 'list':
             return list_units(catalog, args.format)
         return validate_units(catalog, args.names, args.format)
-    if args.command in ('register-release', 'approve'):
-        if args.command == 'approve':
-            _approval_forms(args, root.writers['approve'])
+    if args.command == 'register-release':
         return _run_writer(args, make_records or _records_only, wall_clock or _wall_clock)
     if args.command == 'approve-by-policy':
         return approve_by_policy(args, compose=compose, wall_clock=wall_clock)

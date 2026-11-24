@@ -49,7 +49,8 @@ CHAIN_WORKFLOWS = (BUILD, 'sign-dev.yml', 'release-register-dev.yml', SMOKE, APP
 # Every workflow of the chain but the consumer smoke writes to the destination, in its group.
 WRITERS = tuple(name for name in CHAIN_WORKFLOWS if name != SMOKE)
 SMOKE_GROUP = 'factory-v2-consumer-smoke-DEV'
-# The workflow of the human approver: a file of the directory the adapter does not name any more.
+# The workflow of the human approver, retired by #219 slice 1b-2: no longer a file of the directory, and
+# never named by the adapter.
 HUMAN_APPROVER = 'approve-dev.yml'
 # No consumer smoke ran for release r43631324998-a1: the run named for it in these steps is synthetic.
 SMOKE_RUNS = 'python3-13=r43631850001-a1'
@@ -321,9 +322,10 @@ class WorkflowExistsAndDispatchesTests(unittest.TestCase):
         self.assertIn('workflow_not_in_chain', codes(prepare(step('health-collect-dev.yml'))))
 
     def test_the_approval_is_prepared_only_as_the_policy_workflow_of_the_chain(self):
-        # The workflow of the human approver is a file outside the chain, refused as any other one.
+        # The workflow of the human approver was retired: its name is outside the chain and names no file.
+        self.assertFalse((WORKFLOWS / HUMAN_APPROVER).exists())
         report = prepare(step(HUMAN_APPROVER, release='r43631324998-a1', digests=DIGESTS))
-        self.assertEqual(codes(report), {'workflow_not_in_chain'})
+        self.assertEqual(codes(report), {'workflow_not_in_chain', 'workflow_not_found'})
         self.assertEqual(report['summary']['prepared'], 0)
         self.assertNotIn(HUMAN_APPROVER, dict(adapter.CHAIN))
         self.assertNotIn(HUMAN_APPROVER, SCRIPT.read_text(encoding='utf-8'))
@@ -2507,6 +2509,40 @@ class DispatchAnswerTests(unittest.TestCase):
         world = World(self.dispatch)
         result = world.execute(SpyTransport(answer=self.ok), {'execute': True, 'polls': 3})
         self.assertEqual((result['outcome'], len(world.waits)), ('DISPATCHED_UNREAD', 2))
+
+    def test_a_title_that_is_not_rendered_yet_is_read_again_up_to_the_polls_and_never_accepted(self):
+        """#239, first real proof: the run of the response was read with a title that was not the rendered one."""
+        shown = 'Build, scan and publish DEV (manual dispatch)'
+        expected = self.dispatch['correlation']['expected_display_title']
+        world = World(self.dispatch)
+        body = world.new_run(43800000001, status='in_progress', conclusion=None, title=shown)
+
+        def render():
+            world.waits.append(1)
+            body['display_title'] = expected
+        result = world.execute(SpyTransport(answer=self.ok), {'execute': True, 'polls': 3}, wait=render)
+        self.assertEqual((result['outcome'], len(world.waits)), ('DISPATCHED', 1))
+        # a title that stays another one is AMBIGUOUS when the polls are used, and says both titles
+        world = World(self.dispatch)
+        world.new_run(43800000001, status='in_progress', conclusion=None, title=shown)
+        result = world.execute(SpyTransport(answer=self.ok), {'execute': True, 'polls': 3})
+        self.assertEqual((result['outcome'], len(world.waits), result['identity']), ('AMBIGUOUS', 2, None))
+        self.assertIn(repr(shown), result['reason'])
+        self.assertIn(repr(expected), result['reason'])
+        # one poll: no second read, as before
+        world = World(self.dispatch)
+        world.new_run(43800000001, status='in_progress', conclusion=None, title=shown)
+        result = world.execute(SpyTransport(answer=self.ok), {'execute': True})
+        self.assertEqual((result['outcome'], len(world.waits)), ('AMBIGUOUS', 0))
+
+    def test_only_a_title_is_waited_for_any_other_identifier_that_differs_is_refused_at_once(self):
+        shown = 'Build, scan and publish DEV (manual dispatch)'
+        for over in (dict(sha=HEAD), dict(branch='main'), dict(event='push'),
+                     dict(path='.github/workflows/sign-dev.yml')):
+            world = World(self.dispatch)
+            world.new_run(43800000001, status='in_progress', conclusion=None, title=shown, **over)
+            result = world.execute(SpyTransport(answer=self.ok), {'execute': True, 'polls': 5})
+            self.assertEqual((result['outcome'], len(world.waits)), ('AMBIGUOUS', 0), over)
 
 
 class JournalTests(unittest.TestCase):

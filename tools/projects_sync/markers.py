@@ -8,7 +8,7 @@ instruction.
 
 import re
 
-from . import AGENTS
+from . import MESSAGE_AGENTS
 
 TASK_ID = r'(?:IN|CL|CO|KI)-[0-9]{2}[A-Z]?(?:-[A-Z][A-Z0-9]*)?'
 INCREMENT = r'[a-z0-9]+(?:-[a-z0-9]+)*'
@@ -154,7 +154,7 @@ def validate_message(message, issue_task, git):
         if name not in fields:
             problems.append('missing field %s' % name)
     for name in AGENT_FIELDS:
-        if name in fields and fields[name] not in AGENTS:
+        if name in fields and fields[name] not in MESSAGE_AGENTS:
             problems.append('field %s must be one of the canonical agents' % name)
     for name in SHA_FIELDS:
         if name not in fields:

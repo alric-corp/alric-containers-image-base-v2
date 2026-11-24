@@ -23,7 +23,8 @@ falhas comuns. Ele **reaproveita por referência** os roteiros já revisados e n
 | Build, scan e publicação por digest | Demonstrado no DEV | O roteiro de consumo cita o run de build da `python3-13`; `gates-trust-scan-go1-26.md` cita o candidato da `go1-26` |
 | Assinatura keyless | Demonstrado no DEV | run de `sign-dev.yml` da `python3-13` no mesmo roteiro |
 | Registro da Release (uma unidade) | Demonstrado no DEV | run de `release-register-dev.yml` da `python3-13` |
-| Aprovação | Demonstrado no DEV | run de `approve-dev.yml` da `python3-13` |
+| Consumer smoke por digest (`linux/amd64` e `linux/arm64`) | Demonstrado no DEV | run 45034790464 de `consumer-smoke-dev.yml` da `go1-26`, citado no relatório da prova da #219 (comentário 7081030965) |
+| Aprovação por política | Demonstrado no DEV | run 45035441254 de `approve-policy-dev.yml` da `go1-26`, no mesmo relatório. A aprovação da `python3-13` no roteiro de consumo foi pelo `approve-dev.yml`, retirado em 2026-11-23 (#219, fatia 1b-2) |
 | Promoção a `stable` | Demonstrado no DEV | run de `promote-dev.yml` da `python3-13` |
 | Consumo da imagem promovida | Demonstrado no DEV, **só `linux/arm64`** | roteiro de consumo, seção 4; amd64 não foi executada |
 | Build, scan e publicação de várias unidades num só run (lote, input `units`) | Implementado e integrado no workflow de build (#177); este guia não leu run hospedado | `build-scan-publish-dev-roteiro.md`, seção 7; `build-scan-publish-dev.yml` |
@@ -32,8 +33,9 @@ falhas comuns. Ele **reaproveita por referência** os roteiros já revisados e n
 | HOM | Planejado | `policies/promotion/HOM.json` desabilitada |
 | `recover` | Planejado | `cli.py` recusa; CL-05A §8 |
 
-As unidades **demonstradas** são a `go1-26` (build e gates) e a `python3-13` (cadeia
-completa e consumo). As demais unidades têm definição de build, política e repositório
+As unidades **demonstradas** são a `go1-26` (build e gates; e a cadeia com consumer smoke e
+aprovação por política, na prova da #219) e a `python3-13` (cadeia completa e consumo). As
+demais unidades têm definição de build, política e repositório
 declarados, mas este repositório não traz a evidência de uma cadeia completa para elas. O
 estado atual de cada uma está nos registros do projeto.
 
@@ -61,7 +63,8 @@ sequenceDiagram
     participant B as build-scan-publish-dev
     participant S as sign-dev
     participant R as release-register-dev
-    participant A as approve-dev
+    participant C as consumer-smoke-dev
+    participant A as approve-policy-dev
     participant P as promote-dev
     participant X as ECR / S3
     E->>B: unit, sha, window, publish=true
@@ -71,16 +74,19 @@ sequenceDiagram
     S->>X: assinatura e attestations (referrers)
     E->>R: release, source_run, evidências
     R->>X: Release (criação única)
-    E->>A: release, digests (Owner)
-    A->>X: aprovação (criação única)
+    E->>C: unit, release, window, config_sha256
+    C->>X: lê o registro e puxa os membros por digest
+    C-->>E: resumo e relatório de cada plataforma
+    E->>A: release, units, smoke_runs, window, config_sha256
+    A->>X: aprovação por política (criação única)
     E->>P: release, window, config_sha256
     P->>X: recibos, estados e tag stable
     P-->>E: relatórios e atestado PROMOTED
 ```
 
 *Legenda.* Cada seta do executor é um `gh workflow run`. Só o build e o `promote` escrevem
-imagem ou tag no ECR; `sign` escreve referrers; `register` e `approve` escrevem registros
-no S3.
+imagem ou tag no ECR; `sign` escreve referrers; `register` e `approve-policy` escrevem registros
+no S3; o consumer smoke só lê. Ninguém aprova à mão: a aprovação é da política, pelos gates.
 
 ## 8.2 Procedimento
 
@@ -198,20 +204,51 @@ Resultado esperado: `success`; o relatório
 run de origem fora de `develop` ou sem `success`; número de arquivos em `publish-evidence-<n>`
 diferente do número de membros.
 
-### Passo 6. Aprovar (Owner)
+### Passo 6. Consumer smoke por digest
 
 ```sh
-gh workflow run approve-dev.yml --repo "$REPO" --ref develop \
-  -f sha="$SHA" -f release="r${RUN}-a1" -f digests="$DIGESTS"
+gh workflow run consumer-smoke-dev.yml --repo "$REPO" --ref develop \
+  -f sha="$SHA" -f window="$WINDOW" -f config_sha256="<sha256-da-configuracao-autorizada>" \
+  -f release="r${RUN}-a1" -f unit="$UNIT"
 ```
 
-Só a conta do Owner passa na guarda do ator (seção 3.5). O instante da aprovação é o
-`run_started_at` do próprio run, não um input.
+Um disparo por unidade da Release. O workflow lê os digests no registro da Release (passo 5), nunca
+num input, puxa os membros por digest em runners nativos de `linux/amd64` e `linux/arm64` e roda o
+smoke que a unidade declara em `tools/smoke`, sem rede. Só lê: não escreve registro nem imagem. Tem
+grupo de concorrência próprio (`factory-v2-consumer-smoke-DEV`), fora do grupo do destino. Localize o
+run como no passo 3 (`--workflow consumer-smoke-dev.yml`; o título é
+`consumer smoke DEV <unidade> r<run>-a1`), `SMOKE_RUN=<databaseId>`.
 
-Resultado esperado: `success`; o resumo do job lista a Release, o digest de cada membro e o
-SHA-256 dos bytes da Release relida. A aprovação é da **Release**, não de uma unidade.
+Resultado esperado: `success` nos dois jobs de plataforma e no resumo; o resumo diz
+`consumer smoke: PASSED` e o artifact `factory-v2-dev-consumer-smoke-summary-r<run>-a<n>` existe. A
+aprovação do passo 7 lê esse resumo e o relatório de cada plataforma pelo run e pela tentativa.
 
-### Passo 7. Promover
+### Passo 7. Aprovar por política
+
+```sh
+gh workflow run approve-policy-dev.yml --repo "$REPO" --ref develop \
+  -f sha="$SHA" -f release="r${RUN}-a1" -f units="$UNIT" \
+  -f smoke_runs="${UNIT}=r${SMOKE_RUN}-a1" -f window="$WINDOW" \
+  -f config_sha256="<sha256-da-configuracao-autorizada>"
+```
+
+Ninguém aprova à mão e o workflow não confere ator: a autorização são os gates (seção 3.5; CL-12
+recorte DEV §3.1). `release` só na forma `r<run>-a<tentativa>`. `units` são as unidades da Release,
+separadas por um espaço; `smoke_runs` tem um par `UNIDADE=r<run>-a<tentativa>` por unidade, com o run
+e a tentativa do consumer smoke do passo 6. O instante da aprovação é o `run_started_at` do próprio
+run, não um input.
+
+Resultado esperado: `success`. A primeira invocação termina com `READY_FOR_VERIFIER` e a segunda,
+depois de TRUST e SCAN em cada digest, com `APPROVED`. Se a Release já estava aprovada, a primeira
+termina com `ALREADY_APPROVED` e nada é escrito. O relatório
+`factory-v2-dev-approve-policy-reports-r<run>-a<n>` traz a decisão e o aprovador gravado,
+`policy:approval-DEV-1@<commit do pacote>`. A aprovação é da **Release**, não de uma unidade.
+
+**Se falhar.** Seção 3.5. Uma recusa por gate termina com
+`approve-by-policy --before-verifier ended with exit 1 (REFUSED)`, e o relatório nomeia o gate e o
+motivo; nada foi escrito.
+
+### Passo 8. Promover
 
 ```sh
 gh workflow run promote-dev.yml --repo "$REPO" --ref develop \
@@ -232,7 +269,7 @@ find ./evid-promote -name attestation.json -exec jq '.result' {} +
 
 Resultado esperado: `"outcome": "DONE"`, `"exit_code": 0`, e atestado `"PROMOTED"`.
 
-### Passo 8. Conferir `stable` e, se for o caso, consumir
+### Passo 9. Conferir `stable` e, se for o caso, consumir
 
 Conferir `stable` por leitura independente: o workflow `inspect-dev.yml` (seção 3.7) faz as
 leituras com os mesmos digests e o `record_sha256` do recibo, ou use o perfil de leitura
@@ -286,14 +323,17 @@ roda `reconcile --mode repair`, e o `promote-dev` só passa `--resume` quando o 
 | Sintoma | Onde | Causa provável | Ação |
 | --- | --- | --- | --- |
 | `sha is not the head of the dispatched branch` | qualquer etapa | `develop` avançou | Reler o head e disparar de novo com ele; não refaça etapas já concluídas |
-| `dispatch only on refs/heads/develop` | sign, approve, promote | Disparado de outra branch | Disparar de `develop` |
-| `the dispatched digests are not exactly the member digests of the unit` | sign, approve | Par faltando, sobrando ou repetido | Remontar `DIGESTS` do `publish-evidence-<n>` |
+| `dispatch only on refs/heads/develop` | sign, promote | Disparado de outra branch | Disparar de `develop` |
+| `run on refs/heads/develop, not on ...` | approve-policy | Disparado de outra branch | Disparar de `develop` |
+| `the dispatched digests are not exactly the member digests of the unit` | sign | Par faltando, sobrando ou repetido | Remontar `DIGESTS` do `publish-evidence-<n>` |
 | `the publish-evidence-<n> artifact of run <id> is absent` | register | `source_attempt` errado ou artifact expirado (90 dias) | Conferir tentativa e retenção |
 | `the origin run concluded X, not success` | register, sign | O build não terminou em `success` | Corrigir o build; nova release |
 | `an evidence reference is not single-line printable ASCII` | register | Espaço ou acento na referência | Usar a URL do run |
-| `the actor id is not the configured Owner id` | approve | Disparado por outra conta | Só o Owner aprova |
+| Resumo do consumer smoke diferente de `PASSED` | consumer smoke | A imagem não rodou numa plataforma, ou faltou o relatório de uma | Ler o relatório da plataforma; não aprovar: a aprovação recusaria pelo gate `CONSUMER_SMOKE` |
+| `approval evidence refused: ...` | approve-policy | Um run de `smoke_runs`, ou o build da Release, não é o run esperado (workflow, branch, tentativa ou conclusão) | Conferir `smoke_runs` com o run e a tentativa do passo 6 |
+| `approve-by-policy --before-verifier ended with exit 1 (REFUSED)` | approve-policy | Um gate recusou (o relatório nomeia o gate e o motivo); nada foi escrito | Corrigir a causa; um digest novo é outra Release |
 | `NO_GO: the configuration is not the one of the window record` | promote | `config_sha256` não é o da configuração | Parar; conferir com o executor |
-| Plano `BLOCKED` com `APPROVAL_MISSING` | promote | A Release não está aprovada com os mesmos digests | Passo 6 |
+| Plano `BLOCKED` com `APPROVAL_MISSING` | promote | A Release não está aprovada | Passos 6 e 7 |
 | Plano `NOTHING_TO_DO` | promote | Nada a promover (por exemplo, `stable` já tem esta Release) | Nenhuma ação; é saída `0` |
 | `Verdict` falha com atestado `BLOCKED` | promote | Um gate ou o emissor não passou | Relatório `3-promote.json`, seções `gates` e `verifier` (capítulo 7) |
 | `Indeterminate` no verificador | promote | Ferramenta fora do pino, base sem identificação, sem a opção B | Capítulo 6 (pinos) e a variável `FACTORY_V2_DEV_OPTION_B` |
