@@ -6,12 +6,21 @@
 | Base | `ceee979ed85518397260732a5690f1f724317702` (develop) |
 | Decisão do Owner | 2026-11-07: implementar o menor caminho DEV para `ReleaseRecords` usando as portas e modelos V2 existentes; registro create-once, relido depois da escrita; aprovação ligada à identidade do Owner e ao identificador exato da release; sem segundo mecanismo de registro; sem mudar a V1. |
 | Emenda F-0 (#116), 2026-11-13 | §4: releases com várias unidades, contrato para a F-1 (#117) e a F-2. Base `c0a0bf0a1cd058e235c83775ce5423c9a38f9976`. Decisões: Q-1 B1, Q-3 (b1) e Q-5 (b) (OWNER_DECISION 6771537297, #112); exceção para o desenvolvimento offline da F-0 e da F-1 (OWNER_DECISION 6844154595, #116); escolhas (a-i) e (b1) do Owner em 2026-11-13, em resposta à pergunta 6855989258 (#116). |
+| Emenda D51 (#233, Parte B), 2026-11-22 | §3.2: aprovação por política no HOM. Regra, comando e contrato, offline; nenhuma execução HOM existe. Base `15539d753b203f154f1813d333348c9b33ff032e`. Decisões: D51 §4, D55, D56 e D57 (#36); interface pedida pela promoção DEV → HOM (#233, 7082399927). |
+| Retirada do mecanismo A (#219, fatia 1b-2), 2026-11-23 | §3: o invólucro e o subcomando da aprovação dada por pessoa foram retirados; o §3 fica como registro do mecanismo retirado. Os registros gravados por ele continuam válidos e legíveis. A aprovação DEV é só por política (§3.1). Base `af0d27f61c5c7af574e8508da9e9bdf86cc895af`. Decisões: D51 P4 (b) e D56 (#36). |
 
 Precedência: contratos > acordo > AGENTS.md > brief. Os §1 a §3 descrevem o que já está
-implementado e verificado; cada garantia nomeia o mecanismo e o que ele não cobre. O §4 (emenda F-0)
+implementado e verificado; cada garantia nomeia o mecanismo e o que ele não cobre. O §3.2 (emenda de
+2026-11-22) está implementado e testado offline, e **não** foi verificado em execução real: não existe
+execução HOM. O §4 (emenda F-0)
 é contrato ainda **não implementado**: cada regra dele separa o que vale na base do que fica
 contratado. As duas escolhas que eram do Owner, a convivência dos registros (§4.2) e a assinatura por
 unidade (§4.3), foram decididas em 2026-11-13.
+
+**Nota de 2026-11-23 (#219, fatia 1b-2).** O §3 descreve o mecanismo A, que foi retirado: o `approve-dev.yml` e o
+subcomando `approve` não existem mais. O texto dele fica como registro e não descreve o que está implementado.
+As frases do §4 que falam do `approve` ficam como registro da F-0 e da F-1; as notas datadas dos §4.4, §4.5 e
+§4.7 dizem o que vale hoje.
 
 ## 1. Os dois registros e o layout
 
@@ -36,6 +45,11 @@ toda leitura e escrita é vinculada ao ambiente que o adapter serve (lição 8).
 `s3:PutObject` nos cinco espaços DEV da classe P-3 da CL-10 §4.7, entre eles `v2/DEV/releases/*`
 e `v2/DEV/approvals/*`: é o estado que o read-back do owner de 2026-11-09 leu (#20, comentário
 6731211911). Escrita em `v2/HOM/*` não é concedida (CL-10 §4.9, PR-2).
+
+**Emenda de 2026-11-22 (#233, Parte B).** A frase acima descreve a role do DEV e continua valendo para
+ela. Pela D57, o HOM tem uma role operacional própria, na conta do HOM, e é com ela que a aprovação
+HOM por política grava em `v2/HOM/approvals/*` (§3.2). Essa role e os recursos do HOM não são deste
+contrato (#41, #42 e D57), e nenhuma escrita em HOM foi feita.
 
 **O que o create-once cobre e o que não cobre.** Mecanismo: `put_if_absent` mais um read-back que
 prova os bytes gravados iguais ao pedido; uma segunda gravação de conteúdo diferente é recusada
@@ -99,6 +113,19 @@ de Release depois de reler os digests. A assinatura e o scan vêm dos runs do ou
 (sign-dev, gates); a promoção é do `promote-dev.yml`.
 
 ## 3. Invólucro da aprovação DEV (mecanismo A, decidido pelo Owner em 2026-11-07)
+
+**Mecanismo retirado (2026-11-23, D51 P4 b e D56; #219, fatia 1b-2).** O workflow `approve-dev.yml` e o
+subcomando `approve` da CLI foram retirados depois da primeira aprovação por política provada em run real. Este §3
+fica como registro do mecanismo retirado: o texto abaixo não foi apagado e descreve o que valia até essa data.
+O que continua valendo:
+
+- **Os registros gravados por ele.** Uma aprovação gravada pelo mecanismo A, com `approver` na forma
+  `login:actor_id`, continua válida e legível: o esquema do registro (§1) não mudou, e o plano, a promoção e a
+  leitura independente leem que a aprovação da release existe, não quem a gravou. A aprovação HOM por política
+  recusa uma aprovação do DEV dessa forma (§3.2).
+- **A via de escrita.** A aprovação DEV é gravada só por política (§3.1). Nenhum comando da CLI recebe um
+  aprovador digitado, e nenhum workflow lê as variáveis `FACTORY_V2_OWNER_ACTOR_ID` e
+  `FACTORY_V2_OWNER_LOGIN`; apagá-las do repositório é do Owner.
 
 Workflow `.github/workflows/approve-dev.yml`, `workflow_dispatch`, sem agendamento recorrente. O
 Owner escolheu o **mecanismo A, "com manifestação explícita do Owner vinculada à release e aos
@@ -165,7 +192,12 @@ cadeia; P3 (a) a cobertura é a das evidências vigentes; P4 (b) no DEV só exis
 **O que esta emenda entrega e o que fica para a próxima.** Ela acrescenta a via por política. O
 mecanismo A do §3 continua no repositório até a primeira aprovação por política provada em run
 real; a retirada dele (P4 b) é outra entrega da #219, e até lá as duas vias gravam o mesmo registro
-create-once e vale a primeira. Nada desta emenda vale para o HOM (ver "Ambiente", abaixo).
+create-once e vale a primeira. Nada desta emenda vale para o HOM (ver "Ambiente", abaixo). Desde a
+emenda de 2026-11-22 o HOM tem a própria via, no §3.2; este §3.1 continua descrevendo o DEV, sem mudança.
+
+**Emenda de 2026-11-23 (#219, fatia 1b-2).** A retirada aconteceu: o mecanismo A do §3 não está mais no
+repositório, e a via por política é a única que grava a aprovação DEV. O parágrafo acima fica como registro do
+que valia até aqui. O comando, a regra e o registro deste §3.1 não mudaram.
 
 **A política.** É dado versionado dentro do pacote, em
 `src/distroless_factory/lifecycle/approval_policy.py`: o identificador `approval-DEV-1`, o ambiente
@@ -239,6 +271,11 @@ fica verde para uma aprovação gravada e relida por este run, ou para uma que j
 adapter de registros é o do ambiente da invocação. O HOM não ganha escritor de aprovação por esta
 emenda: a aprovação por política do HOM (D51) é a fatia 2 da #219 e a #233.
 
+**Emenda de 2026-11-22 (#233, Parte B).** As duas primeiras afirmações do parágrafo acima valiam até
+aqui. O comando passa a aceitar `--env DEV` e `--env HOM`, e a tabela de políticas tem as duas. Com
+`--env DEV` nada muda: a mesma política, o mesmo documento de evidências de esquema 1, o mesmo
+relatório de esquema 1, a mesma composição única e o mesmo registro. O que vale para o HOM está no §3.2.
+
 **Tempo e concorrência (lição 6).** O grupo do destino dá um escritor gerenciado por vez. Entre a
 leitura da aprovação (passo 5) e a escrita (passo 9), outro escritor pode gravar: o create-once do
 S3 recusa a segunda gravação de conteúdo diferente, o comando termina com saída 3 e não há
@@ -252,6 +289,264 @@ aprovação parcial. Uma repetição encontra a aprovação e não escreve.
   de contrato aos gates que o workflow de build roda. Ela será trocada pelo gate único da D41.
 - A promoção não muda: o `promote` confere TRUST e SCAN de novo, e é ele que decide a escrita do `stable`.
 - Sem a opção B, o verificador não conclui e nenhuma aprovação é gravada.
+
+### 3.2 Aprovação por política no HOM (emenda D51, #233 Parte B, 2026-11-22)
+
+**Decisões do Owner.** D51 §4 (#36, 7035187448): no HOM a aprovação humana é substituída por
+aprovação automática por política, sem soak; a promoção exige release válida, registrada e aprovada
+no DEV, identidade de origem, digests imutáveis, gates aprovados, ausência de bloqueios e as
+políticas do HOM. D57 (#36, 7082296280): uma role operacional por conta, a do DEV e a do HOM. A
+promoção DEV → HOM (#42) pediu a interface deste parágrafo no #233 (7082399927).
+
+**O que esta emenda entrega e o que não existe.** Entrega a regra, o comando e este contrato,
+testados offline. Não existe execução HOM: não há workflow de aprovação HOM nem coletor do documento
+de evidências do HOM; a política de promoção do HOM está desligada e sem unidades; a role e os
+recursos do HOM são de outras entregas; e o `compose` não compõe o HOM (ver "Parada", no fim). Nada
+deste parágrafo foi provado na AWS.
+
+**Ordem na cadeia.** Aprovação DEV, promoção DEV, leitura independente da promoção DEV, **aprovação
+HOM**, e só então a cópia e a promoção HOM (#42). A aprovação HOM vem antes da cópia. Nesse instante
+o HOM não tem registro nem imagem da release. Três consequências:
+
+- o Release julgado é o **registro original do DEV**, lido no DEV. Nada da release é lido no HOM;
+- TRUST e SCAN são conferidos por digest no **registry do DEV**. A cópia é por digest, então o que
+  for copiado depois é o que foi conferido;
+- nenhum `plan` do HOM enxerga a release. O que bloqueia vem da política de promoção do HOM (gate
+  `PLAN`, abaixo).
+
+**A política.** `approval-HOM-1`, no mesmo arquivo do pacote: ambiente HOM, as plataformas do
+consumer smoke (`linux/amd64` e `linux/arm64`) e `dev_policies`, a lista das políticas do DEV cuja
+aprovação ela aceita (hoje só `approval-DEV-1`). Uma política com `dev_policies` pede a aprovação e a
+promoção do DEV; a do DEV tem a lista vazia e não pede. A regra é a mesma `approval_policy.decide`
+dos dois ambientes. Esta política não liga nada: quem liga o HOM é `policies/promotion/HOM.json`.
+
+**O comando.** `distroless-factory approve-by-policy --config <arquivo> --env HOM --op-id
+op-promote-r<run>-a<tentativa> --release <ref> --approved-at <instante> --evidence <arquivo>
+[--before-verifier]`. O arquivo de configuração tem as seções do DEV e do HOM. Em ordem, e nada é
+escrito antes do último passo:
+
+1. lê o documento de evidências, de esquema 2; outro formato é recusado antes de qualquer composição;
+2. exige um build pinado do pacote;
+3. compõe a **origem**, o DEV, como o `plan`, com o preflight de identidade `MATCH` da seção DEV, e
+   exige dela relógio `system` e `base_prefix` vazio;
+4. lista os registros de release do produtor no DEV e relê o Release pelo identificador exato. A
+   listagem é a do `plan`: cada chave tem de ter exatamente uma versão de objeto, ou a leitura não
+   conclui. Sem a release na listagem, ou sem registro, recusa;
+5. lê no DEV a aprovação do DEV dessa release;
+6. calcula o que bloqueia a release pela política de promoção do HOM
+   (`approval_policy.precopy_block_reasons`);
+7. julga tudo o que não precisa do verificador. Se algo recusa, termina aqui, **sem compor o
+   destino**: nenhuma sessão e nenhuma leitura no HOM, nem a da aprovação que já exista lá;
+8. compõe o **destino**, o HOM, com o preflight `MATCH` da seção HOM, e exige dele relógio `system`,
+   `base_prefix` vazio, o mesmo arquivo de configuração da origem e os mesmos arquivos de política,
+   pelo SHA-256 de cada um;
+9. se a aprovação HOM já existe, termina com `ALREADY_APPROVED`, sem verificador e sem escrever;
+10. roda os checks do destino da composição HOM;
+11. com `--before-verifier`, termina com `READY_FOR_VERIFIER` e informa os digests do registro;
+12. roda o verificador da composição do DEV em cada membro, com o ambiente DEV;
+13. julga de novo, com os resultados. Só uma decisão aprovada grava a aprovação no HOM, create-once,
+    e a relê.
+
+**Vínculo de ambiente e de identidade (lição 8; D57).** Cada leitura e a escrita são de um ambiente só.
+
+| O quê | Ambiente | Identidade | Como é conferido |
+| --- | --- | --- | --- |
+| Documento de evidências | arquivo | nenhuma | leitor total, esquema 2; o SHA-256 do documento vai no relatório. Quem o liga aos runs é quem o coleta |
+| Políticas (`promotion/HOM.json`, `producers.json`, `quarantine.json`) | arquivos do checkout | nenhuma | lidos uma vez pela composição da origem; o SHA-256 de cada um vai no relatório; a composição do destino tem de ter os mesmos |
+| Listagem e Release (registro original) | DEV | role do DEV | preflight `MATCH` da composição DEV; adapter de registros ligado ao DEV (chaves `v2/DEV/releases/…`); uma versão por chave; `release_sha256` no relatório |
+| Aprovação do DEV | DEV | role do DEV | o mesmo adapter, que recusa outro ambiente; o aprovador lido vai no relatório (`origin.approval`) |
+| TRUST e SCAN | registry do DEV, por digest | role do DEV | `ArtifactVerifier.verify` com o ambiente DEV; a barreira da CL-09 §9.9 recusa uma chamada de outro ambiente (C-2) e um resultado que não seja da imagem pedida (C-4) |
+| Aprovação HOM que já exista | HOM | role do HOM | preflight `MATCH` da composição HOM; adapter de registros ligado ao HOM (chave `v2/HOM/approvals/…`) |
+| Checks do destino | HOM | role do HOM | os da composição HOM; os da origem não rodam |
+| Escrita e releitura da aprovação | HOM | role do HOM | create-once (`If-None-Match`), releitura por versão dentro do adapter e releitura do registro pelo comando |
+
+O comando não lê nada da release no HOM e não escreve nada no DEV. Um adapter ligado a um ambiente
+recusa a chamada do outro (`s3_releases.py`: "this adapter serves …"), e os testes dão a cada
+ambiente um mundo próprio, com registros ligados assim.
+
+**Matriz de gates.** A mesma regra do §3.1, com um gate a mais. Toda recusa é listada.
+
+| Gate | De onde vem o fato | Recusa quando |
+| --- | --- | --- |
+| `POLICY` | a tabela de políticas do pacote | o ambiente não tem política |
+| `PLAN` | `approval_policy.precopy_block_reasons`, sobre a política de promoção do HOM, os produtores aceitos e a quarentena, todos dos arquivos de `policies/` | a política de promoção do HOM está desligada (`POLICY_DISABLED`), uma unidade da release está fora dela (`OUTSIDE_POLICY_SCOPE`), um digest da release está em quarentena (`QUARANTINED`) ou o produtor não é aceito (`PRODUCER_NOT_ACCEPTED`) |
+| `DESTINATION` | os checks do destino da composição HOM | os checks não passaram ou não concluíram |
+| `IDENTITY` | o documento de evidências contra o registro original | a release, o commit de origem, o run ou a tentativa do build diferem do registro |
+| `DEV_PROMOTION` | a aprovação do DEV, lida no DEV pelo comando; e a seção `dev_promotion` do documento | ver abaixo |
+| `TRUST`, `SCAN` | `ArtifactVerifier.verify` da composição DEV, por membro | falta resultado, há mais de um, o digest é outro, o status não é `PASSED`, ou há resultado de artefato fora da release |
+| `COVERAGE` | a declaração por unidade do documento, como no §3.1 | como no §3.1 |
+| `CONSUMER_SMOKE` | o resumo por unidade do documento, como no §3.1, nas plataformas da política do HOM | como no §3.1; os digests consumidos têm de ser os do registro original |
+
+O `PLAN` do HOM usa o vocabulário de `BlockReason` e dá os mesmos motivos que `rules.evaluate` dá a
+uma release sem aprovação sobre um destino sem estado; um teste prende as duas coisas. Os motivos que
+dependem do estado do destino (hold, watermark à frente, stable divergente) **não** são julgados
+aqui: quem os julga é a promoção HOM, sobre o estado que ela lê.
+
+`DEV_PROMOTION` recusa quando falta qualquer um destes fatos, cada um com o próprio texto:
+
+- **a aprovação do DEV existe e é de política aceita.** O registro lido no DEV existe, e o
+  `approver` dele tem a forma `policy:<id>@<revisão de 40 hex>` com `<id>` em `dev_policies`. Uma
+  aprovação do mecanismo A (`login:actor_id`) ou de outra política recusa;
+- **há prova da promoção.** A seção `dev_promotion` existe. A aprovação do DEV sozinha nunca basta;
+- **a prova é desta release.** O ambiente lido é DEV; a release e o commit de origem são os do
+  registro; a operação é de ação `promote`;
+- **a leitura concluiu.** O run da leitura concluiu com `success`, a leitura saiu com 0, completa e
+  coerente, e achou a aprovação do DEV ligada à release;
+- **a release inteira foi promovida.** Cada unidade da release tem exatamente uma entrada, com
+  `outcome` `PROMOTED` e `effects` `CONFIRMED`. Uma unidade faltando, repetida, de fora da release,
+  recusada ou falhada recusa: a promoção parcial no DEV não aprova o HOM;
+- **com os mesmos digests.** Os membros de cada entrada são exatamente os da unidade, e para cada um
+  o digest do registro do DEV (`candidate`) e o digest do `stable` do DEV (`stable`) são o digest do
+  registro; nenhum membro estava com hold quando foi lido.
+
+Nada da aprovação do DEV é herdado: TRUST, SCAN, cobertura e consumer smoke são julgados de novo,
+contra o mesmo registro original.
+
+**O documento de evidências, esquema 2.** Registro `approval-evidence`, `schema_version` 2: as chaves
+do esquema 1 (§3.1) mais a seção `dev_promotion`. Uma política que pede a promoção do DEV lê só o
+esquema 2, e a do DEV lê só o esquema 1: o documento de um ambiente é recusado inteiro no outro. O
+leitor é total, como no §3.1. No esquema 2 ele recusa também um número que o JSON não escreve de
+volta (`NaN`, `Infinity`, ponto flutuante fora de faixa), em qualquer parte do documento, porque o
+relatório copia seções dele. O documento que o `approval_evidence_dev.py` gera continua aceito no DEV
+como é. A seção resume o relatório `independent-promotion-observation-dev`, esquema 1, que o
+`independent-read-dev.yml` escreve com a operação de promoção e `observe_promotion`:
+
+| Campo | Forma | De onde vem | A regra exige |
+| --- | --- | --- | --- |
+| `environment` | `DEV` ou `HOM` | `environment` do relatório | `DEV` |
+| `release` | `r<run>-a<tentativa>` | `release_id` | o do registro |
+| `source_sha` | texto | `source_sha` | o do registro |
+| `operation` | `op-<ação>-r<run>-a<tentativa>` | `operation` | ação `promote` |
+| `approval_binds_release` | booleano | a conferência `approval_binds_release` de `checks` | `true` |
+| `reading.run`, `reading.attempt` | números em texto | o run e a tentativa da leitura (`collector.run`) | só a forma; são procedência |
+| `reading.conclusion` | texto | `conclusion` do run da leitura, na API de Actions | `success` |
+| `reading.exit_code` | inteiro | `exit_code` | 0 |
+| `reading.complete` | booleano | `collection.complete` | `true` |
+| `reading.coherent` | booleano ou `null` | `collection.coherent` | `true` |
+| `units[].unit` | unidade do catálogo | `promotion.units[].unit` | as unidades da release, uma entrada cada |
+| `units[].outcome` | texto | `promotion.units[].outcome` | `PROMOTED` |
+| `units[].effects` | texto | `promotion.units[].effects` | `CONFIRMED` |
+| `units[].members.<membro>.candidate` | texto | `candidate_digest` do membro | o digest do registro |
+| `units[].members.<membro>.stable` | texto ou `null` | `stable_digest` do membro | o digest do registro |
+| `units[].members.<membro>.hold` | texto ou `null` | a causa do `hold` do membro, ou `null` | `null` |
+
+O coletor desse documento não existe e não é desta entrega. O que o contrato pede dele: escrever os
+campos como achou, sem reparar; não escrever documento se o relatório não for esse registro e esse
+esquema, ou se o run não for o do `independent-read-dev.yml`, deste repositório, na `develop`, com o
+id e a tentativa que o documento nomeia; e gravar em `sources` o SHA-256 de cada arquivo lido.
+
+**O relatório, esquema 2.** Registro `approval-policy-report`, `schema_version` 2: o esquema 1 mais
+`origin`, com o ambiente de origem, o ARN de quem leu o DEV e a aprovação do DEV lida (`approver` e
+`approved_at`, ou `null`); mais `policy.dev_policies`; mais `evidence.dev_promotion`. Em
+`provenance`, `caller_arn` é quem a composição do HOM observou, e é `null` enquanto o destino não foi
+composto. No bloco `plan`, quando ele existe, `status` e `release_status` são sempre `null`, porque
+nenhum `plan` roda, e `reasons` são os motivos do gate `PLAN`. A versão segue só o `--env`, qualquer
+que seja o resultado. O relatório do DEV continua o de esquema 1, byte a byte.
+
+**O registro e o que a promoção confere (interface com a #42).** O registro é o `approval` de
+esquema 1 do §1, sem campo novo, na chave `v2/HOM/approvals/<repository_id>-<owner_id>/<release_id>.json`
+do bucket de registros do HOM, create-once. Ele carrega `release` (`producer.repository`,
+`producer.repository_id`, `producer.owner_id` e `release_id`), `environment` `HOM`, `approved_at` (o
+`run_started_at` do run que aprova) e `approver`, que é
+`policy:approval-HOM-1@<revisão de 40 hex do pacote>`. Os bytes são os da codificação canônica do §4.2
+(chaves ordenadas, sem espaço, sem quebra de linha final). Com os valores sintéticos dos testes, que
+conferem esta linha contra o que o comando grava:
+
+```json
+{"approved_at":"2026-10-19T11:59:00.000000Z","approver":"policy:approval-HOM-1@cccccccccccccccccccccccccccccccccccccccc","environment":"HOM","record":"approval","release":{"producer":{"owner_id":10,"repository":"factory/v1","repository_id":100},"release_id":"r100-a1"},"schema_version":1}
+```
+
+Com o registro, a promoção pode conferir, antes de copiar:
+
+- **o emissor.** `approval_policy.parse_policy_approver(approver)` devolve o identificador e a
+  revisão, ou `None` para qualquer outro aprovador. O identificador tem de ser o de
+  `approval_policy.policy_for(Environment.HOM)` do pacote que a promoção roda;
+- **a revisão.** São os 40 hexadecimais do build pinado que gravou. O registro **não** prova que
+  essa revisão é da `develop`: decidir quais revisões são confiáveis é de quem lê;
+- **a release de origem.** `release` é a referência da release do DEV: com os mesmos ids de produtor
+  e o mesmo `release_id`, a chave do registro original é
+  `v2/DEV/releases/<repository_id>-<owner_id>/<release_id>.json`, e o registro lido nela tem de ter a
+  mesma referência;
+- **o ambiente.** `environment` é `HOM`. Uma aprovação do DEV nunca serve de aprovação HOM: são
+  chaves, ambientes e políticas diferentes.
+
+O registro **não** carrega os digests nem o SHA-256 do registro original. O vínculo com os digests é
+o do §4.4: a aprovação nomeia a release, e a release, create-once, com uma versão só na chave,
+nomeia os digests. O relatório do run que aprovou tem `release.release_sha256`, os digests, a
+aprovação do DEV lida e o SHA-256 do documento de evidências, mas é artifact do run, não registro.
+Se a promoção precisar do SHA-256 do registro original dentro do registro de aprovação, isso é um
+campo novo, logo um esquema 2 do `approval` (`release_codec.py`), que esta emenda não cria. Uma
+aprovação HOM gravada por outro escritor faz o comando terminar com `ALREADY_APPROVED`, mostrando o
+aprovador que achou, sem julgar e sem escrever: recusar um aprovador que não é o da política do HOM
+é conferência da promoção.
+
+**Saídas.** As do §3.1. 0: `APPROVED`, `ALREADY_APPROVED` ou `READY_FOR_VERIFIER`. 1: recusado por
+um gate. 2: invocação, configuração, preflight de qualquer das duas composições, release sem
+registro no DEV ou documento de evidências. 3: uma leitura ou o verificador não concluiu, ou o
+read-back não confere. 70: defeito.
+
+**Por que a prova do DEV chega assim.** O comando lê no DEV só o que precisa ser a fonte da verdade
+no instante da aprovação: o registro original, que dá os digests; a aprovação do DEV, que diz quem
+aprovou; e TRUST e SCAN, por digest. A promoção do DEV (recibos, eventos, estados e `stable` de todas
+as unidades) chega pelo documento, resumida da leitura independente que a D51 já exige depois da
+promoção e que lê exatamente esses objetos. As alternativas e por que não:
+
+- **o comando ler ele mesmo recibos, eventos, estados e `stable` no DEV.** Repetiria dentro do
+  aprovador as conferências da leitura independente e ampliaria o que ele lê com a role do DEV. O
+  que ganharia é o estado do DEV no instante da aprovação; o que cobre um digest que deixou de
+  servir depois da promoção é a quarentena, que o gate `PLAN` confere;
+- **uma composição só, do HOM, lendo o DEV por uma porta ligada ao DEV.** São duas contas e duas
+  roles (D57): uma composição tem um preflight e serve um ambiente (CL-09 §5). Duas composições, uma
+  depois da outra, mantêm isso;
+- **tudo pelo documento, inclusive o Release.** A fonte da verdade dos digests passaria a ser um
+  arquivo;
+- **duas invocações com um documento de decisão entre elas** (julgar com a role do DEV, gravar com a
+  do HOM). Quem grava não julgaria: gravaria pela palavra de um arquivo.
+
+**Tempo e concorrência (lição 6).** A listagem, a leitura do Release, a leitura das duas aprovações e
+o verificador são observações em instantes diferentes, não um instantâneo. Entre a leitura da
+aprovação HOM (passo 9) e a escrita (passo 13) outro escritor pode gravar: o create-once recusa a
+segunda gravação de conteúdo diferente, o comando termina com saída 3 e não há aprovação parcial.
+Uma repetição encontra a aprovação e não escreve. No DEV o comando lê só registros create-once e
+imagens por digest: uma escrita gerenciada intercalada no DEV não troca o que ele lê, no máximo faz
+uma leitura não concluir. O grupo de concorrência do destino HOM é do workflow, que não existe.
+
+**O que não está provado e o que esta camada não cobre (lição 4).**
+
+- Nenhuma execução HOM existe. Tudo aqui roda sobre portas de teste; nada foi lido nem gravado no HOM.
+- As duas identidades no mesmo processo (um perfil por ambiente) nunca foram exercitadas.
+- O documento de evidências é o que o chamador entrega. O comando confere a forma e os vínculos com
+  o registro; não confere o download nem os runs.
+- A prova da promoção é o que a leitura achou quando rodou. Um hold posterior no DEV, ou outra
+  release promovida por cima, não aparece. Um hold que já existia na leitura a deixa incoerente, e
+  ela recusa.
+- Uma release cuja promoção no DEV se completou em duas operações (uma parcial e depois o resto) não
+  tem uma leitura única com todas as unidades `PROMOTED`: a segunda operação relata a unidade já
+  corrente como `REFUSED`. Para essa unidade a leitura confere o estado contra o que a operação tinha
+  observado, não contra a release, e o relatório traz só o hash do motivo. A regra recusa essa
+  release. Aceitar mais de uma leitura é decisão que esta emenda não toma.
+- O comando lê o objeto corrente do registro, não uma versão por id. A listagem exige uma versão por
+  chave; listagem e leitura são duas observações.
+- A revisão no `approver` da aprovação do DEV não é comparada com nada: basta a forma e a política.
+- Os motivos de bloqueio que dependem do estado do HOM não são julgados na aprovação.
+- TRUST e SCAN valem para o digest, no instante da aprovação, lido no registry do DEV. A promoção
+  HOM tem as próprias conferências, na origem e no destino (#42).
+- TRUST e SCAN são os do verificador do DEV: a identidade de assinatura aceita, a política de scan
+  (DEC-23, com as exceções do DEV) e o confinamento são os do DEV (CL-14). A CL-14 deixa o
+  verificador do HOM pendente (decisão D-1), e a DEC-23 não decide o HOM. Se o HOM vier a ter
+  política de scan própria, esta aprovação não a aplica.
+- Sem a pré-busca dos layouts (opção B), o verificador não conclui e nenhuma aprovação é gravada,
+  como no §3.1.
+
+**Parada: a composição do HOM.** O `compose` recusa uma invocação do HOM por código, não por
+configuração: o backend padrão de registry serve só o DEV (CL-13 §1.3;
+`src/distroless_factory/composition.py`, passo 4), e sem ele a composição termina em "AWS mode cannot
+be composed yet: no backend for registry (CL-13)", antes de qualquer sessão. A aprovação HOM não usa
+o registry do HOM, mas só alcança o adapter de registros do HOM pelo `compose`. Enquanto isso não
+mudar, com a política de promoção do HOM ligada o comando terminaria com saída 2 no passo 8, sem
+escrever. Com ela desligada, que é o estado de hoje, ele recusa no passo 7 e não chega lá. Os dois
+comportamentos estão em teste. Dar ao HOM uma composição é de quem tiver a promoção HOM e o
+registry do HOM (#42 e a extensão da CL-13), fora desta emenda.
 
 ## 4. Releases com várias unidades (emenda F-0, #116, 2026-11-13)
 
@@ -419,6 +714,15 @@ declarado, como é hoje.
 
 ### 4.4 Aprovação ligada aos digests de todos os membros (L-02)
 
+**Nota de 2026-11-23 (#219, fatia 1b-2).** O mecanismo A foi retirado (§3). Os parágrafos abaixo sobre a regra
+do `approve`, o workflow `approve-dev.yml` e o vínculo da conta ficam como registro da F-1. O que vale hoje: o
+registro de aprovação é o mesmo (esquema 1, mesmos campos) e a aprovação é da release, sem aprovação parcial. A
+via por política (§3.1) liga a aprovação aos digests de todos os membros de outro jeito: TRUST e SCAN são
+verificados por membro, no digest do registro, e o consumer smoke de cada unidade tem de ter consumido os digests
+do registro. Do "Vínculo" abaixo continua valendo a primeira frase: a aprovação nomeia a release, e a release
+nomeia os digests. A evidência do run que ele descreve em seguida é a do mecanismo A; a da via por política é o
+relatório `approval-policy-report` (§3.1, "Saídas").
+
 O mecanismo A continua (§3). O registro de aprovação não muda: mesmo esquema 1 e mesmos campos
 (`release_codec.py:44`, `:144-154`), para release de uma ou de várias unidades. A aprovação é da
 release, não da unidade (`model.py:144-158`). Não existe aprovação parcial.
@@ -463,10 +767,18 @@ evidência do run grava o digest de cada membro e o SHA-256 dos bytes do Release
 | Aprovação ausente | `plan`: `APPROVAL_MISSING`, motivo global (`rules.py:27-30`, `:124-125`) que bloqueia a release inteira | nenhuma unidade é promovida | — |
 | Unidade da release fora da política | `OUTSIDE_POLICY_SCOPE`, motivo global (`rules.py:122-123`): a política nunca autoriza uma visão aparada da release | a release inteira fica bloqueada | a política de DEV é a de `policies/promotion/DEV.json`, que este contrato não muda |
 
+**Nota de 2026-11-23 (#219, fatia 1b-2).** Na linha "Registro ausente", o `approve` foi retirado (§3). Quem
+grava a aprovação hoje, o `approve-by-policy`, também recusa com saída 2 uma release sem registro, sem escrever
+(§3.1, passo 4).
+
 ### 4.6 HOM, recovery e vínculo de ambiente
 
 - **Só DEV.** HOM não tem escritor de registros (CL-10 §4.9, PR-2). Em HOM a decisão é global: uma
   release de várias unidades nunca ganha seleção parcial (`rules.py:195-197`). Este §4 não muda isso.
+  **Emenda de 2026-11-22 (#233, Parte B):** o HOM passa a ter um escritor contratado, o da aprovação
+  por política (§3.2), que grava só `v2/HOM/approvals/…`. O registro de Release do HOM e a cópia são da
+  promoção DEV → HOM (#42). A decisão global não muda: a aprovação HOM é da release inteira, e a prova
+  de uma promoção parcial no DEV a recusa.
 - **Recovery:** não muda.
 - **Ambiente (lição 8):** toda leitura e escrita deste §4 passa pelo adapter vinculado a DEV (§1), e
   as chaves continuam `v2/DEV/releases/…` e `v2/DEV/approvals/…`. O registro não grava o ambiente: o
@@ -484,6 +796,10 @@ evidência do run grava o digest de cada membro e o SHA-256 dos bytes do Release
 | `approve` de uma release de uma unidade | aceita, com os digests da unidade | sem mudança |
 | `approve` de uma release de duas ou mais unidades | recusada com saída 2 | aceita, com os digests de todos os membros |
 | Registro de aprovação | esquema 1 | esquema 1, sem mudança |
+
+**Nota de 2026-11-23 (#219, fatia 1b-2).** As duas linhas do `approve` ficam como registro da F-1: o subcomando
+foi retirado (§3). A aprovação por política (§3.1) aprova uma release de uma ou de várias unidades, inteira. As
+outras linhas não mudam, e um registro de aprovação gravado pelo `approve` continua sendo lido como está.
 
 ### 4.8 Critérios verificáveis para a F-1 (#117)
 

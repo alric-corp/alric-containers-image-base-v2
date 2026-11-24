@@ -3,10 +3,25 @@
 A thin layer of facts, apart from the pure cores (the plan resolver and the cycle orchestrator):
 it decides nothing, approves nothing and writes nothing operational. One cycle is one source build,
 ``r<run>-a<attempt>`` (the release id), its expected source SHA and its catalog units. For each unit
-and each step (build, scan, publish, sign, register, approve, promote, independent_read) the report
-carries what each service answered: runs and attempts with the SHA each one ran at, jobs, records,
-receipts, events, states, image digests and platforms, the origin of every value, the service times
-and the interval of each reading.
+and each step (build, scan, publish, sign, register, consumer_smoke, approve, promote,
+independent_read) the report carries what each service answered: runs and attempts with the SHA each
+one ran at, jobs, records, receipts, events, states, image digests and platforms, the origin of every
+value, the service times and the interval of each reading.
+
+The approval observed is the one by policy (owner decisions D20 and D51): the runs of
+``approve-policy-dev.yml`` and the approval record of the release. The consumer smoke is a step of
+its own, between the record and the approval: the runs of ``consumer-smoke-dev.yml``, one unit for
+each run. A run of either workflow is of this cycle only by the exact run name the workflow renders,
+``consumer smoke DEV <unit> <release>`` and ``approve DEV Release <release> by policy``: a consumer
+smoke run of another release or of another unit, and an approval of another release, are never
+listed under a unit of this cycle. Not covered: the observer lists those runs with their status and
+conclusion and does not open their artifacts, so it does not say that a consumer smoke passed on
+every platform, which digests it consumed, nor which consumer smoke runs an approval was given; two
+consumer smoke runs of one unit are two facts, and the observer does not choose between them; a run
+whose release or unit was given in another form fails its own input check and is not listed. The
+runs of the workflow of the human approver are no longer read. An approval record that mechanism
+wrote is still read as the approval record of the release: the observer reads no approver from the
+record, so it does not say which of the two mechanisms wrote it.
 
 Reuse, not a second implementation. S3 and ECR are read through the existing adapters and drivers
 (``S3ReleaseRecords``, ``S3TerminalReceipts``, ``S3UnitStates``, ``EcrIndexReader``,
@@ -135,12 +150,16 @@ FOUND, ABSENT, DENIED = reader.FOUND, reader.ABSENT, reader.DENIED
 INCOMPLETE, UNKNOWN, NOT_READ = reader.INCOMPLETE, reader.UNKNOWN, 'NOT_READ'
 CONCLUDED = frozenset({FOUND, ABSENT})
 ROLE, LOCAL = 'PIPELINE_ROLE', 'LOCAL_PRINCIPAL'
-STEPS = ('build', 'scan', 'publish', 'sign', 'register', 'approve', 'promote', 'independent_read')
+STEPS = ('build', 'scan', 'publish', 'sign', 'register', 'consumer_smoke', 'approve', 'promote',
+         'independent_read')
+# The steps whose runs are read from the listing of their own workflow, by run name; in the order of STEPS.
+LISTED = ('sign', 'register', 'consumer_smoke', 'approve', 'promote', 'independent_read')
 WORKFLOWS = {
     'build': '.github/workflows/build-scan-publish-dev.yml',
     'sign': '.github/workflows/sign-dev.yml',
     'register': '.github/workflows/release-register-dev.yml',
-    'approve': '.github/workflows/approve-dev.yml',
+    'consumer_smoke': '.github/workflows/consumer-smoke-dev.yml',
+    'approve': '.github/workflows/approve-policy-dev.yml',
     'promote': '.github/workflows/promote-dev.yml',
     'independent_read': '.github/workflows/independent-read-dev.yml',
 }
@@ -272,13 +291,19 @@ def _signs(title, unit, run):
 def _labels(step, release_id, unit, repository):
     """The run names each workflow can give a run of this cycle: labels, not proofs. The sign label
     (``_signs``) names the build run without its attempt, so it does not tell two attempts of the same
-    build apart, and one sign run can name several units. The approve and promote workflows take the
-    release as ``r<run>-a<attempt>`` or qualified by its repository, and their run name copies what was
-    given: both forms are this release."""
-    release, run = str(release_id), release_id.build.run
+    build apart, and one sign run can name several units. The promote workflow takes the release as
+    ``r<run>-a<attempt>`` or qualified by its repository, and its run name copies what was given: both
+    forms are this release. The consumer smoke and the approval by policy take the release only as
+    ``r<run>-a<attempt>``, and the whole run name is compared, never its beginning: the consumer smoke
+    label names the unit and the release, so a run of another unit or of another release has another
+    name, and so has a release or a unit that only begins with the ones of this cycle. The approval
+    label ends with ``by policy``: a run named as the workflow of the human approver named its runs is
+    not one."""
+    release = str(release_id)
     forms = (release, f'{repository}@{release}')
     return {'register': ((f'register DEV Release {release}',), False),
-            'approve': (tuple(f'approve DEV Release {form}' for form in forms), False),
+            'consumer_smoke': ((f'consumer smoke DEV {unit} {release}',), False),
+            'approve': ((f'approve DEV Release {release} by policy',), False),
             'promote': (tuple(f'promote DEV {form} window ' for form in forms), True),
             'independent_read': ((f'independent DEV release {release}',), False)}[step]
 
@@ -383,7 +408,7 @@ def observe(request, configuration, producer, *, binding, identity, s3, ecr, git
     since = origin.get('created_at') if origin and isinstance(origin.get('created_at'), str) else None
     query = '&created=' + quote('>=' + since, safe='') if since else ''
     listings = {}
-    for step in ('sign', 'register', 'approve', 'promote', 'independent_read'):
+    for step in LISTED:
         path = f'{hub.base}/workflows/{WORKFLOWS[step].rpartition("/")[2]}/runs'
         runs, result = read('github', 'runs', step,
                             lambda p=path, s=step: tuple(hub.bound(run, WORKFLOWS[s])
@@ -525,6 +550,7 @@ def observe(request, configuration, producer, *, binding, identity, s3, ecr, git
                          images={artifact: image(artifact) for artifact in unit.unit.members}),
             sign=sign,
             register=dict(labelled('register', unit), record=register),
+            consumer_smoke=labelled('consumer_smoke', unit),
             approve=dict(labelled('approve', unit), record=approve),
             promote=promote,
             independent_read=labelled('independent_read', unit))
@@ -534,8 +560,7 @@ def observe(request, configuration, producer, *, binding, identity, s3, ecr, git
                     release_record=release.source_sha if release else None),
         observer=request.observer_sha,
         **{step: sorted({run['head_sha'] for unit in report['units'] for run in unit['steps'][step]['runs']
-                         if run.get('head_sha')}) for step in ('sign', 'register', 'approve', 'promote',
-                                                                'independent_read')})
+                         if run.get('head_sha')}) for step in LISTED})
     return finish()
 
 

@@ -110,9 +110,11 @@ porta:
   `drivers/policy_files.py`;
 - **relógio**: `drivers/clock.py`.
 
-Os comandos que só gravam registros (`register-release` e `approve`) compõem um caminho
-reduzido, só de registros: não precisam do registro de imagens nem do verificador
-(comentário em `cli.py`, antes de `register-release`).
+O comando que só grava registros (`register-release`) compõe um caminho reduzido, só de
+registros: não precisa do registro de imagens nem do verificador (comentário em `cli.py`,
+antes de `register-release`). O `approve-by-policy` grava a aprovação pela composição inteira,
+porque lê o plano, os gates do destino e roda o verificador. O `approve`, que gravava a aprovação
+dada por pessoa pelo caminho reduzido, foi retirado (#219, fatia 1b-2).
 
 ```mermaid
 sequenceDiagram
@@ -167,7 +169,7 @@ Lidos de `cli.py` (função `parser`):
 | `promote` | Sim (S3 e ECR de DEV) | Planejar e executar a promoção em DEV |
 | `reconcile` | `inspect`: não. `repair`: só os reparos estreitos do contrato | Inspecionar ou reparar uma operação em DEV. `--receipts` pede o schema 3 |
 | `register-release` | Sim (só registros) | Gravar a Release com criação única e reler |
-| `approve` | Sim (só registros) | Gravar a aprovação com criação única e reler; um `--member-digest NOME=sha256:...` por membro |
+| `approve-by-policy` | Sim (só a aprovação) | Aprovar uma Release por política (`--env DEV|HOM`), com criação única e releitura, depois do plano, dos gates do destino, do documento de evidências e do verificador. Não recebe aprovador; o `approve`, que recebia, foi retirado (#219, fatia 1b-2) |
 | `--version` | Não | Versão pública e revisão da instalação pinada |
 
 Não existe subcomando `recover`: o parser só aceita identificadores de operação de

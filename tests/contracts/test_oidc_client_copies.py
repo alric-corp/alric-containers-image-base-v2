@@ -1,9 +1,10 @@
-"""The OIDC token client of #139 in its five other copies (#140).
+"""The OIDC token client of #139 in its four other copies (#140).
 
 promote-dev.yml carries the client that retries a transient failure of the token request (at most 3 requests,
 only HTTP 408, 425, 429, 500, 502, 503, 504, network errors and timeouts; fail closed otherwise). The same client
-is embedded in approve-dev.yml, release-register-dev.yml and ki08-s3-conformance.yml and is a module in
-hosted/ecr_conformance and hosted/ecr_model_conformance. These tests run every copy offline, with injected
+is embedded in release-register-dev.yml and ki08-s3-conformance.yml and is a module in hosted/ecr_conformance
+and hosted/ecr_model_conformance. The fifth copy, embedded in approve-dev.yml, left with that workflow (#219,
+slice 1b-2). These tests run every copy offline, with injected
 ``urlopen``, ``stderr`` and ``sleep``, and require its code to be that of promote-dev.yml (so the copies cannot drift).
 Standard library only.
 """
@@ -25,12 +26,11 @@ from tests.contracts.test_promote_dev_workflow import OIDC_SOURCE as PROMOTE_SOU
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / '.github' / 'workflows'
 HEREDOCS = {
-    'approve-dev.yml': 'cat > "$base/identity/approve/oidc_token.py" <<\'PY\'\n',
     'release-register-dev.yml': 'cat > "$base/identity/register/oidc_token.py" <<\'PY\'\n',
     'ki08-s3-conformance.yml': 'cat > "$base/identity/oidc_token.py" <<\'PY\'\n',
 }
 MODULES = ('hosted/ecr_conformance/oidc_token.py', 'hosted/ecr_model_conformance/oidc_token.py')
-CALLERS = ('approve-dev.yml', 'release-register-dev.yml', 'ki08-s3-conformance.yml', 'ki10-ecr-conformance.yml',
+CALLERS = ('release-register-dev.yml', 'ki08-s3-conformance.yml', 'ki10-ecr-conformance.yml',
            'ki11-ecr-model-conformance.yml')
 
 
@@ -90,8 +90,10 @@ class CopiesAreTheClientOf139Tests(unittest.TestCase):
             with self.subTest(copy=name):
                 self.assertEqual(_code(source), expected)
 
-    def test_the_five_copies_are_the_five_this_item_names(self):
+    def test_the_four_copies_are_the_four_this_item_names(self):
+        # Five until #219, slice 1b-2, which retired approve-dev.yml and its copy.
         self.assertEqual(set(_sources()), set(HEREDOCS) | set(MODULES))
+        self.assertEqual(len(_sources()), 4)
 
     def test_no_call_site_masks_the_exit_status(self):
         calls = 0
@@ -103,7 +105,7 @@ class CopiesAreTheClientOf139Tests(unittest.TestCase):
                     calls += 1
                     self.assertNotIn('||', line, name)
                     self.assertNotIn(';', line, name)
-        self.assertEqual(calls, 6)  # approve 1, register 2, ki08 1, ki10 1, ki11 1
+        self.assertEqual(calls, 5)  # register 2, ki08 1, ki10 1, ki11 1 (approve 1 until #219, slice 1b-2)
 
 
 class EveryCopyRetriesTests(unittest.TestCase):

@@ -33,7 +33,10 @@ WINDOW = 'synthetic-window'
 ORIGIN = {'sha': SOURCE, 'run': '77', 'attempt': '1', 'evidence_sha256': 'e5' * 32}
 BUILD = 'build-scan-publish-dev.yml'
 WORKFLOWS = dict(zip(STAGES, (BUILD, BUILD, BUILD, 'sign-dev.yml', 'release-register-dev.yml',
-                              'approve-dev.yml', 'promote-dev.yml', 'independent-read-dev.yml')))
+                              'consumer-smoke-dev.yml', 'approve-policy-dev.yml', 'promote-dev.yml',
+                              'independent-read-dev.yml'), strict=True))
+SIGN, REGISTER, SMOKE, APPROVE, PROMOTE, READ = (STAGES.index(name) for name in (
+    'sign', 'register', 'consumer_smoke', 'approve', 'promote', 'independent_read'))
 NUMBERS = {'alpha': 1, 'beta': 2, 'gamma': 3, 'delta': 4, 'lote': 7}
 REMOVED = object()
 
@@ -52,7 +55,7 @@ def stage(name, inputs=None, **bindings):
 
 
 def chain(name, together=()):
-    """The dispatch inputs of the six workflows of the base, literal or bound to an earlier result."""
+    """The dispatch inputs of the seven workflows of the chain, literal or bound to an earlier result."""
     which = {'units': ' '.join(together)} if together else {'unit': name}
     return [
         stage('build', {'sha': SOURCE, 'window': WINDOW, 'publish': True, **which}),
@@ -64,7 +67,10 @@ def chain(name, together=()):
               release=('build', 'release_id'), source_run=('build', 'run_id'), source_attempt=('build', 'attempt'),
               build_evidence=('build', 'evidence_reference'), scan_evidence=('scan', 'evidence_reference'),
               signature=('sign', 'evidence_reference')),
-        stage('approve', {'sha': SOURCE}, release=('register', 'release_id'), digests=('publish', 'member_digests')),
+        stage('consumer_smoke', {'sha': SOURCE, 'window': WINDOW, 'config_sha256': CONFIG, 'unit': name},
+              release=('register', 'release_id')),
+        stage('approve', {'sha': SOURCE, 'units': ' '.join(together) or name, 'window': WINDOW, 'config_sha256': CONFIG},
+              release=('register', 'release_id'), smoke_runs=('consumer_smoke', 'unit_run')),
         stage('promote', {'sha': SOURCE, 'window': WINDOW, 'config_sha256': CONFIG, 'resume': False},
               release=('register', 'release_id')),
         stage('independent_read', {'sha': SOURCE, 'window': WINDOW, 'config_sha256': CONFIG, 'source_sha': SOURCE,
@@ -91,7 +97,7 @@ def proven(entry, upto=STAGES[-1], *, attempt='1', at=None):
     """The results of a healthy chain of one unit of a plan, up to a stage and including it."""
     name, results, before, release = entry['unit'], [], None, None
     for index, each in enumerate(STAGES[:STAGES.index(upto) + 1]):
-        owner = name if entry['batch'] is None or each == 'sign' else entry['batch']
+        owner = name if entry['batch'] is None or each in core.PER_UNIT_IN_A_BATCH else entry['batch']
         run = str((1 if index < 3 else index) * 1000 + NUMBERS[owner])
         release = release or f'r{run}-a{attempt}'
         outputs = {'build': {'release_id': release, 'evidence_reference': f'build-evidence-{name}'},
@@ -217,7 +223,8 @@ class PlanInterfaceTests(Case):
 
     def test_what_the_interface_does_not_declare_is_refused_not_guessed(self):
         lote = plan(*batch('lote', 'alpha', 'beta'))
-        sign, read = ['units', 0, 'chain', 3], ['units', 0, 'chain', 7]
+        sign, read = ['units', 0, 'chain', SIGN], ['units', 0, 'chain', READ]
+        smoke, approve = ['units', 0, 'chain', SMOKE], ['units', 0, 'chain', APPROVE]
         cases = [
             (ONE, ['mode'], 'plan-only', 'FIELD_UNKNOWN'),
             (ONE, ['units', 0, 'members_digest'], 'x', 'FIELD_UNKNOWN'),
@@ -262,8 +269,10 @@ class PlanInterfaceTests(Case):
             (ONE, sign + ['stage'], 'stable', 'CHAIN_STAGES'),
             (ONE, sign + ['workflow'], '../sign-dev.yml', 'WORKFLOW'),
             (ONE, ['units', 0, 'chain', 1, 'workflow'], 'scan-dev.yml', 'BUILD_GROUP_WORKFLOW'),
-            (ONE, sign + ['workflow'], 'approve-dev.yml', 'WORKFLOW_REPEATED'),
+            (ONE, sign + ['workflow'], 'approve-policy-dev.yml', 'WORKFLOW_REPEATED'),
             (ONE, sign + ['workflow'], BUILD, 'WORKFLOW_REPEATED'),
+            (ONE, smoke + ['workflow'], 'approve-policy-dev.yml', 'WORKFLOW_REPEATED'),
+            (ONE, approve + ['workflow'], 'consumer-smoke-dev.yml', 'WORKFLOW_REPEATED'),
             (ONE, ['units', 0, 'chain', 1, 'inputs'], {'sha': SOURCE}, 'INPUTS_ON_A_STAGE_WITHOUT_DISPATCH'),
             (ONE, ['units', 0, 'chain', 2, 'bindings'], {'run': {'from_stage': 'build', 'output': 'run_id'}},
              'INPUTS_ON_A_STAGE_WITHOUT_DISPATCH'),
@@ -278,6 +287,16 @@ class PlanInterfaceTests(Case):
             (ONE, sign + ['bindings', 'digests', 'output'], 'built_digests', 'BINDING_OUTPUT_UNKNOWN'),
             (ONE, read + ['bindings', 'operation', 'output'], 'approval', 'BINDING_OUTPUT_UNKNOWN'),
             (ONE, sign + ['bindings', 'digests', 'output'], {}, 'BINDING_OUTPUT_UNKNOWN'),
+            # The consumer smoke run of the approval comes from the consumer smoke, a stage before it, and from
+            # what that result is: never from the approval itself, a later stage, or an output no result has.
+            (ONE, approve + ['bindings', 'smoke_runs', 'from_stage'], 'approve', 'BINDING_NOT_FROM_AN_EARLIER_STAGE'),
+            (ONE, approve + ['bindings', 'smoke_runs', 'from_stage'], 'promote', 'BINDING_NOT_FROM_AN_EARLIER_STAGE'),
+            (ONE, approve + ['bindings', 'smoke_runs', 'output'], 'smoke_run', 'BINDING_OUTPUT_UNKNOWN'),
+            (ONE, approve + ['bindings', 'smoke_runs', 'output'], 'unit_runs', 'BINDING_OUTPUT_UNKNOWN'),
+            (ONE, approve + ['inputs', 'smoke_runs'], 'alpha=r5001-a1', 'INPUT_DEFINED_TWICE'),
+            (ONE, smoke + ['bindings', 'release', 'from_stage'], 'consumer_smoke', 'BINDING_NOT_FROM_AN_EARLIER_STAGE'),
+            (ONE, ['units', 0, 'chain'], chain('alpha')[:SMOKE] + chain('alpha')[APPROVE:], 'CHAIN_STAGES'),
+            (ONE, ['stages'], [name for name in STAGES if name != 'consumer_smoke'], 'STAGE_ORDER'),
             (plan(ALPHA, unit('alpha')), [], None, 'UNIT_REPEATED'),
             (plan(ALPHA, put(unit('beta'), ['members'], ['beta', 'alpha-dev'])), [], None, 'MEMBER_IN_TWO_UNITS'),
             (plan(unit('beta', selected=False, reason='BLOCKED')), ['units', 0, 'chain'], chain('beta'),
@@ -286,6 +305,8 @@ class PlanInterfaceTests(Case):
              'BATCH_ON_A_UNIT_NOT_SELECTED'),
             (lote, ['units', 1, 'chain', 0, 'inputs', 'window'], 'another-window', 'BATCH_STAGE_DIFFERS'),
             (lote, ['units', 1, 'chain', 4, 'bindings', 'release', 'output'], 'run_id', 'BATCH_STAGE_DIFFERS'),
+            (lote, ['units', 1, 'chain', APPROVE, 'inputs', 'units'], 'beta alpha', 'BATCH_STAGE_DIFFERS'),
+            (lote, ['units', 1, 'chain', APPROVE, 'bindings', 'smoke_runs', 'output'], 'run_id', 'BATCH_STAGE_DIFFERS'),
         ]
         for a_plan, path, value, code in cases:
             with self.subTest(path=path, value=value, code=code):
@@ -305,9 +326,31 @@ class PlanInterfaceTests(Case):
             a_document = a_document[key]
         return a_document
 
-    def test_a_per_unit_stage_of_a_batch_may_differ_and_only_that_one(self):
-        self.assertTrue(report(plan(*batch('lote', 'alpha', 'beta')))['accepted'])
-        self.assertEqual(core.PER_UNIT_IN_A_BATCH, ('sign',))
+    def test_the_per_unit_stages_of_a_batch_may_differ_and_only_they(self):
+        lote = plan(*batch('lote', 'alpha', 'beta'))
+        self.assertTrue(report(lote)['accepted'])
+        self.assertEqual(core.PER_UNIT_IN_A_BATCH, ('sign', 'consumer_smoke'))
+        # The signature and the consumer smoke name their unit; every other stage is the same for the batch.
+        for index, name in enumerate(STAGES):
+            alpha, beta = (entry['chain'][index] for entry in lote['units'])
+            self.assertEqual(alpha != beta, name in core.PER_UNIT_IN_A_BATCH, name)
+            if name in core.BUILD_GROUP:
+                continue
+            other = report(put(lote, ['units', 1, 'chain', index, 'inputs', 'sha'], LATER))
+            if name in core.PER_UNIT_IN_A_BATCH:
+                self.assertTrue(other['accepted'], name)
+            else:
+                self.refused(other, 'BATCH_STAGE_DIFFERS', 'plan')
+
+    def test_a_binding_to_what_a_result_is_may_come_from_any_earlier_stage(self):
+        self.assertEqual(core.FROM_THE_RESULT, ('run_id', 'attempt', 'workflow_sha', 'evidence_sha256', 'member_digests',
+                                                'unit_run'))
+        for source in STAGES[:APPROVE]:
+            for output in core.FROM_THE_RESULT:
+                with self.subTest(source=source, output=output):
+                    bound = put(ONE, ['units', 0, 'chain', APPROVE, 'bindings', 'smoke_runs'],
+                                {'from_stage': source, 'output': output})
+                    self.assertTrue(report(bound)['accepted'])
 
     def test_the_shape_the_unstable_resolver_writes_today_is_not_taken_as_it_is(self):
         # Field names as read in the candidate under review; it is not imported and may still change.
@@ -389,13 +432,17 @@ class ResultsInterfaceTests(Case):
             (['results', 3, 'evidence', 'origin'], '', 'EVIDENCE'),
             (['results', 3, 'outputs'], None, 'OUTPUTS'),
             (['results', 3, 'outputs', 'release_id'], 'r1001-a1', 'OUTPUT_UNKNOWN'),
-            (['results', 6, 'outputs', 'stable'], 'true', 'OUTPUT_UNKNOWN'),
+            (['results', PROMOTE, 'outputs', 'stable'], 'true', 'OUTPUT_UNKNOWN'),
+            (['results', SMOKE, 'outputs', 'smoke_runs'], 'alpha=r5001-a1', 'OUTPUT_UNKNOWN'),
+            (['results', SMOKE, 'outputs', 'unit_run'], 'r5001-a1', 'OUTPUT_UNKNOWN'),
+            (['results', SMOKE, 'outputs', 'release_id'], 'r1001', 'OUTPUT_FORM'),
+            (['results', APPROVE, 'outputs', 'smoke_runs'], 'alpha=r5001-a1', 'OUTPUT_UNKNOWN'),
             (['results', 0, 'outputs', 'release_id'], 'r1001', 'OUTPUT_FORM'),
             (['results', 0, 'outputs', 'release_id'], 1001, 'OUTPUT_FORM'),
-            (['results', 6, 'outputs', 'op_id'], 'op-repair-r6001-a1', 'OUTPUT_FORM'),
-            (['results', 6, 'outputs', 'attestation'], 'promoted', 'OUTPUT_FORM'),
-            (['results', 6, 'outputs', 'unit_outcome'], 'CURRENT', 'OUTPUT_FORM'),
-            (['results', 6, 'outputs', 'receipt_sha256'], 'none', 'OUTPUT_FORM'),
+            (['results', PROMOTE, 'outputs', 'op_id'], 'op-repair-r6001-a1', 'OUTPUT_FORM'),
+            (['results', PROMOTE, 'outputs', 'attestation'], 'promoted', 'OUTPUT_FORM'),
+            (['results', PROMOTE, 'outputs', 'unit_outcome'], 'CURRENT', 'OUTPUT_FORM'),
+            (['results', PROMOTE, 'outputs', 'receipt_sha256'], 'none', 'OUTPUT_FORM'),
             (['results', 3], ['alpha', 'sign'], 'NOT_AN_OBJECT'),
             (['results'], {'alpha': []}, 'NOT_A_LIST'),
             (['schema_version'], 2, 'SCHEMA_VERSION'),
@@ -430,14 +477,16 @@ class ProgressionTests(Case):
         results = proven(ALPHA)
         expected = [('build', 'RUN_STAGE', 'OPERATOR_AUTHORIZATION'), ('scan', 'COLLECT_RESULT', 'OPERATOR_READ'),
                     ('publish', 'COLLECT_RESULT', 'OPERATOR_READ'), ('sign', 'RUN_STAGE', 'OPERATOR_AUTHORIZATION'),
-                    ('register', 'RUN_STAGE', 'OPERATOR_AUTHORIZATION'), ('approve', 'RUN_STAGE', 'OWNER_APPROVAL'),
-                    ('promote', 'RUN_STAGE', 'OPERATOR_AUTHORIZATION'),
+                    ('register', 'RUN_STAGE', 'OPERATOR_AUTHORIZATION'),
+                    ('consumer_smoke', 'RUN_STAGE', 'OPERATOR_AUTHORIZATION'),
+                    ('approve', 'RUN_STAGE', 'OPERATOR_AUTHORIZATION'), ('promote', 'RUN_STAGE', 'OPERATOR_AUTHORIZATION'),
                     ('independent_read', 'RUN_STAGE', 'OPERATOR_AUTHORIZATION')]
+        self.assertEqual([name for name, _, _ in expected], list(STAGES))
         for index, (name, action, requires) in enumerate(expected):
             with self.subTest(stage=name):
                 result = report(ONE, results[:index])
                 entry = of(result, 'alpha')
-                self.assertEqual(states(result, 'alpha'), ['PROVEN'] * index + ['NOT_STARTED'] * (8 - index))
+                self.assertEqual(states(result, 'alpha'), ['PROVEN'] * index + ['NOT_STARTED'] * (len(STAGES) - index))
                 self.assertEqual((entry['state'], entry['stop'], entry['waiting_for']), ('ACTION_PENDING', None, []))
                 found = entry['next_action']
                 self.assertEqual((found['stage'], found['action'], found['requires'], found['units'], found['workflow']),
@@ -472,13 +521,113 @@ class ProgressionTests(Case):
         self.assertEqual(register['evidence_required'],
                          ['identity', 'previous', 'digests', 'evidence', 'outputs.release_id'])
 
+    def test_the_consumer_smoke_is_bound_to_the_record_and_the_approval_to_the_consumer_smoke_run_of_the_unit(self):
+        results = proven(ALPHA)
+        smoke = of(report(ONE, results[:SMOKE]), 'alpha')['next_action']
+        self.assertEqual((smoke['stage'], smoke['workflow'], smoke['units'], smoke['inputs']),
+                         ('consumer_smoke', 'consumer-smoke-dev.yml', ['alpha'],
+                          {'sha': SOURCE, 'window': WINDOW, 'config_sha256': CONFIG, 'unit': 'alpha'}))
+        recorded = results[REGISTER]
+        self.assertEqual(smoke['bindings'], {'release': {
+            'from_stage': 'register', 'output': 'release_id', 'value': 'r1001-a1',
+            'run_id': recorded['identity']['run_id'], 'attempt': '1', 'evidence_sha256': recorded['evidence']['sha256']}})
+        self.assertEqual(smoke['previous'], {'stage': 'register', 'run_id': '4001', 'attempt': '1',
+                                             'evidence_sha256': recorded['evidence']['sha256']})
+        self.assertEqual(smoke['evidence_required'], ['identity', 'previous', 'digests', 'evidence', 'outputs.release_id'])
+        approve = of(report(ONE, results[:APPROVE]), 'alpha')['next_action']
+        smoked = results[SMOKE]
+        self.assertEqual((approve['stage'], approve['workflow'], approve['units'], approve['inputs']),
+                         ('approve', 'approve-policy-dev.yml', ['alpha'],
+                          {'sha': SOURCE, 'units': 'alpha', 'window': WINDOW, 'config_sha256': CONFIG}))
+        self.assertEqual(approve['bindings'], {
+            'release': {'from_stage': 'register', 'output': 'release_id', 'value': 'r1001-a1',
+                        'run_id': '4001', 'attempt': '1', 'evidence_sha256': recorded['evidence']['sha256']},
+            'smoke_runs': {'from_stage': 'consumer_smoke', 'output': 'unit_run',
+                           'value': {'unit': 'alpha', 'run': 'r5001-a1'}, 'run_id': '5001', 'attempt': '1',
+                           'evidence_sha256': smoked['evidence']['sha256']}})
+        self.assertEqual(approve['previous'], {'stage': 'consumer_smoke', 'run_id': '5001', 'attempt': '1',
+                                               'evidence_sha256': smoked['evidence']['sha256']})
+        # The run of the pair is the run and the attempt of the result itself: a second attempt is named as such.
+        again = proven(ALPHA, 'consumer_smoke', attempt='2')
+        value = of(report(ONE, again), 'alpha')['next_action']['bindings']['smoke_runs']
+        self.assertEqual((value['value'], value['run_id'], value['attempt']),
+                         ({'unit': 'alpha', 'run': 'r5001-a2'}, '5001', '2'))
+        # The unit of the pair is the unit, not one of its members, whatever the order the members are in.
+        swapped = put(ALPHA, ['members'], ['alpha-dev', 'alpha'])
+        self.assertEqual(of(report(plan(swapped), proven(swapped, 'consumer_smoke')), 'alpha')['next_action']['bindings'][
+            'smoke_runs']['value'], {'unit': 'alpha', 'run': 'r5001-a1'})
+        # And the unit of the pair is the unit of that same result, whatever else is in the plan.
+        beta = unit('beta')
+        both = report(plan(ALPHA, beta), proven(ALPHA, 'consumer_smoke') + proven(beta, 'consumer_smoke'))
+        self.assertEqual({name: of(both, name)['next_action']['bindings']['smoke_runs']['value'] for name in ('alpha', 'beta')},
+                         {'alpha': {'unit': 'alpha', 'run': 'r5001-a1'}, 'beta': {'unit': 'beta', 'run': 'r5002-a1'}})
+
+    def test_without_a_proven_consumer_smoke_the_approval_is_never_offered(self):
+        recorded = proven(ALPHA, 'register')
+        smoked = proven(ALPHA, 'consumer_smoke')
+        self.assertEqual(acting(report(ONE, recorded)), [('alpha', 'consumer_smoke', 'OPERATOR_AUTHORIZATION')])
+        self.assertEqual(acting(report(ONE, smoked)), [('alpha', 'approve', 'OPERATOR_AUTHORIZATION')])
+        beta = unit('beta')
+        cases = [
+            ('failed', dict(status='FAILED', failure='ERROR'), 'FAILED', [], 'STAGE_FAILED'),
+            ('refused by a gate', dict(status='FAILED', failure='GATE_REFUSED'), 'FAILED', [], 'GATE_REFUSED'),
+            ('not read back', dict(status='UNKNOWN', evidence=None, outputs={}), 'UNKNOWN', ['RESULT_UNKNOWN'], 'STATE_UNKNOWN'),
+            ('of another release', dict(outputs__release_id='r1002-a1'), 'UNKNOWN', ['RELEASE_MISMATCH'], 'STATE_UNKNOWN'),
+            ('with no release named', dict(outputs={}), 'UNKNOWN', ['OUTPUT_MISSING'], 'STATE_UNKNOWN'),
+            ('with no evidence', dict(evidence=None), 'UNKNOWN', ['EVIDENCE_MISSING'], 'STATE_UNKNOWN'),
+            ('of the images of another unit', dict(digests={member: digest(member) for member in beta['members']}),
+             'UNKNOWN', ['DIGESTS_INCOMPLETE', 'MEMBERS_NOT_OF_THE_UNIT'], 'STATE_UNKNOWN'),
+            ('of one image only', dict(digests={'alpha': digest('alpha')}), 'UNKNOWN', ['DIGESTS_INCOMPLETE'],
+             'STATE_UNKNOWN'),
+            ('of an image that is not the one built', dict(digests={'alpha': digest('alpha'), 'alpha-dev': digest('other')}),
+             'UNKNOWN', ['DIGESTS_DIVERGE'], 'STATE_UNKNOWN'),
+            ('of another workflow', dict(identity__workflow='approve-policy-dev.yml'), 'UNKNOWN', ['WORKFLOW_MISMATCH'],
+             'STATE_UNKNOWN'),
+            ('of another source', dict(identity__source_sha=LATER), 'UNKNOWN', ['SOURCE_SHA_MISMATCH'], 'STATE_UNKNOWN'),
+            ('that names another record before it', dict(previous__run_id='4002'), 'UNKNOWN', ['PREVIOUS_STATE_MISMATCH'],
+             'STATE_UNKNOWN'),
+        ]
+        for label, change, state, reasons, stop in cases:
+            with self.subTest(label):
+                result = report(plan(ALPHA, beta), but(smoked, 'alpha', 'consumer_smoke', **change))
+                record = at(result, 'alpha', 'consumer_smoke')
+                self.assertEqual((record['state'], record['reasons']), (state, reasons))
+                self.stopped(result, 'alpha', stop, 'consumer_smoke')
+                self.assertEqual((at(result, 'alpha', 'approve')['state'], [item for item in acting(result) if item[0] == 'alpha']),
+                                 ('NOT_STARTED', []))
+        # An approval handed in over any of them is not taken either, and nothing after it is offered.
+        for label, change, _, _, _ in cases:
+            with self.subTest(pushed=label):
+                pushed = report(ONE, but(proven(ALPHA, 'approve'), 'alpha', 'consumer_smoke', **change))
+                self.assertIn('STAGE_OUT_OF_ORDER', at(pushed, 'alpha', 'approve')['reasons'])
+                self.assertEqual((acting(pushed), of(pushed, 'alpha')['state']), ([], 'STOPPED'))
+        # Two consumer smoke runs of the unit, both green: neither is chosen, and the approval waits for one.
+        two = report(ONE, smoked + but(smoked, 'alpha', 'consumer_smoke', identity__run_id='5009')[SMOKE:])
+        self.not_taken(two, 'alpha', 'consumer_smoke', 'MULTIPLE_ATTEMPTS')
+        self.assertEqual((at(two, 'alpha', 'consumer_smoke')['attempts_seen'], acting(two)), (['5001/1', '5009/1'], []))
+        retried = report(ONE, smoked + proven(ALPHA, 'consumer_smoke', attempt='2')[SMOKE:])
+        self.not_taken(retried, 'alpha', 'consumer_smoke', 'MULTIPLE_ATTEMPTS')
+        self.assertEqual((at(retried, 'alpha', 'consumer_smoke')['attempts_seen'], acting(retried)), (['5001/1', '5001/2'], []))
+        # The run of another stage of the same chain handed in as the consumer smoke: one run is one dispatch, and
+        # neither stage is taken. The build run of the release is not its consumer smoke.
+        for name, run in (('build', '1001'), ('register', '4001')):
+            with self.subTest(the_run_of=name):
+                borrowed = report(ONE, but(smoked, 'alpha', 'consumer_smoke', identity__run_id=run))
+                self.assertIn('RUN_CLAIMED_TWICE', at(borrowed, 'alpha', 'consumer_smoke')['reasons'])
+                self.assertIn('RUN_CLAIMED_TWICE', at(borrowed, 'alpha', name)['reasons'])
+                self.assertEqual((acting(borrowed), of(borrowed, 'alpha')['state']), ([], 'STOPPED'))
+        # A consumer smoke with no record before it is ahead of its chain.
+        early = report(ONE, proven(ALPHA, 'sign') + smoked[SMOKE:])
+        self.not_taken(early, 'alpha', 'consumer_smoke', 'STAGE_OUT_OF_ORDER')
+        self.assertEqual((at(early, 'alpha', 'register')['state'], acting(early)), ('NOT_STARTED', []))
+
     def test_the_member_order_of_the_plan_is_kept_in_the_digests_of_an_action(self):
         swapped = put(ALPHA, ['members'], ['alpha-dev', 'alpha'])
         value = of(report(plan(swapped), proven(swapped, 'publish')), 'alpha')['next_action']['bindings']['digests']['value']
         self.assertEqual([pair['member'] for pair in value], ['alpha-dev', 'alpha'])
 
     def test_an_input_bound_to_an_output_the_proven_result_did_not_bring_is_not_released(self):
-        with_receipt = put(ONE, ['units', 0, 'chain', 7, 'bindings', 'receipt'],
+        with_receipt = put(ONE, ['units', 0, 'chain', READ, 'bindings', 'receipt'],
                            {'from_stage': 'promote', 'output': 'receipt_sha256'})
         results = proven(ALPHA, 'promote')
         result = report(with_receipt, results)
@@ -499,13 +648,27 @@ class ProgressionTests(Case):
         self.assertEqual(len(others | {first}), 4)
 
     def test_the_core_never_approves_and_never_promotes(self):
-        results = proven(ALPHA, 'register')
+        results = proven(ALPHA, 'consumer_smoke')
         result = report(ONE, results)
-        self.assertEqual(states(result, 'alpha')[5:], ['NOT_STARTED'] * 3)
-        self.assertEqual(acting(result), [('alpha', 'approve', 'OWNER_APPROVAL')])
+        self.assertEqual(states(result, 'alpha')[APPROVE:], ['NOT_STARTED'] * 3)
+        # The approval is offered as every dispatched stage is: an action of someone else, with no label of its own.
+        self.assertEqual(acting(result), [('alpha', 'approve', 'OPERATOR_AUTHORIZATION')])
         # Asking again changes nothing: only a result that comes from outside moves the approval.
         self.assertEqual(core.canonical(result), core.canonical(report(ONE, results)))
         self.assertNotIn('promote', [action['stage'] for action in result['summary']['execution']['actions']])
+        # The promotion is offered only on the result of an approval that came from outside, and is never done here:
+        # with every result but the promotion, the unit is still to be promoted, and nothing says it was.
+        approved = report(ONE, proven(ALPHA, 'approve'))
+        self.assertEqual((acting(approved), of(approved, 'alpha')['promotion'], approved['summary']['promotion']),
+                         ([('alpha', 'promote', 'OPERATOR_AUTHORIZATION')], None, {'PROMOTED': [], 'PARTIAL': []}))
+        self.assertEqual(at(approved, 'alpha', 'promote')['state'], 'NOT_STARTED')
+        # No stage is of a person: whatever the chain is at, the only two things an action needs are these.
+        needed = {entry['next_action']['requires'] for index in range(len(STAGES))
+                  for entry in report(ONE, proven(ALPHA)[:index])['units']}
+        self.assertEqual(needed, {'OPERATOR_AUTHORIZATION', 'OPERATOR_READ'})
+        for index in range(len(STAGES) + 1):
+            self.assertNotIn('OWNER', core.canonical(report(ONE, proven(ALPHA)[:index])))
+        self.assertFalse(hasattr(core, 'REQUIRES'))
 
     def test_the_report_says_what_it_does_not_guarantee(self):
         self.assertEqual(report(ONE)['limits'], sorted(core.LIMITS))
@@ -551,7 +714,7 @@ class TenCounterproofsTests(Case):
     def test_03_a_failed_scan_stops_the_chain_of_the_unit(self):
         result = report(ONE, failed(proven(ALPHA, 'scan'), 'alpha', 'scan'))
         self.stopped(result, 'alpha', 'STAGE_FAILED', 'scan')
-        self.assertEqual(states(result, 'alpha'), ['PROVEN', 'FAILED'] + ['NOT_STARTED'] * 6)
+        self.assertEqual(states(result, 'alpha'), ['PROVEN', 'FAILED'] + ['NOT_STARTED'] * (len(STAGES) - 2))
         self.assertIn({'code': 'INSPECT_FAILURE', 'stage': 'scan'}, of(result, 'alpha')['pending'])
         self.assertEqual(result['summary']['execution']['actions'], [])
         pushed = report(ONE, failed(proven(ALPHA, 'publish'), 'alpha', 'scan'))
@@ -580,6 +743,7 @@ class TenCounterproofsTests(Case):
         self.assertEqual(acting(absent), [('alpha', 'sign', 'OPERATOR_AUTHORIZATION')])
         skipped = report(ONE, published + proven(ALPHA, 'approve')[4:])
         self.not_taken(skipped, 'alpha', 'register', 'STAGE_OUT_OF_ORDER')
+        self.not_taken(skipped, 'alpha', 'consumer_smoke', 'STAGE_OUT_OF_ORDER')
         self.not_taken(skipped, 'alpha', 'approve', 'STAGE_OUT_OF_ORDER')
         self.stopped(skipped, 'alpha', 'STATE_UNKNOWN', 'register')
         cases = [(dict(evidence=None), 'UNKNOWN', ['EVIDENCE_MISSING']),
@@ -596,7 +760,7 @@ class TenCounterproofsTests(Case):
                 self.assertEqual((at(result, 'alpha', 'sign')['state'], at(result, 'alpha', 'sign')['reasons']),
                                  (state, reasons))
                 self.assertEqual((states(result, 'alpha')[4:], acting(result), of(result, 'alpha')['state']),
-                                 (['NOT_STARTED'] * 4, [], 'STOPPED'))
+                                 (['NOT_STARTED'] * (len(STAGES) - 4), [], 'STOPPED'))
         self.assertEqual(acting(report(ONE, signed)), [('alpha', 'register', 'OPERATOR_AUTHORIZATION')])
 
     def test_06_the_same_operation_again_is_not_a_second_one(self):
@@ -616,7 +780,7 @@ class TenCounterproofsTests(Case):
                 with self.subTest(stage=name, change=change):
                     result = report(ONE, but(proven(ALPHA, name), 'alpha', name, **change))
                     self.assertNotIn(name, [stage for _, stage, _ in acting(result)])
-                    self.assertEqual([record['repeats'] for record in of(result, 'alpha')['stages']], [0] * 8)
+                    self.assertEqual([record['repeats'] for record in of(result, 'alpha')['stages']], [0] * len(STAGES))
 
     def test_07_an_interrupted_run_leaves_the_unit_blocked_neither_failed_nor_succeeded(self):
         for name in STAGES:
@@ -640,11 +804,12 @@ class TenCounterproofsTests(Case):
         for change in (lambda r: failed(r, 'alpha', 'scan'), lambda r: unknown(r, 'alpha', 'scan'),
                        lambda r: failed(r, 'alpha', 'scan', 'GATE_REFUSED'),
                        lambda r: but(r, 'alpha', 'scan', identity__attempt='2')):
-            result = report(both, change(proven(ALPHA, 'scan')) + proven(beta, 'register') + proven(gamma))
+            result = report(both, change(proven(ALPHA, 'scan')) + proven(beta, 'consumer_smoke') + proven(gamma))
             self.assertEqual(of(result, 'alpha')['state'], 'STOPPED')
-            self.assertEqual(acting(result), [('beta', 'approve', 'OWNER_APPROVAL')])
-            self.assertEqual((of(result, 'gamma')['state'], states(result, 'beta')[:5]), ('COMPLETE', ['PROVEN'] * 5))
-        alone = report(plan(beta, gamma), proven(beta, 'register') + proven(gamma))
+            self.assertEqual(acting(result), [('beta', 'approve', 'OPERATOR_AUTHORIZATION')])
+            self.assertEqual((of(result, 'gamma')['state'], states(result, 'beta')[:APPROVE]),
+                             ('COMPLETE', ['PROVEN'] * APPROVE))
+        alone = report(plan(beta, gamma), proven(beta, 'consumer_smoke') + proven(gamma))
         self.assertEqual((of(result, 'beta'), of(result, 'gamma')), (of(alone, 'beta'), of(alone, 'gamma')))
 
     def test_09_results_of_different_attempts_are_not_mixed(self):
@@ -680,7 +845,7 @@ class TenCounterproofsTests(Case):
                     {'code': 'PROMOTION_STANDS_WITHOUT_INDEPENDENT_READ', 'stage': 'independent_read'}])
                 self.assertEqual((acting(result), result['summary']['execution']['actions']), ([], []))
         # The only two things the core ever offers are to run the next stage and to collect a result.
-        offered = {entry['next_action']['action'] for index in range(8)
+        offered = {entry['next_action']['action'] for index in range(len(STAGES))
                    for entry in report(ONE, proven(ALPHA)[:index])['units']}
         self.assertEqual(offered, {'RUN_STAGE', 'COLLECT_RESULT'})
 
@@ -688,7 +853,7 @@ class TenCounterproofsTests(Case):
 class ChainEdgeTests(Case):
     def test_a_result_ahead_of_its_chain_is_not_trusted_and_nothing_is_offered(self):
         results = proven(ALPHA)
-        for index in range(1, 8):
+        for index in range(1, len(STAGES)):
             with self.subTest(alone=STAGES[index]):
                 result = report(ONE, results[:index - 1] + results[index:index + 1]) if index > 1 else report(ONE, results[1:2])
                 self.not_taken(result, 'alpha', STAGES[index], 'STAGE_OUT_OF_ORDER')
@@ -716,8 +881,23 @@ class ChainEdgeTests(Case):
             result = report(both, but(proven(ALPHA, 'register'), 'alpha', 'register', outputs__release_id='r1002-a1'))
             self.not_taken(result, 'alpha', 'register', 'RELEASE_MISMATCH')
         with self.subTest('the workflow of another stage'):
-            result = report(both, but(proven(ALPHA, 'sign'), 'alpha', 'sign', identity__workflow='approve-dev.yml'))
+            result = report(both, but(proven(ALPHA, 'sign'), 'alpha', 'sign', identity__workflow='approve-policy-dev.yml'))
             self.not_taken(result, 'alpha', 'sign', 'WORKFLOW_MISMATCH')
+        with self.subTest('the consumer smoke run of another unit'):
+            theirs = proven(beta, 'consumer_smoke')[SMOKE]['identity']['run_id']
+            result = report(both, but(proven(ALPHA, 'consumer_smoke'), 'alpha', 'consumer_smoke', identity__run_id=theirs)
+                            + proven(beta, 'consumer_smoke'))
+            self.not_taken(result, 'alpha', 'consumer_smoke', 'RUN_CLAIMED_TWICE')
+            self.not_taken(result, 'beta', 'consumer_smoke', 'RUN_CLAIMED_TWICE')
+            self.assertEqual(acting(result), [])
+        with self.subTest('the consumer smoke of another release'):
+            result = report(both, but(proven(ALPHA, 'consumer_smoke'), 'alpha', 'consumer_smoke',
+                                      outputs__release_id='r1002-a1'))
+            self.not_taken(result, 'alpha', 'consumer_smoke', 'RELEASE_MISMATCH')
+        with self.subTest('the approval of the workflow of the human approver'):
+            result = report(both, but(proven(ALPHA, 'approve'), 'alpha', 'approve', identity__workflow='approve-dev.yml'))
+            self.not_taken(result, 'alpha', 'approve', 'WORKFLOW_MISMATCH')
+            self.assertEqual(acting(result), [('beta', 'build', 'OPERATOR_AUTHORIZATION')])
         with self.subTest('a unit the plan does not have'):
             self.refused(report(ONE, proven(beta, 'build')), 'UNIT_NOT_IN_THE_PLAN', 'results')
 
@@ -783,9 +963,9 @@ class ChainEdgeTests(Case):
     def test_a_consuming_workflow_may_run_at_another_commit_than_the_build(self):
         later = dict.fromkeys(STAGES[3:], LATER)
         result = report(ONE, proven(ALPHA, at=later))
-        self.assertEqual((of(result, 'alpha')['state'], states(result, 'alpha')), ('COMPLETE', ['PROVEN'] * 8))
+        self.assertEqual((of(result, 'alpha')['state'], states(result, 'alpha')), ('COMPLETE', ['PROVEN'] * len(STAGES)))
         self.assertEqual([record['workflow_sha_is_the_source'] for record in of(result, 'alpha')['stages']],
-                         [True] * 3 + [False] * 5)
+                         [True] * 3 + [False] * (len(STAGES) - 3))
         self.assertEqual({record['identity']['source_sha'] for record in of(result, 'alpha')['stages']}, {SOURCE})
         # The commit of the promotion run is what the independent read is given as the operation commit.
         read = of(report(ONE, proven(ALPHA, 'promote', at=later)), 'alpha')['next_action']
@@ -798,7 +978,7 @@ class ChainEdgeTests(Case):
         self.not_taken(result, 'alpha', 'build', 'RELEASE_IS_NOT_THE_BUILD_RUN')
         result = report(ONE, but(proven(ALPHA, 'promote'), 'alpha', 'promote', outputs__op_id='op-promote-r6002-a1'))
         self.not_taken(result, 'alpha', 'promote', 'OPERATION_IS_NOT_THE_PROMOTE_RUN')
-        for name in ('register', 'approve', 'promote', 'independent_read'):
+        for name in ('register', 'consumer_smoke', 'approve', 'promote', 'independent_read'):
             with self.subTest(stage=name):
                 other = report(ONE, but(proven(ALPHA, name), 'alpha', name, outputs__release_id='r1001-a2'))
                 self.not_taken(other, 'alpha', name, 'RELEASE_MISMATCH')
@@ -816,38 +996,90 @@ class ChainEdgeTests(Case):
 
     def test_every_reason_a_result_is_not_taken_is_kept_in_the_report(self):
         result = report(ONE, but(proven(ALPHA, 'sign'), 'alpha', 'sign', evidence=None, digests=None, outputs={},
-                                 previous=None, identity__source_sha=LATER, identity__workflow='approve-dev.yml'))
+                                 previous=None, identity__source_sha=LATER, identity__workflow='approve-policy-dev.yml'))
         self.not_taken(result, 'alpha', 'sign', 'DIGESTS_INCOMPLETE', 'EVIDENCE_MISSING', 'OUTPUT_MISSING',
                        'PREVIOUS_STATE_MISMATCH', 'SOURCE_SHA_MISMATCH', 'WORKFLOW_MISMATCH')
         self.assertEqual(counted(result), (4, 3, 0, 1, 0))
 
-    def test_every_combination_of_what_the_eight_stages_may_say(self):
-        """The oracle is written apart from the core: the chain is proven up to the first result that is not a success."""
+    def combinations(self):
+        """Each stage in its three kinds, and the report of the core for the results one combination gives.
+
+        A combination is one letter for each stage: - no result, S a success, F a failure, U a result that was
+        not read back. The plan is the same in every combination, so it is read once, as orchestrate reads it;
+        the tests that use this compare the two on what they enumerate.
+        """
         results = proven(ALPHA)
         kinds = {'S': lambda found, name, at: found, 'F': failed, 'U': unknown}
         variants = {(index, kind): change(results, 'alpha', STAGES[index])[index]
-                    for index in range(8) for kind, change in kinds.items()}
+                    for index in range(len(STAGES)) for kind, change in kinds.items()}
+        read = core.read_plan(ONE)
+        given = lambda combination: [variants[index, kind] for index, kind in enumerate(combination) if kind != '-']
+        return given, lambda combination: core._report(read, core.read_results(document(given(combination)), read))
+
+    def as_the_oracle_says(self, combination, found):
+        """The oracle is written apart from the core: the chain is proven up to the first result that is not a success."""
+        count = len(STAGES)
+        first = next((index for index, kind in enumerate(combination) if kind != 'S'), count)
+        expected = ['PROVEN'] * first + [
+            {'-': 'NOT_STARTED', 'F': 'FAILED', 'U': 'UNKNOWN'}[kind] if index == first
+            else ('NOT_STARTED' if kind == '-' else 'UNKNOWN')
+            for index, kind in enumerate(combination) if index >= first]
+        entry = found['units'][0]
+        stopped = next((index for index, state in enumerate(expected) if state in ('FAILED', 'UNKNOWN')), None)
+        if first == count:
+            outcome = ('COMPLETE', None, None)
+        elif stopped is None:
+            outcome = ('ACTION_PENDING', None, STAGES[first])
+        else:
+            outcome = ('STOPPED', STAGES[stopped], None)
+        self.assertEqual(([record['state'] for record in entry['stages']], entry['state'],
+                          entry['stop'] and entry['stop']['stage'], entry['next_action'] and entry['next_action']['stage']),
+                         (expected, *outcome), combination)
+        return expected
+
+    def test_every_combination_of_what_the_eight_stages_after_a_proven_build_may_say(self):
+        """With the build proven, the eight stages after it in every combination: 4^8, none left out."""
+        self.assertEqual((len(STAGES), STAGES[0]), (9, 'build'))
+        given, answer = self.combinations()
         checked = 0
-        for combination in itertools.product('-SFU', repeat=8):
-            given = [variants[index, kind] for index, kind in enumerate(combination) if kind != '-']
-            first = next((index for index, kind in enumerate(combination) if kind != 'S'), 8)
-            expected = ['PROVEN'] * first + [
-                {'-': 'NOT_STARTED', 'F': 'FAILED', 'U': 'UNKNOWN'}[kind] if index == first
-                else ('NOT_STARTED' if kind == '-' else 'UNKNOWN')
-                for index, kind in enumerate(combination) if index >= first]
-            entry = core.orchestrate(ONE, document(given))['units'][0]
-            found = [record['state'] for record in entry['stages']]
-            stopped = next((index for index, state in enumerate(expected) if state in ('FAILED', 'UNKNOWN')), None)
-            if first == 8:
-                outcome = ('COMPLETE', None, None)
-            elif stopped is None:
-                outcome = ('ACTION_PENDING', None, STAGES[first])
-            else:
-                outcome = ('STOPPED', STAGES[stopped], None)
-            self.assertEqual((found, entry['state'], entry['stop'] and entry['stop']['stage'],
-                              entry['next_action'] and entry['next_action']['stage']), (expected, *outcome), combination)
+        for tail in itertools.product('-SFU', repeat=8):
+            combination = ('S',) + tail
+            found = answer(combination)
+            self.as_the_oracle_says(combination, found)
+            if checked % 4099 == 0:     # the plan read once gives the report the public entry gives
+                self.assertEqual(found, core.orchestrate(ONE, document(given(combination))), combination)
             checked += 1
         self.assertEqual(checked, 4 ** 8)
+
+    def test_after_a_build_that_is_not_proven_no_later_stage_is_proven_whatever_it_says(self):
+        """The build absent, failed or not read back, and the eight stages after it.
+
+        Not every combination: that is 3 * 4^8 chains that all say the same thing, and it is what took the
+        enumeration of the nine stages beyond the time the hosted run has. Here: every pattern of which later
+        stages have a result (2^8), each with its results all successes, all failures and all not read back;
+        and 4000 seeded combinations of mixed kinds. With the test above, every combination of a proven build.
+        """
+        given, answer = self.combinations()
+        seen = set()
+        for build in '-FU':
+            for present in itertools.product((False, True), repeat=8):
+                for kind in 'SFU':
+                    seen.add((build,) + tuple(kind if there else '-' for there in present))
+        self.assertEqual(len(seen), 3 * (1 + 3 * (2 ** 8 - 1)))
+        chance = random.Random(219)
+        mixed = {(chance.choice('-FU'),) + tuple(chance.choice('-SFU') for _ in range(8)) for _ in range(4000)}
+        self.assertGreater(len(mixed - seen), 3500)
+        for number, combination in enumerate(sorted(seen | mixed)):
+            found = answer(combination)
+            expected = self.as_the_oracle_says(combination, found)
+            self.assertNotIn('PROVEN', expected)
+            entry = found['units'][0]
+            # Nothing is offered but the build itself, and only when it has no result at all and nothing came after it.
+            offered = entry['next_action'] and entry['next_action']['stage']
+            self.assertEqual(offered, 'build' if set(combination) == {'-'} else None, combination)
+            self.assertIsNone(entry['promotion'])
+            if number % 499 == 0:
+                self.assertEqual(found, core.orchestrate(ONE, document(given(combination))), combination)
 
 
 class BatchTests(Case):
@@ -859,7 +1091,7 @@ class BatchTests(Case):
     def both(self, upto=STAGES[-1], **keywords):
         return proven(self.alpha, upto, **keywords) + proven(self.beta, upto, **keywords)
 
-    def test_a_batch_is_one_operation_in_every_stage_but_the_signature(self):
+    def test_a_batch_is_one_operation_in_every_stage_but_the_signature_and_the_consumer_smoke(self):
         start = report(self.plan)
         self.assertEqual([(action['stage'], action['units']) for action in start['summary']['execution']['actions']],
                          [('build', ['alpha', 'beta']), ('build', ['gamma'])])
@@ -878,8 +1110,26 @@ class BatchTests(Case):
         for index, name in enumerate(STAGES[4:], 4):
             with self.subTest(stage=name):
                 result = report(self.plan, self.both(STAGES[index - 1]))
+                offered = [(name, ['alpha']), (name, ['beta'])] if name in core.PER_UNIT_IN_A_BATCH else [
+                    (name, ['alpha', 'beta'])]
                 self.assertEqual([(action['stage'], action['units']) for action in result['summary']['execution']['actions']],
-                                 [('build', ['gamma']), (name, ['alpha', 'beta'])])
+                                 [('build', ['gamma'])] + offered)
+        # The consumer smoke is one run for one unit: the unit that has it waits for the one that has not, and the
+        # approval of the batch is offered only when the two have it, with the run of each.
+        one_smoked = report(self.plan, self.both('register') + proven(self.alpha, 'consumer_smoke')[SMOKE:])
+        self.assertEqual((of(one_smoked, 'alpha')['state'], of(one_smoked, 'alpha')['waiting_for'],
+                          of(one_smoked, 'alpha')['next_action']), ('WAITING_FOR_SET', ['beta'], None))
+        self.assertEqual(acting(one_smoked), [('beta', 'consumer_smoke', 'OPERATOR_AUTHORIZATION'),
+                                              ('gamma', 'build', 'OPERATOR_AUTHORIZATION')])
+        self.assertNotIn('approve', [action['stage'] for action in one_smoked['summary']['execution']['actions']])
+        smoked = report(self.plan, self.both('consumer_smoke'))
+        self.assertEqual(of(smoked, 'alpha')['next_action']['operation_key'], of(smoked, 'beta')['next_action']['operation_key'])
+        self.assertEqual({name: (of(smoked, name)['next_action']['stage'], of(smoked, name)['next_action']['units'],
+                                 of(smoked, name)['next_action']['inputs']['units'],
+                                 of(smoked, name)['next_action']['bindings']['smoke_runs']['value'])
+                          for name in ('alpha', 'beta')},
+                         {'alpha': ('approve', ['alpha', 'beta'], 'alpha beta', {'unit': 'alpha', 'run': 'r5001-a1'}),
+                          'beta': ('approve', ['alpha', 'beta'], 'alpha beta', {'unit': 'beta', 'run': 'r5002-a1'})})
         done = report(self.plan, self.both())
         self.assertEqual((of(done, 'alpha')['state'], of(done, 'beta')['state']), ('COMPLETE', 'COMPLETE'))
 
@@ -902,9 +1152,14 @@ class BatchTests(Case):
     def test_a_unit_of_a_batch_stopped_anywhere_in_its_chain_holds_the_whole_batch(self):
         """A result ahead of its chain leaves a stage unknown beyond where the other unit is; the batch still stops."""
         cases = [
-            ('promotion with a read of beta ahead', self.both('approve') + proven(self.beta)[7:], 'independent_read'),
-            ('approval with a promotion of beta ahead', self.both('register') + proven(self.beta, 'promote')[6:], 'promote'),
-            ('record with an approval of beta ahead', self.both('sign') + proven(self.beta)[5:6], 'approve'),
+            ('promotion with a read of beta ahead', self.both('approve') + proven(self.beta)[READ:], 'independent_read'),
+            ('approval with a promotion of beta ahead', self.both('consumer_smoke') + proven(self.beta, 'promote')[PROMOTE:],
+             'promote'),
+            ('consumer smoke with an approval of beta ahead', self.both('register') + proven(self.beta)[APPROVE:APPROVE + 1],
+             'approve'),
+            ('record with an approval of beta ahead', self.both('sign') + proven(self.beta)[APPROVE:APPROVE + 1], 'approve'),
+            ('record with a consumer smoke of beta ahead', self.both('sign') + proven(self.beta)[SMOKE:SMOKE + 1],
+             'consumer_smoke'),
             ('build with a scan of beta and no build', proven(self.beta, 'scan')[1:], 'scan'),
             ('beta behind alpha, with a record and an approval ahead',
              proven(self.alpha, 'approve') + proven(self.beta, 'publish') + proven(self.beta, 'approve')[4:], 'register'),
@@ -965,8 +1220,13 @@ class BatchTests(Case):
 
     def test_a_unit_of_a_batch_is_complete_only_when_nothing_holds_the_batch(self):
         cases = [
-            ('two attempts of the promotion of beta', proven(self.beta, 'promote') + proven(self.beta, 'promote', attempt='2')[6:],
-             'SET_STATE_UNKNOWN', 'promote'),
+            ('two attempts of the promotion of beta',
+             proven(self.beta, 'promote') + proven(self.beta, 'promote', attempt='2')[PROMOTE:], 'SET_STATE_UNKNOWN', 'promote'),
+            ('the consumer smoke of beta failed', failed(proven(self.beta, 'consumer_smoke'), 'beta', 'consumer_smoke'),
+             'SET_FAILED', 'consumer_smoke'),
+            ('two consumer smoke runs of beta', proven(self.beta, 'consumer_smoke')
+             + but(proven(self.beta, 'consumer_smoke'), 'beta', 'consumer_smoke', identity__run_id='5009')[SMOKE:],
+             'SET_STATE_UNKNOWN', 'consumer_smoke'),
             ('the build of the batch failed for beta', failed(proven(self.beta, 'build'), 'beta', 'build'), 'SET_FAILED', 'build'),
             ('a gate refused the approval for beta', failed(proven(self.beta, 'approve'), 'beta', 'approve', 'GATE_REFUSED'),
              'SET_FAILED', 'approve'),
@@ -976,41 +1236,47 @@ class BatchTests(Case):
                 found = report(self.plan, proven(self.alpha) + of_beta)
                 self.stopped(found, 'alpha', reason, where)
                 self.assertEqual((states(found, 'alpha'), found['summary']['execution']['states']['COMPLETE']),
-                                 (['PROVEN'] * 8, 0))
+                                 (['PROVEN'] * len(STAGES), 0))
                 self.assertIn({'code': 'RECONCILE_THE_SET', 'stage': where}, of(found, 'alpha')['pending'])
         both = report(self.plan, self.both())
         self.assertEqual(both['summary']['execution']['states']['COMPLETE'], 2)
 
     def test_a_unit_never_waits_for_one_that_is_stopped(self):
-        """Every way three units of one batch can each be at a stage of a healthy chain: 729 histories."""
+        """Every way three units of one batch can each be at a stage of a healthy chain: 1000 histories."""
         three = batch('lote', 'alpha', 'beta', 'delta')
         a_plan, chains = plan(*three), [proven(entry) for entry in three]
-        kinds = {'ACTION_PENDING': 0, 'WAITING_FOR_SET': 0, 'STOPPED': 0, 'COMPLETE': 0}
-        for lengths in itertools.product(range(9), repeat=3):
+        kinds, waited = {'ACTION_PENDING': 0, 'WAITING_FOR_SET': 0, 'STOPPED': 0, 'COMPLETE': 0}, set()
+        histories = 0
+        for lengths in itertools.product(range(len(STAGES) + 1), repeat=3):
+            histories += 1
             found = report(a_plan, [result for chain_, length in zip(chains, lengths) for result in chain_[:length]])
             entries = {entry['unit']: entry for entry in found['units']}
             seen = {entry['state'] for entry in entries.values()}
             for entry in entries.values():
                 kinds[entry['state']] += 1
                 for name in entry['waiting_for']:
-                    self.assertEqual((entries[name]['state'], entries[name]['next_action']['stage']),
-                                     ('ACTION_PENDING', 'sign'), lengths)
+                    # A unit only ever waits for one that is offered a stage the batch runs unit by unit.
+                    self.assertEqual(entries[name]['state'], 'ACTION_PENDING', lengths)
+                    self.assertIn(entries[name]['next_action']['stage'], core.PER_UNIT_IN_A_BATCH, lengths)
+                    waited.add(entries[name]['next_action']['stage'])
             # Either the whole batch is stopped, or it is complete, or something is offered.
             self.assertTrue(seen == {'STOPPED'} or seen == {'COMPLETE'} or 'ACTION_PENDING' in seen, lengths)
             self.assertFalse('STOPPED' in seen and len(seen) > 1, lengths)
             if len(set(lengths)) == 1:
                 self.assertNotIn('STOPPED', seen, lengths)
         self.assertTrue(all(kinds.values()), kinds)
+        self.assertEqual((histories, waited), (1000, set(core.PER_UNIT_IN_A_BATCH)))
         # The outputs a result may leave out are all of the promotion, after which every stage is of the whole batch:
         # no unit can be stopped for an input of its own while another waits for it.
         self.assertEqual({name for name, (_, optional) in core.OUTPUTS.items() if optional}, {'promote'})
-        self.assertEqual(core.PER_UNIT_IN_A_BATCH, ('sign',))
+        self.assertEqual(core.PER_UNIT_IN_A_BATCH, ('sign', 'consumer_smoke'))
+        self.assertLess(max(STAGES.index(name) for name in core.PER_UNIT_IN_A_BATCH), PROMOTE)
 
     def test_one_operation_of_a_batch_is_released_for_all_its_units_or_for_none(self):
         """An input one unit cannot resolve holds the operation the batch shares, not only that unit."""
         receipt = {'from_stage': 'promote', 'output': 'receipt_sha256'}
-        a_plan = put(put(self.plan, ['units', 0, 'chain', 7, 'bindings', 'receipt'], receipt),
-                     ['units', 1, 'chain', 7, 'bindings', 'receipt'], receipt)
+        a_plan = put(put(self.plan, ['units', 0, 'chain', READ, 'bindings', 'receipt'], receipt),
+                     ['units', 1, 'chain', READ, 'bindings', 'receipt'], receipt)
         only_alpha = report(a_plan, but(self.both('promote'), 'alpha', 'promote', outputs__receipt_sha256='ab' * 32))
         for name in ('alpha', 'beta'):
             self.stopped(only_alpha, name, 'INPUT_UNRESOLVED', 'independent_read')
@@ -1055,6 +1321,11 @@ class BatchTests(Case):
         shared = report(self.plan, but(signed, 'beta', 'sign', identity__run_id='3001'))
         self.not_taken(shared, 'alpha', 'sign', 'RUN_CLAIMED_TWICE')
         self.not_taken(shared, 'beta', 'sign', 'RUN_CLAIMED_TWICE')
+        # So is the consumer smoke: one run is of one unit, and the approval of the batch is not offered on it.
+        smoked = report(self.plan, but(self.both('consumer_smoke'), 'beta', 'consumer_smoke', identity__run_id='5001'))
+        self.not_taken(smoked, 'alpha', 'consumer_smoke', 'RUN_CLAIMED_TWICE')
+        self.not_taken(smoked, 'beta', 'consumer_smoke', 'RUN_CLAIMED_TWICE')
+        self.assertEqual(acting(smoked), [('gamma', 'build', 'OPERATOR_AUTHORIZATION')])
         # A unit outside the batch cannot be in its run.
         outside = report(self.plan, self.both('build') + but(proven(self.gamma, 'build'), 'gamma', 'build',
                                                              identity__run_id='1007', outputs__release_id='r1007-a1'))
@@ -1079,7 +1350,7 @@ class BatchTests(Case):
                 self.assertIn({'code': 'DECIDE_PARTIAL_PROMOTION', 'stage': 'promote'}, of(result, 'alpha')['pending'])
                 self.assertEqual(acting(result), [('gamma', 'build', 'OPERATOR_AUTHORIZATION')])
         # The operator may read the release afterwards. The read is kept; the unit is never complete.
-        read = report(self.plan, self.partial() + proven(self.alpha)[7:])
+        read = report(self.plan, self.partial() + proven(self.alpha)[READ:])
         self.stopped(read, 'alpha', 'PARTIAL_PROMOTION', 'promote')
         self.assertEqual((at(read, 'alpha', 'independent_read')['state'], of(read, 'alpha')['promotion'],
                           read['summary']['promotion'], read['summary']['execution']['states']['COMPLETE']),
@@ -1103,7 +1374,7 @@ class BatchTests(Case):
             checked += 1
         self.assertEqual(checked, 400)
         # Nor when only one of the two units of the red job is handed in.
-        half = report(self.plan, self.both('approve') + self.partial()[6:7])
+        half = report(self.plan, self.both('approve') + self.partial()[PROMOTE:PROMOTE + 1])
         self.assertEqual(acting(half), [('gamma', 'build', 'OPERATOR_AUTHORIZATION')])
         self.stopped(half, 'beta', 'SET_RESULT_INCOMPLETE', 'promote')
 
@@ -1131,12 +1402,17 @@ class BatchTests(Case):
 
 
 # ---- facts of real runs, for the replay ------------------------------------------------------
-# Read from the run metadata and the artifacts GitHub keeps for two real DEV executions of this
+# Read from the run metadata and the artifacts GitHub keeps for three real DEV executions of this
 # repository, and written here sanitized: run ids, attempts, commits, artifact names and digests,
 # release and operation ids and image digests. No account, role, bucket or address. The script
 # that reads the saved files and the trace of what it read are in the evidence package.
-#   - release r43631324998-a1 (2026-11-14): one unit, the eight stages, every run on develop;
-#   - build 43737597701 (2026-11-15): a batch of two units, built and published, nothing after.
+#   - release r43631324998-a1 (2026-11-14): one unit, the eight stages the chain had then, every
+#     run on develop. It had no consumer smoke, and its approval ran in the workflow of the human
+#     approver: both are kept here as they were, and the chain of now does not read it as complete;
+#   - build 43737597701 (2026-11-15): a batch of two units, built and published, nothing after;
+#   - release r44981190456-a1 (2026-11-22): one unit, the nine stages, with the consumer smoke and
+#     the approval by policy. Two consumer smoke runs of that unit and release exist, and one of
+#     the same unit for another release: the approval was given the later of the two.
 # A replay is not a run of the chain: the core is given what those runs left, after the fact.
 REAL_SOURCE = '6d2be1e26c32cbff0017134e082bc6c0b8e5c350'   # the commit of the build run, and of the signing run
 REAL_LATER = '2a8772ba8a46df69776d736a76fd2fb820240a14'    # develop when register, approve and promote ran
@@ -1176,6 +1452,55 @@ REAL_RUNS = (   # stage, run, commit the workflow ran at, artifact, SHA-256 of t
      {'release_id': 'r43631324998-a1'}),
 )
 REAL_REGISTER_THAT_FAILED_FIRST = '43631758217'   # same commit, stopped at the check of its inputs
+# The workflow each of those eight runs ran in. The approval of that day ran in the workflow of the human approver:
+# a literal here, because the chain of the model no longer names it and what a run was does not change.
+REAL_WORKFLOWS_THEN = {'build': BUILD, 'scan': BUILD, 'publish': BUILD, 'sign': 'sign-dev.yml',
+                       'register': 'release-register-dev.yml', 'approve': 'approve-dev.yml',
+                       'promote': 'promote-dev.yml', 'independent_read': 'independent-read-dev.yml'}
+# Release r44981190456-a1: the build, the signature and the record ran at the source commit; the consumer smoke
+# the approval was given, the approval, the promotion and the independent read ran at a later commit of develop.
+NINE_SOURCE = '362ff428d6eaf0e5f9ce226e51bed2e5c523d135'
+NINE_LATER = '15539d753b203f154f1813d333348c9b33ff032e'
+NINE_WINDOW = 'dev-v2-prova-219-go1-26-20261122'
+NINE_CONFIG = '2f68f1cc5a464923406977f3f4728077bf7928eea1f0797cb01e41e448230666'
+NINE_DIGESTS = {
+    'go1-26': 'sha256:47903382fce8f760b0639f974427a8003c489d6aa39309f49ee19143c37b34c9',
+    'go1-26-dev': 'sha256:946a3830aa8d3ed6d0cb0d9065d9255bdc9bacc87ada80d7c846d38e398e56e6',
+}
+NINE_RUNS = (   # stage, run, commit the workflow ran at, artifact, SHA-256 of the artifact, outputs
+    ('build', '44981190456', NINE_SOURCE, 'sbom-and-build-inputs-1',
+     '1541cd8933ba4520719ed73842726fa1d93447bccbb4e89f53fd658c7f87a198',
+     {'evidence_reference': 'run 44981190456', 'release_id': 'r44981190456-a1'}),
+    ('scan', '44981190456', NINE_SOURCE, 'scan-evidence-1',
+     '98f2ef7c52242ccaf6a60669cb2f1563a74dd8d0f16d94edf9b6550ef824f1c4', {'evidence_reference': 'run 44981190456'}),
+    ('publish', '44981190456', NINE_SOURCE, 'publish-evidence-1',
+     '55e7742619427d2a84ea371e5e8c9b32cad3daf20c4e66e77f5bef8536355a0b', {}),
+    ('sign', '44981392281', NINE_SOURCE, 'signing-evidence-1',
+     '6dff305ac8938b0da228e007ccf26794c42ea3859f73315c61a0c975155e8f6d', {'evidence_reference': 'run 44981392281'}),
+    ('register', '44981501414', NINE_SOURCE, 'factory-v2-dev-register-reports-r44981501414-a1',
+     '051619ff72f5d24d2b80a339318bbd3ff258a704da8f15485e487f6a12c6cb94', {'release_id': 'r44981190456-a1'}),
+    ('consumer_smoke', '45034790464', NINE_LATER, 'factory-v2-dev-consumer-smoke-summary-r45034790464-a1',
+     '765ac1f2315594b5258c035912114dfb66667a70b5190135cd3ec129cf726651', {'release_id': 'r44981190456-a1'}),
+    ('approve', '45035441254', NINE_LATER, 'factory-v2-dev-approve-policy-reports-r45035441254-a1',
+     'df5c149be54eede175eeb28f9586610aee44858d1e2de7bdf8d6de1dd9222a80', {'release_id': 'r44981190456-a1'}),
+    ('promote', '45035821387', NINE_LATER, 'factory-v2-dev-promote-reports-r45035821387-a1',
+     '1a29d033e28b42ea55fcc93ce28de6f8166161d0c729ed098fab68a1a1fac6cb',
+     {'attestation': 'PROMOTED', 'op_id': 'op-promote-r45035821387-a1', 'release_id': 'r44981190456-a1',
+      'unit_outcome': 'PROMOTED'}),
+    ('independent_read', '45036145750', NINE_LATER, 'factory-v2-dev-independent-read-reports-r45036145750-a1',
+     '5d7d41decace46755dc8d64ba016ee39e46513a202d9d5f7b5c9128bffba18a7', {'release_id': 'r44981190456-a1'}),
+)
+# The other consumer smoke runs of that unit, both green on the two platforms.
+#   - the earlier one of the same release, at the source commit: the approval was not given it;
+#   - one of another release of the unit, with the digests that run consumed. The real approval that was given it
+#     (run 45035263881) refused: the summary is of another release, and the digests are not the ones of the record.
+NINE_SMOKE_EARLIER = ('44981585784', NINE_SOURCE, 'factory-v2-dev-consumer-smoke-summary-r44981585784-a1',
+                      '228ee5017dc98a04fcb74aed64b8a193141d61619e392b9219eaeb2dfb58c2f1')
+NINE_SMOKE_OF_ANOTHER_RELEASE = (
+    '45032116502', 'ea46741c201693ae46ca000359629a1a016a6513', 'factory-v2-dev-consumer-smoke-summary-r45032116502-a1',
+    'b35a793b02efa9e63c67b1e91945435f86fd4154f97ef323cd5b232e90355901', 'r43020204883-a1',
+    {'go1-26': 'sha256:8e51d983aa438e64edcdc5d8bfc330de5ed2274d4d057c4371cfc602351a873d',
+     'go1-26-dev': 'sha256:4178d91a036883339918268923642c2f8e61152b580f7d43ac53610f42d5e77f'})
 REAL_BATCH_SOURCE = '7a62a8446549dd7358c136e12f452ab2341a49fa'   # head of a branch that is not develop
 REAL_BATCH = {   # unit: the digests the one run published, read back
     'go1-26': {
@@ -1204,9 +1529,9 @@ def real(value, source=REAL_SOURCE):
     return {SOURCE: source, WINDOW: REAL_WINDOW, CONFIG: REAL_CONFIG}.get(value, value) if isinstance(value, str) else value
 
 
-def real_result(name, each, run, commit, source, digests, artifact, sha, outputs, before, **status):
+def real_result(name, each, run, commit, source, digests, artifact, sha, outputs, before, workflows=WORKFLOWS, **status):
     return {'unit': name, 'stage': each, 'status': 'SUCCEEDED', 'failure': None,
-            'identity': {'workflow': WORKFLOWS[each], 'run_id': run, 'attempt': '1', 'workflow_sha': commit,
+            'identity': {'workflow': workflows[each], 'run_id': run, 'attempt': '1', 'workflow_sha': commit,
                          'source_sha': source},
             'previous': before and {'stage': before['stage'], 'run_id': before['identity']['run_id'], 'attempt': '1',
                                     'evidence_sha256': before['evidence']['sha256']},
@@ -1215,12 +1540,30 @@ def real_result(name, each, run, commit, source, digests, artifact, sha, outputs
 
 
 def real_chain():
-    """The eight results release r43631324998-a1 left, each naming the one before it."""
+    """The eight results release r43631324998-a1 left, each naming the one before it, in the workflows of that day."""
     results = []
     for each, run, commit, artifact, sha, outputs in REAL_RUNS:
         results.append(real_result('python3-13', each, run, commit, REAL_SOURCE, dict(REAL_DIGESTS), artifact, sha, outputs,
+                                   results[-1] if results else None, REAL_WORKFLOWS_THEN))
+    return results
+
+
+def nine_chain():
+    """The nine results release r44981190456-a1 left, each naming the one before it."""
+    results = []
+    for each, run, commit, artifact, sha, outputs in NINE_RUNS:
+        results.append(real_result('go1-26', each, run, commit, NINE_SOURCE, dict(NINE_DIGESTS), artifact, sha, outputs,
                                    results[-1] if results else None))
     return results
+
+
+def nine(value):
+    """A plan of the tests with the commit, the window and the configuration of release r44981190456-a1."""
+    if isinstance(value, dict):
+        return {key: nine(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [nine(item) for item in value]
+    return {SOURCE: NINE_SOURCE, WINDOW: NINE_WINDOW, CONFIG: NINE_CONFIG}.get(value, value) if isinstance(value, str) else value
 
 
 def real_batch():
@@ -1246,37 +1589,120 @@ class ReplayTests(Case):
     def setUp(self):
         self.plan = real(plan(put(unit('python3-13'), ['members'], list(REAL_DIGESTS))))
         self.results = real_chain()
+        self.nine_plan = nine(plan(put(unit('go1-26'), ['members'], list(NINE_DIGESTS))))
+        self.nine = nine_chain()
 
     def test_a_real_chain_whose_later_stages_ran_at_other_commits_is_followed_to_the_end(self):
         for index, name in enumerate(STAGES):
             with self.subTest(next=name):
-                entry = of(report(self.plan, self.results[:index]), 'python3-13')
+                entry = of(report(self.nine_plan, self.nine[:index]), 'go1-26')
                 self.assertEqual((entry['state'], entry['stop'], entry['next_action']['stage']), ('ACTION_PENDING', None, name))
-        done = report(self.plan, self.results)
-        entry = of(done, 'python3-13')
-        self.assertEqual((entry['state'], entry['promotion'], entry['pending'], states(done, 'python3-13')),
-                         ('COMPLETE', 'PROMOTED', [], ['PROVEN'] * 8))
-        # Three commits ran the workflows of one chain; the commit the images were built from is one.
+        done = report(self.nine_plan, self.nine)
+        entry = of(done, 'go1-26')
+        self.assertEqual((entry['state'], entry['promotion'], entry['pending'], states(done, 'go1-26')),
+                         ('COMPLETE', 'PROMOTED', [], ['PROVEN'] * 9))
+        # Two commits ran the workflows of one chain; the commit the images were built from is one. The consumer
+        # smoke the approval was given ran at the later one, as the approval, the promotion and the read did.
         self.assertEqual([record['identity']['workflow_sha'] for record in entry['stages']],
-                         [REAL_SOURCE] * 4 + [REAL_LATER] * 3 + [REAL_READ])
-        self.assertEqual([record['workflow_sha_is_the_source'] for record in entry['stages']], [True] * 4 + [False] * 4)
-        self.assertEqual({record['identity']['source_sha'] for record in entry['stages']}, {REAL_SOURCE})
-        self.assertEqual(counted(done), (8, 8, 0, 0, 0))
+                         [NINE_SOURCE] * 5 + [NINE_LATER] * 4)
+        self.assertEqual([record['workflow_sha_is_the_source'] for record in entry['stages']], [True] * 5 + [False] * 4)
+        self.assertEqual({record['identity']['source_sha'] for record in entry['stages']}, {NINE_SOURCE})
+        self.assertEqual([record['identity']['workflow'] for record in entry['stages']][SMOKE:APPROVE + 1],
+                         ['consumer-smoke-dev.yml', 'approve-policy-dev.yml'])
+        self.assertEqual(counted(done), (9, 9, 0, 0, 0))
 
     def test_the_inputs_the_core_resolves_are_the_ones_the_real_dispatches_were_given(self):
         value = lambda index: {name: binding['value'] for name, binding in
-                               of(report(self.plan, self.results[:index]), 'python3-13')['next_action']['bindings'].items()}
-        self.assertEqual(value(3), {'build_run': '43631324998', 'digests': [
-            {'member': member, 'digest': REAL_DIGESTS[member]} for member in ('python3-13', 'python3-13-dev')]})
+                               of(report(self.nine_plan, self.nine[:index]), 'go1-26')['next_action']['bindings'].items()}
+        self.assertEqual(value(SIGN), {'build_run': '44981190456', 'digests': [
+            {'member': member, 'digest': NINE_DIGESTS[member]} for member in ('go1-26', 'go1-26-dev')]})
         # As the release record of the real run names them (its provenance block).
-        self.assertEqual({key: value(4)[key] for key in ('release', 'source_run', 'source_attempt')},
-                         {'release': 'r43631324998-a1', 'source_run': '43631324998', 'source_attempt': '1'})
+        self.assertEqual({key: value(REGISTER)[key] for key in ('release', 'source_run', 'source_attempt')},
+                         {'release': 'r44981190456-a1', 'source_run': '44981190456', 'source_attempt': '1'})
+        # As the title of the real consumer smoke run names them: the unit, a literal of the plan, and the release.
+        smoke = of(report(self.nine_plan, self.nine[:SMOKE]), 'go1-26')['next_action']
+        self.assertEqual((smoke['inputs'], value(SMOKE)),
+                         ({'sha': NINE_SOURCE, 'window': NINE_WINDOW, 'config_sha256': NINE_CONFIG, 'unit': 'go1-26'},
+                          {'release': 'r44981190456-a1'}))
+        # As the evidence document of the real approval names it: the consumer smoke run of the unit, with its attempt.
+        approve = of(report(self.nine_plan, self.nine[:APPROVE]), 'go1-26')['next_action']
+        self.assertEqual((approve['inputs']['units'], value(APPROVE)),
+                         ('go1-26', {'release': 'r44981190456-a1', 'smoke_runs': {'unit': 'go1-26', 'run': 'r45034790464-a1'}}))
         # As the report of the real independent read names them: the operation and the commit of its run.
-        self.assertEqual(value(7), {'release': 'r43631324998-a1', 'operation': 'op-promote-r43632074978-a1',
-                                    'operation_sha': REAL_LATER})
-        read = of(report(self.plan, self.results[:7]), 'python3-13')['next_action']
+        self.assertEqual(value(READ), {'release': 'r44981190456-a1', 'operation': 'op-promote-r45035821387-a1',
+                                       'operation_sha': NINE_LATER})
+        read = of(report(self.nine_plan, self.nine[:READ]), 'go1-26')['next_action']
         self.assertEqual((read['inputs']['source_sha'], read['bindings']['operation_sha']['run_id']),
-                         (REAL_SOURCE, '43632074978'))
+                         (NINE_SOURCE, '45035821387'))
+
+    def smoke_result(self, run, commit, artifact, sha, release='r44981190456-a1', digests=None):
+        return real_result('go1-26', 'consumer_smoke', run, commit, NINE_SOURCE, dict(digests or NINE_DIGESTS), artifact,
+                           sha, {'release_id': release}, self.nine[REGISTER])
+
+    def test_two_real_consumer_smoke_runs_of_one_unit_are_not_chosen_between(self):
+        earlier = self.smoke_result(*NINE_SMOKE_EARLIER)
+        both = report(self.nine_plan, self.nine[:APPROVE] + [earlier])
+        self.not_taken(both, 'go1-26', 'consumer_smoke', 'MULTIPLE_ATTEMPTS')
+        self.assertEqual(at(both, 'go1-26', 'consumer_smoke')['attempts_seen'], ['44981585784/1', '45034790464/1'])
+        self.stopped(both, 'go1-26', 'STATE_UNKNOWN', 'consumer_smoke')
+        self.assertEqual((acting(both), both['summary']['execution']['actions']), ([], []))
+        # Each of the two, alone, is a proven consumer smoke of the release: which one the approval is given is
+        # what whoever hands in the results reconciled, and the run offered is the one of the result handed in.
+        for given, run in (([earlier], 'r44981585784-a1'), (self.nine[SMOKE:APPROVE], 'r45034790464-a1')):
+            alone = of(report(self.nine_plan, self.nine[:SMOKE] + given), 'go1-26')
+            self.assertEqual((alone['next_action']['stage'], alone['next_action']['bindings']['smoke_runs']['value']),
+                             ('approve', {'unit': 'go1-26', 'run': run}))
+        # The real approval consumed the later run: handed in over the earlier one, it is not the approval of that chain.
+        crossed = report(self.nine_plan, self.nine[:SMOKE] + [earlier] + self.nine[APPROVE:])
+        self.not_taken(crossed, 'go1-26', 'approve', 'PREVIOUS_STATE_MISMATCH')
+        self.stopped(crossed, 'go1-26', 'STATE_UNKNOWN', 'approve')
+        self.assertEqual((of(crossed, 'go1-26')['promotion'], acting(crossed)), (None, []))
+
+    def test_a_real_consumer_smoke_of_another_release_of_the_unit_does_not_release_the_approval(self):
+        run, commit, artifact, sha, release, digests = NINE_SMOKE_OF_ANOTHER_RELEASE
+        other = self.smoke_result(run, commit, artifact, sha, release, digests)
+        found = report(self.nine_plan, self.nine[:SMOKE] + [other])
+        # The two reasons the real approval gave when it was handed that run: another release, other digests.
+        self.not_taken(found, 'go1-26', 'consumer_smoke', 'DIGESTS_DIVERGE', 'RELEASE_MISMATCH')
+        self.stopped(found, 'go1-26', 'STATE_UNKNOWN', 'consumer_smoke')
+        self.assertEqual((at(found, 'go1-26', 'approve')['state'], acting(found)), ('NOT_STARTED', []))
+        # With the digests of the record written in its place, it is still the consumer smoke of another release.
+        relabelled = self.smoke_result(run, commit, artifact, sha, release)
+        self.not_taken(report(self.nine_plan, self.nine[:SMOKE] + [relabelled]), 'go1-26', 'consumer_smoke', 'RELEASE_MISMATCH')
+
+    def test_the_real_chain_of_the_human_approver_is_followed_to_its_record_and_is_not_complete_in_the_chain_of_now(self):
+        """The fixture is what the runs of 2026-11-14 were. What changed is the chain they are read against."""
+        approval = self.results[5]
+        self.assertEqual((approval['stage'], approval['identity']['workflow'], approval['identity']['run_id']),
+                         ('approve', 'approve-dev.yml', '43631901776'))
+        self.assertEqual([result['stage'] for result in self.results],
+                         [name for name in STAGES if name != 'consumer_smoke'])
+        for index, name in enumerate(STAGES[:SMOKE + 1]):
+            with self.subTest(next=name):
+                entry = of(report(self.plan, self.results[:index]), 'python3-13')
+                self.assertEqual((entry['state'], entry['stop'], entry['next_action']['stage']), ('ACTION_PENDING', None, name))
+        # With everything those runs left: no consumer smoke, so the approval, the promotion and the read are ahead
+        # of the chain; and the approval is of a workflow the plan does not name. No stage is skipped to take them.
+        done = report(self.plan, self.results)
+        self.assertEqual(states(done, 'python3-13'), ['PROVEN'] * 5 + ['NOT_STARTED'] + ['UNKNOWN'] * 3)
+        self.not_taken(done, 'python3-13', 'approve', 'STAGE_OUT_OF_ORDER', 'WORKFLOW_MISMATCH')
+        self.not_taken(done, 'python3-13', 'promote', 'STAGE_OUT_OF_ORDER')
+        self.not_taken(done, 'python3-13', 'independent_read', 'STAGE_OUT_OF_ORDER')
+        self.stopped(done, 'python3-13', 'STATE_UNKNOWN', 'approve')
+        entry = of(done, 'python3-13')
+        self.assertEqual((entry['promotion'], done['summary']['promotion'], acting(done), counted(done)),
+                         (None, {'PROMOTED': [], 'PARTIAL': []}, [], (8, 5, 0, 3, 0)))
+        # Three commits ran those workflows, and the commit the images were built from is one.
+        self.assertEqual([result['identity']['workflow_sha'] for result in self.results],
+                         [REAL_SOURCE] * 4 + [REAL_LATER] * 3 + [REAL_READ])
+        self.assertEqual({result['identity']['source_sha'] for result in self.results}, {REAL_SOURCE})
+        # The inputs of the stages it is followed through are the ones its real dispatches were given.
+        value = lambda index: {name: binding['value'] for name, binding in
+                               of(report(self.plan, self.results[:index]), 'python3-13')['next_action']['bindings'].items()}
+        self.assertEqual(value(SIGN), {'build_run': '43631324998', 'digests': [
+            {'member': member, 'digest': REAL_DIGESTS[member]} for member in ('python3-13', 'python3-13-dev')]})
+        self.assertEqual({key: value(REGISTER)[key] for key in ('release', 'source_run', 'source_attempt')},
+                         {'release': 'r43631324998-a1', 'source_run': '43631324998', 'source_attempt': '1'})
 
     def test_the_register_run_that_failed_first_is_not_weighed_against_the_one_that_passed(self):
         first = real_result('python3-13', 'register', REAL_REGISTER_THAT_FAILED_FIRST, REAL_LATER, REAL_SOURCE, None, None,
@@ -1289,7 +1715,7 @@ class ReplayTests(Case):
         self.not_taken(both, 'python3-13', 'register', 'MULTIPLE_ATTEMPTS')
         self.assertEqual(at(both, 'python3-13', 'register')['attempts_seen'], ['43631758217/1', '43631805320/1'])
         self.stopped(both, 'python3-13', 'STATE_UNKNOWN', 'register')
-        self.assertEqual(of(report(self.plan, self.results[:5]), 'python3-13')['next_action']['stage'], 'approve')
+        self.assertEqual(of(report(self.plan, self.results[:5]), 'python3-13')['next_action']['stage'], 'consumer_smoke')
 
     def test_a_real_batch_build_is_one_run_for_two_units(self):
         a_plan, results = real_batch()
@@ -1626,12 +2052,24 @@ class SweepTests(Case):
             if action is not None:
                 index = STAGES.index(action['stage'])
                 self.assertEqual([record['state'] for record in records[:index + 1]], ['PROVEN'] * index + ['NOT_STARTED'])
+                self.assertIn(action['requires'], ('OPERATOR_AUTHORIZATION', 'OPERATOR_READ'))
+                if action['stage'] == 'approve':
+                    # The approval is only ever offered on a proven consumer smoke of every unit it covers, and the
+                    # run it is given for a unit is the run of the consumer smoke result of that unit.
+                    for name in action['units']:
+                        other = next(item for item in found['units'] if item['unit'] == name)
+                        smoke = other['stages'][SMOKE]
+                        self.assertEqual((smoke['state'], smoke['status']), ('PROVEN', 'SUCCEEDED'), name)
+                        bound = other['next_action']['bindings'].get('smoke_runs')
+                        if bound is not None and (bound['from_stage'], bound['output']) == ('consumer_smoke', 'unit_run'):
+                            self.assertEqual(bound['value'], {
+                                'unit': name, 'run': 'r{run_id}-a{attempt}'.format(**smoke['identity'])})
             for record in records:
                 if record['state'] == 'PROVEN':
                     self.assertEqual((record['status'], record['reasons']), ('SUCCEEDED', []))
                     self.assertTrue(record['evidence'] and record['identity']['source_sha'] == found['plan']['source_sha'])
                     self.assertEqual(sorted(record['digests']), sorted(entry['members']))
-            if records and records[6]['state'] == 'PROVEN' and records[6]['outputs']['attestation'] == 'PROMOTED':
+            if records and records[PROMOTE]['state'] == 'PROVEN' and records[PROMOTE]['outputs']['attestation'] == 'PROMOTED':
                 promoted.append(entry['unit'])
         self.assertEqual(found['summary']['promotion']['PROMOTED'], promoted)
         # One operation is offered to every unit it covers, and none of them has a stage that failed or is not known.
@@ -1656,8 +2094,8 @@ class SweepTests(Case):
                     if name not in core.PER_UNIT_IN_A_BATCH and len(set(started.values())) > 1:
                         self.assertEqual(entry['state'], 'STOPPED', (entry['unit'], name))
             if entry['state'] == 'COMPLETE':
-                self.assertEqual([record['state'] for record in entry['stages']], ['PROVEN'] * 8)
-                self.assertEqual(entry['stages'][6]['outputs']['attestation'], 'PROMOTED')
+                self.assertEqual([record['state'] for record in entry['stages']], ['PROVEN'] * len(STAGES))
+                self.assertEqual(entry['stages'][PROMOTE]['outputs']['attestation'], 'PROMOTED')
         given, *parts = counted(found)
         self.assertEqual(given, sum(parts))
         return found
@@ -1692,7 +2130,7 @@ class SweepTests(Case):
         for _ in range(6000):
             results = []
             for entry in (alpha, beta, gamma, unit('delta')):
-                results += proven(entry)[:chance.randrange(0, 9)]
+                results += proven(entry)[:chance.randrange(0, len(STAGES) + 1)]
             for _ in range(chance.randrange(0, 4)):
                 if results:
                     index = chance.randrange(len(results))
