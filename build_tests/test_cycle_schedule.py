@@ -1420,6 +1420,19 @@ class DeadlineTests(unittest.TestCase):
             schedule.deadline_ask(lambda arguments: asked.append(arguments), deadline)(['list'])
         self.assertEqual((len(sim.calls), asked), (1, []))
 
+    def test_an_evaluation_that_starts_past_its_deadline_makes_no_call_at_all(self):
+        moments = iter([NOW])
+        late = lambda: next(moments, NOW + 10_000)       # the first reading of the clock starts the deadline, the rest is late
+        sim, asked = Sim(), []
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = schedule.main(NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units='python3-13'),
+                                 environ=ENVIRON, reader=sim, fetcher=sim, ask=lambda arguments: asked.append(arguments), clock=late)
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
+        self.assertEqual((code, sim.calls, asked), (3, [], []))      # no read, no download and no CLI call
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertIn({'unit': None, 'code': 'EVALUATION_DEADLINE'}, record['verdict']['indeterminate'])
+
     def test_a_layer_that_turns_a_refused_read_into_a_hold_cannot_hide_the_deadline(self):
         clock = Clock()
         deadline = schedule.Deadline(clock, 60)
