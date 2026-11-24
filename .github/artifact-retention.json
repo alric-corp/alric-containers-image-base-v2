@@ -23,6 +23,7 @@
     {"workflow": "ki11-ecr-model-conformance.yml", "name_prefix": "factory-v2-ki11-ecr-model-conformance-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "promote-dev.yml", "name_prefix": "factory-v2-dev-promote-reports-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "release-register-dev.yml", "name_prefix": "factory-v2-dev-register-reports-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "resumo-diario.yml", "name_prefix": "resumo-diario-record-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "sign-dev.yml", "name_prefix": "signing-evidence-", "retention_days": 90, "basis": "RD-09"}
   ]
 }
