@@ -1,8 +1,11 @@
-"""Contract of .github/workflows/cycle-schedule.yml (#179 cut 3c-1, #239): the evaluator reads and starts nothing.
+"""Contract of .github/workflows/cycle-schedule.yml (#179 cut 3c-1 and 3c-2, #239): the evaluator reads and starts nothing.
 
 It decides, for each unit, whether a cycle is needed, and writes one record. The contract is closed and offline:
 
-- the only trigger is workflow_dispatch (no schedule, no cron, no workflow_call: the schedule is the next increment);
+- the triggers are workflow_dispatch and the schedule of two daily slots, 17 11 and 17 23 UTC (08:17 and 20:17 in Sao
+  Paulo), the same two the evaluator declares; no other trigger, no workflow_call;
+- a scheduled run takes no input: its sha is its own, the mode is fixed `evaluate`, the whole catalog, 720 minutes; the
+  guard accepts exactly the manual dispatch and the declared schedule, on develop, and refuses any other event;
 - the one value of the input `mode` is `evaluate`, with a default and a guard that refuse any other;
 - the top-level permissions are contents: read, and the one job adds actions: read and nothing else: no actions write,
   no id-token, no role, no AWS action, no environment, no repository variable;
@@ -29,11 +32,16 @@ from tests.contracts.test_promote_dev_workflow import PINS, load
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/cycle-schedule.yml'
 TEXT = WORKFLOW.read_text(encoding='utf-8')
+CRONS = ('17 11 * * *', '17 23 * * *')
 NAMES = ('Check dispatch origin', 'Check out the requested commit', 'Confirm checked-out commit', 'Set up Python',
          'Install the pinned core package', 'Evaluate the schedule', 'Upload the decision record')
+ENV = {'DISPATCH_SHA': "${{ github.event_name == 'schedule' && github.sha || inputs.sha }}",
+       'DISPATCH_MODE': "${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }}",
+       'DISPATCH_UNITS': "${{ github.event_name == 'schedule' && '' || inputs.units }}",
+       'DISPATCH_INTERVAL': "${{ github.event_name == 'schedule' && '720' || inputs.expected_interval_minutes }}"}
 ALLOWED_ACTIONS = ('actions/checkout', 'actions/setup-python', 'actions/upload-artifact')
 FORBIDDEN_TEXT = ('id-token', 'role-to-assume', 'OPERATOR_ROLE_ARN', 'AWS_', 'aws-actions', 'configure-aws-credentials',
-                  'workflow_call', 'cron', 'environment:', 'secrets.', 'vars.', 'toJSON', 'pull_request', 'push:',
+                  'workflow_call', 'environment:', 'secrets.', 'vars.', 'toJSON', 'pull_request', 'push:',
                   'factory-v2-destination-DEV', 'actions: write', 'workflow_run', 'gh ', 'curl', 'format(')
 
 
@@ -51,8 +59,10 @@ def problems(text):
         doc = load(text)
     except ValueError as error:
         return [f'unreadable: {error}']
-    if list(doc.get('on', {})) != ['workflow_dispatch']:
-        out.append('manual trigger only')
+    if sorted(doc.get('on', {})) != ['schedule', 'workflow_dispatch']:
+        out.append('the triggers are the manual dispatch and the schedule only')
+    if doc.get('on', {}).get('schedule') != [{'cron': cron} for cron in CRONS]:
+        out.append('the schedule is the two declared daily slots')
     inputs = doc.get('on', {}).get('workflow_dispatch', {}).get('inputs', {})
     if set(inputs) != {'sha', 'mode', 'units', 'expected_interval_minutes'} \
             or any(inputs.get(name, {}).get('type') != 'string' for name in inputs) \
@@ -91,9 +101,20 @@ def problems(text):
             out.append('dispatch input interpolated into a shell')
     if [step.get('if') for step in steps] != [None] * 6 + ['always()']:
         out.append('every step runs after success, and only the upload runs always')
+    checkout = next((step for step in steps if step.get('name') == NAMES[1]), {})
+    if checkout.get('with', {}).get('ref') != "${{ github.event_name == 'schedule' && github.sha || inputs.sha }}":
+        out.append('the checkout is of the sha the run executes: its own on the schedule, the input on the dispatch')
+    evaluate = next((step for step in steps if step.get('name') == 'Evaluate the schedule'), {})
+    if evaluate.get('env') != {'GITHUB_TOKEN': '${{ github.token }}', 'SCHEDULE_CRON': '${{ github.event.schedule }}'}:
+        out.append('the evaluate step has the token and the cron that fired the run, nothing else')
+    if job.get('env') != ENV:
+        out.append('a scheduled run takes no input: its sha, the fixed mode, no units and 720 minutes')
     guard = next((step.get('run', '') for step in steps if step.get('name') == NAMES[0]), '')
     for line in ('[ "$DISPATCH_MODE" = evaluate ]', '[[ "$DISPATCH_INTERVAL" =~ ^[1-9][0-9]{0,4}$ ]]',
-                 '[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]', '[ "$GITHUB_REF" = refs/heads/develop ]',
+                 'case "$GITHUB_EVENT_NAME" in', 'workflow_dispatch) ;;',
+                 "[ \"$SCHEDULE_CRON\" = '17 11 * * *' ] || [ \"$SCHEDULE_CRON\" = '17 23 * * *' ]",
+                 "[ \"$DISPATCH_UNITS\" = '' ]", '[ "$DISPATCH_INTERVAL" = 720 ]',
+                 '*) fail "manual dispatch or the declared schedule required" ;;', '[ "$GITHUB_REF" = refs/heads/develop ]',
                  '[ "$DISPATCH_SHA" = "$GITHUB_SHA" ]', '[[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]]',
                  '.github/workflows/cycle-schedule.yml@$GITHUB_REF'):
         if line not in guard:
@@ -118,12 +139,12 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
 
     def test_the_title_is_a_plain_text_with_two_inputs_and_no_function(self):
         name = next(line for line in TEXT.splitlines() if line.startswith('run-name:'))
-        self.assertEqual(name, 'run-name: cycle schedule ${{ inputs.mode }} at ${{ inputs.sha }}')
-        self.assertNotRegex(name, r'format\(|&&|\|\||fromJSON|toJSON|contains\(')
+        self.assertEqual(name, "run-name: cycle schedule ${{ github.event_name }} ${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }} at ${{ github.sha }}")
+        self.assertNotRegex(name, r'format\(|fromJSON|toJSON|contains\(')
 
     def test_the_evaluate_step_hands_the_token_and_nothing_else_and_names_no_variable(self):
         step = next(s for s in load(TEXT)['jobs']['evaluate']['steps'] if s['name'] == 'Evaluate the schedule')
-        self.assertEqual(step['env'], {'GITHUB_TOKEN': '${{ github.token }}'})
+        self.assertEqual(step['env'], {'GITHUB_TOKEN': '${{ github.token }}', 'SCHEDULE_CRON': '${{ github.event.schedule }}'})
         code = step['run']
         self.assertIn('set -euo pipefail', code)
         self.assertEqual(len(re.findall(r'cycle_schedule\.py"? evaluate', code)), 1)
@@ -201,7 +222,7 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
     def test_the_guard_binds_the_run_to_develop_and_to_the_sha(self):
         doc = load(TEXT)
         checkout = next(s for s in doc['jobs']['evaluate']['steps'] if s['name'] == NAMES[1])
-        self.assertEqual(checkout['with']['ref'], '${{ inputs.sha }}')
+        self.assertEqual(checkout['with']['ref'], "${{ github.event_name == 'schedule' && github.sha || inputs.sha }}")
         self.assertIs(checkout['with']['persist-credentials'], False)
 
     def test_the_python_is_3_15_and_the_time_limits_hold_the_budget_of_the_evaluator(self):
@@ -212,14 +233,65 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         self.assertLessEqual(job['timeout-minutes'], 30)
         self.assertLess(run['timeout-minutes'], job['timeout-minutes'])
 
-    def test_no_workflow_has_a_schedule_trigger_and_the_evaluator_has_no_way_to_dispatch(self):
+    def test_only_the_evaluator_has_a_schedule_trigger_and_it_has_no_way_to_dispatch(self):
+        scheduled = []
         for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
             if path.name == 'ci.yml':
                 continue
-            self.assertNotIn('schedule', load(path.read_text(encoding='utf-8')).get('on', {}), path.name)
+            if 'schedule' in load(path.read_text(encoding='utf-8')).get('on', {}):
+                scheduled.append(path.name)
+        self.assertEqual(scheduled, ['cycle-schedule.yml'])
         code = re.sub(r'(?m)^\s*#.*$', '', TEXT)
-        self.assertNotRegex(code, r'workflow_dispatch:\s*\n(?:.*\n)*?\s+schedule:')
-        self.assertEqual(list(load(TEXT)['on']), ['workflow_dispatch'])
+        self.assertNotRegex(code, r'(?i)workflow run|workflow_run|/dispatches|actions:\s*write|id-token|role-to-assume|secrets\.')
+        self.assertEqual(sorted(load(TEXT)['on']), ['schedule', 'workflow_dispatch'])
+
+    def test_the_declared_slots_are_the_ones_of_the_evaluator_in_utc_and_in_sao_paulo(self):
+        script = _script()
+        self.assertEqual(tuple(item['cron'] for item in load(TEXT)['on']['schedule']), script.SCHEDULE_CRONS)
+        self.assertEqual(script.SCHEDULE_CRONS, CRONS)
+        self.assertEqual(script.SCHEDULE_INTERVAL_MINUTES, 720)
+        for line in ('#   17 11 * * *  =  11:17 UTC  =  08:17 in Sao Paulo', '#   17 23 * * *  =  23:17 UTC  =  20:17 in Sao Paulo'):
+            self.assertIn(line, TEXT)
+
+    def test_the_guard_accepts_exactly_the_dispatch_and_the_declared_schedule_on_develop(self):
+        guard = next(s for s in load(TEXT)['jobs']['evaluate']['steps'] if s['name'] == NAMES[0])['run']
+        repository, head = 'alric-corp/alric-containers-image-base-v2', 'd' * 40
+        base = {'PATH': '/usr/bin:/bin', 'GITHUB_REPOSITORY': repository, 'GITHUB_SHA': head, 'GITHUB_RUN_ID': '9',
+                'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_REF': 'refs/heads/develop', 'SCHEDULE_CRON': '', 'DISPATCH_MODE': 'evaluate',
+                'DISPATCH_UNITS': '', 'DISPATCH_INTERVAL': '1440', 'DISPATCH_SHA': head}
+
+        def status(**changes):
+            env = dict(base, **changes)
+            env.setdefault('SCHEDULE_WORKFLOW_REF', f"{repository}/.github/workflows/cycle-schedule.yml@{env['GITHUB_REF']}")
+            return subprocess.run(['bash', '-c', guard], env=env, capture_output=True).returncode
+
+        refs = ('refs/heads/develop', 'refs/heads/main', 'refs/tags/v1', 'refs/pull/1/merge', '')
+        events = ('schedule', 'workflow_dispatch', 'push', 'pull_request', 'pull_request_target', 'workflow_run',
+                  'repository_dispatch', 'workflow_call', 'issue_comment', '')
+        inputs = (('17 11 * * *', '720', ''), ('17 23 * * *', '720', ''), ('', '1440', ''), ('', '1440', 'go1-26'),
+                  ('0 6 * * *', '720', ''), ('17 11 * * *', '1440', ''), ('17 11 * * *', '720', 'go1-26'))
+        accepted = 0
+        for event in events:
+            for ref in refs:
+                for cron, interval, units in inputs:
+                    expected = ref == 'refs/heads/develop' and (
+                        (event == 'schedule' and cron in CRONS and interval == '720' and units == '')
+                        or event == 'workflow_dispatch')
+                    got = status(GITHUB_EVENT_NAME=event, GITHUB_REF=ref, SCHEDULE_CRON=cron, DISPATCH_INTERVAL=interval,
+                                 DISPATCH_UNITS=units)
+                    self.assertEqual(got, 0 if expected else 2, (event, ref, cron, interval, units))
+                    accepted += got == 0
+        self.assertEqual(accepted, 2 + 7)   # the schedule with each declared slot; the dispatch with each of the seven inputs
+        schedule = dict(GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON='17 11 * * *', DISPATCH_INTERVAL='720')
+        self.assertEqual(status(**schedule), 0)
+        self.assertEqual(status(**dict(schedule, SCHEDULE_CRON='17 23 * * *')), 0)
+        self.assertEqual(status(GITHUB_EVENT_NAME='workflow_dispatch'), 0)
+        # a schedule never takes another mode, another sha, another repository, workflow file or run id
+        for change in (dict(DISPATCH_MODE='run'), dict(DISPATCH_MODE=''), dict(DISPATCH_SHA='e' * 40), dict(DISPATCH_SHA='short'),
+                       dict(GITHUB_REPOSITORY='other/repo'), dict(GITHUB_RUN_ID='0'),
+                       dict(SCHEDULE_WORKFLOW_REF=f'{repository}/.github/workflows/cycle-dev.yml@refs/heads/develop')):
+            self.assertEqual(status(**dict(schedule, **change)), 2, change)
+            self.assertEqual(status(**dict(GITHUB_EVENT_NAME='workflow_dispatch', **change)), 2, change)
 
     def test_the_identity_matrix_says_no_aws_and_no_write(self):
         matrix = json.loads((ROOT / 'pipeline/identity/matriz-identidades-autonomia.json').read_text(encoding='utf-8'))
@@ -228,7 +300,7 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
                          ('DEV', True, ['cycle-schedule.yml'], {}))
         row = next(item for item in matrix['workflows'] if item['file'] == 'cycle-schedule.yml')
         self.assertEqual(row, {'file': 'cycle-schedule.yml', 'function': 'cycle_schedule_evaluation',
-                               'triggers': ['workflow_dispatch'], 'id_token': False, 'assumes_role': False})
+                               'triggers': ['schedule', 'workflow_dispatch'], 'id_token': False, 'assumes_role': False})
 
 
 class CycleScheduleWorkflowMutantTests(unittest.TestCase):
@@ -240,17 +312,40 @@ class CycleScheduleWorkflowMutantTests(unittest.TestCase):
 
     def test_every_mutant_is_reported(self):
         cases = {
-            'schedule added': self.broken('on:\n  workflow_dispatch:', "on:\n  schedule:\n    - cron: '0 6 * * *'\n  workflow_dispatch:"),
-            'workflow_call added': self.broken('on:\n  workflow_dispatch:', 'on:\n  workflow_call:\n  workflow_dispatch:'),
-            'push added': self.broken('on:\n  workflow_dispatch:', 'on:\n  push:\n  workflow_dispatch:'),
+            'a third slot': self.broken("    - cron: '17 23 * * *'\n", "    - cron: '17 23 * * *'\n    - cron: '0 6 * * *'\n"),
+            'an hourly slot': self.broken("'17 11 * * *'\n    - cron", "'17 * * * *'\n    - cron"),
+            'the slot moved': self.broken("    - cron: '17 11 * * *'\n", "    - cron: '17 12 * * *'\n"),
+            'slot removed': self.broken("    - cron: '17 23 * * *'\n", ''),
+            'schedule removed': self.broken("  schedule:\n    - cron: '17 11 * * *'\n    - cron: '17 23 * * *'\n", ''),
+            'dispatch removed': self.broken('  workflow_dispatch:\n    inputs:', '  push:\n    inputs:'),
+            'mode read on the schedule': self.broken("      DISPATCH_MODE: ${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }}",
+                                                     '      DISPATCH_MODE: ${{ inputs.mode }}'),
+            'sha from the input on the schedule': self.broken("      DISPATCH_SHA: ${{ github.event_name == 'schedule' && github.sha || inputs.sha }}",
+                                                              '      DISPATCH_SHA: ${{ inputs.sha }}'),
+            'interval from the input on the schedule': self.broken("${{ github.event_name == 'schedule' && '720' || inputs.expected_interval_minutes }}",
+                                                                   '${{ inputs.expected_interval_minutes }}'),
+            'interval 1440 on the schedule': self.broken("&& '720' ||", "&& '1440' ||"),
+            'units from the input on the schedule': self.broken("${{ github.event_name == 'schedule' && '' || inputs.units }}", '${{ inputs.units }}'),
+            'checkout of the input only': self.broken("ref: ${{ github.event_name == 'schedule' && github.sha || inputs.sha }}", 'ref: ${{ inputs.sha }}'),
+            'any cron accepted': self.broken("""              [ "$SCHEDULE_CRON" = '17 11 * * *' ] || [ "$SCHEDULE_CRON" = '17 23 * * *' ] || fail "unexpected schedule expression"\n""", ''),
+            'units not guarded on the schedule': self.broken("""              [ "$DISPATCH_UNITS" = '' ] || fail "a scheduled run evaluates the whole catalog"\n""", ''),
+            'interval not guarded on the schedule': self.broken("""              [ "$DISPATCH_INTERVAL" = 720 ] || fail "a scheduled run keeps the 720 minute interval" ;;""", '              true ;;'),
+            'any event accepted': self.broken('*) fail "manual dispatch or the declared schedule required" ;;', '*) ;;'),
+            'push accepted': self.broken('            workflow_dispatch) ;;\n', '            workflow_dispatch|push) ;;\n'),
+            'develop ref guard removed': self.broken('          [ "$GITHUB_REF" = refs/heads/develop ] || fail "develop ref required"\n', ''),
+            'cron not given to the evaluator': self.broken('          GITHUB_TOKEN: ${{ github.token }}\n          SCHEDULE_CRON: ${{ github.event.schedule }}\n',
+                                                           '          GITHUB_TOKEN: ${{ github.token }}\n'),
+            'a secret': self.broken('      DISPATCH_UNITS:', '      X: ${{ secrets.TOKEN }}\n      DISPATCH_UNITS:'),
+            'workflow_run added': self.broken('on:\n  # Two daily', 'on:\n  workflow_run:\n  # Two daily'),
+            'workflow_call added': self.broken('on:\n  # Two daily', 'on:\n  workflow_call:\n  # Two daily'),
+            'push added': self.broken('on:\n  # Two daily', 'on:\n  push:\n  # Two daily'),
             'actions write': self.broken('      actions: read\n', '      actions: write\n'),
             'id-token at the job': self.broken('      actions: read\n', '      actions: read\n      id-token: write\n'),
             'write-all': self.broken('    permissions:\n      actions: read\n      contents: read', '    permissions: write-all'),
             'contents write': self.broken('      actions: read\n      contents: read', '      actions: read\n      contents: write'),
             'top-level actions': self.broken('permissions:\n  contents: read\n\ndefaults', 'permissions:\n  contents: read\n  actions: read\n\ndefaults'),
-            'a repository variable': self.broken('      DISPATCH_UNITS: ${{ inputs.units }}\n',
-                                                 '      DISPATCH_UNITS: ${{ inputs.units }}\n      X: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}\n'),
-            'toJSON': self.broken('      DISPATCH_UNITS: ${{ inputs.units }}\n', '      DISPATCH_UNITS: ${{ inputs.units }}\n      X: ${{ toJSON(vars) }}\n'),
+            'a repository variable': self.broken('      DISPATCH_UNITS:', '      X: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}\n      DISPATCH_UNITS:'),
+            'toJSON': self.broken('      DISPATCH_UNITS:', '      X: ${{ toJSON(vars) }}\n      DISPATCH_UNITS:'),
             'aws action': self.broken('      - name: Set up Python', '      - name: Aws\n        uses: aws-actions/configure-aws-credentials@v4\n\n      - name: Set up Python'),
             'destination group': self.broken('group: factory-v2-cycle-schedule', 'group: factory-v2-destination-DEV'),
             'cycle group': self.broken('group: factory-v2-cycle-schedule', 'group: factory-v2-cycle-DEV'),
@@ -269,13 +364,12 @@ class CycleScheduleWorkflowMutantTests(unittest.TestCase):
             'sha guard removed': self.broken('          [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "input SHA differs from executed ref"\n', ''),
             'token in the install step': self.broken(
                 '          DISTROLESS_FACTORY_BUILD_MODE: pinned\n', '          DISTROLESS_FACTORY_BUILD_MODE: pinned\n          GITHUB_TOKEN: ${{ github.token }}\n'),
-            'token at the job': self.broken('      DISPATCH_UNITS: ${{ inputs.units }}\n',
-                                            '      DISPATCH_UNITS: ${{ inputs.units }}\n      GH_TOKEN: ${{ github.token }}\n'),
+            'token at the job': self.broken('      DISPATCH_UNITS:', '      GH_TOKEN: ${{ github.token }}\n      DISPATCH_UNITS:'),
             'evaluator not isolated': self.broken('"$python" -I -B ', '"$python" -B '),
             'gh in the evaluate step': self.broken('          mkdir "$RUNNER_TEMP/cycle-schedule-record"\n',
                                                    '          mkdir "$RUNNER_TEMP/cycle-schedule-record"\n          gh workflow run cycle-dev.yml\n'),
-            'a function in the title': self.broken('run-name: cycle schedule ${{ inputs.mode }} at ${{ inputs.sha }}',
-                                                   "run-name: cycle schedule ${{ format('{0}', inputs.mode) }} at ${{ inputs.sha }}"),
+            'a function in the title': self.broken('run-name: cycle schedule ${{ github.event_name }}',
+                                                   "run-name: cycle schedule ${{ format('{0}', github.event_name) }}"),
             'step removed': self.broken('      - name: Confirm checked-out commit', '      - name: Another'),
             'upload not always': self.broken('        if: always()\n', ''),
         }
