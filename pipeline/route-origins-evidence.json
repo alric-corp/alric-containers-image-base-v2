@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "kind": "route-origins-evidence",
+  "declaration_sha256": "b8105c962a4b837f9c217be890d6ce494e57f5eddac9477de515f26360473fe3",
+  "units": {
+    "dotnet10": {
+      "decisions": [
+        {
+          "id": "D14",
+          "ref": "#205/7007493332",
+          "text_sha256": "07cb0ba5f43c650cdca316aca79de4c17a1d111f5c689ced507f886cc0246d9b",
+          "quote": "A dotnet10 segue pela rota própria da contingência (#205): pacote da Factory com o binário oficial da Microsoft, 10.0.15 ou superior."
+        },
+        {
+          "id": "D14-revisada",
+          "ref": "#205/7011388402",
+          "text_sha256": "afb3a1b2947c8be4d69f36c470b6f08fabdcc177353dc917f6baeb015c96bbca",
+          "quote": "A dotnet10 vai para produção pela rota A, no padrão da nodejs22"
+        },
+        {
+          "id": "D42",
+          "ref": "#216/7021486658",
+          "text_sha256": "db3fdcd5848a10f63251153864709fe73bd970e85f8935158711d38bbb91c9ef",
+          "quote": "O seletor nasce espelhando o que cada unidade usa na develop quando ele integrar: nodejs22 e dotnet10 na rota"
+        },
+        {
+          "id": "D59-aceite-221",
+          "ref": "#221/7131681313",
+          "text_sha256": null,
+          "quote": "- decisao: aceite"
+        }
+      ],
+      "deliveries": [
+        {
+          "item": "#221",
+          "pr": "#227",
+          "integrated_sha": "d46c174f369e94559b3a8ba802bab65367d48b64",
+          "reviewed_object": "d002c436dc1642709ae51f203f95e9dd9f1a1f1c",
+          "review": "#221/7030820504",
+          "acceptance": "#221/7131681313"
+        }
+      ],
+      "real_release": {
+        "release": "r45119998752-a1",
+        "build_run": 45119998752,
+        "record": "#219/7093075432",
+        "members": {
+          "dotnet10": "sha256:2d9dfeab549bdde1727c1f17748392683246f0cf51d48a4fe810d603a8ee0007",
+          "dotnet10-dev": "sha256:1943a1afdc50509d812a5c6ba584f930185a55e7e3b0425c30a3bd1287b40165"
+        }
+      },
+      "real_release_reason": null
+    },
+    "nodejs22": {
+      "decisions": [
+        {
+          "id": "D40",
+          "ref": "#217/7021484083",
+          "text_sha256": "4b60a44481ba40e7a5eccf39216dc06621cfe291c3be94f6e245596176dbab03",
+          "quote": "A troca de uma unidade Node para a rota herda o que a nodejs22 já aceitou: sem cabeçalhos, binário não PIE, NODE_OPTIONS=--use-openssl-ca e sem md4."
+        },
+        {
+          "id": "D41",
+          "ref": "#217/7021485864",
+          "text_sha256": "844a49af88ede273b534fc1776a145b4865a0629755e9cada4eb943674c0f6e1",
+          "quote": "O item de saída da D32 mantém node_gate.py, node_freshness.py e pipeline/release/nodejs22/ até o gate único absorvê-los."
+        },
+        {
+          "id": "D42",
+          "ref": "#216/7021486658",
+          "text_sha256": "db3fdcd5848a10f63251153864709fe73bd970e85f8935158711d38bbb91c9ef",
+          "quote": "O seletor nasce espelhando o que cada unidade usa na develop quando ele integrar: nodejs22 e dotnet10 na rota"
+        }
+      ],
+      "deliveries": [
+        {
+          "item": "#124",
+          "pr": "#201",
+          "integrated_sha": "7f077ce5b7d582b1ffbc398bef5786eca0096eb9",
+          "reviewed_object": "d0f0a9ad72f97c54d2504f207274baf1f4120be5",
+          "review": "#124/6958763234",
+          "acceptance": null
+        }
+      ],
+      "real_release": null,
+      "real_release_reason": "no chain of nodejs22 has completed; the four artifacts of the candidate stayed REJECT (#124/6966304627), so the route is integrated and gated but has no real release"
+    }
+  }
+}
