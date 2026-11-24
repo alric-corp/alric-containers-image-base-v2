@@ -19,14 +19,3 @@ variable "image_base_lifecycle_decision" {
     error_message = "RD-06 must be PENDING or NONE."
   }
 }
-
-variable "object_lock_decision" {
-  description = "RD-07: PENDING or DISABLED; HOM Object Lock cannot be enabled by this root."
-  type        = string
-  default     = "PENDING"
-
-  validation {
-    condition     = contains(["PENDING", "DISABLED"], var.object_lock_decision)
-    error_message = "RD-07 must remain PENDING or be explicitly DISABLED."
-  }
-}

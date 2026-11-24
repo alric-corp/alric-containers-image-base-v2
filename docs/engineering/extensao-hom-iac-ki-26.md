@@ -25,13 +25,14 @@ Os recursos usam `prevent_destroy`, `force_destroy=false`, `force_delete=false`,
 
 - **RD-08(a): SSE-S3/AES256, sem KMS.** Os buckets S3 usam criptografia SSE-S3 padrão e bloqueiam SSE-C sem exigir cabeçalho de criptografia explícito nas escritas. Os 18 repositórios image-base e o repositório de conformidade usam `AES256`, sem chave KMS. O root HOM não declara recursos, grants, policies ou permissões KMS.
 
-## Decisões pendentes
+## Estado das decisões e gates de retenção
 
-- **RD-02 — retenção de registros:** permanece `PENDING`; nenhum prazo de retenção é presumido.
-- **RD-06 — lifecycle image-base ECR:** permanece `PENDING`; lifecycle ausente nos 18 repositórios até a decisão. O provider compartilhado continua suportando os callers DEV que fornecem suas policies.
-- **RD-07 — Object Lock:** permanece `PENDING`; o root HOM não habilita Object Lock.
+- **RD-02(b):** expiração automática dos recibos/evidências HOM aprovada; 90 dias ainda é proposta. A elegibilidade precisa preservar `op_id`, veto `FAILED` e os registros necessários às três releases recuperáveis. O gate permanece fechado até o contrato e o mecanismo estarem prontos.
+- **RD-06(b):** manter as três últimas releases promovidas por repositório, incluindo stable e duas anteriores, aprovado. A lifecycle segue ausente até a promoção/recovery fornecer uma marca verificável para a closure OCI completa; não usar contagem genérica de manifests.
+- **RD-07(a):** Object Lock definitivamente desabilitado. O root HOM não oferece variável ou gate para habilitá-lo e passa `object_lock_enabled = false` ao módulo compartilhado.
+- **RD-08(a):** SSE-S3/AES256, sem KMS, conforme acima.
 
-O root HOM bloqueia planos enquanto RD-02, RD-06 ou RD-07 estiverem `PENDING`. Não executar `terraform apply`, criar IAM ou ativar workflows HOM antes das decisões e aprovações requeridas.
+O root HOM mantém gates para retenção S3 e lifecycle ECR; os valores padrão bloqueiam o plan enquanto a configuração segura não estiver implementada. O deny de `s3:PutLifecycleConfiguration` também exige reconciliação contratual da autoridade de lifecycle, sem criar IAM nesta entrega. Não executar `terraform apply`, criar IAM ou ativar workflows HOM.
 
 O módulo ECR compartilhado mantém as policies DEV existentes; a mudança de endereço do recurso de lifecycle para instância `[0]` é coberta por um bloco `moved` para preservar o estado DEV.
 

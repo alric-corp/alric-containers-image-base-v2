@@ -9,7 +9,6 @@ mock_provider "aws" {
 variables {
   records_retention_decision    = "NO_EXPIRATION"
   image_base_lifecycle_decision = "NONE"
-  object_lock_decision          = "DISABLED"
 }
 
 run "hom_resources_match_the_catalog" {
@@ -63,7 +62,7 @@ run "hom_resources_match_the_catalog" {
       module.conformance_bucket.settings.force_destroy == false &&
       module.conformance_unversioned_bucket.settings.force_destroy == false
     )
-    error_message = "Object Lock remains disabled and all buckets disable force destroy."
+    error_message = "Object Lock is permanently disabled in HOM and all buckets disable force destroy."
   }
 
   assert {
@@ -100,7 +99,7 @@ run "hom_resources_match_the_catalog" {
       length(module.conformance_bucket.settings.lifecycle_rules) == 2 &&
       length(module.conformance_unversioned_bucket.settings.lifecycle_rules) == 1
     )
-    error_message = "Records do not expire; conformance retention follows the disposable bucket contract."
+    error_message = "HOM records remain unexpired until the recovery-safe retention contract is implemented."
   }
 
   assert {

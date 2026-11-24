@@ -9,7 +9,6 @@ mock_provider "aws" {
 variables {
   records_retention_decision    = "NO_EXPIRATION"
   image_base_lifecycle_decision = "NONE"
-  object_lock_decision          = "DISABLED"
 }
 
 run "accepts_the_hom_account" {
@@ -39,7 +38,6 @@ run "pending_rds_are_explicit" {
   variables {
     records_retention_decision    = "PENDING"
     image_base_lifecycle_decision = "PENDING"
-    object_lock_decision          = "PENDING"
   }
   expect_failures = [data.aws_caller_identity.current]
 }
@@ -62,17 +60,6 @@ run "targeted_repository_plan_cannot_bypass_pending_rd06" {
   }
   variables {
     image_base_lifecycle_decision = "PENDING"
-  }
-  expect_failures = [data.aws_caller_identity.current]
-}
-
-run "targeted_bucket_plan_cannot_bypass_pending_rd07" {
-  command = plan
-  plan_options {
-    target = [module.records_bucket.aws_s3_bucket.this]
-  }
-  variables {
-    object_lock_decision = "PENDING"
   }
   expect_failures = [data.aws_caller_identity.current]
 }

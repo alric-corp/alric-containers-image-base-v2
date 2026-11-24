@@ -9,10 +9,9 @@ data "aws_caller_identity" "current" {
     postcondition {
       condition = (
         var.records_retention_decision != "PENDING" &&
-        var.image_base_lifecycle_decision != "PENDING" &&
-        var.object_lock_decision != "PENDING"
+        var.image_base_lifecycle_decision != "PENDING"
       )
-      error_message = "RD-02, RD-06, and RD-07 must be decided before planning or applying HOM."
+      error_message = "RD-02 retention and RD-06 release lifecycle must be ready before planning or applying HOM."
     }
   }
 }

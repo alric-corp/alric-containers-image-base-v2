@@ -53,7 +53,7 @@ variable "tags" {
 }
 
 variable "object_lock_enabled" {
-  description = "Explicit Object Lock choice. HOM must keep this disabled until RD-07 is approved."
+  description = "Explicit Object Lock choice for shared callers; the HOM root always sets false."
   type        = bool
   default     = false
 }
