@@ -1224,6 +1224,17 @@ class ScheduleTriggerTests(unittest.TestCase):
         sim.schedule = [self.row(5, self.at(11, 21))]
         self.assertEqual(evaluate(sim, now=self.at(11, 18, day=1))['schedule']['missed_slots'], 2)   # 23:17 and the 11:17 just passed
 
+    def test_a_dispatch_at_the_instant_of_a_slot_counts_that_slot_and_a_dispatch_never_records_a_cron(self):
+        sim = Sim()
+        sim.schedule = [self.row(5, self.at(11, 21, day=-1))]
+        self.assertEqual(evaluate(sim, now=self.at(11, 17))['schedule']['missed_slots'], 2)      # 23:17 and the 11:17 that is now
+        self.assertEqual(evaluate(sim, now=self.at(11, 16, 59))['schedule']['missed_slots'], 1)  # one second before it
+        ev = evaluation(sim, now=self.at(11, 17))
+        ev.context = dict(CONTEXT, event='workflow_dispatch', cron='17 11 * * *')   # a cron variable in a dispatch is not a trigger
+        record = ev.run()
+        self.assertEqual((record['trigger']['event'], record['trigger']['cron'], record['trigger']['scheduled_slot']),
+                         ('workflow_dispatch', None, None))
+
     def test_a_manual_evaluation_covers_the_slots_before_it(self):
         sim = Sim()
         sim.schedule = [self.row(5, self.at(11, 21)), self.row(6, self.at(14, 0))]    # a manual run at 14:00 after the 11:17 run
