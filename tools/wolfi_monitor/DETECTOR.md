@@ -1,0 +1,130 @@
+# Detecção diária do self-healing (D21, D21-R1, #215): captura, manifesto e formato de saída
+
+A ferramenta responde, por unidade stable do catálogo e só lendo, uma pergunta: o que a política da D21 recomendaria hoje? Ela **recomenda e entrega os dados**; quem aplica a política e decide troca de origem é o consumidor (o seletor, #216, e o resumo diário, #220). Não dispara nada, não usa AWS e não escreve fora dos próprios arquivos de saída.
+
+Há dois módulos, que se encadeiam por um arquivo (`manifesto.json`):
+
+| Módulo | Rede | O que faz |
+| --- | --- | --- |
+| `python -m tools.wolfi_monitor.captura` | só GET, hosts fixos | lê as fontes oficiais, guarda cada corpo com URL, instantes e SHA-256, e monta o manifesto |
+| `python -m tools.wolfi_monitor.detecta_diaria` | nenhuma | lê o manifesto (conferindo o SHA-256 de cada arquivo) e grava `deteccao.json` e `deteccao.md` |
+
+Python 3.12 ou mais novo; a detecção precisa do pacote `distroless_factory` instalado (o classificador e o comparador de versões APK do #111 e o catálogo).
+
+## 1. Captura (`captura.py`)
+
+```text
+python -m tools.wolfi_monitor.captura --estavel estavel.json --saida <pasta nova> \
+    [--raiz <raiz do repositório>] [--chave <chave pública>] [--monitor relatorio.json] [--historico historico.json]
+```
+
+Fontes, todas oficiais (nada de terceiros: sem NVD, sem agregador, sem outro banco de scanner):
+
+| Fonte | Host | Verificação |
+| --- | --- | --- |
+| secdb do Wolfi (`security.json`) | `packages.wolfi.dev` | TLS ao host; o hash fica registrado |
+| `APKINDEX.tar.gz` das duas arquiteturas | `packages.wolfi.dev` | **assinatura conferida com a chave pública fixada no repositório** (`pipeline/melange/keys/wolfi-signing.rsa.pub`); índice que não confere para tudo, sem manifesto |
+| chave que o canal serve | `packages.wolfi.dev` | só comparada com a fixada (`IGUAL` ou `DIFERENTE` em `captura.json`), nunca preferida a ela |
+| registros CVE (CVE JSON 5) | `cveawg.mitre.org` (cve.org) | um por id CVE que a detecção lê; falha vira falha registrada |
+| Node.js | `nodejs.org`, `raw.githubusercontent.com` (agenda do projeto `nodejs/Release`) | TLS ao host do fornecedor |
+| Go | `go.dev` | idem |
+| .NET | `builds.dotnet.microsoft.com` | idem |
+| Python | `www.python.org`, `peps.python.org` | idem |
+| Eclipse Temurin | `api.adoptium.net` | idem |
+
+Nenhum documento de fornecedor lido aqui é assinado pelo seu publicador; a autenticidade é TLS ao host do fornecedor, e o manifesto diz isso ao guardar URL e hash. Só as famílias das unidades da entrada são lidas.
+
+Restrições do coletor: só `GET`, só `https`, só os hosts de `captura.HOSTS` (cada destino de redirecionamento é conferido contra a mesma lista), sem credencial, cookie, proxy nem `Authorization`, corpo limitado a 64 MiB, cada corpo criado de forma exclusiva em `files/`.
+
+### Entradas
+
+`--estavel` é o que a captura **não** lê: os SBOMs e os relatórios do Trivy das releases stable. Esquema 1:
+
+```json
+{"esquema": 1, "trivy_versao": "0.76.2",
+ "unidades": [{"unidade": "java21", "release": "r<run>-a<n>",
+               "membros": [{"membro": "java21", "digest": "sha256:<64 hex>", "tag": "<BuildTag da release>",
+                            "plataformas": {"x86_64": {"sbom": {"arquivo": "...", "sha256": "..."},
+                                                       "trivy": {"arquivo": "...", "sha256": "..."}},
+                                            "aarch64": {"sbom": {...}, "trivy": {...}}}}]}]}
+```
+
+- cada unidade traz exatamente os membros do catálogo, nas duas arquiteturas (a detecção recusa o que falta, repete ou é de outra unidade: nunca lê isso como "sem achado");
+- `sbom` é o `sbom-<arquitetura>.spdx.json` que o build da release publicou (artifact `sbom-and-build-inputs-<tentativa>` do run da release, ou o attestation da imagem, que exige a role e não faz parte desta entrega);
+- `trivy` é o relatório do Trivy **0.76.2** sobre esse SBOM, com o banco do dia (`trivy sbom --format json --output <arquivo> <sbom>`, relatório com `ArtifactType` `spdx`; a forma dos relatórios reais da #209 e do #124; um achado sem `FixedVersion` é aceito e vira `REGISTRAR`). O detector recusa versão diferente e relatório com mais de 24 horas.
+
+`--monitor` é o `relatorio.json` do monitor do #30 (menos de 24 horas) e `--historico` um JSON `{origem: instante UTC do commit que removeu a receita}`: são entradas do trabalho do monitor, não são capturadas aqui. Sem o relatório do monitor o estado das receitas da unidade é `INDETERMINADO`.
+
+### Saídas e código de saída
+
+`<saida>/captura.json` (esquema 1) lista cada GET (`label`, `kind`, `url`, `started_at`, `finished_at`, `outcome`, `status`, `bytes`, `sha256`, `file`), as assinaturas verificadas, o estado da chave servida e o resumo (`falhas_de_fornecedor`, `falhas_de_cve`, `cves_pedidos`). `<saida>/files/` guarda os corpos como vieram. `<saida>/manifesto.json` é o manifesto do detector (seção 2).
+
+Código de saída: `0` tudo lido; `11` manifesto gravado, mas alguma fonte não essencial falhou (um documento de fornecedor, um registro CVE: o detector mostra cada uma como indeterminada); `3` entrada errada ou fonte essencial (secdb, índice, assinatura) não lida: sem manifesto, e `captura.json` fica com o erro e o que foi lido.
+
+## 2. Manifesto do detector (`manifesto.json`, esquema 1)
+
+| Campo | Conteúdo |
+| --- | --- |
+| `trivy_versao`, `unidades` | como em `--estavel` |
+| `secdb` | `{arquivo, sha256, url, obtido_em}`; **`obtido_em` é obrigatório** e a captura tem de estar nas 24 horas anteriores a `--agora` |
+| `chave` | `{arquivo, sha256, url}`: a chave fixada |
+| `indice` | por arquitetura, `{arquivo, sha256, url, obtido_em}`; a assinatura é conferida com `chave` |
+| `fonte_indice` | `https://packages.wolfi.dev/os` |
+| `fornecedores` | por família, por documento: `{arquivo, sha256, url, obtido_em, formato?}` |
+| `registros_cve` | por id CVE: `{arquivo, sha256, url, obtido_em}` ou `{falha, url, obtido_em}`; o instante é obrigatório e tem de estar na janela de 24 horas |
+| `monitor`, `historico_receitas` | opcionais, como acima |
+
+Um arquivo cujo SHA-256 diverge, uma captura fora da janela ou um campo ausente recusa o manifesto inteiro (`erro de entrada`, saída 3).
+
+## 3. Saída da detecção (`deteccao.json`)
+
+`esquema` continua **1** e `ferramenta` continua `tools/wolfi_monitor/detecta_diaria`, para o consumidor atual (`resumo_diario.py`) seguir aceitando. A D21-R1 só **acrescentou campos**; `formato_dados` é **2** e diz que eles existem. Os campos antigos mantêm o significado, com uma exceção: `severidade` de um achado é a do feed (Trivy), **informativa**, e a política lê `severidade_politica`.
+
+Topo: `esquema`, `formato_dados`, `ferramenta`, `agora`, `nota`, `fontes` (o que foi lido: `secdb`, `chave`, `apkindex` por arquitetura com `assinatura`, `registros_cve` com `declarados` e `falhas_de_captura`, `fornecedores`, `monitor`), `unidades`, `resumo` (unidade para ação).
+
+### Unidade
+
+`unidade`, `release`, `familia`, `linha`, `fornecedor` (estado da linha do fornecedor, suporte, fontes), `acao`, `acoes` (contagem por ação, com precedência `SAIDA`, `ROTA_ALTERNATIVA`, `RELEASE_NOVA`, `INDETERMINADO`, `REGISTRAR`, `NENHUMA`), `achados`, `gatilhos_seletor`, `receitas`, `runtime`, `frescor`, `achados_sem_dono`, `contagem_por_severidade` (do feed), e os campos novos:
+
+- `contagem_por_severidade_oficial`: contagem dos achados pela severidade que a política lê (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INDETERMINADA`);
+- `subpacotes`: `{estado, problemas, plataformas}`; por plataforma `{membro, arquitetura, estado, apks_com_origem_diferente, derivados, problemas, mapa}`, onde `mapa` lista cada subpacote com `{pacote, versao, origem, fonte}` (`apkindex`, `apkindex-nome` ou `sbom`). `estado` `INDETERMINADO` (um APK não mapeado, uma origem em conflito) ou `NAO_AVALIADO` faz a unidade sair `INDETERMINADO`: um `NENHUMA` nunca vale com subpacotes não mapeados.
+
+### Achado (cada item de `achados`)
+
+Antigos: `membro`, `arquitetura`, `id`, `severidade` (feed), `pacote`, `instalada`, `corrigida`, `classe_trivy`, `classe_cl14`, `lacuna_cl14`, `dono`, `origens_dono`, `motivo_dono`, `correcoes_do_dono`, `classes_do_dono`, `wolfi` (`INSTALAVEL`, `NAO_INSTALAVEL`, `SEM_PROVA`, `NAO_AFETADO`, `SEM_CORRECAO`, `SO_EM_OUTRA_LINHA`), `fornecedor`, `rota_atual`, `acao`.
+
+Novos:
+
+| Campo | Conteúdo |
+| --- | --- |
+| `severidade_oficial` | `{estado, valor, nivel, provedor, metrica, pontuacao, vetor, motivo, fonte, outras, registro_atualizado_em}`. `estado` `LIDA` (com `valor`), `SEM_METRICA`, `SEM_REGISTRO`, `REJEITADA`, `INVALIDA`, `DIVERGENTE`, `NAO_CVE`, `NAO_CAPTURADA`. `nivel` `CNA` (container da CNA do registro) ou `ADP` (só o container do CISA-ADP, quando a CNA não dá métrica; o consumidor pode recusar o nível `ADP`). `fonte` é `{url, sha256, obtido_em}` do registro lido |
+| `severidade_politica` | `valor` quando `LIDA`; senão `INDETERMINADA`. **É o que a política lê.** Severidade desconhecida nunca é "abaixo de HIGH" e nunca sustenta troca de origem |
+| `categoria_severidade` | `GRAVE` (CRITICAL ou HIGH), `LEVE` (MEDIUM ou LOW) ou `INDETERMINADA` |
+| `via`, `origem_oficial`, `ambigua`, `versoes_do_secdb` | só nos achados que um subpacote recebeu do secdb da origem (`via` `subpacote-origem-secdb`); `ambigua` é a correção em mais de uma linha, com uma já instalada: nunca recebe ação |
+| `fornecedor.instante` | `{estado, publicada, fonte, base}`: `PROVADO` (a data de publicação da release do fornecedor que traz a correção, com `fonte` `{documento, url, sha256, obtido_em}`) ou `SEM_PROVA` (a fonte não data a release) |
+| `correcao_wolfi` | só quando a correção é instalável: `{pacote, versao, construido_em, fonte}`, o carimbo `t` do registro do pacote corrigido no APKINDEX; `NAO_ENCONTRADA` se nenhum o oferece; `None` sem os índices |
+
+Ação por achado: com severidade `GRAVE`, a regra de sempre (`RELEASE_NOVA`, `ROTA_ALTERNATIVA`, `REGISTRAR`, `INDETERMINADO`); `LEVE`, só `ROTA_ALTERNATIVA` (com a janela) ou `INDETERMINADO`, nunca pedido de release nem de registro; `INDETERMINADA`, nunca `ROTA_ALTERNATIVA` (vira `INDETERMINADO`), e `RELEASE_NOVA` ou `REGISTRAR` só se o feed disser CRITICAL ou HIGH.
+
+### Gatilho (cada item de `gatilhos_seletor`)
+
+Antigos: `tipo` (`CORRECAO_SO_NO_FORNECEDOR` ou `RECEITA_REMOVIDA`), `achado`, `membro`, `arquitetura` (ou `origem`), `regra`, `inicio_mais_cedo`, `inicio_mais_tarde`, `base`, `agora`, `horas_min`, `horas_max`, `prazo_72h`.
+
+- `regra`: `imediata` para severidade `GRAVE` (e para a remoção de receita), `72h` para `LEVE`. Um achado de severidade indeterminada **não gera gatilho**;
+- `prazo_72h`: `VENCIDO`, `NAO_VENCIDO` ou `INDETERMINADO`, sempre dentro do vocabulário que `resumo_diario.py` valida;
+- novos: `janela`, `severidade_oficial`, `instante_estado`, `fonte_do_instante`.
+
+`janela` diz o que está provado do início: `NAO_SE_APLICA` (regra imediata), `INICIADA` (há limite inferior do início), `LIMITE_SUPERIOR` (só um limite superior) ou **`NAO_INICIADA`**: **sem prova** de quando a correção oficial ficou disponível, nenhum instante é inventado (`inicio_*` e `horas_*` ficam `null` e `prazo_72h` fica `INDETERMINADO`). O início de uma janela de 72 horas só existe com a data de publicação da release do fornecedor que traz a correção, lida da fonte oficial; data sem hora é o dia UTC inteiro, e `inicio_mais_cedo` e `inicio_mais_tarde` o delimitam.
+
+### Código de saída da detecção
+
+`0` nada indeterminado; `11` alguma parte de alguma unidade é indeterminada (mesmo sob uma ação mais forte); `3` entrada inválida.
+
+## 4. Limites
+
+- Os instantes dos fornecedores são as datas de publicação das releases; para o Temurin é o `updated_at` do binário mais novo, que não é anterior à release (a janela pode começar mais tarde do que o necessário, nunca mais cedo).
+- Um id que não é CVE (GHSA) não tem registro CVE: severidade `INDETERMINADA`. O banco de avisos do GitHub não é lido.
+- Uma CNA sem métrica CVSS (por exemplo a do Go) deixa a severidade ao container do CISA-ADP, rotulado `ADP`; sem ele, `INDETERMINADA`.
+- Só gerenciador APK; nada afirma cobertura de outro.
+- Os SBOMs e o Trivy das releases stable vêm do build da release; ler os attestations das imagens em ECR exige a role e é uma etapa à parte. O relatório do monitor do #30 e o histórico de remoção de receitas também são entradas, não capturas.
+- A cadência diária é do despachante governado (corte 3c-3); esta ferramenta não tem agendamento.
