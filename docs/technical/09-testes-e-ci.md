@@ -12,7 +12,7 @@ guia, no commit de base, em Python 3.15 (seção 9.3).
 | --- | --- |
 | Gatilhos | `push` e `pull_request` em `develop`. Nenhum `workflow_dispatch`, `schedule`, `pull_request_target` ou `workflow_run` |
 | Permissões | `contents: read`. Sem OIDC, sem AWS, sem segredo |
-| Ambiente | `ubuntu-24.04`, Python `3.15`, 10 minutos de limite |
+| Ambiente | `ubuntu-24.04`, Python `3.15`, 25 minutos de limite do job (o pior run medido levou 14 min 38 s; contrato em `tests/contracts/test_ci_timeout.py`) |
 | Instalação | `python -m pip install '.[aws]'`, instalação **normal** (não editável) |
 | Conferência | de um diretório fora do checkout, `distroless_factory` tem de vir do `site-packages` e não de `src/` |
 
