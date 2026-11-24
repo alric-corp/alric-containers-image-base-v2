@@ -35,6 +35,7 @@ ENV_EXPECTED = {
     'PR_BASE_SHA': '${{ github.event.pull_request.base.sha }}',
     'PUSH_BEFORE_SHA': '${{ github.event.before }}',
     'FETCH_TOKEN': '${{ github.token }}',
+    'TRUSTED_PYTHON': '${{ steps.setup-python.outputs.python-path }}',
 }
 
 
@@ -50,6 +51,28 @@ def step_block(lines=None):
     while end < len(lines) and not re.match(r'^      (- name:|#)', lines[end]):
         end += 1
     return lines[start:end]
+
+
+def job_steps(lines=None):
+    """Every step of the job, each as its lines (the comments between steps are left out)."""
+    lines = ci_lines() if lines is None else lines
+    start = lines.index('    steps:') + 1
+    steps, current = [], None
+    for line in lines[start:]:
+        if line.startswith('      - '):
+            current = [line]
+            steps.append(current)
+        elif current is not None and (line.startswith('        ') or not line.strip()):
+            current.append(line)
+        elif line.startswith('      #'):
+            current = None
+        elif line.strip():
+            break
+    return steps
+
+
+def step_name(step):
+    return step[0].split('name: ', 1)[1].strip()
 
 
 def step_env(block):
@@ -118,14 +141,36 @@ class Scenario:
     def write_matrix(self, matrix):
         (self.workspace / MATRIX).write_text(json.dumps(matrix, indent=1) + '\n', encoding='utf-8')
 
-    def run(self, event='pull_request', pr_base=None, before='', script=None):
+    def run(self, event='pull_request', pr_base=None, before='', script=None, trusted_python=None, front=None):
+        path = f'{self.bin}{os.pathsep}{os.environ["PATH"]}'
+        path = path if front is None else f'{front}{os.pathsep}{path}'  # what GITHUB_PATH would put first
         env = dict(os.environ, EVENT_NAME=event, PR_BASE_SHA=self.base if pr_base is None else pr_base,
                    PUSH_BEFORE_SHA=before, FETCH_TOKEN='unused', GIT_CONFIG_GLOBAL='/dev/null',
+                   TRUSTED_PYTHON=sys.executable if trusted_python is None else trusted_python,
                    GIT_CONFIG_SYSTEM='/dev/null', RUNNER_TEMP=str(self.temp),
-                   GITHUB_WORKSPACE=str(self.workspace), PATH=f'{self.bin}{os.pathsep}{os.environ["PATH"]}')
+                   GITHUB_WORKSPACE=str(self.workspace), PATH=path)
         text = step_script(step_block()) if script is None else script
         return subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', text],
                               cwd=self.workspace, env=env, capture_output=True, text=True, check=False)
+
+    def evil_tree(self):
+        """The PoC of the second review of 249: weaken a rule, add a privileged pull_request workflow, edit the
+        verifier (the candidate verifier says clean)."""
+        matrix = self.matrix()
+        matrix['rules']['untrusted_triggers'] = []
+        function = next(item for item in matrix['functions'] if item['workflows'])
+        (self.workspace / '.github' / 'workflows' / 'zz-evil.yml').write_text(
+            'name: x\non:\n  pull_request:\njobs:\n  a:\n    permissions:\n      id-token: write\n'
+            '    steps:\n      - uses: aws-actions/configure-aws-credentials@v4\n', encoding='utf-8')
+        matrix['workflows'].append({'file': 'zz-evil.yml', 'function': function['id'], 'triggers': ['pull_request'],
+                                    'id_token': True, 'assumes_role': True})
+        function['workflows'].append('zz-evil.yml')
+        self.write_matrix(matrix)
+        verifier = self.workspace / VERIFIER
+        text = verifier.read_text(encoding='utf-8')
+        marker = "    findings = []\n    rules = matrix['rules']\n"
+        assert text.count(marker) == 1
+        verifier.write_text(text.replace(marker, '    return []\n' + marker), encoding='utf-8')
 
 
 class StepShape(unittest.TestCase):
@@ -134,16 +179,45 @@ class StepShape(unittest.TestCase):
         self.assertEqual(len(names), 1)
         self.assertEqual(step_env(step_block()), ENV_EXPECTED)
 
-    def test_the_step_runs_before_any_step_that_executes_code_of_the_pull_request(self):
-        names = [line.strip()[len('- name: '):] for line in ci_lines() if line.startswith('      - name: ')]
-        self.assertEqual(names.index(STEP), names.index('Show the interpreter') + 1)
-        self.assertLess(names.index(STEP), names.index('Install the package from the checkout'))
+    def test_the_step_comes_right_after_setup_python_and_only_actions_run_before_it(self):
+        # P1-1 of the second review of 277: the step "Show the interpreter" ran `python -m pip` with the checkout
+        # as the working directory, so a pip.py at the root of the PR ran before the gate and could put a fake
+        # python on GITHUB_PATH. Only pinned actions may run before the gate; nothing before it is a script.
+        steps = job_steps()
+        names = [step_name(step) for step in steps]
+        gate = names.index(STEP)
+        self.assertEqual(names[:gate], ['Check out the repository', 'Set up Python ${{ matrix.python-version }}'])
+        for step in steps[:gate]:
+            text = '\n'.join(step)
+            self.assertRegex(text, r'(?m)^        uses: [\w./-]+@[0-9a-f]{40}')
+            self.assertNotRegex(text, r'(?m)^        (run|shell):')
+            self.assertNotIn('GITHUB_PATH', text)
+            self.assertNotIn('GITHUB_ENV', text)
+        self.assertIn('        id: setup-python', steps[gate - 1])
+        self.assertLess(gate, names.index('Show the interpreter'))
+        self.assertLess(gate, names.index('Install the package from the checkout'))
+
+    def test_the_interpreter_is_the_absolute_path_setup_python_reports_and_runs_isolated_from_outside(self):
+        script = step_script(step_block())
+        lines = [line for line in script.splitlines() if line.strip()]
+        self.assertEqual(lines[0], 'cd "$RUNNER_TEMP"')  # not the checkout: -I also drops the cwd from sys.path
+        self.assertIn('"$TRUSTED_PYTHON" -I -B "$trusted/pipeline/scripts/identity_policy_check.py"', script)
+        self.assertNotRegex(script, r'(?m)^\s*python3?\s')  # no interpreter looked up through PATH
+        self.assertIn('[[ "$TRUSTED_PYTHON" != /* ]]', script)
+        self.assertEqual(step_env(step_block())['TRUSTED_PYTHON'], '${{ steps.setup-python.outputs.python-path }}')
+        for line in script.splitlines():
+            if line.lstrip().startswith('git '):
+                self.assertTrue(line.lstrip().startswith('git -C "$GITHUB_WORKSPACE"'), line)
+
+    def test_show_the_interpreter_runs_isolated(self):
+        block = next(step for step in job_steps() if step_name(step) == 'Show the interpreter')
+        commands = [line.strip() for line in block if line.strip().startswith('python')]
+        self.assertEqual(commands, ['python -I -VV', 'python -I -m pip --version'])
 
     def test_the_verifier_is_taken_from_the_base_commit_outside_the_workspace(self):
         script = step_script(step_block())
-        self.assertIn('git archive "$base" pipeline/scripts/identity_policy_check.py', script)
+        self.assertIn('git -C "$GITHUB_WORKSPACE" archive "$base" pipeline/scripts/identity_policy_check.py', script)
         self.assertIn('trusted="$RUNNER_TEMP/', script)
-        self.assertIn('python -I -B "$trusted/pipeline/scripts/identity_policy_check.py"', script)
         self.assertNotIn('$GITHUB_WORKSPACE/pipeline/scripts', script)
         self.assertIn('--repo-root "$GITHUB_WORKSPACE" --base-ref "$base"', script)
 
@@ -222,6 +296,41 @@ class TrustedBaseJudges(unittest.TestCase):
         self.assertIn('V-6 zz-evil.yml', done.stdout)
         self.assertRegex(done.stdout, r'[4-9] violation\(s\)')
 
+    def test_poc_pip_py_at_the_root_of_the_pr_cannot_neutralise_the_step(self):
+        # P1-1 of the second review of 277. A pip.py at the root of the PR, a fake `python` first on PATH (what
+        # the PoC pushes through GITHUB_PATH) and modules that shadow the standard library, all in the checkout:
+        # the step still reads the base verifier with the interpreter setup-python reported and exits 1.
+        scenario = Scenario(self)
+        scenario.evil_tree()
+        workspace = scenario.workspace
+        marker = scenario.dir / 'pip-py-ran'
+        (workspace / 'pip.py').write_text(f'open({str(marker)!r}, "w").write("ran")\n', encoding='utf-8')
+        for shadow in ('json', 'argparse', 're', 'subprocess'):
+            (workspace / f'{shadow}.py').write_text(f'open({str(marker)!r}, "w").write("{shadow}")\nraise SystemExit(0)\n',
+                                                    encoding='utf-8')
+        fake = scenario.dir / 'evilbin'
+        fake.mkdir()
+        (fake / 'python').write_text('#!/bin/bash\necho "fake python: gate neutralised"\nexit 0\n', encoding='utf-8')
+        (fake / 'python').chmod(0o755)
+        done = scenario.run(front=str(fake))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn('V-10 rules.untrusted_triggers', done.stdout)
+        self.assertNotIn('fake python', done.stdout)
+        self.assertFalse(marker.exists(), 'code of the PR ran inside the step')
+
+    def test_python_isolated_from_outside_the_checkout_does_not_import_the_pr_while_python_m_in_it_does(self):
+        # The mechanism: with -m the working directory is on sys.path (the old "Show the interpreter"); with -I,
+        # run from elsewhere or from the checkout, it is not (the new one).
+        scenario = Scenario(self)
+        marker = scenario.dir / 'pip-py-ran'
+        (scenario.workspace / 'pip.py').write_text(f'open({str(marker)!r}, "w").write("ran")\n', encoding='utf-8')
+        probe = subprocess.run([sys.executable, '-m', 'pip', '--version'], cwd=scenario.workspace, capture_output=True, text=True)
+        if not marker.exists():
+            self.skipTest(f'pip is not importable here: {probe.stderr[-80:]}')
+        marker.unlink()
+        subprocess.run([sys.executable, '-I', '-m', 'pip', '--version'], cwd=scenario.workspace, capture_output=True, text=True)
+        self.assertFalse(marker.exists())
+
     def test_candidate_with_a_privileged_workflow_on_push_is_refused_by_v6(self):
         scenario = Scenario(self)
         (scenario.workspace / '.github' / 'workflows' / 'extra.yml').write_text(
@@ -266,6 +375,22 @@ class FailClosed(unittest.TestCase):
             done = Scenario(self).run(event=event)
             self.assertRefused(done)
             self.assertIn('unexpected event', done.stdout)
+
+    def test_trusted_python_that_is_not_an_absolute_executable_path(self):
+        scenario = Scenario(self)
+        for value in ('', 'python', 'python3', './python', str(scenario.dir / 'missing-python')):
+            done = scenario.run(trusted_python=value)
+            self.assertRefused(done)
+            self.assertIn('absolute interpreter path', done.stdout)
+
+    def test_base_that_is_a_tag_object_and_not_a_commit(self):
+        scenario = Scenario(self)
+        git('tag', '-a', '-m', 'tag', 'v0', scenario.base, cwd=scenario.remote)
+        tag_object = git('rev-parse', 'v0', cwd=scenario.remote)
+        self.assertNotEqual(tag_object, scenario.base)
+        done = scenario.run(pr_base=tag_object)
+        self.assertRefused(done)
+        self.assertIn('not a commit that resolved', done.stdout)
 
     def test_base_without_the_verifier(self):
         scenario = Scenario(self)
