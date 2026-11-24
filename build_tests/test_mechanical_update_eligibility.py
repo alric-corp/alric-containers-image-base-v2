@@ -295,13 +295,23 @@ class HoldTests(unittest.TestCase):
     def test_a_policy_outside_the_contract_is_held(self):
         policy = json.loads(POLICY)
         cases = []
+        key = 'pipeline/melange/image-base-nodejs-{major}.yaml'
         for mutate in (lambda p: p.update(extra=1), lambda p: p.update(schema_version=2), lambda p: p.update(marker='x'),
                        lambda p: p.update(base_ref='main'), lambda p: p.update(required_checks=[]), lambda p: p.update(max_files=0),
-                       lambda p: p['paths']['pipeline/melange/image-base-nodejs-24.yaml'].update(kinds=['nope']),
-                       lambda p: p['paths']['pipeline/melange/image-base-nodejs-24.yaml'].update(hosts=[]),
-                       lambda p: p['paths'].update({'.github/workflows/ci.yml': {'unit': 'x', 'parser': 'node-melange', 'hosts': ['a'], 'kinds': ['comment']}}),
-                       lambda p: p['paths'].update({'../x': {'unit': 'x', 'parser': 'node-melange', 'hosts': ['a'], 'kinds': ['comment']}}),
-                       lambda p: p['paths'].update({}) or p.update(paths={})):
+                       lambda p: p['paths'][key].update(kinds=['nope']),
+                       lambda p: p['paths'][key].update(hosts=[]),
+                       lambda p: p['paths'][key].update(units={}),
+                       lambda p: p['paths'][key].update(units={'nodejs24': 'x'}),
+                       lambda p: p['paths'][key].update(units={'nodejs24': 24}),
+                       lambda p: p['paths'][key].update(parser='other'),
+                       lambda p: p['paths'].update({'.github/workflows/{major}.yml': {'units': {'x': '1'}, 'parser': 'node-melange', 'hosts': ['a'], 'kinds': ['comment']}}),
+                       lambda p: p['paths'].update({'../{major}': {'units': {'x': '1'}, 'parser': 'node-melange', 'hosts': ['a'], 'kinds': ['comment']}}),
+                       lambda p: p['paths'].update({'/etc/{major}.yaml': {'units': {'x': '1'}, 'parser': 'node-melange', 'hosts': ['a'], 'kinds': ['comment']}}),
+                       lambda p: p['paths'].update({'pipeline\\melange\\x-{major}.yaml': {'units': {'x': '1'}, 'parser': 'node-melange', 'hosts': ['a'], 'kinds': ['comment']}}),
+                       lambda p: p['paths'].update({'pipeline/melange/fixed.yaml': {'units': {'x': '1'}, 'parser': 'node-melange', 'hosts': ['a'], 'kinds': ['comment']}}),
+                       lambda p: p['paths'].update({'pipeline/melange/{major}-{major}.yaml': {'units': {'x': '1'}, 'parser': 'node-melange', 'hosts': ['a'], 'kinds': ['comment']}}),
+                       lambda p: p['paths'].update({'pipeline/melange/y-{major}.yaml': {'units': {'a': '1', 'b': '1'}, 'parser': 'node-melange', 'hosts': ['a'], 'kinds': ['comment']}}),
+                       lambda p: p.update(paths={})):
             changed = copy.deepcopy(policy)
             mutate(changed)
             cases.append(json.dumps(changed).encode())

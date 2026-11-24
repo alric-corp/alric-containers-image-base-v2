@@ -77,12 +77,20 @@ def load_policy(raw):
           and policy['paths'])
     if not ok:
         raise Hold('POLICY_INVALID', 'política fora do contrato')
-    for path, rule in policy['paths'].items():
-        if (not isinstance(rule, dict) or set(rule) != {'unit', 'parser', 'hosts', 'kinds'}
+    expanded = {}
+    for template, rule in policy['paths'].items():
+        if (not isinstance(rule, dict) or set(rule) != {'units', 'parser', 'hosts', 'kinds'}
                 or rule['parser'] != 'node-melange' or not set(rule['kinds']) <= set(KINDS)
-                or not rule['hosts'] or any(path.startswith(p) for p in policy['forbidden_prefixes'])
-                or '..' in path or path.startswith('/') or '\\' in path):
-            raise Hold('POLICY_INVALID', f'caminho {path!r} fora do contrato')
+                or not rule['hosts'] or not isinstance(rule['units'], dict) or not rule['units']
+                or template.count('{major}') != 1 or '..' in template or template.startswith('/') or '\\' in template):
+            raise Hold('POLICY_INVALID', f'caminho {template!r} fora do contrato')
+        for unit, major in rule['units'].items():
+            path = template.replace('{major}', str(major))
+            if (not isinstance(unit, str) or not isinstance(major, str) or not re.fullmatch(r'[0-9]+', major)
+                    or path in expanded or any(path.startswith(p) for p in policy['forbidden_prefixes'])):
+                raise Hold('POLICY_INVALID', f'unidade {unit!r} de {template!r} fora do contrato')
+            expanded[path] = {'unit': unit, 'parser': rule['parser'], 'hosts': rule['hosts'], 'kinds': rule['kinds']}
+    policy['paths'] = expanded
     return policy
 
 
