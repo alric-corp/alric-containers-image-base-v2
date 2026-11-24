@@ -421,6 +421,11 @@ class VendorTests(unittest.TestCase):
         newer, _, _ = self.node(manifest=manifest)
         self.assertEqual((newer['available'], newer['newer']), ('22.24.0', True))
 
+    def test_a_pin_of_another_major_than_the_package_names_is_unread(self):
+        for pin in ('24.1.0', '21.9.9', '23.23.5'):
+            with self.subTest(pin=pin):
+                self.unread(lambda: self.node(pin=pin), 'UPSTREAM_NOT_READ')
+
     def test_a_manifest_that_is_not_verified_or_is_ambiguous_is_unread(self):
         def refuse(manifest, signature, release_root):
             raise necessity.Unread('UPSTREAM_NOT_READ', reason='the signature of the manifest was not verified against the pinned keys')
