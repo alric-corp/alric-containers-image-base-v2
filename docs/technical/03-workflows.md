@@ -624,7 +624,18 @@ definição da base de uma unidade no plano: os fatos materiais (`cycle_facts.ma
 `develop` (do checkout) e no commit que o último ciclo `COMPLETE` da unidade construiu (`continuity.build_sha` do registro
 `cycle-dev-record-*`; o conteúdo desse commit sai por GET, com o id git de cada arquivo conferido) e as compara: igual,
 `NO_CHANGE`; diferente, `ELIGIBLE` com `SOURCE_CHANGED`, `COMPONENTS_CHANGED`, `REEVALUATION_CHANGED` ou `POLICY_CHANGED`.
-Sem ciclo `COMPLETE` nos registros que se guardam (90 dias), ou qualquer leitura que não se prova, é `HOLD`.
+Sem linha de base, ou qualquer leitura que não se prova, é `HOLD`.
+
+**A linha de base e a sua idade (corte 3c-1b).** Os registros `cycle-dev-record-*` ficam 90 dias, e uma unidade que não muda
+perde a sua linha de base. O avaliador distingue dois casos, ambos `HOLD` **estrutural** (sem efeito, nunca `ELIGIBLE`, nunca
+`NO_CHANGE`): `NO_BASELINE` (nenhum ciclo da unidade jamais listado) e `BASELINE_EXPIRED` (o ciclo mais novo da unidade está
+listado e o artifact do registro está `expired`: houve uma linha de base e nada legível restou; o registro traz
+`baseline_age_days` e `retention_days`). Um artifact que não está listado, que se repete ou cujo `expired` não é booleano
+continua `CYCLE_RECORD_NOT_READ` (indeterminado, run vermelho). Uma linha de base ainda legível mais velha que
+`--max-baseline-age-days` (padrão 80, de 1 a 89) é **sinalizada** (`baseline_age_days` e `baseline_aging` na unidade,
+`baselines_aging` no veredito, um `::warning::` no log) e a unidade é decidida como sempre; a sinalização não decide nada.
+**O que uma unidade sem linha de base pode fazer (por exemplo, virar `ELIGIBLE` para criar a primeira) é decisão do Owner**,
+não do script.
 
 **Uma decisão por unidade, três valores.** `NO_CHANGE` (nada que a unidade usa mudou desde o último ciclo completo: sem build,
 sem promoção; o registro diz o que isso prova e o que não prova); `ELIGIBLE` (com a razão e a chave de deduplicação
@@ -635,7 +646,7 @@ sem promoção; o registro diz o que isso prova e o que não prova); `ELIGIBLE` 
 dia em que algo real acontece; por isso o registro e a saída do processo separam três coisas. `ELIGIBLE`: há unidade
 `ELIGIBLE` e nada indeterminado; o registro as lista em `eligible` e é nelas que o 3c-3 agirá. `STRUCTURAL_ONLY`: nenhuma
 unidade `ELIGIBLE` e todo `HOLD` é um **bloqueio estrutural conhecido**, de uma lista fechada, declarada no script e testada
-(`STRUCTURAL_CODES`: `NO_BASELINE`, `ROUTE_GATE_REFUSED`); eles são listados em `structural`, só informam e não têm efeito
+(`STRUCTURAL_CODES`: `NO_BASELINE`, `BASELINE_EXPIRED`, `ROUTE_GATE_REFUSED`); eles são listados em `structural`, só informam e não têm efeito
 algum; o run fica **verde** e o registro diz que isso **não** é `NO_CHANGE` (as unidades listadas não foram decididas).
 `NO_CHANGE`: toda unidade provada sem mudança; nunca presumido. `HOLD`: qualquer **falha indeterminada** (`indeterminate`):
 leitura não provada, resposta ambígua ou truncada, API fora, histórico ambíguo, `develop` movida, CI que não está verde,

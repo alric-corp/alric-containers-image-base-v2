@@ -72,7 +72,8 @@ REAL_DECISION = {
               {'code': 'NO_BASELINE', 'unit': 'nodejs24'}, {'code': 'NO_BASELINE', 'unit': 'python3-14'}),
     'counts': {'ELIGIBLE': 0, 'HOLD': 8, 'NO_CHANGE': 1}}
 PARAMS = {'expected_interval_seconds': 86400, 'window_seconds': 86400, 'max_units': 9, 'max_cycle_runs_per_day': 12,
-          'max_requests': 1000, 'max_active_units': 8, 'deadline_seconds': 600}
+          'max_requests': 1000, 'max_active_units': 8, 'deadline_seconds': 600,
+          'max_baseline_age_days': 80}
 FRAMEWORK = 'pipeline/frameworks/python3-13.yaml'
 POLICY = 'policies/promotion/DEV.json'
 REEVALUATION = 'pipeline/reevaluation.json'
@@ -307,8 +308,8 @@ class RealRunsTests(unittest.TestCase):
         self.assertEqual(record['gates']['ci'], {'state': 'OK', 'code': None, 'run': 45290582452})
         self.assertEqual(record['verdict'], {
             'decision': 'NO_CHANGE', 'counts': {'NO_CHANGE': 1, 'ELIGIBLE': 0, 'HOLD': 0}, 'holds': [], 'eligible': [],
-            'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'ROUTE_GATE_REFUSED'],
-            'does_not_prove': list(schedule.VERDICT_DOES_NOT_PROVE)})
+            'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'],
+            'baselines_aging': [], 'does_not_prove': list(schedule.VERDICT_DOES_NOT_PROVE)})
 
     def test_the_two_refused_resumes_are_skipped_the_complete_resume_is_the_baseline(self):
         sim = Sim().only(45296244455, 45296153695, 45295882505)
@@ -662,7 +663,9 @@ class UnitHoldTests(unittest.TestCase):
                 change(sim)
                 sim.artifact_rows(45295882505)
                 unit = decide(sim)
-                self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'CYCLE_RECORD_NOT_READ'))
+                # a listed record that expired is the one case that is not unread: it is BASELINE_EXPIRED (3c-1b)
+                expected = 'BASELINE_EXPIRED' if label == 'expired' else 'CYCLE_RECORD_NOT_READ'
+                self.assertEqual((unit['decision'], unit['code']), ('HOLD', expected))
                 self.assertEqual(unit['data']['run'], 45295882505)
 
     def test_a_record_that_is_not_a_cycle_record_of_that_run_is_invalid(self):
@@ -1098,14 +1101,15 @@ class CommandLineTests(unittest.TestCase):
                ('--window-hours', '169'), ('--max-units', '0'), ('--max-units', '17'), ('--max-cycle-runs-per-day', '0'),
                ('--max-cycle-runs-per-day', '49'), ('--max-requests', '19'), ('--max-requests', '1001'),
                ('--max-active-units', '0'), ('--max-active-units', '9'), ('--deadline-seconds', '59'),
-               ('--deadline-seconds', '601'))
+               ('--deadline-seconds', '601'), ('--max-baseline-age-days', '0'), ('--max-baseline-age-days', '90'))
         for option, value in bad:
             with self.subTest(option=option, value=value), tempfile.TemporaryDirectory() as folder:
                 code, _, _, sim = self.run_main(self.arguments(folder, option, value))
                 self.assertEqual((code, sim.calls, os.listdir(folder)), (2, [], []))
         for option, value in (('--expected-interval-minutes', '5'), ('--window-hours', '168'), ('--max-units', '16'),
                               ('--max-cycle-runs-per-day', '48'), ('--max-requests', '1000'), ('--max-active-units', '8'),
-                              ('--deadline-seconds', '60'), ('--deadline-seconds', '600')):
+                              ('--deadline-seconds', '60'), ('--deadline-seconds', '600'), ('--max-baseline-age-days', '1'),
+                              ('--max-baseline-age-days', '89')):
             with self.subTest(option=option, value=value), tempfile.TemporaryDirectory() as folder:
                 self.assertIn(self.run_main(self.arguments(folder, option, value))[0], (0, 3))
 
@@ -1221,7 +1225,7 @@ class VerdictTests(unittest.TestCase):
         self.assertNotEqual(one['decision'], 'NO_CHANGE')
 
     def test_the_structural_codes_are_a_closed_declared_list(self):
-        self.assertEqual(schedule.STRUCTURAL_CODES, ('NO_BASELINE', 'ROUTE_GATE_REFUSED'))
+        self.assertEqual(schedule.STRUCTURAL_CODES, ('NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'))
         self.assertEqual(schedule.VERDICTS, ('ELIGIBLE', 'NO_CHANGE', 'STRUCTURAL_ONLY', 'HOLD'))
 
     def test_every_other_code_of_the_evaluator_is_an_undetermined_failure_and_a_red_run(self):
@@ -1485,6 +1489,128 @@ class DeadlineTests(unittest.TestCase):
             code, _, err, record = self.run_main(folder, Sim(), Clock())
         self.assertEqual((code, record['gates']['stop']['error']), (3, 'RuntimeError'))
         self.assertIn('Traceback', err)
+
+
+class BaselineTests(unittest.TestCase):
+    """BASELINE_EXPIRED is not NO_BASELINE, and the age of the baseline is in the record (#239 cut 3c-1b, item 3)."""
+
+    DAY = 86400
+
+    @staticmethod
+    def expired_sim(age_days, unit_run=45295882505, **flags):
+        """The real COMPLETE resume 45295882505 of python3-13 as the listing shows it ``age_days`` after its creation, its
+        record artifact expired (the real artifacts of this repository expire 90 days after creation)."""
+        sim = Sim().only(unit_run)
+        sim.cycle[0]['created_at'] = stamp(NOW - age_days * BaselineTests.DAY)
+        name = f'cycle-dev-record-r{unit_run}-a1'
+        sim.artifacts[unit_run] = [{'id': 14876691056, 'name': name, 'expired': True, 'created_at': sim.cycle[0]['created_at'],
+                                    'expires_at': stamp(NOW - (age_days - 90) * BaselineTests.DAY), **flags}]
+        return sim
+
+    def test_an_expired_record_of_the_newest_cycle_is_BASELINE_EXPIRED_with_its_age_and_not_NO_BASELINE(self):
+        decided = decide(self.expired_sim(91))
+        self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'BASELINE_EXPIRED'))
+        self.assertEqual(decided['data'], {
+            'run': 45295882505, 'baseline_age_days': 91, 'retention_days': 90, 'run_conclusion': 'success',
+            'reason': 'the record of the newest cycle of the unit expired; no readable baseline is left'})
+        self.assertEqual(decided['baseline_age_days'], 91)
+        self.assertIsNone(decided['dedup_key'])
+        self.assertEqual(decided['reasons'], [])
+
+    def test_a_unit_that_never_had_a_cycle_listed_is_NO_BASELINE_and_has_no_age(self):
+        decided = decide(Sim(), 'go1-26')
+        self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'NO_BASELINE'))
+        self.assertNotIn('baseline_age_days', decided)
+        self.assertIn('no cycle of the unit was ever listed', decided['data']['reason'])
+        self.assertNotEqual(decided['code'], decide(self.expired_sim(91))['code'])
+
+    def test_both_are_structural_never_eligible_never_no_change_and_the_run_is_green(self):
+        for unit, sim in (('python3-13', self.expired_sim(100)), ('go1-26', Sim())):
+            with self.subTest(unit=unit):
+                record = evaluate(sim, (unit,))
+                self.assertEqual(unit_of(record, unit)['decision'], 'HOLD')
+                self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
+                self.assertEqual(record['verdict']['eligible'], [])
+                self.assertEqual(record['verdict']['indeterminate'], [])
+        self.assertEqual(evaluate(self.expired_sim(100))['verdict']['structural'],
+                         [{'unit': 'python3-13', 'code': 'BASELINE_EXPIRED'}])
+
+    def test_an_expired_record_is_never_read_and_never_decides_a_change(self):
+        sim = self.expired_sim(95)
+        evaluate(sim)
+        self.assertFalse([call for call in sim.calls if call[1].endswith('/zip')])     # the expired artifact is not downloaded
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        sim.artifacts[45295882505] = [{'id': 1, 'name': 'cycle-dev-record-r45295882505-a1', 'expired': True}]
+        self.assertEqual(unit_of(evaluate(sim, sha=NEW))['code'], 'BASELINE_EXPIRED')   # a changed recipe is not ELIGIBLE either
+
+    def test_only_a_listed_and_expired_artifact_is_an_expired_baseline_anything_else_is_undetermined(self):
+        name = 'cycle-dev-record-r45295882505-a1'
+        live = {'id': 1, 'name': name, 'expired': False}
+        dead = {'id': 2, 'name': name, 'expired': True}
+        for label, rows in (('no artifact at all', []), ('two with the name, one expired', [live, dead]),
+                            ('two expired', [dead, dict(dead, id=3)]), ('another name only', [dict(dead, name='other')]),
+                            ('expired is not a boolean', [dict(dead, expired='yes')])):
+            with self.subTest(label=label):
+                sim = Sim().only(45295882505)
+                sim.artifacts[45295882505] = rows
+                decided = decide(sim)
+                self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'CYCLE_RECORD_NOT_READ'), label)
+                verdict = evaluate(sim)['verdict']
+                self.assertEqual((verdict['decision'], verdict['structural']), ('HOLD', []))
+
+    def test_an_older_expired_record_behind_a_live_complete_one_is_not_the_baseline(self):
+        sim = Sim().only(45218662124, 45295882505)         # the real COMPLETE of cut 2 (older) and of cut 3b (newest)
+        sim.artifacts[45218662124] = [{'id': 7, 'name': 'cycle-dev-record-r45218662124-a1', 'expired': True}]
+        decided = decide(sim)
+        self.assertEqual((decided['decision'], decided['baseline']['run_id']), ('NO_CHANGE', 45295882505))
+
+    def test_the_age_of_a_baseline_that_can_still_be_read_is_in_the_record_and_flagged_past_the_declared_maximum(self):
+        for age, aging in ((1, False), (79, False), (80, False), (81, True), (89, True)):
+            with self.subTest(age=age):
+                sim = Sim().only(45295882505)
+                sim.cycle[0]['created_at'] = stamp(NOW - age * self.DAY - 3600)
+                decided = decide(sim)
+                self.assertEqual((decided['decision'], decided['baseline_age_days'], decided['baseline_aging']),
+                                 ('NO_CHANGE', age, aging))
+        self.assertEqual(schedule.DEFAULT_MAX_BASELINE_AGE_DAYS, 80)
+        self.assertLess(schedule.DEFAULT_MAX_BASELINE_AGE_DAYS, schedule.RETENTION_DAYS)
+        self.assertEqual(schedule.BOUNDS['max_baseline_age_days'], (1, 89))
+
+    def test_the_declared_maximum_is_a_parameter(self):
+        sim = Sim().only(45295882505)
+        sim.cycle[0]['created_at'] = stamp(NOW - 12 * self.DAY)
+        self.assertFalse(decide(sim)['baseline_aging'])
+        ev = evaluation(sim, params={'max_baseline_age_days': 10})
+        ev.catalog = list(CATALOG)
+        self.assertTrue(ev.decide('python3-13')['baseline_aging'])
+
+    def test_an_aging_baseline_is_named_in_the_verdict_and_in_a_warning_and_changes_nothing_else(self):
+        sim = Sim().only(45295882505)
+        sim.cycle[0]['created_at'] = stamp(NOW - 85 * self.DAY)
+        record = evaluate(sim)
+        self.assertEqual(record['verdict']['baselines_aging'], [{'unit': 'python3-13', 'baseline_age_days': 85}])
+        self.assertEqual((record['verdict']['decision'], unit_of(record)['decision']), ('NO_CHANGE', 'NO_CHANGE'))
+        self.assertEqual(evaluate(Sim())['verdict']['baselines_aging'], [])
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = schedule.main(NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units='python3-13'),
+                                 environ=ENVIRON, reader=sim, fetcher=sim, ask=ask, clock=lambda: NOW)
+        self.assertEqual((code, err.getvalue()), (0, ''))
+        self.assertIn('::warning::baseline older than 80 days (the record expires at 90): python3-13 85d', out.getvalue())
+
+    def test_the_maximum_has_bounds_and_is_in_the_parameters_of_the_record(self):
+        for value in ('0', '90', '-1'):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as folder:
+                self.assertEqual(schedule.main(NoWriteTests.arguments(self, folder, '--max-baseline-age-days', value, mode='evaluate',
+                                                                      sha=HEAD, units=''),
+                                               environ=ENVIRON, reader=Sim(), fetcher=Sim(), ask=ask, clock=lambda: NOW), 2)
+                self.assertEqual(os.listdir(folder), [])
+        self.assertEqual(evaluate(Sim())['parameters']['max_baseline_age_days'], 80)
+
+    def test_the_real_artifact_rows_expire_ninety_days_after_creation(self):
+        created = calendar.timegm(time.strptime('2026-11-24T00:03:33', '%Y-%m-%dT%H:%M:%S'))
+        expires = calendar.timegm(time.strptime('2027-02-22T00:03:33', '%Y-%m-%dT%H:%M:%S'))   # artifact 14876691056 of run 45293993948
+        self.assertEqual((expires - created) // self.DAY, schedule.RETENTION_DAYS)
 
 
 class RecordTests(unittest.TestCase):
