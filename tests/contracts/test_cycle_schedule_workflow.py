@@ -233,7 +233,8 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         self.assertLessEqual(job['timeout-minutes'], 30)
         self.assertLess(run['timeout-minutes'], job['timeout-minutes'])
 
-    def test_only_the_evaluator_has_a_schedule_trigger_and_it_has_no_way_to_dispatch(self):
+    def test_no_workflow_has_a_schedule_trigger_and_the_evaluator_has_no_way_to_dispatch(self):
+        # The name is kept from 3c-1 (no test name is lost); since 3c-2 the evaluator alone has the trigger, and it still cannot dispatch.
         scheduled = []
         for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
             if path.name == 'ci.yml':
