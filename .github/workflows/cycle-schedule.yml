@@ -1,15 +1,25 @@
 # The schedule evaluator of the DEV cycle (#179 cut 3c-1, #239): it decides, for each unit, whether a cycle is needed,
 # and starts nothing. It is the authority that will trigger a cycle; the cycle itself stays in cycle-dev.yml, which
-# owns the seven stages. This cut has the evaluation mode only: the one value of the input `mode` is `evaluate`, the
-# mutable path does not exist, and there is no `schedule` trigger (the next increment adds it, after the evaluator
-# is proven in GitHub Actions). Its only credential is the GITHUB_TOKEN of this run with `actions: read` and
-# `contents: read`: it can read runs, artifacts and contents and cannot dispatch, write or cancel anything. No AWS,
-# no OIDC token, no role, no repository variable. It writes one artifact of its own run: the decision record,
-# identifiers only. What it would start (ELIGIBLE) is written in the record and nothing more.
+# owns the seven stages. It has the evaluation mode only: the mode is `evaluate`, the mutable path does not exist.
+# It runs as a manual dispatch and, since cut 3c-2 (D58 authorizes the scheduled evaluation and only it), on the
+# `schedule` event: twice a day, evaluation only. Its only credential is the GITHUB_TOKEN of this run with
+# `actions: read` and `contents: read`: it can read runs, artifacts and contents and cannot dispatch, write or cancel
+# anything. No AWS, no OIDC token, no role, no repository variable, no secret. It writes one artifact of its own run:
+# the decision record, identifiers only. What it would start (ELIGIBLE) is written in the record and nothing more.
+# The schedule runs only on the latest commit of the default branch (develop), so it starts when this file is
+# on develop; GitHub may delay it under load (the record says by how much) and a public repository's schedule is
+# disabled after 60 days without activity (this repository is private; the record also says a slot that never ran).
 name: Factory - Agendamento do ciclo DEV (avaliacao)
-run-name: cycle schedule ${{ inputs.mode }} at ${{ inputs.sha }}
+run-name: cycle schedule ${{ github.event_name }} ${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }} at ${{ github.sha }}
 
 on:
+  # Two daily slots, in UTC; the same two expressions are in SCHEDULE_CRONS of the evaluator (a test reads both).
+  #   17 11 * * *  =  11:17 UTC  =  08:17 in Sao Paulo (UTC-3, no daylight time)
+  #   17 23 * * *  =  23:17 UTC  =  20:17 in Sao Paulo (the later safe window of the same day)
+  # Minute 17, off the start of the hour (the high-load time GitHub names). Two a day, inside the 12 a day authorized.
+  schedule:
+    - cron: '17 11 * * *'
+    - cron: '17 23 * * *'
   workflow_dispatch:
     inputs:
       sha:
@@ -52,19 +62,29 @@ jobs:
       actions: read
       contents: read
     env:
-      DISPATCH_SHA: ${{ inputs.sha }}
-      DISPATCH_MODE: ${{ inputs.mode }}
-      DISPATCH_UNITS: ${{ inputs.units }}
-      DISPATCH_INTERVAL: ${{ inputs.expected_interval_minutes }}
+      # A scheduled run has no inputs: the commit is the one it runs, the mode is fixed, the whole catalog is evaluated
+      # and the interval is the 720 minutes between the two slots (a mode input is never read on the schedule).
+      DISPATCH_SHA: ${{ github.event_name == 'schedule' && github.sha || inputs.sha }}
+      DISPATCH_MODE: ${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }}
+      DISPATCH_UNITS: ${{ github.event_name == 'schedule' && '' || inputs.units }}
+      DISPATCH_INTERVAL: ${{ github.event_name == 'schedule' && '720' || inputs.expected_interval_minutes }}
     steps:
       - name: Check dispatch origin
         timeout-minutes: 2
         env:
           SCHEDULE_WORKFLOW_REF: ${{ github.workflow_ref }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 2; }
-          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "manual dispatch required"
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch) ;;
+            schedule)
+              [ "$SCHEDULE_CRON" = '17 11 * * *' ] || [ "$SCHEDULE_CRON" = '17 23 * * *' ] || fail "unexpected schedule expression"
+              [ "$DISPATCH_UNITS" = '' ] || fail "a scheduled run evaluates the whole catalog"
+              [ "$DISPATCH_INTERVAL" = 720 ] || fail "a scheduled run keeps the 720 minute interval" ;;
+            *) fail "manual dispatch or the declared schedule required" ;;
+          esac
           [ "$GITHUB_REPOSITORY" = alric-corp/alric-containers-image-base-v2 ] || fail "unexpected repository"
           [ "$GITHUB_REF" = refs/heads/develop ] || fail "develop ref required"
           [ "$SCHEDULE_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/cycle-schedule.yml@$GITHUB_REF" ] || fail "unexpected workflow ref"
@@ -80,7 +100,7 @@ jobs:
       - name: Check out the requested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ github.event_name == 'schedule' && github.sha || inputs.sha }}
           fetch-depth: 1
           persist-credentials: false
 
@@ -136,6 +156,7 @@ jobs:
         timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME

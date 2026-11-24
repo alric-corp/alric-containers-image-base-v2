@@ -1202,7 +1202,10 @@ class WorkflowReaderTests(unittest.TestCase):
         self.assertLessEqual({*CHAIN_WORKFLOWS}, set(names))
         for name in names:
             facts = workflows.facts(name)
-            self.assertNotIn('schedule', facts['triggers'], name)
+            if name == 'cycle-schedule.yml':   # the evaluator (3c-2): it reads and starts nothing, so it is not a dispatched workflow
+                self.assertEqual(facts['triggers'], ['schedule', 'workflow_dispatch'])
+            else:
+                self.assertNotIn('schedule', facts['triggers'], name)
             self.assertEqual(facts['path'], f'.github/workflows/{name}')
 
     def test_the_workflows_the_adapter_names_are_these_seven(self):
@@ -3052,7 +3055,7 @@ class RealStateTests(unittest.TestCase):
         reader = FakeReader({f'/repos/{R}': (200, {'default_branch': 'develop'})})
         self.assertEqual(adapter.recurrence_facts(reader, R, workflows), {
             'default_branch': 'develop', 'admitted_ref_is_the_default_branch': True,
-            'workflows_with_a_schedule_trigger': [], 'schedule_enabled_by_the_adapter': False})
+            'workflows_with_a_schedule_trigger': ['cycle-schedule.yml'], 'schedule_enabled_by_the_adapter': False})
         reader = FakeReader({f'/repos/{R}': (200, {'default_branch': 'main'})})
         self.assertIs(adapter.recurrence_facts(reader, R, workflows)['admitted_ref_is_the_default_branch'],
                       False)
@@ -3064,7 +3067,7 @@ class RealStateTests(unittest.TestCase):
                 'on:\n  workflow_dispatch:',
                 'on:\n  schedule:\n    - cron: "0 5 * * 1"\n  workflow_dispatch:')) as directory:
             facts = adapter.recurrence_facts(reader, R, adapter.Workflows(directory))
-            self.assertEqual(facts['workflows_with_a_schedule_trigger'], ['sign-dev.yml'])
+            self.assertEqual(facts['workflows_with_a_schedule_trigger'], ['cycle-schedule.yml', 'sign-dev.yml'])
         self.assertEqual([path for path, _ in reader.calls], [f'/repos/{R}'] * 2)
 
 

@@ -68,6 +68,11 @@ Lateness. The record says when the last concluded evaluation ended and how late 
 interval (a declared parameter): ``since_last_seconds``, ``late_by_seconds``, ``late``. The first evaluation has
 no earlier one (``FIRST_EVALUATION``). Cron is not what detects a change: the schedule of 3c-2 only calls this.
 
+The trigger (3c-2). The evaluation runs as a manual dispatch or as the ``schedule`` event of two daily slots,
+``SCHEDULE_CRONS`` (UTC). The record says which (``trigger``: event, cron, start, slot, ``start_delay_seconds``,
+``late_start``) and the schedule gate adds ``missed_slots`` (declared slots with no concluded evaluation after them). A
+scheduled run takes no input and is refused outside the limits D58 authorizes; it is evaluation only, as before.
+
 What it does not cover, written in the record (``not_verified``): the upstream of Wolfi (a new package version
 changes no file here: the facts say so themselves), the state of the destination and of ``stable`` (S3 and ECR are
 read by the observer, never here), changes of the scripts, the CLI and the build workflow that no fact hashes,
@@ -203,6 +208,19 @@ DEFAULT_MAX_REQUESTS = 400
 CYCLE_JOB_TIMEOUT_MINUTES = 355
 DEFAULT_MAX_IN_FLIGHT_MINUTES = 2 * runner.DEADLINE_MINUTES
 ACTIVE_RUNS_READ_LIMIT = 20       # the active runs of the destination whose age is read; more is not a normal state
+# The schedule trigger (#179 cut 3c-2; D58 authorizes the scheduled evaluation and only it). Two daily slots, in UTC; the
+# workflow declares the same two expressions (a test reads both). ``17 11`` is 08:17 in Sao Paulo (UTC-3, no daylight time)
+# and ``17 23`` is 20:17, the later safe window of the same day. Minute 17 is off the start of the hour, the high-load time
+# the GitHub documentation names. Two evaluations a day stay inside the 12 a day authorized.
+SCHEDULE_EVENT = 'schedule'
+SCHEDULE_CRONS = ('17 11 * * *', '17 23 * * *')
+# The slots are 12 hours apart, so the interval the schedule keeps is 720 minutes (a delay that drifts a slot shows as late).
+SCHEDULE_INTERVAL_MINUTES = 720
+# A start later than this after its slot is ``late_start``. GitHub says a scheduled run can be delayed under load; 30 minutes
+# is far over the minutes seen at an off-the-hour minute and far under the 12 hours to the next slot. It informs, it decides nothing.
+LATE_START_SECONDS = 1800
+# What a scheduled evaluation is authorized to do (D58): at most these, whatever the arguments say. They are the defaults.
+SCHEDULE_AUTHORIZED = {'max_units': 9, 'max_cycle_runs_per_day': 12, 'max_requests': 400, 'window_hours': 24}
 # The records of the cycles (``cycle-dev-record-*``) are kept 90 days, and the baseline of a unit is the record of its last
 # COMPLETE cycle: a unit that does not change loses its baseline. A baseline older than ``max_baseline_age_days`` is flagged
 # in the record while it can still be read (``baseline_age_days``, ``baseline_aging``); a COMPLETE-candidate run whose record
@@ -477,21 +495,96 @@ def parameters(arguments):
 
 
 def read_context(environ, sha):
-    """The context of the run, refused unless it is the manual dispatch of cycle-schedule.yml on develop at ``sha``."""
+    """The context of the run, refused unless it is the manual dispatch or the declared schedule of cycle-schedule.yml
+    on develop of this repository, at ``sha``. Any other event is refused."""
     context = {'event': environ.get('GITHUB_EVENT_NAME'), 'repository': environ.get('GITHUB_REPOSITORY'),
                'ref': environ.get('GITHUB_REF'), 'workflow_ref': environ.get('GITHUB_WORKFLOW_REF'),
                'sha': environ.get('GITHUB_SHA'), 'run_id': environ.get('GITHUB_RUN_ID'),
-               'attempt': environ.get('GITHUB_RUN_ATTEMPT')}
+               'attempt': environ.get('GITHUB_RUN_ATTEMPT'),
+               'cron': environ.get('SCHEDULE_CRON') or None}
     if context['sha'] != sha:
         raise Refused('the sha of the evaluation is not the commit this run executes')
-    if context['event'] != 'workflow_dispatch' or context['repository'] != REPOSITORY \
+    if context['event'] not in ('workflow_dispatch', SCHEDULE_EVENT) or context['repository'] != REPOSITORY \
             or context['ref'] != 'refs/heads/develop' \
             or context['workflow_ref'] != f'{REPOSITORY}/.github/workflows/{WORKFLOW_FILE}@refs/heads/develop':
-        raise Refused('the evaluation runs only as the manual dispatch of cycle-schedule.yml on develop of this repository')
+        raise Refused('the evaluation runs only as the manual dispatch or the schedule of cycle-schedule.yml on develop '
+                      'of this repository')
+    if context['event'] == SCHEDULE_EVENT and context['cron'] not in SCHEDULE_CRONS:
+        raise Refused('the schedule that started this run is not one of the declared expressions')
     for name, value in (('run id', context['run_id']), ('run attempt', context['attempt'])):
         if not isinstance(value, str) or re.fullmatch(r'[1-9][0-9]{0,18}', value) is None:
             raise Refused(f'{name} is not a positive number')
     return context
+
+
+def scheduled_arguments(context, arguments, params):
+    """A scheduled evaluation takes no input: the whole catalog, the schedule interval and no more than what D58 authorizes.
+    Refused otherwise (the workflow already gives exactly this; this is the second lock)."""
+    if context['event'] != SCHEDULE_EVENT:
+        return
+    if arguments.units or arguments.origins is not None \
+            or params['expected_interval_seconds'] != SCHEDULE_INTERVAL_MINUTES * 60:
+        raise Refused('a scheduled evaluation takes no units, no origin declaration and the schedule interval')
+    limits = {'max_units': params['max_units'], 'max_cycle_runs_per_day': params['max_cycle_runs_per_day'],
+              'max_requests': params['max_requests'], 'window_hours': params['window_seconds'] // 3600}
+    if limits != SCHEDULE_AUTHORIZED:
+        raise Refused('a scheduled evaluation runs inside the limits D58 authorizes, no more and no less')
+    # The other parameters (cut 3c-1c) keep their declared defaults too: a cycle in flight is deferred only up to
+    # ``max_in_flight_minutes``, which must stay under the 720 minutes between two evaluations.
+    defaults = {'max_baseline_age_days': DEFAULT_MAX_BASELINE_AGE_DAYS, 'max_in_flight_minutes': DEFAULT_MAX_IN_FLIGHT_MINUTES,
+                'deadline_seconds': DEFAULT_DEADLINE_SECONDS, 'max_active_units': retry.DEFAULT_LIMITS.max_active_units}
+    if {name: params[name] for name in defaults} != defaults:
+        raise Refused('a scheduled evaluation takes the declared defaults of the deadline, the baseline age, the cycle in flight '
+                      'and the active units')
+
+
+def _daily(expression):
+    """Second of the day of a daily cron ``M H * * *``; Refused for any other form."""
+    found = re.fullmatch(r'([0-5]?[0-9]) ([01]?[0-9]|2[0-3]) \* \* \*', expression or '')
+    if found is None:
+        raise Refused('only the daily form of cron is declared here')
+    return int(found.group(2)) * 3600 + int(found.group(1)) * 60
+
+
+def previous_slot(expression, at):
+    """The latest instant (epoch) of the daily cron ``expression`` that is not after ``at``."""
+    # The clock of a real run is a float (``time.time()``): the day is whole seconds by integer arithmetic, the comparison with
+    # ``at`` stays exact, and the slot is always an int.
+    day = int(at // DAY_SECONDS) * DAY_SECONDS + _daily(expression)
+    return day if day <= at else day - DAY_SECONDS
+
+
+def slots_between(after, until, inclusive=False):
+    """How many slots of the declared crons fall after ``after`` and before ``until`` (at ``until`` too if inclusive)."""
+    count = 0
+    for expression in SCHEDULE_CRONS:
+        second = _daily(expression)
+        for day in range(int(after // DAY_SECONDS), int(until // DAY_SECONDS) + 1):   # ``range`` takes ints; a float clock is exact below
+            slot = day * DAY_SECONDS + second
+            if after < slot < until or (inclusive and slot == until):
+                count += 1
+    return count
+
+
+def slot_of(context, now):
+    """The slot (epoch) a scheduled run answers: the latest instant of the cron that fired it, not after ``now``."""
+    if context.get('event') != SCHEDULE_EVENT:
+        return None
+    return previous_slot(context['cron'], now)
+
+
+def trigger_of(context, now):
+    """What started this evaluation. ``started_at`` is the clock of the evaluator (the GitHub context has no run start): a few
+    minutes after the run was created, so ``start_delay_seconds`` can be a little over; the run in the API has the exact start
+    and its ``event`` is the independent evidence that the trigger was the schedule."""
+    now = int(now)   # whole seconds: the delay is an int whatever the clock (a real clock is a float)
+    slot = slot_of(context, now)
+    delay = None if slot is None else now - slot
+    return {'event': context.get('event'), 'cron': context.get('cron') if slot is not None else None,
+            'started_at': _stamp(now), 'started_at_source': 'evaluator clock',
+            'scheduled_slot': None if slot is None else _stamp(slot), 'start_delay_seconds': delay,
+            'late_start': None if delay is None else delay > LATE_START_SECONDS, 'late_start_limit_seconds': LATE_START_SECONDS,
+            'declared_crons': list(SCHEDULE_CRONS)}
 
 
 def window_of(now, seconds):
@@ -570,7 +663,7 @@ def new_record(context, sha, now, params):
         'record': RECORD, 'schema_version': SCHEMA, 'repository': REPOSITORY, 'mode': MODE,
         'evaluation': {'run_id': context['run_id'], 'attempt': context['attempt'], 'sha': sha,
                        'evaluated_at': _stamp(now), 'window': {'id': window, 'seconds': params['window_seconds']}},
-        'parameters': dict(params), 'structural_table': None, 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
+        'trigger': trigger_of(context, now), 'parameters': dict(params), 'structural_table': None, 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
         'verdict': None, 'writes': {'performed': False, 'dispatches': 0}, 'not_verified': list(NOT_VERIFIED)}
 
 
@@ -704,7 +797,7 @@ class Evaluation:
             done.append((ended, row))
         if not done:
             return {'state': 'OK', 'code': None, 'last_evaluation': None, 'reason': 'FIRST_EVALUATION',
-                    'expected_interval_seconds': interval, 'late': None}
+                    'expected_interval_seconds': interval, 'late': None, 'missed_slots': None}
         ended, last = max(done, key=lambda item: item[1]['id'])
         since = max(0, int(self.now - ended))
         late_by = max(0, since - interval)
@@ -715,7 +808,14 @@ class Evaluation:
             failed += 1
         return {'state': 'OK', 'code': None, 'expected_interval_seconds': interval, 'since_last_seconds': since,
                 'late_by_seconds': late_by, 'late': late_by > 0, 'failed_since_last_success': failed,
+                'missed_slots': self.missed_slots(ended),
                 'last_evaluation': {'run_id': last['id'], 'conclusion': last['conclusion'], 'ended_at': _stamp(ended)}}
+
+    def missed_slots(self, ended):
+        """The declared slots after the last concluded evaluation and before this run's own slot (a manual dispatch has none:
+        every slot up to now counts). A gap is told, never a failure: the record says it and the run goes on."""
+        slot = slot_of(self.context, self.now)
+        return slots_between(int(ended), self.now, True) if slot is None else slots_between(int(ended), slot)
 
     # -- the history of the cycle
     def cycle_rows(self):
@@ -1190,7 +1290,8 @@ def _summary(record, environ):
     path = environ.get('GITHUB_STEP_SUMMARY')
     if not path:
         return
-    lines = [f"## Cycle schedule evaluation: {record['verdict']['decision']}", '']
+    lines = [f"## Cycle schedule evaluation: {record['verdict']['decision']}", '',
+             f"trigger: {record['trigger']['event']}" + (f" ({record['trigger']['cron']})" if record['trigger']['cron'] else ''), '']
     lines += [f"- {unit['unit']}: {unit['decision']} {unit['code']}" for unit in record['units']]
     lines += [f"- evaluation: HOLD {hold['code']}" for hold in record['verdict']['holds'] if hold['unit'] is None]
     if record['verdict']['decision'] == 'DEFERRED':
@@ -1232,6 +1333,7 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
     try:
         params = parameters(arguments)
         context = read_context(environ, arguments.sha)
+        scheduled_arguments(context, arguments, params)
         names, input_error = [], None
         try:
             names = _units(arguments.units)
@@ -1249,7 +1351,7 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
         print(f'::error::the evaluation is refused: {error}', file=sys.stderr)
         return 2
     deadline = Deadline(clock, params['deadline_seconds'])
-    now = deadline.started
+    now = int(deadline.started)
     try:   # whatever happens to the evaluation, a record is written: an error is not swallowed, it is the record
         counted = CountingReader(reader if reader is not None else adapter.HttpReader(), params['max_requests'], deadline)
         evaluation = Evaluation(
@@ -1267,6 +1369,12 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
     _summary(record, environ)
     verdict = record['verdict']
     print(f"cycle schedule evaluation: {verdict['decision']} {verdict['counts']}", flush=True)
+    trigger, state = record['trigger'], record['schedule'] or {}
+    if trigger['late_start']:
+        print(f"::warning::the scheduled evaluation started {trigger['start_delay_seconds']} s after its slot "
+              f"{trigger['scheduled_slot']} (limit {LATE_START_SECONDS} s)", flush=True)
+    if state.get('missed_slots'):
+        print(f"::warning::{state['missed_slots']} scheduled slot(s) passed since the last concluded evaluation", flush=True)
     if verdict['decision'] == 'HOLD':
         print('::error::evaluation HOLD: ' + ', '.join(sorted({
             hold['code'] if 'pair_code' not in hold else f"{hold['code']} ({hold['unit']} {hold['pair_code']})"
