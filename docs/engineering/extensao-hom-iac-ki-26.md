@@ -32,7 +32,7 @@ Os recursos usam `prevent_destroy`, `force_destroy=false`, `force_delete=false`,
 - **RD-07(a):** Object Lock definitivamente desabilitado. O root HOM não oferece variável ou gate para habilitá-lo e passa `object_lock_enabled = false` ao módulo compartilhado.
 - **RD-08(a):** SSE-S3/AES256, sem KMS, conforme acima.
 
-O root HOM mantém gates para retenção S3 e lifecycle ECR; os valores padrão bloqueiam o plan enquanto a configuração segura não estiver implementada. O deny de `s3:PutLifecycleConfiguration` também exige reconciliação contratual da autoridade de lifecycle, sem criar IAM nesta entrega. Não executar `terraform apply`, criar IAM ou ativar workflows HOM.
+O root HOM mantém gates para retenção S3 e lifecycle ECR que aceitam somente `PENDING` até a configuração segura estar implementada, bloqueando o plan sem opção de configurar uma retenção insegura. O deny de `s3:PutLifecycleConfiguration` também exige reconciliação contratual da autoridade de lifecycle, sem criar IAM nesta entrega. Não executar `terraform apply`, criar IAM ou ativar workflows HOM.
 
 O módulo ECR compartilhado mantém as policies DEV existentes; a mudança de endereço do recurso de lifecycle para instância `[0]` é coberta por um bloco `moved` para preservar o estado DEV.
 

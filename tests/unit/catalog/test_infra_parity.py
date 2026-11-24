@@ -633,6 +633,11 @@ class OfflineTestHygieneTests(unittest.TestCase):
         self.assertNotIn('ecr_encryption_decision', root_code)
         self.assertNotIn('ecr_kms_key_id', root_code)
         self.assertNotIn('object_lock_decision', root_code)
+        self.assertNotIn('NO_EXPIRATION', root_code)
+        self.assertNotIn('image_base_lifecycle_decision', root_code)
+        self.assertIn('self.account_id == local.account_id', root_code)
+        self.assertIn('condition     = var.records_retention_readiness == "PENDING"', root_code)
+        self.assertIn('condition     = var.image_base_lifecycle_readiness == "PENDING"', root_code)
         self.assertEqual(root_code.count('object_lock_enabled = false'), 3)
         self.assertNotIn('object_lock_enabled = true', root_code)
         self.assertIn('encryption_type  = "AES256"', root_code)
@@ -1085,13 +1090,19 @@ class EcrLifecycleTests(unittest.TestCase):
         self.assertEqual(rule['selection'], {'tagStatus': 'any', 'countType': 'sinceImagePushed',
                                              'countUnit': 'days', 'countNumber': 1})
 
-    def test_hom_image_base_has_no_lifecycle_until_rd06(self):
+    def test_hom_image_base_lifecycle_stays_blocked_until_safe_three_release_retention(self):
         addresses = contract_addresses('hom')
         self.assertEqual(len([item for item in addresses if item.startswith('module.image_base_repository[')]),
                          len(catalog_artifacts()))
         self.assertFalse(any(item.startswith('module.image_base_repository[') and 'lifecycle_policy' in item
                              for item in addresses))
         self.assertIn('module.conformance_repository.aws_ecr_lifecycle_policy.this[0]', addresses)
+        main = (INFRA / 'hom' / 'main.tf').read_text(encoding='ascii')
+        self.assertIn('lifecycle_profile   = "NONE"', main)
+        self.assertIn('lifecycle_policy = null', main)
+        variables = (INFRA / 'hom' / 'variables.tf').read_text(encoding='ascii')
+        self.assertIn('variable "image_base_lifecycle_readiness"', variables)
+        self.assertIn('default     = "PENDING"', variables)
 
     def test_shared_ecr_module_makes_lifecycle_optional_without_changing_dev_calls(self):
         code = hcl_code((INFRA / 'modules' / 'ecr-repository' / 'main.tf').read_text(encoding='ascii'))

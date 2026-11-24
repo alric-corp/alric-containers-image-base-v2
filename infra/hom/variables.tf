@@ -1,21 +1,21 @@
-variable "records_retention_decision" {
-  description = "RD-02: PENDING or NO_EXPIRATION."
+variable "records_retention_readiness" {
+  description = "RD-02 readiness remains PENDING until the approved period and recovery-safe lifecycle are implemented."
   type        = string
   default     = "PENDING"
 
   validation {
-    condition     = contains(["PENDING", "NO_EXPIRATION"], var.records_retention_decision)
-    error_message = "RD-02 must be PENDING or NO_EXPIRATION."
+    condition     = var.records_retention_readiness == "PENDING"
+    error_message = "RD-02 readiness cannot be opened before its approved, recovery-safe lifecycle is implemented."
   }
 }
 
-variable "image_base_lifecycle_decision" {
-  description = "RD-06: PENDING or NONE."
+variable "image_base_lifecycle_readiness" {
+  description = "RD-06 readiness remains PENDING until promotion-aware retention preserves the complete three-release OCI closure."
   type        = string
   default     = "PENDING"
 
   validation {
-    condition     = contains(["PENDING", "NONE"], var.image_base_lifecycle_decision)
-    error_message = "RD-06 must be PENDING or NONE."
+    condition     = var.image_base_lifecycle_readiness == "PENDING"
+    error_message = "RD-06 readiness cannot be opened before promotion-aware three-release retention is implemented."
   }
 }
