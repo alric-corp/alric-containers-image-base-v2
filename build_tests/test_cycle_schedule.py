@@ -34,7 +34,9 @@ from pathlib import Path
 import re
 import tempfile
 import time
+import types
 import unittest
+import unittest.mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,7 +72,7 @@ REAL_DECISION = {
               {'code': 'NO_BASELINE', 'unit': 'nodejs24'}, {'code': 'NO_BASELINE', 'unit': 'python3-14'}),
     'counts': {'ELIGIBLE': 0, 'HOLD': 8, 'NO_CHANGE': 1}}
 PARAMS = {'expected_interval_seconds': 86400, 'window_seconds': 86400, 'max_units': 9, 'max_cycle_runs_per_day': 12,
-          'max_requests': 1000, 'max_active_units': 8}
+          'max_requests': 1000, 'max_active_units': 8, 'deadline_seconds': 600}
 FRAMEWORK = 'pipeline/frameworks/python3-13.yaml'
 POLICY = 'policies/promotion/DEV.json'
 REEVALUATION = 'pipeline/reevaluation.json'
@@ -1095,13 +1097,15 @@ class CommandLineTests(unittest.TestCase):
         bad = (('--expected-interval-minutes', '4'), ('--expected-interval-minutes', '10081'), ('--window-hours', '0'),
                ('--window-hours', '169'), ('--max-units', '0'), ('--max-units', '17'), ('--max-cycle-runs-per-day', '0'),
                ('--max-cycle-runs-per-day', '49'), ('--max-requests', '19'), ('--max-requests', '1001'),
-               ('--max-active-units', '0'), ('--max-active-units', '9'))
+               ('--max-active-units', '0'), ('--max-active-units', '9'), ('--deadline-seconds', '59'),
+               ('--deadline-seconds', '601'))
         for option, value in bad:
             with self.subTest(option=option, value=value), tempfile.TemporaryDirectory() as folder:
                 code, _, _, sim = self.run_main(self.arguments(folder, option, value))
                 self.assertEqual((code, sim.calls, os.listdir(folder)), (2, [], []))
         for option, value in (('--expected-interval-minutes', '5'), ('--window-hours', '168'), ('--max-units', '16'),
-                              ('--max-cycle-runs-per-day', '48'), ('--max-requests', '1000'), ('--max-active-units', '8')):
+                              ('--max-cycle-runs-per-day', '48'), ('--max-requests', '1000'), ('--max-active-units', '8'),
+                              ('--deadline-seconds', '60'), ('--deadline-seconds', '600')):
             with self.subTest(option=option, value=value), tempfile.TemporaryDirectory() as folder:
                 self.assertIn(self.run_main(self.arguments(folder, option, value))[0], (0, 3))
 
@@ -1309,6 +1313,178 @@ class VerdictTests(unittest.TestCase):
                 verdict = schedule.Evaluation._verdict(units, holds)
                 self.assertEqual(verdict['decision'], expected)
                 self.assertIn(verdict['decision'], schedule.VERDICTS)
+
+
+class Clock:
+    """A clock the tests move: it never waits."""
+
+    def __init__(self, start=NOW):
+        self.now = start
+
+    def __call__(self):
+        return self.now
+
+
+class SlowSim:
+    """The simulation with a cost in seconds on a simulated clock: every read, download and CLI call takes ``cost`` seconds;
+    the ``jump_at``-th read takes ``jump`` seconds (a service that stalls)."""
+
+    def __init__(self, sim, clock, cost=1, jump_at=None, jump=0):
+        self.sim, self.clock, self.cost, self.jump_at, self.jump, self.reads = sim, clock, cost, jump_at, jump, 0
+
+    def _spend(self):
+        self.reads += 1
+        self.clock.now += self.jump if self.jump_at is not None and self.reads == self.jump_at else self.cost
+
+    def get(self, path, query):
+        self._spend()
+        return self.sim.get(path, query)
+
+    def artifact_zip(self, repository, identifier):
+        self._spend()
+        return self.sim.artifact_zip(repository, identifier)
+
+    @property
+    def calls(self):
+        return self.sim.calls
+
+
+class DeadlineTests(unittest.TestCase):
+    """The clock deadline of the evaluation (#239 cut 3c-1b, item 2), with a simulated clock."""
+
+    def run_main(self, folder, sim, clock, units='', extra=()):
+        out, err = io.StringIO(), io.StringIO()
+        arguments = NoWriteTests.arguments(self, folder, *extra, mode='evaluate', sha=HEAD, units=units)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = schedule.main(arguments, environ=ENVIRON, reader=sim, fetcher=sim, ask=ask, clock=clock)
+        return code, out.getvalue(), err.getvalue(), json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
+
+    def test_a_slow_api_ends_before_the_deadline_plus_one_read_and_leaves_the_record_with_exit_3(self):
+        clock = Clock()
+        sim = SlowSim(Sim(), clock, cost=100)       # every read takes 100 s: the 600 s of the deadline pass in six reads
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, err, record = self.run_main(folder, sim, clock, extra=('--deadline-seconds', '600'))
+        self.assertEqual(code, 3)
+        self.assertIn('EVALUATION_DEADLINE', err)
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertIn({'unit': None, 'code': 'EVALUATION_DEADLINE'}, record['verdict']['indeterminate'])
+        gate = record['gates']['deadline']
+        self.assertEqual((gate['state'], gate['code'], gate['seconds']), ('HOLD', 'EVALUATION_DEADLINE', 600))
+        self.assertGreaterEqual(gate['elapsed_seconds'], 600)
+        self.assertLessEqual(clock.now - NOW, 600 + 100)      # the deadline plus the one read that was in flight
+        self.assertEqual(sim.reads, 6)                        # no read after the deadline
+        self.assertEqual({item['decision'] for item in record['units']}, {'HOLD'})
+        self.assertEqual(record['parameters']['deadline_seconds'], 600)
+
+    def test_what_was_decided_before_the_deadline_is_not_trusted_a_NO_CHANGE_is_never_kept(self):
+        fast, clock = Sim(), Clock()
+        evaluate(fast, ('python3-13',))
+        enough = len(fast.calls)                               # the reads the whole evaluation of python3-13 takes
+        slow = SlowSim(Sim(), clock, cost=1, jump_at=enough - 1, jump=10_000)   # a read stalls: the last one is refused
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, _, record = self.run_main(folder, slow, clock, units='python3-13')
+        self.assertEqual(code, 3)
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertNotEqual(unit_of(record)['decision'], 'NO_CHANGE')
+        self.assertEqual(slow.reads, enough - 1)
+
+    def test_a_deadline_only_refuses_reads_a_decision_whose_reads_all_completed_stands(self):
+        fast, clock = Sim(), Clock()
+        evaluate(fast, ('python3-13',))
+        enough = len(fast.calls)
+        slow = SlowSim(Sim(), clock, cost=1, jump_at=enough, jump=10_000)   # the last read is slow, and it was made
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, _, record = self.run_main(folder, slow, clock, units='python3-13')
+        self.assertEqual((code, unit_of(record)['decision'], 'deadline' in record['gates']), (0, 'NO_CHANGE', False))
+
+    def test_no_read_is_made_past_the_deadline_by_the_reader_the_download_and_the_catalog_cli(self):
+        clock = Clock()
+        deadline = schedule.Deadline(clock, 60)
+        sim = Sim()
+        reader = schedule.CountingReader(sim, 100, deadline)
+        reader.get(f'/repos/{R}/branches/develop', {})
+        self.assertFalse(deadline.hit)
+        clock.now += 60
+        with self.assertRaises(schedule.DeadlineExceeded):
+            reader.get(f'/repos/{R}/branches/develop', {})
+        self.assertEqual(len(sim.calls), 1)
+        self.assertTrue(deadline.hit)
+        with self.assertRaises(schedule.DeadlineExceeded):
+            schedule.DeadlineFetcher(sim, deadline).artifact_zip(R, 1)
+        asked = []
+        with self.assertRaises(schedule.catalog_unit.Refused):
+            schedule.deadline_ask(lambda arguments: asked.append(arguments), deadline)(['list'])
+        self.assertEqual((len(sim.calls), asked), (1, []))
+
+    def test_a_layer_that_turns_a_refused_read_into_a_hold_cannot_hide_the_deadline(self):
+        clock = Clock()
+        deadline = schedule.Deadline(clock, 60)
+        reader = schedule.CountingReader(Sim(), 100, deadline)
+        clock.now += 61
+        self.assertEqual(schedule.adapter._get(reader, f'/repos/{R}/branches/develop'), ('UNREADABLE', 'DeadlineExceeded'))
+        self.assertTrue(deadline.hit)
+
+    def test_an_evaluation_inside_the_deadline_has_no_deadline_gate(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, _, record = self.run_main(folder, SlowSim(Sim(), clock, cost=1), clock, units='python3-13')
+        self.assertEqual(code, 0)
+        self.assertNotIn('deadline', record['gates'])
+        self.assertEqual(record['verdict']['decision'], 'NO_CHANGE')
+
+    def test_the_deadline_holds_a_unit_that_was_not_decided_and_keeps_the_hold_of_one_that_was(self):
+        record = schedule.new_record(CONTEXT, HEAD, NOW, PARAMS)
+        record['units'] = [{'unit': 'a', 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE', 'reasons': [], 'dedup_key': None, 'data': {}},
+                           {'unit': 'b', 'decision': 'ELIGIBLE', 'code': 'ELIGIBLE', 'reasons': ['SOURCE_CHANGED'],
+                            'dedup_key': 'k', 'data': {}},
+                           {'unit': 'c', 'decision': 'HOLD', 'code': 'NO_BASELINE', 'reasons': [], 'dedup_key': None,
+                            'data': {'reason': 'x'}}]
+        clock = Clock()
+        deadline = schedule.Deadline(clock, 60)
+        clock.now += 90
+        deadline.reached()
+        holds = []
+        schedule.Evaluation._expired(types.SimpleNamespace(deadline=deadline), record, holds)
+        self.assertEqual([(unit['unit'], unit['decision'], unit['code']) for unit in record['units']],
+                         [('a', 'HOLD', 'EVALUATION_DEADLINE'), ('b', 'HOLD', 'EVALUATION_DEADLINE'), ('c', 'HOLD', 'NO_BASELINE')])
+        self.assertEqual(record['units'][2]['data'], {'reason': 'x'})
+        self.assertEqual((record['units'][1]['reasons'], record['units'][1]['dedup_key']), ([], None))
+        self.assertEqual(holds, [{'unit': None, 'code': 'EVALUATION_DEADLINE'}])
+
+    def test_the_deadline_and_the_longest_read_in_flight_end_inside_the_step_of_the_workflow(self):
+        text = (ROOT / '.github/workflows/cycle-schedule.yml').read_text(encoding='utf-8')
+        minutes = int(re.search(r'name: Evaluate the schedule\n\s+timeout-minutes: ([0-9]+)', text)[1])
+        passed = int(re.search(r'--deadline-seconds ([0-9]+)', text)[1])
+        low, high = schedule.BOUNDS['deadline_seconds']
+        self.assertTrue(low <= passed <= high)
+        self.assertLessEqual(passed, schedule.DEFAULT_DEADLINE_SECONDS)
+        self.assertEqual(schedule.OVERSHOOT_SECONDS, max(schedule.catalog_unit.CLI_TIMEOUT, schedule.adapter.CLIENT_TIMEOUT * 2))
+        self.assertLess(high + schedule.OVERSHOOT_SECONDS + 60, minutes * 60)     # a minute to write the record, at least
+        self.assertLess(passed + schedule.OVERSHOOT_SECONDS + 60, minutes * 60)
+
+    def test_an_error_nothing_caught_is_the_record_UNEXPECTED_ERROR_printed_and_exit_3(self):
+        def boom(self_):
+            raise ZeroDivisionError('a defect in the evaluation')
+        for name, replacement in (('run', boom), ('_verdict', staticmethod(lambda *args: 1 / 0))):
+            with self.subTest(patched=name), tempfile.TemporaryDirectory() as folder, \
+                    unittest.mock.patch.object(schedule.Evaluation, name, replacement):
+                code, out, err, record = self.run_main(folder, Sim(), Clock())
+                self.assertEqual(code, 3)
+                self.assertIn('Traceback', err)                          # the error is not swallowed: it is in the log ...
+                self.assertIn('::error::unexpected error in the evaluation: ZeroDivisionError', err)
+                self.assertEqual(record['gates']['stop'], {'state': 'HOLD', 'code': 'UNEXPECTED_ERROR', 'error': 'ZeroDivisionError'})
+                self.assertEqual(record['verdict']['decision'], 'HOLD')   # ... and the record says so
+                self.assertEqual(record['verdict']['indeterminate'], [{'unit': None, 'code': 'UNEXPECTED_ERROR'}])
+                self.assertEqual(record['units'], [])
+                self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
+                self.assertNotIn('a defect in the evaluation', adapter.canonical(record))   # only the type, never the text
+
+    def test_an_error_that_builds_the_evaluation_is_a_record_too(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                unittest.mock.patch.object(schedule.Evaluation, '__init__', side_effect=RuntimeError('no init')):
+            code, _, err, record = self.run_main(folder, Sim(), Clock())
+        self.assertEqual((code, record['gates']['stop']['error']), (3, 'RuntimeError'))
+        self.assertIn('Traceback', err)
 
 
 class RecordTests(unittest.TestCase):

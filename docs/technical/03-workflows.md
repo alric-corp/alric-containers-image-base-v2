@@ -664,6 +664,18 @@ requisições GET da API (`BUDGET_REQUESTS`; os downloads de artifact não entra
 (`BUDGET_ACTIVE_UNITS`); o histórico das avaliações (`SCHEDULE_HISTORY_NOT_READ`). Uma falha de execução do próprio avaliador
 é `HOLD` `EVALUATION_ERROR`, nunca uma decisão. Os valores dos limites são parâmetros declarados (o Owner os fixa).
 
+**Prazo de relógio (corte 3c-1b).** O passo do workflow tem `timeout-minutes: 15`, e um passo morto por ele não deixa
+registro. O script tem o **seu** prazo (`--deadline-seconds`, padrão 600, no máximo 600; o workflow passa 600): passado o prazo
+nenhuma leitura, download ou chamada da CLI do catálogo é feita (todas falham na hora, e nenhuma camada que transforma uma
+leitura recusada em `HOLD` de unidade consegue escondê-lo), a avaliação termina logo e o registro é gravado com o `HOLD`
+`EVALUATION_DEADLINE` (`gates.deadline` traz o prazo e o tempo gasto; a unidade que não foi decidida vira `HOLD`, e um
+`NO_CHANGE` ou `ELIGIBLE` decidido por uma avaliação que não terminou não é confiado) e saída 3. Uma leitura que já estava em
+andamento não é interrompida e tem o seu próprio limite (60 s por chamada do leitor e do download, 120 s a CLI do catálogo): o
+prazo mais a leitura mais longa em voo (`OVERSHOOT_SECONDS`) e um minuto para gravar ficam dentro do passo (o teste confere). Uma
+decisão cujas leituras todas terminaram vale, mesmo que a última tenha passado do prazo: o prazo só recusa leituras. Na rede
+de segurança do topo, um erro que nada tratou é impresso com o traceback (não é engolido), o registro é gravado com `HOLD`
+`UNEXPECTED_ERROR` e só o **tipo** do erro, e a saída é 3.
+
 **Atraso.** O registro traz, em `schedule`, quando a última avaliação concluída terminou, `since_last_seconds`,
 `late_by_seconds` e `late` contra o intervalo esperado, e `failed_since_last_success`. A primeira avaliação não tem anterior
 (`FIRST_EVALUATION`). O 3c-2 observa esses campos.

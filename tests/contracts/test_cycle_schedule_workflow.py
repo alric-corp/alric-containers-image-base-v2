@@ -129,7 +129,7 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r'cycle_schedule\.py"? evaluate', code)), 1)
         self.assertNotIn('vars', TEXT.replace('variables', ''))
         for argument in ('--mode "$DISPATCH_MODE"', '--sha "$DISPATCH_SHA"', '--units "$DISPATCH_UNITS"',
-                         '--expected-interval-minutes "$DISPATCH_INTERVAL"',
+                         '--expected-interval-minutes "$DISPATCH_INTERVAL"', '--deadline-seconds 600',
                          '--workflows "$GITHUB_WORKSPACE/.github/workflows"', '--root "$GITHUB_WORKSPACE"'):
             self.assertIn(argument, code)
         self.assertNotRegex(code, r'\bgh\b|curl|dispatch(es)?\b.*api')
