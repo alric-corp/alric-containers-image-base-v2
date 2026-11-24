@@ -313,6 +313,34 @@ class IdempotencyTests(unittest.TestCase):
                 self.assertEqual(result['reason'], 'PREVIOUS_FAILURE' if status == 'FAILED' else 'INCOMPLETE_STAGE')
                 self.assertFalse(result['selected'])
 
+    def test_a_cycle_recorded_without_the_consumer_smoke_is_never_complete(self):
+        """No stage is skipped: the chain a cycle is complete in is the one of now, with the consumer smoke."""
+        self.assertEqual(ep.STAGES.index('consumer_smoke'), ep.STAGES.index('register') + 1)
+        self.assertEqual(ep.STAGES.index('approve'), ep.STAGES.index('consumer_smoke') + 1)
+        without = tuple(name for name in ep.STAGES if name != 'consumer_smoke')
+        for label, stages, outcome in (('the chain before the consumer smoke existed', without, ep.Refused),
+                                       ('approved with no consumer smoke', without[:6], ep.Refused),
+                                       ('stopped at the record', ep.STAGES[:5], 'INCOMPLETE_STAGE'),
+                                       ('stopped at the consumer smoke', ep.STAGES[:6], 'INCOMPLETE_STAGE'),
+                                       ('every stage of the chain', ep.STAGES, 'DUPLICATE_CYCLE')):
+            args = arguments()
+            row = first(ep.plan(**args))
+            args['previous']['units'][0]['cycles'] = [cycle(row, stages)]
+            with self.subTest(label):
+                if outcome is ep.Refused:
+                    with self.assertRaisesRegex(ep.Refused, 'a stage succeeded before its dependency'):
+                        ep.plan(**args)
+                else:
+                    result = first(ep.plan(**args))
+                    self.assertEqual((result['reason'], result['selected'], result['stages']), (outcome, False, []))
+        # A consumer smoke that failed stops the unit as any failed stage does.
+        args = arguments()
+        row = first(ep.plan(**args))
+        failed = cycle(row, ep.STAGES[:6])
+        failed['stages'][5]['status'] = 'FAILED'
+        args['previous']['units'][0]['cycles'] = [failed]
+        self.assertEqual(first(ep.plan(**args))['reason'], 'PREVIOUS_FAILURE')
+
     def test_stage_before_dependency_or_repeated_cycle_is_refused(self):
         for bad in ('out_of_order', 'duplicate'):
             args = arguments()
@@ -370,7 +398,7 @@ class MonitorReuseTests(unittest.TestCase):
         args = arguments(support=conclusive_support(), reference_date='2026-11-15')
         row = first(ep.plan(**args))
         self.assertEqual(row['reason'], 'ELIGIBLE')
-        self.assertEqual(row['stages'][5]['execution'], 'MANUAL_OWNER_ONLY')
+        self.assertEqual({step['execution'] for step in row['stages']}, {'MANUAL_AUTHORIZATION_REQUIRED'})
         args['previous']['units'][0]['last_successful'] = {'basis': row['basis'], 'origin': origin()}
         args['observations']['units'][0]['facts']['release']['value'] = 'CURRENT'
         args['observations']['units'][0]['facts']['scan']['value'] = 'PASSED'
@@ -486,9 +514,11 @@ class WorkflowPlanTests(unittest.TestCase):
         self.assertIsNone(read['interface_gap'])
 
     def test_payload_names_and_types_match_the_workflows_at_the_reserved_base(self):
+        read = []
         for step in first(ep.plan(**arguments()))['stages']:
             if not step['starts_dispatch']:
                 continue
+            read.append(step['workflow'])
             text = (ROOT / '.github/workflows' / step['workflow']).read_text()
             inputs = text.split('\n    inputs:\n', 1)[1].split('\npermissions:', 1)[0]
             chunks = re.split(r'^      ([a-z_][a-z0-9_]*):\s*$', inputs, flags=re.MULTILINE)
@@ -501,17 +531,69 @@ class WorkflowPlanTests(unittest.TestCase):
                 if name in step['inputs']:
                     expected = bool if 'type: boolean' in definition else str
                     self.assertIs(type(step['inputs'][name]), expected)
+        # Every workflow of the chain was read, the consumer smoke and the approval by policy among them.
+        self.assertEqual(read, ['build-scan-publish-dev.yml', 'sign-dev.yml', 'release-register-dev.yml',
+                                'consumer-smoke-dev.yml', 'approve-policy-dev.yml', 'promote-dev.yml',
+                                'independent-read-dev.yml'])
+
+    def test_the_consumer_smoke_and_the_approval_by_policy_take_exactly_the_inputs_of_their_workflows(self):
+        """Every input the two workflow files require, each one a literal the plan has or a binding to a result."""
+        for row in ep.plan(**arguments())['units']:
+            smoke, approve = (row['stages'][ep.STAGES.index(name)] for name in ('consumer_smoke', 'approve'))
+            self.assertEqual((smoke['workflow'], smoke['inputs']), ('consumer-smoke-dev.yml', {
+                'sha': SHA, 'window': 'dev-plan-test', 'config_sha256': CONFIG, 'unit': row['unit']}))
+            self.assertEqual({name: (item['from_step'], item['output']) for name, item in smoke['bindings'].items()},
+                             {'release': ('register', 'release_id')})
+            self.assertEqual((approve['workflow'], approve['inputs']), ('approve-policy-dev.yml', {
+                'sha': SHA, 'units': row['unit'], 'window': 'dev-plan-test', 'config_sha256': CONFIG}))
+            self.assertEqual({name: (item['from_step'], item['output']) for name, item in approve['bindings'].items()},
+                             {'release': ('register', 'release_id'), 'smoke_runs': ('consumer_smoke', 'unit_run')})
+            for step in (smoke, approve):
+                self.assertEqual((step['starts_dispatch'], step['inputs_resolved'], step['interface_gap'],
+                                  step['dispatch_group']), (True, False, None, step['stage']))
+                declared = (ROOT / '.github/workflows' / step['workflow']).read_text().split(
+                    '\n    inputs:\n', 1)[1].split('\npermissions:', 1)[0]
+                names = re.findall(r'^      ([a-z_][a-z0-9_]*):\s*$', declared, flags=re.MULTILINE)
+                self.assertEqual(sorted(step['inputs'].keys() | step['bindings'].keys()), sorted(names))
+                self.assertEqual(declared.count('        required: true\n'), len(names))
+            self.assertEqual(approve['depends_on'], ['consumer_smoke'])
+            self.assertEqual(smoke['depends_on'], ['register'])
+
+    def test_the_smoke_run_of_the_approval_is_a_binding_never_a_literal_and_no_stage_is_of_a_person(self):
+        plan = ep.plan(**arguments())
+        for row in plan['units']:
+            approve = row['stages'][ep.STAGES.index('approve')]
+            self.assertNotIn('smoke_runs', approve['inputs'])
+            self.assertNotIn('digests', approve['inputs'] | approve['bindings'])
+            self.assertEqual(approve['bindings']['smoke_runs'], {
+                'from_step': 'consumer_smoke', 'output': 'unit_run',
+                'resolve_when': 'consumer smoke run of this unit and this release, PASSED on every platform, '
+                                'run and attempt read back',
+                'format': 'UNIT=r<run_id>-a<attempt>, one pair per unit of the release, in the order of units'})
+            # No run id is written anywhere in the two stages: a run is a result, and it comes from outside.
+            for name in ('consumer_smoke', 'approve'):
+                step = row['stages'][ep.STAGES.index(name)]
+                self.assertFalse([value for value in step['inputs'].values()
+                                  if re.search(r'r[0-9]+-a[0-9]+', str(value))], name)
+            self.assertEqual({step['execution'] for step in row['stages']}, {'MANUAL_AUTHORIZATION_REQUIRED'})
+        text = ep.canonical(plan)
+        for word in ('OWNER', 'Owner', 'approve-dev.yml'):
+            self.assertNotIn(word, text)
+        self.assertIn('approval by policy', plan['authorization'])
 
     def test_stages_order_inputs_dependencies_and_required_stops(self):
         plan = ep.plan(**arguments())
         expected_workflows = ('build-scan-publish-dev.yml',) * 3 + (
-            'sign-dev.yml', 'release-register-dev.yml', 'approve-dev.yml', 'promote-dev.yml', 'independent-read-dev.yml')
+            'sign-dev.yml', 'release-register-dev.yml', 'consumer-smoke-dev.yml', 'approve-policy-dev.yml',
+            'promote-dev.yml', 'independent-read-dev.yml')
+        self.assertEqual(ep.STAGES, ('build', 'scan', 'publish', 'sign', 'register', 'consumer_smoke', 'approve',
+                                     'promote', 'independent_read'))
         for row in plan['units']:
             steps = row['stages']
             self.assertEqual([s['stage'] for s in steps], list(ep.STAGES))
             self.assertEqual(tuple(s['workflow'] for s in steps), expected_workflows)
             self.assertEqual([s['stage'] for s in steps if s['starts_dispatch']],
-                             ['build', 'sign', 'register', 'approve', 'promote', 'independent_read'])
+                             ['build', 'sign', 'register', 'consumer_smoke', 'approve', 'promote', 'independent_read'])
             self.assertIs(steps[0]['inputs']['publish'], True)
             self.assertEqual(steps[0]['inputs']['unit'], row['unit'])
             self.assertNotIn('units', steps[0]['inputs'])
@@ -520,21 +602,27 @@ class WorkflowPlanTests(unittest.TestCase):
                 self.assertEqual(step['workflow_sha'], READER_SHA if step['stage'] == 'independent_read' else SHA)
                 self.assertEqual(step['depends_on'], [ep.STAGES[index - 1]] if index else [])
                 self.assertEqual(step['stop_on'], list(ep.STOPS))
-            self.assertEqual(steps[5]['execution'], 'MANUAL_OWNER_ONLY')
+                self.assertEqual(step['execution'], 'MANUAL_AUTHORIZATION_REQUIRED')
         self.assertIn('share one run', plan['execution_model'])
         self.assertIn('none granted', plan['authorization'])
 
     def test_future_digests_and_build_run_are_bindings_never_fabricated_inputs(self):
         steps = first(ep.plan(**arguments()))['stages']
-        sign, register, approve, promote, read = steps[3:]
+        sign, register, smoke, approve, promote, read = steps[3:]
         self.assertNotIn('build_run', sign['inputs'])
         self.assertNotIn('digests', sign['inputs'])
         self.assertEqual(sign['bindings']['digests']['members'], list(FIRST[1]))
         self.assertEqual(sign['bindings']['build_run']['from_step'], 'build')
         self.assertEqual(register['bindings']['release']['format'], 'r<run_id>-a<attempt>')
         self.assertEqual(register['bindings']['signature']['from_step'], 'sign')
-        self.assertEqual(approve['bindings']['digests'], sign['bindings']['digests'])
-        self.assertIn('explicit Owner approval', promote['bindings']['release']['resolve_when'])
+        self.assertEqual(smoke['bindings']['release'], approve['bindings']['release'])
+        self.assertEqual((smoke['bindings']['release']['from_step'], smoke['bindings']['release']['output']),
+                         ('register', 'release_id'))
+        self.assertEqual((approve['bindings']['smoke_runs']['from_step'], approve['bindings']['smoke_runs']['output']),
+                         ('consumer_smoke', 'unit_run'))
+        self.assertNotIn('smoke_runs', approve['inputs'])
+        self.assertNotIn('release', smoke['inputs'] | approve['inputs'] | promote['inputs'])
+        self.assertIn('approval by policy', promote['bindings']['release']['resolve_when'])
         self.assertEqual(read['bindings']['operation_sha']['from_step'], 'promote')
         self.assertTrue(all(not step['inputs_resolved'] for step in steps[3:]))
         self.assertEqual(read['bindings']['release']['members'], list(FIRST[1]))

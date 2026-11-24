@@ -38,6 +38,8 @@ cc = load('cycle_composition')
 ep = load('execution_plan')
 core, adapter = cc.core, cc.adapter
 STAGES = core.STAGES
+SIGN, REGISTER, SMOKE, APPROVE, PROMOTE, READ = (STAGES.index(name) for name in (
+    'sign', 'register', 'consumer_smoke', 'approve', 'promote', 'independent_read'))
 # Three commits with three roles: what is built, what the reader workflow is dispatched at, and a later one.
 SOURCE, READER, LATER = 'a1' * 20, 'c3' * 20, 'b2' * 20
 CONFIG, WINDOW = 'd4' * 32, 'synthetic-window'
@@ -99,12 +101,13 @@ def put(document, path, value):
 def proven(core_plan, name, upto=STAGES[-1], number=1, at=None, own=None):
     """The results of a healthy chain of one unit of a core plan, up to a stage and including it.
 
-    number names the runs; own, when given, names the run of the signature, the one stage a batch runs unit by unit.
+    number names the runs; own, when given, names the runs of the signature and of the consumer smoke, the stages a
+    batch runs unit by unit.
     """
     entry = next(unit for unit in core_plan['units'] if unit['unit'] == name)
     results, before, release = [], None, None
     for index, stage in enumerate(STAGES[:STAGES.index(upto) + 1]):
-        run = str((1 if index < 3 else index) * 1000 + (own if own and stage == 'sign' else number))
+        run = str((1 if index < 3 else index) * 1000 + (own if own and stage in core.PER_UNIT_IN_A_BATCH else number))
         release = release or f'r{run}-a1'
         outputs = {'build': {'release_id': release, 'evidence_reference': f'run-{run}#artifact:build-{name}'},
                    'scan': {'evidence_reference': f'run-{run}#artifact:scan-{name}'}, 'publish': {},
@@ -148,11 +151,19 @@ class CandidateTests(Case):
         self.assertEqual(sorted(cc.CANDIDATES), ['actions_adapter', 'orchestrator', 'plan_resolver'])
         self.assertTrue(all(len(sha) == 40 and set(sha) <= set('0123456789abcdef') for sha in cc.CANDIDATES.values()))
         self.assertEqual(sorted(cc.NOT_COMPOSED), ['observer'])
-        # The commits of the base this composition was written against: the resolver with the reader binding,
-        # the core as it was reviewed, and the adapter as develop has it. Another commit is another composition.
-        self.assertEqual(cc.CANDIDATES, {'plan_resolver': '189f6572ea626dbb6b7a1252ade0d265fe5d9a2c',
-                                         'orchestrator': '45573a4b1aa6d4fec320345422bec4f82fbc5361',
-                                         'actions_adapter': 'c1466a831fbe300a304a3ea6802b451640281110'})
+        # The commit this composition was written against: the one that gave the resolver, the core and the adapter
+        # the consumer smoke stage and the approval by policy (#219, slice 1b-1), the three in one commit.
+        # Another commit of a component is another composition.
+        self.assertEqual(cc.CANDIDATES, dict.fromkeys(('plan_resolver', 'orchestrator', 'actions_adapter'),
+                                                      '08cf7e6b2dc35a2ff107d945595627f27f638e48'))
+        # The commits it was written against before are not the ones of now: declared, they refuse the report.
+        before = {'plan_resolver': '189f6572ea626dbb6b7a1252ade0d265fe5d9a2c',
+                  'orchestrator': '45573a4b1aa6d4fec320345422bec4f82fbc5361',
+                  'actions_adapter': 'c1466a831fbe300a304a3ea6802b451640281110'}
+        self.refused(lambda: cc.check_candidates(before), 'candidates', 'CANDIDATE_SHA_DIVERGES')
+        for name in before:
+            self.refused(lambda: cc.check_candidates({**DECLARED, name: before[name]}), 'candidates',
+                         'CANDIDATE_SHA_DIVERGES', name)
 
     def test_a_commit_of_a_component_that_is_not_the_declared_one_refuses_the_report(self):
         for name in cc.CANDIDATES:
@@ -172,7 +183,7 @@ class CandidateTests(Case):
 class PlanOfTheResolverTests(Case):
     def test_the_fixture_is_a_plan_the_resolver_writes_with_two_eligible_units(self):
         self.assertEqual([(unit['unit'], unit['reason'], len(unit['stages']), unit['changes']) for unit in PLAN['units']],
-                         [('alpha', 'ELIGIBLE', 8, ['FIRST_EXPLICIT_CYCLE']), ('beta', 'ELIGIBLE', 8, ['FIRST_EXPLICIT_CYCLE'])])
+                         [('alpha', 'ELIGIBLE', 9, ['FIRST_EXPLICIT_CYCLE']), ('beta', 'ELIGIBLE', 9, ['FIRST_EXPLICIT_CYCLE'])])
         self.assertEqual((tuple(PLAN), tuple(PLAN['units'][0]), tuple(PLAN['units'][0]['stages'][0])),
                          (cc.PLAN_KEYS, cc.UNIT_KEYS, cc.STAGE_KEYS))
         self.assertEqual((ep.STAGES, set(ep.STOPS) >= set(core.STOPS), len(ep.STOPS)), (STAGES, True, 7))
@@ -208,29 +219,30 @@ class PlanOfTheResolverTests(Case):
     def test_a_plan_that_does_not_name_one_of_the_seven_stop_conditions_is_refused(self):
         for name in (DRIFT, EVIDENCE):
             fewer = [stop for stop in ep.STOPS if stop != name]
-            for path in (['units', 0, 'stop_on'], ['units', 0, 'stages', 0, 'stop_on'], ['units', 1, 'stages', 7, 'stop_on']):
+            for path in (['units', 0, 'stop_on'], ['units', 0, 'stages', 0, 'stop_on'], ['units', 1, 'stages', READ, 'stop_on'],
+                         ['units', 1, 'stages', SMOKE, 'stop_on'], ['units', 0, 'stages', APPROVE, 'stop_on']):
                 with self.subTest(missing=name, at=path):
                     self.refused(lambda: cc.to_core_plan(put(PLAN, path, fewer)), 'plan',
                                  'STOP_CONDITION_OF_THE_PLAN_MISSING')
 
     def test_the_commit_of_the_reader_workflow_is_a_role_of_its_own_and_is_never_taken_from_the_source(self):
-        read = PLAN['units'][0]['stages'][7]
+        read = PLAN['units'][0]['stages'][READ]
         self.assertEqual((read['stage'], read['workflow'], read['workflow_sha'], read['inputs']['sha'],
                           read['inputs']['source_sha'], read['interface_gap']),
                          ('independent_read', 'independent-read-dev.yml', READER, READER, SOURCE, None))
-        self.assertEqual({stage['workflow_sha'] for stage in PLAN['units'][0]['stages'][:7]}, {SOURCE})
+        self.assertEqual({stage['workflow_sha'] for stage in PLAN['units'][0]['stages'][:READ]}, {SOURCE})
         self.assertNotEqual(READER, SOURCE)
-        carried = cc.to_core_plan(PLAN)[0]['units'][0]['chain'][7]
+        carried = cc.to_core_plan(PLAN)[0]['units'][0]['chain'][READ]
         self.assertEqual((carried['inputs']['sha'], carried['inputs']['source_sha']), (READER, SOURCE))
         # The resolver that was not given the commit of the reader leaves a gap: nothing fills it with the source.
         without = resolver_plan(reader=None)
-        self.assertEqual((without['units'][0]['stages'][7]['workflow_sha'], 'sha' in without['units'][0]['stages'][7]['inputs']),
-                         (None, False))
+        self.assertEqual((without['units'][0]['stages'][READ]['workflow_sha'],
+                          'sha' in without['units'][0]['stages'][READ]['inputs']), (None, False))
         self.refused(lambda: cc.to_core_plan(without), 'plan', 'INTERFACE_GAP', 'unit alpha stage independent_read')
         found = cc.compose(DECLARED, without, without, {'schema_version': 1, 'cycle': without['correlation_key'], 'results': []})
         self.assertEqual((found['accepted'], found['refusal']['code'], found['adapter_document'], found['prepared']),
                          (False, 'INTERFACE_GAP', None, []))
-        stage = ['units', 0, 'stages', 7]
+        stage = ['units', 0, 'stages', READ]
         closed = put(without, stage + ['interface_gap'], None)          # a gap that was only erased is still refused
         self.refused(lambda: cc.to_core_plan(closed), 'plan', 'READER_WORKFLOW_SHA', 'unit alpha stage independent_read')
         for path, value in ((stage + ['workflow_sha'], SOURCE), (stage + ['workflow_sha'], None),
@@ -239,11 +251,11 @@ class PlanOfTheResolverTests(Case):
             with self.subTest(path=path[-1], value=value):
                 self.refused(lambda: cc.to_core_plan(put(PLAN, path, value)), 'plan', 'READER_WORKFLOW_SHA')
         gone = copy.deepcopy(PLAN)
-        del gone['units'][0]['stages'][7]['inputs']['sha']
+        del gone['units'][0]['stages'][READ]['inputs']['sha']
         self.refused(lambda: cc.to_core_plan(gone), 'plan', 'READER_WORKFLOW_SHA')
         # The two commits may be the same one when the caller says so: the roles stay two, with one value.
         same = resolver_plan(reader=SOURCE)
-        self.assertEqual(cc.to_core_plan(same)[0]['units'][0]['chain'][7]['inputs']['sha'], SOURCE)
+        self.assertEqual(cc.to_core_plan(same)[0]['units'][0]['chain'][READ]['inputs']['sha'], SOURCE)
         # Only the reader has this rule: the commit of another stage is not carried and is not compared here.
         self.assertEqual(cc.to_core_plan(put(PLAN, ['units', 0, 'stages', 3, 'workflow_sha'], LATER))[0],
                          cc.to_core_plan(PLAN)[0])
@@ -262,8 +274,19 @@ class PlanOfTheResolverTests(Case):
         self.assertEqual(core.read_plan(translated)['cycle'], PLAN['correlation_key'])
         self.assertEqual([name for name, _ in cc.DIFFERENCES], [
             'cycle key', 'origin of a unit', 'stop conditions', 'binding source', 'binding detail', 'way of running',
-            'commit of a stage', 'interface gap', 'empty input', 'not consumed', 'batch'])
+            'commit of a stage', 'interface gap', 'empty input', 'not consumed', 'batch', 'unit runs'])
         self.assertIn('never taken from the source', dict(cc.DIFFERENCES)['commit of a stage'])
+        self.assertIn('no label of its own', dict(cc.DIFFERENCES)['way of running'])
+        self.assertNotIn('Owner', cc.core.canonical([list(item) for item in cc.DIFFERENCES]))
+        # The consumer smoke and the approval by policy are carried as the resolver writes them, and nothing more.
+        smoke, approve = (translated['units'][0]['chain'][index] for index in (SMOKE, APPROVE))
+        self.assertEqual(smoke, {'stage': 'consumer_smoke', 'workflow': 'consumer-smoke-dev.yml',
+                                 'inputs': {'sha': SOURCE, 'window': WINDOW, 'config_sha256': CONFIG, 'unit': 'alpha'},
+                                 'bindings': {'release': {'from_stage': 'register', 'output': 'release_id'}}})
+        self.assertEqual(approve, {'stage': 'approve', 'workflow': 'approve-policy-dev.yml',
+                                   'inputs': {'sha': SOURCE, 'units': 'alpha', 'window': WINDOW, 'config_sha256': CONFIG},
+                                   'bindings': {'release': {'from_stage': 'register', 'output': 'release_id'},
+                                                'smoke_runs': {'from_stage': 'consumer_smoke', 'output': 'unit_run'}}})
         register, planned = translated['units'][0]['chain'][4], READY['units'][0]['stages'][4]
         self.assertEqual((planned['inputs']['units'], planned['inputs']['signatures']), ('', ''))
         self.assertEqual(register['inputs'], {'sha': SOURCE, 'unit': 'alpha'})
@@ -291,7 +314,9 @@ class PlanOfTheResolverTests(Case):
             (['schema_version'], None, 'SCHEMA_VERSION'), (['schema_version'], 0, 'SCHEMA_VERSION'),
             (stage + ['interface_gap'], 'sign-dev.yml takes one unit', 'INTERFACE_GAP'),
             (stage + ['execution'], 'AUTOMATIC', 'EXECUTION'),
-            (['units', 0, 'stages', 5, 'execution'], 'MANUAL_AUTHORIZATION_REQUIRED', 'EXECUTION'),
+            (['units', 0, 'stages', APPROVE, 'execution'], 'MANUAL_OWNER_ONLY', 'EXECUTION'),
+            (['units', 0, 'stages', SMOKE, 'execution'], 'MANUAL_OWNER_ONLY', 'EXECUTION'),
+            (['units', 0, 'stages', APPROVE, 'execution'], None, 'EXECUTION'),
             (stage + ['dispatch_group'], 'build_scan_publish', 'WAY_OF_RUNNING'),
             (['units', 0, 'stages', 1, 'starts_dispatch'], True, 'WAY_OF_RUNNING'),
             (stage + ['starts_dispatch'], False, 'WAY_OF_RUNNING'),
@@ -303,7 +328,19 @@ class PlanOfTheResolverTests(Case):
             (stage + ['stop_on'], list(ep.STOPS) + ['CONTINUE'], 'STOP_CONDITION_NOT_DECIDED'),
             (['units', 0, 'stop_on'], 'FIRST_FAILURE_STOP_UNIT', 'STOP_ON'),
             (['units', 0, 'origin'], {'facts': {}}, 'ORIGIN_OF_A_SELECTED_UNIT_MISSING'),
-            (['units', 0, 'stages'], READY['units'][0]['stages'][:7], 'STAGE_ORDER'),
+            (['units', 0, 'stages'], READY['units'][0]['stages'][:-1], 'STAGE_ORDER'),
+            (['units', 0, 'stages'], READY['units'][0]['stages'][:SMOKE] + READY['units'][0]['stages'][APPROVE:], 'STAGE_ORDER'),
+            (['units', 0, 'stages'], [stage for stage in READY['units'][0]['stages'] if stage['stage'] != 'consumer_smoke']
+             + READY['units'][0]['stages'][SMOKE:APPROVE], 'STAGE_ORDER'),
+            # The consumer smoke run of the approval is a binding to the consumer smoke of the unit, and only that.
+            (['units', 0, 'stages', APPROVE, 'inputs', 'smoke_runs'], 'alpha=r5001-a1', 'RUN_WRITTEN_AS_A_LITERAL'),
+            (['units', 0, 'stages', APPROVE, 'inputs', 'smoke_runs'], '', 'RUN_WRITTEN_AS_A_LITERAL'),
+            (['units', 0, 'stages', APPROVE, 'bindings', 'smoke_runs', 'from_step'], 'register', 'RUN_NOT_BOUND_TO_ITS_STAGE'),
+            (['units', 0, 'stages', APPROVE, 'bindings', 'smoke_runs', 'from_step'], 'sign', 'RUN_NOT_BOUND_TO_ITS_STAGE'),
+            (['units', 0, 'stages', APPROVE, 'bindings', 'smoke_runs', 'output'], 'run_id', 'RUN_NOT_BOUND_TO_ITS_STAGE'),
+            (['units', 0, 'stages', APPROVE, 'bindings', 'smoke_runs', 'output'], 'release_id', 'RUN_NOT_BOUND_TO_ITS_STAGE'),
+            (['units', 0, 'stages', APPROVE, 'bindings'], {'release': READY['units'][0]['stages'][APPROVE]['bindings']['release']},
+             'RUN_NOT_BOUND_TO_ITS_STAGE'),
             (['environment'], 'HOM', 'CORE_REFUSES_ENVIRONMENT'), (['source_sha'], 'develop', 'CORE_REFUSES_SOURCE_SHA'),
             (['correlation_key'], None, 'CORE_REFUSES_CYCLE'), (['units', 0, 'reason'], 'BLOCKED',
                                                                  'CORE_REFUSES_REASON_CONTRADICTS_SELECTION'),
@@ -359,8 +396,11 @@ class StepsOfTheAdapterTests(Case):
 
     def test_each_action_of_the_core_is_a_step_a_pending_action_or_a_result_to_observe(self):
         expected = [(None, 'build', 'step'), ('build', 'scan', 'observe'), ('scan', 'publish', 'observe'),
-                    ('publish', 'sign', 'step'), ('sign', 'register', 'step'), ('register', 'approve', 'pending'),
-                    ('approve', 'promote', 'pending'), ('promote', 'independent_read', 'step')]
+                    ('publish', 'sign', 'step'), ('sign', 'register', 'step'), ('register', 'consumer_smoke', 'step'),
+                    ('consumer_smoke', 'approve', 'step'), ('approve', 'promote', 'pending'),
+                    ('promote', 'independent_read', 'step')]
+        self.assertEqual([stage for _, stage, _ in expected], list(STAGES))
+        self.assertEqual(cc.PENDING_FOR_THE_OPERATOR, ('promote',))
         for upto, stage, kind in expected:
             with self.subTest(next=stage):
                 found = self.walk(upto)
@@ -391,24 +431,83 @@ class StepsOfTheAdapterTests(Case):
         read = cc.next_steps(CORE_PLAN, results_of(CORE_PLAN, proven(CORE_PLAN, 'alpha', 'promote', at=later)))
         inputs = read['adapter_document']['steps'][-1]['inputs']
         self.assertEqual((inputs['operation'], inputs['operation_sha'], inputs['source_sha'], inputs['release'],
-                          inputs['sha']), ('op-promote-r6001-a1', LATER, SOURCE, 'r1001-a1', READER))
+                          inputs['sha']), ('op-promote-r7001-a1', LATER, SOURCE, 'r1001-a1', READER))
 
-    def test_the_approval_and_the_promotion_are_never_prepared_as_if_they_were_authorized(self):
-        for upto, stage, requires in (('register', 'approve', 'OWNER_APPROVAL'),
-                                      ('approve', 'promote', 'OPERATOR_AUTHORIZATION')):
-            with self.subTest(stage=stage):
-                found = self.walk(upto)
-                self.assertEqual(found['pending_for_the_operator'], [{
-                    'operation_key': found['pending_for_the_operator'][0]['operation_key'], 'stage': stage,
-                    'workflow': f'{stage}-dev.yml', 'units': ['alpha'], 'requires': requires}])
-                self.assertEqual((found['adapter_document']['steps'], found['prepared']), ([], []))
-        for found in (self.walk(upto) for upto in (None,) + STAGES):
-            self.assertFalse({step['workflow'] for step in found['adapter_document']['steps']}
-                             & {'approve-dev.yml', 'promote-dev.yml'})
-        # Control: the adapter refuses the approval by itself when a document brings it.
+    def test_the_consumer_smoke_and_the_approval_are_steps_with_every_input_their_workflows_require(self):
+        smoke = self.walk('register')
+        self.assertEqual(smoke['adapter_document']['steps'], [{
+            'units': ['alpha'], 'workflow': 'consumer-smoke-dev.yml', 'ref': 'develop', 'source_sha': SOURCE,
+            'destination': 'DEV', 'inputs': {'sha': SOURCE, 'window': WINDOW, 'config_sha256': CONFIG, 'unit': 'alpha',
+                                             'release': 'r1001-a1'}}])
+        approve = self.walk('consumer_smoke')
+        self.assertEqual(approve['adapter_document']['steps'], [{
+            'units': ['alpha'], 'workflow': 'approve-policy-dev.yml', 'ref': 'develop', 'source_sha': SOURCE,
+            'destination': 'DEV', 'inputs': {'sha': SOURCE, 'units': 'alpha', 'window': WINDOW, 'config_sha256': CONFIG,
+                                             'release': 'r1001-a1', 'smoke_runs': 'alpha=r5001-a1'}}])
+        # The adapter prepares both against the workflow files of this tree: every required input is there, in its form.
+        workflows = adapter.Workflows(ROOT / adapter.WORKFLOWS_DIRECTORY)
+        for found, title in ((smoke, 'consumer smoke DEV alpha r1001-a1'), (approve, 'approve DEV Release r1001-a1 by policy')):
+            report = self.prepared(found)
+            self.assertEqual((report['accepted'], [step['outcome'] for step in report['steps']]), (True, ['PREPARED']), report)
+            dispatch = report['steps'][0]['dispatch']
+            declared = workflows.facts(dispatch['workflow'])['inputs']
+            self.assertEqual(sorted(dispatch['request']['body']['inputs']), sorted(declared))
+            self.assertTrue(all(item['required'] for item in declared.values()))
+            self.assertEqual((dispatch['correlation']['expected_display_title'], dispatch['origin_run']),
+                             (title, {'run_id': 1001, 'attempt': 1}))
+        # The run of the pair is the one of the proven consumer smoke result, with its attempt.
+        again = cc.next_steps(CORE_PLAN, results_of(CORE_PLAN, [
+            dict(result, identity=dict(result['identity'], run_id='5077', attempt='3')) if result['stage'] == 'consumer_smoke'
+            else result for result in proven(CORE_PLAN, 'alpha', 'consumer_smoke')] + proven(CORE_PLAN, 'beta', number=2)))
+        self.assertEqual([step['inputs']['smoke_runs'] for step in again['adapter_document']['steps']], ['alpha=r5077-a3'])
+
+    def test_the_approval_is_never_prepared_without_a_proven_consumer_smoke(self):
+        smoked = proven(CORE_PLAN, 'alpha', 'consumer_smoke')
+        changes = [dict(status='FAILED', failure='ERROR'), dict(status='FAILED', failure='GATE_REFUSED'),
+                   dict(status='UNKNOWN', evidence=None, outputs={}), dict(evidence=None), dict(digests=None),
+                   dict(outputs={}), dict(outputs={'release_id': 'r1002-a1'}),
+                   dict(digests={'alpha': 'sha256:' + sha256('alpha'), 'alpha-dev': 'sha256:' + sha256('another image')}),
+                   dict(digests={'beta': 'sha256:' + sha256('beta'), 'beta-dev': 'sha256:' + sha256('beta-dev')})]
+        for change in changes:
+            with self.subTest(change=sorted(change)):
+                found = cc.next_steps(CORE_PLAN, results_of(CORE_PLAN, smoked[:SMOKE] + [dict(smoked[SMOKE], **change)]))
+                self.assertEqual(([(item['stage'], item['units']) for item in found['prepared']],
+                                  found['pending_for_the_operator'], found['to_observe']), ([('build', ['beta'])], [], []))
+                self.assertNotIn('approve-policy-dev.yml', [step['workflow'] for step in found['adapter_document']['steps']])
+                self.assertEqual(found['report']['units'][0]['state'], 'STOPPED')
+        # With no consumer smoke at all the next step is the consumer smoke, and with two of them there is none.
+        self.assertEqual([item['stage'] for item in self.walk('register')['prepared']], ['consumer_smoke'])
+        second = dict(smoked[SMOKE], identity=dict(smoked[SMOKE]['identity'], run_id='5009'))
+        two = cc.next_steps(CORE_PLAN, results_of(CORE_PLAN, smoked + [second]))
+        self.assertEqual(([item for item in two['prepared'] if 'alpha' in item['units']],
+                          [step for step in two['adapter_document']['steps'] if 'alpha' in step['units']],
+                          two['report']['units'][0]['state']), ([], [], 'STOPPED'))
+        # Control: the proven consumer smoke prepares the approval, and only it.
+        self.assertEqual([(item['stage'], item['units']) for item in self.walk('consumer_smoke')['prepared']],
+                         [('approve', ['alpha'])])
+
+    def test_the_promotion_is_never_prepared_and_the_approval_is_prepared_only_as_the_policy_workflow(self):
+        found = self.walk('approve')
+        self.assertEqual(found['pending_for_the_operator'], [{
+            'operation_key': found['pending_for_the_operator'][0]['operation_key'], 'stage': 'promote',
+            'workflow': 'promote-dev.yml', 'units': ['alpha'], 'requires': 'OPERATOR_AUTHORIZATION'}])
+        self.assertEqual((found['adapter_document']['steps'], found['prepared']), ([], []))
+        approvals = []
+        for upto in (None,) + STAGES:
+            found = self.walk(upto)
+            workflows = [step['workflow'] for step in found['adapter_document']['steps']]
+            self.assertFalse(set(workflows) & {'approve-dev.yml', 'promote-dev.yml'})
+            self.assertFalse([item for item in found['pending_for_the_operator'] if item['stage'] != 'promote'])
+            self.assertNotIn('OWNER', core.canonical(found))
+            approvals += [upto for name in workflows if name == 'approve-policy-dev.yml']
+        # The approval is prepared at one point of the chain only: on the proven consumer smoke.
+        self.assertEqual(approvals, ['consumer_smoke'])
+        # Control: the adapter refuses the workflow of the human approver by itself when a document brings it.
         forced = self.walk('publish')['adapter_document']
         forced['steps'][0]['workflow'] = 'approve-dev.yml'
-        self.assertFalse(adapter.prepare_document(forced, ROOT / adapter.WORKFLOWS_DIRECTORY)['accepted'])
+        refused = adapter.prepare_document(forced, ROOT / adapter.WORKFLOWS_DIRECTORY)
+        self.assertEqual((refused['accepted'], 'workflow_not_in_chain' in {
+            item['code'] for step in refused['steps'] for item in step['refusals']}), (False, True))
 
     def test_a_result_to_observe_names_the_run_of_the_build_and_is_not_a_dispatch(self):
         found = self.walk('build')
@@ -435,13 +534,23 @@ class StepsOfTheAdapterTests(Case):
                          [('sign', ['alpha']), ('register', ['beta'])])
         self.assertEqual([step['outcome'] for step in self.prepared(found)['steps']], ['PREPARED', 'PREPARED'])
 
-    def test_a_batch_is_one_step_with_the_digests_of_all_its_units_and_a_value_that_differs_is_refused(self):
+    def batch(self, units='alpha beta'):
+        """The core plan as a batch of its two units: every stage but the per-unit ones is the one of the first unit."""
         lote = copy.deepcopy(CORE_PLAN)
         for unit in lote['units']:
             unit['batch'] = 'lote'
-            for index in (0, 4, 5, 6, 7):
-                unit['chain'][index] = copy.deepcopy(lote['units'][0]['chain'][index])
+            for index, stage in enumerate(STAGES):
+                if stage not in core.BUILD_GROUP[1:] + core.PER_UNIT_IN_A_BATCH:
+                    unit['chain'][index] = copy.deepcopy(lote['units'][0]['chain'][index])
+            if units is None:
+                unit['chain'][APPROVE]['inputs'].pop('units', None)
+            else:
+                unit['chain'][APPROVE]['inputs']['units'] = units
         both = lambda upto: proven(lote, 'alpha', upto, number=7, own=1) + proven(lote, 'beta', upto, number=7, own=2)
+        return lote, both
+
+    def test_a_batch_is_one_step_with_the_digests_of_all_its_units_and_a_value_that_differs_is_refused(self):
+        lote, both = self.batch()
         build = cc.next_steps(lote, results_of(lote, []))
         self.assertEqual([step['units'] for step in build['adapter_document']['steps']], [['alpha', 'beta']])
         signatures = cc.next_steps(lote, results_of(lote, both('publish')))
@@ -450,9 +559,80 @@ class StepsOfTheAdapterTests(Case):
         # One text per input for the whole operation: what the two units bring apart has no form here.
         self.refused(lambda: cc.next_steps(lote, results_of(lote, both('sign'))), 'steps', 'BINDING_DIFFERS_ACROSS_UNITS',
                      'input build_evidence')
-        approval = cc.next_steps(lote, results_of(lote, both('register')))
-        self.assertEqual([(item['stage'], item['units']) for item in approval['pending_for_the_operator']],
-                         [('approve', ['alpha', 'beta'])])
+        # The consumer smoke is one step for each unit, each with its own unit and the release of the batch.
+        smokes = cc.next_steps(lote, results_of(lote, both('register')))
+        self.assertEqual([(item['stage'], item['units']) for item in smokes['prepared']],
+                         [('consumer_smoke', ['alpha']), ('consumer_smoke', ['beta'])])
+        self.assertEqual([(step['units'], step['inputs']['unit'], step['inputs']['release'])
+                          for step in smokes['adapter_document']['steps']],
+                         [(['alpha'], 'alpha', 'r1007-a1'), (['beta'], 'beta', 'r1007-a1')])
+        self.assertEqual(smokes['pending_for_the_operator'], [])
+
+    def test_the_smoke_runs_of_a_batch_are_one_pair_for_each_unit_in_the_order_of_the_units_input(self):
+        lote, both = self.batch()
+        approval = cc.next_steps(lote, results_of(lote, both('consumer_smoke')))
+        self.assertEqual([(item['stage'], item['units']) for item in approval['prepared']], [('approve', ['alpha', 'beta'])])
+        self.assertEqual(approval['adapter_document']['steps'], [{
+            'units': ['alpha', 'beta'], 'workflow': 'approve-policy-dev.yml', 'ref': 'develop', 'source_sha': SOURCE,
+            'destination': 'DEV', 'inputs': {'sha': SOURCE, 'units': 'alpha beta', 'window': WINDOW, 'config_sha256': CONFIG,
+                                             'release': 'r1007-a1', 'smoke_runs': 'alpha=r5001-a1 beta=r5002-a1'}}])
+        report = adapter.prepare_document(approval['adapter_document'], ROOT / adapter.WORKFLOWS_DIRECTORY)
+        self.assertEqual((report['accepted'], [step['outcome'] for step in report['steps']]), (True, ['PREPARED']), report)
+        # The order is the one of the units input, whatever order the units and their results come in.
+        turned, turned_both = self.batch('beta alpha')
+        for results in (turned_both('consumer_smoke'), list(reversed(turned_both('consumer_smoke')))):
+            inputs = cc.next_steps(turned, results_of(turned, results))['adapter_document']['steps'][0]['inputs']
+            self.assertEqual((inputs['units'], inputs['smoke_runs']), ('beta alpha', 'beta=r5002-a1 alpha=r5001-a1'))
+        # Each pair is the unit and the run of one result: with the two runs exchanged, each unit keeps the run it has.
+        exchanged = [dict(result, identity=dict(result['identity'], run_id={'5001': '5002', '5002': '5001'}[
+            result['identity']['run_id']])) if result['stage'] == 'consumer_smoke' else result
+            for result in both('consumer_smoke')]
+        inputs = cc.next_steps(lote, results_of(lote, exchanged))['adapter_document']['steps'][0]['inputs']
+        self.assertEqual(inputs['smoke_runs'], 'alpha=r5002-a1 beta=r5001-a1')
+        # A units input that is not exactly the units the operation covers has no form here.
+        for units in ('alpha', 'alpha beta gamma', 'alpha alpha', 'alpha  beta', 'alpha gamma', 'beta', ' ', None):
+            with self.subTest(units=units):
+                other, other_both = self.batch(units)
+                self.refused(lambda: cc.next_steps(other, results_of(other, other_both('consumer_smoke'))), 'steps',
+                             'UNITS_INPUT_IS_NOT_THE_UNITS_OF_THE_OPERATION', 'input smoke_runs')
+        # One unit with its consumer smoke and the other without: the approval of the batch is not prepared.
+        half = cc.next_steps(lote, results_of(lote, both('register') + proven(lote, 'alpha', 'consumer_smoke', 7, own=1)[SMOKE:]))
+        self.assertEqual(([(item['stage'], item['units']) for item in half['prepared']],
+                          [step['workflow'] for step in half['adapter_document']['steps']]),
+                         ([('consumer_smoke', ['beta'])], ['consumer-smoke-dev.yml']))
+        # Nor with the consumer smoke of one of them failed: the batch stops as one.
+        failed = [dict(result, status='FAILED', failure='ERROR') if (result['unit'], result['stage']) == (
+            'beta', 'consumer_smoke') else result for result in both('consumer_smoke')]
+        stopped = cc.next_steps(lote, results_of(lote, failed))
+        self.assertEqual((stopped['prepared'], stopped['adapter_document']['steps'],
+                          [unit['state'] for unit in stopped['report']['units']]), ([], [], ['STOPPED', 'STOPPED']))
+        # After the approval of the batch the promotion stays pending for the two units together.
+        promotion = cc.next_steps(lote, results_of(lote, both('approve')))
+        self.assertEqual(([(item['stage'], item['units']) for item in promotion['pending_for_the_operator']],
+                          promotion['prepared']), ([('promote', ['alpha', 'beta'])], []))
+
+    def test_a_unit_run_that_is_not_one_for_each_unit_of_the_operation_has_no_form(self):
+        bound = lambda unit, run: {'from_stage': 'consumer_smoke', 'output': 'unit_run', 'value': {'unit': unit, 'run': run}}
+        self.assertEqual(cc._input('smoke_runs', [bound('alpha', 'r5-a1'), bound('beta', 'r6-a2')], ['alpha', 'beta'],
+                                   {'units': 'beta alpha'}), 'beta=r6-a2 alpha=r5-a1')
+        self.assertEqual(cc._input('smoke_runs', [bound('alpha', 'r5-a1')], ['alpha'], {'units': 'alpha'}), 'alpha=r5-a1')
+        for values, units, code in (
+                ([bound('alpha', 'r5-a1'), bound('alpha', 'r6-a1')], ['alpha', 'beta'], 'UNIT_RUNS_NOT_OF_THE_UNITS'),
+                ([bound('alpha', 'r5-a1')], ['alpha', 'beta'], 'UNIT_RUNS_NOT_OF_THE_UNITS'),
+                ([bound('alpha', 'r5-a1'), bound('gamma', 'r6-a1')], ['alpha', 'beta'], 'UNIT_RUNS_NOT_OF_THE_UNITS'),
+                ([bound('alpha', 'r5-a1'), bound('beta', 'r6-a1'), bound('gamma', 'r7-a1')], ['alpha', 'beta'],
+                 'UNIT_RUNS_NOT_OF_THE_UNITS'),
+                # Two runs for one unit beside the run of the other: neither of the two is written over the other.
+                ([bound('alpha', 'r5-a1'), bound('alpha', 'r6-a1'), bound('beta', 'r7-a1')], ['alpha', 'beta'],
+                 'UNIT_RUNS_NOT_OF_THE_UNITS')):
+            with self.subTest(values=[item['value'] for item in values]):
+                self.refused(lambda: cc._input('smoke_runs', values, units, {'units': 'alpha beta'}), 'steps', code,
+                             'input smoke_runs')
+        for literals in ({'units': 7}, {'units': ['alpha', 'beta']}, {}, {'unit': 'alpha beta'}):
+            with self.subTest(literals=literals):
+                self.refused(lambda: cc._input('smoke_runs', [bound('alpha', 'r5-a1'), bound('beta', 'r6-a1')],
+                                               ['alpha', 'beta'], literals), 'steps',
+                             'UNITS_INPUT_IS_NOT_THE_UNITS_OF_THE_OPERATION', 'input smoke_runs')
 
 
 class CurrentBasisTests(Case):
@@ -560,8 +740,8 @@ class CurrentBasisTests(Case):
                          ('beta', 'ELIGIBLE', True, []))
         complete = resolver_plan(run='78')
         for upto, kind in ((None, 'prepared'), ('build', 'to_observe'), ('publish', 'prepared'),
-                           ('register', 'pending_for_the_operator'), ('approve', 'pending_for_the_operator'),
-                           ('promote', 'prepared')):
+                           ('register', 'prepared'), ('consumer_smoke', 'prepared'),
+                           ('approve', 'pending_for_the_operator'), ('promote', 'prepared')):
             with self.subTest(after=upto):
                 results = results_of(CORE_PLAN, proven(CORE_PLAN, 'alpha', upto) if upto else [])
                 control = cc.compose(DECLARED, PLAN, complete, results)
@@ -621,8 +801,8 @@ class CurrentBasisTests(Case):
     def test_a_stopped_unit_has_nothing_prepared_pending_or_to_observe_wherever_its_chain_is(self):
         drifted = resolver_plan(source=LATER, change={('alpha', 'source'): '9' * 64})
         for upto, kind in ((None, 'prepared'), ('build', 'to_observe'), ('publish', 'prepared'),
-                           ('register', 'pending_for_the_operator'), ('approve', 'pending_for_the_operator'),
-                           ('promote', 'prepared')):
+                           ('register', 'prepared'), ('consumer_smoke', 'prepared'),
+                           ('approve', 'pending_for_the_operator'), ('promote', 'prepared')):
             with self.subTest(after=upto):
                 results = results_of(CORE_PLAN, proven(CORE_PLAN, 'alpha', upto) if upto else [])
                 control = cc.compose(DECLARED, PLAN, PLAN, results)
@@ -638,8 +818,9 @@ class CurrentBasisTests(Case):
         lote = copy.deepcopy(CORE_PLAN)
         for unit in lote['units']:
             unit['batch'] = 'lote'
-            for index in (0, 4, 5, 6, 7):
-                unit['chain'][index] = copy.deepcopy(lote['units'][0]['chain'][index])
+            for index, stage in enumerate(STAGES):
+                if stage not in core.BUILD_GROUP[1:] + core.PER_UNIT_IN_A_BATCH:
+                    unit['chain'][index] = copy.deepcopy(lote['units'][0]['chain'][index])
         free = cc.next_steps(lote, results_of(lote, []))
         self.assertEqual(([step['units'] for step in free['adapter_document']['steps']], free['not_offered']),
                          ([['alpha', 'beta']], []))
@@ -707,7 +888,7 @@ class RequirementTests(Case):
                                      for name, value in (('release', 'CURRENT'), ('scan', 'PASSED'))})
         self.assertEqual({unit['origin']['facts']['scan']['value'] for unit in seen['units']}, {'PASSED'})
         translated, _ = cc.to_core_plan(seen)
-        for upto in (None, 'scan', 'sign', 'promote', STAGES[-1]):
+        for upto in (None, 'scan', 'sign', 'register', 'consumer_smoke', 'approve', 'promote', STAGES[-1]):
             with self.subTest(after=upto):
                 results = results_of(translated, proven(translated, 'alpha', upto) if upto else [])
                 found = cc.compose(DECLARED, seen, seen, results)

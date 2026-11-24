@@ -117,7 +117,7 @@ class FakeActions:
 
 
 def fixture(names=('go1-26', 'python3-14'), *, registered=True, approved=True, promoted=True, page_size=100,
-            account=ACCOUNT):
+            account=ACCOUNT, smoked=True):
     units = tuple(UnitId.parse(name) for name in names)
     request = SimpleNamespace(release_id=RID, source_sha=SOURCE_SHA, units=units, observer_run='r900-a1',
                               observer_sha=READ_SHA)
@@ -150,10 +150,14 @@ def fixture(names=('go1-26', 'python3-14'), *, registered=True, approved=True, p
         bucket.put_object('v2/DEV/releases/42-7/r100-a2.json', encode_release(release, provenance), if_none_match=True)
         actions.runs.append(run_document(300, 1, 'register', OPERATION_SHA, 'register DEV Release r100-a2', 'failure'))
         actions.runs.append(run_document(301, 1, 'register', OPERATION_SHA, 'register DEV Release r100-a2'))
+    if registered and smoked:   # one consumer smoke run for each unit, named by the unit and the release
+        for unit in units:
+            actions.runs.append(run_document(350 + unit.position, 1, 'consumer_smoke', OPERATION_SHA,
+                                             f'consumer smoke DEV {unit} r100-a2'))
     if registered and approved:
         bucket.put_object('v2/DEV/approvals/42-7/r100-a2.json',
-                          encode_approval(Approval(REF, Environment.DEV, NOW), 'synthetic:owner'), if_none_match=True)
-        actions.runs.append(run_document(400, 1, 'approve', OPERATION_SHA, 'approve DEV Release r100-a2'))
+                          encode_approval(Approval(REF, Environment.DEV, NOW), 'synthetic:policy'), if_none_match=True)
+        actions.runs.append(run_document(400, 1, 'approve', OPERATION_SHA, 'approve DEV Release r100-a2 by policy'))
     if registered and approved and promoted:
         actions.runs.append(run_document(500, 1, 'promote', OPERATION_SHA, 'promote DEV r100-a2 window synthetic'))
         actions.runs.append(run_document(600, 1, 'independent_read', READ_SHA, 'independent DEV release r100-a2'))
@@ -366,6 +370,15 @@ class CompleteCycleTests(unittest.TestCase):
                 self.assertEqual(image['digest_origin'], 'RELEASE_RECORD')
                 self.assertEqual(set(image['platforms']), reader.PLATFORMS)
                 self.assertEqual(set(image['manifests'].values()), {reader.FOUND})
+            smoke = step(report, 'consumer_smoke', position)
+            self.assertEqual(sorted(smoke), ['runs', 'runs_read'])
+            self.assertEqual((smoke['runs_read'], [(fact['run'], fact['attempt'], fact['conclusion'], fact['linked_by'],
+                                                    fact['head_sha']) for fact in smoke['runs']]),
+                             (reader.FOUND, [(350 + f.request.units[position].position, 1, 'success', ['RUN_NAME_LABEL'],
+                                              OPERATION_SHA)]))
+            approve = step(report, 'approve', position)
+            self.assertEqual(([fact['run'] for fact in approve['runs']], approve['record']['read'],
+                              approve['record']['binds_release']), ([400], reader.FOUND, True))
             promote = step(report, 'promote', position)
             self.assertEqual([r['op_id'] for r in promote['receipts']], [str(OP)])
             self.assertEqual(promote['runs'][0]['linked_by'], ['RUN_NAME_LABEL', 'RECEIPT_OP_ID'])
@@ -373,8 +386,10 @@ class CompleteCycleTests(unittest.TestCase):
             self.assertTrue(all(stable['is_release_digest'] for stable in promote['stable'].values()))
         self.assertEqual(report['sha_roles'], dict(
             source=dict(expected=SOURCE_SHA, build_run_head=SOURCE_SHA, release_record=SOURCE_SHA),
-            observer=READ_SHA, sign=[SOURCE_SHA], register=[OPERATION_SHA], approve=[OPERATION_SHA],
-            promote=[OPERATION_SHA], independent_read=[READ_SHA]))
+            observer=READ_SHA, sign=[SOURCE_SHA], register=[OPERATION_SHA], consumer_smoke=[OPERATION_SHA],
+            approve=[OPERATION_SHA], promote=[OPERATION_SHA], independent_read=[READ_SHA]))
+        self.assertEqual(observer.STEPS, ('build', 'scan', 'publish', 'sign', 'register', 'consumer_smoke', 'approve',
+                                          'promote', 'independent_read'))
         self.assertEqual(report['temporal_consistency'], 'SEQUENTIAL_NON_ATOMIC')
         for row in report['reads']:
             self.assertLessEqual(row['started_at'], row['completed_at'])
@@ -421,7 +436,7 @@ class AbsenceTests(unittest.TestCase):
         self.assertEqual((report['exit_code'], report['complete'], report['consistent']), (0, True, True))
         self.assertEqual(step(report, 'register')['record']['read'], reader.ABSENT)
         self.assertEqual(step(report, 'approve')['record']['read'], reader.ABSENT)
-        for name in ('register', 'approve', 'promote', 'independent_read'):
+        for name in ('register', 'consumer_smoke', 'approve', 'promote', 'independent_read'):
             self.assertEqual((step(report, name)['runs_read'], step(report, name)['runs']), (reader.ABSENT, []))
         promote = step(report, 'promote')
         self.assertEqual((promote['history_read'], promote['receipts']), (reader.ABSENT, []))
@@ -477,13 +492,23 @@ class ClassTests(unittest.TestCase):
                                  (429, reader.UNKNOWN), (500, reader.UNKNOWN)):
             with self.subTest(status=status):
                 f = fixture(('go1-26',))
-                f.actions.status[f'{BASE}/workflows/approve-dev.yml/runs'] = status
+                f.actions.status[f'{BASE}/workflows/approve-policy-dev.yml/runs'] = status
                 report = run(f)
                 approve = step(report, 'approve')
                 self.assertEqual((approve['runs_read'], approve['runs']), (expected, []))
                 self.assertEqual((report['complete'], report['exit_code']), (False, 1))
                 self.assertNotIn(reader.ABSENT, classes(report, 'github'))
                 self.assertEqual(approve['record']['read'], reader.FOUND)   # the other sources are still read
+            with self.subTest(status=status, listing='consumer smoke'):
+                # A consumer smoke listing that was not read is never "no consumer smoke": the runs are there.
+                f = fixture(('go1-26',))
+                f.actions.status[f'{BASE}/workflows/consumer-smoke-dev.yml/runs'] = status
+                report = run(f)
+                smoke = step(report, 'consumer_smoke')
+                self.assertEqual((smoke['runs_read'], smoke['runs']), (expected, []))
+                self.assertEqual((report['complete'], report['exit_code']), (False, 1))
+                self.assertNotIn(reader.ABSENT, classes(report, 'github'))
+                self.assertEqual(step(report, 'approve')['runs_read'], reader.FOUND)
 
     def test_s3_error_pairs_keep_denied_incomplete_and_indeterminate_apart(self):
         # (the class of the fact, by its port; the class of the request, in the journal)
@@ -567,7 +592,9 @@ class PaginationTests(unittest.TestCase):
         f = fixture(('go1-26',))
         run(f)
         listed = [call for call in f.actions.calls if '/workflows/' in call]
-        self.assertEqual(len(listed), 5)
+        self.assertEqual([call.partition('/workflows/')[2].partition('/')[0] for call in listed],
+                         ['sign-dev.yml', 'release-register-dev.yml', 'consumer-smoke-dev.yml', 'approve-policy-dev.yml',
+                          'promote-dev.yml', 'independent-read-dev.yml'])
         self.assertTrue(all(call.endswith('&created=%3E%3D2026-11-15T12%3A00%3A00Z') for call in listed))
 
     def test_cut_changed_capped_or_malformed_listing_is_incomplete_never_a_shorter_list(self):
@@ -614,7 +641,7 @@ class PaginationTests(unittest.TestCase):
                 register = step(report, 'register')
                 self.assertEqual((register['runs_read'], register['runs']), (reader.INCOMPLETE, []))
                 self.assertEqual(report['exit_code'], 1)
-                for name in ('sign', 'approve', 'promote'):   # the other listings are not touched by the case
+                for name in ('sign', 'consumer_smoke', 'approve', 'promote'):   # the other listings are not touched
                     self.assertEqual(step(report, name)['runs_read'], reader.FOUND)
 
     def test_a_listing_with_a_repeated_item_an_oversized_page_or_a_saturated_filter_is_incomplete(self):
@@ -940,7 +967,7 @@ class ProposalTests(unittest.TestCase):
     def test_the_command_writes_the_document_only_with_a_proposal_and_never_over_a_file(self):
         f = fixture(('go1-26',))
         f.ecr.get_manifest.side_effect = StorageError(403, 'AccessDeniedException', 'synthetic')
-        f.actions.status[f'{BASE}/workflows/approve-dev.yml/runs'] = 403   # not a denial of the AWS role
+        f.actions.status[f'{BASE}/workflows/approve-policy-dev.yml/runs'] = 403   # not a denial of the AWS role
         observation = dict(run(f), guard=dict(seen=['ecr BatchGetImage', 's3 GetObject']))
         self.assertIn(observer.DENIED, classes(observation, 'ecr', 'BatchGetImage'))
         self.assertIn(observer.DENIED, classes(observation, 'github'))
@@ -1922,15 +1949,22 @@ class LiveCollectionTests(unittest.TestCase):
         self.assertEqual((report['complete'], report['consistent']), (True, True))
         self.assertIn('EVIDENCE_ARTIFACT_CONTENT', report['not_verified'])
 
-    def test_approve_and_promote_runs_named_by_the_qualified_release_are_runs_of_this_cycle(self):
+    def test_promote_runs_named_by_the_qualified_release_are_runs_of_this_cycle_and_approvals_only_by_the_policy_title(self):
         qualified = f'{observer.REPOSITORY}@r100-a2'
         f = fixture(('go1-26',))
         for run_document_ in f.actions.runs:
             title = run_document_['display_title']
-            if title.startswith(('approve DEV', 'promote DEV')):
+            if title.startswith('promote DEV'):
                 run_document_['display_title'] = title.replace('r100-a2', qualified)
-        f.actions.runs.append(run_document(401, 1, 'approve', OPERATION_SHA, 'approve DEV Release other/repo@r100-a2'))
-        f.actions.runs.append(run_document(402, 1, 'approve', OPERATION_SHA, 'approve DEV Release r100-a20'))
+        # The policy workflow takes the release only as r<run>-a<attempt>, and its whole run name is compared.
+        for number, title in enumerate((
+                'approve DEV Release other/repo@r100-a2 by policy', 'approve DEV Release r100-a20 by policy',
+                f'approve DEV Release {qualified} by policy', 'approve DEV Release r100-a2',
+                'approve DEV Release r100-a2 by policy ', 'approve DEV Release r100-a2 by policy again',
+                'reapprove DEV Release r100-a2 by policy', 'approve DEV Release r100-a2  by policy',
+                'approve DEV release r100-a2 by policy', 'approve DEV Release r100-a1 by policy',
+                'approve DEV Release r10-a2 by policy', 'approve DEV Release r100-a2 by policy\n'), 401):
+            f.actions.runs.append(run_document(number, 1, 'approve', OPERATION_SHA, title))
         report = run(f)
         self.assertEqual([fact['run'] for fact in step(report, 'approve')['runs']], [400])
         promote = step(report, 'promote')
@@ -1945,6 +1979,118 @@ class LiveCollectionTests(unittest.TestCase):
         promote = step(run(running), 'promote')
         self.assertEqual((promote['runs_read'], promote['runs'][0]['status'], promote['receipts']),
                          (observer.FOUND, 'in_progress', []))
+        # Every approval run of the release is a fact, the refused ones too: the observer does not choose one.
+        several = fixture(('go1-26',))
+        several.actions.runs = [r for r in several.actions.runs if r['id'] != 400]
+        for number, conclusion in ((410, 'failure'), (411, 'failure'), (412, 'success'), (413, 'success')):
+            several.actions.runs.append(run_document(number, 1, 'approve', OPERATION_SHA,
+                                                     'approve DEV Release r100-a2 by policy', conclusion))
+        self.assertEqual([(fact['run'], fact['conclusion']) for fact in step(run(several), 'approve')['runs']],
+                         [(410, 'failure'), (411, 'failure'), (412, 'success'), (413, 'success')])
+
+    def test_a_consumer_smoke_run_is_of_this_cycle_only_by_the_exact_name_of_its_unit_and_release(self):
+        f = fixture(('go1-26', 'python3-14'))
+        own = {str(unit): 350 + unit.position for unit in f.request.units}
+        qualified = f'{observer.REPOSITORY}@r100-a2'
+        for number, title in enumerate((
+                'consumer smoke DEV go1-26 r100-a20', 'consumer smoke DEV go1-26 r100-a1', 'consumer smoke DEV go1-26 r10-a2',
+                'consumer smoke DEV go1-26 r1000-a2', 'consumer smoke DEV go1-2 r100-a2', 'consumer smoke DEV go1-26-dev r100-a2',
+                'consumer smoke DEV go1-261 r100-a2', 'consumer smoke DEV go1 r100-a2', f'consumer smoke DEV go1-26 {qualified}',
+                'consumer smoke DEV go1-26  r100-a2', 'consumer smoke DEV  go1-26 r100-a2', 'consumer smoke DEV go1-26 r100-a2 ',
+                ' consumer smoke DEV go1-26 r100-a2', 'consumer smoke DEV go1-26 r100-a2 again',
+                'consumer smoke DEV go1-26 python3-14 r100-a2', 'consumer smoke DEV r100-a2', 'consumer smoke DEV go1-26',
+                'consumer smoke DEV  r100-a2', 'consumer smoke dev go1-26 r100-a2', 'smoke DEV go1-26 r100-a2',
+                'consumer smoke DEV java21 r100-a2', 'consumer smoke DEV python3-13 r100-a2',
+                'consumer smoke DEV go1-26 r100-a2\n', 'approve DEV Release r100-a2 by policy'), 3000):
+            f.actions.runs.append(run_document(number, 1, 'consumer_smoke', OPERATION_SHA, title))
+        report = run(f)
+        self.assertEqual(report['exit_code'], 0)
+        for position, unit in enumerate(report['units']):
+            smoke = step(report, 'consumer_smoke', position)
+            self.assertEqual((unit['unit'], smoke['runs_read'], [fact['run'] for fact in smoke['runs']]),
+                             (unit['unit'], observer.FOUND, [own[unit['unit']]]))
+        # The run of one unit is never listed under the other, and no run is listed under the approval.
+        self.assertEqual(set(own.values()) & {fact['run'] for fact in step(report, 'approve')['runs']}, set())
+        self.assertNotEqual(own['go1-26'], own['python3-14'])
+        # A title that is the one of the unit and release is taken whatever the run says of itself.
+        self.assertEqual(observer._labels('consumer_smoke', RID, f.request.units[0], observer.REPOSITORY),
+                         (('consumer smoke DEV go1-26 r100-a2',), False))
+        self.assertEqual(observer._labels('approve', RID, f.request.units[0], observer.REPOSITORY),
+                         (('approve DEV Release r100-a2 by policy',), False))
+
+    def test_every_consumer_smoke_run_of_a_unit_is_a_fact_and_none_is_chosen(self):
+        """Two runs of one unit, a failed one, one in flight and a second attempt: each is listed as it is."""
+        f = fixture(('go1-26',))
+        first = 350 + f.request.units[0].position
+        title = 'consumer smoke DEV go1-26 r100-a2'
+        f.actions.runs.append(run_document(3601, 1, 'consumer_smoke', READ_SHA, title))
+        f.actions.runs.append(run_document(3602, 1, 'consumer_smoke', OPERATION_SHA, title, 'failure'))
+        f.actions.runs.append(run_document(3603, 1, 'consumer_smoke', OPERATION_SHA, title, None, status='in_progress'))
+        f.actions.runs.append(run_document(3604, 2, 'consumer_smoke', OPERATION_SHA, title))
+        report = run(f)
+        smoke = step(report, 'consumer_smoke')
+        self.assertEqual([(fact['run'], fact['attempt'], fact['status'], fact['conclusion'], fact['head_sha'],
+                           fact['earlier_attempts_not_read']) for fact in smoke['runs']],
+                         [(first, 1, 'completed', 'success', OPERATION_SHA, 0),
+                          (3601, 1, 'completed', 'success', READ_SHA, 0),
+                          (3602, 1, 'completed', 'failure', OPERATION_SHA, 0),
+                          (3603, 1, 'in_progress', None, OPERATION_SHA, 0),
+                          (3604, 2, 'completed', 'success', OPERATION_SHA, 1)])
+        self.assertEqual({tuple(fact['linked_by']) for fact in smoke['runs']}, {('RUN_NAME_LABEL',)})
+        # Nothing in the step says which run counts, that the consumer smoke passed, or what comes next.
+        self.assertEqual(sorted(smoke), ['runs', 'runs_read'])
+        self.assertFalse({'result', 'passed', 'chosen', 'smoke_runs', 'verdict', 'next_action'} & set(json.dumps(smoke).split('"')))
+        self.assertEqual(report['sha_roles']['consumer_smoke'], sorted({OPERATION_SHA, READ_SHA}))
+        self.assertIn('RUN_NAME_LABEL_AS_PROOF', report['not_verified'])
+        self.assertIn('EVIDENCE_ARTIFACT_CONTENT', report['not_verified'])
+        # A release with its record and its approval and no consumer smoke run: a confirmed absence, a fact as it is.
+        without = run(fixture(('go1-26',), smoked=False))
+        self.assertEqual((step(without, 'consumer_smoke'), without['complete'], without['exit_code']),
+                         (dict(runs_read=observer.ABSENT, runs=[]), True, 0))
+        self.assertEqual(step(without, 'approve')['record']['read'], observer.FOUND)
+
+    def test_the_labels_are_the_run_names_the_two_workflow_files_render_and_the_ones_of_the_real_runs(self):
+        workflows = ROOT / '.github/workflows'
+        unit = UnitId.parse('go1-26')
+        release = ReleaseId.parse('r44981190456-a1')
+        for name, file in (('consumer_smoke', 'consumer-smoke-dev.yml'), ('approve', 'approve-policy-dev.yml')):
+            self.assertEqual(observer.WORKFLOWS[name], f'.github/workflows/{file}')
+            lines = [line for line in (workflows / file).read_text(encoding='utf-8').split('\n')
+                     if line.startswith('run-name: ')]
+            self.assertEqual(len(lines), 1, file)
+            rendered = lines[0][len('run-name: '):].replace('${{ inputs.unit }}', str(unit)).replace(
+                '${{ inputs.release }}', str(release))
+            self.assertNotIn('${{', rendered)
+            self.assertEqual(observer._labels(name, release, unit, observer.REPOSITORY), ((rendered,), False))
+        # The titles of the real runs of release r44981190456-a1 (2026-11-22), as the Actions API gives them: the two
+        # consumer smoke runs of the unit and release, and the five approval runs, share one title each.
+        smoke, approve = (observer._labels(name, release, unit, observer.REPOSITORY)[0] for name in ('consumer_smoke', 'approve'))
+        self.assertEqual((smoke, approve), (('consumer smoke DEV go1-26 r44981190456-a1',),
+                                            ('approve DEV Release r44981190456-a1 by policy',)))
+        # And the real consumer smoke runs of another release of the unit, and of another unit, have other titles.
+        for other in ('consumer smoke DEV go1-26 r43020204883-a1', 'consumer smoke DEV python3-13 r44539660562-a1'):
+            self.assertNotIn(other, smoke)
+
+    def test_the_runs_of_the_workflow_of_the_human_approver_are_not_read(self):
+        f = fixture(('go1-26',))
+        old = run_document(450, 1, 'approve', OPERATION_SHA, 'approve DEV Release r100-a2',
+                           path='.github/workflows/approve-dev.yml')
+        f.actions.runs.append(old)
+        report = run(f)
+        self.assertFalse([call for call in f.actions.calls if 'approve-dev.yml' in call])
+        self.assertEqual([fact['run'] for fact in step(report, 'approve')['runs']], [400])
+        self.assertNotIn('approve-dev.yml', json.dumps(report))
+        self.assertNotIn('approve-dev.yml', SCRIPT.read_text(encoding='utf-8'))
+        self.assertEqual(sorted(set(report['workflows'].values())), sorted(
+            f'.github/workflows/{name}' for name in (
+                'build-scan-publish-dev.yml', 'sign-dev.yml', 'release-register-dev.yml', 'consumer-smoke-dev.yml',
+                'approve-policy-dev.yml', 'promote-dev.yml', 'independent-read-dev.yml')))
+        # The record of an approval is read whoever wrote it: the observer reads no approver from it.
+        self.assertEqual(sorted(step(report, 'approve')['record']), ['approved_at', 'binds_release', 'read'])
+        # The real transport reads the listing of the two workflows, and no other kind of address of them.
+        for name in ('consumer-smoke-dev.yml', 'approve-policy-dev.yml'):
+            self.assertIsNotNone(observer._PATH.fullmatch(f'{BASE}/workflows/{name}/runs?per_page=100&page=1'))
+            self.assertIsNone(observer._PATH.fullmatch(f'{BASE}/workflows/{name}/dispatches'))
 
     def test_a_sign_run_of_several_units_is_a_run_of_each_unit_it_names_and_of_no_other(self):
         f = fixture(('go1-26', 'python3-14'))
@@ -1960,7 +2106,8 @@ class LiveCollectionTests(unittest.TestCase):
 
     def test_a_reading_the_journal_lowered_gives_no_fact_of_its_value(self):
         for path, where in ((f'{BASE}/workflows/sign-dev.yml/runs', lambda r: step(r, 'sign')),
-                            (f'{BASE}/workflows/approve-dev.yml/runs', lambda r: step(r, 'approve')),
+                            (f'{BASE}/workflows/approve-policy-dev.yml/runs', lambda r: step(r, 'approve')),
+                            (f'{BASE}/workflows/consumer-smoke-dev.yml/runs', lambda r: step(r, 'consumer_smoke')),
                             (f'{BASE}/runs/100/attempts/2/jobs', None)):
             with self.subTest(path=path.rpartition('/actions')[2]):
                 f, steps, back = fixture(('go1-26',)), iter(range(10_000)), []
@@ -2011,8 +2158,12 @@ class LiveCollectionTests(unittest.TestCase):
         self.assertEqual(list(report['workflows']), list(observer.STEPS))
         self.assertEqual({report['workflows'][name] for name in ('build', 'scan', 'publish')},
                          {observer.WORKFLOWS['build']})
-        for name in ('sign', 'register', 'approve', 'promote', 'independent_read'):
+        self.assertEqual(observer.LISTED, ('sign', 'register', 'consumer_smoke', 'approve', 'promote', 'independent_read'))
+        self.assertEqual(observer.LISTED, tuple(name for name in observer.STEPS if name not in ('build', 'scan', 'publish')))
+        for name in observer.LISTED:
             self.assertEqual(report['workflows'][name], observer.WORKFLOWS[name])
+        self.assertEqual((report['workflows']['consumer_smoke'], report['workflows']['approve']),
+                         ('.github/workflows/consumer-smoke-dev.yml', '.github/workflows/approve-policy-dev.yml'))
 
 
 if __name__ == '__main__':

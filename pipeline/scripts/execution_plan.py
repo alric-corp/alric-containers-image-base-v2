@@ -30,16 +30,44 @@ Input interface, version 1 (executable examples in the tests):
 
 bindings are NOT dispatch payloads. They describe typed dependencies on future
 evidence; inputs contains only resolved values. The operator must verify that
-evidence and authorization before forming a payload. Approval remains exclusive
-to the Owner and bound to exact members/digests. TRUST/SCAN gates remain in the
-workflows, including after a PASSED observation.
+evidence and authorization before forming a payload. TRUST/SCAN gates remain in
+the workflows, including after a PASSED observation.
+
+The chain, in order: build, scan, publish, sign, register, consumer_smoke,
+approve, promote, independent_read. No stage is exclusive to a person (owner
+decisions D20 and D51): every stage that starts a dispatch has the same
+execution label.
+
+* consumer_smoke is consumer-smoke-dev.yml, one run for one unit: the commit,
+  the window, the configuration hash and the unit are literals; the release is a
+  binding to the record the register stage created.
+* approve is approve-policy-dev.yml, the approval by policy: the commit, the
+  units, the window and the configuration hash are literals; the release is a
+  binding to the record, and smoke_runs is a binding to the consumer smoke run
+  of the unit (output unit_run: the unit with r<run>-a<attempt> of that run).
+  A smoke run is never a literal of the plan: without a proven consumer smoke
+  the approval has an input that is not resolved.
+
+The plan approves nothing and judges no gate: the policy, TRUST, SCAN, coverage
+and the consumer smoke result are judged inside the approval run, on what that
+run reads by itself. A previous-state cycle is complete only with every stage
+of this chain SUCCEEDED, consumer_smoke included: one that records an approval
+without the consumer smoke before it is refused, as any stage before its
+dependency is.
 
 Limits: snapshots and origins are caller declarations; there is no remote read,
 freshness proof or distributed lock. The CLI is checked by --version and its
 installed catalog, not by checkout content. Explicit prior state prevents known
 repetition but does not discover concurrent runs. Build/scan/publication share
 one dispatch per unit, without isolation between members of that build. This
-component does not accept batch aggregation.
+component does not accept batch aggregation: units of the approval is the one
+unit of the chain. Every stage but the independent read is planned with the
+source commit as its sha input; the workflows of sign, register, consumer
+smoke, approval and promotion require that input to be the head of develop when
+they run, so a develop that moved since is refused there, not here. Which
+consumer smoke run the approval is given when a unit has more than one is not
+decided here: a binding names the stage, and the result that proves it comes
+from outside.
 
 Exit 0: plan produced (including per-unit refusals); 1: refused input; 2: invalid
 usage. Canonical UTF-8 output, without clock, local path or randomness.
@@ -67,7 +95,8 @@ SHA = re.compile(r'[0-9a-f]{40}')
 HASH = re.compile(r'[0-9a-f]{64}')
 NUMBER = re.compile(r'[1-9][0-9]*')
 WINDOW = re.compile(r'[a-z0-9][a-z0-9-]{2,62}')
-STAGES = ('build', 'scan', 'publish', 'sign', 'register', 'approve', 'promote', 'independent_read')
+STAGES = ('build', 'scan', 'publish', 'sign', 'register', 'consumer_smoke', 'approve', 'promote',
+          'independent_read')
 FACTS = ('source', 'components', 'reevaluation', 'release', 'scan', 'block')
 BASIS = ('source', 'components', 'reevaluation', 'policy', 'monitor', 'support')
 STOPS = ('FIRST_FAILURE_STOP_UNIT', 'UNKNOWN_RESULT_RECONCILE_BEFORE_RETRY',
@@ -270,6 +299,11 @@ def chain(unit, members, sha, window, config_sha256, *, reader_workflow_sha=None
                      format='NAME=sha256:<64 lowercase hex>, in catalog order', members=list(members))
     release = binding('build', 'release_id', 'run id and attempt read back from the successful source run',
                       format='r<run_id>-a<attempt>')
+    record = binding('register', 'release_id', 'create-once record read back')
+    # One consumer smoke run per unit. The approval takes them as pairs; the run is a result, never a literal.
+    smoke = binding('consumer_smoke', 'unit_run',
+                    'consumer smoke run of this unit and this release, PASSED on every platform, run and attempt read back',
+                    format='UNIT=r<run_id>-a<attempt>, one pair per unit of the release, in the order of units')
     reader_inputs = {'window': window, 'config_sha256': config_sha256,
                      'source_sha': sha, 'units': unit, 'observe_promotion': True}
     if reader_workflow_sha is not None:
@@ -287,10 +321,13 @@ def chain(unit, members, sha, window, config_sha256, *, reader_workflow_sha=None
           'build_evidence': binding('build', 'evidence_reference', 'build artifact verified, single-line ASCII reference'),
           'scan_evidence': binding('scan', 'evidence_reference', 'complete scanner evidence verified for every member/platform'),
           'signature': binding('sign', 'evidence_reference', 'signature evidence read back for the exact member digests')}),
-        ('approve', 'approve-dev.yml', {'sha': sha},
-         {'release': binding('register', 'release_id', 'create-once record read back'), 'digests': digest}),
+        ('consumer_smoke', 'consumer-smoke-dev.yml',
+         {'sha': sha, 'window': window, 'config_sha256': config_sha256, 'unit': unit}, {'release': record}),
+        ('approve', 'approve-policy-dev.yml',
+         {'sha': sha, 'units': unit, 'window': window, 'config_sha256': config_sha256},
+         {'release': record, 'smoke_runs': smoke}),
         ('promote', 'promote-dev.yml', {'sha': sha, 'window': window, 'config_sha256': config_sha256, 'resume': False},
-         {'release': binding('register', 'release_id', 'record and explicit Owner approval name exactly these members/digests')}),
+         {'release': binding('register', 'release_id', 'record and its approval by policy read back for this release')}),
         ('independent_read', 'independent-read-dev.yml', reader_inputs,
          {'release': binding('register', 'release_id', 'create-once record read back for every catalog member',
                              members=list(members)),
@@ -306,7 +343,7 @@ def chain(unit, members, sha, window, config_sha256, *, reader_workflow_sha=None
                        'depends_on': [STAGES[index - 1]] if index else [],
                        'inputs': inputs, 'bindings': bindings,
                        'inputs_resolved': not bindings and index not in (1, 2),
-                       'execution': 'MANUAL_OWNER_ONLY' if name == 'approve' else 'MANUAL_AUTHORIZATION_REQUIRED',
+                       'execution': 'MANUAL_AUTHORIZATION_REQUIRED',
                        'stop_on': list(STOPS),
                        'interface_gap': ('reader workflow SHA must be supplied independently of source_sha'
                                          if name == 'independent_read' and reader_workflow_sha is None else None)})
@@ -415,7 +452,7 @@ def plan(*, source_sha, window, config_sha256, policy, observations, previous, a
                                             'config_sha256': config_sha256, 'catalog': catalog_hash,
                                             'policy': policy_hash, 'units': [row['cycle_key'] for row in results]}),
             'execution_model': 'one chain per release unit; build members share one run',
-            'authorization': 'none granted by this plan; Owner approval and workflow gates remain required',
+            'authorization': 'none granted by this plan; the approval by policy and the workflow gates remain required',
             'units': results}
 
 

@@ -1,0 +1,141 @@
+"""KI-27. Whole-release barriers after the destination lock and a frozen, rechecked copy plan."""
+from dataclasses import dataclass, replace
+
+from distroless_factory.lifecycle import rules
+from distroless_factory.lifecycle.identity import OperationAction
+from distroless_factory.lifecycle.model import (
+    ArtifactState, DerivedEvidence, Eligibility, Environment, Gate, GateStatus, HoldCause,
+    Operation, TerminalStatus, UnitObservation,
+)
+
+
+class PromotionHold(Exception):
+    """A missing or contradictory observation stops the operation at this barrier."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise PromotionHold(reason)
+
+
+@dataclass(frozen=True)
+class RecordsView:
+    states: object
+    receipts: object
+    registry: object
+
+    def observe(self, release, environment):
+        observations = []
+        for unit in release.units:
+            members = unit.unit.members
+            states = tuple(self.states.read(environment, member) or ArtifactState(environment, member)
+                           for member in members)
+            stable = tuple(self.registry.read_stable(environment, member) for member in members)
+            observations.append(UnitObservation(unit, environment, states, stable))
+        return tuple(observations)
+
+    def proven(self, release, environment, operations):
+        require(len(operations) == len(release.units), 'missing promotion operation for a unit')
+        receipts, events = [], []
+        for unit, operation in zip(release.units, operations, strict=True):
+            receipt = self.receipts.read(environment, unit, operation)
+            require(receipt is not None and receipt.op_id == operation and receipt.unit == unit,
+                    'missing or mismatched terminal receipt')
+            receipts.append(receipt)
+            events.extend(self.receipts.evidence(environment, unit, operation))
+        require(rules.aggregate_ready(release, environment, tuple(receipts),
+                                      self.observe(release, environment), tuple(events)),
+                'whole-release promotion is unproven')
+        return tuple(receipts)
+
+
+def verify_gates(verifier, environment, release):
+    for image in release.images:
+        results = tuple(verifier.verify(environment, release.ref.producer, image))
+        require(len(results) == 2 and {r.gate for r in results} == {Gate.TRUST, Gate.SCAN}
+                and all(r.status is GateStatus.PASSED and r.artifact == image.artifact
+                        and r.digest == image.digest for r in results),
+                f'{environment.value} TRUST/SCAN inconclusive for {image.artifact}')
+
+
+def execute_hom(operation, release, *, writer, reader, policies, approval, clock, copy_and_verify,
+                previously_bound, bind_plan):
+    """Caller holds the single HOM destination lock through the final independent reads.
+
+    Only a byte-identical persisted plan can resume holds left by this exact operation.
+    Each unit receipt describes a completed registry read-back. Aggregate success is
+    returned only after every receipt, evidence record and final state is read back.
+    """
+    env = Environment.HOM
+    require(isinstance(operation, Operation) and operation.environment is env
+            and operation.action is OperationAction.PROMOTE and operation.release == release.ref
+            and operation.units == release.units, 'operation does not bind this whole release')
+    observations = reader.observe(release, env)
+    previous = {}
+    for obs in observations:
+        receipt = reader.receipts.read(env, obs.unit, operation.op_id)
+        if receipt is not None:
+            require(previously_bound and receipt.status is TerminalStatus.PROMOTED
+                    and receipt.release == release.ref and receipt.environment is env,
+                    'conflicting terminal result for operation')
+            previous[obs.unit] = receipt
+
+    # Evaluate holds conservatively. Only our own durable, matching plan can explain
+    # WRITE_IN_PROGRESS and the old-or-candidate ECR value across a process restart.
+    admission = []
+    for obs in observations:
+        states, stable = [], []
+        for state, seen in zip(obs.states, obs.stable, strict=True):
+            if state.held:
+                require(previously_bound and state.hold.cause is HoldCause.WRITE_IN_PROGRESS
+                        and state.hold.operation == operation.op_id and state.hold.pending == release.ref
+                        and seen.digest in (state.digest, release.image(state.artifact).digest),
+                        'destination contains a foreign hold or an unexpected stable')
+                states.append(replace(state, hold=None))
+                stable.append(replace(seen, digest=state.digest))
+            else:
+                states.append(state)
+                stable.append(seen)
+        admission.append(replace(obs, states=tuple(states), stable=tuple(stable)))
+    decision = rules.evaluate(release, approval, tuple(admission), policies.promotion(env),
+                              policies.accepted_producers(), policies.quarantined(), clock.now(),
+                              requested=release.ref)
+    if decision.status is Eligibility.CURRENT:
+        require(previously_bound and len(previous) == len(release.units),
+                'current destination belongs to another operation')
+        copy_and_verify(read_only=True)
+        return reader.proven(release, env, (operation.op_id,) * len(release.units))
+    require(decision.status is Eligibility.ELIGIBLE,
+            'HOM policy refused release ' + ', '.join(str(r) for r in decision.reasons))
+    bind_plan()
+    copy_and_verify(read_only=False)
+
+    # Release-wide barriers: all holds, all registry writes, all independent reads.
+    for obs in observations:
+        for old, held in zip(obs.states, rules.holds_for(operation, obs, release=release), strict=True):
+            if old != held:
+                writer.states.write(held)
+            require(reader.states.read(env, old.artifact) == held, 'destination hold read-back differs')
+    for image in release.images:
+        if reader.registry.read_stable(env, image.artifact).digest != image.digest:
+            writer.registry.write_stable(env, image)
+    after = reader.observe(release, env)
+    require(all(stable.digest == release.image(stable.artifact).digest
+                for obs in after for stable in obs.stable), 'stable read-back differs from approved digest')
+    receipts = tuple(rules.receipt_from_read_back(operation, release, obs.unit, obs.stable,
+                                                   clock.now(), existing=previous.get(obs.unit))
+                     for obs in after)
+    for receipt in receipts:
+        writer.receipts.create(receipt)
+        require(reader.receipts.read(env, receipt.unit, operation.op_id) == receipt,
+                'terminal receipt read-back differs')
+    final = []
+    for obs, receipt in zip(after, receipts, strict=True):
+        event = DerivedEvidence(receipt.evidence, obs.unit, operation.op_id, env,
+                                release.ref, receipt.completed_at)
+        writer.receipts.record(event)
+        evidence = reader.receipts.evidence(env, obs.unit, operation.op_id)
+        final.extend(rules.states_after_success(operation, release, obs, receipt=receipt, evidence=evidence))
+    for state in final:
+        writer.states.write(state)
+    return reader.proven(release, env, (operation.op_id,) * len(release.units))

@@ -1,0 +1,23 @@
+# Eclipse Temurin jdk-21.0.13+9 (GA, 2026-10-22T08:58:06Z), the official Linux HotSpot builds of the alternative route of java21.
+# The same OpenJDK update (21.0.13) as Wolfi's openjdk-21 and openjdk-21-jre 21.0.13.0.3-r0 in the stable java21 images.
+# Read on 2026-11-19 from https://api.adoptium.net/v3/assets/feature_releases/21/ga (binaries[].package.checksum);
+# each JDK value is also the content of <tarball>.sha256.txt. verify-release.sh checked each tarball against
+# sig/<tarball>.sig with the key of keys/PINNED. See README.md.
+#
+# "signer" is the primary fingerprint that signed each tarball. "tarball" lines must equal the official checksum of
+# the file. "signature" lines are the SHA-256 of sig/<tarball>.sig, the signature that verify-release.sh checked.
+# "file" lines are the SHA-256 of files inside each checked JDK tarball; the recipe checks them again when it builds.
+version 21.0.13+9
+signer 3B04D753C9050D9A5D343F39843C48A565F8F04B
+tarball OpenJDK21U-jdk_x64_linux_hotspot_21.0.13_9.tar.gz d7f5d5cf865a2902b70ff549b97586a7d3f234e016f041ab447ea740c7d66d1c
+tarball OpenJDK21U-jdk_aarch64_linux_hotspot_21.0.13_9.tar.gz e3522e707fc7dbe2a72c30746b1e7068301a0213ecd213d4491f35a14eb55578
+signature OpenJDK21U-jdk_x64_linux_hotspot_21.0.13_9.tar.gz 9033070d11b972570405554d42b2108583c05aae3bd4f4aabeceec69533976b7
+signature OpenJDK21U-jdk_aarch64_linux_hotspot_21.0.13_9.tar.gz 1b4ee060f8be2ccf8931ff27b19d34e73a959c923de7229a7a16addea6e9f9aa
+file x86_64 jdk bin/java 9cad3f2620d3ef2ed10b26f922af7e773d54fdaa05f615d6d6df014f3fec4155
+file x86_64 jdk bin/javac 2cc288a26beebc50ca7cd924847dffbfb38ef3314e105bba6d4ebce03a0bcb6b
+file x86_64 jdk lib/server/libjvm.so b1a6a98962406718a491922ea6a3f8d898ea7c4a9ebe814a7963defc61ce62b2
+file x86_64 jdk lib/modules a5fd7c311fbd96adcbd43757dbb94461e14df353b6ae9f5c029c45805a39782c
+file aarch64 jdk bin/java 2e4c2fdce6f45af4e637564128a66a03ceeb539971df3ffec791a9588552de67
+file aarch64 jdk bin/javac 7ccf5005d7a2ffd7231fa166f52edf5fb89775ab544e3344c8b5c7da872cefb4
+file aarch64 jdk lib/server/libjvm.so 2cddf2440aed186ba6e9094b0899a2777c27afe805889949a4ed6068bc96c161
+file aarch64 jdk lib/modules 8ab9bc9ad7b29168c91144c17c3402f8d798f12fca11664fde296da541ff6fe0

@@ -1,0 +1,8 @@
+# The Adoptium key that signs the Temurin binaries: primary fingerprint, SHA-256 of the armored file, file name.
+# Nothing else is imported and no key server is asked.
+#
+# Fingerprint: https://adoptium.net/installation/gpg-verification (read on 2026-11-19), "using RSA key ...".
+# Key file: https://packages.adoptium.net/artifactory/api/gpg/key/public, the key that
+#   https://adoptium.net/installation/linux names; read on 2026-11-19, the same primary key and subkey as the copy
+#   of keyserver.ubuntu.com that the verification page names.
+3B04D753C9050D9A5D343F39843C48A565F8F04B a46d5d3ab75c3c86dddf1bfd2957a067a24b1c6b2d2ed2bc69294bf970c5160b 3B04D753C9050D9A5D343F39843C48A565F8F04B.asc

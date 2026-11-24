@@ -13,6 +13,9 @@ It fails when:
 - a workflow of the inventory no longer obtains the token, or one that obtains it is not listed;
 - a job that obtains the token in a workflow of the group is not in the group;
 - a job that obtains the token in a workflow listed outside the group is in the group;
+- a job that obtains the token in a workflow listed as a reader outside the group is in the group, or
+  is in no group of its own (#210, D15: a reader outside the group has its own group, never cancelled
+  in progress; that it never cancels is held by the contract test of each such workflow);
 - a workflow has no top-level ``permissions``, or mentions the token in a form the YAML subset of
   these tests cannot read, or two files have the same name (fail-closed);
 - the inventory is not stated exactly once, inside the one §10.6, as lists of names.
@@ -26,6 +29,10 @@ workflow must set top-level ``permissions``, because the documentation read does
 default access of ``id-token``. Whole-line comments are not read.
 
 A job is in a group when its own ``concurrency`` or the workflow's names it.
+
+The readers outside the group (amendment of 2026-11-19, #210, owner decision D15) read only the
+create-once release record and immutable digests, so §10.6 does not serialize them with the writers.
+This test checks only where their jobs are; that they read only is held by their own code and tests.
 
 What it does not cover:
 - the scopes where the workflows outside the group write (the conformance buckets and repository,
@@ -52,6 +59,7 @@ INVENTORY = re.compile(
     r'Inventário dos workflows com `id-token: write` \([0-9]{4}-[0-9]{2}-[0-9]{2}\): '
     r'no grupo `(?P<group>[^`]+)` \(escritores gerenciados do destino\): (?P<inside>[^.]+)\. '
     r'Leitores no grupo \([^)]*\): (?P<readers>[^.]+)\. '
+    r'Leitores fora do grupo \([^)]*\): (?P<outside_readers>[^.]+)\. '
     r'\*\*Fora\*\* do grupo: (?P<outside>[^—]+?) — ')
 NAMES = re.compile(r'`[a-z0-9][a-z0-9-]*`(?:(?:, | e )`[a-z0-9][a-z0-9-]*`)*')
 # The inventory of 2026-11-08 as §10.6 states it; it only guards the reading of the text.
@@ -59,16 +67,21 @@ NAMES = re.compile(r'`[a-z0-9][a-z0-9-]*`(?:(?:, | e )`[a-z0-9][a-z0-9-]*`)*')
 # 2026-11-11 (#124): they are in the group like a writer, and listed apart because they write nothing.
 # The amendment of 2026-11-13 (#158) adds health-collect-dev, whose identity can write: it reads
 # only by its code and its tests (the guard of AWS operations), not by IAM.
+# The amendment of 2026-11-19 (#210, D15) adds the readers outside the group: consumer-smoke-dev.
+# The amendment of 2026-11-20 (#219, D20 and D51) adds a writer: approve-policy-dev.
+# The retirement of 2026-11-23 (#219, slice 1b-2) takes a writer out: approve-dev, the approval given by a person.
 STATED = ('factory-v2-destination-DEV',
-          ('promote-dev', 'release-register-dev', 'sign-dev', 'build-scan-publish-dev', 'approve-dev'),
+          ('promote-dev', 'release-register-dev', 'sign-dev', 'build-scan-publish-dev', 'approve-policy-dev'),
           ('ki08-s3-conformance', 'ki10-ecr-conformance', 'ki11-ecr-model-conformance'),
-          ('inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev'))
+          ('inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev'),
+          ('consumer-smoke-dev',))
 
 
 def contract_inventory(text):
-    """(group, inside, outside, readers) as §10.6 states them, each list in the order of the text.
-    The inventory must be stated exactly once, inside §10.6, and each list must hold names only.
-    ``inside`` are the managed writers and ``readers`` the read-only workflows, both in the group."""
+    """(group, inside, outside, readers, outside_readers) as §10.6 states them, each list in the order of
+    the text. The inventory must be stated exactly once, inside §10.6, and each list must hold names only.
+    ``inside`` are the managed writers and ``readers`` the read-only workflows, both in the group;
+    ``outside_readers`` read only and are outside it, each in a group of its own."""
     sections = SECTION.findall(text)
     if len(sections) != 1:
         raise AssertionError(f'CL-09 must have one §10.6, found {len(sections)}')
@@ -76,12 +89,12 @@ def contract_inventory(text):
     if len(found) != 1 or found[0].group(0) not in sections[0]:
         raise AssertionError(f'§10.6 must state the inventory once, found {len(found)} in the contract')
     lists = []
-    for part in ('inside', 'outside', 'readers'):
+    for part in ('inside', 'outside', 'readers', 'outside_readers'):
         segment = found[0][part]
         if NAMES.fullmatch(segment) is None:
             raise AssertionError(f'the {part} list of §10.6 is not a list of names: {segment!r}')
         lists.append(re.findall(r'`([^`]+)`', segment))
-    return found[0]['group'], lists[0], lists[1], lists[2]
+    return found[0]['group'], lists[0], lists[1], lists[2], lists[3]
 
 
 def _code(text):
@@ -140,10 +153,10 @@ def workflow_writers(directory):
 
 def inventory_problems(directory, contract_text):
     """Everything that keeps the workflows of the directory from matching the §10.6 inventory."""
-    group, writers_listed, outside, readers = contract_inventory(contract_text)
+    group, writers_listed, outside, readers, outside_readers = contract_inventory(contract_text)
     inside = writers_listed + readers   # both lists are in the group
     writers, problems = workflow_writers(directory)
-    listed = set(inside) | set(outside)
+    listed = set(inside) | set(outside) | set(outside_readers)
     problems += [f'{name}: listed in §10.6, but no workflow of that name obtains the token'
                  for name in sorted(listed - set(writers))]
     problems += [f'{name}: obtains the token, but is not listed in §10.6' for name in sorted(set(writers) - listed)]
@@ -153,14 +166,21 @@ def inventory_problems(directory, contract_text):
     for name in sorted(set(writers) & set(outside)):
         problems += [f'{name}: job {job} is in the group {group}, but §10.6 lists it outside'
                      for job, groups in sorted(writers[name].items()) if group in groups]
+    for name in sorted(set(writers) & set(outside_readers)):
+        for job, groups in sorted(writers[name].items()):
+            if group in groups:
+                problems.append(f'{name}: job {job} is in the group {group}, but §10.6 lists it as a reader outside it')
+            elif not groups:
+                problems.append(f'{name}: job {job} is a reader outside the group without a group of its own')
     return problems
 
 
 class ContractInventoryTests(unittest.TestCase):
     def test_the_contract_states_the_inventory_once_in_10_6(self):
-        group, inside, outside, readers = contract_inventory(CONTRACT.read_text(encoding='utf-8'))
-        self.assertEqual((group, tuple(inside), tuple(outside), tuple(readers)), STATED)
-        self.assertFalse(set(inside) & set(outside) or set(inside) & set(readers) or set(outside) & set(readers))
+        group, *lists = contract_inventory(CONTRACT.read_text(encoding='utf-8'))
+        self.assertEqual((group, *map(tuple, lists)), STATED)
+        names = [name for names in lists for name in names]
+        self.assertEqual(len(names), len(set(names)), 'a workflow is in two lists of §10.6')
 
     def test_an_inventory_not_stated_once_in_the_one_10_6_is_refused(self):
         text = CONTRACT.read_text(encoding='utf-8')
@@ -202,11 +222,11 @@ class WorkflowInventoryTests(unittest.TestCase):
     def test_the_workflows_of_this_commit_match_the_inventory(self):
         self.assertEqual(inventory_problems(WORKFLOWS, self.contract), [])
         writers, _ = workflow_writers(WORKFLOWS)
-        _, inside, outside, readers = contract_inventory(self.contract)
-        self.assertEqual(sorted(writers), sorted(inside + outside + readers))
+        _, inside, outside, readers, outside_readers = contract_inventory(self.contract)
+        self.assertEqual(sorted(writers), sorted(inside + outside + readers + outside_readers))
         self.assertEqual({job for jobs in writers.values() for job in jobs},
-                         {'promote-dev', 'register-release', 'sign', 'publish', 'approve-dev', 'conformance',
-                          'inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev'})
+                         {'promote-dev', 'register-release', 'sign', 'publish', 'approve-policy-dev', 'conformance',
+                          'inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev', 'smoke'})
 
     def test_a_listed_writer_that_disappears_fails(self):
         (self.copy / 'sign-dev.yml').unlink()
@@ -240,10 +260,10 @@ class WorkflowInventoryTests(unittest.TestCase):
                 self.fresh()
                 self.edit('release-register-dev.yml', old, new)
                 self.assertEqual(self.problems(), [])
-                self.edit('approve-dev.yml', old, new)
-                self.edit('approve-dev.yml', '    concurrency:\n      group: factory-v2-destination-DEV\n', '')
+                self.edit('approve-policy-dev.yml', old, new)
+                self.edit('approve-policy-dev.yml', '    concurrency:\n      group: factory-v2-destination-DEV\n', '')
                 self.assertEqual(self.problems(),
-                                 ['approve-dev: job approve-dev obtains the token outside the group '
+                                 ['approve-policy-dev: job approve-policy-dev obtains the token outside the group '
                                   'factory-v2-destination-DEV'])
 
     def test_a_workflow_level_grant_reaches_a_job_that_does_not_ask_for_it(self):
@@ -299,6 +319,42 @@ class WorkflowInventoryTests(unittest.TestCase):
         self.assertEqual(self.problems(), ['ki11-ecr-model-conformance: job conformance is in the group '
                                            'factory-v2-destination-DEV, but §10.6 lists it outside'])
 
+    def test_a_reader_outside_the_group_that_joins_it_fails(self):
+        # #210, D15: consumer-smoke-dev has a group of its own, outside the destination group.
+        self.edit('consumer-smoke-dev.yml', '  group: factory-v2-consumer-smoke-DEV\n', '  group: factory-v2-destination-DEV\n')
+        self.assertEqual(self.problems(), ['consumer-smoke-dev: job smoke is in the group factory-v2-destination-DEV, '
+                                           'but §10.6 lists it as a reader outside it'])
+
+    def test_a_reader_outside_the_group_without_a_group_of_its_own_fails(self):
+        self.edit('consumer-smoke-dev.yml', 'concurrency:\n  group: factory-v2-consumer-smoke-DEV\n'
+                  '  cancel-in-progress: false\n  queue: max\n', '')
+        self.assertEqual(self.problems(), ['consumer-smoke-dev: job smoke is a reader outside the group without a '
+                                           'group of its own'])
+
+    def test_a_job_level_group_of_its_own_also_counts_for_a_reader_outside(self):
+        self.edit('consumer-smoke-dev.yml', 'concurrency:\n  group: factory-v2-consumer-smoke-DEV\n'
+                  '  cancel-in-progress: false\n  queue: max\n', '')
+        self.edit('consumer-smoke-dev.yml', '    runs-on: ${{ matrix.runner }}\n',
+                  '    runs-on: ${{ matrix.runner }}\n    concurrency:\n      group: factory-v2-consumer-smoke-DEV\n')
+        self.assertEqual(self.problems(), [])
+
+    def test_the_consumer_smoke_unlisted_or_listed_in_the_group_fails(self):
+        # Counter-proof 9 of the request of #210: the workflow is in §10.6 as a reader outside the group.
+        listed = 'Leitores fora do grupo ('
+        sentence = INVENTORY.search(self.contract).group(0)
+        self.assertEqual(sentence.count('`consumer-smoke-dev`. **Fora**'), 1)
+        unlisted = self.contract.replace('`consumer-smoke-dev`. **Fora**', '`synthetic-reader`. **Fora**', 1)
+        self.contract = unlisted
+        self.assertEqual(self.problems(), ['synthetic-reader: listed in §10.6, but no workflow of that name obtains '
+                                           'the token', 'consumer-smoke-dev: obtains the token, but is not listed in §10.6'])
+        self.contract = CONTRACT.read_text(encoding='utf-8').replace(
+            '`independent-read-dev` e `cycle-observe-dev`.', '`independent-read-dev`, `cycle-observe-dev` e '
+            '`consumer-smoke-dev`.', 1).replace('`consumer-smoke-dev`. **Fora**', '`synthetic-reader`. **Fora**', 1)
+        self.assertIn(listed, self.contract)
+        self.assertEqual(self.problems(), ['synthetic-reader: listed in §10.6, but no workflow of that name obtains '
+                                           'the token', 'consumer-smoke-dev: job smoke obtains the token outside the '
+                                           'group factory-v2-destination-DEV'])
+
     def test_a_contract_that_moves_a_workflow_fails_until_the_workflows_follow(self):
         self.contract = self.contract.replace('`sign-dev`, ', '', 1).replace(
             '`ki08-s3-conformance`, ', '`ki08-s3-conformance`, `sign-dev`, ', 1)
@@ -317,10 +373,10 @@ class WorkflowInventoryTests(unittest.TestCase):
                         problems)
 
     def test_the_same_name_twice_fails(self):
-        shutil.copy(self.copy / 'ci.yml', self.copy / 'approve-dev.yaml')
-        self.assertEqual(self.problems(), ['approve-dev.yml: same workflow name as approve-dev.yaml',
-                                           'approve-dev: listed in §10.6, but no workflow of that name obtains '
-                                           'the token'])
+        shutil.copy(self.copy / 'ci.yml', self.copy / 'approve-policy-dev.yaml')
+        self.assertEqual(self.problems(), ['approve-policy-dev.yml: same workflow name as approve-policy-dev.yaml',
+                                           'approve-policy-dev: listed in §10.6, but no workflow of that name '
+                                           'obtains the token'])
 
     def test_comments_other_files_folders_and_workflows_without_the_token_are_not_writers(self):
         self.edit('ci.yml', 'permissions:\n  contents: read\n', 'permissions:\n  contents: read\n  # id-token: write\n')
