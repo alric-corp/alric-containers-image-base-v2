@@ -105,7 +105,8 @@ class CopiesAreTheClientOf139Tests(unittest.TestCase):
                     calls += 1
                     self.assertNotIn('||', line, name)
                     self.assertNotIn(';', line, name)
-        self.assertEqual(calls, 5)  # register 2, ki08 1, ki10 1, ki11 1 (approve 1 until #219, slice 1b-2)
+        # register 3 (the S3 records preflight of #237 is the third), ki08 1, ki10 1, ki11 1 (approve 1 until #219, slice 1b-2)
+        self.assertEqual(calls, 6)
 
 
 class EveryCopyRetriesTests(unittest.TestCase):
