@@ -204,5 +204,5 @@ Interface:
    - `--trust-commit` é o commit base protegido do PR, e o chamador confere que é esse commit;
    - a árvore candidata é a do PR (`candidate_root`);
    - o código do gerador executado é o do commit de confiança, não o do candidato. Um candidato que altera o gerador já cai em `STRUCTURAL_CHANGE_REVIEW_REQUIRED`, mas só o código confiável garante essa recusa;
-   - o verificador da #218 compara `artifacts[].sha256` e `release_lock.lock_sha256` com os blobs do PR.
+   - o verificador da #218 compara `artifacts[].sha256` e `release_lock.lock_sha256` com os blobs do PR. Esses dois são determinísticos entre ambientes. O `provenance_report` também registra as versões do GnuPG que verificaram a assinatura (`signature_verifier.gnupg_versions`), então o `provenance_sha256` só se repete no mesmo ambiente e não serve para essa comparação.
 4. **ELIGIBLE não é PASS de TRUST, SCAN ou veredito D41.** Esses gates continuam em `downstream_gates_required` até o build e a publicação os executarem.

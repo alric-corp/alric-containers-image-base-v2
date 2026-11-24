@@ -949,6 +949,21 @@ class AdversarialAndSecurityGateTests(TrustFixtureCase):
                 with self.assertRaises(RecipeGenerationError) as ctx:
                     self.eligible(payload)  # type: ignore[arg-type]
                 self.assertIn(ctx.exception.code, ("MALFORMED_INPUT", "INVALID_VERSION"))
+        # The version that selects the release directory cannot leave the unit's directory.
+        # "v24.22.3/../v24.22.3" exists on disk: only the format rule stops it, not a missing PINS.
+        for bad_version in ("v24.22.3/../v24.22.3", "v/../../keys", "../v24.22.3", "24.22", "v24.22.3/..",
+                            "24.22.3 "):
+            with self.subTest(version=bad_version):
+                with self.assertRaises(RecipeGenerationError) as ctx_version:
+                    resolve_node_release_from_evidence(repo_root=self.ok_repo, trust=self.trust_ok,
+                                                       version=bad_version)
+                self.assertEqual(ctx_version.exception.code, "MALFORMED_INPUT")
+                self.assertIn("is not x.y.z", ctx_version.exception.message)
+        self.assertEqual(
+            resolve_node_release_from_evidence(repo_root=self.ok_repo, trust=self.trust_ok,
+                                               version="24.22.3").upstream_version,
+            "24.22.3",
+        )
 
     def test_malformed_urls_are_structured_refusals(self) -> None:
         # Codex P3: urlsplit/port errors become UNAUTHORIZED_URL, in generate_recipe and in the contract.

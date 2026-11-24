@@ -425,7 +425,10 @@ def resolve_node_release_from_evidence(
     if version is None:
         version_dir = _latest_release_dir(unit_dir)
     else:
-        version_dir = unit_dir / (version if version.startswith("v") else f"v{version}")
+        dir_name = version if isinstance(version, str) and version.startswith("v") else f"v{version}"
+        if not _SEMVER_DIR_RE.fullmatch(dir_name):
+            raise RecipeGenerationError("MALFORMED_INPUT", f"version '{version}' is not x.y.z")
+        version_dir = unit_dir / dir_name
 
     pins_data = _parse_pins_file(version_dir / "PINS")
     resolved_version = pins_data["version"]
