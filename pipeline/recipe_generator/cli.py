@@ -4,6 +4,8 @@ Produces a deterministic, fail-closed mechanical update contract payload from ve
 without modifying workflows and without a second PR integrator. Trust comes only from ``--trust-commit``:
 the caller (#218) passes the base commit of the protected branch and checks that it is that commit; the
 generator reads keys, verifier, templates and approved evidence from it and records it in the contract.
+Exit code 0 and ELIGIBLE mean "consistent with the trust commit the caller gave" (trust_binding
+CALLER_ASSERTED), never authority to emit a mechanical PR by themselves.
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ if not __package__:
 
 from .models import (
     GENERATOR_VERSION,
+    TRUST_BINDING,
     CanonicalReleaseDefinition,
     GenerationResult,
     RecipeGenerationError,
@@ -73,6 +76,9 @@ def prepare_mechanical_pr_contract(
         "upstream_version": version,
         "d21_window_independent": True,
         "trust_commit": trust.trust_commit if isinstance(trust, TrustPolicy) else None,
+        # The generator never proves that trust_commit is the protected base; only the consumer's
+        # wrapper (#218) binds it, and only that wrapper's output counts as mechanical eligibility.
+        "trust_binding": TRUST_BINDING,
         "candidate_tree_checked": candidate_root is not None,
         "eligibility": result.eligibility.to_dict(),
     }

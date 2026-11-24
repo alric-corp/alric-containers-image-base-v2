@@ -48,7 +48,7 @@ from .models import (
     sha256_hex,
 )
 from .pins_checker import format_pins_text, verify_recipe_pins
-from .resolver import compare_candidate_tree, parse_pinned_file
+from .resolver import PACKAGE_REPO_DIR, compare_candidate_tree, parse_pinned_file
 
 _SEMVER_RE = re.compile(r"\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -422,12 +422,61 @@ def _d41_evidence(
     return approved.sha256
 
 
+_WOLFI_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9._+-]*\Z")
+_WOLFI_VERSION_RE = re.compile(r"\A[0-9][0-9A-Za-z._]*-r[0-9]+\Z")
+_APK_CHECKSUM_RE = re.compile(r"\AQ1[A-Za-z0-9+/]{27}=\Z")
+D46_ALGORITHM = "d46_non_regression"
+
+
+def _d46_baseline(baseline: Any, unit_policy: dict[str, Any], melange_archs: tuple[str, ...]) -> set[str]:
+    """Identity of the Wolfi side (P2-1 of 7123095214): every package named, versioned and pinned to its
+    APKINDEX entry per architecture; the first is the unit's own Wolfi package. Returns the fixed CVEs."""
+    if not isinstance(baseline, dict) or set(baseline) != {"packages", "fixed_cves", "empty_reason"}:
+        raise _Hold("D46_EVIDENCE_MALFORMED", "D46 baseline must have exactly packages, fixed_cves, empty_reason")
+    packages = baseline["packages"]
+    if not isinstance(packages, list) or not packages:
+        raise _Hold("D46_BASELINE_UNIDENTIFIED", "D46 baseline names no Wolfi package in use")
+    names = []
+    for idx, pkg in enumerate(packages):
+        if not isinstance(pkg, dict) or set(pkg) != {"name", "version", "origin", "apkindex"}:
+            raise _Hold("D46_BASELINE_UNIDENTIFIED", f"baseline package {idx} must have name, version, origin, apkindex")
+        if not (isinstance(pkg["name"], str) and _WOLFI_NAME_RE.fullmatch(pkg["name"])
+                and isinstance(pkg["origin"], str) and _WOLFI_NAME_RE.fullmatch(pkg["origin"])
+                and isinstance(pkg["version"], str) and _WOLFI_VERSION_RE.fullmatch(pkg["version"])):
+            raise _Hold("D46_BASELINE_UNIDENTIFIED", f"baseline package {idx} has no valid name, origin or version")
+        index = pkg["apkindex"]
+        if not isinstance(index, dict) or set(index) != set(melange_archs) or any(
+            not isinstance(entry, dict) or set(entry) != {"checksum", "index_sha256"}
+            or not isinstance(entry["checksum"], str) or not _APK_CHECKSUM_RE.fullmatch(entry["checksum"])
+            or not isinstance(entry["index_sha256"], str) or not _SHA256_RE.fullmatch(entry["index_sha256"])
+            for entry in index.values()
+        ):
+            raise _Hold("D46_BASELINE_UNIDENTIFIED",
+                        f"baseline package {pkg['name']} is not pinned to its APKINDEX entry on {list(melange_archs)}")
+        names.append(pkg["name"])
+    if len(set(names)) != len(names):
+        raise _Hold("D46_BASELINE_UNIDENTIFIED", "baseline lists a package twice")
+    own = f"{unit_policy['wolfi_package_prefix']}-{unit_policy['major']}"
+    if names[0] != own:
+        raise _Hold("D46_BASELINE_UNIDENTIFIED", f"baseline starts with {names[0]}, not the unit's Wolfi package {own}")
+    fixed = baseline["fixed_cves"]
+    if not isinstance(fixed, list) or any(not isinstance(c, str) or not _CVE_RE.fullmatch(c) for c in fixed):
+        raise _Hold("D46_EVIDENCE_MALFORMED", "D46 CVE lists must hold CVE identifiers only")
+    reason = baseline["empty_reason"]
+    if not fixed and not (isinstance(reason, str) and reason.strip()):
+        raise _Hold("D46_BASELINE_UNIDENTIFIED", "an empty list of Wolfi fixes needs an explicit empty_reason")
+    if fixed and reason is not None:
+        raise _Hold("D46_EVIDENCE_MALFORMED", "empty_reason must be null when the baseline has fixes")
+    return set(fixed)
+
+
 def _d46_evidence(
     definition: CanonicalReleaseDefinition,
     trust: TrustPolicy,
     required_archs: tuple[str, ...],
+    unit_policy: dict[str, Any],
 ) -> str:
-    """D46: approved non-regression evidence bound to this release; a lost CVE fix is HOLD."""
+    """D46: approved non-regression evidence bound to this release and to the Wolfi packages in use."""
     approved = trust.approved_non_regression
     if approved is None:
         raise _Hold(
@@ -440,13 +489,17 @@ def _d46_evidence(
             "the candidate's D46 evidence is absent or not the approved one",
         )
     doc = _closed_json(approved.content, "approved D46 evidence", "D46_EVIDENCE_MALFORMED")
-    expected_keys = {"schema_version", "unit", "upstream_version", "subjects", "baseline",
-                     "candidate_fixed_cves", "unfixed_known_cves"}
-    if not isinstance(doc, dict) or set(doc) != expected_keys or doc.get("schema_version") != 1:
-        raise _Hold("D46_EVIDENCE_MALFORMED", f"D46 evidence must have exactly {sorted(expected_keys)}")
-    baseline = doc["baseline"]
-    if not isinstance(baseline, dict) or set(baseline) != {"package", "version", "fixed_cves"}:
-        raise _Hold("D46_EVIDENCE_MALFORMED", "D46 baseline must have exactly package, version, fixed_cves")
+    expected_keys = {"schema_version", "unit", "upstream_version", "subjects", "algorithm",
+                     "sources_manifest_sha256", "baseline", "candidate_fixed_cves", "unfixed_known_cves"}
+    if not isinstance(doc, dict) or set(doc) != expected_keys or doc.get("schema_version") != 2:
+        raise _Hold("D46_EVIDENCE_MALFORMED", f"D46 evidence (schema 2) must have exactly {sorted(expected_keys)}")
+    algorithm = doc["algorithm"]
+    if (not isinstance(algorithm, dict) or set(algorithm) != {"name", "version"}
+            or algorithm["name"] != D46_ALGORITHM or not isinstance(algorithm["version"], str)
+            or not algorithm["version"].strip()):
+        raise _Hold("D46_EVIDENCE_MALFORMED", f"D46 evidence must name the {D46_ALGORITHM} algorithm and its version")
+    if not isinstance(doc["sources_manifest_sha256"], str) or not _SHA256_RE.fullmatch(doc["sources_manifest_sha256"]):
+        raise _Hold("D46_EVIDENCE_MALFORMED", "D46 evidence must carry the SHA-256 of its sources manifest")
     expected_subjects = {arch: definition.architectures[arch].binary_sha256 for arch in required_archs}
     if (
         doc["unit"] != definition.unit
@@ -454,11 +507,13 @@ def _d46_evidence(
         or doc["subjects"] != expected_subjects
     ):
         raise _Hold("D46_EVIDENCE_NOT_BOUND", "D46 evidence is not bound to this unit, version and bin/node hashes")
-    lists = (baseline["fixed_cves"], doc["candidate_fixed_cves"], doc["unfixed_known_cves"])
+    melange_archs = tuple(trust.origins["architecture_mapping"][a]["melange_arch"] for a in required_archs)
+    baseline_cves = _d46_baseline(doc["baseline"], unit_policy, melange_archs)
+    lists = (doc["candidate_fixed_cves"], doc["unfixed_known_cves"])
     for cves in lists:
         if not isinstance(cves, list) or any(not isinstance(c, str) or not _CVE_RE.fullmatch(c) for c in cves):
             raise _Hold("D46_EVIDENCE_MALFORMED", "D46 CVE lists must hold CVE identifiers only")
-    baseline_cves, candidate_cves, unfixed_cves = (set(cves) for cves in lists)
+    candidate_cves, unfixed_cves = (set(cves) for cves in lists)
     regressed = (baseline_cves - candidate_cves) | (baseline_cves & unfixed_cves)
     if regressed:
         raise _Hold(
@@ -466,6 +521,22 @@ def _d46_evidence(
             f"D46 non-regression failure: candidate version loses CVE fix(es) {sorted(regressed)}",
         )
     return approved.sha256
+
+
+def _running_code_divergence(trust: TrustPolicy) -> list[str]:
+    """Generator Python files whose bytes differ between the code running now and the trust commit.
+
+    Templates and the origins policy are read from the trust commit, so only executable code is compared.
+    It shows which code ran; it is no binding of the trust commit itself, which stays with the caller.
+    """
+    package_dir = Path(__file__).resolve().parent
+    running = {
+        f"{PACKAGE_REPO_DIR}/{path.relative_to(package_dir).as_posix()}": sha256_hex(path.read_bytes())
+        for path in sorted(package_dir.rglob("*.py"))
+        if "__pycache__" not in path.parts
+    }
+    trusted = {path: digest for path, digest in trust.package_files if path.endswith(".py")}
+    return sorted(path for path in set(running) | set(trusted) if running.get(path) != trusted.get(path))
 
 
 def generate_recipe(
@@ -498,7 +569,15 @@ def generate_recipe(
     origins = trust.origins
     gates: dict[str, str] = {name: GATE_DOWNSTREAM for name in DOWNSTREAM_GATES}
     gates["TRUST_ROOT"] = GATE_PASS
-    holds: list[tuple[str, str, str]] = []  # (gate, code, detail)
+    divergent = _running_code_divergence(trust)
+    if divergent:
+        gates["GENERATOR_CODE"] = GATE_HOLD
+        holds_code = ("GENERATOR_CODE", "GENERATOR_CODE_NOT_FROM_TRUST",
+                      f"the running generator differs from the trust commit in {divergent}")
+    else:
+        gates["GENERATOR_CODE"] = GATE_PASS
+        holds_code = None
+    holds: list[tuple[str, str, str]] = [] if holds_code is None else [holds_code]  # (gate, code, detail)
 
     # 1. Gate enforcement check: never allow bypassing TRUST, SCAN, D41, or D46.
     gate_policy = definition.gate_policy
@@ -841,7 +920,7 @@ def generate_recipe(
     coverage_sha = definition.coverage_metadata.assessment_sha256 or ""
     for gate_name, check in (
         ("D41_EVIDENCE", lambda: _d41_evidence(definition, trust, family_policy, required_archs)),
-        ("D46_NON_REGRESSION", lambda: _d46_evidence(definition, trust, required_archs)),
+        ("D46_NON_REGRESSION", lambda: _d46_evidence(definition, trust, required_archs, unit_policy)),
     ):
         try:
             approved_sha = check()
@@ -1006,7 +1085,6 @@ def generate_recipe(
         "trust_commit": trust.trust_commit,
         "signer_fingerprint": verified_signer,
         "manifest_sha256": actual_manifest_sha,
-        "signature_sha256": actual_sig_sha,
         "coverage_assessment_sha256": coverage_sha,
         "architectures": arch_lock,
         "melange_yaml_sha256": melange_sha256,
@@ -1055,7 +1133,8 @@ def generate_recipe(
         "verified_signer": verified_signer,
         "signature_verifier": verification.to_dict(),
         "manifest_sha256": actual_manifest_sha,
-        "signature_sha256": actual_sig_sha,
+        # A receipt of the signature bytes received, not an identity of the release (P3 of 7123095214).
+        "signature_receipt_sha256": actual_sig_sha,
         "coverage_assessment_sha256": coverage_sha,
         "architectures_verified": required_archs,
         "hash_sources": hash_sources,

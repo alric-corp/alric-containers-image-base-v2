@@ -147,11 +147,17 @@ def checkout_files() -> dict[str, bytes]:
     return files
 
 
-def write_tree(root: Path, files: dict[str, bytes]) -> Path:
+def write_tree(root: Path, files: dict[str, bytes], links: dict[str, str] | None = None) -> Path:
     for rel, data in files.items():
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+    for rel, link_target in (links or {}).items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():
+            target.unlink()
+        os.symlink(link_target, target)
     return root
 
 
@@ -166,19 +172,19 @@ class TrustRepos:
     def close(self) -> None:
         self._tmp.cleanup()
 
-    def commit(self, files: dict[str, bytes]) -> tuple[Path, str]:
+    def commit(self, files: dict[str, bytes], links: dict[str, str] | None = None) -> tuple[Path, str]:
         self._count += 1
         repo = self.base / f"trust-{self._count}"
         repo.mkdir()
         _git(repo, "init", "-q")
-        write_tree(repo, files)
+        write_tree(repo, files, links)
         _git(repo, "add", "-A")
         _git(repo, "commit", "-q", "--no-gpg-sign", "-m", "trust")
         return repo, _git(repo, "rev-parse", "HEAD").decode().strip()
 
-    def tree(self, files: dict[str, bytes]) -> Path:
+    def tree(self, files: dict[str, bytes], links: dict[str, str] | None = None) -> Path:
         self._count += 1
-        return write_tree(self.base / f"candidate-{self._count}", files)
+        return write_tree(self.base / f"candidate-{self._count}", files, links)
 
 
 def with_registry(files: dict[str, bytes], mutate) -> dict[str, bytes]:
@@ -217,14 +223,34 @@ def pins_binaries() -> dict[str, str]:
     return binaries
 
 
+def _test_apk_entry(name: str) -> dict:
+    """TEST-ONLY APKINDEX pin: the C: field format (Q1 + base64 SHA-1) over a made-up control segment."""
+    checksum = "Q1" + base64.b64encode(hashlib.sha1(f"test-{name}".encode()).digest()).decode()
+    return {arch: {"checksum": checksum, "index_sha256": hashlib.sha256(f"index-{arch}".encode()).hexdigest()}
+            for arch in ("x86_64", "aarch64")}
+
+
+def synthetic_baseline(**overrides) -> dict:
+    baseline = {
+        "packages": [{"name": "nodejs-24", "version": "24.22.3-r2", "origin": "nodejs-24",
+                      "apkindex": _test_apk_entry("nodejs-24")}],
+        "fixed_cves": ["CVE-2026-11111"],
+        "empty_reason": None,
+    }
+    baseline.update(overrides)
+    return baseline
+
+
 def synthetic_d46(**overrides) -> bytes:
-    """TEST-ONLY D46 evidence, bound to v24.22.3; it is not an assessment of the real release."""
+    """TEST-ONLY D46 evidence (schema 2), bound to v24.22.3; it is not an assessment of the real release."""
     doc = {
-        "schema_version": 1,
+        "schema_version": 2,
         "unit": "nodejs24",
         "upstream_version": "24.22.3",
         "subjects": pins_binaries(),
-        "baseline": {"package": "nodejs-24", "version": "24.22.3-r2", "fixed_cves": ["CVE-2026-11111"]},
+        "algorithm": {"name": "d46_non_regression", "version": "test"},
+        "sources_manifest_sha256": hashlib.sha256(b"test sources manifest").hexdigest(),
+        "baseline": synthetic_baseline(),
         "candidate_fixed_cves": ["CVE-2026-11111"],
         "unfixed_known_cves": [],
     }
@@ -1181,6 +1207,171 @@ class MechanicalPrContractAndCliTests(TrustFixtureCase):
         self.assertEqual(json.loads(no_trust.stdout)["reason_code"], "TRUST_ROOT_REQUIRED")
 
 
+class CodexRound2Tests(TrustFixtureCase):
+    """Findings of REVIEW_RESULT 7123095214 (Codex) on 4299a684, each with the reviewer's counter-proof."""
+
+    def run_cli(self, root: Path, repo: Path, commit: str, *extra: str) -> subprocess.CompletedProcess[str]:
+        args = [sys.executable, "-I", "-B", str(ROOT / "pipeline" / "recipe_generator" / "cli.py"),
+                "--repo-root", str(root), "--trust-git-dir", str(repo), "--trust-commit", commit,
+                "--unit", "nodejs24", "--format", "contract-json", *extra]
+        return subprocess.run(args, capture_output=True, text=True, timeout=120, check=False)
+
+    @requires_gnupg
+    def test_contract_says_the_trust_binding_is_only_asserted_by_the_caller(self) -> None:
+        contract = prepare_mechanical_pr_contract(self.def_ok, trust=self.trust_ok, candidate_root=self.ok_repo)
+        self.assertEqual(contract["eligibility"]["status"], "ELIGIBLE")
+        self.assertEqual(contract["trust_binding"], "CALLER_ASSERTED")
+        self.assertEqual(contract["provenance_report"]["trust_root"]["binding"], "CALLER_ASSERTED")
+        held = prepare_mechanical_pr_contract(self.def_real, trust=self.trust_real, candidate_root=ROOT)
+        self.assertEqual(held["trust_binding"], "CALLER_ASSERTED")
+
+    @requires_gnupg
+    def test_running_code_that_differs_from_the_trust_commit_is_hold(self) -> None:
+        # Codex P1-1 counter-proof: a local trust commit with an innocuous comment only in its renderer, and the
+        # original module run against it. Before: exit 0, ELIGIBLE, TRUST_ROOT and CANDIDATE_TREE PASS.
+        renderer = "pipeline/recipe_generator/renderer.py"
+        repo, commit = self.repos.commit(with_d46({**self.files, renderer: self.files[renderer] + b"\n# innocuous\n"}))
+        proc = self.run_cli(repo, repo, commit)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        eligibility = json.loads(proc.stdout)["eligibility"]
+        self.assertEqual(eligibility["status"], "HOLD")
+        self.assertEqual(eligibility["reason_code"], "GENERATOR_CODE_NOT_FROM_TRUST")
+        self.assertEqual(eligibility["gates"]["GENERATOR_CODE"], "HOLD")
+        self.assertEqual(eligibility["gates"]["CANDIDATE_TREE"], "PASS")
+        self.assertIn(renderer, eligibility["detail"])
+        # The same commit without the comment: the code that runs is the code of the trust commit.
+        repo_ok, commit_ok = self.repos.commit(with_d46(self.files))
+        ok = self.run_cli(repo_ok, repo_ok, commit_ok)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(json.loads(ok.stdout)["eligibility"]["gates"]["GENERATOR_CODE"], "PASS")
+
+    @requires_gnupg
+    def test_d46_baseline_must_identify_the_wolfi_packages_in_use(self) -> None:
+        pkg = synthetic_baseline()["packages"][0]
+        one_arch = {**pkg, "apkindex": {"x86_64": pkg["apkindex"]["x86_64"]}}
+        bad_checksum = {**pkg, "apkindex": {**pkg["apkindex"], "aarch64": {**pkg["apkindex"]["aarch64"],
+                                                                            "checksum": "sha1:abc"}}}
+        v1 = json.dumps({"schema_version": 1, "unit": "nodejs24", "upstream_version": "24.22.3",
+                         "subjects": pins_binaries(), "baseline": {"package": "", "version": "", "fixed_cves": []},
+                         "candidate_fixed_cves": [], "unfixed_known_cves": []}).encode()
+        cases = {
+            # Codex P2-1 counter-proof: baseline without identity and empty lists. Before: ELIGIBLE, D46 PASS.
+            "empty_identity": (synthetic_d46(baseline=synthetic_baseline(
+                packages=[{**pkg, "name": "", "version": ""}], fixed_cves=[]), candidate_fixed_cves=[]),
+                "D46_BASELINE_UNIDENTIFIED"),
+            "schema_1_empty_identity": (v1, "D46_EVIDENCE_MALFORMED"),
+            "no_package": (synthetic_d46(baseline=synthetic_baseline(packages=[])), "D46_BASELINE_UNIDENTIFIED"),
+            "other_unit_package": (synthetic_d46(baseline=synthetic_baseline(
+                packages=[{**pkg, "name": "nodejs-22", "origin": "nodejs-22"}])), "D46_BASELINE_UNIDENTIFIED"),
+            "version_without_release": (synthetic_d46(baseline=synthetic_baseline(
+                packages=[{**pkg, "version": "24.22.3"}])), "D46_BASELINE_UNIDENTIFIED"),
+            "apkindex_one_arch": (synthetic_d46(baseline=synthetic_baseline(packages=[one_arch])),
+                                  "D46_BASELINE_UNIDENTIFIED"),
+            "apkindex_bad_checksum": (synthetic_d46(baseline=synthetic_baseline(packages=[bad_checksum])),
+                                      "D46_BASELINE_UNIDENTIFIED"),
+            "package_twice": (synthetic_d46(baseline=synthetic_baseline(packages=[pkg, pkg])),
+                              "D46_BASELINE_UNIDENTIFIED"),
+            "empty_without_reason": (synthetic_d46(baseline=synthetic_baseline(fixed_cves=[]),
+                                                   candidate_fixed_cves=[]), "D46_BASELINE_UNIDENTIFIED"),
+            "reason_with_fixes": (synthetic_d46(baseline=synthetic_baseline(empty_reason="none")),
+                                  "D46_EVIDENCE_MALFORMED"),
+            "other_algorithm": (synthetic_d46(algorithm={"name": "manual", "version": "1"}), "D46_EVIDENCE_MALFORMED"),
+            "no_sources_manifest": (synthetic_d46(sources_manifest_sha256="none"), "D46_EVIDENCE_MALFORMED"),
+        }
+        for name, (content, code) in cases.items():
+            with self.subTest(case=name):
+                trust, definition, root = self.scenario(with_d46(self.files, content))
+                result = generate_recipe(definition, trust=trust, candidate_root=root)
+                self.assertEqual(result.eligibility.status, "HOLD", result.eligibility.detail)
+                self.assertEqual(result.eligibility.reason_code, code)
+                self.assertEqual(result.eligibility.gates["D46_NON_REGRESSION"], "HOLD")
+        # A baseline with really no fix is accepted only with an explicit reason.
+        explicit = synthetic_d46(baseline=synthetic_baseline(
+            fixed_cves=[], empty_reason="secdb lists no fix for these packages at the versions in use"),
+            candidate_fixed_cves=[])
+        trust, definition, root = self.scenario(with_d46(self.files, explicit))
+        self.assertEqual(generate_recipe(definition, trust=trust, candidate_root=root).eligibility.status, "ELIGIBLE")
+
+    def test_requested_directory_and_pins_versions_must_agree(self) -> None:
+        # Codex P2-2 counter-proof: v24.22.3 copied whole to v24.22.4. Before: --version 24.22.4 gave exit 0
+        # and a contract for 24.22.3.
+        files = with_d46(self.files)
+        copied = {k.replace("/v24.22.3/", "/v24.22.4/"): v for k, v in files.items() if "/v24.22.3/" in k}
+        root = self.repos.tree({**files, **copied})
+        for version in ("24.22.4", "v24.22.4", None):
+            with self.subTest(version=version):
+                with self.assertRaises(RecipeGenerationError) as ctx:
+                    resolve_node_release_from_evidence(repo_root=root, trust=self.trust_ok, version=version)
+                self.assertEqual(ctx.exception.code, "VERSION_MISMATCH")
+                self.assertIn("v24.22.4", ctx.exception.message)
+        self.assertEqual(
+            resolve_node_release_from_evidence(repo_root=root, trust=self.trust_ok, version="24.22.3").upstream_version,
+            "24.22.3",
+        )
+        proc = self.run_cli(root, self.ok_repo, self.ok_commit, "--version", "24.22.4")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(json.loads(proc.stdout)["reason_code"], "VERSION_MISMATCH")
+
+    def test_candidate_evidence_behind_a_symbolic_link_is_refused(self) -> None:
+        # Codex P2-3 counter-proof: the official manifest moved out of the candidate root and linked back.
+        files = with_d46(self.files)
+        outside = self.repos.tree({"SHASUMS256.txt": files[f"{RELEASE}/SHASUMS256.txt"]})
+        release_files = {k: v for k, v in files.items() if k.startswith(RELEASE + "/")}
+        real_release = self.repos.tree(release_files) / RELEASE
+        cases = {
+            "manifest_outside": ({k: v for k, v in files.items() if k != f"{RELEASE}/SHASUMS256.txt"},
+                                 {f"{RELEASE}/SHASUMS256.txt": str(outside / "SHASUMS256.txt")}),
+            "pins_inside_link": ({**{k: v for k, v in files.items() if k != f"{RELEASE}/PINS"},
+                                  "pipeline/elsewhere/PINS": files[f"{RELEASE}/PINS"]},
+                                 {f"{RELEASE}/PINS": "../../../elsewhere/PINS"}),
+            "release_dir_link": ({k: v for k, v in files.items() if not k.startswith(RELEASE + "/")},
+                                 {RELEASE: str(real_release)}),
+            "assessment_link": ({k: v for k, v in files.items() if k != ASSESSMENT},
+                                {ASSESSMENT: str(ROOT / ASSESSMENT)}),
+        }
+        for name, (tree_files, links) in cases.items():
+            with self.subTest(case=name):
+                root = self.repos.tree(tree_files, links)
+                with self.assertRaises(RecipeGenerationError) as ctx:
+                    resolve_node_release_from_evidence(repo_root=root, trust=self.trust_ok, version="24.22.3")
+                if name == "release_dir_link":  # the automatic selection refuses it too
+                    with self.assertRaises(RecipeGenerationError) as ctx_auto:
+                        resolve_node_release_from_evidence(repo_root=root, trust=self.trust_ok)
+                    self.assertEqual(ctx_auto.exception.code, "CANDIDATE_PATH_REFUSED")
+                self.assertEqual(ctx.exception.code, "CANDIDATE_PATH_REFUSED", ctx.exception.message)
+        # Trust paths of the candidate tree: a link is a finding, and its target is never read.
+        key = f"{KEYS}/{REAL_SIGNER}.asc"
+        linked_key = self.repos.tree({k: v for k, v in files.items() if k != key}, {key: str(ROOT / key)})
+        findings = compare_candidate_tree(linked_key, self.trust_ok)
+        self.assertEqual([(f.path, f.status) for f in findings], [(key, "REFUSED")])
+        self.assertIn("not a regular in-tree file", findings[0].detail)
+        result = evaluate_release(self.def_ok, trust=self.trust_ok, candidate_root=linked_key)
+        self.assertEqual(result.eligibility.reason_code, "TRUST_ANCHOR_CHANGED_BY_CANDIDATE")
+        module = "pipeline/recipe_generator/pins_checker.py"
+        linked_code = self.repos.tree({k: v for k, v in files.items() if k != module}, {module: str(ROOT / module)})
+        findings = compare_candidate_tree(linked_code, self.trust_ok)
+        self.assertEqual([(f.path, f.status) for f in findings], [(module, "HOLD")])
+        linked_dir = self.repos.tree({k: v for k, v in files.items() if not k.startswith(KEYS + "/")},
+                                     {KEYS: str(ROOT / KEYS)})
+        findings = compare_candidate_tree(linked_dir, self.trust_ok)
+        self.assertEqual([(f.path, f.status) for f in findings][0], (KEYS, "REFUSED"))
+        nested = self.repos.tree(files, {f"{KEYS}/extra": str(ROOT / KEYS)})
+        findings = compare_candidate_tree(nested, self.trust_ok)
+        self.assertEqual([(f.path, f.status) for f in findings], [(f"{KEYS}/extra", "REFUSED")])
+
+    def test_trust_commit_paths_must_be_regular_files(self) -> None:
+        # P2-3, trust side: a symbolic link committed in place of a trust file (git mode 120000).
+        for rel in (f"{KEYS}/PINNED", VERIFIER, MELANGE_TEMPLATE, "pipeline/recipe_generator/models.py"):
+            with self.subTest(path=rel):
+                repo, commit = self.repos.commit({k: v for k, v in self.files.items() if k != rel},
+                                                 links={rel: "elsewhere"})
+                self.assertIn(b"120000", _git(repo, "ls-tree", commit, "--", rel))
+                with self.assertRaises(RecipeGenerationError) as ctx:
+                    load_trust_policy(git_dir=repo, trust_commit=commit)
+                self.assertEqual(ctx.exception.code, "TRUST_ROOT_INCONSISTENT")
+                self.assertIn("not a regular file", ctx.exception.message)
+
+
 class MutationKillingTests(unittest.TestCase):
     """Mutation tests verifying that security gates and pin verifier rules cannot be weakened."""
 
@@ -1262,7 +1453,8 @@ class MutationKillingTests(unittest.TestCase):
         Killed: a bit flip in the signature, a truncated signature and a signature appended twice.
         Not killed, and stated here on purpose: the Ed25519 S+L variant. GnuPG 2.4 accepts it; it signs the
         same manifest bytes with the same key, so the signed content and the signer do not change. The lock
-        records the SHA-256 of the signature bytes presented, so a substituted signature stays visible.
+        does not change either; the provenance keeps the SHA-256 of the signature bytes received as a
+        receipt, where a substituted signature stays visible.
         """
         repos = TrustRepos()
         try:
@@ -1298,7 +1490,11 @@ class MutationKillingTests(unittest.TestCase):
             assert accepted.release_lock is not None and original.release_lock is not None
             self.assertEqual(accepted.release_lock.signer_fingerprint, original.release_lock.signer_fingerprint)
             self.assertEqual(accepted.release_lock.manifest_sha256, original.release_lock.manifest_sha256)
-            self.assertNotEqual(accepted.release_lock.signature_sha256, original.release_lock.signature_sha256)
+            # P3 of 7123095214: the signature hash is a receipt in the provenance, not part of the lock.
+            self.assertEqual(accepted.release_lock.lock_sha256, original.release_lock.lock_sha256)
+            assert accepted.provenance_report is not None and original.provenance_report is not None
+            self.assertNotEqual(accepted.provenance_report.signature_receipt_sha256,
+                                original.provenance_report.signature_receipt_sha256)
             self.assertEqual(accepted.yaml_sha256, original.yaml_sha256)
         finally:
             repos.close()

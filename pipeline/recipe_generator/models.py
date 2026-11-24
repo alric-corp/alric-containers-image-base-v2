@@ -19,7 +19,7 @@ import hashlib
 import json
 from typing import Any
 
-GENERATOR_VERSION = "1.1.0"
+GENERATOR_VERSION = "1.2.0"
 
 FORBIDDEN_UNTRUSTED_KEYS = frozenset({
     "ai_generated",
@@ -70,9 +70,13 @@ GATE_DOWNSTREAM = "REQUIRED_DOWNSTREAM"
 GATE_NOT_OBSERVED = "NOT_OBSERVED"
 GATE_RECORDED = "RECORDED_BY_COLLECTOR"
 
+# The contract never claims that the trust commit is the protected base: the caller asserts it.
+TRUST_BINDING = "CALLER_ASSERTED"
+
 # Gates that must be PASS for ELIGIBLE, in the order used to pick the reason code of a HOLD.
 ELIGIBILITY_GATES = (
     "TRUST_ROOT",
+    "GENERATOR_CODE",
     "CANDIDATE_TREE",
     "ORIGIN_URLS",
     "ARCHITECTURES",
@@ -462,6 +466,8 @@ class TrustPolicy:
             "approved_non_regression_sha256": (
                 None if self.approved_non_regression is None else self.approved_non_regression.sha256
             ),
+            # Which commit is the protected base is the caller's assertion; only the consumer (#218) binds it.
+            "binding": TRUST_BINDING,
             "key_fingerprints": sorted(k.fingerprint for k in self.pinned_keys),
             "keys_pinned_sha256": self.pinned_file.sha256,
             "origins_sha256": self.origins_blob.sha256,
@@ -731,7 +737,6 @@ class ReleaseLock:
     trust_commit: str
     signer_fingerprint: str
     manifest_sha256: str
-    signature_sha256: str
     coverage_assessment_sha256: str
     architectures: dict[str, dict[str, str]]
     melange_yaml_sha256: str
@@ -754,7 +759,6 @@ class ReleaseLock:
             "package_name": self.package_name,
             "pins_sha256": self.pins_sha256,
             "schema_version": self.schema_version,
-            "signature_sha256": self.signature_sha256,
             "signer_fingerprint": self.signer_fingerprint,
             "template_identity": self.template_identity,
             "trust_commit": self.trust_commit,
@@ -782,7 +786,7 @@ class ProvenanceReport:
     verified_signer: str
     signature_verifier: dict[str, Any]
     manifest_sha256: str
-    signature_sha256: str
+    signature_receipt_sha256: str
     coverage_assessment_sha256: str
     architectures_verified: tuple[str, ...]
     hash_sources: dict[str, str]
@@ -806,7 +810,7 @@ class ProvenanceReport:
             "origin_identity": dict(sorted(self.origin_identity.items())),
             "output_hashes": dict(sorted(self.output_hashes.items())),
             "schema_version": self.schema_version,
-            "signature_sha256": self.signature_sha256,
+            "signature_receipt_sha256": self.signature_receipt_sha256,
             "signature_verifier": self.signature_verifier,
             "template_identity": self.template_identity,
             "trust_root": self.trust_root,

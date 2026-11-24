@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 from typing import Any
 
@@ -91,10 +92,26 @@ def _check_repo_path(path: Any, context: str) -> str:
     return path
 
 
+_REGULAR_MODES = (b"100644", b"100755")
+
+
+def _tree_entry(git_dir: Path, commit: str, path: str) -> tuple[bytes, bytes] | None:
+    """(mode, type) of ``path`` in the tree of ``commit``; None when the path is absent."""
+    proc = _git(git_dir, "ls-tree", "-z", commit, "--", path)
+    if proc.returncode != 0:
+        raise _trust_error("TRUST_ROOT_UNAVAILABLE", f"git could not list '{path}' at {commit}", hold=True)
+    for record in proc.stdout.split(b"\0"):
+        meta, _, name = record.partition(b"\t")
+        if name.decode("utf-8", "replace") == path:
+            fields = meta.split()
+            return fields[0], fields[1]
+    return None
+
+
 def _read_blob(git_dir: Path, commit: str, path: str, *, optional: bool = False) -> TrustedBlob | None:
     _check_repo_path(path, "trust path")
-    kind = _git(git_dir, "cat-file", "-t", f"{commit}:{path}")
-    if kind.returncode != 0:
+    entry = _tree_entry(git_dir, commit, path)
+    if entry is None:
         if optional:
             return None
         raise _trust_error(
@@ -102,8 +119,13 @@ def _read_blob(git_dir: Path, commit: str, path: str, *, optional: bool = False)
             f"trust commit {commit} has no '{path}'",
             hold=True,
         )
-    if kind.stdout.strip() != b"blob":
-        raise _trust_error("TRUST_ROOT_INCONSISTENT", f"'{path}' at the trust commit is not a file")
+    mode, kind = entry
+    if kind != b"blob" or mode not in _REGULAR_MODES:
+        # A symbolic link (120000) is a blob whose bytes are the link text; a submodule is a commit.
+        raise _trust_error(
+            "TRUST_ROOT_INCONSISTENT",
+            f"'{path}' at the trust commit is not a regular file (mode {mode.decode()}, {kind.decode()})",
+        )
     proc = _git(git_dir, "cat-file", "blob", f"{commit}:{path}")
     if proc.returncode != 0:
         raise _trust_error("TRUST_ROOT_UNAVAILABLE", f"git could not read '{path}' at {commit}", hold=True)
@@ -274,9 +296,13 @@ def load_trust_policy(
         if not record:
             continue
         meta, _, raw_path = record.partition(b"\t")
-        if meta.split()[1] != b"blob":
-            continue
+        mode, kind = meta.split()[0], meta.split()[1]
         path = raw_path.decode("utf-8")
+        if kind != b"blob" or mode not in _REGULAR_MODES:
+            raise _trust_error(
+                "TRUST_ROOT_INCONSISTENT",
+                f"generator path '{path}' at the trust commit is not a regular file (mode {mode.decode()})",
+            )
         blob = _read_blob(git_dir, trust_commit, path)
         assert blob is not None
         package_files.append((path, blob.sha256))
@@ -306,36 +332,130 @@ class TreeFinding:
     detail: str
 
 
-def _tree_files(root: Path, repo_dir: str) -> dict[str, Path]:
-    base = root / repo_dir
-    if not base.is_dir():
-        return {}
-    found: dict[str, Path] = {}
-    for path in sorted(base.rglob("*")):
-        if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
-            continue
-        found[path.relative_to(root).as_posix()] = path
-    return found
+class CandidatePathError(Exception):
+    """A candidate path is a symbolic link, leaves the candidate root or is not a regular file."""
+
+
+def _candidate_root(root: Path) -> Path:
+    return Path(os.path.realpath(root))
+
+
+def candidate_path(root: Path, rel: str) -> Path | None:
+    """The regular file ``rel`` inside the candidate ``root``, or None when it does not exist.
+
+    Every component is checked with lstat: a symbolic link anywhere, a component that is not a directory,
+    or a final entry that is not a regular file raises CandidatePathError. Nothing outside the root is read.
+    """
+    base = _candidate_root(root)
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise CandidatePathError(f"'{rel}' is not a plain relative path")
+    current = base
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            raise CandidatePathError(f"'{rel}' crosses a symbolic link at '{'/'.join(parts[:index + 1])}'")
+        last = index == len(parts) - 1
+        if not last and not stat.S_ISDIR(info.st_mode):
+            raise CandidatePathError(f"'{'/'.join(parts[:index + 1])}' is not a directory")
+        if last and not stat.S_ISREG(info.st_mode):
+            raise CandidatePathError(f"'{rel}' is not a regular file")
+    return current
+
+
+def read_candidate(root: Path, rel: str) -> bytes | None:
+    """Bytes of a regular candidate file, opened without following a final symbolic link."""
+    path = candidate_path(root, rel)
+    if path is None:
+        return None
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise CandidatePathError(f"'{rel}' is not a regular file")
+        chunks = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _candidate_error(exc: CandidatePathError) -> RecipeGenerationError:
+    return RecipeGenerationError("CANDIDATE_PATH_REFUSED", str(exc))
+
+
+def _tree_entries(root: Path, repo_dir: str) -> tuple[dict[str, str], list[str]]:
+    """Regular files under ``repo_dir`` (repo path -> SHA-256) and every entry that is not one."""
+    base = _candidate_root(root)
+    files: dict[str, str] = {}
+    odd: list[str] = []
+    start = base
+    for part in repo_dir.split("/"):
+        start = start / part
+        try:
+            info = os.lstat(start)
+        except FileNotFoundError:
+            return files, odd
+        if not stat.S_ISDIR(info.st_mode):  # lstat: a symbolic link is never a directory here
+            return files, [start.relative_to(base).as_posix()]
+    for dirpath, dirnames, filenames in os.walk(start, followlinks=False):
+        here = Path(dirpath)
+        for name in list(dirnames):
+            if os.path.islink(here / name):
+                odd.append((here / name).relative_to(base).as_posix())
+                dirnames.remove(name)
+            elif name == "__pycache__":
+                dirnames.remove(name)
+        for name in filenames:
+            path = here / name
+            rel = path.relative_to(base).as_posix()
+            if name.endswith(".pyc"):
+                continue
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode):
+                odd.append(rel)
+                continue
+            data = read_candidate(root, rel)
+            assert data is not None
+            files[rel] = sha256_hex(data)
+    return files, odd
 
 
 def compare_candidate_tree(candidate_root: Path, trust: TrustPolicy) -> list[TreeFinding]:
-    """List the trust paths whose bytes in the candidate tree differ from the trust commit."""
+    """List the trust paths whose bytes in the candidate tree differ from the trust commit.
+
+    A symbolic link or another non-regular entry on a trust path is a finding of its own: its target is
+    never read.
+    """
     findings: list[TreeFinding] = []
 
     def compare(path: str, expected_sha: str | None, code: str, status: str) -> None:
-        local = candidate_root / path
         if expected_sha is None:
             findings.append(TreeFinding(code, status, path, "added by the candidate"))
-        elif not local.is_file():
+            return
+        try:
+            data = read_candidate(candidate_root, path)
+        except CandidatePathError as exc:
+            findings.append(TreeFinding(code, status, path, f"not a regular in-tree file ({exc})"))
+            return
+        if data is None:
             findings.append(TreeFinding(code, status, path, "removed by the candidate"))
-        elif sha256_hex(local.read_bytes()) != expected_sha:
+        elif sha256_hex(data) != expected_sha:
             findings.append(TreeFinding(code, status, path, "changed by the candidate"))
 
     # Keys and verifier: any change is a refusal (trust anchor substitution, reduction or addition).
     keys_dir = trust.pinned_file.path.rsplit("/", 1)[0]
     trusted_key_files = {trust.pinned_file.path: trust.pinned_file.sha256}
     trusted_key_files.update({f"{keys_dir}/{k.filename}": sha256_hex(k.armored_public_key) for k in trust.pinned_keys})
-    for path in sorted(set(trusted_key_files) | set(_tree_files(candidate_root, keys_dir))):
+    key_files, key_odd = _tree_entries(candidate_root, keys_dir)
+    for path in key_odd:
+        findings.append(TreeFinding("TRUST_ANCHOR_CHANGED_BY_CANDIDATE", "REFUSED", path,
+                                    "not a regular in-tree file"))
+    for path in sorted((set(trusted_key_files) | set(key_files)) - set(key_odd)):
         compare(path, trusted_key_files.get(path), "TRUST_ANCHOR_CHANGED_BY_CANDIDATE", "REFUSED")
     compare(trust.verifier.path, trust.verifier.sha256, "TRUST_ANCHOR_CHANGED_BY_CANDIDATE", "REFUSED")
 
@@ -344,23 +464,27 @@ def compare_candidate_tree(candidate_root: Path, trust: TrustPolicy) -> list[Tre
     for blob in trust.template_blobs:
         if blob.path not in trusted_package:
             compare(blob.path, blob.sha256, "STRUCTURAL_CHANGE_REVIEW_REQUIRED", "HOLD")
-    for path in sorted(set(trusted_package) | set(_tree_files(candidate_root, PACKAGE_REPO_DIR))):
+    package_files, package_odd = _tree_entries(candidate_root, PACKAGE_REPO_DIR)
+    for path in package_odd:
+        findings.append(TreeFinding("STRUCTURAL_CHANGE_REVIEW_REQUIRED", "HOLD", path,
+                                    "not a regular in-tree file"))
+    for path in sorted((set(trusted_package) | set(package_files)) - set(package_odd)):
         compare(path, trusted_package.get(path), "STRUCTURAL_CHANGE_REVIEW_REQUIRED", "HOLD")
     return findings
 
 
-def _parse_pins_file(pins_path: Path) -> dict[str, Any]:
-    if not pins_path.is_file():
+def _parse_pins(content: bytes | None, where: str) -> dict[str, Any]:
+    if content is None:
         raise RecipeGenerationError(
             "MALFORMED_INPUT",
-            f"missing PINS file at '{pins_path.name}'",
+            f"missing PINS file at '{where}'",
         )
     versions: list[str] = []
     signers: list[str] = []
     tarballs: dict[str, str] = {}
     binaries: dict[str, str] = {}
 
-    for raw_line in pins_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in content.decode("utf-8").splitlines():
         stripped = raw_line.strip()
         if not stripped or raw_line.startswith("#"):
             continue
@@ -391,19 +515,37 @@ def _parse_pins_file(pins_path: Path) -> dict[str, Any]:
     }
 
 
-def _latest_release_dir(unit_dir: Path) -> Path:
-    candidates: list[tuple[tuple[int, int, int], Path]] = []
-    for path in unit_dir.iterdir() if unit_dir.is_dir() else ():
-        match = _SEMVER_DIR_RE.fullmatch(path.name)
-        if path.is_dir() and match:
-            candidates.append(((int(match[1]), int(match[2]), int(match[3])), path))
+def _latest_release_dir(root: Path, release_dir: str) -> str:
+    """Name of the highest vX.Y.Z directory under the unit's release directory (real directories only)."""
+    unit_dir = _candidate_root(root)
+    for part in release_dir.split("/"):
+        unit_dir = unit_dir / part
+        try:
+            info = os.lstat(unit_dir)
+        except FileNotFoundError:
+            break
+        if not stat.S_ISDIR(info.st_mode):
+            raise _candidate_error(CandidatePathError(f"'{release_dir}' is not a real directory at '{part}'"))
+    candidates: list[tuple[tuple[int, int, int], str]] = []
+    if unit_dir.is_dir() and not os.path.islink(unit_dir):
+        with os.scandir(unit_dir) as entries:
+            listed = [(entry.name, entry.is_symlink(), entry.is_dir(follow_symlinks=False)) for entry in entries]
+        for name, is_link, is_dir in sorted(listed):
+            match = _SEMVER_DIR_RE.fullmatch(name)
+            if match and is_link:
+                raise _candidate_error(CandidatePathError(f"'{release_dir}/{name}' is a symbolic link"))
+            if match and is_dir:
+                candidates.append(((int(match[1]), int(match[2]), int(match[3])), name))
     if not candidates:
-        raise RecipeGenerationError("MALFORMED_INPUT", f"no version directory found in {unit_dir.name}")
+        raise RecipeGenerationError("MALFORMED_INPUT", f"no version directory found in {release_dir}")
     return max(candidates)[1]
 
 
-def _file_sha256(path: Path) -> str | None:
-    return sha256_hex(path.read_bytes()) if path.is_file() else None
+def _candidate_bytes(root: Path, rel: str) -> bytes | None:
+    try:
+        return read_candidate(root, rel)
+    except CandidatePathError as exc:
+        raise _candidate_error(exc) from exc
 
 
 def resolve_node_release_from_evidence(
@@ -420,27 +562,34 @@ def resolve_node_release_from_evidence(
     Layout and URLs come from the trusted policy. Nothing in the result is trust: no key, no template.
     """
     family_policy, unit_policy = _unit_policy(trust.origins, "nodejs", unit)
-    unit_dir = repo_root / unit_policy["release_dir"]
+    release_dir = unit_policy["release_dir"]
 
     if version is None:
-        version_dir = _latest_release_dir(unit_dir)
+        dir_name = _latest_release_dir(repo_root, release_dir)
     else:
         dir_name = version if isinstance(version, str) and version.startswith("v") else f"v{version}"
         if not _SEMVER_DIR_RE.fullmatch(dir_name):
             raise RecipeGenerationError("MALFORMED_INPUT", f"version '{version}' is not x.y.z")
-        version_dir = unit_dir / dir_name
+    version_rel = f"{release_dir}/{dir_name}"
 
-    pins_data = _parse_pins_file(version_dir / "PINS")
+    pins_data = _parse_pins(_candidate_bytes(repo_root, f"{version_rel}/PINS"), f"{version_rel}/PINS")
     resolved_version = pins_data["version"]
+    # The version asked for, the directory it selects and the PINS inside must all be the same release.
+    if f"v{resolved_version}" != dir_name:
+        raise RecipeGenerationError(
+            "VERSION_MISMATCH",
+            f"directory {dir_name} holds a PINS of version {resolved_version}"
+            + ("" if version is None else f" (version asked: {version})"),
+        )
 
-    manifest_path = version_dir / "SHASUMS256.txt"
-    sig_path = version_dir / "SHASUMS256.txt.sig"
-    manifest_bytes = manifest_path.read_bytes() if manifest_path.is_file() else None
-    sig_bytes = sig_path.read_bytes() if sig_path.is_file() else None
+    manifest_bytes = _candidate_bytes(repo_root, f"{version_rel}/SHASUMS256.txt")
+    sig_bytes = _candidate_bytes(repo_root, f"{version_rel}/SHASUMS256.txt.sig")
 
     evidence_paths = unit_policy.get("approved_evidence", {})
-    assessment_sha = _file_sha256(repo_root / evidence_paths.get("assessment_path", "-"))
-    non_regression_sha = _file_sha256(repo_root / evidence_paths.get("non_regression_path", "-"))
+    assessment_bytes = _candidate_bytes(repo_root, evidence_paths.get("assessment_path", "-"))
+    non_regression_bytes = _candidate_bytes(repo_root, evidence_paths.get("non_regression_path", "-"))
+    assessment_sha = None if assessment_bytes is None else sha256_hex(assessment_bytes)
+    non_regression_sha = None if non_regression_bytes is None else sha256_hex(non_regression_bytes)
 
     arch_mapping = trust.origins["architecture_mapping"]
     platform_by_arch = family_policy["platform_by_arch"]

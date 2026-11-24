@@ -8,6 +8,7 @@ gpgv); without them these tests are skipped locally and fail in CI (CI=true).
 """
 from __future__ import annotations
 
+import base64
 from dataclasses import replace
 import hashlib
 import json
@@ -69,9 +70,15 @@ def _test_only_d46() -> bytes:
         fields = line.split()
         if fields and fields[0] == "binary":
             binaries[{"x86_64": "amd64", "aarch64": "arm64"}[fields[1]]] = fields[2]
+    apk = {arch: {"checksum": "Q1" + base64.b64encode(hashlib.sha1(b"test-nodejs-24").digest()).decode(),
+                  "index_sha256": hashlib.sha256(arch.encode()).hexdigest()} for arch in ("x86_64", "aarch64")}
     return (json.dumps({
-        "schema_version": 1, "unit": "nodejs24", "upstream_version": "24.22.3", "subjects": binaries,
-        "baseline": {"package": "nodejs-24", "version": "24.22.3-r2", "fixed_cves": []},
+        "schema_version": 2, "unit": "nodejs24", "upstream_version": "24.22.3", "subjects": binaries,
+        "algorithm": {"name": "d46_non_regression", "version": "test"},
+        "sources_manifest_sha256": hashlib.sha256(b"test sources manifest").hexdigest(),
+        "baseline": {"packages": [{"name": "nodejs-24", "version": "24.22.3-r2", "origin": "nodejs-24",
+                                   "apkindex": apk}],
+                     "fixed_cves": [], "empty_reason": "TEST-ONLY: no Wolfi fix is asserted in this fixture"},
         "candidate_fixed_cves": [], "unfixed_known_cves": [],
     }, indent=2, sort_keys=True) + "\n").encode()
 
@@ -122,6 +129,7 @@ class RecipeGeneratorNode24ContractTests(unittest.TestCase):
         self.assertEqual(contract["trust_commit"], self.ok_commit)
         self.assertFalse(contract["eligibility"]["gates_verified"]["TRUST"])
         self.assertFalse(contract["eligibility"]["gates_verified"]["SCAN"])
+        self.assertEqual(contract["trust_binding"], "CALLER_ASSERTED")
 
         # Missing coverage -> HOLD, no artifacts.
         no_cov = replace(self.definition_ok, coverage_metadata=replace(
