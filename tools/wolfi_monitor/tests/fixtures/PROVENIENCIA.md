@@ -52,3 +52,13 @@ Os textos e o FAQ são inteiros. Os demais arquivos são trechos. Os dois índic
 | `politica/apk-package.5.scd` | `doc/apk-package.5.scd` do apk-tools no commit `84f46aecf4100b943c55eeab327da9ba28aff1d1` (SHA-256 `36d6b46a…`), lido por GET em 2026-11-03 |
 
 Os testes de renomeação com vínculo demonstrado usam registros sintéticos em `test_politica.py`. Esses registros têm os campos dos registros reais de `npm` e `npm-12` de `APKINDEX-amostra.txt`, porque nenhum pacote travado tem hoje esse caso no índice real. O gerador está no pacote de evidências da fatia 1b, em `evidencias/scripts/gerar_fixtures_1b.py`.
+
+## Fixtures do #215 (subpacotes APK, Worker A)
+
+Fontes reais do defeito do #215 (comentário 7032861798), lidas em 2026-11-20 pela sessão que o reportou e conferidas por SHA-256 em `subpacotes-java-amostra.json` (`_procedencia.sha256_dos_originais`): os SBOMs stable de `java21`, `java21-dev`, `java25` e `java25-dev` (builds de 2026-11-11), o Trivy 0.76.2 sobre eles (banco de 2026-11-20T01:04Z), o `APKINDEX.tar.gz` assinado das duas arquiteturas e o `security.json` do Wolfi (06:21Z). `scripts/montar_fixtures_subpacotes.py` do pacote de entrega gera tudo a partir dessas fontes.
+
+| Arquivo | O que é |
+| --- | --- |
+| `subpacotes-java-amostra.json` | `sbom`: os pacotes com purl apk de cada SBOM, só os campos que o detector lê (`SPDXID`, `name`, `versionInfo`, `externalRefs`); `trivy`: o cabeçalho e as `Vulnerabilities` de cada resultado; `secdb`: só as origens dos APKs, com as correções intactas |
+| `APKINDEX-subpacotes-x86_64.tar.gz`, `APKINDEX-subpacotes-aarch64.tar.gz` | Os registros reais do índice (texto e ordem originais) dos APKs de todas as fixtures de SBOM do monitor (as versões instaladas e a mais nova de cada nome), no layout do índice do Wolfi, assinados por `openssl dgst -sha256 -sign` com uma chave descartável de 2048 bits (`.SIGN.RSA256.chave-teste-sub.rsa.pub`) |
+| `chave-teste-sub.rsa.pub` | A metade pública da chave descartável |

@@ -26,7 +26,8 @@ For an owner found by the SBOM, the APK version that would carry the fix is deri
 
 Pure: no I/O; the caller reads the files and passes the parsed JSON.
 """
-from dataclasses import dataclass
+import copy
+from dataclasses import dataclass, replace
 import re
 
 PROPRIO, PELO_SBOM, AMBIGUO, SEM_DONO = 'PROPRIO', 'PELO_SBOM', 'AMBIGUO', 'SEM_DONO'
@@ -47,6 +48,7 @@ class ApkDoSbom:
     versao: str
     origem: str | None
     arquitetura: str | None
+    purl: str = ''                     # the purl of the SBOM without qualifiers (``base_purl``), to find the APK again
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,19 @@ class IndiceSbom:
         """Every APK of the SBOM, once each, sorted."""
         return tuple(sorted(set(self._apks.values()), key=lambda a: (a.nome, a.versao, a.arquitetura or '')))
 
+    def com_origens(self, origens):
+        """A copy of this index whose APKs carry the origin ``origens[(name, version)]`` where one is given.
+
+        The origin the SBOM declares (``origin=`` of the purl) is what the build tool copied from the APKINDEX
+        at build time; ``subpacotes`` resolves it again from the verified APKINDEX, and this applies the answer
+        so the rest of the detection (runtime origins, owner of a language finding, secdb lookup) reads the
+        official origin. An APK with no entry keeps what the SBOM says.
+        """
+        outro = copy.copy(self)
+        outro._apks = {spdx: replace(apk, origem=origens.get((apk.nome, apk.versao), apk.origem))
+                       for spdx, apk in self._apks.items()}
+        return outro
+
     def dono(self, classe, purl):
         """The owner of a finding of Trivy ``Class`` ``classe`` with package purl ``purl``."""
         if not purl:
@@ -145,7 +160,7 @@ def _apk(locator):
         return None
     qualifiers = dict(item.partition('=')[::2] for item in (match.group('qualifiers') or '').split('&') if item)
     return ApkDoSbom(match.group('name'), match.group('version'), qualifiers.get('origin') or None,
-                     qualifiers.get('arch') or None)
+                     qualifiers.get('arch') or None, base_purl(locator))
 
 
 def correcoes_do_dono(dono, vulnerabilidade, instalada, corrigidas, secdb):

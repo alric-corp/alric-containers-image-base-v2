@@ -16,6 +16,11 @@ D21 action:
 - ``INDETERMINADO``: an input is missing, stale or does not prove what the action needs;
 - ``SEM_RELEASE_STABLE``: the catalog unit has no release in stable in the input.
 
+The APKs of the SBOM are mapped to their source package (origin) by the verified APKINDEX, and every CVE the secdb
+of the origin lists above the installed version of a subpackage becomes a finding of that subpackage
+(``subpacotes``; the feed alone never sees them: Trivy looks the secdb up by the binary name). A platform whose
+APKs cannot all be mapped, or whose subpackages were not evaluated, is ``INDETERMINADO``, never clean.
+
 A unit of the input must bring exactly its catalog members on both architectures (``cobertura``): a
 member or architecture missing, repeated or of another unit is refused, never read as "no finding".
 
@@ -61,7 +66,7 @@ import os
 import re
 import sys
 
-from . import apkindex, dado_seletor, fetch, sbom_dono
+from . import apkindex, dado_seletor, fetch, sbom_dono, subpacotes
 
 RELEASE_NOVA, ROTA_ALTERNATIVA, REGISTRAR, SAIDA = 'RELEASE_NOVA', 'ROTA_ALTERNATIVA', 'REGISTRAR', 'SAIDA'
 NENHUMA, INDETERMINADO, SEM_RELEASE_STABLE = 'NENHUMA', 'INDETERMINADO', 'SEM_RELEASE_STABLE'
@@ -354,7 +359,8 @@ class ClassificadorCl14(Classificador):
         imagem = n.ImageCandidate(membro['membro'], membro['digest'], n.BuildTag.parse(membro['tag']))
         varredura = n.PlatformScan(PLATAFORMA[arquitetura], sistema[0], sistema[1], tuple(
             n.ScanFinding(f'sbom-{arquitetura}.spdx.json', i['id'], i['pacote'], i['instalada'], i['corrigida'],
-                          i['status'], i['severidade'], i['classe_trivy'], i['tipo_trivy']) for i in itens))
+                          i['status'], i['severidade'] or 'UNKNOWN', i['classe_trivy'], i['tipo_trivy'])
+            for i in itens))
         classes = self._juiz.classify(n.Environment.DEV, imagem, (varredura,))
         return tuple((str(c.finding_class), None if c.installability_gap is None else str(c.installability_gap))
                      for c in classes)
@@ -381,6 +387,25 @@ def _modulo_cl14(importar=importlib.import_module):
     return Nomes
 
 
+def comparador_apk(importar=importlib.import_module):
+    """``(compare, valid)`` of the APK comparator of #111, or ClassificadorIndisponivel."""
+    try:
+        apk_index = importar('distroless_factory.adapters.apk_index')
+        return apk_index.compare_versions, apk_index.valid_version
+    except (ImportError, AttributeError) as exc:
+        raise ClassificadorIndisponivel(f'comparador de versões APK do #111 indisponível nesta árvore: {exc}') from None
+
+
+def com_subpacotes(membro, arquitetura, sbom, achados_do_feed, sistema_os, indice, secdb, comparador):
+    """A ``Plataforma`` whose APKs carry the origin of the verified APKINDEX and whose findings include the ones
+    the secdb of each subpackage's origin gives (``subpacotes``), next to the feed's."""
+    compare, valid = comparador
+    avaliacao = subpacotes.avaliar(sbom.apks(), indice, secdb, compare, valid, arquitetura,
+                                   {(a['id'], a['pacote']) for a in achados_do_feed})
+    return Plataforma(membro, arquitetura, sbom.com_origens(avaliacao.origens),
+                      tuple(achados_do_feed) + tuple(avaliacao.achados), sistema_os, avaliacao.resumo())
+
+
 # --- one unit ---------------------------------------------------------------------------------------
 @dataclass(frozen=True)
 class Plataforma:
@@ -391,6 +416,7 @@ class Plataforma:
     sbom: sbom_dono.IndiceSbom
     achados: tuple
     sistema: tuple = ('wolfi', '')       # (family, name) of the OS of the Trivy report
+    subpacotes: dict | None = None       # ``subpacotes.Avaliacao.resumo()``; None = the subpackages were not evaluated
 
 
 def _acao(wolfi, do_runtime, rota_alternativa, fornecedor):
@@ -453,8 +479,10 @@ def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_l
             if (apk.origem or apk.nome) in origens_runtime:
                 runtime.setdefault(apk.origem or apk.nome, set()).add(apk.versao)
         for a in p.achados:
-            contagem_sev[a['severidade']] = contagem_sev.get(a['severidade'], 0) + 1
-        graves = tuple(a for a in p.achados if a['severidade'] in SEVERIDADES)
+            if a['severidade']:
+                contagem_sev[a['severidade']] = contagem_sev.get(a['severidade'], 0) + 1
+        # a derived finding (a subpackage's, from the secdb of its origin) has no severity in the feed
+        graves = tuple(a for a in p.achados if a['severidade'] in SEVERIDADES or a.get('via'))
         if not graves:
             continue
         diretas = classificador.classificar(p.membro, p.arquitetura, graves, sistema=p.sistema)
@@ -472,12 +500,21 @@ def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_l
     receitas = _receitas(runtime, monitor, historico, agora, gatilhos)
     versoes = sorted({_numeros(v) for vs in runtime.values() for v in vs})
     unica = next(iter(runtime.values())).copy().pop() if len(versoes) == 1 and len(runtime) == 1 else None
+    problemas_sub = [f'{p.membro["membro"]} {p.arquitetura}: {"subpacotes não avaliados" if p.subpacotes is None else "; ".join(p.subpacotes["problemas"])}'
+                     for p in plataformas if p.subpacotes is None or p.subpacotes['estado'] != subpacotes.AVALIADO]
     resultado.update(contagem_por_severidade=dict(sorted(contagem_sev.items())), achados=itens,
+                     subpacotes={'estado': INDETERMINADO if problemas_sub else subpacotes.AVALIADO,
+                                 'problemas': problemas_sub,
+                                 'plataformas': [{'membro': p.membro['membro'], 'arquitetura': p.arquitetura,
+                                                  **(p.subpacotes or {'estado': 'NAO_AVALIADO'})}
+                                                 for p in plataformas]},
                      achados_sem_dono=sum(1 for i in itens if i['dono'] == sbom_dono.SEM_DONO), receitas=receitas,
                      gatilhos_seletor=gatilhos, runtime={o: sorted(v) for o, v in sorted(runtime.items())},
                      frescor=frescor(linha_lida, unica))
     acoes = [i['acao'] for i in itens] + [ROTA_ALTERNATIVA] * len(receitas['removidas'])
     if receitas['estado'] == INDETERMINADO:
+        acoes.append(INDETERMINADO)
+    if problemas_sub:                        # a clean answer never rests on an APK that was not mapped to its origin
         acoes.append(INDETERMINADO)
     if linha_lida.get('estado') != 'LIDA' or linha_lida.get('suportada') is None:
         acoes.append(INDETERMINADO)
@@ -520,8 +557,15 @@ def _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida,
     rota_alt = do_runtime and _da_fabrica(origem)
     fornecedor = _no_fornecedor(linha_lida, achado, wolfi, necessaria, sem_versao) if do_runtime else \
         {'estado': 'NAO_SE_APLICA', 'motivo': 'pacote fora do runtime da unidade: só o Wolfi o corrige'}
-    item.update(wolfi=wolfi, fornecedor=fornecedor, rota_atual='alternativa' if rota_alt else 'wolfi',
-                acao=_acao(wolfi, do_runtime, rota_alt, fornecedor))
+    acao = _acao(wolfi, do_runtime, rota_alt, fornecedor)
+    item.update(wolfi=wolfi, fornecedor=fornecedor, rota_atual='alternativa' if rota_alt else 'wolfi')
+    if achado.get('via'):                    # found through the origin's secdb, not by the feed
+        item.update(via=achado['via'], origem_oficial=achado['origem'], ambigua=achado['ambigua'],
+                    versoes_do_secdb=achado['versoes_do_secdb'])
+        if achado['ambigua'] or (achado['severidade'] is None and acao != RELEASE_NOVA):
+            # fixed in more than one line, or a severity this slice does not know: never a swap, never "clean"
+            acao = INDETERMINADO
+    item['acao'] = acao
     return item
 
 
@@ -675,6 +719,18 @@ def _carregar(caminho_manifesto, agora, catalogo):
     if not isinstance(m, dict) or m.get('esquema') != 1:
         raise EntradaInvalida('manifesto fora do esquema 1')
     trivy = m.get('trivy_versao')
+    secdb_doc = _json(_ler(base, m.get('secdb'), 'secdb'), 'secdb')
+    secdb = {p['pkg']['name']: p['pkg'].get('secfixes') or {} for p in secdb_doc['packages']}
+    chave = _ler(base, m.get('chave'), 'chave').decode('ascii')
+    indices = {}
+    for arq in ARQUITETURAS:
+        entrada = (m.get('indice') or {}).get(arq)
+        bruto = _ler(base, entrada, f'APKINDEX {arq}')
+        lido = apkindex.read(bruto)
+        if not apkindex.verify(bruto, lido, chave)['verified']:
+            raise EntradaInvalida(f'APKINDEX {arq}: assinatura não confere com a chave fixada')
+        indices[arq] = (lido['apkindex'], entrada['sha256'], _instante(entrada['obtido_em']))
+    comparador = comparador_apk()
     unidades = {}
     for u in m.get('unidades') or []:
         unidade = u['unidade']
@@ -704,20 +760,11 @@ def _carregar(caminho_manifesto, agora, catalogo):
                     raise EntradaInvalida(f'Trivy {membro["membro"]} {arq}: CreatedAt ilegível') from None
                 if not timedelta(0) <= idade <= IDADE_MAXIMA:
                     raise EntradaInvalida(f'Trivy {membro["membro"]} {arq}: feed de {criado} fora da janela')
-                plataformas.append(Plataforma({k: membro.get(k) for k in ('membro', 'digest', 'tag')}, arq, sbom,
-                                              tuple(achados(relatorio, trivy)), sistema(relatorio)))
+                plataformas.append(com_subpacotes(
+                    {k: membro.get(k) for k in ('membro', 'digest', 'tag')}, arq, sbom,
+                    tuple(achados(relatorio, trivy)), sistema(relatorio),
+                    subpacotes.indice_do_texto(indices[arq][0], arq), secdb, comparador))
         unidades[unidade] = (u.get('release'), tuple(plataformas))
-    secdb_doc = _json(_ler(base, m.get('secdb'), 'secdb'), 'secdb')
-    secdb = {p['pkg']['name']: p['pkg'].get('secfixes') or {} for p in secdb_doc['packages']}
-    chave = _ler(base, m.get('chave'), 'chave').decode('ascii')
-    indices = {}
-    for arq in ARQUITETURAS:
-        entrada = (m.get('indice') or {}).get(arq)
-        bruto = _ler(base, entrada, f'APKINDEX {arq}')
-        lido = apkindex.read(bruto)
-        if not apkindex.verify(bruto, lido, chave)['verified']:
-            raise EntradaInvalida(f'APKINDEX {arq}: assinatura não confere com a chave fixada')
-        indices[arq] = (lido['apkindex'], entrada['sha256'], _instante(entrada['obtido_em']))
     fornecedores = {}
     for nome, docs in (m.get('fornecedores') or {}).items():
         fornecedores[nome] = {}

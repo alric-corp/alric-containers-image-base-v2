@@ -37,8 +37,16 @@ REAIS = {('dotnet-10', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None),
          ('stdlib', '*'): ('ANUNCIADA_SEM_PROVA', 'FORA_DA_FONTE'),
          ('go-1.25', '1.25.13-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None),
          ('Microsoft.AspNetCore.WebUtilities', '*'): ('ANUNCIADA_SEM_PROVA', 'FORA_DA_FONTE'),
-         ('aspnet-10-targeting-pack', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None)}
+         ('aspnet-10-targeting-pack', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None),
+         # the subpackages of the origin dotnet-10, found through its secdb (not installable either on that day)
+         ('aspnet-10-runtime', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None),
+         ('dotnet-10-runtime', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None),
+         ('dotnet-10-sdk', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None),
+         ('dotnet-10-targeting-pack', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None)}
 PLATAFORMAS = ('x86_64', 'aarch64')
+# the subpackages evaluated and nothing derived: these tests build the platform by hand, the mechanism of the
+# subpackages has its own file (test_subpacotes_origem.py); a platform without it is undetermined
+SUB_OK = {'estado': 'AVALIADO', 'apks_com_origem_diferente': 0, 'derivados': 0, 'problemas': [], 'mapa': []}
 EM_LINHA = ('CVE-2026-33818', 'CVE-2026-39821', 'CVE-2026-56853', 'CVE-2026-56858', 'CVE-2026-56859',
             'CVE-2026-56860', 'CVE-2026-56862')
 NAO_AFETADOS = ('CVE-2026-111943', 'CVE-2026-78667', 'CVE-2026-78669', 'CVE-2026-97031', 'CVE-2026-97054')
@@ -101,7 +109,7 @@ def plataforma(chave, membro, sbom=None, trivy=None, arquitetura='x86_64'):
     return dd.Plataforma({'membro': membro, 'digest': DIGEST.get(membro, 'sha256:' + '0' * 64),
                           'tag': '191126-1600-r1-a1'}, arquitetura,
                          sbom_dono.IndiceSbom(sbom or SBOMS[chave]),
-                         tuple(dd.achados(relatorio, '0.76.2')), dd.sistema(relatorio))
+                         tuple(dd.achados(relatorio, '0.76.2')), dd.sistema(relatorio), SUB_OK)
 
 
 def completa(unidade_):
@@ -569,7 +577,7 @@ class NoWriteTest(unittest.TestCase):
                 lista.append({'membro': membro, 'digest': DIGEST[membro], 'tag': '191126-1600-r1-a1',
                               'plataformas': plataformas})
             membros.append({'unidade': unidade_, 'release': 'r1-a1', 'membros': lista})
-        indice = {arq: {**self._grava(f'apkindex-{arq}', read_fixture(f'APKINDEX-receita-ausente-{arq}.tar.gz')),
+        indice = {arq: {**self._grava(f'apkindex-{arq}', read_fixture(f'APKINDEX-subpacotes-{arq}.tar.gz')),
                         'obtido_em': '2026-11-19T15:00:00Z'} for arq in dd.ARQUITETURAS}
         forn = {}
         for nome, docs in FEED['fornecedores'].items():
@@ -582,7 +590,7 @@ class NoWriteTest(unittest.TestCase):
         m = {'esquema': 1, 'trivy_versao': '0.76.2', 'unidades': membros,
              'secdb': self._grava('secdb.json', js({'packages': [{'pkg': {'name': k, 'secfixes': v}}
                                                                  for k, v in FEED['secdb'].items()]})),
-             'chave': self._grava('chave.pub', read_fixture('chave-teste-1b.rsa.pub')), 'indice': indice,
+             'chave': self._grava('chave.pub', read_fixture('chave-teste-sub.rsa.pub')), 'indice': indice,
              'fornecedores': forn, 'monitor': self._grava('monitor.json', js(FEED['monitor'])),
              'historico_receitas': {'dotnet-10': '2026-11-12T17:49:30Z'}}
         m.update(trocas)
@@ -607,7 +615,8 @@ class NoWriteTest(unittest.TestCase):
         with escritas() as feitas, contextlib.redirect_stdout(io.StringIO()):
             codigo = dd.main(['--entrada', self.manifesto, '--agora', '2026-11-19T16:00:00Z', '--saida', saida],
                              classificador=Tabela(REAIS), catalogo=CATALOGO)
-        self.assertEqual(codigo, 0)
+        # the subpackages of dotnet-10 that the secdb of the origin adds have no severity yet: undetermined inside
+        self.assertEqual(codigo, 11)
         self.assertTrue(feitas)
         self.assertEqual({os.path.dirname(os.path.realpath(c)) for _, c in feitas if _ != 'os.mkdir'},
                          {os.path.realpath(saida)})
@@ -679,7 +688,7 @@ class NoWriteTest(unittest.TestCase):
             codigo = dd.main(['--entrada', self.manifesto, '--agora', '2026-11-19T16:00:00Z',
                               '--saida', os.path.join(self.tmp.name, 's')],
                              classificador=Tabela(REAIS), catalogo={**CATALOGO, 'ruby3-3': ('ruby3-3', 'ruby3-3-dev')})
-        self.assertEqual(codigo, 0)                               # an absent unit is SEM_RELEASE_STABLE, not 11
+        self.assertEqual(codigo, 11)          # the same undetermined subpackage findings; an absent unit is not a cause
         with open(self.manifesto, encoding='utf-8') as handle:
             m = json.load(handle)
         m['fornecedores']['dotnet'].pop('indice')
