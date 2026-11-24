@@ -25,7 +25,8 @@ Subcommands:
 ``verify``  Runs in the aggregator job over ``toJSON(needs)``. Fails unless every required job ended in
             ``success`` (a failed, cancelled, skipped or absent job is a failure), the receipt of every
             shard of every suite is present and equals what the plan assigned to it (suite, shard,
-            count and digest of ids), and the shards of each universe add up to its discovered ids.
+            count and digest of ids). The plan itself was checked where the ids exist (``plan``): its shards
+            are an exact partition of what discovery lists, so receipts equal to the plan add up to it.
             A shard that ran fewer, more or other ids than planned, a missing receipt, a repeated or
             unexpected receipt all fail.
 
@@ -316,8 +317,10 @@ def run_shard(root, suite, shard, receipt):
         result = runner.run(unittest.TestSuite(tests))
     except BaseException as exc:  # SystemExit or KeyboardInterrupt out of a fixture
         raise ShardError(f'the unittest run did not complete: {exc!r}') from exc
-    slowest = sorted(result.seconds.items(), key=lambda item: -item[1])[:SHOWN]
-    print(f'slowest modules of {label}: ' + ', '.join(f'{name} {seconds:.1f}s' for name, seconds in slowest), flush=True)
+    # What a later re-tuning of WEIGHTS reads: every module that took a second or more, and the total.
+    longest = sorted(((name, seconds) for name, seconds in result.seconds.items() if seconds >= 1.0), key=lambda item: -item[1])
+    print(f'seconds of {label}: total {sum(result.seconds.values()):.1f}; modules of 1 s or more: '
+          + ', '.join(f'{name} {seconds:.1f}' for name, seconds in longest), flush=True)
     counts = counters(result)
     text = ', '.join(f'{name}={value}' for name, value in counts.items())
     if not accepted(counts):
@@ -400,22 +403,15 @@ def check_receipts(plan, receipts):
             problems.append(f'{key}: the receipt is of {output_key(receipt["suite"], receipt["shard"])}')
         elif not issues:
             valid[key] = receipt
-    executed = {name: 0 for name in UNIVERSES}
     for key, planned in plan['shards'].items():
         label = f'{planned["suite"]} shard {planned["shard"]}/{planned["shards"]}'
         if key not in receipts:
             problems.append(f'no receipt for {label}')
         elif key in valid:
-            receipt = valid[key]
             for field in ('count', 'sha256'):
-                if receipt[field] != planned[field]:
-                    problems.append(f'{label} ran other ids than planned: {field} {receipt[field]} instead of {planned[field]}')
+                if valid[key][field] != planned[field]:
+                    problems.append(f'{label} ran other ids than planned: {field} {valid[key][field]} instead of {planned[field]}')
                     break
-            else:
-                executed[SUITES[planned['suite']]['universe']] += receipt['count']
-    for name, spec in plan['universes'].items():
-        if executed[name] != spec['count']:
-            problems.append(f'universe {name}: {executed[name]} ids executed by accepted shards for {spec["count"]} discovered')
     return problems
 
 
@@ -484,9 +480,9 @@ def main(argv=None):
     run.add_argument('--root', required=True)
     run.add_argument('--suite', required=True, choices=sorted(SUITES))
     run.add_argument('--shard', required=True)
-    run.add_argument('--receipt', required=True)
+    run.add_argument('--result', required=True)
     out = commands.add_parser('emit')
-    out.add_argument('--receipt', required=True)
+    out.add_argument('--result', required=True)
     out.add_argument('--output', required=True, help='the job outputs file; receives <suite>_<shard>=<json>')
     gate = commands.add_parser('needs')
     gate.add_argument('--needs-env', required=True, help='the environment variable that holds toJSON(needs)')
@@ -502,9 +498,9 @@ def main(argv=None):
             for key, planned in document['shards'].items():
                 print(f'  {key}: {planned["count"]} ids, sha256 {planned["sha256"][:12]}', flush=True)
         elif args.command == 'run':
-            run_shard(os.path.abspath(args.root), args.suite, _parse_shard(args.shard, args.suite), args.receipt)
+            run_shard(os.path.abspath(args.root), args.suite, _parse_shard(args.shard, args.suite), args.result)
         elif args.command == 'emit':
-            emit(args.receipt, args.output)
+            emit(args.result, args.output)
         elif args.command == 'needs':
             check_needs(_load_needs(os.environ.get(args.needs_env)))
             print(f'every required job ended in success: {", ".join(REQUIRED_JOBS)}', flush=True)

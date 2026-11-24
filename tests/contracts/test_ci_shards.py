@@ -125,14 +125,14 @@ def ci_problems(text):
         problems.append('each job checks out without persisting credentials')
     # Shard suites: each one is run once, by the script, isolated, with its receipt published after it.
     for suite, spec in ci_shard.SUITES.items():
-        runs = re.findall(rf'ci_shard\.py"? run \\\n\s+--root "\$GITHUB_WORKSPACE" --suite {suite} --shard (.+?) --receipt', text)
+        runs = re.findall(rf'ci_shard\.py"? run \\\n\s+--root "\$GITHUB_WORKSPACE" --suite {suite} --shard (.+?) --result', text)
         count = spec['shards']
         expected = ['${{ matrix.shard }}/%d' % count] if count > 1 else ['1/1']
         if runs != expected:
             problems.append(f'suite {suite} runs once as shard {expected[0]}, found {runs}')
     if len(re.findall(r' run \\\n\s+--root', text)) != len(ci_shard.SUITES):
         problems.append('one run step per suite')
-    if len(re.findall(r'ci_shard\.py" emit --receipt "\$receipt" --output "\$GITHUB_OUTPUT"', text)) != len(ci_shard.SUITES):
+    if len(re.findall(r'ci_shard\.py" emit --result "\$receipt" --output "\$GITHUB_OUTPUT"', text)) != len(ci_shard.SUITES):
         problems.append('every run step publishes its receipt with `emit`')
     for line in re.findall(r'^\s+(\S.*ci_shard\.py.*)$', text, re.MULTILINE):
         if not re.match(r'(?:run: )?(?:python -I|"\$RUNNER_TEMP/build-tests-venv/bin/python" -I -B) ', line) and 'name:' not in line and '#' not in line:
@@ -283,7 +283,7 @@ class WorkflowMutantTests(unittest.TestCase):
             self.assertIn(marker, TEXT)
             self.assertRejects(TEXT.replace(marker, f'--suite {suite}_other --shard 1/1'), f'suite {suite} runs once')
         for suite in ('architecture', 'hosted_ecr', 'hosted_model'):
-            text = re.sub(rf'(--suite {suite} --shard 1/1 --receipt "\$receipt"\n)\s+python -I "\$GITHUB_WORKSPACE/pipeline/scripts/ci_shard\.py" emit [^\n]*\n', r'\1', TEXT)
+            text = re.sub(rf'(--suite {suite} --shard 1/1 --result "\$receipt"\n)\s+python -I "\$GITHUB_WORKSPACE/pipeline/scripts/ci_shard\.py" emit [^\n]*\n', r'\1', TEXT)
             self.assertNotEqual(text, TEXT)
             self.assertRejects(text, 'emit')
         self.assertRejects(re.sub(r'      - name: Plan the shards.*?\n\n', '', TEXT, flags=re.S), 'plans the shards once')
@@ -551,9 +551,9 @@ class EndToEndTests(unittest.TestCase):
             for index in range(1, spec['shards'] + 1):
                 receipt, out = cls.work / f'{suite}-{index}.json', cls.work / f'{suite}-{index}.out'
                 done = script('run', '--root', str(cls.root), '--suite', suite, '--shard', f'{index}/{spec["shards"]}',
-                              '--receipt', str(receipt), cwd=cls.work)
+                              '--result', str(receipt), cwd=cls.work)
                 assert done.returncode == 0, done.stdout + done.stderr
-                done = script('emit', '--receipt', str(receipt), '--output', str(out), cwd=cls.work)
+                done = script('emit', '--result', str(receipt), '--output', str(out), cwd=cls.work)
                 assert done.returncode == 0, done.stdout + done.stderr
                 cls.outputs.update(read_outputs(out))
 
@@ -625,8 +625,8 @@ class EndToEndTests(unittest.TestCase):
         for index in (1, 2, 3):
             receipt, out = self.work / f'late-{index}.json', self.work / f'late-{index}.out'
             self.assertEqual(script('run', '--root', str(changed), '--suite', 'unit', '--shard', f'{index}/3',
-                                    '--receipt', str(receipt), cwd=self.work).returncode, 0)
-            self.assertEqual(script('emit', '--receipt', str(receipt), '--output', str(out), cwd=self.work).returncode, 0)
+                                    '--result', str(receipt), cwd=self.work).returncode, 0)
+            self.assertEqual(script('emit', '--result', str(receipt), '--output', str(out), cwd=self.work).returncode, 0)
             receipts.update(read_outputs(out))
         needs = self.needs()
         for key, value in receipts.items():
@@ -666,7 +666,7 @@ class ShardRunTests(unittest.TestCase):
                     shard_dir.mkdir(exist_ok=True)
                     write_tree(self.root, {'tests/test_m1.py': code, 'tests/test_m2.py': code, 'tests/test_m3.py': code})
                     receipt = shard_dir / 'receipt.json'
-                    done = script('run', '--root', str(self.root), '--suite', 'unit', '--shard', f'{shard}/3', '--receipt', str(receipt), cwd=self.work)
+                    done = script('run', '--root', str(self.root), '--suite', 'unit', '--shard', f'{shard}/3', '--result', str(receipt), cwd=self.work)
                     self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
                     self.assertIn('rejected', done.stdout)
                     self.assertFalse(receipt.exists())
@@ -676,10 +676,10 @@ class ShardRunTests(unittest.TestCase):
         for shard in (1, 2, 3):
             write_tree(self.root, {'tests/test_m1.py': code, 'tests/test_m2.py': code, 'tests/test_m3.py': code})
             receipt = self.work / f'exit-{shard}.json'
-            done = script('run', '--root', str(self.root), '--suite', 'unit', '--shard', f'{shard}/3', '--receipt', str(receipt), cwd=self.work)
+            done = script('run', '--root', str(self.root), '--suite', 'unit', '--shard', f'{shard}/3', '--result', str(receipt), cwd=self.work)
             self.assertEqual(done.returncode, 0)  # the very case the receipt exists for
             self.assertFalse(receipt.exists())
-            emit = script('emit', '--receipt', str(receipt), '--output', str(self.work / 'out'), cwd=self.work)
+            emit = script('emit', '--result', str(receipt), '--output', str(self.work / 'out'), cwd=self.work)
             self.assertEqual(emit.returncode, 1)
             self.assertIn('ended without an accepted result', emit.stdout)
             self.assertFalse((self.work / 'out').exists())
@@ -689,7 +689,7 @@ class ShardRunTests(unittest.TestCase):
         write_tree(self.root, {'tests/test_m1.py': code, 'tests/test_m2.py': code, 'tests/test_m3.py': code})
         for shard in (1, 2, 3):
             receipt = self.work / f'fixture-{shard}.json'
-            done = script('run', '--root', str(self.root), '--suite', 'unit', '--shard', f'{shard}/3', '--receipt', str(receipt), cwd=self.work)
+            done = script('run', '--root', str(self.root), '--suite', 'unit', '--shard', f'{shard}/3', '--result', str(receipt), cwd=self.work)
             self.assertEqual(done.returncode, 1, done.stdout)
             self.assertIn('the unittest run did not complete', done.stdout)
             self.assertFalse(receipt.exists())
@@ -703,21 +703,21 @@ class ShardRunTests(unittest.TestCase):
             with self.subTest(receipt=name):
                 path = self.work / 'receipt.json'
                 path.write_text(json.dumps(document), encoding='utf-8')
-                done = script('emit', '--receipt', str(path), '--output', str(out), cwd=self.work)
+                done = script('emit', '--result', str(path), '--output', str(out), cwd=self.work)
                 self.assertEqual(done.returncode, 1, done.stdout)
                 self.assertFalse(out.exists())
         path = self.work / 'receipt.json'
         path.write_text(json.dumps(good), encoding='utf-8')
-        self.assertEqual(script('emit', '--receipt', str(path), '--output', str(out), cwd=self.work).returncode, 0)
+        self.assertEqual(script('emit', '--result', str(path), '--output', str(out), cwd=self.work).returncode, 0)
         self.assertEqual(read_outputs(out), {'unit_1': json.dumps(good, separators=(',', ':'))})
         path.write_text('{not json', encoding='utf-8')
-        self.assertEqual(script('emit', '--receipt', str(path), '--output', str(out), cwd=self.work).returncode, 1)
+        self.assertEqual(script('emit', '--result', str(path), '--output', str(out), cwd=self.work).returncode, 1)
 
     def test_the_shard_argument_must_fit_the_table(self):
         write_tree(self.root)
         for argument in ('1/2', '0/3', '4/3', '3', 'a/b', '1/3/3', ''):
             with self.subTest(shard=argument):
-                done = script('run', '--root', str(self.root), '--suite', 'unit', '--shard', argument, '--receipt', str(self.work / 'r.json'), cwd=self.work)
+                done = script('run', '--root', str(self.root), '--suite', 'unit', '--shard', argument, '--result', str(self.work / 'r.json'), cwd=self.work)
                 self.assertEqual(done.returncode, 1)
                 self.assertIn('--shard', done.stdout)
 
@@ -727,7 +727,7 @@ class ShardRunTests(unittest.TestCase):
         self.assertEqual(plan.returncode, 1)
         self.assertIn('could not be imported', plan.stdout)
         self.assertFalse((self.work / 'plan.out').exists())
-        done = script('run', '--root', str(self.root), '--suite', 'unit', '--shard', '1/3', '--receipt', str(self.work / 'r.json'), cwd=self.work)
+        done = script('run', '--root', str(self.root), '--suite', 'unit', '--shard', '1/3', '--result', str(self.work / 'r.json'), cwd=self.work)
         self.assertEqual(done.returncode, 1)
         self.assertIn('could not be imported', done.stdout)
 
@@ -737,6 +737,46 @@ class ShardRunTests(unittest.TestCase):
         plan = script('plan', '--root', str(self.root), '--output', str(self.work / 'plan.out'), cwd=self.work)
         self.assertEqual(plan.returncode, 1)
         self.assertIn('shard without tests', plan.stdout)
+
+    def plan_with(self, patch):
+        """The ``plan`` command over the tree, after ``patch`` changed the table of the script (in a subprocess)."""
+        code = ('import importlib.util, sys\n'
+                'spec = importlib.util.spec_from_file_location("ci_shard_patched", sys.argv[1])\n'
+                'm = importlib.util.module_from_spec(spec)\n'
+                'spec.loader.exec_module(m)\n' + patch + '\nsys.exit(m.main(sys.argv[2:]))\n')
+        return subprocess.run([sys.executable, '-I', '-c', code, str(SCRIPT), 'plan', '--root', str(self.root),
+                               '--output', str(self.work / 'plan.out')], cwd=self.work, capture_output=True, text=True, timeout=120)
+
+    def test_suites_that_overlap_or_leave_a_module_out_are_not_a_partition(self):
+        write_tree(self.root, {'tests/test_m4.py': SYNTHETIC['tests/test_m3.py']})
+        done = self.plan_with("m.SUITES['unit']['exclude'] = ()")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn('not an exact partition', done.stdout)
+        self.assertIn('extra or repeated tests.architecture.test_arch', done.stdout)
+        done = self.plan_with("m.SUITES['unit']['include'] = ('tests.test_m1.', 'tests.test_m2.', 'tests.test_m3.')")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn('not an exact partition', done.stdout)
+        self.assertIn('missing tests.test_m4.M.test_1', done.stdout)
+        self.assertFalse((self.work / 'plan.out').exists())
+        self.assertEqual(self.plan_with('pass').returncode, 0)
+
+    def test_an_id_that_discovery_lists_twice_fails_the_plan(self):
+        write_tree(self.root, {'tests/test_dup.py': 'import unittest\nclass D(unittest.TestCase):\n    def test_1(self):\n        pass\n'
+                                                    'def load_tests(loader, tests, pattern):\n    suite = unittest.TestSuite()\n'
+                                                    '    suite.addTests(tests)\n    suite.addTests(tests)\n    return suite\n'})
+        done = script('plan', '--root', str(self.root), '--output', str(self.work / 'plan.out'), cwd=self.work)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn('lists an id twice: tests.test_dup.D.test_1', done.stdout)
+
+    def test_a_test_that_is_never_started_fails_the_shard_even_when_the_counters_are_clean(self):
+        silent = ('import unittest\nclass Normal(unittest.TestCase):\n    def test_a(self):\n        pass\n'
+                  'class Silent(unittest.TestCase):\n    def run(self, result=None):\n        return None\n    def test_s(self):\n        pass\n')
+        write_tree(self.root, {'tests/test_m1.py': silent})
+        receipt = self.work / 'silent.json'
+        done = script('run', '--root', str(self.root), '--suite', 'unit', '--shard', '1/3', '--result', str(receipt), cwd=self.work)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn('ran other ids than the plan: missing tests.test_m1.Silent.test_s', done.stdout)
+        self.assertFalse(receipt.exists())
 
     def test_an_empty_universe_fails_the_plan(self):
         write_tree(self.root, {'hosted/ecr_conformance/tests/test_e.py': 'x = 1\n'})
