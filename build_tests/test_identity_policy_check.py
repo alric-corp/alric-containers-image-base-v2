@@ -440,12 +440,17 @@ class S3RecordsNotGranted(unittest.TestCase):
 
     def test_the_lifecycle_read_is_declared_as_a_gap_and_not_granted(self):
         line = function(MATRIX, 's3_records_preflight_read')
-        self.assertEqual(line['not_granted'], ['s3:GetBucketLifecycleConfiguration@P-1'])
-        self.assertNotIn('s3:GetBucketLifecycleConfiguration', klass(MATRIX, 'P-1')['actions'])
+        # The IAM action of the API GetBucketLifecycleConfiguration is s3:GetLifecycleConfiguration (the Service
+        # Authorization Reference maps the operation to it); s3:GetBucketLifecycleConfiguration is not an IAM action.
+        self.assertEqual(line['not_granted'], ['s3:GetLifecycleConfiguration@P-1'])
+        self.assertNotIn('s3:GetLifecycleConfiguration', klass(MATRIX, 'P-1')['actions'])
+        self.assertNotIn('s3:GetBucketLifecycleConfiguration', json.dumps(
+            [item['actions'] for role in (MATRIX['role'], MATRIX['role_hom']) for item in role['classes']]))
         gaps = {item['id']: item for item in MATRIX['gaps']}
         self.assertEqual(gaps['G-6']['env'], 'DEV')
-        self.assertEqual(gaps['G-6']['missing_actions'], ['s3:GetBucketLifecycleConfiguration@P-1'])
-        self.assertIn('PENDENTE', gaps['G-6']['adjustment'])
+        self.assertEqual(gaps['G-6']['missing_actions'], ['s3:GetLifecycleConfiguration@P-1'])
+        self.assertIn('D59', gaps['G-6']['adjustment'])
+        self.assertIn('Owner', gaps['G-6']['adjustment'])
         self.assertEqual(gaps['G-7']['env'], 'HOM')
 
     def test_gap_removed_while_the_line_declares_it(self):
@@ -460,7 +465,7 @@ class S3RecordsNotGranted(unittest.TestCase):
 
     def test_declared_as_not_granted_but_the_class_grants_it(self):
         matrix = mutant()
-        klass(matrix, 'P-1')['actions'].append('s3:GetBucketLifecycleConfiguration')
+        klass(matrix, 'P-1')['actions'].append('s3:GetLifecycleConfiguration')
         self.assertTrue(any(item.startswith('V-9') and 'class grants it' in item for item in ipc.verify(matrix, MATRIX)))
 
     def test_a_write_cannot_be_declared_as_not_granted(self):
@@ -517,6 +522,8 @@ class TrustAndRuleMutants(unittest.TestCase):
         matrix = mutant()
         matrix['risks'] = []
         matrix['role']['trust']['distinguishes_workflow'] = True
+        self.assertIn('V-7', ids(ipc.verify(matrix, MATRIX)))  # the HOM role still does not tell them apart
+        matrix['role_hom']['trust']['distinguishes_workflow'] = True
         self.assertNotIn('V-7', ids(ipc.verify(matrix, MATRIX)))
 
     def test_candidate_removes_a_forbidden_action_from_the_rules(self):
@@ -565,6 +572,339 @@ class TrustAndRuleMutants(unittest.TestCase):
             weak['rules']['untrusted_triggers'].remove('push')
             (repo / ipc.MATRIX).write_text(json.dumps(weak), encoding='utf-8')
             self.assertEqual(run(['--repo-root', str(repo), '--base-ref', 'base']), 1)
+
+
+# ---------------------------------------------------------------------------------------------------
+# #234, D59: binding of workflows to the matrix (V-11), the HOM role block of D57 (V-12), the effective
+# permissions (E-1 to E-4) and the rules judged against the base.
+
+def hom(matrix, name):
+    return next(item for item in matrix['role_hom']['classes'] if item['id'] == name)
+
+
+def messages(findings, rule):
+    return [item for item in findings if item.startswith(rule)]
+
+
+class BindingV11(unittest.TestCase):
+    def run_verify(self, matrix=None, texts=None, actions=None):
+        return ipc.verify(matrix or mutant(), MATRIX, dict(WORKFLOWS) if texts is None else texts, actions)
+
+    def test_the_real_tree_is_closed(self):
+        self.assertEqual(messages(self.run_verify(), 'V-11'), [])
+
+    def test_retry_remediate_is_carried_by_promote_dev_which_covers_its_needs(self):
+        line = function(MATRIX, 'retry_remediate')
+        self.assertEqual(line['carried_by'], ['promote-dev.yml'])
+        self.assertEqual(line['workflows'], [])
+
+    def test_function_that_needs_the_role_with_no_workflow_carrier_or_consumer(self):
+        matrix = mutant()
+        del function(matrix, 'retry_remediate')['carried_by']
+        self.assertTrue(messages(self.run_verify(matrix), 'V-11 retry_remediate: needs the role and has no workflow'))
+
+    def test_carrier_that_is_not_a_workflow_of_the_matrix(self):
+        matrix = mutant()
+        function(matrix, 'retry_remediate')['carried_by'] = ['nao-existe.yml']
+        self.assertTrue(messages(self.run_verify(matrix), 'V-11 retry_remediate: carrier nao-existe.yml'))
+
+    def test_carrier_that_does_not_assume_the_role(self):
+        matrix = mutant()
+        function(matrix, 'retry_remediate')['carried_by'] = ['ci.yml']
+        self.assertTrue(messages(self.run_verify(matrix), 'V-11 retry_remediate: carrier ci.yml is not a workflow'))
+
+    def test_carrier_that_does_not_cover_the_needs_of_the_function(self):
+        matrix = mutant()
+        function(matrix, 'retry_remediate')['carried_by'] = ['inspect-dev.yml']  # a reader: no PutImage, no PutObject
+        found = messages(self.run_verify(matrix), 'V-11 retry_remediate: carrier inspect-dev.yml does not cover')
+        self.assertTrue(any('s3:PutObject@P-3' in item for item in found))
+
+    def test_function_whose_workflows_none_assumes_the_role(self):
+        matrix = mutant()
+        entry = next(item for item in matrix['workflows'] if item['file'] == 'sign-dev.yml')
+        entry['assumes_role'] = False
+        found = self.run_verify(matrix)
+        self.assertTrue(messages(found, 'V-11 sign: needs the role but none of its workflows assumes it'))
+
+    def test_carried_by_on_a_function_that_needs_nothing(self):
+        matrix = mutant()
+        function(matrix, 'planning')['carried_by'] = ['promote-dev.yml']
+        self.assertTrue(messages(self.run_verify(matrix), 'V-11 planning: carried_by'))
+
+    def test_the_s3_records_line_is_allowed_without_a_workflow_by_its_consumer(self):
+        matrix = mutant()
+        self.assertEqual(function(matrix, 's3_records_preflight_read')['workflows'], [])
+        self.assertEqual(messages(self.run_verify(matrix), 'V-11 s3_records'), [])
+
+    def test_scan_local_reuse_sees_local_actions_not_reusable_workflows_nor_comments(self):
+        self.assertTrue(ipc.scan_local_reuse('      - uses: ./.github/actions/x\n'))
+        self.assertTrue(ipc.scan_local_reuse("      - uses: './local/action'\n"))
+        self.assertTrue(ipc.scan_local_reuse('  a: { uses: ./.github/actions/x }\n'))
+        self.assertFalse(ipc.scan_local_reuse('      - uses: ./.github/workflows/x.yml\n'))
+        self.assertFalse(ipc.scan_local_reuse('      # uses: ./.github/actions/x\n'))
+        self.assertFalse(ipc.scan_local_reuse('      - uses: actions/checkout@v4\n'))
+
+    def test_local_action_in_a_workflow_declared_without_the_role(self):
+        texts = dict(WORKFLOWS)
+        texts['ci.yml'] += '      - uses: ./.github/actions/deploy\n'
+        self.assertTrue(messages(self.run_verify(texts=texts), 'V-11 ci.yml: uses a local action'))
+
+    def test_local_action_in_a_workflow_declared_with_the_role_is_not_this_rule(self):
+        texts = dict(WORKFLOWS)
+        texts['sign-dev.yml'] += '      - uses: ./.github/actions/deploy\n'
+        self.assertEqual(messages(self.run_verify(texts=texts), 'V-11 sign-dev.yml'), [])
+
+    def test_local_action_file_that_assumes_the_role(self):
+        actions = {'.github/actions/x/action.yml': 'runs:\n  using: composite\n  steps:\n    - uses: aws-actions/configure-aws-credentials@v4\n'}
+        self.assertTrue(messages(self.run_verify(actions=actions), 'V-11 .github/actions/x/action.yml'))
+        self.assertEqual(messages(self.run_verify(actions={'.github/actions/x/action.yml': 'runs:\n  using: composite\n'}), 'V-11'), [])
+
+    def test_cli_reads_local_actions_from_the_tree(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / ipc.MATRIX).parent.mkdir(parents=True)
+            (root / ipc.MATRIX).write_text(json.dumps(MATRIX), encoding='utf-8')
+            (root / ipc.WORKFLOWS).mkdir(parents=True)
+            for name, body in WORKFLOWS.items():
+                (root / ipc.WORKFLOWS / name).write_text(body, encoding='utf-8')
+            self.assertEqual(run(['--repo-root', scratch]), 0)
+            action = root / '.github' / 'actions' / 'x' / 'action.yaml'
+            action.parent.mkdir(parents=True)
+            action.write_text('steps:\n  - run: echo $AWS_WEB_IDENTITY_TOKEN_FILE\n', encoding='utf-8')
+            self.assertEqual(run(['--repo-root', scratch]), 1)
+
+    def test_workflow_on_disk_and_matrix_agree_both_ways_on_the_real_tree(self):
+        self.assertEqual(sorted(WORKFLOWS), sorted(item['file'] for item in MATRIX['workflows']))
+        self.assertEqual(sorted(name for item in MATRIX['functions'] for name in item['workflows']),
+                         sorted(WORKFLOWS))
+
+
+class HomBlockV12(unittest.TestCase):
+    def test_the_real_block_is_one_external_role_not_provisioned(self):
+        block = MATRIX['role_hom']
+        self.assertEqual((block['count'], block['environment'], block['external_to_iac'], block['status'], block['decision']),
+                         (1, 'HOM', True, 'NAO_PROVISIONADA', 'D57'))
+        self.assertEqual(ipc.check_hom_block(MATRIX, WORKFLOWS), [])
+
+    def test_the_hom_classes_have_no_dev_resource_and_no_destructive_or_iam_action(self):
+        for item in MATRIX['role_hom']['classes']:
+            self.assertEqual(item['env'], 'HOM')
+            for action in item['actions']:
+                self.assertFalse(action.startswith(('iam:', 'kms:', 'sts:')), action)
+                self.assertNotRegex(action, r'Delete|\*|CreateRepository|PutBucket|PutLifecycle')
+
+    def test_block_missing(self):
+        matrix = mutant()
+        del matrix['role_hom']
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 the matrix must declare the HOM role block'))
+
+    def test_block_not_external_wrong_environment_or_status(self):
+        for key, value, text in (('external_to_iac', False, 'external to the IaC'), ('environment', 'DEV', 'environment HOM'),
+                                 ('status', 'PROVISIONADA', 'neither NAO_PROVISIONADA')):
+            matrix = mutant()
+            matrix['role_hom'][key] = value
+            self.assertTrue(any(text in item for item in messages(ipc.verify(matrix, MATRIX), 'V-12')), key)
+
+    def test_second_hom_role_per_account(self):
+        matrix = mutant()
+        matrix['role_hom']['count'] = 2
+        self.assertTrue(any('per account (HOM)' in item for item in messages(ipc.verify(matrix, MATRIX), 'V-1')))
+
+    def test_dev_class_inside_the_hom_role_and_the_reverse(self):
+        matrix = mutant()
+        hom(matrix, 'H-1')['env'] = 'DEV'
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 H-1: class of environment DEV in the HOM role'))
+        matrix = mutant()
+        klass(matrix, 'P-1')['env'] = 'HOM'
+        self.assertIn('V-8', ids(ipc.verify(matrix, MATRIX)))
+
+    def test_class_id_declared_in_both_roles(self):
+        matrix = mutant()
+        hom(matrix, 'H-1')['id'] = 'P-1'
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 P-1: class id declared twice'))
+
+    def test_hom_wildcard_forbidden_service_and_destructive_action(self):
+        for action, rule in (('s3:*', 'V-1'), ('iam:PassRole', 'V-1'), ('ecr:BatchDeleteImage', 'V-1'), ('sts:AssumeRole', 'V-1')):
+            matrix = mutant()
+            hom(matrix, 'H-6')['actions'].append(action)
+            self.assertIn(rule, ids(ipc.verify(matrix, MATRIX)), action)
+
+    def test_hom_trust_is_checked_like_the_dev_trust(self):
+        matrix = mutant()
+        matrix['role_hom']['trust']['audience_exact'] = False
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-7 T-R3 (HOM)'))
+
+    def test_dev_function_needing_a_hom_class(self):
+        matrix = mutant()
+        function(matrix, 'detection')['needs']['H-1'] = ['s3:ListBucket']
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 detection: DEV function needs the HOM class H-1'))
+
+    def test_hom_function_that_writes_in_dev(self):
+        matrix = mutant()
+        function(matrix, 'promote_hom')['planned_needs']['P-3'] = ['s3:PutObject']
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue(messages(found, 'V-12 promote_hom: HOM function writes s3:PutObject@P-3'))
+        self.assertTrue(messages(found, 'V-4 promote_hom: aggregates s3:PutObject@P-3'))
+
+    def test_planned_need_that_the_hom_class_does_not_grant(self):
+        matrix = mutant()
+        function(matrix, 'approve_hom')['planned_needs']['H-3'].append('s3:DeleteObject')
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-3 approve_hom: s3:DeleteObject is not granted by H-3'))
+
+    def test_dropping_the_owner_of_a_planned_write_is_a_weakening(self):
+        matrix = mutant()
+        del matrix['rules']['exclusive_writes']['ecr:PutImage@H-6']
+        found = ipc.verify(matrix, MATRIX)
+        self.assertIn('V-10', ids(found))  # a dropped owner entry is also a weakening against the base
+
+    def test_planned_write_owned_by_the_other_function(self):
+        matrix = mutant()
+        function(matrix, 'approve_hom')['planned_needs']['H-6'] = ['ecr:PutImage']
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-4 approve_hom: aggregates ecr:PutImage@H-6'))
+
+    def test_read_only_hom_function_cannot_plan_a_write(self):
+        matrix = mutant()
+        function(matrix, 'approve_hom')['read_only'] = True
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-2 approve_hom'))
+
+    def test_planned_workflow_installed_before_the_role_is_read_back(self):
+        texts = dict(WORKFLOWS)
+        texts['promote-hom.yml'] = DISPATCH
+        found = ipc.verify(mutant(), MATRIX, texts)
+        self.assertTrue(messages(found, 'V-12 promote-hom.yml: installed in the workflows folder before the HOM role was read back'))
+        self.assertTrue(messages(found, 'V-5 promote-hom.yml: workflow on disk is not in the matrix'))
+
+    def test_planned_workflow_also_in_the_matrix_or_planned_twice(self):
+        matrix = mutant()
+        matrix['workflows'].append({'file': 'approve-policy-hom.yml', 'function': 'approve_hom', 'triggers': ['workflow_dispatch'],
+                                    'id_token': True, 'assumes_role': True})
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 approve-policy-hom.yml: planned and also installed'))
+        matrix = mutant()
+        function(matrix, 'promote_hom')['planned_workflows'].append(
+            dict(function(matrix, 'approve_hom')['planned_workflows'][0]))
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 approve-policy-hom.yml: planned twice'))
+
+    def test_planned_workflow_must_be_marked_not_installed_and_dispatch_only(self):
+        matrix = mutant()
+        entry = function(matrix, 'promote_hom')['planned_workflows'][0]
+        entry['installed'] = True
+        entry['triggers'] = ['workflow_dispatch', 'push']
+        found = messages(ipc.verify(matrix, MATRIX), 'V-12 promote-hom.yml')
+        self.assertEqual(len(found), 2)
+
+    def test_dev_function_cannot_carry_a_plan(self):
+        matrix = mutant()
+        function(matrix, 'detection')['planned_workflows'] = [dict(
+            function(matrix, 'promote_hom')['planned_workflows'][0], file='x.yml')]
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 detection: planned needs or workflows not allowed'))
+
+    def test_hom_function_with_installed_needs_while_not_provisioned_is_v8(self):
+        matrix = mutant()
+        function(matrix, 'approve_hom')['needs'] = {'H-1': ['s3:ListBucket']}
+        self.assertIn('V-8', ids(ipc.verify(matrix, MATRIX)))
+
+    def test_after_the_read_back_the_plan_moves_into_needs_and_workflows(self):
+        matrix = mutant()
+        matrix['role_hom']['status'] = 'READ_BACK'
+        for name, file in (('approve_hom', 'approve-policy-hom.yml'), ('promote_hom', 'promote-hom.yml')):
+            item = function(matrix, name)
+            item['needs'], item['workflows'] = item.pop('planned_needs'), [file]
+            del item['planned_workflows']
+            item['status'] = 'HOM completo'
+            matrix['workflows'].append({'file': file, 'function': name, 'triggers': ['workflow_dispatch'],
+                                        'id_token': True, 'assumes_role': True})
+        texts = dict(WORKFLOWS)
+        for file in ('approve-policy-hom.yml', 'promote-hom.yml'):
+            texts[file] = ('name: x\non:\n  workflow_dispatch:\npermissions: {}\njobs:\n  a:\n    permissions:\n'
+                           '      id-token: write\n    env:\n      ROLE: ${{ vars.FACTORY_V2_HOM_OPERATOR_ROLE_ARN }}\n')
+        self.assertEqual(ipc.verify(matrix, MATRIX, texts), [])
+        # the same tree with the plan left behind is refused
+        matrix['role_hom']['status'] = 'READ_BACK'
+        function(matrix, 'approve_hom')['planned_needs'] = {'H-1': ['s3:ListBucket']}
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX, texts), 'V-12 approve_hom: planned needs or workflows not allowed'))
+
+    def test_the_hom_functions_read_dev_only(self):
+        for name in ('approve_hom', 'promote_hom'):
+            for class_id, actions in function(MATRIX, name)['planned_needs'].items():
+                if class_id.startswith('P-'):
+                    self.assertFalse([a for a in actions if ipc.is_write(a, MATRIX['rules']['write_action_prefixes'])], class_id)
+
+    def test_excess_reports_hom_functions_only_when_they_have_needs(self):
+        self.assertNotIn('approve_hom', ipc.excess(MATRIX))
+        matrix = mutant()
+        function(matrix, 'approve_hom')['needs'] = {'H-1': ['s3:ListBucket']}
+        self.assertTrue(all(key.endswith(tuple(f'@H-{n}' for n in range(1, 7))) for key in ipc.excess(matrix)['approve_hom']))
+
+
+class RulesAgainstTheBase(unittest.TestCase):
+    def test_a_candidate_that_only_adds_a_write_class_with_its_owner_is_judged_by_its_own_rules(self):
+        matrix = mutant()
+        matrix['role']['classes'].append({'id': 'P-9', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:PutObject']})
+        matrix['rules']['exclusive_writes']['s3:PutObject@P-9'] = ['detection']
+        function(matrix, 'detection')['read_only'] = False
+        function(matrix, 'detection')['needs']['P-9'] = ['s3:PutObject']
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-4'), [])
+        del matrix['rules']['exclusive_writes']['s3:PutObject@P-9']
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-4 detection: write s3:PutObject@P-9 has no declared owner'))
+
+    def test_a_candidate_that_weakens_is_judged_by_the_rules_of_the_base(self):
+        matrix = mutant()
+        matrix['rules']['forbidden_services'].remove('iam')
+        klass(matrix, 'P-1')['actions'].append('iam:GetRole')
+        found = ipc.verify(matrix, MATRIX)
+        self.assertIn('V-10', ids(found))
+        self.assertTrue(messages(found, 'V-1 P-1: forbidden service in iam:GetRole'))
+        self.assertEqual(messages(ipc.verify(matrix), 'V-1 P-1'), [])  # without a base the weakening passes
+
+
+class EffectiveReconciliation(unittest.TestCase):
+    def doc(self, *rows, environment='DEV'):
+        return {'schema': 'identity-effective-observations/v1', 'role_environment': environment,
+                'observations': [{'action': a, 'class': c, 'result': r} for a, c, r in rows]}
+
+    def test_the_gap_confirmed_absent_and_a_granted_read_allowed_are_clean(self):
+        findings, unobserved = ipc.reconcile_effective(MATRIX, self.doc(
+            ('s3:GetLifecycleConfiguration', 'P-1', 'DENIED'), ('s3:ListBucket', 'P-1', 'ALLOWED')))
+        self.assertEqual(findings, [])
+        self.assertIn('s3:GetBucketPolicy@P-1', unobserved)
+        self.assertNotIn('s3:ListBucket@P-1', unobserved)
+
+    def test_e1_the_matrix_grants_what_the_role_denies(self):
+        findings, _ = ipc.reconcile_effective(MATRIX, self.doc(('s3:ListBucket', 'P-1', 'DENIED')))
+        self.assertEqual(findings, ['E-1 s3:ListBucket@P-1: the matrix grants it but the role was DENIED'])
+
+    def test_e2_the_gap_is_closed_in_the_role_but_the_matrix_still_declares_it(self):
+        findings, _ = ipc.reconcile_effective(MATRIX, self.doc(('s3:GetLifecycleConfiguration', 'P-1', 'ALLOWED')))
+        self.assertEqual(len(findings), 1)
+        self.assertTrue(findings[0].startswith('E-2 s3:GetLifecycleConfiguration@P-1'))
+
+    def test_e3_the_role_allows_what_the_matrix_does_not_grant(self):
+        findings, _ = ipc.reconcile_effective(MATRIX, self.doc(('iam:GetRole', 'P-1', 'ALLOWED'), ('iam:GetRole', 'P-1', 'DENIED')))
+        self.assertEqual(findings, ['E-3 iam:GetRole@P-1: observed ALLOWED but the matrix does not grant it'])
+
+    def test_e4_error_is_inconclusive_never_a_pass(self):
+        findings, _ = ipc.reconcile_effective(MATRIX, self.doc(('s3:ListBucket', 'P-1', 'ERROR')))
+        self.assertTrue(findings[0].startswith('E-4 s3:ListBucket@P-1'))
+
+    def test_the_hom_role_has_no_gap_in_the_dev_list(self):
+        findings, _ = ipc.reconcile_effective(MATRIX, self.doc(('s3:GetLifecycleConfiguration', 'H-1', 'ALLOWED'), environment='HOM'))
+        self.assertEqual(findings, [])
+
+    def test_bad_documents_are_input_errors(self):
+        for document in ({}, self.doc(environment='PROD'), dict(self.doc(), schema='v0'),
+                         self.doc(('s3:ListBucket', 'P-1', 'MAYBE'))):
+            with self.assertRaises(ipc.InputError):
+                ipc.reconcile_effective(MATRIX, document)
+
+    def test_cli_exit_codes(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / 'obs.json'
+            for document, expected in ((self.doc(('s3:GetLifecycleConfiguration', 'P-1', 'DENIED')), 0),
+                                       (self.doc(('s3:ListBucket', 'P-1', 'DENIED')), 1),
+                                       ({'schema': 'x'}, 2)):
+                path.write_text(json.dumps(document), encoding='utf-8')
+                self.assertEqual(run(['--repo-root', str(ROOT), '--observations', str(path)]), expected)
+            self.assertEqual(run(['--repo-root', str(ROOT), '--observations', str(Path(scratch) / 'missing.json')]), 2)
 
 
 if __name__ == '__main__':
