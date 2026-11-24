@@ -1,0 +1,547 @@
+# Approval of a DEV Release by policy (owner decisions D20 and D51; #219; CL-12 recorte DEV §3.1).
+#
+# No person approves here and no actor is checked: the authorization is the gates. One job, the
+# only one that may request an OIDC token, in the write group of the DEV destination, and in order:
+#   1. reads from GitHub, by the exact run and attempt (actions: read), the build run of the release
+#      and its scan evidence, and the consumer smoke run of each unit with its summary and its
+#      platform reports; pipeline/scripts/approval_evidence_dev.py turns them into one evidence
+#      document, or stops the job when a source is not the run it must be;
+#   2. distroless-factory approve-by-policy --before-verifier: the Release is re-read by its exact
+#      identifier; an approval that already exists ends the job with no write; the plan must block
+#      the release for the missing approval alone (no hold, quarantine or divergence); the gates of
+#      the destination must pass; coverage and consumer smoke must hold for the digests of the record;
+#      the report of this invocation is then checked against this run (commit, version,
+#      configuration, policy files, operation, release), before anything below runs;
+#   3. the layouts of those digests are pre-fetched for the verifier (option B), as promote-dev does;
+#   4. distroless-factory approve-by-policy: the same checks again, then TRUST and SCAN of the CL-14
+#      verifier on every member digest, and only then the approval, create-once and read back.
+# Any evidence that is absent, inconclusive or of another release or digest ends the job red with
+# no approval. The promotion is not changed: promote-dev verifies TRUST and SCAN again.
+#
+# The policy is in the installed, pinned package (lifecycle/approval_policy.py), and the approver
+# recorded names it and the revision of the package. It exists for DEV alone: the command accepts no
+# other environment, and nothing here writes for HOM.
+#
+# workflow_dispatch is the only trigger, as in every other workflow that assumes the role: the
+# chain starts it by a dispatch, and so does a recovery. No workflow_call and no recurring schedule.
+# Nothing is copied from promote-dev.yml: the step "Extract the shared steps" takes, from the
+# promote-dev.yml of the same commit, the pinned CLI, its read-back, the pinned AWS SDK, the
+# configuration and profiles, the verifier tools, the proof of the no-network namespace and the
+# pre-fetch, records the SHA-256 of each and runs them as they are.
+#
+# What this does not cover: the files are the content of the artifacts GitHub served for those run
+# ids, and the token that reads them is the one of this run; whether a unit has a route gate comes
+# from the table of approval_evidence_dev.py, which a contract test ties to the build workflow.
+# Without option B (FACTORY_V2_DEV_OPTION_B) the verifier concludes nothing and no approval is written.
+#
+# No identifier of an account, role or bucket is written here: they come from the repository
+# variables of promote-dev.yml, are masked, and are replaced in the reports before the upload.
+name: Factory - Aprovação de release DEV por política
+
+run-name: approve DEV Release ${{ inputs.release }} by policy
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA to run; the head of develop
+        required: true
+        type: string
+        default: ''
+      release:
+        description: Release to approve, r<run>-a<attempt>
+        required: true
+        type: string
+        default: ''
+      units:
+        description: The units of that release, as in the catalog, separated by spaces
+        required: true
+        type: string
+        default: ''
+      smoke_runs:
+        description: The consumer smoke run of each unit, UNIT=r<run>-a<attempt> pairs separated by spaces
+        required: true
+        type: string
+        default: ''
+      window:
+        description: Window identifier, equal to authorized_window of the configuration
+        required: true
+        type: string
+        default: ''
+      config_sha256:
+        description: SHA-256 of the operational configuration of the window
+        required: true
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  approve-policy-dev:
+    name: Approve DEV Release by policy
+    runs-on: ubuntu-24.04
+    # Not less than the sum of the step limits below.
+    timeout-minutes: 252
+    permissions:
+      contents: read
+      id-token: write
+      actions: read   # the runs and the artifacts of the evidence, and this run's run_started_at
+    # The literal group of the DEV destination (KI-30 §8.6), the one of promote-dev.yml: one writer
+    # at a time. A run in progress is never cancelled by a newer one.
+    concurrency:
+      group: factory-v2-destination-DEV
+      cancel-in-progress: false
+    env:
+      DISPATCH_SHA: ${{ inputs.sha }}
+      DISPATCH_RELEASE: ${{ inputs.release }}
+      DISPATCH_UNITS: ${{ inputs.units }}
+      DISPATCH_SMOKE_RUNS: ${{ inputs.smoke_runs }}
+      DISPATCH_WINDOW: ${{ inputs.window }}
+      DISPATCH_CONFIG_SHA256: ${{ inputs.config_sha256 }}
+      # CL-17 §3.2.3: the public part of the version, as in promote-dev.yml.
+      FACTORY_PUBLIC_VERSION: 0.1.0.dev0
+    steps:
+      - name: Record the start of the run
+        timeout-minutes: 2
+        run: |
+          {
+            echo "run ${GITHUB_RUN_ID} attempt ${GITHUB_RUN_ATTEMPT}, event ${GITHUB_EVENT_NAME}"
+            echo "ref ${GITHUB_REF} at ${GITHUB_SHA}"
+            echo "approve by policy release ${DISPATCH_RELEASE}, units ${DISPATCH_UNITS}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the inputs
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_REF" = refs/heads/develop ] || fail "run on refs/heads/develop, not on ${GITHUB_REF}"
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "sha must be 40 lowercase hexadecimal digits"
+          [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "sha is not the head of the branch of this run"
+          short='r[1-9][0-9]*-a[1-9][0-9]*'
+          unit='[a-z0-9][a-z0-9-]{0,62}'
+          [[ "$DISPATCH_RELEASE" =~ ^${short}$ ]] || fail "release must be r<run>-a<attempt>"
+          [[ "$DISPATCH_UNITS" =~ ^${unit}(\ ${unit})*$ ]] || fail "units must be unit ids separated by one space"
+          [[ "$DISPATCH_SMOKE_RUNS" =~ ^${unit}=${short}(\ ${unit}=${short})*$ ]] \
+            || fail "smoke_runs must be UNIT=r<run>-a<attempt> pairs separated by one space"
+          [[ "$DISPATCH_WINDOW" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]] || fail "window is not a window identifier"
+          [[ "$DISPATCH_CONFIG_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "config_sha256 must be 64 lowercase hexadecimal digits"
+          echo "inputs accepted"
+
+      - name: Check out the authorized commit
+        timeout-minutes: 10
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Confirm the checked-out commit
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          [ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$DISPATCH_SHA" ] || { echo "::error::HEAD is not the authorized commit"; exit 1; }
+          if git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null; then echo "::error::the checkout is not detached"; exit 1; fi
+          [ -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain)" ] || { echo "::error::the checkout is not clean"; exit 1; }
+          echo "checkout at ${DISPATCH_SHA}, detached and clean"
+
+      - name: Set up Python
+        timeout-minutes: 10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Extract the shared steps of promote-dev.yml
+        timeout-minutes: 2
+        run: |
+          # The shared steps are read from the promote-dev.yml of this same checked-out commit, by
+          # their exact names, as GitHub reads a literal run block (indentation of the block removed,
+          # one final newline). The literal entries of a step's env (never an expression) go to a
+          # file of their own. Each extract is recorded by SHA-256; a missing or repeated step fails.
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/shared"
+          python3 -I - "$GITHUB_WORKSPACE/.github/workflows/promote-dev.yml" "$base/shared" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import hashlib, pathlib, re, sys
+          SHARED = {
+              'install-cli': 'Install the pinned CLI (KI-16, slice 2)',
+              'read-back': 'Read back the CLI identity (CL-17 §3.2.8)',
+              'install-sdk': 'Install the pinned AWS SDK into the CLI venv',
+              'prepare': 'Prepare the configuration and the profiles',
+              'verifier-tools': 'Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root',
+              'no-network': 'Option B - prove the no-network namespace has only loopback and no route',
+              'prefetch': "Option B - pre-fetch each candidate's OCI layout by digest",
+          }
+          LITERAL = re.compile(r' {10}([A-Z][A-Z0-9_]*): ([A-Za-z0-9._:/-]+)')
+          lines = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8').split('\n')
+          out = pathlib.Path(sys.argv[2])
+          for file, name in SHARED.items():
+              starts = [i for i, line in enumerate(lines) if line == f'      - name: {name}']
+              if len(starts) != 1:
+                  sys.exit(f'promote-dev.yml has {len(starts)} steps named {name!r}')
+              i = starts[0] + 1
+              literals = []
+              while i < len(lines) and lines[i] != '        run: |':
+                  if lines[i].startswith('      - name: '):
+                      sys.exit(f'the step {name!r} has no literal run block')
+                  found = LITERAL.fullmatch(lines[i])
+                  if found:
+                      literals.append(f'{found[1]}={found[2]}')
+                  i += 1
+              body = []
+              for line in lines[i + 1:]:
+                  if line.strip() and not line.startswith(' ' * 10):
+                      break
+                  body.append(line[10:])
+              while body and not body[-1]:
+                  body.pop()
+              if not body:
+                  sys.exit(f'the step {name!r} has an empty run block')
+              text = '\n'.join(body) + '\n'
+              (out / f'{file}.sh').write_text(text, encoding='utf-8')
+              (out / f'{file}.env').write_text(''.join(item + '\n' for item in literals), encoding='utf-8')
+              print(f'shared step {name!r}: sha256 {hashlib.sha256(text.encode()).hexdigest()}, '
+                    f'{len(literals)} literal env entr{"y" if len(literals) == 1 else "ies"}')
+          PY
+
+      - name: Install the pinned CLI (shared with promote-dev)
+        timeout-minutes: 20
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/install-cli.sh"
+
+      - name: Read back the CLI identity (shared with promote-dev)
+        timeout-minutes: 5
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/read-back.sh"
+
+      - name: Install the pinned AWS SDK (shared with promote-dev)
+        timeout-minutes: 10
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/install-sdk.sh"
+
+      - name: Prepare the configuration, the profiles and the helpers (shared with promote-dev)
+        timeout-minutes: 5
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          # The same configuration (checked against config_sha256), web identity profiles and OIDC
+          # client as promote-dev.yml.
+          bash --noprofile --norc -eo pipefail "$base/shared/prepare.sh"
+          # One profile per invocation of this job, from the inspect profile of the shared step: only
+          # the token file and the session name change, so CloudTrail tells each invocation apart.
+          for label in p1-ready p2-approve; do
+            mkdir -p "$base/identity/$label"
+            python3 -I - "$base/identity/1-inspect/aws-config" "$base/identity/$label/aws-config" "$label" <<'PY'
+          import sys
+          source, target, label = sys.argv[1:4]
+          text = open(source, encoding='utf-8').read()
+          for old, new in (('/identity/1-inspect/oidc-token', f'/identity/{label}/oidc-token'),
+                           ('-1-inspect\n', f'-{label}\n')):
+              if text.count(old) != 1:
+                  sys.exit('the shared inspect profile is not in the expected form')
+              text = text.replace(old, new)
+          open(target, 'w', encoding='utf-8').write(text)
+          PY
+          done
+          mkdir -p "$base/evidence" "$base/reports" "$base/run"
+          echo "configuration, profiles and helpers ready"
+
+      - name: Option B - install the verifier tools (shared with promote-dev)
+        if: ${{ vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          set -a; . "$base/shared/verifier-tools.env"; set +a
+          bash --noprofile --norc -eo pipefail "$base/shared/verifier-tools.sh"
+
+      - name: Option B - prove the no-network namespace (shared with promote-dev)
+        if: ${{ vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
+        timeout-minutes: 5
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/no-network.sh"
+
+      - name: Read this run's start time (the approval instant)
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          api="repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
+          started="$(gh api "$api" --jq '.run_started_at')" || fail "could not read this run's run_started_at"
+          [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
+            || fail "run_started_at ${started} is not an RFC 3339 UTC instant"
+          echo "APPROVED_AT=${started}" >> "$GITHUB_ENV"
+          echo "approval instant ${started} (this run's run_started_at)"
+
+      - name: Collect the evidence of the release from GitHub
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Reads only: the Actions API objects and the artifacts of the runs named by the release id
+          # and by smoke_runs. A file that cannot be read is left absent, and the evidence script
+          # decides: a source that is not the run it must be writes no document and stops the job.
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          base="$RUNNER_TEMP/factory-v2"
+          evidence="$base/evidence"
+          env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 \
+            "$base/venv/bin/distroless-factory" units list --format json > "$evidence/units.json" \
+            || fail "the installed CLI did not list the units of the catalog"
+          [[ "$DISPATCH_RELEASE" =~ ^r([0-9]+)-a([0-9]+)$ ]]
+          source_run="${BASH_REMATCH[1]}"; source_attempt="${BASH_REMATCH[2]}"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${source_run}/attempts/${source_attempt}" \
+            > "$evidence/build-run.json" || fail "the build run ${source_run} attempt ${source_attempt} could not be read"
+          mkdir -p "$evidence/build"
+          gh run download "$source_run" --repo "$GITHUB_REPOSITORY" --name "scan-evidence-${source_attempt}" \
+            --dir "$evidence/build" || echo "::warning::the scan evidence of the build run could not be downloaded"
+          smoke_args=()
+          for pair in $DISPATCH_SMOKE_RUNS; do
+            unit="${pair%%=*}"; run="${pair#*=}"
+            [[ "$run" =~ ^r([0-9]+)-a([0-9]+)$ ]]
+            run_id="${BASH_REMATCH[1]}"; attempt="${BASH_REMATCH[2]}"
+            [ ! -e "$evidence/smoke/$unit" ] || fail "smoke_runs names ${unit} more than once"
+            mkdir -p "$evidence/smoke/$unit/summary" "$evidence/smoke/$unit/platforms"
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/attempts/${attempt}" \
+              > "$evidence/smoke/$unit/run.json" || fail "the consumer smoke run ${run_id} attempt ${attempt} could not be read"
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+              --name "factory-v2-dev-consumer-smoke-summary-r${run_id}-a${attempt}" \
+              --dir "$evidence/smoke/$unit/summary" || echo "::warning::no consumer smoke summary for ${unit}"
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+              --pattern "factory-v2-dev-consumer-smoke-platform-*-r${run_id}-a${attempt}" \
+              --dir "$evidence/smoke/$unit/platforms" || echo "::warning::no consumer smoke platform report for ${unit}"
+            smoke_args+=(--smoke "$pair")
+          done
+          python3 -I "$GITHUB_WORKSPACE/pipeline/scripts/approval_evidence_dev.py" \
+            --repository "$GITHUB_REPOSITORY" --release "$DISPATCH_RELEASE" --units "$DISPATCH_UNITS" \
+            --units-document "$evidence/units.json" --build-run "$evidence/build-run.json" \
+            --reports "$evidence/build/reports" --smoke-root "$evidence/smoke" "${smoke_args[@]}" \
+            --out "$base/reports/evidence.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Invocation 1 of 2 - approve-by-policy --before-verifier
+        id: ready
+        timeout-minutes: 15
+        run: |
+          # Reads only. A refusal here (exit 1), an invalid invocation (2) or a read that did not
+          # conclude (3) stops the job: nothing was verified and nothing is written.
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          label=p1-ready
+          op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          umask 077
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          cd "$base/run"
+          rc=0
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+            "$base/venv/bin/distroless-factory" approve-by-policy --config "$base/config/dev.toml" --env DEV \
+            --op-id "$op_id" --release "$DISPATCH_RELEASE" --approved-at "$APPROVED_AT" \
+            --evidence "$base/reports/evidence.json" --before-verifier \
+            > "$base/reports/$label.json" 2> "$base/reports/$label.stderr.txt" || rc=$?
+          rm -f -- "$base/identity/$label/oidc-token"
+          echo "$rc" > "$base/reports/$label.exit"
+          decision="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("decision"))' "$base/reports/$label.json")"
+          echo "invocation 1: exit ${rc}, decision ${decision}" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "decision=${decision}" >> "$GITHUB_OUTPUT"
+          [ "$rc" = 0 ] || { echo "::error::approve-by-policy --before-verifier ended with exit ${rc} (${decision})"; exit 1; }
+          case "$decision" in READY_FOR_VERIFIER|ALREADY_APPROVED) ;; *) echo "::error::unexpected decision ${decision}"; exit 1 ;; esac
+
+      - name: Check the first report against this run (before the verifier and the write)
+        timeout-minutes: 2
+        run: |
+          # No network. Writes the judge of the reports, once, and runs it on the report of the first
+          # invocation. A report that is not of this run (commit, version, configuration, policy
+          # files, operation, release) stops the job here: before the pre-fetch, the verifier and the
+          # only write. The step "Verdict" runs the same file on both reports.
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          umask 077
+          set -C
+          cat > "$base/bin/approval_judge.py" <<'PY'
+          import hashlib, json, pathlib, sys
+          mode, reports, sha, config_sha256, release, op_id, version, policies_dir = sys.argv[1:9]
+          if mode not in ('first', 'verdict'):
+              sys.exit(f'unknown mode {mode!r}')
+          reports = pathlib.Path(reports)
+          root = pathlib.Path(policies_dir)
+          policies = [{'path': path.relative_to(root).as_posix(), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+                      for path in sorted(root.rglob('*')) if path.is_file()]
+
+          def checked(label):
+              report = json.loads((reports / f'{label}.json').read_text(encoding='utf-8'))
+              code = int((reports / f'{label}.exit').read_text().strip())
+              provenance = report.get('provenance') or {}
+              executor = provenance.get('executor') or {}
+              facts = {
+                  'record': report.get('record') == 'approval-policy-report' and report.get('schema_version') == 1,
+                  'command': (report.get('command'), report.get('environment')) == ('approve-by-policy', 'DEV'),
+                  'operation': report.get('op_id') == op_id,
+                  'exit code': report.get('exit_code') == code,
+                  'release': (report.get('release') or {}).get('release_id') == release,
+                  'revision': (executor.get('revision'), executor.get('version')) == (sha, version),
+                  'configuration': provenance.get('config_sha256') == config_sha256,
+                  'policies': provenance.get('policies') == policies,
+                  'policy': (report.get('policy') or {}).get('id') == 'approval-DEV-1',
+              }
+              failed = [name for name, holds in facts.items() if not holds]
+              if failed:
+                  sys.exit(f'{label}: the report is not of this run: ' + ', '.join(failed))
+              return report, code
+
+          ready, ready_code = checked('p1-ready')
+          existed = (ready_code, ready.get('decision')) == (0, 'ALREADY_APPROVED')
+          if not existed and ((ready_code, ready.get('decision')) != (0, 'READY_FOR_VERIFIER') or ready.get('write') is not None):
+              sys.exit('the first invocation did not end ready for the verifier')
+          if mode == 'first':
+              print(f'first invocation for {release}: {ready["decision"]}, and the report is of this run')
+              sys.exit(0)
+          if existed:
+              print(f'approval by policy of {release}: ALREADY_APPROVED by {ready["write"]["read_back"]["approver"]}; nothing written')
+              sys.exit(0)
+          if not (reports / 'p2-approve.json').is_file():
+              sys.exit('the second invocation left no report')
+          report, code = checked('p2-approve')
+          for item in report.get('refusals') or []:
+              print(f'- refused, {item["gate"]}: {item["detail"]}')
+          write = report.get('write') or {}
+          back = write.get('read_back') or {}
+          approver = f'policy:approval-DEV-1@{sha}'
+          if (code, report.get('decision')) == (0, 'ALREADY_APPROVED'):
+              print(f'approval by policy of {release}: ALREADY_APPROVED by {back.get("approver")}; nothing written')
+              sys.exit(0)
+          if (code, report.get('decision'), back.get('approver'), report.get('refusals')) != (0, 'APPROVED', approver, []):
+              sys.exit(f'approval by policy of {release}: {report.get("decision")} (exit {code}); no approval by this run')
+          passed = sorted((item['artifact'], item['gate']) for item in report.get('verifier') or [] if item['status'] == 'PASSED')
+          digests = report['release']['digests']
+          if passed != sorted((artifact, gate) for artifact in digests for gate in ('SCAN', 'TRUST')):
+              sys.exit('the report does not show TRUST and SCAN PASSED for every member')
+          print(f'approval by policy of {release}: APPROVED, {write.get("outcome")}, by {approver}')
+          for artifact, digest in digests.items():
+              print(f'{artifact} digest {digest}')
+          print(f'release bytes sha256 {report["release"]["release_sha256"]}')
+          PY
+          set +C
+          python3 -I "$base/bin/approval_judge.py" first "$base/reports" "$DISPATCH_SHA" "$DISPATCH_CONFIG_SHA256" \
+            "$DISPATCH_RELEASE" "op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" \
+            "${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}" "$GITHUB_WORKSPACE/policies" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Give the digests of the release to the shared pre-fetch step
+        if: ${{ steps.ready.outputs.decision == 'READY_FOR_VERIFIER' && vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
+        timeout-minutes: 2
+        run: |
+          # The shared pre-fetch step reads release.images of a plan report at reports/2-plan.json.
+          # This release has no executable plan (it waits for this approval), so the same shape is
+          # written from the digests the first invocation read in the registered Release.
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          python3 -I - "$base/reports/p1-ready.json" "$base/reports/2-plan.json" <<'PY'
+          import json, sys
+          digests = (json.load(open(sys.argv[1], encoding='utf-8')).get('release') or {}).get('digests') or {}
+          if not digests:
+              sys.exit('the first invocation reported no digest of the release')
+          images = [{'artifact': name, 'digest': digest} for name, digest in digests.items()]
+          json.dump({'plan': {'release': {'images': images}}}, open(sys.argv[2], 'x', encoding='utf-8'))
+          print(f'{len(images)} member digest(s) for the pre-fetch')
+          PY
+
+      - name: Option B - pre-fetch the layouts of the release (shared with promote-dev)
+        if: ${{ steps.ready.outputs.decision == 'READY_FOR_VERIFIER' && vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
+        timeout-minutes: 40
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/prefetch.sh"
+
+      - name: Invocation 2 of 2 - approve-by-policy (the only write)
+        if: ${{ steps.ready.outputs.decision == 'READY_FOR_VERIFIER' }}
+        timeout-minutes: 50
+        run: |
+          # The only write of this workflow, and only for an approved decision. Every exit status is
+          # recorded and judged by the step "Verdict".
+          base="$RUNNER_TEMP/factory-v2"
+          label=p2-approve
+          op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          umask 077
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          cd "$base/run"
+          rc=0
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+            "$base/venv/bin/distroless-factory" approve-by-policy --config "$base/config/dev.toml" --env DEV \
+            --op-id "$op_id" --release "$DISPATCH_RELEASE" --approved-at "$APPROVED_AT" \
+            --evidence "$base/reports/evidence.json" \
+            > "$base/reports/$label.json" 2> "$base/reports/$label.stderr.txt" || rc=$?
+          rm -f -- "$base/identity/$label/oidc-token"
+          echo "$rc" > "$base/reports/$label.exit"
+          echo "approve-by-policy ended with exit status ${rc}"
+
+      - name: Verdict
+        timeout-minutes: 5
+        run: |
+          # No network. Green only for an approval written and read back by this run, or for an
+          # approval that already existed. Both reports are checked against this run before they
+          # count, by the judge the step "Check the first report against this run" wrote.
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          python3 -I "$base/bin/approval_judge.py" verdict "$base/reports" "$DISPATCH_SHA" "$DISPATCH_CONFIG_SHA256" \
+            "$DISPATCH_RELEASE" "op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" \
+            "${FACTORY_PUBLIC_VERSION}+g${DISPATCH_SHA}" "$GITHUB_WORKSPACE/policies" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Sanitize the reports
+        # always(): a refused or failed run keeps its evidence; only the sanitized copy is uploaded.
+        if: always()
+        timeout-minutes: 5
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/public"
+          [ -d "$base/reports" ] || { echo "no reports to sanitize"; exit 0; }
+          python3 -I - "$base/reports" "$base/public" <<'PY'
+          import os, pathlib, re, sys
+          source, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          account = os.environ.get('FACTORY_V2_DEV_ACCOUNT', '')
+          role_arn = os.environ.get('FACTORY_V2_DEV_OPERATOR_ROLE_ARN', '')
+          bucket = os.environ.get('FACTORY_V2_DEV_RECORDS_BUCKET', '')
+          if not (account and role_arn and bucket):
+              sys.exit('the identifiers to remove are not known; nothing is published')
+          role = role_arn.rpartition('/')[2]
+          rules = [(re.compile(r'arn:aws[a-z-]*:[^"\s]*'), '<ARN>'), (re.compile(r'\bARO[A-Z0-9]{12,}'), '<ROLE-ID>')]
+          literals = [(role_arn, '<ARN>'), (bucket, '<BUCKET>'), (role, '<ROLE>'), (account, '<ACCOUNT>')]
+          for path in sorted(source.iterdir()):
+              if not path.is_file() or path.is_symlink():
+                  continue
+              text = path.read_text(encoding='utf-8', errors='replace')
+              for literal, placeholder in literals:
+                  text = text.replace(literal, placeholder)
+              for pattern, placeholder in rules:
+                  text = pattern.sub(placeholder, text)
+              if any(literal in text for literal, _ in literals) or 'arn:aws' in text:
+                  sys.exit(f'{path.name}: an identifier remains after sanitizing; nothing is published')
+              (target / path.name).write_text(text, encoding='utf-8')
+          print(f'sanitized {len(list(target.iterdir()))} file(s)')
+          PY
+
+      - name: Upload the sanitized reports (retention RD-09)
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-dev-approve-policy-reports-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/factory-v2/public/
+          if-no-files-found: warn
+          include-hidden-files: false
+          # RD-09: 90 days, declared in .github/artifact-retention.json.
+          retention-days: 90

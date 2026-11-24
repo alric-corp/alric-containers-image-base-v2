@@ -1,0 +1,104 @@
+"""Execute the integrated CL-12 Part B command using its two preflights and the HOM ECR backend."""
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
+from functools import partial
+import io
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+from distroless_factory import cli, composition
+from distroless_factory.adapters.release_codec import decode_approval
+from distroless_factory.drivers.clock import SystemClock
+from distroless_factory.lifecycle.hom_promotion import require
+from distroless_factory.lifecycle import approval_policy
+from distroless_factory.lifecycle.identity import OperationId
+
+from approval_runs import ApprovalRun, _get, corroborate
+from runtime import DEV, HOM, approval_composition, approved
+from storage import canonical, foundation_preflight
+
+
+def current_start(producer, attempt, revision, get=_get):
+    path = f'repos/{producer.repository}/actions/runs/{attempt.run}/attempts/{attempt.attempt}'
+    data = json.loads(get(path))
+    require(data['id'] == attempt.run and data['run_attempt'] == attempt.attempt
+            and data['status'] == 'in_progress' and data['path'] == '.github/workflows/approve-policy-hom.yml'
+            and data['head_branch'] == 'develop' and data['head_sha'] == revision
+            and data['event'] == 'workflow_dispatch'
+            and data['head_repository']['id'] == data['repository']['id'] == producer.repository_id
+            and data['repository']['owner']['id'] == producer.owner_id, 'approval dispatch differs')
+    stamp = data['run_started_at']
+    require(datetime.fromisoformat(stamp).utcoffset() is not None, 'approval run start lacks UTC offset')
+    return stamp
+
+
+def public_report(report, configs):
+    # Hashes in the report refer to the original evidence bytes; that document has only
+    # release metadata and digests of authenticated, already sanitized source artifacts.
+    raw = canonical(report).decode()
+    for cfg in configs:
+        for value in (cfg.role_arn, cfg.records.bucket, cfg.role_arn.rsplit('/', 1)[1], cfg.account):
+            raw = raw.replace(value, '[REDACTED]')
+    raw = re.sub(r'arn:aws[a-z-]*:[^"\s]*', '[REDACTED]', raw)
+    raw = re.sub(r'\bARO[A-Z0-9]{12,}', '[REDACTED]', raw)
+    return raw.encode()
+
+
+def issue(dev, hom, args, op, release, original, dev_run, evidence, foundation):
+    clock = SystemClock()
+    now = clock.now()
+    require(op.run.attempt == int(os.environ['GITHUB_RUN_ATTEMPT']), 'approval must bind the current attempt')
+    approved_at = current_start(release.ref.producer, op.run, os.environ['GITHUB_SHA'])
+    _, doc = approved(dev, release.ref, {'DEV': [dev_run.revision]}, now)
+    source_approval = decode_approval(doc.body)
+    corroborate(dev_run, DEV, release, original.sha256, source_approval)
+    dev.check_repositories(tuple(i.artifact for i in release.images))
+    foundation_preflight(hom.config, foundation, hom.s3, hom.ecr, hom.artifacts, now)
+    args.output_dir.mkdir(parents=True, exist_ok=False)
+    with tempfile.TemporaryDirectory(dir=composition.VERIFIER_LAYOUT_DIRECTORY) as directory:
+        work = Path(directory)
+        proof = work / 'evidence.json'
+        proof.write_bytes(evidence)
+        parameters = ['approve-by-policy', '--env', 'HOM', '--config', str(args.config), '--release', args.release,
+                      '--op-id', str(op), '--approved-at', approved_at, '--evidence', str(proof)]
+
+        def invoke(extra):
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                rc = cli.main([*parameters, *extra], compose=partial(approval_composition, endpoints=(dev, hom)))
+            report = json.loads(out.getvalue())
+            require(rc == 0 and report['exit_code'] == 0 and report['error'] is None,
+                    'Part B refused: ' + ', '.join(str(item['gate']) for item in report['refusals']))
+            return report
+
+        first = invoke(['--before-verifier'])
+        if first['decision'] == 'ALREADY_APPROVED':
+            # Only the attempt which decided APPROVED can be supplied as the issuer.
+            # A retry acknowledges the create-once record and never issues a substitute report.
+            existing = hom.records.original(release.ref, approval=True)
+            require(existing is not None, 'existing HOM approval is absent on versioned read-back')
+            saved = decode_approval(existing.body)
+            issuer = approval_policy.parse_policy_approver(saved.approver)
+            require(issuer is not None and issuer[0] == approval_policy.policy_for(HOM).policy_id
+                    and first['write']['read_back']['approver'] == saved.approver, 'existing HOM issuer differs')
+            return {'result': 'ALREADY_APPROVED', 'release': args.release}
+        require(first['decision'] == 'READY_FOR_VERIFIER'
+                and first['release']['release_sha256'] == original.sha256, 'Part B has not admitted the release')
+        stage = work / 'dev'
+        dev.collect(release, stage)
+        with dev.layouts(release, stage):
+            report = invoke([])
+        persisted = hom.records.original(release.ref, approval=True)
+        require(persisted is not None and dev.records.original(release.ref) == original
+                and dev.records.original(release.ref, approval=True) == doc, 'versioned authority changed')
+        proof = ApprovalRun(str(op.run), os.environ['GITHUB_SHA'], '', report, evidence, approved_at)
+        corroborate(proof, HOM, release, original.sha256, decode_approval(persisted.body), dev_record=source_approval,
+                    operation=OperationId.parse(args.dev_operation[0]))
+        require(public_report(json.loads(evidence), (dev.config, hom.config)) == evidence,
+                'approval evidence contains an administrative identifier')
+        (args.output_dir / 'evidence.json').write_bytes(evidence)
+        (args.output_dir / 'p2-approve.json').write_bytes(public_report(report, (dev.config, hom.config)))
+        return {'result': 'APPROVED', 'release': args.release, 'approval_sha256': persisted.sha256}

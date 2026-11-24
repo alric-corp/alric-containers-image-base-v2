@@ -41,11 +41,19 @@ SOURCE = '6d2be1e26c32cbff0017134e082bc6c0b8e5c350'
 HEAD = '2a8772ba8a46df69776d736a76fd2fb820240a14'
 BUILD = 'build-scan-publish-dev.yml'
 BUILD_PATH = f'.github/workflows/{BUILD}'
-# The workflows the adapter names: the ones of the chain, in its order, and the one of the Owner.
-# Every other file of the directory is read only to know who shares the destination group.
-CHAIN_WORKFLOWS = (BUILD, 'sign-dev.yml', 'release-register-dev.yml', 'promote-dev.yml',
+# The workflows the adapter names: the ones of the chain, in its order. Every other file of the
+# directory is read only to know who shares a concurrency group.
+SMOKE, APPROVAL = 'consumer-smoke-dev.yml', 'approve-policy-dev.yml'
+CHAIN_WORKFLOWS = (BUILD, 'sign-dev.yml', 'release-register-dev.yml', SMOKE, APPROVAL, 'promote-dev.yml',
                    'independent-read-dev.yml')
-OWNER_WORKFLOW = 'approve-dev.yml'
+# Every workflow of the chain but the consumer smoke writes to the destination, in its group.
+WRITERS = tuple(name for name in CHAIN_WORKFLOWS if name != SMOKE)
+SMOKE_GROUP = 'factory-v2-consumer-smoke-DEV'
+# The workflow of the human approver, retired by #219 slice 1b-2: no longer a file of the directory, and
+# never named by the adapter.
+HUMAN_APPROVER = 'approve-dev.yml'
+# No consumer smoke ran for release r43631324998-a1: the run named for it in these steps is synthetic.
+SMOKE_RUNS = 'python3-13=r43631850001-a1'
 WINDOW = 'dev-v2-mvp-python3-13-20261114'
 DIGESTS = ('python3-13=sha256:' + '8' * 64 + ' python3-13-dev=sha256:' + '0' * 64)
 PUBLISH_JOB = 'Publish the unit by digest to DEV ECR'
@@ -64,6 +72,10 @@ def step(workflow=BUILD, of=('python3-13',), **inputs):
             'sha': HEAD, 'unit': 'python3-13', 'release': 'r43631324998-a1',
             'source_run': '43631324998', 'source_attempt': '1', 'build_evidence': 'ref:build',
             'scan_evidence': 'ref:scan', 'signature': 'ref:signature'},
+        SMOKE: {'sha': HEAD, 'window': WINDOW, 'config_sha256': 'c' * 64, 'release': 'r43631324998-a1',
+                'unit': 'python3-13'},
+        APPROVAL: {'sha': HEAD, 'release': 'r43631324998-a1', 'units': 'python3-13', 'smoke_runs': SMOKE_RUNS,
+                   'window': WINDOW, 'config_sha256': 'c' * 64},
         'promote-dev.yml': {'sha': HEAD, 'release': 'r43631324998-a1', 'window': WINDOW,
                             'config_sha256': 'c' * 64},
         'independent-read-dev.yml': {
@@ -309,10 +321,26 @@ class WorkflowExistsAndDispatchesTests(unittest.TestCase):
         self.assertIn('workflow_not_in_chain', codes(prepare(step('inspect-dev.yml'))))
         self.assertIn('workflow_not_in_chain', codes(prepare(step('health-collect-dev.yml'))))
 
-    def test_the_approval_is_never_prepared(self):
-        report = prepare(step('approve-dev.yml', release='r43631324998-a1', digests=DIGESTS))
-        self.assertEqual(codes(report), {'owner_only_workflow'})
+    def test_the_approval_is_prepared_only_as_the_policy_workflow_of_the_chain(self):
+        # The workflow of the human approver was retired: its name is outside the chain and names no file.
+        self.assertFalse((WORKFLOWS / HUMAN_APPROVER).exists())
+        report = prepare(step(HUMAN_APPROVER, release='r43631324998-a1', digests=DIGESTS))
+        self.assertEqual(codes(report), {'workflow_not_in_chain', 'workflow_not_found'})
         self.assertEqual(report['summary']['prepared'], 0)
+        self.assertNotIn(HUMAN_APPROVER, dict(adapter.CHAIN))
+        self.assertNotIn(HUMAN_APPROVER, SCRIPT.read_text(encoding='utf-8'))
+        # The approval by policy is a step of the chain like the others: prepared, never sent here.
+        spy = SpyTransport()
+        prepared = prepare(step(APPROVAL), transport=spy)
+        self.assertEqual((prepared['accepted'], prepared['summary']['prepared'], spy.dispatched), (True, 1, []))
+        dispatch = prepared['steps'][0]['dispatch']
+        self.assertEqual((dispatch['workflow'], dispatch['covers'], dispatch['workflow_sha'], dispatch['units']),
+                         (APPROVAL, ['approve'], HEAD, ['python3-13']))
+        self.assertEqual(dispatch['request'], {
+            'method': 'POST', 'path': f'/repos/{R}/actions/workflows/{APPROVAL}/dispatches',
+            'body': {'ref': 'develop', 'inputs': {
+                'sha': HEAD, 'release': 'r43631324998-a1', 'units': 'python3-13', 'smoke_runs': SMOKE_RUNS,
+                'window': WINDOW, 'config_sha256': 'c' * 64}}})
 
     def test_an_unrecognised_shape_is_refused_not_guessed(self):
         def flow(text):
@@ -342,6 +370,8 @@ class DeclaredInputsTests(unittest.TestCase):
             'release-register-dev.yml': {'sha', 'unit', 'units', 'release', 'source_run',
                                          'source_attempt', 'build_evidence', 'scan_evidence',
                                          'signature', 'signatures'},
+            SMOKE: {'sha', 'window', 'config_sha256', 'release', 'unit'},
+            APPROVAL: {'sha', 'release', 'units', 'smoke_runs', 'window', 'config_sha256'},
             'promote-dev.yml': {'sha', 'release', 'window', 'config_sha256', 'resume'},
             'independent-read-dev.yml': {'sha', 'window', 'config_sha256', 'release', 'source_sha',
                                          'units', 'operation', 'operation_sha', 'observe_promotion'},
@@ -351,6 +381,11 @@ class DeclaredInputsTests(unittest.TestCase):
         for name, inputs in expected.items():
             self.assertEqual(set(workflows.facts(name)['inputs']), inputs, name)
             self.assertLessEqual(set(adapter.INPUT_SHAPES[name]), inputs, name)
+        # Every input of the consumer smoke and of the approval is required, and each one has a mirrored shape.
+        for name in (SMOKE, APPROVAL):
+            declared = workflows.facts(name)['inputs']
+            self.assertEqual({item['required'] for item in declared.values()}, {True}, name)
+            self.assertEqual(set(adapter.INPUT_SHAPES[name]), set(declared), name)
 
     def test_inputs_that_are_not_resolved_strings(self):
         for value in ({'binding': 'publish.digest'}, None, 7, ['a'], True):
@@ -365,6 +400,17 @@ class DeclaredInputsTests(unittest.TestCase):
                  step('sign-dev.yml', digests='python3-13=sha256:abc'),
                  step('sign-dev.yml', build_run='0'), step('sign-dev.yml', build_run='12a'),
                  step('promote-dev.yml', config_sha256='c' * 63),
+                 step(SMOKE, release='alric-corp/python3-13@r43631324998-a1'), step(SMOKE, release='r43631324998'),
+                 step(SMOKE, unit='Python3-13', of=('python3-13',)), step(SMOKE, window='A'),
+                 step(SMOKE, config_sha256='c' * 63), step(SMOKE, sha='a' * 39),
+                 step(APPROVAL, release='alric-corp/python3-13@r43631324998-a1'),
+                 step(APPROVAL, units='python3-13  go1-26'), step(APPROVAL, units='python3-13,go1-26'),
+                 step(APPROVAL, smoke_runs='python3-13=43631850001'), step(APPROVAL, smoke_runs='r43631850001-a1'),
+                 step(APPROVAL, smoke_runs='python3-13=r43631850001-a1,go1-26=r43631850002-a1'),
+                 step(APPROVAL, smoke_runs='python3-13=r43631850001-a1  go1-26=r43631850002-a1'),
+                 step(APPROVAL, smoke_runs='python3-13=r43631850001-a0'), step(APPROVAL, smoke_runs='python3-13=r0-a1'),
+                 step(APPROVAL, smoke_runs='python3-13=r43631850001-a1 '), step(APPROVAL, window='A'),
+                 step(APPROVAL, config_sha256='C' * 64),
                  step('promote-dev.yml', release='43631324998-1'),
                  step('independent-read-dev.yml', operation='op-promote-1', operation_sha=HEAD)]
         for case in cases:
@@ -389,6 +435,19 @@ class DeclaredInputsTests(unittest.TestCase):
             'release-register-dev.yml': ['^r[1-9][0-9]*-a[1-9][0-9]*$', "'^[!-~]{1,512}$'",
                                          '^${name}=[!-~]+(\\ +${name}=[!-~]+)+$',
                                          '"r${SOURCE_RUN}-a${SOURCE_ATTEMPT}"'],
+            SMOKE: ['"$SMOKE_RELEASE" =~ ^r[1-9][0-9]*-a[1-9][0-9]*$ ]]', '"$SMOKE_UNIT" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]',
+                    '"$DISPATCH_WINDOW" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]]', '"$DISPATCH_CONFIG_SHA256" =~ ^[0-9a-f]{64}$ ]]',
+                    '"$DISPATCH_SHA" =~ ^[0-9a-f]{40}$', '[ "$GITHUB_REF" = refs/heads/develop ]',
+                    f'[ "$GITHUB_REPOSITORY" = {R} ]',
+                    'run-name: consumer smoke DEV ${{ inputs.unit }} ${{ inputs.release }}',
+                    '\nconcurrency:\n  group: factory-v2-consumer-smoke-DEV\n  cancel-in-progress: false\n  queue: max\n'],
+            APPROVAL: ["short='r[1-9][0-9]*-a[1-9][0-9]*'", "unit='[a-z0-9][a-z0-9-]{0,62}'",
+                       '"$DISPATCH_RELEASE" =~ ^${short}$ ]]', '"$DISPATCH_UNITS" =~ ^${unit}(\\ ${unit})*$ ]]',
+                       '"$DISPATCH_SMOKE_RUNS" =~ ^${unit}=${short}(\\ ${unit}=${short})*$ ]]',
+                       '"$DISPATCH_WINDOW" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]]', '"$DISPATCH_CONFIG_SHA256" =~ ^[0-9a-f]{64}$ ]]',
+                       '"$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]]', '[ "$GITHUB_REF" = refs/heads/develop ]',
+                       'fail "smoke_runs names ${unit} more than once"',
+                       'run-name: approve DEV Release ${{ inputs.release }} by policy'],
             'promote-dev.yml': ["short='r[1-9][0-9]*-a[1-9][0-9]*'", '^[0-9a-f]{64}$',
                                 '^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+@${short}$',
                                 f'AUTHORIZED_REPOSITORY: {R}', 'AUTHORIZED_REF: refs/heads/develop'],
@@ -397,6 +456,7 @@ class DeclaredInputsTests(unittest.TestCase):
                                          f'[ "$GITHUB_REPOSITORY" = {R} ]',
                                          'fail "promotion observation requires operation"'],
         }
+        self.assertEqual(set(pinned), set(CHAIN_WORKFLOWS))
         for name, literals in pinned.items():
             text = (WORKFLOWS / name).read_text(encoding='utf-8')
             for literal in literals:
@@ -508,6 +568,7 @@ class IdentityAndPermissionsTests(unittest.TestCase):
                                  set(adapter.Workflows(WORKFLOWS).facts(name)['inputs']))
 
     def test_what_the_report_echoes_is_what_the_workflow_file_says(self):
+        self.assertEqual([name for name, _ in adapter.CHAIN if name not in WRITERS], [SMOKE])
         for name, _ in adapter.CHAIN:
             raw = (WORKFLOWS / name).read_bytes()
             text = raw.decode('utf-8')
@@ -515,6 +576,22 @@ class IdentityAndPermissionsTests(unittest.TestCase):
             self.assertEqual(declares['sha256'], hashlib.sha256(raw).hexdigest())
             self.assertEqual(declares['permissions'], {'contents': 'read'})
             self.assertIn('\npermissions:\n  contents: read\n', text)
+            for job in declares['jobs'].values():
+                self.assertIsNone(job['environment'])
+            self.assertNotRegex(text, r'(?m)^\s+environment:')
+            if name == SMOKE:
+                # The reader of the chain: one group of its own at the top of the file, every pending run kept,
+                # and no job in the group of the destination.
+                self.assertEqual(declares['concurrency'], {'group': SMOKE_GROUP, 'cancel-in-progress': 'false',
+                                                           'queue': 'max'})
+                self.assertEqual([job for job in declares['jobs'].values() if job['concurrency']], [])
+                self.assertEqual(text.count('\nconcurrency:\n  group: factory-v2-consumer-smoke-DEV\n'
+                                            '  cancel-in-progress: false\n  queue: max\n'), 1)
+                self.assertNotIn('factory-v2-destination-DEV', '\n'.join(
+                    line for line in text.split('\n') if not line.lstrip().startswith('#')))
+                self.assertEqual({job['permissions'].get('id-token') for job in declares['jobs'].values()
+                                  if job['permissions']} - {None}, {'write'})
+                continue
             self.assertIsNone(declares['concurrency'])
             self.assertNotRegex(text, r'(?m)^concurrency:')
             writers = [job for job in declares['jobs'].values() if job['concurrency']]
@@ -743,9 +820,14 @@ class DocumentEdgeTests(unittest.TestCase):
         self.assertIsNone(dispatch_of(step())['origin_run'])
         self.assertEqual(dispatch_of(step('sign-dev.yml'))['origin_run'],
                          {'run_id': 43631324998, 'attempt': None})
-        for name in ('release-register-dev.yml', 'promote-dev.yml', 'independent-read-dev.yml'):
+        for name in ('release-register-dev.yml', SMOKE, APPROVAL, 'promote-dev.yml', 'independent-read-dev.yml'):
             self.assertEqual(dispatch_of(step(name))['origin_run'],
                              {'run_id': 43631324998, 'attempt': 1}, name)
+        self.assertEqual((dispatch_of(step(SMOKE))['covers'], dispatch_of(step(APPROVAL))['covers']),
+                         (['consumer_smoke'], ['approve']))
+        self.assertEqual({stage for _, stages in adapter.CHAIN for stage in stages},
+                         {'build', 'scan', 'publish', 'sign', 'register', 'consumer_smoke', 'approve', 'promote',
+                          'independent_read'})
         full = step('promote-dev.yml', release='alric-corp/python3-13@r43631324998-a2')
         self.assertEqual(dispatch_of(full)['origin_run'], {'run_id': 43631324998, 'attempt': 2})
 
@@ -763,11 +845,13 @@ class DocumentEdgeTests(unittest.TestCase):
         self.assertEqual(exclusion['workflows'], sorted(
             f'.github/workflows/{path.name}' for path in WORKFLOWS.iterdir()
             if 'group: factory-v2-destination-DEV' in path.read_text(encoding='utf-8')))
-        # No total is pinned: the workflows the adapter names are in the group, and another one
-        # may join it or leave it without a change here.
-        self.assertLessEqual({f'.github/workflows/{name}' for name in (*CHAIN_WORKFLOWS, OWNER_WORKFLOW)},
-                             set(exclusion['workflows']))
+        # No total is pinned: the writers the adapter names are in the group, and another workflow
+        # may join it or leave it without a change here. The reader of the chain is not in it.
+        self.assertLessEqual({f'.github/workflows/{name}' for name in WRITERS}, set(exclusion['workflows']))
+        self.assertNotIn(f'.github/workflows/{SMOKE}', exclusion['workflows'])
         self.assertIn('never a FIFO queue', exclusion['pending'])
+        for name in WRITERS:
+            self.assertEqual(dispatch_of(step(name))['exclusion'], exclusion, name)
 
     def test_a_further_workflow_changes_only_who_shares_the_group(self):
         """A workflow that enters the directory later, as a reader of the group or outside it."""
@@ -789,6 +873,211 @@ class DocumentEdgeTests(unittest.TestCase):
             self.assertEqual(refused['summary']['prepared'], 0)
 
 
+class ConsumerSmokeAndApprovalTests(unittest.TestCase):
+    """The two workflows the chain gained (#219): one consumer smoke run for one unit, and the approval by policy
+    with one consumer smoke run for each unit of the release."""
+
+    BATCH = dict(of=('go1-26', 'python3-13'), units='go1-26 python3-13',
+                 smoke_runs='go1-26=r43631850002-a1 python3-13=r43631850001-a1')
+
+    def test_a_consumer_smoke_is_of_the_one_unit_of_its_step(self):
+        self.assertTrue(prepare(step(SMOKE))['accepted'])
+        self.assertEqual(codes(prepare(step(SMOKE, of=('go1-26',)))), {'units_diverge_from_inputs'})
+        self.assertEqual(codes(prepare(step(SMOKE, of=('go1-26', 'python3-13')))), {'units_diverge_from_inputs'})
+        self.assertEqual(codes(prepare(step(SMOKE, unit='go1-26'))), {'units_diverge_from_inputs'})
+        self.assertEqual(codes(prepare(step(SMOKE, units='python3-13'))), {'input_not_declared'})
+        self.assertEqual(codes(prepare(step(SMOKE, smoke_runs=SMOKE_RUNS))), {'input_not_declared'})
+        # One step for each unit: two units are two steps, and two steps of one unit are refused.
+        both = prepare(step(SMOKE), step(SMOKE, of=('go1-26',), unit='go1-26'))
+        self.assertEqual((both['accepted'], both['summary']['prepared']), (True, 2))
+        twice = prepare(step(SMOKE), step(SMOKE, release='r43631324999-a1'))
+        self.assertEqual(codes(twice), {'mutable_destination_conflict'})
+
+    def test_no_input_the_two_workflows_require_may_be_missing_or_empty(self):
+        for name in (SMOKE, APPROVAL):
+            declared = adapter.Workflows(WORKFLOWS).facts(name)['inputs']
+            self.assertEqual(sorted(step(name)['inputs']), sorted(declared))
+            for missing in sorted(declared):
+                for value in (None, ''):
+                    with self.subTest(workflow=name, missing=missing, value=value):
+                        report = prepare(step(name, **{missing: value}))
+                        self.assertIn('required_input_missing', codes(report))
+                        self.assertEqual((report['accepted'], report['summary']['prepared']), (False, 0))
+
+    def test_the_approval_names_one_consumer_smoke_run_for_each_unit_of_its_step(self):
+        self.assertTrue(prepare(step(APPROVAL))['accepted'])
+        batch = prepare(step(APPROVAL, **self.BATCH))
+        self.assertEqual((batch['accepted'], batch['steps'][0]['dispatch']['units']), (True, ['go1-26', 'python3-13']))
+        turned = step(APPROVAL, **dict(self.BATCH, units='python3-13 go1-26'))
+        self.assertTrue(prepare(turned)['accepted'])
+        cases = [
+            (dict(of=('go1-26',)), {'units_diverge_from_inputs'}),
+            (dict(units='go1-26'), {'units_diverge_from_inputs'}),
+            (dict(smoke_runs='go1-26=r43631850001-a1'), {'units_diverge_from_inputs'}),
+            (dict(self.BATCH, smoke_runs=SMOKE_RUNS), {'units_diverge_from_inputs'}),
+            (dict(self.BATCH, smoke_runs='go1-26=r43631850002-a1'), {'units_diverge_from_inputs'}),
+            (dict(self.BATCH, smoke_runs='go1-26=r43631850002-a1 python3-13=r43631850001-a1 java21=r43631850003-a1'),
+             {'units_diverge_from_inputs'}),
+            (dict(self.BATCH, smoke_runs='go1-26=r43631850002-a1 go1-26=r43631850003-a1'), {'units_diverge_from_inputs'}),
+            (dict(smoke_runs='python3-13=r43631850001-a1 python3-13=r43631850004-a1'), {'units_diverge_from_inputs'}),
+            # One consumer smoke run is of one unit: the same run for two units, in any attempt, is no evidence.
+            (dict(self.BATCH, smoke_runs='go1-26=r43631850001-a1 python3-13=r43631850001-a1'), {'smoke_run_named_twice'}),
+            (dict(self.BATCH, smoke_runs='go1-26=r43631850001-a2 python3-13=r43631850001-a1'), {'smoke_run_named_twice'}),
+            # The build run of the release is not a consumer smoke of it, whatever the attempt named.
+            (dict(smoke_runs='python3-13=r43631324998-a1'), {'smoke_run_is_the_build_run'}),
+            (dict(smoke_runs='python3-13=r43631324998-a2'), {'smoke_run_is_the_build_run'}),
+            (dict(self.BATCH, smoke_runs='go1-26=r43631850002-a1 python3-13=r43631324998-a1'),
+             {'smoke_run_is_the_build_run'}),
+        ]
+        for change, expected in cases:
+            with self.subTest(change=change):
+                report = prepare(step(APPROVAL, **change))
+                self.assertEqual(codes(report), expected)
+                self.assertEqual(report['summary']['prepared'], 0)
+        # A run id that only begins with the one of the build is another run.
+        self.assertTrue(prepare(step(APPROVAL, smoke_runs='python3-13=r436313249981-a1'))['accepted'])
+        # An input that is not of this workflow is refused: the digests come from the record, never from a step.
+        for extra in ('digests', 'unit', 'approver', 'resume'):
+            self.assertEqual(codes(prepare(step(APPROVAL, **{extra: 'x'}))), {'input_not_declared'}, extra)
+
+    def test_the_reader_of_the_chain_is_excluded_in_its_own_group_and_the_writers_in_the_one_of_the_destination(self):
+        smoke, approval = dispatch_of(step(SMOKE)), dispatch_of(step(APPROVAL))
+        self.assertEqual(smoke['exclusion'], {
+            'group': SMOKE_GROUP, 'workflows': [f'.github/workflows/{SMOKE}'],
+            'pending': 'queue: max, as the workflow of this group declares: a pending run is kept, not replaced by a '
+                       'newer one; the adapter does not rely on it',
+            'rule': 'one dispatch at a time, and only when no run of these workflows is active'})
+        self.assertEqual(approval['exclusion']['group'], 'factory-v2-destination-DEV')
+        self.assertIn(f'.github/workflows/{APPROVAL}', approval['exclusion']['workflows'])
+        self.assertEqual((adapter.group_of(SMOKE, 'DEV'), {adapter.group_of(name, 'DEV') for name in WRITERS}),
+                         (SMOKE_GROUP, {'factory-v2-destination-DEV'}))
+        # One document with a writer and the reader: each dispatch has the exclusion of its own group.
+        both = prepare(step(SMOKE), step('promote-dev.yml'))
+        self.assertEqual([(entry['dispatch']['workflow'], entry['dispatch']['exclusion']['group']) for entry in both['steps']],
+                         [(SMOKE, SMOKE_GROUP), ('promote-dev.yml', 'factory-v2-destination-DEV')])
+        # What is active in one group does not make the other one busy.
+        def active(*paths):
+            rows = [run(number, path=path, status='in_progress', conclusion=None) for number, path in enumerate(paths, 1)]
+            return FakeReader({f'/repos/{R}/actions/runs': lambda query: listing(
+                'workflow_runs', rows if query['status'] == 'in_progress' else [])(query)})
+        promote, smoking = '.github/workflows/promote-dev.yml', f'.github/workflows/{SMOKE}'
+        states = {(name, tuple(paths)): adapter.destination_state(active(*paths), R, dispatch['exclusion'])['state']
+                  for name, dispatch in (('smoke', smoke), ('approval', approval))
+                  for paths in ((), (promote,), (smoking,), (promote, smoking))}
+        self.assertEqual(states, {
+            ('smoke', ()): 'FREE', ('smoke', (promote,)): 'FREE', ('smoke', (smoking,)): 'BUSY',
+            ('smoke', (promote, smoking)): 'BUSY', ('approval', ()): 'FREE', ('approval', (promote,)): 'BUSY',
+            ('approval', (smoking,)): 'FREE', ('approval', (promote, smoking)): 'BUSY'})
+        # The consumer smoke has no job that writes to the destination; the approval has one.
+        workflows = adapter.Workflows(WORKFLOWS)
+        self.assertEqual((adapter.writer_jobs(workflows.facts(SMOKE)), adapter.writer_jobs(workflows.facts(APPROVAL))),
+                         ([], ['Approve DEV Release by policy']))
+        # A prepared approval says what was not verified about the consumer smoke runs it names.
+        self.assertEqual([text for text in prepare(step(APPROVAL))['not_verified'] if 'consumer smoke' in text], [
+            'that a consumer smoke run an approval names is of that unit and release and passed: the approval workflow '
+            'reads each run'])
+
+    def test_a_reader_in_any_other_form_than_the_declared_one_is_refused(self):
+        top = '\nconcurrency:\n  group: factory-v2-consumer-smoke-DEV\n  cancel-in-progress: false\n  queue: max\n'
+        in_a_job = '    timeout-minutes: 160\n'
+        changes = {
+            'reader_group_not_the_declared_one': [
+                lambda t: t.replace('group: factory-v2-consumer-smoke-DEV', 'group: another-group'),
+                lambda t: t.replace('group: factory-v2-consumer-smoke-DEV', 'group: factory-v2-destination-DEV'),
+                lambda t: t.replace(in_a_job, in_a_job + '    concurrency:\n      group: factory-v2-destination-DEV\n'
+                                    '      cancel-in-progress: false\n      queue: max\n'),
+                lambda t: t.replace(in_a_job, in_a_job + '    concurrency:\n      group: factory-v2-consumer-smoke-DEV\n'
+                                    '      cancel-in-progress: false\n      queue: max\n'),
+            ],
+            'reader_pending_not_the_declared_one': [
+                lambda t: t.replace('  queue: max\n', '', 1), lambda t: t.replace('  queue: max\n', '  queue: single\n', 1)],
+            'workflow_cancels_in_progress': [
+                lambda t: t.replace('  cancel-in-progress: false\n  queue: max', '  cancel-in-progress: true\n  queue: max')],
+            'workflow_concurrency_not_literal': [
+                lambda t: t.replace('group: factory-v2-consumer-smoke-DEV', 'group: factory-v2-consumer-smoke-${{ inputs.unit }}')],
+        }
+        self.assertEqual((WORKFLOWS / SMOKE).read_text(encoding='utf-8').count(top), 1)
+        for code, ways in changes.items():
+            for number, change in enumerate(ways):
+                with self.subTest(code=code, way=number), workflows_with(SMOKE, change) as directory:
+                    self.assertEqual(codes(prepare(step(SMOKE), workflows=directory)), {code})
+        # With no concurrency at all, or with its group in a job and not at the top of the file, it is not the
+        # reader that was declared.
+        with workflows_with(SMOKE, lambda t: t.replace(top, '\n')) as directory:
+            self.assertEqual(codes(prepare(step(SMOKE), workflows=directory)), {'reader_group_not_the_declared_one'})
+        moved = lambda t: t.replace(top, '\n').replace(in_a_job, in_a_job + (
+            '    concurrency:\n      group: factory-v2-consumer-smoke-DEV\n      cancel-in-progress: false\n'
+            '      queue: max\n'))
+        with workflows_with(SMOKE, moved) as directory:
+            self.assertEqual(adapter.concurrency_groups(adapter.Workflows(directory).facts(SMOKE)),
+                             [{'group': SMOKE_GROUP, 'cancel-in-progress': 'false', 'queue': 'max'}])
+            self.assertEqual(codes(prepare(step(SMOKE), workflows=directory)), {'reader_group_not_the_declared_one'})
+        # A writer is not taken with the pending rule of the reader, nor outside the group of the destination.
+        with workflows_with(APPROVAL, lambda t: t.replace('      cancel-in-progress: false\n',
+                                                          '      cancel-in-progress: false\n      queue: max\n')) as directory:
+            self.assertEqual(codes(prepare(step(APPROVAL), workflows=directory)), {'workflow_pending_not_single'})
+        with workflows_with(APPROVAL, lambda t: t.replace('group: factory-v2-destination-DEV', 'group: ' + SMOKE_GROUP)) \
+                as directory:
+            self.assertEqual(codes(prepare(step(APPROVAL), workflows=directory)), {'workflow_without_destination_group'})
+
+    def test_the_caller_must_not_hold_the_group_the_consumer_smoke_waits_in(self):
+        smoke = dispatch_of(step(SMOKE))
+        world, spy = World(smoke), SpyTransport()
+        world.routes.update(run_routes(run(43631324998), BUILD_JOBS, BUILD_ARTIFACTS))
+        held = world.execute(spy, {'execute': True, 'holding_groups': [SMOKE_GROUP]})
+        self.assertEqual((held['outcome'], held['dispatch_calls'], spy.dispatched), ('REFUSED', 0, []))
+        # The release a consumer smoke names is a build run: one that is not admissible sends nothing.
+        for over, outcome in ((dict(conclusion='failure'), 'REFUSED'), (dict(sha=HEAD), 'REFUSED'),
+                              (dict(status='in_progress', conclusion=None), 'UNKNOWN')):
+            world, spy = World(smoke), SpyTransport()
+            world.routes.update(run_routes(run(43631324998, **over), BUILD_JOBS, BUILD_ARTIFACTS))
+            stopped = world.execute(spy)
+            self.assertEqual((stopped['outcome'], stopped['dispatch_calls'], spy.dispatched), (outcome, 0, []), over)
+        # Holding the group of the destination does not hold a reader that is outside it.
+        world = World(smoke)
+        world.routes.update(run_routes(run(43631324998), BUILD_JOBS, BUILD_ARTIFACTS))
+        spy = SpyTransport(answer={'status': 200, 'body': {'workflow_run_id': 43800000021}},
+                           effect=lambda: world.new_run(43800000021))
+        sent = world.execute(spy, {'execute': True, 'holding_groups': ['factory-v2-destination-DEV']})
+        self.assertEqual((sent['outcome'], sent['dispatch_calls'], len(spy.dispatched)), ('DISPATCHED', 1, 1))
+
+    def test_the_approval_is_sent_once_by_a_caller_that_authorizes_it_and_only_on_an_admissible_build(self):
+        approval = dispatch_of(step(APPROVAL))
+        # The release the approval names is a build run: without an admissible one nothing is sent.
+        world, spy = World(approval), SpyTransport()
+        unread = world.execute(spy)
+        self.assertEqual((unread['outcome'], unread['dispatch_calls'], spy.dispatched), ('UNKNOWN', 0, []))
+        for over in (dict(conclusion='failure'), dict(branch='v2-287/kiro-candidato-177-lote'), dict(sha=HEAD)):
+            world, spy = World(approval), SpyTransport()
+            world.routes.update(run_routes(run(43631324998, **over), BUILD_JOBS, BUILD_ARTIFACTS))
+            refused = world.execute(spy)
+            self.assertEqual((refused['outcome'], refused['dispatch_calls'], spy.dispatched), ('REFUSED', 0, []), over)
+        # Without the authorization of the caller it is not sent; the command line has no such caller.
+        world, spy = World(approval), SpyTransport()
+        world.routes.update(run_routes(run(43631324998), BUILD_JOBS, BUILD_ARTIFACTS))
+        denied = world.execute(spy, authorize=world.authorize([False]))
+        self.assertEqual((denied['outcome'], denied['dispatch_calls'], spy.dispatched), ('NOT_AUTHORIZED', 0, []))
+        # Authorized, with the build admissible and the destination free: one dispatch, read back, never repeated.
+        world = World(approval)
+        world.routes.update(run_routes(run(43631324998), BUILD_JOBS, BUILD_ARTIFACTS))
+        spy = SpyTransport(answer={'status': 200, 'body': {'workflow_run_id': 43800000022}},
+                           effect=lambda: world.new_run(43800000022))
+        sent = world.execute(spy)
+        self.assertEqual((sent['outcome'], sent['dispatch_calls'], sent['repetition'], spy.dispatched),
+                         ('DISPATCHED', 1, 'BLOCKED', [approval['request']]))
+        self.assertEqual(sent['identity'], {'workflow': APPROVAL, 'run_id': 43800000022, 'attempt': 1,
+                                            'workflow_sha': HEAD, 'source_sha': SOURCE})
+        again = world.execute(spy)
+        self.assertEqual((again['outcome'], again['dispatch_calls'], len(spy.dispatched)), ('PRIOR_ATTEMPT_EXISTS', 0, 1))
+        # A writer of the destination that is running holds it; a consumer smoke that is running does not.
+        for path, outcome in (('.github/workflows/promote-dev.yml', 'DESTINATION_BUSY'),
+                              (f'.github/workflows/{SMOKE}', 'REJECTED')):
+            world = World(approval, active=[run(9, path=path, status='in_progress', conclusion=None)])
+            world.routes.update(run_routes(run(43631324998), BUILD_JOBS, BUILD_ARTIFACTS))
+            spy = SpyTransport(answer={'status': 422, 'body': {}})
+            self.assertEqual(world.execute(spy)['outcome'], outcome, path)
+
+
 class CorrelationTests(unittest.TestCase):
     """No correlation input exists and none is invented: the title is what the workflow renders."""
 
@@ -803,6 +1092,15 @@ class CorrelationTests(unittest.TestCase):
         for name, title in real.items():
             correlation = dispatch_of(step(name))['correlation']
             self.assertEqual(correlation['expected_display_title'], title)
+        # The consumer smoke and the approval by policy: the titles of the real runs 45034790464 and 45035441254,
+        # of release r44981190456-a1 (2026-11-22), with the inputs those runs were given.
+        go = dict(of=('go1-26',), release='r44981190456-a1', window='dev-v2-prova-219-go1-26-20261122')
+        self.assertEqual(dispatch_of(step(SMOKE, unit='go1-26', **go))['correlation']['expected_display_title'],
+                         'consumer smoke DEV go1-26 r44981190456-a1')
+        approval = step(APPROVAL, units='go1-26', smoke_runs='go1-26=r45034790464-a1', **go)
+        self.assertEqual(dispatch_of(approval)['correlation']['expected_display_title'],
+                         'approve DEV Release r44981190456-a1 by policy')
+        self.assertEqual(set(real) | {SMOKE, APPROVAL}, set(CHAIN_WORKFLOWS))
         batch = step(of=('go1-26', 'python3-14'), unit=None, units='go1-26 python3-14',
                      window='dev-v2-lote-ecr-20261115-01')
         self.assertEqual(dispatch_of(batch)['correlation']['expected_display_title'],
@@ -812,6 +1110,11 @@ class CorrelationTests(unittest.TestCase):
         self.assertEqual(dispatch_of(step('sign-dev.yml'))['correlation']['inputs_not_in_title'],
                          ['digests', 'sha'])
         self.assertEqual(dispatch_of(step())['correlation']['inputs_not_in_title'], ['publish', 'sha'])
+        self.assertEqual(dispatch_of(step(SMOKE))['correlation']['inputs_not_in_title'],
+                         ['config_sha256', 'sha', 'window'])
+        # The title of an approval names only its release: the units and the consumer smoke runs are not in it.
+        self.assertEqual(dispatch_of(step(APPROVAL))['correlation']['inputs_not_in_title'],
+                         ['config_sha256', 'sha', 'smoke_runs', 'units', 'window'])
 
     def test_a_title_with_alternatives_is_the_first_one_that_is_not_empty(self):
         text = {'default': None, 'type': 'string'}
@@ -896,22 +1199,29 @@ class WorkflowReaderTests(unittest.TestCase):
         # so each one must be readable. How many there are is not a fact of the adapter.
         workflows = adapter.Workflows(WORKFLOWS)
         names = sorted(path.name for path in WORKFLOWS.iterdir())
-        self.assertLessEqual({*CHAIN_WORKFLOWS, OWNER_WORKFLOW}, set(names))
+        self.assertLessEqual({*CHAIN_WORKFLOWS}, set(names))
         for name in names:
             facts = workflows.facts(name)
-            self.assertNotIn('schedule', facts['triggers'], name)
+            if name == 'cycle-schedule.yml':   # the evaluator (3c-2): it reads and starts nothing, so it is not a dispatched workflow
+                self.assertEqual(facts['triggers'], ['schedule', 'workflow_dispatch'])
+            else:
+                self.assertNotIn('schedule', facts['triggers'], name)
             self.assertEqual(facts['path'], f'.github/workflows/{name}')
 
-    def test_the_workflows_the_adapter_names_are_these_six(self):
+    def test_the_workflows_the_adapter_names_are_these_seven(self):
         self.assertEqual(adapter.CHAIN, (
             (BUILD, ('build', 'scan', 'publish')), ('sign-dev.yml', ('sign',)),
-            ('release-register-dev.yml', ('register',)), ('promote-dev.yml', ('promote',)),
+            ('release-register-dev.yml', ('register',)), ('consumer-smoke-dev.yml', ('consumer_smoke',)),
+            ('approve-policy-dev.yml', ('approve',)), ('promote-dev.yml', ('promote',)),
             ('independent-read-dev.yml', ('independent_read',))))
         self.assertEqual(tuple(name for name, _ in adapter.CHAIN), CHAIN_WORKFLOWS)
-        self.assertEqual(adapter.OWNER_ONLY, (OWNER_WORKFLOW,))
+        # No workflow is set apart as the action of a person, and the one of the human approver is not named.
+        self.assertFalse(hasattr(adapter, 'OWNER_ONLY'))
+        self.assertNotIn('owner_only', SCRIPT.read_text(encoding='utf-8'))
         self.assertEqual(set(adapter.INPUT_SHAPES), set(CHAIN_WORKFLOWS))
+        self.assertEqual(adapter.READER_GROUPS, {SMOKE: ('factory-v2-consumer-smoke-{destination}', 'max')})
         workflows = adapter.Workflows(WORKFLOWS)
-        for name in (*CHAIN_WORKFLOWS, OWNER_WORKFLOW):
+        for name in CHAIN_WORKFLOWS:
             facts = workflows.facts(name)
             self.assertEqual((facts['file'], facts['path']), (name, f'.github/workflows/{name}'))
             self.assertEqual(facts['triggers'], ['workflow_dispatch'], name)
@@ -2203,6 +2513,40 @@ class DispatchAnswerTests(unittest.TestCase):
         result = world.execute(SpyTransport(answer=self.ok), {'execute': True, 'polls': 3})
         self.assertEqual((result['outcome'], len(world.waits)), ('DISPATCHED_UNREAD', 2))
 
+    def test_a_title_that_is_not_rendered_yet_is_read_again_up_to_the_polls_and_never_accepted(self):
+        """#239, first real proof: the run of the response was read with a title that was not the rendered one."""
+        shown = 'Build, scan and publish DEV (manual dispatch)'
+        expected = self.dispatch['correlation']['expected_display_title']
+        world = World(self.dispatch)
+        body = world.new_run(43800000001, status='in_progress', conclusion=None, title=shown)
+
+        def render():
+            world.waits.append(1)
+            body['display_title'] = expected
+        result = world.execute(SpyTransport(answer=self.ok), {'execute': True, 'polls': 3}, wait=render)
+        self.assertEqual((result['outcome'], len(world.waits)), ('DISPATCHED', 1))
+        # a title that stays another one is AMBIGUOUS when the polls are used, and says both titles
+        world = World(self.dispatch)
+        world.new_run(43800000001, status='in_progress', conclusion=None, title=shown)
+        result = world.execute(SpyTransport(answer=self.ok), {'execute': True, 'polls': 3})
+        self.assertEqual((result['outcome'], len(world.waits), result['identity']), ('AMBIGUOUS', 2, None))
+        self.assertIn(repr(shown), result['reason'])
+        self.assertIn(repr(expected), result['reason'])
+        # one poll: no second read, as before
+        world = World(self.dispatch)
+        world.new_run(43800000001, status='in_progress', conclusion=None, title=shown)
+        result = world.execute(SpyTransport(answer=self.ok), {'execute': True})
+        self.assertEqual((result['outcome'], len(world.waits)), ('AMBIGUOUS', 0))
+
+    def test_only_a_title_is_waited_for_any_other_identifier_that_differs_is_refused_at_once(self):
+        shown = 'Build, scan and publish DEV (manual dispatch)'
+        for over in (dict(sha=HEAD), dict(branch='main'), dict(event='push'),
+                     dict(path='.github/workflows/sign-dev.yml')):
+            world = World(self.dispatch)
+            world.new_run(43800000001, status='in_progress', conclusion=None, title=shown, **over)
+            result = world.execute(SpyTransport(answer=self.ok), {'execute': True, 'polls': 5})
+            self.assertEqual((result['outcome'], len(world.waits)), ('AMBIGUOUS', 0), over)
+
 
 class JournalTests(unittest.TestCase):
     """The attempt is recorded before it is sent, and a recorded attempt is never sent again."""
@@ -2711,7 +3055,7 @@ class RealStateTests(unittest.TestCase):
         reader = FakeReader({f'/repos/{R}': (200, {'default_branch': 'develop'})})
         self.assertEqual(adapter.recurrence_facts(reader, R, workflows), {
             'default_branch': 'develop', 'admitted_ref_is_the_default_branch': True,
-            'workflows_with_a_schedule_trigger': [], 'schedule_enabled_by_the_adapter': False})
+            'workflows_with_a_schedule_trigger': ['cycle-schedule.yml'], 'schedule_enabled_by_the_adapter': False})
         reader = FakeReader({f'/repos/{R}': (200, {'default_branch': 'main'})})
         self.assertIs(adapter.recurrence_facts(reader, R, workflows)['admitted_ref_is_the_default_branch'],
                       False)
@@ -2723,7 +3067,7 @@ class RealStateTests(unittest.TestCase):
                 'on:\n  workflow_dispatch:',
                 'on:\n  schedule:\n    - cron: "0 5 * * 1"\n  workflow_dispatch:')) as directory:
             facts = adapter.recurrence_facts(reader, R, adapter.Workflows(directory))
-            self.assertEqual(facts['workflows_with_a_schedule_trigger'], ['sign-dev.yml'])
+            self.assertEqual(facts['workflows_with_a_schedule_trigger'], ['cycle-schedule.yml', 'sign-dev.yml'])
         self.assertEqual([path for path, _ in reader.calls], [f'/repos/{R}'] * 2)
 
 

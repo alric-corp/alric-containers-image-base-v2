@@ -5,9 +5,11 @@
 | Item | #234 (auditoria e adequação da role existente, por D53 do Owner) |
 | Autora | Kiro Worker W3 |
 | Estado | PROPOSTA para revisão dupla independente; não é aceite, não altera IAM, trust, Terraform, GitHub App nem Environments |
-| Forma legível por máquina | `policies/identity/matriz-identidades-autonomia.json` |
+| Forma legível por máquina | `pipeline/identity/matriz-identidades-autonomia.json` (até 2026-11-22 ficava em `policies/identity/`; ver a nota abaixo) |
 | Verificador | `pipeline/scripts/identity_policy_check.py` (offline) e `build_tests/test_identity_policy_check.py` |
 | Evidência | Derivada da CL-10 §4.6 a §4.10, do código e dos workflows da base `ffafa781`. Não houve leitura do IAM vivo nem de AWS: a inline gravada é conferida só pelo read-back do owner (CL-10 §4.10) |
+
+**Nota de 2026-11-22 (corretivo, #234).** A matriz saiu de `policies/identity/` para `pipeline/identity/`, sem mudar um byte. A pasta `policies/` é o conjunto fechado dos quatro arquivos do CL-08: o `promote-dev.yml` e o `inspect-dev.yml` tiram o SHA-256 de todo arquivo dela e exigem que o `provenance.policies` do relatório seja exatamente essa lista, e a CLI só lista os quatro. Com a matriz ali, toda promoção e toda inspeção real paravam no GO/NO_GO 1, sem escrever (relato no #124). O teste `tests/contracts/test_policies_directory_closed.py` passa a prender o conjunto. Com `--base-ref` num commit anterior à mudança, o verificador sai com 2: ele lê a matriz da base só no caminho atual.
 
 Este documento não cita conta, ARN, nome de role ou de bucket. As classes de recurso usam nomes genéricos. Os `Sid` e os IDs de classe (P-1, X-1, TE-3 e outros) são os da CL-10, já públicos no repositório.
 
@@ -42,6 +44,8 @@ Cada função tem as ações exatas que exige e a classe que as concede (campo `
 | --- | --- | --- | --- | --- |
 | Detecção | DEV | `cycle-observe-dev`, `health-collect-dev`, `inspect-dev` | P-1, P-2 (leitura), P-4a (leitura) | sim |
 | Planejamento | DEV | `cycle-facts` | nenhuma AWS | sim |
+| Avaliação do agendamento do ciclo | DEV | `cycle-schedule` | nenhuma AWS; só o `GITHUB_TOKEN` do run (`actions: read`, `contents: read`): lê runs, artifacts e conteúdo, não despacha e não escreve; só o modo de avaliação, por despacho manual e pelo gatilho `schedule` de dois horários por dia (#179, cortes 3c-1 e 3c-2; D58) | sim |
+| Orquestração do ciclo | DEV | `cycle-dev` | nenhuma AWS; só o `GITHUB_TOKEN` do run (`actions: write`, `contents: read`) para despachar e ler os workflows da cadeia, que mantêm a role e os gates (#179, corte 1) | sim |
 | Criação de PR | DEV | nenhum (credencial do GitHub, fora desta matriz) | nenhuma AWS | sim |
 | Verificação independente (PR) | DEV | `ci` | nenhuma AWS | sim |
 | Smoke do consumidor por digest | DEV | `consumer-smoke-dev` | P-1 (`ListBucket`), P-2 (`GetObject`, leitura do registro do release), P-4a (leitura), P-4c, X-1 | sim |
@@ -49,7 +53,7 @@ Cada função tem as ações exatas que exige e a classe que as concede (campo `
 | Build e publicação | DEV | `build-scan-publish-dev` | P-4a (inclui `PutImage`), P-4b | não |
 | Assinatura | DEV | `sign-dev` | P-4a, P-4b, P-4c, X-1 | não |
 | Registro de release | DEV | `release-register-dev` | P-1, P-2, P-3 | não |
-| Aprovação DEV | DEV | `approve-dev` | P-1, P-2, P-3 | não |
+| Aprovação DEV | DEV | `approve-policy-dev` (por política, #219; o `approve-dev`, aprovador humano, foi retirado na fatia 1b-2 da #219, em 2026-11-23) | P-1, P-2, P-3. A aprovação por política lê também o destino (`GetBucketPolicy`, em P-1) e as imagens, para o plano e para TRUST e SCAN (P-4a só leitura, P-4c) | não |
 | Promoção DEV | DEV | `promote-dev` | P-1, P-2, P-3, P-4a, P-4c | não |
 | Aprovação HOM | HOM | nenhum | **PENDENTE (#41)**: sem classe | não |
 | Promoção HOM | HOM | nenhum | **PENDENTE (#41)**: sem classe | não |
@@ -89,7 +93,7 @@ Apenas proposta. Nada foi alterado.
 
 **O que a trust exige hoje** (CL-10 §4.6, T-R1 a T-R6): só `sts:AssumeRoleWithWebIdentity`; um provedor federado; audience exata; `sub` com os IDs imutáveis do owner e do repositório e um único `*`, depois de `refs/heads/`; nenhuma condição de nome de sessão, `job_workflow_ref`, environment ou outra claim.
 
-**O que o verificador lê dos workflows da base** (V-5 e V-6, sobre os 15 arquivos presentes):
+**O que o verificador lê dos workflows da base** (V-5 e V-6, sobre os 15 arquivos presentes; eram 15 até o `approve-policy-dev.yml` da #219, 16 com ele, e voltaram a 15 com a retirada do `approve-dev.yml` na fatia 1b-2 da #219):
 
 - Os 13 workflows que assumem a role têm só o gatilho `workflow_dispatch`. Nenhum declara `environment`, o que manteria o subject do token como a trust espera.
 - O único workflow com gatilho de `pull_request` ou `push` é o `ci`, e ele não tem `id-token` nem assume a role. Nenhum usa `pull_request_target`.

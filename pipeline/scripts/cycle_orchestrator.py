@@ -8,8 +8,10 @@ Usage (reads two files, writes one JSON report, runs nothing)::
 Given a plan and the results of the stages that already happened, the core says, unit by unit,
 the state of each stage, the next action, why the unit stopped and what is pending. It is pure:
 no network, no AWS, no subprocess, no clock, no randomness, no file but the three above. The
-operator still dispatches every workflow; approval and promotion only ever appear as an action
-pending for the operator, and nothing here grants an authorization.
+core runs nothing: every stage, the approval and the promotion included, only ever appears as an
+action someone else carries out, and nothing here grants an authorization. No stage is exclusive
+to a person (owner decisions D20 and D51): the approval is the policy workflow of the plan, offered
+as every other dispatched stage is, and what approves is the gates of that workflow when it runs.
 
 Exit 0: report produced (a stopped unit is a report, not an error). Exit 3: the plan or the
 results are refused; the report says which document, the code and where. Exit 2: wrong usage,
@@ -24,10 +26,13 @@ The plan interface, version 1 (every field is required; an unknown field is refu
   gives them, which is the one of the catalog. reason is one of REASONS and selected is true
   exactly for ELIGIBLE. origin is {sha, run, attempt, evidence_sha256}: where
   the decision about the unit came from. batch is null, or a name two or more selected units
-  share. chain is [] for a unit that is not selected and the eight stages otherwise.
+  share. chain is [] for a unit that is not selected and the nine stages otherwise.
 * stage of a chain: {stage, workflow, inputs, bindings}. inputs are the literal values the plan
   already resolved; bindings name, for each other input, the stage and the output it comes
   from: {from_stage, output}. scan and publish come from the run of the build and take none.
+  An output is one of OUTPUTS of that stage, or one of FROM_THE_RESULT, which every result has:
+  unit_run is the unit of the result with the run that produced it, {unit, run}, run being
+  r<run_id>-a<attempt> of the identity of that same result, never a value declared apart.
 
 The results interface, version 1: {schema_version: 1, cycle, results}, where cycle is the one of
 the plan and each result is {unit, stage, status, failure, identity, previous, digests,
@@ -57,6 +62,14 @@ Rules, each with what holds it and what it does not cover:
 * One attempt per chain: build, scan and publish are one run and one attempt; each later
   result names, in previous, the run, the attempt and the evidence it consumed. Two attempts
   of one stage are not chosen between; the stage is UNKNOWN until the operator reconciles.
+  Two runs of one stage for one unit are the same: two consumer smoke runs of a unit leave its
+  consumer smoke UNKNOWN, and the approval is not offered on either.
+* The consumer smoke comes between the record and the approval, one run for one unit. It is
+  proven as every stage is: SUCCEEDED, with evidence, the digest of every member, equal to the
+  ones of the build, and the release it consumed, equal to the one of the build. The approval
+  is offered only when it is proven for every unit the approval covers, and takes the run of
+  each one as a bound input (unit_run). A consumer smoke that failed, is not known, is of
+  another release, another unit or other digests, or that is missing, never releases it.
 * A run is one dispatch: the same run id in two stages, or in two units that do not share the
   operation, is refused in every place it appears. Every result given claims its run, taken or
   not, and so does a result of a unit the plan did not select.
@@ -66,7 +79,8 @@ Rules, each with what holds it and what it does not cover:
   have run. UNKNOWN stops the unit and is never read as success or as failure.
 * A failure or an unknown state stops that unit only. Units of a batch are the exception the
   product makes: one run builds, scans and publishes them, with no build isolation, and one
-  release holds them, so every stage but sign is one operation for the whole batch. A batch
+  release holds them, so every stage but sign and consumer_smoke, which run unit by unit, is
+  one operation for the whole batch. A unit ahead in a per-unit stage waits for the others. A batch
   stops as one: a stage of any of its units that failed or is not known, wherever it is in the
   chain, holds every unit of the batch, the ones that finished included. One operation has a
   result for every unit it covers or for none, and is offered for all of them or for none.
@@ -78,6 +92,11 @@ Rules, each with what holds it and what it does not cover:
 Limits: plan and results are declarations of the caller, with no freshness proof and no lock;
 runs in flight are not discovered. Only DEV. The plan resolver of this issue is not imported
 and its output is not accepted as it is: binding it to this interface is a later increment.
+The core does not open the report of a consumer smoke nor of an approval: that a smoke passed
+on every platform, and that the policy approved, is what the result declares and what the
+approval workflow verifies again by itself when it runs. A unit_run names the run and the
+attempt of the result it is bound to; whether that attempt is the latest of its run is not
+known here.
 """
 import sys
 sys.dont_write_bytecode = True
@@ -90,9 +109,10 @@ import re
 # ---- the one declaration of what the core requires --------------------------------------------
 SCHEMA_VERSION = 1
 ENVIRONMENT = 'DEV'
-STAGES = ('build', 'scan', 'publish', 'sign', 'register', 'approve', 'promote', 'independent_read')
+STAGES = ('build', 'scan', 'publish', 'sign', 'register', 'consumer_smoke', 'approve', 'promote',
+          'independent_read')
 BUILD_GROUP = STAGES[:3]          # one run of one workflow: the build dispatches, the others follow
-PER_UNIT_IN_A_BATCH = ('sign',)   # every other stage of a batch is one operation for all its units
+PER_UNIT_IN_A_BATCH = ('sign', 'consumer_smoke')   # every other stage of a batch is one operation for all its units
 REASONS = ('ELIGIBLE', 'NOTHING_TO_DO', 'BLOCKED', 'INSUFFICIENT_INFORMATION', 'DUPLICATE_CYCLE',
            'INCOMPLETE_STAGE', 'PREVIOUS_FAILURE')
 STOPS = ('FIRST_FAILURE_STOP_UNIT', 'UNKNOWN_RESULT_RECONCILE_BEFORE_RETRY', 'BLOCKED_UNIT_NO_CHAIN',
@@ -108,12 +128,13 @@ OUTPUTS = {
     'publish': ((), ()),
     'sign': (('evidence_reference',), ()),
     'register': (('release_id',), ()),
+    'consumer_smoke': (('release_id',), ()),
     'approve': (('release_id',), ()),
     'promote': (('release_id', 'op_id', 'attestation', 'unit_outcome'), ('receipt_sha256',)),
     'independent_read': (('release_id',), ()),
 }
-FROM_THE_RESULT = ('run_id', 'attempt', 'workflow_sha', 'evidence_sha256', 'member_digests')   # bindable from any stage
-REQUIRES = {'approve': 'OWNER_APPROVAL'}
+# Bindable from any stage: what a result is, apart from what it declares in outputs.
+FROM_THE_RESULT = ('run_id', 'attempt', 'workflow_sha', 'evidence_sha256', 'member_digests', 'unit_run')
 LIMITS = ('BATCH_BUILD_ISOLATION_NOT_GUARANTEED', 'EVIDENCE_IS_DECLARED_NOT_OPENED',
           'NO_AUTHORIZATION_GRANTED', 'NO_REMOTE_READ', 'RUNS_IN_FLIGHT_NOT_DISCOVERED')
 
@@ -456,7 +477,7 @@ def _reasons(plan, unit, stage, result, records):
 
 
 def _records(plan, unit, candidates):
-    """The state of the eight stages of one unit, in order."""
+    """The state of the nine stages of one unit, in order."""
     records = []
     for stage in STAGES:
         entry = candidates[unit['unit'], stage]
@@ -503,6 +524,8 @@ def _value(unit, record, output):
         return record['evidence']['sha256']
     if output == 'member_digests':
         return [{'member': member, 'digest': record['digests'][member]} for member in unit['members']]
+    if output == 'unit_run':    # the unit and the run of one and the same record: they cannot be of two units
+        return {'unit': unit['unit'], 'run': 'r{}-a{}'.format(record['identity']['run_id'], record['identity']['attempt'])}
     return record['outputs'].get(output)
 
 
@@ -549,7 +572,7 @@ def _decide(plan, unit, states):
     index = next(i for i, record in enumerate(records) if record['state'] == 'NOT_STARTED')
     stage = STAGES[index]
     together = participants(plan, name, stage)
-    # What is left is the one stage a batch runs unit by unit: a unit ahead waits for the others.
+    # What is left is a stage a batch runs unit by unit: a unit ahead waits for the others.
     behind = [other for other in batch if any(record['state'] != 'PROVEN' for record in states[other][:index])]
     if behind:
         return 'WAITING_FOR_SET', None, behind, None
@@ -564,7 +587,7 @@ def _decide(plan, unit, states):
     last = records[index - 1] if index else None
     action = {
         'action': 'COLLECT_RESULT' if collect else 'RUN_STAGE', 'stage': stage, 'workflow': planned['workflow'],
-        'units': together, 'requires': 'OPERATOR_READ' if collect else REQUIRES.get(stage, 'OPERATOR_AUTHORIZATION'),
+        'units': together, 'requires': 'OPERATOR_READ' if collect else 'OPERATOR_AUTHORIZATION',
         'operation_key': fingerprint({'cycle': plan['cycle'], 'stage': stage, 'units': together}),
         'inputs': planned['inputs'], 'bindings': bindings,
         'previous': None if last is None else {
