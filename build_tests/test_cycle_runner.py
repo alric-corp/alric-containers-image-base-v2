@@ -2018,6 +2018,16 @@ class DestinationSettlesTests(unittest.TestCase):
         self.assertIsNone(reader.last_rate)                                                  # an answer without the headers
         reader.get(f'/repos/{R}/actions/runs', {})
         self.assertIsNone(reader.last_rate)                                                  # headers that are not numbers
+        answers.append(Response({'X-GitHub-Api-Version-Selected': adapter.API_VERSION, 'X-RateLimit-Remaining': '7',
+                                 'X-RateLimit-Reset': '1700003601'}))
+        reader.get(f'/repos/{R}/actions/runs', {})
+        self.assertEqual(reader.last_rate, {'remaining': 7, 'reset': 1700003601})
+        failing = runner.RateReader(opener=lambda request, timeout=None: (_ for _ in ()).throw(TimeoutError('slow')),
+                                    credential=lambda: 'token')
+        failing._rate_opener.last = {'remaining': 1, 'reset': 2}                              # what the earlier answer left
+        with self.assertRaises(TimeoutError):
+            failing.get(f'/repos/{R}/actions/runs', {})
+        self.assertIsNone(failing.last_rate)                                                 # no answer: no numbers of an older one
         self.assertEqual({method for method, _, _ in sent}, {'GET'})                         # it reads, and only reads
         self.assertEqual({timeout for _, _, timeout in sent}, {adapter.CLIENT_TIMEOUT})
 

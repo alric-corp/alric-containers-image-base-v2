@@ -2048,7 +2048,7 @@ class StructuralTableTests(unittest.TestCase):
         cases = {
             'absent': False, 'not json': b'{', 'not an object': b'[]', 'duplicate key': b'{"schema_version": 1, "schema_version": 1}',
             'nan constant': raw(good).replace(b'"pairs"', b'"pairs": NaN, "x"'),
-            'oversize': b' ' * (schedule.STRUCTURAL_LIMIT + 1),
+            'oversize': raw(good) + b' ' * schedule.STRUCTURAL_LIMIT,     # valid JSON, only too large
             'extra top key': raw(dict(good, extra=1)), 'missing top key': raw({k: v for k, v in good.items() if k != 'kind'}),
             'schema 2': raw(dict(good, schema_version=2)), 'schema true': raw(dict(good, schema_version=True)),
             'other kind': raw(dict(good, kind='other')), 'pairs not a list': raw(dict(good, pairs={})),
