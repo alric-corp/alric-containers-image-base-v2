@@ -435,7 +435,7 @@ sem autorização do Owner não deve ocorrer.
 ## 3.10 `ci.yml`: suíte e arquitetura
 
 Ver o capítulo 9. Resumo: `push` e `pull_request` em `develop`, um job em Python 3.15,
-`contents: read`, sem OIDC nem segredo, 10 minutos.
+`contents: read`, sem OIDC nem segredo, 25 minutos de limite do job (o pior run medido levou 14 min 38 s).
 
 ## 3.11 Mapa de leitura e escrita
 
