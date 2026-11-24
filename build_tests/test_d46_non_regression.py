@@ -118,7 +118,10 @@ class EvidenceTests(unittest.TestCase):
     def test_wolfi_entries_declared_not_affected_are_not_fixes(self) -> None:
         declared = {r["id"] for r in self.decided["wolfi_declared_not_affected"]}
         self.assertTrue({"CVE-2025-59466", "CVE-2026-21636", "CVE-2026-22184"} <= declared)
-        self.assertFalse(declared & set(self.evidence["baseline"]["fixed_cves"]) - {"CVE-2026-111497"})
+        self.assertEqual([r for r in self.decided["rows"] if r["wolfi_fixed_in"] == "0"], [])
+        recalculated = json.loads(d46.recalcular(self.src, ROOT))
+        # CVE-2026-111497 is both: declared not affected for nodejs-24 and fixed in the brotli of the Wolfi.
+        self.assertEqual(declared & set(recalculated["baseline"]["fixed_cves"]), {"CVE-2026-111497"})
 
 
 class SourcesIntegrityTests(unittest.TestCase):
@@ -205,6 +208,8 @@ class DecisionMechanismTests(unittest.TestCase):
             d46.write_manifest(root)
             decided = {r["id"]: r for r in d46.decide(d46.Sources(root), ROOT)["rows"]}
         self.assertEqual(decided["CVE-2026-85091"]["decision"], "UNDETERMINED")
+        copies = {c["copy"]: c["state"] for c in decided["CVE-2026-85091"]["copies"]}
+        self.assertEqual(copies, {"deps/zlib": "FIXED", "deps/v8/third_party/zlib": "UNDETERMINED"})
 
     def test_a_file_removed_from_the_build_is_not_compiled(self) -> None:
         def unbuild(root: Path) -> None:
