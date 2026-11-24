@@ -431,5 +431,87 @@ class TransportTests(unittest.TestCase):
         self.assertIs(merge.GitHubApi('owner/repo', TOKEN).runner, subprocess.run)
 
 
+
+class MainTests(unittest.TestCase):
+    """The ``merge`` job entry point: where the credential comes from and what each exit code means."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        root = Path(self.dir.name)
+        self.decision = decision()
+        (root / 'decision.json').write_text(json.dumps(self.decision))
+        (root / 'policy.json').write_bytes(POLICY)
+        self.args = ['--decision', str(root / 'decision.json'), '--decision-sha256', merge.decision_sha256(self.decision),
+                     '--policy', str(root / 'policy.json'), '--repository', 'owner/repo']
+        self.root = root
+
+    def run_main(self, environ, api=None):
+        import io
+        from contextlib import redirect_stdout
+        seen = []
+        def factory(repository, token):
+            seen.append((repository, token))
+            if token is None or not str(token).strip():
+                raise elig.Hold('CREDENTIAL_ABSENT', 'x')
+            return api or FakeApi()
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = merge.main(self.args, environ=environ, api_factory=factory)
+        return code, json.loads(buffer.getvalue()), seen
+
+    def test_the_credential_comes_only_from_the_named_variable(self):
+        code, out, seen = self.run_main({'FACTORY_MECHANICAL_UPDATE_PAT': TOKEN, 'GITHUB_TOKEN': 'job', 'GH_TOKEN': 'other'})
+        self.assertEqual((code, out['result']), (0, 'MERGED'))
+        self.assertEqual(seen, [('owner/repo', TOKEN)])
+
+    def test_an_absent_or_blank_credential_is_a_hold_with_no_other_credential_tried(self):
+        for environ in ({}, {'FACTORY_MECHANICAL_UPDATE_PAT': ''}, {'FACTORY_MECHANICAL_UPDATE_PAT': '  '},
+                        {'GITHUB_TOKEN': 'job', 'GH_TOKEN': 'other', 'PAT': 'x'}):
+            with self.subTest(environ=sorted(environ)):
+                code, out, seen = self.run_main(environ)
+                self.assertEqual((code, out['result'], out['reasons'][0]['code']), (2, 'HOLD', 'CREDENTIAL_ABSENT'))
+                self.assertTrue(all(token in (None, '', '  ') for _, token in seen))
+
+    def test_each_result_has_its_own_exit_code(self):
+        self.assertEqual(merge.EXIT, {'MERGED': 0, 'ALREADY_MERGED': 0, 'HOLD': 2, 'MERGED_UNVERIFIED': 3, 'MERGE_OUTCOME_UNKNOWN': 4})
+        api = FakeApi()
+        api.merge_parents = [BASE]
+        code, out, _ = self.run_main({'FACTORY_MECHANICAL_UPDATE_PAT': TOKEN}, api)
+        self.assertEqual((code, out['result']), (3, 'MERGED_UNVERIFIED'))
+        api = FakeApi()
+        api.pr['head_sha'] = 'c' * 40
+        code, out, _ = self.run_main({'FACTORY_MECHANICAL_UPDATE_PAT': TOKEN}, api)
+        self.assertEqual((code, out['result'], api.merges()), (2, 'HOLD', []))
+
+    def test_an_unreadable_decision_or_policy_is_a_hold_not_a_crash(self):
+        (self.root / 'decision.json').write_bytes(b'\xff')
+        code, out, _ = self.run_main({'FACTORY_MECHANICAL_UPDATE_PAT': TOKEN})
+        self.assertEqual((code, out['result']), (2, 'HOLD'))
+        (self.root / 'decision.json').write_text('{"a": 1, "a": 2}')
+        code, out, _ = self.run_main({'FACTORY_MECHANICAL_UPDATE_PAT': TOKEN})
+        self.assertEqual((code, out['result']), (2, 'HOLD'))
+        (self.root / 'decision.json').unlink()
+        code, out, _ = self.run_main({'FACTORY_MECHANICAL_UPDATE_PAT': TOKEN})
+        self.assertEqual((code, out['result'], out['reasons'][0]['code']), (2, 'HOLD', 'INPUT_UNREADABLE'))
+
+    def test_an_unforeseen_error_in_the_job_is_a_hold_with_its_own_code(self):
+        import io
+        from contextlib import redirect_stdout
+        def factory(repository, token):
+            raise RuntimeError('boom')
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = merge.main(self.args, environ={'FACTORY_MECHANICAL_UPDATE_PAT': TOKEN}, api_factory=factory)
+        out = json.loads(buffer.getvalue())
+        self.assertEqual((code, out['result'], out['reasons'][0]['code']), (2, 'HOLD', 'UNEXPECTED_STATE'))
+
+    def test_a_decision_that_is_not_the_one_the_verify_job_published_is_a_hold(self):
+        self.args[3] = '0' * 64
+        code, out, _ = self.run_main({'FACTORY_MECHANICAL_UPDATE_PAT': TOKEN})
+        self.assertEqual((code, out['result'], out['reasons'][0]['code']), (2, 'HOLD', 'DECISION_TAMPERED'))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""O job ``verify`` do PR mecânico (#218, corte 2): coleta os fatos, roda o gerador e decide. Só leitura, sem segredo.
+
+Roda a partir do checkout da ``develop`` no SHA que a API mostrou (código do gerador, política e verificador). A
+árvore do PR é lida como **dados**: aqui nada dela é importado nem executado. O token é o de leitura do run
+(``contents``, ``pull-requests`` e ``checks`` em leitura); a credencial de merge nunca chega a este job, e
+``ReadApi`` recusa o método de merge.
+
+O que faz, nesta ordem, e o que é HOLD:
+
+1. lê o PR e a ponta vigente da ``develop`` pela API; o SHA da base protegida é a base do PR, e é o commit de
+   confiança que o gerador recebe (``--trust-commit``);
+2. lista os arquivos do PR e, de cada lado, o modo e o conteúdo lidos dos objetos git do repositório;
+3. executa o gerador do commit de confiança sobre a árvore candidata, num processo sem token, e lê o contrato
+   ``factory-recipe-generator-d19-v2`` com ``mechanical_update_contract``;
+4. monta os ``facts`` (a classe de mudança é ``version_update`` porque é a do contrato, não um campo do PR) e chama
+   ``mechanical_update_eligibility.decide``;
+5. relê o PR no fim: head, base e ``develop`` iguais aos do início, ou HOLD (``MOVED_DURING_VERIFICATION``).
+
+Não cobre: a verdade do contrato (é do gerador e da assinatura), o merge (é do job ``merge``) e os gates a jusante.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import mechanical_update_contract as contract_mod
+from mechanical_update_eligibility import Hold, decide, load_policy, pins, release_paths, sha256
+from mechanical_update_merge import GitHubApi, decision_sha256
+
+PAGE = 100
+MAX_FILE_PAGES = 5
+GENERATOR_TIMEOUT = 300
+UNREADABLE = 'unreadable'
+
+
+class ReadApi(GitHubApi):
+    """Read-only GitHub access for the verify job; there is no way to merge from here."""
+
+    def merge(self, number, sha):
+        raise Hold('READ_ONLY_API', 'o job verify não escreve')
+
+    def pull_details(self, number):
+        data = self._call(f'pulls/{self._number(number)}')
+        return {'number': data['number'], 'state': data['state'], 'draft': data['draft'], 'merged': data['merged'],
+                'base_ref': data['base']['ref'], 'head_sha': data['head']['sha'], 'base_sha': data['base']['sha'],
+                'head_repo_id': (data['head'].get('repo') or {}).get('id'), 'base_repo_id': data['base']['repo']['id'],
+                'author_id': (data.get('user') or {}).get('id'), 'changed_files': data['changed_files'],
+                'commits': data['commits']}
+
+    def pr_files(self, number):
+        files, expected = [], None
+        for page in range(1, MAX_FILE_PAGES + 1):
+            got = self._call(f'pulls/{self._number(number)}/files?per_page={PAGE}&page={page}')
+            files += [{'path': f['filename'], 'status': f['status'], 'previous': f.get('previous_filename')} for f in got]
+            if len(got) < PAGE:
+                return files
+        raise Hold('FILES_INCOMPLETE', 'mais arquivos que o limite de páginas')
+
+    def entry(self, commit_sha, path):
+        """The mode, type and object id of ``path`` at a commit, walking the trees one level at a time."""
+        node = self._call(f'git/commits/{self._sha(commit_sha)}')['tree']['sha']
+        parts = path.split('/')
+        for i, name in enumerate(parts):
+            tree = self._call(f'git/trees/{self._sha(node)}')
+            if tree.get('truncated'):
+                raise Hold('API_INVALID_RESPONSE', 'árvore truncada')
+            found = [e for e in tree['tree'] if e['path'] == name]
+            if not found:
+                return None
+            node_entry = found[0]
+            if i == len(parts) - 1:
+                return {'mode': node_entry['mode'], 'type': node_entry['type'], 'sha': node_entry['sha']}
+            if node_entry['type'] != 'tree':
+                return None
+            node = node_entry['sha']
+        return None
+
+    def blob(self, sha):
+        data = self._call(f'git/blobs/{self._sha(sha)}')
+        if data.get('encoding') != 'base64':
+            raise Hold('API_INVALID_RESPONSE', 'blob sem base64')
+        return base64.b64decode(data['content'])
+
+
+def run_generator(trusted_dir, candidate_dir, trust_commit, unit, runner=subprocess.run):
+    """The generator of the trusted checkout on the candidate tree: no token, no network, no candidate code."""
+    env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'PYTHONPATH': str(trusted_dir), 'PYTHONDONTWRITEBYTECODE': '1',
+           'HOME': os.environ.get('RUNNER_TEMP', '/tmp'), 'LC_ALL': 'C.UTF-8'}
+    argv = [sys.executable, '-B', '-m', 'pipeline.recipe_generator.cli', '--repo-root', str(candidate_dir),
+            '--trust-git-dir', str(Path(trusted_dir) / '.git'), '--trust-commit', trust_commit, '--unit', unit,
+            '--format', 'contract-json']
+    try:
+        proc = runner(argv, cwd=str(trusted_dir), capture_output=True, timeout=GENERATOR_TIMEOUT, check=False, env=env)
+    except subprocess.TimeoutExpired as exc:
+        raise Hold('GENERATOR_TIMEOUT', unit) from exc
+    if not proc.stdout:
+        raise Hold('GENERATOR_NO_OUTPUT', f'exit {proc.returncode}')
+    return proc.stdout
+
+
+def unit_of(policy, files):
+    """The one unit whose recipe the PR changes; no recipe or two different units is not a mechanical update."""
+    recipes = {policy['paths'][f['path']]['unit'] for f in files if f['path'] in policy['paths']}
+    if len(recipes) != 1:
+        raise Hold('UNIT_NOT_ONE', f'{sorted(recipes)}')
+    return next(iter(recipes))
+
+
+def text_or_none(data):
+    try:
+        return data.decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+
+
+def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_generator):
+    """The ``facts`` for ``decide``: the PR as the API shows it, the files from git objects, the contract from the generator."""
+    start = api.pull_details(number)
+    develop = api.develop_sha()
+    files = api.pr_files(number)
+    unit = unit_of(policy, files)
+    spec = policy['contract']
+    raw_contract = generator(trusted_dir, candidate_dir, start['base_sha'], unit)
+    contract = contract_mod.parse(raw_contract)
+    checked = contract_mod.check(contract, spec=spec, trust_commit=start['base_sha'])
+    if checked['unit'] != unit:
+        raise Hold('UNIT_MISMATCH', 'o contrato é de outra unidade')
+    proposal = {'unit': unit, 'old_version': None, 'new_version': checked['version'], 'change_class': 'version_update'}
+    allowed_release = release_paths(policy, proposal)
+    entries = []
+    for f in files:
+        path, status = f['path'], f['status']
+        head = api.entry(start['head_sha'], path) if status != 'removed' else None
+        base = api.entry(start['base_sha'], path) if status in ('modified', 'removed', 'renamed') else None
+        if status != 'added' and status != 'modified':
+            entries.append({'path': path, 'status': status, 'mode_before': base and base['mode'], 'mode_after': head and head['mode'],
+                            'binary': True, 'truncated': False, 'before': None, 'after': None, 'before_blob': '0' * 40, 'after_blob': '0' * 40})
+            continue
+        if head is None or head['type'] != 'blob':
+            entries.append({'path': path, 'status': 'changed', 'mode_before': base and base['mode'], 'mode_after': head and head['mode'],
+                            'binary': True, 'truncated': False, 'before': None, 'after': None, 'before_blob': '0' * 40, 'after_blob': '0' * 40})
+            continue
+        after = api.blob(head['sha'])
+        if path in allowed_release:
+            entries.append({'path': path, 'status': status, 'mode_before': base and base['mode'], 'mode_after': head['mode'],
+                            'after_b64': base64.b64encode(after).decode('ascii'), 'after_blob': head['sha']})
+            continue
+        before = api.blob(base['sha']) if base else b''
+        before_text, after_text = text_or_none(before), text_or_none(after)
+        entries.append({'path': path, 'status': status, 'mode_before': base and base['mode'], 'mode_after': head['mode'],
+                        'binary': before_text is None or after_text is None,
+                        'truncated': max(len(before), len(after)) > policy['max_file_bytes'],
+                        'before': before_text, 'after': after_text, 'before_blob': base['sha'] if base else '0' * 40,
+                        'after_blob': head['sha']})
+    recipe_entry = next((e for e in entries if e['path'] == checked['recipe']), None)
+    if recipe_entry is None or not isinstance(recipe_entry.get('before'), str):
+        raise Hold('RECIPE_NOT_CHANGED', 'o PR não altera a receita do contrato')
+    proposal['old_version'] = pins(recipe_entry['before'])['version'][0]
+    end = api.pull_details(number)
+    if (end['head_sha'], end['base_sha']) != (start['head_sha'], start['base_sha']) or api.develop_sha() != develop:
+        raise Hold('MOVED_DURING_VERIFICATION', 'o head, a base ou a develop mudaram durante a verificação')
+    pr = {'number': start['number'], 'state': start['state'], 'draft': start['draft'], 'merged': start['merged'],
+          'base_ref': start['base_ref'], 'head_sha': start['head_sha'], 'base_sha': start['base_sha'], 'develop_sha': develop,
+          'head_repo_id': start['head_repo_id'], 'base_repo_id': start['base_repo_id'], 'author_id': start['author_id'],
+          'changed_files': start['changed_files'], 'commits': start['commits']}
+    return {'pr': pr, 'files': entries, 'checks': api.check_runs(start['head_sha']), 'proposal': proposal,
+            'evidence': contract_mod.evidence_from(contract, checked), 'contract_files': checked['files']}
+
+
+def verify(api, number, policy_raw, trusted_dir, candidate_dir, generator=run_generator):
+    """The decision for one PR; never raises. A failure while collecting facts is a HOLD with its code."""
+    try:
+        policy = load_policy(policy_raw)
+        facts = collect(api, number, policy, trusted_dir, candidate_dir, generator)
+        return decide(policy_raw, json.dumps(facts, sort_keys=True).encode('utf-8'))
+    except Hold as hold:
+        return {'decision': 'HOLD', 'reasons': [{'code': hold.code, 'detail': hold.detail}], 'policy_sha256': sha256(policy_raw)}
+    except Exception as exc:  # fail closed
+        return {'decision': 'HOLD', 'reasons': [{'code': 'UNEXPECTED_STATE', 'detail': type(exc).__name__}],
+                'policy_sha256': sha256(policy_raw)}
+
+
+def main(argv=None, *, environ=None, api_factory=ReadApi, generator=run_generator):
+    environ = os.environ if environ is None else environ
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--repository', required=True)
+    parser.add_argument('--pr', type=int, required=True)
+    parser.add_argument('--trusted-dir', type=Path, required=True)
+    parser.add_argument('--candidate-dir', type=Path, required=True)
+    parser.add_argument('--policy', type=Path, required=True)
+    parser.add_argument('--out-dir', type=Path, required=True)
+    args = parser.parse_args(argv)
+    policy_raw = args.policy.read_bytes()
+    try:
+        api = api_factory(args.repository, environ.get('GH_TOKEN'))
+        decision = verify(api, args.pr, policy_raw, args.trusted_dir, args.candidate_dir, generator)
+    except Hold as hold:
+        decision = {'decision': 'HOLD', 'reasons': [{'code': hold.code, 'detail': hold.detail}], 'policy_sha256': sha256(policy_raw)}
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    body = json.dumps(decision, sort_keys=True)
+    (args.out_dir / 'decision.json').write_text(body + '\n', encoding='utf-8')
+    digest = decision_sha256(decision)
+    (args.out_dir / 'decision.sha256').write_text(digest + '\n', encoding='utf-8')
+    print(body)
+    return 0 if decision['decision'] == 'ELIGIBLE' else 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

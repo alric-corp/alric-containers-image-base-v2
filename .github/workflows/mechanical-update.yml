@@ -1,0 +1,156 @@
+# Mechanical update of a route A recipe (#218, D19-R1), second cut. Manual dispatch of one pull request; no schedule.
+# The #179 orchestrator is the future caller. It has no AWS, no OIDC token and no role.
+#
+# Two jobs, two credentials, never mixed:
+#   verify  reads only: contents, pull-requests and checks, with the token of this run. It receives no secret. It
+#           checks out the develop at the SHA the API shows (the code of the generator, the policy and the verifier)
+#           and the pull request tree as DATA in another folder; nothing of that tree is imported or executed, and
+#           the generator runs from the trusted folder in a process without any token. It decides ELIGIBLE or HOLD.
+#   merge   the only job that sees FACTORY_MECHANICAL_UPDATE_PAT (D19-R2), in the environment of one step. It does
+#           not check out anything: it downloads the decision of this same run and the two scripts and the policy
+#           that verify copied from the trusted folder, checks their hashes and runs them. It re-reads the pull
+#           request, the base, the develop and the checks, and merges pinned to the decided head.
+# The merge is OFF by default: the job runs only when the repository variable MECHANICAL_UPDATE_ENABLED is exactly
+# `true`, and only from the develop. No credential other than the secret is ever tried; an absent secret is a HOLD.
+# The branch protection of the develop is the last barrier and holds only for a credential that does not bypass it
+# (docs/engineering/integracao-automatica-d19-r1.md, the configuration of the Owner).
+name: Factory - Atualização mecânica (manual)
+run-name: mechanical update PR ${{ inputs.pr }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Number of the pull request that updates a route A recipe (the generator opens it; this run decides and merges it)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: factory-v2-mechanical-update
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      result: ${{ steps.decide.outputs.result }}
+      decision_sha256: ${{ steps.decide.outputs.decision_sha256 }}
+      bundle_sha256: ${{ steps.bundle.outputs.bundle_sha256 }}
+    steps:
+      - name: Check dispatch origin and the pull request number
+        env:
+          REF: ${{ github.ref }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -eu
+          [ "$REF" = "refs/heads/develop" ] || { echo "::error::dispatch only from the develop"; exit 2; }
+          case "$PR" in ''|*[!0-9]*) echo "::error::pr must be a number"; exit 2;; esac
+
+      - name: Observe the protected base
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          sha="$(gh api "repos/${REPO}/git/ref/heads/develop" --jq .object.sha)"
+          printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::the develop ref is not a commit"; exit 2; }
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the trusted code (the develop at the observed SHA)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Check out the pull request tree as data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/pull/${{ inputs.pr }}/head
+          path: candidate
+          persist-credentials: false
+
+      - name: Verify the pull request
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -u
+          python3 -B trusted/pipeline/scripts/mechanical_update_verify.py --repository "$REPO" --pr "$PR" \
+            --trusted-dir trusted --candidate-dir candidate \
+            --policy trusted/pipeline/mechanical-update/D19.json --out-dir "$RUNNER_TEMP/decision" || true
+          [ -s "$RUNNER_TEMP/decision/decision.json" ] || { echo "::error::no decision was written"; exit 2; }
+          result="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['decision'])" "$RUNNER_TEMP/decision/decision.json")"
+          echo "result=${result}" >> "$GITHUB_OUTPUT"
+          echo "decision_sha256=$(cat "$RUNNER_TEMP/decision/decision.sha256")" >> "$GITHUB_OUTPUT"
+
+      - name: Copy the executor from the trusted code
+        id: bundle
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/bundle"
+          cp trusted/pipeline/scripts/mechanical_update_eligibility.py trusted/pipeline/scripts/mechanical_update_merge.py \
+            trusted/pipeline/mechanical-update/D19.json "$RUNNER_TEMP/bundle/"
+          cp "$RUNNER_TEMP/decision/decision.json" "$RUNNER_TEMP/bundle/decision.json"
+          echo "bundle_sha256=$(cd "$RUNNER_TEMP/bundle" && sha256sum * | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the decision
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-mechanical-update-decision-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/decision
+          retention-days: 90
+
+      - name: Upload the executor bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-mechanical-update-bundle-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bundle
+          retention-days: 90
+
+  merge:
+    name: Merge
+    needs: verify
+    if: ${{ vars.MECHANICAL_UPDATE_ENABLED == 'true' && github.ref == 'refs/heads/develop' && needs.verify.outputs.result == 'ELIGIBLE' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Download the executor bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: factory-v2-mechanical-update-bundle-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bundle
+
+      - name: Check the bundle is the one verify wrote
+        env:
+          EXPECTED: ${{ needs.verify.outputs.bundle_sha256 }}
+        run: |
+          set -eu
+          found="$(cd "$RUNNER_TEMP/bundle" && sha256sum * | sha256sum | cut -d' ' -f1)"
+          [ "$found" = "$EXPECTED" ] || { echo "::error::the executor bundle differs from the one verify wrote"; exit 2; }
+
+      - name: Merge the decided pull request
+        env:
+          FACTORY_MECHANICAL_UPDATE_PAT: ${{ secrets.FACTORY_MECHANICAL_UPDATE_PAT }}
+          DECISION_SHA256: ${{ needs.verify.outputs.decision_sha256 }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -u
+          python3 -B "$RUNNER_TEMP/bundle/mechanical_update_merge.py" --decision "$RUNNER_TEMP/bundle/decision.json" \
+            --decision-sha256 "$DECISION_SHA256" --policy "$RUNNER_TEMP/bundle/D19.json" --repository "$REPO"

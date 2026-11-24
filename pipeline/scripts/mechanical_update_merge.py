@@ -22,10 +22,13 @@ de administrador e o read-back confere que os pais do merge são exatamente a ba
 ``develop`` andou na janela, o merge existe e o resultado é ``MERGED_UNVERIFIED``. A API (``Api``) é injetada;
 ``GitHubApi`` chama ``gh api`` com a credencial dada, e essa credencial nunca chega a código do PR.
 """
+import argparse
 import json
 import os
 import re
 import subprocess
+import sys
+from pathlib import Path
 
 from mechanical_update_eligibility import Hold, check_checks, load_policy, sha256
 
@@ -197,3 +200,47 @@ def execute(decision, policy_raw, api, *, expected_decision_sha256):
         if written:
             out['result'] = 'MERGED_UNVERIFIED'
     return out
+
+
+EXIT = {'MERGED': 0, 'ALREADY_MERGED': 0, 'HOLD': 2, 'MERGED_UNVERIFIED': 3, 'MERGE_OUTCOME_UNKNOWN': 4}
+CREDENTIAL_ENV = 'FACTORY_MECHANICAL_UPDATE_PAT'
+
+
+def main(argv=None, *, environ=None, api_factory=GitHubApi):
+    """The ``merge`` job: the decision file and its SHA-256 come from the verify job, the policy from the trusted checkout.
+
+    The credential is read from ``FACTORY_MECHANICAL_UPDATE_PAT`` and nowhere else; absent or blank it is a HOLD
+    (``CREDENTIAL_ABSENT``) with exit 2, and no other credential is tried. The result is printed as JSON and the
+    exit code tells the families apart: 0 merged, 2 nothing written, 3 merged but unverified, 4 outcome unknown.
+    """
+    environ = os.environ if environ is None else environ
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--decision', type=Path, required=True)
+    parser.add_argument('--decision-sha256', required=True)
+    parser.add_argument('--policy', type=Path, required=True)
+    parser.add_argument('--repository', required=True)
+    args = parser.parse_args(argv)
+    out = {'result': 'HOLD', 'reasons': []}
+    try:
+        decision = strict_decision(args.decision.read_bytes())
+        policy_raw = args.policy.read_bytes()
+        api = api_factory(args.repository, environ.get(CREDENTIAL_ENV))
+        out = execute(decision, policy_raw, api, expected_decision_sha256=args.decision_sha256)
+    except Hold as hold:
+        out['reasons'].append({'code': hold.code, 'detail': hold.detail})
+    except (OSError, ValueError) as exc:
+        out['reasons'].append({'code': 'INPUT_UNREADABLE', 'detail': type(exc).__name__})
+    except Exception as exc:  # fail closed
+        out['reasons'].append({'code': 'UNEXPECTED_STATE', 'detail': type(exc).__name__})
+    print(json.dumps(out, sort_keys=True))
+    return EXIT[out['result']]
+
+
+def strict_decision(raw):
+    """The decision file as the verify job wrote it: UTF-8 JSON with no duplicate key and no non-finite number."""
+    from mechanical_update_eligibility import strict_json
+    return strict_json(raw, 'decisão')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

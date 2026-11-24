@@ -1,0 +1,467 @@
+"""Contraprovas do job ``verify`` do PR mecânico (#218, corte 2): API e gerador simulados, sem rede e sem Git.
+
+O repositório simulado tem uma base e um head. Uma atualização completa de Node (a receita e os três arquivos da
+pasta de release da versão nova) dá ELIGIBLE de ponta a ponta, do JSON do contrato do gerador até a decisão. Cada
+variante muda uma coisa e fixa o código do motivo.
+"""
+import base64
+import copy
+import hashlib
+import io
+import json
+from contextlib import redirect_stdout
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'pipeline' / 'scripts'))
+sys.path.insert(0, str(ROOT / 'build_tests'))
+import mechanical_update_eligibility as elig  # noqa: E402
+import mechanical_update_merge as merge  # noqa: E402
+import mechanical_update_verify as verify  # noqa: E402
+from test_mechanical_update_contract import contract as contract_fixture  # noqa: E402
+from test_mechanical_update_eligibility import APP, AUTHOR, BASE, CHECK, HEAD, NEW, OLD, POLICY, hashes, recipe, release_files  # noqa: E402
+
+UNIT, PATH = 'nodejs24', 'pipeline/melange/image-base-nodejs-24.yaml'
+
+
+def oid(data):
+    return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
+
+
+def generator_contract(head_files, version=NEW, unit=UNIT, trust=BASE):
+    """A v2 contract that matches the files of the head, built from the same fixtures as the other tests."""
+    c = contract_fixture(unit, version)
+    tar, binary = hashes(version)
+    for key, name in (('amd64', 'x86_64'), ('arm64', 'aarch64')):
+        c['release_lock']['architectures'][key].update(tarball_sha256=tar[name], binary_sha256=binary[name])
+    folder = f'pipeline/release/nodejs{unit[-2:]}/v{version}/'
+    recipe_text = head_files[PATH].decode()
+    pins_text = head_files[folder + 'PINS'].decode()
+    for art in c['artifacts']:
+        art['content'] = recipe_text if art['kind'] == 'melange_recipe' else pins_text
+        art['sha256'] = hashlib.sha256(art['content'].encode()).hexdigest()
+        art['bytes'] = len(art['content'].encode())
+    lock = c['release_lock']
+    lock.update(melange_yaml_sha256=c['artifacts'][0]['sha256'], pins_sha256=c['artifacts'][1]['sha256'], pins_text=pins_text,
+                manifest_sha256=hashlib.sha256(head_files[folder + 'SHASUMS256.txt']).hexdigest(), trust_commit=trust)
+    c['trust_commit'] = trust
+    return c
+
+
+class FakeRepo:
+    def __init__(self):
+        self.base = {PATH: recipe(OLD, '24').encode(), 'README.md': b'readme\n'}
+        self.head = {**self.base, PATH: recipe(NEW, '24').encode(), **release_files(UNIT, NEW)}
+        self.modes = {}
+        self.head_sha, self.base_sha = HEAD, BASE
+        self.develop = BASE
+        self.pr = {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop', 'head_repo_id': 7,
+                   'base_repo_id': 7, 'author_id': AUTHOR, 'commits': 1}
+        self.checks = [{'name': CHECK, 'head_sha': HEAD, 'status': 'completed', 'conclusion': 'success', 'app_slug': APP}]
+        self.pull_reads, self.moves = 0, {}
+        self.calls = []
+        self.types, self.statuses = {}, {}
+
+    def files(self, sha):
+        return self.head if sha == self.head_sha else self.base
+
+
+class FakeReadApi:
+    def __init__(self, repo):
+        self.repo = repo
+
+    def pull_details(self, number):
+        r = self.repo
+        r.pull_reads += 1
+        head = r.moves.get('head') if r.pull_reads > 1 and 'head' in r.moves else r.head_sha
+        changed = [p for p in r.head if r.base.get(p) != r.head[p]] + [p for p in r.base if p not in r.head]
+        base = r.moves.get('base') if r.pull_reads > 1 and 'base' in r.moves else r.base_sha
+        return {**r.pr, 'head_sha': head, 'base_sha': base, 'changed_files': len(changed)}
+
+    def develop_sha(self):
+        return self.repo.moves.get('develop', self.repo.develop) if self.repo.pull_reads > 1 else self.repo.develop
+
+    def pr_files(self, number):
+        r = self.repo
+        out = [{'path': p, 'status': r.statuses.get(p, 'added' if p not in r.base else 'modified'), 'previous': None} for p in sorted(r.head) if r.base.get(p) != r.head[p]]
+        out += [{'path': p, 'status': 'removed', 'previous': None} for p in sorted(r.base) if p not in r.head]
+        return out
+
+    def entry(self, commit_sha, path):
+        data = self.repo.files(commit_sha).get(path)
+        if data is None:
+            return None
+        return {'mode': self.repo.modes.get((commit_sha, path), '100644'), 'type': self.repo.types.get(path, 'blob'), 'sha': oid(data)}
+
+    def blob(self, sha):
+        for files in (self.repo.head, self.repo.base):
+            for data in files.values():
+                if oid(data) == sha:
+                    return data
+        raise elig.Hold('API_REFUSED', 'blob')
+
+    def check_runs(self, sha):
+        return copy.deepcopy(self.repo.checks)
+
+
+def stub_generator(repo, eager=False, **kwargs):
+    """The generator output for the head files: computed when it runs, or now (the contract of files before a change)."""
+    now = json.dumps(generator_contract(repo.head, **kwargs)).encode() if eager else None
+    def run(trusted, candidate, trust_commit, unit):
+        run.calls.append((trusted, candidate, trust_commit, unit))
+        return now if eager else json.dumps(generator_contract(repo.head, trust=trust_commit, **kwargs)).encode()
+    run.calls = []
+    return run
+
+
+def verify_it(repo, generator=None):
+    return verify.verify(FakeReadApi(repo), 301, POLICY, '/trusted', '/candidate', generator or stub_generator(repo))
+
+
+class VerifyTests(unittest.TestCase):
+    def hold(self, repo, code, generator=None):
+        out = verify_it(repo, generator)
+        self.assertEqual(out['decision'], 'HOLD', out)
+        self.assertEqual(out['reasons'][0]['code'], code, out)
+
+    def test_a_complete_update_is_eligible_from_the_contract_to_the_decision(self):
+        repo = FakeRepo()
+        gen = stub_generator(repo)
+        out = verify_it(repo, gen)
+        self.assertEqual((out['decision'], out['reasons']), ('ELIGIBLE', []), out)
+        self.assertEqual((out['pr'], out['head_sha'], out['base_sha'], out['unit']), (301, HEAD, BASE, UNIT))
+        self.assertEqual((out['old_version'], out['new_version']), (OLD, NEW))
+        self.assertEqual(len(out['files']), 4)
+        self.assertEqual(gen.calls, [('/trusted', '/candidate', BASE, UNIT)])  # the trust commit is the observed base
+
+    def test_the_decision_is_what_the_merge_executor_accepts(self):
+        repo = FakeRepo()
+        out = json.loads(json.dumps(verify_it(repo)))
+        merge.validate_decision(out)
+        self.assertEqual(out['policy_sha256'], hashlib.sha256(POLICY).hexdigest())
+
+    def test_an_extra_file_in_the_pr_is_held(self):
+        repo = FakeRepo()
+        repo.head['README.md'] = b'changed\n'
+        self.hold(repo, 'OUTSIDE_ALLOWLIST')
+        repo = FakeRepo()
+        repo.head['pipeline/release/nodejs24/coverage/assessment.json'] = b'{}'
+        self.hold(repo, 'FORBIDDEN_PATH')
+        repo = FakeRepo()
+        repo.head['pipeline/release/nodejs24/keys/PINNED'] = b'x'
+        self.hold(repo, 'FORBIDDEN_PATH')
+
+    def test_a_file_the_contract_does_not_name_or_a_missing_one_is_held(self):
+        repo = FakeRepo()
+        gen = stub_generator(repo, eager=True)
+        del repo.head['pipeline/release/nodejs24/v1.2.4/SHASUMS256.txt']
+        self.hold(repo, 'FILES_NOT_THE_CONTRACT', gen)
+
+    def test_a_recipe_or_pins_that_differ_from_the_contract_are_held(self):
+        repo = FakeRepo()
+        gen = stub_generator(repo, eager=True)
+        tarball = hashes(NEW)[0]['x86_64'].encode()
+        repo.head[PATH] = repo.head[PATH].replace(tarball, hashlib.sha256(b'another tarball').hexdigest().encode())
+        self.hold(repo, 'RECIPE_NOT_THE_CONTRACT', gen)  # the contract was produced for the original bytes
+        repo = FakeRepo()
+        gen = stub_generator(repo, eager=True)
+        key = 'pipeline/release/nodejs24/v1.2.4/PINS'
+        repo.head[key] = repo.head[key] + b'# added\n'
+        self.hold(repo, 'RELEASE_FILE_NOT_THE_CONTRACT', gen)
+
+    def test_a_file_that_is_not_a_regular_file_or_is_removed_is_held(self):
+        repo = FakeRepo()
+        repo.modes[(HEAD, PATH)] = '100755'
+        self.hold(repo, 'FILE_NOT_MODIFIED_IN_PLACE')
+        repo = FakeRepo()
+        repo.modes[(HEAD, 'pipeline/release/nodejs24/v1.2.4/PINS')] = '120000'
+        self.hold(repo, 'FILE_NOT_ADDED_AS_REGULAR')
+        repo = FakeRepo()
+        del repo.head['README.md']
+        self.hold(repo, 'OUTSIDE_ALLOWLIST')  # a removal outside the allowlist is refused by its path first
+
+    def test_a_head_base_or_develop_that_moves_while_verifying_is_held(self):
+        for key, value in (('head', 'c' * 40), ('base', 'e' * 40), ('develop', 'd' * 40)):
+            with self.subTest(key=key):
+                repo = FakeRepo()
+                repo.moves[key] = value
+                self.hold(repo, 'MOVED_DURING_VERIFICATION')
+
+    def test_a_contract_for_another_base_unit_or_that_is_not_eligible_is_held(self):
+        repo = FakeRepo()
+        def other_base(trusted, candidate, trust_commit, unit):
+            return json.dumps(generator_contract(repo.head, trust='c' * 40)).encode()
+        self.hold(repo, 'TRUST_COMMIT_MISMATCH', other_base)
+        def not_eligible(trusted, candidate, trust_commit, unit):
+            c = generator_contract(repo.head, trust=trust_commit)
+            c['eligibility'].update(status='HOLD', eligible=False, reason_code='D46_EVIDENCE_ABSENT')
+            return json.dumps(c).encode()
+        self.hold(repo, 'GENERATOR_NOT_ELIGIBLE', not_eligible)
+        def other_unit(trusted, candidate, trust_commit, unit):
+            return json.dumps(generator_contract({**repo.head}, unit='nodejs22', trust=trust_commit)).encode() if False else b'{}'
+        self.hold(repo, 'CONTRACT_INVALID', other_unit)
+
+    def test_the_trust_commit_is_the_base_of_the_pr_not_the_develop_head(self):
+        repo = FakeRepo()
+        repo.develop = 'd' * 40
+        gen = stub_generator(repo)
+        out = verify_it(repo, gen)
+        self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'BASE_NOT_CURRENT'))
+        self.assertEqual(gen.calls[0][2], BASE)
+
+    def test_a_contract_of_another_unit_than_the_one_the_pr_changes_is_held(self):
+        repo = FakeRepo()
+        other = json.dumps(contract_fixture('nodejs22', NEW, )).encode()
+        c = json.loads(other)
+        c['trust_commit'] = c['release_lock']['trust_commit'] = BASE
+        self.hold(repo, 'UNIT_MISMATCH', lambda *a: json.dumps(c).encode())
+
+    def test_a_recipe_the_pr_removes_is_not_a_change_of_the_recipe(self):
+        repo = FakeRepo()
+        gen = stub_generator(repo, eager=True)
+        del repo.head[PATH]
+        self.hold(repo, 'RECIPE_NOT_CHANGED', gen)
+
+    def test_a_submodule_or_directory_in_place_of_a_file_is_held(self):
+        for kind in ('commit', 'tree'):
+            with self.subTest(kind=kind):
+                repo = FakeRepo()
+                repo.types['pipeline/release/nodejs24/v1.2.4/PINS'] = kind
+                self.hold(repo, 'FILE_NOT_ADDED_AS_REGULAR')
+
+    def test_a_rename_copy_or_other_status_is_held_by_its_status(self):
+        for status in ('renamed', 'copied', 'changed', 'unchanged'):
+            with self.subTest(status=status):
+                repo = FakeRepo()
+                repo.head['README.md'] = b'changed\n'
+                repo.statuses['README.md'] = status
+                self.hold(repo, 'OUTSIDE_ALLOWLIST')
+        repo = FakeRepo()
+        repo.statuses[PATH] = 'renamed'
+        self.hold(repo, 'RECIPE_NOT_CHANGED', stub_generator(repo, eager=True))
+
+    def test_a_recipe_that_is_not_utf8_or_is_too_large_is_held_as_not_text(self):
+        repo = FakeRepo()
+        gen = stub_generator(repo, eager=True)
+        repo.head[PATH] = repo.head[PATH] + b'\xff'
+        self.hold(repo, 'FILE_NOT_TEXT_OR_TRUNCATED', gen)
+        repo = FakeRepo()
+        gen = stub_generator(repo, eager=True)
+        repo.head[PATH] = repo.head[PATH] + b'# ' + b'x' * 200000 + b'\n'
+        self.hold(repo, 'FILE_NOT_TEXT_OR_TRUNCATED', gen)
+
+    def test_a_generator_with_no_output_or_that_times_out_is_held(self):
+        repo = FakeRepo()
+        self.hold(repo, 'GENERATOR_NO_OUTPUT', lambda *a: (_ for _ in ()).throw(elig.Hold('GENERATOR_NO_OUTPUT', 'exit 1')))
+        self.hold(repo, 'GENERATOR_TIMEOUT', lambda *a: (_ for _ in ()).throw(elig.Hold('GENERATOR_TIMEOUT', 'nodejs24')))
+
+    def test_a_pr_that_is_not_the_one_the_policy_accepts_is_held(self):
+        for change, code in ((lambda r: r.pr.update(author_id=1), 'AUTHOR_NOT_ALLOWED'), (lambda r: r.pr.update(draft=True), 'PR_NOT_OPEN'),
+                             (lambda r: r.pr.update(head_repo_id=8), 'HEAD_FROM_ANOTHER_REPOSITORY'),
+                             (lambda r: r.pr.update(base_ref='main'), 'BASE_REF_DIFFERENT'), (lambda r: r.pr.update(commits=9), 'FACTS_INVALID')):
+            with self.subTest(code=code):
+                repo = FakeRepo()
+                change(repo)
+                self.hold(repo, code)
+
+    def test_the_checks_are_read_for_the_head_and_must_be_green(self):
+        repo = FakeRepo()
+        repo.checks[0]['conclusion'] = 'failure'
+        self.hold(repo, 'CI_FAILED')
+        repo = FakeRepo()
+        repo.checks[0]['app_slug'] = 'other-app'
+        self.hold(repo, 'CI_INCONCLUSIVE')
+
+    def test_no_recipe_or_two_units_in_the_pr_is_held(self):
+        repo = FakeRepo()
+        repo.head['pipeline/melange/image-base-nodejs-22.yaml'] = b'x'
+        repo.base['pipeline/melange/image-base-nodejs-22.yaml'] = b'y'
+        self.hold(repo, 'UNIT_NOT_ONE', lambda *a: b'')
+        repo = FakeRepo()
+        repo.head[PATH] = repo.base[PATH]
+        for k in list(repo.head):
+            if k.startswith('pipeline/release/'):
+                del repo.head[k]
+        self.hold(repo, 'UNIT_NOT_ONE', lambda *a: b'')
+
+    def test_an_unexpected_error_is_a_hold(self):
+        repo = FakeRepo()
+        api = FakeReadApi(repo)
+        api.pr_files = lambda number: (_ for _ in ()).throw(RuntimeError())
+        out = verify.verify(api, 301, POLICY, '/t', '/c', stub_generator(repo))
+        self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'UNEXPECTED_STATE'))
+
+
+class GeneratorTests(unittest.TestCase):
+    """How the generator is run: from the trusted checkout, with no token and no network, never from the candidate."""
+
+    def test_the_generator_runs_from_the_trusted_dir_with_no_credential_in_its_environment(self):
+        seen = []
+        class Proc:
+            stdout, returncode = b'{}', 0
+        def runner(argv, **kwargs):
+            seen.append((argv, kwargs))
+            return Proc()
+        import os
+        saved = {k: os.environ.get(k) for k in ('GH_TOKEN', 'GITHUB_TOKEN', 'FACTORY_MECHANICAL_UPDATE_PAT')}
+        os.environ.update(GH_TOKEN='read-token', GITHUB_TOKEN='job-token', FACTORY_MECHANICAL_UPDATE_PAT='pat')
+        try:
+            verify.run_generator('/trusted', '/candidate', BASE, UNIT, runner=runner)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        argv, kwargs = seen[0]
+        self.assertEqual(argv[1:], ['-B', '-m', 'pipeline.recipe_generator.cli', '--repo-root', '/candidate', '--trust-git-dir',
+                                    '/trusted/.git', '--trust-commit', BASE, '--unit', UNIT, '--format', 'contract-json'])
+        self.assertEqual(kwargs['cwd'], '/trusted')
+        self.assertEqual(kwargs['env']['PYTHONPATH'], '/trusted')
+        self.assertFalse(any(k in kwargs['env'] for k in ('GH_TOKEN', 'GITHUB_TOKEN', 'FACTORY_MECHANICAL_UPDATE_PAT')))
+        self.assertEqual((kwargs['timeout'], kwargs['check']), (300, False))
+
+    def test_a_generator_timeout_is_a_hold(self):
+        def runner(*a, **k):
+            raise subprocess.TimeoutExpired(['x'], 300)
+        with self.assertRaises(elig.Hold) as caught:
+            verify.run_generator('/t', '/c', BASE, UNIT, runner=runner)
+        self.assertEqual(caught.exception.code, 'GENERATOR_TIMEOUT')
+
+    def test_a_missing_output_is_a_hold(self):
+        class Proc:
+            stdout, returncode = b'', 3
+        with self.assertRaises(elig.Hold) as caught:
+            verify.run_generator('/t', '/c', BASE, UNIT, runner=lambda *a, **k: Proc())
+        self.assertEqual(caught.exception.code, 'GENERATOR_NO_OUTPUT')
+
+
+class Proc:
+    def __init__(self, value):
+        self.stdout, self.stderr, self.returncode = json.dumps(value).encode(), b'', 0
+
+
+class Runner:
+    def __init__(self, *values):
+        self.values, self.calls = list(values), []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        return Proc(self.values.pop(0))
+
+
+class ReadApiTests(unittest.TestCase):
+    def api(self, *values):
+        runner = Runner(*values)
+        return verify.ReadApi('owner/repo', 'read-token', runner=runner), runner
+
+    def test_the_pull_request_is_mapped_from_the_api_fields_that_decide(self):
+        data = {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base': {'ref': 'develop', 'sha': BASE, 'repo': {'id': 7}},
+                'head': {'sha': HEAD, 'repo': {'id': 9}}, 'user': {'id': 4242}, 'changed_files': 7, 'commits': 2}
+        api, runner = self.api(data)
+        self.assertEqual(api.pull_details(301), {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop',
+                                                 'head_sha': HEAD, 'base_sha': BASE, 'head_repo_id': 9, 'base_repo_id': 7,
+                                                 'author_id': 4242, 'changed_files': 7, 'commits': 2})
+        self.assertEqual(runner.calls[0][0][5:7], ['GET', 'repos/owner/repo/pulls/301'])
+        data['draft'], data['head'], data['user'] = True, {'sha': HEAD, 'repo': None}, None
+        api, _ = self.api(data)
+        got = api.pull_details(301)
+        self.assertEqual((got['draft'], got['head_repo_id'], got['author_id']), (True, None, None))
+
+    def test_the_files_of_a_pr_are_paged_and_bounded(self):
+        page = [{'filename': f'f{i}', 'status': 'modified'} for i in range(100)]
+        api, runner = self.api(page, [{'filename': 'last', 'status': 'added', 'previous_filename': 'old'}])
+        files = api.pr_files(301)
+        self.assertEqual((len(files), files[-1]), (101, {'path': 'last', 'status': 'added', 'previous': 'old'}))
+        self.assertEqual([c[0][6] for c in runner.calls], ['repos/owner/repo/pulls/301/files?per_page=100&page=1',
+                                                            'repos/owner/repo/pulls/301/files?per_page=100&page=2'])
+        api, runner = self.api(*[page] * 9)
+        with self.assertRaises(elig.Hold) as caught:
+            api.pr_files(301)
+        self.assertEqual((caught.exception.code, len(runner.calls)), ('FILES_INCOMPLETE', 5))
+
+    def test_an_entry_is_found_by_walking_the_trees_of_the_commit(self):
+        api, runner = self.api({'tree': {'sha': '1' * 40}},
+                               {'tree': [{'path': 'pipeline', 'mode': '040000', 'type': 'tree', 'sha': '2' * 40}]},
+                               {'tree': [{'path': 'x.yaml', 'mode': '100755', 'type': 'blob', 'sha': 'b' * 40}]})
+        self.assertEqual(api.entry(HEAD, 'pipeline/x.yaml'), {'mode': '100755', 'type': 'blob', 'sha': 'b' * 40})
+        self.assertEqual([c[0][6] for c in runner.calls], [f'repos/owner/repo/git/commits/{HEAD}', 'repos/owner/repo/git/trees/' + '1' * 40,
+                                                            'repos/owner/repo/git/trees/' + '2' * 40])
+
+    def test_an_absent_path_or_a_file_in_the_middle_is_none_and_a_truncated_tree_is_a_hold(self):
+        api, _ = self.api({'tree': {'sha': '1' * 40}}, {'tree': []})
+        self.assertIsNone(api.entry(HEAD, 'a/b'))
+        api, _ = self.api({'tree': {'sha': '1' * 40}}, {'tree': [{'path': 'a', 'mode': '100644', 'type': 'blob', 'sha': 'b' * 40}]})
+        self.assertIsNone(api.entry(HEAD, 'a/b'))
+        api, _ = self.api({'tree': {'sha': '1' * 40}}, {'tree': [], 'truncated': True})
+        with self.assertRaises(elig.Hold) as caught:
+            api.entry(HEAD, 'a')
+        self.assertEqual(caught.exception.code, 'API_INVALID_RESPONSE')
+
+    def test_a_blob_must_come_as_base64(self):
+        api, _ = self.api({'encoding': 'base64', 'content': base64.b64encode(b'bytes').decode()})
+        self.assertEqual(api.blob('b' * 40), b'bytes')
+        api, _ = self.api({'encoding': 'utf-8', 'content': 'bytes'})
+        with self.assertRaises(elig.Hold) as caught:
+            api.blob('b' * 40)
+        self.assertEqual(caught.exception.code, 'API_INVALID_RESPONSE')
+
+    def test_the_read_api_cannot_merge(self):
+        api = verify.ReadApi('owner/repo', 'read-token', runner=lambda *a, **k: None)
+        with self.assertRaises(elig.Hold) as caught:
+            api.merge(301, HEAD)
+        self.assertEqual(caught.exception.code, 'READ_ONLY_API')
+
+
+class MainTests(unittest.TestCase):
+    def run_main(self, repo, generator=None, environ=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / 'policy.json').write_bytes(POLICY)
+        seen = []
+        def factory(repository, token):
+            seen.append((repository, token))
+            return FakeReadApi(repo)
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = verify.main(['--repository', 'owner/repo', '--pr', '301', '--trusted-dir', '/t', '--candidate-dir', '/c',
+                                '--policy', str(root / 'policy.json'), '--out-dir', str(root / 'out')],
+                               environ=environ or {'GH_TOKEN': 'read-token'}, api_factory=factory, generator=generator or stub_generator(repo))
+        return code, root, seen, json.loads(buffer.getvalue())
+
+    def test_the_outputs_are_the_decision_and_the_sha_the_merge_job_checks(self):
+        code, root, seen, printed = self.run_main(FakeRepo())
+        self.assertEqual((code, printed['decision']), (0, 'ELIGIBLE'))
+        decision = json.loads((root / 'out/decision.json').read_text())
+        digest = (root / 'out/decision.sha256').read_text().strip()
+        self.assertEqual(digest, merge.decision_sha256(decision))
+        self.assertEqual(seen, [('owner/repo', 'read-token')])
+
+    def test_a_hold_is_written_too_and_has_a_nonzero_exit(self):
+        repo = FakeRepo()
+        repo.head['README.md'] = b'changed\n'
+        code, root, _, printed = self.run_main(repo)
+        self.assertEqual((code, printed['decision']), (2, 'HOLD'))
+        self.assertEqual(json.loads((root / 'out/decision.json').read_text())['decision'], 'HOLD')
+
+    def test_a_missing_read_token_is_a_hold_not_a_crash(self):
+        def factory(repository, token):
+            raise elig.Hold('CREDENTIAL_ABSENT', 'x')
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'policy.json').write_bytes(POLICY)
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                code = verify.main(['--repository', 'o/r', '--pr', '1', '--trusted-dir', '/t', '--candidate-dir', '/c',
+                                    '--policy', str(Path(tmp) / 'policy.json'), '--out-dir', str(Path(tmp) / 'o')],
+                                   environ={}, api_factory=factory)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(buffer.getvalue())['reasons'][0]['code'], 'CREDENTIAL_ABSENT')
+
+
+if __name__ == '__main__':
+    unittest.main()
