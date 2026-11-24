@@ -647,7 +647,7 @@ retomada recusada (`stage: resume`, sem estágios) não conta: nada rodou.
 está verde (`DEVELOP_CI_ABSENT`, `_RUNNING`, `_NOT_GREEN`, `_NOT_READ`); nenhum run ativo dos workflows que escrevem no destino
 nem do ciclo, a mesma noção de destino do runner (`ACTIVE_RUN`, `ACTIVE_RUNS_NOT_READ`, `WORKFLOWS_NOT_READ`); o orçamento:
 unidades por avaliação (`BUDGET_UNITS`, encerra a avaliação), runs de ciclo nas últimas 24 horas (`BUDGET_CYCLE_RUNS`),
-requisições (`BUDGET_REQUESTS`) e unidades que um início posterior pode processar de uma vez, `max_active_units` da #235
+requisições GET da API (`BUDGET_REQUESTS`; os downloads de artifact não entram na conta) e unidades que um início posterior pode processar de uma vez, `max_active_units` da #235
 (`BUDGET_ACTIVE_UNITS`); o histórico das avaliações (`SCHEDULE_HISTORY_NOT_READ`). Uma falha de execução do próprio avaliador
 é `HOLD` `EVALUATION_ERROR`, nunca uma decisão. Os valores dos limites são parâmetros declarados (o Owner os fixa).
 

@@ -22,6 +22,7 @@ CYCLE_SCHEDULE_SOURCE replaces the evaluator under test (the mutants script uses
 """
 import ast
 import base64
+import calendar
 import contextlib
 import copy
 import hashlib
@@ -48,7 +49,7 @@ HEAD = 'd307ee53686dac7b52a50ea2ef980f77bc842f88'      # the real head of develo
 NEW = 'e' * 40                                          # a head that has the same files as the checkout
 OLD = 'a' * 40                                          # a baseline commit the tests give contents to
 RUN = '900000001'
-NOW = time.mktime(time.strptime('2026-11-24T00:40:00', '%Y-%m-%dT%H:%M:%S')) - time.timezone
+NOW = calendar.timegm(time.strptime('2026-11-24T00:40:00', '%Y-%m-%dT%H:%M:%S'))
 UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs22', 'nodejs24', 'python3-13', 'python3-14')
 CATALOG = tuple((unit, (unit, unit + '-dev')) for unit in UNITS)
 WORKFLOWS = ROOT / '.github/workflows'
