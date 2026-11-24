@@ -100,3 +100,64 @@ Actions por unidade que constam do relatório r200 são estimativas do relatóri
 * A diferença entre o tempo do job e o tempo faturado além do arredondamento por job.
 * Runs fora da janela `created` lida e jobs ainda em execução (contados como incompletos).
 * A cobrança real: só entra se alguém com permissão a ler e injetar, com o escopo declarado.
+
+## 9. Ligação ao runner do ciclo (Worker D, #238, 2026-11-24)
+
+Os dois módulos acima continuam sendo a fonte da conta. O runner do ciclo (`pipeline/scripts/cycle_runner.py`) os chama por
+`pipeline/scripts/cycle_finops.py`, sem editar workflow, Billing nem Settings.
+
+### 9.1 Medição por ciclo (sempre)
+
+No fim de toda execução do runner (ciclo, retomada, HOLD ou conclusão) o consumo do ciclo é lido por GET e guardado em
+`finops.measurement` do `cycle-record`: para cada run dos estágios (as tentativas que falharam e as execuções anteriores do
+ciclo incluídas; a execução em andamento não entra, o job dela não terminou), `GET /actions/runs/{id}/jobs?filter=all`. Segundos
+medidos (`MEDIDO_API_RUNS`), minutos arredondados por job (`ESTIMADO`), por workflow, unidade, arquitetura (amd64 e arm64 pelos
+rótulos do runner) e run, o pico de jobs simultâneos e as arquiteturas sem job lido. Nenhum valor em dinheiro é produzido (não há
+tarifa no código). Job que não terminou, tempo inválido ou run ilegível tornam o relatório `complete: false` e cada número vira
+limite inferior. Uma medição que falha nunca muda o resultado do ciclo. Linha de base real: o ciclo completo de python3-13 de
+2026-11-23 mediu 1306 s e 27 min estimados em 11 jobs (um em runner arm64), 13 min deles do job do próprio ciclo.
+
+### 9.2 Verificação de orçamento antes de cada dispatch (com `--finops-params`)
+
+O arquivo JSON de parâmetros (`budget_usd`, `hold_percent`, `rates`, `max_age_seconds`, `limits`, `planned_jobs`, `alert_destination`,
+e opcionais `consumed`, `observed_at`, `alert_percents`, `on_threshold`) não tem valor padrão para nada que seja do Owner. `limits`
+usa os nomes canônicos da #235 e também são os limites do ciclo (`max_attempts`, `max_duration_seconds`). A verificação é
+`finops_budget_preflight.evaluate`, com a tentativa a que o dispatch se destina e concorrência planejada 1 (o runner despacha um passo por vez).
+
+| Motivo | Padrão (`on_threshold: report`) | `on_threshold: hold` |
+|---|---|---|
+| tentativas, duração ou concorrência acima do limite da #235; entrada inválida | HOLD `BUDGET_HOLD` | HOLD |
+| teto atingido (`TETO_ATINGIDO`, estado `UNKNOWN`) | HOLD | HOLD |
+| projeção acima do limiar (`ACIMA_DO_LIMIAR`) | **só reporta** | HOLD |
+| consumo ausente, leitura velha, no futuro ou sem horário, arquitetura sem tarifa | **só reporta** | HOLD |
+
+O Owner disse para monitorar e reportar, sem aprovação humana a mais: por padrão uma estimativa de custo nunca bloqueia uma
+atualização necessária. O HOLD é o fim do despacho, nunca um desvio: nenhum gate, scan ou teste é tocado, e nenhum parâmetro
+converte a recusa de outro gate em passe. O registro guarda só percentuais, nunca valores em dinheiro.
+
+### 9.3 Alerta
+
+`Alerts` calcula o nível do consumo lido (50, 75 e 90 por padrão, configuráveis) e o emite uma vez por nível por execução, para o
+**único destino declarado** em `alert_destination`: `record` (o alerta fica em `finops.alert` do registro) ou `log` (também uma anotação
+`::warning::`, e `::error::` no nível mais alto; uma anotação não falha o passo nem para o ciclo). O texto emitido tem o nível, a origem
+da leitura e o horário, sem valor em dinheiro. O consumo do mês é **entrada** (`consumed`): a leitura exige permissão de organização que
+o runner não tem, e Billing não é alterado.
+
+**Decisão do Owner pendente: quem recebe o alerta.** Opções, em ordem de custo de configuração:
+
+1. **Anotação e registro do ciclo** (o que existe): o alerta aparece na execução e no artefato do ciclo; quem recebe é quem olha o
+   ciclo ou o resumo diário (#220), que pode ler `finops.alert`. Sem configuração nova.
+2. **Comentário numa issue fixa** (a #238 ou uma issue de FinOps): exige `issues: write` no job do ciclo e um número de issue (edição de
+   `cycle-dev.yml`, da OP 1) e notifica quem assina a issue.
+3. **Notificação externa** (e-mail, chat por webhook): exige um segredo em Settings, que é do Owner, e um destino novo em código.
+
+Sem decisão, o alerta é emitido para `record` ou `log` e ninguém é notificado fora do GitHub.
+
+### 9.4 O que falta e de quem é
+
+- **OP 1:** passar `--finops-params` ao runner no `cycle-dev.yml` e decidir de onde vem o arquivo (valores do Owner, em variável de
+  repositório ou arquivo versionado) e a leitura do consumo do mês que alimenta `consumed` e `observed_at`.
+- **Owner:** orçamento, tarifas, limiar, `on_threshold`, destino e destinatário do alerta, e a leitura de cobrança da organização.
+- Estimativa para o Owner configurar o Billing: a medição real acima (27 min estimados por ciclo de uma unidade, 11 jobs) é o dado de
+  entrada; multiplicada pelos ciclos por mês e pelas tarifas dele, dá a operação recorrente (`ESTIMADO`).
+

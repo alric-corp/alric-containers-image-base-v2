@@ -1,6 +1,6 @@
 # Contrato: RETRY, REMEDIATE e lease durável com fencing (autonomia, #235)
 
-Estado: **proposta de autoria da Kiro Worker W1, não aceita**. Este documento não edita nenhum contrato existente: a emenda da CL-09 §10.4 e §10.6 está descrita na seção 8 como proposta. O código está em `pipeline/scripts/cycle_retry_policy.py` e `pipeline/scripts/cycle_destination_lease.py`, com testes em `build_tests/`. Tudo é offline: nenhum módulo chama AWS, GitHub, workflow ou orquestrador.
+Estado: **proposta de autoria da Kiro Worker W1, não aceita** (as seções 10 e 11 foram acrescentadas em 2026-11-24 pelo Worker D, Claude Code, com a ligação ao runner do ciclo e a avaliação do lease; o contrato continua sem aceite do Owner). Este documento não edita nenhum contrato existente: a emenda da CL-09 §10.4 e §10.6 está descrita na seção 8 como proposta. O código está em `pipeline/scripts/cycle_retry_policy.py` e `pipeline/scripts/cycle_destination_lease.py`, com testes em `build_tests/`. Tudo é offline: nenhum módulo chama AWS, GitHub, workflow ou orquestrador.
 
 Decisões de origem: D51 §3 e §7, D52 §4 (#36). A decisão do Owner de 2026-11-20 fixa **uma única IAM Role OIDC existente**, e toda operação AWS real roda por GitHub Actions com ela. Este item não cria role, permissão nem prefixo, e não faz chamada AWS.
 
@@ -116,3 +116,61 @@ Toda chamada AWS real dessas ligações roda por GitHub Actions com a role únic
 6. **Tempo e concorrência:** relógio do armazenamento; testes de corrida (8 aquisições, 6 tomadas, escritor antigo contra novo) e de intercalação determinística entre a leitura e a escrita.
 7. **Papéis e cobertura:** a classificação e a porta valem para DEV, HOM e recuperação; S3 e ECR estão separados na seção 5 item 3. A ligação a HOM é do item posterior.
 8. **Vínculo de ambiente:** o nome do destino carrega o ambiente (`destination` validado e conferido contra o registro lido). A conferência contra a conta e a região reais é do adaptador, que não existe aqui.
+
+## 10. Ligação ao runner do ciclo (Worker D, #235, 2026-11-24)
+
+O runner do ciclo (`pipeline/scripts/cycle_runner.py`, #179 e #239) passou a consumir `cycle_retry_policy` na **retomada** (`--from-run`): uma falha de estágio só é decidida ali. Uma falha no ciclo que está rodando continua HOLD (`RUN_NOT_SUCCESS`); a retomada decide. Nada é criado além do que existe: a decisão é `cycle_retry_policy.decide`, os limites são `cycle_limits_contract`/`RetryLimits`, o despacho é o mesmo de um estágio sem run (mesmas guardas, adaptador, grupo do destino).
+
+### 10.1 A causa vem do que a API prova (`cycle_failure_evidence.py`)
+
+| Entrada (campo estruturado da API) | Código da política | Observação |
+|---|---|---|
+| conclusão do run ou de um job `timed_out`, e nenhum job `failure` | `TIMEOUT` | só é transitório com efeito `NONE`; com efeito `UNKNOWN` a política o trata como `REMEDIABLE` (`RECONCILE`) |
+| run `cancelled`, com job de **escrita** `cancelled` e um passo seu `cancelled` | `INTERRUPTED_OPERATION` | a operação começou e não terminou: autoriza só uma reconciliação |
+| qualquer outro, inclusive qualquer job `failure` | nenhum | causa desconhecida: HOLD |
+
+Nunca se lê log, anotação nem o nome de um passo para decidir causa (o nome entra no registro como identificador). Um gate que recusa (TRUST, SCAN, cobertura, smoke, política) termina como `failure`, igual a um defeito: **nenhum código, portanto nenhuma reexecução**. Run cancelado antes de qualquer passo não recebe código: alguém pode tê-lo cancelado de propósito. Não coberto: falha de infraestrutura que a API devolve como `failure` simples (perda de conexão do runner) e, por isso, fica em HOLD até a API expô-la em campo estruturado; e o fato de o serviço terminar com `timed_out` um job que estoura o tempo (nenhum run deste repositório terminou assim; os testes usam respostas construídas do formato documentado e jobs reais para os formatos que existem).
+
+### 10.2 Tabela PASS, RETRY, REMEDIATE e HOLD por estágio
+
+O **efeito** vem do adaptador (`classify`): `NONE` só quando nenhum job de escrita do run chegou a rodar (o `publish` do build pulado; o smoke, que não escreve). As **tentativas** são os runs falhados do estágio (os anteriores ficam em `retried_runs` da entrada do estágio no registro; o run em mãos conta).
+
+| Estágio | RETRY (causa transitória, efeito `NONE`) | REMEDIATE com `RECONCILE` (efeito `UNKNOWN`) | Por quê |
+|---|---|---|---|
+| `build` | novo despacho | HOLD `RECONCILE_NOT_AVAILABLE` | com o `publish` rodado não há leitura que reconcilie |
+| `sign` | novo despacho | HOLD `RECONCILE_NOT_AVAILABLE` | assinar de novo não é create-once |
+| `register` | novo despacho | **novo despacho** | create-once: o próprio run relê o registro; idêntico dá `ALREADY_PRESENT`, diferente é recusado |
+| `consumer_smoke` | novo despacho | HOLD (não escreve: não chega aqui) | leitor |
+| `approve` | novo despacho | **novo despacho** | uma aprovação existente termina com `ALREADY_APPROVED`, sem julgar nem escrever |
+| `promote` | HOLD `PROMOTE_NOT_REDISPATCHED` | HOLD `PROMOTE_NOT_REDISPATCHED` | só a leitura independente do destino decide o que a promoção fez, e não há leitura de uma promoção que falhou |
+| `independent_read` | novo despacho | HOLD (leitor) | leitor |
+
+REMEDIATE com `REPLAN` ou `REPRODUCE_EVIDENCE` é sempre HOLD. A "reconciliação" dos dois estágios create-once é o próprio estágio relendo antes de escrever; o runner julga o resultado como o de qualquer estágio (sucesso, ou HOLD), e o desconhecido continua HOLD. Entre a decisão e o novo despacho há o atraso (backoff) da política, e o ciclo continua sujeito ao orçamento de tempo, à verificação de orçamento (`finops-autonomia.md`, seção 9.2) e ao grupo do destino. O limite `max_attempts` vale duas vezes: por estágio (`MAX_ATTEMPTS`) e, como já era, para as execuções do ciclo numa janela (`RESUME_LIMIT`). `max_duration_seconds` conta desde o início da execução do runner; um backoff que não cabe nele é HOLD (`MAX_DURATION_BEFORE_NEXT`). Cada decisão, executada ou não, vai para `decisions` do `cycle-record` com causa, base da causa, efeito, classe, resposta da política e o que foi pedido.
+
+**Não cobre:** o estado do destino (o runner não o lê; a leitura independente é o estágio que lê), uma causa que a API não dê em campo estruturado, e a seleção automática de unidades (3c-3, da OP 1): o runner é um ciclo, uma release; o HOLD de uma unidade num lote segura o lote, e as unidades independentes só seguem em outro ciclo (teste: o ciclo de `beta` roda enquanto o de `alpha` está em HOLD).
+
+## 11. Avaliação do lease durável (Worker D, #235, 2026-11-24): o item para aqui e pede decisão do Owner
+
+O texto da #235 pede "lock ou lease durável por destino, com escrita única condicional e validade, e fencing, **sem depender só do `concurrency` do GitHub**". O que existe hoje, lido no código e nos workflows:
+
+1. Grupo `factory-v2-destination-DEV` (`cancel-in-progress: false`, `queue: single`) com um job de escrita em cada workflow do destino; o ciclo tem o grupo próprio `factory-v2-cycle-DEV`, e o runner nunca despacha em cima dele (`holding_groups`).
+2. Antes de cada dispatch o adaptador lê os runs ativos do grupo do destino e só envia com o grupo livre (`FREE`; `BUSY` e `UNKNOWN` são HOLD, após esperas curtas); um run com o título da etapa que já existe, ou uma tentativa do mesmo passo no journal, bloqueia o envio (`PRIOR_RUN_EXISTS`, `PRIOR_ATTEMPT_EXISTS`).
+3. Registros S3 create-once (`If-None-Match: *`, versionamento, política do bucket que nega escrita incondicional): um segundo escritor com conteúdo diferente é recusado **no destino** (`RecordConflict`), e o idêntico é `ALREADY_PRESENT`.
+4. Os efeitos em ECR (push por digest, tags) não carregam token de cerca.
+
+**O que satisfaz:** a exclusão entre escritores da pipeline no DEV com `max_active_units = 1`. No Actions o titular do grupo é o próprio run, que termina por `timeout-minutes` (no máximo 360 min, no `promote`); não existe "titular expirado que ainda escreve" dentro desse desenho. Testes (`build_tests/test_cycle_runner.py`): destino em uso segura a reexecução (`DESTINATION_BUSY`) e ela segue uma vez depois; reexecutar o ciclo não duplica o despacho; a perda do escritor no meio da escrita reconcilia antes de qualquer repetição.
+
+**O que não satisfaz:** o texto da issue. Validade e fencing duráveis, independentes do `concurrency`, exigem armazenamento próprio, e o fencing só protege destino que recuse token menor (S3 por chave de token, create-once; ECR não: o limite da seção 5 item 3 continua aberto). Há obstáculos que não são do runner:
+
+- o runner não tem AWS; toda operação AWS roda em job com a role única (D53), logo adquirir e liberar um lease é um job novo com a role (workflow, da OP 1);
+- os espaços S3 de registros de hoje têm política que nega escrita incondicional e com outra condição: um lease **renovável** (`If-Match`) não cabe neles; um lease **create-once** (uma chave por token, sem substituição) cabe num prefixo novo;
+- prefixo novo exige alterar a inline da role existente e a política do bucket: é do Owner (D53: sem role nova);
+- a semântica da escrita condicional do S3 precisa ser reproduzida ou documentada antes de qualquer adaptador (lição 2).
+
+**Decisão do Owner necessária, com as opções:**
+
+- **A.** Aceitar o mecanismo atual (grupo do destino, leitura do adaptador, título único, registros create-once) como o lease do DEV, e emendar a CL-09 §10.4 e §10.6 dizendo isso e o que ele não cobre (escritor fora da pipeline, a conferir na trust policy da role). Sem armazenamento novo. Reavaliar quando `max_active_units` passar de 1 ou ciclos agendados concorrerem com despachos manuais.
+- **B.** Autorizar o prefixo `v2/DEV/leases/*` create-once, com a mesma role: a coordenação entrega o JSON exato da inline e da política do bucket, e a OP 1 um job de aquisição e liberação; o runner só lê. Fencing no S3 por chave de token; ECR segue sem.
+- **C.** Guardar o lease fora do S3 (ref git, variável de repositório): exige `contents: write` ou Settings, fora do escopo e não recomendado.
+
+Recomendação do Worker D: **A agora**, e B só se o Owner quiser exclusão durável contra escritor fora da pipeline ou paralelismo entre unidades. Nenhum adaptador de lease foi escrito e `cycle_destination_lease.py` não foi editado.
