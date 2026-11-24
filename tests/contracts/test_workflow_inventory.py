@@ -68,8 +68,10 @@ NAMES = re.compile(r'`[a-z0-9][a-z0-9-]*`(?:(?:, | e )`[a-z0-9][a-z0-9-]*`)*')
 # The amendment of 2026-11-13 (#158) adds health-collect-dev, whose identity can write: it reads
 # only by its code and its tests (the guard of AWS operations), not by IAM.
 # The amendment of 2026-11-19 (#210, D15) adds the readers outside the group: consumer-smoke-dev.
+# The amendment of 2026-11-20 (#219, D20 and D51) adds a writer: approve-policy-dev.
+# The retirement of 2026-11-23 (#219, slice 1b-2) takes a writer out: approve-dev, the approval given by a person.
 STATED = ('factory-v2-destination-DEV',
-          ('promote-dev', 'release-register-dev', 'sign-dev', 'build-scan-publish-dev', 'approve-dev'),
+          ('promote-dev', 'release-register-dev', 'sign-dev', 'build-scan-publish-dev', 'approve-policy-dev'),
           ('ki08-s3-conformance', 'ki10-ecr-conformance', 'ki11-ecr-model-conformance'),
           ('inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev'),
           ('consumer-smoke-dev',))
@@ -223,7 +225,7 @@ class WorkflowInventoryTests(unittest.TestCase):
         _, inside, outside, readers, outside_readers = contract_inventory(self.contract)
         self.assertEqual(sorted(writers), sorted(inside + outside + readers + outside_readers))
         self.assertEqual({job for jobs in writers.values() for job in jobs},
-                         {'promote-dev', 'register-release', 'sign', 'publish', 'approve-dev', 'conformance',
+                         {'promote-dev', 'register-release', 'sign', 'publish', 'approve-policy-dev', 'conformance',
                           'inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev', 'smoke'})
 
     def test_a_listed_writer_that_disappears_fails(self):
@@ -258,10 +260,10 @@ class WorkflowInventoryTests(unittest.TestCase):
                 self.fresh()
                 self.edit('release-register-dev.yml', old, new)
                 self.assertEqual(self.problems(), [])
-                self.edit('approve-dev.yml', old, new)
-                self.edit('approve-dev.yml', '    concurrency:\n      group: factory-v2-destination-DEV\n', '')
+                self.edit('approve-policy-dev.yml', old, new)
+                self.edit('approve-policy-dev.yml', '    concurrency:\n      group: factory-v2-destination-DEV\n', '')
                 self.assertEqual(self.problems(),
-                                 ['approve-dev: job approve-dev obtains the token outside the group '
+                                 ['approve-policy-dev: job approve-policy-dev obtains the token outside the group '
                                   'factory-v2-destination-DEV'])
 
     def test_a_workflow_level_grant_reaches_a_job_that_does_not_ask_for_it(self):
@@ -371,10 +373,10 @@ class WorkflowInventoryTests(unittest.TestCase):
                         problems)
 
     def test_the_same_name_twice_fails(self):
-        shutil.copy(self.copy / 'ci.yml', self.copy / 'approve-dev.yaml')
-        self.assertEqual(self.problems(), ['approve-dev.yml: same workflow name as approve-dev.yaml',
-                                           'approve-dev: listed in §10.6, but no workflow of that name obtains '
-                                           'the token'])
+        shutil.copy(self.copy / 'ci.yml', self.copy / 'approve-policy-dev.yaml')
+        self.assertEqual(self.problems(), ['approve-policy-dev.yml: same workflow name as approve-policy-dev.yaml',
+                                           'approve-policy-dev: listed in §10.6, but no workflow of that name '
+                                           'obtains the token'])
 
     def test_comments_other_files_folders_and_workflows_without_the_token_are_not_writers(self):
         self.edit('ci.yml', 'permissions:\n  contents: read\n', 'permissions:\n  contents: read\n  # id-token: write\n')

@@ -89,14 +89,16 @@ class ReleaseTests(unittest.TestCase):
 
 class PolicyAndApprovalTests(unittest.TestCase):
     def test_soak_floor_per_environment_and_ceiling(self):
-        PromotionPolicy(Environment.DEV, True, (GO,), timedelta(0))
-        PromotionPolicy(Environment.HOM, True, (GO,), timedelta(hours=6))
-        for environment, soak in ((Environment.HOM, timedelta(hours=5, minutes=59)),
-                                  (Environment.DEV, timedelta(seconds=-1)),
-                                  (Environment.DEV, MAXIMUM_SOAK + timedelta(seconds=1)),
-                                  (Environment.DEV, 6)):
-            with self.subTest(environment=environment, soak=soak), self.assertRaises(ValueError):
-                PromotionPolicy(environment, True, (GO,), soak)
+        # D51 (#233): no environment has a floor above zero. The ceiling is the same for both.
+        for environment in Environment:
+            for soak in (timedelta(0), timedelta(microseconds=1), timedelta(hours=5, minutes=59),
+                         timedelta(hours=6), MAXIMUM_SOAK):
+                with self.subTest(environment=environment, accepted=soak):
+                    self.assertEqual(PromotionPolicy(environment, True, (GO,), soak).soak, soak)
+            for soak in (timedelta(microseconds=-1), timedelta(seconds=-1),
+                         MAXIMUM_SOAK + timedelta(microseconds=1), MAXIMUM_SOAK + timedelta(seconds=1), 6, 0, None):
+                with self.subTest(environment=environment, refused=soak), self.assertRaises(ValueError):
+                    PromotionPolicy(environment, True, (GO,), soak)
 
     def test_scope_is_distinct_units_in_canonical_order(self):
         for units in ((PYTHON, GO), (GO, GO), ('go1-26',), [GO]):
@@ -276,7 +278,7 @@ class VocabularyTests(unittest.TestCase):
             with self.subTest(vocabulary=vocabulary.__name__):
                 self.assertEqual([member.value for member in vocabulary], values)
                 self.assertTrue(all(member.value == member.name for member in vocabulary))
-        self.assertEqual(Environment.HOM.minimum_soak, timedelta(hours=6))
+        self.assertEqual(Environment.HOM.minimum_soak, timedelta(0))   # six hours until D51 (#233)
         self.assertEqual(Environment.DEV.minimum_soak, timedelta(0))
 
     def test_eligibility_never_overlaps_terminal_outcomes(self):

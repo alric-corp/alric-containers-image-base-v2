@@ -39,7 +39,8 @@ Os estados nunca se misturam:
 | --- | --- |
 | `release_id = r<run>-a<attempt>`; build tag amarra run e attempt exatos | V1, preservado |
 | High-watermark monotônico; hold antes de qualquer escrita de registry; read-back obrigatório | V1, preservado |
-| HOM com soak mínimo de 6 h; teto de 8.760 h | V1, preservado |
+| Teto de soak de 8.760 h | V1, preservado |
+| Nenhum ambiente tem piso de soak: `soak_hours` vai de 0 ao teto em DEV e em HOM. O mínimo de 6 h do HOM, herdado da V1, valeu até a D51 (emenda de 2026-11-21, #233) | V2, D51 |
 | `AccessDenied` nunca significa ausência; registro imutável divergente é recusado | V1, preservado |
 | Agregado `promoted/<rid>.json` autoritativo para recovery v1 | V1, preservado (`V1PromotionReceipt`) |
 | `op_id = op-<action>-r<run>-a<attempt>`; rerun e recovery geram `op_id` novo | V2, ADR-0011 D-IDENTITY |
