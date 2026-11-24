@@ -7,7 +7,7 @@ workflow gives it)::
     python pipeline/scripts/cycle_schedule.py evaluate --mode evaluate --sha <40 hex> [--units "<unit> ..."] \
         --cli <distroless-factory> --workflows .github/workflows --root CHECKOUT --out-dir DIR \
         [--expected-interval-minutes N] [--window-hours N] [--max-units N] [--max-cycle-runs-per-day N] \
-        [--max-active-units N] [--max-requests N] [--deadline-seconds N] [--max-baseline-age-days N] [--origins FILE]
+        [--max-active-units N] [--max-requests N] [--deadline-seconds N] [--max-baseline-age-days N] [--max-in-flight-minutes N] [--origins FILE]
 
 What it is. The trigger of a cycle is one authority and the cycle is another: ``cycle-dev.yml`` still owns the seven
 stages. This evaluator is the part that decides whether a cycle is worth starting, before anything starts it. In
@@ -18,13 +18,18 @@ with ``actions: read`` and ``contents: read``; no AWS, no OIDC token, no role. I
 writes: every request goes through ``adapter.HttpReader`` (GET only) and the artifact download of the cycle
 runner (GET only).
 
-One decision per unit, three values only (the verdict of the whole evaluation is one of four, below):
+One decision per unit, four values (the verdict of the whole evaluation is one of five, below):
 
 * ``NO_CHANGE``: the readable sources prove that nothing the unit is built from changed since its last COMPLETE
   cycle. No build, no promotion. What the record says it proves, and what it does not, is in the record itself.
 * ``ELIGIBLE``: something changed, every preventive check passed. It carries the reason (which part of the basis
   changed) and the deduplication key ``unit + version + window``: the version is the hash of the basis of the unit
   at the head, the window is the slot of ``--window-hours`` hours (UTC) the evaluation falls in.
+* ``DEFERRED`` (cut 3c-1c): a run is alive for the unit (``CYCLE_IN_FLIGHT``) or in the destination (``ACTIVE_RUN``). Nothing is
+  decided for the unit and nothing can start for it (never ELIGIBLE); the next evaluation decides. With a clock this is the
+  normal state, so it is a green run; the record names the run and its age. It is not a way to hide a failure: a run older
+  than ``--max-in-flight-minutes`` (default 680, twice the 340-minute budget of the cycle) is a red HOLD, ``CYCLE_STUCK`` or
+  ``ACTIVE_RUN_STUCK``.
 * ``HOLD``: with a code and the data of the code. Anything not proven is a HOLD, never a presumed success.
 
 The source of "a cycle is needed" (what was read, and why this one). The resolver of the plan
@@ -42,7 +47,7 @@ Different: ``ELIGIBLE``, with the names that changed (``SOURCE_CHANGED``, ``COMP
 Per-unit checks, in this order, each with its own HOLD code: the unit is in the catalog and its name is well formed
 (``UNIT_NOT_IN_CATALOG``, ``INPUT_INVALID``); it is eligible by the promotion policy (``POLICY_DISABLED``,
 ``UNIT_NOT_IN_POLICY``, ``POLICY_NOT_READ``); the route gate of #216 accepts it (``route_select.classify``, called
-as it is: ``ROUTE_GATE_REFUSED``); no cycle of the unit is in flight (``CYCLE_IN_FLIGHT``) or open in HOLD
+as it is: ``ROUTE_GATE_REFUSED``); no cycle of the unit is in flight (``CYCLE_IN_FLIGHT``, DEFERRED; ``CYCLE_STUCK`` when too old) or open in HOLD
 (``UNIT_OPEN_HOLD``, which leaves RETRY, REMEDIATE and the resume to the cycle and to the policy of #243: the
 evaluator never re-runs a stopped cycle); the records are readable (``CYCLE_HISTORY_NOT_READ``,
 ``CYCLE_HISTORY_AMBIGUOUS``, ``CYCLE_RECORD_NOT_READ``); the facts are readable (``FACTS_NOT_READ``) and there is
@@ -54,7 +59,7 @@ the head of ``develop`` is the head the evaluation was dispatched at (``DEVELOP_
 these two stop the evaluation, every unit is HOLD); the push CI of that head is green (``DEVELOP_CI_ABSENT``,
 ``DEVELOP_CI_RUNNING``, ``DEVELOP_CI_NOT_GREEN``, ``DEVELOP_CI_NOT_READ``); no run is active in the workflows that
 write the destination or in the cycle workflow, the same notion of destination as the runner and the adapter
-(``ACTIVE_RUN``, ``ACTIVE_RUNS_NOT_READ``, ``WORKFLOWS_NOT_READ``); the budget: units per evaluation
+(``ACTIVE_RUN``: the ELIGIBLE units are DEFERRED; ``ACTIVE_RUN_STUCK``, ``ACTIVE_RUNS_NOT_READ``, ``WORKFLOWS_NOT_READ``: HOLD); the budget: units per evaluation
 (``BUDGET_UNITS``, stops the evaluation), cycle runs in the last 24 hours (``BUDGET_CYCLE_RUNS``), requests
 (``BUDGET_REQUESTS``) and units a later start may process at once, ``max_active_units`` of #235
 (``BUDGET_ACTIVE_UNITS``); the history of the evaluations (``SCHEDULE_HISTORY_NOT_READ``).
@@ -74,26 +79,41 @@ read by the observer, never here), changes of the scripts, the CLI and the build
 the catalog at the baseline commit (the members of a unit are the unit and its ``-dev`` by construction, so the
 catalog of the head is used), the support and lifecycle sources, and a push between the reads and the decision.
 
-The verdict of the evaluation, in the record and in the exit of the process (#239 cut 3c-1b). Three outcomes are
+The verdict of the evaluation, in the record and in the exit of the process (#239 cut 3c-1b, 3c-1c). The outcomes are
 kept apart, because a daily run that is red for a reason everybody knows hides the day something real happens. The
-verdict has four values:
+verdict has five values:
 
 * ``ELIGIBLE``: at least one unit is ELIGIBLE and nothing is undetermined. The record lists them (``eligible``); this
   is what the mutable path of 3c-3 will act on. Exit 0.
-* ``STRUCTURAL_ONLY``: no unit is ELIGIBLE and every HOLD is a known structural block, a code of the closed list
-  ``STRUCTURAL_CODES`` (``NO_BASELINE``, ``BASELINE_EXPIRED``, ``ROUTE_GATE_REFUSED``): the unit cannot be decided until
-  a person acts. They are listed (``structural``) and have no effect. Exit 0, a green run. It is not ``NO_CHANGE``: the
+* ``DEFERRED``: no unit is ELIGIBLE, nothing is undetermined and at least one unit waits for a run in flight
+  (``deferred``). Exit 0, a green run. It is not ``NO_CHANGE`` and not ``ELIGIBLE``.
+* ``STRUCTURAL_ONLY``: no unit is ELIGIBLE or deferred and every HOLD is a known structural block: a pair (unit, code) of the
+  table ``pipeline/cycle-schedule-structural.json`` (closed, versioned, reviewed in a PR; its codes are of the closed list
+  ``STRUCTURAL_CODES``: ``NO_BASELINE``, ``BASELINE_EXPIRED``, ``ROUTE_GATE_REFUSED``): the unit cannot be decided until
+  a person acts. They are listed (``structural``) and have no effect. The table and its sha256 are in the record
+  (``structural_table``). A structural code for a pair that is not in the table (a new unit in ``ROUTE_GATE_REFUSED``, a baseline
+  that expired) is the red HOLD ``STRUCTURAL_PAIR_UNKNOWN`` with the pair; a table that is absent, unreadable or not the closed
+  shape is the red HOLD ``STRUCTURAL_TABLE_NOT_READ`` and nothing is structural. A pair of the table whose unit went past the
+  block is informed (``structural_cleared``, a ``::notice::``), never an error; the pairs of units this run did not evaluate
+  are listed apart (``structural_not_evaluated``). Exit 0, a green run. It is not ``NO_CHANGE``: the
   units it lists were not decided at all.
 * ``NO_CHANGE``: every unit was proved unchanged. Never presumed. Exit 0.
 * ``HOLD``: anything undetermined (``indeterminate``): a read that is not proven, an ambiguous or truncated answer, the
   API down, an ambiguous history, a moved ``develop``, a CI that is not green, a budget that ran out, the clock deadline,
-  an unexpected error, and every HOLD of a unit whose code is not in the closed list (a cycle in flight or open in HOLD
-  among them). It wins over every other outcome, an ELIGIBLE one included. Exit 3, a red run.
+  an unexpected error, and every HOLD of a unit whose code is not in the closed list (a cycle open in HOLD or stuck in
+  flight among them). It wins over every other outcome, an ELIGIBLE one included. Exit 3, a red run.
 
-The baseline and its age (#239 cut 3c-1b). The records of the cycles are kept 90 days (``RETENTION_DAYS``). ``NO_BASELINE``
-is a unit for which no cycle was ever listed. ``BASELINE_EXPIRED`` is a unit whose newest cycle is listed with its record
-artifact ``expired``: there was a baseline and nothing readable is left of it; the record gives its age
-(``baseline_age_days``). Both stay a HOLD, structural and with no effect: they are never ELIGIBLE and never NO_CHANGE, and
+The baseline and its age (#239 cut 3c-1b, 3c-1c). The records of the cycles are kept 90 days (``RETENTION_DAYS``: GitHub's
+documented default for artifacts, logs and runs; the real artifacts of this repository carry ``expires_at`` 90 days after
+``created_at``). The documentation defines ``expired`` and ``expires_at`` only as schema fields and does not say whether an
+expired artifact stays in the listing, and the real listing (206 artifacts, none expired) cannot tell; so the evaluator decides
+from what the listings prove. A unit with no COMPLETE record it can read is ``NO_BASELINE``, unless the listing of
+``cycle-dev.yml`` has a COMPLETE-candidate run of the unit (one that concluded ``success``) that lost its record: its artifact is
+listed with ``expired`` exactly ``true``, or the run is as old as the retention (90 days) and its artifact is not listed.
+Then it is ``BASELINE_EXPIRED``, with the age of that run (``baseline_age_days``) and the evidence
+(``ARTIFACT_EXPIRED_FLAG`` or ``RUN_OLDER_THAN_RETENTION``). A run that is not listed any more (its own retention passed) is not
+seen, and the unit is ``NO_BASELINE``; a young run whose artifact is missing is unexplained and stays ``CYCLE_RECORD_NOT_READ``
+(red). Both stay a HOLD, structural and with no effect: they are never ELIGIBLE and never NO_CHANGE, and
 whether a unit with no baseline may ever be made ELIGIBLE is a decision of the Owner, not of this script. A baseline that
 can still be read and is older than ``--max-baseline-age-days`` (80, at most 89) is flagged (``baseline_aging``,
 ``baselines_aging`` of the verdict, a ``::warning::`` in the log) and decided as usual: the unit is about to lose it.
@@ -106,7 +126,7 @@ units that were not decided are HOLD too) and exit 3. Each read has its own time
 reader and the download, ``CLI_TIMEOUT`` for the catalog CLI). A last safety net at the top: an error that nothing else
 caught is printed (not swallowed) and the record says ``UNEXPECTED_ERROR`` with the type of the error, exit 3.
 
-Exit 0: the verdict is ELIGIBLE, STRUCTURAL_ONLY or NO_CHANGE (the record is written). Exit 3: the verdict is HOLD. Exit
+Exit 0: the verdict is ELIGIBLE, DEFERRED, STRUCTURAL_ONLY or NO_CHANGE (the record is written). Exit 3: the verdict is HOLD. Exit
 2: wrong usage, a mode that is not ``evaluate``, or a context that is not the manual dispatch of ``cycle-schedule.yml``
 on ``develop``.
 """
@@ -122,6 +142,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 import traceback
 
@@ -163,6 +184,11 @@ WORKFLOW_FILE = 'cycle-schedule.yml'
 WORKFLOW_PATH = f'.github/workflows/{WORKFLOW_FILE}'
 CI_PATH = '.github/workflows/ci.yml'
 POLICY_PATH = 'policies/promotion/DEV.json'
+# The known structural blocks, by pair (unit, code): a closed, versioned and reviewable table in the repository. It is not under
+# ``policies/`` (a closed snapshot, see tests/contracts/test_policies_directory_closed.py).
+STRUCTURAL_PATH = 'pipeline/cycle-schedule-structural.json'
+STRUCTURAL_KIND = 'cycle-schedule-structural-pairs'
+STRUCTURAL_LIMIT = 16384
 UNIT = re.compile(adapter.NAME)
 SHA = re.compile(adapter.SHA)
 DAY_SECONDS = 86400
@@ -172,6 +198,16 @@ DEFAULT_WINDOW_HOURS = 24
 DEFAULT_MAX_UNITS = 9
 DEFAULT_MAX_CYCLE_RUNS = 12
 DEFAULT_MAX_REQUESTS = 400
+# A cycle in flight is a normal state once a clock starts cycles (#239 cut 3c-1c): the unit is DEFERRED (green), not a failure.
+# It is a failure only when the cycle in flight is older than it can legitimately be. The cycle has its own time budget
+# (``cycle_runner.DEADLINE_MINUTES``, 340) and its job is killed by GitHub at ``CYCLE_JOB_TIMEOUT_MINUTES`` (355, the
+# ``timeout-minutes`` of ``cycle-dev.yml``, read by a test): a run older than that is not working. The declared default is
+# twice the budget (680 minutes = 11 h 20): the room is for the time a run waits to start (queued, a busy runner pool), which
+# counts from its creation, and it stays inside the day between two evaluations, so a stuck cycle is flagged by the next
+# one and never deferred a second day. Below the job timeout a healthy cycle would be flagged: the bound refuses it.
+CYCLE_JOB_TIMEOUT_MINUTES = 355
+DEFAULT_MAX_IN_FLIGHT_MINUTES = 2 * runner.DEADLINE_MINUTES
+ACTIVE_RUNS_READ_LIMIT = 20       # the active runs of the destination whose age is read; more is not a normal state
 # The schedule trigger (#179 cut 3c-2; D58 authorizes the scheduled evaluation and only it). Two daily slots, in UTC; the
 # workflow declares the same two expressions (a test reads both). ``17 11`` is 08:17 in Sao Paulo (UTC-3, no daylight time)
 # and ``17 23`` is 20:17, the later safe window of the same day. Minute 17 is off the start of the hour, the high-load time
@@ -187,8 +223,8 @@ LATE_START_SECONDS = 1800
 SCHEDULE_AUTHORIZED = {'max_units': 9, 'max_cycle_runs_per_day': 12, 'max_requests': 400, 'window_hours': 24}
 # The records of the cycles (``cycle-dev-record-*``) are kept 90 days, and the baseline of a unit is the record of its last
 # COMPLETE cycle: a unit that does not change loses its baseline. A baseline older than ``max_baseline_age_days`` is flagged
-# in the record while it can still be read (``baseline_age_days``, ``baseline_aging``); one whose artifact already expired is
-# ``BASELINE_EXPIRED``. The flag decides nothing: what a unit with no baseline may do is a decision of the Owner.
+# in the record while it can still be read (``baseline_age_days``, ``baseline_aging``); a COMPLETE-candidate run whose record
+# is gone (artifact listed ``expired: true``, or run as old as the retention with no artifact listed) is ``BASELINE_EXPIRED``. The flag decides nothing: what a unit with no baseline may do is a decision of the Owner.
 RETENTION_DAYS = 90
 DEFAULT_MAX_BASELINE_AGE_DAYS = 80
 # The clock deadline of the whole evaluation. The step of the workflow has its own ``timeout-minutes`` and the script must
@@ -197,18 +233,31 @@ DEFAULT_MAX_BASELINE_AGE_DAYS = 80
 # them (the catalog CLI, or the two calls of an artifact download), and the deadline plus it stays inside the step.
 DEFAULT_DEADLINE_SECONDS = 600
 OVERSHOOT_SECONDS = max(catalog_unit.CLI_TIMEOUT, adapter.CLIENT_TIMEOUT * 2)
+# The TOTAL time of one read (#239 cut 3c-1c). The timeout of the HTTP client (``CLIENT_TIMEOUT``) is per operation of the socket
+# (connect, each receive), so a server that sends a byte now and then keeps one read alive for ever. One read of the service
+# (a GET of the reader) is given ``READ_SECONDS`` in all, and one artifact download (two calls) ``DOWNLOAD_SECONDS``; neither
+# is given more than what is left of the deadline of the evaluation, so no HTTP read outlives the deadline. The read that
+# runs out of time is abandoned (its thread is a daemon and its late answer is dropped): it is an unread answer, which the
+# layers above turn into a HOLD, and, when the deadline was what limited it, the record says ``EVALUATION_DEADLINE``.
+READ_SECONDS = adapter.CLIENT_TIMEOUT
+DOWNLOAD_SECONDS = adapter.CLIENT_TIMEOUT * 2
 BOUNDS = {'expected_interval_minutes': (5, 10080), 'window_hours': (1, 168), 'max_units': (1, 16),
           'max_cycle_runs_per_day': (1, 48), 'max_requests': (20, 1000), 'deadline_seconds': (60, 600),
-          'max_baseline_age_days': (1, RETENTION_DAYS - 1)}
+          'max_baseline_age_days': (1, RETENTION_DAYS - 1),
+          'max_in_flight_minutes': (CYCLE_JOB_TIMEOUT_MINUTES + 5, 1380)}
 BASIS = ('source', 'components', 'reevaluation', 'policy')
-DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'HOLD')
+DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')
 # The verdict of the whole evaluation (what the run says; the decision of a unit is one of ``DECISIONS``):
-# ELIGIBLE (a cycle is needed for the units it lists), NO_CHANGE (every unit proved unchanged), STRUCTURAL_ONLY (no unit is
-# ELIGIBLE and the only HOLDs are known structural blocks: a green run that names them) and HOLD (anything not proven: a red run).
-VERDICTS = ('ELIGIBLE', 'NO_CHANGE', 'STRUCTURAL_ONLY', 'HOLD')
-# The closed list of the codes that are a known structural block, not an undetermined failure: the unit cannot be decided
+# ELIGIBLE (a cycle is needed for the units it lists), NO_CHANGE (every unit proved unchanged), DEFERRED (nothing is
+# ELIGIBLE and at least one unit waits for a run in flight: a green run that names them), STRUCTURAL_ONLY (no unit is ELIGIBLE
+# or deferred and the only HOLDs are known structural blocks: a green run that names them) and HOLD (anything not proven:
+# a red run).
+VERDICTS = ('ELIGIBLE', 'NO_CHANGE', 'STRUCTURAL_ONLY', 'DEFERRED', 'HOLD')
+# The closed list of the codes that CAN be a known structural block, not an undetermined failure: the unit cannot be decided
 # until a person acts (a first cycle, an origin declaration). They inform and have no effect: no run is red because of them
-# and none of them becomes ELIGIBLE. Every other HOLD code, the codes of the checks of the evaluation included, is undetermined.
+# and none of them becomes ELIGIBLE. Since cut 3c-1c a code is structural only for the pairs (unit, code) of the table at
+# ``STRUCTURAL_PATH``; a pair that is not in it is the red HOLD ``STRUCTURAL_PAIR_UNKNOWN``. Every other HOLD code, the codes of
+# the checks of the evaluation included, is undetermined.
 STRUCTURAL_CODES = ('NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED')
 PROVES = ('the files of the build of the unit (recipes, included files, melange recipe, certificates, signing key, '
           'pinned build images) are the ones of its last COMPLETE cycle',
@@ -217,7 +266,12 @@ PROVES = ('the files of the build of the unit (recipes, included files, melange 
 VERDICT_DOES_NOT_PROVE = (
     'STRUCTURAL_ONLY is not NO_CHANGE: a unit listed as structural has no decision, and a green run does not say it is unchanged',
     'a green run is not "nothing to do": only ELIGIBLE says a cycle is needed, and only for the units it lists',
-    'that the list of structural codes is complete for the future: a code that is not in it is an undetermined HOLD, a red run')
+    'a unit listed in eligible under a HOLD verdict is information, not an order: the mutable path of 3c-3 acts only on a verdict '
+    'whose decision is ELIGIBLE (eligible_not_actionable lists the units that were ELIGIBLE and are not actionable)',
+    'DEFERRED is not NO_CHANGE and not ELIGIBLE: a deferred unit was not decided and nothing was started for it; the next '
+    'evaluation decides it, and a run in flight older than the declared limit is a red HOLD (CYCLE_STUCK, ACTIVE_RUN_STUCK)',
+    'that the table of structural pairs is complete for the future: a pair (unit, code) that is not in it is the red HOLD '
+    'STRUCTURAL_PAIR_UNKNOWN, and a code outside the closed list is an undetermined HOLD')
 DOES_NOT_PROVE = (
     'that upstream (Wolfi) published nothing new: no file here pins the versions the build resolves',
     'the state of stable and of the destination: S3 and ECR are read by the observer, never by this evaluator',
@@ -250,6 +304,10 @@ class DeadlineExceeded(Exception):
     """The clock deadline of the evaluation was reached: no read is made past it."""
 
 
+class ReadTimeout(TimeoutError):
+    """One read took longer, in all, than the time it was given (the client's own timeout is per socket operation)."""
+
+
 # ---- the clock deadline ----------------------------------------------------------------------------
 
 class Deadline:
@@ -275,6 +333,83 @@ class Deadline:
     def elapsed(self):
         return max(0, int(self._clock() - self.started))
 
+    def allowance(self, cap):
+        """The seconds a read may take: ``cap``, or what is left of the deadline when that is less. Past the deadline: refused."""
+        left = self.end - self._clock()
+        if left <= 0:
+            self.hit = True
+            raise DeadlineExceeded('the clock deadline of the evaluation was reached')
+        return min(cap, left)
+
+
+def bounded(call, seconds):
+    """``call()`` with a TOTAL time limit: its result or its own exception, or ``ReadTimeout`` when it is still running after
+    ``seconds``. The call runs in a daemon thread that is abandoned on a timeout (a GET has no side effect here)."""
+    outcome = {}
+
+    def work():
+        try:
+            outcome['value'] = call()
+        except BaseException as error:  # handed to the caller, never lost
+            outcome['error'] = error
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        raise ReadTimeout(f'the read took longer than {seconds:g} s in all')
+    if 'error' in outcome:
+        raise outcome['error']
+    return outcome['value']
+
+
+def bounded_by(deadline, cap, call):
+    """``call()`` for at most ``cap`` seconds in all and never past the deadline (``None``: no deadline). When the deadline is
+    what ran out, the deadline is marked ``hit`` and ``DeadlineExceeded`` is raised, so the record says it."""
+    seconds = cap if deadline is None else deadline.allowance(cap)
+    try:
+        return bounded(call, seconds)
+    except ReadTimeout:
+        if deadline is not None and seconds < cap:
+            deadline.hit = True
+            raise DeadlineExceeded('the clock deadline of the evaluation was reached while a read was in flight') from None
+        raise
+
+
+# ---- the table of the known structural pairs ----------------------------------------------------------
+
+def load_structural(read):
+    """The table of the known structural pairs at the head: (the record of it, the set of (unit, code)); Stop when it is not
+    readable or not exactly the closed shape. Read from the checkout of the head, never from a source that is not reviewed."""
+    def unread(reason):
+        return Stop('STRUCTURAL_TABLE_NOT_READ', path=STRUCTURAL_PATH, reason=reason)
+    data = read(STRUCTURAL_PATH)
+    if data is None:
+        raise unread('the table is absent')
+    if len(data) > STRUCTURAL_LIMIT:
+        raise unread('the table is larger than the evaluator reads')
+    try:
+        document = route.strict_json(data)
+    except route.Refused as refusal:
+        raise unread(str(refusal)[:120]) from refusal
+    if not isinstance(document, dict) or set(document) != {'schema_version', 'kind', 'pairs'} \
+            or document['schema_version'] != SCHEMA or isinstance(document['schema_version'], bool) \
+            or document['kind'] != STRUCTURAL_KIND or not isinstance(document['pairs'], list):
+        raise unread('the table is not of the declared shape')
+    found = []
+    for entry in document['pairs']:
+        if not isinstance(entry, dict) or set(entry) != {'unit', 'code', 'reason'} \
+                or not all(isinstance(entry[name], str) for name in entry) \
+                or UNIT.fullmatch(entry['unit']) is None or entry['code'] not in STRUCTURAL_CODES \
+                or not 1 <= len(entry['reason']) <= 300:
+            raise unread('a pair is not a unit, a structural code and a reason')
+        found.append(entry)
+    keys = [(entry['unit'], entry['code']) for entry in found]
+    if keys != sorted(set(keys)):
+        raise unread('the pairs are not unique and in order')
+    record = {'state': 'OK', 'path': STRUCTURAL_PATH, 'sha256': hashlib.sha256(data).hexdigest(),
+              'schema_version': SCHEMA, 'pairs': [dict(entry) for entry in found]}
+    return record, frozenset(keys)
+
 
 # ---- the transports: GET only -------------------------------------------------------------------
 
@@ -282,9 +417,9 @@ class CountingReader:
     """The reader of the evaluation: one GET at a time, counted, refused past the limit and past the deadline. It has
     no other method."""
 
-    def __init__(self, reader, limit, deadline=None):
+    def __init__(self, reader, limit, deadline=None, read_seconds=None):
         self._reader, self.limit, self.made, self.exceeded = reader, limit, 0, False
-        self.deadline = deadline
+        self.deadline, self.read_seconds = deadline, read_seconds
 
     def get(self, path, query):
         if self.deadline is not None and self.deadline.reached():
@@ -293,19 +428,21 @@ class CountingReader:
             self.exceeded = True
             raise BudgetExceeded('the requests of the evaluation reached the limit')
         self.made += 1
-        return self._reader.get(path, query)
+        return bounded_by(self.deadline, READ_SECONDS if self.read_seconds is None else self.read_seconds,
+                          lambda: self._reader.get(path, query))
 
 
 class DeadlineFetcher:
     """The artifact download of the runner (GET only), refused past the deadline."""
 
-    def __init__(self, fetcher, deadline):
-        self._fetcher, self._deadline = fetcher, deadline
+    def __init__(self, fetcher, deadline, download_seconds=None):
+        self._fetcher, self._deadline, self._download_seconds = fetcher, deadline, download_seconds
 
     def artifact_zip(self, repository, artifact_id):
         if self._deadline.reached():
             raise DeadlineExceeded('the clock deadline of the evaluation was reached')
-        return self._fetcher.artifact_zip(repository, artifact_id)
+        return bounded_by(self._deadline, DOWNLOAD_SECONDS if self._download_seconds is None else self._download_seconds,
+                          lambda: self._fetcher.artifact_zip(repository, artifact_id))
 
 
 def deadline_ask(ask, deadline):
@@ -353,6 +490,7 @@ def parameters(arguments):
             'max_requests': _bounded('max_requests', arguments.max_requests),
             'deadline_seconds': _bounded('deadline_seconds', arguments.deadline_seconds),
             'max_baseline_age_days': _bounded('max_baseline_age_days', arguments.max_baseline_age_days),
+            'max_in_flight_minutes': _bounded('max_in_flight_minutes', arguments.max_in_flight_minutes),
             'max_active_units': limits.max_active_units}
 
 
@@ -515,7 +653,7 @@ def new_record(context, sha, now, params):
         'record': RECORD, 'schema_version': SCHEMA, 'repository': REPOSITORY, 'mode': MODE,
         'evaluation': {'run_id': context['run_id'], 'attempt': context['attempt'], 'sha': sha,
                        'evaluated_at': _stamp(now), 'window': {'id': window, 'seconds': params['window_seconds']}},
-        'trigger': trigger_of(context, now), 'parameters': dict(params), 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
+        'trigger': trigger_of(context, now), 'parameters': dict(params), 'structural_table': None, 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
         'verdict': None, 'writes': {'performed': False, 'dispatches': 0}, 'not_verified': list(NOT_VERIFIED)}
 
 
@@ -529,8 +667,9 @@ def unexpected_record(context, sha, now, params, error, deadline=None):
     record['budget']['requests'] = {'made': None, 'limit': params['max_requests']}
     hold = {'unit': None, 'code': 'UNEXPECTED_ERROR'}   # written by hand: nothing of the evaluation that failed is used
     record['verdict'] = {'decision': 'HOLD', 'counts': {name: 0 for name in DECISIONS}, 'holds': [dict(hold)], 'eligible': [],
-                         'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
-                         'baselines_aging': [], 'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
+                         'eligible_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
+                         'structural_cleared': [], 'structural_not_evaluated': [], 'baselines_aging': [],
+                         'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
     return record
 
 
@@ -604,8 +743,30 @@ class Evaluation:
         if state['state'] == 'UNKNOWN':
             return {'state': 'HOLD', 'code': 'ACTIVE_RUNS_NOT_READ', 'reason': state['reason']}
         if state['state'] == 'BUSY':
-            return {'state': 'HOLD', 'code': 'ACTIVE_RUN', 'runs': [row['id'] for row in state['active']]}
+            return self._busy(state['active'])
         return {'state': 'OK', 'code': None, 'workflows_watched': len(paths)}
+
+    def _busy(self, active):
+        """A run is alive in the destination group: the units that would start are DEFERRED, unless a run is older than the
+        limit (``ACTIVE_RUN_STUCK``, red) or its age cannot be read (``ACTIVE_RUNS_NOT_READ``, red). The listing of active runs
+        has no creation time, so each run is read by its id (GET)."""
+        limit = self.params['max_in_flight_minutes']
+        runs = [row['id'] for row in active]
+        if len(runs) > ACTIVE_RUNS_READ_LIMIT:
+            return {'state': 'HOLD', 'code': 'ACTIVE_RUNS_NOT_READ', 'reason': f'more than {ACTIVE_RUNS_READ_LIMIT} active runs',
+                    'runs': runs}
+        ages = {}
+        for identifier in runs:
+            state, body = _read(self.reader, f'/repos/{self.repository}/actions/runs/{identifier}')
+            created = adapter._epoch(body.get('created_at')) if state == 'OK' and body.get('id') == identifier else None
+            if created is None:
+                return {'state': 'HOLD', 'code': 'ACTIVE_RUNS_NOT_READ', 'runs': runs,
+                        'reason': f'the creation time of the active run {identifier} was not read'}
+            ages[identifier] = max(0, int((self.now - created) // 60))
+        oldest = max(ages.values())
+        if oldest > limit:
+            return {'state': 'HOLD', 'code': 'ACTIVE_RUN_STUCK', 'runs': runs, 'ages_minutes': ages, 'limit_minutes': limit}
+        return {'state': 'DEFERRED', 'code': 'ACTIVE_RUN', 'runs': runs, 'ages_minutes': ages, 'limit_minutes': limit}
 
     def schedule(self):
         """The last concluded evaluation and how late this one is (a record for 3c-2 to observe)."""
@@ -702,7 +863,12 @@ class Evaluation:
         name = runner.RECORD_ARTIFACT.format(run=run, attempt=attempt)
         listed = [item for item in found if item.get('name') == name]
         if len(listed) == 1 and listed[0].get('expired') is True:   # listed and expired: it existed, it cannot be read now
-            raise unread('RECORD_EXPIRED', f'the artifact {name} expired')
+            raise Stop('RECORD_EXPIRED', run=run, evidence='ARTIFACT_EXPIRED_FLAG', reason=f'the artifact {name} is listed expired')
+        if not listed and self._age_days(row['created']) >= RETENTION_DAYS:
+            # Not listed, and the run is as old as the retention: the artifact was removed with its retention. This is the age of the
+            # run speaking, not the listing: the documentation does not say that an expired artifact stays listed.
+            raise Stop('RECORD_EXPIRED', run=run, evidence='RUN_OLDER_THAN_RETENTION',
+                       reason=f'the artifact {name} is not listed and the run is {self._age_days(row["created"])} days old')
         if len(listed) != 1 or listed[0].get('expired'):
             raise unread('CYCLE_RECORD_NOT_READ', f'the run has not exactly one live artifact {name}')
         try:
@@ -749,15 +915,51 @@ class Evaluation:
             except Stop as stop:
                 if stop.code != 'RECORD_EXPIRED':
                     raise
-                # The newest cycle of the unit is listed and its record expired (the older ones are kept as long, so they
-                # expired too): there was a baseline, nothing readable is left of it. Not the same as no cycle ever listed.
-                raise Stop('BASELINE_EXPIRED', run=row['id'], baseline_age_days=self._age_days(row['created']),
-                           retention_days=RETENTION_DAYS, run_conclusion=row.get('conclusion'),
-                           reason='the record of the newest cycle of the unit expired; no readable baseline is left') from stop
+                raise self._expired_baseline(unit, row, stop) from stop
             if kind == 'REFUSAL':
                 continue
             return (('OPEN_HOLD' if kind == 'HOLD' else 'COMPLETE'), read, row)
         return ('NONE',)
+
+    def _expired_baseline(self, unit, row, stop):
+        """The Stop of a unit whose newest readable-or-not cycle record is gone (expired). Only what the listing proves:
+
+        * ``BASELINE_EXPIRED``: the listing has a COMPLETE-candidate of the unit (a run that concluded ``success``: a cycle that
+          did not complete never concludes so) that is the run whose artifact is listed ``expired: true``, or a run that is as
+          old as the retention (``RETENTION_DAYS``, 90, the declared default of GitHub for artifacts and runs); it carries the age
+          of that run and the evidence. The run is the proof, the artifact is not read.
+        * ``NO_BASELINE`` otherwise: a record is gone, but nothing the listing shows proves a COMPLETE cycle ever existed for
+          the unit (a failed run, a run younger than the retention). A run that is not listed any more (its retention passed too)
+          is not seen at all, and the unit is NO_BASELINE.
+        """
+        rows = [item for item in self.cycle_rows() if unit in item['units']]
+        for item in rows[rows.index(row):]:
+            if item.get('status') != 'completed' or item.get('conclusion') != 'success':
+                continue
+            flagged = item is row and stop.data.get('evidence') == 'ARTIFACT_EXPIRED_FLAG'
+            age = self._age_days(item['created'])
+            if flagged or age >= RETENTION_DAYS:
+                return Stop('BASELINE_EXPIRED', run=item['id'], baseline_age_days=age, retention_days=RETENTION_DAYS,
+                            run_conclusion='success',
+                            evidence='ARTIFACT_EXPIRED_FLAG' if flagged else 'RUN_OLDER_THAN_RETENTION',
+                            record_lost_run=row['id'],
+                            reason='a COMPLETE-candidate run of the unit has lost its record; no readable baseline is left')
+        return Stop('NO_BASELINE', record_lost_run=row['id'], record_lost_conclusion=row.get('conclusion'),
+                    record_lost_reason=stop.data.get('reason'),
+                    reason='a cycle record of the unit expired, but no COMPLETE-candidate run (success) of the unit is proven '
+                           f'older than the retention ({RETENTION_DAYS} days) or listed with its artifact expired')
+
+    def _in_flight(self, row, run):
+        """A cycle of the unit is alive: the unit is DEFERRED (nothing is decided, nothing starts, the run is green). A cycle
+        older than ``max_in_flight_minutes`` is not working and is a red HOLD, ``CYCLE_STUCK``."""
+        age = max(0, int((self.now - run['created']) // 60))
+        limit = self.params['max_in_flight_minutes']
+        data = {'run': run['id'], 'status': run['status'], 'created_at': _stamp(run['created']), 'age_minutes': age,
+                'limit_minutes': limit}
+        if age > limit:
+            raise Stop('CYCLE_STUCK', **data, reason='the cycle in flight is older than a cycle can be')
+        row.update(decision='DEFERRED', code='CYCLE_IN_FLIGHT', data=data, reasons=[], dedup_key=None)
+        return row
 
     def _age_days(self, created):
         """Whole days between the creation of a cycle run and this evaluation."""
@@ -853,7 +1055,7 @@ class Evaluation:
         # the cycle of the unit: in flight, open in HOLD, or the last COMPLETE one
         state = self.cycle_state(unit)
         if state[0] == 'IN_FLIGHT':
-            raise Stop('CYCLE_IN_FLIGHT', run=state[1]['id'])
+            return self._in_flight(row, state[1])
         if state[0] == 'OPEN_HOLD':
             read = state[1]
             hold = read['hold'] or {}
@@ -888,6 +1090,12 @@ class Evaluation:
     def run(self):
         record = new_record(self.context, self.sha, self.now, self.params)
         holds = []                                   # the checks of the evaluation that hold every ELIGIBLE unit
+        table = None                                 # the known structural pairs, or None when the table is not readable
+        try:
+            record['structural_table'], table = load_structural(self.local[0])
+        except Stop as stop:
+            record['structural_table'] = {'state': 'HOLD', 'code': stop.code, **stop.data}
+            holds.append({'unit': None, 'code': stop.code})
         try:
             self._evaluate(record, holds)
         except (Stop, Exception) as error:           # the evaluation stops: every unit is HOLD with this code
@@ -899,7 +1107,9 @@ class Evaluation:
         if self.deadline is not None and self.deadline.hit:
             self._expired(record, holds)
         record['budget']['requests'] = {'made': getattr(self.reader, 'made', None), 'limit': self.params['max_requests']}
-        record['verdict'] = self._verdict(record['units'], holds)
+        decided = 'stop' not in record['gates'] and not (self.deadline is not None and self.deadline.hit) \
+            and not getattr(self.reader, 'exceeded', False)
+        record['verdict'] = self._verdict(record['units'], holds, table, decided)
         return record
 
     def _expired(self, record, holds):
@@ -941,9 +1151,12 @@ class Evaluation:
                         raise Stop('CATALOG_NOT_READ', reason='list and validate disagree')
                 except catalog_unit.Refused as refusal:
                     raise Stop('CATALOG_NOT_READ', reason=str(refusal)[:200]) from refusal
+        deferrals = []                  # gates that only postpone a start (a run is alive): not a failure
         for name, gate in (('ci', self.ci), ('active_runs', self.active_runs), ('schedule', self.schedule)):
             record['gates'][name] = gate()
-            if record['gates'][name]['state'] != 'OK':
+            if record['gates'][name]['state'] == 'DEFERRED':
+                deferrals.append(record['gates'][name]['code'])
+            elif record['gates'][name]['state'] != 'OK':
                 holds.append({'unit': None, 'code': record['gates'][name]['code']})
         record['schedule'] = record['gates'].pop('schedule')
         # the budget of cycle runs in the last day: one listing, no download
@@ -969,6 +1182,9 @@ class Evaluation:
                 continue
             if blockers:
                 unit.update(decision='HOLD', code=blockers[0], data={'blockers': list(blockers)}, reasons=[], dedup_key=None)
+            elif deferrals:   # a run is alive in the destination: this unit would start, later; nothing is dispatched now
+                unit.update(decision='DEFERRED', code=deferrals[0], reasons=[], dedup_key=None,
+                            data={'deferrals': list(deferrals), 'would_be_eligible_for': list(unit['reasons'])})
             elif selected >= self.params['max_active_units']:
                 unit.update(decision='HOLD', code='BUDGET_ACTIVE_UNITS', reasons=[], dedup_key=None,
                             data={'limit': self.params['max_active_units']})
@@ -983,38 +1199,62 @@ class Evaluation:
         record['units'] = units
 
     @staticmethod
-    def _verdict(units, holds):
+    def _verdict(units, holds, table=None, decided=True):
         """The verdict of the evaluation. Three kinds of outcome are kept apart and written down:
 
-        * ``eligible``: the units a cycle is needed for;
+        * ``eligible``: the units a cycle is needed for. Under a HOLD verdict they are named but are not actionable
+          (``eligible_not_actionable``): the mutable path of 3c-3 acts only when the verdict's decision is ELIGIBLE;
+        * ``deferred``: the units that wait for a run in flight (nothing is started for them now, the run is green);
         * ``structural``: the HOLDs whose code is in ``STRUCTURAL_CODES`` (known, closed, informative only);
         * ``indeterminate``: every other HOLD, of a unit or of the evaluation (an unread answer, an ambiguous history, a
           moved ``develop``, a CI that is not green, a budget that ran out, ...).
 
         Any indeterminate HOLD makes the verdict HOLD (exit 3, a red run), whatever else was decided: a failure that is
-        not known is never hidden by a green run. Without one, an ELIGIBLE unit makes it ELIGIBLE; structural blocks alone
-        make it STRUCTURAL_ONLY; and NO_CHANGE is only ever the proven case of every unit unchanged.
+        not known is never hidden by a green run. Without one, an ELIGIBLE unit makes it ELIGIBLE; a deferred unit makes it
+        DEFERRED (a run in flight is the normal state of a clock that starts cycles); structural blocks alone make it
+        STRUCTURAL_ONLY; and NO_CHANGE is only ever the proven case of every unit unchanged.
         """
         counts = {name: len([unit for unit in units if unit['decision'] == name]) for name in DECISIONS}
         failed = [{'unit': unit['unit'], 'code': unit['code']} for unit in units if unit['decision'] == 'HOLD']
         failed += [{'unit': None, 'code': hold['code']} for hold in holds if hold['unit'] is None]
         eligible = [unit['unit'] for unit in units if unit['decision'] == 'ELIGIBLE']
-        structural = [hold for hold in failed if hold['unit'] is not None and hold['code'] in STRUCTURAL_CODES]
-        indeterminate = [hold for hold in failed if hold not in structural]
+        deferred = [{'unit': unit['unit'], 'code': unit['code'], **{name: unit['data'][name] for name in ('run', 'age_minutes')
+                                                                  if name in unit.get('data', {})}}
+                    for unit in units if unit['decision'] == 'DEFERRED']
+        structural, indeterminate = [], []
+        for hold in failed:
+            if hold['unit'] is None or hold['code'] not in STRUCTURAL_CODES:
+                indeterminate.append(hold)
+            elif table is not None and (hold['unit'], hold['code']) in table:
+                structural.append(hold)
+            else:   # a structural code for a unit the table does not know: nobody has seen this pair yet
+                indeterminate.append({'unit': hold['unit'], 'code': 'STRUCTURAL_PAIR_UNKNOWN', 'pair_code': hold['code']})
+        names = {unit['unit']: unit for unit in units}
+        cleared, not_evaluated = [], []
+        for unit, code in sorted(table or ()):
+            if unit not in names:
+                not_evaluated.append({'unit': unit, 'code': code})
+            elif decided and names[unit]['decision'] != 'HOLD':   # the unit went past the block: informed, not an error
+                cleared.append({'unit': unit, 'code': code, 'now': names[unit]['decision'], 'now_code': names[unit]['code']})
         if not units and not indeterminate:
             indeterminate.append({'unit': None, 'code': 'NO_UNITS'})
         if indeterminate:
             decision = 'HOLD'
         elif eligible:
             decision = 'ELIGIBLE'
+        elif deferred:
+            decision = 'DEFERRED'
         elif structural:
             decision = 'STRUCTURAL_ONLY'
         else:
             decision = 'NO_CHANGE'
         aging = [{'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days']} for unit in units
                  if unit.get('baseline_aging')]
-        return {'decision': decision, 'counts': counts, 'holds': failed, 'eligible': eligible, 'structural': structural,
-                'indeterminate': indeterminate, 'structural_codes': list(STRUCTURAL_CODES), 'baselines_aging': aging,
+        return {'decision': decision, 'counts': counts, 'holds': failed, 'eligible': eligible,
+                'eligible_not_actionable': list(eligible) if decision == 'HOLD' else [], 'deferred': deferred,
+                'structural': structural,
+                'indeterminate': indeterminate, 'structural_codes': list(STRUCTURAL_CODES), 'structural_cleared': cleared,
+                'structural_not_evaluated': not_evaluated, 'baselines_aging': aging,
                 'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
 
 
@@ -1044,6 +1284,9 @@ def _summary(record, environ):
              f"trigger: {record['trigger']['event']}" + (f" ({record['trigger']['cron']})" if record['trigger']['cron'] else ''), '']
     lines += [f"- {unit['unit']}: {unit['decision']} {unit['code']}" for unit in record['units']]
     lines += [f"- evaluation: HOLD {hold['code']}" for hold in record['verdict']['holds'] if hold['unit'] is None]
+    if record['verdict']['decision'] == 'DEFERRED':
+        lines += ['', 'Green on purpose: no unit is ELIGIBLE and a run is in flight for the deferred units above. Nothing was '
+                      'started for them and they were not decided; the next evaluation decides them.']
     if record['verdict']['decision'] == 'STRUCTURAL_ONLY':
         lines += ['', 'Green on purpose: no unit is ELIGIBLE and the only HOLDs are the known structural blocks above '
                       f"({', '.join(STRUCTURAL_CODES)}). This is not NO_CHANGE for those units."]
@@ -1073,6 +1316,8 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
                           help='the clock deadline of the whole evaluation: the record is written (HOLD) before the step times out')
     evaluate.add_argument('--max-baseline-age-days', type=int, default=DEFAULT_MAX_BASELINE_AGE_DAYS,
                           help='a baseline older than this is flagged in the record (records are kept 90 days)')
+    evaluate.add_argument('--max-in-flight-minutes', type=int, default=DEFAULT_MAX_IN_FLIGHT_MINUTES,
+                          help='a run in flight older than this is a red HOLD (CYCLE_STUCK); younger, the unit is DEFERRED')
     evaluate.add_argument('--max-active-units', type=int, default=retry.DEFAULT_LIMITS.max_active_units)
     arguments = parser.parse_args(argv)
     try:
@@ -1121,12 +1366,20 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
     if state.get('missed_slots'):
         print(f"::warning::{state['missed_slots']} scheduled slot(s) passed since the last concluded evaluation", flush=True)
     if verdict['decision'] == 'HOLD':
-        print('::error::evaluation HOLD: ' + ', '.join(sorted({hold['code'] for hold in verdict['indeterminate']})),
-              file=sys.stderr)
+        print('::error::evaluation HOLD: ' + ', '.join(sorted({
+            hold['code'] if 'pair_code' not in hold else f"{hold['code']} ({hold['unit']} {hold['pair_code']})"
+            for hold in verdict['indeterminate']})), file=sys.stderr)
         return 3
+    if verdict['deferred']:
+        print('::notice::deferred, a run is in flight: ' + ', '.join(
+            sorted(f"{item['unit']} {item['code']}" for item in verdict['deferred'])), flush=True)
     if verdict['structural']:
         print('::notice::structural blocks, no effect: ' + ', '.join(
             sorted(f"{hold['unit']} {hold['code']}" for hold in verdict['structural'])), flush=True)
+    if verdict['structural_cleared']:
+        print('::notice::structural block cleared, remove the pair from ' + STRUCTURAL_PATH + ': ' + ', '.join(
+            sorted(f"{item['unit']} {item['code']} -> {item['now']} {item['now_code']}" for item in verdict['structural_cleared'])),
+              flush=True)
     if verdict['baselines_aging']:
         print(f"::warning::baseline older than {params['max_baseline_age_days']} days (the record expires at "
               f"{RETENTION_DAYS}): " + ', '.join(f"{item['unit']} {item['baseline_age_days']}d" for item in verdict['baselines_aging']),

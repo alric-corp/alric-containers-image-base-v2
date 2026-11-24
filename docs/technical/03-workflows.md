@@ -627,40 +627,80 @@ definição da base de uma unidade no plano: os fatos materiais (`cycle_facts.ma
 `NO_CHANGE`; diferente, `ELIGIBLE` com `SOURCE_CHANGED`, `COMPONENTS_CHANGED`, `REEVALUATION_CHANGED` ou `POLICY_CHANGED`.
 Sem linha de base, ou qualquer leitura que não se prova, é `HOLD`.
 
-**A linha de base e a sua idade (corte 3c-1b).** Os registros `cycle-dev-record-*` ficam 90 dias, e uma unidade que não muda
-perde a sua linha de base. O avaliador distingue dois casos, ambos `HOLD` **estrutural** (sem efeito, nunca `ELIGIBLE`, nunca
-`NO_CHANGE`): `NO_BASELINE` (nenhum ciclo da unidade jamais listado) e `BASELINE_EXPIRED` (o ciclo mais novo da unidade está
-listado e o artifact do registro está `expired`: houve uma linha de base e nada legível restou; o registro traz
-`baseline_age_days` e `retention_days`). Um artifact que não está listado, que se repete ou cujo `expired` não é booleano
-continua `CYCLE_RECORD_NOT_READ` (indeterminado, run vermelho). Uma linha de base ainda legível mais velha que
-`--max-baseline-age-days` (padrão 80, de 1 a 89) é **sinalizada** (`baseline_age_days` e `baseline_aging` na unidade,
-`baselines_aging` no veredito, um `::warning::` no log) e a unidade é decidida como sempre; a sinalização não decide nada.
-**O que uma unidade sem linha de base pode fazer (por exemplo, virar `ELIGIBLE` para criar a primeira) é decisão do Owner**,
+**A linha de base e a sua idade (cortes 3c-1b e 3c-1c).** Os registros `cycle-dev-record-*` ficam 90 dias, e uma unidade que
+não muda perde a sua linha de base. **O que a documentação do GitHub diz (fato):** "By default, GitHub stores build logs and
+artifacts for 90 days" (artifacts e logs; em organização, "retained for 90 days before they are automatically deleted"); o
+esquema REST do artifact tem `expired` (booleano) e `expires_at`, e a página de retenção manda ler `expires_at` para saber a data
+em que o artifact "is scheduled to be deleted"; a documentação **não diz** o que o `expired` significa além do esquema, **nem**
+se um artifact vencido continua nas listagens (as duas listagens só dizem "Lists all artifacts"); runs de workflow seguem a
+retenção da organização a partir de 1º de outubro de 2026 (antes, mais de 400 dias), e "when a workflow run is deleted all
+artifacts associated with the run are also deleted". **O que os dados reais mostram:** os artifacts deste repositório vencem 90
+dias depois de criados (`expires_at` menos `created_at`) e nenhum dos 206 listados está `expired: true`; os runs de ciclo reais
+têm um dia. **O que isso não prova:** que um artifact vencido continue listado com `expired: true` aos 90 dias. Por isso o
+avaliador decide só pelo que as listagens provam. Uma unidade sem registro `COMPLETE` legível é `NO_BASELINE` (estrutural), **a
+menos que** a listagem de runs de `cycle-dev.yml` tenha um run `COMPLETE`-candidato da unidade (concluído em `success`: um ciclo
+que não completou nunca conclui assim) que perdeu o registro: o artifact dele está listado com `expired` **exatamente** `true`,
+ou o run tem a idade da retenção (90 dias) e o artifact dele não está listado. Então é `BASELINE_EXPIRED` (estrutural), com a
+idade desse run (`baseline_age_days`), `retention_days` e a evidência (`ARTIFACT_EXPIRED_FLAG` ou `RUN_OLDER_THAN_RETENTION`);
+nenhum registro é baixado. Um run que nem aparece mais na listagem (a retenção do run também venceu) não é visto, e o estado
+honesto é `NO_BASELINE`. Um run mais novo que a retenção sem o artifact, uma resposta de artifacts ilegível, um artifact repetido
+ou com `expired` que não é booleano continuam `CYCLE_RECORD_NOT_READ` (indeterminado, run vermelho). Uma linha de base ainda
+legível mais velha que `--max-baseline-age-days` (padrão 80, de 1 a 89) é **sinalizada** (`baseline_age_days` e `baseline_aging`
+na unidade, `baselines_aging` no veredito, um `::warning::` no log) e a unidade é decidida como sempre; a sinalização não decide
+nada. **O que uma unidade sem linha de base pode fazer (por exemplo, virar `ELIGIBLE` para criar a primeira) é decisão do Owner**,
 não do script.
 
-**Uma decisão por unidade, três valores.** `NO_CHANGE` (nada que a unidade usa mudou desde o último ciclo completo: sem build,
+**A tabela dos bloqueios estruturais, por par (corte 3c-1c).** `NO_BASELINE`, `BASELINE_EXPIRED` e `ROUTE_GATE_REFUSED` só são
+estruturais (verde, sem efeito) para os **pares (unidade, código) conhecidos**, numa tabela fechada, versionada e revisável em PR:
+`pipeline/cycle-schedule-structural.json` (fora de `policies/`, que é um conjunto fechado). Hoje: `NO_BASELINE` para go1-25,
+go1-26, java21, java25, nodejs24 e python3-14; `ROUTE_GATE_REFUSED` para dotnet10 e nodejs22 (o estado lido no run 45316504262 e
+conferido por GET: os sete runs de `cycle-dev.yml` são todos da python3-13). Um par fora da tabela (uma unidade nova, ou uma
+linha de base que venceu) é `HOLD` indeterminado `STRUCTURAL_PAIR_UNKNOWN`, com o par (`pair_code`): run **vermelho**, para uma
+pessoa olhar e, se for o caso, acrescentar o par por PR. Uma tabela ausente, ilegível, com chave duplicada ou fora da forma
+fechada (chaves exatas, código da lista fechada, pares únicos e em ordem) é `HOLD` `STRUCTURAL_TABLE_NOT_READ`, e nada é estrutural.
+Um par da tabela cuja unidade passou do bloqueio é informado (`structural_cleared`, e um `::notice::` pedindo para tirar o par),
+sem erro; os pares de unidades que o run não avaliou ficam à parte (`structural_not_evaluated`). A tabela e o sha256 dela entram no
+registro (`structural_table`); um teste fixa o conteúdo e o hash, de modo que qualquer edição da tabela é uma edição revisada.
+
+**Uma decisão por unidade, quatro valores.** `NO_CHANGE` (nada que a unidade usa mudou desde o último ciclo completo: sem build,
 sem promoção; o registro diz o que isso prova e o que não prova); `ELIGIBLE` (com a razão e a chave de deduplicação
 `unidade + versão + janela`: a versão é o hash da base na cabeça, a janela é a fatia de `--window-hours` (24) horas UTC);
-`HOLD` (com código e dados). Saída 0 para o veredito `ELIGIBLE`, `STRUCTURAL_ONLY` e `NO_CHANGE`, 3 para `HOLD`, 2 para uso errado.
+`DEFERRED` (adiada: há um run vivo, nada se decide e nada começa; ver abaixo); `HOLD` (com código e dados). Saída 0 para o
+veredito `ELIGIBLE`, `DEFERRED`, `STRUCTURAL_ONLY` e `NO_CHANGE`, 3 para `HOLD`, 2 para uso errado.
 
-**O veredito do run, quatro valores (corte 3c-1b).** Um run que fica vermelho todo dia por razões que todos conhecem esconde o
-dia em que algo real acontece; por isso o registro e a saída do processo separam três coisas. `ELIGIBLE`: há unidade
-`ELIGIBLE` e nada indeterminado; o registro as lista em `eligible` e é nelas que o 3c-3 agirá. `STRUCTURAL_ONLY`: nenhuma
-unidade `ELIGIBLE` e todo `HOLD` é um **bloqueio estrutural conhecido**, de uma lista fechada, declarada no script e testada
-(`STRUCTURAL_CODES`: `NO_BASELINE`, `BASELINE_EXPIRED`, `ROUTE_GATE_REFUSED`); eles são listados em `structural`, só informam e não têm efeito
+**O ciclo em andamento é adiado, não vermelho (corte 3c-1c).** Com um relógio que começa ciclos, um ciclo vivo é o estado
+**normal**. A unidade com um ciclo em andamento (`CYCLE_IN_FLIGHT`) e a que *seria* `ELIGIBLE` enquanto há um run vivo no grupo do
+destino (`ACTIVE_RUN`) ficam `DEFERRED`: run **verde**, o registro traz o run, o estado e a idade (`age_minutes`, `limit_minutes`), e
+a unidade **nunca** é `ELIGIBLE` (não dispara, não tem razão nem chave de deduplicação; `would_be_eligible_for` guarda o que
+seria). Não esconde nada: um run vivo mais velho que `--max-in-flight-minutes` (padrão **680**, de 360 a 1380) é `HOLD`
+indeterminado vermelho, `CYCLE_STUCK` (ciclo da unidade) ou `ACTIVE_RUN_STUCK` (run no destino); a idade de um run no destino não
+vem da listagem de runs ativos, e é lida por GET do run (`ACTIVE_RUNS_NOT_READ`, vermelho, se não for lida). **Por que 680:** o ciclo
+tem o orçamento de 340 minutos (`DEADLINE_MINUTES` do runner) e o job é morto pelo GitHub em 355 (`timeout-minutes` de `cycle-dev.yml`,
+que um teste lê); o dobro do orçamento dá folga para a espera na fila (que conta desde a criação do run) e fica dentro das 24 h entre
+duas avaliações, de modo que um ciclo preso é vermelho na avaliação seguinte; abaixo de 355 um ciclo são seria apontado, e o limite
+inferior (360) recusa isso. `UNIT_OPEN_HOLD` continua `HOLD` vermelho: alguém tem de retomar.
+
+**O veredito do run, cinco valores (cortes 3c-1b e 3c-1c).** Um run que fica vermelho todo dia por razões que todos conhecem esconde o
+dia em que algo real acontece; por isso o registro e a saída do processo separam as coisas. `ELIGIBLE`: há unidade
+`ELIGIBLE` e nada indeterminado; o registro as lista em `eligible` e é nelas que o 3c-3 agirá. `DEFERRED`: nenhuma unidade
+`ELIGIBLE`, nada indeterminado e ao menos uma unidade adiada por um run vivo (`deferred`); run verde, e não é `NO_CHANGE` nem
+`ELIGIBLE`. `STRUCTURAL_ONLY`: nenhuma unidade `ELIGIBLE` ou adiada e todo `HOLD` é um **bloqueio estrutural conhecido**: um par
+(unidade, código) da tabela (acima; os códigos são da lista fechada `STRUCTURAL_CODES`: `NO_BASELINE`, `BASELINE_EXPIRED`,
+`ROUTE_GATE_REFUSED`); eles são listados em `structural`, só informam e não têm efeito
 algum; o run fica **verde** e o registro diz que isso **não** é `NO_CHANGE` (as unidades listadas não foram decididas).
 `NO_CHANGE`: toda unidade provada sem mudança; nunca presumido. `HOLD`: qualquer **falha indeterminada** (`indeterminate`):
 leitura não provada, resposta ambígua ou truncada, API fora, histórico ambíguo, `develop` movida, CI que não está verde,
 orçamento estourado, e o `HOLD` de unidade cujo código não está na lista (ciclo em andamento ou `HOLD` aberto, por exemplo).
-Ele vence todos os outros, o `ELIGIBLE` inclusive (que continua nomeado em `eligible`); saída 3, run vermelho, e o
-`::error::` nomeia só o que o deixou vermelho. Um código estrutural dentro de uma verificação da avaliação (não de uma
+Ele vence todos os outros, o `ELIGIBLE` inclusive (que continua nomeado em `eligible`, e **não é acionável**: o registro
+traz `eligible_not_actionable` com essas unidades, porque o 3c-3 só age quando a decisão do veredito é `ELIGIBLE`); saída 3, run
+vermelho, e o `::error::` nomeia só o que o deixou vermelho. Um código estrutural dentro de uma verificação da avaliação (não de uma
 unidade) não é estrutural. O `does_not_prove` do veredito diz que `STRUCTURAL_ONLY` não é `NO_CHANGE` e que um run verde não
 é "nada a fazer".
 
 **Verificações da unidade, nesta ordem, cada uma com código próprio.** `UNIT_NOT_IN_CATALOG`; elegibilidade pela política
 (`POLICY_DISABLED`, `UNIT_NOT_IN_POLICY`, `POLICY_NOT_READ`); o gate de rota da #216 (`route_select.classify`, chamado como
 está: `ROUTE_GATE_REFUSED`; a declaração opcional de origens vem de `--origins`, e sem ela uma unidade de rota alternativa dá
-`HOLD`); ciclo em andamento (`CYCLE_IN_FLIGHT`); `HOLD` aberto da unidade (`UNIT_OPEN_HOLD`, com a janela, o estágio, o
+`HOLD`); ciclo em andamento (`CYCLE_IN_FLIGHT`, adiada; `CYCLE_STUCK` se passou do limite); `HOLD` aberto da unidade (`UNIT_OPEN_HOLD`, com a janela, o estágio, o
 código e as tentativas usadas; o avaliador **nunca** reexecuta um ciclo parado: RETRY, REMEDIATE e a retomada continuam
 da política da #243 e do `resume_run`); leitura dos registros (`CYCLE_HISTORY_NOT_READ`, `CYCLE_HISTORY_AMBIGUOUS`,
 `CYCLE_RECORD_NOT_READ`, `CYCLE_RECORD_INVALID`); leitura dos fatos (`FACTS_NOT_READ`) e `NO_BASELINE`; e, para a que seria
@@ -670,7 +710,8 @@ retomada recusada (`stage: resume`, sem estágios) não conta: nada rodou.
 **Verificações da avaliação, que seguram toda unidade `ELIGIBLE` (um `NO_CHANGE` fica `NO_CHANGE`).** A cabeça de `develop`
 é a esperada (`DEVELOP_MOVED`, `DEVELOP_NOT_READ`: estas duas encerram a avaliação, tudo é `HOLD`); o CI do push dessa cabeça
 está verde (`DEVELOP_CI_ABSENT`, `_RUNNING`, `_NOT_GREEN`, `_NOT_READ`); nenhum run ativo dos workflows que escrevem no destino
-nem do ciclo, a mesma noção de destino do runner (`ACTIVE_RUN`, `ACTIVE_RUNS_NOT_READ`, `WORKFLOWS_NOT_READ`); o orçamento:
+nem do ciclo, a mesma noção de destino do runner (`ACTIVE_RUN`: a unidade que seria `ELIGIBLE` fica adiada; `ACTIVE_RUN_STUCK`,
+`ACTIVE_RUNS_NOT_READ`, `WORKFLOWS_NOT_READ`: `HOLD`); o orçamento:
 unidades por avaliação (`BUDGET_UNITS`, encerra a avaliação), runs de ciclo nas últimas 24 horas (`BUDGET_CYCLE_RUNS`),
 requisições GET da API (`BUDGET_REQUESTS`; os downloads de artifact não entram na conta) e unidades que um início posterior pode processar de uma vez, `max_active_units` da #235
 (`BUDGET_ACTIVE_UNITS`); o histórico das avaliações (`SCHEDULE_HISTORY_NOT_READ`). Uma falha de execução do próprio avaliador
@@ -681,9 +722,13 @@ registro. O script tem o **seu** prazo (`--deadline-seconds`, padrão 600, no m�
 nenhuma leitura, download ou chamada da CLI do catálogo é feita (todas falham na hora, e nenhuma camada que transforma uma
 leitura recusada em `HOLD` de unidade consegue escondê-lo), a avaliação termina logo e o registro é gravado com o `HOLD`
 `EVALUATION_DEADLINE` (`gates.deadline` traz o prazo e o tempo gasto; a unidade que não foi decidida vira `HOLD`, e um
-`NO_CHANGE` ou `ELIGIBLE` decidido por uma avaliação que não terminou não é confiado) e saída 3. Uma leitura que já estava em
-andamento não é interrompida e tem o seu próprio limite (60 s por chamada do leitor e do download, 120 s a CLI do catálogo): o
-prazo mais a leitura mais longa em voo (`OVERSHOOT_SECONDS`) e um minuto para gravar ficam dentro do passo (o teste confere). Uma
+`NO_CHANGE` ou `ELIGIBLE` decidido por uma avaliação que não terminou não é confiado) e saída 3. Cada leitura tem um **prazo total** (corte 3c-1c): o
+`timeout` do cliente HTTP é por operação de soquete (conectar, cada recebimento), então um servidor que manda um byte de vez em
+quando manteria uma leitura viva para sempre; uma leitura do leitor tem `READ_SECONDS` (60) no total e um download de artifact
+`DOWNLOAD_SECONDS` (120), e nenhuma recebe mais do que sobra do prazo global (`Deadline.allowance`). A leitura que estoura é
+abandonada (`ReadTimeout`, a resposta tardia é descartada) e é uma leitura não provada, que as camadas de cima viram `HOLD`; quando foi o
+prazo global que a limitou, o registro diz `EVALUATION_DEADLINE`. Só a CLI do catálogo (120 s, um subprocesso) ainda pode estar em
+voo no prazo: o prazo mais essa leitura (`OVERSHOOT_SECONDS`) e um minuto para gravar ficam dentro do passo (o teste confere). Uma
 decisão cujas leituras todas terminaram vale, mesmo que a última tenha passado do prazo: o prazo só recusa leituras. Na rede
 de segurança do topo, um erro que nada tratou é impresso com o traceback (não é engolido), o registro é gravado com `HOLD`
 `UNEXPECTED_ERROR` e só o **tipo** do erro, e a saída é 3.
@@ -716,7 +761,9 @@ recuperável**; a causa é uma **hipótese** (leitura transitória logo depois d
 devolve `DESTINATION_UNKNOWN` ou `DESTINATION_BUSY` (nada foi enviado), espera 10 s e chama o adaptador de novo, no máximo 3 vezes e
 dentro do prazo do ciclo; cada chamada lê o grupo outra vez e **só despacha se ele estiver livre**: um run vivo nunca recebe um
 despacho por cima. Ainda não livre depois das esperas, o `HOLD` é o mesmo, sem despacho, agora com `evidence.destination`
-(esperas e, por leitura, o que cada listagem respondeu: status HTTP, `total_count`, linhas e runs sem workflow); livre depois de uma espera,
+(esperas e, por leitura, o que cada listagem respondeu: status HTTP, `total_count`, linhas e runs sem workflow, a hora da leitura
+(`at`, UTC) e, quando vieram, os números `remaining` e `reset` do limite de taxa dessa resposta, só números: o `RateReader` do runner
+guarda os dois cabeçalhos `x-ratelimit-*` sem mudar nada do adaptador); livre depois de uma espera,
 o registro traz `destination_waits`. Se a ocorrência seguinte mostrar um run vivo legítimo, ele aparece nessa evidência e o
 `HOLD` continua.
 
