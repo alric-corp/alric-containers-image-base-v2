@@ -616,8 +616,8 @@ class CiHostedStepsTests(unittest.TestCase):
         steps = dict(self.steps)
         architecture = steps[self.ARCHITECTURE]
         self.assertIn('ci_shard.py" run', architecture)
-        self.assertIn('--suite architecture --shard 1/1 --receipt "$receipt"', architecture)
-        self.assertIn('ci_shard.py" emit --receipt "$receipt" --output "$GITHUB_OUTPUT"', architecture)
+        self.assertIn('--suite architecture --shard 1/1 --result "$receipt"', architecture)
+        self.assertIn('ci_shard.py" emit --result "$receipt" --output "$GITHUB_OUTPUT"', architecture)
         for package in self.packages:
             name = self._step_name(package)
             suite = self._suite(package)
