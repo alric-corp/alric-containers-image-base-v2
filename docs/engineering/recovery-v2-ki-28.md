@@ -15,11 +15,13 @@ entrega.
 **Base.** `83b0be2fb352175082756dbd8e08008e26e3ab03`, a ponta da correção da
 KI-25 (#40). As citações resolvem por objeto Git nesse SHA.
 
-**Emenda de 2026-11-24 (HOM).** O §9 novo acrescenta a janela de recovery de HOM (três
+**Emenda de 2026-11-24 (HOM).** O §9 novo acrescenta a janela de retenção de HOM (três
 releases por repositório, RD-06(b)) e os requisitos de retenção que o recovery exige
-(RD-02(b), prazo de 90 dias aprovado pelo Owner em 2026-11-24, D59, com a expiração fail-closed até os mecanismos estarem provados). Onde o texto abaixo diz que a
-janela de recovery ainda será fixada pela KI-28, ou supõe que o recibo existe para
-sempre, está **superado por §9**; o texto anterior fica como escrito.
+(RD-02(b), prazo de 90 dias aprovado pelo Owner em 2026-11-24, D59, com a expiração fail-closed até os mecanismos estarem provados). Onde o texto abaixo supõe que o
+recibo existe para sempre, está **superado por §9**; o texto anterior fica como escrito. A
+**janela de execução** do recovery (identidade, role, janela e executor) continua
+pendência nominal (§5.2) e **não** muda: este documento nunca disse que fixaria a janela
+de retenção (essa frase é da KI-41, RT-16 e RD-06).
 
 ## 1. Alvo, motivo e autoridade do recovery
 
@@ -382,7 +384,7 @@ Codex e decidido pelo owner.
 | — | Forma do vínculo de ambiente da interface G6 (a) por chamada vs. (b) instância | pendente (`[OWNER]`/integrador, na KI-25) | KI-25 §4.3.1 |
 | — | Revisor humano em HOM (D8/DEC-16), pré-condição de HOM/recovery | pendente | KI-25 §4.1/§4.2; roadmap R3 |
 | — | Identidade, role, janela e executor do recovery | pendência nominal (fora desta entrega; KI-31 = `RECOVER` indisponível) | Issue #43; pedido |
-| RD-06(b) | Janela de recovery de HOM: três releases por repositório | **decidida** pelo Owner em 2026-11-24 `[OWNER]` | #41, 7122082119; §9.1 |
+| RD-06(b) | Janela de **retenção** de HOM: três releases por repositório (distinta da janela de **execução** do recovery, da linha de identidade, role, janela e executor acima, que segue pendência nominal) | **decidida** pelo Owner em 2026-11-24 `[OWNER]`, confirmada na D59 | #41, 7122082119; #36, 7131656216; §9.1 |
 | RD-02(b) | Prazo de 90 dias dos registros S3 de HOM | **aprovado pelo Owner em 2026-11-24 (D59)** `[OWNER]`; expiração fail-closed até os mecanismos do §9 estarem provados | #41, 7122082119; #36, 7131656216; §9.1 |
 
 Converter qualquer linha acima em aceite **não** é objeto desta análise (Issue #43
@@ -485,19 +487,19 @@ campos do Project (Issue #43 §5; pedido, "Fora do escopo").
 | LC-15/37/38/39, A2-15/16, LC-40 | `catalogo-cenarios-falha.md` |
 | R4 recovery; M2-06→M2-07; P1–P3 | `roadmap-v2.md` |
 | DEC-17 P1–P3 pendente | `backlog-v2-20261031T0338Z/DEC-17` |
-| Janela de HOM, retenção de registros S3 e closure ECR (emenda 2026-11-24) | `contrato-ambiente-aws-cl-10.md` §14; `contrato-registry-ecr-cl-13.md` §15; #41, comentário 7122082119 |
+| Janela de retenção de HOM, retenção de registros S3 e closure ECR (emenda 2026-11-24) | `contrato-ambiente-aws-cl-10.md` §14; `contrato-registry-ecr-cl-13.md` §15; #41, comentário 7122082119 |
 
-## 9. Emenda de 2026-11-24 — retenção e janela de recovery da fundação HOM
+## 9. Emenda de 2026-11-24 — retenção da fundação HOM e o que o recovery exige dela
 
 Esta seção **acrescenta**. Nenhum texto anterior foi apagado. As marcas são as do início do documento: `[OWNER]` decisão nominal do Owner; `[P]` proposta; `[A]` adiado. Continua sendo análise e contrato de requisito: **não implementa, não executa, não autoriza AWS** e não escolhe o mecanismo, que é da implementação (a infraestrutura na #41, a promoção e o recovery na #42).
 
 **Fonte.** Decisões do Owner de 2026-11-24 (RD-02(b), RD-06(b), RD-07(a), RD-08(a)), transcritas pela coordenação na #41, comentário 7122082119; pontos de emenda do Codex, 7123062986 e 7123063019. O detalhe de S3 está na CL-10 §14 e o de ECR na CL-13 §15; este §9 diz o que o **recovery** exige deles.
 
-### 9.1 A janela de recovery de HOM `[OWNER]`
+### 9.1 A janela de retenção de HOM `[OWNER]`
 
-A janela é de **três releases por repositório**: a que tem a tag `stable` e as duas promovidas com sucesso imediatamente anteriores (RD-06(b)). Isso **supera** as frases deste documento e da KI-41 (RT-16) que deixavam a janela para a KI-28 fixar. A garantia do Owner é "recovery dentro da janela de retenção aprovada": fora da janela, o recovery é **recusado com causa nomeada**, nunca reconstruído em silêncio (LC-38 já bloqueia bytes expirados).
+Há duas janelas distintas, e este §9 trata só da primeira. A **janela de retenção** (decidida, RD-06(b)) é de **três releases por repositório**: a que tem a tag `stable` e as duas promovidas com sucesso imediatamente anteriores. Ela **supera** as frases da KI-41 (RT-16 e RD-06) que deixavam a janela de retenção para a KI-28 fixar; este documento nunca disse isso. A **janela de execução** do recovery (identidade, role, janela e executor) continua **pendência nominal** (§5.2; KI-31 mantém `RECOVER` indisponível) e não é fixada aqui. A garantia do Owner é "recovery dentro da janela de retenção aprovada": fora da janela de retenção, o recovery é **recusado com causa nomeada**, nunca reconstruído em silêncio (LC-38 já bloqueia bytes expirados).
 
-O prazo de **90 dias** dos registros S3 foi **aprovado pelo Owner em 2026-11-24 (D59)** `[OWNER]`, que também confirmou a RD-02(b), a RD-06(b), a RD-07(a) e a RD-08(a). A expiração continua **fail-closed**: nenhuma expiração é habilitada até os mecanismos que preservam `op_id`, veto `FAILED`, registros das releases retidas e closure OCI (§9.2 a §9.4) existirem e estarem provados. A janela de três releases vale como requisito sem depender do prazo.
+O prazo de **90 dias** dos registros S3 foi **aprovado pelo Owner em 2026-11-24 (D59)** `[OWNER]`, que também confirmou a RD-02(b), a RD-06(b), a RD-07(a) e a RD-08(a). A expiração continua **fail-closed**: nenhuma expiração é habilitada até os mecanismos que preservam `op_id`, veto `FAILED`, registros das releases retidas e closure OCI (§9.2 a §9.4) existirem e estarem provados. A janela de retenção de três releases vale como requisito sem depender do prazo.
 
 ### 9.2 `op_id` e veto `FAILED` têm de ser duráveis `[OWNER]` (requisito) / mecanismo em aberto
 
@@ -511,19 +513,19 @@ O §2.1 e o §3.3 descrevem o veto `FAILED` e o `op_id` como efeito de o recibo 
 
 ### 9.3 Registros que o recovery lê antes de expirar `[OWNER]` (requisito)
 
-Para cada release da janela, o recovery precisa, no mínimo, do recibo `PROMOTED` de cada unidade (A2-16), da aprovação, do plano de cópia e das evidências obrigatórias. Idade isolada não os preserva. Vale o **sinal de elegibilidade** da CL-10 §14.5: escrito e lido de volta pela promoção, só depois de a release sair da janela das três; **sinal ausente, ilegível ou inconsistente é fail-closed e nada expira**. O recovery lê o mesmo sinal e **recusa** o alvo cujos registros obrigatórios faltem, com causa nomeada.
+Para cada release da janela de retenção, o recovery precisa, no mínimo, do recibo `PROMOTED` de cada unidade (A2-16), da aprovação, do plano de cópia e das evidências obrigatórias. Idade isolada não os preserva. Vale o **sinal de elegibilidade** da CL-10 §14.5: escrito e lido de volta pela promoção, só depois de a release sair da janela de retenção das três; **sinal ausente, ilegível ou inconsistente é fail-closed e nada expira**. O recovery lê o mesmo sinal e **recusa** o alvo cujos registros obrigatórios faltem, com causa nomeada.
 
 Ficam fora da lifecycle, e portanto sempre disponíveis ao recovery: `v2/HOM/state/` (estado corrente e `promotion-lock.json`) e o bucket do Terraform State.
 
-### 9.4 Closure ECR de cada release da janela `[OWNER]` (requisito)
+### 9.4 Closure ECR de cada release da janela de retenção `[OWNER]` (requisito)
 
 O recovery de uma release lê a closure **inteira**: índice multi-arquitetura, filhos `amd64` e `arm64`, assinaturas, SBOM, attestations e todos os referrers (CL-13 §15.4, C-2). Closure incompleta, marca ausente ou inconsistente: o recovery é recusado e a closure é tratada como retida (C-7). A tag `stable` continua a única autoridade da release ativa; a marca de retenção não é autoridade (C-5).
 
 ### 9.5 Aceitação do recovery
 
-1. Dentro da janela: recovery da **segunda e da terceira** release, com recibo, aprovação, plano de cópia, evidências e closure completos, tem o plano aceito.
-2. Fora da janela (a quarta): o plano é recusado com causa nomeada, sem escrita.
-3. Sinal de elegibilidade ausente ou corrompido: nada expirou, e o plano de uma release da janela continua possível; se um registro obrigatório faltar, o plano é recusado.
+1. Dentro da janela de retenção: recovery da **segunda e da terceira** release, com recibo, aprovação, plano de cópia, evidências e closure completos, tem o plano aceito.
+2. Fora da janela de retenção (a quarta): o plano é recusado com causa nomeada, sem escrita.
+3. Sinal de elegibilidade ausente ou corrompido: nada expirou, e o plano de uma release da janela de retenção continua possível; se um registro obrigatório faltar, o plano é recusado.
 4. Um recibo expirado e coberto pelo §9.2 **não reabre** o `op_id` nem a release `FAILED`.
 5. Mutante: remover o registro durável, o sinal ou a leitura da closure completa faz o teste falhar.
 
@@ -533,6 +535,6 @@ O recovery de uma release lê a closure **inteira**: índice multi-arquitetura, 
 
 ### 9.7 Conflitos reconciliados
 
-- **KI-28 × RD-06(b):** a janela de recovery deixa de ser pendência (§9.1).
+- **KI-28 × RD-06(b):** sem conflito. A janela de retenção (decidida) é distinta da janela de execução do recovery (pendência nominal, §5.2). A frase "até a KI-28 fixar a janela" é da KI-41, não deste documento.
 - **KI-28 × RD-02(b):** o veto e o `op_id` deixam de depender só de o recibo existir (§9.2).
 - **D4 e CL-12:** sem conflito (CL-10 §14.10).

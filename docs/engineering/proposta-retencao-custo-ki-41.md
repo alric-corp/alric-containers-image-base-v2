@@ -382,7 +382,7 @@ Cada ficha tem os mesmos campos. Os campos de efeito seguem o critério 1 do Iss
 - **Efeito em custo:** CF-05 em HOM, sem limite: cresce com cada promoção (ND-05).
 - **Decisão:** RD-06.
 - **Teste e read-back:** na extensão HOM, um TF-E1 HOM que exija ausência de lifecycle, ou a regra decidida, e o R-02 HOM.
-- **Emenda 2026-11-24 (superado por §14).** "Nenhuma lifecycle até a KI-28 fixar a janela" e "uma proteção por tag mudaria a CL-13 e a D4" estão superados: RD-06(b) fixa a janela em três releases por repositório, exige marca de retenção que acompanhe a closure inteira e proíbe `countNumber=3` ingênuo; muda a CL-13 (§15), não a D4.
+- **Emenda 2026-11-24 (superado por §14).** "Nenhuma lifecycle até a KI-28 fixar a janela" e "uma proteção por tag mudaria a CL-13 e a D4" estão superados: RD-06(b) fixa a janela de retenção em três releases por repositório, exige marca de retenção que acompanhe a closure inteira e proíbe `countNumber=3` ingênuo; muda a CL-13 (§15), não a D4.
 
 #### RT-17 — HOM, C4, sujeitos e referrers copiados
 
@@ -783,7 +783,7 @@ O contrato fixa o requisito e a aceitação. **Mecanismo a definir pela implemen
 
 - **D4 (build por unidade):** sem conflito; a marca de retenção é da promoção HOM. A frase de RT-16 "mudaria a CL-13 e a D4" fica superada: muda a CL-13.
 - **CL-12 (recorte DEV):** sem conflito; não trata de retenção.
-- **KI-28:** a janela deixa de ser pendência e o veto deixa de depender só de o recibo existir (KI-28 §9).
+- **KI-28:** o veto deixa de depender só de o recibo existir (KI-28 §9.2). A janela de retenção (três releases) é decidida pela RD-06(b) e é distinta da janela de execução do recovery, que segue pendência nominal do KI-28; a frase "até a KI-28 fixar a janela" do RT-16 e do RD-06 é desta proposta e fica superada.
 - **CL-10:** §11 e §12 com nota "superado por §14"; fixtures e tabela de requisitos do §4 (DEV) intactos.
 
 ### 14.4 O que a emenda não faz

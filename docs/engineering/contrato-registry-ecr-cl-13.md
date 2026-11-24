@@ -874,7 +874,7 @@ Esta seção **acrescenta**. Nada do §1 ao §14 foi apagado: as frases que ela 
 
 > RD-06(b), literal: "Manter as três últimas imagens promovidas por repositório image-base HOM (uma stable, duas anteriores para recovery), com expiração automática das excedentes e preservação integral dos manifestos multi-arquitetura, assinaturas, SBOMs, attestations e referrers das releases mantidas. Não aplicar ingenuamente `countNumber=3` sobre todos os manifestos do repositório. A lifecycle deve respeitar a semântica de promoção bem-sucedida e recovery da Factory, não apenas a data de push. Avaliar tags específicas de retenção e lifecycle nativa, preservando a publicação por digest e a autoridade da tag stable."
 
-**Janela de recovery de HOM:** por repositório `image-base-*`, a release que tem a tag `stable` e as **duas** releases promovidas com sucesso imediatamente anteriores. Isso fixa a janela que a KI-41 (RT-16) e a KI-28 deixavam pendente (superado por §15 e por KI-28 §9).
+**Janela de retenção de HOM:** por repositório `image-base-*`, a release que tem a tag `stable` e as **duas** releases promovidas com sucesso imediatamente anteriores. Isso fixa a janela de retenção que a KI-41 (RT-16 e RD-06) deixava pendente (superado por §15). A **janela de execução** do recovery (identidade, role, janela e executor) é pendência nominal do KI-28 e **não** é fixada aqui.
 
 ### 15.3 Por que contagem de manifests e data de push não demonstram a garantia
 
@@ -920,7 +920,7 @@ Antes de qualquer aplicação da lifecycle de HOM, e depois dela nas etapas oper
 
 ### 15.6 Recovery
 
-O recovery de uma release da janela exige a closure completa e os registros obrigatórios (KI-28 §9). Fora da janela, ou com closure incompleta, o recovery é **recusado**. A janela de recovery aprovada é a das três releases; "recovery dentro da janela de retenção aprovada" é garantia do Owner.
+O recovery de uma release da janela de retenção exige a closure completa e os registros obrigatórios (KI-28 §9). Fora da janela de retenção, ou com closure incompleta, o recovery é **recusado**. A janela de retenção aprovada é a das três releases (a janela de execução do recovery segue pendência nominal do KI-28); "recovery dentro da janela de retenção aprovada" é garantia do Owner.
 
 ### 15.7 O que esta emenda não escolhe
 

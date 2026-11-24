@@ -1779,7 +1779,7 @@ A emenda não cria recurso, não muda permissão, não habilita lifecycle e não
 
 - **D4 (build por unidade):** sem conflito. A marca de retenção é escrita pela promoção HOM, depois do build; o build por unidade e a publicação em DEV não mudam.
 - **CL-12 (registros de release, recorte DEV):** sem conflito. O recorte DEV não trata de retenção; `v2/HOM/releases/` fica fora da lifecycle (§14.3).
-- **KI-28 (recovery):** conflito real em dois pontos, resolvidos em KI-28 §9: a janela de recovery de HOM passa a ser as três releases, e o veto `FAILED` e o `op_id` deixam de depender só de o recibo existir.
+- **KI-28 (recovery):** conflito real em **um** ponto, resolvido em KI-28 §9.2: o veto `FAILED` e o `op_id` deixam de depender só de o recibo existir. A janela de retenção (três releases, RD-06(b)) é distinta da janela de execução do recovery, que segue pendência nominal do KI-28 (KI-31); sobre a janela não há conflito com o KI-28.
 - **KI-41:** a proposta fica como histórico; as decisões e as emendas EM-07 e seguintes estão no §14 dela.
 
 ## Anexo A. Fontes e estado de verificação
