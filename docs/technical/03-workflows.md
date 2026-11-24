@@ -26,6 +26,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
 | `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
 | `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates) |
+| `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | não | não (job `verify` só leitura; job `merge`, desligado por padrão, com a PAT `FACTORY_MECHANICAL_UPDATE_PAT`; ver 3.13) |
 
 **Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para seis
 workflows de DEV e de conformidade da tabela (eram sete até a retirada do `approve-dev.yml`, #219)
@@ -590,3 +591,29 @@ imprime o `env:` antes de qualquer máscara. Nenhum texto deste workflow fecha i
 de identidade; é item próprio (o repositório é privado e nada disso vai ao registro).
 
 **Diagnóstico.** `gh run view <id> --log-failed` mostra o `HOLD`; o registro do ciclo diz o estágio, o código e o run.
+
+## 3.13 `mechanical-update.yml`: atualização mecânica de uma receita da rota A (#218, D19-R1, D19-R2; corte 2)
+
+**Propósito.** Decide e, quando ligado, mescla na `develop` o PR que atualiza só a versão e os hashes oficiais de uma
+receita da rota A do Node, sem aprovação humana. Despacho manual de um PR (`pr`); o orquestrador (#179) é o chamador
+futuro. Não usa AWS, `id-token` nem role. Os controles estão em `docs/engineering/integracao-automatica-d19-r1.md`.
+
+**Dois jobs, duas credenciais.**
+
+- `verify` (`contents`, `pull-requests` e `checks` em leitura; nenhum segredo): lê o SHA da `develop` pela API, faz o
+  checkout dele em `trusted/` (o código do gerador, a política e o verificador) e a árvore do PR em `candidate/`, só como
+  dado. Nada de `candidate/` é importado, instalado ou executado, e o gerador (#255) roda de `trusted/` num processo sem
+  token. O verificador devolve ELIGIBLE ou HOLD e copia dois scripts e a política de `trusted/` para um pacote.
+- `merge` (`needs: verify`; `actions` e `contents` em leitura): **sem checkout**. Baixa o pacote e a decisão do mesmo run,
+  confere o hash do pacote que o `verify` escreveu e roda o executor. Só ele vê `FACTORY_MECHANICAL_UPDATE_PAT`, no
+  ambiente de um único passo. Ausente, inválida ou expirada, a credencial resulta em HOLD; nenhuma outra é tentada.
+
+**Desligado por padrão.** O `merge` só roda com a variável de repositório `MECHANICAL_UPDATE_ENABLED` igual a `true`, a
+partir da `develop`, e com a decisão ELIGIBLE. A coordenação não a define.
+
+**Artifacts.** `factory-v2-mechanical-update-decision-r<run>-a<tentativa>` (90 dias): `decision.json` e `decision.sha256`.
+`factory-v2-mechanical-update-bundle-r<run>-a<tentativa>` (90 dias): os dois scripts, a política e a decisão.
+
+**Contrato.** `tests/contracts/test_mechanical_update_workflow.py` prende os gatilhos, as permissões, a ausência de
+segredo no `verify`, a ausência de checkout no `merge`, o uso único da PAT, o pino das ações por SHA e a pasta `candidate`
+só como dado.
