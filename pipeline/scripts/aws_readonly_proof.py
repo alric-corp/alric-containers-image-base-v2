@@ -15,6 +15,13 @@ AWS error, with the identifiers replaced), ERROR (anything else) or NOT_RUN (wit
   registry       ecr DescribeRepositories and DescribeImages of the stable tag of each image repository
 A DENIED probe is a result, not a failure: it is what the role is allowed to do, observed.
 
+The lifecycle read (G-6 of #234, D59 section 2) is also stated on its own, in ``lifecycle_read`` of the report
+and in a line of the summary, as exactly one of: ALLOWED_WITH_CONFIGURATION (the read worked and returned a
+configuration), ALLOWED_NO_CONFIGURATION (the read worked and the bucket has none: NoSuchLifecycleConfiguration),
+DENIED (AccessDenied or its equivalents: the role does not hold s3:GetLifecycleConfiguration, the IAM action of
+the GetBucketLifecycleConfiguration API), or ERROR / NOT_RUN. Only a NoSuchLifecycleConfiguration answer is an
+absence: S3 sends it only to a caller that is allowed to read, so it is evidence of the permission.
+
 Read only, by construction. ``install()`` replaces ``botocore.session.Session.create_client`` so that
 every client of the process, the credential provider included, gets a ``before-call`` handler, first
 among its handlers, that refuses any (service, operation) outside READ_OPERATIONS before the request
@@ -167,15 +174,20 @@ def _error(error, sanitizer):
     meta = response.get('ResponseMetadata') if isinstance(response.get('ResponseMetadata'), dict) else {}
     code, message = detail.get('Code'), detail.get('Message')
     request_id = meta.get('RequestId')
+    action = DENIED_ACTION.search(message) if isinstance(message, str) else None
     return {
         'exception': type(error).__name__,
         'code': code if isinstance(code, str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,64}', code) else None,
         'http_status': meta.get('HTTPStatusCode') if isinstance(meta.get('HTTPStatusCode'), int) else None,
         'request_id': request_id if isinstance(request_id, str) and re.fullmatch(r'[A-Za-z0-9=+/_.-]{1,64}', request_id) else None,
         'message': sanitizer.text(message)[:600] if isinstance(message, str) else None,
+        # The IAM action the service says was not allowed, when its message names one in the closed form.
+        'denied_action': action.group(1) if action else None,
     }
 
 
+DENIED_ACTION = re.compile(r'is not authorized to perform: ([A-Za-z0-9-]{1,32}:[A-Za-z0-9*]{1,64})(?![A-Za-z0-9*])')
+LIFECYCLE_IAM_ACTION = 's3:GetLifecycleConfiguration'   # the IAM action of the GetBucketLifecycleConfiguration API
 DENIED_CODES = frozenset({'AccessDenied', 'AccessDeniedException', 'UnauthorizedOperation', 'Forbidden', '403',
                           'AuthorizationError', 'UnrecognizedClientException'})
 ABSENT_CODES = frozenset({'NoSuchLifecycleConfiguration', 'NoSuchBucketPolicy', 'ImageNotFoundException'})
@@ -390,6 +402,28 @@ def _registry(probe, ecr, account):
                   lambda name=name: ecr.describe_images(registryId=account, repositoryName=name, imageIds=[{'imageTag': 'stable'}]), facts)
 
 
+def lifecycle_read(results):
+    """The statement of the lifecycle read: one closed verdict, never inferred from a missing probe.
+
+    ALLOWED_NO_CONFIGURATION needs the NoSuchLifecycleConfiguration code itself (an absence of another kind,
+    or any other error, is ERROR): S3 answers it only to a caller allowed to read the configuration.
+    """
+    entry = next((item for item in results if item['probe'] == 'bucket-lifecycle'), None)
+    error = (entry or {}).get('error') or {}
+    if entry is None:
+        verdict = 'NOT_RUN'
+    elif entry['outcome'] == 'ALLOWED' and not entry.get('absent'):
+        verdict = 'ALLOWED_WITH_CONFIGURATION'
+    elif entry['outcome'] == 'ALLOWED' and error.get('code') == 'NoSuchLifecycleConfiguration':
+        verdict = 'ALLOWED_NO_CONFIGURATION'
+    elif entry['outcome'] in ('DENIED', 'NOT_RUN'):
+        verdict = entry['outcome']
+    else:
+        verdict = 'ERROR'
+    return {'api_operation': 's3:GetBucketLifecycleConfiguration', 'iam_action': LIFECYCLE_IAM_ACTION, 'verdict': verdict,
+            'error_code': error.get('code'), 'denied_action': error.get('denied_action')}
+
+
 # --- the run ------------------------------------------------------------------------------------
 
 def build_report(clients, config, guard):
@@ -425,7 +459,7 @@ def build_report(clients, config, guard):
         'denied': [f"{item['service']}:{item['operation']}" for item in probe.results if item['outcome'] == 'DENIED'],
         'guard': {'seen': sorted({f'{service}:{operation}' for service, operation in guard.seen}),
                   'refused': sorted({f'{service}:{operation}' for service, operation in guard.refused})},
-        'writes_attempted': 0})
+        'lifecycle_read': lifecycle_read(probe.results), 'writes_attempted': 0})
     return sanitizer.clean(report), sanitizer
 
 
@@ -433,6 +467,7 @@ def summary_text(report):
     lines = ['## AWS read-only proof', '', f"identity matched: {report['identity_matched']}  ",
              f"ALLOWED {report['summary']['ALLOWED']}, DENIED {report['summary']['DENIED']}, "
              f"ERROR {report['summary']['ERROR']}, NOT_RUN {report['summary']['NOT_RUN']}", '',
+             f"bucket lifecycle read ({report['lifecycle_read']['iam_action']}): {report['lifecycle_read']['verdict']}", '',
              '| probe | operation | outcome | detail |', '|---|---|---|---|']
     for item in report['probes']:
         error = item.get('error') or {}

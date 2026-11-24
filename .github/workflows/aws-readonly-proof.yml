@@ -9,6 +9,9 @@
 #   CloudTrail LookupEvents of CreateBucket, PutBucketVersioning, PutBucketPolicy and
 #   DeleteBucketPolicy, the AWS Config recorder (and the bucket history if one records), and the ECR
 #   repositories and their stable tags.
+# The lifecycle read of the records bucket (G-6 of #234) is also stated on its own, in lifecycle_read of
+# the report and in a line of the step summary, as ALLOWED_WITH_CONFIGURATION, ALLOWED_NO_CONFIGURATION
+# (NoSuchLifecycleConfiguration) or DENIED (AccessDenied: the role lacks s3:GetLifecycleConfiguration).
 #
 # Read only because of its code and its tests, not because of IAM (owner decision D-KI33-5 (a): the
 # single role can write). A botocore before-call guard, installed before any client exists, refuses
