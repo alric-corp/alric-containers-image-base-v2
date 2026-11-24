@@ -63,6 +63,7 @@
     {"id": "planning", "env": "DEV", "read_only": true, "status": "sem AWS", "workflows": ["cycle-facts.yml"], "needs": {}},
     {"id": "cycle_orchestration", "env": "DEV", "read_only": true, "status": "sem AWS; so o GITHUB_TOKEN do proprio run com actions: write (despachar e ler runs) e contents: read; os workflows que despacha mantem a role e os gates (#179 corte 1)", "workflows": ["cycle-dev.yml"], "needs": {}},
     {"id": "cycle_schedule_evaluation", "env": "DEV", "read_only": true, "status": "sem AWS; so o GITHUB_TOKEN do proprio run com actions: read e contents: read (le runs, artifacts e conteudo; nao despacha, nao escreve); modo de avaliacao apenas, por despacho manual e pelo gatilho schedule de dois horarios por dia (#179 cortes 3c-1 e 3c-2; D58)", "workflows": ["cycle-schedule.yml"], "needs": {}},
+    {"id": "daily_summary", "env": "DEV", "read_only": true, "status": "sem AWS; so o GITHUB_TOKEN do proprio run com actions: read, contents: read e issues: write (le runs, o artifact da deteccao e os comentarios; escreve um unico comentario no item pai; nao despacha nem altera nada mais); so por despacho manual (#220, D49)", "workflows": ["resumo-diario.yml"], "needs": {}},
     {"id": "pr_creation", "env": "DEV", "read_only": true, "status": "sem AWS; credencial do GitHub fora desta matriz", "workflows": [], "needs": {}},
     {"id": "independent_verification", "env": "DEV", "read_only": true, "status": "sem AWS", "workflows": ["ci.yml"], "needs": {}},
     {"id": "consumer_smoke", "env": "DEV", "read_only": true, "status": "DEV completo; le o registro do release por S3 GetObject (P-2) e ListBucket (P-1); o X-1 serve tambem a esta funcao (a CL-10 4.7 cita so a assinatura)", "workflows": ["consumer-smoke-dev.yml"],
@@ -109,6 +110,7 @@
     {"file": "ki11-ecr-model-conformance.yml", "function": "conformance_tests", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "promote-dev.yml", "function": "promote_dev", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "release-register-dev.yml", "function": "release_register", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
+    {"file": "resumo-diario.yml", "function": "daily_summary", "triggers": ["workflow_dispatch"], "id_token": false, "assumes_role": false},
     {"file": "sign-dev.yml", "function": "sign", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true}
   ],
   "risks": [
