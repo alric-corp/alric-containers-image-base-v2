@@ -548,7 +548,9 @@ def _daily(expression):
 
 def previous_slot(expression, at):
     """The latest instant (epoch) of the daily cron ``expression`` that is not after ``at``."""
-    day = at // DAY_SECONDS * DAY_SECONDS + _daily(expression)
+    # The clock of a real run is a float (``time.time()``): the day is whole seconds by integer arithmetic, the comparison with
+    # ``at`` stays exact, and the slot is always an int.
+    day = int(at // DAY_SECONDS) * DAY_SECONDS + _daily(expression)
     return day if day <= at else day - DAY_SECONDS
 
 
@@ -557,7 +559,7 @@ def slots_between(after, until, inclusive=False):
     count = 0
     for expression in SCHEDULE_CRONS:
         second = _daily(expression)
-        for day in range(after // DAY_SECONDS, until // DAY_SECONDS + 1):
+        for day in range(int(after // DAY_SECONDS), int(until // DAY_SECONDS) + 1):   # ``range`` takes ints; a float clock is exact below
             slot = day * DAY_SECONDS + second
             if after < slot < until or (inclusive and slot == until):
                 count += 1
@@ -575,6 +577,7 @@ def trigger_of(context, now):
     """What started this evaluation. ``started_at`` is the clock of the evaluator (the GitHub context has no run start): a few
     minutes after the run was created, so ``start_delay_seconds`` can be a little over; the run in the API has the exact start
     and its ``event`` is the independent evidence that the trigger was the schedule."""
+    now = int(now)   # whole seconds: the delay is an int whatever the clock (a real clock is a float)
     slot = slot_of(context, now)
     delay = None if slot is None else now - slot
     return {'event': context.get('event'), 'cron': context.get('cron') if slot is not None else None,
@@ -1348,7 +1351,7 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
         print(f'::error::the evaluation is refused: {error}', file=sys.stderr)
         return 2
     deadline = Deadline(clock, params['deadline_seconds'])
-    now = deadline.started
+    now = int(deadline.started)
     try:   # whatever happens to the evaluation, a record is written: an error is not swallowed, it is the record
         counted = CountingReader(reader if reader is not None else adapter.HttpReader(), params['max_requests'], deadline)
         evaluation = Evaluation(

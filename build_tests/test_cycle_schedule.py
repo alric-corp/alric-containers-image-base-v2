@@ -1257,6 +1257,16 @@ class ScheduleTriggerTests(unittest.TestCase):
                     argv += list(item)
                 code, _, err, sim = runs(self, argv, environ=environ, now=self.at(11, 19))
                 self.assertEqual((code, sim.calls, os.listdir(folder)), (2, [], []), err)
+        with tempfile.TemporaryDirectory() as folder:   # a valid declaration is refused too: the lock, not the loader, says no
+            declaration = Path(folder) / 'origins.json'
+            declaration.write_text(json.dumps(MIRROR), encoding='utf-8')
+            self.assertIn('nodejs22', schedule.route.load_declaration(declaration))
+            with tempfile.TemporaryDirectory() as out:
+                code, _, err, sim = runs(self, arguments(out, '--origins', str(declaration)), environ=environ, now=self.at(11, 19))
+                self.assertEqual((code, sim.calls, os.listdir(out)), (2, [], []))
+                self.assertIn('takes no units, no origin declaration', err)
+                code, _, err, _ = CommandLineTests.run_main(self, NoWriteTests.arguments(self, out, '--origins', str(declaration)))
+                self.assertIn(code, (0, 3), err)                   # a manual dispatch may still declare origins
         for mode in ('', 'run', 'dispatch', 'EVALUATE', 'mutable'):   # the mode is still the one value, on the schedule too
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 argv = arguments(folder)
@@ -1452,6 +1462,136 @@ class ScheduleTriggerTests(unittest.TestCase):
 
 def trigger_of_run(test, cron, now):
     return test.run_schedule(Sim(), now, cron)['trigger']
+
+
+class FloatClockTests(unittest.TestCase):
+    """The clock of a real run is a float (``time.time()``); every instant here has a fraction. The fixed ``NOW`` of the other tests
+    is an int, which is how a TypeError (``range`` of a float) went unseen: toward the slots, the delay and the ages."""
+
+    BASE = NOW - 40 * 60          # 2026-11-24T00:00:00Z
+    FRACTIONS = (0.0, 0.25, 0.5, 0.999999, 1e-06)
+
+    def at(self, hour, minute=0, second=0, fraction=0.0, day=0):
+        return float(self.BASE + day * 86400 + hour * 3600 + minute * 60 + second) + fraction
+
+    def test_previous_slot_takes_a_float_clock_and_answers_an_int_slot(self):
+        for fraction in self.FRACTIONS:
+            for cron, hour in (('17 11 * * *', 11), ('17 23 * * *', 23)):
+                slot = int(self.at(hour, 17))
+                with self.subTest(cron=cron, fraction=fraction):
+                    found = schedule.previous_slot(cron, self.at(hour, 17, fraction=fraction))
+                    self.assertEqual((found, type(found)), (slot, int))
+                    found = schedule.previous_slot(cron, self.at(hour, 18, 20, fraction))
+                    self.assertEqual((found, type(found)), (slot, int))
+                    found = schedule.previous_slot(cron, self.at(hour, 16, 59, fraction))   # before the slot of the day: the day before
+                    self.assertEqual((found, type(found)), (slot - 86400, int))
+        self.assertEqual(schedule.previous_slot('17 11 * * *', self.at(11, 17) - 1e-06), int(self.at(11, 17)) - 86400)
+
+    def test_slots_between_takes_floats_at_both_ends_and_counts_as_it_does_for_ints(self):
+        eleven, twenty3 = self.at(11, 17), self.at(23, 17)
+        for fraction in self.FRACTIONS:
+            with self.subTest(fraction=fraction):
+                self.assertEqual(schedule.slots_between(eleven - 1 + fraction, twenty3 + fraction), 2 if fraction else 1)
+                self.assertEqual(schedule.slots_between(eleven - 1 + fraction, twenty3 + 1 + fraction, True), 2)
+                self.assertEqual(schedule.slots_between(eleven + fraction, eleven + 3600 + fraction), 0)
+                self.assertEqual(schedule.slots_between(eleven - 3600 + fraction, eleven + fraction), 0 if fraction == 0 else 1)
+        # exactly at a slot, with a float: exclusive stays out, inclusive comes in
+        self.assertEqual(schedule.slots_between(eleven - 5.5, eleven), 0)
+        self.assertEqual(schedule.slots_between(eleven - 5.5, eleven, True), 1)
+        self.assertEqual(schedule.slots_between(eleven - 5.5, eleven + 0.5), 1)
+        self.assertEqual(schedule.slots_between(eleven - 5.5, eleven - 0.5, True), 0)         # a second before: not yet
+        self.assertEqual(schedule.slots_between(self.at(0, day=-3) + 0.5, self.at(0) + 0.5), 6)
+
+    def test_the_trigger_of_a_float_clock_has_int_seconds_and_the_right_slot(self):
+        for fraction in self.FRACTIONS:
+            for now, slot, delay, late in ((self.at(11, 17), self.at(11, 17), 0, False), (self.at(11, 22, 20), self.at(11, 17), 320, False),
+                                           (self.at(11, 47), self.at(11, 17), 1800, False), (self.at(11, 47, 1), self.at(11, 17), 1801, True)):
+                with self.subTest(now=now, fraction=fraction):
+                    trigger = schedule.trigger_of(dict(CONTEXT, event='schedule', cron='17 11 * * *'), now + fraction)
+                    self.assertEqual((trigger['start_delay_seconds'], type(trigger['start_delay_seconds']), trigger['late_start']),
+                                     (delay, int, late))
+                    self.assertEqual((trigger['scheduled_slot'], trigger['started_at']), (stamp(slot), stamp(now)))
+        dispatch = schedule.trigger_of(CONTEXT, self.at(11, 17, fraction=0.5))
+        self.assertEqual((dispatch['start_delay_seconds'], dispatch['scheduled_slot'], dispatch['late_start']), (None, None, None))
+
+    def test_missed_slots_with_a_float_clock_for_a_schedule_and_for_a_dispatch(self):
+        for fraction in self.FRACTIONS:
+            for last, now, cron, missed in ((self.at(11, 21), self.at(23, 18, fraction=fraction), '17 23 * * *', 0),
+                                            (self.at(11, 21), self.at(11, 18, fraction=fraction, day=1), '17 11 * * *', 1),
+                                            (self.at(11, 21), self.at(23, 17, fraction=fraction), '17 23 * * *', 0),
+                                            (self.at(11, 21), self.at(23, 16, 59, fraction), '17 23 * * *', 0)):
+                with self.subTest(last=last, now=now):
+                    sim = Sim()
+                    sim.schedule = [{'id': 5, 'status': 'completed', 'conclusion': 'success', 'updated_at': stamp(last)}]
+                    ev = evaluation(sim, now=now, params={'expected_interval_seconds': 720 * 60})
+                    ev.context = dict(CONTEXT, event='schedule', cron=cron)
+                    state = ev.run()['schedule']
+                    self.assertEqual((state['state'], state['missed_slots'], type(state['missed_slots'])), ('OK', missed, int))
+        sim = Sim()
+        sim.schedule = [{'id': 5, 'status': 'completed', 'conclusion': 'success', 'updated_at': stamp(self.at(11, 21, day=-1))}]
+        for now, missed in ((self.at(11, 17, fraction=0.5), 2), (self.at(11, 17), 2), (self.at(11, 16, 59, 0.5), 1)):
+            self.assertEqual(evaluate(sim, now=now)['schedule']['missed_slots'], missed, now)
+
+    def floats_in(self, value, path='record'):
+        if isinstance(value, float):
+            yield path
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                yield from self.floats_in(item, f'{path}.{key}')
+        elif isinstance(value, (list, tuple)):
+            for number, item in enumerate(value):
+                yield from self.floats_in(item, f'{path}[{number}]')
+
+    def test_the_whole_record_has_no_float_with_a_float_clock_ages_and_deferrals_included(self):
+        now = self.at(11, 19, 3, 0.7)
+        sim = Sim()
+        sim.schedule = [{'id': 5, 'status': 'completed', 'conclusion': 'success', 'updated_at': stamp(self.at(0, 5, day=-1))}]
+        sim.add_run(45299999999, 'python3-13', HEAD, status='in_progress', conclusion=None, created=int(now) - 601)   # deferred
+        sim.add_run(45299999998, 'go1-26', HEAD, status='in_progress', conclusion=None, created=int(now) - 700 * 60)   # stuck
+        sim.active = {'in_progress': [{'id': 777, 'path': '.github/workflows/promote-dev.yml', 'status': 'in_progress'}]}
+        ev = evaluation(sim, UNITS, now=now, params={'expected_interval_seconds': 720 * 60})
+        ev.context = dict(CONTEXT, event='schedule', cron='17 11 * * *')
+        record = ev.run()
+        self.assertEqual(list(self.floats_in(record)), [])
+        self.assertNotIn('stop', record['gates'])
+        self.assertEqual((unit_of(record, 'python3-13')['code'], unit_of(record, 'go1-26')['code']), ('CYCLE_IN_FLIGHT', 'CYCLE_STUCK'))
+        self.assertIsInstance(record['trigger']['start_delay_seconds'], int)
+
+    def run_main(self, env, now, last):
+        sim = Sim()
+        sim.schedule = [{'id': 5, 'status': 'completed', 'conclusion': 'success', 'updated_at': stamp(last)}]
+        argv = ['evaluate', '--mode', 'evaluate', '--sha', HEAD, '--units', '', '--cli', 'unused', '--workflows', str(WORKFLOWS),
+                '--root', str(ROOT)]
+        if env['GITHUB_EVENT_NAME'] == 'schedule':
+            argv += ['--expected-interval-minutes', '720']
+        seen, original = [], schedule.Evaluation
+
+        class Spy(original):
+            def __init__(self, **kwargs):
+                seen.append(kwargs['now'])
+                super().__init__(**kwargs)
+
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()), unittest.mock.patch.object(schedule, 'Evaluation', Spy):
+            code = schedule.main(argv + ['--out-dir', folder], environ=env, reader=sim, fetcher=sim, ask=ask, clock=lambda: now)
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text(encoding='utf-8'))
+        self.assertEqual([type(value) for value in seen], [int])        # the evaluation is dated by whole seconds
+        self.assertEqual(seen[0], int(now))
+        return code, record, out.getvalue()
+
+    def test_main_end_to_end_with_a_float_clock_and_a_concluded_evaluation_before(self):
+        for fraction in (0.0, 0.5, 0.999):
+            now = self.at(11, 18, 30, fraction)
+            last = int(self.at(0, 5))
+            for env, missed in ((ENVIRON, 2), (dict(ENVIRON, GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON='17 11 * * *'), 0)):
+                with self.subTest(event=env['GITHUB_EVENT_NAME'], fraction=fraction):
+                    code, record, out = self.run_main(env, now, last)
+                    self.assertNotIn('EVALUATION_ERROR', json.dumps(record))
+                    self.assertNotIn('stop', record['gates'])
+                    self.assertEqual((code, record['verdict']['decision']), (0, 'STRUCTURAL_ONLY'))
+                    self.assertEqual(record['schedule']['missed_slots'], 1 if env['GITHUB_EVENT_NAME'] == 'workflow_dispatch' else 0)
+                    self.assertEqual(list(self.floats_in(record)), [])
+                    self.assertEqual(record['evaluation']['evaluated_at'], stamp(int(now)))
 
 
 class NoWriteTests(unittest.TestCase):
