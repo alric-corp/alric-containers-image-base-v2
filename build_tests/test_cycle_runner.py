@@ -3610,9 +3610,13 @@ class FinopsInTheCycleTests(ResumeCase):
     def test_a_resume_measures_the_whole_cycle_the_earlier_runs_and_the_failed_attempt_included(self):
         github, one = self.failed_cycle()
         failed = one['stages'][-1]['run_id']
+        # the run that is resuming is listed and in progress, as it is while it measures
+        add_run(github, int(self.RESUME_RUN), 'cycle-dev.yml', f"cycle DEV alpha at {SHA} resume {RUN_ID}", SHA, time_text(-60),
+                status='in_progress')
         record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
         self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
         measurement = record['finops']['measurement']
+        self.assertEqual((measurement['complete'], measurement['problems'], measurement['jobs_not_counted']), (True, [], {}))
         runs = set(measurement['by_run'])
         self.assertIn(str(failed), runs)                  # the failed attempt consumed minutes too
         self.assertIn(RUN_ID, runs)                       # the cycle run of the earlier attempt of the cycle
