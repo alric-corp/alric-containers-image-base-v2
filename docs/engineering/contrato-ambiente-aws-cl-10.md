@@ -10,6 +10,7 @@
 | Responsáveis | nesta rodada sem Claude: coordenação pelo Conductor e integração local pelo Kiro Crew (acordo §1/§13, owner 2026-10-24). Kiro implementa Terraform, testes offline e verificador de plano nos 38 caminhos da CO-06 (§13.1, depois da emenda de 2026-11-04); Codex revisa essa parte e seus mutantes. O driver S3 é implementado pelo Kiro e revisado pelo Codex (CL-11; decisão C1 do owner de 2026-10-26, que substitui a atribuição anterior do driver ao Codex com revisão do Kiro). Inventário/read-back seguem a KI-09 e a identidade autorizada; coleta de infraestrutura pelo próprio autor precisa de conferência independente do Codex. Identidades, perfis, decisões do §12 e apply: owner |
 | Gate de aceite | um só, na integração da CO-06 (§13.4), com a revisão independente por componente no SHA exato (Terraform pelo Codex, driver S3 pelo Codex), porque S3, ECR e identidade são operações sensíveis (acordo §1). Defeito material bloqueia; observação editorial vai para o backlog do roadmap §8, sem nova rodada. O apply e o read-back têm critérios próprios (§13.5) |
 | Evidência | Anexo B é histórico e não valida o delta atual. A role operator foi preparada, ajustada e relida em AWS por pedidos específicos do owner, fora da IaC (§5.2.1); os registros locais do Codex comprovam sua configuração, não a assunção real por um workflow. A consolidação offline não autoriza Terraform, conformidade hospedada ou novo gate de implementação |
+| Emenda 2026-11-24 (HOM) | Seção **§14** nova e notas "superado por §14" nos §11 e §12, a partir das decisões do Owner RD-02(b), RD-06(b), RD-07(a) e RD-08(a) (#41, comentário 7122082119) e dos pontos de emenda do Codex (7123062986, 7123063019). Só HOM e só texto: acrescenta, não apaga, não cria recurso nem muda permissão. O prazo de 90 dias é **PROPOSTA, NÃO APROVADA**, e o comportamento é fail-closed até a confirmação final do Owner. Os fixtures e a tabela de requisitos do §4, que são de DEV, não mudam |
 
 Consolidação preparada pelo Codex na branch própria `v2-03/codex-aws-contract-alignment`, a pedido do owner durante a pausa do integrador, a partir dos rascunhos arquivados de 2026-10-23. Não modifica a branch do Claude nem inicia implementação. As pendências explícitas do owner continuam abertas; os dois trechos colados não transmitidos não são tratados como decisões. Referências à publicação pelo integrador descrevem o gate futuro, não uma integração já realizada.
 
@@ -1553,12 +1554,12 @@ Arquivo `infra/dev/policies/ecr-lifecycle-conformance.json`, texto exato:
 | HOM (conta `248908662184`, `sa-east-1`) | nada é criado; a guarda de conta recusa a conta HOM (TF-B2, TF-G2) | M3-13, por extensão desta CL-10 |
 | Roles OIDC adicionais (publicação/build, D4/M4-01) | nada é criado por esta IaC. A role única já usa o provedor existente e a trust exata §4.6; a **permissão do build, da publicação e da assinatura** está na role única desde a decisão de 2026-11-09 (P-16; §4.7, P-4 e X-1); uma role de publicação separada continua fora. Não adicionar `repository_id`/`repository_owner_id` como chaves de condição extras não contratadas. A extensão define seus próprios sujeitos/ações antes de criar outra role; não herda a autorização da role única | M4-01 e D4, por extensão desta CL-10 |
 | Trilha de auditoria: trail do CloudTrail, eventos de dados do S3, logs de acesso do S3 | desligados (D-A5); a evidência das escritas é o histórico de versões, e o `Event history` cobre só eventos de gerenciamento ([F53], VERIFICADO) | M3-12, decisão P-6 |
-| KMS (SSE-KMS nos buckets, `KMS` no ECR) | SSE-S3 e `AES256` | roadmap §7, "Controles da fundação" |
-| Object Lock e WORM | não; as roles desta fatia não podem retirar os Deny, mas administradores com poder sobre a política podem (§3.5) | D-A5; rever para HOM (M3-13) |
+| KMS (SSE-KMS nos buckets, `KMS` no ECR) | SSE-S3 e `AES256`. **HOM (emenda 2026-11-24):** o mesmo, sem ramo opcional de KMS (RD-08(a); §14.7) | roadmap §7, "Controles da fundação" |
+| Object Lock e WORM | não; as roles desta fatia não podem retirar os Deny, mas administradores com poder sobre a política podem (§3.5) | D-A5; rever para HOM (M3-13). **Superado por §14.7 para HOM (2026-11-24):** o trecho "rever para HOM (M3-13)" deixa de valer; HOM não usa Object Lock, em nenhum modo, nem como trabalho futuro (RD-07(a)) |
 | Replicação S3 ou ECR | não | sem item no roadmap; exigiria contrato novo |
 | Política de pull da organização e políticas de repositório | não (L16) | M4-06, quando os consumidores apontarem para o ECR da V2 |
 | Alarmes de orçamento e custo | não | M4-10 |
-| Retenção dos registros (`v2/`) e das versões de estado | nenhuma expiração (D-A5) | DEV: decidida pelo owner em 2026-11-03, na KI-41 ([registro](https://github.com/alric-corp/alric-containers-image-base-v2/issues/56#issuecomment-6610323891)): RD-01 (a), a D-A5 como política, sem expiração de recibos, evidências e versão corrente do estado; RD-03 (a), retenção de todas as versões não correntes de `v2/DEV/state/`; RD-04 (a), retenção de todas as versões e de todos os marcadores de exclusão do bucket de estado do Terraform, inclusive os do `.tflock`. HOM: a RD-02 e o lado HOM da RD-03 e da RD-04 ficam com a extensão HOM desta CL-10 (M3-13, KI-26, EM-07) |
+| Retenção dos registros (`v2/`) e das versões de estado | nenhuma expiração (D-A5) | DEV: decidida pelo owner em 2026-11-03, na KI-41 ([registro](https://github.com/alric-corp/alric-containers-image-base-v2/issues/56#issuecomment-6610323891)): RD-01 (a), a D-A5 como política, sem expiração de recibos, evidências e versão corrente do estado; RD-03 (a), retenção de todas as versões não correntes de `v2/DEV/state/`; RD-04 (a), retenção de todas as versões e de todos os marcadores de exclusão do bucket de estado do Terraform, inclusive os do `.tflock`. HOM: a RD-02 e o lado HOM da RD-03 e da RD-04 ficam com a extensão HOM desta CL-10 (M3-13, KI-26, EM-07). **HOM (emenda 2026-11-24):** a RD-02(b) revoga a recomendação de manter indefinidamente e decide lifecycle e expiração automática dos registros históricos; o trecho "a RD-02 ... ficam com a extensão HOM" está **superado por §14**. O prazo de 90 dias é PROPOSTA, NÃO APROVADA; fail-closed (nenhuma expiração) até a confirmação do Owner |
 | Exclusão técnica de escritores (lease, fencing) | só organizacional: janela com um escritor e uma sessão nomeada | M2-08, G1 OPEN |
 | Uso da role única (demonstração DEV) | role externa OIDC já preparada, assumida por jobs de branch da V2 conforme §4.6; nenhuma janela de dados é aberta por esse fato | CL-09, M3-10 |
 | Sonda H-L1 do Deny de exclusão | não usa a classe de produção: executada pelo owner numa janela própria, com identidade que possua Allow de `s3:DeleteObject` para distinguir o Deny explícito da ausência de permissão. Nenhuma exclusão é autorizada por este contrato além das classes de teste do §4.8 | CL-11 §9.6 e OD-7 |
@@ -1593,6 +1594,8 @@ Arquivo `infra/dev/policies/ecr-lifecycle-conformance.json`, texto exato:
 | P-15 | **DECIDIDO** (OWNER_DECISION #20, comentário 6641290984): os repositórios TE-3 são criados sem tags | `ecr:TagResource` não entra; a decisão não autoriza permissões de tagging | decisão aplicada nesta emenda | decidido |
 | P-16 | **DECIDIDO** (2026-11-09, owner; read-back #20, 6731211911): build, publicação e assinatura usam a role única | envio e leitura de camadas em `image-base-*` (P-4) e o token do registry pela exceção X-1 (§4.7) | roles OIDC adicionais (D4) continuam fora; seriam decisão nova | decidido |
 | P-17 | K-16: política de sessão que nega `ecr:DescribeImages` sob web identity | não é ação da inline; depende do modo de assunção; sem resposta, fica como lacuna registrada | decidir o mecanismo para a fase 1 da KI-11 | antes da fase 1 da KI-11 |
+| RD-02(b), HOM | **PROPOSTA, NÃO APROVADA (prazo):** lifecycle e expiração automática dos recibos, evidências, aprovações e planos de cópia de HOM estão decididas; o prazo de 90 dias é proposta técnica sujeita à confirmação final do Owner | §14 | confirmar ou fixar outro prazo; sem a confirmação, nenhuma expiração é habilitada | antes de qualquer apply ou ativação da lifecycle de HOM |
+| RD-06(b), RD-07(a), RD-08(a), HOM | **DECIDIDAS** (Owner, 2026-11-24; #41, 7122082119, e 7113629036 para a RD-08(a)): três releases por repositório ECR (CL-13 §15); Object Lock definitivamente desabilitado; sem KMS (SSE-S3 e `AES256`) | §14.7 e CL-13 §15 | — | decidido |
 | D-KI33-5, D-KI38-3 | decisões de outras tarefas citadas pelo pedido | **não alteradas aqui**; ficam para revisão separada do owner | — | por despacho |
 
 ## 13. Arquivos e aceite
@@ -1681,6 +1684,103 @@ A CO-06 parte do SHA do integrador que publica esta CL-10, a CL-11 e os arquivos
 5. Só então a M3-02 fica concluída e a janela do KI-08 pode ser pedida (CL-11 §11).
 
 Uma falha em qualquer item para o caminho; a correção é da CO-06 (configuração), desta CL-10 (contrato) ou do owner (ambiente), nunca uma mudança não registrada na AWS. A role única segue o chamado/CLI autorizado e read-back do owner, sem importação ou correção pela IaC.
+
+## 14. Emenda HOM de retenção definitiva (2026-11-24)
+
+Esta seção **acrescenta**. Nenhum texto anterior foi apagado: onde uma frase do §11 ou do §12 é superada para HOM, ela continua citada lá com a marca "superado por §14". Para DEV, tudo o que está nos §1 a §13 continua valendo sem mudança.
+
+### 14.1 Escopo e limites
+
+- **Só HOM** (extensão M3-13, KI-26, EM-07 da KI-41). Esta CL-10 continua sendo o contrato de DEV; esta seção é a emenda de HOM que a linha "HOM" do §11 anunciava.
+- **Fonte das decisões:** registro da coordenação na #41, comentário 7122082119, que transcreve a decisão literal do Owner de 2026-11-24 (RD-02(b), RD-06(b), RD-07(a), RD-08(a)); a RD-08(a) está também em 7113629036. Os pontos de emenda vêm do handoff do Codex (7123062986) e da evidência de código dele (7123063019), conferidos no código integrado.
+- **Não autoriza** `terraform apply`, criação de recurso ou de role, exclusão de imagem, alteração de lifecycle real nem ativação de workflow HOM. Nenhuma permissão muda: PR-3, PR-4 e PR-7 do §4.9 continuam valendo.
+- **O contrato fixa requisito, critério de aceitação e o que fica fail-closed. Não escolhe o mecanismo.** Onde o mecanismo é escolha em aberto, o texto diz "mecanismo a definir pela implementação, com o requisito acima". A implementação da infraestrutura é da #41 (PR #258); a da promoção e do recovery, da #42.
+
+### 14.2 O que está decidido e o que é proposta
+
+| Item | Estado em 2026-11-24 | Efeito neste contrato |
+| --- | --- | --- |
+| RD-02(b), expiração automática dos registros S3 de HOM | **a existência da lifecycle e da expiração automática está decidida; o prazo de 90 dias é PROPOSTA TÉCNICA, NÃO APROVADA, sujeita à confirmação final do Owner** | enquanto a confirmação não estiver registrada na #41, o comportamento é **fail-closed: nenhuma expiração é habilitada**. O número 90 pode aparecer em código ou teste só como proposta marcada, nunca como valor aprovado, e nada é aplicado ou ativado com ele |
+| RD-06(b), três releases no ECR HOM | decidida | CL-13 §15 |
+| RD-07(a), Object Lock | decidida: definitivamente desabilitado em HOM | §14.7 |
+| RD-08(a), sem KMS | decidida (mantida) | §14.7 |
+
+**Garantias exigidas pelo Owner (literais, e critério de aceite de tudo o que segue):** crescimento controlado do armazenamento; recovery dentro da janela de retenção aprovada; nenhuma exclusão de release ativa; nenhuma exclusão de dependências OCI de releases mantidas; nenhuma perda silenciosa de evidências obrigatórias; fail-closed em estado inconclusivo; testes adversariais, lifecycle preview e read-back nas etapas operacionais autorizadas; retenção automática, sem limpeza manual periódica pelo Owner.
+
+### 14.3 Escopo da lifecycle S3 de HOM
+
+| Parte | Regra |
+| --- | --- |
+| Pode expirar, **só depois do sinal de elegibilidade do §14.5** | recibos terminais `v2/HOM/receipts/`; evidências `v2/HOM/evidence/`, inclusive os planos de cópia; aprovações `v2/HOM/approvals/` |
+| **Fora da lifecycle, sem exceção** | `v2/HOM/state/`, com o estado corrente de cada artefato e o `promotion-lock.json`; o bucket separado do Terraform State, com as versões e os marcadores dele |
+| **Fora até decisão própria** (a decisão não os lista; o que não está listado não expira) | `v2/HOM/releases/` |
+| Versões não correntes e delete markers | a lifecycle do conjunto "pode expirar" cobre a versão corrente, as versões não correntes e os delete markers que sobrarem, porque a expiração só da versão corrente cria um marcador e não reduz armazenamento (F18). A redução efetiva tem de ser demonstrada pelo lifecycle preview e pela releitura da configuração |
+| Filtro | por prefixo exato do conjunto "pode expirar". Filtro vazio, prefixo `v2/` ou qualquer filtro que alcance `v2/HOM/state/` é recusado (a KI-41 §8 já pedia essa recusa em código) |
+
+### 14.4 Identidade operacional, veto `FAILED` e o estado intermediário da expiração
+
+**Ponto 1 do Codex, conferido no código.** Os recibos HOM são create-once em `v2/HOM/receipts/<unit>/<op_id>.json`. O `S3TerminalReceipts.history()` enumera as versões do prefixo da unidade e exige uma versão não nula por chave e nenhum delete marker (RQ-02). A regra da promoção lê esse histórico para duas decisões: a não reutilização do `op_id` e o veto `FAILED` da mesma release, unidade e ambiente. Se uma lifecycle remover as versões não correntes e o marcador, o histórico passa a observar **ausência**, `create()` pode aceitar de novo o mesmo `op_id` e o veto `FAILED` some.
+
+**Requisito R-1 (durabilidade).** A não reutilização de um `op_id` e o veto `FAILED` têm de **sobreviver à expiração dos recibos**: ficam duráveis fora da janela de retenção dos recibos, ou o contrato é alterado de forma explícita **antes** de qualquer recibo ser autorizado a expirar. Uma release cujo recibo `FAILED` expirou não pode voltar a ser elegível pela ausência do recibo. **Mecanismo a definir pela implementação** (identidade derivada que não se repete, registro durável de identidade e veto, ou outro), com o requisito acima.
+
+**Requisito R-2 (estado intermediário).** Ponto adicional, achado na leitura do código integrado: `inspect()` aplica a regra a **toda chave** sob o prefixo da unidade. Durante a expiração de **um** recibo antigo, enquanto existir o delete marker, uma versão não corrente ou os dois, o `history()` da unidade inteira levanta `RecordIntegrityError`. A promoção fica fail-closed para **todas** as releases daquela unidade, inclusive as mantidas. A expiração, como ela aparece ao leitor, não pode deixar a unidade ilegível nem fazer um recibo desaparecer sem o veto e a identidade do R-1. **Mecanismo a definir pela implementação:** por exemplo, mudar o leitor para tratar um recibo expirado e já coberto pelo R-1 como esperado (mudança da #42, com emenda da CL-07 e da G2), ou garantir que nenhum estado intermediário seja observável.
+
+**Aceitação (R-1 e R-2).**
+1. Teste com a lifecycle simulada até o fim: o mesmo `op_id` de um recibo expirado é **recusado**; um `FAILED` expirado continua vetando a release.
+2. Teste de cada estado intermediário (corrente expirada com marcador, marcador com versão não corrente, marcador órfão, chave ausente): o resultado é o previsto, nunca "ausência aceita" e nunca falha da unidade inteira sem causa nomeada.
+3. Mutante: remover o registro durável ou o tratamento do estado intermediário faz o teste falhar.
+4. Enquanto R-1 e R-2 não estiverem provados, **nenhum recibo é autorizado a expirar** (fail-closed).
+
+### 14.5 Elegibilidade: a idade isolada não protege uma release mantida
+
+Idade, sozinha, não preserva os registros da release que ainda está entre as três recuperáveis (CL-13 §15). **Requisito R-3:**
+
+- Um **sinal de elegibilidade** por release e unidade é **escrito pela promoção e lido de volta** (read-back) **só depois** de a release sair da janela das três, e é consumido pela lifecycle e pelo recovery. **Mecanismo a definir pela implementação** (a escolha do sinal e de onde ele vive não é deste contrato; ele não pode estar em `v2/HOM/state/` se isso criar escrita fora das regras do §4.3, e não pode exigir permissão nova nesta etapa).
+- **Sinal ausente, ilegível ou inconsistente é fail-closed: nada expira.** O mesmo vale para o par recibo, aprovação, plano de cópia e evidências obrigatórias de uma mesma release: ou todos são elegíveis, ou nenhum.
+- O recovery lê o sinal e **recusa** (nunca reconstrói em silêncio) um alvo cujos registros obrigatórios expiraram (KI-28 §9).
+
+**Aceitação.** Teste com quatro releases ou mais: a mais antiga é elegível e expira; as três mantidas não; sinal apagado ou corrompido de uma release mantida não faz nada expirar; a falha ao escrever o sinal deixa a release mantida.
+
+### 14.6 Autoridade da lifecycle S3 de HOM
+
+O fixture de política de bucket de registros que o contrato descreve (§4.3 para DEV, e o equivalente de HOM) **nega `s3:PutLifecycleConfiguration` a todo principal** (`DenyLifecycleConfiguration`, P-5). Isso é o controle da KI-41 RQ-01 e vale enquanto estiver instalado. Para uma lifecycle de HOM existir, o contrato exige:
+
+1. **Reconciliar a autoridade externa que já existe** para manter a configuração do bucket (o Owner, que aplica o Terraform e a política do bucket com a identidade dele, §8, ou o processo que a CL-10 já reconhece para isso), sem **criar IAM Role, política gerenciada, trust ou qualquer recurso nesta etapa**. A role única do pipeline **continua sem** `s3:PutLifecycleConfiguration` e sem `s3:PutBucketPolicy` (PR-3).
+2. **Sem remover o controle de forma ampla.** Nenhuma exclusão do Deny para todos os principais e nenhuma mudança que deixe a lifecycle mutável por qualquer um. A forma da reconciliação (exceção por principal externo nomeado, procedimento de dois passos com a política, ou outra) é **mecanismo a definir pela implementação e pelo Owner**, com este requisito: a lifecycle só pode ser escrita pela autoridade externa nomeada, e a leitura de volta mostra o conjunto exato do §14.3.
+3. **A mudança do `DenyLifecycleConfiguration` de HOM é uma emenda própria**, revisada, e depende da confirmação final do prazo (§14.2). Até lá, o Deny continua instalado e a lifecycle de expiração **não** existe: fail-closed.
+4. Os fixtures e as linhas de requisito do §4 desta CL-10 são **DEV** e não mudam aqui. Se a reconciliação exigir linha nova na tabela de permissões ou outro fixture, é pedido ao dono do teste de paridade, não edição desta emenda.
+
+### 14.7 Object Lock desabilitado, sem KMS, e o que se preserva
+
+**RD-07(a).** A fundação HOM **não usa S3 Object Lock, nem agora nem futuramente**, salvo nova decisão explícita do Owner. Não há modo GOVERNANCE, não há modo COMPLIANCE e não há "habilitação como trabalho futuro". A linha "Object Lock e WORM" do §11, "rever para HOM (M3-13)", **está superada por esta seção para HOM**. Aceite: nenhuma configuração, variável, ramo ou recurso de Object Lock no código de HOM; o read-back do bucket mostra que o Object Lock não está configurado; pendências cujo único objetivo era uma adoção futura (PR-03 e PR-04 da KI-41) ficam sem objeto. **Mecanismo a definir pela implementação** para recusar uma habilitação acidental.
+
+**RD-08(a).** S3 com SSE-S3 (`AES256`) e ECR com `AES256`. Nenhuma chave KMS, alias, grant, key policy nem dependência IAM de KMS; PR-7 do §4.9 continua valendo. A linha "KMS" do §11 passa a valer também para HOM, sem ramo opcional.
+
+**O que se preserva** e **não** é WORM: versionamento, escrita condicional (create-once e CAS), as políticas Deny que permanecem e os testes desses controles. Esses controles não impedem que uma identidade com poder sobre a política de bucket os retire ([F8]); nenhum documento deve chamá-los de WORM.
+
+### 14.8 ECR de HOM
+
+A retenção das imagens (três releases por repositório, marca de retenção que acompanha a closure inteira, nenhuma regra por contagem de manifests ou por data de push) está no **CL-13 §15**. O §10.4 desta CL-10 (lifecycle das 100 builds) é **de DEV** e não se aplica a HOM.
+
+### 14.9 O que fica fail-closed e o que a emenda não faz
+
+| Situação | Resultado |
+| --- | --- |
+| Confirmação final do Owner do prazo ausente | nenhuma expiração habilitada, nenhum apply |
+| R-1, R-2 ou R-3 sem prova | nenhum recibo, evidência, aprovação ou plano autorizado a expirar |
+| Sinal de elegibilidade ausente ou inconsistente | nada expira |
+| Estado intermediário da expiração inesperado | a unidade fica recusada com causa nomeada; nunca "ausência aceita" |
+| Filtro da lifecycle que alcance `v2/HOM/state/` ou o Terraform State | plano recusado |
+| Qualquer ponto em estado inconclusivo | fail-closed |
+
+A emenda não cria recurso, não muda permissão, não habilita lifecycle e não autoriza operação AWS.
+
+### 14.10 Reconciliação com outros documentos
+
+- **D4 (build por unidade):** sem conflito. A marca de retenção é escrita pela promoção HOM, depois do build; o build por unidade e a publicação em DEV não mudam.
+- **CL-12 (registros de release, recorte DEV):** sem conflito. O recorte DEV não trata de retenção; `v2/HOM/releases/` fica fora da lifecycle (§14.3).
+- **KI-28 (recovery):** conflito real em dois pontos, resolvidos em KI-28 §9: a janela de recovery de HOM passa a ser as três releases, e o veto `FAILED` e o `op_id` deixam de depender só de o recibo existir.
+- **KI-41:** a proposta fica como histórico; as decisões e as emendas EM-07 e seguintes estão no §14 dela.
 
 ## Anexo A. Fontes e estado de verificação
 

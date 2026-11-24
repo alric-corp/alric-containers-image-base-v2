@@ -15,6 +15,12 @@ entrega.
 **Base.** `83b0be2fb352175082756dbd8e08008e26e3ab03`, a ponta da correção da
 KI-25 (#40). As citações resolvem por objeto Git nesse SHA.
 
+**Emenda de 2026-11-24 (HOM).** O §9 novo acrescenta a janela de recovery de HOM (três
+releases por repositório, RD-06(b)) e os requisitos de retenção que o recovery exige
+(RD-02(b), prazo de 90 dias em PROPOSTA, NÃO APROVADA). Onde o texto abaixo diz que a
+janela de recovery ainda será fixada pela KI-28, ou supõe que o recibo existe para
+sempre, está **superado por §9**; o texto anterior fica como escrito.
+
 ## 1. Alvo, motivo e autoridade do recovery
 
 A pergunta do §2 do Issue #43 — "quais políticas de `FAILED` e autoridade de alvo
@@ -139,6 +145,11 @@ políticas de `FAILED` (recovery)"), que **continua pendente com o owner**.
 - **Decisão do owner ainda necessária.** Aprovar ou recusar P1. **Decide: owner**
   (DEC-17). Pendente.
 
+- **Emenda de 2026-11-24.** O veto e a não reutilização do `op_id` acima dependem de o
+  recibo existir no histórico. Com expiração dos recibos de HOM, isso passa a exigir
+  durabilidade fora da janela (requisito R-1, CL-10 §14.4; §9.2 deste documento): **superado
+  por §9.2** onde se supõe que o recibo nunca some. A decisão P1 segue pendente.
+
 ### 2.2 P2 — `FAILED(HOLDS)` no A2-05
 
 - **Baseline `[C]`.** O sentido literal do A2-05: holds mantidos, unidade não
@@ -227,6 +238,10 @@ LC-39.
 concorrência: operações distintas no mesmo histórico). **Critério:** com histórico
 v2 de >1 operação, a ausência de `source_op` recusa o plano; com uma só operação,
 `source_op` é dispensável. **Fonte:** CL-05A §3.
+
+**Emenda de 2026-11-24.** A distinção entre operações por `source_op` lê o histórico da
+unidade; com expiração, o histórico deixa de conter as operações fora da janela e o
+estado intermediário da expiração não pode tornar a unidade ilegível (§9.2).
 
 ### 3.4 Re-scan e trust `[C]`
 
@@ -367,6 +382,8 @@ Codex e decidido pelo owner.
 | — | Forma do vínculo de ambiente da interface G6 (a) por chamada vs. (b) instância | pendente (`[OWNER]`/integrador, na KI-25) | KI-25 §4.3.1 |
 | — | Revisor humano em HOM (D8/DEC-16), pré-condição de HOM/recovery | pendente | KI-25 §4.1/§4.2; roadmap R3 |
 | — | Identidade, role, janela e executor do recovery | pendência nominal (fora desta entrega; KI-31 = `RECOVER` indisponível) | Issue #43; pedido |
+| RD-06(b) | Janela de recovery de HOM: três releases por repositório | **decidida** pelo Owner em 2026-11-24 `[OWNER]` | #41, 7122082119; §9.1 |
+| RD-02(b) | Prazo de 90 dias dos registros S3 de HOM | **PROPOSTA, NÃO APROVADA**; fail-closed até a confirmação do Owner `[P]` | #41, 7122082119; §9.1 |
 
 Converter qualquer linha acima em aceite **não** é objeto desta análise (Issue #43
 §7, critério 3; §10, "Aceite de uma futura entrega não foi concedido"). A DEC-17
@@ -468,3 +485,54 @@ campos do Project (Issue #43 §5; pedido, "Fora do escopo").
 | LC-15/37/38/39, A2-15/16, LC-40 | `catalogo-cenarios-falha.md` |
 | R4 recovery; M2-06→M2-07; P1–P3 | `roadmap-v2.md` |
 | DEC-17 P1–P3 pendente | `backlog-v2-20261031T0338Z/DEC-17` |
+| Janela de HOM, retenção de registros S3 e closure ECR (emenda 2026-11-24) | `contrato-ambiente-aws-cl-10.md` §14; `contrato-registry-ecr-cl-13.md` §15; #41, comentário 7122082119 |
+
+## 9. Emenda de 2026-11-24 — retenção e janela de recovery da fundação HOM
+
+Esta seção **acrescenta**. Nenhum texto anterior foi apagado. As marcas são as do início do documento: `[OWNER]` decisão nominal do Owner; `[P]` proposta; `[A]` adiado. Continua sendo análise e contrato de requisito: **não implementa, não executa, não autoriza AWS** e não escolhe o mecanismo, que é da implementação (a infraestrutura na #41, a promoção e o recovery na #42).
+
+**Fonte.** Decisões do Owner de 2026-11-24 (RD-02(b), RD-06(b), RD-07(a), RD-08(a)), transcritas pela coordenação na #41, comentário 7122082119; pontos de emenda do Codex, 7123062986 e 7123063019. O detalhe de S3 está na CL-10 §14 e o de ECR na CL-13 §15; este §9 diz o que o **recovery** exige deles.
+
+### 9.1 A janela de recovery de HOM `[OWNER]`
+
+A janela é de **três releases por repositório**: a que tem a tag `stable` e as duas promovidas com sucesso imediatamente anteriores (RD-06(b)). Isso **supera** as frases deste documento e da KI-41 (RT-16) que deixavam a janela para a KI-28 fixar. A garantia do Owner é "recovery dentro da janela de retenção aprovada": fora da janela, o recovery é **recusado com causa nomeada**, nunca reconstruído em silêncio (LC-38 já bloqueia bytes expirados).
+
+O prazo de **90 dias** dos registros S3 é **PROPOSTA TÉCNICA, NÃO APROVADA**, sujeita à confirmação final do Owner `[P]`. Até a confirmação, nenhuma expiração é habilitada (fail-closed), e a janela de três releases vale como requisito sem depender dele.
+
+### 9.2 `op_id` e veto `FAILED` têm de ser duráveis `[OWNER]` (requisito) / mecanismo em aberto
+
+O §2.1 e o §3.3 descrevem o veto `FAILED` e o `op_id` como efeito de o recibo existir no histórico (CL-05A §7, P1; CO-02 §1). Com expiração, isso deixa de bastar. **Superado por este §9.2 onde o texto supõe que o recibo existe para sempre.** Requisito, igual ao R-1 e ao R-2 da CL-10 §14.4:
+
+1. um `op_id` já usado **não pode ser aceito de novo** depois de o recibo expirar;
+2. um `FAILED` expirado **continua vetando** a release (a P1 segue pendente com o Owner, DEC-17: o requisito vale para a baseline de hoje e para a proposta);
+3. o estado intermediário da expiração (marcador, versão não corrente) **não pode** tornar a unidade ilegível nem virar "ausência aceita".
+
+**Mecanismo a definir pela implementação, com o requisito acima.** Enquanto não estiver provado, nenhum recibo é autorizado a expirar.
+
+### 9.3 Registros que o recovery lê antes de expirar `[OWNER]` (requisito)
+
+Para cada release da janela, o recovery precisa, no mínimo, do recibo `PROMOTED` de cada unidade (A2-16), da aprovação, do plano de cópia e das evidências obrigatórias. Idade isolada não os preserva. Vale o **sinal de elegibilidade** da CL-10 §14.5: escrito e lido de volta pela promoção, só depois de a release sair da janela das três; **sinal ausente, ilegível ou inconsistente é fail-closed e nada expira**. O recovery lê o mesmo sinal e **recusa** o alvo cujos registros obrigatórios faltem, com causa nomeada.
+
+Ficam fora da lifecycle, e portanto sempre disponíveis ao recovery: `v2/HOM/state/` (estado corrente e `promotion-lock.json`) e o bucket do Terraform State.
+
+### 9.4 Closure ECR de cada release da janela `[OWNER]` (requisito)
+
+O recovery de uma release lê a closure **inteira**: índice multi-arquitetura, filhos `amd64` e `arm64`, assinaturas, SBOM, attestations e todos os referrers (CL-13 §15.4, C-2). Closure incompleta, marca ausente ou inconsistente: o recovery é recusado e a closure é tratada como retida (C-7). A tag `stable` continua a única autoridade da release ativa; a marca de retenção não é autoridade (C-5).
+
+### 9.5 Aceitação do recovery
+
+1. Dentro da janela: recovery da **segunda e da terceira** release, com recibo, aprovação, plano de cópia, evidências e closure completos, tem o plano aceito.
+2. Fora da janela (a quarta): o plano é recusado com causa nomeada, sem escrita.
+3. Sinal de elegibilidade ausente ou corrompido: nada expirou, e o plano de uma release da janela continua possível; se um registro obrigatório faltar, o plano é recusado.
+4. Um recibo expirado e coberto pelo §9.2 **não reabre** o `op_id` nem a release `FAILED`.
+5. Mutante: remover o registro durável, o sinal ou a leitura da closure completa faz o teste falhar.
+
+### 9.6 O que não muda
+
+`PlanRecovery` continua com escopo de release inteira e HOM nunca aceita escopo parcial (§3.5). P1, P2 e P3 continuam pendentes com o Owner (DEC-17). Identidade, role, janela e executor do recovery continuam pendência nominal (KI-31 mantém `RECOVER` indisponível). Nenhuma permissão muda e nenhuma operação AWS é autorizada.
+
+### 9.7 Conflitos reconciliados
+
+- **KI-28 × RD-06(b):** a janela de recovery deixa de ser pendência (§9.1).
+- **KI-28 × RD-02(b):** o veto e o `op_id` deixam de depender só de o recibo existir (§9.2).
+- **D4 e CL-12:** sem conflito (CL-10 §14.10).
